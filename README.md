@@ -1,12 +1,14 @@
 # L3DSMCP
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI assistant such as Claude drive a real **New 3DS
-running [Luma3DS](https://github.com/LumaTeam/Luma3DS)** over your home Wi-Fi. The goal: move files, install and
+An [MCP](https://modelcontextprotocol.io) server that lets an AI assistant such as Claude test **your own homebrew**
+on a New Nintendo 3DS that **already runs [Luma3DS](https://github.com/LumaTeam/Luma3DS) custom firmware**, over your
+home Wi-Fi. The goal: move files, install and
 launch homebrew, press buttons and touch the screen, read your own app's memory, and take exact screenshots — so a
 homebrew developer can hand hardware testing to the assistant instead of doing every round by hand.
 
-"L" is for Luma: the tool builds on what Luma's Rosalina already provides (InputRedirection, the GDB stub and its
-file I/O, screenshots), plus [FBI](https://github.com/Steveice10/FBI) and [ftpd](https://github.com/mtheall/ftpd).
+It builds only on services the console already offers: Luma's Rosalina (InputRedirection, the GDB stub and its file
+I/O, screenshots), plus [FBI](https://github.com/Steveice10/FBI) and [ftpd](https://github.com/mtheall/ftpd). It ships
+no Nintendo code or keys and bypasses nothing.
 
 ## Status
 
@@ -36,4 +38,5 @@ console you care about.
 
 GPLv3 — see [LICENSE](LICENSE).
 
-Not affiliated with or endorsed by Nintendo or the Luma3DS team. Nintendo 3DS is a trademark of Nintendo.
+Not affiliated with or endorsed by Nintendo, the Luma3DS team, or the authors of FBI or ftpd. Nintendo 3DS is a
+trademark of Nintendo.
