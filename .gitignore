@@ -33,3 +33,6 @@ console.toml
 *.bmp
 *.tik
 *.cetk
+
+# Agent worktrees (made by the main loop, removed after merge)
+.claude/worktrees/
