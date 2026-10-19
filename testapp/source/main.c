@@ -108,8 +108,9 @@ static int write_boot_txt(uint64_t start_ms) {
 	if (fp == NULL) {
 		return -1;
 	}
-	fprintf(fp, "build_id=%s\nstart_ms=%llu\ng_frame_addr=%p\ng_ms_addr=%p\ng_shot_addr=%p\n\n", g_build_id,
-		(unsigned long long)start_ms, (const void *)&g_frame, (const void *)&g_ms, (const void *)&g_shot);
+	fprintf(fp, "build_id=%s\nstart_ms=%llu\ng_frame_addr=%p\ng_ms_addr=%p\ng_shot_addr=%p\ng_loss_addr=%p\n\n", g_build_id,
+		(unsigned long long)start_ms, (const void *)&g_frame, (const void *)&g_ms, (const void *)&g_shot,
+		(const void *)&g_loss);
 	return fclose(fp);
 }
 
