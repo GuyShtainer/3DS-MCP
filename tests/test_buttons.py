@@ -1,4 +1,9 @@
+import re
+from pathlib import Path
+
 from threeds_mcp.buttons import BUTTONS, PAD_BITS, gen_header, index_of, is_button
+
+ROOT = Path(__file__).resolve().parent.parent
 
 EXPECTED = (
     "A B X Y L R ZL ZR START SELECT UP DOWN LEFT RIGHT CS_UP CS_DOWN CS_LEFT CS_RIGHT "
@@ -24,7 +29,21 @@ def test_lookup_helpers():
 
 
 def test_header_has_same_names_in_same_order():
-    lines = [ln for ln in gen_header().splitlines() if ln.startswith("#define BTN_")]
-    defines = [ln.split()[1:] for ln in lines]
-    assert defines[:-1] == [[f"BTN_{n}", str(i)] for i, n in enumerate(EXPECTED)]
-    assert defines[-1] == ["BTN_COUNT", "24"]
+    header = gen_header()
+    assert re.findall(r"\bMCP_IN_(\w+),", header) == list(EXPECTED)
+    assert re.findall(r'^\t"(\w+)",$', header, re.M) == list(EXPECTED)
+
+
+def test_the_test_apps_header_is_the_generated_one():
+    assert (ROOT / "testapp/source/buttons.h").read_text() == gen_header(), (
+        "regenerate: python -m threeds_mcp.buttons > testapp/source/buttons.h"
+    )
+
+
+def test_the_test_apps_edge_log_names_match_the_table():
+    edges_c = (ROOT / "testapp/core/edges.c").read_text()
+    table = re.search(r"kNames\[MCP_N_INPUTS\] = \{(.*?)\};", edges_c, re.S).group(1)
+    assert re.findall(r'"(\w+)"', table) == list(EXPECTED)
+    edges_h = (ROOT / "testapp/core/edges.h").read_text()
+    assert re.search(r"#define MCP_N_INPUTS (\d+)u", edges_h).group(1) == str(len(EXPECTED))
+    assert re.search(r"#define MCP_IN_HOME_BIT (\d+)u", edges_h).group(1) == str(EXPECTED.index("HOME"))
