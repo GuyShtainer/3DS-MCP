@@ -1,4 +1,6 @@
-# L3DSMCP
+# 3DS-MCP
+
+*Formerly L3DSMCP; renamed on 2026-10-19 after a legal consult (`docs/legal/`).*
 
 An [MCP](https://modelcontextprotocol.io) server that lets an AI assistant such as Claude test **your own homebrew**
 on a New Nintendo 3DS that **already runs [Luma3DS](https://github.com/LumaTeam/Luma3DS) custom firmware**, over your
