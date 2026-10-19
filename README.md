@@ -10,22 +10,26 @@ file I/O, screenshots), plus [FBI](https://github.com/Steveice10/FBI) and [ftpd]
 
 ## Status
 
-**Planning. Nothing is usable yet.** The project plan is in [docs/PLAN.md](docs/PLAN.md) and goes through two
-independent reviews before any code is written; see [STATUS.md](STATUS.md) for what exists today.
+**Planning. Nothing is usable yet.** The project plan in [docs/PLAN.md](docs/PLAN.md) (v3) has passed two
+independent reviews; each phase gets its own two reviews before its build. See [STATUS.md](STATUS.md) for what exists
+today.
 
 ## Safety, up front
 
 Remote input on a real console can go wrong in ways an emulator cannot: Luma keeps the last injected input until it
 receives a neutral one, even over the console's own buttons, and a Wi-Fi cut while input redirection or the debugger
-is on may freeze the console. The plan treats these as design requirements (bounded input calls, a separate guard
-process that releases input, a debugger restricted to your own apps, menu steps that check the screen before every
-confirm, no POWER button). Until the tool exists and those guards are proven on hardware, do not point anything at a
+is on may freeze the console. The plan treats these as design requirements: bounded input calls played by a guard
+process that you run in your own terminal and that alone grants control; a debugger restricted to your own apps; FBI
+and HOME-menu steps that check a screenshot before every confirm; the Rosalina menu never navigated by the tool; no
+POWER button. Luma's input redirection and GDB stub have no authentication: while they are on, anyone on your network
+can use them, so never turn them on over public Wi-Fi. Until the tool exists and those guards are proven on hardware, do not point anything at a
 console you care about.
 
 ## Requirements (planned)
 
-- A New 3DS / New 2DS XL with Luma3DS v13.4 or newer, FBI and ftpd.
-- A Mac first (macOS camera capture); other platforms later.
+- A New 3DS / New 2DS XL with Luma3DS (only v13.4 is tested; other versions are refused until tested), FBI,
+  and optionally ftpd; a DHCP reservation for the console.
+- A computer on the same network: macOS first; Linux and Windows planned. A camera is optional.
 - Python 3.11+ with `uv`.
 
 ## License
