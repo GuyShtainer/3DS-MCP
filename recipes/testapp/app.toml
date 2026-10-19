@@ -1,0 +1,46 @@
+# Manifest of the 3DS-MCP test app (0MCPTEST). It acts on no input; it only counts.
+title = "0MCPTEST"
+title_id = "000400000F3DE700"          # 0004000 0 + unique ID 0xF3DE7 + 00
+process_name = "0MCPTEST"              # makerom takes it from the title; confirm from hardware (P0.3)
+media = "sdmc"
+
+# Rosalina's combo keys do nothing here, so screenshots may be taken inside this app.
+combo_inert = true
+
+# The only place the app writes (created on first run).
+writable = ["sdmc:/3ds-mcp/testapp/"]
+
+# No save data: the CIA declares a save size of 0.
+save_size = 0
+saves = []
+
+# Files a run pulls back from the console.
+logs = [
+  "sdmc:/3ds-mcp/testapp/boot.txt",
+  "sdmc:/3ds-mcp/testapp/edges.csv",
+  "sdmc:/3ds-mcp/testapp/frames.csv",
+]
+
+# Globals the probes read over GDB. Addresses come from `nm` on the ELF that built the installed .cia
+# (boot.txt carries the matching build id and the runtime addresses). The values below are from the
+# current build and move with every code change; they are a cross-check, not the source of truth.
+symbols = ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id"]
+
+[symbol.g_frame]
+size = 4
+address = "0x0011d000"
+
+[symbol.g_ms]            # directly after g_frame: one 8-byte read gets both
+size = 4
+address = "0x0011d004"
+
+[symbol.g_shot]          # seqlock: u32 seq at +0 (odd = being written, seq/2 = shots seen), name[40] at +4
+size = 44
+address = "0x0011edb0"
+
+[symbol.g_loss]          # 5 x u32: ring_dropped, hist_dropped, io_errors, scan_truncated, resumes
+size = 20
+address = "0x0011eddc"
+
+[symbol.g_build_id]
+address = "0x0011b1a8"

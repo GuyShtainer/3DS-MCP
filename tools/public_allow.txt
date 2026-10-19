@@ -1,3 +1,6 @@
 # Exceptions to the file-type and 512 KB size gates of tools/public_check.sh.
 # One repo-relative path per line; blank lines and # comments are ignored.
 # Only ORIGINAL art belongs here (for example the test app's icon and banner).
+testapp/icon.png c090a636d47a57cef5a0ad56f36947e9f7ff7513
+testapp/banner.png fd928e809160c861c4d55bd2f241e0ace488354a
+testapp/banner.wav f66fd525ae184c5ea87bd0ce3f54902b544275fd
