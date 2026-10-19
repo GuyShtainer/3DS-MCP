@@ -53,6 +53,15 @@ def best_pair(report: dict) -> str:
     return min(report["per_segment"].items(), key=key)[0]
 
 
+def recorded_best_pair(probe: c.Probe) -> str:
+    """The best pair on record in this run folder: the final count's, else the sweep's, else 100/100."""
+    for name in ("p01_count-final.json", "p01_count-sweep.json"):
+        path = probe.run_dir / name
+        if path.is_file():
+            return json.loads(path.read_text())["best_pair"]
+    return "100/100"
+
+
 def run(probe: c.Probe) -> None:
     args = probe.args
     presses_each = args.presses or PHASE_PRESSES[args.phase]
@@ -60,11 +69,8 @@ def run(probe: c.Probe) -> None:
         pairs = parse_pairs(args.pairs)
     elif args.pair and args.pair != "auto":
         pairs = parse_pairs(args.pair)
-    elif args.phase == "post-soak" and args.pair == "auto":
-        pairs = parse_pairs(args.pairs)[:1]
     else:
-        previous = probe.run_dir / "p01_count-sweep.json"
-        pairs = parse_pairs(json.loads(previous.read_text())["best_pair"]) if previous.is_file() else [(100, 100)]
+        pairs = parse_pairs(recorded_best_pair(probe))
     probe.note("pairs", pairs)
     probe.note("seed", args.seed)
     vclient = probe.vfile_client()
@@ -88,7 +94,10 @@ def run(probe: c.Probe) -> None:
     report["event_in_app_drop_second"] = ae.mark_app_drops(times, drops)
     probe.note("report", report)
     probe.note("best_pair", best_pair(report) if len(pairs) > 1 else f"{pairs[0][0]}/{pairs[0][1]}")
-    probe.attended("Relaunch the test app from HOME.")
+    if args.phase == "post-soak":     # sitting 2 row 5 (vRun) needs the app closed: the probe starts it itself
+        probe.attended("Leave the test app closed (P0.4 starts it with vRun next).")
+    else:
+        probe.attended("Relaunch the test app from HOME.")
 
 
 def add_args(parser) -> None:

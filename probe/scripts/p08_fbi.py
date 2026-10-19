@@ -99,6 +99,8 @@ def install(probe: c.Probe, nav: Navigator) -> None:
 
 
 def launch(probe: c.Probe, nav: Navigator, vclient) -> None:
+    boot = f"{c.TEST_APP_DIR}/boot.txt"
+    boot_before = c.file_size(vclient.vfile, boot)       # boot.txt only grows: each start appends a block
     probe.attended("FBI main menu, cursor on 11 (Remote Install).")
     nav.press(*["UP"] * 5)
     agreeing = []
@@ -118,9 +120,11 @@ def launch(probe: c.Probe, nav: Navigator, vclient) -> None:
               is_prompt=True)
     nav.press("A")
     probe.deps.clock.sleep(3.0)
-    if probe.args.build_id:
-        text = vclient.vfile.read_file(f"{c.TEST_APP_DIR}/boot.txt").decode(errors="replace")
-        probe.note("build_id_after_launch", probe.args.build_id in text)
+    fresh = c.read_tail(vclient.vfile, boot, boot_before)      # only what this launch wrote counts
+    probe.note("boot_txt_grew", bool(fresh))
+    build_id = probe.args.build_id or probe.saved_p03().get("build_id")
+    if build_id:
+        probe.note("build_id_after_launch", build_id in fresh)
 
 
 def close_home(probe: c.Probe, nav: Navigator) -> None:

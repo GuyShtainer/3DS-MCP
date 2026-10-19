@@ -53,14 +53,14 @@ def run(probe: c.Probe) -> None:
     probe.note("each_acts_once", all(v == 1 for v in counts.values()))
     if getattr(probe.args, "skip_home", False):
         return
-    probe.attended("Go to HOME with the test app suspended; watch the screen for the next presses.")
+    probe.attended("Go to HOME (the test app is closed now); watch the screen for the next presses.")
     home = {}
     for name in HOME_INPUTS:
         play_checked(probe, press_script(name) if name != "HOME" else
                      [{"buttons": ["HOME"], "ms": HOLD_MS}, {"buttons": [], "ms": GAP_MS}])
         home[name] = probe.question(f"HOME: what did {name} do?")
     probe.note("home_effects", home)
-    if probe.yes("Is the HOME cursor on the test app now (A on HOME only after yes)?"):
+    if probe.yes("Is the HOME cursor on the test app now (A on HOME relaunches it; only after yes)?"):
         play_checked(probe, press_script("A"))
 
 

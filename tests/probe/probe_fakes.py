@@ -620,8 +620,9 @@ class FakeFtp:
 class FakeFbi:
     """Listens on loopback like FBI's Receive URL(s) view: u32 big-endian length, then the bytes."""
 
-    def __init__(self):
+    def __init__(self, fetch: bool = False):
         self.received: list[bytes] = []
+        self.fetch = fetch          # True: like the console, download each pushed URL (from a thread)
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(2)
@@ -644,6 +645,18 @@ class FakeFbi:
                 while len(body) < length:
                     body += conn.recv(length - len(body))
                 self.received.append(body)
+                if self.fetch:
+                    threading.Thread(target=self._download, args=(body.decode().strip(),), daemon=True).start()
+
+    @staticmethod
+    def _download(url: str) -> None:
+        import urllib.request
+        try:
+            with urllib.request.urlopen(url, timeout=10) as reply:
+                while reply.read(65536):
+                    pass
+        except OSError:
+            pass
 
 
 class IrReceiver:

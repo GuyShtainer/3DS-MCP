@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ftplib
+import json
 import os
 import re
 import select
@@ -34,6 +35,7 @@ TEST_APP_NAME = "0MCPTEST"
 TEST_APP_DIR = "sdmc:/3ds-mcp/testapp"
 NEUTRAL_REPEATS = 3
 CALIBRATION_FILE = "calibration.json"
+P03_RESULT = "p03_gdb_clock"
 RAW_HOLD_CAP_S = 10.0
 
 
@@ -185,8 +187,26 @@ class Probe:
             return False
         return not status.get("playing") and not status.get("tail")
 
+    def saved_p03(self) -> dict:
+        """What row 2 (P0.3) saved in this run folder; {} when it has not run here."""
+        path = self.run_dir / f"{P03_RESULT}.json"
+        return json.loads(path.read_text()) if path.is_file() else {}
+
     def symbols(self) -> dict[str, int]:
+        """Addresses from the command line; without any, the ones row 2 saved together with the build id they
+        belong to.  Refuses when that id is missing or differs from an explicit --build-id (an older build)."""
         table = symbols_from_args(self.args, self.deps)
+        if not table:
+            saved = self.saved_p03()
+            table = {k: int(v, 16) for k, v in saved.get("symbols", {}).items()}
+            if table:
+                if not saved.get("build_id"):
+                    raise StopProbe("row 2's saved symbols carry no build id: re-run p03_gdb_clock with --elf and "
+                                    "--build-id (a rebuilt or reinstalled app needs that anyway)")
+                if self.args.build_id and self.args.build_id != saved["build_id"]:
+                    raise StopProbe(f"--build-id differs from the build id of row 2's saved symbols: the app was "
+                                    "rebuilt or reinstalled, so re-run p03_gdb_clock with the new --elf and --build-id")
+                self.results["symbols_from"] = P03_RESULT
         self.results["symbols"] = {k: hex(v) for k, v in table.items()}
         return table
 
@@ -318,23 +338,38 @@ def open_app(probe: Probe) -> tuple[RspClient, RspClient, AppMemory, Callable[[]
         return gdb, vclient, mem, shot.human_closed_check(probe.question)
 
 
+def last_boot_block(text: str) -> str:
+    """boot.txt is appended to on every start: only the block of the latest start (from its last build id line)."""
+    starts = [m.start() for m in re.finditer(r"^build[_-]id[=:]", text, re.MULTILINE)]
+    return text[starts[-1]:] if starts else text
+
+
 def check_build_id(probe: Probe, vfile_client: RspClient) -> bool | None:
     """Match --build-id against boot.txt (rule: addresses from nm are only valid for that build)."""
-    if not probe.args.build_id:
+    build_id = probe.args.build_id or probe.saved_p03().get("build_id")
+    if not build_id:
         return None
     text = vfile_client.vfile.read_file(f"{TEST_APP_DIR}/boot.txt").decode(errors="replace")
-    ok = probe.args.build_id in text
+    ok = build_id in last_boot_block(text)
     probe.note("build_id_match", ok)
     if not ok:
         raise StopProbe("boot.txt build id does not match the ELF the addresses came from")
     return ok
 
 
+def clock_age_s(probe: Probe) -> float | None:
+    """Age in seconds of the run folder's clock.json (None: no file, or it carries no time of taking)."""
+    path = probe.run_dir / "clock.json"
+    if not path.is_file():
+        return None
+    taken = json.loads(path.read_text()).get("taken_utc")
+    return None if taken is None else probe.deps.clock.wall() - taken
+
+
 def load_clock_model(probe: Probe, app: AppMemory) -> shot.ClockModel:
     """The clock bootstrap saved by P0.3 in this run folder, else a fresh one (needs a halted-free app)."""
     path = probe.run_dir / "clock.json"
     if path.is_file():
-        import json
         data = json.loads(path.read_text())
         return shot.ClockModel(data["offset_ms"], data.get("rtt_ms", 0.0), data.get("spread_ms", 0.0),
                                data.get("taken_utc"))

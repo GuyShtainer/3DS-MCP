@@ -48,6 +48,8 @@ class Env:
 
     def ask(self, prompt: str) -> str:
         self.prompts.append(prompt)
+        if "'launch-prompt'" in prompt:          # the next A starts the app: it appends its block to boot.txt
+            self.rig.console.files["sdmc:/3ds-mcp/testapp/boot.txt"] += b"build-id: TESTBUILD1\nstart_ms=1\n"
         for needle, reply in self.answers.items():
             if needle in prompt:
                 if isinstance(reply, list):

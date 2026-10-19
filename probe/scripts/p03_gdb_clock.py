@@ -29,6 +29,8 @@ def timed_reads(probe: c.Probe, mem: c.AppMemory, count: int) -> list[dict]:
 
 def run(probe: c.Probe) -> None:
     table = probe.symbols()
+    if probe.args.build_id:
+        probe.note("build_id", probe.args.build_id)       # later scripts match boot.txt against it
     vclient = probe.vfile_client()
     c.check_build_id(probe, vclient)
     client = probe.rsp()
