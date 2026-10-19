@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: Python tests
+        run: |
+          if [ -f pyproject.toml ]; then uv run pytest; else echo "no pyproject.toml yet, skipping"; fi
+      - name: Public gate (whole history)
+        run: tools/public_check.sh --history
+      - name: Public gate self-test
+        run: tools/test_public_check.sh
+
+  testapp:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the test app (-Werror is in its Makefile)
+        run: |
+          if [ -d testapp ]; then make -C testapp; else echo "no testapp/ yet, skipping"; fi
