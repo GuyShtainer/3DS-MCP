@@ -28,19 +28,19 @@ symbols = ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id"]
 
 [symbol.g_frame]
 size = 4
-address = "0x0011d000"
+address = "0x00121000"
 
 [symbol.g_ms]            # directly after g_frame: one 8-byte read gets both
 size = 4
-address = "0x0011d004"
+address = "0x00121004"
 
 [symbol.g_shot]          # seqlock: u32 seq at +0 (odd = being written, seq/2 = shots seen), name[40] at +4
 size = 44
-address = "0x0011edb0"
+address = "0x00122db0"
 
 [symbol.g_loss]          # 5 x u32: ring_dropped, hist_dropped, io_errors, scan_truncated, resumes
 size = 20
-address = "0x0011eddc"
+address = "0x00122ddc"
 
 [symbol.g_build_id]
-address = "0x0011b1a8"
+address = "0x0011f1a8"

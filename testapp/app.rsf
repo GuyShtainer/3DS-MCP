@@ -84,93 +84,48 @@ AccessControlInfo:
    - 1f000000-1f5fffff:r # VRAM
 
   # Accessible SVCs, <Name>:<ID>
+  # Least privilege: exactly the svc instructions present in the linked 0MCPTEST.elf
+  # (arm-none-eabi-objdump -d 0MCPTEST.elf | grep svc). Re-check this list when code or libctru changes.
   SystemCallAccess: 
-    ArbitrateAddress: 34
-    Break: 60
-    CancelTimer: 28
-    ClearEvent: 25
-    ClearTimer: 29
-    CloseHandle: 35
-    ConnectToPort: 45
     ControlMemory: 1
-    CreateAddressArbiter: 33
-    CreateEvent: 23
-    CreateMemoryBlock: 30
-    CreateMutex: 19
-    CreateSemaphore: 21
-    CreateThread: 8
-    CreateTimer: 26
-    DuplicateHandle: 39
-    ExitProcess: 3
-    ExitThread: 9
-    GetCurrentProcessorNumber: 17
-    GetHandleInfo: 41
-    GetProcessId: 53
-    GetProcessIdOfThread: 54
-    GetProcessIdealProcessor: 6
-    GetProcessInfo: 43
-    GetResourceLimit: 56
-    GetResourceLimitCurrentValues: 58
-    GetResourceLimitLimitValues: 57
-    GetSystemInfo: 42
-    GetSystemTick: 40
-    GetThreadContext: 59
-    GetThreadId: 55
-    GetThreadIdealProcessor: 15
-    GetThreadInfo: 44
-    GetThreadPriority: 11
-    MapMemoryBlock: 31
-    OutputDebugString: 61
     QueryMemory: 2
-    ReleaseMutex: 20
-    ReleaseSemaphore: 22
-    SendSyncRequest1: 46
-    SendSyncRequest2: 47
-    SendSyncRequest3: 48
-    SendSyncRequest4: 49
-    SendSyncRequest: 50
-    SetThreadPriority: 12
-    SetTimer: 27
-    SignalEvent: 24
+    ExitProcess: 3
+    CreateThread: 8
+    ExitThread: 9
     SleepThread: 10
+    GetThreadPriority: 11
+    ReleaseMutex: 20
+    CreateEvent: 23
+    SignalEvent: 24
+    ClearEvent: 25
+    MapMemoryBlock: 31
     UnmapMemoryBlock: 32
+    CreateAddressArbiter: 33
+    ArbitrateAddress: 34
+    CloseHandle: 35
     WaitSynchronization1: 36
     WaitSynchronizationN: 37
-    Backdoor: 123
+    DuplicateHandle: 39
+    GetSystemTick: 40
+    ConnectToPort: 45
+    SendSyncRequest: 50
+    GetResourceLimit: 56
+    GetResourceLimitLimitValues: 57
+    GetResourceLimitCurrentValues: 58
+    Break: 60
 
-  # Service List
-  # Maximum 34 services (32 if firmware is prior to 9.3.0)
+  # Service List: only what the code and its libctru init calls use.
+  #   fs:USER   fsInit (sdmc: logs)            gsp::Gpu  gfxInit/gspInit (screens)
+  #   hid:USER  hidInit (buttons, touch)       APT:U     aptInit/aptMainLoop (HOME, exit)
+  #   ir:rst    irrstInit (C-stick, ZL/ZR)
+  # libctru also tries ptm:sysm at startup (New 3DS speedup); it is ignored when refused, and the
+  # exheader's CpuSpeed: 804MHz already sets the clock, so it is not requested.
   ServiceAccessControl:
-   - cfg:u
    - fs:USER
    - gsp::Gpu
    - hid:USER
-   - ndm:u
-   - pxi:dev
    - APT:U
-   - ac:u
-   - act:u
-   - am:net
-   - boss:U
-   - cam:u
-   - cecd:u
-   - csnd:SND
-   - frd:u
-   - http:C
-   - ir:USER
-   - ir:u
    - ir:rst
-   - ldr:ro
-   - mic:u
-   - news:u
-   - nfc:u
-   - nim:aoc
-   - nwm::UDS
-   - ptm:u
-   - qtm:u
-   - soc:U
-   - ssl:C
-   - y2r:u
 
 
 SystemControlInfo:

@@ -80,7 +80,8 @@ typedef struct {
 } mcp_loss;
 
 /* One frames.csv row. `event` is "tick" (NULL means "tick") or "resume" (a marker row after a
- * suspend gap; its histogram is empty). It must be a short token without commas or newlines. */
+ * suspend gap; its histogram is empty) or "shots_missed=<total>" (empty histogram; screenshot names a
+ * scan found beyond the one g_shot can hold). It must be a short token without commas or newlines. */
 int mcp_fmt_hist(char *buf, size_t cap, uint64_t ms, const mcp_hist *h, const mcp_loss *loss, const char *event);
 
 /* ---- single-producer single-consumer ring of edge records ----

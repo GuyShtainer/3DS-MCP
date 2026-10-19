@@ -128,7 +128,7 @@ all: $(BUILD)
 
 # build_id.c carries the build id into the ELF as g_build_id; boot.txt prints it so a probe can match it
 # against `nm` of the ELF that built the installed .cia. Clean tree: <git short hash>-<commit time, UTC>,
-# stable across `make` and `make cia`. Dirty tree: <hash>+dirty-<now>. No git: "nogit". The file is only
+# stable across `make` and `make cia`. Dirty tree: <hash>+dirty-<now>. No git (rev-parse failed, so no dirty test): nogit-<now>. The file is only
 # rewritten when its content changes, so an unchanged id does not relink.
 $(BUILD):
 	@mkdir -p $@
@@ -136,7 +136,7 @@ $(BUILD):
 	  if git -C $(CURDIR) diff --quiet HEAD 2>/dev/null; then \
 	    id="$$h-$$(TZ=UTC git -C $(CURDIR) log -1 --format=%cd --date=format-local:%Y%m%dT%H%M%SZ)"; \
 	  else id="$$h+dirty-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; \
-	else id=nogit; fi; \
+	else id="nogit-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; \
 	printf 'const char g_build_id[] = "%s";\n' "$$id" > $@/build_id.c.new; \
 	if cmp -s $@/build_id.c.new $@/build_id.c; then rm -f $@/build_id.c.new; else mv $@/build_id.c.new $@/build_id.c; fi
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile

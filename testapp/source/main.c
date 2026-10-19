@@ -4,7 +4,6 @@
 // The app acts on no input; it only counts. All logic that can be host-tested lives in core/.
 
 #include <3ds.h>
-#include <dirent.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,7 +15,8 @@
 
 #define LOG_DIR_ROOT "sdmc:/3ds-mcp"
 #define LOG_DIR "sdmc:/3ds-mcp/testapp"
-#define SHOT_DIR "sdmc:/luma/screenshots"
+#define SHOT_PATH "/luma/screenshots"   // on the SD archive
+#define DIR_BATCH 16u                   // directory entries per FSDIR_Read
 #define WRITER_STACK (32 * 1024)
 #define WRITER_PRIO_MIN 0x30
 #define WRITER_PRIO_MAX 0x3F
@@ -144,43 +144,91 @@ static uint32_t shot_read(char *out) {
 	return s1;
 }
 
-static int is_valid_top_entry(const struct dirent *e) {
-	return e->d_type != DT_DIR && mcp_shot_is_top(e->d_name);
+// Screenshot folder scan through libctru's FS service with static buffers: no newlib DIR, no heap
+// allocation per scan (golden rule 3). Names are ASCII; an entry with any other character, or one
+// too long for a shot name, cannot be a shot and is skipped.
+static FS_DirectoryEntry g_dir_buf[DIR_BATCH];
+
+static int entry_name(const FS_DirectoryEntry *e, char *out) {
+	uint32_t i;
+	if (e->attributes & FS_ATTRIBUTE_DIRECTORY) {
+		return 0;
+	}
+	for (i = 0; i < MCP_SHOT_NAME_MAX - 1u && e->name[i] != 0; i++) {
+		if (e->name[i] > 0x7Fu) {
+			return 0;
+		}
+		out[i] = (char)e->name[i];
+	}
+	if (e->name[i] != 0) {
+		return 0;   // too long
+	}
+	out[i] = '\0';
+	return mcp_shot_is_top(out);
 }
 
-// Newest valid _top name in the folder into `newest` ("" if none). Scans the whole folder up to
-// SHOT_SCAN_MAX entries; on hitting the bound it sets g_loss.scan_truncated (never silent).
-static void shots_newest(char *newest) {
-	DIR *d = opendir(SHOT_DIR);
-	struct dirent *e;
-	uint32_t n = 0;
+// Newest valid _top name in the folder into `newest` ("" if none). `above` (NULL = do not count) gets the number
+// of valid names sorting strictly above `floor` ("" = every valid name counts). Scans up to SHOT_SCAN_MAX
+// entries; on hitting the bound it sets g_loss.scan_truncated (never silent).
+static void shots_newest(char *newest, const char *floor, uint32_t *above) {
+	FS_Archive ar = 0;
+	Handle dh = 0;
+	uint32_t n = 0, got = 1, i;
+	char name[MCP_SHOT_NAME_MAX];
 	newest[0] = '\0';
-	if (d == NULL) {
+	if (above != NULL) {
+		*above = 0;
+	}
+	if (R_FAILED(FSUSER_OpenArchive(&ar, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
 		return;
 	}
-	while ((e = readdir(d)) != NULL) {
-		if (++n > SHOT_SCAN_MAX) {
-			g_loss.scan_truncated = 1;
-			break;
-		}
-		if (is_valid_top_entry(e) && (newest[0] == '\0' || mcp_shot_cmp(e->d_name, newest) > 0)) {
-			(void)mcp_shot_copy(newest, MCP_SHOT_NAME_MAX, e->d_name);
+	if (R_FAILED(FSUSER_OpenDirectory(&dh, ar, fsMakePath(PATH_ASCII, SHOT_PATH)))) {
+		(void)FSUSER_CloseArchive(ar);
+		return;
+	}
+	while (got != 0 && R_SUCCEEDED(FSDIR_Read(dh, &got, DIR_BATCH, g_dir_buf))) {
+		for (i = 0; i < got; i++) {
+			if (++n > SHOT_SCAN_MAX) {
+				g_loss.scan_truncated = 1;
+				got = 0;
+				break;
+			}
+			if (!entry_name(&g_dir_buf[i], name)) {
+				continue;
+			}
+			if (newest[0] == '\0' || mcp_shot_cmp(name, newest) > 0) {
+				(void)mcp_shot_copy(newest, MCP_SHOT_NAME_MAX, name);
+			}
+			if (above != NULL && (floor[0] == '\0' || mcp_shot_cmp(name, floor) > 0)) {
+				(*above)++;
+			}
 		}
 	}
-	(void)closedir(d);
+	(void)FSDIR_Close(dh);
+	(void)FSUSER_CloseArchive(ar);
 }
 
 // A name is new if it sorts above the newest name at start and above the last recorded one.
-// Two shots inside one scan produce one record (the newest); the macro spaces shots by >= 3 s.
-// If the clock goes backwards, names sort lower and are ignored.
+// g_shot keeps only the NEWEST new name per scan (the probe's macro relies on seq changing at the first
+// scan after a shot). When one scan finds k > 1 new names, k - 1 of them are never published: they are
+// counted in g_shots_extra and reported as a frames.csv row with event "shots_missed=<total>" (by the
+// writer, see report_missed). If the clock goes backwards, names sort lower and are ignored.
+static uint32_t g_shots_extra;      // writer thread only
+static uint32_t g_shots_reported;   // writer thread only
+
 static void shots_scan(void) {
 	char newest[MCP_SHOT_NAME_MAX];
-	shots_newest(newest);
-	if (newest[0] == '\0' || mcp_shot_cmp(newest, g_start_max) <= 0) {
+	const char *floor = g_start_max;
+	uint32_t above = 0;
+	if (g_shot.name[0] != '\0' && mcp_shot_cmp(g_shot.name, floor) > 0) {
+		floor = g_shot.name;
+	}
+	shots_newest(newest, floor, &above);
+	if (newest[0] == '\0' || above == 0) {
 		return;
 	}
-	if (g_shot.name[0] != '\0' && mcp_shot_cmp(newest, g_shot.name) <= 0) {
-		return;
+	if (above > 1u) {
+		g_shots_extra += above - 1u;
 	}
 	shot_publish(newest);
 }
@@ -224,6 +272,16 @@ static void drain_edges(void) {
 	} while (n == 32u);
 }
 
+static void loss_snapshot(mcp_loss *loss) {
+	LightLock_Lock(&g_lock);
+	loss->ring_dropped = g_loss.ring_dropped;
+	loss->hist_dropped = g_loss.hist_dropped;
+	LightLock_Unlock(&g_lock);
+	loss->io_errors = g_loss.io_errors;
+	loss->scan_truncated = g_loss.scan_truncated;
+	loss->resumes = g_loss.resumes;
+}
+
 static int hq_pop(hist_rec *out, mcp_loss *loss) {
 	int have = 0;
 	LightLock_Lock(&g_lock);
@@ -250,6 +308,21 @@ static void drain_hist(void) {
 	}
 }
 
+// A frames.csv row (empty histogram) whenever the missed-shot count grew; the writer owns the file.
+static void report_missed(void) {
+	mcp_hist empty;
+	mcp_loss loss;
+	char ev[32], line[160];
+	if (g_shots_extra == g_shots_reported) {
+		return;
+	}
+	g_shots_reported = g_shots_extra;
+	loss_snapshot(&loss);
+	mcp_hist_init(&empty);
+	(void)snprintf(ev, sizeof(ev), "shots_missed=%lu", (unsigned long)g_shots_extra);
+	write_all(g_frames_fp, line, mcp_fmt_hist(line, sizeof(line), osGetTime(), &empty, &loss, ev));
+}
+
 static void writer_main(void *arg) {
 	uint64_t next_flush = osGetTime() + 1000u;
 	(void)arg;
@@ -266,6 +339,7 @@ static void writer_main(void *arg) {
 		if (now >= next_flush) {
 			flush_all();
 			shots_scan();
+			report_missed();
 			next_flush = now + 1000u;
 		}
 		svcSleepThread(50ULL * 1000ULL * 1000ULL);
@@ -419,7 +493,7 @@ static void init_app(app_t *a) {
 	mcp_hist_init(&a->hist);
 	g_ms = (uint32_t)osGetTime();
 	a->log_ok = open_logs(osGetTime());
-	shots_newest(g_start_max);
+	shots_newest(g_start_max, NULL, NULL);
 	a->writer = start_writer();   // runs the shot watcher even when the logs could not be opened
 	a->next_hist_ms = osGetTime() + 1000u;
 	a->prev_tick = svcGetSystemTick();
