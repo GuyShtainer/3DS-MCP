@@ -1,0 +1,135 @@
+"""Test isolation (PLAN section 3.1): no real home, no real console, no real network.
+
+Autouse: HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and the three THREEDS_MCP_* variables
+point into a per-test temp dir, and any connect/sendto/sendmsg to a non-loopback
+address fails the test.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import shutil
+import socket
+import tempfile
+from pathlib import Path
+
+import pytest
+
+
+class NetworkFence(AssertionError):
+    """A test tried to reach a non-loopback address."""
+
+
+# Every violation, from any thread; the autouse fixture asserts the list is empty at teardown
+# (a worker thread would otherwise swallow the exception together with itself).
+VIOLATIONS: list[str] = []
+
+
+def _check_address(address: object) -> None:
+    """Raise NetworkFence unless ``address`` is a Unix path or a loopback IP."""
+    if isinstance(address, (str, bytes, bytearray, Path)):
+        return  # AF_UNIX path
+    if not isinstance(address, tuple) or not address:
+        VIOLATIONS.append(f"unrecognised socket address {address!r}")
+        raise NetworkFence(f"unrecognised socket address {address!r}")
+    host = address[0]
+    if host == "localhost":
+        return
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    try:
+        loopback = ipaddress.ip_address(host.split("%")[0]).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        VIOLATIONS.append(f"non-loopback address {address!r}")
+        raise NetworkFence(f"test tried to reach non-loopback address {address!r}")
+
+
+def _install_fence(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+    original_sendto = socket.socket.sendto
+    original_sendmsg = socket.socket.sendmsg
+
+    def connect(self, address):  # type: ignore[no-untyped-def]
+        _check_address(address)
+        return original_connect(self, address)
+
+    def connect_ex(self, address):  # type: ignore[no-untyped-def]
+        _check_address(address)
+        return original_connect_ex(self, address)
+
+    def sendto(self, data, *args):  # type: ignore[no-untyped-def]
+        if args:
+            _check_address(args[-1])
+        return original_sendto(self, data, *args)
+
+    def sendmsg(self, buffers, *args):  # type: ignore[no-untyped-def]
+        if len(args) >= 3 and args[2] is not None:
+            _check_address(args[2])
+        return original_sendmsg(self, buffers, *args)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket.socket, "sendto", sendto)
+    monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(monkeypatch: pytest.MonkeyPatch):
+    """Point every path variable into a fresh short temp dir and fence the network."""
+    # A short root: Unix socket paths are limited to ~104 bytes on macOS.
+    root = Path(tempfile.mkdtemp(prefix="t3m-"))
+    home = root / "home"
+    config = root / "cfg"
+    state = root / "st"
+    for directory in (home, config, state):
+        directory.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setenv("THREEDS_MCP_CONFIG_DIR", str(config))
+    monkeypatch.setenv("THREEDS_MCP_STATE_DIR", str(state))
+    monkeypatch.setenv("THREEDS_MCP_GUARD_SOCK", str(state / "g.sock"))
+    monkeypatch.delenv("THREEDS_MCP_IR_PORT", raising=False)
+    monkeypatch.setenv("THREEDS_MCP_ALLOW_LOOPBACK", "1")  # tests aim at 127.0.0.1
+    VIOLATIONS.clear()
+    _install_fence(monkeypatch)
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+    assert not VIOLATIONS, f"network fence violations: {VIOLATIONS}"
+
+
+class UdpReceiver:
+    """A loopback UDP listener standing in for the console's InputRedirection port."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.05)
+        self.port: int = self.sock.getsockname()[1]
+        self.packets: list[bytes] = []
+
+    def drain(self, wait: float = 0.0, settle: float = 0.01) -> list[bytes]:
+        """Read datagrams until ``wait`` for the first / ``settle`` after each one passes silent."""
+        self.sock.settimeout(max(wait, 0.01))
+        while True:
+            try:
+                self.packets.append(self.sock.recv(64))
+            except TimeoutError:
+                return self.packets
+            self.sock.settimeout(settle)
+
+
+@pytest.fixture
+def udp_receiver():
+    receiver = UdpReceiver()
+    yield receiver
+    receiver.sock.close()
+
+
+@pytest.fixture
+def fence_violations() -> list[str]:
+    """The violation list, for tests that provoke the fence on purpose (they clear it)."""
+    return VIOLATIONS

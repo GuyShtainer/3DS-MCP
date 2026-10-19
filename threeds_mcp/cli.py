@@ -1,0 +1,102 @@
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | setup --host <ip>``.
+
+``--host`` before the subcommand overrides ``console.toml`` on any command.
+``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
+the guard.
+"""
+
+from __future__ import annotations
+
+import argparse
+import socket
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+from threeds_mcp import __version__, guardclient
+from threeds_mcp.config import (
+    ConfigError,
+    ConsoleConfig,
+    guard_socket_path,
+    ir_port,
+    read_console_config,
+    resolve_host,
+    validate_host,
+    write_console_config,
+)
+from threeds_mcp.guard import run_guard
+from threeds_mcp.ir import neutral_packet
+
+NEUTRAL_REPEATS = 3
+NEUTRAL_GAP_S = 0.02
+
+
+def send_neutral(host: str, port: int, repeats: int = NEUTRAL_REPEATS) -> int:
+    """Send ``repeats`` neutral packets straight over UDP; return how many were sent."""
+    sent = 0
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for attempt in range(repeats):
+            sock.sendto(neutral_packet(), (host, port))
+            sent += 1
+            if attempt + 1 < repeats:
+                time.sleep(NEUTRAL_GAP_S)
+    return sent
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="3ds-mcp", description=__doc__)
+    parser.add_argument("--host", help="console IP; overrides console.toml")
+    parser.add_argument("--version", action="version", version=f"3ds-mcp {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
+    sub.add_parser("neutral", help="send three neutral packets straight to the console")
+    sub.add_parser("stop", help="abort the guard (if up), then send neutral directly")
+    setup = sub.add_parser("setup", help="write console.toml")
+    setup.add_argument("--host", dest="setup_host", required=True, help="console IP")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Entry point; returns the process exit code."""
+    args = _build_parser().parse_args(argv)
+    try:
+        if args.command == "setup":
+            host = validate_host(args.setup_host or args.host)
+            try:
+                old = read_console_config()
+            except ConfigError:
+                old = ConsoleConfig(host)
+            path = write_console_config(ConsoleConfig(host, old.combo, old.denylist))
+            print(f"wrote {path}")
+            return 0
+        host = resolve_host(args.host)
+        port = ir_port(host)
+        if args.command == "neutral":
+            count = send_neutral(host, port)
+            print(f"sent {count} neutral packets to {host}:{port}")
+            return 0
+        if args.command == "stop":
+            return _stop(host, port)
+        return run_guard(host, port, Path(guard_socket_path()))
+    except ConfigError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 1
+
+
+def _stop(host: str, port: int) -> int:
+    reply = guardclient.abort()
+    if reply.get("ok"):
+        print("guard aborted")
+    else:
+        print("guard not reachable; sending neutral directly")
+    count = send_neutral(host, port)
+    print(f"sent {count} neutral packets to {host}:{port}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
