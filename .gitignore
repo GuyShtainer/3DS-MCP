@@ -1,0 +1,35 @@
+# Build output (release binaries go to GitHub releases, never into git)
+build/
+*.3dsx
+*.smdh
+*.elf
+*.cia
+*.map
+dist/
+*.egg-info/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Machine-local state: console address, lease, lock, run evidence (frames, clips, pulled logs)
+runs/
+state/
+console.toml
+*.local.*
+
+# NEVER commit copyrighted or personal console data (bring your own)
+*.gba
+*.gb
+*.gbc
+*.nds
+*.3ds
+*.cci
+*.sav
+*.ss*
+*.bin
+*.bmp
+*.tik
+*.cetk
