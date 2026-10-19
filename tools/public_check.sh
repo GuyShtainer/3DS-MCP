@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # public_check.sh: fail if the repo is not publishable as it stands.
+set +x   # never trace: the denylist values must not reach a log
 #
 # The project is public-ready at every commit: no personal data, no machine-local paths,
 # no console addresses, no secrets, no game or console data, and the public docs present.
 #
 # Usage: tools/public_check.sh [--staged | --tree | --history]
-#   (default) --staged  the index; what the pre-commit hook runs
+#   (default) --staged  the index, plus the identity the next commit would use; the pre-commit hook
 #   --tree              tracked + untracked-not-ignored files of the working tree
-#   --history           every commit (added lines, messages, file names, sizes) + identities
+#   --history           every commit (added lines in all merge diffs, messages, file names, blob sizes)
+#                       and every author/committer/tagger identity; refs: --branches --tags --remotes
+#                       locally (never refs/stash), --all when CI=true
 #
 # A line that must keep a flagged string (e.g. a doc quoting a pattern) carries the marker
 # "public-check: allow". The marker never excuses a private-denylist match.
-# Exceptions to the file-type and size gates: one repo-relative path per line in
-# tools/public_allow.txt (# comments).
+# Exceptions to the file-type and size gates: tools/public_allow.txt, one "<path> <blob sha1>" per
+# line (sha from: git hash-object <file>); a changed file must be re-approved. "#" comments.
 # Private values: ~/.config/3ds-mcp/public-denylist.txt (override: THREEDS_MCP_DENYLIST),
-#   "literal:<s>"  exact substring, fails anywhere and in --history
-#   "app:<s>"      exact substring, fails only under threeds_mcp/ testapp/ probe/ tests/ recipes/
+#   "literal:<s>"  exact case-sensitive substring, fails anywhere and in --history
+#   "app:<s>"      exact case-sensitive substring, fails only under threeds_mcp/ testapp/ probe/ tests/ recipes/
 # A matched private value is never printed, only file:line and the denylist line number.
-# Portable: bash 3.2 and GNU; no mapfile, no grep -P.
+# Always refused: symlinks, submodules, .gitattributes with binary/-diff/-text, control characters in
+# file names. Binary content is scanned as text. Portable: bash 3.2 and GNU; no mapfile, no grep -P.
 set -u
 export LC_ALL=C
 
@@ -31,10 +35,12 @@ esac
 
 root=$(git rev-parse --show-toplevel) || exit 2
 cd "$root" || exit 2
+git() { command git -c core.quotepath=off "$@"; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/public_check.XXXXXX") || exit 2
 trap 'rm -rf "$T"' EXIT
 
+ci=0; [ "${CI:-}" = "true" ] && ci=1
 fail=0
 report() { printf 'public_check: %s\n' "$1"; fail=1; }
 warn() { printf 'public_check: warning: %s\n' "$1"; }
@@ -44,41 +50,41 @@ CODE_DIRS='^(threeds_mcp|testapp|probe|tests|recipes)/'
 WORD_FILES='^(README[.]md|STATUS[.]md|docs/progress[.]html|pyproject[.]toml|threeds_mcp/cli[.]py|(.*/)?RELEASE[^/]*[.]md|(.*/)?CHANGELOG[^/]*)$'
 MAX_BYTES=524288
 GOOD_ID='293649481+GuyShtainer@users.noreply.github.com'
+if [ "$ci" -eq 1 ]; then REFS='--all'; else REFS='--branches --tags --remotes'; fi
 
-# ---- build the content stream: $T/text (line text), $T/meta (path TAB loc TAB marker-flag) ----
+# ---- content stream: $T/text (line text), $T/meta (path TAB loc TAB marker-flag) ----
 : >"$T/text"; : >"$T/meta"
-split_grep_output() {
-  awk -v TXT="$T/text" -v META="$T/meta" -v mk="$MARK" '
-    { if (match($0, /^[^:]*:[0-9]+:/)) {
-        head = substr($0, 1, RLENGTH - 1); t = substr($0, RLENGTH + 1)
-        n = index(head, ":"); p = substr(head, 1, n - 1); l = substr(head, n + 1)
-        print t >> TXT
-        printf "%s\t%s:%s\t%d\n", p, p, l, (index(t, mk) > 0) >> META
-      } }'
+split_grep_output() {   # git grep -z -n output with NULs turned into \001
+  awk -v TXT="$T/text" -v META="$T/meta" -v mk="$MARK" 'BEGIN { FS = "\001" }
+    { p = $1; l = $2; if (l !~ /^[0-9]+$/) next
+      t = substr($0, length(p) + length(l) + 3)
+      print t >> TXT
+      printf "%s\t%s:%s\t%d\n", p, p, l, (index(t, mk) > 0) >> META }'
 }
 case "$mode" in
-  staged) git grep --cached -nI -e '' -- . ':(exclude)LICENSE' 2>/dev/null | split_grep_output ;;
-  tree)   git grep --untracked -nI -e '' -- . ':(exclude)LICENSE' 2>/dev/null | split_grep_output ;;
+  staged) git grep --cached -z -n -a -e '' -- . 2>/dev/null | tr '\0' '\001' | split_grep_output ;;
+  tree)   git grep --untracked -z -n -a -e '' -- . 2>/dev/null | tr '\0' '\001' | split_grep_output ;;
   history)
-    git log -p -U0 --all --no-color --no-ext-diff --format='@@@C %h' 2>/dev/null | awk -v TXT="$T/text" -v META="$T/meta" -v mk="$MARK" '
-      /^@@@C / { h = $2; state = "msg"; path = "(message)"; ln = 0; next }
-      state == "msg" && /^diff --git / { state = "hdr"; next }
-      state == "msg" { t = $0; sub(/^    /, "", t);
-        print t >> TXT; printf "%s\t%s:message\t%d\n", path, h, (index(t, mk) > 0) >> META; next }
-      state == "hdr" && /^\+\+\+ b\// { path = substr($0, 7); next }
+    git log -p -m -U0 --text --no-textconv --no-ext-diff --no-renames --no-color $REFS \
+        --format='%x03C %h%n%B%n%x03E' 2>/dev/null | tr '\0' '\002' | awk -v TXT="$T/text" -v META="$T/meta" -v mk="$MARK" '
+      function unq(s) { sub(/\t$/, "", s); if (substr(s, 1, 1) == "\"") { s = substr(s, 2); sub(/"$/, "", s) }; return s }
+      substr($0, 1, 2) == "\003C" { h = $2; state = "msg"; path = "(message)"; ln = 0; next }
+      state == "msg" { if (substr($0, 1, 2) == "\003E") { state = "pre"; next }
+        print $0 >> TXT; printf "%s\t%s:message\t%d\n", path, h, (index($0, mk) > 0) >> META; next }
+      /^diff --git / { state = "hdr"; path = ""; next }
+      state == "hdr" && /^--- / { s = unq(substr($0, 5)); if (s != "/dev/null") { sub(/^a\//, "", s); path = s }; next }
+      state == "hdr" && /^[+][+][+] / { s = unq(substr($0, 5)); if (s != "/dev/null") { sub(/^b\//, "", s); path = s }; next }
       state == "hdr" && /^@@ / { state = "body" }
-      state == "body" && /^diff --git / { state = "hdr"; next }
-      state == "body" && /^@@ / { }
-      /^@@ / { if (match($0, /\+[0-9]+/)) ln = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
-      state == "body" && /^\+/ { t = substr($0, 2); print t >> TXT
-        printf "%s\t%s:%s:%d\t%d\n", path, h, path, ln, (index(t, mk) > 0) >> META; ln++ } '
+      state == "body" && /^@@ / { if (match($0, /[+][0-9]+/)) ln = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+      state == "body" && /^[+]/ { t = substr($0, 2); print t >> TXT
+        printf "%s\t%s:%s:%d\t%d\n", path, h, path, ln, (index(t, mk) > 0) >> META; ln++ }'
     ;;
 esac
 
 # scan FLAGS PATTERN SCOPE-ERE RESPECT-MARKER -> prints loc of each hit
 scan() {
   local flags=$1 pat=$2 scope=$3 respect=$4
-  grep -n $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
+  grep -an $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
   [ -s "$T/nums" ] || return 0
   awk -F'\t' -v scope="$scope" -v respect="$respect" '
     NR == FNR { want[$1] = 1; next }
@@ -86,8 +92,7 @@ scan() {
                     if (scope != "" && $1 !~ scope) next
                     print $2 }' "$T/nums" "$T/meta"
 }
-# check_pattern LABEL FLAGS PATTERN SCOPE RESPECT
-check_pattern() {
+check_pattern() {   # LABEL FLAGS PATTERN SCOPE RESPECT
   local out
   out=$(scan "$2" "$3" "$4" "$5" | sort -u)
   [ -n "$out" ] && report "$1 found at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
@@ -104,50 +109,91 @@ for f in README.md STATUS.md LICENSE; do
   have "$f" || report "missing $f"
 done
 
-# ---- 2. file list with sizes: $T/files = size TAB path ----
+# ---- 2. file list: $T/files = size TAB sha TAB path (sha empty in tree mode until needed) ----
 : >"$T/files"
+add_entry() {   # mode sha path size
+  local m=$1 sha=$2 path=$3 sz=$4
+  case "$path" in
+    *[[:cntrl:]]*) report "file name with control characters (withheld)"; return ;;
+  esac
+  case "$m" in
+    120000) report "tracked symlink (refused): $path"; return ;;
+    160000) report "submodule (refused): $path"; return ;;
+  esac
+  printf '%s\t%s\t%s\n' "$sz" "$sha" "$path" >>"$T/files"
+}
 case "$mode" in
   staged)
-    git -c core.quotepath=off ls-files -s | while IFS=$'\t' read -r meta path; do
+    while IFS= read -r -d '' rec; do
+      meta=${rec%%$'\t'*}; path=${rec#*$'\t'}
       set -- $meta
       sz=$(git cat-file -s "$2" 2>/dev/null || echo 0)
-      printf '%s\t%s\n' "$sz" "$path"
-    done >"$T/files" ;;
+      add_entry "$1" "$2" "$path" "$sz"
+    done < <(git ls-files -s -z) ;;
   tree)
-    git -c core.quotepath=off ls-files -co --exclude-standard | while IFS= read -r path; do
+    while IFS= read -r -d '' path; do
+      if [ -L "$path" ]; then add_entry 120000 "" "$path" 0; continue; fi
+      if [ -d "$path" ]; then add_entry 160000 "" "$path" 0; continue; fi
       [ -f "$path" ] || continue
-      printf '%s\t%s\n' "$(wc -c <"$path" | tr -d ' ')" "$path"
-    done >"$T/files" ;;
+      add_entry 100644 "" "$path" "$(wc -c <"$path" | tr -d ' ')"
+    done < <(git ls-files -co --exclude-standard -z) ;;
   history)
-    git rev-list --objects --all 2>/dev/null | git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' 2>/dev/null \
-      | awk '$1 == "blob" && NF >= 3 { sz = $2; sub(/^blob [0-9]+ /, ""); printf "%s\t%s\n", sz, $0 }' >"$T/files"
-    git -c core.quotepath=off log --all --name-only --format= 2>/dev/null | grep . | sort -u | while IFS= read -r path; do
-      printf '0\t%s\n' "$path"
-    done >>"$T/files" ;;
+    : >"$T/pairs"
+    state=meta; m=""; sha=""
+    while IFS= read -r -d '' tok; do
+      if [ "$state" = meta ]; then
+        case "$tok" in
+          :*) set -- $tok; m=${2:-}; sha=${4:-}; state=path ;;
+        esac
+      else
+        state=meta
+        case "$sha" in *[!0]*) printf '%s\t%s\t%s\n' "$m" "$sha" "$tok" >>"$T/pairs" ;; esac
+      fi
+    done < <(git log -m --raw --no-abbrev --no-renames -z $REFS --format= 2>/dev/null)
+    sort -u "$T/pairs" >"$T/pairs.u"
+    cut -f2 "$T/pairs.u" | git cat-file --batch-check='%(objectsize)' 2>/dev/null >"$T/sizes"
+    exec 3<"$T/sizes"
+    while IFS=$'\t' read -r m sha path; do
+      read -r sz <&3 || sz=0
+      case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+      add_entry "$m" "$sha" "$path" "$sz"
+    done <"$T/pairs.u"
+    exec 3<&- ;;
 esac
 
-sort -u "$T/files" >"$T/files.u" && mv "$T/files.u" "$T/files"
-
-# allowlist: repo-relative paths, # comments
+# allowlist: "<path> <blob sha1>" per line, # comments
 : >"$T/allow"
-if [ -f tools/public_allow.txt ]; then
-  sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' tools/public_allow.txt | grep . >"$T/allow"
-fi
+case "$mode" in
+  staged) git show :tools/public_allow.txt 2>/dev/null >"$T/allow.raw" ;;
+  tree) cat tools/public_allow.txt 2>/dev/null >"$T/allow.raw" ;;
+  history) git show HEAD:tools/public_allow.txt 2>/dev/null >"$T/allow.raw" ;;
+esac
+touch "$T/allow.raw"
+n=0
+while IFS= read -r line || [ -n "$line" ]; do
+  n=$((n + 1)); line=${line%$'\r'}
+  case "$line" in ""|"#"*) continue ;; esac
+  if printf '%s\n' "$line" | grep -Eq '^.+ [0-9a-f]{40}[[:space:]]*$'; then
+    printf '%s\n' "$line" | sed 's/[[:space:]]*$//' >>"$T/allow"
+  else
+    report "tools/public_allow.txt line $n: expected '<path> <blob sha1>' (git hash-object <file>)"
+  fi
+done <"$T/allow.raw"
 
-banned_ext='[.](gba|gb|gbc|nds|3ds|cci|cia|3dsx|sav|bin|bmp|tik|cetk|elf|png|jpe?g|gif|mp4|mov|webm|zip|7z|tar|gz|pcap|pcapng|wav)$'
+banned_ext='[.](gba|gb|gbc|nds|3ds|cci|cia|3dsx|sav|bin|bmp|tik|cetk|elf|png|jpe?g|gif|webp|heic|heif|avif|tga|tiff?|mp4|mov|webm|avi|mkv|zip|7z|tar|gz|xz|bz2|rar|pdf|pcap|pcapng|wav)$'
 shot_re='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.][0-9]{3}_(top|bot)'
-while IFS=$'\t' read -r sz path; do
+while IFS=$'\t' read -r sz sha path; do
   [ -n "$path" ] || continue
-  grep -qxF -e "$path" "$T/allow" && continue
-  if printf '%s\n' "$path" | grep -Eiq -e "$banned_ext"; then
-    report "file of a banned type (add to tools/public_allow.txt only if it is original art): $path"
-  fi
-  if [ "$sz" -gt "$MAX_BYTES" ] 2>/dev/null; then
-    report "file over 512 KB ($sz bytes): $path"
-  fi
-  if printf '%s\n' "$path" | grep -Eq -e "$shot_re"; then
-    report "screenshot-style file name (carries the console's local time): $path"
-  fi
+  needs_allow=0
+  printf '%s\n' "$path" | grep -Eiq -e "$banned_ext" && needs_allow=1
+  [ "$sz" -gt "$MAX_BYTES" ] 2>/dev/null && needs_allow=1
+  printf '%s\n' "$path" | grep -Eq -e "$shot_re" && needs_allow=1
+  [ "$needs_allow" -eq 1 ] || continue
+  [ -n "$sha" ] || sha=$(git hash-object -- "$path" 2>/dev/null)
+  grep -qxF -e "$path $sha" "$T/allow" && continue
+  printf '%s\n' "$path" | grep -Eiq -e "$banned_ext" && report "file of a banned type (original art only, via tools/public_allow.txt '<path> <git hash-object sha>'): $path"
+  [ "$sz" -gt "$MAX_BYTES" ] 2>/dev/null && report "file over 512 KB ($sz bytes; needs a tools/public_allow.txt entry): $path"
+  printf '%s\n' "$path" | grep -Eq -e "$shot_re" && report "screenshot-style file name (carries the console's local time): $path"
 done <"$T/files"
 
 # ---- 3. content patterns (all scopes; marker allowed) ----
@@ -157,13 +203,18 @@ check_pattern "local path" -E '/private/(tmp|var)/' '' 1
 check_pattern "personal address" -E '[A-Za-z0-9._%+-]+@(gmail|yahoo|outlook|hotmail|icloud)\.com' '' 1
 check_pattern "private IPv4" -E '(^|[^0-9.])(10\.[0-9]{1,3}|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]{1,3}\.[0-9]{1,3}([^0-9.]|$)' '' 1
 check_pattern "MAC address" -E '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' '' 1
+check_pattern "MAC address" -E '([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}' '' 1
 check_pattern "private key" -E '-----BEGIN [A-Z ]*PRIVATE KEY-----' '' 1
 check_pattern "API key" -E 'sk-ant-[A-Za-z0-9_-]{10,}' '' 1
 check_pattern "token" -E 'gh[pousr]_[A-Za-z0-9]{20,}' '' 1
-check_pattern ".local hostname" -E '[A-Za-z0-9][A-Za-z0-9-]*[.]local([^A-Za-z0-9._-]|$)' '' 1
-check_pattern "SD id0/id1 folder hash" -E '(^|[^0-9A-Fa-f])[0-9A-Fa-f]{32}([^0-9A-Fa-f]|$)' '' 1
-check_pattern "friend-code shape" -E '(^|[^0-9-])[0-9]{4}-[0-9]{4}-[0-9]{4}([^0-9-]|$)' '' 1
+# a hostname ending in .local; not code like threading.local( or a file name like .env.local
+check_pattern ".local hostname" -E '(^|[^A-Za-z0-9._-])([A-Za-z0-9-]+[.])*[A-Za-z0-9-]+[.]local([^A-Za-z0-9._(-]|$)' '' 1
+# SD id0/id1: a 32-hex path segment (Nintendo 3DS/<hash>/...) or the hash right after id0/id1
+check_pattern "SD id0/id1 folder hash" -Ei '[/\\][0-9a-f]{32}([^0-9a-f]|$)|id[01][^0-9a-z]{0,4}[0-9a-f]{32}([^0-9a-f]|$)' '' 1
+check_pattern "friend-code shape" -E '(^|[^0-9-])[0-9]{4}[- ][0-9]{4}[- ][0-9]{4}([^0-9-]|$)' '' 1
 check_pattern "screenshot file name" -E "$shot_re" '' 1
+# .gitattributes must not hide content from the gate or from diffs
+check_pattern ".gitattributes hides content (binary / -diff / -text)" -E '(^|[[:space:]])(binary|-diff|-text)([[:space:]]|$)' '(^|/)[.]gitattributes$' 0
 
 # ---- 4. banned words in user-facing text ----
 words='backups?|roms?|dump(s|ed|ing)?|play your games|install any cia|cheats?|trainers?|bot for'
@@ -180,16 +231,17 @@ printf '%s\n' "$rsf_list" | grep . | while IFS= read -r f; do
     || printf 'public_check: %s lacks "Logo: Homebrew" or "Logo: None"\n' "$f"
 done | grep . && fail=1
 
-# ---- 6. private denylist ----
+# ---- 6. private denylist (no tracing in here) ----
+{ set +x; } 2>/dev/null
 deny=${THREEDS_MCP_DENYLIST:-$HOME/.config/3ds-mcp/public-denylist.txt}
 if [ ! -f "$deny" ]; then
-  if [ "${CI:-}" = "true" ]; then
+  if [ "$ci" -eq 1 ]; then
     warn "denylist not found (CI: private values cannot be checked here)"
   else
     report "denylist not found at the default or THREEDS_MCP_DENYLIST path; create it (see README, Contributing)"
   fi
 else
-  n=0
+  n=0; entries=0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
     line=${line%$'\r'}
@@ -203,25 +255,60 @@ else
       app) scope=$CODE_DIRS ;;
       *) report "denylist line $n: unknown kind"; continue ;;
     esac
+    entries=$((entries + 1))
     out=$(scan -F "$val" "$scope" 0 | sort -u)
     [ -n "$out" ] && report "private value (denylist line $n) found at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
-    # file names (literal kind; app kind only for code dirs)
-    while IFS=$'\t' read -r _ p; do
+    while IFS=$'\t' read -r _ _ p; do
       [ -n "$p" ] || continue
       if [ "$kind" = app ] && ! printf '%s\n' "$p" | grep -Eq -e "$CODE_DIRS"; then continue; fi
       printf '%s\n' "$p" | grep -qF -e "$val" && report "a file name matches private value (denylist line $n)"
     done <"$T/files"
   done <"$deny"
+  if [ "$entries" -eq 0 ]; then
+    if [ "$ci" -eq 1 ]; then warn "denylist has no entries (CI)"; else report "denylist has no entries: a truncated or wrong file would check nothing"; fi
+  fi
 fi
 
-# ---- 7. commit identities ----
-if [ "$mode" = history ]; then
-  bad_ids=$(git log --all --format='%an <%ae>%n%cn <%ce>' 2>/dev/null | sort -u | grep -v -F -e "<$GOOD_ID>")
-  [ -n "$bad_ids" ] && report "commit identities that are not $GOOD_ID: $(printf '%s\n' "$bad_ids" | wc -l | tr -d ' ') distinct (run: git log --all --format='%ae %ce' | sort -u)"
-else
-  bad_ids=$(git log --format='%ae%n%ce' 2>/dev/null | sort -u | grep -v '@users\.noreply\.github\.com$')
-  [ -n "$bad_ids" ] && report "commit identities that are not no-reply:"$'\n'"$bad_ids"
-fi
+# ---- 7. identities ----
+email_of() { local s=${1#*<}; printf '%s' "${s%%>*}"; }
+id_ok() {   # $1 = e-mail; CI accepts any GitHub no-reply, local requires the exact address
+  if [ "$ci" -eq 1 ]; then
+    case "$1" in *@users.noreply.github.com|noreply@github.com) return 0 ;; esac
+    return 1
+  fi
+  [ "$1" = "$GOOD_ID" ]
+}
+case "$mode" in
+  staged)
+    for v in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+      idv=$(git var "$v" 2>/dev/null) || { report "no git identity configured ($v)"; continue; }
+      id_ok "$(email_of "$idv")" || report "the next commit would use an identity that is not $GOOD_ID ($v); fix git config user.email"
+    done
+    bad_ids=$(git log --format='%ae%n%ce' 2>/dev/null | sort -u | grep -v '@users\.noreply\.github\.com$')
+    [ -n "$bad_ids" ] && report "existing commit identities that are not no-reply: $(printf '%s\n' "$bad_ids" | wc -l | tr -d ' ') distinct"
+    ;;
+  tree)
+    bad_ids=$(git log --format='%ae%n%ce' 2>/dev/null | sort -u | grep -v '@users\.noreply\.github\.com$')
+    [ -n "$bad_ids" ] && report "commit identities that are not no-reply: $(printf '%s\n' "$bad_ids" | wc -l | tr -d ' ') distinct"
+    ;;
+  history)
+    nbad=0
+    while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      id_ok "$e" || nbad=$((nbad + 1))
+    done < <( { git log $REFS --format='%ae%n%ce' 2>/dev/null
+                git for-each-ref --format='%(taggeremail)' refs/tags 2>/dev/null | tr -d '<>'; } | sort -u )
+    [ "$nbad" -gt 0 ] && report "$nbad distinct author/committer/tagger identities are not the no-reply address (git log $REFS --format='%ae %ce' | sort -u)"
+    # addresses in commit messages (Co-Authored-By trailers): only no-reply addresses
+    awk -F'\t' 'NR == FNR { txt[FNR] = $0; next }
+      $1 == "(message)" { t = txt[FNR]
+        while (match(t, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/)) {
+          a = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH); sub(/[.]+$/, "", a)
+          if (a !~ /@users[.]noreply[.]github[.]com$/ && a != "noreply@anthropic.com" && a != "noreply@github.com") { print $2; break } } }' \
+      "$T/text" "$T/meta" | sort -u >"$T/msgaddr"
+    [ -s "$T/msgaddr" ] && report "commit message carries an address that is not a no-reply one, at:"$'\n'"$(sed 's/^/  /' "$T/msgaddr")"
+    ;;
+esac
 
 [ "$fail" -eq 0 ] && echo "public_check: OK ($mode)"
 exit "$fail"

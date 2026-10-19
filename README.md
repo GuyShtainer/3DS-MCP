@@ -60,5 +60,8 @@ It runs `tools/public_check.sh` on the staged content (`--tree` checks the worki
 - `app:<text>`: the same, but checked only under `threeds_mcp/`, `testapp/`, `probe/`, `tests/` and `recipes/`.
 
 The gate fails without that file (in CI it only warns) and never prints a matched value, only the file and line.
-Original art or other files of a banned type go in `tools/public_allow.txt`, one repo-relative path per line.
+Values are matched case-sensitively and within one line. The gate also refuses symlinks, submodules, `.gitattributes` that
+mark files binary, and control characters in file names; binary files are scanned as text. Original art or other files of a
+banned type go in `tools/public_allow.txt` as `<path> <blob sha1>` (the sha from `git hash-object <file>`; a changed file
+must be re-approved). The hook can be skipped with `--no-verify`, so CI re-runs the same gate on every push.
 `tools/test_public_check.sh` tests the gate itself.
