@@ -89,6 +89,9 @@ CONFIRM_DEFAULT_S = 60.0
 CONFIRM_MAX_S = 120.0
 PROMPT_GRACE_S = 0.3  # keys typed before a confirm was drawn plus this are discarded
 MAX_TEXT = 200
+# A confirm question may be longer: a manifest's first sight lists every path and size in full (W1-6). It is the
+# last line of a full-screen redraw, so it wraps instead of being cut on screen; control characters are still replaced.
+MAX_QUESTION = 1000
 MAX_NAME = 64
 MAX_CODE = 16
 
@@ -522,7 +525,7 @@ class GuardEngine:
             if secret is not None and not self._authorized(client_pid, secret):
                 return None
             bound = max(0.0, min(float(timeout_s), CONFIRM_MAX_S))
-            request = ConfirmRequest(self._bound, clean_text(tool, MAX_NAME), clean_text(question), bound)
+            request = ConfirmRequest(self._bound, clean_text(tool, MAX_NAME), clean_text(question, MAX_QUESTION), bound)
             self._confirms.append(request)
             return request
 

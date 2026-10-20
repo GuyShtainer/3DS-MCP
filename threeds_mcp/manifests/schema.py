@@ -1,0 +1,293 @@
+"""The manifest schema and its strict loader (``tomllib``).
+
+A manifest is a safety input: unknown keys are refused (named), every value is type- and range-checked,
+and the result carries two SHA-256 digests of its canonical form: ``digest`` (everything) and
+``widening_digest`` (only the fields in :data:`WIDENING_FIELDS`, which decide what the server may do).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import tomllib
+from dataclasses import dataclass, field
+from typing import Any
+
+from threeds_mcp.gdb.policy import is_denied
+from threeds_mcp.manifests.paths import PathError, canonical, segments_key
+from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
+
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_PATHS = 32
+MAX_SYMBOLS = 64
+MAX_SYMBOL_SIZE = 16 * 1024 * 1024
+MAX_SAVE_SIZE = 128 * 1024 * 1024
+PROCESS_NAME_KERNEL_CHARS = 8  # osdata reports the first 8 characters
+PROCESS_NAME_MAX = 32
+ORDINARY_APP_TITLE_HIGH = "00040000"  # the high 32 bits of an ordinary application (3dbrew "Title IDs"); not modules/applets/DLC
+# Trees a manifest may ask to write (``writable``, ``saves``): sdmc:/<root>/<name>/..., at least two segments deep.
+WRITABLE_ROOTS = frozenset({"3ds-mcp", "3ds"})
+
+# The fields that decide what the server may do with an app. A change to any of them makes the manifest
+# pending again (a guard ``confirm``); a change only to the others (``title``, ``save_size``, comments,
+# formatting, key order) does not. ``symbols`` covers each symbol's NAME and SIZE, never its address (an address
+# is only a cross-check; a rebuild moves it, W1-1).
+WIDENING_FIELDS = (
+    "title_id",
+    "process_name",
+    "media",
+    "combo_inert",
+    "writable",
+    "logs",
+    "saves",
+    "symbols",
+    "build_id_symbol",
+    "frame_symbol",
+)
+
+_TOP_KEYS = frozenset(
+    {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
+     "symbols", "symbol", "build_id_symbol", "frame_symbol"}  # fmt: skip
+)
+_SYMBOL_KEYS = frozenset({"size", "address"})
+_MEDIA = frozenset({"sdmc", "gamecard"})
+_TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_ADDRESS = re.compile(r"0[xX][0-9a-fA-F]{1,8}")
+_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+ELF_STEM = re.compile(r"[A-Za-z0-9_-]{1,32}")  # a title that may name an ELF file (W1-2)
+
+
+class ManifestError(ValueError):
+    """The manifest is refused; the text is the reason the status tool shows."""
+
+
+@dataclass(frozen=True)
+class SymbolSpec:
+    """A declared global: its manifest ``address`` (a cross-check only) and optional ``size``."""
+
+    name: str
+    address: int
+    size: int | None = None
+
+
+@dataclass(frozen=True)
+class ManifestModel:
+    """A validated manifest. ``name`` is the folder (recipes) or file stem (state dir)."""
+
+    name: str
+    title: str
+    title_id: str
+    process_name: str
+    media: str
+    combo_inert: bool
+    save_size: int
+    writable: tuple[str, ...]
+    saves: tuple[str, ...]
+    logs: tuple[str, ...]
+    symbols: tuple[SymbolSpec, ...]
+    build_id_symbol: str
+    frame_symbol: str
+    digest: str = ""
+    widening_digest: str = ""
+    widening: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def process8(self) -> str:
+        """The name as the kernel's process list reports it (first 8 characters)."""
+        return self.process_name[:PROCESS_NAME_KERNEL_CHARS]
+
+    def symbol(self, name: str) -> SymbolSpec | None:
+        """The declared symbol called ``name``."""
+        return next((s for s in self.symbols if s.name == name), None)
+
+
+def valid_name(name: str) -> bool:
+    """True for a manifest name the registry accepts (lower-case slug)."""
+    return _NAME.fullmatch(name) is not None
+
+
+def _shown(value: object) -> str:
+    text = "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in str(value)[:40])
+    return repr(text)
+
+
+def _expect(table: dict[str, Any], key: str, kind: type, *, required: bool = False, default: Any = None) -> Any:
+    if key not in table:
+        if required:
+            raise ManifestError(f"missing required key {key!r}")
+        return default
+    value = table[key]
+    if type(value) is not kind:  # exact: bool is not int, dates are not text
+        raise ManifestError(f"key {key!r} must be {kind.__name__}")
+    return value
+
+
+def _printable(text: str, low: int, high: int, what: str) -> str:
+    if not low <= len(text) <= high or any(not 0x20 <= ord(c) < 0x7F for c in text):
+        raise ManifestError(f"{what} must be {low} to {high} printable ASCII characters")
+    return text
+
+
+def _paths(table: dict[str, Any], key: str, *, allow_list: bool) -> tuple[str, ...]:
+    raw = _expect(table, key, list, default=[])
+    if len(raw) > MAX_PATHS:
+        raise ManifestError(f"key {key!r} has more than {MAX_PATHS} paths")
+    result: list[str] = []
+    seen: set[tuple[str, ...]] = set()
+    for item in raw:
+        try:
+            path = canonical(item, allow_trailing_slash=True)
+        except PathError as exc:
+            raise ManifestError(f"key {key!r}: {exc}") from exc
+        parts = segments_key(path)
+        if allow_list and (len(parts) < 2 or parts[0] not in WRITABLE_ROOTS):
+            raise ManifestError(f"key {key!r}: {_shown(path)} must be sdmc:/3ds-mcp/<name>/... or sdmc:/3ds/<name>/...")
+        if parts in seen:
+            raise ManifestError(f"key {key!r} lists {_shown(path)} twice")
+        seen.add(parts)
+        result.append(path)
+    return tuple(result)
+
+
+def _symbols(table: dict[str, Any]) -> tuple[SymbolSpec, ...]:
+    names = _expect(table, "symbols", list, default=[])
+    tables = _expect(table, "symbol", dict, default={})
+    if len(names) > MAX_SYMBOLS:
+        raise ManifestError(f"more than {MAX_SYMBOLS} symbols")
+    seen: set[str] = set()
+    for name in names:
+        if type(name) is not str or not _IDENT.fullmatch(name):
+            raise ManifestError("symbols must be C identifiers")
+        if name in seen:
+            raise ManifestError(f"symbol {name!r} is listed twice")
+        seen.add(name)
+    for extra in tables:
+        if extra not in seen:
+            raise ManifestError(f"[symbol.{extra}] table for a symbol not listed in 'symbols'")
+    result = []
+    for name in names:
+        entry = tables.get(name)
+        if type(entry) is not dict:
+            raise ManifestError(f"symbol {name!r} has no [symbol.{name}] table")
+        for key in entry:
+            if key not in _SYMBOL_KEYS:
+                raise ManifestError(f"unknown key {_shown(key)} in [symbol.{name}]")
+        address = entry.get("address")
+        if type(address) is not str or not _ADDRESS.fullmatch(address):
+            raise ManifestError(f"[symbol.{name}] address must be a hex string like \"0x00121000\"")
+        size = entry.get("size")
+        if size is not None and (type(size) is not int or not 0 <= size <= MAX_SYMBOL_SIZE):
+            raise ManifestError(f"[symbol.{name}] size must be an integer from 0 to {MAX_SYMBOL_SIZE}")
+        result.append(SymbolSpec(name, int(address, 16), size))
+    return tuple(result)
+
+
+def _symbol_ref(table: dict[str, Any], key: str, default: str, declared: set[str]) -> str:
+    value = _expect(table, key, str, default=None)
+    if value is None:
+        return default if default in declared else ""
+    if value not in declared:
+        raise ManifestError(f"key {key!r} names a symbol that is not in 'symbols'")
+    return value
+
+
+def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    for key in WIDENING_FIELDS:
+        value = model[key]
+        if key in ("writable", "logs", "saves"):
+            value = sorted(value, key=lambda p: p.casefold())
+        elif key == "symbols":
+            value = {s.name: {"size": s.size} for s in sorted(value, key=lambda s: s.name)}
+        snapshot[key] = value
+    return snapshot
+
+
+def _digest(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = False) -> ManifestModel:
+    """Validate manifest ``raw`` (TOML text) called ``name``; raise :class:`ManifestError` with the reason.
+
+    ``may_claim_test_app`` is True only for a manifest from the repo's ``recipes/``: any other source that names
+    the test app's title ID or process name is refused (W1-9).
+    """
+    if not valid_name(name):
+        raise ManifestError("manifest name must be 1 to 32 characters of a-z 0-9 _ -")
+    data = raw.encode() if isinstance(raw, str) else raw
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise ManifestError(f"manifest is larger than {MAX_MANIFEST_BYTES} bytes")
+    try:
+        table = tomllib.loads(data.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, RecursionError, ValueError) as exc:
+        raise ManifestError(f"not valid TOML ({type(exc).__name__})") from exc
+    for key in table:
+        if key not in _TOP_KEYS:
+            raise ManifestError(f"unknown key {_shown(key)}")
+
+    title_id = _expect(table, "title_id", str, required=True)
+    if not _TITLE_ID.fullmatch(title_id):
+        raise ManifestError("title_id must be 16 hex digits")
+    if not title_id.upper().startswith(ORDINARY_APP_TITLE_HIGH):
+        raise ManifestError("title_id must be an ordinary application (high half 00040000), not a system module, applet or DLC")
+    process_name = _printable(_expect(table, "process_name", str, required=True), 1, PROCESS_NAME_MAX, "process_name")
+    if is_denied(process_name) or is_denied(process_name[:PROCESS_NAME_KERNEL_CHARS]):
+        raise ManifestError("process_name is on the never-attach list of system processes")
+    title = _printable(_expect(table, "title", str, default=name), 1, 64, "title")
+    media = _expect(table, "media", str, default="sdmc")
+    if media not in _MEDIA:
+        raise ManifestError("media must be 'sdmc' or 'gamecard'")
+    combo_inert = _expect(table, "combo_inert", bool, default=False)
+    save_size = _expect(table, "save_size", int, default=0)
+    if not 0 <= save_size <= MAX_SAVE_SIZE:
+        raise ManifestError(f"save_size must be 0 to {MAX_SAVE_SIZE}")
+    symbols = _symbols(table)
+    declared = {s.name for s in symbols}
+    fields: dict[str, Any] = {
+        "title_id": title_id.upper(),
+        "process_name": process_name,
+        "media": media,
+        "combo_inert": combo_inert,
+        "writable": _paths(table, "writable", allow_list=True),
+        "logs": _paths(table, "logs", allow_list=False),
+        "saves": _paths(table, "saves", allow_list=True),
+        "symbols": symbols,
+        "build_id_symbol": _symbol_ref(table, "build_id_symbol", "g_build_id", declared),
+        "frame_symbol": _symbol_ref(table, "frame_symbol", "g_frame", declared),
+    }
+    is_id = fields["title_id"] == TEST_APP_TITLE_ID
+    is_name = process_name == TEST_APP_NAME
+    near_name = process_name[:PROCESS_NAME_KERNEL_CHARS] == TEST_APP_NAME  # the kernel cannot tell these apart
+    if near_name and not is_name:
+        raise ManifestError("process_name shares the test app's first 8 characters without being the test app")
+    if is_id != is_name:
+        raise ManifestError("claims only one of the test app's title ID and process name (both or neither)")
+    if is_id and not may_claim_test_app:
+        raise ManifestError("only a manifest in the repo's recipes/ may claim the test app's identity")
+    snapshot = _widening_snapshot(fields)
+    full = {**snapshot, "title": title, "save_size": save_size}
+    return ManifestModel(
+        name=name, title=title, save_size=save_size, digest=_digest(full), widening_digest=_digest(snapshot),
+        widening=snapshot, **fields,
+    )  # fmt: skip
+
+
+def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
+    """The facade ``Manifest`` fields of ``model`` (plus ``regions``: (start, length) pairs the debugger may read).
+
+    The wiring builds ``facade.Manifest(**to_facade(model, regions))`` once lane G's ``regions`` field has landed.
+    """
+    return {
+        "name": model.name,
+        "title_id": model.title_id,
+        "process_name": model.process8,
+        "logs": model.logs,
+        "saves": model.saves,
+        "writable": model.writable,
+        "build_id_symbol": model.build_id_symbol,
+        "frame_symbol": model.frame_symbol,
+        "regions": regions,
+    }
