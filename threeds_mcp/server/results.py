@@ -58,6 +58,9 @@ class Reason(str, Enum):
     DEADLINE = "deadline"
     CANCELLED = "cancelled"
     INTERNAL = "internal"
+    BUILD_MISMATCH = "build_mismatch"
+    HALT_BUDGET = "halt_budget"
+    TARGET_CRASHED = "target_crashed"
     # stubs
     NOT_BUILT = "not_built"
 

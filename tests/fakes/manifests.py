@@ -12,6 +12,7 @@ TESTAPP = Manifest(
     writable=("sdmc:/3ds-mcp/testapp/",),
     build_id_symbol="g_build_id",
     frame_symbol="g_frame",
+    regions=((0x100000, 0x20000),),  # the fake app's .data/.bss: boot.txt addresses 0x100000.. and 0x110000..
 )
 
 

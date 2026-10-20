@@ -6,6 +6,14 @@ The process list and Luma version imitate probe_fakes.FakeStub's ``osdata`` answ
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+import anyio
+import anyio.abc
+
+from threeds_mcp.gdb.rsp import escape, frame
 from threeds_mcp.server.facade import LumaCheck, LumaInfo, ProcessInfo
 
 
@@ -33,3 +41,258 @@ class FakeGdb:
     async def check(self) -> LumaCheck:
         self.checks += 1
         return self.check_result
+
+
+# ---------------------------------------------------------------------------------------------------
+# A socket-level fake of Luma's GDB stub (copied in shape from tests/probe/probe_fakes.FakeStub, async, no vFile)
+# ---------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class StubProcess:
+    """One process in the stub's table."""
+
+    pid: int
+    name: str
+
+
+class FakeRspStub:
+    """Answers qSupported, ``!``, osdata, vAttach, vRun, ``m``, ``c``, ``D``, ``k`` on a loopback port.
+
+    ``memory`` maps a start address to bytes. ``stall_m`` makes ``m`` hang until the client closes the socket;
+    ``crash_reply`` answers the next ``m`` with a stop reply. ``log`` is every packet received, ``events`` the
+    attach / resume / close story with ``anyio`` times, for the halt-budget and resume assertions.
+    """
+
+    def __init__(self, *, luma: str = "Luma3DS v13.4", app_name: str = "0MCPTEST") -> None:
+        self.luma = luma
+        self.app_name = app_name
+        self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
+        self.memory: dict[int, bytes] = {}
+        self.stall_m = False
+        self.crash_reply: bytes | None = None
+        self.vrun_reply = b"S05"
+        self.log: list[str] = []
+        self.events: list[tuple[str, float]] = []
+        self.connections = 0
+        self.cfw_reads = 0
+        self.attached: StubProcess | None = None
+        self._attached_by: anyio.abc.ByteStream | None = None
+        self.port = 0
+        self._streams: list[anyio.abc.ByteStream] = []
+        self._next_pid = 100
+
+    # ---- lifecycle -------------------------------------------------------------------------------
+    @asynccontextmanager
+    async def serving(self) -> AsyncIterator[FakeRspStub]:
+        """Listen on loopback for the duration of the ``async with``."""
+        listener = await anyio.create_tcp_listener(local_host="127.0.0.1")
+        self.port = listener.extra(anyio.abc.SocketAttribute.local_port)
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(listener.serve, self._handle)
+                try:
+                    yield self
+                finally:
+                    await self.drop_connections()
+                    tasks.cancel_scope.cancel()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await listener.aclose()
+
+    async def drop_connections(self) -> None:
+        """Close every client connection (what a reboot looks like to the client)."""
+        for stream in list(self._streams):
+            await stream.aclose()
+
+    async def push_stop(self, reply: bytes) -> None:
+        """Send an unsolicited stop reply to the newest connection (a continued process that crashed)."""
+        await self._streams[-1].send(frame(reply))
+
+    def event(self, what: str) -> None:
+        self.events.append((what, anyio.current_time()))
+
+    def when(self, what: str) -> float | None:
+        """Time of the last event named ``what``."""
+        return next((t for name, t in reversed(self.events) if name == what), None)
+
+    def count(self, what: str) -> int:
+        return sum(1 for name, _ in self.events if name == what)
+
+    def sent(self, prefix: str) -> list[str]:
+        """The received packets that start with ``prefix``."""
+        return [p for p in self.log if p.startswith(prefix)]
+
+    # ---- one connection --------------------------------------------------------------------------
+    async def _handle(self, stream: anyio.abc.ByteStream) -> None:
+        """One connection: a reader task watches the socket, so a client close is noticed even while an answer is pending
+        (as Luma notices it) and the process this connection halted is resumed."""
+        self.connections += 1
+        self._streams.append(stream)
+        queue_in, queue_out = anyio.create_memory_object_stream[bytes](1000)
+        try:
+            async with anyio.create_task_group() as tasks:
+
+                async def reader() -> None:
+                    try:
+                        while True:
+                            await queue_in.send(await stream.receive(65536))
+                    except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
+                        pass
+                    finally:
+                        tasks.cancel_scope.cancel()
+
+                tasks.start_soon(reader)
+                await self._serve(stream, queue_out)
+        finally:
+            if self.attached is not None and self._attached_by is stream:
+                self.attached = None
+                self._attached_by = None
+                self.event("resumed_on_close")
+            self.event("closed")
+            if stream in self._streams:
+                self._streams.remove(stream)
+            with anyio.CancelScope(shield=True):
+                await stream.aclose()
+
+    async def _serve(self, stream: anyio.abc.ByteStream, incoming) -> None:
+        held: StubProcess | None = None
+        buf = b""
+        while True:
+            while b"$" not in buf or b"#" not in buf[buf.index(b"$") :] or len(buf) < buf.index(b"#") + 3:
+                buf += await incoming.receive()
+            start = buf.index(b"$")
+            end = buf.index(b"#", start)
+            payload = buf[start + 1 : end]
+            buf = buf[end + 3 :]
+            await stream.send(b"+")
+            self.log.append(payload.decode(errors="replace")[:60])
+            reply, held = await self._answer(stream, payload, held)
+            if reply is not None:
+                await stream.send(frame(reply))
+
+    async def _answer(
+        self, stream: anyio.abc.ByteStream, payload: bytes, held: StubProcess | None
+    ) -> tuple[bytes | None, StubProcess | None]:
+        if payload.startswith(b"qSupported"):
+            return b"PacketSize=400;qXfer:osdata:read+;multiprocess+;swbreak+", held
+        if payload == b"!":
+            return b"OK", held
+        if payload.startswith(b"qXfer:osdata:read:"):
+            return self._osdata(payload), held
+        if payload.startswith(b"vAttach;"):
+            pid = int(payload[8:].decode(), 16)
+            target = next((p for p in self.processes if p.pid == pid), None)
+            if target is None:
+                return b"E01", held
+            self.attached = target
+            self._attached_by = stream
+            self.event("attach")
+            return b"S05", target
+        if payload.startswith(b"vRun;"):
+            if any(p.name == self.app_name for p in self.processes):
+                return b"E01", held
+            self._next_pid += 1
+            target = StubProcess(self._next_pid, self.app_name)
+            self.processes.append(target)
+            self.attached = target
+            self._attached_by = stream
+            self.event("attach")
+            return self.vrun_reply, target
+        if payload == b"c":
+            self.event("continue")
+            return None, held
+        if payload == b"D":
+            self.attached = None
+            self.event("detach")
+            return b"OK", None
+        if payload == b"k":
+            if held is not None:
+                self.processes = [p for p in self.processes if p is not held]
+            self.attached = None
+            self.event("kill")
+            return b"OK", None
+        if payload.startswith(b"m"):
+            return await self._memory(stream, payload), held
+        return b"", held
+
+    def _osdata(self, payload: bytes) -> bytes:
+        rest = payload.decode().partition("osdata:read:")[2]
+        annex, _, window = rest.rpartition(":")
+        offset, length = (int(x, 16) for x in window.split(","))
+        if annex == "":
+            xml = ('<osdata type="types"><item><column name="type">processes</column></item>'
+                   '<item><column name="type">cfwversion</column></item></osdata>')
+        elif annex == "processes":
+            items = "".join(f'<item><column name="pid">{p.pid}</column><column name="command">{p.name}</column></item>'
+                            for p in self.processes)
+            xml = f'<osdata type="processes">{items}</osdata>'
+        else:
+            self.cfw_reads += 1
+            xml = f'<osdata type="cfwversion"><item><column name="version">{self.luma}</column></item></osdata>'
+        data = xml.encode()
+        piece = data[offset : offset + length]
+        return (b"l" if offset + length >= len(data) else b"m") + escape(piece)
+
+    async def _memory(self, stream: anyio.abc.ByteStream, payload: bytes) -> bytes | None:
+        address, length = (int(x, 16) for x in payload[1:].decode().split(","))
+        self.event("m")
+        if self.stall_m:
+            await anyio.sleep_forever()  # never answer: the client must give up and close the socket (the reader cancels this)
+        if self.crash_reply is not None:
+            reply, self.crash_reply = self.crash_reply, None
+            return reply
+        if length > 512:
+            return b"E01"
+        return self._read(address, length)
+
+    def _read(self, address: int, length: int) -> bytes:
+        for start, blob in self.memory.items():
+            if start <= address and address + length <= start + len(blob):
+                return blob[address - start : address - start + length].hex().encode()
+        return b"E14"
+
+
+# ---------------------------------------------------------------------------------------------------
+# A rig: the real GdbClient pointed at the socket stub, with the other areas faked
+# ---------------------------------------------------------------------------------------------------
+CLEARED = 'cleared = "RESULTS.md 2026-10-25"'
+
+
+def gdb_calibration(*, flags: tuple[str, ...] = ("gdb_attach",), halt_s: float = 0.5, rtt_s: float = 0.05, rsp_s: float = 1.0) -> str:
+    """Calibration TOML: the named flags cleared, a short halt budget so a stalled-read test is quick."""
+    out = f"[params]\nhalt_budget_s = {halt_s}\nrsp_rtt_p99_s = {rtt_s}\nrsp_timeout_s = {rsp_s}\n"
+    for flag in flags:
+        out += f"[flags.{flag}]\non = true\n{CLEARED}\n"
+    return out
+
+
+@dataclass
+class GdbRig:
+    """``rig`` is the faked console (its ``gdb`` is the real ``client``); ``stub`` the socket stub."""
+
+    rig: object
+    client: object
+    stub: FakeRspStub
+
+
+@asynccontextmanager
+async def gdb_rig(directory, *, calibration: str | None = None, reconnect_pause_s: float = 0.0) -> AsyncIterator[GdbRig]:
+    """Start the stub and build a ``GdbClient`` against it; boot.txt and the stub's memory are seeded for the test app."""
+    from tests.fakes.calibration import loaded  # late: tests.fakes.console imports this module
+    from tests.fakes.console import make_rig
+    from tests.fakes.files import BOOT_PATH, BOOT_TEXT
+    from threeds_mcp.gdb.client import GdbClient
+
+    stub = FakeRspStub()
+    stub.memory[0x100000] = (7).to_bytes(4, "little") + (1234).to_bytes(4, "little")
+    stub.memory[0x110000] = b"TESTBUILD1\0"
+    async with stub.serving():
+        rig = make_rig(loaded(directory, calibration if calibration is not None else gdb_calibration()))
+        rig.files.files[BOOT_PATH] = BOOT_TEXT.encode()
+        client = GdbClient(
+            host="127.0.0.1", port=stub.port, calibration=rig.console.calibration, manifests=rig.manifests,
+            files=rig.files, clock=rig.clock, run=rig.run, reconnect_pause_s=reconnect_pause_s,
+        )  # fmt: skip
+        rig.console.gdb = client
+        yield GdbRig(rig, client, stub)

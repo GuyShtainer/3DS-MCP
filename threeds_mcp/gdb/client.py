@@ -1,0 +1,765 @@
+"""The fenced GDB client (PLAN 3.5): implements the facade's ``gdb`` protocol and the attach-time tools' logic.
+
+Attaching halts a process on a real console, so every halting operation (read, kill, launch) follows ONE rule:
+
+* "possibly halted" is true BEFORE the first byte of ``vAttach`` / ``vRun`` is sent, and clears only when a
+  resume or detach is confirmed by its reply (``D`` answered ``OK``, or ``c`` acked);
+* on EVERY exit path (error, ``OSError``, cancel, timeout, transport failure) a shielded, bounded cleanup runs:
+  ``D`` with its reply checked. If that cannot be confirmed the socket is closed and the result is
+  ``Unknown`` (the gate latches); a cancel cannot raise, so it sets ``unconfirmed_halt`` instead;
+* a transport failure while possibly halted is ``Unknown``: no re-check is tried on a broken connection;
+* only a MANIFEST process, never one on the denylist (``policy``), both refused before any packet; exactly one
+  process may carry the name; reads only inside the manifest's declared regions;
+* after attaching and before any read, the manifest's ``g_build_id`` is compared with the last block of
+  ``boot.txt``; a mismatch detaches (reply checked) and is ``FAILED`` ``BUILD_MISMATCH``, never ``REFUSED``;
+* ``(chunks + attach + build read + detach) x rtt_p99`` must fit in ``halt_budget_s`` (else REFUSED) and every
+  packet of a halt runs under ``budget - elapsed``; on expiry the socket is CLOSED (Luma then detaches and
+  resumes the process), reopened, and ``osdata`` is checked to see the process still runs;
+* a crash while attached (a stop reply where a memory reply belongs) is saved to the run folder AFTER the
+  socket is dropped, and raised as ``Unknown``. ``k`` is sent only by ``kill`` (needs ``gdb_attach`` and ``gdb_kill``).
+
+One control connection, serialised by a lock. The vFile port belongs to lane F; nothing here touches it.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TypeVar
+
+import anyio
+import anyio.abc
+
+from threeds_mcp.config import state_dir
+from threeds_mcp.gdb.bootinfo import BootBlock, parse_last_block
+from threeds_mcp.gdb.policy import is_denied, normalise
+from threeds_mcp.gdb.rsp import (
+    MEM_READ_MAX,
+    RspError,
+    RspReplyError,
+    RspStream,
+    RspTimeout,
+    RspUnexpectedStop,
+    decode_memory,
+    is_stop_reply,
+    parse_cfw_version,
+    parse_processes,
+    stop_signal,
+)
+from threeds_mcp.server.facade import (
+    CalibrationFacade,
+    ClockFacade,
+    FilesFacade,
+    LumaCheck,
+    LumaInfo,
+    Manifest,
+    ManifestsFacade,
+    ProcessInfo,
+    RunFacade,
+)
+from threeds_mcp.server.results import Reason, Refused, Unknown
+from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
+
+GDB_PORT = 4000  # Rosalina's first debug port; extended mode attaches any process by pid
+MAX_READ_BYTES = 4096
+RECONNECT_PAUSE_S = 0.2  # Luma frees the port's context on its next poll; connect too soon and it is dropped
+SIGTRAP = 5
+SD_MEDIA = "1"  # vRun media type: SD card
+DETACH_FLOOR_S = 0.5  # a detach is always allowed this long, even when the halt budget is spent
+EDGE_PROBE_S = 0.005
+STOP_DRAIN_S = 0.02
+CLEANUP_BOUND_S = 1.0  # the shielded cleanup of a halted target (a checked ``D``) gets this long, then the socket is closed
+LAUNCH_POLL_S = 0.25  # pause between osdata polls while waiting for a launched app to appear
+LAUNCH_APPEAR_FACTOR = 1.5  # ... for at most this many rsp timeouts
+
+T = TypeVar("T")
+
+
+class GdbError(RuntimeError):
+    """The console side failed in a way the caller should hear about (maps to ``FAILED``, with ``reason``)."""
+
+    def __init__(self, text: str, reason: Reason = Reason.GDB_UNAVAILABLE) -> None:
+        super().__init__(text)
+        self.reason = reason
+
+
+class HaltExpired(GdbError):
+    """The halt budget ran out: the socket was closed (the process resumed) and ``osdata`` re-checked."""
+
+    def __init__(self, halt_s: float, process_running: bool) -> None:
+        super().__init__(f"halt budget exceeded after {halt_s:.2f} s; socket closed, process resumed", Reason.DEADLINE)
+        self.halt_s = halt_s
+        self.process_running = process_running
+
+
+class BuildMismatch(GdbError):
+    """The running process is not the build ``boot.txt`` describes. The target was halted and has been detached."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text, Reason.BUILD_MISMATCH)
+
+
+class _Expired(Exception):
+    """Internal: the halt deadline passed while a process was halted."""
+
+
+class _Crash(Exception):
+    """Internal: a stop reply arrived where a memory reply belongs."""
+
+    def __init__(self, reply: bytes) -> None:
+        super().__init__(reply.decode(errors="replace"))
+        self.reply = reply
+
+
+@dataclass
+class _Halt:
+    """One halting operation: ``possibly`` is set before the first halting byte, cleared only by a confirmed resume."""
+
+    started: float
+    possibly: bool = False
+
+
+@dataclass(frozen=True)
+class Attached:
+    """A process this connection left attached and continued (``gdb_read_running``)."""
+
+    pid: int
+    name: str
+
+
+@dataclass(frozen=True)
+class ReadStamp:
+    """Host wall times around the memory read of the last ``read``, and how long the process was halted."""
+
+    wall_before: float
+    wall_after: float
+    halted: bool
+    halt_s: float
+
+
+Connector = Callable[[str, int], Awaitable[anyio.abc.ByteStream]]
+
+
+async def _tcp_connect(host: str, port: int) -> anyio.abc.ByteStream:
+    return await anyio.connect_tcp(host, port)
+
+
+class GdbClient:
+    """Implements ``GdbFacade`` (``processes``, ``read``, ``last_luma``, ``check``) plus ``kill`` / ``launch`` / ``clock_refresh`` helpers."""
+
+    def __init__(
+        self,
+        *,
+        host: str | Callable[[], str],
+        calibration: CalibrationFacade,
+        manifests: ManifestsFacade,
+        files: FilesFacade,
+        clock: ClockFacade,
+        run: RunFacade,
+        port: int = GDB_PORT,
+        reconnect_pause_s: float = RECONNECT_PAUSE_S,
+        connector: Connector | None = None,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._calibration = calibration
+        self._manifests = manifests
+        self._files = files
+        self._clock = clock
+        self._run = run
+        self._pause = reconnect_pause_s
+        self._connector = connector or _tcp_connect
+        self._lock = anyio.Lock()
+        self._conn: RspStream | None = None
+        self._check: LumaCheck | None = None
+        self._luma: LumaInfo | None = None
+        self._attached: Attached | None = None
+        self._owned: set[str] = set()
+        self._closed_at: float | None = None
+        self.connections = 0
+        self.last_read: ReadStamp | None = None
+        self.unconfirmed_halt: str | None = None  # set when a CANCEL left a halt that no reply confirmed as resumed (the gate must latch)
+
+    # ---- small helpers --------------------------------------------------------------------------
+    @property
+    def _rsp_timeout(self) -> float:
+        return self._calibration.param("rsp_timeout_s")
+
+    def _require_flag(self, flag: str) -> None:
+        if not self._calibration.flag(flag):
+            raise Refused(Reason.FLAG_OFF, f"flag {flag} is off")
+
+    def resolve_target(self, target: str) -> Manifest:
+        """The manifest process ``target`` names (process name or manifest name); ``Refused`` for a denylisted or unknown one.
+
+        Both names are denylist-checked before any packet is sent.
+        """
+        if is_denied(target):
+            raise Refused(Reason.BAD_ARGUMENT, f"{target!r} is on the never-attach list")
+        manifest = self._manifests.for_process(target) or self._manifests.get(target)
+        if manifest is None:
+            raise Refused(Reason.BAD_ARGUMENT, f"{target!r} is not a manifest process")
+        if is_denied(manifest.process_name):
+            raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
+        return manifest
+
+    @staticmethod
+    def _unique(found: list[ProcessInfo], name: str) -> ProcessInfo | None:
+        """The one process called ``name``, None when there is none; two or more are ``Refused`` (the name is the only identity)."""
+        matches = [p for p in found if normalise(p.name) == normalise(name)]
+        if len(matches) > 1:
+            raise Refused(Reason.BAD_ARGUMENT, f"{len(matches)} processes are called {name}: the target is ambiguous, nothing was attached")
+        return matches[0] if matches else None
+
+    # ---- connection -------------------------------------------------------------------------------
+    async def _drop(self) -> None:
+        """Close the control connection (Luma detaches and resumes whatever it held) and forget its state."""
+        conn, self._conn = self._conn, None
+        self._check = None
+        self._attached = None
+        if conn is not None:
+            await conn.aclose()
+            self._closed_at = anyio.current_time()
+
+    async def _open(self) -> LumaCheck:
+        """Connect, negotiate, and read the Luma version: a NEW connection is a NEW Luma check."""
+        await self._drop()
+        if self._closed_at is not None:
+            wait = self._pause - (anyio.current_time() - self._closed_at)
+            if wait > 0:
+                await anyio.sleep(wait)
+        host = self._host() if callable(self._host) else self._host
+        timeout = self._rsp_timeout
+        try:
+            with anyio.fail_after(timeout):
+                raw = await self._connector(host, self._port)
+        except (OSError, TimeoutError) as exc:
+            if isinstance(exc, ConnectionRefusedError) or isinstance(exc.__cause__, ConnectionRefusedError):
+                return LumaCheck(True, "", False)  # the console answered "nothing listens": the debugger is off
+            return LumaCheck(False, error=f"cannot connect to the GDB port: {type(exc).__name__}")
+        self.connections += 1
+        conn = RspStream(raw)
+        try:
+            await conn.transact("qSupported:multiprocess+;swbreak+;vContSupported+", timeout)
+            if await conn.transact("!", timeout) != b"OK":
+                raise RspError("extended mode refused")
+            annexes = re.findall(r'<column name="type">([^<]*)</column>', await conn.osdata("", timeout))
+            names = [a for a in annexes if "cfw" in a.lower()]
+            version = parse_cfw_version(await conn.osdata(names[0], timeout)) if names else ""
+        except (RspError, OSError) as exc:
+            await conn.aclose()
+            return LumaCheck(False, error=f"GDB handshake failed: {exc}")
+        except BaseException:
+            await conn.aclose()  # a cancel mid-handshake must not leak the socket (a Luma port context)
+            raise
+        if not version:
+            await conn.aclose()
+            return LumaCheck(False, error="could not read the Luma version from osdata")
+        self._conn = conn
+        self._check = LumaCheck(True, version, True)
+        self._luma = LumaInfo(version, True, self._clock.mono())
+        return self._check
+
+    def _require(self, check: LumaCheck) -> None:
+        """Gate step 7's rules, applied again by every attach (a facade consumer may skip the gate's check)."""
+        if not check.ok:
+            raise Refused(Reason.GDB_UNAVAILABLE, check.error)
+        if not check.debugger_on:
+            raise Refused(Reason.DEBUGGER_OFF, "enable the debugger in Rosalina's menu")
+        accepted = self._calibration.accepted_luma()
+        if check.version not in accepted:
+            raise Refused(Reason.LUMA_VERSION, f"Luma {check.version!r}; accepted: {', '.join(accepted)}")
+
+    async def _ensure(self) -> RspStream:
+        """The checked control connection, opening one (and checking Luma) when there is none."""
+        check = self._check if self._conn is not None and self._check is not None else await self._open()
+        self._require(check)
+        assert self._conn is not None  # a passing check always has a connection  # noqa: S101
+        return self._conn
+
+    async def _list(self) -> tuple[RspStream, list[ProcessInfo]]:
+        """``osdata`` processes; a reused connection that fails is replaced once (a reboot looks like this)."""
+        for attempt in (1, 2):
+            reused = self._conn is not None
+            conn = await self._ensure()
+            try:
+                text = await conn.osdata("processes", self._rsp_timeout)
+                return conn, [ProcessInfo(pid, name) for pid, name in parse_processes(text)]
+            except (RspError, OSError) as exc:
+                await self._drop()
+                if not (reused and attempt == 1):
+                    raise GdbError(f"osdata failed: {exc}") from exc
+        raise GdbError("osdata failed")  # pragma: no cover - the loop always returns or raises
+
+    # ---- facade: check, last_luma, processes ----------------------------------------------------------
+    def last_luma(self) -> LumaInfo | None:
+        """The cached Luma version of the last GDB connection, or None. Never connects."""
+        return self._luma
+
+    async def check(self) -> LumaCheck:
+        """Luma version and debugger state, once per connection (gate step 7). Connects when needed."""
+        async with self._lock:
+            if self._conn is not None and self._check is not None:
+                if not await self._conn.peer_closed(EDGE_PROBE_S):
+                    return self._check
+                await self._drop()  # the console went away (a reboot): the next check is a new one
+            return await self._open()
+
+    async def processes(self) -> list[ProcessInfo]:
+        """List processes (``osdata``); no attach."""
+        async with self._lock:
+            if self._attached is not None:
+                await self._drop()
+            _, found = await self._list()
+            return found
+
+    # ---- boot.txt, symbols ---------------------------------------------------------------------------
+    async def _boot(self, manifest: Manifest) -> BootBlock:
+        path = next((p for p in manifest.logs if p.endswith("/boot.txt")), None)
+        if path is None:
+            raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} lists no boot.txt")
+        try:
+            text = (await self._files.get(path)).decode(errors="replace")
+        except (OSError, KeyError, ValueError) as exc:
+            raise Refused(Reason.BAD_ARGUMENT, f"cannot read {path}: {type(exc).__name__}") from exc
+        if "\n" not in text:
+            raise GdbError(f"{path} has no complete (newline-terminated) line: the app may be mid-write, try again")
+        return parse_last_block(text)
+
+    @staticmethod
+    def _in_regions(manifest: Manifest, address: int, length: int) -> bool:
+        """True when ``address .. address + length`` lies inside ONE region the manifest declares (no wrap-around)."""
+        if address < 0 or length < 1 or address + length > 1 << 32:
+            return False
+        return any(start <= address and address + length <= start + size for start, size in manifest.regions)
+
+    def _build_check(self, manifest: Manifest, boot: BootBlock) -> tuple[int, bytes] | None:
+        """(address of the build-id symbol, expected id bytes) when the manifest declares one; ``Refused`` if it cannot be checked."""
+        if not manifest.build_id_symbol:
+            return None
+        address = boot.addresses.get(manifest.build_id_symbol)
+        if address is None or not boot.build_id:
+            raise Refused(
+                Reason.BAD_ARGUMENT,
+                f"boot.txt (last block) has no build id or no {manifest.build_id_symbol}_addr: cannot confirm the build",
+            )
+        expected = boot.build_id.encode()
+        if not self._in_regions(manifest, address, len(expected) + 1):
+            raise Refused(Reason.BAD_ARGUMENT, f"the build-id address {address:#x} is outside the regions manifest {manifest.name} declares")
+        return address, expected
+
+    def _address(self, manifest: Manifest, boot: BootBlock | None, where: str | int, length: int) -> int:
+        if not manifest.regions:
+            raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} declares no memory regions: reads are refused")
+        if isinstance(where, int):
+            address = where
+        elif re.fullmatch(r"0[xX][0-9a-fA-F]+", where.strip()):
+            address = int(where, 16)
+        else:
+            if boot is None or where not in boot.addresses:
+                raise Refused(Reason.BAD_ARGUMENT, f"unknown symbol {where!r} (not in the last boot.txt block)")
+            address = boot.addresses[where]
+        if not self._in_regions(manifest, address, length):
+            raise Refused(Reason.BAD_ARGUMENT, f"{address:#x} + {length} is outside the regions manifest {manifest.name} declares")
+        return address
+
+    def _halt_budget(self, length: int, *, build_read: bool = True) -> float:
+        """The halt budget, after checking every round trip of the halt fits in it (else REFUSED).
+
+        A halt is vAttach + (build-id read) + ceil(length / 512) data reads + D, each one round trip at rtt_p99.
+        """
+        if not 1 <= length <= MAX_READ_BYTES:
+            raise Refused(Reason.BAD_ARGUMENT, f"length must be 1..{MAX_READ_BYTES}")
+        budget = self._calibration.param("halt_budget_s")
+        trips = 2 + math.ceil(length / MEM_READ_MAX) + (1 if build_read else 0)  # vAttach, D, the data reads, the build-id read
+        need = trips * self._calibration.param("rsp_rtt_p99_s")
+        if need > budget:
+            raise Refused(Reason.HALT_BUDGET, f"a {length}-byte read needs {trips} round trips = {need:.2f} s of halt; the budget is {budget:.2f} s")
+        return budget
+
+    # ---- read ---------------------------------------------------------------------------------------
+    async def read(self, target: str, where: str | int, length: int) -> bytes:
+        """Read ``length`` bytes of manifest process ``target`` at a symbol (from ``boot.txt``) or an address.
+
+        Raises ``Refused`` (nothing attached), ``Unknown`` (a crash, a vanished process or a detach that was not
+        confirmed: the gate latches), ``HaltExpired`` (budget spent, socket closed, process resumed),
+        ``BuildMismatch`` or ``GdbError``.
+        """
+        manifest = self.resolve_target(target)
+        self._require_flag("gdb_attach")
+        build_wanted = bool(manifest.build_id_symbol)
+        budget = self._halt_budget(length, build_read=build_wanted)
+        boot = await self._boot(manifest)
+        address = self._address(manifest, boot, where, length)
+        return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget)
+
+    async def _read_checked(
+        self, manifest: Manifest, address: int, length: int, build: tuple[int, bytes] | None, budget: float
+    ) -> bytes:
+        async with self._lock:
+            running_mode = self._calibration.flag("gdb_read_running")
+            name = manifest.process_name
+            if self._attached is not None and not (running_mode and normalise(self._attached.name) == normalise(name)):
+                await self._drop()
+            if self._attached is not None:
+                return await self._read_running(name, address, length, build)
+            _, found = await self._list()
+            match = self._unique(found, name)
+            if match is None:
+                raise Refused(Reason.BAD_ARGUMENT, f"{name} is not running")
+            if is_denied(match.name):
+                raise Refused(Reason.BAD_ARGUMENT, f"{match.name!r} is on the never-attach list")
+            return await self._read_halted(match, address, length, build, budget, leave_running=running_mode)
+
+    async def _timed(self, conn: RspStream, payload: str, halt: _Halt, budget: float, floor: float = 0.0) -> bytes:
+        """One request under ``budget - elapsed`` (at least ``floor``); expiry is ``_Expired``, a stray stop reply ``_Crash``."""
+        remaining = max(budget - (anyio.current_time() - halt.started), floor)
+        if remaining <= 0:
+            raise _Expired
+        try:
+            return await conn.transact(payload, remaining)
+        except RspTimeout as exc:
+            raise _Expired from exc
+        except RspUnexpectedStop as stop:
+            raise _Crash(stop.reply) from stop
+
+    async def _mem(self, conn: RspStream, address: int, length: int, halt: _Halt, budget: float) -> bytes:
+        out = b""
+        while length > 0:
+            count = min(length, MEM_READ_MAX)
+            reply = await self._timed(conn, f"m{address:x},{count:x}", halt, budget)
+            if is_stop_reply(reply):
+                raise _Crash(reply)
+            out += decode_memory(reply, count)
+            address += count
+            length -= count
+        return out
+
+    async def _detach(self, conn: RspStream, halt: _Halt, budget: float) -> None:
+        """``D`` with its reply checked; only ``OK`` clears ``halt.possibly``. Anything else closes the socket and is ``Unknown``."""
+        reply = await self._timed(conn, "D", halt, budget, floor=DETACH_FLOOR_S)
+        if is_stop_reply(reply):
+            raise _Crash(reply)
+        if reply != b"OK":
+            await self._drop()  # closing the socket makes Luma resume; no reply confirmed it
+            raise Unknown(Reason.INTERNAL, f"detach was not confirmed (answered {reply[:40]!r}); socket closed, the process may have been left halted")
+        halt.possibly = False
+
+    async def _release(self, halt: _Halt) -> bool:
+        """Cleanup, called in a shielded scope: a checked ``D`` if the connection has no request in flight, else close the socket.
+
+        True when a ``D`` reply confirmed the detach. Bounded by ``CLEANUP_BOUND_S``.
+        """
+        confirmed = False
+        conn = self._conn
+        if conn is not None and not conn.pending:
+            with anyio.move_on_after(CLEANUP_BOUND_S):
+                try:
+                    confirmed = await conn.transact("D", CLEANUP_BOUND_S) == b"OK"
+                except (RspError, OSError):
+                    confirmed = False
+        if confirmed:
+            halt.possibly = False
+        else:
+            await self._drop()
+        return confirmed
+
+    async def _fail_halted(self, exc: BaseException, name: str, halt: _Halt) -> BaseException:
+        """Bring a possibly halted target back and return what to raise (``exc`` itself when it stands). Runs shielded."""
+        with anyio.CancelScope(shield=True):
+            if isinstance(exc, _Expired):
+                return await self._after_expiry(name, anyio.current_time() - halt.started)
+            if isinstance(exc, _Crash):
+                return await self._crashed(name, exc.reply)
+            if isinstance(exc, (Unknown, Refused)) and not halt.possibly:
+                return exc
+            if isinstance(exc, Unknown):
+                return exc  # it already dropped the socket
+            if isinstance(exc, (RspError, OSError)):
+                await self._drop()
+                if halt.possibly:
+                    return Unknown(Reason.INTERNAL, f"GDB transport failed while {name} may have been halted: {exc}; socket closed, no re-check on a broken connection")
+                return GdbError(f"GDB transport failed during an operation on {name}: {exc}")
+            if not halt.possibly or await self._release(halt):
+                return exc
+            note = f"{name} may have been left halted: the detach could not be confirmed (socket closed)"
+            self.unconfirmed_halt = note
+            return Unknown(Reason.INTERNAL, note) if isinstance(exc, Exception) else exc
+
+    async def _halting(self, name: str, halt: _Halt, body: Callable[[], Awaitable[T]]) -> T:
+        """Run ``body`` (which sets ``halt.possibly`` before its first halting byte) with the cleanup on every exit path."""
+        self.unconfirmed_halt = None
+        try:
+            return await body()
+        except BaseException as exc:
+            failure = await self._fail_halted(exc, name, halt)
+            if failure is exc:
+                raise
+            raise failure from exc
+
+    async def _read_halted(
+        self, proc: ProcessInfo, address: int, length: int, build: tuple[int, bytes] | None, budget: float, *, leave_running: bool
+    ) -> bytes:
+        conn = self._conn
+        assert conn is not None  # _list just ensured it  # noqa: S101
+        halt = _Halt(anyio.current_time())
+        stamps: dict[str, float] = {}
+
+        async def body() -> bytes:
+            halt.possibly = True  # BEFORE the first byte of vAttach: Luma halts the process before it replies
+            reply = await self._timed(conn, f"vAttach;{proc.pid:x}", halt, budget)
+            if reply[:1] == b"E":
+                halt.possibly = False  # the stub said no: nothing was attached
+            if not is_stop_reply(reply):
+                raise GdbError(f"vAttach of {proc.name} refused: {reply[:40]!r}")
+            self._owned.add(normalise(proc.name))
+            if stop_signal(reply) != SIGTRAP:
+                raise _Crash(reply)
+            data = b""
+            problem: GdbError | None = None
+            try:
+                if build is not None:
+                    self._verify_build(await self._mem(conn, build[0], len(build[1]) + 1, halt, budget), build[1])
+                stamps["before"] = self._clock.wall()
+                data = await self._mem(conn, address, length, halt, budget)
+                stamps["after"] = self._clock.wall()
+            except RspReplyError as exc:
+                problem = GdbError(f"memory read of {proc.name} at {address:#x} failed: {exc}")
+            except BuildMismatch as exc:
+                problem = exc
+            if problem is None and leave_running:
+                await self._continue(conn, halt, budget)
+                self._attached = Attached(proc.pid, proc.name)
+            else:
+                await self._detach(conn, halt, budget)  # a failed read detaches too: the process must not stay halted
+            if problem is not None:
+                raise problem
+            return data
+
+        data = await self._halting(proc.name, halt, body)
+        self.last_read = ReadStamp(stamps["before"], stamps["after"], True, anyio.current_time() - halt.started)
+        return data
+
+    async def _continue(self, conn: RspStream, halt: _Halt, budget: float) -> None:
+        """``c``: its ack confirms the resume (the stop reply, if any, comes much later)."""
+        remaining = max(budget - (anyio.current_time() - halt.started), DETACH_FLOOR_S)
+        try:
+            await conn.send_only("c", remaining)
+        except RspTimeout as exc:
+            raise _Expired from exc
+        except RspUnexpectedStop as stop:
+            raise _Crash(stop.reply) from stop
+        halt.possibly = False
+
+    @staticmethod
+    def _verify_build(raw: bytes, expected: bytes) -> None:
+        got = raw.split(b"\0", 1)[0]
+        if got != expected:
+            raise BuildMismatch(
+                f"build id mismatch: the running process has {got.decode(errors='replace')!r}, boot.txt says {expected.decode(errors='replace')!r}"
+            )
+
+    async def _read_running(self, name: str, address: int, length: int, build: tuple[int, bytes] | None) -> bytes:
+        """A read of the process this connection left attached and continued; the build id is checked on every call."""
+        conn = self._conn
+        assert conn is not None  # noqa: S101
+        halt = _Halt(anyio.current_time())
+        chunks = math.ceil(length / MEM_READ_MAX) + (1 if build is not None else 0)
+        try:
+            early = await conn.poll_packet(STOP_DRAIN_S)
+            if early is not None and is_stop_reply(early):
+                raise _Crash(early)
+            if build is not None:
+                self._verify_build(await self._mem(conn, build[0], len(build[1]) + 1, halt, self._rsp_timeout * chunks), build[1])
+            wall_before = self._clock.wall()
+            data = await self._mem(conn, address, length, halt, self._rsp_timeout * chunks)
+        except _Crash as crash:
+            raise await self._crashed(name, crash.reply) from None
+        except BuildMismatch:
+            await self._drop()  # a mismatch never leaves a reusable attachment
+            raise
+        except (_Expired, RspError, OSError) as exc:
+            await self._drop()
+            raise GdbError(f"read of the continued process {name} failed: {exc}") from exc
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await self._drop()  # a cancel mid-request leaves the connection out of step
+            raise
+        self.last_read = ReadStamp(wall_before, self._clock.wall(), False, 0.0)
+        return data
+
+    async def _after_expiry(self, name: str, halt_s: float) -> BaseException:
+        """Close the socket (resumes the process), reconnect, and confirm via ``osdata`` that ``name`` still runs."""
+        await self._drop()
+        try:
+            _, found = await self._list()
+            present = self._unique(found, name) is not None
+        except (Refused, GdbError) as exc:
+            return Unknown(Reason.INTERNAL, f"halt budget exceeded after {halt_s:.2f} s; socket closed but the console could not be re-checked: {exc}")
+        if not present:
+            return Unknown(Reason.INTERNAL, f"{name} is gone after a halt of {halt_s:.2f} s")
+        return HaltExpired(halt_s, True)
+
+    async def _crashed(self, name: str, reply: bytes) -> BaseException:
+        """Release the connection FIRST, then save the stop reply; hand back ``Unknown`` (the gate latches) whatever the save does."""
+        await self._drop()
+        sig = stop_signal(reply)
+        try:
+            saved = f"saved to {self._save_stop_reply(name, reply)}"
+        except OSError as exc:
+            saved = f"could not be saved ({type(exc).__name__})"
+        return Unknown(Reason.TARGET_CRASHED, f"{name} stopped (signal {sig}) while attached; stop reply {reply.decode(errors='replace')!r} {saved}")
+
+    def _save_stop_reply(self, name: str, reply: bytes) -> Path:
+        info = self._run.current()
+        folder = Path(info.folder) if info is not None else state_dir() / "gdb-stop-replies"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"gdb-stop-reply-{normalise(name)}-{int(self._clock.wall())}.txt"
+        path.write_text(f"process={name}\nreply={reply.decode(errors='replace')}\n", encoding="utf-8")
+        return path
+
+    # ---- kill, launch -----------------------------------------------------------------------------------
+    async def _osdata_halted(self, conn: RspStream, halt: _Halt, budget: float) -> list[ProcessInfo]:
+        """The process table read while attached, under the remaining halt budget."""
+        remaining = budget - (anyio.current_time() - halt.started)
+        if remaining <= 0:
+            raise _Expired
+        try:
+            with anyio.fail_after(remaining):
+                text = await conn.osdata("processes", min(self._rsp_timeout, remaining))
+        except (TimeoutError, RspTimeout) as exc:
+            raise _Expired from exc
+        except RspUnexpectedStop as stop:
+            raise _Crash(stop.reply) from stop
+        return [ProcessInfo(pid, name) for pid, name in parse_processes(text)]
+
+    async def kill(self, target: str) -> bool:
+        """Terminate manifest process ``target`` (``k``); only one this server attached or launched. True when it is gone.
+
+        Needs BOTH ``gdb_attach`` and ``gdb_kill`` (kill attaches). After ``vAttach`` the pid is re-checked in
+        ``osdata`` (same name, still the only one, not denied) right before ``k``. An empty ``k`` reply is not
+        success. False when the process is still listed after ``k`` (the client detached, reply checked).
+        """
+        manifest = self.resolve_target(target)
+        self._require_flag("gdb_attach")
+        self._require_flag("gdb_kill")
+        name = manifest.process_name
+        if normalise(name) not in self._owned:
+            raise Refused(Reason.BAD_ARGUMENT, f"{name} was not attached or launched by this server")
+        async with self._lock:
+            await self._drop()
+            conn, found = await self._list()
+            match = self._unique(found, name)
+            if match is None:
+                self._owned.discard(normalise(name))
+                return True
+            if is_denied(match.name):
+                raise Refused(Reason.BAD_ARGUMENT, f"{match.name!r} is on the never-attach list")
+            budget = self._calibration.param("halt_budget_s")
+            halt = _Halt(anyio.current_time())
+
+            async def body() -> None:
+                halt.possibly = True  # BEFORE the first byte of vAttach
+                reply = await self._timed(conn, f"vAttach;{match.pid:x}", halt, budget)
+                if reply[:1] == b"E":
+                    halt.possibly = False
+                if not is_stop_reply(reply):
+                    raise GdbError(f"vAttach of {name} refused: {reply[:40]!r}")
+                now = await self._osdata_halted(conn, halt, budget)
+                named = [p for p in now if normalise(p.name) == normalise(name)]
+                if len(named) != 1 or named[0].pid != match.pid or is_denied(named[0].name):
+                    await self._detach(conn, halt, budget)
+                    raise GdbError(f"pid {match.pid} is no longer {name} (pid reused); nothing was killed, target detached")
+                answer = await self._timed(conn, "k", halt, budget)
+                if answer == b"OK" or answer[:1] in (b"W", b"X"):
+                    halt.possibly = False  # the process is terminated: there is nothing left to resume
+                    return
+                await self._detach(conn, halt, budget)
+                raise GdbError(f"kill of {name}: k answered {answer[:40]!r} (not supported or refused); nothing was killed, target detached")
+
+            await self._halting(name, halt, body)
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"k of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return True
+            if self._conn is conn:  # still the attached connection: release it, reply checked
+                again = _Halt(anyio.current_time(), possibly=True)
+                await self._halting(name, again, lambda: self._detach(conn, again, budget))
+            return False
+
+    async def launch(self) -> ProcessInfo:
+        """Start the test app (``vRun``), let it run and wait until it is in the process list.
+
+        Needs ``gdb_launch_vrun`` (``vRun`` is not an attach, so not ``gdb_attach``). OK only when the app appears
+        within ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
+        """
+        self._require_flag("gdb_launch_vrun")
+        manifest = self._manifests.for_process(TEST_APP_NAME)
+        if manifest is None or manifest.title_id.upper() != TEST_APP_TITLE_ID:
+            raise Refused(Reason.BAD_ARGUMENT, "the test app has no manifest with the expected title id")
+        async with self._lock:
+            await self._drop()
+            conn, found = await self._list()
+            if self._unique(found, TEST_APP_NAME) is not None:
+                raise Refused(Reason.BAD_ARGUMENT, f"{TEST_APP_NAME} is already running")
+            timeout = self._rsp_timeout
+            args = ";".join(a.encode().hex() for a in (TEST_APP_TITLE_ID, SD_MEDIA))
+            halt = _Halt(anyio.current_time())
+
+            async def body() -> None:
+                halt.possibly = True  # BEFORE the first byte of vRun: the new process starts halted at its entry
+                reply = await self._timed(conn, f"vRun;{args}", halt, timeout)
+                if reply[:1] == b"E":
+                    halt.possibly = False
+                if not is_stop_reply(reply):
+                    raise GdbError(f"vRun refused: {reply[:40]!r}")
+                self._owned.add(normalise(TEST_APP_NAME))
+                await self._detach(conn, halt, timeout)
+
+            await self._halting(TEST_APP_NAME, halt, body)
+            return await self._await_listed(timeout)
+
+    async def _await_listed(self, timeout: float) -> ProcessInfo:
+        """Poll ``osdata`` until the launched app is listed (exactly once), else ``Unknown`` + latch."""
+        deadline = anyio.current_time() + LAUNCH_APPEAR_FACTOR * timeout
+        while True:
+            try:
+                _, after = await self._list()
+                proc = self._unique(after, TEST_APP_NAME)
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"vRun succeeded but the process list could not be read: {exc}") from exc
+            if proc is not None:
+                return proc
+            if anyio.current_time() >= deadline:
+                raise Unknown(Reason.INTERNAL, f"vRun succeeded but {TEST_APP_NAME} never appeared in the process list")
+            await anyio.sleep(LAUNCH_POLL_S)
+
+    # ---- clock refresh --------------------------------------------------------------------------------
+    async def clock_refresh_values(self) -> tuple[int, int, ReadStamp]:
+        """Read the test app's ``g_frame`` and ``g_ms`` (one 8-byte read when adjacent); returns (g_frame, g_ms, stamp)."""
+        self._require_flag("gdb_attach")
+        manifest = self.resolve_target(TEST_APP_NAME)
+        boot = await self._boot(manifest)
+        frame_symbol = manifest.frame_symbol or "g_frame"
+        build = self._build_check(manifest, boot)
+        budget = self._halt_budget(8, build_read=build is not None)
+        frame_at = self._address(manifest, boot, frame_symbol, 4)
+        ms_at = self._address(manifest, boot, "g_ms", 4)
+        if ms_at == frame_at + 4:
+            raw = await self._read_checked(manifest, frame_at, 8, build, budget)
+            stamp = self._stamp()
+            return int.from_bytes(raw[:4], "little"), int.from_bytes(raw[4:], "little"), stamp
+        frame_raw = await self._read_checked(manifest, frame_at, 4, build, budget)
+        ms_raw = await self._read_checked(manifest, ms_at, 4, build, budget)
+        return int.from_bytes(frame_raw, "little"), int.from_bytes(ms_raw, "little"), self._stamp()
+
+    def _stamp(self) -> ReadStamp:
+        if self.last_read is None:
+            raise GdbError("no read stamp")
+        return self.last_read

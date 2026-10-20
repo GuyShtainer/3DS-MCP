@@ -12,13 +12,18 @@ from threeds_mcp.server.facade import FileInfo
 
 SHOT_DIR = "sdmc:/luma/screenshots"
 BOOT_PATH = "sdmc:/3ds-mcp/testapp/boot.txt"
+# the real format: one block per start of the app, the LAST block is the running build (every line newline-terminated)
+BOOT_TEXT = (
+    "build_id=OLDBUILD\nstart_ms=1\ng_frame_addr=0x200000\ng_ms_addr=0x200004\ng_build_id_addr=0x210000\n\n"
+    "build_id=TESTBUILD1\nstart_ms=2\ng_frame_addr=0x100000\ng_ms_addr=0x100004\ng_build_id_addr=0x110000\n\n"
+)
 
 
 class FakeFiles:
     """``files`` is the card; ``own_shots`` the stems this run created."""
 
     def __init__(self) -> None:
-        self.files: dict[str, bytes] = {BOOT_PATH: b"build-id: TESTBUILD1\n"}
+        self.files: dict[str, bytes] = {BOOT_PATH: BOOT_TEXT.encode()}
         self.own_shots: set[str] = set()
         self.deleted: list[str] = []
 

@@ -295,6 +295,7 @@ class Manifest:
     writable: tuple[str, ...] = ()
     build_id_symbol: str = ""
     frame_symbol: str = ""
+    regions: tuple[tuple[int, int], ...] = ()  # (start, length) of the memory a read may touch; lane W1 fills it from the ELF
 
 
 class ManifestsFacade(Protocol):
