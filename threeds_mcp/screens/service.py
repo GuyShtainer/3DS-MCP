@@ -35,6 +35,7 @@ from threeds_mcp.screens.closedcheck import (
 from threeds_mcp.screens.aprobe import AProbeResult, run_a_probe
 from threeds_mcp.screens.context import (
     FBI_CONTEXTS,
+    FBI_MAIN_0,
     HOME,
     HOME_CLOSE_PROMPT,
     TEST_APP,
@@ -58,6 +59,7 @@ DEFAULT_FRAME_SYMBOL = "g_frame"
 GFRAME = "g_frame"
 TEST_APP_QUESTION = "Is the test app in front?"
 HOME_QUESTION = "Is the console on the HOME menu?"
+FBI_MAIN_0_QUESTION = "Was FBI just started from HOME, on its main menu with the cursor on the first item?"
 CONFIRM = "confirm"
 DEFERRED = "deferred"
 Provider = Literal["g_frame", "confirm", "deferred"]
@@ -203,7 +205,18 @@ class Screens:
                 raise Refused(Reason.CONTEXT_UNKNOWN, f"HOME menu not confirmed ({answer.detail})")
             console.context.set(HOME, CONFIRM)
             return await self._settle_menu_by_question(session, console.context.current())
-        raise Refused(Reason.BAD_ARGUMENT, f"unknown context {name!r}; use test_app or home")
+        if name == FBI_MAIN_0:
+            if FBI_MAIN_0 not in self.shot_context_names():
+                raise Refused(Reason.FLAG_OFF, f"the {FBI_MAIN_0} context needs {FBI_MAIN_0} in the shot_contexts flag")
+            answer = await ConfirmCheck(console.guard, FBI_MAIN_0_QUESTION, self._confirm_bound()).check(session.spec.name)
+            if answer.verdict is not Verdict.YES:
+                console.context.invalidate()
+                raise Refused(Reason.CONTEXT_UNKNOWN, f"FBI's main menu not confirmed ({answer.detail})")
+            console.context.set(FBI_MAIN_0, CONFIRM)
+            return await self._settle_menu_by_question(session, console.context.current())
+        if name in FBI_CONTEXTS:
+            raise Refused(Reason.BAD_ARGUMENT, f"{name} is entered by the install and launch steps, never set by hand; use {FBI_MAIN_0}")
+        raise Refused(Reason.BAD_ARGUMENT, f"unknown context {name!r}; use test_app, home or {FBI_MAIN_0}")
 
     async def confirm_menu_closed(self, session: GateSession, *, tool: str) -> bool:
         """The guard question (PLAN 3.1): "Is the Rosalina menu closed?". True only on an explicit yes; it does not

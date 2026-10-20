@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from threeds_mcp.gdb.policy import is_denied
-from threeds_mcp.files.paths import MAX_PATH_CHARS, SCHEME, PathError, canonical, key as path_key
+from threeds_mcp.files.paths import IMAGE_EXTENSIONS, MAX_PATH_CHARS, SCHEME, PathError, canonical, key as path_key
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -66,10 +66,7 @@ MAX_SAVE_COPY_KIB = 64 * 1024  # 64 MiB of save copy at most
 MAX_BOOT_MS = 120_000
 MAX_QUIET_MS = 60_000
 # Entries of these lists are read or checked by the server; a game image or install file is never one of them.
-_IMAGE_EXTENSIONS = (
-    ".nds", ".gba", ".gb", ".gbc", ".3ds", ".cci", ".cia", ".3dsx", ".app", ".cxi", ".elf", ".dsi", ".srl",
-    ".sfc", ".smc", ".z64", ".n64", ".v64", ".nes", ".sms", ".gg", ".rom", ".zip", ".7z", ".rar", ".nsp", ".xci",
-)  # fmt: skip
+_IMAGE_EXTENSIONS = IMAGE_EXTENSIONS
 _NO_IMAGE_LISTS = ("saves", "optional_saves", "logs", "backup", "transient")
 _SYMBOL_KEYS = frozenset({"size", "address"})
 _MEDIA = frozenset({"sdmc", "gamecard"})
@@ -379,4 +376,13 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "build_id_symbol": model.build_id_symbol,
         "frame_symbol": model.frame_symbol,
         "regions": regions,
+        "kill_safe": model.kill_safe,
+        "transient": model.transient,
+        "install_proof": model.install_proof,
+        "boot_ms": model.boot_ms,
+        "quiet_ms": model.quiet_ms,
+        "save_size": model.save_size,
+        "optional_saves": model.optional_saves,
+        "backup": model.backup,
+        "save_copy_kib": model.save_copy_kib,
     }

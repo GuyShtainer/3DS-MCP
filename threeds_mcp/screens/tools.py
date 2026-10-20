@@ -40,6 +40,10 @@ from threeds_mcp.server.registry import REPLY_BUDGET_BYTES
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 
+ContextName = Literal[
+    "test_app", "home", "fbi_main_0", "fbi_main_11", "fbi_remote_install_0", "fbi_receive_urls", "fbi_install_prompt",
+    "fbi_installing", "fbi_done", "fbi_main_6", "fbi_titles", "fbi_title_action", "fbi_launch_prompt",
+]  # the contexts of PLAN 4.1; a test pins the FBI part to context.FBI_CONTEXTS
 WAIT_MIN_INTERVAL_S = 1.0  # between the starts of two polling shots
 WAIT_DEFAULT_TIMEOUT_S = 30.0
 CHANGE_THRESHOLD = 6.0  # mean absolute per-channel difference that counts as "the region changed"
@@ -104,10 +108,13 @@ def build_screen_specs(
         seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else WAIT_DEFAULT_TIMEOUT_S
         return wait_for_budget(min(max(seconds, 1.0), WAIT_FOR_MAX_S))
 
-    async def n3ds_context(session: GateSession, name: Literal["test_app", "home"]) -> ToolResult:
+    async def n3ds_context(session: GateSession, name: ContextName) -> ToolResult:
         """Tell the server what is in front of the console, verified without a screenshot.
         test_app: the test app's process is running and its frame counter advances (or, without gdb_attach,
         you confirm in the guard window). home: you confirm in the guard window; needs the home_navigation flag.
+        fbi_main_0: you confirm in the guard window that FBI was just started, main menu, cursor on the first item;
+        needs fbi_main_0 in the shot_contexts flag. The other fbi_* names are entered by the install and launch
+        steps, never set by hand (REFUSED).
         A screenshot is refused until a context is set; any other input or any latch drops it to unknown."""
         state = await screens.bootstrap(session, name)
         return ok(f"context {state.name} verified by {state.how}", name=state.name, how=state.how)

@@ -128,7 +128,7 @@ class UnbuiltContext:
         """Always unknown."""
         return ContextState()
 
-    def note_input(self, buttons: Sequence[str]) -> None:
+    def note_input(self, buttons: Sequence[str], origin: Any = "tool") -> None:
         """Ignored."""
 
     def set(self, name: str, how: str) -> None:
@@ -136,6 +136,54 @@ class UnbuiltContext:
 
     def invalidate(self) -> None:
         """Nothing to drop."""
+
+    def admit(self, buttons: Sequence[str], origin: Any) -> None:
+        """Fail closed like ``require_closed``: no tracker, so no input is ever admitted."""
+        from threeds_mcp.server.results import Reason, Refused
+
+        raise Refused(Reason.MENU_UNPROVEN, "no context tracker is built")
+
+    def menu(self) -> Any:
+        """No tracker: the menu is never proven closed."""
+        _nope("the context tracker")
+
+    def defer(self, reason: str) -> None:
+        """Ignored."""
+
+    def settle_menu(self, effect: str, *, launched_here: bool = False) -> bool:
+        """Nothing settles."""
+        return False
+
+    def arm_tail(self) -> None:
+        """Ignored."""
+
+    def disarm_tail(self) -> None:
+        """Ignored."""
+
+    def expect(self, name: str) -> None:
+        """Ignored."""
+
+    def prove(self, name: str, template_id: str) -> None:
+        """Ignored."""
+
+    def note_template(self, name: str, template_id: str, matched: bool) -> None:
+        """Ignored."""
+
+    def note_aprobe(self, bmp: bool) -> None:
+        """Ignored."""
+
+    def last_template(self) -> Any:
+        """None."""
+        return None
+
+    def require_closed(self) -> None:
+        """Fail closed: the menu is never proven closed."""
+        from threeds_mcp.server.results import Reason, Refused
+
+        raise Refused(Reason.MENU_UNPROVEN, "no context tracker is built")
+
+    def note_process_change(self, name: str, appeared: bool, *, launched_here: bool = False) -> None:
+        """Ignored."""
 
 
 class UnbuiltManifests:

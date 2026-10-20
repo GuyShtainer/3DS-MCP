@@ -11,6 +11,7 @@ import anyio
 import pytest
 
 from tests.fakes.e2e import EDGES, calibration_toml, data_of, e2e_server, write_state
+from tests.test_install_cia import TEST_TITLE, build_cia
 from threeds_mcp.config import state_dir
 from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
 
@@ -19,24 +20,45 @@ pytestmark = pytest.mark.anyio
 OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
 # called end to end in tests/test_e2e_screens.py (lane V's menu model); n3ds_camera_frame is not registered (flag off)
 SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
-LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release"}  # not gated: no transcript line
+LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect"}  # not gated: no transcript line
 
 
-async def accept_testapp(rig) -> None:
+async def accept_testapp(rig, name: str = "testapp") -> None:
     async with anyio.create_task_group() as tg:
         tg.start_soon(rig.answer, "y")
-        text = await rig.call("n3ds_manifest_accept", name="testapp")
+        text = await rig.call("n3ds_manifest_accept", name=name)
     assert text.startswith("OK"), text
+
+
+SAVE_PATH = "sdmc:/3ds-mcp/saveapp/a.sav"
+SAVE_BYTES = bytes(range(256)) * 20  # 5120 bytes
+SAVE_MANIFEST = f"""title = "SAVEAPP"
+title_id = "000400000F3DE7AA"
+process_name = "SAVEAPP"
+saves = ["{SAVE_PATH}"]
+optional_saves = ["sdmc:/3ds-mcp/saveapp/b.sav"]
+save_copy_kib = 64
+"""  # a made-up second app whose saves the stub card holds
+
+
+def write_save_app() -> None:
+    folder = state_dir() / "manifests"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "saveapp.toml").write_text(SAVE_MANIFEST, encoding="utf-8")
 
 
 async def test_every_console_tool_once_over_stdio(isolated_env):
     write_state(calibration=calibration_toml())
+    write_save_app()
     async with e2e_server() as rig:
+        rig.vfile.files[SAVE_PATH] = SAVE_BYTES
+        rig.vfile.dirs.add("sdmc:/3ds-mcp/saveapp")
         status = await rig.call("n3ds_status")
         assert status.startswith("OK") and '"inert": false' in status, status
         assert (await rig.call("n3ds_now")).startswith("OK")
         assert (await rig.call("n3ds_stopwatch", action="start")).startswith("OK")
         await accept_testapp(rig)
+        await accept_testapp(rig, "saveapp")
         started = await rig.call("n3ds_run_start", label="e2e")
         assert started.startswith("OK"), started
         folder = data_of(started)["folder"]
@@ -72,6 +94,21 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
         text = await rig.call("n3ds_kill", target="testapp")
         assert text.startswith("OK"), text
+        text = await rig.call("n3ds_save_copy", app="testapp")  # the app is gone after the kill (the test app has no saves)
+        assert text.startswith("OK") and "0 of 0" in text, text
+        text = await rig.call("n3ds_save_copy", app="saveapp")  # a real save through the wired tool, facade and gate
+        copied = data_of(text)
+        assert text.startswith("OK") and "1 of 2" in text and copied["total_bytes"] == len(SAVE_BYTES), text
+        by_path = {row["path"]: row for row in copied["files"]}
+        assert by_path[SAVE_PATH]["status"] == "copied" and by_path[SAVE_PATH]["sha1"]
+        assert by_path["sdmc:/3ds-mcp/saveapp/b.sav"]["status"] == "missing_optional"
+        assert next(Path(copied["folder"]).glob("00-a.sav")).read_bytes() == SAVE_BYTES
+        cia = f"{folder}/synthetic.cia"
+        with open(cia, "wb") as handle:
+            handle.write(build_cia(save_size=0x20000))
+        text = await rig.call("n3ds_cia_inspect", path=cia)
+        facts = data_of(text)
+        assert text.startswith("OK") and facts["title_id"] == f"{TEST_TITLE:016X}" and facts["save_size"] == 0x20000, text
         text = await rig.call("n3ds_launch")
         assert text.startswith("OK"), text
         text = await rig.call("n3ds_home")
@@ -91,8 +128,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
     lines = [json.loads(line) for line in (Path(folder) / "transcript.jsonl").read_text().splitlines()]
     recorded = [line.get("tool") for line in lines if line.get("tool")]
     console_calls = [tool for tool in rig.calls if tool not in LOCAL_TOOLS]
-    # every gated call in order, from run_start on (manifest_accept came before the run; run_end closes it)
-    assert recorded == console_calls[1:-1], recorded
+    # every gated call in order, from run_start on (the two manifest_accepts came before the run; run_end closes it)
+    assert recorded == console_calls[2:-1], recorded
 
 
 def runs_of(packets: list[bytes]) -> list[bytes]:
@@ -273,3 +310,33 @@ async def test_a_guard_killed_mid_play_gets_a_direct_neutral_and_a_pending_latch
     after_kill = [packet for t, packet in timed if t > killed[0]]
     assert after_kill and set(after_kill) == {NEUTRAL_PACKET}, "the server's own neutral did not arrive"
     assert any(path.name.startswith("latch") for path in state_dir().iterdir()), sorted(p.name for p in state_dir().iterdir())
+
+
+async def test_cia_inspect_over_stdio_on_a_synthetic_cia(isolated_env):
+    """Wiring slice 1: the tool is listed, local (no gate, no run needed) and reports the CIA's facts and its refusals."""
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        listed = {tool.name for tool in (await rig.session.list_tools()).tools}
+        assert {"n3ds_cia_inspect", "n3ds_save_copy"} <= listed
+        good = isolated_env / "good.cia"
+        good.write_bytes(build_cia(save_size=0x20000))
+        text = await rig.call("n3ds_cia_inspect", path=str(good))
+        facts = data_of(text)
+        assert text.startswith("OK") and facts["title_id"] == f"{TEST_TITLE:016X}" and facts["save_size"] == 0x20000, text
+        assert facts["cia_size"] == good.stat().st_size and facts["nocrypto"] is True
+        await accept_testapp(rig)
+        other = isolated_env / "other.cia"
+        other.write_bytes(build_cia(0x000400000F3DE701))
+        text = await rig.call("n3ds_cia_inspect", path=str(other), app="testapp")
+        assert text.startswith("REFUSED title_mismatch"), text
+        text = await rig.call("n3ds_cia_inspect", path=str(good), app="testapp")
+        assert text.startswith("OK"), text
+        bad = isolated_env / "bad.cia"
+        bad.write_bytes(b"not a cia" * 10)
+        assert (await rig.call("n3ds_cia_inspect", path=str(bad))).startswith("REFUSED cia_invalid")
+        enc = isolated_env / "enc.cia"
+        enc.write_bytes(build_cia(encrypted=True))
+        assert (await rig.call("n3ds_cia_inspect", path=str(enc))).startswith("REFUSED cia_encrypted")
+        # a local tool sends nothing to the console: no input packet, no latch
+        assert not rig.ir.snapshot()
+        assert '"set": false' in await rig.call("n3ds_status")

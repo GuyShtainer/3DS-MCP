@@ -18,9 +18,9 @@ import anyio.to_thread
 
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import basename
-from threeds_mcp.files.savecopy import deadline_s, manifest_paths, save_copy
+from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
-from threeds_mcp.server.deadlines import ToolBudget, transfer_budget
+from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, transfer_budget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok
@@ -146,8 +146,11 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         if manifest is None:
             return transfer_budget()
         required, optional = manifest_paths(manifest)
-        bound = int(getattr(manifest, "save_copy_kib", 0)) * 1024
-        return ToolBudget.of(deadline_s(bound, files.cap_bytes, len(required) + len(optional)))
+        bound = int(manifest.save_copy_kib) * 1024
+        wanted = deadline_s(bound, files.cap_bytes, len(required) + len(optional))
+        if wanted > SAVE_COPY_MAX_DEADLINE_S:
+            return transfer_budget()  # the body refuses (SAVE_TOO_LARGE) before anything is sent; the lease is not the problem
+        return ToolBudget.of(wanted)
 
     async def n3ds_save_copy(session: GateSession, app: str) -> ToolResult:
         """Copy an app's save files (the manifest's saves, optional_saves and backup, nothing else) from the SD card
@@ -159,6 +162,7 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         manifest = console.manifests.get(app)
         if manifest is None:
             raise Refused(Reason.BAD_ARGUMENT, f"no manifest called {app!r}")
+        check_fits_a_lease(manifest, files.cap_bytes)
         info = console.run.current()
         if info is None or not Path(info.folder).is_dir():
             raise Refused(Reason.BAD_ARGUMENT, "save copy needs an open run folder to copy into; start a run first")
@@ -170,7 +174,7 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
             return manifest.process_name.casefold()[:8] in names
 
         if await running():
-            raise Refused(getattr(Reason, "APP_RUNNING", Reason.BAD_ARGUMENT), f"APP_RUNNING: {app} is running; close it first")
+            raise Refused(Reason.APP_RUNNING, f"APP_RUNNING: {app} is running; close it first")
         try:
             result = await save_copy(files, manifest, Path(info.folder), cap_bytes=files.cap_bytes)
         except FilesFailed as exc:
@@ -178,7 +182,7 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         if await running():  # started during the copy: the files may be a mix of two states
             shutil.rmtree(result.folder, ignore_errors=True)
             return failed(
-                getattr(Reason, "FILES_CHANGED", Reason.INTERNAL),
+                Reason.FILES_CHANGED,
                 f"FILES_CHANGED: {app} started during the save copy; the copy was discarded",
             )
         rows = [

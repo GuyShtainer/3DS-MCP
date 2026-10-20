@@ -313,7 +313,7 @@ class SdFiles:
         """The vFile ``stat`` size of ``path`` (advisory, never an allowance); None when it does not exist."""
         canon = self._canon(path)
         await self.records.refresh()
-        if not self.policy.can_stat(canon):
+        if not self.policy.can_stat_size(canon):
             raise self._deny(canon, "stat")
         return await self._thread(self._stat_size_sync, canon)
 

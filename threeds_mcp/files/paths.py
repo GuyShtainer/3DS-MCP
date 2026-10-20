@@ -89,3 +89,15 @@ def parent(canon: str) -> str:
 def basename(canon: str) -> str:
     """Return the last segment."""
     return canon.rsplit("/", 1)[1]
+
+
+# A game image or install file is never read, checked or listed, whatever manifest list covers its directory.
+IMAGE_EXTENSIONS = (
+    ".nds", ".gba", ".gb", ".gbc", ".3ds", ".cci", ".cia", ".3dsx", ".app", ".cxi", ".elf", ".dsi", ".srl",
+    ".sfc", ".smc", ".z64", ".n64", ".v64", ".nes", ".sms", ".gg", ".rom", ".zip", ".7z", ".rar", ".nsp", ".xci",
+)  # fmt: skip
+
+
+def is_image_path(canon: str) -> bool:
+    """True when the path (a trailing ``/`` ignored) ends in a game-image or package extension, case-insensitively."""
+    return canon.rstrip("/").casefold().endswith(IMAGE_EXTENSIONS)

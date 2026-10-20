@@ -373,6 +373,16 @@ class Manifest:
     build_id_symbol: str = ""
     frame_symbol: str = ""
     regions: tuple[tuple[int, int], ...] = ()  # (start, length) of the memory a read may touch; lane W1 fills it from the ELF
+    # Phase 2 (lanes B/C/E); the defaults are the schema's
+    kill_safe: bool = False
+    transient: tuple[str, ...] = ()
+    install_proof: str = "fbi_notify"
+    boot_ms: int = 6000
+    quiet_ms: int = 0
+    save_size: int = 0
+    optional_saves: tuple[str, ...] = ()
+    backup: tuple[str, ...] = ()
+    save_copy_kib: int = 0
 
 
 class ManifestsFacade(Protocol):
@@ -454,6 +464,10 @@ class CalibrationFacade(Protocol):
 
     def flag(self, name: str) -> bool:
         """True only for a cleared flag."""
+        ...
+
+    def flag_list(self, name: str) -> tuple[str, ...]:
+        """The list a cleared flag carries (``shot_contexts`` contexts, ``menu_inert_keys`` keys); empty when off."""
         ...
 
     def accepted_luma(self) -> tuple[str, ...]:

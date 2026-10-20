@@ -32,6 +32,9 @@ from threeds_mcp.fence import store
 MAX_STDIN_BYTES = 1024 * 1024
 EVENT = "PreToolUse"
 
+# LOCAL tools that never reach the console and only read a regular file of the host: a sub-agent may call them
+# (PLAN 7.1). The name is the part after ``mcp__<server>__``. Every other n3ds_ tool is refused to a sub-agent.
+SUB_AGENT_OK = frozenset({"n3ds_cia_inspect"})
 DENY_SUB_AGENT = "3ds-mcp fence: the console may only be driven by the main Claude Code agent, not a sub-agent."
 DENY_BAD_INPUT = "3ds-mcp fence: the hook input was not understood, so the call is blocked."
 DENY_TOO_BIG = "3ds-mcp fence: the hook input was too large, so the call is blocked."
@@ -41,6 +44,15 @@ DENY_LOG = "3ds-mcp fence: the allow record could not be written, so the call is
 
 def _reject_constant(name: str) -> Any:
     raise ValueError(f"non-finite number {name}")
+
+
+def _sub_agent_ok(tool_name: str) -> bool:
+    """True for ``mcp__<server>__<tool>`` where ``<tool>`` is in ``SUB_AGENT_OK``. ``tool_name`` is the UNCLIPPED name:
+    a name longer than the log's clip is never exempt (its clipped prefix could read like the exempt tool)."""
+    if len(tool_name) > store.MAX_FIELD_CHARS:
+        return False
+    parts = tool_name.split("__")
+    return len(parts) == 3 and parts[0] == "mcp" and bool(parts[1]) and parts[2] in SUB_AGENT_OK
 
 
 def _decide(raw: bytes) -> tuple[bool, str, str, str | None, list[str]]:
@@ -58,7 +70,7 @@ def _decide(raw: bytes) -> tuple[bool, str, str, str | None, list[str]]:
     tool_text = store.clip(tool) if isinstance(tool, str) else ""
     use_id = payload.get("tool_use_id")
     use_id_text = store.clip(use_id) if isinstance(use_id, str) and use_id else None
-    if "agent_id" in payload:
+    if "agent_id" in payload and not (event == EVENT and _sub_agent_ok(tool if isinstance(tool, str) else "")):
         return False, DENY_SUB_AGENT, tool_text, use_id_text, keys
     if event != EVENT or not tool_text:
         return False, DENY_BAD_INPUT, tool_text, use_id_text, keys

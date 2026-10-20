@@ -34,6 +34,8 @@ from threeds_mcp.config import state_dir
 
 CALIBRATION_FILE = "calibration.toml"
 _LUMA_RE = re.compile(r"v\d+\.\d+(?:\.\d+)?", re.ASCII)
+_CONTEXT_RE = re.compile(r"[a-z0-9_]{1,40}(?::[A-Za-z0-9_.\-]{1,40})?", re.ASCII)
+_LIST_KEY = {"tested_luma": "versions", "shot_contexts": "contexts", "menu_inert_keys": "keys"}
 _CLEARED_RE = re.compile(r"RESULTS\.md (\d{4}-\d{2}-\d{2})", re.ASCII)
 
 
@@ -89,6 +91,8 @@ FLAG_NAMES: tuple[str, ...] = (
     "camera_closed_check",
     "attach_foreign",
     "tested_luma",
+    "menu_inert_keys",  # Phase 2: the buttons that do nothing while the Rosalina menu may be open (`keys`)
+    "vrun_under_menu_pauses",  # Phase 2: a new process's frame counter is trusted under a deferred menu
 )
 
 
@@ -100,6 +104,8 @@ class FlagState:
     cleared: str = ""
     note: str = ""
     versions: tuple[str, ...] = ()  # tested_luma only: the Luma versions RESULTS.md cleared
+    keys: tuple[str, ...] = ()  # menu_inert_keys only: the button names RESULTS.md cleared as inert under the menu
+    contexts: tuple[str, ...] = ()  # shot_contexts only: the contexts (besides test_app and home) a shot is cleared in
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,14 @@ class Calibration:
         """Return True only when flag ``name`` is cleared on (KeyError for an unknown one)."""
         return self._flags[name].on
 
+    def flag_list(self, name: str) -> tuple[str, ...]:
+        """The list a cleared flag carries: ``contexts`` of ``shot_contexts``, ``keys`` of ``menu_inert_keys``,
+        ``versions`` of ``tested_luma``; empty when the flag is off or carries none (KeyError for an unknown flag)."""
+        state = self._flags[name]
+        if not state.on:
+            return ()
+        return {"shot_contexts": state.contexts, "menu_inert_keys": state.keys, "tested_luma": state.versions}.get(name, ())
+
     def accepted_luma(self) -> tuple[str, ...]:
         """Return the Luma versions the gate accepts: v13.4, plus the ``tested_luma`` flag's ``versions`` when cleared."""
         state = self._flags["tested_luma"]
@@ -158,7 +172,8 @@ class Calibration:
             "reason": self.reason,
             "digest": self.digest,
             "params": {n: {"value": v.value, "source": v.source} for n, v in self._params.items()},
-            "flags": {n: {"on": f.on, "cleared": f.cleared, "note": f.note, "versions": list(f.versions)}
+            "flags": {n: {"on": f.on, "cleared": f.cleared, "note": f.note, "versions": list(f.versions),
+                          "keys": list(f.keys), "contexts": list(f.contexts)}
                       for n, f in self._flags.items()},
         }
 
@@ -235,10 +250,24 @@ def _valid_stamp(text: str) -> bool:
     return True
 
 
+def _read_names(flag: str, field_name: str, raw: dict, pattern: re.Pattern[str] | None, *, required: bool) -> tuple[str, ...]:
+    """A flag's list of names: ``contexts`` match ``pattern``; ``keys`` (pattern None) are button names."""
+    from threeds_mcp.buttons import BUTTONS  # late: keeps the calibration module import-light
+
+    values = raw.get(field_name, [] if not required else None)
+    if not isinstance(values, list) or (required and not values) or len(values) > 64:
+        raise CalibrationError(f"flag {flag} needs {field_name} = [...] (a list of at most 64 names{', not empty' if required else ''})")
+    for value in values:
+        ok = isinstance(value, str) and (value in BUTTONS if pattern is None else pattern.fullmatch(value) is not None)
+        if not ok:
+            raise CalibrationError(f"flag {flag}: {field_name} entry {value!r} is not a valid name")
+    return tuple(dict.fromkeys(values))
+
+
 def _read_flag(name: str, raw: object) -> FlagState:
     if not isinstance(raw, dict):
         raise CalibrationError(f"flag {name!r} must be a table with `on` and `cleared`")
-    allowed = {"on", "cleared", "versions"} if name == "tested_luma" else {"on", "cleared"}
+    allowed = {"on", "cleared"} | ({_LIST_KEY[name]} if name in _LIST_KEY else set())
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise CalibrationError(f"flag {name!r} has unknown keys {unknown}")
@@ -249,6 +278,10 @@ def _read_flag(name: str, raw: object) -> FlagState:
         return FlagState(False, str(cleared) if isinstance(cleared, str) else "", note)
     if not isinstance(cleared, str) or not _valid_stamp(cleared):
         return FlagState(False, "", 'on = true without cleared = "RESULTS.md <yyyy-mm-dd>": off')
+    if name == "shot_contexts":
+        return FlagState(True, cleared, "", contexts=_read_names(name, "contexts", raw, _CONTEXT_RE, required=False))
+    if name == "menu_inert_keys":
+        return FlagState(True, cleared, "", keys=_read_names(name, "keys", raw, None, required=True))
     if name != "tested_luma":
         return FlagState(True, cleared, "")
     versions = raw.get("versions")

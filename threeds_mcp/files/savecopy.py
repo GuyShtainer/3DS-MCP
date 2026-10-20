@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import shutil
 import time
@@ -24,23 +23,18 @@ from typing import Any, Literal, Protocol
 
 from threeds_mcp.files.paths import basename
 from threeds_mcp.files.service import FilesFailed
-from threeds_mcp.server.deadlines import TRANSFER_DEADLINE_S
+from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, SAVE_COPY_PER_FILE_S, save_copy_deadline_s
 from threeds_mcp.server.results import Reason, Refused
 
 FOLDER_NAME = "save-copy"
 EXISTS_BATCH = 16  # SdFiles.MAX_STAT_BATCH
-PER_FILE_EXTRA_S = 10.0  # stat, open and close round trips of one file (PLAN 5.6 deadline)
+PER_FILE_EXTRA_S = SAVE_COPY_PER_FILE_S
 REHASH_LIMIT_BYTES = 64 * 1024 * 1024  # rehash has no manifest bound; this is the schema's largest save_copy_kib
-
-
-def _reason(name: str) -> Reason:
-    """The new ``Reason`` member ``name`` (added by the main loop's enum merge); BAD_ARGUMENT until it exists."""
-    return getattr(Reason, name, Reason.BAD_ARGUMENT)
 
 
 def _failed(code: str, text: str) -> FilesFailed:
     """A FAILED row: the reason is the new ``Reason`` member when the enum has it; the text always starts with the code."""
-    return FilesFailed(f"{code}: {text}", _reason(code))
+    return FilesFailed(f"{code}: {text}", Reason[code])
 
 
 class _Files(Protocol):
@@ -97,13 +91,27 @@ def _write_atomic(target: Path, data: bytes) -> None:
 
 def deadline_s(total_bytes: int, cap_bytes: int, file_count: int) -> float:
     """The tool deadline: ``ceil(total / cap)`` transfers of 30 s each, plus 10 s per file (PLAN 5.6)."""
-    return math.ceil(total_bytes / max(1, cap_bytes)) * TRANSFER_DEADLINE_S + PER_FILE_EXTRA_S * file_count
+    return save_copy_deadline_s(total_bytes, cap_bytes, file_count)
+
+
+def check_fits_a_lease(manifest: Any, cap_bytes: int) -> None:
+    """Raise ``Refused(SAVE_TOO_LARGE)`` before anything is sent when the copy's deadline would pass
+    ``SAVE_COPY_MAX_DEADLINE_S`` (so it could never run inside a lease and the machine lock's idle release)."""
+    required, optional = manifest_paths(manifest)
+    wanted = deadline_s(int(manifest.save_copy_kib) * 1024, cap_bytes, len(required) + len(optional))
+    if wanted > SAVE_COPY_MAX_DEADLINE_S:
+        raise Refused(
+            Reason.SAVE_TOO_LARGE,
+            f"SAVE_TOO_LARGE: copying up to {manifest.save_copy_kib} KiB at {cap_bytes} bytes per transfer would need "
+            f"{wanted:.0f} s, over the {SAVE_COPY_MAX_DEADLINE_S:.0f} s a copy may take; lower save_copy_kib in the manifest "
+            "or copy the files by hand with n3ds_get",
+        )
 
 
 def manifest_paths(manifest: Any) -> tuple[list[str], list[str]]:
     """``(required, optional)``: ``saves`` + ``backup`` are required, ``optional_saves`` may be missing."""
-    required = [*getattr(manifest, "saves", ()), *getattr(manifest, "backup", ())]
-    return required, list(getattr(manifest, "optional_saves", ()))
+    required = [*manifest.saves, *manifest.backup]
+    return required, list(manifest.optional_saves)
 
 
 async def _stream(
@@ -139,7 +147,7 @@ async def save_copy(files: _Files, manifest: Any, run_dir: Path, *, cap_bytes: i
     wanted = [*required, *optional]
     if not wanted:
         return SaveCopy((), 0, Path(run_dir) / FOLDER_NAME)
-    bound = int(getattr(manifest, "save_copy_kib", 0)) * 1024
+    bound = int(manifest.save_copy_kib) * 1024
     if bound <= 0:
         raise Refused(Reason.BAD_ARGUMENT, "the manifest lists saves but has no save_copy_kib (the bound of the copy)")
     if cap_bytes <= 0:
@@ -151,7 +159,7 @@ async def save_copy(files: _Files, manifest: Any, run_dir: Path, *, cap_bytes: i
     present = dict(zip(wanted, found, strict=True))
     missing = [path for path in required if not present[path]]
     if missing:
-        raise Refused(_reason("SAVE_MISSING"), "SAVE_MISSING: nothing was read; missing " + ", ".join(missing))
+        raise Refused(Reason.SAVE_MISSING, "SAVE_MISSING: nothing was read; missing " + ", ".join(missing))
     # 2. the advisory sizes, against the bound, still before any read.
     sizes: dict[str, int | None] = {}
     for path in wanted:

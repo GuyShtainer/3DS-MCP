@@ -14,7 +14,18 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 
-from threeds_mcp.files.paths import OWN_DIR, SCHEME, SHOT_DIR, PathError, basename, canonical, is_under, key, parent
+from threeds_mcp.files.paths import (
+    OWN_DIR,
+    SCHEME,
+    SHOT_DIR,
+    PathError,
+    basename,
+    canonical,
+    is_image_path,
+    is_under,
+    key,
+    parent,
+)
 from threeds_mcp.server.facade import Manifest
 
 LOG = logging.getLogger(__name__)
@@ -84,7 +95,7 @@ class Policy:
     def read_prefixes(self) -> list[str]:
         """Case-folded prefixes ``get`` may read under (own screenshots excluded: they are exact names)."""
         return [
-            *self._manifest_keys(("logs", "saves", "writable")),
+            *self._manifest_keys(("logs", "saves", "writable", "optional_saves", "backup")),
             key(OWN_DIR),
             *self._keys(self._read_paths(), "read_paths"),
         ]
@@ -102,14 +113,25 @@ class Policy:
         return any(name == (stem + suffix).casefold() for stem in self._own_stems() for suffix in SHOT_SUFFIXES)
 
     def can_read(self, canon: str) -> bool:
-        """True when ``get`` may read ``canon``."""
+        """True when ``get`` may read ``canon``. A game image or install file is never readable (read time check)."""
+        if is_image_path(canon):
+            return False
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or self.is_own_shot(canon)
 
     def can_stat(self, canon: str) -> bool:
-        """True when ``exists`` may stat ``canon``: readable paths, plus any name in the screenshot directory
-        (the macro looks for names it has not created yet; a stat reveals existence only)."""
-        return self.can_read(canon) or is_under(key(canon), key(SHOT_DIR))
+        """True when ``exists`` may stat ``canon``: readable paths, any name in the screenshot directory (the macro
+        looks for names it has not created yet), and a manifest's ``transient`` paths (existence only: see
+        ``can_stat_size``). A reply reveals existence only. Never a game image or install file."""
+        if is_image_path(canon):
+            return False
+        path_key = key(canon)
+        return (self.can_read(canon) or is_under(path_key, key(SHOT_DIR))
+                or any(is_under(path_key, p) for p in self._manifest_keys(("transient",))))  # fmt: skip
+
+    def can_stat_size(self, canon: str) -> bool:
+        """True when ``stat_size`` may report ``canon``'s size: readable paths only (a ``transient`` path is not)."""
+        return self.can_read(canon)
 
     def is_protected_log(self, canon: str) -> bool:
         """True for boot.txt / edges.csv / frames.csv in any directory, and anything under a manifest ``logs`` path."""
@@ -126,7 +148,10 @@ class Policy:
         return any(path_key.startswith(p + "/") for p in self.write_prefixes())  # strict child (F10)
 
     def can_list(self, canon: str) -> bool:
-        """True when ``ls`` may list directory ``canon``: a readable tree, or the screenshot directory itself."""
+        """True when ``ls`` may list directory ``canon``: a readable tree, or the screenshot directory itself
+        (never a path named like a game image or install file)."""
+        if is_image_path(canon):
+            return False
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or is_under(path_key, key(SHOT_DIR))
 

@@ -65,6 +65,33 @@ class Reason(str, Enum):
     MENU_COMBO = "menu_combo"  # an input would hold (or cannot rule out) the Rosalina menu combo
     PATH_POLICY = "path_policy"  # a file path outside what the policy allows
     HEALTH_DUE = "health_due"  # the console link was lost: n3ds_ir_health or n3ds_screenshot must pass first
+    # Phase 2 (PLAN 5.0): each lane's codes, merged here by the main loop
+    TEMPLATE_MISMATCH = "template_mismatch"
+    CLOCK_STALE = "clock_stale"
+    FBI_VERSION = "fbi_version"
+    NO_PROMPT = "no_prompt"
+    NO_LAUNCH = "no_launch"
+    WRONG_PROCESS = "wrong_process"
+    CIA_INVALID = "cia_invalid"
+    CIA_ENCRYPTED = "cia_encrypted"
+    NO_PROOF = "no_proof"
+    NOT_FBI = "not_fbi"
+    NO_LISTENER = "no_listener"
+    NO_ACK = "no_ack"
+    NO_GET = "no_get"
+    ANSWERED_NO = "answered_no"
+    PARTIAL_TRANSFER = "partial_transfer"
+    SAVE_IN_TITLE = "save_in_title"
+    TITLE_MISMATCH = "title_mismatch"
+    SAVE_MISSING = "save_missing"
+    SAVE_TOO_LARGE = "save_too_large"
+    SAVE_COPY_SHORT = "save_copy_short"
+    APP_RUNNING = "app_running"
+    NOT_KILL_SAFE = "not_kill_safe"
+    NOT_SUSPENDED = "not_suspended"
+    NOT_QUIET = "not_quiet"
+    FILES_CHANGED = "files_changed"
+    NEEDS_CONFIRM = "needs_confirm"
     # stubs
     NOT_BUILT = "not_built"
 

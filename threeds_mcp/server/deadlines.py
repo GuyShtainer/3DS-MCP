@@ -6,6 +6,7 @@ lease must cover ``deadline + 2 s`` before the tool sends its first packet (gate
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 LEASE_MARGIN_S = 2.0
@@ -17,6 +18,8 @@ HALT_MARGIN_S = 2.0
 WAIT_FOR_MAX_SHOTS = 10
 WAIT_FOR_MAX_S = WAIT_FOR_MAX_SHOTS * SHOT_GFRAME_DEADLINE_S
 LOCAL_DEADLINE_S = 5.0  # tools that never touch the console
+SAVE_COPY_MAX_DEADLINE_S = 1800.0  # a copy that would run longer is REFUSED up front (= the machine lock's idle release)
+SAVE_COPY_PER_FILE_S = 10.0  # stat, open and close round trips of one file
 LOCK_IDLE_RELEASE_S = 30 * 60.0  # the machine-wide lock auto-releases after this idle time
 
 
@@ -66,4 +69,19 @@ def wait_for_budget(timeout_s: float) -> ToolBudget:
     return ToolBudget.of(timeout_s)
 
 
+def save_copy_deadline_s(total_bytes: int, cap_bytes: int, file_count: int) -> float:
+    """``n3ds_save_copy``: ``floor(total / cap) + 1`` transfers of 30 s each, plus 10 s per file (PLAN 5.6, m11).
+
+    ``floor + 1`` is exact for both shapes: ``ceil(total / cap)`` transfers read the bytes, and a file that is an exact
+    multiple of the cap costs one more (empty) transfer to prove its end; it is also the one transfer of an empty copy
+    (the process-list reads need time too)."""
+    return (max(0, total_bytes) // max(1, cap_bytes) + 1) * TRANSFER_DEADLINE_S + SAVE_COPY_PER_FILE_S * file_count
+
+
+def save_copy_budget(total_bytes: int, cap_bytes: int, file_count: int) -> ToolBudget:
+    """The ``n3ds_save_copy`` row: the deadline above, the lease that plus 2 s."""
+    return ToolBudget.of(save_copy_deadline_s(total_bytes, cap_bytes, file_count))
+
+
 LOCAL_BUDGET = ToolBudget(LOCAL_DEADLINE_S, 0.0)
+CIA_INSPECT_BUDGET = ToolBudget(LOCAL_DEADLINE_S, 0.0)  # n3ds_cia_inspect: LOCAL, 5 s, no lease (PLAN 5.1)

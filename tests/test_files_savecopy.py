@@ -270,7 +270,7 @@ async def test_a_facade_manifest_without_the_new_fields_copies_its_saves_but_nee
 def test_the_deadline_is_transfers_times_30_plus_10_per_file():
     assert deadline_s(MIB, CAP, 1) == 5 * TRANSFER_DEADLINE_S + 10
     assert deadline_s(1, CAP, 3) == 30 + 30
-    assert deadline_s(0, CAP, 0) == 0
+    assert deadline_s(0, CAP, 0) == 30  # at least one transfer: a 0 s deadline killed the tool (found by the stdio test)
 
 
 # ---------------------------------------------------------------- rehash
@@ -599,14 +599,29 @@ async def test_same_basename_in_different_directories_do_not_collide(tmp_path): 
     assert (result.folder / "00-save.dat").read_bytes() == b"1" and (result.folder / "01-save.dat").read_bytes() == b"22"
 
 
-async def test_the_real_policy_refuses_backup_paths_until_it_is_wired(env, tmp_path):  # E-4
-    """PINS today's behaviour: files/policy.py does not yet list optional_saves/backup as readable (E-NOTES, wiring)."""
+async def test_the_real_policy_reads_backup_and_optional_paths_of_a_manifest_only(env, tmp_path):  # E-4, wired
+    """files/policy.py lists optional_saves and backup as readable, for the manifest that names them and no other."""
     outside = "sdmc:/3ds/other/settings.ini"
-    e = env({outside: b"x"})
+    optional = "sdmc:/3ds/other/extra.dat"
+    e = env({outside: b"x", optional: b"yy", SAVE: b"s"})
+    named = Manifest("saveapp", "000400000F3DE7AA", "SAVEAPP", saves=(SAVE,), optional_saves=(optional,),
+                     backup=(outside,), save_copy_kib=4)  # fmt: skip
+    e.rig.manifests._by_name["saveapp"] = named
+    result = await save_copy(e.sd, named, tmp_path / "c", cap_bytes=e.sd.cap_bytes)
+    assert {f.path: f.status for f in result.files} == {SAVE: "copied", outside: "copied", optional: "copied"}
     e.rig.manifests._by_name["saveapp"] = Manifest("saveapp", "000400000F3DE7AA", "SAVEAPP", saves=(SAVE,))
+    with pytest.raises(Refused):  # the registered manifest no longer names them
+        await save_copy(e.sd, named, tmp_path / "d", cap_bytes=e.sd.cap_bytes)
+
+
+async def test_the_real_policy_stats_transient_paths_but_does_not_read_them(env):
+    transient = "sdmc:/3ds/other/cache.tmp"
+    e = env({transient: b"zz", SAVE: b"s"})
+    e.rig.manifests._by_name["saveapp"] = Manifest("saveapp", "000400000F3DE7AA", "SAVEAPP", saves=(SAVE,),
+                                                   transient=(transient,))  # fmt: skip
+    assert await e.sd.exists(transient) is True
     with pytest.raises(Refused):
-        await save_copy(e.sd, Spec(saves=(), backup=(outside,)), tmp_path / "c", cap_bytes=e.sd.cap_bytes)
-    assert e.stub.log == []
+        await e.sd.read_chunk(transient, 0, 10)
 
 
 async def test_the_tool_fails_and_discards_when_the_app_starts_during_the_copy(tool):  # E-5
@@ -624,3 +639,106 @@ async def test_the_tool_fails_and_discards_when_the_app_starts_during_the_copy(t
     text = result.content[0].text
     assert result.is_error and text.startswith("FAILED") and "FILES_CHANGED" in text and len(calls) == 2
     assert list((s.folder / FOLDER_NAME).iterdir()) == []
+
+
+# ---------------------------------------------------------------- wiring slice 1 fix round: W3, W4, W5
+def _register(e, **fields):
+    e.rig.manifests._by_name["saveapp"] = Manifest("saveapp", "000400000F3DE7AA", "SAVEAPP", saves=(SAVE,), **fields)
+
+
+async def test_w3_a_game_image_under_a_backup_directory_is_never_read_stat_or_listed(env):
+    """A manifest naming a DIRECTORY as backup does not open the images below it (read-time check, any extension)."""
+    folder = "sdmc:/3ds/other/"
+    files = {f"{folder}game{ext}": b"ROM" for ext in (".nds", ".GBA", ".3ds", ".cci", ".cia", ".3dsx", ".app", ".cxi", ".gb", ".gbc")}
+    files[f"{folder}settings.ini"] = b"ok"
+    e = env({SAVE: b"s", **files})
+    _register(e, backup=(folder,), save_copy_kib=64)
+    assert await e.sd.get(f"{folder}settings.ini") == b"ok"  # the directory itself is readable: not over-blocked
+    for path in files:
+        if path.endswith("settings.ini"):
+            continue
+        with pytest.raises(Refused):
+            await e.sd.get(path)
+        with pytest.raises(Refused):
+            await e.sd.read_chunk(path, 0, 10)
+        with pytest.raises(Refused):
+            await e.sd.exists(path)
+        with pytest.raises(Refused):
+            await e.sd.stat_size(path)
+    with pytest.raises(Refused):
+        await e.sd.ls("sdmc:/3ds/other/x.nds/")
+    assert e.stub.opens() == [] or all("game" not in str(o) for o in e.stub.opens())
+
+
+async def test_w3_the_policy_refuses_an_image_name_whatever_prefix_covers_it(env):
+    e = env({SAVE: b"s"})
+    _register(e, backup=("sdmc:/3ds/other/",), optional_saves=("sdmc:/3ds/opt/",), transient=("sdmc:/3ds/tmp/",))
+    policy = e.sd.policy
+    for root in ("sdmc:/3ds/other/", "sdmc:/3ds/opt/", "sdmc:/3ds/tmp/", "sdmc:/3ds-mcp/saveapp/"):
+        assert not policy.can_read(root + "a.NDS") and not policy.can_stat(root + "a.gba") and not policy.can_list(root + "x.cia/")
+    assert policy.can_read("sdmc:/3ds/other/a.ini") and policy.can_read("sdmc:/3ds/opt/b.sav")
+
+
+async def test_w4_a_transient_path_can_be_stat_for_existence_only(env):
+    transient = "sdmc:/3ds/other/cache.tmp"
+    e = env({transient: b"zz", "sdmc:/3ds/other/cache.tmp2": b"y", "sdmc:/3ds/other/cache/inner.bin": b"i", SAVE: b"s"})
+    _register(e, transient=(transient, "sdmc:/3ds/other/cache/"))
+    assert await e.sd.exists(transient) is True
+    assert await e.sd.exists("sdmc:/3ds/other/cache/inner.bin") is True  # a directory prefix covers its children
+    with pytest.raises(Refused):
+        await e.sd.stat_size(transient)  # the size is not for the asking
+    with pytest.raises(Refused):
+        await e.sd.stat_size("sdmc:/3ds/other/cache/inner.bin")
+    with pytest.raises(Refused):
+        await e.sd.read_chunk(transient, 0, 10)
+    with pytest.raises(Refused):
+        await e.sd.get(transient)
+    with pytest.raises(Refused):
+        await e.sd.exists("sdmc:/3ds/other/cache.tmp2")  # a sibling that only shares the prefix text
+
+
+def test_w5_the_deadline_counts_the_transfer_that_proves_the_end():
+    cap = 4096
+    for size, transfers in ((0, 1), (1, 1), (cap - 1, 1), (cap, 2), (2 * cap, 3), (2 * cap + 1, 3)):
+        assert deadline_s(size, cap, 1) == transfers * TRANSFER_DEADLINE_S + 10, size
+
+
+async def test_w5_a_file_of_exactly_the_bound_with_bound_a_multiple_of_the_cap_fits_its_deadline(tmp_path):
+    cap = 4096
+    data = blob(4 * cap)
+    card = Mem({SAVE: data})
+    manifest = Manifest("m", "000400000F3DE7AA", "M", saves=(SAVE,), save_copy_kib=16)  # bound = 16384 = 4 * cap
+    result = await save_copy(card, manifest, tmp_path, cap_bytes=cap)
+    assert result.files[0].length == len(data) == 16 * 1024
+    transfers = len(card.reads())
+    assert transfers == 5 and deadline_s(16 * 1024, cap, 1) >= transfers * TRANSFER_DEADLINE_S + 10
+
+
+async def test_w5_a_copy_that_could_not_fit_a_lease_is_refused_up_front_with_a_clear_reason(tool):
+    s = tool({SAVE: b"x"}, bound_kib=65536)  # 64 MiB at ~240 KiB per transfer: ~273 transfers, hours
+    result = await s.h.call("n3ds_save_copy", app="saveapp")
+    text = result.content[0].text
+    assert result.is_error and text.startswith("REFUSED save_too_large") and "save_copy_kib" in text, text
+    assert s.stub.opens() == [] and s.rig.gdb.process_list == s.rig.gdb.process_list
+
+
+async def test_w5_the_budget_edges_around_the_cap(tool):
+    from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S
+
+    s = tool({SAVE: b"x"})
+    cap = s.sd.cap_bytes
+    inside_kib = (int(SAVE_COPY_MAX_DEADLINE_S // TRANSFER_DEADLINE_S) - 2) * cap // 1024  # a few transfers under the cap
+    s2 = tool({SAVE: b"x"}, bound_kib=inside_kib)
+    assert s2.spec.budget_for({"app": "saveapp"}).deadline_s == deadline_s(inside_kib * 1024, cap, 1) <= SAVE_COPY_MAX_DEADLINE_S
+    assert (await s2.h.text("n3ds_save_copy", app="saveapp")).startswith("OK")
+
+
+async def test_w5_just_over_the_cap_is_refused_by_the_body(tool):
+    from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S
+
+    cap = tool({SAVE: b"x"}).sd.cap_bytes
+    over_kib = (int(SAVE_COPY_MAX_DEADLINE_S // TRANSFER_DEADLINE_S) + 1) * cap // 1024
+    s3 = tool({SAVE: b"x"}, bound_kib=over_kib)
+    assert deadline_s(over_kib * 1024, cap, 1) > SAVE_COPY_MAX_DEADLINE_S
+    assert s3.spec.budget_for({"app": "saveapp"}).deadline_s == TRANSFER_DEADLINE_S  # the gate passes it; the body refuses
+    assert (await s3.h.text("n3ds_save_copy", app="saveapp")).startswith("REFUSED save_too_large")

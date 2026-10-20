@@ -36,11 +36,13 @@ from threeds_mcp.config import (
 )
 from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
+from threeds_mcp.files.tools import build_save_copy_tool
 from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.input import input_specs
+from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.screens import Screens, build_screen_specs
@@ -140,7 +142,17 @@ def build_wiring(
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
                                  elf_dirs=[where / "elf", default_recipes_dir().parent / "testapp"])  # fmt: skip
-    screens = Screens()
+    def live_flag_contexts() -> tuple[str, ...]:
+        return tuple(live_calibration().flag_list("shot_contexts"))
+
+    def live_inert_keys() -> frozenset[str] | None:
+        cal = live_calibration()
+        return frozenset(cal.flag_list("menu_inert_keys")) if cal.flag("menu_inert_keys") else None
+
+    def live_frame_ok() -> bool:
+        return live_calibration().flag("vrun_under_menu_pauses")
+
+    screens = Screens(shot_contexts=live_flag_contexts, inert_keys=live_inert_keys, new_process_frame_ok=live_frame_ok)
     gdb_ref = _GdbProcesses()
 
     def luma_version() -> str:
@@ -181,11 +193,24 @@ def build_wiring(
         *input_specs(),
         *build_gdb_tools(console, client),
         *build_file_tools(console, files),
+        build_save_copy_tool(console, files),
+        *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_screen_specs(screens, console),
         *build_manifest_tools(manifests),
     ]
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _title_id_of(manifests: ManifestRegistry, app: str) -> int | None:
+    """The accepted manifest's title ID as an integer, or None (no such manifest, or a title ID that is not hex)."""
+    manifest = manifests.get(app)
+    if manifest is None:
+        return None
+    try:
+        return int(manifest.title_id, 16)
+    except ValueError:
+        return None
 
 
 def _vfile_connect(host: str) -> Callable[[str, int, float], socket.socket] | None:

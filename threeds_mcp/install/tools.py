@@ -12,16 +12,11 @@ from pathlib import Path
 import anyio.to_thread
 
 from threeds_mcp.install.cia import CiaError, CiaInfo, inspect_cia
-from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.deadlines import CIA_INSPECT_BUDGET
 from threeds_mcp.server.results import Reason, ToolResult, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
-INSPECT_BUDGET = ToolBudget.of(5.0)
-
-
-def _reason(name: str, fallback: Reason) -> Reason:
-    """A ``Reason`` member added by wiring (CIA_INVALID, CIA_ENCRYPTED, TITLE_MISMATCH), else ``fallback``."""
-    return Reason.__members__.get(name, fallback)
+INSPECT_BUDGET = CIA_INSPECT_BUDGET
 
 
 def cia_facts(info: CiaInfo) -> dict[str, object]:
@@ -45,13 +40,13 @@ def build_install_tools(title_id_of: Callable[[str], int | None]) -> list[ToolSp
         try:
             info = await anyio.to_thread.run_sync(inspect_cia, Path(path))
         except CiaError as exc:
-            return refused(_reason(exc.reason, Reason.BAD_ARGUMENT), exc.text)
+            return refused(Reason[exc.reason], exc.text)
         if app is not None:
             expected = title_id_of(app)
             if expected is None:
                 return refused(Reason.BAD_ARGUMENT, f"no accepted manifest for {app!r}")
             if expected != info.title_id:
-                return refused(_reason("TITLE_MISMATCH", Reason.BAD_ARGUMENT),
+                return refused(Reason.TITLE_MISMATCH,
                                f"the CIA's title ID {info.title_id:016X} is not {app}'s {expected:016X}")  # fmt: skip
         return ok(f"CIA {info.title_id:016X}, {info.size} bytes, save size {info.save_size}", **cia_facts(info))
 
