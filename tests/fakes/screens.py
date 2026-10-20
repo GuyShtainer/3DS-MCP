@@ -276,7 +276,7 @@ class ScreenRig:
 
 
 def make_screen_rig(directory: Path, *, flags: tuple[str, ...] = ("gdb_attach",), calibration_extra: str = "",
-                    **world_kw) -> ScreenRig:  # fmt: skip
+                    screens_kw: dict | None = None, extra_specs: list | None = None, world_cls: type | None = None, **world_kw) -> ScreenRig:  # fmt: skip
     """Wire the real Screens/ContextTracker into the real gate over a MenuConsole. Imports the server harness lazily."""
     from tests.fakes.console import make_rig  # noqa: PLC0415
     from tests.server_helpers import Harness  # noqa: PLC0415
@@ -285,7 +285,7 @@ def make_screen_rig(directory: Path, *, flags: tuple[str, ...] = ("gdb_attach",)
     base = make_rig(loaded(directory, body))
     world_offset_ms = 7_200_000 + world_kw.get("skew_ms", 137)
     clock = ModelClock(world_offset_ms / 1000.0)
-    world = MenuConsole(clock, **world_kw)
+    world = (world_cls or MenuConsole)(clock, **world_kw)
     guard = MenuGuard(world, clock)
     gdb = MenuGdb(world, clock)
     files = ShotFiles(world)
@@ -294,14 +294,14 @@ def make_screen_rig(directory: Path, *, flags: tuple[str, ...] = ("gdb_attach",)
         clock.advance(seconds)
         await anyio.sleep(0)
 
-    screens = Screens(sleep=vsleep, combo=lambda: ("L", "Y"))
+    screens = Screens(sleep=vsleep, combo=lambda: ("L", "Y"), **{"menu_initial": "closed", **(screens_kw or {})})
     console = base.console
     console.guard, console.gdb, console.files, console.clock = guard, gdb, files, clock
     console.screens, console.context = screens, screens.context
     screens.bind(console)
     rig = replace(base, console=console, guard=guard, gdb=gdb, files=files, clock=clock,  # type: ignore[arg-type]
                   screens=screens, context=screens.context)  # type: ignore[arg-type]
-    specs = build_screen_specs(screens, console)
+    specs = build_screen_specs(screens, console) + list(extra_specs or [])
     registry, gate = assemble(console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=specs, directory=directory)
     harness = Harness(rig, registry, gate, registry.build_mcp())
     return ScreenRig(rig, world, guard, gdb, files, clock, screens, harness)

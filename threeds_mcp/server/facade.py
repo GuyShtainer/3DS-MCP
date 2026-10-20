@@ -237,28 +237,39 @@ class ScreensFacade(Protocol):
         ...
 
 
+Origin = Literal["macro", "a_probe", "tool"]  # whose input a play is (PLAN 8.0)
+
+
 @dataclass(frozen=True)
 class ContextState:
     """What the server believes is in front. ``name`` is ``unknown`` until bootstrapped.
 
-    ``how`` says how it was verified (``g_frame``, ``confirm``, ``shot``, ``none``);
-    ``set_mono`` is when; ``inputs_since`` counts inputs noted since.
+    ``how`` says how it was verified (``g_frame``, ``confirm``, ``shot``, ``none``; Phase 2 adds ``expected``
+    and ``template``); ``set_mono`` is when; ``inputs_since`` counts inputs noted since. ``proven`` is False for
+    a context that was only *expected* (entered by a step whose effect is not yet shown); Phase 1 states are proven.
     """
 
     name: str = "unknown"
     how: str = "none"
     set_mono: float = 0.0
     inputs_since: int = 0
+    proven: bool = True
 
 
 class ContextFacade(Protocol):
-    """The context state machine (name, how verified, when, inputs since). Built by lane V."""
+    """The context state machine (name, how verified, when, inputs since) and, from Phase 2, the menu state.
+
+    Built by lane V (Phase 1) and B1 (Phase 2: the deferred menu state, PLAN section 3.1)."""
 
     def current(self) -> ContextState:
         """Return the current context."""
         ...
 
-    def note_input(self, buttons: Sequence[str]) -> None:
+    def admit(self, buttons: Sequence[str], origin: Origin) -> None:
+        """Raise ``Refused(MENU_UNPROVEN)`` before any packet when the menu is deferred and this input is not allowed."""
+        ...
+
+    def note_input(self, buttons: Sequence[str], origin: Origin = "tool") -> None:
         """Record an input; it may keep or drop the context by lane V's rules."""
         ...
 
@@ -267,7 +278,55 @@ class ContextFacade(Protocol):
         ...
 
     def invalidate(self) -> None:
-        """Set the context to ``unknown`` (any latch, any unexpected input)."""
+        """Set the context to ``unknown`` (any latch, any unexpected input). The menu state is untouched."""
+        ...
+
+    def expect(self, name: str) -> None:
+        """Enter ``name`` as expected, not proven (a step's own effect, shown by the next template)."""
+        ...
+
+    def note_template(self, name: str, template_id: str, matched: bool) -> None:
+        """Record a template match attempt for context ``name``."""
+        ...
+
+    def prove(self, name: str, template_id: str) -> None:
+        """After a matched mark for ``name``: the context is proven."""
+        ...
+
+    def last_template(self) -> Any:
+        """The last ``TemplateMark`` or None."""
+        ...
+
+    def arm_tail(self) -> None:
+        """Allow one B-only macro play (the B tail of a BMP this call found)."""
+        ...
+
+    def disarm_tail(self) -> None:
+        """Drop an unused B tail (the end of the call that armed it)."""
+        ...
+
+    def note_aprobe(self, bmp: bool) -> None:
+        """Record the A-probe's result for the last input."""
+        ...
+
+    def menu(self) -> Any:
+        """The ``MenuStatus``: closed or deferred, since when, why."""
+        ...
+
+    def defer(self, reason: str) -> None:
+        """The Rosalina menu may be open: it is unproven until a settle effect."""
+        ...
+
+    def require_closed(self) -> None:
+        """Raise ``Refused(MENU_UNPROVEN)`` when the menu is deferred."""
+        ...
+
+    def settle_menu(self, effect: str, *, launched_here: bool = False) -> bool:
+        """Settle a deferred menu by ``effect``; False leaves it deferred."""
+        ...
+
+    def note_process_change(self, name: str, appeared: bool, *, launched_here: bool = False) -> None:
+        """A process appeared or left: the context becomes unknown (or ``no_app``); the menu state is untouched."""
         ...
 
 

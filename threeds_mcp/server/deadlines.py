@@ -44,6 +44,8 @@ def screenshot_budget(check: str, confirm_bound_s: float) -> ToolBudget:
         return ToolBudget.of(SHOT_GFRAME_DEADLINE_S)
     if check == "confirm":
         return ToolBudget.of(SHOT_CONFIRM_BASE_S + confirm_bound_s)
+    if check == "deferred":
+        return ToolBudget.of(SHOT_GFRAME_DEADLINE_S)  # Phase 2: no human is asked after an FBI shot
     raise ValueError(f"unknown closed-check provider {check!r}")
 
 

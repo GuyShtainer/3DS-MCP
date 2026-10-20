@@ -131,7 +131,7 @@ async def test_a_touch_only_play_drops_home_but_a_dpad_move_keeps_it(isolated_en
         return ok("moved")
 
     h = build(specs=[spec("n3ds_t_touch", n3ds_t_touch), spec("n3ds_t_dpad", n3ds_t_dpad)])
-    tracker = ContextTracker(lambda: 0.0, lambda: True)
+    tracker = ContextTracker(lambda: 0.0, lambda: True, menu_initial="closed")
     h.rig.console.context = tracker
     tracker.set(HOME, "confirm")
     await h.text("n3ds_t_dpad")

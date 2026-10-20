@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
+from typing import Literal
 
 import anyio
 
@@ -25,11 +26,22 @@ from threeds_mcp.screens.closedcheck import (
     CameraCheck,
     ChainCheck,
     ClosedCheck,
+    CLOSED_QUESTION,
     ConfirmCheck,
+    DeferredCheck,
     GFrameCheck,
     Verdict,
 )
-from threeds_mcp.screens.context import HOME, TEST_APP, UNKNOWN, ContextTracker
+from threeds_mcp.screens.aprobe import AProbeResult, run_a_probe
+from threeds_mcp.screens.context import (
+    FBI_CONTEXTS,
+    HOME,
+    HOME_CLOSE_PROMPT,
+    TEST_APP,
+    UNKNOWN,
+    ContextTracker,
+    MenuState,
+)
 from threeds_mcp.screens.image import ImageError, encode_png
 from threeds_mcp.screens.macro import Capture, MacroConfig, MacroResult, ShotMacro
 from threeds_mcp.screens.menuscripts import menu_scripts
@@ -38,7 +50,7 @@ from threeds_mcp.screens.timing import CONFIRM_TTL_S, GDB_CALL_TIMEOUT_S
 from threeds_mcp.server.deadlines import ToolBudget, screenshot_budget
 from threeds_mcp.server.facade import ClockSample, Console, ContextState, ShotResult, Which
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Reason, Refused, Unknown
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 DEFAULT_TEST_APP_MANIFEST = "testapp"  # the manifest name used as the GDB read target when no manifest is loaded
@@ -47,6 +59,8 @@ GFRAME = "g_frame"
 TEST_APP_QUESTION = "Is the test app in front?"
 HOME_QUESTION = "Is the console on the HOME menu?"
 CONFIRM = "confirm"
+DEFERRED = "deferred"
+Provider = Literal["g_frame", "confirm", "deferred"]
 BOOTSTRAP_BASE_S = 5.0
 STALE_BUDGET_MARGIN_S = 30.0  # the budget counts a re-verify confirm when the context is this close to its TTL
 
@@ -74,7 +88,12 @@ class Screens:
         sleep: Sleep = anyio.sleep,
         combo: Callable[[], Sequence[str]] | None = None,
         shots_dir: Callable[[], Path] | None = None,
+        shot_contexts: Callable[[], tuple[str, ...]] | None = None,
+        menu_initial: MenuState = "deferred",
+        inert_keys: Callable[[], frozenset[str] | None] = lambda: None,
+        new_process_frame_ok: Callable[[], bool] = lambda: False,
     ) -> None:
+        self._shot_contexts = shot_contexts  # the contexts (besides test_app and home) the flag clears for a shot
         self._sleep = sleep
         self._combo_source = combo
         self._shots_dir_source = shots_dir
@@ -82,7 +101,13 @@ class Screens:
         self.samples = SampleBook()
         self.seen_names: set[str] = set()
         self._counter = 0
-        self.context = ContextTracker(lambda: self._need().clock.mono(), lambda: self._need().calibration.flag("home_navigation"))
+        self.context = ContextTracker(
+            lambda: self._need().clock.mono(),
+            lambda: self._need().calibration.flag("home_navigation"),
+            menu_initial=menu_initial,
+            inert_keys=inert_keys,
+            new_process_frame_ok=new_process_frame_ok,
+        )
 
     # ---- wiring -----------------------------------------------------------------------------------
     def bind(self, console: Console) -> None:
@@ -95,8 +120,11 @@ class Screens:
         return self._console
 
     # ---- providers and budgets -------------------------------------------------------------------------
-    def provider_for(self, context_name: str) -> str:
-        """``g_frame`` for the test app with ``gdb_attach`` cleared; otherwise guard confirmation."""
+    def provider_for(self, context_name: str) -> Provider:
+        """``deferred`` for every FBI context and the HOME close prompt; ``g_frame`` for the test app with
+        ``gdb_attach`` cleared; otherwise guard confirmation."""
+        if context_name in FBI_CONTEXTS or context_name == HOME_CLOSE_PROMPT:
+            return DEFERRED
         if context_name == TEST_APP and self._need().calibration.flag("gdb_attach"):
             return GFRAME
         return CONFIRM
@@ -121,7 +149,9 @@ class Screens:
         console = self._need()
         if name == TEST_APP and console.calibration.flag("gdb_attach"):
             return ToolBudget.of(BOOTSTRAP_BASE_S)
-        return ToolBudget.of(BOOTSTRAP_BASE_S + console.calibration.param("confirm_bound_s"))
+        bound = console.calibration.param("confirm_bound_s")
+        questions = 2 if console.context.menu().state == "deferred" else 1  # the context question, then the guard question
+        return ToolBudget.of(BOOTSTRAP_BASE_S + questions * bound)
 
     def _gframe(self) -> GFrameCheck:
         console = self._need()
@@ -137,6 +167,8 @@ class Screens:
             providers.append(self._gframe())
         if console.calibration.flag("camera_closed_check"):
             providers.append(CameraCheck())
+        if provider == DEFERRED:
+            providers.append(DeferredCheck())
         if provider == CONFIRM:
             providers.append(ConfirmCheck(console.guard, bound_s=console.calibration.param("confirm_bound_s")))
         return ChainCheck(providers)
@@ -158,7 +190,8 @@ class Screens:
         console = self._need()
         cal = console.calibration
         if name == TEST_APP:
-            return await self._bootstrap_test_app(session)
+            state = await self._bootstrap_test_app(session)
+            return await self._settle_menu_by_question(session, state)
         if name == HOME:
             if not cal.flag("home_navigation"):
                 raise Refused(Reason.FLAG_OFF, "the home context needs the home_navigation flag")
@@ -169,8 +202,35 @@ class Screens:
                 console.context.invalidate()
                 raise Refused(Reason.CONTEXT_UNKNOWN, f"HOME menu not confirmed ({answer.detail})")
             console.context.set(HOME, CONFIRM)
-            return console.context.current()
+            return await self._settle_menu_by_question(session, console.context.current())
         raise Refused(Reason.BAD_ARGUMENT, f"unknown context {name!r}; use test_app or home")
+
+    async def confirm_menu_closed(self, session: GateSession, *, tool: str) -> bool:
+        """The guard question (PLAN 3.1): "Is the Rosalina menu closed?". True only on an explicit yes; it does not
+        change the tracker (the caller settles with ``settle_menu("guard")``)."""
+        console = self._need()
+        answer = await ConfirmCheck(console.guard, CLOSED_QUESTION, self._confirm_bound()).check(tool)
+        return answer.verdict is Verdict.YES
+
+    async def _settle_menu_by_question(self, session: GateSession, state: ContextState) -> ContextState:
+        """``n3ds_context``: a deferred menu is settled by the test app's frame counter (E-frame) or, failing that,
+        by the guard question. A "no" leaves the menu deferred and ends REFUSED (nothing was sent)."""
+        console = self._need()
+        tracker = console.context
+        if tracker.menu().state != "deferred":
+            return state
+        if state.name == TEST_APP and state.how == GFRAME:
+            if tracker.settle_menu("frame"):  # g_frame advanced in the bootstrap: the menu is not open over the app
+                return state
+            # launched here while deferred and the app may run under the menu: ask the guard instead
+        if await self.confirm_menu_closed(session, tool=session.spec.name):
+            tracker.settle_menu("guard")
+            return state
+        raise Refused(
+            Reason.MENU_UNPROVEN,
+            f"the context {state.name} is set, but the Rosalina menu was not confirmed closed; "
+            "look at the console, close the menu, and call n3ds_context again",
+        )
 
     def _confirm_bound(self) -> float:
         return self._need().calibration.param("confirm_bound_s")
@@ -215,6 +275,8 @@ class Screens:
         set by a human answer is good for ``CONFIRM_TTL_S``; older, the question is asked again and a no or a
         timeout drops the context to unknown."""
         console = self._need()
+        if provider == DEFERRED:
+            return  # templates and effects verify FBI contexts (Phase 2), not a human or a counter
         if provider == GFRAME:
             await session.require_gdb()
             await self._require_test_app_running()
@@ -232,10 +294,24 @@ class Screens:
         console.context.set(ctx.name, CONFIRM)
 
     # ---- the macro -------------------------------------------------------------------------------------------
-    async def capture(self, session: GateSession, captures: Sequence[Capture], *, tool: str | None = None) -> MacroResult:
+    def shot_context_names(self) -> tuple[str, ...]:
+        """The contexts a shot may run in: ``test_app`` and ``home`` (Phase 1; ``home`` also needs its own flag at
+        bootstrap) plus the ``shot_contexts`` flag's list."""
+        extra = self._shot_contexts() if self._shot_contexts is not None else ()
+        return (TEST_APP, HOME, *extra)
+
+    async def capture(
+        self,
+        session: GateSession,
+        captures: Sequence[Capture],
+        *,
+        tool: str | None = None,
+        on_missed: Literal["raise", "return"] = "raise",
+    ) -> MacroResult:
         """Run the macro for ``captures`` in ``session``'s critical section.
 
-        Raises ``Refused`` (nothing was sent) or ``Unknown`` (the gate latches; the context drops to unknown).
+        Raises ``Refused`` (nothing was sent) or ``Unknown`` (the gate latches; the context drops to unknown). With
+        ``on_missed="return"`` a missed shot returns ``MacroOutcome.MISSED`` (menu deferred, context unknown) instead.
         """
         console = self._need()
         cal = console.calibration
@@ -243,6 +319,8 @@ class Screens:
         name = tool or session.spec.name
         if ctx.name == UNKNOWN:
             raise Refused(Reason.CONTEXT_UNKNOWN, "no verified context: call n3ds_context first")
+        if ctx.name not in self.shot_context_names():
+            raise Refused(Reason.CONTEXT_UNKNOWN, f"a shot is not cleared in the {ctx.name} context (the shot_contexts flag)")
         inert = ctx.name == TEST_APP
         try:
             combo = self._combo_now()
@@ -270,7 +348,7 @@ class Screens:
         config = MacroConfig(
             scripts=scripts, inert=inert, tool=name, b1_hold_ms=b1_hold_ms,
             open_lease_s=screenshot_budget(provider, cal.param("confirm_bound_s")).lease_required_s,
-            window=plan, delay_default_ms=a_to_name, max_age_s=max_age_s, captures=tuple(captures),
+            window=plan, delay_default_ms=a_to_name, max_age_s=max_age_s, captures=tuple(captures), on_missed=on_missed,
         )  # fmt: skip
         macro = ShotMacro(
             session=session, config=config, card=ShotCard(console.files), chain=self._chain(provider), proof=gframe,
@@ -286,9 +364,32 @@ class Screens:
             now = console.clock.mono()
             self.samples.add(now, result.q_ms)
             console.clock.add_sample(ClockSample(result.q_ms, "shot", now))
-        if result.ok:
-            console.context.set(ctx.name, "shot")
+        if result.ok and provider != DEFERRED:
+            console.context.set(ctx.name, "shot")  # a deferred-provider context keeps its (expected / template) record
         return result
+
+    async def a_probe(self, session: GateSession, *, tool: str | None = None) -> AProbeResult:
+        """Play one lone A with origin ``a_probe`` and look for a screenshot (PLAN 3.2).
+
+        Returns ``AProbeResult(bmp=False)`` when no BMP appeared; a BMP (the menu was open) plays the B tail and
+        raises ``Unknown(MENU_UNPROVEN)``; so do two BMPs. Needs a narrow name window (>= 3 fresh counted shots)."""
+        console = self._need()
+        cal = console.calibration
+        a_to_name = cal.param("shot_a_to_name_ms")
+        max_age_s = cal.param("clock_max_age_min") * 60.0
+        plan = self.samples.plan(console.clock.mono(), max_age_s, cal.param("shot_window_ms"), self._default_q(a_to_name))
+        if plan is None:
+            raise Refused(Reason.CONTEXT_UNKNOWN, "no clock model to centre the name search on: refresh the clock first")
+        if plan.wide:
+            raise Refused(Reason.CONTEXT_UNKNOWN, "the A-probe needs a narrow name window: at least 3 fresh counted shots")
+        try:
+            return await run_a_probe(
+                session, card=ShotCard(console.files), clock=console.clock, sleep=self._sleep, seen=self.seen_names,
+                plan=plan, delay_default_ms=a_to_name, b1_hold_ms=int(cal.param("shot_t_ms")),
+            )  # fmt: skip
+        except Unknown:
+            console.context.invalidate()  # the A went out: the context is no longer known
+            raise
 
     def _default_q(self, a_to_name_ms: float) -> float | None:
         """Console clock model offset plus the calibrated A-to-name delay, or None without a model."""
@@ -346,4 +447,4 @@ def gframe_target(console: Console) -> str:
     return manifest.name if manifest else DEFAULT_TEST_APP_MANIFEST
 
 
-__all__ = ["Screens", "captures_for"]
+__all__ = ["AProbeResult", "Provider", "Screens", "captures_for"]

@@ -36,7 +36,7 @@ import anyio
 from threeds_mcp.config import state_dir
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ToolBudget
-from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, PlayOutcome
+from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, Origin, PlayOutcome
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import MachineLock
@@ -186,12 +186,18 @@ class GateSession:
         if status.protocol < GUARD_PROTOCOL:
             raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {GUARD_PROTOCOL}")
 
-    async def play(self, script: Sequence[Step], lease_required_s: float | None = None) -> PlayOutcome:
+    async def play(
+        self, script: Sequence[Step], lease_required_s: float | None = None, *, origin: Origin = "tool"
+    ) -> PlayOutcome:
         """Check 5 and 6, then play. Guard gone before = Refused; lost during = neutral + pending.
 
         ``lease_required_s`` replaces the tool's whole-run lease requirement for this play (a macro's later
         plays need only what they still use). Every step is told to the context tracker here, once, so the
-        context rules hold for input from any lane (no tool notes its input itself)."""
+        context rules hold for input from any lane (no tool notes its input itself).
+
+        ``origin`` (``macro`` / ``a_probe`` / ``tool``) tells the context tracker whose input this is: while the
+        Rosalina menu is deferred ``admit`` refuses what PLAN 3.1 does not allow, before any packet. Inside a call
+        that already played, that refusal is classed UNKNOWN + latch by ``_classified`` (input was already sent)."""
         try:
             steps = validate_script(script)
         except ScriptError as exc:
@@ -203,7 +209,8 @@ class GateSession:
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
-        self._gate.console.context.note_input(names)
+        self._gate.console.context.admit(names, origin)  # Refused(MENU_UNPROVEN) before any packet
+        self._gate.console.context.note_input(names, origin)
         was_played, was_settled = self.played, self.settled
         self.played = True
         self.settled = False
@@ -226,8 +233,10 @@ class _GuardView:
         self._session = session
         self._guard = guard
 
-    async def play(self, script: Sequence[Step], lease_required_s: float | None = None) -> PlayOutcome:
-        return await self._session.play(script, lease_required_s)
+    async def play(
+        self, script: Sequence[Step], lease_required_s: float | None = None, *, origin: Origin = "tool"
+    ) -> PlayOutcome:
+        return await self._session.play(script, lease_required_s, origin=origin)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._guard, name)
@@ -478,6 +487,10 @@ class Gate:
             self.console.context.invalidate()
         except Exception:  # noqa: BLE001 - never let bookkeeping hide the latch
             LOG.exception("context.invalidate failed")
+        try:
+            self.console.context.defer("latch")  # a cleared latch leaves the menu deferred (PLAN 3.1 rule 3)
+        except Exception:  # noqa: BLE001 - same: bookkeeping never hides the latch
+            LOG.exception("context.defer failed")
 
     async def _ensure_latched(self, session: GateSession, reason: str) -> None:
         """Set the latch once: ask the guard; if it is gone, write the pending record."""

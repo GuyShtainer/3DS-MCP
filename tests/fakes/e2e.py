@@ -219,6 +219,11 @@ class E2E:
         texts = [block.text for block in result.content if getattr(block, "type", "") == "text"]
         return "\n".join(texts)
 
+    async def settle_menu(self) -> None:
+        """Phase 2: a fresh server starts with the Rosalina menu deferred; the test app's frame counter settles it."""
+        reply = await self.call("n3ds_context", name="test_app")
+        assert reply.startswith("OK"), reply
+
     async def bind(self, timeout: float = 15.0) -> None:
         """The user's side: bind the server's hello in the guard window and grant 5 minutes (g, 5, Enter)."""
         with anyio.fail_after(timeout):

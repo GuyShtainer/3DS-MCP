@@ -4,6 +4,8 @@
   (each one attach, read, detach unless ``gdb_read_running``: that is the GDB client's job). It also
   serves as the *proof* that an app runs after a failed shot.
 * ``confirm``  the guard asks the human: "Is the Rosalina menu closed?". No answer is no.
+* ``deferred`` (Phase 2) says "cannot tell, and do not ask": the menu stays *deferred* until an effect proves it
+  closed (PLAN 3.1). Used for every FBI context and the HOME close prompt; no human is asked after each shot.
 * ``camera``   a stub that always says ``unknown`` until ``camera_closed_check`` is built and proven.
 
 A chain asks its providers in order; the first definite answer (yes or no) wins, ``unknown`` falls
@@ -36,6 +38,7 @@ class Verdict(str, Enum):
     YES = "yes"
     NO = "no"
     UNKNOWN = "unknown"
+    DEFERRED = "deferred"  # a definite "unproven for now": the chain stops here; the menu state becomes deferred
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,16 @@ class CameraCheck:
         return CheckResult(Verdict.UNKNOWN, self.name, "the camera classifier is not built")
 
 
+class DeferredCheck:
+    """Always ``deferred``: the closed check of a context where nothing can prove the menu closed (FBI, PLAN 3.1)."""
+
+    name = "deferred"
+
+    async def check(self, tool: str) -> CheckResult:
+        """Say deferred."""
+        return CheckResult(Verdict.DEFERRED, self.name, "the menu stays unproven until a later effect settles it")
+
+
 class ChainCheck:
     """Ask providers in order; the first definite answer wins."""
 
@@ -141,7 +154,7 @@ class ChainCheck:
         return tuple(p.name for p in self._providers)
 
     async def check(self, tool: str) -> CheckResult:
-        """Return the first yes/no; else the last unknown."""
+        """Return the first definite answer (yes, no or deferred); else the last unknown."""
         last = CheckResult(Verdict.UNKNOWN, "none", "no provider")
         for provider in self._providers:
             last = await provider.check(tool)

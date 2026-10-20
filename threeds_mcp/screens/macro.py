@@ -23,6 +23,12 @@ after the tool's deadline plus ``SHIELD_MARGIN_S``; when a bound expires the res
 A cancel that arrives meanwhile is honoured right after B #2 and the check: ``cancelled`` is reported and
 nothing more is pulled. After the section the console is proven settled (``session.settle``): a slow pull
 that misses the tool's deadline must not latch.
+
+**Phase 2 (PLAN 3.1, 8.0).** A closed check may answer ``Verdict.DEFERRED`` (every FBI context): that is OK without
+a settle, the tracker records ``defer("shot")`` and the session stays unsettled. A YES settles the tracker's menu
+state too (``frame`` for the ``g_frame`` provider, else ``guard``). With ``on_missed = "return"`` a missed shot
+returns ``MacroOutcome.MISSED`` (menu deferred, context unknown) instead of raising; every other failure still
+raises through ``_fail``. Every play carries ``origin="macro"``; the B tail is armed once a ``_top`` file is found.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from __future__ import annotations
 import struct
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Literal
 
 import anyio
@@ -71,6 +78,22 @@ Sleep = Callable[[float], Awaitable[None]]
 SUFFIX: Mapping[str, str] = {"top": "_top.bmp", "bottom": "_bot.bmp", "top_right": "_top_right.bmp"}
 
 
+class MacroOutcome(str, Enum):
+    """How a macro run ended, apart from ``status`` (which stays for Phase 1 callers)."""
+
+    OK = "ok"
+    MISSED = "missed"  # only with ``on_missed="return"``: no ``_top`` in the window; the menu is deferred
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class FindResult:
+    """``find_top``'s answer: the unseen stem (``why == "ok"``), or None with ``missed`` / ``ambiguous``."""
+
+    stem: str | None
+    why: str
+
+
 @dataclass(frozen=True)
 class Capture:
     """One screen to bring back: the whole image, or only ``region`` (partial row reads)."""
@@ -92,6 +115,7 @@ class MacroConfig:
     delay_default_ms: float  # calibrated A-to-name delay, used only to bound the stat search by "now"
     max_age_s: float
     captures: tuple[Capture, ...]
+    on_missed: Literal["raise", "return"] = "raise"  # S3 alone uses "return" (PLAN 4.2 step 8)
 
 
 @dataclass
@@ -112,11 +136,60 @@ class MacroResult:
     cancelled: bool = False
     pixels: dict[str, Pixels] = field(default_factory=dict)
     left_on_sd: list[str] = field(default_factory=list)
+    outcome: MacroOutcome = MacroOutcome.OK
 
     @property
     def ok(self) -> bool:
         """True when the shot succeeded."""
         return self.status == "ok"
+
+
+async def find_top(
+    card: ShotCard,
+    clock: ClockFacade,
+    seen: set[str],
+    a_host_ms: float,
+    plan: WindowPlan,
+    delay_default_ms: float,
+    sleep: Sleep,
+) -> FindResult:
+    """Stat the candidate ``_top`` names nearest-the-centre first. A pass covers the WHOLE candidate range
+    before it answers, so two hits anywhere in it are ``ambiguous`` (not just inside one pipelined chunk).
+
+    Rescans (V5): a file appears up to ``RESCAN_LAG_MS`` after its name time, and the clock estimate is good to
+    +-half, so a pass starts from where the PREVIOUS pass started (its estimated "now", minus the uncertainty
+    and the lag), never from the current time: a slow pass (sequential stats) must not lose the names it
+    visited before they existed. The wait ends only when the last pass STARTED after the deadline.
+
+    Shared by the shot macro and the A-probe (``a_host_ms`` is the host time of the A that may have taken a shot)."""
+    center = a_host_ms + plan.center_q_ms
+    half = plan.half_ms
+    lo, hi = int(center - half), int(center + half)
+    offset_estimate = plan.center_q_ms - delay_default_ms  # console_ms ~ host_1900 + this
+    deadline = clock.mono() + TOP_WAIT_MS / 1000.0
+    previous_now: int | None = None
+    while True:
+        pass_started = clock.mono()
+        now_ms = int(host_1900_ms(clock.wall()) + offset_estimate) + CLOCK_SLACK_MS
+        upper = min(hi, now_ms + int(half))  # a name cannot be newer than "now" (give or take the window)
+        start = lo if previous_now is None else max(lo, previous_now - int(half) - RESCAN_LAG_MS)
+        candidates = sorted(
+            (ms for ms in range(start, upper + 1) if shot_name_stem(ms) not in seen),
+            key=lambda ms: abs(ms - center),
+        )
+        hits: list[int] = []
+        for first in range(0, len(candidates), STAT_PIPELINE):
+            chunk = candidates[first : first + STAT_PIPELINE]
+            there = await card.exists_many([card.path(shot_name_stem(ms), "_top.bmp") for ms in chunk])
+            hits += [ms for ms, found in zip(chunk, there, strict=True) if found]
+        if len(hits) > 1:
+            return FindResult(None, "ambiguous")
+        if hits:
+            return FindResult(shot_name_stem(hits[0]), "ok")
+        previous_now = now_ms
+        if now_ms > hi + RESCAN_LAG_MS or pass_started >= deadline:
+            return FindResult(None, "missed")
+        await sleep(POLL_MS / 1000.0)
 
 
 class ShotMacro:
@@ -142,10 +215,20 @@ class ShotMacro:
         self._clock, self._sleep, self._seen = clock, sleep, seen
         self._before_shot: tuple[int, str] | None = None
         self._last_play_end = clock.mono()
+        self._context = session.console.context
 
     # ---- the whole run ------------------------------------------------------------------------
     async def run(self) -> MacroResult:
         """Run the macro once and return its result (see the module docstring for the latch rule)."""
+        try:
+            result = await self._run()
+        finally:
+            self._context.disarm_tail()  # an unused tail never outlives its call
+        if result.outcome is MacroOutcome.OK and not result.ok and result.status not in ("cancelled", "pull_failed"):
+            result.outcome = MacroOutcome.FAILED  # cancelled / pull_failed: the shot itself was fine
+        return result
+
+    async def _run(self) -> MacroResult:
         result = MacroResult(window_ms=self._cfg.window.half_ms, hold_ms=self._cfg.b1_hold_ms)
         self._before_shot = await self._shot_state()
         limit_s = self._session.budget.deadline_s + SHIELD_MARGIN_S
@@ -198,12 +281,19 @@ class ShotMacro:
             return
         a_wall = opened.anchor_wall + opened.sent_ms[2] / 1000.0 - opened.anchor_mono  # sent_ms: absolute mono ms
         a_host_ms = host_1900_ms(a_wall)
-        stem, why = await self._find_top(a_host_ms, cfg.window)
+        found = await find_top(
+            self._card, self._clock, self._seen, a_host_ms, cfg.window, cfg.delay_default_ms, self._sleep
+        )
+        stem, why = found.stem, found.why
+        if stem is None and why == "missed" and cfg.on_missed == "return":
+            self._missed(r)
+            return
         if stem is None:
             await self._fail(r, why, "no unseen _top file in the window" if why == "missed" else "two unseen _top files in the sweep")
             return
         self._seen.add(stem)
         r.stem = stem
+        self._context.arm_tail()  # a BMP exists: the closing Bs are the B tail (PLAN 3.1 d), one play
         top_ms = stem_ms(stem)
         r.q_ms = top_ms - a_host_ms
         if not await self._wait_exists(self._card.path(stem, SUFFIX["bottom"]), BOT_WAIT_MS):
@@ -216,11 +306,28 @@ class ShotMacro:
             return
         await self._verify_closed(r)
 
+    def _missed(self, r: MacroResult) -> None:
+        """``on_missed="return"``: no BMP in the window. Either the combo missed (the A reached the app) or the A was
+        lost with the menu open on item 0: unprovable, so the menu is deferred and the context unknown (PLAN 3.3)."""
+        r.status, r.outcome = "missed", MacroOutcome.MISSED
+        r.note = "no unseen _top file in the window; the Rosalina menu is unproven"
+        self._context.defer("missed")
+        self._context.invalidate()
+
+    def _closed_yes(self, verdict_provider: str) -> None:
+        """The closed check said YES: the session is settled and so is the tracker's menu state."""
+        if self._context.settle_menu("frame" if verdict_provider == "g_frame" else "guard"):
+            self._session.settle(f"menu closed: {verdict_provider} says yes")
+
     async def _verify_closed(self, r: MacroResult) -> None:
         verdict = await self._chain.check(self._cfg.tool)
         r.provider = verdict.provider
         if verdict.verdict is Verdict.YES:
-            self._session.settle(f"menu closed: {verdict.provider} says yes")
+            self._closed_yes(verdict.provider)
+            return
+        if verdict.verdict is Verdict.DEFERRED:
+            self._context.defer("shot")  # OK, but not settled: only a later effect proves the menu closed
+            r.note = (r.note + " the Rosalina menu stays unproven (deferred) until a later step settles it.").strip()
             return
         if verdict.verdict is Verdict.NO and self._cfg.inert:
             recover = self._cfg.scripts.recover
@@ -231,7 +338,7 @@ class ShotMacro:
                 r.provider = again.provider
                 if again.verdict is Verdict.YES:
                     r.note = "the menu was still open: one recovery B closed it"
-                    self._session.settle(f"menu closed after the recovery B: {again.provider} says yes")
+                    self._closed_yes(again.provider)
                     return
                 verdict = again
         raise Unknown(
@@ -246,7 +353,7 @@ class ShotMacro:
         The play has its own bound (script length + ``PLAY_MARGIN_S``): a ``TimeoutError`` ends the run as ``Unknown``."""
         try:
             with anyio.fail_after(script_ms(script) / 1000.0 + PLAY_MARGIN_S):
-                outcome = await self._session.play(script, lease_required_s=lease_s)
+                outcome = await self._session.play(script, lease_required_s=lease_s, origin="macro")
         except Refused as exc:
             if first:
                 raise
@@ -280,45 +387,6 @@ class ShotMacro:
         return await proof.advancing(PROOF_WINDOW_MS) is True
 
     # ---- finding the files ------------------------------------------------------------------------
-    async def _find_top(self, a_host_ms: float, plan: WindowPlan) -> tuple[str | None, str]:
-        """Stat the candidate ``_top`` names nearest-the-centre first. A pass covers the WHOLE candidate range
-        before it answers, so two hits anywhere in it are ``ambiguous`` (not just inside one pipelined chunk).
-
-        Rescans (V5): a file appears up to ``RESCAN_LAG_MS`` after its name time, and the clock estimate is good to
-        +-half, so a pass starts from where the PREVIOUS pass started (its estimated "now", minus the uncertainty
-        and the lag), never from the current time: a slow pass (sequential stats) must not lose the names it
-        visited before they existed. The wait ends only when the last pass STARTED after the deadline."""
-        center = a_host_ms + plan.center_q_ms
-        half = plan.half_ms
-        lo, hi = int(center - half), int(center + half)
-        offset_estimate = plan.center_q_ms - self._cfg.delay_default_ms  # console_ms ~ host_1900 + this
-        deadline = self._clock.mono() + TOP_WAIT_MS / 1000.0
-        previous_now: int | None = None
-        while True:
-            pass_started = self._clock.mono()
-            now_ms = int(host_1900_ms(self._clock.wall()) + offset_estimate) + CLOCK_SLACK_MS
-            upper = min(hi, now_ms + int(half))  # a name cannot be newer than "now" (give or take the window)
-            start = lo if previous_now is None else max(lo, previous_now - int(half) - RESCAN_LAG_MS)
-            candidates = sorted(
-                (ms for ms in range(start, upper + 1) if shot_name_stem(ms) not in self._seen),
-                key=lambda ms: abs(ms - center),
-            )
-            hits: list[int] = []
-            for first in range(0, len(candidates), STAT_PIPELINE):
-                chunk = candidates[first : first + STAT_PIPELINE]
-                there = await self._card.exists_many(
-                    [self._card.path(shot_name_stem(ms), "_top.bmp") for ms in chunk]
-                )
-                hits += [ms for ms, found in zip(chunk, there, strict=True) if found]
-            if len(hits) > 1:
-                return None, "ambiguous"
-            if hits:
-                return shot_name_stem(hits[0]), "ok"
-            previous_now = now_ms
-            if now_ms > hi + RESCAN_LAG_MS or pass_started >= deadline:
-                return None, "missed"
-            await self._sleep(POLL_MS / 1000.0)
-
     async def _wait_exists(self, path: str, timeout_ms: int) -> bool:
         deadline = self._clock.mono() + timeout_ms / 1000.0
         while True:
@@ -414,4 +482,4 @@ class ShotMacro:
             await self._sleep(LAST_SHOT_POLL_MS / 1000.0)
 
 
-__all__ = ["Capture", "MacroConfig", "MacroResult", "ShotMacro"]
+__all__ = ["Capture", "FindResult", "MacroConfig", "MacroOutcome", "MacroResult", "ShotMacro", "find_top"]

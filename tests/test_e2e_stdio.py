@@ -109,6 +109,8 @@ def runs_of(packets: list[bytes]) -> list[bytes]:
 async def test_two_concurrent_calls_never_interleave_packets(isolated_env):
     write_state(calibration=calibration_toml())
     async with e2e_server() as rig:
+        await accept_testapp(rig)
+        await rig.settle_menu()
         mark = rig.ir.mark()
         replies: list[str] = []
 
@@ -132,6 +134,8 @@ async def test_cancellation_over_the_protocol_stops_the_script_and_ends_neutral(
     """The SDK client abandons the call (``notifications/cancelled``); the server aborts the guard's play."""
     write_state(calibration=calibration_toml())
     async with e2e_server() as rig:
+        await accept_testapp(rig)
+        await rig.settle_menu()
         await rig.ir.quiet(0.3)
         mark = rig.ir.mark()
         steps = [{"buttons": ["A"], "ms": 120}, {"buttons": [], "ms": 100}] * 40  # 8.8 s
@@ -224,6 +228,7 @@ async def test_a_sleeping_console_leaves_the_run_unproven(isolated_env):
     write_state(calibration=calibration_toml())
     async with e2e_server() as rig:
         await accept_testapp(rig)
+        await rig.settle_menu()
         assert (await rig.call("n3ds_run_start", label="sleep")).startswith("OK")
         assert (await rig.call("n3ds_press", buttons=["A"])).startswith("OK")
         rig.stub.stall_m = True  # asleep: memory reads never answer
@@ -247,6 +252,8 @@ async def test_a_guard_killed_mid_play_gets_a_direct_neutral_and_a_pending_latch
     ``latch-pending`` for the next guard."""
     write_state(calibration=calibration_toml())
     async with e2e_server() as rig:
+        await accept_testapp(rig)
+        await rig.settle_menu()
         await rig.ir.quiet(0.3)
         steps = [{"buttons": ["A"], "ms": 120}, {"buttons": [], "ms": 100}] * 20
 
