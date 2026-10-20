@@ -12,13 +12,14 @@ which is how ``isError`` is set.
 
 from __future__ import annotations
 
+import base64
 import inspect
 from collections.abc import Iterable
 from typing import Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
 from threeds_mcp import __version__
 from threeds_mcp.server.facade import CalibrationFacade
@@ -27,11 +28,30 @@ from threeds_mcp.server.results import ToolResult
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 SERVER_NAME = "3ds-mcp"
+REPLY_BUDGET_BYTES = 1_048_576  # text + base64 images of one reply
 
 
 def to_call_tool_result(result: ToolResult) -> CallToolResult:
-    """Convert a ``ToolResult`` to the SDK's result: one text block, ``isError`` on all but OK."""
-    return CallToolResult(content=[TextContent(type="text", text=result.render())], is_error=result.is_error)
+    """Convert a ``ToolResult`` to the SDK's result: one text block, ``isError`` on all but OK.
+
+    A result that carries ``images`` (an ``ImageResult``: ``(name, png bytes)`` pairs) gets one image block per
+    PNG (base64, ``image/png``), after the text, while text plus base64 images stay within
+    ``REPLY_BUDGET_BYTES``. An image that would not fit is dropped and the text says so (the tool also keeps
+    such a file reachable by path)."""
+    text = result.render()
+    blocks: list[TextContent | ImageContent] = []
+    used = len(text.encode("utf-8"))
+    dropped: list[str] = []
+    for name, png in getattr(result, "images", ()):
+        encoded = base64.b64encode(png).decode("ascii")
+        if used + len(encoded) > REPLY_BUDGET_BYTES:
+            dropped.append(name)
+            continue
+        used += len(encoded)
+        blocks.append(ImageContent(type="image", data=encoded, mime_type="image/png"))
+    if dropped:
+        text += f"\n(image(s) {', '.join(dropped)} left out: the reply would exceed {REPLY_BUDGET_BYTES} bytes)"
+    return CallToolResult(content=[TextContent(type="text", text=text), *blocks], is_error=result.is_error)
 
 
 def tool_use_id_of(ctx: Any) -> str | None:

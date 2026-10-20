@@ -50,6 +50,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 LOG = logging.getLogger("threeds_mcp.gate")
 
 CLEANUP_TIMEOUT_S = 3.0
+SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
 
 
 @dataclass(frozen=True)
@@ -75,18 +76,47 @@ class GateSession:
         self._gate = gate
         self.spec = spec
         self.budget = budget
-        self.console = dataclasses.replace(gate.console, guard=_GuardView(self, gate.console.guard))
+        self._context_view = _ContextView(gate.console.context)
+        self.console = dataclasses.replace(
+            gate.console, guard=_GuardView(self, gate.console.guard), context=self._context_view
+        )
         self.played = False  # sticky: some play of this tool reached the guard
+        self.settled = False  # proven settled since the last play (menu closed / app proven running): see settle()
+        self.settled_reason = ""
+        self._gdb_checked = False
         self.latched = False  # this session already latched (or wrote latch-pending)
         self.latch_seen: str | None = None
         self.latch_error = ""  # why the durable latch could not be written (the in-memory latch holds)
 
     @asynccontextmanager
-    async def shielded(self) -> AsyncIterator[None]:
+    async def shielded(self, limit_s: float = SHIELD_LIMIT_S) -> AsyncIterator[anyio.CancelScope]:
         """A span that must finish even if the call is cancelled or hits its deadline (e.g. a macro's
-        closing check). Keep it short: it also shields the deadline. Cancellation is delivered after it."""
+        closing check), but never for longer than ``limit_s`` seconds. A shield also suspends the gate's
+        deadline, so it is bounded by its own scope INSIDE the shield. Yields that bound: when the body ran
+        out of time ``bound.cancelled_caught`` is true afterwards and the caller must treat the state as
+        unknown (raise ``Unknown``). Cancellation of the call is delivered after the span."""
         with anyio.CancelScope(shield=True):
-            yield
+            with anyio.move_on_after(limit_s) as bound:
+                yield bound
+
+    def settle(self, reason: str) -> None:
+        """Record that the console is proven settled: the menu is closed or the app is proven running.
+
+        This is the only way a post-play refusal, deadline or cancel is classed as "nothing sent" again
+        (``played`` itself stays sticky). The next play clears it."""
+        self.settled, self.settled_reason = True, reason
+
+    @property
+    def unsettled(self) -> bool:
+        """True when input reached the console and nothing has proven it settled since."""
+        return self.played and not self.settled
+
+    async def require_gdb(self) -> None:
+        """Gate check 7 (Luma version and debugger) for a tool that decides at run time to use GDB.
+        Raises ``Refused``. Done once per call."""
+        if not self._gdb_checked:
+            await self._gate.check_gdb()
+            self._gdb_checked = True
 
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
         """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget."""
@@ -121,23 +151,56 @@ class GateSession:
         if status.protocol < GUARD_PROTOCOL:
             raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {GUARD_PROTOCOL}")
 
-    async def play(self, script: Sequence[Step]) -> PlayOutcome:
-        """Check 5 and 6, then play. Guard gone before = Refused; lost during = neutral + pending."""
+    async def play(self, script: Sequence[Step], lease_required_s: float | None = None) -> PlayOutcome:
+        """Check 5 and 6, then play. Guard gone before = Refused; lost during = neutral + pending.
+
+        ``lease_required_s`` replaces the tool's whole-run lease requirement for this play (a macro's later
+        plays need only what they still use). Every step is told to the context tracker, so the context
+        rules hold for input from any lane (a tool that notes the same input afterwards is not counted twice)."""
         try:
             steps = validate_script(script)
         except ScriptError as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"invalid script: {exc}") from exc
-        await self.recheck()
-        was_played = self.played
+        await self.recheck(lease_required_s)
+        from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
+
+        names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
+        self._gate.console.context.note_input(names)
+        self._context_view.expect_duplicate(names)
+        was_played, was_settled = self.played, self.settled
         self.played = True
+        self.settled = False
         outcome = await self._gate.console.guard.play(steps)
         if not outcome.reached:
-            self.played = was_played  # this play never left the process; an earlier one still counts
+            self.played, self.settled = was_played, was_settled  # never left the process; an earlier play still counts
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
         if outcome.lost:
             await self._gate.guard_lost(self, outcome.error)
             raise Unknown(Reason.GUARD_LOST, "the guard went away during a play; neutral sent directly")
         return outcome
+
+
+class _ContextView:
+    """The context as a tool body sees it: ``play`` already told it about the input, so the same names noted again
+    by the tool right after the play (lane I's ``play_checked``) are swallowed once. Everything else passes through."""
+
+    def __init__(self, context: Any) -> None:
+        self._context = context
+        self._duplicate: tuple[str, ...] | None = None
+
+    def expect_duplicate(self, names: Sequence[str]) -> None:
+        """The play just noted ``names``; the next identical ``note_input`` is that same input."""
+        self._duplicate = tuple(names)
+
+    def note_input(self, buttons: Sequence[str]) -> None:
+        if self._duplicate is not None and tuple(buttons) == self._duplicate:
+            self._duplicate = None
+            return
+        self._duplicate = None
+        self._context.note_input(buttons)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._context, name)
 
 
 class _GuardView:
@@ -148,8 +211,8 @@ class _GuardView:
         self._session = session
         self._guard = guard
 
-    async def play(self, script: Sequence[Step]) -> PlayOutcome:
-        return await self._session.play(script)
+    async def play(self, script: Sequence[Step], lease_required_s: float | None = None) -> PlayOutcome:
+        return await self._session.play(script, lease_required_s)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._guard, name)
@@ -235,10 +298,10 @@ class Gate:
                 if checks:
                     await session.recheck()
                     if spec.needs_gdb:
-                        await self._check_gdb()
+                        await self.check_gdb()
                 result = await body(session)
         except Refused as exc:
-            if session.played:  # a packet already went out in this call: the state is not "nothing sent"
+            if session.unsettled:  # a packet already went out in this call: the state is not "nothing sent"
                 if exc.reason is Reason.LATCH_SET:
                     self._invalidate_context()  # someone else holds the latch; keep their reason
                 else:
@@ -261,7 +324,7 @@ class Gate:
 
     async def _unexpected(self, session: GateSession, exc: Exception) -> ToolResult:
         LOG.error("tool %s raised %r", session.spec.name, exc, exc_info=exc)
-        if session.played:
+        if session.unsettled:
             await self._ensure_latched(session, f"{session.spec.name} raised after a play")
             return self._finish(self._unknown(session, Reason.INTERNAL, type(exc).__name__), session)
         return self._finish(failed(Reason.INTERNAL, type(exc).__name__), session)
@@ -273,7 +336,7 @@ class Gate:
         return unknown(reason, text)
 
     # ---- check 7 -------------------------------------------------------------------------
-    async def _check_gdb(self) -> None:
+    async def check_gdb(self) -> None:
         check = await self.console.gdb.check()
         if not check.ok:
             raise Refused(Reason.GDB_UNAVAILABLE, check.error)
@@ -331,7 +394,7 @@ class Gate:
 
     async def _deadline(self, session: GateSession) -> ToolResult:
         name = session.spec.name
-        if not session.played:
+        if not session.unsettled:
             return self._finish(failed(Reason.DEADLINE, f"{name} exceeded {session.budget.deadline_s:.1f} s"), session)
         await self._abort_shielded()
         await self._ensure_latched(session, f"{name} exceeded its deadline after a play")
@@ -339,7 +402,7 @@ class Gate:
 
     async def _cancelled(self, session: GateSession) -> None:
         """Cancel: the play's socket is already closed; tell the guard to abort, shielded."""
-        if session.played:
+        if session.unsettled:
             await self._abort_shielded()
 
     async def _abort_shielded(self) -> None:
