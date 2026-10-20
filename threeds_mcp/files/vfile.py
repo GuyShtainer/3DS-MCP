@@ -23,6 +23,10 @@ VFILE_PORT = 4002
 # Probe finding (probe/rsp.py, P0.5): Luma frees the port's context on its next poll; a connect sooner than
 # this after the previous close is dropped. EVERY reconnect honours it, whichever path closed the socket.
 RECONNECT_PAUSE_S = 0.2
+SELECTED_TEXT = (
+    "a process was selected in Rosalina's debugger (Process list \u2192 Debug); "
+    "Luma released it when the server disconnected; call again"
+)
 CLOSE_GRACE_S = 1.0  # a close still gets this long after the budget ran out, so a handle is not leaked
 READ_CHUNK = 512  # one pread request; a short answer is normal and the loop continues
 WRITE_CHUNK = 512  # one pwrite; PacketSize is 0x400 and escaping can double a byte
@@ -34,6 +38,12 @@ _ESCAPED = {0x23, 0x24, 0x7D, 0x2A}
 
 class RspError(RuntimeError):
     """Transport or protocol failure."""
+
+
+class StatusNotClean(RspError):
+    """W0: the first packet ``?`` was answered, well-formed, with something other than ``W00`` (a process is selected in
+    Rosalina's debugger). A transport-class error, so every existing catcher classifies it by what had changed; the
+    service turns it into a REFUSED only where nothing was changed."""
 
 
 class VFileError(RspError):
@@ -164,6 +174,18 @@ class VFileClient:
         sock.settimeout(self._wait_s())
         self._sock, self._buffer, self.opens = sock, b"", 0
         self.connections += 1
+        self._status_gate()
+
+    def _status_gate(self) -> None:
+        """W0: the first packet of every connection is ``?``; only an exact ``W00`` passes, anything else closes at once."""
+        try:
+            reply = self.transact(b"?")
+        except BaseException:  # a timeout, a spent budget or a transport error: classified as before W0
+            self.close()
+            raise
+        if reply != b"W00":
+            self.close()
+            raise StatusNotClean(SELECTED_TEXT)
 
     def _check_budget(self) -> None:
         if self.budget is not None:

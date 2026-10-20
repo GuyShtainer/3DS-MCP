@@ -42,7 +42,9 @@ from threeds_mcp.files.vfile import (
     O_RDONLY,
     READ_CHUNK,
     RECONNECT_PAUSE_S,
+    SELECTED_TEXT,
     RspError,
+    StatusNotClean,
     VFileClient,
     VFileError,
 )
@@ -209,8 +211,12 @@ class SdFiles:
         async with self._lock:
             return await anyio.to_thread.run_sync(fn, *args)
 
-    def _transport_failed(self, what: str, exc: Exception) -> FilesFailed:
+    def _transport_failed(self, what: str, exc: Exception) -> FilesFailed | Refused:
+        """Only called where nothing was changed (post-write catchers make an Unknown instead). A ``?`` that was
+        answered with something other than ``W00`` is a REFUSED (W0): nothing but ``?`` was sent."""
         self.close()
+        if isinstance(exc, StatusNotClean):
+            return Refused(Reason.GDB_UNAVAILABLE, SELECTED_TEXT)
         return FilesFailed(f"{what}: {type(exc).__name__}: {exc}")
 
     async def _running_names(self, what: str) -> list[str]:

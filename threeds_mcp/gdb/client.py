@@ -149,6 +149,12 @@ async def _tcp_connect(host: str, port: int) -> anyio.abc.ByteStream:
     return await anyio.connect_tcp(host, port)
 
 
+SELECTED_TEXT = (
+    "a process was selected in Rosalina's debugger (Process list \u2192 Debug); "
+    "Luma released it when the server disconnected; call again"
+)
+
+
 class GdbClient:
     """Implements ``GdbFacade`` (``processes``, ``read``, ``last_luma``, ``check``) plus ``kill`` / ``launch`` / ``clock_refresh`` helpers."""
 
@@ -237,6 +243,13 @@ class GdbClient:
             await conn.aclose()
             self._closed_at = anyio.current_time()
 
+    @staticmethod
+    async def _status_ok(conn: RspStream, timeout: float) -> bool:
+        """W0: the first packet of every connection is ``?``; only an exact ``W00`` (nothing attached) passes.
+        Any other well-formed reply is "a process is selected". A timeout or transport error raises, and the
+        handshake handler classifies it as it always did."""
+        return await conn.transact("?", timeout) == b"W00"
+
     async def _open(self) -> LumaCheck:
         """Connect, negotiate, and read the Luma version: a NEW connection is a NEW Luma check."""
         await self._drop()
@@ -256,6 +269,10 @@ class GdbClient:
         self.connections += 1
         conn = RspStream(raw)
         try:
+            if not await self._status_ok(conn, timeout):
+                await conn.aclose()  # W0: Luma detaches and resumes the process, the selection is cleared
+                self._closed_at = anyio.current_time()
+                return LumaCheck(False, error=SELECTED_TEXT)
             await conn.transact("qSupported:multiprocess+;swbreak+;vContSupported+", timeout)
             if await conn.transact("!", timeout) != b"OK":
                 raise RspError("extended mode refused")

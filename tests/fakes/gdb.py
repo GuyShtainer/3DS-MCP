@@ -83,6 +83,10 @@ class FakeRspStub:
         self.events: list[tuple[str, float]] = []
         self.connections = 0
         self.cfw_reads = 0
+        self.status_reply: bytes | None = b"W00"  # reply to "?" when not selected; None = never answer (a timeout)
+        self.selected = False  # W0: a process is selected in Rosalina (Process list -> Debug): attached at accept, "?" -> T05
+        self.violations: list[str] = []  # selected mode: every packet that followed the "?"
+        self.status_raw: list[bytes] | None = None  # send these raw chunks instead of a framed reply to "?"
         self.attached: StubProcess | None = None
         self._attached_by: anyio.abc.ByteStream | None = None
         self.port = 0
@@ -136,6 +140,10 @@ class FakeRspStub:
         (as Luma notices it) and the process this connection halted is resumed."""
         self.connections += 1
         self._streams.append(stream)
+        if self.selected:  # Luma attaches the selected process at accept and halts it
+            held = self.processes[-1]
+            self.attached, self._attached_by = held, stream
+            self.event("attach")
         queue_in, queue_out = anyio.create_memory_object_stream[bytes](1000)
         try:
             async with anyio.create_task_group() as tasks:
@@ -164,6 +172,7 @@ class FakeRspStub:
 
     async def _serve(self, stream: anyio.abc.ByteStream, incoming) -> None:
         held: StubProcess | None = None
+        status_replied = False
         buf = b""
         while True:
             while b"$" not in buf or b"#" not in buf[buf.index(b"$") :] or len(buf) < buf.index(b"#") + 3:
@@ -174,6 +183,18 @@ class FakeRspStub:
             buf = buf[end + 3 :]
             await stream.send(b"+")
             self.log.append(payload.decode(errors="replace")[:60])
+            if self.selected:
+                if payload == b"?" and not status_replied:
+                    status_replied = True
+                    await stream.send(frame(b"T05thread:p2a.2a;"))
+                else:
+                    self.violations.append(payload.decode(errors="replace")[:60])
+                continue
+            if payload == b"?" and self.status_raw is not None and not self.selected:
+                for chunk in self.status_raw:
+                    await stream.send(chunk)
+                    await anyio.sleep(0.01)
+                continue
             reply, held = await self._answer(stream, payload, held)
             if reply is not None:
                 await stream.send(frame(reply))
@@ -181,6 +202,8 @@ class FakeRspStub:
     async def _answer(
         self, stream: anyio.abc.ByteStream, payload: bytes, held: StubProcess | None
     ) -> tuple[bytes | None, StubProcess | None]:
+        if payload == b"?":
+            return self.status_reply, held
         if payload.startswith(b"qSupported"):
             return b"PacketSize=400;qXfer:osdata:read+;multiprocess+;swbreak+", held
         if payload == b"!":

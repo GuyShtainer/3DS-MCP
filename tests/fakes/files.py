@@ -88,6 +88,14 @@ class FakeVFileStub:
         self.corrupt_reads_of: set[str] = set()  # after the first pwrite, every read of these paths is wrong
         self.corrupt_readbacks = 0  # after the first pwrite, corrupt this many whole-file reads, then behave
         self.delays: dict[str, float] = {}  # op name -> seconds to wait before answering (a stalling console)
+        self.status_reply: bytes = b"W00"  # the reply to the first packet "?" (W0); anything else is a selected process
+        self.status_script: list[bytes] = []  # replies to the next "?"s, consumed in order, then ``status_reply``
+        self.selected = False  # a process is selected in Rosalina: attached at accept, "?" -> T05, released at close
+        self.attached_now = 0  # connections that currently hold the selected process
+        self.released = 0  # how many were released by a close
+        self.status_raw: list[bytes] | None = None  # raw chunks sent instead of a framed reply to "?"
+        self.status_log: list[bytes] = []  # every "?" received
+        self.violations_after_status: list[str] = []  # selected mode: packets after a non-W00 "?" reply
         self.stat_size_lie: int | None = None  # stat reports this size instead of the real one
         self._pwrites = 0
         self._closing = False
@@ -148,6 +156,9 @@ class FakeVFileStub:
 
     def _serve(self, conn: socket.socket) -> None:
         state: dict = {"opens": 0, "fds": {}, "next_fd": 3, "stat": set()}
+        if self.selected:
+            self.attached_now += 1
+            state["holds"] = True
         buf = bytearray()
         conn.settimeout(10)
         try:
@@ -165,6 +176,20 @@ class FakeVFileStub:
                     conn.sendall(b"-")
                     continue
                 conn.sendall(b"+")
+                if payload == b"?":
+                    self.status_log.append(payload)
+                    answer = b"T05thread:p2a.2a;" if self.selected else (
+                        self.status_script.pop(0) if self.status_script else self.status_reply)
+                    state["status"] = answer
+                    if self.status_raw is not None and not self.selected:
+                        for chunk in self.status_raw:
+                            conn.sendall(chunk)
+                            time.sleep(0.01)
+                    elif answer is not None:
+                        conn.sendall(frame(answer))
+                    continue
+                if state.get("status", b"W00") != b"W00":
+                    self.violations_after_status.append(payload.decode(errors="replace")[:60])
                 reply = self._vfile(payload, state)
                 if reply is None:  # drop the connection without answering
                     return
@@ -174,6 +199,9 @@ class FakeVFileStub:
         except (OSError, ValueError):
             return
         finally:
+            if state.get("holds"):
+                self.attached_now -= 1
+                self.released += 1
             conn.close()
 
     def _vfile(self, payload: bytes, state: dict) -> bytes | None:
