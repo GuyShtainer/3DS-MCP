@@ -35,6 +35,7 @@ from probe.rsp import STAT_PIPELINE, VFile
 COMBO_HOLD_MS = 120
 COMBO_A_GAP_MS = 100
 A_HOLD_MS = 100
+PRE_KEY_HOLD_MS = 100
 B_STEP_MAX_MS = 2000
 B1_FACTOR = 1.5
 B1_PAD_MS = 200
@@ -267,9 +268,14 @@ class ShotMacro:
         return True
 
     # ---- the macro -------------------------------------------------------------------------
-    def take(self, label: str, before_close: Callable[[ShotResult], None] | None = None) -> ShotResult:
+    def take(self, label: str, before_close: Callable[[ShotResult], None] | None = None, *,
+             pre_keys: tuple[str, ...] = (), menu_open: bool = False) -> ShotResult:
         """Run the whole macro once.  ``before_close`` runs once the result screen is up (after the wait and
-        the bottom-screen check) and before any B; it may raise to stop with the menu left open."""
+        the bottom-screen check) and before any B; it may raise to stop with the menu left open.
+
+        Phase 2 errata (sitting 2 only; the defaults leave the script exactly as before): ``pre_keys`` are pressed
+        once between the combo and the A (E19: do L, R, Y change anything in the open main menu), and
+        ``menu_open`` skips the combo because the user opened the menu by hand (E13: an A in the open menu)."""
         if self._shared["halted"]:
             raise MacroError(f"the macro stopped earlier ({self._shared['halted']}); no further shots")
         if not self.cfg.combo_inert:
@@ -283,12 +289,15 @@ class ShotMacro:
             result.note = "g_frame is not advancing: the test app is not in front; nothing was sent"
             return self._finish(result)
         seq_before = self._shot_state()
-        play = self.guard.play([step(self.cfg.combo, COMBO_HOLD_MS), step([], self.cfg.gap_ms),
-                                step(["A"], A_HOLD_MS)])
-        if not play.ok or len(play.sent_ms) < 3:
+        head = [] if menu_open else [step(self.cfg.combo, COMBO_HOLD_MS), step([], self.cfg.gap_ms)]
+        if pre_keys:
+            head += [step(pre_keys, PRE_KEY_HOLD_MS), step([], self.cfg.gap_ms)]
+        script = head + [step(["A"], A_HOLD_MS)]
+        play = self.guard.play(script)
+        if not play.ok or len(play.sent_ms) < len(script):
             result.status, result.note = "play_failed", str(play.error)
             return self._finish(result)
-        a_wall = play.anchor_wall + play.sent_ms[2] / 1000.0 - play.anchor_mono   # sent_ms: absolute monotonic ms
+        a_wall = play.anchor_wall + play.sent_ms[len(script) - 1] / 1000.0 - play.anchor_mono   # sent_ms: absolute monotonic ms
         a_console = self.model.console_ms(a_wall)
         result.a_sent_wall = a_wall
         if self.cfg.fixed_wait:

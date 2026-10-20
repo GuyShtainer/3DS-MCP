@@ -111,13 +111,12 @@ def test_b2_soak_stops_when_the_frame_stalls(env):
 
 
 # ---- B3: install poll exhaustion sends no B -------------------------------------------------------------------
-def test_b3_install_poll_exhaustion_sends_no_b(env, tmp_path, monkeypatch):
-    env.fbi = FakeFbi()
+def test_b3_install_wait_exhaustion_sends_no_b(env, tmp_path, monkeypatch):
+    env.fbi = FakeFbi(ack=True, gated=True)               # the user never answers: no GET, no ack
     calibrate(env)
     cia = tmp_path / "app.cia"
     cia.write_bytes(b"c" * 100)
-    monkeypatch.setattr(p08_fbi, "MAX_POLLS", 3)
-    env.answers = {"Installing view = 1": "1"}
+    monkeypatch.setattr(p08_fbi, "INSTALL_LIMIT_S", 3.0)
     argv = env.argv("--stage", "install", "--cia", str(cia), "--lan-addr", "127.0.0.1",
                     "--fbi-port", str(env.fbi.port), "--repeat", "1")
     assert p08_fbi.main(argv, env.deps()) == 1
@@ -150,10 +149,12 @@ def test_m1_home_context_uses_a_human_closed_check(env):
 def test_m2_p08_needs_the_census(env):
     calibrate(env)
     (env.run_dir / "p02b_census.json").unlink()
-    assert p08_fbi.main(env.argv("--stage", "close"), env.deps()) == 1
+    close = ("--stage", "close", "--close-x", "100", "--close-y", "120")
+    assert p08_fbi.main(env.argv(*close), env.deps()) == 1
     assert "no census result" in env.result("p08_fbi-close")["outcome"]
     clear_census(env, ["home"])
-    assert p08_fbi.main(env.argv("--stage", "close"), env.deps()) == 0
+    env.answers = {"touch x": "100", "touch y": "120", "Marked Close point": "100 120"}
+    assert p08_fbi.main(env.argv(*close), env.deps()) == 0
 
 
 # ---- M3: raw hold ------------------------------------------------------------------------------------------------

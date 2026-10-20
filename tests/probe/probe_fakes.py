@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import queue
 import socket
 import struct
 import threading
@@ -23,6 +24,7 @@ SHOT_DIR = "sdmc:/luma/screenshots"
 EDGES_PATH = "sdmc:/3ds-mcp/testapp/edges.csv"
 BOOT_PATH = "sdmc:/3ds-mcp/testapp/boot.txt"
 ERRNO_ENOENT, ERRNO_EMFILE = 2, 24
+TEST_NAME = "0MCPTEST"
 
 
 class FakeClock:
@@ -307,6 +309,17 @@ class FakeStub:
         self.max_opens_seen = 0
         self.attached = False
         self.halted_at: float | None = None
+        # Phase 2 errata: more than the test app can run.  ``others`` = running apps other than the test app
+        # (name -> pid); ``title_names`` maps a title id to a process name for vRun (empty: every title is the test
+        # app, as before); a vRun while anything runs is refused like Luma's (A2) unless ``refuse_vrun_when_busy`` is off.
+        self.others: dict[str, int] = {}
+        self.title_names: dict[str, str] = {}
+        self.attached_name: str | None = None
+        self.vrun_log: list[str] = []
+        self.kill_log: list[str] = []
+        self.refuse_vrun_when_busy = True
+        self.vrun_spawns: list[str] = []          # extra processes that appear together with a vRun'd app
+        self.vrun_spawns: list[str] = []          # extra processes that appear together with a vRun'd app
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -410,13 +423,25 @@ class FakeStub:
         if payload.startswith(b"qXfer:osdata:read:"):
             return self._osdata(payload)
         if payload.startswith(b"vAttach;"):
+            pid = int(payload[len(b"vAttach;"):].decode(), 16)
+            self.attached_name = next((n for n, p in self._process_table() if p == pid), None)
             self.attached, self.halted_at = True, self.clock.mono()
             self.console.pause("gdb", self.halted_at)
             return b"S05"
         if payload.startswith(b"vRun;"):
-            if self.console.process_alive:
+            title = bytes.fromhex(payload[len(b"vRun;"):].decode().split(";")[0]).decode()
+            self.vrun_log.append(title)
+            name = self.title_names.get(title, TEST_NAME) if not self.title_names else self.title_names.get(title)
+            busy = self.console.process_alive or bool(self.others)
+            if name is None or (busy and self.refuse_vrun_when_busy):
                 return b"E01"
-            self.console.process_alive = True
+            if name == TEST_NAME:
+                self.console.process_alive = True
+            else:
+                self.others[name] = 100 + len(self.vrun_log)
+            for extra in self.vrun_spawns:
+                self.others[extra] = 700 + len(self.others)
+            self.attached_name = name
             self.attached, self.halted_at = True, self.clock.mono()
             self.console.pause("gdb", self.halted_at)
             return b"S05"
@@ -426,14 +451,22 @@ class FakeStub:
         if payload in (b"D", b"k"):
             self.console.resume("gdb", self.clock.mono())
             if payload == b"k":
-                self.console.process_alive = False
-            self.attached = False
+                self.kill_log.append(str(self.attached_name))
+                if self.attached_name in self.others:
+                    del self.others[self.attached_name]
+                elif self.attached_name in (TEST_NAME, None):
+                    self.console.process_alive = False
+            self.attached, self.attached_name = False, None
             return b"OK"
         if payload.startswith(b"m"):
             return self._memory(payload)
         if payload.startswith(b"vFile:"):
             return self._vfile(payload, state)
         return b""
+
+    def _process_table(self) -> list[tuple[str, int]]:
+        table = [(TEST_NAME, 42)] if self.console.process_alive else []
+        return table + list(self.others.items()) + [("menu", 11)]
 
     def _osdata(self, payload: bytes) -> bytes:
         _, _, rest = payload.decode().partition("osdata:read:")
@@ -443,9 +476,9 @@ class FakeStub:
             xml = ('<osdata type="types"><item><column name="type">processes</column></item>'
                    '<item><column name="type">cfwversion</column></item></osdata>')
         elif annex == "processes":
-            alive = '<item><column name="pid">42</column><column name="command">0MCPTEST</column></item>'
-            xml = f'<osdata type="processes">{alive if self.console.process_alive else ""}' \
-                  '<item><column name="pid">11</column><column name="command">menu</column></item></osdata>'
+            items = "".join(f'<item><column name="pid">{pid}</column><column name="command">{name}</column></item>'
+                            for name, pid in self._process_table())
+            xml = f'<osdata type="processes">{items}</osdata>'
         else:
             xml = '<osdata type="cfwversion"><item><column name="version">Luma3DS v13.4</column></item></osdata>'
         data = xml.encode()
@@ -618,11 +651,20 @@ class FakeFtp:
 
 
 class FakeFbi:
-    """Listens on loopback like FBI's Receive URL(s) view: u32 big-endian length, then the bytes."""
+    """Listens on loopback like FBI's Receive URL(s) view: u32 big-endian length, then the bytes.
 
-    def __init__(self, fetch: bool = False):
+    ``fetch``: like the console, download each pushed URL (from a thread).  ``ack``: keep the connection open
+    and send one ack byte when the install action ends (after the download on Yes, at once on No), as FBI does
+    (Phase 2 A10).  ``gated``: wait for the operator (:meth:`release`) before acting on a push, so a test can
+    model "the user answers the prompt later"; ``release("yes")`` fetches, ``release("no")`` does not."""
+
+    def __init__(self, fetch: bool = False, *, ack: bool = False, gated: bool = False):
         self.received: list[bytes] = []
         self.fetch = fetch          # True: like the console, download each pushed URL (from a thread)
+        self.ack, self.gated = ack, gated
+        self.answers: queue.Queue = queue.Queue()
+        self.acks_sent: list[str] = []         # "yes" / "no" per push that was acked
+        self.fetches: list[str] = []           # URLs actually fetched
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(2)
@@ -632,21 +674,67 @@ class FakeFbi:
     def close(self) -> None:
         self.listener.close()
 
+    def release(self, answer: str = "yes") -> None:
+        """The user answers the prompt (gated mode)."""
+        self.answers.put(answer)
+
     def _accept(self) -> None:
         while True:
             try:
                 conn, _ = self.listener.accept()
             except OSError:
                 return
+            if self.ack or self.gated:
+                threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+                continue
             with conn:
-                head = conn.recv(4)
-                (length,) = struct.unpack(">I", head)
-                body = b""
-                while len(body) < length:
-                    body += conn.recv(length - len(body))
+                try:
+                    body = self._read_push(conn)
+                except ConnectionError:
+                    continue                      # a port probe (banner check): connected and left
                 self.received.append(body)
                 if self.fetch:
                     threading.Thread(target=self._download, args=(body.decode().strip(),), daemon=True).start()
+
+    @staticmethod
+    def _read_push(conn: socket.socket) -> bytes:
+        head = b""
+        while len(head) < 4:                         # recv may return fewer bytes under load
+            piece = conn.recv(4 - len(head))
+            if not piece:
+                raise ConnectionError("push closed before its length")
+            head += piece
+        (length,) = struct.unpack(">I", head)
+        body = b""
+        while len(body) < length:
+            piece = conn.recv(length - len(body))
+            if not piece:
+                raise ConnectionError("push closed mid-body")
+            body += piece
+        return body
+
+    def _session(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                body = self._read_push(conn)
+            except ConnectionError:
+                return                            # a port probe (banner check): connected and left
+            self.received.append(body)
+            answer = "yes"
+            if self.gated:
+                try:
+                    answer = self.answers.get(timeout=30)
+                except queue.Empty:
+                    return
+            if answer == "yes" and self.fetch:
+                self.fetches.append(body.decode().strip())
+                self._download(body.decode().strip())
+            if self.ack:
+                try:
+                    conn.sendall(b"\x00")
+                    self.acks_sent.append(answer)
+                except OSError:
+                    pass
 
     @staticmethod
     def _download(url: str) -> None:

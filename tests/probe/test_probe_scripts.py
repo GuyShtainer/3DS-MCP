@@ -66,7 +66,7 @@ class Env:
         return "1"
 
     def connect(self, host, port, timeout):
-        if self.fbi is not None and port == self.fbi.port:
+        if (self.fbi is not None and port == self.fbi.port) or (self.ftp is not None and port == self.ftp.port):
             return socket.create_connection(("127.0.0.1", port), timeout)
         return self.rig.connect(host, port, timeout)
 
@@ -296,7 +296,7 @@ def test_p09_soak_records_a_shot_that_left_the_menu_open_and_stops(env):
 
 def clear_census(env, contexts=None):
     env.run_dir.mkdir(parents=True, exist_ok=True)
-    names = contexts if contexts is not None else list(p02b_census.CONTEXTS)
+    names = contexts if contexts is not None else list(p02b_census.ALL_CONTEXTS)
     (env.run_dir / "p02b_census.json").write_text(json.dumps({"allowed_contexts": names}))
 
 
@@ -308,22 +308,23 @@ def calibrate(env):
 
 
 def test_p08_install_stage(env, tmp_path):
-    env.fbi = FakeFbi()
+    env.fbi = FakeFbi(fetch=True, ack=True)
     calibrate(env)
     cia = tmp_path / "app.cia"
     cia.write_bytes(b"c" * 5000)
-    env.answers = {"Installing view = 1": ["1", "2"]}
     argv = env.argv("--stage", "install", "--cia", str(cia), "--lan-addr", "127.0.0.1",
                     "--fbi-port", str(env.fbi.port), "--repeat", "1")
     assert p08_fbi.main(argv, env.deps()) == 0
     assert len(env.fbi.received) == 1 and env.fbi.received[0].startswith(b"http://127.0.0.1:")
-    assert env.result("p08_fbi-install")["round1"]["file_size"] == 5000
+    round1 = env.result("p08_fbi-install")["round1"]
+    assert round1["file_size"] == 5000 and round1["whole_file_served"] and round1["gets"] == 1
+    assert round1["ack_byte"] == 0 and round1["range_seen"] is False
     presses = [s[0]["buttons"] for s in env.rig.guard.plays if s[0]["buttons"] in (["B"], ["UP"])]
     assert ["B"] in presses
 
 
 def test_p08_install_refuses_a_non_expected_prompt_with_one_b(env, tmp_path):
-    env.fbi = FakeFbi()
+    env.fbi = FakeFbi(ack=True, gated=True)
     calibrate(env)
     cia = tmp_path / "app.cia"
     cia.write_bytes(b"c" * 100)
@@ -345,14 +346,24 @@ def test_p08_needs_calibration(env, tmp_path):
     assert "calibration" in env.result("p08_fbi-launch")["outcome"]
 
 
-def test_p08_launch_and_close_stages(env):
+def test_p08_launch_stage_walks_route_f_and_records_the_index(env):
     calibrate(env)
+    env.answers = {"Index of the test app": "0"}
     assert p08_fbi.main(env.argv("--stage", "launch", "--build-id", "TESTBUILD1"), env.deps()) == 0
-    assert env.result("p08_fbi-launch")["build_id_after_launch"] is True
-    assert p08_fbi.main(env.argv("--stage", "close"), env.deps()) == 0
-    assert env.result("p08_fbi-close")["close_by_hand"]
-    assert not any("touch" in s[0] for s in env.rig.guard.plays)    # no coordinates typed, none sent
-    assert not any("touch x" in p or "touch y" in p for p in env.prompts)
+    result = env.result("p08_fbi-launch")
+    assert result["build_id_after_launch"] is True and result["test_app_index"] == "0"
+    steps = [step["buttons"] for play in env.rig.guard.plays for step in play]
+    assert steps.count(["DOWN"]) == 6 and ["UP"] not in steps            # DOWN x6 from item 0, no UP
+
+
+def test_p08_close_stage_touches_twice_and_records_the_point(env):
+    calibrate(env)
+    env.answers = {"touch x": "100", "touch y": "120", "Marked Close point": "100 120"}
+    assert p08_fbi.main(env.argv("--stage", "close", "--close-x", "100", "--close-y", "120"), env.deps()) == 0
+    result = env.result("p08_fbi-close")
+    assert result["touch_precheck"]["within_4px"] is True and result["close_point"] == [100, 120]
+    touches = [s[0] for s in env.rig.guard.plays if "touch" in s[0]]
+    assert [t["touch"] for t in touches] == [[100, 120], [100, 120]]       # exactly the two touches of E3
 
 
 def test_scripts_write_only_under_the_state_dir(env, tmp_path):

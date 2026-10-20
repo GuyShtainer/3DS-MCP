@@ -149,7 +149,8 @@ def test_p08_asks_the_combo_confirmation_before_any_input(env):
     seen = []
     real = env.say
     env.say = lambda t: (real(t), seen.append((t, len(env.rig.guard.plays) - plays)))
-    assert p08_fbi.main(env.argv("--stage", "close"), env.deps()) == 0
+    env.answers = {"touch x": "100", "touch y": "120", "Marked Close point": "100 120"}
+    assert p08_fbi.main(env.argv("--stage", "close", "--close-x", "100", "--close-y", "120"), env.deps()) == 0
     first = next(n for t, n in seen if "EXACTLY" in t)
     assert first == 0
 

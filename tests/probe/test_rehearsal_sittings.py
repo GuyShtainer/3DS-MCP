@@ -30,6 +30,8 @@ from probe.scripts import (
     p07_ftpd_clock,
     p08_fbi,
     p09_soak,
+    p2_effects,
+    p2_ranged_copy,
 )
 
 NEUTRAL = _b_api.ir.neutral_packet()
@@ -47,7 +49,8 @@ class Operator:
         self.rig, self.env = rig, Env(rig, tmp_path)
         self.env.say = self.say                              # the app-holds-files model follows the prompts
         self.env.ask = self.ask
-        self.env.answers = {"Did either B": "n", "Installing view = 1": ["1", "2"]}
+        self.env.answers = {"Did either B": "n", "Installing view = 1": ["1", "2"],
+                        "Index of the test app": "0", "touch x": "100", "touch y": "120", "Marked Close point": "100 120"}
         self.context = ""
         self.screen_changes: set[str] = set()                # contexts where the operator sees the screen change
         self.stop_at: set[str] = set()                       # contexts where the operator types stop
@@ -137,7 +140,7 @@ def op(rig, tmp_path):
     rig.console.combo = frozenset(runenv.DEFAULT_COMBO)           # a console that still has Rosalina's default
     rig.console.files[FOREIGN] = b"not ours"
     operator = Operator(rig, tmp_path)
-    operator.env.fbi = FakeFbi(fetch=True)
+    operator.env.fbi = FakeFbi(fetch=True, ack=True)
     operator.env.ftp = FakeFtp(rig.console)
     yield operator
     operator.env.fbi.close()
@@ -208,10 +211,12 @@ def sitting_two(op: Operator, tmp_path, *, fbi_cleared: bool = True) -> Path:
     op.row("0 clock refresh", clock_refresh, *run_dir)
     assert json.loads((run / "clock.json").read_text())["taken_utc"] > op.rig.clock.wall() - 3600.0
     if fbi_cleared:
+        op.row("E18 census extras", p02b_census, "--contexts", ",".join(p02b_census.EXTRA_CONTEXTS))
+        assert set(p02b_census.EXTRA_CONTEXTS) <= set(json.loads((run / "p02b_census.json").read_text())["allowed_contexts"])
         op.row("1 P0.8 install", p08_fbi, "--stage", "install", "--cia", str(cia), "--lan-addr", "127.0.0.1",
                "--fbi-port", str(op.env.fbi.port), *run_dir)
         op.row("2 P0.8 launch", p08_fbi, "--stage", "launch", "--build-id", BUILD_ID, *run_dir)
-        op.row("3 P0.8 close", p08_fbi, "--stage", "close", *run_dir)
+        op.row("3 P0.8 close", p08_fbi, "--stage", "close", "--close-x", "100", "--close-y", "120", *run_dir)
     op.launch_app()
     op.row("4a P0.9 soak", p09_soak, "--minutes", "30", *run_dir)
     op.row("4b P0.1 post-soak", p01_count, "--phase", "post-soak", *run_dir)
@@ -257,7 +262,7 @@ def test_a_failing_fbi_context_makes_p08_fall_back(op, tmp_path):
     op.row("S2-0 clock refresh", clock_refresh, "--run-dir", str(run))
     refused_row(op, "S2-1 install", "install", run, "census did not clear", "fbi_install_prompt")
     refused_row(op, "S2-2 launch", "launch", run, "census did not clear")
-    op.row("S2-3 close (HOME only)", p08_fbi, "--stage", "close", "--run-dir", str(run))
+    op.row("S2-3 close (HOME only)", p08_fbi, "--stage", "close", "--close-x", "100", "--close-y", "120", "--run-dir", str(run))
     op.launch_app()
     op.row("S2-4 soak", p09_soak, "--minutes", "30", "--run-dir", str(run))
 
@@ -283,6 +288,7 @@ def test_a_stopped_census_keeps_its_data_and_a_rerun_completes_it(op, tmp_path):
     assert merged["allowed_contexts"] == [n for n in p02b_census.CONTEXTS], merged["allowed_contexts"]
     op.launch_app()
     op.row("S2-0c clock refresh", clock_refresh, "--run-dir", str(run))
+    op.row("E18 census extras", p02b_census, "--contexts", ",".join(p02b_census.EXTRA_CONTEXTS), "--run-dir", str(run))
     op.row("S2-2 launch", p08_fbi, "--stage", "launch", "--build-id", BUILD_ID, "--run-dir", str(run))
 
 
@@ -357,9 +363,94 @@ def test_launch_is_verified_by_a_new_boot_block_not_by_an_old_one(op, tmp_path):
     op.rig.clock.advance(DAY_S)
     op.launch_app()
     op.row("S2-0 clock refresh", clock_refresh, "--run-dir", str(run))
+    op.rig.console.process_alive = False
+    op.row("E18 census extras", p02b_census, "--contexts", ",".join(p02b_census.EXTRA_CONTEXTS), "--run-dir", str(run))
     op.app_never_starts = True                  # the launch prompt shows and A is pressed, but nothing starts
     boot = "sdmc:/3ds-mcp/testapp/boot.txt"
     before = op.rig.console.files[boot]
     result = op.row("S2-2 launch", p08_fbi, "--stage", "launch", "--build-id", BUILD_ID, "--run-dir", str(run))
     assert op.rig.console.files[boot] == before
     assert result["boot_txt_grew"] is False and result["build_id_after_launch"] is False
+
+
+def test_sitting_two_errata_rows_end_to_end(op, tmp_path):
+    """Sitting 2 as typed in the RUNBOOK (2a: no hands; 2b: attended), then the errata rows E17, E5-E19, E10 and the
+    install group, on made-up title IDs and a made-up local-only app manifest."""
+    fbi_id, ftpd_id, lapp_id = "00040000000AAA01", "00040000000AAA02", "00040000000BBB01"
+    runenv.manifests_dir().mkdir(parents=True, exist_ok=True)
+    (runenv.manifests_dir() / "lapp.toml").write_text(
+        f'title_id = "{lapp_id}"\nprocess_name = "LAPPFAKE"\nsaves = ["sdmc:/fake/save.bin"]\n'
+        'backup = ["sdmc:/fake/backup.bin"]\ntransient = []\nquiet_ms = 500\n')
+    op.rig.console.files.update({"sdmc:/fake/save.bin": b"s" * 9000, "sdmc:/fake/backup.bin": b"b" * 700})
+    op.rig.stub.title_names = {fbi_id: "FBIFAKE0", ftpd_id: "FTPFAKE0", p04_vrun.TEST_APP_TITLE_ID: "0MCPTEST",
+                               lapp_id: "LAPPFAKE"}
+    sitting_one(op, tmp_path)
+    toml = runenv.config_dir() / "console.toml"
+    toml.write_text(toml.read_text() + f'[tool_apps.fbi]\ntitle_id = "{fbi_id}"\n[tool_apps.ftpd]\ntitle_id = "{ftpd_id}"\n')
+    run = sitting_two(op, tmp_path)
+    op.rig.console.process_alive = False
+    op.rig.stub.others.clear()
+    original_say = op.say
+
+    def say(text):
+        original_say(text)
+        if "Close the test app from HOME" in text:
+            op.rig.console.process_alive = False
+        if "close it from HOME yourself" in text:
+            op.rig.stub.others.pop("FBIFAKE0", None)
+        if "Open the Rosalina menu on its MAIN level" in text or "Open the Rosalina menu over it" in text:
+            op.rig.console.state = "main"
+            op.rig.console.pause("menu", op.rig.clock.mono())
+    op.say = say
+    op.env.say = say
+    run_dir = ["--run-dir", str(run)]
+    ports = ["--fbi-port", str(op.env.fbi.port), "--ftp-port", str(op.env.ftp.port), "--banner-wait", "0.1"]
+    op.row("E17 ranged copy", p2_ranged_copy, "--manifest", "lapp", *run_dir)
+    rows = "e5,e6,e7a,e7b,e8,e9,e14,e16,e11,e12,e19,e10"
+    op.row("E5-E16 effects", p2_effects, "--rows", rows, "--l-app", "lapp",
+           *ports, *run_dir)
+    cia = tmp_path / "0MCPTEST.cia"
+    cia.write_bytes(b"c" * 4000)
+    op.rig.console.files["sdmc:/fake/last-request"] = b"x"
+    op.row("E13/E7c/E15 install group", p2_effects, "--rows", "install", "--cia", str(cia), "--lan-addr", "127.0.0.1",
+           "--throttle-s", "0.3", "--last-request-path", "sdmc:/fake/last-request", "--expect-build-id", BUILD_ID,
+           *ports, *run_dir)
+    group = json.loads((run / "p2_effects-install.json").read_text())
+    assert group["e13_install"]["install_completed"] and group["e7c_test_app"]["build_id_is_the_installed_one"]
+    op.row("E5-E16 effects again", p2_effects, "--rows", "e9", "--compare-home-idle",
+           str(next(runenv.state_dir().glob("home_idle-*.json"))), *ports, *run_dir)
+    effects = json.loads((run / "p2_effects-e9.json").read_text())
+    assert effects["e9"]["equal_to_earlier_boot_set"] is True
+    assert json.loads((run / "p2_ranged_copy.json").read_text())["all_pass"]
+    op.assert_rule7()
+
+
+def test_sitting_2a_runs_in_the_runbooks_exact_order(op, tmp_path):
+    """2a: clock refresh, census extras, p2_effects e5,e6,e9,e16, soak, post-soak count; then 2b opens with the E9 compare."""
+    fbi_id, ftpd_id = "00040000000AAA01", "00040000000AAA02"
+    sitting_one(op, tmp_path)
+    toml = runenv.config_dir() / "console.toml"
+    toml.write_text(toml.read_text() + f'[tool_apps.fbi]\ntitle_id = "{fbi_id}"\n[tool_apps.ftpd]\ntitle_id = "{ftpd_id}"\n')
+    op.rig.stub.title_names = {fbi_id: "FBIFAKE0", ftpd_id: "FTPFAKE0", p04_vrun.TEST_APP_TITLE_ID: "0MCPTEST"}
+    run = op.run_dir()
+    run_dir = ["--run-dir", str(run)]
+    ports = ["--fbi-port", str(op.env.fbi.port), "--ftp-port", str(op.env.ftp.port), "--banner-wait", "0.1"]
+    op.rig.clock.advance(DAY_S + 3600.0)
+    op.launch_app()
+    op.row("0 clock refresh", clock_refresh, *run_dir)
+    op.rig.console.process_alive = False                       # Guy closes the test app when asked
+    op.row("E18 census extras", p02b_census, "--contexts", ",".join(p02b_census.EXTRA_CONTEXTS), *run_dir)
+    op.row("E5 E6 E9 E16", p2_effects, "--rows", "e5,e6,e9,e16", *ports, *run_dir)
+    effects = json.loads((run / "p2_effects-e5_e6_e9_e16.json").read_text())
+    assert effects["e9"]["equal_to_run_start"] is True and effects["e16"]["banner_again"]
+    assert op.rig.stub.others == {} and not op.rig.console.process_alive      # ended at HOME's idle set
+    op.launch_app()
+    op.row("4a P0.9 soak", p09_soak, "--minutes", "30", *run_dir)
+    op.row("4b P0.1 post-soak", p01_count, "--phase", "post-soak", *run_dir)
+    # 2b, after its own reboot: the first effects command is the A21 compare
+    saved = runenv.state_dir() / effects["e9"]["saved_as"]
+    op.rig.console.process_alive = False
+    op.row("2b E9 compare", p2_effects, "--rows", "e9", "--compare-home-idle", str(saved), *ports, *run_dir)
+    compare = json.loads((run / "p2_effects-e9.json").read_text())
+    assert compare["e9"]["equal_to_earlier_boot_set"] is True
+    op.assert_rule7()

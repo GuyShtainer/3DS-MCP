@@ -87,3 +87,29 @@ def run_dir(explicit: str | None = None, *, reuse: bool = True, now: datetime | 
 
 def write_json(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True, default=str) + "\n")
+
+
+# ---- title IDs and local manifests (Phase 2 errata): never a literal in a script ----------------------------------
+def tool_app(name: str) -> dict:
+    """``[tool_apps.<name>]`` of console.toml (``title_id``, optional ``process_name``); ConfigError when absent."""
+    entry = load_console().get("tool_apps", {}).get(name)
+    if not isinstance(entry, dict) or not str(entry.get("title_id", "")).strip():
+        raise ConfigError(f"console.toml has no [tool_apps.{name}] with a title_id (local only, never committed)")
+    return entry
+
+
+def manifests_dir() -> Path:
+    return state_dir() / "manifests"
+
+
+def load_local_manifest(name: str) -> dict:
+    """A local app manifest from ``<state dir>/manifests/<name>.toml`` (flat TOML: title_id, process_name, saves,
+    optional_saves, backup, transient, quiet_ms, boot_ms).  ConfigError when absent: the row is then skipped."""
+    path = manifests_dir() / f"{name}.toml"
+    if not path.is_file():
+        raise ConfigError(f"no local manifest '{name}' in the state folder's manifests directory")
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    if not str(data.get("title_id", "")).strip():
+        raise ConfigError(f"local manifest '{name}' has no title_id")
+    return data

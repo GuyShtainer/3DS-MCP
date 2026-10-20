@@ -26,6 +26,13 @@ CONTEXTS = {
     "fbi_titles": ("FBI Titles list after it has loaded", 2),
     "fbi_launch_prompt": ("FBI launch prompt (answer B by hand afterwards)", 2),
 }
+# Phase 2 errata E18, run in sitting 2 only (never part of the default list, so sitting 1 is unchanged): the main
+# menu with the cursor on the two items the install and launch walks shoot first.
+EXTRA_CONTEXTS = {
+    "fbi_main_remote_install": ("FBI main menu with the cursor on Remote Install (item 11)", 2),
+    "fbi_main_titles": ("FBI main menu with the cursor on Titles (item 6)", 2),
+}
+ALL_CONTEXTS = {**CONTEXTS, **EXTRA_CONTEXTS}
 
 
 def load_prior_census(probe: c.Probe, combo: str) -> dict:
@@ -38,9 +45,9 @@ def load_prior_census(probe: c.Probe, combo: str) -> dict:
 
 def run(probe: c.Probe) -> None:
     wanted = [x for x in probe.args.contexts.split(",") if x]
-    unknown = [name for name in wanted if name not in CONTEXTS]
+    unknown = [name for name in wanted if name not in ALL_CONTEXTS]
     if unknown:
-        raise c.StopProbe(f"unknown context {unknown}; known: {', '.join(CONTEXTS)}")
+        raise c.StopProbe(f"unknown context {unknown}; known: {', '.join(ALL_CONTEXTS)}")
     outside = [name for name in wanted if name != "test_app"]
     refusal = _b_api.validate_combo_for_outside(runenv.combo_from_config()) if outside else None
     if refusal:       # before any input: the combo in console.toml is not safe in FBI/HOME (remap declined?)
@@ -68,7 +75,7 @@ def run(probe: c.Probe) -> None:
     entry_info = {"combo": "+".join(base.cfg.combo), "clock_taken_utc": base.model.taken_utc}
     try:
         for name in wanted:
-            description, shots = CONTEXTS[name]
+            description, shots = ALL_CONTEXTS[name]
             inert = name == "test_app"
             if not inert and not clock_checked:
                 age = c.clock_age_s(probe)          # after the test-app shots and before the hand navigation
@@ -116,7 +123,7 @@ def run(probe: c.Probe) -> None:
         # saved on every path, a stop included: what was learned so far must reach the run folder, and a
         # context stays out of allowed_contexts unless it finished and passed
         probe.note("census", census)
-        probe.note("allowed_contexts", [n for n in CONTEXTS if census.get(n, {}).get("passes")])
+        probe.note("allowed_contexts", [n for n in ALL_CONTEXTS if census.get(n, {}).get("passes")])
         base.save_calibration(probe.run_dir / c.CALIBRATION_FILE)
         if served is not None:
             probe.note("served_bytes", served.bytes_sent)
