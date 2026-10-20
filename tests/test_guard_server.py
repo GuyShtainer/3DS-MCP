@@ -25,9 +25,9 @@ from threeds_mcp.script import Step, press
 class LiveGuard:
     """Engine + socket server + ticker thread + UDP sender aimed at a loopback receiver."""
 
-    def __init__(self, receiver, path):
+    def __init__(self, receiver, path, phase0=False):
         send, self.udp = make_udp_sender("127.0.0.1", receiver.port)
-        self.engine = GuardEngine(send, host="127.0.0.1")
+        self.engine = GuardEngine(send, host="127.0.0.1", phase0=phase0)
         self.server = GuardServer(self.engine, path)
         self.stop = threading.Event()
         self.ticker = threading.Thread(target=self._run, daemon=True)
@@ -53,7 +53,7 @@ class LiveGuard:
 
 @pytest.fixture
 def live(udp_receiver, isolated_env):
-    with LiveGuard(udp_receiver, isolated_env / "st" / "g.sock") as guard:
+    with LiveGuard(udp_receiver, isolated_env / "st" / "g.sock", phase0=True) as guard:  # Phase 0 plays (no hello)
         yield guard
 
 

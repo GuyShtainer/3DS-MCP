@@ -49,7 +49,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", help="console IP; overrides console.toml")
     parser.add_argument("--version", action="version", version=f"3ds-mcp {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
+    guard_parser = sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
+    guard_parser.add_argument("--phase0", action="store_true",
+                              help="Phase 0 sittings only: any local process may play until the first hello")
     sub.add_parser("neutral", help="send three neutral packets straight to the console")
     sub.add_parser("stop", help="abort the guard (if up), then send neutral directly")
     sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
@@ -83,7 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "stop":
             return _stop(host, port)
-        return run_guard(host, port, Path(guard_socket_path()))
+        return run_guard(host, port, Path(guard_socket_path()), phase0=args.phase0)
     except ConfigError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 2

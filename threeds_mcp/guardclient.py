@@ -74,8 +74,10 @@ def status(path: Path | None = None) -> dict[str, Any]:
     return reply
 
 
-def play(script: Iterable[Step], path: Path | None = None) -> PlayResult:
+def play(script: Iterable[Step], path: Path | None = None, token: str | None = None) -> PlayResult:
     """Play ``script`` on the guard's clock and wait for it to finish.
+
+    ``token`` is the hello reply's token; a strict guard refuses a play without it.
 
     An invalid script is refused here, whole, before anything is sent. Without a lease,
     or without a guard, the result has ``ok=False`` and an ``error`` text.
@@ -84,7 +86,9 @@ def play(script: Iterable[Step], path: Path | None = None) -> PlayResult:
         steps = validate_script(script)
     except ScriptError as exc:
         return PlayResult(False, f"invalid script: {exc}")
-    request = {"op": "play", "script": script_to_json(steps)}
+    request: dict[str, Any] = {"op": "play", "script": script_to_json(steps)}
+    if token is not None:
+        request["token"] = token
     try:
         reply = _exchange(request, SCRIPT_MAX_MS / 1000 + REPLY_SLACK_S, path)
     except (OSError, ValueError) as exc:

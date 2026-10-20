@@ -2,9 +2,8 @@
 
 ``AsyncGuard`` implements ``facade.GuardFacade``. Cancelling a call closes its socket on the
 way out (the guard aborts a play whose client disconnects); the gate then sends ``abort`` in
-a shielded cleanup. Only ``status``/``play``/``abort`` exist on today's guard; ``hello``,
-``confirm`` and ``latch`` are lane K's ops and answer "unknown op" until it lands, which the
-client reports as a plain refusal (``False`` / "no").
+a shielded cleanup. ``hello``, ``confirm`` and ``latch`` are guard protocol 2 (lane K); a
+protocol-1 guard answers "unknown op", which the client reports as a plain refusal (``False`` / "no").
 """
 
 from __future__ import annotations
@@ -83,6 +82,7 @@ class AsyncGuard:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path
         self._hello_stream: anyio.abc.ByteStream | None = None
+        self._token: str | None = None  # the hello reply's token: sent with every play and confirm, never logged
 
     @property
     def target(self) -> str:
@@ -108,6 +108,10 @@ class AsyncGuard:
                     anyio.ClosedResourceError, RecursionError) as exc:  # fmt: skip
                 raise GuardLost(f"guard gave no usable reply: {exc!r}") from exc
 
+    def _add_token(self, request: dict[str, Any]) -> None:
+        if self._token is not None:
+            request["token"] = self._token
+
     async def status(self) -> GuardStatus:
         """Return the guard status; never raises (``reachable=False`` when it is gone)."""
         try:
@@ -127,7 +131,8 @@ class AsyncGuard:
 
     async def play(self, script: Sequence[Step]) -> PlayOutcome:
         """Play ``script`` (already validated). Distinguishes not-reached from lost."""
-        request = {"op": "play", "script": script_to_json(list(script))}
+        request: dict[str, Any] = {"op": "play", "script": script_to_json(list(script))}
+        self._add_token(request)
         try:
             reply = await self._exchange(request, SCRIPT_MAX_MS / 1000 + REPLY_SLACK_S)
         except GuardUnreachable as exc:
@@ -167,16 +172,20 @@ class AsyncGuard:
                 anyio.ClosedResourceError, RecursionError):  # fmt: skip
             await stream.aclose()
             return False
-        if reply.get("ok") is not True:
-            await stream.aclose()
+        token = reply.get("token")
+        if reply.get("ok") is not True or not isinstance(token, str) or not token:
+            await stream.aclose()  # a hello without a token cannot be used for play or confirm
             return False
         self._hello_stream = stream
+        self._token = token
         return True
 
     async def confirm(self, question: str, tool: str) -> ConfirmResult:
         """Ask the guard window a yes/no question; anything but an explicit yes is no."""
         try:
-            reply = await self._exchange({"op": "confirm", "question": question, "tool": tool}, 130.0)
+            request: dict[str, Any] = {"op": "confirm", "question": question, "tool": tool}
+            self._add_token(request)
+            reply = await self._exchange(request, 130.0)
         except OSError as exc:
             return ConfirmResult(False, str(exc))
         if reply.get("ok") is True and reply.get("answer") is True:
@@ -184,9 +193,14 @@ class AsyncGuard:
         return ConfirmResult(False, str(reply.get("error") or "no"))
 
     async def latch(self, reason: str) -> bool:
-        """Ask the guard to latch; False when it is unreachable or refuses."""
+        """Ask the guard to latch; True only when it also wrote ``latch.json`` (``persisted``).
+
+        ``ok`` with ``persisted: false`` is False: the latch lives in the guard's memory only, so
+        the caller must write ``latch-pending`` too (the gate does, on any False).
+        """
         try:
-            return (await self._exchange({"op": "latch", "reason": reason}, STATUS_TIMEOUT_S)).get("ok") is True
+            reply = await self._exchange({"op": "latch", "reason": reason}, STATUS_TIMEOUT_S)
+            return reply.get("ok") is True and reply.get("persisted") is True
         except OSError:
             return False
 
@@ -197,5 +211,6 @@ class AsyncGuard:
     async def aclose(self) -> None:
         """Close the hello connection (unbinds this server at the guard)."""
         stream, self._hello_stream = self._hello_stream, None
+        self._token = None
         if stream is not None:
             await stream.aclose()

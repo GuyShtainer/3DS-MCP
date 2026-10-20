@@ -439,7 +439,7 @@ class PtyGuard:
         self.master, slave = os.openpty()
         env = dict(os.environ, THREEDS_MCP_IR_PORT=str(receiver.port), PYTHONPATH=str(REPO))
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "threeds_mcp", "--host", "127.0.0.1", "guard"],
+            [sys.executable, "-m", "threeds_mcp", "--host", "127.0.0.1", "guard", "--phase0"],
             stdin=slave, stdout=slave, stderr=slave, env=env, cwd=REPO, start_new_session=True,
         )  # fmt: skip
         os.close(slave)

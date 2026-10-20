@@ -139,3 +139,24 @@ def fence_violations() -> list[str]:
 def anyio_backend() -> str:
     """The async tests (``@pytest.mark.anyio``) run on asyncio only."""
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def _probe_tests_use_phase0_guards(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Phase 0 probe tests (tests/probe, not editable) build a guard and play with no hello.
+
+    The guard is strict by default now (``guard --phase0`` opts out), so for tests under
+    ``tests/probe`` only, a GuardEngine built without the argument is built in Phase 0 mode.
+    """
+    if "probe" not in Path(str(request.node.path)).parts:
+        return
+    from threeds_mcp import guard
+
+    original = guard.GuardEngine.__init__
+
+    def init(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs.setdefault("phase0", True)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(guard.GuardEngine, "__init__", init)
+

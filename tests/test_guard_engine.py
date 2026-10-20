@@ -35,7 +35,8 @@ class Rig:
         self.clock = FakeClock()
         self.sent: list[tuple[float, bytes]] = []
         self.engine = GuardEngine(
-            lambda p: self.sent.append((self.clock.now, p)), self.clock, lambda: 5000.0, host="127.0.0.1"
+            lambda p: self.sent.append((self.clock.now, p)), self.clock, lambda: 5000.0, host="127.0.0.1",
+            pid_alive=lambda pid: True,  # tests use made-up pids
         )
 
     def packets(self) -> list[bytes]:

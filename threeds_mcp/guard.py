@@ -5,8 +5,9 @@ Three layers, so the safety logic is testable without a terminal:
 * ``GuardEngine`` is a pure, tick-driven state machine. It owns the lease (in memory
   only), the playing script and the neutral tail. The clock and the packet sender are
   injected; ``tick()`` is called 60 times a second by the loop.
-* ``GuardServer`` is the Unix-socket front (mode 0600, JSON lines, ops ``status``,
-  ``play`` and ``abort`` only: there is NO grant operation).
+* ``GuardServer`` is the Unix-socket front (mode 0600, JSON lines, ops ``status``, ``play``,
+  ``abort`` and, since protocol 2, ``hello``, ``confirm`` and ``latch``: there is NO grant
+  operation and NO socket op that clears the latch).
 * ``KeyHandler`` + ``run_loop`` + ``run_guard`` are the thin TTY layer (termios/select).
 
 Safety properties (each has a test):
@@ -22,6 +23,12 @@ Safety properties (each has a test):
 * Ticking runs on its own thread, never behind terminal output (output is non-blocking and
   drops frames) and a stall watchdog aborts a script whose tick is more than 100 ms late.
 
+Binding (strict by default; ``guard --phase0`` restores "any local process may play until the
+first hello", for the Phase 0 sittings only): ``hello`` returns a random per-hello token; every
+``play`` and ``confirm`` must send it and come from the bound pid, which must still be alive. The
+binding, its lease and its script end when the hello connection closes, the pid dies or another
+client is bound. The latch records are re-read before every play and confirm and on every status.
+
 Honest limit of the lease: it is granted by "a keypress on a TTY". The guard refuses to
 run without a terminal, but a program that allocates a pty (``script``, expect, pexpect)
 can type that key too; this is a convention that the assistant is not given a terminal,
@@ -31,12 +38,15 @@ not a boundary that a hostile local process cannot cross.
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import os
+import secrets
 import select
 import signal
 import socket
 import stat
+import struct
 import sys
 import threading
 import time
@@ -47,6 +57,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from threeds_mcp import __version__
+from threeds_mcp.config import state_dir as default_state_dir
 from threeds_mcp.ir import neutral_packet
 from threeds_mcp.script import (
     ScriptError,
@@ -69,6 +80,17 @@ LEASE_MIN_MINUTES = 1
 LEASE_MAX_MINUTES = 120
 MAX_REQUEST_BYTES = 1 << 20
 _EPS = 1e-9
+
+PROTOCOL = 2
+FEATURES = ("hello", "confirm", "latch", "bind")
+LATCH_FILE = "latch.json"  # guard-owned
+PENDING_FILE = "latch-pending.json"  # server-written when the guard was gone
+CONFIRM_DEFAULT_S = 60.0
+CONFIRM_MAX_S = 120.0
+PROMPT_GRACE_S = 0.3  # keys typed before a confirm was drawn plus this are discarded
+MAX_TEXT = 200
+MAX_NAME = 64
+MAX_CODE = 16
 
 BANNER = (
     "3ds-mcp guard: run this under `caffeinate` (a sleeping laptop stops the packets). "
@@ -107,6 +129,106 @@ class PlayOutcome:
     anchor_mono: float
 
 
+def clean_text(value: object, limit: int = MAX_TEXT) -> str:
+    """Return ``value`` as one line of printable text, cut to ``limit`` (terminal-safe).
+
+    Anything a client sends is shown in the guard window, so control characters (escape
+    sequences included) are replaced before they can reach the terminal.
+    """
+    text = value if isinstance(value, str) else ""
+    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+
+
+def _record_reason(path: Path) -> str | None:
+    """Inspect a latch record: None when it is absent, else the reason it stands for.
+
+    Only ENOENT means "absent". Any other error (an unreadable state dir, a symlink, a
+    directory, bad JSON) is a record that cannot be trusted, so it latches. ``Path.exists()``
+    is not used: it hides permission errors.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{path.name} unreadable ({errno.errorcode.get(exc.errno or 0, 'error')})"
+    if stat.S_ISLNK(mode):
+        return f"{path.name} unreadable (a symlink)"
+    if not stat.S_ISREG(mode):
+        return f"{path.name} unreadable (not a file)"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.loads(handle.read(MAX_REQUEST_BYTES))
+    except (OSError, ValueError, RecursionError):
+        return f"{path.name} unreadable"
+    reason = data.get("reason") if isinstance(data, dict) else None
+    return str(reason) if isinstance(reason, str) and reason else f"{path.name} present"
+
+
+def pid_is_alive(pid: int) -> bool:
+    """True when a process with ``pid`` exists (EPERM counts as existing). Never raises."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def peer_pid(sock: socket.socket) -> int | None:
+    """Return the pid of the process on the other end of a Unix socket, or None if unknown.
+
+    macOS: ``LOCAL_PEERPID``; Linux: ``SO_PEERCRED``. Never raises.
+    """
+    try:
+        if sys.platform == "darwin":
+            return int(sock.getsockopt(0, 2))  # SOL_LOCAL=0, LOCAL_PEERPID=2
+        size = struct.calcsize("3i")
+        pid, _uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size))
+        return int(pid)
+    except (OSError, AttributeError, struct.error):
+        return None
+
+
+@dataclass(frozen=True)
+class Client:
+    """A program that said ``hello`` and keeps its connection open."""
+
+    token: int
+    pid: int
+    name: str
+    code: str
+    secret: str = field(default="", repr=False, compare=False)  # the hello reply's token: never shown or logged
+
+    def label(self) -> str:
+        """Return ``name pid P, code C`` for the window and the prompts."""
+        return f"{self.name} pid {self.pid}, code {self.code}"
+
+
+@dataclass
+class ConfirmRequest:
+    """One pending yes/no question from the bound client (internal)."""
+
+    client: Client
+    tool: str
+    question: str
+    timeout_s: float
+    event: threading.Event = field(default_factory=threading.Event)
+    answer: bool = False
+    reason: str = ""
+    drawn_at: float | None = None  # engine clock when the window first showed it
+
+    @property
+    def done(self) -> bool:
+        """Whether it has been answered, timed out or cancelled."""
+        return self.event.is_set()
+
+
 class GuardEngine:
     """The tick-driven guard state machine (no sockets, no terminal)."""
 
@@ -116,8 +238,13 @@ class GuardEngine:
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         host: str = "",
+        state: Path | None = None,
+        phase0: bool = False,
+        pid_alive: Callable[[int], bool] = pid_is_alive,
     ) -> None:
         self._send_raw = send
+        self.phase0 = phase0  # True: any local process may play until the first hello (the sittings)
+        self._pid_alive = pid_alive
         self._clock = clock
         self._wall = wall
         self.host = host
@@ -131,6 +258,17 @@ class GuardEngine:
         self.packets_sent = 0
         self._closed = False  # set by close()/shutdown_neutral(): no play packet may follow
         self._closed_neutral_sent = False
+        self.state = Path(state) if state is not None else default_state_dir()
+        self._latched = False
+        self._latch_reason = ""
+        self._hello: dict[int, Client] = {}
+        self._bound: Client | None = None
+        self._enforcing = False  # phase0 only, sticky: set by the first hello
+        self._next_token = 1
+        self._confirms: deque[ConfirmRequest] = deque()
+        self.last_refusal = ""
+        self.refusals = 0
+        self.load_latch()
 
     # -- helpers -----------------------------------------------------------------
     def _note(self, text: str) -> None:
@@ -148,13 +286,288 @@ class GuardEngine:
         self._tail_left = TAIL_PACKETS
         self._tail_next_at = 0.0  # due now: the first tail packet goes on the very next tick
 
+
+    # -- the durable latch -------------------------------------------------------
+    def now(self) -> float:
+        """Return the engine clock."""
+        return self._clock()
+
+    def load_latch(self) -> None:
+        """Read ``latch.json`` and ``latch-pending.json`` from the state dir and latch on any record.
+
+        Called at start and again before every play and confirm, on every status and on ``c``,
+        so a record the server wrote while the guard ran is noticed (P1). A record that exists
+        but cannot be read as ``{"reason": ...}``, or any error other than "file missing" while
+        looking (P5), latches the guard. A pending record is copied into ``latch.json`` so the
+        latch no longer depends on it. Never un-latches: only ``clear_latch`` does.
+        """
+        with self._lock:
+            found = {name: _record_reason(self.state / name) for name in (LATCH_FILE, PENDING_FILE)}
+            reasons = [reason for reason in found.values() if reason is not None]
+            if not reasons:
+                return
+            if not self._latched:
+                self._latched = True
+                self._latch_reason = clean_text(reasons[0])
+                self._note(f"LATCHED: {self._latch_reason}")
+            if found[LATCH_FILE] is None:
+                self._persist_latch()
+
+    def _persist_latch(self) -> bool:
+        """Write ``latch.json`` atomically with mode 0600; return whether it reached the disk."""
+        temp = self.state / (LATCH_FILE + ".tmp")
+        record = {"reason": self._latch_reason, "wall": self._wall(), "pid": os.getpid()}
+        try:
+            self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(record))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, self.state / LATCH_FILE)
+        except OSError as exc:
+            self._note(f"LATCH NOT PERSISTED: {exc}")
+            return False
+        return True
+
+    def set_latch(self, reason: str) -> bool:
+        """Latch (the first reason stands) and persist; return whether the file was written."""
+        with self._lock:
+            if not self._latched:
+                self._latched = True
+                self._latch_reason = clean_text(reason) or "latched by a client"
+                self._note(f"LATCHED: {self._latch_reason}")
+            return self._persist_latch()
+
+    def clear_latch(self) -> bool:
+        """Clear the latch and remove both records; stays latched if a record cannot be removed.
+
+        Only the ``c`` key calls this: no socket op does.
+        """
+        with self._lock:
+            for name in (LATCH_FILE, PENDING_FILE, LATCH_FILE + ".tmp"):
+                try:
+                    (self.state / name).unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    self._note(f"latch NOT cleared: {exc}")
+                    return False
+            self._latched = False
+            self._latch_reason = ""
+            self._note("latch cleared")
+            return True
+
+    def latch_state(self) -> tuple[bool, str]:
+        """Return ``(latched, reason)`` after re-reading both records."""
+        with self._lock:
+            self.load_latch()
+            return self._latched, self._latch_reason
+
+    # -- binding -----------------------------------------------------------------
+    def register_hello(self, pid: int, name: str, code: str) -> Client:
+        """Record a hello'd client (its pid was already checked against the peer pid).
+
+        The returned client carries a fresh random ``secret``: the server sends it back to the
+        hello connection only, and every play and confirm must present it.
+        """
+        with self._lock:
+            client = Client(self._next_token, pid, clean_text(name, MAX_NAME), clean_text(code, MAX_CODE),
+                            secrets.token_hex(16))  # fmt: skip
+            self._next_token += 1
+            self._hello[client.token] = client
+            self._enforcing = True
+            self._note(f"hello: {client.label()}")
+            return client
+
+    def _unbind(self, why: str) -> None:
+        """Drop the binding (if any), end its lease and abort its script (caller holds the lock)."""
+        if self._bound is None:
+            return
+        label = self._bound.label()
+        self._bound = None
+        self._note(f"unbound: {label} {why}")
+        self.end_lease()  # a new binding always needs a new grant (P6)
+        self.abort_if_playing(f"bound client {why}")
+
+    def drop_client(self, client: Client) -> None:
+        """A hello connection closed: forget the client, unbind it at once, abort its script."""
+        with self._lock:
+            self._hello.pop(client.token, None)
+            for request in list(self._confirms):
+                if request.client.token == client.token:
+                    self._finish_confirm(request, False, "client gone")
+            if self._bound is not None and self._bound.token == client.token:
+                self._unbind("disconnected")
+
+    def is_connected(self, client: Client) -> bool:
+        """True while ``client``'s hello connection is still open (the same hello)."""
+        with self._lock:
+            return self._hello.get(client.token) is client
+
+    def hello_count(self) -> int:
+        """Return how many hello'd clients are connected."""
+        with self._lock:
+            return len(self._hello)
+
+    def bind(self, client: Client) -> bool:
+        """Bind ``client`` (user decision in the window); False if it has already gone.
+
+        Binding a different client than the current one drops the lease first (P6).
+        """
+        with self._lock:
+            if self._hello.get(client.token) is not client:
+                return False
+            if self._bound is None or self._bound.token != client.token:
+                self._unbind("replaced")
+                self.end_lease()
+            self._bound = client
+            self._note(f"bound: {client.label()}")
+            return True
+
+    def grant_and_bind(self, minutes: int, client: Client | None) -> bool:
+        """Bind ``client`` (if any) and grant the lease in one step; False when the client is gone.
+
+        Nothing is granted when the client vanished while the user typed (P7). Raises
+        ValueError for bad minutes, before anything changes.
+        """
+        with self._lock:
+            self._check_minutes(minutes)
+            if client is not None and not self.bind(client):
+                return False
+            self.grant(minutes)
+            return True
+
+    def bound_client(self) -> Client | None:
+        """Return the bound client, if any."""
+        with self._lock:
+            return self._bound
+
+    def latest_hello(self) -> Client | None:
+        """Return the most recent hello'd client (the one a grant or `b` would name)."""
+        with self._lock:
+            return self._hello[max(self._hello)] if self._hello else None
+
+    def latest_unbound(self) -> Client | None:
+        """Return the most recent hello'd client that is not the bound one."""
+        with self._lock:
+            loose = [t for t in self._hello if self._bound is None or t != self._bound.token]
+            return self._hello[max(loose)] if loose else None
+
+    def is_bound_pid(self, pid: int | None) -> bool:
+        """True only when ``pid`` is the bound client's pid AND that process still exists.
+
+        A dead bound pid drops the binding here (P3): a forked child can keep the hello socket
+        open after the bound process is gone, and the OS may hand its pid to someone else.
+        """
+        with self._lock:
+            bound = self._bound
+            if bound is None or pid is None or pid != bound.pid:
+                return False
+            if not self._pid_alive(bound.pid):
+                self._unbind("process exited")
+                return False
+            return True
+
+    def _refuse(self, op: str, pid: int | None) -> str:
+        text = f"{op} from pid {pid}"
+        self.refusals += 1
+        if text != self.last_refusal:  # a flood must not push everything else out of the log
+            self._note(f"REFUSED {text}: not the bound client")
+        self.last_refusal = text
+        return "not the bound client: answer the bind prompt in the guard window"
+
+    def _authorized(self, pid: int | None, secret: object) -> bool:
+        """The bound client, by pid AND per-hello token (caller holds the lock)."""
+        if not self.is_bound_pid(pid) or self._bound is None:
+            return False
+        return isinstance(secret, str) and secrets.compare_digest(
+            secret.encode("utf-8"), self._bound.secret.encode("utf-8"))  # fmt: skip
+
+    @property
+    def enforcing(self) -> bool:
+        """True once a hello was seen (only meaningful in ``phase0`` mode)."""
+        return self._enforcing
+
+    def check_play_caller(self, pid: int | None, secret: object = None) -> str:
+        """Return "" when the caller may play, else the refusal text (and show the refusal).
+
+        Strict by default: only the bound client, with its hello token. In ``phase0`` mode any
+        local client may play until the first hello (the sittings' probes).
+        """
+        with self._lock:
+            if (self.phase0 and not self._enforcing) or self._authorized(pid, secret):
+                return ""
+            return self._refuse("play", pid)
+
+    def check_confirm_caller(self, pid: int | None, secret: object = None) -> str:
+        """Return "" when the caller is the bound client with its token, else the refusal text."""
+        with self._lock:
+            return "" if self._authorized(pid, secret) else self._refuse("confirm", pid)
+
+    # -- confirm -----------------------------------------------------------------
+    def request_confirm(self, client_pid: int, question: str, tool: str, timeout_s: float,
+                        secret: str | None = None) -> ConfirmRequest | None:  # fmt: skip
+        """Queue a question from the bound client; None when it is not bound or the guard is closing.
+
+        The socket always passes the hello ``secret`` (it is checked here, in the same critical
+        section as the queueing); with ``secret=None`` only the pid is checked (engine-level callers).
+        """
+        with self._lock:
+            self.load_latch()
+            if self._closed:
+                return None
+            if not self.is_bound_pid(client_pid) or self._bound is None:
+                return None
+            if secret is not None and not self._authorized(client_pid, secret):
+                return None
+            bound = max(0.0, min(float(timeout_s), CONFIRM_MAX_S))
+            request = ConfirmRequest(self._bound, clean_text(tool, MAX_NAME), clean_text(question), bound)
+            self._confirms.append(request)
+            return request
+
+    def _finish_confirm(self, request: ConfirmRequest, answer: bool, reason: str) -> None:
+        if request.event.is_set():
+            return
+        request.answer, request.reason = answer, reason
+        request.event.set()
+        try:
+            self._confirms.remove(request)
+        except ValueError:
+            pass
+
+    def answer_confirm(self, request: ConfirmRequest, answer: bool, reason: str = "") -> None:
+        """Answer ``request`` (a key press, a timeout or a cancel)."""
+        with self._lock:
+            self._finish_confirm(request, answer, reason)
+
+    def answer_all_confirms(self, reason: str) -> None:
+        """Answer every pending confirm no (quit, shutdown)."""
+        with self._lock:
+            for request in list(self._confirms):
+                self._finish_confirm(request, False, reason)
+
+    def active_confirm(self) -> ConfirmRequest | None:
+        """Return the confirm that is currently asked (the oldest), if any."""
+        with self._lock:
+            return self._confirms[0] if self._confirms else None
+
+    def pending_confirms(self) -> int:
+        """Return how many confirms are waiting, the asked one included."""
+        with self._lock:
+            return len(self._confirms)
+
     # -- lease -------------------------------------------------------------------
-    def grant(self, minutes: int) -> None:
-        """Grant a lease of ``minutes`` (1-120). Only the TTY layer calls this."""
+    @staticmethod
+    def _check_minutes(minutes: object) -> None:
         if isinstance(minutes, bool) or not isinstance(minutes, int):
             raise ValueError("minutes must be an integer")
         if not LEASE_MIN_MINUTES <= minutes <= LEASE_MAX_MINUTES:
             raise ValueError(f"minutes must be {LEASE_MIN_MINUTES}-{LEASE_MAX_MINUTES}")
+
+    def grant(self, minutes: int) -> None:
+        """Grant a lease of ``minutes`` (1-120). Only the TTY layer calls this."""
+        self._check_minutes(minutes)
         with self._lock:
             self._lease_until = self._clock() + minutes * 60
             self._note(f"lease granted: {minutes} min")
@@ -191,6 +604,9 @@ class GuardEngine:
         with self._lock:
             if self._closed:
                 return None, "guard is shutting down"
+            self.load_latch()  # a pending record written while we run latches now (P1)
+            if self._latched:
+                return None, f"latched: {self._latch_reason}"
             if self.lease_remaining() is None:
                 return None, "no lease"
             if self._play is not None:
@@ -205,6 +621,18 @@ class GuardEngine:
             self._tail_left = 0  # cut the tail short
             self._note(f"play: {len(script)} steps, {total_ms(script)} ms")
             return play, ""
+
+    def play_for(self, pid: int | None, secret: object, steps: object) -> tuple[_Play | None, str]:
+        """Check the caller and start the script in ONE critical section (P4).
+
+        An unbind cannot land between the check and the start. Returns ``(play, "")`` or
+        ``(None, refusal_or_error)``.
+        """
+        with self._lock:
+            refusal = self.check_play_caller(pid, secret)
+            if refusal:
+                return None, refusal
+            return self.start_play(steps)
 
     def play_outcome(self, play: _Play) -> PlayOutcome:
         """Return the outcome of a finished ``play``."""
@@ -271,6 +699,7 @@ class GuardEngine:
         """
         self._closed = True
         self.neutral_burst()
+        self.answer_all_confirms("guard shutting down")
         self._closed_neutral_sent = True
 
     def try_shutdown_neutral(self) -> bool:
@@ -322,12 +751,18 @@ class GuardEngine:
                     self._tail_next_at = max(self._tail_next_at + TAIL_INTERVAL_S, now)
 
     # -- status ------------------------------------------------------------------
-    def status(self) -> dict[str, Any]:
-        """Return the guard state as a JSON-ready dict."""
+    def status(self, peer: int | None = None) -> dict[str, Any]:
+        """Return the guard state as a JSON-ready dict; ``bound`` is true only for the bound pid."""
         with self._lock:
+            self.load_latch()
             lease = self.lease_remaining()
             return {
                 "ok": True,
+                "protocol": PROTOCOL,
+                "features": list(FEATURES),
+                "bound": self.is_bound_pid(peer),
+                "latched": self._latched,
+                "latch_reason": self._latch_reason,
                 "host": self.host,
                 "lease_s": lease,
                 "playing": self._play is not None,
@@ -338,47 +773,151 @@ class GuardEngine:
 
 
 class KeyHandler:
-    """Maps keys to engine calls: g/e/n/q, abort first."""
+    """Maps keys to engine calls: g/b/c prompts, y/n on a confirm, and e/n/q, abort first.
 
-    def __init__(self, engine: GuardEngine) -> None:
+    One prompt at a time: the grant (``g``), bind (``b``) and clear-latch (``c``) prompts are
+    "key prompts" (``mode``); a confirm from the bound client is asked only while none is open.
+    """
+
+    def __init__(self, engine: GuardEngine, clock: Callable[[], float] | None = None) -> None:
         self.engine = engine
+        self._clock = clock or engine.now
         self.quit = False
-        self.prompting = False
+        self.prompting = False  # a key prompt (grant, bind or clear) is open
+        self.mode = ""  # "" | "grant" | "bind" | "clear"
         self.prompt_text = ""
         self.message = ""
+        self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
+        self._target: Client | None = None  # the client a grant or bind prompt names
 
+    # -- what the window shows -----------------------------------------------------
+    def active_confirm(self) -> ConfirmRequest | None:
+        """Return the confirm being asked now (None while a key prompt is open)."""
+        return None if self.prompting else self.engine.active_confirm()
+
+    def mark_drawn(self, request: ConfirmRequest | None = None) -> None:
+        """Called when the window was drawn: the asked confirm is now on screen.
+
+        ``request`` is the confirm that was asked when the frame was composed; it is marked only
+        if it is still the asked one (None: whichever is asked now).
+        """
+        current = self.active_confirm()
+        if request is None:
+            request = current
+        if request is not None and request is current and request.drawn_at is None:
+            request.drawn_at = self._clock()
+
+    def prompt_line(self) -> str:
+        """Return the prompt text for the window (key prompt, else the asked confirm)."""
+        if self.prompting:
+            return self.message + (self.prompt_text if self.mode == "grant" else "")
+        request = self.active_confirm()
+        if request is None:
+            return self.message
+        queued = self.engine.pending_confirms() - 1
+        more = f" (+{queued} waiting)" if queued else ""
+        return (f"CONFIRM from {request.client.label()}, tool {request.tool}: {request.question}"
+                f"  [y yes / n no]{more}")  # fmt: skip
+
+    # -- keys ------------------------------------------------------------------------
     def handle(self, key: str) -> None:
         """Handle one key press. e, n and q abort BEFORE anything else happens."""
         if key in ("e", "n", "q"):
-            self.prompting = False
+            request = self.active_confirm()
+            self._close_prompt()
             self.engine.abort(f"key {key}")  # abort-first
+            if request is not None:
+                self.engine.answer_confirm(request, False, f"key {key}")
             if key == "e":
                 self.engine.end_lease()
             elif key == "q":
+                self.engine.answer_all_confirms("guard quit")
                 self.quit = True
             return
         if self.prompting:
             self._prompt_key(key)
+            return
+        request = self.engine.active_confirm()
+        if request is not None:
+            self._confirm_key(request, key)
         elif key == "g":
-            self.prompting = True
-            self.prompt_text = ""
-            self.message = f"lease minutes ({LEASE_MIN_MINUTES}-{LEASE_MAX_MINUTES}): "
+            self._open("grant")
+            self._target = self.engine.latest_hello()
+            who = f" to {self._target.label()}" if self._target else ", binds no client"
+            count = self.engine.hello_count()
+            seen = f" [{count} hello'd client{'s' if count != 1 else ''} connected]"
+            self.message = f"lease minutes ({LEASE_MIN_MINUTES}-{LEASE_MAX_MINUTES}){who}{seen}: "
+        elif key == "b":
+            self._target = self.engine.latest_unbound()
+            if self._target is None:
+                self.message = "nothing to bind: no client said hello"
+            else:
+                self._open("bind")
+                self.message = f"bind {self._target.label()}? (y/Esc) "
+        elif key == "c":
+            latched, reason = self.engine.latch_state()  # re-reads both records
+            if not latched:
+                self.message = "no latch to clear"
+            else:
+                self._open("clear")
+                self.message = f"clear the latch ({reason})? (y/Esc) "
+
+    def _open(self, mode: str) -> None:
+        self.prompting = True
+        self.mode = mode
+        self.prompt_text = ""
+
+    def _close_prompt(self) -> None:
+        self.prompting = False
+        self.mode = ""
+        self._target = None
+
+    def _confirm_key(self, request: ConfirmRequest, key: str) -> None:
+        drawn = request.drawn_at
+        if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
+            self.discarded += 1  # typed before the question was on screen: never an answer
+            return
+        if key in ("y", "Y"):
+            self.engine.answer_confirm(request, True, "key y")
+            self.message = f"confirmed: {request.question}"
 
     def _prompt_key(self, key: str) -> None:
+        if self.mode == "grant":
+            self._grant_key(key)
+        elif key == "\x1b":
+            self.message = "cancelled"
+            self._close_prompt()
+        elif key in ("y", "Y"):
+            if self.mode == "bind":
+                target = self._target
+                bound = target is not None and self.engine.is_connected(target) and self.engine.bind(target)
+                self.message = f"bound {target.label()}" if bound and target else "client is gone: nothing bound"
+            else:
+                self.message = "latch cleared" if self.engine.clear_latch() else "latch NOT cleared"
+            self._close_prompt()
+
+    def _grant_key(self, key: str) -> None:
         if key.isdigit() and len(self.prompt_text) < 3:
             self.prompt_text += key
         elif key in ("\x7f", "\b"):
             self.prompt_text = self.prompt_text[:-1]
         elif key == "\x1b":
-            self.prompting = False
             self.message = "grant cancelled"
+            self._close_prompt()
         elif key in ("\r", "\n"):
-            self.prompting = False
+            target, text = self._target, self.prompt_text
+            self._close_prompt()
             try:
-                self.engine.grant(int(self.prompt_text))
-                self.message = f"lease granted: {self.prompt_text} min"
+                granted = self.engine.grant_and_bind(int(text), target)
             except ValueError as exc:
                 self.message = f"not granted: {exc}"
+                return
+            if not granted and target is not None:
+                self.message = f"NOT granted: {target.label()} is gone (it closed while you typed)"
+                return
+            self.message = f"lease granted: {text} min"
+            if target is not None:
+                self.message += f", bound to {target.label()}"
 
 
 class KeySource(Protocol):
@@ -447,14 +986,17 @@ class NonBlockingOut:
         fcntl.fcntl(fd, fcntl.F_SETFL, self._flags | os.O_NONBLOCK)
         self.dropped = 0
 
-    def write(self, text: str) -> None:
-        """Write ``text`` if the terminal takes it now; count a dropped frame otherwise."""
+    def write(self, text: str) -> bool:
+        """Write ``text`` if the terminal takes it now; return False (and count) when it was dropped."""
         try:
             os.write(self._fd, text.encode("utf-8", "replace"))
         except (BlockingIOError, InterruptedError):
             self.dropped += 1
+            return False
         except OSError:
             self.dropped += 1  # the terminal went away; the signals will end us
+            return False
+        return True
 
     def restore(self) -> None:
         """Put the descriptor's blocking mode back."""
@@ -530,10 +1072,13 @@ def run_loop(
 
 
 class GuardServer:
-    """Unix-socket front for the engine: JSON lines, ops status/play/abort only."""
+    """Unix-socket front for the engine: JSON lines; ops status, play, abort, hello, confirm, latch."""
 
-    def __init__(self, engine: GuardEngine, path: Path) -> None:
+    def __init__(self, engine: GuardEngine, path: Path,
+                 peer_pid_of: Callable[[socket.socket], int | None] = peer_pid) -> None:  # fmt: skip
         self.engine = engine
+        self._peer_pid_of = peer_pid_of
+        self._clients: dict[socket.socket, Client] = {}
         self.path = Path(path)
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -592,23 +1137,31 @@ class GuardServer:
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _handle(self, conn: socket.socket) -> None:
-        with conn:
-            buffer = b""
-            while not self._closing.is_set():
-                while b"\n" not in buffer:
-                    try:
-                        chunk = conn.recv(65536)
-                    except OSError:
-                        return
-                    if not chunk:
-                        return
-                    buffer += chunk
-                    if len(buffer) > MAX_REQUEST_BYTES:
-                        self._reply(conn, {"ok": False, "error": "request too large"})
-                        return
-                line, buffer = buffer.split(b"\n", 1)
-                if not self._dispatch(conn, line):
+        try:
+            with conn:
+                self._serve_connection(conn)
+        finally:
+            client = self._clients.pop(conn, None)
+            if client is not None:
+                self.engine.drop_client(client)  # the hello connection closed: unbind at once
+
+    def _serve_connection(self, conn: socket.socket) -> None:
+        buffer = b""
+        while not self._closing.is_set():
+            while b"\n" not in buffer:
+                try:
+                    chunk = conn.recv(65536)
+                except OSError:
                     return
+                if not chunk:
+                    return
+                buffer += chunk
+                if len(buffer) > MAX_REQUEST_BYTES:
+                    self._reply(conn, {"ok": False, "error": "request too large"})
+                    return
+            line, buffer = buffer.split(b"\n", 1)
+            if not self._dispatch(conn, line):
+                return
 
     @staticmethod
     def _reply(conn: socket.socket, payload: dict[str, Any]) -> bool:
@@ -647,13 +1200,69 @@ class GuardServer:
             return self._reply(conn, {"ok": False, "error": "bad json"})
         op = request.get("op") if isinstance(request, dict) else None
         if op == "status":
-            return self._reply(conn, self.engine.status())
+            return self._reply(conn, self.engine.status(self._peer_pid_of(conn)))
         if op == "abort":
             self.engine.abort("socket abort")
             return self._reply(conn, {"ok": True})
         if op == "play":
-            return self._play(conn, request.get("script"))
+            return self._play(conn, request.get("script"), request.get("token"))
+        if op == "hello":
+            return self._hello(conn, request)
+        if op == "confirm":
+            return self._confirm(conn, request)
+        if op == "latch":
+            reason = request.get("reason")
+            persisted = self.engine.set_latch(reason if isinstance(reason, str) else "")
+            return self._reply(conn, {"ok": True, "persisted": persisted})
         return self._reply(conn, {"ok": False, "error": f"unknown op {op!r}"})
+
+    def _hello(self, conn: socket.socket, request: dict[str, Any]) -> bool:
+        """Register this connection's client; the claimed pid must equal the peer pid."""
+        pid, name, code = request.get("pid"), request.get("name"), request.get("code")
+        peer = self._peer_pid_of(conn)
+        problem = ""
+        if conn in self._clients:
+            problem = "already said hello on this connection"
+        elif peer is None:
+            problem = "peer pid unavailable"
+        elif isinstance(pid, bool) or pid != peer:
+            problem = "claimed pid is not the peer pid"
+        elif not (isinstance(name, str) and 0 < len(name) <= MAX_NAME):
+            problem = "bad name"
+        elif not (isinstance(code, str) and 0 < len(code) <= MAX_CODE):
+            problem = "bad code"
+        if problem:
+            self.engine.actions.append(f"REFUSED hello: {problem}")
+            return self._reply(conn, {"ok": False, "error": problem})
+        assert peer is not None and isinstance(name, str) and isinstance(code, str)
+        client = self.engine.register_hello(peer, name, code)
+        self._clients[conn] = client
+        return self._reply(conn, {"ok": True, "protocol": PROTOCOL, "token": client.secret})
+
+    def _confirm(self, conn: socket.socket, request: dict[str, Any]) -> bool:
+        """Ask the user a yes/no question for the bound client; no answer is no."""
+        question, tool, timeout = request.get("question"), request.get("tool"), request.get("timeout_s")
+        if not (isinstance(question, str) and isinstance(tool, str)):
+            return self._reply(conn, {"ok": False, "error": "question and tool must be strings"})
+        wait_s = CONFIRM_DEFAULT_S
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout >= 0:
+            wait_s = min(float(timeout), CONFIRM_MAX_S)
+        peer = self._peer_pid_of(conn)
+        token = request.get("token")
+        error = self.engine.check_confirm_caller(peer, token)
+        pending = None
+        if not error and isinstance(token, str):
+            pending = self.engine.request_confirm(peer or -1, question, tool, wait_s, token)
+        if pending is None:
+            return self._reply(conn, {"ok": False, "error": error or "not the bound client"})
+        end = time.monotonic() + wait_s
+        while not pending.event.wait(0.05):
+            if time.monotonic() >= end:
+                self.engine.answer_confirm(pending, False, "timeout")
+            elif self._client_gone(conn):
+                self.engine.answer_confirm(pending, False, "client gone")
+                return False
+        return self._reply(conn, {"ok": True, "answer": pending.answer, "error": pending.reason if not pending.answer else ""})
 
     @staticmethod
     def _client_gone(conn: socket.socket) -> bool:
@@ -666,7 +1275,7 @@ class GuardServer:
         except OSError:
             return True
 
-    def _play(self, conn: socket.socket, raw_script: object) -> bool:
+    def _play(self, conn: socket.socket, raw_script: object, token: object = None) -> bool:
         try:
             script = script_from_json(raw_script)
         except ScriptError as exc:
@@ -674,7 +1283,8 @@ class GuardServer:
         if self._client_gone(conn):  # e.g. it timed out while we were stopped (Ctrl-Z)
             self.engine.abort("client gone before play")  # neutral, no input
             return False
-        play, error = self.engine.start_play(script)
+        # the caller check and the start are one critical section: no unbind can land between them
+        play, error = self.engine.play_for(self._peer_pid_of(conn), token, script)
         if play is None:
             return self._reply(conn, {"ok": False, "error": error})
         while not play.finished.wait(0.005):
@@ -765,17 +1375,45 @@ def source_line() -> str:
     return f"v{__version__} from {Path(__file__).resolve().parent.parent}"
 
 
-def format_screen(engine: GuardEngine, handler: KeyHandler) -> str:
-    """Return the guard window text (host, lease, playing, last actions, keys)."""
+def _client_text(engine: GuardEngine) -> str:
+    bound, loose = engine.bound_client(), engine.latest_unbound()
+    parts = [f"BOUND {bound.label()}" if bound else "bound: none"]
+    if loose is not None:
+        parts.append(f"hello, not bound: {loose.label()} (b binds)")
+    if engine.last_refusal:
+        parts.append(f"last refusal: {engine.last_refusal} (x{engine.refusals})")
+    return "; ".join(parts)
+
+
+def _latch_text(engine: GuardEngine) -> str:
+    latched, reason = engine.latch_state()
+    return f"LATCHED: {reason} (c clears)" if latched else "none"
+
+
+PHASE0_LINE = "PHASE 0 MODE: any local process may play"
+PHASE0_ENFORCED_LINE = "PHASE 0 MODE: a client said hello, so binding is enforced now"
+
+
+def format_screen(engine: GuardEngine, handler: KeyHandler, mark: bool = True) -> str:
+    """Return the guard window text (host, lease, playing, last actions, keys).
+
+    ``mark`` starts the asked confirm's 300 ms; the real window passes False and calls
+    ``handler.mark_drawn`` only after the frame was actually written.
+    """
+    if mark:
+        handler.mark_drawn()
     status = engine.status()
     lease = status["lease_s"]
     lease_text = "none" if lease is None else f"{int(lease // 60)} min {int(lease % 60)} s left"
     lines = [
         BANNER,
         "",
+        *([(PHASE0_ENFORCED_LINE if engine.enforcing else PHASE0_LINE)] if engine.phase0 else []),
         f"guard   : {source_line()}, pid {os.getpid()}",
         f"console : {status['host']}",
         f"lease   : {lease_text}",
+        f"client  : {_client_text(engine)}",
+        f"latch   : {_latch_text(engine)}",
         f"playing : {'yes' if status['playing'] else 'no'}"
         + ("  (neutral tail)" if status["tail"] else ""),
         f"send err: {status['send_errors']}",
@@ -783,16 +1421,17 @@ def format_screen(engine: GuardEngine, handler: KeyHandler) -> str:
         "last actions:",
         *[f"  {a}" for a in status["last_actions"]],
         "",
-        "keys: g grant lease | e end lease + neutral | n neutral | q quit",
-        handler.message + (handler.prompt_text if handler.prompting else ""),
+        "keys: g grant lease | b bind client | c clear latch | e end lease + neutral | n neutral | q quit",
+        handler.prompt_line(),
     ]
     return "\x1b[2J\x1b[H" + "\r\n".join(lines)
 
 
-def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None) -> int:
+def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False) -> int:
     """Run the guard in this terminal until ``q`` or a signal; return an exit code.
 
     Exit 2: no terminal. Exit 3: another guard already owns the socket (nothing is sent).
+    ``phase0`` lets any local process play until the first hello (the sittings' probes only).
     """
     stdin = stream_in or sys.stdin
     if not stdin.isatty():
@@ -800,7 +1439,7 @@ def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None) -> i
               file=sys.stderr)  # fmt: skip
         return 2
     send, udp = make_udp_sender(host, port)
-    engine = GuardEngine(send, host=host)
+    engine = GuardEngine(send, host=host, phase0=phase0)
     handler = KeyHandler(engine)
     stop = threading.Event()
     server = GuardServer(engine, sock_path)
@@ -826,7 +1465,9 @@ def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None) -> i
 
             def draw() -> None:
                 assert out is not None
-                out.write(format_screen(engine, handler))
+                asked = handler.active_confirm()
+                if out.write(format_screen(engine, handler, mark=False)):
+                    handler.mark_drawn(asked)  # the 300 ms start only for a frame that was written
 
             run_loop(engine, handler, keys, stop, draw=draw)
     finally:
