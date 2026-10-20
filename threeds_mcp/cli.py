@@ -1,4 +1,4 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip>``.
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> | setup --claude-code | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -55,14 +55,29 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("neutral", help="send three neutral packets straight to the console")
     sub.add_parser("stop", help="abort the guard (if up), then send neutral directly")
     sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
-    setup = sub.add_parser("setup", help="write console.toml")
-    setup.add_argument("--host", dest="setup_host", required=True, help="console IP")
+    setup = sub.add_parser("setup", help="write console.toml (--host) or the Claude Code hook entry (--claude-code)")
+    setup.add_argument("--host", dest="setup_host", help="console IP")
+    setup.add_argument("--claude-code", action="store_true", dest="claude_code",
+                       help="print and (on y) merge the sub-agent fence hook into ~/.claude/settings.json")
+    hook = sub.add_parser("hook", help="Claude Code hook entry points (stdlib only; reads JSON on stdin)")
+    hook.add_argument("event", choices=["pretooluse"])
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point; returns the process exit code."""
     args = _build_parser().parse_args(argv)
+    if args.command == "hook":
+        from threeds_mcp.fence.hook import main as hook_main  # late: keeps the hook fast
+
+        return hook_main()
+    if args.command == "setup" and args.claude_code:
+        from threeds_mcp.fence.setup import run_setup
+
+        return run_setup(home=Path.home(), out=sys.stdout, is_tty=sys.stdin.isatty(), ask=input)
+    if args.command == "setup" and not (args.setup_host or args.host):
+        print("3ds-mcp: setup needs --host <ip> or --claude-code", file=sys.stderr)
+        return 2
     if args.command == "serve":
         from threeds_mcp.server.app import serve  # late: the SDK is heavy and only `serve` needs it
 
