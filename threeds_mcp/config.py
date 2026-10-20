@@ -3,7 +3,7 @@
 Every program reads its locations from ``THREEDS_MCP_CONFIG_DIR``, ``THREEDS_MCP_STATE_DIR``
 and ``THREEDS_MCP_GUARD_SOCK`` when set (defaults ``~/.config/3ds-mcp``,
 ``~/.local/state/3ds-mcp``, ``<state>/guard.sock``). ``console.toml`` holds ``host``,
-``combo`` and ``denylist``; it is read with ``tomllib`` and written by a tiny
+``combo``, ``denylist``, ``read_paths`` and ``put_sources``; it is read with ``tomllib`` and written by a tiny
 stdlib-only writer. The combo is data the tool reads, never something it sets.
 """
 
@@ -79,6 +79,12 @@ class ConsoleConfig:
     host: str
     combo: str = DEFAULT_COMBO
     denylist: str = ""
+    read_paths: tuple[str, ...] = ()
+    """Extra SD paths ``n3ds_get`` may read, e.g. ``read_paths = ["sdmc:/3ds/ftpd/ftpd.cfg"]``: a user-written
+    list, one canonical ``sdmc:/...`` file or directory per entry. Checked by ``threeds_mcp.files.policy``."""
+    put_sources: tuple[str, ...] = ()
+    """Host directories ``n3ds_put`` may read local files from, besides the current run folder, e.g.
+    ``put_sources = ["/srv/payloads"]``. Checked by ``threeds_mcp.files.local``."""
 
 
 def validate_host(host: str) -> str:
@@ -105,12 +111,17 @@ def _quote(value: str) -> str:
 
 
 def dumps(config: ConsoleConfig) -> str:
-    """Return ``config`` as TOML text (the tiny writer; strings only)."""
-    return (
+    """Return ``config`` as TOML text (the tiny writer; strings and one string list)."""
+    text = (
         f"host = {_quote(config.host)}\n"
         f"combo = {_quote(config.combo)}\n"
         f"denylist = {_quote(config.denylist)}\n"
     )
+    if config.read_paths:
+        text += "read_paths = [" + ", ".join(_quote(item) for item in config.read_paths) + "]\n"
+    if config.put_sources:
+        text += "put_sources = [" + ", ".join(_quote(item) for item in config.put_sources) + "]\n"
+    return text
 
 
 def write_console_config(config: ConsoleConfig, path: Path | None = None) -> Path:
@@ -138,7 +149,13 @@ def read_console_config(path: Path | None = None) -> ConsoleConfig:
     denylist = data.get("denylist", "")
     if not isinstance(combo, str) or not isinstance(denylist, str):
         raise ConfigError(f"{target}: combo and denylist must be strings")
-    return ConsoleConfig(validate_host(host), combo, denylist)
+    read_paths = data.get("read_paths", [])
+    if not isinstance(read_paths, list) or not all(isinstance(item, str) for item in read_paths):
+        raise ConfigError(f"{target}: read_paths must be a list of strings")
+    put_sources = data.get("put_sources", [])
+    if not isinstance(put_sources, list) or not all(isinstance(item, str) for item in put_sources):
+        raise ConfigError(f"{target}: put_sources must be a list of strings")
+    return ConsoleConfig(validate_host(host), combo, denylist, tuple(read_paths), tuple(put_sources))
 
 
 def resolve_host(override: str | None) -> str:

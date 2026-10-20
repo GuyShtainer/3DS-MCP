@@ -89,7 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 old = read_console_config()
             except ConfigError:
                 old = ConsoleConfig(host)
-            path = write_console_config(ConsoleConfig(host, old.combo, old.denylist))
+            path = write_console_config(ConsoleConfig(host, old.combo, old.denylist, old.read_paths, old.put_sources))
             print(f"wrote {path}")
             return 0
         host = resolve_host(args.host)

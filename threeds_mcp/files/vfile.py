@@ -1,0 +1,349 @@
+"""The server's single vFile client (rule 7 of docs/PLAN.md), copied from ``probe/rsp.py`` and cut down.
+
+Facts it encodes: Luma's GDB stub on port 4002 with nothing attached; checksummed ``$...#xx`` framing
+with ``}`` escaping; vFile has open/close/pread/pwrite/stat/unlink and no listing, no mkdir; at most
+``max_opens`` opens per connection (the stub counts 32 and never frees them), so the client
+reconnects before the next open; an ``open`` is only ever sent after a successful ``stat`` of that
+path (or, for a create, of its parent), so a failed open never happens; only stat is pipelined
+(it is not, here: one request at a time). Blocking sockets: the async layer runs this in a thread.
+"""
+
+from __future__ import annotations
+
+import socket
+import struct
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from threeds_mcp.files.meter import Meter, TimedOut
+from threeds_mcp.files.paths import parent
+
+VFILE_PORT = 4002
+# Probe finding (probe/rsp.py, P0.5): Luma frees the port's context on its next poll; a connect sooner than
+# this after the previous close is dropped. EVERY reconnect honours it, whichever path closed the socket.
+RECONNECT_PAUSE_S = 0.2
+CLOSE_GRACE_S = 1.0  # a close still gets this long after the budget ran out, so a handle is not leaked
+READ_CHUNK = 512  # one pread request; a short answer is normal and the loop continues
+WRITE_CHUNK = 512  # one pwrite; PacketSize is 0x400 and escaping can double a byte
+O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC = 0x0, 0x1, 0x200, 0x400
+ERRNO_ENOENT, ERRNO_EISDIR, ERRNO_EMFILE = 2, 21, 24
+
+_ESCAPED = {0x23, 0x24, 0x7D, 0x2A}
+
+
+class RspError(RuntimeError):
+    """Transport or protocol failure."""
+
+
+class VFileError(RspError):
+    """A vFile call answered ``F-1,errno``."""
+
+    def __init__(self, op: str, errno: int) -> None:
+        super().__init__(f"vFile:{op} failed, errno {errno}")
+        self.op = op
+        self.errno = errno
+
+
+def checksum(payload: bytes) -> int:
+    """Modulo-256 sum of the payload bytes."""
+    return sum(payload) & 0xFF
+
+
+def escape(data: bytes) -> bytes:
+    """Escape ``# $ } *`` as ``}`` followed by the byte xor 0x20."""
+    out = bytearray()
+    for byte in data:
+        if byte in _ESCAPED:
+            out += bytes((0x7D, byte ^ 0x20))
+        else:
+            out.append(byte)
+    return bytes(out)
+
+
+def unescape(data: bytes) -> bytes:
+    """Undo :func:`escape`."""
+    out = bytearray()
+    index = 0
+    while index < len(data):
+        if data[index] == 0x7D and index + 1 < len(data):
+            out.append(data[index + 1] ^ 0x20)
+            index += 2
+        else:
+            out.append(data[index])
+            index += 1
+    return bytes(out)
+
+
+def frame(payload: bytes) -> bytes:
+    """Wrap an (already escaped) payload as ``$payload#xx``."""
+    return b"$" + payload + b"#" + b"%02x" % checksum(payload)
+
+
+@dataclass(frozen=True)
+class StatResult:
+    """Parsed answer of a vFile stat. ``size`` is advisory only: sizes are decided by reading to EOF."""
+
+    exists: bool
+    is_dir: bool = False
+    size: int = 0
+
+
+def parse_stat(body: bytes) -> StatResult:
+    """Parse the 64-byte big-endian struct of a successful stat (mode at +8, size u64 at +28)."""
+    if len(body) < 36:
+        return StatResult(True)
+    mode = struct.unpack(">I", body[8:12])[0]
+    size = struct.unpack(">Q", body[28:36])[0]
+    return StatResult(True, is_dir=bool(mode & 0o040000), size=size)
+
+
+def _parse_f(reply: bytes, op: str) -> tuple[int, bytes]:
+    if not reply.startswith(b"F"):
+        raise RspError(f"vFile:{op} unexpected reply {reply!r}")
+    head, _, body = reply[1:].partition(b";")
+    fields = head.split(b",")
+    try:
+        value = int(fields[0], 16) if not fields[0].startswith(b"-") else -int(fields[0][1:], 16)
+        errno = int(fields[1], 16) if value < 0 and len(fields) > 1 else 0
+    except ValueError:
+        raise RspError(f"vFile:{op} unparsable reply {reply!r}") from None
+    if value < 0:
+        raise VFileError(op, errno)
+    return value, unescape(body)
+
+
+Connector = Callable[[str, int, float], socket.socket]
+
+
+class VFileClient:
+    """One vFile connection with rule 7 enforced. Not thread-safe: the caller serialises."""
+
+    def __init__(
+        self,
+        host: str,
+        *,
+        port: int = VFILE_PORT,
+        timeout: float = 2.0,
+        max_opens: int = 30,
+        connect: Connector | None = None,
+        pause_s: float = RECONNECT_PAUSE_S,
+        on_bug: Callable[[str], None] | None = None,
+    ) -> None:
+        self.host, self.port, self.timeout, self.max_opens = host, port, timeout, max_opens
+        self._connect = connect or (lambda h, p, t: socket.create_connection((h, p), t))
+        self._pause_s = pause_s
+        self._on_bug = on_bug or (lambda text: None)
+        self._sock: socket.socket | None = None
+        self._buffer = b""
+        self._closed_at: float | None = None
+        self.budget: Meter | None = None  # set by the service for the length of one transfer
+        self.opens = 0
+        self.connections = 0
+
+    # ---- connection ----------------------------------------------------------------------
+    def close(self) -> None:
+        """Drop the connection (the next call reconnects)."""
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            self._closed_at = time.monotonic()
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def reconnect(self) -> None:
+        """Close and re-open; resets the open count."""
+        self.close()
+        if self._closed_at is not None:
+            wait = self._pause_s - (time.monotonic() - self._closed_at)
+            if wait > 0:
+                time.sleep(wait)
+        self._check_budget()
+        sock = self._connect(self.host, self.port, self._wait_s())
+        sock.settimeout(self._wait_s())
+        self._sock, self._buffer, self.opens = sock, b"", 0
+        self.connections += 1
+
+    def _check_budget(self) -> None:
+        if self.budget is not None:
+            self.budget.check()
+
+    def _wait_s(self) -> float:
+        """The longest one socket wait may take: the client timeout, cut to the time left in the budget."""
+        if self.budget is None:
+            return self.timeout
+        return max(0.001, min(self.timeout, self.budget.remaining()))
+
+    def _ensure(self) -> socket.socket:
+        if self._sock is None:
+            self.reconnect()
+        assert self._sock is not None
+        return self._sock
+
+    # ---- framing -------------------------------------------------------------------------
+    def _read(self, count: int) -> bytes:
+        sock = self._ensure()
+        while len(self._buffer) < count:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise RspError("connection closed by the stub")
+            self._buffer += chunk
+        data, self._buffer = self._buffer[:count], self._buffer[count:]
+        return data
+
+    def _read_until(self, marker: int) -> bytes:
+        sock = self._ensure()
+        while True:
+            index = self._buffer.find(bytes((marker,)))
+            if index >= 0:
+                data, self._buffer = self._buffer[:index], self._buffer[index + 1:]
+                return data
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise RspError("connection closed by the stub")
+            self._buffer += chunk
+
+    def transact(self, payload: bytes, *, grace: bool = False) -> bytes:
+        """Send one packet and return the reply payload (still escaped).
+
+        Raises ``TimedOut`` before sending when the budget is spent, and bounds every socket wait by the time
+        left. ``grace`` (a close) ignores the budget but waits at most ``CLOSE_GRACE_S``.
+        """
+        if not grace:
+            self._check_budget()
+        sock = self._ensure()
+        sock.settimeout(min(self.timeout, CLOSE_GRACE_S) if grace else self._wait_s())
+        sock.sendall(frame(payload))
+        ack = self._read(1)
+        while ack not in (b"+", b"-"):
+            ack = self._read(1)
+        if ack == b"-":
+            raise RspError("stub asked for a resend (NAK)")
+        while self._read(1) != b"$":
+            pass
+        reply = self._read_until(0x23)
+        wanted = int(self._read(2), 16)
+        if checksum(reply) != wanted:
+            sock.sendall(b"-")
+            raise RspError("bad checksum from the stub")
+        sock.sendall(b"+")
+        return reply
+
+    # ---- stat ----------------------------------------------------------------------------
+    def stat(self, path: str) -> StatResult:
+        """Stat one path; a missing file is ``exists=False``, any other failure raises."""
+        reply = self.transact(b"vFile:stat:" + path.encode().hex().encode())
+        try:
+            _, body = _parse_f(reply, "stat")
+        except VFileError as error:
+            if error.errno == ERRNO_ENOENT:
+                return StatResult(False)
+            raise
+        return parse_stat(body)
+
+    # ---- open / io -----------------------------------------------------------------------
+    def _check_rule7(self, path: str, create: bool) -> None:
+        """A fresh stat right before every open; never open a directory or a path that was not found;
+        a create needs its parent to exist."""
+        found = self.stat(path)
+        if found.exists:
+            if found.is_dir:
+                raise VFileError("open", ERRNO_EISDIR)
+            return
+        if not create:
+            raise VFileError("open", ERRNO_ENOENT)
+        parent_found = self.stat(parent(path))
+        if not parent_found.exists or not parent_found.is_dir:
+            raise VFileError("open", ERRNO_ENOENT)
+
+    def _open_once(self, path: str, flags: int) -> int:
+        if self.opens >= self.max_opens:
+            self.reconnect()  # first, so the stat below is on the connection that opens
+        self._check_rule7(path, bool(flags & O_CREAT))
+        self.opens += 1
+        reply = self.transact(f"vFile:open:{path.encode().hex()},{flags:x},{0o644:x}".encode())
+        return _parse_f(reply, "open")[0]
+
+    def open(self, path: str, flags: int = O_RDONLY) -> int:
+        """Open after rule 7's stat. EMFILE cannot happen by design: if it does, reconnect, log a bug, retry once."""
+        try:
+            return self._open_once(path, flags)
+        except VFileError as error:
+            if error.errno != ERRNO_EMFILE or error.op != "open":
+                raise
+        self._on_bug(f"EMFILE on open after {self.opens} opens on connection {self.connections}: {path}")
+        self.reconnect()
+        return self._open_once(path, flags)
+
+    def close_fd(self, fd: int, *, grace: bool = False) -> None:
+        """Close a descriptor (``grace``: even when the budget is spent)."""
+        _parse_f(self.transact(f"vFile:close:{fd:x}".encode(), grace=grace), "close")
+
+    def pread(self, fd: int, count: int, offset: int) -> bytes:
+        """Read up to ``count`` bytes; a short or empty answer is normal (EOF or a capped reply)."""
+        reply = self.transact(f"vFile:pread:{fd:x},{count:x},{offset:x}".encode())
+        length, body = _parse_f(reply, "pread")
+        return body[:length]
+
+    def pwrite(self, fd: int, offset: int, data: bytes) -> int:
+        """Write ``data`` at ``offset``; returns the byte count the stub accepted."""
+        packet = f"vFile:pwrite:{fd:x},{offset:x},".encode() + escape(data)
+        return _parse_f(self.transact(packet), "pwrite")[0]
+
+    def unlink(self, path: str) -> None:
+        """Delete a file that stats as a file right now (the caller checked it is one of ours)."""
+        found = self.stat(path)
+        if not found.exists or found.is_dir:
+            raise VFileError("unlink", ERRNO_ENOENT)
+        _parse_f(self.transact(b"vFile:unlink:" + path.encode().hex().encode()), "unlink")
+
+    # ---- whole-file helpers ----------------------------------------------------------------
+    def read_file(self, path: str, meter: Callable[[int], None], *, limit: int | None = None) -> bytes:
+        """Read to EOF (the size is learned by reading). ``meter(n)`` is called per piece and may raise.
+
+        ``limit`` bounds the bytes returned. Stops at ``limit`` without reading further.
+        """
+        fd = self.open(path, O_RDONLY)
+        try:
+            out = bytearray()
+            while limit is None or len(out) < limit:
+                want = READ_CHUNK if limit is None else min(READ_CHUNK, limit - len(out))
+                piece = self.pread(fd, want, len(out))
+                if not piece:
+                    break
+                meter(len(piece))
+                out += piece
+            return bytes(out)
+        finally:
+            self._close_quietly(fd)
+
+    def write_file(
+        self, path: str, data: bytes, meter: Callable[[int], None], on_opened: Callable[[], None] = lambda: None
+    ) -> None:
+        """Create or truncate ``path`` and write ``data``; ``meter(n)`` is called per piece and may raise.
+
+        ``on_opened`` runs right after the open succeeded: from then on the old content is gone.
+        """
+        fd = self.open(path, O_WRONLY | O_CREAT | O_TRUNC)
+        on_opened()
+        try:
+            position = 0
+            while position < len(data):
+                piece = data[position:position + WRITE_CHUNK]
+                written = self.pwrite(fd, position, piece)
+                if written <= 0:
+                    raise RspError("pwrite wrote nothing")
+                position += written
+                meter(written)
+        finally:
+            self._close_quietly(fd)
+
+    def _close_quietly(self, fd: int) -> None:
+        """Close ``fd``; if that fails the connection is in doubt, so drop it rather than mask the first error."""
+        if self._sock is None:
+            return  # the connection is gone, and with it the handle
+        try:
+            self.close_fd(fd, grace=True)
+        except (RspError, OSError, TimedOut):
+            self.close()

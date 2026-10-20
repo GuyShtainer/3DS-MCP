@@ -7,8 +7,16 @@ screenshot dir). No raw write or unlink is exposed, as in the real facade.
 from __future__ import annotations
 
 import hashlib
+import socket
+import struct
+import threading
+import time
+from pathlib import Path
 
-from threeds_mcp.server.facade import FileInfo
+from threeds_mcp.files.ftpls import Listing
+from threeds_mcp.files.service import SdFiles
+from threeds_mcp.files.vfile import checksum, escape, frame, unescape
+from threeds_mcp.server.facade import FileInfo, RunInfo
 
 SHOT_DIR = "sdmc:/luma/screenshots"
 BOOT_PATH = "sdmc:/3ds-mcp/testapp/boot.txt"
@@ -47,3 +55,227 @@ class FakeFiles:
         for suffix in ("_top.bmp", "_bot.bmp"):
             self.files.pop(f"{SHOT_DIR}/{stem}{suffix}", None)
         return True
+
+
+# ======================= a socket-level fake vFile stub (lane F) =======================
+# Copied from tests/probe/probe_fakes.py (FakeStub's vFile half) and cut down: only the framing and
+# vFile, plus the hooks the failure rows need. It is a rule-7 tripwire: ``violations`` lists every
+# open without a fresh stat of the path (or of the parent for a create), every failed open, every
+# unlink without a stat, and every open of a directory.
+
+
+class FakeVFileStub:
+    """Luma's port-4002 vFile on loopback. ``files`` maps path to bytes, ``dirs`` is the set of directories."""
+
+    def __init__(self, files: dict[str, bytes] | None = None, *, open_limit: int = 32) -> None:
+        self.files: dict[str, bytes] = dict(files or {})
+        self.dirs: set[str] = {"sdmc:/", "sdmc:/3ds-mcp", "sdmc:/3ds-mcp/testapp", "sdmc:/luma", SHOT_DIR}
+        self.open_limit = open_limit
+        self.violations: list[str] = []
+        self.log: list[str] = []
+        self.unlinked: list[str] = []
+        self.connections = 0
+        self.max_opens_seen = 0
+        self.emfile_next_opens = 0  # answer EMFILE to this many opens (the cannot-happen row)
+        self.drop_after_pwrites: int | None = None  # close the connection after this many pwrites (interrupted write)
+        self.corrupt_reads_of: set[str] = set()  # after the first pwrite, every read of these paths is wrong
+        self.corrupt_readbacks = 0  # after the first pwrite, corrupt this many whole-file reads, then behave
+        self.delays: dict[str, float] = {}  # op name -> seconds to wait before answering (a stalling console)
+        self.stat_size_lie: int | None = None  # stat reports this size instead of the real one
+        self._pwrites = 0
+        self._closing = False
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def connect(self, host: str, port: int, timeout: float) -> socket.socket:
+        """Replacement for ``socket.create_connection``: always the stub."""
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout)
+        sock.settimeout(timeout)
+        return sock
+
+    def close(self) -> None:
+        self._closing = True
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+
+    def opens(self) -> list[str]:
+        """The log lines of every open request."""
+        return [line for line in self.log if line.startswith("vFile:open")]
+
+    def _accept(self) -> None:
+        while not self._closing:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.connections += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _norm(self, path: str) -> str:
+        """The stored spelling of ``path``: FAT ignores case, so a path matches an existing name in any case."""
+        path = path.rstrip("/") if path != "sdmc:/" else path
+        lowered = path.lower()
+        for known in (*self.files, *self.dirs):
+            if known.lower() == lowered:
+                return known
+        return path
+
+    def _entry(self, path: str) -> bytes | str | None:
+        path = self._norm(path)
+        if path in self.dirs:
+            return "dir"
+        return self.files.get(path)
+
+    def _stat_struct(self, entry: bytes | str) -> bytes:
+        is_dir = entry == "dir"
+        size = 0 if is_dir else len(entry)
+        if not is_dir and self.stat_size_lie is not None:
+            size = self.stat_size_lie
+        return struct.pack(">IIIIIIIQQQIII", 0, 0, 0o040755 if is_dir else 0o100644, 1, 0, 0, 0, size, 512, 0, 0, 0, 0)
+
+    def _serve(self, conn: socket.socket) -> None:
+        state: dict = {"opens": 0, "fds": {}, "next_fd": 3, "stat": set()}
+        buf = bytearray()
+        conn.settimeout(10)
+        try:
+            while True:
+                while b"#" not in buf or len(buf) < buf.index(b"#") + 3:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                start = buf.index(b"$")
+                end = buf.index(b"#")
+                payload, got = bytes(buf[start + 1:end]), int(bytes(buf[end + 1:end + 3]), 16)
+                del buf[:end + 3]
+                if got != checksum(payload):
+                    conn.sendall(b"-")
+                    continue
+                conn.sendall(b"+")
+                reply = self._vfile(payload, state)
+                if reply is None:  # drop the connection without answering
+                    return
+                conn.sendall(frame(reply))
+                while buf[:1] in (b"+", b"-"):
+                    del buf[0]
+        except (OSError, ValueError):
+            return
+        finally:
+            conn.close()
+
+    def _vfile(self, payload: bytes, state: dict) -> bytes | None:
+        op, _, args = payload[len(b"vFile:"):].partition(b":")
+        name = op.decode()
+        self.log.append(payload.decode(errors="replace")[:70] if name != "pwrite" else "vFile:pwrite")
+        if name in self.delays:
+            time.sleep(self.delays[name])
+        if name == "stat":
+            path = self._norm(bytes.fromhex(args.decode()).decode())
+            entry = self._entry(path)
+            if entry is None:
+                state["stat"].discard(path)
+                return b"F-1,2"
+            state["stat"].add(path)
+            return b"F0;" + escape(self._stat_struct(entry))
+        if name == "open":
+            return self._open(args, state)
+        if name == "close":
+            state["fds"].pop(int(args, 16), None)
+            return b"F0"
+        if name == "pread":
+            fd, count, offset = (int(x, 16) for x in args.decode().split(","))
+            path = state["fds"][fd]
+            data = self.files.get(path, b"")
+            piece = data[offset:offset + min(count, 0x3E0)]
+            if piece and self._pwrites > 0 and (path in self.corrupt_reads_of or self.corrupt_readbacks > 0):
+                piece = piece[:-1] + bytes((piece[-1] ^ 0xFF,))
+                if offset + len(piece) >= len(data) and self.corrupt_readbacks > 0:
+                    self.corrupt_readbacks -= 1
+            return b"F%x;" % len(piece) + escape(piece)
+        if name == "pwrite":
+            self._pwrites += 1
+            if self.drop_after_pwrites is not None and self._pwrites > self.drop_after_pwrites:
+                return None
+            head, _, body = args.partition(b",")
+            offset_hex, _, raw = body.partition(b",")
+            fd, offset = int(head, 16), int(offset_hex, 16)
+            data = unescape(raw)
+            path = state["fds"][fd]
+            current = bytearray(self.files.get(path, b""))
+            current[offset:offset + len(data)] = data
+            self.files[path] = bytes(current)
+            return b"F%x" % len(data)
+        if name == "unlink":
+            path = self._norm(bytes.fromhex(args.decode()).decode())
+            if path not in state["stat"]:
+                self.violations.append(f"unlink without a fresh successful stat: {path}")
+            state["stat"].discard(path)
+            self.unlinked.append(path)
+            self.files.pop(path, None)
+            return b"F0"
+        return b""
+
+    def _open(self, args: bytes, state: dict) -> bytes:
+        hex_path, flags_text, _mode = args.decode().split(",")
+        path, flags = self._norm(bytes.fromhex(hex_path).decode()), int(flags_text, 16)
+        parent = path.rsplit("/", 1)[0] if path.rsplit("/", 1)[0] != "sdmc:" else "sdmc:/"
+        create = bool(flags & 0x200)
+        if path not in state["stat"] and not (create and parent in state["stat"]):
+            self.violations.append(f"open without a fresh successful stat on this connection: {path}")
+        if self._entry(path) == "dir":
+            self.violations.append(f"open of a directory: {path}")
+        if self._entry(path) is None and not create:
+            self.violations.append(f"failed open (leaks an archive handle on a real console): {path}")
+        state["stat"].discard(path)
+        state["opens"] += 1
+        self.max_opens_seen = max(self.max_opens_seen, state["opens"])
+        if self.emfile_next_opens > 0:
+            self.emfile_next_opens -= 1
+            return b"F-1,18"
+        if state["opens"] > self.open_limit:
+            return b"F-1,18"
+        if flags & 0x400 or path not in self.files:
+            self.files[path] = b""
+        fd = state["next_fd"]
+        state["next_fd"] += 1
+        state["fds"][fd] = path
+        return b"F%x" % fd
+
+
+class FakeLister:
+    """An ``FtpLister`` over a dict of directory -> names; records the paths asked for."""
+
+    def __init__(self, listing: dict[str, list[str]] | None = None) -> None:
+        self.listing = listing or {}
+        self.asked: list[str] = []
+
+    def list_dir(self, path: str) -> list[str]:
+        self.asked.append(path)
+        raw = self.listing.get(path, [])
+        return raw if isinstance(raw, Listing) else list(raw)  # a Listing keeps its truncated/seen marks
+
+
+# ======================= wiring helpers for lane F's tests =======================
+def open_run(rig: object, folder: Path) -> Path:
+    """Point the rig's fake run at a real directory (back-ups and saved gets need one)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rig.run._current = RunInfo(str(folder), "files", "2027-01-15T08:00:00Z")  # type: ignore[attr-defined]
+    return folder
+
+
+def build_sdfiles(rig: object, stub: FakeVFileStub, *, read_paths: tuple[str, ...] = (),
+                  lister: FakeLister | None = None, record_reader=None, **extra) -> SdFiles:  # fmt: skip
+    """A real ``SdFiles`` over the rig's fakes, talking to ``stub`` with no reconnect pause."""
+    kwargs = dict(extra)
+    if record_reader is not None:
+        kwargs["record_reader"] = record_reader
+    return SdFiles(
+        "127.0.0.1", manifests=rig.manifests, run=rig.run, gdb=rig.gdb, calibration=rig.console.calibration,  # type: ignore[attr-defined]
+        connect=stub.connect, read_paths=lambda: read_paths, lister=lister or FakeLister(), pause_s=0.0, **kwargs,
+    )  # fmt: skip

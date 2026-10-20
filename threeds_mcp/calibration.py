@@ -65,7 +65,9 @@ PARAM_SPECS: dict[str, ParamSpec] = {
         _p("shot_a_to_name_ms", 300, 0, 2000, "P0.2b, P0.7", integer=True),
         _p("clock_max_age_min", 30, 1, 60, "P0.7 residual"),
         _p("vfile_opens", 30, 1, 30, "P0.5", integer=True),
-        _p("vfile_throughput_bps", 8192, 1, None, "P0.5 (sets the transfer cap)", integer=True),
+        # Upper bound 256 KB/s (32x the default): vFile moves 512 bytes per request, so that rate needs a 2 ms round trip,
+        # far below a real Wi-Fi hop to a 3DS (5-20 ms, so about 25-100 KB/s). A mistyped 1e9 would make the cap 30 GB.
+        _p("vfile_throughput_bps", 8192, 1, 262144, "P0.5 (sets the transfer cap)", integer=True),
         _p("vfile_timeout_s", 2, 0.1, 10, "P0.5"),
         _p("rsp_timeout_s", 5, 0.1, 10, "P0.3 RTT"),
         _p("rsp_rtt_p99_s", 5, 0.001, 5, "P0.3"),

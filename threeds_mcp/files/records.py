@@ -1,0 +1,181 @@
+"""What this server created in this run, kept in the run's transcript so a restart does not forget it.
+
+Two kinds of line are written through ``console.run.record`` (the transcript is ``transcript.jsonl``
+in the run folder, one JSON object per line; ``RunFacade`` has no read-back, so this module reads the
+file itself and ignores lines that are not ours or not JSON):
+
+* ``{"event": "own_file", "action": "created" | "removed", "path": <canonical>}``
+* ``{"event": "own_shot", "action": "created" | "deleted", "stem": <stem>}``
+
+The reader never raises (F5): it reads the tail of the file (at most ``MAX_TRANSCRIPT_BYTES``) in a worker
+thread, decodes each line with ``errors="replace"``, skips a line that is too long or does not parse (deep
+nesting included) and counts the skipped lines. A recorded file path counts only when it is already in its
+canonical spelling (F6); anything else is ignored and counted in ``OwnRecords.rejected``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+import anyio.to_thread
+
+from threeds_mcp.files.paths import PathError, canonical, key
+from threeds_mcp.server.facade import RunFacade
+
+LOG = logging.getLogger(__name__)
+TRANSCRIPT = "transcript.jsonl"
+MAX_TRANSCRIPT_BYTES = 8 << 20  # only the tail is read; an older "created" line that falls off means "not ours" (fails closed)
+MAX_LINE_BYTES = 64 << 10
+
+RecordReader = Callable[[str], Iterable[Mapping[str, Any]]]
+
+
+class Entries(list):
+    """The parsed entries, plus how many lines were skipped (too long, torn, unparsable, or cut off the head)."""
+
+    skipped: int = 0
+    truncated: bool = False
+
+
+def read_transcript(folder: str, *, max_bytes: int = MAX_TRANSCRIPT_BYTES, max_line: int = MAX_LINE_BYTES) -> Entries:
+    """Read ``<folder>/transcript.jsonl``; a missing folder or file = no records. Never raises.
+
+    Blocking: call it in a worker thread. Lines that cannot be used are skipped and counted in ``.skipped``.
+    """
+    entries = Entries()
+    try:
+        with (Path(folder) / TRANSCRIPT).open("rb") as handle:
+            start = max(0, handle.seek(0, os.SEEK_END) - max_bytes)
+            handle.seek(start)
+            blob = handle.read(max_bytes)
+    except (OSError, ValueError):
+        return entries
+    lines = blob.split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # the first line is cut in the middle (or cannot be told from one)
+        entries.skipped += 1
+        entries.truncated = True
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        if len(line) > max_line or not line.startswith(b"{"):
+            entries.skipped += 1
+            continue
+        if b'"own_' not in line:
+            continue  # a well-formed line of some other event: not ours, not an error
+        try:
+            entry = json.loads(line.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError):
+            entries.skipped += 1
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+        else:
+            entries.skipped += 1
+    return entries
+
+
+class OwnRecords:
+    """The set of own files (by case-folded path) and own shot stems of the current run."""
+
+    def __init__(self, run: RunFacade, reader: RecordReader = read_transcript) -> None:
+        self._run, self._reader = run, reader
+        self._lock = threading.RLock()  # a put records from its worker thread
+        self._folder: str | None = "\0unset"
+        self._files: dict[str, str] = {}  # key -> canonical spelling
+        self._stems: set[str] = set()
+        self.skipped = 0  # transcript lines the reader could not use (for n3ds_status)
+        self.rejected = 0  # own_file records whose path was not canonical
+
+    def _current_folder(self) -> str | None:
+        info = self._run.current()
+        return info.folder if info else None
+
+    async def refresh(self) -> None:
+        """Rebuild from the transcript in a worker thread when the run (folder) changed since the last call."""
+        folder = self._current_folder()
+        if folder == self._folder:
+            return
+        entries = await anyio.to_thread.run_sync(self._reader, folder) if folder is not None else []
+        self._rebuild(folder, entries)
+
+    def _sync(self) -> None:
+        """Fallback for a sync caller that did not ``refresh()`` first: reads inline (once per run folder)."""
+        folder = self._current_folder()
+        if folder == self._folder:
+            return
+        self._rebuild(folder, self._reader(folder) if folder is not None else [])
+
+    def _rebuild(self, folder: str | None, entries: Iterable[Mapping[str, Any]]) -> None:
+        with self._lock:
+            self._folder, self._files, self._stems = folder, {}, set()
+            self.skipped, self.rejected = getattr(entries, "skipped", 0), 0
+            for entry in entries:
+                self._apply(entry)
+
+    def _apply(self, entry: Mapping[str, Any]) -> None:
+        event, action = entry.get("event"), entry.get("action")
+        if event == "own_file" and isinstance(entry.get("path"), str):
+            path = entry["path"]
+            try:
+                if canonical(path) != path:
+                    raise PathError("not in canonical spelling")
+            except PathError:
+                self.rejected += 1
+                return
+            if action == "created":
+                self._files[key(path)] = path
+            elif action == "removed":
+                self._files.pop(key(path), None)
+        elif event == "own_shot" and isinstance(entry.get("stem"), str):
+            if action == "created":
+                self._stems.add(entry["stem"])
+            elif action == "deleted":
+                self._stems.discard(entry["stem"])
+
+    def _write(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._sync()
+            self._apply(entry)
+            self._run.record(entry)
+
+    def is_own_file(self, canon: str) -> bool:
+        """True when this run created ``canon``."""
+        with self._lock:
+            self._sync()
+            return key(canon) in self._files
+
+    def spelling(self, canon: str) -> str | None:
+        """The spelling this run recorded for own file ``canon`` (any case), or None when it is not ours."""
+        with self._lock:
+            self._sync()
+            return self._files.get(key(canon))
+
+    def stems(self) -> set[str]:
+        """The screenshot stems this run created and has not deleted."""
+        with self._lock:
+            self._sync()
+            return set(self._stems)
+
+    def file_created(self, canon: str) -> None:
+        """Record that this run created ``canon``."""
+        self._write({"event": "own_file", "action": "created", "path": canon})
+
+    def file_removed(self, canon: str) -> None:
+        """Record that this run deleted its own ``canon``."""
+        self._write({"event": "own_file", "action": "removed", "path": canon})
+
+    def shot_created(self, stem: str) -> None:
+        """Record a screenshot stem this run created."""
+        self._write({"event": "own_shot", "action": "created", "stem": stem})
+
+    def shot_deleted(self, stem: str) -> None:
+        """Record that this run deleted the files of its own ``stem``."""
+        self._write({"event": "own_shot", "action": "deleted", "stem": stem})
