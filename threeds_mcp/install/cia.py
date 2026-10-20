@@ -1,0 +1,201 @@
+"""Read a CIA the way ``n3ds_cia_inspect`` needs (PLAN 5.1, 8.0): facts only, never decrypts.
+
+Layout used (3dbrew "CIA", "TMD", "NCCH", "ExeFS"): CIA header (0x2020 bytes) -> certificate chain ->
+ticket -> TMD -> content -> meta, each section starting on a 0x40 boundary. Content 0 is the main NCCH.
+A CIA whose content 0 is encrypted, or whose NCCH lacks the NoCrypto flag, is refused (``CIA_ENCRYPTED``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+
+MAX_CIA_BYTES = 64 << 20
+PAGE = 0x1000
+CIA_HEADER_SIZE = 0x2020
+USER_TITLE_HIGH = 0x00040000
+
+# TMD signature type -> (signature size, padding) (3dbrew "Title metadata")
+_SIG_SIZES = {
+    0x010000: 0x200 + 0x3C, 0x010001: 0x100 + 0x3C, 0x010002: 0x3C + 0x40,
+    0x010003: 0x200 + 0x3C, 0x010004: 0x100 + 0x3C, 0x010005: 0x3C + 0x40,
+}  # fmt: skip
+_TMD_HEADER = 0xC4
+_TMD_INFO_RECORDS = 0x900
+_CHUNK_SIZE = 0x30
+
+
+class CiaError(Exception):
+    """The CIA is refused; ``reason`` is ``CIA_INVALID`` or ``CIA_ENCRYPTED``."""
+
+    def __init__(self, reason: str, text: str) -> None:
+        super().__init__(f"{reason}: {text}")
+        self.reason = reason
+        self.text = text
+
+
+@dataclass(frozen=True)
+class Segment:
+    """One code-set segment from the exheader: load address, size in pages, size in bytes."""
+
+    address: int
+    pages: int
+    size: int
+
+
+@dataclass(frozen=True)
+class CiaInfo:
+    """The facts of a CIA. ``code`` is the ExeFS ``.code`` AS STORED (see ``code_compressed``)."""
+
+    title_id: int
+    save_size: int
+    content0_encrypted: bool
+    nocrypto: bool
+    text: Segment
+    ro: Segment
+    data: Segment
+    code: bytes
+    code_sha1: str
+    size: int
+    sha1: str
+    code_compressed: bool = False  # exheader compress bit; BLZ decompression is not implemented (scope change)
+
+
+def _align(value: int, to: int = 0x40) -> int:
+    return (value + to - 1) // to * to
+
+
+def _u32(buf: bytes, at: int, big: bool = False) -> int:
+    return int(struct.unpack_from(">I" if big else "<I", buf, at)[0])
+
+
+def _u64(buf: bytes, at: int, big: bool = False) -> int:
+    return int(struct.unpack_from(">Q" if big else "<Q", buf, at)[0])
+
+
+def _need(buf: bytes, at: int, length: int, what: str) -> None:
+    if at < 0 or length < 0 or at + length > len(buf):
+        raise CiaError("CIA_INVALID", f"{what} lies outside the file")
+
+
+def read_regular(path: Path, max_bytes: int) -> bytes:
+    """Read a regular, non-symlink file of at most ``max_bytes`` (O_NOFOLLOW), else ``CiaError``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise CiaError("CIA_INVALID", f"cannot open the file safely ({exc.strerror or 'error'})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CiaError("CIA_INVALID", "not a regular file")
+        if st.st_size > max_bytes:
+            raise CiaError("CIA_INVALID", f"larger than {max_bytes} bytes")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        raise CiaError("CIA_INVALID", f"larger than {max_bytes} bytes")
+    return data
+
+
+def _segment(exh: bytes, at: int) -> Segment:
+    return Segment(_u32(exh, at), _u32(exh, at + 4), _u32(exh, at + 8))
+
+
+def parse_cia(data: bytes) -> CiaInfo:
+    """Parse the bytes of a CIA (see module doc); raises only ``CiaError``."""
+    try:
+        return _parse(data)
+    except CiaError:
+        raise
+    except (struct.error, IndexError, ValueError, OverflowError) as exc:  # belt: every read is also bounds-checked
+        raise CiaError("CIA_INVALID", "malformed header") from exc
+
+
+def _parse(data: bytes) -> CiaInfo:
+    _need(data, 0, 0x20, "CIA header")
+    header_size = _u32(data, 0)
+    if header_size != CIA_HEADER_SIZE:
+        raise CiaError("CIA_INVALID", f"CIA header size {header_size:#x} is not {CIA_HEADER_SIZE:#x}")
+    cert_size, ticket_size, tmd_size, meta_size = (_u32(data, 8 + 4 * i) for i in range(4))
+    content_size = _u64(data, 0x18)
+    cert_at = _align(header_size)
+    ticket_at = _align(cert_at + cert_size)
+    tmd_at = _align(ticket_at + ticket_size)
+    content_at = _align(tmd_at + tmd_size)
+    _need(data, tmd_at, tmd_size, "TMD")
+    if content_at + content_size > len(data):
+        raise CiaError("CIA_INVALID", "content size is larger than the file")
+    if content_at + content_size + meta_size > len(data):
+        raise CiaError("CIA_INVALID", "meta size is larger than the file")
+    tmd = data[tmd_at : tmd_at + tmd_size]
+    _need(tmd, 0, 4, "TMD signature type")
+    sig_type = _u32(tmd, 0, big=True)
+    if sig_type not in _SIG_SIZES:
+        raise CiaError("CIA_INVALID", f"unknown TMD signature type {sig_type:#x}")
+    head = 4 + _SIG_SIZES[sig_type]
+    _need(tmd, head, _TMD_HEADER + _TMD_INFO_RECORDS, "TMD header")
+    title_id = _u64(tmd, head + 0x4C, big=True)
+    count = struct.unpack_from(">H", tmd, head + 0x9E)[0]
+    if count < 1:
+        raise CiaError("CIA_INVALID", "TMD lists no content")
+    chunk_at = head + _TMD_HEADER + _TMD_INFO_RECORDS
+    _need(tmd, chunk_at, _CHUNK_SIZE, "TMD content chunk 0")
+    c_index, c_type = struct.unpack_from(">HH", tmd, chunk_at + 4)
+    c_size = _u64(tmd, chunk_at + 8, big=True)
+    if c_index != 0:
+        raise CiaError("CIA_INVALID", "first content chunk is not index 0")
+    if title_id >> 32 != USER_TITLE_HIGH:
+        raise CiaError("CIA_INVALID", f"title ID high {title_id >> 32:#010x} is not an application (0x00040000)")
+    if c_type & 0x0001:
+        raise CiaError("CIA_ENCRYPTED", "content 0 is encrypted; 3DS-MCP never decrypts")
+    if c_size > content_size:
+        raise CiaError("CIA_INVALID", "content 0 is larger than the content section")
+    ncch = data[content_at : content_at + c_size]
+    _need(ncch, 0, 0x200, "NCCH header")
+    if ncch[0x100:0x104] != b"NCCH":
+        raise CiaError("CIA_INVALID", "content 0 is not an NCCH")
+    if not ncch[0x18F] & 0x04:
+        raise CiaError("CIA_ENCRYPTED", "NCCH is not marked NoCrypto; 3DS-MCP never decrypts")
+    program_id = _u64(ncch, 0x118)
+    if program_id != title_id:
+        raise CiaError("CIA_INVALID", "NCCH program ID differs from the TMD title ID")
+    exh_len = _u32(ncch, 0x180)
+    if exh_len < 0x400:
+        raise CiaError("CIA_INVALID", "NCCH has no extended header")
+    _need(ncch, 0x200, 0x400, "exheader")
+    exh = ncch[0x200:0x600]
+    compressed = bool(exh[0x0D] & 1)
+    text, ro, dat = _segment(exh, 0x10), _segment(exh, 0x20), _segment(exh, 0x30)
+    save_size = _u64(exh, 0x1C0)
+    exefs_at, exefs_len = _u32(ncch, 0x1A0) * 0x200, _u32(ncch, 0x1A4) * 0x200
+    if exefs_len == 0:
+        raise CiaError("CIA_INVALID", "NCCH has no ExeFS")
+    _need(ncch, exefs_at, exefs_len, "ExeFS")
+    exefs = ncch[exefs_at : exefs_at + exefs_len]
+    code = None
+    for i in range(10):
+        name = exefs[16 * i : 16 * i + 8].rstrip(b"\0")
+        off, size = struct.unpack_from("<II", exefs, 16 * i + 8)
+        if name == b".code":
+            _need(exefs, 0x200 + off, size, ".code")
+            code = exefs[0x200 + off : 0x200 + off + size]
+            break
+    if code is None:
+        raise CiaError("CIA_INVALID", "ExeFS has no .code")
+    return CiaInfo(
+        title_id=title_id, save_size=save_size, content0_encrypted=False, nocrypto=True, text=text, ro=ro, data=dat,
+        code=code, code_sha1=hashlib.sha1(code).hexdigest(), size=len(data), sha1=hashlib.sha1(data).hexdigest(),
+        code_compressed=compressed,
+    )  # fmt: skip
+
+
+def inspect_cia(path: Path, *, max_bytes: int = MAX_CIA_BYTES) -> CiaInfo:
+    """Read ``path`` (regular file, no symlink, <= ``max_bytes``) and parse it."""
+    return parse_cia(read_regular(Path(path), max_bytes))
