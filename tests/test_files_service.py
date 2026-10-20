@@ -17,6 +17,7 @@ from threeds_mcp.config import ConsoleConfig, read_console_config, write_console
 from threeds_mcp.files.records import TRANSCRIPT
 from threeds_mcp.server.facade import Manifest, ProcessInfo
 from threeds_mcp.server.results import Refused, Unknown
+from threeds_mcp.files.service import FilesFailed, SdFiles
 from tests.fakes.manifests import FakeManifests
 
 pytestmark = pytest.mark.anyio
@@ -378,6 +379,12 @@ class JsonlRun:
         with (self.folder / TRANSCRIPT).open("a") as handle:
             handle.write(json.dumps(dict(entry)) + "\n")
 
+    def records(self, event: str) -> list[dict]:
+        """Like ``RunStore.records`` for this double: the file's lines of that event (nothing is forged here)."""
+        path = self.folder / TRANSCRIPT
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [row for row in rows if row.get("event") == event]
+
 
 async def test_own_files_and_shots_survive_a_server_restart_within_the_run(tmp_path):
     e = Env(tmp_path)
@@ -537,3 +544,100 @@ async def test_two_transfers_never_interleave_on_the_connection(env):
     first_close = ops.index("close")
     assert ops.count("open") == 2 and ops[first_close + 1] == "stat"  # the second transfer began after the first closed
     assert env.stub.violations == []
+
+
+# ---------------------------------------------------------------- exists_many (pipelined stats)
+async def test_exists_many_keeps_the_order_and_sends_every_stat_before_reading(env):
+    env.stub.files["sdmc:/3ds-mcp/a.txt"] = b"a"
+    paths = [LOG, "sdmc:/3ds-mcp/nope", "sdmc:/3ds-mcp/a.txt", f"{SHOT_DIR}/shot-a_top.bmp", "sdmc:/3ds-mcp/a.txt"]
+    assert await env.sd.exists_many(paths) == [True, False, True, False, True]
+    assert await env.sd.exists_many(paths[::-1]) == [True, False, True, False, True][::-1]
+    assert await env.sd.exists_many([]) == []
+    assert sum(1 for line in env.stub.log if line.startswith("vFile:stat")) == 10
+    assert env.stub.violations == []
+
+
+async def test_exists_many_uses_one_batch_on_one_connection(env):
+    names = [f"sdmc:/3ds-mcp/n{i}" for i in range(8)]
+    assert await env.sd.exists_many(names) == [False] * 8
+    assert env.sd._client().connections == 1
+
+
+async def test_exists_many_error_mid_batch_fails_the_whole_batch(env):
+    real = env.stub._vfile
+    bad = "sdmc:/3ds-mcp/bad".encode().hex()
+
+    def flaky(payload, state):
+        return b"F-1,d" if payload.endswith(bad.encode()) else real(payload, state)  # EACCES, not ENOENT
+
+    env.stub._vfile = flaky
+    with pytest.raises(FilesFailed):
+        await env.sd.exists_many([LOG, "sdmc:/3ds-mcp/bad", "sdmc:/3ds-mcp/x"])
+
+
+async def test_exists_many_a_dropped_connection_mid_batch_fails_and_is_not_a_false(env):
+    real = env.stub._vfile
+    bad = "sdmc:/3ds-mcp/bad".encode().hex()
+    env.stub._vfile = lambda payload, state: None if payload.endswith(bad.encode()) else real(payload, state)
+    with pytest.raises(FilesFailed):
+        await env.sd.exists_many([LOG, "sdmc:/3ds-mcp/bad", LOG])
+    env.stub._vfile = real
+    assert await env.sd.exists_many([LOG, LOG]) == [True, True]  # the next call reconnects
+
+
+async def test_exists_many_one_refused_path_refuses_the_batch_with_nothing_sent(env):
+    with pytest.raises(Refused):
+        await env.sd.exists_many([LOG, "sdmc:/luma/config.ini"])
+    with pytest.raises(Refused, match="empty segment"):
+        await env.sd.exists_many([LOG, "sdmc:/3ds-mcp//x"])
+    with pytest.raises(Refused, match="at most"):
+        await env.sd.exists_many([LOG] * 17)
+    assert env.stub.log == []
+
+
+async def test_the_screenshot_card_makes_one_batch_call_not_n_stats(env):
+    from threeds_mcp.screens.sdcard import ShotCard
+
+    calls = {"many": 0, "one": 0}
+    many, one = env.sd.exists_many, env.sd.exists
+
+    async def count_many(paths):
+        calls["many"] += 1
+        return await many(paths)
+
+    async def count_one(path):
+        calls["one"] += 1
+        return await one(path)
+
+    env.sd.exists_many, env.sd.exists = count_many, count_one  # type: ignore[method-assign]
+    card = ShotCard(env.sd)
+    there = await card.exists_many([card.path(f"shot-{i}", "_top.bmp") for i in range(5)])
+    assert there == [False] * 5 and calls == {"many": 1, "one": 0}
+
+
+# ---------------------------------------------------------------- the record reader is supplied, never defaulted
+def test_sdfiles_without_a_record_reader_is_a_construction_error(tmp_path):
+    rig = make_rig(loaded(tmp_path / "cal", ""))
+    kwargs = {"manifests": rig.manifests, "run": rig.run, "gdb": rig.gdb, "calibration": rig.console.calibration}
+    with pytest.raises(TypeError):
+        SdFiles("127.0.0.1", **kwargs)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="no default"):
+        SdFiles("127.0.0.1", record_reader=None, **kwargs)  # type: ignore[arg-type]
+
+
+async def test_a_broken_transcript_means_nothing_is_mine_through_the_fake(env):
+    await env.sd.put(OWN, b"mine")
+    env.sd.note_own_shot("shot-a")
+    await env.sd.records.refresh()
+    assert env.sd.records.is_own_file(OWN) and env.sd.records.stems() == {"shot-a"}
+    env.rig.run.broken = "line 4 is missing"
+    await env.sd.records.refresh()
+    assert not env.sd.records.is_own_file(OWN) and env.sd.records.stems() == set()
+    assert "line 4 is missing" in env.sd.records.problem
+    with pytest.raises(Refused):
+        await env.sd.rm(OWN)
+    assert await env.sd.delete_own_shot("shot-a") is False
+    from threeds_mcp.run import TranscriptBroken
+
+    with pytest.raises(TranscriptBroken):
+        env.rig.run.records("own_file")

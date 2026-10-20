@@ -21,6 +21,9 @@ ENV_STATE_DIR = "THREEDS_MCP_STATE_DIR"
 ENV_GUARD_SOCK = "THREEDS_MCP_GUARD_SOCK"
 ENV_IR_PORT = "THREEDS_MCP_IR_PORT"  # test hook: UDP port instead of 4950, loopback hosts only
 ENV_ALLOW_LOOPBACK = "THREEDS_MCP_ALLOW_LOOPBACK"  # test hook: accept 127.x as a console
+ENV_GDB_PORT = "THREEDS_MCP_GDB_PORT"  # test hook: TCP port instead of 4000, loopback hosts only
+ENV_VFILE_PORT = "THREEDS_MCP_VFILE_PORT"  # test hook: TCP port instead of 4002, loopback hosts only
+ENV_FTP_PORT = "THREEDS_MCP_FTP_PORT"  # test hook: TCP port instead of 5000, loopback hosts only
 
 DEFAULT_COMBO = "L+DOWN+SELECT"  # Rosalina's own default; the operator remaps it by hand later
 
@@ -55,15 +58,24 @@ def ir_port(host: str | None = None) -> int:
     """
     from threeds_mcp.ir import IR_PORT
 
-    value = os.environ.get(ENV_IR_PORT)
+    return loopback_port(ENV_IR_PORT, host, IR_PORT)
+
+
+def loopback_port(variable: str, host: str | None, default: int) -> int:
+    """Return ``default``, or the port in environment ``variable`` when it is set AND ``host`` is loopback.
+
+    The test hook of every console port (IR, GDB, vFile, FTP): a stray exported variable must never redirect a
+    real console's traffic. Raises ``ConfigError`` for a value that is not a port number.
+    """
+    value = os.environ.get(variable)
     if not value or host is None or not ipaddress.ip_address(host).is_loopback:
-        return IR_PORT
+        return default
     try:
         port = int(value)
     except ValueError:
-        raise ConfigError(f"{ENV_IR_PORT} must be an integer") from None
+        raise ConfigError(f"{variable} must be an integer") from None
     if not 1 <= port <= 65535:
-        raise ConfigError(f"{ENV_IR_PORT} out of range")
+        raise ConfigError(f"{variable} out of range")
     return port
 
 

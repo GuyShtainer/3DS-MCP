@@ -6,7 +6,6 @@ import pytest
 
 from tests.server_helpers import build, console_specs
 from threeds_mcp.server.spec import Kind, ToolSpec
-from threeds_mcp.server.unbuilt import UnbuiltRun
 
 pytestmark = pytest.mark.anyio
 
@@ -52,6 +51,22 @@ async def test_flag_gated_tool_appears_only_when_the_flag_is_cleared(isolated_en
     assert "n3ds_camera_frame" not in build(specs=[spec]).registry.names()
     on = '[flags.camera]\non = true\ncleared = "RESULTS.md 2026-10-25"\n'
     assert "n3ds_camera_frame" in build(calibration_body=on, specs=[spec]).registry.names()
+
+
+async def test_a_tuple_of_flags_hides_the_tool_unless_every_flag_is_cleared(isolated_env):
+    """n3ds_kill needs gdb_attach AND gdb_kill (wiring): either flag off hides it."""
+    from tests.server_helpers import n3ds_t_press
+
+    spec = ToolSpec("n3ds_kill", n3ds_t_press, Kind.CONSOLE, requires_flag=("gdb_attach", "gdb_kill"))
+    assert spec.required_flags == ("gdb_attach", "gdb_kill")
+    flag = '[flags.{}]\non = true\ncleared = "RESULTS.md 2026-10-25"\n'
+    assert "n3ds_kill" not in build(specs=[spec]).registry.names()
+    assert "n3ds_kill" not in build(calibration_body=flag.format("gdb_kill"), specs=[spec]).registry.names()
+    assert "n3ds_kill" not in build(calibration_body=flag.format("gdb_attach"), specs=[spec]).registry.names()
+    both = flag.format("gdb_attach") + flag.format("gdb_kill")
+    assert "n3ds_kill" in build(calibration_body=both, specs=[spec]).registry.names()
+    with pytest.raises(ValueError, match="empty"):
+        ToolSpec("n3ds_x", n3ds_t_press, Kind.CONSOLE, requires_flag=())
 
 
 async def test_names_have_the_prefix_and_duplicates_are_rejected(isolated_env):
@@ -129,11 +144,12 @@ async def test_now_and_stopwatch(isolated_env):
     assert (await h.call("n3ds_stopwatch", action="stop", name="w")).is_error  # no longer running
 
 
-async def test_run_tools_are_stubs_until_w2(isolated_env):
+async def test_run_tools_are_lane_w2s_safety_tools(isolated_env):
+    """Since the wiring the S0 stubs are gone: lane W2's run tools are registered (Kind.SAFETY: the fence applies)."""
     h = build()
+    kinds = {spec.name: spec.kind for spec in h.registry.active()}
+    assert kinds["n3ds_run_start"] is Kind.SAFETY and kinds["n3ds_run_end"] is Kind.SAFETY
     started = await h.text("n3ds_run_start", label="x")
     assert started.startswith("OK") and h.rig.run.current() is not None
     assert "PASS" in await h.text("n3ds_run_end", verdict="PASS")
-    h.rig.console.run = UnbuiltRun()
-    refused = await h.call("n3ds_run_start", label="x")
-    assert refused.is_error and "REFUSED not_built" in refused.content[0].text
+    assert h.rig.run.entries[-1]["tool"] == "n3ds_run_end" and h.rig.run.entries[-1]["console"] is False

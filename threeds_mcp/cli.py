@@ -1,4 +1,5 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> | setup --claude-code | unknowns [--clear] | hook pretooluse``.
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> | setup --claude-code |
+unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -57,6 +58,12 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
+    sub.add_parser("accept-calibration",
+                   help="show the calibration's changes from the defaults in the guard window; on y, use them")
+    calibrate = sub.add_parser("calibrate",
+                               help="write calibration.toml from the block in docs/phase0/RESULTS.md (never accepts it)")
+    calibrate.add_argument("--results", type=Path, help="RESULTS.md path (default: the repo's docs/phase0/RESULTS.md)")
+    calibrate.add_argument("--dry-run", action="store_true", dest="dry_run", help="print the table; write nothing")
     setup = sub.add_parser("setup", help="write console.toml (--host) or the Claude Code hook entry (--claude-code)")
     setup.add_argument("--host", dest="setup_host", help="console IP")
     setup.add_argument("--claude-code", action="store_true", dest="claude_code",
@@ -86,6 +93,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return run_unknowns(state_dir(), clear=args.clear, out=sys.stdout, stdin_tty=sys.stdin.isatty(),
                             stdout_tty=sys.stdout.isatty(), ask=input)
+    if args.command == "accept-calibration":
+        import anyio
+
+        from threeds_mcp.calibration import load_calibration
+        from threeds_mcp.config import state_dir
+        from threeds_mcp.server.calaccept import confirm_and_record  # late: only this command needs the guard client
+
+        return anyio.run(confirm_and_record, load_calibration(), state_dir(), sys.stdout)
+    if args.command == "calibrate":
+        from threeds_mcp.calibrate import run_calibrate
+
+        return run_calibrate(args.results, args.dry_run, sys.stdout, sys.stderr)
     if args.command == "serve":
         from threeds_mcp.server.app import serve  # late: the SDK is heavy and only `serve` needs it
 

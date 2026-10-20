@@ -92,7 +92,8 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("THREEDS_MCP_CONFIG_DIR", str(config))
     monkeypatch.setenv("THREEDS_MCP_STATE_DIR", str(state))
     monkeypatch.setenv("THREEDS_MCP_GUARD_SOCK", str(state / "g.sock"))
-    monkeypatch.delenv("THREEDS_MCP_IR_PORT", raising=False)
+    for variable in ("THREEDS_MCP_IR_PORT", "THREEDS_MCP_GDB_PORT", "THREEDS_MCP_VFILE_PORT", "THREEDS_MCP_FTP_PORT"):
+        monkeypatch.delenv(variable, raising=False)
     monkeypatch.setenv("THREEDS_MCP_ALLOW_LOOPBACK", "1")  # tests aim at 127.0.0.1
     VIOLATIONS.clear()
     _install_fence(monkeypatch)

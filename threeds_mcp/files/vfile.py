@@ -13,7 +13,7 @@ from __future__ import annotations
 import socket
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from threeds_mcp.files.meter import Meter, TimedOut
@@ -215,6 +215,10 @@ class VFileClient:
         sock = self._ensure()
         sock.settimeout(min(self.timeout, CLOSE_GRACE_S) if grace else self._wait_s())
         sock.sendall(frame(payload))
+        return self._receive(sock)
+
+    def _receive(self, sock: socket.socket) -> bytes:
+        """Read one acknowledged reply packet (ack, then ``$..#xx``), check it and acknowledge it."""
         ack = self._read(1)
         while ack not in (b"+", b"-"):
             ack = self._read(1)
@@ -230,6 +234,23 @@ class VFileClient:
         sock.sendall(b"+")
         return reply
 
+    def transact_many(self, payloads: Sequence[bytes]) -> list[bytes]:
+        """Send every packet back to back, then read the replies in order (pipelined).
+
+        Same budget rules as ``transact``. Any error (NAK, bad checksum, closed connection, timeout) raises and
+        leaves the unread replies on the wire: the caller must drop the connection (``close``).
+        """
+        self._check_budget()
+        sock = self._ensure()
+        sock.settimeout(self._wait_s())
+        sock.sendall(b"".join(frame(payload) for payload in payloads))
+        replies = []
+        for _ in payloads:
+            self._check_budget()
+            sock.settimeout(self._wait_s())
+            replies.append(self._receive(sock))
+        return replies
+
     # ---- stat ----------------------------------------------------------------------------
     def stat(self, path: str) -> StatResult:
         """Stat one path; a missing file is ``exists=False``, any other failure raises."""
@@ -241,6 +262,25 @@ class VFileClient:
                 return StatResult(False)
             raise
         return parse_stat(body)
+
+    def stat_many(self, paths: Sequence[str]) -> list[StatResult]:
+        """Stat several paths in one pipelined batch, results in the order of ``paths``.
+
+        A missing file is ``exists=False``; any other failure (including a protocol error anywhere in the
+        batch) raises and the whole batch is void: never a guessed answer. The caller closes the connection.
+        """
+        replies = self.transact_many([b"vFile:stat:" + path.encode().hex().encode() for path in paths])
+        results = []
+        for reply in replies:
+            try:
+                _, body = _parse_f(reply, "stat")
+            except VFileError as error:
+                if error.errno != ERRNO_ENOENT:
+                    raise
+                results.append(StatResult(False))
+            else:
+                results.append(parse_stat(body))
+        return results
 
     # ---- open / io -----------------------------------------------------------------------
     def _check_rule7(self, path: str, create: bool) -> None:

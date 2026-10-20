@@ -1,5 +1,5 @@
-"""Assembly and ``3ds-mcp serve``: the real guard client, the calibration file, placeholders
-for every lane that has not landed, and the stdio loop.
+"""Assembly and ``3ds-mcp serve``: the real console (``wiring.build_wiring``), the calibration acceptance,
+the gate, the registry and the stdio loop.
 
 stdout belongs to the protocol: logging goes to stderr only, and the SDK's stdio transport
 diverts fd 1 to stderr while serving so a stray ``print`` cannot corrupt a frame.
@@ -17,55 +17,51 @@ from pathlib import Path
 
 import anyio
 
-from threeds_mcp.calibration import load_calibration
-from threeds_mcp.config import ir_port, resolve_host
+from threeds_mcp.config import ir_port, resolve_host, state_dir
+from threeds_mcp.run.tools import build_run_tools
 from threeds_mcp.server.asyncguard import AsyncGuard
+from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity
+from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.spec import ToolSpec
-from threeds_mcp.server.tools import build_small_tools
-from threeds_mcp.server.unbuilt import (
-    HostClock,
-    UnbuiltContext,
-    UnbuiltFence,
-    UnbuiltFiles,
-    UnbuiltGdb,
-    UnbuiltManifests,
-    UnbuiltRun,
-    UnbuiltScreens,
-)
+from threeds_mcp.server.tools import StatusExtras, build_small_tools
+from threeds_mcp.server.wiring import Wiring, build_wiring
 
 LOG = logging.getLogger("threeds_mcp.server")
 IDLE_CHECK_S = 60.0
 
 
-async def direct_neutral() -> int:
-    """Send neutral straight to the console over UDP (``cli.send_neutral``), off the event loop."""
-    from threeds_mcp.cli import send_neutral  # late: cli imports this package for `serve`
+class DirectNeutralSender:
+    """Neutral straight to the console over UDP (``cli.send_neutral``), off the event loop.
 
-    host = resolve_host(None)
-    port = ir_port(host)
-    return await anyio.to_thread.run_sync(send_neutral, host, port)
+    ``build_wiring`` calls ``bind(host)`` with the console host it resolved once at server start, the same
+    value GDB, vFile and FTP use (SR-6). Unbound (only a bare call outside a built server), it falls back to
+    reading ``console.toml``."""
+
+    def __init__(self) -> None:
+        self._host: str | None = None
+
+    def bind(self, host: str) -> None:
+        """Pin the console host this sender targets."""
+        self._host = host
+
+    async def __call__(self) -> int:
+        from threeds_mcp.cli import send_neutral  # late: cli imports this package for `serve`
+
+        host = self._host if self._host is not None else resolve_host(None)
+        port = ir_port(host)
+        return await anyio.to_thread.run_sync(send_neutral, host, port)
+
+
+direct_neutral = DirectNeutralSender()
 
 
 def default_console(guard: AsyncGuard | None = None) -> Console:
-    """The real console: async guard client + calibration file; unbuilt lanes are placeholders
-    (lane H replaces the fence, G gdb, F files, V screens and context, W1 manifests, W2 run)."""
-    return Console(
-        guard=guard or AsyncGuard(),
-        gdb=UnbuiltGdb(),
-        files=UnbuiltFiles(),
-        screens=UnbuiltScreens(),
-        context=UnbuiltContext(),
-        clock=HostClock(),
-        manifests=UnbuiltManifests(),
-        run=UnbuiltRun(),
-        calibration=load_calibration(),
-        fence=UnbuiltFence(),
-        neutral=direct_neutral,
-    )
+    """The real console (every lane wired; see ``wiring.build_wiring``)."""
+    return build_wiring(guard, neutral=direct_neutral).console
 
 
 def new_identity() -> ServerIdentity:
@@ -75,10 +71,9 @@ def new_identity() -> ServerIdentity:
 
 
 async def accept_calibration(console: Console) -> bool:
-    """HOOK (lane W1): the first accepted calibration file, and any later change of ``digest``,
-    is used only after a guard ``confirm`` that shows its widening fields (PLAN 2.1, R2-m6).
-    S0 does no confirmation and returns True; W1 fills this in and records the accepted digest."""
-    return True
+    """True when the calibration may be used: it changes nothing from the defaults, or a human accepted its
+    digest in the guard window (``python -m threeds_mcp accept-calibration``; PLAN 2.1, R2-m6). Never waits."""
+    return is_accepted(console.calibration, state_dir())
 
 
 def assemble(
@@ -87,13 +82,16 @@ def assemble(
     identity: ServerIdentity | None = None,
     extra_specs: Sequence[ToolSpec] = (),
     directory: Path | None = None,
+    status_extras: StatusExtras | None = None,
+    link: LinkWatch | None = None,
 ) -> tuple[Registry, Gate]:
-    """Wire a gate, a registry and the small tools around ``console``. Lanes pass ``extra_specs``."""
+    """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
     registry: Registry
-    gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory)
+    gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link)
     registry = Registry(gate, console.calibration)
-    registry.add(*build_small_tools(console, gate, ident, registry.names))
+    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras))
+    registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch()))
     registry.add(*extra_specs)
     return registry, gate
 
@@ -105,15 +103,24 @@ async def _idle_releaser(gate: Gate) -> None:
             LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
 
 
+def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -> tuple[Registry, Gate]:
+    """``assemble`` around a built ``Wiring``: its lane specs, status sections and link watch."""
+    registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs,
+                              status_extras=wiring.status_extras, link=wiring.link)  # fmt: skip
+    wiring.bind_gate(gate)
+    return registry, gate
+
+
 async def _serve_async() -> None:
     guard = AsyncGuard()
-    console = default_console(guard)
+    wiring = build_wiring(guard, neutral=direct_neutral)
+    console = wiring.console
     if console.calibration.inert:
         LOG.warning("server inert: %s", console.calibration.reason)
     elif not await accept_calibration(console):
         LOG.warning("calibration not accepted; staying inert")
-        console.calibration = console.calibration.as_inert("calibration file not confirmed in the guard window")
-    registry, gate = assemble(console)
+        console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
+    registry, gate = assemble_wiring(wiring)
     server = registry.build_mcp()
     ident = gate.identity
     async with anyio.create_task_group() as tasks:
@@ -125,11 +132,15 @@ async def _serve_async() -> None:
             with anyio.CancelScope(shield=True):
                 await guard.aclose()
             gate.lock.release()
+            close = getattr(console.files, "close", None)
+            if close is not None:
+                close()  # drop the vFile connection
             tasks.cancel_scope.cancel()
 
 
 def serve() -> int:
     """Run the MCP server on stdio until the client disconnects; returns the exit code."""
-    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="3ds-mcp: %(levelname)s %(message)s")
+    level = logging.DEBUG if os.environ.get("THREEDS_MCP_LOG", "").lower() == "debug" else logging.WARNING
+    logging.basicConfig(stream=sys.stderr, level=level, format="3ds-mcp: %(levelname)s %(message)s")
     anyio.run(_serve_async)
     return 0

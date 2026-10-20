@@ -1,13 +1,14 @@
 """The macro's view of the SD card through the ``files`` facade.
 
-The facade's ``FilesFacade`` has ``get``, ``put``, ``exists`` and ``delete_own_shot`` only. The macro
-wants three more things; lane F may offer them as optional methods and this adapter degrades when it
+The facade's ``FilesFacade`` has ``get``, ``put``, ``exists``, ``note_own_shot`` and ``delete_own_shot``. The macro
+wants two more things; lane F may offer them as optional methods and this adapter degrades when it
 does not (slower, never wrong):
 
 * ``exists_many(paths) -> list[bool]``    pipelined stats (default: one ``exists`` after the other)
 * ``read_range(path, offset, count)``      a partial read (default: ``get`` the file once, slice it)
-* ``claim_shot(stem)``                     tell F this run created that shot name, so that
-  ``delete_own_shot`` accepts it (default: nothing to tell)
+
+``note_own_shot(stem)`` (tell F this run created that shot name, so that ``delete_own_shot`` accepts it)
+is part of the facade since the wiring step.
 
 SD cleanup goes only through ``delete_own_shot`` (R2-m12): this module never writes or unlinks.
 
@@ -61,13 +62,8 @@ class ShotCard:
         return self._whole[path][offset : offset + count]
 
     async def claim(self, stem: str) -> None:
-        """Tell lane F this run created ``stem`` (a no-op when F does not need telling)."""
-        claim = getattr(self._files, "claim_shot", None) or getattr(self._files, "note_own_shot", None)
-        if claim is not None:
-            with anyio.fail_after(SD_CALL_TIMEOUT_S):
-                result = claim(stem)
-                if hasattr(result, "__await__"):
-                    await result
+        """Tell lane F this run created ``stem`` (``FilesFacade.note_own_shot``)."""
+        self._files.note_own_shot(stem)  # synchronous bookkeeping (lane F's run record), no SD traffic
 
     async def delete(self, stem: str) -> bool:
         """Delete this run's shot ``stem`` through the facade's only delete."""

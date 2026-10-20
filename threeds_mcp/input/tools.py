@@ -22,7 +22,6 @@ from threeds_mcp.input._rules import (
     forbidden_combos,
     hold_cap_ms,
     is_neutral,
-    note_names,
 )
 from threeds_mcp.ir import TOUCH_HEIGHT, TOUCH_WIDTH
 from threeds_mcp.script import (
@@ -174,7 +173,7 @@ def input_specs(combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
     async def play_checked(
         session: GateSession, steps: Sequence[Step], text: str, *, allow_touch: bool, touch_drag: bool = False
     ) -> ToolResult:
-        """Check the rules, play, tell the context tracker (if anything left this process), classify."""
+        """Check the rules, play (``GateSession.play`` tells the context tracker), classify."""
         script = check_script(
             steps,
             combos=forbidden_combos(combo_source),
@@ -182,11 +181,7 @@ def input_specs(combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
             allow_touch=allow_touch,
             touch_drag=touch_drag,
         )
-        try:
-            outcome = await session.play(script)
-        finally:
-            if session.played:
-                session.console.context.note_input(note_names(script))
+        outcome = await session.play(script)
         if not outcome.ok:
             return failed(Reason.PLAY_FAILED, outcome.error)
         return ok(text, total_ms=sum(step.ms for step in script), steps=len(script))
@@ -236,15 +231,14 @@ def input_specs(combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
         return await play_checked(session, steps, "pressed HOME", allow_touch=False)
 
     async def n3ds_ir_health(session: GateSession) -> ToolResult:
-        """Check that input reaches the console. In the test app: press an inert key and look for exactly one new X,down line in the app's edge log. Elsewhere: take a screenshot (no press). Accepted limit: a physical X press during the check also counts."""
+        """Check that input reaches the console, in the test app only: press an inert key and look for exactly one new X,down line in the app's edge log. Elsewhere use n3ds_screenshot (an OK shot also proves input arrives). Accepted limit: a physical X press during the check also counts."""
         context = session.console.context.current()
         if context.name == "unknown":
             raise Refused(Reason.CONTEXT_UNKNOWN, "the context is unknown; establish it first")
         if context.name != TEST_APP_CONTEXT:
-            shot = await session.console.screens.shot(session, "top")
-            if not shot.ok:
-                return failed(Reason.PLAY_FAILED, f"screenshot {shot.status}: {shot.note}")
-            return ok("the console answers (screenshot only; no key was pressed outside the test app)")
+            # Wiring: outside the test app a shot uses the confirm provider, whose budget (15 s + the confirm
+            # bound) this tool's fixed 20 s cannot hold; n3ds_screenshot carries the right budget.
+            raise Refused(Reason.BAD_ARGUMENT, "outside the test app use n3ds_screenshot: an OK shot proves input arrives")
         path = _edges_path(session)
         try:
             before = _snapshot(await session.console.files.get(path))

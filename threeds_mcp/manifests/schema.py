@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from threeds_mcp.gdb.policy import is_denied
-from threeds_mcp.manifests.paths import PathError, canonical, segments_key
+from threeds_mcp.files.paths import MAX_PATH_CHARS, SCHEME, PathError, canonical, key as path_key
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -130,6 +130,17 @@ def _printable(text: str, low: int, high: int, what: str) -> str:
     return text
 
 
+def _manifest_path(item: object) -> str:
+    """Lane F's ``canonical`` (one path rule for the whole server), keeping a directory's trailing ``/``; the
+    slash counts toward the length limit (the stricter of the two lanes' rules)."""
+    path = canonical(item, allow_trailing_slash=True)  # type: ignore[arg-type]  # canonical refuses non-text itself
+    if isinstance(item, str) and item.endswith("/"):
+        path += "/"
+    if len(path) > MAX_PATH_CHARS:
+        raise PathError(f"path is longer than {MAX_PATH_CHARS} characters")
+    return path
+
+
 def _paths(table: dict[str, Any], key: str, *, allow_list: bool) -> tuple[str, ...]:
     raw = _expect(table, key, list, default=[])
     if len(raw) > MAX_PATHS:
@@ -138,10 +149,10 @@ def _paths(table: dict[str, Any], key: str, *, allow_list: bool) -> tuple[str, .
     seen: set[tuple[str, ...]] = set()
     for item in raw:
         try:
-            path = canonical(item, allow_trailing_slash=True)
+            path = _manifest_path(item)
         except PathError as exc:
             raise ManifestError(f"key {key!r}: {exc}") from exc
-        parts = segments_key(path)
+        parts = tuple(path_key(path)[len(SCHEME) :].rstrip("/").split("/"))
         if allow_list and (len(parts) < 2 or parts[0] not in WRITABLE_ROOTS):
             raise ManifestError(f"key {key!r}: {_shown(path)} must be sdmc:/3ds-mcp/<name>/... or sdmc:/3ds/<name>/...")
         if parts in seen:

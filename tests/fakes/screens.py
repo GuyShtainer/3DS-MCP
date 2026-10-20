@@ -218,11 +218,14 @@ class ShotFiles(FakeFiles):
         self.claimed: list[str] = []
         self.get_calls: list[str] = []
 
-    async def exists(self, path: str) -> bool:
+    def _has(self, path: str) -> bool:
         return path in self.files or self.world.visible(path) is not None
 
+    async def exists(self, path: str) -> bool:
+        return self._has(path)
+
     async def exists_many(self, paths):
-        return [await self.exists(p) for p in paths]
+        return [self._has(p) for p in paths]
 
     async def get(self, path: str) -> bytes:
         self.get_calls.append(path)
@@ -233,7 +236,7 @@ class ShotFiles(FakeFiles):
         self.range_reads.append((path, offset, count))
         return (await self.get(path))[offset : offset + count]
 
-    async def claim_shot(self, stem: str) -> None:
+    def note_own_shot(self, stem: str) -> None:
         self.claimed.append(stem)
         self.own_shots.add(stem)
 

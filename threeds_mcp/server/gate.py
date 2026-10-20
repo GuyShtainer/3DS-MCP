@@ -12,17 +12,22 @@ Checking 5-7 before the mutex would let a call queued behind a macro that latche
 check and then send. ``n3ds_stop`` / ``n3ds_neutral`` (Kind.SAFETY) pass only 1 and 2.
 Guard unreachable before a play = REFUSED, nothing sent. Guard lost during a play = one direct
 neutral + ``latch_pending``. A cancel closes the guard socket (inside ``AsyncGuard``) and sends
-``abort`` from a shielded cleanup. Cancellation is best effort: the guard's own keys are the
+``abort`` from a shielded cleanup; an abort not acknowledged within 0.5 s = a direct neutral + the latch (also at the
+deadline). Every call that passed the fence writes one transcript line, a cancelled one included. The tool's budget is
+taken after the mutex is held. Cancellation is best effort: the guard's own keys are the
 user's real stop.
 """
 
 from __future__ import annotations
 
-import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 import dataclasses
+import hashlib
+import logging
+import math
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +38,7 @@ from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, PlayOutcome
 from threeds_mcp.server.latchfiles import read_latch
+from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.server.results import (
     Reason,
@@ -50,6 +56,8 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 LOG = logging.getLogger("threeds_mcp.gate")
 
 CLEANUP_TIMEOUT_S = 3.0
+ABORT_ACK_S = 0.5  # an abort the guard does not acknowledge within this is treated as not delivered (SR-2)
+RECORD_BOUND_S = 1.0  # the transcript line of an interrupted call must be written within this, else the server latches
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
 
 
@@ -65,6 +73,33 @@ class ServerIdentity:
 Body = Callable[["GateSession"], Awaitable[ToolResult]]
 
 
+@dataclass
+class CallInfo:
+    """What the transcript line of one gated call carries besides tool/args/class/reason/latch (TRANSCRIPT.md).
+
+    ``sent_ms`` are the send times of every play of the call, in ms after ``anchor_mono`` (the call's start)."""
+
+    call_id: str
+    anchor_wall: float
+    anchor_mono: float
+    lease_left_s: float | None = None
+    sent_ms: list[float] = field(default_factory=list)
+    fenced: bool = False  # the call passed the fence: from here on it owes the transcript one line, whatever its end
+    session: GateSession | None = None  # set once the console mutex is held (the cancel path reads its flags)
+    neutral: str = ""  # how a cancel / deadline / lost guard ended the input: "guard" | "direct" | "failed" | ""
+    body_started: bool = False  # the tool's own code ran: a cancel from here on may have left something half done
+
+    @classmethod
+    def new(cls, console: Console, tool_use_id: str | None = None) -> CallInfo:
+        """A call starting now; ``call_id`` is the MCP tool-use id when the client sent one."""
+        return cls(tool_use_id or f"call-{uuid.uuid4().hex[:12]}", console.clock.wall(), console.clock.mono())
+
+    def note_sends(self, outcome: PlayOutcome) -> None:
+        """Add one play's send times, re-based on this call's anchor."""
+        shift = (outcome.anchor_mono - self.anchor_mono) * 1000.0 if outcome.anchor_mono else 0.0
+        self.sent_ms.extend(round(shift + ms, 1) for ms in outcome.sent_ms)
+
+
 class GateSession:
     """Handed to a console tool's body once checks 1-7 passed; the mutex is held until it returns.
 
@@ -72,14 +107,12 @@ class GateSession:
     ``play()``, which applies the unreachable/lost rules.
     """
 
-    def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget) -> None:
+    def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate
         self.spec = spec
         self.budget = budget
-        self._context_view = _ContextView(gate.console.context)
-        self.console = dataclasses.replace(
-            gate.console, guard=_GuardView(self, gate.console.guard), context=self._context_view
-        )
+        self.call = call or CallInfo.new(gate.console)
+        self.console = dataclasses.replace(gate.console, guard=_GuardView(self, gate.console.guard))
         self.played = False  # sticky: some play of this tool reached the guard
         self.settled = False  # proven settled since the last play (menu closed / app proven running): see settle()
         self.settled_reason = ""
@@ -136,6 +169,8 @@ class GateSession:
             self._check_status(status)
         if status.lease_s is None or status.lease_s <= 0:
             raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
+        if self.call.lease_left_s is None:
+            self.call.lease_left_s = status.lease_s  # the lease when the call started (transcript)
         if status.lease_s < required:
             raise Refused(Reason.LEASE_SHORT, f"lease {status.lease_s:.1f} s < required {required:.1f} s")
         return status
@@ -155,18 +190,20 @@ class GateSession:
         """Check 5 and 6, then play. Guard gone before = Refused; lost during = neutral + pending.
 
         ``lease_required_s`` replaces the tool's whole-run lease requirement for this play (a macro's later
-        plays need only what they still use). Every step is told to the context tracker, so the context
-        rules hold for input from any lane (a tool that notes the same input afterwards is not counted twice)."""
+        plays need only what they still use). Every step is told to the context tracker here, once, so the
+        context rules hold for input from any lane (no tool notes its input itself)."""
         try:
             steps = validate_script(script)
         except ScriptError as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"invalid script: {exc}") from exc
+        link = self._gate.link
+        if link.due and self.spec.name not in HEALTH_TOOLS:
+            raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
         await self.recheck(lease_required_s)
         from threeds_mcp.input._rules import note_names  # noqa: PLC0415 - deferred: input imports this module
 
         names = note_names(steps)  # buttons / TOUCH / analog directions of the whole play: keeps() reads a set
         self._gate.console.context.note_input(names)
-        self._context_view.expect_duplicate(names)
         was_played, was_settled = self.played, self.settled
         self.played = True
         self.settled = False
@@ -174,33 +211,11 @@ class GateSession:
         if not outcome.reached:
             self.played, self.settled = was_played, was_settled  # never left the process; an earlier play still counts
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
+        self.call.note_sends(outcome)
         if outcome.lost:
             await self._gate.guard_lost(self, outcome.error)
             raise Unknown(Reason.GUARD_LOST, "the guard went away during a play; neutral sent directly")
         return outcome
-
-
-class _ContextView:
-    """The context as a tool body sees it: ``play`` already told it about the input, so the same names noted again
-    by the tool right after the play (lane I's ``play_checked``) are swallowed once. Everything else passes through."""
-
-    def __init__(self, context: Any) -> None:
-        self._context = context
-        self._duplicate: tuple[str, ...] | None = None
-
-    def expect_duplicate(self, names: Sequence[str]) -> None:
-        """The play just noted ``names``; the next identical ``note_input`` is that same input."""
-        self._duplicate = tuple(names)
-
-    def note_input(self, buttons: Sequence[str]) -> None:
-        if self._duplicate is not None and tuple(buttons) == self._duplicate:
-            self._duplicate = None
-            return
-        self._duplicate = None
-        self._context.note_input(buttons)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._context, name)
 
 
 class _GuardView:
@@ -229,14 +244,17 @@ class Gate:
         identity: ServerIdentity,
         lock: MachineLock | None = None,
         directory: Path | None = None,
+        link: LinkWatch | None = None,
     ) -> None:
         self.console = console
+        self.link = link or LinkWatch()
         self.identity = identity
         self.directory = directory or state_dir()
         self._registered = registered
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
+        self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
 
     @property
     def lock(self) -> MachineLock:
@@ -259,15 +277,31 @@ class Gate:
         """Run a CONSOLE or SAFETY tool through the gate and return its (recorded) result."""
         if spec.kind is Kind.LOCAL:
             raise TypeError(f"{spec.name} is a local tool; it does not pass the gate")
-        result = await self._run(spec, args, body, tool_use_id)
-        self._record(spec, args, result)
-        return result
+        call = CallInfo.new(self.console, tool_use_id)
+        counted = spec.kind is Kind.CONSOLE
+        if counted:
+            self.in_flight += 1
+        try:
+            try:
+                result = await self._run(spec, args, body, tool_use_id, call)
+            except anyio.get_cancelled_exc_class():
+                if call.fenced:  # SR-1: a call that passed the fence leaves one line, whatever its end
+                    await self._record_cancelled(spec, args, call)
+                raise
+            if result.cls is ResultClass.OK:
+                self.link.healthy(spec.name)
+            return await self._record(spec, args, result, call)
+        finally:
+            if counted:
+                self.in_flight -= 1
 
-    async def _run(self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None) -> ToolResult:
+    async def _run(
+        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None, call: CallInfo
+    ) -> ToolResult:
         if spec.name not in self._registered():
             return self._finish(refused(Reason.NOT_REGISTERED, spec.name))
         try:
-            budget = spec.budget_for(args)
+            budget = spec.budget_for(args)  # argument validation; a CONSOLE tool's budget is taken again below
         except ValueError as exc:
             return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
         try:
@@ -277,8 +311,10 @@ class Gate:
             return self._finish(refused(Reason.FENCE_UNAVAILABLE, type(exc).__name__))
         if not verdict.allowed:
             return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
+        call.fenced = True
         if spec.kind is Kind.SAFETY:
-            return await self._guarded(GateSession(self, spec, budget), body, checks=False)
+            call.session = GateSession(self, spec, budget, call)
+            return await self._guarded(call.session, body, checks=False)
         try:
             holder = self._lock.acquire()
         except OSError as exc:
@@ -287,11 +323,43 @@ class Gate:
             return self._finish(refused(Reason.LOCK_HELD, f"held by pid {holder.pid} in {holder.session_dir}"))
         async with self._mutex:
             try:
-                return await self._guarded(GateSession(self, spec, budget), body, checks=True)
+                try:
+                    budget = spec.budget_for(args)  # SR-3: the budget of the console as it is NOW, not as it was queued
+                except ValueError as exc:
+                    return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
+                call.session = GateSession(self, spec, budget, call)
+                return await self._guarded(call.session, body, checks=True)
             finally:
                 self._lock.touch()
 
     async def _guarded(self, session: GateSession, body: Body, *, checks: bool) -> ToolResult:
+        """Run the body with checks 5-7 and classify every exit; then the unconfirmed-halt rule.
+
+        A cancel inside a GDB halt cannot raise ``Unknown`` (lane G): the client counts it in
+        ``unconfirmed_halts`` instead. When the count grew during this call the gate latches, whatever the
+        body returned or however it ended (a cancel included), and a non-UNKNOWN result becomes UNKNOWN."""
+        halts_before = self.console.gdb.unconfirmed_halts
+        try:
+            result = await self._classified(session, body, checks=checks)
+        except anyio.get_cancelled_exc_class():
+            if self.console.gdb.unconfirmed_halts != halts_before:
+                await self._ensure_latched(session, self._halt_note(session))
+            raise
+        if self.console.gdb.unconfirmed_halts == halts_before:
+            return result
+        note = self._halt_note(session)
+        await self._ensure_latched(session, note)
+        if result.cls is ResultClass.UNKNOWN:
+            return result
+        reason = result.reason or Reason.INTERNAL
+        text = f"{result.text}; {note}" if result.text else note
+        return self._finish(self._unknown(session, reason, text), session)
+
+    def _halt_note(self, session: GateSession) -> str:
+        detail = self.console.gdb.unconfirmed_halt or "a halt was not confirmed as resumed"
+        return f"{session.spec.name}: {detail}"
+
+    async def _classified(self, session: GateSession, body: Body, *, checks: bool) -> ToolResult:
         spec = session.spec
         try:
             with anyio.fail_after(session.budget.deadline_s) as scope:
@@ -299,6 +367,7 @@ class Gate:
                     await session.recheck()
                     if spec.needs_gdb:
                         await self.check_gdb()
+                session.call.body_started = True
                 result = await body(session)
         except Refused as exc:
             if session.unsettled:  # a packet already went out in this call: the state is not "nothing sent"
@@ -320,14 +389,51 @@ class Gate:
             raise
         except Exception as exc:  # noqa: BLE001 - tool boundary: log, classify, never leak a traceback to the model
             return await self._unexpected(session, exc)
+        if result.cls is ResultClass.UNKNOWN and spec.kind is Kind.CONSOLE:
+            await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}")  # UNKNOWN means latched
         return self._finish(result, session)
 
+    async def _gdb_failure(self, session: GateSession, exc: Any) -> ToolResult:
+        """A raw ``GdbError`` keeps its reason and text. A raw ``HaltExpired`` is UNKNOWN + latch: being listed in
+        ``osdata`` after the reconnect does not prove the process runs again, and only the GDB tools (which run the
+        g_frame proof) may class an expiry as FAILED."""
+        from threeds_mcp.gdb.client import HaltExpired  # noqa: PLC0415 - deferred: the gdb package imports this module
+
+        name = session.spec.name
+        if isinstance(exc, HaltExpired):
+            await self._ensure_latched(session, f"{name}: {exc}")
+            return self._finish(self._unknown(session, Reason.DEADLINE, f"{exc}; not proven running again"), session)
+        if session.unsettled:
+            await self._ensure_latched(session, f"{name}: {exc.reason.value} after a play")
+            return self._finish(self._unknown(session, exc.reason, f"{exc} (after a play was sent)"), session)
+        return self._finish(failed(exc.reason, str(exc)), session)
+
     async def _unexpected(self, session: GateSession, exc: Exception) -> ToolResult:
+        from threeds_mcp.gdb.client import GdbError  # noqa: PLC0415 - deferred: the gdb package imports this module
+        from threeds_mcp.run import RecordError  # noqa: PLC0415 - deferred: the run package imports this module
+
+        if isinstance(exc, RecordError):
+            return await self._body_record_failure(session, exc)
+        if isinstance(exc, GdbError):  # a GDB failure a tool body did not map itself (e.g. through a facade caller)
+            return await self._gdb_failure(session, exc)
         LOG.error("tool %s raised %r", session.spec.name, exc, exc_info=exc)
         if session.unsettled:
             await self._ensure_latched(session, f"{session.spec.name} raised after a play")
             return self._finish(self._unknown(session, Reason.INTERNAL, type(exc).__name__), session)
         return self._finish(failed(Reason.INTERNAL, type(exc).__name__), session)
+
+    async def _body_record_failure(self, session: GateSession, exc: Exception) -> ToolResult:
+        """SR-5: a transcript line a tool body wrote (get, put, own-file) could not be made durable. That is the same
+        missing evidence as the gate's own record failing, so it latches; the reply says what is known."""
+        name = session.spec.name
+        reason = f"transcript write failed inside {name}: {exc}"
+        LOG.error("%s", reason)
+        await self._ensure_latched(session, reason)
+        if name == "n3ds_put":
+            known = "the file was written; its record was not, so the server latched"
+        else:
+            known = "a record of what the tool did could not be written, so the server latched"
+        return self._finish(self._unknown(session, Reason.INTERNAL, f"{reason}; {known}"), session)
 
     @staticmethod
     def _unknown(session: GateSession, reason: Reason, text: str) -> ToolResult:
@@ -350,12 +456,10 @@ class Gate:
     async def guard_lost(self, session: GateSession, detail: str) -> None:
         """The guard went away during a play: one direct neutral, then the pending latch record."""
         with anyio.CancelScope(shield=True):
-            try:
-                with anyio.fail_after(CLEANUP_TIMEOUT_S):
-                    await self.console.neutral()
-            except (OSError, TimeoutError, ValueError) as exc:
-                LOG.error("direct neutral failed after the guard was lost: %r", exc)
+            sent = await self._direct_neutral("after the guard was lost")
+            session.call.neutral = "direct" if sent else "failed"
             self._write_pending(session, f"guard lost during {session.spec.name}: {detail}")
+        self._note_run_latch(f"guard lost during {session.spec.name}: {detail}")
         session.latched = True
         session.latch_seen = f"guard lost during {session.spec.name}"
         self._invalidate_context()
@@ -389,6 +493,7 @@ class Gate:
                 done = False
             if not done:
                 self._write_pending(session, reason)
+        self._note_run_latch(reason)
         session.latched = True
         session.latch_seen = reason
 
@@ -396,22 +501,53 @@ class Gate:
         name = session.spec.name
         if not session.unsettled:
             return self._finish(failed(Reason.DEADLINE, f"{name} exceeded {session.budget.deadline_s:.1f} s"), session)
-        await self._abort_shielded()
-        await self._ensure_latched(session, f"{name} exceeded its deadline after a play")
-        return self._finish(unknown(Reason.DEADLINE, f"{name} exceeded {session.budget.deadline_s:.1f} s"), session)
+        await self._stop_input(session, "its deadline", latch_when_acknowledged=True)
+        text = f"{name} exceeded {session.budget.deadline_s:.1f} s"
+        if session.call.neutral == "failed":
+            text += "; the guard did not acknowledge the abort and the direct neutral failed: the console may still hold input"
+        return self._finish(self._unknown(session, Reason.DEADLINE, text), session)
 
     async def _cancelled(self, session: GateSession) -> None:
-        """Cancel: the play's socket is already closed; tell the guard to abort, shielded."""
+        """Cancel: the play's socket is already closed; stop the input, shielded (an unacknowledged abort = direct
+        neutral + latch, SR-2)."""
         if session.unsettled:
-            await self._abort_shielded()
+            await self._stop_input(session, "a cancel", latch_when_acknowledged=False)
 
-    async def _abort_shielded(self) -> None:
+    async def _stop_input(self, session: GateSession, why: str, *, latch_when_acknowledged: bool) -> None:
+        """After a play, at a cancel or the deadline: ask the guard to abort. An abort it did not acknowledge within
+        ``ABORT_ACK_S`` (dead, wedged, error) may never have reached Luma, which keeps the last injected input: send
+        the direct neutral and latch. Records which happened in ``call.neutral``."""
+        name = session.spec.name
+        if await self._abort_shielded():
+            session.call.neutral = "guard"
+            if latch_when_acknowledged:
+                await self._ensure_latched(session, f"{name} exceeded its deadline after a play")
+            return
+        with anyio.CancelScope(shield=True):
+            sent = await self._direct_neutral(f"after {why} (abort not acknowledged)")
+        session.call.neutral = "direct" if sent else "failed"
+        outcome = "direct neutral sent" if sent else "the direct neutral failed, the console may still hold input"
+        await self._ensure_latched(session, f"{name}: abort not acknowledged after {why}; {outcome}")
+
+    async def _abort_shielded(self) -> bool:
+        """Ask the guard to abort; True only when it acknowledged within ``ABORT_ACK_S``."""
         with anyio.CancelScope(shield=True):
             try:
-                with anyio.fail_after(CLEANUP_TIMEOUT_S):
-                    await self.console.guard.abort()
-            except (OSError, TimeoutError) as exc:
-                LOG.error("abort after cancel failed: %r", exc)
+                with anyio.fail_after(ABORT_ACK_S):
+                    return bool(await self.console.guard.abort())
+            except Exception as exc:  # noqa: BLE001 - any failure of the abort means "not acknowledged": fail closed
+                LOG.error("abort was not acknowledged: %r", exc)
+                return False
+
+    async def _direct_neutral(self, context: str) -> bool:
+        """One direct neutral to the console host (bounded); True when it was sent. Call inside a shield."""
+        try:
+            with anyio.fail_after(CLEANUP_TIMEOUT_S):
+                await self.console.neutral()
+        except (OSError, TimeoutError, ValueError) as exc:
+            LOG.error("direct neutral failed %s: %r", context, exc)
+            return False
+        return True
 
     # ---- the lock tool, results, transcript ------------------------------------------------
     def release_lock(self) -> ToolResult:
@@ -431,16 +567,125 @@ class Gate:
             return result
         return ToolResult(result.cls, result.reason, result.text, result.data, latch)
 
-    def _record(self, spec: ToolSpec, args: Mapping[str, Any], result: ToolResult) -> None:
+    async def _record_cancelled(self, spec: ToolSpec, args: Mapping[str, Any], call: CallInfo) -> None:
+        """SR-1: the transcript line of a call that was cancelled after it passed the fence. The write is shielded and
+        bounded; one that cannot be written latches. The class says what may have happened:
+
+        * the tool's code never ran: REFUSED ``cancelled`` (nothing was sent);
+        * latched, or input sent and not settled: UNKNOWN;
+        * input that had settled, and nothing else under way: FAILED ``cancelled`` (the console state is known);
+        * any other cancel while the tool's code ran (a transfer or a read cut off midway): UNKNOWN. Strict for a read,
+          but a cancelled body cannot prove what it left behind, so it fails closed.
+        """
+        session = call.session
+        if session is None or not call.body_started:
+            result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)
+        elif session.latched or session.unsettled:
+            result = self._unknown_cancel(session)
+        elif session.played:
+            result = self._finish(failed(Reason.CANCELLED, "cancelled; nothing was left half done"), session)
+        else:
+            text = "cancelled while the tool ran; it may be half done"
+            with anyio.CancelScope(shield=True):
+                await self._ensure_latched(session, f"{spec.name}: {text}")
+            result = self._finish(self._unknown(session, Reason.CANCELLED, text), session)
+        with anyio.CancelScope(shield=True):
+            await self._record(spec, args, result, call, bounded=True)
+
+    def _unknown_cancel(self, session: GateSession) -> ToolResult:
+        return self._finish(self._unknown(session, Reason.CANCELLED, "cancelled after input or a halt may have been sent"), session)
+
+    async def _record(
+        self, spec: ToolSpec, args: Mapping[str, Any], result: ToolResult, call: CallInfo, *, bounded: bool = False
+    ) -> ToolResult:
+        """Write the call's transcript line. A line that cannot be made durable (``RecordError``) LATCHES: a
+        console call without its line is missing evidence; the reply then names the latch. Other faults are
+        logged only (a transcript bug must never turn a finished call into an exception). ``bounded``: the write
+        of an interrupted call must finish within ``RECORD_BOUND_S`` or the server latches."""
+        from threeds_mcp.run import RecordError  # noqa: PLC0415 - deferred: the run package imports this module
+
+        luma = self.console.gdb.last_luma()
+        entry: dict[str, Any] = {
+            "tool": spec.name,
+            "args": dict(args),
+            "class": result.cls.value,
+            "reason": result.reason.value if result.reason else "",
+            "latch": result.latch or "",
+            "call_id": call.call_id,
+            "anchor_wall": call.anchor_wall,
+            "anchor_mono": call.anchor_mono,
+            "sent_ms": list(call.sent_ms),
+            "lease_left_s": call.lease_left_s,
+            "luma": luma.version if luma is not None else "",
+        }
+        if call.neutral:
+            entry["neutral"] = call.neutral
+        artifacts = _artifacts(result)
+        if artifacts:
+            entry["artifacts"] = artifacts
+        if spec.kind is not Kind.CONSOLE:
+            entry["console"] = False  # W2: PASS needs at least one real console call
         try:
-            self.console.run.record({
-                "tool": spec.name,
-                "args": dict(args),
-                "class": result.cls.value,
-                "reason": result.reason.value if result.reason else "",
-                "latch": result.latch or "",
-            })  # fmt: skip
+            with anyio.move_on_after(RECORD_BOUND_S if bounded else math.inf) as bound:
+                self.console.run.record(entry)
+                if bounded:
+                    await anyio.sleep(0)  # a checkpoint, so an overrun of the bound is noticed
+            if bound.cancelled_caught:
+                raise RecordError(f"not written within {RECORD_BOUND_S:.0f} s")
         except NotImplementedError:
-            pass  # the transcript lane has not landed
+            return result  # the transcript lane is not wired (tests with UnbuiltRun)
+        except RecordError as exc:
+            reason = f"transcript write failed: {exc}"
+            LOG.error("%s (%s)", reason, spec.name)
+            await self._latch_outside_session(reason)
+            return ToolResult(result.cls, result.reason, result.text, result.data, result.latch or reason)
         except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
             LOG.error("transcript record failed: %r", exc)
+        return result
+
+    async def _latch_outside_session(self, reason: str) -> None:
+        """Latch when no tool session is left (the transcript path): the guard, else latch-pending, else memory."""
+        with anyio.CancelScope(shield=True):
+            done = False
+            try:
+                with anyio.fail_after(CLEANUP_TIMEOUT_S):
+                    done = await self.console.guard.latch(reason)
+            except (OSError, TimeoutError):
+                done = False
+            if not done:
+                try:
+                    self.console.guard.latch_pending(reason)
+                except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
+                    LOG.error("latch-pending write failed: %r", exc)
+                    self.memory_latch = self.memory_latch or reason
+        self._note_run_latch(reason)
+        self._invalidate_context()
+
+    def _note_run_latch(self, reason: str) -> None:
+        """Tell the open run a latch was set (W2: PASS is then refused even after the latch is cleared)."""
+        try:
+            self.console.run.note_latch(reason)
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must never hide the latch itself
+            LOG.error("run.note_latch failed: %r", exc)
+
+
+ARTIFACT_KEYS = ("paths", "saved")  # result data keys that name host files this call wrote
+
+
+def _artifacts(result: ToolResult) -> list[dict[str, str]]:
+    """``[{"path", "sha1"}]`` for the host files a result names (screenshot PNGs, a fetched file)."""
+    found: list[str] = []
+    for key in ARTIFACT_KEYS:
+        value = result.data.get(key)
+        if isinstance(value, str) and value:
+            found.append(value)
+        elif isinstance(value, Mapping):
+            found.extend(v for v in value.values() if isinstance(v, str) and v)
+    out = []
+    for path in found:
+        try:
+            digest = hashlib.sha1(Path(path).read_bytes()).hexdigest()  # noqa: S324 - an identity checksum, not security
+        except OSError:
+            digest = ""
+        out.append({"path": path, "sha1": digest})
+    return out

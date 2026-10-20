@@ -13,7 +13,7 @@ from threeds_mcp.server.facade import Manifest
 
 pytestmark = pytest.mark.anyio
 
-WIDE = "[params]\npress_hold_ms = 190\n"  # the widest hold the calibration file may say
+WIDE = "[params]\npress_hold_ms = 183\n"  # the widest hold the calibration file may say
 
 
 async def test_I1_analog_axis_past_half_counts_as_the_dpad_in_the_combo_check(isolated_env):
@@ -21,7 +21,7 @@ async def test_I1_analog_axis_past_half_counts_as_the_dpad_in_the_combo_check(is
     h = input_harness("R+Y")
     step = {"buttons": ["L", "SELECT"], "ms": 100, "cpad": [0, -1]}
     text = await h.text("n3ds_sequence", steps=[step])
-    assert text.startswith("REFUSED bad_argument") and "menu combo" in text, text
+    assert text.startswith("REFUSED menu_combo") and "menu combo" in text, text
     assert h.rig.guard.plays == []
 
 
@@ -29,7 +29,7 @@ async def test_I2_combo_spelled_with_a_circle_pad_name_is_not_bypassed_by_the_dp
     """The alias only goes CP_X -> X. A configured combo that names CP_UP is not matched by a plain UP."""
     h = input_harness("R+CP_UP+START")
     text = await h.text("n3ds_press", buttons=["R", "UP", "START"])
-    assert text.startswith("REFUSED bad_argument") and "menu combo" in text, text
+    assert text.startswith("REFUSED menu_combo") and "menu combo" in text, text
     assert h.rig.guard.plays == []
 
 

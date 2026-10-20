@@ -1,4 +1,4 @@
-"""The small tools: status, now, stopwatch, stop, neutral, release and the run stubs.
+"""The small tools: status, now, stopwatch, stop, neutral and release (the run tools are lane W2's ``run.tools``).
 
 None of them sends to the console except ``n3ds_stop`` / ``n3ds_neutral`` (Kind.SAFETY, which
 use the guard's abort and the direct neutral path). ``n3ds_status`` NEVER connects to the
@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
-from collections.abc import Callable
-from typing import Literal
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 import anyio
 
@@ -20,7 +20,6 @@ from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
-from threeds_mcp.server.unbuilt import NotBuilt
 
 STOP_BUDGET = ToolBudget(10.0, 0.0)  # abort + neutral; no lease is needed to stop
 
@@ -57,10 +56,20 @@ class Stopwatches:
         return ok(f"{name}: {elapsed:.3f} s", name=name, elapsed_s=round(elapsed, 3), lap_s=round(lap, 3))
 
 
+StatusExtras = Callable[[], Mapping[str, Any]]
+
+
 def build_small_tools(
-    console: Console, gate: Gate, identity: ServerIdentity, tool_names: Callable[[], list[str]]
+    console: Console,
+    gate: Gate,
+    identity: ServerIdentity,
+    tool_names: Callable[[], list[str]],
+    status_extras: StatusExtras | None = None,
 ) -> list[ToolSpec]:
-    """Return the specs of the small tools, bound to ``console`` and ``gate``."""
+    """Return the specs of the small tools, bound to ``console`` and ``gate``.
+
+    ``status_extras`` adds sections to ``n3ds_status`` (the wiring's manifests, files and link state); it must
+    not touch the console and must not raise."""
     stopwatches = Stopwatches(console.clock.mono)
 
     async def n3ds_status() -> ToolResult:
@@ -85,9 +94,12 @@ def build_small_tools(
             },  # fmt: skip
             "calibration": console.calibration.describe(),
             "run": None if run is None else dataclasses.asdict(run),
+            "unknown_pending": console.run.unknown_pending(),
             "context": dataclasses.asdict(console.context.current()),
             "server": {"pid": identity.pid, "code": identity.code, "tools": tool_names()},
         }
+        if status_extras is not None:
+            data.update(status_extras())
         return ToolResult(ResultClass.OK, None, "server status", data, latch)
 
     async def n3ds_now() -> ToolResult:
@@ -116,29 +128,11 @@ def build_small_tools(
         """Release the machine-wide console lock (only when no console tool is running; the latch is untouched)."""
         return gate.release_lock()
 
-    async def n3ds_run_start(label: str = "run") -> ToolResult:
-        """Open a run folder and transcript (lane W2 fills this in)."""
-        try:
-            info = console.run.start(label)
-        except NotBuilt as exc:
-            return refused(Reason.NOT_BUILT, str(exc))
-        return ok(f"run {info.label} started", **dataclasses.asdict(info))
-
-    async def n3ds_run_end(verdict: Literal["PASS", "FAIL", "UNPROVEN"]) -> ToolResult:
-        """Close the run with PASS, FAIL or UNPROVEN (lane W2 fills this in)."""
-        try:
-            info = console.run.end(verdict)
-        except NotBuilt as exc:
-            return refused(Reason.NOT_BUILT, str(exc))
-        return ok(f"run ended {verdict}", **dataclasses.asdict(info))
-
     return [
         ToolSpec("n3ds_status", n3ds_status, Kind.LOCAL, n3ds_status.__doc__ or "", inert_ok=True),
         ToolSpec("n3ds_now", n3ds_now, Kind.LOCAL, n3ds_now.__doc__ or "", inert_ok=True),
         ToolSpec("n3ds_stopwatch", n3ds_stopwatch, Kind.LOCAL, n3ds_stopwatch.__doc__ or "", inert_ok=True),
         ToolSpec("n3ds_release", n3ds_release, Kind.LOCAL, n3ds_release.__doc__ or "", read_only=False),
-        ToolSpec("n3ds_run_start", n3ds_run_start, Kind.LOCAL, n3ds_run_start.__doc__ or "", inert_ok=True, read_only=False),
-        ToolSpec("n3ds_run_end", n3ds_run_end, Kind.LOCAL, n3ds_run_end.__doc__ or "", inert_ok=True, read_only=False),
         ToolSpec("n3ds_neutral", n3ds_neutral, Kind.SAFETY, n3ds_neutral.__doc__ or "", STOP_BUDGET, inert_ok=True),
         ToolSpec("n3ds_stop", n3ds_stop, Kind.SAFETY, n3ds_stop.__doc__ or "", STOP_BUDGET, inert_ok=True),
     ]

@@ -108,10 +108,10 @@ async def test_play_takes_its_own_lease_requirement(isolated_env):
 
 
 # ---- note_input from play ----------------------------------------------------------------------------------------
-async def test_play_tells_the_context_about_every_input_and_a_tool_noting_it_again_is_not_double_counted(isolated_env):
+async def test_play_tells_the_context_about_every_input_once(isolated_env):
+    """Since the wiring the gate's play is the only place that notes input (lane I's second call is gone)."""
     async def n3ds_t_touch(session):
         await session.play([Step((), 100, touch=(10, 10))])
-        session.console.context.note_input(("TOUCH",))  # what lane I's play_checked does afterwards
         return ok("touched")
 
     h = build(specs=[spec("n3ds_t_touch", n3ds_t_touch)])

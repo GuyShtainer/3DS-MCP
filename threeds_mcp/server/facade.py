@@ -128,7 +128,15 @@ class LumaCheck:
 
 
 class GdbFacade(Protocol):
-    """The fenced GDB client. Built by lane G."""
+    """The fenced GDB client. Built by lane G.
+
+    ``unconfirmed_halt`` is the text of the last halt no reply confirmed as resumed (a cancel cannot raise
+    ``Unknown``) and ``unconfirmed_halts`` counts how often it was set: the gate latches when the count grows
+    during a call, whatever the tool returned.
+    """
+
+    unconfirmed_halt: str | None
+    unconfirmed_halts: int
 
     async def processes(self) -> list[ProcessInfo]:
         """List processes (``osdata``)."""
@@ -171,6 +179,16 @@ class FilesFacade(Protocol):
 
     async def exists(self, path: str) -> bool:
         """Say whether a path exists (a stat, never a failed open)."""
+        ...
+
+    async def exists_many(self, paths: Sequence[str]) -> list[bool]:
+        """Stat several paths in one pipelined batch (same policy as ``exists``), answers in the order given.
+        Any error fails the whole batch (raises); never a guessed False."""
+        ...
+
+    def note_own_shot(self, stem: str) -> None:
+        """Record that this run created screenshot ``stem`` (the macro calls it once the name is known),
+        so that ``delete_own_shot`` accepts it. Raises ``Refused`` for a string that is not a shot stem."""
         ...
 
     async def delete_own_shot(self, stem: str) -> bool:
@@ -335,12 +353,26 @@ class RunFacade(Protocol):
         """Open a run folder and its transcript."""
         ...
 
-    def end(self, verdict: Verdict) -> RunInfo:
-        """Close the run with PASS / FAIL / UNPROVEN."""
+    def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None) -> RunInfo:
+        """Close the run with PASS / FAIL / UNPROVEN (``latched``: the live latch reason, which refuses PASS)."""
         ...
 
     def record(self, entry: Mapping[str, Any]) -> None:
-        """Append one transcript line (flushed). The gate calls it once per console call."""
+        """Append one transcript line (flushed). The gate calls it once per gated call; raises
+        ``threeds_mcp.run.RecordError`` when the line cannot be made durable (the gate then latches)."""
+        ...
+
+    def records(self, event: str) -> list[dict[str, Any]]:
+        """This run's verified lines whose ``event`` is ``event``; raises ``TranscriptBroken`` when the file
+        cannot be trusted (the caller then treats nothing as its own)."""
+        ...
+
+    def note_latch(self, reason: str) -> None:
+        """A latch was set during the open run (PASS is then refused)."""
+        ...
+
+    def unknown_pending(self) -> str:
+        """Empty when no unresolved UNKNOWN call is on record, else why PASS is refused."""
         ...
 
 

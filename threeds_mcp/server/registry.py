@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import inspect
+import logging
 from collections.abc import Iterable
 from typing import Any
 
@@ -27,6 +28,7 @@ from threeds_mcp.server.gate import Gate, GateSession
 from threeds_mcp.server.results import ToolResult
 from threeds_mcp.server.spec import Kind, ToolSpec
 
+LOG = logging.getLogger("threeds_mcp.server")
 SERVER_NAME = "3ds-mcp"
 REPLY_BUDGET_BYTES = 1_048_576  # text + base64 images of one reply
 
@@ -56,12 +58,14 @@ def to_call_tool_result(result: ToolResult) -> CallToolResult:
 
 def tool_use_id_of(ctx: Any) -> str | None:
     """The tool-use id from the request's ``_meta`` when the client sent one (any key that reads
-    ``toolUseId`` / ``tool_use_id``, e.g. ``claudecode/toolUseId``), else None. The fence matches it exactly."""
+    ``toolUseId`` / ``tool_use_id``, e.g. ``claudecode/toolUseId``), else None. The fence matches it exactly.
+    Logs the ``_meta`` key names (never the values) at debug level, once per gated call: fence acceptance step 5."""
     try:
         meta = ctx.request_context.meta
         items = dict(meta).items() if meta else ()
     except (AttributeError, TypeError, ValueError):
         return None
+    LOG.debug("request _meta keys: %s", sorted(str(key) for key, _ in items))  # key NAMES only, never values
     for key, value in items:
         if str(key).lower().replace("_", "").endswith("tooluseid") and isinstance(value, str) and value:
             return value
@@ -85,12 +89,12 @@ class Registry:
 
     def active(self) -> list[ToolSpec]:
         """The specs that are registered now: all when calibrated, ``inert_ok`` ones when inert;
-        a spec with ``requires_flag`` only while that flag is cleared."""
+        a spec with ``requires_flag`` only while every flag it names is cleared."""
         out = []
         for spec in self._specs.values():
             if self._calibration.inert and not spec.inert_ok:
                 continue
-            if spec.requires_flag is not None and not self._calibration.flag(spec.requires_flag):
+            if not all(self._calibration.flag(flag) for flag in spec.required_flags):
                 continue
             out.append(spec)
         return out

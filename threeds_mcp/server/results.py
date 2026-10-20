@@ -61,6 +61,9 @@ class Reason(str, Enum):
     BUILD_MISMATCH = "build_mismatch"
     HALT_BUDGET = "halt_budget"
     TARGET_CRASHED = "target_crashed"
+    MENU_COMBO = "menu_combo"  # an input would hold (or cannot rule out) the Rosalina menu combo
+    PATH_POLICY = "path_policy"  # a file path outside what the policy allows
+    HEALTH_DUE = "health_due"  # the console link was lost: n3ds_ir_health or n3ds_screenshot must pass first
     # stubs
     NOT_BUILT = "not_built"
 

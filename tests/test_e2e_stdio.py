@@ -1,0 +1,268 @@
+"""PLAN 3.10, end to end: the real server process, the SDK's stdio client, the real guard, and loopback fakes of the
+console (tests/fakes/e2e.py). The screen tools run in tests/test_e2e_screens.py over lane V's menu model."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import anyio
+import pytest
+
+from tests.fakes.e2e import EDGES, calibration_toml, data_of, e2e_server, write_state
+from threeds_mcp.config import state_dir
+from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
+
+pytestmark = pytest.mark.anyio
+
+OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
+# called end to end in tests/test_e2e_screens.py (lane V's menu model); n3ds_camera_frame is not registered (flag off)
+SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
+LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release"}  # not gated: no transcript line
+
+
+async def accept_testapp(rig) -> None:
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(rig.answer, "y")
+        text = await rig.call("n3ds_manifest_accept", name="testapp")
+    assert text.startswith("OK"), text
+
+
+async def test_every_console_tool_once_over_stdio(isolated_env):
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        status = await rig.call("n3ds_status")
+        assert status.startswith("OK") and '"inert": false' in status, status
+        assert (await rig.call("n3ds_now")).startswith("OK")
+        assert (await rig.call("n3ds_stopwatch", action="start")).startswith("OK")
+        await accept_testapp(rig)
+        started = await rig.call("n3ds_run_start", label="e2e")
+        assert started.startswith("OK"), started
+        folder = data_of(started)["folder"]
+        text = await rig.call("n3ds_context", name="test_app")
+        assert text.startswith("OK") and "g_frame" in text, text
+        text = await rig.call("n3ds_ir_health")
+        assert text.startswith("OK") and "X seen" in text, text
+        for tool, args in (("n3ds_press", {"buttons": ["A"]}),
+                           ("n3ds_sequence", {"steps": [{"buttons": ["B"], "ms": 100}, {"buttons": [], "ms": 50}]}),
+                           ("n3ds_touch", {"x": 10, "y": 20}),
+                           ("n3ds_swipe", {"x0": 10, "y0": 10, "x1": 100, "y1": 100, "ms": 200}),
+                           ("n3ds_circle", {"dx": 0.5, "dy": 0.0, "ms": 100}),
+                           ("n3ds_cstick", {"dx": 0.0, "dy": 0.5, "ms": 100})):  # fmt: skip
+            text = await rig.call(tool, **args)
+            assert text.startswith("OK"), (tool, text)
+        text = await rig.call("n3ds_processes")
+        assert text.startswith("OK") and "0MCPTEST" in text and "ftpd" in text, text
+        text = await rig.call("n3ds_read", target="testapp", symbol="g_frame", length=4)
+        assert text.startswith("OK") and "u32_le" in text, text
+        assert (await rig.call("n3ds_clock_refresh")).startswith("OK")
+        text = await rig.call("n3ds_exists", path=EDGES)
+        assert text.startswith("OK") and "true" in text, text
+        text = await rig.call("n3ds_get", path=EDGES)
+        assert text.startswith("OK"), text
+        local = f"{folder}/upload.txt"
+        with open(local, "wb") as handle:
+            handle.write(b"hello from the e2e test\n")
+        text = await rig.call("n3ds_put", local=local, path=OWN)
+        assert text.startswith("OK") and rig.vfile.files[OWN] == b"hello from the e2e test\n", text
+        text = await rig.call("n3ds_ls", path="sdmc:/3ds-mcp/testapp/")
+        assert text.startswith("OK") and "edges.csv" in text, text
+        text = await rig.call("n3ds_rm", path=OWN)
+        assert text.startswith("OK") and OWN not in rig.vfile.files, text
+        text = await rig.call("n3ds_kill", target="testapp")
+        assert text.startswith("OK"), text
+        text = await rig.call("n3ds_launch")
+        assert text.startswith("OK"), text
+        text = await rig.call("n3ds_home")
+        assert text.startswith("OK"), text
+        assert (await rig.call("n3ds_neutral")).startswith("OK")
+        assert (await rig.call("n3ds_stop")).startswith("OK")
+        text = await rig.call("n3ds_run_end", verdict="UNPROVEN", note="e2e")
+        assert text.startswith("OK"), text
+        assert (await rig.call("n3ds_release")).startswith("OK")
+        listed = {tool.name for tool in (await rig.session.list_tools()).tools}
+        await rig.ir.quiet(0.6)
+        packets = rig.ir.snapshot()
+    assert packets and packets[-1] == NEUTRAL_PACKET
+    assert build_packet(["A"]) in packets
+    missing = listed - set(rig.calls) - SCREEN_TOOLS
+    assert not missing, f"tools never called end to end: {sorted(missing)}"
+    lines = [json.loads(line) for line in (Path(folder) / "transcript.jsonl").read_text().splitlines()]
+    recorded = [line.get("tool") for line in lines if line.get("tool")]
+    console_calls = [tool for tool in rig.calls if tool not in LOCAL_TOOLS]
+    # every gated call in order, from run_start on (manifest_accept came before the run; run_end closes it)
+    assert recorded == console_calls[1:-1], recorded
+
+
+def runs_of(packets: list[bytes]) -> list[bytes]:
+    """One entry per press: each run of equal non-neutral packets, in order (neutral packets separate presses)."""
+    out: list[bytes] = []
+    previous = None
+    for packet in packets:
+        if packet != previous and packet != NEUTRAL_PACKET:
+            out.append(packet)
+        previous = packet
+    return out
+
+
+async def test_two_concurrent_calls_never_interleave_packets(isolated_env):
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        mark = rig.ir.mark()
+        replies: list[str] = []
+
+        async def press(button: str) -> None:
+            steps = [{"buttons": [button], "ms": 120}, {"buttons": [], "ms": 100}] * 4
+            replies.append(await rig.call("n3ds_sequence", steps=steps))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(press, "A")
+            tg.start_soon(press, "B")
+        await rig.ir.quiet(0.6)
+        order = runs_of(rig.ir.since(mark))
+    assert all(text.startswith("OK") for text in replies), replies
+    a, b = build_packet(["A"]), build_packet(["B"])
+    first = order[0]
+    second = b if first == a else a
+    assert order == [first] * 4 + [second] * 4, "the two scripts interleaved"
+
+
+async def test_cancellation_over_the_protocol_stops_the_script_and_ends_neutral(isolated_env):
+    """The SDK client abandons the call (``notifications/cancelled``); the server aborts the guard's play."""
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        await rig.ir.quiet(0.3)
+        mark = rig.ir.mark()
+        steps = [{"buttons": ["A"], "ms": 120}, {"buttons": [], "ms": 100}] * 40  # 8.8 s
+        with anyio.move_on_after(0.8) as scope:
+            await rig.call("n3ds_sequence", steps=steps)
+        cancelled_at = time.monotonic()
+        assert scope.cancelled_caught, "the call finished before the cancel"
+        await rig.ir.quiet(0.6)
+        timed = rig.ir.timed_since(mark)
+        status = await rig.call("n3ds_status")
+        after = await rig.call("n3ds_press", buttons=["B"])
+    packets = [packet for _, packet in timed]
+    a = build_packet(["A"])
+    assert 0 < packets.count(a) < 40 * 8 // 4, f"{packets.count(a)} A packets: the script was not cut short"
+    assert packets[-1] == NEUTRAL_PACKET
+    last_a = max(t for t, packet in timed if packet == a)
+    first_neutral = min(t for t, packet in timed if t > last_a and packet == NEUTRAL_PACKET)
+    assert first_neutral - cancelled_at < 0.5, f"neutral {first_neutral - cancelled_at:.3f} s after the cancel"
+    assert "LATCH" not in status.split("\n", 1)[0], status  # a confirmed abort is not a latch
+    assert after.startswith("OK"), after  # the server keeps working after a cancel
+
+
+async def test_both_combos_are_refused_before_any_packet(isolated_env):
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        await rig.ir.quiet(0.3)
+        mark = rig.ir.mark()
+        texts = [
+            await rig.call("n3ds_press", buttons=["L", "Y"]),  # the configured combo (console.toml)
+            await rig.call("n3ds_press", buttons=["L", "DOWN", "SELECT"]),  # Rosalina's default combo
+            await rig.call("n3ds_sequence", steps=[{"buttons": ["L", "Y", "A"], "ms": 100}]),
+            await rig.call("n3ds_sequence", steps=[{"buttons": ["SELECT", "L", "DOWN"], "ms": 100}]),
+        ]
+        await rig.ir.quiet(0.3)
+        sent = rig.ir.since(mark)
+    for text in texts:
+        assert text.startswith("REFUSED menu_combo"), text
+    assert sent == [], "a refused combo sent packets"
+
+
+async def test_a_lease_with_5_s_left_refuses_a_longer_script_before_any_packet(isolated_env):
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        await rig.ir.quiet(0.3)
+        rig.guard.engine._lease_until = rig.guard.engine._clock() + 5.0  # the lease ends in 5 s
+        mark = rig.ir.mark()
+        steps = [{"buttons": ["A"], "ms": 120}, {"buttons": [], "ms": 100}] * 30  # 6.6 s
+        text = await rig.call("n3ds_sequence", steps=steps)
+        await rig.ir.quiet(0.3)
+        sent = rig.ir.since(mark)
+    assert text.startswith("REFUSED") and "lease" in text, text
+    assert sent == []
+
+
+async def test_a_changed_calibration_keeps_the_server_inert_until_accepted(isolated_env):
+    write_state(calibration=calibration_toml(), accept=False)
+    async with e2e_server(bind=False) as rig:
+        tools = {tool.name for tool in (await rig.session.list_tools()).tools}
+        status = await rig.call("n3ds_status")
+        text = await rig.call("n3ds_neutral")
+    assert "n3ds_press" not in tools and "n3ds_read" not in tools, tools
+    assert '"inert": true' in status and "accept-calibration" in status, status
+    assert text.startswith("OK") or text.startswith("REFUSED"), text  # inert-safe tool: answers, never plays input
+
+
+async def test_a_wifi_drop_owes_a_health_check_that_names_a_reboot(isolated_env):
+    """Cross-cutting row: Wi-Fi drop -> health check, "reboot" text."""
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        await accept_testapp(rig)
+        assert (await rig.call("n3ds_context", name="test_app")).startswith("OK")
+        await rig.stub.drop_connections()  # the link goes away (a reboot looks the same)
+        await anyio.sleep(0.1)
+        listed = await rig.call("n3ds_processes")
+        refused = await rig.call("n3ds_press", buttons=["A"])
+        status = await rig.call("n3ds_status")
+        context = await rig.call("n3ds_context", name="test_app")
+        health = await rig.call("n3ds_ir_health")
+        after = await rig.call("n3ds_press", buttons=["A"])
+    assert listed.startswith("OK"), listed  # the client reconnected
+    assert refused.startswith("REFUSED health_due") and "reboot" in refused, refused
+    assert '"link_losses": 1' in status, status
+    assert context.startswith("OK") and health.startswith("OK"), (context, health)
+    assert after.startswith("OK"), after
+
+
+async def test_a_sleeping_console_leaves_the_run_unproven(isolated_env):
+    """Cross-cutting row: the console stops answering mid-read -> UNKNOWN + latch, PASS refused, UNPROVEN taken,
+    nothing more is sent and the last IR packet stays neutral."""
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        await accept_testapp(rig)
+        assert (await rig.call("n3ds_run_start", label="sleep")).startswith("OK")
+        assert (await rig.call("n3ds_press", buttons=["A"])).startswith("OK")
+        rig.stub.stall_m = True  # asleep: memory reads never answer
+        read = await rig.call("n3ds_read", target="testapp", symbol="g_frame", length=4)
+        await rig.ir.quiet(0.6)
+        mark = rig.ir.mark()
+        refused = await rig.call("n3ds_press", buttons=["A"])
+        passed = await rig.call("n3ds_run_end", verdict="PASS")
+        unproven = await rig.call("n3ds_run_end", verdict="UNPROVEN", note="console asleep")
+        sent = rig.ir.since(mark)
+        packets = rig.ir.snapshot()
+    assert "UNKNOWN" in read and "LATCH SET" in read, read
+    assert refused.startswith("REFUSED latch_set") or "latch" in refused.split("\n", 1)[0].lower(), refused
+    assert passed.split("\n", 1)[0].count("REFUSED") == 1, passed
+    assert "OK" in unproven.split("\n", 1)[0], unproven
+    assert sent == [] and packets[-1] == NEUTRAL_PACKET
+
+
+async def test_a_guard_killed_mid_play_gets_a_direct_neutral_and_a_pending_latch(isolated_env):
+    """Lane I's row end to end: the guard dies during a play; the server sends neutral itself and leaves
+    ``latch-pending`` for the next guard."""
+    write_state(calibration=calibration_toml())
+    async with e2e_server() as rig:
+        await rig.ir.quiet(0.3)
+        steps = [{"buttons": ["A"], "ms": 120}, {"buttons": [], "ms": 100}] * 20
+
+        killed: list[float] = []
+
+        async def kill_guard() -> None:
+            await anyio.sleep(0.6)
+            rig.kill_guard()
+            killed.append(time.monotonic())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(kill_guard)
+            text = await rig.call("n3ds_sequence", steps=steps)
+        await rig.ir.quiet(0.4)
+        timed = rig.ir.timed_since(0)
+    assert "UNKNOWN" in text and "guard" in text, text
+    after_kill = [packet for t, packet in timed if t > killed[0]]
+    assert after_kill and set(after_kill) == {NEUTRAL_PACKET}, "the server's own neutral did not arrive"
+    assert any(path.name.startswith("latch") for path in state_dir().iterdir()), sorted(p.name for p in state_dir().iterdir())

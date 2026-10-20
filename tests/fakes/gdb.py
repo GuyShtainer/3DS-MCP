@@ -27,6 +27,8 @@ class FakeGdb:
         self.check_result = LumaCheck(True, "v13.4", True)
         self.checks = 0
         self.reads: list[tuple[str, str | int, int]] = []
+        self.unconfirmed_halt: str | None = None
+        self.unconfirmed_halts = 0
 
     async def processes(self) -> list[ProcessInfo]:
         return list(self.process_list)
@@ -56,6 +58,9 @@ class StubProcess:
     name: str
 
 
+FRAME_ADDRESS = 0x100000  # g_frame in the seeded test-app memory (BOOT_TEXT's newest block)
+
+
 class FakeRspStub:
     """Answers qSupported, ``!``, osdata, vAttach, vRun, ``m``, ``c``, ``D``, ``k`` on a loopback port.
 
@@ -70,6 +75,8 @@ class FakeRspStub:
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
         self.memory: dict[int, bytes] = {}
         self.stall_m = False
+        self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
+        self.frame_ticks = False  # every read of the g_frame word (0x100000) advances it by one
         self.crash_reply: bytes | None = None
         self.vrun_reply = b"S05"
         self.log: list[str] = []
@@ -237,6 +244,9 @@ class FakeRspStub:
     async def _memory(self, stream: anyio.abc.ByteStream, payload: bytes) -> bytes | None:
         address, length = (int(x, 16) for x in payload[1:].decode().split(","))
         self.event("m")
+        if self.stall_m_times > 0:
+            self.stall_m_times -= 1
+            await anyio.sleep_forever()
         if self.stall_m:
             await anyio.sleep_forever()  # never answer: the client must give up and close the socket (the reader cancels this)
         if self.crash_reply is not None:
@@ -244,7 +254,11 @@ class FakeRspStub:
             return reply
         if length > 512:
             return b"E01"
-        return self._read(address, length)
+        answer = self._read(address, length)
+        if self.frame_ticks and address == FRAME_ADDRESS and FRAME_ADDRESS in self.memory:
+            word = self.memory[FRAME_ADDRESS]
+            self.memory[FRAME_ADDRESS] = (int.from_bytes(word[:4], "little") + 1).to_bytes(4, "little") + word[4:]
+        return answer
 
     def _read(self, address: int, length: int) -> bytes:
         for start, blob in self.memory.items():
@@ -277,8 +291,10 @@ class GdbRig:
 
 
 @asynccontextmanager
-async def gdb_rig(directory, *, calibration: str | None = None, reconnect_pause_s: float = 0.0) -> AsyncIterator[GdbRig]:
-    """Start the stub and build a ``GdbClient`` against it; boot.txt and the stub's memory are seeded for the test app."""
+async def gdb_rig(directory, *, calibration: str | None = None, reconnect_pause_s: float = 0.0,
+                  **client_kw: object) -> AsyncIterator[GdbRig]:  # fmt: skip
+    """Start the stub and build a ``GdbClient`` against it; boot.txt and the stub's memory are seeded for the test app.
+    ``client_kw`` goes to the client (the wiring's ``on_event`` / ``on_boot`` hooks)."""
     from tests.fakes.calibration import loaded  # late: tests.fakes.console imports this module
     from tests.fakes.console import make_rig
     from tests.fakes.files import BOOT_PATH, BOOT_TEXT
@@ -292,7 +308,7 @@ async def gdb_rig(directory, *, calibration: str | None = None, reconnect_pause_
         rig.files.files[BOOT_PATH] = BOOT_TEXT.encode()
         client = GdbClient(
             host="127.0.0.1", port=stub.port, calibration=rig.console.calibration, manifests=rig.manifests,
-            files=rig.files, clock=rig.clock, run=rig.run, reconnect_pause_s=reconnect_pause_s,
+            files=rig.files, clock=rig.clock, run=rig.run, reconnect_pause_s=reconnect_pause_s, **client_kw,
         )  # fmt: skip
         rig.console.gdb = client
         yield GdbRig(rig, client, stub)

@@ -35,7 +35,7 @@ from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibL
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
 from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, Policy, shot_paths, valid_stem
-from threeds_mcp.files.records import OwnRecords, RecordReader, read_transcript
+from threeds_mcp.files.records import OwnRecords, RecordReader
 from threeds_mcp.files.vfile import (
     ERRNO_EISDIR,
     ERRNO_ENOENT,
@@ -58,6 +58,7 @@ LOG = logging.getLogger(__name__)
 T = TypeVar("T")
 
 _TRANSPORT = (RspError, OSError)  # OSError includes TimeoutError and ConnectionError
+MAX_STAT_BATCH = 16  # paths per pipelined exists_many (the macro uses 5)
 _STOPPED = (TooLarge, TimedOut)
 
 
@@ -121,10 +122,10 @@ class SdFiles:
         run: RunFacade,
         gdb: GdbFacade,
         calibration: CalibrationFacade,
+        record_reader: RecordReader,
         connect: Callable[[str, int, float], socket.socket] | None = None,
         read_paths: Callable[[], Sequence[str]] = _default_read_paths,
         lister: FtpLister | None = None,
-        record_reader: RecordReader = read_transcript,
         mono: Callable[[], float] = time.monotonic,
         pause_s: float = RECONNECT_PAUSE_S,
     ) -> None:
@@ -196,10 +197,10 @@ class SdFiles:
         try:
             return canonical(path, allow_trailing_slash=directory)
         except PathError as exc:
-            raise Refused(Reason.BAD_ARGUMENT, f"path refused: {exc}") from exc
+            raise Refused(Reason.PATH_POLICY, f"path refused: {exc}") from exc
 
     def _deny(self, canon: str, what: str) -> Refused:
-        return Refused(Reason.BAD_ARGUMENT, f"{what} of {canon} refused; {self.policy.allowed_text()}")
+        return Refused(Reason.PATH_POLICY, f"{what} of {canon} refused; {self.policy.allowed_text()}")
 
     async def _thread(self, fn: Callable[..., T], *args: Any) -> T:
         """Run blocking ``fn`` under the lock in a worker thread; cancellation waits for the socket timeout."""
@@ -232,6 +233,38 @@ class SdFiles:
             return self._client().stat(canon).exists
         except (*_TRANSPORT, VFileError) as exc:
             raise self._transport_failed("exists", exc) from exc
+
+    async def exists_many(self, paths: Sequence[str]) -> list[bool]:
+        """Stat up to ``MAX_STAT_BATCH`` paths in one pipelined batch; the answers are in the order of ``paths``.
+
+        Every path passes the same checks as ``exists`` BEFORE anything is sent (one refusal refuses the batch).
+        A transport or protocol error anywhere in the batch fails the whole batch: no guessed ``False``.
+        """
+        if len(paths) > MAX_STAT_BATCH:
+            raise Refused(Reason.BAD_ARGUMENT, f"exists_many takes at most {MAX_STAT_BATCH} paths, got {len(paths)}")
+        canons = [self._canon(path) for path in paths]
+        await self.records.refresh()
+        for canon in canons:
+            if not self.policy.can_stat(canon):
+                raise self._deny(canon, "exists")
+        if not canons:
+            return []
+        return await self._thread(self._exists_many_sync, canons)
+
+    def _exists_many_sync(self, canons: list[str]) -> list[bool]:
+        meter = self._meter()
+        try:
+            with self._metered(meter) as client:
+                found = client.stat_many(canons)
+        except TimedOut:
+            self.close()
+            raise FilesFailed("exists_many passed the 30 s transfer limit", Reason.DEADLINE) from None
+        except (*_TRANSPORT, VFileError) as exc:
+            raise self._transport_failed("exists_many", exc) from exc
+        if len(found) != len(canons):
+            self.close()
+            raise FilesFailed("exists_many: the console answered a different number of stats than were asked")
+        return [item.exists for item in found]
 
     # ---- get -----------------------------------------------------------------------------
     async def get(self, path: str) -> bytes:
@@ -485,9 +518,10 @@ class SdFiles:
         if self.policy.is_protected_log(canon):
             raise Refused(Reason.BAD_ARGUMENT, f"rm of {canon} {LOG_REFUSAL}")
         if self.records.spelling(canon) is None:
-            raise Refused(Reason.BAD_ARGUMENT, f"rm refused: {canon} was not created by this server in this run")
+            why = f"; {self.records.problem}" if self.records.problem else ""
+            raise Refused(Reason.BAD_ARGUMENT, f"rm refused: {canon} was not created by this server in this run{why}")
         if not self.policy.can_write(canon):
-            raise Refused(Reason.BAD_ARGUMENT, f"rm refused: {canon} is not a path this server may write")
+            raise Refused(Reason.PATH_POLICY, f"rm refused: {canon} is not a path this server may write")
         gone = await self._thread(self._unlink_sync, canon)
         self.records.file_removed(canon)
         return gone

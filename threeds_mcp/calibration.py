@@ -57,10 +57,10 @@ def _p(name: str, default: float, low: float | None, high: float | None, measure
 PARAM_SPECS: dict[str, ParamSpec] = {
     spec.name: spec
     for spec in (
-        _p("press_hold_ms", 120, 50, 190, "P0.1 count", integer=True),
+        _p("press_hold_ms", 120, 50, 183, "P0.1 count", integer=True),  # 11 ticks at 60 Hz; 190 would play as 200 ms
         _p("press_gap_ms", 150, 100, None, "P0.1 count", integer=True),
         _p("fbi_unchecked_moves", 0, 0, 8, "P0.1 loss rate", integer=True),
-        _p("shot_t_ms", 2000, 1, 2000, "P0.2a/b", integer=True),
+        _p("shot_t_ms", 2000, 17, 2000, "P0.2a/b", integer=True),  # a script step is 17-2000 ms
         _p("shot_window_ms", 1000, 20, 1000, "P0.2b, P0.7 (wide window cap, as shot.py)", integer=True),
         _p("shot_a_to_name_ms", 300, 0, 2000, "P0.2b, P0.7", integer=True),
         _p("clock_max_age_min", 30, 1, 60, "P0.7 residual"),
@@ -202,15 +202,24 @@ def _check_param(spec: ParamSpec, raw: object) -> float:
     return value
 
 
+def validate_param(name: str, raw: object) -> float:
+    """Return parameter ``name``'s value checked against its type and safety range (the loader's own check).
+
+    Raises ``CalibrationError`` for an unknown name, a wrong type, a non-finite number or a value out of range.
+    ``calibrate`` uses this so the ranges live in one place.
+    """
+    spec = PARAM_SPECS.get(name)
+    if spec is None:
+        raise CalibrationError(f"unknown parameter {name!r}")
+    return _check_param(spec, raw)
+
+
 def _read_params(table: object) -> dict[str, ParamValue]:
     if not isinstance(table, dict):
         raise CalibrationError("[params] must be a table")
     params = default_params()
     for name, raw in table.items():
-        spec = PARAM_SPECS.get(name)
-        if spec is None:
-            raise CalibrationError(f"unknown parameter {name!r}")
-        params[name] = ParamValue(_check_param(spec, raw), "file")
+        params[name] = ParamValue(validate_param(name, raw), "file")
     return params
 
 

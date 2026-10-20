@@ -69,6 +69,9 @@ class UnbuiltFence:
 class UnbuiltGdb:
     """Lane G not landed."""
 
+    unconfirmed_halt: str | None = None
+    unconfirmed_halts = 0
+
     async def processes(self) -> list[ProcessInfo]:
         """Not built."""
         _nope("gdb")
@@ -98,6 +101,10 @@ class UnbuiltFiles:
         _nope("files")
 
     async def exists(self, path: str) -> bool:
+        """Not built."""
+        _nope("files")
+
+    def note_own_shot(self, stem: str) -> None:
         """Not built."""
         _nope("files")
 
@@ -158,9 +165,20 @@ class UnbuiltRun:
         """Not built."""
         _nope("the run folder")
 
-    def end(self, verdict: Verdict) -> RunInfo:
+    def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None) -> RunInfo:
         """Not built."""
         _nope("the run folder")
+
+    def records(self, event: str) -> list[dict[str, Any]]:
+        """No run, no records."""
+        return []
+
+    def note_latch(self, reason: str) -> None:
+        """No run to mark."""
+
+    def unknown_pending(self) -> str:
+        """Nothing is counted without the transcript."""
+        return ""
 
     def record(self, entry: Mapping[str, Any]) -> None:
         """Dropped until the transcript exists."""

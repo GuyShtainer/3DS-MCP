@@ -63,7 +63,7 @@ async def test_get_replies_ok_with_size_sha1_cap_and_keeps_the_file_in_the_run_f
 
 async def test_get_outside_policy_is_refused_and_is_an_error(s):
     result = await s.h.call("n3ds_get", path="sdmc:/luma/config.ini")
-    assert result.is_error and result.content[0].text.startswith("REFUSED bad_argument")
+    assert result.is_error and result.content[0].text.startswith("REFUSED path_policy")
     assert s.stub.log == []
 
 

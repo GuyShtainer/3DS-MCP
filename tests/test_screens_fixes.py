@@ -205,17 +205,17 @@ async def test_v6_when_the_cleanup_cannot_run_the_stem_stays_claimed(isolated_en
 async def test_v6_claim_happens_before_the_first_pull_read(isolated_env):
     rig = await ready()
     order: list[str] = []
-    claim, read = rig.files.claim_shot, rig.files.read_range
+    claim, read = rig.files.note_own_shot, rig.files.read_range
 
-    async def claim_logged(stem):
+    def claim_logged(stem):
         order.append("claim")
-        await claim(stem)
+        claim(stem)
 
     async def read_logged(path, offset, count):
         order.append("read")
         return await read(path, offset, count)
 
-    rig.files.claim_shot, rig.files.read_range = claim_logged, read_logged  # type: ignore[method-assign]
+    rig.files.note_own_shot, rig.files.read_range = claim_logged, read_logged  # type: ignore[method-assign]
     assert (await rig.text("n3ds_screenshot")).startswith("OK")
     assert order[0] == "claim" and "read" in order
 

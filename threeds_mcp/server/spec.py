@@ -30,8 +30,8 @@ class ToolSpec:
     ``fn`` is ``async``. For CONSOLE and SAFETY tools its FIRST parameter is the ``GateSession``
     (hidden from the MCP schema); the rest become the tool's arguments. ``budget`` is a fixed
     ``ToolBudget`` or a function of the arguments (``deadlines.input_budget(...)``).
-    ``inert_ok`` tools are registered even without a calibration file; ``requires_flag`` hides the
-    tool until that flag is cleared.
+    ``inert_ok`` tools are registered even without a calibration file; ``requires_flag`` (one flag
+    name or a tuple of them) hides the tool until EVERY named flag is cleared.
     """
 
     name: str
@@ -40,7 +40,7 @@ class ToolSpec:
     description: str = ""
     budget: ToolBudget | Callable[[Mapping[str, Any]], ToolBudget] = LOCAL_BUDGET
     needs_gdb: bool = False
-    requires_flag: str | None = None
+    requires_flag: str | tuple[str, ...] | None = None
     inert_ok: bool = False
     read_only: bool | None = None  # None: CONSOLE and SAFETY are never read-only; LOCAL is
 
@@ -51,6 +51,17 @@ class ToolSpec:
             raise ValueError(f"console tool {self.name!r} cannot be inert_ok: an inert server has no live-console tool")
         if self.kind is not Kind.LOCAL and self.read_only:
             raise ValueError(f"console tool {self.name!r} must carry readOnlyHint false")
+        if isinstance(self.requires_flag, tuple) and not self.requires_flag:
+            raise ValueError(f"tool {self.name!r}: an empty requires_flag tuple would hide nothing; use None")
+
+    @property
+    def required_flags(self) -> tuple[str, ...]:
+        """Every flag that must be cleared before the tool is registered (empty: none)."""
+        if self.requires_flag is None:
+            return ()
+        if isinstance(self.requires_flag, str):
+            return (self.requires_flag,)
+        return self.requires_flag
 
     def budget_for(self, args: Mapping[str, Any]) -> ToolBudget:
         """Return the budget for a call with ``args``."""

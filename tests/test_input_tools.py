@@ -6,7 +6,6 @@ import pytest
 from tests.fakes.input_helpers import EDGES, input_harness
 from tests.server_helpers import build
 from threeds_mcp.input import tools as input_tools
-from threeds_mcp.server.facade import ShotResult
 
 pytestmark = pytest.mark.anyio
 
@@ -39,7 +38,7 @@ async def test_press_plays_one_bounded_script_ending_neutral_and_notes_the_input
 async def test_press_refuses_the_configured_and_the_default_combo(isolated_env, buttons):
     h = input_harness("L+Y")
     text = await h.text("n3ds_press", buttons=buttons)
-    assert text.startswith("REFUSED bad_argument") and "menu combo" in text
+    assert text.startswith("REFUSED menu_combo") and "menu combo" in text
     assert h.rig.guard.plays == [] and h.rig.context.noted == []
 
 
@@ -56,7 +55,7 @@ async def test_missing_console_toml_refuses_every_input_tool(isolated_env):
     h.gate.lock.release()
     h2 = build(specs=input_tools.input_specs())  # default source: no console.toml
     text = await h2.text("n3ds_press", buttons=["A"])
-    assert text.startswith("REFUSED bad_argument") and "combo is unknown" in text
+    assert text.startswith("REFUSED menu_combo") and "combo is unknown" in text
     assert h2.rig.guard.plays == [] and h.rig.guard.plays == []
 
 
@@ -76,11 +75,11 @@ async def test_hold_limit_and_calibration(isolated_env):
         assert (await h.text("n3ds_press", buttons=["A"], hold_ms=bad)).startswith("REFUSED bad_argument")
     assert len(h.rig.guard.plays) == 1
     h.gate.lock.release()  # one machine lock per process: hand it to the second rig
-    wide = input_harness(calibration_body="[params]\npress_hold_ms = 190\n")  # the widest the file may say
+    wide = input_harness(calibration_body="[params]\npress_hold_ms = 183\n")  # the widest the file may say
     assert (await wide.text("n3ds_press", buttons=["A"], hold_ms=183)).startswith("OK")
     assert (await wide.text("n3ds_press", buttons=["A"], hold_ms=190)).startswith("REFUSED")  # 12 ticks = 200 ms
-    assert (await wide.text("n3ds_press", buttons=["A"])).startswith("REFUSED")  # default hold = the cap = 190
-    assert len(wide.rig.guard.plays) == 1
+    assert (await wide.text("n3ds_press", buttons=["A"])).startswith("OK")  # default hold = the cap = 183 = 11 ticks
+    assert len(wide.rig.guard.plays) == 2
 
 
 async def test_sequence_rules(isolated_env):
@@ -219,15 +218,14 @@ async def test_ir_health_waits_for_the_one_second_flush_then_gives_up(isolated_e
     assert len(h2.rig.guard.plays) == 1
 
 
-async def test_ir_health_without_a_context_is_refused_and_elsewhere_takes_a_shot(isolated_env):
+async def test_ir_health_without_a_context_is_refused_and_elsewhere_points_to_the_screenshot(isolated_env):
     h = input_harness()
     text = await h.text("n3ds_ir_health")
     assert text.startswith("REFUSED context_unknown") and h.rig.screens.calls == [] and h.rig.guard.plays == []
     h.rig.context.set("home", "confirm")
-    assert (await h.text("n3ds_ir_health")).startswith("OK")
-    assert h.rig.screens.calls == [("top", False)] and h.rig.guard.plays == []  # no key pressed outside the test app
-    h.rig.screens.results.append(ShotResult("missed", note="no hit"))
-    assert (await h.text("n3ds_ir_health")).startswith("FAILED play_failed")
+    text = await h.text("n3ds_ir_health")  # wiring: its fixed 20 s cannot hold a confirm-provider shot
+    assert text.startswith("REFUSED bad_argument") and "n3ds_screenshot" in text, text
+    assert h.rig.screens.calls == [] and h.rig.guard.plays == []
 
 
 async def test_ir_health_in_the_test_app_without_an_edge_log_is_refused(isolated_env):

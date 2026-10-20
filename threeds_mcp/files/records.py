@@ -1,13 +1,16 @@
 """What this server created in this run, kept in the run's transcript so a restart does not forget it.
 
 Two kinds of line are written through ``console.run.record`` (the transcript is ``transcript.jsonl``
-in the run folder, one JSON object per line; ``RunFacade`` has no read-back, so this module reads the
-file itself and ignores lines that are not ours or not JSON):
+in the run folder, one JSON object per line):
 
 * ``{"event": "own_file", "action": "created" | "removed", "path": <canonical>}``
 * ``{"event": "own_shot", "action": "created" | "deleted", "stem": <stem>}``
 
-The reader never raises (F5): it reads the tail of the file (at most ``MAX_TRANSCRIPT_BYTES``) in a worker
+The server reads them back with :func:`run_record_reader` (wiring): ``RunStore.records(event)``, which
+returns only lines whose HMAC verifies and raises ``TranscriptBroken`` when the file cannot be trusted; then
+NOTHING is ours (no own file, no own shot) and ``OwnRecords.problem`` says why. It never falls back to
+parsing the file. :func:`read_transcript` (the lane-F parser, kept only for its own tests: nothing defaults to it) parses the file
+itself and never raises (F5): it reads the tail of the file (at most ``MAX_TRANSCRIPT_BYTES``) in a worker
 thread, decodes each line with ``errors="replace"``, skips a line that is too long or does not parse (deep
 nesting included) and counts the skipped lines. A recorded file path counts only when it is already in its
 canonical spelling (F6); anything else is ignored and counted in ``OwnRecords.rejected``.
@@ -37,10 +40,33 @@ RecordReader = Callable[[str], Iterable[Mapping[str, Any]]]
 
 
 class Entries(list):
-    """The parsed entries, plus how many lines were skipped (too long, torn, unparsable, or cut off the head)."""
+    """The parsed entries, plus how many lines were skipped (too long, torn, unparsable, or cut off the head)
+    and, for the verified reader, why the transcript could not be trusted (``broken``)."""
 
     skipped: int = 0
     truncated: bool = False
+    broken: str = ""
+
+
+def run_record_reader(run: RunFacade) -> RecordReader:
+    """A reader over ``run.records`` (verified lines of the open run, in ``_seq`` order).
+
+    ``TranscriptBroken`` gives NO entries and the reason in ``.broken``: nothing is ours. Blocking (the store
+    re-reads its file): ``OwnRecords.refresh`` calls it in a worker thread."""
+    from threeds_mcp.run import TranscriptBroken  # noqa: PLC0415 - deferred: the run package imports the server package
+
+    def read(folder: str) -> Entries:
+        entries = Entries()
+        try:
+            lines = [*run.records("own_file"), *run.records("own_shot")]
+        except TranscriptBroken as exc:
+            entries.broken = f"the run's transcript cannot be trusted ({exc}); nothing counts as created by this server"
+            return entries
+        entries.extend(sorted(lines, key=lambda line: int(line.get("_seq", 0))))
+        return entries
+
+    read.verified = True  # type: ignore[attr-defined]  # OwnRecords re-reads a verified reader on every refresh
+    return read
 
 
 def read_transcript(folder: str, *, max_bytes: int = MAX_TRANSCRIPT_BYTES, max_line: int = MAX_LINE_BYTES) -> Entries:
@@ -85,7 +111,9 @@ def read_transcript(folder: str, *, max_bytes: int = MAX_TRANSCRIPT_BYTES, max_l
 class OwnRecords:
     """The set of own files (by case-folded path) and own shot stems of the current run."""
 
-    def __init__(self, run: RunFacade, reader: RecordReader = read_transcript) -> None:
+    def __init__(self, run: RunFacade, reader: RecordReader) -> None:
+        if not callable(reader):
+            raise TypeError("OwnRecords needs a record reader (the run store's verified one); there is no default")
         self._run, self._reader = run, reader
         self._lock = threading.RLock()  # a put records from its worker thread
         self._folder: str | None = "\0unset"
@@ -93,6 +121,8 @@ class OwnRecords:
         self._stems: set[str] = set()
         self.skipped = 0  # transcript lines the reader could not use (for n3ds_status)
         self.rejected = 0  # own_file records whose path was not canonical
+        self.problem = ""  # why the transcript could not be trusted (then nothing is ours)
+        self._reread = bool(getattr(reader, "verified", False))  # verify the file on every refresh, not once per run
 
     def _current_folder(self) -> str | None:
         info = self._run.current()
@@ -101,7 +131,7 @@ class OwnRecords:
     async def refresh(self) -> None:
         """Rebuild from the transcript in a worker thread when the run (folder) changed since the last call."""
         folder = self._current_folder()
-        if folder == self._folder:
+        if folder == self._folder and not self._reread:
             return
         entries = await anyio.to_thread.run_sync(self._reader, folder) if folder is not None else []
         self._rebuild(folder, entries)
@@ -117,6 +147,7 @@ class OwnRecords:
         with self._lock:
             self._folder, self._files, self._stems = folder, {}, set()
             self.skipped, self.rejected = getattr(entries, "skipped", 0), 0
+            self.problem = getattr(entries, "broken", "")
             for entry in entries:
                 self._apply(entry)
 
@@ -144,7 +175,11 @@ class OwnRecords:
         with self._lock:
             self._sync()
             self._apply(entry)
-            self._run.record(entry)
+            try:
+                self._run.record(entry)
+            except Exception:
+                self._folder = "\0unset"  # the line may not be on disk: the next call rebuilds from what is
+                raise
 
     def is_own_file(self, canon: str) -> bool:
         """True when this run created ``canon``."""

@@ -1082,6 +1082,8 @@ class GuardServer:
         self.engine = engine
         self._peer_pid_of = peer_pid_of
         self._clients: dict[socket.socket, Client] = {}
+        self._conns: set[socket.socket] = set()  # every open connection, hello'd or not (closed by ``close``)
+        self._conns_lock = threading.Lock()
         self.path = Path(path)
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -1117,12 +1119,24 @@ class GuardServer:
         self._thread.start()
 
     def close(self) -> None:
-        """Stop serving and remove the socket file."""
+        """Stop serving, close every open client connection (a client must not think it is still bound), and
+        remove the socket file."""
         self._closing.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
         if self._sock is not None:
             self._sock.close()
+        with self._conns_lock:
+            conns = list(self._conns)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)  # wakes the handler thread, which closes the socket and unbinds
+            except OSError:
+                pass
+        for conn in conns:
+            client = self._clients.pop(conn, None)
+            if client is not None:
+                self.engine.drop_client(client)
         try:
             self.path.unlink()
         except FileNotFoundError:
@@ -1137,6 +1151,8 @@ class GuardServer:
                 continue
             except OSError:
                 return
+            with self._conns_lock:
+                self._conns.add(conn)
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _handle(self, conn: socket.socket) -> None:
@@ -1144,6 +1160,8 @@ class GuardServer:
             with conn:
                 self._serve_connection(conn)
         finally:
+            with self._conns_lock:
+                self._conns.discard(conn)
             client = self._clients.pop(conn, None)
             if client is not None:
                 self.engine.drop_client(client)  # the hello connection closed: unbind at once

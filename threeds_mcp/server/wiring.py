@@ -1,0 +1,224 @@
+"""The real console: every lane's service built and connected (PLAN 3.10).
+
+``build_wiring`` returns the ``Console`` the gate uses, the lane tool specs, the status sections and the
+``LinkWatch``. Nothing here sends a packet: the services connect on their first call.
+
+Order matters only where two services need each other: ``SdFiles`` asks GDB for the process list (is the ftpd
+FTP server running?) and ``GdbClient`` reads ``boot.txt`` through the files service, so the files service gets
+a forwarder that reaches the GDB client once it exists.
+
+Fail-closed choices (WIRING-NOTES, "Wiring decisions"):
+
+* no ``console.toml`` (no host) = inert, with "run setup"; no network service is built at all;
+* the record reader is ``run.records()`` (HMAC-verified), never a parse of ``transcript.jsonl``;
+* a link loss, a kill and a launch forget the readable regions; every ``boot.txt`` read re-resolves them;
+* a link loss drops the context and owes a health check before any other input (``LinkWatch``).
+"""
+
+from __future__ import annotations
+
+import logging
+import socket
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from threeds_mcp.calibration import Calibration, load_calibration
+from threeds_mcp.config import (
+    ENV_FTP_PORT,
+    ENV_GDB_PORT,
+    ENV_VFILE_PORT,
+    ConfigError,
+    loopback_port,
+    resolve_host,
+    state_dir,
+)
+from threeds_mcp.fence.proof import HookFence
+from threeds_mcp.files import SdFiles, build_file_tools
+from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
+from threeds_mcp.files.records import run_record_reader
+from threeds_mcp.files.vfile import VFILE_PORT
+from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
+from threeds_mcp.input import input_specs
+from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
+from threeds_mcp.run import ClockStore, RecordError, RunStore
+from threeds_mcp.screens import Screens, build_screen_specs
+from threeds_mcp.server.asyncguard import AsyncGuard
+from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo
+from threeds_mcp.server.linkwatch import LinkWatch
+from threeds_mcp.server.spec import ToolSpec
+from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
+
+LOG = logging.getLogger("threeds_mcp.server")
+SETUP_HINT = "no console.toml: run `python -m threeds_mcp setup --host <console ip>`, then restart the server"
+
+
+@dataclass
+class Wiring:
+    """The assembled console and what ``assemble`` needs besides it.
+
+    ``bind_gate`` must be called with the gate once it exists (the run's in-flight count reads it)."""
+
+    console: Console
+    link: LinkWatch
+    specs: list[ToolSpec] = field(default_factory=list)
+    extras: list[Callable[[], Mapping[str, Any]]] = field(default_factory=list)
+    _gates: list[Any] = field(default_factory=list)
+
+    def bind_gate(self, gate: Any) -> None:
+        """Give the run store its in-flight source (``gate.in_flight``)."""
+        self._gates[:] = [gate]
+
+    def in_flight(self) -> int:
+        """The gate's count of console calls; raises ``LookupError`` before ``bind_gate`` (RunStore: PASS refused)."""
+        if not self._gates:
+            raise LookupError("no gate yet")
+        return int(self._gates[0].in_flight)
+
+    def status_extras(self) -> dict[str, Any]:
+        """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised."""
+        data: dict[str, Any] = {"link": self.link.describe()}
+        for extra in self.extras:
+            try:
+                data.update(extra())
+            except Exception as exc:  # noqa: BLE001 - status must answer even when one section is broken
+                LOG.exception("status section failed")
+                data.setdefault("status_errors", []).append(f"{type(exc).__name__}: {exc}")
+        return data
+
+
+class _GdbProcesses:
+    """What ``SdFiles`` needs from GDB (the process list), forwarded to the client once it exists."""
+
+    def __init__(self) -> None:
+        self.client: GdbClient | None = None
+
+    async def processes(self) -> list[ProcessInfo]:
+        if self.client is None:
+            raise RuntimeError("the GDB client is not wired yet")
+        return await self.client.processes()
+
+
+def _port_connector(port: int) -> Callable[[str, int, float], socket.socket]:
+    """A vFile connector that dials ``port`` instead of the one asked for (the loopback test hook)."""
+
+    def connect(host: str, _port: int, timeout: float) -> socket.socket:
+        return socket.create_connection((host, port), timeout)
+
+    return connect
+
+
+def _resolve_host() -> tuple[str | None, str]:
+    try:
+        return resolve_host(None), ""
+    except ConfigError as exc:
+        return None, f"{SETUP_HINT} ({exc})"
+
+
+def build_wiring(
+    guard: AsyncGuard | None = None,
+    *,
+    neutral: DirectNeutral,
+    calibration: Calibration | None = None,
+    directory: Path | None = None,
+) -> Wiring:
+    """Build the real console. ``neutral`` is the direct UDP path. Without a host the console is inert."""
+    where = directory or state_dir()
+    loaded = calibration or load_calibration()
+    host, host_problem = _resolve_host()
+    if host is None and not loaded.inert:
+        loaded = loaded.as_inert(host_problem)
+    console_ref: list[Console] = []
+
+    def live_calibration() -> Calibration:
+        return console_ref[0].calibration if console_ref else loaded  # type: ignore[return-value]
+
+    clock = ClockStore(where, max_age_s=lambda: live_calibration().param("clock_max_age_min") * 60.0)
+    link = LinkWatch()
+    wiring = Wiring(console=None, link=link)  # type: ignore[arg-type]  # set below
+    # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
+    manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
+                                 elf_dirs=[where / "elf", default_recipes_dir().parent / "testapp"])  # fmt: skip
+    screens = Screens()
+    gdb_ref = _GdbProcesses()
+
+    def luma_version() -> str:
+        info = console_ref[0].gdb.last_luma() if console_ref else None
+        return info.version if info else ""
+
+    run = RunStore(where, clock, inflight=wiring.in_flight, calibration_digest=lambda: live_calibration().digest,
+                   luma_version=luma_version)  # fmt: skip
+    console = Console(
+        guard=guard or AsyncGuard(), gdb=UnbuiltGdb(), files=UnbuiltFiles(), screens=screens, context=screens.context,
+        clock=clock, manifests=manifests, run=run, calibration=loaded, fence=HookFence(where), neutral=neutral,
+    )  # fmt: skip
+    console_ref.append(console)
+    wiring.console = console
+    screens.bind(console)
+    wiring.extras.append(lambda: _manifest_status(manifests))
+    wiring.extras.append(lambda: {"clock": {"load_problem": clock.load_problem, "save_error": clock.save_error}})
+    if host is None:
+        wiring.extras.append(lambda: {"host": host_problem})
+        return wiring
+    bind = getattr(neutral, "bind", None)
+    if bind is not None:
+        bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
+    files = SdFiles(
+        host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
+        connect=_vfile_connect(host), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
+        record_reader=run_record_reader(run),
+    )  # fmt: skip
+    client = GdbClient(
+        host=host, calibration=loaded, manifests=manifests, files=files, clock=clock, run=run,
+        port=loopback_port(ENV_GDB_PORT, host, GDB_PORT),
+        on_event=lambda event, name: _on_gdb_event(console, manifests, link, event, name),
+        on_boot=lambda name, text: manifests.refresh_boot(name, text),
+    )  # fmt: skip
+    gdb_ref.client = client
+    console.gdb, console.files = client, files
+    wiring.specs = [
+        *input_specs(),
+        *build_gdb_tools(console, client),
+        *build_file_tools(console, files),
+        *build_screen_specs(screens, console),
+        *build_manifest_tools(manifests),
+    ]
+    wiring.extras.append(lambda: _files_status(files))
+    return wiring
+
+
+def _vfile_connect(host: str) -> Callable[[str, int, float], socket.socket] | None:
+    port = loopback_port(ENV_VFILE_PORT, host, VFILE_PORT)
+    return None if port == VFILE_PORT else _port_connector(port)
+
+
+def _on_gdb_event(console: Console, manifests: ManifestRegistry, link: LinkWatch, event: str, name: str) -> None:
+    """The GDB client's events. A kill or launch forgets that manifest's regions and the context; a lost link forgets every
+    manifest's regions, drops the context, owes a health check and writes one transcript line (best effort).
+    A kill or launch also drops the context, whatever the call's result class (SR-4)."""
+    if event == "process_changing":
+        manifests.invalidate_regions(name)
+        console.context.invalidate()  # a different process may be in front: no input rule may keep the old context
+        return
+    if event != "link_lost":
+        LOG.error("unknown GDB event %r", event)
+        return
+    for each in manifests.names():
+        manifests.invalidate_regions(each)
+    console.context.invalidate()
+    link.lost("the GDB link was lost (the console may have rebooted)")
+    try:
+        console.run.record({"event": "link_lost", "console": False})
+    except (RecordError, OSError) as exc:  # an informational line: the health check owed above is the safety
+        LOG.error("could not record the link loss: %r", exc)
+
+
+def _manifest_status(manifests: ManifestRegistry) -> dict[str, Any]:
+    manifests.reload()  # status re-reads the manifests (W1: the registry reloads on accept; status shows the disk)
+    return {"manifests": manifests.describe()}
+
+
+def _files_status(files: SdFiles) -> dict[str, Any]:
+    return {"files": {"policy_ignored": list(files.policy.ignored), "transcript_skipped": files.transcript_skipped,
+                      "records_problem": files.records.problem}}  # fmt: skip

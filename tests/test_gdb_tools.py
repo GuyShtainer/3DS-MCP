@@ -32,6 +32,8 @@ async def test_tools_appear_only_with_their_flags(isolated_env):
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=("gdb_attach",))) as g:
         names = harness(g).registry.names()
         assert {"n3ds_read", "n3ds_clock_refresh"} <= set(names) and not {"n3ds_kill", "n3ds_launch"} & set(names)
+    async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=("gdb_kill",))) as g:
+        assert "n3ds_kill" not in harness(g).registry.names()  # kill needs gdb_attach too (wiring)
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=ALL)) as g:
         assert {"n3ds_kill", "n3ds_launch"} <= set(harness(g).registry.names())
 
@@ -63,12 +65,31 @@ async def test_debugger_off_is_refused_by_the_gate_before_the_tool(isolated_env)
         assert text.startswith("REFUSED debugger_off")
 
 
-async def test_stalled_read_is_failed_with_the_halt_time_not_unknown(isolated_env):
+async def test_stalled_read_is_failed_with_the_halt_time_when_g_frame_then_advances(isolated_env):
+    """Wiring rule: a halt-budget expiry is FAILED only when g_frame advances after the reconnect."""
+    async with gdb_rig(state_dir(), calibration=gdb_calibration(halt_s=0.3)) as g:
+        g.stub.frame_ticks = True
+        g.stub.stall_m_times = 1
+        text = await harness(g).text("n3ds_read", target="0MCPTEST", symbol="g_frame", length=8)
+        assert text.startswith("FAILED deadline") and '"halt_s"' in text and "g_frame advancing" in text, text
+        assert g.rig.guard.latch_calls == []
+
+
+async def test_stalled_read_is_unknown_and_latches_when_g_frame_cannot_prove_the_resume(isolated_env):
+    """Listed in osdata after the reconnect is not proof: a frame counter that cannot be read (every m stalls) latches."""
     async with gdb_rig(state_dir(), calibration=gdb_calibration(halt_s=0.3)) as g:
         g.stub.stall_m = True
         text = await harness(g).text("n3ds_read", target="0MCPTEST", symbol="g_frame", length=8)
-        assert text.startswith("FAILED deadline") and '"halt_s"' in text
-        assert g.rig.guard.latch_calls == []
+        assert "UNKNOWN deadline" in text and "not proven running again" in text, text
+        assert g.rig.guard.latch_calls
+
+
+async def test_stalled_read_is_unknown_when_g_frame_is_frozen(isolated_env):
+    async with gdb_rig(state_dir(), calibration=gdb_calibration(halt_s=0.3)) as g:
+        g.stub.stall_m_times = 1  # frame_ticks off: the counter reads the same twice
+        text = await harness(g).text("n3ds_read", target="0MCPTEST", symbol="g_frame", length=8)
+        assert "UNKNOWN deadline" in text and "did not advance" in text, text
+        assert g.rig.guard.latch_calls
 
 
 async def test_crash_while_attached_latches_the_gate(isolated_env, tmp_path):

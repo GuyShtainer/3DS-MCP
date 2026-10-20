@@ -94,12 +94,13 @@ async def test_v3_a_hung_sd_call_inside_the_shield_still_ends_at_the_deadline(is
 
 # ---- V4: a calibrated shot_t_ms the script validator rejects is only discovered AFTER combo + A ---------------
 async def test_v4_unplayable_shot_t_is_refused_before_the_first_packet(isolated_env):
-    """shot_t_ms may be calibrated down to 1 (PLAN 2.1) but a step is 17-2000 ms: the close script fails
-    validation after the menu is already open -> latch. It must be refused before any packet."""
+    """shot_t_ms was calibratable down to 1 (PLAN 2.1) but a step is 17-2000 ms: the close script would fail
+    validation after the menu is already open -> latch. Since the wiring the calibration's own range starts at
+    17 ms, so such a file makes the server inert (no console tool at all) and nothing is ever played."""
     rig = make_screen_rig(state_dir(), calibration_extra="[params]\nshot_t_ms = 10\n")
-    assert (await rig.text("n3ds_context", name="test_app")).startswith("OK")
-    text = await rig.text("n3ds_screenshot")
-    assert text.startswith("REFUSED") and rig.guard.plays == [], text
+    assert rig.rig.console.calibration.inert and "shot_t_ms" in rig.rig.console.calibration.reason
+    assert "n3ds_screenshot" not in rig.harness.registry.names()  # type: ignore[attr-defined]
+    assert rig.guard.plays == []
 
 
 # ---- V5: the first (wide) sweep is sequential stats when lane F offers no exists_many -------------------------
@@ -128,13 +129,20 @@ async def test_v6_cancel_during_the_pull_still_cleans_up_this_runs_shot(isolated
     rig = await ready()
     original = rig.files.read_range
 
+    pulling = anyio.Event()
+
     async def slow_read(path, offset, count):
+        pulling.set()
         await anyio.sleep(1.0)
         return await original(path, offset, count)
 
     rig.files.read_range = slow_read  # type: ignore[method-assign]
-    with anyio.move_on_after(0.3):
-        await rig.call("n3ds_screenshot")
+    async with anyio.create_task_group() as tg:  # cancel once the pull has started (a fixed 0.3 s flaked under load)
+        tg.start_soon(rig.call, "n3ds_screenshot")
+        with anyio.fail_after(5.0):
+            await pulling.wait()
+        await anyio.sleep(0.05)
+        tg.cancel_scope.cancel()
     assert rig.files.deleted, "cancelled mid-pull: the shot (top + bot) stays on the SD, never claimed, never deleted"
 
 
@@ -152,3 +160,27 @@ async def test_v8_screenshot_reply_carries_an_image_block(isolated_env):
     result = await rig.call("n3ds_screenshot")
     kinds = [block.type for block in result.content]
     assert "image" in kinds, f"reply blocks: {kinds} (ImageResult is rendered as text only; PLAN 3.7 'top inline by default')"
+
+
+# ---- the macro's top-name sweep is batched through exists_many, never stat by stat ---------------------------
+async def test_the_top_sweep_stats_in_pipelined_batches(isolated_env):
+    from threeds_mcp.screens.timing import STAT_PIPELINE
+
+    rig = await ready()
+    batches: list[list[str]] = []
+    singles: list[str] = []
+    many, one = rig.files.exists_many, rig.files.exists
+
+    async def spy_many(paths):
+        batches.append(list(paths))
+        return await many(paths)
+
+    async def spy_one(path):
+        singles.append(path)
+        return await one(path)
+
+    rig.files.exists_many, rig.files.exists = spy_many, spy_one  # type: ignore[method-assign]
+    assert (await rig.text("n3ds_screenshot")).startswith("OK")
+    swept = {path for batch in batches for path in batch}
+    assert batches and all(1 <= len(batch) <= STAT_PIPELINE for batch in batches)
+    assert not swept & set(singles)

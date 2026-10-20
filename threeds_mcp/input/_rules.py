@@ -62,7 +62,7 @@ def forbidden_combos(source: ComboSource = configured_combo) -> tuple[frozenset[
     try:
         configured = parse_combo(source())
     except (ConfigError, ValueError) as exc:
-        raise Refused(Reason.BAD_ARGUMENT, f"the menu combo is unknown ({exc}); input is refused") from exc
+        raise Refused(Reason.MENU_COMBO, f"the menu combo is unknown ({exc}); input is refused") from exc
     return (to_dpad(configured), to_dpad(parse_combo(DEFAULT_COMBO)))
 
 
@@ -118,7 +118,8 @@ def check_script(
     allow_touch: bool,
     touch_drag: bool = False,
 ) -> tuple[Step, ...]:
-    """Return the script if every rule holds, else raise ``Refused(BAD_ARGUMENT)``; nothing is sent.
+    """Return the script if every rule holds, else raise ``Refused`` (``MENU_COMBO`` for a combo, else
+    ``BAD_ARGUMENT``); nothing is sent.
 
     ``touch_drag`` is for the swipe builder only: its touch steps are short by construction, and the
     finger stays down across them.
@@ -139,7 +140,7 @@ def check_script(
             raise _refuse(f"step {index}: touch is only available through n3ds_touch and n3ds_swipe")
         for combo in combos:
             if combo <= held:
-                raise _refuse(f"step {index}: holds the menu combo {'+'.join(sorted(combo))}; refused")
+                raise Refused(Reason.MENU_COMBO, f"step {index}: holds the menu combo {'+'.join(sorted(combo))}; refused")
         digital = held if not touch_drag else held - {"TOUCH"}
         ticks = ticks_for(step.ms)
         for name in list(run_ms):  # inputs not held now: the gap grows; enough neutral ends the run

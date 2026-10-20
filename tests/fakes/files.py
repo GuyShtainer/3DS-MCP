@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from threeds_mcp.files.ftpls import Listing
+from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files.service import SdFiles
 from threeds_mcp.files.vfile import checksum, escape, frame, unescape
 from threeds_mcp.server.facade import FileInfo, RunInfo
@@ -46,6 +47,12 @@ class FakeFiles:
 
     async def exists(self, path: str) -> bool:
         return path in self.files
+
+    async def exists_many(self, paths) -> list[bool]:
+        return [await self.exists(path) for path in paths]
+
+    def note_own_shot(self, stem: str) -> None:
+        self.own_shots.add(stem)
 
     async def delete_own_shot(self, stem: str) -> bool:
         if stem not in self.own_shots:
@@ -273,8 +280,7 @@ def build_sdfiles(rig: object, stub: FakeVFileStub, *, read_paths: tuple[str, ..
                   lister: FakeLister | None = None, record_reader=None, **extra) -> SdFiles:  # fmt: skip
     """A real ``SdFiles`` over the rig's fakes, talking to ``stub`` with no reconnect pause."""
     kwargs = dict(extra)
-    if record_reader is not None:
-        kwargs["record_reader"] = record_reader
+    kwargs["record_reader"] = record_reader if record_reader is not None else run_record_reader(rig.run)  # type: ignore[attr-defined]
     return SdFiles(
         "127.0.0.1", manifests=rig.manifests, run=rig.run, gdb=rig.gdb, calibration=rig.console.calibration,  # type: ignore[attr-defined]
         connect=stub.connect, read_paths=lambda: read_paths, lister=lister or FakeLister(), pause_s=0.0, **kwargs,

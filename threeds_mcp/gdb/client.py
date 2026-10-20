@@ -141,6 +141,8 @@ class ReadStamp:
 
 
 Connector = Callable[[str, int], Awaitable[anyio.abc.ByteStream]]
+EventHook = Callable[[str, str], None]  # (event, manifest name): "link_lost" / "process_changing" (wiring)
+BootHook = Callable[[str, str], None]  # (manifest name, boot.txt text): the wiring refreshes the readable regions
 
 
 async def _tcp_connect(host: str, port: int) -> anyio.abc.ByteStream:
@@ -162,8 +164,12 @@ class GdbClient:
         port: int = GDB_PORT,
         reconnect_pause_s: float = RECONNECT_PAUSE_S,
         connector: Connector | None = None,
+        on_event: EventHook | None = None,
+        on_boot: BootHook | None = None,
     ) -> None:
         self._host = host
+        self._on_event = on_event
+        self._on_boot = on_boot
         self._port = port
         self._calibration = calibration
         self._manifests = manifests
@@ -182,6 +188,7 @@ class GdbClient:
         self.connections = 0
         self.last_read: ReadStamp | None = None
         self.unconfirmed_halt: str | None = None  # set when a CANCEL left a halt that no reply confirmed as resumed (the gate must latch)
+        self.unconfirmed_halts = 0  # how many times unconfirmed_halt was set: the gate latches when it grows during a call
 
     # ---- small helpers --------------------------------------------------------------------------
     @property
@@ -213,6 +220,12 @@ class GdbClient:
         if len(matches) > 1:
             raise Refused(Reason.BAD_ARGUMENT, f"{len(matches)} processes are called {name}: the target is ambiguous, nothing was attached")
         return matches[0] if matches else None
+
+    def _event(self, event: str, name: str = "") -> None:
+        """Tell the wiring (``on_event``): ``link_lost`` when a live connection is found dead, ``process_changing``
+        before a kill or launch (the old process's addresses must not stay readable)."""
+        if self._on_event is not None:
+            self._on_event(event, name)
 
     # ---- connection -------------------------------------------------------------------------------
     async def _drop(self) -> None:
@@ -290,6 +303,8 @@ class GdbClient:
                 return conn, [ProcessInfo(pid, name) for pid, name in parse_processes(text)]
             except (RspError, OSError) as exc:
                 await self._drop()
+                if reused and attempt == 1:
+                    self._event("link_lost")  # a connection that worked before is dead (a reboot looks like this)
                 if not (reused and attempt == 1):
                     raise GdbError(f"osdata failed: {exc}") from exc
         raise GdbError("osdata failed")  # pragma: no cover - the loop always returns or raises
@@ -306,6 +321,7 @@ class GdbClient:
                 if not await self._conn.peer_closed(EDGE_PROBE_S):
                     return self._check
                 await self._drop()  # the console went away (a reboot): the next check is a new one
+                self._event("link_lost")
             return await self._open()
 
     async def processes(self) -> list[ProcessInfo]:
@@ -327,6 +343,8 @@ class GdbClient:
             raise Refused(Reason.BAD_ARGUMENT, f"cannot read {path}: {type(exc).__name__}") from exc
         if "\n" not in text:
             raise GdbError(f"{path} has no complete (newline-terminated) line: the app may be mid-write, try again")
+        if self._on_boot is not None:
+            self._on_boot(manifest.name, text)  # the manifest registry re-resolves the regions from this boot.txt
         return parse_last_block(text)
 
     @staticmethod
@@ -393,6 +411,7 @@ class GdbClient:
         build_wanted = bool(manifest.build_id_symbol)
         budget = self._halt_budget(length, build_read=build_wanted)
         boot = await self._boot(manifest)
+        manifest = self.resolve_target(target)  # again: reading boot.txt refreshed the readable regions (wiring)
         address = self._address(manifest, boot, where, length)
         return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget)
 
@@ -487,6 +506,7 @@ class GdbClient:
                 return exc
             note = f"{name} may have been left halted: the detach could not be confirmed (socket closed)"
             self.unconfirmed_halt = note
+            self.unconfirmed_halts += 1
             return Unknown(Reason.INTERNAL, note) if isinstance(exc, Exception) else exc
 
     async def _halting(self, name: str, halt: _Halt, body: Callable[[], Awaitable[T]]) -> T:
@@ -650,6 +670,7 @@ class GdbClient:
         if normalise(name) not in self._owned:
             raise Refused(Reason.BAD_ARGUMENT, f"{name} was not attached or launched by this server")
         async with self._lock:
+            self._event("process_changing", manifest.name)
             await self._drop()
             conn, found = await self._list()
             match = self._unique(found, name)
@@ -704,6 +725,7 @@ class GdbClient:
         if manifest is None or manifest.title_id.upper() != TEST_APP_TITLE_ID:
             raise Refused(Reason.BAD_ARGUMENT, "the test app has no manifest with the expected title id")
         async with self._lock:
+            self._event("process_changing", manifest.name)
             await self._drop()
             conn, found = await self._list()
             if self._unique(found, TEST_APP_NAME) is not None:
@@ -746,6 +768,7 @@ class GdbClient:
         self._require_flag("gdb_attach")
         manifest = self.resolve_target(TEST_APP_NAME)
         boot = await self._boot(manifest)
+        manifest = self.resolve_target(TEST_APP_NAME)  # again: reading boot.txt refreshed the readable regions (wiring)
         frame_symbol = manifest.frame_symbol or "g_frame"
         build = self._build_check(manifest, boot)
         budget = self._halt_budget(8, build_read=build is not None)

@@ -223,3 +223,21 @@ def test_tty_keys_read_single_keypresses_and_restore_the_terminal():
     finally:
         os.close(master)
         os.close(slave)
+
+
+def test_close_closes_open_client_connections_and_unbinds(live):
+    """A real shutdown must not leave a client thinking it is still connected (or bound)."""
+    idle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # connected, never said hello
+    idle.connect(str(live.server.path))
+    helloed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    helloed.connect(str(live.server.path))
+    helloed.sendall(json.dumps({"op": "hello", "pid": os.getpid(), "name": "t", "code": "c"}).encode() + b"\n")
+    helloed.settimeout(3)
+    assert json.loads(helloed.recv(65536))["ok"]
+    assert wait_until(lambda: len(live.server._conns) == 2)
+    live.server.close()
+    for sock in (idle, helloed):
+        sock.settimeout(3)
+        assert sock.recv(65536) == b""  # EOF: the server closed it
+        sock.close()
+    assert wait_until(lambda: not live.server._clients and not live.server._conns)
