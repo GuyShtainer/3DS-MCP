@@ -39,6 +39,8 @@ from threeds_mcp.files.records import OwnRecords, RecordReader
 from threeds_mcp.files.vfile import (
     ERRNO_EISDIR,
     ERRNO_ENOENT,
+    O_RDONLY,
+    READ_CHUNK,
     RECONNECT_PAUSE_S,
     RspError,
     VFileClient,
@@ -305,6 +307,75 @@ class SdFiles:
             raise self._transport_failed("get", exc) from exc
         except _TRANSPORT as exc:
             raise self._transport_failed("get", exc) from exc
+
+    # ---- ranged read and stat size (the save copy, PLAN 5.6) ----------------------------------
+    async def stat_size(self, path: str) -> int | None:
+        """The vFile ``stat`` size of ``path`` (advisory, never an allowance); None when it does not exist."""
+        canon = self._canon(path)
+        await self.records.refresh()
+        if not self.policy.can_stat(canon):
+            raise self._deny(canon, "stat")
+        return await self._thread(self._stat_size_sync, canon)
+
+    def _stat_size_sync(self, canon: str) -> int | None:
+        meter = self._meter()
+        try:
+            with self._metered(meter) as client:
+                found = client.stat(canon)
+        except TimedOut:
+            self.close()
+            raise FilesFailed("stat passed the 30 s transfer limit", Reason.DEADLINE) from None
+        except (*_TRANSPORT, VFileError) as exc:
+            raise self._transport_failed("stat", exc) from exc
+        if not found.exists:
+            return None
+        if found.is_dir:
+            raise FilesFailed(f"{canon} is a directory")
+        return found.size
+
+    async def read_chunk(self, path: str, offset: int, count: int) -> bytes:
+        """Read up to ``count`` bytes of ``path`` from ``offset`` in ONE transfer (its own meter: cap and 30 s).
+
+        ``count`` must not exceed the transfer cap. A result shorter than ``count`` means the end of the file.
+        """
+        canon = self._canon(path)
+        if offset < 0 or count < 0:
+            raise Refused(Reason.BAD_ARGUMENT, "read_chunk needs a non-negative offset and count")
+        if count > self.cap_bytes:
+            raise Refused(Reason.BAD_ARGUMENT, f"read_chunk of {count} bytes is over the transfer cap of {self.cap_bytes} bytes")
+        await self.records.refresh()
+        if not self.policy.can_read(canon):
+            raise self._deny(canon, "read_chunk")
+        return await self._thread(self._read_chunk_sync, canon, offset, count)
+
+    def _read_chunk_sync(self, canon: str, offset: int, count: int) -> bytes:
+        meter = self._meter()
+        try:
+            with self._metered(meter) as client:
+                fd = client.open(canon, O_RDONLY)
+                try:
+                    out = bytearray()
+                    while len(out) < count:
+                        piece = client.pread(fd, min(READ_CHUNK, count - len(out)), offset + len(out))
+                        if not piece:
+                            break
+                        meter(len(piece))
+                        out += piece
+                    return bytes(out)
+                finally:
+                    client._close_quietly(fd)  # noqa: SLF001 - the client's own close-and-drop rule
+        except TooLarge:
+            self.close()
+            raise FilesFailed("read_chunk moved more than the transfer cap") from None
+        except TimedOut:
+            self.close()
+            raise FilesFailed(f"read_chunk of {canon} passed the 30 s transfer limit", Reason.DEADLINE) from None
+        except VFileError as exc:
+            if exc.op == "open" and exc.errno == ERRNO_ENOENT:
+                raise FileNotFoundError(canon) from None
+            raise self._transport_failed("read_chunk", exc) from exc
+        except _TRANSPORT as exc:
+            raise self._transport_failed("read_chunk", exc) from exc
 
     # ---- put -----------------------------------------------------------------------------
     async def put(self, path: str, data: bytes) -> FileInfo:

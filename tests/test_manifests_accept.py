@@ -127,7 +127,7 @@ async def test_size_change_re_pends_but_an_address_change_does_not(tmp_path: Pat
 async def test_comment_and_formatting_change_do_not_re_pend(tmp_path: Path) -> None:
     reg = make(tmp_path)
     await reg.accept("myapp", FakeGuard())
-    rewrite(tmp_path, "# new comment\ntitle = 'Renamed'\nsave_size = 9\n" + BASE.replace("\n", "\n\n"))
+    rewrite(tmp_path, "# new comment\ntitle = 'Renamed'\n" + BASE.replace("\n", "\n\n"))
     reg.reload()
     assert reg.get("myapp") is not None and reg.pending() == []
 

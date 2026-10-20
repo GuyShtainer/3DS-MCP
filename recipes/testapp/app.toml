@@ -14,6 +14,12 @@ writable = ["sdmc:/3ds-mcp/testapp/"]
 save_size = 0
 saves = []
 
+# Route K (n3ds_close) may kill it: it only counts and writes its own logs, so a kill loses nothing.
+kill_safe = true
+
+# The test app writes a build id into boot.txt, which proves an install (other apps default to FBI's notify).
+install_proof = "build_id"
+
 # Files a run pulls back from the console.
 logs = [
   "sdmc:/3ds-mcp/testapp/boot.txt",

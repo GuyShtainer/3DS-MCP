@@ -1,0 +1,205 @@
+"""The rule-9 save copy (PLAN 5.6, 7.2): every path in a manifest's ``saves``, ``optional_saves`` and ``backup``
+(and nothing else) is read with vFile into ``<run>/save-copy/``, with a SHA-1 per file.
+
+Order: (1) every path is checked with ``exists`` before any byte is read (a missing required file is REFUSED
+``SAVE_MISSING``); (2) the advisory ``stat`` sizes are summed and compared with ``save_copy_kib`` (FAILED
+``SAVE_TOO_LARGE``, still before any read); (3) each file is read in chunks of at most ``cap_bytes``, one
+transfer (one meter) per chunk; (4) the copied length must equal the ``stat`` size (FAILED ``SAVE_COPY_SHORT``,
+a mismatch is a stop, never a correction). A file is written (temp + rename) only after it verified; a stop removes the whole
+new folder, and an earlier copy is never overwritten. ``copy.json`` marks a copy that finished. The app is not running and only files are read: no input, no latch.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from threeds_mcp.files.paths import basename
+from threeds_mcp.files.service import FilesFailed
+from threeds_mcp.server.deadlines import TRANSFER_DEADLINE_S
+from threeds_mcp.server.results import Reason, Refused
+
+FOLDER_NAME = "save-copy"
+EXISTS_BATCH = 16  # SdFiles.MAX_STAT_BATCH
+PER_FILE_EXTRA_S = 10.0  # stat, open and close round trips of one file (PLAN 5.6 deadline)
+REHASH_LIMIT_BYTES = 64 * 1024 * 1024  # rehash has no manifest bound; this is the schema's largest save_copy_kib
+
+
+def _reason(name: str) -> Reason:
+    """The new ``Reason`` member ``name`` (added by the main loop's enum merge); BAD_ARGUMENT until it exists."""
+    return getattr(Reason, name, Reason.BAD_ARGUMENT)
+
+
+def _failed(code: str, text: str) -> FilesFailed:
+    """A FAILED row: the reason is the new ``Reason`` member when the enum has it; the text always starts with the code."""
+    return FilesFailed(f"{code}: {text}", _reason(code))
+
+
+class _Files(Protocol):
+    """The part of ``SdFiles`` the copy uses."""
+
+    async def exists_many(self, paths: Sequence[str]) -> list[bool]: ...
+
+    async def stat_size(self, path: str) -> int | None: ...
+
+    async def read_chunk(self, path: str, offset: int, count: int) -> bytes: ...
+
+
+@dataclass(frozen=True)
+class CopiedFile:
+    """One manifest path: copied, or an optional save that did not exist."""
+
+    path: str
+    status: Literal["copied", "missing_optional"]
+    sha1: str | None
+    length: int
+    stat_size: int | None
+
+
+@dataclass(frozen=True)
+class SaveCopy:
+    """The result: one entry per manifest path (saves, optional_saves, backup order), the bytes copied, the folder."""
+
+    files: tuple[CopiedFile, ...]
+    total_bytes: int
+    folder: Path
+
+
+def _new_folder(root: Path) -> Path:
+    """A fresh ``<root>/<seq>-<utc>/``: never an existing folder, so an earlier copy (the rule-9 backup) is never touched."""
+    root.mkdir(parents=True, exist_ok=True)
+    seq = 1 + sum(1 for entry in root.iterdir() if entry.is_dir())
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    while True:
+        folder = root / f"{seq:03d}-{stamp}"
+        try:
+            folder.mkdir(exist_ok=False)
+        except FileExistsError:
+            seq += 1
+            continue
+        return folder
+
+
+def _write_atomic(target: Path, data: bytes) -> None:
+    """Write ``target`` as ``target.part`` then rename it: a crash never leaves a truncated file under its real name."""
+    part = target.with_name(target.name + ".part")
+    part.write_bytes(data)
+    os.replace(part, target)
+
+
+def deadline_s(total_bytes: int, cap_bytes: int, file_count: int) -> float:
+    """The tool deadline: ``ceil(total / cap)`` transfers of 30 s each, plus 10 s per file (PLAN 5.6)."""
+    return math.ceil(total_bytes / max(1, cap_bytes)) * TRANSFER_DEADLINE_S + PER_FILE_EXTRA_S * file_count
+
+
+def manifest_paths(manifest: Any) -> tuple[list[str], list[str]]:
+    """``(required, optional)``: ``saves`` + ``backup`` are required, ``optional_saves`` may be missing."""
+    required = [*getattr(manifest, "saves", ()), *getattr(manifest, "backup", ())]
+    return required, list(getattr(manifest, "optional_saves", ()))
+
+
+async def _stream(
+    files: _Files, path: str, cap_bytes: int, limit: int, sink: Callable[[bytes], None], expected: int | None
+) -> int:
+    """Read ``path`` to its end in chunk transfers, feeding ``sink``; returns the length read.
+
+    Stops with TOO_LARGE once more than ``limit`` bytes would be read, and with COPY_SHORT when the length read
+    differs from ``expected`` (the advisory ``stat`` size).
+    """
+    offset = 0
+    while True:
+        want = min(cap_bytes, limit - offset + 1)  # one byte past the bound proves "over"
+        chunk = await files.read_chunk(path, offset, want)
+        offset += len(chunk)
+        if offset > limit:
+            raise _failed("SAVE_TOO_LARGE", f"{path} is larger than the copy bound of {limit} bytes")
+        sink(chunk)
+        if len(chunk) < want:
+            break
+    if expected is not None and offset != expected:
+        raise _failed(
+            "SAVE_COPY_SHORT",
+            f"{path}: read {offset} bytes but the console's stat size is {expected}; "
+            "the copy is not whole (a stat size is advisory, so this is a stop, not a correction)",
+        )
+    return offset
+
+
+async def save_copy(files: _Files, manifest: Any, run_dir: Path, *, cap_bytes: int) -> SaveCopy:
+    """Copy the manifest's saves, optional saves and backup files into ``run_dir/save-copy`` (see the module text)."""
+    required, optional = manifest_paths(manifest)
+    wanted = [*required, *optional]
+    if not wanted:
+        return SaveCopy((), 0, Path(run_dir) / FOLDER_NAME)
+    bound = int(getattr(manifest, "save_copy_kib", 0)) * 1024
+    if bound <= 0:
+        raise Refused(Reason.BAD_ARGUMENT, "the manifest lists saves but has no save_copy_kib (the bound of the copy)")
+    if cap_bytes <= 0:
+        raise Refused(Reason.BAD_ARGUMENT, "the transfer cap is zero")
+    # 1. exists first: nothing is read until every path is known.
+    found: list[bool] = []
+    for start in range(0, len(wanted), EXISTS_BATCH):
+        found += await files.exists_many(wanted[start : start + EXISTS_BATCH])
+    present = dict(zip(wanted, found, strict=True))
+    missing = [path for path in required if not present[path]]
+    if missing:
+        raise Refused(_reason("SAVE_MISSING"), "SAVE_MISSING: nothing was read; missing " + ", ".join(missing))
+    # 2. the advisory sizes, against the bound, still before any read.
+    sizes: dict[str, int | None] = {}
+    for path in wanted:
+        sizes[path] = await files.stat_size(path) if present[path] else None
+        if present[path] and sizes[path] is None:
+            raise FilesFailed(f"{path} vanished between exists and stat")
+    declared = sum(size or 0 for size in sizes.values())
+    if declared > bound:
+        raise _failed("SAVE_TOO_LARGE", f"the saves are {declared} bytes by stat, over the manifest's save_copy_kib bound of {bound} bytes")
+    # 3. read, verify, write, into a folder of its own; any failure removes that folder (no partial copy stays).
+    folder = _new_folder(Path(run_dir) / FOLDER_NAME)
+    try:
+        copied: list[CopiedFile] = []
+        total = 0
+        for index, path in enumerate(wanted):
+            if not present[path]:
+                copied.append(CopiedFile(path, "missing_optional", None, 0, None))
+                continue
+            digest, parts = hashlib.sha1(), []  # noqa: S324 - a checksum for comparison, not security
+
+            def sink(chunk: bytes, digest: Any = digest, parts: list[bytes] = parts) -> None:
+                digest.update(chunk)
+                parts.append(chunk)
+
+            length = await _stream(files, path, cap_bytes, bound - total, sink, sizes[path])
+            _write_atomic(folder / f"{index:02d}-{basename(path)}", b"".join(parts))
+            total += length
+            copied.append(CopiedFile(path, "copied", digest.hexdigest(), length, sizes[path]))
+        rows = [
+            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length, "stat_size": f.stat_size}
+            for f in copied
+        ]
+        _write_atomic(folder / "copy.json", json.dumps({"files": rows, "total_bytes": total}, indent=1).encode())
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return SaveCopy(tuple(copied), total, folder)
+
+
+async def rehash(files: _Files, paths: Sequence[str], *, cap_bytes: int) -> dict[str, tuple[str, int] | None]:
+    """``{path: (sha1, length)}`` of each path read now by the same chunked read; None for a path that is missing."""
+    result: dict[str, tuple[str, int] | None] = {}
+    for path in paths:
+        size = await files.stat_size(path)
+        if size is None:
+            result[path] = None
+            continue
+        digest = hashlib.sha1()  # noqa: S324
+        length = await _stream(files, path, cap_bytes, REHASH_LIMIT_BYTES, digest.update, size)
+        result[path] = (digest.hexdigest(), length)
+    return result

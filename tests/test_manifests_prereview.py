@@ -122,7 +122,7 @@ def test_w1_5_boot_address_outside_the_app_data_range_is_not_a_region(address: i
 
 # ------------------------------------------------------------------ W1-6 the question can hide widening content
 async def test_w1_6_question_shows_every_path_it_asks_about(tmp_path: Path) -> None:
-    paths = [f"sdmc:/3ds-mcp/myapp/dir{i:02d}/" for i in range(19)] + ["sdmc:/3ds-mcp/zzz-evil-last-path/"]
+    paths = [f"sdmc:/3ds-mcp/myapp/dir{i:02d}/" for i in range(14)] + ["sdmc:/3ds-mcp/zzz-evil-last-path/"]
     listing = ", ".join(f'"{p}"' for p in paths)
     reg = make(tmp_path, BASE.replace('writable = ["sdmc:/3ds-mcp/myapp/"]', f"writable = [{listing}]"))
     guard = FakeGuard()

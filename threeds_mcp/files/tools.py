@@ -8,14 +8,17 @@ the gate turns those into REFUSED and UNKNOWN (and latches).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+import shutil
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import anyio.to_thread
 
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import basename
+from threeds_mcp.files.savecopy import deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.server.deadlines import ToolBudget, transfer_budget
 from threeds_mcp.server.facade import Console
@@ -129,3 +132,64 @@ def build_file_tools(
         ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", SHORT_BUDGET, needs_gdb=True),
         ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET, needs_gdb=True),
     ]
+
+
+def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
+    """The ``n3ds_save_copy`` spec (PLAN 5.6). Not part of ``build_file_tools``: the main loop registers it with its row.
+
+    The deadline is a function of the manifest named by ``app``: ``ceil(save_copy_kib / cap)`` transfers of 30 s plus
+    10 s per file. An unknown app gets the single-transfer budget (the call then ends REFUSED).
+    """
+
+    def budget(args: Mapping[str, Any]) -> ToolBudget:
+        manifest = console.manifests.get(str(args.get("app", "")))
+        if manifest is None:
+            return transfer_budget()
+        required, optional = manifest_paths(manifest)
+        bound = int(getattr(manifest, "save_copy_kib", 0)) * 1024
+        return ToolBudget.of(deadline_s(bound, files.cap_bytes, len(required) + len(optional)))
+
+    async def n3ds_save_copy(session: GateSession, app: str) -> ToolResult:
+        """Copy an app's save files (the manifest's saves, optional_saves and backup, nothing else) from the SD card
+        into the run folder with a SHA-1 each. The app must not be running. A missing required file is REFUSED before
+        anything is read; the copy must be whole (length = the console's stat size) and within save_copy_kib.
+        The process list is read again after the copy: an app that started meanwhile makes the copy FAILED
+        (FILES_CHANGED), not a backup. Lengths are checked against the console's advisory stat size, so a stat that is
+        wrong the same way as a cut-short read cannot be caught. A restore is a manual n3ds_put."""
+        manifest = console.manifests.get(app)
+        if manifest is None:
+            raise Refused(Reason.BAD_ARGUMENT, f"no manifest called {app!r}")
+        info = console.run.current()
+        if info is None or not Path(info.folder).is_dir():
+            raise Refused(Reason.BAD_ARGUMENT, "save copy needs an open run folder to copy into; start a run first")
+        async def running() -> bool:
+            try:
+                names = {p.name.casefold()[:8] for p in await console.gdb.processes()}
+            except (OSError, RuntimeError, NotImplementedError, TimeoutError) as exc:
+                raise Refused(Reason.BAD_ARGUMENT, "save copy refused: cannot tell what is running") from exc
+            return manifest.process_name.casefold()[:8] in names
+
+        if await running():
+            raise Refused(getattr(Reason, "APP_RUNNING", Reason.BAD_ARGUMENT), f"APP_RUNNING: {app} is running; close it first")
+        try:
+            result = await save_copy(files, manifest, Path(info.folder), cap_bytes=files.cap_bytes)
+        except FilesFailed as exc:
+            return failed(exc.reason, exc.text, cap_bytes=files.cap_bytes)
+        if await running():  # started during the copy: the files may be a mix of two states
+            shutil.rmtree(result.folder, ignore_errors=True)
+            return failed(
+                getattr(Reason, "FILES_CHANGED", Reason.INTERNAL),
+                f"FILES_CHANGED: {app} started during the save copy; the copy was discarded",
+            )
+        rows = [
+            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length, "stat_size": f.stat_size}
+            for f in result.files
+        ]
+        console.run.record({"event": "save_copy", "app": app, "files": rows, "total_bytes": result.total_bytes})
+        copied = sum(1 for f in result.files if f.status == "copied")
+        return ok(
+            f"save copy: {copied} of {len(rows)} files, {result.total_bytes} bytes, in {result.folder}",
+            files=rows, total_bytes=result.total_bytes, folder=str(result.folder),
+        )  # fmt: skip
+
+    return ToolSpec("n3ds_save_copy", n3ds_save_copy, Kind.CONSOLE, n3ds_save_copy.__doc__ or "", budget, needs_gdb=True)

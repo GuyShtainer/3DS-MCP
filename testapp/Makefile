@@ -130,13 +130,35 @@ all: $(BUILD)
 # against `nm` of the ELF that built the installed .cia. Clean tree: <git short hash>-<commit time, UTC>,
 # stable across `make` and `make cia`. Dirty tree: <hash>+dirty-<now>. No git (rev-parse failed, so no dirty test): nogit-<now>. The file is only
 # rewritten when its content changes, so an unchanged id does not relink.
+# Override (Phase 2, a second build with a different id for an install test): `make BUILD_ID=<hex>` (or `make cia
+# BUILD_ID=<hex>`) uses it verbatim as g_build_id. It must be EXACTLY 12 lower-case hex digits; make checks that
+# itself, before any shell sees the value, and stops otherwise. Not set (the default): the git-derived id above.
+ifneq ($(BUILD_ID),)
+bid_hex := 0 1 2 3 4 5 6 7 8 9 a b c d e f
+bid_rest := $(BUILD_ID)
+$(foreach c,$(bid_hex),$(eval bid_rest := $$(subst $(c),,$$(bid_rest))))
+# one character per word: put a space after every hex digit, then count the words
+bid_s := $(BUILD_ID)
+$(foreach c,$(bid_hex),$(eval bid_s := $$(subst $(c),$(c) ,$$(bid_s))))
+ifneq ($(words $(BUILD_ID)),1)
+$(error BUILD_ID must be exactly 12 lower-case hex digits)
+endif
+ifneq ($(strip $(bid_rest)),)
+$(error BUILD_ID must be exactly 12 lower-case hex digits)
+endif
+ifneq ($(words $(bid_s)),12)
+$(error BUILD_ID must be exactly 12 lower-case hex digits)
+endif
+endif
+
 $(BUILD):
 	@mkdir -p $@
-	@if h=$$(git -C $(CURDIR) rev-parse --short HEAD 2>/dev/null); then \
+	@if [ -n "$(BUILD_ID)" ]; then id="$(BUILD_ID)"; \
+	else if h=$$(git -C $(CURDIR) rev-parse --short HEAD 2>/dev/null); then \
 	  if git -C $(CURDIR) diff --quiet HEAD 2>/dev/null; then \
 	    id="$$h-$$(TZ=UTC git -C $(CURDIR) log -1 --format=%cd --date=format-local:%Y%m%dT%H%M%SZ)"; \
 	  else id="$$h+dirty-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; \
-	else id="nogit-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; \
+	else id="nogit-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; fi; \
 	printf 'const char g_build_id[] = "%s";\n' "$$id" > $@/build_id.c.new; \
 	if cmp -s $@/build_id.c.new $@/build_id.c; then rm -f $@/build_id.c.new; else mv $@/build_id.c.new $@/build_id.c; fi
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile

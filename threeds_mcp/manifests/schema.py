@@ -44,12 +44,33 @@ WIDENING_FIELDS = (
     "symbols",
     "build_id_symbol",
     "frame_symbol",
+    # Phase 2 (PLAN 5, 8.5): what the install, launch and close tools may do with the app.
+    "save_size",
+    "kill_safe",
+    "backup",
+    "transient",
+    # Review E-2: these two decide what the server copies to the host (read scope), so editing them must re-pend.
+    "optional_saves",
+    "save_copy_kib",
 )
 
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
-     "symbols", "symbol", "build_id_symbol", "frame_symbol"}  # fmt: skip
+     "symbols", "symbol", "build_id_symbol", "frame_symbol",
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms"}  # fmt: skip
 )
+# build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
+# fbi_notify: FBI's own "Install finished." notify is the proof (any app; the default). Code reads were dropped (Guy).
+_INSTALL_PROOF = frozenset({"build_id", "fbi_notify"})
+MAX_SAVE_COPY_KIB = 64 * 1024  # 64 MiB of save copy at most
+MAX_BOOT_MS = 120_000
+MAX_QUIET_MS = 60_000
+# Entries of these lists are read or checked by the server; a game image or install file is never one of them.
+_IMAGE_EXTENSIONS = (
+    ".nds", ".gba", ".gb", ".gbc", ".3ds", ".cci", ".cia", ".3dsx", ".app", ".cxi", ".elf", ".dsi", ".srl",
+    ".sfc", ".smc", ".z64", ".n64", ".v64", ".nes", ".sms", ".gg", ".rom", ".zip", ".7z", ".rar", ".nsp", ".xci",
+)  # fmt: skip
+_NO_IMAGE_LISTS = ("saves", "optional_saves", "logs", "backup", "transient")
 _SYMBOL_KEYS = frozenset({"size", "address"})
 _MEDIA = frozenset({"sdmc", "gamecard"})
 _TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
@@ -89,6 +110,14 @@ class ManifestModel:
     symbols: tuple[SymbolSpec, ...]
     build_id_symbol: str
     frame_symbol: str
+    kill_safe: bool = False
+    save_copy_kib: int = 0
+    optional_saves: tuple[str, ...] = ()
+    backup: tuple[str, ...] = ()
+    transient: tuple[str, ...] = ()
+    install_proof: str = "fbi_notify"
+    boot_ms: int = 6000
+    quiet_ms: int = 0
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -162,6 +191,21 @@ def _paths(table: dict[str, Any], key: str, *, allow_list: bool) -> tuple[str, .
     return tuple(result)
 
 
+def _refuse_images(lists: dict[str, tuple[str, ...]]) -> None:
+    """A game image or install file is never read or checked: refuse it in every list the server touches."""
+    for key in _NO_IMAGE_LISTS:
+        for path in lists[key]:
+            if path.rstrip("/").casefold().endswith(_IMAGE_EXTENSIONS):
+                raise ManifestError(f"key {key!r}: {_shown(path)} is a game image or install file; those are never read")
+
+
+def _bounded_int(table: dict[str, Any], key: str, default: int, low: int, high: int) -> int:
+    value = _expect(table, key, int, default=default)
+    if not low <= value <= high:
+        raise ManifestError(f"{key} must be {low} to {high}")
+    return value
+
+
 def _symbols(table: dict[str, Any]) -> tuple[SymbolSpec, ...]:
     names = _expect(table, "symbols", list, default=[])
     tables = _expect(table, "symbol", dict, default={})
@@ -208,7 +252,7 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
     snapshot: dict[str, Any] = {}
     for key in WIDENING_FIELDS:
         value = model[key]
-        if key in ("writable", "logs", "saves"):
+        if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
             value = sorted(value, key=lambda p: p.casefold())
         elif key == "symbols":
             value = {s.name: {"size": s.size} for s in sorted(value, key=lambda s: s.name)}
@@ -255,6 +299,31 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
     save_size = _expect(table, "save_size", int, default=0)
     if not 0 <= save_size <= MAX_SAVE_SIZE:
         raise ManifestError(f"save_size must be 0 to {MAX_SAVE_SIZE}")
+    kill_safe = _expect(table, "kill_safe", bool, default=False)
+    install_proof = _expect(table, "install_proof", str, default="fbi_notify")
+    if install_proof == "code_match":
+        raise ManifestError("install_proof 'code_match' no longer exists (code reads were dropped); use 'fbi_notify' or 'build_id'")
+    if install_proof not in _INSTALL_PROOF:
+        raise ManifestError("install_proof must be 'build_id' or 'fbi_notify'")
+    boot_ms = _bounded_int(table, "boot_ms", 6000, 100, MAX_BOOT_MS)
+    quiet_ms = _bounded_int(table, "quiet_ms", 0, 0, MAX_QUIET_MS)
+    lists = {
+        "saves": _paths(table, "saves", allow_list=True),
+        "optional_saves": _paths(table, "optional_saves", allow_list=True),
+        "backup": _paths(table, "backup", allow_list=True),
+        "transient": _paths(table, "transient", allow_list=True),
+        "logs": _paths(table, "logs", allow_list=False),
+    }
+    _refuse_images(lists)
+    copied = [path for key in ("saves", "optional_saves", "backup") for path in lists[key]]
+    if len({path.casefold() for path in copied}) != len(copied):
+        raise ManifestError("saves, optional_saves and backup list the same path twice")
+    if "save_copy_kib" in table or copied:
+        save_copy_kib = _bounded_int(table, "save_copy_kib", 0, 1, MAX_SAVE_COPY_KIB) if "save_copy_kib" in table else 0
+        if copied and save_copy_kib == 0:
+            raise ManifestError("save_copy_kib is required when saves, optional_saves or backup is non-empty")
+    else:
+        save_copy_kib = 0
     symbols = _symbols(table)
     declared = {s.name for s in symbols}
     fields: dict[str, Any] = {
@@ -263,11 +332,17 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "media": media,
         "combo_inert": combo_inert,
         "writable": _paths(table, "writable", allow_list=True),
-        "logs": _paths(table, "logs", allow_list=False),
-        "saves": _paths(table, "saves", allow_list=True),
+        "logs": lists["logs"],
+        "saves": lists["saves"],
         "symbols": symbols,
         "build_id_symbol": _symbol_ref(table, "build_id_symbol", "g_build_id", declared),
         "frame_symbol": _symbol_ref(table, "frame_symbol", "g_frame", declared),
+        "save_size": save_size,
+        "kill_safe": kill_safe,
+        "backup": lists["backup"],
+        "transient": lists["transient"],
+        "optional_saves": lists["optional_saves"],
+        "save_copy_kib": save_copy_kib,
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -279,10 +354,13 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
     if is_id and not may_claim_test_app:
         raise ManifestError("only a manifest in the repo's recipes/ may claim the test app's identity")
     snapshot = _widening_snapshot(fields)
-    full = {**snapshot, "title": title, "save_size": save_size}
+    full = {
+        **snapshot, "title": title, "install_proof": install_proof, "boot_ms": boot_ms, "quiet_ms": quiet_ms,
+    }
     return ManifestModel(
-        name=name, title=title, save_size=save_size, digest=_digest(full), widening_digest=_digest(snapshot),
-        widening=snapshot, **fields,
+        name=name, title=title,
+        install_proof=install_proof, boot_ms=boot_ms, quiet_ms=quiet_ms, digest=_digest(full),
+        widening_digest=_digest(snapshot), widening=snapshot, **fields,
     )  # fmt: skip
 
 

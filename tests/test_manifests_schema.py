@@ -125,11 +125,11 @@ def test_symbol_refs_must_be_declared() -> None:
 
 
 # ---------------------------------------------------------------- digests
-def test_widening_digest_ignores_comments_formatting_order_title_and_save_size() -> None:
+def test_widening_digest_ignores_comments_formatting_order_and_title() -> None:
     a = ok(BASE)
-    b = ok("# a comment\ntitle = 'Other Name'\nsave_size = 5\n" + BASE.replace("\n", "\n\n"))
+    b = ok("# a comment\ntitle = 'Other Name'\nboot_ms = 9000\n" + BASE.replace("\n", "\n\n"))
     assert a.widening_digest == b.widening_digest
-    assert a.digest != b.digest  # title / save_size are in the full digest
+    assert a.digest != b.digest  # title / boot_ms are in the full digest
     c = ok("# only a comment\n" + BASE)
     assert c.digest == a.digest
     d = ok(BASE.replace('logs = ["sdmc:/3ds-mcp/myapp/log.txt"]', 'logs = ["sdmc:/3ds-mcp/myapp/log.txt"]\nsaves = []'))
@@ -145,7 +145,7 @@ def test_widening_digest_ignores_comments_formatting_order_title_and_save_size()
         ("process_name = \"MYAPP\"", "process_name = \"MYAPQ\""),
         ("000400000F3DE701", "000400000F3DE702"),
         ("symbols = [\"g_frame\"]", "symbols = [\"g_frame\"]\ncombo_inert = true"),
-        ("symbols = [\"g_frame\"]", "symbols = [\"g_frame\"]\nsaves = [\"sdmc:/3ds-mcp/x/save.sav\"]"),
+        ("symbols = [\"g_frame\"]", "symbols = [\"g_frame\"]\nsaves = [\"sdmc:/3ds-mcp/x/save.sav\"]\nsave_copy_kib = 64"),
         ("symbols = [\"g_frame\"]", "symbols = [\"g_frame\"]\nmedia = \"gamecard\""),
     ],
 )  # fmt: skip
