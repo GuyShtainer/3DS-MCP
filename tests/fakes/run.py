@@ -31,3 +31,23 @@ class FakeRun:
 
     def record(self, entry: Mapping[str, Any]) -> None:
         self.entries.append(dict(entry))
+
+    def records(self, event: str) -> list[dict[str, Any]]:
+        """Like ``RunStore.records``: the recorded lines whose ``event`` matches (the fake trusts all of them)."""
+        return [dict(entry) for entry in self.entries if entry.get("event") == event]
+
+
+def crash(store: object) -> None:
+    """Simulate the death of the process that owns ``store``'s open run: the kernel drops its lock, nothing else.
+
+    The marker, the folder and the transcript stay exactly as a crash leaves them.
+    """
+    import os
+
+    fd = getattr(store, "_owner_fd", None)
+    if fd is not None:
+        os.close(fd)
+        store._owner_fd = None  # type: ignore[attr-defined]
+    sink = getattr(store, "_sink", None)
+    if sink is not None:
+        sink.close()

@@ -1,4 +1,4 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> | setup --claude-code | hook pretooluse``.
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> | setup --claude-code | unknowns [--clear] | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -55,6 +55,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("neutral", help="send three neutral packets straight to the console")
     sub.add_parser("stop", help="abort the guard (if up), then send neutral directly")
     sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
+    unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
+    unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
     setup = sub.add_parser("setup", help="write console.toml (--host) or the Claude Code hook entry (--claude-code)")
     setup.add_argument("--host", dest="setup_host", help="console IP")
     setup.add_argument("--claude-code", action="store_true", dest="claude_code",
@@ -78,6 +80,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "setup" and not (args.setup_host or args.host):
         print("3ds-mcp: setup needs --host <ip> or --claude-code", file=sys.stderr)
         return 2
+    if args.command == "unknowns":
+        from threeds_mcp.config import state_dir
+        from threeds_mcp.run.unknowns import run_unknowns
+
+        return run_unknowns(state_dir(), clear=args.clear, out=sys.stdout, stdin_tty=sys.stdin.isatty(),
+                            stdout_tty=sys.stdout.isatty(), ask=input)
     if args.command == "serve":
         from threeds_mcp.server.app import serve  # late: the SDK is heavy and only `serve` needs it
 
