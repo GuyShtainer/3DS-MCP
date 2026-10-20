@@ -404,9 +404,28 @@ def make_macro(probe: Probe, vclient: RspClient, app: AppMemory, *, combo_inert:
     return macro
 
 
+def foreign_package() -> str | None:
+    """Return why the probes must not run, or None: ``threeds_mcp`` must come from this probe's own tree.
+
+    The Phase 0 sittings run from their own worktree; a ``threeds_mcp`` installed from another tree (main, with
+    Phase 1 changes) would put untested guard and script code under the sitting.
+    """
+    import threeds_mcp
+
+    mine = Path(__file__).resolve().parents[2]
+    theirs = Path(threeds_mcp.__file__).resolve().parents[1]
+    if mine == theirs:
+        return None
+    return f"probe: threeds_mcp comes from {theirs}, not from this tree ({mine}); use this tree's venv. Nothing was sent."
+
+
 def run_probe(name: str, runner: Callable[[Probe], None], argv: list[str] | None, deps: Deps | None,
               description: str, add_args: Callable[[argparse.ArgumentParser], None] | None = None) -> int:
     """Parse arguments, run ``runner(probe)``, apply the stop rule on any failure, write the JSON."""
+    mismatch = foreign_package()
+    if mismatch:
+        print(mismatch, file=sys.stderr)
+        return 3
     parser = base_parser(description)
     if add_args:
         add_args(parser)

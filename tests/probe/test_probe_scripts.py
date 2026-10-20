@@ -372,3 +372,19 @@ def test_p08_needs_a_cleared_census(env):
     assert p08_fbi.main(env.argv("--stage", "launch"), env.deps()) == 1
     assert "no census result" in env.result("p08_fbi-launch")["outcome"]
     assert len(env.rig.guard.plays) == plays                      # not one key was sent
+
+
+def test_probes_refuse_a_threeds_mcp_from_another_tree(monkeypatch, tmp_path):
+    import threeds_mcp
+    from probe.scripts import _common
+
+    assert _common.foreign_package() is None
+    monkeypatch.setattr(threeds_mcp, "__file__", str(tmp_path / "other" / "threeds_mcp" / "__init__.py"))
+    assert "not from this tree" in _common.foreign_package()
+    assert _common.run_probe("x", lambda p: None, [], None, "x") == 3
+
+
+def test_guard_screen_names_its_version_and_tree():
+    from threeds_mcp import __version__, guard
+
+    assert guard.source_line().startswith(f"v{__version__} from ")

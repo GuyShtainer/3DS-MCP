@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from threeds_mcp import __version__
 from threeds_mcp.ir import neutral_packet
 from threeds_mcp.script import (
     ScriptError,
@@ -759,6 +760,11 @@ def install_signal_handlers(
     return uninstall
 
 
+def source_line() -> str:
+    """Return this guard's version and the folder it runs from (two trees may share the socket)."""
+    return f"v{__version__} from {Path(__file__).resolve().parent.parent}"
+
+
 def format_screen(engine: GuardEngine, handler: KeyHandler) -> str:
     """Return the guard window text (host, lease, playing, last actions, keys)."""
     status = engine.status()
@@ -767,6 +773,7 @@ def format_screen(engine: GuardEngine, handler: KeyHandler) -> str:
     lines = [
         BANNER,
         "",
+        f"guard   : {source_line()}, pid {os.getpid()}",
         f"console : {status['host']}",
         f"lease   : {lease_text}",
         f"playing : {'yes' if status['playing'] else 'no'}"
