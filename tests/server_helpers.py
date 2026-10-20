@@ -70,10 +70,10 @@ async def n3ds_t_read(session: GateSession) -> ToolResult:
 def console_specs(tight: ToolBudget | None = None) -> list[ToolSpec]:
     press_budget = tight or input_budget(100)
     return [
-        ToolSpec("n3ds_t_press", n3ds_t_press, Kind.CONSOLE, "test press", press_budget, inert_ok=True),
-        ToolSpec("n3ds_t_rawpress", n3ds_t_rawpress, Kind.CONSOLE, "test raw press", press_budget, inert_ok=True),
-        ToolSpec("n3ds_t_macro", n3ds_t_macro, Kind.CONSOLE, "test macro", input_budget(200), inert_ok=True),
-        ToolSpec("n3ds_t_read", n3ds_t_read, Kind.CONSOLE, "test read", ToolBudget.of(4.0), needs_gdb=True, inert_ok=True),
+        ToolSpec("n3ds_t_press", n3ds_t_press, Kind.CONSOLE, "test press", press_budget),
+        ToolSpec("n3ds_t_rawpress", n3ds_t_rawpress, Kind.CONSOLE, "test raw press", press_budget),
+        ToolSpec("n3ds_t_macro", n3ds_t_macro, Kind.CONSOLE, "test macro", input_budget(200)),
+        ToolSpec("n3ds_t_read", n3ds_t_read, Kind.CONSOLE, "test read", ToolBudget.of(4.0), needs_gdb=True),
     ]
 
 

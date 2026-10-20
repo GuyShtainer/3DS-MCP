@@ -22,6 +22,18 @@ from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 LOCK_FILE = "console.lock"
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # EPERM: it exists
+        return True
+    return True
+
+
 @dataclass(frozen=True)
 class LockHolder:
     """Who holds the lock."""
@@ -100,19 +112,20 @@ class MachineLock:
         if self._fd is not None:
             info = self._read_info(self._fd)
             return LockHolder(os.getpid(), os.getcwd(), info.since_wall if info else 0.0, True)
+        # Read the holder file WITHOUT taking the lock (probing with flock would briefly hold it and could
+        # make a starting server see a spurious holder). The holder truncates the file on release; a crash
+        # leaves a stale record, which a dead pid exposes.
         try:
-            fd = os.open(self.path, os.O_RDWR)
+            fd = os.open(self.path, os.O_RDONLY)
         except OSError:
             return None
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return self._read_info(fd) or LockHolder(0, "unknown", 0.0)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return None
+            info = self._read_info(fd)
         finally:
             os.close(fd)
+        if info is None or not _pid_alive(info.pid):
+            return None
+        return info
 
     @staticmethod
     def _read_info(fd: int) -> LockHolder | None:

@@ -9,9 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from threeds_mcp.script import Step
+
+if TYPE_CHECKING:
+    from threeds_mcp.server.gate import GateSession
 
 GUARD_PROTOCOL = 2  # the guard protocol this server speaks (lane K's guard reports it in status)
 
@@ -210,8 +213,9 @@ class ShotResult:
 class ScreensFacade(Protocol):
     """Screenshots and closed checks. Built by lane V."""
 
-    async def shot(self, which: Which, *, right_eye: bool = False) -> ShotResult:
-        """Run the screenshot macro (one critical section) for ``which`` screens."""
+    async def shot(self, session: GateSession, which: Which, *, right_eye: bool = False) -> ShotResult:
+        """Run the screenshot macro (one critical section) for ``which`` screens. Every play goes through
+        ``session.play`` (rechecks, ``played`` bookkeeping); a span that must finish uses ``session.shielded()``."""
         ...
 
 
@@ -348,6 +352,10 @@ class CalibrationFacade(Protocol):
     reason: str
     digest: str
 
+    def as_inert(self, reason: str) -> CalibrationFacade:
+        """An inert copy saying ``reason`` (used when the file is not confirmed)."""
+        ...
+
     def param(self, name: str) -> float:
         """Effective value of a parameter."""
         ...
@@ -376,8 +384,9 @@ class FenceVerdict:
 class FenceFacade(Protocol):
     """The sub-agent fence's server side. Built by lane H."""
 
-    async def consume(self, tool: str) -> FenceVerdict:
-        """Find an unconsumed ``allow`` record for ``tool`` (<= 5 s old), consume it, say so."""
+    async def consume(self, tool: str, tool_use_id: str | None = None) -> FenceVerdict:
+        """Find an unconsumed ``allow`` record for ``tool`` (<= 5 s old), consume it, say so. When the
+        request's ``_meta`` carried a tool-use id it is passed here and must match the record's id."""
         ...
 
     def hint(self) -> str:

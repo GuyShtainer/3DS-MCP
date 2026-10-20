@@ -10,6 +10,7 @@ client reports as a plain refusal (``False`` / "no").
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,32 @@ def _parse(line: bytes) -> dict[str, Any]:
     return reply
 
 
+def _finite_seconds(raw: object) -> float | None:
+    """A finite number of seconds, else None (NaN, infinity, huge ints, bools and strings are no lease)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        value = float(raw)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _latch_of(reply: dict[str, Any], protocol: int) -> str | None:
+    """Fail closed: only the literal JSON false/true is understood; anything else (absent, null, 1,
+    "yes") reads as latched. A protocol-1 guard has no latch concept, so its status is not read this way
+    (the gate refuses it as too old)."""
+    flag = reply.get("latched")
+    if flag is False:
+        return None
+    if flag is None and protocol < 2:
+        return None
+    reason = reply.get("latch_reason")
+    if flag is True:
+        return str(reason or "latched")
+    return str(reason or "latched (the guard's latched field was not true/false)")
+
+
 class AsyncGuard:
     """Talks to the guard's socket; ``hello_stream`` is the one connection kept open after ``hello``."""
 
@@ -87,14 +114,14 @@ class AsyncGuard:
             reply = await self._exchange({"op": "status"}, STATUS_TIMEOUT_S)
         except OSError as exc:
             return GuardStatus(reachable=False, error=str(exc))
-        lease = reply.get("lease_s")
-        latched = reply.get("latched") is True
+        raw_protocol = reply.get("protocol")
+        protocol = raw_protocol if isinstance(raw_protocol, int) and not isinstance(raw_protocol, bool) else 1
         return GuardStatus(
             reachable=True,
-            protocol=reply["protocol"] if isinstance(reply.get("protocol"), int) else 1,
+            protocol=protocol,
             bound=reply.get("bound") is True,
-            lease_s=float(lease) if isinstance(lease, (int, float)) and not isinstance(lease, bool) else None,
-            latch=str(reply.get("latch_reason") or "latched") if latched else None,
+            lease_s=_finite_seconds(reply.get("lease_s")),
+            latch=_latch_of(reply, protocol),
             playing=reply.get("playing") is True,
         )
 

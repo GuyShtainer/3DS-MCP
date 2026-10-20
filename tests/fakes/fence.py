@@ -17,12 +17,14 @@ class FakeFence:
         self.allow_all = allow_all
         self.records: Counter[str] = Counter()
         self.consumed: list[str] = []
+        self.ids: list[str | None] = []
         self.denied: list[str] = []
 
     def allow(self, tool: str, times: int = 1) -> None:
         self.records[tool] += times
 
-    async def consume(self, tool: str) -> FenceVerdict:
+    async def consume(self, tool: str, tool_use_id: str | None = None) -> FenceVerdict:
+        self.ids.append(tool_use_id)
         if self.records[tool] > 0:
             self.records[tool] -= 1
             self.consumed.append(tool)

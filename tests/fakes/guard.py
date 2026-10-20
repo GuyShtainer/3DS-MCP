@@ -40,6 +40,7 @@ class FakeGuard:
         self.hang: anyio.Event | None = None  # play waits on it (cancellation tests)
         self.on_play: PlayHook | None = None  # runs inside play #n (e.g. to set the latch mid-macro)
         self.play_s = 0.0                   # real sleep inside play
+        self.playing = False                # a play is in flight (the real guard answers 'busy')
         self.sockets_closed = 0             # one per play that ended, however it ended
         self.log: list[str] = []            # order of calls, for "no packet" assertions
 
@@ -47,7 +48,7 @@ class FakeGuard:
         self.log.append("status")
         if not self.reachable:
             return GuardStatus(reachable=False, error="guard unreachable")
-        return GuardStatus(True, self.protocol, self.bound, self.lease_s, self.latch_reason)
+        return GuardStatus(True, self.protocol, self.bound, self.lease_s, self.latch_reason, self.playing)
 
     async def hello(self, *, pid: int, name: str, code: str) -> bool:
         self.log.append("hello")
@@ -61,9 +62,23 @@ class FakeGuard:
     async def play(self, script: Sequence[Step]) -> PlayOutcome:
         if not self.reachable:
             return PlayOutcome(False, "guard unreachable", reached=False)
+        # The real guard refuses these (guard.start_play; lane K adds bound and latch): no packet is sent.
+        refusal = ""
+        if not self.lease_s or self.lease_s <= 0:
+            refusal = "no lease"
+        elif not self.bound:
+            refusal = "client not bound"
+        elif self.latch_reason is not None:
+            refusal = "latched"
+        elif self.playing:
+            refusal = "busy: a script is already playing"
+        if refusal:
+            self.log.append("play_refused")
+            return PlayOutcome(False, refusal)
         self.log.append("play")
         self.plays.append(list(script))
         number = len(self.plays)
+        self.playing = True
         try:
             if self.hang is not None:
                 await self.hang.wait()
@@ -80,6 +95,7 @@ class FakeGuard:
                 return PlayOutcome(False, "refused")
             return PlayOutcome(True, "", [0.0 for _ in script], 1_800_000_000.0, 1000.0)
         finally:
+            self.playing = False
             self.sockets_closed += 1
 
     async def abort(self) -> bool:

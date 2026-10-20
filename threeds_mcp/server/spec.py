@@ -47,6 +47,8 @@ class ToolSpec:
     def __post_init__(self) -> None:
         if not self.name.startswith("n3ds_"):
             raise ValueError(f"tool name {self.name!r} must start with n3ds_")
+        if self.inert_ok and self.kind is Kind.CONSOLE:
+            raise ValueError(f"console tool {self.name!r} cannot be inert_ok: an inert server has no live-console tool")
         if self.kind is not Kind.LOCAL and self.read_only:
             raise ValueError(f"console tool {self.name!r} must carry readOnlyHint false")
 

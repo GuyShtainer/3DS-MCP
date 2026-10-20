@@ -19,7 +19,9 @@ user's real stop.
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
+import dataclasses
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -73,35 +75,51 @@ class GateSession:
         self._gate = gate
         self.spec = spec
         self.budget = budget
-        self.console = gate.console
-        self.played = False  # a play request was written to the guard
+        self.console = dataclasses.replace(gate.console, guard=_GuardView(self, gate.console.guard))
+        self.played = False  # sticky: some play of this tool reached the guard
         self.latched = False  # this session already latched (or wrote latch-pending)
         self.latch_seen: str | None = None
+        self.latch_error = ""  # why the durable latch could not be written (the in-memory latch holds)
+
+    @asynccontextmanager
+    async def shielded(self) -> AsyncIterator[None]:
+        """A span that must finish even if the call is cancelled or hits its deadline (e.g. a macro's
+        closing check). Keep it short: it also shields the deadline. Cancellation is delivered after it."""
+        with anyio.CancelScope(shield=True):
+            yield
 
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
         """Checks 5 and 6 again. Raises Refused. ``lease_required_s`` defaults to the tool's budget."""
         required = self.budget.lease_required_s if lease_required_s is None else lease_required_s
-        status = await self.console.guard.status()
-        if not status.reachable:
-            raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
-        disk = read_latch(self._gate.directory)
-        latch = status.latch or disk
-        if latch is not None:
-            self.latch_seen = latch
-            raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
-        if status.protocol != GUARD_PROTOCOL:
-            raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {GUARD_PROTOCOL}")
+        guard = self._gate.console.guard
+        if self._gate.memory_latch is not None:
+            self.latch_seen = self._gate.memory_latch
+            raise Refused(Reason.LATCH_SET, "the durable latch could not be written; restart the server after c in the guard")
+        status = await guard.status()
+        self._check_status(status)
         if not status.bound:
             ident = self._gate.identity
-            if await self.console.guard.hello(pid=ident.pid, name=ident.name, code=ident.code):
-                status = await self.console.guard.status()
+            if await guard.hello(pid=ident.pid, name=ident.name, code=ident.code):
+                status = await guard.status()
             if not status.reachable or not status.bound:
                 raise Refused(Reason.GUARD_NOT_BOUND, f"answer the bind prompt in the guard (code {ident.code})")
+            self._check_status(status)
         if status.lease_s is None or status.lease_s <= 0:
             raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
         if status.lease_s < required:
             raise Refused(Reason.LEASE_SHORT, f"lease {status.lease_s:.1f} s < required {required:.1f} s")
         return status
+
+    def _check_status(self, status: GuardStatus) -> None:
+        """Latch (guard + both records), reachability and protocol; Raises Refused."""
+        if not status.reachable:
+            raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
+        latch = status.latch or read_latch(self._gate.directory)
+        if latch is not None:
+            self.latch_seen = latch
+            raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
+        if status.protocol < GUARD_PROTOCOL:
+            raise Refused(Reason.GUARD_TOO_OLD, f"guard protocol {status.protocol}, need {GUARD_PROTOCOL}")
 
     async def play(self, script: Sequence[Step]) -> PlayOutcome:
         """Check 5 and 6, then play. Guard gone before = Refused; lost during = neutral + pending."""
@@ -110,15 +128,31 @@ class GateSession:
         except ScriptError as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"invalid script: {exc}") from exc
         await self.recheck()
+        was_played = self.played
         self.played = True
-        outcome = await self.console.guard.play(steps)
+        outcome = await self._gate.console.guard.play(steps)
         if not outcome.reached:
-            self.played = False  # nothing left this process
+            self.played = was_played  # this play never left the process; an earlier one still counts
             raise Refused(Reason.GUARD_UNREACHABLE, outcome.error)
         if outcome.lost:
             await self._gate.guard_lost(self, outcome.error)
             raise Unknown(Reason.GUARD_LOST, "the guard went away during a play; neutral sent directly")
         return outcome
+
+
+class _GuardView:
+    """The guard as a tool body sees it: ``play`` is ``GateSession.play`` (rechecks, ``played`` bookkeeping,
+    unreachable/lost rules); every other op goes straight to the real guard."""
+
+    def __init__(self, session: GateSession, guard: Any) -> None:
+        self._session = session
+        self._guard = guard
+
+    async def play(self, script: Sequence[Step]) -> PlayOutcome:
+        return await self._session.play(script)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._guard, name)
 
 
 class Gate:
@@ -139,6 +173,7 @@ class Gate:
         self._registered = registered
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
+        self.memory_latch: str | None = None  # set only when the durable latch could not be written
 
     @property
     def lock(self) -> MachineLock:
@@ -155,28 +190,36 @@ class Gate:
         return read_latch(self.directory)
 
     # ---- the entry points ---------------------------------------------------------------
-    async def run(self, spec: ToolSpec, args: Mapping[str, Any], body: Body) -> ToolResult:
+    async def run(
+        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None
+    ) -> ToolResult:
         """Run a CONSOLE or SAFETY tool through the gate and return its (recorded) result."""
         if spec.kind is Kind.LOCAL:
             raise TypeError(f"{spec.name} is a local tool; it does not pass the gate")
-        result = await self._run(spec, args, body)
+        result = await self._run(spec, args, body, tool_use_id)
         self._record(spec, args, result)
         return result
 
-    async def _run(self, spec: ToolSpec, args: Mapping[str, Any], body: Body) -> ToolResult:
+    async def _run(self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None) -> ToolResult:
         if spec.name not in self._registered():
             return self._finish(refused(Reason.NOT_REGISTERED, spec.name))
         try:
-            verdict = await self.console.fence.consume(spec.name)
+            budget = spec.budget_for(args)
+        except ValueError as exc:
+            return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
+        try:
+            verdict = await self.console.fence.consume(spec.name, tool_use_id)
         except Exception as exc:  # noqa: BLE001 - fail closed: a broken fence is a refusal, not a pass
             LOG.exception("fence raised")
             return self._finish(refused(Reason.FENCE_UNAVAILABLE, type(exc).__name__))
         if not verdict.allowed:
             return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
-        budget = spec.budget_for(args)
         if spec.kind is Kind.SAFETY:
             return await self._guarded(GateSession(self, spec, budget), body, checks=False)
-        holder = self._lock.acquire()
+        try:
+            holder = self._lock.acquire()
+        except OSError as exc:
+            return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
         if holder is not None:
             return self._finish(refused(Reason.LOCK_HELD, f"held by pid {holder.pid} in {holder.session_dir}"))
         async with self._mutex:
@@ -195,24 +238,39 @@ class Gate:
                         await self._check_gdb()
                 result = await body(session)
         except Refused as exc:
+            if session.played:  # a packet already went out in this call: the state is not "nothing sent"
+                if exc.reason is Reason.LATCH_SET:
+                    self._invalidate_context()  # someone else holds the latch; keep their reason
+                else:
+                    await self._ensure_latched(session, f"{spec.name}: {exc.reason.value} after a play")
+                return self._finish(self._unknown(session, exc.reason, f"{exc.text} (after a play was sent)"), session)
             return self._finish(refused(exc.reason, exc.text), session)
         except Unknown as exc:
             await self._ensure_latched(session, exc.text or exc.reason.value)
-            return self._finish(unknown(exc.reason, exc.text), session)
-        except TimeoutError:
-            if not scope.cancelled_caught:
-                raise
-            return await self._deadline(session)
+            return self._finish(self._unknown(session, exc.reason, exc.text), session)
+        except TimeoutError as exc:
+            if scope.cancelled_caught:
+                return await self._deadline(session)
+            return await self._unexpected(session, exc)  # an inner timeout, not our deadline
         except anyio.get_cancelled_exc_class():
             await self._cancelled(session)
             raise
         except Exception as exc:  # noqa: BLE001 - tool boundary: log, classify, never leak a traceback to the model
-            LOG.exception("tool %s raised", spec.name)
-            if session.played:
-                await self._ensure_latched(session, f"{spec.name} raised after a play")
-                return self._finish(unknown(Reason.INTERNAL, type(exc).__name__), session)
-            return self._finish(failed(Reason.INTERNAL, type(exc).__name__), session)
+            return await self._unexpected(session, exc)
         return self._finish(result, session)
+
+    async def _unexpected(self, session: GateSession, exc: Exception) -> ToolResult:
+        LOG.error("tool %s raised %r", session.spec.name, exc, exc_info=exc)
+        if session.played:
+            await self._ensure_latched(session, f"{session.spec.name} raised after a play")
+            return self._finish(self._unknown(session, Reason.INTERNAL, type(exc).__name__), session)
+        return self._finish(failed(Reason.INTERNAL, type(exc).__name__), session)
+
+    @staticmethod
+    def _unknown(session: GateSession, reason: Reason, text: str) -> ToolResult:
+        if session.latch_error:
+            text = f"{text}; the durable latch could not be written ({session.latch_error}); in-memory latch set"
+        return unknown(reason, text)
 
     # ---- check 7 -------------------------------------------------------------------------
     async def _check_gdb(self) -> None:
@@ -234,12 +292,29 @@ class Gate:
                     await self.console.neutral()
             except (OSError, TimeoutError, ValueError) as exc:
                 LOG.error("direct neutral failed after the guard was lost: %r", exc)
-            self.console.guard.latch_pending(f"guard lost during {session.spec.name}: {detail}")
+            self._write_pending(session, f"guard lost during {session.spec.name}: {detail}")
         session.latched = True
         session.latch_seen = f"guard lost during {session.spec.name}"
+        self._invalidate_context()
+
+    def _write_pending(self, session: GateSession, reason: str) -> None:
+        """Write latch-pending; if that fails the gate keeps the latch in memory (until restart)."""
+        try:
+            self.console.guard.latch_pending(reason)
+        except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
+            LOG.error("latch-pending write failed: %r", exc)
+            session.latch_error = f"{type(exc).__name__}: {exc}"
+            self.memory_latch = self.memory_latch or reason
+
+    def _invalidate_context(self) -> None:
+        try:
+            self.console.context.invalidate()
+        except Exception:  # noqa: BLE001 - never let bookkeeping hide the latch
+            LOG.exception("context.invalidate failed")
 
     async def _ensure_latched(self, session: GateSession, reason: str) -> None:
         """Set the latch once: ask the guard; if it is gone, write the pending record."""
+        self._invalidate_context()
         if session.latched:
             return
         with anyio.CancelScope(shield=True):
@@ -250,7 +325,7 @@ class Gate:
             except (OSError, TimeoutError):
                 done = False
             if not done:
-                self.console.guard.latch_pending(reason)
+                self._write_pending(session, reason)
         session.latched = True
         session.latch_seen = reason
 
@@ -288,7 +363,7 @@ class Gate:
         """Name the latch first on every non-OK result when it is set."""
         if result.cls is ResultClass.OK or result.latch is not None:
             return result
-        latch = (session.latch_seen if session else None) or self.peek_latch()
+        latch = (session.latch_seen if session else None) or self.memory_latch or self.peek_latch()
         if latch is None:
             return result
         return ToolResult(result.cls, result.reason, result.text, result.data, latch)
@@ -302,5 +377,7 @@ class Gate:
                 "reason": result.reason.value if result.reason else "",
                 "latch": result.latch or "",
             })  # fmt: skip
-        except (OSError, NotImplementedError) as exc:
+        except NotImplementedError:
+            pass  # the transcript lane has not landed
+        except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
             LOG.error("transcript record failed: %r", exc)

@@ -38,6 +38,7 @@ class Reason(str, Enum):
     FENCE_NO_RECORD = "fence_no_record"
     FENCE_UNAVAILABLE = "fence_unavailable"
     LOCK_HELD = "lock_held"
+    STATE_DIR_UNUSABLE = "state_dir_unusable"
     BUSY = "busy"
     # gate step 5-7
     LATCH_SET = "latch_set"

@@ -16,7 +16,7 @@ class FakeScreens:
         self.results: deque[ShotResult] = deque()
         self.calls: list[tuple[Which, bool]] = []
 
-    async def shot(self, which: Which, *, right_eye: bool = False) -> ShotResult:
+    async def shot(self, session: object, which: Which, *, right_eye: bool = False) -> ShotResult:
         self.calls.append((which, right_eye))
         if self.results:
             return self.results.popleft()

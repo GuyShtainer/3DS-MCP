@@ -57,7 +57,7 @@ class HostClock:
 class UnbuiltFence:
     """Lane H not landed: no allow record can exist, so every console call is refused."""
 
-    async def consume(self, tool: str) -> FenceVerdict:
+    async def consume(self, tool: str, tool_use_id: str | None = None) -> FenceVerdict:
         """Refuse."""
         return FenceVerdict(False, "the sub-agent fence is not built yet (lane H)")
 
@@ -109,7 +109,7 @@ class UnbuiltFiles:
 class UnbuiltScreens:
     """Lane V not landed."""
 
-    async def shot(self, which: Which, *, right_eye: bool = False) -> ShotResult:
+    async def shot(self, session: Any, which: Which, *, right_eye: bool = False) -> ShotResult:
         """Not built."""
         _nope("screens")
 

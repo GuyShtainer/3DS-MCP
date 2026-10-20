@@ -112,6 +112,7 @@ async def _serve_async() -> None:
         LOG.warning("server inert: %s", console.calibration.reason)
     elif not await accept_calibration(console):
         LOG.warning("calibration not accepted; staying inert")
+        console.calibration = console.calibration.as_inert("calibration file not confirmed in the guard window")
     registry, gate = assemble(console)
     server = registry.build_mcp()
     ident = gate.identity

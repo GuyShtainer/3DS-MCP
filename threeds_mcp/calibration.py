@@ -20,6 +20,7 @@ shows the widening fields. That confirmation is lane W1's: see ``server.app.acce
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import math
 import re
@@ -32,8 +33,8 @@ from typing import Any
 from threeds_mcp.config import state_dir
 
 CALIBRATION_FILE = "calibration.toml"
-_LUMA_RE = re.compile(r"v\d+\.\d+(?:\.\d+)?")
-_CLEARED_RE = re.compile(r"RESULTS\.md \d{4}-\d{2}-\d{2}")
+_LUMA_RE = re.compile(r"v\d+\.\d+(?:\.\d+)?", re.ASCII)
+_CLEARED_RE = re.compile(r"RESULTS\.md (\d{4}-\d{2}-\d{2})", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,10 @@ class Calibration:
         self._params = dict(params)
         self._flags = dict(flags)
 
+    def as_inert(self, reason: str) -> Calibration:
+        """Return an inert copy (defaults, every flag off) that says why: used when the file is not confirmed."""
+        return _inert(self.path, reason, self.digest)
+
     def param(self, name: str) -> float:
         """Return the effective value of parameter ``name`` (KeyError for an unknown one)."""
         return self._params[name].value
@@ -207,6 +212,18 @@ def _read_params(table: object) -> dict[str, ParamValue]:
     return params
 
 
+def _valid_stamp(text: str) -> bool:
+    """True for ``RESULTS.md <yyyy-mm-dd>`` with a real calendar date."""
+    match = _CLEARED_RE.fullmatch(text)
+    if match is None:
+        return False
+    try:
+        dt.date.fromisoformat(match.group(1))
+    except ValueError:
+        return False
+    return True
+
+
 def _read_flag(name: str, raw: object) -> FlagState:
     if not isinstance(raw, dict):
         raise CalibrationError(f"flag {name!r} must be a table with `on` and `cleared`")
@@ -219,7 +236,7 @@ def _read_flag(name: str, raw: object) -> FlagState:
     if on is not True:
         note = "" if on is False else "`on` is not the literal true: off"
         return FlagState(False, str(cleared) if isinstance(cleared, str) else "", note)
-    if not isinstance(cleared, str) or not _CLEARED_RE.fullmatch(cleared):
+    if not isinstance(cleared, str) or not _valid_stamp(cleared):
         return FlagState(False, "", 'on = true without cleared = "RESULTS.md <yyyy-mm-dd>": off')
     if name != "tested_luma":
         return FlagState(True, cleared, "")
@@ -259,6 +276,8 @@ def load_calibration(path: Path | None = None) -> Calibration:
             raise CalibrationError(f"unknown top-level keys {extra}")
         params = _read_params(data.get("params", {}))
         flags = _read_flags(data.get("flags", {}))
+    except RecursionError:
+        return _inert(target, "calibration file is nested too deeply", digest)
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         return _inert(target, f"calibration file is not valid TOML: {exc}", digest)
     except CalibrationError as exc:

@@ -12,6 +12,8 @@ import datetime as dt
 from collections.abc import Callable
 from typing import Literal
 
+import anyio
+
 from threeds_mcp.config import ConfigError
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
@@ -65,7 +67,7 @@ def build_small_tools(
         """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Never touches the console."""
         guard = await console.guard.status()
         record = gate.peek_latch()
-        latch = guard.latch or record
+        latch = guard.latch or record or gate.memory_latch
         luma = console.gdb.last_luma()
         holder = gate.lock.holder()
         run = console.run.current()
@@ -142,15 +144,40 @@ def build_small_tools(
     ]
 
 
+ABORT_TIMEOUT_S = 1.0  # a wedged guard must not delay the direct neutral
+
+
+async def _bounded_abort(console: Console) -> bool:
+    """Ask the guard to abort, giving up after ``ABORT_TIMEOUT_S``."""
+    with anyio.move_on_after(ABORT_TIMEOUT_S):
+        return await console.guard.abort()
+    return False
+
+
 async def _send_neutral(console: Console, *, abort: bool) -> ToolResult:
-    """Optionally abort the guard, then send the direct neutral burst."""
-    aborted = await console.guard.abort() if abort else None
+    """The direct neutral burst FIRST (it needs nothing from the guard), then, for stop, a bounded guard
+    abort and a second burst for anything the guard played in between."""
+    aborted: bool | None = None
     try:
         count = await console.neutral()
     except ConfigError as exc:
+        if abort:
+            aborted = await _bounded_abort(console)
         return failed(Reason.BAD_ARGUMENT, f"no console configured: {exc}", guard_aborted=aborted)
     except OSError as exc:
-        console.guard.latch_pending(f"direct neutral failed: {exc}")
+        if abort:
+            aborted = await _bounded_abort(console)
+        try:
+            console.guard.latch_pending(f"direct neutral failed: {exc}")
+        except OSError as write_exc:
+            return unknown(Reason.INTERNAL, f"neutral could not be sent: {exc}; latch not written: {write_exc}",
+                           guard_aborted=aborted)  # fmt: skip
         return unknown(Reason.INTERNAL, f"neutral could not be sent: {exc}", guard_aborted=aborted)
+    if abort:
+        aborted = await _bounded_abort(console)
+        try:
+            await console.neutral()
+        except (ConfigError, OSError):
+            pass  # the first burst already went out
     return ok(f"{count} neutral packets sent", packets=count, guard_aborted=aborted)
 

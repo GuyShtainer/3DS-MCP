@@ -17,6 +17,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from threeds_mcp import __version__
@@ -31,6 +32,20 @@ SERVER_NAME = "3ds-mcp"
 def to_call_tool_result(result: ToolResult) -> CallToolResult:
     """Convert a ``ToolResult`` to the SDK's result: one text block, ``isError`` on all but OK."""
     return CallToolResult(content=[TextContent(type="text", text=result.render())], is_error=result.is_error)
+
+
+def tool_use_id_of(ctx: Any) -> str | None:
+    """The tool-use id from the request's ``_meta`` when the client sent one (any key that reads
+    ``toolUseId`` / ``tool_use_id``, e.g. ``claudecode/toolUseId``), else None. The fence matches it exactly."""
+    try:
+        meta = ctx.request_context.meta
+        items = dict(meta).items() if meta else ()
+    except (AttributeError, TypeError, ValueError):
+        return None
+    for key, value in items:
+        if str(key).lower().replace("_", "").endswith("tooluseid") and isinstance(value, str) and value:
+            return value
+    return None
 
 
 class Registry:
@@ -71,18 +86,22 @@ class Registry:
         gated = spec.kind is not Kind.LOCAL
         if gated:
             parameters = parameters[1:]
+            parameters.append(inspect.Parameter("mcp_ctx", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Context))
         gate = self._gate
 
         async def tool(**kwargs: Any) -> CallToolResult:
             if not gated:
                 return to_call_tool_result(await spec.fn(**kwargs))
+            tool_use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None))
 
             async def body(session: GateSession) -> ToolResult:
                 return await spec.fn(session, **kwargs)
 
-            return to_call_tool_result(await gate.run(spec, kwargs, body))
+            return to_call_tool_result(await gate.run(spec, kwargs, body, tool_use_id))
 
         tool.__name__ = spec.name
+        if gated:  # the SDK finds the context parameter through __annotations__, not __signature__
+            tool.__annotations__ = {"mcp_ctx": Context}
         tool.__doc__ = spec.description or spec.fn.__doc__
         tool.__signature__ = signature.replace(parameters=parameters, return_annotation=inspect.Signature.empty)  # type: ignore[attr-defined]
         return tool

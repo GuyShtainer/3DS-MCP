@@ -53,7 +53,7 @@ async def test_press_queued_behind_a_latching_macro_is_refused_with_no_packet(is
     assert press.is_error
     text = press.content[0].text
     assert text.startswith("LATCH SET (macro: combo missed)") and "REFUSED latch_set" in text
-    assert "REFUSED latch_set" in results["n3ds_t_macro"].content[0].text  # the re-check between plays
+    assert "UNKNOWN latch_set" in results["n3ds_t_macro"].content[0].text  # the re-check between plays: a play was sent, so not REFUSED
 
 
 async def test_protocol_1_guard_refuses_every_console_tool(isolated_env):
@@ -124,7 +124,7 @@ async def test_fence_one_record_one_call(isolated_env):
 async def test_a_broken_fence_fails_closed(isolated_env):
     h = build()
 
-    async def boom(tool):
+    async def boom(tool, tool_use_id=None):
         raise RuntimeError("hook log unreadable")
 
     h.rig.fence.consume = boom  # type: ignore[method-assign]
@@ -261,8 +261,8 @@ async def test_unexpected_error_after_a_play_is_unknown_and_latched(isolated_env
         await session.play([__import__("threeds_mcp.script", fromlist=["Step"]).Step(("A",), 100)])
         raise ZeroDivisionError
 
-    h = build(specs=[ToolSpec("n3ds_t_bug", n3ds_t_bug, Kind.CONSOLE, "", ToolBudget.of(2), inert_ok=True),
-                     ToolSpec("n3ds_t_bug2", n3ds_t_bug2, Kind.CONSOLE, "", ToolBudget.of(2), inert_ok=True)])  # fmt: skip
+    h = build(specs=[ToolSpec("n3ds_t_bug", n3ds_t_bug, Kind.CONSOLE, "", ToolBudget.of(2)),
+                     ToolSpec("n3ds_t_bug2", n3ds_t_bug2, Kind.CONSOLE, "", ToolBudget.of(2))])  # fmt: skip
     assert "REFUSED bad_argument" in await h.text("n3ds_t_bug") and h.rig.guard.plays == []
     text = await h.text("n3ds_t_bug2")
     assert "UNKNOWN internal" in text and h.rig.guard.latch_reason
@@ -278,7 +278,7 @@ async def test_stop_and_neutral_pass_only_registration_and_the_fence(isolated_en
     for name in ("n3ds_neutral", "n3ds_stop"):
         result = await h.call(name)
         assert not result.is_error, result.content[0].text
-    assert h.rig.neutral_calls == [3, 3] and guard.aborts == 1 and guard.plays == []
+    assert h.rig.neutral_calls == [3, 3, 3] and guard.aborts == 1 and guard.plays == []
     h2 = build(fence_allow_all=False)
     assert "REFUSED fence_no_record" in await h2.text("n3ds_stop")  # gate 2 still applies
 
