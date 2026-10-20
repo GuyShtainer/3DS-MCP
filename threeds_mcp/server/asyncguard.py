@@ -1,0 +1,174 @@
+"""The async twin of ``guardclient``: the same JSON-lines ops over an anyio Unix stream.
+
+``AsyncGuard`` implements ``facade.GuardFacade``. Cancelling a call closes its socket on the
+way out (the guard aborts a play whose client disconnects); the gate then sends ``abort`` in
+a shielded cleanup. Only ``status``/``play``/``abort`` exist on today's guard; ``hello``,
+``confirm`` and ``latch`` are lane K's ops and answer "unknown op" until it lands, which the
+client reports as a plain refusal (``False`` / "no").
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import anyio
+
+from threeds_mcp.config import guard_socket_path
+from threeds_mcp.guardclient import CONNECT_TIMEOUT_S, REPLY_SLACK_S
+from threeds_mcp.script import SCRIPT_MAX_MS, Step, script_to_json
+from threeds_mcp.server.facade import ConfirmResult, GuardStatus, PlayOutcome
+from threeds_mcp.server.latchfiles import write_pending
+
+STATUS_TIMEOUT_S = CONNECT_TIMEOUT_S * 3
+MAX_REPLY_BYTES = 1 << 20
+
+
+class GuardUnreachable(OSError):
+    """Nothing was connected: no packet and no request was sent."""
+
+
+class GuardLost(OSError):
+    """The request was sent but no usable reply came back."""
+
+
+async def _read_line(stream: anyio.abc.ByteStream) -> bytes:
+    buffer = b""
+    while b"\n" not in buffer:
+        buffer += await stream.receive(65536)  # EndOfStream when the guard closes
+        if len(buffer) > MAX_REPLY_BYTES:
+            raise ValueError("guard reply too large")
+    return buffer.split(b"\n", 1)[0]
+
+
+def _parse(line: bytes) -> dict[str, Any]:
+    reply = json.loads(line)
+    if not isinstance(reply, dict):
+        raise ValueError("guard sent a non-object reply")
+    return reply
+
+
+class AsyncGuard:
+    """Talks to the guard's socket; ``hello_stream`` is the one connection kept open after ``hello``."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = path
+        self._hello_stream: anyio.abc.ByteStream | None = None
+
+    @property
+    def target(self) -> str:
+        """The socket path in use."""
+        return str(self._path or guard_socket_path())
+
+    async def _connect(self) -> anyio.abc.ByteStream:
+        try:
+            with anyio.fail_after(CONNECT_TIMEOUT_S):
+                return await anyio.connect_unix(self.target)
+        except (OSError, TimeoutError) as exc:
+            raise GuardUnreachable(f"guard unreachable: {exc}") from exc
+
+    async def _exchange(self, request: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """One request line, one reply line. Raises GuardUnreachable (before sending) or GuardLost."""
+        stream = await self._connect()
+        async with stream:
+            try:
+                await stream.send(json.dumps(request).encode("utf-8") + b"\n")
+                with anyio.fail_after(timeout):
+                    return _parse(await _read_line(stream))
+            except (OSError, ValueError, TimeoutError, anyio.EndOfStream, anyio.BrokenResourceError,
+                    anyio.ClosedResourceError, RecursionError) as exc:  # fmt: skip
+                raise GuardLost(f"guard gave no usable reply: {exc!r}") from exc
+
+    async def status(self) -> GuardStatus:
+        """Return the guard status; never raises (``reachable=False`` when it is gone)."""
+        try:
+            reply = await self._exchange({"op": "status"}, STATUS_TIMEOUT_S)
+        except OSError as exc:
+            return GuardStatus(reachable=False, error=str(exc))
+        lease = reply.get("lease_s")
+        latched = reply.get("latched") is True
+        return GuardStatus(
+            reachable=True,
+            protocol=reply["protocol"] if isinstance(reply.get("protocol"), int) else 1,
+            bound=reply.get("bound") is True,
+            lease_s=float(lease) if isinstance(lease, (int, float)) and not isinstance(lease, bool) else None,
+            latch=str(reply.get("latch_reason") or "latched") if latched else None,
+            playing=reply.get("playing") is True,
+        )
+
+    async def play(self, script: Sequence[Step]) -> PlayOutcome:
+        """Play ``script`` (already validated). Distinguishes not-reached from lost."""
+        request = {"op": "play", "script": script_to_json(list(script))}
+        try:
+            reply = await self._exchange(request, SCRIPT_MAX_MS / 1000 + REPLY_SLACK_S)
+        except GuardUnreachable as exc:
+            return PlayOutcome(False, str(exc), reached=False)
+        except GuardLost as exc:
+            return PlayOutcome(False, str(exc), lost=True)
+        try:
+            return PlayOutcome(
+                ok=bool(reply.get("ok")),
+                error=str(reply.get("error", "")),
+                sent_ms=[float(v) for v in reply.get("sent_ms", [])],
+                anchor_wall=float(reply.get("anchor_wall", 0.0)),
+                anchor_mono=float(reply.get("anchor_mono", 0.0)),
+            )
+        except (TypeError, ValueError):
+            return PlayOutcome(False, "guard sent an unusable reply", lost=True)
+
+    async def abort(self) -> bool:
+        """Send ``abort``; False when the guard is unreachable or did not acknowledge."""
+        try:
+            return (await self._exchange({"op": "abort"}, STATUS_TIMEOUT_S)).get("ok") is True
+        except OSError:
+            return False
+
+    async def hello(self, *, pid: int, name: str, code: str) -> bool:
+        """Send ``hello`` and KEEP the connection open (closing it unbinds this server)."""
+        await self.aclose()
+        try:
+            stream = await self._connect()
+        except GuardUnreachable:
+            return False
+        try:
+            await stream.send(json.dumps({"op": "hello", "pid": pid, "name": name, "code": code}).encode() + b"\n")
+            with anyio.fail_after(STATUS_TIMEOUT_S):
+                reply = _parse(await _read_line(stream))
+        except (OSError, ValueError, TimeoutError, anyio.EndOfStream, anyio.BrokenResourceError,
+                anyio.ClosedResourceError, RecursionError):  # fmt: skip
+            await stream.aclose()
+            return False
+        if reply.get("ok") is not True:
+            await stream.aclose()
+            return False
+        self._hello_stream = stream
+        return True
+
+    async def confirm(self, question: str, tool: str) -> ConfirmResult:
+        """Ask the guard window a yes/no question; anything but an explicit yes is no."""
+        try:
+            reply = await self._exchange({"op": "confirm", "question": question, "tool": tool}, 130.0)
+        except OSError as exc:
+            return ConfirmResult(False, str(exc))
+        if reply.get("ok") is True and reply.get("answer") is True:
+            return ConfirmResult(True)
+        return ConfirmResult(False, str(reply.get("error") or "no"))
+
+    async def latch(self, reason: str) -> bool:
+        """Ask the guard to latch; False when it is unreachable or refuses."""
+        try:
+            return (await self._exchange({"op": "latch", "reason": reason}, STATUS_TIMEOUT_S)).get("ok") is True
+        except OSError:
+            return False
+
+    def latch_pending(self, reason: str) -> None:
+        """Write the server-side ``latch-pending`` record."""
+        write_pending(reason)
+
+    async def aclose(self) -> None:
+        """Close the hello connection (unbinds this server at the guard)."""
+        stream, self._hello_stream = self._hello_stream, None
+        if stream is not None:
+            await stream.aclose()

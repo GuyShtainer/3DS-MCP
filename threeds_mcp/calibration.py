@@ -1,0 +1,266 @@
+"""The calibration file: measured parameters and the flags RESULTS.md has cleared (PLAN 2.1, 2.2).
+
+``<state dir>/calibration.toml`` (``THREEDS_MCP_STATE_DIR`` as ``config.py``) looks like::
+
+    [params]
+    press_hold_ms = 120
+
+    [flags.camera]
+    on = true
+    cleared = "RESULTS.md 2026-10-25"
+
+**No file = inert.** A value outside its safety range, an unknown key or a wrongly typed
+value refuses the WHOLE file: the server stays inert and ``reason`` says why. A flag is on
+only with the literal boolean ``true`` AND a ``cleared = "RESULTS.md <yyyy-mm-dd>"`` field;
+anything else leaves it off (with a note) without refusing the file.
+
+First acceptance of a file, and any change of its ``digest``, needs a guard ``confirm`` that
+shows the widening fields. That confirmation is lane W1's: see ``server.app.accept_calibration``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from threeds_mcp.config import state_dir
+
+CALIBRATION_FILE = "calibration.toml"
+_LUMA_RE = re.compile(r"v\d+\.\d+(?:\.\d+)?")
+_CLEARED_RE = re.compile(r"RESULTS\.md \d{4}-\d{2}-\d{2}")
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    """One calibratable parameter: default, safety range (inclusive; ``None`` = open) and type."""
+
+    name: str
+    default: float
+    low: float | None
+    high: float | None
+    integer: bool = False
+    measured_by: str = ""
+
+
+def _p(name: str, default: float, low: float | None, high: float | None, measured: str, integer: bool = False) -> ParamSpec:
+    return ParamSpec(name, default, low, high, integer, measured)
+
+
+# PLAN 2.1. The combo is not here: it comes from console.toml and the combo validator.
+PARAM_SPECS: dict[str, ParamSpec] = {
+    spec.name: spec
+    for spec in (
+        _p("press_hold_ms", 120, 50, 190, "P0.1 count", integer=True),
+        _p("press_gap_ms", 150, 100, None, "P0.1 count", integer=True),
+        _p("fbi_unchecked_moves", 0, 0, 8, "P0.1 loss rate", integer=True),
+        _p("shot_t_ms", 2000, 1, 2000, "P0.2a/b", integer=True),
+        _p("shot_window_ms", 1000, 20, 1000, "P0.2b, P0.7 (wide window cap, as shot.py)", integer=True),
+        _p("shot_a_to_name_ms", 300, 0, 2000, "P0.2b, P0.7", integer=True),
+        _p("clock_max_age_min", 30, 1, 60, "P0.7 residual"),
+        _p("vfile_opens", 30, 1, 30, "P0.5", integer=True),
+        _p("vfile_throughput_bps", 8192, 1, None, "P0.5 (sets the transfer cap)", integer=True),
+        _p("vfile_timeout_s", 2, 0.1, 10, "P0.5"),
+        _p("rsp_timeout_s", 5, 0.1, 10, "P0.3 RTT"),
+        _p("rsp_rtt_p99_s", 5, 0.001, 5, "P0.3"),
+        _p("halt_budget_s", 2, 0.1, 2, "P0.3 halt cost"),
+        _p("confirm_bound_s", 60, 10, 120, "none (fixed bound)"),
+    )
+}
+
+TESTED_LUMA = "v13.4"  # rule 13: the version the plan was checked against
+
+FLAG_NAMES: tuple[str, ...] = (
+    "shot_contexts",
+    "gdb_attach",
+    "gdb_read_running",
+    "gdb_kill",
+    "gdb_launch_vrun",
+    "home_navigation",
+    "camera",
+    "camera_closed_check",
+    "attach_foreign",
+    "tested_luma",
+)
+
+
+@dataclass(frozen=True)
+class FlagState:
+    """A flag's effective state; ``note`` says why it is off when the file tried to turn it on."""
+
+    on: bool = False
+    cleared: str = ""
+    note: str = ""
+    versions: tuple[str, ...] = ()  # tested_luma only: the Luma versions RESULTS.md cleared
+
+
+@dataclass(frozen=True)
+class ParamValue:
+    """A parameter's effective value and where it came from (``default`` or ``file``)."""
+
+    value: float
+    source: str
+
+
+class Calibration:
+    """The loaded calibration: ``param``, ``flag``, ``inert``, ``reason``, ``digest``.
+
+    Implements ``server.facade.CalibrationFacade``. Build with ``load_calibration``.
+    """
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        inert: bool,
+        reason: str,
+        digest: str,
+        params: Mapping[str, ParamValue],
+        flags: Mapping[str, FlagState],
+    ) -> None:
+        self.path = path
+        self.inert = inert
+        self.reason = reason
+        self.digest = digest
+        self._params = dict(params)
+        self._flags = dict(flags)
+
+    def param(self, name: str) -> float:
+        """Return the effective value of parameter ``name`` (KeyError for an unknown one)."""
+        return self._params[name].value
+
+    def flag(self, name: str) -> bool:
+        """Return True only when flag ``name`` is cleared on (KeyError for an unknown one)."""
+        return self._flags[name].on
+
+    def accepted_luma(self) -> tuple[str, ...]:
+        """Return the Luma versions the gate accepts: v13.4, plus the ``tested_luma`` flag's ``versions`` when cleared."""
+        state = self._flags["tested_luma"]
+        return (TESTED_LUMA, *state.versions) if state.on else (TESTED_LUMA,)
+
+    def describe(self) -> dict[str, Any]:
+        """Return params (value + source) and flags (on, cleared, note) as JSON-ready dicts."""
+        return {
+            "path": str(self.path),
+            "inert": self.inert,
+            "reason": self.reason,
+            "digest": self.digest,
+            "params": {n: {"value": v.value, "source": v.source} for n, v in self._params.items()},
+            "flags": {n: {"on": f.on, "cleared": f.cleared, "note": f.note, "versions": list(f.versions)}
+                      for n, f in self._flags.items()},
+        }
+
+
+def default_params() -> dict[str, ParamValue]:
+    """Return every parameter at its default."""
+    return {name: ParamValue(spec.default, "default") for name, spec in PARAM_SPECS.items()}
+
+
+def default_flags() -> dict[str, FlagState]:
+    """Return every flag off."""
+    return {name: FlagState() for name in FLAG_NAMES}
+
+
+def _inert(path: Path, reason: str, digest: str = "") -> Calibration:
+    return Calibration(path=path, inert=True, reason=reason, digest=digest,
+                       params=default_params(), flags=default_flags())  # fmt: skip
+
+
+def calibration_path() -> Path:
+    """Return the calibration file's path (inside the state dir)."""
+    return state_dir() / CALIBRATION_FILE
+
+
+class CalibrationError(ValueError):
+    """The file is refused as a whole; the text is the reason shown in status."""
+
+
+def _check_param(spec: ParamSpec, raw: object) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise CalibrationError(f"{spec.name} must be a number")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise CalibrationError(f"{spec.name} is not finite")
+    if spec.integer and isinstance(raw, float) and not raw.is_integer():
+        raise CalibrationError(f"{spec.name} must be a whole number")
+    value = int(raw) if spec.integer else float(raw)
+    if spec.low is not None and value < spec.low:
+        raise CalibrationError(f"{spec.name}={value} below its safety range (>= {spec.low})")
+    if spec.high is not None and value > spec.high:
+        raise CalibrationError(f"{spec.name}={value} above its safety range (<= {spec.high})")
+    return value
+
+
+def _read_params(table: object) -> dict[str, ParamValue]:
+    if not isinstance(table, dict):
+        raise CalibrationError("[params] must be a table")
+    params = default_params()
+    for name, raw in table.items():
+        spec = PARAM_SPECS.get(name)
+        if spec is None:
+            raise CalibrationError(f"unknown parameter {name!r}")
+        params[name] = ParamValue(_check_param(spec, raw), "file")
+    return params
+
+
+def _read_flag(name: str, raw: object) -> FlagState:
+    if not isinstance(raw, dict):
+        raise CalibrationError(f"flag {name!r} must be a table with `on` and `cleared`")
+    allowed = {"on", "cleared", "versions"} if name == "tested_luma" else {"on", "cleared"}
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise CalibrationError(f"flag {name!r} has unknown keys {unknown}")
+    cleared = raw.get("cleared", "")
+    on = raw.get("on", False)
+    if on is not True:
+        note = "" if on is False else "`on` is not the literal true: off"
+        return FlagState(False, str(cleared) if isinstance(cleared, str) else "", note)
+    if not isinstance(cleared, str) or not _CLEARED_RE.fullmatch(cleared):
+        return FlagState(False, "", 'on = true without cleared = "RESULTS.md <yyyy-mm-dd>": off')
+    if name != "tested_luma":
+        return FlagState(True, cleared, "")
+    versions = raw.get("versions")
+    if not isinstance(versions, list) or not versions or not all(
+        isinstance(v, str) and _LUMA_RE.fullmatch(v) for v in versions
+    ):
+        raise CalibrationError('flag tested_luma needs versions = ["v13.x", ...], each like "v13.4" or "v13.4.1"')
+    return FlagState(True, cleared, "", tuple(versions))
+
+
+def _read_flags(table: object) -> dict[str, FlagState]:
+    if not isinstance(table, dict):
+        raise CalibrationError("[flags] must be a table")
+    flags = default_flags()
+    for name, raw in table.items():
+        if name not in flags:
+            raise CalibrationError(f"unknown flag {name!r}")
+        flags[name] = _read_flag(name, raw)
+    return flags
+
+
+def load_calibration(path: Path | None = None) -> Calibration:
+    """Load the calibration file; never raises. No file, or any refusal, gives an inert result."""
+    target = path or calibration_path()
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        return _inert(target, "no calibration file: the server is inert until RESULTS.md writes one")
+    except OSError as exc:
+        return _inert(target, f"calibration file unreadable: {exc}")
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+        extra = sorted(set(data) - {"params", "flags"})
+        if extra:
+            raise CalibrationError(f"unknown top-level keys {extra}")
+        params = _read_params(data.get("params", {}))
+        flags = _read_flags(data.get("flags", {}))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        return _inert(target, f"calibration file is not valid TOML: {exc}", digest)
+    except CalibrationError as exc:
+        return _inert(target, f"calibration file refused: {exc}", digest)
+    return Calibration(path=target, inert=False, reason="", digest=digest, params=params, flags=flags)

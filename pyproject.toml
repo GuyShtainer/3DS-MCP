@@ -16,8 +16,8 @@ dependencies = ["mcp==2.3.*"]
 [project.scripts]
 3ds-mcp = "threeds_mcp.cli:main"
 
-[tool.setuptools]
-packages = ["threeds_mcp"]
+[tool.setuptools.packages.find]
+include = ["threeds_mcp*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -133,3 +133,9 @@ def udp_receiver():
 def fence_violations() -> list[str]:
     """The violation list, for tests that provoke the fence on purpose (they clear it)."""
     return VIOLATIONS
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    """The async tests (``@pytest.mark.anyio``) run on asyncio only."""
+    return "asyncio"

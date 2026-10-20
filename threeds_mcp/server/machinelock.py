@@ -1,0 +1,123 @@
+"""The machine-wide console lock (PLAN 3.1 gate step 3, R2-m10).
+
+An ``fcntl.flock`` on ``<state dir>/console.lock``, taken at the first console tool and held
+until ``n3ds_release`` (only when idle) or 30 minutes without a console tool. Another server
+process, in any session, is refused with the holder's pid and session directory. The holder
+writes ``{"pid", "session_dir", "since_wall"}`` into the lock file so ``status`` can name it.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from threeds_mcp.config import state_dir
+from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
+
+LOCK_FILE = "console.lock"
+
+
+@dataclass(frozen=True)
+class LockHolder:
+    """Who holds the lock."""
+
+    pid: int
+    session_dir: str
+    since_wall: float
+    is_self: bool = False
+
+
+class MachineLock:
+    """Take, keep and release the lock; ``clock`` is a monotonic seconds source (a test passes its own)."""
+
+    def __init__(self, directory: Path | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+        self._dir = directory or state_dir()
+        self._clock = clock
+        self._fd: int | None = None
+        self._last_used = 0.0
+
+    @property
+    def path(self) -> Path:
+        """The lock file."""
+        return self._dir / LOCK_FILE
+
+    @property
+    def held(self) -> bool:
+        """True while this process holds the lock."""
+        return self._fd is not None
+
+    def acquire(self) -> LockHolder | None:
+        """Take the lock (or refresh idle time). Return None on success, the other holder on refusal."""
+        if self._fd is not None:
+            self._last_used = self._clock()
+            return None
+        self._dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            other = self._read_info(fd)
+            os.close(fd)
+            return other or LockHolder(0, "unknown", 0.0)
+        info = {"pid": os.getpid(), "session_dir": os.getcwd(), "since_wall": time.time()}
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps(info).encode("utf-8"), 0)
+        self._fd = fd
+        self._last_used = self._clock()
+        return None
+
+    def touch(self) -> None:
+        """Mark the lock as used just now (a console tool finished)."""
+        self._last_used = self._clock()
+
+    def release(self) -> bool:
+        """Release the lock; True when it was held. The caller checks that the server is idle."""
+        if self._fd is None:
+            return False
+        try:
+            os.ftruncate(self._fd, 0)
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+            self._fd = None
+        return True
+
+    def release_if_idle(self, busy: bool) -> bool:
+        """Release after ``LOCK_IDLE_RELEASE_S`` of idleness (never while a tool runs)."""
+        if self._fd is None or busy:
+            return False
+        if self._clock() - self._last_used < LOCK_IDLE_RELEASE_S:
+            return False
+        return self.release()
+
+    def holder(self) -> LockHolder | None:
+        """Return the current holder (this process included), or None when the lock is free."""
+        if self._fd is not None:
+            info = self._read_info(self._fd)
+            return LockHolder(os.getpid(), os.getcwd(), info.since_wall if info else 0.0, True)
+        try:
+            fd = os.open(self.path, os.O_RDWR)
+        except OSError:
+            return None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return self._read_info(fd) or LockHolder(0, "unknown", 0.0)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return None
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _read_info(fd: int) -> LockHolder | None:
+        try:
+            data = json.loads(os.pread(fd, 4096, 0) or b"{}")
+            return LockHolder(int(data["pid"]), str(data["session_dir"]), float(data["since_wall"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None

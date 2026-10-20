@@ -25,7 +25,11 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
       - name: Python tests
         run: |
-          if [ -f pyproject.toml ]; then uv run pytest; else echo "no pyproject.toml yet, skipping"; fi
+          if [ -f pyproject.toml ]; then
+            uv venv
+            uv pip install -r requirements.lock
+            uv run --no-sync pytest
+          else echo "no pyproject.toml yet, skipping"; fi
       - name: Public gate (whole history)
         run: tools/public_check.sh --history
       - name: Public gate self-test

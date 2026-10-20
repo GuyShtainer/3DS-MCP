@@ -1,0 +1,129 @@
+"""Result classes and the fixed reason codes (PLAN 3.1).
+
+Every reply starts with one of four classes:
+
+* ``OK``      the tool did what it was asked.
+* ``REFUSED`` nothing was sent; ``reason`` is one fixed code.
+* ``FAILED``  something was sent and the console ended neutral; the state is known.
+* ``UNKNOWN`` something was sent and the state is not known; the latch is set.
+
+``isError`` is true on all but ``OK``. When the latch is set, every non-OK reply names it first.
+Add a reason by adding a member to ``Reason``; never send free text where a code belongs.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class ResultClass(str, Enum):
+    """The class a reply starts with."""
+
+    OK = "OK"
+    REFUSED = "REFUSED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+
+
+class Reason(str, Enum):
+    """The fixed enum of reason codes (REFUSED / FAILED / UNKNOWN)."""
+
+    # gate step 1-4
+    NOT_REGISTERED = "not_registered"
+    INERT = "inert"
+    FLAG_OFF = "flag_off"
+    FENCE_NO_RECORD = "fence_no_record"
+    FENCE_UNAVAILABLE = "fence_unavailable"
+    LOCK_HELD = "lock_held"
+    BUSY = "busy"
+    # gate step 5-7
+    LATCH_SET = "latch_set"
+    GUARD_UNREACHABLE = "guard_unreachable"
+    GUARD_TOO_OLD = "guard_too_old"
+    GUARD_NOT_BOUND = "guard_not_bound"
+    LEASE_NONE = "lease_none"
+    LEASE_SHORT = "lease_short"
+    LUMA_VERSION = "luma_version"
+    DEBUGGER_OFF = "debugger_off"
+    GDB_UNAVAILABLE = "gdb_unavailable"
+    # during a tool
+    BAD_ARGUMENT = "bad_argument"
+    CONTEXT_UNKNOWN = "context_unknown"
+    PLAY_FAILED = "play_failed"
+    GUARD_LOST = "guard_lost"
+    DEADLINE = "deadline"
+    CANCELLED = "cancelled"
+    INTERNAL = "internal"
+    # stubs
+    NOT_BUILT = "not_built"
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """What a tool returns: a class, a reason code (non-OK), a short text and optional data.
+
+    ``latch`` is the latch reason when the latch is set; ``render`` then puts it first.
+    """
+
+    cls: ResultClass
+    reason: Reason | None = None
+    text: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    latch: str | None = None
+
+    @property
+    def is_error(self) -> bool:
+        """True on every class but OK."""
+        return self.cls is not ResultClass.OK
+
+    def render(self) -> str:
+        """Return the reply text: the latch (if set), then the class and reason, then data."""
+        head = f"{self.cls.value}" + (f" {self.reason.value}" if self.reason else "")
+        if self.text:
+            head += f": {self.text}"
+        if self.latch is not None:
+            head = f"LATCH SET ({self.latch}). {head}"
+        if self.data:
+            return head + "\n" + json.dumps(self.data, indent=2, default=str)
+        return head
+
+
+def ok(text: str = "", **data: Any) -> ToolResult:
+    """Build an OK result."""
+    return ToolResult(ResultClass.OK, None, text, dict(data))
+
+
+def refused(reason: Reason, text: str = "", latch: str | None = None) -> ToolResult:
+    """Build a REFUSED result (nothing was sent)."""
+    return ToolResult(ResultClass.REFUSED, reason, text, {}, latch)
+
+
+def failed(reason: Reason, text: str = "", latch: str | None = None, **data: Any) -> ToolResult:
+    """Build a FAILED result (sent, ended neutral, state known)."""
+    return ToolResult(ResultClass.FAILED, reason, text, dict(data), latch)
+
+
+def unknown(reason: Reason, text: str = "", latch: str | None = None, **data: Any) -> ToolResult:
+    """Build an UNKNOWN result (sent, state not known; the latch is set)."""
+    return ToolResult(ResultClass.UNKNOWN, reason, text, dict(data), latch)
+
+
+class Refused(Exception):
+    """Raised inside a gated tool to end it as REFUSED (nothing was sent)."""
+
+    def __init__(self, reason: Reason, text: str = "") -> None:
+        super().__init__(f"{reason.value}: {text}")
+        self.reason = reason
+        self.text = text
+
+
+class Unknown(Exception):
+    """Raised inside a gated tool to end it as UNKNOWN (the gate sets the latch)."""
+
+    def __init__(self, reason: Reason, text: str = "") -> None:
+        super().__init__(f"{reason.value}: {text}")
+        self.reason = reason
+        self.text = text

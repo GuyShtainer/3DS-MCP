@@ -1,4 +1,4 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | setup --host <ip>``.
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip>``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -52,6 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("guard", help="run the guard (foreground TTY; you grant the lease here)")
     sub.add_parser("neutral", help="send three neutral packets straight to the console")
     sub.add_parser("stop", help="abort the guard (if up), then send neutral directly")
+    sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
     setup = sub.add_parser("setup", help="write console.toml")
     setup.add_argument("--host", dest="setup_host", required=True, help="console IP")
     return parser
@@ -60,6 +61,10 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point; returns the process exit code."""
     args = _build_parser().parse_args(argv)
+    if args.command == "serve":
+        from threeds_mcp.server.app import serve  # late: the SDK is heavy and only `serve` needs it
+
+        return serve()
     try:
         if args.command == "setup":
             host = validate_host(args.setup_host or args.host)

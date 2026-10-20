@@ -1,0 +1,166 @@
+"""Placeholders for facade areas whose lane has not landed.
+
+They fail closed or loud, never silently: a missing fence refuses every console call, a
+missing run folder answers NOT_BUILT. The lanes replace these in ``app.default_console``.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any, NoReturn
+
+from threeds_mcp.server.facade import (
+    ClockSample,
+    ConsoleTime,
+    ContextState,
+    FenceVerdict,
+    FileInfo,
+    LumaCheck,
+    LumaInfo,
+    Manifest,
+    ProcessInfo,
+    RunInfo,
+    ShotResult,
+    Verdict,
+    Which,
+)
+
+
+class NotBuilt(NotImplementedError):
+    """The lane that owns this area has not landed."""
+
+
+def _nope(area: str) -> NoReturn:
+    raise NotBuilt(f"{area} is not built yet")
+
+
+class HostClock:
+    """The host half of the clock facade; the console model arrives with lane W2's ClockStore."""
+
+    def wall(self) -> float:
+        """Host wall time."""
+        return time.time()
+
+    def mono(self) -> float:
+        """Host monotonic time."""
+        return time.monotonic()
+
+    def console_time(self) -> ConsoleTime | None:
+        """No console model yet."""
+        return None
+
+    def add_sample(self, sample: ClockSample) -> None:
+        """Samples are dropped until the ClockStore exists."""
+
+
+class UnbuiltFence:
+    """Lane H not landed: no allow record can exist, so every console call is refused."""
+
+    async def consume(self, tool: str) -> FenceVerdict:
+        """Refuse."""
+        return FenceVerdict(False, "the sub-agent fence is not built yet (lane H)")
+
+    def hint(self) -> str:
+        """Say so."""
+        return "not built (lane H)"
+
+
+class UnbuiltGdb:
+    """Lane G not landed."""
+
+    async def processes(self) -> list[ProcessInfo]:
+        """Not built."""
+        _nope("gdb")
+
+    async def read(self, target: str, where: str | int, length: int) -> bytes:
+        """Not built."""
+        _nope("gdb")
+
+    def last_luma(self) -> LumaInfo | None:
+        """Never seen."""
+        return None
+
+    async def check(self) -> LumaCheck:
+        """Unavailable."""
+        return LumaCheck(False, error="gdb is not built yet (lane G)")
+
+
+class UnbuiltFiles:
+    """Lane F not landed."""
+
+    async def get(self, path: str) -> bytes:
+        """Not built."""
+        _nope("files")
+
+    async def put(self, path: str, data: bytes) -> FileInfo:
+        """Not built."""
+        _nope("files")
+
+    async def exists(self, path: str) -> bool:
+        """Not built."""
+        _nope("files")
+
+    async def delete_own_shot(self, stem: str) -> bool:
+        """Not built."""
+        _nope("files")
+
+
+class UnbuiltScreens:
+    """Lane V not landed."""
+
+    async def shot(self, which: Which, *, right_eye: bool = False) -> ShotResult:
+        """Not built."""
+        _nope("screens")
+
+
+class UnbuiltContext:
+    """Lane V not landed: the context stays ``unknown`` (a shot in ``unknown`` is refused)."""
+
+    def current(self) -> ContextState:
+        """Always unknown."""
+        return ContextState()
+
+    def note_input(self, buttons: Sequence[str]) -> None:
+        """Ignored."""
+
+    def set(self, name: str, how: str) -> None:
+        """Ignored."""
+
+    def invalidate(self) -> None:
+        """Nothing to drop."""
+
+
+class UnbuiltManifests:
+    """Lane W1 not landed: no manifests."""
+
+    def names(self) -> list[str]:
+        """None."""
+        return []
+
+    def get(self, name: str) -> Manifest | None:
+        """None."""
+        return None
+
+    def for_process(self, process_name: str) -> Manifest | None:
+        """None."""
+        return None
+
+
+class UnbuiltRun:
+    """Lane W2 not landed: no run folder, no transcript."""
+
+    def current(self) -> RunInfo | None:
+        """No run."""
+        return None
+
+    def start(self, label: str) -> RunInfo:
+        """Not built."""
+        _nope("the run folder")
+
+    def end(self, verdict: Verdict) -> RunInfo:
+        """Not built."""
+        _nope("the run folder")
+
+    def record(self, entry: Mapping[str, Any]) -> None:
+        """Dropped until the transcript exists."""

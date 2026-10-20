@@ -1,0 +1,111 @@
+"""The tool registry: the ONLY module that imports the MCP SDK (PLAN 8 risk 2: SDK drift).
+
+``Registry`` holds ``ToolSpec``s, decides which are registered (inert server, cleared flags),
+wraps console tools in the gate, and builds an ``MCPServer``. Console tools are registered
+with ``readOnlyHint: false``: ``ToolAnnotations(read_only_hint=False)`` is the pydantic field
+behind the wire key ``readOnlyHint`` (mcp_types/_types.py ``ToolAnnotations``, alias_generator
+``to_camel``), passed as ``annotations=`` to ``MCPServer.add_tool``
+(mcp/server/mcpserver/server.py, ``MCPServer.add_tool``). A tool that returns a ``CallToolResult``
+is passed through unchanged (mcp/server/mcpserver/utilities/func_metadata.py ``convert_result``),
+which is how ``isError`` is set.
+"""
+
+from __future__ import annotations
+
+import inspect
+from collections.abc import Iterable
+from typing import Any
+
+from mcp.server import MCPServer
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+
+from threeds_mcp import __version__
+from threeds_mcp.server.facade import CalibrationFacade
+from threeds_mcp.server.gate import Gate, GateSession
+from threeds_mcp.server.results import ToolResult
+from threeds_mcp.server.spec import Kind, ToolSpec
+
+SERVER_NAME = "3ds-mcp"
+
+
+def to_call_tool_result(result: ToolResult) -> CallToolResult:
+    """Convert a ``ToolResult`` to the SDK's result: one text block, ``isError`` on all but OK."""
+    return CallToolResult(content=[TextContent(type="text", text=result.render())], is_error=result.is_error)
+
+
+class Registry:
+    """Specs in, an ``MCPServer`` out. ``calibration`` decides what is registered."""
+
+    def __init__(self, gate: Gate, calibration: CalibrationFacade) -> None:
+        self._gate = gate
+        self._calibration = calibration
+        self._specs: dict[str, ToolSpec] = {}
+
+    def add(self, *specs: ToolSpec) -> None:
+        """Add specs; a duplicate name is a programming error."""
+        for spec in specs:
+            if spec.name in self._specs:
+                raise ValueError(f"tool {spec.name} registered twice")
+            self._specs[spec.name] = spec
+
+    def active(self) -> list[ToolSpec]:
+        """The specs that are registered now: all when calibrated, ``inert_ok`` ones when inert;
+        a spec with ``requires_flag`` only while that flag is cleared."""
+        out = []
+        for spec in self._specs.values():
+            if self._calibration.inert and not spec.inert_ok:
+                continue
+            if spec.requires_flag is not None and not self._calibration.flag(spec.requires_flag):
+                continue
+            out.append(spec)
+        return out
+
+    def names(self) -> list[str]:
+        """The registered tool names (what ``tools/list`` shows and gate step 1 checks)."""
+        return [spec.name for spec in self.active()]
+
+    def _callable(self, spec: ToolSpec) -> Any:
+        """Wrap ``spec.fn`` for the SDK: hide the session parameter, route through the gate."""
+        signature = inspect.signature(spec.fn, eval_str=True)
+        parameters = list(signature.parameters.values())
+        gated = spec.kind is not Kind.LOCAL
+        if gated:
+            parameters = parameters[1:]
+        gate = self._gate
+
+        async def tool(**kwargs: Any) -> CallToolResult:
+            if not gated:
+                return to_call_tool_result(await spec.fn(**kwargs))
+
+            async def body(session: GateSession) -> ToolResult:
+                return await spec.fn(session, **kwargs)
+
+            return to_call_tool_result(await gate.run(spec, kwargs, body))
+
+        tool.__name__ = spec.name
+        tool.__doc__ = spec.description or spec.fn.__doc__
+        tool.__signature__ = signature.replace(parameters=parameters, return_annotation=inspect.Signature.empty)  # type: ignore[attr-defined]
+        return tool
+
+    def build_mcp(self) -> MCPServer:
+        """Build the SDK server with the active tools."""
+        server = MCPServer(SERVER_NAME, version=__version__, log_level="WARNING")
+        for spec in self.active():
+            server.add_tool(
+                self._callable(spec),
+                name=spec.name,
+                description=spec.description or spec.fn.__doc__,
+                annotations=ToolAnnotations(read_only_hint=spec.is_read_only),
+                structured_output=False,
+            )
+        return server
+
+    @staticmethod
+    async def serve_stdio(server: MCPServer) -> None:
+        """Serve ``server`` over stdio until the client closes."""
+        await server.run_stdio_async()
+
+
+def tool_names(specs: Iterable[ToolSpec]) -> list[str]:
+    """Names of ``specs`` (small helper for tests and status)."""
+    return [spec.name for spec in specs]

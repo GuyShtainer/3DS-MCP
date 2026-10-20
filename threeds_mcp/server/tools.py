@@ -1,0 +1,156 @@
+"""The small tools: status, now, stopwatch, stop, neutral, release and the run stubs.
+
+None of them sends to the console except ``n3ds_stop`` / ``n3ds_neutral`` (Kind.SAFETY, which
+use the guard's abort and the direct neutral path). ``n3ds_status`` NEVER connects to the
+console: it asks the local guard socket and reads files and caches.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+from collections.abc import Callable
+from typing import Literal
+
+from threeds_mcp.config import ConfigError
+from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.facade import Console
+from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
+from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.server.unbuilt import NotBuilt
+
+STOP_BUDGET = ToolBudget(10.0, 0.0)  # abort + neutral; no lease is needed to stop
+
+
+def _iso(epoch: float) -> str:
+    return dt.datetime.fromtimestamp(epoch, dt.UTC).isoformat(timespec="milliseconds")
+
+
+class Stopwatches:
+    """Named stopwatches on the host monotonic clock."""
+
+    def __init__(self, mono: Callable[[], float]) -> None:
+        self._mono = mono
+        self._started: dict[str, float] = {}
+        self._laps: dict[str, float] = {}
+
+    def apply(self, action: str, name: str) -> ToolResult:
+        """Run ``start`` / ``lap`` / ``stop`` / ``reset`` on stopwatch ``name``."""
+        now = self._mono()
+        if action == "start":
+            self._started[name] = self._laps[name] = now
+            return ok(f"stopwatch {name} started", name=name, elapsed_s=0.0)
+        if action == "reset":
+            self._started.pop(name, None)
+            self._laps.pop(name, None)
+            return ok(f"stopwatch {name} cleared", name=name)
+        if name not in self._started:
+            return refused(Reason.BAD_ARGUMENT, f"stopwatch {name} is not running")
+        elapsed = now - self._started[name]
+        lap = now - self._laps[name]
+        self._laps[name] = now
+        if action == "stop":
+            del self._started[name], self._laps[name]
+        return ok(f"{name}: {elapsed:.3f} s", name=name, elapsed_s=round(elapsed, 3), lap_s=round(lap, 3))
+
+
+def build_small_tools(
+    console: Console, gate: Gate, identity: ServerIdentity, tool_names: Callable[[], list[str]]
+) -> list[ToolSpec]:
+    """Return the specs of the small tools, bound to ``console`` and ``gate``."""
+    stopwatches = Stopwatches(console.clock.mono)
+
+    async def n3ds_status() -> ToolResult:
+        """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Never touches the console."""
+        guard = await console.guard.status()
+        record = gate.peek_latch()
+        latch = guard.latch or record
+        luma = console.gdb.last_luma()
+        holder = gate.lock.holder()
+        run = console.run.current()
+        data = {
+            "latch": {"set": latch is not None, "reason": latch, "guard": guard.latch, "record": record},
+            "fence": console.fence.hint(),
+            "lock": None if holder is None else dataclasses.asdict(holder),
+            "guard": {
+                "reachable": guard.reachable, "protocol": guard.protocol, "bound": guard.bound,
+                "lease_s": guard.lease_s, "playing": guard.playing, "error": guard.error,
+            },  # fmt: skip
+            "luma": None if luma is None else {
+                "version": luma.version, "debugger_on": luma.debugger_on,
+                "age_s": round(console.clock.mono() - luma.seen_mono, 1),
+            },  # fmt: skip
+            "calibration": console.calibration.describe(),
+            "run": None if run is None else dataclasses.asdict(run),
+            "context": dataclasses.asdict(console.context.current()),
+            "server": {"pid": identity.pid, "code": identity.code, "tools": tool_names()},
+        }
+        return ToolResult(ResultClass.OK, None, "server status", data, latch)
+
+    async def n3ds_now() -> ToolResult:
+        """Host time and, when a good clock sample is young enough, the console's estimated time."""
+        wall = console.clock.wall()
+        estimate = console.clock.console_time()
+        console_part = (
+            {"console_utc": None, "console_note": "no clock sample young enough"} if estimate is None else
+            {"console_utc": _iso(estimate.utc), "console_age_s": round(estimate.age_s, 1), "console_source": estimate.source}
+        )  # fmt: skip
+        return ok(f"host {_iso(wall)}", host_utc=_iso(wall), host_epoch=round(wall, 3), **console_part)
+
+    async def n3ds_stopwatch(action: Literal["start", "lap", "stop", "reset"], name: str = "default") -> ToolResult:
+        """A host-side stopwatch: start, lap, stop or reset the named one."""
+        return stopwatches.apply(action, name)
+
+    async def n3ds_neutral(session: GateSession) -> ToolResult:
+        """Send neutral input straight to the console (not through the guard)."""
+        return await _send_neutral(console, abort=False)
+
+    async def n3ds_stop(session: GateSession) -> ToolResult:
+        """Abort whatever the guard is playing, then send neutral straight to the console."""
+        return await _send_neutral(console, abort=True)
+
+    async def n3ds_release() -> ToolResult:
+        """Release the machine-wide console lock (only when no console tool is running; the latch is untouched)."""
+        return gate.release_lock()
+
+    async def n3ds_run_start(label: str = "run") -> ToolResult:
+        """Open a run folder and transcript (lane W2 fills this in)."""
+        try:
+            info = console.run.start(label)
+        except NotBuilt as exc:
+            return refused(Reason.NOT_BUILT, str(exc))
+        return ok(f"run {info.label} started", **dataclasses.asdict(info))
+
+    async def n3ds_run_end(verdict: Literal["PASS", "FAIL", "UNPROVEN"]) -> ToolResult:
+        """Close the run with PASS, FAIL or UNPROVEN (lane W2 fills this in)."""
+        try:
+            info = console.run.end(verdict)
+        except NotBuilt as exc:
+            return refused(Reason.NOT_BUILT, str(exc))
+        return ok(f"run ended {verdict}", **dataclasses.asdict(info))
+
+    return [
+        ToolSpec("n3ds_status", n3ds_status, Kind.LOCAL, n3ds_status.__doc__ or "", inert_ok=True),
+        ToolSpec("n3ds_now", n3ds_now, Kind.LOCAL, n3ds_now.__doc__ or "", inert_ok=True),
+        ToolSpec("n3ds_stopwatch", n3ds_stopwatch, Kind.LOCAL, n3ds_stopwatch.__doc__ or "", inert_ok=True),
+        ToolSpec("n3ds_release", n3ds_release, Kind.LOCAL, n3ds_release.__doc__ or "", read_only=False),
+        ToolSpec("n3ds_run_start", n3ds_run_start, Kind.LOCAL, n3ds_run_start.__doc__ or "", inert_ok=True, read_only=False),
+        ToolSpec("n3ds_run_end", n3ds_run_end, Kind.LOCAL, n3ds_run_end.__doc__ or "", inert_ok=True, read_only=False),
+        ToolSpec("n3ds_neutral", n3ds_neutral, Kind.SAFETY, n3ds_neutral.__doc__ or "", STOP_BUDGET, inert_ok=True),
+        ToolSpec("n3ds_stop", n3ds_stop, Kind.SAFETY, n3ds_stop.__doc__ or "", STOP_BUDGET, inert_ok=True),
+    ]
+
+
+async def _send_neutral(console: Console, *, abort: bool) -> ToolResult:
+    """Optionally abort the guard, then send the direct neutral burst."""
+    aborted = await console.guard.abort() if abort else None
+    try:
+        count = await console.neutral()
+    except ConfigError as exc:
+        return failed(Reason.BAD_ARGUMENT, f"no console configured: {exc}", guard_aborted=aborted)
+    except OSError as exc:
+        console.guard.latch_pending(f"direct neutral failed: {exc}")
+        return unknown(Reason.INTERNAL, f"neutral could not be sent: {exc}", guard_aborted=aborted)
+    return ok(f"{count} neutral packets sent", packets=count, guard_aborted=aborted)
+

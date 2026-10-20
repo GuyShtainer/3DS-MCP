@@ -1,0 +1,407 @@
+"""The ``Console`` facade: every protocol a lane codes against (PLAN 3.1).
+
+Each area is a ``typing.Protocol``. A lane implements its own area for real and tests
+against the fake in ``tests/fakes/<area>.py``; nobody reaches past the facade. Calls that
+do I/O are ``async``. See docs/phase1/FACADE.md for who builds and who consumes each one.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol, runtime_checkable
+
+from threeds_mcp.script import Step
+
+GUARD_PROTOCOL = 2  # the guard protocol this server speaks (lane K's guard reports it in status)
+
+Which = Literal["top", "bottom", "both"]
+Verdict = Literal["PASS", "FAIL", "UNPROVEN"]
+
+
+# ---------------------------------------------------------------- guard
+@dataclass(frozen=True)
+class GuardStatus:
+    """The guard's state. ``reachable=False`` means nothing answered; the rest is then default.
+
+    Wire keys (lane K's contract): ``protocol`` (int), ``bound`` (this client is the bound one),
+    ``lease_s`` (seconds left or null), ``latched`` (bool) + ``latch_reason``, ``playing``.
+    """
+
+    reachable: bool
+    protocol: int = 0
+    bound: bool = False
+    lease_s: float | None = None
+    latch: str | None = None
+    playing: bool = False
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class PlayOutcome:
+    """The outcome of ``guard.play``.
+
+    ``reached`` is False when nothing was sent (the guard could not be connected); ``lost`` is
+    True when the request went out but the answer never came (the guard or the link died, or
+    the reply timed out): the console's input state is then unknown.
+    """
+
+    ok: bool
+    error: str = ""
+    sent_ms: Sequence[float] = ()
+    anchor_wall: float = 0.0
+    anchor_mono: float = 0.0
+    reached: bool = True
+    lost: bool = False
+
+
+@dataclass(frozen=True)
+class ConfirmResult:
+    """A guard confirmation: ``yes`` only on an explicit ``y``; ``reason`` says why not."""
+
+    yes: bool
+    reason: str = ""
+
+
+class GuardFacade(Protocol):
+    """The guard: the only path to the console's input. Built by lane K (client side: S0)."""
+
+    async def hello(self, *, pid: int, name: str, code: str) -> bool:
+        """Announce this server (and keep the connection open); True when the guard bound it."""
+        ...
+
+    async def play(self, script: Sequence[Step]) -> PlayOutcome:
+        """Play a validated script on the guard's clock."""
+        ...
+
+    async def abort(self) -> bool:
+        """Abort and send neutral; True when the guard acknowledged."""
+        ...
+
+    async def status(self) -> GuardStatus:
+        """Return the guard's state (latch, protocol, binding, lease); never raises."""
+        ...
+
+    async def confirm(self, question: str, tool: str) -> ConfirmResult:
+        """Ask the human in the guard window; no answer within the confirm bound = no."""
+        ...
+
+    async def latch(self, reason: str) -> bool:
+        """Ask the guard to set its durable latch; False when it is unreachable."""
+        ...
+
+    def latch_pending(self, reason: str) -> None:
+        """Write the on-disk ``latch-pending`` record (the guard is gone). Synchronous: it must
+        work inside a cancelled, shielded cleanup. The server never deletes it."""
+        ...
+
+
+# ---------------------------------------------------------------- gdb
+@dataclass(frozen=True)
+class ProcessInfo:
+    """One process from Luma's ``osdata``: pid and the 8-character name only."""
+
+    pid: int
+    name: str
+
+
+@dataclass(frozen=True)
+class LumaInfo:
+    """The last Luma version seen and when (``seen_mono`` is a ``clock.mono()`` value)."""
+
+    version: str
+    debugger_on: bool
+    seen_mono: float
+
+
+@dataclass(frozen=True)
+class LumaCheck:
+    """Gate step 7's result for one GDB connection."""
+
+    ok: bool
+    version: str = ""
+    debugger_on: bool = False
+    error: str = ""
+
+
+class GdbFacade(Protocol):
+    """The fenced GDB client. Built by lane G."""
+
+    async def processes(self) -> list[ProcessInfo]:
+        """List processes (``osdata``)."""
+        ...
+
+    async def read(self, target: str, where: str | int, length: int) -> bytes:
+        """Read ``length`` bytes of manifest process ``target`` at a symbol name or an address."""
+        ...
+
+    def last_luma(self) -> LumaInfo | None:
+        """The cached Luma version of the last GDB connection, or None. Never connects."""
+        ...
+
+    async def check(self) -> LumaCheck:
+        """Check Luma's version and debugger on the current GDB connection (cached per connection;
+        connects when needed). Gate step 7."""
+        ...
+
+
+# ---------------------------------------------------------------- files
+@dataclass(frozen=True)
+class FileInfo:
+    """What a ``put`` wrote: size and SHA-1 of the bytes read back."""
+
+    path: str
+    size: int
+    sha1: str
+
+
+class FilesFacade(Protocol):
+    """The single vFile client. Built by lane F. No raw write or unlink is exposed."""
+
+    async def get(self, path: str) -> bytes:
+        """Read a file (policy: manifest logs/saves/writable, ``sdmc:/3ds-mcp/``, own shots)."""
+        ...
+
+    async def put(self, path: str, data: bytes) -> FileInfo:
+        """Write a file with read-back and restore (policy: manifest writable, ``sdmc:/3ds-mcp/``)."""
+        ...
+
+    async def exists(self, path: str) -> bool:
+        """Say whether a path exists (a stat, never a failed open)."""
+        ...
+
+    async def delete_own_shot(self, stem: str) -> bool:
+        """The macro's only delete: a name this run created under ``sdmc:/luma/screenshots/``."""
+        ...
+
+
+# ---------------------------------------------------------------- screens, context
+@dataclass(frozen=True)
+class ClockSample:
+    """One clock sample: console time minus host time at a point (offset plus the A-to-name delay)."""
+
+    offset_ms: float
+    source: str
+    at_mono: float
+
+
+@dataclass(frozen=True)
+class ShotResult:
+    """The outcome of one screenshot macro run.
+
+    ``status`` is ``ok`` or the macro's failure word (``missed``, ``no_bot``, ``ambiguous``, ...).
+    ``images`` maps ``top`` / ``bottom`` (/ ``top_right``) to PNG bytes, ``paths`` to the run-folder
+    files. ``latched`` is True when the macro set the latch.
+    """
+
+    status: str
+    images: Mapping[str, bytes] = field(default_factory=dict)
+    paths: Mapping[str, str] = field(default_factory=dict)
+    sample: ClockSample | None = None
+    note: str = ""
+    latched: bool = False
+
+    @property
+    def ok(self) -> bool:
+        """True when the shot succeeded."""
+        return self.status == "ok"
+
+
+class ScreensFacade(Protocol):
+    """Screenshots and closed checks. Built by lane V."""
+
+    async def shot(self, which: Which, *, right_eye: bool = False) -> ShotResult:
+        """Run the screenshot macro (one critical section) for ``which`` screens."""
+        ...
+
+
+@dataclass(frozen=True)
+class ContextState:
+    """What the server believes is in front. ``name`` is ``unknown`` until bootstrapped.
+
+    ``how`` says how it was verified (``g_frame``, ``confirm``, ``shot``, ``none``);
+    ``set_mono`` is when; ``inputs_since`` counts inputs noted since.
+    """
+
+    name: str = "unknown"
+    how: str = "none"
+    set_mono: float = 0.0
+    inputs_since: int = 0
+
+
+class ContextFacade(Protocol):
+    """The context state machine (name, how verified, when, inputs since). Built by lane V."""
+
+    def current(self) -> ContextState:
+        """Return the current context."""
+        ...
+
+    def note_input(self, buttons: Sequence[str]) -> None:
+        """Record an input; it may keep or drop the context by lane V's rules."""
+        ...
+
+    def set(self, name: str, how: str) -> None:
+        """Set the context after a verified bootstrap."""
+        ...
+
+    def invalidate(self) -> None:
+        """Set the context to ``unknown`` (any latch, any unexpected input)."""
+        ...
+
+
+# ---------------------------------------------------------------- clock, manifests, run
+@dataclass(frozen=True)
+class ConsoleTime:
+    """An estimate of the console's wall clock: ``utc`` (epoch s), ``age_s`` since the last good sample."""
+
+    utc: float
+    age_s: float
+    source: str
+
+
+class ClockFacade(Protocol):
+    """Host time and the console clock model. Host side built in S0's fake; ClockStore by lane W2."""
+
+    def wall(self) -> float:
+        """Host wall time (epoch seconds)."""
+        ...
+
+    def mono(self) -> float:
+        """Host monotonic time (seconds)."""
+        ...
+
+    def console_time(self) -> ConsoleTime | None:
+        """The console clock estimate, or None when no good sample is young enough."""
+        ...
+
+    def add_sample(self, sample: ClockSample) -> None:
+        """Feed a sample (lane V's shots, lane G's ``clock_refresh``)."""
+        ...
+
+
+@dataclass(frozen=True)
+class Manifest:
+    """A manifest, reduced to what the facade consumers need. Lane W1 owns the schema."""
+
+    name: str
+    title_id: str
+    process_name: str
+    logs: tuple[str, ...] = ()
+    saves: tuple[str, ...] = ()
+    writable: tuple[str, ...] = ()
+    build_id_symbol: str = ""
+    frame_symbol: str = ""
+
+
+class ManifestsFacade(Protocol):
+    """Loaded manifests. Built by lane W1."""
+
+    def names(self) -> list[str]:
+        """The manifest names."""
+        ...
+
+    def get(self, name: str) -> Manifest | None:
+        """One manifest by name."""
+        ...
+
+    def for_process(self, process_name: str) -> Manifest | None:
+        """The manifest whose 8-character process name matches."""
+        ...
+
+
+@dataclass(frozen=True)
+class RunInfo:
+    """A run folder: ``folder`` is its path, ``label`` what the caller named it."""
+
+    folder: str
+    label: str
+    started_utc: str
+    verdict: str = ""
+
+
+class RunFacade(Protocol):
+    """The run folder and transcript. Built by lane W2."""
+
+    def current(self) -> RunInfo | None:
+        """The open run, or None."""
+        ...
+
+    def start(self, label: str) -> RunInfo:
+        """Open a run folder and its transcript."""
+        ...
+
+    def end(self, verdict: Verdict) -> RunInfo:
+        """Close the run with PASS / FAIL / UNPROVEN."""
+        ...
+
+    def record(self, entry: Mapping[str, Any]) -> None:
+        """Append one transcript line (flushed). The gate calls it once per console call."""
+        ...
+
+
+# ---------------------------------------------------------------- calibration, fence
+@runtime_checkable
+class CalibrationFacade(Protocol):
+    """The loaded calibration (``threeds_mcp.calibration.Calibration`` implements it)."""
+
+    inert: bool
+    reason: str
+    digest: str
+
+    def param(self, name: str) -> float:
+        """Effective value of a parameter."""
+        ...
+
+    def flag(self, name: str) -> bool:
+        """True only for a cleared flag."""
+        ...
+
+    def accepted_luma(self) -> tuple[str, ...]:
+        """Luma versions the gate accepts (v13.4 plus the cleared ``tested_luma`` versions)."""
+        ...
+
+    def describe(self) -> dict[str, Any]:
+        """Params with sources, flags with cleared text, inert reason."""
+        ...
+
+
+@dataclass(frozen=True)
+class FenceVerdict:
+    """Gate step 2: an unconsumed hook ``allow`` record for this call was found (and consumed) or not."""
+
+    allowed: bool
+    reason: str = ""
+
+
+class FenceFacade(Protocol):
+    """The sub-agent fence's server side. Built by lane H."""
+
+    async def consume(self, tool: str) -> FenceVerdict:
+        """Find an unconsumed ``allow`` record for ``tool`` (<= 5 s old), consume it, say so."""
+        ...
+
+    def hint(self) -> str:
+        """A one-line early hint for ``status`` (is the hook entry configured?). Never blocks."""
+        ...
+
+
+# ---------------------------------------------------------------- the aggregate
+DirectNeutral = Callable[[], Awaitable[int]]
+
+
+@dataclass
+class Console:
+    """Everything a tool may touch. ``neutral`` is the direct UDP path of ``cli.send_neutral``:
+    it never goes through the guard, and returns how many packets it sent."""
+
+    guard: GuardFacade
+    gdb: GdbFacade
+    files: FilesFacade
+    screens: ScreensFacade
+    context: ContextFacade
+    clock: ClockFacade
+    manifests: ManifestsFacade
+    run: RunFacade
+    calibration: CalibrationFacade
+    fence: FenceFacade
+    neutral: DirectNeutral
