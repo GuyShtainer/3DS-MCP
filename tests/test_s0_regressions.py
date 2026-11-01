@@ -1,5 +1,5 @@
 """Regression tests for the S0 adversarial pre-review (docs/phase1/reviews/S0-PREREVIEW.md): one or more tests
-per finding F01-F17, each of which failed on commit 6a7d499."""
+per finding F01-F17, each of which failed on commit ba7ab69."""
 
 import math
 
