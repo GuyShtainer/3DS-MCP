@@ -556,6 +556,16 @@ def test_the_toolchain_lines_name_the_devkitarm_compiler_and_libctru(tmp_path: P
     assert any("DEVKITARM is unset" in ln for ln in plain) and any("libctru: unavailable" in ln for ln in plain)
 
 
+def test_the_libctru_line_also_finds_a_plain_pacman(tmp_path: Path) -> None:
+    pro = tmp_path / "devkitPro" / "pacman" / "bin"         # the macOS installer's name for dkp-pacman
+    pro.mkdir(parents=True)
+    pm = pro / "pacman"
+    pm.write_text("#!/bin/sh\necho 'libctru 2.7.0-1'\n")
+    pm.chmod(0o755)
+    lines = rc.toolchain_lines("make", dict(os.environ, DEVKITPRO=str(tmp_path / "devkitPro")))
+    assert "libctru: libctru 2.7.0-1" in lines
+
+
 def test_a_project_outside_the_worktree_is_refused(repo) -> None:
     for bad in ("../x", "/etc", "testapp/../..", "a b", "-x", ""):
         with pytest.raises(rc.DriverError, match="--project"):
@@ -632,6 +642,13 @@ def test_the_driver_warns_when_base_and_head_are_the_same_commit_or_nothing_is_h
     assert any(ln.startswith("WARNING: the head sources hold no MCPPROBE(...) hook") for ln in rep.lines)
     ok = _drive(repo, monkeypatch, "hooked")
     assert not any(ln.startswith("WARNING") for ln in ok.lines)
+
+
+def test_a_symbolic_head_is_read_in_the_callers_repo_not_the_scratch_worktree(repo, monkeypatch) -> None:
+    _git(repo["repo"], "checkout", "-q", "--detach", "hooked")
+    rep = _drive(repo, monkeypatch, "HEAD")                 # inside the scratch worktree HEAD would be the base
+    assert rep.ok and rep.lines[-1] == "RESULT: IDENTICAL, control passed", "\n".join(rep.lines)
+    assert not any(ln.startswith("WARNING") for ln in rep.lines), "\n".join(rep.lines)   # no "head holds no hook"
 
 
 def test_the_driver_with_fsmatrix_builds_a_fifth_elf_and_its_control_passes(repo, monkeypatch) -> None:

@@ -558,12 +558,23 @@ def toolchain_lines(make: str, env: dict[str, str]) -> list[str]:
             "arm-none-eabi-gcc: DEVKITARM is unset or has no bin/arm-none-eabi-gcc; PATH's: "
             + _tool_version(["arm-none-eabi-gcc", "--version"], env)
         )
-    pacman = Path(devkitpro) / "pacman" / "bin" / "dkp-pacman" if devkitpro else None
-    if pacman is not None and pacman.is_file():
+    # Linux installs name it dkp-pacman; the macOS installer ships it as plain pacman
+    names = ("dkp-pacman", "pacman")
+    found = [Path(devkitpro) / "pacman" / "bin" / n for n in names] if devkitpro else []
+    pacman = next((f for f in found if f.is_file()), None)
+    if pacman is not None:
         lines.append("libctru: " + _tool_version([str(pacman), "-Q", "libctru"], env))
     else:
-        lines.append("libctru: unavailable (no $DEVKITPRO/pacman/bin/dkp-pacman)")
+        lines.append("libctru: unavailable (no $DEVKITPRO/pacman/bin/dkp-pacman or pacman)")
     return lines
+
+
+def _pin_ref(repo: Path, ref: str) -> str:
+    """The commit sha `ref` names in `repo`; an unknown ref is returned as given and fails at its checkout."""
+    try:
+        return _run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]).strip() or ref
+    except DriverError:
+        return ref
 
 
 @dataclasses.dataclass
@@ -672,6 +683,8 @@ def run_driver(
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)], capture_output=True)
         shutil.rmtree(wt, ignore_errors=True)
     _run(["git", "-C", str(repo), "worktree", "prune"])
+    # a symbolic ref (HEAD, a branch) would be read again inside the scratch worktree, where HEAD is the base
+    base, head = _pin_ref(repo, base), _pin_ref(repo, head)
     _run(["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), base])
     env = {k: v for k, v in os.environ.items() if k not in _ENV_DROPPED}
     env.update(SOURCE_DATE_EPOCH=source_date_epoch, TZ="UTC", LC_ALL="C")
