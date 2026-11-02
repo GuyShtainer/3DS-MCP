@@ -92,6 +92,27 @@ class Reason(str, Enum):
     NOT_QUIET = "not_quiet"
     FILES_CHANGED = "files_changed"
     NEEDS_CONFIRM = "needs_confirm"
+    # Phase 3 (PLAN 5): the debug probe's codes, merged here by the main loop. REFUSED: PROBE_ABSENT, PROBE_ABI, PROBE_NONCE,
+    # PROBE_CLOCK, APP_NOT_RUNNING, PROBE_HUSHED, PROBE_FRAME_TOO_SLOW, PROBE_NAME_TAKEN. FAILED: PROBE_NO_ANSWER,
+    # PROBE_BAD_ANSWER, PROBE_NO_FRAME, PROBE_NO_EYE, PROBE_TOO_BIG, PROBE_TORN. UNKNOWN + latch: PROBE_HELLO_UNANSWERED,
+    # PROBE_HUSH_UNREADABLE, PROBE_MARKER_UNSURE.
+    PROBE_ABSENT = "probe_absent"
+    PROBE_ABI = "probe_abi"
+    PROBE_NONCE = "probe_nonce"
+    PROBE_CLOCK = "probe_clock"
+    APP_NOT_RUNNING = "app_not_running"
+    PROBE_HUSHED = "probe_hushed"
+    PROBE_FRAME_TOO_SLOW = "probe_frame_too_slow"
+    PROBE_NAME_TAKEN = "probe_name_taken"
+    PROBE_NO_ANSWER = "probe_no_answer"
+    PROBE_BAD_ANSWER = "probe_bad_answer"
+    PROBE_NO_FRAME = "probe_no_frame"
+    PROBE_NO_EYE = "probe_no_eye"
+    PROBE_TOO_BIG = "probe_too_big"
+    PROBE_TORN = "probe_torn"
+    PROBE_HELLO_UNANSWERED = "probe_hello_unanswered"
+    PROBE_HUSH_UNREADABLE = "probe_hush_unreadable"
+    PROBE_MARKER_UNSURE = "probe_marker_unsure"
     # stubs
     NOT_BUILT = "not_built"
 

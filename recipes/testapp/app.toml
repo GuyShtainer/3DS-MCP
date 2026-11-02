@@ -20,33 +20,57 @@ kill_safe = true
 # The test app writes a build id into boot.txt, which proves an install (other apps default to FBI's notify).
 install_proof = "build_id"
 
+# Phase 3 (plan 9, lane T). The test app links the debug probe in its MCPPROBE=1 build. `probe` is widening (it lets the
+# server make this app write files in sdmc:/3ds-mcp/probe/0MCPTEST/), so the guard confirms it per app. The probe's boot
+# lines go into the app's own boot.txt block (a `logs` entry), so no `boot` key.
+# tests/test_manifests_phase2.py::test_the_probe_lines_of_the_testapp_recipe_parse checks these lines.
+probe = {}
+
 # Files a run pulls back from the console.
 logs = [
   "sdmc:/3ds-mcp/testapp/boot.txt",
   "sdmc:/3ds-mcp/testapp/edges.csv",
   "sdmc:/3ds-mcp/testapp/frames.csv",
+  "sdmc:/3ds-mcp/testapp/fsmatrix.csv",   # PM0: the FS matrix's result (testapp/fsmatrix/CSV.md); the previous run's is .prev, not listed.
+                                          # NO generic get / log pull of this file while the test app runs: the matrix appends to it,
+                                          # and a read of a file the app holds open is the R-while-W case itself (review m12)
 ]
+
+# No `transient` entry (plan M4 of review 2): nothing under sdmc:/3ds-mcp/probe/ or sdmc:/3ds-mcp/fsmatrix/ may be named
+# here; the fsmatrix folder holds arm.txt / stop.txt / cell files that only the matrix and lane R touch.
 
 # Globals the probes read over GDB. Addresses come from `nm` on the ELF that built the installed .cia
 # (boot.txt carries the matching build id and the runtime addresses). The values below are from the
 # current build and move with every code change; they are a cross-check, not the source of truth.
-symbols = ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id"]
+symbols = ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id", "mcpprobe_mailbox"]
 
 [symbol.g_frame]
 size = 4
 address = "0x00121000"
+type = "u32"
 
 [symbol.g_ms]            # directly after g_frame: one 8-byte read gets both
 size = 4
 address = "0x00121004"
+type = "u32"
 
 [symbol.g_shot]          # seqlock: u32 seq at +0 (odd = being written, seq/2 = shots seen), name[40] at +4
 size = 44
 address = "0x00122db0"
+type = "bytes"
 
 [symbol.g_loss]          # 5 x u32: ring_dropped, hist_dropped, io_errors, scan_truncated, resumes
 size = 20
 address = "0x00122ddc"
+type = "bytes"
 
 [symbol.g_build_id]
 address = "0x0011f1a8"
+
+# The probe's mailbox (MCPPROBE=1 builds only; absent from a release or FSMATRIX=1 ELF). size = total_bytes of the default
+# layout: 0x1220 (header, counters, pub) + 16 (ring header) + 16384 (log) + 32 (frame header) + 288000 (frame) = 309072.
+# The address is a placeholder: take it from `nm` on the MCPPROBE=1 ELF on the Mac, like the others.
+[symbol.mcpprobe_mailbox]
+size = 309072
+address = "0x00130000"
+type = "bytes"

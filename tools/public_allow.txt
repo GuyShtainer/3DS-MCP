@@ -1,6 +1,8 @@
 # Exceptions to the file-type and 512 KB size gates of tools/public_check.sh.
 # One repo-relative path per line; blank lines and # comments are ignored.
-# Only ORIGINAL art belongs here (for example the test app's icon and banner).
+# Only ORIGINAL art belongs here (for example the test app's icon and banner), and generated test vectors of our own
+# (debugprobe/tests/golden/make_golden.py; regenerate the file and this line's sha together).
 testapp/icon.png c090a636d47a57cef5a0ad56f36947e9f7ff7513
 testapp/banner.png fd928e809160c861c4d55bd2f241e0ace488354a
 testapp/banner.wav f66fd525ae184c5ea87bd0ce3f54902b544275fd
+debugprobe/tests/golden/frame-row-rgba8.hex 6ba75752f640657d157738d560075aae99da7587

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Host tests for the portable core (plan v3, lane D, [cloud] gates).
+#   make          build with  cc -std=c11 -Wall -Wextra -Werror  and run everything, then check the boot block
+#                 the probe writes against the server's own parser (python3, if the repo imports)
+#   make asan     the same under -fsanitize=address,undefined
+#   make fuzz     the fuzz at 10x the iterations (FUZZ_ITERS=10000000)
+#   make clean
+# The [Mac] gates (devkitARM -Werror, disassembly) are in mac_gates.sh.
+CC ?= cc
+CORE := ../core
+WARN := -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter
+CFLAGS ?= -O2 -g
+INC := -I$(CORE) -I../include
+TESTS := test_main.c rig.c test_golden.c test_core.c test_hush.c test_ring.c test_frame.c test_freeze.c test_fuzz.c
+SRC := $(TESTS) $(wildcard $(CORE)/mcpprobe_*.c)
+DEPS := $(wildcard *.h) $(wildcard $(CORE)/*.h) $(wildcard ../include/*.h)
+BUILD := build
+
+all: $(BUILD)/test_plain
+	$(BUILD)/test_plain
+	@if command -v python3 >/dev/null 2>&1; then python3 check_boot_block.py || exit 1; else echo "    (python3 not found: boot block parser check skipped)"; fi
+
+asan: $(BUILD)/test_asan
+	$(BUILD)/test_asan
+
+fuzz: $(SRC) $(DEPS) | $(BUILD)
+	$(CC) $(WARN) -O2 -DFUZZ_ITERS=10000000 $(INC) -o $(BUILD)/test_fuzz_big $(SRC)
+	$(BUILD)/test_fuzz_big
+
+$(BUILD)/test_plain: $(SRC) $(DEPS) | $(BUILD)
+	$(CC) $(WARN) $(CFLAGS) $(INC) -o $@ $(SRC)
+
+$(BUILD)/test_asan: $(SRC) $(DEPS) | $(BUILD)
+	$(CC) $(WARN) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(INC) -o $@ $(SRC)
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all asan fuzz clean

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import socket
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -34,16 +35,20 @@ from threeds_mcp.config import ConfigError, read_console_config
 from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibLister, Listing, clean_names
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
-from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, Policy, shot_paths, valid_stem
+from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, Policy, shot_paths, valid_stem
 from threeds_mcp.files.records import OwnRecords, RecordReader
 from threeds_mcp.files.vfile import (
     ERRNO_EISDIR,
     ERRNO_ENOENT,
+    O_CREAT,
+    O_EXCL,
     O_RDONLY,
+    O_WRONLY,
     READ_CHUNK,
     RECONNECT_PAUSE_S,
     SELECTED_TEXT,
     RspError,
+    StatResult,
     StatusNotClean,
     VFileClient,
     VFileError,
@@ -75,6 +80,28 @@ class FilesFailed(Exception):
         self.reason = reason
 
 
+class ProbeNameTaken(Exception):
+    """``put_new`` found its name already on the card (at the stat, before any packet that writes)."""
+
+
+_HEX8 = "[0-9a-f]{8}"
+_PROBE_NAMES = {
+    "req": re.compile(rf"req-({_HEX8})-({_HEX8})\.bin"),
+    "go": re.compile(rf"go-({_HEX8})-({_HEX8})-({_HEX8})-({_HEX8})"),
+    "rsp": re.compile(rf"rsp-({_HEX8})-({_HEX8})\.bin"),
+}
+_PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")
+PROBE_BOOT_NAME = "boot.txt"
+PUT_NEW_MAX_BYTES = 256  # a request is 64 bytes and a marker 4: anything bigger is a caller bug
+
+
+def _tag(exc: BaseException, *, sent: bool, confirmed: bool) -> None:
+    """Say on the exception how far the open got: ``open_sent`` (the packet went out), ``open_confirmed`` (a reply
+    with a descriptor came back). The probe's verdict path reads them (PLAN 3.7)."""
+    exc.open_sent = sent  # type: ignore[attr-defined]
+    exc.open_confirmed = confirmed  # type: ignore[attr-defined]
+
+
 def sha1(data: bytes) -> str:
     """SHA-1 hex digest: a checksum for read-back comparison, not a security boundary."""
     return hashlib.sha1(data).hexdigest()  # noqa: S324
@@ -88,6 +115,15 @@ class PutDetail:
     backup: str = ""
     backup_sha1: str = ""
     moved_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class PutNewResult:
+    """What ``put_new`` wrote: the path, the size and the SHA-1 of the bytes read back."""
+
+    path: str
+    size: int
+    sha1: str
 
 
 @dataclass
@@ -156,6 +192,11 @@ class SdFiles:
     def transcript_skipped(self) -> int:
         """Transcript lines the reader could not use in the current run (for ``n3ds_status``)."""
         return self.records.skipped + self.records.rejected
+
+    def open_error_count(self) -> int:
+        """Server-side ``vFile:open`` failures so far in this process (an ``F-1`` reply, or a create sent with no reply). A
+        stat of a missing name is not one (the stat packet is not an open). The Phase 3 sitting script stops on the first."""
+        return 0 if self._client_cache is None else self._client_cache.open_errors
 
     def _client(self) -> VFileClient:
         if self._client_cache is None:
@@ -228,17 +269,30 @@ class SdFiles:
             raise Refused(Reason.BAD_ARGUMENT, f"{what} refused: cannot tell what is running (the console's process list cannot be read)") from exc
 
     # ---- exists --------------------------------------------------------------------------
-    async def exists(self, path: str) -> bool:
-        """Stat ``path`` (never a failed open). Allowed on readable paths and any screenshot-directory name."""
+    async def exists(self, path: str, *, time_cap_s: float | None = None) -> bool:
+        """Stat ``path`` (never a failed open). Allowed on readable paths and any screenshot-directory name.
+
+        ``time_cap_s`` bounds the whole call (the probe's poll and final stat use ``probe_put_s``, the ``F`` of the deadline
+        formula, review m3): past it the connection is dropped and the result is ``FilesFailed`` (``DEADLINE``)."""
         canon = self._canon(path)
         await self.records.refresh()
         if not self.policy.can_stat(canon):
             raise self._deny(canon, "exists")
-        return await self._thread(self._exists_sync, canon)
+        return await self._thread(self._exists_sync, canon, time_cap_s)
 
-    def _exists_sync(self, canon: str) -> bool:
+    def _exists_sync(self, canon: str, time_cap_s: float | None = None) -> bool:
+        if time_cap_s is None:
+            try:
+                return self._client().stat(canon).exists
+            except (*_TRANSPORT, VFileError) as exc:
+                raise self._transport_failed("exists", exc) from exc
+        meter = Meter(self.cap_bytes, min(max(time_cap_s, 0.1), TRANSFER_DEADLINE_S), self._mono)
         try:
-            return self._client().stat(canon).exists
+            with self._metered(meter) as client:
+                return client.stat(canon).exists
+        except TimedOut:
+            self.close()
+            raise FilesFailed(f"exists passed its {time_cap_s:g} s time cap", Reason.DEADLINE) from None
         except (*_TRANSPORT, VFileError) as exc:
             raise self._transport_failed("exists", exc) from exc
 
@@ -338,6 +392,26 @@ class SdFiles:
         if found.is_dir:
             raise FilesFailed(f"{canon} is a directory")
         return found.size
+
+    async def stat_info(self, path: str) -> StatResult:
+        """The vFile ``stat`` of ``path``: exists, is a directory, size (advisory). Allowed wherever ``exists`` is, the probe
+        tree included (a stat reveals no byte). The Phase 3 sitting script reads sizes and folder-ness through it."""
+        canon = self._canon(path)
+        await self.records.refresh()
+        if not self.policy.can_stat(canon):
+            raise self._deny(canon, "stat")
+        return await self._thread(self._stat_info_sync, canon)
+
+    def _stat_info_sync(self, canon: str) -> StatResult:
+        meter = self._meter()
+        try:
+            with self._metered(meter) as client:
+                return client.stat(canon)
+        except TimedOut:
+            self.close()
+            raise FilesFailed("stat passed the 30 s transfer limit", Reason.DEADLINE) from None
+        except (*_TRANSPORT, VFileError) as exc:
+            raise self._transport_failed("stat", exc) from exc
 
     async def read_chunk(self, path: str, offset: int, count: int) -> bytes:
         """Read up to ``count`` bytes of ``path`` from ``offset`` in ONE transfer (its own meter: cap and 30 s).
@@ -529,11 +603,19 @@ class SdFiles:
     def _write_checked(
         self, client: VFileClient, canon: str, data: bytes, meter: Meter, state: _PutState, what: str
     ) -> None:
-        opened = []
+        opened, sent = [], []
         try:
-            client.write_file(canon, data, meter, lambda: opened.append(True))
+            client.write_file(canon, data, meter, lambda: opened.append(True), on_sent=lambda: sent.append(True))
         except (*_STOPPED, *_TRANSPORT, VFileError) as exc:
             self.close()
+            if not opened and sent and not (isinstance(exc, VFileError) and exc.op == "open"):
+                # Review 2 M6: the open packet went out and no reply with a descriptor came back. Luma creates and
+                # truncates BEFORE it replies (tio.c 271-283), so the file may be new or empty: the state is unknown.
+                raise Unknown(
+                    Reason.INTERNAL,
+                    f"{what} of {canon}: the open was sent but not confirmed ({type(exc).__name__}: {exc}); "
+                    f"Luma may have created or truncated the file; {state.recovery()}",
+                ) from exc
             if not opened:
                 if state.created and what == "write":
                     self.records.file_removed(canon)  # the open failed: no file was made
@@ -582,6 +664,169 @@ class SdFiles:
                 f"{canon} mismatched on read-back (got SHA-1 {bad_sha}) and the clean-up failed "
                 f"({type(exc).__name__}: {exc}); {state.recovery()}",
             ) from exc
+
+    # ---- the probe folder (PLAN 3.7): put_new, get_probe_answer, probe_size -------------------------
+    def _probe_name(
+        self, canon: str, kinds: Sequence[str], *, proc8: str, session: int | None, seq: int | None
+    ) -> tuple[str, str, tuple[int, ...]]:  # fmt: skip
+        """(folder, kind, hex fields) of a probe name, or ``Refused``. Only the exact names of PLAN 3.2/3.3 pass:
+        ``req-<s>-<q>.bin``, ``go-<s>-<q>-<exp>-<crc>``, ``rsp-<s>-<q>.bin`` and (``boot``) ``boot.txt``, directly in
+        ``sdmc:/3ds-mcp/probe/<proc8>/`` for the caller's OWN ``proc8`` (the folder of a manifest with ``probe``), and for
+        the caller's own session and seq: a request, marker or answer carries them, the boot file carries neither
+        (review m9)."""
+        head, _, name = canon.rpartition("/")
+        root, _, folder = head.rpartition("/")
+        if root != PROBE_ROOT or not _PROBE_PROC8.fullmatch(folder):
+            raise Refused(Reason.PATH_POLICY, f"{canon} is not a file directly in {PROBE_ROOT}/<process>/")
+        if not _PROBE_PROC8.fullmatch(proc8) or folder != proc8:
+            raise Refused(Reason.PATH_POLICY, f"{canon} is not in the caller's own probe folder {PROBE_ROOT}/{proc8}/")
+        if "boot" in kinds and name == PROBE_BOOT_NAME:
+            if session is not None or seq is not None:
+                raise Refused(Reason.PATH_POLICY, "the boot file belongs to no session or seq")
+            return head, "boot", ()
+        for kind in kinds:
+            match = _PROBE_NAMES.get(kind)
+            if match is not None and (found := match.fullmatch(name)):
+                fields = tuple(int(group, 16) for group in found.groups())
+                if session is None or seq is None or fields[0] != session or fields[1] != seq:
+                    raise Refused(Reason.PATH_POLICY, f"{canon} is not the caller's own session and seq")
+                return head, kind, fields
+        raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may use ({', '.join(kinds)})")
+
+    async def put_new(
+        self, path: str, data: bytes, *, time_cap_s: float, session: int, seq: int, proc8: str,
+        on_sent: Callable[[], None] | None = None,
+    ) -> PutNewResult:  # fmt: skip
+        """Create a probe request (``req-``) or marker (``go-``) file that does not exist yet (PLAN 3.7).
+
+        Rule 7's fence stays (stat, write, read-back, SHA-1 compare, the transcript line, the open count), but there is
+        no back-up, no restore and no unlink: the name is stat'ed first (``ProbeNameTaken`` before any packet that
+        writes), then created with ``O_CREAT | O_EXCL``. ``on_sent`` runs immediately before the open packet goes out
+        (from a worker thread; it must only set a flag). Every exception raised after that carries ``open_sent`` and
+        ``open_confirmed`` (see :func:`_tag`): not confirmed means the file may exist anyway. The whole call is capped
+        at ``time_cap_s`` seconds. ``session``, ``seq`` and ``proc8`` are required and must match the name and its folder."""
+        canon = self._canon(path)
+        _, kind, _fields = self._probe_name(canon, ("req", "go"), proc8=proc8, session=session, seq=seq)
+        if not data or len(data) > PUT_NEW_MAX_BYTES or 2 * len(data) > self.cap_bytes:
+            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {PUT_NEW_MAX_BYTES} bytes, got {len(data)}")
+        state = _PutState(created=True)
+        try:
+            result = await self._thread(self._put_new_sync, canon, data, time_cap_s, on_sent, state)
+            state.outcome = "ok"
+            return result
+        except ProbeNameTaken:
+            state.outcome = "name_taken"
+            raise
+        except Refused:
+            state.outcome = state.outcome or "refused"
+            raise
+        except FilesFailed:
+            state.outcome = state.outcome or "failed"
+            raise
+        except Unknown:
+            state.outcome = state.outcome or "unknown"
+            raise
+        except BaseException:
+            state.outcome = state.outcome or "interrupted"
+            raise
+        finally:
+            self._run.record({
+                "event": "put_new", "path": canon, "kind": kind, "outcome": state.outcome, "size": len(data),
+                "sha1": sha1(data), "readback_sha1": state.readback_sha1,
+            })  # fmt: skip
+
+    def _put_new_sync(
+        self, canon: str, data: bytes, time_cap_s: float, on_sent: Callable[[], None] | None, state: _PutState
+    ) -> PutNewResult:  # fmt: skip
+        meter = Meter(self.cap_bytes, min(max(time_cap_s, 0.1), TRANSFER_DEADLINE_S), self._mono)
+        sent: list[bool] = []
+        confirmed: list[bool] = []
+
+        def mark_sent() -> None:
+            sent.append(True)
+            if on_sent is not None:
+                on_sent()
+
+        try:
+            with self._metered(meter) as client:
+                try:
+                    before = client.stat(canon)
+                except TimedOut:
+                    self.close()
+                    raise FilesFailed("put_new passed its time cap at the first stat; nothing was written", Reason.DEADLINE) from None
+                except (*_TRANSPORT, VFileError) as exc:
+                    raise self._transport_failed("put_new (stat)", exc) from exc
+                if before.exists:
+                    raise ProbeNameTaken(canon)
+                try:
+                    client.write_file(
+                        canon, data, meter, lambda: confirmed.append(True),
+                        flags=O_WRONLY | O_CREAT | O_EXCL, on_sent=mark_sent,
+                    )  # fmt: skip
+                except (*_STOPPED, *_TRANSPORT, VFileError) as exc:
+                    self.close()
+                    _tag(exc, sent=bool(sent), confirmed=bool(confirmed))
+                    raise self._put_new_failure(canon, exc, bool(sent), bool(confirmed)) from exc
+                got = self._put_new_read_back(client, canon, data, meter, sent=True)
+                state.readback_sha1 = got
+                if got != sha1(data):
+                    failure = FilesFailed(
+                        f"read-back of {canon} did not match (SHA-1 {got} != {sha1(data)}); the name is never reused"
+                    )
+                    _tag(failure, sent=True, confirmed=True)
+                    raise failure
+                return PutNewResult(canon, len(data), got)
+        finally:
+            state.moved = meter.moved
+
+    def _put_new_failure(self, canon: str, exc: Exception, sent: bool, confirmed: bool) -> FilesFailed | Unknown:
+        """Class a failure of the create-and-write: before the packet or an ``F-1`` reply the state is known (nothing,
+        or an inert file); an unconfirmed open or an interrupted write is unknown (Luma creates before it replies)."""
+        reason = Reason.DEADLINE if isinstance(exc, TimedOut) else Reason.INTERNAL
+        if not sent:
+            failure = FilesFailed(f"put_new could not open {canon}: {type(exc).__name__}: {exc}; nothing was written", reason)
+        elif isinstance(exc, VFileError) and exc.op == "open":
+            failure = FilesFailed(f"the exclusive create of {canon} failed (errno {exc.errno})", reason)
+        elif not confirmed:
+            failure = Unknown(
+                Reason.INTERNAL,
+                f"the exclusive create of {canon} was sent but not confirmed ({type(exc).__name__}: {exc}); it may exist",
+            )  # fmt: skip
+        else:
+            failure = Unknown(
+                Reason.INTERNAL, f"writing {canon} was interrupted ({type(exc).__name__}: {exc}); its content is unknown"
+            )  # fmt: skip
+        _tag(failure, sent=sent, confirmed=confirmed)
+        return failure
+
+    def _put_new_read_back(self, client: VFileClient, canon: str, data: bytes, meter: Meter, *, sent: bool) -> str:
+        try:
+            return sha1(client.read_file(canon, meter, limit=len(data) + 1))
+        except (*_STOPPED, *_TRANSPORT, VFileError) as exc:
+            self.close()
+            failure = Unknown(Reason.INTERNAL, f"{canon} was written but the read-back failed ({type(exc).__name__}: {exc})")
+            _tag(failure, sent=sent, confirmed=True)
+            raise failure from exc
+
+    async def get_probe_answer(
+        self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None, offset: int = 0, count: int | None = None
+    ) -> bytes:  # fmt: skip
+        """Read an answer (``rsp-<s>-<q>.bin``) or the probe's ``boot.txt`` of a probe folder (PLAN 3.7), whole
+        (``count`` None: at most the transfer cap, within 30 s) or ``count`` bytes from ``offset`` in one transfer.
+        ``FileNotFoundError`` when the file is not there. The generic ``get`` is closed to this tree."""
+        canon = self._canon(path)
+        self._probe_name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
+        if offset < 0 or (count is not None and (count < 0 or count > self.cap_bytes)):
+            raise Refused(Reason.BAD_ARGUMENT, "get_probe_answer needs a non-negative offset and a count within the transfer cap")
+        if count is None:
+            return await self._thread(self._get_sync, canon)
+        return await self._thread(self._read_chunk_sync, canon, offset, count)
+
+    async def probe_size(self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None) -> int | None:
+        """The vFile stat size of a probe answer or boot file (None when absent)."""
+        canon = self._canon(path)
+        self._probe_name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
+        return await self._thread(self._stat_size_sync, canon)
 
     # ---- rm and the macro's delete ---------------------------------------------------------
     async def rm(self, path: str) -> bool:

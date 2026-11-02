@@ -1,0 +1,205 @@
+"""The probe tools (PLAN 5): ``n3ds_probe_status``, ``_counters``, ``_log``, ``_frame``, ``_hush`` and ``_mem``.
+
+All are console tools behind the gate (``needs_gdb``: osdata). Each tool's pre-body checks are its ``ToolSpec.precheck`` (also
+returned by name from :func:`build_probe_tools`; the gate runs it before check 7, so a refusal sends zero console packets) and run again at the top of the body (idempotent).
+``Refused`` and ``Unknown`` pass up to the gate; a :class:`ProbeFailed` is a FAILED result; nothing here turns an UNKNOWN
+into anything else. ``n3ds_peek`` lives in ``gdb/tools.py``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from threeds_mcp.appprobe.frame import FORMAT_NAMES
+from threeds_mcp.appprobe.service import DEFAULT_LOG_BYTES, ProbeService
+from threeds_mcp.appprobe.transport_files import Effect, ProbeFailed
+from threeds_mcp.appprobe.transport_memory import MemoryTransport
+from threeds_mcp.screens.tools import ImageResult
+from threeds_mcp.server.deadlines import (
+    ToolBudget,
+    probe_frame_budget,
+    probe_hush_budget,
+    probe_memory_budget,
+    probe_state_budget,
+)
+from threeds_mcp.server.facade import CalibrationFacade, Console
+from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok
+from threeds_mcp.server.spec import Kind, ToolSpec
+
+MEM_FLAGS = ("probe_memory", "gdb_attach")
+INLINE_PNG_MAX = 1_000_000
+
+
+def effect_of(session: GateSession) -> Effect:
+    """The gate's pending-effect marking and remaining time as the transport sees them. The three attributes are read
+    NOW, so a gate without any of them fails here, before anything is sent. ``time_left_s`` is MANDATORY (review M1): a
+    stopwatch started in the body would be too high by what the recheck and ``check_gdb`` took, and the pre-marker budget
+    check would let a marker go that the gate's deadline then interrupts. The wiring implements it from the ``fail_after``
+    scope: ``scope.deadline - anyio.current_time()``."""
+    return Effect(
+        session.mark_effect_pending, session.clear_effect_pending, session.time_left_s  # type: ignore[attr-defined]
+    )
+
+
+MEM_READ_CHUNK = 4096  # the unit the log ring is read in (one GDB read per chunk)
+
+
+def memory_reads(what: str, log_bytes: int = DEFAULT_LOG_BYTES) -> int:
+    """The GDB reads a memory-source call may make, retry included (review M2): the header once, then the snapshot twice
+    (``1 + 2``), or twice over [ring head, ⌈ring / 4096⌉ data chunks, ring head] for the log (``1 + 2 (2 + ⌈ring/4096⌉)``).
+    One more read is the ``osdata`` of the hello rule (``_require_hello``)."""
+    if what in ("status", "counters"):
+        return 1 + 2
+    return 1 + 2 * (2 + math.ceil(log_bytes / MEM_READ_CHUNK))
+
+
+def memory_deadline_s(cal: CalibrationFacade, what: str, log_bytes: int = DEFAULT_LOG_BYTES) -> float:
+    """10 s + reads x (halt_budget_s + rsp_timeout_s) + 30 s (one boot get). The reads are :func:`memory_reads` plus the
+    ``osdata`` round trip of ``_require_hello``."""
+    per_read = cal.param("halt_budget_s") + cal.param("rsp_timeout_s")
+    return 10.0 + (memory_reads(what, log_bytes) + 1) * per_read + 30.0
+
+
+def _failed(exc: ProbeFailed) -> ToolResult:
+    return failed(exc.reason, exc.text, **exc.data)
+
+
+def build_probe_tools(
+    console: Console, service: ProbeService, memory: MemoryTransport | None = None
+) -> tuple[list[ToolSpec], dict[str, Callable[[Mapping[str, Any]], None]]]:
+    """(the tool specs, the prechecks by tool name). ``memory`` None leaves out ``n3ds_probe_mem``."""
+    cal = console.calibration
+
+    # ---- budgets: the one formula lives in ``server.deadlines`` (functions of the arguments; an unknown app gets a nominal
+    # one, the body then REFUSES) ----
+    def status_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_state_budget(cal, service, args.get("app"))
+
+    def counters_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_state_budget(cal, service, args.get("app"), reset=bool(args.get("reset_max")))
+
+    def frame_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_frame_budget(cal, service, args.get("app", ""))
+
+    def hush_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_hush_budget(cal)
+
+    def mem_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_memory_budget(cal, service, str(args.get("what", "status")), args.get("app"))
+
+    # ---- prechecks: zero packets -----------------------------------------------------------------------------
+    def pre_status(args: Mapping[str, Any]) -> None:
+        service.precheck("status", str(args.get("app", "")))
+
+    def pre_counters(args: Mapping[str, Any]) -> None:
+        service.precheck("counters", str(args.get("app", "")))
+
+    def pre_log(args: Mapping[str, Any]) -> None:
+        service.precheck("log", str(args.get("app", "")), max_lines=int(args.get("max_lines", 200)))
+
+    def pre_frame(args: Mapping[str, Any]) -> None:
+        service.precheck("frame", str(args.get("app", "")), screen=str(args.get("screen", "")), eye=str(args.get("eye", "left")))
+
+    def pre_hush(args: Mapping[str, Any]) -> None:
+        service.precheck("hush", str(args.get("app", "")), seconds=int(args.get("seconds", 0)))
+
+    def pre_mem(args: Mapping[str, Any]) -> None:
+        service.check_hush(service.manifest_of(str(args.get("app", ""))))
+        if str(args.get("what", "status")) not in ("status", "counters", "log"):
+            raise Refused(Reason.BAD_ARGUMENT, "what is status, counters or log")
+
+    # ---- the tools --------------------------------------------------------------------------------------------
+    async def n3ds_probe_status(session: GateSession, app: str) -> ToolResult:
+        """State of an app's debug probe over the SD files: ABI, build id, state bits, poll statistics, uptime, the last
+        request, rejects, and, after a hush, the proof (frozen polls and FS calls, the window covered). Sends a `hello`
+        when there is no clock fit. App needs a manifest with a probe and a debug build running."""
+        pre_status({"app": app})
+        try:
+            data = await service.status(app, effect_of(session))
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"probe of {app}: {', '.join(data['state']) or 'no state bits'}", **data)
+
+    async def n3ds_probe_counters(session: GateSession, app: str, reset_max: bool = False) -> ToolResult:
+        """Frame counter, histogram, last and max frame time (with the reset epoch), the app's counters and spans. With
+        reset_max the longest frame time is reset afterwards (a separate `reset` request; its answer carries the new epoch)."""
+        pre_counters({"app": app})
+        try:
+            data = await service.counters(app, effect_of(session), reset_max=reset_max)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{data['frames']} frames, max {data['frame_us_max']} us (epoch {data['max_epoch']})", **data)
+
+    async def n3ds_probe_log(session: GateSession, app: str, max_lines: int = 200) -> ToolResult:
+        """The app's probe log lines since the last call (a cursor per app, pid and boot), with `lost_to_wrap` (lines the
+        ring overwrote) and `dropped` (lines the app dropped because its lock was busy)."""
+        pre_log({"app": app, "max_lines": max_lines})
+        try:
+            data = await service.log(app, effect_of(session), max_lines=max_lines)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{len(data['lines'])} new lines", **data)
+
+    async def n3ds_probe_frame(session: GateSession, app: str, screen: str, eye: str = "left") -> ToolResult:
+        """One frame of the app's own screen buffer (top or bottom, left or right eye) as a PNG, exactly as the app drew
+        it; also saved with the raw answer in the run folder. The right eye answers NO_EYE unless the app is in 3D."""
+        pre_frame({"app": app, "screen": screen, "eye": eye})
+        try:
+            outcome = await service.frame(app, effect_of(session), screen=screen, eye=eye)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        head = outcome.frame.header
+        shape = f"{head.width}x{head.height} {FORMAT_NAMES[head.format]}"
+        data = {"width": head.width, "height": head.height, "format": FORMAT_NAMES[head.format], "layout": head.layout,
+                "app_frame": head.app_frame, "screen": screen, "eye": eye, **outcome.saved}  # fmt: skip
+        inline = len(outcome.png) < INLINE_PNG_MAX  # PLAN 5: the PNG is inline below 1 MB, else only on disk
+        data["inline"] = inline
+        return ImageResult(ResultClass.OK, None, f"{screen} {eye} frame {shape}, app frame {head.app_frame}", data, None, images=((f"{screen}_{eye}", outcome.png),) if inline else ())
+
+    async def n3ds_probe_hush(session: GateSession, app: str, seconds: int) -> ToolResult:
+        """Silence the probe's SD traffic for 1 to probe_hush_max_s seconds (there is no way to end it early). Confirmed by
+        the app's answer; proven afterwards by the first n3ds_probe_status. The server refuses every probe call for the app
+        until the window (written before the request was sent) is over."""
+        pre_hush({"app": app, "seconds": seconds})
+        try:
+            data = await service.hush(app, seconds, effect_of(session))
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app} hushed for {seconds} s", **data)
+
+    specs = [
+        ToolSpec("n3ds_probe_status", n3ds_probe_status, Kind.CONSOLE, n3ds_probe_status.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_status),
+        ToolSpec("n3ds_probe_counters", n3ds_probe_counters, Kind.CONSOLE, n3ds_probe_counters.__doc__ or "", counters_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_counters),
+        ToolSpec("n3ds_probe_log", n3ds_probe_log, Kind.CONSOLE, n3ds_probe_log.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_log),
+        ToolSpec("n3ds_probe_frame", n3ds_probe_frame, Kind.CONSOLE, n3ds_probe_frame.__doc__ or "", frame_budget, needs_gdb=True, requires_flag=("probe_files", "probe_frame"), precheck=pre_frame),
+        ToolSpec("n3ds_probe_hush", n3ds_probe_hush, Kind.CONSOLE, n3ds_probe_hush.__doc__ or "", hush_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_hush),
+    ]  # fmt: skip
+    prechecks: dict[str, Callable[[Mapping[str, Any]], None]] = {
+        "n3ds_probe_status": pre_status, "n3ds_probe_counters": pre_counters, "n3ds_probe_log": pre_log,
+        "n3ds_probe_frame": pre_frame, "n3ds_probe_hush": pre_hush,
+    }  # fmt: skip
+
+    if memory is not None:
+        async def n3ds_probe_mem(session: GateSession, app: str, what: str = "status") -> ToolResult:
+            """Read the probe's published snapshot (status or counters) or log ring from the app's memory through the fenced
+            GDB read (halts the app briefly). Needs the probe_memory and gdb_attach flags; a torn snapshot is FAILED."""
+            pre_mem({"app": app, "what": what})
+            manifest = service.manifest_of(app)
+            try:
+                if what == "status":
+                    data = await memory.status(manifest.name)
+                elif what == "counters":
+                    data = await memory.counters(manifest.name)
+                else:
+                    data = await memory.log(manifest.name)
+            except ProbeFailed as exc:
+                return _failed(exc)
+            return ok(f"{what} of {app} from memory", **data)
+
+        specs.append(ToolSpec("n3ds_probe_mem", n3ds_probe_mem, Kind.CONSOLE, n3ds_probe_mem.__doc__ or "", mem_budget, needs_gdb=True, requires_flag=MEM_FLAGS, precheck=pre_mem))
+        prechecks["n3ds_probe_mem"] = pre_mem
+    return specs, prechecks
+

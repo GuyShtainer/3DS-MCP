@@ -1,0 +1,156 @@
+# Adding the probe to an app
+
+The probe is for **debug builds of your own homebrew**. A release build compiles every hook out with the preprocessor
+and contains no probe header, source, symbol or byte. Read `ABI.md` for what the probe puts on the SD card and in memory.
+
+## What you get
+
+`status`, `counters`, `log`, `frame` (either screen, either eye), `hush` and named-variable peeks, for an app the
+Rosalina screenshot cannot be used on. No socket, no listener, no `soc:U`: the server asks with files in
+`sdmc:/3ds-mcp/probe/<proc8>/` and the probe answers with files there; the same state is also readable from app memory.
+
+## 1. Vendor it
+
+Copy this directory (or `git subtree`) at a tag (`v1.0.0`). You need `include/`, `core/` and `ctr/`; `tests/` and the
+two `.md` files are optional.
+
+## 2. The make switch
+
+Release builds define two empty macros and nothing else. Debug builds (`make MCPPROBE=1`) include the header and add the
+two source directories. Keep the single quotes: they pass through make and bash and reach gcc intact.
+
+```make
+DEBUGPROBE ?= $(TOPDIR)/../debugprobe        # relative to the build dir's parent; see below
+ifneq ($(filter-out 1,$(MCPPROBE)),)
+$(error MCPPROBE must be unset or 1)
+endif
+ifeq ($(MCPPROBE),1)
+SOURCES += ../debugprobe/core ../debugprobe/ctr      # relative paths: VPATH is CURDIR-based
+CFLAGS  += -DTHREEDS_MCP_PROBE -include $(TOPDIR)/../debugprobe/include/mcpprobe.h
+else
+CFLAGS  += -D'MCPPROBE(...)=' -D'MCPPROBE_DECL(...)='
+endif
+```
+
+- Put the `CFLAGS +=` lines **before** any `CXXFLAGS := $(CFLAGS)` copy, and never put an unbalanced `"`, `` ` `` or
+  `$(` in CFLAGS (base_rules re-expands CFLAGS inside a quoted line).
+- Probe files are all named `mcpprobe_*`; objects are flattened into one `build/`, so an app file must not use that
+  prefix. Guard duplicate basenames with `ifneq ($(words $(CFILES)),$(words $(sort $(CFILES))))`.
+- **Never** let the release branch add an include path, a source file or a line to any source file: the release
+  token stream must be the base's (`__LINE__` does not move).
+- `make clean` before every build whose flags changed: make does not track flags.
+- Build with ARM state (no `-mthumb`; the template's `-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft` is right).
+  In Thumb-1 every 64-bit atomic becomes a library call; `core/mcpprobe_port.h` refuses to compile that.
+- **The build id.** In a `MCPPROBE=1` build, make the generated `build/build_id.c` also hold
+  `const char mcpprobe_build_id[] = "<id>+probe";` (the `+probe` suffix is appended to the id of both `g_build_id`, if you
+  have one, and this symbol, so a release and a probe build never share an id). The release `build_id.c` is unchanged.
+  The server reads the id from the ELF's contents, so it must be `.rodata`, not `.bss`.
+- `make BUILD_ID=<12 hex> ...` pins the id for the release compare.
+
+## 3. The hooks
+
+Every hook goes at the **end of an existing line**, with its semicolon **inside** the parentheses. A hook alone on a line,
+a hook as the only body of an `if`/`for`/`while`, and an `#include` of a probe header in a source file are forbidden
+(the release compare lints for them). Declarations use `MCPPROBE_DECL(...)`.
+
+```c
+MCPPROBE_DECL(static int g_edges;)
+
+int main(void) {
+    gfxInitDefault();                       /* sdmc / SD init first */
+    MCPPROBE(mcpprobe_init(&(mcpprobe_config){"0MCPTEST", -2, 0});)
+    ...
+    write_boot_block();                     /* your boot.txt block, closed */
+    MCPPROBE(mcpprobe_start();)             /* answering begins */
+    while (aptMainLoop()) {
+        ...draw...
+        MCPPROBE(mcpprobe_frame_end();)     /* once per frame, render thread, at the point below */
+    }
+    MCPPROBE(mcpprobe_exit();)              /* before gfxExit; on -1 let the process end */
+    gfxExit();
+}
+```
+
+| Call | Where | Notes |
+|---|---|---|
+| `mcpprobe_init(&cfg)` | main thread, after SD/diag init | creates the probe thread (the only allocation) and registers the APT hook; never fatal: on an error the header's `init_error` bit is set and `-1` is returned. `cfg = {process name, core, prio_offset}`: core `-2` (the process's own core; the default only when you write it, or pass `NULL`), `0`, or `1` (only if you set an app CPU time limit; never 2). **A zero-initialised config (`{ .proc_name = "x" }`) has `core = 0`, not `-2`**: write `-2` explicitly. `prio_offset <= 0` means the default (+4); the probe thread runs at main priority + offset, clamped to `0x3F` (a **higher number** is a lower priority) |
+| `mcpprobe_boot_fields(buf, cap)` | while you write your own boot block | returns the five `mcpprobe_*` lines for it; if you never call it, the probe appends its own block at `mcpprobe_start` |
+| `mcpprobe_start()` | after your boot block is closed | the server reads the boot file only after a `hello` answered, which proves your append is closed |
+| `mcpprobe_exit()` | before `gfxExit` | stops all FS work at once (no FS call starts after it; the tick ends at its next check), then joins the thread with a timeout of one chunk plus one poll. `0` joined; `-1` timed out: nothing was touched, let the process end. The probe takes its own `fsInit()` reference and drops it only after a successful join, so your own `fsExit()` is harmless |
+| `mcpprobe_log(fmt, ...)` | any thread | never blocks: one `LightLock_TryLock`; a busy lock drops the line and counts it. The text is formatted into a 160-byte stack buffer **before** the lock. **No floating-point conversions** (`%f`, `%e`, `%g`) in the format: newlib's `vsnprintf` allocates for them and takes the malloc lock, which would make the call block on the render thread; format the number yourself (integers and `%s` are safe) |
+| `mcpprobe_counter(name)` + `mcpprobe_add/set(idx, v)` | any thread | register once, at init, and keep the index: `MCPPROBE_DECL(static int g_c;)` and `MCPPROBE(g_c = mcpprobe_counter("edges");)`, then `MCPPROBE(mcpprobe_add(g_c, 1);)`. 32 counters, 15-character names, `-1` when full. `add` is `__atomic_fetch_add`: several threads may add to one counter |
+| `mcpprobe_span(name)` + `span_begin/end(idx)` | the thread that runs the span | 8 spans; one start slot per span, so not re-entrant across threads. `busy_ticks` is in system ticks |
+| `mcpprobe_capture_source(screen, eye, getter, ctx)` | init | replaces the default frame source for that (screen, eye); `NULL` restores the default |
+| `mcpprobe_busy(1/0)` | around your SD saves | `busy(1)` raises a count and **returns at once**; it never waits. The probe then starts no new FS call; `busy(0)` lowers the count (never below 0), so two threads that save at once are fine: the probe resumes when every `busy(1)` has its `busy(0)`. The exact bound: after `busy(1)` returns, **at most one fs:USER request that opens, creates, renames or deletes by path starts**, plus, on the handle that request opened, its reads, writes, size, flush and close. A directory listing stops at the first name it delivers after `busy(1)` (at most the one 8-entry batch already being read, then its close), and a listing so cut is thrown away. Your next FS request may therefore queue behind one probe request and its handle's follow-up calls (measure `chunk_us_max` / `op_us_max` on your load). An answer cut short by `busy` is counted in `answers_skipped` and its request is retried at the next poll |
+
+## 4. The frame source: where `mcpprobe_frame_end` goes
+
+The probe never touches the GPU and never calls `gspWaitForVBlank` / `gspWaitForPPF` / `gspWaitForAnyEvent` /
+`C3D_FrameSync`. It reads a framebuffer only inside `mcpprobe_frame_end`, on the render thread. A getter returns the
+buffer, the size as shown (400 x 240 top, 320 x 240 bottom; libctru reports 240 x 400, so swap), the GSP format and whether
+the right eye exists; pixels stay in the GSP layout (240-pixel columns). The default getter does this with
+`gfxGetFramebuffer`, `gfxGetScreenFormat` and `gfxIs3D`.
+
+| App type | Hook goes | Getter returns | Cache |
+|---|---|---|---|
+| CPU-drawn, single-buffered (`consoleInit` sets that screen to RGB565, single-buffered) | end of the frame, after the last console write (before or after `gfxFlushBuffers`) | the default getter: `gfxGetFramebuffer` is the displayed buffer | none |
+| CPU-drawn, double-buffered | **before** `gfxSwapBuffers` | `gfxGetFramebuffer` is the back buffer, i.e. what the next swap shows | none |
+| GPU (citro3d / citro2d) | right after the next `C3D_FrameBegin(...)` returns true | a buffer you saved just before `C3D_FrameEnd`: `cap[screen][side] = gfxGetFramebuffer(screen, side, NULL, NULL)`, only for the targets drawn that frame; register a getter that returns `cap` | `GSPGPU_InvalidateDataCache(cap, size)` on that range only, after `C3D_FrameBegin` returned and before the copy. The frame is the previous one, so its `app_frame` is one lower |
+
+- The tiled render target lives in VRAM: **never read it**. With VRAM framebuffers (`gfxInit(..., true)`) the default getter
+  returns `NULL` (the answer is NO_FRAME); a getter of yours must do the same.
+- Right eye: only when the app is in 3D mode (`gfxIs3D()`; for citro3d also the right target was drawn). In 2D (and wide
+  mode) `gfxGetFramebuffer(.., GFX_RIGHT)` returns the left buffer, so the getter reports `is3d = 0` and the answer is NO_EYE.
+- A frame is `32 + w x h x bytes-per-pixel` bytes; a larger one than `MCPPROBE_FRAME_BYTES` is answered TOO_BIG with
+  the size needed. Set `-DMCPPROBE_FRAME_BYTES=0` to compile frames out.
+
+## 5. Memory and settings
+
+Header 0x100 + counters 0x800 + pub 0x920 + log (16 KiB) + frame (288 000 B) + a 16 KiB stack + about 19 KiB of staging
+and about 2 KB of state: about 340 KB with the default frame, about 60 KB with `-DMCPPROBE_FRAME_BYTES=0` (the exact sizes are in the map file: `mcpprobe_mailbox`, plus `.bss` of the `mcpprobe_*` objects). The settings are
+compile-time macros, see `include/mcpprobe_cfg.h` (poll 250 ms, chunk 16 KiB, priority +4, pub 2 s, jump 1 s...). The
+values you built with are in the mailbox header, so the server never assumes them.
+
+## 6. Things to know
+
+- **The probe writes only inside** `sdmc:/3ds-mcp/probe/<proc8>/` (creating `/3ds-mcp`, `/3ds-mcp/probe` and the folder
+  if they are missing). `<proc8>` is the first 8 characters of your process name; it must match `[0-9A-Za-z_-]{1,8}`.
+- **Do not rely on the FS enforcing file sharing.** The design opens no file from two sides at once; the `fsmatrix`
+  rows of the test app measure what the FS permits, and an "allowed" result means exactly this.
+- **`boot.txt` grows.** If you let the probe write the block, it appends one block per launch and never truncates,
+  renames or deletes. The server refuses a boot file over its read cap (about 245 760 bytes, roughly 800 launches); delete
+  the file by hand while the app is not running and the probe starts a new one.
+- **APT.** The probe starts no FS call while the app is suspended or asleep - a suspend that arrives in the middle of a
+  tick stops that tick's FS work at once, not at the next tick - and bumps `clock_epoch` on wake (and on a jump between the
+  tick and `osGetTime` of more than `MCPPROBE_JUMP_MS`); after a wake it answers only a `hello` until one has been answered.
+  The last hook wins: a wake followed at once by a suspend leaves it suspended. A hush ends at once on a wake.
+- **Hush** silences the probe's SD traffic (no listing, no FS call at all) for up to 600 s; the server proves it
+  afterwards by the frozen counters in the header.
+- **New 3DS.** Two worker threads may already use core 2: the probe never asks for it. In `-2` mode it runs on the process's
+  own core at main priority +4; it runs only in the slack of a busier thread there. If your app has a free core-1
+  slot (`APT_SetAppCpuTimeLimit`), `core = 1` is better; if the slot is taken the probe falls back to `-2`.
+
+## 7. Proving the release build is unchanged
+
+`debugprobe/tools/release_compare.py` (lane T) builds the base and the head in one fixed directory and compares every `SHF_ALLOC`
+section, the `PT_LOAD` headers and the entry point; the `MCPPROBE=1` build is the positive control (it must differ and
+must hold `mcpprobe_mailbox` as an OBJECT in an allocated section at an address that is 0 mod 8). Paste the output into
+your reply to the request that sent you here.
+
+## 8. Testing the probe itself
+
+- Host tests of the portable core (no console, no devkitARM): `cd debugprobe/tests && make` (also `make asan`).
+- `[Mac]` gates (devkitARM `-Werror`, disassembly checks): `sh debugprobe/tests/mac_gates.sh`.
+- A functional check in Azahar: `tools/azahar_probe.py` (the repository of the server, not part of this vendored folder) is
+  the server's side of it. With the `MCPPROBE=1` build running in Azahar:
+  `.venv/bin/python -m tools.azahar_probe --sd <Azahar's sdmc folder> --proc8 <your 8-character process name>`. It uses the
+  server's own request builders to place the request and its marker in `<sd>/3ds-mcp/probe/<proc8>/`, decodes the answers and
+  prints PASS or FAIL for: hello, state, a bottom frame, a top frame, the right eye, a 5 s hush and its proof (counted once,
+  polls and FS calls frozen), a reset. It is tested against the host build of this very core
+  (`tests/test_azahar_probe.py`), so a FAIL on Azahar is the app's or the port's. (The goldens in `tests/golden/` can also be
+  placed by hand with `xxd -r -p`: the `hello` pair works on any boot and is answered in `rsp-a1b2c3d4-00000001.bin`.)
+- **Stale names after a crash (review m11).** A request name that the server's crash (or a failure before its marker) left alone in
+  the probe folder keeps one of the probe's 48 scan slots for good: neither the server nor the generic file tools can delete in
+  that folder. After enough of them across server restarts the live request can be crowded out of the scan and every call ends
+  FAILED `PROBE_NO_ANSWER`, which is safe but stuck. Fix by hand: close the app, delete the `req-*`, `go-*`, `rsp-*` files of
+  `sdmc:/3ds-mcp/probe/<proc8>/` on the card (keep `boot.txt`: the boot blocks are evidence), and start the app again.

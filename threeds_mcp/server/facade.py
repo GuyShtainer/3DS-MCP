@@ -383,6 +383,11 @@ class Manifest:
     optional_saves: tuple[str, ...] = ()
     backup: tuple[str, ...] = ()
     save_copy_kib: int = 0
+    # Phase 3 (lane H2's schema): the debug probe. ``symbols`` are the manifest's SymbolSpec objects (``name``, ``size``,
+    # ``type``; ``n3ds_peek`` and the memory source read them); ``probe_boot`` is the boot file the probe's tools may read.
+    probe: bool = False
+    probe_boot: str = ""
+    symbols: tuple = ()
 
 
 class ManifestsFacade(Protocol):

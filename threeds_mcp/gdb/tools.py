@@ -9,6 +9,8 @@ advancing across two reads ``G_FRAME_GAP_S`` apart; otherwise it is ``UNKNOWN`` 
 
 from __future__ import annotations
 
+import re
+import struct
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -16,7 +18,7 @@ import anyio
 
 from threeds_mcp.gdb.client import GdbClient, GdbError, HaltExpired
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
-from threeds_mcp.server.facade import ClockSample, Console
+from threeds_mcp.server.facade import ClockSample, Console, Manifest
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -25,6 +27,11 @@ from threeds_mcp.testapp import TEST_APP_NAME
 NTP_TO_UNIX_S = 2_208_988_800  # osGetTime counts milliseconds from 1900-01-01
 FRAME_PERIOD_MS = 17.0  # g_ms is written once per frame, so a read can be up to one frame stale
 MAX_U32_WORDS = 16
+PEEK_MAX_NAMES = 16
+PEEK_BYTES_CAP = 256  # an untyped / `bytes` symbol shows its first 256 bytes only
+_PEEK_FMT = {"u8": "<B", "u16": "<H", "u32": "<I", "u64": "<Q", "i8": "<b", "i16": "<h", "i32": "<i", "i64": "<q", "f32": "<f"}
+PEEK_CHAR_MAX = 4096  # one name stays one read chunk (MAX_READ_BYTES): the budget counts one read a name
+_PEEK_CHAR = re.compile(r"char\[([1-9][0-9]{0,3})\]")
 G_FRAME_GAP_S = 0.1  # the resume proof: two frame-counter reads this far apart (PLAN 3.7's g_frame rule)
 RESUME_PROOF_LIMIT_S = 10.0  # the proof runs shielded (it may outlive the tool's deadline) but never longer than this
 
@@ -37,6 +44,33 @@ def clock_offset_ms(g_ms: int, host_unix_s: float) -> float:
     """
     host_ms = (host_unix_s + NTP_TO_UNIX_S) * 1000.0
     return (g_ms - host_ms + 2**31) % 2**32 - 2**31
+
+
+def peek_length(kind: str, declared_size: int) -> int:
+    """How many bytes a symbol of type ``kind`` (u8..u64, i8..i64, f32, char[n], bytes) and declared size reads; ``ValueError`` for
+    a type that does not fit the symbol or is unknown."""
+    if kind in _PEEK_FMT:
+        length = struct.calcsize(_PEEK_FMT[kind])
+    elif (found := _PEEK_CHAR.fullmatch(kind)) is not None:
+        length = int(found.group(1))
+        if length > PEEK_CHAR_MAX:
+            raise ValueError(f"char[n] reads at most {PEEK_CHAR_MAX} bytes, got {length}")
+    elif kind == "bytes":
+        return max(1, min(declared_size, PEEK_BYTES_CAP))
+    else:
+        raise ValueError(f"unknown type {kind!r}")
+    if length > declared_size:
+        raise ValueError(f"type {kind} needs {length} bytes, the symbol is declared with {declared_size}")
+    return length
+
+
+def decode_typed(kind: str, raw: bytes) -> Any:
+    """The typed value of ``raw``: an int, a float, text up to the first NUL (``char[n]``) or hex (``bytes``)."""
+    if kind in _PEEK_FMT:
+        return struct.unpack(_PEEK_FMT[kind], raw)[0]
+    if _PEEK_CHAR.fullmatch(kind):
+        return raw.split(b"\0", 1)[0].decode("ascii", "replace")
+    return raw.hex()
 
 
 async def _frame_frozen_reason(client: GdbClient, target: str) -> str:
@@ -78,8 +112,10 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
         return failed(exc.reason, str(exc))
 
 
-def build_gdb_tools(console: Console, client: GdbClient) -> list[ToolSpec]:
-    """The tool specs, bound to ``client`` (which must also be ``console.gdb`` for gate step 7)."""
+def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None) -> list[ToolSpec]:
+    """The tool specs, bound to ``client`` (which must also be ``console.gdb`` for gate step 7). ``hush_check`` is
+    ``ProbeService.check_hush``: ``n3ds_peek`` of a manifest with a ``probe`` is refused PROBE_HUSHED in a hush window (a GDB
+    halt is forbidden in a timed window, PLAN P3); the wiring passes it, and without it a probe manifest is refused."""
     calibration = console.calibration
 
     def halt_read_budget(_args: Mapping[str, Any]) -> ToolBudget:
@@ -162,10 +198,63 @@ def build_gdb_tools(console: Console, client: GdbClient) -> list[ToolSpec]:
 
         return await _mapped(run(), session, client, TEST_APP_NAME)
 
+    def peek_budget(args: Mapping[str, Any]) -> ToolBudget:
+        names = args.get("names")
+        count = len(names) if isinstance(names, (list, tuple)) else 1
+        per_read = calibration.param("halt_budget_s") + calibration.param("rsp_timeout_s")
+        # + one rsp_timeout_s: the osdata trip of the hello rule (``_require_hello``), made when the boot file is in the probe tree (review m5)
+        return ToolBudget.of(10.0 + 30.0 + max(1, count) * per_read + calibration.param("rsp_timeout_s"))
+
+    def peek_plan(app: str, names: list[str]) -> list[tuple[str, str, int]]:
+        """Everything about a peek decidable without the console: the names, the manifest, the hush window of a probe
+        manifest (PROBE_HUSHED, no packet) and each name's declared size and type. ``Refused`` otherwise."""
+        if not names or len(names) > PEEK_MAX_NAMES or len(set(names)) != len(names):
+            raise Refused(Reason.BAD_ARGUMENT, f"give 1 to {PEEK_MAX_NAMES} distinct symbol names")
+        manifest = client.resolve_target(app)
+        if getattr(manifest, "probe", False):
+            if hush_check is None:
+                raise Refused(Reason.PROBE_ABSENT, f"manifest {manifest.name} has a probe but the probe service is not wired to n3ds_peek")
+            hush_check(manifest)  # PROBE_HUSHED while a hush window (a precautionary one included) is open; no packet
+        plan: list[tuple[str, str, int]] = []
+        for name in names:
+            declared = next((d for d in getattr(manifest, "symbols", ()) if d.name == name), None)
+            if declared is None or not declared.size:
+                raise Refused(Reason.BAD_ARGUMENT, f"{name!r} is not a symbol of manifest {manifest.name} with a declared size")
+            kind = getattr(declared, "type", "") or "bytes"
+            try:
+                plan.append((name, kind, peek_length(kind, declared.size)))
+            except ValueError as exc:
+                raise Refused(Reason.BAD_ARGUMENT, f"{name}: {exc}") from exc
+        return plan
+
+    def peek_precheck(args: Mapping[str, Any]) -> None:
+        names = args.get("names")
+        peek_plan(str(args.get("app", "")), list(names) if isinstance(names, (list, tuple)) else [])
+
+    async def n3ds_peek(session: GateSession, app: str, names: list[str]) -> ToolResult:
+        """Read up to 16 declared variables of a manifest app by name (typed: u8..u64, i8..i64, f32, char[n], bytes), one
+        boot-file read for all, each variable in its own short halt of the app. Reads only; every region and build check
+        of n3ds_read applies per chunk. Needs no probe in the app."""
+        plan = peek_plan(app, names)
+
+        async def run() -> ToolResult:
+            boot, _text = await client.read_boot(app)  # one boot read for all names
+            values: dict[str, Any] = {}
+            halts: list[float] = []
+            for name, kind, length in plan:
+                raw = await client.read_symbol_span(app, name, 0, length, boot=boot)
+                values[name] = {"type": kind, "value": decode_typed(kind, raw), "hex": raw.hex()}
+                if client.last_read is not None:
+                    halts.append(round(client.last_read.halt_s, 3))
+            return ok(f"{len(values)} values from {app}", values=values, halt_s=halts)
+
+        return await _mapped(run(), session, client, app)
+
     return [
         ToolSpec("n3ds_processes", n3ds_processes, Kind.CONSOLE, n3ds_processes.__doc__ or "", op_budget(3), needs_gdb=True),
         ToolSpec("n3ds_read", n3ds_read, Kind.CONSOLE, n3ds_read.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
         ToolSpec("n3ds_clock_refresh", n3ds_clock_refresh, Kind.CONSOLE, n3ds_clock_refresh.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
         ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill")),
         ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="gdb_launch_vrun"),
+        ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck),
     ]  # fmt: skip

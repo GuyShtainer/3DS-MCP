@@ -34,11 +34,17 @@ LOG = logging.getLogger(__name__)
 NEVER_WRITE = (key("sdmc:/luma"), key("sdmc:/Nintendo 3DS"))  # directory trees
 NEVER_WRITE_NAMES = ("boot.firm", "boot.3dsx")  # these final names, in any directory
 # Also never writable: every file directly at the card root (boot.firm, boot.3dsx and the other root payloads).
+PROBE_ROOT = "sdmc:/3ds-mcp/probe"  # the probe folders: the generic tools may only STAT here (PLAN 3.7); appprobe uses put_new/get_probe_answer
 PROTECTED_LOG_NAMES = ("boot.txt", "edges.csv", "frames.csv")  # evidence the app writes, never writable anywhere
 LOG_REFUSAL = "refused: this file is a log the app writes (evidence, e.g. boot.txt decides readable addresses); logs are never written or removed"
 OSDATA_NAME_CHARS = 8  # the console's process names are at most 8 characters
 SHOT_SUFFIXES = ("_top.bmp", "_bot.bmp", "_top_right.bmp")
 _STEM = re.compile(r"[0-9A-Za-z_.\-]{1,64}")
+
+
+def in_probe_tree(canon: str) -> bool:
+    """True for ``sdmc:/3ds-mcp/probe`` and everything below it (case-insensitive)."""
+    return is_under(key(canon), key(PROBE_ROOT))
 
 
 def never_write(canon: str) -> bool:
@@ -114,8 +120,8 @@ class Policy:
 
     def can_read(self, canon: str) -> bool:
         """True when ``get`` may read ``canon``. A game image or install file is never readable (read time check)."""
-        if is_image_path(canon):
-            return False
+        if is_image_path(canon) or in_probe_tree(canon):
+            return False  # the probe tree is closed to get (a failed open there would leak a Rosalina archive handle)
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or self.is_own_shot(canon)
 
@@ -126,6 +132,8 @@ class Policy:
         if is_image_path(canon):
             return False
         path_key = key(canon)
+        if in_probe_tree(canon):
+            return True  # stat only: existence, never a byte
         return (self.can_read(canon) or is_under(path_key, key(SHOT_DIR))
                 or any(is_under(path_key, p) for p in self._manifest_keys(("transient",))))  # fmt: skip
 
@@ -142,7 +150,7 @@ class Policy:
 
     def can_write(self, canon: str) -> bool:
         """True when ``put`` may write ``canon``."""
-        if never_write(canon) or self.is_protected_log(canon):
+        if never_write(canon) or in_probe_tree(canon) or self.is_protected_log(canon):
             return False
         path_key = key(canon)
         return any(path_key.startswith(p + "/") for p in self.write_prefixes())  # strict child (F10)
@@ -150,7 +158,7 @@ class Policy:
     def can_list(self, canon: str) -> bool:
         """True when ``ls`` may list directory ``canon``: a readable tree, or the screenshot directory itself
         (never a path named like a game image or install file)."""
-        if is_image_path(canon):
+        if is_image_path(canon) or in_probe_tree(canon):
             return False
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or is_under(path_key, key(SHOT_DIR))

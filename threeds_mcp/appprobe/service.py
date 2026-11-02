@@ -1,0 +1,781 @@
+"""The probe service (PLAN 3, 5): what the files tools do, one call at a time, on top of :class:`FilesTransport`.
+
+The call sequence of a files tool (PLAN 5): precheck (zero packets) -> osdata (is ``process8`` running, which pid; a new
+pid drops the fit, the nonce and the log cursor) -> stat of the probe folder -> a ``hello`` when there is no fit, the fit
+is looser than ``W / 2`` or the app is on another session -> (a ``hush`` only) the precautionary ``hush.json`` entry,
+fail closed -> the exchange. Results are plain dicts; ``Refused`` / ``Unknown`` pass up to the gate, :class:`ProbeFailed`
+is a FAILED. Nothing here writes app memory, imports the guard, or sends input.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import re
+import struct
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from threeds_mcp.appprobe.abi import (
+    REASON_TORN,
+    STATE_BITS,
+    Counters,
+    Header,
+    Pub,
+    ProbeDecodeError,
+    StatePayload,
+    parse_hello_payload,
+    parse_state_payload,
+    state_window,
+)
+from threeds_mcp.appprobe.clock import ClockFit
+from threeds_mcp.appprobe.frame import Frame, decode_frame, parse_too_big_payload
+from threeds_mcp.appprobe.hush import HushStateError, HushWindows
+from threeds_mcp.appprobe.request import (
+    CMD_FRAME,
+    CMD_HELLO,
+    CMD_HUSH,
+    CMD_RESET,
+    CMD_STATE,
+    RESULT_BAD_SCREEN,
+    RESULT_NO_EYE,
+    RESULT_NO_FRAME,
+    RESULT_TOO_BIG,
+    parse_hush_payload,
+    parse_reset_payload,
+)
+from threeds_mcp.appprobe.transport_files import (
+    Answer,
+    AppLink,
+    Effect,
+    FilesTransport,
+    NeedHello,
+    ProbeFailed,
+    RealTime,
+    Timebase,
+    Timing,
+    decode_failure,
+)
+from threeds_mcp.files.service import FilesFailed
+from threeds_mcp.manifests.boot import process_key
+from threeds_mcp.screens.image import ImageError, Pixels, encode_png
+from threeds_mcp.server.facade import CalibrationFacade, Manifest, ManifestsFacade, ProcessInfo, RunFacade
+from threeds_mcp.server.results import Reason, Refused, Unknown
+
+LOG = logging.getLogger(__name__)
+PROBE_ROOT = "sdmc:/3ds-mcp/probe"
+PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")
+HELLO_FILE_BYTES = 32 + 0x920  # the answer file of a hello: header + pub (PLAN 5: "0x940")
+STATE_FILE_BYTES = 0x950  # + the log bytes of the window (PLAN 5: "0x950 + log bytes")
+RESET_FILE_BYTES = 36
+HUSH_FILE_BYTES = 40
+DEFAULT_LOG_BYTES = 16 + 16384  # a 16 KiB ring (the default); a hello's header says what the app really has
+DEFAULT_FRAME_CAPACITY = 288_000
+TOP_RGB565_BYTES = 400 * 240 * 2  # the largest real frame of the test app (review m4): a capacity of this size prices a frame at 88 s
+SCREENS = {"top": 0, "bottom": 1}
+EYES = {"left": 0, "right": 1}
+SCREEN_PIXELS = {0: 400 * 240, 1: 320 * 240}
+TICKS_PER_MS = 268_111.856
+HIST_LABELS = ("<15", "<17.5", "<20", "<25", "<33.5", "<50", ">=50")  # ms
+MAX_LOG_LINES = 2000
+HUSH_EPS_S = 1.0  # scheduling slack in the precautionary window
+U32 = 1 << 32
+SWEEP_TMPS_MAX = 4  # mirrors ``sweep_tmps(c, 4)`` in the core's ``answer()`` (pinned by tests/test_hostprobe_core.py)
+
+
+@dataclass
+class HushRecord:
+    """What the server expects of the last hush it sent, for the proof in the first ``status`` after it."""
+
+    count_before: int
+    hush_until_ms: int
+    sent_wall: float
+    proved: bool = False
+
+
+@dataclass
+class AppState:
+    """Per app and pid: the link (folder, nonce, fit) and what was learned from its answers."""
+
+    link: AppLink
+    header: Header | None = None
+    log_to: int | None = None
+    log_dropped: int = 0
+    clock_fault: str = ""
+    hush: HushRecord | None = None
+    poll_ms: int = 0
+
+
+@dataclass
+class Ctx:
+    """One call's resolved app."""
+
+    manifest: Manifest
+    state: AppState
+
+    @property
+    def link(self) -> AppLink:
+        return self.state.link
+
+
+@dataclass(frozen=True)
+class FrameOutcome:
+    """A decoded frame, its PNG and the files written."""
+
+    frame: Frame
+    png: bytes
+    payload: bytes
+    saved: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RawProbe:
+    """What the sitting script reads of one hello, state or reset exchange: the app's pid and boot nonce, the decoded header
+    and the three counters the rows use. A plain value, so the script needs no private member of the service."""
+
+    pid: int
+    nonce: int | None
+    header: Header
+    counters: dict[str, int]
+
+
+def _raw_counters(counters: Any) -> dict[str, int]:
+    return {"frames": counters.frames, "frame_us_max": counters.frame_us_max, "max_epoch": counters.max_epoch}
+
+
+def _scoped(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """Run an operation in the M1 scope: once any request or marker file was written in the call, a ``Refused`` raised by a
+    later step is a ``ProbeFailed`` with the same reason. REFUSED means nothing that changes console state was sent."""
+
+    @functools.wraps(fn)
+    async def wrapper(self: ProbeService, *args: Any, **kwargs: Any) -> Any:
+        start = self.transport.writes
+        try:
+            return await fn(self, *args, **kwargs)
+        except Refused as exc:
+            if self.transport.writes > start:
+                raise ProbeFailed(
+                    exc.reason, f"{exc.text} (found after this call had already written to the probe folder, so the call is "
+                    "FAILED, not REFUSED: the state is known)"
+                ) from exc  # fmt: skip
+            raise
+
+    return wrapper
+
+
+# ---------------------------------------------------------------------------------- deadlines (PLAN 5)
+def files_deadline_s(timing: Timing, cmd: int, *, log_bytes: int = DEFAULT_LOG_BYTES, frame_bytes: int = 0, reset: bool = False) -> float:
+    """A files tool's deadline: 10 s + R(probe_answer_ms, 0x940) [the hello, always budgeted] + R(W, b) of its command
+    (+ R(probe_answer_ms, 36) for a ``reset``). ``frame_bytes`` is the file size of a frame answer (header + pixels)."""
+    total = 10.0 + timing.request_part_s(timing.answer_ms, HELLO_FILE_BYTES)
+    if cmd == CMD_STATE:
+        total += timing.request_part_s(timing.answer_ms, STATE_FILE_BYTES + log_bytes)
+    elif cmd == CMD_FRAME:
+        total += timing.request_part_s(timing.frame_answer_ms, 64 + frame_bytes)
+    elif cmd == CMD_HUSH:
+        total += timing.request_part_s(timing.answer_ms, HUSH_FILE_BYTES)
+    elif cmd != CMD_HELLO:
+        total += timing.request_part_s(timing.answer_ms, RESET_FILE_BYTES)
+    if reset:
+        total += timing.request_part_s(timing.answer_ms, RESET_FILE_BYTES)
+    return total
+
+
+def frame_estimate_bytes(capacity: int | None = None) -> int:
+    """The bytes a frame answer's pixels may take: the app's capacity (``frame_bytes - 32`` of its hello), else the plan's
+    default. NOT the screen's size at 3 bytes a pixel: a wide top screen or RGBA8 sends more (review M2). The precheck, the
+    tool budget and the body all use this one number."""
+    return DEFAULT_FRAME_CAPACITY if not capacity else capacity
+
+
+def mailbox_name(manifest: Manifest) -> str:
+    """The folder name of ``manifest``: its 8-character process name."""
+    return manifest.process_name[:8]
+
+
+# ---------------------------------------------------------------------------------- the service
+class ProbeService:
+    """Per-server state (session, apps, hush windows) and the five files operations."""
+
+    def __init__(
+        self, *, files: Any, gdb: Any, manifests: ManifestsFacade, calibration: CalibrationFacade, run: RunFacade,
+        hush: HushWindows, timebase: Timebase | None = None, transport: FilesTransport | None = None,
+    ) -> None:  # fmt: skip
+        self.files, self.gdb, self.manifests, self.cal, self.run = files, gdb, manifests, calibration, run
+        self.time = timebase or RealTime()
+        self.hush_windows = hush
+        self.transport = transport or FilesTransport(files, calibration, self.time)
+        self._apps: dict[str, AppState] = {}
+        self._hello_pids: dict[str, int] = {}
+
+    # ---- hooks for the wiring -------------------------------------------------------------------------
+    def hello_seen(self, manifest: Manifest, pid: int) -> bool:
+        """True when a ``hello`` was answered in ``pid`` for ``manifest`` (what ``GdbClient._boot`` asks; PLAN 3.8)."""
+        return self._hello_pids.get(manifest.name) == pid
+
+    def note_processes(self, found: list[ProcessInfo]) -> list[str]:
+        """Any tool's ``osdata`` read: drop hush entries whose pid is gone (never called by the probe tools themselves)."""
+        current: dict[str, set[int]] = {}
+        running: dict[str, set[int]] = {}
+        for p in found:  # two processes with one 8-character name keep both pids (review m10)
+            running.setdefault(process_key(p.name), set()).add(p.pid)
+        for name in self.manifests.names():
+            manifest = self.manifests.get(name)
+            if manifest is not None and getattr(manifest, "probe", False):
+                current[name] = running.get(process_key(mailbox_name(manifest)), set())
+        return self.hush_windows.observe_processes(current)
+
+    def cached_log_bytes(self, app: str) -> int:
+        """The log ring size the app's last hello reported (the default before one): what the budgets assume."""
+        state = self._apps.get(getattr(self.manifests.get(app), "name", ""))
+        return state.header.log_bytes if state is not None and state.header is not None and state.header.log_bytes else DEFAULT_LOG_BYTES
+
+    def frame_capacity(self, app: str) -> int:
+        """The app's frame capacity from its last hello (``frame_bytes - 32``), else the plan's default."""
+        state = self._apps.get(getattr(self.manifests.get(app), "name", ""))
+        header = state.header if state is not None else None
+        return header.frame_bytes - 32 if header is not None and header.frame_bytes > 32 else DEFAULT_FRAME_CAPACITY
+
+    # ---- precheck (zero packets) ------------------------------------------------------------------------
+    def manifest_of(self, app: str) -> Manifest:
+        """The manifest ``app`` names with a ``probe``; ``Refused`` otherwise. No packet."""
+        manifest = self.manifests.get(app) or self.manifests.for_process(app)
+        if manifest is None:
+            raise Refused(Reason.BAD_ARGUMENT, f"{app!r} is not a manifest")
+        if not getattr(manifest, "probe", False):
+            raise Refused(Reason.PROBE_ABSENT, f"manifest {manifest.name} has no probe field")
+        if not PROC8.fullmatch(mailbox_name(manifest)):
+            raise Refused(Reason.PROBE_ABSENT, f"{manifest.process_name[:8]!r} is not a legal probe folder name")
+        return manifest
+
+    def _set_fail_closed(self) -> None:
+        """An unreadable ``hush.json`` fails closed for ``probe_hush_max_s`` + the longest request span (review m1)."""
+        timing = Timing.of(self.cal)
+        span = 2 * timing.put_s + timing.answer_ms / 1000.0 + timing.settle_ms / 1000.0 + timing.margin_ms / 1000.0 + HUSH_EPS_S
+        self.hush_windows.fail_closed_s = (float(self.cal.param("probe_hush_max_s")) + span) * (1.0 + timing.ppm / 1e6) + HUSH_EPS_S
+
+    def check_hush(self, manifest: Manifest) -> None:
+        """PROBE_HUSHED while the server's hush window for ``manifest`` is open (a precaution included). No packet."""
+        self._set_fail_closed()
+        window = self.hush_windows.active(manifest.name)
+        if window is not None:
+            wait = max(0.0, self.hush_windows.remaining_s(window))
+            raise Refused(Reason.PROBE_HUSHED, f"a hush window for {manifest.name} is open for another {wait:.0f} s (possibly a precaution)")
+
+    def precheck(self, tool: str, app: str, *, screen: str = "top", eye: str = "left", seconds: int = 0, max_lines: int = 200) -> Manifest:
+        """Everything decidable without the console: arguments, the manifest's ``probe``, the hush window and, for a
+        frame, PROBE_FRAME_TOO_SLOW. Raises ``Refused``; sends nothing."""
+        manifest = self.manifest_of(app)
+        if tool == "frame":
+            if screen not in SCREENS or eye not in EYES:
+                raise Refused(Reason.BAD_ARGUMENT, "screen is top or bottom, eye is left or right")
+            if screen == "bottom" and eye == "right":
+                raise Refused(Reason.BAD_ARGUMENT, "the bottom screen has no right eye")
+        elif tool == "hush":
+            limit = int(self.cal.param("probe_hush_max_s"))
+            if not 1 <= seconds <= limit:
+                raise Refused(Reason.BAD_ARGUMENT, f"seconds must be 1 to {limit}")
+        elif tool == "log" and not 1 <= max_lines <= MAX_LOG_LINES:
+            raise Refused(Reason.BAD_ARGUMENT, f"max_lines must be 1 to {MAX_LOG_LINES}")
+        self.check_hush(manifest)
+        if tool == "frame":
+            deadline = files_deadline_s(Timing.of(self.cal), CMD_FRAME, frame_bytes=frame_estimate_bytes(self.frame_capacity(app)))
+            if deadline > self.cal.param("probe_frame_max_s"):
+                raise Refused(
+                    Reason.PROBE_FRAME_TOO_SLOW,
+                    f"a {screen} frame needs a {deadline:.0f} s deadline, over probe_frame_max_s = {self.cal.param('probe_frame_max_s'):g}; the "
+                    f"deadline is priced on the app's frame capacity ({self.frame_capacity(app)} B), not on the frame: an app built with a "
+                    f"smaller MCPPROBE_FRAME_BYTES needs less (the test app's largest real frame, 400x240 RGB565, is {TOP_RGB565_BYTES} B)",
+                )  # fmt: skip
+        return manifest
+
+    # ---- the console part of a call -------------------------------------------------------------------------
+    async def _context(self, manifest: Manifest) -> Ctx:
+        """osdata -> the pid; the folder stat. REFUSED (APP_NOT_RUNNING, PROBE_ABSENT, PROBE_CLOCK) before any write."""
+        proc8 = mailbox_name(manifest)
+        try:
+            found = await self.gdb.processes()
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            raise Refused(Reason.GDB_UNAVAILABLE, f"cannot read the process list ({type(exc).__name__})") from exc
+        matches = [p for p in found if process_key(p.name) == process_key(proc8)]
+        if not matches:
+            raise Refused(Reason.APP_NOT_RUNNING, f"{proc8} is not running")
+        if len(matches) > 1:
+            raise Refused(Reason.BAD_ARGUMENT, f"{len(matches)} processes are called {proc8}: ambiguous")
+        pid = matches[0].pid
+        timing = Timing.of(self.cal)
+        state = self._apps.get(manifest.name)
+        if state is None or state.link.pid != pid:
+            link = AppLink(manifest.name, f"{PROBE_ROOT}/{proc8}", pid, ClockFit(timing.ppm, timing.margin_ms))
+            state = self._apps[manifest.name] = AppState(link)
+            self._hello_pids.pop(manifest.name, None)
+        state.link.fit.ppm, state.link.fit.margin_ms = timing.ppm, timing.margin_ms
+        try:
+            folder_there = await self.files.exists(state.link.folder)
+        except FilesFailed as exc:
+            raise ProbeFailed(exc.reason, f"the probe folder could not be checked: {exc.text}") from exc
+        if not folder_there:
+            raise Refused(Reason.PROBE_ABSENT, f"{state.link.folder} does not exist: the app has not started its probe (or is a release build)")
+        if state.clock_fault:
+            raise Refused(Reason.PROBE_CLOCK, state.clock_fault)
+        return Ctx(manifest, state)
+
+    async def _exchange(self, ctx: Ctx, effect: Effect, cmd: int, **kwargs: Any) -> Answer:
+        """One exchange; when the masked expiry came out as 0 (nothing was sent) the fit is dropped, a hello rebuilds it and
+        the exchange is tried once more."""
+        for attempt in (1, 2):
+            try:
+                return await self.transport.exchange(ctx.link, cmd, effect=effect, **kwargs)
+            except NeedHello:
+                ctx.link.fit.reset()
+                if attempt == 2 or cmd == CMD_HELLO:
+                    raise ProbeFailed(Reason.DEADLINE, "the probe-clock expiry fell on 0 twice; nothing live was sent") from None
+                await self._hello(ctx, effect)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _observe(self, ctx: Ctx, answer: Answer) -> None:
+        fit = ctx.link.fit
+        fit.observe(answer.response.app_ms, answer.t_go_ms, answer.t_seen_ms)
+        if fit.crossed and not ctx.state.clock_fault:
+            ctx.state.clock_fault = (
+                "the clock fit's bounds crossed: the app's tick rate or the conversion is wrong, so request expiries are no "
+                "longer safe; probe tools stay refused until the app restarts"
+            )  # fmt: skip
+
+    def _adopt(self, ctx: Ctx, header: Header, answer: Answer) -> None:
+        """A hello's header: a new boot nonce drops the per-boot state; this session is now the app's."""
+        link, state = ctx.link, ctx.state
+        if link.nonce != header.boot_nonce:
+            link.fit.reset()
+            state.log_to, state.log_dropped, state.clock_fault = None, 0, ""
+            link.nonce = header.boot_nonce
+        link.hello_session = self.transport.session
+        state.header = header
+        state.poll_ms = header.poll_ms
+        self._hello_pids[ctx.manifest.name] = link.pid
+        self._observe(ctx, answer)
+
+    async def _hello(self, ctx: Ctx, effect: Effect) -> Pub:
+        answer = await self.transport.exchange(ctx.link, CMD_HELLO, effect=effect, answer_bytes=HELLO_FILE_BYTES)
+        try:
+            pub = parse_hello_payload(answer.response)
+        except ProbeDecodeError as exc:
+            raise decode_failure(exc, "the hello's payload is unusable") from exc  # PROBE_ABI is REFUSED (PLAN 5, m10)
+        self._adopt(ctx, pub.header, answer)
+        timing = self.transport.timing()
+        if timing.answer_ms < 2 * pub.header.poll_ms:
+            raise Refused(
+                Reason.BAD_ARGUMENT,
+                f"probe_answer_ms = {timing.answer_ms:g} is less than twice the app's poll_ms = {pub.header.poll_ms}; raise it",
+            )  # fmt: skip
+        return pub
+
+    async def _ensure_ready(self, ctx: Ctx, effect: Effect, cmd: int) -> Pub | None:
+        """A hello when there is no fit, the fit is looser than W/2, or the app is on another session; its pub, else None."""
+        link, timing = ctx.link, self.transport.timing()
+        poll_ms = ctx.state.poll_ms
+        if poll_ms and timing.window_ms(cmd) < 2 * poll_ms:  # on EVERY call, not only in the hello (review m4)
+            raise Refused(
+                Reason.BAD_ARGUMENT,
+                f"the answer window {timing.window_ms(cmd):g} ms is less than twice the app's poll_ms = {poll_ms}; raise probe_answer_ms",
+            )  # fmt: skip
+        spread = link.fit.uncertainty(self.transport.now_ms()) if link.fit.valid else None
+        if (
+            spread is not None and spread <= timing.window_ms(cmd) / 2.0
+            and link.nonce is not None and link.hello_session == self.transport.session
+        ):  # fmt: skip
+            return None
+        return await self._hello(ctx, effect)
+
+    def _parse_state(self, ctx: Ctx, answer: Answer) -> StatePayload:
+        try:
+            payload = parse_state_payload(answer.response)
+        except ProbeDecodeError as exc:
+            raise decode_failure(exc, "the state payload is unusable", abi_settled=True) from exc
+        self._observe(ctx, answer)
+        ctx.state.header = payload.pub.header
+        return payload
+
+    async def _state(self, ctx: Ctx, effect: Effect) -> tuple[StatePayload | None, Pub | None]:
+        """(a ``state`` answer's payload, the hello's pub when a hello had to come first). When that hello's answer crossed
+        the clock fit nothing more is sent (review m5): the payload is None and the hello's pub is the call's answer."""
+        hello = await self._ensure_ready(ctx, effect, CMD_STATE)
+        if hello is not None and ctx.state.clock_fault:
+            return None, hello
+        log_bytes = ctx.state.header.log_bytes if ctx.state.header else DEFAULT_LOG_BYTES
+        answer = await self._exchange(ctx, effect, CMD_STATE, answer_bytes=STATE_FILE_BYTES + log_bytes)
+        return self._parse_state(ctx, answer), hello
+
+    def _clock_note(self, ctx: Ctx) -> dict[str, Any]:
+        return {"clock_fault": ctx.state.clock_fault} if ctx.state.clock_fault else {}
+
+    # ---- the operations ---------------------------------------------------------------------------------------
+    @_scoped
+    async def status(self, app: str, effect: Effect) -> dict[str, Any]:
+        """``hello`` when there is no fit, else ``state``: ABI, build id, state bits, poll stats, uptime, the last
+        request, rejects and the hush proof."""
+        ctx = await self._context(self.manifest_of(app))
+        hello = await self._ensure_ready(ctx, effect, CMD_STATE)
+        pub = hello
+        if pub is None:
+            payload, pub = await self._state(ctx, effect)
+            pub = payload.pub if payload is not None else pub
+        header = pub.header
+        ctx.state.header = header
+        data = summarise_header(header)
+        proof = self._hush_proof(ctx, header)
+        if proof is not None:
+            data["hush_proof"] = proof
+        data.update(self._clock_note(ctx), fit=self._fit_info(ctx), pid=ctx.link.pid)
+        return data
+
+    @_scoped
+    async def counters(self, app: str, effect: Effect, *, reset_max: bool = False) -> dict[str, Any]:
+        """``state``'s counters; with ``reset_max`` a ``reset`` after them (a NO_ANSWER then carries the counters in its text)."""
+        ctx = await self._context(self.manifest_of(app))
+        payload, hello = await self._state(ctx, effect)
+        pub = payload.pub if payload is not None else hello
+        assert pub is not None
+        data = summarise_counters(pub.counters, pub.header)
+        data.update(self._clock_note(ctx))
+        if not reset_max:
+            return data
+        if ctx.state.clock_fault:  # the fit crossed with this call's answer: no expiry is safe, send nothing more
+            data["reset"] = "not sent: the clock fit crossed"
+            return data
+        try:
+            answer = await self._exchange(ctx, effect, CMD_RESET, answer_bytes=RESET_FILE_BYTES)
+            data["max_epoch_after_reset"] = parse_reset_payload(answer.response.payload)
+        except ProbeFailed as exc:
+            raise ProbeFailed(exc.reason, f"{exc.text}; the counters read before the reset: {data}", **exc.data) from exc
+        except ProbeDecodeError as exc:
+            failure = decode_failure(exc, "the reset answer is unusable", abi_settled=True)
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"{failure}; the counters read before the reset: {data}") from exc
+        self._observe(ctx, answer)
+        return data
+
+    @_scoped
+    async def log(self, app: str, effect: Effect, *, max_lines: int = 200) -> dict[str, Any]:
+        """New lines since this (pid, nonce)'s cursor, ``lost_to_wrap`` and ``dropped``."""
+        ctx = await self._context(self.manifest_of(app))
+        payload, _ = await self._state(ctx, effect)
+        state = ctx.state
+        if payload is None:  # the hello's answer crossed the fit: it carries no log, and nothing more is sent
+            return {"lines": [], "omitted_older": 0, "lost_to_wrap": 0, "lost_to_wrap_unit": "bytes", "dropped": 0, "cursor": state.log_to,
+                    "ring_lines_total": 0, "log_read": False, **self._clock_note(ctx)}  # fmt: skip
+        try:
+            window = state_window(payload, state.log_to)
+        except ProbeDecodeError as exc:
+            if exc.reason != REASON_TORN:
+                raise decode_failure(exc, "the log window is unusable") from exc
+            window = state_window(payload, None)  # a cursor ahead of the ring head: drop it and read again from the start
+        lines = list(window.lines)
+        omitted = max(0, len(lines) - max_lines)
+        lines = lines[-max_lines:]
+        dropped_delta = window.dropped - state.log_dropped if window.dropped >= state.log_dropped else window.dropped
+        state.log_to, state.log_dropped = window.next_cursor, window.dropped
+        data = {"lines": lines, "omitted_older": omitted, "lost_to_wrap": window.lost_bytes, "lost_to_wrap_unit": "bytes",
+                "dropped": dropped_delta, "cursor": window.next_cursor, "ring_lines_total": window.total_lines}  # fmt: skip
+        data.update(self._clock_note(ctx))
+        return data
+
+    @_scoped
+    async def frame(self, app: str, effect: Effect, *, screen: str, eye: str) -> FrameOutcome:
+        """One frame of ``screen``/``eye`` as PNG (and the raw answer) in the run folder."""
+        ctx = await self._context(self.manifest_of(app))
+        await self._ensure_ready(ctx, effect, CMD_FRAME)
+        if ctx.state.clock_fault:
+            raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no frame was requested")
+        header = ctx.state.header
+        capacity = (header.frame_bytes - 32) if header and header.frame_bytes > 32 else DEFAULT_FRAME_CAPACITY
+        if header is not None and header.frame_bytes == 0:
+            raise ProbeFailed(Reason.PROBE_NO_FRAME, "the app was built with frames compiled out (frame_bytes = 0)")
+        want = frame_estimate_bytes(capacity)
+        answer = await self._exchange(
+            ctx, effect, CMD_FRAME, answer_bytes=64 + want, screen=SCREENS[screen], eye=EYES[eye]
+        )  # fmt: skip
+        self._observe(ctx, answer)
+        result = answer.response.result
+        if result == RESULT_TOO_BIG:  # a plain 32-byte frame header with an even seq: its pixel bytes are the size needed
+            try:
+                needed = parse_too_big_payload(
+                    answer.response.payload, session=answer.response.session, seq=answer.response.seq,
+                    screen=SCREENS[screen], eye=EYES[eye],
+                )  # fmt: skip
+            except ProbeDecodeError as exc:
+                raise decode_failure(exc, "the TOO_BIG payload is unusable", abi_settled=True) from exc
+            raise ProbeFailed(
+                Reason.PROBE_TOO_BIG,
+                f"the {screen} frame needs {needed} bytes of pixels, the app's frame section holds {capacity}; "
+                "rebuild the app with a larger MCPPROBE_FRAME_BYTES",
+                needed_bytes=needed, capacity_bytes=capacity,
+            )  # fmt: skip
+        refusal = {RESULT_NO_FRAME: Reason.PROBE_NO_FRAME, RESULT_NO_EYE: Reason.PROBE_NO_EYE}.get(result)
+        if refusal is not None:
+            raise ProbeFailed(refusal, f"the app answered {refusal.value}")
+        if result == RESULT_BAD_SCREEN:
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, "the app answered BAD_SCREEN to a screen the server validated")
+        response = answer.response
+        try:
+            frame = decode_frame(response.payload, session=response.session, seq=response.seq, screen=SCREENS[screen], eye=EYES[eye])
+        except ProbeDecodeError as exc:
+            raise decode_failure(exc, "the frame payload is unusable", abi_settled=True) from exc
+        head = frame.header
+        try:
+            png = encode_png(Pixels(head.width, head.height, frame.to_rgb()))
+        except ImageError as exc:
+            raise ProbeFailed(Reason.INTERNAL, f"the frame cannot be encoded as a PNG: {exc}") from exc
+        saved = self._save_frame(screen, eye, frame, png, response.payload)
+        return FrameOutcome(frame, png, response.payload, saved)
+
+    def _save_frame(self, screen: str, eye: str, frame: Frame, png: bytes, payload: bytes) -> dict[str, str]:
+        info = self.run.current()
+        if info is None or not Path(info.folder).is_dir():
+            return {}
+        folder = Path(info.folder) / "probe"
+        stem = f"frame-{screen}-{eye}-{frame.header.app_frame}"
+        try:
+            folder.mkdir(exist_ok=True)
+            (folder / f"{stem}.png").write_bytes(png)
+            (folder / f"{stem}.raw").write_bytes(payload)
+        except OSError as exc:
+            LOG.warning("cannot save the frame into the run folder: %s", exc)
+            return {}
+        return {"png": str(folder / f"{stem}.png"), "raw": str(folder / f"{stem}.raw")}
+
+    @_scoped
+    async def hush(self, app: str, seconds: int, effect: Effect) -> dict[str, Any]:
+        """``hush`` for ``seconds``: the precautionary window first (fail closed), the window extended to the REAL expiry
+        right before the marker (review B1), the request, then the narrowed window (never on a crossed fit, review B2)."""
+        manifest = self.manifest_of(app)
+        ctx = await self._context(manifest)
+        await self._ensure_ready(ctx, effect, CMD_HUSH)
+        if ctx.state.clock_fault:
+            raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no hush was requested")
+        self._set_fail_closed()
+        timing = self.transport.timing()
+        link, state = ctx.link, ctx.state
+        # E <= now + 2P + W (the req- put, then the marker put, then W), until = E + arg + S + margin (+ ppm of the span).
+        # This assumes the req- put and everything before the marker stay inside P; nothing makes that true, so the
+        # window is extended to the real E by ``extend`` once the marker is about to go.
+        span_s = (2 * timing.put_s + timing.answer_ms / 1000.0 + seconds + timing.settle_ms / 1000.0 + timing.margin_ms / 1000.0)
+        until = self.time.wall() + span_s * (1.0 + timing.ppm / 1e6) + HUSH_EPS_S
+        try:
+            self.hush_windows.begin(manifest.name, link.pid, link.nonce, until)
+        except HushStateError as exc:
+            raise Refused(Reason.STATE_DIR_UNUSABLE, f"hush.json cannot be written ({exc}); nothing was sent") from exc
+
+        def extend(expiry_ms: float) -> None:
+            """Before the marker's first packet: the window follows the real E (it only ever grows)."""
+            now = self.transport.timing()
+            tail_s = (expiry_ms - self.transport.now_ms()) / 1000.0 + seconds + now.settle_ms / 1000.0 + now.margin_ms / 1000.0
+            real = self.time.wall() + max(tail_s, 0.0) * (1.0 + now.ppm / 1e6) + HUSH_EPS_S
+            try:
+                self.hush_windows.begin(manifest.name, link.pid, link.nonce, real)
+            except HushStateError as exc:
+                raise ProbeFailed(
+                    Reason.STATE_DIR_UNUSABLE,
+                    f"nothing live: only an inert req- was written; hush.json could not be extended to the real expiry ({exc})",
+                ) from exc
+
+        count_before = state.header.hush_count if state.header else 0
+        until_text = f"{until:.0f} (unix time)"
+        try:
+            answer = await self._exchange(
+                ctx, effect, CMD_HUSH, answer_bytes=HUSH_FILE_BYTES, arg=seconds, no_answer_extra=until_text, before_marker=extend
+            )  # fmt: skip
+        except ProbeFailed as exc:
+            if exc.reason is Reason.PROBE_BAD_ANSWER:  # an answer file that exists but cannot be read: a hush may be set
+                raise Unknown(Reason.PROBE_HUSH_UNREADABLE, f"{exc.text}; a hush may be set; probe tools stay refused until {until_text}") from exc
+            raise
+        try:
+            payload = parse_hush_payload(answer.response.payload)
+        except ProbeDecodeError as exc:
+            failure = decode_failure(exc, "the hush answer is unusable")
+            raise Unknown(Reason.PROBE_HUSH_UNREADABLE, f"{failure.text}; probe tools stay refused until {until_text}") from exc
+        hush_until_ms, epoch = payload.hush_until_ms, payload.clock_epoch
+        self._observe(ctx, answer)
+        app_ms = answer.response.app_ms
+        span_ms = (hush_until_ms - app_ms) % U32  # the hush's length from the app's own sample, mod 2^32 (review B2, m3)
+        exp_gap_ms = (answer.exp - app_ms) % U32 if answer.exp else U32
+        # The real core fixes ``hush_until`` at its expiry check and samples ``app_ms`` AFTER it: ``answer()`` first sweeps up to
+        # SWEEP_TMPS_MAX stale ``.tmp`` names, then checks again and opens its own ``.tmp``. That is up to SWEEP_TMPS_MAX + 1 FS calls
+        # of at most ``probe_op_ms`` each, plus the clock margin, so the span can be shorter than the request by that much (review
+        # m13; RECHECK Rm1: S alone covers one call). The upper bound is unchanged: the check happened before exp, so
+        # ``until < exp + seconds``.
+        gap_ms = round((SWEEP_TMPS_MAX + 1) * timing.op_ms + timing.margin_ms)
+        sane = max(0, seconds * 1000 - gap_ms) <= span_ms <= exp_gap_ms + seconds * 1000
+        if not sane:
+            raise Unknown(
+                Reason.PROBE_HUSH_UNREADABLE,
+                f"the hush answer's end ({span_ms} ms after the app's sample) is impossible for a {seconds} s hush; a hush may "
+                f"be set and its end cannot be placed; probe tools stay refused until {until_text} or later",
+            )  # fmt: skip
+        now_ms = self.transport.now_ms()
+        if link.fit.crossed:
+            # The fit is wrong, so no bound that uses it can narrow: extend the window to the bound this one answer gives
+            # (it does not depend on the fit) and report that the end cannot be placed.
+            seen_wall = self.time.wall() - (now_ms - answer.t_seen_ms) / 1000.0
+            single = seen_wall + (span_ms / 1000.0) * (1.0 + timing.ppm / 1e6) + timing.margin_ms / 1000.0
+            try:
+                self.hush_windows.begin(manifest.name, link.pid, link.nonce, single)
+            except HushStateError as exc:
+                LOG.error("could not extend the hush window to the single-answer bound (%s); the pessimistic entry stays", exc)
+            raise Unknown(
+                Reason.PROBE_HUSH_UNREADABLE,
+                f"a hush is set but the clock fit crossed, so its end cannot be placed in server time; the window was kept at "
+                f"least until about {single:.0f} (unix time) and probe tools stay refused until the app restarts",
+            )  # fmt: skip
+        bound = link.fit.server_ms_at_least(app_ms + span_ms, now_ms) + timing.margin_ms
+        bound += (bound - now_ms) * timing.ppm / 1e6
+        end_wall = self.time.wall() + (bound - now_ms) / 1000.0
+        narrowed = self.hush_windows.narrow(manifest.name, link.pid, link.nonce, end_wall)
+        state.hush = HushRecord(count_before, hush_until_ms, self.time.wall())
+        data = {"hush_until_ms": hush_until_ms, "clock_epoch": epoch, "hush_until_server_wall": end_wall,
+                "window_narrowed": narrowed, "seconds": seconds}  # fmt: skip
+        data.update(self._clock_note(ctx))
+        return data
+
+    # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
+    def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:
+        """(lo, hi, crossed) of the clock fit of ``app``'s current pid, ppm-widened to now; None without a fit. No packet."""
+        state = self._apps.get(self.manifest_of(app).name)
+        bounds = None if state is None else state.link.fit.bounds(self.transport.now_ms())
+        return None if bounds is None or state is None else (bounds[0], bounds[1], state.link.fit.crossed)
+
+    @_scoped
+    async def hello(self, app: str, effect: Effect) -> RawProbe:
+        """One ``hello`` exchange (check_hush, osdata, folder stat, the hello) and what it returned."""
+        manifest = self.manifest_of(app)
+        self.check_hush(manifest)
+        ctx = await self._context(manifest)
+        pub = await self._hello(ctx, effect)
+        return RawProbe(ctx.link.pid, ctx.link.nonce, pub.header, _raw_counters(pub.counters))
+
+    @_scoped
+    async def state(self, app: str, effect: Effect) -> RawProbe:
+        """One ``state`` exchange (a hello first when there is no fit) and what it returned."""
+        manifest = self.manifest_of(app)
+        self.check_hush(manifest)
+        ctx = await self._context(manifest)
+        payload, hello = await self._state(ctx, effect)
+        pub = payload.pub if payload is not None else hello
+        assert pub is not None
+        return RawProbe(ctx.link.pid, ctx.link.nonce, pub.header, _raw_counters(pub.counters))
+
+    @_scoped
+    async def reset(self, app: str, effect: Effect) -> RawProbe:
+        """``counters`` with ``reset_max`` (a ``state`` then a ``reset``); the returned counters carry the epoch AFTER the reset."""
+        manifest = self.manifest_of(app)
+        self.check_hush(manifest)
+        data = await self.counters(app, effect, reset_max=True)
+        ctx = await self._context(manifest)
+        header = ctx.state.header
+        if header is None or "max_epoch_after_reset" not in data:
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the reset did not complete: {data.get('reset', 'no answer')}")
+        counters = {"frames": data["frames"], "frame_us_max": data["frame_us_max"], "max_epoch": data["max_epoch_after_reset"]}
+        return RawProbe(ctx.link.pid, ctx.link.nonce, header, counters)
+
+    @_scoped
+    async def submit_raw(self, app: str, effect: Effect, *, stale_nonce: int | None = None, expired: bool = False) -> Answer:
+        """PM8's hostile request (review B2): a ``state`` request whose record carries ``stale_nonce``, or whose marker carries an
+        expiry that is already past on the app's clock. A hello comes first when there is no fit. The exchange is the normal one
+        (same ``put_new``, same marking, the full ``E + S`` verdict). The expected end is FAILED ``PROBE_NO_ANSWER`` (the
+        transport's); an ``Answer`` means the app acted on a request it must ignore. Only ever ``state``: never a hush,
+        reset or frame."""
+        if stale_nonce is None and not expired:
+            raise Refused(Reason.BAD_ARGUMENT, "submit_raw needs a stale nonce or an expired request")
+        manifest = self.manifest_of(app)
+        self.check_hush(manifest)
+        ctx = await self._context(manifest)
+        await self._ensure_ready(ctx, effect, CMD_STATE)
+        if ctx.state.clock_fault:
+            raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no request was sent")
+        log_bytes = ctx.state.header.log_bytes if ctx.state.header else DEFAULT_LOG_BYTES
+        return await self._exchange(
+            ctx, effect, CMD_STATE, answer_bytes=STATE_FILE_BYTES + log_bytes, force_nonce=stale_nonce, force_exp_past=expired
+        )  # fmt: skip
+
+    # ---- proofs -------------------------------------------------------------------------------------------------
+    def _fit_info(self, ctx: Ctx) -> dict[str, Any]:
+        fit, now = ctx.link.fit, self.transport.now_ms()
+        bounds = fit.bounds(now)
+        return {"valid": fit.valid, "observations": fit.observations,
+                "uncertainty_ms": None if bounds is None else round(max(0.0, bounds[1] - bounds[0]), 1)}  # fmt: skip
+
+    def _hush_proof(self, ctx: Ctx, header: Header) -> dict[str, Any] | None:
+        """The first status after a hush (PLAN 3.6): frozen counters, hush_count advanced by one, and the window the hush
+        covered in server time: from ``hush_started_ms - lo`` to ``hush_until_ms - hi`` (widened by the ppm rule)."""
+        rec = ctx.state.hush
+        if rec is None or header.hush_count < rec.count_before:
+            return None
+        bounds = ctx.link.fit.bounds(self.transport.now_ms())
+        if bounds is None or header.hushed:
+            return None if bounds is None else {"hushed_now": True, "note": "the hush is still running; ask again after it ends"}
+        lo, hi = bounds
+        now_ms, wall = self.transport.now_ms(), self.time.wall()
+        covered_from = header.hush_started_ms - lo
+        covered_to = header.hush_until_ms - hi
+        rec.proved = header.hush_count == rec.count_before + 1
+        return {
+            "polls_frozen": header.hush_polls_at_start == header.hush_polls_at_end,
+            "fs_calls_frozen": header.hush_fs_calls_at_start == header.hush_fs_calls_at_end,
+            "hush_count_advanced_by_one": header.hush_count == rec.count_before + 1,
+            "covered_server_wall": [round(wall + (covered_from - now_ms) / 1000.0, 3), round(wall + (covered_to - now_ms) / 1000.0, 3)],
+            "covered_server_ms": [round(covered_from, 1), round(covered_to, 1)],
+            "hush_started_ms": header.hush_started_ms,
+            "hush_until_ms": header.hush_until_ms,
+        }
+
+
+# ---------------------------------------------------------------------------------- result shaping
+def summarise_header(header: Header) -> dict[str, Any]:
+    """The status fields of a header."""
+    return {
+        "abi": f"{header.abi_major}.{header.abi_minor}",
+        "build_id": header.build_id,
+        "proc8": header.proc8,
+        "boot_nonce": f"{header.boot_nonce:08x}",
+        "state": [name for name, bit in STATE_BITS.items() if header.state >> bit & 1],
+        "poll_ms": header.poll_ms,
+        "uptime_ms": header.uptime_ms,
+        "polls": header.polls,
+        "poll_errors": header.poll_errors,
+        "poll_us_max": header.poll_us_max,
+        "poll_wall_ms_total": header.poll_wall_ms_total,
+        "fs_calls": header.fs_calls,
+        "last_request": {"session": f"{header.req_session:08x}", "seq": header.req_seq, "result": header.req_result},
+        "rejected": header.req_rejected,
+        "expired": header.req_expired,
+        "superseded": header.req_superseded,
+        "names_overflow": header.names_overflow,
+        "foreign_files": header.foreign_files,
+        "hush_count": header.hush_count,
+        "hush_until_ms": header.hush_until_ms,
+        "hush_started_ms": header.hush_started_ms,
+        "clock_epoch": header.clock_epoch,
+        "chunk_us_max": header.chunk_us_max,
+        "op_us_max": header.op_us_max,
+        "frame_copy_us_max": header.frame_copy_us_max,
+        "answers_skipped": header.answers_skipped,
+    }
+
+
+def summarise_counters(counters: Counters, header: Header) -> dict[str, Any]:
+    """The counters fields (the max is always reported with its epoch)."""
+    ticks = max(header.uptime_ms, 1) * TICKS_PER_MS
+    return {
+        "frames": counters.frames,
+        "frame_us_last": counters.frame_us_last,
+        "frame_us_max": counters.frame_us_max,
+        "max_epoch": counters.max_epoch,
+        "hist_ms": dict(zip(HIST_LABELS, counters.hist, strict=True)),
+        "counters": {name: value for name, value in counters.counters},
+        "spans": [
+            {"name": s.name, "count": s.count, "max_us": s.max_us, "busy_pct": round(100.0 * s.busy_ticks / ticks, 2)}
+            for s in counters.spans
+        ],
+        "uptime_ms": header.uptime_ms,
+    }  # fmt: skip

@@ -67,6 +67,11 @@ def test_the_facade_manifest_carries_every_phase_2_field_with_the_schemas_defaul
     assert (bare.save_size, bare.optional_saves, bare.backup, bare.save_copy_kib) == (0, (), (), 0)
 
 
+def test_the_facade_manifest_carries_the_probe_fields_with_the_schemas_defaults():
+    bare = Manifest("m", "0004000000000001", "MYAPP")
+    assert (bare.probe, bare.probe_boot, bare.symbols) == (False, "", ())
+
+
 def test_to_facade_passes_every_phase_2_field_of_the_model():
     model_fields = {f.name for f in dataclasses.fields(ManifestModel)}
     assert set(PHASE2_FIELDS) <= model_fields
@@ -78,6 +83,7 @@ def test_to_facade_passes_every_phase_2_field_of_the_model():
         'transient = ["sdmc:/3ds-mcp/t/tmp"]\nsave_copy_kib = 256\ninstall_proof = "build_id"\nboot_ms = 4000\nquiet_ms = 500\n',
     )  # fmt: skip
     made = to_facade(model)
+    # Phase 3: the facade ``Manifest`` carries probe / probe_boot / symbols, so nothing the model gives is dropped.
     assert set(made) <= facade_fields
     facade = Manifest(**made)
     assert (facade.kill_safe, facade.save_size, facade.save_copy_kib, facade.install_proof) == (True, 131072, 256, "build_id")

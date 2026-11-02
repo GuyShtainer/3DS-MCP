@@ -19,11 +19,17 @@ from __future__ import annotations
 
 import logging
 import socket
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from threeds_mcp.appprobe.hush import HushWindows
+from threeds_mcp.appprobe.service import ProbeService
+from threeds_mcp.appprobe.tools import build_probe_tools
+from threeds_mcp.appprobe.transport_files import FilesTransport, RealTime
+from threeds_mcp.appprobe.transport_memory import MemoryTransport
 from threeds_mcp.calibration import Calibration, load_calibration
 from threeds_mcp.config import (
     ENV_FTP_PORT,
@@ -47,7 +53,7 @@ from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, defaul
 from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
-from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo
+from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
@@ -67,6 +73,12 @@ class Wiring:
     specs: list[ToolSpec] = field(default_factory=list)
     extras: list[Callable[[], Mapping[str, Any]]] = field(default_factory=list)
     _gates: list[Any] = field(default_factory=list)
+    # The services behind the specs, for a caller that is not the gate (the Phase 3 sitting script, tools/phase3_rig.py). All None
+    # for an inert console (no host).
+    files: SdFiles | None = None
+    service: ProbeService | None = None
+    client: GdbClient | None = None
+    memory: MemoryTransport | None = None
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``)."""
@@ -124,8 +136,13 @@ def build_wiring(
     neutral: DirectNeutral,
     calibration: Calibration | None = None,
     directory: Path | None = None,
+    run: RunFacade | None = None,
+    transport_factory: Callable[[SdFiles, Calibration, RealTime], FilesTransport] | None = None,
 ) -> Wiring:
-    """Build the real console. ``neutral`` is the direct UDP path. Without a host the console is inert."""
+    """Build the real console. ``neutral`` is the direct UDP path. Without a host the console is inert.
+
+    ``run`` replaces the run store (the sitting script owns its run and hands the services a forwarder to it); and
+    ``transport_factory`` builds the probe service's transport (the script's ``RecordingTransport``). Both default to the server's own."""
     where = directory or state_dir()
     loaded = calibration or load_calibration()
     host, host_problem = _resolve_host()
@@ -159,8 +176,8 @@ def build_wiring(
         info = console_ref[0].gdb.last_luma() if console_ref else None
         return info.version if info else ""
 
-    run = RunStore(where, clock, inflight=wiring.in_flight, calibration_digest=lambda: live_calibration().digest,
-                   luma_version=luma_version)  # fmt: skip
+    run = run or RunStore(where, clock, inflight=wiring.in_flight, calibration_digest=lambda: live_calibration().digest,
+                          luma_version=luma_version)  # fmt: skip
     console = Console(
         guard=guard or AsyncGuard(), gdb=UnbuiltGdb(), files=UnbuiltFiles(), screens=screens, context=screens.context,
         clock=clock, manifests=manifests, run=run, calibration=loaded, fence=HookFence(where), neutral=neutral,
@@ -181,17 +198,29 @@ def build_wiring(
         connect=_vfile_connect(host), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
         record_reader=run_record_reader(run),
     )  # fmt: skip
+    # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
+    # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
+    # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).
+    service = ProbeService(
+        files=files, gdb=gdb_ref, manifests=manifests, calibration=loaded, run=run, hush=HushWindows(where, time.time),
+        transport=None if transport_factory is None else transport_factory(files, loaded, RealTime()),
+    )  # fmt: skip
     client = GdbClient(
         host=host, calibration=loaded, manifests=manifests, files=files, clock=clock, run=run,
         port=loopback_port(ENV_GDB_PORT, host, GDB_PORT),
         on_event=lambda event, name: _on_gdb_event(console, manifests, link, event, name),
         on_boot=lambda name, text: manifests.refresh_boot(name, text),
+        hello_seen=service.hello_seen, on_processes=service.note_processes,
     )  # fmt: skip
     gdb_ref.client = client
     console.gdb, console.files = client, files
+    memory = MemoryTransport(client)
+    probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
+    wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
     wiring.specs = [
         *input_specs(),
-        *build_gdb_tools(console, client),
+        *build_gdb_tools(console, client, hush_check=service.check_hush),
+        *probe_specs,
         *build_file_tools(console, files),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),

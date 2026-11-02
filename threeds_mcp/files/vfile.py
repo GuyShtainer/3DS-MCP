@@ -30,7 +30,7 @@ SELECTED_TEXT = (
 CLOSE_GRACE_S = 1.0  # a close still gets this long after the budget ran out, so a handle is not leaked
 READ_CHUNK = 512  # one pread request; a short answer is normal and the loop continues
 WRITE_CHUNK = 512  # one pwrite; PacketSize is 0x400 and escaping can double a byte
-O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC = 0x0, 0x1, 0x200, 0x400
+O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_EXCL = 0x0, 0x1, 0x200, 0x400, 0x800
 ERRNO_ENOENT, ERRNO_EISDIR, ERRNO_EMFILE = 2, 21, 24
 
 _ESCAPED = {0x23, 0x24, 0x7D, 0x2A}
@@ -150,6 +150,7 @@ class VFileClient:
         self.budget: Meter | None = None  # set by the service for the length of one transfer
         self.opens = 0
         self.connections = 0
+        self.open_errors = 0  # per process: every `vFile:open` that got an F-1, and every create whose packet was sent with no reply
 
     # ---- connection ----------------------------------------------------------------------
     def close(self) -> None:
@@ -319,24 +320,39 @@ class VFileClient:
         if not parent_found.exists or not parent_found.is_dir:
             raise VFileError("open", ERRNO_ENOENT)
 
-    def _open_once(self, path: str, flags: int) -> int:
+    def _open_once(self, path: str, flags: int, on_sent: Callable[[], None] | None = None) -> int:
         if self.opens >= self.max_opens:
             self.reconnect()  # first, so the stat below is on the connection that opens
         self._check_rule7(path, bool(flags & O_CREAT))
         self.opens += 1
-        reply = self.transact(f"vFile:open:{path.encode().hex()},{flags:x},{0o644:x}".encode())
-        return _parse_f(reply, "open")[0]
-
-    def open(self, path: str, flags: int = O_RDONLY) -> int:
-        """Open after rule 7's stat. EMFILE cannot happen by design: if it does, reconnect, log a bug, retry once."""
+        if on_sent is not None:
+            self._check_budget()
+            self._ensure()  # a connect failure happens BEFORE the flag: "sent" means the open packet is about to go out
+            on_sent()
         try:
-            return self._open_once(path, flags)
+            reply = self.transact(f"vFile:open:{path.encode().hex()},{flags:x},{0o644:x}".encode())
+            return _parse_f(reply, "open")[0]
+        except VFileError:
+            self.open_errors += 1  # the server answered F-1 (Phase 3 m14: the first one stops the sitting)
+            raise
+        except BaseException:
+            if on_sent is not None:
+                self.open_errors += 1  # the open packet was (about to be) sent and no reply came: the server's result is unknown
+            raise
+
+    def open(self, path: str, flags: int = O_RDONLY, on_sent: Callable[[], None] | None = None) -> int:
+        """Open after rule 7's stat. EMFILE cannot happen by design: if it does, reconnect, log a bug, retry once.
+
+        ``on_sent`` runs immediately before the open packet is sent (review 2 B2/M6): from then on the file may
+        exist or be truncated even if no reply ever comes."""
+        try:
+            return self._open_once(path, flags, on_sent)
         except VFileError as error:
             if error.errno != ERRNO_EMFILE or error.op != "open":
                 raise
         self._on_bug(f"EMFILE on open after {self.opens} opens on connection {self.connections}: {path}")
         self.reconnect()
-        return self._open_once(path, flags)
+        return self._open_once(path, flags, on_sent)
 
     def close_fd(self, fd: int, *, grace: bool = False) -> None:
         """Close a descriptor (``grace``: even when the budget is spent)."""
@@ -381,13 +397,15 @@ class VFileClient:
             self._close_quietly(fd)
 
     def write_file(
-        self, path: str, data: bytes, meter: Callable[[int], None], on_opened: Callable[[], None] = lambda: None
+        self, path: str, data: bytes, meter: Callable[[int], None], on_opened: Callable[[], None] = lambda: None,
+        *, flags: int = O_WRONLY | O_CREAT | O_TRUNC, on_sent: Callable[[], None] | None = None,
     ) -> None:
         """Create or truncate ``path`` and write ``data``; ``meter(n)`` is called per piece and may raise.
 
-        ``on_opened`` runs right after the open succeeded: from then on the old content is gone.
+        ``on_opened`` runs right after the open succeeded: from then on the old content is gone. ``on_sent`` runs
+        right before the open packet goes out. ``flags`` lets ``put_new`` ask for ``O_CREAT | O_EXCL``.
         """
-        fd = self.open(path, O_WRONLY | O_CREAT | O_TRUNC)
+        fd = self.open(path, flags, on_sent)
         on_opened()
         try:
             position = 0

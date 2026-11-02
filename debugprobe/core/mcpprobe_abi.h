@@ -1,0 +1,214 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* debugprobe core: the ABI of plan v3 section 4, as C structs and constants. See ../ABI.md.
+   All integers little-endian. The mailbox is declared aligned(8) and never packed: the 64-bit counters are read and
+   written with ldrexd/strexd on the ARM11, which fault on an address that is not doubleword aligned. */
+#ifndef MCPPROBE_ABI_H
+#define MCPPROBE_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define MCPPROBE_ABI_MAJOR 1
+#define MCPPROBE_ABI_MINOR 0
+
+/* 4.2 header state bits */
+#define MCPPROBE_ST_READY         (1u << 0)
+#define MCPPROBE_ST_HUSHED        (1u << 1)
+#define MCPPROBE_ST_FRAME_CAPABLE (1u << 2)
+#define MCPPROBE_ST_FILES_OK      (1u << 3)
+#define MCPPROBE_ST_INIT_ERROR    (1u << 4)
+#define MCPPROBE_ST_BUSY          (1u << 5)
+#define MCPPROBE_ST_SUSPENDED     (1u << 6)
+
+/* 4.7 commands */
+enum { MCPPROBE_CMD_HELLO = 0, MCPPROBE_CMD_STATE = 1, MCPPROBE_CMD_FRAME = 2, MCPPROBE_CMD_HUSH = 3, MCPPROBE_CMD_RESET = 4 };
+/* 4.8 results */
+enum {
+	MCPPROBE_RES_OK = 0,
+	MCPPROBE_RES_NO_FRAME = 1,
+	MCPPROBE_RES_NO_EYE = 2,
+	MCPPROBE_RES_TOO_BIG = 3,
+	MCPPROBE_RES_BAD_SCREEN = 4,
+	MCPPROBE_RES_HUSH_SET = 5
+};
+/* 4.6 frame formats (the GSP framebuffer formats) */
+enum { MCPPROBE_FMT_RGBA8 = 0, MCPPROBE_FMT_BGR8 = 1, MCPPROBE_FMT_RGB565 = 2, MCPPROBE_FMT_RGB5A1 = 3, MCPPROBE_FMT_RGBA4 = 4 };
+#define MCPPROBE_LAYOUT_GSP 0u
+#define MCPPROBE_LAYOUT_ROW 1u
+
+#define MCPPROBE_HUSH_MAX_S 600u
+#define MCPPROBE_MAX_LINE   160u /* log line incl. the newline */
+#define MCPPROBE_NAME_LEN   15u  /* counter and span names: 15 characters + NUL */
+#define MCPPROBE_MAX_COUNTERS 32u
+#define MCPPROBE_MAX_SPANS    8u
+
+/* 4.2 the mailbox header, 0x100 bytes */
+typedef struct {
+	char magic[4];                 /* 0x000 "MCPB" */
+	uint16_t abi_major, abi_minor; /* 0x004 */
+	uint32_t header_bytes;         /* 0x008 */
+	uint32_t total_bytes;          /* 0x00C */
+	uint32_t boot_nonce;           /* 0x010 */
+	uint32_t state;                /* 0x014 */
+	uint32_t poll_ms;              /* 0x018 */
+	uint32_t uptime_ms;            /* 0x01C */
+	uint32_t polls;                /* 0x020 */
+	uint32_t poll_errors;          /* 0x024 */
+	uint32_t poll_wall_ms_total;   /* 0x028 */
+	uint32_t poll_us_max;          /* 0x02C */
+	uint32_t fs_calls;             /* 0x030 */
+	uint32_t req_session, req_seq; /* 0x034 */
+	uint32_t req_result;           /* 0x03C */
+	uint32_t req_rejected, req_expired, req_superseded, names_overflow; /* 0x040 */
+	uint32_t hush_until_ms;        /* 0x050 */
+	uint32_t hush_polls_at_start, hush_polls_at_end, hush_fs_calls_at_start, hush_fs_calls_at_end; /* 0x054 */
+	uint32_t hush_count;           /* 0x064 */
+	uint32_t clock_epoch;          /* 0x068 */
+	uint32_t chunk_us_max;         /* 0x06C */
+	uint32_t op_us_max;            /* 0x070 */
+	uint32_t frame_copy_us_max;    /* 0x074 */
+	uint32_t hush_started_ms;      /* 0x078 */
+	uint32_t foreign_files;        /* 0x07C */
+	char build_id[64];             /* 0x080 */
+	char proc8[8];                 /* 0x0C0 */
+	uint32_t counters_off, counters_bytes; /* 0x0C8 */
+	uint32_t pub_off, pub_bytes;   /* 0x0D0 */
+	uint32_t log_off, log_bytes;   /* 0x0D8 */
+	uint32_t frame_off, frame_bytes; /* 0x0E0 */
+	uint32_t pub_ms;               /* 0x0E8 */
+	uint32_t answers_skipped;      /* 0x0EC answers cut short by the busy / suspend rule (the request is retried) */
+	uint8_t reserved[0x100 - 0xF0]; /* 0x0F0 */
+} mcpprobe_header;
+
+/* 4.3 counters, 0x800 bytes */
+typedef struct {
+	char name[16];
+	uint64_t value;
+} mcpprobe_counter_slot;
+typedef struct {
+	char name[16];
+	uint64_t busy_ticks; /* sum of span durations, in system ticks of the platform clock (268 111 856 Hz on a 3DS) */
+	uint32_t count;
+	uint32_t max_us;
+} mcpprobe_span_slot;
+typedef struct {
+	uint32_t n_counters, n_spans;   /* 0x000 */
+	uint64_t frames;                /* 0x008 */
+	uint32_t frame_us_last;         /* 0x010 */
+	uint32_t frame_us_max;          /* 0x014 */
+	uint32_t max_epoch;             /* 0x018 */
+	uint32_t hist[7];               /* 0x01C */
+	uint8_t pad0[0x40 - 0x38];
+	mcpprobe_counter_slot counters[MCPPROBE_MAX_COUNTERS]; /* 0x040 */
+	mcpprobe_span_slot spans[MCPPROBE_MAX_SPANS];          /* 0x340 */
+	uint8_t reserved[0x800 - 0x440];
+} mcpprobe_counters;
+
+/* 4.4 the pub snapshot, 0x920 bytes */
+typedef struct {
+	uint32_t pub_done;      /* 0x000 */
+	uint32_t pub_uptime_ms; /* 0x004 */
+	uint8_t pad0[8];
+	uint64_t header_copy[0x100 / 8];   /* 0x010 */
+	uint64_t counters_copy[0x800 / 8]; /* 0x110 */
+	uint32_t pub_begin;     /* 0x910 */
+	uint8_t pad1[12];
+} mcpprobe_pub;
+
+/* 4.5 the log ring header; char data[size] follows */
+typedef struct {
+	uint32_t head, size, lines, dropped;
+} mcpprobe_ring_hdr;
+
+/* 4.6 the frame section header, 32 bytes; the pixels follow */
+typedef struct {
+	uint32_t seq;                /* odd while the render thread copies */
+	uint32_t req_session, req_seq;
+	uint8_t screen, eye;
+	uint16_t format;
+	uint16_t width, height;
+	uint16_t layout;
+	uint16_t pad;
+	uint32_t pixel_bytes;
+	uint32_t app_frame;
+} mcpprobe_frame_hdr;
+
+#define MCPPROBE_HEADER_BYTES   0x100u
+#define MCPPROBE_COUNTERS_BYTES 0x800u
+#define MCPPROBE_PUB_BYTES      0x920u
+#define MCPPROBE_RING_HDR_BYTES 16u
+#define MCPPROBE_FRAME_HDR_BYTES 32u
+#define MCPPROBE_REQ_BYTES      64u
+#define MCPPROBE_RESP_HDR_BYTES 32u
+#define MCPPROBE_STATE_EXTRA_BYTES 16u /* {from, to, lines, dropped} in a state answer */
+
+_Static_assert(sizeof(mcpprobe_header) == 0x100, "header size");
+_Static_assert(offsetof(mcpprobe_header, abi_major) == 0x004, "header off");
+_Static_assert(offsetof(mcpprobe_header, total_bytes) == 0x00C, "header off");
+_Static_assert(offsetof(mcpprobe_header, boot_nonce) == 0x010, "header off");
+_Static_assert(offsetof(mcpprobe_header, state) == 0x014, "header off");
+_Static_assert(offsetof(mcpprobe_header, uptime_ms) == 0x01C, "header off");
+_Static_assert(offsetof(mcpprobe_header, fs_calls) == 0x030, "header off");
+_Static_assert(offsetof(mcpprobe_header, req_session) == 0x034, "header off");
+_Static_assert(offsetof(mcpprobe_header, req_result) == 0x03C, "header off");
+_Static_assert(offsetof(mcpprobe_header, req_rejected) == 0x040, "header off");
+_Static_assert(offsetof(mcpprobe_header, hush_until_ms) == 0x050, "header off");
+_Static_assert(offsetof(mcpprobe_header, hush_polls_at_start) == 0x054, "header off");
+_Static_assert(offsetof(mcpprobe_header, hush_count) == 0x064, "header off");
+_Static_assert(offsetof(mcpprobe_header, clock_epoch) == 0x068, "header off");
+_Static_assert(offsetof(mcpprobe_header, chunk_us_max) == 0x06C, "header off");
+_Static_assert(offsetof(mcpprobe_header, frame_copy_us_max) == 0x074, "header off");
+_Static_assert(offsetof(mcpprobe_header, hush_started_ms) == 0x078, "header off");
+_Static_assert(offsetof(mcpprobe_header, foreign_files) == 0x07C, "header off");
+_Static_assert(offsetof(mcpprobe_header, build_id) == 0x080, "header off");
+_Static_assert(offsetof(mcpprobe_header, proc8) == 0x0C0, "header off");
+_Static_assert(offsetof(mcpprobe_header, counters_off) == 0x0C8, "header off");
+_Static_assert(offsetof(mcpprobe_header, frame_off) == 0x0E0, "header off");
+_Static_assert(offsetof(mcpprobe_header, pub_ms) == 0x0E8, "header off");
+_Static_assert(offsetof(mcpprobe_header, answers_skipped) == 0x0EC, "header off");
+_Static_assert(offsetof(mcpprobe_header, reserved) == 0x0F0, "header off");
+
+_Static_assert(sizeof(mcpprobe_counter_slot) == 24, "counter slot");
+_Static_assert(sizeof(mcpprobe_span_slot) == 32, "span slot");
+_Static_assert(sizeof(mcpprobe_counters) == 0x800, "counters size");
+_Static_assert(offsetof(mcpprobe_counters, frames) == 0x008, "u64 offset");
+_Static_assert(offsetof(mcpprobe_counters, frame_us_last) == 0x010, "counters off");
+_Static_assert(offsetof(mcpprobe_counters, frame_us_max) == 0x014, "counters off");
+_Static_assert(offsetof(mcpprobe_counters, max_epoch) == 0x018, "counters off");
+_Static_assert(offsetof(mcpprobe_counters, hist) == 0x01C, "counters off");
+_Static_assert(offsetof(mcpprobe_counters, counters) == 0x040, "counters off");
+_Static_assert(offsetof(mcpprobe_counters, spans) == 0x340, "counters off");
+/* every u64 offset is 0 mod 8 (review 2 m8) */
+_Static_assert(offsetof(mcpprobe_counters, frames) % 8 == 0, "u64 alignment");
+_Static_assert((offsetof(mcpprobe_counters, counters) + offsetof(mcpprobe_counter_slot, value)) % 8 == 0, "u64 alignment");
+_Static_assert(sizeof(mcpprobe_counter_slot) % 8 == 0, "u64 alignment across slots");
+_Static_assert((offsetof(mcpprobe_counters, spans) + offsetof(mcpprobe_span_slot, busy_ticks)) % 8 == 0, "u64 alignment");
+_Static_assert(sizeof(mcpprobe_span_slot) % 8 == 0, "u64 alignment across slots");
+_Static_assert(offsetof(mcpprobe_span_slot, busy_ticks) == 16, "span off");
+_Static_assert(offsetof(mcpprobe_span_slot, count) == 24, "span off");
+_Static_assert(offsetof(mcpprobe_span_slot, max_us) == 28, "span off");
+
+_Static_assert(sizeof(mcpprobe_pub) == 0x920, "pub size");
+_Static_assert(offsetof(mcpprobe_pub, header_copy) == 0x010, "pub off");
+_Static_assert(offsetof(mcpprobe_pub, counters_copy) == 0x110, "pub off");
+_Static_assert(offsetof(mcpprobe_pub, pub_begin) == 0x910, "pub off");
+_Static_assert(offsetof(mcpprobe_pub, pub_begin) - offsetof(mcpprobe_pub, pub_done) >= 512, "bracket words >= 512 B apart");
+_Static_assert(sizeof(mcpprobe_ring_hdr) == 16, "ring header");
+_Static_assert(sizeof(mcpprobe_frame_hdr) == 32, "frame header");
+_Static_assert(offsetof(mcpprobe_frame_hdr, screen) == 0x0C, "frame off");
+_Static_assert(offsetof(mcpprobe_frame_hdr, format) == 0x0E, "frame off");
+_Static_assert(offsetof(mcpprobe_frame_hdr, width) == 0x10, "frame off");
+_Static_assert(offsetof(mcpprobe_frame_hdr, layout) == 0x14, "frame off");
+_Static_assert(offsetof(mcpprobe_frame_hdr, pixel_bytes) == 0x18, "frame off");
+_Static_assert(offsetof(mcpprobe_frame_hdr, app_frame) == 0x1C, "frame off");
+
+/* Section layout of the mailbox for a given log size and frame capacity (plan 4.2). */
+typedef struct {
+	uint32_t counters_off, pub_off, log_off, log_bytes, frame_off, frame_bytes, total_bytes;
+	uint32_t log_size, frame_cap;
+} mcpprobe_layout;
+
+/* 0 ok; -1 if log_size is not a power of two in 4096..65536, or frame_cap is not 0 or a multiple of 8 */
+int mcpprobe_layout_make(mcpprobe_layout *l, uint32_t log_size, uint32_t frame_cap);
+
+#endif

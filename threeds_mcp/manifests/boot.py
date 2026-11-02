@@ -33,6 +33,22 @@ class BootBlock:
     start_ms: int | None = None
 
 
+def process_key(name: str) -> str:
+    """A process name as every comparison with the console's process list makes it: blanks and NULs stripped, lower case,
+    cut to the 8 characters osdata reports. ONE helper for ``GdbClient`` and ``appprobe`` (review m10)."""
+    return name.strip().strip("\0").strip().lower()[:8]
+
+
+def boot_path(manifest: object) -> str | None:
+    """The one file that holds an app's boot blocks: the manifest's ``probe_boot`` (``probe.boot``) when set, else the
+    first ``logs`` entry ending in ``/boot.txt``; None when it has neither. ``GdbClient._boot`` and ``appprobe``
+    both call this, so there is one source of truth (PLAN 3.8)."""
+    named = getattr(manifest, "probe_boot", "") or ""
+    if named:
+        return str(named)
+    return next((p for p in getattr(manifest, "logs", ()) if p.endswith("/boot.txt")), None)
+
+
 def _printable(text: str) -> bool:
     return all(0x20 <= ord(char) < 0x7F for char in text)
 

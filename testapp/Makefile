@@ -56,6 +56,88 @@ CFLAGS	:=	-g -Wall -Wextra -Werror -O2 -mword-relocations \
 
 CFLAGS	+=	$(INCLUDE) -D__3DS__
 
+#---------------------------------------------------------------------------------
+# Phase 3 builds. MCPPROBE and FSMATRIX are each unset (the default) or exactly 1. Anything else is refused: `ifdef`
+# would treat MCPPROBE=0 as set, and a value must never reach a shell (the id below is the only thing that does, and it
+# is validated separately). They exclude each other (MCPPROBE=1 already contains the matrix).
+#   release          : -D'MCPPROBE(...)=' -D'MCPPROBE_DECL(...)=' and nothing else: no probe header, no include path
+#                      into debugprobe/, no probe source, no extra source dir. Single quotes survive make and are
+#                      removed by bash. The -D's sit before CXXFLAGS := $(CFLAGS) copies them.
+#   FSMATRIX=1       : the matrix-only build (PM0 in the first Phase 0 sitting, plan Q4; it needs no debugprobe and no
+#                      Phase 3 gate). The same two release -D's, plus fsmatrix/core + fsmatrix/ctr as sources; main.c
+#                      alone force-includes fsmatrix/ctr/testapp_fsmatrix.h (rule below), which turns its hooks on and
+#                      makes every hook but the matrix an empty inline. Id suffix +fsmatrix, written like +probe.
+#   MCPPROBE=1       : -DTHREEDS_MCP_PROBE, mcpprobe.h force-included (absolute $(TOPDIR) path: in the inner make
+#                      CURDIR is build/), the probe's two source dirs (relative: VPATH and INCLUDE are
+#                      $(CURDIR)/<dir>) and this app's PM0 matrix + glue (fsmatrix/probe). main.c additionally
+#                      force-includes the glue header (rule below). Probe files are named mcpprobe_*; this app's debug
+#                      files fsmatrix_* / testapp_probe.* (duplicate guard below, because notdir flattens every object
+#                      into build/).
+# make does not track flags: switching mode in one tree is caught by the stamp in $(BUILD) (rule below), but a change
+# of any other flag (DEBUGPROBE, a -D override) is not, so `make clean` is the rule; CI and
+# debugprobe/tools/release_compare.py run `make clean` before every build anyway.
+#---------------------------------------------------------------------------------
+ifneq ($(MCPPROBE),)
+ifneq ($(MCPPROBE),1)
+$(error MCPPROBE must be unset or exactly 1)
+endif
+endif
+ifneq ($(FSMATRIX),)
+ifneq ($(FSMATRIX),1)
+$(error FSMATRIX must be unset or exactly 1)
+endif
+endif
+ifeq ($(MCPPROBE)$(FSMATRIX),11)
+$(error FSMATRIX=1 and MCPPROBE=1 exclude each other: MCPPROBE=1 already contains the matrix)
+endif
+
+ifeq ($(MCPPROBE),1)
+DEBUGPROBE	?=	../debugprobe
+# DEBUGPROBE reaches CFLAGS and the recipes' quoted lines: only [A-Za-z0-9_./-] and no `$` (checked on the raw text
+# first, then character by character on the expanded one)
+ifneq ($(findstring $$,$(value DEBUGPROBE)),)
+$(error DEBUGPROBE must use only the characters A-Z a-z 0-9 _ . / -)
+endif
+dp_chars := a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 _ . / -
+dp_rest := $(DEBUGPROBE)
+$(foreach c,$(dp_chars),$(eval dp_rest := $$(subst $(c),,$$(dp_rest))))
+ifneq ($(strip $(dp_rest)),)
+$(error DEBUGPROBE must use only the characters A-Z a-z 0-9 _ . / -)
+endif
+ifneq ($(words $(DEBUGPROBE)),1)
+$(error DEBUGPROBE must use only the characters A-Z a-z 0-9 _ . / -)
+endif
+ifeq ($(wildcard $(TOPDIR)/$(DEBUGPROBE)/include/mcpprobe.h),)
+$(error MCPPROBE=1 needs $(DEBUGPROBE)/include/mcpprobe.h next to this Makefile (set DEBUGPROBE=<relative path to debugprobe>))
+endif
+PROBE_MODE	:=	probe
+# the probe build's id is "<id>+probe" for BOTH symbols (a probe ELF can never share an id with a release one);
+# mcpprobe_build_id is written by the $(BUILD) recipe below, not carried in a -D (the id exists only in that shell)
+BID_SUFFIX	:=	+probe
+BID_EXTRA	=	printf 'const char mcpprobe_build_id[] = "%s";\n' "$$id" >> $@/build_id.c.new;
+SOURCES		+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/core $(DEBUGPROBE)/ctr
+INCLUDES	+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/include
+CFLAGS		+=	-DTHREEDS_MCP_PROBE -include $(TOPDIR)/$(DEBUGPROBE)/include/mcpprobe.h
+endif
+
+ifeq ($(FSMATRIX),1)
+PROBE_MODE	:=	fsmatrix
+# the id is "<id>+fsmatrix": an ELF with the matrix can never share an id with a release one, and the install proof
+# (boot.txt's build id against the ELF's g_build_id) stays one symbol
+BID_SUFFIX	:=	+fsmatrix
+BID_EXTRA	:=
+SOURCES		+=	fsmatrix/core fsmatrix/ctr
+INCLUDES	+=	fsmatrix/core fsmatrix/ctr
+CFLAGS		+=	-D'MCPPROBE(...)=' -D'MCPPROBE_DECL(...)='
+endif
+
+ifeq ($(MCPPROBE)$(FSMATRIX),)
+PROBE_MODE	:=	release
+BID_SUFFIX	:=
+BID_EXTRA	:=
+CFLAGS		+=	-D'MCPPROBE(...)=' -D'MCPPROBE_DECL(...)='
+endif
+
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
@@ -82,6 +164,9 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
 CFILES		:=	$(filter-out test_%.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))) build_id.c
+ifneq ($(words $(CFILES)),$(words $(sort $(CFILES))))
+$(error duplicate C source basename in SOURCES: objects are flattened into $(BUILD)/)
+endif
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
@@ -153,13 +238,19 @@ endif
 
 $(BUILD):
 	@mkdir -p $@
+	@if [ -f $@/.mode ] && [ "$$(cat $@/.mode)" != "$(PROBE_MODE)" ]; then \
+	  echo "build mode changed ($$(cat $@/.mode) -> $(PROBE_MODE)): removing stale objects and outputs"; \
+	  rm -f $@/*.o $@/*.d $@/*.map $(OUTPUT).elf $(OUTPUT).3dsx $(OUTPUT).cia; fi; \
+	echo "$(PROBE_MODE)" > $@/.mode
 	@if [ -n "$(BUILD_ID)" ]; then id="$(BUILD_ID)"; \
 	else if h=$$(git -C $(CURDIR) rev-parse --short HEAD 2>/dev/null); then \
 	  if git -C $(CURDIR) diff --quiet HEAD 2>/dev/null; then \
 	    id="$$h-$$(TZ=UTC git -C $(CURDIR) log -1 --format=%cd --date=format-local:%Y%m%dT%H%M%SZ)"; \
 	  else id="$$h+dirty-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; \
 	else id="nogit-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; fi; \
+	id="$$id$(BID_SUFFIX)"; \
 	printf 'const char g_build_id[] = "%s";\n' "$$id" > $@/build_id.c.new; \
+	$(BID_EXTRA) \
 	if cmp -s $@/build_id.c.new $@/build_id.c; then rm -f $@/build_id.c.new; else mv $@/build_id.c.new $@/build_id.c; fi
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
@@ -190,6 +281,14 @@ DEPENDS	:=	$(OFILES:.o=.d)
 
 # keep g_frame and g_ms in definition order, so they stay adjacent (one 8-byte read)
 main.o: CFLAGS += -fno-toplevel-reorder
+ifeq ($(MCPPROBE),1)
+# the debug hooks in main.c call this glue; main.c itself never includes it, so release has no trace of it
+main.o: CFLAGS += -include $(TOPDIR)/fsmatrix/probe/testapp_probe.h
+endif
+ifeq ($(FSMATRIX),1)
+# the matrix-only build: the same hooks, resolved to the matrix and empty inlines (see the header)
+main.o: CFLAGS += -include $(TOPDIR)/fsmatrix/ctr/testapp_fsmatrix.h
+endif
 
 $(OUTPUT).3dsx	:	$(OUTPUT).elf $(_3DSXDEPS)
 $(OFILES_SOURCES) : $(HFILES_BIN)

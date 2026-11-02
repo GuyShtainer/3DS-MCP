@@ -51,10 +51,11 @@ def real_elf_path() -> Path | None:
 
 
 def make_elf(symbols: dict[str, tuple[int, int]] | None = None, build_id: str = "abc123", *, machine: int = 40,
-             ei_class: int = 1, ei_data: int = 1, extra: tuple[tuple[str, int, int, int], ...] = ()) -> bytes:  # fmt: skip
+             ei_class: int = 1, ei_data: int = 1, extra: tuple[tuple[str, int, int, int], ...] = (),
+             bss_size: int = 0x40000) -> bytes:  # fmt: skip
     """A tiny valid ELF32 ARM: ``.rodata`` holds ``g_build_id``; the other ``symbols`` ({name: (addr, size)}) are in
     ``.bss``. ``extra`` adds raw (name, value, size, shndx) OBJECT symbols (duplicates, odd sections)."""
-    rodata_addr, bss_addr = 0x100000, 0x110000  # .bss spans 0x110000..0x150000 (holds every test symbol)
+    rodata_addr, bss_addr = 0x100000, 0x110000  # .bss spans 0x110000 + bss_size (0x40000 by default; holds every test symbol)
     rodata = build_id.encode() + b"\0"
     syms = [("g_build_id", rodata_addr, len(rodata), 1)]
     syms += [(n, a, s, 2) for n, (a, s) in (symbols or {}).items()] + list(extra)
@@ -79,7 +80,7 @@ def make_elf(symbols: dict[str, tuple[int, int]] | None = None, build_id: str = 
     sh = [
         (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         (shoffs[1], 1, 2, rodata_addr, off_rodata, len(rodata), 0, 0, 1, 0),
-        (shoffs[2], 8, 3, bss_addr, off_shstr, 0x40000, 0, 0, 4, 0),
+        (shoffs[2], 8, 3, bss_addr, off_shstr, bss_size, 0, 0, 4, 0),
         (shoffs[3], 2, 0, 0, off_symtab, len(symtab), 4, 1, 4, 16),
         (shoffs[4], 3, 0, 0, off_strtab, len(strtab), 0, 0, 1, 0),
         (shoffs[5], 3, 0, 0, off_shstr, len(shstr), 0, 0, 1, 0),

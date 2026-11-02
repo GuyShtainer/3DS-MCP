@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from threeds_mcp.guard import MAX_QUESTION
-from threeds_mcp.manifests.schema import WIDENING_FIELDS, ManifestModel
+from threeds_mcp.files.paths import is_under, key as path_key
+from threeds_mcp.manifests.schema import PROBE_TREE, WIDENING_FIELDS, ManifestModel
 
 ACCEPTED_FILE = "manifests-accepted.json"
 MAX_RECORD_BYTES = 1024 * 1024
@@ -42,16 +43,26 @@ class AcceptOutcome:
     reason: str = ""
 
 
+def probe_tree_paths(model: ManifestModel) -> list[str]:
+    """Paths of ``model``'s transient / backup / saves / writable / optional_saves lists that lie under the probe tree
+    (Phase 3 PLAN 3.7, M4): such a manifest is refused at parse and never recorded as accepted."""
+    root = path_key(PROBE_TREE)
+    lists = (model.transient, model.backup, model.saves, model.writable, model.optional_saves)
+    return [path for entries in lists for path in entries if is_under(path_key(path).rstrip("/"), root)]
+
+
 def _show(value: Any) -> str:
     """``value`` in full, on one line (the guard window is one line)."""
     return json.dumps(value, sort_keys=True, separators=(", ", ": "))
 
 
 def changed_fields(old: dict[str, Any] | None, new: dict[str, Any]) -> list[str]:
-    """Names of the widening fields that differ from the accepted snapshot (all of them when none is accepted)."""
+    """Names of the widening fields that differ from the accepted snapshot (all of them when none is accepted). A field a
+    snapshot leaves out (``probe``, when the manifest has none) counts as absent, not as a value: gaining or losing it is a
+    change, and a field absent from both is no change."""
     if old is None:
-        return list(WIDENING_FIELDS)
-    return [key for key in WIDENING_FIELDS if old.get(key) != new.get(key)]
+        return [key for key in WIDENING_FIELDS if key in new]
+    return [key for key in WIDENING_FIELDS if (key in old) != (key in new) or old.get(key) != new.get(key)]
 
 
 def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
@@ -67,7 +78,9 @@ def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
     )
     lines = []
     for key in fields:
-        if old is None or key not in old:
+        if key not in model.widening:  # the field was removed (e.g. ``probe``)
+            lines.append(f"- {key}: {_show(old[key]) if old else 'none'}  ->  removed")
+        elif old is None or key not in old:
             lines.append(f"- {key}: {_show(model.widening[key])}")
         else:
             lines.append(f"- {key}: {_show(old[key])}  ->  {_show(model.widening[key])}")
@@ -129,6 +142,8 @@ class AcceptanceStore:
         Read-modify-write under an exclusive flock, so two servers cannot lose each other's entry; the file is
         replaced atomically with mode 0600.
         """
+        if probe_tree_paths(model):  # belt and braces: parse_manifest refuses these, a hand-built model must not be recorded
+            raise ValueError(f"manifest {model.name} names probe-folder paths in a write, copy or transient list; not recorded")
         directory = self.path.parent
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_fd = os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)

@@ -27,6 +27,58 @@ ERRNO_ENOENT, ERRNO_EMFILE = 2, 24
 TEST_NAME = "0MCPTEST"
 
 
+class LoopbackListener:
+    """A loopback TCP listener whose accept thread hands each connection to ``on_conn``, with a ``close()`` that
+    stops the accept thread before it frees the socket's file descriptor.
+
+    Why: closing a listening socket does not wake a thread blocked in ``accept()`` (Linux), and the freed fd
+    number goes to the next test's listener.  If a signal then interrupts that thread (a SIGCHLD from a killed
+    child, routed to it while the main thread blocks signals around the next subprocess spawn), the kernel
+    restarts ``accept4`` on the same fd number, now the next test's listener: the old fake steals a connection
+    of a later test and serves it with the old console and clock.  So close() wakes the thread with one
+    connection of its own, joins it, and only then closes the socket."""
+
+    def __init__(self, on_conn, *, backlog: int, reuse_addr: bool = False):
+        self.sock = socket.socket()
+        if reuse_addr:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(backlog)
+        self.port = self.sock.getsockname()[1]
+        self.closing = False
+        self._on_conn = on_conn
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self.closing:              # checked after every hand-off: no accept() once close() began
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            if self.closing:                 # close()'s wake-up connection, or one that raced it
+                conn.close()
+                return
+            self._on_conn(conn)
+
+    def close(self, join_s: float = 2.0) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=join_s).close()
+            except OSError:
+                pass
+            # A thread still busy in on_conn after join_s is not in accept(), and the loop re-checks closing
+            # before it accepts again, so the fd can be freed either way.
+            self._thread.join(join_s)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class FakeClock:
     """Virtual time: sleep() and the fake devices advance it; nothing really waits."""
 
@@ -320,33 +372,33 @@ class FakeStub:
         self.refuse_vrun_when_busy = True
         self.vrun_spawns: list[str] = []          # extra processes that appear together with a vRun'd app
         self.vrun_spawns: list[str] = []          # extra processes that appear together with a vRun'd app
-        self.listener = socket.socket()
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(8)
-        self.port = self.listener.getsockname()[1]
-        self._closing = False
         self.threads: list[threading.Thread] = []
-        accept = threading.Thread(target=self._accept, daemon=True)
-        accept.start()
+        self._live: set[socket.socket] = set()     # open connections; guarded by _live_lock with their close
+        self._live_lock = threading.Lock()
+        self.listener = LoopbackListener(self._accepted, backlog=8, reuse_addr=True)
+        self.port = self.listener.port
 
     def close(self) -> None:
-        self._closing = True
-        try:
-            self.listener.close()
-        except OSError:
-            pass
+        """Stop accepting (see LoopbackListener), then end this test's open connections and their threads, so
+        nothing of this rig is left serving once the test is over."""
+        self.listener.close()
+        with self._live_lock:
+            for conn in self._live:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        for thread in self.threads:
+            if thread is not threading.current_thread():
+                thread.join(2.0)
 
-    def _accept(self) -> None:
-        while not self._closing:
-            try:
-                conn, _ = self.listener.accept()
-            except OSError:
-                return
-            self.connections += 1
-            thread = threading.Thread(target=self._serve, args=(conn,), daemon=True)
-            thread.start()
-            self.threads.append(thread)
+    def _accepted(self, conn: socket.socket) -> None:
+        self.connections += 1
+        with self._live_lock:
+            self._live.add(conn)
+        thread = threading.Thread(target=self._serve, args=(conn,), daemon=True)
+        thread.start()
+        self.threads.append(thread)
 
     # ---- paths ---------------------------------------------------------------------------------------
     @staticmethod
@@ -367,6 +419,7 @@ class FakeStub:
         state = {"no_ack": False, "pending_noack": False, "opens": 0, "fds": {}, "next_fd": 3, "stat": set()}
         buf = bytearray()
         conn.settimeout(10)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle stalls on Linux loopback
 
         def need() -> None:
             chunk = conn.recv(65536)
@@ -407,7 +460,9 @@ class FakeStub:
         except (OSError, ValueError, EOFError):
             return
         finally:
-            conn.close()
+            with self._live_lock:              # never closed while close() shuts it down (no fd reuse race)
+                self._live.discard(conn)
+                conn.close()
 
     # ---- handlers ---------------------------------------------------------------------------------------
     def _handle(self, payload: bytes, state: dict) -> bytes | None:
@@ -581,23 +636,15 @@ class FakeFtp:
     def __init__(self, console: FakeConsole):
         self.console = console
         self.store: dict[str, bytes] = {}
-        self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(2)
-        self.port = self.listener.getsockname()[1]
         self.commands: list[str] = []
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.listener = LoopbackListener(self._accepted, backlog=2)
+        self.port = self.listener.port
 
     def close(self) -> None:
         self.listener.close()
 
-    def _accept(self) -> None:
-        while True:
-            try:
-                conn, _ = self.listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+    def _accepted(self, conn: socket.socket) -> None:
+        threading.Thread(target=self._session, args=(conn,), daemon=True).start()
 
     def _session(self, conn: socket.socket) -> None:
         reader = conn.makefile("rb")
@@ -665,11 +712,8 @@ class FakeFbi:
         self.answers: queue.Queue = queue.Queue()
         self.acks_sent: list[str] = []         # "yes" / "no" per push that was acked
         self.fetches: list[str] = []           # URLs actually fetched
-        self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(2)
-        self.port = self.listener.getsockname()[1]
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.listener = LoopbackListener(self._accepted, backlog=2)
+        self.port = self.listener.port
 
     def close(self) -> None:
         self.listener.close()
@@ -678,23 +722,18 @@ class FakeFbi:
         """The user answers the prompt (gated mode)."""
         self.answers.put(answer)
 
-    def _accept(self) -> None:
-        while True:
+    def _accepted(self, conn: socket.socket) -> None:
+        if self.ack or self.gated:
+            threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+            return
+        with conn:
             try:
-                conn, _ = self.listener.accept()
-            except OSError:
-                return
-            if self.ack or self.gated:
-                threading.Thread(target=self._session, args=(conn,), daemon=True).start()
-                continue
-            with conn:
-                try:
-                    body = self._read_push(conn)
-                except ConnectionError:
-                    continue                      # a port probe (banner check): connected and left
-                self.received.append(body)
-                if self.fetch:
-                    threading.Thread(target=self._download, args=(body.decode().strip(),), daemon=True).start()
+                body = self._read_push(conn)
+            except ConnectionError:
+                return                            # a port probe (banner check): connected and left
+            self.received.append(body)
+            if self.fetch:
+                threading.Thread(target=self._download, args=(body.decode().strip(),), daemon=True).start()
 
     @staticmethod
     def _read_push(conn: socket.socket) -> bytes:
@@ -730,11 +769,11 @@ class FakeFbi:
                 self.fetches.append(body.decode().strip())
                 self._download(body.decode().strip())
             if self.ack:
+                self.acks_sent.append(answer)     # before the byte: a client that got the ack sees it logged
                 try:
                     conn.sendall(b"\x00")
-                    self.acks_sent.append(answer)
                 except OSError:
-                    pass
+                    self.acks_sent.pop()
 
     @staticmethod
     def _download(url: str) -> None:
@@ -799,6 +838,7 @@ class Rig:
 
         sock = Tracked(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle stalls on Linux loopback
         sock.connect(("127.0.0.1", self.stub.port))
         self.ports_open[port] = self.ports_open.get(port, 0) + 1
         return sock

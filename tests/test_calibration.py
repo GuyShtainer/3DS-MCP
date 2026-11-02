@@ -118,3 +118,44 @@ def test_without_the_flag_only_v13_4_is_accepted(tmp_path):
     path = tmp_path / "calibration.toml"
     path.write_text("")
     assert load_calibration(path).accepted_luma() == ("v13.4",)
+
+
+# ---- Phase 3 (PLAN 8.1, 8.2) -----------------------------------------------------------------------------------------
+PROBE_DEFAULTS = {
+    "probe_answer_ms": 3000, "probe_frame_answer_ms": 5000, "probe_check_ms": 250, "probe_put_s": 5, "probe_chunk_ms": 1000,
+    "probe_op_ms": 1000, "probe_clock_margin_ms": 500, "probe_clock_ppm": 200, "probe_frame_max_s": 60, "probe_hush_max_s": 600,
+}  # fmt: skip
+
+
+def test_the_ten_probe_parameters_have_the_plans_defaults_in_the_value_source_shape(isolated_env):
+    cal = loaded(isolated_env / "st", "")
+    params = cal.describe()["params"]
+    for name, default in PROBE_DEFAULTS.items():
+        assert cal.param(name) == default and params[name] == {"value": default, "source": "default"}, name
+
+
+def test_the_probe_flags_exist_and_are_off_by_default_and_turn_on_only_with_a_cleared_stamp(isolated_env):
+    assert {"probe_files", "probe_frame", "probe_memory"} <= set(FLAG_NAMES)
+    cal = loaded(isolated_env / "st", "")
+    assert not any(cal.flag(n) for n in ("probe_files", "probe_frame", "probe_memory"))
+    on = '[flags.probe_files]\non = true\ncleared = "RESULTS.md 2026-11-02"\n'
+    cal = loaded(isolated_env / "st", on)
+    assert cal.flag("probe_files") and not cal.flag("probe_frame")
+    cal = loaded(isolated_env / "st", "[flags.probe_frame]\non = true\n")
+    assert not cal.flag("probe_frame") and "cleared" in cal.describe()["flags"]["probe_frame"]["note"]
+
+
+@pytest.mark.parametrize("body, accepted", [
+    ("probe_put_s = 2", True), ("probe_put_s = 1.9", False), ("probe_put_s = 30", True), ("probe_put_s = 31", False),
+    ("probe_answer_ms = 1000", True), ("probe_answer_ms = 999", False), ("probe_frame_max_s = 120", True),
+    ("probe_frame_max_s = 121", False), ("probe_hush_max_s = 601", False),
+])  # fmt: skip
+def test_the_probe_load_time_bounds(isolated_env, body, accepted):
+    cal = loaded(isolated_env / "st", f"[params]\n{body}\n")
+    assert cal.inert is (not accepted), cal.reason
+
+
+def test_the_default_frame_limit_refuses_the_bottom_frame_and_the_range_allows_its_budget(isolated_env):
+    """The default (60 s) is below the 118 s a bottom frame needs at the other defaults: refused until calibrated (PLAN 5);
+    the range reaches 120, so Guy can allow it without editing code."""
+    assert PARAM_SPECS["probe_frame_max_s"].default < 118 <= PARAM_SPECS["probe_frame_max_s"].high

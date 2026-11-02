@@ -33,6 +33,8 @@ from typing import Any
 import anyio
 from mcp import ClientSession, StdioServerParameters, stdio_client
 
+from tests.fakes.e2e_probe import FOLDER as PROBE_FOLDER
+from tests.fakes.e2e_probe import E2EProbeApp
 from tests.fakes.files import FakeVFileStub
 from tests.fakes.ftpd import FakeFtpd
 from tests.fakes.gdb import CLEARED, FakeRspStub, StubProcess
@@ -48,16 +50,22 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVER = "3ds-mcp"
 BUILD_ID = "E2EBUILD1"
 BUILD_ADDR, FRAME_ADDR = 0x100000, 0x110000  # make_elf puts g_build_id in .rodata at 0x100000, the rest in .bss
-SYMBOLS = {"g_frame": (0x110000, 4), "g_ms": (0x110004, 4), "g_shot": (0x110010, 44), "g_loss": (0x110040, 20)}
+MAILBOX_ADDR, MAILBOX_TOTAL = 0x112000, 309072  # Phase 3: the probe's mailbox (the recipe's size); the stub holds its first 0x2230 bytes
+SYMBOLS = {"g_frame": (0x110000, 4), "g_ms": (0x110004, 4), "g_shot": (0x110010, 44), "g_loss": (0x110040, 20),
+           "mcpprobe_mailbox": (MAILBOX_ADDR, MAILBOX_TOTAL)}  # fmt: skip
 APP_DIR = "sdmc:/3ds-mcp/testapp"
 BOOT = f"{APP_DIR}/boot.txt"
 EDGES = f"{APP_DIR}/edges.csv"
 FLAGS = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
 
 
-def calibration_toml(*, flags: tuple[str, ...] = FLAGS, extra_params: str = "") -> str:
-    """Short GDB budgets (a stalled read is quick) and the named flags cleared."""
-    out = f"[params]\nhalt_budget_s = 0.5\nrsp_rtt_p99_s = 0.05\nrsp_timeout_s = 1.0\n{extra_params}"
+PROBE_FLAGS = ("probe_files", "probe_frame", "probe_memory")
+
+
+def calibration_toml(*, flags: tuple[str, ...] = FLAGS, extra_params: str = "", halt_budget_s: float = 0.5) -> str:
+    """Short GDB budgets (a stalled read is quick) and the named flags cleared. The probe flags are NOT in ``FLAGS``: a test
+    that calls the probe tools asks for them (``FLAGS + PROBE_FLAGS``, with ``probe_frame_max_s = 120`` to allow a frame)."""
+    out = f"[params]\nhalt_budget_s = {halt_budget_s}\nrsp_rtt_p99_s = 0.05\nrsp_timeout_s = 1.0\n{extra_params}"
     return out + "".join(f"[flags.{flag}]\non = true\n{CLEARED}\n" for flag in flags)
 
 
@@ -167,13 +175,23 @@ def write_state(*, calibration: str | None, accept: bool = True, host: bool = Tr
     elf_dir = where / "elf"
     elf_dir.mkdir(exist_ok=True)
     elf = elf_dir / "0MCPTEST.elf"
-    elf.write_bytes(make_elf(SYMBOLS, BUILD_ID))
+    elf.write_bytes(make_elf(SYMBOLS, BUILD_ID, bss_size=0x80000))
     elf.chmod(0o600)
 
 
 def boot_txt() -> bytes:
-    return boot_text(BUILD_ID, g_frame=FRAME_ADDR, g_ms=FRAME_ADDR + 4, g_shot=0x110010, g_loss=0x110040,
-                     g_build_id=BUILD_ADDR).encode()  # fmt: skip
+    block = boot_text(BUILD_ID, g_frame=FRAME_ADDR, g_ms=FRAME_ADDR + 4, g_shot=0x110010, g_loss=0x110040,
+                      g_build_id=BUILD_ADDR, mcpprobe_mailbox=MAILBOX_ADDR)  # fmt: skip
+    return (block[:-1] + "mcpprobe_nonce=5eed1234\nmcpprobe_abi=1.0\n\n").encode()  # the probe's lines, then the blank line
+
+
+def mailbox_memory() -> bytes:
+    """The first bytes of the probe's mailbox as the stub holds them: header, pub at 0x900, a log ring with two lines."""
+    from tests.test_appprobe_memory import mailbox_blob, ring  # late: a test module
+
+    blob = bytearray(mailbox_blob()[0])
+    blob[0x1220:] = ring([b"100 probe line one\n", b"200 probe line two\n"])
+    return bytes(blob)
 
 
 def allow(tool: str, use_id: str) -> None:
@@ -208,6 +226,7 @@ class E2E:
     vfile: FakeVFileStub
     ftpd: FakeFtpd
     errlog: Path
+    probe: Any = None  # the probe app's thread (tests/fakes/e2e_probe.py)
     calls: list[str] = field(default_factory=list)
 
     async def call(self, tool: str, **arguments: Any) -> str:
@@ -302,8 +321,12 @@ async def e2e_server(*, bind: bool = True) -> AsyncIterator[E2E]:
 
     vfile = FakeVFileStub({BOOT: boot_txt(), EDGES: b"1,1,A,down\n"})
     ftpd = FakeFtpd({"/3ds-mcp/testapp": ["boot.txt", "edges.csv"]})
+    vfile.dirs |= {"sdmc:/3ds-mcp/probe", PROBE_FOLDER}
+    probe = E2EProbeApp(vfile.files)
+    probe.start()
     ir = IrWatcher(vfile)
     stub = TickingStub()
+    stub.memory[MAILBOX_ADDR] = mailbox_memory()
     errlog = state_dir().parent / "server.err"
     try:
         async with stub.serving():
@@ -315,13 +338,14 @@ async def e2e_server(*, bind: bool = True) -> AsyncIterator[E2E]:
                         watched = StrayWatch(read)
                         async with ClientSession(watched, write) as session:
                             await session.initialize()
-                            rig = E2E(session, guard, KeyHandler(guard.engine), ir, stub, vfile, ftpd, errlog)
+                            rig = E2E(session, guard, KeyHandler(guard.engine), ir, stub, vfile, ftpd, errlog, probe)
                             if bind:
                                 await rig.bind()
                             yield rig
                             # stdout carries only protocol frames: the SDK passes any other line on as an exception
                             assert not watched.stray, f"non-protocol output on the server's stdout: {watched.stray!r}"
     finally:
+        probe.close()
         ir.close()
         vfile.close()
         ftpd.close()

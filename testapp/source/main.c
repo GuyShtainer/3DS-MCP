@@ -104,7 +104,7 @@ static FILE *open_log(const char *path, const char *header) {
 }
 
 static int write_boot_txt(uint64_t start_ms) {
-	FILE *fp = fopen(LOG_DIR "/boot.txt", "ab");
+	FILE *fp = fopen(LOG_DIR "/boot.txt", "ab"); MCPPROBE(testapp_probe_boot_fields(fp);)
 	if (fp == NULL) {
 		return -1;
 	}
@@ -487,14 +487,14 @@ static Thread start_writer(void) {
 static void init_app(app_t *a) {
 	gfxInitDefault();
 	consoleInit(GFX_TOP, &a->top);
-	consoleInit(GFX_BOTTOM, &a->bot);
+	consoleInit(GFX_BOTTOM, &a->bot); MCPPROBE(testapp_probe_matrix();)
 	(void)irrstInit();   // C-stick on New 3DS; absent on old models, where CS_* just stays 0
 	LightLock_Init(&g_lock);
 	mcp_ring_init(&g_ring);
 	mcp_edge_init(&a->st);
-	mcp_hist_init(&a->hist);
+	mcp_hist_init(&a->hist); MCPPROBE(testapp_probe_init();)
 	g_ms = (uint32_t)osGetTime();
-	a->log_ok = open_logs(osGetTime());
+	a->log_ok = open_logs(osGetTime()); MCPPROBE(testapp_probe_start();)
 	shots_newest(g_start_max, NULL, NULL);
 	a->writer = start_writer();   // runs the shot watcher even when the logs could not be opened
 	a->next_hist_ms = osGetTime() + 1000u;
@@ -555,17 +555,17 @@ static int frame_step(app_t *a) {
 	now = osGetTime();
 	g_ms = (uint32_t)now;
 	mask = mcp_mask_from_hid(held, cp.dx, cp.dy, cs.dx, cs.dy);
-	n = mcp_edge_update(&a->st, mask, ev, MCP_N_INPUTS);
+	n = mcp_edge_update(&a->st, mask, ev, MCP_N_INPUTS); MCPPROBE(for (int pi = 0; pi < n; pi++) { testapp_probe_edge(mcp_input_names[ev[pi].input], ev[pi].down, g_frame); })
 	if (n > 0 && a->log_ok) {
 		push_edges(ev, n, now, g_frame);
 	}
-	consoleSelect(&a->top);
+	consoleSelect(&a->top); MCPPROBE(testapp_probe_draw_begin();)
 	draw_top(g_frame, mask, a->log_ok);
 	consoleSelect(&a->bot);
-	draw_bottom(&a->st, mask, tp.px, tp.py);
+	draw_bottom(&a->st, mask, tp.px, tp.py); MCPPROBE(testapp_probe_draw_end();)
 	leave = exit_chord(a, held, now);
 	g_frame++;
-	gfxFlushBuffers();
+	gfxFlushBuffers(); MCPPROBE(testapp_probe_frame_end();)
 	gfxSwapBuffers();
 	gspWaitForVBlank();
 	book_frame_time(a, now);
@@ -594,7 +594,7 @@ static void shutdown_app(app_t *a) {
 			(void)fclose(g_frames_fp);
 		}
 	}
-	irrstExit();
+	irrstExit(); MCPPROBE(testapp_probe_exit();)
 	gfxExit();
 }
 

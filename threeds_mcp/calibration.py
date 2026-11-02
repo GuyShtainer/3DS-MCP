@@ -75,6 +75,20 @@ PARAM_SPECS: dict[str, ParamSpec] = {
         _p("rsp_rtt_p99_s", 5, 0.001, 5, "P0.3"),
         _p("halt_budget_s", 2, 0.1, 2, "P0.3 halt cost"),
         _p("confirm_bound_s", 60, 10, 120, "none (fixed bound)"),
+        # Phase 3 (PLAN 8.1). probe_answer_ms is also checked against 2 x the app's poll_ms at run time (the service).
+        _p("probe_answer_ms", 3000, 1000, 20000, "PM2", integer=True),  # 12 polls at 250 ms
+        _p("probe_frame_answer_ms", 5000, 1000, 20000, "PM4, PM7", integer=True),  # next frame end + a chunked SD write
+        _p("probe_check_ms", 250, 100, 1000, "PM2", integer=True),  # at most 4 stats a second
+        _p("probe_put_s", 5, 2, 30, "P0.5, PM2"),  # the cap of each small put; also P in E = t_go + P + W and F
+        _p("probe_chunk_ms", 1000, 100, 5000, "PM7 (chunk_us_max)", integer=True),
+        _p("probe_op_ms", 1000, 100, 5000, "PM2 (op_us_max)", integer=True),
+        _p("probe_clock_margin_ms", 500, 100, 5000, "PM9", integer=True),
+        _p("probe_clock_ppm", 200, 50, 1000, "none (a bound)", integer=True),
+        # Default 60 s: a bottom RGB565 frame needs a 118 s deadline at the other defaults (H2 notes), so EVERY frame is
+        # refused PROBE_FRAME_TOO_SLOW until PM5 calibrates the throughput or Guy raises this (the range allows up to 120).
+        # That is the plan's intended cautious default (PLAN 5), not a bug.
+        _p("probe_frame_max_s", 60, 10, 120, "PM5"),
+        _p("probe_hush_max_s", 600, 1, 600, "none (a bound)", integer=True),  # a forgotten hush ends by itself in 10 min
     )
 }
 
@@ -93,6 +107,9 @@ FLAG_NAMES: tuple[str, ...] = (
     "tested_luma",
     "menu_inert_keys",  # Phase 2: the buttons that do nothing while the Rosalina menu may be open (`keys`)
     "vrun_under_menu_pauses",  # Phase 2: a new process's frame counter is trusted under a deferred menu
+    "probe_files",  # Phase 3: the debug probe's tools over the SD files (status, counters, log, hush)
+    "probe_frame",  # Phase 3: n3ds_probe_frame (needs probe_files)
+    "probe_memory",  # Phase 3: n3ds_probe_mem (needs gdb_attach)
 )
 
 

@@ -43,6 +43,9 @@ class ToolSpec:
     requires_flag: str | tuple[str, ...] | None = None
     inert_ok: bool = False
     read_only: bool | None = None  # None: CONSOLE and SAFETY are never read-only; LOCAL is
+    # CONSOLE only: ``precheck(args)`` runs inside the gate after checks 5 and 6 and BEFORE check 7 (``check_gdb``), so a
+    # ``Refused`` it raises sends no packet to the console (PLAN 5). It must only decide from the arguments and local state.
+    precheck: Callable[[Mapping[str, Any]], None] | None = None
 
     def __post_init__(self) -> None:
         if not self.name.startswith("n3ds_"):
@@ -51,6 +54,8 @@ class ToolSpec:
             raise ValueError(f"console tool {self.name!r} cannot be inert_ok: an inert server has no live-console tool")
         if self.kind is not Kind.LOCAL and self.read_only:
             raise ValueError(f"console tool {self.name!r} must carry readOnlyHint false")
+        if self.precheck is not None and self.kind is not Kind.CONSOLE:
+            raise ValueError(f"tool {self.name!r}: only a console tool passes the gate's checks, so only it can have a precheck")
         if isinstance(self.requires_flag, tuple) and not self.requires_flag:
             raise ValueError(f"tool {self.name!r}: an empty requires_flag tuple would hide nothing; use None")
 

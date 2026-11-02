@@ -46,7 +46,7 @@ report() { printf 'public_check: %s\n' "$1"; fail=1; }
 warn() { printf 'public_check: warning: %s\n' "$1"; }
 
 MARK='public-check: allow'
-CODE_DIRS='^(threeds_mcp|testapp|probe|tests|recipes)/'
+CODE_DIRS='^(threeds_mcp|testapp|debugprobe|probe|tests|recipes)/'
 WORD_FILES='^(README[.]md|STATUS[.]md|docs/progress[.]html|pyproject[.]toml|threeds_mcp/cli[.]py|(.*/)?RELEASE[^/]*[.]md|(.*/)?CHANGELOG[^/]*)$'
 MAX_BYTES=524288
 GOOD_ID='293649481+GuyShtainer@users.noreply.github.com'

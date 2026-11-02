@@ -109,6 +109,7 @@ class FakeVFileStub:
     def connect(self, host: str, port: int, timeout: float) -> socket.socket:
         """Replacement for ``socket.create_connection``: always the stub."""
         sock = socket.create_connection(("127.0.0.1", self.port), timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle stalls on Linux loopback
         sock.settimeout(timeout)
         return sock
 
@@ -161,6 +162,7 @@ class FakeVFileStub:
             state["holds"] = True
         buf = bytearray()
         conn.settimeout(10)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle stalls on Linux loopback
         try:
             while True:
                 while b"#" not in buf or len(buf) < buf.index(b"#") + 3:

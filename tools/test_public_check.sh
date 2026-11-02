@@ -66,6 +66,8 @@ check_content privlit notes.txt "x $PRIV y"
 # app: value fails under code dirs only
 new_repo app; mkdir -p "$R/threeds_mcp"; printf '%s\n' "name $APPN" >"$R/threeds_mcp/a.py"; git -C "$R" add -A
 run_gate; [ "$rc" -ne 0 ] && ok || bad "app value in code dir not caught"
+new_repo app3; mkdir -p "$R/debugprobe/core"; printf '%s\n' "name $APPN" >"$R/debugprobe/core/a.c"; git -C "$R" add -A
+run_gate; [ "$rc" -ne 0 ] && ok || bad "app value in debugprobe/ not caught (CODE_DIRS)"
 new_repo app2; printf '%s\n' "name $APPN" >"$R/notes.txt"; git -C "$R" add -A
 run_gate; [ "$rc" -eq 0 ] && ok || bad "app value outside code dir wrongly caught: $out"
 

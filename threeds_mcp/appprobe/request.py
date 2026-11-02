@@ -1,0 +1,286 @@
+"""Request records, marker names and response files (Phase 3 PLAN 4.7, 4.8, 3.2).
+
+Pure encode/decode, standard library only (``zlib`` for CRC-32/IEEE).
+"""
+
+from __future__ import annotations
+
+import re
+import struct
+import zlib
+from dataclasses import dataclass
+
+from .abi import REASON_BAD_ANSWER, REASON_BAD_REQUEST, REASON_HUSH_UNREADABLE, MASK32, ProbeDecodeError
+
+REQUEST_BYTES = 64
+RESPONSE_HEADER_BYTES = 32
+VERSION = 1
+REQ_MAGIC = b"MCPQ"
+RSP_MAGIC = b"MCPR"
+
+CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET = range(5)
+CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset"}
+
+RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN, RESULT_HUSH_SET = range(6)
+RESULT_NAMES = {0: "OK", 1: "NO_FRAME", 2: "NO_EYE", 3: "TOO_BIG", 4: "BAD_SCREEN", 5: "HUSH_SET"}
+
+HUSH_MIN_S, HUSH_MAX_S = 1, 600
+
+# The result codes a good answer may carry, per command (4.8). Anything else is a bad answer.
+ALLOWED_RESULTS = {
+    CMD_HELLO: frozenset({RESULT_OK}),
+    CMD_STATE: frozenset({RESULT_OK}),
+    CMD_FRAME: frozenset({RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN}),
+    CMD_HUSH: frozenset({RESULT_HUSH_SET}),
+    CMD_RESET: frozenset({RESULT_OK}),
+}
+
+
+def crc32(data: bytes) -> int:
+    return zlib.crc32(data) & MASK32
+
+
+# --------------------------------------------------------------------------- request (4.7)
+
+
+@dataclass(frozen=True)
+class Request:
+    cmd: int
+    nonce: int
+    session: int
+    seq: int
+    arg: int = 0
+    screen: int = 0
+    eye: int = 0
+
+
+def validate_request(r: Request) -> None:
+    """Raise ``ValueError`` for a request the protocol forbids (4.7). Used by :func:`encode_request`; a fake
+    app may call it too. The decoder stays as loose as the app's accept list (``decode_request``)."""
+    if r.cmd not in CMD_NAMES:
+        raise ValueError(f"unknown cmd {r.cmd}")
+    for name in ("nonce", "session", "seq", "arg"):
+        if not 0 <= getattr(r, name) <= MASK32:
+            raise ValueError(f"{name} out of u32 range")
+    if r.session == 0 or r.seq == 0:
+        raise ValueError("session and seq start at 1 (nonzero)")
+    if (r.nonce == 0) != (r.cmd == CMD_HELLO):
+        raise ValueError("nonce is 0 for hello and nonzero for every other command")
+    if r.cmd == CMD_HUSH:
+        if not HUSH_MIN_S <= r.arg <= HUSH_MAX_S:
+            raise ValueError("hush seconds must be 1..600")
+    elif r.arg:
+        raise ValueError("arg is 0 except for hush")
+    if r.cmd != CMD_FRAME and (r.screen or r.eye):
+        raise ValueError("screen and eye are for frame only")
+    if not (0 <= r.screen <= 255 and 0 <= r.eye <= 255):
+        raise ValueError("screen/eye out of u8 range")
+
+
+def _pack_request(r: Request) -> bytes:
+    buf = bytearray(REQUEST_BYTES)
+    buf[0:4] = REQ_MAGIC
+    struct.pack_into("<BBBB", buf, 4, VERSION, r.cmd, r.screen, r.eye)
+    struct.pack_into("<IIII", buf, 8, r.nonce, r.session, r.seq, r.arg)
+    struct.pack_into("<I", buf, 0x3C, crc32(bytes(buf[:0x3C])))
+    return bytes(buf)
+
+
+def encode_request(
+    cmd: int, *, nonce: int, session: int, seq: int, arg: int = 0, screen: int = 0, eye: int = 0
+) -> bytes:
+    """The 64-byte request record. Raises ``ValueError`` for arguments the protocol forbids."""
+    r = Request(cmd, nonce, session, seq, arg, screen, eye)
+    validate_request(r)
+    return _pack_request(r)
+
+
+def _bad_request(text: str) -> ProbeDecodeError:
+    return ProbeDecodeError(REASON_BAD_REQUEST, text)
+
+
+def decode_request(data: bytes) -> Request:
+    """Strict decode, as the app checks (magic, version, cmd, zero padding, CRC, exactly 64 bytes)."""
+    data = bytes(data)
+    if len(data) != REQUEST_BYTES:
+        raise _bad_request(f"request is {len(data)} bytes, expected {REQUEST_BYTES}")
+    if data[0:4] != REQ_MAGIC:
+        raise _bad_request("bad request magic")
+    version, cmd, screen, eye = struct.unpack_from("<BBBB", data, 4)
+    if version != VERSION:
+        raise _bad_request(f"unknown request version {version}")
+    if cmd not in CMD_NAMES:
+        raise _bad_request(f"unknown cmd {cmd}")
+    if any(data[0x18:0x3C]):
+        raise _bad_request("nonzero padding")
+    (crc,) = struct.unpack_from("<I", data, 0x3C)
+    if crc != crc32(data[:0x3C]):
+        raise _bad_request("request CRC mismatch")
+    nonce, session, seq, arg = struct.unpack_from("<IIII", data, 8)
+    return Request(cmd, nonce, session, seq, arg, screen, eye)
+
+
+def request_crc(data: bytes) -> int:
+    """The CRC field (bytes 0x3C-0x3F) of a request record, as the marker name carries it."""
+    if len(data) != REQUEST_BYTES:
+        raise ValueError("a request record is 64 bytes")
+    return struct.unpack_from("<I", data, 0x3C)[0]
+
+
+# --------------------------------------------------------------------------- marker name (3.2, 4.7)
+
+_MARKER_RE = re.compile(r"go-([0-9a-f]{8})-([0-9a-f]{8})-([0-9a-f]{8})-([0-9a-f]{8})")
+
+
+@dataclass(frozen=True)
+class Marker:
+    session: int
+    seq: int
+    exp: int
+    crc: int
+
+
+def marker_name(request: bytes, exp: int) -> str:
+    """``go-<session>-<seq>-<exp>-<crc>``, 8 lower-case hex each, no extension. ``exp`` is 0 for hello."""
+    if not 0 <= exp <= MASK32:
+        raise ValueError("exp out of u32 range")
+    req = decode_request(request)
+    if (req.cmd == CMD_HELLO) != (exp == 0):
+        raise ValueError("exp is 0 for hello and nonzero for every other command")
+    return f"go-{req.session:08x}-{req.seq:08x}-{exp:08x}-{request_crc(request):08x}"
+
+
+def parse_marker_name(name: str) -> Marker:
+    m = _MARKER_RE.fullmatch(name)
+    if not m:
+        raise _bad_request(f"not a marker name: {name!r}")
+    return Marker(*(int(g, 16) for g in m.groups()))
+
+
+def _check_u32_pair(session: int, seq: int) -> None:
+    if not (0 <= session <= MASK32 and 0 <= seq <= MASK32):
+        raise ValueError("session and seq are u32")
+
+
+def request_name(session: int, seq: int) -> str:
+    """``req-<s>-<q>.bin``."""
+    _check_u32_pair(session, seq)
+    return f"req-{session:08x}-{seq:08x}.bin"
+
+
+def response_name(session: int, seq: int) -> str:
+    """``rsp-<s>-<q>.bin``."""
+    _check_u32_pair(session, seq)
+    return f"rsp-{session:08x}-{seq:08x}.bin"
+
+
+# --------------------------------------------------------------------------- response (4.8)
+
+
+@dataclass(frozen=True)
+class Response:
+    cmd: int
+    result: int
+    nonce: int
+    session: int
+    seq: int
+    app_ms: int
+    payload: bytes
+
+    @property
+    def result_name(self) -> str:
+        return RESULT_NAMES.get(self.result, f"RESULT_{self.result}")
+
+
+def _bad_answer(text: str) -> ProbeDecodeError:
+    return ProbeDecodeError(REASON_BAD_ANSWER, text)
+
+
+def _hush_unreadable(text: str) -> ProbeDecodeError:
+    """A hush answer exists but cannot be trusted: a hush may be set with an unknown end (5). UNKNOWN + latch."""
+    return ProbeDecodeError(REASON_HUSH_UNREADABLE, text, result_class="UNKNOWN")
+
+
+def encode_response(
+    cmd: int, result: int, *, nonce: int, session: int, seq: int, payload: bytes = b"", app_ms: int = 0
+) -> bytes:
+    buf = bytearray(RESPONSE_HEADER_BYTES)
+    buf[0:4] = RSP_MAGIC
+    struct.pack_into("<BBH", buf, 4, VERSION, cmd, result)
+    struct.pack_into("<IIIIII", buf, 8, nonce, session, seq, len(payload), crc32(payload), app_ms)
+    return bytes(buf) + bytes(payload)
+
+
+def decode_response(
+    data: bytes, *, cmd: int, session: int, seq: int, nonce: int | None = None
+) -> Response:
+    """Check an answer file against the request it answers; any mismatch is FAILED ``PROBE_BAD_ANSWER``
+    (for ``hush``: UNKNOWN ``PROBE_HUSH_UNREADABLE``, whatever the defect).
+
+    Order: size, magic, version (an unknown response version is BAD_ANSWER, 4.1), echo of cmd / session /
+    seq, the boot nonce (nonzero always; equal to ``nonce`` when given: pass ``None`` for ``hello``, which
+    learns it), ``payload_bytes`` against the file size, the payload CRC, then the ``result`` code, which must
+    be one this command may answer with (:data:`ALLOWED_RESULTS`).
+    """
+    if cmd not in ALLOWED_RESULTS:
+        raise ValueError(f"unknown cmd {cmd}")
+    fail = _hush_unreadable if cmd == CMD_HUSH else _bad_answer
+    data = bytes(data)
+    if len(data) < RESPONSE_HEADER_BYTES:
+        raise fail(f"answer is {len(data)} bytes, shorter than its header")
+    if data[0:4] != RSP_MAGIC:
+        raise fail("bad answer magic")
+    version, r_cmd, result = struct.unpack_from("<BBH", data, 4)
+    if version != VERSION:
+        raise fail(f"unknown answer version {version}")
+    r_nonce, r_session, r_seq, size, crc, app_ms = struct.unpack_from("<IIIIII", data, 8)
+    if r_cmd != cmd:
+        raise fail(f"answer echoes cmd {r_cmd}, expected {cmd}")
+    if r_session != session or r_seq != seq:
+        raise fail("answer echoes another session or seq")
+    if r_nonce == 0:
+        raise fail("answer carries boot nonce 0")
+    if nonce is not None and r_nonce != nonce:
+        raise fail("answer carries another boot nonce")
+    if size != len(data) - RESPONSE_HEADER_BYTES:
+        raise fail(f"payload_bytes {size} disagrees with the file size")
+    payload = data[RESPONSE_HEADER_BYTES:]
+    if crc32(payload) != crc:
+        raise fail("payload CRC mismatch")
+    if result not in ALLOWED_RESULTS[cmd]:
+        raise fail(f"result {RESULT_NAMES.get(result, result)} is not a {CMD_NAMES[cmd]} result")
+    return Response(r_cmd, result, r_nonce, r_session, r_seq, app_ms, payload)
+
+
+def check_response(data: bytes, request: bytes) -> Response:
+    """:func:`decode_response` against an encoded request (the nonce is checked unless the request is a hello)."""
+    req = decode_request(request)
+    return decode_response(
+        data,
+        cmd=req.cmd,
+        session=req.session,
+        seq=req.seq,
+        nonce=None if req.cmd == CMD_HELLO else req.nonce,
+    )
+
+
+# --------------------------------------------------------------------------- small payloads (4.8)
+
+
+@dataclass(frozen=True)
+class HushPayload:
+    hush_until_ms: int
+    clock_epoch: int
+
+
+def parse_hush_payload(payload: bytes) -> HushPayload:
+    if len(payload) != 8:
+        raise _hush_unreadable(f"hush payload is {len(payload)} bytes, expected 8")
+    return HushPayload(*struct.unpack("<II", payload))
+
+
+def parse_reset_payload(payload: bytes) -> int:
+    """``max_epoch`` after the reset."""
+    if len(payload) != 4:
+        raise _bad_answer(f"reset payload is {len(payload)} bytes, expected 4")
+    return struct.unpack("<I", payload)[0]

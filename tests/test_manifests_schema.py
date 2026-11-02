@@ -35,7 +35,7 @@ def refused(text: str, match: str, name: str = "myapp") -> None:
 def test_real_recipe_loads_as_is() -> None:
     model = parse_manifest("testapp", (RECIPES / "testapp" / "app.toml").read_bytes(), may_claim_test_app=True)
     assert model.title_id == "000400000F3DE700" and model.process_name == "0MCPTEST" and model.combo_inert
-    assert [s.name for s in model.symbols] == ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id"]
+    assert [s.name for s in model.symbols] == ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id", "mcpprobe_mailbox"]  # Phase 3 lane T (M7)
     assert model.build_id_symbol == "g_build_id" and model.frame_symbol == "g_frame"
     assert model.symbol("g_build_id").size is None  # type: ignore[union-attr]
 
@@ -160,7 +160,7 @@ def test_an_address_change_does_not_change_the_widening_digest_but_changes_the_f
 
 def test_widening_fields_constant_covers_what_the_plan_names() -> None:
     assert {"writable", "logs", "saves", "symbols", "combo_inert"} <= set(WIDENING_FIELDS)
-    assert set(ok().widening) == set(WIDENING_FIELDS)
+    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe"}  # `probe` is in the snapshot only when the manifest has one
 
 
 # ---------------------------------------------------------------- registry loading

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from threeds_mcp.gdb.policy import is_denied
-from threeds_mcp.files.paths import IMAGE_EXTENSIONS, MAX_PATH_CHARS, SCHEME, PathError, canonical, key as path_key
+from threeds_mcp.files.paths import IMAGE_EXTENSIONS, MAX_PATH_CHARS, SCHEME, PathError, canonical, is_under, key as path_key
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -28,6 +28,8 @@ PROCESS_NAME_MAX = 32
 ORDINARY_APP_TITLE_HIGH = "00040000"  # the high 32 bits of an ordinary application (3dbrew "Title IDs"); not modules/applets/DLC
 # Trees a manifest may ask to write (``writable``, ``saves``): sdmc:/<root>/<name>/..., at least two segments deep.
 WRITABLE_ROOTS = frozenset({"3ds-mcp", "3ds"})
+PROBE_TREE = "sdmc:/3ds-mcp/probe"  # the probe folders (Phase 3 PLAN 3.7): never a writable, saved or transient path of a manifest
+PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")  # a probe folder name = process8; the same rule the app's path builder applies
 
 # The fields that decide what the server may do with an app. A change to any of them makes the manifest
 # pending again (a guard ``confirm``); a change only to the others (``title``, ``save_size``, comments,
@@ -52,12 +54,15 @@ WIDENING_FIELDS = (
     # Review E-2: these two decide what the server copies to the host (read scope), so editing them must re-pend.
     "optional_saves",
     "save_copy_kib",
+    # Phase 3 (PLAN 5): lets the server make the app write files in its probe folder; present in the snapshot ONLY when the
+    # manifest has a ``probe`` (so manifests accepted before Phase 3 keep their digest and stay accepted).
+    "probe",
 )
 
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # fbi_notify: FBI's own "Install finished." notify is the proof (any app; the default). Code reads were dropped (Guy).
@@ -68,7 +73,12 @@ MAX_QUIET_MS = 60_000
 # Entries of these lists are read or checked by the server; a game image or install file is never one of them.
 _IMAGE_EXTENSIONS = IMAGE_EXTENSIONS
 _NO_IMAGE_LISTS = ("saves", "optional_saves", "logs", "backup", "transient")
-_SYMBOL_KEYS = frozenset({"size", "address"})
+_SYMBOL_KEYS = frozenset({"size", "address", "type"})
+_PROBE_KEYS = frozenset({"boot"})
+# A symbol's ``type`` (n3ds_peek): how allowed bytes are SHOWN; not widening. char[n] is capped so one name stays one read.
+SYMBOL_TYPE = re.compile(r"(u8|u16|u32|u64|i8|i16|i32|i64|f32|bytes|char\[([1-9][0-9]{0,3})\])")
+MAX_CHAR_TYPE = 4096
+_TYPE_BYTES = {"u8": 1, "u16": 2, "u32": 4, "u64": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "f32": 4}
 _MEDIA = frozenset({"sdmc", "gamecard"})
 _TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
@@ -88,6 +98,7 @@ class SymbolSpec:
     name: str
     address: int
     size: int | None = None
+    type: str = ""  # u8..u64, i8..i64, f32, char[n], bytes; "" = shown as bytes (not widening)
 
 
 @dataclass(frozen=True)
@@ -115,6 +126,8 @@ class ManifestModel:
     install_proof: str = "fbi_notify"
     boot_ms: int = 6000
     quiet_ms: int = 0
+    probe: bool = False  # Phase 3: the app links the debug probe; its folder is sdmc:/3ds-mcp/probe/<process8>/
+    probe_boot: str = ""  # ``probe.boot``: the boot file when it is not the logs entry ending in /boot.txt
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -232,7 +245,15 @@ def _symbols(table: dict[str, Any]) -> tuple[SymbolSpec, ...]:
         size = entry.get("size")
         if size is not None and (type(size) is not int or not 0 <= size <= MAX_SYMBOL_SIZE):
             raise ManifestError(f"[symbol.{name}] size must be an integer from 0 to {MAX_SYMBOL_SIZE}")
-        result.append(SymbolSpec(name, int(address, 16), size))
+        kind = entry.get("type", "")
+        if type(kind) is not str or (kind and not SYMBOL_TYPE.fullmatch(kind)):
+            raise ManifestError(f"[symbol.{name}] type must be u8 u16 u32 u64 i8 i16 i32 i64 f32 bytes or char[1..{MAX_CHAR_TYPE}]")
+        wanted = _TYPE_BYTES.get(kind, int(kind[5:-1]) if kind.startswith("char[") else 0)
+        if kind.startswith("char[") and wanted > MAX_CHAR_TYPE:
+            raise ManifestError(f"[symbol.{name}] type {kind} is longer than {MAX_CHAR_TYPE} bytes")
+        if wanted and size is not None and wanted > size:
+            raise ManifestError(f"[symbol.{name}] type {kind} needs {wanted} bytes, the symbol is declared with {size}")
+        result.append(SymbolSpec(name, int(address, 16), size, kind))
     return tuple(result)
 
 
@@ -248,6 +269,10 @@ def _symbol_ref(table: dict[str, Any], key: str, default: str, declared: set[str
 def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
     snapshot: dict[str, Any] = {}
     for key in WIDENING_FIELDS:
+        if key == "probe":
+            if model["probe"]:
+                snapshot["probe"] = {"boot": model["probe_boot"]}
+            continue
         value = model[key]
         if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
             value = sorted(value, key=lambda p: p.casefold())
@@ -255,6 +280,45 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
             value = {s.name: {"size": s.size} for s in sorted(value, key=lambda s: s.name)}
         snapshot[key] = value
     return snapshot
+
+
+def _refuse_probe_tree(lists: dict[str, tuple[str, ...]]) -> None:
+    """No manifest may name a path under ``sdmc:/3ds-mcp/probe/`` as something the server writes, copies or expects to be
+    gone: the probe folder always exists while a probe build runs, and only ``appprobe`` may touch it (PLAN 3.7, M4)."""
+    for key in ("transient", "backup", "saves", "writable", "optional_saves"):
+        for path in lists[key]:
+            if is_under(path_key(path).rstrip("/"), path_key(PROBE_TREE)):
+                raise ManifestError(f"key {key!r}: {_shown(path)} is in the probe folder tree ({PROBE_TREE}/), which only the probe may use")
+
+
+def _probe(table: dict[str, Any], process_name: str, logs: tuple[str, ...]) -> tuple[bool, str]:
+    """(has a probe, its ``boot`` path or ""). ``probe = { boot = "<path>" }``: ``boot`` is optional. Inside the probe tree
+    the only boot file is ``<own folder>/boot.txt``; outside it the file must also be a ``logs`` entry (the generic
+    ``get`` reads only those)."""
+    if "probe" not in table:
+        return False, ""
+    entry = _expect(table, "probe", dict, required=True)
+    for key in entry:
+        if key not in _PROBE_KEYS:
+            raise ManifestError(f"unknown key {_shown(key)} in [probe]")
+    proc8 = process_name[:PROCESS_NAME_KERNEL_CHARS]
+    if not PROBE_PROC8.fullmatch(proc8):
+        raise ManifestError(f"probe: the first 8 characters of process_name ({_shown(proc8)}) are not a legal probe folder name [0-9A-Za-z_-]{{1,8}}")
+    boot = _expect(entry, "boot", str, default="")
+    if not boot:
+        return True, ""
+    try:
+        path = _manifest_path(boot)
+    except PathError as exc:
+        raise ManifestError(f"probe.boot: {exc}") from exc
+    if path.endswith("/"):
+        raise ManifestError("probe.boot must name a file")
+    if is_under(path_key(path), path_key(PROBE_TREE)):
+        if path_key(path) != path_key(f"{PROBE_TREE}/{proc8}/boot.txt"):
+            raise ManifestError(f"probe.boot inside {PROBE_TREE}/ must be {PROBE_TREE}/{proc8}/boot.txt")
+    elif path_key(path) not in {path_key(item) for item in logs}:
+        raise ManifestError("probe.boot outside the probe folder must also be listed in 'logs'")
+    return True, path
 
 
 def _digest(payload: dict[str, Any]) -> str:
@@ -312,6 +376,9 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "logs": _paths(table, "logs", allow_list=False),
     }
     _refuse_images(lists)
+    writable = _paths(table, "writable", allow_list=True)
+    _refuse_probe_tree({**lists, "writable": writable})
+    probe, probe_boot = _probe(table, process_name, lists["logs"])
     copied = [path for key in ("saves", "optional_saves", "backup") for path in lists[key]]
     if len({path.casefold() for path in copied}) != len(copied):
         raise ManifestError("saves, optional_saves and backup list the same path twice")
@@ -328,7 +395,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "process_name": process_name,
         "media": media,
         "combo_inert": combo_inert,
-        "writable": _paths(table, "writable", allow_list=True),
+        "writable": writable,
         "logs": lists["logs"],
         "saves": lists["saves"],
         "symbols": symbols,
@@ -340,6 +407,8 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "transient": lists["transient"],
         "optional_saves": lists["optional_saves"],
         "save_copy_kib": save_copy_kib,
+        "probe": probe,
+        "probe_boot": probe_boot,
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -354,6 +423,9 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
     full = {
         **snapshot, "title": title, "install_proof": install_proof, "boot_ms": boot_ms, "quiet_ms": quiet_ms,
     }
+    types = {s.name: s.type for s in symbols if s.type}
+    if types:  # a symbol's type is shown, not allowed: it is in ``digest`` only, never in the widening snapshot
+        full["symbol_types"] = types
     return ManifestModel(
         name=name, title=title,
         install_proof=install_proof, boot_ms=boot_ms, quiet_ms=quiet_ms, digest=_digest(full),
@@ -385,4 +457,7 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "optional_saves": model.optional_saves,
         "backup": model.backup,
         "save_copy_kib": model.save_copy_kib,
+        "probe": model.probe,
+        "probe_boot": model.probe_boot,
+        "symbols": model.symbols,  # SymbolSpec: name, address, size, type (the probe and n3ds_peek read name, size, type)
     }

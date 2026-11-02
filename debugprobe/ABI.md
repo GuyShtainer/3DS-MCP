@@ -1,0 +1,317 @@
+# debugprobe ABI 1.0
+
+This is the contract between the C probe (this directory) and the Python side (`threeds_mcp/appprobe/`). It is the
+plan's section 4 (v3) written out, plus the choices the plan left open (marked **Choice**). The golden files in
+`tests/golden/` pin every layout; `tests/` round-trips each of them byte for byte. All integers are little-endian.
+
+## Versioning
+
+- `abi_major` changes only when a field moves or changes meaning. A reader refuses an unknown major.
+- `abi_minor` grows when a field is appended into reserved space or a section grows at its end. A reader uses only the
+  fields it knows and treats fields an older minor lacks as absent.
+- Section offsets and sizes come from the header, never from constants.
+- Request and response records carry `version` 1.
+- This directory carries a semantic version tag (`v1.0.0`); apps vendor it at a tag.
+
+## Where the state lives
+
+One object in `.bss`, `mcpprobe_mailbox` (8-byte aligned, never packed), laid out as
+
+| Offset | Size | Section |
+|---|---|---|
+| 0x0000 | 0x100 | header |
+| 0x0100 | 0x800 | counters |
+| 0x0900 | 0x920 | pub snapshot |
+| 0x1220 | 16 + log size | log ring (default 16 KiB: 0x1220 + 16 + 16384 = 0x5230) |
+| after the log | 32 + frame capacity, or 0 | frame section (default capacity 288 000) |
+
+`total_bytes` equals the ELF symbol size. Every 64-bit field sits at an offset that is 0 mod 8 (static asserts in
+`core/mcpprobe_abi.h`; `mcpprobe_mailbox` itself is `aligned(8)`). 64-bit values are written with `__atomic` stores and read
+with `__atomic` loads (`ldrexd`/`strexd` on the ARM11).
+
+## Header (0x100)
+
+| Off | Type | Field | Meaning |
+|---|---|---|---|
+| 0x000 | char[4] | magic | `MCPB` |
+| 0x004 | u16 u16 | abi_major abi_minor | 1, 0 |
+| 0x008 | u32 | header_bytes | 0x100 |
+| 0x00C | u32 | total_bytes | the whole mailbox |
+| 0x010 | u32 | boot_nonce | nonzero, per `mcpprobe_init` (tick mixed with the build id) |
+| 0x014 | u32 | state | bit 0 ready (`mcpprobe_start` called), 1 hushed, 2 frame_capable, 3 files_ok, 4 init_error, 5 busy (some `mcpprobe_busy(1)` is open), 6 suspended (the OR of two internal words: an `ONSUSPEND` and an `ONSLEEP`, see APT below) |
+| 0x018 | u32 | poll_ms | compiled poll period |
+| 0x01C | u32 | uptime_ms | probe clock at the last publish |
+| 0x020 | u32 | polls | directory listings done |
+| 0x024 | u32 | poll_errors | FS results other than success and "not found" (any FS call) |
+| 0x028 | u32 | poll_wall_ms_total | sum of the wall time of all listings (the call plus the name scan; **Choice**: not the handling of a request) |
+| 0x02C | u32 | poll_us_max | the longest listing, in microseconds |
+| 0x030 | u32 | fs_calls | every FS call the probe made (counted when the call starts; a call the busy rule skipped is not counted) |
+| 0x034 | u32 u32 | req_session req_seq | last accepted request |
+| 0x03C | u32 | req_result | result of the last answer written (set when its rename succeeded) |
+| 0x040 | u32 x4 | req_rejected req_expired req_superseded names_overflow | each request counted once, when its name is remembered (**Choice** for `names_overflow`: it counts every time a name found no slot of the 16, so it can grow per poll while the folder holds more than 16 distinct bad names) |
+| 0x050 | u32 | hush_until_ms | probe-clock time the last hush ends (`t_check + arg x 1000`, fixed at its check); 0 = none yet; kept after it ends. If a wake ended it early, this is rewritten to the time it really ended |
+| 0x054 | u32 x4 | hush_polls_at_start hush_polls_at_end hush_fs_calls_at_start hush_fs_calls_at_end | the proof counters |
+| 0x064 | u32 | hush_count | hushes completed (advanced when a hush ends, not when it starts) |
+| 0x068 | u32 | clock_epoch | bumped on an APT wake / restore, and on a tick vs `osGetTime` jump over `MCPPROBE_JUMP_MS` |
+| 0x06C | u32 | chunk_us_max | the longest single FS write chunk (also the boot-block append) |
+| 0x070 | u32 | op_us_max | the longest other FS op (listing batch, read, open, rename, delete, close, mkdir) |
+| 0x074 | u32 | frame_copy_us_max | the longest render-thread frame copy (getter included) |
+| 0x078 | u32 | hush_started_ms | probe-clock time the last hush was set |
+| 0x07C | u32 | foreign_files | names in the folder the probe does not know, in the latest listing (a gauge) |
+| 0x080 | char[64] | build_id | NUL-padded copy of `mcpprobe_build_id` |
+| 0x0C0 | char[8] | proc8 | the folder name |
+| 0x0C8 | u32 x2 | counters_off counters_bytes | |
+| 0x0D0 | u32 x2 | pub_off pub_bytes | |
+| 0x0D8 | u32 x2 | log_off log_bytes | |
+| 0x0E0 | u32 x2 | frame_off frame_bytes | 0, 0 when frames are compiled out |
+| 0x0E8 | u32 | pub_ms | compiled pub republish period |
+| 0x0EC | u32 | answers_skipped | answers cut short because the busy rule or an APT suspend stopped an FS call mid-answer; each such request is taken back and retried at the next poll (counted once per cut). **Choice**: appended into reserved space before any release, so it is part of ABI 1.0 (no minor bump; the server decodes it, and the golden header is unchanged because the field is 0 there) |
+| 0x0F0 | | reserved | zero to 0x100 |
+
+`state` has several writers (the app's `busy`, the APT hook, the probe); every update is an atomic OR / AND.
+
+## Counters (0x800)
+
+| Off | Type | Field |
+|---|---|---|
+| 0x000 | u32 u32 | n_counters (<= 32), n_spans (<= 8) |
+| 0x008 | u64 | frames (calls to `mcpprobe_frame_end`) |
+| 0x010 | u32 | frame_us_last (time between the last two frame ends) |
+| 0x014 | u32 | frame_us_max, reset **only** by a `reset` request |
+| 0x018 | u32 | max_epoch: how many resets; every reset bumps it |
+| 0x01C | u32[7] | hist of frame_us: < 15 / < 17.5 / < 20 / < 25 / < 33.5 / < 50 / >= 50 ms |
+| 0x038 | | pad to 0x040 |
+| 0x040 | {char[16] name; u64 value}[32] | counters; a name is at most 15 characters (longer ones are cut) |
+| 0x340 | {char[16] name; u64 busy_ticks; u32 count; u32 max_us}[8] | spans |
+| 0x440 | | reserved to 0x800 |
+
+**Choice** (units): `busy_ticks` is the sum of the span durations in **system ticks** (268 111 856 Hz on a 3DS; the
+tick rate is a constant of the platform clock, not published in the mailbox), `max_us` is in microseconds. A server
+computes the busy share as `busy_ticks / 268111856 / elapsed_seconds`. `frame_us_*` are microseconds.
+A span has one start slot: two threads inside the same span at once are not supported. `mcpprobe_add` is
+`__atomic_fetch_add`, so several threads may add to one counter.
+
+## Pub snapshot (0x920)
+
+| Off | Type | Field |
+|---|---|---|
+| 0x000 | u32 | pub_done (= n after the n-th copy finished) |
+| 0x004 | u32 | pub_uptime_ms |
+| 0x008 | | pad to 0x010 |
+| 0x010 | 0x100 | copy of the header |
+| 0x110 | 0x800 | copy of the counters |
+| 0x910 | u32 | pub_begin (= n before the n-th copy starts) |
+| 0x914 | | pad to 0x920 |
+
+The writer sets `pub_begin = n + 1`, a full barrier, copies (each 64-bit word with `__atomic_load_n`), a full barrier,
+then `pub_done = n + 1`. A reader reads in ascending address order and accepts the copy only if `pub_done == pub_begin`.
+The probe republishes every `pub_ms` (memory only, also while hushed). A `hello` or `state` answer carries a copy the
+probe makes at that moment (it never tears).
+
+## Log ring
+
+`{u32 head; u32 size; u32 lines; u32 dropped; char data[size]}` at `log_off`. `size` is a power of two (4-64 KiB,
+default 16 KiB). `head` counts every byte committed (mod 2^32); a byte at absolute position `a` lives at `data[a & (size-1)]`.
+A line is `"<ms> <text>\n"`, at most 160 bytes with the newline, printable ASCII (any other byte, including a newline in
+the text, becomes `?`). A writer formats the line on the stack first, then takes the `LightLock` with **one**
+`LightLock_TryLock`; if it fails the line is dropped at once and `dropped` is incremented. Under the lock it copies the
+line, then advances `head` (release). `lines` counts committed lines.
+
+**The ring rule for every reader**: read `head` (h1), the data, then `head` again (h2); keep only
+`[h2 - size + 160, h1)` (a writer holding the lock may be writing up to one line past h2), and drop a partial first line
+(up to and including the first `\n`) unless the window starts at 0. The probe applies it itself when it answers `state`.
+Every position is mod 2^32, so each difference is a modular subtraction. One limit remains: `head` counts from 0 and
+wraps after 4 GiB of log (about 26 million lines), and a reader cannot tell a head just past the wrap from a young ring,
+so the first window after a wrap may be shorter than the ring and its first line may be partial. The probe reads the data
+before it re-reads `head` behind an acquire fence (a seqlock reader: an acquire load orders only what follows it).
+
+## Frame section (32-byte header + pixels), at `frame_off`
+
+| Off | Type | Field |
+|---|---|---|
+| 0x00 | u32 | seq: odd while the render thread copies, even when stable |
+| 0x04 | u32 u32 | session, seq of the request it answers |
+| 0x0C | u8 u8 | screen (0 top, 1 bottom), eye (0 left, 1 right) |
+| 0x0E | u16 | format: 0 RGBA8, 1 BGR8, 2 RGB565, 3 RGB5A1, 4 RGBA4 |
+| 0x10 | u16 u16 | width, height as shown (400 x 240 top, 800 x 240 top in wide mode, 320 x 240 bottom) |
+| 0x14 | u16 | layout: 0 = GSP (240-pixel columns, rotated), 1 = row-major |
+| 0x16 | u16 | pad |
+| 0x18 | u32 | bytes of pixels |
+| 0x1C | u32 | app_frame (the `frames` counter at capture, this call included) |
+
+**The shape is checked** (as H1 checks it): the getter's width x height must be 400 or 800 x 240 on screen 0 and 320 x 240
+on screen 1, after the getter swapped libctru's 240 x N (so an unswapped 240 x 400 is refused). Any other shape is
+answered NO_FRAME, so a getter bug reads as "no frame", not as a bad answer. `pad` is always 0.
+
+**Why the frame cannot change while its answer is written** (the answer to H1's "re-read `seq` after the last chunk"): the
+render thread claims a request with a compare-and-swap `pending (1) -> copying (2)` and hands it back `-> done (3)`; the
+probe thread starts the answer only at `done`, and sets the state back to idle only after the answer's rename (or its
+abandonment). Nothing else writes the frame section, and the render thread claims only from `pending`, so the section is
+stable from `done` until the probe thread frees it. A second read of `seq` would always see the same value, so the probe
+does not make it.
+
+**Choice**: `layout` is always 0 (GSP). The getter of the C API returns width, height, format and the right-eye flag; it has
+no layout output, so the probe never writes layout 1 (the value is reserved for a later minor). Bytes per pixel by format:
+4, 3, 2, 2, 2. Capacity `MCPPROBE_FRAME_BYTES` (default 288 000); 0 compiles frames out (no section; every `frame`
+request is answered NO_FRAME at once).
+
+## Files in `sdmc:/3ds-mcp/probe/<proc8>/`
+
+`<proc8>` is the first 8 characters of the process name and must match `[0-9A-Za-z_-]{1,8}`. Every number below is 8
+lower-case hex digits.
+
+| Name | Written by | Meaning |
+|---|---|---|
+| `req-<s>-<q>.bin` | server | the 64-byte request |
+| `go-<s>-<q>-<exp>-<crc>` | server | the commit marker (never opened by the app); `<exp>` is the expiry on the app's probe clock (0 only for `hello`), `<crc>` is the request's CRC |
+| `rsp-<s>-<q>.tmp` / `.bin` | app | the answer, written as `.tmp` and renamed |
+| `boot.txt` | app | the probe's own boot block, appended once per launch, when the app has none |
+
+### Request record (64 bytes)
+
+| Off | Type | Field |
+|---|---|---|
+| 0x00 | char[4] | magic `MCPQ` |
+| 0x04 | u8 | version 1 |
+| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset |
+| 0x06 | u8 u8 | screen, eye (frame only; else 0) |
+| 0x08 | u32 | boot_nonce expected (**0 for `hello`**: the server does not know it yet; a nonzero match for the others) |
+| 0x0C | u32 | session (random per server start, nonzero) |
+| 0x10 | u32 | seq (per session, strictly increasing from 1) |
+| 0x14 | u32 | arg: hush seconds (1-600); else 0 |
+| 0x18 | | zero to 0x3B |
+| 0x3C | u32 | CRC-32 (IEEE, zlib) of bytes 0x00-0x3B |
+
+**Choice** (what the parser rejects, beyond the plan's list): session 0, seq 0, a nonzero screen/eye on a command that
+is not `frame`, a nonzero `arg` on a command that is not `hush`, a `hush` arg outside 1-600. A `frame` with screen or eye
+above 1 parses (the answer is BAD_SCREEN). A `hello` with a nonzero nonce is refused (H1's `validate_request` requires 0).
+
+**The app accepts a request only when** the file is exactly 64 bytes; magic, version, cmd, padding, CRC, the marker's CRC
+and the file's own session/seq vs the name all match; for a non-`hello`: `<exp>` is not 0, has not passed, and the nonce
+matches; for `hello`: `<exp>` is 0; it is the newest candidate of the current session (or, for a `hello`, a candidate of
+another session); and the probe is not hushed, suspended, or past an unanswered wake (then only a `hello` is taken).
+Everything else is counted once in `req_rejected` / `req_expired` / `req_superseded` and remembered by name (16 slots).
+A request whose answer is cut short by the busy rule or a suspend (`answers_skipped`) is not remembered: it is taken back
+and found again at the next poll, under the same expiry checks.
+
+### Response file (32-byte header + payload)
+
+| Off | Type | Field |
+|---|---|---|
+| 0x00 | char[4] | magic `MCPR` |
+| 0x04 | u8 u8 | version 1, cmd (echo) |
+| 0x06 | u16 | result: 0 OK, 1 NO_FRAME, 2 NO_EYE, 3 TOO_BIG, 4 BAD_SCREEN, 5 HUSH_SET |
+| 0x08 | u32 | boot_nonce |
+| 0x0C | u32 u32 | session, seq (echo) |
+| 0x14 | u32 | payload_bytes |
+| 0x18 | u32 | CRC-32 of the payload |
+| 0x1C | u32 | app_ms: the probe clock, sampled after the listing that showed the marker and before the rename |
+
+Payloads:
+
+| cmd | result | payload |
+|---|---|---|
+| hello | OK | the pub snapshot (0x920) |
+| state | OK | pub (0x920) + `{u32 from; u32 to; u32 lines; u32 dropped}` + the log bytes of the window `[from, to)` (absolute byte positions; the ring rule applied by the probe; `lines` and `dropped` are the ring's counters). **`from` is 0 or the start of a line** (the probe already dropped a partial first line): a reader must not cut the first line again. `(to - from) mod 2^32` equals the log length in the payload |
+| frame | OK | the frame section header (32) + pixels |
+| frame | TOO_BIG | a 32-byte frame header only, built in the probe's own memory (the frame section, the last good frame, is not touched); `bytes of pixels` is the size needed; `seq` is even |
+| frame | NO_FRAME, NO_EYE, BAD_SCREEN | empty |
+| hush | HUSH_SET | `{u32 hush_until_ms; u32 clock_epoch}` |
+| reset | OK | `{u32 max_epoch}` after the reset |
+
+NO_FRAME is also the answer when no `mcpprobe_frame_end` ran within **half of the remaining window** after the request
+was taken (**Choice**: the plan fixes no number), when the getter returns no buffer, when the format is unknown, or when
+the shape is not one a screen has (see the frame section).
+NO_EYE: `eye = 1` and the getter says the right eye does not exist (2D mode, the bottom screen, wide mode).
+
+## Time
+
+The probe clock is milliseconds since `mcpprobe_init`, from `svcGetSystemTick()` at 268 111 856 Hz (a 32-bit value;
+comparisons use signed wrap-around). `app_ms` in every answer header is on it. A request expires on it: the marker's
+`<exp>` is in app time. Before every step of a request (the request read, the `.tmp` open, the header write, each chunk,
+the rename, the frame copy, the hush) the app checks `now < exp` and then acts with **no FS call and no wait in
+between**; every state change's extent is an absolute probe-clock time fixed at its check. A late start can therefore
+only leave a `.tmp` or an orphan answer, overwrite the frame section, shorten or skip a hush, or run a `reset` (which only
+moves `frame_us_max` and `max_epoch`). The server's verdict logic is in plan section 3.4.
+
+## Commands, in the app
+
+- **hello**: no expiry. Answers with a fresh pub. When answered, the request's session becomes the current session and
+  an unanswered wake is cleared.
+- **state**: pub + the log window.
+- **frame**: the probe thread publishes the request to the render thread (one at a time; no listing while it waits);
+  `mcpprobe_frame_end` claims it with a compare-and-swap, checks `now < exp`, copies, and hands back; the probe thread
+  writes the answer. A request cancelled while the render thread is copying is abandoned (no answer).
+- **hush** (`arg` seconds): clean-up first (bounded), then the check at time t; `hush_until = t + arg x 1000`; the
+  answer `HUSH_SET {hush_until, clock_epoch}` is written; after the rename succeeded - and with no FS call in between -
+  the hush is set only while `now < hush_until` and the probe is not suspended. While hushed: no listing, no request
+  read, no FS call at all (pub is still republished). It ends at `hush_until`: `hush_polls_at_end` and
+  `hush_fs_calls_at_end` are recorded **before** the first FS call after it, and `hush_count` advances. A wake while hushed
+  ends it at once (the tick rate in sleep is not known) and rewrites `hush_until_ms` to the real end.
+- **reset**: answers `{max_epoch + 1}`; after the rename succeeded it sets `frame_us_max = 0` and bumps `max_epoch`.
+
+## APT, busy and the FS bound
+
+- **APT.** The hooks set flags and nothing else; **the final state follows the last hook**. `ONSUSPEND` sets a suspend word,
+  `ONSLEEP` a separate sleep word; `ONWAKEUP` and `ONRESTORE` count a wake and clear both words themselves (state bit 6 is
+  their OR), so a wake followed at once by a suspend leaves the probe suspended. The probe thread never clears a word for a
+  wake it merely sees; it bumps `clock_epoch` for it. Because `ONRESTORE` is skipped on a plain wake-up, two polls in a row
+  that see `aptIsActive()` end an `ONSUSPEND` (never a sleep: `aptIsActive()` may stay true through one). A sleep also
+  ends when the tick clock and `osGetTime` diverge by more than `MCPPROBE_JUMP_MS` (the app slept and is awake again).
+  After a wake only a `hello` is accepted until one has been answered.
+- **No FS call while suspended.** Every FS call starts through one gate that refuses it while the probe is suspended or
+  asleep, has an unseen wake, is stopping, or the app is busy: a suspend flagged in the middle of a tick stops the tick's
+  FS work at once (at most the one call already in flight finishes), and an answer cut by it leaves its `.tmp` handle open
+  for the tick to close after the resume.
+- **`mcpprobe_busy`** is a count (`busy(1)` adds, `busy(0)` subtracts, never below 0): the probe makes no new FS request
+  while it is above 0, and two threads that save at once do not clear each other.
+- **The exact bound.** After `busy(1)` returns, **at most one fs:USER request that opens, creates, renames or deletes by
+  path starts**, plus, on the file or directory handle that request opened, its reads, writes, size, flush and close; a
+  directory listing stops at the first name it delivers after `busy(1)` (the callback returns nonzero), so it adds at most
+  the one 8-entry batch read that was already under way, and its close. A cut listing counts as skipped: no request is
+  chosen and nothing is cleaned up from a partial listing. A folder that already exists costs two requests (create, then an
+  open), each its own gate. Measure `chunk_us_max` / `op_us_max` for the time one such request takes.
+
+## Clean-up (what the app deletes, and when)
+
+After it accepts `(s, q)` the app deletes `req-`, `go-` and `rsp-` of `(s, q'')` for `q'' < q - 1` (the newest two stay).
+It deletes files of **another session** by a stricter rule, because the live server may still be polling for or reading
+them (a delete while it holds a file open is what the no-corruption rule forbids):
+
+- **Nothing at all of another session** until the current session has had a **non-`hello`** request accepted since it
+  became current (a `hello` of the session resets that proof). Only a non-hello proves its server wrote after the
+  switch, and with one server at a time every other session's server is then dead. After a stale-`hello` switch to a dead
+  session D, D never gets a non-hello accepted, so the live server L's files stay until L's own `hello` and next request
+  bring it back; D's files go after that.
+- **Then only answered or handled names:** an `rsp-`, a `req-`/`go-` whose `rsp-` is listed, or one the probe has
+  remembered (answered, rejected, expired, superseded).
+- **An unanswered, unremembered `req-` or `go-` of another session is never deleted**, paired or not: it may be a put in
+  progress, a `hello` the app still has to answer (a stale hello is answered once), or the handover to a new server whose
+  `hello` is being written while the last pending request of the old one is accepted. (A lone half of a dead session's put
+  therefore stays; it only costs a scan slot, and a full scan table never lets such names or answers hide a `hello`.)
+
+At most 8 deletions per accepted request; the rest is done at the next one. A `hush` does its clean-up before its check
+(nothing may follow the hush); every other command after its answer. `.tmp` files are removed at the first listing after
+start and before every answer. It deletes nothing else, and creates nothing outside the folder.
+
+## Boot fields
+
+`mcpprobe_boot_fields()` returns these `key=value` lines (no `build_id`, no blank line) for an app's own boot block:
+
+```
+mcpprobe_build_id_addr=0x<8 hex>
+mcpprobe_mailbox_addr=0x<8 hex>
+mcpprobe_abi=1.0
+mcpprobe_nonce=<8 hex>
+mcpprobe_poll_ms=<decimal>
+```
+
+An app without a boot block gets the probe's own at the first `mcpprobe_start`: `build_id=<id>`, those five lines and a
+blank line, appended to `<folder>/boot.txt`. `mcpprobe_build_id` lives in `.rodata` (the app's Makefile defines it in
+`build/build_id.c`), because the server reads the id from the ELF's contents.
+
+## Golden files
+
+`tests/golden/` (frozen): `header`, `counters`, `pub`, `request-hello`, `request-hush`, `marker-names`, `response-hush`,
+`response-reset`, each plain hex. `tests/test_golden.c` checks each: built from field values and compared byte for byte,
+parsed back, and (the two answers) produced by the core itself from the golden requests with the plan's clock.

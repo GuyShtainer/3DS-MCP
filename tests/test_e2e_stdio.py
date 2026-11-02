@@ -10,7 +10,7 @@ from pathlib import Path
 import anyio
 import pytest
 
-from tests.fakes.e2e import EDGES, calibration_toml, data_of, e2e_server, write_state
+from tests.fakes.e2e import EDGES, FLAGS, PROBE_FLAGS, calibration_toml, data_of, e2e_server, write_state
 from tests.test_install_cia import TEST_TITLE, build_cia
 from threeds_mcp.config import state_dir
 from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
@@ -47,8 +47,11 @@ def write_save_app() -> None:
     (folder / "saveapp.toml").write_text(SAVE_MANIFEST, encoding="utf-8")
 
 
+PROBE_CALIBRATION = dict(flags=FLAGS + PROBE_FLAGS, extra_params="probe_frame_max_s = 120\n", halt_budget_s=1.0)  # a bottom frame needs 118 s; the 4 KiB ring read needs 0.55 s of halt
+
+
 async def test_every_console_tool_once_over_stdio(isolated_env):
-    write_state(calibration=calibration_toml())
+    write_state(calibration=calibration_toml(**PROBE_CALIBRATION))
     write_save_app()
     async with e2e_server() as rig:
         rig.vfile.files[SAVE_PATH] = SAVE_BYTES
@@ -62,6 +65,22 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         started = await rig.call("n3ds_run_start", label="e2e")
         assert started.startswith("OK"), started
         folder = data_of(started)["folder"]
+        # Phase 3: the test app's manifest has `probe`, so a boot-file read (n3ds_context, n3ds_read, n3ds_peek) waits for a
+        # `hello` in the running pid. The first probe call is that hello; every probe tool is then called once.
+        text = await rig.call("n3ds_probe_status", app="testapp")
+        status_data = data_of(text)
+        assert text.startswith("OK") and status_data["abi"] == "1.0" and "ready" in status_data["state"], text
+        assert [cmd for cmd, _, _ in rig.probe.accepted] == [0], rig.probe.accepted  # no fit yet: the hello alone answers `status`
+        text = await rig.call("n3ds_probe_counters", app="testapp", reset_max=True)
+        assert text.startswith("OK") and data_of(text)["max_epoch_after_reset"] == 1, text
+        text = await rig.call("n3ds_probe_log", app="testapp")
+        assert text.startswith("OK") and data_of(text)["lines"], text
+        text = await rig.call("n3ds_probe_frame", app="testapp", screen="bottom")
+        assert text.startswith("OK") and '"width": 320' in text and Path(data_of(text)["png"]).read_bytes()[:4] == b"\x89PNG", text
+        for what in ("status", "counters", "log"):
+            text = await rig.call("n3ds_probe_mem", app="testapp", what=what)
+            assert text.startswith("OK") and "from memory" in text, (what, text)
+        assert "probe line two" in text
         text = await rig.call("n3ds_context", name="test_app")
         assert text.startswith("OK") and "g_frame" in text, text
         text = await rig.call("n3ds_ir_health")
@@ -78,6 +97,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and "0MCPTEST" in text and "ftpd" in text, text
         text = await rig.call("n3ds_read", target="testapp", symbol="g_frame", length=4)
         assert text.startswith("OK") and "u32_le" in text, text
+        text = await rig.call("n3ds_peek", app="testapp", names=["g_frame", "g_ms"])  # Phase 3 H2: typed reads by name (review M4)
+        assert text.startswith("OK") and "g_frame" in text and "g_ms" in text, text
         assert (await rig.call("n3ds_clock_refresh")).startswith("OK")
         text = await rig.call("n3ds_exists", path=EDGES)
         assert text.startswith("OK") and "true" in text, text
@@ -113,6 +134,11 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK"), text
         text = await rig.call("n3ds_home")
         assert text.startswith("OK"), text
+        text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us
+        assert text.startswith("OK") and data_of(text)["seconds"] == 1, text
+        for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]})):
+            text = await rig.call(tool, **args)  # the server's own window refuses, before any packet
+            assert text.startswith("REFUSED probe_hushed"), (tool, text)
         assert (await rig.call("n3ds_neutral")).startswith("OK")
         assert (await rig.call("n3ds_stop")).startswith("OK")
         text = await rig.call("n3ds_run_end", verdict="UNPROVEN", note="e2e")

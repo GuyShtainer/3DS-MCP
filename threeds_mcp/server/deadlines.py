@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 LEASE_MARGIN_S = 2.0
 INPUT_MARGIN_S = 2.0
@@ -81,6 +82,47 @@ def save_copy_deadline_s(total_bytes: int, cap_bytes: int, file_count: int) -> f
 def save_copy_budget(total_bytes: int, cap_bytes: int, file_count: int) -> ToolBudget:
     """The ``n3ds_save_copy`` row: the deadline above, the lease that plus 2 s."""
     return ToolBudget.of(save_copy_deadline_s(total_bytes, cap_bytes, file_count))
+
+
+# ---- Phase 3 (PLAN 5, "Deadlines - one formula"): the probe tools. The arithmetic lives next to the protocol it prices
+# (``appprobe.service.files_deadline_s`` over ``Timing``; ``appprobe.tools.memory_deadline_s``); these rows are the ONE place the
+# tools take their budget from, and ``PROBE_FRAME_TOO_SLOW`` compares the very same number with ``probe_frame_max_s``.
+# The imports are deferred: ``appprobe`` imports this module.
+def probe_state_budget(cal: Any, service: Any, app: Any, *, reset: bool = False) -> ToolBudget:
+    """``n3ds_probe_status`` / ``_counters`` / ``_log``: the ``hello``, a ``state`` of the app's cached log size, and with
+    ``reset`` the extra ``reset`` request. An unknown app gets the default log size (the body then REFUSES)."""
+    from threeds_mcp.appprobe.request import CMD_STATE  # noqa: PLC0415
+    from threeds_mcp.appprobe.service import files_deadline_s  # noqa: PLC0415
+    from threeds_mcp.appprobe.transport_files import Timing  # noqa: PLC0415
+
+    log_bytes = service.cached_log_bytes(str(app))
+    return ToolBudget.of(files_deadline_s(Timing.of(cal), CMD_STATE, log_bytes=log_bytes, reset=reset))
+
+
+def probe_frame_budget(cal: Any, service: Any, app: Any) -> ToolBudget:
+    """``n3ds_probe_frame``: the ``hello`` and a ``frame`` of the app's capacity (a bottom RGB565 frame is 118 s at the defaults)."""
+    from threeds_mcp.appprobe.request import CMD_FRAME  # noqa: PLC0415
+    from threeds_mcp.appprobe.service import files_deadline_s, frame_estimate_bytes  # noqa: PLC0415
+    from threeds_mcp.appprobe.transport_files import Timing  # noqa: PLC0415
+
+    frame_bytes = frame_estimate_bytes(service.frame_capacity(str(app)))
+    return ToolBudget.of(files_deadline_s(Timing.of(cal), CMD_FRAME, frame_bytes=frame_bytes))
+
+
+def probe_hush_budget(cal: Any) -> ToolBudget:
+    """``n3ds_probe_hush``: the ``hello`` and a ``hush`` request."""
+    from threeds_mcp.appprobe.request import CMD_HUSH  # noqa: PLC0415
+    from threeds_mcp.appprobe.service import files_deadline_s  # noqa: PLC0415
+    from threeds_mcp.appprobe.transport_files import Timing  # noqa: PLC0415
+
+    return ToolBudget.of(files_deadline_s(Timing.of(cal), CMD_HUSH))
+
+
+def probe_memory_budget(cal: Any, service: Any, what: str, app: Any) -> ToolBudget:
+    """``n3ds_probe_mem``: 10 s + the GDB reads + one boot get (``memory_deadline_s``)."""
+    from threeds_mcp.appprobe.tools import memory_deadline_s  # noqa: PLC0415
+
+    return ToolBudget.of(memory_deadline_s(cal, what, service.cached_log_bytes(str(app))))
 
 
 LOCAL_BUDGET = ToolBudget(LOCAL_DEADLINE_S, 0.0)

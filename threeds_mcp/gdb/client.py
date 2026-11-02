@@ -23,6 +23,7 @@ One control connection, serialised by a lock. The vFile port belongs to lane F; 
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Awaitable, Callable
@@ -49,6 +50,7 @@ from threeds_mcp.gdb.rsp import (
     parse_processes,
     stop_signal,
 )
+from threeds_mcp.manifests.boot import boot_path, process_key
 from threeds_mcp.server.facade import (
     CalibrationFacade,
     ClockFacade,
@@ -140,9 +142,24 @@ class ReadStamp:
     halt_s: float
 
 
+LOG = logging.getLogger(__name__)
 Connector = Callable[[str, int], Awaitable[anyio.abc.ByteStream]]
 EventHook = Callable[[str, str], None]  # (event, manifest name): "link_lost" / "process_changing" (wiring)
 BootHook = Callable[[str, str], None]  # (manifest name, boot.txt text): the wiring refreshes the readable regions
+ProcessesHook = Callable[[list[ProcessInfo]], object]  # every ``osdata`` process list the client reads (the wiring: hush entries)
+HelloSeen = Callable[[Manifest, int], bool]  # (manifest, pid): a probe ``hello`` was answered in that pid (PLAN 3.8, m13(a))
+
+
+def _in_probe_tree(path: str) -> bool:
+    """Is ``path`` inside the probe tree, by the files policy's own test (canonical form, case-insensitive; RECHECK Rm5)? A path
+    that does not canonicalize is not (the generic ``get`` then refuses it with its own reason)."""
+    from threeds_mcp.files.paths import PathError, canonical  # noqa: PLC0415 - deferred: the files package imports the server package
+    from threeds_mcp.files.policy import in_probe_tree  # noqa: PLC0415
+
+    try:
+        return in_probe_tree(canonical(path))
+    except PathError:
+        return False
 
 
 async def _tcp_connect(host: str, port: int) -> anyio.abc.ByteStream:
@@ -172,8 +189,12 @@ class GdbClient:
         connector: Connector | None = None,
         on_event: EventHook | None = None,
         on_boot: BootHook | None = None,
+        hello_seen: HelloSeen | None = None,
+        on_processes: ProcessesHook | None = None,
     ) -> None:
         self._host = host
+        self._hello_seen = hello_seen  # wired by the main loop from appprobe (gdb/ imports nothing from appprobe/)
+        self._on_processes = on_processes  # same: ``ProbeService.note_processes`` drops hush entries of pids that are gone
         self._on_event = on_event
         self._on_boot = on_boot
         self._port = port
@@ -317,7 +338,9 @@ class GdbClient:
             conn = await self._ensure()
             try:
                 text = await conn.osdata("processes", self._rsp_timeout)
-                return conn, [ProcessInfo(pid, name) for pid, name in parse_processes(text)]
+                found = [ProcessInfo(pid, name) for pid, name in parse_processes(text)]
+                self._note_processes(found)
+                return conn, found
             except (RspError, OSError) as exc:
                 await self._drop()
                 if reused and attempt == 1:
@@ -325,6 +348,15 @@ class GdbClient:
                 if not (reused and attempt == 1):
                     raise GdbError(f"osdata failed: {exc}") from exc
         raise GdbError("osdata failed")  # pragma: no cover - the loop always returns or raises
+
+    def _note_processes(self, found: list[ProcessInfo]) -> None:
+        """Tell the wiring about a process list just read. A hook that fails must never fail the read (it only prunes records)."""
+        if self._on_processes is None:
+            return
+        try:
+            self._on_processes(found)
+        except Exception:  # noqa: BLE001 - bookkeeping: logged, never raised into a tool
+            LOG.exception("the process-list hook failed")
 
     # ---- facade: check, last_luma, processes ----------------------------------------------------------
     def last_luma(self) -> LumaInfo | None:
@@ -351,18 +383,42 @@ class GdbClient:
 
     # ---- boot.txt, symbols ---------------------------------------------------------------------------
     async def _boot(self, manifest: Manifest) -> BootBlock:
-        path = next((p for p in manifest.logs if p.endswith("/boot.txt")), None)
+        return (await self._boot_text(manifest))[0]
+
+    async def _boot_text(self, manifest: Manifest) -> tuple[BootBlock, str]:
+        """(the last boot block, the boot file text it came from): no shared attribute is read between awaits."""
+        path = boot_path(manifest)
         if path is None:
             raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} lists no boot.txt")
+        in_probe = _in_probe_tree(path)
+        if in_probe:  # path-based, whatever the flags (review M2): a boot file the app owns keeps Phase 1's rules
+            await self._require_hello(manifest)
         try:
-            text = (await self._files.get(path)).decode(errors="replace")
+            raw = await (self._files.get_probe_answer(path, proc8=manifest.process_name[:8]) if in_probe else self._files.get(path))  # type: ignore[attr-defined]
+            text = raw.decode(errors="replace")
         except (OSError, KeyError, ValueError) as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"cannot read {path}: {type(exc).__name__}") from exc
         if "\n" not in text:
             raise GdbError(f"{path} has no complete (newline-terminated) line: the app may be mid-write, try again")
         if self._on_boot is not None:
             self._on_boot(manifest.name, text)  # the manifest registry re-resolves the regions from this boot.txt
-        return parse_last_block(text)
+        return parse_last_block(text), text
+
+    async def _require_hello(self, manifest: Manifest) -> None:
+        """A boot file inside the probe tree (``sdmc:/3ds-mcp/probe/``: the probe's own append at ``mcpprobe_start``) is read
+        only after a ``hello`` was answered in the running pid (that proves ``mcpprobe_start`` ran, i.e. the app closed its
+        boot block; PLAN 3.8). The rule depends on the PATH, never on the flags: with the probe flags off no hello can have
+        been answered, so such a read is REFUSED PROBE_ABSENT (fail closed). A boot file the app owns, outside the probe
+        tree (the test app's ``sdmc:/3ds-mcp/testapp/boot.txt``), is read as in Phase 1."""
+        found = await self.processes()
+        pids = [p.pid for p in found if process_key(p.name) == process_key(manifest.process_name)]
+        if self._hello_seen is None or len(pids) != 1 or not self._hello_seen(manifest, pids[0]):
+            raise Refused(Reason.PROBE_ABSENT, "no `hello` answered in this pid yet: the boot block may still be open")
+
+    async def read_boot(self, target: str) -> tuple[BootBlock, str]:
+        """(the last boot block, the boot file text) of manifest process ``target``: one read; appprobe and ``n3ds_peek``
+        pass the block on, appprobe also reads the ``mcpprobe_*`` lines from the text."""
+        return await self._boot_text(self.resolve_target(target))
 
     @staticmethod
     def _in_regions(manifest: Manifest, address: int, length: int) -> bool:
@@ -431,6 +487,33 @@ class GdbClient:
         manifest = self.resolve_target(target)  # again: reading boot.txt refreshed the readable regions (wiring)
         address = self._address(manifest, boot, where, length)
         return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget)
+
+    async def read_symbol_span(
+        self, target: str, symbol: str, offset: int, length: int, *, boot: BootBlock | None = None
+    ) -> bytes:
+        """``length`` bytes at ``offset`` into manifest symbol ``symbol`` of ``target``, with every check ``read`` makes,
+        per chunk of at most ``MAX_READ_BYTES`` (PLAN 3.5): the ``gdb_attach`` flag, the halt budget, the region and
+        the build id. Adds no address of its own: base = the symbol's address in the boot block. ``Refused`` for a
+        symbol the manifest does not declare with a size, a span past that size, or a span outside the regions."""
+        manifest = self.resolve_target(target)
+        self._require_flag("gdb_attach")
+        declared = next((d for d in getattr(manifest, "symbols", ()) if d.name == symbol), None)
+        if declared is None or not declared.size:
+            raise Refused(Reason.BAD_ARGUMENT, f"{symbol!r} is not a manifest symbol with a declared size")
+        if offset < 0 or length < 1 or offset + length > declared.size:
+            raise Refused(Reason.BAD_ARGUMENT, f"{symbol} span {offset}+{length} lies outside its declared size {declared.size}")
+        boot = boot or await self._boot(manifest)
+        manifest = self.resolve_target(target)  # again: reading the boot file refreshed the readable regions (wiring)
+        if symbol not in boot.addresses:
+            raise Refused(Reason.BAD_ARGUMENT, f"unknown symbol {symbol!r} (not in the last boot block)")
+        out = b""
+        while len(out) < length:
+            chunk = min(length - len(out), MAX_READ_BYTES)
+            build = self._build_check(manifest, boot)
+            budget = self._halt_budget(chunk, build_read=build is not None)
+            address = self._address(manifest, boot, boot.addresses[symbol] + offset + len(out), chunk)
+            out += await self._read_checked(manifest, address, chunk, build, budget)
+        return out
 
     async def _read_checked(
         self, manifest: Manifest, address: int, length: int, build: tuple[int, bytes] | None, budget: float
