@@ -101,12 +101,16 @@ def stop_signal(reply: bytes) -> int | None:
     return int(reply[1:3], 16)
 
 
+_STOP_EXPECTING = (b"?", b"vAttach", b"vRun", b"c", b"s", b"vCont")  # requests whose reply is a stop reply
+
+
 class RspStream:
     """One TCP connection to a Luma GDB port with request/response calls, each under a deadline."""
 
     def __init__(self, stream: anyio.abc.ByteStream) -> None:
         self._stream = stream
         self._buffer = b""
+        self._early: bytes | None = None
         self.requests = 0
         self.pending = False  # True while a request has no complete reply yet
         self.attached_pid: int | None = None  # the displayed pid this connection attached or launched: `D;pid` and `vKill;pid` need it (debug.c:155-204)
@@ -188,22 +192,40 @@ class RspStream:
 
     async def _recv_payload(self) -> bytes:
         """Read one reply packet (verified, never acked), return it still escaped; stray acks are skipped."""
+        if self._early is not None:  # a reply that came without a '+' (see _read_ack)
+            early, self._early = self._early, None
+            return early
         while True:
             kind, data = await self._next()
             if kind == "packet":
                 return data
 
-    async def _read_ack(self) -> None:
-        """Wait for ``+``; a packet before the ack is a stop reply (the target stopped by itself) or a protocol error."""
+    async def _read_ack(self, *, reply_ok: bool = False, stop_ok: bool = False) -> None:
+        """Wait for the stub's ``+``, which is OPTIONAL: Luma's noAckSent survives a close (server.c:181-215), so a context can
+        already be in NoAck mode on a fresh connection and answer with no ``+`` at all (R4-M1).
+
+        A ``$`` in the ack slot is then the reply itself (kept for ``_recv_payload``) when ``reply_ok``; a stop reply there is
+        the target stopping by itself unless the request wanted one (``stop_ok``); anything else is a protocol error.
+        """
         while True:
-            kind, data = await self._next()
-            if kind == "packet":
-                if is_stop_reply(data):
+            buf = self._buffer
+            while buf and buf[0] not in (0x2B, 0x2D, 0x24):  # junk before an ack or a '$'
+                buf = buf[1:]
+            self._buffer = buf
+            if buf and buf[0] == 0x24:
+                kind, data = await self._next()
+                if is_stop_reply(data) and not stop_ok:
                     raise RspUnexpectedStop(data)
-                raise RspError(f"packet {data[:40]!r} where an ack belongs")
-            if data == b"-":
-                raise RspError("stub asked for a resend (NAK)")
-            return
+                if not reply_ok:
+                    raise RspError(f"packet {data[:40]!r} where an ack belongs")
+                self._early = data
+                return
+            if buf:
+                self._buffer = buf[1:]
+                if buf[:1] == b"-":
+                    raise RspError("stub asked for a resend (NAK)")
+                return
+            await self._fill()
 
     # ---- calls -----------------------------------------------------------------------------
     async def transact(self, payload: bytes | str, timeout: float) -> bytes:
@@ -218,7 +240,7 @@ class RspStream:
                 self.pending = True
                 await self._send_raw(frame(data))
                 self.requests += 1
-                await self._read_ack()
+                await self._read_ack(reply_ok=True, stop_ok=data.startswith(_STOP_EXPECTING))
                 reply = await self._recv_payload()
                 self.pending = False
                 return reply

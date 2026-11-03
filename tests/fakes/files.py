@@ -158,6 +158,7 @@ class FakeVFileStub:
 
     def _serve(self, conn: socket.socket) -> None:
         state: dict = {"opens": 0, "fds": {}, "next_fd": 3, "stat": set()}
+        ctx = self.loop.take_context()  # server.c:240-252: the lowest free context; its noAckSent is whatever the last owner left
         if self.selected:
             self.attached_now += 1
             state["holds"] = True
@@ -203,12 +204,12 @@ class FakeVFileStub:
                     continue
                 if not state.get("noack"):
                     conn.sendall(b"+")  # net.c:243-251
-                if state.pop("noack_sent", False):
+                if self.loop.noack_sent.pop(ctx, False):
                     state["noack"] = True  # net.c:253-257: NoAck starts after the packet that FOLLOWS QStartNoAckMode
                 self.loop.release()  # the packet is read and acked; Luma's thread is free to serve other ports
                 held = False
                 if payload == b"QStartNoAckMode":  # query.c:115-119
-                    state["noack_sent"] = True
+                    self.loop.noack_sent[ctx] = True
                     self.noack_requests += 1
                     conn.sendall(frame(b"OK"))
                     continue
@@ -233,6 +234,7 @@ class FakeVFileStub:
         except (OSError, ValueError):
             return
         finally:
+            self.loop.free_context(ctx)  # noAckSent stays with the context (server.c:181-215)
             if held:
                 self.loop.release()
             if state.get("holds"):

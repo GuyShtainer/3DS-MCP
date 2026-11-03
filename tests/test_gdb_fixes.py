@@ -299,12 +299,28 @@ async def test_a_stop_packet_where_the_ack_belongs_is_surfaced_not_skipped():
     assert caught.value.reply == b"T0b"
 
 
-async def test_any_other_packet_before_the_ack_is_a_protocol_error():
+async def test_a_reply_with_no_ack_is_taken_as_the_reply():
+    # R4-M1: Luma's '+' is optional (a context can already be in NoAck mode from a closed connection, server.c:181-215)
+    stream = Scripted()
+    rsp = RspStream(stream)  # type: ignore[arg-type]
+    stream.feed(frame(b"OK"))
+    assert await rsp.transact("x", 1.0) == b"OK"
+
+
+async def test_a_packet_where_only_an_ack_may_come_is_a_protocol_error():
     stream = Scripted()
     rsp = RspStream(stream)  # type: ignore[arg-type]
     stream.feed(frame(b"OK"))
     with pytest.raises(RspError):
-        await rsp.transact("x", 1.0)
+        await rsp.send_only("c", 1.0)
+
+
+async def test_a_stop_reply_with_no_ack_to_a_request_that_wants_none_is_unexpected():
+    stream = Scripted()
+    rsp = RspStream(stream)  # type: ignore[arg-type]
+    stream.feed(frame(b"T0b"))
+    with pytest.raises(RspUnexpectedStop):
+        await rsp.transact("qSupported", 1.0)
 
 
 async def test_bytes_after_a_packet_are_kept_for_the_next_one():

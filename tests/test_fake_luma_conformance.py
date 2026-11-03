@@ -386,3 +386,88 @@ async def test_luma_debug_c_173_k_has_no_reply_and_vkill_answers_ok():
     async with stub.serving():
         got = await _gdb_exchange(stub.port, [b"qSupported:multiprocess+", b"!", b"vAttach;2a", b"vKill;2a"])
     assert got[3] == b"OK" and stub.count("kill") == 1
+
+
+# ---- R4: noAckSent survives a close (server.c:181-215); m after a detach is E0e (gdb.c:156-157, mem.c:179-181) -----------------
+def _wait_contexts_free(loop: LumaSocketThread) -> None:
+    import time as _time
+    deadline = _time.monotonic() + 3.0
+    while loop._busy and _time.monotonic() < deadline:  # the stub notices the close on its own thread
+        _time.sleep(0.01)
+    assert not loop._busy
+
+
+def _leave_noack_pending(stub: FakeVFileStub) -> None:
+    """A connection whose LAST packet is QStartNoAckMode, then closes: query.c:115-119 leaves noAckSent set on its context."""
+    sock = stub.connect("127.0.0.1", 0, 5.0)
+    try:
+        sock.sendall(frame(b"QStartNoAckMode"))
+        assert b"OK" in _read_reply(sock)
+    finally:
+        sock.close()
+    _wait_contexts_free(stub.loop)
+
+
+def test_luma_server_c_181_noacksent_survives_the_close_and_the_next_connection_gets_one_ack_then_none():
+    stub = FakeVFileStub({PATH: b"x"})
+    try:
+        _leave_noack_pending(stub)
+        sock = stub.connect("127.0.0.1", 0, 5.0)  # the lowest free context: the same one
+        try:
+            sock.sendall(frame(b"?"))
+            assert _read_reply(sock).startswith(b"+")  # net.c:243-251: the first packet is acked, net.c:253-257 turns NoAck on
+            sock.sendall(frame(b"?"))
+            second = _read_reply(sock)
+            assert second.startswith(b"$"), second  # no '+' from the second packet on
+        finally:
+            sock.close()
+    finally:
+        stub.close()
+
+
+def test_the_vfile_client_survives_a_context_left_in_noack_and_re_arms_nothing_it_cannot_read():
+    # R4-M1: with a required '+' the QStartNoAckMode reply was swallowed by the ack hunt and the read timed out, every time.
+    stub = FakeVFileStub({PATH: b"abc*def"})
+    try:
+        _leave_noack_pending(stub)
+        for _ in range(2):  # the client's own QStartNoAckMode re-arms the flag on close: the second run meets it again
+            c = VFileClient("127.0.0.1", connect=stub.connect, pause_s=0.0, timeout=2.0)
+            assert c.read_file(PATH, meter) == b"abc*def"
+            c.close()
+            _wait_contexts_free(stub.loop)
+    finally:
+        stub.close()
+
+
+@pytest.mark.anyio
+async def test_a_gdb_client_and_a_vfile_client_both_work_after_a_connection_closed_right_after_qstartnoackmode():
+    from threeds_mcp.gdb.rsp import RspStream
+    loop = LumaSocketThread()
+    vstub = FakeVFileStub({PATH: b"abc*def"}, loop=loop)
+    gstub = FakeRspStub(loop=loop)
+    try:
+        await anyio.to_thread.run_sync(_leave_noack_pending, vstub)
+        async with gstub.serving():
+            async with await anyio.connect_tcp("127.0.0.1", gstub.port) as stream:
+                rsp = RspStream(stream)
+                assert (await rsp.transact("qSupported:multiprocess+", 2.0)).startswith(b"PacketSize=400")
+                assert await rsp.transact("QStartNoAckMode", 2.0) == b"OK"
+                assert await rsp.transact("!", 2.0) == b"OK"
+            await anyio.to_thread.run_sync(_wait_contexts_free, loop)
+            c = VFileClient("127.0.0.1", connect=vstub.connect, pause_s=0.0, timeout=2.0)
+            assert await anyio.to_thread.run_sync(lambda: c.read_file(PATH, meter)) == b"abc*def"
+            c.close()
+    finally:
+        vstub.close()
+
+
+@pytest.mark.anyio
+async def test_luma_mem_c_179_m_with_nothing_attached_is_e0e_before_vattach_and_after_a_detach():
+    stub = FakeRspStub()
+    stub.memory[0x100000] = bytes(range(16))
+    async with stub.serving():
+        got = await _gdb_exchange(
+            stub.port, [b"qSupported:multiprocess+", b"!", b"m100000,4", b"vAttach;2a", b"m100000,4", b"D;2a", b"m100000,4"])
+    assert got[2] == b"E0e"  # never attached
+    assert got[4] == b"00010203"  # attached: answered
+    assert got[6] == b"E0e"  # gdb.c:156-157 the detach cleared the debug handle; mem.c:179-181

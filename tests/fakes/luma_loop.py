@@ -19,6 +19,21 @@ class LumaSocketThread:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        # Luma's contexts are shared by every port (server.c:240-252: the lowest free one). ``noack_sent`` is kept per context
+        # and is NOT reset when a connection closes (server.c:181-215); only net.c:274 clears it (R4-M1).
+        self.noack_sent: dict[int, bool] = {}
+        self._busy: set[int] = set()
+        self._ctx_lock = threading.Lock()
+
+    def take_context(self) -> int:
+        with self._ctx_lock:
+            ctx = next(i for i in range(len(self._busy) + 1) if i not in self._busy)
+            self._busy.add(ctx)
+            return ctx
+
+    def free_context(self, ctx: int) -> None:
+        with self._ctx_lock:
+            self._busy.discard(ctx)
 
     def acquire(self) -> None:
         self.lock.acquire()

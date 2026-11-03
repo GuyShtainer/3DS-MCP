@@ -182,7 +182,7 @@ class FakeRspStub:
         held: StubProcess | None = None
         status_replied = False
         noack = False
-        noack_sent = False
+        ctx = self.loop.take_context()  # server.c:240-252: lowest free
         has_loop = False  # holds Luma's one socket thread (luma_loop.py)
         buf = b""
         try:
@@ -208,13 +208,13 @@ class FakeRspStub:
                 buf = buf[end + 3 :]
                 if not noack:
                     await stream.send(b"+")
-                if noack_sent:
-                    noack, noack_sent = True, False
+                if self.loop.noack_sent.pop(ctx, False):
+                    noack = True
                 self.loop.release()
                 has_loop = False
                 self.log.append(payload.decode(errors="replace")[:60])
                 if payload == b"QStartNoAckMode":
-                    noack_sent = True
+                    self.loop.noack_sent[ctx] = True
                     await stream.send(frame(b"OK"))
                     continue
                 if self.selected:
@@ -233,6 +233,7 @@ class FakeRspStub:
                 if reply is not None:
                     await stream.send(frame(reply))
         finally:
+            self.loop.free_context(ctx)
             if has_loop:
                 self.loop.release()
 
@@ -293,6 +294,8 @@ class FakeRspStub:
             self.attached = None
             self.event("kill")
             return b"OK", None
+        if payload.startswith((b"m", b"M", b"X")) and self.attached is None:
+            return b"E0e", held  # gdb.c:156-157 a detach clears ctx->debug; mem.c:179-181 no handle -> E0e (EFAULT) (R4-B1)
         if payload.startswith(b"m"):
             return await self._memory(stream, payload), held
         return b"", held

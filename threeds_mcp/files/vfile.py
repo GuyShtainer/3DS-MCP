@@ -340,14 +340,19 @@ class VFileClient:
 
     def _receive(self, sock: socket.socket) -> bytes:
         """Read one reply packet (the stub's ack, then ``$..#xx``) and check it. Never acknowledges it (R3-B1)."""
+        first = b"" if self.no_ack else self._read(1)
         if not self.no_ack:
-            ack = self._read(1)
-            while ack not in (b"+", b"-"):
-                ack = self._read(1)
-            if ack == b"-":
+            # The '+' is optional (R4-M1): Luma's noAckSent survives a close (server.c:181-215), so a fresh connection can
+            # already be in NoAck mode from its second packet on. A '$' first means the reply came without an ack.
+            while first not in (b"+", b"-", b"$"):
+                first = self._read(1)
+            if first == b"-":
                 raise RspError("stub asked for a resend (NAK)")
-        while self._read(1) != b"$":  # in NoAck mode the first packet after QStartNoAckMode still carries one last '+' (net.c:270-274)
-            pass
+            if first == b"$":
+                self.no_ack = True
+        if first != b"$":
+            while self._read(1) != b"$":  # the first packet after QStartNoAckMode still carries one last '+' (net.c:270-274)
+                pass
         reply = self._read_until(0x23)
         wanted = int(self._read(2), 16)
         if checksum(reply) != wanted:

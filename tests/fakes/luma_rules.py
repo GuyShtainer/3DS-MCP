@@ -77,7 +77,7 @@ def wire_to_card(wire_path: str) -> str:
 def packet_fits(packet_from_dollar: bytes) -> bool:
     """net.c:228-232: the receive buffer is ``RECV_BUFFER`` bytes and the '#' must be in it, else the packet is "malformed" and
     the connection is dropped. ``packet_from_dollar`` starts at the '$'; the first raw '#' ends the payload."""
-    return packet_from_dollar.index(b"#") < RECV_BUFFER
+    return packet_from_dollar.index(b"#") + 3 <= RECV_BUFFER  # net.c:242: the two checksum digits are read into the same buffer (R4-m2)
 
 
 # ---- R3 rules (Luma v13.4 net.c / debug.c / query.c / server.c) ------------------------------------------------------------
