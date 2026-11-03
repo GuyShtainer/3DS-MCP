@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import anyio
 import anyio.abc
 
+from tests.fakes.luma_loop import LumaSocketThread
 from threeds_mcp.gdb.rsp import escape, frame
 from threeds_mcp.server.facade import LumaCheck, LumaInfo, ProcessInfo
 
@@ -69,7 +70,9 @@ class FakeRspStub:
     attach / resume / close story with ``anyio`` times, for the halt-budget and resume assertions.
     """
 
-    def __init__(self, *, luma: str = "Luma3DS v13.4", app_name: str = "0MCPTEST") -> None:
+    def __init__(self, *, luma: str = "Luma3DS v13.4", app_name: str = "0MCPTEST", loop: LumaSocketThread | None = None) -> None:
+        self.loop = loop or LumaSocketThread()  # Luma's one socket thread; share it with the vFile stub to model the pin
+        self._multiprocess: set[int] = set()  # streams that sent qSupported with multiprocess+ (debug.c:155-171)
         self.luma = luma
         self.app_name = app_name
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
@@ -78,7 +81,7 @@ class FakeRspStub:
         self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
         self.frame_ticks = False  # every read of the g_frame word (0x100000) advances it by one
         self.crash_reply: bytes | None = None
-        self.vrun_reply = b"S05"
+        self.vrun_reply: bytes | None = None  # None: a T05 naming the new process (debug.c:335, thread.c:105)
         self.log: list[str] = []
         self.events: list[tuple[str, float]] = []
         self.connections = 0
@@ -165,39 +168,73 @@ class FakeRspStub:
                 self._attached_by = None
                 self.event("resumed_on_close")
             self.event("closed")
+            self._multiprocess.discard(id(stream))
             if stream in self._streams:
                 self._streams.remove(stream)
             with anyio.CancelScope(shield=True):
                 await stream.aclose()
 
+    async def _acquire(self) -> None:
+        while not self.loop.acquire_nowait():
+            await anyio.sleep(0.005)
+
     async def _serve(self, stream: anyio.abc.ByteStream, incoming) -> None:
         held: StubProcess | None = None
         status_replied = False
+        noack = False
+        noack_sent = False
+        has_loop = False  # holds Luma's one socket thread (luma_loop.py)
         buf = b""
-        while True:
-            while b"$" not in buf or b"#" not in buf[buf.index(b"$") :] or len(buf) < buf.index(b"#") + 3:
-                buf += await incoming.receive()
-            start = buf.index(b"$")
-            end = buf.index(b"#", start)
-            payload = buf[start + 1 : end]
-            buf = buf[end + 3 :]
-            await stream.send(b"+")
-            self.log.append(payload.decode(errors="replace")[:60])
-            if self.selected:
-                if payload == b"?" and not status_replied:
-                    status_replied = True
-                    await stream.send(frame(b"T05thread:p2a.2a;"))
-                else:
-                    self.violations.append(payload.decode(errors="replace")[:60])
-                continue
-            if payload == b"?" and self.status_raw is not None and not self.selected:
-                for chunk in self.status_raw:
-                    await stream.send(chunk)
-                    await anyio.sleep(0.01)
-                continue
-            reply, held = await self._answer(stream, payload, held)
-            if reply is not None:
-                await stream.send(frame(reply))
+        try:
+            while True:
+                if not buf:
+                    buf += await incoming.receive()
+                if not has_loop:
+                    await self._acquire()
+                    has_loop = True
+                if buf[:1] == b"+":  # net.c:194-213
+                    if noack:
+                        return  # net.c:197-198
+                    buf = buf[1:]
+                    continue  # consumed; with nothing behind it Luma blocks on this socket holding the thread
+                if buf[:1] == b"-":
+                    buf = buf[1:]
+                    continue
+                while b"$" not in buf or b"#" not in buf[buf.index(b"$") :] or len(buf) < buf.index(b"#") + 3:
+                    buf += await incoming.receive()
+                start = buf.index(b"$")
+                end = buf.index(b"#", start)
+                payload = buf[start + 1 : end]
+                buf = buf[end + 3 :]
+                if not noack:
+                    await stream.send(b"+")
+                if noack_sent:
+                    noack, noack_sent = True, False
+                self.loop.release()
+                has_loop = False
+                self.log.append(payload.decode(errors="replace")[:60])
+                if payload == b"QStartNoAckMode":
+                    noack_sent = True
+                    await stream.send(frame(b"OK"))
+                    continue
+                if self.selected:
+                    if payload == b"?" and not status_replied:
+                        status_replied = True
+                        await stream.send(frame(b"T05thread:p2a.2a;"))
+                    else:
+                        self.violations.append(payload.decode(errors="replace")[:60])
+                    continue
+                if payload == b"?" and self.status_raw is not None and not self.selected:
+                    for chunk in self.status_raw:
+                        await stream.send(chunk)
+                        await anyio.sleep(0.01)
+                    continue
+                reply, held = await self._answer(stream, payload, held)
+                if reply is not None:
+                    await stream.send(frame(reply))
+        finally:
+            if has_loop:
+                self.loop.release()
 
     async def _answer(
         self, stream: anyio.abc.ByteStream, payload: bytes, held: StubProcess | None
@@ -205,6 +242,8 @@ class FakeRspStub:
         if payload == b"?":
             return self.status_reply, held
         if payload.startswith(b"qSupported"):
+            if b"multiprocess+" in payload:
+                self._multiprocess.add(id(stream))
             return b"PacketSize=400;qXfer:osdata:read+;multiprocess+;swbreak+", held
         if payload == b"!":
             return b"OK", held
@@ -228,17 +267,29 @@ class FakeRspStub:
             self.attached = target
             self._attached_by = stream
             self.event("attach")
-            return self.vrun_reply, target
+            return (self.vrun_reply if self.vrun_reply is not None else b"T05thread:p%x.%x;" % (target.pid, target.pid)), target
         if payload == b"c":
             self.event("continue")
             return None, held
-        if payload == b"D":
+        if payload == b"D" or payload.startswith(b"D;"):
+            if id(stream) in self._multiprocess:  # debug.c:155-165
+                if not payload.startswith(b"D;"):
+                    return b"E8a", held  # EILSEQ: a bare D is refused and NOTHING is detached
+                if held is not None and int(payload[2:].decode(), 16) != held.pid:  # (a scripted vRun may leave no held process)
+                    return b"E01", held  # EPERM
             self.attached = None
             self.event("detach")
             return b"OK", None
-        if payload == b"k":
+        if payload == b"k":  # debug.c:173-181: kills and sends NO reply
             if held is not None:
                 self.processes = [p for p in self.processes if p is not held]
+            self.attached = None
+            self.event("kill")
+            return None, None
+        if payload.startswith(b"vKill;"):  # debug.c:183-204: OK after the pid check
+            if held is None or int(payload[6:].decode(), 16) != held.pid:
+                return b"E01", held
+            self.processes = [p for p in self.processes if p is not held]
             self.attached = None
             self.event("kill")
             return b"OK", None

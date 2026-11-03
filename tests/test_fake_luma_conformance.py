@@ -223,3 +223,166 @@ def test_readback_tolerates_only_a_missing_final_escapable_byte():
     assert readback_matches(b"ab*", b"ab") == (True, True)
     assert readback_matches(b"abc", b"ab") == (False, False)
     assert readback_matches(b"ab*", b"xb") == (False, False)
+
+
+# ---- R3: the one socket thread, no acks from the client, D;pid, vKill, the pwrite bound ----------------------------------
+import socket as _socket
+import threading as _threading
+
+import anyio
+
+from tests.fakes.gdb import FakeRspStub
+from tests.fakes.luma_loop import LumaSocketThread
+from threeds_mcp.files.vfile import checksum
+
+
+def _read_reply(sock: _socket.socket, timeout: float = 2.0) -> bytes:
+    sock.settimeout(timeout)
+    data = b""
+    while b"#" not in data or len(data) < data.index(b"#") + 3:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return b"<closed>"
+        data += chunk
+    return data
+
+
+def test_luma_net_c_194_213_a_lone_plus_pins_the_single_socket_thread():
+    # net.c:194-213 + server.c: one thread; a lone '+' makes it block on that socket until the same client sends again
+    loop = LumaSocketThread()
+    a, b = FakeVFileStub({PATH: b"x"}, loop=loop), FakeVFileStub({PATH: b"x"}, loop=loop)
+    try:
+        s1 = a.connect("127.0.0.1", 0, 5.0)
+        s1.sendall(frame(b"?"))
+        assert b"W00" in _read_reply(s1)
+        s1.sendall(b"+")  # the lone ack
+        s2 = b.connect("127.0.0.1", 0, 0.5)
+        s2.sendall(frame(b"?"))
+        with pytest.raises(_socket.timeout):
+            _read_reply(s2, 0.5)  # starved while s1 holds the thread
+        s1.sendall(frame(b"?"))  # the same client sends again: the thread is free
+        assert b"W00" in _read_reply(s2, 3.0)
+        s1.close()
+        s2.close()
+    finally:
+        a.close()
+        b.close()
+
+
+def test_luma_net_c_197_a_plus_in_noack_mode_drops_the_connection(stub):
+    sock = stub.connect("127.0.0.1", 0, 5.0)
+    try:
+        sock.sendall(frame(b"QStartNoAckMode"))
+        assert b"OK" in _read_reply(sock)
+        sock.sendall(frame(b"?"))  # net.c:253-257: this one is still acked, then NoAck starts
+        assert _read_reply(sock).startswith(b"+")
+        sock.sendall(b"+")
+        sock.settimeout(2.0)
+        assert sock.recv(10) == b""  # dropped
+    finally:
+        sock.close()
+
+
+def test_the_vfile_client_never_sends_an_ack_and_negotiates_noack(stub):
+    sent: list[bytes] = []
+
+    def spy(host, port, timeout):
+        real = stub.connect(host, port, timeout)
+
+        class Spy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def sendall(self, data):
+                sent.append(bytes(data))
+                return real.sendall(data)
+
+        return Spy()
+
+    c = VFileClient("127.0.0.1", connect=spy, pause_s=0.0)
+    assert c.read_file(PATH, meter) == b"abc*def"
+    assert stub.noack_requests == 1 and c.no_ack
+    assert all(chunk.startswith(b"$") for chunk in sent), sent  # nothing but whole packets: no '+', no '-'
+
+
+def test_a_bad_checksum_from_the_stub_raises_and_sends_nothing(stub):
+    received: list[bytes] = []
+    a, b = _socket.socketpair()
+
+    def fake_luma():
+        try:
+            while True:
+                data = b.recv(4096)
+                if not data:
+                    return
+                received.append(data)
+                b.sendall(b"+$W00#00")  # wrong checksum on purpose (net.c:219-227 would otherwise get a '-' from a naive client)
+        except OSError:
+            return
+
+    _threading.Thread(target=fake_luma, daemon=True).start()
+    c = VFileClient("127.0.0.1", connect=lambda host, port, timeout: a, pause_s=0.0, timeout=2.0)
+    with pytest.raises(Exception, match="bad checksum"):
+        c.stat(PATH)
+    c.close()
+    b.close()
+    assert received and all(chunk.startswith(b"$") for chunk in received), received  # no '-' and no '+' ever
+
+
+def test_the_pwrite_bound_keeps_the_worst_packet_inside_the_receive_buffer():
+    # R3-m4, net.c:242: '#' and its 2 digits must fit the 1028-byte buffer (gdb.h:153)
+    assert PWRITE_ESCAPED_MAX == 980
+    assert luma.worst_pwrite_packet_size(PWRITE_ESCAPED_MAX) <= luma.RECV_BUFFER
+    assert luma.worst_pwrite_packet_size(PWRITE_ESCAPED_MAX) <= 1028
+    assert luma.worst_pwrite_packet_size(1001) > 1028  # the old bound counted the '#' but not its two checksum digits
+
+
+async def _gdb_exchange(port: int, payloads: list[bytes], wait: float = 1.0) -> list[bytes]:
+    out = []
+    async with await anyio.connect_tcp("127.0.0.1", port) as stream:
+        for payload in payloads:
+            await stream.send(frame(payload))
+            data = b""
+            with anyio.move_on_after(wait):
+                while data.count(b"#") < 1 or len(data) < data.index(b"#") + 3:
+                    data += await stream.receive(4096)
+            out.append(data[data.index(b"$") + 1:data.index(b"#")] if b"$" in data else b"<none>")
+    return out
+
+
+@pytest.mark.anyio
+async def test_a_vfile_session_gone_idle_does_not_starve_the_debugger_port(stub):
+    # R3-B1 end to end: net.c:194-213 + server.c. After a vFile read the client is idle; port 4000's qSupported must still answer.
+    loop = LumaSocketThread()
+    vstub = FakeVFileStub({PATH: b"abc*def"}, loop=loop)
+    gstub = FakeRspStub(loop=loop)
+    try:
+        c = VFileClient("127.0.0.1", connect=vstub.connect, pause_s=0.0)
+        await anyio.to_thread.run_sync(lambda: c.read_file(PATH, meter))  # the session now sits idle, connection still open
+        async with gstub.serving():
+            replies = await _gdb_exchange(gstub.port, [b"qSupported:multiprocess+"], wait=1.5)
+        assert replies[0].startswith(b"PacketSize=400"), replies
+        c.close()
+    finally:
+        vstub.close()
+
+
+@pytest.mark.anyio
+async def test_luma_debug_c_155_bare_d_after_multiprocess_is_refused_and_d_pid_detaches():
+    stub = FakeRspStub()
+    async with stub.serving():
+        got = await _gdb_exchange(stub.port, [b"qSupported:multiprocess+", b"!", b"vAttach;2a", b"D", b"D;2a"])
+    assert got[2:] == [b"S05", b"E8a", b"OK"]  # the bare D detached nothing: the D;pid did
+    assert stub.count("detach") == 1
+
+
+@pytest.mark.anyio
+async def test_luma_debug_c_173_k_has_no_reply_and_vkill_answers_ok():
+    stub = FakeRspStub()
+    async with stub.serving():
+        got = await _gdb_exchange(stub.port, [b"qSupported:multiprocess+", b"!", b"vAttach;2a", b"k"], wait=0.3)
+        assert got[3] == b"<none>" and stub.count("kill") == 1
+    stub = FakeRspStub()
+    async with stub.serving():
+        got = await _gdb_exchange(stub.port, [b"qSupported:multiprocess+", b"!", b"vAttach;2a", b"vKill;2a"])
+    assert got[3] == b"OK" and stub.count("kill") == 1

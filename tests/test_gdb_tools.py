@@ -103,7 +103,7 @@ async def test_crash_while_attached_latches_the_gate(isolated_env, tmp_path):
         assert list(tmp_path.glob("gdb-stop-reply-*.txt"))
         again = await h.text("n3ds_read", target="0MCPTEST", symbol="g_frame", length=8)
         assert "LATCH SET" in again  # later calls are refused behind the latch
-        assert g.stub.sent("k") == []
+        assert g.stub.sent("vKill") == []
 
 
 async def test_kill_and_launch_through_the_gate(isolated_env):
@@ -112,7 +112,7 @@ async def test_kill_and_launch_through_the_gate(isolated_env):
         g.stub.processes = [p for p in g.stub.processes if p.name != "0MCPTEST"]
         assert (await h.text("n3ds_launch")).startswith("OK")
         assert (await h.text("n3ds_kill", target="0MCPTEST")).startswith("OK")
-        assert g.stub.sent("k") == ["k"]
+        assert len(g.stub.sent("vKill;")) == 1 and g.stub.sent("k") == []
         assert (await h.text("n3ds_kill", target="0MCPTEST")).startswith("REFUSED bad_argument")
 
 

@@ -83,7 +83,7 @@ async def test_g2_running_mode_does_not_skip_the_build_check_after_a_mismatch(is
 
 # ---- G3, G4, G5 -----------------------------------------------------------------------------------------------
 async def _detach_fails(payload, original, stream, held):
-    if payload == b"D":
+    if payload.startswith(b"D"):
         return b"E01", held  # the stub did not detach
     return await original(stream, payload, held)
 
@@ -117,7 +117,7 @@ async def test_g5_launch_is_not_ok_when_the_app_never_appears(isolated_env):
 
         async def vrun_without_process(payload, original, stream, held):
             if payload.startswith(b"vRun"):
-                return b"S05", held  # claims a launch; no process ever shows up
+                return b"T05thread:p63.63;", held  # claims a launch; no process ever shows up
             return await original(stream, payload, held)
 
         intercept(g.stub, vrun_without_process)
@@ -144,7 +144,7 @@ async def test_g7_a_kill_that_did_not_kill_does_not_leave_the_target_attached(is
         await g.client.read("0MCPTEST", "g_frame", 4)
 
         async def k_unsupported(payload, original, stream, held):
-            if payload == b"k":
+            if payload.startswith(b"vKill"):
                 return b"", held  # "unsupported": the client accepts b"" as success
             return await original(stream, payload, held)
 
@@ -164,7 +164,7 @@ async def test_g8_cancel_during_kill_does_not_leave_the_target_halted(isolated_e
         await g.client.read("0MCPTEST", "g_frame", 4)
 
         async def slow_k(payload, original, stream, held):
-            if payload == b"k":
+            if payload.startswith(b"vKill"):
                 await anyio.sleep(3)
             return await original(stream, payload, held)
 
@@ -180,7 +180,7 @@ async def test_g8b_cancel_during_launch_does_not_leave_the_app_halted_at_entry(i
         g.stub.processes = [p for p in g.stub.processes if p.name != "0MCPTEST"]
 
         async def slow_d(payload, original, stream, held):
-            if payload == b"D":
+            if payload.startswith(b"D"):
                 await anyio.sleep(3)
             return await original(stream, payload, held)
 
@@ -208,7 +208,7 @@ async def test_g9_kill_rechecks_what_it_attached_to_before_sending_k(isolated_en
             await g.client.kill("0MCPTEST")
         except Exception:  # noqa: BLE001, S110
             pass
-        assert g.stub.sent("k") == [], "k was sent to a process that is no longer 0MCPTEST"
+        assert g.stub.sent("vKill") == [] and g.stub.sent("k") == [], "k was sent to a process that is no longer 0MCPTEST"
 
 
 # ---- G10 ------------------------------------------------------------------------------------------------------

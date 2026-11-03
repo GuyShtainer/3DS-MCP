@@ -50,6 +50,7 @@ from threeds_mcp.gdb.rsp import (
     is_stop_reply,
     parse_cfw_version,
     parse_processes,
+    stop_pid,
     stop_signal,
 )
 from threeds_mcp.manifests.boot import boot_path, process_key
@@ -150,6 +151,11 @@ EventHook = Callable[[str, str], None]  # (event, manifest name): "link_lost" / 
 BootHook = Callable[[str, str], None]  # (manifest name, boot.txt text): the wiring refreshes the readable regions
 ProcessesHook = Callable[[list[ProcessInfo]], object]  # every ``osdata`` process list the client reads (the wiring: hush entries)
 HelloSeen = Callable[[Manifest, int], bool]  # (manifest, pid): a probe ``hello`` was answered in that pid (PLAN 3.8, m13(a))
+
+
+def _detach_packet(conn: RspStream) -> str:
+    """``D;pid``: qSupported always offers multiprocess+, so Luma refuses a bare ``D`` with E8a and detaches nothing (debug.c:155-171)."""
+    return "D" if conn.attached_pid is None else f"D;{conn.attached_pid:x}"
 
 
 def _in_probe_tree(path: str) -> bool:
@@ -568,7 +574,7 @@ class GdbClient:
 
     async def _detach(self, conn: RspStream, halt: _Halt, budget: float) -> None:
         """``D`` with its reply checked; only ``OK`` clears ``halt.possibly``. Anything else closes the socket and is ``Unknown``."""
-        reply = await self._timed(conn, "D", halt, budget, floor=DETACH_FLOOR_S)
+        reply = await self._timed(conn, _detach_packet(conn), halt, budget, floor=DETACH_FLOOR_S)
         if is_stop_reply(reply):
             raise _Crash(reply)
         if reply != b"OK":
@@ -586,7 +592,7 @@ class GdbClient:
         if conn is not None and not conn.pending:
             with anyio.move_on_after(CLEANUP_BOUND_S):
                 try:
-                    confirmed = await conn.transact("D", CLEANUP_BOUND_S) == b"OK"
+                    confirmed = await conn.transact(_detach_packet(conn), CLEANUP_BOUND_S) == b"OK"
                 except (RspError, OSError):
                     confirmed = False
         if confirmed:
@@ -639,6 +645,7 @@ class GdbClient:
 
         async def body() -> bytes:
             halt.possibly = True  # BEFORE the first byte of vAttach: Luma halts the process before it replies
+            conn.attached_pid = proc.pid
             reply = await self._timed(conn, f"vAttach;{proc.pid:x}", halt, budget)
             if reply[:1] == b"E":
                 halt.possibly = False  # the stub said no: nothing was attached
@@ -793,6 +800,7 @@ class GdbClient:
 
             async def body() -> None:
                 halt.possibly = True  # BEFORE the first byte of vAttach
+                conn.attached_pid = match.pid
                 reply = await self._timed(conn, f"vAttach;{match.pid:x}", halt, budget)
                 if reply[:1] == b"E":
                     halt.possibly = False
@@ -803,12 +811,12 @@ class GdbClient:
                 if len(named) != 1 or named[0].pid != match.pid or is_denied(named[0].name):
                     await self._detach(conn, halt, budget)
                     raise GdbError(f"pid {match.pid} is no longer {name} (pid reused); nothing was killed, target detached")
-                answer = await self._timed(conn, "k", halt, budget)
+                answer = await self._timed(conn, f"vKill;{match.pid:x}", halt, budget)  # `k` gets no reply on Luma (debug.c:173-181)
                 if answer == b"OK" or answer[:1] in (b"W", b"X"):
                     halt.possibly = False  # the process is terminated: there is nothing left to resume
                     return
                 await self._detach(conn, halt, budget)
-                raise GdbError(f"kill of {name}: k answered {answer[:40]!r} (not supported or refused); nothing was killed, target detached")
+                raise GdbError(f"kill of {name}: vKill answered {answer[:40]!r} (not supported or refused); nothing was killed, target detached")
 
             await self._halting(name, halt, body)
             try:
@@ -850,6 +858,7 @@ class GdbClient:
                     halt.possibly = False
                 if not is_stop_reply(reply):
                     raise GdbError(f"vRun refused: {reply[:40]!r}")
+                conn.attached_pid = stop_pid(reply)
                 self._owned.add(normalise(TEST_APP_NAME))
                 await self._detach(conn, halt, timeout)
 

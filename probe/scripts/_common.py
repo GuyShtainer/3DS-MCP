@@ -162,7 +162,9 @@ class Probe:
         return client
 
     def vfile_client(self) -> RspClient:
-        return self.rsp(self.args.vfile_port)
+        client = self.rsp(self.args.vfile_port)
+        client.start_no_ack()  # R3-B1: no '+' may ever be sent to a Luma socket
+        return client
 
     def send_neutral(self) -> None:
         """Direct neutral packets (the stop rule's second half; never through the guard)."""

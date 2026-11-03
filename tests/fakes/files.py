@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from tests.fakes import luma_rules as luma
+from tests.fakes.luma_loop import LumaSocketThread
 from threeds_mcp.files.ftpls import Listing
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files.service import SdFiles
@@ -79,7 +80,9 @@ class FakeFiles:
 class FakeVFileStub:
     """Luma's port-4002 vFile on loopback. ``files`` maps path to bytes, ``dirs`` is the set of directories."""
 
-    def __init__(self, files: dict[str, bytes] | None = None, *, open_limit: int = 32) -> None:
+    def __init__(self, files: dict[str, bytes] | None = None, *, open_limit: int = 32,
+                 loop: LumaSocketThread | None = None) -> None:
+        self.loop = loop or LumaSocketThread()  # Luma's one socket thread; share it with the GDB stub to model the pin
         self.files: dict[str, bytes] = dict(files or {})
         self.dirs: set[str] = {"sdmc:/", "sdmc:/3ds-mcp", "sdmc:/3ds-mcp/testapp", "sdmc:/luma", SHOT_DIR}
         self.open_limit = open_limit
@@ -87,6 +90,7 @@ class FakeVFileStub:
         self.log: list[str] = []
         self.unlinked: list[str] = []
         self.connections = 0
+        self.noack_requests = 0
         self.max_opens_seen = 0
         self.emfile_next_opens = 0  # answer EMFILE to this many opens (the cannot-happen row)
         self.drop_after_pwrites: int | None = None  # close the connection after this many pwrites (interrupted write)
@@ -160,8 +164,25 @@ class FakeVFileStub:
         buf = bytearray()
         conn.settimeout(10)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle stalls on Linux loopback
+        held = False  # this connection holds Luma's one socket thread (luma_loop.py)
         try:
             while True:
+                if not buf:  # an idle connection holds nothing; the select loop wakes when bytes arrive
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                if not held:
+                    self.loop.acquire()
+                    held = True
+                if buf[:1] == b"+":  # net.c:194-213
+                    if state.get("noack"):
+                        return  # net.c:197-198: a '+' in NoAck mode drops the connection
+                    del buf[0]
+                    continue  # consumed; with nothing behind it Luma now BLOCKS on this socket, holding the thread (we loop to recv)
+                if buf[:1] == b"-":
+                    del buf[0]
+                    continue
                 while b"#" not in buf or len(buf) < buf.index(b"#") + 3:
                     chunk = conn.recv(65536)
                     if not chunk:
@@ -174,9 +195,23 @@ class FakeVFileStub:
                 payload, got = bytes(buf[start + 1:end]), int(bytes(buf[end + 1:end + 3]), 16)
                 del buf[:end + 3]
                 if got != checksum(payload):
+                    if state.get("noack"):
+                        return  # net.c:262-265
                     conn.sendall(b"-")
+                    self.loop.release()
+                    held = False
                     continue
-                conn.sendall(b"+")
+                if not state.get("noack"):
+                    conn.sendall(b"+")  # net.c:243-251
+                if state.pop("noack_sent", False):
+                    state["noack"] = True  # net.c:253-257: NoAck starts after the packet that FOLLOWS QStartNoAckMode
+                self.loop.release()  # the packet is read and acked; Luma's thread is free to serve other ports
+                held = False
+                if payload == b"QStartNoAckMode":  # query.c:115-119
+                    state["noack_sent"] = True
+                    self.noack_requests += 1
+                    conn.sendall(frame(b"OK"))
+                    continue
                 if payload == b"?":
                     self.status_log.append(payload)
                     answer = b"T05thread:p2a.2a;" if self.selected else (
@@ -195,11 +230,11 @@ class FakeVFileStub:
                 if reply is None:  # drop the connection without answering
                     return
                 conn.sendall(frame(reply))
-                while buf[:1] in (b"+", b"-"):
-                    del buf[0]
         except (OSError, ValueError):
             return
         finally:
+            if held:
+                self.loop.release()
             if state.get("holds"):
                 self.attached_now -= 1
                 self.released += 1

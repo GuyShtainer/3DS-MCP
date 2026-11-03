@@ -85,6 +85,15 @@ def is_stop_reply(reply: bytes) -> bool:
     return _STOP_RE.match(reply) is not None
 
 
+_STOP_PID_RE = re.compile(rb"thread:p([0-9a-fA-F]+)\.")
+
+
+def stop_pid(reply: bytes) -> int | None:
+    """The (displayed) pid in a ``T`` stop reply's ``thread:p<pid>.<tid>`` (debug.c:335, thread.c:105), or None."""
+    found = _STOP_PID_RE.search(reply)
+    return int(found.group(1), 16) if found else None
+
+
 def stop_signal(reply: bytes) -> int | None:
     """The signal number of an ``S``/``T`` stop reply, the exit code of ``W``, or None for anything else."""
     if not is_stop_reply(reply):
@@ -100,6 +109,7 @@ class RspStream:
         self._buffer = b""
         self.requests = 0
         self.pending = False  # True while a request has no complete reply yet
+        self.attached_pid: int | None = None  # the displayed pid this connection attached or launched: `D;pid` and `vKill;pid` need it (debug.c:155-204)
 
     async def aclose(self) -> None:
         """Close the socket (Luma then detaches the process and resumes it); safe inside a cancelled scope."""
@@ -161,13 +171,12 @@ class RspStream:
             return None
         payload, wanted = buf[1:end], buf[end + 1 : end + 3]
         self._buffer = buf[end + 3 :]
+        # Never answer a reply with '+' or '-' (R3-B1): Luma needs no ack from us, a lone '+' pins its single socket thread
+        # (net.c:194-213) and in NoAck mode it drops the connection (net.c:197-198).
         if not _HEX_PAIR.match(wanted):
-            await self._send_raw(b"-")
             raise RspError(f"checksum {wanted!r} is not hexadecimal")
         if checksum(payload) != int(wanted, 16):
-            await self._send_raw(b"-")
             raise RspError("bad checksum from the stub")
-        await self._send_raw(b"+")
         return "packet", payload
 
     async def _next(self) -> tuple[str, bytes]:
@@ -178,7 +187,7 @@ class RspStream:
             await self._fill()
 
     async def _recv_payload(self) -> bytes:
-        """Read one reply packet (verified and acked), return it still escaped; stray acks are skipped."""
+        """Read one reply packet (verified, never acked), return it still escaped; stray acks are skipped."""
         while True:
             kind, data = await self._next()
             if kind == "packet":

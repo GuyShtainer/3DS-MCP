@@ -81,7 +81,7 @@ async def test_failed_detach_through_the_gate_is_unknown_and_latches(isolated_en
     async with gdb_rig(state_dir()) as g:
 
         async def bad_d(payload, original, stream, held):
-            return (b"E01", held) if payload == b"D" else await original(stream, payload, held)
+            return (b"E01", held) if payload.startswith(b"D") else await original(stream, payload, held)
 
         intercept(g.stub, bad_d)
         text = await harness(g).text("n3ds_read", target="0MCPTEST", symbol="g_frame", length=8)
@@ -93,7 +93,7 @@ async def test_launch_that_never_appears_is_unknown_and_latches(isolated_env):
         g.stub.processes = [p for p in g.stub.processes if p.name != "0MCPTEST"]
 
         async def ghost(payload, original, stream, held):
-            return (b"S05", held) if payload.startswith(b"vRun") else await original(stream, payload, held)
+            return (b"T05thread:p63.63;", held) if payload.startswith(b"vRun") else await original(stream, payload, held)
 
         intercept(g.stub, ghost)
         text = await harness(g).text("n3ds_launch")
@@ -147,7 +147,7 @@ async def test_kill_that_answers_empty_detaches_and_is_not_success(isolated_env)
         await g.client.read("0MCPTEST", "g_frame", 4)
 
         async def unsupported(payload, original, stream, held):
-            return (b"", held) if payload == b"k" else await original(stream, payload, held)
+            return (b"", held) if payload.startswith(b"vKill") else await original(stream, payload, held)
 
         intercept(g.stub, unsupported)
         text = await harness(g).text("n3ds_kill", target="0MCPTEST")
@@ -159,7 +159,7 @@ async def test_kill_ok_but_process_still_listed_detaches_and_fails(isolated_env)
         await g.client.read("0MCPTEST", "g_frame", 4)
 
         async def liar(payload, original, stream, held):
-            return (b"OK", held) if payload == b"k" else await original(stream, payload, held)
+            return (b"OK", held) if payload.startswith(b"vKill") else await original(stream, payload, held)
 
         intercept(g.stub, liar)
         assert await g.client.kill("0MCPTEST") is False
@@ -180,7 +180,7 @@ async def test_kill_detaches_when_the_pid_is_no_longer_the_target_and_sends_no_k
         intercept(g.stub, reused)
         with pytest.raises(GdbError):
             await g.client.kill("0MCPTEST")
-        assert g.stub.sent("k") == [] and g.stub.count("detach") == 2 and g.stub.attached is None
+        assert g.stub.sent("vKill") == [] and g.stub.sent("k") == [] and g.stub.count("detach") == 2 and g.stub.attached is None
 
 
 async def test_kill_has_a_halt_budget(isolated_env):
@@ -188,7 +188,7 @@ async def test_kill_has_a_halt_budget(isolated_env):
         await g.client.read("0MCPTEST", "g_frame", 4)
 
         async def stall_k(payload, original, stream, held):
-            if payload == b"k":
+            if payload.startswith(b"vKill"):
                 await anyio.sleep_forever()
             return await original(stream, payload, held)
 
@@ -206,7 +206,7 @@ async def test_kill_of_an_ambiguous_name_is_refused_before_attaching(isolated_en
         before = len(g.stub.sent("vAttach"))
         with pytest.raises(Refused):
             await g.client.kill("0MCPTEST")
-        assert len(g.stub.sent("vAttach")) == before and g.stub.sent("k") == []
+        assert len(g.stub.sent("vAttach")) == before and g.stub.sent("vKill") == [] and g.stub.sent("k") == []
 
 
 async def test_kill_and_launch_docstrings_record_the_flag_rules(isolated_env):

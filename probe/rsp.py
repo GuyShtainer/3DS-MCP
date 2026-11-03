@@ -191,7 +191,7 @@ class RspClient:
         self.requests += 1
 
     def _recv_payload(self) -> bytes:
-        """Read one reply packet, verify its checksum, ack it unless NoAck, return it still escaped."""
+        """Read one reply packet, verify its checksum, never ack it, return it still escaped."""
         while True:
             lead = self._read(1)
             if lead == b"$":
@@ -200,11 +200,7 @@ class RspClient:
         payload = self._read_until(0x23)
         wanted = int(self._read(2), 16)
         if checksum(payload) != wanted:
-            if not self.no_ack:
-                self.sock.sendall(b"-")
-            raise RspError("bad checksum from the stub")
-        if not self.no_ack:
-            self.sock.sendall(b"+")
+            raise RspError("bad checksum from the stub")  # never send '-' or '+' (R3-B1, net.c:194-213)
         return payload
 
     def _read_ack(self) -> None:

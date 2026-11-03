@@ -78,3 +78,24 @@ def packet_fits(packet_from_dollar: bytes) -> bool:
     """net.c:228-232: the receive buffer is ``RECV_BUFFER`` bytes and the '#' must be in it, else the packet is "malformed" and
     the connection is dropped. ``packet_from_dollar`` starts at the '$'; the first raw '#' ends the payload."""
     return packet_from_dollar.index(b"#") < RECV_BUFFER
+
+
+# ---- R3 rules (Luma v13.4 net.c / debug.c / query.c / server.c) ------------------------------------------------------------
+# One select loop serves every port (server.c); net.c:194-213 consumes a lone '+' and then BLOCKS in socRecv on that socket, so
+# no other port is served until that client sends again (see tests/fakes/luma_loop.py). net.c:197-198: in NoAck mode a leading
+# '+' drops the connection. So a client must never send '+' or '-' (it needs no ack for Luma to carry on) and a vFile client
+# negotiates QStartNoAckMode (query.c:115-119; NoAck starts after the packet that follows it, net.c:253-257).
+CLIENT_ACK_BYTES = (b"+", b"-")
+
+# debug.c:155-171: with multiprocess+ negotiated a bare `D` -> E8a (EILSEQ), nothing is detached; `D;pid` detaches (a wrong pid -> EPERM).
+EILSEQ_REPLY = b"E8a"
+# debug.c:173-181: `k` kills and sends NO reply. debug.c:183-204: `vKill;pid` kills and answers OK.
+
+# net.c:242 `socRecv(buffer, 3 + pos)` into buffer[1028]: '#' plus its two checksum digits must fit in RECV_BUFFER.
+PWRITE_PREFIX = len(b"$vFile:pwrite:")  # 14 with the '$'
+PWRITE_FD_MAX_DIGITS, PWRITE_OFFSET_MAX_DIGITS = 2, 8
+
+
+def worst_pwrite_packet_size(escaped: int) -> int:
+    """'$' + 'vFile:pwrite:' + fd (<= 2 hex) + ',' + offset (<= 8 hex) + ',' + escaped data + '#xx'."""
+    return PWRITE_PREFIX + PWRITE_FD_MAX_DIGITS + 1 + PWRITE_OFFSET_MAX_DIGITS + 1 + escaped + 3

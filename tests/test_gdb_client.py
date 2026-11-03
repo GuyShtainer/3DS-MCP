@@ -107,9 +107,9 @@ async def test_read_attaches_checks_build_reads_and_detaches(isolated_env):
         assert data == (7).to_bytes(4, "little") + (1234).to_bytes(4, "little")
         log = g.stub.log
         # the LAST boot.txt block was used (0x110000 / 0x100000, not the older 0x210000 / 0x200000)
-        assert log.index("m110000,b") < log.index("m100000,8") and "D" in log
+        assert log.index("m110000,b") < log.index("m100000,8") and any(p.startswith("D;") for p in log)
         assert [e for e, _ in g.stub.events if e in ("attach", "detach", "continue")] == ["attach", "detach"]
-        assert g.stub.sent("k") == [] and g.stub.attached is None
+        assert g.stub.sent("vKill") == [] and g.stub.sent("k") == [] and g.stub.attached is None
         assert g.client.last_read is not None and g.client.last_read.halted
 
 
@@ -179,7 +179,7 @@ async def test_stalled_m_closes_the_socket_within_the_budget_and_the_process_res
         assert g.stub.count("resumed_on_close") == 1 and g.stub.attached is None
         assert caught.value.process_running and caught.value.halt_s <= budget + margin
         assert g.stub.connections == 2  # reconnected to confirm via osdata
-        assert g.stub.sent("k") == []
+        assert g.stub.sent("vKill") == []
 
 
 async def test_a_vanished_process_after_expiry_is_unknown(isolated_env):
@@ -243,7 +243,7 @@ async def test_crash_while_attached_saves_the_stop_reply_and_is_unknown(isolated
             await g.client.read("0MCPTEST", "g_frame", 8)
         saved = list(tmp_path.glob("gdb-stop-reply-0mcptest-*.txt"))
         assert len(saved) == 1 and "S0b" in saved[0].read_text() and str(saved[0]) in caught.value.text
-        assert g.stub.sent("k") == []  # a crash never sends k by itself
+        assert g.stub.sent("vKill") == [] and g.stub.sent("k") == []  # a crash never sends k by itself
         await anyio.sleep(0.05)
         assert g.stub.attached is None and g.stub.count("resumed_on_close") == 1
 
@@ -297,21 +297,21 @@ async def test_kill_needs_its_flag(isolated_env):
     async with gdb_rig(state_dir()) as g:
         await g.client.read("0MCPTEST", "g_frame", 4)
         await refused(g.client.kill("0MCPTEST"), Reason.FLAG_OFF)
-        assert g.stub.sent("k") == []
+        assert g.stub.sent("vKill") == []
 
 
 async def test_kill_only_a_process_this_server_attached_or_launched(isolated_env):
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=FLAGS_ALL)) as g:
         await refused(g.client.kill("0MCPTEST"), Reason.BAD_ARGUMENT)  # known to the manifest, never touched by us
         await refused(g.client.kill("menu"), Reason.BAD_ARGUMENT)  # denylisted
-        assert g.stub.sent("k") == [] and g.stub.sent("vAttach") == []
+        assert g.stub.sent("vKill") == [] and g.stub.sent("k") == [] and g.stub.sent("vAttach") == []
 
 
 async def test_kill_after_an_attach_terminates_it(isolated_env):
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=FLAGS_ALL)) as g:
         await g.client.read("0MCPTEST", "g_frame", 4)
         assert await g.client.kill("0MCPTEST") is True
-        assert g.stub.sent("k") == ["k"] and all(p.name != "0MCPTEST" for p in g.stub.processes)
+        assert len(g.stub.sent("vKill;")) == 1 and g.stub.sent("k") == [] and g.stub.sent("k") == [] and all(p.name != "0MCPTEST" for p in g.stub.processes)
         await refused(g.client.kill("0MCPTEST"), Reason.BAD_ARGUMENT)  # no longer ours to kill
 
 

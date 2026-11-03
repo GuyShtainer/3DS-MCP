@@ -33,8 +33,8 @@ READ_CHUNK = 512  # one pread request; a short answer is normal and the loop con
 # One pwrite must fit Luma's receive buffer: gdb.h:153 `buffer[GDB_BUF_LEN + 4]` = 1028 bytes, and the packet's '#' has to lie
 # inside it (net.c:228-232), else the connection is dropped. Packet = "$" + "vFile:pwrite:" (13) + fd (<= 2 hex) + "," +
 # offset (<= 8 hex) + "," + escaped data + "#". The '#' index is 1 + 13 + 2 + 1 + 8 + 1 + escaped = 26 + escaped <= 1027,
-# so escaped <= 1001. A piece is cut by its ESCAPED length (an escapable byte costs 2), never by its byte count.
-PWRITE_ESCAPED_MAX = 1027 - (1 + 13 + 2 + 1 + 8 + 1)
+# so escaped <= 1001 for the '#' alone; the two checksum digits after it must fit too (net.c:242 recv 3 + pos), so the bound is 980. A piece is cut by its ESCAPED length (an escapable byte costs 2), never by its byte count.
+PWRITE_ESCAPED_MAX = 980  # R3-m4: the worst-case packet is "$" + 13 + fd 2 + 1 + offset 8 + 1 + 980 + "#xx" = 1009 <= 1028 (checksum digits counted)
 O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_EXCL = 0x0, 0x1, 0x200, 0x400, 0x800
 ERRNO_ENOENT, ERRNO_EMFILE = 2, 24
 
@@ -233,6 +233,7 @@ class VFileClient:
         self._open_guard = open_guard  # (path, create) -> a refusal text, or None; Luma cannot tell a folder from a file
         self._sock: socket.socket | None = None
         self._buffer = b""
+        self.no_ack = False
         self._closed_at: float | None = None
         self.budget: Meter | None = None  # set by the service for the length of one transfer
         self.opens = 0
@@ -261,8 +262,18 @@ class VFileClient:
         sock = self._connect(self.host, self.port, self._wait_s())
         sock.settimeout(self._wait_s())
         self._sock, self._buffer, self.opens = sock, b"", 0
+        self.no_ack = False
         self.connections += 1
         self._status_gate()
+        self.start_no_ack()
+
+    def start_no_ack(self) -> None:
+        """QStartNoAckMode (query.c:115-119): the stub stops acking, so no '+' can ever be needed or sent (R3-B1)."""
+        reply = self.transact(b"QStartNoAckMode")
+        if reply != b"OK":
+            self.close()
+            raise RspError(f"QStartNoAckMode refused: {reply[:40]!r}")
+        self.no_ack = True
 
     def _status_gate(self) -> None:
         """W0: the first packet of every connection is ``?``; only an exact ``W00`` passes, anything else closes at once."""
@@ -328,20 +339,20 @@ class VFileClient:
         return self._receive(sock)
 
     def _receive(self, sock: socket.socket) -> bytes:
-        """Read one acknowledged reply packet (ack, then ``$..#xx``), check it and acknowledge it."""
-        ack = self._read(1)
-        while ack not in (b"+", b"-"):
+        """Read one reply packet (the stub's ack, then ``$..#xx``) and check it. Never acknowledges it (R3-B1)."""
+        if not self.no_ack:
             ack = self._read(1)
-        if ack == b"-":
-            raise RspError("stub asked for a resend (NAK)")
-        while self._read(1) != b"$":
+            while ack not in (b"+", b"-"):
+                ack = self._read(1)
+            if ack == b"-":
+                raise RspError("stub asked for a resend (NAK)")
+        while self._read(1) != b"$":  # in NoAck mode the first packet after QStartNoAckMode still carries one last '+' (net.c:270-274)
             pass
         reply = self._read_until(0x23)
         wanted = int(self._read(2), 16)
         if checksum(reply) != wanted:
-            sock.sendall(b"-")
+            # Never send '-' or '+' (R3-B1): a lone '+' pins Luma's single socket thread (net.c:194-213), and in NoAck mode drops us.
             raise RspError("bad checksum from the stub")
-        sock.sendall(b"+")
         return reply
 
     def transact_many(self, payloads: Sequence[bytes]) -> list[bytes]:
