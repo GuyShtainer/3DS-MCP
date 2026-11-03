@@ -282,11 +282,14 @@ class FakeRig:
     def stat(self, path: str) -> StatInfo:
         self.c.ready()
         self._guard_log(path, "stat")
-        if path in self.c.dirs:
-            return StatInfo(True, 0, True)
-        if path in self.c.files:
-            return StatInfo(True, len(self.c.files[path]), False)
-        return StatInfo(False)
+        return StatInfo(path in self.c.dirs or path in self.c.files)
+
+    def size(self, path: str) -> int:
+        self.c.ready()
+        self._guard_log(path, "size")
+        if path not in self.c.files:
+            raise RigError(f"{path} not found")
+        return len(self.c.files[path])
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         self._guard_log(path, "read")
@@ -1876,6 +1879,9 @@ class _Port:
 
     def stat(self, path: str) -> StatInfo:
         return StatInfo(False)
+
+    def size(self, path: str) -> int:
+        raise RigError(f"{path} not found")
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         return b""

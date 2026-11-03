@@ -186,7 +186,7 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
                 f"FILES_CHANGED: {app} started during the save copy; the copy was discarded",
             )
         rows = [
-            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length, "stat_size": f.stat_size}
+            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length}
             for f in result.files
         ]
         console.run.record({"event": "save_copy", "app": app, "files": rows, "total_bytes": result.total_bytes})

@@ -128,7 +128,7 @@ class Policy:
     def can_stat(self, canon: str) -> bool:
         """True when ``exists`` may stat ``canon``: readable paths, any name in the screenshot directory (the macro
         looks for names it has not created yet), and a manifest's ``transient`` paths (existence only: see
-        ``can_stat_size``). A reply reveals existence only. Never a game image or install file."""
+        ``can_size``). A reply reveals existence only. Never a game image or install file."""
         if is_image_path(canon):
             return False
         path_key = key(canon)
@@ -137,8 +137,8 @@ class Policy:
         return (self.can_read(canon) or is_under(path_key, key(SHOT_DIR))
                 or any(is_under(path_key, p) for p in self._manifest_keys(("transient",))))  # fmt: skip
 
-    def can_stat_size(self, canon: str) -> bool:
-        """True when ``stat_size`` may report ``canon``'s size: readable paths only (a ``transient`` path is not)."""
+    def can_size(self, canon: str) -> bool:
+        """True when ``file_size`` may report ``canon``'s size: readable paths only (a ``transient`` path is not)."""
         return self.can_read(canon)
 
     def is_protected_log(self, canon: str) -> bool:

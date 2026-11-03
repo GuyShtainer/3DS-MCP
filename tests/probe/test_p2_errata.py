@@ -56,10 +56,10 @@ def effects(e, *rows, extra=()):
     return p2_effects.main(argv, e.deps())
 
 
-def test_ranged_copy_two_copies_agree_with_stat_size(fx_env):
+def test_ranged_copy_two_copies_agree_with_the_probed_size(fx_env):
     assert p2_ranged_copy.main(fx_env.argv("--manifest", "lapp"), fx_env.deps()) == 0
     data = fx_env.result("p2_ranged_copy")
-    assert data["all_pass"] and [f["stat_size"] for f in data["files"]] == [10496, 5000]
+    assert data["all_pass"] and [f["probe_size"] for f in data["files"]] == [10496, 5000]
     assert data["files"][0]["sha1_a"] == hashlib.sha1(fx_env.rig.console.files[SAVE]).hexdigest()
     assert "save.bin" not in json.dumps(data) and (fx_env.run_dir / "copies" / "file-01.bin").is_file()
 

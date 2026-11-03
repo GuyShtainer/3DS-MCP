@@ -299,11 +299,13 @@ def test_stale_stat_open_restats_a_file_that_vanished(rig):
     client.close()
 
 
-def test_open_of_a_directory_is_refused_client_side(rig):
+def test_open_of_a_directory_is_stopped_by_the_opens_errno(rig):
+    # Luma's stat cannot tell a folder from a file (tio.c), so the open is sent and the server's EISDIR stops it
     client = RspClient("127.0.0.1", 4002, connect=rig.connect)
     with pytest.raises(VFileError):
         client.vfile.read_file("sdmc:/3ds-mcp")
-    assert not [line for line in rig.stub.log if line.startswith("vFile:open")]
+    assert rig.stub.violations == ["open of a directory: sdmc:/3ds-mcp"]
+    rig.stub.violations.clear()
     client.close()
 
 

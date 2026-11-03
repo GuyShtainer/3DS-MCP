@@ -241,13 +241,14 @@ async def test_F11b_an_interrupted_overwrite_names_the_backup_and_is_in_the_tran
 
 
 # ---------------------------------------------------------------- caps
-async def test_F12_get_checks_the_cap_before_the_first_byte(env):
-    """PLAN 3.6: 'checked before the first byte'. The stat size is an upper-bound hint for refusing early (it is
-    still never trusted to allow): a 300 KB file currently costs 240 KB of console time before the refusal."""
+async def test_F12_get_over_the_cap_is_refused_while_reading(env):
+    """Luma's stat has no size (tio.c), so nothing can be refused before the first byte: the meter stops the read just
+    past the cap (a 300 KB file costs about the cap of console time before the refusal)."""
     env.stub.files[OWN] = b"z" * 300_000
     with pytest.raises(Refused):
         await env.sd.get(OWN)
-    assert [line for line in env.stub.log if line.startswith("vFile:pread")] == []
+    reads = [line for line in env.stub.log if line.startswith("vFile:pread")]
+    assert reads and len(reads) < 600  # judged while reading (Luma's stat has no size): it stops just past the cap
 
 
 # ---------------------------------------------------------------- ls

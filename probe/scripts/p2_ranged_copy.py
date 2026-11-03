@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 
 from probe import runenv
+from probe.rsp import RspError
 from probe.scripts import _common as c
 
 CHUNK_A = 4096
@@ -82,14 +83,18 @@ def run(probe: c.Probe) -> None:
                 probe.note("files", rows)
                 raise c.StopProbe(f"file {index} is missing and not optional (SAVE_MISSING)")
             continue
-        if found.size > SIZE_CAP:
+        try:
+            size = vfile.file_size(path, limit=SIZE_CAP + 1)  # Luma's stat has no size: a read probe
+        except RspError:
+            size = SIZE_CAP + 1
+        if size > SIZE_CAP:
             probe.note("files", rows)
             raise c.StopProbe(f"file {index} is larger than the {SIZE_CAP} byte cap; not copied")
-        first = copy_ascending(vfile, path, found.size)
-        second = copy_descending(vfile, path, found.size)
-        row = {"file": index, "present": True, "stat_size": found.size, "len_a": len(first), "len_b": len(second),
+        first = copy_ascending(vfile, path, size)
+        second = copy_descending(vfile, path, size)
+        row = {"file": index, "present": True, "probe_size": size, "len_a": len(first), "len_b": len(second),
                "sha1_a": hashlib.sha1(first).hexdigest(), "sha1_b": hashlib.sha1(second).hexdigest()}
-        row["pass"] = row["sha1_a"] == row["sha1_b"] and len(first) == found.size == len(second)
+        row["pass"] = row["sha1_a"] == row["sha1_b"] and len(first) == size == len(second)
         (target / f"file-{index:02d}.bin").write_bytes(first)
         rows.append(row)
     probe.note("manifest", probe.args.manifest)

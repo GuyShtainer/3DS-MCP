@@ -222,9 +222,8 @@ class Probe:
 
 
 def file_size(vfile, path: str) -> int:
-    """Size of a file by stat only (no open: the test app may hold the file open); 0 if it is absent."""
-    found = vfile.stat(path)
-    return found.size if found.exists else 0
+    """Size of a file, 0 if it is absent. Luma's stat has no size, so this is a 1-byte read probe (one open)."""
+    return vfile.file_size(path) if vfile.stat(path).exists else 0
 
 
 def read_tail(vfile, path: str, start: int, *, header: bool = False) -> str:

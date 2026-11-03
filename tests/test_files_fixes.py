@@ -29,7 +29,7 @@ from threeds_mcp.files.vfile import RECONNECT_PAUSE_S, VFileClient
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.facade import Manifest, ProcessInfo
 from threeds_mcp.server.gate import ServerIdentity
-from threeds_mcp.server.results import Refused, Unknown
+from threeds_mcp.server.results import Reason, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
@@ -412,13 +412,34 @@ async def test_rm_unlinks_the_spelling_the_caller_named(env):
     assert env.stub.unlinked == ["sdmc:/3ds-mcp/notes.txt"]  # the fake card is case-insensitive like FAT
 
 
-# ---------------------------------------------------------------- F12: the stat size refuses but never allows
-async def test_a_stat_size_that_lies_small_does_not_allow_a_big_file(env):
+# ---------------------------------------------------------------- F12: stat has no size, the cap is enforced while reading
+async def test_a_get_under_the_cap_works_against_luma_s_byte_exact_stat_reply(env):
+    env.stub.files[OWN] = b"z" * 1000  # the fake's stat body is "F0;" repeated, like Luma's: nothing in it is a size
+    assert await env.sd.get(OWN) == b"z" * 1000
+
+
+async def test_a_file_over_the_cap_is_refused_while_reading_with_the_same_result_kind(env):
     env.stub.files[OWN] = b"z" * 300_000
-    env.stub.stat_size_lie = 5
-    with pytest.raises(Refused, match="larger than the transfer cap"):
+    with pytest.raises(Refused, match="larger than the transfer cap") as caught:
         await env.sd.get(OWN)
+    assert caught.value.reason is Reason.BAD_ARGUMENT
     assert [line for line in env.stub.log if line.startswith("vFile:pread")]  # it had to read to find out
+
+
+def test_no_code_path_reads_a_stat_size_or_folder_flag():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    hits = []
+    for folder in ("threeds_mcp", "probe", "tools"):
+        for path in (root / folder).rglob("*.py"):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                if re.search(r"\b(found|parent_found|stat\w*)\.(size|is_dir)\b", line) and "Path(" not in line:
+                    hits.append(f"{path.relative_to(root)}:{number}: {line.strip()}")
+    assert not hits, hits
+    from threeds_mcp.files.vfile import StatResult
+    assert [f for f in StatResult.__dataclass_fields__] == ["exists"]
 
 
 # ---------------------------------------------------------------- F14 / F15: listings

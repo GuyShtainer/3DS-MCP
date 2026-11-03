@@ -351,11 +351,7 @@ class SdFiles:
         meter = self._meter()
         try:
             with self._metered(meter) as client:
-                # The stat size may refuse early, never allow: the cap is still enforced while reading.
-                found = client.stat(canon)
-                if found.exists and found.size > meter.cap:
-                    raise self._too_large(canon, meter)
-                return client.read_file(canon, meter)
+                return client.read_file(canon, meter)  # the cap is enforced by the meter while reading: stat has no size
         except TooLarge:
             self.close()
             raise self._too_large(canon, meter) from None
@@ -371,34 +367,38 @@ class SdFiles:
         except _TRANSPORT as exc:
             raise self._transport_failed("get", exc) from exc
 
-    # ---- ranged read and stat size (the save copy, PLAN 5.6) ----------------------------------
-    async def stat_size(self, path: str) -> int | None:
-        """The vFile ``stat`` size of ``path`` (advisory, never an allowance); None when it does not exist."""
+    # ---- ranged read and file size (the save copy, PLAN 5.6) ----------------------------------
+    async def file_size(self, path: str) -> int | None:
+        """The size of ``path``, learned by a bounded 1-byte read probe (Luma's stat has none); None when it does not exist."""
         canon = self._canon(path)
         await self.records.refresh()
-        if not self.policy.can_stat_size(canon):
-            raise self._deny(canon, "stat")
-        return await self._thread(self._stat_size_sync, canon)
+        if not self.policy.can_size(canon):
+            raise self._deny(canon, "size")
+        return await self._thread(self._file_size_sync, canon)
 
-    def _stat_size_sync(self, canon: str) -> int | None:
+    def _file_size_sync(self, canon: str) -> int | None:
         meter = self._meter()
         try:
             with self._metered(meter) as client:
-                found = client.stat(canon)
+                if not client.stat(canon).exists:
+                    return None
+                return client.file_size(canon, meter, limit=meter.cap)
+        except TooLarge:
+            self.close()
+            raise self._too_large(canon, meter) from None
         except TimedOut:
             self.close()
-            raise FilesFailed("stat passed the 30 s transfer limit", Reason.DEADLINE) from None
-        except (*_TRANSPORT, VFileError) as exc:
-            raise self._transport_failed("stat", exc) from exc
-        if not found.exists:
-            return None
-        if found.is_dir:
-            raise FilesFailed(f"{canon} is a directory")
-        return found.size
+            raise FilesFailed("size probe passed the 30 s transfer limit", Reason.DEADLINE) from None
+        except VFileError as exc:
+            if exc.op == "open" and exc.errno == ERRNO_EISDIR:
+                raise FilesFailed(f"{canon} is a directory") from None
+            raise self._transport_failed("size", exc) from exc
+        except _TRANSPORT as exc:
+            raise self._transport_failed("size", exc) from exc
 
     async def stat_info(self, path: str) -> StatResult:
-        """The vFile ``stat`` of ``path``: exists, is a directory, size (advisory). Allowed wherever ``exists`` is, the probe
-        tree included (a stat reveals no byte). The Phase 3 sitting script reads sizes and folder-ness through it."""
+        """The vFile ``stat`` of ``path``: existence only. Allowed wherever ``exists`` is, the probe tree included (a stat
+        reveals no byte)."""
         canon = self._canon(path)
         await self.records.refresh()
         if not self.policy.can_stat(canon):
@@ -553,12 +553,8 @@ class SdFiles:
             raise FilesFailed("put passed the 30 s transfer limit at the first stat; nothing was written", Reason.DEADLINE) from None
         except (*_TRANSPORT, VFileError) as exc:
             raise self._transport_failed("put (stat)", exc) from exc
-        if before.is_dir:
-            raise FilesFailed(f"{canon} is a directory")
         old: bytes | None = None
-        if before.exists:
-            if before.size > meter.cap:  # the stat size may refuse early, never allow
-                raise Refused(Reason.BAD_ARGUMENT, f"{canon} is too big to back up within the {meter.cap}-byte transfer cap")
+        if before.exists:  # a too big old file stops inside the back-up read (the meter), never from a size
             old = self._backup(client, canon, folder, meter, state)
             # back-up read (counted) + write + read-back + a possible restore (write + read-back of the old bytes)
             if meter.moved + 2 * len(data) + 2 * len(old) > meter.cap:
@@ -826,10 +822,10 @@ class SdFiles:
         return await self._thread(self._read_chunk_sync, canon, offset, count)
 
     async def probe_size(self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None) -> int | None:
-        """The vFile stat size of a probe answer or boot file (None when absent)."""
+        """The size (read probe) of a probe answer or boot file (None when absent)."""
         canon = self._canon(path)
         self._probe_name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
-        return await self._thread(self._stat_size_sync, canon)
+        return await self._thread(self._file_size_sync, canon)
 
     # ---- rm and the macro's delete ---------------------------------------------------------
     async def rm(self, path: str) -> bool:

@@ -163,7 +163,7 @@ async def test_generic_tools_may_only_stat_under_the_probe_prefix(env):
         with pytest.raises(Refused):
             await sd.rm(path)
         with pytest.raises(Refused):
-            await sd.stat_size(path)
+            await sd.file_size(path)
         with pytest.raises(Refused):
             await sd.read_chunk(path, 0, 4)
     assert stub.opens() == []
@@ -308,13 +308,11 @@ async def test_open_errors_are_counted_per_process_for_an_f_minus_1_and_for_a_cr
     assert sd.open_error_count() == 2                                       # the packet was sent and no reply came
 
 
-async def test_stat_info_reports_exists_size_and_directory_through_the_generic_stat_in_the_probe_tree(env):
+async def test_stat_info_reports_existence_only_through_the_generic_stat_in_the_probe_tree(env):
     sd, stub, _rig = env
     stub.files[BOOT] = b"build_id=X\n\n"
-    info = await sd.stat_info(BOOT)
-    assert (info.exists, info.is_dir, info.size) == (True, False, 12)
-    folder = await sd.stat_info(FOLDER)
-    assert folder.exists and folder.is_dir
+    assert (await sd.stat_info(BOOT)).exists is True
+    assert (await sd.stat_info(FOLDER)).exists is True
     assert (await sd.stat_info(f"{FOLDER}/none.bin")).exists is False
     with pytest.raises(Refused):
         await sd.stat_info("sdmc:/luma/config.ini")                        # the policy still applies outside the probe tree

@@ -81,6 +81,7 @@ class ConsolePort(Protocol):
     """What the main loop supplies from the files service and the screenshots folder (all fenced, none sends input)."""
 
     def stat(self, path: str) -> StatInfo: ...
+    def size(self, path: str) -> int: ...
     def read_range(self, path: str, offset: int, length: int) -> bytes: ...
     def put(self, path: str, data: bytes, *, effect: Effect) -> Outcome: ...
     def shot_names(self, screen: int) -> list[str]: ...
@@ -186,6 +187,9 @@ class ServiceRig:
 
     def stat(self, path: str) -> StatInfo:
         return self.port.stat(path)
+
+    def size(self, path: str) -> int:
+        return self.port.size(path)
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         return self.port.read_range(path, offset, length)
@@ -315,7 +319,8 @@ class RealConsolePort:
     """``ConsolePort`` over the server's own files service (review B1).  Every call is one of the service's public, fenced
     operations; none sends input.
 
-    * ``stat``: the generic vFile stat (``SdFiles.stat_info``), allowed in the probe tree (it reveals no byte);
+    * ``stat``: the generic vFile stat (``SdFiles.stat_info``), existence only, allowed in the probe tree (it reveals no byte);
+    * ``size``: ``SdFiles.file_size`` (a 1-byte read probe: Luma's stat has no size); files only, never a folder;
     * ``read_range``: ``read_chunk``; the policy closes the probe tree to it, which is right;
     * ``put``: Phase 1's fenced ``put`` (rule 7: stat, back-up, write, read-back), used for ``arm.txt`` only; the pending-effect
       mark is set before its first packet and cleared once the outcome is known (an ``Unknown`` leaves it set);
@@ -338,7 +343,13 @@ class RealConsolePort:
 
     def stat(self, path: str) -> StatInfo:
         found = self._read(f"stat {path}", self.files.stat_info(path))
-        return StatInfo(bool(found.exists), int(found.size) if found.exists else 0, bool(found.is_dir) if found.exists else False)
+        return StatInfo(bool(found.exists))
+
+    def size(self, path: str) -> int:
+        found = self._read(f"size {path}", self.files.file_size(path))
+        if found is None:
+            raise RigError(f"size {path}: the file does not exist")
+        return int(found)
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         return bytes(self._read(f"read {path}", self.files.read_chunk(path, offset, length)))

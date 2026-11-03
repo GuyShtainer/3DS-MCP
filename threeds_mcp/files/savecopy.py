@@ -2,10 +2,9 @@
 (and nothing else) is read with vFile into ``<run>/save-copy/``, with a SHA-1 per file.
 
 Order: (1) every path is checked with ``exists`` before any byte is read (a missing required file is REFUSED
-``SAVE_MISSING``); (2) the advisory ``stat`` sizes are summed and compared with ``save_copy_kib`` (FAILED
-``SAVE_TOO_LARGE``, still before any read); (3) each file is read in chunks of at most ``cap_bytes``, one
-transfer (one meter) per chunk; (4) the copied length must equal the ``stat`` size (FAILED ``SAVE_COPY_SHORT``,
-a mismatch is a stop, never a correction). A file is written (temp + rename) only after it verified; a stop removes the whole
+``SAVE_MISSING``); (2) each file is read in chunks of at most ``cap_bytes``, one
+transfer (one meter) per chunk, and the running total is held to ``save_copy_kib`` WHILE reading (FAILED
+``SAVE_TOO_LARGE``): Luma's ``stat`` has no size (tio.c), so nothing is judged before the bytes are read. A file is written (temp + rename) only after it verified; a stop removes the whole
 new folder, and an earlier copy is never overwritten. ``copy.json`` marks a copy that finished. The app is not running and only files are read: no input, no latch.
 """
 
@@ -42,8 +41,6 @@ class _Files(Protocol):
 
     async def exists_many(self, paths: Sequence[str]) -> list[bool]: ...
 
-    async def stat_size(self, path: str) -> int | None: ...
-
     async def read_chunk(self, path: str, offset: int, count: int) -> bytes: ...
 
 
@@ -55,7 +52,6 @@ class CopiedFile:
     status: Literal["copied", "missing_optional"]
     sha1: str | None
     length: int
-    stat_size: int | None
 
 
 @dataclass(frozen=True)
@@ -115,12 +111,11 @@ def manifest_paths(manifest: Any) -> tuple[list[str], list[str]]:
 
 
 async def _stream(
-    files: _Files, path: str, cap_bytes: int, limit: int, sink: Callable[[bytes], None], expected: int | None
+    files: _Files, path: str, cap_bytes: int, limit: int, sink: Callable[[bytes], None]
 ) -> int:
     """Read ``path`` to its end in chunk transfers, feeding ``sink``; returns the length read.
 
-    Stops with TOO_LARGE once more than ``limit`` bytes would be read, and with COPY_SHORT when the length read
-    differs from ``expected`` (the advisory ``stat`` size).
+    Stops with TOO_LARGE once more than ``limit`` bytes would be read.
     """
     offset = 0
     while True:
@@ -132,12 +127,6 @@ async def _stream(
         sink(chunk)
         if len(chunk) < want:
             break
-    if expected is not None and offset != expected:
-        raise _failed(
-            "SAVE_COPY_SHORT",
-            f"{path}: read {offset} bytes but the console's stat size is {expected}; "
-            "the copy is not whole (a stat size is advisory, so this is a stop, not a correction)",
-        )
     return offset
 
 
@@ -160,23 +149,14 @@ async def save_copy(files: _Files, manifest: Any, run_dir: Path, *, cap_bytes: i
     missing = [path for path in required if not present[path]]
     if missing:
         raise Refused(Reason.SAVE_MISSING, "SAVE_MISSING: nothing was read; missing " + ", ".join(missing))
-    # 2. the advisory sizes, against the bound, still before any read.
-    sizes: dict[str, int | None] = {}
-    for path in wanted:
-        sizes[path] = await files.stat_size(path) if present[path] else None
-        if present[path] and sizes[path] is None:
-            raise FilesFailed(f"{path} vanished between exists and stat")
-    declared = sum(size or 0 for size in sizes.values())
-    if declared > bound:
-        raise _failed("SAVE_TOO_LARGE", f"the saves are {declared} bytes by stat, over the manifest's save_copy_kib bound of {bound} bytes")
-    # 3. read, verify, write, into a folder of its own; any failure removes that folder (no partial copy stays).
+    # 2. read, verify, write, into a folder of its own; any failure removes that folder (no partial copy stays).
     folder = _new_folder(Path(run_dir) / FOLDER_NAME)
     try:
         copied: list[CopiedFile] = []
         total = 0
         for index, path in enumerate(wanted):
             if not present[path]:
-                copied.append(CopiedFile(path, "missing_optional", None, 0, None))
+                copied.append(CopiedFile(path, "missing_optional", None, 0))
                 continue
             digest, parts = hashlib.sha1(), []  # noqa: S324 - a checksum for comparison, not security
 
@@ -184,12 +164,12 @@ async def save_copy(files: _Files, manifest: Any, run_dir: Path, *, cap_bytes: i
                 digest.update(chunk)
                 parts.append(chunk)
 
-            length = await _stream(files, path, cap_bytes, bound - total, sink, sizes[path])
+            length = await _stream(files, path, cap_bytes, bound - total, sink)
             _write_atomic(folder / f"{index:02d}-{basename(path)}", b"".join(parts))
             total += length
-            copied.append(CopiedFile(path, "copied", digest.hexdigest(), length, sizes[path]))
+            copied.append(CopiedFile(path, "copied", digest.hexdigest(), length))
         rows = [
-            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length, "stat_size": f.stat_size}
+            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length}
             for f in copied
         ]
         _write_atomic(folder / "copy.json", json.dumps({"files": rows, "total_bytes": total}, indent=1).encode())
@@ -203,11 +183,10 @@ async def rehash(files: _Files, paths: Sequence[str], *, cap_bytes: int) -> dict
     """``{path: (sha1, length)}`` of each path read now by the same chunked read; None for a path that is missing."""
     result: dict[str, tuple[str, int] | None] = {}
     for path in paths:
-        size = await files.stat_size(path)
-        if size is None:
+        if not (await files.exists_many([path]))[0]:
             result[path] = None
             continue
         digest = hashlib.sha1()  # noqa: S324
-        length = await _stream(files, path, cap_bytes, REHASH_LIMIT_BYTES, digest.update, size)
+        length = await _stream(files, path, cap_bytes, REHASH_LIMIT_BYTES, digest.update)
         result[path] = (digest.hexdigest(), length)
     return result

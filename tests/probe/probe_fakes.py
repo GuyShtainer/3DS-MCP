@@ -27,6 +27,10 @@ ERRNO_ENOENT, ERRNO_EMFILE = 2, 24
 TEST_NAME = "0MCPTEST"
 
 
+# Luma's stat reply, byte for byte (tio.c, v13.4 and master): no size, no mode; "F0;" repeated for any existing path.
+LUMA_STAT_REPLY = b"F0;" + (b"F0;" * 22)[:64]
+
+
 class LoopbackListener:
     """A loopback TCP listener whose accept thread hands each connection to ``on_conn``, with a ``close()`` that
     stops the accept thread before it frees the socket's file descriptor.
@@ -408,12 +412,6 @@ class FakeStub:
     def _stat(self, path: str):
         return self.console.read_path(self.norm(path))
 
-    @staticmethod
-    def _stat_struct(entry) -> bytes:
-        is_dir = entry == "dir"
-        size = 0 if is_dir else len(entry)
-        return struct.pack(">IIIIIIIQQQIII", 0, 0, 0o040755 if is_dir else 0o100644, 1, 0, 0, 0, size, 512, 0, 0, 0, 0)
-
     # ---- server loop ---------------------------------------------------------------------------------
     def _serve(self, conn: socket.socket) -> None:
         state = {"no_ack": False, "pending_noack": False, "opens": 0, "fds": {}, "next_fd": 3, "stat": set()}
@@ -572,17 +570,19 @@ class FakeStub:
                 state["stat"].discard(self.norm(path))
                 return b"F-1,2"
             state["stat"].add(self.norm(path))
-            return b"F0;" + escape(self._stat_struct(entry))
+            return LUMA_STAT_REPLY
         if op == "open":
             hex_path, flags, _mode = args.decode().split(",")
             path, flags = self.norm(bytes.fromhex(hex_path).decode()), int(flags, 16)
             parent = path.rsplit("/", 1)[0]
             if path not in state["stat"] and not (flags & 0x200 and parent in state["stat"]):
                 self.violations.append(f"open without a fresh successful stat on this connection: {path}")
-            if self.console.app_holds_files and path in (EDGES_PATH, "sdmc:/3ds-mcp/testapp/frames.csv"):
+            # Luma's stat has no size, so a size is a read probe; only a write-open of a held log is a violation now
+            if self.console.app_holds_files and flags & 0xE01 and path in (EDGES_PATH, "sdmc:/3ds-mcp/testapp/frames.csv"):
                 self.violations.append(f"open of a file the running test app holds open: {path}")
             if self.console.read_path(path) == "dir":
                 self.violations.append(f"open of a directory: {path}")
+                return b"F-1,15"
             state["stat"].discard(path)
             state["opens"] += 1
             self.max_opens_seen = max(self.max_opens_seen, state["opens"])
@@ -617,7 +617,7 @@ class FakeStub:
             return b"F%x" % len(data)
         if op == "fstat":
             entry = self.console.read_path(state["fds"][int(args, 16)])
-            return b"F0;" + escape(self._stat_struct(entry))
+            return LUMA_STAT_REPLY
         if op == "unlink":
             path = self.norm(bytes.fromhex(args.decode()).decode())
             if path not in state["stat"]:

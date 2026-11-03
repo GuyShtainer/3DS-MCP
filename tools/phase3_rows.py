@@ -235,9 +235,9 @@ class Outcome:
 
 @dataclass(frozen=True)
 class StatInfo:
+    """Existence only: Luma's vFile stat has no size and no mode (tio.c); a size comes from ``size`` (a read probe)."""
+
     exists: bool
-    size: int = 0
-    is_dir: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,7 +307,10 @@ class Rig(Protocol):
         """osdata: the running pid of ``proc8``, or None."""
 
     def stat(self, path: str) -> StatInfo:
-        """Stat only (no read)."""
+        """Stat only (no read): existence, nothing else."""
+
+    def size(self, path: str) -> int:
+        """The size of an existing FILE, learned by a bounded read probe (never call it on a folder)."""
 
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         """A fenced ranged read.  The rows call it only on files nobody holds open."""
@@ -1065,6 +1068,9 @@ class Sitting:
     def stat(self, path: str) -> StatInfo:
         return self.read("stat", path)
 
+    def size(self, path: str) -> int:
+        return self.read("size", path)
+
     def read_range(self, path: str, offset: int, length: int) -> bytes:
         return self.read("read_range", path, offset, length)
 
@@ -1138,8 +1144,9 @@ class Sitting:
         info = self.stat(FRAMES_CSV)
         if not info.exists:
             raise RowStop(FAIL, "frames.csv does not exist")
-        offset = max(0, info.size - HIST_READ_MAX)
-        return whole_lines(self.read_all_from(FRAMES_CSV, offset, info.size - offset), from_start=offset == 0)
+        size = self.size(FRAMES_CSV)
+        offset = max(0, size - HIST_READ_MAX)
+        return whole_lines(self.read_all_from(FRAMES_CSV, offset, size - offset), from_start=offset == 0)
 
     def read_all_from(self, path: str, offset: int, length: int) -> bytes:
         out = bytearray()
@@ -1154,7 +1161,7 @@ class Sitting:
         info = self.stat(BOOT_TXT)
         if not info.exists:
             raise RowStop(FAIL, "boot.txt does not exist")
-        block = last_block(self.read_all(BOOT_TXT, info.size).decode("utf-8", errors="replace"))
+        block = last_block(self.read_all(BOOT_TXT, self.size(BOOT_TXT)).decode("utf-8", errors="replace"))
         if "start_ms" not in block or "build_id" not in block:
             raise RowStop(FAIL, "boot.txt's last block has no start_ms or build_id")
         return block
@@ -1287,14 +1294,14 @@ class Sitting:
         if self.pid() is not None:
             raise RowStop(NOT_RUN, "the test app is running: arm.txt is written only while it is not")
         folder = self.stat(FSMATRIX_DIR)
-        if not (folder.exists and folder.is_dir):
+        if not folder.exists:  # existence only: Luma's stat cannot tell a folder from a file
             raise RowStop(NOT_RUN, f"{FSMATRIX_DIR} does not exist: make the empty folder on the card (RUNBOOK step 1), then run again")
         if self.stat(STOP_FILE).exists:
             raise RowStop(NOT_RUN, f"{STOP_FILE} exists: an earlier matrix stopped. Check the card on the Mac (fsck_msdos -n), "
                                    "then delete stop.txt by hand. The script never arms while it exists")
         # the CSV on the card now (a Phase 0 run left one): remember its hash, so a stale file is never read as this run's result
         before = self.stat(MATRIX_CSV)
-        rs["before_sha"] = hashlib.sha1(self.read_all(MATRIX_CSV, before.size)).hexdigest() if before.exists else ""
+        rs["before_sha"] = hashlib.sha1(self.read_all(MATRIX_CSV, self.size(MATRIX_CSV))).hexdigest() if before.exists else ""
         self.step("write arm.txt")
         if not self.stat(ARM_FILE).exists:
             out = self.call("put", ARM_FILE, b"arm\n")
@@ -1330,7 +1337,7 @@ class Sitting:
         info = self.stat(MATRIX_CSV)
         if not info.exists:
             raise RowStop(FAIL, "fsmatrix.csv does not exist after the matrix: the matrix did not run this time")
-        raw = self.read_all(MATRIX_CSV, info.size)
+        raw = self.read_all(MATRIX_CSV, self.size(MATRIX_CSV))
         self.num("csv_bytes", len(raw))
         self.num("csv_sha1", hashlib.sha1(raw).hexdigest()[:12])
         self.num("csv_file", self.evidence("fsmatrix.csv", raw))
@@ -1422,7 +1429,7 @@ class Sitting:
 
     def _folder_exists(self) -> bool:
         info = self.stat(probe_folder(self.proc8))
-        return info.exists and info.is_dir
+        return info.exists  # existence only (Luma's stat cannot tell a folder)
 
     def row_pm2(self) -> tuple[str, str]:
         rs = self.rowstate("PM2")

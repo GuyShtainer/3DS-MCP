@@ -1,4 +1,4 @@
-"""Lane E (Phase 2): read_chunk, stat_size, the save copy (logic over an in-memory card, I/O over the vFile stub), rehash,
+"""Lane E (Phase 2): read_chunk, file_size, the save copy (logic over an in-memory card, I/O over the vFile stub), rehash,
 and the n3ds_save_copy tool through the real gate."""
 
 from __future__ import annotations
@@ -60,19 +60,13 @@ class Spec:
 class Mem:
     """An in-memory card with the three calls the copy uses; every call is logged."""
 
-    def __init__(self, files: dict[str, bytes], *, stat_lie: dict[str, int] | None = None, short_after: int | None = None):
-        self.files, self.stat_lie, self.short_after = dict(files), stat_lie or {}, short_after
+    def __init__(self, files: dict[str, bytes], *, short_after: int | None = None):
+        self.files, self.short_after = dict(files), short_after
         self.log: list[tuple] = []
 
     async def exists_many(self, paths):
         self.log.append(("exists_many", tuple(paths)))
         return [p in self.files for p in paths]
-
-    async def stat_size(self, path):
-        self.log.append(("stat", path))
-        if path not in self.files:
-            return None
-        return self.stat_lie.get(path, len(self.files[path]))
 
     async def read_chunk(self, path, offset, count):
         self.log.append(("read", path, offset, count))
@@ -93,7 +87,7 @@ async def test_a_one_mib_save_is_copied_in_five_transfers(tmp_path):
     assert len(card.reads()) == 5 == math.ceil(MIB / CAP)
     assert all(count <= CAP for _, _, _, count in card.reads())
     (entry,) = result.files
-    assert entry.status == "copied" and entry.length == MIB == entry.stat_size and entry.sha1 == sha(data)
+    assert entry.status == "copied" and entry.length == MIB and entry.sha1 == sha(data)
     assert result.total_bytes == MIB
     assert (result.folder / "00-a.sav").read_bytes() == data and result.folder.parent == tmp_path / FOLDER_NAME and result.folder.name.startswith("001-")
 
@@ -166,7 +160,7 @@ async def test_a_missing_optional_save_is_recorded_not_refused(tmp_path):
     card = Mem({SAVE: b"s"})
     result = await save_copy(card, Spec(optional_saves=(OPT,)), tmp_path, cap_bytes=CAP)
     missing = [f for f in result.files if f.status == "missing_optional"]
-    assert missing == [type(missing[0])(OPT, "missing_optional", None, 0, None)]
+    assert missing == [type(missing[0])(OPT, "missing_optional", None, 0)]
     assert not (result.folder / "01-b.sav").exists() and result.total_bytes == 1
 
 
@@ -182,37 +176,19 @@ async def test_a_manifest_with_no_paths_copies_nothing(tmp_path):
     assert result.files == () and result.total_bytes == 0 and card.log == []
 
 
-async def test_a_short_read_is_save_copy_short_and_leaves_no_file(tmp_path):
-    card = Mem({SAVE: blob(MIB)}, short_after=CAP)  # the console stops answering after the first chunk
-    with pytest.raises(FilesFailed, match="SAVE_COPY_SHORT") as caught:
-        await save_copy(card, Spec(), tmp_path, cap_bytes=CAP)
-    assert caught.value.reason is getattr(Reason, "SAVE_COPY_SHORT", Reason.BAD_ARGUMENT)
-    assert list((tmp_path / FOLDER_NAME).iterdir()) == []  # the new folder was removed
+async def test_a_console_that_stops_answering_reads_as_the_end_of_the_file(tmp_path):
+    # Luma's stat has no size, so a truncated answer cannot be told from EOF; the copy is whole as far as the console says.
+    card = Mem({SAVE: blob(MIB)}, short_after=CAP)
+    result = await save_copy(card, Spec(), tmp_path, cap_bytes=CAP)
+    assert result.files[0].length == CAP
 
 
-async def test_a_stat_size_larger_than_the_file_is_save_copy_short(tmp_path):
-    card = Mem({SAVE: b"x" * 100}, stat_lie={SAVE: 101})
-    with pytest.raises(FilesFailed, match="SAVE_COPY_SHORT.*100 bytes.*stat size is 101"):
-        await save_copy(card, Spec(), tmp_path, cap_bytes=CAP)
-
-
-async def test_a_file_longer_than_its_stat_size_is_also_a_stop(tmp_path):
-    card = Mem({SAVE: b"x" * 100}, stat_lie={SAVE: 99})
-    with pytest.raises(FilesFailed, match="SAVE_COPY_SHORT"):
-        await save_copy(card, Spec(), tmp_path, cap_bytes=CAP)
-
-
-async def test_the_second_file_failing_stops_the_copy(tmp_path):
-    card = Mem({SAVE: b"s", BAK: b"b" * 10}, stat_lie={BAK: 11})
-    with pytest.raises(FilesFailed, match="SAVE_COPY_SHORT.*settings.ini"):
-        await save_copy(card, Spec(backup=(BAK,)), tmp_path, cap_bytes=CAP)
-
-
-async def test_over_the_bound_by_stat_is_refused_before_any_read(tmp_path):
+async def test_over_the_bound_is_refused_while_reading_with_save_too_large(tmp_path):
     card = Mem({SAVE: blob(MIB)})
     with pytest.raises(FilesFailed, match="SAVE_TOO_LARGE"):
         await save_copy(card, Spec(save_copy_kib=1023), tmp_path, cap_bytes=CAP)
-    assert card.reads() == []
+    assert card.reads()  # judged by the bytes read, never by a stat size
+    assert list((tmp_path / FOLDER_NAME).iterdir()) == []  # the new folder was removed
 
 
 async def test_exactly_the_bound_is_allowed(tmp_path):
@@ -230,7 +206,7 @@ async def test_the_bound_counts_every_file_in_total(tmp_path):
 
 async def test_a_file_that_grows_past_the_bound_while_copying_stops(tmp_path):
     big = blob(3000)
-    card = Mem({SAVE: big}, stat_lie={SAVE: 500})  # stat said 500, the file is 3000, the bound is 1 KiB
+    card = Mem({SAVE: big})  # the file is 3000 bytes, the bound is 1 KiB
     with pytest.raises(FilesFailed, match="SAVE_TOO_LARGE"):
         await save_copy(card, Spec(save_copy_kib=1), tmp_path, cap_bytes=700)
     assert max(count for *_, count in card.reads()) <= 700
@@ -241,15 +217,6 @@ async def test_no_save_copy_kib_is_refused_not_unbounded(tmp_path):
     with pytest.raises(Refused, match="save_copy_kib"):
         await save_copy(card, Spec(save_copy_kib=0), tmp_path, cap_bytes=CAP)
     assert card.log == []
-
-
-async def test_a_path_that_vanishes_between_exists_and_stat_fails(tmp_path):
-    class Vanishing(Mem):
-        async def stat_size(self, path):
-            return None
-
-    with pytest.raises(FilesFailed, match="vanished"):
-        await save_copy(Vanishing({SAVE: b"s"}), Spec(), tmp_path, cap_bytes=CAP)
 
 
 async def test_more_than_sixteen_paths_are_checked_in_batches(tmp_path):
@@ -293,12 +260,6 @@ async def test_rehash_sees_a_changed_file(tmp_path):
     first = await rehash(card, [SAVE], cap_bytes=CAP)
     card.files[SAVE] = b"after!"
     assert (await rehash(card, [SAVE], cap_bytes=CAP))[SAVE] != first[SAVE]
-
-
-async def test_rehash_of_a_short_read_fails_like_the_copy():
-    card = Mem({SAVE: b"x" * 100}, stat_lie={SAVE: 120})
-    with pytest.raises(FilesFailed, match="SAVE_COPY_SHORT"):
-        await rehash(card, [SAVE], cap_bytes=CAP)
 
 
 async def test_rehash_of_nothing_is_empty():
@@ -387,22 +348,22 @@ async def test_read_chunk_of_a_missing_file_raises_file_not_found(env):
         await e.sd.read_chunk("sdmc:/3ds-mcp/saveapp/gone", 0, 10)
 
 
-async def test_stat_size_reports_the_size_or_none(env):
+async def test_file_size_reports_the_size_or_none(env):
     e = env({SAVE: blob(777)})
-    assert await e.sd.stat_size(SAVE) == 777
-    assert await e.sd.stat_size("sdmc:/3ds-mcp/saveapp/none.sav") is None
+    assert await e.sd.file_size(SAVE) == 777
+    assert await e.sd.file_size("sdmc:/3ds-mcp/saveapp/none.sav") is None
 
 
-async def test_stat_size_of_a_directory_fails(env):
+async def test_file_size_of_a_directory_fails(env):
     e = env({})
     with pytest.raises(FilesFailed, match="directory"):
-        await e.sd.stat_size("sdmc:/3ds-mcp/saveapp")
+        await e.sd.file_size("sdmc:/3ds-mcp/saveapp")
 
 
-async def test_stat_size_outside_the_policy_is_refused(env):
+async def test_file_size_outside_the_policy_is_refused(env):
     e = env({"sdmc:/luma/config.ini": b"x"})
     with pytest.raises(Refused):
-        await e.sd.stat_size("sdmc:/luma/config.ini")
+        await e.sd.file_size("sdmc:/luma/config.ini")
 
 
 async def test_a_one_mib_save_over_the_real_service_is_five_transfers_with_a_stable_sha1(env, tmp_path):
@@ -414,7 +375,7 @@ async def test_a_one_mib_save_over_the_real_service_is_five_transfers_with_a_sta
     two = await save_copy(e.sd, spec, tmp_path / "c2", cap_bytes=e.sd.cap_bytes)
     assert e.opens() == 10
     (entry,) = one.files
-    assert entry.length == entry.stat_size == MIB and entry.sha1 == sha(data) == two.files[0].sha1
+    assert entry.length == MIB and entry.sha1 == sha(data) == two.files[0].sha1
     assert (one.folder / "00-a.sav").read_bytes() == data
     assert e.stub.violations == []
 
@@ -426,11 +387,11 @@ async def test_the_real_service_missing_required_save_reads_nothing(env, tmp_pat
     assert e.opens() == 0 and e.stub.violations == []
 
 
-async def test_the_real_service_short_read_when_stat_lies(env, tmp_path):
-    e = env({SAVE: blob(3000)})
-    e.stub.stat_size_lie = 4000
-    with pytest.raises(FilesFailed, match="SAVE_COPY_SHORT"):
-        await save_copy(e.sd, Spec(), tmp_path / "c", cap_bytes=e.sd.cap_bytes)
+async def test_the_real_service_copies_a_file_over_luma_s_byte_exact_stat_reply(env, tmp_path):
+    data = blob(3000)
+    e = env({SAVE: data})
+    result = await save_copy(e.sd, Spec(), tmp_path / "c", cap_bytes=e.sd.cap_bytes)
+    assert result.files[0].length == 3000 and result.files[0].sha1 == sha(data) and e.stub.violations == []
 
 
 async def test_the_real_service_optional_missing_is_recorded(env, tmp_path):
@@ -518,7 +479,7 @@ async def test_the_tool_reports_over_the_bound_as_failed(tool):
     s = tool({SAVE: blob(5000)}, bound_kib=1)
     result = await s.h.call("n3ds_save_copy", app="saveapp")
     assert result.is_error and result.content[0].text.startswith("FAILED") and "SAVE_TOO_LARGE" in result.content[0].text
-    assert s.stub.opens() == []
+    assert len(s.stub.opens()) == 1  # judged while reading, not from a stat size
 
 
 async def test_the_tool_refuses_an_unknown_app(tool):
@@ -558,17 +519,18 @@ async def test_a_copy_never_reuses_an_existing_folder_even_if_the_sequence_colli
 async def test_a_failed_second_copy_leaves_the_first_intact_and_no_partial(tmp_path):  # E-1, E-3
     card = Mem({SAVE: b"keep me"})
     first = await save_copy(card, Spec(), tmp_path, cap_bytes=CAP)
-    card.stat_lie[SAVE] = 99
-    with pytest.raises(FilesFailed):
-        await save_copy(card, Spec(), tmp_path, cap_bytes=CAP)
+    card.files[SAVE] = b"x" * 2048 + b"y" * 1024  # now over a 1 KiB bound
+    with pytest.raises(FilesFailed, match="SAVE_TOO_LARGE"):
+        await save_copy(card, Spec(save_copy_kib=1), tmp_path, cap_bytes=CAP)
+    card.files[SAVE] = b"keep me"
     assert [p.name for p in first.folder.parent.iterdir()] == [first.folder.name]
     assert (first.folder / "00-a.sav").read_bytes() == b"keep me"
 
 
 async def test_a_later_file_failing_removes_the_earlier_files_of_that_copy(tmp_path):  # E-3
-    card = Mem({SAVE: b"s", BAK: b"b" * 10}, stat_lie={BAK: 11})
-    with pytest.raises(FilesFailed):
-        await save_copy(card, Spec(backup=(BAK,)), tmp_path, cap_bytes=CAP)
+    card = Mem({SAVE: b"s", BAK: b"b" * 2000})
+    with pytest.raises(FilesFailed, match="SAVE_TOO_LARGE"):
+        await save_copy(card, Spec(backup=(BAK,), save_copy_kib=1), tmp_path, cap_bytes=CAP)
     assert list((tmp_path / FOLDER_NAME).iterdir()) == []
 
 
@@ -664,7 +626,7 @@ async def test_w3_a_game_image_under_a_backup_directory_is_never_read_stat_or_li
         with pytest.raises(Refused):
             await e.sd.exists(path)
         with pytest.raises(Refused):
-            await e.sd.stat_size(path)
+            await e.sd.file_size(path)
     with pytest.raises(Refused):
         await e.sd.ls("sdmc:/3ds/other/x.nds/")
     assert e.stub.opens() == [] or all("game" not in str(o) for o in e.stub.opens())
@@ -686,9 +648,9 @@ async def test_w4_a_transient_path_can_be_stat_for_existence_only(env):
     assert await e.sd.exists(transient) is True
     assert await e.sd.exists("sdmc:/3ds/other/cache/inner.bin") is True  # a directory prefix covers its children
     with pytest.raises(Refused):
-        await e.sd.stat_size(transient)  # the size is not for the asking
+        await e.sd.file_size(transient)  # the size is not for the asking
     with pytest.raises(Refused):
-        await e.sd.stat_size("sdmc:/3ds/other/cache/inner.bin")
+        await e.sd.file_size("sdmc:/3ds/other/cache/inner.bin")
     with pytest.raises(Refused):
         await e.sd.read_chunk(transient, 0, 10)
     with pytest.raises(Refused):

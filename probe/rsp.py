@@ -15,7 +15,6 @@ from __future__ import annotations
 import posixpath
 import re
 import socket
-import struct
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -90,20 +89,10 @@ def frame(payload: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class StatResult:
-    """Parsed answer of a vFile stat."""
+    """Existence only: Luma's vFile stat never fills the size and escapes its own buffer into itself (tio.c, v13.4 and
+    master), so a success body is ``F0;`` repeated; no size, no mode."""
 
     exists: bool
-    is_dir: bool = False
-    size: int = 0
-
-
-def parse_stat(body: bytes) -> StatResult:
-    """Parse the 64-byte big-endian struct of a successful stat (mode at +8, size u64 at +28)."""
-    if len(body) < 36:
-        return StatResult(True)
-    mode = struct.unpack(">I", body[8:12])[0]
-    size = struct.unpack(">Q", body[28:36])[0]
-    return StatResult(True, is_dir=bool(mode & 0o040000), size=size)
 
 
 class RspClient:
@@ -358,12 +347,12 @@ class VFile:
 
     def _decode_stat(self, reply: bytes, path: str) -> StatResult:
         try:
-            _, body = self._parse_f(reply, "stat")
+            self._parse_f(reply, "stat")
         except VFileError as error:
             if error.errno == ERRNO_ENOENT:
                 return StatResult(False)
             raise
-        return parse_stat(body)
+        return StatResult(True)
 
     def stat(self, path: str) -> StatResult:
         """Stat one path; a missing file is ``exists=False``, any other failure raises."""
@@ -395,11 +384,8 @@ class VFile:
     def _check_rule7(self, path: str, create: bool) -> None:
         """Rule 7: a fresh stat right before every open (a cached one can be stale: the file may have gone),
         never of a directory; a create needs the parent to exist."""
-        found = self.stat(path)
-        if found.exists:
-            if found.is_dir:
-                raise VFileError("open", ERRNO_EISDIR)
-            return
+        if self.stat(path).exists:
+            return  # a folder is not caught here: Luma's stat cannot tell it from a file
         if not create:
             raise VFileError("open", ERRNO_ENOENT)  # never open a path that was not found
         parent = posixpath.dirname(path.rstrip("/"))
@@ -434,15 +420,14 @@ class VFile:
         return written
 
     def fstat(self, fd: int) -> StatResult:
-        _, body = self._parse_f(self.client.transact(f"vFile:fstat:{fd:x}".encode()), "fstat")
-        return parse_stat(body)
+        self._parse_f(self.client.transact(f"vFile:fstat:{fd:x}".encode()), "fstat")
+        return StatResult(True)
 
     def unlink(self, path: str, *, owned: set[str] | frozenset[str]) -> None:
         """Delete a file this run made: ``path`` must be in ``owned`` and must stat as a file right now."""
         if path not in owned:
             raise Rule7Violation(f"refusing to delete a file this run did not make: {path}")
-        found = self.stat(path)
-        if not found.exists or found.is_dir:
+        if not self.stat(path).exists:
             raise VFileError("unlink", ERRNO_ENOENT)
         self._parse_f(self.client.transact(b"vFile:unlink:" + path.encode().hex().encode()),
                       "unlink")
@@ -463,6 +448,27 @@ class VFile:
                 out += piece
                 position += len(piece)
             return bytes(out)
+        finally:
+            self.close(fd)
+
+    def file_size(self, path: str, *, limit: int = 1 << 30) -> int:
+        """The size of ``path``, learned by 1-byte preads (stat has none): doubling offsets, then a binary search."""
+        fd = self.open(path)
+        try:
+            def has(offset: int) -> bool:
+                return bool(self.pread(fd, 1, offset))
+
+            if not has(0):
+                return 0
+            low, high = 0, 1
+            while has(high):
+                if high >= limit:
+                    raise RspError(f"{path} is larger than {limit} bytes")
+                low, high = high, min(high * 2, limit)
+            while high - low > 1:
+                mid = (low + high) // 2
+                low, high = (mid, high) if has(mid) else (low, mid)
+            return high
         finally:
             self.close(fd)
 

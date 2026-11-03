@@ -11,13 +11,12 @@ path (or, for a create, of its parent), so a failed open never happens; only sta
 from __future__ import annotations
 
 import socket
-import struct
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from threeds_mcp.calibration import NAGLE_ARM, NODELAY_ARM, throughput_source_refusal  # noqa: F401  (re-exported)
-from threeds_mcp.files.meter import Meter, TimedOut
+from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import parent
 
 VFILE_PORT = 4002
@@ -93,20 +92,10 @@ def frame(payload: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class StatResult:
-    """Parsed answer of a vFile stat. ``size`` is advisory only: sizes are decided by reading to EOF."""
+    """Existence only. Luma's vFile ``stat`` never fills the size and escapes its own buffer into itself (tio.c, v13.4 and
+    master), so a success body is ``F0;`` repeated and carries no size and no mode; sizes come from reading, folders are unknown."""
 
     exists: bool
-    is_dir: bool = False
-    size: int = 0
-
-
-def parse_stat(body: bytes) -> StatResult:
-    """Parse the 64-byte big-endian struct of a successful stat (mode at +8, size u64 at +28)."""
-    if len(body) < 36:
-        return StatResult(True)
-    mode = struct.unpack(">I", body[8:12])[0]
-    size = struct.unpack(">Q", body[28:36])[0]
-    return StatResult(True, is_dir=bool(mode & 0o040000), size=size)
 
 
 def _parse_f(reply: bytes, op: str) -> tuple[int, bytes]:
@@ -311,12 +300,12 @@ class VFileClient:
         """Stat one path; a missing file is ``exists=False``, any other failure raises."""
         reply = self.transact(b"vFile:stat:" + path.encode().hex().encode())
         try:
-            _, body = _parse_f(reply, "stat")
+            _parse_f(reply, "stat")
         except VFileError as error:
             if error.errno == ERRNO_ENOENT:
                 return StatResult(False)
             raise
-        return parse_stat(body)
+        return StatResult(True)
 
     def stat_many(self, paths: Sequence[str]) -> list[StatResult]:
         """Stat several paths in one pipelined batch, results in the order of ``paths``.
@@ -328,28 +317,24 @@ class VFileClient:
         results = []
         for reply in replies:
             try:
-                _, body = _parse_f(reply, "stat")
+                _parse_f(reply, "stat")
             except VFileError as error:
                 if error.errno != ERRNO_ENOENT:
                     raise
                 results.append(StatResult(False))
             else:
-                results.append(parse_stat(body))
+                results.append(StatResult(True))
         return results
 
     # ---- open / io -----------------------------------------------------------------------
     def _check_rule7(self, path: str, create: bool) -> None:
-        """A fresh stat right before every open; never open a directory or a path that was not found;
-        a create needs its parent to exist."""
-        found = self.stat(path)
-        if found.exists:
-            if found.is_dir:
-                raise VFileError("open", ERRNO_EISDIR)
+        """A fresh stat right before every open; never open a path that was not found; a create needs its parent to
+        exist. Luma's stat cannot tell a folder from a file, so a folder is only caught by the open's own errno."""
+        if self.stat(path).exists:
             return
         if not create:
             raise VFileError("open", ERRNO_ENOENT)
-        parent_found = self.stat(parent(path))
-        if not parent_found.exists or not parent_found.is_dir:
+        if not self.stat(parent(path)).exists:
             raise VFileError("open", ERRNO_ENOENT)
 
     def _open_once(self, path: str, flags: int, on_sent: Callable[[], None] | None = None) -> int:
@@ -402,13 +387,38 @@ class VFileClient:
         return _parse_f(self.transact(packet), "pwrite")[0]
 
     def unlink(self, path: str) -> None:
-        """Delete a file that stats as a file right now (the caller checked it is one of ours)."""
-        found = self.stat(path)
-        if not found.exists or found.is_dir:
+        """Delete a file that stats as existing right now (the caller checked it is one of ours)."""
+        if not self.stat(path).exists:
             raise VFileError("unlink", ERRNO_ENOENT)
         _parse_f(self.transact(b"vFile:unlink:" + path.encode().hex().encode()), "unlink")
 
     # ---- whole-file helpers ----------------------------------------------------------------
+    def file_size(self, path: str, meter: Callable[[int], None], *, limit: int) -> int:
+        """The size of ``path``, learned by reading since ``stat`` has none: one open, 1-byte preads at doubling
+        offsets until one is past the end, then a binary search. About 2 x log2(size) round trips, so the save copy
+        (which reads to EOF anyway) does not use it. Raises ``TooLarge`` when a byte exists at offset ``limit``."""
+        fd = self.open(path, O_RDONLY)
+        try:
+            def has(offset: int) -> bool:
+                piece = self.pread(fd, 1, offset)
+                if piece:
+                    meter(1)
+                return bool(piece)
+
+            if not has(0):
+                return 0
+            low, high = 0, 1  # a byte lies at `low`; nothing is known at `high`
+            while has(high):
+                if high >= limit:
+                    raise TooLarge
+                low, high = high, min(high * 2, limit)
+            while high - low > 1:
+                mid = (low + high) // 2
+                low, high = (mid, high) if has(mid) else (low, mid)
+            return high
+        finally:
+            self._close_quietly(fd)
+
     def read_file(self, path: str, meter: Callable[[int], None], *, limit: int | None = None) -> bytes:
         """Read to EOF (the size is learned by reading). ``meter(n)`` is called per piece and may raise.
 

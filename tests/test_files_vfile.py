@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from tests.fakes.files import FakeVFileStub
-from threeds_mcp.files.vfile import VFileClient, VFileError
+from threeds_mcp.files.meter import TooLarge
+from threeds_mcp.files.vfile import StatResult, VFileClient, VFileError
 
 PATH = "sdmc:/3ds-mcp/testapp/boot.txt"
 
@@ -40,11 +41,37 @@ def test_a_missing_file_is_found_missing_by_stat_and_no_open_is_sent(stub):
     assert stub.opens() == [] and stub.violations == []
 
 
-def test_a_directory_is_never_opened(stub):
+def test_a_directory_cannot_be_told_by_stat_so_the_opens_errno_stops_it(stub):
+    # Luma's stat body is the same for a folder and a file (tio.c), so the client cannot refuse a folder before the open.
     client = client_for(stub)
-    with pytest.raises(VFileError):
+    with pytest.raises(VFileError) as caught:
         client.read_file("sdmc:/3ds-mcp/testapp", no_meter)
-    assert stub.opens() == [] and stub.violations == []
+    assert (caught.value.op, caught.value.errno) == ("open", 21)
+
+
+def test_stat_is_existence_only_over_luma_s_byte_exact_reply(stub):
+    client = client_for(stub)
+    assert client.stat(PATH) == StatResult(True) and client.stat("sdmc:/3ds-mcp/testapp") == StatResult(True)
+    assert client.stat("sdmc:/3ds-mcp/testapp/nope.txt") == StatResult(False)
+    assert client.stat_many([PATH, "sdmc:/3ds-mcp/testapp/nope.txt"]) == [StatResult(True), StatResult(False)]
+    assert stub.violations == []
+
+
+@pytest.mark.parametrize("size", [0, 1, 2, 3, 5, 511, 512, 513, 4095, 4096, 4097, 70_000])
+def test_file_size_is_learned_by_a_one_byte_read_probe_in_one_open(stub, size):
+    stub.files[PATH] = b"q" * size
+    client = client_for(stub)
+    assert client.file_size(PATH, no_meter, limit=1 << 20) == size
+    assert len(stub.opens()) == 1 and stub.violations == []
+    assert len([line for line in stub.log if line.startswith("vFile:pread")]) <= 2 * (size.bit_length() + 1)
+
+
+def test_file_size_stops_with_too_large_when_a_byte_lies_at_the_limit(stub):
+    stub.files[PATH] = b"q" * 1000
+    client = client_for(stub)
+    assert client.file_size(PATH, no_meter, limit=1000) == 1000  # exactly the limit is allowed
+    with pytest.raises(TooLarge):
+        client.file_size(PATH, no_meter, limit=999)
 
 
 def test_create_needs_an_existing_parent_and_never_opens_otherwise(stub):

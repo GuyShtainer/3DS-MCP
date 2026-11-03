@@ -124,11 +124,11 @@ async def test_the_console_port_stats_reads_and_counts_open_errors_through_the_r
     rig = built.rig
     assert rig is not None and isinstance(rig.port, RealConsolePort)
     folder = await in_thread(rig.stat, "sdmc:/3ds-mcp/testapp")
-    assert folder.exists and folder.is_dir
+    assert folder.exists
     boot = await in_thread(rig.stat, BOOT)
-    assert boot.exists and not boot.is_dir and boot.size == len(boot_txt())
+    assert boot.exists and await in_thread(rig.size, BOOT) == len(boot_txt())
     assert not (await in_thread(rig.stat, "sdmc:/3ds-mcp/testapp/none.csv")).exists
-    assert (await in_thread(rig.stat, f"{PROBE_FOLDER}")).is_dir                # the generic stat is allowed in the probe tree
+    assert (await in_thread(rig.stat, f"{PROBE_FOLDER}")).exists                # the generic stat is allowed in the probe tree
     assert await in_thread(rig.read_range, BOOT, 0, 10) == boot_txt()[:10]
     assert await in_thread(rig.read_range, BOOT, 5, 3) == boot_txt()[5:8]
     with pytest.raises(rows.RigError):

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import socket
-import struct
 import threading
 import time
 from pathlib import Path
@@ -26,6 +25,11 @@ BOOT_TEXT = (
     "build_id=OLDBUILD\nstart_ms=1\ng_frame_addr=0x200000\ng_ms_addr=0x200004\ng_build_id_addr=0x210000\n\n"
     "build_id=TESTBUILD1\nstart_ms=2\ng_frame_addr=0x100000\ng_ms_addr=0x100004\ng_build_id_addr=0x110000\n\n"
 )
+
+
+# Luma's stat reply, byte for byte (sysmodules/rosalina/source/gdb/tio.c, v13.4 and master): it never fills gst_size and
+# escapes its own buffer into itself, so for every existing file, folder or not, the body is "F0;" repeated.
+LUMA_STAT_REPLY = b"F0;" + (b"F0;" * 22)[:64]
 
 
 class FakeFiles:
@@ -96,7 +100,6 @@ class FakeVFileStub:
         self.status_raw: list[bytes] | None = None  # raw chunks sent instead of a framed reply to "?"
         self.status_log: list[bytes] = []  # every "?" received
         self.violations_after_status: list[str] = []  # selected mode: packets after a non-W00 "?" reply
-        self.stat_size_lie: int | None = None  # stat reports this size instead of the real one
         self._pwrites = 0
         self._closing = False
         self.listener = socket.socket()
@@ -147,13 +150,6 @@ class FakeVFileStub:
         if path in self.dirs:
             return "dir"
         return self.files.get(path)
-
-    def _stat_struct(self, entry: bytes | str) -> bytes:
-        is_dir = entry == "dir"
-        size = 0 if is_dir else len(entry)
-        if not is_dir and self.stat_size_lie is not None:
-            size = self.stat_size_lie
-        return struct.pack(">IIIIIIIQQQIII", 0, 0, 0o040755 if is_dir else 0o100644, 1, 0, 0, 0, size, 512, 0, 0, 0, 0)
 
     def _serve(self, conn: socket.socket) -> None:
         state: dict = {"opens": 0, "fds": {}, "next_fd": 3, "stat": set()}
@@ -219,7 +215,7 @@ class FakeVFileStub:
                 state["stat"].discard(path)
                 return b"F-1,2"
             state["stat"].add(path)
-            return b"F0;" + escape(self._stat_struct(entry))
+            return LUMA_STAT_REPLY
         if name == "open":
             return self._open(args, state)
         if name == "close":
@@ -267,6 +263,7 @@ class FakeVFileStub:
             self.violations.append(f"open without a fresh successful stat on this connection: {path}")
         if self._entry(path) == "dir":
             self.violations.append(f"open of a directory: {path}")
+            return b"F-1,15"
         if self._entry(path) is None and not create:
             self.violations.append(f"failed open (leaks an archive handle on a real console): {path}")
         state["stat"].discard(path)
