@@ -81,6 +81,35 @@ class Pixels:
         return Pixels(region.w, region.h, b"".join(rows))
 
 
+def downscale(pixels: Pixels, factor: int) -> Pixels:
+    """Box-filter ``pixels`` down by ``factor`` (I2): each output channel is the mean of its factor x factor block,
+    rounded half up, ``(sum + n // 2) // n``. Width and height must divide by ``factor``, else ``ImageError``.
+
+    The result is for an inline copy only. It is never matched, stored as a template or used by a closed check.
+    """
+    if isinstance(factor, bool) or not isinstance(factor, int) or factor < 1:
+        raise ImageError("scale factor must be a whole number >= 1")
+    if pixels.width % factor or pixels.height % factor:
+        raise ImageError(f"{pixels.width}x{pixels.height} is not divisible by scale {factor}")
+    if factor == 1:
+        return pixels
+    count, half = factor * factor, factor * factor // 2
+    stride = pixels.width * 3
+    rows = bytearray()
+    for oy in range(pixels.height // factor):
+        row = bytearray(pixels.width // factor * 3)
+        for channel in range(3):
+            planes = [
+                pixels.rgb[(oy * factor + dy) * stride + channel : (oy * factor + dy + 1) * stride : 3]
+                for dy in range(factor)
+            ]
+            columns = [sum(values) for values in zip(*planes, strict=True)]
+            blocks = [sum(values) for values in zip(*(columns[k::factor] for k in range(factor)), strict=True)]
+            row[channel::3] = bytes((total + half) // count for total in blocks)
+        rows += row
+    return Pixels(pixels.width // factor, pixels.height // factor, bytes(rows))
+
+
 # ---------------------------------------------------------------- BMP
 @dataclass(frozen=True)
 class BmpHeader:

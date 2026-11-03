@@ -45,6 +45,7 @@ from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.tools import build_save_copy_tool
 from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
 from threeds_mcp.files.records import run_record_reader
+from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.input import input_specs
@@ -114,13 +115,10 @@ class _GdbProcesses:
         return await self.client.processes()
 
 
-def _port_connector(port: int) -> Callable[[str, int, float], socket.socket]:
-    """A vFile connector that dials ``port`` instead of the one asked for (the loopback test hook)."""
-
-    def connect(host: str, _port: int, timeout: float) -> socket.socket:
-        return socket.create_connection((host, port), timeout)
-
-    return connect
+def _port_connector(port: int, *, nodelay: bool = False) -> Callable[[str, int, float], socket.socket]:
+    """A vFile connector that dials ``port`` instead of the one asked for (the loopback test hook). ``nodelay`` is the
+    ``vfile_nodelay`` flag: it sets ``TCP_NODELAY`` on each connection (``vfile.tcp_connector``)."""
+    return vfile.tcp_connector(nodelay=nodelay, port=port)
 
 
 def _resolve_host() -> tuple[str | None, str]:
@@ -195,7 +193,7 @@ def build_wiring(
         bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
-        connect=_vfile_connect(host), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
+        connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
         record_reader=run_record_reader(run),
     )  # fmt: skip
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
@@ -242,9 +240,9 @@ def _title_id_of(manifests: ManifestRegistry, app: str) -> int | None:
         return None
 
 
-def _vfile_connect(host: str) -> Callable[[str, int, float], socket.socket] | None:
+def _vfile_connect(host: str, *, nodelay: bool = False) -> Callable[[str, int, float], socket.socket] | None:
     port = loopback_port(ENV_VFILE_PORT, host, VFILE_PORT)
-    return None if port == VFILE_PORT else _port_connector(port)
+    return None if port == VFILE_PORT else _port_connector(port, nodelay=nodelay)
 
 
 def _on_gdb_event(console: Console, manifests: ManifestRegistry, link: LinkWatch, event: str, name: str) -> None:

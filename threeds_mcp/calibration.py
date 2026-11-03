@@ -5,9 +5,15 @@
     [params]
     press_hold_ms = 120
 
+    [sources]
+    vfile_throughput_bps = "P0.5n nagle"
+
     [flags.camera]
     on = true
     cleared = "RESULTS.md 2026-10-25"
+
+``[sources]`` (optional, written by ``calibrate``) keeps the probe note of a parameter: only ``vfile_throughput_bps``'s
+is read, to refuse a number measured with ``TCP_NODELAY`` while the ``vfile_nodelay`` flag is off.
 
 **No file = inert.** A value outside its safety range, an unknown key or a wrongly typed
 value refuses the WHOLE file: the server stays inert and ``reason`` says why. A flag is on
@@ -37,6 +43,30 @@ _LUMA_RE = re.compile(r"v\d+\.\d+(?:\.\d+)?", re.ASCII)
 _CONTEXT_RE = re.compile(r"[a-z0-9_]{1,40}(?::[A-Za-z0-9_.\-]{1,40})?", re.ASCII)
 _LIST_KEY = {"tested_luma": "versions", "shot_contexts": "contexts", "menu_inert_keys": "keys"}
 _CLEARED_RE = re.compile(r"RESULTS\.md (\d{4}-\d{2}-\d{2})", re.ASCII)
+_SOURCE_RE = re.compile(r"[\x20-\x7e]{1,80}", re.ASCII)  # calibrate's own limit: printable ASCII, at most 80 characters
+
+# P0.5n (docs/phase2/AMENDMENT-1.md 7): the two arms the probe measures. The source of `vfile_throughput_bps` names the
+# arm it was measured with, and the arm must be the one the `vfile_nodelay` flag picks.
+NAGLE_ARM = "P0.5n nagle"
+NODELAY_ARM = "P0.5n nodelay"
+_P05N = re.compile(r"P0\.5n", re.IGNORECASE)
+THROUGHPUT_PARAM = "vfile_throughput_bps"
+
+
+def throughput_source_refusal(nodelay_flag: bool, source: str) -> str | None:
+    """The reason a ``vfile_throughput_bps`` value must be refused, or None. Fails closed.
+
+    With the flag off, a source that mentions ``P0.5n`` is accepted only when it is exactly the Nagle arm
+    (``NAGLE_ARM``, any case): a ``nodelay`` number is too generous for a client that still runs with Nagle (transfers
+    would hit their deadline as UNKNOWN), and a near miss of the arm's name (``P0.5n no-delay``) cannot be told from it.
+    With the flag on, every source is allowed (a Nagle number is only cautious). A source that does not mention P0.5n
+    (an older P0.5 number) is always allowed."""
+    if not nodelay_flag and _P05N.search(source) and source.strip().casefold() != NAGLE_ARM.casefold():
+        return (
+            f"{THROUGHPUT_PARAM} names P0.5n but not exactly {NAGLE_ARM!r}, and the vfile_nodelay flag is off: a "
+            f"nodelay number would make the transfer cap too generous; use the {NAGLE_ARM!r} number or clear the flag"
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -110,6 +140,7 @@ FLAG_NAMES: tuple[str, ...] = (
     "probe_files",  # Phase 3: the debug probe's tools over the SD files (status, counters, log, hush)
     "probe_frame",  # Phase 3: n3ds_probe_frame (needs probe_files)
     "probe_memory",  # Phase 3: n3ds_probe_mem (needs gdb_attach)
+    "vfile_nodelay",  # Amendment 1: TCP_NODELAY on the vFile socket (P0.5n); the throughput's source must agree
 )
 
 
@@ -148,6 +179,7 @@ class Calibration:
         digest: str,
         params: Mapping[str, ParamValue],
         flags: Mapping[str, FlagState],
+        sources: Mapping[str, str] | None = None,
     ) -> None:
         self.path = path
         self.inert = inert
@@ -155,6 +187,11 @@ class Calibration:
         self.digest = digest
         self._params = dict(params)
         self._flags = dict(flags)
+        self._sources = dict(sources or {})
+
+    def source_note(self, name: str) -> str | None:
+        """The probe note ``calibrate`` kept for parameter ``name`` (the file's ``[sources]``), or None."""
+        return self._sources.get(name)
 
     def as_inert(self, reason: str) -> Calibration:
         """Return an inert copy (defaults, every flag off) that says why: used when the file is not confirmed."""
@@ -255,6 +292,19 @@ def _read_params(table: object) -> dict[str, ParamValue]:
     return params
 
 
+def _read_sources(table: object) -> dict[str, str]:
+    if not isinstance(table, dict):
+        raise CalibrationError("[sources] must be a table")
+    out: dict[str, str] = {}
+    for name, raw in table.items():
+        if name not in PARAM_SPECS:
+            raise CalibrationError(f"[sources] names the unknown parameter {name!r}")
+        if not isinstance(raw, str) or _SOURCE_RE.fullmatch(raw) is None:
+            raise CalibrationError(f"[sources] {name} must be a text of 1 to 80 printable characters")
+        out[name] = raw
+    return out
+
+
 def _valid_stamp(text: str) -> bool:
     """True for ``RESULTS.md <yyyy-mm-dd>`` with a real calendar date."""
     match = _CLEARED_RE.fullmatch(text)
@@ -320,8 +370,12 @@ def _read_flags(table: object) -> dict[str, FlagState]:
     return flags
 
 
-def load_calibration(path: Path | None = None) -> Calibration:
-    """Load the calibration file; never raises. No file, or any refusal, gives an inert result."""
+def load_calibration(path: Path | None = None, *, check_throughput_source: bool = True) -> Calibration:
+    """Load the calibration file; never raises. No file, or any refusal, gives an inert result.
+
+    A file whose ``[sources]`` names a ``P0.5n`` arm for ``vfile_throughput_bps`` that the ``vfile_nodelay`` flag does not
+    match is refused (``throughput_source_refusal``), so the acceptance question never sees it. ``calibrate`` alone passes
+    ``check_throughput_source=False``: it cannot know the flag, which is set by hand afterwards."""
     target = path or calibration_path()
     try:
         raw = target.read_bytes()
@@ -332,15 +386,20 @@ def load_calibration(path: Path | None = None) -> Calibration:
     digest = hashlib.sha256(raw).hexdigest()
     try:
         data = tomllib.loads(raw.decode("utf-8"))
-        extra = sorted(set(data) - {"params", "flags"})
+        extra = sorted(set(data) - {"params", "flags", "sources"})
         if extra:
             raise CalibrationError(f"unknown top-level keys {extra}")
         params = _read_params(data.get("params", {}))
         flags = _read_flags(data.get("flags", {}))
+        sources = _read_sources(data.get("sources", {}))
+        if check_throughput_source and THROUGHPUT_PARAM in sources and THROUGHPUT_PARAM in data.get("params", {}):
+            refusal = throughput_source_refusal(flags["vfile_nodelay"].on, sources[THROUGHPUT_PARAM])
+            if refusal is not None:
+                raise CalibrationError(refusal)
     except RecursionError:
         return _inert(target, "calibration file is nested too deeply", digest)
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         return _inert(target, f"calibration file is not valid TOML: {exc}", digest)
     except CalibrationError as exc:
         return _inert(target, f"calibration file refused: {exc}", digest)
-    return Calibration(path=target, inert=False, reason="", digest=digest, params=params, flags=flags)
+    return Calibration(path=target, inert=False, reason="", digest=digest, params=params, flags=flags, sources=sources)

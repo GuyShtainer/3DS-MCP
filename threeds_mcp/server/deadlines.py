@@ -70,6 +70,22 @@ def wait_for_budget(timeout_s: float) -> ToolBudget:
     return ToolBudget.of(timeout_s)
 
 
+def wait_for_change_budget(timeout_s: float, settle: bool = False, image: str = "none") -> ToolBudget:
+    """``wait_for_change`` (Amendment 1, I3): the 150-s cap (``WAIT_FOR_MAX_S``) applies to ``timeout`` and not to the sum.
+
+    The budget is ``timeout``, plus one shot's deadline (15 s) when ``settle`` is on or ``image`` is ``"screen"`` (a change
+    or settle shot that starts just before ``timeout`` still ends inside the deadline), plus another 15 s when ``image`` is
+    ``"screen"`` (the extra whole-screen capture). With ``settle`` off and ``image`` ``"none"`` or ``"region"`` it is today's
+    ``wait_for_budget(timeout)``. So ``timeout = 150`` with ``image="screen"`` is a 180-s budget (a 182-s lease)."""
+    if image not in ("none", "region", "screen"):
+        raise ValueError(f"unknown wait_for_change image {image!r}")
+    base = wait_for_budget(timeout_s)  # the cap is checked on timeout alone
+    extra = (SHOT_GFRAME_DEADLINE_S if settle or image == "screen" else 0.0) + (
+        SHOT_GFRAME_DEADLINE_S if image == "screen" else 0.0
+    )
+    return ToolBudget.of(base.deadline_s + extra)
+
+
 def save_copy_deadline_s(total_bytes: int, cap_bytes: int, file_count: int) -> float:
     """``n3ds_save_copy``: ``floor(total / cap) + 1`` transfers of 30 s each, plus 10 s per file (PLAN 5.6, m11).
 

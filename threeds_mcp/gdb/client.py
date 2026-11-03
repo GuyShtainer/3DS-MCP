@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import TypeVar
 
 import anyio
 import anyio.abc
+from anyio.abc import SocketAttribute
 
 from threeds_mcp.config import state_dir
 from threeds_mcp.gdb.bootinfo import BootBlock, parse_last_block
@@ -163,7 +165,14 @@ def _in_probe_tree(path: str) -> bool:
 
 
 async def _tcp_connect(host: str, port: int) -> anyio.abc.ByteStream:
-    return await anyio.connect_tcp(host, port)
+    """Dial the console's GDB stub. ``TCP_NODELAY`` is set on purpose: asyncio already does it, but an RSP exchange is
+    many small packets and the option is part of the contract, not an accident of the event loop. A failing
+    ``setsockopt`` raises (the connection is not used)."""
+    stream = await anyio.connect_tcp(host, port)
+    raw = stream.extra(SocketAttribute.raw_socket, None)
+    if raw is not None:
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return stream
 
 
 SELECTED_TEXT = (

@@ -158,7 +158,7 @@ PROBE_BOOT = "sdmc:/3ds-mcp/probe/0MCPTEST/boot.txt"
 
 
 def probe_tree_manifest(boot: str = PROBE_BOOT) -> ProbeManifest:
-    """The the dual-emulator app / L-app shape: the probe's own append at ``mcpprobe_start`` goes to a boot file INSIDE the probe tree."""
+    """The dual-emulator app / L-app shape: the probe's own append at ``mcpprobe_start`` goes to a boot file INSIDE the probe tree."""
     return ProbeManifest(
         name="testapp", title_id="000400000F3DE700", process_name="0MCPTEST", probe_boot=boot, build_id_symbol="g_build_id",
         regions=((0x100000, 0x40000),), symbols=(Sym("g_frame", 4, "u32"),),

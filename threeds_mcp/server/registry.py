@@ -15,7 +15,7 @@ from __future__ import annotations
 import base64
 import inspect
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from mcp.server import MCPServer
@@ -25,6 +25,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from threeds_mcp import __version__
 from threeds_mcp.server.facade import CalibrationFacade
 from threeds_mcp.server.gate import Gate, GateSession
+from threeds_mcp.server.groups import TOOL_GROUP, ToolSelection, check_complete, hint, resolve_tools
 from threeds_mcp.server.results import ToolResult
 from threeds_mcp.server.spec import Kind, ToolSpec
 
@@ -73,12 +74,21 @@ def tool_use_id_of(ctx: Any) -> str | None:
 
 
 class Registry:
-    """Specs in, an ``MCPServer`` out. ``calibration`` decides what is registered."""
+    """Specs in, an ``MCPServer`` out. ``calibration`` and the tool group decide what is registered.
 
-    def __init__(self, gate: Gate, calibration: CalibrationFacade) -> None:
+    ``selection`` is the tool group (``server.groups``); omitted, it is read now from ``THREEDS_MCP_TOOLS`` and
+    ``console.toml`` and then fixed for the life of the registry (no runtime switch)."""
+
+    def __init__(self, gate: Gate, calibration: CalibrationFacade, selection: ToolSelection | None = None) -> None:
         self._gate = gate
         self._calibration = calibration
+        self._selection = selection if selection is not None else resolve_tools()
         self._specs: dict[str, ToolSpec] = {}
+
+    @property
+    def selection(self) -> ToolSelection:
+        """The tool group this registry was built with."""
+        return self._selection
 
     def add(self, *specs: ToolSpec) -> None:
         """Add specs; a duplicate name is a programming error."""
@@ -87,9 +97,9 @@ class Registry:
                 raise ValueError(f"tool {spec.name} registered twice")
             self._specs[spec.name] = spec
 
-    def active(self) -> list[ToolSpec]:
-        """The specs that are registered now: all when calibrated, ``inert_ok`` ones when inert;
-        a spec with ``requires_flag`` only while every flag it names is cleared."""
+    def _eligible(self) -> list[ToolSpec]:
+        """The specs the calibration allows: all when calibrated, ``inert_ok`` ones when inert; a spec with
+        ``requires_flag`` only while every flag it names is cleared. The tool group is not applied here."""
         out = []
         for spec in self._specs.values():
             if self._calibration.inert and not spec.inert_ok:
@@ -98,6 +108,34 @@ class Registry:
                 continue
             out.append(spec)
         return out
+
+    def active(self) -> list[ToolSpec]:
+        """The specs that are registered now: what the calibration allows (``_eligible``) AND the tool group shows.
+        The group is one more condition; it never widens the inert and flag rules."""
+        return [spec for spec in self._eligible() if self._selection.shows(spec.name)]
+
+    def check_groups(self) -> None:
+        """Raise ``groups.GroupTableError`` when a spec has no entry in ``TOOL_GROUP``. The server start calls this once
+        the specs are all added (a build error, not a user typo)."""
+        check_complete(list(self._specs), TOOL_GROUP)
+
+    def hidden_by_group(self) -> list[str]:
+        """The names the calibration would register but the tool group hides, sorted."""
+        return sorted(spec.name for spec in self._eligible() if not self._selection.shows(spec.name))
+
+    def tools_status(self) -> Mapping[str, Any]:
+        """The ``tools`` section of ``n3ds_status``: group, where it came from, how many are shown, which are hidden."""
+        selection = self._selection
+        hidden = self.hidden_by_group()
+        data: dict[str, Any] = {"group": selection.label, "source": selection.source,
+                                "shown": len(self.active()), "hidden": hidden}  # fmt: skip
+        if selection.error is not None:
+            data["error"] = selection.error
+        if selection.shadowed_error is not None:
+            data["shadowed_error"] = selection.shadowed_error
+        if hidden:
+            data["hint"] = hint(selection)
+        return data
 
     def names(self) -> list[str]:
         """The registered tool names (what ``tools/list`` shows and gate step 1 checks)."""

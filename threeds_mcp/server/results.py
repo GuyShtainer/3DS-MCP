@@ -113,6 +113,8 @@ class Reason(str, Enum):
     PROBE_HELLO_UNANSWERED = "probe_hello_unanswered"
     PROBE_HUSH_UNREADABLE = "probe_hush_unreadable"
     PROBE_MARKER_UNSURE = "probe_marker_unsure"
+    # Amendment 1 (I3): a change was seen but the region did not settle (n3ds_wait_for_change settle=true)
+    NOT_SETTLED = "not_settled"
     # stubs
     NOT_BUILT = "not_built"
 

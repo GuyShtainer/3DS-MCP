@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from threeds_mcp.calibration import NAGLE_ARM, NODELAY_ARM, throughput_source_refusal  # noqa: F401  (re-exported)
 from threeds_mcp.files.meter import Meter, TimedOut
 from threeds_mcp.files.paths import parent
 
@@ -125,6 +126,31 @@ def _parse_f(reply: bytes, op: str) -> tuple[int, bytes]:
 
 Connector = Callable[[str, int, float], socket.socket]
 
+# The P0.5n arms and the throughput-source rule live in `calibration` (its loader enforces them); re-exported above.
+
+
+def tcp_connector(*, nodelay: bool = False, port: int | None = None) -> Connector:
+    """The default vFile connector: a blocking ``socket.create_connection``.
+
+    ``nodelay`` (the ``vfile_nodelay`` flag) sets ``TCP_NODELAY`` = 1 right after connect: the one-byte ``+`` we send
+    after each reply must not hold the next request back until the console ACKs it. Off, the socket is left exactly as
+    ``create_connection`` made it (no option touched). A ``setsockopt`` that fails closes the socket and raises: a
+    connection that was asked to run without Nagle never runs with it unseen. ``port`` replaces the port the client
+    asks for (the loopback test hook behind ``wiring._port_connector``).
+    """
+
+    def connect(host: str, asked_port: int, timeout: float) -> socket.socket:
+        sock = socket.create_connection((host, asked_port if port is None else port), timeout)
+        if nodelay:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except BaseException:
+                sock.close()
+                raise
+        return sock
+
+    return connect
+
 
 class VFileClient:
     """One vFile connection with rule 7 enforced. Not thread-safe: the caller serialises."""
@@ -137,11 +163,17 @@ class VFileClient:
         timeout: float = 2.0,
         max_opens: int = 30,
         connect: Connector | None = None,
+        nodelay: bool = False,
         pause_s: float = RECONNECT_PAUSE_S,
         on_bug: Callable[[str], None] | None = None,
     ) -> None:
         self.host, self.port, self.timeout, self.max_opens = host, port, timeout, max_opens
-        self._connect = connect or (lambda h, p, t: socket.create_connection((h, p), t))
+        if nodelay and connect is not None:
+            # `nodelay` only shapes the default connector; a connector passed in is the caller's own, so the flag
+            # would be lost without a sign. The caller sets the option in its own connector (`tcp_connector(nodelay=True)`).
+            raise ValueError("nodelay=True cannot be combined with connect=: build the connector with tcp_connector(nodelay=True)")
+        self.nodelay = nodelay
+        self._connect = connect or tcp_connector(nodelay=nodelay)
         self._pause_s = pause_s
         self._on_bug = on_bug or (lambda text: None)
         self._sock: socket.socket | None = None

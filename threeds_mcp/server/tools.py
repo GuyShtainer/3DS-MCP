@@ -65,11 +65,13 @@ def build_small_tools(
     identity: ServerIdentity,
     tool_names: Callable[[], list[str]],
     status_extras: StatusExtras | None = None,
+    tools_status: StatusExtras | None = None,
 ) -> list[ToolSpec]:
     """Return the specs of the small tools, bound to ``console`` and ``gate``.
 
     ``status_extras`` adds sections to ``n3ds_status`` (the wiring's manifests, files and link state); it must
-    not touch the console and must not raise."""
+    not touch the console and must not raise. ``tools_status`` (``Registry.tools_status``) is the ``tools`` section: the
+    tool group, where it came from, how many tools are shown and which are hidden (or why the server started narrow)."""
     stopwatches = Stopwatches(console.clock.mono)
 
     async def n3ds_status() -> ToolResult:
@@ -98,6 +100,8 @@ def build_small_tools(
             "context": dataclasses.asdict(console.context.current()),
             "server": {"pid": identity.pid, "code": identity.code, "tools": tool_names()},
         }
+        if tools_status is not None:
+            data["tools"] = dict(tools_status())
         if status_extras is not None:
             data.update(status_extras())
         return ToolResult(ResultClass.OK, None, "server status", data, latch)

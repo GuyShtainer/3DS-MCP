@@ -697,7 +697,7 @@ def test_cli_fsmatrix_control_and_the_new_run_flags(repo, monkeypatch, tmp_path:
 
 
 def test_the_tool_travels_with_debugprobe_review_m9():
-    """the dual-emulator app and the L-app vendor only debugprobe/ at a tag: the release proof must be inside it."""
+    """The dual-emulator app and the L-app vendor only debugprobe/ at a tag: the release proof must be inside it."""
     assert (ROOT / "debugprobe" / "tools" / "release_compare.py").is_file()
     assert not (ROOT / "tools" / "release_compare.py").exists()
     assert "`debugprobe/tools/release_compare.py`" in (ROOT / "debugprobe" / "INTEGRATION.md").read_text()

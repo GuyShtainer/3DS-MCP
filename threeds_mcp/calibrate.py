@@ -5,6 +5,9 @@ RESULTS.md carries exactly one fenced block opened by the line ```` ```toml cali
 inline table ``{ value = <n>, source = "P0.1 ..." }``. Everything is checked with the loader's own validator, so the
 safety ranges live only in ``calibration.py``. Every refusal is a fixed text (the key name at most) with exit code 2.
 
+Each value's source is also written as data (``[sources]``), so the loader can refuse a number measured with
+``TCP_NODELAY`` while the ``vfile_nodelay`` flag is off.
+
 ``calibrate`` never accepts the file: the server stays inert until ``accept-calibration`` is run with the guard open.
 """
 
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import re
 import stat
@@ -23,9 +27,11 @@ from typing import TextIO
 from threeds_mcp.calibration import (
     CALIBRATION_FILE,
     PARAM_SPECS,
+    THROUGHPUT_PARAM,
     CalibrationError,
     ParamSpec,
     load_calibration,
+    throughput_source_refusal,
     validate_param,
 )
 from threeds_mcp.config import state_dir
@@ -139,7 +145,10 @@ def parse_block(body: str) -> dict[str, tuple[float, str]]:
 
 
 def render(values: dict[str, tuple[float, str]], results_sha256: str) -> str:
-    """Return the text of ``calibration.toml`` for the checked values."""
+    """Return the text of ``calibration.toml`` for the checked values.
+
+    The source of each value is also written as data (``[sources]``, a TOML string), not only as the ``# comment``: the
+    loader reads it back, so a number measured with ``TCP_NODELAY`` cannot be used while ``vfile_nodelay`` is off."""
     lines = [
         "# Written by `python -m threeds_mcp calibrate`; used only after `accept-calibration`.",
         f"# RESULTS.md SHA-256: {results_sha256}",
@@ -148,7 +157,21 @@ def render(values: dict[str, tuple[float, str]], results_sha256: str) -> str:
     ]
     for name, (value, source) in values.items():
         lines.append(f"{name} = {value!r}  # {source}")
+    lines += ["", "[sources]"]
+    for name, (_value, source) in values.items():
+        lines.append(f"{name} = {json.dumps(source)}")  # source is printable ASCII, so JSON escapes are TOML escapes
     return "\n".join(lines) + "\n"
+
+
+def nodelay_notice(values: dict[str, tuple[float, str]]) -> str | None:
+    """A line for the operator when the file just written cannot be used until ``vfile_nodelay`` is set by hand."""
+    entry = values.get(THROUGHPUT_PARAM)
+    if entry is None or throughput_source_refusal(False, entry[1]) is None:
+        return None
+    return (
+        f"note: {THROUGHPUT_PARAM} comes from {entry[1]!r}, so the server stays inert until the vfile_nodelay flag is "
+        "cleared in calibration.toml (`[flags.vfile_nodelay]`, on = true, cleared = \"RESULTS.md <date>\")."
+    )
 
 
 def write_atomic(directory: Path, text: str) -> Path:
@@ -163,7 +186,9 @@ def write_atomic(directory: Path, text: str) -> Path:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        if load_calibration(temp).inert:
+        # calibrate cannot know the vfile_nodelay flag (it is set by hand afterwards), so the throughput-source rule is
+        # left to the real load; everything else about the file must load now
+        if load_calibration(temp, check_throughput_source=False).inert:
             raise CalibrateRefused("the written file does not load; nothing was changed")
         _replace(str(temp), str(target))
     except BaseException:
@@ -201,12 +226,18 @@ def run_calibrate(results: Path | None, dry_run: bool, out: TextIO, err: TextIO)
                 spec = PARAM_SPECS[name]
                 print(f"{name:<24}{value!r:>10}{spec.default:>10g}  {_range(spec):<14}{source}", file=out)
             print("dry run: nothing written", file=out)
+            notice = nodelay_notice(values)
+            if notice:
+                print(notice, file=out)
         else:
             try:
                 target = write_atomic(state_dir(), render(values, digest))
             except OSError:
                 raise CalibrateRefused("calibration.toml could not be written; the old file is unchanged") from None
             print(f"wrote {target}", file=out)
+            notice = nodelay_notice(values)
+            if notice:
+                print(notice, file=out)
     except CalibrateRefused as exc:
         print(f"3ds-mcp: calibrate refused: {exc}", file=err)
         return EXIT_REFUSED

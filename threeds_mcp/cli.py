@@ -1,5 +1,5 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> | setup --claude-code |
-unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
+setup --claude-code | unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -28,6 +28,7 @@ from threeds_mcp.config import (
 )
 from threeds_mcp.guard import run_guard
 from threeds_mcp.ir import neutral_packet
+from threeds_mcp.server.groups import GROUP_NAMES
 
 NEUTRAL_REPEATS = 3
 NEUTRAL_GAP_S = 0.02
@@ -66,6 +67,9 @@ def _build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--dry-run", action="store_true", dest="dry_run", help="print the table; write nothing")
     setup = sub.add_parser("setup", help="write console.toml (--host) or the Claude Code hook entry (--claude-code)")
     setup.add_argument("--host", dest="setup_host", help="console IP")
+    setup.add_argument("--tools", choices=GROUP_NAMES, dest="setup_tools",
+                       help="write the tool group to console.toml (core | default | all; none written = all); "
+                            "THREEDS_MCP_TOOLS overrides it")
     setup.add_argument("--claude-code", action="store_true", dest="claude_code",
                        help="print and (on y) merge the sub-agent fence hook into ~/.claude/settings.json")
     hook = sub.add_parser("hook", help="Claude Code hook entry points (stdlib only; reads JSON on stdin)")
@@ -84,8 +88,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from threeds_mcp.fence.setup import run_setup
 
         return run_setup(home=Path.home(), out=sys.stdout, is_tty=sys.stdin.isatty(), ask=input)
-    if args.command == "setup" and not (args.setup_host or args.host):
-        print("3ds-mcp: setup needs --host <ip> or --claude-code", file=sys.stderr)
+    if args.command == "setup" and not (args.setup_host or args.host or args.setup_tools):
+        print("3ds-mcp: setup needs --host <ip>, --tools <group> or --claude-code", file=sys.stderr)
         return 2
     if args.command == "unknowns":
         from threeds_mcp.config import state_dir
@@ -111,12 +115,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return serve()
     try:
         if args.command == "setup":
-            host = validate_host(args.setup_host or args.host)
-            try:
+            given = args.setup_host or args.host
+            if given:
+                host = validate_host(given)
+                try:
+                    old = read_console_config()
+                except ConfigError:
+                    old = ConsoleConfig(host)
+            else:  # `setup --tools <group>` alone: change the key, keep the host (and every other key) of the existing file
                 old = read_console_config()
-            except ConfigError:
-                old = ConsoleConfig(host)
-            path = write_console_config(ConsoleConfig(host, old.combo, old.denylist, old.read_paths, old.put_sources))
+                host = old.host
+            tools = args.setup_tools if args.setup_tools is not None else old.tools  # the key is written only when asked for
+            path = write_console_config(
+                ConsoleConfig(host, old.combo, old.denylist, old.read_paths, old.put_sources, tools))
             print(f"wrote {path}")
             return 0
         host = resolve_host(args.host)

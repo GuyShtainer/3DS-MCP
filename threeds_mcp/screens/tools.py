@@ -17,13 +17,13 @@ import datetime as dt
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 
 from threeds_mcp.config import state_dir
 from threeds_mcp.screens.camera import ROOM_WARNING, CameraError, Runner, grab_frame, run_ffmpeg
-from threeds_mcp.screens.image import ImageError, Pixels, Region, mean_abs_diff
+from threeds_mcp.screens.image import ImageError, Pixels, Region, downscale, encode_png, mean_abs_diff
 from threeds_mcp.screens.macro import Capture, MacroResult
 from threeds_mcp.screens.service import GFRAME, Screens, captures_for
 from threeds_mcp.screens.templates import (
@@ -33,7 +33,14 @@ from threeds_mcp.screens.templates import (
     check_template_name,
     match_score,
 )
-from threeds_mcp.server.deadlines import WAIT_FOR_MAX_S, WAIT_FOR_MAX_SHOTS, ToolBudget, wait_for_budget
+from threeds_mcp.server.deadlines import (
+    SHOT_GFRAME_DEADLINE_S,
+    WAIT_FOR_MAX_S,
+    WAIT_FOR_MAX_SHOTS,
+    ToolBudget,
+    wait_for_budget,
+    wait_for_change_budget,
+)
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.registry import REPLY_BUDGET_BYTES
@@ -48,6 +55,8 @@ WAIT_MIN_INTERVAL_S = 1.0  # between the starts of two polling shots
 WAIT_DEFAULT_TIMEOUT_S = 30.0
 CHANGE_THRESHOLD = 6.0  # mean absolute per-channel difference that counts as "the region changed"
 CAMERA_BUDGET = ToolBudget(8.0, 0.0)
+SCALES = (1, 2, 4)  # the inline-copy scales (Amendment 1, I2); the full PNG on disk is always full size
+IMAGE_MODES = ("none", "region", "screen")
 
 
 @dataclass(frozen=True)
@@ -55,6 +64,17 @@ class ImageResult(ToolResult):
     """A ``ToolResult`` that also carries PNGs for inline MCP image blocks: ``images`` is ``(name, png)`` pairs."""
 
     images: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
+class Watched:
+    """What the polling loop ended with: the verdict, the shots used, the macro result of the shot that gave the verdict
+    (``last``) and, when asked, of the extra whole-screen capture (``whole``)."""
+
+    result: ToolResult
+    shots: int
+    last: MacroResult | None = None
+    whole: MacroResult | None = None
 
 
 def reply_size(result: ToolResult) -> int:
@@ -76,6 +96,23 @@ def _inline_choice(images: dict[str, bytes], inline_all: bool, text_reserve: int
         inline.append(name)
         used += cost
     return inline, [name for name in images if name not in inline]
+
+
+def _check_scale(scale: object) -> int:
+    """``scale`` as an int of 1, 2 or 4, else ``Refused`` (BAD_ARGUMENT): the SDK schema also pins it."""
+    if isinstance(scale, bool) or not isinstance(scale, int) or scale not in SCALES:
+        raise Refused(Reason.BAD_ARGUMENT, f"scale must be one of {', '.join(map(str, SCALES))}")
+    return scale
+
+
+def _scaled_png(pixels: Pixels, png: bytes, scale: int) -> tuple[bytes, list[int]]:
+    """The inline copy of one image: ``png`` itself at scale 1, else the box-filtered ``pixels`` re-encoded.
+
+    Raises ``ImageError`` (an undivisible size, or an oversize encode); the caller drops only that copy."""
+    if scale == 1:
+        return png, [pixels.width, pixels.height]
+    small = downscale(pixels, scale)
+    return encode_png(small), [small.width, small.height]
 
 
 def failure_result(result: MacroResult) -> ToolResult:
@@ -108,6 +145,14 @@ def build_screen_specs(
         seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else WAIT_DEFAULT_TIMEOUT_S
         return wait_for_budget(min(max(seconds, 1.0), WAIT_FOR_MAX_S))
 
+    def change_budget(args: dict[str, object]) -> ToolBudget:
+        raw = args.get("timeout", WAIT_DEFAULT_TIMEOUT_S)
+        seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else WAIT_DEFAULT_TIMEOUT_S
+        image = args.get("image")  # a bad value is REFUSED by the body; the budget only has to be a valid one
+        return wait_for_change_budget(
+            min(max(seconds, 1.0), WAIT_FOR_MAX_S), args.get("settle") is True, image if image in IMAGE_MODES else "none"
+        )
+
     async def n3ds_context(session: GateSession, name: ContextName) -> ToolResult:
         """Tell the server what is in front of the console, verified without a screenshot.
         test_app: the test app's process is running and its frame counter advances (or, without gdb_attach,
@@ -124,29 +169,47 @@ def build_screen_specs(
         which: Literal["top", "bottom", "both"] = "top",
         right_eye: bool = False,
         inline_all: bool = False,
+        scale: Literal[1, 2, 4] = 1,
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
         right_eye adds the right-eye image when the 3D slider is up. A shot that cannot prove the menu closed
         latches the server: clear it with c in the guard window. Without gdb_attach a shot cannot be tied to this
-        run, so the files stay on the SD card (the reply's left_on_sd names them); with gdb_attach they are deleted."""
+        run, so the files stay on the SD card (the reply's left_on_sd names them); with gdb_attach they are deleted.
+        scale (1, 2 or 4) shrinks only the inline copy (a box filter); the full-size PNG stays in the run folder and
+        `paths` points at it. At scale 4 text cannot be read; use it for polling, not for reading."""
+        scale = _check_scale(scale)
         result = await screens.capture(session, captures_for(which, right_eye))
         if not result.ok:
             return failure_result(result)
         shot = screens.to_shot_result(result)
         if not shot.ok:
             return failed(Reason.INTERNAL, f"{shot.status}: {shot.note}", stem=result.stem)
-        inline, by_path = _inline_choice(dict(shot.images), inline_all, text_reserve=8192)
+        wanted = list(shot.images) if inline_all else [name for name in shot.images if name == "top"]
+        copies: dict[str, bytes] = {}
+        sizes: dict[str, list[int]] = {}
+        dropped: list[str] = []
+        for name in wanted:
+            try:
+                copies[name], sizes[name] = _scaled_png(result.pixels[name], shot.images[name], scale)
+            except ImageError as exc:
+                dropped.append(f"{name}: {exc}")
+        inline, _ = _inline_choice(copies, True, text_reserve=8192)
+        by_path = [name for name in shot.images if name not in inline]
         data = {
             "paths": dict(shot.paths),
             "inline": inline,
             "by_path_only": by_path,
+            "inline_scale": scale,
+            "inline_size": {name: sizes[name] for name in inline},
             "slider_up": result.slider_up,
             "closed_check": result.provider,
             "left_on_sd": result.left_on_sd,
         }
         text = f"screenshot {which} taken" + (f"; {result.note}" if result.note else "")
-        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, shot.images[name]) for name in inline))
+        if dropped:
+            text += f"; inline copy dropped at scale {scale} ({'; '.join(dropped)}), the full PNG is on disk"
+        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline))
 
     async def n3ds_template_save(
         session: GateSession, name: str, region: list[int], screen: Literal["top", "bottom"] = "top"
@@ -167,13 +230,29 @@ def build_screen_specs(
             return failed(Reason.INTERNAL, f"template could not be saved: {exc}")
         return ok(f"template {name} saved", name=name, screen=screen, region=area.as_list(), path=str(path))
 
-    async def _watch(
+    async def _poll(
         session: GateSession,
         screen: Literal["top", "bottom"],
         area: Region,
         timeout: float,
         judge: Callable[[Pixels], ToolResult | None],
-    ) -> ToolResult:
+        *,
+        max_shots: int = WAIT_FOR_MAX_SHOTS,
+        exhausted: Callable[[int], ToolResult] | None = None,
+        extra: bool = False,
+        reserve_s: float = 0.0,
+    ) -> Watched:
+        """The polling loop: at most ``max_shots`` region shots, at least 1 s apart, each started within ``timeout``.
+
+        With ``extra``, an OK verdict is followed by ONE more capture of the whole screen (no timeout test: it is the
+        tail the budget reserves); the caller passes ``max_shots`` one lower so the extra capture is never an 11th shot.
+
+        ``reserve_s`` (0 = off, today's loop) is the gate's time a new shot must still have left: one shot's deadline,
+        plus another when the extra capture is owed. The budget's slack (``wait_for_change_budget``) is measured from the
+        call's start, but ``timeout`` from here, so the time the gate spent before the body (recheck, precheck) is taken
+        from the slack. Reading ``session.time_left_s()`` once here and counting down on the console clock makes the loop
+        stop like it ran out of shots instead of starting a shot the budget cannot hold. The first (baseline) shot is
+        always taken."""
         if not 0 < timeout <= WAIT_FOR_MAX_S:
             raise Refused(Reason.BAD_ARGUMENT, f"timeout must be in (0, {WAIT_FOR_MAX_S:g}] seconds")
         if screens.provider_for(console.context.current().name) != GFRAME:
@@ -183,24 +262,48 @@ def build_screen_specs(
                 "with guard confirmation it would be a human polling loop",
             )
         started = console.clock.mono()
+        budget_left = session.time_left_s() if reserve_s > 0 else 0.0  # read once, counted down on the console clock
         last_start: float | None = None
         shots = 0
-        while shots < WAIT_FOR_MAX_SHOTS:
+        while shots < max_shots:
             if last_start is not None:
                 wait = last_start + WAIT_MIN_INTERVAL_S - console.clock.mono()
                 if wait > 0:
                     await screens.sleep(wait)
             if console.clock.mono() - started >= timeout:
                 break
+            if reserve_s > 0 and shots > 0 and budget_left - (console.clock.mono() - started) < reserve_s:
+                break  # the gate's budget could not hold another shot (and the extra capture): same end as running out
             last_start = console.clock.mono()
             result = await screens.capture(session, [Capture(screen, area)])
             shots += 1
             if not result.ok:
-                return failure_result(result)  # stop at the first non-OK result
+                return Watched(failure_result(result), shots)  # stop at the first non-OK result
             verdict = judge(result.pixels[screen])
-            if verdict is not None:
-                return verdict
-        return failed(Reason.DEADLINE, f"not seen within {shots} shots / {timeout:g} s", shots=shots)
+            if verdict is None:
+                continue
+            if not (extra and verdict.cls is ResultClass.OK):
+                return Watched(verdict, shots, result)
+            wait = last_start + WAIT_MIN_INTERVAL_S - console.clock.mono()
+            if wait > 0:
+                await screens.sleep(wait)
+            whole = await screens.capture(session, [Capture(screen, None)])
+            shots += 1
+            if not whole.ok:
+                return Watched(failure_result(whole), shots)  # the extra shot is held to today's rules too
+            return Watched(verdict, shots, result, whole)
+        if exhausted is not None:
+            return Watched(exhausted(shots), shots)
+        return Watched(failed(Reason.DEADLINE, f"not seen within {shots} shots / {timeout:g} s", shots=shots), shots)
+
+    async def _watch(
+        session: GateSession,
+        screen: Literal["top", "bottom"],
+        area: Region,
+        timeout: float,
+        judge: Callable[[Pixels], ToolResult | None],
+    ) -> ToolResult:
+        return (await _poll(session, screen, area, timeout, judge)).result
 
     async def n3ds_wait_for(session: GateSession, template: str, timeout: float = WAIT_FOR_MAX_S / 5) -> ToolResult:
         """Wait until the saved template's region looks like the template again. Polls the screenshot macro:
@@ -227,25 +330,102 @@ def build_screen_specs(
         timeout: float = WAIT_FOR_MAX_S / 5,
         screen: Literal["top", "bottom"] = "top",
         threshold: float = CHANGE_THRESHOLD,
+        settle: bool = False,
+        image: Literal["none", "region", "screen"] = "none",
+        scale: Literal[1, 2, 4] = 1,
     ) -> ToolResult:
         """Wait until region [x, y, w, h] of a screen changes from how it first looked (mean per-channel
-        difference above `threshold`). Same bounds as n3ds_wait_for: at most 10 shots, at least 1 s apart."""
+        difference above `threshold`). Same bounds as n3ds_wait_for: at most 10 shots, at least 1 s apart, each
+        started within `timeout` (at most 150 s). With settle=true it then keeps shooting until two shots in a row
+        differ by at most `threshold` (costs at least one more shot; FAILED not_settled if the screen never rests).
+        image="region" returns the region of the last shot, image="screen" takes one more capture of the whole
+        screen (up to 15 s more, and one of the 10 shots); either one comes back inline at `scale` (1, 2 or 4; a
+        region must divide by it) and as a full-size PNG in the run folder. The image comes with OK only. With settle or
+        image="screen" a new shot also starts only while the call's own time still holds it (and the extra capture), so a
+        change seen in the last second or so can end FAILED deadline instead of OK."""
         try:
             area = Region.parse(region, screen)
         except ImageError as exc:
             raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
+        scale = _check_scale(scale)
+        if image not in IMAGE_MODES:
+            raise Refused(Reason.BAD_ARGUMENT, f"image must be one of {', '.join(IMAGE_MODES)}")
+        if not isinstance(settle, bool):
+            raise Refused(Reason.BAD_ARGUMENT, "settle must be true or false")
+        if image == "region" and (area.w % scale or area.h % scale):
+            raise Refused(Reason.BAD_ARGUMENT, f"region {area.w}x{area.h} is not divisible by scale {scale}")
         baseline: list[Pixels] = []
+        seen: dict[str, Any] = {"change": None, "previous": None, "last": None, "settled": None}
 
         def judge(pixels: Pixels) -> ToolResult | None:
             if not baseline:
                 baseline.append(pixels)
                 return None
-            score = mean_abs_diff(pixels, baseline[0])
-            if score > threshold:
-                return ok("the region changed", score=round(score, 2))
+            if seen["change"] is None:
+                score = mean_abs_diff(pixels, baseline[0])
+                if score <= threshold:
+                    return None
+                seen["change"], seen["last"] = score, score
+                if not settle:
+                    return ok("")
+                seen["previous"] = pixels  # the change shot is the first of the settling pair
+                return None
+            score = mean_abs_diff(pixels, seen["previous"])
+            seen["last"] = score
+            if score <= threshold:
+                seen["settled"] = score
+                return ok("")
+            seen["previous"] = pixels
             return None
 
-        return await _watch(session, screen, area, timeout, judge)
+        def exhausted(shots: int) -> ToolResult:
+            if seen["change"] is None:
+                return failed(Reason.DEADLINE, f"not seen within {shots} shots / {timeout:g} s", shots=shots)
+            return failed(
+                Reason.NOT_SETTLED,
+                f"the region changed but did not settle within {shots} shots / {timeout:g} s",
+                score=round(seen["last"], 2),
+                change_score=round(seen["change"], 2),
+                shots=shots,
+            )
+
+        # With image="screen" the loop keeps one of the 10 shots for the extra capture.
+        cap = WAIT_FOR_MAX_SHOTS - 1 if image == "screen" else WAIT_FOR_MAX_SHOTS
+        # The budget has slack (one shot, two with the extra capture) only with settle or the screen image; a new shot
+        # must leave that much of it. At the defaults reserve is 0 and the loop is today's, byte for byte.
+        reserve = SHOT_GFRAME_DEADLINE_S * ((1 if image == "screen" else 0) + 1) if settle or image == "screen" else 0.0
+        watched = await _poll(
+            session, screen, area, timeout, judge,
+            max_shots=cap, exhausted=exhausted, extra=image == "screen", reserve_s=reserve,
+        )  # fmt: skip
+        if watched.result.cls is not ResultClass.OK or watched.last is None:
+            return watched.result
+        if not settle and image == "none":
+            return ok("the region changed", score=round(seen["change"], 2))  # today's reply, byte for byte
+        text = "the region changed" + (" and settled" if settle else "")
+        data: dict[str, Any] = {"score": round(seen["change"], 2), "shots": watched.shots}
+        if settle:
+            data["settle_score"] = round(seen["settled"], 2)
+        if image == "none":
+            return ok(text, **data)
+        source = watched.whole if image == "screen" else watched.last
+        data["image"] = image
+        shot = screens.to_shot_result(source) if source is not None else None
+        if shot is None or screen not in shot.images:
+            note = f"{shot.status}: {shot.note}" if shot is not None else "no capture"
+            # No PNG reached the disk: say so in the data, so a caller can tell this from an image dropped for the
+            # reply budget (that one has `paths`). The change itself was proven on the full pixels, so it stays OK.
+            return ok(f"{text}; no image ({note})", **data, inline=[], inline_scale=scale, image_error=note)
+        data["paths"] = dict(shot.paths)
+        try:
+            inline_png, size = _scaled_png(source.pixels[screen], shot.images[screen], scale)
+        except ImageError as exc:
+            return ok(f"{text}; inline image dropped ({exc}), the full PNG is on disk", **data, inline=[], inline_scale=scale)
+        inline, _ = _inline_choice({screen: inline_png}, True, text_reserve=8192)
+        data.update(inline=inline, inline_scale=scale, inline_size={name: size for name in inline})
+        if not inline:
+            text += "; image too large for the reply, read it by path"
+        return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, inline_png) for name in inline))
 
     async def n3ds_camera_frame(session: GateSession) -> ToolResult:
         """Take one JPEG from the host camera (ffmpeg) into the run folder. The camera sees the whole room."""
@@ -268,10 +448,10 @@ def build_screen_specs(
                  lambda args: screens.shot_budget()),
         ToolSpec("n3ds_wait_for", n3ds_wait_for, Kind.CONSOLE, n3ds_wait_for.__doc__ or "", wait_budget),
         ToolSpec("n3ds_wait_for_change", n3ds_wait_for_change, Kind.CONSOLE, n3ds_wait_for_change.__doc__ or "",
-                 wait_budget),
+                 change_budget),
         ToolSpec("n3ds_camera_frame", n3ds_camera_frame, Kind.SAFETY, n3ds_camera_frame.__doc__ or "",
                  CAMERA_BUDGET, requires_flag="camera"),
     ]  # fmt: skip
 
 
-__all__ = ["ImageResult", "build_screen_specs", "reply_size"]
+__all__ = ["ImageResult", "Watched", "build_screen_specs", "reply_size"]

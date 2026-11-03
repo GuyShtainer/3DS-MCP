@@ -3,8 +3,8 @@
 Every program reads its locations from ``THREEDS_MCP_CONFIG_DIR``, ``THREEDS_MCP_STATE_DIR``
 and ``THREEDS_MCP_GUARD_SOCK`` when set (defaults ``~/.config/3ds-mcp``,
 ``~/.local/state/3ds-mcp``, ``<state>/guard.sock``). ``console.toml`` holds ``host``,
-``combo``, ``denylist``, ``read_paths`` and ``put_sources``; it is read with ``tomllib`` and written by a tiny
-stdlib-only writer. The combo is data the tool reads, never something it sets.
+``combo``, ``denylist``, ``read_paths``, ``put_sources`` and (optional) ``tools``; it is read with ``tomllib`` and
+written by a tiny stdlib-only writer. The combo is data the tool reads, never something it sets.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ ENV_ALLOW_LOOPBACK = "THREEDS_MCP_ALLOW_LOOPBACK"  # test hook: accept 127.x as 
 ENV_GDB_PORT = "THREEDS_MCP_GDB_PORT"  # test hook: TCP port instead of 4000, loopback hosts only
 ENV_VFILE_PORT = "THREEDS_MCP_VFILE_PORT"  # test hook: TCP port instead of 4002, loopback hosts only
 ENV_FTP_PORT = "THREEDS_MCP_FTP_PORT"  # test hook: TCP port instead of 5000, loopback hosts only
+ENV_TOOLS = "THREEDS_MCP_TOOLS"  # tool group (core | default | all); overrides console.toml's `tools`; empty = unset
 
 DEFAULT_COMBO = "L+DOWN+SELECT"  # Rosalina's own default; the operator remaps it by hand later
 
@@ -97,6 +98,9 @@ class ConsoleConfig:
     put_sources: tuple[str, ...] = ()
     """Host directories ``n3ds_put`` may read local files from, besides the current run folder, e.g.
     ``put_sources = ["/srv/payloads"]``. Checked by ``threeds_mcp.files.local``."""
+    tools: str | None = None
+    """The tool group key, kept as written (``None``: the key is absent). It is NOT validated here: a typo must not
+    make the host unreadable, it must start the server narrow and loud (``server.groups.resolve_tools``)."""
 
 
 def validate_host(host: str) -> str:
@@ -133,6 +137,8 @@ def dumps(config: ConsoleConfig) -> str:
         text += "read_paths = [" + ", ".join(_quote(item) for item in config.read_paths) + "]\n"
     if config.put_sources:
         text += "put_sources = [" + ", ".join(_quote(item) for item in config.put_sources) + "]\n"
+    if config.tools is not None:
+        text += f"tools = {_quote(config.tools)}\n"
     return text
 
 
@@ -167,7 +173,48 @@ def read_console_config(path: Path | None = None) -> ConsoleConfig:
     put_sources = data.get("put_sources", [])
     if not isinstance(put_sources, list) or not all(isinstance(item, str) for item in put_sources):
         raise ConfigError(f"{target}: put_sources must be a list of strings")
-    return ConsoleConfig(validate_host(host), combo, denylist, tuple(read_paths), tuple(put_sources))
+    return ConsoleConfig(validate_host(host), combo, denylist, tuple(read_paths), tuple(put_sources), _tools_text(data))
+
+
+def _tools_text(data: dict[str, object]) -> str | None:
+    """The ``tools`` key as text: None when absent, the string as written, ``repr`` of anything else (never a valid group).
+
+    A non-string value (``tools = 3``) is therefore rewritten by ``setup --host`` as the string ``"3"``. That is still not
+    a group, so the server still starts narrow and says so; the rewrite never turns a bad value into a good one."""
+    if "tools" not in data:
+        return None
+    value = data["tools"]
+    return value if isinstance(value, str) else repr(value)
+
+
+class ToolsKeyUnreadable(Exception):
+    """``console.toml`` exists but its ``tools`` key cannot be read (not valid TOML, or not readable)."""
+
+
+def read_tools_key(path: Path | None = None) -> str | None:
+    """The raw ``tools`` key of ``console.toml``, or None (no file, or no such key). Independent of the host:
+    a console.toml with a bad host still carries its tool group (the server is inert then; the group is reported).
+
+    Raises ``ToolsKeyUnreadable`` when the file is present but is not valid TOML (or cannot be read): the key might be
+    in there, so the caller must not report ``default``. ``server.groups.resolve_tools`` turns that into the narrow
+    start with ``source "error"``."""
+    target = path or console_toml_path()
+    try:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ToolsKeyUnreadable(f"{target.name} cannot be read ({type(exc).__name__})") from exc
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ToolsKeyUnreadable(f"{target.name} is not valid TOML") from exc
+    return _tools_text(data)
+
+
+def env_tools() -> str | None:
+    """``THREEDS_MCP_TOOLS`` as set, or None when unset or empty (an empty variable counts as unset)."""
+    return os.environ.get(ENV_TOOLS) or None
 
 
 def resolve_host(override: str | None) -> str:

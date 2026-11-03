@@ -88,9 +88,14 @@ def assemble(
     """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
     registry: Registry
-    gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link)
+    def group_hint(name: str) -> str | None:
+        """Gate step 1: a tool the group hides says how to see it (``Registry.tools_status()["hint"]``)."""
+        return registry.tools_status().get("hint") if name in registry.hidden_by_group() else None
+
+    gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link,
+                not_registered_hint=group_hint)  # fmt: skip
     registry = Registry(gate, console.calibration)
-    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras))
+    registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
     registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch()))
     registry.add(*extra_specs)
     return registry, gate
@@ -121,6 +126,7 @@ async def _serve_async() -> None:
         LOG.warning("calibration not accepted; staying inert")
         console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
     registry, gate = assemble_wiring(wiring)
+    registry.check_groups()  # a built tool with no TOOL_GROUP entry stops the start (not inside build_mcp: tests add fakes)
     server = registry.build_mcp()
     ident = gate.identity
     async with anyio.create_task_group() as tasks:

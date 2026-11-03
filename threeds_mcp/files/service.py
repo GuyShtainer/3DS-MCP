@@ -200,11 +200,14 @@ class SdFiles:
 
     def _client(self) -> VFileClient:
         if self._client_cache is None:
+            # The flag shapes only the default connector. A connector passed in (the loopback test hook) is built by
+            # `wiring._port_connector`, which gets the flag there; `VFileClient` refuses both together.
             self._client_cache = VFileClient(
                 self._host,
                 timeout=self._cal.param("vfile_timeout_s"),
                 max_opens=int(self._cal.param("vfile_opens")),
                 connect=self._connect,
+                nodelay=self._connect is None and self._cal.flag("vfile_nodelay"),
                 pause_s=self._pause_s,
                 on_bug=self._bug,
             )

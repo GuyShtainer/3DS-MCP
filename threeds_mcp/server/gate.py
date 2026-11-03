@@ -276,12 +276,14 @@ class Gate:
         lock: MachineLock | None = None,
         directory: Path | None = None,
         link: LinkWatch | None = None,
+        not_registered_hint: Callable[[str], str | None] | None = None,
     ) -> None:
         self.console = console
         self.link = link or LinkWatch()
         self.identity = identity
         self.directory = directory or state_dir()
         self._registered = registered
+        self._not_registered_hint = not_registered_hint  # step 1: why a tool is missing (the tool group), or None
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
@@ -326,11 +328,22 @@ class Gate:
             if counted:
                 self.in_flight -= 1
 
+    def _not_registered_text(self, name: str) -> str:
+        """The step 1 refusal text: the tool name, plus the hook's hint when it has one. A hook that raises adds nothing."""
+        if self._not_registered_hint is None:
+            return name
+        try:
+            hint = self._not_registered_hint(name)
+        except Exception:  # noqa: BLE001 - a hint must never turn a refusal into a crash
+            LOG.exception("not-registered hint raised")
+            return name
+        return f"{name}: {hint}" if hint else name
+
     async def _run(
         self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None, call: CallInfo
     ) -> ToolResult:
         if spec.name not in self._registered():
-            return self._finish(refused(Reason.NOT_REGISTERED, spec.name))
+            return self._finish(refused(Reason.NOT_REGISTERED, self._not_registered_text(spec.name)))
         try:
             budget = spec.budget_for(args)  # argument validation; a CONSOLE tool's budget is taken again below
         except ValueError as exc:
