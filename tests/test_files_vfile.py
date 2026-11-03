@@ -29,7 +29,7 @@ def no_meter(count: int) -> None:
 def test_read_stats_before_it_opens_and_never_fails_an_open(stub):
     client = client_for(stub)
     assert client.read_file(PATH, no_meter) == b"hello"
-    assert [line.split(":")[1] for line in stub.log[:2]] == ["stat", "open"]
+    assert [line.split(":")[1] for line in stub.log[:2]] == ["fstat", "open"]
     assert stub.violations == []
 
 
@@ -42,11 +42,13 @@ def test_a_missing_file_is_found_missing_by_stat_and_no_open_is_sent(stub):
 
 
 def test_a_directory_cannot_be_told_by_stat_so_the_opens_errno_stops_it(stub):
-    # Luma's stat body is the same for a folder and a file (tio.c), so the client cannot refuse a folder before the open.
+    # Luma's stat body is the same for a folder and a file (tio.c) and there is no EISDIR: the open fails with a plain errno
+    # (a leaked handle on hardware, flagged by the fake). The service refuses folders before sending (Policy.open_refusal).
     client = client_for(stub)
     with pytest.raises(VFileError) as caught:
         client.read_file("sdmc:/3ds-mcp/testapp", no_meter)
-    assert (caught.value.op, caught.value.errno) == ("open", 21)
+    assert (caught.value.op, caught.value.errno) == ("open", 2)
+    assert any("open of a directory" in v for v in stub.violations)
 
 
 def test_stat_is_existence_only_over_luma_s_byte_exact_reply(stub):
@@ -126,7 +128,7 @@ def test_unlink_stats_first_and_a_missing_file_is_not_unlinked(stub):
 
 
 def test_binary_data_with_framing_bytes_round_trips(stub):
-    data = bytes(range(256)) * 3 + b"#$}*" * 50
+    data = bytes(range(256)) * 3 + b"#$}*" * 50 + b"\x01"  # a final #$*} byte cannot be read back (net.c:64), so end on a plain one
     client = client_for(stub)
     client.write_file("sdmc:/3ds-mcp/testapp/bin.dat", data, no_meter)
     assert client.read_file("sdmc:/3ds-mcp/testapp/bin.dat", no_meter) == data

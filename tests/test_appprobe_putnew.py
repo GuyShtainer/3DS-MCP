@@ -38,7 +38,7 @@ class ExclStub(FakeVFileStub):
 
     def _open(self, args: bytes, state: dict):  # type: ignore[no-untyped-def]
         hex_path, flags_text, _mode = args.decode().split(",")
-        path, flags = self._norm(bytes.fromhex(hex_path).decode()), int(flags_text, 16)
+        path, flags = self._norm("sdmc:" + bytes.fromhex(hex_path).decode()), int(flags_text, 16)  # the wire path has no scheme
         if flags & O_EXCL:
             self.exclusive_opens.append(path)
             if self._entry(path) is not None or path in self.refuse_excl_of:
@@ -144,7 +144,7 @@ async def test_a_readback_mismatch_is_failed_and_the_file_is_left_alone(env):
 
 async def test_put_new_is_capped_by_its_own_time(env):
     sd, stub, _rig = env
-    stub.delays["stat"] = 0.3
+    stub.delays["fstat"] = 0.3
     with pytest.raises(FilesFailed) as exc:
         await sd.put_new(REQ, REQUEST, time_cap_s=0.1, **OWN)
     assert "timed out" in exc.value.text and stub.opens() == []  # the time cap ended it at the first stat, nothing was written
@@ -324,7 +324,7 @@ async def test_exists_with_a_time_cap_gives_up_on_a_stalled_stat_instead_of_runn
 
     sd, stub, _rig = env
     stub.files[RSP] = b"x"
-    stub.delays["stat"] = 3.0
+    stub.delays["fstat"] = 3.0
     start = time.monotonic()
     with pytest.raises(FilesFailed) as exc:
         await sd.exists(RSP, time_cap_s=0.5)

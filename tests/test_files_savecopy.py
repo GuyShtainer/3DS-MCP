@@ -342,10 +342,10 @@ async def test_read_chunk_outside_the_read_policy_is_refused(env):
 
 async def test_read_chunk_of_a_missing_file_raises_file_not_found(env):
     e = env({})
-    e.stub.files["sdmc:/3ds-mcp/saveapp/gone"] = b""
-    del e.stub.files["sdmc:/3ds-mcp/saveapp/gone"]
+    e.stub.files["sdmc:/3ds-mcp/saveapp/gone.dat"] = b""
+    del e.stub.files["sdmc:/3ds-mcp/saveapp/gone.dat"]
     with pytest.raises(FileNotFoundError):
-        await e.sd.read_chunk("sdmc:/3ds-mcp/saveapp/gone", 0, 10)
+        await e.sd.read_chunk("sdmc:/3ds-mcp/saveapp/gone.dat", 0, 10)
 
 
 async def test_file_size_reports_the_size_or_none(env):
@@ -356,8 +356,9 @@ async def test_file_size_reports_the_size_or_none(env):
 
 async def test_file_size_of_a_directory_fails(env):
     e = env({})
-    with pytest.raises(FilesFailed, match="directory"):
+    with pytest.raises(Refused, match="folder|extension"):  # R2-M1: refused client-side, nothing is sent (a failed open leaks a handle)
         await e.sd.file_size("sdmc:/3ds-mcp/saveapp")
+    assert e.stub.log == []
 
 
 async def test_file_size_outside_the_policy_is_refused(env):

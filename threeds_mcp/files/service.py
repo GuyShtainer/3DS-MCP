@@ -35,10 +35,9 @@ from threeds_mcp.config import ConfigError, read_console_config
 from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibLister, Listing, clean_names
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
-from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, Policy, shot_paths, valid_stem
+from threeds_mcp.files.policy import LOG_REFUSAL, OSDATA_NAME_CHARS, PROBE_ROOT, Policy, in_probe_tree, shot_paths, valid_stem
 from threeds_mcp.files.records import OwnRecords, RecordReader
 from threeds_mcp.files.vfile import (
-    ERRNO_EISDIR,
     ERRNO_ENOENT,
     O_CREAT,
     O_EXCL,
@@ -47,11 +46,14 @@ from threeds_mcp.files.vfile import (
     READ_CHUNK,
     RECONNECT_PAUSE_S,
     SELECTED_TEXT,
+    OpenRefused,
     RspError,
     StatResult,
     StatusNotClean,
     VFileClient,
     VFileError,
+    readback_matches,
+    tail_status,
 )
 from threeds_mcp.server.deadlines import TRANSFER_DEADLINE_S
 from threeds_mcp.server.facade import (
@@ -115,6 +117,8 @@ class PutDetail:
     backup: str = ""
     backup_sha1: str = ""
     moved_bytes: int = 0
+    tail_unverified: bool = False  # the read-back matched except the last byte, which Luma cannot return (a final #, $, * or })
+    backup_tail: str = ""  # tail_status() of the back-up read: "one_byte_missing" means the back-up is one byte short
 
 
 @dataclass(frozen=True)
@@ -136,11 +140,14 @@ class _PutState:
     moved: int = 0
     readback_sha1: str = ""
     outcome: str = ""
+    tail_unverified: bool = False
+    backup_tail: str = ""
 
     def recovery(self) -> str:
         """Where the old bytes are, for every Unknown/Failed text."""
         if self.backup:
-            return f"the previous content is saved in {self.backup} (SHA-1 {self.backup_sha1})"
+            short = "; the back-up is one byte short (the file's last byte was #, $, * or } and cannot be read)" if self.backup_tail == "one_byte_missing" else ""
+            return f"the previous content is saved in {self.backup} (SHA-1 {self.backup_sha1}){short}"
         return "there is no back-up: the file did not exist before this put" if self.created else "no back-up was taken"
 
 
@@ -173,10 +180,13 @@ class SdFiles:
         self._connect, self._mono, self._pause_s = connect, mono, pause_s
         self._lister = lister or FtplibLister(host)
         self.records = OwnRecords(run, record_reader)
-        self.policy = Policy(lambda: self._manifests(manifests), read_paths, self.records.stems)
+        self.policy = Policy(
+            lambda: self._manifests(manifests), read_paths, self.records.stems, lambda canon: self.records.spelling(canon) is not None
+        )
         self._lock = anyio.Lock()
         self._client_cache: VFileClient | None = None
         self.last_put = PutDetail(created=False)
+        self.last_size_tail_unverified = True
 
     # ---- helpers -------------------------------------------------------------------------
     @staticmethod
@@ -210,8 +220,24 @@ class SdFiles:
                 nodelay=self._connect is None and self._cal.flag("vfile_nodelay"),
                 pause_s=self._pause_s,
                 on_bug=self._bug,
+                open_guard=self._open_guard,
             )
         return self._client_cache
+
+    def _open_guard(self, canon: str, create: bool) -> str | None:
+        """The client's last check before an open packet: the probe tree only takes the exact probe names (their folders are
+        never opened), everything else must not look like a folder (:meth:`Policy.open_refusal`)."""
+        if in_probe_tree(canon):
+            head, _, name = canon.rpartition("/")
+            exact = name == PROBE_BOOT_NAME or any(pattern.fullmatch(name) for pattern in _PROBE_NAMES.values())
+            return None if head.rpartition("/")[0] == PROBE_ROOT and exact else f"{canon} is not an exact probe file name"
+        return self.policy.open_refusal(canon)
+
+    def _shape(self, canon: str, what: str) -> None:
+        """Refuse before any thread or packet when the path may be a folder or has no file extension."""
+        why = self._open_guard(canon, False)
+        if why:
+            raise Refused(Reason.PATH_POLICY, f"{what} of {canon} refused: {why}")
 
     def close(self) -> None:
         """Drop the vFile connection (the next call reconnects)."""
@@ -338,6 +364,7 @@ class SdFiles:
         await self.records.refresh()
         if not self.policy.can_read(canon):
             raise self._deny(canon, "get")
+        self._shape(canon, "get")
         return await self._thread(self._get_sync, canon)
 
     def _too_large(self, canon: str, meter: Meter) -> Refused:
@@ -361,8 +388,6 @@ class SdFiles:
         except VFileError as exc:
             if exc.op == "open" and exc.errno == ERRNO_ENOENT:
                 raise FileNotFoundError(canon) from None
-            if exc.op == "open" and exc.errno == ERRNO_EISDIR:
-                raise FilesFailed(f"{canon} is a directory") from None
             raise self._transport_failed("get", exc) from exc
         except _TRANSPORT as exc:
             raise self._transport_failed("get", exc) from exc
@@ -374,6 +399,7 @@ class SdFiles:
         await self.records.refresh()
         if not self.policy.can_size(canon):
             raise self._deny(canon, "size")
+        self._shape(canon, "size")
         return await self._thread(self._file_size_sync, canon)
 
     def _file_size_sync(self, canon: str) -> int | None:
@@ -382,7 +408,9 @@ class SdFiles:
             with self._metered(meter) as client:
                 if not client.stat(canon).exists:
                     return None
-                return client.file_size(canon, meter, limit=meter.cap)
+                size = client.file_size(canon, meter, limit=meter.cap)
+                self.last_size_tail_unverified = client.size_tail_unverified  # False: the size is exact (see VFileClient.file_size)
+                return size
         except TooLarge:
             self.close()
             raise self._too_large(canon, meter) from None
@@ -390,8 +418,6 @@ class SdFiles:
             self.close()
             raise FilesFailed("size probe passed the 30 s transfer limit", Reason.DEADLINE) from None
         except VFileError as exc:
-            if exc.op == "open" and exc.errno == ERRNO_EISDIR:
-                raise FilesFailed(f"{canon} is a directory") from None
             raise self._transport_failed("size", exc) from exc
         except _TRANSPORT as exc:
             raise self._transport_failed("size", exc) from exc
@@ -429,6 +455,7 @@ class SdFiles:
         await self.records.refresh()
         if not self.policy.can_read(canon):
             raise self._deny(canon, "read_chunk")
+        self._shape(canon, "read_chunk")
         return await self._thread(self._read_chunk_sync, canon, offset, count)
 
     def _read_chunk_sync(self, canon: str, offset: int, count: int) -> bytes:
@@ -439,7 +466,7 @@ class SdFiles:
                 try:
                     out = bytearray()
                     while len(out) < count:
-                        piece = client.pread(fd, min(READ_CHUNK, count - len(out)), offset + len(out))
+                        piece = client.pread_piece(fd, min(READ_CHUNK, count - len(out)), offset + len(out))
                         if not piece:
                             break
                         meter(len(piece))
@@ -474,6 +501,7 @@ class SdFiles:
                 raise Refused(Reason.BAD_ARGUMENT, f"put of {canon} {LOG_REFUSAL}")
             if not self.policy.can_write(canon):
                 raise self._deny(canon, "put")
+            self._shape(canon, "put")
             await self._check_saves(canon)
             cap = self.cap_bytes
             if 2 * len(data) > cap:
@@ -501,11 +529,11 @@ class SdFiles:
             state.outcome = state.outcome or "interrupted"
             raise
         finally:
-            self.last_put = PutDetail(state.created, state.backup, state.backup_sha1, state.moved)
+            self.last_put = PutDetail(state.created, state.backup, state.backup_sha1, state.moved, state.tail_unverified, state.backup_tail)
             self._run.record({
                 "event": "put", "path": canon, "outcome": state.outcome, "size": len(data), "sha1": sha1(data),
                 "readback_sha1": state.readback_sha1, "backup": state.backup, "backup_sha1": state.backup_sha1,
-                "created": state.created,
+                "created": state.created, "tail_unverified": state.tail_unverified, "backup_tail": state.backup_tail,
             })  # fmt: skip
 
     async def _check_saves(self, canon: str) -> None:
@@ -567,15 +595,14 @@ class SdFiles:
             state.created = True
             self.records.file_created(canon)  # BEFORE the first write: a partial new file stays removable with rm
         self._write_checked(client, canon, data, meter, state, "write")
-        got_sha = self._read_back(client, canon, data, meter, state)
+        got = self._read_back(client, canon, data, meter, state)
+        got_sha = sha1(got)
         state.readback_sha1 = got_sha
-        if got_sha != sha1(data):
-            self._undo(client, canon, old, meter, state, got_sha)
-            state.outcome = "mismatch_restored" if old is not None else "mismatch_removed"
-            raise FilesFailed(
-                f"read-back of {canon} did not match (SHA-1 {got_sha} != {sha1(data)}); "
-                + ("the previous content was restored" if old is not None else "the new file was removed")
-            )
+        matches, state.tail_unverified = readback_matches(data, got)  # a final #, $, * or } is never returned by Luma (net.c:64)
+        if not matches:
+            self._undo(client, canon, old, meter, state, got_sha)  # raises Unknown when it had to restore
+            state.outcome = "mismatch_removed"
+            raise FilesFailed(f"read-back of {canon} did not match (SHA-1 {got_sha} != {sha1(data)}); the new file was removed")
         return FileInfo(canon, len(data), sha1(data))
 
     def _backup(self, client: VFileClient, canon: str, folder: str | None, meter: Meter, state: _PutState) -> bytes:
@@ -596,7 +623,7 @@ class SdFiles:
             saved.write_bytes(old)
         except OSError as exc:
             raise FilesFailed(f"cannot save the back-up into the run folder ({exc}); nothing was written") from exc
-        state.backup, state.backup_sha1 = str(saved), digest
+        state.backup, state.backup_sha1, state.backup_tail = str(saved), digest, tail_status(old)
         return old
 
     def _write_checked(
@@ -628,9 +655,9 @@ class SdFiles:
                 f"{state.recovery()}",
             ) from exc
 
-    def _read_back(self, client: VFileClient, canon: str, data: bytes, meter: Meter, state: _PutState) -> str:
+    def _read_back(self, client: VFileClient, canon: str, data: bytes, meter: Meter, state: _PutState) -> bytes:
         try:
-            return sha1(client.read_file(canon, meter, limit=len(data) + 1))
+            return client.read_file(canon, meter, limit=len(data) + 1)
         except (*_STOPPED, *_TRANSPORT, VFileError) as exc:
             self.close()
             raise Unknown(
@@ -652,8 +679,16 @@ class SdFiles:
                 self.records.file_removed(canon)
                 return
             self._write_checked(client, canon, old, meter, state, "restore")
-            if sha1(client.read_file(canon, meter, limit=len(old) + 1)) != sha1(old):
+            if not readback_matches(old, client.read_file(canon, meter, limit=len(old) + 1))[0]:
                 raise Unknown(Reason.INTERNAL, f"restoring {canon} did not verify; {state.recovery()}")
+            # A restore can never be proven whole: the back-up was read through Luma's pread, which loses a final #, $, * or },
+            # so the file may now be one byte short. The put is UNKNOWN (and latches) even when the read-back agrees.
+            state.outcome = "mismatch_restored"
+            raise Unknown(
+                Reason.INTERNAL,
+                f"read-back of {canon} did not match (SHA-1 {bad_sha}); the previous content was written back, but a restore "
+                f"cannot be proven whole (a final #, $, * or }} byte cannot be read); {state.recovery()}",
+            )
         except Unknown:
             raise
         except (*_STOPPED, FilesFailed, *_TRANSPORT, VFileError) as exc:
@@ -766,15 +801,17 @@ class SdFiles:
                     self.close()
                     _tag(exc, sent=bool(sent), confirmed=bool(confirmed))
                     raise self._put_new_failure(canon, exc, bool(sent), bool(confirmed)) from exc
-                got = self._put_new_read_back(client, canon, data, meter, sent=True)
+                got_bytes = self._put_new_read_back(client, canon, data, meter, sent=True)
+                got = sha1(got_bytes)
                 state.readback_sha1 = got
-                if got != sha1(data):
+                matches, state.tail_unverified = readback_matches(data, got_bytes)
+                if not matches:
                     failure = FilesFailed(
                         f"read-back of {canon} did not match (SHA-1 {got} != {sha1(data)}); the name is never reused"
                     )
                     _tag(failure, sent=True, confirmed=True)
                     raise failure
-                return PutNewResult(canon, len(data), got)
+                return PutNewResult(canon, len(data), sha1(data))
         finally:
             state.moved = meter.moved
 
@@ -798,9 +835,9 @@ class SdFiles:
         _tag(failure, sent=sent, confirmed=confirmed)
         return failure
 
-    def _put_new_read_back(self, client: VFileClient, canon: str, data: bytes, meter: Meter, *, sent: bool) -> str:
+    def _put_new_read_back(self, client: VFileClient, canon: str, data: bytes, meter: Meter, *, sent: bool) -> bytes:
         try:
-            return sha1(client.read_file(canon, meter, limit=len(data) + 1))
+            return client.read_file(canon, meter, limit=len(data) + 1)
         except (*_STOPPED, *_TRANSPORT, VFileError) as exc:
             self.close()
             failure = Unknown(Reason.INTERNAL, f"{canon} was written but the read-back failed ({type(exc).__name__}: {exc})")

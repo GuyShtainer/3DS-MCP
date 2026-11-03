@@ -236,12 +236,13 @@ async def test_a_backup_that_does_not_fit_the_cap_stops_before_the_write(tmp_pat
         e.close()
 
 
-async def test_readback_mismatch_restores_the_old_content(env):
+async def test_readback_mismatch_restores_the_old_content_and_is_unknown(env):
+    # R2-B3: a restore cannot be proven whole (the back-up was read through Luma's pread, which loses a final #$*}), so UNKNOWN
     env.stub.files[OWN] = b"old content"
     env.stub.corrupt_readbacks = 1
-    with pytest.raises(Exception, match="restored") as caught:
+    with pytest.raises(Unknown, match="written back") as caught:
         await env.sd.put(OWN, b"new content")
-    assert type(caught.value).__name__ == "FilesFailed"
+    assert "backups" in caught.value.text
     assert env.stub.files[OWN] == b"old content"
     assert env.stub.violations == []
 
@@ -542,7 +543,7 @@ async def test_two_transfers_never_interleave_on_the_connection(env):
     assert sorted(len(r) for r in results) == [12, 2000]
     ops = [line.split(":")[1] for line in env.stub.log]
     first_close = ops.index("close")
-    assert ops.count("open") == 2 and ops[first_close + 1] == "stat"  # the second transfer began after the first closed
+    assert ops.count("open") == 2 and ops[first_close + 1] == "fstat"  # the second transfer began after the first closed
     assert env.stub.violations == []
 
 
@@ -553,7 +554,7 @@ async def test_exists_many_keeps_the_order_and_sends_every_stat_before_reading(e
     assert await env.sd.exists_many(paths) == [True, False, True, False, True]
     assert await env.sd.exists_many(paths[::-1]) == [True, False, True, False, True][::-1]
     assert await env.sd.exists_many([]) == []
-    assert sum(1 for line in env.stub.log if line.startswith("vFile:stat")) == 10
+    assert sum(1 for line in env.stub.log if line.startswith("vFile:fstat")) == 10
     assert env.stub.violations == []
 
 
@@ -565,7 +566,7 @@ async def test_exists_many_uses_one_batch_on_one_connection(env):
 
 async def test_exists_many_error_mid_batch_fails_the_whole_batch(env):
     real = env.stub._vfile
-    bad = "sdmc:/3ds-mcp/bad".encode().hex()
+    bad = "/3ds-mcp/bad".encode().hex()  # the wire path has no scheme
 
     def flaky(payload, state):
         return b"F-1,d" if payload.endswith(bad.encode()) else real(payload, state)  # EACCES, not ENOENT
@@ -577,7 +578,7 @@ async def test_exists_many_error_mid_batch_fails_the_whole_batch(env):
 
 async def test_exists_many_a_dropped_connection_mid_batch_fails_and_is_not_a_false(env):
     real = env.stub._vfile
-    bad = "sdmc:/3ds-mcp/bad".encode().hex()
+    bad = "/3ds-mcp/bad".encode().hex()  # the wire path has no scheme
     env.stub._vfile = lambda payload, state: None if payload.endswith(bad.encode()) else real(payload, state)
     with pytest.raises(FilesFailed):
         await env.sd.exists_many([LOG, "sdmc:/3ds-mcp/bad", LOG])

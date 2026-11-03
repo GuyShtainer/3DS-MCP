@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from probe import bmp
 from probe._b_api import PlayResult, ScriptError, to_steps
 from probe.rsp import checksum, escape, frame, unescape
+from tests.fakes import luma_rules as luma
 from probe.shot import EPOCH_1900_TO_1970_S, shot_name_stem
 
 TICK_S = 1.0 / 60.0
@@ -28,7 +29,7 @@ TEST_NAME = "0MCPTEST"
 
 
 # Luma's stat reply, byte for byte (tio.c, v13.4 and master): no size, no mode; "F0;" repeated for any existing path.
-LUMA_STAT_REPLY = b"F0;" + (b"F0;" * 22)[:64]
+LUMA_STAT_REPLY = luma.STAT_REPLY
 
 
 class LoopbackListener:
@@ -444,6 +445,8 @@ class FakeStub:
                 while b"#" not in buf or len(buf) < buf.index(b"#") + 3:
                     need()
                 end = buf.index(b"#")
+                if end >= luma.RECV_BUFFER:
+                    return  # net.c:228-232: the '#' lies outside Luma's 1028-byte receive buffer; the connection is dropped
                 payload, got = bytes(buf[1:end]), int(bytes(buf[end + 1:end + 3]), 16)
                 del buf[:end + 3]
                 if got != checksum(payload):
@@ -560,20 +563,34 @@ class FakeStub:
         return b"E14"
 
     # ---- vFile --------------------------------------------------------------------------------------------
+    def _wire_path(self, hex_path: str) -> tuple[str | None, int | None]:
+        """(card path, errno): FS wants a path starting with ``/`` and without ``:`` (tio.c:165-184, Azahar path_parser.cpp:20,28)."""
+        wire = bytes.fromhex(hex_path).decode()
+        errno = luma.wire_path_errno(wire)
+        return (None, errno) if errno else (self.norm(luma.wire_to_card(wire)), None)
+
     def _vfile(self, payload: bytes, state: dict) -> bytes:
         op, _, args = payload[len(b"vFile:"):].partition(b":")
         op = op.decode()
-        if op == "stat":
-            path = bytes.fromhex(args.decode()).decode()
-            entry = self._stat(path)
-            if entry is None:
-                state["stat"].discard(self.norm(path))
-                return b"F-1,2"
-            state["stat"].add(self.norm(path))
-            return LUMA_STAT_REPLY
+        if op not in luma.TIO_OPS:
+            return b""  # tio.c:517-526 -> GDB_HandleUnsupported -> empty (gdb.c:191-194); `vFile:stat` lands here
+        if op == "fstat":  # tio.c:380-390: `fstat` is the PATH stat (hex path), not a descriptor stat
+            path, errno = self._wire_path(args.decode())
+            if errno:
+                return luma.reply_errno(errno)
+            if self._stat(path) is None:
+                state["stat"].discard(path)
+                return luma.reply_errno(luma.ENOENT)
+            state["stat"].add(path)
+            return luma.STAT_REPLY
         if op == "open":
             hex_path, flags, _mode = args.decode().split(",")
-            path, flags = self.norm(bytes.fromhex(hex_path).decode()), int(flags, 16)
+            flags = int(flags, 16)
+            if state["opens"] >= min(luma.MAX_TIO_OPEN_FILE, self.open_limit):
+                return luma.reply_errno(luma.EMFILE)  # tio.c:223: the count is never decremented by a close
+            path, errno = self._wire_path(hex_path)
+            if errno:
+                return luma.reply_errno(errno)
             parent = path.rsplit("/", 1)[0]
             if path not in state["stat"] and not (flags & 0x200 and parent in state["stat"]):
                 self.violations.append(f"open without a fresh successful stat on this connection: {path}")
@@ -581,16 +598,14 @@ class FakeStub:
             if self.console.app_holds_files and flags & 0xE01 and path in (EDGES_PATH, "sdmc:/3ds-mcp/testapp/frames.csv"):
                 self.violations.append(f"open of a file the running test app holds open: {path}")
             if self.console.read_path(path) == "dir":
-                self.violations.append(f"open of a directory: {path}")
-                return b"F-1,15"
+                self.violations.append(f"open of a directory: {path}")  # on Luma a failed open that leaks a handle (tio.c:271-273)
+                return luma.reply_errno(luma.ENOENT)
             state["stat"].discard(path)
-            state["opens"] += 1
-            self.max_opens_seen = max(self.max_opens_seen, state["opens"])
-            if state["opens"] > self.open_limit:
-                return b"F-1,18"
             content = self.console.read_path(path)
             if content is None and not flags & 0x200:
-                return b"F-1,2"
+                return luma.reply_errno(luma.ENOENT)
+            state["opens"] += 1
+            self.max_opens_seen = max(self.max_opens_seen, state["opens"])
             if flags & 0x400 or content is None:
                 self.console.files[path] = b""
             fd = state["next_fd"]
@@ -598,35 +613,39 @@ class FakeStub:
             state["fds"][fd] = path
             return b"F%x" % fd
         if op == "close":
+            if int(args, 16) not in state["fds"]:
+                return luma.reply_errno(luma.EBADF)
             state["fds"].pop(int(args, 16), None)
             return b"F0"
         if op == "pread":
             fd, count, offset = (int(x, 16) for x in args.decode().split(","))
+            if fd not in state["fds"]:
+                return luma.reply_errno(luma.EBADF)
             data = self.console.read_path(state["fds"][fd])
-            piece = data[offset:offset + min(count, 0x3E0 * 8)] if isinstance(data, bytes) else b""
-            return b"F%x;" % len(piece) + escape(piece)
+            return luma.pread_reply(data if isinstance(data, bytes) else b"", offset, count)
         if op == "pwrite":
             head, _, body = args.partition(b",")
             offset_hex, _, raw = body.partition(b",")
             fd, offset = int(head, 16), int(offset_hex, 16)
+            if fd not in state["fds"]:
+                return luma.reply_errno(luma.EBADF)
             data = unescape(raw)
             path = state["fds"][fd]
             current = bytearray(self.console.files.get(path, b""))
             current[offset:offset + len(data)] = data
             self.console.files[path] = bytes(current)
             return b"F%x" % len(data)
-        if op == "fstat":
-            entry = self.console.read_path(state["fds"][int(args, 16)])
-            return LUMA_STAT_REPLY
         if op == "unlink":
-            path = self.norm(bytes.fromhex(args.decode()).decode())
+            path, errno = self._wire_path(args.decode())
+            if errno:
+                return luma.reply_errno(errno)
             if path not in state["stat"]:
                 self.violations.append(f"unlink without a fresh successful stat: {path}")
             state["stat"].discard(path)
             self.console.unlinked.append(path)
             self.console.files.pop(path, None)
             return b"F0"
-        return b""
+        return b"F0;" if op == "readlink" else b"F0"  # readlink / setfs: tio.c's stubs
 
 
 # ================================ FTP / FBI / IR ====================================================

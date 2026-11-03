@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 
 from probe import runenv
-from probe.rsp import RspError
+from probe.rsp import FileTooLarge
 from probe.scripts import _common as c
 
 CHUNK_A = 4096
@@ -85,7 +85,7 @@ def run(probe: c.Probe) -> None:
             continue
         try:
             size = vfile.file_size(path, limit=SIZE_CAP + 1)  # Luma's stat has no size: a read probe
-        except RspError:
+        except FileTooLarge:  # only a size answer; a transport error propagates to the stop rule
             size = SIZE_CAP + 1
         if size > SIZE_CAP:
             probe.note("files", rows)

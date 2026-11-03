@@ -59,8 +59,8 @@ def test_create_needs_parent_stat(rig):
         with pytest.raises(VFileError):
             c.vfile.open("sdmc:/missing-dir/x.bin", rsp.O_WRONLY | rsp.O_CREAT)
         assert not any("vFile:open" in line for line in rig.stub.log)
-        c.vfile.write_file("sdmc:/3ds-mcp/probe.bin", b"\x00#$}*" * 300)
-        assert c.vfile.read_file("sdmc:/3ds-mcp/probe.bin") == b"\x00#$}*" * 300
+        c.vfile.write_file("sdmc:/3ds-mcp/probe.bin", b"\x00#$}*" * 300 + b"\x01")  # a final #$*} is never read back (net.c:64)
+        assert c.vfile.read_file("sdmc:/3ds-mcp/probe.bin") == b"\x00#$}*" * 300 + b"\x01"
 
 
 def test_reconnect_at_30_opens(rig):

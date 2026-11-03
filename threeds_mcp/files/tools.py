@@ -20,6 +20,7 @@ from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import basename
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
+from threeds_mcp.files.vfile import tail_status
 from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, transfer_budget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -77,9 +78,13 @@ def build_file_tools(
             await anyio.to_thread.run_sync(lambda: target.mkdir(exist_ok=True))
             saved = str(target / f"{digest[:12]}-{basename(path)}")
             await anyio.to_thread.run_sync(Path(saved).write_bytes, data)
-        console.run.record({"event": "get", "path": path, "size": len(data), "sha1": digest, "saved": saved})
+        tail = tail_status(data)  # Luma's pread never returns a final #, $, * or }: the copy may be one byte short
+        console.run.record({"event": "get", "path": path, "size": len(data), "sha1": digest, "saved": saved, "tail": tail})
         return ok(
-            f"read {len(data)} bytes from {path}", size=len(data), sha1=digest, saved_to=saved or None,
+            f"read {len(data)} bytes from {path}"
+            + (" (one byte is missing: the file ends in #, $, * or }, which Luma cannot return)" if tail == "one_byte_missing"
+               else " (possibly one byte short: a final #, $, * or } cannot be read)"),
+            size=len(data), sha1=digest, saved_to=saved or None, tail=tail, possibly_one_byte_short=True,
             cap_bytes=files.cap_bytes, **_preview(data),
         )  # fmt: skip
 
@@ -103,7 +108,8 @@ def build_file_tools(
         return ok(
             f"wrote {info.size} bytes to {info.path}, read back SHA-1 {info.sha1}", path=info.path, size=info.size,
             sha1=info.sha1, created=detail.created, backup=detail.backup or None, backup_sha1=detail.backup_sha1 or None,
-            moved_bytes=detail.moved_bytes, cap_bytes=files.cap_bytes,
+            moved_bytes=detail.moved_bytes, cap_bytes=files.cap_bytes, tail_unverified=detail.tail_unverified,
+            backup_tail=detail.backup_tail or None,
         )  # fmt: skip
 
     async def n3ds_rm(session: GateSession, path: str) -> ToolResult:
@@ -186,7 +192,7 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
                 f"FILES_CHANGED: {app} started during the save copy; the copy was discarded",
             )
         rows = [
-            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length}
+            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length, "tail": f.tail}
             for f in result.files
         ]
         console.run.record({"event": "save_copy", "app": app, "files": rows, "total_bytes": result.total_bytes})

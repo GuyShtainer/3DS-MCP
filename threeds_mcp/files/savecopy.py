@@ -22,6 +22,7 @@ from typing import Any, Literal, Protocol
 
 from threeds_mcp.files.paths import basename
 from threeds_mcp.files.service import FilesFailed
+from threeds_mcp.files.vfile import tail_status
 from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, SAVE_COPY_PER_FILE_S, save_copy_deadline_s
 from threeds_mcp.server.results import Reason, Refused
 
@@ -52,7 +53,7 @@ class CopiedFile:
     status: Literal["copied", "missing_optional"]
     sha1: str | None
     length: int
-
+    tail: str = "unverifiable"  # one_byte_missing (the data ends in #, $, * or }, so a byte Luma cannot return is missing) or unverifiable
 
 @dataclass(frozen=True)
 class SaveCopy:
@@ -167,9 +168,9 @@ async def save_copy(files: _Files, manifest: Any, run_dir: Path, *, cap_bytes: i
             length = await _stream(files, path, cap_bytes, bound - total, sink)
             _write_atomic(folder / f"{index:02d}-{basename(path)}", b"".join(parts))
             total += length
-            copied.append(CopiedFile(path, "copied", digest.hexdigest(), length))
+            copied.append(CopiedFile(path, "copied", digest.hexdigest(), length, tail_status(b"".join(parts))))
         rows = [
-            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length}
+            {"path": f.path, "status": f.status, "sha1": f.sha1, "length": f.length, "tail": f.tail}
             for f in copied
         ]
         _write_atomic(folder / "copy.json", json.dumps({"files": rows, "total_bytes": total}, indent=1).encode())

@@ -1,7 +1,8 @@
 """The server's single vFile client (rule 7 of docs/PLAN.md), copied from ``probe/rsp.py`` and cut down.
 
 Facts it encodes: Luma's GDB stub on port 4002 with nothing attached; checksummed ``$...#xx`` framing
-with ``}`` escaping; vFile has open/close/pread/pwrite/stat/unlink and no listing, no mkdir; at most
+with ``}`` escaping; vFile has open/close/pread/pwrite/fstat/unlink and no listing, no mkdir (the path stat is
+registered as ``fstat``; ``vFile:stat`` gets an empty reply, tio.c:494-504); paths go on the wire without ``sdmc:``; at most
 ``max_opens`` opens per connection (the stub counts 32 and never frees them), so the client
 reconnects before the next open; an ``open`` is only ever sent after a successful ``stat`` of that
 path (or, for a create, of its parent), so a failed open never happens; only stat is pipelined
@@ -29,15 +30,28 @@ SELECTED_TEXT = (
 )
 CLOSE_GRACE_S = 1.0  # a close still gets this long after the budget ran out, so a handle is not leaked
 READ_CHUNK = 512  # one pread request; a short answer is normal and the loop continues
-WRITE_CHUNK = 512  # one pwrite; PacketSize is 0x400 and escaping can double a byte
+# One pwrite must fit Luma's receive buffer: gdb.h:153 `buffer[GDB_BUF_LEN + 4]` = 1028 bytes, and the packet's '#' has to lie
+# inside it (net.c:228-232), else the connection is dropped. Packet = "$" + "vFile:pwrite:" (13) + fd (<= 2 hex) + "," +
+# offset (<= 8 hex) + "," + escaped data + "#". The '#' index is 1 + 13 + 2 + 1 + 8 + 1 + escaped = 26 + escaped <= 1027,
+# so escaped <= 1001. A piece is cut by its ESCAPED length (an escapable byte costs 2), never by its byte count.
+PWRITE_ESCAPED_MAX = 1027 - (1 + 13 + 2 + 1 + 8 + 1)
 O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_EXCL = 0x0, 0x1, 0x200, 0x400, 0x800
-ERRNO_ENOENT, ERRNO_EISDIR, ERRNO_EMFILE = 2, 21, 24
+ERRNO_ENOENT, ERRNO_EMFILE = 2, 24
 
-_ESCAPED = {0x23, 0x24, 0x7D, 0x2A}
+ESCAPABLE = frozenset(b"#$}*")
+_ESCAPED = ESCAPABLE
 
 
 class RspError(RuntimeError):
     """Transport or protocol failure."""
+
+
+class WirePathError(RspError):
+    """A path that FS would refuse (not starting with ``/`` once ``sdmc:`` is gone, or holding ``:``): refused before sending."""
+
+
+class OpenRefused(RspError):
+    """The client-side open guard refused a path (a known folder, or a name with no file extension): nothing was sent."""
 
 
 class StatusNotClean(RspError):
@@ -53,6 +67,56 @@ class VFileError(RspError):
         super().__init__(f"vFile:{op} failed, errno {errno}")
         self.op = op
         self.errno = errno
+
+
+def wire_path(path: str) -> str:
+    """The path as FS wants it: ``sdmc:`` stripped (``sdmc:/a/b`` -> ``/a/b``, ``sdmc:/`` -> ``/``; tio.c:165-184 passes the
+    hex bytes on as an FS path on ARCHIVE_SDMC, so a scheme gives EINVAL), no trailing slash. A path that is still not an
+    FS path (no leading ``/``, or a ``:``) is refused here, before anything is sent."""
+    if path.startswith("sdmc:"):
+        path = path[len("sdmc:"):]
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/") or "/"
+    if not path.startswith("/") or ":" in path:
+        raise WirePathError(f"not an FS path: {path!r}")
+    return path
+
+
+def _hex_path(path: str) -> str:
+    return wire_path(path).encode().hex()
+
+
+def tail_status(data: bytes) -> str:
+    """What a whole-file read can say about its last byte. Luma's pread can never return a final ``#`` ``$`` ``*`` ``}``
+    (net.c:64 clamps the escape budget to the bytes read, so an escaped last byte never fits; the header counts bytes consumed,
+    tio.c:342-343, so the loss is silent). ``one_byte_missing``: the data ends in an escapable byte, which Luma returns
+    only when a further byte follows, and the read ended, so exactly one escapable byte is missing (value unknown).
+    ``unverifiable``: the last byte cannot be proven (a lost escapable byte is indistinguishable from the end)."""
+    return "one_byte_missing" if data and data[-1] in ESCAPABLE else "unverifiable"
+
+
+def readback_matches(expected: bytes, got: bytes) -> tuple[bool, bool]:
+    """``(matches, tail_unverified)``: equal, or (when ``expected`` ends in an escapable byte Luma cannot return) equal except
+    for that last byte, which is then recorded as unverified."""
+    if got == expected:
+        return True, False
+    if expected and expected[-1] in ESCAPABLE and got == expected[:-1]:
+        return True, True
+    return False, False
+
+
+def pieces(data: bytes) -> list[bytes]:
+    """Cut ``data`` into pwrite pieces whose escaped length is at most ``PWRITE_ESCAPED_MAX``."""
+    out, start, size = [], 0, 0
+    for index, byte in enumerate(data):
+        cost = 2 if byte in ESCAPABLE else 1
+        if size + cost > PWRITE_ESCAPED_MAX:
+            out.append(data[start:index])
+            start, size = index, 0
+        size += cost
+    if start < len(data):
+        out.append(data[start:])
+    return out
 
 
 def checksum(payload: bytes) -> int:
@@ -92,7 +156,7 @@ def frame(payload: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class StatResult:
-    """Existence only. Luma's vFile ``stat`` never fills the size and escapes its own buffer into itself (tio.c, v13.4 and
+    """Existence only. Luma's path stat (``vFile:fstat:<hexpath>``) never fills the size and escapes its own buffer into itself (tio.c, v13.4 and
     master), so a success body is ``F0;`` repeated and carries no size and no mode; sizes come from reading, folders are unknown."""
 
     exists: bool
@@ -155,6 +219,7 @@ class VFileClient:
         nodelay: bool = False,
         pause_s: float = RECONNECT_PAUSE_S,
         on_bug: Callable[[str], None] | None = None,
+        open_guard: Callable[[str, bool], str | None] | None = None,
     ) -> None:
         self.host, self.port, self.timeout, self.max_opens = host, port, timeout, max_opens
         if nodelay and connect is not None:
@@ -165,6 +230,7 @@ class VFileClient:
         self._connect = connect or tcp_connector(nodelay=nodelay)
         self._pause_s = pause_s
         self._on_bug = on_bug or (lambda text: None)
+        self._open_guard = open_guard  # (path, create) -> a refusal text, or None; Luma cannot tell a folder from a file
         self._sock: socket.socket | None = None
         self._buffer = b""
         self._closed_at: float | None = None
@@ -298,9 +364,9 @@ class VFileClient:
     # ---- stat ----------------------------------------------------------------------------
     def stat(self, path: str) -> StatResult:
         """Stat one path; a missing file is ``exists=False``, any other failure raises."""
-        reply = self.transact(b"vFile:stat:" + path.encode().hex().encode())
+        reply = self.transact(b"vFile:fstat:" + _hex_path(path).encode())  # tio.c:500: the path stat is named fstat
         try:
-            _parse_f(reply, "stat")
+            _parse_f(reply, "fstat")
         except VFileError as error:
             if error.errno == ERRNO_ENOENT:
                 return StatResult(False)
@@ -313,11 +379,11 @@ class VFileClient:
         A missing file is ``exists=False``; any other failure (including a protocol error anywhere in the
         batch) raises and the whole batch is void: never a guessed answer. The caller closes the connection.
         """
-        replies = self.transact_many([b"vFile:stat:" + path.encode().hex().encode() for path in paths])
+        replies = self.transact_many([b"vFile:fstat:" + _hex_path(path).encode() for path in paths])
         results = []
         for reply in replies:
             try:
-                _parse_f(reply, "stat")
+                _parse_f(reply, "fstat")
             except VFileError as error:
                 if error.errno != ERRNO_ENOENT:
                     raise
@@ -329,7 +395,13 @@ class VFileClient:
     # ---- open / io -----------------------------------------------------------------------
     def _check_rule7(self, path: str, create: bool) -> None:
         """A fresh stat right before every open; never open a path that was not found; a create needs its parent to
-        exist. Luma's stat cannot tell a folder from a file, so a folder is only caught by the open's own errno."""
+        exist. Luma's stat cannot tell a folder from a file and a failed open leaks an SD archive handle until reboot, so
+        the open guard (known folders, file extensions) runs first, before anything is sent."""
+        wire_path(path)  # refused here, before any packet, when FS would answer EINVAL
+        if self._open_guard is not None:
+            why = self._open_guard(path, create)
+            if why:
+                raise OpenRefused(why)
         if self.stat(path).exists:
             return
         if not create:
@@ -347,7 +419,7 @@ class VFileClient:
             self._ensure()  # a connect failure happens BEFORE the flag: "sent" means the open packet is about to go out
             on_sent()
         try:
-            reply = self.transact(f"vFile:open:{path.encode().hex()},{flags:x},{0o644:x}".encode())
+            reply = self.transact(f"vFile:open:{_hex_path(path)},{flags:x},{0o644:x}".encode())
             return _parse_f(reply, "open")[0]
         except VFileError:
             self.open_errors += 1  # the server answered F-1 (Phase 3 m14: the first one stops the sitting)
@@ -390,23 +462,35 @@ class VFileClient:
         """Delete a file that stats as existing right now (the caller checked it is one of ours)."""
         if not self.stat(path).exists:
             raise VFileError("unlink", ERRNO_ENOENT)
-        _parse_f(self.transact(b"vFile:unlink:" + path.encode().hex().encode()), "unlink")
+        _parse_f(self.transact(b"vFile:unlink:" + _hex_path(path).encode()), "unlink")
 
     # ---- whole-file helpers ----------------------------------------------------------------
+    def pread_piece(self, fd: int, want: int, offset: int) -> bytes:
+        """Up to ``want`` bytes, asking for at least 2. Luma's escape budget is the number of bytes READ (net.c:64), so a 1-byte
+        read of an escapable byte comes back empty even in mid-file, which would read as EOF; with 2 the byte is returned
+        unless it is the file's last."""
+        return self.pread(fd, max(want, 2), offset)[:want]
+
     def file_size(self, path: str, meter: Callable[[int], None], *, limit: int) -> int:
-        """The size of ``path``, learned by reading since ``stat`` has none: one open, 1-byte preads at doubling
-        offsets until one is past the end, then a binary search. About 2 x log2(size) round trips, so the save copy
-        (which reads to EOF anyway) does not use it. Raises ``TooLarge`` when a byte exists at offset ``limit``."""
+        """The size of ``path``, learned by reading since ``stat`` has none: one open, 2-byte preads at doubling offsets until
+        one is past the end, then a binary search. About 2 x log2(size) round trips, so the save copy (which reads to EOF
+        anyway) does not use it. Raises ``TooLarge`` when a byte exists at offset ``limit``.
+
+        Exact except for a lost final ``#`` ``$`` ``*`` ``}`` (see :func:`tail_status`). The search finds ``n`` with a byte
+        at ``n - 1`` and none returned at ``n``. If byte ``n - 1`` is escapable, Luma only returned it because another byte
+        follows, so the size is ``n + 1`` (exact). Otherwise a hidden escapable last byte cannot be excluded:
+        ``self.size_tail_unverified`` is set."""
         fd = self.open(path, O_RDONLY)
         try:
             def has(offset: int) -> bool:
-                piece = self.pread(fd, 1, offset)
+                piece = self.pread_piece(fd, 2, offset)
                 if piece:
                     meter(1)
                 return bool(piece)
 
+            self.size_tail_unverified = True
             if not has(0):
-                return 0
+                return 0  # an empty answer at 0 is also what a 1-byte file holding an escapable byte gives
             low, high = 0, 1  # a byte lies at `low`; nothing is known at `high`
             while has(high):
                 if high >= limit:
@@ -415,21 +499,28 @@ class VFileClient:
             while high - low > 1:
                 mid = (low + high) // 2
                 low, high = (mid, high) if has(mid) else (low, mid)
+            last = self.pread_piece(fd, 2, high - 1)
+            if last and last[0] in ESCAPABLE:
+                self.size_tail_unverified = False
+                return high + 1
             return high
         finally:
             self._close_quietly(fd)
 
+    size_tail_unverified = True
+
     def read_file(self, path: str, meter: Callable[[int], None], *, limit: int | None = None) -> bytes:
         """Read to EOF (the size is learned by reading). ``meter(n)`` is called per piece and may raise.
 
-        ``limit`` bounds the bytes returned. Stops at ``limit`` without reading further.
+        ``limit`` bounds the bytes returned. Stops at ``limit`` without reading further. The last byte of the file cannot be
+        proven when it is ``#`` ``$`` ``*`` ``}`` (see :func:`tail_status`).
         """
         fd = self.open(path, O_RDONLY)
         try:
             out = bytearray()
             while limit is None or len(out) < limit:
                 want = READ_CHUNK if limit is None else min(READ_CHUNK, limit - len(out))
-                piece = self.pread(fd, want, len(out))
+                piece = self.pread_piece(fd, want, len(out))
                 if not piece:
                     break
                 meter(len(piece))
@@ -451,11 +542,10 @@ class VFileClient:
         on_opened()
         try:
             position = 0
-            while position < len(data):
-                piece = data[position:position + WRITE_CHUNK]
+            for piece in pieces(data):
                 written = self.pwrite(fd, position, piece)
-                if written <= 0:
-                    raise RspError("pwrite wrote nothing")
+                if written != len(piece):
+                    raise RspError(f"pwrite wrote {written} of {len(piece)} bytes")
                 position += written
                 meter(written)
         finally:

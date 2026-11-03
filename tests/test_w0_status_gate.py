@@ -109,7 +109,7 @@ def vclient(stub) -> VFileClient:
 def test_vfile_w00_continues_and_status_is_first(stub):
     client = vclient(stub)
     assert client.stat("sdmc:/3ds-mcp/a.txt").exists
-    assert stub.status_log == [b"?"] and stub.log[0].startswith("vFile:stat")
+    assert stub.status_log == [b"?"] and stub.log[0].startswith("vFile:fstat")
 
 
 @pytest.mark.parametrize("reply", BAD, ids=IDS)

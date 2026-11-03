@@ -39,6 +39,29 @@ class RspError(RuntimeError):
     """Transport or protocol failure."""
 
 
+class FileTooLarge(RspError):
+    """``file_size`` found a byte at the limit (a size answer, not a transport failure)."""
+
+
+class WirePathError(RspError):
+    """A path FS would refuse (no leading ``/`` once ``sdmc:`` is stripped, or a ``:``): refused before sending."""
+
+
+def wire_path(path: str) -> str:
+    """The path as FS wants it: ``sdmc:`` stripped, no trailing slash (Luma passes the hex bytes on as an FS path, tio.c:165-184)."""
+    if path.startswith("sdmc:"):
+        path = path[len("sdmc:"):]
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/") or "/"
+    if not path.startswith("/") or ":" in path:
+        raise WirePathError(f"not an FS path: {path!r}")
+    return path
+
+
+# One pwrite must fit Luma's 1028-byte receive buffer (gdb.h:153): the '#' index is 1 + 13 + 2 + 1 + 8 + 1 + escaped <= 1027.
+PWRITE_ESCAPED_MAX = 1027 - (1 + 13 + 2 + 1 + 8 + 1)
+
+
 class VFileError(RspError):
     """A vFile call answered ``F-1,errno``."""
 
@@ -343,11 +366,11 @@ class VFile:
 
     def stat_request(self, path: str) -> bytes:
         """The raw packet for a stat of ``path`` (used for pipelining)."""
-        return b"vFile:stat:" + path.encode().hex().encode()
+        return b"vFile:fstat:" + wire_path(path).encode().hex().encode()  # tio.c:500: the path stat is named fstat
 
     def _decode_stat(self, reply: bytes, path: str) -> StatResult:
         try:
-            self._parse_f(reply, "stat")
+            self._parse_f(reply, "fstat")
         except VFileError as error:
             if error.errno == ERRNO_ENOENT:
                 return StatResult(False)
@@ -389,6 +412,8 @@ class VFile:
         if not create:
             raise VFileError("open", ERRNO_ENOENT)  # never open a path that was not found
         parent = posixpath.dirname(path.rstrip("/"))
+        if parent == "sdmc:":
+            parent = "sdmc:/"
         if not parent or not self.exists(parent):
             raise VFileError("open", ERRNO_ENOENT)  # never create under a missing parent
 
@@ -400,7 +425,7 @@ class VFile:
         self._check_rule7(path, create)
         self.opens += 1
         reply = self.client.transact(
-            f"vFile:open:{path.encode().hex()},{flags:x},{mode:x}".encode())
+            f"vFile:open:{wire_path(path).encode().hex()},{flags:x},{mode:x}".encode())
         fd, _ = self._parse_f(reply, "open")
         return fd
 
@@ -413,15 +438,15 @@ class VFile:
         length, body = self._parse_f(reply, "pread")
         return body[:length]
 
+    def pread_piece(self, fd: int, want: int, offset: int) -> bytes:
+        """At least a 2-byte ask: Luma's escape budget is the bytes read (net.c:64), so a 1-byte read of ``#$*}`` is empty."""
+        return self.pread(fd, max(want, 2), offset)[:want]
+
     def pwrite(self, fd: int, offset: int, data: bytes) -> int:
         """Write ``data`` at ``offset`` (binary-escaped); returns the byte count the stub accepted."""
         packet = f"vFile:pwrite:{fd:x},{offset:x},".encode() + escape(data)
         written, _ = self._parse_f(self.client.transact(packet), "pwrite")
         return written
-
-    def fstat(self, fd: int) -> StatResult:
-        self._parse_f(self.client.transact(f"vFile:fstat:{fd:x}".encode()), "fstat")
-        return StatResult(True)
 
     def unlink(self, path: str, *, owned: set[str] | frozenset[str]) -> None:
         """Delete a file this run made: ``path`` must be in ``owned`` and must stat as a file right now."""
@@ -429,7 +454,7 @@ class VFile:
             raise Rule7Violation(f"refusing to delete a file this run did not make: {path}")
         if not self.stat(path).exists:
             raise VFileError("unlink", ERRNO_ENOENT)
-        self._parse_f(self.client.transact(b"vFile:unlink:" + path.encode().hex().encode()),
+        self._parse_f(self.client.transact(b"vFile:unlink:" + wire_path(path).encode().hex().encode()),
                       "unlink")
 
     # ---- whole-file helpers -----------------------------------------------------------------
@@ -442,7 +467,7 @@ class VFile:
             position = offset
             while limit is None or len(out) < limit:
                 want = chunk if limit is None else min(chunk, limit - len(out))
-                piece = self.pread(fd, want, position)
+                piece = self.pread_piece(fd, want, position)
                 if not piece:
                     break
                 out += piece
@@ -456,19 +481,20 @@ class VFile:
         fd = self.open(path)
         try:
             def has(offset: int) -> bool:
-                return bool(self.pread(fd, 1, offset))
+                return bool(self.pread_piece(fd, 2, offset))
 
             if not has(0):
                 return 0
             low, high = 0, 1
             while has(high):
                 if high >= limit:
-                    raise RspError(f"{path} is larger than {limit} bytes")
+                    raise FileTooLarge(f"{path} is larger than {limit} bytes")
                 low, high = high, min(high * 2, limit)
             while high - low > 1:
                 mid = (low + high) // 2
                 low, high = (mid, high) if has(mid) else (low, mid)
-            return high
+            last = self.pread_piece(fd, 2, high - 1)
+            return high + 1 if last and last[0] in _ESCAPED else high  # an escapable byte is only returned when one follows
         finally:
             self.close(fd)
 
@@ -478,10 +504,14 @@ class VFile:
         try:
             position = 0
             while position < len(data):
-                piece = data[position:position + chunk]
+                size, end = 0, position  # cut by the ESCAPED length so the packet fits Luma's receive buffer
+                while end < len(data) and end - position < chunk and size + (2 if data[end] in _ESCAPED else 1) <= PWRITE_ESCAPED_MAX:
+                    size += 2 if data[end] in _ESCAPED else 1
+                    end += 1
+                piece = data[position:end]
                 written = self.pwrite(fd, position, piece)
-                if written <= 0:
-                    raise RspError("pwrite wrote nothing")
+                if written != len(piece):
+                    raise RspError(f"pwrite wrote {written} of {len(piece)} bytes")
                 position += written
         finally:
             self.close(fd)

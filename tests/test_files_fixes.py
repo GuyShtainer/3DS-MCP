@@ -216,7 +216,7 @@ def test_a_reconnect_after_the_max_opens_limit_also_waits():
 def test_a_request_stall_is_cut_by_the_budget_not_by_the_socket_timeout():
     stub = FakeVFileStub({"sdmc:/3ds-mcp/a": b"x"})
     try:
-        stub.delays["stat"] = 1.5
+        stub.delays["fstat"] = 1.5
         client = VFileClient("127.0.0.1", connect=stub.connect, pause_s=0.0, timeout=5.0)
         client.budget = Meter(1000, 0.3, time.monotonic)
         started = time.monotonic()
@@ -247,7 +247,7 @@ async def test_a_restore_that_cannot_finish_in_the_budget_is_unknown_and_names_t
     e = Env(tmp_path, {OWN: b"old bytes"})
     try:
         e.stub.corrupt_readbacks = 1  # the read-back of the new bytes is wrong, so the put must restore
-        sd = build_sdfiles(e.rig, e.stub, mono=ClockFrom(lambda: e.stub._pwrites >= 3))  # time runs out in the restore write
+        sd = build_sdfiles(e.rig, e.stub, mono=ClockFrom(lambda: e.stub._pwrites >= 2))  # one 600-byte pwrite, then time runs out in the restore write
         with pytest.raises(Unknown) as caught:
             await sd.put(OWN, b"n" * 600)
         assert "restore" in caught.value.text and "backups" in caught.value.text

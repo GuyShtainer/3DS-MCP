@@ -34,6 +34,11 @@ LOG = logging.getLogger(__name__)
 NEVER_WRITE = (key("sdmc:/luma"), key("sdmc:/Nintendo 3DS"))  # directory trees
 NEVER_WRITE_NAMES = ("boot.firm", "boot.3dsx")  # these final names, in any directory
 # Also never writable: every file directly at the card root (boot.firm, boot.3dsx and the other root payloads).
+# Folders the server knows by name: an open of one fails on Luma (it cannot tell a folder from a file) and a failed open
+# leaks an SD archive handle until reboot (tio.c:271-273), so these are refused before any packet is sent.
+KNOWN_FOLDERS = tuple(key(p) for p in (
+    "sdmc:/luma", "sdmc:/Nintendo 3DS", OWN_DIR, SHOT_DIR, f"{OWN_DIR}/probe", f"{OWN_DIR}/testapp", f"{OWN_DIR}/fsmatrix",
+))  # fmt: skip
 PROBE_ROOT = "sdmc:/3ds-mcp/probe"  # the probe folders: the generic tools may only STAT here (PLAN 3.7); appprobe uses put_new/get_probe_answer
 PROTECTED_LOG_NAMES = ("boot.txt", "edges.csv", "frames.csv")  # evidence the app writes, never writable anywhere
 LOG_REFUSAL = "refused: this file is a log the app writes (evidence, e.g. boot.txt decides readable addresses); logs are never written or removed"
@@ -75,8 +80,10 @@ class Policy:
         manifests: Callable[[], Iterable[Manifest]],
         read_paths: Callable[[], Sequence[str]],
         own_stems: Callable[[], Iterable[str]],
+        created: Callable[[str], bool] = lambda canon: False,
     ) -> None:
         self._manifests, self._read_paths, self._own_stems = manifests, read_paths, own_stems
+        self._created = created  # True for a file this server made in this run
         self.ignored: list[str] = []
 
     def _keys(self, entries: Iterable[str], where: str) -> list[str]:
@@ -110,6 +117,28 @@ class Policy:
         """Case-folded prefixes ``put`` may write under."""
         prefixes = [*self._manifest_keys(("writable",)), key(OWN_DIR)]
         return [p for p in prefixes if not any(is_under(p, never) for never in NEVER_WRITE)]
+
+    def open_refusal(self, canon: str) -> str | None:
+        """Why an open of ``canon`` must not be sent, or None. Luma cannot tell a folder from a file and a failed open leaks an
+        SD archive handle until reboot, so a path that may be a folder is refused here: a known folder, an
+        ancestor of any configured path, and any name with no file
+        extension unless it is on the allow-list (a manifest saves/optional_saves/backup file, a file this server created
+        in this run, this run's own shots)."""
+        path_key = key(canon)
+        files = set(self._manifest_keys(("saves", "optional_saves", "backup")))
+        allowed = path_key in files or self._created(canon) or self.is_own_shot(canon)
+        if path_key in KNOWN_FOLDERS:
+            return f"{canon} is a folder"
+        dirs = [*self._manifest_keys(("logs", "writable", "transient"))]
+        everything = [*dirs, *files, *self._keys(self._read_paths(), "read_paths")]
+        if any(entry.startswith(path_key + "/") for entry in everything):
+            return f"{canon} is a folder (it holds a configured path)"
+        if allowed:
+            return None
+        name = basename(canon)
+        if "." not in name[1:]:
+            return f"{canon} has no file extension, so it may be a folder (Luma cannot tell, and a failed open leaks a handle)"
+        return None
 
     def is_own_shot(self, canon: str) -> bool:
         """True for ``<SHOT_DIR>/<stem>_top.bmp`` (or _bot, _top_right) of a stem this run created."""
