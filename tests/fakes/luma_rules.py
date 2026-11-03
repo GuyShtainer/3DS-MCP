@@ -86,6 +86,8 @@ def packet_fits(packet_from_dollar: bytes) -> bool:
 # '+' drops the connection. So a client must never send '+' or '-' (it needs no ack for Luma to carry on) and a vFile client
 # negotiates QStartNoAckMode (query.c:115-119; NoAck starts after the packet that follows it, net.c:253-257).
 CLIENT_ACK_BYTES = (b"+", b"-")
+# R5-M1: noAckSent is per context and survives a close (server.c:181-215), so a connection can be in NoAck from its second packet;
+# Luma then sends no '+' and nothing at all for `c` until a stop (net.c:253-257): a client must not wait for an ack after `c` once in NoAck.
 
 # debug.c:155-171: with multiprocess+ negotiated a bare `D` -> E8a (EILSEQ), nothing is detached; `D;pid` detaches (a wrong pid -> EPERM).
 EILSEQ_REPLY = b"E8a"

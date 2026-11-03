@@ -113,6 +113,7 @@ class RspStream:
         self._early: bytes | None = None
         self.requests = 0
         self.pending = False  # True while a request has no complete reply yet
+        self.no_ack = False  # set once a '$' was taken as the reply: the context is in NoAck, Luma sends no '+' (net.c:253-257, server.c:181-215)
         self.attached_pid: int | None = None  # the displayed pid this connection attached or launched: `D;pid` and `vKill;pid` need it (debug.c:155-204)
 
     async def aclose(self) -> None:
@@ -219,6 +220,7 @@ class RspStream:
                 if not reply_ok:
                     raise RspError(f"packet {data[:40]!r} where an ack belongs")
                 self._early = data
+                self.no_ack = True
                 return
             if buf:
                 self._buffer = buf[1:]
@@ -255,7 +257,8 @@ class RspStream:
                 self.pending = True
                 await self._send_raw(frame(data))
                 self.requests += 1
-                await self._read_ack()
+                if not self.no_ack:  # in NoAck Luma sends nothing for `c` until a stop: the send is the confirmation
+                    await self._read_ack()
                 self.pending = False
         except TimeoutError as exc:
             raise RspTimeout(f"no ack for {data[:24]!r} within {timeout:.2f} s") from exc

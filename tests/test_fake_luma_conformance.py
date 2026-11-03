@@ -462,6 +462,29 @@ async def test_a_gdb_client_and_a_vfile_client_both_work_after_a_connection_clos
 
 
 @pytest.mark.anyio
+async def test_c_on_a_gdb_context_left_in_noack_returns_without_waiting_for_a_plus():
+    # R5-M1: net.c:253-257 + server.c:181-215: noAckSent survives a close, so a fresh connection on that context gets no '+' from
+    # its second packet on; `c` has no reply until a stop, so send_only must not wait for an ack once a '$' was taken as a reply.
+    from threeds_mcp.gdb.rsp import RspStream
+    loop = LumaSocketThread()
+    vstub = FakeVFileStub({PATH: b"abc*def"}, loop=loop)
+    gstub = FakeRspStub(loop=loop)
+    try:
+        await anyio.to_thread.run_sync(_leave_noack_pending, vstub)
+        async with gstub.serving():
+            async with await anyio.connect_tcp("127.0.0.1", gstub.port) as stream:
+                rsp = RspStream(stream)
+                await rsp.transact("?", 2.0)
+                assert (await rsp.transact("qSupported:multiprocess+", 2.0)).startswith(b"PacketSize=400")
+                assert await rsp.transact("!", 2.0) == b"OK"
+                await rsp.transact("vAttach;2a", 2.0)
+                assert rsp.no_ack
+                await rsp.send_only("c", 1.5)  # raised RspTimeout before the fix
+    finally:
+        vstub.close()
+
+
+@pytest.mark.anyio
 async def test_luma_mem_c_179_m_with_nothing_attached_is_e0e_before_vattach_and_after_a_detach():
     stub = FakeRspStub()
     stub.memory[0x100000] = bytes(range(16))
