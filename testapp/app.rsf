@@ -58,7 +58,7 @@ AccessControlInfo:
   SystemMode                    : $(APP_SYSTEM_MODE) # 64MB(Default)/96MB/80MB/72MB/32MB
   IdealProcessor                : 0
   AffinityMask                  : 1
-  Priority                      : 48
+  Priority                      : 16 # makerom adds 32 for an Application: 16 -> 0x30. 48 gave 0x50 (80 > 63) and crashed the N3DS kernel scheduler at launch (sitting 1, 2026-11-09)
   MaxCpu                        : 0 # Let system decide
   HandleTableSize               : 0x200
   DisableDebug                  : false
