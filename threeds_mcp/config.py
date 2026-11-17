@@ -247,3 +247,53 @@ def validate_combo_for_outside(combo: str | Sequence[str]) -> str | None:
     if len(_SHOULDERS & set(names)) > 1:
         return "combo holds both shoulder buttons; at most one is allowed"
     return None
+
+
+ROSALINA_KEY_NAME = "rosalina-key.bin"
+ROSALINA_KEY_LEN = 32
+
+
+def rosalina_key_path() -> Path:
+    """Return the path of the Rosalina-MCP link key (inside the config folder, never in a repo)."""
+    return config_dir() / ROSALINA_KEY_NAME
+
+
+def read_rosalina_key() -> bytes | None:
+    """Return the stored link key, or None when there is none. Raises ConfigError when the file is not 32 bytes.
+
+    The key is a secret: callers must never print or log it.
+    """
+    path = rosalina_key_path()
+    try:
+        key = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    if len(key) != ROSALINA_KEY_LEN:
+        raise ConfigError(f"{path.name} is {len(key)} bytes, not {ROSALINA_KEY_LEN}")
+    return key
+
+
+def store_rosalina_key(key: bytes) -> Path:
+    """Store the 32-byte link key in the config folder with file mode 0600 and return the path.
+
+    The key is written to a new 0600 file and moved into place, so it is never readable by others, not even briefly.
+    An existing key is replaced only by the same bytes; a different key raises ConfigError (nothing is replaced here).
+    """
+    if len(key) != ROSALINA_KEY_LEN:
+        raise ConfigError(f"the link key must be {ROSALINA_KEY_LEN} bytes")
+    existing = read_rosalina_key()
+    if existing is not None:
+        if existing != key:
+            raise ConfigError("a different link key is already stored; it is never replaced")
+        return rosalina_key_path()
+    target = rosalina_key_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
+    part.unlink(missing_ok=True)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(key)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(part, target)
+    return target
