@@ -36,3 +36,9 @@ console.toml
 
 # Agent worktrees (made by the main loop, removed after merge)
 .claude/worktrees/
+
+# Rosalina-MCP build: the upstream clone, the build outputs and the host-test objects
+rosalina-mcp/.upstream/
+rosalina-mcp/out/
+rosalina-mcp/host/build/
+rosalina-mcp/tools-win/
