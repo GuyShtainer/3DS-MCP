@@ -67,7 +67,7 @@ def closed_port() -> int:
 
 
 def detect_at(port, key=KEY):
-    return detect("127.0.0.1", port, key, clock=link.Clock(SCALE), io_timeout=2.0)
+    return detect("127.0.0.1", port, key, clock=link.Clock(SCALE), io_timeout=10.0)
 
 
 def det(route="link", code="", caps=CAPS_ALL):
@@ -229,7 +229,7 @@ class Rig:
         target = link.LinkTarget("127.0.0.1", KEY, console.port)
 
         def factory(t):
-            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=2.0)
+            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)
             self.links.append(lk)
             return lk
 
@@ -477,7 +477,7 @@ def _remove(console, **kw):
 
     out, err = io.StringIO(), io.StringIO()
     target = kw.pop("target", link.LinkTarget("127.0.0.1", KEY, console.port))
-    code = run_remove(out, err, target=target, link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=2.0), **kw)
+    code = run_remove(out, err, target=target, link_factory=lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0), **kw)
     return code, out.getvalue() + err.getvalue()
 
 

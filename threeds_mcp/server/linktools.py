@@ -7,6 +7,7 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -98,7 +99,11 @@ def build_link_tools(
         """Restart the console through the Rosalina-MCP link (link only). OK only after the console is back and its boot
         count is one higher; no return within 120 s is UNKNOWN and latches. While an application runs the console refuses
         (FAILED, code running_title) because the application loses its unsaved state: set force=true only when the user
-        has said that is fine. Refused with BUSY during a file or install job, always."""
+        has said that is fine. Refused with BUSY during a file or install job, always.
+        The link's budget is the gate's time left in REAL seconds (less the margin and the thread-start delay), but the link
+        counts it in its own clock's seconds; the two agree at scale 1. Tests run a fast clock (budget 165 clock seconds is
+        about 0.83 s real, the gate allows 199 s), so no test makes the gate cut a link tool.
+        """
         decision = await routes.resolve("auto", bit=CAP_REBOOT, link_only=True, tool="n3ds_reboot")
         if decision.refusal is not None:
             return decision.refusal
@@ -106,11 +111,12 @@ def build_link_tools(
         if target is None:
             return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
 
+        t0 = time.monotonic()
         budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
 
         def run() -> link.Settled:
             with factory(target) as lk:
-                settled = lk.reboot(force, budget_s)
+                settled = lk.reboot(force, max(budget_s - (time.monotonic() - t0), 0.0))
                 routes.note_status(lk.last_status)
                 return settled
 
@@ -127,7 +133,11 @@ def build_link_tools(
     async def _link_command(session: GateSession, tool: str, bit: int, what: str, call: Callable[[link.Link, float], link.Settled], *,
                             lost_after: bool = False) -> ToolResult:
         """Route, open the link, run ``call`` and class the result by PLAN 9.3. ``lost_after``: the console is unreachable
-        afterwards on purpose, so the next call detects again."""
+        afterwards on purpose, so the next call detects again.
+        The link's budget is the gate's time left in REAL seconds (less the margin and the thread-start delay), but the link
+        counts it in its own clock's seconds; the two agree at scale 1. Tests run a fast clock (budget 165 clock seconds is
+        about 0.83 s real, the gate allows 199 s), so no test makes the gate cut a link tool.
+        """
         decision = await routes.resolve("auto", bit=bit, link_only=True, tool=tool)
         if decision.refusal is not None:
             return decision.refusal
@@ -135,11 +145,12 @@ def build_link_tools(
         if target is None:
             return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
 
+        t0 = time.monotonic()
         budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
 
         def run() -> link.Settled:
             with factory(target) as lk:
-                settled = call(lk, budget_s)
+                settled = call(lk, max(budget_s - (time.monotonic() - t0), 0.0))
                 routes.note_status(lk.last_status)
                 return settled
 

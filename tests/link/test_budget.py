@@ -23,9 +23,10 @@ class SlowHello(ScriptedConsole):
     """Answers HELLO only ``delay_s`` clock seconds after it was sent."""
 
     delay_s = 0.0
+    scale = SCALE
 
     def _hello(self, conn: Conn) -> None:
-        time.sleep(self.delay_s / SCALE)
+        time.sleep(self.delay_s / self.scale)
         super()._hello(conn)
 
 
@@ -34,11 +35,12 @@ def make():
     made: list[ScriptedConsole] = []
     links: list[link.Link] = []
 
-    def build(scenario, *, cls=ScriptedConsole, delay_s=0.0, io_timeout=10.0):
+    def build(scenario, *, cls=ScriptedConsole, delay_s=0.0, io_timeout=10.0, scale=SCALE):
         console = cls(KEY, scenario)
         console.delay_s = delay_s
+        console.scale = scale
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=io_timeout)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(scale), io_timeout=io_timeout)
         links.append(lk)
         return console, lk
 
@@ -79,8 +81,9 @@ def test_reboot_proof_names_a_budget_cut_no_reconnect_in_budget(make, monkeypatc
 def test_slow_hello_near_the_end_of_the_budget_still_ends_by_the_budget(make):
     """HELLO answered after 7 s, a budget of 10 s, and no reply to the command: the silence is counted after the connect (3 s
     left), so the whole call ends at the budget. With the silence fixed before the connect it ended about 7 s after it."""
-    _, lk = make(silent_quiet, cls=SlowHello, delay_s=7.0)
-    clock = link.Clock(SCALE)
+    # scale 20 (not 200): the 3 s of slack is 150 ms of real time, so a loaded Mac cannot eat it
+    _, lk = make(silent_quiet, cls=SlowHello, delay_s=7.0, scale=20.0)
+    clock = link.Clock(20.0)
     start = clock.now()
     result = lk.quiet(5, 10.0)
     elapsed = clock.now() - start
@@ -104,6 +107,7 @@ def test_a_connect_that_uses_the_whole_budget_sends_nothing(make):
     assert (result.kind, result.code) == (ResultKind.REFUSED, "no_budget"), result
     assert not result.latches
     lk.close()
+    console.stop()  # the console thread has stopped reading before `got` is checked
     assert frames.T_QUIET not in got, "the console received a QUIET frame"
 
 

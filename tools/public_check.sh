@@ -18,8 +18,8 @@ set +x   # never trace: the denylist values must not reach a log
 # line (sha from: git hash-object <file>); a changed file must be re-approved. "#" comments.
 # A line "<path> <blob sha1> content" also excuses that exact blob from the content-pattern scan (sections 3
 # and 4; only for vendored upstream files kept byte-identical, or a past blob that history keeps and cannot rewrite).
-# A plain line never does: its bytes are still
-# scanned. The excuse is per blob, the same rule in --staged, --tree and --history (history: the file's
+# A plain line never does: its bytes are still scanned.
+# The excuse is per blob, the same rule in --staged, --tree and --history (history: the file's
 # post-image blob in each commit's diff); a one-byte change loses it. Never from the private denylist.
 # Private values: ~/.config/3ds-mcp/public-denylist.txt (override: THREEDS_MCP_DENYLIST),
 #   "literal:<s>"  exact case-sensitive substring, fails anywhere and in --history
