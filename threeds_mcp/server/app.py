@@ -125,6 +125,11 @@ async def _serve_async() -> None:
     elif not await accept_calibration(console):
         LOG.warning("calibration not accepted; staying inert")
         console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
+    if wiring.routes is not None and not console.calibration.inert:
+        try:  # PLAN 9.2: look for the fork at server start, never inside a timed window; the answer is cached
+            await anyio.to_thread.run_sync(wiring.routes.refresh)
+        except Exception:  # noqa: BLE001 - detection is a convenience: a failure leaves "not detected yet" (stock)
+            LOG.exception("route detection failed")
     registry, gate = assemble_wiring(wiring)
     registry.check_groups()  # a built tool with no TOOL_GROUP entry stops the start (not inside build_mcp: tests add fakes)
     server = registry.build_mcp()

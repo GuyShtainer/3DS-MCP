@@ -1,0 +1,55 @@
+"""`3ds-mcp rosalina remove`: ask the console to rename its module to ``rosalina.cxi.off`` (PLAN 6.4, SELF_REMOVE).
+
+Human-only (never an agent tool). It can only make the console more stock, and it takes effect at the next boot: run it
+before updating Luma (PLAN 3.4). Exit code: 0 done, 1 the console did not do it or the outcome is unknown, 2 a local problem
+(nothing was sent). The key is never printed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TextIO
+
+from threeds_mcp.link import client as link
+from threeds_mcp.link.client import ResultKind
+
+ASK = "Rename the module on the console to rosalina.cxi.off (stock Rosalina from the next boot)? [y/N] "
+
+
+def run_remove(
+    out: TextIO,
+    err: TextIO,
+    *,
+    target: link.LinkTarget | None,
+    assume_yes: bool = False,
+    is_tty: bool = False,
+    ask: Callable[[str], str] = input,
+    link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
+) -> int:
+    """Send SELF_REMOVE on the bulk connection and report. ``target`` is None when this Mac holds no key."""
+    if target is None:
+        print("3ds-mcp rosalina remove: no link key is stored; pair first (`3ds-mcp pair`), or remove rosalina.cxi from "
+              "the SD card by hand.", file=err)
+        return 2
+    if not assume_yes:
+        if not is_tty:
+            print("3ds-mcp rosalina remove: needs a terminal to ask, or --yes.", file=err)
+            return 2
+        if ask(ASK).strip().lower() not in ("y", "yes"):
+            print("nothing was sent", file=out)
+            return 2
+    with link_factory(target) as lk:
+        settled = lk.self_remove()
+    if settled.kind is ResultKind.OK:
+        print("done: the module is renamed to rosalina.cxi.off; it takes effect at the next boot. (An older .off file was "
+              "replaced.)", file=out)
+        return 0
+    if settled.kind is ResultKind.REFUSED:
+        print(f"3ds-mcp rosalina remove: refused, nothing was sent ({settled.code}): {settled.message}", file=err)
+        return 2
+    if settled.kind is ResultKind.FAILED:
+        print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)
+        return 1
+    print(f"3ds-mcp rosalina remove: UNKNOWN ({settled.code}): {settled.message} Check the SD card for "
+          "/luma/sysmodules/rosalina.cxi and rosalina.cxi.off (`3ds-mcp rosalina check --sd <mount>`).", file=err)
+    return 1

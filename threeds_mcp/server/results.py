@@ -126,6 +126,7 @@ class Reason(str, Enum):
     LINK_LOST = "link_lost"
     LINK_ERROR = "link_error"
     LINK_PROTOCOL = "link_protocol"
+    LINK_UNSETTLED = "link_unsettled"  # UNKNOWN: a state-changing command's outcome could not be proven (latches)
     # stubs
     NOT_BUILT = "not_built"
 

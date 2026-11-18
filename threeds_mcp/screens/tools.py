@@ -45,6 +45,7 @@ from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.registry import REPLY_BUDGET_BYTES
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
+from threeds_mcp.server.routing import RouteTable, check_requested, decide
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 ContextName = Literal[
@@ -57,6 +58,7 @@ CHANGE_THRESHOLD = 6.0  # mean absolute per-channel difference that counts as "t
 CAMERA_BUDGET = ToolBudget(8.0, 0.0)
 SCALES = (1, 2, 4)  # the inline-copy scales (Amendment 1, I2); the full PNG on disk is always full size
 IMAGE_MODES = ("none", "region", "screen")
+CAP_RAW_SHOT = 1  # PROTOCOL.md section 7 capability bit (not imported from link.detect: that module reaches screens.image)
 DETAIL_IS_A_NUMBER = frozenset({"TOO_BIG", "IO", "AM"})  # codes whose ERR detail is a protocol number (a limit, a result code)
 
 
@@ -138,6 +140,7 @@ def build_screen_specs(
     camera_runner: Runner = run_ffmpeg,
     platform: str | None = None,
     link_target: Callable[[], Any] | None = None,  # () -> link.client.LinkTarget | None; None: the config folder's
+    routes: RouteTable | None = None,  # the route table (PLAN 9.2); None: "auto" is stock, "link" tries the link
 ) -> list[ToolSpec]:
     """Return the screen tools' specs, bound to ``screens`` and ``console``."""
     store = lambda: TemplateStore(templates_dir() if templates_dir else state_dir() / "templates")  # noqa: E731
@@ -221,7 +224,7 @@ def build_screen_specs(
         right_eye: bool = False,
         inline_all: bool = False,
         scale: Literal[1, 2, 4] = 1,
-        route: Literal["stock", "link"] = "stock",
+        route: Literal["auto", "link", "stock"] = "auto",
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
@@ -231,11 +234,26 @@ def build_screen_specs(
         scale (1, 2 or 4) shrinks only the inline copy (a box filter); the full-size PNG stays in the run folder and
         `paths` points at it. At scale 4 text cannot be read; use it for polling, not for reading.
         route "link" asks the Rosalina-MCP fork over Wi-Fi instead (needs the fork, a paired key and no verified context):
-        no input is sent and the app is not paused; "stock" (the default) is the menu macro above."""
+        no input is sent and the app is not paused; "stock" is the menu macro above; "auto" (the default) takes the link when
+        the fork answered at the last detection and reports raw shots, else stock. The road is fixed when the call starts: a
+        link failure is this call's result and the call is never repeated on stock. On stock the reply says "weak route"."""
         scale = _check_scale(scale)
+        try:
+            requested = check_requested(route)
+        except ValueError as exc:
+            raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
+        if routes is not None:
+            decision = await routes.resolve(requested, bit=CAP_RAW_SHOT, tool="n3ds_screenshot")
+        else:
+            decision = decide(requested, None, bit=CAP_RAW_SHOT, link_only=False, tool="n3ds_screenshot")
+        if decision.refusal is not None:
+            return decision.refusal
+        route = decision.route  # fixed for the rest of this call
         if route == "link":
             result = await _link_capture(which, right_eye)
             if isinstance(result, ToolResult):
+                if routes is not None and result.reason in (Reason.LINK_LOST, Reason.LINK_UNREACHABLE, Reason.LINK_PROTOCOL):
+                    routes.mark_lost(f"n3ds_screenshot: {result.reason.value}")
                 return result
         else:
             result = await screens.capture(session, captures_for(which, right_eye))
@@ -266,8 +284,12 @@ def build_screen_specs(
             "left_on_sd": result.left_on_sd,
         }
         text = f"screenshot {which} taken" + (f"; {result.note}" if result.note else "")
-        if route == "link":
-            data["route"] = "link"
+        data["route"] = route
+        if decision.note:
+            data["route_note"] = decision.note
+        if route == "stock":
+            data["weak_route"] = True
+            text += "; weak route: the stock screenshot route loses most shots on this console"
         if dropped:
             text += f"; inline copy dropped at scale {scale} ({'; '.join(dropped)}), the full PNG is on disk"
         return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline))

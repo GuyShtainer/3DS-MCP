@@ -721,6 +721,11 @@ class Link:
         self._clients: dict[int, LinkClient] = {}
         self._last_status: frames.Status | None = None
 
+    @property
+    def last_status(self) -> frames.Status | None:
+        """The newest STATUS this link read (op ids and settling read it), or None."""
+        return self._last_status
+
     # ---- roles and reconnect ---------------------------------------------------------------------------------
     def _new_client(self, role: int) -> LinkClient:
         return LinkClient(

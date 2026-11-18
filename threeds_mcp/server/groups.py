@@ -66,7 +66,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "processes", "launch", "kill", "read", "put", "rm", "ls", "cia_inspect", "save_copy", "manifest_accept",
              "install_cia", "close", "return_to"),
     everything=("camera_frame", "peek", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
-                "probe_mem"),
+                "probe_mem", "reboot"),
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

@@ -1,0 +1,190 @@
+"""The route table (PLAN 9.2): which road a routed tool takes, fixed when the call starts.
+
+``RouteTable`` keeps the last ``Detection`` (``link/detect.py``). ``decide`` is a pure function of the requested route
+(``auto | link | stock``), the detection, the capability bit the tool needs and whether the tool has a stock route at all:
+
+=============================  ==============================================  =====================================
+detection                      ``auto``                                        ``link``
+=============================  ==============================================  =====================================
+none yet (never detected)      stock (a link-only tool: tries the link)        tries the link
+stock (no answer, inert, ...)  stock with a note (link-only: REFUSED + fix)    REFUSED with the code's reason + fix
+link, bit set or none needed   link                                            link
+link, bit missing              stock with a note (link-only: REFUSED)          REFUSED ``link_unsupported``
+=============================  ==============================================  =====================================
+
+``stock`` always means stock; a link-only tool refuses it. The returned ``RouteDecision`` is frozen: a tool body reads its
+route from it and nowhere else, so a refresh or a link loss in the middle of a call cannot move the call to another road. A link
+failure inside a call is that call's result; nothing here re-runs a call on the stock route. The next call decides again.
+
+Detection runs at server start (``refresh``) and again, before the next call's timed window opens, after a link call
+found the connection lost (``mark_lost``). ``describe`` is the ``route`` section of ``n3ds_status``: it reads what was cached
+and never connects.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
+
+import anyio
+
+from threeds_mcp.link import frames
+from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused, unknown
+
+if TYPE_CHECKING:  # link.client reaches screens.image, which this module is imported from: no runtime import at the top
+    from threeds_mcp.link import client as link
+    from threeds_mcp.link.detect import Detection
+
+Requested = Literal["auto", "link", "stock"]
+ROUTES = ("auto", "link", "stock")
+
+_REASON_OF_CODE: dict[str, Reason] = {
+    "not_paired": Reason.LINK_NOT_PAIRED, "inert": Reason.LINK_INERT, "bad_key": Reason.LINK_BAD_KEY,
+    "unsupported": Reason.LINK_UNSUPPORTED,
+}  # fmt: skip
+
+# What the plan asks of n3ds_status that this build of the console does not send in STATUS yet (cmd.h carries 72 bytes).
+NOT_REPORTED_YET = ("permissions", "module_headroom", "battery_charger", "sd_free", "cpu_clock", "running_title", "armed",
+                    "stream")  # fmt: skip
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """The road one call takes. ``refusal`` is set when the call must end as REFUSED with nothing sent."""
+
+    route: str  # "link" or "stock"
+    requested: str
+    note: str = ""
+    refusal: ToolResult | None = None
+
+
+def check_requested(requested: object) -> str:
+    """``requested`` as one of ``ROUTES``; anything else is a bad argument (the caller raises ``Refused``)."""
+    if requested not in ROUTES:
+        raise ValueError(f"route must be one of {', '.join(ROUTES)}")
+    return str(requested)
+
+
+def _refuse_link(detection: Detection, tool: str) -> ToolResult:
+    from threeds_mcp.link.detect import FIXES  # noqa: PLC0415
+
+    reason = _REASON_OF_CODE.get(detection.code, Reason.LINK_UNREACHABLE)
+    return refused(reason, f"{tool} needs the Rosalina-MCP link: {detection.note or FIXES.get(detection.code, '')}")
+
+
+def decide(requested: str, detection: Detection | None, *, bit: int | None, link_only: bool, tool: str) -> RouteDecision:
+    """The table above. Pure: no I/O, no clock."""
+    if requested == "stock":
+        if link_only:
+            return RouteDecision("stock", requested, refusal=refused(Reason.BAD_ARGUMENT, f"{tool} has no stock route"))
+        return RouteDecision("stock", requested)
+    if detection is None:
+        if requested == "link" or link_only:
+            return RouteDecision("link", requested, "the link was not detected yet; trying it")
+        return RouteDecision("stock", requested, "the link was not detected yet")
+    if detection.route != "link":
+        if requested == "link" or link_only:
+            return RouteDecision("stock", requested, refusal=_refuse_link(detection, tool))
+        return RouteDecision("stock", requested, f"stock route: {detection.note}")
+    if bit is not None and not detection.has(bit):
+        from threeds_mcp.link.detect import CAP_NAMES  # noqa: PLC0415
+
+        name = CAP_NAMES.get(bit, f"bit {bit}")
+        text = f"the console's fork does not report the capability {name}"
+        if requested == "link" or link_only:
+            return RouteDecision("stock", requested, refusal=refused(Reason.LINK_UNSUPPORTED, f"{tool}: {text}"))
+        return RouteDecision("stock", requested, f"stock route: {text}")
+    return RouteDecision("link", requested)
+
+
+class RouteTable:
+    """The last detection, and when to detect again. ``detector`` is a blocking call that returns a ``Detection`` (None: no
+    detection is possible, as in a server with no console address; every ``auto`` call is then stock)."""
+
+    def __init__(self, detector: Callable[[], Detection] | None, now: Callable[[], float]) -> None:
+        self._detector = detector
+        self._now = now
+        self._detection: Detection | None = None
+        self._stale = False
+        self._lost_why = ""
+        self._status: frames.Status | None = None
+        self._status_at = 0.0
+        self.refreshes = 0
+
+    @property
+    def detection(self) -> Detection | None:
+        """The cached detection, or None before the first."""
+        return self._detection
+
+    def refresh(self) -> Detection | None:
+        """Detect now (blocking: run it in a worker thread). Returns the new detection."""
+        if self._detector is None:
+            return None
+        found = self._detector()
+        self.refreshes += 1
+        self._detection, self._stale, self._lost_why = found, False, ""
+        if found.status is not None:
+            self.note_status(found.status)
+        return found
+
+    def mark_lost(self, why: str) -> None:
+        """A link call found the connection lost (or the console rebooted): detect again before the next call."""
+        self._stale = True
+        self._lost_why = why
+
+    def note_status(self, status: frames.Status | None) -> None:
+        """Remember the newest STATUS any link call read, for ``describe``."""
+        if status is not None:
+            self._status, self._status_at = status, self._now()
+
+    async def resolve(self, requested: str, *, bit: int | None = None, link_only: bool = False, tool: str) -> RouteDecision:
+        """Decide the road for one call that is starting. Detects first when the last link call found a loss."""
+        if self._stale and self._detector is not None:
+            await anyio.to_thread.run_sync(self.refresh)
+        return decide(requested, self._detection, bit=bit, link_only=link_only, tool=tool)
+
+    def describe(self) -> dict[str, Any]:
+        """The ``route`` section of ``n3ds_status``. Never connects; no address, key or code appears in it."""
+        found = self._detection
+        data: dict[str, Any] = {"current": "unknown" if found is None else found.route, "detections": self.refreshes,
+                                "redetect_due": self._stale, "lost_why": self._lost_why}  # fmt: skip
+        if found is None:
+            data["note"] = "the link has not been looked for yet" if self._detector else "no console address: stock only"
+            return data
+        data.update(code=found.code, note=found.note, age_s=round(self._now() - found.at, 1), problems=list(found.problems))
+        if found.hello is not None:
+            hello = found.hello
+            data["fork"] = {"build": hello.build, "protocol": hello.version, "luma": f"{hello.luma_major}.{hello.luma_minor}"}
+            data["capabilities"] = {"bits": hello.caps, "names": found.cap_names()}
+            data["state_flags"] = found.flag_names()
+        if self._status is not None:
+            s = self._status
+            data["console"] = {
+                "age_s": round(self._now() - self._status_at, 1), "boot_count": s.boot_count, "uptime_s": s.uptime_s,
+                "free_system": s.free_system, "free_base": s.free_base, "free_application": s.free_application,
+                "floor": s.floor, "job": s.job, "job_done": s.job_done, "job_total": s.job_total,
+                "seconds_in_current_call": s.call_seconds, "last_error": s.last_error,
+            }  # fmt: skip
+            data["not_reported_yet"] = list(NOT_REPORTED_YET)
+        return data
+
+
+def settled_result(settled: link.Settled, what: str, **data: Any) -> ToolResult:
+    """A ``Settled`` (link/client.py) as the tool result of PLAN 9.3: OK, REFUSED, FAILED or UNKNOWN (which the gate latches).
+    The kind is never weakened: UNKNOWN stays UNKNOWN."""
+    from threeds_mcp.link import client as link  # noqa: PLC0415
+
+    kind = settled.kind
+    if kind is link.ResultKind.OK:
+        return ok(f"{what}: done", proof=settled.proof, **data)
+    if kind is link.ResultKind.REFUSED:
+        reason = _REASON_OF_CODE.get(settled.code, Reason.BAD_ARGUMENT if settled.code == "bad_request" else Reason.LINK_ERROR)
+        return refused(reason, f"{what}: {settled.message or settled.code}")
+    if kind is link.ResultKind.FAILED:
+        if settled.code == "unreachable":
+            return refused(Reason.LINK_UNREACHABLE, f"{what}: {settled.message}")  # nothing was sent
+        if settled.code == "link_lost":
+            return failed(Reason.LINK_LOST, f"{what}: {settled.message}", proof=settled.proof, **data)
+        return failed(Reason.LINK_ERROR, f"{what}: {settled.message or settled.code}", code=settled.code, proof=settled.proof, **data)
+    return unknown(Reason.LINK_UNSETTLED, f"{what}: {settled.message or settled.code}", code=settled.code, **data)
