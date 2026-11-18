@@ -122,6 +122,7 @@ class Reason(str, Enum):
     LINK_NOT_PAIRED = "link_not_paired"
     LINK_INERT = "link_inert"
     LINK_BAD_KEY = "link_bad_key"
+    LINK_UNSUPPORTED = "link_unsupported"
     LINK_LOST = "link_lost"
     LINK_ERROR = "link_error"
     LINK_PROTOCOL = "link_protocol"

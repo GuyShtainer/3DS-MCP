@@ -57,6 +57,7 @@ CHANGE_THRESHOLD = 6.0  # mean absolute per-channel difference that counts as "t
 CAMERA_BUDGET = ToolBudget(8.0, 0.0)
 SCALES = (1, 2, 4)  # the inline-copy scales (Amendment 1, I2); the full PNG on disk is always full size
 IMAGE_MODES = ("none", "region", "screen")
+DETAIL_IS_A_NUMBER = frozenset({"TOO_BIG", "IO", "AM"})  # codes whose ERR detail is a protocol number (a limit, a result code)
 
 
 @dataclass(frozen=True)
@@ -192,10 +193,15 @@ def build_screen_specs(
             return refused(Reason.LINK_INERT, str(exc))
         except link_client.LinkBadKey as exc:
             return refused(Reason.LINK_BAD_KEY, f"{exc}; the stored key is not the one on the console")
+        except link_client.LinkUnsupported as exc:
+            return refused(Reason.LINK_UNSUPPORTED, str(exc))
         except link_client.LinkLost as exc:
             return failed(Reason.LINK_LOST, f"the reply to the shot was lost ({exc}); the console state did not change")
         except link_client.ConsoleError as exc:
-            return failed(Reason.LINK_ERROR, f"the console refused the shot: {exc.name}", code=exc.name, detail=exc.detail)
+            if exc.phase == "connect":
+                return failed(Reason.LINK_ERROR, f"the console refused the connection: {exc.name}", code=exc.name)
+            data = {"detail": exc.detail} if exc.name in DETAIL_IS_A_NUMBER else {}  # S8: no other detail reaches the model
+            return failed(Reason.LINK_ERROR, f"the console refused the shot: {exc.name}", code=exc.name, **data)
         except link_client.LinkProtocolError as exc:
             return failed(Reason.LINK_PROTOCOL, f"the link broke its rules and was closed: {exc}")
         notes = list(shot.notes)

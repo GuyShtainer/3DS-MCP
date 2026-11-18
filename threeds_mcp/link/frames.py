@@ -29,12 +29,25 @@ DIR_CONSOLE = 0x43
 # Frame types (PROTOCOL.md section 4)
 T_HELLO = 0x01
 T_HELLO_R = 0x02
+T_PAIR_BEGIN = 0x03
+T_PAIR_R = 0x04
+T_PAIR_FINISH = 0x05
+T_PAIR_OK = 0x06
 T_AUTH = 0x07
 T_AUTH_R = 0x08
 T_PING = 0x10
 T_STATUS = 0x11
+T_ARM = 0x12
+T_DISARM = 0x13
+T_QUIET = 0x14
+T_KEEP_AWAKE = 0x15
+T_OP_QUERY = 0x16
+T_NET_RELEASE = 0x18
+T_REBOOT = 0x19
 T_SHOT = 0x20
 T_FRAME = 0x2B
+T_SELF_REMOVE = 0x51
+T_SELFTEST = 0x60  # debug builds and the fake console only
 T_DATA = 0x70
 T_END = 0x71
 T_ABORT = 0x72
@@ -327,3 +340,143 @@ def decode_end(payload: bytes) -> tuple[int, bytes | None]:
     if len(payload) == 8 + 32:
         return struct.unpack_from("<Q", payload)[0], payload[8:]
     raise FrameError(f"END is 8 or 40 bytes, got {len(payload)}")
+
+
+# ---------------------------------------------------------------- the M1b-2 layouts (every byte layout of the
+# state-changing commands lives here; ``cmd.h`` and ``cmd_sys.c`` are the source of truth, PROTOCOL.md is the summary)
+OP_ID_LEN = 16
+PROGRESS_LEN = 19  # u8 job kind, u64 done, u64 total, u16 seconds of the current SD or AM call
+ARM_REPLY_LEN = 10  # input then debugger: u8 state, i32 code
+REBOOT_FORCE = 0x01
+SELFTEST_FAKE_HASH = 0x10
+SELFTEST_FAKE_STALL = 0x11
+ARM_INPUT = 1
+ARM_DEBUGGER = 2
+PROGRESS_STALL_S = 120  # PROTOCOL.md 6.4: one SD or AM call longer than this and the Mac closes and settles
+
+
+class OpState(IntEnum):
+    """OP_QUERY answers (PROTOCOL.md 4.1)."""
+
+    NOT_SEEN = 0
+    STARTED = 1
+    DONE_OK = 2
+    DONE_ERROR = 3
+    CANCELLED = 4
+    UNKNOWN = 5
+    PENDING = 6
+
+
+def make_op_id(boot_count: int, journal_line: int, random8: bytes) -> bytes:
+    """``u32`` boot count, ``u32`` journal line, 8 random bytes (PROTOCOL.md 4.1)."""
+    if len(random8) != 8:
+        raise FrameError("the random part of an op id is 8 bytes")
+    return struct.pack("<II", boot_count, journal_line) + random8
+
+
+def encode_op_query(op_id: bytes) -> bytes:
+    """The OP_QUERY payload: the op id."""
+    if len(op_id) != OP_ID_LEN:
+        raise FrameError("an op id is 16 bytes")
+    return op_id
+
+
+def decode_op_reply(payload: bytes) -> tuple[OpState, int]:
+    """Parse an OP_QUERY reply into ``(state, code)``: one state byte, plus a ``u16`` error code for state 3 only."""
+    if not payload or payload[0] > OpState.PENDING:
+        raise FrameError("OP_QUERY reply has no valid state byte")
+    state = OpState(payload[0])
+    if state == OpState.DONE_ERROR:
+        if len(payload) != 3:
+            raise FrameError("OP_QUERY state 3 carries a u16 error code")
+        return state, struct.unpack_from("<H", payload, 1)[0]
+    if len(payload) != 1:
+        raise FrameError("OP_QUERY reply is one byte except for state 3")
+    return state, 0
+
+
+@dataclass(frozen=True)
+class Progress:
+    """One PROGRESS frame (19 bytes)."""
+
+    kind: int
+    done: int
+    total: int
+    call_seconds: int
+
+
+def decode_progress(payload: bytes) -> Progress:
+    """Parse a PROGRESS payload. Raises ``FrameError`` for another length."""
+    if len(payload) != PROGRESS_LEN:
+        raise FrameError(f"PROGRESS is {PROGRESS_LEN} bytes, got {len(payload)}")
+    return Progress(*struct.unpack("<BQQH", payload))
+
+
+def encode_reboot(op_id: bytes, force: bool = False) -> bytes:
+    """REBOOT: op id, flags byte (bit 0 force)."""
+    return encode_op_query(op_id) + bytes([REBOOT_FORCE if force else 0])
+
+
+def encode_arm(op_id: bytes, bits: int) -> bytes:
+    """ARM and DISARM: op id, ``u8`` bits (1 input, 2 debugger)."""
+    if not 1 <= bits <= 3:
+        raise FrameError("arm bits are 1 (input), 2 (debugger) or 3")
+    return encode_op_query(op_id) + bytes([bits])
+
+
+def decode_arm_reply(payload: bytes) -> tuple[tuple[int, int], tuple[int, int]]:
+    """ARM / DISARM reply: ``((input state, code), (debugger state, code))``. State 0 not asked, 1 started or stopped,
+    2 already on or not ours, 3 failed."""
+    if len(payload) != ARM_REPLY_LEN:
+        raise FrameError(f"ARM reply is {ARM_REPLY_LEN} bytes, got {len(payload)}")
+    a_state, a_code, b_state, b_code = struct.unpack("<BiBi", payload)
+    return (a_state, a_code), (b_state, b_code)
+
+
+def encode_net_release(op_id: bytes, minutes: int) -> bytes:
+    """NET_RELEASE: op id, ``u16`` minutes (1 to 60)."""
+    if not 1 <= minutes <= 60:
+        raise FrameError("NET_RELEASE minutes are 1 to 60")
+    return encode_op_query(op_id) + struct.pack("<H", minutes)
+
+
+def encode_selftest(op_id: bytes, selector: int, seconds: int) -> bytes:
+    """SELFTEST (fake console and debug builds): op id, selector, ``u32`` seconds."""
+    return encode_op_query(op_id) + struct.pack("<BI", selector, seconds)
+
+
+@dataclass(frozen=True)
+class Status:
+    """The STATUS reply (72 bytes; the layout table is in ``cmd.h``)."""
+
+    build: int
+    luma_major: int
+    luma_minor: int
+    uptime_s: int
+    clock_s: int
+    ticks: int
+    state_flags: int
+    boot_count: int
+    journal_line: int
+    free_system: int
+    free_base: int
+    free_application: int
+    floor: int
+    job: int  # 0 none
+    job_done: int
+    job_total: int
+    call_seconds: int
+    random_source: int
+    last_error: int
+
+
+def decode_status(payload: bytes) -> Status:
+    """Parse a STATUS payload. Raises ``FrameError`` for another length."""
+    if len(payload) != STATUS_LEN:
+        raise FrameError(f"STATUS is {STATUS_LEN} bytes, got {len(payload)}")
+    build, major, minor = struct.unpack_from("<HBB", payload, 0)
+    uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
+    job, done, total, call = struct.unpack_from("<BQQH", payload, 50)
+    source, last_error = struct.unpack_from("<BH", payload, 69)
+    return Status(build, major, minor, uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor, job, done,
+                  total, call, source, last_error)  # fmt: skip

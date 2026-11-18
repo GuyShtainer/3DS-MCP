@@ -1,0 +1,12 @@
+# Rotation vector, written by hand from Luma v13.4 draw.c Draw_ConvertPixelToBGR8 (the byte order of one BGR8 pixel is
+# B G R) and PROTOCOL.md section 9 (the image is stored a quarter turn: each stored line is one screen COLUMN, and stored
+# pixel 0 of a line is the BOTTOM of the screen). Not produced by pixfmt.c or the fake.
+# A picture 2 columns wide and 3 rows high, BGR8 (format 1). Screen colours (R G B), row 0 = top:
+#   row 0: (10 11 12) (13 14 15)
+#   row 1: (20 21 22) (23 24 25)
+#   row 2: (30 31 32) (33 34 35)
+# Stored: line 0 = column 0, bottom first: rows 2,1,0 ; line 1 = column 1, rows 2,1,0. Each pixel written B G R.
+# stored bytes:
+20 1f 1e  16 15 14  0c 0b 0a  23 22 21  19 18 17  0f 0e 0d
+# expected RGB, row by row from the top:
+0a 0b 0c  0d 0e 0f  14 15 16  17 18 19  1e 1f 20  21 22 23
