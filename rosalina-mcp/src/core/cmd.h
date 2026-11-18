@@ -123,7 +123,31 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *  30 u32 journal line   34 u32 free SYSTEM   38 u32 free BASE   42 u32 free APPLICATION (all saturate at 2^32-1)
  *  46 u32 floor   50 u8 job (0 none)   51 u64 job bytes done   59 u64 job bytes total   67 u16 seconds in the SD/AM call
  *  (M1b-2: 26 and 30 come from the attached journal when there is one; 50..68 from CmdCtx.job)
- *  69 u8 random source (0 PS, 1 fallback)   70 u16 last error code */
+ *  69 u8 random source (0 PS, 1 fallback)   70 u16 last error code
+ *
+ * PROTOCOL.md v3.3 section 8.1 fixes the bytes from 72 on (not sent by this build; it still sends 72). APPEND-ONLY: a
+ * field keeps its offset for good, a new one goes after byte 118 with a plan note. "nr" = the "not read" value, which
+ * the console sends for a reading it does not have, could not take, or cannot place in range. Whole table: 119 bytes.
+ *  72 u8  battery percent 0..100           nr 0xFF                M2 glue (mcu)
+ *  73 u8  charging 0 no, 1 yes             nr 0xFF                M2 glue (ptm)
+ *  74 u64 SD free bytes                    nr all ones            M4 STATUS slice (plat_fs_free_space, by mcp_work)
+ *  82 u32 quiet ms left (0 off)            nr 0xFFFFFFFF          M4 STATUS slice (LinkState)
+ *  86 u32 keep-awake ms left (0 off)       nr 0xFFFFFFFF          M4 STATUS slice (LinkState)
+ *  90 u32 release ms left (0 none)         nr 0xFFFFFFFF          M4 STATUS slice (LinkState)
+ *  94 u64 running title id (0 HOME)        nr all ones            M2 glue (plat_running_title)
+ * 102 u16 CPU clock MHz, 268 or 804        nr 0xFFFF              M2 glue (svcGetSystemInfo 0x10001)
+ * 104 u32 module headroom bytes            nr 0xFFFFFFFF          M2 glue (SIZE_CAP - running file size)
+ * 108 u8  permission bits: 0 allow_write, 1 allow_install, 2..7 zero        nr 0xFF   M2-1 (mcp.ini)
+ * 109 u8  delete setting 0 off, 1 own, 2 any                                  nr 0xFF   M2-1 (mcp.ini)
+ * 110 u8  input 0 off, 1 on by hand, 2 on by the link                         nr 0xFF   M5
+ * 111 u8  debugger, as 110                                                    nr 0xFF   M5
+ * 112 u8  granted folders 0..16            nr 0xFF                M6a
+ * 113 u8  staged update 0 none, 1 waiting  nr 0xFF                M6d
+ * 114 [4] staged SHA-256, first 4 bytes    all zero unless 113 is 1   M6d
+ * 118 u8  stream 0 off, 1 running          nr 0xFF                M8b
+ * Service and card readings (72..81, 94..103) are mcp_work's last ones (link start, every 5 s with no job, SD free also
+ * after each command that changed the card); STATUS answers from memory and never waits. A failed read is nr, never an
+ * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores bytes past 118. */
 #define CMD_STATUS_LEN 72u
 
 int cmd_ping(Session *s, const ProtoHeader *h, const uint8_t *payload);
