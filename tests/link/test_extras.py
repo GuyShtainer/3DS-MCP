@@ -1,0 +1,280 @@
+"""M9 "Extras" (PLAN 9.4): n3ds_preflight, n3ds_keep_awake, n3ds_quiet and n3ds_net_release over the scripted console, with a
+fast clock. Every tool ends OK, REFUSED, FAILED or UNKNOWN, and an UNKNOWN latches. Throwaway keys, loopback addresses."""
+
+import struct
+
+import pytest
+
+from tests.link.scripted import Conn, status_payload
+from tests.link.test_routing import KEY, SCALE, anyio_backend, det, make, rig_for  # noqa: F401 - fixtures
+from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
+
+pytestmark = pytest.mark.anyio
+
+MB = 1024 * 1024
+
+
+def ext_status(battery=80, charger=0, sd_free=4096 * MB, flags=0, boot=5) -> bytes:
+    """A 82-byte STATUS: the 72 bytes plus the proposed tail."""
+    raw = bytearray(status_payload(boot=boot))
+    struct.pack_into("<H", raw, 24, flags)
+    return bytes(raw) + struct.pack("<BBQ", battery, charger, sd_free)
+
+
+def status_scenario(payload: bytes):
+    return lambda conn: conn.serve({frames.T_STATUS: lambda c, f: c.ok(payload)})
+
+
+# ---- frames ---------------------------------------------------------------------------------------------------------
+def test_status_tail_decodes_and_the_short_form_has_no_readings():
+    full = frames.decode_status(ext_status(battery=55, charger=1, sd_free=7 * MB))
+    assert (full.battery_pct, full.charger, full.sd_free) == (55, True, 7 * MB)
+    assert frames.decode_status(ext_status(battery=0xFF)).battery_pct is None  # 0xFF: not readable
+    short = frames.decode_status(status_payload())
+    assert (short.battery_pct, short.charger, short.sd_free) == (None, None, None)
+    with pytest.raises(frames.FrameError):
+        frames.decode_status(bytes(77))
+
+
+def test_timer_payloads_and_limits():
+    assert frames.encode_quiet(3_600_000) == struct.pack("<I", 3_600_000) and frames.encode_quiet(0) == bytes(4)
+    assert frames.encode_keep_awake(30) == bytes([30, 0]) and frames.encode_keep_awake(0) == bytes(2)
+    for call, bad in ((frames.encode_quiet, 3_600_001), (frames.encode_quiet, -1), (frames.encode_keep_awake, 31)):
+        with pytest.raises(frames.FrameError):
+            call(bad)
+
+
+# ---- n3ds_preflight -------------------------------------------------------------------------------------------------
+async def test_preflight_go(make, isolated_env):
+    rig = rig_for(make(status_scenario(ext_status())), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith("OK") and "go" in text, text
+
+
+@pytest.mark.parametrize(
+    ("payload", "word"),
+    [
+        (ext_status(battery=29), "battery_low"),
+        (ext_status(battery=0xFF), "battery_unreadable"),
+        (ext_status(sd_free=256 * MB - 1), "sd_low"),
+        (ext_status(flags=1 << 1), "link_inert"),
+        (ext_status(flags=1 << 2), "link_paused"),
+        (status_payload(), "battery_unreadable"),  # the 72-byte STATUS of today's fork: no evidence, no go
+    ],
+)
+async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payload, word):
+    rig = rig_for(make(status_scenario(payload)), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith("REFUSED no_go") and word in text, text
+
+
+@pytest.mark.parametrize("payload", [ext_status(battery=30, sd_free=256 * MB), ext_status(battery=3, charger=1)])
+async def test_preflight_edges_are_go(make, isolated_env, payload):
+    rig = rig_for(make(status_scenario(payload)), isolated_env)
+    assert (await rig.text("n3ds_preflight")).startswith("OK")
+
+
+async def test_preflight_lost_status_is_failed_not_unknown(make, isolated_env):
+    rig = rig_for(make(lambda conn: conn.serve({frames.T_STATUS: _drop})), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith("FAILED") and "LATCH" not in text, text
+
+
+async def test_preflight_with_a_latch_is_refused_by_the_gate_before_it_reads(make, isolated_env):
+    console = make(status_scenario(ext_status()))
+    rig = rig_for(console, isolated_env)
+    rig.rig.guard.latch_reason = "an earlier UNKNOWN"
+    text = await rig.text("n3ds_preflight")
+    assert "REFUSED latch_set" in text, text
+    assert console.connections == []  # nothing was sent
+
+
+# ---- n3ds_keep_awake / n3ds_quiet -----------------------------------------------------------------------------------
+def _drop(conn, frame):
+    raise ConnectionError
+
+
+def timer_scenario(ftype, seen, *, lose=0, err=None):
+    """The console answers ``ftype``; the first ``lose`` of them are read and then the connection dies without a reply."""
+
+    def handle(conn: Conn, frame):
+        seen.append(frame.payload)
+        if len(seen) <= lose:
+            raise ConnectionError
+        conn.err(*err) if err else conn.ok()
+
+    return lambda conn: conn.serve({ftype: handle, frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "ftype", "wire"),
+    [
+        ("n3ds_keep_awake", {"minutes": 12}, frames.T_KEEP_AWAKE, bytes([12, 0])),
+        ("n3ds_keep_awake", {"on": False}, frames.T_KEEP_AWAKE, bytes(2)),
+        ("n3ds_quiet", {"seconds": 90}, frames.T_QUIET, struct.pack("<I", 90_000)),
+        ("n3ds_quiet", {"seconds": 0}, frames.T_QUIET, bytes(4)),
+    ],
+)
+async def test_timer_tools_send_the_wire_value_and_are_ok(make, isolated_env, tool, args, ftype, wire):
+    seen = []
+    rig = rig_for(make(timer_scenario(ftype, seen)), isolated_env)
+    text = await rig.text(tool, **args)
+    assert text.startswith("OK") and seen == [wire], text
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [("n3ds_keep_awake", {"minutes": 31}), ("n3ds_keep_awake", {"minutes": 0}), ("n3ds_quiet", {"seconds": 3601}),
+     ("n3ds_quiet", {"seconds": -1}), ("n3ds_net_release", {"minutes": 0}), ("n3ds_net_release", {"minutes": 61})],
+)
+async def test_bad_arguments_are_refused_and_send_nothing(make, isolated_env, tool, args):
+    console = make(status_scenario(ext_status()))
+    text = await rig_for(console, isolated_env).text(tool, **args)
+    assert text.startswith("REFUSED bad_argument"), text
+    assert console.connections == []
+
+
+@pytest.mark.parametrize(("tool", "args", "ftype"), [("n3ds_keep_awake", {"minutes": 5}, frames.T_KEEP_AWAKE),
+                                                      ("n3ds_quiet", {"seconds": 5}, frames.T_QUIET)])
+async def test_console_error_is_failed_with_its_code(make, isolated_env, tool, args, ftype):
+    seen = []
+    rig = rig_for(make(timer_scenario(ftype, seen, err=(frames.ErrorCode.TOO_BIG, 5))), isolated_env)
+    text = await rig.text(tool, **args)
+    assert text.startswith("FAILED") and "too_big" in text and len(seen) == 1, text
+
+
+@pytest.mark.parametrize(("tool", "args", "ftype"), [("n3ds_keep_awake", {"minutes": 5}, frames.T_KEEP_AWAKE),
+                                                      ("n3ds_quiet", {"seconds": 5}, frames.T_QUIET)])
+async def test_one_lost_reply_is_settled_by_the_resend(make, isolated_env, tool, args, ftype):
+    seen = []
+    rig = rig_for(make(timer_scenario(ftype, seen, lose=1)), isolated_env)
+    text = await rig.text(tool, **args)
+    assert text.startswith("OK") and "resent_ok" in text and len(seen) == 2 and seen[0] == seen[1], text
+
+
+@pytest.mark.parametrize(("tool", "args", "ftype"), [("n3ds_keep_awake", {"minutes": 5}, frames.T_KEEP_AWAKE),
+                                                      ("n3ds_quiet", {"seconds": 5}, frames.T_QUIET)])
+async def test_two_lost_replies_are_unknown_and_latch(make, isolated_env, tool, args, ftype):
+    seen = []
+    rig = rig_for(make(timer_scenario(ftype, seen, lose=2)), isolated_env)
+    text = await rig.text(tool, **args)
+    assert "UNKNOWN link_unsettled" in text and "reply_lost_twice" in text and text.startswith("LATCH SET"), text
+    assert "REFUSED latch_set" in await rig.text(tool, **args)  # until a human clears it
+
+
+async def test_lost_reply_and_no_reconnect_is_unknown(make, isolated_env):
+    seen = []
+    inner = timer_scenario(frames.T_QUIET, seen, lose=1)
+    rig = rig_for(make(lambda conn: inner(conn) if conn.index == 0 else None), isolated_env)
+    text = await rig.text("n3ds_quiet", seconds=5)
+    assert "UNKNOWN link_unsettled" in text and text.startswith("LATCH SET"), text
+
+
+# ---- n3ds_net_release -----------------------------------------------------------------------------------------------
+def release_scenario(seen, *, reply="ok", op_state=None, err=None, back=True):
+    """NET_RELEASE: ``reply`` ok / lost; after it the console is away (no connection) unless ``back``, then OP_QUERY answers
+    ``op_state``."""
+
+    def handle(conn: Conn, frame):
+        seen.append(frame.payload)
+        if err:
+            conn.err(*err)
+        elif reply == "ok":
+            conn.ok()
+            raise ConnectionError  # the console closes everything
+        else:
+            raise ConnectionError
+
+    def query(conn: Conn, frame):
+        seen.append(("query", frame.payload))
+        conn.ok(bytes([op_state]) if op_state != 3 else bytes([3, 0, 0]))
+
+    table = {frames.T_NET_RELEASE: handle, frames.T_OP_QUERY: query, frames.T_STATUS: lambda c, f: c.ok(status_payload())}
+
+    def scenario(conn: Conn):
+        if conn.index > 0 and not back:
+            return
+        conn.serve(table)
+
+    return scenario
+
+
+async def test_net_release_ok_sends_minutes_and_redetects_later(make, isolated_env):
+    seen = []
+    rig = rig_for(make(release_scenario(seen)), isolated_env)
+    text = await rig.text("n3ds_net_release", minutes=3)
+    assert text.startswith("OK"), text
+    assert seen[0][16:] == struct.pack("<H", 3) and len(seen) == 1
+    assert rig.table.describe()["redetect_due"]  # the console is away: the next call looks for the fork again
+
+
+async def test_net_release_lost_reply_is_settled_by_op_query_after_the_time(make, isolated_env):
+    seen = []
+    rig = rig_for(make(release_scenario(seen, reply="lost", op_state=frames.OpState.DONE_OK)), isolated_env)
+    text = await rig.text("n3ds_net_release", minutes=1)
+    assert text.startswith("OK") and "op_query:done_ok" in text, text
+    assert seen[1][0] == "query" and seen[1][1] == seen[0][:16]  # asked about the same op id
+
+
+async def test_net_release_cancelled_is_failed(make, isolated_env):
+    rig = rig_for(make(release_scenario([], reply="lost", op_state=frames.OpState.CANCELLED)), isolated_env)
+    text = await rig.text("n3ds_net_release", minutes=1)
+    assert text.startswith("FAILED") and "cancelled" in text, text
+
+
+async def test_net_release_never_back_is_unknown_and_latches_after_minutes_plus_60_s(make, isolated_env):
+    rig = rig_for(make(release_scenario([], reply="lost", back=False)), isolated_env)
+    clock = link.Clock(SCALE)
+    start = clock.now()
+    text = await rig.text("n3ds_net_release", minutes=2)
+    assert "UNKNOWN link_unsettled" in text and "no_reconnect" in text and text.startswith("LATCH SET"), text
+    assert clock.now() - start >= 2 * 60 + 60 - 5  # it waited the minutes plus a minute, in clock seconds
+
+
+async def test_net_release_console_error_is_failed(make, isolated_env):
+    rig = rig_for(make(release_scenario([], err=(frames.ErrorCode.BUSY, 0))), isolated_env)
+    text = await rig.text("n3ds_net_release", minutes=1)
+    assert text.startswith("FAILED") and "busy" in text, text
+
+
+# ---- routing --------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("tool", ["n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release"])
+async def test_stock_route_refuses_and_sends_nothing(make, isolated_env, tool):
+    console = make(status_scenario(ext_status()))
+    rig = rig_for(console, isolated_env, detection=det("stock", "unreachable"))
+    args = {"minutes": 1} if tool == "n3ds_net_release" else {}
+    text = await rig.text(tool, **args)
+    assert text.startswith("REFUSED link_unreachable") and console.connections == [], text
+
+
+@pytest.mark.parametrize("tool", ["n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release"])
+async def test_missing_capability_bit_is_refused(make, isolated_env, tool):
+    console = make(status_scenario(ext_status()))
+    rig = rig_for(console, isolated_env, detection=det("link", caps=0b11))  # bit 2 clear
+    text = await rig.text(tool, **({"minutes": 1} if tool == "n3ds_net_release" else {}))
+    assert text.startswith("REFUSED link_unsupported") and console.connections == [], text
+
+
+# ---- the real console core (fakeconsole): byte layouts and its own limits -----------------------------------------------
+def test_budget_of_net_release_is_capped_under_the_lease():
+    from threeds_mcp.server.linktools import NET_RELEASE_BUDGET_CAP_S, _net_release_budget
+
+    assert _net_release_budget({"minutes": 1}).deadline_s == 60 + 60 + 45
+    assert _net_release_budget({"minutes": 60}).deadline_s == NET_RELEASE_BUDGET_CAP_S
+    assert _net_release_budget({"minutes": "x"}).deadline_s == 105  # a bad argument is refused later, by the tool
+
+
+def test_the_console_core_accepts_quiet_and_keep_awake_and_net_release(fake):
+    from tests.link.test_settle_fake import open_link
+
+    lk = open_link(fake(), 1.0)
+    try:
+        assert lk.quiet(1500).kind is link.ResultKind.OK
+        assert lk.quiet(0).kind is link.ResultKind.OK
+        assert lk.keep_awake(30).kind is link.ResultKind.OK
+        assert lk.keep_awake(0).kind is link.ResultKind.OK
+        assert lk.quiet(3_600_001).code == "bad_request" and lk.keep_awake(31).code == "bad_request"  # refused on the Mac
+        assert lk.net_release(0).code == "bad_request" and lk.net_release(61).code == "bad_request"
+    finally:
+        lk.close()

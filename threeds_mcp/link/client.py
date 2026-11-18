@@ -421,9 +421,9 @@ class LinkClient:
         self._ok(frames.T_PING)
 
     def status(self) -> bytes:
-        """STATUS: the raw 72-byte payload (layout in ``cmd.h``)."""
+        """STATUS: the raw payload, 72 bytes (layout in ``cmd.h``) or 82 with the proposed tail."""
         payload = self._ok(frames.T_STATUS)
-        if len(payload) != frames.STATUS_LEN:
+        if len(payload) not in (frames.STATUS_LEN, frames.STATUS_EXT_LEN):
             raise self._violation(f"STATUS is {frames.STATUS_LEN} bytes, got {len(payload)}")
         return payload
 
@@ -1021,7 +1021,48 @@ class Link:
             return settle_connect_error(exc)
         except FrameError as exc:
             return _refused("bad_request", str(exc))
-        return self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE), body)
+        # The console is away for the whole time: a lost reply is settled at the first reconnect after it (PROTOCOL.md 11).
+        return self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE, reconnect_s=minutes * 60.0 + 60.0), body)
+
+    def quiet(self, milliseconds: int) -> Settled:
+        """QUIET: the stream stops and bulk jobs pause for ``milliseconds`` (0 ends it, at most one hour)."""
+        return self._set_timer("QUIET", frames.T_QUIET, frames.encode_quiet, milliseconds)
+
+    def keep_awake(self, minutes: int) -> Settled:
+        """KEEP_AWAKE: the console does not sleep for ``minutes`` (0 ends it, at most 30 per call)."""
+        return self._set_timer("KEEP_AWAKE", frames.T_KEEP_AWAKE, frames.encode_keep_awake, minutes)
+
+    def _set_timer(self, name: str, frame_type: int, encode: Callable[[int], bytes], value: int) -> Settled:
+        """A timer command has no op id, so OP_QUERY cannot settle a lost reply. Setting the same timer again is safe: it
+        ends in the state asked for. So a lost reply is answered by one reconnect (within ``RECONNECT_S``) and one resend;
+        the second OK is the proof. Anything else is UNKNOWN: this client cannot show what the console holds."""
+        try:
+            body = encode(value)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        deadline = self.clock.now() + RECONNECT_S
+        lost = False
+        while True:
+            try:
+                reply = self.client().call_s(frame_type, body)
+            except ConsoleError as exc:
+                return settle_console_error(exc)
+            except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
+                return settle_connect_error(exc)
+            except (LinkLost, LinkProtocolError):
+                self.close_role(frames.ROLE_CONTROL)
+                if lost:  # the resend was lost as well
+                    return _unknown("reply_lost_twice", f"{name} was sent twice and no reply came back")
+                lost = True
+                continue
+            except LinkError as exc:  # no connection (again)
+                if not lost:
+                    return settle_connect_error(exc)
+                if self.clock.now() + POLL_S > deadline:
+                    return _unknown("no_reconnect", f"{name} lost its reply and the console did not answer within {RECONNECT_S:g} s")
+                self.clock.sleep(POLL_S)
+                continue
+            return _ok("resent_ok" if lost else "console_reply", reply=reply)
 
     def selftest(self, selector: int, seconds: int, *, role: int = frames.ROLE_CONTROL, check: Callable[[Link], bool | None] | None = None) -> Settled:
         """SELFTEST (the fake console and debug builds): a fake job of ``seconds``. Used by the tests of the deadlines."""

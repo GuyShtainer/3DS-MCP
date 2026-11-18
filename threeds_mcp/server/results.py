@@ -126,6 +126,7 @@ class Reason(str, Enum):
     LINK_LOST = "link_lost"
     LINK_ERROR = "link_error"
     LINK_PROTOCOL = "link_protocol"
+    NO_GO = "no_go"  # REFUSED: n3ds_preflight read the console and one of its checks did not pass
     LINK_UNSETTLED = "link_unsettled"  # UNKNOWN: a state-changing command's outcome could not be proven (latches)
     # stubs
     NOT_BUILT = "not_built"

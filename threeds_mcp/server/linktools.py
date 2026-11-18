@@ -1,4 +1,5 @@
-"""Tools that exist only on the Rosalina-MCP link. This slice: ``n3ds_reboot`` (PLAN 4.8).
+"""Tools that exist only on the Rosalina-MCP link: ``n3ds_reboot`` (PLAN 4.8) and the M9 extras ``n3ds_preflight``,
+``n3ds_keep_awake``, ``n3ds_quiet`` and ``n3ds_net_release`` (PLAN 9.4).
 
 Gate order is unchanged (PLAN 9.2), so the tool is a CONSOLE tool: it needs the guard's lease like every console tool, and an
 UNKNOWN it returns is latched by the gate until a human clears it.
@@ -6,25 +7,61 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import anyio
 
 from threeds_mcp.link import client as link
-from threeds_mcp.link.detect import CAP_REBOOT
+from threeds_mcp.link import frames
+from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, ResultClass, ToolResult, refused
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, ok, refused
 from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0)  # the command, up to 120 s for the link to return, STATUS reads
+TIMER_BUDGET = ToolBudget.of(link.RECONNECT_S + 30.0)  # the command, one reconnect and one resend
+NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; a lost reply after a longer release ends UNKNOWN at the deadline
+PREFLIGHT_BUDGET = ToolBudget.of(30.0)
+PREFLIGHT_MIN_BATTERY_PCT = 30
+PREFLIGHT_MIN_SD_FREE = 256 * 1024 * 1024
+STATE_INERT = 1 << 1  # STATUS state flags (PROTOCOL.md, HELLO_R): bit 1 inert, bit 2 paused after a failed start
+STATE_PAUSED = 1 << 2
 LinkFactory = Callable[[link.LinkTarget], link.Link]
 
 
 def _default_factory(target: link.LinkTarget) -> link.Link:
     return link.Link(target)
+
+
+def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:
+    """The console is away for the minutes asked, and a lost reply is settled up to a minute after that."""
+    try:
+        minutes = min(max(int(arguments.get("minutes", 0)), 0), 60)
+    except (TypeError, ValueError):
+        minutes = 0
+    return ToolBudget.of(min(minutes * 60.0 + 60.0 + 45.0, NET_RELEASE_BUDGET_CAP_S))
+
+
+def preflight_problems(status: frames.Status) -> list[str]:
+    """The reasons a long run should not start, from one STATUS (PLAN 9.4): an empty list is a go. A reading the console did
+    not send or could not read counts as a problem: a go needs the evidence."""
+    problems: list[str] = []
+    if status.state_flags & STATE_INERT:
+        problems.append("link_inert: the fork reports that it is inert")
+    if status.state_flags & STATE_PAUSED:
+        problems.append("link_paused: the fork paused after a failed start")
+    if status.battery_pct is None or status.charger is None:
+        problems.append("battery_unreadable: the console did not report battery and charger")
+    elif status.battery_pct < PREFLIGHT_MIN_BATTERY_PCT and not status.charger:
+        problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {PREFLIGHT_MIN_BATTERY_PCT} % or a charger)")
+    if status.sd_free is None:
+        problems.append("sd_free_unreadable: the console did not report the SD card's free space")
+    elif status.sd_free < PREFLIGHT_MIN_SD_FREE:
+        problems.append(f"sd_low: {status.sd_free // (1024 * 1024)} MB free (needs {PREFLIGHT_MIN_SD_FREE // (1024 * 1024)} MB)")
+    return problems
 
 
 def build_link_tools(
@@ -65,4 +102,90 @@ def build_link_tools(
                                 "force=true only if the user agrees.", result.data, result.latch)
         return result
 
-    return [ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", REBOOT_BUDGET)]
+    async def _link_command(tool: str, bit: int, what: str, call: Callable[[link.Link], link.Settled], *,
+                            lost_after: bool = False) -> ToolResult:
+        """Route, open the link, run ``call`` and class the result by PLAN 9.3. ``lost_after``: the console is unreachable
+        afterwards on purpose, so the next call detects again."""
+        decision = await routes.resolve("auto", bit=bit, link_only=True, tool=tool)
+        if decision.refusal is not None:
+            return decision.refusal
+        target = (link_target or link.default_link_target)()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+
+        def run() -> link.Settled:
+            with factory(target) as lk:
+                settled = call(lk)
+                routes.note_status(lk.last_status)
+                return settled
+
+        settled = await anyio.to_thread.run_sync(run)
+        if lost_after and settled.kind is not link.ResultKind.REFUSED:
+            routes.mark_lost(f"{what}: the console may be unreachable")
+        return settled_result(settled, what, route="link")
+
+    async def n3ds_preflight(session: GateSession) -> ToolResult:
+        """Say go or no-go for a long run (link only, read-only on the console): battery at least 30 % or on the charger, SD
+        free at least 256 MB, the link healthy, and no latched UNKNOWN (a latch makes the gate refuse every console tool
+        before this one runs, so reaching here proves it is clear). OK means go. REFUSED no_go lists what failed; a reading
+        the console cannot give counts as a failure, since a go needs evidence."""
+        decision = await routes.resolve("auto", bit=CAP_HELLO, link_only=True, tool="n3ds_preflight")
+        if decision.refusal is not None:
+            return decision.refusal
+        target = (link_target or link.default_link_target)()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+
+        def run() -> link.Settled:
+            with factory(target) as lk:
+                settled = lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info())
+                routes.note_status(lk.last_status)
+                return settled
+
+        settled = await anyio.to_thread.run_sync(run)
+        if settled.kind is not link.ResultKind.OK:
+            return settled_result(settled, "preflight", route="link")
+        status = settled.value
+        problems = preflight_problems(status)
+        readings = {"battery_pct": status.battery_pct, "charger": status.charger, "sd_free": status.sd_free,
+                    "latched": False, "route": "link"}  # fmt: skip
+        if problems:
+            return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems), readings)
+        return ok("preflight: go", **readings)
+
+    async def n3ds_keep_awake(session: GateSession, on: bool = True, minutes: int = 30) -> ToolResult:
+        """Keep the console from sleeping for ``minutes`` (1 to 30 per call; call again to renew), or end it with on=false
+        (link only). A lost reply is answered once more; if that is lost too the result is UNKNOWN and latches."""
+        if not on:
+            minutes = 0
+        elif not 1 <= minutes <= frames.KEEP_AWAKE_MAX_MIN:
+            return refused(Reason.BAD_ARGUMENT, "minutes are 1 to 30 (on=false ends it)")
+        what = "keep awake off" if minutes == 0 else f"keep awake {minutes} min"
+        return await _link_command("n3ds_keep_awake", CAP_PAIRING_OPS, what, lambda lk: lk.keep_awake(minutes))
+
+    async def n3ds_quiet(session: GateSession, seconds: int = 60) -> ToolResult:
+        """Put the link in quiet mode for ``seconds`` (0 ends it, at most 3600): the stream stops and bulk jobs pause, so a
+        timing-sensitive test is not disturbed (link only). A lost reply is answered once more; if that is lost too the
+        result is UNKNOWN and latches."""
+        if not 0 <= seconds <= frames.QUIET_MAX_MS // 1000:
+            return refused(Reason.BAD_ARGUMENT, "seconds are 0 to 3600 (0 ends quiet mode)")
+        what = "quiet off" if seconds == 0 else f"quiet {seconds} s"
+        return await _link_command("n3ds_quiet", CAP_PAIRING_OPS, what, lambda lk: lk.quiet(seconds * 1000))
+
+    async def n3ds_net_release(session: GateSession, minutes: int) -> ToolResult:
+        """Let go of the network for ``minutes`` (1 to 60) so local wireless (Download Play, StreetPass, a UDS app) can run;
+        the link starts again by itself afterwards (link only). The console cannot be reached meanwhile: OK means the
+        console agreed, and every later link call finds the fork again when the time is up. A lost reply is settled only if
+        the console answers after the time; no answer within the minutes plus 60 s is UNKNOWN and latches."""
+        if not 1 <= minutes <= 60:
+            return refused(Reason.BAD_ARGUMENT, "minutes are 1 to 60")
+        return await _link_command("n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
+                                   lambda lk: lk.net_release(minutes), lost_after=True)
+
+    return [
+        ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", REBOOT_BUDGET),
+        ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),
+        ToolSpec("n3ds_keep_awake", n3ds_keep_awake, Kind.CONSOLE, n3ds_keep_awake.__doc__ or "", TIMER_BUDGET),
+        ToolSpec("n3ds_quiet", n3ds_quiet, Kind.CONSOLE, n3ds_quiet.__doc__ or "", TIMER_BUDGET),
+        ToolSpec("n3ds_net_release", n3ds_net_release, Kind.CONSOLE, n3ds_net_release.__doc__ or "", _net_release_budget),
+    ]

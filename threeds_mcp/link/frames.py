@@ -77,6 +77,7 @@ IMAGE_FLAG_SPLIT = 0x10
 # Pixel formats (PROTOCOL.md section 9)
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
 STATUS_LEN = 72
+STATUS_EXT_LEN = 82  # STATUS_LEN plus the proposed battery / charger / SD-free tail
 
 
 class ErrorCode(IntEnum):
@@ -440,6 +441,24 @@ def encode_net_release(op_id: bytes, minutes: int) -> bytes:
     return encode_op_query(op_id) + struct.pack("<H", minutes)
 
 
+QUIET_MAX_MS = 3_600_000  # PROTOCOL.md: one hour; more is TOO_BIG
+KEEP_AWAKE_MAX_MIN = 30
+
+
+def encode_quiet(milliseconds: int) -> bytes:
+    """QUIET: ``u32`` milliseconds (0 ends it, at most one hour). No op id: the command sets a timer and is repeatable."""
+    if not 0 <= milliseconds <= QUIET_MAX_MS:
+        raise FrameError("QUIET milliseconds are 0 to 3,600,000")
+    return struct.pack("<I", milliseconds)
+
+
+def encode_keep_awake(minutes: int) -> bytes:
+    """KEEP_AWAKE: ``u16`` minutes (0 ends it, at most 30 per call). No op id: a renewal just moves the timer."""
+    if not 0 <= minutes <= KEEP_AWAKE_MAX_MIN:
+        raise FrameError("KEEP_AWAKE minutes are 0 to 30")
+    return struct.pack("<H", minutes)
+
+
 def encode_selftest(op_id: bytes, selector: int, seconds: int) -> bytes:
     """SELFTEST (fake console and debug builds): op id, selector, ``u32`` seconds."""
     return encode_op_query(op_id) + struct.pack("<BI", selector, seconds)
@@ -468,15 +487,24 @@ class Status:
     call_seconds: int
     random_source: int
     last_error: int
+    # Proposed M9 tail (bytes 72..81; NOT yet in PROTOCOL.md section 8 or cmd.h): None when the console sends 72 bytes.
+    battery_pct: int | None = None  # 0xFF on the wire = the service is not readable
+    charger: bool | None = None
+    sd_free: int | None = None  # bytes
 
 
 def decode_status(payload: bytes) -> Status:
-    """Parse a STATUS payload. Raises ``FrameError`` for another length."""
-    if len(payload) != STATUS_LEN:
+    """Parse a STATUS payload: 72 bytes, or 82 with the proposed tail (battery percent ``u8`` with 0xFF for unreadable,
+    charger ``u8``, SD free bytes ``u64``). Raises ``FrameError`` for another length."""
+    if len(payload) not in (STATUS_LEN, STATUS_EXT_LEN):
         raise FrameError(f"STATUS is {STATUS_LEN} bytes, got {len(payload)}")
     build, major, minor = struct.unpack_from("<HBB", payload, 0)
     uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
     job, done, total, call = struct.unpack_from("<BQQH", payload, 50)
     source, last_error = struct.unpack_from("<BH", payload, 69)
+    tail: dict[str, object] = {}
+    if len(payload) == STATUS_EXT_LEN:
+        battery, charger, sd_free = struct.unpack_from("<BBQ", payload, STATUS_LEN)
+        tail = {"battery_pct": None if battery == 0xFF else battery, "charger": bool(charger), "sd_free": sd_free}
     return Status(build, major, minor, uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor, job, done,
-                  total, call, source, last_error)  # fmt: skip
+                  total, call, source, last_error, **tail)  # fmt: skip

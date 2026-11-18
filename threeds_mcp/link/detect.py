@@ -35,7 +35,9 @@ CAP_NAMES: dict[int, str] = {  # PROTOCOL.md section 7
     0: "hello_auth_status", 1: "raw_shot", 2: "pairing_ops_progress", 3: "arm", 4: "files", 5: "self_update",
     6: "title_list", 7: "install", 8: "delete", 9: "jpeg_shot", 10: "stream", 11: "reboot_self_remove", 12: "grants",
 }  # fmt: skip
+CAP_HELLO = 0
 CAP_RAW_SHOT = 1
+CAP_PAIRING_OPS = 2  # pairing by code, op query, progress, quiet, keep awake, net release
 CAP_ARM = 3
 CAP_FILES = 4
 CAP_REBOOT = 11
