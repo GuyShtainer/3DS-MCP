@@ -13,7 +13,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parent.parent / "tools" / "public_check.sh"
 GOOD = "Guy Shtainer"
 GOOD_MAIL = "293649481+GuyShtainer@users.noreply.github.com"
-FLAGGED = b"// see /Users/someone/project for the original\n"
+# Built at run time so this file holds no home-folder path itself (the history scan reads it).
+FLAGGED = ("// see /" + "Users/someone/project for the original\n").encode()
 MODES = ("--staged", "--tree", "--history")
 
 
