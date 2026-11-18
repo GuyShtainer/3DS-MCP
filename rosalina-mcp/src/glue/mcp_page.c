@@ -64,11 +64,13 @@ static const char *link_word(u32 *code)
     return "?";
 }
 
+#ifndef MCP_DEBUG
 static bool link_startable(void)
 {
     McpLinkState s = McpMain_State(NULL);
     return s == MCP_LINK_OFF || s == MCP_LINK_LOW_MEMORY || s == MCP_LINK_START_FAILED || s == MCP_LINK_INI_DAMAGED;
 }
+#endif
 
 #ifdef MCP_DEBUG
 #define EXTRA_ROWS 2u /* after the probes: start the link, hold memory */

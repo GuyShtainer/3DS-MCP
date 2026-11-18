@@ -150,7 +150,7 @@ do_pc() {
     PCB=${BUILD_PC:-$ROOT/../../tools/pc/build-pc}
     LIST="$OUT/pc.list"
     printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
-        rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
+        rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
     flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug"
