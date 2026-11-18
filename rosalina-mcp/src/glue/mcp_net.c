@@ -1,0 +1,404 @@
+/*
+*   This file is part of Rosalina-MCP, a modified version of Luma3DS v13.4.
+*   Copyright (C) 2026 Guy Shtainer
+*
+*   SPDX-License-Identifier: GPL-3.0-or-later
+*
+*   Additional Terms 7.b and 7.c of GPLv3 apply to the Luma3DS files this file is built with: this is a
+*   modified version, marked as different from the original in the menu title.
+*/
+
+/* mcp_net (PLAN 2.3, 4.1, 4.6): the one thread that owns every socket of the link. It is the loop of the fake console
+ * (host/fakeconsole.c, serve_all) on soc:U: wait for Wi-Fi, listen, admit, pump every session, close what the core says.
+ * Every socket is set non-blocking with socFcntl (P10) and read back; a send waits for POLLOUT and carries MSG_DONTWAIT;
+ * a receive waits for POLLIN. minisoc keeps no errno, so a failed call is told apart from "nothing waiting" only by the
+ * poll that comes first. This thread never touches the SD (the one exception, plat_key_write, is in mcp_plat.c). */
+
+#include <3ds.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include "minisoc.h"
+#include "MyThread.h"
+#include "mcp_glue.h"
+#include "plat.h"
+#include "session.h"
+
+#define NET_STACK 0x4000u
+#define NET_CONNS 4 /* the core admits LINK_MAX_CONNS of these; the extra id carries the ERR BUSY answer */
+#define NO_FD (-1)
+#define RETRY_MS 1000u
+#define LOOP_BUSY_MS 5
+#define LOOP_IDLE_MS 50
+#define WIFI_CHECK_MS 1000u
+#define STEP_SOCKET 1u
+#define STEP_NONBLOCK 2u
+#define STEP_BIND 3u
+#define STEP_LISTEN 4u
+
+static u8 CTR_ALIGN(8) g_stack[NET_STACK];
+static MyThread g_thread;
+static bool g_created;
+static volatile u32 g_done = 1u;
+static volatile u32 g_bad;
+static u32 g_port;
+static bool g_soc;
+static int g_listen = NO_FD;
+static int g_fd[NET_CONNS];
+static u32 g_peer[NET_CONNS];
+static bool g_used[NET_CONNS];
+static Session g_sess[NET_CONNS];
+
+u32 McpNet_BadSockets(void)
+{
+    return g_bad;
+}
+
+void McpNet_Wake(void)
+{
+    /* the loop polls at most 50 ms apart and reads the stop flag each time: nothing to signal */
+}
+
+/* ---- plat.h: the socket calls (run on this thread, from session_pump) ---- */
+static int conn_ok(int conn)
+{
+    return conn >= 0 && conn < NET_CONNS && g_fd[conn] != NO_FD;
+}
+
+int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
+{
+    struct pollfd p;
+    int r;
+    if (sent == NULL || buf == NULL || !conn_ok(conn))
+        return PLAT_E_INVAL;
+    *sent = 0;
+    if (len == 0u)
+        return PLAT_OK;
+    p.fd = g_fd[conn];
+    p.events = POLLOUT;
+    p.revents = 0;
+    r = socPoll(&p, 1, 0);
+    if (r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+        return PLAT_E_IO;
+    if (r == 0 || (p.revents & POLLOUT) == 0)
+        return PLAT_OK; /* full: nothing taken, the core tries again */
+    r = (int)socSend(g_fd[conn], buf, len, MSG_DONTWAIT);
+    if (r < 0)
+        return PLAT_E_IO;
+    *sent = (size_t)r;
+    return PLAT_OK;
+}
+
+int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
+{
+    struct pollfd p;
+    int r;
+    if (got == NULL || buf == NULL || cap == 0u || !conn_ok(conn))
+        return PLAT_E_INVAL;
+    *got = 0;
+    p.fd = g_fd[conn];
+    p.events = POLLIN;
+    p.revents = 0;
+    r = socPoll(&p, 1, 0);
+    if (r < 0)
+        return PLAT_E_IO;
+    if (r == 0)
+        return PLAT_OK;
+    if ((p.revents & POLLIN) != 0)
+    {
+        r = (int)socRecv(g_fd[conn], buf, cap, MSG_DONTWAIT);
+        if (r > 0)
+        {
+            *got = (size_t)r;
+            return PLAT_OK;
+        }
+        return r == 0 ? PLAT_E_CLOSED : PLAT_E_IO;
+    }
+    return (p.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 ? PLAT_E_CLOSED : PLAT_OK;
+}
+
+int plat_net_peer(int conn, uint32_t *addr)
+{
+    if (addr == NULL || conn < 0 || conn >= NET_CONNS || !g_used[conn])
+        return PLAT_E_INVAL;
+    *addr = g_peer[conn];
+    return PLAT_OK;
+}
+
+/* ---- sockets ---- */
+/* Sets O_NONBLOCK and reads it back (PLAN 4.1, G0 2026-11-18). A socket whose bit did not set is useless: 0 = ok. */
+static int make_nonblocking(int fd)
+{
+    int fl = socFcntl(fd, MINISOC_F_GETFL, 0);
+    if (fl < 0)
+        return -1;
+    if (socFcntl(fd, MINISOC_F_SETFL, fl | MINISOC_O_NONBLOCK) < 0)
+        return -1;
+    fl = socFcntl(fd, MINISOC_F_GETFL, 0);
+    return (fl >= 0 && (fl & MINISOC_O_NONBLOCK) != 0) ? 0 : -1;
+}
+
+static void close_fd(int *fd)
+{
+    if (*fd != NO_FD)
+        (void)socClose(*fd);
+    *fd = NO_FD;
+}
+
+static void close_conn(int i)
+{
+    session_wipe(&g_sess[i]);
+    close_fd(&g_fd[i]);
+    g_used[i] = false;
+    g_peer[i] = 0;
+}
+
+static void close_all_conns(void)
+{
+    for (int i = 0; i < NET_CONNS; i++)
+        if (g_used[i])
+            close_conn(i);
+}
+
+static u32 used_count(void)
+{
+    u32 n = 0;
+    for (int i = 0; i < NET_CONNS; i++)
+        n += g_used[i] ? 1u : 0u;
+    return n;
+}
+
+/* 0 = listening, else the step that failed (STEP_*). */
+static u32 listen_try(void)
+{
+    struct sockaddr_in sa;
+    int one = 1;
+    int fd = socSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0)
+        return STEP_SOCKET;
+    if (make_nonblocking(fd) != 0)
+    {
+        g_bad++;
+        (void)socClose(fd); /* a listening socket that is not non-blocking is a failed listen (PLAN 4.1) */
+        return STEP_NONBLOCK;
+    }
+    (void)socSetsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((u16)g_port);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (socBind(fd, (struct sockaddr *)&sa, sizeof sa) != 0)
+    {
+        (void)socClose(fd);
+        return STEP_BIND;
+    }
+    if (socListen(fd, 2) != 0)
+    {
+        (void)socClose(fd);
+        return STEP_LISTEN;
+    }
+    g_listen = fd;
+    return 0;
+}
+
+/* A new socket: the glue's admit step, as in the fake console (S4: a full table evicts the oldest session that has not
+ * finished AUTH, then asks again). Takes over fd on success, closes it on any refusal. */
+static void admit(int fd, u32 peer)
+{
+    int i;
+    int rc;
+    if (make_nonblocking(fd) != 0)
+    {
+        g_bad++;
+        (void)socClose(fd);
+        return;
+    }
+    for (i = 0; i < NET_CONNS && g_used[i]; i++)
+    {
+    }
+    if (i >= NET_CONNS)
+    {
+        (void)socClose(fd); /* cannot happen: the core admits three of the four ids */
+        return;
+    }
+    g_fd[i] = fd;
+    g_peer[i] = peer;
+    g_used[i] = true; /* plat_net_peer and the pump need it before session_open */
+    rc = session_open(&g_sess[i], i, McpWork_Cmd());
+    if (rc == 2)
+    {
+        Session *v = session_oldest_preauth(McpWork_Cmd());
+        if (v != NULL)
+            close_conn((int)(v - g_sess));
+        rc = session_open(&g_sess[i], i, McpWork_Cmd());
+    }
+    if (rc != 0)
+    {
+        g_used[i] = false; /* the core answered ERR BUSY (or refused) and holds no slot */
+        close_fd(&g_fd[i]);
+        g_peer[i] = 0;
+    }
+}
+
+static void accept_one(void)
+{
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof sa;
+    int fd;
+    memset(&sa, 0, sizeof sa);
+    fd = socAccept(g_listen, (struct sockaddr *)&sa, &sl);
+    if (fd < 0)
+        return;
+    admit(fd, ntohl(sa.sin_addr.s_addr));
+}
+
+static void pump_all(void)
+{
+    for (int i = 0; i < NET_CONNS; i++)
+        if (g_used[i] && session_pump(&g_sess[i]) != 0)
+            close_conn(i);
+}
+
+static bool wifi_up(void)
+{
+    return (u32)socGethostid() != 0u;
+}
+
+/* Sleeps ms in slices so a stop is seen within 50 ms. */
+static void nap(u32 ms)
+{
+    while (ms != 0u && !McpMain_StopRequested())
+    {
+        u32 s = ms > 50u ? 50u : ms;
+        svcSleepThread((s64)s * 1000000ll);
+        ms -= s;
+    }
+}
+
+static void teardown(void)
+{
+    close_all_conns();
+    close_fd(&g_listen);
+    if (g_soc)
+        (void)miniSocExit();
+    g_soc = false;
+    McpMain_SetClientCount(0);
+    McpMem_GiveAll();
+}
+
+/* One round while the listener is up: false when the listener or Wi-Fi is lost. */
+static bool serve_step(u32 *wifi_t)
+{
+    struct pollfd p;
+    int r;
+    u32 now = plat_now_ms();
+    p.fd = g_listen;
+    p.events = POLLIN;
+    p.revents = 0;
+    r = socPoll(&p, 1, used_count() == 0u ? LOOP_IDLE_MS : LOOP_BUSY_MS);
+    if (r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+        return false;
+    if (r > 0 && (p.revents & POLLIN) != 0)
+        accept_one();
+    pump_all();
+    McpMain_SetClientCount(used_count());
+    if ((u32)(now - *wifi_t) >= WIFI_CHECK_MS)
+    {
+        *wifi_t = now;
+        if (!wifi_up())
+            return false;
+    }
+    return true;
+}
+
+void McpNet_ThreadMain(void)
+{
+    u32 wifi_t = plat_now_ms();
+    while (!McpMain_StopRequested())
+    {
+        u32 step;
+        if (!g_soc)
+        {
+            Result r;
+            if (!McpMem_SocFloorOk())
+            {
+                McpMain_SetState(MCP_LINK_LOW_MEMORY, 0);
+                break; /* link off; the page's A may ask again */
+            }
+            r = miniSocInit();
+            if (R_FAILED(r))
+            {
+                McpMain_SetState(MCP_LINK_WAIT_WIFI, (u32)r);
+                nap(RETRY_MS);
+                continue;
+            }
+            g_soc = true;
+        }
+        if (!wifi_up())
+        {
+            McpMain_SetState(MCP_LINK_WAIT_WIFI, 0);
+            nap(RETRY_MS);
+            continue;
+        }
+        step = listen_try();
+        if (step != 0u)
+        {
+            McpMain_SetState(MCP_LINK_LISTEN_FAILED, step);
+            nap(RETRY_MS);
+            continue;
+        }
+        McpMain_SetState(MCP_LINK_READY, 0);
+        wifi_t = plat_now_ms();
+        while (!McpMain_StopRequested() && serve_step(&wifi_t))
+        {
+        }
+        close_all_conns(); /* Wi-Fi or the listener is gone, or Luma is ending: every socket of this try is closed */
+        close_fd(&g_listen);
+        McpMain_SetClientCount(0);
+        if (!McpMain_StopRequested())
+            McpMain_SetState(MCP_LINK_WAIT_WIFI, 0);
+    }
+    teardown();
+    g_done = 1u;
+}
+
+Result McpNet_Start(u32 port)
+{
+    Result r;
+    if (g_created)
+    {
+        if (g_done == 0u)
+            return MAKERESULT(RL_PERMANENT, RS_INVALIDSTATE, RM_APPLICATION, RD_BUSY); /* still running */
+        r = MyThread_Join(&g_thread, 1000000000ll);
+        if (R_FAILED(r))
+            return r;
+        g_created = false;
+    }
+    for (int i = 0; i < NET_CONNS; i++)
+    {
+        g_fd[i] = NO_FD;
+        g_used[i] = false;
+    }
+    g_listen = NO_FD;
+    g_port = port;
+    g_done = 0u;
+    r = MyThread_Create(&g_thread, McpNet_ThreadMain, g_stack, NET_STACK, MCP_PRIO_NET, MCP_CORE_SYS);
+    if (R_FAILED(r))
+    {
+        g_done = 1u;
+        return r;
+    }
+    g_created = true;
+    return 0;
+}
+
+Result McpNet_Join(s64 timeout_ns)
+{
+    Result r;
+    if (!g_created)
+        return 0;
+    r = MyThread_Join(&g_thread, timeout_ns);
+    if (R_SUCCEEDED(r))
+        g_created = false;
+    return r;
+}

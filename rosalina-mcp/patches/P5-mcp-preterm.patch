@@ -1,0 +1,18 @@
+diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
+--- a/sysmodules/rosalina/source/main.c
++++ b/sysmodules/rosalina/source/main.c
+@@ -180,10 +180,14 @@
+     }
+ 
+ }
++
++// Rosalina-MCP (patch P5): stops the link before the soc state is unlocked (PLAN section 4.4); waits at most 2 s
++void Mcp_OnPreTerm(void);
+ 
+ static void handlePreTermNotification(u32 notificationId)
+ {
+     (void)notificationId;
++    Mcp_OnPreTerm();
+     // Might be subject to a race condition, but heh.
+ 
+     miniSocUnlockState(true);

@@ -71,6 +71,17 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "hidKeysDown": (16, "returns one stored word"), "hidKeysDownRepeat": (16, "returns one stored word"),
     "LightLock_Init": (16, "libctru, one store"), "LightLock_Lock": (48, "libctru, loop around SVC stubs"),
     "LightLock_Unlock": (48, "libctru, loop around SVC stubs"),
+    "svcFlushDataCacheRange": _SVC,
+    "svcCustomBackdoor": _SVC,
+    "FSUSER_RenameFile": _IPC,
+    "FSUSER_RenameDirectory": _IPC,
+    "utf16_to_utf8": _LIBC,
+    "FSDIR_Read": _IPC,
+    "FSUSER_DeleteFile": _IPC,
+    "FSUSER_DeleteDirectory": _IPC,
+    "osGetTime": _IPC,
+    "FSUSER_OpenDirectory": _IPC,
+    "FSDIR_Close": _IPC,
 }
 
 # A caller that makes an indirect call, with why that is accepted. The callee is not a graph edge, so its own stack

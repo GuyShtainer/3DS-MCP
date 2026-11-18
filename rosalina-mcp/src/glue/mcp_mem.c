@@ -1,0 +1,178 @@
+/*
+*   This file is part of Rosalina-MCP, a modified version of Luma3DS v13.4.
+*   Copyright (C) 2026 Guy Shtainer
+*
+*   SPDX-License-Identifier: GPL-3.0-or-later
+*
+*   Additional Terms 7.b and 7.c of GPLv3 apply to the Luma3DS files this file is built with: this is a
+*   modified version, marked as different from the original in the menu title.
+*/
+
+/* The arenas (PLAN 2.4): one address each, all in SYSTEM, taken with their own svcControlMemoryEx call (never
+ * Draw_AllocateFramebufferCache), only while the menu is shut and only if free SYSTEM stays at or above the floor.
+ * The floor is 8 MB (a build constant); mcp.ini may only raise it. Locking: an arena is taken and given by one thread at
+ * a time per arena (mcp_net for the shot, mcp_work for the job, the page's thread for the debug hold); the table is
+ * guarded by a LightLock anyway. */
+
+#include <3ds.h>
+#include "csvc.h"
+#include "menu.h"
+#include "minisoc.h"
+#include "mcp_glue.h"
+
+typedef struct {
+    u32 addr;
+    u32 max;    /* the largest size this arena may take */
+    u32 size;   /* 0 = not held */
+} Arena;
+
+static Arena g_arena[MCP_ARENA_COUNT] = {
+    {0x0E000000u, 0x80000u, 0u},   /* job: 512 KB, two 256 KB halves (PLAN 2.4) */
+    {0x0E100000u, 0x10000u, 0u},   /* stream output: 64 KB */
+    {0x0E180000u, 0x60000u, 0u},   /* stream snapshot: 384 KB */
+    {0x0E200000u, 0x107000u, 0u},  /* shot: at most 1,075,200 bytes (PLAN 5.1) */
+};
+static volatile u32 g_floor = MCP_FLOOR_DEFAULT;
+static LightLock g_lock;
+#ifdef MCP_DEBUG
+static bool g_held;
+#endif
+
+void McpMem_Init(void)
+{
+    LightLock_Init(&g_lock); /* Mcp_Init, before any thread of ours exists */
+}
+
+static void lock(void)
+{
+    LightLock_Lock(&g_lock);
+}
+
+void McpMem_SetFloor(u32 bytes)
+{
+    g_floor = bytes < MCP_FLOOR_DEFAULT ? MCP_FLOOR_DEFAULT : bytes; /* may only raise it */
+}
+
+u32 McpMem_Floor(void)
+{
+    return g_floor;
+}
+
+/* PLAN 2.4 "checked again before every miniSocInit": the 384 KB block counts unless the soc is already up. */
+bool McpMem_SocFloorOk(void)
+{
+    u32 need = g_floor + (miniSocEnabled ? 0u : MCP_SOC_BLOCK);
+    return osGetMemRegionFree(MEMREGION_SYSTEM) >= need;
+}
+
+void *McpMem_Take(unsigned which, u32 bytes)
+{
+    void *res = NULL;
+    u32 out = 0;
+    u32 free_sys;
+    if (which >= MCP_ARENA_COUNT || bytes == 0u || bytes > g_arena[which].max)
+        return NULL;
+    bytes = (bytes + 0xFFFu) & ~0xFFFu; /* svcControlMemory wants whole pages; every max is page-aligned */
+    if (menuIsOpen())
+        return NULL; /* the menu holds its cache: no new arena while it is open (P11) */
+    lock();
+    free_sys = osGetMemRegionFree(MEMREGION_SYSTEM);
+    if (g_arena[which].size == 0u && free_sys >= bytes && free_sys - bytes >= g_floor)
+    {
+        Result r = svcControlMemoryEx(&out, g_arena[which].addr, 0, bytes, MEMOP_ALLOC | MEMOP_REGION_SYSTEM,
+                                      MEMPERM_READ | MEMPERM_WRITE, true);
+        if (R_SUCCEEDED(r) && out == g_arena[which].addr)
+        {
+            g_arena[which].size = bytes;
+            res = (void *)out;
+        }
+        else if (R_SUCCEEDED(r))
+        {
+            /* mapped somewhere else: not ours to keep */
+            (void)svcControlMemoryEx(&out, out, 0, bytes, MEMOP_FREE, MEMPERM_DONTCARE, false);
+        }
+    }
+    LightLock_Unlock(&g_lock);
+    return res;
+}
+
+void McpMem_Give(unsigned which)
+{
+    u32 out = 0;
+    if (which >= MCP_ARENA_COUNT)
+        return;
+    lock();
+    if (g_arena[which].size != 0u)
+    {
+        Result r = svcControlMemoryEx(&out, g_arena[which].addr, 0, g_arena[which].size, MEMOP_FREE, MEMPERM_DONTCARE,
+                                      false);
+        if (R_SUCCEEDED(r))
+            g_arena[which].size = 0u; /* a refused free keeps the size, so the address is never taken twice */
+    }
+    LightLock_Unlock(&g_lock);
+}
+
+void McpMem_GiveAll(void)
+{
+    for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
+        McpMem_Give(i);
+}
+
+#ifdef MCP_DEBUG
+/* The debug hold switch (PLAN 2.4 "Proof on hardware"): job 512 KB + stream output 64 KB + snapshot 384 KB = 960 KB.
+ * If the 512 KB mapping fails, the job arena is tried at 256 KB (the §2.4 fallback), so the hold is 704 KB. */
+bool McpMem_DebugHoldToggle(void)
+{
+    if (g_held)
+    {
+        McpMem_Give(MCP_ARENA_JOB);
+        McpMem_Give(MCP_ARENA_STREAM_OUT);
+        McpMem_Give(MCP_ARENA_STREAM_SNAP);
+        g_held = false;
+        return false;
+    }
+    if (McpMem_Take(MCP_ARENA_JOB, 0x80000u) == NULL)
+        (void)McpMem_Take(MCP_ARENA_JOB, 0x40000u);
+    (void)McpMem_Take(MCP_ARENA_STREAM_OUT, 0x10000u);
+    (void)McpMem_Take(MCP_ARENA_STREAM_SNAP, 0x60000u);
+    g_held = true;
+    return true;
+}
+#endif
+
+/* ---- plat.h: regions and the shot arena ---- */
+#include "plat.h"
+
+int plat_region_free(unsigned region, uint64_t *bytes)
+{
+    MemRegion r;
+    if (bytes == NULL)
+        return PLAT_E_INVAL;
+    switch (region)
+    {
+        case PLAT_REGION_SYSTEM: r = MEMREGION_SYSTEM; break;
+        case PLAT_REGION_BASE: r = MEMREGION_BASE; break;
+        case PLAT_REGION_APPLICATION: r = MEMREGION_APPLICATION; break;
+        default: return PLAT_E_INVAL;
+    }
+    *bytes = osGetMemRegionFree(r);
+    return PLAT_OK;
+}
+
+int plat_menu_is_open(void)
+{
+    return menuIsOpen() ? 1 : 0;
+}
+
+void *plat_arena_take(size_t bytes)
+{
+    if (bytes == 0u || bytes > g_arena[MCP_ARENA_SHOT].max)
+        return NULL;
+    return McpMem_Take(MCP_ARENA_SHOT, (u32)bytes);
+}
+
+void plat_arena_give(void *p)
+{
+    if (p == (void *)g_arena[MCP_ARENA_SHOT].addr)
+        McpMem_Give(MCP_ARENA_SHOT);
+}

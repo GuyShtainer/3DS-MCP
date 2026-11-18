@@ -1,0 +1,573 @@
+/*
+*   This file is part of Rosalina-MCP, a modified version of Luma3DS v13.4.
+*   Copyright (C) 2026 Guy Shtainer
+*
+*   SPDX-License-Identifier: GPL-3.0-or-later
+*
+*   Additional Terms 7.b and 7.c of GPLv3 apply to the Luma3DS files this file is built with: this is a
+*   modified version, marked as different from the original in the menu title.
+*/
+
+/* plat.h for the console, the part that is not screens (mcp_capture.c), memory (mcp_mem.c) or sockets (mcp_net.c):
+ * the lock, the SD file calls, time, random, the key, and the services that come later (arm, release, reboot answer
+ * PLAT_E_NOSYS in this build). Threading: every SD call comes from mcp_work only (PLAN 2.3: mcp_net never touches the
+ * SD), so the file table and the directory cache need no lock. The key's RAM copy is read by mcp_net under the lock. */
+
+#include <3ds.h>
+#include <string.h>
+#include "mcp_glue.h"
+#include "plat.h"
+
+#define SD_FILES 8u
+#define DIR_PATH_MAX (PLAT_PATH_MAX + 1u)
+#define KEY_PATH "/luma/mcp/key.bin"
+#define KEY_TMP "/luma/mcp/key.bin.tmp"
+#define MS_TICKS (SYSCLOCK_ARM11 / 1000ull)
+#define SECS_1900_TO_2000 3155673600ull
+#define LIST_SKIP_CAP 0x100000u
+
+static LightLock g_lock;
+static Handle g_file[SD_FILES]; /* 0 = free; the PlatFile is the index */
+static bool g_file_used[SD_FILES];
+
+/* the directory cache of plat_fs_list */
+static struct {
+    bool open;
+    Handle h;
+    u32 next;
+    char path[DIR_PATH_MAX];
+    FS_DirectoryEntry ent;
+    u8 name8[3u * 0x106u + 1u];
+} g_dir;
+
+static u8 g_key[32];
+static int g_key_state = PLAT_E_NOENT; /* PLAT_OK, PLAT_E_NOENT, or PLAT_E_IO */
+
+void McpPlat_Init(void)
+{
+    LightLock_Init(&g_lock);
+    McpMem_Init();
+}
+
+void plat_lock(void)
+{
+    LightLock_Lock(&g_lock);
+}
+
+void plat_unlock(void)
+{
+    LightLock_Unlock(&g_lock);
+}
+
+/* ---- result codes ---- */
+static int map_res(Result r)
+{
+    if (R_SUCCEEDED(r))
+        return PLAT_OK;
+    if (R_DESCRIPTION(r) == 190)
+        return PLAT_E_EXIST; /* 0xC82044BE */
+    if (R_SUMMARY(r) == RS_NOTFOUND)
+        return PLAT_E_NOENT;
+    if (R_SUMMARY(r) == RS_OUTOFRESOURCE)
+        return PLAT_E_NOSPC; /* 0xC86044D2: the card is full */
+    return PLAT_E_IO;
+}
+
+static int path_ok(const char *path)
+{
+    size_t n;
+    if (path == NULL || path[0] != '/')
+        return 0;
+    n = strlen(path);
+    return n >= 1u && n <= PLAT_PATH_MAX;
+}
+
+static FS_Path sd_path(const char *p)
+{
+    return fsMakePath(PATH_ASCII, p);
+}
+
+static Result sd_open_archive(FS_Archive *a)
+{
+    return FSUSER_OpenArchive(a, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""));
+}
+
+/* 0 = file, 1 = folder, or a negative PLAT_E_*; *size set for a file. */
+static int kind_of(const char *path, u64 *size)
+{
+    Handle h = 0;
+    Result r = FSUSER_OpenFileDirectly(&h, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), sd_path(path), FS_OPEN_READ, 0);
+    if (R_SUCCEEDED(r))
+    {
+        u64 sz = 0;
+        r = FSFILE_GetSize(h, &sz);
+        (void)FSFILE_Close(h);
+        if (size != NULL)
+            *size = sz;
+        return R_SUCCEEDED(r) ? 0 : map_res(r);
+    }
+    {
+        FS_Archive a;
+        Handle d = 0;
+        Result ra = sd_open_archive(&a);
+        if (R_FAILED(ra))
+            return map_res(ra);
+        r = FSUSER_OpenDirectory(&d, a, sd_path(path));
+        (void)FSUSER_CloseArchive(a);
+        if (R_SUCCEEDED(r))
+        {
+            (void)FSDIR_Close(d);
+            return 1;
+        }
+    }
+    return PLAT_E_NOENT; /* neither a file nor a folder */
+}
+
+/* ---- files ---- */
+int plat_fs_open(const char *path, unsigned flags, PlatFile *out)
+{
+    u32 f;
+    Handle h = 0;
+    unsigned i;
+    Result r;
+    if (!path_ok(path) || out == NULL)
+        return PLAT_E_INVAL;
+    if ((flags & PLAT_O_READ) != 0u)
+        f = FS_OPEN_READ;
+    else if ((flags & PLAT_O_RDWR) != 0u)
+        f = FS_OPEN_READ | FS_OPEN_WRITE | ((flags & PLAT_O_CREATE) != 0u ? FS_OPEN_CREATE : 0u);
+    else
+        return PLAT_E_INVAL;
+    for (i = 0; i < SD_FILES && g_file_used[i]; i++)
+    {
+    }
+    if (i >= SD_FILES)
+        return PLAT_E_IO;
+    r = FSUSER_OpenFileDirectly(&h, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), sd_path(path), f, 0);
+    if (R_FAILED(r))
+    {
+        int rc = map_res(r);
+        if (rc == PLAT_E_NOENT || rc == PLAT_E_IO)
+        {
+            u64 sz;
+            if (kind_of(path, &sz) == 1)
+                return PLAT_E_ISDIR;
+        }
+        return rc;
+    }
+    g_file[i] = h;
+    g_file_used[i] = true;
+    *out = (PlatFile)i;
+    return PLAT_OK;
+}
+
+static int file_handle(PlatFile f, Handle *h)
+{
+    if (f < 0 || (unsigned)f >= SD_FILES || !g_file_used[f])
+        return PLAT_E_INVAL;
+    *h = g_file[f];
+    return PLAT_OK;
+}
+
+int plat_fs_read(PlatFile f, uint64_t off, void *buf, size_t len, size_t *got)
+{
+    Handle h;
+    u32 n = 0;
+    Result r;
+    if (buf == NULL || got == NULL || len > 0x7FFFFFFFu || file_handle(f, &h) != PLAT_OK)
+        return PLAT_E_INVAL;
+    *got = 0;
+    r = FSFILE_Read(h, &n, off, buf, (u32)len);
+    if (R_FAILED(r))
+        return map_res(r);
+    *got = n;
+    return PLAT_OK;
+}
+
+int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
+{
+    Handle h;
+    u32 n = 0;
+    Result r;
+    if ((buf == NULL && len != 0u) || len > 0x7FFFFFFFu || file_handle(f, &h) != PLAT_OK)
+        return PLAT_E_INVAL;
+    if (len == 0u)
+        return PLAT_OK;
+    r = FSFILE_Write(h, &n, off, buf, (u32)len, 0);
+    if (R_FAILED(r))
+        return map_res(r);
+    return n == (u32)len ? PLAT_OK : PLAT_E_IO; /* a short write is an error */
+}
+
+int plat_fs_flush(PlatFile f)
+{
+    Handle h;
+    if (file_handle(f, &h) != PLAT_OK)
+        return PLAT_E_INVAL;
+    return map_res(FSFILE_Flush(h));
+}
+
+int plat_fs_set_size(PlatFile f, uint64_t size)
+{
+    Handle h;
+    if (file_handle(f, &h) != PLAT_OK)
+        return PLAT_E_INVAL;
+    return map_res(FSFILE_SetSize(h, size));
+}
+
+int plat_fs_close(PlatFile f)
+{
+    Handle h;
+    int rc;
+    if (file_handle(f, &h) != PLAT_OK)
+        return PLAT_E_INVAL;
+    rc = map_res(FSFILE_Flush(h));
+    {
+        int rc2 = map_res(FSFILE_Close(h));
+        if (rc == PLAT_OK)
+            rc = rc2;
+    }
+    g_file[f] = 0; /* dead afterwards even on an error */
+    g_file_used[f] = false;
+    return rc;
+}
+
+static void dir_cache_close(void)
+{
+    if (g_dir.open)
+        (void)FSDIR_Close(g_dir.h);
+    g_dir.open = false;
+    g_dir.h = 0;
+    g_dir.next = 0;
+}
+
+int plat_fs_delete(const char *path)
+{
+    FS_Archive a;
+    int kind;
+    Result r;
+    if (!path_ok(path))
+        return PLAT_E_INVAL;
+    kind = kind_of(path, NULL);
+    if (kind < 0)
+        return kind;
+    dir_cache_close(); /* a folder that changes under an open listing must be listed again */
+    if (kind == 1)
+    {
+        PlatDirEnt *none = NULL;
+        (void)none;
+        {
+            int has = plat_fs_list(path, 0, NULL);
+            if (has == 1)
+                return PLAT_E_NOTEMPTY;
+            if (has < 0)
+                return has;
+        }
+    }
+    r = sd_open_archive(&a);
+    if (R_FAILED(r))
+        return map_res(r);
+    r = (kind == 1) ? FSUSER_DeleteDirectory(a, sd_path(path)) : FSUSER_DeleteFile(a, sd_path(path));
+    (void)FSUSER_CloseArchive(a);
+    return map_res(r);
+}
+
+int plat_fs_rename(const char *from, const char *to)
+{
+    FS_Archive a;
+    int kind;
+    Result r;
+    if (!path_ok(from) || !path_ok(to))
+        return PLAT_E_INVAL;
+    if (kind_of(to, NULL) >= 0)
+        return PLAT_E_EXIST; /* never replaces */
+    kind = kind_of(from, NULL);
+    if (kind < 0)
+        return kind;
+    dir_cache_close();
+    r = sd_open_archive(&a);
+    if (R_FAILED(r))
+        return map_res(r);
+    r = (kind == 1) ? FSUSER_RenameDirectory(a, sd_path(from), a, sd_path(to))
+                    : FSUSER_RenameFile(a, sd_path(from), a, sd_path(to));
+    (void)FSUSER_CloseArchive(a);
+    return map_res(r);
+}
+
+int plat_fs_stat(const char *path, PlatStat *out)
+{
+    u64 size = 0;
+    int kind;
+    if (!path_ok(path) || out == NULL)
+        return PLAT_E_INVAL;
+    kind = kind_of(path, &size);
+    if (kind < 0)
+        return kind;
+    out->is_dir = kind;
+    out->size = (kind == 1) ? 0u : size;
+    out->mtime = 0; /* unknown: FSUSER_ControlArchive(GET_TIMESTAMP) is not proven on the SD archive (M6 FS_STAT) */
+    return PLAT_OK;
+}
+
+int plat_fs_mkdir(const char *path)
+{
+    FS_Archive a;
+    Result r;
+    if (!path_ok(path))
+        return PLAT_E_INVAL;
+    r = sd_open_archive(&a);
+    if (R_FAILED(r))
+        return map_res(r);
+    r = FSUSER_CreateDirectory(a, sd_path(path), 0);
+    (void)FSUSER_CloseArchive(a);
+    return map_res(r);
+}
+
+/* Reads entry number index, keeping one open directory for sequential indexes (PLAN: O(n^2) otherwise). With out NULL it
+ * only tells whether entry index exists (plat_fs_delete uses it to find a folder with entries). */
+int plat_fs_list(const char *dir, uint32_t index, PlatDirEnt *out)
+{
+    u32 got = 0;
+    if (!path_ok(dir))
+        return PLAT_E_INVAL;
+    if (!g_dir.open || index < g_dir.next || strcmp(g_dir.path, dir) != 0)
+    {
+        FS_Archive a;
+        Result r;
+        dir_cache_close();
+        r = sd_open_archive(&a);
+        if (R_FAILED(r))
+            return map_res(r);
+        r = FSUSER_OpenDirectory(&g_dir.h, a, sd_path(dir));
+        (void)FSUSER_CloseArchive(a);
+        if (R_FAILED(r))
+        {
+            int rc = map_res(r);
+            return rc == PLAT_E_IO ? PLAT_E_NOENT : rc;
+        }
+        g_dir.open = true;
+        g_dir.next = 0;
+        strcpy(g_dir.path, dir); /* length checked by path_ok */
+    }
+    for (u32 n = 0; n < LIST_SKIP_CAP; n++)
+    {
+        Result r = FSDIR_Read(g_dir.h, &got, 1, &g_dir.ent);
+        if (R_FAILED(r))
+        {
+            dir_cache_close();
+            return map_res(r);
+        }
+        if (got == 0u)
+        {
+            dir_cache_close();
+            return 0; /* past the last entry */
+        }
+        g_dir.next++;
+        if (g_dir.next - 1u == index)
+        {
+            if (out == NULL)
+            {
+                dir_cache_close(); /* the caller only asked whether it exists */
+                return 1;
+            }
+            {
+                int len = utf16_to_utf8(g_dir.name8, g_dir.ent.name, sizeof g_dir.name8 - 1u);
+                if (len < 0 || (size_t)len > PLAT_NAME_MAX)
+                    return PLAT_E_IO;
+                memcpy(out->name, g_dir.name8, (size_t)len);
+                out->name[len] = '\0';
+            }
+            out->is_dir = (g_dir.ent.attributes & FS_ATTRIBUTE_DIRECTORY) != 0u ? 1 : 0;
+            out->size = out->is_dir ? 0u : g_dir.ent.fileSize;
+            out->mtime = 0;
+            return 1;
+        }
+    }
+    dir_cache_close();
+    return PLAT_E_IO;
+}
+
+int plat_fs_free_space(uint64_t *free_bytes, uint64_t *total_bytes)
+{
+    FS_ArchiveResource res;
+    Result r;
+    if (free_bytes == NULL || total_bytes == NULL)
+        return PLAT_E_INVAL;
+    r = FSUSER_GetSdmcArchiveResource(&res);
+    if (R_FAILED(r))
+        return map_res(r);
+    *free_bytes = (u64)res.freeClusters * res.clusterSize;
+    *total_bytes = (u64)res.totalClusters * res.clusterSize;
+    return PLAT_OK;
+}
+
+/* ---- time and random ---- */
+uint32_t plat_now_ms(void)
+{
+    return (uint32_t)(svcGetSystemTick() / MS_TICKS);
+}
+
+uint64_t plat_ticks(void)
+{
+    return svcGetSystemTick();
+}
+
+uint32_t plat_clock_secs2000(void)
+{
+    u64 s1900 = osGetTime() / 1000ull;
+    return s1900 > SECS_1900_TO_2000 ? (uint32_t)(s1900 - SECS_1900_TO_2000) : 0u;
+}
+
+void plat_sleep_ms(uint32_t ms)
+{
+    svcSleepThread((s64)ms * 1000000ll);
+}
+
+int plat_random(void *buf, size_t n)
+{
+    Result r;
+    if (buf == NULL || n == 0u)
+        return PLAT_E_INVAL;
+    r = psInit();
+    if (R_FAILED(r))
+        return PLAT_E_IO;
+    r = PS_GenerateRandomBytes(buf, n);
+    psExit();
+    return R_SUCCEEDED(r) ? PLAT_OK : PLAT_E_IO;
+}
+
+uint8_t plat_random_source(void)
+{
+    return 0; /* the PS service; the fallback of PLAN 9.1 comes with M2-1 */
+}
+
+/* ---- the key ---- */
+int McpPlat_LoadKey(void)
+{
+    PlatFile f;
+    uint8_t tmp[33];
+    size_t got = 0;
+    int rc = plat_fs_open(KEY_PATH, PLAT_O_READ, &f);
+    int state;
+    if (rc == PLAT_E_NOENT)
+        state = PLAT_E_NOENT;
+    else if (rc != PLAT_OK)
+        state = PLAT_E_IO;
+    else
+    {
+        rc = plat_fs_read(f, 0, tmp, sizeof tmp, &got);
+        (void)plat_fs_close(f);
+        state = (rc == PLAT_OK && got == 32u) ? PLAT_OK : PLAT_E_IO;
+    }
+    plat_lock();
+    if (state == PLAT_OK)
+        memcpy(g_key, tmp, 32);
+    g_key_state = state;
+    plat_unlock();
+    memset(tmp, 0, sizeof tmp);
+    return state;
+}
+
+int plat_key_read(uint8_t key[32])
+{
+    int state;
+    if (key == NULL)
+        return PLAT_E_INVAL;
+    plat_lock();
+    state = g_key_state;
+    if (state == PLAT_OK)
+        memcpy(key, g_key, 32);
+    plat_unlock();
+    return state;
+}
+
+/* A job of mcp_work (PLAN 2.3). Whole file to a .tmp, flushed, then delete and rename (never a rename onto a name); the RAM
+ * copy changes only after the SD copy is durable. */
+int plat_key_write(const uint8_t key[32])
+{
+    PlatFile f;
+    int rc;
+    if (key == NULL)
+        return PLAT_E_INVAL;
+    (void)plat_fs_mkdir("/luma");
+    (void)plat_fs_mkdir("/luma/mcp");
+    (void)plat_fs_delete(KEY_TMP);
+    rc = plat_fs_open(KEY_TMP, PLAT_O_RDWR | PLAT_O_CREATE, &f);
+    if (rc != PLAT_OK)
+        return PLAT_E_IO;
+    rc = plat_fs_write(f, 0, key, 32);
+    if (rc == PLAT_OK)
+        rc = plat_fs_flush(f);
+    {
+        int rc2 = plat_fs_close(f);
+        if (rc == PLAT_OK)
+            rc = rc2;
+    }
+    if (rc == PLAT_OK)
+    {
+        (void)plat_fs_delete(KEY_PATH); /* missing is fine */
+        rc = plat_fs_rename(KEY_TMP, KEY_PATH);
+    }
+    if (rc != PLAT_OK)
+        return PLAT_E_IO;
+    plat_lock();
+    memcpy(g_key, key, 32);
+    g_key_state = PLAT_OK;
+    plat_unlock();
+    return PLAT_OK;
+}
+
+/* ---- services that come later: answered as not built ---- */
+int plat_quiet(uint32_t ms)
+{
+    (void)ms; /* the core keeps the deadline; no stream exists to stop in this build */
+    return PLAT_OK;
+}
+
+int plat_keep_awake(uint32_t minutes)
+{
+    (void)minutes; /* the sleep handshake (P4) comes with M2 */
+    return PLAT_OK;
+}
+
+int plat_net_release(uint32_t minutes)
+{
+    (void)minutes;
+    return PLAT_E_NOSYS; /* M2-2 */
+}
+
+int plat_has_arm(void)
+{
+    return 0;
+}
+
+int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
+{
+    (void)bits;
+    (void)peer_addr;
+    (void)out;
+    return PLAT_E_NOSYS;
+}
+
+int plat_disarm(unsigned bits, PlatArmResult *out)
+{
+    (void)bits;
+    (void)out;
+    return PLAT_E_NOSYS;
+}
+
+int plat_running_title(uint64_t *tid)
+{
+    (void)tid;
+    return PLAT_E_NOSYS; /* the core then refuses REBOOT: it never guesses */
+}
+
+int plat_stop_link(void)
+{
+    return PLAT_E_NOSYS; /* M2-2; the core cancels the reboot */
+}
+
+int plat_reboot(void)
+{
+    return PLAT_E_NOSYS;
+}

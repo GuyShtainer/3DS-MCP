@@ -4,6 +4,9 @@
 # McpPage_Show runs on Luma's menu thread (0x3000 stack, menu.c:198) below menuThreadMain and menuShow (the menu
 # stack, 0x80 saved menu pointers and indices: about 1 KB). It gets an allotment of 0x1800 of that stack.
 McpPage_Show               0x1800
+# The link's threads (mcp_work.c, mcp_net.c): static stacks 0x4000 each (mcp_main.c, mcp_net.c).
+McpWork_ThreadMain         0x4000
+McpNet_ThreadMain          0x4000
 # Probe threads (mcp_probe.c): the probe thread, the 4961 server, and the sub-threads of services/threads.
 McpProbe_ThreadMain        0x4000  debug
 McpProbe_Mem               0x4000  debug
