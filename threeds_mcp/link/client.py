@@ -1013,10 +1013,11 @@ class Link:
         return self.run(op, frames.encode_reboot(op_id, force))
 
     def _reboot_proof(self, op: Op) -> Settled:
+        started = self.clock.now()
         try:
-            return self._settle_reboot(op, self.clock.now())
+            return self._settle_reboot(op, started)
         except _Unsettled as exc:
-            return _unknown("no_reconnect", str(exc))
+            return _unknown("no_reconnect_in_budget" if self._clipped(op, started) else "no_reconnect", str(exc))
 
     def arm(self, bits: int, *, disarm: bool = False) -> Settled:
         """ARM or DISARM (bits 1 input, 2 debugger). ``value`` is the decoded reply: ``((input state, code), (debugger

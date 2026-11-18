@@ -135,9 +135,9 @@ static void owned_tests(void)
     for (unsigned n = 256; n <= 257; n++) {
         size_t at = 0;
         for (unsigned i = 0; i < n; i++) {
-            at += (size_t)sprintf(buf + at, "00040000%08x 1 %u\n", i + 1u, i);
+            at += (size_t)snprintf(buf + at, sizeof buf - at, "00040000%08x 1 %u\n", i + 1u, i);
         }
-        at += (size_t)sprintf(buf + at, END);
+        at += (size_t)snprintf(buf + at, sizeof buf - at, END);
         if (n == 256) {
             expect(owned_parse(U8(buf), at, &l) == 0 && l.count == 256 && l.e[255].size == 255, "owned: 256 lines");
             expect(owned_format(&l, buf, sizeof buf, &w) == 0 && owned_parse(U8(buf), w, &l2) == 0 &&
@@ -249,9 +249,9 @@ static void grants_tests(void)
     for (unsigned n = 16; n <= 17; n++) {
         size_t at = 0;
         for (unsigned i = 0; i < n; i++) {
-            at += (size_t)sprintf(buf + at, "/g/f%u\n", i);
+            at += (size_t)snprintf(buf + at, sizeof buf - at, "/g/f%u\n", i);
         }
-        at += (size_t)sprintf(buf + at, END);
+        at += (size_t)snprintf(buf + at, sizeof buf - at, END);
         if (n == 16) {
             expect(grants_parse(U8(buf), at, &l) == 0 && l.count == 16, "grants: 16 folders");
             expect(grants_format(&l, buf, sizeof buf, &w) == 0 && grants_parse(U8(buf), w, &l2) == 0 &&
@@ -297,14 +297,14 @@ static void epoch_tests(void)
     EpochRec r, r2;
     size_t w;
 
-    (void)sprintf(text, "7 %s\n", pool);
+    (void)snprintf(text, sizeof text, "7 %s\n", pool);
     expect(epoch_parse(U8(text), strlen(text), &r) == 0 && r.boot_count == 7 && r.pool[0] == 0 && r.pool[31] == 0x1f,
            "epoch: good file");
-    (void)sprintf(text, "4294967294 %s\n", pool);
+    (void)snprintf(text, sizeof text, "4294967294 %s\n", pool);
     expect(epoch_parse(U8(text), strlen(text), &r) == 0 && r.boot_count == 4294967294u, "epoch: boot count 2^32-2");
     {
         char wrap[128];
-        (void)sprintf(wrap, "4294967295 %s\n", pool);
+        (void)snprintf(wrap, sizeof wrap, "4294967295 %s\n", pool);
         epoch_bad("epoch: boot count 2^32-1 would wrap on the increment (N6)", wrap);
     }
     expect(epoch_format(&r, out, sizeof out, &w) == 0 && w == strlen(text) && memcmp(out, text, w) == 0 &&
@@ -317,30 +317,30 @@ static void epoch_tests(void)
     }
     expect(epoch_parse(NULL, 0, &r) == -1 && epoch_parse(U8("x"), 1, NULL) == -1, "epoch: NULL cases");
     epoch_bad("epoch: empty", "");
-    (void)sprintf(text, "4294967296 %s\n", pool);
+    (void)snprintf(text, sizeof text, "4294967296 %s\n", pool);
     epoch_bad("epoch: boot count 2^32", text);
-    (void)sprintf(text, "07 %s\n", pool);
+    (void)snprintf(text, sizeof text, "07 %s\n", pool);
     epoch_bad("epoch: leading zero", text);
-    (void)sprintf(text, "-1 %s\n", pool);
+    (void)snprintf(text, sizeof text, "-1 %s\n", pool);
     epoch_bad("epoch: sign", text);
-    (void)sprintf(text, "7  %s\n", pool);
+    (void)snprintf(text, sizeof text, "7  %s\n", pool);
     epoch_bad("epoch: two spaces", text);
-    (void)sprintf(text, "7 %s", pool);
+    (void)snprintf(text, sizeof text, "7 %s", pool);
     epoch_bad("epoch: no newline", text);
-    (void)sprintf(text, "7 %s\r\n", pool);
+    (void)snprintf(text, sizeof text, "7 %s\r\n", pool);
     epoch_bad("epoch: CRLF", text);
-    (void)sprintf(text, "7 %s\n\n", pool);
+    (void)snprintf(text, sizeof text, "7 %s\n\n", pool);
     epoch_bad("epoch: second line", text);
-    (void)sprintf(text, "7 %s\n8 %s\n", pool, pool);
+    (void)snprintf(text, sizeof text, "7 %s\n8 %s\n", pool, pool);
     epoch_bad("epoch: two records", text);
-    (void)sprintf(text, "7 %.63s\n", pool);
+    (void)snprintf(text, sizeof text, "7 %.63s\n", pool);
     epoch_bad("epoch: 63 hex digits", text);
-    (void)sprintf(text, "7 %sa\n", pool);
+    (void)snprintf(text, sizeof text, "7 %sa\n", pool);
     epoch_bad("epoch: 65 hex digits", text);
-    (void)sprintf(text, "7 %s\n", pool);
+    (void)snprintf(text, sizeof text, "7 %s\n", pool);
     text[5] = 'g';
     epoch_bad("epoch: non-hex digit", text);
-    (void)sprintf(text, "7 %s\n", pool);
+    (void)snprintf(text, sizeof text, "7 %s\n", pool);
     text[5] = 'A';
     epoch_bad("epoch: upper-case hex", text);
     epoch_bad("epoch: no pool", "7\n");

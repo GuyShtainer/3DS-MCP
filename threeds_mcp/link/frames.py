@@ -103,7 +103,7 @@ STATUS_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ..
     ("release_ms_left", 90, "I", _U32, _upto(3_600_000)),
     ("running_title", 94, "Q", _U64, lambda v: True),
     ("cpu_mhz", 102, "H", _U16, _in(268, 804)),
-    ("module_headroom", 104, "I", _U32, lambda v: True),
+    ("module_headroom", 104, "I", _U32, lambda v: False),  # PROTOCOL 8.1: always 0xFFFFFFFF; any other value is an anomaly
     ("permissions", 108, "B", _U8, lambda v: v & 0xFC == 0),
     ("delete_setting", 109, "B", _U8, _in(0, 1, 2)),
     ("input_arm", 110, "B", _U8, _in(0, 1, 2)),

@@ -21,12 +21,13 @@ from threeds_mcp.server.results import Reason, ResultClass, ToolResult, ok, refu
 from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
 
-REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0)  # the command, up to 120 s for the link to return, STATUS reads
 # Kept back from the gate's time when it is handed to the link as ``budget_s``: one slow connect (connect timeout plus two
 # handshake reads), one reply read after the last deadline check, and one poll (review M9 re-check R-S5).
 SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
 # silence before the loss, the reconnect, the resend's silence, a margin, and the settle margin above
 TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0 + SETTLE_MARGIN_S)
+# the command, up to 120 s for the link to return, STATUS reads, and the settle margin (a slow first connect must not cut the window)
+REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0 + SETTLE_MARGIN_S)
 NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; the link stops settling at the budget (UNKNOWN no_reconnect_in_budget), because the gate cannot cut a worker thread
 PREFLIGHT_BUDGET = ToolBudget.of(30.0)
 PREFLIGHT_MIN_BATTERY_PCT = 30
@@ -60,12 +61,12 @@ def preflight_problems(status: frames.Status) -> list[str]:
     if "battery_pct" not in status.carried:
         problems.append("battery_not_reported: this fork build does not report battery yet")
     elif "battery_pct" in status.unread:
-        problems.append("battery_unreadable: the console could not read the battery")
+        problems.append("battery_unreadable: battery not read (this build may not read it yet)")
     elif status.battery_pct is not None and status.battery_pct < PREFLIGHT_MIN_BATTERY_PCT:
         if "charging" not in status.carried:
             problems.append(f"charging_not_reported: battery {status.battery_pct} % and this fork build does not report charging yet")
         elif "charging" in status.unread:
-            problems.append(f"battery_unreadable: battery {status.battery_pct} % and the charging state could not be read")
+            problems.append(f"battery_unreadable: battery {status.battery_pct} % and the charging state not read (this build may not read it yet)")
         elif status.charging is False:
             problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {PREFLIGHT_MIN_BATTERY_PCT} % or charging)")
     if "sd_free" not in status.carried:

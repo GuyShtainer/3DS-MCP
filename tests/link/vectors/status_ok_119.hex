@@ -43,8 +43,8 @@ e8030000 d0070000 b80b0000
 efcdab0000000400
 # 102 CPU 804 MHz
 2403
-# 104 module headroom 0x00100000
-00001000
+# 104 module headroom: never filled, 0xFFFFFFFF (not read)
+ffffffff
 # 108 permissions 3 (allow_write, allow_install)
 03
 # 109 delete setting 1 (own)

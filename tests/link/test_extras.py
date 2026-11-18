@@ -436,3 +436,10 @@ def test_the_console_core_accepts_quiet_and_keep_awake_and_net_release(fake):
         assert lk.net_release(0).code == "bad_request" and lk.net_release(61).code == "bad_request"
     finally:
         lk.close()
+
+
+async def test_preflight_unread_battery_says_this_build_may_not_read_it_yet(make, isolated_env):
+    """nit r2-8c: bytes 72/73 carried as 0xFF (a build that never tries) read as 'not read', not as a broken battery."""
+    rig = rig_for(make(status_scenario(ext_status(battery=0xFF))), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert "battery_unreadable" in text and "not read (this build may not read it yet)" in text, text

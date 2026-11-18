@@ -45,11 +45,12 @@ _REASON_OF_CODE: dict[str, Reason] = {
 }  # fmt: skip
 
 # What the plan asks of n3ds_status (PROTOCOL.md 8.1), by group: the STATUS fields each group needs. A group is "not reported
-# yet" until the payload holds every one of its fields whole.
+# yet" until the payload holds every one of its fields whole. A group with no field ("module_headroom": the manifest, not
+# STATUS byte 104, is its only source; M1c-1) stays "not reported yet" for now.
 STATUS_GROUPS: dict[str, tuple[str, ...]] = {
     "battery_charging": ("battery_pct", "charging"), "sd_free": ("sd_free",),
     "timers": ("quiet_ms_left", "keep_awake_ms_left", "release_ms_left"), "running_title": ("running_title",),
-    "cpu_clock": ("cpu_mhz",), "module_headroom": ("module_headroom",), "permissions": ("permissions", "delete_setting"),
+    "cpu_clock": ("cpu_mhz",), "module_headroom": (), "permissions": ("permissions", "delete_setting"),
     "armed": ("input_arm", "debugger_arm"), "grants": ("granted_folders",), "staged_update": ("staged_update", "staged_sha4"),
     "stream": ("stream",),
 }  # fmt: skip
@@ -59,7 +60,7 @@ STATUS_DATA_HIDDEN = frozenset({"running_title"})
 
 def not_reported_yet(status: frames.Status) -> list[str]:
     """The groups of ``STATUS_GROUPS`` the console did not carry in this STATUS."""
-    return [group for group, names in STATUS_GROUPS.items() if not all(n in status.carried for n in names)]
+    return [group for group, names in STATUS_GROUPS.items() if not names or not all(n in status.carried for n in names)]
 
 
 @dataclass(frozen=True)
