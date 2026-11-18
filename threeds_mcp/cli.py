@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -74,6 +74,11 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="print and (on y) merge the sub-agent fence hook into ~/.claude/settings.json")
     hook = sub.add_parser("hook", help="Claude Code hook entry points (stdlib only; reads JSON on stdin)")
     hook.add_argument("event", choices=["pretooluse"])
+    pair = sub.add_parser("pair", help="pair this Mac with the console's MCP page: 3ds-mcp pair <console-ip> <code>")
+    pair.add_argument("pair_host", metavar="console-ip", help="the console's IP, as the MCP page shows it")
+    pair.add_argument("pair_code", metavar="code", nargs="?",
+                      help="the 8-character code on the console's screen (asked for on the terminal if left out)")
+    pair.add_argument("--replace", action="store_true", help="replace the link key this Mac already holds")
     _add_rosalina(sub)
     return parser
 
@@ -121,6 +126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return hook_main()
     if args.command == "rosalina":
         return _rosalina(args)
+    if args.command == "pair":
+        return _pair(args)
     if args.command == "setup" and args.claude_code:
         from threeds_mcp.fence.setup import run_setup
 
@@ -182,6 +189,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 1
+
+
+def _pair(args: argparse.Namespace) -> int:
+    """Run `pair <console-ip> [code]`: the key and the address go to the server's config folder."""
+    import getpass
+
+    from threeds_mcp.config import read_rosalina_key, rosalina_key_path, store_rosalina_key
+    from threeds_mcp.link.pairing import run_pair
+
+    try:
+        host = validate_host(args.pair_host)
+    except ConfigError as exc:
+        print(f"3ds-mcp: {exc}", file=sys.stderr)
+        return 2
+    code = args.pair_code
+    if code is None:
+        code = getpass.getpass("pairing code: ") if sys.stdin.isatty() else sys.stdin.readline()
+
+    def save_host(address: str) -> None:
+        try:
+            old = read_console_config()
+        except ConfigError:
+            old = ConsoleConfig(address)
+        write_console_config(ConsoleConfig(address, old.combo, old.denylist, old.read_paths, old.put_sources, old.tools))
+
+    return run_pair(
+        host, code, sys.stdout, sys.stderr, replace=args.replace, read_key=read_rosalina_key,
+        store_key=store_rosalina_key, remove_key=lambda: rosalina_key_path().unlink(missing_ok=True), save_host=save_host,
+    )
 
 
 def _rosalina(args: argparse.Namespace) -> int:

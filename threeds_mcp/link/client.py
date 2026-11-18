@@ -1,7 +1,15 @@
-"""One control connection to the Rosalina-MCP link (PROTOCOL.md sections 1 to 4, 9 and 11).
+"""The Mac side of the Rosalina-MCP link (PROTOCOL.md sections 1 to 4, 6.4, 9 and 11; PLAN 9.3).
 
-A blocking client: ``connect`` (HELLO, AUTH, both sides prove the key), then ``ping``, ``status`` and ``shot``. The server
-runs it in a worker thread. M4-1 grows it to three roles and reconnects; this first cut is the control role only.
+Two layers, both blocking (the server runs them in a worker thread, one thread at a time):
+
+- ``LinkClient``: one authenticated connection in one role (control, bulk or stream). ``connect`` (HELLO, AUTH, both sides
+  prove the key), then the commands. ``PROGRESS`` frames are read and skipped; 60 s with no frame of any type is a lost
+  connection; a ``PROGRESS`` that says one SD or AM call has run for over 120 s closes the connection (``LinkStalled``).
+- ``Link``: up to three ``LinkClient`` (one per role), reconnect, op ids, and ``settle(op)``: the lost-reply rules of
+  PLAN 9.3 in one function. It returns a ``Settled``: a result kind (OK, REFUSED, FAILED or UNKNOWN) and its proof.
+  UNKNOWN is the only kind that latches; this module never clears one and has no way to.
+
+Time comes from an injected ``Clock`` so a test can run a 60 s rule in a fraction of a second.
 
 Rules kept here (M1a review):
 - ``DATA`` is accepted only between the ``OK`` of a ``SHOT`` and its tagged ``END``; anywhere else it is a protocol error.
@@ -23,6 +31,7 @@ import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from types import TracebackType
 
 from threeds_mcp.link import auth, frames
@@ -32,11 +41,46 @@ from threeds_mcp.screens.image import Pixels
 
 DEFAULT_PORT = 4960
 CONNECT_TIMEOUT_S = 3.0
-IO_TIMEOUT_S = 10.0  # the longest the console may be silent in the middle of a reply
+IO_TIMEOUT_S = 10.0  # the longest the console may be silent in the middle of a reply to a read-only command
+LOST_S = 60.0  # PROTOCOL.md 6.4: no frame of any type for this long on a connection with a command out = lost
+STALL_S = float(frames.PROGRESS_STALL_S)  # one SD or AM call longer than this: close and settle
+POLL_S = 1.0  # settle asks again this often (pending, running job, reconnect)
+PENDING_S = 60.0  # PLAN 9.3: `pending` is asked again for this long, then UNKNOWN
+RECONNECT_S = 30.0  # no reconnect within this long: UNKNOWN
+RECONNECT_FOLDER_COPY_S = 600.0  # inside a folder-copy job
+RECONNECT_REBOOT_S = 120.0
+RUNNING_WAIT_MAX_S = 3600.0  # a `started` op whose job still runs is waited for, at most this long
+IDLE_PING_S = 20.0  # a connection quiet for this long is pinged before a state-changing command (the console idles at 60 s)
 SHOT_DEADLINE_S = 20.0  # a whole shot (PLAN 5.2 aims at 0.7 s)
+CAP_RAW_SHOT = 1 << 1  # PROTOCOL.md 7 capability bit 1
 MAX_SCREEN_BYTES = 0x200000  # cmd_shot.h SHOT_MAX_SCREEN_BYTES
 SCREEN_NAMES = {0: "top", 1: "bottom", 2: "top_right"}
 LINE_COUNTS = (400, 320, 800)
+
+
+class Clock:
+    """Time for the client: ``scale`` 1.0 is real time. A test passes a scale (say 200) and uses the same factor for the
+    fake console's ``--fake-clock``: a 60 s rule then takes 0.3 s of real time and every number in the code stays 60."""
+
+    def __init__(self, scale: float = 1.0) -> None:
+        if scale <= 0:
+            raise ValueError("scale must be positive")
+        self.scale = scale
+
+    def now(self) -> float:
+        """Clock seconds (monotonic)."""
+        return time.monotonic() * self.scale
+
+    def sleep(self, seconds: float) -> None:
+        """Wait ``seconds`` of clock time."""
+        time.sleep(max(seconds, 0.0) / self.scale)
+
+    def real(self, seconds: float) -> float:
+        """The real seconds that ``seconds`` of clock time take (for a socket timeout)."""
+        return max(seconds, 0.0) / self.scale
+
+
+SYSTEM_CLOCK = Clock()
 
 
 @dataclass(frozen=True)
@@ -81,6 +125,15 @@ class LinkLost(LinkError):
     """The connection ended or went silent after a command was sent. For a read-only command the console did not change."""
 
 
+class LinkStalled(LinkLost):
+    """A PROGRESS frame said one SD or AM call has run for over 120 s: the connection has been closed. The command may
+    still be running on the console; settle it with ``Link.settle``."""
+
+
+class LinkUnsupported(LinkError):
+    """The console is not a build this client can use for the asked command (protocol version or capability bit missing)."""
+
+
 class LinkProtocolError(LinkError):
     """The peer broke the rules of PROTOCOL.md. The connection has been closed."""
 
@@ -88,11 +141,14 @@ class LinkProtocolError(LinkError):
 class ConsoleError(LinkError):
     """The console answered ``ERR``."""
 
-    def __init__(self, code: int, detail: int) -> None:
-        super().__init__(f"console error {frames.error_name(code)} ({code}), detail {detail:#x}")
+    def __init__(self, code: int, detail: int, phase: str = "command") -> None:
+        # `detail` is kept as a field but left out of the text: it can carry a number the model must not see (S8)
+        what = "connection refused" if phase == "connect" else "console error"
+        super().__init__(f"{what}: {frames.error_name(code)} ({code})")
         self.code = code
         self.name = frames.error_name(code)
         self.detail = detail
+        self.phase = phase  # "connect" (HELLO or AUTH was refused) or "command"
 
 
 @dataclass(frozen=True)
@@ -120,13 +176,22 @@ class LinkClient:
         port: int,
         key: bytes,
         *,
+        role: int = frames.ROLE_CONTROL,
         connect_timeout: float = CONNECT_TIMEOUT_S,
         io_timeout: float = IO_TIMEOUT_S,
         random_bytes: Callable[[int], bytes] = os.urandom,
+        clock: Clock = SYSTEM_CLOCK,
     ) -> None:
         if len(key) != frames.KEY_LEN:
             raise ValueError(f"the link key is {frames.KEY_LEN} bytes")
+        if role not in (frames.ROLE_CONTROL, frames.ROLE_BULK, frames.ROLE_STREAM):
+            raise ValueError("role is 1 control, 2 bulk or 3 stream")
         self._host, self._port, self._key = host, port, key
+        self.role = role
+        self._clock = clock
+        self._last_frame_at = 0.0
+        self._last_activity_at = 0.0
+        self.last_progress: frames.Progress | None = None
         self._connect_timeout, self._io_timeout = connect_timeout, io_timeout
         self._random = random_bytes
         self._sock: socket.socket | None = None
@@ -134,6 +199,16 @@ class LinkClient:
         self._tx = 0
         self._rx = 0
         self.hello: HelloR | None = None
+
+    @property
+    def is_open(self) -> bool:
+        """True while the socket is open and authenticated (it may still be dead; a ping finds out)."""
+        return self._sock is not None and self._session_key is not None
+
+    @property
+    def idle_s(self) -> float:
+        """Clock seconds since this connection last sent or received a frame."""
+        return self._clock.now() - self._last_activity_at
 
     # ---- connection ------------------------------------------------------------------------------------------
     def __enter__(self) -> LinkClient:
@@ -161,22 +236,54 @@ class LinkClient:
         """
         self.close()
         self._tx = self._rx = 0
+        self.last_progress = None
         try:
             self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_timeout)
         except OSError as exc:
             raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}") from exc
-        self._sock.settimeout(self._io_timeout)
+        self._last_frame_at = self._last_activity_at = self._clock.now()
         try:
             return self._handshake()
         except LinkError:
             self.close()
             raise
 
-    def _handshake(self) -> HelloR:
+    def open_hello(self) -> HelloR:
+        """Open the connection and do HELLO only, for pairing (``pairing.py``): nothing is authenticated. Same errors as
+        ``connect`` except those about the key. Follow with ``exchange`` and ``close``."""
+        self.close()
+        self._tx = self._rx = 0
+        try:
+            self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_timeout)
+        except OSError as exc:
+            raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}") from exc
+        self._last_frame_at = self._last_activity_at = self._clock.now()
+        try:
+            return self._hello()
+        except LinkError:
+            self.close()
+            raise
+
+    def exchange(self, frame_type: int, payload: bytes) -> Frame:
+        """Send one untagged pre-auth frame and return the console's next frame. An ERR frame is returned, not raised."""
+        if self._session_key is not None:
+            raise RuntimeError("exchange is for pre-auth frames")
+        self._send(frame_type, payload)
+        return self._recv()
+
+    def error_of(self, frame: Frame) -> ConsoleError:
+        """The ``ConsoleError`` an ERR frame stands for (the connection stays as it is)."""
+        try:
+            code, detail = frames.decode_err(frame.payload)
+        except FrameError as exc:
+            raise self._violation(str(exc)) from exc
+        return ConsoleError(code, detail, "connect" if self._session_key is None else "command")
+
+    def _hello(self) -> HelloR:
         self._send(frames.T_HELLO, frames.encode_hello())
         reply = self._recv()
         if reply.type == frames.T_ERR:
-            self._raise_console_error(reply)
+            self._raise_console_error(reply, phase="connect")
         if reply.type != frames.T_HELLO_R:
             raise self._violation("expected HELLO_R")
         try:
@@ -184,16 +291,22 @@ class LinkClient:
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
         self.hello = hello
+        return hello
+
+    def _handshake(self) -> HelloR:
+        hello = self._hello()
         if hello.inert:
             raise LinkInert("the fork reports that it does not match this Luma or console")
         if not hello.paired:
             raise LinkNotPaired("the console holds no key")
         nonce = self._random(auth.NONCE_LEN)
-        self._send(frames.T_AUTH, auth.auth_payload(self._key, hello.nonce, nonce, frames.ROLE_CONTROL))
+        self._send(frames.T_AUTH, auth.auth_payload(self._key, hello.nonce, nonce, self.role))
         answer = self._recv()
         if answer.type == frames.T_ERR:
-            self._raise_console_error(answer)
-        if answer.type != frames.T_AUTH_R or not auth.check_auth_r(self._key, nonce, hello.nonce, answer.payload):
+            self._raise_console_error(answer, phase="connect")
+        if answer.type != frames.T_AUTH_R:
+            raise self._violation(f"expected AUTH_R, got type {answer.type:#x}")
+        if not auth.check_auth_r(self._key, nonce, hello.nonce, answer.payload):
             raise LinkBadKey("the console did not prove it holds the key")
         self._session_key = auth.session_key(self._key, hello.nonce, nonce)
         return hello
@@ -209,20 +322,30 @@ class LinkClient:
             self.close()
             raise LinkLost(f"send failed: {exc.__class__.__name__}") from exc
         self._tx += 1
+        self._last_frame_at = self._last_activity_at = self._clock.now()  # the silence clock counts from a send too
 
-    def _read_exact(self, count: int, deadline: float | None) -> bytes:
+    def _read_exact(self, count: int, deadline: float | None, silence: float) -> bytes:
+        """``count`` bytes. Lost (and closed) when ``deadline`` passes or no frame has arrived for ``silence`` clock seconds."""
         sock = self._sock
         if sock is None:
             raise LinkLost("not connected")
+        poll = max(0.01, min(1.0, silence / 5))
         chunks: list[bytes] = []
         left = count
         while left > 0:
-            if deadline is not None and time.monotonic() > deadline:
+            now = self._clock.now()
+            if deadline is not None and now > deadline:
                 self.close()
                 raise LinkLost("deadline passed")
+            if now - self._last_frame_at > silence:
+                self.close()
+                raise LinkLost(f"no frame for {silence:g} s")
+            sock.settimeout(self._clock.real(poll))
             try:
                 chunk = sock.recv(min(left, 65536))
-            except OSError as exc:  # includes socket.timeout
+            except TimeoutError:
+                continue
+            except OSError as exc:
                 self.close()
                 raise LinkLost(f"receive failed: {exc.__class__.__name__}") from exc
             if not chunk:
@@ -236,24 +359,38 @@ class LinkClient:
         self.close()
         return LinkProtocolError(text)
 
-    def _recv(self, *, allow_data: bool = False, deadline: float | None = None) -> Frame:
-        """Read one frame, check header, tag and sequence. ``DATA`` is returned only when ``allow_data`` is set."""
-        head_raw = self._read_exact(frames.HEADER_LEN, deadline)
-        try:
-            header = frames.decode_header(head_raw)
-            authed = self._session_key is not None
-            rest = self._read_exact(frames.frame_size(header, authed) - frames.HEADER_LEN, deadline)
-            frame = frames.decode_frame(head_raw + rest, key=self._session_key, sender=frames.DIR_CONSOLE)
-        except FrameError as exc:
-            raise self._violation(str(exc)) from exc
-        if frame.seq != self._rx:
-            raise self._violation(f"sequence {frame.seq}, expected {self._rx}")
-        self._rx += 1
-        if frame.type == frames.T_DATA and not allow_data:
-            raise self._violation("DATA outside a transfer")
-        return frame
+    def _recv(self, *, allow_data: bool = False, deadline: float | None = None, silence_s: float | None = None) -> Frame:
+        """Read one frame, check header, tag and sequence. ``DATA`` is returned only when ``allow_data`` is set. A PROGRESS
+        frame is recorded in ``last_progress`` and skipped; one that reports a call over 120 s closes the connection."""
+        silence = self._io_timeout if silence_s is None else silence_s
+        while True:
+            head_raw = self._read_exact(frames.HEADER_LEN, deadline, silence)
+            try:
+                header = frames.decode_header(head_raw)
+                authed = self._session_key is not None
+                rest = self._read_exact(frames.frame_size(header, authed) - frames.HEADER_LEN, deadline, silence)
+                frame = frames.decode_frame(head_raw + rest, key=self._session_key, sender=frames.DIR_CONSOLE)
+            except FrameError as exc:
+                raise self._violation(str(exc)) from exc
+            if frame.seq != self._rx:
+                raise self._violation(f"sequence {frame.seq}, expected {self._rx}")
+            self._rx += 1
+            self._last_frame_at = self._last_activity_at = self._clock.now()
+            if frame.type == frames.T_DATA and not allow_data:
+                raise self._violation("DATA outside a transfer")
+            if frame.type != frames.T_PROGRESS:
+                return frame
+            if self._session_key is None:
+                raise self._violation("PROGRESS before auth")
+            try:
+                self.last_progress = frames.decode_progress(frame.payload)
+            except FrameError as exc:
+                raise self._violation(str(exc)) from exc
+            if self.last_progress.call_seconds > STALL_S:
+                self.close()
+                raise LinkStalled(f"one SD or AM call has run for {self.last_progress.call_seconds} s")
 
-    def _raise_console_error(self, frame: Frame) -> None:
+    def _raise_console_error(self, frame: Frame, phase: str = "command") -> None:
         try:
             code, detail = frames.decode_err(frame.payload)
         except FrameError as exc:
@@ -267,7 +404,7 @@ class LinkClient:
         if code == frames.ErrorCode.INERT:
             self.close()
             raise LinkInert("the fork reports that it is inert")
-        raise ConsoleError(code, detail)
+        raise ConsoleError(code, detail, phase)
 
     # ---- commands --------------------------------------------------------------------------------------------
     def _ok(self, frame_type: int, payload: bytes = b"", flags: int = 0) -> bytes:
@@ -290,6 +427,33 @@ class LinkClient:
             raise self._violation(f"STATUS is {frames.STATUS_LEN} bytes, got {len(payload)}")
         return payload
 
+    def status_info(self) -> frames.Status:
+        """STATUS, parsed (boot count and journal line for op ids, the job and the seconds in its current call)."""
+        try:
+            return frames.decode_status(self.status())
+        except FrameError as exc:
+            raise self._violation(str(exc)) from exc
+
+    def op_query(self, op_id: bytes) -> tuple[frames.OpState, int]:
+        """OP_QUERY: ``(state, error code)``. Allowed while another command of this connection is outstanding."""
+        reply = self._ok(frames.T_OP_QUERY, frames.encode_op_query(op_id))
+        try:
+            return frames.decode_op_reply(reply)
+        except FrameError as exc:
+            raise self._violation(str(exc)) from exc
+
+    def call_s(self, frame_type: int, payload: bytes, *, silence_s: float = LOST_S) -> bytes:
+        """A state-changing command: send it and wait for its reply (which may be deferred behind the worker). PROGRESS
+        frames keep the wait alive; ``silence_s`` without any frame, or a call over 120 s, raises ``LinkLost`` or
+        ``LinkStalled`` with the connection closed. ``ConsoleError`` for an ERR. Returns the OK payload."""
+        self._send(frame_type, payload)
+        reply = self._recv(silence_s=silence_s)
+        if reply.type == frames.T_ERR:
+            self._raise_console_error(reply)
+        if reply.type != frames.T_OK:
+            raise self._violation(f"expected OK, got type {reply.type:#x}")
+        return reply.payload
+
     def shot(
         self,
         screens: int = frames.SCREEN_TOP | frames.SCREEN_BOTTOM,
@@ -309,7 +473,11 @@ class LinkClient:
             raise ValueError("screens must ask for the top and/or the bottom screen (1..3, +4 right eye)")
         if fmt not in (0, 1):
             raise ValueError("format 0 is raw, 1 is JPEG")
-        deadline = time.monotonic() + deadline_s
+        if self.hello is None or self.hello.version != frames.VERSION:
+            raise LinkUnsupported("the console speaks another protocol version than this client (3)")
+        if not self.hello.caps & CAP_RAW_SHOT:
+            raise LinkUnsupported("this fork build has no raw shot (capability bit 1); use the stock screenshot route")
+        deadline = self._clock.now() + deadline_s
         self._send(frames.T_SHOT, frames.encode_shot_request(screens, fmt), frames.SHOT_FLAG_HASH if hashed else 0)
         first = self._recv(deadline=deadline)
         if first.type == frames.T_ERR:
@@ -317,6 +485,10 @@ class LinkClient:
         if first.type != frames.T_OK:
             raise self._violation(f"expected OK after SHOT, got type {first.type:#x}")
         headers = self._parse_headers(first.payload, screens)
+        got = {h.screen for h in headers}
+        for bit, screen in ((frames.SCREEN_TOP, 0), (frames.SCREEN_BOTTOM, 1)):
+            if screens & bit and screen not in got:  # screen 2 (right eye) may be absent in 2D
+                raise self._violation(f"the console left out the image of screen {screen}, which was asked for")
         declared = sum(h.length for h in headers)
         body = self._read_body(declared, deadline)
         return self._finish(headers, body, hashed, deadline)
@@ -358,8 +530,7 @@ class LinkClient:
             frame = self._recv(allow_data=True, deadline=deadline)
             if frame.type == frames.T_ERR:
                 self.close()
-                code, detail = frames.decode_err(frame.payload)
-                raise ConsoleError(code, detail)
+                self._raise_console_error(frame)
             if frame.type != frames.T_DATA:
                 raise self._violation("the shot ended before the declared bytes arrived")
             got += len(frame.payload)
@@ -374,8 +545,7 @@ class LinkClient:
             raise self._violation("DATA after the declared bytes")
         if end.type == frames.T_ERR:
             self.close()
-            code, detail = frames.decode_err(end.payload)
-            raise ConsoleError(code, detail)
+            self._raise_console_error(end)
         if end.type != frames.T_END:
             raise self._violation("expected END after the data")
         try:
@@ -407,3 +577,461 @@ class LinkClient:
         return ShotResult(
             pixels, out_headers, authenticated, bool(end.flags & frames.END_FLAG_LATE_TORN), total
         )
+
+
+# ================================================================================================================ results
+class ResultKind(str, Enum):
+    """The four classes of PLAN 9.3. UNKNOWN is the only one that latches, until a human clears it at the guard."""
+
+    OK = "OK"
+    REFUSED = "REFUSED"
+    FAILED = "FAILED"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class Settled:
+    """A result kind and its proof. ``code`` is a short stable word (``not_received``, ``link_lost``, a console error name
+    in lower case, ``no_reconnect`` ...); ``proof`` says what established it (``op_query:done_ok``, ``boot_count+1``,
+    ``console_reply``); ``message`` is for people. ``reply`` is the console's OK payload when there was one."""
+
+    kind: ResultKind
+    code: str
+    proof: str
+    message: str = ""
+    reply: bytes = b""
+    value: object = None
+
+    @property
+    def latches(self) -> bool:
+        """True for UNKNOWN: the caller must record it in the guard's list, and only a human clears it."""
+        return self.kind is ResultKind.UNKNOWN
+
+
+def _ok(proof: str, message: str = "", reply: bytes = b"") -> Settled:
+    return Settled(ResultKind.OK, "ok", proof, message, reply)
+
+
+def _failed(code: str, proof: str, message: str = "") -> Settled:
+    return Settled(ResultKind.FAILED, code, proof, message)
+
+
+def _refused(code: str, message: str = "") -> Settled:
+    return Settled(ResultKind.REFUSED, code, "nothing_sent", message)
+
+
+def _unknown(code: str, message: str) -> Settled:
+    return Settled(ResultKind.UNKNOWN, code, "none", message)
+
+
+# Errors the console answers, each with the state the PROTOCOL.md section 5 table gives. NOT_PAIRED and INERT mean the link
+# cannot be used at all (REFUSED); a code that is in neither set is not understood, so nothing can be said: UNKNOWN.
+_REFUSING_CODES = frozenset({frames.ErrorCode.NOT_PAIRED, frames.ErrorCode.INERT})
+
+
+def settle_console_error(exc: ConsoleError) -> Settled:
+    """Class of an ERR the console sent as the reply to a command (PLAN 9.3 rows 2 and 5): the reply itself proves what
+    state the console is in, so FAILED with the console's code. A code this build does not know is UNKNOWN."""
+    try:
+        code = frames.ErrorCode(exc.code)
+    except ValueError:
+        return _unknown(f"error_{exc.code}", f"the console answered an error code this client does not know ({exc.code})")
+    if code is frames.ErrorCode.TORN:  # a flag in image headers, never an ERR
+        return _unknown("error_torn", "the console answered ERR TORN, which is not an error code")
+    if code in _REFUSING_CODES:
+        return Settled(ResultKind.REFUSED, code.name.lower(), "console_reply", str(exc))
+    return Settled(ResultKind.FAILED, code.name.lower(), "console_reply", str(exc))
+
+
+def settle_connect_error(exc: LinkError) -> Settled:
+    """Class of a failure to connect: only HELLO and AUTH went out, so nothing on the console changed."""
+    if isinstance(exc, LinkNotPaired):
+        return _refused("not_paired", str(exc))
+    if isinstance(exc, LinkInert):
+        return _refused("inert", str(exc))
+    if isinstance(exc, LinkBadKey):
+        return _refused("bad_key", str(exc))
+    if isinstance(exc, LinkUnsupported):
+        return _refused("unsupported", str(exc))
+    if isinstance(exc, ConsoleError):
+        return settle_console_error(exc)
+    if isinstance(exc, LinkUnreachable):
+        return _failed("unreachable", "nothing_sent", str(exc))
+    return _failed("link_lost", "nothing_sent", str(exc))
+
+
+# ================================================================================================================ the ops
+@dataclass
+class Op:
+    """One state-changing command, as far as settling needs to know it.
+
+    ``check`` is the proof for a command the console says it ``started`` but never finished: True (the change is there)
+    is OK, False (it is not) is FAILED, None (cannot tell) or no ``check`` at all is UNKNOWN. A file write passes
+    FS_HASH of the target, FS_DELETE / FS_MKDIR / FS_RENAME an FS_STAT; an install or a title delete passes none.
+    ``verify`` is the tool's own proof after the console answered OK: it gets the OK as a ``Settled`` and returns the
+    final one (UNKNOWN when it cannot confirm). ``reconnect_s`` is how long to try for a reconnect (30 s; 600 s inside a
+    folder copy; 120 s for REBOOT, which also sets ``reboot``).
+    """
+
+    op_id: bytes
+    name: str
+    frame_type: int
+    role: int = frames.ROLE_CONTROL
+    check: Callable[[Link], bool | None] | None = None
+    verify: Callable[[Link, Settled], Settled] | None = None
+    reconnect_s: float = RECONNECT_S
+    reboot: bool = False
+
+    def __post_init__(self) -> None:
+        if len(self.op_id) != frames.OP_ID_LEN:
+            raise ValueError("an op id is 16 bytes")
+
+    @property
+    def boot_count(self) -> int:
+        """The boot count inside the op id (what the Mac last read in STATUS)."""
+        return int.from_bytes(self.op_id[:4], "little")
+
+
+class _Unsettled(Exception):
+    """Inside ``settle``: the question could not be put to the console (no reconnect in time)."""
+
+
+# ================================================================================================================ the link
+class Link:
+    """The three roles, reconnect, op ids and settling. One thread at a time.
+
+    ``client(role)`` returns a connected, recently-live ``LinkClient`` for the role (it connects on first use and again
+    after a loss). ``run(op, body)`` sends a state-changing command and returns a ``Settled``; a reply that is lost goes
+    to ``settle(op)``. ``read_only(role, fn)`` runs a read-only call and turns a lost reply into FAILED ``link_lost``.
+    """
+
+    def __init__(
+        self,
+        target: LinkTarget,
+        *,
+        clock: Clock = SYSTEM_CLOCK,
+        random_bytes: Callable[[int], bytes] = os.urandom,
+        connect_timeout: float = CONNECT_TIMEOUT_S,
+        io_timeout: float = IO_TIMEOUT_S,
+    ) -> None:
+        self.target = target
+        self.clock = clock
+        self._random = random_bytes
+        self._connect_timeout, self._io_timeout = connect_timeout, io_timeout
+        self._clients: dict[int, LinkClient] = {}
+        self._last_status: frames.Status | None = None
+
+    # ---- roles and reconnect ---------------------------------------------------------------------------------
+    def _new_client(self, role: int) -> LinkClient:
+        return LinkClient(
+            self.target.host, self.target.port, self.target.key, role=role, connect_timeout=self._connect_timeout,
+            io_timeout=self._io_timeout, random_bytes=self._random, clock=self.clock,
+        )  # fmt: skip
+
+    def client(self, role: int = frames.ROLE_CONTROL) -> LinkClient:
+        """A connected client for ``role``. A connection quiet for 20 s is pinged first, and replaced if it is dead, so a
+        state-changing command does not go into a socket the console has already closed. Raises the connect errors of
+        ``LinkClient.connect`` (``LinkUnreachable``, ``LinkNotPaired``, ``LinkInert``, ``LinkBadKey``, ``ConsoleError``
+        BUSY when the role is taken, ``LinkLost``, ``LinkProtocolError``)."""
+        client = self._clients.get(role)
+        if client is not None and client.is_open and client.idle_s > IDLE_PING_S:
+            try:
+                client.ping()
+            except LinkError:
+                client.close()
+        if client is None or not client.is_open:
+            client = self._new_client(role)
+            client.connect()
+            self._clients[role] = client
+        return client
+
+    def close_role(self, role: int) -> None:
+        """Close the connection of one role (safe when it is not open)."""
+        client = self._clients.pop(role, None)
+        if client is not None:
+            client.close()
+
+    def close(self) -> None:
+        """Close all three connections."""
+        for role in list(self._clients):
+            self.close_role(role)
+
+    def __enter__(self) -> Link:
+        return self
+
+    def __exit__(self, *_exc: type[BaseException] | BaseException | TracebackType | None) -> None:
+        self.close()
+
+    def keepalive(self) -> None:
+        """PING every open connection (the console closes one that is silent for 60 s); a dead one is closed and will be
+        reconnected on next use. The server calls this about every 20 s."""
+        for role in list(self._clients):
+            client = self._clients[role]
+            if client.is_open:
+                try:
+                    client.ping()
+                except LinkError:
+                    self.close_role(role)
+
+    # ---- op ids ----------------------------------------------------------------------------------------------
+    def new_op_id(self, *, fresh: bool = False) -> bytes:
+        """Boot count and journal line as the Mac last read them in STATUS, then 8 random bytes. ``fresh`` reads STATUS
+        now (a REBOOT needs the boot count to be today's). Raises the connect errors and ``LinkLost`` when STATUS fails."""
+        if fresh or self._last_status is None:
+            self._last_status = self.client().status_info()
+        return frames.make_op_id(self._last_status.boot_count, self._last_status.journal_line, self._random(8))
+
+    # ---- read-only calls -------------------------------------------------------------------------------------
+    def read_only(self, role: int, call: Callable[[LinkClient], object]) -> Settled:
+        """Run a read-only call (SHOT, FS_LIST, STATUS ...) and class it. A lost reply is FAILED ``link_lost`` (the console
+        did not change); an ERR is FAILED with its code; a failed connect is REFUSED or FAILED as for a command. The result
+        is in ``Settled.value``. Never UNKNOWN for a lost reply (PLAN 9.3 row 3)."""
+        try:
+            client = self.client(role)
+            value = call(client)
+        except ConsoleError as exc:
+            return settle_console_error(exc)
+        except (LinkNotPaired, LinkInert, LinkBadKey, LinkUnreachable) as exc:
+            return settle_connect_error(exc)
+        except (LinkLost, LinkProtocolError) as exc:
+            self.close_role(role)
+            return _failed("link_lost", "read_only", str(exc))
+        return Settled(ResultKind.OK, "ok", "console_reply", value=value)
+
+    # ---- state-changing commands -----------------------------------------------------------------------------
+    def run(self, op: Op, body: bytes) -> Settled:
+        """Send a state-changing command (``body`` starts with the op id) and class the outcome by PLAN 9.3.
+
+        Not connected, not paired or a local problem: REFUSED or FAILED, nothing sent. An ERR: FAILED with the console's code.
+        OK: OK after ``op.verify``. A reply that is lost, stalled or broken: ``settle(op)``.
+        """
+        if body[: frames.OP_ID_LEN] != op.op_id:
+            raise ValueError("the command body must start with the op id")
+        try:
+            client = self.client(op.role)
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        try:
+            reply = client.call_s(op.frame_type, body)
+        except ConsoleError as exc:
+            return settle_console_error(exc)
+        except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
+            return settle_connect_error(exc)
+        except (LinkLost, LinkProtocolError):
+            self.close_role(op.role)
+            return self.settle(op)
+        result = _ok("console_reply", reply=reply)
+        return result if op.verify is None else op.verify(self, result)
+
+    def settle(self, op: Op, *, since: float | None = None) -> Settled:
+        """The lost-reply rules of PLAN 9.3 / PROTOCOL.md 11 as one function: reconnect (within ``op.reconnect_s``), ask
+        OP_QUERY, and class the answer with its proof.
+
+        done ok: OK. done with error, cancelled: FAILED (the line proves it). not seen: FAILED ``not_received``. unknown, or
+        an id older than the ring: UNKNOWN. ``pending``: asked again every second for 60 s, then UNKNOWN. ``started``: wait
+        while the console's STATUS shows a job still running, then ``op.check`` (True OK, False FAILED, else UNKNOWN; no
+        check, as for an install, is UNKNOWN). No reconnect in time: UNKNOWN. A REBOOT is settled by the boot count.
+        The op's own connection is closed first: a command still queued on it is then removed by the console and never
+        runs, which the answer ``not seen`` confirms.
+        """
+        started = self.clock.now() if since is None else since
+        self.close_role(op.role)
+        try:
+            if op.reboot:
+                return self._settle_reboot(op, started)
+            return self._settle_by_query(op, started)
+        except _Unsettled as exc:
+            return _unknown("no_reconnect", str(exc))
+
+    # -- internals of settle
+    def _control(self, deadline: float, what: str) -> LinkClient:
+        """A control connection, trying again every second until ``deadline`` (clock time). A role still held by the dead
+        session (ERR BUSY) is retried too. A console that is not paired, inert or refuses the key can no longer be asked."""
+        while True:
+            try:
+                return self.client(frames.ROLE_CONTROL)
+            except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
+                raise _Unsettled(f"cannot ask the console {what}: {exc}") from exc
+            except ConsoleError as exc:
+                if exc.code != frames.ErrorCode.BUSY:
+                    raise _Unsettled(f"cannot ask the console {what}: {exc}") from exc
+            except (LinkUnreachable, LinkLost, LinkProtocolError):
+                pass
+            if self.clock.now() + POLL_S > deadline:
+                raise _Unsettled(f"no reconnect to ask {what} within {deadline - self.clock.now():.0f} s of the window")
+            self.clock.sleep(POLL_S)
+
+    def _ask(self, op: Op, deadline: float) -> tuple[frames.OpState, int]:
+        """OP_QUERY with reconnects; ``deadline`` bounds the reconnecting."""
+        while True:
+            client = self._control(deadline, f"about {op.name}")
+            try:
+                return client.op_query(op.op_id)
+            except ConsoleError as exc:
+                self.close_role(frames.ROLE_CONTROL)
+                raise _Unsettled(f"the console cannot answer OP_QUERY: {exc}") from exc
+            except (LinkLost, LinkProtocolError):
+                self.close_role(frames.ROLE_CONTROL)
+                self._wait_or_give_up(deadline, op)
+
+    def _wait_or_give_up(self, deadline: float, op: Op) -> None:
+        """After a connection that came up and then failed: wait a second and try again, or give up at the deadline."""
+        if self.clock.now() + POLL_S > deadline:
+            raise _Unsettled(f"the console does not answer about {op.name} before the window ends")
+        self.clock.sleep(POLL_S)
+
+    def _status(self, op: Op, deadline: float) -> frames.Status:
+        while True:
+            client = self._control(deadline, f"about {op.name}")
+            try:
+                status = client.status_info()
+            except ConsoleError as exc:
+                self.close_role(frames.ROLE_CONTROL)
+                raise _Unsettled(f"the console cannot answer STATUS: {exc}") from exc
+            except (LinkLost, LinkProtocolError):
+                self.close_role(frames.ROLE_CONTROL)
+                self._wait_or_give_up(deadline, op)
+                continue
+            self._last_status = status
+            return status
+
+    def _settle_by_query(self, op: Op, started: float) -> Settled:
+        pending_since: float | None = None
+        running_since: float | None = None
+        while True:
+            state, code = self._ask(op, started + op.reconnect_s)
+            if state is frames.OpState.DONE_OK:
+                return _ok("op_query:done_ok", f"{op.name} finished on the console")
+            if state is frames.OpState.DONE_ERROR:
+                return _failed(frames.error_name(code).lower(), "op_query:done_error", f"{op.name} ended with an error")
+            if state is frames.OpState.CANCELLED:
+                return _failed("cancelled", "op_query:cancelled", f"{op.name} was undone or never committed")
+            if state is frames.OpState.NOT_SEEN:
+                return _failed("not_received", "op_query:not_seen", f"the console never received {op.name}")
+            if state is frames.OpState.UNKNOWN:
+                return _unknown("op_unknown", f"the console cannot say what became of {op.name}")
+            if state is frames.OpState.PENDING:
+                pending_since = self.clock.now() if pending_since is None else pending_since
+                if self.clock.now() - pending_since >= PENDING_S:
+                    return _unknown("pending_timeout", f"{op.name} stayed pending for {PENDING_S:g} s")
+                self.clock.sleep(POLL_S)
+                continue
+            # started: still running, or ended without a closing line
+            status = self._status(op, started + op.reconnect_s)
+            if status.job != 0:
+                running_since = self.clock.now() if running_since is None else running_since
+                if status.call_seconds > STALL_S:
+                    return _unknown("stalled", f"{op.name} is inside one SD or AM call of {status.call_seconds} s")
+                if self.clock.now() - running_since > RUNNING_WAIT_MAX_S:
+                    return _unknown("still_running", f"{op.name} was still running after {RUNNING_WAIT_MAX_S:g} s")
+                self.clock.sleep(POLL_S)
+                continue
+            return self._prove_started(op)
+
+    def _prove_started(self, op: Op) -> Settled:
+        if op.check is None:
+            return _unknown("started_no_proof", f"{op.name} began and no read-only call can show how it ended")
+        try:
+            verdict = op.check(self)
+        except LinkError as exc:
+            self.close_role(frames.ROLE_CONTROL)
+            return _unknown("check_failed_to_run", f"the proof for {op.name} could not be read: {exc}")
+        if verdict is True:
+            return _ok("check", f"{op.name} is in place")
+        if verdict is False:
+            return _failed("not_in_place", "check", f"{op.name} began but its result is not there")
+        return _unknown("check_inconclusive", f"the proof for {op.name} could not tell")
+
+    def _settle_reboot(self, op: Op, started: float) -> Settled:
+        """REBOOT: the boot count in STATUS one higher is the proof. The same boot count with a ``not seen``, ``cancelled`` or
+        error answer is FAILED; a higher jump, or no change within the window, is UNKNOWN."""
+        deadline = started + op.reconnect_s
+        while True:
+            status = self._status(op, deadline)
+            if status.boot_count == op.boot_count + 1:
+                return _ok("boot_count+1", "the console restarted")
+            if status.boot_count != op.boot_count:
+                return _unknown("boot_count_jump", f"boot count {status.boot_count} after {op.boot_count}: not provably ours")
+            state, code = self._ask(op, deadline)
+            if state is frames.OpState.NOT_SEEN:
+                return _failed("not_received", "op_query:not_seen", "the console never received REBOOT")
+            if state is frames.OpState.CANCELLED:
+                return _failed("cancelled", "op_query:cancelled", "the reboot was cancelled")
+            if state is frames.OpState.DONE_ERROR:
+                return _failed(frames.error_name(code).lower(), "op_query:done_error", "REBOOT ended with an error")
+            if state is frames.OpState.UNKNOWN:
+                return _unknown("op_unknown", "the console cannot say what became of REBOOT")
+            if self.clock.now() + POLL_S > deadline:
+                return _unknown("no_restart", f"no restart within {op.reconnect_s:g} s")
+            self.clock.sleep(POLL_S)
+
+    # ---- the commands ----------------------------------------------------------------------------------------
+    def reboot(self, force: bool = False) -> Settled:
+        """REBOOT. OK only once the boot count in STATUS is one higher (reconnect within 120 s); the console's own OK is
+        a promise, not a proof. ``RUNNING_TITLE`` without ``force`` while an application runs, ``BUSY`` during a bulk job."""
+        try:
+            op_id = self.new_op_id(fresh=True)
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        op = Op(op_id, "REBOOT", frames.T_REBOOT, reconnect_s=RECONNECT_REBOOT_S, reboot=True,
+                verify=lambda link, _ok: link._reboot_proof(op))  # fmt: skip
+        return self.run(op, frames.encode_reboot(op_id, force))
+
+    def _reboot_proof(self, op: Op) -> Settled:
+        try:
+            return self._settle_reboot(op, self.clock.now())
+        except _Unsettled as exc:
+            return _unknown("no_reconnect", str(exc))
+
+    def arm(self, bits: int, *, disarm: bool = False) -> Settled:
+        """ARM or DISARM (bits 1 input, 2 debugger). ``value`` is the decoded reply: ``((input state, code), (debugger
+        state, code))``. A service that failed (state 3) makes the result FAILED ``arm_failed``."""
+        name, ftype = ("DISARM", frames.T_DISARM) if disarm else ("ARM", frames.T_ARM)
+        try:
+            op_id = self.new_op_id()
+            body = frames.encode_arm(op_id, bits)
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+
+        def verify(_link: Link, ok: Settled) -> Settled:
+            try:
+                states = frames.decode_arm_reply(ok.reply)
+            except FrameError as exc:
+                return _unknown("bad_reply", str(exc))
+            if any(state == 3 for state, _code in states):
+                return Settled(ResultKind.FAILED, "arm_failed", "console_reply", f"{name} failed for a service", ok.reply, states)
+            return Settled(ResultKind.OK, "ok", "console_reply", reply=ok.reply, value=states)
+
+        return self.run(Op(op_id, name, ftype, verify=verify), body)
+
+    def net_release(self, minutes: int) -> Settled:
+        """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply
+        is settled only if the console answers again within 30 s, else UNKNOWN."""
+        try:
+            op_id = self.new_op_id()
+            body = frames.encode_net_release(op_id, minutes)
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        return self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE), body)
+
+    def selftest(self, selector: int, seconds: int, *, role: int = frames.ROLE_CONTROL, check: Callable[[Link], bool | None] | None = None) -> Settled:
+        """SELFTEST (the fake console and debug builds): a fake job of ``seconds``. Used by the tests of the deadlines."""
+        try:
+            op_id = self.new_op_id()
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        return self.run(Op(op_id, "SELFTEST", frames.T_SELFTEST, role=role, check=check),
+                        frames.encode_selftest(op_id, selector, seconds))  # fmt: skip
+
+    def self_remove(self) -> Settled:
+        """SELF_REMOVE on the bulk connection: the module is renamed to ``rosalina.cxi.off``. Settled by OP_QUERY; a
+        ``started`` answer is UNKNOWN (no read-only call shows a rename on the module path)."""
+        try:
+            op_id = self.new_op_id()
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        return self.run(Op(op_id, "SELF_REMOVE", frames.T_SELF_REMOVE, role=frames.ROLE_BULK), op_id)
