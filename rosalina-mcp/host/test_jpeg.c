@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../src/core/crc32.h"
 #include "../src/core/jpeg.h"
@@ -784,6 +785,7 @@ static void test_noise(void)
         }
     }
     expect(enc_img(&im, MJ_Q_BEST, 1u, 0u, 0u, &o, &peak) == 0, "noise at best encodes (guard intact)");
+    expect(peak <= 2048u + 3072u, "noise: peak sink chunk within ucFileBuf + SLACK (2,048 + 3,072)");
     printf("  noise 240x64 best 4:2:0: %u bytes, largest sink chunk %u (state holds %u + slack)\n", o.len, peak, 2048u);
     expect(dec_jpeg(o.p, o.len, &dw, &dh, &dec) == 0 && dw == im.w && dh == im.h, "noise decodes");
     free(dec);
@@ -843,8 +845,54 @@ static void test_params(void)
     (void)im;
 }
 
-int main(void)
+/* Host speed baseline (M8a exit gate, a baseline for H3-2 and not a gate): `test_jpeg --bench`, built by `make bench`.
+ * A 240 x 400 RGB565 frame, each quality, 4:2:0 and 4:4:4, with and without half; ms per frame, mean of REPS. */
+static void bench(void)
 {
+    static const char *const qn[4] = { "low", "medium", "high", "best" };
+    enum { REPS = 40 };
+    Img im;
+    unsigned q, sub, half, r;
+    img_make(&im, 0, PIX_RGB565);
+    printf("bench: 240x400 RGB565, %d frames per case, %s bit-writer\n", (int)REPS,
+#ifdef MCP_JPEG_FORCE32
+           "32"
+#else
+           "native"
+#endif
+    );
+    printf("  quality  sub    half   bytes   ms/frame\n");
+    for (half = 0; half < 2u; half++) {
+        for (sub = 0; sub < 2u; sub++) {
+            for (q = 0; q <= MJ_Q_BEST; q++) {
+                struct timespec t0, t1;
+                Out o;
+                double ms;
+                int rc = 0;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                for (r = 0; r < REPS && rc == 0; r++) {
+                    rc = enc_img(&im, q, sub, half, 16u, &o, NULL);
+                    if (r + 1u < REPS) {
+                        free(o.p);
+                    }
+                }
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / REPS;
+                printf("  %-7s  %s  %-5s  %6u  %8.3f%s\n", qn[q], sub ? "4:2:0" : "4:4:4", half ? "half" : "full", o.len, ms,
+                       rc ? "  ERROR" : "");
+                free(o.p);
+            }
+        }
+    }
+    img_free(&im);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
+        bench();
+        return 0;
+    }
     printf("jpeg: %s bit-writer\n",
 #ifdef MCP_JPEG_FORCE32
            "32"

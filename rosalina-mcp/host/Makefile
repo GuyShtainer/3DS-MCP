@@ -29,7 +29,7 @@ TESTS += test_link test_ops
 # M8a: the JPEG writer over the vendored JPEGENC, once with the host's own bit-writer and once with the 32-bit one the ARM11 takes
 TESTS += test_jpeg test_jpeg32
 
-.PHONY: test clean tsan
+.PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
 	@echo "host tests green"
@@ -88,10 +88,24 @@ $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 
 # M8a. The vendored sources are compiled inside jpeg.c (it includes jpegenc.inl), so they are dependencies too.
 JPEG_SRC := ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/pixfmt.c ../src/core/pixfmt.h ../src/core/crc32.c ../src/core/crc32.h $(wildcard ../src/vendor/jpegenc/*)
+# Nit 12: the native 64-bit bit-writer stores unaligned uint64_t (UBSan "alignment", recovered); the target takes the
+# 32-bit writer, so test_jpeg32 must die on any UB, and test_jpeg only drops the alignment check.
+ifeq ($(SAN),1)
+JPEG_NATIVE_SAN := -fno-sanitize=alignment
+JPEG_32_SAN := -fno-sanitize-recover=undefined
+endif
 $(BUILD)/test_jpeg: test_jpeg.c $(JPEG_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+	$(CC) $(CFLAGS) $(JPEG_NATIVE_SAN) -o $@ test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
 $(BUILD)/test_jpeg32: test_jpeg.c $(JPEG_SRC) | $(BUILD)
-	$(CC) $(CFLAGS) -DMCP_JPEG_FORCE32 -o $@ test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+	$(CC) $(CFLAGS) $(JPEG_32_SAN) -DMCP_JPEG_FORCE32 -o $@ test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+
+# S6: host speed baseline of the JPEG writer, optimised and unsanitised, not part of `test`:
+#   make -C rosalina-mcp/host bench
+bench: test_jpeg.c $(JPEG_SRC) | $(BUILD)
+	$(CC) -std=c11 -O2 -DMCP_SELFTEST -o $(BUILD)/bench_jpeg test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+	$(BUILD)/bench_jpeg --bench
+	$(CC) -std=c11 -O2 -DMCP_SELFTEST -DMCP_JPEG_FORCE32 -o $(BUILD)/bench_jpeg32 test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+	$(BUILD)/bench_jpeg32 --bench
 
 # B1 under ThreadSanitizer: net and worker as two pthreads. PC only; not part of `test` (needs -fsanitize=thread, which
 # the llvm-mingw toolchain on Windows may lack): make -C rosalina-mcp/host tsan CC=clang

@@ -10,7 +10,11 @@
  * Two facts about the vendored code that this file guards:
  *  - In file mode the 2,048-byte ucFileBuf is the last field of JPEGE_IMAGE and the encoder tests for "nearly full" only
  *    after a whole block row entry (an MCU), keeping 512 bytes of headroom. A noisy 4:2:0 MCU can emit more than that,
- *    so the state here puts SLACK bytes right behind ucFileBuf and a guard word behind those; mj_end fails if it moved.
+ *    so the state here puts SLACK bytes right behind ucFileBuf and a guard word behind those; the guard is checked after
+ *    every JPEGAddMCU and in mj_end, and the sink pointer and its context sit ahead of the vendor state, out of reach.
+ *    Bound (M8a review nit 13): every MCU starts below the 1,536-byte high water (2,048 - 512) and a 4:2:0 MCU emits at
+ *    most about 2.5 KB even with 0xFF stuffed on every byte, so the buffer peaks near 4.05 KB, under 2,048 + 3,072 =
+ *    5,120. Measured on noise at best quality: 1,729 (test_jpeg asserts peak <= 5,120).
  *  - On a 32-bit target (INTPTR_MAX == INT32_MAX) the encoder takes the 32-bit bit-writer; the host is 64-bit and takes
  *    the 64-bit one. -DMCP_JPEG_FORCE32 makes the host take the target's path (the test builds both and compares).
  */
@@ -60,14 +64,15 @@ typedef struct {
 } Vendor;
 
 struct McpJpeg {
+    McpJpegSink sink; /* ahead of v on purpose: an overrun of v cannot reach them */
+    void *sink_ctx;
     Vendor v;
     JPEGENCODE enc;
-    McpJpegSink sink;
-    void *sink_ctx;
     uint8_t *work;
     uint8_t *tmp_a; /* half: first input line of a pair, as BGR (width * 3) */
     uint8_t *tmp_b; /* half: scratch for the second */
     uint32_t sink_err;
+    int32_t err; /* the MJ_E_* code that stopped the encode (state 2) */
     uint32_t out_len;
     uint32_t max_chunk;
     uint32_t in_done;
@@ -130,6 +135,7 @@ uint32_t mj_work_bytes(unsigned width, unsigned sub420, unsigned half)
 static int fail(McpJpeg *j, int rc)
 {
     j->state = 2u;
+    j->err = rc;
     return rc;
 }
 
@@ -186,8 +192,13 @@ int mj_begin(McpJpeg **out, McpJpegStore *mem, const McpJpegCfg *cfg)
     j->oh = out_dim(cfg->height, cfg->half);
     j->pw = (j->ow + j->mcu - 1u) / j->mcu * j->mcu;
     pix = j->mcu * j->pw * 3u;
-    j->tmp_a = cfg->work + pix;
-    j->tmp_b = cfg->work + pix + (uint32_t)cfg->width * 3u;
+    if (cfg->half) { /* only then are the two scratch lines inside the work buffer */
+        j->tmp_a = cfg->work + pix;
+        j->tmp_b = cfg->work + pix + (uint32_t)cfg->width * 3u;
+    } else {
+        j->tmp_a = NULL;
+        j->tmp_b = NULL;
+    }
     rc = start(j, j->ow, j->oh, cfg->quality, cfg->sub420);
     if (rc != 0) {
         return rc;
@@ -227,6 +238,9 @@ static int flush_block_row(McpJpeg *j)
         if (JPEGAddMCU(&j->v.img, &j->enc, j->work + x * 3u, (int)stride) != JPEGE_SUCCESS) {
             return j->sink_err ? MJ_E_SINK : MJ_E_ENC;
         }
+        if (j->v.guard != GUARD) { /* an overrun is caught before the next MCU can use damaged state */
+            return MJ_E_ENC;
+        }
     }
     j->row_fill = 0u;
     return j->sink_err ? MJ_E_SINK : 0;
@@ -239,7 +253,7 @@ int mj_feed(McpJpeg *j, const uint8_t *src, uint32_t stride, unsigned lines)
         return MJ_E_PARAM;
     }
     if (j->state != 1u) {
-        return (j->state == 2u && j->sink_err) ? MJ_E_SINK : MJ_E_PARAM;
+        return (j->state == 2u && j->err != 0) ? j->err : MJ_E_PARAM;
     }
     if (stride < j->width * j->bpp || lines > j->in_height - j->in_done) {
         return MJ_E_PARAM;
