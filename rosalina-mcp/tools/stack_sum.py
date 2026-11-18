@@ -36,6 +36,12 @@ INDIRECT = "__indirect_call"
 # external callee that shows up.
 _SVC = (16, "libctru SVC stub (assembly, pushes at most the argument registers)")
 _IPC = (160, "libctru IPC wrapper: command buffer in TLS plus one SVC; small frame (estimate)")
+# The AM wrappers added for the H1a probes (G0 2026-11-18). Read in libctru's source (libctru/source/services/am.c, the
+# same 2.7.1 tree as the pins): each body is `u32 *cmdbuf = getThreadCommandBuffer()`, about five stores into it, one
+# svcSendSyncRequest on amHandle, and a return of cmdbuf[1]. No array or buffer local; the largest are AM_GetTicketList
+# and AM_GetTitleList with four arguments. Such a function pushes at most r4-r8 plus lr (24 B) and one small `sub sp`,
+# so 160 B (the _IPC bound) is far above it.
+_AM = (160, "libctru am.c wrapper: command-buffer pointer, a few stores, one svcSendSyncRequest, no array local")
 _INIT = (320, "libctru service init/exit: srvGetServiceHandle plus a lock (estimate)")
 _LIBC = (96, "newlib string/memory routine, leaf (estimate)")
 ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
@@ -54,6 +60,9 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "mcuHwcInit": _INIT, "mcuHwcExit": _INIT, "MCUHWC_GetBatteryLevel": _IPC, "MCUHWC_ReadRegister": _IPC,
     "amInit": _INIT, "amExit": _INIT, "AM_GetTitleCount": _IPC, "AM_StartCiaInstall": _IPC,
     "AM_CancelCIAInstall": _IPC, "AM_GetPendingTitleList": _IPC,
+    "AM_DeletePendingTitle": _AM, "AM_DeleteTicket": _AM, "AM_DeleteTitle": _AM, "AM_FinishCiaInstall": _AM,
+    "AM_GetTicketCount": _AM, "AM_GetTicketList": _AM, "AM_GetTitleList": _AM,
+    "AM_QueryAvailableExternalTitleDatabase": _AM,
     "srvSetBlockingPolicy": (32, "libctru, sets one flag"),
     "memcpy": _LIBC, "memset": _LIBC, "memmove": _LIBC, "memcmp": _LIBC, "strlen": _LIBC, "strcmp": _LIBC,
     "strncpy": _LIBC, "strcpy": _LIBC, "strnlen": _LIBC,
