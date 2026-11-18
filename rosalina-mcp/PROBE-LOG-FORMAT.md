@@ -29,6 +29,7 @@ The CIA is `/3ds-mcp/link/probe-am.cia`. Lines (`<tag>` is `p1`, `p2`, `p3a`, `p
 | `H1a-11 am p2 step=write res=R bytes=N of=M` / `step=finish res=R` | the full install |
 | `H1a-11 am p2 install_failed write=R cancel=R` | a failed write cancelled the install; part 3 still runs |
 | `H1a-11 am p2 step=delete_title res=R`, `step=delete_ticket res=R` | the delete of the title and its ticket |
+| `H1a-11 am p2 step=finish res=R` (failed) | no cancel follows: `AM_FinishCiaInstall` moves the handle, so none is left to cancel; a pending title may remain, `am-after-boot` removes it |
 | `H1a-11 am p2 result install=R` | part 2's install result (0 = installed and finished) |
 | `H1a-11 am p3a step=start/cancel ...` | part 3 first start and its cancel with no byte written (the H0-8b case) |
 | `H1a-11 am p3 AM refused before the test (first start answered InvalidState): no second start` | the only case with no second start |
