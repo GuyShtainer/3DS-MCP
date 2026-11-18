@@ -1,0 +1,301 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * The fake console end to end: start the fakeconsole binary as a child with --port 0, read the port it prints, and do
+ * HELLO, auth, PING, STATUS and SHOT against it over a real loopback TCP socket, then the strip, split and BAD_FB
+ * variants. Usage: test_fakeconsole <path of the fakeconsole binary>. Exit 1 on a failure, 77 when it cannot start the
+ * child (the test did not run).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "testmac.h"
+#include "../src/core/cmd_shot.h"
+
+#ifdef _WIN32
+#define POPEN _popen
+#define PCLOSE _pclose
+#else
+#define POPEN popen
+#define PCLOSE pclose
+#endif
+
+static int g_failed;
+static unsigned long g_checks;
+
+static void expect(int cond, const char *what)
+{
+    g_checks++;
+    if (!cond) {
+        printf("FAIL %s\n", what);
+        g_failed++;
+    }
+}
+
+static const char *KEY_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+static FILE *start(const char *bin, const char *opts, unsigned *port)
+{
+    char cmd[600];
+    char line[128];
+    FILE *p;
+    size_t i;
+    char inner[560];
+    snprintf(inner, sizeof inner, "\"%s\" --port 0 --once --idle-s 20 --key-hex %s %s 2>&1", bin, KEY_HEX, opts);
+#ifdef _WIN32
+    for (i = 0; inner[i] != '\0' && inner[i] != ' '; i++) {
+        if (inner[i] == '/') {
+            inner[i] = '\\';
+        }
+    }
+    snprintf(cmd, sizeof cmd, "\"%s\"", inner); /* cmd.exe /c strips one outer pair of quotes */
+#else
+    (void)i;
+    snprintf(cmd, sizeof cmd, "%s", inner);
+#endif
+    p = POPEN(cmd, "r");
+    if (p == NULL) {
+        return NULL;
+    }
+    if (fgets(line, sizeof line, p) == NULL || sscanf(line, "port %u", port) != 1 || *port == 0u) {
+        (void)PCLOSE(p);
+        return NULL;
+    }
+    return p;
+}
+
+/* Read exactly n bytes with a 10 s patience. */
+static void dump_child(FILE *p)
+{
+    char line[256];
+    int n = 0;
+    while (n++ < 40 && fgets(line, sizeof line, p) != NULL) {
+        printf("child: %s", line);
+    }
+}
+
+static int recv_n(PxSock s, uint8_t *b, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        long r;
+        if (px_wait_readable(s, 10000u) != 1) {
+            return -1;
+        }
+        r = px_sock_recv(s, b + got, n - got);
+        if (r <= 0) {
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* One console frame, whole (header, payload, tag when keyed), into buf; parsed into f. 0 or -1. */
+static int recv_frame(PxSock s, MacSide *m, uint8_t *buf, size_t cap, RFrame *f)
+{
+    ProtoHeader hh;
+    size_t total;
+    size_t used = 0;
+    if (cap < 16u || recv_n(s, buf, 16u) != 0 || proto_header_decode(buf, &hh) != PROTO_OK) {
+        return -1;
+    }
+    total = proto_frame_size(&hh, m->keyed); /* the tag is there or not by frame type (PROTOCOL.md section 2) */
+    if (total < 16u || total > cap) {
+        return -1;
+    }
+    if (recv_n(s, buf + 16, total - 16u) != 0) {
+        return -1;
+    }
+    if (proto_decode(buf, total, PROTO_DIR_CONSOLE, m->keyed ? m->key : NULL, &m->rx, &f->h, &f->p, &used) != PROTO_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int send_frame(PxSock s, MacSide *m, uint8_t type, uint16_t flags, const uint8_t *p, size_t n)
+{
+    uint8_t buf[PROTO_MAX_FRAME];
+    size_t w = mac_encode(m, buf, sizeof buf, type, flags, p, n);
+    return (w != 0u && px_sock_send(s, buf, w) == (long)w) ? 0 : -1;
+}
+
+static uint8_t g_fb[1u << 16];
+
+static int handshake(PxSock s, MacSide *m, int *paired)
+{
+    RFrame f;
+    uint8_t hello = (uint8_t)PROTO_VERSION;
+    uint8_t auth[49];
+    uint8_t k[32];
+    uint8_t mac[32];
+    HmacCtx c;
+    tm_key(k);
+    if (send_frame(s, m, PT_HELLO, 0, &hello, 1) != 0 || recv_frame(s, m, g_fb, sizeof g_fb, &f) != 0 ||
+        f.h.type != PT_HELLO_R || f.h.len != 31u) {
+        return -1;
+    }
+    *paired = (rd_u16(f.p + 9) & MCP_SF_PAIRED) != 0u;
+    auth[0] = 1;
+    memcpy(auth + 1, TM_NM, 16u);
+    (void)hmac_init(&c, k, 32u);
+    (void)hmac_update(&c, (const uint8_t *)"M3-auth-v1", 10u);
+    (void)hmac_update(&c, f.p + 15, 16u);
+    (void)hmac_update(&c, TM_NM, 16u);
+    (void)hmac_update(&c, auth, 1u);
+    (void)hmac_final(&c, mac);
+    memcpy(auth + 17, mac, 32u);
+    {
+        uint8_t nc[16];
+        memcpy(nc, f.p + 15, 16u);
+        if (send_frame(s, m, PT_AUTH, 0, auth, sizeof auth) != 0 || recv_frame(s, m, g_fb, sizeof g_fb, &f) != 0 ||
+            f.h.type != PT_AUTH_R) {
+            return -1;
+        }
+        (void)hmac_init(&c, k, 32u);
+        (void)hmac_update(&c, (const uint8_t *)"M3-sess-v1", 10u);
+        (void)hmac_update(&c, nc, 16u);
+        (void)hmac_update(&c, TM_NM, 16u);
+        (void)hmac_final(&c, m->key);
+        m->keyed = 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int err;
+    unsigned nscreens;
+    uint8_t flags0;
+    size_t data;
+    uint16_t end_flags;
+    int ended;
+} ShotOut;
+
+static ShotOut shoot(PxSock s, MacSide *m, unsigned scr, uint16_t flags)
+{
+    ShotOut o;
+    RFrame f;
+    uint8_t req[4];
+    static uint8_t buf[PROTO_MAX_FRAME];
+    memset(&o, 0, sizeof o);
+    req[0] = (uint8_t)scr; req[1] = 0; req[2] = 0; req[3] = 1;
+    if (send_frame(s, m, CMD_T_SHOT, flags, req, 4) != 0 || recv_frame(s, m, buf, sizeof buf, &f) != 0) {
+        o.err = -1;
+        return o;
+    }
+    if (f.h.type == PT_ERR) {
+        o.err = (int)rd_u16(f.p);
+        return o;
+    }
+    o.nscreens = f.h.len / SHOT_HDR_LEN;
+    o.flags0 = f.p[8];
+    for (;;) {
+        if (recv_frame(s, m, buf, sizeof buf, &f) != 0) {
+            o.err = -2;
+            return o;
+        }
+        if (f.h.type == PT_DATA) {
+            o.data += f.h.len;
+        } else if (f.h.type == PT_END) {
+            o.end_flags = f.h.flags;
+            o.ended = (rd_u64(f.p) == o.data);
+            return o;
+        } else {
+            o.err = -3;
+            return o;
+        }
+    }
+}
+
+static void run_variant(const char *bin, const char *opts, unsigned scr, uint16_t flags, int want_err, size_t want_data,
+                        uint8_t want_flag, const char *what)
+{
+    unsigned port = 0;
+    FILE *p = start(bin, opts, &port);
+    PxSock s;
+    MacSide m;
+    int paired = 0;
+    ShotOut o;
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    s = px_connect(port);
+    expect(s != PX_NOSOCK, what);
+    if (s == PX_NOSOCK) {
+        (void)PCLOSE(p);
+        return;
+    }
+    mac_init(&m);
+    expect(handshake(s, &m, &paired) == 0 && paired, "handshake with the fake");
+    o = shoot(s, &m, scr, flags);
+    expect(o.err == want_err, what);
+    if (g_failed != 0) {
+        px_close(s);
+        dump_child(p);
+        (void)PCLOSE(p);
+        return;
+    }
+    if (want_err == 0) {
+        expect(o.data == want_data && o.ended && (o.flags0 & want_flag) == want_flag, what);
+    }
+    px_close(s);
+    (void)PCLOSE(p);
+}
+
+int main(int argc, char **argv)
+{
+    const char *bin = (argc > 1) ? argv[1] : "build/fakeconsole";
+    unsigned port = 0;
+    FILE *p;
+    PxSock s;
+    MacSide m;
+    RFrame f;
+    int paired = 0;
+    static uint8_t buf[PROTO_MAX_FRAME];
+    if (px_net_startup() != 0) {
+        printf("test_fakeconsole: no sockets\n");
+        return 77;
+    }
+    p = start(bin, "", &port);
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        return 77;
+    }
+    s = px_connect(port);
+    expect(s != PX_NOSOCK, "connect to the port the fake printed");
+    if (s == PX_NOSOCK) {
+        (void)PCLOSE(p);
+        return 1;
+    }
+    mac_init(&m);
+    expect(handshake(s, &m, &paired) == 0 && paired, "HELLO and auth");
+    expect(send_frame(s, &m, PT_PING, 0, NULL, 0) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK &&
+               f.h.len == 0u, "PING");
+    expect(send_frame(s, &m, PT_STATUS, 0, NULL, 0) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+               f.h.type == PT_OK && f.h.len == CMD_STATUS_LEN && rd_u32(f.p + 26) == 7u, "STATUS (boot count 7)");
+    {
+        ShotOut o = shoot(s, &m, 3, SHOT_END_HASH);
+        expect(o.err == 0 && o.nscreens == 2u && o.data == 345600u && o.ended && (o.end_flags & SHOT_END_HASH) != 0u, "SHOT of both screens");
+    }
+    expect(send_frame(s, &m, PT_PING, 0, NULL, 0) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK,
+           "PING after the shot");
+    expect(send_frame(s, &m, PT_BYE, 0, NULL, 0) == 0, "BYE");
+    px_close(s);
+    if (g_failed != 0) {
+        dump_child(p);
+    }
+    (void)PCLOSE(p);
+
+    run_variant(bin, "--menu", 3, 0, 0, 345600u, SHOT_F_STRIP, "menu open: strip route");
+    run_variant(bin, "--free 1300000", 3, 0, 0, 345600u, SHOT_F_SPLIT, "small free memory: split route");
+    run_variant(bin, "--top-addr 17FFFFFF", 1, 0, MCP_E_BAD_FB, 0, 0, "bad top address: BAD_FB");
+    run_variant(bin, "--top-wide", 1, 0, 0, 384000u, 0, "wide top: 800 lines");
+    run_variant(bin, "--fmt 0 --stride 1024", 2, 0, 0, 320u * 1024u, 0, "RGBA8 with a padded stride");
+
+    if (g_failed != 0) {
+        printf("test_fakeconsole: %d FAILED of %lu checks\n", g_failed, g_checks);
+        return 1;
+    }
+    printf("test_fakeconsole: %lu checks ok\n", g_checks);
+    return 0;
+}

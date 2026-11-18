@@ -1,0 +1,22 @@
+# Mac to console: AUTH, role control (PROTOCOL.md 3.3), no tag
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x07 AUTH
+07
+# seq 1
+01000000
+# len 49
+31000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# role 1 control
+01
+# Mac nonce Nm
+b0b1b2b3b4b5b6b7b8b9babbbcbdbebf
+# HMAC(K, 'M3-auth-v1' || Nc || Nm || role)
+019d53739408670af983b0b54909a5ffb2cbfa4ebd9f2b5d7ad2eec451b99b8d

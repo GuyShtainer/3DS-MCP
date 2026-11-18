@@ -1,0 +1,18 @@
+# Mac to console: HELLO (PROTOCOL.md 3.1), no tag
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x01 HELLO
+01
+# seq 0
+00000000
+# len 1
+01000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# highest protocol version the Mac speaks: 3
+03

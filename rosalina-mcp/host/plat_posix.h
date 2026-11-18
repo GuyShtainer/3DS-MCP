@@ -1,0 +1,79 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Host implementation of the M1s-1 half of src/core/plat.h (screens, memory, time, random, sockets, key) and the
+ * test-side controls of it. Host files only: BSD sockets, or Winsock2 under _WIN32, behind the small shim below.
+ * The file calls of plat.h are plat_mem.c's business; this file does not define them.
+ *
+ * Connections: ids below PX_LOOP_BASE are TCP sockets set with px_conn_set; ids from PX_LOOP_BASE are in-memory
+ * loopbacks the unit tests feed and drain by hand (px_loop_*), so a session can be driven frame by frame.
+ * The synthetic framebuffers live in a 6 MiB VRAM image at SHOT_VRAM_PA; plat_scr_copy of any other address fails.
+ */
+#ifndef MCP_HOST_PLAT_POSIX_H
+#define MCP_HOST_PLAT_POSIX_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../src/core/plat.h"
+
+/* ---- the socket shim ---- */
+typedef long long PxSock; /* -1 = none */
+#define PX_NOSOCK (-1LL)
+int px_net_startup(void); /* 0 or -1; call once before any socket (WSAStartup on Windows, SIGPIPE ignored on POSIX) */
+PxSock px_listen(unsigned port, unsigned *actual_port); /* 127.0.0.1 only; port 0 picks one */
+PxSock px_accept(PxSock listener, uint32_t timeout_ms);  /* PX_NOSOCK on timeout or error */
+PxSock px_connect(unsigned port);                       /* 127.0.0.1 */
+void px_close(PxSock s);
+int px_wait_readable(PxSock s, uint32_t timeout_ms);    /* 1 readable (or closed), 0 timeout, -1 error */
+long px_sock_send(PxSock s, const void *buf, size_t len); /* all of len, blocking; len or -1 */
+long px_sock_recv(PxSock s, void *buf, size_t cap);       /* blocking: bytes, 0 closed, -1 error */
+
+#define PX_CONNS 4
+#define PX_LOOP_BASE 100
+#define PX_LOOPS 2
+void px_conn_set(int conn, PxSock s);
+void px_loop_feed(int conn, const void *p, size_t n); /* bytes "from the Mac" */
+size_t px_loop_take(int conn, void *buf, size_t cap); /* bytes the console sent so far; removes them */
+size_t px_loop_pending(int conn);
+void px_loop_close(int conn);                         /* the peer closed: recv says CLOSED after the bytes */
+
+/* ---- the fake console's world ---- */
+typedef void (*PxCopyHook)(unsigned long copy_index); /* called after each plat_scr_copy; may change px.regs */
+
+typedef struct {
+    PlatFbRegs regs[3];
+    uint8_t *vram; /* SHOT_VRAM_SIZE bytes at SHOT_VRAM_PA */
+    uint64_t free_bytes[3];
+    int menu_open;
+    int arena_fail; /* the next this-many plat_arena_take calls return NULL */
+    int arena_live;
+    unsigned long arena_takes;
+    size_t arena_last;
+    unsigned long flush_calls;
+    unsigned long copy_calls;
+    unsigned long bytes_copied;
+    PxCopyHook hook;
+    int manual_time; /* 1: plat_now_ms returns now_ms and plat_sleep_ms advances it */
+    uint32_t now_ms;
+    uint64_t ticks;
+    uint8_t key[32];
+    int have_key;
+    int key_io_error;
+    uint8_t rnd_queue[64]; /* served first by plat_random */
+    size_t rnd_len;
+    size_t rnd_pos;
+    uint64_t rnd_state;
+    uint8_t rnd_source;
+} PxFake;
+
+extern PxFake px;
+
+void px_fake_reset(void);                 /* frees and re-creates everything; default screens (565, 400/320 lines) */
+void px_random_seed(uint64_t seed);
+void px_random_queue(const uint8_t *p, size_t n);
+/* The colour of the synthetic picture at stored column col, row row of screen: deterministic. */
+void px_pattern(unsigned screen, unsigned col, unsigned row, uint8_t *r, uint8_t *g, uint8_t *b, uint8_t *a);
+/* Paint screen's active buffer (named by px.regs[screen]) in VRAM with the pattern, pad bytes 0xEE. 0, or -1 when the
+ * buffer is not inside the VRAM image. */
+int px_fake_paint(unsigned screen);
+
+#endif

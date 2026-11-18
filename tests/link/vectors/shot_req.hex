@@ -1,0 +1,26 @@
+# Mac to console: SHOT both screens, raw, no END hash, tagged
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x20 SHOT
+20
+# seq 4
+04000000
+# len 4
+04000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# screens 3 = top and bottom
+03
+# format 0 = raw
+00
+# quality 0 (ignored for raw)
+00
+# scale 1
+01
+# tag: first 8 bytes of HMAC(session key, dir 0x4d || header || payload)
+496bc3d3f02c005d
