@@ -142,3 +142,27 @@ def test_manifest_command_line(tmp_path):
     assert cxi._main(argv) == 0
     text = out.read_text(encoding="utf-8")
     assert '"name": "mcp-0"' in text and '"a": 1' in text
+
+
+def test_sf8_manifest_records_where_the_cap_came_from(tmp_path):
+    path = write(tmp_path, make_file())
+    assert cxi.manifest(path, CAP, {}, pins_cap=CAP)["size_cap_source"] == "pins"
+    assert cxi.manifest(path, 99999999, {}, pins_cap=CAP)["size_cap_source"] == "override"
+    assert cxi.manifest(path, CAP, {})["size_cap_source"] == "unknown"
+
+
+def test_sf8_manifest_command_line_reads_the_cap_from_pins(tmp_path):
+    path = write(tmp_path, make_file())
+    pins = tmp_path / "pins.env"
+    pins.write_text(f"LUMA_TAG=v13.4\nSIZE_CAP={CAP} # note\n", encoding="utf-8")
+    out = tmp_path / "MANIFEST.json"
+    assert cxi._main(["manifest", str(path), "--cap", str(CAP), "--out", str(out), "--pins", str(pins)]) == 0
+    assert '"size_cap_source": "pins"' in out.read_text(encoding="utf-8")
+    assert cxi._main(["manifest", str(path), "--cap", str(CAP + 0x200), "--out", str(out), "--pins", str(pins)]) == 0
+    assert '"size_cap_source": "override"' in out.read_text(encoding="utf-8")
+
+
+def test_read_pin_values_handles_quotes_and_comments(tmp_path):
+    pins = tmp_path / "pins.env"
+    pins.write_text("# c\nA=1\nB='D:\\x y'\nC=r68-1 # tail\n", encoding="utf-8")
+    assert cxi.read_pin_values(pins) == {"A": "1", "B": "D:\\x y", "C": "r68-1"}

@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import struct
 import sys
 from dataclasses import dataclass
@@ -154,8 +155,32 @@ def round_up_media(size: int) -> int:
     return -(-size // MEDIA_UNIT) * MEDIA_UNIT
 
 
-def manifest(path: str | Path, cap: int, fields: dict[str, object]) -> dict[str, object]:
+DEFAULT_PINS_FILE = Path(__file__).resolve().parents[2] / "rosalina-mcp" / "pins.env"
+
+
+def read_pin_values(path: str | Path) -> dict[str, str]:
+    """The KEY=VALUE lines of `pins.env` (a value may be single-quoted; a trailing comment is dropped). Raises OSError."""
+    values: dict[str, str] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^([A-Z][A-Z0-9_]*)=(?:'([^']*)'|(\S*))", line)
+        if match:
+            values[match.group(1)] = match.group(2) if match.group(2) is not None else match.group(3)
+    return values
+
+
+def pinned_cap(path: str | Path = DEFAULT_PINS_FILE) -> int | None:
+    """`SIZE_CAP` from `pins.env`, or None when the file or the value cannot be read."""
+    try:
+        return int(read_pin_values(path)["SIZE_CAP"], 0)
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def manifest(path: str | Path, cap: int, fields: dict[str, object], pins_cap: int | None = None) -> dict[str, object]:
     """Return the MANIFEST.json content for the module at `path`: `fields` plus sha256, size, contentSize, title, cap.
+
+    `size_cap_source` says where `cap` came from: "pins" when it equals `pins_cap` (`SIZE_CAP` in pins.env), "override"
+    when `pins_cap` is known and differs (a `SIZE_CAP_OVERRIDE` build), "unknown" when `pins_cap` is None.
 
     Runs `check` first, so a manifest is never made for a file that fails. Keys are fixed by this function; a key in
     `fields` that collides with one of them raises ValueError.
@@ -167,6 +192,7 @@ def manifest(path: str | Path, cap: int, fields: dict[str, object]) -> dict[str,
         "content_size_units": info.content_size,
         "title": info.title.decode("ascii"),
         "size_cap": cap,
+        "size_cap_source": "unknown" if pins_cap is None else ("pins" if pins_cap == cap else "override"),
     }
     clash = sorted(set(own) & set(fields))
     if clash:
@@ -188,6 +214,7 @@ def _main(argv: list[str]) -> int:
     p_manifest.add_argument("file")
     p_manifest.add_argument("--cap", type=lambda v: int(v, 0), required=True)
     p_manifest.add_argument("--out", required=True)
+    p_manifest.add_argument("--pins", default=str(DEFAULT_PINS_FILE), metavar="FILE", help="pins.env to take SIZE_CAP from")
     p_manifest.add_argument("--field", action="append", default=[], metavar="KEY=VALUE", help="a text field to record")
     p_manifest.add_argument("--json-field", action="append", default=[], metavar="KEY=JSON", help="a JSON field to record")
     args = parser.parse_args(argv)
@@ -203,7 +230,7 @@ def _main(argv: list[str]) -> int:
             for item in args.json_field:
                 key, _, value = item.partition("=")
                 fields[key] = json.loads(value)
-            content = manifest(args.file, args.cap, fields)
+            content = manifest(args.file, args.cap, fields, pinned_cap(args.pins))
             Path(args.out).write_text(json.dumps(content, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             print(f"manifest {args.out}: sha256 {content['sha256']} size {content['size']}")
         else:

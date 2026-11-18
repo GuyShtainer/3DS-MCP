@@ -74,7 +74,42 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="print and (on y) merge the sub-agent fence hook into ~/.claude/settings.json")
     hook = sub.add_parser("hook", help="Claude Code hook entry points (stdlib only; reads JSON on stdin)")
     hook.add_argument("event", choices=["pretooluse"])
+    _add_rosalina(sub)
     return parser
+
+
+def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    """The `rosalina install | check` sub-commands (PLAN section 3.2 of the Rosalina-MCP phase)."""
+    from threeds_mcp.rosalina.install import NEXT_STEPS
+
+    rosalina = sub.add_parser("rosalina", help="install the Rosalina-MCP module on the SD card, or check the Luma version")
+    rsub = rosalina.add_subparsers(dest="rosalina_cmd", required=True)
+    install = rsub.add_parser(
+        "install", formatter_class=argparse.RawDescriptionHelpFormatter,
+        help="put the module on the SD card (once per build)",
+        description="Check the build file, check the card for leftovers, copy to rosalina.cxi.new, read it back,\n"
+                    "swap by delete then rename, report the three names, and write the link key if the card has none.\n"
+                    "Stops at the first failure with exit code 1.",
+        epilog=NEXT_STEPS)
+    where = install.add_mutually_exclusive_group(required=True)
+    where.add_argument("--sd", metavar="MOUNT", help="where the card is mounted")
+    where.add_argument("--ftp", metavar="HOST:PORT", help="the console's ftpd")
+    install.add_argument("--keep", action="append", default=[], metavar="NAME",
+                         help="let this leftover file pass (repeatable), after reading what it does")
+    install.add_argument("--drill", action="store_true",
+                         help="install only the NCCX drill file (rosalina-drill.cxi); no key is written")
+    install.add_argument("--key-over-ftp", action="store_true",
+                         help="with --ftp, also write the link key; this SENDS THE KEY IN CLEAR over the Wi-Fi. "
+                              "Without it an --ftp install writes no key (use --sd once)")
+    install.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with rosalina.cxi and MANIFEST.json "
+                         "(default: rosalina-mcp/out)")
+    check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
+                                          "also the three-name report")
+    cwhere = check.add_mutually_exclusive_group()
+    cwhere.add_argument("--sd", metavar="MOUNT", help="where the card is mounted")
+    cwhere.add_argument("--ftp", metavar="HOST:PORT", help="the console's ftpd")
+    check.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with the MANIFEST.json to compare the "
+                       "card's rosalina.cxi with (default: rosalina-mcp/out)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -84,6 +119,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from threeds_mcp.fence.hook import main as hook_main  # late: keeps the hook fast
 
         return hook_main()
+    if args.command == "rosalina":
+        return _rosalina(args)
     if args.command == "setup" and args.claude_code:
         from threeds_mcp.fence.setup import run_setup
 
@@ -145,6 +182,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 1
+
+
+def _rosalina(args: argparse.Namespace) -> int:
+    """Run `rosalina install` or `rosalina check`."""
+    if args.rosalina_cmd == "install":
+        from threeds_mcp.rosalina.install import run_install
+
+        return run_install(args, sys.stdout, sys.stderr)
+    from threeds_mcp.rosalina.check import run_check
+
+    try:
+        host: str | None = resolve_host(args.host)
+    except ConfigError:
+        host = None
+    return run_check(args, sys.stdout, sys.stderr, host)
 
 
 def _stop(host: str, port: int) -> int:
