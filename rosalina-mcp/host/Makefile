@@ -26,6 +26,9 @@ TESTS += test_pixfmt test_session test_shot test_fakeconsole
 # M1b-1: pairing, roles, link commands, the sleep machine
 TESTS += test_link test_ops
 
+# M8a: the JPEG writer over the vendored JPEGENC, once with the host's own bit-writer and once with the 32-bit one the ARM11 takes
+TESTS += test_jpeg test_jpeg32
+
 .PHONY: test clean tsan
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
@@ -82,6 +85,13 @@ $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+
+# M8a. The vendored sources are compiled inside jpeg.c (it includes jpegenc.inl), so they are dependencies too.
+JPEG_SRC := ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/pixfmt.c ../src/core/pixfmt.h ../src/core/crc32.c ../src/core/crc32.h $(wildcard ../src/vendor/jpegenc/*)
+$(BUILD)/test_jpeg: test_jpeg.c $(JPEG_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+$(BUILD)/test_jpeg32: test_jpeg.c $(JPEG_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_JPEG_FORCE32 -o $@ test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
 
 # B1 under ThreadSanitizer: net and worker as two pthreads. PC only; not part of `test` (needs -fsanitize=thread, which
 # the llvm-mingw toolchain on Windows may lack): make -C rosalina-mcp/host tsan CC=clang

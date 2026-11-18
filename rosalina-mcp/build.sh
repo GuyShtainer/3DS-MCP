@@ -127,6 +127,11 @@ do_build() {
         fi
     fi
     python3 -m threeds_mcp.rosalina.cxi check "$BASE" --cap "$SIZE_CAP"
+    # M8a: what the JPEG writer costs (object size), and whether the linker kept it (nothing calls it before M8b)
+    if [ "$STOCK" = 0 ] && [ -f "$SM/rosalina/build/jpeg.o" ]; then
+        arm-none-eabi-size "$SM/rosalina/build/jpeg.o"
+        if arm-none-eabi-nm "$SM/rosalina/rosalina.elf" | grep -q ' JPEGEncodeBegin$'; then echo "jpeg: linked into rosalina.elf"; else echo "jpeg: not linked (unreferenced, dropped by the linker)"; fi
+    fi
     modules='{}'
     if [ "$STOCK" = 1 ]; then
         for m in loader sm pm pxi; do make -C "$SM/$m" clean; make -C "$SM/$m" all; done
