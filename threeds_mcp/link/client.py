@@ -421,9 +421,9 @@ class LinkClient:
         self._ok(frames.T_PING)
 
     def status(self) -> bytes:
-        """STATUS: the raw payload, 72 bytes (layout in ``cmd.h``) or 82 with the proposed tail."""
+        """STATUS: the raw payload, 72 bytes (layout in ``cmd.h``)."""
         payload = self._ok(frames.T_STATUS)
-        if len(payload) not in (frames.STATUS_LEN, frames.STATUS_EXT_LEN):
+        if len(payload) not in frames.status_lengths():
             raise self._violation(f"STATUS is {frames.STATUS_LEN} bytes, got {len(payload)}")
         return payload
 
@@ -681,6 +681,7 @@ class Op:
     verify: Callable[[Link, Settled], Settled] | None = None
     reconnect_s: float = RECONNECT_S
     reboot: bool = False
+    budget_end: float | None = None  # clock time by which the caller's budget ends; settle never runs past it (review M9 S3)
 
     def __post_init__(self) -> None:
         if len(self.op_id) != frames.OP_ID_LEN:
@@ -690,6 +691,10 @@ class Op:
     def boot_count(self) -> int:
         """The boot count inside the op id (what the Mac last read in STATUS)."""
         return int.from_bytes(self.op_id[:4], "little")
+
+
+class _OutOfBudget(Exception):
+    """Inside ``settle``: the caller's budget ended while a poll loop was still waiting."""
 
 
 class _Unsettled(Exception):
@@ -846,7 +851,24 @@ class Link:
                 return self._settle_reboot(op, started)
             return self._settle_by_query(op, started)
         except _Unsettled as exc:
-            return _unknown("no_reconnect", str(exc))
+            return _unknown("no_reconnect_in_budget" if self._clipped(op, started) else "no_reconnect", str(exc))
+        except _OutOfBudget as exc:
+            return _unknown("no_reconnect_in_budget", str(exc))
+
+    @staticmethod
+    def _window_end(op: Op, started: float) -> float:
+        """Clock time at which the reconnecting stops: ``op.reconnect_s`` after the loss, cut at the caller's budget."""
+        end = started + op.reconnect_s
+        return end if op.budget_end is None else min(end, op.budget_end)
+
+    def _clipped(self, op: Op, started: float) -> bool:
+        """True when the window was cut by the caller's budget and that cut is what ended the wait."""
+        return op.budget_end is not None and op.budget_end < started + op.reconnect_s and self.clock.now() + POLL_S > op.budget_end
+
+    def _check_budget(self, op: Op) -> None:
+        """Inside a settle loop: stop (UNKNOWN, never weaker) when the caller's budget has no room for another poll."""
+        if op.budget_end is not None and self.clock.now() + POLL_S > op.budget_end:
+            raise _OutOfBudget(f"{op.name} is not settled and the tool's time is used up")
 
     # -- internals of settle
     def _control(self, deadline: float, what: str) -> LinkClient:
@@ -904,7 +926,7 @@ class Link:
         pending_since: float | None = None
         running_since: float | None = None
         while True:
-            state, code = self._ask(op, started + op.reconnect_s)
+            state, code = self._ask(op, self._window_end(op, started))
             if state is frames.OpState.DONE_OK:
                 return _ok("op_query:done_ok", f"{op.name} finished on the console")
             if state is frames.OpState.DONE_ERROR:
@@ -919,16 +941,18 @@ class Link:
                 pending_since = self.clock.now() if pending_since is None else pending_since
                 if self.clock.now() - pending_since >= PENDING_S:
                     return _unknown("pending_timeout", f"{op.name} stayed pending for {PENDING_S:g} s")
+                self._check_budget(op)
                 self.clock.sleep(POLL_S)
                 continue
             # started: still running, or ended without a closing line
-            status = self._status(op, started + op.reconnect_s)
+            status = self._status(op, self._window_end(op, started))
             if status.job != 0:
                 running_since = self.clock.now() if running_since is None else running_since
                 if status.call_seconds > STALL_S:
                     return _unknown("stalled", f"{op.name} is inside one SD or AM call of {status.call_seconds} s")
                 if self.clock.now() - running_since > RUNNING_WAIT_MAX_S:
                     return _unknown("still_running", f"{op.name} was still running after {RUNNING_WAIT_MAX_S:g} s")
+                self._check_budget(op)
                 self.clock.sleep(POLL_S)
                 continue
             return self._prove_started(op)
@@ -950,7 +974,7 @@ class Link:
     def _settle_reboot(self, op: Op, started: float) -> Settled:
         """REBOOT: the boot count in STATUS one higher is the proof. The same boot count with a ``not seen``, ``cancelled`` or
         error answer is FAILED; a higher jump, or no change within the window, is UNKNOWN."""
-        deadline = started + op.reconnect_s
+        deadline = self._window_end(op, started)
         while True:
             status = self._status(op, deadline)
             if status.boot_count == op.boot_count + 1:
@@ -1011,9 +1035,11 @@ class Link:
 
         return self.run(Op(op_id, name, ftype, verify=verify), body)
 
-    def net_release(self, minutes: int) -> Settled:
+    def net_release(self, minutes: int, budget_s: float | None = None) -> Settled:
         """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply
-        is settled only if the console answers again within 30 s, else UNKNOWN."""
+        is settled only if the console answers again within the minutes plus 60 s, else UNKNOWN. ``budget_s`` is the time the
+        caller has left: the settle never runs past it and ends UNKNOWN ``no_reconnect_in_budget`` (earlier than PROTOCOL.md
+        11, never weaker; a thread cannot be cut by the gate's deadline)."""
         try:
             op_id = self.new_op_id()
             body = frames.encode_net_release(op_id, minutes)
@@ -1022,47 +1048,85 @@ class Link:
         except FrameError as exc:
             return _refused("bad_request", str(exc))
         # The console is away for the whole time: a lost reply is settled at the first reconnect after it (PROTOCOL.md 11).
-        return self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE, reconnect_s=minutes * 60.0 + 60.0), body)
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+        return self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE, reconnect_s=minutes * 60.0 + 60.0, budget_end=budget_end), body)
 
-    def quiet(self, milliseconds: int) -> Settled:
+    def quiet(self, milliseconds: int, budget_s: float | None = None) -> Settled:
         """QUIET: the stream stops and bulk jobs pause for ``milliseconds`` (0 ends it, at most one hour)."""
-        return self._set_timer("QUIET", frames.T_QUIET, frames.encode_quiet, milliseconds)
+        return self._set_timer("QUIET", frames.T_QUIET, frames.encode_quiet, milliseconds, budget_s)
 
-    def keep_awake(self, minutes: int) -> Settled:
+    def keep_awake(self, minutes: int, budget_s: float | None = None) -> Settled:
         """KEEP_AWAKE: the console does not sleep for ``minutes`` (0 ends it, at most 30 per call)."""
-        return self._set_timer("KEEP_AWAKE", frames.T_KEEP_AWAKE, frames.encode_keep_awake, minutes)
+        return self._set_timer("KEEP_AWAKE", frames.T_KEEP_AWAKE, frames.encode_keep_awake, minutes, budget_s)
 
-    def _set_timer(self, name: str, frame_type: int, encode: Callable[[int], bytes], value: int) -> Settled:
+    def _set_timer(self, name: str, frame_type: int, encode: Callable[[int], bytes], value: int, budget_s: float | None = None) -> Settled:
         """A timer command has no op id, so OP_QUERY cannot settle a lost reply. Setting the same timer again is safe: it
-        ends in the state asked for. So a lost reply is answered by one reconnect (within ``RECONNECT_S``) and one resend;
-        the second OK is the proof. Anything else is UNKNOWN: this client cannot show what the console holds."""
+        ends in the state asked for. So a lost reply is answered by one reconnect (within ``RECONNECT_S`` of the loss) and
+        one resend; the second OK is the proof. Once the reply is lost nothing but that OK may be answered: BUSY on the
+        reconnect (the dead session still holds the role) is retried, and every other error, a not-paired, inert or bad-key
+        answer, a second loss or the end of ``budget_s`` is UNKNOWN (review M9 B1, S3). Before any loss the usual classes
+        stand: the command either was not sent or the console's reply proves what happened."""
         try:
             body = encode(value)
         except FrameError as exc:
             return _refused("bad_request", str(exc))
-        deadline = self.clock.now() + RECONNECT_S
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+        deadline = 0.0  # set at the loss: RECONNECT_S from then, cut at the budget
         lost = False
         while True:
+            silence = LOST_S
+            if budget_end is not None:
+                silence = min(LOST_S, budget_end - self.clock.now())
+                if silence <= 0:
+                    if not lost:
+                        return _refused("no_budget", f"{name} was not sent: the tool's time is used up")
+                    return _unknown("no_reconnect_in_budget", f"{name} lost its reply and the tool's time is used up")
             try:
-                reply = self.client().call_s(frame_type, body)
+                client = self.client()
             except ConsoleError as exc:
-                return settle_console_error(exc)
-            except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
-                return settle_connect_error(exc)
-            except (LinkLost, LinkProtocolError):
+                if not lost:
+                    return settle_console_error(exc)
+                if exc.code != frames.ErrorCode.BUSY:
+                    return _unknown("reconnect_error", f"{name} lost its reply and the console then answered: {exc}")
                 self.close_role(frames.ROLE_CONTROL)
-                if lost:  # the resend was lost as well
-                    return _unknown("reply_lost_twice", f"{name} was sent twice and no reply came back")
-                lost = True
-                continue
-            except LinkError as exc:  # no connection (again)
+            except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
                 if not lost:
                     return settle_connect_error(exc)
-                if self.clock.now() + POLL_S > deadline:
-                    return _unknown("no_reconnect", f"{name} lost its reply and the console did not answer within {RECONNECT_S:g} s")
-                self.clock.sleep(POLL_S)
-                continue
-            return _ok("resent_ok" if lost else "console_reply", reply=reply)
+                return _unknown("reconnect_refused", f"{name} lost its reply and the console can no longer be asked: {exc}")
+            except (LinkLost, LinkProtocolError, LinkError) as exc:
+                if not lost:
+                    return settle_connect_error(exc)
+            else:
+                try:
+                    reply = client.call_s(frame_type, body, silence_s=silence)
+                except ConsoleError as exc:
+                    if not lost:
+                        return settle_console_error(exc)
+                    self.close_role(frames.ROLE_CONTROL)
+                    return _unknown("resend_error", f"{name} lost its reply and the resend was answered: {exc}")
+                except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
+                    if not lost:
+                        return settle_connect_error(exc)
+                    return _unknown("reconnect_refused", f"{name} lost its reply and the console can no longer be asked: {exc}")
+                except (LinkLost, LinkProtocolError):
+                    self.close_role(frames.ROLE_CONTROL)
+                    if lost:  # the resend was lost as well
+                        return _unknown("reply_lost_twice", f"{name} was sent twice and no reply came back")
+                    lost = True
+                    deadline = self.clock.now() + RECONNECT_S
+                    if budget_end is not None:
+                        deadline = min(deadline, budget_end)
+                    continue
+                except LinkError as exc:
+                    if not lost:
+                        return settle_connect_error(exc)
+                    return _unknown("resend_error", f"{name} lost its reply and the resend failed: {exc}")
+                return _ok("resent_ok" if lost else "console_reply", reply=reply)
+            # no connection (again) after the loss, or BUSY: wait and try again until the window ends
+            if self.clock.now() + POLL_S > deadline:
+                code = "no_reconnect_in_budget" if budget_end is not None and deadline == budget_end else "no_reconnect"
+                return _unknown(code, f"{name} lost its reply and the console did not answer within {RECONNECT_S:g} s")
+            self.clock.sleep(POLL_S)
 
     def selftest(self, selector: int, seconds: int, *, role: int = frames.ROLE_CONTROL, check: Callable[[Link], bool | None] | None = None) -> Settled:
         """SELFTEST (the fake console and debug builds): a fake job of ``seconds``. Used by the tests of the deadlines."""

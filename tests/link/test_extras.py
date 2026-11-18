@@ -2,6 +2,7 @@
 fast clock. Every tool ends OK, REFUSED, FAILED or UNKNOWN, and an UNKNOWN latches. Throwaway keys, loopback addresses."""
 
 import struct
+import time
 
 import pytest
 
@@ -13,6 +14,12 @@ from threeds_mcp.link import frames
 pytestmark = pytest.mark.anyio
 
 MB = 1024 * 1024
+
+
+@pytest.fixture(autouse=True)
+def proposed_tail_on(monkeypatch):
+    """The 82-byte tail is off in the default build (review M9 S1); these tests turn it on, the ones for the default say so."""
+    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", True)
 
 
 def ext_status(battery=80, charger=0, sd_free=4096 * MB, flags=0, boot=5) -> bytes:
@@ -31,10 +38,23 @@ def test_status_tail_decodes_and_the_short_form_has_no_readings():
     full = frames.decode_status(ext_status(battery=55, charger=1, sd_free=7 * MB))
     assert (full.battery_pct, full.charger, full.sd_free) == (55, True, 7 * MB)
     assert frames.decode_status(ext_status(battery=0xFF)).battery_pct is None  # 0xFF: not readable
+    assert frames.decode_status(ext_status(charger=0xFF)).charger is None  # S2: 0xFF is not "on charger"
+    assert frames.decode_status(ext_status(charger=0)).charger is False
+    assert frames.decode_status(ext_status(sd_free=0xFFFFFFFFFFFFFFFF)).sd_free is None  # nit 3: all ones is not read
+    assert frames.decode_status(ext_status(sd_free=0)).sd_free == 0
+    with pytest.raises(frames.FrameError):
+        frames.decode_status(ext_status(charger=2))  # any other charger value is a protocol violation
     short = frames.decode_status(status_payload())
     assert (short.battery_pct, short.charger, short.sd_free) == (None, None, None)
     with pytest.raises(frames.FrameError):
         frames.decode_status(bytes(77))
+
+
+def test_default_build_does_not_read_the_82_byte_tail(monkeypatch):
+    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", False)
+    with pytest.raises(frames.FrameError):
+        frames.decode_status(ext_status())
+    assert frames.decode_status(status_payload()).battery_pct is None
 
 
 def test_timer_payloads_and_limits():
@@ -57,16 +77,31 @@ async def test_preflight_go(make, isolated_env):
     [
         (ext_status(battery=29), "battery_low"),
         (ext_status(battery=0xFF), "battery_unreadable"),
+        (ext_status(battery=10, charger=0xFF), "battery_unreadable"),  # S2: an unread charger must not turn a low battery into go
+        (ext_status(sd_free=0xFFFFFFFFFFFFFFFF), "sd_unreadable"),
         (ext_status(sd_free=256 * MB - 1), "sd_low"),
         (ext_status(flags=1 << 1), "link_inert"),
         (ext_status(flags=1 << 2), "link_paused"),
-        (status_payload(), "battery_unreadable"),  # the 72-byte STATUS of today's fork: no evidence, no go
+        (status_payload(), "battery_not_reported"),  # the 72-byte STATUS of today's fork: no evidence, no go
     ],
 )
 async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payload, word):
     rig = rig_for(make(status_scenario(payload)), isolated_env)
     text = await rig.text("n3ds_preflight")
     assert text.startswith("REFUSED no_go") and word in text, text
+
+
+async def test_preflight_with_the_default_build_and_an_82_byte_status_is_not_a_go(make, isolated_env, monkeypatch):
+    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", False)
+    rig = rig_for(make(status_scenario(ext_status())), isolated_env)
+    assert not (await rig.text("n3ds_preflight")).startswith("OK")
+
+
+async def test_preflight_72_byte_status_with_the_default_build_is_no_go(make, isolated_env, monkeypatch):
+    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", False)
+    rig = rig_for(make(status_scenario(status_payload())), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith("REFUSED no_go") and "battery_not_reported" in text and "sd_unreadable" in text, text
 
 
 @pytest.mark.parametrize("payload", [ext_status(battery=30, sd_free=256 * MB), ext_status(battery=3, charger=1)])
@@ -171,6 +206,77 @@ async def test_lost_reply_and_no_reconnect_is_unknown(make, isolated_env):
     assert "UNKNOWN link_unsettled" in text and text.startswith("LATCH SET"), text
 
 
+def lose_then(second, console_box, *, busy=0):
+    """First connection: the command is read and the reply never comes. Later ones: ``second(conn, frame)``. ``busy`` AUTHs
+    after the loss get ERR BUSY (the dead session still holds the role)."""
+    seen = []
+
+    def handle(conn: Conn, frame):
+        seen.append(conn.index)
+        if len(seen) == 1:
+            console_box[0].busy_auths = busy
+            raise ConnectionError
+        second(conn, frame)
+
+    return seen, lambda conn: conn.serve({frames.T_QUIET: handle, frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+
+
+async def test_lost_reply_then_busy_on_reconnect_then_ok_is_resent_ok(make, isolated_env):
+    box = []
+    seen, scenario = lose_then(lambda c, f: c.ok(), box, busy=3)
+    box.append(make(scenario))
+    rig = rig_for(box[0], isolated_env)
+    text = await rig.text("n3ds_quiet", seconds=5)
+    assert text.startswith("OK") and "resent_ok" in text and len(seen) == 2, text  # B1: BUSY is retried, not FAILED
+
+
+async def test_lost_reply_then_inert_is_unknown_and_latches(make, isolated_env):
+    box = []
+    seen, scenario = lose_then(lambda c, f: c.err(frames.ErrorCode.INERT), box)
+    box.append(make(scenario))
+    rig = rig_for(box[0], isolated_env)
+    text = await rig.text("n3ds_quiet", seconds=5)
+    assert "UNKNOWN link_unsettled" in text and text.startswith("LATCH SET") and "reconnect_refused" in text, text
+
+
+async def test_lost_reply_then_another_console_error_is_unknown_and_latches(make, isolated_env):
+    box = []
+    seen, scenario = lose_then(lambda c, f: c.err(frames.ErrorCode.TOO_BIG, 5), box)
+    box.append(make(scenario))
+    text = await rig_for(box[0], isolated_env).text("n3ds_quiet", seconds=5)
+    assert "UNKNOWN link_unsettled" in text and text.startswith("LATCH SET"), text  # not FAILED: the first send may have run
+
+
+async def test_lost_reply_then_not_paired_on_reconnect_is_unknown(make, isolated_env):
+    box = []
+    seen, scenario = lose_then(lambda c, f: c.err(frames.ErrorCode.NOT_PAIRED), box)
+    box.append(make(scenario))
+    text = await rig_for(box[0], isolated_env).text("n3ds_quiet", seconds=5)
+    assert "UNKNOWN link_unsettled" in text and text.startswith("LATCH SET"), text  # not REFUSED nothing_sent
+
+
+async def test_timer_60_s_of_silence_then_reconnect_is_ok_with_the_window_counted_from_the_loss(make, isolated_env):
+    box = []
+
+    seen = []
+
+    def handle(conn: Conn, frame):
+        seen.append(conn.index)
+        if len(seen) == 1:
+            box[0].busy_auths = 5  # five more clock seconds of BUSY after the 60 s of silence
+            time.sleep(3)  # silent for longer than LOST_S (60 clock s = 0.3 s of real time)
+            raise ConnectionError
+        conn.ok()
+
+    box.append(make(lambda conn: conn.serve({frames.T_QUIET: handle, frames.T_STATUS: lambda c, f: c.ok(status_payload())})))
+    rig = rig_for(box[0], isolated_env)
+    clock = link.Clock(SCALE)
+    start = clock.now()
+    text = await rig.text("n3ds_quiet", seconds=5)
+    assert text.startswith("OK") and "resent_ok" in text, text
+    assert clock.now() - start >= link.LOST_S  # the 30 s reconnect window did not start before the loss
+
+
 # ---- n3ds_net_release -----------------------------------------------------------------------------------------------
 def release_scenario(seen, *, reply="ok", op_state=None, err=None, back=True):
     """NET_RELEASE: ``reply`` ok / lost; after it the console is away (no connection) unless ``back``, then OP_QUERY answers
@@ -257,9 +363,21 @@ async def test_missing_capability_bit_is_refused(make, isolated_env, tool):
 
 
 # ---- the real console core (fakeconsole): byte layouts and its own limits -----------------------------------------------
-def test_budget_of_net_release_is_capped_under_the_lease():
-    from threeds_mcp.server.linktools import NET_RELEASE_BUDGET_CAP_S, _net_release_budget
+async def test_net_release_60_never_back_is_unknown_inside_the_1800_s_budget(make, isolated_env):
+    rig = rig_for(make(release_scenario([], reply="lost", back=False)), isolated_env)
+    clock = link.Clock(SCALE)
+    start = clock.now()
+    text = await rig.text("n3ds_net_release", minutes=60)
+    elapsed = clock.now() - start
+    assert "UNKNOWN link_unsettled" in text and "no_reconnect_in_budget" in text and text.startswith("LATCH SET"), text
+    assert elapsed < 1800, elapsed  # the protocol window is 3,660 s; the tool's budget ends it first, as UNKNOWN (S3)
+    assert elapsed > 1500, elapsed
 
+
+def test_budgets_of_the_link_tools_hold_the_worst_case():
+    from threeds_mcp.server.linktools import NET_RELEASE_BUDGET_CAP_S, TIMER_BUDGET, _net_release_budget
+
+    assert TIMER_BUDGET.deadline_s >= 2 * link.LOST_S + link.RECONNECT_S  # two silent calls and the reconnect between
     assert _net_release_budget({"minutes": 1}).deadline_s == 60 + 60 + 45
     assert _net_release_budget({"minutes": 60}).deadline_s == NET_RELEASE_BUDGET_CAP_S
     assert _net_release_budget({"minutes": "x"}).deadline_s == 105  # a bad argument is refused later, by the tool

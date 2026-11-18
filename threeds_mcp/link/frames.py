@@ -78,6 +78,16 @@ IMAGE_FLAG_SPLIT = 0x10
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
 STATUS_LEN = 72
 STATUS_EXT_LEN = 82  # STATUS_LEN plus the proposed battery / charger / SD-free tail
+# The 82-byte tail is only a Mac-side proposal: no contract (PROTOCOL.md 8, cmd.h) holds its offsets yet (review M9 S1). It
+# stays off by default, so no merged build reads those bytes as a battery; only tests turn it on. Lane v33 owns the real table.
+ACCEPT_PROPOSED_TAIL = False
+CHARGER_UNREAD = 0xFF  # PROTOCOL.md 8: 0xFF when the service is not readable; 0 and 1 are the readings
+SD_FREE_UNREAD = 0xFFFFFFFFFFFFFFFF  # all ones: the card's free space was not read
+
+
+def status_lengths() -> tuple[int, ...]:
+    """The STATUS payload lengths this build accepts: 72, and 82 only while ``ACCEPT_PROPOSED_TAIL`` is on."""
+    return (STATUS_LEN, STATUS_EXT_LEN) if ACCEPT_PROPOSED_TAIL else (STATUS_LEN,)
 
 
 class ErrorCode(IntEnum):
@@ -491,12 +501,14 @@ class Status:
     battery_pct: int | None = None  # 0xFF on the wire = the service is not readable
     charger: bool | None = None
     sd_free: int | None = None  # bytes
+    has_tail: bool = False  # the payload carried the proposed tail (so a None above means 'not readable', not 'not reported')
 
 
 def decode_status(payload: bytes) -> Status:
-    """Parse a STATUS payload: 72 bytes, or 82 with the proposed tail (battery percent ``u8`` with 0xFF for unreadable,
-    charger ``u8``, SD free bytes ``u64``). Raises ``FrameError`` for another length."""
-    if len(payload) not in (STATUS_LEN, STATUS_EXT_LEN):
+    """Parse a STATUS payload: 72 bytes (``cmd.h``). With ``ACCEPT_PROPOSED_TAIL`` on (tests only), 82 bytes are accepted too:
+    battery percent ``u8`` (0xFF unreadable), charger ``u8`` (0xFF unreadable, 0 or 1; any other value is a protocol
+    violation), SD free bytes ``u64`` (all ones unreadable). Raises ``FrameError`` for another length."""
+    if len(payload) not in status_lengths():
         raise FrameError(f"STATUS is {STATUS_LEN} bytes, got {len(payload)}")
     build, major, minor = struct.unpack_from("<HBB", payload, 0)
     uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
@@ -505,6 +517,10 @@ def decode_status(payload: bytes) -> Status:
     tail: dict[str, object] = {}
     if len(payload) == STATUS_EXT_LEN:
         battery, charger, sd_free = struct.unpack_from("<BBQ", payload, STATUS_LEN)
-        tail = {"battery_pct": None if battery == 0xFF else battery, "charger": bool(charger), "sd_free": sd_free}
+        if charger not in (0, 1, CHARGER_UNREAD):
+            raise FrameError(f"STATUS charger byte is {charger:#x}: 0, 1 or 0xFF only")
+        tail = {"battery_pct": None if battery == 0xFF else battery,
+                "charger": None if charger == CHARGER_UNREAD else charger == 1,
+                "sd_free": None if sd_free == SD_FREE_UNREAD else sd_free, "has_tail": True}  # fmt: skip
     return Status(build, major, minor, uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor, job, done,
                   total, call, source, last_error, **tail)  # fmt: skip
