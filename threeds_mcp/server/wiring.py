@@ -55,7 +55,9 @@ from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
+from threeds_mcp.server.linktools import build_link_tools
 from threeds_mcp.server.linkwatch import LinkWatch
+from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import ToolSpec
 from threeds_mcp.server.unbuilt import UnbuiltFiles, UnbuiltGdb
 
@@ -71,6 +73,7 @@ class Wiring:
 
     console: Console
     link: LinkWatch
+    routes: RouteTable | None = None  # the route table (PLAN 9.2); ``refresh`` it once at server start
     specs: list[ToolSpec] = field(default_factory=list)
     extras: list[Callable[[], Mapping[str, Any]]] = field(default_factory=list)
     _gates: list[Any] = field(default_factory=list)
@@ -154,6 +157,9 @@ def build_wiring(
     clock = ClockStore(where, max_age_s=lambda: live_calibration().param("clock_max_age_min") * 60.0)
     link = LinkWatch()
     wiring = Wiring(console=None, link=link)  # type: ignore[arg-type]  # set below
+    routes = RouteTable(_detector(host), time.monotonic)
+    wiring.routes = routes
+    wiring.extras.append(lambda: {"route": routes.describe()})
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
                                  elf_dirs=[where / "elf", default_recipes_dir().parent / "testapp"])  # fmt: skip
@@ -222,11 +228,31 @@ def build_wiring(
         *build_file_tools(console, files),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
-        *build_screen_specs(screens, console),
+        *build_screen_specs(screens, console, routes=routes),
+        *build_link_tools(routes),
         *build_manifest_tools(manifests),
     ]
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _detector(host: str | None) -> Callable[[], Any] | None:
+    """The route table's detector: HELLO (and AUTH, when a key is stored) at the console. None without a host."""
+    if host is None:
+        return None
+
+    def detect_now() -> Any:
+        from threeds_mcp.config import read_rosalina_key  # noqa: PLC0415
+        from threeds_mcp.link import client as link  # noqa: PLC0415
+        from threeds_mcp.link.detect import detect  # noqa: PLC0415
+
+        try:
+            key = read_rosalina_key()
+        except (OSError, ConfigError, ValueError):
+            key = None  # an unreadable key is "no key" here; pairing and the tools say more
+        return detect(host, link.DEFAULT_PORT, key)
+
+    return detect_now
 
 
 def _title_id_of(manifests: ManifestRegistry, app: str) -> int | None:

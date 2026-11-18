@@ -69,7 +69,7 @@ DEFAULT_ADDS = {"n3ds_stopwatch", "n3ds_swipe", "n3ds_circle", "n3ds_cstick", "n
                 "n3ds_ir_health", "n3ds_clock_refresh", "n3ds_processes", "n3ds_launch", "n3ds_kill", "n3ds_read",
                 "n3ds_put", "n3ds_rm", "n3ds_ls", "n3ds_cia_inspect", "n3ds_save_copy", "n3ds_manifest_accept"}  # fmt: skip
 ALL_ADDS = {"n3ds_camera_frame", "n3ds_peek", "n3ds_probe_status", "n3ds_probe_counters", "n3ds_probe_log",
-            "n3ds_probe_hush", "n3ds_probe_frame", "n3ds_probe_mem"}  # fmt: skip
+            "n3ds_probe_hush", "n3ds_probe_frame", "n3ds_probe_mem", "n3ds_reboot"}  # fmt: skip
 PHASE_2_NOT_BUILT = {"n3ds_install_cia", "n3ds_close", "n3ds_return_to", "n3ds_nsa_cleanup"}
 IDENT = ServerIdentity(4711, "test", "KQZT")
 
@@ -243,7 +243,7 @@ def test_a_non_string_tools_key_stays_bad_after_a_setup_rewrite(capsys):
 # ------------------------------------------------------------------------------------------------ the table
 def test_every_built_tool_has_a_group_and_nothing_else_is_listed():
     built = set(wired(selection_for("all"))._specs)  # noqa: SLF001
-    assert len(built) == 42 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
+    assert len(built) == 43 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
     assert not built - set(TOOL_GROUP), sorted(built - set(TOOL_GROUP))
     assert set(TOOL_GROUP) - built == PHASE_2_NOT_BUILT  # the entries for the tools Phase 2 will add
     check_complete(list(built))  # raises on a gap
@@ -258,7 +258,7 @@ def test_the_groups_nest_and_have_the_planned_sizes():
         names = shown_by(registry)
         assert previous < names
         sizes[value], previous = len(names), names
-    assert sizes == {"core": 16, "default": 34, "all": 42}
+    assert sizes == {"core": 16, "default": 34, "all": 43}
     registry._selection = selection_for("core")  # noqa: SLF001
     assert shown_by(registry) == CORE_TOOLS
     registry._selection = selection_for("default")  # noqa: SLF001
@@ -563,5 +563,5 @@ async def test_tools_list_size_per_group_is_recorded(capsys):
         sizes[value] = (len(tools), len(payload.encode()))
     with capsys.disabled():
         print("\ntools/list size per group (tools, bytes): " + ", ".join(f"{k}={v}" for k, v in sizes.items()), file=sys.stderr)
-    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 42
+    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 43
     assert sizes["core"][1] < sizes["default"][1] < sizes["all"][1]

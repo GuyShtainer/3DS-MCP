@@ -1,0 +1,150 @@
+"""How the server finds the fork (PLAN 9.2, D14): one short connect, HELLO, and AUTH when a key is held.
+
+Run it at server start and after a lost connection, never inside a timed window. It opens a connection of its own and
+closes it again before it returns, so nothing is left holding the control role. The answer is a ``Detection``:
+
+========================================  ===========  ===========================================================
+What happens                              ``route``    ``code``
+========================================  ===========  ===========================================================
+no answer, or the port refuses            ``stock``    ``unreachable``
+HELLO answered and auth passes            ``link``     (empty)
+HELLO says inert                          ``stock``    ``inert``
+HELLO says not paired, or no key is held  ``stock``    ``not_paired``
+auth fails                                ``stock``    ``bad_key``
+protocol version / other refusal          ``stock``    ``unsupported``, ``busy``, ``refused``
+something answers but breaks the rules    ``stock``    ``protocol`` or ``lost``
+========================================  ===========  ===========================================================
+
+``stock`` with a code other than ``unreachable`` is "stock plus a note": a tool that only exists on the link says the one-line
+fix (``routing.py``). Nothing is sent but HELLO, AUTH and one STATUS (read-only, best effort); the key is never printed.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
+
+DETECT_CONNECT_S = 0.3  # PLAN 9.2: a TCP connect with a 300 ms limit
+DETECT_IO_S = 3.0  # then HELLO (and AUTH, STATUS): the console answers these in a few milliseconds
+
+CAP_NAMES: dict[int, str] = {  # PROTOCOL.md section 7
+    0: "hello_auth_status", 1: "raw_shot", 2: "pairing_ops_progress", 3: "arm", 4: "files", 5: "self_update",
+    6: "title_list", 7: "install", 8: "delete", 9: "jpeg_shot", 10: "stream", 11: "reboot_self_remove", 12: "grants",
+}  # fmt: skip
+CAP_RAW_SHOT = 1
+CAP_ARM = 3
+CAP_FILES = 4
+CAP_REBOOT = 11
+STATE_FLAG_NAMES: dict[int, str] = {0: "paired", 1: "inert", 2: "paused_after_failed_start", 3: "pairing_code_shown",
+                                    4: "autostart_skipped"}  # fmt: skip
+
+# One line of fix per code, for a tool that only exists on the link (the REFUSED text names it).
+FIXES: dict[str, str] = {
+    "unreachable": "the fork does not answer: the console is off or asleep, Wi-Fi is down, or the fork is not installed "
+                   "(`3ds-mcp rosalina install`)",
+    "not_paired": "the console and this Mac are not paired: open the MCP page on the console and run `3ds-mcp pair`",
+    "inert": "the fork is inert (it does not match this Luma or console): `3ds-mcp rosalina check`",
+    "bad_key": "the stored link key is not the one on the console: pair again with `3ds-mcp pair --replace`",
+    "unsupported": "the console speaks a protocol this Mac does not: update one of them",
+    "busy": "another session holds the control connection: close it and try again",
+    "refused": "the console refused the connection",
+    "protocol": "something answers on the link port but it is not the fork",
+    "lost": "the console answered and then went silent: try again",
+    "no_host": "no console address is configured: `3ds-mcp setup --host <ip>`",
+}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Detection:
+    """What the last detection found. ``at`` is the clock time it ended (server clock, monotonic)."""
+
+    route: str  # "link" or "stock"
+    code: str  # "" for link, else a key of FIXES
+    note: str
+    at: float
+    hello: frames.HelloR | None = None
+    status: frames.Status | None = None
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def caps(self) -> int:
+        """The capability bits of HELLO_R (0 when nothing answered)."""
+        return 0 if self.hello is None else self.hello.caps
+
+    def has(self, bit: int) -> bool:
+        """True when capability ``bit`` is set (only meaningful for a link detection)."""
+        return bool(self.caps >> bit & 1)
+
+    def cap_names(self) -> list[str]:
+        """The names of the set capability bits, in bit order."""
+        return [name for bit, name in CAP_NAMES.items() if self.has(bit)]
+
+    def flag_names(self) -> list[str]:
+        """The names of the HELLO_R state flags that are set."""
+        flags = 0 if self.hello is None else self.hello.state_flags
+        return [name for bit, name in STATE_FLAG_NAMES.items() if flags >> bit & 1]
+
+
+def _stock(code: str, note: str, now: float, hello: frames.HelloR | None = None) -> Detection:
+    return Detection("stock", code, note or FIXES.get(code, ""), now, hello)
+
+
+def detect(
+    host: str | None,
+    port: int = link.DEFAULT_PORT,
+    key: bytes | None = None,
+    *,
+    clock: link.Clock = link.SYSTEM_CLOCK,
+    connect_timeout: float = DETECT_CONNECT_S,
+    io_timeout: float = DETECT_IO_S,
+    random_bytes: Callable[[int], bytes] = os.urandom,
+) -> Detection:
+    """Find out whether the fork answers at ``host`` and whether ``key`` (None: this Mac holds none) opens it. Never raises
+    for a network or protocol problem: that is the answer (``route`` stock and a ``code``)."""
+    if not host:
+        return _stock("no_host", "", clock.now())
+    client = link.LinkClient(host, port, key if key is not None else bytes(frames.KEY_LEN), connect_timeout=connect_timeout,
+                             io_timeout=io_timeout, random_bytes=random_bytes, clock=clock)  # fmt: skip
+    try:
+        try:
+            if key is None:
+                hello = client.open_hello()  # HELLO only: there is no key to prove
+            else:
+                hello = client.connect()
+        except link.LinkUnreachable:
+            return _stock("unreachable", "", clock.now())
+        except link.LinkInert:
+            return _stock("inert", "", clock.now(), client.hello)
+        except link.LinkNotPaired:
+            return _stock("not_paired", "", clock.now(), client.hello)
+        except link.LinkBadKey:
+            return _stock("bad_key", "", clock.now(), client.hello)
+        except link.LinkUnsupported:
+            return _stock("unsupported", "", clock.now(), client.hello)
+        except link.ConsoleError as exc:
+            if exc.code == frames.ErrorCode.BUSY:
+                return _stock("busy", "", clock.now())
+            if exc.code == frames.ErrorCode.BAD_AUTH:
+                return _stock("bad_key", "", clock.now())
+            return _stock("refused", f"the console refused the connection: {exc.name}", clock.now())
+        except link.LinkProtocolError:
+            return _stock("protocol", "", clock.now())
+        except link.LinkLost:
+            return _stock("lost", "", clock.now())
+        if key is None:  # HELLO answered and there is nothing to authenticate with
+            if hello.inert:
+                return _stock("inert", "", clock.now(), hello)
+            return _stock("not_paired", "", clock.now(), hello)
+        status: frames.Status | None = None
+        problems: list[str] = []
+        try:
+            status = client.status_info()
+        except link.LinkError as exc:  # read-only and best effort: auth passed, so the route is the link
+            problems.append(f"STATUS after detection failed: {type(exc).__name__}")
+        return Detection("link", "", "", clock.now(), hello, status, problems)
+    finally:
+        client.close()

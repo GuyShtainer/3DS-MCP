@@ -108,6 +108,9 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
                               "Without it an --ftp install writes no key (use --sd once)")
     install.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with rosalina.cxi and MANIFEST.json "
                          "(default: rosalina-mcp/out)")
+    remove = rsub.add_parser("remove", help="rename the module on the console to rosalina.cxi.off (do this before a "
+                                            "Luma update); takes effect at the next boot")
+    remove.add_argument("--yes", action="store_true", help="do not ask")
     check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
                                           "also the three-name report")
     cwhere = check.add_mutually_exclusive_group()
@@ -221,11 +224,23 @@ def _pair(args: argparse.Namespace) -> int:
 
 
 def _rosalina(args: argparse.Namespace) -> int:
-    """Run `rosalina install` or `rosalina check`."""
+    """Run `rosalina install`, `check` or `remove`."""
     if args.rosalina_cmd == "install":
         from threeds_mcp.rosalina.install import run_install
 
         return run_install(args, sys.stdout, sys.stderr)
+    if args.rosalina_cmd == "remove":
+        from threeds_mcp.config import read_rosalina_key
+        from threeds_mcp.link.client import LinkTarget
+        from threeds_mcp.rosalina.remove import run_remove
+
+        try:
+            key = read_rosalina_key()
+            target = None if key is None else LinkTarget(resolve_host(args.host), key)
+        except ConfigError as exc:
+            print(f"3ds-mcp: {exc}", file=sys.stderr)
+            return 2
+        return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty())
     from threeds_mcp.rosalina.check import run_check
 
     try:

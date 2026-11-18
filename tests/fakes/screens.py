@@ -276,7 +276,7 @@ class ScreenRig:
 
 
 def make_screen_rig(directory: Path, *, flags: tuple[str, ...] = ("gdb_attach",), calibration_extra: str = "",
-                    screens_kw: dict | None = None, extra_specs: list | None = None, world_cls: type | None = None, **world_kw) -> ScreenRig:  # fmt: skip
+                    screens_kw: dict | None = None, extra_specs: list | None = None, world_cls: type | None = None, spec_kw: dict | None = None, **world_kw) -> ScreenRig:  # fmt: skip
     """Wire the real Screens/ContextTracker into the real gate over a MenuConsole. Imports the server harness lazily."""
     from tests.fakes.console import make_rig  # noqa: PLC0415
     from tests.server_helpers import Harness  # noqa: PLC0415
@@ -301,7 +301,7 @@ def make_screen_rig(directory: Path, *, flags: tuple[str, ...] = ("gdb_attach",)
     screens.bind(console)
     rig = replace(base, console=console, guard=guard, gdb=gdb, files=files, clock=clock,  # type: ignore[arg-type]
                   screens=screens, context=screens.context)  # type: ignore[arg-type]
-    specs = build_screen_specs(screens, console) + list(extra_specs or [])
+    specs = build_screen_specs(screens, console, **(spec_kw or {})) + list(extra_specs or [])
     registry, gate = assemble(console, identity=ServerIdentity(4711, "test", "KQZT"), extra_specs=specs, directory=directory)
     harness = Harness(rig, registry, gate, registry.build_mcp())
     return ScreenRig(rig, world, guard, gdb, files, clock, screens, harness)

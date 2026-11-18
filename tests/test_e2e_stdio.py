@@ -20,6 +20,7 @@ pytestmark = pytest.mark.anyio
 OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
 # called end to end in tests/test_e2e_screens.py (lane V's menu model); n3ds_camera_frame is not registered (flag off)
 SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
+LINK_TOOLS = {"n3ds_reboot"}  # need a paired fork; covered in tests/link/test_routing.py
 LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect"}  # not gated: no transcript line
 
 
@@ -149,7 +150,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         packets = rig.ir.snapshot()
     assert packets and packets[-1] == NEUTRAL_PACKET
     assert build_packet(["A"]) in packets
-    missing = listed - set(rig.calls) - SCREEN_TOOLS
+    missing = listed - set(rig.calls) - SCREEN_TOOLS - LINK_TOOLS
     assert not missing, f"tools never called end to end: {sorted(missing)}"
     lines = [json.loads(line) for line in (Path(folder) / "transcript.jsonl").read_text().splitlines()]
     recorded = [line.get("tool") for line in lines if line.get("tool")]
