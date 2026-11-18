@@ -31,7 +31,9 @@ from threeds_mcp.server.facade import Manifest
 LOG = logging.getLogger(__name__)
 
 # The fixed never-write zones (F9). No manifest, calibration or user file can widen them.
-NEVER_WRITE = (key("sdmc:/luma"), key("sdmc:/Nintendo 3DS"))  # directory trees
+NEVER_WRITE = tuple(key(p) for p in (
+    "sdmc:/luma", "sdmc:/Nintendo 3DS", "sdmc:/gm9", "sdmc:/boot9strap", f"{OWN_DIR}/link",
+))  # directory trees; the console's own wall (rosalina-mcp policy.c) refuses the same ones  # fmt: skip
 NEVER_WRITE_NAMES = ("boot.firm", "boot.3dsx")  # these final names, in any directory
 # Also never writable: every file directly at the card root (boot.firm, boot.3dsx and the other root payloads).
 # Folders the server knows by name: an open of one fails on Luma (it cannot tell a folder from a file) and a failed open
@@ -45,6 +47,94 @@ LOG_REFUSAL = "refused: this file is a log the app writes (evidence, e.g. boot.t
 OSDATA_NAME_CHARS = 8  # the console's process names are at most 8 characters
 SHOT_SUFFIXES = ("_top.bmp", "_bot.bmp", "_top_right.bmp")
 _STEM = re.compile(r"[0-9A-Za-z_.\-]{1,64}")
+
+
+# ---- the console's second wall, mirrored (PLAN 6.3, 6.3a) ----
+# wall_allows() answers what rosalina-mcp/src/core/policy.c answers, for a console path ("/3ds/x"), so
+# tests/files/test_policy_vectors.py can run the shared vector file through both. Written from the rules, not
+# from the C code. It shares nothing with Policy above, which works on sdmc:/ spellings and manifests.
+WALL_NEVER_TREES = ("/luma", "/nintendo 3ds", "/gm9", "/boot9strap", "/3ds-mcp/link")
+WALL_NEVER_FILES = ("/boot.firm", "/boot.3dsx")
+WALL_ROOTS = ("/3ds-mcp", "/3ds")
+WALL_MAX_PATH = 255
+WALL_MAX_GRANTS = 16
+WALL_BAD_CHARS = frozenset('"*:<>?|')
+
+
+def _wall_form(path: str) -> str:
+    """'ok', 'form' or 'alias' for a console path."""
+    if not path or len(path) > WALL_MAX_PATH or path[0] != "/":
+        return "form"
+    if any(ord(c) < 0x20 or ord(c) > 0x7E or c in WALL_BAD_CHARS for c in path):
+        return "form"
+    if path == "/":
+        return "ok"
+    comps = path[1:].split("/")
+    if any(c == "" or c == ".." for c in comps):
+        return "form"
+    for c in comps:
+        if "\\" in c or _SHORT_TILDE.search(c) or c[-1] in ". ":
+            return "alias"
+    return "ok"
+
+
+_SHORT_TILDE = re.compile(r"~[0-9]")
+
+
+def _wall_under(path: str, root: str) -> bool:
+    low = path.lower()
+    return low == root or low.startswith(root + "/")
+
+
+def _wall_is_never(path: str) -> bool:
+    low = path.lower()
+    if any(_wall_under(low, t) for t in WALL_NEVER_TREES):
+        return True
+    name = low.rsplit("/", 1)[-1]
+    if name in ("boot.firm", "boot.3dsx"):
+        return True
+    return low.count("/") == 1 and name.endswith(".firm")
+
+
+def _wall_root_or_parent(path: str) -> bool:
+    low = path.lower()
+    if low == "/":
+        return True
+    return any(low != n and _wall_under(n, low) for n in (*WALL_NEVER_TREES, *WALL_NEVER_FILES))
+
+
+def _wall_grantable(folder: str, is_file: bool = False) -> bool:
+    if _wall_form(folder) != "ok":
+        return False
+    return not (is_file or _wall_root_or_parent(folder) or _wall_is_never(folder))
+
+
+def _wall_in_root(path: str, grants: Sequence[str], strict: bool) -> bool:
+    low = path.lower()
+    roots = [*WALL_ROOTS, *(g.lower() for g in list(grants)[:WALL_MAX_GRANTS] if _wall_grantable(g))]
+    return any(_wall_under(low, r) and not (strict and low == r) for r in roots)
+
+
+def _wall_change(path: str, grants: Sequence[str], strict: bool) -> bool:
+    if _wall_form(path) != "ok" or _wall_is_never(path) or _wall_root_or_parent(path):
+        return False
+    return _wall_in_root(path, grants, strict)
+
+
+def wall_allows(op: str, path: str, grants: Sequence[str] = (), path2: str | None = None, is_file: bool = False) -> bool:
+    """True when the console's second wall lets ``op`` through. ``op``: read, write, mkdir, delete, rename (path is
+    the source, path2 the destination), grant (``is_file``: the folder exists as a file)."""
+    if op == "read":
+        return _wall_form(path) == "ok" and path.lower() != "/luma/mcp/key.bin"
+    if op in ("write", "delete"):
+        return _wall_change(path, grants, True)
+    if op == "mkdir":
+        return _wall_change(path, grants, False)
+    if op == "rename":
+        return path2 is not None and _wall_change(path, grants, True) and _wall_change(path2, grants, True)
+    if op == "grant":
+        return _wall_grantable(path, is_file)
+    raise ValueError(f"unknown op {op!r}")
 
 
 def in_probe_tree(canon: str) -> bool:

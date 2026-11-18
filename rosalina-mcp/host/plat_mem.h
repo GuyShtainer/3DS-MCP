@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Test-side controls of the in-memory file system (plat_mem.c) that implements src/core/plat.h on the host.
+ *
+ * Model of the card: file contents are durable only after flush or close of the handle that wrote them; folder
+ * changes (create, delete, rename, mkdir) are durable at once. A "power cut" is plat_mem_fail_after(n): the first n
+ * calls behave, every later call fails with PLAT_E_IO and has no effect. plat_mem_power_back() is the next boot:
+ * open handles die and their unflushed bytes are lost. Names compare with ASCII case folded (FAT). A rename onto an
+ * existing name fails with PLAT_E_EXIST, like the real call is not known to replace.
+ */
+#ifndef MCP_HOST_PLAT_MEM_H
+#define MCP_HOST_PLAT_MEM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+void plat_mem_reset(void); /* empty card, no handles, no failure armed, call counter 0 */
+/* Test setup, not counted and never failing: durable file with parents made. */
+void plat_mem_put(const char *path, const void *data, size_t len);
+void plat_mem_mkdirs(const char *path);
+/* 1 and *len set when path is a file whose bytes (up to cap) were copied; 0 otherwise. */
+int plat_mem_get(const char *path, uint8_t *buf, size_t cap, size_t *len);
+int plat_mem_exists(const char *path);
+size_t plat_mem_node_count(void); /* files and folders, for "nothing changed" checks */
+
+void plat_mem_fail_after(long n); /* calls number n+1, n+2, ... fail (sticky). n < 0 disarms */
+void plat_mem_fail_once(long n);  /* only call number n+1 fails */
+long plat_mem_calls(void);        /* plat_fs_* calls made since the last reset or power_back */
+void plat_mem_power_back(void);   /* the next boot: handles dead, unflushed data lost, failure disarmed, counter 0 */
+int plat_mem_open_handles(void);
+
+#endif
