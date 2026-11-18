@@ -44,7 +44,7 @@ from threeds_mcp.server.deadlines import (
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.registry import REPLY_BUDGET_BYTES
-from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok
+from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 ContextName = Literal[
@@ -136,6 +136,7 @@ def build_screen_specs(
     templates_dir: Callable[[], Path] | None = None,
     camera_runner: Runner = run_ffmpeg,
     platform: str | None = None,
+    link_target: Callable[[], Any] | None = None,  # () -> link.client.LinkTarget | None; None: the config folder's
 ) -> list[ToolSpec]:
     """Return the screen tools' specs, bound to ``screens`` and ``console``."""
     store = lambda: TemplateStore(templates_dir() if templates_dir else state_dir() / "templates")  # noqa: E731
@@ -164,12 +165,57 @@ def build_screen_specs(
         state = await screens.bootstrap(session, name)
         return ok(f"context {state.name} verified by {state.how}", name=state.name, how=state.how)
 
+    async def _link_capture(which: str, right_eye: bool) -> MacroResult | ToolResult:
+        """The route="link" shot: one raw SHOT on a control connection, converted to RGB. Returns a ``MacroResult`` shaped
+        like the macro's, or the ``ToolResult`` that ends the call (REFUSED before anything is sent, FAILED after)."""
+        from threeds_mcp.link import client as link_client  # here: link.convert imports screens.image (import cycle)
+        from threeds_mcp.link.frames import SCREEN_BOTTOM, SCREEN_RIGHT_EYE, SCREEN_TOP
+
+        target = (link_target or link_client.default_link_target)()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+        wanted = (SCREEN_TOP if which in ("top", "both") else 0) | (SCREEN_BOTTOM if which in ("bottom", "both") else 0)
+        if right_eye and which in ("top", "both"):
+            wanted |= SCREEN_RIGHT_EYE
+
+        def run() -> link_client.ShotResult:
+            with link_client.LinkClient(target.host, target.port, target.key) as link:
+                return link.shot(wanted)
+
+        try:
+            shot = await anyio.to_thread.run_sync(run)
+        except link_client.LinkUnreachable as exc:
+            return refused(Reason.LINK_UNREACHABLE, str(exc))
+        except link_client.LinkNotPaired as exc:
+            return refused(Reason.LINK_NOT_PAIRED, f"{exc}; pair the console first")
+        except link_client.LinkInert as exc:
+            return refused(Reason.LINK_INERT, str(exc))
+        except link_client.LinkBadKey as exc:
+            return refused(Reason.LINK_BAD_KEY, f"{exc}; the stored key is not the one on the console")
+        except link_client.LinkLost as exc:
+            return failed(Reason.LINK_LOST, f"the reply to the shot was lost ({exc}); the console state did not change")
+        except link_client.ConsoleError as exc:
+            return failed(Reason.LINK_ERROR, f"the console refused the shot: {exc.name}", code=exc.name, detail=exc.detail)
+        except link_client.LinkProtocolError as exc:
+            return failed(Reason.LINK_PROTOCOL, f"the link broke its rules and was closed: {exc}")
+        notes = list(shot.notes)
+        if not shot.authenticated:
+            notes.append("the shot body was not covered by a verified hash (unauthenticated)")
+        if shot.late_torn or any(h.torn for h in shot.headers.values()):
+            notes.append("the picture may be torn: the screen changed while it was read")
+        if right_eye and "top_right" not in shot.pixels:
+            notes.append("no right-eye image: the 3D slider is down")
+        return MacroResult(
+            note="; ".join(notes), stem=_stamp(console), provider="link", pixels=dict(shot.pixels), slider_up="top_right" in shot.pixels
+        )
+
     async def n3ds_screenshot(
         session: GateSession,
         which: Literal["top", "bottom", "both"] = "top",
         right_eye: bool = False,
         inline_all: bool = False,
         scale: Literal[1, 2, 4] = 1,
+        route: Literal["stock", "link"] = "stock",
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
@@ -177,9 +223,16 @@ def build_screen_specs(
         latches the server: clear it with c in the guard window. Without gdb_attach a shot cannot be tied to this
         run, so the files stay on the SD card (the reply's left_on_sd names them); with gdb_attach they are deleted.
         scale (1, 2 or 4) shrinks only the inline copy (a box filter); the full-size PNG stays in the run folder and
-        `paths` points at it. At scale 4 text cannot be read; use it for polling, not for reading."""
+        `paths` points at it. At scale 4 text cannot be read; use it for polling, not for reading.
+        route "link" asks the Rosalina-MCP fork over Wi-Fi instead (needs the fork, a paired key and no verified context):
+        no input is sent and the app is not paused; "stock" (the default) is the menu macro above."""
         scale = _check_scale(scale)
-        result = await screens.capture(session, captures_for(which, right_eye))
+        if route == "link":
+            result = await _link_capture(which, right_eye)
+            if isinstance(result, ToolResult):
+                return result
+        else:
+            result = await screens.capture(session, captures_for(which, right_eye))
         if not result.ok:
             return failure_result(result)
         shot = screens.to_shot_result(result)
@@ -207,6 +260,8 @@ def build_screen_specs(
             "left_on_sd": result.left_on_sd,
         }
         text = f"screenshot {which} taken" + (f"; {result.note}" if result.note else "")
+        if route == "link":
+            data["route"] = "link"
         if dropped:
             text += f"; inline copy dropped at scale {scale} ({'; '.join(dropped)}), the full PNG is on disk"
         return ImageResult(ResultClass.OK, None, text, data, None, tuple((name, copies[name]) for name in inline))

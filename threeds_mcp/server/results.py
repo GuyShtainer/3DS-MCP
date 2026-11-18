@@ -115,6 +115,16 @@ class Reason(str, Enum):
     PROBE_MARKER_UNSURE = "probe_marker_unsure"
     # Amendment 1 (I3): a change was seen but the region did not settle (n3ds_wait_for_change settle=true)
     NOT_SETTLED = "not_settled"
+    # Rosalina-MCP link (PLAN 9.2, 9.3): REFUSED: LINK_UNREACHABLE, LINK_NOT_PAIRED, LINK_INERT, LINK_BAD_KEY.
+    # FAILED: LINK_LOST (a reply to a read-only command was lost), LINK_ERROR (the console answered ERR; its code is in
+    # the data), LINK_PROTOCOL (the peer broke the rules and the connection was closed).
+    LINK_UNREACHABLE = "link_unreachable"
+    LINK_NOT_PAIRED = "link_not_paired"
+    LINK_INERT = "link_inert"
+    LINK_BAD_KEY = "link_bad_key"
+    LINK_LOST = "link_lost"
+    LINK_ERROR = "link_error"
+    LINK_PROTOCOL = "link_protocol"
     # stubs
     NOT_BUILT = "not_built"
 

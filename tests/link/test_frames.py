@@ -1,0 +1,138 @@
+"""Byte vectors written by hand from PROTOCOL.md (tests/link/vectors/*.hex): the Mac side against bytes, not against the C."""
+
+from pathlib import Path
+
+import pytest
+
+from threeds_mcp.link import auth, frames
+from threeds_mcp.link.convert import ConvertError, to_pixels
+
+VECTORS = Path(__file__).parent / "vectors"
+KEY = bytes(range(32))  # K = 00..1f
+NC = bytes(range(0xA0, 0xB0))
+NM = bytes(range(0xB0, 0xC0))
+SESSION = auth.session_key(KEY, NC, NM)
+
+
+def vector(name: str) -> bytes:
+    lines = (VECTORS / f"{name}.hex").read_text().splitlines()
+    return bytes.fromhex("".join(line for line in lines if not line.startswith("#")).replace(" ", ""))
+
+
+def test_hello_vector():
+    assert frames.encode_frame(frames.T_HELLO, frames.encode_hello(), seq=0) == vector("hello")
+
+
+def test_hello_r_vector_parses():
+    frame = frames.decode_frame(vector("hello_r"), key=None, sender=frames.DIR_CONSOLE)
+    hello = frames.decode_hello_r(frame.payload)
+    assert (frame.type, frame.seq) == (frames.T_HELLO_R, 0)
+    assert (hello.version, hello.build, hello.luma_major, hello.luma_minor) == (3, 1, 13, 4)
+    assert hello.luma_commit == bytes.fromhex("b3282131")
+    assert hello.paired and not hello.inert and hello.caps == 3 and hello.nonce == NC
+    assert frames.encode_hello_r(hello) == frame.payload
+
+
+def test_auth_vector():
+    payload = auth.auth_payload(KEY, NC, NM, frames.ROLE_CONTROL)
+    assert frames.encode_frame(frames.T_AUTH, payload, seq=1) == vector("auth")
+
+
+def test_auth_r_vector():
+    frame = frames.decode_frame(vector("auth_r"), key=None, sender=frames.DIR_CONSOLE)
+    assert frame.type == frames.T_AUTH_R and frame.seq == 1
+    assert auth.check_auth_r(KEY, NM, NC, frame.payload)
+    assert not auth.check_auth_r(bytes(32), NM, NC, frame.payload)
+
+
+@pytest.mark.parametrize(
+    ("name", "ftype", "seq", "payload"),
+    [("ping", frames.T_PING, 2, b""), ("status_req", frames.T_STATUS, 3, b""), ("shot_req", frames.T_SHOT, 4, bytes([3, 0, 0, 1]))],
+)
+def test_tagged_mac_frames(name, ftype, seq, payload):
+    assert frames.encode_frame(ftype, payload, seq=seq, key=SESSION) == vector(name)
+
+
+def test_ok_ping_vector_decodes_with_console_direction_only():
+    raw = vector("ok_ping")
+    frame = frames.decode_frame(raw, key=SESSION, sender=frames.DIR_CONSOLE)
+    assert (frame.type, frame.seq, frame.payload) == (frames.T_OK, 2, b"")
+    with pytest.raises(frames.FrameError, match="tag"):  # a frame played back to its sender fails
+        frames.decode_frame(raw, key=SESSION, sender=frames.DIR_MAC)
+
+
+def test_image_header_vector():
+    header = frames.decode_image_header(vector("image_header"))
+    assert header == frames.ImageHeader(0, 2, 240, 400, 480, 1, 192000, 0x0102030405060708)
+    assert header.torn
+    assert frames.encode_image_header(header) == vector("image_header")
+
+
+def test_data_frames_have_no_tag():
+    raw = frames.encode_frame(frames.T_DATA, b"abc", seq=5, key=SESSION)
+    assert len(raw) == frames.HEADER_LEN + 3
+    assert frames.decode_frame(raw, key=SESSION, sender=frames.DIR_CONSOLE).payload == b"abc"
+
+
+def test_flipped_bytes_and_bad_headers_are_refused():
+    good = vector("ping")
+    for index in (0, 2, 4, 14, len(good) - 1):  # magic, version, seq (tag covers it), reserved, tag
+        bad = bytearray(good)
+        bad[index] ^= 1
+        with pytest.raises(frames.FrameError):
+            frames.decode_frame(bytes(bad), key=SESSION, sender=frames.DIR_MAC)
+    over = frames.encode_header(frames.Header(frames.T_DATA, 0, 65536, 0))
+    assert frames.decode_header(over).length == 65536
+    with pytest.raises(frames.FrameError):
+        frames.encode_header(frames.Header(frames.T_PING, 0, 4097, 0))
+
+
+def test_end_payload_forms():
+    assert frames.decode_end(b"\x05" + bytes(7)) == (5, None)
+    assert frames.decode_end(b"\x05" + bytes(7) + b"h" * 32) == (5, b"h" * 32)
+    with pytest.raises(frames.FrameError):
+        frames.decode_end(bytes(9))
+
+
+# ---------------------------------------------------------------- convert
+def _header(fmt, lines=2, stride=None):
+    bpp = frames.FORMAT_BYTES[fmt]
+    stride = stride or 240 * bpp
+    return frames.ImageHeader(0, fmt, 240, lines, stride, 0, stride * lines, 0)
+
+
+def test_convert_rotation_stride_and_formats():
+    # RGB565: stored line 0 pixel 239 (the top row) = pure red; stride has 4 pad bytes that must be skipped
+    header = _header(2, lines=2, stride=484)
+    data = bytearray(b"\xaa" * header.length)
+    data[239 * 2 : 239 * 2 + 2] = (0xF800).to_bytes(2, "little")
+    data[484 + 0 : 484 + 2] = (0x001F).to_bytes(2, "little")  # line 1, pixel 0 = bottom row: pure blue
+    pic = to_pixels(header, bytes(data))
+    assert (pic.width, pic.height) == (2, 240)
+    assert pic.rgb[0:3] == b"\xff\x00\x00"  # top row, column 0: red
+    assert pic.rgb[(239 * 2 + 1) * 3 : (239 * 2 + 1) * 3 + 3] == b"\x00\x00\xff"  # bottom row, column 1: blue
+
+
+@pytest.mark.parametrize(
+    ("fmt", "stored", "rgb"),
+    [
+        (0, bytes([0xFF, 0x30, 0x20, 0x10]), (0x10, 0x20, 0x30)),  # bytes A B G R
+        (1, bytes([0x30, 0x20, 0x10]), (0x10, 0x20, 0x30)),  # bytes B G R
+        (2, (0b10101_011010_01100).to_bytes(2, "little"), (0b10101101, 0b01101001, 0b01100011)),
+        (3, (0b10101_01101_01100_1).to_bytes(2, "little"), (0b10101101, 0b01101011, 0b01100011)),
+        (4, (0xA5C3).to_bytes(2, "little"), (0xAA, 0x55, 0xCC)),
+    ],
+)
+def test_convert_each_format(fmt, stored, rgb):
+    header = _header(fmt, lines=1)
+    data = bytearray(header.length)
+    data[: len(stored)] = stored  # stored pixel 0 of the line is the bottom row (y = 239)
+    pic = to_pixels(header, bytes(data))
+    assert tuple(pic.rgb[(239 * pic.width) * 3 : (239 * pic.width) * 3 + 3]) == rgb
+
+
+def test_convert_rejects_bad_geometry():
+    with pytest.raises(ConvertError):
+        to_pixels(_header(2), b"short")
+    with pytest.raises(ConvertError):
+        to_pixels(frames.ImageHeader(0, 9, 240, 1, 480, 0, 480, 0), bytes(480))
