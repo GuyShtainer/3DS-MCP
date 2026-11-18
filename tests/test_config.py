@@ -68,3 +68,75 @@ def test_ftp_login_half_env_or_bad_table_is_a_config_error_without_the_secret(mo
     with pytest.raises(config.ConfigError) as caught:
         config.read_ftp_login()
     assert "5" not in str(caught.value).replace("[ftp]", "")
+
+
+FTP_FILE = (
+    '# my console\nhost = "127.0.0.1"\nfavourite = 7\nnote = "keep"\n\n'
+    '[ftp]\nuser = "guy"\npassword = "s3cret-pw"\n\n[extra]\nflag = true\nnames = ["a", "b"]\n'
+)
+
+
+def _seed(text: str):
+    path = config.console_toml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_setup_host_keeps_the_ftp_table():
+    from threeds_mcp.cli import main
+
+    path = _seed(FTP_FILE)
+    assert main(["setup", "--host", "127.0.0.2"]) == 0
+    import tomllib
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert data["ftp"] == {"user": "guy", "password": "s3cret-pw"}
+    assert data["extra"] == {"flag": True, "names": ["a", "b"]}
+    assert data["host"] == "127.0.0.2"
+    assert config.read_ftp_login(path) == ("guy", "s3cret-pw")
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_unknown_keys_and_comments_survive():
+    from threeds_mcp.cli import main
+
+    path = _seed(FTP_FILE)
+    assert main(["setup", "--tools", "all"]) == 0
+    text = path.read_text(encoding="utf-8")
+    assert "# my console\n" in text and "favourite = 7\n" in text and 'note = "keep"\n' in text
+    assert text.index('tools = "all"') < text.index("[ftp]")  # new managed key lands in the top-level region
+    assert text.endswith('[extra]\nflag = true\nnames = ["a", "b"]\n')
+
+
+def test_fresh_file_is_0600():
+    path = config.write_console_config(config.ConsoleConfig("127.0.0.1"))
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_ftp_table_forces_0600():
+    path = _seed(FTP_FILE)
+    path.chmod(0o644)
+    config.write_console_config(config.ConsoleConfig("127.0.0.2"))
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_failed_write_leaves_old_file_intact(monkeypatch):
+    path = _seed(FTP_FILE)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(config.os, "replace", boom)
+    with pytest.raises(OSError):
+        config.write_console_config(config.ConsoleConfig("127.0.0.2"))
+    assert path.read_text(encoding="utf-8") == FTP_FILE
+    assert [p.name for p in path.parent.iterdir()] == ["console.toml"]  # no temp file left
+
+
+def test_error_path_names_no_secret():
+    path = _seed('host = [\n[ftp]\nuser = "guy"\npassword = "s3cret-pw"\n')
+    before = path.read_text(encoding="utf-8")
+    with pytest.raises(config.ConfigError) as info:
+        config.write_console_config(config.ConsoleConfig("127.0.0.2"))
+    assert "s3cret-pw" not in str(info.value) and "guy" not in str(info.value)
+    assert path.read_text(encoding="utf-8") == before

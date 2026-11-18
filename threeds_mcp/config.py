@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
+import tempfile
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -144,12 +146,98 @@ def dumps(config: ConsoleConfig) -> str:
     return text
 
 
+MANAGED_KEYS = ("host", "combo", "denylist", "read_paths", "put_sources", "tools")
+_TABLE_HEADER = re.compile(r"\s*\[")
+
+
+def _consume_value(lines: list[str], start: int) -> int:
+    """Return the index just past the ``key = value`` that begins at ``lines[start]`` (a value may span lines)."""
+    for stop in range(start + 1, len(lines) + 1):
+        try:
+            tomllib.loads("".join(lines[start:stop]))
+        except tomllib.TOMLDecodeError:
+            continue
+        return stop
+    raise ConfigError("console.toml has a managed key whose value cannot be read; fix the file by hand")
+
+
+def merge_console_toml(existing: str, config: ConsoleConfig) -> str:
+    """Return ``existing`` with only the managed top-level keys set from ``config``.
+
+    Every other line (comments, unknown keys, tables such as ``[ftp]``) is kept byte for byte. A managed key that
+    ``config`` leaves unset is removed. Raises ConfigError when the result would change anything unmanaged; the message
+    never holds a value from the file."""
+    wanted = {line.split(" = ", 1)[0]: line for line in dumps(config).splitlines(keepends=True)}
+    lines = existing.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    out: list[str] = []
+    done: set[str] = set()
+    insert_at: int | None = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if insert_at is None and _TABLE_HEADER.match(line):
+            insert_at = len(out)
+        key = line.split("=", 1)[0].strip() if insert_at is None and "=" in line and not line.lstrip().startswith("#") else None
+        if key in MANAGED_KEYS:
+            index = _consume_value(lines, index)
+            if key in wanted and key not in done:
+                out.append(wanted[key])
+                done.add(key)
+            continue
+        out.append(line)
+        index += 1
+    missing = [wanted[key] for key in MANAGED_KEYS if key in wanted and key not in done]
+    out[len(out) if insert_at is None else insert_at:len(out) if insert_at is None else insert_at] = missing
+    merged = "".join(out)
+    try:
+        before, after = tomllib.loads(existing), tomllib.loads(merged)
+    except tomllib.TOMLDecodeError:
+        raise ConfigError("console.toml could not be rewritten safely; it was left unchanged") from None
+    unmanaged = lambda data: {k: v for k, v in data.items() if k not in MANAGED_KEYS}  # noqa: E731
+    if unmanaged(before) != unmanaged(after):
+        raise ConfigError("console.toml could not be rewritten safely; it was left unchanged")
+    return merged
+
+
 def write_console_config(config: ConsoleConfig, path: Path | None = None) -> Path:
-    """Write ``console.toml`` (creating its directory) and return its path."""
+    """Write ``console.toml`` (creating its directory) and return its path.
+
+    An existing file keeps every key, comment and table it holds besides the managed keys (host, combo, denylist,
+    read_paths, put_sources, tools). The write is atomic (temp file in the same folder, then ``os.replace``). A new file
+    is mode 0600; an existing one keeps its mode, forced to 0600 when it holds an ``[ftp]`` table. Raises ConfigError
+    for a bad host or an existing file that is not valid TOML (nothing is dropped, nothing is changed)."""
     validate_host(config.host)
     target = path or console_toml_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(dumps(config), encoding="utf-8")
+    mode = 0o600
+    try:
+        existing = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = dumps(config)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"{target.name} cannot be read ({type(exc).__name__}); it was left unchanged") from None
+    else:
+        try:
+            has_ftp = "ftp" in tomllib.loads(existing)
+        except tomllib.TOMLDecodeError:
+            raise ConfigError(f"{target.name} is not valid TOML; fix or remove it first (it was left unchanged)") from None
+        if not has_ftp:
+            mode = target.stat().st_mode & 0o777
+        text = merge_console_toml(existing, config)
+    fd, temp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".part", dir=target.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return target
 
 
