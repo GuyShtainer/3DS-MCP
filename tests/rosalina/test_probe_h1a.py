@@ -129,6 +129,11 @@ def test_after_boot_compares_with_the_start_read_and_reports_h1a9() -> None:
     assert probe.judge_am(only_boot, "am-after-boot")[0][1] == "NOT RUN"
 
 
+def test_after_boot_shows_refused_when_the_title_is_installed() -> None:
+    log = AFTER_BOOT + "\nH1a-11 am boot step=refused installed=1"
+    assert "refused" in probe.judge_am(log, "am-after-boot")[1][2]
+
+
 NL = "H1a-12 net-levers"
 
 

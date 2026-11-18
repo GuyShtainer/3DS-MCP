@@ -428,7 +428,8 @@ def _judge_after_boot(text: str, events: Events, reads: dict[str, dict[str, str]
         checks = [_count_check(name, first, base)]
     removals = _calls(events, "boot")
     checks.append(("removals recorded with their codes", PASS if "boot_end" in reads else NOT_RUN,
-                   ", ".join(f"{c}={r}" for c, r in removals.items()) or "none needed"))
+                   ("title installed: refused, nothing deleted; " if "am boot step=refused installed=1" in text else "")
+                   + (", ".join(f"{c}={r}" for c, r in removals.items()) or "none needed")))
     checks.append(judge_h1a9(text))
     return checks
 

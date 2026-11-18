@@ -1461,18 +1461,15 @@ void McpProbe_AmAfterBoot(void)
     if (am_enter("am-after-boot"))
     {
         am_reads(&r, "boot_start");
+        /* An installed title is not known to be the probe's (review B2): delete neither it nor its ticket. */
         if (r.installed == 1)
-        {
-            Result d = AM_DeleteTitle(MEDIATYPE_SD, g_am.tid); /* the title goes before its ticket: never a title without one */
-            plog("H1a-11 am boot step=delete_title res=0x%08lx", (unsigned long)d);
-            am_reads(&r, "boot_title_deleted");
-        }
+            plog("H1a-11 am boot step=refused installed=1");
         if (r.title_pending == 1)
         {
             Result d = AM_DeletePendingTitle(MEDIATYPE_SD, g_am.tid);
             plog("H1a-11 am boot step=delete_pending res=0x%08lx", (unsigned long)d);
         }
-        if (r.title_ticket == 1)
+        if (r.installed == 0 && r.title_ticket == 1) /* only with no title read in this same pass */
         {
             Result d = AM_DeleteTicket(g_am.tid);
             plog("H1a-11 am boot step=delete_ticket res=0x%08lx", (unsigned long)d);
@@ -2065,7 +2062,7 @@ static void nl_step(const NlStep *st, bool *gate_ok)
     if (!st->sess2 || nl_sess2_open())
     {
         g_nl.sess2 = st->sess2 != 0;
-        for (u32 run = 1; run <= NL_RUNS && !preTerminationRequested; run++)
+        for (u32 run = 1; run <= NL_RUNS && !preTerminationRequested && !g_nl_leaked; run++)
             nl_run(st, run, block);
         g_nl.sess2 = false;
         nl_sess2_close();
@@ -2094,7 +2091,7 @@ void McpProbe_NetLevers(void)
     g_server_hold = 1;
     if (nl_map_arena())
     {
-        for (u32 i = 0; i < NL_STEPS && !preTerminationRequested; i++)
+        for (u32 i = 0; i < NL_STEPS && !preTerminationRequested && !g_nl_leaked; i++)
             nl_step(&k_nl_steps[i], &gate_ok);
         if (g_nl_leaked) /* a leaked receiver may still write into it: the arena stays mapped, nothing reuses it this boot */
             plog("H1a-12 net-levers arena kept: receiver leaked");

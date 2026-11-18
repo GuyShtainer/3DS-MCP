@@ -40,7 +40,7 @@ Written by lane "probes" (G0 2026-11-18, M1s-2). The Opus review starts here.
 | `AM_CancelCIAInstall` | `am_cancel`: logged; part 1 stops on a failure; parts 2 and 3 log and go on |
 | `AM_FinishCiaInstall` | `am_install_full`: logged, returned to `am_part2` (`result install=`) |
 | `AM_QueryAvailableExternalTitleDatabase` | `am_install_full`: logged (`res`, `available`) |
-| `AM_DeleteTicket`, `AM_DeleteTitle`, `AM_DeletePendingTitle` | `am_part1`, `am_part2`, `McpProbe_AmAfterBoot`: each result is logged in its own line, followed by a new reads line. `am-after-boot` with the title installed first deletes the title (`boot step=delete_title`), then the pending title and the ticket: never a title without its ticket (review S2) |
+| `AM_DeleteTicket`, `AM_DeleteTitle`, `AM_DeletePendingTitle` | `am_part1`, `am_part2`, `McpProbe_AmAfterBoot`: each result is logged in its own line, followed by a new reads line. `am-after-boot` with the title installed (first read `installed == 1`) logs `boot step=refused installed=1` and deletes neither the title nor its ticket; the ticket goes only when `installed == 0` in the same pass; the pending title may go (review B2) |
 | `IFile_*` on the CIA | `am_load_cia`, `am_write_cia`, `am_read_at` (a short read is `AM_ERR_SHORT`) |
 | `srvGetServiceHandle("soc:U")` | `nl_sess2_open`: logged; a failure skips step d's runs and logs "the lever is dead" |
 | `svcSendSyncRequest` (second session recv) | `soc2_recv`: a non-zero result is returned as the error; `nl_recv` records it in `g_nl.err`; the static-buffer words are restored on every path |
