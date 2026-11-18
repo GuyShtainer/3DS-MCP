@@ -29,6 +29,16 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return cmd_status(s, h, payload);
     case CMD_T_SHOT:
         return cmd_shot(s, h, payload);
+    case CMD_T_ARM:
+        return cmd_arm(s, h, payload, 0);
+    case CMD_T_DISARM:
+        return cmd_arm(s, h, payload, 1);
+    case CMD_T_QUIET:
+        return cmd_quiet(s, h, payload);
+    case CMD_T_KEEP_AWAKE:
+        return cmd_keep_awake(s, h, payload);
+    case CMD_T_NET_RELEASE:
+        return cmd_net_release(s, h, payload);
     default:
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }

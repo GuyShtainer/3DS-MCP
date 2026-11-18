@@ -25,6 +25,7 @@ typedef struct CmdCtx {
     uint32_t link_start_ms; /* plat_now_ms() when the link started: STATUS uptime */
     uint16_t state_flags;  /* HELLO_R / STATUS flags except bit 0 (paired), which the session sets */
     uint16_t last_error;   /* the last ERR code sent on any session; STATUS reports it */
+    LinkState link;        /* roles, the pairing code and the QUIET / KEEP_AWAKE / NET_RELEASE timers (session.h) */
     uint8_t strip[CMD_STRIP_BYTES];
 } CmdCtx;
 
@@ -46,5 +47,26 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_ping(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload);
+
+/* cmd_link.c (M1b-1): control commands that are plat.h calls plus a timer in LinkState. All need the control role (a
+ * session of another role gets ERR UNSUPPORTED, as STATUS and SHOT do). A payload of the wrong length is BAD_FRAME and
+ * the connection closes. */
+#define CMD_T_ARM 0x12u
+#define CMD_T_DISARM 0x13u
+#define CMD_T_QUIET 0x14u
+#define CMD_T_KEEP_AWAKE 0x15u
+#define CMD_T_NET_RELEASE 0x18u
+/* ARM / DISARM / NET_RELEASE are S commands: the payload starts with the 16-byte op_id (PROTOCOL.md 4.1). This slice
+ * only skips it; the op id check, the journal line and the pending list are M1b-2's (cmd_s_prelude is where they go).
+ *   ARM payload: op_id(16), u8 bits (1 input, 2 debugger). DISARM the same.
+ *   reply of both (10 bytes): for input then debugger: u8 state (0 not asked, 1 started / stopped, 2 already on / not ours,
+ *   3 failed), i32 LE code (0 unless state 3). ERR UNSUPPORTED when the build has no arming (plat_arm: PLAT_E_NOSYS).
+ *   QUIET: u32 ms (0 ends). KEEP_AWAKE: u16 minutes, 0 to 30 (over 30: ERR TOO_BIG). NET_RELEASE: op_id(16), u16 minutes
+ *   1 to 60 (0: BAD_FRAME; over 60: TOO_BIG); OK, then disarm, then plat_net_release; the connection closes. */
+#define CMD_ARM_REPLY_LEN 10u
+int cmd_arm(Session *s, const ProtoHeader *h, const uint8_t *payload, int disarm);
+int cmd_quiet(Session *s, const ProtoHeader *h, const uint8_t *payload);
+int cmd_keep_awake(Session *s, const ProtoHeader *h, const uint8_t *payload);
+int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload);
 
 #endif

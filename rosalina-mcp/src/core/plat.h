@@ -28,6 +28,7 @@
 #define PLAT_E_NOTEMPTY (-6) /* delete of a folder that has entries */
 #define PLAT_E_ISDIR (-7)    /* a file call on a folder */
 #define PLAT_E_CLOSED (-8)   /* the peer closed the connection (plat_net_recv, after the last byte was delivered) */
+#define PLAT_E_NOSYS (-9)    /* this build has no such service (plat_arm in a build before M5): the core answers UNSUPPORTED */
 
 typedef int32_t PlatFile; /* a handle; valid values are >= 0 */
 
@@ -127,5 +128,38 @@ int plat_net_recv(int conn, void *buf, size_t cap, size_t *got);
 /* The 32-byte key K (/luma/mcp/key.bin). PLAT_OK, PLAT_E_NOENT when there is none (not paired), PLAT_E_IO for a file
  * that cannot be read or is not exactly 32 bytes. */
 int plat_key_read(uint8_t key[32]);
+
+/* ---- M1b-1: pairing, quiet, keep-awake, release, arm ----------------------------------------------------------- */
+
+/* Store the 32-byte key K (/luma/mcp/key.bin), replacing any older one; durable when it returns PLAT_OK. Called only by
+ * a pairing by code whose tag verified. PLAT_E_IO on failure (nothing is then stored). */
+int plat_key_write(const uint8_t key[32]);
+/* The IPv4 address (host byte order) of the peer of connection conn. The control connection's address is the "paired
+ * Mac's address" the ARM filters use (PROTOCOL.md 3.3). */
+int plat_net_peer(int conn, uint32_t *addr);
+/* QUIET: ms = 0 ends it; else the stream stops and bulk jobs pause until the time is up. The core keeps the deadline
+ * too; the glue acts on it. */
+int plat_quiet(uint32_t ms);
+/* KEEP_AWAKE: minutes (1 to 30), 0 ends it. */
+int plat_keep_awake(uint32_t minutes);
+/* NET_RELEASE: minutes (1 to 60). The glue closes every connection, calls miniSocExit and starts the link again when the
+ * time is up. The core has sent OK and disarmed (plat_disarm) before this call. */
+int plat_net_release(uint32_t minutes);
+
+#define PLAT_ARM_INPUT 1u
+#define PLAT_ARM_DEBUGGER 2u
+/* Per service (index 0 input, 1 debugger): state 0 = not asked, 1 = started (ARM) or stopped (DISARM), 2 = already on
+ * (ARM) or not ours (DISARM), 3 = failed with code[i] (a libctru result code or a PLAT_E_*). */
+typedef struct {
+    uint8_t state[2];
+    int32_t code[2];
+} PlatArmResult;
+/* 1 when this build can arm at all (M5 and later). 0: ARM and DISARM answer ERR UNSUPPORTED whatever their payload. */
+int plat_has_arm(void);
+/* ARM with the peer filter set to peer_addr before the threads start (PLAN 4.3). PLAT_E_NOSYS when this build has no
+ * arming; else PLAT_OK with *out filled (a service's own failure is in *out, not in the return value). */
+int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out);
+/* DISARM: only services the link started; same shape. */
+int plat_disarm(unsigned bits, PlatArmResult *out);
 
 #endif

@@ -47,6 +47,7 @@ enum {
 
 /* HELLO_R state flags (section 3.1). Bit 0 is set by the session itself from the key. */
 #define MCP_SF_PAIRED 0x0001u
+#define MCP_SF_CODE_SHOWN 0x0008u /* bit 3: a pairing code is on the page */
 
 #define MCP_AUTH_TIMEOUT_MS 5000u  /* PROTOCOL.md section 1 */
 #define MCP_IDLE_TIMEOUT_MS 60000u
@@ -56,9 +57,41 @@ enum {
 #define SESSION_DATA_CHUNK 16384u /* payload of one DATA frame the console sends (buf_shot, PLAN 2.3) */
 #define SESSION_TX_CAP (PROTO_HEADER_LEN + SESSION_DATA_CHUNK + PROTO_TAG_LEN)
 
-enum { SESS_NEW = 0, SESS_HELLO = 1, SESS_AUTHED = 2 };
+enum { SESS_NEW = 0, SESS_HELLO = 1, SESS_AUTHED = 2, SESS_PAIRING = 3 /* PAIR_R sent, PAIR_FINISH due */ };
 
 struct CmdCtx;
+
+/* ---- link-wide state: roles, the pairing code, the timers of QUIET / KEEP_AWAKE / NET_RELEASE ------------------------
+ * One per link, inside CmdCtx (caller-owned, static). Every session of the link reaches it through s->cmd->link. */
+#define LINK_MAX_CONNS 3u             /* PROTOCOL.md section 1: a fourth connection is answered ERR BUSY */
+#define PAIR_CODE_LEN 8u              /* base32 characters, 40 bits (PLAN 8.3) */
+#define PAIR_CODE_TTL_MS 300000u      /* valid for 5 minutes ... */
+#define PAIR_MAX_WRONG 3u             /* ... or 3 wrong attempts, then a new code */
+#define KEEP_AWAKE_MAX_MIN 30u        /* per call; it expires 30 minutes after the last renewal */
+#define NET_RELEASE_MAX_MIN 60u
+#define CONTROL_RECENT_MS 60000u      /* a control frame in the last 60 s is a sleep hold reason (PLAN 4.5) */
+
+typedef struct LinkState {
+    uint8_t conns;                    /* sessions admitted by session_open and not yet wiped */
+    uint8_t role_taken[4];            /* index = role 1..3 */
+    int control_addr_ok;
+    uint32_t control_addr;            /* IPv4 of the control connection: the filter address of ARM */
+    int control_seen;
+    uint32_t control_last_ms;         /* last control authentication or control frame */
+    uint32_t key_gen;                 /* bumped when pairing replaces the key: older sessions end */
+    int code_active;                  /* a code is on the page (the glue opened it) */
+    char code[PAIR_CODE_LEN];
+    uint32_t code_expires_ms;
+    uint8_t code_wrong;
+    uint32_t codes_made;
+    int quiet_on;
+    uint32_t quiet_until_ms;
+    int keep_on;
+    uint32_t keep_until_ms;
+    int release_on;
+    uint32_t release_until_ms;
+    int bulk_running;                 /* set by the bulk layer (M6); a sleep hold reason */
+} LinkState;
 
 typedef struct Session {
     int conn;
@@ -69,6 +102,11 @@ typedef struct Session {
     ProtoSeq rx;
     uint8_t key[PROTO_KEY_LEN];
     uint8_t nc[16]; /* the console nonce of this connection's HELLO_R */
+    uint8_t nm[16]; /* the Mac nonce of PAIR_BEGIN, and */
+    uint8_t np[16]; /* the console's pairing nonce, while state is SESS_PAIRING */
+    int counted;    /* admitted by session_open: session_wipe gives the slot back */
+    int holds_role; /* this session holds link.role_taken[role] */
+    uint32_t key_gen;
     uint32_t start_ms;
     uint32_t last_rx_ms;
     size_t rx_len;
@@ -108,6 +146,20 @@ static inline uint64_t rd_u64(const uint8_t *p)
     return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32);
 }
 
+/* The glue's way in: admits a connection (at most LINK_MAX_CONNS at once). On a fourth it sends an untagged ERR BUSY on
+ * conn, initialises nothing and returns 1 (the caller closes the socket). Otherwise it is session_init and a slot is held
+ * until session_wipe; returns 0. */
+int session_open(Session *s, int conn, struct CmdCtx *cmd);
+
+/* Pairing by code (PROTOCOL.md 3.2, PLAN 8.3). The page calls link_code_new when it opens (or when the code must be
+ * replaced), link_code_clear when it closes. link_code_new returns 0 and fills text (PAIR_CODE_LEN characters, no
+ * terminator), or a negative PLAT_E_* when no random bytes could be had (then no code is active). link_code_check is
+ * for the page's clock: 1 when the code had expired and was replaced (read the new one with link_code_text). */
+int link_code_new(struct CmdCtx *c);
+void link_code_clear(struct CmdCtx *c);
+int link_code_text(const struct CmdCtx *c, char text[PAIR_CODE_LEN]); /* 1 when a code is active */
+int link_code_check(struct CmdCtx *c);
+
 /* conn = the id plat_net_* uses; cmd = the command layer's context (may be shared by all sessions; not owned). */
 void session_init(Session *s, int conn, struct CmdCtx *cmd);
 /* Zero the key material. Call when the connection is closed. */
@@ -115,6 +167,57 @@ void session_wipe(Session *s);
 
 /* Read what is waiting, answer every complete frame, apply the 5 s auth and 60 s idle limits. 0 keep, 1 close. */
 int session_pump(Session *s);
+
+/* ---- the sleep handshake of PLAN 4.5, as a pure function ---------------------------------------------------------
+ * sleep_step(state, in, out): the machine owns no clock, no event and no socket. The glue (Mcp_OnSleepQuery in Rosalina's
+ * main thread, mcp_net, the notification handler) feeds it the event and does what the out actions say.
+ *
+ *   SE_QUERY     handler: a sleep query arrived. in.hold_mask, in.soc_enabled (miniSocEnabled).
+ *   SE_NET_WOKE  mcp_net woke on the wake event (step 3 begins). in.hold_mask is read again: a bulk job that started
+ *                since step 1 makes the answer SLA_STAY_UP (nothing is torn down, the job lives) instead of SLA_TEARDOWN.
+ *   SE_STEP4     handler: mcp_net signalled "link down", or the 300 ms wait ended. in.soc_enabled decides.
+ *   SE_DENIED    PTMNOTIFID_SLEEP_DENIED (Mcp_OnSleepDenied).
+ *   SE_TICK      the 10 s timer, or any periodic call with the clock: it fires step 4a once the time is up.
+ *   SE_WAKE      the wake notification.
+ */
+typedef enum { SE_QUERY = 1, SE_NET_WOKE, SE_STEP4, SE_DENIED, SE_TICK, SE_WAKE } SleepEvent;
+typedef enum { SL_IDLE = 0, SL_TEARDOWN, SL_DENIED_TEARDOWN, SL_ALLOWED } SleepPhase;
+typedef enum { SR_NONE = 0, SR_ALLOW, SR_DENY } SleepReply;
+
+#define HOLD_INPUT_DEBUGGER 1u /* input or the debugger is on (the stock rule) */
+#define HOLD_BULK 2u           /* a bulk job is running */
+#define HOLD_KEEP_AWAKE 4u     /* KEEP_AWAKE is active (30 minutes after the last renewal) */
+#define HOLD_CONTROL_RECENT 8u /* a control connection was authenticated, or sent a frame, in the last 60 s */
+
+#define SLA_SIGNAL_NET 1u   /* step 2: set sleep_wanted, signal mcp_net's wake event */
+#define SLA_WAIT_300 2u     /* step 2: wait on the handler's event for at most 300 ms, then raise SE_STEP4 */
+#define SLA_TEARDOWN 4u     /* step 3: mcp_net stops accepting, closes every link socket, miniSocExit, signals the handler */
+#define SLA_STAY_UP 8u      /* step 3: a hold reason appeared; clear sleep_wanted and leave the link as it is */
+#define SLA_START_LINK 16u  /* step 4a / 5: floor check, miniSocInit, listen again (waits for Wi-Fi first after a wake) */
+#define SLEEP_DENIED_WINDOW_MS 10000u /* step 4a: the link starts again at most this long after a "deny" in teardown */
+
+typedef struct {
+    SleepPhase phase;
+    uint32_t restart_at_ms; /* SL_DENIED_TEARDOWN: when step 4a fires */
+} SleepState;
+
+typedef struct {
+    SleepEvent ev;
+    uint32_t now_ms;
+    uint32_t hold_mask;
+    int soc_enabled;
+} SleepIn;
+
+typedef struct {
+    SleepReply reply; /* what to tell PTM now; SR_NONE while the handler is still waiting */
+    uint32_t actions; /* SLA_* bits */
+} SleepOut;
+
+void sleep_init(SleepState *st);
+/* One step. Returns 0, or -1 for a NULL argument or an event out of range (then *out is empty). */
+int sleep_step(SleepState *st, const SleepIn *in, SleepOut *out);
+/* The hold reasons now true (HOLD_* bits). input_or_debugger comes from the glue: it is not link state. */
+uint32_t link_hold_mask(const LinkState *l, uint32_t now_ms, int input_or_debugger);
 
 /* Send one frame (tagged when auth has finished and the type is not DATA). 0, or a negative PLAT_E_* / ProtoStatus. */
 int session_send(Session *s, uint8_t type, uint16_t flags, const uint8_t *payload, size_t len);

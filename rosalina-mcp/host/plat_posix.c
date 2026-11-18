@@ -561,3 +561,87 @@ int plat_key_read(uint8_t key[32])
     memcpy(key, px.key, 32u);
     return PLAT_OK;
 }
+
+/* ---- M1b-1 ---------------------------------------------------------------------------------------------------- */
+
+int plat_key_write(const uint8_t key[32])
+{
+    if (key == NULL) {
+        return PLAT_E_INVAL;
+    }
+    if (px.key_write_fail) {
+        return PLAT_E_IO;
+    }
+    memcpy(px.key, key, 32u);
+    px.have_key = 1;
+    px.key_writes++;
+    return PLAT_OK;
+}
+
+int plat_net_peer(int conn, uint32_t *addr)
+{
+    int idx = (conn >= PX_LOOP_BASE) ? PX_CONNS + (conn - PX_LOOP_BASE) : conn;
+    if (addr == NULL || idx < 0 || idx >= PX_CONNS + PX_LOOPS) {
+        return PLAT_E_INVAL;
+    }
+    if (px.peer_fail) {
+        return PLAT_E_IO;
+    }
+    *addr = (px.peer_addr[idx] != 0u) ? px.peer_addr[idx] : 0x7F000001u;
+    return PLAT_OK;
+}
+
+int plat_quiet(uint32_t ms)
+{
+    px.quiet_ms = ms;
+    px.quiet_calls++;
+    return PLAT_OK;
+}
+
+int plat_keep_awake(uint32_t minutes)
+{
+    px.keep_min = minutes;
+    px.keep_calls++;
+    return PLAT_OK;
+}
+
+int plat_net_release(uint32_t minutes)
+{
+    px.release_min = minutes;
+    px.release_calls++;
+    return PLAT_OK;
+}
+
+int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
+{
+    if (out == NULL) {
+        return PLAT_E_INVAL;
+    }
+    if (!px.arm_enabled) {
+        return PLAT_E_NOSYS;
+    }
+    px.arm_bits = bits;
+    px.arm_peer = peer_addr;
+    px.arm_calls++;
+    *out = px.arm_result;
+    return PLAT_OK;
+}
+
+int plat_disarm(unsigned bits, PlatArmResult *out)
+{
+    if (out == NULL) {
+        return PLAT_E_INVAL;
+    }
+    if (!px.arm_enabled) {
+        return PLAT_E_NOSYS;
+    }
+    px.arm_bits = bits;
+    px.disarm_calls++;
+    *out = px.arm_result;
+    return PLAT_OK;
+}
+
+int plat_has_arm(void)
+{
+    return px.arm_enabled;
+}
