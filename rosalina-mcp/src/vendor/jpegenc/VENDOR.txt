@@ -1,0 +1,8 @@
+bitbank2/JPEGENC, vendored for Rosalina-MCP (PLAN 5.5, 7.4).
+Source:  https://github.com/bitbank2/JPEGENC
+Commit:  f51421bdaba8e098dc82130a17adaae6d61c3377 (2025-06-11, "Merge pull request #8")
+Licence: Apache-2.0, Copyright (c) 2021 BitBank Software, Inc. (file LICENSE here; SPDX line in each source file)
+Files:   JPEGENC.h, jpegenc.inl, LICENSE: byte-identical to that commit.
+Left out: JPEGENC.cpp (the Arduino C++ class), examples, linux and MacOS folders.
+Changes: none. The encoder is used through ../../core/jpeg.c, which includes jpegenc.inl the way the upstream
+JPEGENC.cpp does, and which holds the only code of ours (input conversion, strips, the output sink).
