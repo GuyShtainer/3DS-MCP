@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Worst stack path per thread entry, from GCC's call-graph files (PLAN section 12, glue rule; N-13).
+
+The build compiles Rosalina with `-fstack-usage -fcallgraph-info=su`; GCC writes one `<object>.ci` file (VCG text) per
+object. Each node is a function with its frame size (`N bytes (static)`) and each edge is a call. This tool adds the
+frames along every path from a thread's entry function and fails when:
+
+  * a thread's worst path is over `--percent` (default 60) of its stack;
+  * the graph reachable from an entry has a cycle (recursion is banned, C golden rule 1);
+  * a frame is not static, or the function has dynamic objects (alloca, VLA);
+  * a callee has no frame figure (a library function: no `.ci`) and is not in ALLOW_EXTERNAL;
+  * a call is indirect (shown as `__indirect_call`) and the caller is not in ALLOW_INDIRECT;
+  * an entry named in the entries file is not in the graph.
+
+Entries file: one line per thread, `entry_function stack_bytes [debug]`; `#` starts a comment. A line ending in
+`debug` is checked only with `--mode debug`.
+
+Usage: stack_sum.py --ci-dir DIR --entries FILE [--mode release|debug] [--percent 60]
+Pure Python, standard library only (the build host runs it under Python 3.10).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+INDIRECT = "__indirect_call"
+
+# A callee with no `.ci` (libctru, newlib, compiler support) has no figure from GCC. Each entry is an upper bound in
+# bytes with its reason. UNVERIFIED: the figures are estimates for thin IPC and SVC wrappers; the first build on the
+# PC prints every external callee that shows up, and the figures are then checked against the library's disassembly.
+_SVC = (16, "libctru SVC stub (assembly, pushes at most the argument registers)")
+_IPC = (160, "libctru IPC wrapper: command buffer in TLS plus one SVC; small frame (estimate)")
+_INIT = (320, "libctru service init/exit: srvGetServiceHandle plus a lock (estimate)")
+_LIBC = (96, "newlib string/memory routine, leaf (estimate)")
+ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
+    "svcSleepThread": _SVC, "svcWaitSynchronization": _SVC, "svcCloseHandle": _SVC, "svcCreateThread": _SVC,
+    "svcExitThread": _SVC, "svcGetSystemTick": _SVC, "svcGetProcessorID": _SVC, "svcControlMemory": _SVC,
+    "svcControlMemoryEx": _SVC, "svcSendSyncRequest": _SVC, "svcCreateMemoryBlock": _SVC, "svcBreak": _SVC,
+    "svcGetSystemInfo": _SVC, "svcKernelSetState": _SVC, "svcCreateEvent": _SVC, "svcSignalEvent": _SVC,
+    "svcArbitrateAddress": _SVC, "svcArbitrateAddressNoTimeout": _SVC, "svcGetThreadId": _SVC,
+    "svcCreateMutex": _SVC, "svcReleaseMutex": _SVC, "svcOutputDebugString": _SVC,
+    "FSUSER_OpenFileDirectly": _IPC, "FSUSER_OpenArchive": _IPC, "FSUSER_CloseArchive": _IPC,
+    "FSUSER_CreateDirectory": _IPC, "FSFILE_Close": _IPC, "FSFILE_GetSize": _IPC, "FSFILE_SetSize": _IPC,
+    "FSFILE_Read": _IPC, "FSFILE_Write": _IPC, "FSFILE_Flush": _IPC,
+    "fsMakePath": (64, "libctru path builder, leaf (estimate)"),
+    "psInit": _INIT, "psExit": _INIT, "PS_GenerateRandomBytes": _IPC,
+    "ptmuInit": _INIT, "ptmuExit": _INIT, "PTMU_GetBatteryLevel": _IPC, "PTMU_GetBatteryChargeState": _IPC,
+    "mcuHwcInit": _INIT, "mcuHwcExit": _INIT, "MCUHWC_GetBatteryLevel": _IPC, "MCUHWC_ReadRegister": _IPC,
+    "amInit": _INIT, "amExit": _INIT, "AM_GetTitleCount": _IPC, "AM_StartCiaInstall": _IPC,
+    "AM_CancelCIAInstall": _IPC, "AM_GetPendingTitleList": _IPC,
+    "srvSetBlockingPolicy": (32, "libctru, sets one flag"),
+    "memcpy": _LIBC, "memset": _LIBC, "memmove": _LIBC, "memcmp": _LIBC, "strlen": _LIBC, "strcmp": _LIBC,
+    "strncpy": _LIBC, "strcpy": _LIBC, "strnlen": _LIBC,
+    "__aeabi_memcpy": _LIBC, "__aeabi_memset": _LIBC, "__aeabi_memclr": _LIBC, "__aeabi_memcpy4": _LIBC,
+    "__aeabi_memclr4": _LIBC, "__aeabi_uidiv": (16, "libgcc division helper, leaf"),
+    "__aeabi_uidivmod": (16, "libgcc division helper, leaf"), "__aeabi_uldivmod": (64, "libgcc 64-bit division helper"),
+    "__aeabi_idiv": (16, "libgcc division helper, leaf"), "__aeabi_idivmod": (16, "libgcc division helper, leaf"),
+    "__aeabi_ldivmod": (64, "libgcc 64-bit division helper"),
+    "svcFlushProcessDataCache": _SVC, "NDMU_EnterExclusiveState": _IPC, "NDMU_LockState": _IPC,
+    "ndmuInit": _INIT, "srvGetServiceHandle": _INIT, "srvIsServiceRegistered": _IPC,
+    "RecursiveLock_Lock": (64, "libctru, loop around SVC stubs (estimate)"),
+    "RecursiveLock_Unlock": (64, "libctru, loop around SVC stubs (estimate)"),
+    "_net_convert_error": (16, "minisoc/libctru error mapper, leaf (estimate)"),
+    "hidScanInput": (64, "Luma hid wrapper, reads shared memory (estimate)"),
+    "hidKeysDown": (16, "returns one stored word"), "hidKeysDownRepeat": (16, "returns one stored word"),
+    "LightLock_Init": (16, "libctru, one store"), "LightLock_Lock": (48, "libctru, loop around SVC stubs"),
+    "LightLock_Unlock": (48, "libctru, loop around SVC stubs"),
+}
+
+# A caller that makes an indirect call, with why that is accepted. The callee is not a graph edge, so its own stack
+# is covered only if it is also an entry in the entries file (thread entry points are, by design).
+ALLOW_INDIRECT: dict[str, str] = {
+    "McpProbe_ThreadMain": "starts a probe through a table of probe functions; each probe is also an entry in the entries file",
+}
+
+
+class StackError(ValueError):
+    """The graph or a path broke a rule; the message names the function."""
+
+
+@dataclass
+class Node:
+    """One function: its frame size in bytes (None when GCC gave no figure) and its callees."""
+
+    name: str
+    frame: int | None = None
+    dynamic_objects: int = 0
+    dynamic_frame: bool = False
+    callees: set[str] = field(default_factory=set)
+
+
+Graph = dict[str, Node]
+
+_BLOCK = re.compile(r"\b(node|edge)\s*:\s*\{(.*?)\}", re.S)
+_TITLE = re.compile(r'\btitle\s*:\s*"([^"]*)"')
+_LABEL = re.compile(r'\blabel\s*:\s*"((?:[^"\\]|\\.)*)"')
+_SRC = re.compile(r'\bsourcename\s*:\s*"([^"]*)"')
+_DST = re.compile(r'\btargetname\s*:\s*"([^"]*)"')
+_FRAME = re.compile(r"(\d+) bytes \((static|dynamic|dynamic,bounded)\)")
+_DYNOBJ = re.compile(r"(\d+) dynamic objects")
+
+
+def parse_ci(text: str, graph: Graph | None = None) -> Graph:
+    """Parse one `.ci` file into `graph` (a new one when None). Functions with the same name in two files are merged
+    to the larger frame and the union of callees, which can only over-estimate."""
+    graph = {} if graph is None else graph
+    for kind, body in _BLOCK.findall(text):
+        if kind == "node":
+            _add_node(graph, body)
+        else:
+            src, dst = _SRC.search(body), _DST.search(body)
+            if src is None or dst is None:
+                raise StackError(f"edge without source or target: {body.strip()[:60]!r}")
+            graph.setdefault(src.group(1), Node(src.group(1))).callees.add(dst.group(1))
+            graph.setdefault(dst.group(1), Node(dst.group(1)))
+    return graph
+
+
+def _add_node(graph: Graph, body: str) -> None:
+    title = _TITLE.search(body)
+    if title is None:
+        raise StackError(f"node without a title: {body.strip()[:60]!r}")
+    node = graph.setdefault(title.group(1), Node(title.group(1)))
+    label = _LABEL.search(body)
+    text = label.group(1).replace("\\n", "\n") if label else ""
+    frame = _FRAME.search(text)
+    if frame is not None:
+        size = int(frame.group(1))
+        node.frame = size if node.frame is None else max(node.frame, size)
+        node.dynamic_frame = node.dynamic_frame or frame.group(2) != "static"
+    dyn = _DYNOBJ.search(text)
+    if dyn is not None:
+        node.dynamic_objects = max(node.dynamic_objects, int(dyn.group(1)))
+
+
+def load_dir(ci_dir: Path) -> Graph:
+    """Parse every `*.ci` under ci_dir. Fails when there are none (a build without the flag must not pass)."""
+    files = sorted(ci_dir.rglob("*.ci"))
+    if not files:
+        raise StackError(f"no .ci files under {ci_dir}: was the build made with -fcallgraph-info=su?")
+    graph: Graph = {}
+    for path in files:
+        parse_ci(path.read_text(encoding="utf-8", errors="replace"), graph)
+    return graph
+
+
+def worst_path(graph: Graph, entry: str) -> tuple[int, list[str]]:
+    """The largest sum of frames on any path from `entry`, and that path. Raises StackError on a cycle, a
+    non-static frame, dynamic objects, an unknown callee or a bad indirect call."""
+    if entry not in graph or graph[entry].frame is None:
+        raise StackError(f"entry {entry} is not in the call graph (or has no frame figure)")
+    memo: dict[str, tuple[int, list[str]]] = {}
+    return _walk(graph, entry, memo, [])
+
+
+def _walk(graph: Graph, name: str, memo: dict[str, tuple[int, list[str]]], active: list[str]) -> tuple[int, list[str]]:
+    if name in active:
+        raise StackError("cycle (recursion): " + " -> ".join([*active[active.index(name):], name]))
+    if name in memo:
+        return memo[name]
+    own, kind = _own_cost(graph, name, active)
+    best: tuple[int, list[str]] = (0, [])
+    if kind == "defined":
+        for callee in sorted(graph[name].callees):
+            if callee == INDIRECT:
+                if name not in ALLOW_INDIRECT:
+                    raise StackError(f"indirect call in {name}, which is not on the allow list")
+                continue
+            sub = _walk(graph, callee, memo, [*active, name])
+            if sub[0] > best[0]:
+                best = sub
+    memo[name] = (own + best[0], [name, *best[1]])
+    return memo[name]
+
+
+def _own_cost(graph: Graph, name: str, active: list[str]) -> tuple[int, str]:
+    node = graph[name]
+    if node.frame is None:
+        if name not in ALLOW_EXTERNAL:
+            raise StackError(f"callee {name} has no frame figure and is not on the allow list (via {' -> '.join(active) or 'entry'})")
+        return ALLOW_EXTERNAL[name][0], "external"
+    if node.dynamic_frame or node.dynamic_objects:
+        raise StackError(f"{name} has a dynamic frame or dynamic objects (alloca/VLA)")
+    return node.frame, "defined"
+
+
+def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
+    """Entries to check in `mode`: lines `name bytes [debug]`; `debug` lines are skipped in release mode."""
+    entries: list[tuple[str, int]] = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.split("#", 1)[0].split()
+        if not line:
+            continue
+        if len(line) not in (2, 3) or (len(line) == 3 and line[2] != "debug"):
+            raise StackError(f"{path}:{number}: expected 'name bytes [debug]'")
+        if len(line) == 3 and mode != "debug":
+            continue
+        entries.append((line[0], int(line[1], 0)))
+    if not entries:
+        raise StackError(f"{path}: no entries for mode {mode}")
+    return entries
+
+
+def check(graph: Graph, entries: list[tuple[str, int]], percent: int) -> list[str]:
+    """One report line per entry; a line starting FAIL means the check failed."""
+    lines: list[str] = []
+    for name, stack in entries:
+        limit = stack * percent // 100
+        try:
+            worst, path = worst_path(graph, name)
+        except StackError as err:
+            lines.append(f"FAIL {name}: {err}")
+            continue
+        verdict = "ok  " if worst <= limit else "FAIL"
+        lines.append(f"{verdict} {name}: worst {worst} B of {limit} B ({percent}% of {stack}) via {' -> '.join(path)}")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--ci-dir", type=Path, required=True)
+    parser.add_argument("--entries", type=Path, required=True)
+    parser.add_argument("--mode", choices=("release", "debug"), default="release")
+    parser.add_argument("--percent", type=int, default=60)
+    args = parser.parse_args(argv)
+    try:
+        report = check(load_dir(args.ci_dir), read_entries(args.entries, args.mode), args.percent)
+    except StackError as err:
+        print(f"stack_sum: FAIL: {err}", file=sys.stderr)
+        return 1
+    print("\n".join(report))
+    failed = [line for line in report if line.startswith("FAIL")]
+    print(f"stack_sum: {len(report) - len(failed)} of {len(report)} entries within {args.percent}%")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

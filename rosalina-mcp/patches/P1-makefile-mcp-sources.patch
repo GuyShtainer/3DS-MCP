@@ -1,0 +1,33 @@
+diff --git a/sysmodules/rosalina/Makefile b/sysmodules/rosalina/Makefile
+index e923bca..a1ed0ec 100644
+--- a/sysmodules/rosalina/Makefile
++++ b/sysmodules/rosalina/Makefile
+@@ -24,15 +24,15 @@ export HBLDR_DEFAULT_3DSX_TITLE_NAME ?= "hblauncher_loader"
+ #---------------------------------------------------------------------------------
+ TARGET		:=	$(notdir $(CURDIR))
+ BUILD		:=	build
+-SOURCES		:=	source source/gdb source/menus source/plugin source/redshift
++SOURCES		:=	source source/gdb source/menus source/plugin source/redshift source/mcp/core source/mcp/glue
+ DATA		:=	source/gdb/xml data
+-INCLUDES	:=	include include/gdb include/menus include/redshift
++INCLUDES	:=	include include/gdb include/menus include/redshift source/mcp/core source/mcp/glue
+ 
+ #---------------------------------------------------------------------------------
+ # options for code generation
+ #---------------------------------------------------------------------------------
+ ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+-DEFINES :=	-D__3DS__ -DHBLDR_DEFAULT_3DSX_TID="0x$(HBLDR_DEFAULT_3DSX_TID)ULL" -DHBLDR_DEFAULT_3DSX_TITLE_NAME="\"$(HBLDR_DEFAULT_3DSX_TITLE_NAME)\""
++DEFINES :=	-D__3DS__ $(MCP_DEFINES) -DHBLDR_DEFAULT_3DSX_TID="0x$(HBLDR_DEFAULT_3DSX_TID)ULL" -DHBLDR_DEFAULT_3DSX_TITLE_NAME="\"$(HBLDR_DEFAULT_3DSX_TITLE_NAME)\""
+ 
+ FALSEPOSITIVES := -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread
+ CFLAGS	:=	-g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-value -Os -mword-relocations \
+@@ -41,6 +41,9 @@ CFLAGS	:=	-g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-value -Os -mword-reloc
+ 
+ CFLAGS	+=	$(INCLUDE)
+ 
++# Rosalina-MCP: call-graph and stack-usage files for rosalina-mcp/tools/stack_sum.py (PLAN section 12)
++CFLAGS	+=	-fstack-usage -fcallgraph-info=su
++
+ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
+ 
+ ASFLAGS	:=	-g $(ARCH)

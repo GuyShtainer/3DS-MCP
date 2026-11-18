@@ -1,0 +1,26 @@
+diff --git a/sysmodules/rosalina/source/menus.c b/sysmodules/rosalina/source/menus.c
+index 3a9ff5b..748e43b 100644
+--- a/sysmodules/rosalina/source/menus.c
++++ b/sysmodules/rosalina/source/menus.c
+@@ -42,8 +42,12 @@
+ #include "process_patches.h"
+ #include "luma_config.h"
+ 
++// Rosalina-MCP: the title marks this as a modified version (Luma3DS additional term 7.b/7.c); the page is in mcp_page.c
++extern const char McpPage_MenuTitle[];
++void McpPage_Show(void);
++
+ Menu rosalinaMenu = {
+-    "Rosalina menu",
++    McpPage_MenuTitle,
+     {
+         { "Take screenshot", METHOD, .method = &RosalinaMenu_TakeScreenshot },
+         { "Screen filters...", MENU, .menu = &screenFiltersMenu },
+@@ -54,6 +58,7 @@ Menu rosalinaMenu = {
+         { "Debugger options...", MENU, .menu = &debuggerMenu },
+         { "System configuration...", MENU, .menu = &sysconfigMenu },
+         { "Miscellaneous options...", MENU, .menu = &miscellaneousMenu },
++        { "MCP...", METHOD, .method = &McpPage_Show },
+         { "Save settings", METHOD, .method = &RosalinaMenu_SaveSettings },
+         { "Return To HOME Menu", METHOD, .method = &RosalinaMenu_ReturnToHomeMenu },
+         { "Power off / reboot", METHOD, .method = &RosalinaMenu_PowerOffOrReboot },

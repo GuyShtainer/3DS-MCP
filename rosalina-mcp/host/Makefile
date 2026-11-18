@@ -13,7 +13,7 @@ ifeq ($(SAN),1)
 CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 endif
 
-TESTS := test_smoke
+TESTS := test_smoke test_sha256
 BUILD := build
 
 .PHONY: test clean
@@ -23,6 +23,10 @@ test: $(addprefix $(BUILD)/,$(TESTS))
 
 $(BUILD)/%: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+# tests that link core files: name the sources after the test
+$(BUILD)/test_sha256: test_sha256.c ../src/core/sha256.c ../src/core/sha256.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_sha256.c ../src/core/sha256.c
 
 $(BUILD):
 	mkdir -p $@

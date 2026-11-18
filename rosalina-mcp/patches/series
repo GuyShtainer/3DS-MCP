@@ -1,0 +1,4 @@
+# Applied in this order by build.sh (git apply --check first). PLAN section 2.2 names the hunks.
+P1-makefile-mcp-sources.patch
+P2-menu-title-and-item.patch
+P11-menu-is-open.patch

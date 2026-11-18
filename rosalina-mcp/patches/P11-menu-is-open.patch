@@ -1,0 +1,30 @@
+diff --git a/sysmodules/rosalina/source/menu.c b/sysmodules/rosalina/source/menu.c
+index ca7dd45..218b947 100644
+--- a/sysmodules/rosalina/source/menu.c
++++ b/sysmodules/rosalina/source/menu.c
+@@ -396,6 +396,13 @@ void menuThreadMain(void)
+ }
+ 
+ static s32 menuRefCount = 0;
++
++// Rosalina-MCP: true while the menu holds its framebuffer cache (PLAN section 2.4)
++bool menuIsOpen(void)
++{
++    return menuRefCount != 0;
++}
++
+ void menuEnter(void)
+ {
+     Draw_Lock();
+diff --git a/sysmodules/rosalina/include/menu.h b/sysmodules/rosalina/include/menu.h
+index ad1e3f8..8a64cb1 100644
+--- a/sysmodules/rosalina/include/menu.h
++++ b/sysmodules/rosalina/include/menu.h
+@@ -94,6 +94,7 @@ u32 menuCountItems(const Menu *menu);
+ MyThread *menuCreateThread(void);
+ void    menuEnter(void);
+ void    menuLeave(void);
++bool    menuIsOpen(void);
+ void    menuRequestClose(void);
+ void    menuThreadMain(void);
+ void    menuShow(Menu *root);

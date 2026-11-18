@@ -31,6 +31,9 @@ while [ $# -gt 0 ]; do
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
+# PLAN 3.5: until sitting H0 has measured the cap, the probe (debug) build is judged against the first drill size
+# (stock + 96 KB), not the stock size. SIZE_CAP_OVERRIDE still wins.
+if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ] && [ -z "${SIZE_CAP_OVERRIDE:-}" ]; then SIZE_CAP=$PROBE_CAP; fi
 
 do_fetch() {
     [ -d "$UP/.git" ] || git clone -q "$LUMA_URL" "$UP"
@@ -46,6 +49,8 @@ do_fetch() {
             git -C "$UP" apply "$RM/patches/$patch" || die "patch $patch failed"
         done < "$RM/patches/series"
         if [ -d "$RM/src" ]; then
+            grep -q "\"Rosalina-MCP $BUILD_NAME (modified Luma3DS $LUMA_TAG)\"" "$RM/src/glue/mcp_page.c" ||
+                die "menu title in src/glue/mcp_page.c does not match BUILD_NAME $BUILD_NAME and $LUMA_TAG"
             mkdir -p "$UP/sysmodules/rosalina/source/mcp"
             cp -R "$RM/src/." "$UP/sysmodules/rosalina/source/mcp/"
         fi
@@ -72,6 +77,18 @@ do_build() {
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
     cp "$SM/rosalina/rosalina.cxi" "$OUT/rosalina.cxi"
+    if [ "$STOCK" = 0 ]; then
+        # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
+        mode=release; [ "$DEBUG" = 0 ] || mode=debug
+        rm -rf "$OUT/ci"; mkdir -p "$OUT/ci"
+        cp "$SM"/rosalina/build/*.ci "$OUT/ci/"
+        # not piped to tee: a pipe would hide the check's exit status
+        if python3 "$RM/tools/stack_sum.py" --ci-dir "$OUT/ci" --entries "$RM/stack-entries.txt" --mode "$mode" > "$OUT/stack-report.txt"; then
+            cat "$OUT/stack-report.txt"
+        else
+            cat "$OUT/stack-report.txt"; die "stack check failed"
+        fi
+    fi
     python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina.cxi" --cap "$SIZE_CAP"
     modules='{}'
     if [ "$STOCK" = 1 ]; then
@@ -97,7 +114,7 @@ do_pc() {
     PCB=${BUILD_PC:-$ROOT/../../tools/pc/build-pc}
     LIST="$OUT/pc.list"
     printf '%s\n' rosalina-mcp/build.sh rosalina-mcp/pins.env rosalina-mcp/patches rosalina-mcp/host rosalina-mcp/tools-win \
-        rosalina-mcp/out/fetch-stamp.env rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
+        rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
     flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug"
@@ -107,7 +124,7 @@ do_pc() {
     python3 "$PCB" --owner rosalina-mcp --tree "$ROOT" --list "$LIST" --id "rosalina-$(date +%s)" --deadline 3600 --jobs 2 \
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
         --pull 'rosalina-mcp/out/**' -- "sh rosalina-mcp/build.sh build$flags" || return $?
-    cp "$OUT"/pc/rosalina-mcp/out/* "$OUT/"
+    cp -R "$OUT"/pc/rosalina-mcp/out/* "$OUT/"
     PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina.cxi" --cap "$SIZE_CAP"
     echo "sha256 $(shasum -a 256 "$OUT/rosalina.cxi" | cut -d' ' -f1)"
 }

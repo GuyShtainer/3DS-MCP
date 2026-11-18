@@ -1,0 +1,21 @@
+# Thread entries for rosalina-mcp/tools/stack_sum.py: `function  stack_bytes  [debug]`. The check fails if the worst
+# call path from the function is over 60 % of the stack. Add a line with every new thread (PLAN section 2.3).
+#
+# McpPage_Show runs on Luma's menu thread (0x3000 stack, menu.c:198) below menuThreadMain and menuShow (the menu
+# stack, 0x80 saved menu pointers and indices: about 1 KB). It gets an allotment of 0x1800 of that stack.
+McpPage_Show               0x1800
+# Probe threads (mcp_probe.c): the probe thread, the 4961 server, and the sub-threads of services/threads.
+McpProbe_ThreadMain        0x4000  debug
+McpProbe_Mem               0x4000  debug
+McpProbe_Threads           0x4000  debug
+McpProbe_Services          0x4000  debug
+McpProbe_AmCancel          0x4000  debug
+McpProbe_Net               0x4000  debug
+McpProbe_Hold              0x4000  debug
+McpProbe_ServerMain        0x3000  debug
+McpProbe_ThreadBody        0x1000  debug
+McpProbe_StepPs            0x1000  debug
+McpProbe_StepPtm           0x1000  debug
+McpProbe_StepMcu           0x1000  debug
+McpProbe_StepAm            0x1000  debug
+McpProbe_StepAmCancel      0x1000  debug
