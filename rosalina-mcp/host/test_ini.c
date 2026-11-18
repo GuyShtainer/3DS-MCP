@@ -172,9 +172,9 @@ static void sixteen_ids(void)
     McpIni c;
     size_t at = 0;
     for (unsigned n = 16; n <= 17; n++) {
-        at = (size_t)sprintf(text, "protect = ");
+        at = (size_t)snprintf(text, sizeof text, "protect = ");
         for (unsigned i = 0; i < n; i++) {
-            at += (size_t)sprintf(text + at, "%s00040000000000%02x", i ? "," : "", i + 1u);
+            at += (size_t)snprintf(text + at, sizeof text - at, "%s00040000000000%02x", i ? "," : "", i + 1u);
         }
         strcpy(text + at, "\nend = 1\n");
         if (n == 16) {

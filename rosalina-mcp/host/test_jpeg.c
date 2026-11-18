@@ -706,6 +706,49 @@ static void test_quality(void)
     img_free(&im);
 }
 
+/* r11: a sink that fails once makes every later mj_feed return MJ_E_SINK, even though the sink would now succeed. */
+static int g_fail_calls;
+static int sink_fail_once(void *ctx, const uint8_t *d, uint32_t n)
+{
+    (void)ctx;
+    (void)d;
+    (void)n;
+    return g_fail_calls++ == 0 ? -1 : 0;
+}
+
+static void test_sink_fails_once(void)
+{
+    Img im;
+    McpJpegStore *mem = malloc(sizeof *mem);
+    McpJpeg *j;
+    McpJpegCfg c;
+    unsigned done = 0;
+    int rc;
+    img_make(&im, 0, PIX_RGB565);
+    memset(&c, 0, sizeof c);
+    c.width = (uint16_t)im.w;
+    c.height = (uint16_t)im.h;
+    c.fmt = (uint8_t)im.fmt;
+    c.quality = MJ_Q_BEST;
+    c.sub420 = 1;
+    c.sink = sink_fail_once;
+    c.work = g_work;
+    c.work_cap = sizeof g_work;
+    g_fail_calls = 0;
+    rc = mj_begin(&j, mem, &c);
+    while (rc == 0 && done + 2u < im.h) {
+        rc = mj_feed(j, im.stored + (size_t)done * im.stride, im.stride, 1u);
+        done++;
+    }
+    expect(rc == MJ_E_SINK, "a sink that fails once makes the encode fail with MJ_E_SINK");
+    if (done + 2u <= im.h) {
+        expect(mj_feed(j, im.stored, im.stride, 1u) == MJ_E_SINK, "the first later mj_feed returns MJ_E_SINK");
+        expect(mj_feed(j, im.stored, im.stride, 1u) == MJ_E_SINK, "the second later mj_feed returns MJ_E_SINK");
+    }
+    free(mem);
+    img_free(&im);
+}
+
 static void test_exact_buffer(void)
 {
     Img im;
@@ -869,15 +912,17 @@ static void bench(void)
                 Out o;
                 double ms;
                 int rc = 0;
-                clock_gettime(CLOCK_MONOTONIC, &t0);
+                unsigned done = 0;
+                memset(&o, 0, sizeof o);
+                timespec_get(&t0, TIME_UTC);
                 for (r = 0; r < REPS && rc == 0; r++) {
+                    free(o.p); /* the previous frame's buffer; NULL the first time */
+                    o.p = NULL;
                     rc = enc_img(&im, q, sub, half, 16u, &o, NULL);
-                    if (r + 1u < REPS) {
-                        free(o.p);
-                    }
+                    done++;
                 }
-                clock_gettime(CLOCK_MONOTONIC, &t1);
-                ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / REPS;
+                timespec_get(&t1, TIME_UTC);
+                ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / (done ? done : 1u);
                 printf("  %-7s  %s  %-5s  %6u  %8.3f%s\n", qn[q], sub ? "4:2:0" : "4:4:4", half ? "half" : "full", o.len, ms,
                        rc ? "  ERROR" : "");
                 free(o.p);
@@ -906,6 +951,7 @@ int main(int argc, char **argv)
     test_half();
     test_quality();
     test_exact_buffer();
+    test_sink_fails_once();
     test_noise();
     test_params();
     printf("%lu checks, %d failed\n", g_checks, g_failed);
