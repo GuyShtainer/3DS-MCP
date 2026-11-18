@@ -283,16 +283,16 @@ def test_sender_cut_stops_a_run_against_a_receiver_that_stops_reading() -> None:
     assert cut and sent < probe.MB8 and secs < 3.0
 
 
-def test_one_net_run_reads_the_go_line_then_sends_8mb() -> None:
+def test_net_connection_reads_the_go_line_then_sends_8mb() -> None:
     sink: list[int] = []
     listener, thread = _receiver(sink)
-    out = probe.one_net_run("127.0.0.1", listener.getsockname()[1], 30.0, 2.0, "a0", 1)
+    kind, step, run, out = probe.net_connection("127.0.0.1", listener.getsockname()[1], 30.0, 2.0, lambda m: "")
     thread.join(5)
     listener.close()
-    assert out == f"sent {probe.MB8} bytes in " + out.split(" in ")[1] and sink == [probe.MB8] and "[console said" not in out
+    assert (kind, step, run) == ("run", "a0", 1) and out.startswith(f"sent {probe.MB8} bytes in ") and sink == [probe.MB8]
 
 
-def test_gate_waits_for_the_gate_line_asks_guy_then_sends_g() -> None:
+def test_net_connection_gate_asks_guy_then_sends_g() -> None:
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -307,23 +307,52 @@ def test_gate_waits_for_the_gate_line_asks_guy_then_sends_g() -> None:
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     prompts: list[str] = []
-    probe.net_gate("127.0.0.1", listener.getsockname()[1], print, lambda m: prompts.append(m) or "", "d0", 2.0)
+    res = probe.net_connection("127.0.0.1", listener.getsockname()[1], 30.0, 2.0, lambda m: prompts.append(m) or "")
     thread.join(5)
     listener.close()
-    assert got == [b"g"] and "start input" in prompts[0]
+    assert got == [b"g"] and "start input" in prompts[0] and res[:2] == ("gate", "d0")
+
+
+def _drive(monkeypatch: pytest.MonkeyPatch, script: list[tuple[str, str, int, str]], **kw: object) -> tuple[list[str], list[str], str]:
+    done_lines = iter([0, 1])  # count of `done` lines before the drive, then after it
+    monkeypatch.setattr(probe, "fetch_log", lambda host, port=0: "H1a-12 probe net-levers done\n" * next(done_lines))
+    it = iter(script)
+    monkeypatch.setattr(probe, "net_connection", lambda host, port, cut, wait, ask: _next(it, ask))
+    prompts: list[str] = []
+    said: list[str] = []
+    text = probe.drive_net_levers("h", 1, said.append, lambda m: prompts.append(m) or "", poll_s=0, sleep=lambda s: None, **kw)
+    return said, prompts, text
+
+
+def _next(it, ask):
+    item = next(it)
+    if item[0] == "gate":
+        ask("gate")
+    return item
+
+
+def _script(skip_c: bool) -> list[tuple[str, str, int, str]]:
+    out: list[tuple[str, str, int, str]] = []
+    for step in probe.NET_STEPS:
+        if skip_c and step == "c":
+            continue
+        if step == "d0":
+            out.append(("gate", "d0", 0, "gate passed"))
+        out += [("run", step, r, "ok") for r in range(1, probe.NET_RUNS_PER_STEP + 1)]
+    return out
 
 
 def test_drive_net_levers_runs_twelve_runs_gates_before_d0_and_prompts_after_d(monkeypatch: pytest.MonkeyPatch) -> None:
-    done_lines = iter([0, 1])  # count of `done` lines before the drive, then after it
-    monkeypatch.setattr(probe, "fetch_log", lambda host, port=0: "H1a-12 probe net-levers done\n" * next(done_lines))
-    runs: list[str] = []
-    monkeypatch.setattr(probe, "one_net_run", lambda host, port, cut, wait, step="", run=0: runs.append(f"{step}{run}") or "ok")
-    events: list[str] = []
-    monkeypatch.setattr(probe, "net_gate", lambda host, port, say, ask, step, wait: events.append("gate:" + step))
-    prompts: list[str] = []
-    said: list[str] = []
-    text = probe.drive_net_levers("h", 1, said.append, lambda m: prompts.append(m) or "", poll_s=0, sleep=lambda s: None)
-    assert len(runs) == 12 and "net-levers" in text and events == ["gate:d0"]
-    assert len(prompts) == 1 and "Stop input" in prompts[0]
-    order = [m.split(" run")[0] for m in said if " run " in m]
+    said, prompts, text = _drive(monkeypatch, _script(False))
+    assert sum(m.startswith("(") for m in said) == 12 and "net-levers" in text
+    assert len(prompts) == 2 and "Stop input" in prompts[1]
+    order = [m.split(" run")[0] for m in said if m.startswith("(")]
     assert order.index("(d0)") > order.index("(c)")
+
+
+def test_drive_net_levers_follows_a_console_that_skips_c_and_ignores_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    said, prompts, _ = _drive(monkeypatch, _script(True), skip=("a",))
+    assert sum(m.startswith("(") for m in said) == 10 and not any("(c) run" in m for m in said)
+    assert any("(d0) run 2" in m for m in said) and any("(d) run 2" in m for m in said)
+    assert any("--skip is ignored" in m for m in said) and "Stop input" in prompts[-1]
+

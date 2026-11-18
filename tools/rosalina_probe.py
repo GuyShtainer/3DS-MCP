@@ -573,69 +573,60 @@ def send_run(sock: socket.socket, cut_s: float = RUN_CUT_S, total: int = MB8, cl
     return sent, clock() - start, cut
 
 
-def one_net_run(host: str, port: int, cut_s: float, connect_wait_s: float, step: str = "", run: int = 0) -> str:
-    """One run: connect (waiting for the probe's listener), read its `go` line, send, close. The result as one line."""
+def net_connection(host: str, port: int, cut_s: float, connect_wait_s: float, ask: Callable[[str], str]) -> tuple[str, str, int, str]:
+    """One connection, led by the console: connect (waiting for the probe's listener), read its first line and branch.
+    `NL1 gate=<step>`: have Guy start input and the debugger, send GATE_GO. `NL1 step=<name> run=<n> go`: send the run.
+    Returns (kind, step, run, result line); kind is "gate", "run" or "error" (step "" and run 0 then)."""
     try:
         sock = connect_retry(host, port, connect_wait_s)
     except OSError as err:
-        return f"no connection ({err})"
+        return "error", "", 0, f"no connection ({err})"
     with sock:
         sock.settimeout(IO_TIMEOUT_S)
         try:
             line = read_line(sock)
         except OSError as err:
-            return f"no go line ({err})"
+            return "error", "", 0, f"no first line ({err})"
+        gate = GATE_LINE.match(line)
+        if gate:
+            ask("Open the Rosalina menu, start input and the debugger, close the menu, then press Enter here.")
+            sock.sendall(GATE_GO)
+            return "gate", gate["step"], 0, "gate passed"
         match = GO_LINE.match(line)
         if not match:
-            return f"unexpected first line {line!r} (wanted 'NL1 step=<name> run=<n> go')"
+            return "error", "", 0, f"unexpected first line {line!r} (wanted 'NL1 step=<name> run=<n> go' or 'NL1 gate=<step>')"
         sent, secs, cut = send_run(sock, cut_s)
         try:
             sock.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-    tag = "" if (not step or (match["step"] == step and int(match["run"]) == run)) else f" [console said step={match['step']} run={match['run']}]"
-    return f"sent {sent} bytes in {secs:.1f} s" + (" (cut)" if cut else "") + tag
-
-
-def net_gate(host: str, port: int, say: Callable[[str], None], ask: Callable[[str], str], step: str, connect_wait_s: float) -> None:
-    """The gate before step d0: connect, read `NL1 gate=<step>`, have Guy start input and the debugger, send GATE_GO."""
-    try:
-        sock = connect_retry(host, port, connect_wait_s)
-    except OSError as err:
-        say(f"gate ({step}): no connection ({err})")
-        return
-    with sock:
-        sock.settimeout(IO_TIMEOUT_S)
-        line = read_line(sock)
-        if not GATE_LINE.match(line):
-            say(f"gate ({step}): unexpected first line {line!r} (wanted 'NL1 gate={step}')")
-            return
-        ask("Open the Rosalina menu, start input and the debugger, close the menu, then press Enter here.")
-        sock.sendall(GATE_GO)
+    return "run", match["step"], int(match["run"]), f"sent {sent} bytes in {secs:.1f} s" + (" (cut)" if cut else "")
 
 
 def drive_net_levers(host: str, port: int, say: Callable[[str], None], ask: Callable[[str], str], *, cut_s: float = RUN_CUT_S,
                      connect_wait_s: float = 130.0, skip: tuple[str, ...] = (), pick_timeout_s: float = PICK_WAIT_S,
                      poll_s: float = POLL_S, sleep: Callable[[float], None] = time.sleep, log_port: int = PORT) -> str:
     """H1a-12 driver: the probe pauses the 4961 server while it runs, so it is driven from its own port 4962 and the log
-    is fetched from 4961 afterwards. The first connection (retried until Guy has picked net-levers) is run 1 of (a0)."""
+    is fetched from 4961 afterwards. The console leads: each connection's first line says whether it is a gate or which
+    step and run it is, so a step the console skips (for example (c) when an app runs) cannot desync the Mac.
+    `skip` is only a warning now. The first connection (retried until Guy has picked net-levers) is run 1 of (a0)."""
     try:
         before = count_markers(fetch_log(host, log_port), "net-levers", "done")
     except OSError:
         before = 0
+    if skip:
+        say("--skip is ignored: the console decides which steps to run (" + ",".join(skip) + ")")
     say("Pick 'net-levers' on the console's MCP page at HOME, no app running; waiting for it to start.")
-    first_wait = pick_timeout_s
-    for step in NET_STEPS:
-        if step in skip:
-            say(f"step ({step}) skipped by --skip")
-            continue
-        if step == "d0":
-            net_gate(host, port, say, ask, step, connect_wait_s)
-        for run in range(1, NET_RUNS_PER_STEP + 1):
-            say(f"({step}) run {run}: " + one_net_run(host, port, cut_s, first_wait, step, run))
-            first_wait = connect_wait_s
-        if step == "d":
+    wait = pick_timeout_s
+    for _ in range(len(NET_STEPS) * NET_RUNS_PER_STEP + 1):  # a bound: every run plus the gate
+        kind, step, run, result = net_connection(host, port, cut_s, wait, ask)
+        wait = connect_wait_s
+        say((f"({step}) run {run}: " if kind == "run" else f"gate ({step}): " if kind == "gate" else "") + result)
+        if kind == "error":
+            break
+        if kind == "run" and step == "d" and run >= NET_RUNS_PER_STEP:
             ask("Stop input and the debugger now (menu), then press Enter here.")
+            break
     deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
         try:
