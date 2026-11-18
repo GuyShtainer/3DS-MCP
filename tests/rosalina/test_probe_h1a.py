@@ -356,3 +356,19 @@ def test_drive_net_levers_follows_a_console_that_skips_c_and_ignores_skip(monkey
     assert any("(d0) run 2" in m for m in said) and any("(d) run 2" in m for m in said)
     assert any("--skip is ignored" in m for m in said) and "Stop input" in prompts[-1]
 
+
+
+def test_drive_net_levers_goes_on_after_a_first_line_error_and_always_asks_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = _script(False)
+    script[-2] = ("error", "", 0, "unexpected first line ''")  # (d) run 1 sends no line
+    said, prompts, _ = _drive(monkeypatch, script)
+    assert any("unexpected first line" in m for m in said) and any("(d) run 2" in m for m in said)
+    assert len(prompts) == 2 and "Stop input" in prompts[1]
+
+
+def test_drive_net_levers_stops_on_no_connection_but_still_asks_stop_after_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [("run", "a0", 1, "ok"), ("gate", "d0", 0, "gate passed"), ("noconn", "", 0, "no connection (x)")]
+    said, prompts, _ = _drive(monkeypatch, script)
+    assert len(prompts) == 2 and "Stop input" in prompts[1]
+    _, prompts, _ = _drive(monkeypatch, [("noconn", "", 0, "no connection (x)")])
+    assert prompts == []

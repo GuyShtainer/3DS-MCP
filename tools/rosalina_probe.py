@@ -576,11 +576,12 @@ def send_run(sock: socket.socket, cut_s: float = RUN_CUT_S, total: int = MB8, cl
 def net_connection(host: str, port: int, cut_s: float, connect_wait_s: float, ask: Callable[[str], str]) -> tuple[str, str, int, str]:
     """One connection, led by the console: connect (waiting for the probe's listener), read its first line and branch.
     `NL1 gate=<step>`: have Guy start input and the debugger, send GATE_GO. `NL1 step=<name> run=<n> go`: send the run.
-    Returns (kind, step, run, result line); kind is "gate", "run" or "error" (step "" and run 0 then)."""
+    Returns (kind, step, run, result line); kind is "gate", "run", "error" (a connection with no usable first line) or "noconn"
+    (the console is no longer listening); step "" and run 0 for the last two."""
     try:
         sock = connect_retry(host, port, connect_wait_s)
     except OSError as err:
-        return "error", "", 0, f"no connection ({err})"
+        return "noconn", "", 0, f"no connection ({err})"
     with sock:
         sock.settimeout(IO_TIMEOUT_S)
         try:
@@ -618,15 +619,18 @@ def drive_net_levers(host: str, port: int, say: Callable[[str], None], ask: Call
         say("--skip is ignored: the console decides which steps to run (" + ",".join(skip) + ")")
     say("Pick 'net-levers' on the console's MCP page at HOME, no app running; waiting for it to start.")
     wait = pick_timeout_s
+    gate_passed = False
     for _ in range(len(NET_STEPS) * NET_RUNS_PER_STEP + 1):  # a bound: every run plus the gate
         kind, step, run, result = net_connection(host, port, cut_s, wait, ask)
         wait = connect_wait_s
         say((f"({step}) run {run}: " if kind == "run" else f"gate ({step}): " if kind == "gate" else "") + result)
-        if kind == "error":
+        gate_passed = gate_passed or kind == "gate"
+        if kind == "noconn":  # the only break: the console is no longer listening; an "error" is reported and the loop goes on
             break
         if kind == "run" and step == "d" and run >= NET_RUNS_PER_STEP:
-            ask("Stop input and the debugger now (menu), then press Enter here.")
             break
+    if gate_passed:  # input and the debugger are on: always ask for the stop before leaving the loop
+        ask("Stop input and the debugger now (menu), then press Enter here.")
     deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
         try:
