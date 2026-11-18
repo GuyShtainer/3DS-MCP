@@ -17,8 +17,8 @@ reading by line 1 (socFcntl, patch P10), 2 or 3 of PLAN section 2.5, U unguarded
                                                print PASS / FAIL / NOT RUN per pass line (LOGFILE: a probe.log copy
                                                fetched by FTP while the server is down; no host and no wait then)
   rosalina_probe.py --host HOST net-levers [LOGFILE]
-                                               H1a-12: the 8 MB sender per run (cut at 60 s), the prompts before (d0)
-                                               and after (d), the clock triples and the rate table with the 20 % rule
+                                               H1a-12: the 8 MB sender per run (cut at 60 s) on port 4962, the gate prompt
+                                               before (d0) and the stop prompt after (d), the clock triples and the rate table with the 20 % rule
 
 The host comes from --host or the PROBE_HOST environment variable; nothing is stored. Standard library only.
 """
@@ -197,38 +197,61 @@ def run_unguarded(host: str, port: int = PORT) -> str:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# H1a probes (PLAN section 12.1, M1s-2; rows H1a-9, H1a-11, H1a-12). ONE TABLE of log-line patterns: the main loop
-# aligns it with rosalina-mcp/PROBE-LOG-FORMAT.md at merge. The console lines were not final when this was written;
-# every pattern below is this driver's assumption of them. Each regex matches one whole line; named groups are the
-# fields. A line that matches nothing is ignored, so a renamed line shows as NOT RUN, never as a false PASS.
+# H1a probes (PLAN section 12.1, M1s-2; rows H1a-9, H1a-11, H1a-12). ONE TABLE of log-line patterns, copied from the
+# format strings of rosalina-mcp/src/glue/mcp_probe.c (the C source wins over PROBE-LOG-FORMAT.md). Each regex matches
+# one whole line; named groups are the fields. A line that matches nothing is ignored, so a renamed line shows as
+# NOT RUN, never as a false PASS.
 # ---------------------------------------------------------------------------------------------------------------
 HEX = r"0x[0-9a-fA-F]+"
+NL = "H1a-12 net-levers"
 PATTERNS: dict[str, re.Pattern[str]] = {
-    # any probe: "<row> probe <name> start" / "... done" (as mcp_probe.c writes them for the H0 probes)
+    # any probe: "<row> probe <name> start" / "... done" (McpProbe_ThreadMain)
     "marker": re.compile(r"^(?P<row>H\d[a-z]?-\d+b?) probe (?P<name>\S+) (?P<edge>start|done)\b"),
-    # H1a-11, the AM re-test. read: the three reads; call: one AM call and its result code;
-    # titles: whether the probe's title is in the AM title list; refused/stop: the refusals and the stop rule
-    "am_read": re.compile(rf"^H1a-11 am read when=(?P<when>\w+) pending=(?P<pending>\d+) tickets=(?P<tickets>\d+) title_ticket=(?P<title_ticket>[01])\b"),
-    "am_call": re.compile(rf"^H1a-11 am call=(?P<call>\w+) res=(?P<res>{HEX})"),
-    "am_titles": re.compile(r"^H1a-11 am titles when=(?P<when>\w+) present=(?P<present>[01])\b"),
-    "am_refused": re.compile(r"^H1a-11 am refused (?P<why>.*)$"),
-    "am_stop": re.compile(r"^H1a-11 am stop (?P<why>.*)$"),
-    "am_p3_refused": re.compile(r"^H1a-11 am AM refused before the test\b"),
-    # H1a-12, net-levers. run: one 8 MB run; step_failed / step_skipped: a step that did not run; clock: the
-    # svcGetSystemInfo(0x10001, 0..2) triple; map512: the 512 KB mapping; d0_started: input and debugger started
-    # with the buffers set; second_session: the soc:U second session of step (d)
-    "net_run": re.compile(r"^H1a-12 net step=(?P<step>\w+) run=(?P<run>\d+) bytes=(?P<bytes>\d+) ms=(?P<ms>\d+) kBps=(?P<kbps>\d+)\b"),
-    "net_step_failed": re.compile(rf"^H1a-12 net step=(?P<step>\w+) failed res=(?P<res>{HEX})"),
-    "net_step_skipped": re.compile(r"^H1a-12 net step=(?P<step>\w+) skipped (?P<why>.*)$"),
-    "net_clock": re.compile(r"^H1a-12 net clock when=(?P<when>\w+) sys0=(?P<s0>\d+) sys1=(?P<s1>\d+) sys2=(?P<s2>\d+)\b"),
-    "net_map512": re.compile(rf"^H1a-12 net map512 res=(?P<res>{HEX}) mapped=(?P<mapped>[01])\b"),
-    "net_d0_started": re.compile(r"^H1a-12 net step=d0 started input=(?P<input>[01]) debugger=(?P<debugger>[01])\b"),
-    "net_second_session": re.compile(rf"^H1a-12 net step=d second_session res=(?P<res>{HEX})"),
-    # H1a-9: the H0-6 mem line, taken by probe `mem` (free SYSTEM bytes: sys.free in parse_log)
+    # H1a-11, the AM re-test. am_init: amInit's code; am_cannot: the CIA is missing; am_read: the read set
+    # (T is 1, 0 or -1 when its read failed); am_step: one AM call (tag p1, p2, p3a, p3b, boot) and its result;
+    # am_second: part 3's measurement; am_p2_result: part 2's install code; am_refused / am_stop: the refusals
+    "am_init": re.compile(rf"^H1a-11 am (?P<probe>\S+) amInit res=(?P<res>{HEX})"),
+    "am_cannot": re.compile(r"^H1a-11 am (?P<probe>\S+) cannot run: (?P<why>.*)$"),
+    "am_read": re.compile(rf"^H1a-11 am reads when=(?P<when>\w+) pending=(?P<pending>\d+) pend_res=(?P<pend_res>{HEX}) "
+                          rf"title_pending=(?P<title_pending>-?\d+) tickets=(?P<tickets>\d+) tk_res=(?P<tk_res>{HEX}) "
+                          rf"title_ticket=(?P<title_ticket>-?\d+) tkl_res=(?P<tkl_res>{HEX}) installed=(?P<installed>-?\d+) "
+                          rf"tl_res=(?P<tl_res>{HEX})"),
+    "am_step": re.compile(rf"^H1a-11 am (?P<tag>\w+) step=(?P<step>\w+) res=(?P<res>{HEX})(?: invalid_state=(?P<inv>[01]))?"),
+    "am_second": re.compile(rf"^H1a-11 am p3 second_start res=(?P<res>{HEX})"),
+    "am_p2_result": re.compile(rf"^H1a-11 am p2 result install=(?P<res>{HEX})"),
+    "am_refused": re.compile(r"^H1a-11 am refused why=(?P<why>[^:\s]+)"),
+    "am_stop": re.compile(rf"^H1a-11 am stop part=1 why=(?P<why>\w+) res=(?P<res>{HEX}) invalid_state=(?P<inv>[01])"),
+    "am_p3_refused": re.compile(r"^H1a-11 am p3 AM refused before the test\b"),
+    # H1a-12, net-levers. run: one 8 MB run; run_failed: a run that did not happen; run_detail: its codes;
+    # step_skipped / sess2_dead: a step that did not run; clock: the svcGetSystemInfo(0x10001, 0..2) triple;
+    # arena_kept: the arena that was kept; gate: the (d0) gate; sess2: the second soc:U session of step (d)
+    "net_run": re.compile(rf"^{NL} run step=(?P<step>\w+) n=(?P<run>\d+) bytes=(?P<bytes>\d+) ms=(?P<ms>\d+) kibps=(?P<kibps>\d+) "
+                          r"recv=(?P<recv>\d+) dropped=(?P<dropped>\d+) cut=(?P<cut>[01])"),
+    "net_run_failed": re.compile(rf"^{NL} run step=(?P<step>\w+) n=(?P<run>\d+) failed (?P<why>.*)$"),
+    "net_run_detail": re.compile(rf"^{NL} run_detail step=(?P<step>\w+) n=(?P<run>\d+) recv_rc=(?P<recv_rc>-?\d+) "
+                                 rf"write_res=(?P<write_res>{HEX}) .*\bsess2_err=(?P<sess2_err>-?\d+)"),
+    "net_step_skipped": re.compile(rf"^{NL} step=(?P<step>\w+) skipped: (?P<why>.*)$"),
+    "net_sess2_dead": re.compile(rf"^{NL} step=(?P<step>\w+): (?P<why>the second session did not open.*)$"),
+    "net_clock": re.compile(rf"^{NL} clock when=(?P<when>\w+) clk=(?P<s0>-?\d+) higher=(?P<s1>-?\d+) l2=(?P<s2>-?\d+) res=(?P<res>{HEX})"),
+    "net_triple_equal": re.compile(rf"^{NL} clock triple_equal=(?P<equal>[01])"),
+    "net_clock_restore_skipped": re.compile(rf"^{NL} clock restore skipped: (?P<why>.*)$"),
+    "net_arena_map": re.compile(rf"^{NL} arena map addr=(?P<addr>{HEX}) size=(?P<size>{HEX}) res=(?P<res>{HEX}) got=(?P<got>{HEX})"),
+    "net_arena_refused": re.compile(rf"^{NL} arena size=(?P<size>{HEX}) refused_by_floor"),
+    "net_arena_kept": re.compile(rf"^{NL} arena kept=(?P<kept>{HEX}) big=(?P<big>[01])"),
+    "net_gate": re.compile(rf"^{NL} gate step=(?P<step>\w+) go=(?P<go>[01]) menu_shut=(?P<shut>[01]) soc_refs=(?P<refs>-?\d+) "
+                           r"soc_enabled=(?P<enabled>[01]) buffers_set_socket_alive=(?P<alive>[01])"),
+    "net_sess2": re.compile(rf"^{NL} sess2 srvGetServiceHandle res=(?P<res>{HEX}) handle=(?P<handle>[01])"),
+    # H1a-9: the H0-6 mem line, taken by probe `mem` (free SYSTEM bytes: SYS free=; the first APP/SYS/BASE words)
     "mem": re.compile(r"^H0-6 mem when=(?P<when>\w+) .*\bSYS free=(?P<sys_free>\d+)\b"),
 }
-NET_COMMAND = b"N"  # first byte of the net-levers receive connection (assumption; console side not final)
-NET_PORT = PORT
+# The console's receive protocol (mcp_probe.c nl_accept, nl_run_go, nl_gate): the Mac sends NO command byte. Per run it
+# connects to NET_PORT (retrying: a listener exists only while the console waits for that connection), reads the text
+# line `NL1 step=<name> run=<n> go\n`, then sends the 8 MB. The gate before step d0 is a connection of its own: the
+# console sends `NL1 gate=d0\n`, and the Mac sends one byte (GATE_GO) when Guy is done.
+GO_LINE = re.compile(r"^NL1 step=(?P<step>\w+) run=(?P<run>\d+) go$")
+GATE_LINE = re.compile(r"^NL1 gate=(?P<step>\w+)$")
+GATE_GO = b"g"
+NET_PORT = 4962  # NL_PORT: the probe's own port; the 4961 server is paused while net-levers runs
 MB8 = 8 * 1024 * 1024
 RUN_CUT_S = 60.0
 SEND_CHUNK = 64 * 1024
@@ -299,21 +322,28 @@ def pick_then_wait(fetch: Callable[[], str], probe: str, say: Callable[[str], No
                        "fetch /3ds-mcp/link/probe.log by FTP and pass it as LOGFILE")
 
 
-def _reads(events: list[tuple[str, dict[str, str]]]) -> dict[str, dict[str, str]]:
+Events = list[tuple[str, dict[str, str]]]
+READ_RES = ("pend_res", "tk_res", "tkl_res", "tl_res")
+
+
+def _reads(events: Events) -> dict[str, dict[str, str]]:
     return {g["when"]: g for n, g in events if n == "am_read"}
 
 
-def _calls(events: list[tuple[str, dict[str, str]]], prefix: str) -> dict[str, str]:
-    return {g["call"]: g["res"] for n, g in events if n == "am_call" and g["call"].startswith(prefix)}
+def _calls(events: Events, prefix: str) -> dict[str, str]:
+    """`am <tag> step=<S> res=R` lines as {"<tag>_<S>": R}; prefix filters by tag (p1, p2, p3a, p3b, boot)."""
+    return {f"{g['tag']}_{g['step']}": g["res"] for n, g in events if n == "am_step" and g["tag"].startswith(prefix)}
 
 
-def _ticket_count_check(name: str, reads: dict[str, dict[str, str]], when: str, baseline: str | None) -> Check | None:
-    got = reads.get(when)
+def _count_check(name: str, got: dict[str, str] | None, baseline: str | None, extra: str = "") -> Check:
+    """No pending title (title_pending=0) and the ticket count as at the start; a read that failed is a FAIL."""
     if got is None or baseline is None:
-        return None
-    ok = got["pending"] == "0" and got["tickets"] == baseline
-    detail = f"pending={got['pending']} tickets={got['tickets']} (at start {baseline})"
-    return name, PASS if ok else FAIL, detail
+        return name, NOT_RUN, "reads missing"
+    detail = f"title_pending={got['title_pending']} tickets={got['tickets']} (at start {baseline})"
+    failed = [f"{k}={got[k]}" for k in READ_RES if not is_ok(got[k])]
+    if failed:
+        return name, FAIL, "a read failed: " + ", ".join(failed)
+    return name, PASS if got["title_pending"] == "0" and got["tickets"] == baseline else FAIL, detail + extra
 
 
 def judge_am(text: str, entry: str) -> list[Check]:
@@ -322,79 +352,81 @@ def judge_am(text: str, entry: str) -> list[Check]:
     events = scan(seg)
     reads = _reads(events)
     refused = [g["why"] for n, g in events if n == "am_refused"]
-    stops = [g["why"] for n, g in events if n == "am_stop"]
+    stops = [g["why"] + f" res={g['res']} invalid_state={g['inv']}" for n, g in events if n == "am_stop"]
     if entry == "am-after-boot":
         return _judge_after_boot(text, events, reads)
-    if refused:
-        return [("probe ran (no refusal)", FAIL, "refused: " + refused[0])]
-    checks: list[Check] = [("probe ran (no refusal)", PASS if events else NOT_RUN, "" if events else "no H1a-11 lines in the log")]
-    base = reads.get("start", {}).get("tickets")
+    broken = [f"amInit res={g['res']}" for n, g in events if n == "am_init" and not is_ok(g["res"])]
+    broken += [g["why"] for n, g in events if n == "am_cannot"]
+    if refused or broken:
+        return [("probe ran (no refusal)", FAIL, ("refused: " + refused[0]) if refused else ("cannot run: " + broken[0]))]
+    checks: list[Check] = [("probe ran (no refusal)", PASS if reads else NOT_RUN, "" if reads else "no H1a-11 reads in the log")]
+    base = reads.get("p1_start", {}).get("tickets")
     stopped = bool(stops)
     if entry == "am-retest":
         checks.append(_part1(events, reads, base, stops))
-    if entry == "am-retest-2-3" and base is None:
-        base = reads.get("p2_start", {}).get("tickets")
+    if entry == "am-retest-2-3" or base is None:
+        base = reads.get("p2_start", {}).get("tickets", base)
     checks.append(_part2(events, reads, base, stopped))
     checks.append(_part3(events, stopped))
     return checks
 
 
-def _part1(events: list[tuple[str, dict[str, str]]], reads: dict[str, dict[str, str]], base: str | None, stops: list[str]) -> Check:
+def _part1(events: Events, reads: dict[str, dict[str, str]], base: str | None, stops: list[str]) -> Check:
     name = "part 1: start, write, cancel OK; no pending title; ticket count as at start (before clean-up)"
-    calls = _calls(events, "p1_")
-    needed = ("p1_start", "p1_write", "p1_cancel")
-    if any(c not in calls for c in needed):
-        return name, (FAIL if stops else NOT_RUN), ("stop rule: " + stops[0]) if stops else "part 1 calls not in the log"
-    bad = [f"{c}={calls[c]}" for c in needed if not is_ok(calls[c])]
+    calls = _calls(events, "p1")
+    needed = ("p1_start", "p1_write16k", "p1_cancel")
+    bad = [f"{c}={calls[c]}" for c in needed if c in calls and not is_ok(calls[c])]
     if bad:
         return name, FAIL, "refused: " + ", ".join(bad) + (" | stop rule: " + stops[0] if stops else "")
-    got = reads.get("p1")
-    if got is None or base is None:
-        return name, NOT_RUN, "reads missing"
+    if any(c not in calls for c in needed):
+        return name, (FAIL if stops else NOT_RUN), ("stop rule: " + stops[0]) if stops else "part 1 calls not in the log"
+    got = reads.get("p1_after_cancel")
     note = ""
-    if got["title_ticket"] == "1":
+    if got is not None and got["title_ticket"] == "1":
         note = "; a ticket was left (recorded: the step-6 ticket rule of section 7.2 has work to do)"
-    ok = got["pending"] == "0" and got["tickets"] == base
-    return name, PASS if ok else FAIL, f"pending={got['pending']} tickets={got['tickets']} (at start {base}){note}"
+    return _count_check(name, got, base, note)
 
 
-def _part2(events: list[tuple[str, dict[str, str]]], reads: dict[str, dict[str, str]], base: str | None, stopped: bool) -> Check:
+def _part2(events: Events, reads: dict[str, dict[str, str]], base: str | None, stopped: bool) -> Check:
     name = "part 2: title appears then is gone; no pending title; ticket count as at start"
-    calls = _calls(events, "p2_")
-    titles = {g["when"]: g["present"] for n, g in events if n == "am_titles"}
-    if not calls and not titles:
+    calls = _calls(events, "p2")
+    results = [g["res"] for n, g in events if n == "am_p2_result"]
+    if not calls and not results:
         return name, NOT_RUN, "stopped before part 2 (stop rule)" if stopped else "part 2 not in the log"
-    bad = [f"{c}={r}" for c, r in calls.items() if not is_ok(r)]
+    bad = [f"{c}={r}" for c, r in calls.items() if not is_ok(r) and c != "p2_title_db"]
+    if results and not is_ok(results[-1]):
+        bad.insert(0, f"install={results[-1]}")
     if bad:
         return name, FAIL, "failed calls: " + ", ".join(bad) + " (a part 2 failure in a clean boot cuts M7, section 7.1)"
-    got = reads.get("p2")
-    if titles.get("p2_installed") != "1" or titles.get("p2_deleted") != "0" or got is None or base is None:
-        return name, (FAIL if titles else NOT_RUN), f"titles={titles} reads={'p2' if got else 'missing'}"
-    ok = got["pending"] == "0" and got["tickets"] == base
-    return name, PASS if ok else FAIL, f"title present {titles['p2_installed']} then {titles['p2_deleted']}; pending={got['pending']} tickets={got['tickets']} (at start {base})"
+    installed = reads.get("p2_after_install", {}).get("installed")
+    deleted = reads.get("p2_after_delete")
+    if installed != "1" or deleted is None or deleted["installed"] != "0" or base is None:
+        return name, (FAIL if installed else NOT_RUN), f"installed after install={installed} after delete={deleted['installed'] if deleted else None}"
+    return _count_check(name, deleted, base, f"; title present {installed} then {deleted['installed']}")
 
 
-def _part3(events: list[tuple[str, dict[str, str]]], stopped: bool) -> Check:
+def _part3(events: Events, stopped: bool) -> Check:
     name = "part 3: the second start's code recorded (OK or InvalidState)"
-    calls = _calls(events, "p3_")
     if any(n == "am_p3_refused" for n, _ in events):
         return name, PASS, "recorded: AM refused before the test"
-    if "p3_start2" in calls:
-        return name, PASS, f"second start answered {calls['p3_start2']}" + (" (OK)" if is_ok(calls["p3_start2"]) else " (refused: AM locked until a reboot, section 7.2 am_refused)")
+    second = [g["res"] for n, g in events if n == "am_second"]
+    if second:
+        return name, PASS, f"second start answered {second[0]}" + (" (OK)" if is_ok(second[0]) else " (refused: AM locked until a reboot, section 7.2 am_refused)")
     return name, NOT_RUN, "stopped before part 3" if stopped else "part 3 not in the log"
 
 
-def _judge_after_boot(text: str, events: list[tuple[str, dict[str, str]]], reads: dict[str, dict[str, str]]) -> list[Check]:
-    base = _reads(scan(text)).get("start", {}).get("tickets")
+def _judge_after_boot(text: str, events: Events, reads: dict[str, dict[str, str]]) -> list[Check]:
+    earlier = _reads(scan(text))
+    base = earlier.get("p1_start", earlier.get("p2_start", {})).get("tickets")
     first = reads.get("boot_start")
     name = "after boot: no pending title; ticket count as at start (read before the removal)"
     if first is None:
         checks: list[Check] = [(name, NOT_RUN, "no after-boot read in the log")]
     elif base is None:
-        checks = [(name, NOT_RUN, f"pending={first['pending']} tickets={first['tickets']}; no 'start' read of an am-retest in this log to compare with")]
+        checks = [(name, NOT_RUN, f"title_pending={first['title_pending']} tickets={first['tickets']}; no p1_start or p2_start read of an am-retest in this log to compare with")]
     else:
-        checks = [_ticket_count_check(name, reads, "boot_start", base)]  # type: ignore[list-item]
-    removals = _calls(events, "boot_")
+        checks = [_count_check(name, first, base)]
+    removals = _calls(events, "boot")
     checks.append(("removals recorded with their codes", PASS if "boot_end" in reads else NOT_RUN,
                    ", ".join(f"{c}={r}" for c, r in removals.items()) or "none needed"))
     checks.append(judge_h1a9(text))
@@ -410,12 +442,12 @@ def judge_h1a9(text: str) -> Check:
     return name, PASS, "; ".join(f"{m['when']}: sys.free={m['sys_free']}" for m in mems)
 
 
-def net_rates(events: list[tuple[str, dict[str, str]]]) -> dict[str, list[int]]:
-    """step -> the kB/s of its runs, in log order (the last two runs of a step if it was logged twice)."""
+def net_rates(events: Events) -> dict[str, list[int]]:
+    """step -> the KiB/s of its runs, in log order (the last two runs of a step if it was logged twice)."""
     rates: dict[str, list[int]] = {}
     for n, g in events:
         if n == "net_run":
-            rates.setdefault(g["step"], []).append(int(g["kbps"]))
+            rates.setdefault(g["step"], []).append(int(g["kibps"]))
     return {step: runs[-NET_RUNS_PER_STEP:] for step, runs in rates.items()}
 
 
@@ -447,7 +479,8 @@ def judge_net(text: str) -> list[Check]:
     """The pass lines of row H1a-12 from the log text of one net-levers run."""
     events = scan(last_run(text, "net-levers"))
     rates = net_rates(events)
-    failed = {g["step"]: g["res"] for n, g in events if n == "net_step_failed"}
+    failed = {g["step"]: g["why"] for n, g in events if n == "net_run_failed"}
+    failed.update({g["step"]: g["why"] for n, g in events if n == "net_sess2_dead"})
     skipped = {g["step"]: g["why"] for n, g in events if n == "net_step_skipped"}
     if not events:
         return [("net-levers ran", NOT_RUN, "no H1a-12 lines in the log")]
@@ -455,25 +488,38 @@ def judge_net(text: str) -> list[Check]:
     checks: list[Check] = [("every rate recorded (a failed or skipped step has its code or reason)", FAIL if missing else PASS,
                             ("no rate and no code for: " + ", ".join(missing)) if missing else
                             ", ".join(f"({s}) " + ("/".join(map(str, rates[s])) if s in rates else f"{failed.get(s) or skipped.get(s)}") for s in NET_STEPS) + " KiB/s")]
-    maps = [g for n, g in events if n == "net_map512"]
-    checks.append(("512 KB arena mapping recorded (else the 256 KB fallback)", PASS if maps else NOT_RUN,
-                   f"res={maps[0]['res']} mapped={maps[0]['mapped']}" if maps else "no map512 line"))
-    clocks = {g["when"]: (g["s0"], g["s1"], g["s2"]) for n, g in events if n == "net_clock"}
-    if "c" in skipped:
-        checks.append(("clock triples before (c) and after its restore are equal", NOT_RUN, "step (c) skipped: " + skipped["c"]))
-    elif "before_c" in clocks and "after_c" in clocks:
-        same = clocks["before_c"] == clocks["after_c"]
-        checks.append(("clock triples before (c) and after its restore are equal", PASS if same else FAIL,
-                       f"before {clocks['before_c']} after {clocks['after_c']}"))
+    kept = [g for n, g in events if n == "net_arena_kept"]
+    maps = [g for n, g in events if n == "net_arena_map"]
+    if kept:
+        checks.append(("512 KB arena mapping recorded (else the 256 KB fallback)", PASS,
+                       f"kept={kept[0]['kept']} big={kept[0]['big']}" + (f" map res={maps[0]['res']}" if maps else "")))
     else:
-        checks.append(("clock triples before (c) and after its restore are equal", NOT_RUN, "triples not both in the log"))
-    started = [g for n, g in events if n == "net_d0_started"]
-    d0_ok = bool(started) and started[0]["input"] == "1" and started[0]["debugger"] == "1"
-    checks.append(("(d0): input and the debugger both start with the buffers set", PASS if d0_ok else (FAIL if started else NOT_RUN),
-                   f"input={started[0]['input']} debugger={started[0]['debugger']}" if started else "no d0 started line"))
-    second = [g for n, g in events if n == "net_second_session"]
-    checks.append(("(d): the second session works, or its code is recorded", PASS if second else NOT_RUN,
-                   f"res={second[0]['res']}" + (" (works)" if is_ok(second[0]["res"]) else " (lever dead)") if second else "no second_session line"))
+        refused = any(n == "net_arena_refused" for n, _ in events)
+        checks.append(("512 KB arena mapping recorded (else the 256 KB fallback)", FAIL if refused else NOT_RUN,
+                       "both sizes refused by the floor" if refused else "no arena line"))
+    clocks = {g["when"]: (g["s0"], g["s1"], g["s2"]) for n, g in events if n == "net_clock"}
+    equal = [g["equal"] for n, g in events if n == "net_triple_equal"]
+    name = "clock triples before (c) and after its restore are equal"
+    if "c" in skipped:
+        checks.append((name, NOT_RUN, "step (c) skipped: " + skipped["c"]))
+    elif "before_c" in clocks and "after_restore" in clocks:
+        same = clocks["before_c"] == clocks["after_restore"] and equal[-1:] != ["0"]
+        checks.append((name, PASS if same else FAIL, f"before {clocks['before_c']} after {clocks['after_restore']}"))
+    else:
+        why = next((g["why"] for n, g in events if n == "net_clock_restore_skipped"), "triples not both in the log")
+        checks.append((name, NOT_RUN, why))
+    gates = [g for n, g in events if n == "net_gate" and g["step"] == "d0"]
+    d0_ok = bool(gates) and gates[0]["go"] == "1" and gates[0]["shut"] == "1" and gates[0]["alive"] == "1"
+    checks.append(("(d0): input and the debugger both start with the buffers set", PASS if d0_ok else (FAIL if gates else NOT_RUN),
+                   f"go={gates[0]['go']} menu_shut={gates[0]['shut']} soc_refs={gates[0]['refs']} buffers_set_socket_alive={gates[0]['alive']}"
+                   if gates else skipped.get("d0", "no d0 gate line")))
+    second = [g for n, g in events if n == "net_sess2"]
+    d_err = [g["sess2_err"] for n, g in events if n == "net_run_detail" and g["step"] == "d"]
+    works = bool(second) and is_ok(second[0]["res"]) and second[0]["handle"] == "1" and bool(d_err) and all(e == "0" for e in d_err)
+    detail = ""
+    if second:
+        detail = f"res={second[0]['res']} handle={second[0]['handle']} sess2_err={'/'.join(d_err) or '-'}" + (" (works)" if works else " (lever dead)")
+    checks.append(("(d): the second session works, or its code is recorded", PASS if second else NOT_RUN, detail or "no sess2 line"))
     return checks
 
 
@@ -483,7 +529,7 @@ def format_checks(title: str, checks: list[Check]) -> str:
 
 def connect_retry(host: str, port: int, wait_s: float, sleep: Callable[[float], None] = time.sleep,
                   clock: Callable[[], float] = time.monotonic) -> socket.socket:
-    """connect(), retried once a second for up to wait_s (the probe listens only when its step starts)."""
+    """connect(), retried once a second for up to wait_s (the probe listens only while it waits for that connection)."""
     deadline = clock() + wait_s
     while True:
         try:
@@ -494,13 +540,24 @@ def connect_retry(host: str, port: int, wait_s: float, sleep: Callable[[float], 
             sleep(1.0)
 
 
+def read_line(sock: socket.socket, limit: int = 96) -> str:
+    """One text line from the console (up to the newline, which is dropped); stops at EOF or the limit."""
+    data = b""
+    while len(data) < limit:
+        byte = sock.recv(1)
+        if not byte or byte == b"\n":
+            break
+        data += byte
+    return data.decode("ascii", errors="replace")
+
+
 def send_run(sock: socket.socket, cut_s: float = RUN_CUT_S, total: int = MB8, clock: Callable[[], float] = time.monotonic) -> tuple[int, float, bool]:
-    """Send NET_COMMAND then up to `total` pattern bytes; stop at the cut. Returns (bytes sent, seconds, cut_hit).
-    The console counts only what it wrote to the SD by its own 60 s mark; this side only keeps its send honest."""
+    """Send up to `total` pattern bytes (no command byte: the console already said `go`); stop at the cut or when the
+    console closes the connection. Returns (bytes sent, seconds, cut_hit). The console counts only what it wrote to the
+    SD by its own 60 s mark; this side only keeps its send honest."""
     data = pattern(total)
     start = clock()
     sock.settimeout(1.0)
-    sock.sendall(NET_COMMAND)
     sent = 0
     cut = False
     while sent < total:
@@ -511,59 +568,79 @@ def send_run(sock: socket.socket, cut_s: float = RUN_CUT_S, total: int = MB8, cl
             sent += sock.send(data[sent:sent + SEND_CHUNK])
         except TimeoutError:
             continue
+        except OSError:  # the console closed at its own 60 s mark
+            break
     return sent, clock() - start, cut
 
 
-def one_net_run(host: str, port: int, cut_s: float, connect_wait_s: float) -> str:
-    """One run: connect (waiting for the probe's listener), send, close. The result as one line."""
+def one_net_run(host: str, port: int, cut_s: float, connect_wait_s: float, step: str = "", run: int = 0) -> str:
+    """One run: connect (waiting for the probe's listener), read its `go` line, send, close. The result as one line."""
     try:
         sock = connect_retry(host, port, connect_wait_s)
     except OSError as err:
         return f"no connection ({err})"
     with sock:
+        sock.settimeout(IO_TIMEOUT_S)
+        try:
+            line = read_line(sock)
+        except OSError as err:
+            return f"no go line ({err})"
+        match = GO_LINE.match(line)
+        if not match:
+            return f"unexpected first line {line!r} (wanted 'NL1 step=<name> run=<n> go')"
         sent, secs, cut = send_run(sock, cut_s)
         try:
             sock.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-    return f"sent {sent} bytes in {secs:.1f} s" + (" (cut)" if cut else "")
+    tag = "" if (not step or (match["step"] == step and int(match["run"]) == run)) else f" [console said step={match['step']} run={match['run']}]"
+    return f"sent {sent} bytes in {secs:.1f} s" + (" (cut)" if cut else "") + tag
+
+
+def net_gate(host: str, port: int, say: Callable[[str], None], ask: Callable[[str], str], step: str, connect_wait_s: float) -> None:
+    """The gate before step d0: connect, read `NL1 gate=<step>`, have Guy start input and the debugger, send GATE_GO."""
+    try:
+        sock = connect_retry(host, port, connect_wait_s)
+    except OSError as err:
+        say(f"gate ({step}): no connection ({err})")
+        return
+    with sock:
+        sock.settimeout(IO_TIMEOUT_S)
+        line = read_line(sock)
+        if not GATE_LINE.match(line):
+            say(f"gate ({step}): unexpected first line {line!r} (wanted 'NL1 gate={step}')")
+            return
+        ask("Open the Rosalina menu, start input and the debugger, close the menu, then press Enter here.")
+        sock.sendall(GATE_GO)
 
 
 def drive_net_levers(host: str, port: int, say: Callable[[str], None], ask: Callable[[str], str], *, cut_s: float = RUN_CUT_S,
-                     connect_wait_s: float = 90.0, skip: tuple[str, ...] = (), pick_timeout_s: float = PICK_WAIT_S,
-                     poll_s: float = POLL_S, sleep: Callable[[float], None] = time.sleep) -> str:
-    """H1a-12 driver: wait for Guy to pick net-levers, send each run, prompt before (d0) and after (d), return the log."""
-    fetch = lambda: fetch_log(host, port)  # noqa: E731
+                     connect_wait_s: float = 130.0, skip: tuple[str, ...] = (), pick_timeout_s: float = PICK_WAIT_S,
+                     poll_s: float = POLL_S, sleep: Callable[[float], None] = time.sleep, log_port: int = PORT) -> str:
+    """H1a-12 driver: the probe pauses the 4961 server while it runs, so it is driven from its own port 4962 and the log
+    is fetched from 4961 afterwards. The first connection (retried until Guy has picked net-levers) is run 1 of (a0)."""
     try:
-        before = count_markers(fetch(), "net-levers", "start")
+        before = count_markers(fetch_log(host, log_port), "net-levers", "done")
     except OSError:
         before = 0
     say("Pick 'net-levers' on the console's MCP page at HOME, no app running; waiting for it to start.")
-    deadline = time.monotonic() + pick_timeout_s
-    while True:
-        try:
-            if count_markers(fetch(), "net-levers", "start") > before:
-                break
-        except OSError:
-            pass
-        if time.monotonic() > deadline:
-            raise TimeoutError("net-levers never started; pass a LOGFILE copy if the 4961 server is down")
-        sleep(poll_s)
+    first_wait = pick_timeout_s
     for step in NET_STEPS:
         if step in skip:
             say(f"step ({step}) skipped by --skip")
             continue
         if step == "d0":
-            ask("Open the Rosalina menu, start input and the debugger, close the menu, then press Enter here.")
+            net_gate(host, port, say, ask, step, connect_wait_s)
         for run in range(1, NET_RUNS_PER_STEP + 1):
-            say(f"({step}) run {run}: " + one_net_run(host, port, cut_s, connect_wait_s))
+            say(f"({step}) run {run}: " + one_net_run(host, port, cut_s, first_wait, step, run))
+            first_wait = connect_wait_s
         if step == "d":
             ask("Stop input and the debugger now (menu), then press Enter here.")
-    deadline = time.monotonic() + 120.0
+    deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
         try:
-            text = fetch()
-            if count_markers(text, "net-levers", "done") > 0:
+            text = fetch_log(host, log_port)
+            if count_markers(text, "net-levers", "done") > before:
                 return text
         except OSError:
             pass
@@ -588,7 +665,7 @@ def run_h1a(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         elif not args.host:
             parser.error("give --host, set PROBE_HOST, or pass a LOGFILE")
         elif args.command == "net-levers":
-            text = drive_net_levers(args.host, args.port, print, input, cut_s=args.cut,
+            text = drive_net_levers(args.host, NET_PORT, print, input, cut_s=args.cut, log_port=args.port,
                                     skip=tuple(s for s in args.skip.split(",") if s))
         else:
             text = pick_then_wait(lambda: fetch_log(args.host, args.port), args.command, print, args.command)

@@ -18,38 +18,68 @@ probe = importlib.util.module_from_spec(_spec)
 sys.modules["rosalina_probe_h1a"] = probe
 _spec.loader.exec_module(probe)
 
-AM_GOOD = """H1a-11 probe am-retest start
-H1a-11 am read when=start pending=0 tickets=7 title_ticket=0
-H1a-11 am call=p1_start res=0x00000000
-H1a-11 am call=p1_write res=0x00000000
-H1a-11 am call=p1_cancel res=0x00000000
-H1a-11 am read when=p1 pending=0 tickets=7 title_ticket=0
-H1a-11 am call=p2_finish res=0x00000000
-H1a-11 am titles when=p2_installed present=1
-H1a-11 am call=p2_delete_title res=0x00000000
-H1a-11 am titles when=p2_deleted present=0
-H1a-11 am read when=p2 pending=0 tickets=7 title_ticket=0
-H1a-11 am call=p3_start1 res=0x00000000
-H1a-11 am call=p3_cancel res=0xd8e0c06b
-H1a-11 am call=p3_start2 res=0xd8e0c06b
-H1a-11 probe am-retest done
-"""
+# The lines below are the format strings of rosalina-mcp/src/glue/mcp_probe.c, filled in by hand.
+def _reads(when: str, tickets: int = 7, title_pending: int = 0, title_ticket: int = 0, installed: int = 0) -> str:
+    return (f"H1a-11 am reads when={when} pending=0 pend_res=0x00000000 title_pending={title_pending} tickets={tickets} "
+            f"tk_res=0x00000000 title_ticket={title_ticket} tkl_res=0x00000000 installed={installed} tl_res=0x00000000")
 
-AM_STOPPED = """H1a-11 probe am-retest start
-H1a-11 am read when=start pending=0 tickets=7 title_ticket=0
-H1a-11 am call=p1_start res=0x00000000
-H1a-11 am call=p1_write res=0x00000000
-H1a-11 am call=p1_cancel res=0xd8e0c06b
-H1a-11 am stop part 1 cancel refused
-H1a-11 probe am-retest done
-"""
 
-AFTER_BOOT = AM_GOOD + """H0-6 mem when=start net=0 APP free=1 used=1 size=2 SYS free=555 used=1 size=2 BASE free=1 used=1 size=2
-H1a-11 probe am-after-boot start
-H1a-11 am read when=boot_start pending=0 tickets=7 title_ticket=0
-H1a-11 am read when=boot_end pending=0 tickets=7 title_ticket=0
-H1a-11 probe am-after-boot done
-"""
+AM_GOOD = "\n".join([
+    "H1a-11 probe am-retest start",
+    "H1a-11 am am-retest amInit res=0x00000000",
+    "H1a-11 am cia res=0x00000000 size=1048576 tid_lo=0x00000001",
+    _reads("refusal_check"),
+    _reads("p1_start"),
+    "H1a-11 am p1 step=start begin",
+    "H1a-11 am p1 step=start res=0x00000000 invalid_state=0",
+    "H1a-11 am p1 step=write16k res=0x00000000 bytes=16384",
+    "H1a-11 am p1 step=cancel begin",
+    "H1a-11 am p1 step=cancel res=0x00000000 invalid_state=0",
+    _reads("p1_after_cancel"),
+    _reads("p2_start"),
+    "H1a-11 am p2 step=title_db res=0x00000000 available=1",
+    "H1a-11 am p2 step=start begin",
+    "H1a-11 am p2 step=start res=0x00000000 invalid_state=0",
+    "H1a-11 am p2 step=write res=0x00000000 bytes=1048576 of=1048576",
+    "H1a-11 am p2 step=finish begin",
+    "H1a-11 am p2 step=finish res=0x00000000",
+    _reads("p2_after_install", installed=1, title_ticket=1),
+    "H1a-11 am p2 step=delete_title res=0x00000000",
+    "H1a-11 am p2 step=delete_ticket res=0x00000000",
+    _reads("p2_after_delete"),
+    "H1a-11 am p2 result install=0x00000000",
+    _reads("p3_start"),
+    "H1a-11 am p3a step=start begin",
+    "H1a-11 am p3a step=start res=0x00000000 invalid_state=0",
+    "H1a-11 am p3a step=cancel begin",
+    "H1a-11 am p3a step=cancel res=0x00000000 invalid_state=0",
+    "H1a-11 am p3 second_start res=0xd8e0c06b",
+    _reads("p3_end"),
+    "H1a-11 probe am-retest done",
+]) + "\n"
+
+AM_STOPPED = "\n".join([
+    "H1a-11 probe am-retest start",
+    _reads("refusal_check"),
+    _reads("p1_start"),
+    "H1a-11 am p1 step=start begin",
+    "H1a-11 am p1 step=start res=0x00000000 invalid_state=0",
+    "H1a-11 am p1 step=write16k res=0x00000000 bytes=16384",
+    "H1a-11 am p1 step=cancel begin",
+    "H1a-11 am p1 step=cancel res=0xd8e0c06b invalid_state=1",
+    _reads("p1_after_cancel"),
+    "H1a-11 am stop part=1 why=cancel res=0xd8e0c06b invalid_state=1: no later AM step in this boot; parts 2 and 3 run after the reboot (am-retest-2-3)",
+    "H1a-11 probe am-retest done",
+]) + "\n"
+
+AFTER_BOOT = AM_GOOD + "\n".join([
+    "H0-6 mem when=start net=0 APP free=1 used=1 size=2 SYS free=555 used=1 size=2 BASE free=1 used=1 size=2",
+    "H1a-11 probe am-after-boot start",
+    "H1a-11 am am-after-boot amInit res=0x00000000",
+    _reads("boot_start"),
+    _reads("boot_end"),
+    "H1a-11 probe am-after-boot done",
+]) + "\n"
 
 
 def verdicts(checks: list[tuple[str, str, str]]) -> list[str]:
@@ -69,19 +99,19 @@ def test_part1_stop_is_a_fail_and_the_later_parts_are_not_run() -> None:
 
 
 def test_a_ticket_count_that_moved_fails_part1() -> None:
-    log = AM_GOOD.replace("when=p1 pending=0 tickets=7 title_ticket=0", "when=p1 pending=0 tickets=8 title_ticket=1")
+    log = AM_GOOD.replace(_reads("p1_after_cancel"), _reads("p1_after_cancel", tickets=8, title_ticket=1))
     checks = probe.judge_am(log, "am-retest")
     assert checks[1][1] == "FAIL" and "ticket was left" in checks[1][2]
 
 
 def test_refusal_and_p3_refused_before_the_test() -> None:
-    assert verdicts(probe.judge_am("H1a-11 probe am-retest start\nH1a-11 am refused title installed\n", "am-retest")) == ["FAIL"]
-    log = AM_GOOD.replace("H1a-11 am call=p3_start2 res=0xd8e0c06b\n", "H1a-11 am AM refused before the test\n")
+    assert verdicts(probe.judge_am("H1a-11 probe am-retest start\nH1a-11 am refused why=title_installed: no AM change was made\n", "am-retest")) == ["FAIL"]
+    log = AM_GOOD.replace("H1a-11 am p3 second_start res=0xd8e0c06b\n", "H1a-11 am p3 AM refused before the test (first start answered InvalidState): no second start\n")
     assert "refused before the test" in probe.judge_am(log, "am-retest")[3][2]
 
 
 def test_part2_failure_is_a_fail_and_2_3_entry_skips_part1() -> None:
-    log = AM_GOOD.replace("p2_finish res=0x00000000", "p2_finish res=0xc8804478")
+    log = AM_GOOD.replace("p2 step=finish res=0x00000000", "p2 step=finish res=0xc8804478")
     assert probe.judge_am(log, "am-retest")[2][1] == "FAIL"
     two_three = AM_GOOD.replace("probe am-retest", "probe am-retest-2-3")
     assert verdicts(probe.judge_am(two_three, "am-retest-2-3")) == ["PASS"] * 3
@@ -99,14 +129,25 @@ def test_after_boot_compares_with_the_start_read_and_reports_h1a9() -> None:
     assert probe.judge_am(only_boot, "am-after-boot")[0][1] == "NOT RUN"
 
 
+NL = "H1a-12 net-levers"
+
+
 def net_log(rates: dict[str, tuple[int, int]], *, clock_same: bool = True) -> str:
-    lines = ["H1a-12 probe net-levers start", "H1a-12 net map512 res=0x00000000 mapped=1"]
+    lines = ["H1a-12 probe net-levers start",
+             f"{NL} begin port=4962 cut_ms=60000 total=8388608 runs=2 recv_prio=0x21 writer_prio=0x30 core=1",
+             f"{NL} arena map addr=0x0e000000 size=0x80000 res=0x00000000 got=0x0e000000", f"{NL} arena kept=0x80000 big=1"]
     for step, (r1, r2) in rates.items():
-        lines += [f"H1a-12 net step={step} run=1 bytes=100 ms=10 kBps={r1}", f"H1a-12 net step={step} run=2 bytes=100 ms=10 kBps={r2}"]
-    lines += ["H1a-12 net clock when=before_c sys0=268 sys1=804 sys2=0",
-              f"H1a-12 net clock when=after_c sys0=268 sys1={804 if clock_same else 268} sys2=0",
-              "H1a-12 net step=d0 started input=1 debugger=1", "H1a-12 net step=d second_session res=0xd8e0c06b",
-              "H1a-12 probe net-levers done"]
+        for n, rate in ((1, r1), (2, r2)):
+            lines += [f"{NL} run step={step} n={n} bytes=100 ms=10 kibps={rate} recv=100 dropped=0 cut=0",
+                      f"{NL} run_detail step={step} n={n} recv_rc=0 write_res=0x00000000 writes=1 write_max_ms=5 flush=0x00000000 flush_ms=1 sess2_err=0"]
+    lines += [f"{NL} clock when=before_c clk=268 higher=804 l2=0 res=0x00000000", f"{NL} clock boost svcKernelSetState(10,3) res=0x00000000",
+              f"{NL} clock when=during_c clk=804 higher=804 l2=1 res=0x00000000",
+              f"{NL} clock restore svcKernelSetState(10,0) res=0x00000000",
+              f"{NL} clock when=after_restore clk=268 higher={804 if clock_same else 268} l2=0 res=0x00000000",
+              f"{NL} clock triple_equal={1 if clock_same else 0}",
+              f"{NL} gate step=d0 go=1 menu_shut=1 soc_refs=3 soc_enabled=1 buffers_set_socket_alive=1",
+              f"{NL} sess2 srvGetServiceHandle res=0x00000000 handle=1 (no second SOCU_Initialize)",
+              f"{NL} all steps done", "H1a-12 probe net-levers done"]
     return "\n".join(lines) + "\n"
 
 
@@ -135,13 +176,13 @@ def test_net_pass_lines() -> None:
 
 
 def test_step_skipped_counts_as_recorded() -> None:
-    log = net_log({s: (50, 50) for s in probe.NET_STEPS if s != "c"}) + "H1a-12 net step=c skipped app running\n"
+    log = net_log({s: (50, 50) for s in probe.NET_STEPS if s != "c"}) + f"{NL} step=c skipped: an app runs (APP used=4096)\n"
     checks = probe.judge_net(log)
     assert checks[0][1] == "PASS" and checks[2][1] == "NOT RUN"
 
 
 def test_row_ids_with_a_letter_parse_and_sort() -> None:
-    text = "H1a-12 net x=1\nH0-9 net y=2\nH1a-11 am z=3\n"
+    text = "H1a-12 net-levers x=1\nH0-9 net y=2\nH1a-11 am z=3\n"
     headings = [line for line in probe.render_tables(probe.parse_log(text)).splitlines() if line.startswith("==")]
     assert headings == ["== H0-9", "== H1a-11", "== H1a-12"]
 
@@ -200,7 +241,7 @@ def _receiver(sink: list[int], slow: bool = False, stop: threading.Event | None 
     def serve() -> None:
         conn, _ = listener.accept()
         with conn:
-            first = conn.recv(1)
+            conn.sendall(b"NL1 step=a0 run=1 go\n")  # the console speaks first; the Mac sends no command byte
             total = 0
             conn.settimeout(5)
             while True:
@@ -211,7 +252,7 @@ def _receiver(sink: list[int], slow: bool = False, stop: threading.Event | None 
                 if not chunk:
                     break
                 total += len(chunk)
-            sink.append(total if first == probe.NET_COMMAND else -1)
+            sink.append(total)
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -222,6 +263,8 @@ def test_sender_sends_8mb_to_a_loopback_receiver() -> None:
     sink: list[int] = []
     listener, thread = _receiver(sink)
     with probe.connect_retry("127.0.0.1", listener.getsockname()[1], 2.0) as sock:
+        # Read the go line first: closing with it unread makes the OS send a reset, and the receiver loses its count.
+        assert probe.GO_LINE.match(probe.read_line(sock))
         sent, _, cut = probe.send_run(sock, cut_s=30.0)
         sock.shutdown(socket.SHUT_WR)
     thread.join(5)
@@ -240,15 +283,47 @@ def test_sender_cut_stops_a_run_against_a_receiver_that_stops_reading() -> None:
     assert cut and sent < probe.MB8 and secs < 3.0
 
 
-def test_drive_net_levers_runs_twelve_runs_and_prompts_before_d0_and_after_d(monkeypatch: pytest.MonkeyPatch) -> None:
-    starts = iter([0, 1, 1])
-    monkeypatch.setattr(probe, "fetch_log", lambda host, port=0: "H1a-12 probe net-levers start\n" * next(starts) + "H1a-12 probe net-levers done\n")
+def test_one_net_run_reads_the_go_line_then_sends_8mb() -> None:
+    sink: list[int] = []
+    listener, thread = _receiver(sink)
+    out = probe.one_net_run("127.0.0.1", listener.getsockname()[1], 30.0, 2.0, "a0", 1)
+    thread.join(5)
+    listener.close()
+    assert out == f"sent {probe.MB8} bytes in " + out.split(" in ")[1] and sink == [probe.MB8] and "[console said" not in out
+
+
+def test_gate_waits_for_the_gate_line_asks_guy_then_sends_g() -> None:
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    got: list[bytes] = []
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.sendall(b"NL1 gate=d0\n")
+            got.append(conn.recv(1))
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    prompts: list[str] = []
+    probe.net_gate("127.0.0.1", listener.getsockname()[1], print, lambda m: prompts.append(m) or "", "d0", 2.0)
+    thread.join(5)
+    listener.close()
+    assert got == [b"g"] and "start input" in prompts[0]
+
+
+def test_drive_net_levers_runs_twelve_runs_gates_before_d0_and_prompts_after_d(monkeypatch: pytest.MonkeyPatch) -> None:
+    done_lines = iter([0, 1])  # count of `done` lines before the drive, then after it
+    monkeypatch.setattr(probe, "fetch_log", lambda host, port=0: "H1a-12 probe net-levers done\n" * next(done_lines))
     runs: list[str] = []
-    monkeypatch.setattr(probe, "one_net_run", lambda host, port, cut, wait: runs.append("r") or "ok")
+    monkeypatch.setattr(probe, "one_net_run", lambda host, port, cut, wait, step="", run=0: runs.append(f"{step}{run}") or "ok")
+    events: list[str] = []
+    monkeypatch.setattr(probe, "net_gate", lambda host, port, say, ask, step, wait: events.append("gate:" + step))
     prompts: list[str] = []
     said: list[str] = []
     text = probe.drive_net_levers("h", 1, said.append, lambda m: prompts.append(m) or "", poll_s=0, sleep=lambda s: None)
-    assert len(runs) == 12 and "net-levers" in text
-    assert len(prompts) == 2 and "start input" in prompts[0] and "Stop input" in prompts[1]
+    assert len(runs) == 12 and "net-levers" in text and events == ["gate:d0"]
+    assert len(prompts) == 1 and "Stop input" in prompts[0]
     order = [m.split(" run")[0] for m in said if " run " in m]
     assert order.index("(d0)") > order.index("(c)")

@@ -99,9 +99,9 @@ static void page_draw(u32 selected)
         Draw_DrawFormattedString(24, 66 + i * SPACING_Y, COLOR_WHITE, "%-14s %s", McpProbe_Name(i), McpProbe_Row(i));
     }
     Draw_DrawCharacter(10, 66 + count * SPACING_Y, COLOR_TITLE, selected == count ? '>' : ' ');
-    Draw_DrawString(24, 66 + count * SPACING_Y, COLOR_WHITE, "link      start the link, close the menu");
+    Draw_DrawString(24, 66 + count * SPACING_Y, COLOR_WHITE, "link           start the link, close the menu");
     Draw_DrawCharacter(10, 66 + (count + 1u) * SPACING_Y, COLOR_TITLE, selected == count + 1u ? '>' : ' ');
-    Draw_DrawString(24, 66 + (count + 1u) * SPACING_Y, COLOR_WHITE, "hold      hold or free 960 KB of arenas");
+    Draw_DrawString(24, 66 + (count + 1u) * SPACING_Y, COLOR_WHITE, "hold           hold or free 960 KB of arenas");
     Draw_DrawString(10, 66 + (count + 2u) * SPACING_Y + 8, COLOR_WHITE, "Run mem first after a boot. B = back");
 #else
     (void)selected;
