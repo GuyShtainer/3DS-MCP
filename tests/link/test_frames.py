@@ -136,3 +136,16 @@ def test_convert_rejects_bad_geometry():
         to_pixels(_header(2), b"short")
     with pytest.raises(ConvertError):
         to_pixels(frames.ImageHeader(0, 9, 240, 1, 480, 0, 480, 0), bytes(480))
+
+
+def test_status_119_vector_decodes_every_field():
+    status = frames.decode_status(vector("status_ok_119"))
+    assert (status.build, status.boot_count, status.journal_line, status.call_seconds) == (0x0102, 7, 40, 5)
+    assert (status.free_system, status.free_base, status.free_application, status.floor) == (1000, 2000, 3000, 500)
+    assert (status.battery_pct, status.charging, status.sd_free) == (74, True, 4 << 30)
+    assert (status.quiet_ms_left, status.keep_awake_ms_left, status.release_ms_left) == (1000, 2000, 3000)
+    assert (status.running_title, status.cpu_mhz, status.module_headroom) == (0x0004000000ABCDEF, 804, 0x100000)
+    assert (status.permissions, status.delete_setting, status.input_arm, status.debugger_arm) == (3, "own", 2, 1)
+    assert (status.granted_folders, status.staged_update, status.staged_sha4, status.stream) == (5, True, bytes.fromhex("deadbeef"), True)
+    assert status.carried == {name for name, *_ in frames.STATUS_FIELDS}
+    assert not status.unread and not status.anomalies

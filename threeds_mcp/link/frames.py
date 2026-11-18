@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 
@@ -76,18 +77,43 @@ IMAGE_FLAG_SPLIT = 0x10
 
 # Pixel formats (PROTOCOL.md section 9)
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
-STATUS_LEN = 72
-STATUS_EXT_LEN = 82  # STATUS_LEN plus the proposed battery / charger / SD-free tail
-# The 82-byte tail is only a Mac-side proposal: no contract (PROTOCOL.md 8, cmd.h) holds its offsets yet (review M9 S1). It
-# stays off by default, so no merged build reads those bytes as a battery; only tests turn it on. Lane v33 owns the real table.
-ACCEPT_PROPOSED_TAIL = False
-CHARGER_UNREAD = 0xFF  # PROTOCOL.md 8: 0xFF when the service is not readable; 0 and 1 are the readings
-SD_FREE_UNREAD = 0xFFFFFFFFFFFFFFFF  # all ones: the card's free space was not read
+STATUS_MIN_LEN = 72  # bytes 0 to 71: what every console sends (PROTOCOL.md 8.1)
+STATUS_TABLE_LEN = 119  # the whole table of PROTOCOL.md 8.1; bytes past it are ignored
+STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
+DELETE_SETTINGS = ("off", "own", "any")  # byte 109: 0, 1, 2
+_U8, _U16, _U32, _U64 = 0xFF, 0xFFFF, 0xFFFFFFFF, 2**64 - 1
 
 
-def status_lengths() -> tuple[int, ...]:
-    """The STATUS payload lengths this build accepts: 72, and 82 only while ``ACCEPT_PROPOSED_TAIL`` is on."""
-    return (STATUS_LEN, STATUS_EXT_LEN) if ACCEPT_PROPOSED_TAIL else (STATUS_LEN,)
+def _in(*allowed: int):
+    return lambda v: v in allowed
+
+
+def _upto(limit: int):
+    return lambda v: v <= limit
+
+
+# (name, offset, struct code, "not read" value, is-allowed test), copied from PROTOCOL.md 8.1 (bytes 72 to 118).
+# ``staged_sha4`` has no "not read" value (None here): it is checked against ``staged_update`` in ``decode_status``.
+STATUS_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ...] = (
+    ("battery_pct", 72, "B", _U8, _upto(100)),
+    ("charging", 73, "B", _U8, _in(0, 1)),
+    ("sd_free", 74, "Q", _U64, lambda v: True),
+    ("quiet_ms_left", 82, "I", _U32, _upto(3_600_000)),
+    ("keep_awake_ms_left", 86, "I", _U32, _upto(1_800_000)),
+    ("release_ms_left", 90, "I", _U32, _upto(3_600_000)),
+    ("running_title", 94, "Q", _U64, lambda v: True),
+    ("cpu_mhz", 102, "H", _U16, _in(268, 804)),
+    ("module_headroom", 104, "I", _U32, lambda v: True),
+    ("permissions", 108, "B", _U8, lambda v: v & 0xFC == 0),
+    ("delete_setting", 109, "B", _U8, _in(0, 1, 2)),
+    ("input_arm", 110, "B", _U8, _in(0, 1, 2)),
+    ("debugger_arm", 111, "B", _U8, _in(0, 1, 2)),
+    ("granted_folders", 112, "B", _U8, _upto(16)),
+    ("staged_update", 113, "B", _U8, _in(0, 1)),
+    ("staged_sha4", 114, "4s", None, lambda v: True),
+    ("stream", 118, "B", _U8, _in(0, 1)),
+)  # fmt: skip
+STATUS_FIELD_ENDS = frozenset(off + struct.calcsize("<" + code) for _, off, code, _, _ in STATUS_FIELDS)
 
 
 class ErrorCode(IntEnum):
@@ -476,7 +502,7 @@ def encode_selftest(op_id: bytes, selector: int, seconds: int) -> bytes:
 
 @dataclass(frozen=True)
 class Status:
-    """The STATUS reply (72 bytes; the layout table is in ``cmd.h``)."""
+    """The STATUS reply: 72 bytes or more, PROTOCOL.md 8.1."""
 
     build: int
     luma_major: int
@@ -497,30 +523,68 @@ class Status:
     call_seconds: int
     random_source: int
     last_error: int
-    # Proposed M9 tail (bytes 72..81; NOT yet in PROTOCOL.md section 8 or cmd.h): None when the console sends 72 bytes.
-    battery_pct: int | None = None  # 0xFF on the wire = the service is not readable
-    charger: bool | None = None
+    # Bytes 72 to 118 (PROTOCOL.md 8.1): None when not carried, not read, or out of range (see ``carried``/``unread``/``anomalies``).
+    battery_pct: int | None = None
+    charging: bool | None = None
     sd_free: int | None = None  # bytes
-    has_tail: bool = False  # the payload carried the proposed tail (so a None above means 'not readable', not 'not reported')
+    quiet_ms_left: int | None = None
+    keep_awake_ms_left: int | None = None
+    release_ms_left: int | None = None
+    running_title: int | None = None  # never shown to the AI (privacy; nit r4)
+    cpu_mhz: int | None = None
+    module_headroom: int | None = None
+    permissions: int | None = None  # bit 0 allow_write, bit 1 allow_install
+    delete_setting: str | None = None  # "off", "own", "any"
+    input_arm: int | None = None  # 0 off, 1 by hand, 2 by the link
+    debugger_arm: int | None = None
+    granted_folders: int | None = None
+    staged_update: bool | None = None
+    staged_sha4: bytes | None = None
+    stream: bool | None = None
+    carried: frozenset[str] = frozenset()  # fields the payload holds whole
+    unread: frozenset[str] = frozenset()  # carried fields that hold their "not read" value
+    anomalies: tuple[str, ...] = ()  # carried fields out of range (R-S4): decoded as not read, named here
 
 
 def decode_status(payload: bytes) -> Status:
-    """Parse a STATUS payload: 72 bytes (``cmd.h``). With ``ACCEPT_PROPOSED_TAIL`` on (tests only), 82 bytes are accepted too:
-    battery percent ``u8`` (0xFF unreadable), charger ``u8`` (0xFF unreadable, 0 or 1; any other value is a protocol
-    violation), SD free bytes ``u64`` (all ones unreadable). Raises ``FrameError`` for another length."""
-    if len(payload) not in status_lengths():
-        raise FrameError(f"STATUS is {STATUS_LEN} bytes, got {len(payload)}")
+    """Parse a STATUS payload: 72 bytes or more, PROTOCOL.md 8.1. Under 72 bytes, or a length that ends inside a field, is a
+    ``FrameError``; bytes past 119 are ignored. Bytes 0 to 71 are strict. For each field of bytes 72 to 118 that the payload
+    holds whole: the "not read" value gives None (and the name goes in ``unread``); a value outside the field's range gives
+    None and a name in ``anomalies`` (R-S4: one odd glue reading must not take the link down)."""
+    n = len(payload)
+    if n < STATUS_MIN_LEN:
+        raise FrameError(f"STATUS is at least {STATUS_MIN_LEN} bytes, got {n}")
+    if n < STATUS_TABLE_LEN and n != STATUS_MIN_LEN and n not in STATUS_FIELD_ENDS:
+        raise FrameError(f"STATUS of {n} bytes ends inside a field")
     build, major, minor = struct.unpack_from("<HBB", payload, 0)
     uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
     job, done, total, call = struct.unpack_from("<BQQH", payload, 50)
     source, last_error = struct.unpack_from("<BH", payload, 69)
-    tail: dict[str, object] = {}
-    if len(payload) == STATUS_EXT_LEN:
-        battery, charger, sd_free = struct.unpack_from("<BBQ", payload, STATUS_LEN)
-        if charger not in (0, 1, CHARGER_UNREAD):
-            raise FrameError(f"STATUS charger byte is {charger:#x}: 0, 1 or 0xFF only")
-        tail = {"battery_pct": None if battery == 0xFF else battery,
-                "charger": None if charger == CHARGER_UNREAD else charger == 1,
-                "sd_free": None if sd_free == SD_FREE_UNREAD else sd_free, "has_tail": True}  # fmt: skip
+    values: dict[str, object] = {}
+    carried: set[str] = set()
+    unread: set[str] = set()
+    anomalies: list[str] = []
+    for name, off, code, not_read, allowed in STATUS_FIELDS:
+        if off + struct.calcsize("<" + code) > n:
+            break
+        (raw,) = struct.unpack_from("<" + code, payload, off)
+        carried.add(name)
+        if name == "staged_sha4":
+            if payload[113] == 1:
+                values[name] = raw
+            elif any(raw):
+                anomalies.append("staged_sha4_out_of_range")
+            continue
+        if raw == not_read:
+            unread.add(name)
+        elif not allowed(raw):
+            anomalies.append(f"{name.removesuffix('_pct')}_out_of_range")
+        elif name in ("charging", "staged_update", "stream"):
+            values[name] = raw == 1
+        elif name == "delete_setting":
+            values[name] = DELETE_SETTINGS[raw]
+        else:
+            values[name] = raw
     return Status(build, major, minor, uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor, job, done,
-                  total, call, source, last_error, **tail)  # fmt: skip
+                  total, call, source, last_error, **values, carried=frozenset(carried), unread=frozenset(unread),
+                  anomalies=tuple(anomalies))  # fmt: skip

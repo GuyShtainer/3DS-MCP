@@ -16,17 +16,9 @@ pytestmark = pytest.mark.anyio
 MB = 1024 * 1024
 
 
-@pytest.fixture(autouse=True)
-def proposed_tail_on(monkeypatch):
-    """The 82-byte tail is off in the default build (review M9 S1); these tests turn it on, the ones for the default say so."""
-    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", True)
-
-
-def ext_status(battery=80, charger=0, sd_free=4096 * MB, flags=0, boot=5) -> bytes:
-    """A 82-byte STATUS: the 72 bytes plus the proposed tail."""
-    raw = bytearray(status_payload(boot=boot))
-    struct.pack_into("<H", raw, 24, flags)
-    return bytes(raw) + struct.pack("<BBQ", battery, charger, sd_free)
+def ext_status(battery=80, charging=0, sd_free=4096 * MB, flags=0, boot=5) -> bytes:
+    """An 82-byte STATUS: the 72 bytes plus battery, charging and SD free (PROTOCOL.md 8.1)."""
+    return status_payload(boot=boot, flags=flags, tail={"battery_pct": battery, "charging": charging, "sd_free": sd_free})
 
 
 def status_scenario(payload: bytes):
@@ -35,26 +27,73 @@ def status_scenario(payload: bytes):
 
 # ---- frames ---------------------------------------------------------------------------------------------------------
 def test_status_tail_decodes_and_the_short_form_has_no_readings():
-    full = frames.decode_status(ext_status(battery=55, charger=1, sd_free=7 * MB))
-    assert (full.battery_pct, full.charger, full.sd_free) == (55, True, 7 * MB)
+    full = frames.decode_status(ext_status(battery=55, charging=1, sd_free=7 * MB))
+    assert (full.battery_pct, full.charging, full.sd_free) == (55, True, 7 * MB)
     assert frames.decode_status(ext_status(battery=0xFF)).battery_pct is None  # 0xFF: not readable
-    assert frames.decode_status(ext_status(charger=0xFF)).charger is None  # S2: 0xFF is not "on charger"
-    assert frames.decode_status(ext_status(charger=0)).charger is False
+    assert frames.decode_status(ext_status(charging=0xFF)).charging is None  # S2: 0xFF is not "charging"
+    assert frames.decode_status(ext_status(charging=0)).charging is False
     assert frames.decode_status(ext_status(sd_free=0xFFFFFFFFFFFFFFFF)).sd_free is None  # nit 3: all ones is not read
     assert frames.decode_status(ext_status(sd_free=0)).sd_free == 0
-    with pytest.raises(frames.FrameError):
-        frames.decode_status(ext_status(charger=2))  # any other charger value is a protocol violation
     short = frames.decode_status(status_payload())
-    assert (short.battery_pct, short.charger, short.sd_free) == (None, None, None)
-    with pytest.raises(frames.FrameError):
-        frames.decode_status(bytes(77))
+    assert (short.battery_pct, short.charging, short.sd_free) == (None, None, None)
+    assert short.carried == frozenset() and short.unread == frozenset()
 
 
-def test_default_build_does_not_read_the_82_byte_tail(monkeypatch):
-    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", False)
+@pytest.mark.parametrize("length", [72, 73, 74, 82, 119, 130])
+def test_status_lengths_that_decode(length):
+    payload = status_payload(tail={"stream": 1}, length=length) if length > 72 else status_payload()
+    assert len(payload) == length
+    status = frames.decode_status(payload)
+    assert (status.boot_count, status.journal_line) == (5, 40)
+    expected = {name for name, off, code, *_ in frames.STATUS_FIELDS if 72 + 0 < off + struct.calcsize("<" + code) <= length}
+    assert status.carried == expected
+
+
+@pytest.mark.parametrize("length", [0, 71, 75, 81, 100, 116])
+def test_status_lengths_that_raise(length):
+    base = status_payload(tail={"stream": 1})
     with pytest.raises(frames.FrameError):
-        frames.decode_status(ext_status())
-    assert frames.decode_status(status_payload()).battery_pct is None
+        frames.decode_status(base[:length] if length <= len(base) else bytes(length))
+
+
+def test_each_not_read_value_is_none_and_unread():
+    status = frames.decode_status(status_payload(tail={"stream": 0xFF}))  # every other field is "not read"
+    for name, *_ in frames.STATUS_FIELDS:
+        if name == "staged_sha4":
+            assert name in status.carried and getattr(status, name) is None
+            continue
+        assert getattr(status, name) is None and name in status.unread, name
+    assert not status.anomalies
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "anomaly"),
+    [
+        ("charging", 2, "charging_out_of_range"),
+        ("battery_pct", 101, "battery_out_of_range"),
+        ("permissions", 0x04, "permissions_out_of_range"),
+        ("cpu_mhz", 500, "cpu_mhz_out_of_range"),
+        ("input_arm", 3, "input_arm_out_of_range"),
+        ("granted_folders", 17, "granted_folders_out_of_range"),
+        ("quiet_ms_left", 3_600_001, "quiet_ms_left_out_of_range"),
+        ("staged_sha4", b"\x00\x00\x00\x01", "staged_sha4_out_of_range"),  # non-zero while byte 113 is 0
+    ],
+)
+def test_out_of_range_values_are_anomalies_not_errors(field, value, anomaly):
+    """R-S4: bytes 72 and up that are out of range decode as not read and are named; the link stays up."""
+    status = frames.decode_status(status_payload(tail={field: value, "stream": 0}))
+    assert status.anomalies == (anomaly,)
+    assert getattr(status, field) is None and field not in status.unread
+
+
+def test_bytes_0_to_71_stay_strict():
+    with pytest.raises(frames.FrameError):
+        frames.decode_status(bytes(71))
+
+
+def test_default_decoder_reads_the_82_byte_tail_without_any_switch():
+    assert not hasattr(frames, "ACCEPT_PROPOSED_TAIL") and not hasattr(frames, "status_lengths")
+    assert frames.decode_status(ext_status()).battery_pct == 80
 
 
 def test_timer_payloads_and_limits():
@@ -77,12 +116,19 @@ async def test_preflight_go(make, isolated_env):
     [
         (ext_status(battery=29), "battery_low"),
         (ext_status(battery=0xFF), "battery_unreadable"),
-        (ext_status(battery=10, charger=0xFF), "battery_unreadable"),  # S2: an unread charger must not turn a low battery into go
+        (ext_status(battery=10, charging=0xFF), "battery_unreadable"),  # S2: an unread charging byte must not turn a low battery into go
         (ext_status(sd_free=0xFFFFFFFFFFFFFFFF), "sd_unreadable"),
         (ext_status(sd_free=256 * MB - 1), "sd_low"),
         (ext_status(flags=1 << 1), "link_inert"),
         (ext_status(flags=1 << 2), "link_paused"),
         (status_payload(), "battery_not_reported"),  # the 72-byte STATUS of today's fork: no evidence, no go
+        (status_payload(), "sd_not_reported"),  # nit r7
+        (status_payload(tail={"battery_pct": 10}, length=73), "charging_not_reported"),  # a 73-byte STATUS with a low battery
+        (status_payload(tail={"battery_pct": 10, "sd_free": 4096 * MB}, length=73), "charging_not_reported"),
+        (ext_status(battery=101), "battery_out_of_range"),  # R-S4
+        (ext_status(charging=2), "charging_out_of_range"),
+        (status_payload(free_system=100, floor=200, tail={"battery_pct": 80, "charging": 0, "sd_free": 4096 * MB}), "system_low"),
+        (status_payload(call_seconds=int(link.STALL_S) + 1, tail={"battery_pct": 80, "charging": 0, "sd_free": 4096 * MB}), "call_stalled"),
     ],
 )
 async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payload, word):
@@ -91,20 +137,14 @@ async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payloa
     assert text.startswith("REFUSED no_go") and word in text, text
 
 
-async def test_preflight_with_the_default_build_and_an_82_byte_status_is_not_a_go(make, isolated_env, monkeypatch):
-    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", False)
-    rig = rig_for(make(status_scenario(ext_status())), isolated_env)
-    assert not (await rig.text("n3ds_preflight")).startswith("OK")
-
-
-async def test_preflight_72_byte_status_with_the_default_build_is_no_go(make, isolated_env, monkeypatch):
-    monkeypatch.setattr(frames, "ACCEPT_PROPOSED_TAIL", False)
+async def test_preflight_72_byte_status_names_both_missing_readings(make, isolated_env):
     rig = rig_for(make(status_scenario(status_payload())), isolated_env)
     text = await rig.text("n3ds_preflight")
-    assert text.startswith("REFUSED no_go") and "battery_not_reported" in text and "sd_unreadable" in text, text
+    assert text.startswith("REFUSED no_go") and "battery_not_reported" in text and "sd_not_reported" in text, text
 
 
-@pytest.mark.parametrize("payload", [ext_status(battery=30, sd_free=256 * MB), ext_status(battery=3, charger=1)])
+@pytest.mark.parametrize("payload", [ext_status(battery=30, sd_free=256 * MB), ext_status(battery=3, charging=1),
+                                     status_payload(free_system=200, floor=200, tail={"battery_pct": 80, "charging": 0, "sd_free": 4096 * MB})])
 async def test_preflight_edges_are_go(make, isolated_env, payload):
     rig = rig_for(make(status_scenario(payload)), isolated_env)
     assert (await rig.text("n3ds_preflight")).startswith("OK")

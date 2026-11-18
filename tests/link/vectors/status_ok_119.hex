@@ -1,0 +1,61 @@
+# console to Mac: the payload of an OK reply to STATUS, all 119 bytes of PROTOCOL.md section 8.1, a distinct value in every field
+# 0 fork build 0x0102
+0201
+# 2 Luma base 13.4
+0d04
+# 4 first 4 bytes of the base commit
+b3282131
+# 8 link uptime 100 s
+64000000
+# 12 console clock 0x2a2b2c2d
+2d2c2b2a
+# 16 tick counter 0x0807060504030201
+0102030405060708
+# 24 state flags: bit 0 paired
+0100
+# 26 boot count 7
+07000000
+# 30 journal line 40
+28000000
+# 34 free SYSTEM 1000, 38 free BASE 2000, 42 free APPLICATION 3000, 46 floor 500
+e8030000 d0070000 b80b0000 f4010000
+# 50 job kind 3 (hash)
+03
+# 51 job bytes done 4096
+0010000000000000
+# 59 job bytes total 8192
+0020000000000000
+# 67 seconds in the current call 5
+0500
+# 69 random source 1
+01
+# 70 last error code 0
+0000
+# 72 battery 74 %
+4a
+# 73 charging 1
+01
+# 74 SD free 4 GiB
+0000000001000000
+# 82 quiet left 1000 ms, 86 keep-awake left 2000 ms, 90 release left 3000 ms
+e8030000 d0070000 b80b0000
+# 94 running title 0x00040000_00abcdef (a made-up number)
+efcdab0000000400
+# 102 CPU 804 MHz
+2403
+# 104 module headroom 0x00100000
+00001000
+# 108 permissions 3 (allow_write, allow_install)
+03
+# 109 delete setting 1 (own)
+01
+# 110 input 2 (by the link), 111 debugger 1 (by hand)
+02 01
+# 112 granted folders 5
+05
+# 113 staged update waiting
+01
+# 114 first 4 bytes of its SHA-256
+deadbeef
+# 118 stream running
+01

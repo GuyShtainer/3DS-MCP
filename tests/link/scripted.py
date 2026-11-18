@@ -71,12 +71,30 @@ class Conn:
                 self.err(frames.ErrorCode.UNSUPPORTED, frame.type)
 
 
-def status_payload(boot: int = 5, line: int = 40, job: int = 0, call_seconds: int = 0) -> bytes:
-    out = bytearray(frames.STATUS_LEN)
+def status_payload(boot: int = 5, line: int = 40, job: int = 0, call_seconds: int = 0, *, tail: dict[str, int | bytes] | None = None,
+                   length: int | None = None, flags: int = 0, free_system: int = 0, floor: int = 0) -> bytes:
+    """A STATUS payload. With no ``tail``: the 72 bytes the console sends today. ``tail`` maps names of ``frames.STATUS_FIELDS``
+    to raw values; every field up to the last one named that is not named holds its "not read" value (``staged_sha4``: zeros),
+    and the length is the end of the last one named. ``length`` forces another length (zero padded, or cut)."""
+    out = bytearray(frames.STATUS_MIN_LEN)
+    struct.pack_into("<H", out, 24, flags)
     struct.pack_into("<I", out, 26, boot)
     struct.pack_into("<I", out, 30, line)
+    struct.pack_into("<II", out, 34, free_system, 0)
+    struct.pack_into("<I", out, 46, floor)
     out[50] = job
     struct.pack_into("<H", out, 67, call_seconds)
+    if tail:
+        fields = {name: (off, code, not_read) for name, off, code, not_read, _ in frames.STATUS_FIELDS}
+        end = max(off + struct.calcsize("<" + code) for name, (off, code, _) in fields.items() if name in tail)
+        out.extend(bytes(end - len(out)))
+        for name, (off, code, not_read) in fields.items():
+            if off + struct.calcsize("<" + code) > end:
+                continue
+            value = tail.get(name, bytes(4) if code == "4s" else not_read)
+            struct.pack_into("<" + code, out, off, value)
+    if length is not None:
+        out = out[:length] if length <= len(out) else out + bytes(length - len(out))
     return bytes(out)
 
 
