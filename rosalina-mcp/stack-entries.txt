@@ -19,3 +19,9 @@ McpProbe_StepPtm           0x1000  debug
 McpProbe_StepMcu           0x1000  debug
 McpProbe_StepAm            0x1000  debug
 McpProbe_StepAmCancel      0x1000  debug
+# H1a probes (G0 2026-11-18): the AM re-test and the speed levers run on the probe thread; the receiver is a 4 KB sub-slot thread.
+McpProbe_AmRetest          0x4000  debug
+McpProbe_AmRetest23        0x4000  debug
+McpProbe_AmAfterBoot       0x4000  debug
+McpProbe_NetLevers         0x4000  debug
+McpProbe_NlRecv            0x1000  debug

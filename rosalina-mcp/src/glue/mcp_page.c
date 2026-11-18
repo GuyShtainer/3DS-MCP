@@ -46,7 +46,7 @@ static void page_draw(u32 selected)
     for (u32 i = 0; i < count; i++)
     {
         Draw_DrawCharacter(10, 66 + i * SPACING_Y, COLOR_TITLE, i == selected ? '>' : ' ');
-        Draw_DrawFormattedString(24, 66 + i * SPACING_Y, COLOR_WHITE, "%-10s %s", McpProbe_Name(i), McpProbe_Row(i));
+        Draw_DrawFormattedString(24, 66 + i * SPACING_Y, COLOR_WHITE, "%-14s %s", McpProbe_Name(i), McpProbe_Row(i));
     }
     Draw_DrawString(10, 66 + count * SPACING_Y + 8, COLOR_WHITE, "Run mem first after a boot. B = back");
 #else
