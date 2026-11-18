@@ -168,6 +168,9 @@ int journal_parse_line(const char *s, size_t len, JournalLine *out)
     if (parse_head(t, &o) != 0) {
         return -1;
     }
+    if (o.step == JSTEP_REPLACE && n != 10u) {
+        return -1; /* recovery trusts a replace line's size and hash: a torn fragment without them must not parse */
+    }
     if (n == 10u) {
         if ((o.step != JSTEP_BEGIN && o.step != JSTEP_REPLACE) || parse_u32(t[8].p, t[8].n, &o.size) != 0 ||
             parse_hex(t[9].p, t[9].n, o.sha, 32u) != 0) {
@@ -264,7 +267,8 @@ static int command_ok(const char *c)
 int journal_format_line(const JournalLine *l, char *out, size_t cap)
 {
     if (l == NULL || out == NULL || (unsigned)l->step >= (unsigned)JSTEP_COUNT || !command_ok(l->command) ||
-        (l->has_file && l->step != JSTEP_BEGIN && l->step != JSTEP_REPLACE)) {
+        (l->has_file && l->step != JSTEP_BEGIN && l->step != JSTEP_REPLACE) ||
+        (l->step == JSTEP_REPLACE && !l->has_file)) {
         return JOURNAL_E_INVAL;
     }
     Out o = {out, cap, 0, 0};
@@ -430,18 +434,16 @@ static JournalOp *ring_find(Journal *j, const uint8_t *id8)
     return NULL;
 }
 
+/* Only reached for an id that is not in the ring (journal_write refuses a duplicate begin, load flags it). */
 static void ring_begin(Journal *j, const JournalLine *l)
 {
-    JournalOp *op = ring_find(j, l->op_id + 8);
-    if (op == NULL) {
-        if (j->ring_count == JOURNAL_RING_CAP) {
-            j->ring_start = (j->ring_start + 1u) % JOURNAL_RING_CAP;
-            j->ring_count--;
-            j->evicted = 1;
-        }
-        op = ring_at(j, j->ring_count++);
-        memcpy(op->id, l->op_id + 8, 8);
+    if (j->ring_count == JOURNAL_RING_CAP) {
+        j->ring_start = (j->ring_start + 1u) % JOURNAL_RING_CAP;
+        j->ring_count--;
+        j->evicted = 1;
     }
+    JournalOp *op = ring_at(j, j->ring_count++);
+    memcpy(op->id, l->op_id + 8, 8);
     op->line = l->line;
     op->state = JOP_STARTED;
     op->result = 0;
@@ -454,6 +456,10 @@ static void ring_begin(Journal *j, const JournalLine *l)
 static void ring_apply(Journal *j, const JournalLine *l)
 {
     if (l->step == JSTEP_BEGIN) {
+        if (ring_find(j, l->op_id + 8) != NULL) {
+            j->parse_failed = 1; /* a second begin of one id in the kept lines: the history cannot be trusted */
+            return;
+        }
         ring_begin(j, l);
         return;
     }
@@ -595,27 +601,39 @@ static int append(Journal *j, const char *buf, size_t len)
     return (rc == PLAT_OK && frc == PLAT_OK) ? JOURNAL_OK : JOURNAL_E_IO;
 }
 
-int journal_write(Journal *j, JournalLine *l)
+/* Writes one line: assigns its number, rotates when it would not fit, and appends. A torn tail is closed first with
+ * " \n" (a space, then the newline): the fragment then ends in an empty field, so no cut of a real line can turn into
+ * a line that parses (a plain "\n" could: "... done 1" cut from "... done 12"). */
+static int write_line(Journal *j, JournalLine *l)
 {
-    if (j == NULL || l == NULL || j->next_line == 0xFFFFFFFFu) {
+    if (j->next_line == 0xFFFFFFFFu) {
         return JOURNAL_E_INVAL;
     }
     JournalLine tmp = *l;
     tmp.line = j->next_line;
     tmp.boot = j->boot;
-    int n = journal_format_line(&tmp, j->linebuf + 1, JOURNAL_LINE_MAX);
+    int n = journal_format_line(&tmp, j->linebuf + 2, JOURNAL_LINE_MAX);
     if (n < 0) {
         return JOURNAL_E_INVAL;
     }
     if (j->tail_unknown && sync_tail(j) != 0) {
         return JOURNAL_E_IO;
     }
-    j->linebuf[0] = '\n'; /* sent first when the log ends in a torn line, so that line cannot swallow this one */
-    const char *start = j->need_newline ? j->linebuf : j->linebuf + 1;
-    size_t total = (size_t)n + (j->need_newline ? 1u : 0u);
-    if (j->log_size > 0 && (uint64_t)j->log_size + total > JOURNAL_ROTATE_BYTES && rotate(j) != JOURNAL_OK) {
-        j->tail_unknown = 1;
-        return JOURNAL_E_IO;
+    /* rotate first: it clears need_newline, so the torn-tail prefix is decided after it (a blank first line in the
+     * new log would fail every later load) */
+    size_t total = (size_t)n + (j->need_newline ? 2u : 0u);
+    if (j->log_size > 0 && (uint64_t)j->log_size + total > JOURNAL_ROTATE_BYTES) {
+        if (rotate(j) != JOURNAL_OK) {
+            j->tail_unknown = 1;
+            return JOURNAL_E_IO;
+        }
+        total = (size_t)n;
+    }
+    j->linebuf[0] = ' ';
+    j->linebuf[1] = '\n';
+    const char *start = j->need_newline ? j->linebuf : j->linebuf + 2;
+    if (j->need_newline) {
+        total = (size_t)n + 2u;
     }
     if (append(j, start, total) != JOURNAL_OK) {
         j->tail_unknown = 1; /* part of the line may be on the card */
@@ -631,6 +649,41 @@ int journal_write(Journal *j, JournalLine *l)
     j->next_line++;
     *l = tmp;
     return JOURNAL_OK;
+}
+
+static int is_end_step(JournalStep s) { return s == JSTEP_DONE || s == JSTEP_CANCEL || s == JSTEP_CANCEL_AT_BOOT; }
+
+void journal_owe_done(Journal *j, const JournalLine *done)
+{
+    if (j != NULL && done != NULL && !j->owed && done->step == JSTEP_DONE) {
+        j->owed_line = *done;
+        j->owed_line.has_file = 0;
+        j->owed = 1;
+    }
+}
+
+int journal_write(Journal *j, JournalLine *l)
+{
+    if (j == NULL || l == NULL || (unsigned)l->step >= (unsigned)JSTEP_COUNT) {
+        return JOURNAL_E_INVAL;
+    }
+    if (l->step == JSTEP_BEGIN) {
+        if (ring_find(j, l->op_id + 8) != NULL) {
+            return JOURNAL_E_DUP; /* PROTOCOL 10: run at most once; the caller answers from the ring */
+        }
+        if (j->owed) { /* the `done` of an earlier sequence could not be written: it goes first */
+            JournalLine owed = j->owed_line;
+            if (write_line(j, &owed) != JOURNAL_OK) {
+                return JOURNAL_E_OWED; /* the console refuses new writes until it can be logged */
+            }
+            j->owed = 0;
+        }
+    }
+    int rc = write_line(j, l);
+    if (rc == JOURNAL_OK && j->owed && is_end_step(l->step) && memcmp(j->owed_line.op_id, l->op_id, 16) == 0) {
+        j->owed = 0; /* the op was closed by another line */
+    }
+    return rc;
 }
 
 /* ---- queries ---- */

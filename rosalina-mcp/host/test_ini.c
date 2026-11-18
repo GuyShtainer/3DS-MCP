@@ -208,6 +208,14 @@ static void round_trip(void)
     a.allow_delete = 3;
     expect(ini_format(&a, buf, sizeof buf, &w) == -1, "bad delete value");
     ini_defaults(&a);
+    a.protect_count = 2;
+    a.protect[0] = 0x0004000000123400ULL;
+    a.protect[1] = 0x0004000000123400ULL;
+    expect(ini_format(&a, buf, sizeof buf, &w) == -1, "N2: a duplicate protect id is not written (the reader calls it damaged)");
+    a.protect[1] = 0x0004000000123500ULL;
+    expect(ini_format(&a, buf, sizeof buf, &w) == 0 && ini_load((const uint8_t *)buf, w, 1, &b) == INI_WHOLE,
+           "N2: two different protect ids are written and read back");
+    ini_defaults(&a);
     expect(ini_format(NULL, buf, sizeof buf, &w) == -1 && ini_format(&a, NULL, 10, &w) == -1 &&
                ini_format(&a, buf, sizeof buf, NULL) == -1,
            "NULL arguments");

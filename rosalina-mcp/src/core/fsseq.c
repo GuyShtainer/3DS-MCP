@@ -17,7 +17,15 @@ typedef struct {
     char target[JOURNAL_TARGET_MAX + 1u];
     uint32_t size;
     uint8_t sha[32];
+    uint32_t line;    /* line number of its replace or swap line */
+    int superseded;   /* a later open sequence works on the same target: this one must not touch any file */
 } Pending;
+
+/* How a recovery closed (or tried to close) a sequence; filled before the line is written. */
+typedef struct {
+    JournalStep step;
+    uint8_t result;
+} Closed;
 
 static Pending g_pending[MAX_PENDING]; /* only mcp_work, once at start, uses this */
 
@@ -49,20 +57,28 @@ static int remove_if_there(const char *path)
     return (rc == PLAT_OK || rc == PLAT_E_NOENT) ? 0 : -1;
 }
 
+static int fill_line(JournalLine *l, const FsSeqOp *op, JournalStep step, const char *target, uint8_t result)
+{
+    memset(l, 0, sizeof *l);
+    memcpy(l->op_id, op->op_id, 16);
+    if (strlen(op->command) > JOURNAL_COMMAND_MAX || strlen(target) > JOURNAL_TARGET_MAX) {
+        return JOURNAL_E_INVAL;
+    }
+    strcpy(l->command, op->command);
+    strcpy(l->target, target);
+    l->secs = op->secs;
+    l->step = step;
+    l->result = result;
+    return JOURNAL_OK;
+}
+
 static int log_step(Journal *j, const FsSeqOp *op, JournalStep step, const char *target, uint8_t result,
                     const uint32_t *size, const uint8_t *sha)
 {
     JournalLine l;
-    memset(&l, 0, sizeof l);
-    memcpy(l.op_id, op->op_id, 16);
-    if (strlen(op->command) > JOURNAL_COMMAND_MAX || strlen(target) > JOURNAL_TARGET_MAX) {
+    if (fill_line(&l, op, step, target, result) != JOURNAL_OK) {
         return JOURNAL_E_INVAL;
     }
-    strcpy(l.command, op->command);
-    strcpy(l.target, target);
-    l.secs = op->secs;
-    l.step = step;
-    l.result = result;
     if (size != NULL && sha != NULL) {
         l.has_file = 1;
         l.size = *size;
@@ -71,12 +87,70 @@ static int log_step(Journal *j, const FsSeqOp *op, JournalStep step, const char 
     return journal_write(j, &l);
 }
 
+/* Writes `done`. When it cannot be written the sequence is finished on the card, so the line is owed: the journal
+ * writes it before its next `begin` (journal_owe_done) and refuses new writes if it cannot. */
+static int finish_done(Journal *j, const FsSeqOp *op, const char *target)
+{
+    if (log_step(j, op, JSTEP_DONE, target, 0, NULL, NULL) == JOURNAL_OK) {
+        return FSSEQ_OK;
+    }
+    JournalLine l;
+    if (fill_line(&l, op, JSTEP_DONE, target, 0) == JOURNAL_OK) {
+        journal_owe_done(j, &l);
+    }
+    return FSSEQ_DONE_UNLOGGED;
+}
+
+static int close_line(Journal *j, const FsSeqOp *op, JournalStep step, const char *target, uint8_t result, Closed *c)
+{
+    if (c != NULL) {
+        c->step = step;
+        c->result = result;
+    }
+    return (log_step(j, op, step, target, result, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_E_JOURNAL;
+}
+
 static int args_ok(const Journal *j, const FsSeqOp *op, const char *path)
 {
     return j != NULL && op != NULL && op->command != NULL && path != NULL && strlen(path) > 0;
 }
 
 /* ---- file write ---- */
+
+static int recover_file(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c);
+static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c);
+
+/* A file call failed after the `replace` or `swap` line: the old file may be gone while the new one is not in place,
+ * so the sequence is never closed with `cancel` here. Run its recovery at once (the same code the next start runs).
+ * Returns FSSEQ_OK when that finished the sequence with `done` OK, FSSEQ_DONE_UNLOGGED when it finished on the card
+ * but the line is owed, else FSSEQ_E_IO: the sequence is then closed by recovery, or left open for the next start. */
+static int after_io(Journal *j, const FsSeqOp *op, JournalStep kind, const char *target, uint32_t size,
+                    const uint8_t *sha)
+{
+    Pending p;
+    Closed c = {JSTEP_COUNT, 0};
+    memset(&p, 0, sizeof p);
+    p.used = 1;
+    p.step = kind;
+    p.size = size;
+    if (sha != NULL) {
+        memcpy(p.sha, sha, 32);
+    }
+    strcpy(p.target, target); /* the caller checked its length */
+    int r = (kind == JSTEP_REPLACE) ? recover_file(j, &p, op, &c) : recover_swap(j, &p, op, &c);
+    int ok_end = (c.step == JSTEP_DONE && c.result == 0);
+    if (r == FSSEQ_OK && ok_end) {
+        return FSSEQ_OK;
+    }
+    if (r == FSSEQ_E_JOURNAL && ok_end) {
+        JournalLine l;
+        if (fill_line(&l, op, JSTEP_DONE, target, 0) == JOURNAL_OK) {
+            journal_owe_done(j, &l);
+        }
+        return FSSEQ_DONE_UNLOGGED;
+    }
+    return FSSEQ_E_IO;
+}
 
 int fsseq_file_replace(Journal *j, const FsSeqOp *op, const char *target, uint32_t size, const uint8_t sha[32])
 {
@@ -88,9 +162,9 @@ int fsseq_file_replace(Journal *j, const FsSeqOp *op, const char *target, uint32
         return FSSEQ_E_JOURNAL; /* nothing changed: part file and old target are both as they were */
     }
     if (remove_if_there(target) != 0 || plat_fs_rename(part, target) != PLAT_OK) {
-        return FSSEQ_E_IO;
+        return after_io(j, op, JSTEP_REPLACE, target, size, sha); /* the old file may already be gone */
     }
-    return (log_step(j, op, JSTEP_DONE, target, 0, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_DONE_UNLOGGED;
+    return finish_done(j, op, target);
 }
 
 /* Hash a file: 0 and *size, sha set; -1 on a card error. */
@@ -124,7 +198,7 @@ static int hash_file(const char *path, uint32_t *size, uint8_t sha[32])
     return 0;
 }
 
-static int recover_file(Journal *j, const Pending *p, const FsSeqOp *op)
+static int recover_file(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c)
 {
     char part[PLAT_PATH_MAX + 1u];
     uint32_t size = 0;
@@ -133,8 +207,9 @@ static int recover_file(Journal *j, const Pending *p, const FsSeqOp *op)
         return FSSEQ_E_INVAL;
     }
     if (!exists(part)) {
-        /* step 3 had happened */
-        return (log_step(j, op, JSTEP_DONE, p->target, 0, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_E_JOURNAL;
+        /* step 3 had happened, if the target is there; if not, the new file is gone too and nothing says it was OK */
+        uint8_t result = exists(p->target) ? 0u : (uint8_t)FSSEQ_ERR_IO;
+        return close_line(j, op, JSTEP_DONE, p->target, result, c);
     }
     if (hash_file(part, &size, sha) != 0) {
         return FSSEQ_E_IO;
@@ -143,15 +218,14 @@ static int recover_file(Journal *j, const Pending *p, const FsSeqOp *op)
         if (remove_if_there(p->target) != 0 || plat_fs_rename(part, p->target) != PLAT_OK) {
             return FSSEQ_E_IO;
         }
-        return (log_step(j, op, JSTEP_DONE, p->target, 0, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_E_JOURNAL;
+        return close_line(j, op, JSTEP_DONE, p->target, 0, c);
     }
     if (remove_if_there(part) != 0) {
         return FSSEQ_E_IO;
     }
     int old_there = exists(p->target);
-    JournalStep step = old_there ? JSTEP_CANCEL : JSTEP_DONE;
-    uint8_t result = old_there ? 0u : (uint8_t)FSSEQ_ERR_IO; /* the old file is lost and the new one is bad */
-    return (log_step(j, op, step, p->target, result, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_E_JOURNAL;
+    return close_line(j, op, old_there ? JSTEP_CANCEL : JSTEP_DONE, p->target,
+                      old_there ? 0u : (uint8_t)FSSEQ_ERR_IO, c); /* else the old file is lost and the new one is bad */
 }
 
 /* ---- module swap ---- */
@@ -186,17 +260,12 @@ int fsseq_module_swap(Journal *j, const FsSeqOp *op, const char *cxi)
         return FSSEQ_E_JOURNAL;
     }
     if (swap_steps(cxi, bak, neu) != 0) {
-        return FSSEQ_E_IO;
+        return after_io(j, op, JSTEP_SWAP, cxi, 0, NULL);
     }
-    return (log_step(j, op, JSTEP_DONE, cxi, 0, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_DONE_UNLOGGED;
+    return finish_done(j, op, cxi);
 }
 
-static int close_line(Journal *j, const FsSeqOp *op, JournalStep step, const char *target, uint8_t result)
-{
-    return (log_step(j, op, step, target, result, NULL, NULL) == JOURNAL_OK) ? FSSEQ_OK : FSSEQ_E_JOURNAL;
-}
-
-static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op)
+static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op, Closed *c)
 {
     char bak[PLAT_PATH_MAX + 1u];
     char neu[PLAT_PATH_MAX + 1u];
@@ -207,18 +276,18 @@ static int recover_swap(Journal *j, const Pending *p, const FsSeqOp *op)
         if (swap_steps(p->target, bak, neu) != 0) {
             return FSSEQ_E_IO;
         }
-        return close_line(j, op, JSTEP_DONE, p->target, 0);
+        return close_line(j, op, JSTEP_DONE, p->target, 0, c);
     }
     if (exists(p->target)) {
-        return close_line(j, op, JSTEP_DONE, p->target, 0); /* the swap had finished */
+        return close_line(j, op, JSTEP_DONE, p->target, 0, c); /* the swap had finished */
     }
     if (exists(bak)) { /* no staged file and no module: put the old one back */
         if (plat_fs_rename(bak, p->target) != PLAT_OK) {
             return FSSEQ_E_IO;
         }
-        return close_line(j, op, JSTEP_CANCEL, p->target, 0);
+        return close_line(j, op, JSTEP_CANCEL, p->target, 0, c);
     }
-    return close_line(j, op, JSTEP_DONE, p->target, (uint8_t)FSSEQ_ERR_IO);
+    return close_line(j, op, JSTEP_DONE, p->target, (uint8_t)FSSEQ_ERR_IO, c);
 }
 
 /* ---- list rewrite ---- */
@@ -325,7 +394,24 @@ typedef struct {
     uint32_t from_line; /* lines below this one belong to sequences an earlier round already handled */
     uint32_t overflow;  /* open sequences that did not fit the table */
     uint32_t first_overflow_line;
+    uint32_t bad_lines; /* replace lines without size and hash */
 } Scan;
+
+static int same_target(const char *a, const char *b)
+{
+    for (size_t i = 0;; i++) {
+        unsigned char x = (unsigned char)a[i];
+        unsigned char y = (unsigned char)b[i];
+        x = (x >= 'A' && x <= 'Z') ? (unsigned char)(x + 32u) : x;
+        y = (y >= 'A' && y <= 'Z') ? (unsigned char)(y + 32u) : y;
+        if (x != y) {
+            return 0;
+        }
+        if (x == '\0') {
+            return 1;
+        }
+    }
+}
 
 static void note_line(const JournalLine *l, Scan *sc)
 {
@@ -343,9 +429,20 @@ static void note_line(const JournalLine *l, Scan *sc)
     if (l->step != JSTEP_REPLACE && l->step != JSTEP_SWAP) {
         return;
     }
+    if (l->step == JSTEP_REPLACE && !l->has_file) {
+        sc->bad_lines++; /* no size and hash to compare with: acting on it could destroy a good part file */
+        return;
+    }
+    for (unsigned i = 0; i < MAX_PENDING; i++) { /* only the newest open sequence of a target may touch its files */
+        if (g_pending[i].used && same_target(g_pending[i].target, l->target)) {
+            g_pending[i].superseded = 1;
+        }
+    }
     for (unsigned i = 0; i < MAX_PENDING; i++) {
         if (!g_pending[i].used) {
             g_pending[i].used = 1;
+            g_pending[i].superseded = 0;
+            g_pending[i].line = l->line;
             memcpy(g_pending[i].op_id, l->op_id, 16);
             strcpy(g_pending[i].command, l->command);
             g_pending[i].step = l->step;
@@ -397,8 +494,13 @@ static void run_round(Journal *j, uint32_t secs, FsSeqReport *rep)
         op.command = g_pending[i].command;
         op.secs = secs;
         rep->found++;
-        int r = (g_pending[i].step == JSTEP_REPLACE) ? recover_file(j, &g_pending[i], &op)
-                                                     : recover_swap(j, &g_pending[i], &op);
+        int r;
+        if (g_pending[i].superseded) { /* a newer sequence owns the target (and the part file name): no file action */
+            r = close_line(j, &op, JSTEP_DONE, g_pending[i].target, (uint8_t)FSSEQ_ERR_IO, NULL);
+        } else {
+            r = (g_pending[i].step == JSTEP_REPLACE) ? recover_file(j, &g_pending[i], &op, NULL)
+                                                     : recover_swap(j, &g_pending[i], &op, NULL);
+        }
         if (r == FSSEQ_OK) {
             rep->recovered++;
         } else {
@@ -418,12 +520,16 @@ int fsseq_recover(Journal *j, uint32_t secs, FsSeqReport *rep)
     memset(rep, 0, sizeof *rep);
     Scan sc;
     sc.from_line = 0;
+    sc.bad_lines = 0;
     for (unsigned round = 0; round < MAX_ROUNDS; round++) {
         sc.overflow = 0;
         sc.first_overflow_line = 0;
         int rc = collect(&sc);
         if (rc != FSSEQ_OK) {
             return rc;
+        }
+        if (sc.bad_lines != 0) {
+            j->parse_failed = 1;
         }
         run_round(j, secs, rep);
         if (sc.overflow == 0) {

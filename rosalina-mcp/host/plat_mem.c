@@ -17,6 +17,7 @@ typedef struct {
     char path[PLAT_PATH_MAX + 1u];
     uint8_t *data; /* durable bytes */
     size_t len;
+    uint64_t mtime;
 } Node;
 
 typedef struct {
@@ -32,6 +33,10 @@ static Handle g_handles[MAX_HANDLES];
 static long g_calls;
 static long g_fail_after = -1;
 static long g_fail_once = -1;
+static long g_tear = -1;      /* the next write persists only this many bytes, then fails */
+static uint64_t g_clock = 1000; /* each durable change stamps the node with the next tick */
+static uint64_t g_free_bytes = 1024ull * 1024ull * 1024ull;
+static uint64_t g_total_bytes = 4ull * 1024ull * 1024ull * 1024ull;
 
 static unsigned char fold(unsigned char c) { return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c; }
 
@@ -96,6 +101,7 @@ static int new_node(const char *path, int is_dir)
             memset(&g_nodes[i], 0, sizeof g_nodes[i]);
             g_nodes[i].used = 1;
             g_nodes[i].is_dir = is_dir;
+            g_nodes[i].mtime = ++g_clock;
             strcpy(g_nodes[i].path, path);
             return i;
         }
@@ -141,6 +147,7 @@ static int store(Handle *h)
     free(n->data);
     n->data = copy;
     n->len = h->len;
+    n->mtime = ++g_clock;
     return PLAT_OK;
 }
 
@@ -226,6 +233,16 @@ int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
     Handle *h = handle_of(f);
     if (h == NULL || !h->writable || (buf == NULL && len > 0) || off > MAX_FILE) {
         return PLAT_E_INVAL;
+    }
+    if (g_tear >= 0 && (size_t)g_tear < len) { /* a torn write: k bytes reach the card, then the call fails */
+        size_t k = (size_t)g_tear;
+        g_tear = -1;
+        int trc = grow(h, (size_t)off + k);
+        if (trc == PLAT_OK) {
+            memcpy(h->vol + off, buf, k);
+            trc = store(h);
+        }
+        return (trc == PLAT_OK) ? PLAT_E_IO : trc;
     }
     int rc = grow(h, (size_t)off + len);
     if (rc == PLAT_OK && len > 0) {
@@ -335,6 +352,7 @@ int plat_fs_stat(const char *path, PlatStat *out)
     if (path[1] == '\0') {
         out->is_dir = 1;
         out->size = 0;
+        out->mtime = 0;
         return PLAT_OK;
     }
     int n = find(path);
@@ -343,6 +361,7 @@ int plat_fs_stat(const char *path, PlatStat *out)
     }
     out->is_dir = g_nodes[n].is_dir;
     out->size = g_nodes[n].is_dir ? 0u : g_nodes[n].len;
+    out->mtime = g_nodes[n].mtime;
     return PLAT_OK;
 }
 
@@ -388,21 +407,23 @@ int plat_fs_list(const char *dir, uint32_t index, PlatDirEnt *out)
             strcpy(out->name, p + dn + 1u);
             out->is_dir = g_nodes[i].is_dir;
             out->size = g_nodes[i].len;
+            out->mtime = g_nodes[i].mtime;
             return 1;
         }
     }
     return 0;
 }
 
-int plat_fs_free_space(uint64_t *bytes)
+int plat_fs_free_space(uint64_t *free_bytes, uint64_t *total_bytes)
 {
     if (fails()) {
         return PLAT_E_IO;
     }
-    if (bytes == NULL) {
+    if (free_bytes == NULL || total_bytes == NULL) {
         return PLAT_E_INVAL;
     }
-    *bytes = 1024ull * 1024ull * 1024ull;
+    *free_bytes = g_free_bytes;
+    *total_bytes = g_total_bytes;
     return PLAT_OK;
 }
 
@@ -421,6 +442,10 @@ void plat_mem_reset(void)
     g_calls = 0;
     g_fail_after = -1;
     g_fail_once = -1;
+    g_tear = -1;
+    g_clock = 1000;
+    g_free_bytes = 1024ull * 1024ull * 1024ull;
+    g_total_bytes = 4ull * 1024ull * 1024ull * 1024ull;
 }
 
 void plat_mem_mkdirs(const char *path)
@@ -485,6 +510,21 @@ size_t plat_mem_node_count(void)
 
 void plat_mem_fail_after(long n) { g_fail_after = n; }
 void plat_mem_fail_once(long n) { g_fail_once = n; }
+void plat_mem_tear_next_write(long k) { g_tear = k; }
+void plat_mem_set_space(uint64_t free_bytes, uint64_t total_bytes)
+{
+    g_free_bytes = free_bytes;
+    g_total_bytes = total_bytes;
+}
+int plat_mem_set_mtime(const char *path, uint64_t t)
+{
+    int n = find(path);
+    if (n < 0) {
+        return 0;
+    }
+    g_nodes[n].mtime = t;
+    return 1;
+}
 long plat_mem_calls(void) { return g_calls; }
 
 void plat_mem_power_back(void)
@@ -495,6 +535,7 @@ void plat_mem_power_back(void)
     g_calls = 0;
     g_fail_after = -1;
     g_fail_once = -1;
+    g_tear = -1;
 }
 
 int plat_mem_open_handles(void)

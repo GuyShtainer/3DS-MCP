@@ -404,7 +404,7 @@ rename deny - /3ds/a /boot.firm
 rename deny - /boot.firm /3ds/a
 rename deny - /3ds/a~1 /3ds/b
 rename deny - /3ds/a /3ds/b~1
-rename allow - /3ds/a /3ds/a.mcp-part
+rename deny - /3ds/a /3ds/a.mcp-part
 rename allow - /3ds/LUMA/x /3ds/y
 rename deny - /3ds/a /3ds/b.
 rename deny - /3ds/a /Luma/mcp/key.bin
@@ -450,3 +450,50 @@ grant deny - /Foo%C3%A9
 grant deny - /..
 grantfile deny - /Photos
 grantfile deny - /3ds/x
+# M1a fix S1: a leading space in a component is an alias (the console wall alone must hold if FAT trims it)
+read deny - /%20luma/mcp/key.bin
+read deny - /%20luma
+read deny - /3ds/%20a
+read deny - /3ds-mcp/%20link/journal.log
+grant deny - /%20luma
+grant deny - /%20Photos
+grant deny - /Photos/%20Sub
+write deny /3ds /3ds/%20a
+write deny /3ds /3ds/ok/%20a
+write deny /%20luma /%20luma/sysmodules/x
+write deny - /%20luma/sysmodules/x
+mkdir deny - /%20luma
+mkdir deny - /3ds/%20a
+delete deny - /3ds/%20a
+delete deny - /%20luma/x
+rename deny - /3ds/%20a /3ds/b
+rename deny - /3ds/a /3ds/%20b
+# a space inside or at the end of a later part is a different rule (inside is fine, trailing is an alias)
+write allow - /3ds/a%20b
+write deny - /3ds/a%20
+# M1a fix S3: a name ending in .mcp-part is the part file of a transfer (PROTOCOL 6.2), refused for every op
+write deny - /3ds/a.mcp-part
+write deny - /3ds/a.MCP-PART
+write deny - /3ds/a.Mcp-Part
+write deny - /3ds-mcp/x/y.mcp-part
+write deny /Photos /Photos/a.mcp-part
+delete deny - /3ds/a.mcp-part
+delete deny - /3ds/a.MCP-PART
+mkdir deny - /3ds/a.mcp-part
+mkdir deny - /3ds/a.MCP-PART
+read deny - /3ds/a.mcp-part
+read deny - /3ds/a.MCP-PART
+read deny - /other/b.mcp-part
+rename deny - /3ds/a.mcp-part /3ds/a
+rename deny - /3ds/a.MCP-PART /3ds/b
+rename deny - /3ds/a /3ds/a.MCP-PART
+rename deny /Photos /Photos/a /Photos/a.mcp-part
+grant deny - /Photos/a.mcp-part
+grantfile deny - /Photos/a.mcp-part
+# only the LAST component counts, and only the exact suffix
+write allow - /3ds/a.mcp-part/b
+write allow - /3ds/a.mcp-parts
+write allow - /3ds/a.mcp-par
+write allow - /3ds/a.mcp-part.txt
+write allow - /3ds/mcp-part
+read allow - /3ds/a.mcp-part/b

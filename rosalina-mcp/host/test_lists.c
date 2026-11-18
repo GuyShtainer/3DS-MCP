@@ -31,6 +31,15 @@ static uint32_t rnd(void)
 }
 
 #define U8(s) ((const uint8_t *)(s))
+#define END "end = 1\n" /* the whole-file end line of owned.txt and grants.txt (S11) */
+
+/* text + END into a static buffer (for the "bad" helpers: the end line is there, the rest is what is wrong) */
+static const char *with_end(const char *text)
+{
+    static char b[LISTS_OWNED_FILE_MAX + 64u];
+    (void)snprintf(b, sizeof b, "%s%s", text, END);
+    return b;
+}
 
 /* ---- owned.txt ---- (compared field by field: the entry has padding) */
 
@@ -58,6 +67,7 @@ static void owned_bad(const char *what, const char *text)
 {
     OwnedList l;
     memset(&l, 0x77, sizeof l);
+    text = with_end(text);
     expect(owned_parse(U8(text), strlen(text), &l) == -1 && owned_empty(&l), what);
 }
 
@@ -66,14 +76,29 @@ static void owned_tests(void)
     static OwnedList l, l2;
     static char buf[LISTS_OWNED_FILE_MAX + 64u];
     size_t w;
-    const char *good = "00040000001a2b00 3 123456\n0004000000ffee00 65535 18446744073709551615\n0004000000000100 0 0\n";
+    const char *good = "00040000001a2b00 3 123456\n0004000000ffee00 65535 18446744073709551615\n0004000000000100 0 0\n" END;
 
     expect(owned_parse(U8(good), strlen(good), &l) == 0 && l.count == 3 && l.e[0].id == 0x00040000001a2b00ull &&
                l.e[0].version == 3 && l.e[0].size == 123456 && l.e[1].version == 65535 &&
                l.e[1].size == UINT64_MAX && l.e[2].version == 0 && l.e[2].size == 0,
            "owned: good file");
-    expect(owned_parse(NULL, 0, &l) == 0 && l.count == 0, "owned: no file bytes is an empty list");
-    expect(owned_parse(U8(""), 0, &l) == 0 && l.count == 0, "owned: empty file is an empty list");
+    expect(owned_parse(U8(END), 8, &l) == 0 && l.count == 0, "owned: only the end line is the empty list");
+    expect(owned_parse(NULL, 0, &l) == -1 && owned_empty(&l), "owned: no file bytes is refused (S11)");
+    expect(owned_parse(U8(""), 0, &l) == -1 && owned_empty(&l), "owned: empty file is refused, not an empty list");
+    {
+        size_t full = strlen(good);
+        size_t cut;
+        int all = 1;
+        for (cut = 0; cut < full; cut++) { /* a file torn anywhere is refused */
+            all = all && owned_parse(U8(good), cut, &l) == -1 && owned_empty(&l);
+        }
+        expect(all, "owned: every proper prefix of a good file is refused");
+    }
+    owned_bad("owned: end line twice", "end = 1\n");
+    expect(owned_parse(U8("00040000001a2b00 3 12\n" "end = 2\n"), 30, &l) == -1, "owned: wrong end line");
+    expect(owned_parse(U8("00040000001a2b00 3 12\n" "end = 1\n" "00040000001a2b01 3 12\n"), 52, &l) == -1,
+           "owned: data after the end line");
+    expect(owned_parse(U8("00040000001a2b00 3 12 end = 1\n"), 30, &l) == -1, "owned: end line not at a line start");
     expect(owned_parse(U8("x"), 1, NULL) == -1, "owned: NULL out");
     expect(owned_parse(NULL, 5, &l) == -1 && owned_empty(&l), "owned: NULL data with length");
 
@@ -102,7 +127,7 @@ static void owned_tests(void)
     owned_bad("owned: second line bad", "00040000001a2b00 3 12\n0004000000ffee00 3\n");
     owned_bad("owned: duplicate id", "00040000001a2b00 3 12\n00040000001a2b00 4 13\n");
     {
-        static const uint8_t nul[] = "00040000001a2b00 3 1\0" "2\n";
+        static const uint8_t nul[] = "00040000001a2b00 3 1\0" "2\n" END;
         expect(owned_parse(nul, sizeof nul - 1u, &l) == -1 && owned_empty(&l), "owned: NUL inside");
     }
 
@@ -112,6 +137,7 @@ static void owned_tests(void)
         for (unsigned i = 0; i < n; i++) {
             at += (size_t)sprintf(buf + at, "00040000%08x 1 %u\n", i + 1u, i);
         }
+        at += (size_t)sprintf(buf + at, END);
         if (n == 256) {
             expect(owned_parse(U8(buf), at, &l) == 0 && l.count == 256 && l.e[255].size == 255, "owned: 256 lines");
             expect(owned_format(&l, buf, sizeof buf, &w) == 0 && owned_parse(U8(buf), w, &l2) == 0 &&
@@ -135,7 +161,9 @@ static void owned_tests(void)
     l.count = 257;
     expect(owned_format(&l, buf, sizeof buf, &w) == -1, "owned: format refuses 257 entries");
     l.count = 0;
-    expect(owned_format(&l, buf, sizeof buf, &w) == 0 && w == 0, "owned: empty list is an empty file");
+    expect(owned_format(&l, buf, sizeof buf, &w) == 0 && w == 8 && memcmp(buf, END, 8) == 0 &&
+               owned_parse(U8(buf), w, &l2) == 0 && l2.count == 0,
+           "owned: an empty list is the end line alone, and reads back");
 }
 
 /* ---- grants.txt ---- */
@@ -150,6 +178,7 @@ static void grants_bad(const char *what, const char *text)
 {
     GrantList l;
     memset(&l, 0x77, sizeof l);
+    text = with_end(text);
     expect(grants_parse(U8(text), strlen(text), &l) == -1 && grants_empty(&l), what);
 }
 
@@ -158,13 +187,27 @@ static void grants_tests(void)
     static GrantList l, l2;
     static char buf[LISTS_GRANTS_FILE_MAX + 64u];
     size_t w;
-    const char *good = "/Games/My Saves\n/3ds/apps\n/Backups/2026\n";
+    const char *good = "/Games/My Saves\n/3ds/apps\n/Backups/2026\n" END;
 
     expect(grants_parse(U8(good), strlen(good), &l) == 0 && l.count == 3 && strcmp(l.path[0], "/Games/My Saves") == 0 &&
                strcmp(l.path[2], "/Backups/2026") == 0,
            "grants: good file (a space inside a name is fine)");
-    expect(grants_parse(NULL, 0, &l) == 0 && l.count == 0, "grants: empty is an empty list");
-    expect(grants_parse(U8("/a\n"), 3, NULL) == -1, "grants: NULL out");
+    expect(grants_parse(U8(END), 8, &l) == 0 && l.count == 0, "grants: only the end line is the empty list (S11)");
+    expect(grants_parse(NULL, 0, &l) == -1 && grants_empty(&l), "grants: no file bytes is refused");
+    expect(grants_parse(U8(""), 0, &l) == -1 && grants_empty(&l), "grants: an empty file is refused, not an empty list");
+    {
+        size_t full = strlen(good);
+        size_t cut;
+        int all = 1;
+        for (cut = 0; cut < full; cut++) {
+            all = all && grants_parse(U8(good), cut, &l) == -1 && grants_empty(&l);
+        }
+        expect(all, "grants: every proper prefix of a good file is refused");
+    }
+    expect(grants_parse(U8("/a\nend = 2\n"), 11, &l) == -1, "grants: wrong end line");
+    expect(grants_parse(U8("/a\n" END "/b\n"), 14, &l) == -1, "grants: data after the end line");
+    expect(grants_parse(U8("/a end = 1\n"), 11, &l) == -1, "grants: end line not at a line start");
+    expect(grants_parse(U8("/a\n" END), 11, NULL) == -1, "grants: NULL out");
     grants_bad("grants: no final newline", "/a/b");
     grants_bad("grants: blank line", "/a\n\n/b\n");
     grants_bad("grants: relative", "a/b\n");
@@ -188,7 +231,7 @@ static void grants_tests(void)
     grants_bad("grants: duplicate", "/a/b\n/a/b\n");
     grants_bad("grants: second line bad", "/a/b\nc\n");
     {
-        static const uint8_t nul[] = "/a\0b\n";
+        static const uint8_t nul[] = "/a\0b\n" END;
         expect(grants_parse(nul, sizeof nul - 1u, &l) == -1 && grants_empty(&l), "grants: NUL inside");
     }
     {
@@ -196,16 +239,19 @@ static void grants_tests(void)
         longp[0] = '/';
         memset(longp + 1, 'a', 254); /* 255 bytes in all */
         longp[255] = '\n';
-        expect(grants_parse(U8(longp), 256, &l) == 0 && strlen(l.path[0]) == 255, "grants: a path of 255 bytes");
+        memcpy(longp + 256, END, 9);
+        expect(grants_parse(U8(longp), 264, &l) == 0 && strlen(l.path[0]) == 255, "grants: a path of 255 bytes");
         longp[255] = 'a';
         longp[256] = '\n';
-        expect(grants_parse(U8(longp), 257, &l) == -1 && grants_empty(&l), "grants: a path of 256 bytes");
+        memcpy(longp + 257, END, 9);
+        expect(grants_parse(U8(longp), 265, &l) == -1 && grants_empty(&l), "grants: a path of 256 bytes");
     }
     for (unsigned n = 16; n <= 17; n++) {
         size_t at = 0;
         for (unsigned i = 0; i < n; i++) {
             at += (size_t)sprintf(buf + at, "/g/f%u\n", i);
         }
+        at += (size_t)sprintf(buf + at, END);
         if (n == 16) {
             expect(grants_parse(U8(buf), at, &l) == 0 && l.count == 16, "grants: 16 folders");
             expect(grants_format(&l, buf, sizeof buf, &w) == 0 && grants_parse(U8(buf), w, &l2) == 0 &&
@@ -254,8 +300,13 @@ static void epoch_tests(void)
     (void)sprintf(text, "7 %s\n", pool);
     expect(epoch_parse(U8(text), strlen(text), &r) == 0 && r.boot_count == 7 && r.pool[0] == 0 && r.pool[31] == 0x1f,
            "epoch: good file");
-    (void)sprintf(text, "4294967295 %s\n", pool);
-    expect(epoch_parse(U8(text), strlen(text), &r) == 0 && r.boot_count == 4294967295u, "epoch: boot count 2^32-1");
+    (void)sprintf(text, "4294967294 %s\n", pool);
+    expect(epoch_parse(U8(text), strlen(text), &r) == 0 && r.boot_count == 4294967294u, "epoch: boot count 2^32-2");
+    {
+        char wrap[128];
+        (void)sprintf(wrap, "4294967295 %s\n", pool);
+        epoch_bad("epoch: boot count 2^32-1 would wrap on the increment (N6)", wrap);
+    }
     expect(epoch_format(&r, out, sizeof out, &w) == 0 && w == strlen(text) && memcmp(out, text, w) == 0 &&
                epoch_parse(U8(out), w, &r2) == 0 && memcmp(&r, &r2, sizeof r) == 0,
            "epoch: format round trip");
@@ -342,8 +393,8 @@ static void fuzz(void)
     static OwnedList ol, ol2;
     static GrantList gl, gl2;
     static char fmt[20000];
-    static const char owned_seed[] = "00040000001a2b00 3 123456\n0004000000ffee00 65535 18446744073709551615\n";
-    static const char grants_seed[] = "/Games/My Saves\n/3ds/apps\n/Backups/2026\n";
+    static const char owned_seed[] = "00040000001a2b00 3 123456\n0004000000ffee00 65535 18446744073709551615\n" END;
+    static const char grants_seed[] = "/Games/My Saves\n/3ds/apps\n/Backups/2026\n" END;
     static const char epoch_seed[] = "12 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
     unsigned ok[3] = {0, 0, 0};
 

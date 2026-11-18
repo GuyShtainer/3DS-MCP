@@ -6,7 +6,10 @@
  * Rules (every comparison folds ASCII case, the way FAT compares names):
  *  - form: absolute, 1..255 bytes, printable ASCII only, none of " * : < > ? |, no empty component (so no trailing
  *    slash; "/" alone is the root), no ".." component;
- *  - alias forms are refused: a component with "~" followed by a digit, a component ending in "." or " ", a "\";
+ *  - alias forms are refused: a component with "~" followed by a digit, a component starting with " " or ending in
+ *    "." or " ", a "\";
+ *  - a last component ending in ".mcp-part" (any case) is refused for every operation, read included: it is the part
+ *    file of a transfer in flight, and only the internal sequence (which does not call policy) touches it;
  *  - never write, delete, rename, make or grant: /boot.firm, /boot.3dsx, any *.firm in the root, a file named
  *    boot.firm or boot.3dsx in any folder, and everything at or under /luma, /Nintendo 3DS, /gm9, /boot9strap,
  *    /3ds-mcp/link. A grant never overrides this;
@@ -27,6 +30,7 @@
 
 /* The granted folders as the console last read them from /luma/mcp/grants.txt. Entries that are not grantable are
  * ignored by every check (a bad entry never widens access). */
+/* Static or global ONLY (about 4 KB): never a local, Rosalina's threads have 0x3000 to 0x4000 bytes of stack. */
 typedef struct {
     uint32_t count; /* entries used, at most POLICY_MAX_GRANTS */
     char folder[POLICY_MAX_GRANTS][PLAT_PATH_MAX + 1u];
@@ -40,7 +44,8 @@ typedef enum {
     POLICY_ROOT_OR_PARENT, /* "/" or an ancestor of a never path */
     POLICY_NOT_ALLOWED,   /* outside the allowed roots and grants */
     POLICY_NOT_READABLE,  /* /luma/mcp/key.bin */
-    POLICY_NOT_GRANTABLE  /* a folder that may not be granted */
+    POLICY_NOT_GRANTABLE, /* a folder that may not be granted */
+    POLICY_PART_FILE      /* a name ending in .mcp-part (PROTOCOL 6.2) */
 } PolicyVerdict;
 
 /* Each returns POLICY_OK when allowed, else the first rule that refused. grants may be NULL (none). A NULL path is

@@ -5,6 +5,20 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef _GNU_SOURCE
+static const void *memmem_(const void *h, size_t hl, const void *n, size_t nl)
+{
+    const unsigned char *p = h;
+    for (size_t i = 0; i + nl <= hl; i++) {
+        if (memcmp(p + i, n, nl) == 0) {
+            return p + i;
+        }
+    }
+    return NULL;
+}
+#define memmem memmem_
+#endif
+
 #include "../src/core/journal.h"
 #include "plat_mem.h"
 
@@ -363,6 +377,207 @@ static void rotation(void)
     expect("rotation: the dropped lines are not claimed", g_j2.ring_oldest_line > 1u);
 }
 
+
+/* ---- M1a fixes (review S4 to S7, owed done) ---- */
+
+static void log_bytes(uint8_t *buf, size_t cap, size_t *len) { (void)plat_mem_get(JOURNAL_LOG, buf, cap, len); }
+
+/* S4: a torn last line that WOULD parse once a newline ends it must not swallow the next real line */
+static void torn_that_parses(void)
+{
+    fresh();
+    JournalLine l;
+    mk(&l, 1, 0, JSTEP_BEGIN, 0);
+    (void)journal_write(&g_j, &l);
+    mk(&l, 1, 0, JSTEP_DONE, 12);
+    char fmt[JOURNAL_LINE_MAX + 1];
+    JournalLine probe = l;
+    probe.line = 2;
+    probe.boot = 1;
+    int n = journal_format_line(&probe, fmt, sizeof fmt);
+    JournalLine parsed;
+    fmt[n - 2] = '\0'; /* "... done 1": a cut of "... done 12" */
+    expect("S4 setup: the cut fragment parses once a plain newline ends it", journal_parse_line(fmt, (size_t)(n - 2), &parsed) == 0 && parsed.result == 1);
+    plat_mem_tear_next_write(n - 2);
+    expect("S4: the torn write fails", journal_write(&g_j, &l) == JOURNAL_E_IO);
+    plat_mem_power_back();
+    expect("S4: load sees the torn tail", journal_load(&g_j, 2) == JOURNAL_OK && g_j.parse_failed && g_j.need_newline && g_j.next_line == 2);
+    JournalLine b;
+    mk(&b, 2, 0, JSTEP_BEGIN, 0);
+    expect("S4: the next write goes through as line 2", journal_write(&g_j, &b) == JOURNAL_OK && b.line == 2);
+    expect("S4: reload", journal_load(&g_j2, 3) == JOURNAL_OK && g_j2.next_line == 3);
+    uint8_t id[16];
+    qid(id, 1, 0, 1, 1);
+    expect("S4: op 1 is still started (the fragment did not close it with result 1)", journal_query(&g_j2, id, NULL) == JOP_STARTED);
+    qid(id, 2, 0, 2, 2);
+    expect("S4: the real line 2 was not dropped", journal_query(&g_j2, id, NULL) == JOP_STARTED && g_j2.ring_count == 2);
+    uint8_t buf[4096];
+    size_t len = 0;
+    log_bytes(buf, sizeof buf, &len);
+    expect("S4: the log closes the fragment with a space and a newline", len > 4 && memmem(buf, len, "done 1 \n2 2 ", 12) != NULL);
+}
+
+/* S7: a replace line must carry size and hash; the torn fragment of one is no line */
+static void replace_needs_ten_fields(void)
+{
+    const char *id = "000000000000000000000000000000aa";
+    char eight[200];
+    JournalLine l;
+    (void)snprintf(eight, sizeof eight, "5 2 99 %s FS_WRITE /3ds/a replace 0", id);
+    expect("S7: an 8-field replace line is refused", journal_parse_line(eight, strlen(eight), &l) != 0);
+    (void)snprintf(eight, sizeof eight, "5 2 99 %s FS_WRITE /3ds/a begin 0", id);
+    expect("S7: an 8-field begin is still fine", journal_parse_line(eight, strlen(eight), &l) == 0 && !l.has_file);
+    JournalLine w;
+    char fmt[JOURNAL_LINE_MAX + 1];
+    mk(&w, 1, 0, JSTEP_REPLACE, 0);
+    expect("S7: format refuses a replace without size and hash", journal_format_line(&w, fmt, sizeof fmt) == JOURNAL_E_INVAL);
+    /* the same torn fragment through a whole journal: cut right before " <size> <sha>" */
+    fresh();
+    mk(&w, 1, 0, JSTEP_BEGIN, 0);
+    (void)journal_write(&g_j, &w);
+    mk(&w, 1, 0, JSTEP_REPLACE, 0);
+    w.has_file = 1;
+    w.size = 12;
+    memset(w.sha, 0x5a, 32);
+    JournalLine probe = w;
+    probe.line = 2;
+    probe.boot = 1;
+    int n = journal_format_line(&probe, fmt, sizeof fmt);
+    size_t cut = (size_t)n - 1u - (1u + 2u + 1u + 64u); /* drop " 12 <64 hex>" and the newline */
+    plat_mem_tear_next_write((long)cut);
+    expect("S7: torn replace write fails", journal_write(&g_j, &w) == JOURNAL_E_IO);
+    plat_mem_power_back();
+    (void)journal_load(&g_j, 2);
+    JournalLine b;
+    mk(&b, 2, 0, JSTEP_BEGIN, 0);
+    (void)journal_write(&g_j, &b);
+    (void)journal_load(&g_j2, 3);
+    uint8_t buf[4096];
+    size_t len = 0;
+    log_bytes(buf, sizeof buf, &len);
+    JournalReader r;
+    int replaces = 0;
+    int rc;
+    (void)journal_reader_open(&r);
+    while ((rc = journal_reader_next(&r, &l)) != 0 && rc > 0) {
+        replaces += (rc == 1 && l.step == JSTEP_REPLACE);
+    }
+    journal_reader_close(&r);
+    expect("S7: no replace line is read back from the torn fragment", replaces == 0 && g_j2.next_line == 3);
+}
+
+/* S5: a torn tail followed by a rotation must not start the new log with a blank line */
+static void torn_then_rotation(void)
+{
+    fresh();
+    JournalLine l;
+    static uint8_t fill[JOURNAL_ROTATE_BYTES];
+    size_t fill_len = JOURNAL_ROTATE_BYTES - 100u; /* garbage lines of 100 bytes: each is one skipped line */
+    memset(fill, 'x', fill_len);
+    for (size_t i = 99; i < fill_len; i += 100u) {
+        fill[i] = '\n';
+    }
+    fill[fill_len - 1u] = '\n';
+    plat_mem_put(JOURNAL_LOG, fill, fill_len);
+    (void)journal_load(&g_j, 2);
+    expect("S5 setup: the log is 100 bytes from the rotation size", g_j.log_size == fill_len && !g_j.need_newline);
+    plat_mem_tear_next_write(5);
+    mk(&l, 250, 1, JSTEP_COMMIT, 0);
+    expect("S5 setup: a torn write, no rotation yet", journal_write(&g_j, &l) == JOURNAL_E_IO && !plat_mem_exists(JOURNAL_PREV));
+    plat_mem_power_back();
+    (void)journal_load(&g_j, 2);
+    mk(&l, 251, 1, JSTEP_COMMIT, 0);
+    memset(l.target, 'q', 255);
+    l.target[0] = '/';
+    l.target[255] = '\0';
+    expect("S5: the write that rotates succeeds", journal_write(&g_j, &l) == JOURNAL_OK && plat_mem_exists(JOURNAL_PREV));
+    static uint8_t buf[2000];
+    size_t len = 0;
+    log_bytes(buf, sizeof buf, &len);
+    expect("S5: the new log starts with the line itself, not a blank line or a space", len > 10 && buf[0] >= '0' && buf[0] <= '9' && g_j.log_size == len);
+    JournalReader r;
+    JournalLine got;
+    (void)journal_reader_open(&r);
+    int bad_in_new = 0;
+    int rc;
+    while ((rc = journal_reader_next(&r, &got)) != 0 && rc > 0) {
+        bad_in_new += (rc == 2 && r.line_stage == 1);
+    }
+    journal_reader_close(&r);
+    expect("S5: the new log has no bad line", bad_in_new == 0);
+}
+
+/* S6: a begin with an id already in the ring is refused, nothing written */
+static void duplicate_begin(void)
+{
+    fresh();
+    JournalLine l;
+    mk(&l, 1, 0, JSTEP_BEGIN, 0);
+    (void)journal_write(&g_j, &l);
+    JournalLine d;
+    mk(&d, 1, 0, JSTEP_DONE, 0);
+    (void)journal_write(&g_j, &d);
+    uint32_t size = g_j.log_size;
+    uint32_t next = g_j.next_line;
+    uint32_t count = g_j.ring_count;
+    mk(&l, 1, 0, JSTEP_BEGIN, 0);
+    uint8_t id[16];
+    qid(id, 1, 0, 1, 1);
+    expect("S6: a retried begin is refused as a duplicate", journal_write(&g_j, &l) == JOURNAL_E_DUP);
+    expect("S6: nothing written, the op stays done", g_j.log_size == size && g_j.next_line == next && g_j.ring_count == count && journal_query(&g_j, id, NULL) == JOP_DONE_OK);
+    /* the ring stays ordered by line after the refusal: fill past the cap and the oldest line is right */
+    int ok = 1;
+    for (unsigned i = 1; i < 600u; i++) {
+        mk(&l, (uint8_t)(i + 3u), (uint8_t)((i >> 8) + 1u), JSTEP_BEGIN, 0);
+        ok = ok && journal_write(&g_j, &l) == JOURNAL_OK;
+        if (i == 100u) {
+            mk(&l, 1, 0, JSTEP_BEGIN, 0); /* a duplicate while the ring is busy, again refused */
+            ok = ok && journal_write(&g_j, &l) == JOURNAL_E_DUP;
+        }
+    }
+    uint32_t oldest = journal_current_line(&g_j) - JOURNAL_RING_CAP + 1u;
+    expect("S6: after eviction ring_oldest_line is the oldest line still held", ok && g_j.ring_oldest_line == oldest);
+    /* an op evicted by age is NOT_SEEN-free: it answers unknown, never "not seen" */
+    expect("S6: the evicted op answers unknown", journal_query(&g_j, id, NULL) == JOP_UNKNOWN);
+    /* load: a second begin of one id in the kept lines is flagged */
+    const char *text =
+        "1 1 5 00000000000000000000000000000001 A /a begin 0\n"
+        "2 1 5 00000000000000000000000000000001 A /a begin 0\n";
+    plat_mem_reset();
+    plat_mem_put(JOURNAL_LOG, text, strlen(text));
+    expect("S6: load flags a duplicate begin", journal_load(&g_j2, 2) == JOURNAL_OK && g_j2.parse_failed && g_j2.ring_count == 1);
+}
+
+/* S9: the `done` an earlier sequence owes goes into the log before the next begin; if it cannot, the begin is refused */
+static void owed_done(void)
+{
+    fresh();
+    JournalLine a, d, b;
+    mk(&a, 1, 0, JSTEP_BEGIN, 0);
+    (void)journal_write(&g_j, &a);
+    mk(&d, 1, 0, JSTEP_DONE, 0);
+    journal_owe_done(&g_j, &d);
+    mk(&b, 2, 0, JSTEP_BEGIN, 0);
+    plat_mem_fail_after(0);
+    expect("owed: the next begin is refused while the owed done cannot be written", journal_write(&g_j, &b) == JOURNAL_E_OWED && g_j.owed);
+    plat_mem_power_back();
+    uint8_t id[16];
+    qid(id, 1, 0, 1, 1);
+    expect("owed: op 1 is still started", journal_query(&g_j, id, NULL) == JOP_STARTED);
+    expect("owed: with the card back the begin goes through", journal_write(&g_j, &b) == JOURNAL_OK && !g_j.owed);
+    expect("owed: op 1 was closed first, then op 2 began (a failed try burns a line number)", journal_query(&g_j, id, NULL) == JOP_DONE_OK && journal_current_line(&g_j) >= 3u);
+    /* the op closed by another line clears the debt: no second done later */
+    mk(&a, 5, 0, JSTEP_BEGIN, 0);
+    (void)journal_write(&g_j, &a);
+    mk(&d, 5, 0, JSTEP_DONE, 0);
+    journal_owe_done(&g_j, &d);
+    mk(&d, 5, 0, JSTEP_DONE, 15);
+    (void)journal_write(&g_j, &d);
+    uint32_t next = g_j.next_line;
+    mk(&b, 6, 0, JSTEP_BEGIN, 0);
+    expect("owed: a debt closed by its op's own line is gone", !g_j.owed && journal_write(&g_j, &b) == JOURNAL_OK && b.line == next);
+}
+
 int main(void)
 {
     parse_cases();
@@ -372,6 +587,11 @@ int main(void)
     bad_lines();
     ring();
     rotation();
+    torn_that_parses();
+    replace_needs_ten_fields();
+    torn_then_rotation();
+    duplicate_begin();
+    owed_done();
     if (g_failed != 0) {
         printf("%d FAILED\n", g_failed);
         return 1;

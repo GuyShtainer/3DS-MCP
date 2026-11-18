@@ -35,14 +35,17 @@ typedef int32_t PlatFile; /* a handle; valid values are >= 0 */
 #define PLAT_O_CREATE 4u /* with PLAT_O_RDWR: create when missing (never truncates) */
 
 typedef struct {
-    int is_dir;    /* 1 for a folder */
-    uint64_t size; /* bytes, 0 for a folder */
+    int is_dir;      /* 1 for a folder */
+    uint64_t size;   /* bytes, 0 for a folder */
+    uint64_t mtime;  /* modified time, Unix seconds UTC (FS_STAT and FS_LIST carry it). On the 3DS this is
+                      * FSUSER_ControlArchive(ARCHIVE_ACTION_GET_TIMESTAMP) per file; 0 when unknown */
 } PlatStat;
 
 typedef struct {
     char name[PLAT_NAME_MAX + 1u];
     int is_dir;
     uint64_t size;
+    uint64_t mtime; /* as PlatStat.mtime */
 } PlatDirEnt;
 
 int plat_fs_open(const char *path, unsigned flags, PlatFile *out);
@@ -54,13 +57,19 @@ int plat_fs_flush(PlatFile f);
 int plat_fs_set_size(PlatFile f, uint64_t size);
 /* Flushes, then releases the handle. The handle is dead afterwards even when an error is returned. */
 int plat_fs_close(PlatFile f);
-int plat_fs_delete(const char *path); /* a file, or an empty folder */
+/* Deletes a file or an empty folder: the port must handle BOTH (FSUSER has separate calls for each; try the file
+ * call, and on a folder answer use the folder call). A folder with entries returns PLAT_E_NOTEMPTY. */
+int plat_fs_delete(const char *path);
+/* Renames a file or a folder: the port must handle BOTH (separate FSUSER calls). Never replaces (PLAT_E_EXIST). */
 int plat_fs_rename(const char *from, const char *to);
 int plat_fs_stat(const char *path, PlatStat *out);
 int plat_fs_mkdir(const char *path); /* PLAT_E_EXIST when it exists; the parent must exist */
 /* Entry number index of folder dir (0-based, in the card's own order). Returns 1 with *out filled, 0 when index is
- * past the last entry, or a negative error. */
+ * past the last entry, or a negative error. SLOW on the 3DS: reaching entry n by index reads the n entries before it
+ * (O(n^2) over a whole listing), so the port should keep an open directory handle for sequential indexes and reopen
+ * only when index goes backwards or the folder changes. A caller lists in order and paginates. */
 int plat_fs_list(const char *dir, uint32_t index, PlatDirEnt *out);
-int plat_fs_free_space(uint64_t *bytes);
+/* FS_FREE: free bytes and total bytes of the card (either pointer may not be NULL). */
+int plat_fs_free_space(uint64_t *free_bytes, uint64_t *total_bytes);
 
 #endif

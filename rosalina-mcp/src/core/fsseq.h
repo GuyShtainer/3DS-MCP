@@ -11,8 +11,22 @@
  *               journal `done`. A cut between the two renames leaves .new and .bak and no <cxi>: the built-in
  *               Rosalina boots, so the fork cannot finish it; `3ds-mcp rosalina check` reports it.
  *
- * The caller writes the `begin` line (and refuses the command if that fails) before calling a sequence, and writes
- * `cancel` or `done` with an error itself when a sequence returns an error. Policy checks are the caller's too.
+ * The caller writes the `begin` line (and refuses the command if that fails) before calling a sequence. Policy
+ * checks are the caller's too.
+ *
+ * Closing lines after an error (the old file may already be gone, so a blanket `cancel` would lie):
+ *  - FSSEQ_E_INVAL, FSSEQ_E_JOURNAL, FSSEQ_E_NOENT: nothing was changed. The caller writes `cancel` (best effort).
+ *  - FSSEQ_E_IO: the caller writes NO closing line. The sequence has already been given to the recovery path (the
+ *    one the next start runs) inside the call: it is closed there, or, when the card still fails, left open for the
+ *    next start. If that recovery finished the sequence the call returns FSSEQ_OK instead.
+ *  - FSSEQ_DONE_UNLOGGED: the sequence is finished; the `done` line is owed. The journal writes it itself before its
+ *    next `begin` (journal_owe_done) and refuses that begin (JOURNAL_E_OWED) while it cannot.
+ * List rewrites are not journaled: after FSSEQ_E_IO the caller writes nothing, the start-up fsseq_list_recover
+ * decides from the two files.
+ *
+ * Recovery acts only for the NEWEST open sequence of a target (part file names are per target). Older open ones on
+ * the same target are closed with `done` and result FSSEQ_ERR_IO without touching any file.
+ * Callers keep every Journal, OwnedList, GrantList and PolicyGrants static: none may sit on a Rosalina stack.
  */
 #ifndef MCP_FSSEQ_H
 #define MCP_FSSEQ_H
@@ -24,10 +38,10 @@
 
 #define FSSEQ_PART_SUFFIX ".mcp-part"
 #define FSSEQ_OK 0
-#define FSSEQ_DONE_UNLOGGED 1 /* success, but the closing `done` line could not be written (recovery will write it) */
+#define FSSEQ_DONE_UNLOGGED 1 /* success, but the closing `done` line could not be written (it is owed, see above) */
 #define FSSEQ_E_INVAL (-1)
 #define FSSEQ_E_JOURNAL (-2) /* a journal line before a state change failed: nothing was changed by this call */
-#define FSSEQ_E_IO (-3)      /* a file call failed; a recovery pass finishes or undoes the sequence */
+#define FSSEQ_E_IO (-3)      /* a file call failed; recovery already ran in the call (see above): write no closing line */
 #define FSSEQ_E_NOENT (-4)   /* swap: the staged .new file is missing; nothing was changed */
 #define FSSEQ_ERR_IO 15u     /* PROTOCOL 5 `IO`: the result code on a `done` line when the old file is lost */
 

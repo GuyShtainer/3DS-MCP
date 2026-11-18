@@ -59,10 +59,11 @@ WALL_ROOTS = ("/3ds-mcp", "/3ds")
 WALL_MAX_PATH = 255
 WALL_MAX_GRANTS = 16
 WALL_BAD_CHARS = frozenset('"*:<>?|')
+WALL_PART_SUFFIX = ".mcp-part"
 
 
 def _wall_form(path: str) -> str:
-    """'ok', 'form' or 'alias' for a console path."""
+    """'ok', 'form', 'alias' or 'part' for a console path."""
     if not path or len(path) > WALL_MAX_PATH or path[0] != "/":
         return "form"
     if any(ord(c) < 0x20 or ord(c) > 0x7E or c in WALL_BAD_CHARS for c in path):
@@ -73,9 +74,10 @@ def _wall_form(path: str) -> str:
     if any(c == "" or c == ".." for c in comps):
         return "form"
     for c in comps:
-        if "\\" in c or _SHORT_TILDE.search(c) or c[-1] in ". ":
+        if "\\" in c or _SHORT_TILDE.search(c) or c[0] == " " or c[-1] in ". ":
             return "alias"
-    return "ok"
+    # PROTOCOL 6.2: the part file of a transfer in flight is no other command's target (reads included)
+    return "part" if comps[-1].lower().endswith(WALL_PART_SUFFIX) else "ok"
 
 
 _SHORT_TILDE = re.compile(r"~[0-9]")

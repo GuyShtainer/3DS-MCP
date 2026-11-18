@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../src/core/fsseq.h"
+#include "../src/core/lists.h"
 #include "../src/core/sha256.h"
 #include "plat_mem.h"
 
@@ -455,6 +456,339 @@ static void list_misc(void)
            fsseq_list_replace(INI, (const uint8_t *)k_ini_new, sizeof k_ini_new - 1u, "end = 1") == FSSEQ_OK) && content_is(INI, k_ini_new, sizeof k_ini_new - 1u));
 }
 
+
+/* ---- M1a fixes (review S8 to S12) ---- */
+
+static void sha_of(const uint8_t *d, size_t n, uint8_t out[32])
+{
+    Sha256Ctx c;
+    sha256_init(&c);
+    (void)sha256_update(&c, d, n);
+    (void)sha256_final(&c, out);
+}
+
+static void put_line(const FsSeqOp *op, JournalStep step, const char *target, uint8_t result, const uint8_t *sha)
+{
+    JournalLine l;
+    memset(&l, 0, sizeof l);
+    memcpy(l.op_id, op->op_id, 16);
+    strcpy(l.command, op->command);
+    strcpy(l.target, target);
+    l.step = step;
+    l.result = result;
+    if (sha != NULL) {
+        l.has_file = 1;
+        l.size = NEW_LEN;
+        memcpy(l.sha, sha, 32);
+    }
+    if (journal_write(&g_j, &l) != JOURNAL_OK) {
+        fail("setup: put_line", -1);
+    }
+}
+
+/* S8: one failing call (the card is fine afterwards). An IO error must never be closed with `cancel`, and the old file
+ * must never be lost with the sequence reported as undone. The in-call recovery heals what a single bad call broke. */
+static void s8_io_error_end_states(void)
+{
+    FsSeqOp op;
+    op_of(&op, 5);
+    int healed = 0;
+    int io = 0;
+    int bad = 0;
+    for (long n = 0; n < 60; n++) {
+        file_setup(1, &op);
+        plat_mem_fail_once(n);
+        int rc = fsseq_file_replace(&g_j, &op, TARGET, NEW_LEN, g_sha);
+        int faulted = plat_mem_calls() > n;
+        uint8_t res = 0;
+        uint8_t id[16];
+        memset(id, 5, 16);
+        unsigned st = journal_query(&g_j, id, &res);
+        int has_target = plat_mem_exists(TARGET);
+        int has_part = plat_mem_exists(PART);
+        if (st == JOP_CANCELLED || journal_has(" cancel ")) {
+            bad++; /* a cancel after an IO error is the lie of S8 */
+        }
+        if ((rc == FSSEQ_OK || rc == FSSEQ_DONE_UNLOGGED) && !content_is(TARGET, g_new, NEW_LEN)) {
+            bad++;
+        }
+        if (!has_target && !has_part) {
+            bad++; /* the new data is gone as well as the old */
+        }
+        if (rc == FSSEQ_E_IO) {
+            io++;
+            if (st == JOP_STARTED && !journal_has(" replace ")) {
+                bad++; /* IO after the replace line only */
+            }
+        }
+        if (faulted && rc == FSSEQ_OK && st == JOP_DONE_OK && content_is(TARGET, g_new, NEW_LEN)) {
+            healed++;
+        }
+        if (rc == FSSEQ_E_JOURNAL && !(has_part && content_is(TARGET, k_old, sizeof k_old - 1u))) {
+            bad++;
+        }
+    }
+    expect("S8: a single failing call never ends cancelled or with both files gone", bad == 0);
+    expect("S8: the in-call recovery finishes the sequence when the card works again", healed >= 1);
+    (void)io;
+    /* sticky cut on the rename: E_IO, no closing line written by the call, the next start finishes it */
+    int found = 0;
+    for (long n = 0; n < 60 && !found; n++) {
+        file_setup(1, &op);
+        plat_mem_fail_after(n);
+        int rc = fsseq_file_replace(&g_j, &op, TARGET, NEW_LEN, g_sha);
+        plat_mem_power_back();
+        if (rc == FSSEQ_E_IO && journal_has(" replace ") && !plat_mem_exists(TARGET) && plat_mem_exists(PART)) {
+            found = 1;
+            expect("S8: after IO the sequence is open (no cancel, no done): old file gone, part kept",
+                   !journal_has(" cancel ") && !journal_has(" done ") && state_of(5) == JOP_STARTED);
+            boot_again(2);
+            FsSeqReport rep;
+            expect("S8: the next start finishes it with the new file", fsseq_recover(&g_j, 30, &rep) == FSSEQ_OK &&
+                   content_is(TARGET, g_new, NEW_LEN) && state_of(5) == JOP_DONE_OK);
+        }
+    }
+    expect("S8: the cut between the delete and the rename was met", found);
+    /* module swap: one failing call anywhere */
+    op.command = "SELF_UPDATE";
+    int sbad = 0;
+    int shealed = 0;
+    for (long n = 0; n < 60; n++) {
+        swap_setup(0, &op);
+        plat_mem_fail_once(n);
+        int rc = fsseq_module_swap(&g_j, &op, CXI);
+        int faulted = plat_mem_calls() > n;
+        uint8_t id[16];
+        memset(id, 5, 16);
+        unsigned st = journal_query(&g_j, id, NULL);
+        int has_cxi = plat_mem_exists(CXI);
+        if (rc == FSSEQ_E_IO && st == JOP_CANCELLED && !has_cxi) {
+            sbad++;
+        }
+        if (!has_cxi && (st != JOP_STARTED || !plat_mem_exists(CXI ".bak"))) {
+            sbad++;
+        }
+        if (faulted && rc == FSSEQ_OK && content_is(CXI, "NEWMODULE", 9)) {
+            shealed++;
+        }
+    }
+    expect("S8: swap, a single failing call never leaves the module gone and the op closed", sbad == 0);
+    expect("S8: swap, the in-call recovery finishes it when the card works again", shealed >= 1);
+}
+
+/* S9 session half: a done that could not be written is owed and goes out before the next begin */
+static void s9_owed_done_in_session(void)
+{
+    FsSeqOp op;
+    op_of(&op, 5);
+    int found = 0;
+    for (long n = 0; n < 60 && !found; n++) {
+        file_setup(1, &op);
+        plat_mem_fail_after(n);
+        int rc = fsseq_file_replace(&g_j, &op, TARGET, NEW_LEN, g_sha);
+        plat_mem_power_back();
+        if (rc != FSSEQ_DONE_UNLOGGED) {
+            continue;
+        }
+        found = 1;
+        expect("S9: DONE_UNLOGGED leaves the new file in place, the op open, the done owed",
+               content_is(TARGET, g_new, NEW_LEN) && state_of(5) == JOP_STARTED && g_j.owed);
+        FsSeqOp b;
+        op_of(&b, 6);
+        JournalLine l;
+        memset(&l, 0, sizeof l);
+        memcpy(l.op_id, b.op_id, 16);
+        strcpy(l.command, "FS_WRITE_BEGIN");
+        strcpy(l.target, TARGET);
+        l.step = JSTEP_BEGIN;
+        plat_mem_fail_after(0);
+        expect("S9: the next begin is refused while the owed done cannot be written", journal_write(&g_j, &l) == JOURNAL_E_OWED);
+        plat_mem_power_back();
+        expect("S9: with the card back, the owed done is written first, then the begin",
+               journal_write(&g_j, &l) == JOURNAL_OK && state_of(5) == JOP_DONE_OK && state_of(6) == JOP_STARTED && !g_j.owed);
+        FsSeqReport rep;
+        boot_again(3);
+        expect("S9: nothing is left for the recovery of op 5", fsseq_recover(&g_j, 40, &rep) == FSSEQ_OK && rep.found == 0);
+    }
+    expect("S9: a DONE_UNLOGGED cut point exists", found);
+}
+
+/* S9 recovery half: A's done was lost, B (same target) cut after deleting the target; B must win */
+static void s9_newest_sequence_wins(void)
+{
+    static uint8_t b_data[NEW_LEN];
+    uint8_t b_sha[32];
+    for (size_t i = 0; i < NEW_LEN; i++) {
+        b_data[i] = (uint8_t)(i * 13u + 99u);
+    }
+    sha_of(b_data, NEW_LEN, b_sha);
+    FsSeqOp a, b;
+    op_of(&a, 5);
+    op_of(&b, 6);
+    plat_mem_reset();
+    plat_mem_mkdirs(JOURNAL_DIR);
+    (void)journal_load(&g_j, 1);
+    put_line(&a, JSTEP_BEGIN, TARGET, 0, NULL);
+    put_line(&a, JSTEP_REPLACE, TARGET, 0, g_sha); /* its work finished (new file in place) but no done line */
+    put_line(&b, JSTEP_BEGIN, TARGET, 0, NULL);
+    put_line(&b, JSTEP_REPLACE, TARGET, 0, b_sha);
+    plat_mem_put(PART, b_data, NEW_LEN); /* B's part; the cut came right after B deleted the target: no target */
+    boot_again(2);
+    FsSeqReport rep;
+    uint8_t res = 0;
+    uint8_t id[16];
+    int rc = fsseq_recover(&g_j, 20, &rep);
+    memset(id, 5, 16);
+    unsigned sa = journal_query(&g_j, id, &res);
+    expect("S9: recovery lets the newest sequence of the target act: B's data is in place", rc == FSSEQ_OK &&
+           content_is(TARGET, b_data, NEW_LEN) && !plat_mem_exists(PART) && state_of(6) == JOP_DONE_OK);
+    expect("S9: the older sequence is closed without touching a file (done, IO)", sa == JOP_DONE_ERR && res == FSSEQ_ERR_IO &&
+           rep.found == 2 && rep.recovered == 2 && rep.failed == 0);
+    /* split across rounds: the table holds 4; A in the table, B among the overflow */
+    plat_mem_reset();
+    plat_mem_mkdirs(JOURNAL_DIR);
+    (void)journal_load(&g_j, 1);
+    FsSeqOp f[4];
+    char tf[4][24];
+    for (unsigned i = 0; i < 4u; i++) {
+        op_of(&f[i], (uint8_t)(50u + i));
+        (void)snprintf(tf[i], sizeof tf[i], "/3ds/f%u.bin", i);
+    }
+    char pf[48];
+    put_line(&a, JSTEP_BEGIN, TARGET, 0, NULL);
+    put_line(&b, JSTEP_BEGIN, TARGET, 0, NULL);
+    for (unsigned i = 0; i < 4u; i++) {
+        put_line(&f[i], JSTEP_BEGIN, tf[i], 0, NULL);
+    }
+    for (unsigned i = 0; i < 3u; i++) {
+        put_line(&f[i], JSTEP_REPLACE, tf[i], 0, g_sha);
+        (void)snprintf(pf, sizeof pf, "%s%s", tf[i], FSSEQ_PART_SUFFIX);
+        plat_mem_put(pf, g_new, NEW_LEN);
+    }
+    put_line(&a, JSTEP_REPLACE, TARGET, 0, g_sha); /* 4th: in the table */
+    put_line(&f[3], JSTEP_REPLACE, tf[3], 0, g_sha); /* 5th: overflow */
+    (void)snprintf(pf, sizeof pf, "%s%s", tf[3], FSSEQ_PART_SUFFIX);
+    plat_mem_put(pf, g_new, NEW_LEN);
+    put_line(&b, JSTEP_REPLACE, TARGET, 0, b_sha); /* 6th: overflow, same target as A */
+    plat_mem_put(PART, b_data, NEW_LEN);
+    boot_again(2);
+    rc = fsseq_recover(&g_j, 20, &rep);
+    memset(id, 5, 16);
+    expect("S9: A and B apart in two rounds: B still wins, A is closed with no file action", rc == FSSEQ_OK &&
+           content_is(TARGET, b_data, NEW_LEN) && journal_query(&g_j, id, NULL) == JOP_DONE_ERR && state_of(6) == JOP_DONE_OK &&
+           rep.found == 6 && rep.recovered == 6);
+}
+
+/* S10: the part is gone; the done is OK only when the target is there */
+static void s10_part_gone(void)
+{
+    FsSeqOp op;
+    op_of(&op, 5);
+    plat_mem_reset();
+    plat_mem_mkdirs(JOURNAL_DIR);
+    (void)journal_load(&g_j, 1);
+    put_line(&op, JSTEP_BEGIN, TARGET, 0, NULL);
+    put_line(&op, JSTEP_REPLACE, TARGET, 0, g_sha);
+    boot_again(2);
+    FsSeqReport rep;
+    uint8_t res = 0;
+    uint8_t id[16];
+    memset(id, 5, 16);
+    expect("S10: part gone and target gone: done with IO, not OK", fsseq_recover(&g_j, 20, &rep) == FSSEQ_OK &&
+           journal_query(&g_j, id, &res) == JOP_DONE_ERR && res == FSSEQ_ERR_IO);
+    plat_mem_reset();
+    plat_mem_mkdirs(JOURNAL_DIR);
+    plat_mem_put(TARGET, g_new, NEW_LEN);
+    (void)journal_load(&g_j, 1);
+    put_line(&op, JSTEP_BEGIN, TARGET, 0, NULL);
+    put_line(&op, JSTEP_REPLACE, TARGET, 0, g_sha);
+    boot_again(2);
+    expect("S10: part gone and target there: done OK", fsseq_recover(&g_j, 20, &rep) == FSSEQ_OK && state_of(5) == JOP_DONE_OK);
+}
+
+/* S11: the empty grants list can be written, survives every cut, and is told apart from a torn file */
+static int grants_valid(const uint8_t *d, size_t n)
+{
+    static GrantList g;
+    return grants_parse(d, n, &g);
+}
+
+static void s11_empty_grants(void)
+{
+    static GrantList empty;
+    static GrantList two;
+    char data[LISTS_GRANTS_FILE_MAX + 16];
+    size_t len = 0;
+    static const char path[] = "/luma/mcp/grants.txt";
+    uint8_t scratch[LISTS_GRANTS_FILE_MAX + 16];
+    memset(&empty, 0, sizeof empty);
+    expect("S11: an empty list formats as the end line alone", grants_format(&empty, data, sizeof data, &len) == 0 && len == 8 && memcmp(data, "end = 1\n", 8) == 0);
+    memset(&two, 0, sizeof two);
+    two.count = 2;
+    strcpy(two.path[0], "/Photos");
+    strcpy(two.path[1], "/Games/Saves");
+    char olddata[LISTS_GRANTS_FILE_MAX + 16];
+    size_t oldlen = 0;
+    expect("S11 setup: the two-folder list formats", grants_format(&two, olddata, sizeof olddata, &oldlen) == 0);
+    int finished = 0;
+    int cuts = 0;
+    int adopted = 0;
+    int failed_before = g_failed;
+    for (long n = 0; n < MAX_CUTS && !finished; n++) {
+        plat_mem_reset();
+        plat_mem_put(path, olddata, oldlen);
+        plat_mem_fail_after(n);
+        int rc = fsseq_list_replace(path, (const uint8_t *)data, len, "end = 1");
+        finished = plat_mem_calls() <= n;
+        plat_mem_power_back();
+        if (finished && rc != FSSEQ_OK) {
+            fail("S11: an uncut empty-list write must return OK", n);
+        }
+        int out = fsseq_list_recover(path, "end = 1", grants_valid, scratch, sizeof scratch);
+        adopted += out == FSSEQ_LIST_ADOPTED;
+        static uint8_t got[LISTS_GRANTS_FILE_MAX + 16];
+        size_t gl = 0;
+        int have = plat_mem_get(path, got, sizeof got, &gl);
+        if (out < 0 || !have || plat_mem_exists("/luma/mcp/grants.txt.tmp") ||
+            !((gl == oldlen && memcmp(got, olddata, oldlen) == 0) || (gl == 8 && memcmp(got, data, 8) == 0))) {
+            fail("S11: after recovery grants.txt must be the old list or the empty list", n);
+        }
+        static GrantList parsed;
+        if (have && grants_parse(got, gl, &parsed) != 0) {
+            fail("S11: the recovered grants.txt must parse", n);
+        }
+        cuts++;
+    }
+    expect("S11: every cut of revoking the last grants recovers, and the empty file was adopted at least once", g_failed == failed_before && finished && cuts >= 6 && adopted >= 1);
+    plat_mem_reset();
+    plat_mem_put("/luma/mcp/grants.txt.tmp", "", 0);
+    expect("S11: an empty .tmp is a torn file, never the empty list", fsseq_list_recover(path, "end = 1", grants_valid, scratch, sizeof scratch) == FSSEQ_LIST_TMP_REJECTED && !plat_mem_exists(path));
+}
+
+/* S12: modified time and total bytes */
+static void s12_plat_contract(void)
+{
+    plat_mem_reset();
+    plat_mem_put("/a/x.bin", "abc", 3);
+    plat_mem_put("/a/y.bin", "abcd", 4);
+    PlatStat sx, sy;
+    PlatDirEnt e;
+    expect("S12: stat gives a modified time", plat_fs_stat("/a/x.bin", &sx) == PLAT_OK && sx.mtime > 0 && plat_fs_stat("/a/y.bin", &sy) == PLAT_OK && sy.mtime > sx.mtime);
+    PlatFile f;
+    (void)plat_fs_open("/a/x.bin", PLAT_O_RDWR, &f);
+    (void)plat_fs_write(f, 0, "zz", 2);
+    (void)plat_fs_close(f);
+    PlatStat after;
+    expect("S12: a write moves the modified time", plat_fs_stat("/a/x.bin", &after) == PLAT_OK && after.mtime > sy.mtime);
+    expect("S12: the test control sets a time, and list returns it", plat_mem_set_mtime("/a/y.bin", 1700000000u) &&
+           plat_fs_list("/a", 1, &e) == 1 && strcmp(e.name, "y.bin") == 0 && e.mtime == 1700000000u && plat_fs_stat("/a/y.bin", &sy) == PLAT_OK && sy.mtime == 1700000000u);
+    uint64_t fr = 0, tot = 0;
+    expect("S12: free and total bytes", plat_fs_free_space(&fr, &tot) == PLAT_OK && fr > 0 && tot >= fr);
+    plat_mem_set_space(5, 9);
+    expect("S12: the space control", plat_fs_free_space(&fr, &tot) == PLAT_OK && fr == 5 && tot == 9);
+    expect("S12: NULL total is refused", plat_fs_free_space(&fr, NULL) == PLAT_E_INVAL);
+}
+
 int main(void)
 {
     make_new();
@@ -468,6 +802,12 @@ int main(void)
     swap_misc();
     list_loop();
     list_misc();
+    s8_io_error_end_states();
+    s9_owed_done_in_session();
+    s9_newest_sequence_wins();
+    s10_part_gone();
+    s11_empty_grants();
+    s12_plat_contract();
     if (g_failed != 0) {
         printf("%d FAILED\n", g_failed);
         return 1;

@@ -24,6 +24,20 @@ static int next_line(const uint8_t *data, size_t len, size_t *pos, size_t max, s
     return 0;
 }
 
+/* The whole-file end line of owned.txt and grants.txt (PLAN 6.2a): the last line is exactly "end = 1". Sets *body to
+ * the length of the data before it. Returns 0, or -1 when the line is missing or does not start a line. An empty list
+ * is a file holding only this line, so a torn or empty file is never mistaken for an empty list. */
+static int strip_end(const uint8_t *data, size_t len, size_t *body)
+{
+    size_t n = LISTS_END_LINE_LEN;
+    if (data == NULL || len < n || memcmp(data + (len - n), LISTS_END_LINE, n) != 0 ||
+        (len > n && data[len - n - 1u] != (uint8_t)'\n')) {
+        return -1;
+    }
+    *body = len - n;
+    return 0;
+}
+
 /* decimal without sign or leading zero, at most max_digits digits, value <= hi. Returns bytes used or -1. */
 static int scan_dec(const uint8_t *s, size_t n, size_t max_digits, uint64_t hi, uint64_t *out)
 {
@@ -113,7 +127,7 @@ int owned_parse(const uint8_t *data, size_t len, OwnedList *out)
         return -1;
     }
     memset(out, 0, sizeof *out);
-    if ((data == NULL && len > 0u) || len > LISTS_OWNED_FILE_MAX) {
+    if (len > LISTS_OWNED_FILE_MAX || strip_end(data, len, &len) != 0) {
         return -1;
     }
     while (pos < len) { /* bounded: pos grows by at least one per pass */
@@ -207,6 +221,7 @@ int owned_format(const OwnedList *l, char *out, size_t cap, size_t *written)
         put_dec(&o, l->e[i].size);
         put_bytes(&o, "\n", 1u);
     }
+    put_bytes(&o, LISTS_END_LINE, LISTS_END_LINE_LEN);
     if (o.bad) {
         return -1;
     }
@@ -264,7 +279,7 @@ int grants_parse(const uint8_t *data, size_t len, GrantList *out)
         return -1;
     }
     memset(out, 0, sizeof *out);
-    if ((data == NULL && len > 0u) || len > LISTS_GRANTS_FILE_MAX) {
+    if (len > LISTS_GRANTS_FILE_MAX || strip_end(data, len, &len) != 0) {
         return -1;
     }
     while (pos < len) { /* bounded: pos grows by at least one per pass */
@@ -304,6 +319,7 @@ int grants_format(const GrantList *l, char *out, size_t cap, size_t *written)
         put_bytes(&o, l->path[i], strlen(l->path[i]));
         put_bytes(&o, "\n", 1u);
     }
+    put_bytes(&o, LISTS_END_LINE, LISTS_END_LINE_LEN);
     if (o.bad) {
         return -1;
     }
@@ -324,7 +340,7 @@ int epoch_parse(const uint8_t *data, size_t len, EpochRec *out)
     if (data == NULL || len < 2u + 64u + 1u || len > LISTS_EPOCH_FILE_MAX) {
         return -1;
     }
-    used = scan_dec(data, len, 10u, 0xFFFFFFFFu, &boot);
+    used = scan_dec(data, len, 10u, 0xFFFFFFFEu, &boot); /* 0xFFFFFFFF would wrap on the caller's increment */
     if (used < 0 || (size_t)used + 1u + 64u + 1u != len || data[used] != (uint8_t)' ' ||
         data[len - 1u] != (uint8_t)'\n' || scan_hex(data + used + 1, 64u, 64u, out->pool) != 0) {
         memset(out, 0, sizeof *out);

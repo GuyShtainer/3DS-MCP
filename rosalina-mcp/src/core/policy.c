@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define MAX_PATH_SCAN (PLAT_PATH_MAX + 1u)
+#define POLICY_PART_SUFFIX ".mcp-part"
 
 static const char *const k_never_trees[] = {"/luma", "/Nintendo 3DS", "/gm9", "/boot9strap", "/3ds-mcp/link"};
 static const char *const k_never_files[] = {"/boot.firm", "/boot.3dsx"};
@@ -69,7 +70,8 @@ static int component_is_alias(const char *c, size_t len)
             return 1;
         }
     }
-    return len > 0 && (c[len - 1u] == '.' || c[len - 1u] == ' ');
+    /* a trailing "." or " " is trimmed by FAT, and a leading " " may be (UNVERIFIED on the 3DS): refuse both */
+    return len > 0 && (c[0] == ' ' || c[len - 1u] == '.' || c[len - 1u] == ' ');
 }
 
 /* strlen, but never reads past limit bytes (strnlen is POSIX, not C11). */
@@ -87,7 +89,7 @@ PolicyVerdict policy_check_form(const char *path)
     if (path == NULL) {
         return POLICY_BAD_FORM;
     }
-    size_t len = bounded_len(path, MAX_PATH_SCAN + 1u);
+    size_t len = bounded_len(path, MAX_PATH_SCAN); /* callers hold PLAT_PATH_MAX + 1 bytes */
     if (len == 0 || len > PLAT_PATH_MAX || path[0] != '/') {
         return POLICY_BAD_FORM;
     }
@@ -113,7 +115,11 @@ PolicyVerdict policy_check_form(const char *path)
         alias = alias || component_is_alias(path + start, clen);
         start = i + 1u;
     }
-    return alias ? POLICY_ALIAS : POLICY_OK;
+    if (alias) {
+        return POLICY_ALIAS;
+    }
+    /* PROTOCOL 6.2: a part file belongs to its transfer; the internal sequence does not pass through policy */
+    return ends_with_nocase(last_name(path), POLICY_PART_SUFFIX) ? POLICY_PART_FILE : POLICY_OK;
 }
 
 static int is_root(const char *path) { return path[0] == '/' && path[1] == '\0'; }

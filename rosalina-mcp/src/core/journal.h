@@ -30,6 +30,8 @@
 #define JOURNAL_OK 0
 #define JOURNAL_E_INVAL (-1) /* a field cannot be written (bad character, too long, empty) */
 #define JOURNAL_E_IO (-2)    /* the card refused; nothing counts as written */
+#define JOURNAL_E_DUP (-3)   /* a begin whose op id is already in the ring: answer from the ring, never run it again */
+#define JOURNAL_E_OWED (-4)  /* a begin refused: the `done` line an earlier sequence owes could not be written first */
 
 typedef enum {
     JSTEP_BEGIN = 0,
@@ -73,6 +75,7 @@ typedef struct {
     uint16_t reserved;
 } JournalOp; /* 16 bytes (PLAN says 12: it also needs the begin line, see the hand-back notes) */
 
+/* Static or global ONLY (about 9 KB): never a local, Rosalina's threads have 0x3000 to 0x4000 bytes of stack. */
 typedef struct {
     uint32_t boot;             /* this boot's count */
     uint32_t next_line;        /* the number the next line gets */
@@ -88,7 +91,9 @@ typedef struct {
     uint32_t ring_start;
     uint32_t ring_count;
     JournalOp ring[JOURNAL_RING_CAP];
-    char linebuf[JOURNAL_LINE_MAX + 2u];
+    int owed;               /* a `done` line fsseq could not write; written before the next begin (journal_owe_done) */
+    JournalLine owed_line;
+    char linebuf[JOURNAL_LINE_MAX + 3u]; /* " \n" for a torn tail, then the line */
 } Journal;
 
 /* Reads journal.1 then journal.log. Buffers live in the struct so a caller can keep it static. */
@@ -120,9 +125,16 @@ void journal_reader_close(JournalReader *r);
  * boot's count (from /3ds-mcp/link/epoch). Returns JOURNAL_OK. */
 int journal_load(Journal *j, uint32_t boot);
 
+/* Records a `done` line that fsseq could not write, so journal_write puts it before the next `begin`. */
+void journal_owe_done(Journal *j, const JournalLine *done);
+
 /* Assigns l->line and l->boot, writes the line and flushes it; on success updates the ring and the numbers. On any
  * failure NOTHING counts as written: the ring and the line number are unchanged (a torn tail is skipped by the next
- * reader and by the next write). A caller must refuse a command whose `begin` returns non-zero (ERR JOURNAL). */
+ * reader and by the next write). A caller must refuse a command whose `begin` returns non-zero (ERR JOURNAL).
+ * A `begin` whose op id is already in the ring returns JOURNAL_E_DUP without writing (a retried id never runs twice).
+ * An owed `done` (journal_owe_done) is written before the next `begin`; if that fails the begin returns
+ * JOURNAL_E_OWED. After a flush error whose bytes did land, the line is valid on the card but not in the ring and
+ * its number is burned: a retried `begin` of that id then appears twice, and the next load flags it (parse_failed). */
 int journal_write(Journal *j, JournalLine *l);
 
 uint32_t journal_current_line(const Journal *j); /* the last line written (0 = none), for STATUS */

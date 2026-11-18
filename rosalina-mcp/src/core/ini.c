@@ -365,6 +365,13 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
         c->sys_floor_kb > INI_FLOOR_KB_MAX) {
         return -1;
     }
+    for (unsigned i = 0; i < c->protect_count; i++) {
+        for (unsigned k = 0; k < i; k++) {
+            if (c->protect[k] == c->protect[i]) {
+                return -1; /* ini_load calls a duplicate DAMAGED: never write a file the reader would refuse */
+            }
+        }
+    }
     o.buf = out;
     o.cap = cap;
     o.at = 0;
