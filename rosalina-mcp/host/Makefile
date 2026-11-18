@@ -14,6 +14,7 @@ CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 endif
 
 TESTS := test_smoke test_sha256
+TESTS += test_hmac test_b32 test_crc32 test_proto test_ini test_lists
 BUILD := build
 
 .PHONY: test clean
@@ -27,6 +28,21 @@ $(BUILD)/%: %.c | $(BUILD)
 # tests that link core files: name the sources after the test
 $(BUILD)/test_sha256: test_sha256.c ../src/core/sha256.c ../src/core/sha256.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_sha256.c ../src/core/sha256.c
+
+# M1a-1: frames and parsers. Every rebuild when any core header changes.
+M1A1_H := $(wildcard ../src/core/*.h)
+$(BUILD)/test_hmac: test_hmac.c ../src/core/hmac.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_hmac.c ../src/core/hmac.c ../src/core/sha256.c
+$(BUILD)/test_b32: test_b32.c ../src/core/b32.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_b32.c ../src/core/b32.c
+$(BUILD)/test_crc32: test_crc32.c ../src/core/crc32.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_crc32.c ../src/core/crc32.c
+$(BUILD)/test_proto: test_proto.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_proto.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
+$(BUILD)/test_ini: test_ini.c ../src/core/ini.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_ini.c ../src/core/ini.c
+$(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c
 
 $(BUILD):
 	mkdir -p $@
