@@ -58,7 +58,8 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     wr_u32(out + 8, (uint32_t)(plat_now_ms() - c->link_start_ms) / 1000u);
     wr_u32(out + 12, plat_clock_secs2000());
     wr_u64(out + 16, plat_ticks());
-    wr_u16(out + 24, (uint16_t)(c->state_flags | MCP_SF_PAIRED)); /* an authenticated session means a key exists */
+    wr_u16(out + 24, (uint16_t)(c->state_flags | MCP_SF_PAIRED | (c->link.code_active ? MCP_SF_CODE_SHOWN : 0u)));
+    /* an authenticated session means a key exists */
     wr_u32(out + 26, c->boot_count);
     wr_u32(out + 30, c->journal_line);
     wr_u32(out + 34, sat32(fr[PLAT_REGION_SYSTEM]));

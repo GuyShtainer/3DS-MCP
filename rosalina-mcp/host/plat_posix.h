@@ -29,7 +29,7 @@ long px_sock_recv(PxSock s, void *buf, size_t cap);       /* blocking: bytes, 0 
 
 #define PX_CONNS 4
 #define PX_LOOP_BASE 100
-#define PX_LOOPS 2
+#define PX_LOOPS 4
 void px_conn_set(int conn, PxSock s);
 void px_loop_feed(int conn, const void *p, size_t n); /* bytes "from the Mac" */
 size_t px_loop_take(int conn, void *buf, size_t cap); /* bytes the console sent so far; removes them */
@@ -63,6 +63,23 @@ typedef struct {
     size_t rnd_pos;
     uint64_t rnd_state;
     uint8_t rnd_source;
+    /* M1b-1 */
+    int key_write_fail;          /* plat_key_write returns PLAT_E_IO */
+    unsigned long key_writes;
+    uint32_t peer_addr[PX_CONNS + PX_LOOPS]; /* plat_net_peer: loop i is index PX_CONNS + i; 0 means 127.0.0.1 */
+    int peer_fail;
+    uint32_t quiet_ms;           /* last plat_quiet argument */
+    unsigned long quiet_calls;
+    uint32_t keep_min;
+    unsigned long keep_calls;
+    uint32_t release_min;
+    unsigned long release_calls;
+    int arm_enabled;             /* 0: plat_arm / plat_disarm return PLAT_E_NOSYS */
+    PlatArmResult arm_result;    /* what an enabled plat_arm / plat_disarm fills */
+    unsigned arm_bits;           /* last arm / disarm arguments */
+    uint32_t arm_peer;
+    unsigned long arm_calls;
+    unsigned long disarm_calls;
 } PxFake;
 
 extern PxFake px;

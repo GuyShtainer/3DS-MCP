@@ -23,6 +23,9 @@ TESTS += test_policy test_journal test_fsseq
 # M1s-1: shot core and fake console (host/plat_posix.c is the host side of plat.h's screens, time, random, sockets)
 TESTS += test_pixfmt test_session test_shot test_fakeconsole
 
+# M1b-1: pairing, roles, link commands, the sleep machine
+TESTS += test_link
+
 .PHONY: test clean
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
@@ -60,7 +63,7 @@ $(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src
 	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c plat_mem.c
 
 # M1s-1
-M1S1_CORE := ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_shot.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
+M1S1_CORE := ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
 M1S1_DEPS := $(M1S1_CORE) plat_posix.c plat_posix.h testmac.h $(M1A1_H)
 ifeq ($(OS),Windows_NT)
 M1S1_LIBS := -lws2_32
@@ -71,6 +74,8 @@ $(BUILD)/test_session: test_session.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_session.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
 $(BUILD)/test_shot: test_shot.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_shot.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
+$(BUILD)/test_link: test_link.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_link.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)

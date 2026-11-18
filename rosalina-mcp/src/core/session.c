@@ -5,6 +5,7 @@
 
 #include <string.h>
 
+#include "b32.h"
 #include "cmd.h"
 #include "hmac.h"
 #include "plat.h"
@@ -16,6 +17,12 @@
 static const uint8_t L_AUTH[] = { 'M', '3', '-', 'a', 'u', 't', 'h', '-', 'v', '1' };
 static const uint8_t L_OK[] = { 'M', '3', '-', 'o', 'k', '-', 'v', '1' };
 static const uint8_t L_SESS[] = { 'M', '3', '-', 's', 'e', 's', 's', '-', 'v', '1' };
+static const uint8_t L_PAIR[] = { 'M', '3', '-', 'p', 'a', 'i', 'r', '-', 'v', '1' };
+
+static LinkState *lk(const Session *s)
+{
+    return (s != NULL && s->cmd != NULL) ? &s->cmd->link : NULL;
+}
 
 void session_init(Session *s, int conn, struct CmdCtx *cmd)
 {
@@ -26,6 +33,7 @@ void session_init(Session *s, int conn, struct CmdCtx *cmd)
     s->conn = conn;
     s->state = SESS_NEW;
     s->cmd = cmd;
+    s->key_gen = (cmd != NULL) ? cmd->link.key_gen : 0u;
     proto_seq_init(&s->tx);
     proto_seq_init(&s->rx);
     s->start_ms = plat_now_ms();
@@ -34,10 +42,29 @@ void session_init(Session *s, int conn, struct CmdCtx *cmd)
 
 void session_wipe(Session *s)
 {
-    if (s != NULL) {
-        hmac_wipe(s->key, sizeof s->key);
-        s->have_key = 0;
+    LinkState *l;
+    if (s == NULL) {
+        return;
     }
+    l = lk(s);
+    if (l != NULL) {
+        if (s->holds_role && s->role >= MCP_ROLE_CONTROL && s->role <= MCP_ROLE_STREAM) {
+            l->role_taken[s->role] = 0;
+            if (s->role == MCP_ROLE_CONTROL) {
+                l->control_addr_ok = 0;
+                l->control_addr = 0;
+            }
+        }
+        if (s->counted && l->conns > 0u) {
+            l->conns--;
+        }
+    }
+    s->holds_role = 0;
+    s->counted = 0;
+    hmac_wipe(s->key, sizeof s->key);
+    hmac_wipe(s->nm, sizeof s->nm);
+    hmac_wipe(s->np, sizeof s->np);
+    s->have_key = 0;
 }
 
 static int send_all(int conn, const uint8_t *buf, size_t len)
@@ -63,6 +90,41 @@ static int send_all(int conn, const uint8_t *buf, size_t len)
         }
     }
     return PLAT_OK;
+}
+
+/* The fourth connection: one untagged ERR BUSY (the first frame of its direction, seq 0). Best effort. */
+static void send_busy(int conn)
+{
+    uint8_t p[6];
+    uint8_t out[PROTO_HEADER_LEN + sizeof p];
+    ProtoHeader h;
+    ProtoSeq tx;
+    size_t w = 0;
+    wr_u16(p, (uint16_t)MCP_E_BUSY);
+    wr_u32(p + 2, 0u);
+    h.type = PT_ERR;
+    h.seq = 0;
+    h.len = sizeof p;
+    h.flags = 0;
+    proto_seq_init(&tx);
+    if (proto_encode(out, sizeof out, &w, PROTO_DIR_CONSOLE, NULL, &tx, &h, p) == PROTO_OK) {
+        (void)send_all(conn, out, w);
+    }
+}
+
+int session_open(Session *s, int conn, struct CmdCtx *cmd)
+{
+    if (s == NULL || cmd == NULL) {
+        return 1;
+    }
+    if (cmd->link.conns >= LINK_MAX_CONNS) {
+        send_busy(conn);
+        return 1;
+    }
+    session_init(s, conn, cmd);
+    s->counted = 1;
+    cmd->link.conns++;
+    return 0;
 }
 
 int session_send(Session *s, uint8_t type, uint16_t flags, const uint8_t *payload, size_t len)
@@ -130,6 +192,9 @@ static int do_hello(Session *s, const ProtoHeader *h, const uint8_t *p)
     if (plat_key_read(key) == PLAT_OK) {
         flags |= MCP_SF_PAIRED;
     }
+    if (lk(s) != NULL && lk(s)->code_active) {
+        flags |= MCP_SF_CODE_SHOWN;
+    }
     hmac_wipe(key, sizeof key);
     out[0] = (uint8_t)PROTO_VERSION;
     wr_u16(out + 1, (uint16_t)MCP_BUILD_NUMBER);
@@ -163,6 +228,31 @@ static int mac3(const uint8_t k[PROTO_KEY_LEN], const uint8_t *label, size_t lle
     }
     rc |= hmac_final(&c, out);
     return rc;
+}
+
+/* 0 when the role is free (now held by s); 1 when another connection holds it. The control connection also records
+ * its address (the ARM filter) and starts the sleep hold of PLAN 4.5. */
+static int claim_role(Session *s, uint8_t role)
+{
+    LinkState *l = lk(s);
+    uint32_t addr = 0;
+    if (l == NULL) {
+        return 0;
+    }
+    if (role < MCP_ROLE_CONTROL || role > MCP_ROLE_STREAM || l->role_taken[role] != 0u) {
+        return 1;
+    }
+    l->role_taken[role] = 1u;
+    s->holds_role = 1;
+    s->role = role;
+    s->key_gen = l->key_gen;
+    if (role == MCP_ROLE_CONTROL) {
+        l->control_addr_ok = (plat_net_peer(s->conn, &addr) == PLAT_OK);
+        l->control_addr = l->control_addr_ok ? addr : 0u;
+        l->control_seen = 1;
+        l->control_last_ms = plat_now_ms();
+    }
+    return 0;
 }
 
 /* AUTH payload: role u8, Nm 16, HMAC 32. */
@@ -201,6 +291,10 @@ static int do_auth(Session *s, const ProtoHeader *h, const uint8_t *p)
     if (bad != 0) {
         return fail_close(s, MCP_E_IO, 0);
     }
+    if (claim_role(s, p[0]) != 0) { /* the key was right: now the role may be taken (one connection per role) */
+        hmac_wipe(sess, sizeof sess);
+        return fail_close(s, MCP_E_BUSY, p[0]);
+    }
     if (session_send(s, PT_AUTH_R, 0, reply, sizeof reply) != 0) { /* still untagged: have_key is 0 */
         hmac_wipe(sess, sizeof sess);
         return 1;
@@ -211,6 +305,179 @@ static int do_auth(Session *s, const ProtoHeader *h, const uint8_t *p)
     s->role = p[0];
     s->state = SESS_AUTHED;
     return 0;
+}
+
+/* ---- pairing by code (PROTOCOL.md 3.2, PLAN 8.3) ---------------------------------------------------------------- */
+
+/* A fresh code from the console's random source. 0, or the plat_random error (then no code is active). */
+static int code_make(LinkState *l)
+{
+    uint8_t r[5];
+    int rc = plat_random(r, sizeof r);
+    l->code_wrong = 0;
+    if (rc != PLAT_OK || b32_encode(r, sizeof r, l->code, sizeof l->code, 0) != (long)PAIR_CODE_LEN) {
+        l->code_active = 0;
+        hmac_wipe(l->code, sizeof l->code);
+        hmac_wipe(r, sizeof r);
+        return (rc != PLAT_OK) ? rc : PLAT_E_IO;
+    }
+    hmac_wipe(r, sizeof r);
+    l->code_active = 1;
+    l->code_expires_ms = plat_now_ms() + PAIR_CODE_TTL_MS;
+    l->codes_made++;
+    return PLAT_OK;
+}
+
+int link_code_new(struct CmdCtx *c)
+{
+    return (c == NULL) ? PLAT_E_INVAL : code_make(&c->link);
+}
+
+void link_code_clear(struct CmdCtx *c)
+{
+    if (c != NULL) {
+        c->link.code_active = 0;
+        c->link.code_wrong = 0;
+        hmac_wipe(c->link.code, sizeof c->link.code);
+    }
+}
+
+int link_code_text(const struct CmdCtx *c, char text[PAIR_CODE_LEN])
+{
+    if (c == NULL || text == NULL || !c->link.code_active) {
+        return 0;
+    }
+    memcpy(text, c->link.code, PAIR_CODE_LEN);
+    return 1;
+}
+
+static int code_expired(const LinkState *l)
+{
+    return l->code_active && (int32_t)(plat_now_ms() - l->code_expires_ms) >= 0;
+}
+
+int link_code_check(struct CmdCtx *c)
+{
+    if (c == NULL || !code_expired(&c->link)) {
+        return 0;
+    }
+    (void)code_make(&c->link); /* a failed make leaves no code active: the page shows none */
+    return 1;
+}
+
+/* HMAC(key, a || b || c) into out; a part may be empty. */
+static int hmac3(const uint8_t *key, size_t klen, const uint8_t *a, size_t alen, const uint8_t *b, size_t blen,
+                 const uint8_t *c, size_t clen, uint8_t out[MAC_LEN])
+{
+    HmacCtx x;
+    int rc = hmac_init(&x, key, klen);
+    rc |= hmac_update(&x, a, alen);
+    rc |= hmac_update(&x, b, blen);
+    rc |= hmac_update(&x, c, clen);
+    rc |= hmac_final(&x, out);
+    return rc;
+}
+
+/* PAIR_BEGIN: Nm (16). Only while a code is active; with none the type is UNSUPPORTED (capability bit 2). */
+static int do_pair_begin(Session *s, const ProtoHeader *h, const uint8_t *p)
+{
+    LinkState *l = lk(s);
+    int rc;
+    if (l == NULL || !l->code_active) {
+        return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
+    }
+    if (code_expired(l)) {
+        (void)code_make(l);
+        return fail_close(s, MCP_E_BAD_AUTH, 0);
+    }
+    if (s->state != SESS_HELLO || h->len != NONCE_LEN) {
+        return fail_close(s, MCP_E_BAD_FRAME, h->type);
+    }
+    rc = plat_random(s->np, sizeof s->np);
+    if (rc != PLAT_OK) {
+        return fail_close(s, MCP_E_IO, (uint32_t)rc);
+    }
+    if (session_send(s, PT_PAIR_R, 0, s->np, sizeof s->np) != 0) {
+        return 1;
+    }
+    memcpy(s->nm, p, NONCE_LEN);
+    s->state = SESS_PAIRING;
+    return 0;
+}
+
+/* A tag that did not verify: one of the three attempts; the third replaces the code. */
+static int pair_wrong(Session *s, LinkState *l)
+{
+    l->code_wrong++;
+    if (l->code_wrong >= PAIR_MAX_WRONG) {
+        (void)code_make(l);
+    }
+    return fail_close(s, MCP_E_BAD_AUTH, 0);
+}
+
+/* The key K arrives wrapped: K = W xor HMAC(PK, "wrap"), under PK = HMAC(code, "M3-pair-v1" || Nm || Np). */
+static int pair_unwrap(const Session *s, const LinkState *l, const uint8_t *w, const uint8_t *t, uint8_t k[PROTO_KEY_LEN])
+{
+    static const uint8_t wrap[] = { 'w', 'r', 'a', 'p' };
+    static const uint8_t tag[] = { 't', 'a', 'g' };
+    uint8_t pk[MAC_LEN];
+    uint8_t mask[MAC_LEN];
+    uint8_t want[MAC_LEN];
+    uint8_t nn[2u * NONCE_LEN];
+    unsigned i;
+    int bad;
+    memcpy(nn, s->nm, NONCE_LEN);
+    memcpy(nn + NONCE_LEN, s->np, NONCE_LEN);
+    bad = hmac3((const uint8_t *)l->code, PAIR_CODE_LEN, L_PAIR, sizeof L_PAIR, nn, sizeof nn, NULL, 0, pk);
+    bad |= hmac3(pk, sizeof pk, tag, sizeof tag, w, MAC_LEN, NULL, 0, want);
+    bad |= (hmac_ct_equal(want, t, MAC_LEN) == 0);
+    bad |= hmac3(pk, sizeof pk, wrap, sizeof wrap, NULL, 0, NULL, 0, mask);
+    for (i = 0; i < MAC_LEN; i++) {
+        k[i] = (uint8_t)(w[i] ^ mask[i]);
+    }
+    hmac_wipe(pk, sizeof pk);
+    hmac_wipe(mask, sizeof mask);
+    hmac_wipe(want, sizeof want);
+    return bad;
+}
+
+/* PAIR_FINISH: W (32), T (32). Store K, clear the code, answer PAIR_OK = HMAC(K, "paired" || Nm). */
+static int do_pair_finish(Session *s, const ProtoHeader *h, const uint8_t *p)
+{
+    static const uint8_t paired[] = { 'p', 'a', 'i', 'r', 'e', 'd' };
+    LinkState *l = lk(s);
+    uint8_t k[PROTO_KEY_LEN];
+    uint8_t ok[MAC_LEN];
+    int rc;
+    if (l == NULL || !l->code_active) {
+        return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
+    }
+    if (s->state != SESS_PAIRING || h->len != 2u * MAC_LEN) {
+        return fail_close(s, MCP_E_BAD_FRAME, h->type);
+    }
+    if (code_expired(l)) {
+        (void)code_make(l);
+        return fail_close(s, MCP_E_BAD_AUTH, 0);
+    }
+    if (pair_unwrap(s, l, p, p + MAC_LEN, k) != 0) {
+        hmac_wipe(k, sizeof k);
+        return pair_wrong(s, l);
+    }
+    rc = plat_key_write(k);
+    if (rc != PLAT_OK) {
+        hmac_wipe(k, sizeof k);
+        return fail_close(s, MCP_E_IO, (uint32_t)rc); /* nothing stored; the code and its attempts stay */
+    }
+    link_code_clear(s->cmd);
+    l->key_gen++; /* a second Mac replaces the first: sessions made under the old key end at their next pump */
+    s->key_gen = l->key_gen;
+    s->state = SESS_HELLO; /* AUTH with the new key may follow on this connection */
+    rc = hmac3(k, sizeof k, paired, sizeof paired, s->nm, NONCE_LEN, NULL, 0, ok);
+    hmac_wipe(k, sizeof k);
+    if (rc != 0) {
+        return fail_close(s, MCP_E_IO, 0);
+    }
+    return (session_send(s, PT_PAIR_OK, 0, ok, sizeof ok) != 0) ? 1 : 0;
 }
 
 static int on_frame(Session *s, const ProtoHeader *h, const uint8_t *p)
@@ -225,11 +492,15 @@ static int on_frame(Session *s, const ProtoHeader *h, const uint8_t *p)
         case PT_AUTH:
             return do_auth(s, h, p);
         case PT_PAIR_BEGIN:
+            return do_pair_begin(s, h, p);
         case PT_PAIR_FINISH:
-            return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
+            return do_pair_finish(s, h, p);
         default:
             return fail_close(s, MCP_E_BAD_FRAME, h->type);
         }
+    }
+    if (s->role == MCP_ROLE_CONTROL && lk(s) != NULL) {
+        lk(s)->control_last_ms = plat_now_ms(); /* a live control session holds the console awake (PLAN 4.5) */
     }
     switch (h->type) {
     case PT_HELLO:
@@ -286,6 +557,9 @@ int session_pump(Session *s)
     if (s == NULL) {
         return 1;
     }
+    if (s->state == SESS_AUTHED && lk(s) != NULL && s->key_gen != lk(s)->key_gen) {
+        return 1; /* pairing replaced the key: this session was made under the old one */
+    }
     for (;;) {
         size_t got = 0;
         int rc;
@@ -326,6 +600,130 @@ int session_pump(Session *s)
     }
     if ((uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
         return 1;
+    }
+    return 0;
+}
+
+/* ---- the sleep handshake of PLAN 4.5: a pure function ------------------------------------------------------------ */
+
+void sleep_init(SleepState *st)
+{
+    if (st != NULL) {
+        st->phase = SL_IDLE;
+        st->restart_at_ms = 0;
+    }
+}
+
+static int due(uint32_t now_ms, uint32_t at_ms)
+{
+    return (int32_t)(now_ms - at_ms) >= 0;
+}
+
+uint32_t link_hold_mask(const LinkState *l, uint32_t now_ms, int input_or_debugger)
+{
+    uint32_t m = 0;
+    if (input_or_debugger) {
+        m |= HOLD_INPUT_DEBUGGER;
+    }
+    if (l == NULL) {
+        return m;
+    }
+    if (l->bulk_running) {
+        m |= HOLD_BULK;
+    }
+    if (l->keep_on && !due(now_ms, l->keep_until_ms)) {
+        m |= HOLD_KEEP_AWAKE;
+    }
+    if (l->control_seen && (uint32_t)(now_ms - l->control_last_ms) < CONTROL_RECENT_MS) {
+        m |= HOLD_CONTROL_RECENT;
+    }
+    return m;
+}
+
+/* A query. Step 1: a hold reason denies. With the network already down there is nothing to tear down: allow. Otherwise
+ * step 2: ask mcp_net to tear down and wait (the reply comes with SE_STEP4). */
+static void on_query(SleepState *st, const SleepIn *in, SleepOut *out)
+{
+    if (in->hold_mask != 0u) {
+        out->reply = SR_DENY;
+        return;
+    }
+    if (!in->soc_enabled) {
+        out->reply = SR_ALLOW;
+        if (st->phase == SL_TEARDOWN || st->phase == SL_DENIED_TEARDOWN) {
+            st->phase = SL_ALLOWED; /* a query after a "deny" finds the network down: the pending restart is cancelled */
+        }
+        return;
+    }
+    if (st->phase == SL_TEARDOWN || st->phase == SL_DENIED_TEARDOWN) {
+        out->reply = SR_DENY; /* the teardown is still going on; the restart timer keeps running */
+        return;
+    }
+    st->phase = SL_TEARDOWN;
+    out->actions = SLA_SIGNAL_NET | SLA_WAIT_300;
+}
+
+/* Step 4: allow only when miniSocEnabled is now false; otherwise deny, let the teardown go on, and arm step 4a. */
+static void on_step4(SleepState *st, const SleepIn *in, SleepOut *out)
+{
+    if (st->phase == SL_IDLE) { /* step 3 said STAY_UP: nothing was torn down */
+        out->reply = in->soc_enabled ? SR_DENY : SR_ALLOW;
+    } else if (st->phase == SL_TEARDOWN) {
+        if (in->soc_enabled) {
+            out->reply = SR_DENY;
+            st->phase = SL_DENIED_TEARDOWN;
+            st->restart_at_ms = in->now_ms + SLEEP_DENIED_WINDOW_MS;
+        } else {
+            out->reply = SR_ALLOW;
+            st->phase = SL_ALLOWED;
+        }
+    }
+}
+
+int sleep_step(SleepState *st, const SleepIn *in, SleepOut *out)
+{
+    if (out != NULL) {
+        out->reply = SR_NONE;
+        out->actions = 0;
+    }
+    if (st == NULL || in == NULL || out == NULL || in->ev < SE_QUERY || in->ev > SE_WAKE) {
+        return -1;
+    }
+    switch (in->ev) {
+    case SE_QUERY:
+        on_query(st, in, out);
+        break;
+    case SE_NET_WOKE: /* step 3: a hold reason that appeared since step 1 (a job began) stops the teardown */
+        if (st->phase == SL_TEARDOWN) {
+            if (in->hold_mask != 0u) {
+                st->phase = SL_IDLE;
+                out->actions = SLA_STAY_UP;
+            } else {
+                out->actions = SLA_TEARDOWN;
+            }
+        }
+        break;
+    case SE_STEP4:
+        on_step4(st, in, out);
+        break;
+    case SE_DENIED: /* the system did not sleep: bring the link back (4a), whichever way we had answered */
+        if (st->phase == SL_DENIED_TEARDOWN || st->phase == SL_ALLOWED) {
+            st->phase = SL_IDLE;
+            out->actions = SLA_START_LINK;
+        }
+        break;
+    case SE_TICK: /* the 10 s of step 4a, or any later call */
+        if (st->phase == SL_DENIED_TEARDOWN && due(in->now_ms, st->restart_at_ms)) {
+            st->phase = SL_IDLE;
+            out->actions = SLA_START_LINK;
+        }
+        break;
+    default: /* SE_WAKE (step 5); START_LINK is idempotent for the glue */
+        if (st->phase != SL_IDLE) {
+            st->phase = SL_IDLE;
+            out->actions = SLA_START_LINK;
+        }
+        break;
     }
     return 0;
 }
