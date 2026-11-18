@@ -1,0 +1,26 @@
+# console to Mac: PROGRESS (not a reply, its own place in the console seq)
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x73 PROGRESS
+73
+# seq 9
+09000000
+# len 19
+13000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# job kind 3
+03
+# bytes done 1048576 (u64)
+0000100000000000
+# bytes total 4194304 (u64)
+0000400000000000
+# seconds the current call has run: 2 (u16)
+0200
+# tag: first 8 bytes of HMAC(session key, dir 0x43 || header || payload)
+c2c7c01b3fc0feda

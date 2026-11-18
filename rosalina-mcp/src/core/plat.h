@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * FROZEN 2026-11-18 at the end of slice M1b-2: later slices add nothing here without the main loop's word (a change
- * is a change to the console glue as well). M1b-2 added the last block, "reboot and the running title".
+ * is a change to the console glue as well). M1b-2 added the last block, "reboot and the running title". The fix round
+ * after the as-built review added plat_lock / plat_unlock (B1) and the S2 / S3 contract text.
  *
  * The platform seam of the pure-C core: file calls (M1a-2) and, from M1s-1, screens, memory, time, random, sockets and
  * the key. The console implements these in mcp_plat.c over FSUSER/FSFILE; the host tests implement them in
@@ -11,7 +12,8 @@
  *  - every call returns PLAT_OK (0) or a negative PLAT_E_* code; no call blocks forever;
  *  - plat_fs_rename NEVER replaces an existing target (it returns PLAT_E_EXIST). The core never relies on a rename
  *    onto an existing name (PLAN 6.2a): it deletes first;
- *  - data written is durable only after plat_fs_flush or plat_fs_close of that handle.
+ *  - data written is durable only after plat_fs_flush or plat_fs_close of that handle;
+ *  - the lock (plat_lock) is never held across another plat_* call except plat_now_ms.
  */
 #ifndef MCP_PLAT_H
 #define MCP_PLAT_H
@@ -32,6 +34,14 @@
 #define PLAT_E_ISDIR (-7)    /* a file call on a folder */
 #define PLAT_E_CLOSED (-8)   /* the peer closed the connection (plat_net_recv, after the last byte was delivered) */
 #define PLAT_E_NOSYS (-9)    /* this build has no such service (plat_arm in a build before M5): the core answers UNSUPPORTED */
+
+/* ---- the one process-wide lock (B1) ------------------------------------------------------------------------------
+ * mcp_net (session_pump) and mcp_work (cmd_worker_step) share the pending list, the op ring, the job and the link
+ * timers; this is the lock between them. A LightLock on the console, a pthread mutex or a counter on the host. It is NOT
+ * recursive. Contract: it is never held across another plat_* call except plat_now_ms, so a thread never waits on the SD
+ * or a socket while it holds it. The core holds it for a few memory reads or writes at a time. */
+void plat_lock(void);
+void plat_unlock(void);
 
 typedef int32_t PlatFile; /* a handle; valid values are >= 0 */
 
@@ -129,13 +139,16 @@ uint8_t plat_random_source(void);    /* 0 = the console's PS service, 1 = the fa
 int plat_net_send(int conn, const void *buf, size_t len, size_t *sent);
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got);
 /* The 32-byte key K (/luma/mcp/key.bin). PLAT_OK, PLAT_E_NOENT when there is none (not paired), PLAT_E_IO for a file
- * that cannot be read or is not exactly 32 bytes. */
+ * that cannot be read or is not exactly 32 bytes. It returns the RAM copy the glue loaded before mcp_net exists and
+ * never touches the SD (PLAN 2.3: mcp_net never waits on the card). */
 int plat_key_read(uint8_t key[32]);
 
 /* ---- M1b-1: pairing, quiet, keep-awake, release, arm ----------------------------------------------------------- */
 
 /* Store the 32-byte key K (/luma/mcp/key.bin), replacing any older one; durable when it returns PLAT_OK. Called only by
- * a pairing by code whose tag verified. PLAT_E_IO on failure (nothing is then stored). */
+ * a pairing by code whose tag verified. PLAT_E_IO on failure (nothing is then stored). This is the one documented SD
+ * call on mcp_net (PLAN 2.3 table note): a person stands at the console, it happens once per pairing, a stall shows on
+ * the console's page. The glue updates the RAM copy plat_key_read returns only after the SD write is durable. */
 int plat_key_write(const uint8_t key[32]);
 /* The IPv4 address (host byte order) of the peer of connection conn. The control connection's address is the "paired
  * Mac's address" the ARM filters use (PROTOCOL.md 3.3). */
@@ -171,9 +184,11 @@ int plat_disarm(unsigned bits, PlatArmResult *out);
  * cannot be read (the core then refuses REBOOT, it never guesses). */
 int plat_running_title(uint64_t *tid);
 /* The stop path of PLAN 4.4 for a REBOOT: stop the stream, end the bulk job, close every socket, miniSocExit. Called
- * after the core has sent OK and disarmed. PLAT_OK, or a negative code (the core then cancels the reboot). */
+ * after the core has sent OK and disarmed. PLAT_OK, or a negative code (the core then cancels the reboot). When it
+ * fails half-way the glue brings back whatever it stopped, exactly as for SLA_START_LINK: the link is never left stopped. */
 int plat_stop_link(void);
-/* APT_HardwareResetAsync (PLAN 4.8). Called last, after the journal's `done` line. Returns only when it failed. */
+/* APT_HardwareResetAsync (PLAN 4.8). Called last, after the journal's `done` line. Returns only when it failed; when it
+ * returns, the glue starts the link again exactly as for SLA_START_LINK (the stop path already closed it). */
 int plat_reboot(void);
 
 #endif

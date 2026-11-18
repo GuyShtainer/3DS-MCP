@@ -4,7 +4,8 @@
  *
  *   fakeconsole --port N [options]       N = 0 picks a free port; the first output line is "port <N>"
  *     --key-hex <64 hex>   the 32-byte key K (without it the fake answers AUTH with NOT_PAIRED)
- *     --once               serve one connection, then exit
+ *     --once               serve one connection, then exit (the same as --max-conns 1)
+ *     --max-conns <n>      exit after n connections were accepted and have all ended
  *     --idle-s <n>         exit when no connection arrives for n seconds (default 30)
  *     --fmt <0..4>         pixel format of every screen (default 2, RGB565)
  *     --stride <bytes>     stride of every screen (default 240 x bytes per pixel)
@@ -25,7 +26,11 @@
  * Not yet (they need the file or AM commands of M6/M7): drop with half a buffer received, fail a write, AM error at finish,
  * power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
  * refuses (plat_mem.c). Set MCP_SELFTEST to build the SELFTEST fake jobs the long-job switches use.
- * One connection at a time. Not a model of the console's timing, memory map, or errors.
+ * Up to four sockets at once, all through session_open / session_wipe like the console glue (N5): three authenticated
+ * roles, a fourth connection answered BUSY, a pre-auth connection evicted to make room (S4), an older holder of a role
+ * replaced by a newer AUTH (S5). Command state (the journal, the pending list, the boot count) is shared by every
+ * connection, as on the console. --reboot-fails leaves the fake listening (S3). Not a model of the console's timing,
+ * memory map, or errors.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +46,7 @@ typedef struct {
     unsigned port;
     int have_key;
     uint8_t key[32];
-    int once;
+    unsigned max_conns; /* 0 = no limit */
     unsigned idle_s;
     unsigned fmt;
     unsigned stride;
@@ -64,7 +69,9 @@ typedef struct {
 } Opts;
 
 static CmdCtx g_cmd;
-static Session g_sess;
+static Session g_sess[PX_CONNS];
+static PxSock g_sock[PX_CONNS];
+static int g_used[PX_CONNS];
 static Journal g_journal;
 static uint32_t g_boot = 7u;
 static uint32_t g_stall_until;
@@ -114,7 +121,7 @@ static int parse_opts(int argc, char **argv, Opts *o)
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
         if (strcmp(a, "--once") == 0) {
-            o->once = 1;
+            o->max_conns = 1u;
         } else if (strcmp(a, "--menu") == 0) {
             o->menu = 1;
         } else if (strcmp(a, "--top-wide") == 0) {
@@ -129,6 +136,9 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->reboot_fails = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--max-conns") == 0) {
+            o->max_conns = (unsigned)strtoul(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--running-title") == 0) {
             o->running_title = strtoull(v, NULL, 16);
             i++;
@@ -268,34 +278,116 @@ static int work(const Opts *o)
     return did;
 }
 
-static void serve(PxSock c, const Opts *o)
+static unsigned used_count(void)
 {
-    px_conn_set(0, c);
-    session_init(&g_sess, 0, &g_cmd);
+    unsigned i;
+    unsigned n = 0;
+    for (i = 0; i < PX_CONNS; i++) {
+        n += g_used[i] ? 1u : 0u;
+    }
+    return n;
+}
+
+static void close_conn(int i)
+{
+    session_wipe(&g_sess[i]);
+    px_conn_set(i, PX_NOSOCK);
+    px_close(g_sock[i]);
+    g_sock[i] = PX_NOSOCK;
+    g_used[i] = 0;
+}
+
+/* A new socket: the glue's admit step. S4: when the slots are full and one session has not finished AUTH, close it and ask
+ * again; all three authenticated: session_open sent BUSY and the socket is closed. Returns 1 when admitted. */
+static int admit(PxSock c)
+{
+    int i;
+    int rc;
+    for (i = 0; i < PX_CONNS && g_used[i]; i++) {
+    }
+    if (i >= PX_CONNS) {
+        px_close(c); /* cannot happen: the core admits three of the four ids */
+        return 0;
+    }
+    px_conn_set(i, c);
+    rc = session_open(&g_sess[i], i, &g_cmd);
+    if (rc == 2) {
+        Session *v = session_oldest_preauth(&g_cmd);
+        if (v != NULL) {
+            close_conn((int)(v - g_sess));
+        }
+        rc = session_open(&g_sess[i], i, &g_cmd);
+    }
+    if (rc != 0) {
+        px_conn_set(i, PX_NOSOCK);
+        px_close(c);
+        return 0;
+    }
+    g_sock[i] = c;
+    g_used[i] = 1;
+    return 1;
+}
+
+/* The loop of the glue's mcp_net and the fake's worker: accept, pump every session, run the worker, deliver. */
+static int serve_all(PxSock l, const Opts *o)
+{
+    unsigned accepted = 0;
+    uint64_t idle_ms = 0; /* real time without a connection: counted in loop waits, not by the (possibly fake) clock */
     for (;;) {
-        (void)px_wait_readable(c, 50u);
+        unsigned wait_ms = (used_count() == 0u) ? 50u : 5u;
+        PxSock c = px_accept(l, wait_ms);
+        unsigned i;
+        int rebooted = 0;
         if (o->fake_clock != 0u) {
-            px.now_ms += 50u * o->fake_clock;
+            px.now_ms += wait_ms * o->fake_clock;
         }
-        if (session_pump(&g_sess) != 0) {
-            break;
+        if (c != PX_NOSOCK) {
+            accepted += admit(c) ? 1u : 0u;
+            idle_ms = 0;
         }
-        if (work(o) && session_pump(&g_sess) != 0) {
-            break;
+        for (i = 0; i < PX_CONNS; i++) {
+            if (g_used[i] && session_pump(&g_sess[i]) != 0) {
+                close_conn((int)i);
+            }
         }
-        if (o->drop_after != 0u && g_sess.tx.next >= o->drop_after) {
-            break; /* a cut connection */
+        if (work(o)) {
+            for (i = 0; i < PX_CONNS; i++) {
+                if (g_used[i] && session_pump(&g_sess[i]) != 0) {
+                    close_conn((int)i);
+                }
+            }
+        }
+        for (i = 0; i < PX_CONNS; i++) {
+            if (g_used[i] && o->drop_after != 0u && g_sess[i].tx.next >= o->drop_after) {
+                close_conn((int)i); /* a cut connection */
+            }
         }
         if (px.reboot_pending) {
             px.reboot_pending = 0;
+            for (i = 0; i < PX_CONNS; i++) {
+                if (g_used[i]) {
+                    close_conn((int)i);
+                }
+            }
             g_boot++;
             plat_mem_power_back();
-            break;
+            rebooted = 1;
+        }
+        if (rebooted) { /* the console starts over, the card stays */
+            fresh_cmd(o, g_boot);
+        }
+        if (used_count() != 0u) {
+            idle_ms = 0;
+        } else {
+            idle_ms += wait_ms;
+            if (o->max_conns != 0u && accepted >= o->max_conns) {
+                return 0;
+            }
+            if (idle_ms > (uint64_t)o->idle_s * 1000u) {
+                return 0; /* nobody came: the fake does not linger */
+            }
         }
     }
-    session_wipe(&g_sess);
-    px_conn_set(0, PX_NOSOCK);
-    px_close(c);
 }
 
 int main(int argc, char **argv)
@@ -307,7 +399,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
                         "       [--arm] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
-                        "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails]\n");
+                        "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n");
         return 2;
     }
     apply_opts(&o);
@@ -324,19 +416,7 @@ int main(int argc, char **argv)
     }
     printf("port %u\n", port);
     (void)fflush(stdout);
-    for (;;) {
-        PxSock c = px_accept(l, o.idle_s * 1000u);
-        if (c == PX_NOSOCK) {
-            break; /* nobody came: the fake does not linger */
-        }
-        serve(c, &o);
-        if (g_cmd.boot_count != g_boot) { /* a reboot happened: the console starts over, the card stays */
-            fresh_cmd(&o, g_boot);
-        }
-        if (o.once) {
-            break;
-        }
-    }
+    (void)serve_all(l, &o);
     px_close(l);
     return 0;
 }

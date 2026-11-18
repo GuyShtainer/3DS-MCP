@@ -33,7 +33,10 @@
 #define CMD_PROGRESS_MS 5000u /* PROTOCOL 6.4: a PROGRESS frame every 5 s while a command is queued or running */
 #define CMD_PROGRESS_LEN 19u  /* u8 job kind, u64 done, u64 total, u16 seconds in the current SD or AM call */
 
-enum { PEND_FREE = 0, PEND_QUEUED, PEND_RUNNING, PEND_REPLY, PEND_POST };
+/* PEND_TAKEN (B1): the worker has picked the entry and is writing its `begin` line (it may block on the SD). The entry is
+ * in use (accept and find_id skip it), OP_QUERY answers it `pending`, and a session that ends meanwhile only clears
+ * `owner`: after the write the worker sees owner 0 and writes `cancel` instead of running it. */
+enum { PEND_FREE = 0, PEND_QUEUED, PEND_RUNNING, PEND_REPLY, PEND_POST, PEND_TAKEN };
 /* job kinds (PROTOCOL.md 8) */
 enum { JOB_NONE = 0, JOB_WRITE, JOB_READ, JOB_HASH, JOB_INSTALL, JOB_TITLE_DELETE, JOB_STAGED, JOB_RECOVERY, JOB_OTHER };
 
@@ -91,10 +94,13 @@ typedef struct CmdCtx {
     uint16_t state_flags;  /* HELLO_R / STATUS flags except bit 0 (paired), which the session sets */
     uint16_t last_error;   /* the last ERR code sent on any session; STATUS reports it */
     LinkState link;        /* roles, the pairing code and the QUIET / KEEP_AWAKE / NET_RELEASE timers (session.h) */
-    /* M1b-2. journal: caller-owned and static; NULL = none attached (the quick unit tests): then no op id is checked and
-     * no line is written. auto_worker = 1 (the default): session_pump runs the worker itself, so a test or the fake
-     * needs no second thread; the console sets it to 0 and runs mcp_work. */
+    /* M1b-2. journal: caller-owned and static. NULL = none attached: S commands then get ERR JOURNAL, unless
+     * allow_no_journal is 1 (S7: only the quick unit tests set it; then no op id is checked and no line is written).
+     * auto_worker = 1 (the default): session_pump runs the worker itself, so a test or the fake needs no second thread;
+     * the console sets it to 0 and runs mcp_work. Locking (B1): everything in this struct that both threads touch (pend,
+     * job, link.release_*, link.bulk_running, the journal's ring) is read and written under plat_lock. */
     Journal *journal;
+    int allow_no_journal;
     int auto_worker;
     uint32_t sess_serial;  /* last Session.serial handed out */
     uint32_t pend_order;
@@ -137,7 +143,8 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *   ARM payload: op_id(16), u8 bits (1 input, 2 debugger). DISARM the same.
  *   reply of both (10 bytes): for input then debugger: u8 state (0 not asked, 1 started / stopped, 2 already on / not ours,
  *   3 failed), i32 LE code (0 unless state 3). ERR UNSUPPORTED when the build has no arming (plat_arm: PLAT_E_NOSYS).
- *   QUIET: u32 ms (0 ends). KEEP_AWAKE: u16 minutes, 0 to 30 (over 30: ERR TOO_BIG). NET_RELEASE: op_id(16), u16 minutes
+ *   ARM with no control address: ERR BUSY, detail 1 (N2: a refusal, nothing changed).
+ *   QUIET: u32 ms (0 ends; over 3,600,000: ERR TOO_BIG, N1). KEEP_AWAKE: u16 minutes, 0 to 30 (over 30: ERR TOO_BIG). NET_RELEASE: op_id(16), u16 minutes
  *   1 to 60 (0: BAD_FRAME; over 60: TOO_BIG); OK, then disarm, then plat_net_release; the connection closes. */
 #define CMD_ARM_REPLY_LEN 10u
 int cmd_arm(Session *s, const ProtoHeader *h, const uint8_t *payload, int disarm);
@@ -151,6 +158,11 @@ int cmd_op_query(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_self_remove(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload);
+
+/* Locking summary (B1). Network side: cmd_s_accept, cmd_session_gone, cmd_outstanding, cmd_deliver (copies the reply out
+ * under the lock, sends after the unlock), cmd_progress, cmd_op_query and cmd_status take the lock themselves. Worker side:
+ * cmd_worker_step, finish, run_post and the job/link writes in cmd_sys.c and cmd_link.c. Nothing holds it across a plat_*
+ * call except plat_now_ms. */
 
 /* Network side. cmd_s_accept: the checks every S command shares, then a PEND_QUEUED entry. Payload is op_id(16) then the
  * command's own fields, already length-checked by the caller; arg8 / arg32 / kind go into the entry for the worker. Returns

@@ -1,0 +1,26 @@
+# console to Mac: OK answering ARM, 10 bytes
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x7e OK
+7e
+# seq 2
+02000000
+# len 10
+0a000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# input: state 1 started
+01
+# input: code 0
+00000000
+# debugger: state 3 failed
+03
+# debugger: code -7 (i32)
+f9ffffff
+# tag: first 8 bytes of HMAC(session key, dir 0x43 || header || payload)
+bee39231766f4e02

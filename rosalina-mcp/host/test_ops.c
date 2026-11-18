@@ -324,6 +324,80 @@ static void test_drop_while_stalled(void)
     expect(journal_current_line(&g_j) == line0 + 1u, "only the stalled job wrote its done line; nothing for the dropped command");
 }
 
+/* S7: no journal and no allow_no_journal flag: every S command answers JOURNAL, nothing runs */
+static void test_no_journal_refused(void)
+{
+    uint8_t id[16];
+    int n;
+    int closed;
+    world(1);
+    g_c.journal = NULL;
+    g_c.allow_no_journal = 0;
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
+    memset(id, 7, sizeof id);
+    wr_u32(id, g_j.boot);
+    wr_u32(id + 4, 0u);
+    arm_cmd(0, id, 1u, &n, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_JOURNAL && px.arm_calls == 0u, "S7: no journal, no flag: ARM gives JOURNAL, plat_arm not called");
+    g_c.allow_no_journal = 1;
+    arm_cmd(0, id, 1u, &n, &closed);
+    expect(n == 1 && g_f[0].h.type == PT_OK && px.arm_calls == 1u, "with the flag set the old behavior");
+}
+
+/* ---- N6: hand-written vectors of the M1b frames (tests/link/vectors, written from PROTOCOL.md) ------------------------ */
+
+/* Feed the request vector, let mcp_net accept it, run the worker, collect everything the console sends; it must equal the
+ * answer vector byte for byte. */
+static void vec_pair(const char *req, const char *want, const char *what)
+{
+    static uint8_t rv[256];
+    static uint8_t wv[256];
+    static uint8_t got[512];
+    size_t rn = load_vec(req, rv, sizeof rv);
+    size_t wn = load_vec(want, wv, sizeof wv);
+    size_t g1;
+    size_t g2;
+    int closed = 0;
+    expect(rn >= 24u && wn >= 24u, what);
+    px_loop_feed(g_s[0].conn, rv, rn);
+    g1 = pump_drain(&g_s[0], &closed, got, sizeof got);
+    work();
+    g2 = pump_drain(&g_s[0], &closed, got + g1, sizeof got - g1);
+    expect(!closed && g1 + g2 == wn && memcmp(got, wv, wn) == 0, what);
+}
+
+static void test_vectors_m1b(void)
+{
+    static uint8_t pv[128];
+    ProtoHeader h;
+    const uint8_t *p = NULL;
+    size_t used = 0;
+    ProtoSeq rx;
+    size_t n;
+    world(1);
+    px.peer_addr[PX_CONNS + 0] = 0x0A00002Au;
+    px.arm_result.state[0] = 1;
+    px.arm_result.state[1] = 3;
+    px.arm_result.code[1] = -7;
+    px.running_title = 0x0004000000123400ull;
+    px_random_queue(TM_NC, 16u);
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control through the vector nonces");
+    vec_pair("arm_req.hex", "arm_ok.hex", "ARM with an op id: the 10-byte reply, byte for byte");
+    expect(px.arm_calls == 1u && px.arm_bits == 3u, "the vector's ARM reached plat_arm");
+    vec_pair("op_query_req.hex", "op_query_done_ok.hex", "OP_QUERY of the ARM op: 1-byte reply, done ok");
+    vec_pair("reboot_req.hex", "err_running_title.hex", "REBOOT with an application running: ERR RUNNING_TITLE, detail 0");
+    vec_pair("op_query_err_req.hex", "op_query_done_err.hex", "OP_QUERY of the refused REBOOT: 3-byte reply, done with error 12");
+    vec_pair("op_query_none_req.hex", "op_query_not_seen.hex", "OP_QUERY of an unknown op id: not seen");
+    /* PROGRESS: a console frame; the codec decodes the vector, the layout is PROTOCOL 4 */
+    n = load_vec("progress.hex", pv, sizeof pv);
+    expect(n == 16u + CMD_PROGRESS_LEN + 8u, "progress.hex is a header, 19 bytes and a tag");
+    proto_seq_init(&rx);
+    rx.next = 9u;
+    expect(proto_decode(pv, n, PROTO_DIR_CONSOLE, g_s[0].key, &rx, &h, &p, &used) == PROTO_OK && used == n, "progress.hex decodes under the session key");
+    expect(h.type == PT_PROGRESS && h.len == CMD_PROGRESS_LEN && p[0] == JOB_HASH && rd_u64(p + 1) == 1048576u &&
+               rd_u64(p + 9) == 4194304u && rd_u16(p + 17) == 2u, "PROGRESS: kind, done, total, seconds");
+}
+
 static void test_queued_never_runs(void)
 {
     uint8_t id[16];
@@ -476,6 +550,12 @@ static void test_progress_stalled_call_and_queued(void)
 static unsigned long g_line_at_reset;
 static int g_done_before_reset;
 
+/* OP_QUERY state of id on control session i, without disturbing the caller's frame buffer use. */
+static unsigned query_on(int i, const uint8_t id[16])
+{
+    return query(i, id, NULL);
+}
+
 static void reset_hook(void)
 {
     g_line_at_reset = journal_current_line(&g_j);
@@ -495,18 +575,23 @@ static void test_reboot(void)
     fl = 0;
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_RUNNING_TITLE && !closed && px.reboot_calls == 0u, "an application runs, no force: RUNNING_TITLE");
-    expect(journal_current_line(&g_j) == 0u, "refused before the journal");
-    /* a bulk job: BUSY, even with force */
+    expect(rd_u32(g_f[0].p + 2) == 0u, "S8: the RUNNING_TITLE detail is 0, no title id leaves the console");
+    expect(journal_current_line(&g_j) == 2u, "S2: the worker checks the title after begin: begin and done(error)");
+    expect(query_on(0, id) == JOP_DONE_ERR, "the refusal is a done line with the error");
+    /* a bulk job: BUSY at accept (memory only), even with force */
     g_c.link.bulk_running = 1;
     fl = REBOOT_FORCE;
+    mkid(id, 6);
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
-    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && px.reboot_calls == 0u, "a bulk job: BUSY always");
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && rd_u32(g_f[0].p + 2) == 0u && px.reboot_calls == 0u, "a bulk job: BUSY always, detail 0");
     g_c.link.bulk_running = 0;
     /* title unreadable */
     px.running_title_fail = 1;
+    mkid(id, 7);
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_IO && px.reboot_calls == 0u, "the running title cannot be read: refused, never guessed");
     px.running_title_fail = 0;
+    mkid(id, 8);
     fl = 2;
     n = xchg(0, CMD_T_REBOOT, pl, with_id(pl, id, &fl, 1u), &closed);
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME && closed, "an unknown flag bit: BAD_FRAME");
@@ -561,6 +646,53 @@ static void test_reboot(void)
     expect(open_role(2, MCP_ROLE_CONTROL) == 0, "ctl2");
     expect(query(2, id, NULL) == JOP_DONE_ERR, "journal: done with an error");
     px.reboot_hook = NULL;
+}
+
+/* ---- B1: the connection drops while the worker is inside the begin write ------------------------------------------ */
+
+static uint8_t g_b1_id2[16];
+static int g_b1_fired;
+
+/* Runs inside the Nth FS write of the worker, no lock held: mcp_net runs. The session ends (cmd_session_gone sees the
+ * entry TAKEN), a new control connection opens and a second command is accepted. */
+static void b1_hook(void *arg)
+{
+    uint8_t pl[17];
+    uint8_t bits = 1;
+    (void)arg;
+    g_b1_fired++;
+    expect(!plat_mem_lock_held(), "B1: the hook runs with the lock free");
+    drop(0);
+    expect(open_role(2, MCP_ROLE_CONTROL) == 0, "B1: the Mac reconnects mid-begin");
+    expect(send_only(2, CMD_T_ARM, pl, with_id(pl, g_b1_id2, &bits, 1u)) == 0, "B1: a new command is accepted mid-begin");
+}
+
+static void test_drop_during_begin(void)
+{
+    uint8_t id1[16];
+    uint8_t pl[17];
+    uint8_t bits = 1;
+    unsigned used = 0;
+    unsigned i;
+    world(1);
+    g_b1_fired = 0;
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control");
+    mkid(id1, 1);
+    mkid(g_b1_id2, 2);
+    expect(send_only(0, CMD_T_ARM, pl, with_id(pl, id1, &bits, 1u)) == 0, "first command accepted");
+    plat_mem_on_write(1, b1_hook, NULL);
+    work();
+    expect(g_b1_fired == 1, "B1: the hook ran once, inside the begin write");
+    work();
+    expect(px.arm_calls == 1u, "B1: only the second command ran");
+    expect(query(2, id1, NULL) == JOP_CANCELLED, "B1: the first has begin and cancel: cancelled");
+    expect(query(2, g_b1_id2, NULL) == JOP_DONE_OK, "B1: the second ran with its own begin: done");
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        used += (g_c.pend[i].state != PEND_FREE) ? 1u : 0u;
+    }
+    expect(used == 0u, "B1: every entry freed, none left TAKEN");
+    expect(journal_current_line(&g_j) == 4u, "B1: begin+cancel, begin+done");
+    plat_mem_on_write(0, NULL, NULL);
 }
 
 /* ---- NET_RELEASE and ARM through the worker ----------------------------------------------------------------------- */
@@ -650,6 +782,38 @@ static void test_self_remove_cuts(void)
         expect(seen_both, "a cut at every file call: some leave the module in place, the first uncut run moves it");
         expect(cut >= 6, "the sequence has at least six numbered calls");
     }
+    /* S10: a cut after the old .off was deleted but before the swap line is journaled is IO, not JOURNAL (the old
+     * backup is gone and the module is still in place: the Mac must see a real change happened) */
+    {
+        long cut;
+        int saw_io = 0;
+        int bad_journal = 0;
+        for (cut = 0; cut < 60; cut++) {
+            uint8_t id[16];
+            int closed;
+            world(0);
+            plat_mem_put(SELF_REMOVE_OFF, "olddd", 5u);
+            expect(open_role(1, MCP_ROLE_BULK) == 0, "bulk");
+            mkid(id, 3);
+            expect(mac_feed(&g_m[1], g_s[1].conn, CMD_T_SELF_REMOVE, 0, id, 16u) == 0, "feed");
+            plat_mem_fail_after(plat_mem_calls() + cut);
+            (void)collect(1, &closed);
+            work();
+            {
+                int n = collect(1, &closed);
+                int gone = !plat_mem_exists(SELF_REMOVE_OFF) && file_is(SELF_REMOVE_CXI, "module");
+                if (n == 1 && err_of(&g_f[0]) == MCP_E_JOURNAL && gone) {
+                    bad_journal = 1;
+                }
+                if (n == 1 && err_of(&g_f[0]) == MCP_E_IO && gone) {
+                    saw_io = 1;
+                }
+            }
+            plat_mem_power_back();
+        }
+        expect(!bad_journal, "S10: old .off deleted: never JOURNAL");
+        expect(saw_io, "S10: the swap line failing after the old .off was deleted gives IO");
+    }
     /* uncut run: .off replaced, journal begin, delete-old, swap, done */
     {
         uint8_t id[16];
@@ -676,11 +840,14 @@ int main(void)
     test_op_id_check();
     test_journal_refusal();
     test_drop_while_stalled();
+    test_no_journal_refused();
+    test_vectors_m1b();
     test_queued_never_runs();
     test_one_at_a_time();
     test_progress_five_minute_hash();
     test_progress_stalled_call_and_queued();
     test_reboot();
+    test_drop_during_begin();
     test_net_release_dropped();
     test_self_remove_cuts();
     printf("%lu checks, %d failed\n", g_checks, g_failed);

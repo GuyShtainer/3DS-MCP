@@ -26,7 +26,7 @@ TESTS += test_pixfmt test_session test_shot test_fakeconsole
 # M1b-1: pairing, roles, link commands, the sleep machine
 TESTS += test_link test_ops
 
-.PHONY: test clean
+.PHONY: test clean tsan
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
 	@echo "host tests green"
@@ -82,6 +82,13 @@ $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+
+# B1 under ThreadSanitizer: net and worker as two pthreads. PC only; not part of `test` (needs -fsanitize=thread, which
+# the llvm-mingw toolchain on Windows may lack): make -C rosalina-mcp/host tsan CC=clang
+TSAN_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -DMCP_SELFTEST -DMCP_HOST_THREADS -fsanitize=thread -fno-omit-frame-pointer -pthread
+tsan: tsan_b1.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(TSAN_FLAGS) -o $(BUILD)/tsan_b1 tsan_b1.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(BUILD)/tsan_b1
 
 $(BUILD):
 	mkdir -p $@

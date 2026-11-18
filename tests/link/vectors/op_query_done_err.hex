@@ -1,0 +1,22 @@
+# console to Mac: OP_QUERY reply, 3 bytes, state 3 done with error
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x7e OK
+7e
+# seq 5
+05000000
+# len 3
+03000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# state 3: done with an error
+03
+# error code 12 (u16)
+0c00
+# tag: first 8 bytes of HMAC(session key, dir 0x43 || header || payload)
+783a6e1f1274251a

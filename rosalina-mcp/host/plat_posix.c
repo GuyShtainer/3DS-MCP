@@ -13,6 +13,7 @@
 
 #include "../src/core/cmd_shot.h"
 #include "../src/core/pixfmt.h"
+#include "plat_mem.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -168,6 +169,16 @@ typedef struct {
     size_t out_len;
 } Loop;
 
+#ifdef MCP_HOST_THREADS /* the tsan target: the loopbacks are touched by the net thread, the worker and the test's Mac side */
+#include <pthread.h>
+static pthread_mutex_t g_loop_mu = PTHREAD_MUTEX_INITIALIZER;
+#define LOOP_LOCK() ((void)pthread_mutex_lock(&g_loop_mu))
+#define LOOP_UNLOCK() ((void)pthread_mutex_unlock(&g_loop_mu))
+#else
+#define LOOP_LOCK() ((void)0)
+#define LOOP_UNLOCK() ((void)0)
+#endif
+
 static PxSock g_socks[PX_CONNS];
 static int g_socks_init;
 static Loop g_loops[PX_LOOPS];
@@ -209,53 +220,80 @@ static int grow(uint8_t **buf, size_t len, size_t add)
 void px_loop_feed(int conn, const void *p, size_t n)
 {
     Loop *l = loop_of(conn);
+    LOOP_LOCK();
     if (l != NULL && n > 0u && grow(&l->in, l->in_len, n) == 0) {
         memcpy(l->in + l->in_len, p, n);
         l->in_len += n;
     }
+    LOOP_UNLOCK();
 }
 
 size_t px_loop_take(int conn, void *buf, size_t cap)
 {
     Loop *l = loop_of(conn);
     size_t n;
+    LOOP_LOCK();
     if (l == NULL || l->out_len == 0u) {
+        LOOP_UNLOCK();
         return 0;
     }
     n = (l->out_len < cap) ? l->out_len : cap;
     memcpy(buf, l->out, n);
     memmove(l->out, l->out + n, l->out_len - n);
     l->out_len -= n;
+    LOOP_UNLOCK();
     return n;
 }
 
 size_t px_loop_pending(int conn)
 {
     Loop *l = loop_of(conn);
-    return (l != NULL) ? l->out_len : 0u;
+    size_t n;
+    LOOP_LOCK();
+    n = (l != NULL) ? l->out_len : 0u;
+    LOOP_UNLOCK();
+    return n;
+}
+
+void px_loop_reset(int conn)
+{
+    Loop *l = loop_of(conn);
+    LOOP_LOCK();
+    if (l != NULL) {
+        free(l->in);
+        free(l->out);
+        memset(l, 0, sizeof *l);
+    }
+    LOOP_UNLOCK();
 }
 
 void px_loop_close(int conn)
 {
     Loop *l = loop_of(conn);
+    LOOP_LOCK();
     if (l != NULL) {
         l->closed = 1;
     }
+    LOOP_UNLOCK();
 }
 
 int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
 {
+    plat_mem_nolock("plat_net_send");
     Loop *l = loop_of(conn);
     if (buf == NULL || sent == NULL) {
         return PLAT_E_INVAL;
     }
     *sent = 0;
     if (l != NULL) {
+        LOOP_LOCK();
         if (grow(&l->out, l->out_len, len) != 0) {
+            LOOP_UNLOCK();
             return PLAT_E_IO;
         }
         memcpy(l->out + l->out_len, buf, len);
         l->out_len += len;
+        LOOP_UNLOCK();
         *sent = len;
         return PLAT_OK;
     }
@@ -272,6 +310,7 @@ int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
 
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
 {
+    plat_mem_nolock("plat_net_recv");
     Loop *l = loop_of(conn);
     long n;
     if (buf == NULL || got == NULL) {
@@ -279,15 +318,22 @@ int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
     }
     *got = 0;
     if (l != NULL) {
-        size_t avail = l->in_len - l->in_pos;
-        size_t c = (avail < cap) ? avail : cap;
+        size_t avail;
+        size_t c;
+        int rc;
+        LOOP_LOCK();
+        avail = l->in_len - l->in_pos;
+        c = (avail < cap) ? avail : cap;
         if (c > 0u) {
             memcpy(buf, l->in + l->in_pos, c);
             l->in_pos += c;
             *got = c;
-            return PLAT_OK;
+            rc = PLAT_OK;
+        } else {
+            rc = l->closed ? PLAT_E_CLOSED : PLAT_OK;
         }
-        return l->closed ? PLAT_E_CLOSED : PLAT_OK;
+        LOOP_UNLOCK();
+        return rc;
     }
     socks_init();
     if (conn < 0 || conn >= PX_CONNS || g_socks[conn] == PX_NOSOCK) {
@@ -406,6 +452,7 @@ int px_fake_paint(unsigned screen)
 
 int plat_scr_regs(unsigned screen, PlatFbRegs *out)
 {
+    plat_mem_nolock("plat_scr_regs");
     if (screen > 2u || out == NULL) {
         return PLAT_E_INVAL;
     }
@@ -415,6 +462,7 @@ int plat_scr_regs(unsigned screen, PlatFbRegs *out)
 
 int plat_scr_flush(uint32_t paddr, size_t len)
 {
+    plat_mem_nolock("plat_scr_flush");
     (void)paddr;
     (void)len;
     px.flush_calls++;
@@ -423,6 +471,7 @@ int plat_scr_flush(uint32_t paddr, size_t len)
 
 int plat_scr_copy(uint32_t paddr, void *dst, size_t len)
 {
+    plat_mem_nolock("plat_scr_copy");
     if (dst == NULL || px.vram == NULL || len == 0u || len > SHOT_STRIP_BYTES || paddr < SHOT_VRAM_PA ||
         (uint64_t)paddr + len > (uint64_t)SHOT_VRAM_PA + SHOT_VRAM_SIZE) {
         return PLAT_E_INVAL;
@@ -438,11 +487,13 @@ int plat_scr_copy(uint32_t paddr, void *dst, size_t len)
 
 int plat_menu_is_open(void)
 {
+    plat_mem_nolock("plat_menu_is_open");
     return px.menu_open;
 }
 
 int plat_region_free(unsigned region, uint64_t *bytes)
 {
+    plat_mem_nolock("plat_region_free");
     if (region > 2u || bytes == NULL) {
         return PLAT_E_INVAL;
     }
@@ -468,6 +519,7 @@ void *plat_arena_take(size_t bytes)
 
 void plat_arena_give(void *p)
 {
+    plat_mem_nolock("plat_arena_give");
     if (p != NULL) {
         free(p);
         px.arena_live--;
@@ -488,6 +540,7 @@ uint32_t plat_now_ms(void)
 
 uint64_t plat_ticks(void)
 {
+    plat_mem_nolock("plat_ticks");
     if (px.manual_time) {
         return px.ticks++;
     }
@@ -496,11 +549,13 @@ uint64_t plat_ticks(void)
 
 uint32_t plat_clock_secs2000(void)
 {
+    plat_mem_nolock("plat_clock_secs2000");
     return (uint32_t)((uint64_t)time(NULL) - 946684800u);
 }
 
 void plat_sleep_ms(uint32_t ms)
 {
+    plat_mem_nolock("plat_sleep_ms");
     if (px.manual_time) {
         px.now_ms += ms;
         return;
@@ -527,6 +582,7 @@ static uint8_t next_random_byte(void)
 
 int plat_random(void *buf, size_t n)
 {
+    plat_mem_nolock("plat_random");
     uint8_t *p = (uint8_t *)buf;
     size_t i;
     if (buf == NULL) {
@@ -544,11 +600,13 @@ int plat_random(void *buf, size_t n)
 
 uint8_t plat_random_source(void)
 {
+    plat_mem_nolock("plat_random_source");
     return px.rnd_source;
 }
 
 int plat_key_read(uint8_t key[32])
 {
+    plat_mem_nolock("plat_key_read");
     if (key == NULL) {
         return PLAT_E_INVAL;
     }
@@ -566,6 +624,7 @@ int plat_key_read(uint8_t key[32])
 
 int plat_key_write(const uint8_t key[32])
 {
+    plat_mem_nolock("plat_key_write");
     if (key == NULL) {
         return PLAT_E_INVAL;
     }
@@ -580,6 +639,7 @@ int plat_key_write(const uint8_t key[32])
 
 int plat_net_peer(int conn, uint32_t *addr)
 {
+    plat_mem_nolock("plat_net_peer");
     int idx = (conn >= PX_LOOP_BASE) ? PX_CONNS + (conn - PX_LOOP_BASE) : conn;
     if (addr == NULL || idx < 0 || idx >= PX_CONNS + PX_LOOPS) {
         return PLAT_E_INVAL;
@@ -593,6 +653,7 @@ int plat_net_peer(int conn, uint32_t *addr)
 
 int plat_quiet(uint32_t ms)
 {
+    plat_mem_nolock("plat_quiet");
     px.quiet_ms = ms;
     px.quiet_calls++;
     return PLAT_OK;
@@ -600,6 +661,7 @@ int plat_quiet(uint32_t ms)
 
 int plat_keep_awake(uint32_t minutes)
 {
+    plat_mem_nolock("plat_keep_awake");
     px.keep_min = minutes;
     px.keep_calls++;
     return PLAT_OK;
@@ -607,6 +669,7 @@ int plat_keep_awake(uint32_t minutes)
 
 int plat_net_release(uint32_t minutes)
 {
+    plat_mem_nolock("plat_net_release");
     px.release_min = minutes;
     px.release_calls++;
     return PLAT_OK;
@@ -614,6 +677,7 @@ int plat_net_release(uint32_t minutes)
 
 int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
 {
+    plat_mem_nolock("plat_arm");
     if (out == NULL) {
         return PLAT_E_INVAL;
     }
@@ -629,6 +693,7 @@ int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
 
 int plat_disarm(unsigned bits, PlatArmResult *out)
 {
+    plat_mem_nolock("plat_disarm");
     if (out == NULL) {
         return PLAT_E_INVAL;
     }
@@ -644,6 +709,7 @@ int plat_disarm(unsigned bits, PlatArmResult *out)
 
 int plat_running_title(uint64_t *tid)
 {
+    plat_mem_nolock("plat_running_title");
     if (tid == NULL || px.running_title_fail) {
         return PLAT_E_IO;
     }
@@ -653,6 +719,7 @@ int plat_running_title(uint64_t *tid)
 
 int plat_stop_link(void)
 {
+    plat_mem_nolock("plat_stop_link");
     px.stop_calls++;
     px.order_stop = ++px.order_clock;
     return px.stop_fail ? PLAT_E_IO : PLAT_OK;
@@ -660,6 +727,7 @@ int plat_stop_link(void)
 
 int plat_reboot(void)
 {
+    plat_mem_nolock("plat_reboot");
     px.reboot_calls++;
     px.order_reboot = ++px.order_clock;
     if (px.reboot_hook != NULL) {
@@ -674,5 +742,6 @@ int plat_reboot(void)
 
 int plat_has_arm(void)
 {
+    plat_mem_nolock("plat_has_arm");
     return px.arm_enabled;
 }

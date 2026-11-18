@@ -637,7 +637,9 @@ static int write_line(Journal *j, JournalLine *l)
     }
     if (append(j, start, total) != JOURNAL_OK) {
         j->tail_unknown = 1; /* part of the line may be on the card */
+        plat_lock();         /* B1: OP_QUERY and the op id check read next_line from mcp_net */
         j->next_line++;      /* so burn its number: a retry must never write the same number twice */
+        plat_unlock();
         return JOURNAL_E_IO;
     }
     j->log_size += (uint32_t)total;
@@ -645,8 +647,10 @@ static int write_line(Journal *j, JournalLine *l)
     if (j->log_first_line == 0) {
         j->log_first_line = tmp.line;
     }
+    plat_lock(); /* B1: the ring and the line number are read by mcp_net (OP_QUERY, the op id check, STATUS) */
     ring_apply(j, &tmp);
     j->next_line++;
+    plat_unlock();
     *l = tmp;
     return JOURNAL_OK;
 }

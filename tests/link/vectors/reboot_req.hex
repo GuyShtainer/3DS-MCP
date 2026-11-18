@@ -1,0 +1,22 @@
+# Mac to console: REBOOT without force while an application runs
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x19 REBOOT
+19
+# seq 4
+04000000
+# len 17
+11000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# op id: boot 1, line 0, 8 random bytes
+0100000000000000b1b2b3b4b5b6b7b8
+# flags 0: no force
+00
+# tag: first 8 bytes of HMAC(session key, dir 0x4d || header || payload)
+cbf96e9a0cfed24d

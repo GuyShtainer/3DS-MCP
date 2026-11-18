@@ -29,6 +29,7 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     uint8_t out[CMD_STATUS_LEN];
     const CmdCtx *c;
+    CmdJob job;
     uint64_t fr[3] = { 0, 0, 0 };
     unsigned i;
     (void)payload;
@@ -48,6 +49,9 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
             fr[i] = 0;
         }
     }
+    plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
+    job = c->job;
+    plat_unlock();
     memset(out, 0, sizeof out);
     wr_u16(out + 0, (uint16_t)MCP_BUILD_NUMBER);
     out[2] = (uint8_t)MCP_LUMA_MAJOR;
@@ -67,11 +71,11 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     wr_u32(out + 38, sat32(fr[PLAT_REGION_BASE]));
     wr_u32(out + 42, sat32(fr[PLAT_REGION_APPLICATION]));
     wr_u32(out + 46, c->sys_floor);
-    if (c->job.active) { /* the job the worker is in: kind, bytes done, bytes total, seconds in the current call */
-        out[50] = c->job.kind;
-        wr_u64(out + 51, c->job.done);
-        wr_u64(out + 59, c->job.total);
-        wr_u16(out + 67, (uint16_t)((plat_now_ms() - c->job.call_start_ms) / 1000u));
+    if (job.active) { /* the job the worker is in: kind, bytes done, bytes total, seconds in the current call */
+        out[50] = job.kind;
+        wr_u64(out + 51, job.done);
+        wr_u64(out + 59, job.total);
+        wr_u16(out + 67, (uint16_t)((plat_now_ms() - job.call_start_ms) / 1000u));
     }
     out[69] = plat_random_source();
     wr_u16(out + 70, c->last_error);
@@ -85,7 +89,7 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 /* payload: op_id(16). Reply: u8 state, and for state 3 (done with error) the u16 code. Control role. Never touches the SD. */
 int cmd_op_query(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
-    const CmdCtx *c;
+    CmdCtx *c;
     uint8_t out[3];
     uint8_t result = 0;
     unsigned st;
@@ -102,14 +106,17 @@ int cmd_op_query(Session *s, const ProtoHeader *h, const uint8_t *payload)
     }
     c = s->cmd;
     st = JOP_UNKNOWN;
+    plat_lock(); /* B1: the pending list and the ring are the worker's too */
     for (i = 0; i < CMD_PEND_MAX; i++) {
-        if (c->pend[i].state == PEND_QUEUED && memcmp(c->pend[i].op_id + 8, payload + 8, 8u) == 0) {
-            st = OPQ_PENDING; /* accepted, its `begin` line is not on the card yet */
+        if ((c->pend[i].state == PEND_QUEUED || c->pend[i].state == PEND_TAKEN) &&
+            memcmp(c->pend[i].op_id + 8, payload + 8, 8u) == 0) {
+            st = OPQ_PENDING; /* accepted, its `begin` line is not on the card yet (TAKEN: being written) */
         }
     }
     if (st != OPQ_PENDING && c->journal != NULL) {
         st = journal_query(c->journal, payload, &result);
     }
+    plat_unlock();
     out[0] = (uint8_t)st;
     if (st == JOP_DONE_ERR) {
         wr_u16(out + 1, result);
@@ -120,14 +127,24 @@ int cmd_op_query(Session *s, const ProtoHeader *h, const uint8_t *payload)
 
 /* ---- REBOOT (PLAN 4.8) ---------------------------------------------------------------------------------------------- */
 
+static int bulk_is_running(const CmdCtx *c)
+{
+    int r;
+    plat_lock(); /* N11 / B1: the bulk layer sets it on the worker */
+    r = c->link.bulk_running;
+    plat_unlock();
+    return r;
+}
+
 /* The refusals that change nothing: BUSY during a bulk job (always), RUNNING_TITLE while an application runs unless force.
- * Run when the command is accepted and again when the worker takes it. 0, or the ERR code (detail in *detail). */
+ * The accept (mcp_net) checks only the bulk job, which is memory (S2: no PM/FS lookup on mcp_net); the worker runs this
+ * whole check when it takes the command. 0, or the ERR code (detail in *detail). */
 static unsigned reboot_refusal(const CmdCtx *c, unsigned flags, uint32_t *detail)
 {
     uint64_t tid = 0;
     int rc;
     *detail = 0u;
-    if (c->link.bulk_running) {
+    if (bulk_is_running(c)) {
         return MCP_E_BUSY;
     }
     rc = plat_running_title(&tid);
@@ -136,7 +153,7 @@ static unsigned reboot_refusal(const CmdCtx *c, unsigned flags, uint32_t *detail
         return MCP_E_IO; /* never guess what runs */
     }
     if (tid != 0u && (flags & REBOOT_FORCE) == 0u) {
-        *detail = (uint32_t)tid;
+        *detail = 0u; /* S8: the code alone says an application runs; its title id never leaves the console */
         return MCP_E_RUNNING_TITLE;
     }
     return 0u;
@@ -145,8 +162,6 @@ static unsigned reboot_refusal(const CmdCtx *c, unsigned flags, uint32_t *detail
 /* payload: op_id(16), u8 flags (bit 0 force). */
 int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
-    uint32_t detail;
-    unsigned code;
     if (s == NULL || h == NULL || s->cmd == NULL || payload == NULL) {
         return 1;
     }
@@ -157,9 +172,8 @@ int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload)
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
         return 1;
     }
-    code = reboot_refusal(s->cmd, payload[16], &detail);
-    if (code != 0u) {
-        return (session_err(s, code, detail) != 0) ? 1 : 0;
+    if (bulk_is_running(s->cmd)) { /* memory only; the title check is the worker's (S2) */
+        return (session_err(s, MCP_E_BUSY, 0u) != 0) ? 1 : 0;
     }
     return cmd_s_accept(s, h, payload, JOB_OTHER, payload[16], 0u);
 }
@@ -188,6 +202,7 @@ static void run_self_remove(CmdCtx *c, CmdPend *p)
 {
     PlatStat st;
     int rc;
+    int deleted_old = 0;
     rc = plat_fs_stat(SELF_REMOVE_CXI, &st);
     if (rc != PLAT_OK) {
         cmd_pend_err(p, (rc == PLAT_E_NOENT) ? MCP_E_NOT_FOUND : MCP_E_IO, (uint32_t)rc);
@@ -200,13 +215,16 @@ static void run_self_remove(CmdCtx *c, CmdPend *p)
             return;
         }
         rc = plat_fs_delete(SELF_REMOVE_OFF);
+        deleted_old = (rc == PLAT_OK);
     }
     if (rc != PLAT_OK && rc != PLAT_E_NOENT) {
         cmd_pend_err(p, MCP_E_IO, (uint32_t)rc);
         return;
     }
-    if (cmd_journal_step(c, p, JSTEP_SWAP) != JOURNAL_OK) {
-        cmd_pend_err(p, MCP_E_JOURNAL, 0u);
+    rc = cmd_journal_step(c, p, JSTEP_SWAP);
+    if (rc != JOURNAL_OK) {
+        /* S10: the old .off may be gone already (deleted above): the reply must not say "nothing changed" */
+        cmd_pend_err(p, deleted_old ? MCP_E_IO : MCP_E_JOURNAL, (uint32_t)(-rc));
         return;
     }
     rc = plat_fs_rename(SELF_REMOVE_CXI, SELF_REMOVE_OFF);
@@ -253,6 +271,7 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
 static void start_fake_job(CmdCtx *c, CmdPend *p)
 {
     uint32_t now = plat_now_ms();
+    plat_lock(); /* B1: STATUS, PROGRESS and the hold mask read these */
     memset(&c->job, 0, sizeof c->job);
     c->job.active = 1;
     c->job.kind = p->kind;
@@ -262,6 +281,7 @@ static void start_fake_job(CmdCtx *c, CmdPend *p)
     c->job.end_ms = now + p->arg32 * 1000u;
     c->job.total = p->arg32;
     c->link.bulk_running = 1; /* the fake stands for a bulk job: a sleep hold reason, REBOOT says BUSY */
+    plat_unlock();
 }
 
 void cmd_job_tick(CmdCtx *c, CmdPend *p, int *finished)
@@ -270,14 +290,18 @@ void cmd_job_tick(CmdCtx *c, CmdPend *p, int *finished)
     uint32_t el = now - c->job.start_ms;
     *finished = 0;
     if ((int32_t)(now - c->job.end_ms) >= 0) {
+        plat_lock();
         c->job.active = 0;
         c->link.bulk_running = 0;
+        plat_unlock();
         cmd_pend_ok(p, NULL, 0u);
         *finished = 1;
         return;
     }
+    plat_lock();
     c->job.done = el / 1000u;
     c->job.call_start_ms = (p->arg8 == SELFTEST_FAKE_HASH) ? (now - el % 1000u) : c->job.start_ms;
+    plat_unlock();
 }
 
 /* ---- the worker's entry points ---------------------------------------------------------------------------------- */

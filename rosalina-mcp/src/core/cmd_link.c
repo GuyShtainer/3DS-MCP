@@ -51,7 +51,7 @@ int cmd_arm(Session *s, const ProtoHeader *h, const uint8_t *payload, int disarm
         return 1;
     }
     if (!disarm && !s->cmd->link.control_addr_ok) { /* the filter needs the control connection's address */
-        return reply_err(s, MCP_E_IO, (uint32_t)PLAT_E_IO);
+        return reply_err(s, MCP_E_BUSY, 1u); /* N2: a refusal, nothing changed; detail 1 = no control address */
     }
     return cmd_s_accept(s, h, payload, JOB_OTHER, (uint8_t)bits, s->cmd->link.control_addr);
 }
@@ -99,8 +99,11 @@ int cmd_post_link(CmdCtx *c, CmdPend *p)
     (void)plat_disarm(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER, &r); /* only what the link armed; NOSYS before M5 is fine */
     rc = plat_net_release(p->arg32);
     if (rc == PLAT_OK) {
+        uint32_t until = plat_now_ms() + p->arg32 * 60000u;
+        plat_lock(); /* B1: mcp_net reads the release time */
         c->link.release_on = 1;
-        c->link.release_until_ms = plat_now_ms() + p->arg32 * 60000u;
+        c->link.release_until_ms = until;
+        plat_unlock();
     }
     cmd_journal_done(c, p, (rc == PLAT_OK) ? 0u : (unsigned)MCP_E_IO);
     return rc;
@@ -121,6 +124,9 @@ int cmd_quiet(Session *s, const ProtoHeader *h, const uint8_t *payload)
     }
     l = &s->cmd->link;
     ms = rd_u32(payload);
+    if (ms > QUIET_MAX_MS) { /* N1: the signed due() would read a deadline over 2^31 ms as passed */
+        return reply_err(s, MCP_E_TOO_BIG, ms);
+    }
     rc = plat_quiet(ms);
     if (rc != PLAT_OK) {
         return reply_err(s, MCP_E_IO, (uint32_t)rc);

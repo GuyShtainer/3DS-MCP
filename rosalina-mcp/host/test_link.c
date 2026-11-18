@@ -36,6 +36,7 @@ static void world(int have_key)
     px.have_key = have_key;
     tm_key(px.key);
     cmd_init(&g_c, 3u, 17u, 1024u * 1024u, px.now_ms);
+    g_c.allow_no_journal = 1; /* S7: these tests run S commands without a journal */
     for (i = 0; i < NS; i++) {
         memset(&g_s[i], 0, sizeof g_s[i]);
         mac_init(&g_m[i]);
@@ -139,6 +140,15 @@ static void test_wrong_key_and_frames(void)
     expect(n == 1 && err_of(&f[0]) == MCP_E_BAD_FRAME && closed, "sequence repeated: BAD_FRAME and close");
 }
 
+static uint8_t g_pl[64];
+
+static size_t with_op(const uint8_t *args, size_t n)
+{
+    memset(g_pl, 0xC3, 16u); /* a throwaway op id: M1b-2 checks it, this slice skips it */
+    memcpy(g_pl + 16, args, n);
+    return 16u + n;
+}
+
 static void test_roles_and_connections(void)
 {
     RFrame f[4];
@@ -178,24 +188,79 @@ static void test_roles_and_connections(void)
     session_wipe(&g_s[1]);
     expect(g_c.link.conns == 2u, "wipe twice counts once");
     expect(admit(3) == 0, "a slot is free again");
-    /* a second connection for a role that is taken: BUSY, the holder is untouched */
+    /* S5: a connection that completes AUTH for a role that is taken replaces the older holder */
     world(1);
+    g_c.auto_worker = 0; /* the command stays queued until a worker step */
+    px.arm_enabled = 1;
+    px.peer_addr[PX_CONNS + 0] = 0x0A00002Au;
     expect(open_role(0, 1u) == 0, "control");
+    {
+        uint8_t bits = 1;
+        size_t pl = with_op(&bits, 1u);
+        int qs = 0;
+        unsigned u;
+        expect(mac_feed(&g_m[0], g_s[0].conn, CMD_T_ARM, 0, g_pl, pl) == 0, "feed ARM");
+        (void)session_pump(&g_s[0]); /* queued, the worker has not run */
+        for (u = 0; u < 8u; u++) {
+            qs += (g_c.pend[u].state == PEND_QUEUED) ? 1 : 0;
+        }
+        expect(qs == 1, "A has a queued command");
+    }
     expect(admit(1) == 0, "second admitted");
     {
         int step = 0;
-        expect(loop_open(&g_s[1], &g_m[1], 1u, &step) == -1 && step == 2, "second control: refused at AUTH");
+        int k;
+        unsigned u;
+        int left = 0;
+        expect(loop_open(&g_s[1], &g_m[1], 1u, &step) == 0, "second control: admitted at AUTH, it replaces the first");
+        expect(g_c.link.role_taken[1] == 1u && g_s[1].holds_role == 1 && g_s[0].holds_role == 0, "the second holds the role, the first does not");
+        for (u = 0; u < 8u; u++) {
+            left += (g_c.pend[u].state != PEND_FREE) ? 1 : 0;
+        }
+        expect(left == 0, "the replaced holder's queued command was removed (cmd_session_gone)");
+        expect(g_c.link.conns == 1u, "the old connection no longer counts");
+        k = session_pump(&g_s[0]);
+        expect(k == 1, "the next pump of the replaced connection ends it");
     }
-    expect(g_c.link.role_taken[1] == 1u && g_s[1].holds_role == 0, "the second holds no role");
-    n = xchg(0, PT_PING, NULL, 0, f, 4, &closed);
-    expect(n == 1 && f[0].h.type == PT_OK && !closed, "the holder is untouched");
+    n = xchg(1, PT_PING, NULL, 0, f, 4, &closed);
+    expect(n == 1 && f[0].h.type == PT_OK && !closed, "the new holder works");
     session_wipe(&g_s[0]);
+    expect(g_c.link.role_taken[1] == 1u, "wiping the replaced one does not free the new holder's role");
+    session_wipe(&g_s[1]);
     expect(g_c.link.role_taken[1] == 0u, "the role is free after the holder ends");
     expect(admit(2) == 0 && loop_open(&g_s[2], &g_m[2], 1u, &i) == 0, "a new control connection can take it");
 }
 
+/* S4: all three slots in use and one has not finished AUTH: the oldest such connection is closed to make room. */
+static void test_preauth_eviction(void)
+{
+    int closed;
+    RFrame f[4];
+    int n;
+    world(1);
+    expect(admit(0) == 0, "pre-auth 0");
+    px.now_ms += 1000u;
+    expect(admit(1) == 0, "pre-auth 1");
+    px.now_ms += 1000u;
+    expect(admit(2) == 0, "pre-auth 2");
+    expect(g_c.link.conns == 3u, "three in use");
+    expect(session_open(&g_s[3], PX_LOOP_BASE + 3, &g_c) == 2, "a fourth: full, but one is pre-auth: 2");
+    expect(session_oldest_preauth(&g_c) == &g_s[0], "the oldest pre-auth is connection 0");
+    session_wipe(&g_s[0]);
+    memset(&g_s[0], 0, sizeof g_s[0]);
+    expect(g_c.link.conns == 2u, "closing it frees the slot");
+    mac_init(&g_m[3]);
+    expect(session_open(&g_s[3], PX_LOOP_BASE + 3, &g_c) == 0, "the fourth is admitted");
+    {
+        int step = 0;
+        expect(loop_open(&g_s[3], &g_m[3], 1u, &step) == 0, "and it completes HELLO and AUTH");
+    }
+    n = xchg(3, PT_PING, NULL, 0, f, 4, &closed);
+    expect(n == 1 && f[0].h.type == PT_OK, "the fourth works");
+    /* now 1 and 2 are still pre-auth and the oldest is 1 */
+    expect(session_oldest_preauth(&g_c) == &g_s[1], "the next oldest is connection 1");
+}
 
-/* The second BUSY reply as the Mac reads it: the ERR comes untagged, before AUTH_R. */
 static void test_busy_reply_bytes(void)
 {
     RFrame f[4];
@@ -221,7 +286,8 @@ static void test_busy_reply_bytes(void)
     (void)hmac_final(&c, mac);
     memcpy(auth + 17, mac, 32u);
     n = xchg(1, PT_AUTH, auth, sizeof auth, f, 4, &closed);
-    expect(n == 1 && err_of(&f[0]) == MCP_E_BUSY && rd_u32(f[0].p + 2) == 1u && closed, "role taken: ERR BUSY and close, no AUTH_R");
+    expect(n == 1 && f[0].h.type == PT_AUTH_R && !closed, "S5: role taken: the newer connection replaces it, AUTH_R follows");
+    expect(g_s[0].holds_role == 0 && g_s[1].holds_role == 1, "roles moved");
     /* the other two roles are still free for a Mac with the key */
     expect(open_role(2, 2u) == 0, "bulk is free");
 }
@@ -529,15 +595,6 @@ static void test_pair_replaces(void)
 
 /* ---- QUIET, KEEP_AWAKE, NET_RELEASE, ARM, DISARM ----------------------------------------------------------------- */
 
-static uint8_t g_pl[64];
-
-static size_t with_op(const uint8_t *args, size_t n)
-{
-    memset(g_pl, 0xC3, 16u); /* a throwaway op id: M1b-2 checks it, this slice skips it */
-    memcpy(g_pl + 16, args, n);
-    return 16u + n;
-}
-
 static void test_link_commands(void)
 {
     RFrame f[2];
@@ -556,6 +613,12 @@ static void test_link_commands(void)
     wr_u32(a, 0u);
     n = xchg(0, CMD_T_QUIET, a, 4, f, 2, &closed);
     expect(n == 1 && f[0].h.type == PT_OK && px.quiet_ms == 0u && !g_c.link.quiet_on, "QUIET 0 ends it");
+    wr_u32(a, 3600001u);
+    n = xchg(0, CMD_T_QUIET, a, 4, f, 2, &closed);
+    expect(n == 1 && err_of(&f[0]) == MCP_E_TOO_BIG && !closed && !g_c.link.quiet_on, "N1: QUIET over 3600000 ms: TOO_BIG");
+    wr_u32(a, 3600000u);
+    n = xchg(0, CMD_T_QUIET, a, 4, f, 2, &closed);
+    expect(n == 1 && f[0].h.type == PT_OK && g_c.link.quiet_on, "QUIET 3600000: OK");
     n = xchg(0, CMD_T_QUIET, a, 3, f, 2, &closed);
     expect(n == 1 && err_of(&f[0]) == MCP_E_BAD_FRAME && closed, "QUIET of 3 bytes: BAD_FRAME and close");
     /* KEEP_AWAKE */
@@ -651,7 +714,7 @@ static void test_link_commands(void)
     a[0] = 1;
     pl = with_op(a, 1u);
     n = xchg(0, CMD_T_ARM, g_pl, pl, f, 2, &closed);
-    expect(n == 1 && err_of(&f[0]) == MCP_E_IO && px.arm_calls == 0u, "no peer address: ARM refused, plat_arm not called");
+    expect(n == 1 && err_of(&f[0]) == MCP_E_BUSY && rd_u32(f[0].p + 2) == 1u && px.arm_calls == 0u, "N2: no control address: ARM is BUSY with detail 1, plat_arm not called");
 }
 
 static void test_roles_for_commands(void)
@@ -794,6 +857,29 @@ static void sim_init(Sim *m, LinkState *l, uint32_t td_len)
 
 static LinkState g_ls;
 
+/* N3: a burst of small frames: one pump runs 64 and returns through pump_tail; the rest wait for the next pump. */
+static void test_frame_burst(void)
+{
+    static RFrame fr[80];
+    static uint8_t big[16384];
+    unsigned i;
+    size_t got;
+    int n;
+    world(1);
+    expect(open_role(0, 1u) == 0, "control");
+    for (i = 0; i < 70u; i++) {
+        expect(mac_feed(&g_m[0], g_s[0].conn, PT_PING, 0, NULL, 0u) == 0, "feed PING");
+    }
+    expect(session_pump(&g_s[0]) == 0, "one pump");
+    got = px_loop_take(g_s[0].conn, big, sizeof big);
+    n = mac_parse(&g_m[0], big, got, fr, 80u);
+    expect(n == 64, "N3: one pump answers 64 frames and goes on to pump_tail");
+    expect(session_pump(&g_s[0]) == 0, "the next pump");
+    got = px_loop_take(g_s[0].conn, big, sizeof big);
+    n = mac_parse(&g_m[0], big, got, fr, 80u);
+    expect(n == 6, "the other 6 follow");
+}
+
 static void test_hold_mask(void)
 {
     LinkState l;
@@ -821,6 +907,22 @@ static void test_hold_mask(void)
     l.keep_on = 0;
     l.control_last_ms = 0xFFFFFF00u;
     expect(link_hold_mask(&l, 0x000000FFu, 0) == HOLD_CONTROL_RECENT, "wrap-safe");
+    /* S1: only the AUTH refreshes the control hold; a control connection that PINGs every 10 s does not keep the console awake */
+    world(1);
+    expect(open_role(0, 1u) == 0, "control authenticated");
+    {
+        RFrame f[2];
+        int closed = 0;
+        unsigned t;
+        int n = 0;
+        expect(link_hold_mask(&g_c.link, px.now_ms, 0) & HOLD_CONTROL_RECENT, "just authenticated: held");
+        for (t = 0; t < 7u; t++) { /* 70 s */
+            px.now_ms += 10000u;
+            n = xchg(0, PT_PING, NULL, 0, f, 2, &closed);
+            expect(n == 1 && f[0].h.type == PT_OK && !closed, "PING answered");
+        }
+        expect(!(link_hold_mask(&g_c.link, px.now_ms, 0) & HOLD_CONTROL_RECENT), "61 s after AUTH with PINGs every 10 s: no CONTROL_RECENT");
+    }
 }
 
 static void test_sleep_holds(void)
@@ -930,6 +1032,50 @@ static void test_sleep_slow_and_races(void)
     expect(m.starts == 1u && m.listening, "allowed, but the system stayed awake: link restarts");
 }
 
+/* S6: mcp_net wakes after step 4 already answered deny: the teardown still runs, and the next query finds it down. */
+static void test_sleep_late_wake(void)
+{
+    Sim m;
+    uint32_t t0;
+    SleepOut o;
+    memset(&g_ls, 0, sizeof g_ls);
+    sim_init(&m, &g_ls, 20u);
+    t0 = m.now;
+    o = sim_event(&m, SE_QUERY);
+    expect(o.reply == SR_NONE && (o.actions & SLA_SIGNAL_NET), "query: signal mcp_net");
+    sim_run(&m, 300u);
+    o = sim_event(&m, SE_STEP4);
+    expect(o.reply == SR_DENY && m.soc && m.st.phase == SL_DENIED_TEARDOWN, "mcp_net did not wake in 300 ms: deny");
+    sim_run(&m, 100u);
+    (void)sim_event(&m, SE_NET_WOKE);
+    expect(m.teardowns == 1u && m.st.phase == SL_DENIED_TEARDOWN, "the late wake tears down, the phase stays");
+    sim_run(&m, 50u);
+    expect(!m.soc, "teardown done");
+    expect(sim_query(&m, 0) == SR_ALLOW, "a second query after the teardown: allow");
+    /* no second query: the link listens again within 11 s of the first query */
+    memset(&g_ls, 0, sizeof g_ls);
+    sim_init(&m, &g_ls, 20u);
+    t0 = m.now;
+    (void)sim_event(&m, SE_QUERY);
+    sim_run(&m, 300u);
+    (void)sim_event(&m, SE_STEP4);
+    sim_run(&m, 100u);
+    (void)sim_event(&m, SE_NET_WOKE);
+    while (m.starts == 0u && (m.now - t0) < 20000u) {
+        sim_ms(&m);
+    }
+    expect(m.starts == 1u && m.listening && (m.now - t0) <= 11000u, "no second query: START_LINK within 11 s");
+    /* a hold reason that appeared meanwhile ends the teardown instead */
+    memset(&g_ls, 0, sizeof g_ls);
+    sim_init(&m, &g_ls, 20u);
+    (void)sim_event(&m, SE_QUERY);
+    sim_run(&m, 300u);
+    (void)sim_event(&m, SE_STEP4);
+    g_ls.bulk_running = 1;
+    (void)sim_event(&m, SE_NET_WOKE);
+    expect(m.teardowns == 0u && m.stay_ups == 1u && m.st.phase == SL_IDLE, "late wake with a job: stay up");
+}
+
 static void test_sleep_deny_no_second_query(void)
 {
     Sim m;
@@ -1000,14 +1146,17 @@ int main(void)
 {
     test_wrong_key_and_frames();
     test_roles_and_connections();
+    test_preauth_eviction();
     test_busy_reply_bytes();
     test_pairing();
     test_pair_replaces();
     test_link_commands();
     test_roles_for_commands();
     test_hold_mask();
+    test_frame_burst();
     test_sleep_holds();
     test_sleep_slow_and_races();
+    test_sleep_late_wake();
     test_sleep_deny_no_second_query();
     test_sleep_edges();
     if (g_failed != 0) {

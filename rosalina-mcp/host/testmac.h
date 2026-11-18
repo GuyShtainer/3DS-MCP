@@ -232,6 +232,7 @@ static inline int loop_world(Session *s, CmdCtx *c, MacSide *m, unsigned role)
     px.have_key = 1;
     tm_key(px.key);
     cmd_init(c, 3u, 17u, 1024u * 1024u, px.now_ms);
+    c->allow_no_journal = 1; /* S7: these tests run S commands without a journal */
     session_init(s, PX_LOOP_BASE, c);
     mac_init(m);
     return loop_open(s, m, role, &step);

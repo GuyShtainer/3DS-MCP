@@ -49,6 +49,7 @@ void session_init(Session *s, int conn, struct CmdCtx *cmd)
 void session_wipe(Session *s)
 {
     LinkState *l;
+    unsigned k;
     if (s == NULL) {
         return;
     }
@@ -64,6 +65,11 @@ void session_wipe(Session *s)
         }
         if (s->counted && l->conns > 0u) {
             l->conns--;
+        }
+        for (k = 0; k < LINK_MAX_CONNS; k++) {
+            if (l->sess[k] == s) {
+                l->sess[k] = NULL;
+            }
         }
     }
     s->holds_role = 0;
@@ -119,18 +125,46 @@ static void send_busy(int conn)
     }
 }
 
+Session *session_oldest_preauth(const struct CmdCtx *cmd)
+{
+    Session *best = NULL;
+    uint32_t now = plat_now_ms();
+    unsigned k;
+    if (cmd == NULL) {
+        return NULL;
+    }
+    for (k = 0; k < LINK_MAX_CONNS; k++) {
+        Session *v = cmd->link.sess[k];
+        if (v != NULL && v->counted && !v->evicted && v->state != SESS_AUTHED &&
+            (best == NULL || (uint32_t)(now - v->start_ms) > (uint32_t)(now - best->start_ms))) {
+            best = v;
+        }
+    }
+    return best;
+}
+
 int session_open(Session *s, int conn, struct CmdCtx *cmd)
 {
+    unsigned k;
     if (s == NULL || cmd == NULL) {
         return 1;
     }
     if (cmd->link.conns >= LINK_MAX_CONNS) {
+        if (session_oldest_preauth(cmd) != NULL) {
+            return 2; /* S4: full, but one has not finished AUTH: the glue closes and wipes it, then asks again */
+        }
         send_busy(conn);
         return 1;
     }
     session_init(s, conn, cmd);
     s->counted = 1;
     cmd->link.conns++;
+    for (k = 0; k < LINK_MAX_CONNS; k++) {
+        if (cmd->link.sess[k] == NULL) {
+            cmd->link.sess[k] = s;
+            break;
+        }
+    }
     return 0;
 }
 
@@ -246,8 +280,24 @@ static int claim_role(Session *s, uint8_t role)
     if (l == NULL) {
         return 0;
     }
-    if (role < MCP_ROLE_CONTROL || role > MCP_ROLE_STREAM || l->role_taken[role] != 0u) {
+    if (role < MCP_ROLE_CONTROL || role > MCP_ROLE_STREAM) {
         return 1;
+    }
+    if (l->role_taken[role] != 0u) {
+        /* S5: AUTH has proven the key, so the newer connection replaces the older holder (a Mac that came back with a new
+         * socket while the console still holds the dead one). The old one is closed as if it had dropped: session_wipe
+         * removes its queued command (a running one finishes, its reply is dropped); the glue's next pump of it ends it. */
+        unsigned k;
+        for (k = 0; k < LINK_MAX_CONNS; k++) {
+            Session *v = l->sess[k];
+            if (v != NULL && v != s && v->holds_role && v->role == role) {
+                v->evicted = 1;
+                session_wipe(v);
+            }
+        }
+        if (l->role_taken[role] != 0u) {
+            return 1; /* a holder the registry does not know (a session made by session_init): the old rule */
+        }
     }
     l->role_taken[role] = 1u;
     s->holds_role = 1;
@@ -506,9 +556,9 @@ static int on_frame(Session *s, const ProtoHeader *h, const uint8_t *p)
             return fail_close(s, MCP_E_BAD_FRAME, h->type);
         }
     }
-    if (s->role == MCP_ROLE_CONTROL && lk(s) != NULL) {
-        lk(s)->control_last_ms = plat_now_ms(); /* a live control session holds the console awake (PLAN 4.5) */
-    }
+    /* S1: no refresh of control_last_ms here. The sleep hold is "a control connection was AUTHENTICATED in the last 60 s"
+     * (PLAN 4.5 step 1; claim_role sets it). A Mac that PINGs for hours must not keep a closed lid awake: KEEP_AWAKE is
+     * the way to stay awake on purpose. */
     switch (h->type) {
     case PT_HELLO:
     case PT_AUTH:
@@ -595,8 +645,9 @@ static int pump_tail(Session *s)
 int session_pump(Session *s)
 {
     unsigned frames = 0;
-    if (s == NULL) {
-        return 1;
+    int full = 0;
+    if (s == NULL || s->evicted) {
+        return 1; /* S4 / S5: this connection was closed by the console; the glue closes the socket and wipes */
     }
     if (s->state == SESS_AUTHED && lk(s) != NULL && s->key_gen != lk(s)->key_gen) {
         return 1; /* pairing replaced the key: this session was made under the old one */
@@ -620,7 +671,8 @@ int session_pump(Session *s)
         }
         for (;;) {
             if (frames >= FRAMES_PER_PUMP) {
-                return 0;
+                full = 1; /* N3: go on to pump_tail, so a burst of small frames cannot hold back a reply or PROGRESS */
+                break;
             }
             st = step_frame(s);
             if (st == 2) {
@@ -631,7 +683,7 @@ int session_pump(Session *s)
             }
             frames++;
         }
-        if (got == 0u) {
+        if (got == 0u || full) {
             break;
         }
     }
@@ -728,7 +780,9 @@ int sleep_step(SleepState *st, const SleepIn *in, SleepOut *out)
         on_query(st, in, out);
         break;
     case SE_NET_WOKE: /* step 3: a hold reason that appeared since step 1 (a job began) stops the teardown */
-        if (st->phase == SL_TEARDOWN) {
+        if (st->phase == SL_TEARDOWN || st->phase == SL_DENIED_TEARDOWN) {
+            /* S6: a wake after step 4 (mcp_net was slow) still tears down, keeping the phase and restart_at_ms so step 4a
+             * brings the link back if no sleep follows; a hold reason that appeared meanwhile ends it. */
             if (in->hold_mask != 0u) {
                 st->phase = SL_IDLE;
                 out->actions = SLA_STAY_UP;

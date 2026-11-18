@@ -121,7 +121,7 @@ static int send_frame(PxSock s, MacSide *m, uint8_t type, uint16_t flags, const 
 
 static uint8_t g_fb[1u << 16];
 
-static int handshake(PxSock s, MacSide *m, int *paired)
+static int handshake_role(PxSock s, MacSide *m, int *paired, uint8_t role)
 {
     RFrame f;
     uint8_t hello = (uint8_t)PROTO_VERSION;
@@ -135,7 +135,7 @@ static int handshake(PxSock s, MacSide *m, int *paired)
         return -1;
     }
     *paired = (rd_u16(f.p + 9) & MCP_SF_PAIRED) != 0u;
-    auth[0] = 1;
+    auth[0] = role;
     memcpy(auth + 1, TM_NM, 16u);
     (void)hmac_init(&c, k, 32u);
     (void)hmac_update(&c, (const uint8_t *)"M3-auth-v1", 10u);
@@ -159,6 +159,11 @@ static int handshake(PxSock s, MacSide *m, int *paired)
         m->keyed = 1;
     }
     return 0;
+}
+
+static int handshake(PxSock s, MacSide *m, int *paired)
+{
+    return handshake_role(s, m, paired, 1u);
 }
 
 typedef struct {
@@ -242,6 +247,89 @@ static void run_variant(const char *bin, const char *opts, unsigned scr, uint16_
     (void)PCLOSE(p);
 }
 
+/* S3: --reboot-fails: the reset call returns an error. The fake keeps listening (the glue brings the link back), the
+ * boot count is unchanged, and a second connection works. */
+static void test_reboot_fails(const char *bin)
+{
+    unsigned port = 0;
+    FILE *p = start(bin, "--max-conns 2 --reboot-fails", &port);
+    PxSock s;
+    MacSide m;
+    RFrame f;
+    int paired = 0;
+    uint8_t pl[17];
+    static uint8_t buf[PROTO_MAX_FRAME];
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    s = px_connect(port);
+    mac_init(&m);
+    expect(s != PX_NOSOCK && handshake(s, &m, &paired) == 0, "S3: first connection");
+    memset(pl, 0x5A, 16u);
+    wr_u32(pl, 7u);
+    wr_u32(pl + 4, 0u);
+    pl[16] = 1; /* force */
+    expect(send_frame(s, &m, CMD_T_REBOOT, 0, pl, sizeof pl) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+               f.h.type == PT_OK, "S3: REBOOT answers OK");
+    px_close(s);
+    s = px_connect(port);
+    mac_init(&m);
+    expect(s != PX_NOSOCK && handshake(s, &m, &paired) == 0, "S3: the fake still listens, a new connection works");
+    expect(send_frame(s, &m, PT_STATUS, 0, NULL, 0) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+               f.h.type == PT_OK && f.h.len == CMD_STATUS_LEN && rd_u32(f.p + 26) == 7u,
+           "S3: STATUS gives the same boot count (the reset failed)");
+    px_close(s);
+    if (g_failed != 0) {
+        dump_child(p);
+    }
+    (void)PCLOSE(p);
+}
+
+/* N5 and S5: several connections at once. Control and bulk side by side; a second control replaces the first. */
+static void test_many_connections(const char *bin)
+{
+    unsigned port = 0;
+    FILE *p = start(bin, "--max-conns 3", &port);
+    PxSock a;
+    PxSock b;
+    PxSock c;
+    MacSide ma;
+    MacSide mb;
+    MacSide mc;
+    RFrame f;
+    int paired = 0;
+    static uint8_t buf[PROTO_MAX_FRAME];
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    a = px_connect(port);
+    mac_init(&ma);
+    expect(a != PX_NOSOCK && handshake_role(a, &ma, &paired, 1u) == 0, "N5: control connected");
+    b = px_connect(port);
+    mac_init(&mb);
+    expect(b != PX_NOSOCK && handshake_role(b, &mb, &paired, 2u) == 0, "N5: bulk connected while control is open");
+    expect(send_frame(a, &ma, PT_PING, 0, NULL, 0) == 0 && recv_frame(a, &ma, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK,
+           "N5: control still works");
+    expect(send_frame(b, &mb, PT_PING, 0, NULL, 0) == 0 && recv_frame(b, &mb, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK,
+           "N5: bulk works");
+    c = px_connect(port);
+    mac_init(&mc);
+    expect(c != PX_NOSOCK && handshake_role(c, &mc, &paired, 1u) == 0, "S5: a second control authenticates and is admitted");
+    expect(send_frame(c, &mc, PT_PING, 0, NULL, 0) == 0 && recv_frame(c, &mc, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK,
+           "S5: the new control works");
+    expect(send_frame(a, &ma, PT_PING, 0, NULL, 0) != 0 || recv_frame(a, &ma, buf, sizeof buf, &f) != 0,
+           "S5: the replaced control was closed");
+    px_close(a);
+    px_close(b);
+    px_close(c);
+    if (g_failed != 0) {
+        dump_child(p);
+    }
+    (void)PCLOSE(p);
+}
+
 int main(int argc, char **argv)
 {
     const char *bin = (argc > 1) ? argv[1] : "build/fakeconsole";
@@ -291,6 +379,9 @@ int main(int argc, char **argv)
     run_variant(bin, "--top-addr 17FFFFFF", 1, 0, MCP_E_BAD_FB, 0, 0, "bad top address: BAD_FB");
     run_variant(bin, "--top-wide", 1, 0, 0, 384000u, 0, "wide top: 800 lines");
     run_variant(bin, "--fmt 0 --stride 1024", 2, 0, 0, 320u * 1024u, 0, "RGBA8 with a padded stride");
+
+    test_reboot_fails(bin);
+    test_many_connections(bin);
 
     if (g_failed != 0) {
         printf("test_fakeconsole: %d FAILED of %lu checks\n", g_failed, g_checks);

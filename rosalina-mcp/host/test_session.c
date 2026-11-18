@@ -35,6 +35,7 @@ static void fresh(int paired)
     px.have_key = paired;
     tm_key(px.key);
     cmd_init(&g_c, 3u, 17u, 1024u * 1024u, px.now_ms);
+    g_c.allow_no_journal = 1; /* S7: these tests run S commands without a journal */
     session_init(&g_s, PX_LOOP_BASE, &g_c);
     mac_init(&g_m);
 }

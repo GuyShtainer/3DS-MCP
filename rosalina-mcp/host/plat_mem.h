@@ -31,4 +31,14 @@ long plat_mem_calls(void);        /* plat_fs_* calls made since the last reset o
 void plat_mem_power_back(void);   /* the next boot: handles dead, unflushed data lost, failure disarmed, counter 0 */
 int plat_mem_open_handles(void);
 
+/* B1 test hooks. The hook runs callback cb(arg) inside the nth plat_fs_write from now (n = 1: the next one), once, with
+ * no lock held: the moment the worker is blocked on the card and mcp_net runs. plat_mem_reset clears it. */
+typedef void (*PlatMemHook)(void *arg);
+void plat_mem_on_write(long n, PlatMemHook cb, void *arg);
+/* The lock of plat.h (plat_lock): 1 while this thread holds it; how often it was taken; the contract check other host
+ * files call at the top of a plat_* function (aborts when the lock is held). */
+int plat_mem_lock_held(void);
+long plat_mem_lock_takes(void);
+void plat_mem_nolock(const char *what);
+
 #endif

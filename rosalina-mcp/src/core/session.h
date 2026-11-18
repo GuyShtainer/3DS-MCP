@@ -69,15 +69,17 @@ struct CmdCtx;
 #define PAIR_MAX_WRONG 3u             /* ... or 3 wrong attempts, then a new code */
 #define KEEP_AWAKE_MAX_MIN 30u        /* per call; it expires 30 minutes after the last renewal */
 #define NET_RELEASE_MAX_MIN 60u
-#define CONTROL_RECENT_MS 60000u      /* a control frame in the last 60 s is a sleep hold reason (PLAN 4.5) */
+#define QUIET_MAX_MS 3600000u         /* one hour; more is ERR TOO_BIG (N1) */
+#define CONTROL_RECENT_MS 60000u      /* a control authentication in the last 60 s is a sleep hold reason (PLAN 4.5; S1) */
 
 typedef struct LinkState {
     uint8_t conns;                    /* sessions admitted by session_open and not yet wiped */
+    struct Session *sess[LINK_MAX_CONNS]; /* the admitted sessions (S4: pre-auth eviction; S5: role replacement) */
     uint8_t role_taken[4];            /* index = role 1..3 */
     int control_addr_ok;
     uint32_t control_addr;            /* IPv4 of the control connection: the filter address of ARM */
     int control_seen;
-    uint32_t control_last_ms;         /* last control authentication or control frame */
+    uint32_t control_last_ms;         /* last control authentication (frames do not refresh it, S1) */
     uint32_t key_gen;                 /* bumped when pairing replaces the key: older sessions end */
     int code_active;                  /* a code is on the page (the glue opened it) */
     char code[PAIR_CODE_LEN];
@@ -106,6 +108,7 @@ typedef struct Session {
     uint8_t np[16]; /* the console's pairing nonce, while state is SESS_PAIRING */
     int counted;    /* admitted by session_open: session_wipe gives the slot back */
     int holds_role; /* this session holds link.role_taken[role] */
+    int evicted;    /* S4 / S5: the console closed this connection; session_pump returns 1, the glue closes and wipes */
     uint32_t key_gen;
     uint32_t serial; /* M1b-2: names this connection in the pending list; 0 = none (never initialised or wiped) */
     uint32_t last_progress_ms;
@@ -148,10 +151,18 @@ static inline uint64_t rd_u64(const uint8_t *p)
     return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32);
 }
 
-/* The glue's way in: admits a connection (at most LINK_MAX_CONNS at once). On a fourth it sends an untagged ERR BUSY on
- * conn, initialises nothing and returns 1 (the caller closes the socket). Otherwise it is session_init and a slot is held
- * until session_wipe; returns 0. */
+/* The glue's way in: admits a connection (at most LINK_MAX_CONNS at once). Otherwise it is session_init and a slot is held
+ * until session_wipe; returns 0. When all slots are in use:
+ *  - and every session has finished AUTH: it sends an untagged ERR BUSY on conn, initialises nothing, returns 1 (the caller
+ *    closes the socket);
+ *  - and one has not (S4: any LAN host can open three silent connections): nothing is sent, nothing admitted, it returns 2.
+ *    The glue then takes session_oldest_preauth(), closes that socket, calls session_wipe on it, and calls session_open
+ *    again (it may reuse the wiped Session). BUSY is thus sent only when all three are authenticated.
+ * S5: a connection that completes AUTH for a role that is taken replaces the older holder: the older Session gets
+ * `evicted` (and is wiped); its next session_pump returns 1 and the glue closes the socket and wipes it again (harmless). */
 int session_open(Session *s, int conn, struct CmdCtx *cmd);
+/* The admitted session with the oldest start that has not finished AUTH (state not SESS_AUTHED), or NULL. */
+Session *session_oldest_preauth(const struct CmdCtx *cmd);
 
 /* Pairing by code (PROTOCOL.md 3.2, PLAN 8.3). The page calls link_code_new when it opens (or when the code must be
  * replaced), link_code_clear when it closes. link_code_new returns 0 and fills text (PAIR_CODE_LEN characters, no
@@ -189,7 +200,7 @@ typedef enum { SR_NONE = 0, SR_ALLOW, SR_DENY } SleepReply;
 #define HOLD_INPUT_DEBUGGER 1u /* input or the debugger is on (the stock rule) */
 #define HOLD_BULK 2u           /* a bulk job is running */
 #define HOLD_KEEP_AWAKE 4u     /* KEEP_AWAKE is active (30 minutes after the last renewal) */
-#define HOLD_CONTROL_RECENT 8u /* a control connection was authenticated, or sent a frame, in the last 60 s */
+#define HOLD_CONTROL_RECENT 8u /* a control connection was authenticated in the last 60 s */
 
 #define SLA_SIGNAL_NET 1u   /* step 2: set sleep_wanted, signal mcp_net's wake event */
 #define SLA_WAIT_300 2u     /* step 2: wait on the handler's event for at most 300 ms, then raise SE_STEP4 */

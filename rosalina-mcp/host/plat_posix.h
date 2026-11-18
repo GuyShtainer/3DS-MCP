@@ -34,6 +34,7 @@ void px_conn_set(int conn, PxSock s);
 void px_loop_feed(int conn, const void *p, size_t n); /* bytes "from the Mac" */
 size_t px_loop_take(int conn, void *buf, size_t cap); /* bytes the console sent so far; removes them */
 size_t px_loop_pending(int conn);
+void px_loop_reset(int conn);                          /* a fresh loopback for a new connection (the old one must be unused) */
 void px_loop_close(int conn);                         /* the peer closed: recv says CLOSED after the bytes */
 
 /* ---- the fake console's world ---- */

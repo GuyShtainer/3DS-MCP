@@ -2,10 +2,72 @@
  * In-memory implementation of src/core/plat.h for the host tests. Host only: uses malloc. */
 #include "plat_mem.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef MCP_HOST_THREADS
+#include <pthread.h>
+#endif
 
 #include "../src/core/plat.h"
+
+/* ---- plat_lock (B1): one non-recursive process-wide lock. A real mutex only in the threaded build (make tsan); in the
+ * normal build the tests run both "threads" in one, so it is a depth counter. Either way a thread that calls any other
+ * plat_* function while holding it (except plat_now_ms) is a contract break and ends the test run. ---- */
+#ifdef MCP_HOST_THREADS
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static _Thread_local int t_lock_depth;
+static long g_lock_takes;
+
+void plat_lock(void)
+{
+    if (t_lock_depth != 0) {
+        fprintf(stderr, "plat_lock: taken twice by one thread (the lock is not recursive)\n");
+        abort();
+    }
+#ifdef MCP_HOST_THREADS
+    (void)pthread_mutex_lock(&g_lock);
+#endif
+    t_lock_depth = 1;
+    g_lock_takes++;
+}
+
+void plat_unlock(void)
+{
+    if (t_lock_depth != 1) {
+        fprintf(stderr, "plat_unlock: not held by this thread\n");
+        abort();
+    }
+    t_lock_depth = 0;
+#ifdef MCP_HOST_THREADS
+    (void)pthread_mutex_unlock(&g_lock);
+#endif
+}
+
+int plat_mem_lock_held(void) { return t_lock_depth; }
+long plat_mem_lock_takes(void) { return g_lock_takes; }
+
+/* Called at the top of every plat_* call except plat_now_ms: holding the lock across it is a contract break. */
+void plat_mem_nolock(const char *what)
+{
+    if (t_lock_depth != 0) {
+        fprintf(stderr, "plat_lock held across %s (plat.h contract)\n", what);
+        abort();
+    }
+}
+
+/* ---- the FS-write hook (B1 test): runs a callback inside the Nth plat_fs_write from now ---- */
+static long g_hook_n;
+static PlatMemHook g_hook_cb;
+static void *g_hook_arg;
+
+void plat_mem_on_write(long n, PlatMemHook cb, void *arg)
+{
+    g_hook_n = n;
+    g_hook_cb = cb;
+    g_hook_arg = arg;
+}
 
 #define MAX_NODES 160
 #define MAX_HANDLES 8
@@ -118,6 +180,7 @@ static void free_node(int i)
 /* Counts the call and says whether it must fail now. */
 static int fails(void)
 {
+    plat_mem_nolock("an FS call");
     g_calls++;
     return (g_fail_after >= 0 && g_calls > g_fail_after) || (g_fail_once >= 0 && g_calls == g_fail_once + 1);
 }
@@ -227,6 +290,11 @@ static int grow(Handle *h, size_t want)
 
 int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
 {
+    if (g_hook_cb != NULL && --g_hook_n <= 0) {
+        PlatMemHook cb = g_hook_cb;
+        g_hook_cb = NULL;
+        cb(g_hook_arg); /* the other thread's moment: no lock is held here */
+    }
     if (fails()) {
         return PLAT_E_IO;
     }
@@ -440,6 +508,7 @@ void plat_mem_reset(void)
         }
     }
     g_calls = 0;
+    g_hook_cb = NULL;
     g_fail_after = -1;
     g_fail_once = -1;
     g_tear = -1;
