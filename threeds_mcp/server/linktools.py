@@ -22,8 +22,11 @@ from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0)  # the command, up to 120 s for the link to return, STATUS reads
-SETTLE_MARGIN_S = 5.0  # kept back from the gate's time when it is handed to the link as ``budget_s``
-TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0)  # silence before the loss, the reconnect, the resend's silence, a margin
+# Kept back from the gate's time when it is handed to the link as ``budget_s``: one slow connect (connect timeout plus two
+# handshake reads), one reply read after the last deadline check, and one poll (review M9 re-check R-S5).
+SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
+# silence before the loss, the reconnect, the resend's silence, a margin, and the settle margin above
+TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0 + SETTLE_MARGIN_S)
 NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; the link stops settling at the budget (UNKNOWN no_reconnect_in_budget), because the gate cannot cut a worker thread
 PREFLIGHT_BUDGET = ToolBudget.of(30.0)
 PREFLIGHT_MIN_BATTERY_PCT = 30
@@ -54,22 +57,29 @@ def preflight_problems(status: frames.Status) -> list[str]:
         problems.append("link_inert: the fork reports that it is inert")
     if status.state_flags & STATE_PAUSED:
         problems.append("link_paused: the fork paused after a failed start")
-    if status.battery_pct is None:
-        if status.has_tail:
-            problems.append("battery_unreadable: the console could not read the battery")
-        else:
-            problems.append("battery_not_reported: this fork build does not report battery yet")
-    elif status.battery_pct >= PREFLIGHT_MIN_BATTERY_PCT or status.charger:
-        pass  # enough charge, or on the charger
-    elif status.charger is None:
-        problems.append(f"battery_unreadable: {status.battery_pct} % and the charger state could not be read")
-    else:
-        problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {PREFLIGHT_MIN_BATTERY_PCT} % or a charger)")
-    if status.sd_free is None:
-        reason = "could not be read" if status.has_tail else "is not reported by this fork build yet"
-        problems.append(f"sd_unreadable: the SD card's free space {reason}")
-    elif status.sd_free < PREFLIGHT_MIN_SD_FREE:
+    if "battery_pct" not in status.carried:
+        problems.append("battery_not_reported: this fork build does not report battery yet")
+    elif "battery_pct" in status.unread:
+        problems.append("battery_unreadable: the console could not read the battery")
+    elif status.battery_pct is not None and status.battery_pct < PREFLIGHT_MIN_BATTERY_PCT:
+        if "charging" not in status.carried:
+            problems.append(f"charging_not_reported: battery {status.battery_pct} % and this fork build does not report charging yet")
+        elif "charging" in status.unread:
+            problems.append(f"battery_unreadable: battery {status.battery_pct} % and the charging state could not be read")
+        elif status.charging is False:
+            problems.append(f"battery_low: {status.battery_pct} % and not charging (needs {PREFLIGHT_MIN_BATTERY_PCT} % or charging)")
+    if "sd_free" not in status.carried:
+        problems.append("sd_not_reported: this fork build does not report the SD card's free space yet")
+    elif "sd_free" in status.unread:
+        problems.append("sd_unreadable: the SD card's free space could not be read")
+    elif status.sd_free is not None and status.sd_free < PREFLIGHT_MIN_SD_FREE:
         problems.append(f"sd_low: {status.sd_free // (1024 * 1024)} MB free (needs {PREFLIGHT_MIN_SD_FREE // (1024 * 1024)} MB)")
+    if status.free_system < status.floor:
+        problems.append(f"system_low: {status.free_system} bytes of system memory free, under the floor of {status.floor}")
+    if status.call_seconds > link.STALL_S:
+        problems.append(f"call_stalled: one SD or AM call has run for {status.call_seconds} s")
+    for name in status.anomalies:  # R-S4: a value outside its range is a no-go that names the field, never a dropped link
+        problems.append(f"{name}: the console sent a value outside the protocol's range")
     return problems
 
 
@@ -95,15 +105,17 @@ def build_link_tools(
         if target is None:
             return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
 
+        budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
+
         def run() -> link.Settled:
             with factory(target) as lk:
-                settled = lk.reboot(force)
+                settled = lk.reboot(force, budget_s)
                 routes.note_status(lk.last_status)
                 return settled
 
         settled = await anyio.to_thread.run_sync(run)
         result = settled_result(settled, "reboot", route="link")
-        if settled.kind is link.ResultKind.OK or settled.code in {"link_lost", "no_reconnect", "no_restart"}:
+        if settled.kind is link.ResultKind.OK or settled.code in {"link_lost", "no_reconnect", "no_restart", "no_reconnect_in_budget"}:
             routes.mark_lost("the console was told to restart")  # the next call looks for the fork again
         if result.cls is ResultClass.FAILED and settled.code == "running_title":
             result = ToolResult(result.cls, result.reason,
@@ -136,8 +148,8 @@ def build_link_tools(
         return settled_result(settled, what, route="link")
 
     async def n3ds_preflight(session: GateSession) -> ToolResult:
-        """Say go or no-go for a long run (link only, read-only on the console): battery at least 30 % or on the charger, SD
-        free at least 256 MB, the link healthy, and no latched UNKNOWN (a latch makes the gate refuse every console tool
+        """Say go or no-go for a long run (link only, read-only on the console): battery at least 30 % or charging, SD
+        free at least 256 MB, the link healthy (not inert or paused, system memory over the floor, no stalled call), and no latched UNKNOWN (a latch makes the gate refuse every console tool
         before this one runs, so reaching here proves it is clear). OK means go. REFUSED no_go lists what failed; a reading
         the console cannot give counts as a failure, since a go needs evidence."""
         decision = await routes.resolve("auto", bit=CAP_HELLO, link_only=True, tool="n3ds_preflight")
@@ -160,7 +172,7 @@ def build_link_tools(
         problems = preflight_problems(status)
         # "latched" is a constant False: the gate refuses every console tool while a latch is set (gate.py _check_status), so
         # this body never runs under one.
-        readings = {"battery_pct": status.battery_pct, "charger": status.charger, "sd_free": status.sd_free,
+        readings = {"battery_pct": status.battery_pct, "charging": status.charging, "sd_free": status.sd_free,
                     "latched": False, "route": "link"}  # fmt: skip
         if problems:
             return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems), readings)

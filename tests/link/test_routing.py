@@ -18,7 +18,7 @@ from threeds_mcp.link.detect import CAP_REBOOT, Detection, detect
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linktools import build_link_tools
 from threeds_mcp.server.results import Reason
-from threeds_mcp.server.routing import RouteTable, decide
+from threeds_mcp.server.routing import STATUS_GROUPS, RouteTable, decide
 
 KEY = bytes(range(70, 102))
 SCALE = 200.0
@@ -498,3 +498,33 @@ def test_remove_no_key_and_no_tty_send_nothing(make):
     assert _remove(console)[0] == 2  # no tty, no --yes
     assert _remove(console, is_tty=True, ask=lambda _p: "n")[0] == 2
     assert console.connections == []
+
+
+def _described(payload):
+    table = RouteTable(lambda: det(), lambda: 0.0)
+    table.refresh()
+    table.note_status(frames.decode_status(payload))
+    return table.describe()
+
+
+def test_describe_lists_what_a_72_byte_status_does_not_carry():
+    data = _described(status_payload())
+    assert data["not_reported_yet"] == list(STATUS_GROUPS)  # every group: nothing past byte 71 is carried
+    assert "battery_pct" not in data["console"]
+
+
+def test_describe_shows_carried_fields_and_hides_the_running_title():
+    from tests.link.test_frames import vector
+
+    data = _described(vector("status_ok_119"))
+    assert data["not_reported_yet"] == []
+    console = data["console"]
+    assert (console["battery_pct"], console["charging"], console["cpu_mhz"], console["delete_setting"]) == (74, True, 804, "own")
+    assert console["staged_sha4"] == "deadbeef"
+    assert "running_title" not in console and "0004000000abcdef" not in repr(data).lower()  # privacy (nit r4 is open)
+
+
+def test_describe_partial_status_names_the_missing_groups_and_the_anomalies():
+    data = _described(status_payload(tail={"battery_pct": 50, "charging": 2}, length=74))
+    assert "battery_charging" not in data["not_reported_yet"] and "sd_free" in data["not_reported_yet"] and "timers" in data["not_reported_yet"]
+    assert data["anomalies"] == ["charging_out_of_range"]

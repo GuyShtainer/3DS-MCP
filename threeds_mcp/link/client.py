@@ -421,10 +421,10 @@ class LinkClient:
         self._ok(frames.T_PING)
 
     def status(self) -> bytes:
-        """STATUS: the raw payload, 72 bytes (layout in ``cmd.h``)."""
+        """STATUS: the raw payload, 72 bytes or more (PROTOCOL.md 8.1; ``decode_status`` checks the length rules)."""
         payload = self._ok(frames.T_STATUS)
-        if len(payload) not in frames.status_lengths():
-            raise self._violation(f"STATUS is {frames.STATUS_LEN} bytes, got {len(payload)}")
+        if len(payload) < frames.STATUS_MIN_LEN:
+            raise self._violation(f"STATUS is at least {frames.STATUS_MIN_LEN} bytes, got {len(payload)}")
         return payload
 
     def status_info(self) -> frames.Status:
@@ -991,18 +991,24 @@ class Link:
             if state is frames.OpState.UNKNOWN:
                 return _unknown("op_unknown", "the console cannot say what became of REBOOT")
             if self.clock.now() + POLL_S > deadline:
+                if self._clipped(op, started):
+                    return _unknown("no_reconnect_in_budget", f"no restart within the tool's time ({op.name})")
                 return _unknown("no_restart", f"no restart within {op.reconnect_s:g} s")
             self.clock.sleep(POLL_S)
 
     # ---- the commands ----------------------------------------------------------------------------------------
-    def reboot(self, force: bool = False) -> Settled:
+    def reboot(self, force: bool = False, budget_s: float | None = None) -> Settled:
         """REBOOT. OK only once the boot count in STATUS is one higher (reconnect within 120 s); the console's own OK is
-        a promise, not a proof. ``RUNNING_TITLE`` without ``force`` while an application runs, ``BUSY`` during a bulk job."""
+        a promise, not a proof. ``RUNNING_TITLE`` without ``force`` while an application runs, ``BUSY`` during a bulk job.
+        ``budget_s`` is the time the caller has left: the settle never runs past it and ends UNKNOWN ``no_reconnect_in_budget``."""
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", "REBOOT was not sent: the tool's time is used up")
+        budget_end = None if budget_s is None else self.clock.now() + budget_s
         try:
             op_id = self.new_op_id(fresh=True)
         except LinkError as exc:
             return settle_connect_error(exc)
-        op = Op(op_id, "REBOOT", frames.T_REBOOT, reconnect_s=RECONNECT_REBOOT_S, reboot=True,
+        op = Op(op_id, "REBOOT", frames.T_REBOOT, reconnect_s=RECONNECT_REBOOT_S, reboot=True, budget_end=budget_end,
                 verify=lambda link, _ok: link._reboot_proof(op))  # fmt: skip
         return self.run(op, frames.encode_reboot(op_id, force))
 
@@ -1039,7 +1045,10 @@ class Link:
         """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply
         is settled only if the console answers again within the minutes plus 60 s, else UNKNOWN. ``budget_s`` is the time the
         caller has left: the settle never runs past it and ends UNKNOWN ``no_reconnect_in_budget`` (earlier than PROTOCOL.md
-        11, never weaker; a thread cannot be cut by the gate's deadline)."""
+        11, never weaker; a thread cannot be cut by the gate's deadline). With no budget left nothing is sent: REFUSED
+        ``no_budget`` (nit r8)."""
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", "NET_RELEASE was not sent: the tool's time is used up")
         try:
             op_id = self.new_op_id()
             body = frames.encode_net_release(op_id, minutes)
@@ -1073,14 +1082,17 @@ class Link:
         budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
         deadline = 0.0  # set at the loss: RECONNECT_S from then, cut at the budget
         lost = False
+        def silence_left() -> float:
+            return LOST_S if budget_end is None else min(LOST_S, budget_end - self.clock.now())
+
+        def no_time() -> Settled:
+            if not lost:
+                return _refused("no_budget", f"{name} was not sent: the tool's time is used up")
+            return _unknown("no_reconnect_in_budget", f"{name} lost its reply and the tool's time is used up")
+
         while True:
-            silence = LOST_S
-            if budget_end is not None:
-                silence = min(LOST_S, budget_end - self.clock.now())
-                if silence <= 0:
-                    if not lost:
-                        return _refused("no_budget", f"{name} was not sent: the tool's time is used up")
-                    return _unknown("no_reconnect_in_budget", f"{name} lost its reply and the tool's time is used up")
+            if silence_left() <= 0:
+                return no_time()
             try:
                 client = self.client()
             except ConsoleError as exc:
@@ -1097,6 +1109,9 @@ class Link:
                 if not lost:
                     return settle_connect_error(exc)
             else:
+                silence = silence_left()  # after the connect: a slow connect uses the budget (R-S5)
+                if silence <= 0:
+                    return no_time()
                 try:
                     reply = client.call_s(frame_type, body, silence_s=silence)
                 except ConsoleError as exc:
