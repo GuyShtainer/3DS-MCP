@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * The platform seam of the pure-C core: file calls only (this slice). Screens, time, random, sockets and keys are added
+ * by later slices. The console implements these in mcp_plat.c over FSUSER/FSFILE; the host tests implement them in
+ * host/plat_mem.c (an in-memory file system). Nothing in src/core may call the OS except through here.
+ *
+ * Contract for every implementer:
+ *  - paths are absolute SD paths ("/3ds-mcp/link/journal.log"), NUL-terminated, at most PLAT_PATH_MAX bytes;
+ *  - every call returns PLAT_OK (0) or a negative PLAT_E_* code; no call blocks forever;
+ *  - plat_fs_rename NEVER replaces an existing target (it returns PLAT_E_EXIST). The core never relies on a rename
+ *    onto an existing name (PLAN 6.2a): it deletes first;
+ *  - data written is durable only after plat_fs_flush or plat_fs_close of that handle.
+ */
+#ifndef MCP_PLAT_H
+#define MCP_PLAT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define PLAT_PATH_MAX 255u /* bytes of a path, without the NUL (PLAN 6.3 path form) */
+#define PLAT_NAME_MAX 255u /* bytes of one directory entry name */
+
+#define PLAT_OK 0
+#define PLAT_E_IO (-1)       /* any other failure of the card or the file system */
+#define PLAT_E_NOENT (-2)    /* path (or its parent folder) does not exist */
+#define PLAT_E_EXIST (-3)    /* target exists */
+#define PLAT_E_INVAL (-4)    /* bad argument, bad handle, or a path longer than PLAT_PATH_MAX */
+#define PLAT_E_NOSPC (-5)    /* the card is full */
+#define PLAT_E_NOTEMPTY (-6) /* delete of a folder that has entries */
+#define PLAT_E_ISDIR (-7)    /* a file call on a folder */
+
+typedef int32_t PlatFile; /* a handle; valid values are >= 0 */
+
+#define PLAT_O_READ 1u   /* read only, the file must exist */
+#define PLAT_O_RDWR 2u   /* read and write, the file must exist */
+#define PLAT_O_CREATE 4u /* with PLAT_O_RDWR: create when missing (never truncates) */
+
+typedef struct {
+    int is_dir;    /* 1 for a folder */
+    uint64_t size; /* bytes, 0 for a folder */
+} PlatStat;
+
+typedef struct {
+    char name[PLAT_NAME_MAX + 1u];
+    int is_dir;
+    uint64_t size;
+} PlatDirEnt;
+
+int plat_fs_open(const char *path, unsigned flags, PlatFile *out);
+/* Reads up to len bytes at offset off; *got = bytes read (0 at or past the end). */
+int plat_fs_read(PlatFile f, uint64_t off, void *buf, size_t len, size_t *got);
+/* Writes all len bytes at offset off (extends the file); a short write is an error. */
+int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len);
+int plat_fs_flush(PlatFile f);
+int plat_fs_set_size(PlatFile f, uint64_t size);
+/* Flushes, then releases the handle. The handle is dead afterwards even when an error is returned. */
+int plat_fs_close(PlatFile f);
+int plat_fs_delete(const char *path); /* a file, or an empty folder */
+int plat_fs_rename(const char *from, const char *to);
+int plat_fs_stat(const char *path, PlatStat *out);
+int plat_fs_mkdir(const char *path); /* PLAT_E_EXIST when it exists; the parent must exist */
+/* Entry number index of folder dir (0-based, in the card's own order). Returns 1 with *out filled, 0 when index is
+ * past the last entry, or a negative error. */
+int plat_fs_list(const char *dir, uint32_t index, PlatDirEnt *out);
+int plat_fs_free_space(uint64_t *bytes);
+
+#endif

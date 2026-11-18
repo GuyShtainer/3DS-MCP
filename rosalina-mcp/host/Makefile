@@ -17,6 +17,9 @@ TESTS := test_smoke test_sha256
 TESTS += test_hmac test_b32 test_crc32 test_proto test_ini test_lists
 BUILD := build
 
+# M1a-2: policy, journal, replace sequences
+TESTS += test_policy test_journal test_fsseq
+
 .PHONY: test clean
 test: $(addprefix $(BUILD)/,$(TESTS))
 	@for t in $(TESTS); do echo "== $$t"; $(BUILD)/$$t || exit 1; done
@@ -43,6 +46,15 @@ $(BUILD)/test_ini: test_ini.c ../src/core/ini.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_ini.c ../src/core/ini.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c
+
+$(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ../src/core/plat.h policy_vectors.txt | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_policy.c ../src/core/policy.c
+
+$(BUILD)/test_journal: test_journal.c ../src/core/journal.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_journal.c ../src/core/journal.c plat_mem.c
+
+$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c plat_mem.c
 
 $(BUILD):
 	mkdir -p $@

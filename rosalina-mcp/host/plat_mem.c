@@ -1,0 +1,507 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * In-memory implementation of src/core/plat.h for the host tests. Host only: uses malloc. */
+#include "plat_mem.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/core/plat.h"
+
+#define MAX_NODES 160
+#define MAX_HANDLES 8
+#define MAX_FILE (4u * 1024u * 1024u)
+
+typedef struct {
+    int used;
+    int is_dir;
+    char path[PLAT_PATH_MAX + 1u];
+    uint8_t *data; /* durable bytes */
+    size_t len;
+} Node;
+
+typedef struct {
+    int used;
+    int node;
+    int writable;
+    uint8_t *vol; /* the handle's view: durable bytes plus unflushed writes */
+    size_t len;
+} Handle;
+
+static Node g_nodes[MAX_NODES];
+static Handle g_handles[MAX_HANDLES];
+static long g_calls;
+static long g_fail_after = -1;
+static long g_fail_once = -1;
+
+static unsigned char fold(unsigned char c) { return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c; }
+
+static int eq(const char *a, const char *b)
+{
+    size_t i = 0;
+    for (; a[i] != '\0' && b[i] != '\0'; i++) {
+        if (fold((unsigned char)a[i]) != fold((unsigned char)b[i])) {
+            return 0;
+        }
+    }
+    return a[i] == b[i];
+}
+
+static int find(const char *path)
+{
+    for (int i = 0; i < MAX_NODES; i++) {
+        if (g_nodes[i].used && eq(g_nodes[i].path, path)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int valid_path(const char *p) { return p != NULL && p[0] == '/' && strlen(p) <= PLAT_PATH_MAX; }
+
+/* 1 when the folder holding path exists (the root always does). */
+static int parent_exists(const char *path)
+{
+    char buf[PLAT_PATH_MAX + 1u];
+    strcpy(buf, path);
+    char *slash = strrchr(buf, '/');
+    if (slash == buf) {
+        return 1;
+    }
+    *slash = '\0';
+    int n = find(buf);
+    return n >= 0 && g_nodes[n].is_dir;
+}
+
+static int has_children(const char *dir)
+{
+    size_t n = strlen(dir);
+    for (int i = 0; i < MAX_NODES; i++) {
+        if (g_nodes[i].used && strlen(g_nodes[i].path) > n && g_nodes[i].path[n] == '/') {
+            size_t j = 0;
+            while (j < n && fold((unsigned char)g_nodes[i].path[j]) == fold((unsigned char)dir[j])) {
+                j++;
+            }
+            if (j == n) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int new_node(const char *path, int is_dir)
+{
+    for (int i = 0; i < MAX_NODES; i++) {
+        if (!g_nodes[i].used) {
+            memset(&g_nodes[i], 0, sizeof g_nodes[i]);
+            g_nodes[i].used = 1;
+            g_nodes[i].is_dir = is_dir;
+            strcpy(g_nodes[i].path, path);
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void free_node(int i)
+{
+    free(g_nodes[i].data);
+    memset(&g_nodes[i], 0, sizeof g_nodes[i]);
+}
+
+/* Counts the call and says whether it must fail now. */
+static int fails(void)
+{
+    g_calls++;
+    return (g_fail_after >= 0 && g_calls > g_fail_after) || (g_fail_once >= 0 && g_calls == g_fail_once + 1);
+}
+
+static Handle *handle_of(PlatFile f)
+{
+    return (f >= 0 && f < MAX_HANDLES && g_handles[f].used) ? &g_handles[f] : NULL;
+}
+
+static void drop_handle(Handle *h)
+{
+    free(h->vol);
+    memset(h, 0, sizeof *h);
+}
+
+static int store(Handle *h)
+{
+    Node *n = &g_nodes[h->node];
+    if (!n->used) {
+        return PLAT_E_IO;
+    }
+    uint8_t *copy = malloc(h->len + 1u);
+    if (copy == NULL) {
+        return PLAT_E_IO;
+    }
+    memcpy(copy, h->vol, h->len);
+    free(n->data);
+    n->data = copy;
+    n->len = h->len;
+    return PLAT_OK;
+}
+
+int plat_fs_open(const char *path, unsigned flags, PlatFile *out)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (!valid_path(path) || out == NULL || (flags & (PLAT_O_READ | PLAT_O_RDWR)) == 0) {
+        return PLAT_E_INVAL;
+    }
+    int n = find(path);
+    if (n < 0) {
+        if ((flags & PLAT_O_RDWR) == 0 || (flags & PLAT_O_CREATE) == 0 || !parent_exists(path)) {
+            return PLAT_E_NOENT;
+        }
+        n = new_node(path, 0);
+        if (n < 0) {
+            return PLAT_E_NOSPC;
+        }
+    }
+    if (g_nodes[n].is_dir) {
+        return PLAT_E_ISDIR;
+    }
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        if (!g_handles[i].used) {
+            g_handles[i].vol = malloc(g_nodes[n].len + 1u);
+            if (g_handles[i].vol == NULL) {
+                return PLAT_E_IO;
+            }
+            memcpy(g_handles[i].vol, g_nodes[n].data, g_nodes[n].len);
+            g_handles[i].used = 1;
+            g_handles[i].node = n;
+            g_handles[i].writable = (flags & PLAT_O_RDWR) != 0;
+            g_handles[i].len = g_nodes[n].len;
+            *out = i;
+            return PLAT_OK;
+        }
+    }
+    return PLAT_E_NOSPC;
+}
+
+int plat_fs_read(PlatFile f, uint64_t off, void *buf, size_t len, size_t *got)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    Handle *h = handle_of(f);
+    if (h == NULL || (buf == NULL && len > 0) || got == NULL) {
+        return PLAT_E_INVAL;
+    }
+    size_t n = 0;
+    if (off < h->len) {
+        n = ((uint64_t)(h->len - (size_t)off) < len) ? h->len - (size_t)off : len;
+        memcpy(buf, h->vol + off, n);
+    }
+    *got = n;
+    return PLAT_OK;
+}
+
+static int grow(Handle *h, size_t want)
+{
+    if (want > MAX_FILE) {
+        return PLAT_E_NOSPC;
+    }
+    if (want > h->len) {
+        uint8_t *p = realloc(h->vol, want + 1u);
+        if (p == NULL) {
+            return PLAT_E_IO;
+        }
+        memset(p + h->len, 0, want - h->len);
+        h->vol = p;
+        h->len = want;
+    }
+    return PLAT_OK;
+}
+
+int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    Handle *h = handle_of(f);
+    if (h == NULL || !h->writable || (buf == NULL && len > 0) || off > MAX_FILE) {
+        return PLAT_E_INVAL;
+    }
+    int rc = grow(h, (size_t)off + len);
+    if (rc == PLAT_OK && len > 0) {
+        memcpy(h->vol + off, buf, len);
+    }
+    return rc;
+}
+
+int plat_fs_flush(PlatFile f)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    Handle *h = handle_of(f);
+    if (h == NULL) {
+        return PLAT_E_INVAL;
+    }
+    return h->writable ? store(h) : PLAT_OK;
+}
+
+int plat_fs_set_size(PlatFile f, uint64_t size)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    Handle *h = handle_of(f);
+    if (h == NULL || !h->writable || size > MAX_FILE) {
+        return PLAT_E_INVAL;
+    }
+    if (size < h->len) {
+        h->len = (size_t)size;
+        return PLAT_OK;
+    }
+    return grow(h, (size_t)size);
+}
+
+int plat_fs_close(PlatFile f)
+{
+    if (fails()) {
+        Handle *dead = handle_of(f);
+        if (dead != NULL) {
+            drop_handle(dead); /* the handle is dead; unflushed bytes are lost */
+        }
+        return PLAT_E_IO;
+    }
+    Handle *h = handle_of(f);
+    if (h == NULL) {
+        return PLAT_E_INVAL;
+    }
+    int rc = h->writable ? store(h) : PLAT_OK;
+    drop_handle(h);
+    return rc;
+}
+
+int plat_fs_delete(const char *path)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (!valid_path(path)) {
+        return PLAT_E_INVAL;
+    }
+    int n = find(path);
+    if (n < 0) {
+        return PLAT_E_NOENT;
+    }
+    if (g_nodes[n].is_dir && has_children(g_nodes[n].path)) {
+        return PLAT_E_NOTEMPTY;
+    }
+    free_node(n);
+    return PLAT_OK;
+}
+
+int plat_fs_rename(const char *from, const char *to)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (!valid_path(from) || !valid_path(to)) {
+        return PLAT_E_INVAL;
+    }
+    int n = find(from);
+    if (n < 0) {
+        return PLAT_E_NOENT;
+    }
+    if (find(to) >= 0) {
+        return PLAT_E_EXIST; /* never replaces */
+    }
+    if (!parent_exists(to)) {
+        return PLAT_E_NOENT;
+    }
+    if (g_nodes[n].is_dir && has_children(g_nodes[n].path)) {
+        return PLAT_E_INVAL;
+    }
+    strcpy(g_nodes[n].path, to);
+    return PLAT_OK;
+}
+
+int plat_fs_stat(const char *path, PlatStat *out)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (!valid_path(path) || out == NULL) {
+        return PLAT_E_INVAL;
+    }
+    if (path[1] == '\0') {
+        out->is_dir = 1;
+        out->size = 0;
+        return PLAT_OK;
+    }
+    int n = find(path);
+    if (n < 0) {
+        return PLAT_E_NOENT;
+    }
+    out->is_dir = g_nodes[n].is_dir;
+    out->size = g_nodes[n].is_dir ? 0u : g_nodes[n].len;
+    return PLAT_OK;
+}
+
+int plat_fs_mkdir(const char *path)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (!valid_path(path) || path[1] == '\0') {
+        return PLAT_E_INVAL;
+    }
+    if (find(path) >= 0) {
+        return PLAT_E_EXIST;
+    }
+    if (!parent_exists(path)) {
+        return PLAT_E_NOENT;
+    }
+    return (new_node(path, 1) < 0) ? PLAT_E_NOSPC : PLAT_OK;
+}
+
+int plat_fs_list(const char *dir, uint32_t index, PlatDirEnt *out)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (!valid_path(dir) || out == NULL) {
+        return PLAT_E_INVAL;
+    }
+    size_t dn = (dir[1] == '\0') ? 0u : strlen(dir);
+    uint32_t seen = 0;
+    for (int i = 0; i < MAX_NODES; i++) {
+        const char *p = g_nodes[i].path;
+        if (!g_nodes[i].used || strlen(p) <= dn + 1u || p[dn] != '/' || strchr(p + dn + 1u, '/') != NULL) {
+            continue;
+        }
+        char head[PLAT_PATH_MAX + 1u];
+        memcpy(head, p, dn);
+        head[dn] = '\0';
+        if (dn > 0 && !eq(head, dir)) {
+            continue;
+        }
+        if (seen++ == index) {
+            strcpy(out->name, p + dn + 1u);
+            out->is_dir = g_nodes[i].is_dir;
+            out->size = g_nodes[i].len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int plat_fs_free_space(uint64_t *bytes)
+{
+    if (fails()) {
+        return PLAT_E_IO;
+    }
+    if (bytes == NULL) {
+        return PLAT_E_INVAL;
+    }
+    *bytes = 1024ull * 1024ull * 1024ull;
+    return PLAT_OK;
+}
+
+/* ---- test controls ---- */
+
+void plat_mem_reset(void)
+{
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        drop_handle(&g_handles[i]);
+    }
+    for (int i = 0; i < MAX_NODES; i++) {
+        if (g_nodes[i].used) {
+            free_node(i);
+        }
+    }
+    g_calls = 0;
+    g_fail_after = -1;
+    g_fail_once = -1;
+}
+
+void plat_mem_mkdirs(const char *path)
+{
+    char buf[PLAT_PATH_MAX + 1u];
+    strcpy(buf, path);
+    for (char *p = buf + 1; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            char keep = *p;
+            *p = '\0';
+            if (find(buf) < 0) {
+                (void)new_node(buf, 1);
+            }
+            *p = keep;
+            if (keep == '\0') {
+                break;
+            }
+        }
+    }
+}
+
+void plat_mem_put(const char *path, const void *data, size_t len)
+{
+    char dir[PLAT_PATH_MAX + 1u];
+    strcpy(dir, path);
+    char *slash = strrchr(dir, '/');
+    if (slash != dir) {
+        *slash = '\0';
+        plat_mem_mkdirs(dir);
+    }
+    int n = find(path);
+    if (n < 0) {
+        n = new_node(path, 0);
+    }
+    free(g_nodes[n].data);
+    g_nodes[n].data = malloc(len + 1u);
+    memcpy(g_nodes[n].data, data, len);
+    g_nodes[n].len = len;
+}
+
+int plat_mem_get(const char *path, uint8_t *buf, size_t cap, size_t *len)
+{
+    int n = find(path);
+    if (n < 0 || g_nodes[n].is_dir) {
+        return 0;
+    }
+    *len = g_nodes[n].len;
+    memcpy(buf, g_nodes[n].data, (g_nodes[n].len < cap) ? g_nodes[n].len : cap);
+    return 1;
+}
+
+int plat_mem_exists(const char *path) { return find(path) >= 0; }
+
+size_t plat_mem_node_count(void)
+{
+    size_t c = 0;
+    for (int i = 0; i < MAX_NODES; i++) {
+        c += (size_t)g_nodes[i].used;
+    }
+    return c;
+}
+
+void plat_mem_fail_after(long n) { g_fail_after = n; }
+void plat_mem_fail_once(long n) { g_fail_once = n; }
+long plat_mem_calls(void) { return g_calls; }
+
+void plat_mem_power_back(void)
+{
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        drop_handle(&g_handles[i]);
+    }
+    g_calls = 0;
+    g_fail_after = -1;
+    g_fail_once = -1;
+}
+
+int plat_mem_open_handles(void)
+{
+    int c = 0;
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        c += g_handles[i].used;
+    }
+    return c;
+}
