@@ -1031,6 +1031,7 @@ void McpProbe_Hold(void)
 #define AM_LIST_MAX 896u
 #define AM_PAGES 256u
 #define AM_ERR_SHORT 0xFFFF0001u /* not an AM code: a read came back short */
+#define AM_ERR_SCAN 0xFFFF0004u /* not an AM code: the ticket scan ended before the whole list was read */
 #define AM_ERR_LONG 0xFFFF0002u /* not an AM code: more titles than the scratch can list */
 #define AM_ERR_BAD_CIA 0xFFFF0003u /* not an AM code: the CIA's header does not parse */
 _Static_assert(AM_OFF_LIST + AM_LIST_MAX * 8u <= DUMMY_SIZE, "the AM scratch layout must fit in the dummy");
@@ -1200,6 +1201,12 @@ static Result am_find_ticket(u32 *count, Result *count_res, int *found)
             if (am_ids()[i] == g_am.tid)
                 *found = 1;
         skip += n;
+    }
+    if (skip < total) /* the scan ended early (the list shrank, or it is longer than the pages read): not "not found" */
+    {
+        *found = -1;
+        plog("H1a-11 am ticket scan incomplete skip=%lu total=%lu", (unsigned long)skip, (unsigned long)total);
+        return AM_ERR_SCAN;
     }
     return 0;
 }
@@ -1454,6 +1461,12 @@ void McpProbe_AmAfterBoot(void)
     if (am_enter("am-after-boot"))
     {
         am_reads(&r, "boot_start");
+        if (r.installed == 1)
+        {
+            Result d = AM_DeleteTitle(MEDIATYPE_SD, g_am.tid); /* the title goes before its ticket: never a title without one */
+            plog("H1a-11 am boot step=delete_title res=0x%08lx", (unsigned long)d);
+            am_reads(&r, "boot_title_deleted");
+        }
         if (r.title_pending == 1)
         {
             Result d = AM_DeletePendingTitle(MEDIATYPE_SD, g_am.tid);
@@ -1488,6 +1501,7 @@ void McpProbe_AmAfterBoot(void)
 #define NL_GATE_MS 900000u
 #define NL_RUNS 2u
 #define NL_JOIN_NS (3ll * 1000000000ll)
+#define NL_ERR_NONBLOCK 0xFFFF0011u /* not a service code: O_NONBLOCK did not read back on the second-session socket */
 #define NL_ERR_SLOT 0xFFFF0010u /* not a service code: no free sub-thread slot, or the thread was not created */
 
 extern s32 miniSocRefCount; /* minisoc.c: the soc's reference count (Luma3DS v13.4, not in its header) */
@@ -1591,9 +1605,8 @@ static bool nl_sess2_open(void)
 {
     g_nl.h2 = 0;
     g_nl.err = 0;
-    srvSetBlockingPolicy(true); /* a full port is an error, not a wait */
+    srvSetBlockingPolicy(true); /* a full port is an error, not a wait; Rosalina's default is true, so it stays true */
     Result res = srvGetServiceHandle(&g_nl.h2, "soc:U");
-    srvSetBlockingPolicy(false);
     plog("H1a-12 net-levers sess2 srvGetServiceHandle res=0x%08lx handle=%d (no second SOCU_Initialize)", (unsigned long)res,
          g_nl.h2 != 0 ? 1 : 0);
     return R_SUCCEEDED(res) && g_nl.h2 != 0;
@@ -1731,6 +1744,8 @@ static s32 nl_spawn_recv(void)
 }
 
 /* Only a wait result of exactly 0 frees the slot (as run_limited); otherwise the thread may still use its stack. */
+static bool g_nl_leaked; /* a receiver slot did not end: its buffer pointers still point into the arena */
+
 static void nl_join_recv(s32 slot)
 {
     if (svcWaitSynchronization(g_sub_thread[slot].handle, NL_JOIN_NS) == 0)
@@ -1741,9 +1756,12 @@ static void nl_join_recv(s32 slot)
     else
     {
         g_slot_leaked[slot] = true;
+        g_nl_leaked = true;
         plog("H1a-12 net-levers receiver slot=%ld did not end: marked leaked", (long)slot);
     }
 }
+
+static bool g_nl_nonblock; /* the last accepted socket reads back O_NONBLOCK */
 
 static void nl_client_opts(int fd, const NlStep *st)
 {
@@ -1757,6 +1775,7 @@ static void nl_client_opts(int fd, const NlStep *st)
     int before = socFcntl(fd, MINISOC_F_GETFL, 0);
     int set = socFcntl(fd, MINISOC_F_SETFL, (before >= 0 ? before : 0) | MINISOC_O_NONBLOCK);
     int after = socFcntl(fd, MINISOC_F_GETFL, 0);
+    g_nl_nonblock = after >= 0 && (after & MINISOC_O_NONBLOCK) != 0;
     plog("H1a-12 net-levers sock step=%s rcvbuf_res=%d sndbuf_res=%d setfl=%d nonblock_bit=%d", st->name, rcv, snd, set,
          (after >= 0 && (after & MINISOC_O_NONBLOCK)) ? 1 : 0);
 }
@@ -1869,6 +1888,13 @@ static void nl_run(const NlStep *st, u32 run, u32 block)
     if (accepted != 0)
     {
         plog("H1a-12 net-levers run step=%s n=%lu failed accept=%d", st->name, (unsigned long)run, accepted);
+        return;
+    }
+    if (g_nl.sess2 && !g_nl_nonblock) /* a receive with no poll would block: refuse the run, the code is recorded */
+    {
+        plog("H1a-12 net-levers run step=%s n=%lu failed code=0x%08lx nonblock_bit=0 on the second session", st->name,
+             (unsigned long)run, (unsigned long)NL_ERR_NONBLOCK);
+        (void)socClose(cfd);
         return;
     }
     Result open = sd_open(&file, NL_FILE_PATH, FS_OPEN_WRITE | FS_OPEN_CREATE);
@@ -2060,14 +2086,23 @@ void McpProbe_NetLevers(void)
     }
     plog("H1a-12 net-levers begin port=%d cut_ms=%lu total=%lu runs=%lu recv_prio=0x%x writer_prio=0x%x core=%d", NL_PORT,
          (unsigned long)NL_CUT_MS, (unsigned long)NL_TOTAL, (unsigned long)NL_RUNS, NL_RECV_PRIO, PROBE_PRIO, CORE_SYS);
+    if (g_nl_leaked)
+    {
+        plog("H1a-12 net-levers not run: an earlier receiver leaked and its arena is still mapped");
+        return;
+    }
     g_server_hold = 1;
     if (nl_map_arena())
     {
         for (u32 i = 0; i < NL_STEPS && !preTerminationRequested; i++)
             nl_step(&k_nl_steps[i], &gate_ok);
-        nl_unmap_arena();
+        if (g_nl_leaked) /* a leaked receiver may still write into it: the arena stays mapped, nothing reuses it this boot */
+            plog("H1a-12 net-levers arena kept: receiver leaked");
+        else
+            nl_unmap_arena();
     }
-    g_server_hold = 0;
+    if (!g_nl_leaked)
+        g_server_hold = 0;
     plog("H1a-12 net-levers all steps done");
 }
 
@@ -2152,6 +2187,13 @@ void McpProbe_Start(u32 index)
     g_current = index;
     if (g_probe_thread.handle != 0)
     {
+        /* g_busy drops a few instructions before the thread returns: wait for it before its stack is reused */
+        if (svcWaitSynchronization(g_probe_thread.handle, 1000000000ll) != 0)
+        {
+            plog("probe %s refused: the previous probe thread has not ended", k_probes[index].name);
+            g_busy = 0;
+            return;
+        }
         (void)svcCloseHandle(g_probe_thread.handle);
         g_probe_thread.handle = 0;
     }
