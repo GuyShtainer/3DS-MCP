@@ -101,6 +101,8 @@ do_build() {
     [ "$got" = "$MAKEROM_SHA256" ] || die "makerom.exe sha256 $got is not the pinned $MAKEROM_SHA256"
     PATH="$RM/tools-win:$PATH"; export PATH
     clear_outputs
+    # legacy names of the old script: the persistent PC staging tree must never hand them back to the Mac
+    rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json" "$OUT/stack-report.txt"
     BASE="$SM/rosalina/rosalina.cxi"
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
@@ -160,7 +162,10 @@ do_pc() {
     python3 "$PCB" --owner rosalina-mcp --tree "$ROOT" --list "$LIST" --id "rosalina-$(date +%s)" --deadline 3600 --jobs 2 \
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
         --pull 'rosalina-mcp/out/**' -- "sh rosalina-mcp/build.sh build$flags" || return $?
-    cp -R "$OUT"/pc/rosalina-mcp/out/* "$OUT/"
+    # only this mode's files: the PC tree persists and holds other modes' and legacy files
+    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt"; do
+        [ ! -f "$OUT/pc/rosalina-mcp/out/$f" ] || cp "$OUT/pc/rosalina-mcp/out/$f" "$OUT/$f"
+    done
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
     if [ "$DRILL" = 0 ]; then
         PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"

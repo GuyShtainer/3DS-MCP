@@ -671,6 +671,7 @@ void McpProbe_ServerMain(void)
     if (listener < 0)
     {
         plog("H0-9 net server socket failed %d", listener);
+        net_down();
         return;
     }
     (void)socSetsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -719,6 +720,8 @@ static void server_start(void)
     Result res = MyThread_Create(&g_server_thread, McpProbe_ServerMain, g_server_stack, SERVER_STACK, PROBE_PRIO, CORE_SYS);
     plog("H0-9 net server thread res=0x%08lx", (unsigned long)res);
     g_server_up = R_SUCCEEDED(res);
+    if (!g_server_up)
+        net_down(); /* no server thread will ever give the soc reference back */
 }
 
 /* ---- H0-6 ---- */
