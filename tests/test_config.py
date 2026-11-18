@@ -48,3 +48,23 @@ def test_ir_port(monkeypatch):
     monkeypatch.setenv(config.ENV_IR_PORT, "x")
     with pytest.raises(config.ConfigError):
         config.ir_port("127.0.0.1")
+
+
+def test_ftp_login_from_env_then_console_toml_then_none(monkeypatch):
+    assert config.read_ftp_login() is None
+    config.console_toml_path().write_text('[ftp]\nuser = "u"\npassword = "p"\n', encoding="utf-8")
+    assert config.read_ftp_login() == ("u", "p")
+    monkeypatch.setenv(config.ENV_FTP_USER, "eu")
+    monkeypatch.setenv(config.ENV_FTP_PASS, "ep")
+    assert config.read_ftp_login() == ("eu", "ep")
+
+
+def test_ftp_login_half_env_or_bad_table_is_a_config_error_without_the_secret(monkeypatch):
+    monkeypatch.setenv(config.ENV_FTP_USER, "eu")
+    with pytest.raises(config.ConfigError, match="both"):
+        config.read_ftp_login()
+    monkeypatch.delenv(config.ENV_FTP_USER)
+    config.console_toml_path().write_text('[ftp]\nuser = "u"\npassword = 5\n', encoding="utf-8")
+    with pytest.raises(config.ConfigError) as caught:
+        config.read_ftp_login()
+    assert "5" not in str(caught.value).replace("[ftp]", "")

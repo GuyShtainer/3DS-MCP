@@ -10,7 +10,11 @@ The steps, in this order, each stopping at its first failure with a one-line mes
   4. swap by delete, then rename, never a rename onto an existing name (PLAN section 6.2a);
   5. read back the three names and print each one's size and SHA-256;
   6. write the link key to `/luma/mcp/key.bin` when the card has none (PLAN section 8.3), and store the same key in
-     the server's config folder. The key is never printed.
+     the server's config folder. The key is never printed. Over `--ftp` no key is written unless `--key-over-ftp` is
+     given (the key would cross the Wi-Fi in clear; PLAN section 8.3).
+
+Before the card is touched: the Mac's key state is read (a bad key stops the install), the card must already have a
+`/luma` folder, and the size cap is the one in `pins.env`, which the manifest must agree with.
 
 `--drill` installs only the E4 drill file (magic `NCCX`, PLAN section 3.3) and writes no key; a normal install refuses
 a file with that magic.
@@ -32,6 +36,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TextIO
 
+try:
+    import fcntl
+except ImportError:  # not a POSIX host: no F_FULLFSYNC, plain fsync only
+    fcntl = None  # type: ignore[assignment]
+
 from threeds_mcp import config
 from threeds_mcp.rosalina import cxi
 
@@ -45,10 +54,15 @@ KEY_FILE = f"{KEY_DIR}/key.bin"
 LUMA_DIR = "luma"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUILD_DIR = PROJECT_ROOT / "rosalina-mcp" / "out"
+PINS_FILE = PROJECT_ROOT / "rosalina-mcp" / "pins.env"
 DRILL_FILE_NAME = "rosalina-drill.cxi"
 FTP_TIMEOUT_S = 15.0
 
 NEXT_STEPS = (
+    "With --sd, first: eject the card (diskutil eject MOUNT), put it back in the Mac, and run\n"
+    "  3ds-mcp rosalina check --sd MOUNT\n"
+    "  It compares the SHA-256 of rosalina.cxi on the card with MANIFEST.json. A remount empties the Mac's cache,\n"
+    "  so that is the real read-back. Then put the card in the console.\n"
     "After the install, Guy does three things:\n"
     "  1. With the console on and the debugger on by hand: 3ds-mcp rosalina check\n"
     "     (it says go or no-go for the pinned Luma3DS version).\n"
@@ -89,6 +103,9 @@ class Target(Protocol):
 
     def make_dir(self, path: str) -> None:
         """Create the folder `path` (its parent exists)."""
+
+    def fresh(self) -> "Target":
+        """A target on a new connection (the same object for a folder); used to report the card after a failure."""
 
 
 def visible(names: Sequence[str]) -> list[str]:
@@ -132,7 +149,7 @@ class FolderTarget:
             with open(self._path(path), "xb") as handle:
                 handle.write(data)
                 handle.flush()
-                os.fsync(handle.fileno())
+                _flush_to_device(handle.fileno())
         except OSError as exc:
             raise TargetError(f"cannot write {path}: {exc.strerror or type(exc).__name__}") from exc
 
@@ -157,34 +174,89 @@ class FolderTarget:
         except OSError as exc:
             raise TargetError(f"cannot create {path}: {exc.strerror or type(exc).__name__}") from exc
 
+    def fresh(self) -> "FolderTarget":
+        return self
+
+
+def _flush_to_device(fd: int) -> None:
+    """fsync, and on macOS `F_FULLFSYNC` where the volume supports it (plain fsync does not flush the device cache)."""
+    os.fsync(fd)
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        try:
+            fcntl.fcntl(fd, full)
+        except OSError:
+            pass  # the volume does not support it: the fsync above is all there is
+
 
 class FtpTarget:
-    """The card over FTP (the console's ftpd). `ftp` is a logged-in `ftplib.FTP` or anything with the same calls."""
+    """The card over FTP (the console's ftpd). `ftp` is a logged-in `ftplib.FTP` or anything with the same calls.
 
-    def __init__(self, ftp: ftplib.FTP) -> None:
+    Existence is decided from the parent folder's listing, never from an error reply: a name in the listing exists, a
+    name absent from a successful listing does not, and any other answer (a 5xx on a folder the server lists, a failed
+    SIZE on a listed name) stops with a `TargetError`. SIZE gives only the number. `reopen` makes a new connection.
+    """
+
+    def __init__(self, ftp: ftplib.FTP, reopen: Callable[[], ftplib.FTP] | None = None) -> None:
         self._ftp = ftp
+        self._reopen = reopen
 
     @staticmethod
     def _abs(path: str) -> str:
         return "/" + path
 
-    def listdir(self, path: str) -> list[str]:
+    def _names(self, path: str) -> list[str] | None:
+        """Raw names in the folder `path`, or None when the folder is not there (decided by its parent's listing)."""
         try:
             names = self._ftp.nlst(self._abs(path))
-        except ftplib.error_perm:
-            return []  # 550: no such folder (or an empty one, which FTP servers report the same way)
+        except ftplib.error_perm as exc:
+            if not str(exc).startswith("550") or path == "":
+                raise TargetError(f"cannot list {path or '/'}: the server answered {str(exc)[:3]}") from exc
+            parent, _, name = path.rpartition("/")
+            siblings = self._names(parent)
+            if siblings is None or name.casefold() not in {item.casefold() for item in siblings}:
+                return None
+            raise TargetError(f"cannot list {path}: the server answered 550 for a folder it lists; stopping") from exc
         except ftplib.all_errors as exc:
-            raise TargetError(f"cannot list {path}: {type(exc).__name__}") from exc
-        return sorted(visible([name.rstrip("/").rsplit("/", 1)[-1] for name in names]))
+            raise TargetError(f"cannot list {path or '/'}: {type(exc).__name__}") from exc
+        return [name.rstrip("/").rsplit("/", 1)[-1] for name in names]
+
+    def listdir(self, path: str) -> list[str]:
+        names = self._names(path)
+        return [] if names is None else sorted(visible(names))
+
+    def _lists(self, path: str) -> bool:
+        """True when the parent folder's listing shows the name `path`."""
+        parent, _, name = path.rpartition("/")
+        names = self._names(parent)
+        return names is not None and name.casefold() in {item.casefold() for item in names}
 
     def size(self, path: str) -> int | None:
+        if not self._lists(path):
+            return None
         try:
             value = self._ftp.size(self._abs(path))
-        except ftplib.error_perm:
-            return None
         except ftplib.all_errors as exc:
-            raise TargetError(f"cannot stat {path}: {type(exc).__name__}") from exc
+            raise TargetError(f"cannot stat {path}: the server lists it but SIZE failed ({type(exc).__name__})") from exc
+        if value is None:
+            raise TargetError(f"cannot stat {path}: the server lists it but gave no SIZE")
         return value
+
+    def probe(self) -> None:
+        """Refuse a server whose SIZE does not work on a name it lists (else every size check would be a guess)."""
+        names = [n for n in self._names("") or [] if not n.startswith("._")]
+        names += [f"{LUMA_DIR}/{n}" for n in visible(self._names(LUMA_DIR) or [])]
+        for name in names[:40]:
+            try:
+                if self._ftp.size(self._abs(name)) is not None:
+                    return
+            except ftplib.error_perm as exc:
+                if str(exc).startswith("550"):
+                    continue  # most likely a folder
+                raise TargetError(f"the FTP server does not answer SIZE ({str(exc)[:3]}); --ftp is refused") from exc
+            except ftplib.all_errors as exc:
+                raise TargetError(f"the FTP server failed on SIZE ({type(exc).__name__}); --ftp is refused") from exc
+        raise TargetError("cannot confirm that the FTP server answers SIZE (no file to ask about); --ftp is refused")
 
     def read(self, path: str) -> bytes:
         buffer = io.BytesIO()
@@ -222,6 +294,14 @@ class FtpTarget:
         except ftplib.all_errors as exc:
             raise TargetError(f"cannot create {path}: {type(exc).__name__}") from exc
 
+    def fresh(self) -> "FtpTarget":
+        if self._reopen is None:
+            return self
+        try:
+            return FtpTarget(self._reopen(), self._reopen)
+        except ftplib.all_errors as exc:
+            raise TargetError(f"cannot reconnect: {type(exc).__name__}") from exc
+
 
 def ensure_dir(target: Target, path: str) -> None:
     """Create `path` and its parents on the card where missing (listing first, so no error is swallowed)."""
@@ -247,8 +327,19 @@ class Build:
     drill: bool
 
 
+def pinned_cap() -> int:
+    """`SIZE_CAP` from `pins.env`: the one cap the install trusts (a `MANIFEST.json` can carry an override)."""
+    try:
+        cap = int(cxi.read_pin_values(PINS_FILE)["SIZE_CAP"], 0)
+    except (OSError, KeyError, ValueError) as exc:
+        raise InstallError(f"cannot read SIZE_CAP from {PINS_FILE.name} ({type(exc).__name__})") from exc
+    if cap <= 0:
+        raise InstallError(f"SIZE_CAP in {PINS_FILE.name} is {cap}; set the real cap first")
+    return cap
+
+
 def load_build(build_dir: Path, drill: bool) -> Build:
-    """Step 1: read the build file and check it against its manifest and the loader's header rules.
+    """Step 1: read the build file and check it against its manifest, `pins.env` and the loader's header rules.
 
     A normal install reads `rosalina.cxi` and `MANIFEST.json` and needs every `cxi.check` to pass, so a cut file, a
     padded file, a wrong title or a wrong magic (the drill's `NCCX` too) is refused. A drill install reads
@@ -265,8 +356,12 @@ def load_build(build_dir: Path, drill: bool) -> Build:
         if found != ["magic"] or cxi.parse_bytes(data).magic != cxi.MAGIC_DRILL:
             raise InstallError(f"{name} is not a drill file: it must fail the magic check only (failed: {', '.join(found) or 'none'})")
         return Build(data, sha256(data), True)
-    manifest = _read_manifest(build_dir / "MANIFEST.json")
-    cap = manifest["size_cap"]
+    manifest = read_manifest(build_dir / "MANIFEST.json")
+    cap = pinned_cap()
+    if manifest["size_cap"] != cap:
+        raise InstallError(
+            f"MANIFEST.json records size cap {manifest['size_cap']} but {PINS_FILE.name} says SIZE_CAP {cap} "
+            f"(a SIZE_CAP_OVERRIDE build?); build again with the pinned cap")
     if len(data) >= 4 and data[cxi.NCCH_MAGIC_OFFSET : cxi.NCCH_MAGIC_OFFSET + 4] == cxi.MAGIC_DRILL:
         raise InstallError(f"{name} is a drill file (magic NCCX); install it with --drill or not at all")
     found = cxi.problems_bytes(data, cap)
@@ -280,14 +375,20 @@ def load_build(build_dir: Path, drill: bool) -> Build:
     return Build(data, digest, False)
 
 
-def _read_manifest(path: Path) -> dict[str, object]:
+def read_manifest(path: Path) -> dict[str, object]:
+    """`MANIFEST.json` as a dict with a valid `size`, `size_cap` (positive ints) and `sha256`; else `InstallError`."""
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise InstallError(f"cannot read {path.name}: {type(exc).__name__}") from exc
+    if not isinstance(manifest, dict):
+        raise InstallError(f"{path.name} is not a JSON object")
     for key, kind in (("size", int), ("size_cap", int), ("sha256", str)):
-        if not isinstance(manifest.get(key), kind):
+        value = manifest.get(key)
+        if not isinstance(value, kind) or isinstance(value, bool):
             raise InstallError(f"{path.name} has no valid {key}")
+    if manifest["size"] <= 0 or manifest["size_cap"] <= 0:
+        raise InstallError(f"{path.name} has a size or size_cap that is not positive")
     if not re.fullmatch(r"[0-9a-f]{64}", manifest["sha256"]):
         raise InstallError(f"{path.name} has no valid sha256")
     return manifest
@@ -325,6 +426,20 @@ def copy_and_verify(target: Target, build: Build) -> None:
         found = cxi.problems_bytes(back, max(len(back), 1))
         if found:  # the cap is the manifest's and was checked on the local file; the card copy must pass the rest
             raise InstallError(f"read-back of {MODULE_NEW} fails the loader's checks: {', '.join(found)}")
+
+
+def already_installed(target: Target, build: Build, out: TextIO) -> bool:
+    """True when `rosalina.cxi` on the card already is this build (same size and SHA-256).
+
+    Then a stale `.new` is deleted and the copy and the swap are skipped, so a repeated install never rotates the
+    identical build into `.bak` and loses the previous one.
+    """
+    if target.size(MODULE) != len(build.data) or sha256(target.read(MODULE)) != build.sha256:
+        return False
+    if target.size(MODULE_NEW) is not None:
+        target.delete(MODULE_NEW)
+    out.write(f"{MODULE_NAME} on the card already is this build; copy and swap skipped, {MODULE_NAME}.bak kept as it is\n")
+    return True
 
 
 def swap(target: Target) -> None:
@@ -374,24 +489,47 @@ def swap_was_cut(states: Sequence[NameState]) -> bool:
         and by_name[f"{MODULE_NAME}.bak"].size is not None
 
 
-def ensure_key(target: Target, out: TextIO) -> None:
+def mac_key_state() -> bytes | None:
+    """The Mac's stored key, or None when there is none. Any problem with it is an `InstallError` (called before the card
+    is touched). When there is no key yet, the config folder (or its first existing parent) must be writable."""
+    try:
+        key = config.read_rosalina_key()
+    except (config.ConfigError, OSError) as exc:
+        raise InstallError(f"the Mac's stored key is unusable: {exc if isinstance(exc, config.ConfigError) else type(exc).__name__}") from exc
+    if key is None:
+        folder = config.config_dir()
+        while not folder.exists() and folder != folder.parent:
+            folder = folder.parent
+        if not os.access(folder, os.W_OK):
+            raise InstallError(f"the Mac's config folder {folder} is not writable; the key could not be stored")
+    return key
+
+
+def ensure_key(target: Target, out: TextIO, mac_key: bytes | None, key_over_ftp: bool = False) -> None:
     """Step 6: if the card has no `/luma/mcp/key.bin`, put a 32-byte key there and store the same key in the config.
 
     The key is `os.urandom(32)`, or the one the Mac already stores when it has one (a new card for a paired Mac must
     not strand that Mac's key). It is written, read back, and only then stored through `config.py`; if the store fails
-    the card's copy is deleted again. An existing key on the card is never replaced and never read. Nothing here
-    prints or logs the key.
+    the card's copy is deleted again. An existing key on the card is never replaced and never read; when the Mac holds
+    none the install fails (exit 1), because that pair can never connect. Over FTP no key is written unless
+    `key_over_ftp` (it would cross the Wi-Fi in clear). Nothing here prints or logs the key.
     """
-    ensure_dir(target, KEY_DIR)
     existing = target.size(KEY_FILE)
     if existing is not None:
         note = "" if existing == config.ROSALINA_KEY_LEN else f" (it is {existing} bytes, not {config.ROSALINA_KEY_LEN}; remove it by hand to make a new one)"
-        out.write(f"key: {KEY_FILE} already on the card, left as it is{note}\n")
+        if mac_key is None:
+            raise InstallError(
+                f"{KEY_FILE} is already on the card{note} but the Mac holds no key: this Mac cannot connect. Delete "
+                f"{KEY_FILE} by hand to make a new pair, or pair by code (M2)")
+        out.write(f"key: {KEY_FILE} already on the card, left as it is{note}; the card's key is never read, so the "
+                  "Mac cannot tell whether the two match\n")
         return
-    try:
-        key = config.read_rosalina_key() or os.urandom(config.ROSALINA_KEY_LEN)
-    except config.ConfigError as exc:
-        raise InstallError(f"the Mac's stored key is unusable: {exc}") from exc
+    if isinstance(target, FtpTarget) and not key_over_ftp:
+        out.write("key: not written (over FTP it would cross the Wi-Fi in clear); install once with --sd, "
+                  "or add --key-over-ftp\n")
+        return
+    ensure_dir(target, KEY_DIR)
+    key = mac_key or os.urandom(config.ROSALINA_KEY_LEN)
     target.write(KEY_FILE, key)
     if target.read(KEY_FILE) != key:
         target.delete(KEY_FILE)
@@ -399,56 +537,101 @@ def ensure_key(target: Target, out: TextIO) -> None:
     try:
         config.store_rosalina_key(key)
     except (config.ConfigError, OSError) as exc:
-        target.delete(KEY_FILE)
-        raise InstallError(f"cannot store the key on the Mac ({type(exc).__name__}); the key file was removed from the card") from exc
+        cause = type(exc).__name__
+        try:
+            target.delete(KEY_FILE)
+        except TargetError as delete_exc:
+            raise InstallError(
+                f"cannot store the key on the Mac ({cause}) and the key file could not be removed from the card "
+                f"({delete_exc}); delete {KEY_FILE} by hand") from exc
+        raise InstallError(f"cannot store the key on the Mac ({cause}); the key file was removed from the card") from exc
     out.write(f"key: written to {KEY_FILE} and stored on the Mac (not shown)\n")
 
 
-def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, out: TextIO) -> None:
+def state_unknown(target: Target, cause: TargetError) -> InstallError:
+    """The error for a `TargetError` after the first card write: the cause, the three-name report if it can be had
+    once (on a new connection for FTP), and "state unknown: run check"."""
+    lines = [f"{cause}; state unknown: run `3ds-mcp rosalina check --sd|--ftp`, then the install again"]
+    try:
+        lines.append("card now:\n" + "\n".join(format_names(three_names(target.fresh()))))
+    except (InstallError, *ftplib.all_errors):
+        lines.append("(the card could not be read either)")
+    return InstallError("\n".join(lines))
+
+
+def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, out: TextIO, key_over_ftp: bool = False) -> None:
     """Run the six steps of PLAN section 3.2. Raises `InstallError` at the first failure."""
     build = load_build(build_dir, drill)
+    mac_key = None if drill else mac_key_state()
     out.write(f"build ok: {len(build.data)} bytes, sha256 {build.sha256}{' (drill)' if drill else ''}\n")
     leftovers = find_leftovers(target, keep)
     if leftovers:
         raise InstallError(
             "stopped: found " + ", ".join(leftovers) + "; remove each one, or pass --keep NAME after reading what it does")
-    copy_and_verify(target, build)
-    swap(target)
-    out.write("installed:\n")
-    out.write("\n".join(format_names(three_names(target))) + "\n")
-    if drill:
-        out.write("drill file installed; no key written\n")
-    else:
-        ensure_key(target, out)
+    try:
+        if not already_installed(target, build, out):
+            copy_and_verify(target, build)
+            swap(target)
+        out.write("installed:\n")
+        out.write("\n".join(format_names(three_names(target))) + "\n")
+        if drill:
+            out.write("drill file installed; no key written\n")
+        else:
+            ensure_key(target, out, mac_key, key_over_ftp)
+    except TargetError as exc:
+        raise state_unknown(target, exc) from exc
+
+
+def _login_failure(exc: BaseException) -> str:
+    if isinstance(exc, ftplib.error_perm) and str(exc).startswith("530"):
+        return ("ftpd refused the login; set THREEDS_MCP_FTP_USER and THREEDS_MCP_FTP_PASS, "
+                "or [ftp] user/password in console.toml")
+    return f"cannot reach the console's FTP server: {type(exc).__name__}"
 
 
 def open_target(sd: str | None, ftp: str | None, ftp_factory: Callable[[str, int], ftplib.FTP] | None = None) -> Target:
-    """Build the back end for `--sd <mount>` or `--ftp <host:port>`; raises `InstallError` for a bad argument."""
+    """Build the back end for `--sd <mount>` or `--ftp <host:port>`; raises `InstallError` for a bad argument.
+
+    The card must already have a `/luma` folder (Luma makes it on its first boot): a wrong volume stops here."""
     if (sd is None) == (ftp is None):
         raise InstallError("give exactly one of --sd <mount> or --ftp <host:port>")
+    target: Target
     if sd is not None:
         root = Path(sd)
         if not root.is_dir():
             raise InstallError(f"--sd {sd}: not a folder")
-        return FolderTarget(root)
-    host, _, port_text = (ftp or "").rpartition(":")
-    if not host or not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
-        raise InstallError("--ftp needs host:port, for example 192.0.2.7:5000")
-    try:
-        config.validate_host(host)
-    except config.ConfigError as exc:
-        raise InstallError(f"--ftp: {exc}") from exc
-    factory = ftp_factory or _connect_ftp
-    try:
-        return FtpTarget(factory(host, int(port_text)))
-    except ftplib.all_errors as exc:
-        raise InstallError(f"cannot reach the console's FTP server: {type(exc).__name__}") from exc
+        target = FolderTarget(root)
+    else:
+        host, _, port_text = (ftp or "").rpartition(":")
+        if not host or not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+            raise InstallError("--ftp needs host:port, for example 192.0.2.7:5000")
+        try:
+            config.validate_host(host)
+        except config.ConfigError as exc:
+            raise InstallError(f"--ftp: {exc}") from exc
+        factory = ftp_factory or _connect_ftp
+        port = int(port_text)
+        try:
+            ftp_target = FtpTarget(factory(host, port), lambda: factory(host, port))
+        except config.ConfigError as exc:
+            raise InstallError(f"--ftp: {exc}") from exc
+        except ftplib.all_errors as exc:
+            raise InstallError(_login_failure(exc)) from exc
+        ftp_target.probe()
+        target = ftp_target
+    if "luma" not in {name.casefold() for name in target.listdir("")}:
+        raise InstallError("the card has no /luma folder (Luma creates it on its first boot): wrong volume, or boot the console once")
+    return target
 
 
 def _connect_ftp(host: str, port: int) -> ftplib.FTP:
+    login = config.read_ftp_login()  # env first, then console.toml [ftp]; None: anonymous
     client = ftplib.FTP()
     client.connect(host, port, timeout=FTP_TIMEOUT_S)
-    client.login()
+    if login is None:
+        client.login()
+    else:
+        client.login(login[0], login[1])
     client.voidcmd("TYPE I")
     return client
 
@@ -456,9 +639,12 @@ def _connect_ftp(host: str, port: int) -> ftplib.FTP:
 def run_install(args: object, out: TextIO, err: TextIO, ftp_factory: Callable[[str, int], ftplib.FTP] | None = None) -> int:
     """Entry for the CLI: returns 0 when installed, 1 with one line on `err` on any failure."""
     try:
+        key_over_ftp = bool(getattr(args, "key_over_ftp", False))
+        if key_over_ftp and getattr(args, "ftp") is None:
+            raise InstallError("--key-over-ftp only makes sense with --ftp")
         target = open_target(getattr(args, "sd"), getattr(args, "ftp"), ftp_factory)
         build_dir = getattr(args, "build_dir") or DEFAULT_BUILD_DIR
-        install(target, Path(build_dir), tuple(getattr(args, "keep") or ()), bool(getattr(args, "drill")), out)
+        install(target, Path(build_dir), tuple(getattr(args, "keep") or ()), bool(getattr(args, "drill")), out, key_over_ftp)
     except InstallError as exc:
         err.write(f"3ds-mcp: rosalina install: {exc}\n")
         return 1

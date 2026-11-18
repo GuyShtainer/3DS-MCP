@@ -98,6 +98,9 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
                          help="let this leftover file pass (repeatable), after reading what it does")
     install.add_argument("--drill", action="store_true",
                          help="install only the NCCX drill file (rosalina-drill.cxi); no key is written")
+    install.add_argument("--key-over-ftp", action="store_true",
+                         help="with --ftp, also write the link key; this SENDS THE KEY IN CLEAR over the Wi-Fi. "
+                              "Without it an --ftp install writes no key (use --sd once)")
     install.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with rosalina.cxi and MANIFEST.json "
                          "(default: rosalina-mcp/out)")
     check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
@@ -105,6 +108,8 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     cwhere = check.add_mutually_exclusive_group()
     cwhere.add_argument("--sd", metavar="MOUNT", help="where the card is mounted")
     cwhere.add_argument("--ftp", metavar="HOST:PORT", help="the console's ftpd")
+    check.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with the MANIFEST.json to compare the "
+                       "card's rosalina.cxi with (default: rosalina-mcp/out)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

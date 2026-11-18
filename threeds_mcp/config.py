@@ -24,6 +24,8 @@ ENV_ALLOW_LOOPBACK = "THREEDS_MCP_ALLOW_LOOPBACK"  # test hook: accept 127.x as 
 ENV_GDB_PORT = "THREEDS_MCP_GDB_PORT"  # test hook: TCP port instead of 4000, loopback hosts only
 ENV_VFILE_PORT = "THREEDS_MCP_VFILE_PORT"  # test hook: TCP port instead of 4002, loopback hosts only
 ENV_FTP_PORT = "THREEDS_MCP_FTP_PORT"  # test hook: TCP port instead of 5000, loopback hosts only
+ENV_FTP_USER = "THREEDS_MCP_FTP_USER"  # the console ftpd login; both variables or neither
+ENV_FTP_PASS = "THREEDS_MCP_FTP_PASS"
 ENV_TOOLS = "THREEDS_MCP_TOOLS"  # tool group (core | default | all); overrides console.toml's `tools`; empty = unset
 
 DEFAULT_COMBO = "L+DOWN+SELECT"  # Rosalina's own default; the operator remaps it by hand later
@@ -249,6 +251,32 @@ def validate_combo_for_outside(combo: str | Sequence[str]) -> str | None:
     return None
 
 
+def read_ftp_login(path: Path | None = None) -> tuple[str, str] | None:
+    """The ftpd login: ``THREEDS_MCP_FTP_USER`` + ``THREEDS_MCP_FTP_PASS`` when set, else ``console.toml`` ``[ftp]``
+    ``user`` + ``password``; None when neither is given. Raises ConfigError for half a login or a malformed table.
+
+    The password is a secret: callers must never print or log it (the messages here never hold it)."""
+    user, password = os.environ.get(ENV_FTP_USER), os.environ.get(ENV_FTP_PASS)
+    if user is not None or password is not None:
+        if not user or password is None:
+            raise ConfigError(f"set both {ENV_FTP_USER} and {ENV_FTP_PASS}, or neither")
+        return user, password
+    target = path or console_toml_path()
+    try:
+        data = tomllib.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{target.name} cannot be read for the ftpd login ({type(exc).__name__})") from exc
+    table = data.get("ftp")
+    if table is None:
+        return None
+    if not isinstance(table, dict) or not isinstance(table.get("user"), str) or not isinstance(table.get("password"), str) \
+            or not table["user"]:
+        raise ConfigError(f"{target.name}: [ftp] needs string user and password")
+    return table["user"], table["password"]
+
+
 ROSALINA_KEY_NAME = "rosalina-key.bin"
 ROSALINA_KEY_LEN = 32
 
@@ -296,4 +324,7 @@ def store_rosalina_key(key: bytes) -> Path:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(part, target)
+    if target.read_bytes() != key:
+        target.unlink(missing_ok=True)
+        raise ConfigError(f"{target.name} read back differently from what was written")
     return target
