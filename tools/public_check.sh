@@ -16,8 +16,10 @@ set +x   # never trace: the denylist values must not reach a log
 # "public-check: allow". The marker never excuses a private-denylist match.
 # Exceptions to the file-type and size gates: tools/public_allow.txt, one "<path> <blob sha1>" per
 # line (sha from: git hash-object <file>); a changed file must be re-approved. "#" comments.
-# An allowed blob is also excused from the content-pattern scan (sections 3 and 4; for vendored upstream
-# files kept byte-identical), in --staged and --tree. Never from the private denylist, and not in --history.
+# A line "<path> <blob sha1> content" also excuses that exact blob from the content-pattern scan (sections 3
+# and 4; only for vendored upstream files kept byte-identical). A plain line never does: its bytes are still
+# scanned. The excuse is per blob, the same rule in --staged, --tree and --history (history: the file's
+# post-image blob in each commit's diff); a one-byte change loses it. Never from the private denylist.
 # Private values: ~/.config/3ds-mcp/public-denylist.txt (override: THREEDS_MCP_DENYLIST),
 #   "literal:<s>"  exact case-sensitive substring, fails anywhere and in --history
 #   "app:<s>"      exact case-sensitive substring, fails only under threeds_mcp/ testapp/ probe/ tests/ recipes/
@@ -67,19 +69,20 @@ case "$mode" in
   staged) git grep --cached -z -n -a -e '' -- . 2>/dev/null | tr '\0' '\001' | split_grep_output ;;
   tree)   git grep --untracked -z -n -a -e '' -- . 2>/dev/null | tr '\0' '\001' | split_grep_output ;;
   history)
-    git log -p -m -U0 --text --no-textconv --no-ext-diff --no-renames --no-color $REFS \
+    git log -p -m -U0 --full-index --text --no-textconv --no-ext-diff --no-renames --no-color $REFS \
         --format='%x03C %h%n%B%n%x03E' 2>/dev/null | tr '\0' '\002' | awk -v TXT="$T/text" -v META="$T/meta" -v mk="$MARK" '
       function unq(s) { sub(/\t$/, "", s); if (substr(s, 1, 1) == "\"") { s = substr(s, 2); sub(/"$/, "", s) }; return s }
       substr($0, 1, 2) == "\003C" { h = $2; state = "msg"; path = "(message)"; ln = 0; next }
       state == "msg" { if (substr($0, 1, 2) == "\003E") { state = "pre"; next }
         print $0 >> TXT; printf "%s\t%s:message\t%d\n", path, h, (index($0, mk) > 0) >> META; next }
-      /^diff --git / { state = "hdr"; path = ""; next }
+      /^diff --git / { state = "hdr"; path = ""; blob = ""; next }
+      state == "hdr" && /^index [0-9a-f]+[.][.][0-9a-f]+/ { split($2, ib, /[.][.]/); blob = ib[2]; next }
       state == "hdr" && /^--- / { s = unq(substr($0, 5)); if (s != "/dev/null") { sub(/^a\//, "", s); path = s }; next }
       state == "hdr" && /^[+][+][+] / { s = unq(substr($0, 5)); if (s != "/dev/null") { sub(/^b\//, "", s); path = s }; next }
       state == "hdr" && /^@@ / { state = "body" }
       state == "body" && /^@@ / { if (match($0, /[+][0-9]+/)) ln = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
       state == "body" && /^[+]/ { t = substr($0, 2); print t >> TXT
-        printf "%s\t%s:%s:%d\t%d\n", path, h, path, ln, (index(t, mk) > 0) >> META; ln++ }'
+        printf "%s\t%s:%s:%d\t%d\t%s\n", path, h, path, ln, (index(t, mk) > 0), blob >> META; ln++ }'
     ;;
 esac
 
@@ -88,11 +91,15 @@ scan() {
   local flags=$1 pat=$2 scope=$3 respect=$4
   grep -an $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
   [ -s "$T/nums" ] || return 0
-  # respect=1 (content patterns) also skips blobs excused by tools/public_allow.txt; respect=0 (denylist) never
-  awk -F'\t' -v scope="$scope" -v respect="$respect" -v okf="$T/okpaths" '
-    BEGIN { if (respect == 1) while ((getline l < okf) > 0) okp[l] = 1 }
+  # respect=1 (content patterns) also skips blobs allowed "<path> <sha> content"; respect=0 (denylist) never.
+  # Column 4 is the row's blob (history); in staged/tree it comes from $T/curblob (path TAB blob).
+  awk -F'\t' -v scope="$scope" -v respect="$respect" -v okf="$T/okpairs" -v curf="$T/curblob" '
+    BEGIN { if (respect == 1) {
+              while ((getline l < okf) > 0) okp[l] = 1
+              while ((getline l < curf) > 0) { split(l, a, "\t"); cur[a[1]] = a[2] } } }
     NR == FNR { want[$1] = 1; next }
-    (FNR in want) { if (respect == 1 && ($3 == 1 || ($1 in okp))) next
+    (FNR in want) { b = ($4 != "" ? $4 : cur[$1])
+                    if (respect == 1 && ($3 == 1 || ((($1 " " b)) in okp))) next
                     if (scope != "" && $1 !~ scope) next
                     print $2 }' "$T/nums" "$T/meta"
 }
@@ -165,8 +172,8 @@ case "$mode" in
     exec 3<&- ;;
 esac
 
-# allowlist: "<path> <blob sha1>" per line, # comments
-: >"$T/allow"
+# allowlist: "<path> <blob sha1>[ content]" per line, # comments
+: >"$T/allow"; : >"$T/allow.content"
 case "$mode" in
   staged) git show :tools/public_allow.txt 2>/dev/null >"$T/allow.raw" ;;
   tree) cat tools/public_allow.txt 2>/dev/null >"$T/allow.raw" ;;
@@ -177,25 +184,30 @@ n=0
 while IFS= read -r line || [ -n "$line" ]; do
   n=$((n + 1)); line=${line%$'\r'}
   case "$line" in ""|"#"*) continue ;; esac
-  if printf '%s\n' "$line" | grep -Eq '^.+ [0-9a-f]{40}[[:space:]]*$'; then
-    printf '%s\n' "$line" | sed 's/[[:space:]]*$//' >>"$T/allow"
+  if printf '%s\n' "$line" | grep -Eq '^.+ [0-9a-f]{40}( content)?[[:space:]]*$'; then
+    line=$(printf '%s\n' "$line" | sed 's/[[:space:]]*$//')
+    case "$line" in
+      *" content") line=${line% content}; printf '%s\n' "$line" >>"$T/allow.content" ;;
+    esac
+    printf '%s\n' "$line" >>"$T/allow"
   else
-    report "tools/public_allow.txt line $n: expected '<path> <blob sha1>' (git hash-object <file>)"
+    report "tools/public_allow.txt line $n: expected '<path> <blob sha1>' or '<path> <blob sha1> content' (git hash-object <file>)"
   fi
 done <"$T/allow.raw"
 
-# paths whose current blob equals the allow-list sha: excused from the content scan (not in --history, where
-# the per-line blob is unknown; not from the denylist)
-: >"$T/okpaths"
+# content excuse: okpairs = "<path> <blob>" of the "content" lines (both modes and history use the pair);
+# curblob = the current blob of those paths in --staged / --tree (history rows carry their own blob)
+cp "$T/allow.content" "$T/okpairs"
+: >"$T/curblob"
 if [ "$mode" != history ]; then
   while IFS= read -r aline; do
-    apath=${aline% *}; asha=${aline##* }
+    apath=${aline% *}
     case "$mode" in
       staged) cur=$(git ls-files -s -- "$apath" | awk '{print $2}') ;;
       tree) cur=$(git hash-object -- "$apath" 2>/dev/null) ;;
     esac
-    [ "$cur" = "$asha" ] && printf '%s\n' "$apath" >>"$T/okpaths"
-  done <"$T/allow"
+    [ -n "$cur" ] && printf '%s\t%s\n' "$apath" "$cur" >>"$T/curblob"
+  done <"$T/allow.content"
 fi
 
 banned_ext='[.](gba|gb|gbc|nds|3ds|cci|cia|3dsx|sav|bin|bmp|tik|cetk|elf|png|jpe?g|gif|webp|heic|heif|avif|tga|tiff?|mp4|mov|webm|avi|mkv|zip|7z|tar|gz|xz|bz2|rar|pdf|pcap|pcapng|wav)$'
