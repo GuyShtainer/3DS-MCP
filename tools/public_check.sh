@@ -16,6 +16,8 @@ set +x   # never trace: the denylist values must not reach a log
 # "public-check: allow". The marker never excuses a private-denylist match.
 # Exceptions to the file-type and size gates: tools/public_allow.txt, one "<path> <blob sha1>" per
 # line (sha from: git hash-object <file>); a changed file must be re-approved. "#" comments.
+# An allowed blob is also excused from the content-pattern scan (sections 3 and 4; for vendored upstream
+# files kept byte-identical), in --staged and --tree. Never from the private denylist, and not in --history.
 # Private values: ~/.config/3ds-mcp/public-denylist.txt (override: THREEDS_MCP_DENYLIST),
 #   "literal:<s>"  exact case-sensitive substring, fails anywhere and in --history
 #   "app:<s>"      exact case-sensitive substring, fails only under threeds_mcp/ testapp/ probe/ tests/ recipes/
@@ -86,9 +88,11 @@ scan() {
   local flags=$1 pat=$2 scope=$3 respect=$4
   grep -an $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
   [ -s "$T/nums" ] || return 0
-  awk -F'\t' -v scope="$scope" -v respect="$respect" '
+  # respect=1 (content patterns) also skips blobs excused by tools/public_allow.txt; respect=0 (denylist) never
+  awk -F'\t' -v scope="$scope" -v respect="$respect" -v okf="$T/okpaths" '
+    BEGIN { if (respect == 1) while ((getline l < okf) > 0) okp[l] = 1 }
     NR == FNR { want[$1] = 1; next }
-    (FNR in want) { if (respect == 1 && $3 == 1) next
+    (FNR in want) { if (respect == 1 && ($3 == 1 || ($1 in okp))) next
                     if (scope != "" && $1 !~ scope) next
                     print $2 }' "$T/nums" "$T/meta"
 }
@@ -179,6 +183,20 @@ while IFS= read -r line || [ -n "$line" ]; do
     report "tools/public_allow.txt line $n: expected '<path> <blob sha1>' (git hash-object <file>)"
   fi
 done <"$T/allow.raw"
+
+# paths whose current blob equals the allow-list sha: excused from the content scan (not in --history, where
+# the per-line blob is unknown; not from the denylist)
+: >"$T/okpaths"
+if [ "$mode" != history ]; then
+  while IFS= read -r aline; do
+    apath=${aline% *}; asha=${aline##* }
+    case "$mode" in
+      staged) cur=$(git ls-files -s -- "$apath" | awk '{print $2}') ;;
+      tree) cur=$(git hash-object -- "$apath" 2>/dev/null) ;;
+    esac
+    [ "$cur" = "$asha" ] && printf '%s\n' "$apath" >>"$T/okpaths"
+  done <"$T/allow"
+fi
 
 banned_ext='[.](gba|gb|gbc|nds|3ds|cci|cia|3dsx|sav|bin|bmp|tik|cetk|elf|png|jpe?g|gif|webp|heic|heif|avif|tga|tiff?|mp4|mov|webm|avi|mkv|zip|7z|tar|gz|xz|bz2|rar|pdf|pcap|pcapng|wav)$'
 shot_re='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}[.][0-9]{3}_(top|bot)'

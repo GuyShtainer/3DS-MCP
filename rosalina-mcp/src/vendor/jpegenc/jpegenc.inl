@@ -784,7 +784,7 @@ void JPEGMakeHuffE(JPEGE_IMAGE *pJPEG)
     }
     // write it to a file
 //    {
-//        FILE *ohandle = fopen("/Users/laurencebank/Downloads/hufftable.bin", "w+b");  // public-check: allow (upstream comment, kept)
+//        FILE *ohandle = fopen("/Users/laurencebank/Downloads/hufftable.bin", "w+b");
 //        if (ohandle) {
 //            fwrite(pJPEG->ucHuffACDCBuf, 1, 4096, ohandle);
 //            fclose(ohandle);
