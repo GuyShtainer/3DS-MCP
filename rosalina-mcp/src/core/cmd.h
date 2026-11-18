@@ -130,24 +130,27 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * the console sends for a reading it does not have, could not take, or cannot place in range. Whole table: 119 bytes.
  *  72 u8  battery percent 0..100           nr 0xFF                M2 glue (mcu)
  *  73 u8  charging 0 no, 1 yes             nr 0xFF                M2 glue (ptm)
- *  74 u64 SD free bytes                    nr all ones            M4 STATUS slice (plat_fs_free_space, by mcp_work)
- *  82 u32 quiet ms left (0 off)            nr 0xFFFFFFFF          M4 STATUS slice (LinkState)
- *  86 u32 keep-awake ms left (0 off)       nr 0xFFFFFFFF          M4 STATUS slice (LinkState)
- *  90 u32 release ms left (0 none)         nr 0xFFFFFFFF          M4 STATUS slice (LinkState)
+ *  74 u64 SD free bytes                    nr all ones            M1c-1 (plat_fs_free_space, by mcp_work)
+ *  82 u32 quiet ms left (0 off)            nr 0xFFFFFFFF          M1c-1 (LinkState)
+ *  86 u32 keep-awake ms left (0 off)       nr 0xFFFFFFFF          M1c-1 (LinkState)
+ *  90 u32 release ms left (0 none)         nr 0xFFFFFFFF          M1c-1 (LinkState)
  *  94 u64 running title id (0 HOME)        nr all ones            M2 glue (plat_running_title)
  * 102 u16 CPU clock MHz, 268 or 804        nr 0xFFFF              M2 glue (svcGetSystemInfo 0x10001)
- * 104 u32 module headroom bytes            nr 0xFFFFFFFF          M2 glue (SIZE_CAP - running file size)
+ * 104 u32 module headroom bytes            nr 0xFFFFFFFF          never: always nr (the Mac reads MANIFEST.json)
  * 108 u8  permission bits: 0 allow_write, 1 allow_install, 2..7 zero        nr 0xFF   M2-1 (mcp.ini)
  * 109 u8  delete setting 0 off, 1 own, 2 any                                  nr 0xFF   M2-1 (mcp.ini)
  * 110 u8  input 0 off, 1 on by hand, 2 on by the link                         nr 0xFF   M5
  * 111 u8  debugger, as 110                                                    nr 0xFF   M5
+ *         (110 and 111 also settle a lost ARM / DISARM reply after OP_QUERY done ok, PROTOCOL.md 11)
  * 112 u8  granted folders 0..16            nr 0xFF                M6a
  * 113 u8  staged update 0 none, 1 waiting  nr 0xFF                M6d
  * 114 [4] staged SHA-256, first 4 bytes    all zero unless 113 is 1   M6d
  * 118 u8  stream 0 off, 1 running          nr 0xFF                M8b
  * Service and card readings (72..81, 94..103) are mcp_work's last ones (link start, every 5 s with no job, SD free also
  * after each command that changed the card); STATUS answers from memory and never waits. A failed read is nr, never an
- * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores bytes past 118. */
+ * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores bytes past 118.
+ * From byte 72 on, an out-of-range value is read as nr plus an anomaly, never a violation (PROTOCOL.md 8.1, v3.3
+ * fix round 2); the length rules and bytes 0..71 stay strict. This console never sends an out-of-range value. */
 #define CMD_STATUS_LEN 72u
 
 int cmd_ping(Session *s, const ProtoHeader *h, const uint8_t *payload);
