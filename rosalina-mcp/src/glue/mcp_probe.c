@@ -14,9 +14,10 @@
  * appends its lines to /3ds-mcp/link/probe.log and keeps the same text in memory. Port 4961 serves that text and the
  * network tests to tools/rosalina_probe.py on the Mac (one command byte per connection):
  *   H hello   L log   S console sends 4 MB   R console receives 4 MB   F console receives 16 MB into probe.bin,
- *   reads it back and hashes it   T <2|3> send to a peer that stopped reading, by line 2 or 3 of PLAN section 2.5
- *   U one unguarded MSG_DONTWAIT send to that stalled peer (it may hang; it logs before it calls)
- * Line 1 of section 2.5 (socFcntl, patch P10) is not in M0b-1, so the probe cannot try it.
+ *   reads it back, hashes it and sends "sha256=<hex> bytes=<n>" back on the F connection
+ *   T <1|2|3> send to a peer that stopped reading, by line 1, 2 or 3 of PLAN section 2.5 (line 1 is socFcntl, patch
+ *   P10: O_NONBLOCK, then unguarded sends)
+ *   U unguarded MSG_DONTWAIT sends to that stalled peer (a call may block; it logs before the first call)
  *
  * Rules kept: no heap (static buffers and stacks); every socket call is preceded by a zero-timeout socPoll and the
  * waiting is a sleep outside soc (PLAN section 2.5); every loop has a cap; every service call runs in its own
@@ -59,10 +60,17 @@
 #define MB4 (4u * 1024u * 1024u)
 #define MB16 (16u * 1024u * 1024u)
 #define STALL_MS 5000u
-#define DUMMY_SIZE (112u * 1024u)
 #define MS_TICKS (SYSCLOCK_ARM11 / 1000ull)
 #define SLEEP_SHORT_NS 500000ll
 #define LOOP_CAP 0x01000000u
+#define UNGUARDED_MS 20000u
+#define HOLD_FLOOR 0x100000u /* PLAN section 2.4: keep 1 MB of SYSTEM free */
+/* PLAN section 2.3: the debug build adds about 112 KB of .bss. The probe's own statics come first; the dummy is what
+ * is left of the 112 KB. build.sh --debug records the real .bss in MANIFEST-debug.json. */
+#define PROBE_STATICS (LOG_SIZE + IO_SIZE + PROBE_STACK + SERVER_STACK + SUB_SLOTS * SUB_STACK)
+#define DUMMY_SIZE (112u * 1024u - PROBE_STATICS)
+_Static_assert(DUMMY_SIZE >= 4096u && DUMMY_SIZE <= 112u * 1024u, "the dummy must fill the rest of 112 KB");
+_Static_assert(LOG_SIZE + 64u <= IO_SIZE, "the log is copied into g_io to be sent");
 
 typedef struct {
     const char *name;
@@ -74,7 +82,7 @@ typedef struct {
 static volatile u8 g_dummy[DUMMY_SIZE];
 static char g_log[LOG_SIZE];
 static volatile u32 g_log_len;
-static bool g_log_truncated;
+static bool g_log_truncated; /* the oldest lines were dropped */
 static LightLock g_log_lock;
 static bool g_first_write_done;
 static bool g_inited;
@@ -83,6 +91,7 @@ static u8 CTR_ALIGN(8) g_probe_stack[PROBE_STACK];
 static u8 CTR_ALIGN(8) g_server_stack[SERVER_STACK];
 static u8 CTR_ALIGN(8) g_sub_stack[SUB_SLOTS][SUB_STACK];
 static bool g_slot_leaked[SUB_SLOTS];
+static bool g_soc_ref; /* this probe holds one miniSocInit reference */
 static MyThread g_probe_thread;
 static MyThread g_server_thread;
 static MyThread g_sub_thread[SUB_SLOTS];
@@ -125,7 +134,7 @@ static void sd_make_dirs(void)
 
 static Result sd_append(const char *path, const char *data, u32 len)
 {
-    IFile file;
+    IFile file = {0};
     u64 size = 0;
     u64 total = 0;
     Result res = sd_open(&file, path, FS_OPEN_WRITE | FS_OPEN_CREATE);
@@ -142,16 +151,30 @@ static Result sd_append(const char *path, const char *data, u32 len)
 }
 
 /* ---- the log: memory first, then the SD card; the first SD write after a boot is timed (H0-9) ---- */
+/* Called with g_log_lock held. When the memory log is full the oldest whole lines go, never the newest ones; the L
+ * command then starts with "truncated=1". The SD file keeps everything. */
 static void log_store(const char *line, u32 len)
 {
     u32 used = g_log_len;
-    if (used + len <= LOG_SIZE)
+    if (len > LOG_SIZE)
+        return;
+    if (used + len > LOG_SIZE)
     {
-        memcpy(g_log + used, line, len);
-        g_log_len = used + len;
-    }
-    else
+        u32 need = used + len - LOG_SIZE;
+        u32 cut = 0;
+        while (cut < need && cut < used)
+        {
+            while (cut < used && g_log[cut] != '\n')
+                cut++;
+            if (cut < used)
+                cut++; /* the newline belongs to the dropped line */
+        }
+        memmove(g_log, g_log + cut, used - cut);
+        used -= cut;
         g_log_truncated = true;
+    }
+    memcpy(g_log + used, line, len);
+    g_log_len = used + len;
 }
 
 static void log_to_sd(const char *line, u32 len)
@@ -193,13 +216,16 @@ static void plog(const char *fmt, ...)
 static s32 slot_take(void)
 {
     for (u32 i = 0; i < SUB_SLOTS; i++)
-        if (!g_slot_leaked[i])
+        if (!g_slot_leaked[i] && g_sub_thread[i].handle == 0)
             return (s32)i;
     return -1;
 }
 
-/* Run body on its own thread and wait up to limit_ms. Returns 0 finished, -1 not created, -2 timed out. */
-static int run_limited(void (*body)(void), u32 limit_ms, u32 *took_ms, Result *create_res)
+/* Run body on its own thread and wait up to limit_ms. Returns 0 finished, -1 not created, -2 timed out.
+ * Only a wait result of exactly 0 means the thread ended (0x09401BFE, the kernel's timeout code, is not negative, so
+ * R_FAILED would call it success): then the handle is closed and the slot is free again. On any other result the
+ * thread may still be running on its stack, so the slot is marked leaked, never reused, and its handle is kept. */
+static int run_limited(void (*body)(void), u32 limit_ms, u32 *took_ms, Result *create_res, Result *wait_res)
 {
     s32 slot = slot_take();
     u64 t0 = svcGetSystemTick();
@@ -210,14 +236,18 @@ static int run_limited(void (*body)(void), u32 limit_ms, u32 *took_ms, Result *c
         *create_res = res;
     if (R_FAILED(res))
         return -1;
-    res = MyThread_Join(&g_sub_thread[slot], (s64)limit_ms * 1000000ll);
+    res = svcWaitSynchronization(g_sub_thread[slot].handle, (s64)limit_ms * 1000000ll);
     if (took_ms != NULL)
         *took_ms = elapsed_ms(t0);
-    if (R_FAILED(res))
+    if (wait_res != NULL)
+        *wait_res = res;
+    if (res != 0)
     {
         g_slot_leaked[slot] = true;
         return -2;
     }
+    (void)svcCloseHandle(g_sub_thread[slot].handle);
+    g_sub_thread[slot].handle = 0;
     return 0;
 }
 
@@ -250,13 +280,29 @@ static u32 dummy_touch(void)
     return sum;
 }
 
+/* The probe always takes its own reference: miniSocInit is refcounted and returns 0 when the soc is already up for
+ * input redirection or the debugger. Without it, stopping those by hand would shut the soc under the 4961 server. */
 static bool net_up(void)
 {
-    if (miniSocEnabled)
-        return true;
-    Result res = miniSocInit();
-    plog("H0-9 net miniSocInit res=0x%08lx enabled=%d", (unsigned long)res, miniSocEnabled ? 1 : 0);
-    return miniSocEnabled;
+    if (!g_soc_ref)
+    {
+        bool was_enabled = miniSocEnabled;
+        Result res = miniSocInit();
+        g_soc_ref = R_SUCCEEDED(res);
+        plog("H0-9 net miniSocInit res=0x%08lx was_enabled=%d enabled=%d", (unsigned long)res, was_enabled ? 1 : 0,
+             miniSocEnabled ? 1 : 0);
+    }
+    return g_soc_ref && miniSocEnabled;
+}
+
+/* Gives back the reference net_up took, once. Only the server thread calls it, after its sockets are closed. */
+static void net_down(void)
+{
+    if (g_soc_ref)
+    {
+        g_soc_ref = false;
+        (void)miniSocExit();
+    }
 }
 
 /* ---- the 4961 server ---- */
@@ -280,6 +326,8 @@ static int send_all(int fd, const u8 *buf, u32 len)
     u64 progress = svcGetSystemTick();
     for (u32 i = 0; i < LOOP_CAP && off < len; i++)
     {
+        if (preTerminationRequested)
+            return -1;
         int ev = poll_one(fd, POLLOUT);
         if (ev < 0 || (ev & (POLLERR | POLLHUP)))
             return -1;
@@ -343,6 +391,8 @@ static int recv_total(int fd, u32 want, IFile *out, u32 *got, u32 *first_write_m
     *got = 0;
     for (u32 i = 0; i < LOOP_CAP && *got < want; i++)
     {
+        if (preTerminationRequested)
+            return -5;
         u32 room = (want - *got < IO_SIZE) ? (want - *got) : IO_SIZE;
         int r = recv_some(fd, g_io, room);
         if (r > 0)
@@ -390,7 +440,7 @@ static void hex_digest(const u8 *d, char out[65])
 /* Read probe.bin back in IO_SIZE blocks and hash it. Returns the file size read, or 0 on a failure. */
 static u32 readback_hash(char hex[65], u32 *ms)
 {
-    IFile file;
+    IFile file = {0};
     Sha256Ctx ctx;
     u8 digest[SHA256_DIGEST_LEN];
     u64 t0 = svcGetSystemTick();
@@ -414,21 +464,35 @@ static u32 readback_hash(char hex[65], u32 *ms)
     return total;
 }
 
+/* Reply on the F connection: the Mac compares this hash, not the log (which can be full or stale). */
+static void file_reply(int fd, const char *hex, u32 bytes, const char *note)
+{
+    char reply[128];
+    int n = sprintf(reply, "sha256=%s bytes=%lu%s\n", hex, (unsigned long)bytes, note);
+    if (n > 0)
+        (void)send_all(fd, (const u8 *)reply, (u32)n);
+}
+
 static void cmd_file(int fd)
 {
-    IFile file;
+    IFile file = {0};
     char hex[65];
     u32 got = 0;
     u32 first_ms = 0;
     u32 rb_ms = 0;
     u64 t0 = svcGetSystemTick();
+    hex[0] = '\0';
     Result res = sd_open(&file, PROBE_BIN_PATH, FS_OPEN_WRITE | FS_OPEN_CREATE);
-    if (R_FAILED(res) || R_FAILED(IFile_SetSize(&file, 0)))
+    Result sized = R_SUCCEEDED(res) ? IFile_SetSize(&file, 0) : res;
+    if (R_FAILED(res) || R_FAILED(sized))
     {
-        plog("H0-9 net file16MB open_failed res=0x%08lx", (unsigned long)res);
-        (void)IFile_Close(&file);
+        plog("H0-9 net file16MB open_failed open=0x%08lx setsize=0x%08lx", (unsigned long)res, (unsigned long)sized);
+        if (R_SUCCEEDED(res))
+            (void)IFile_Close(&file); /* only a file that did open is closed */
+        file_reply(fd, hex, 0, " error=open_failed");
         return;
     }
+    plog("H0-9 net file16MB opened setsize=0x%08lx", (unsigned long)sized);
     int rc = recv_total(fd, MB16, &file, &got, &first_ms);
     Result flushed = IFile_Flush(&file);
     (void)IFile_Close(&file);
@@ -438,6 +502,7 @@ static void cmd_file(int fd)
     u32 size = readback_hash(hex, &rb_ms);
     plog("H0-9 net readback bytes=%lu ms=%lu kBps=%lu sha256=%s", (unsigned long)size, (unsigned long)rb_ms,
          (unsigned long)kbps(size, rb_ms), hex);
+    file_reply(fd, hex, size, "");
 }
 
 /* A send to a peer that stopped reading. line 2: POLLOUT then MSG_DONTWAIT; line 3: POLLOUT then 8 KB, no flag. */
@@ -447,8 +512,13 @@ static void cmd_stall(int fd, char line)
     u64 begin = svcGetSystemTick();
     const char *ended = "cap";
     fill_pattern();
-    for (u32 i = 0; i < LOOP_CAP && elapsed_ms(begin) < 20000u; i++)
+    for (u32 i = 0; i < LOOP_CAP && elapsed_ms(begin) < UNGUARDED_MS; i++)
     {
+        if (preTerminationRequested)
+        {
+            ended = "power_off";
+            break;
+        }
         int ev = poll_one(fd, POLLOUT);
         if (ev < 0 || (ev & (POLLERR | POLLHUP)))
         {
@@ -473,25 +543,81 @@ static void cmd_stall(int fd, char line)
         max_us = us > max_us ? us : max_us;
         if (r > 0)
             sent += (u32)r;
+        else
+            svcSleepThread(SLEEP_SHORT_NS); /* POLLOUT set but the send failed: do not spin on soc IPC */
     }
     plog("H0-9 net stall line=%c sent=%lu calls=%lu not_writable_polls=%lu max_send_call_us=%lu ended=%s", line,
          (unsigned long)sent, (unsigned long)calls, (unsigned long)not_ready, (unsigned long)max_us, ended);
 }
 
-static void cmd_unguarded(int fd)
+/* Sends of IO_SIZE with no POLLOUT guard, to a peer that is not reading, until a call returns -1, UNGUARDED_MS pass,
+ * the loop cap, or the power-off request. The first calls fill the empty send buffer; a call that then returns -1 at
+ * once is the non-blocking behaviour (line 1: O_NONBLOCK was set, flags 0; the U command: MSG_DONTWAIT). A call that
+ * blocks ends when the Mac closes or drains, and shows in max_send_call_us. It logs before the first call. */
+static void unguarded_sends(int fd, const char *name, int flags)
 {
-    plog("H0-9 net unguarded send starting (no later line means it blocked)");
-    u64 c0 = svcGetSystemTick();
-    int r = socSend(fd, g_io, 1024, MSG_DONTWAIT);
-    plog("H0-9 net unguarded send returned r=%d us=%lu", r, (unsigned long)elapsed_us(c0));
+    u32 sent = 0, calls = 0, max_us = 0;
+    int last = 0;
+    const char *ended = "cap";
+    u64 begin = svcGetSystemTick();
+    fill_pattern();
+    plog("H0-9 net %s sends starting, no POLLOUT guard (no later %s line means the first call blocked)", name, name);
+    for (u32 i = 0; i < LOOP_CAP && elapsed_ms(begin) < UNGUARDED_MS; i++)
+    {
+        if (preTerminationRequested)
+        {
+            ended = "power_off";
+            break;
+        }
+        u64 c0 = svcGetSystemTick();
+        int r = socSend(fd, g_io, IO_SIZE, flags);
+        u32 us = elapsed_us(c0);
+        calls++;
+        last = r;
+        max_us = us > max_us ? us : max_us;
+        if (r < 0)
+        {
+            ended = "send_minus1";
+            break;
+        }
+        if (r == 0)
+            svcSleepThread(SLEEP_SHORT_NS);
+        sent += (u32)r;
+    }
+    if (ended[0] == 'c' && elapsed_ms(begin) >= UNGUARDED_MS)
+        ended = "time";
+    plog("H0-9 net %s sent=%lu calls=%lu max_send_call_us=%lu last_r=%d ended=%s", name, (unsigned long)sent,
+         (unsigned long)calls, (unsigned long)max_us, last, ended);
+}
+
+/* Line 1 of PLAN section 2.5: set O_NONBLOCK with socFcntl (read-modify-write), then send with no guard. */
+static void cmd_nonblock(int fd)
+{
+    int before = socFcntl(fd, MINISOC_F_GETFL, 0);
+    int set = socFcntl(fd, MINISOC_F_SETFL, (before >= 0 ? before : 0) | MINISOC_O_NONBLOCK);
+    int after = socFcntl(fd, MINISOC_F_GETFL, 0);
+    plog("H0-9 net fcntl line=1 getfl=0x%x setfl=%d getfl_after=0x%x nonblock_bit_set=%d", (unsigned)before, set,
+         (unsigned)after, (after >= 0 && (after & MINISOC_O_NONBLOCK)) ? 1 : 0);
+    unguarded_sends(fd, "stall1", 0);
 }
 
 static void cmd_log(int fd)
 {
-    u32 len = g_log_len; /* append-only: bytes below len never change */
-    int rc = send_all(fd, (const u8 *)g_log, len);
-    if (rc != 0 || g_log_truncated)
-        plog("H0-9 net logdump rc=%d truncated=%d", rc, g_log_truncated ? 1 : 0);
+    static const char mark[] = "truncated=1\n";
+    u32 n = 0;
+    /* copy under the lock: plog may drop old lines (memmove) while this is sent. g_io is the server thread's. */
+    LightLock_Lock(&g_log_lock);
+    if (g_log_truncated)
+    {
+        memcpy(g_io, mark, sizeof mark - 1u);
+        n = (u32)sizeof mark - 1u;
+    }
+    memcpy(g_io + n, g_log, g_log_len);
+    n += g_log_len;
+    LightLock_Unlock(&g_log_lock);
+    int rc = send_all(fd, g_io, n);
+    if (rc != 0)
+        plog("H0-9 net logdump rc=%d", rc);
 }
 
 static void serve_client(int fd)
@@ -514,9 +640,9 @@ static void serve_client(int fd)
     if (cmd[0] == 'T')
         while (recv_some(fd, &cmd[1], 1) == 0 && elapsed_ms(t0) < STALL_MS)
             svcSleepThread(SLEEP_SHORT_NS);
-    if (cmd[0] == 'T' && cmd[1] != '2' && cmd[1] != '3')
+    if (cmd[0] == 'T' && cmd[1] != '1' && cmd[1] != '2' && cmd[1] != '3')
     {
-        plog("H0-9 net stall needs line 2 or 3, got 0x%02x", (unsigned)cmd[1]);
+        plog("H0-9 net stall needs line 1, 2 or 3, got 0x%02x", (unsigned)cmd[1]);
         return;
     }
     switch (cmd[0])
@@ -526,8 +652,13 @@ static void serve_client(int fd)
         case 'S': cmd_send(fd); break;
         case 'R': cmd_recv(fd); break;
         case 'F': cmd_file(fd); break;
-        case 'T': cmd_stall(fd, (char)cmd[1]); break;
-        case 'U': cmd_unguarded(fd); break;
+        case 'T':
+            if (cmd[1] == '1')
+                cmd_nonblock(fd);
+            else
+                cmd_stall(fd, (char)cmd[1]);
+            break;
+        case 'U': unguarded_sends(fd, "unguarded", MSG_DONTWAIT); break;
         default: plog("H0-9 net unknown command 0x%02x", (unsigned)cmd[0]); break;
     }
 }
@@ -546,16 +677,19 @@ void McpProbe_ServerMain(void)
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(PROBE_PORT);
-    addr.sin_addr.s_addr = socGethostid();
+    addr.sin_addr.s_addr = INADDR_ANY; /* like the link (PLAN section 2.5): a DHCP change must not kill the port */
     if (socBind(listener, (struct sockaddr *)&addr, sizeof addr) != 0 || socListen(listener, 2) != 0)
     {
-        plog("H0-9 net server bind/listen failed (hostid 0x%08lx)", (unsigned long)addr.sin_addr.s_addr);
+        plog("H0-9 net server bind/listen failed");
         (void)socClose(listener);
+        net_down();
         return;
     }
     plog("H0-9 net server listening port %d", PROBE_PORT);
     for (u32 i = 0; i < LOOP_CAP * 16u; i++) /* a daemon: the cap is about 60 days of 20 ms sleeps */
     {
+        if (preTerminationRequested)
+            break;
         if (poll_one(listener, POLLIN) > 0)
         {
             int client = socAccept(listener, NULL, NULL);
@@ -567,18 +701,21 @@ void McpProbe_ServerMain(void)
         }
         svcSleepThread(20ll * 1000000ll);
     }
+    /* power-off (or the cap): close the listener and give the soc reference back, once */
     (void)socClose(listener);
+    net_down(); /* g_server_up stays set: a server that ended is not started again before the next boot */
 }
 
 static void server_start(void)
 {
-    if (g_server_up)
+    if (g_server_up || preTerminationRequested)
         return;
     if (!net_up())
     {
         plog("H0-9 net server not started: network not available");
         return;
     }
+
     Result res = MyThread_Create(&g_server_thread, McpProbe_ServerMain, g_server_stack, SERVER_STACK, PROBE_PRIO, CORE_SYS);
     plog("H0-9 net server thread res=0x%08lx", (unsigned long)res);
     g_server_up = R_SUCCEEDED(res);
@@ -615,15 +752,28 @@ void McpProbe_ThreadBody(void)
 
 void McpProbe_Threads(void)
 {
-    u32 created = 0;
+    u32 created = 0, skipped = 0;
+    u32 slots[SUB_SLOTS];
+    u32 usable = 0;
     g_thr_started = 0;
     g_thr_ran = 0;
-    g_thr_expected = SUB_SLOTS;
+    /* a leaked slot (a hung service step) or one with a live handle still has a thread on its stack: never reuse it */
     for (u32 i = 0; i < SUB_SLOTS; i++)
     {
-        int core = (i == SUB_SLOTS - 1u) ? 3 : CORE_SYS;
+        if (g_slot_leaked[i] || g_sub_thread[i].handle != 0)
+            skipped++;
+        else
+            slots[usable++] = i;
+    }
+    g_thr_expected = usable;
+    if (skipped != 0)
+        plog("H0-7 threads skipped_slots=%lu usable=%lu", (unsigned long)skipped, (unsigned long)usable);
+    for (u32 k = 0; k < usable; k++)
+    {
+        u32 i = slots[k];
+        int core = (k == usable - 1u) ? 3 : CORE_SYS; /* the last one asks for core 3 */
         Result res = MyThread_Create(&g_sub_thread[i], McpProbe_ThreadBody, g_sub_stack[i], SUB_STACK, 0x3F, core);
-        plog("H0-7 threads index=%lu core_asked=%d res=0x%08lx", (unsigned long)i, core, (unsigned long)res);
+        plog("H0-7 threads index=%lu slot=%lu core_asked=%d res=0x%08lx", (unsigned long)k, (unsigned long)i, core, (unsigned long)res);
         if (R_FAILED(res))
         {
             g_thr_expected = created;
@@ -640,9 +790,21 @@ void McpProbe_Threads(void)
     plog("H0-7 threads created=%lu started=%lu ran=%lu on_core0=%lu core1=%lu core2=%lu core3=%lu", (unsigned long)created,
          (unsigned long)g_thr_started, (unsigned long)g_thr_ran, (unsigned long)cores[0], (unsigned long)cores[1],
          (unsigned long)cores[2], (unsigned long)cores[3]);
-    for (u32 i = 0; i < SUB_SLOTS; i++)
-        if (g_sub_thread[i].handle != 0)
-            (void)MyThread_Join(&g_sub_thread[i], 0); /* a finished thread gives its handle back */
+    /* free a slot only after a wait that returned exactly 0; any other result leaves a thread on the stack: leaked */
+    for (u32 k = 0; k < created; k++)
+    {
+        u32 i = slots[k];
+        if (svcWaitSynchronization(g_sub_thread[i].handle, 0) == 0)
+        {
+            (void)svcCloseHandle(g_sub_thread[i].handle);
+            g_sub_thread[i].handle = 0;
+        }
+        else
+        {
+            g_slot_leaked[i] = true;
+            plog("H0-7 threads slot=%lu still running: marked leaked", (unsigned long)i);
+        }
+    }
 }
 
 /* ---- H0-8: services, each step on its own thread with a one second limit ---- */
@@ -701,12 +863,13 @@ static void service_step(const char *name, void (*body)(void), const char *x_nam
 {
     u32 ms = 0;
     Result create = 0;
+    Result waited = 0;
     g_svc_init = g_svc_a = g_svc_b = 0;
     g_svc_x = g_svc_y = 0;
-    int rc = run_limited(body, 1000, &ms, &create);
-    plog("H0-8 services step=%s status=%s nonblocking_srv=1 ms=%lu create=0x%08lx init=0x%08lx call_a=0x%08lx call_b=0x%08lx %s=%lu %s=%lu",
-         name, run_word(rc), (unsigned long)ms, (unsigned long)create, (unsigned long)g_svc_init, (unsigned long)g_svc_a,
-         (unsigned long)g_svc_b, x_name, (unsigned long)g_svc_x, y_name, (unsigned long)g_svc_y);
+    int rc = run_limited(body, 1000, &ms, &create, &waited);
+    plog("H0-8 services step=%s status=%s nonblocking_srv=1 ms=%lu create=0x%08lx wait=0x%08lx init=0x%08lx call_a=0x%08lx call_b=0x%08lx %s=%lu %s=%lu",
+         name, run_word(rc), (unsigned long)ms, (unsigned long)create, (unsigned long)waited, (unsigned long)g_svc_init,
+         (unsigned long)g_svc_a, (unsigned long)g_svc_b, x_name, (unsigned long)g_svc_x, y_name, (unsigned long)g_svc_y);
 }
 
 void McpProbe_Services(void)
@@ -762,7 +925,7 @@ void McpProbe_Net(void)
     }
     for (u32 i = 0; i < opened; i++)
         (void)socClose(fds[i]);
-    plog("H0-9 net sockets_opened=%lu of 11 (lines tried by the stall command: 2 and 3; line 1 needs patch P10)", (unsigned long)opened);
+    plog("H0-9 net sockets_opened=%lu of 11 (lines tried by the stall commands: T 1, T 2, T 3)", (unsigned long)opened);
 }
 
 /* ---- H0-11: map and hold the three arena ranges; a second press gives them back ---- */
@@ -775,6 +938,15 @@ static void hold_map(void)
     for (u32 i = 0; i < 3; i++)
     {
         u32 out = 0;
+        u32 free_sys = osGetMemRegionFree(MEMREGION_SYSTEM);
+        if (free_sys < k_hold_size[i] || free_sys - k_hold_size[i] < HOLD_FLOOR)
+        {
+            /* the plan's start floor (PLAN section 2.4): the menu needs its cache, so SYSTEM must not run lower */
+            g_hold_mapped[i] = false;
+            plog("H0-11 hold addr=0x%08lx size=0x%lx refused_by_floor free=%lu floor=%lu", (unsigned long)k_hold_addr[i],
+                 (unsigned long)k_hold_size[i], (unsigned long)free_sys, (unsigned long)HOLD_FLOOR);
+            continue;
+        }
         Result res = svcControlMemoryEx(&out, k_hold_addr[i], 0, k_hold_size[i], MEMOP_ALLOC | MEMOP_REGION_SYSTEM,
                                         MEMPERM_READ | MEMPERM_WRITE, true);
         g_hold_mapped[i] = R_SUCCEEDED(res) && out == k_hold_addr[i];

@@ -1,0 +1,64 @@
+diff --git a/sysmodules/rosalina/include/minisoc.h b/sysmodules/rosalina/include/minisoc.h
+index c735171..2534488 100644
+--- a/sysmodules/rosalina/include/minisoc.h
++++ b/sysmodules/rosalina/include/minisoc.h
+@@ -30,6 +30,11 @@ Result miniSocExit(void);
+ 
+ s32 _net_convert_error(s32 sock_retval);
+ 
++// Rosalina-MCP (patch P10): the soc's own fcntl numbers (CTRU soc_fcntl.c), not newlib's O_NONBLOCK (0x4000)
++#define MINISOC_F_GETFL 3
++#define MINISOC_F_SETFL 4
++#define MINISOC_O_NONBLOCK 0x4
++
+ int socSocket(int domain, int type, int protocol);
+ int socBind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+ int socListen(int sockfd, int max_connections);
+@@ -37,6 +42,7 @@ int socAccept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+ int socConnect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+ int socPoll(struct pollfd *fds, nfds_t nfds, int timeout);
+ int socSetsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
++int socFcntl(int sockfd, int cmd, int arg);
+ int socClose(int sockfd);
+ long socGethostid(void);
+ 
+diff --git a/sysmodules/rosalina/source/minisoc.c b/sysmodules/rosalina/source/minisoc.c
+index b763d1d..b0f7456 100644
+--- a/sysmodules/rosalina/source/minisoc.c
++++ b/sysmodules/rosalina/source/minisoc.c
+@@ -503,6 +503,35 @@ int socSetsockopt(int sockfd, int level, int optname, const void *optval, sockle
+     return ret;
+ }
+ 
++// Rosalina-MCP (patch P10): soc:U fcntl, modelled on libctru soc_fcntl.c. cmd and arg are the soc's own values
++// (MINISOC_F_GETFL, MINISOC_F_SETFL, MINISOC_O_NONBLOCK in minisoc.h), not newlib's. No handle, no allocation.
++int socFcntl(int sockfd, int cmd, int arg)
++{
++    int ret = 0;
++    u32 *cmdbuf = getThreadCommandBuffer();
++
++    cmdbuf[0] = IPC_MakeHeader(0x13,3,2); // 0x1300C2
++    cmdbuf[1] = (u32)sockfd;
++    cmdbuf[2] = (u32)cmd;
++    cmdbuf[3] = (u32)arg;
++    cmdbuf[4] = IPC_Desc_CurProcessId();
++
++    ret = svcSendSyncRequest(miniSocHandle);
++    if(ret != 0) {
++        return -1;
++    }
++
++    ret = (int)cmdbuf[1];
++    if(ret == 0)
++        ret = _net_convert_error(cmdbuf[2]);
++
++    if(ret < 0) {
++        return -1;
++    }
++
++    return ret;
++}
++
+ long socGethostid(void)
+ {
+     int ret = 0;

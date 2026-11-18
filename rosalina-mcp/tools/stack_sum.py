@@ -31,8 +31,9 @@ from pathlib import Path
 INDIRECT = "__indirect_call"
 
 # A callee with no `.ci` (libctru, newlib, compiler support) has no figure from GCC. Each entry is an upper bound in
-# bytes with its reason. UNVERIFIED: the figures are estimates for thin IPC and SVC wrappers; the first build on the
-# PC prints every external callee that shows up, and the figures are then checked against the library's disassembly.
+# bytes with its reason. Checked against libctru 2.7.1-1 disassembly, 2026-11-18 (the Opus line review of M0b-1: the
+# push plus `sub sp` of each wrapper): the figures are upper bounds and none is too low. The build prints every
+# external callee that shows up.
 _SVC = (16, "libctru SVC stub (assembly, pushes at most the argument registers)")
 _IPC = (160, "libctru IPC wrapper: command buffer in TLS plus one SVC; small frame (estimate)")
 _INIT = (320, "libctru service init/exit: srvGetServiceHandle plus a lock (estimate)")
@@ -62,7 +63,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "__aeabi_idiv": (16, "libgcc division helper, leaf"), "__aeabi_idivmod": (16, "libgcc division helper, leaf"),
     "__aeabi_ldivmod": (64, "libgcc 64-bit division helper"),
     "svcFlushProcessDataCache": _SVC, "NDMU_EnterExclusiveState": _IPC, "NDMU_LockState": _IPC,
-    "ndmuInit": _INIT, "srvGetServiceHandle": _INIT, "srvIsServiceRegistered": _IPC,
+    "NDMU_UnlockState": _IPC, "NDMU_LeaveExclusiveState": _IPC, "ndmuExit": _INIT, "ndmuInit": _INIT, "srvGetServiceHandle": _INIT, "srvIsServiceRegistered": _IPC,
     "RecursiveLock_Lock": (64, "libctru, loop around SVC stubs (estimate)"),
     "RecursiveLock_Unlock": (64, "libctru, loop around SVC stubs (estimate)"),
     "_net_convert_error": (16, "minisoc/libctru error mapper, leaf (estimate)"),

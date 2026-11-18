@@ -3,11 +3,17 @@
 # Rosalina-MCP build (PLAN 3.1, 3.3, 3.5). Two steps, because nothing that compiles runs on the Mac and the PC has no git:
 #   build.sh fetch [flags]   Mac: clone Luma3DS into .upstream/, check out and verify LUMA_COMMIT, apply patches/series
 #                            (git apply --check first), copy src/; writes out/fetch-stamp.env
-#   build.sh build [flags]   PC (run by build-pc): build sysmodules/rosalina, run the checks, write out/rosalina.cxi
-#                            and out/MANIFEST.json
+#   build.sh build [flags]   PC (run by build-pc): fail unless devkitARM, libctru and gcc equal pins.env, build
+#                            sysmodules/rosalina, run the checks, write this mode's outputs (below)
 #   build.sh [flags]         both, in order; the build step goes to the PC through tools/pc/build-pc (exit 77 = not run)
 # Flags: --stock (no patches, no src/)   --debug (exports MCP_DEFINES=-DMCP_DEBUG; read by patch P1)
-#        --drill S (implies --stock: also write out/rosalina-drill-<S>.cxi, S bytes rounded up to 0x200, magic NCCX)
+#        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
+# Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode:
+#   rosalina-<mode>.cxi   MANIFEST-<mode>.json   stack-<mode>.txt (release and debug only)
+# The build step deletes this mode's outputs first, so a failed build leaves no stale file. The drill manifest records
+# the drill file's size S and SHA-256 (drill_size, drill_sha256); its own sha256/size are the stock file it was cut from.
+# After a good PC run the Mac copies rosalina-<mode>.cxi and MANIFEST-<mode>.json to out/rosalina.cxi and
+# out/MANIFEST.json (the pair `3ds-mcp rosalina install` reads; a drill run makes no pair) and deletes the old pair first.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RM="$ROOT/rosalina-mcp"
@@ -31,6 +37,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
+if [ "$DRILL" != 0 ]; then NAME=drill
+elif [ "$STOCK" = 1 ]; then NAME=stock
+elif [ "$DEBUG" = 1 ]; then NAME=debug
+else NAME=release; fi
 # PLAN 3.5: until sitting H0 has measured the cap, the probe (debug) build is judged against the first drill size
 # (stock + 96 KB), not the stock size. SIZE_CAP_OVERRIDE still wins.
 if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ] && [ -z "${SIZE_CAP_OVERRIDE:-}" ]; then SIZE_CAP=$PROBE_CAP; fi
@@ -60,36 +70,53 @@ do_fetch() {
     echo "fetch ok: $LUMA_TAG $LUMA_COMMIT ($MODE)"
 }
 
+# The toolchain must be the pinned one (M0 SF-9): another devkitARM, libctru or gcc changes the SHA-256 silently.
+check_toolchain() {
+    have_dkp=$(pacman -Q devkitARM 2>/dev/null || true)
+    have_ctru=$(pacman -Q libctru 2>/dev/null || true)
+    have_gcc=$(arm-none-eabi-gcc -dumpfullversion | tr -d '\r')
+    [ "$have_dkp" = "devkitARM $DKP_RELEASE" ] || die "devkitARM is '$have_dkp', pins.env says 'devkitARM $DKP_RELEASE'"
+    [ "$have_ctru" = "libctru $LIBCTRU_VERSION" ] || die "libctru is '$have_ctru', pins.env says 'libctru $LIBCTRU_VERSION'"
+    [ "$have_gcc" = "$GCC_VERSION" ] || die "gcc is '$have_gcc', pins.env says '$GCC_VERSION'"
+}
+
+# Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
+clear_outputs() {
+    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt"
+}
+
 do_build() {
     # shellcheck disable=SC1091
     . "$OUT/fetch-stamp.env"
     [ "$STAMP_MODE" = "$MODE" ] && [ "$STAMP_DEBUG" = "$DEBUG" ] || die "fetch stamp ($STAMP_MODE, debug $STAMP_DEBUG) does not match the flags; run fetch again"
     [ "$SIZE_CAP" -gt 0 ] || die "SIZE_CAP is 0: set it in pins.env (first build: SIZE_CAP_OVERRIDE=99999999)"
     [ "$DRILL" = 0 ] || [ "$STOCK" = 1 ] || die "--drill needs a stock build"
+    unset MCP_DEFINES # patch P1 reads it: a stray value in the job's environment must not turn a release build into a debug build
     [ "$DEBUG" = 0 ] || export MCP_DEFINES=-DMCP_DEBUG
     PYTHONPATH="$ROOT"; export PYTHONPATH
     SM="$UP/sysmodules"
     arm-none-eabi-gcc --version > /dev/null || die "no arm-none-eabi-gcc on PATH"
+    check_toolchain
     got=$(sha256sum "$RM/tools-win/makerom.exe" | cut -d' ' -f1)
     [ "$got" = "$MAKEROM_SHA256" ] || die "makerom.exe sha256 $got is not the pinned $MAKEROM_SHA256"
     PATH="$RM/tools-win:$PATH"; export PATH
-    rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json"
+    clear_outputs
+    BASE="$SM/rosalina/rosalina.cxi"
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
-    cp "$SM/rosalina/rosalina.cxi" "$OUT/rosalina.cxi"
     if [ "$STOCK" = 0 ]; then
         # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
         mode=release; [ "$DEBUG" = 0 ] || mode=debug
         rm -rf "$OUT/ci"; mkdir -p "$OUT/ci"
         cp "$SM"/rosalina/build/*.ci "$OUT/ci/"
         # not piped to tee: a pipe would hide the check's exit status
-        if python3 "$RM/tools/stack_sum.py" --ci-dir "$OUT/ci" --entries "$RM/stack-entries.txt" --mode "$mode" > "$OUT/stack-report.txt"; then
-            cat "$OUT/stack-report.txt"
+        if python3 "$RM/tools/stack_sum.py" --ci-dir "$OUT/ci" --entries "$RM/stack-entries.txt" --mode "$mode" > "$OUT/stack-$NAME.txt"; then
+            cat "$OUT/stack-$NAME.txt"
         else
-            cat "$OUT/stack-report.txt"; die "stack check failed"
+            cat "$OUT/stack-$NAME.txt"; die "stack check failed"
         fi
     fi
-    python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina.cxi" --cap "$SIZE_CAP"
+    python3 -m threeds_mcp.rosalina.cxi check "$BASE" --cap "$SIZE_CAP"
     modules='{}'
     if [ "$STOCK" = 1 ]; then
         for m in loader sm pm pxi; do make -C "$SM/$m" clean; make -C "$SM/$m" all; done
@@ -99,15 +126,22 @@ do_build() {
     elfsize=$(arm-none-eabi-size "$SM/rosalina/rosalina.elf" | awk 'NR==2{printf "{\"text\":%s,\"data\":%s,\"bss\":%s}",$1,$2,$3}')
     tools=$(printf '{"gcc":"%s","pacman":"%s"}' "$(arm-none-eabi-gcc -dumpfullversion)" \
         "$(pacman -Q devkitARM libctru 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')")
-    python3 -m threeds_mcp.rosalina.cxi manifest "$OUT/rosalina.cxi" --cap "$SIZE_CAP" --out "$OUT/MANIFEST.json" \
-        --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$MODE" --field "debug=$DEBUG" \
-        --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
-        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules"
-    if [ "$DRILL" != 0 ]; then
-        python3 -m threeds_mcp.rosalina.cxi drill "$OUT/rosalina.cxi" "$DRILL" "$OUT/rosalina-drill.cxi"
-    fi
     [ -x "$HOST_CC" ] || [ -x "$HOST_CC.exe" ] || die "host C compiler $HOST_CC not found (B0-4 must not be skipped)"
     make -C "$RM/host" test CC="$HOST_CC"
+    # the file for this mode appears only after every check above and the host tests passed
+    [ "$DRILL" != 0 ] || cp "$BASE" "$OUT/rosalina-$NAME.cxi"
+    drillfields=""
+    if [ "$DRILL" != 0 ]; then
+        python3 -m threeds_mcp.rosalina.cxi drill "$BASE" "$DRILL" "$OUT/rosalina-drill.cxi"
+        dsize=$(wc -c < "$OUT/rosalina-drill.cxi" | tr -d ' ')
+        dsha=$(sha256sum "$OUT/rosalina-drill.cxi" | cut -d' ' -f1)
+        drillfields="--json-field drill_size=$dsize --field drill_sha256=$dsha"
+    fi
+    # shellcheck disable=SC2086 # $drillfields is a flag list on purpose (no spaces inside a value)
+    python3 -m threeds_mcp.rosalina.cxi manifest "$BASE" --cap "$SIZE_CAP" --out "$OUT/MANIFEST-$NAME.json" \
+        --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$NAME" --field "debug=$DEBUG" \
+        --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
+        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields
 }
 
 do_pc() {
@@ -119,14 +153,25 @@ do_pc() {
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
     flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
+    clear_outputs
+    [ "$DRILL" != 0 ] || rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json"
     rm -rf "$OUT/pc"
     # shellcheck disable=SC2086 # $flags is a flag list on purpose
     python3 "$PCB" --owner rosalina-mcp --tree "$ROOT" --list "$LIST" --id "rosalina-$(date +%s)" --deadline 3600 --jobs 2 \
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
         --pull 'rosalina-mcp/out/**' -- "sh rosalina-mcp/build.sh build$flags" || return $?
     cp -R "$OUT"/pc/rosalina-mcp/out/* "$OUT/"
-    PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina.cxi" --cap "$SIZE_CAP"
-    echo "sha256 $(shasum -a 256 "$OUT/rosalina.cxi" | cut -d' ' -f1)"
+    [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
+    if [ "$DRILL" = 0 ]; then
+        PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"
+        cp "$OUT/rosalina-$NAME.cxi" "$OUT/rosalina.cxi"
+        cp "$OUT/MANIFEST-$NAME.json" "$OUT/MANIFEST.json"
+    else
+        # the drill file fails the loader's magic check on purpose; compare it with the size and hash its manifest records
+        python3 -c 'import hashlib,json,sys; m=json.load(open(sys.argv[2])); d=open(sys.argv[1],"rb").read(); sys.exit(0 if (len(d),hashlib.sha256(d).hexdigest())==(m["drill_size"],m["drill_sha256"]) else 1)' \
+            "$OUT/rosalina-drill.cxi" "$OUT/MANIFEST-drill.json" || die "rosalina-drill.cxi does not match the drill size and hash in MANIFEST-drill.json"
+    fi
+    echo "sha256 $(shasum -a 256 "$OUT/rosalina-$NAME.cxi" | cut -d' ' -f1)"
 }
 
 case "$STEP" in
