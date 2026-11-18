@@ -9,17 +9,18 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 |---|---|---|
 | work event (`g_work_event`) | `Mcp_Init` (mcp_main.c), `svcCreateEvent` ONESHOT; failure leaves the link off | Process life (one per boot) |
 | `mcp_work` thread handle | `Mcp_Init`, `MyThread_Create` | Process life; the thread ends by return when the stop flag is set |
-| `mcp_net` thread handle | `McpNet_Start` (mcp_net.c) | `MyThread_Join` in `McpNet_Start` (restart) or `McpNet_Join` (pre-termination); a failed join leaves it for the next call |
+| `mcp_net` thread handle | `McpNet_Start` (mcp_net.c) | `join_handle` (mcp_net.c) in `McpNet_Start` (restart) or `McpNet_Join` (pre-termination): it waits itself and closes only when the wait returns 0, so a timed-out join keeps the handle and `g_created` for the next call (Luma's `MyThread_Join` would close it on a timeout; it is not used) |
+| net wake event (`g_wake`) | `McpNet_Start`, once, `svcCreateEvent` ONESHOT; failure makes Start return it | Process life (never closed: `McpNet_Wake` from `Mcp_OnPreTerm` may run at any time, so no handle is ever stale). Signalled by `McpNet_Wake`; the serve loop waits on it for 5 ms (clients) or 50 ms (idle) after a `socPoll` of timeout 0 |
 | listening socket (`g_listen`) | `listen_try` | `close_fd` on every exit of the serve loop and in `teardown`; a failed step closes it at once |
 | accepted sockets (`g_fd[i]`) | `accept_one` then `admit` | `close_conn` (session closed by the core, Wi-Fi loss, stop) and `close_all_conns`; a refused or non-blocking-failed socket is closed in `admit` |
-| soc:U session (`miniSocInit`) | `McpNet_ThreadMain`, after `McpMem_SocFloorOk` | `miniSocExit` in `teardown` (refcounted; pre-termination then unlocks the state as stock does) |
+| soc:U session (`miniSocInit`) | `McpNet_ThreadMain`, after `McpMem_SocFloorOk` | `miniSocExit` in `teardown` (refcounted; at pre-termination the stock forced unlock has already run, see "P5 order") |
 | SD file handles (`g_file[]`, 8 slots) | `plat_fs_open` | `plat_fs_close`; every open in mcp_work.c and mcp_plat.c is paired with a close on all paths |
 | directory handle (`g_dir.h`) | `plat_fs_list` | `dir_cache_close` on end of listing, on a read error, on a different folder, and before delete or rename |
 | archive handles | `sd_open_archive` | `FSUSER_CloseArchive` on the same call path, success or failure |
 | PS service (`psInit`) | `plat_random` | `psExit` in the same call |
 | `FSUSER_OpenFileDirectly` handles | `kind_of` | `FSFILE_Close` in the same call |
 | `FSUSER_OpenDirectory` handle in `kind_of` | `kind_of` | `FSDIR_Close` in the same call |
-| LightLocks (`g_lock` in mcp_plat.c and mcp_mem.c) | `McpPlat_Init`, `McpMem_Init` (from `Mcp_Init`, before any thread of ours) | Never closed (no kernel object) |
+| LightLocks (`g_lock` in mcp_plat.c and mcp_mem.c) | `McpPlat_Init`, which calls `McpMem_Init` (`Mcp_Init` calls `McpPlat_Init` first, before any thread of ours) | Never closed (no kernel object) |
 
 ## Allocations
 
@@ -42,17 +43,19 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | `svcSignalEvent` | ignored on purpose (`McpMain_RequestStart`, `Mcp_OnPreTerm`): every wait has a timeout |
 | `svcWaitSynchronization` (work event) | ignored on purpose: a timeout is the normal wake |
 | `MyThread_Create` (net) | `McpNet_Start` returns it; `start_link` sets START_FAILED with the code |
-| `MyThread_Join` | `McpNet_Start` (returns the error), `McpNet_Join` (returns it; `Mcp_OnPreTerm` goes on either way, Luma is ending) |
+| `svcWaitSynchronization` (net thread handle, `join_handle`) | `McpNet_Start` (returns a non-zero result, the timeout included), `McpNet_Join` (returns it; `Mcp_OnPreTerm` goes on either way, Luma is ending). Close only on 0 |
+| `svcWaitSynchronization` (`g_wake`) | ignored on purpose: a timeout is the normal wake |
 | `miniSocInit` | `McpNet_ThreadMain`: failure shows "waiting for Wi-Fi" with the code and retries after 1 s |
-| `socGethostid` | `wifi_up`: 0 means no Wi-Fi |
-| `socSocket`, `socBind`, `socListen` | `listen_try`: the step number (1 socket, 2 non-blocking, 3 bind, 4 listen) is the page's code; the socket is closed |
+| `socGethostid` | `wifi_up`: 0 means no Wi-Fi. As built, this stands in for the Wi-Fi state call of PLAN 4.1 (no address, no link); it costs one soc request per check, once a second at most. A loss of 5 s or more makes the floor be read again (`McpMem_SocFloorOk`) before the listen returns; below it, the link goes LOW_MEMORY and soc is released |
+| `socSocket`, `socBind`, `socListen` | `listen_try`: the step (1 socket, 2 non-blocking, 3 bind, 4 listen) and the call's soc result (low 16 bits) make the page's code, `step << 16 \| result`; the socket is closed |
 | `socFcntl` (GETFL, SETFL, read back) | `make_nonblocking`; a socket whose bit did not set is closed and counted in `McpNet_BadSockets` |
 | `socSetsockopt` (REUSEADDR) | ignored on purpose (an option only) |
 | `socAccept` | `accept_one`: a negative value means nothing taken (poll said readable first) |
-| `socPoll` | `plat_net_send`, `plat_net_recv`, `serve_step`: negative or ERR/HUP/NVAL ends the connection or the listen |
+| `socPoll` | `plat_net_send`, `plat_net_recv`, `serve_step` (timeout 0 everywhere; the loop's wait is on `g_wake`, PLAN 2.5): negative or ERR/HUP/NVAL ends the connection or the listen |
 | `socSend`, `socRecv` | `plat_net_send` (negative = PLAT_E_IO), `plat_net_recv` (0 = PLAT_E_CLOSED, negative = PLAT_E_IO) |
 | `socClose` | ignored on purpose (nothing more can be done) |
 | `miniSocExit` | ignored on purpose in `teardown` |
+| P5 order | `handlePreTermNotification`: the stock `miniSocUnlockState(true)` (forced, no IPC, clears `exclusiveStateEntered`) runs first, then `Mcp_OnPreTerm`. Our `miniSocExit` then finds no NDM state to undo and makes no NDMU call while the system ends, so the two unlocks cannot race |
 | `svcControlMemoryEx` | `McpMem_Take` (address and result both checked), `McpMem_Give` (refused free keeps the size) |
 | `svcFlushDataCacheRange` | no result; the range is checked first (`shot_range_ok`) in `plat_scr_flush` |
 | `svcCustomBackdoor` | `plat_scr_copy`: failure is PLAT_E_IO |
