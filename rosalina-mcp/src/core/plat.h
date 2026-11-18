@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * The platform seam of the pure-C core: file calls only (this slice). Screens, time, random, sockets and keys are added
- * by later slices. The console implements these in mcp_plat.c over FSUSER/FSFILE; the host tests implement them in
+ * The platform seam of the pure-C core: file calls (M1a-2) and, from M1s-1, screens, memory, time, random, sockets and
+ * the key. The console implements these in mcp_plat.c over FSUSER/FSFILE; the host tests implement them in
  * host/plat_mem.c (an in-memory file system). Nothing in src/core may call the OS except through here.
  *
  * Contract for every implementer:
@@ -27,6 +27,7 @@
 #define PLAT_E_NOSPC (-5)    /* the card is full */
 #define PLAT_E_NOTEMPTY (-6) /* delete of a folder that has entries */
 #define PLAT_E_ISDIR (-7)    /* a file call on a folder */
+#define PLAT_E_CLOSED (-8)   /* the peer closed the connection (plat_net_recv, after the last byte was delivered) */
 
 typedef int32_t PlatFile; /* a handle; valid values are >= 0 */
 
@@ -71,5 +72,60 @@ int plat_fs_mkdir(const char *path); /* PLAT_E_EXIST when it exists; the parent 
 int plat_fs_list(const char *dir, uint32_t index, PlatDirEnt *out);
 /* FS_FREE: free bytes and total bytes of the card (either pointer may not be NULL). */
 int plat_fs_free_space(uint64_t *free_bytes, uint64_t *total_bytes);
+
+/* ---- M1s-1: screens ------------------------------------------------------------------------------------------- */
+
+/* One register set of one screen (PLAN 5.1): select, address 1, address 2, format, stride, as the GPU registers hold
+ * them (physical addresses). screen 0 = top left, 1 = bottom, 2 = top right (its addresses are the right-eye pair;
+ * select, format and stride are the top screen's registers). */
+typedef struct {
+    uint32_t sel;
+    uint32_t addr1;
+    uint32_t addr2;
+    uint32_t fmt;
+    uint32_t stride;
+} PlatFbRegs;
+
+/* Read the register set of screen (0, 1 or 2). PLAT_OK or PLAT_E_INVAL / PLAT_E_IO. */
+int plat_scr_regs(unsigned screen, PlatFbRegs *out);
+/* Write back and drop the data cache over [paddr, paddr + len) so the next copy reads fresh bytes (PLAN 5.1). The core
+ * calls it before each strip copy and has checked the range first. */
+int plat_scr_flush(uint32_t paddr, size_t len);
+/* Copy len bytes (at most 16 KB per call) from physical address paddr into dst. */
+int plat_scr_copy(uint32_t paddr, void *dst, size_t len);
+/* 1 while the Rosalina menu is open (no new arena then, PLAN 2.4). */
+int plat_menu_is_open(void);
+
+/* ---- M1s-1: memory --------------------------------------------------------------------------------------------- */
+
+#define PLAT_REGION_SYSTEM 0u
+#define PLAT_REGION_BASE 1u
+#define PLAT_REGION_APPLICATION 2u
+
+/* Free bytes of a memory region. */
+int plat_region_free(unsigned region, uint64_t *bytes);
+/* The shot arena (PLAN 2.4): exactly bytes, or NULL when refused. The core has already tested the floor. One at a time. */
+void *plat_arena_take(size_t bytes);
+void plat_arena_give(void *p);
+
+/* ---- M1s-1: time and random ------------------------------------------------------------------------------------ */
+
+uint32_t plat_now_ms(void);          /* monotonic milliseconds; wraps at 2^32 (compare by subtracting) */
+uint64_t plat_ticks(void);           /* the console's tick counter */
+uint32_t plat_clock_secs2000(void);  /* seconds since 2000-01-01, the console clock */
+void plat_sleep_ms(uint32_t ms);
+/* n random bytes. PLAT_OK or PLAT_E_IO. */
+int plat_random(void *buf, size_t n);
+uint8_t plat_random_source(void);    /* 0 = the console's PS service, 1 = the fallback of PLAN 9.1 */
+
+/* ---- M1s-1: sockets and the key ------------------------------------------------------------------------------- */
+
+/* Non-blocking, one call per connection id. send: *sent bytes were taken (0 when the socket is full). recv: *got bytes
+ * were read (0 when none are waiting); PLAT_E_CLOSED once the peer has closed and everything was delivered. */
+int plat_net_send(int conn, const void *buf, size_t len, size_t *sent);
+int plat_net_recv(int conn, void *buf, size_t cap, size_t *got);
+/* The 32-byte key K (/luma/mcp/key.bin). PLAT_OK, PLAT_E_NOENT when there is none (not paired), PLAT_E_IO for a file
+ * that cannot be read or is not exactly 32 bytes. */
+int plat_key_read(uint8_t key[32]);
 
 #endif

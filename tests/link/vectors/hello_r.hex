@@ -1,0 +1,30 @@
+# console to Mac: HELLO_R for build 1, Luma v13.4 b3282131, paired, caps bits 0 and 1
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x02 HELLO_R
+02
+# seq 0
+00000000
+# len 31
+1f000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# protocol version 3
+03
+# fork build number 1 (u16)
+0100
+# Luma base major 13, minor 4
+0d04
+# first 4 bytes of the base commit b3282131
+b3282131
+# state flags (u16): bit 0 paired
+0100
+# capability bits (u32): bit 0 and bit 1
+03000000
+# console nonce Nc
+a0a1a2a3a4a5a6a7a8a9aaabacadaeaf

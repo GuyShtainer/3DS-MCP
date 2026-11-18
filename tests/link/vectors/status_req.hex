@@ -1,0 +1,18 @@
+# Mac to console: STATUS, tagged
+# PROTOCOL.md section 2 header, key K = 00..1f, Nc = a0..af, Nm = b0..bf
+# magic 'M' '3'
+4d33
+# protocol version 3
+03
+# type 0x11 STATUS
+11
+# seq 3
+03000000
+# len 0
+00000000
+# flags 0x0000
+0000
+# reserved 0
+0000
+# tag: first 8 bytes of HMAC(session key, dir 0x4d || header || payload)
+fe0a5d0e6fe6c7eb

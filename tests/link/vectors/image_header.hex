@@ -1,0 +1,17 @@
+# image header (PROTOCOL.md section 9), 21 bytes, top screen RGB565
+# screen 0 = top left
+00
+# format 2 = RGB565
+02
+# pixels per stored line 240 (u16)
+f000
+# stored lines 400 (u16)
+9001
+# stride 480 bytes (u16)
+e001
+# flags 0x01 = torn
+01
+# byte length 192000 (u32)
+00ee0200
+# console tick 0x0102030405060708 (u64)
+0807060504030201
