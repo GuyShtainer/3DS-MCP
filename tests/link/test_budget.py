@@ -11,7 +11,7 @@ from tests.link.scripted import Conn, ScriptedConsole, status_payload
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
-from threeds_mcp.server.linktools import SETTLE_MARGIN_S, TIMER_BUDGET
+from threeds_mcp.server.linktools import REBOOT_BUDGET, SETTLE_MARGIN_S, TIMER_BUDGET
 from threeds_mcp.server.results import Reason
 from threeds_mcp.server.routing import settled_result
 
@@ -57,6 +57,23 @@ def silent_quiet(conn: Conn) -> None:
 def test_margin_is_one_slow_connect_one_reply_and_a_poll():
     assert SETTLE_MARGIN_S == link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S == 34.0
     assert TIMER_BUDGET.deadline_s >= 2 * link.LOST_S + link.RECONNECT_S + SETTLE_MARGIN_S
+    # nit r2-4: a slow first connect must not cut the reboot's 120 s window
+    assert REBOOT_BUDGET.deadline_s >= link.RECONNECT_REBOOT_S + 45.0 + SETTLE_MARGIN_S
+
+
+def test_reboot_proof_names_a_budget_cut_no_reconnect_in_budget(make, monkeypatch):
+    """nit r2-3: the proof path uses the same _clipped test as settle."""
+    _, lk = make(silent_quiet)
+    clock = lk.clock
+
+    def unsettled(op, started):
+        raise link._Unsettled("no link")
+
+    monkeypatch.setattr(lk, "_settle_reboot", unsettled)
+    clipped = link.Op(b"x" * 16, "REBOOT", frames.T_REBOOT, reconnect_s=120.0, reboot=True, budget_end=clock.now() - 1.0)
+    assert lk._reboot_proof(clipped).code == "no_reconnect_in_budget"
+    open_ = link.Op(b"y" * 16, "REBOOT", frames.T_REBOOT, reconnect_s=120.0, reboot=True, budget_end=clock.now() + 1000.0)
+    assert lk._reboot_proof(open_).code == "no_reconnect"
 
 
 def test_slow_hello_near_the_end_of_the_budget_still_ends_by_the_budget(make):
@@ -72,10 +89,22 @@ def test_slow_hello_near_the_end_of_the_budget_still_ends_by_the_budget(make):
 
 
 def test_a_connect_that_uses_the_whole_budget_sends_nothing(make):
-    console, lk = make(silent_quiet, cls=SlowHello, delay_s=9.0)
-    result = lk.quiet(5, 8.0)  # the connect (9 s) outlasts the budget; the command is never sent
-    assert result.kind in (ResultKind.REFUSED, ResultKind.FAILED), result
+    # io_timeout 20: the connect (HELLO after 9 s) succeeds and uses the 8 s budget, so this is the post-connect branch
+    got: list[int] = []
+
+    def recording(conn: Conn) -> None:
+        try:
+            while True:
+                got.append(conn.read_frame().type)
+        except Exception:  # the Mac closed
+            return
+
+    console, lk = make(recording, cls=SlowHello, delay_s=9.0, io_timeout=20.0)
+    result = lk.quiet(5, 8.0)
+    assert (result.kind, result.code) == (ResultKind.REFUSED, "no_budget"), result
     assert not result.latches
+    lk.close()
+    assert frames.T_QUIET not in got, "the console received a QUIET frame"
 
 
 # ---- nit r6 -----------------------------------------------------------------------------------------------------------

@@ -117,3 +117,16 @@ def test_denylist_is_never_excused(repo):
     for mode in MODES:
         rc, out = run(repo, mode)
         assert rc == 1 and "private value" in out, (mode, out)
+
+
+def test_the_local_path_patterns_do_not_match_this_files_own_text():
+    """R2-B1 step 4: the checker's local-path regexes (read from the script) must not hit this fixture file's source,
+    or the file would fail the gate it tests."""
+    import re
+
+    script = SCRIPT.read_text()
+    patterns = re.findall(r"""check_pattern "local path" -E '([^']+)'""", script)
+    assert len(patterns) >= 3, patterns
+    text = Path(__file__).read_text()
+    for pattern in patterns:
+        assert not re.search(pattern, text), f"{pattern!r} matches tests/test_public_check.py"

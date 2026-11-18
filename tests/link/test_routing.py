@@ -517,7 +517,8 @@ def test_describe_shows_carried_fields_and_hides_the_running_title():
     from tests.link.test_frames import vector
 
     data = _described(vector("status_ok_119"))
-    assert data["not_reported_yet"] == []
+    assert data["not_reported_yet"] == ["module_headroom"]  # byte 104 is never filled; only the manifest can report it (R2-S1)
+    assert "module_headroom" not in data["console"] and "module_headroom" in data["not_read"]
     console = data["console"]
     assert (console["battery_pct"], console["charging"], console["cpu_mhz"], console["delete_setting"]) == (74, True, 804, "own")
     assert console["staged_sha4"] == "deadbeef"

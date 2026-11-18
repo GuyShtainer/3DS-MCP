@@ -9,7 +9,9 @@ debugprobe/tests/golden/frame-row-rgba8.hex 6ba75752f640657d157738d560075aae99da
 # A trailing " content" also excuses that exact blob from the content-pattern scan; plain lines do not.
 # Vendored JPEGENC (bitbank2/JPEGENC f51421bd), byte-identical with upstream; the content scan would flag the
 # upstream author's folder in a commented-out line of jpegenc.inl. JPEGENC.h and LICENSE need no line.
+# A content line is also right for a past blob that history keeps and cannot rewrite (see the next entry).
 rosalina-mcp/src/vendor/jpegenc/jpegenc.inl 69f1459646509ebea1458ed94a62494b08638cc7 content
 # tests/test_public_check.py as first committed (6304f24) held a fake home-folder path as test data; that
-# blob only. The file now builds the path at run time.
+# blob only. The file now builds the path at run time. The checker's own fixture in three commits that cannot be
+# rewritten (review re-check 2).
 tests/test_public_check.py fe3219d338be19965b8756376a29ff6f5dc46b25 content

@@ -144,8 +144,17 @@ def test_status_119_vector_decodes_every_field():
     assert (status.free_system, status.free_base, status.free_application, status.floor) == (1000, 2000, 3000, 500)
     assert (status.battery_pct, status.charging, status.sd_free) == (74, True, 4 << 30)
     assert (status.quiet_ms_left, status.keep_awake_ms_left, status.release_ms_left) == (1000, 2000, 3000)
-    assert (status.running_title, status.cpu_mhz, status.module_headroom) == (0x0004000000ABCDEF, 804, 0x100000)
+    assert (status.running_title, status.cpu_mhz, status.module_headroom) == (0x0004000000ABCDEF, 804, None)
     assert (status.permissions, status.delete_setting, status.input_arm, status.debugger_arm) == (3, "own", 2, 1)
     assert (status.granted_folders, status.staged_update, status.staged_sha4, status.stream) == (5, True, bytes.fromhex("deadbeef"), True)
     assert status.carried == {name for name, *_ in frames.STATUS_FIELDS}
-    assert not status.unread and not status.anomalies
+    assert status.unread == {"module_headroom"} and not status.anomalies  # byte 104 is never filled
+
+
+def test_byte_104_any_value_but_all_ones_is_an_anomaly_and_never_a_headroom():
+    """R2-S1: PROTOCOL 8.1 row 104 is never filled (always 0xFFFFFFFF); a value there is not read as this console's headroom."""
+    payload = bytearray(vector("status_ok_119"))
+    payload[104:108] = (0x100000).to_bytes(4, "little")
+    status = frames.decode_status(bytes(payload))
+    assert status.module_headroom is None and "module_headroom" not in status.unread
+    assert status.anomalies == ("module_headroom_out_of_range",)
