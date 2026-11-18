@@ -32,10 +32,7 @@ static int gate(Session *s, const ProtoHeader *h, size_t want, int *done)
 
 int cmd_arm(Session *s, const ProtoHeader *h, const uint8_t *payload, int disarm)
 {
-    PlatArmResult r;
-    uint8_t out[CMD_ARM_REPLY_LEN];
     unsigned bits;
-    unsigned i;
     int done;
     int rc;
     if (s == NULL || h == NULL || s->cmd == NULL || payload == NULL) {
@@ -48,27 +45,65 @@ int cmd_arm(Session *s, const ProtoHeader *h, const uint8_t *payload, int disarm
     if (done != 0) {
         return rc;
     }
-    bits = payload[OP_ID_LEN]; /* the op id (first 16 bytes) is M1b-2's */
+    bits = payload[OP_ID_LEN];
     if (bits == 0u || (bits & ~(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER)) != 0u) {
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
         return 1;
     }
-    memset(&r, 0, sizeof r);
     if (!disarm && !s->cmd->link.control_addr_ok) { /* the filter needs the control connection's address */
         return reply_err(s, MCP_E_IO, (uint32_t)PLAT_E_IO);
     }
-    rc = disarm ? plat_disarm(bits, &r) : plat_arm(bits, s->cmd->link.control_addr, &r);
+    return cmd_s_accept(s, h, payload, JOB_OTHER, (uint8_t)bits, s->cmd->link.control_addr);
+}
+
+/* The worker's half of ARM and DISARM, NET_RELEASE; the post step of NET_RELEASE. */
+static int exec_arm(CmdPend *p)
+{
+    PlatArmResult r;
+    uint8_t out[CMD_ARM_REPLY_LEN];
+    unsigned i;
+    int rc;
+    memset(&r, 0, sizeof r);
+    rc = (p->type == CMD_T_DISARM) ? plat_disarm(p->arg8, &r) : plat_arm(p->arg8, p->arg32, &r);
     if (rc == PLAT_E_NOSYS) {
-        return reply_err(s, MCP_E_UNSUPPORTED, h->type);
+        cmd_pend_err(p, MCP_E_UNSUPPORTED, p->type);
+    } else if (rc != PLAT_OK) {
+        cmd_pend_err(p, MCP_E_IO, (uint32_t)rc);
+    } else {
+        for (i = 0; i < 2u; i++) {
+            out[5u * i] = r.state[i];
+            wr_u32(out + 5u * i + 1u, (uint32_t)r.code[i]);
+        }
+        cmd_pend_ok(p, out, sizeof out);
     }
-    if (rc != PLAT_OK) {
-        return reply_err(s, MCP_E_IO, (uint32_t)rc);
+    return 0;
+}
+
+int cmd_exec_link(CmdCtx *c, CmdPend *p)
+{
+    (void)c;
+    if (p->type == CMD_T_NET_RELEASE) {
+        p->post = 1u; /* OK first; then disarm, release, `done` */
+        p->reply_close = 1u;
+        cmd_pend_ok(p, NULL, 0u);
+        return 0;
     }
-    for (i = 0; i < 2u; i++) {
-        out[5u * i] = r.state[i];
-        wr_u32(out + 5u * i + 1u, (uint32_t)r.code[i]);
+    return exec_arm(p);
+}
+
+int cmd_post_link(CmdCtx *c, CmdPend *p)
+{
+    PlatArmResult r;
+    int rc;
+    memset(&r, 0, sizeof r);
+    (void)plat_disarm(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER, &r); /* only what the link armed; NOSYS before M5 is fine */
+    rc = plat_net_release(p->arg32);
+    if (rc == PLAT_OK) {
+        c->link.release_on = 1;
+        c->link.release_until_ms = plat_now_ms() + p->arg32 * 60000u;
     }
-    return (session_ok(s, out, sizeof out) != 0) ? 1 : 0;
+    cmd_journal_done(c, p, (rc == PLAT_OK) ? 0u : (unsigned)MCP_E_IO);
+    return rc;
 }
 
 int cmd_quiet(Session *s, const ProtoHeader *h, const uint8_t *payload)
@@ -124,8 +159,6 @@ int cmd_keep_awake(Session *s, const ProtoHeader *h, const uint8_t *payload)
 
 int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
-    PlatArmResult r;
-    LinkState *l;
     uint32_t min;
     int done;
     int rc;
@@ -136,7 +169,6 @@ int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (done != 0) {
         return rc;
     }
-    l = &s->cmd->link;
     min = rd_u16(payload + OP_ID_LEN);
     if (min == 0u) {
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
@@ -145,14 +177,5 @@ int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (min > NET_RELEASE_MAX_MIN) {
         return reply_err(s, MCP_E_TOO_BIG, min);
     }
-    if (session_ok(s, NULL, 0) != 0) {
-        return 1; /* the Mac never heard OK: the link stays as it is */
-    }
-    memset(&r, 0, sizeof r);
-    (void)plat_disarm(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER, &r); /* only what the link armed; NOSYS before M5 is fine */
-    if (plat_net_release(min) == PLAT_OK) {
-        l->release_on = 1;
-        l->release_until_ms = plat_now_ms() + min * 60000u;
-    }
-    return 1; /* this connection ends; the glue closes the others */
+    return cmd_s_accept(s, h, payload, JOB_OTHER, 0u, min);
 }

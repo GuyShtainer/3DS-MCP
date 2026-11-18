@@ -12,6 +12,19 @@
  *     --menu               the Rosalina menu is open (no arena: strip route)
  *     --free <bytes>       free SYSTEM memory; --floor <bytes> the floor in force (defaults 8 MiB and 1 MiB)
  *     --top-addr <hex>     physical address of the top buffer (to try a bad framebuffer address)
+ * Fault switches (PLAN 9.5; all off by default, none changes the bytes of HELLO, AUTH, PING, STATUS or SHOT):
+ *     --arm                  plat_arm / plat_disarm exist (ARM and DISARM are then answered, not UNSUPPORTED)
+ *     --running-title <hex>  an application with this title id runs (REBOOT then needs force)
+ *     --fake-clock <k>       time is a counter that runs k times faster than real time (every 50 ms loop = 50 k ms)
+ *     --hash-s <n>           every SELFTEST fake job lasts n seconds of that clock (a 5-minute hash is --hash-s 300)
+ *     --stall-s <n>          the worker waits n seconds before it takes a queued command (an SD call that stalls)
+ *     --drop-after-frame <n> close the connection once the console has sent n frames on it
+ *     --cut-after <n>        a power cut: file call number n+1 after the start, and every later one, fail (the card is an in-memory one)
+ *     --fail-journal         every journal `begin` fails (the card refuses the write): ERR JOURNAL
+ *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
+ * Not yet (they need the file or AM commands of M6/M7): drop with half a buffer received, fail a write, AM error at finish,
+ * power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
+ * refuses (plat_mem.c). Set MCP_SELFTEST to build the SELFTEST fake jobs the long-job switches use.
  * One connection at a time. Not a model of the console's timing, memory map, or errors.
  */
 #include <stdio.h>
@@ -19,7 +32,9 @@
 #include <string.h>
 
 #include "../src/core/cmd.h"
+#include "../src/core/journal.h"
 #include "../src/core/pixfmt.h"
+#include "plat_mem.h"
 #include "plat_posix.h"
 
 typedef struct {
@@ -37,10 +52,23 @@ typedef struct {
     uint32_t floor;
     int have_top_addr;
     uint32_t top_addr;
+    int arm;
+    uint64_t running_title;
+    unsigned fake_clock;
+    unsigned hash_s;
+    unsigned stall_s;
+    unsigned drop_after;
+    long cut_after;
+    int fail_journal;
+    int reboot_fails;
 } Opts;
 
 static CmdCtx g_cmd;
 static Session g_sess;
+static Journal g_journal;
+static uint32_t g_boot = 7u;
+static uint32_t g_stall_until;
+static int g_stalling;
 
 static int hexval(char c)
 {
@@ -81,6 +109,7 @@ static int parse_opts(int argc, char **argv, Opts *o)
     o->fmt = PIX_RGB565;
     o->free_bytes = 8u * 1024u * 1024u;
     o->floor = 1024u * 1024u;
+    o->cut_after = -1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -92,8 +121,32 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->wide = 1;
         } else if (strcmp(a, "--top-3d") == 0) {
             o->td = 1;
+        } else if (strcmp(a, "--arm") == 0) {
+            o->arm = 1;
+        } else if (strcmp(a, "--fail-journal") == 0) {
+            o->fail_journal = 1;
+        } else if (strcmp(a, "--reboot-fails") == 0) {
+            o->reboot_fails = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--running-title") == 0) {
+            o->running_title = strtoull(v, NULL, 16);
+            i++;
+        } else if (strcmp(a, "--fake-clock") == 0) {
+            o->fake_clock = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--hash-s") == 0) {
+            o->hash_s = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--stall-s") == 0) {
+            o->stall_s = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--drop-after-frame") == 0) {
+            o->drop_after = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--cut-after") == 0) {
+            o->cut_after = strtol(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--port") == 0) {
             o->port = (unsigned)strtoul(v, NULL, 10);
             i++;
@@ -138,6 +191,12 @@ static void apply_opts(const Opts *o)
     px.have_key = o->have_key;
     memcpy(px.key, o->key, 32u);
     px.menu_open = o->menu;
+    px.arm_enabled = o->arm;
+    px.running_title = o->running_title;
+    px.reboot_fail = o->reboot_fails;
+    if (o->fake_clock != 0u) {
+        px.manual_time = 1;
+    }
     px.free_bytes[PLAT_REGION_SYSTEM] = o->free_bytes;
     for (s = 0; s < 3u; s++) {
         px.regs[s].fmt = (px.regs[s].fmt & ~7u) | o->fmt;
@@ -158,14 +217,79 @@ static void apply_opts(const Opts *o)
     }
 }
 
+/* A fresh command layer for boot number boot: the journal is read back from the card, as the console does at start. */
+static void fresh_cmd(const Opts *o, uint32_t boot)
+{
+    plat_mem_mkdirs(JOURNAL_DIR);
+    memset(&g_journal, 0, sizeof g_journal);
+    (void)journal_load(&g_journal, boot);
+    cmd_init(&g_cmd, boot, journal_current_line(&g_journal), o->floor, plat_now_ms());
+    g_cmd.journal = &g_journal;
+    g_cmd.auto_worker = 0; /* the fake runs the worker itself, between pumps */
+    g_cmd.test_job_secs = o->hash_s;
+    g_stalling = 0;
+}
+
+static int queued_command(void)
+{
+    unsigned i;
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        if (g_cmd.pend[i].state == PEND_QUEUED) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The worker thread of the fake: --stall-s holds it before it takes a command; --fail-journal makes the begin line fail. */
+static int work(const Opts *o)
+{
+    unsigned n;
+    int did = 0;
+    for (n = 0; n < 16u; n++) {
+        if (o->stall_s != 0u && queued_command() && !g_cmd.job.active) {
+            if (!g_stalling) {
+                g_stalling = 1;
+                g_stall_until = plat_now_ms() + o->stall_s * 1000u;
+            }
+            if ((int32_t)(plat_now_ms() - g_stall_until) < 0) {
+                break;
+            }
+            g_stalling = 0;
+        }
+        if (o->fail_journal && queued_command() && !g_cmd.job.active) {
+            plat_mem_fail_once(plat_mem_calls());
+        }
+        if (cmd_worker_step(&g_cmd) == 0) {
+            break;
+        }
+        did = 1;
+    }
+    return did;
+}
+
 static void serve(PxSock c, const Opts *o)
 {
     px_conn_set(0, c);
-    cmd_init(&g_cmd, 7u, 0u, o->floor, plat_now_ms());
     session_init(&g_sess, 0, &g_cmd);
     for (;;) {
         (void)px_wait_readable(c, 50u);
+        if (o->fake_clock != 0u) {
+            px.now_ms += 50u * o->fake_clock;
+        }
         if (session_pump(&g_sess) != 0) {
+            break;
+        }
+        if (work(o) && session_pump(&g_sess) != 0) {
+            break;
+        }
+        if (o->drop_after != 0u && g_sess.tx.next >= o->drop_after) {
+            break; /* a cut connection */
+        }
+        if (px.reboot_pending) {
+            px.reboot_pending = 0;
+            g_boot++;
+            plat_mem_power_back();
             break;
         }
     }
@@ -181,10 +305,18 @@ int main(int argc, char **argv)
     unsigned port = 0;
     if (parse_opts(argc, argv, &o) != 0 || px_net_startup() != 0) {
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
-                        "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n");
+                        "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
+                        "       [--arm] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
+                        "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails]\n");
         return 2;
     }
     apply_opts(&o);
+    plat_mem_reset();
+    plat_mem_put(SELF_REMOVE_CXI, "module", 6u);
+    fresh_cmd(&o, g_boot);
+    if (o.cut_after >= 0) {
+        plat_mem_fail_after(o.cut_after + plat_mem_calls());
+    }
     l = px_listen(o.port, &port);
     if (l == PX_NOSOCK) {
         fprintf(stderr, "fakeconsole: cannot listen\n");
@@ -198,6 +330,9 @@ int main(int argc, char **argv)
             break; /* nobody came: the fake does not linger */
         }
         serve(c, &o);
+        if (g_cmd.boot_count != g_boot) { /* a reboot happened: the console starts over, the card stays */
+            fresh_cmd(&o, g_boot);
+        }
         if (o.once) {
             break;
         }

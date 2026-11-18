@@ -8,7 +8,7 @@ ifeq ($(shell command -v $(CC) >/dev/null 2>&1 && echo yes),)
 $(error host C compiler '$(CC)' not found: the host tests must not be skipped)
 endif
 CFLAGS ?= -std=c11 -O1 -g
-CFLAGS += -Wall -Wextra -Werror -Wpedantic
+CFLAGS += -Wall -Wextra -Werror -Wpedantic -DMCP_SELFTEST
 ifeq ($(SAN),1)
 CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 endif
@@ -24,7 +24,7 @@ TESTS += test_policy test_journal test_fsseq
 TESTS += test_pixfmt test_session test_shot test_fakeconsole
 
 # M1b-1: pairing, roles, link commands, the sleep machine
-TESTS += test_link
+TESTS += test_link test_ops
 
 .PHONY: test clean
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
@@ -63,23 +63,25 @@ $(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src
 	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c plat_mem.c
 
 # M1s-1
-M1S1_CORE := ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
-M1S1_DEPS := $(M1S1_CORE) plat_posix.c plat_posix.h testmac.h $(M1A1_H)
+M1S1_CORE := ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
+M1S1_DEPS := $(M1S1_CORE) plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
 ifeq ($(OS),Windows_NT)
 M1S1_LIBS := -lws2_32
 endif
 $(BUILD)/test_pixfmt: test_pixfmt.c ../src/core/pixfmt.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_pixfmt.c ../src/core/pixfmt.c
 $(BUILD)/test_session: test_session.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_session.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ test_session.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_shot: test_shot.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_shot.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ test_shot.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_link: test_link.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_link.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ test_link.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_ops: test_ops.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_ops.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -o $@ fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 
 $(BUILD):
 	mkdir -p $@

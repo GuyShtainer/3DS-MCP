@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "journal.h"
 #include "proto.h"
 #include "session.h"
 
@@ -16,6 +17,70 @@
 #define CMD_T_SHOT 0x20u
 
 #define CMD_STRIP_BYTES 16384u /* buf_shot: one strip */
+
+/* ---- M1b-2: S commands, the pending list, the worker (PROTOCOL.md 4.1; PLAN 6.2, 9.3) ---------------------------------
+ * The network thread (session_pump -> cmd_dispatch) only ACCEPTS an S command: it checks the op id, puts the command on
+ * the pending list (state PEND_QUEUED) and answers nothing yet. The worker (cmd_worker_step, mcp_work on the console) takes
+ * the oldest queued command, writes its journal `begin` line (then it is in the op ring), runs it, writes `done` and
+ * leaves the reply in the entry; the network thread sends it (cmd_deliver, called by session_pump). A queued command whose
+ * session ends is removed and never runs. A running one finishes; its reply is dropped. OP_QUERY answers `pending` from
+ * this list and everything else from the ring, in memory.
+ * Commands that do something to the link itself after OK (NET_RELEASE, REBOOT) have `post` set: the OK is delivered first,
+ * then the worker runs the post step, then writes `done`. If the OK never reached the Mac the post step is not run (the
+ * journal gets `cancel`). */
+#define CMD_PEND_MAX 8u
+#define CMD_REPLY_MAX 16u     /* bytes of an OK payload an S command can leave in its pending entry */
+#define CMD_PROGRESS_MS 5000u /* PROTOCOL 6.4: a PROGRESS frame every 5 s while a command is queued or running */
+#define CMD_PROGRESS_LEN 19u  /* u8 job kind, u64 done, u64 total, u16 seconds in the current SD or AM call */
+
+enum { PEND_FREE = 0, PEND_QUEUED, PEND_RUNNING, PEND_REPLY, PEND_POST };
+/* job kinds (PROTOCOL.md 8) */
+enum { JOB_NONE = 0, JOB_WRITE, JOB_READ, JOB_HASH, JOB_INSTALL, JOB_TITLE_DELETE, JOB_STAGED, JOB_RECOVERY, JOB_OTHER };
+
+#define CMD_T_OP_QUERY 0x16u
+#define CMD_T_REBOOT 0x19u
+#define CMD_T_SELF_REMOVE 0x51u
+#define CMD_T_SELFTEST 0x60u /* debug builds only (MCP_SELFTEST); release answers UNSUPPORTED */
+
+#define REBOOT_FORCE 1u
+#define SELF_REMOVE_CXI "/luma/sysmodules/rosalina.cxi"
+#define SELF_REMOVE_OFF "/luma/sysmodules/rosalina.cxi.off"
+/* SELFTEST (host and debug builds): payload op_id(16), u8 selector, u32 argument. Selectors 0x10 = a fake long job of
+ * <arg> seconds that is a hash (a new SD call every second), 0x11 = a fake job of <arg> seconds that is ONE stalled SD
+ * call. Roles control and bulk. PROTOCOL.md's selectors 1 to 5 are the console glue's and answer UNSUPPORTED here. */
+#define SELFTEST_FAKE_HASH 0x10u
+#define SELFTEST_FAKE_STALL 0x11u
+#define SELFTEST_MAX_S 3600u
+
+typedef struct CmdPend {
+    uint8_t state;
+    uint8_t type;
+    uint8_t kind;       /* job kind for PROGRESS */
+    uint8_t post;
+    uint8_t delivered;  /* the reply was sent whole */
+    uint8_t reply_len;
+    uint8_t reply_close;
+    uint8_t arg8;
+    uint16_t code;      /* 0 = OK, else the ERR code of the reply */
+    uint32_t owner;     /* Session.serial of the connection; 0 once it ended */
+    uint32_t order;     /* arrival order */
+    uint32_t arg32;
+    uint32_t detail;
+    uint8_t op_id[16];
+    uint8_t reply[CMD_REPLY_MAX];
+} CmdPend;
+
+/* The one job the worker is inside of for more than a step (the fake long jobs of SELFTEST; the real ones come with M6/M7). */
+typedef struct CmdJob {
+    int active;
+    uint8_t kind;
+    uint8_t slot;           /* index in CmdCtx.pend */
+    uint32_t start_ms;
+    uint32_t end_ms;
+    uint32_t call_start_ms; /* the current SD or AM call began */
+    uint64_t done;
+    uint64_t total;
+} CmdJob;
 
 /* State shared by every session of the link. The glue (or the fake console) fills the first block. */
 typedef struct CmdCtx {
@@ -26,6 +91,16 @@ typedef struct CmdCtx {
     uint16_t state_flags;  /* HELLO_R / STATUS flags except bit 0 (paired), which the session sets */
     uint16_t last_error;   /* the last ERR code sent on any session; STATUS reports it */
     LinkState link;        /* roles, the pairing code and the QUIET / KEEP_AWAKE / NET_RELEASE timers (session.h) */
+    /* M1b-2. journal: caller-owned and static; NULL = none attached (the quick unit tests): then no op id is checked and
+     * no line is written. auto_worker = 1 (the default): session_pump runs the worker itself, so a test or the fake
+     * needs no second thread; the console sets it to 0 and runs mcp_work. */
+    Journal *journal;
+    int auto_worker;
+    uint32_t sess_serial;  /* last Session.serial handed out */
+    uint32_t pend_order;
+    uint32_t test_job_secs; /* host fault switch --hash-s: when not 0, every SELFTEST fake job lasts this long */
+    CmdJob job;
+    CmdPend pend[CMD_PEND_MAX];
     uint8_t strip[CMD_STRIP_BYTES];
 } CmdCtx;
 
@@ -41,6 +116,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *  12 u32 console clock s (since 2000)   16 u64 tick counter   24 u16 state flags   26 u32 boot count
  *  30 u32 journal line   34 u32 free SYSTEM   38 u32 free BASE   42 u32 free APPLICATION (all saturate at 2^32-1)
  *  46 u32 floor   50 u8 job (0 none)   51 u64 job bytes done   59 u64 job bytes total   67 u16 seconds in the SD/AM call
+ *  (M1b-2: 26 and 30 come from the attached journal when there is one; 50..68 from CmdCtx.job)
  *  69 u8 random source (0 PS, 1 fallback)   70 u16 last error code */
 #define CMD_STATUS_LEN 72u
 
@@ -56,8 +132,8 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_T_QUIET 0x14u
 #define CMD_T_KEEP_AWAKE 0x15u
 #define CMD_T_NET_RELEASE 0x18u
-/* ARM / DISARM / NET_RELEASE are S commands: the payload starts with the 16-byte op_id (PROTOCOL.md 4.1). This slice
- * only skips it; the op id check, the journal line and the pending list are M1b-2's (cmd_s_prelude is where they go).
+/* ARM / DISARM / NET_RELEASE are S commands: the payload starts with the 16-byte op_id (PROTOCOL.md 4.1). Since M1b-2
+ * they go through cmd_s_accept: op id check, pending list, journal lines, deferred reply (see the block at the top).
  *   ARM payload: op_id(16), u8 bits (1 input, 2 debugger). DISARM the same.
  *   reply of both (10 bytes): for input then debugger: u8 state (0 not asked, 1 started / stopped, 2 already on / not ours,
  *   3 failed), i32 LE code (0 unless state 3). ERR UNSUPPORTED when the build has no arming (plat_arm: PLAT_E_NOSYS).
@@ -68,5 +144,46 @@ int cmd_arm(Session *s, const ProtoHeader *h, const uint8_t *payload, int disarm
 int cmd_quiet(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_keep_awake(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload);
+
+/* ---- M1b-2 ---------------------------------------------------------------------------------------------------------- */
+
+int cmd_op_query(Session *s, const ProtoHeader *h, const uint8_t *payload);
+int cmd_reboot(Session *s, const ProtoHeader *h, const uint8_t *payload);
+int cmd_self_remove(Session *s, const ProtoHeader *h, const uint8_t *payload);
+int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload);
+
+/* Network side. cmd_s_accept: the checks every S command shares, then a PEND_QUEUED entry. Payload is op_id(16) then the
+ * command's own fields, already length-checked by the caller; arg8 / arg32 / kind go into the entry for the worker. Returns
+ * like cmd_dispatch (0 keep, 1 close); on 0 either the entry is queued or an ERR was sent (BAD_OP_ID: the id is ahead of
+ * the console's or already known; BUSY: this connection already has a command outstanding, or the list is full). */
+int cmd_s_accept(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8_t kind, uint8_t arg8, uint32_t arg32);
+/* 1 while the session has a command queued or running (no 60 s idle close then; a PROGRESS frame every 5 s). */
+int cmd_outstanding(const Session *s);
+/* Send the replies that are ready for this session. 0 keep, 1 close (a reply asked for it, or a send failed). */
+int cmd_deliver(Session *s);
+/* Send a PROGRESS frame when 5 s have passed since the last one on this connection. 0 keep, 1 close. */
+int cmd_progress(Session *s);
+/* A session ended (session_wipe): queued commands of it are removed and never run. */
+void cmd_session_gone(Session *s);
+
+/* Worker side. One step: a post step, or the running job's tick, or the oldest queued command. Returns 1 when it did
+ * something (call again), 0 when idle or waiting for the clock. Never blocks. */
+int cmd_worker_step(CmdCtx *c);
+
+/* The worker's helpers, shared by cmd_link.c and cmd_sys.c. cmd_exec_*: run the command; return 0 when it is finished
+ * (code and reply set by cmd_pend_ok / cmd_pend_err), 1 when a long job began (CmdCtx.job). cmd_post_*: the step after OK
+ * for a command with `post` set; it writes the closing `done` line itself (REBOOT needs it before the reset call). */
+/* Journal lines for a command of the worker: a middle step before the call it names, and the closing `done` (result = ERR
+ * code, 0 = ok; a `done` that cannot be written is owed to the journal, journal_owe_done). No-ops without a journal. */
+int cmd_journal_step(CmdCtx *c, const CmdPend *p, JournalStep step);
+void cmd_journal_done(CmdCtx *c, const CmdPend *p, unsigned code);
+void cmd_pend_ok(CmdPend *p, const uint8_t *reply, size_t len);
+void cmd_pend_err(CmdPend *p, unsigned code, uint32_t detail);
+int cmd_exec_link(CmdCtx *c, CmdPend *p);
+int cmd_post_link(CmdCtx *c, CmdPend *p);
+int cmd_exec_sys(CmdCtx *c, CmdPend *p);
+int cmd_post_sys(CmdCtx *c, CmdPend *p);
+void cmd_job_tick(CmdCtx *c, CmdPend *p, int *finished);
+const char *cmd_name(uint8_t type);
 
 #endif

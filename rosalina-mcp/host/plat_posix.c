@@ -637,7 +637,38 @@ int plat_disarm(unsigned bits, PlatArmResult *out)
     }
     px.arm_bits = bits;
     px.disarm_calls++;
+    px.order_disarm = ++px.order_clock;
     *out = px.arm_result;
+    return PLAT_OK;
+}
+
+int plat_running_title(uint64_t *tid)
+{
+    if (tid == NULL || px.running_title_fail) {
+        return PLAT_E_IO;
+    }
+    *tid = px.running_title;
+    return PLAT_OK;
+}
+
+int plat_stop_link(void)
+{
+    px.stop_calls++;
+    px.order_stop = ++px.order_clock;
+    return px.stop_fail ? PLAT_E_IO : PLAT_OK;
+}
+
+int plat_reboot(void)
+{
+    px.reboot_calls++;
+    px.order_reboot = ++px.order_clock;
+    if (px.reboot_hook != NULL) {
+        px.reboot_hook();
+    }
+    if (px.reboot_fail) {
+        return PLAT_E_IO;
+    }
+    px.reboot_pending = 1;
     return PLAT_OK;
 }
 

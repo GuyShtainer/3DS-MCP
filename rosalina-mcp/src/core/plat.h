@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
+ * FROZEN 2026-11-18 at the end of slice M1b-2: later slices add nothing here without the main loop's word (a change
+ * is a change to the console glue as well). M1b-2 added the last block, "reboot and the running title".
+ *
  * The platform seam of the pure-C core: file calls (M1a-2) and, from M1s-1, screens, memory, time, random, sockets and
  * the key. The console implements these in mcp_plat.c over FSUSER/FSFILE; the host tests implement them in
  * host/plat_mem.c (an in-memory file system). Nothing in src/core may call the OS except through here.
@@ -161,5 +164,16 @@ int plat_has_arm(void);
 int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out);
 /* DISARM: only services the link started; same shape. */
 int plat_disarm(unsigned bits, PlatArmResult *out);
+
+/* ---- M1b-2: reboot and the running title ------------------------------------------------------------------------- */
+
+/* The title id of the application that is running (0 while HOME or nothing runs). PLAT_OK, or a negative code when it
+ * cannot be read (the core then refuses REBOOT, it never guesses). */
+int plat_running_title(uint64_t *tid);
+/* The stop path of PLAN 4.4 for a REBOOT: stop the stream, end the bulk job, close every socket, miniSocExit. Called
+ * after the core has sent OK and disarmed. PLAT_OK, or a negative code (the core then cancels the reboot). */
+int plat_stop_link(void);
+/* APT_HardwareResetAsync (PLAN 4.8). Called last, after the journal's `done` line. Returns only when it failed. */
+int plat_reboot(void);
 
 #endif

@@ -34,6 +34,12 @@ void session_init(Session *s, int conn, struct CmdCtx *cmd)
     s->state = SESS_NEW;
     s->cmd = cmd;
     s->key_gen = (cmd != NULL) ? cmd->link.key_gen : 0u;
+    if (cmd != NULL) {
+        s->serial = ++cmd->sess_serial;
+        if (s->serial == 0u) {
+            s->serial = ++cmd->sess_serial;
+        }
+    }
     proto_seq_init(&s->tx);
     proto_seq_init(&s->rx);
     s->start_ms = plat_now_ms();
@@ -46,6 +52,7 @@ void session_wipe(Session *s)
     if (s == NULL) {
         return;
     }
+    cmd_session_gone(s);
     l = lk(s);
     if (l != NULL) {
         if (s->holds_role && s->role >= MCP_ROLE_CONTROL && s->role <= MCP_ROLE_STREAM) {
@@ -550,10 +557,44 @@ static int step_frame(Session *s)
     return (act != 0) ? 2 : 1;
 }
 
+/* M1b-2: run the worker when the caller has no second thread (CmdCtx.auto_worker), bounded. */
+static void auto_work(Session *s)
+{
+    unsigned n;
+    if (s->cmd == NULL || !s->cmd->auto_worker) {
+        return;
+    }
+    for (n = 0; n < 3u * CMD_PEND_MAX && cmd_worker_step(s->cmd) != 0; n++) {
+    }
+}
+
+/* After the frames: the worker (if ours), the replies it left, the post step they allow, PROGRESS, then the clocks. A
+ * connection with a command queued or running is not idle (PROTOCOL 6.4). */
+static int pump_tail(Session *s)
+{
+    uint32_t now;
+    int closing;
+    if (s->state == SESS_AUTHED && s->cmd != NULL) {
+        auto_work(s);
+        closing = cmd_deliver(s);
+        auto_work(s);
+        if (closing != 0 || cmd_progress(s) != 0) {
+            return 1;
+        }
+    }
+    now = plat_now_ms();
+    if (s->state != SESS_AUTHED && (uint32_t)(now - s->start_ms) > MCP_AUTH_TIMEOUT_MS) {
+        return 1;
+    }
+    if (!cmd_outstanding(s) && (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
+        return 1;
+    }
+    return 0;
+}
+
 int session_pump(Session *s)
 {
     unsigned frames = 0;
-    uint32_t now;
     if (s == NULL) {
         return 1;
     }
@@ -594,14 +635,7 @@ int session_pump(Session *s)
             break;
         }
     }
-    now = plat_now_ms();
-    if (s->state != SESS_AUTHED && (uint32_t)(now - s->start_ms) > MCP_AUTH_TIMEOUT_MS) {
-        return 1;
-    }
-    if ((uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
-        return 1;
-    }
-    return 0;
+    return pump_tail(s);
 }
 
 /* ---- the sleep handshake of PLAN 4.5: a pure function ------------------------------------------------------------ */

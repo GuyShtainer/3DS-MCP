@@ -107,6 +107,8 @@ typedef struct Session {
     int counted;    /* admitted by session_open: session_wipe gives the slot back */
     int holds_role; /* this session holds link.role_taken[role] */
     uint32_t key_gen;
+    uint32_t serial; /* M1b-2: names this connection in the pending list; 0 = none (never initialised or wiped) */
+    uint32_t last_progress_ms;
     uint32_t start_ms;
     uint32_t last_rx_ms;
     size_t rx_len;

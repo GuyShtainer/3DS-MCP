@@ -80,6 +80,19 @@ typedef struct {
     uint32_t arm_peer;
     unsigned long arm_calls;
     unsigned long disarm_calls;
+    /* M1b-2 */
+    uint64_t running_title;      /* plat_running_title: 0 = HOME */
+    int running_title_fail;
+    int stop_fail;               /* plat_stop_link returns PLAT_E_IO */
+    unsigned long stop_calls;
+    int reboot_fail;             /* plat_reboot returns PLAT_E_IO */
+    unsigned long reboot_calls;
+    int reboot_pending;          /* set by plat_reboot; the fake console acts on it */
+    void (*reboot_hook)(void);   /* a test's look at the world at the moment of the reset call */
+    unsigned long order_disarm;  /* order_clock when plat_disarm / plat_stop_link / plat_reboot last ran */
+    unsigned long order_stop;
+    unsigned long order_reboot;
+    unsigned long order_clock;
 } PxFake;
 
 extern PxFake px;
