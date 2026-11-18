@@ -88,7 +88,7 @@ async def read_version(host: str, port: int, connector: Connector = _tcp_connect
         await conn.transact("qSupported:multiprocess+;swbreak+;vContSupported+", RSP_TIMEOUT_S)
         if await conn.transact("!", RSP_TIMEOUT_S) != b"OK":
             raise install.InstallError("the debugger refused extended mode")
-        annexes = re.findall(r'<column name="type">([^<]*)</column>', await conn.osdata("", RSP_TIMEOUT_S))
+        annexes = re.findall(r'<column name="[Tt]ype">([^<]*)</column>', await conn.osdata("", RSP_TIMEOUT_S))
         names = [a for a in annexes if "cfw" in a.lower()]
         info = parse_cfw_table(await conn.osdata(names[0], RSP_TIMEOUT_S)) if names else CfwInfo("", None, None)
     except (RspError, OSError, TimeoutError) as exc:

@@ -286,7 +286,7 @@ class RspClient:
     def cfw_version(self) -> str:
         """Return the CFW version text from osdata (the annex whose name mentions cfw)."""
         types = self.osdata("")
-        annexes = re.findall(r'<column name="type">([^<]*)</column>', types)
+        annexes = re.findall(r'<column name="[Tt]ype">([^<]*)</column>', types)
         names = [a for a in annexes if "cfw" in a.lower()]
         return self.osdata(names[0]) if names else ""
 

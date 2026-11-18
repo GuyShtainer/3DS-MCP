@@ -21,6 +21,20 @@ TEMPLATE = (
     '    <column name="Release">%s</column>\n  </item>\n</osdata>\n')
 
 
+# The types listing a real New 3DS on v13.4 sent (H0-1, 2026-11-18): the column is "Type", capital T.
+REAL_TYPES = (
+    '<?xml version="1.0"?>\n<!DOCTYPE target SYSTEM "osdata.dtd">\n<osdata type="types">\n'
+    '  <item>\n    <column name="Type">cfwversion</column>\n'
+    '    <column name="Description">Listing of the Luma3DS version, commit hash, etc.</column>\n'
+    '    <column name="Title">CFW</column>\n  </item>\n'
+    '  <item>\n    <column name="Type">memory</column>\n'
+    '    <column name="Description">Listing of memory usage per region</column>\n'
+    '    <column name="Title">Memory</column>\n  </item>\n'
+    '  <item>\n    <column name="Type">processes</column>\n'
+    '    <column name="Description">Listing of all processes</column>\n'
+    '    <column name="Title">Processes</column>\n  </item>\n</osdata>\n')
+
+
 def table(version="v13.4", commit=0xB3282131, release="Yes"):
     return TEMPLATE % (version, commit, release)
 
@@ -44,7 +58,7 @@ class FakeStream:
         elif payload == b"!":
             reply = b"OK"
         elif payload.startswith(b"qXfer:osdata:read::"):
-            reply = b'l<osdata><item><column name="type">cfwversion</column></item></osdata>'
+            reply = b"l" + REAL_TYPES.encode()
         else:
             reply = b"l" + self.version_text.encode()
         self.incoming += b"+" + frame(reply)

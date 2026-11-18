@@ -312,7 +312,7 @@ class GdbClient:
             await conn.transact("qSupported:multiprocess+;swbreak+;vContSupported+", timeout)
             if await conn.transact("!", timeout) != b"OK":
                 raise RspError("extended mode refused")
-            annexes = re.findall(r'<column name="type">([^<]*)</column>', await conn.osdata("", timeout))
+            annexes = re.findall(r'<column name="[Tt]ype">([^<]*)</column>', await conn.osdata("", timeout))
             names = [a for a in annexes if "cfw" in a.lower()]
             version = parse_cfw_version(await conn.osdata(names[0], timeout)) if names else ""
         except (RspError, OSError) as exc:

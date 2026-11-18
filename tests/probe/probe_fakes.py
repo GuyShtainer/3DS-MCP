@@ -529,8 +529,8 @@ class FakeStub:
         annex, _, window = rest.rpartition(":")
         offset, length = (int(x, 16) for x in window.split(","))
         if annex == "":
-            xml = ('<osdata type="types"><item><column name="type">processes</column></item>'
-                   '<item><column name="type">cfwversion</column></item></osdata>')
+            xml = ('<osdata type="types"><item><column name="Type">processes</column></item>'
+                   '<item><column name="Type">cfwversion</column></item></osdata>')
         elif annex == "processes":
             items = "".join(f'<item><column name="pid">{pid}</column><column name="command">{name}</column></item>'
                             for name, pid in self._process_table())
