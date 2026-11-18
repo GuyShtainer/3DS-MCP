@@ -35,12 +35,15 @@
 #define STEP_NONBLOCK 2u
 #define STEP_BIND 3u
 #define STEP_LISTEN 4u
+#define WIFI_DROP_MS 5000u /* a Wi-Fi loss at least this long makes the floor be read again when the link returns */
 
 static u8 CTR_ALIGN(8) g_stack[NET_STACK];
 static MyThread g_thread;
 static bool g_created;
 static volatile u32 g_done = 1u;
 static volatile u32 g_bad;
+static Handle g_wake; /* ONESHOT event: McpNet_Wake ends the loop's wait early; made once, lives with the process */
+static u32 g_listen_err; /* the soc result of the call that failed in listen_try (0 for a non-blocking failure) */
 static u32 g_port;
 static bool g_soc;
 static int g_listen = NO_FD;
@@ -56,7 +59,8 @@ u32 McpNet_BadSockets(void)
 
 void McpNet_Wake(void)
 {
-    /* the loop polls at most 50 ms apart and reads the stop flag each time: nothing to signal */
+    if (g_wake != 0)
+        (void)svcSignalEvent(g_wake); /* ignored on purpose: the wait has a timeout of 50 ms */
 }
 
 /* ---- plat.h: the socket calls (run on this thread, from session_pump) ---- */
@@ -168,14 +172,19 @@ static u32 used_count(void)
     return n;
 }
 
-/* 0 = listening, else the step that failed (STEP_*). */
+/* 0 = listening, else the step that failed (STEP_*); g_listen_err holds that call's soc result (minisoc keeps no errno). */
 static u32 listen_try(void)
 {
     struct sockaddr_in sa;
     int one = 1;
+    int r;
     int fd = socSocket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    g_listen_err = 0u;
     if (fd < 0)
+    {
+        g_listen_err = (u32)fd;
         return STEP_SOCKET;
+    }
     if (make_nonblocking(fd) != 0)
     {
         g_bad++;
@@ -187,13 +196,17 @@ static u32 listen_try(void)
     sa.sin_family = AF_INET;
     sa.sin_port = htons((u16)g_port);
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (socBind(fd, (struct sockaddr *)&sa, sizeof sa) != 0)
+    r = socBind(fd, (struct sockaddr *)&sa, sizeof sa);
+    if (r != 0)
     {
+        g_listen_err = (u32)r;
         (void)socClose(fd);
         return STEP_BIND;
     }
-    if (socListen(fd, 2) != 0)
+    r = socListen(fd, 2);
+    if (r != 0)
     {
+        g_listen_err = (u32)r;
         (void)socClose(fd);
         return STEP_LISTEN;
     }
@@ -295,13 +308,17 @@ static bool serve_step(u32 *wifi_t)
     p.fd = g_listen;
     p.events = POLLIN;
     p.revents = 0;
-    r = socPoll(&p, 1, used_count() == 0u ? LOOP_IDLE_MS : LOOP_BUSY_MS);
+    r = socPoll(&p, 1, 0); /* PLAN 2.5: soc:U is one shared session, so no poll waits inside it; the wait is on g_wake */
     if (r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
         return false;
     if (r > 0 && (p.revents & POLLIN) != 0)
         accept_one();
     pump_all();
     McpMain_SetClientCount(used_count());
+    if (g_wake != 0)
+        (void)svcWaitSynchronization(g_wake, (s64)(used_count() == 0u ? LOOP_IDLE_MS : LOOP_BUSY_MS) * 1000000ll);
+    else
+        svcSleepThread((s64)LOOP_BUSY_MS * 1000000ll); /* no event (cannot happen: Start needs it): still no busy loop */
     if ((u32)(now - *wifi_t) >= WIFI_CHECK_MS)
     {
         *wifi_t = now;
@@ -314,6 +331,8 @@ static bool serve_step(u32 *wifi_t)
 void McpNet_ThreadMain(void)
 {
     u32 wifi_t = plat_now_ms();
+    u32 down_t = 0u;
+    bool down = false; /* Wi-Fi has been seen lost since the last time the link served */
     while (!McpMain_StopRequested())
     {
         u32 step;
@@ -336,14 +355,23 @@ void McpNet_ThreadMain(void)
         }
         if (!wifi_up())
         {
+            if (!down)
+                down_t = plat_now_ms();
+            down = true;
             McpMain_SetState(MCP_LINK_WAIT_WIFI, 0);
             nap(RETRY_MS);
             continue;
         }
+        if (down && (u32)(plat_now_ms() - down_t) >= WIFI_DROP_MS && !McpMem_SocFloorOk())
+        {
+            McpMain_SetState(MCP_LINK_LOW_MEMORY, 0); /* an app took memory during the outage: PLAN 4.1 floor, read again */
+            break;
+        }
+        down = false;
         step = listen_try();
         if (step != 0u)
         {
-            McpMain_SetState(MCP_LINK_LISTEN_FAILED, step);
+            McpMain_SetState(MCP_LINK_LISTEN_FAILED, (step << 16) | (g_listen_err & 0xFFFFu)); /* step, then the soc result */
             nap(RETRY_MS);
             continue;
         }
@@ -352,6 +380,8 @@ void McpNet_ThreadMain(void)
         while (!McpMain_StopRequested() && serve_step(&wifi_t))
         {
         }
+        down = true;
+        down_t = plat_now_ms();
         close_all_conns(); /* Wi-Fi or the listener is gone, or Luma is ending: every socket of this try is closed */
         close_fd(&g_listen);
         McpMain_SetClientCount(0);
@@ -362,6 +392,19 @@ void McpNet_ThreadMain(void)
     g_done = 1u;
 }
 
+/* S4: Luma's MyThread_Join closes the handle on a timeout too (the timeout code is not R_FAILED), so wait here and close
+ * only when the thread has really ended. 0 = ended and closed; anything else = handle kept, g_created stays true. */
+static Result join_handle(s64 timeout_ns)
+{
+    Result r = svcWaitSynchronization(g_thread.handle, timeout_ns);
+    if (r != 0)
+        return r; /* includes the timeout code */
+    (void)svcCloseHandle(g_thread.handle);
+    g_thread.handle = (Handle)0;
+    g_created = false;
+    return 0;
+}
+
 Result McpNet_Start(u32 port)
 {
     Result r;
@@ -369,10 +412,18 @@ Result McpNet_Start(u32 port)
     {
         if (g_done == 0u)
             return MAKERESULT(RL_PERMANENT, RS_INVALIDSTATE, RM_APPLICATION, RD_BUSY); /* still running */
-        r = MyThread_Join(&g_thread, 1000000000ll);
-        if (R_FAILED(r))
+        r = join_handle(1000000000ll);
+        if (r != 0)
             return r;
-        g_created = false;
+    }
+    if (g_wake == 0)
+    {
+        r = svcCreateEvent(&g_wake, RESET_ONESHOT);
+        if (R_FAILED(r))
+        {
+            g_wake = 0;
+            return r;
+        }
     }
     for (int i = 0; i < NET_CONNS; i++)
     {
@@ -394,11 +445,7 @@ Result McpNet_Start(u32 port)
 
 Result McpNet_Join(s64 timeout_ns)
 {
-    Result r;
     if (!g_created)
         return 0;
-    r = MyThread_Join(&g_thread, timeout_ns);
-    if (R_SUCCEEDED(r))
-        g_created = false;
-    return r;
+    return join_handle(timeout_ns);
 }

@@ -11,7 +11,7 @@
 /* The arenas (PLAN 2.4): one address each, all in SYSTEM, taken with their own svcControlMemoryEx call (never
  * Draw_AllocateFramebufferCache), only while the menu is shut and only if free SYSTEM stays at or above the floor.
  * The floor is 8 MB (a build constant); mcp.ini may only raise it. Locking: an arena is taken and given by one thread at
- * a time per arena (mcp_net for the shot, mcp_work for the job, the page's thread for the debug hold); the table is
+ * a time per arena (mcp_net for the shot, mcp_work for the job and for the debug hold); the table is
  * guarded by a LightLock anyway. */
 
 #include <3ds.h>
@@ -116,6 +116,9 @@ void McpMem_GiveAll(void)
 {
     for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
         McpMem_Give(i);
+#ifdef MCP_DEBUG
+    g_held = false; /* nothing is held after this: the next toggle must take, not give */
+#endif
 }
 
 #ifdef MCP_DEBUG
@@ -131,12 +134,13 @@ bool McpMem_DebugHoldToggle(void)
         g_held = false;
         return false;
     }
-    if (McpMem_Take(MCP_ARENA_JOB, 0x80000u) == NULL)
-        (void)McpMem_Take(MCP_ARENA_JOB, 0x40000u);
-    (void)McpMem_Take(MCP_ARENA_STREAM_OUT, 0x10000u);
-    (void)McpMem_Take(MCP_ARENA_STREAM_SNAP, 0x60000u);
-    g_held = true;
-    return true;
+    bool any = McpMem_Take(MCP_ARENA_JOB, 0x80000u) != NULL;
+    if (!any)
+        any = McpMem_Take(MCP_ARENA_JOB, 0x40000u) != NULL;
+    any = (McpMem_Take(MCP_ARENA_STREAM_OUT, 0x10000u) != NULL) || any;
+    any = (McpMem_Take(MCP_ARENA_STREAM_SNAP, 0x60000u) != NULL) || any;
+    g_held = any; /* set only when a take succeeded, so a failed hold can be tried again */
+    return any;
 }
 #endif
 

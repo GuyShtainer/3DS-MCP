@@ -36,7 +36,7 @@ void McpProbe_Start(u32 index);
 
 #define PAGE_MAX_WAITS 100000u /* each wait is up to 1 s; a hard cap on the loop (C golden rule 2) */
 #define RELEASE_POLLS 300u     /* the key-release wait: 300 x 10 ms, then close anyway */
-#define ALL_KEYS 0xFFFu
+#define ALL_KEYS 0xFFFu /* the 12 pad keys; ZL, ZR and the C-stick (New 3DS) are not read: the page binds none of them */
 
 /* PLAN 8.1: a button that closes the menu must not reach the app beneath. Wait until every key is up, then close. Every
  * menuRequestClose of this page goes through here. */

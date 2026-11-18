@@ -106,6 +106,14 @@ do_build() {
     BASE="$SM/rosalina/rosalina.cxi"
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
+    if [ "$STOCK" = 0 ] && [ "$DEBUG" = 0 ]; then
+        # a release build carries no probe code: #ifdef and the unset above are the means, this is the proof (M1s-2 review nit 9).
+        # Not piped: the nm status must show. A symbol list that cannot be read fails the build too.
+        arm-none-eabi-nm "$SM/rosalina/rosalina.elf" > "$OUT/nm-release.txt" || die "nm could not read rosalina.elf"
+        [ -s "$OUT/nm-release.txt" ] || die "nm gave no symbols for rosalina.elf"
+        if grep -q 'McpProbe_' "$OUT/nm-release.txt"; then die "release build carries McpProbe_ symbols"; fi
+        rm -f "$OUT/nm-release.txt"
+    fi
     if [ "$STOCK" = 0 ]; then
         # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
         mode=release; [ "$DEBUG" = 0 ] || mode=debug

@@ -1,18 +1,20 @@
 diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
 --- a/sysmodules/rosalina/source/main.c
 +++ b/sysmodules/rosalina/source/main.c
-@@ -180,10 +180,14 @@
-     }
+@@ -181,12 +181,16 @@ static void handleShellNotification(u32 notificationId)
  
  }
-+
-+// Rosalina-MCP (patch P5): stops the link before the soc state is unlocked (PLAN section 4.4); waits at most 2 s
-+void Mcp_OnPreTerm(void);
  
++// Rosalina-MCP (patch P5): stops the link after the stock forced NDM unlock (PLAN section 4.4); waits at most 2 s
++void Mcp_OnPreTerm(void);
++
  static void handlePreTermNotification(u32 notificationId)
  {
      (void)notificationId;
-+    Mcp_OnPreTerm();
      // Might be subject to a race condition, but heh.
  
      miniSocUnlockState(true);
++    Mcp_OnPreTerm();
+ 
+     // Disable input redirection
+     InputRedirection_Disable(100 * 1000 * 1000LL);
