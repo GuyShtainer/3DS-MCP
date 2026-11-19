@@ -1,0 +1,107 @@
+"""``LinkRunner``: how a link-route tool opens the link, reads the console's granted folders and classes the result.
+
+It is the shared body of the file tools and the grant tools (PLAN 6.2, 6.3a, 9.2, 9.3): route (link only, or ``auto`` for a
+tool that also has a stock road), open ``Link`` in a worker thread with the gate's time as the budget, read ``GRANT_LIST`` at
+every connect (the Mac's second wall, PLAN 6.3a), run the tool's call, and turn the ``Settled`` into OK, REFUSED, FAILED or
+UNKNOWN. UNKNOWN is never weakened; the gate latches it.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+import anyio
+
+from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
+from threeds_mcp.link.detect import CAP_FILES, CAP_GRANTS
+from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.results import Reason, ToolResult, refused
+from threeds_mcp.server.routing import RouteDecision, RouteTable, settled_result
+
+SETTLE_MARGIN_S = link.CONNECT_TIMEOUT_S + 3 * link.IO_TIMEOUT_S + link.POLL_S
+FILE_MARGIN_S = 6.0  # the file tools: a connect and one poll; their budgets are the stock ones (10 s and 30 s)
+LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}
+LinkFactory = Callable[[link.LinkTarget], link.Link]
+_REFUSAL_REASONS = {"not_granted": Reason.NOT_GRANTED, "path_policy": Reason.PATH_POLICY, "grant_never": Reason.GRANT_NEVER}
+
+
+class GrantView:
+    """The console's granted folders as the Mac last read them (``/folder`` form). The console's file is the one that counts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._folders: list[str] = []
+        self.known = False
+
+    @property
+    def folders(self) -> list[str]:
+        with self._lock:
+            return list(self._folders)
+
+    def set(self, folders: list[str]) -> None:
+        with self._lock:
+            self._folders, self.known = list(folders), True
+
+    def refresh(self, lk: link.Link) -> link.Settled:
+        """GRANT_LIST over the control connection (read-only). A failed read keeps the old list."""
+        settled = lk.read_only(frames.ROLE_CONTROL, lambda c: frames.decode_grant_list(c.call_s(frames.T_GRANT_LIST, b"")))
+        if settled.kind is link.ResultKind.OK:
+            self.set(settled.value)  # type: ignore[arg-type]
+        return settled
+
+
+def render(settled: link.Settled, what: str, **data: Any) -> ToolResult:
+    """``settled_result`` plus the refusal codes of the file and grant tools (``not_granted`` and the like)."""
+    if settled.kind is link.ResultKind.REFUSED and settled.code in _REFUSAL_REASONS:
+        return refused(_REFUSAL_REASONS[settled.code], f"{what}: {settled.message}")
+    return settled_result(settled, what, route="link", **data)
+
+
+class LinkRunner:
+    """Runs one call on the link for a console tool. ``grants`` is read at every connect when the fork reports grants."""
+
+    def __init__(self, routes: RouteTable, grants: GrantView, *, link_target: Callable[[], Any] | None = None,
+                 link_factory: LinkFactory | None = None) -> None:
+        self.routes, self.grants = routes, grants
+        self._target = link_target or link.default_link_target
+        self._factory = link_factory or (lambda target: link.Link(target))
+
+    async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False) -> RouteDecision:
+        """The road for ``tool``: link, or stock for a tool that has one (``auto``)."""
+        return await self.routes.resolve("auto", bit=bit, link_only=link_only, tool=tool)
+
+    async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
+                  decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
+                  margin_s: float = SETTLE_MARGIN_S) -> ToolResult:
+        """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``."""
+        if decision is None:
+            decision = await self.decide(tool, link_only=True)
+        if decision.refusal is not None:
+            return decision.refusal
+        target = self._target()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+        t0 = time.monotonic()
+        budget_s = max(session.time_left_s() - margin_s, 0.0)  # read here: the worker thread cannot be cut
+        detection = self.routes.detection
+        has_grants = detection is not None and detection.has(CAP_GRANTS)
+
+        def work() -> link.Settled:
+            with self._factory(target) as lk:
+                if has_grants:
+                    self.grants.refresh(lk)
+                settled = call(lk, max(budget_s - (time.monotonic() - t0), 0.0))
+                self.routes.note_status(lk.last_status)
+                return settled
+
+        settled = await anyio.to_thread.run_sync(work)
+        if settled.kind is link.ResultKind.UNKNOWN or settled.code in LOST_CODES:
+            self.routes.mark_lost(f"{what}: the connection was lost")
+        return render_with(settled) if render_with else render(settled, what)
+
+
+__all__ = ["GrantView", "LinkFactory", "LinkRunner", "render"]

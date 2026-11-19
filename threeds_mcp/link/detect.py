@@ -43,6 +43,7 @@ CAP_PAIRING_OPS = 2  # pairing by code, op query, progress, quiet, keep awake, n
 CAP_ARM = 3
 CAP_FILES = 4
 CAP_REBOOT = 11
+CAP_GRANTS = 12
 STATE_FLAG_NAMES: dict[int, str] = {0: "paired", 1: "inert", 2: "paused_after_failed_start", 3: "pairing_code_shown",
                                     4: "autostart_skipped"}  # fmt: skip
 

@@ -173,8 +173,10 @@ class Policy:
         read_paths: Callable[[], Sequence[str]],
         own_stems: Callable[[], Iterable[str]],
         created: Callable[[str], bool] = lambda canon: False,
+        grants: Callable[[], Sequence[str]] = lambda: (),
     ) -> None:
         self._manifests, self._read_paths, self._own_stems = manifests, read_paths, own_stems
+        self._grants = grants  # the console's GRANT_LIST folders (``/folder``), read at every connect (PLAN 6.3a)
         self._created = created  # True for a file this server made in this run
         self.ignored: list[str] = []
 
@@ -207,8 +209,22 @@ class Policy:
 
     def write_prefixes(self) -> list[str]:
         """Case-folded prefixes ``put`` may write under."""
-        prefixes = [*self._manifest_keys(("writable",)), key(OWN_DIR)]
+        prefixes = [*self._manifest_keys(("writable",)), key(OWN_DIR), *self._grant_keys()]
         return [p for p in prefixes if not any(is_under(p, never) for never in NEVER_WRITE)]
+
+    def _grant_keys(self) -> list[str]:
+        """Case-folded prefixes of the granted folders that the shared wall accepts (the never list wins over a grant)."""
+        return self._keys([f"sdmc:{g}" for g in self._grants() if wall_allows("grant", g)], "granted folders")
+
+    def granted_folders(self) -> list[str]:
+        """The granted folders (``/folder`` form) this policy was given."""
+        return [g for g in self._grants() if wall_allows("grant", g)]
+
+    def in_allowed_roots(self, canon: str) -> bool:
+        """True when ``canon`` is under /3ds-mcp, /3ds or a granted folder (PLAN 6.3a: the answer to ``not_granted``)."""
+        path_key = key(canon)
+        roots = [key("sdmc:/3ds-mcp"), key("sdmc:/3ds"), *self._grant_keys()]
+        return any(is_under(path_key, r) for r in roots)
 
     def open_refusal(self, canon: str) -> str | None:
         """Why an open of ``canon`` must not be sent, or None. Luma cannot tell a folder from a file and a failed open leaks an

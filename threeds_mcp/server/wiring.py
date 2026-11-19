@@ -42,7 +42,8 @@ from threeds_mcp.config import (
 )
 from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
-from threeds_mcp.files.tools import build_save_copy_tool
+from threeds_mcp.files.grants import build_grant_tools
+from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files import vfile
@@ -58,6 +59,7 @@ from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
+from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import RouteTable
@@ -200,10 +202,13 @@ def build_wiring(
     bind = getattr(neutral, "bind", None)
     if bind is not None:
         bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
+    grant_view = GrantView()  # the console's GRANT_LIST folders, read at every link connect (PLAN 6.3a)
+    runner = LinkRunner(routes, grant_view)
+    link_files = LinkFiles(runner)
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
         connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
-        record_reader=run_record_reader(run),
+        record_reader=run_record_reader(run), grants=lambda: grant_view.folders,
     )  # fmt: skip
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
@@ -229,7 +234,9 @@ def build_wiring(
         *input_specs(),
         *build_gdb_tools(console, client, hush_check=service.check_hush),
         *probe_specs,
-        *build_file_tools(console, files),
+        *build_file_tools(console, files, link_files=link_files),
+        *build_link_file_tools(link_files, console),
+        *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),

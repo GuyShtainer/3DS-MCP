@@ -338,6 +338,7 @@ static void apply_opts(const Opts *o)
 static void fresh_cmd(const Opts *o, uint32_t boot)
 {
     plat_mem_mkdirs(JOURNAL_DIR);
+    plat_mem_mkdirs("/luma/mcp"); /* the real card has it (key.bin lives there); GRANT_ADD rewrites grants.txt in it */
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), o->floor, plat_now_ms());

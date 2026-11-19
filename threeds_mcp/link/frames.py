@@ -45,7 +45,20 @@ T_KEEP_AWAKE = 0x15
 T_OP_QUERY = 0x16
 T_NET_RELEASE = 0x18
 T_REBOOT = 0x19
+T_GRANT_ADD = 0x1A
+T_GRANT_REVOKE = 0x1B
+T_GRANT_LIST = 0x1C
 T_SHOT = 0x20
+T_FS_LIST = 0x30
+T_FS_STAT = 0x31
+T_FS_READ = 0x32
+T_FS_WRITE_BEGIN = 0x33
+T_FS_WRITE_END = 0x34
+T_FS_DELETE = 0x35
+T_FS_MKDIR = 0x36
+T_FS_RENAME = 0x37
+T_FS_HASH = 0x38
+T_FS_FREE = 0x39
 T_STREAM_START = 0x28
 T_STREAM_SET = 0x29
 T_STREAM_STOP = 0x2A
@@ -612,3 +625,141 @@ def decode_status(payload: bytes) -> Status:
     return Status(build, major, minor, uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor, job, done,
                   total, call, source, last_error, **values, carried=frozenset(carried), unread=frozenset(unread),
                   anomalies=tuple(anomalies))  # fmt: skip
+
+
+# ---------------------------------------------------------------- the file and grant commands (PROTOCOL.md 4, v3.5)
+FLAG_RESUME = 0x0001  # FS_WRITE_BEGIN flag bit 0
+FLAG_REVOKE_ALL = 0x0001  # GRANT_REVOKE flag bit 0: all folders, no path
+FS_PATH_MAX = 255
+SHA256_LEN = 32
+
+
+def encode_path(path: str) -> bytes:
+    """A string of PROTOCOL.md 1: ``u16`` length and printable ASCII, 1 to 255 bytes."""
+    try:
+        raw = path.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise FrameError("a path is 1 to 255 printable ASCII characters") from exc
+    if not 1 <= len(raw) <= FS_PATH_MAX or any(b < 0x20 or b > 0x7E for b in raw):
+        raise FrameError("a path is 1 to 255 printable ASCII characters")
+    return struct.pack("<H", len(raw)) + raw
+
+
+def _decode_path(payload: bytes, pos: int) -> tuple[str, int]:
+    if pos + 2 > len(payload):
+        raise FrameError("a string is cut short")
+    (count,) = struct.unpack_from("<H", payload, pos)
+    pos += 2
+    if pos + count > len(payload):
+        raise FrameError("a string is cut short")
+    try:
+        return payload[pos : pos + count].decode("ascii"), pos + count
+    except UnicodeDecodeError as exc:
+        raise FrameError("a string is not ASCII") from exc
+
+
+def _op_id(op_id: bytes) -> bytes:
+    if len(op_id) != OP_ID_LEN:
+        raise FrameError("an op id is 16 bytes")
+    return op_id
+
+
+def encode_fs_list(path: str, start: int = 0) -> bytes:
+    return encode_path(path) + struct.pack("<I", start)
+
+
+def encode_fs_read(path: str, offset: int, length: int) -> bytes:
+    return encode_path(path) + struct.pack("<QI", offset, length)
+
+
+def encode_fs_one(op_id: bytes, path: str) -> bytes:
+    """FS_DELETE, FS_MKDIR and GRANT_ADD: the op id and one path."""
+    return _op_id(op_id) + encode_path(path)
+
+
+def encode_fs_rename(op_id: bytes, source: str, target: str) -> bytes:
+    return _op_id(op_id) + encode_path(source) + encode_path(target)
+
+
+def encode_write_begin(op_id: bytes, path: str, size: int, sha256: bytes) -> bytes:
+    if len(sha256) != SHA256_LEN or size < 0:
+        raise FrameError("FS_WRITE_BEGIN needs a size and a 32-byte SHA-256")
+    return _op_id(op_id) + encode_path(path) + struct.pack("<Q", size) + sha256
+
+
+def decode_write_begin_reply(payload: bytes) -> tuple[int, bytes]:
+    """``(offset N, SHA-256 of the first N bytes of the part file)``."""
+    if len(payload) != 8 + SHA256_LEN:
+        raise FrameError(f"FS_WRITE_BEGIN reply is 40 bytes, got {len(payload)}")
+    return struct.unpack_from("<Q", payload)[0], payload[8:]
+
+
+def decode_hash_reply(payload: bytes) -> tuple[bytes, int]:
+    """``(SHA-256, size)`` of FS_HASH."""
+    if len(payload) != SHA256_LEN + 8:
+        raise FrameError(f"FS_HASH reply is 40 bytes, got {len(payload)}")
+    return payload[:SHA256_LEN], struct.unpack_from("<Q", payload, SHA256_LEN)[0]
+
+
+def decode_free(payload: bytes) -> tuple[int, int]:
+    if len(payload) != 16:
+        raise FrameError(f"FS_FREE reply is 16 bytes, got {len(payload)}")
+    return struct.unpack("<QQ", payload)
+
+
+def decode_read_reply(payload: bytes) -> int:
+    if len(payload) != 4:
+        raise FrameError(f"FS_READ reply is 4 bytes, got {len(payload)}")
+    return struct.unpack("<I", payload)[0]
+
+
+@dataclass(frozen=True)
+class FsEntry:
+    name: str
+    size: int
+    is_dir: bool
+    mtime: int
+
+
+def _decode_entry(payload: bytes, pos: int) -> tuple[FsEntry, int]:
+    name, pos = _decode_path(payload, pos)
+    if pos + 17 > len(payload):
+        raise FrameError("a directory entry is cut short")
+    size, flag, mtime = struct.unpack_from("<QBQ", payload, pos)
+    if flag > 1:
+        raise FrameError("a directory entry has a folder flag over 1")
+    return FsEntry(name, size, bool(flag), mtime), pos + 17
+
+
+def decode_entries(payload: bytes) -> tuple[list[FsEntry], bool]:
+    """FS_LIST reply: entries, then ``u8 more``."""
+    entries: list[FsEntry] = []
+    pos = 0
+    while pos < len(payload) - 1:
+        entry, pos = _decode_entry(payload, pos)
+        entries.append(entry)
+    if pos != len(payload) - 1 or payload[pos] > 1:
+        raise FrameError("FS_LIST reply does not end in a 0 or 1 byte")
+    return entries, bool(payload[pos])
+
+
+def decode_entry(payload: bytes) -> FsEntry:
+    """FS_STAT reply: one entry and nothing else."""
+    entry, pos = _decode_entry(payload, 0)
+    if pos != len(payload):
+        raise FrameError("FS_STAT reply has bytes after its entry")
+    return entry
+
+
+def decode_grant_list(payload: bytes) -> list[str]:
+    """GRANT_LIST reply: ``u8`` count, then that many paths."""
+    if not payload:
+        raise FrameError("GRANT_LIST reply is empty")
+    folders: list[str] = []
+    pos = 1
+    for _ in range(payload[0]):
+        folder, pos = _decode_path(payload, pos)
+        folders.append(folder)
+    if pos != len(payload):
+        raise FrameError("GRANT_LIST reply has bytes after its paths")
+    return folders

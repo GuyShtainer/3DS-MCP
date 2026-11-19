@@ -445,17 +445,60 @@ class LinkClient:
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
 
-    def call_s(self, frame_type: int, payload: bytes, *, silence_s: float = LOST_S, deadline: float | None = None) -> bytes:
+    def call_s(self, frame_type: int, payload: bytes, *, silence_s: float = LOST_S, deadline: float | None = None, flags: int = 0) -> bytes:
         """A state-changing command: send it and wait for its reply (which may be deferred behind the worker). PROGRESS
         frames keep the silence clock alive but not ``deadline`` (a clock time): past it the wait ends ``LinkLost``. ``silence_s``
         without any frame, or a call over 120 s, raises ``LinkLost`` or ``LinkStalled`` with the connection closed. ``ConsoleError`` for an ERR. Returns the OK payload."""
-        self._send(frame_type, payload)
+        self._send(frame_type, payload, flags)
         reply = self._recv(silence_s=silence_s, deadline=deadline)
         if reply.type == frames.T_ERR:
             self._raise_console_error(reply)
         if reply.type != frames.T_OK:
             raise self._violation(f"expected OK, got type {reply.type:#x}")
         return reply.payload
+
+    def send_data(self, chunk: bytes) -> None:
+        """One DATA frame of an upload (at most 65,536 bytes; the console answers it only with an ERR)."""
+        self._send(frames.T_DATA, chunk)
+
+    def fs_download(self, payload: bytes, *, deadline: float | None = None, silence_s: float = LOST_S) -> bytes:
+        """FS_READ: OK with the actual length, DATA frames, a hashed END. The byte count and the SHA-256 are checked; an ERR
+        in the middle is a ``ConsoleError`` (the connection stays open, PROTOCOL.md 6.1); anything else wrong closes it."""
+        self._send(frames.T_FS_READ, payload)
+        reply = self._recv(silence_s=silence_s, deadline=deadline)
+        if reply.type == frames.T_ERR:
+            self._raise_console_error(reply)
+        if reply.type != frames.T_OK:
+            raise self._violation(f"expected OK, got type {reply.type:#x}")
+        try:
+            declared = frames.decode_read_reply(reply.payload)
+        except FrameError as exc:
+            raise self._violation(str(exc)) from exc
+        chunks: list[bytes] = []
+        got = 0
+        while got < declared:
+            frame = self._recv(allow_data=True, silence_s=silence_s, deadline=deadline)
+            if frame.type == frames.T_ERR:
+                self._raise_console_error(frame)
+            if frame.type != frames.T_DATA:
+                raise self._violation("the download ended before the declared bytes arrived")
+            got += len(frame.payload)
+            if got > declared:
+                raise self._violation("DATA overran the length the console declared")
+            chunks.append(frame.payload)
+        end = self._recv(allow_data=True, silence_s=silence_s, deadline=deadline)
+        if end.type == frames.T_ERR:
+            self._raise_console_error(end)
+        if end.type != frames.T_END:
+            raise self._violation("expected END after the download")
+        try:
+            total, digest = frames.decode_end(end.payload)
+        except FrameError as exc:
+            raise self._violation(str(exc)) from exc
+        body = b"".join(chunks)
+        if total != len(body) or digest is None or hashlib.sha256(body).digest() != digest:
+            raise self._violation("the download does not match its END (count or SHA-256)")
+        return body
 
     # ---- the stream role (PROTOCOL.md 4, FRAME and STREAM_*) ---------------------------------------------------
     def stream_start(self, request: bytes, flags: int = 0) -> None:

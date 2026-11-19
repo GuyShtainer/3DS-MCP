@@ -64,9 +64,10 @@ TOOL_GROUP: Mapping[str, Group] = _table(
           "wait_for_change", "press", "sequence", "touch", "home", "get", "exists", "nsa_cleanup"),
     default=("stopwatch", "swipe", "circle", "cstick", "template_save", "wait_for", "ir_health", "clock_refresh",
              "processes", "launch", "kill", "read", "put", "rm", "ls", "cia_inspect", "save_copy", "manifest_accept",
-             "install_cia", "close", "return_to", "screen", "stream_start", "stream_stop", "watch"),
+             "install_cia", "close", "return_to", "screen", "stream_start", "stream_stop", "watch", "mkdir", "rename", "hash",
+             "crash_list", "crash_get"),
     everything=("camera_frame", "peek", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
-                "probe_mem", "reboot", "preflight", "keep_awake", "quiet", "net_release", "record"),
+                "probe_mem", "reboot", "preflight", "keep_awake", "quiet", "net_release", "record", "grant_folder", "grant_revoke", "grants"),
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

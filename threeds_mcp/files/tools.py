@@ -8,6 +8,7 @@ the gate turns those into REFUSED and UNKNOWN (and latches).
 
 from __future__ import annotations
 
+import re
 import shutil
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
@@ -16,19 +17,28 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import basename
+from threeds_mcp.files.policy import wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
 from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, transfer_budget
+from threeds_mcp.link import client as link
+from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok
+from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
+from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
+LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
+LINK_CAP_BYTES = 4 * 1024 * 1024  # one link put or get (the stock cap is 30 s x the vFile throughput)
+CRASH_DIRS = ("/luma/dumps/arm11", "/luma/dumps/arm9")
+_CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
 
 
 def _preview(data: bytes) -> dict[str, str]:
@@ -43,8 +53,140 @@ def _check_local(local: str, cap: int, *, run_folder: Path | None = None, source
     return read_local(local, cap, run_folder=run_folder, sources=sources)
 
 
+def _entry_dict(entry: Any) -> dict[str, Any]:
+    return {"name": entry.name, "size": entry.size, "is_dir": entry.is_dir, "mtime": entry.mtime}
+
+
+class LinkFiles:
+    """The link route of the file tools (PLAN 6.2). Every change is checked against the Mac's wall and the console's granted
+    folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
+
+    def __init__(self, runner: LinkRunner) -> None:
+        self.runner = runner
+
+    @staticmethod
+    def path(text: str) -> str:
+        return console_folder(text)
+
+    def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str]) -> link.Settled | None:
+        """None when the walls allow it, else a REFUSED ``Settled`` (``not_granted`` or ``path_policy``)."""
+        if wall_allows(op, path, grants, path2):
+            return None
+        for one in (path, path2):
+            if one is None:
+                continue
+            parent = one.rsplit("/", 1)[0] or "/"
+            if parent != "/" and wall_allows("mkdir", one, [parent]) and not wall_allows("mkdir", one, grants):
+                return link._refused("not_granted", f"{parent} is not an allowed folder. Ask the user; if they agree, call n3ds_grant_folder")
+        return link._refused("path_policy", f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else ""))
+
+    async def change(self, session: GateSession, tool: str, op: str, path: str, path2: str | None,
+                     act: Callable[[FsOps, float], link.Settled], what: str) -> ToolResult:
+        decision = await self.runner.decide(tool, link_only=True)
+
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            refusal = self.wall(op, path, path2, self.runner.grants.folders)
+            return refusal if refusal is not None else act(FsOps(lk), budget_s)
+
+        return await self.runner.run(session, tool, what, call, decision=decision, render_with=lambda settled: render(settled, what), margin_s=FILE_MARGIN_S)
+
+
+def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolSpec]:
+    """The link-only file tools: mkdir, rename, hash, crash_list, crash_get."""
+    runner = link_files.runner
+
+    def folder_of() -> Path | None:
+        info = console.run.current()
+        return Path(info.folder) if info and Path(info.folder).is_dir() else None
+
+    async def n3ds_mkdir(session: GateSession, path: str) -> ToolResult:
+        """Make an SD folder through the link (link only; below /3ds-mcp, /3ds or a granted folder). A folder that already
+        exists is FAILED (code exists; nothing changed). A folder outside the roots is REFUSED not_granted: ask the user, then call n3ds_grant_folder."""
+        target = link_files.path(path)
+        return await link_files.change(session, "n3ds_mkdir", "mkdir", target, None, lambda ops, b: ops.mkdir(target, b), f"mkdir {target}")
+
+    async def n3ds_rename(session: GateSession, source: str, target: str) -> ToolResult:
+        """Rename or move an SD file or folder through the link (link only; both paths in the allowed roots, none of the
+        protected paths). The target must not exist."""
+        src, dst = link_files.path(source), link_files.path(target)
+        return await link_files.change(session, "n3ds_rename", "rename", src, dst, lambda ops, b: ops.rename(src, dst, b), f"rename {src} to {dst}")
+
+    async def n3ds_hash(session: GateSession, path: str) -> ToolResult:
+        """SHA-256 and size of an SD file, computed by the console (link only; any readable path)."""
+        target = link_files.path(path)
+        decision = await runner.decide("n3ds_hash", link_only=True)
+
+        def call(lk: link.Link, _b: float) -> link.Settled:
+            if not wall_allows("read", target):
+                return link._refused("path_policy", f"the policy never allows reading {target}")
+            return FsOps(lk).hash(target)
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is link.ResultKind.OK:
+                digest, size = settled.value  # type: ignore[misc]
+                return ok(f"{target}: {size} bytes, SHA-256 {digest}", path=target, sha256=digest, size=size, route="link")
+            return render(settled, f"hash {target}")
+
+        return await runner.run(session, "n3ds_hash", f"hash {target}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+
+    async def n3ds_crash_list(session: GateSession) -> ToolResult:
+        """List Luma's crash dumps under /luma/dumps/arm11 and /luma/dumps/arm9 (link only, read-only), newest first."""
+        decision = await runner.decide("n3ds_crash_list", link_only=True)
+        found: list[dict[str, Any]] = []
+
+        def call(lk: link.Link, _b: float) -> link.Settled:
+            ops = FsOps(lk)
+            for folder in CRASH_DIRS:
+                got = ops.list(folder)
+                if got.kind is link.ResultKind.FAILED and got.code == "not_found":
+                    continue  # no dump folder yet
+                if got.kind is not link.ResultKind.OK:
+                    return got
+                found.extend({**_entry_dict(e), "dir": folder.rsplit("/", 1)[-1]} for e in got.value if not e.is_dir)  # type: ignore[union-attr]
+            return link.Settled(link.ResultKind.OK, "ok", "console_reply")
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, "crash list")
+            found.sort(key=lambda e: e["mtime"], reverse=True)
+            return ok(f"{len(found)} crash dumps", dumps=found, route="link")
+
+        return await runner.run(session, "n3ds_crash_list", "crash list", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+
+    async def n3ds_crash_get(session: GateSession, name: str, dir: str = "arm11") -> ToolResult:  # noqa: A002
+        """Read one crash dump (a file name from n3ds_crash_list; dir is arm11 or arm9). Link only, read-only. The text is
+        kept in the run folder when a run is open."""
+        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or ""):
+            return refused(Reason.BAD_ARGUMENT, "dir is arm11 or arm9 and name is a plain file name from n3ds_crash_list")
+        target = f"/luma/dumps/{dir}/{name}"
+        decision = await runner.decide("n3ds_crash_get", link_only=True)
+
+        def call(lk: link.Link, _b: float) -> link.Settled:
+            return FsOps(lk).get(target, LINK_CAP_BYTES)
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, f"crash get {name}")
+            data: bytes = settled.value  # type: ignore[assignment]
+            saved = ""
+            folder = folder_of()
+            if folder is not None:
+                (folder / "files").mkdir(exist_ok=True)
+                saved = str(folder / "files" / f"crash-{dir}-{name}")
+                Path(saved).write_bytes(data)
+            return ok(f"read {len(data)} bytes from {target}", path=target, size=len(data), saved_to=saved or None, route="link", **_preview(data))
+
+        return await runner.run(session, "n3ds_crash_get", f"crash get {name}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+
+    budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": LINK_BUDGET,
+               "n3ds_crash_list": LINK_BUDGET, "n3ds_crash_get": transfer_budget()}
+    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__])
+            for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_crash_get)]
+
+
 def build_file_tools(
-    console: Console, files: SdFiles, *, put_sources: Callable[[], Sequence[str]] = default_put_sources
+    console: Console, files: SdFiles, *, put_sources: Callable[[], Sequence[str]] = default_put_sources,
+    link_files: LinkFiles | None = None,
 ) -> list[ToolSpec]:
     """Return the file tool specs, bound to ``console`` and the real ``files`` service.
 
@@ -56,14 +198,104 @@ def build_file_tools(
         info = console.run.current()
         return Path(info.folder) if info and Path(info.folder).is_dir() else None
 
+    async def _link_run(session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled],
+                        decision: Any, done: Callable[[link.Settled], ToolResult]) -> ToolResult:
+        assert link_files is not None  # noqa: S101
+        return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+
+    def _read_call(op: Callable[[FsOps, str], link.Settled], target: str) -> Callable[[link.Link, float], link.Settled]:
+        def call(lk: link.Link, _b: float) -> link.Settled:
+            if not wall_allows("read", target):
+                return link._refused("path_policy", f"the policy never allows reading {target}")
+            return op(FsOps(lk), target)
+
+        return call
+
+    async def _link_exists(session: GateSession, path: str, decision: Any) -> ToolResult:
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is link.ResultKind.OK:
+                return ok(f"{path} exists", exists=True, is_dir=settled.value.is_dir, size=settled.value.size, route="link")  # type: ignore[union-attr]
+            if settled.kind is link.ResultKind.FAILED and settled.code == "not_found":
+                return ok(f"{path} does not exist", exists=False, route="link")
+            return render(settled, f"exists {path}")
+
+        return await _link_run(session, "n3ds_exists", f"exists {path}", _read_call(lambda o, t: o.stat(t), target), decision, done)
+
+    async def _link_get(session: GateSession, path: str, decision: Any) -> ToolResult:
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, f"get {path}")
+            data: bytes = settled.value  # type: ignore[assignment]
+            digest, saved, folder = sha1(data), "", run_folder()
+            if folder is not None:
+                (folder / "files").mkdir(exist_ok=True)
+                saved = str(folder / "files" / f"{digest[:12]}-{basename(path)}")
+                Path(saved).write_bytes(data)
+            console.run.record({"event": "get", "path": path, "size": len(data), "sha1": digest, "saved": saved, "route": "link"})
+            return ok(f"read {len(data)} bytes from {path} (whole file, verified against the console's SHA-256)", size=len(data), sha1=digest,
+                      saved_to=saved or None, cap_bytes=LINK_CAP_BYTES, route="link", **_preview(data))
+
+        return await _link_run(session, "n3ds_get", f"get {path}", _read_call(lambda o, t: o.get(t, LINK_CAP_BYTES), target), decision, done)
+
+    async def _link_put(session: GateSession, data: bytes, path: str, decision: Any) -> ToolResult:
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            refusal = link_files.wall("write", target, None, link_files.runner.grants.folders)  # type: ignore[union-attr]
+            return refusal if refusal is not None else FsOps(lk).write(target, data, budget_s)
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is link.ResultKind.OK:
+                v: Any = settled.value
+                return ok(f"wrote {v['size']} bytes to {target}, SHA-256 {v['sha256']} (read back by the console)", path=target,
+                          size=v["size"], sha256=v["sha256"], resumes=v["resumes"], route="link")
+            return render(settled, f"put {target}")
+
+        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done)
+
+    async def _link_rm(session: GateSession, path: str, decision: Any) -> ToolResult:
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            refusal = link_files.wall("delete", target, None, link_files.runner.grants.folders)  # type: ignore[union-attr]
+            return refusal if refusal is not None else FsOps(lk).delete(target, budget_s)
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is link.ResultKind.FAILED and settled.code == "not_found":
+                return ok(f"{path} was already gone", deleted=False, route="link")
+            if settled.kind is link.ResultKind.OK:
+                return ok(f"deleted {path}", deleted=True, route="link")
+            return render(settled, f"rm {path}")
+
+        return await _link_run(session, "n3ds_rm", f"rm {path}", call, decision, done)
+
+    async def _link_ls(session: GateSession, path: str, decision: Any) -> ToolResult:
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, f"ls {path}")
+            rows = [_entry_dict(e) for e in settled.value]  # type: ignore[union-attr]
+            return ok(f"{len(rows)} entries in {path}", entries=rows, truncated=False, seen=len(rows), route="link")
+
+        return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t: o.list(t), target), decision, done)
+
     async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows."""
+        if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
+            return await _link_exists(session, path, road)
         found = await files.exists(path)
         return ok(f"{path} {'exists' if found else 'does not exist'}", exists=found)
 
     async def n3ds_get(session: GateSession, path: str) -> ToolResult:
         """Read a file from the SD card (manifest logs/saves/writable, sdmc:/3ds-mcp/, own shots, read_paths).
         Capped at 30 s x the calibrated vFile throughput; the file is kept in the run folder when a run is open."""
+        if link_files is not None and (road := await link_files.runner.decide("n3ds_get")).route == "link" and road.refusal is None:
+            return await _link_get(session, path, road)
         try:
             data = await files.get(path)
         except FileNotFoundError:
@@ -97,9 +329,13 @@ def build_file_tools(
         bytes are reserved so a restore fits: back-up + 2 x new + 2 x old <= cap (default 240 KB, so a new file may
         be 120 KB). Past 30 s it stops: worst case 31.2 s (1 s close grace + 0.2 s reconnect pause). A restore that
         cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text."""
+        road = await link_files.runner.decide("n3ds_put") if link_files is not None else None
+        on_link = road is not None and road.route == "link" and road.refusal is None
         data = await anyio.to_thread.run_sync(
-            partial(_check_local, local, files.cap_bytes, run_folder=run_folder(), sources=put_sources())
+            partial(_check_local, local, LINK_CAP_BYTES if on_link else files.cap_bytes, run_folder=run_folder(), sources=put_sources())
         )
+        if on_link:
+            return await _link_put(session, data, path, road)
         try:
             info = await files.put(path, data)
         except FilesFailed as exc:
@@ -114,6 +350,8 @@ def build_file_tools(
 
     async def n3ds_rm(session: GateSession, path: str) -> ToolResult:
         """Delete a file this server created in this run (nothing else, ever)."""
+        if link_files is not None and (road := await link_files.runner.decide("n3ds_rm")).route == "link" and road.refusal is None:
+            return await _link_rm(session, path, road)
         try:
             gone = await files.rm(path)
         except FilesFailed as exc:
@@ -122,6 +360,8 @@ def build_file_tools(
 
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
         """List an SD directory over ftpd. Works only while ftpd is the running app."""
+        if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
+            return await _link_ls(session, path, road)
         try:
             names = await files.ls(path)
         except FilesFailed as exc:

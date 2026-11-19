@@ -80,6 +80,12 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="the 8-character code on the console's screen (asked for on the terminal if left out)")
     pair.add_argument("--replace", action="store_true", help="replace the link key this Mac already holds")
     _add_rosalina(sub)
+    grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
+    gsub = grants.add_subparsers(dest="grants_cmd", required=True)
+    gsub.add_parser("list", help="show the folders granted on the console (besides /3ds-mcp and /3ds)")
+    revoke = gsub.add_parser("revoke", help="take back one folder, or all of them (a human step; the console is asked)")
+    revoke.add_argument("folder", nargs="?", help="the folder, for example /data/mine")
+    revoke.add_argument("--all", action="store_true", dest="all_folders", help="every granted folder")
     return parser
 
 
@@ -131,6 +137,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _rosalina(args)
     if args.command == "pair":
         return _pair(args)
+    if args.command == "grants":
+        return _grants(args)
     if args.command == "setup" and args.claude_code:
         from threeds_mcp.fence.setup import run_setup
 
@@ -222,6 +230,24 @@ def _pair(args: argparse.Namespace) -> int:
         store_key=store_rosalina_key, save_host=save_host,
         replace_key=lambda key: write_key_atomic(rosalina_key_path(), key),
     )
+
+
+def _grants(args: argparse.Namespace) -> int:
+    """`grants list` and `grants revoke <folder>|--all`: both send to the console over the link (a human step)."""
+    from threeds_mcp.files.grants import cli_grants
+    from threeds_mcp.server import latchfiles
+
+    if args.grants_cmd == "revoke" and args.all_folders == (args.folder is not None):
+        print("3ds-mcp: give a folder, or --all (not both, not neither)", file=sys.stderr)
+        return 2
+    code, text = cli_grants(args.grants_cmd, getattr(args, "folder", None), all_folders=getattr(args, "all_folders", False))
+    print(text, file=sys.stderr if code else sys.stdout)
+    if code == 3:  # UNKNOWN latches the server too; the guard loads this record at its start
+        try:
+            latchfiles.write_pending("grants revoke: unsettled")
+        except OSError:
+            print("the latch record could not be written; latch the server by hand.", file=sys.stderr)
+    return code
 
 
 def _rosalina(args: argparse.Namespace) -> int:

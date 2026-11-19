@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -180,7 +181,7 @@ def _manifest_path(item: object) -> str:
     return path
 
 
-def _paths(table: dict[str, Any], key: str, *, allow_list: bool) -> tuple[str, ...]:
+def _paths(table: dict[str, Any], key: str, *, allow_list: bool, granted: tuple[tuple[str, ...], ...] = ()) -> tuple[str, ...]:
     raw = _expect(table, key, list, default=[])
     if len(raw) > MAX_PATHS:
         raise ManifestError(f"key {key!r} has more than {MAX_PATHS} paths")
@@ -192,8 +193,9 @@ def _paths(table: dict[str, Any], key: str, *, allow_list: bool) -> tuple[str, .
         except PathError as exc:
             raise ManifestError(f"key {key!r}: {exc}") from exc
         parts = tuple(path_key(path)[len(SCHEME) :].rstrip("/").split("/"))
-        if allow_list and (len(parts) < 2 or parts[0] not in WRITABLE_ROOTS):
-            raise ManifestError(f"key {key!r}: {_shown(path)} must be sdmc:/3ds-mcp/<name>/... or sdmc:/3ds/<name>/...")
+        under_grant = any(len(parts) > len(g) and parts[: len(g)] == g for g in granted)
+        if allow_list and (len(parts) < 2 or parts[0] not in WRITABLE_ROOTS) and not under_grant:
+            raise ManifestError(f"key {key!r}: {_shown(path)} must be sdmc:/3ds-mcp/<name>/... or sdmc:/3ds/<name>/... (or below a granted folder)")
         if parts in seen:
             raise ManifestError(f"key {key!r} lists {_shown(path)} twice")
         seen.add(parts)
@@ -325,12 +327,14 @@ def _digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = False) -> ManifestModel:
+def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = False, granted: Sequence[str] = ()) -> ManifestModel:
     """Validate manifest ``raw`` (TOML text) called ``name``; raise :class:`ManifestError` with the reason.
 
     ``may_claim_test_app`` is True only for a manifest from the repo's ``recipes/``: any other source that names
-    the test app's title ID or process name is refused (W1-9).
+    the test app's title ID or process name is refused (W1-9). ``granted`` are the console's granted folders
+    (``/folder`` form, PLAN 6.3a): a manifest path may also lie below one of them.
     """
+    folders = tuple(tuple(g.lower().strip("/").split("/")) for g in granted if g.strip("/"))
     if not valid_name(name):
         raise ManifestError("manifest name must be 1 to 32 characters of a-z 0-9 _ -")
     data = raw.encode() if isinstance(raw, str) else raw
@@ -369,14 +373,14 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
     boot_ms = _bounded_int(table, "boot_ms", 6000, 100, MAX_BOOT_MS)
     quiet_ms = _bounded_int(table, "quiet_ms", 0, 0, MAX_QUIET_MS)
     lists = {
-        "saves": _paths(table, "saves", allow_list=True),
-        "optional_saves": _paths(table, "optional_saves", allow_list=True),
-        "backup": _paths(table, "backup", allow_list=True),
-        "transient": _paths(table, "transient", allow_list=True),
+        "saves": _paths(table, "saves", allow_list=True, granted=folders),
+        "optional_saves": _paths(table, "optional_saves", allow_list=True, granted=folders),
+        "backup": _paths(table, "backup", allow_list=True, granted=folders),
+        "transient": _paths(table, "transient", allow_list=True, granted=folders),
         "logs": _paths(table, "logs", allow_list=False),
     }
     _refuse_images(lists)
-    writable = _paths(table, "writable", allow_list=True)
+    writable = _paths(table, "writable", allow_list=True, granted=folders)
     _refuse_probe_tree({**lists, "writable": writable})
     probe, probe_boot = _probe(table, process_name, lists["logs"])
     copied = [path for key in ("saves", "optional_saves", "backup") for path in lists[key]]
