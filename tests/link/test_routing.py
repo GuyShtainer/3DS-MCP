@@ -566,3 +566,11 @@ def test_describe_partial_status_names_the_missing_groups_and_the_anomalies():
     data = _described(status_payload(tail={"battery_pct": 50, "charging": 2}, length=74))
     assert "battery_charging" not in data["not_reported_yet"] and "sd_free" in data["not_reported_yet"] and "timers" in data["not_reported_yet"]
     assert data["anomalies"] == ["charging_out_of_range"]
+
+
+def test_describe_says_low_memory_under_the_floor_and_not_at_it():
+    """B2: STATUS byte 34 (free SYSTEM) under byte 46 (the floor) puts the words in n3ds_status; equal to the floor does not."""
+    under = _described(status_payload(free_system=999, floor=1000))["console"]
+    assert under["low_memory"] == "low memory (an applet may be open)"
+    at = _described(status_payload(free_system=1000, floor=1000))["console"]
+    assert "low_memory" not in at

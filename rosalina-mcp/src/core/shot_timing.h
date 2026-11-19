@@ -12,11 +12,14 @@
  * sum to the total exactly. A ring of 64 per-frame records serves a burst. mcp_net writes nothing to the SD.
  *
  * SELFTEST 6 payload (st_serialize), little-endian:
- *   record, 64 bytes:
- *     0 u8 version (1)   1 u8 mode (0 whole, 1 split, 2 strip, 255 no shot yet)   2 u8 lever mask   3 u8 screens
+ *   record, 72 bytes (version 2; version 1 is the same up to byte 67, 68 bytes):
+ *     0 u8 version (2)   1 u8 mode (0 whole, 1 split, 2 strip, 255 no shot yet)   2 u8 lever mask   3 u8 screens
  *     4 u32 total ticks   8 arena   12 copy   16 convert   20 encode   24 hash   28 send   (u32 ticks each)
  *     32 u32 send calls   36 u32 largest bytes of one call   40 u32 passes that moved nothing   44 u32 ms slept
  *     48 u32 longest single send call, ticks   52 u32 bytes sent   56 i32 TCP_NODELAY code   60 i32 SO_SNDBUF code
+ *     64 u32 held_at_take (bytes held in all arenas right after the shot took its own)
+ *     68 u32 split_gap ticks (group 0's capture to the last group's capture; 0 unless split)
+ *   Mode 1 "split" covers pair and single; the Mac tells them apart by how many SHOT headers carry a non-zero tick.
  *   then u16 n (ring entries, at most 64), u16 0, then n entries of 28 bytes, oldest first:
  *     u32 seq (bit 31: the capture was torn)   u32 bytes   u32 capture   convert   encode   hash   send (ticks)
  */
@@ -45,7 +48,7 @@
 #define NET_SNDBUF_BYTES 65536
 
 #define ST_RING 64u
-#define ST_REC_LEN 68u
+#define ST_REC_LEN 72u
 #define ST_ENT_LEN 28u
 #define ST_SER_MAX (ST_REC_LEN + 4u + ST_RING * ST_ENT_LEN)
 #define ST_TORN 0x80000000u
@@ -63,6 +66,7 @@ void st_end(uint64_t bytes_sent);      /* stop recording */
 int st_recording(void);
 void st_send_call(uint32_t ticks, size_t n);
 void st_idle(uint32_t slept_ms);
+void st_gap(uint32_t ticks);           /* split_gap of this shot */
 void st_held(uint32_t bytes);          /* bytes held in all arenas right after the shot took its own (held_at_take) */
 void st_opt(unsigned which, int32_t code); /* 0 TCP_NODELAY, 1 SO_SNDBUF */
 void st_ring_clear(void);
@@ -81,6 +85,7 @@ static inline void st_end(uint64_t bytes_sent) { (void)bytes_sent; }
 static inline int st_recording(void) { return 0; }
 static inline void st_send_call(uint32_t ticks, size_t n) { (void)ticks; (void)n; }
 static inline void st_idle(uint32_t slept_ms) { (void)slept_ms; }
+static inline void st_gap(uint32_t ticks) { (void)ticks; }
 static inline void st_held(uint32_t bytes) { (void)bytes; }
 static inline void st_opt(unsigned which, int32_t code) { (void)which; (void)code; }
 static inline void st_ring_clear(void) {}

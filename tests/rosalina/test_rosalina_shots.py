@@ -46,6 +46,9 @@ class StubLink:
     def status_info(self) -> frames.Status:
         return frames.Status(*range(19))
 
+    def selftest_small(self, *_a: object, **_k: object) -> None:
+        raise link_client.ConsoleError(int(frames.ErrorCode.UNSUPPORTED), 0)  # a release build: no timing record
+
 
 def _run(tmp_path: Path, plan: list, count: int, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
     code = shots.main(["shots", str(count), "--out", str(tmp_path / "o")], connect=lambda: StubLink(plan))
@@ -172,7 +175,7 @@ def test_timing_csv_has_one_row_per_shot_and_the_columns(tmp_path: Path) -> None
 
 def test_hold_connection_opens_once_for_all_shots(tmp_path: Path) -> None:
     _main(["shots", "4", "--out", str(tmp_path), "--hold-connection", "--timing"])
-    assert Scripted.connects == 1
+    assert Scripted.connects == 2  # one held connection for the shots, one more afterwards to read the timing record
     rows = (tmp_path / "timing.csv").read_text().splitlines()[1:]
     assert [r.split(",")[3] for r in rows] == ["3.0", "0.0", "0.0", "0.0"]  # only the first shot paid for the connect
     Scripted.connects = 0
@@ -285,3 +288,26 @@ def test_timing_csv_carries_split_gap_and_held_at_take(tmp_path: Path) -> None:
     rows = [dict(zip(shots.TIMING_COLUMNS, line.split(","), strict=True)) for line in (tmp_path / "timing.csv").read_text().splitlines()[1:]]
     assert float(rows[0]["split_gap_ms"]) == pytest.approx(10.0, abs=0.01) and rows[0]["held_at_take"] == "1501440"
     assert rows[1]["split_gap_ms"] == "" and rows[1]["held_at_take"] == ""
+
+
+def test_timing_run_decodes_the_record_into_the_csv_and_fills_held_at_take(tmp_path: Path) -> None:
+    from tests.link.test_timing_record import hand_built
+
+    class WithRecord(Scripted):
+        def selftest_small(self, selector, argument, *, read_data=False, deadline_s=120.0):
+            if selector == frames.SELFTEST_TIMING:
+                return link_client.SelftestReply(b"", hand_built(held=1_501_440), True, 1.0)
+            return super().selftest_small(selector, argument, read_data=read_data, deadline_s=deadline_s)
+
+    shots.main(["shots", "2", "--out", str(tmp_path), "--timing"], connect=lambda: WithRecord())
+    rows = [dict(zip(shots.TIMING_COLUMNS, line.split(","), strict=True)) for line in (tmp_path / "timing.csv").read_text().splitlines()[1:]]
+    assert rows[0]["rec_mode"] == "" and rows[0]["held_at_take"] == ""  # the record describes the last shot only
+    assert rows[1]["rec_mode"] == "split" and rows[1]["held_at_take"] == "1501440" and rows[1]["rec_send_calls"] == "7"
+    assert (tmp_path / "record-run.bin").read_bytes() == hand_built(held=1_501_440)  # the raw record is kept
+
+
+def test_timing_run_with_a_record_that_does_not_decode_still_writes_the_csv(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _main(["shots", "1", "--out", str(tmp_path), "--timing"])  # the stub answers 64 bytes of 'R'
+    assert "timing record not decoded" in capsys.readouterr().out
+    row = dict(zip(shots.TIMING_COLUMNS, (tmp_path / "timing.csv").read_text().splitlines()[1].split(","), strict=True))
+    assert row["rec_mode"] == "" and row["held_at_take"] == ""

@@ -197,6 +197,8 @@ class RouteTable:
                 "floor": s.floor, "job": s.job, "job_done": s.job_done, "job_total": s.job_total,
                 "seconds_in_current_call": s.call_seconds, "last_error": s.last_error,
             }  # fmt: skip
+            if s.low_memory is not None:
+                data["console"]["low_memory"] = s.low_memory
             data["not_reported_yet"] = not_reported_yet(s)
             data["console"].update({name: _shown(getattr(s, name)) for name in sorted(s.carried - STATUS_DATA_HIDDEN - {"module_headroom"})
                                     if name not in s.unread})  # headroom: once, top level only  # fmt: skip

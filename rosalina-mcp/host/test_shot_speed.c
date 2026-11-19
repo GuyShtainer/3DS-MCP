@@ -46,6 +46,7 @@ typedef struct {
     int ends;
     uint64_t end_total;
     uint16_t end_flags;
+    size_t end_len;
     int have_hash;
     uint8_t hash[32];
     int frames;
@@ -138,6 +139,7 @@ static void col_take(Session *s, MacSide *m, Col *c)
             c->ends++;
             c->end_total = rd_u64(f->p);
             c->end_flags = f->h.flags;
+            c->end_len = f->h.len;
             if ((f->h.flags & SHOT_END_HASH) != 0u && f->h.len == 40u) {
                 c->have_hash = 1;
                 memcpy(c->hash, f->p + 8, 32u);
@@ -404,8 +406,10 @@ static void test_selftest_forms(void)
     expect(c.oks == 1 && shot_levers() == 0u, "back to 0");
     /* 6: the record */
     c = selftest(&g_s, &g_m, SELFTEST_TIMING, 0u, 4);
-    expect(c.oks == 1 && c.ok_len == 4u && c.ends == 1 && c.data_len == rd_u32(c.ok) && c.data_len >= 72u, "SELFTEST 6: OK length, DATA, END");
-    expect(g_data[0] == 1u && g_data[1] == 255u, "record version 1, no shot yet");
+    expect(c.oks == 1 && c.ok_len == 4u && c.ends == 1 && c.data_len == rd_u32(c.ok) && c.data_len >= 76u, "SELFTEST 6: OK length, DATA, END");
+    expect(g_data[0] == 2u && g_data[1] == 255u && rd_u32(g_data + 68) == 0u, "record version 2, no shot yet, split_gap 0");
+    expect(c.end_len == 40u && (c.end_flags & 1u) != 0u && c.end_total == c.data_len, "SELFTEST 6 END: 40 bytes, flag bit 0, count = DATA length");
+    expect(hash_ok(&c), "SELFTEST 6 END hash matches the DATA");
     /* selectors: a job selector in the short form, a short selector in the long form, other lengths */
     pl[0] = 0x10u;
     put_u32(pl + 1, 1u);
@@ -593,13 +597,13 @@ static void test_burst_content(void)
     check_idle("burst: arena, hold and phase released");
     /* the record and the ring */
     c = selftest(&g_s, &g_m, SELFTEST_TIMING, 0u, 4);
-    expect(c.oks == 1 && c.ends == 1 && c.data_len >= 72u, "SELFTEST 6 after a burst");
+    expect(c.oks == 1 && c.ends == 1 && c.data_len >= 76u, "SELFTEST 6 after a burst");
     {
-        uint16_t n = rd_u16(g_data + 68);
+        uint16_t n = rd_u16(g_data + 72);
         unsigned i;
         expect(n == 3u, "three ring entries");
         for (i = 0; i < n && i < 3u; i++) {
-            const uint8_t *e = g_data + 72u + i * 28u;
+            const uint8_t *e = g_data + 76u + i * 28u;
             expect((rd_u32(e) & 0x7FFFFFFFu) == i && rd_u32(e + 4) == 192000u && rd_u32(e + 8) > 0u && rd_u32(e + 24) > 0u,
                    "ring entry: seq, bytes, capture and send ticks");
         }
@@ -657,9 +661,10 @@ static void test_burst_refusals(void)
     c = selftest(&g_sb, &g_mb, SELFTEST_BURST, 1u << 8, 4);
     expect(c.err == MCP_E_LOW_MEMORY, "menu open: no burst");
     px.menu_open = 0;
+    g_c.low_memory = 0u;
     expect(px_hold(4096u) == 0, "hold one page");
     c = selftest(&g_sb, &g_mb, SELFTEST_BURST, 1u << 8, 4);
-    expect(c.err == MCP_E_LOW_MEMORY && px.burst_held == 0, "a burst is refused while any arena is held");
+    expect(c.err == MCP_E_BUSY && px.burst_held == 0 && g_c.low_memory == 0u, "a burst is refused with BUSY while any arena is held, the low-memory flag stays 0");
     px_unhold();
     g_c.burst_take = NULL;
     c = selftest(&g_sb, &g_mb, SELFTEST_BURST, 1u << 8, 4);
@@ -758,7 +763,7 @@ static unsigned shot_flags_with(size_t cap, size_t hold, size_t hold2, uint64_t 
     (void)shot_hdr_decode(g_f[0].p, &h);
     px_unhold();
     c = selftest(&g_s, &g_m, SELFTEST_TIMING, 0u, 4);
-    g_held_seen = (c.oks == 1 && c.data_len >= 72u) ? rd_u32(g_data + 64) : 0xFFFFFFFFu;
+    g_held_seen = (c.oks == 1 && c.data_len >= 76u) ? rd_u32(g_data + 64) : 0xFFFFFFFFu;
     return h.flags;
 }
 
@@ -804,6 +809,8 @@ typedef struct {
     uint32_t gap;       /* the longest wait between two kernel copies, ms: the gap between two captures */
     size_t data_len;
     int ok;
+    unsigned live; /* headers with a non-zero tick */
+    uint32_t rec_gap; /* split_gap of the timing record */
 } SplitRun;
 
 static uint32_t g_copy_ms[4096];
@@ -856,12 +863,19 @@ static SplitRun split_run(unsigned mask, int three_d, uint64_t above, int arena_
     for (i = 0; i < r.nh && i < 3u; i++) {
         (void)shot_hdr_decode(c.ok + i * SHOT_HDR_LEN, &r.h[i]);
     }
+    for (i = 0; i < r.nh && i < 3u; i++) {
+        r.live += (r.h[i].tick != 0u) ? 1u : 0u;
+    }
     r.arena_last = px.arena_last;
     r.takes = px.arena_takes;
     r.gap = copy_gap();
     r.data_len = c.data_len;
     if (keep != NULL && c.data_len <= PIC_MAX) {
         memcpy(keep, g_data, c.data_len);
+    }
+    {
+        Col t = selftest(&g_s, &g_m, SELFTEST_TIMING, 0u, 4);
+        r.rec_gap = (t.oks == 1 && t.data_len >= 76u) ? rd_u32(g_data + 68) : 0xFFFFFFFFu;
     }
     return r;
 }
@@ -927,11 +941,14 @@ static void test_split_groups(void)
     expect(whole7.ok && whole7.nh == 3u && order_is(&whole7, 0, 1, 2) && !all_flag(&whole7, SHOT_F_SPLIT) && whole7.gap == 0u &&
                whole7.data_len == 537600u, "mask 7, 3D, plenty free: whole, headers ascending, the captures in one instant");
     expect(whole7.h[0].flags & SHOT_F_3D, "mask 7: the top is flagged 3D");
+    expect(whole7.live == 3u && whole7.rec_gap == 0u, "whole: every header keeps its tick, split_gap 0");
     /* mask 7: free fits the eyes together but not all three: one group of two, then the bottom */
     r = split_run(7, 1, 384000u, 0, g_pic[1]);
     expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && !all_flag(&r, SHOT_F_STRIP), "mask 7, room for the eyes together: split");
     expect(order_is(&r, 0, 2, 1), "mask 7, pair: headers in capture order left, right, bottom, no screen twice");
     expect(r.takes == 1u && r.arena_last == 384000u, "mask 7, pair: one arena holding both eyes");
+    expect(r.live == 2u && r.h[0].tick != 0u && r.h[1].tick != 0u && r.h[2].tick == 0u, "mask 7, pair: the eyes carry a tick, the bottom (captured later) tick 0");
+    expect(r.rec_gap > 0u && r.rec_gap != 0xFFFFFFFFu, "mask 7, pair: the record's split_gap is the (fake-tick) gap between the groups");
     expect(r.gap >= 2000u && r.gap < 2050u, "mask 7, pair: the gap before the bottom is the send of the eyes (2000 ms at 192,000 B/s)");
     expect(g_copy_ms[0] == g_copy_ms[23], "mask 7, pair: the two eyes (24 copies) are one instant");
     expect(same_pictures(&r, g_pic[1], &whole7, g_pic[0]), "mask 7, pair: pictures byte-equal to whole");
@@ -939,6 +956,8 @@ static void test_split_groups(void)
     r = split_run(7, 1, 383999u, 0, g_pic[1]);
     expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && order_is(&r, 0, 2, 1), "mask 7, one byte short for the pair: split, left, right, bottom");
     expect(r.takes == 1u && r.arena_last == 192000u, "mask 7, singles: one arena of the largest screen");
+    expect(r.live == 1u && r.h[0].tick != 0u && r.h[1].tick == 0u && r.h[2].tick == 0u, "mask 7, singles: only the first screen carries a tick");
+    expect(r.rec_gap > 0u && r.rec_gap != 0xFFFFFFFFu, "mask 7, singles: split_gap spans the first to the last capture");
     expect(r.gap >= 1000u && r.gap < 1050u, "mask 7, singles: the gap is one screen's send");
     expect(same_pictures(&r, g_pic[1], &whole7, g_pic[0]), "mask 7, singles: pictures byte-equal to whole");
     r = split_run(7, 1, 192000u, 0, g_pic[1]);
@@ -964,6 +983,9 @@ static void test_split_groups(void)
     expect(r.takes == 1u && r.arena_last == 192000u && r.gap >= 800u && r.gap < 850u,
            "mask 3, split: the arena of the larger screen, and the gap is the bottom's send (800 ms)");
     expect(same_pictures(&r, g_pic[1], &whole3, g_pic[0]), "mask 3, split: pictures byte-equal to whole");
+    expect(r.live == 1u && r.h[0].tick != 0u && r.h[1].tick == 0u && r.rec_gap > 0u && r.rec_gap != 0xFFFFFFFFu,
+           "mask 3, split: the first header has a tick, the second 0, split_gap set");
+    expect(whole3.live == 2u, "mask 3, whole: both ticks kept");
     r = split_run(3, 0, 191999u, 0, g_pic[1]);
     expect(r.ok && all_flag(&r, SHOT_F_STRIP) && r.h[0].screen == 0u && r.h[1].screen == 1u, "mask 3, nothing fits: strip, ascending");
     /* mask 5 (top and right eye) and mask 6 (bottom and right eye) */

@@ -171,3 +171,10 @@ def test_byte_104_any_value_but_all_ones_is_an_anomaly_and_never_a_headroom():
     status = frames.decode_status(bytes(payload))
     assert status.module_headroom is None and "module_headroom" not in status.unread
     assert status.anomalies == ("module_headroom_out_of_range",)
+
+
+def test_status_low_memory_text_under_the_floor_and_not_at_it():
+    from tests.link.scripted import status_payload
+
+    assert frames.decode_status(status_payload(free_system=1023, floor=1024)).low_memory == "low memory (an applet may be open)"
+    assert frames.decode_status(status_payload(free_system=1024, floor=1024)).low_memory is None

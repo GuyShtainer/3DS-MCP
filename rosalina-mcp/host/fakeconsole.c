@@ -364,6 +364,11 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     g_cmd.journal = &g_journal;
     g_cmd.auto_worker = 0; /* the fake runs the worker itself, between pumps */
     g_cmd.test_job_secs = o->hash_s;
+#ifdef MCP_SELFTEST
+    g_cmd.burst_take = px_burst_take;
+    g_cmd.burst_give = px_burst_give;
+    g_cmd.held_total = px_held_total;
+#endif
     cmd_fs_init(&g_cmd, &g_fs, g_fs_arena, (o->fs_arena != 0u && o->fs_arena <= sizeof g_fs_arena) ? o->fs_arena : 512u * 1024u,
                 !o->no_write);
     (void)cmd_fs_grants_load(&g_cmd);

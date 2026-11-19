@@ -8,7 +8,8 @@
                                       strip count and the still-screen check (all hashes equal). PNGs go to --out.
                                       --right-eye asks for the right eye too (mask bit 2): both eyes are essential for 3D.
                                       --timing writes timing.csv (one row per shot, PLAN 5.2's Mac-side columns).
-                                      --hold-connection takes every shot on one connection (H1c-3: held against new).
+                                      --hold-connection takes every shot on one connection (H1c-3: held against new). Set the levers
+                                      (--levers) before the held connection opens: an open connection keeps options a lever clears.
                                       --levers sets the send levers (SELFTEST 7, debug builds) before the shots, reads the
                                       console's timing record (SELFTEST 6) after, and appends this run to levers.csv
                                       (shot median, shot rate, the SELFTEST 8 rate beside it: H1c-2's keep rule).
@@ -43,6 +44,7 @@ from threeds_mcp.config import ir_port, resolve_host, state_dir  # noqa: E402
 from threeds_mcp.ir import send_neutral_udp  # noqa: E402
 from threeds_mcp.link import client as link_client  # noqa: E402
 from threeds_mcp.link import frames  # noqa: E402
+from threeds_mcp.link import timing  # noqa: E402
 from threeds_mcp.screens.image import ImageError, Pixels, decode_png, encode_png  # noqa: E402
 
 MEDIAN_LIMIT_MS = 700
@@ -51,8 +53,12 @@ Connect = Callable[[], "link_client.LinkClient"]
 SENDTEST_DEFAULT = 4 * 1024 * 1024
 RIGHT_EYE_HINT = ("the top screen was in 3D; this shot has the left eye only; ask again with right_eye=true for both eyes "
                   "(this driver: --right-eye)")
+# The console's SELFTEST 6 record (ticks, not ms), decoded; filled on the last good shot's row only (the record holds the last shot).
+RECORD_COLUMNS = ("rec_mode", "rec_lever_mask", "rec_screens", "rec_total_ticks", "rec_arena_ticks", "rec_copy_ticks", "rec_convert_ticks",
+                  "rec_encode_ticks", "rec_hash_ticks", "rec_send_ticks", "rec_send_calls", "rec_largest_call_bytes", "rec_idle_passes",
+                  "rec_slept_ms", "rec_longest_send_ticks", "rec_bytes_sent", "rec_nodelay_code", "rec_sndbuf_code", "rec_ring_n")
 TIMING_COLUMNS = ("index", "mask", "bytes", "connect_tcp_ms", "hello_auth_ms", "request_to_header_ms", "body_to_end_ms",
-                  "convert_ms", "total_ms", "split_gap_ms", "held_at_take", "error")
+                  "convert_ms", "total_ms", *RECORD_COLUMNS, "split_gap_ms", "held_at_take", "error")
 LEVERS_COLUMNS = ("label", "mask", "shots_ok", "shots_failed", "shot_median_ms", "shot_bytes", "shot_rate_KBps",
                   "sendtest_bytes", "sendtest_rate_KBps", "record_file")
 
@@ -74,6 +80,7 @@ class ShotRow:
     right_eye_may_exist: bool = False
     split_gap_ms: float | None = None  # split shots only
     held_at_take: int | None = None  # not on the SHOT wire: empty until the timing record is read
+    record: timing.TimingRecord | None = None  # SELFTEST 6, last good row only
     connect_tcp_ms: float = 0.0
     hello_auth_ms: float = 0.0
     phases: dict[str, float] = field(default_factory=dict)
@@ -180,6 +187,16 @@ def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path
     return rows
 
 
+def record_fields(rec: timing.TimingRecord | None) -> list[object]:
+    """The RECORD_COLUMNS cells of one row (empty when the row has no decoded record)."""
+    if rec is None:
+        return [""] * len(RECORD_COLUMNS)
+    p = rec.phase_ticks
+    return [rec.mode_name, rec.lever_mask, rec.screens, rec.total_ticks, p["arena"], p["copy"], p["convert"], p["encode"], p["hash"],
+            p["send"], rec.send_calls, rec.largest_call_bytes, rec.idle_passes, rec.slept_ms, rec.longest_send_ticks, rec.bytes_sent,
+            rec.nodelay_code, rec.sndbuf_code, len(rec.ring)]
+
+
 def write_timing_csv(path: Path, rows: list[ShotRow], mask: int | None) -> None:
     """``timing.csv``: one row per shot, the Mac-side columns of PLAN 5.2 (connect, HELLO and AUTH, request to first header,
     first byte to END, convert) and the lever mask in force (empty when this run did not set one)."""
@@ -190,7 +207,7 @@ def write_timing_csv(path: Path, rows: list[ShotRow], mask: int | None) -> None:
             writer.writerow([r.index, "" if mask is None else mask, r.total_bytes, f"{r.connect_tcp_ms:.1f}", f"{r.hello_auth_ms:.1f}",
                              f"{r.phases.get('request_to_header', 0.0):.1f}", f"{r.phases.get('body_to_end', 0.0):.1f}",
                              f"{r.phases.get('convert', 0.0):.1f}", f"{r.ms:.1f}",
-                             "" if r.split_gap_ms is None else f"{r.split_gap_ms:.3f}", "" if r.held_at_take is None else r.held_at_take, r.error])
+                             *record_fields(r.record), "" if r.split_gap_ms is None else f"{r.split_gap_ms:.3f}", "" if r.held_at_take is None else r.held_at_take, r.error])
 
 
 def append_levers_row(path: Path, row: dict[str, object]) -> None:
@@ -222,8 +239,9 @@ def apply_levers(connect: Connect, mask: int) -> bool:
     return True
 
 
-def read_record(connect: Connect, out: Path, label: str) -> str:
-    """SELFTEST 6: the console's timing record and ring, saved raw to ``out``; returns the file name ('' when not read)."""
+def read_record(connect: Connect, out: Path, label: str, rows: list[ShotRow] | None = None) -> str:
+    """SELFTEST 6: the console's timing record and ring, saved raw to ``out``; returns the file name ('' when not read). When
+    ``rows`` is given and the record decodes, it goes on the last good row, whose ``held_at_take`` it fills."""
     try:
         with connect() as link:
             reply = link.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True)
@@ -234,6 +252,16 @@ def read_record(connect: Connect, out: Path, label: str) -> str:
     out.mkdir(parents=True, exist_ok=True)
     (out / name).write_bytes(reply.body)
     print(f"timing record: {len(reply.body)} bytes saved as {name} (authenticated={reply.authenticated})")
+    if rows is not None:
+        good = [r for r in rows if not r.error]
+        try:
+            rec = timing.decode(reply.body)
+        except timing.TimingError as exc:
+            print(f"timing record not decoded: {exc}")
+        else:
+            if good:
+                good[-1].record = rec
+                good[-1].held_at_take = rec.held_at_take
     return name
 
 
@@ -511,12 +539,12 @@ def main(argv: list[str] | None = None, connect: Connect | None = None, connect_
         asked = "asked" if args.right_eye else "not asked"
         print(f"right eye ({asked}): sent in {sent} of {sum(not r.error for r in rows)} shots"
               + (f"; {RIGHT_EYE_HINT}" if not args.right_eye and any(r.right_eye_may_exist for r in rows) else ""))
-        timing_path = out / (f"timing-{args.label}.csv" if args.label else "timing.csv")
-        if args.timing:
-            write_timing_csv(timing_path, rows, args.levers)
-            print(f"timing: {timing_path}")
     label = args.label or (f"mask{args.levers}" if args.levers is not None else "run")
-    record = read_record(connect, out, label) if args.levers is not None else ""
+    record = read_record(connect, out, label, rows) if (args.levers is not None or (args.timing and rows)) else ""
+    if args.timing and args.count:
+        timing_path = out / (f"timing-{args.label}.csv" if args.label else "timing.csv")
+        write_timing_csv(timing_path, rows, args.levers)
+        print(f"timing: {timing_path}")
     rate = run_sendtest(bulk, args.sendtest) if args.sendtest is not None else None
     if args.levers is not None and rows:
         good = [r for r in rows if not r.error]

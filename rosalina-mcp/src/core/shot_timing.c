@@ -44,7 +44,8 @@ static struct {
     uint32_t sent;
     int32_t opt[2];
     uint32_t held;
-} g_rec = { 0, 0, 0, 255u, 0, 0, { 0 }, 0, 0, 0, 0, 0, 0, { 0, 0 }, 0 };
+    uint32_t gap;
+} g_rec = { 0, 0, 0, 255u, 0, 0, { 0 }, 0, 0, 0, 0, 0, 0, { 0, 0 }, 0, 0 };
 
 static StEnt g_ring[ST_RING];
 static uint32_t g_ring_n;    /* entries pushed since the clear (the ring keeps the last ST_RING) */
@@ -111,6 +112,11 @@ void st_send_call(uint32_t ticks, size_t n)
     if (ticks > g_rec.longest) {
         g_rec.longest = ticks;
     }
+}
+
+void st_gap(uint32_t ticks)
+{
+    g_rec.gap = ticks;
 }
 
 void st_held(uint32_t bytes)
@@ -190,7 +196,7 @@ size_t st_serialize(uint8_t *out, size_t cap)
         return 0;
     }
     memset(out, 0, need);
-    out[0] = 1u;
+    out[0] = 2u;
     out[1] = g_rec.mode;
     out[2] = g_levers;
     out[3] = g_rec.screens;
@@ -207,6 +213,7 @@ size_t st_serialize(uint8_t *out, size_t cap)
     wr_u32(out + 56, (uint32_t)g_rec.opt[0]);
     wr_u32(out + 60, (uint32_t)g_rec.opt[1]);
     wr_u32(out + 64, g_rec.held);
+    wr_u32(out + 68, g_rec.gap);
     wr_u16(out + ST_REC_LEN, (uint16_t)n);
     for (i = 0; i < n; i++) {
         const StEnt *e = &g_ring[(first + i) % ST_RING];

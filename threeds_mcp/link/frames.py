@@ -105,6 +105,7 @@ STATUS_MIN_LEN = 72  # bytes 0 to 71: what every console sends (PROTOCOL.md 8.1)
 STATUS_TABLE_LEN = 119  # the whole table of PROTOCOL.md 8.1; bytes past it are ignored
 STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
 DELETE_SETTINGS = ("off", "own", "any")  # byte 109: 0, 1, 2
+LOW_MEMORY_TEXT = "low memory (an applet may be open)"
 _U8, _U16, _U32, _U64 = 0xFF, 0xFFFF, 0xFFFFFFFF, 2**64 - 1
 
 
@@ -607,6 +608,12 @@ class Status:
     carried: frozenset[str] = frozenset()  # fields the payload holds whole
     unread: frozenset[str] = frozenset()  # carried fields that hold their "not read" value
     anomalies: tuple[str, ...] = ()  # carried fields out of range (R-S4): decoded as not read, named here
+
+    @property
+    def low_memory(self) -> str | None:
+        """PLAN 2.4: the words the AI sees while free SYSTEM (byte 34) is under the floor (byte 46), else None. Information,
+        not a failure: it does not change any result kind. PROTOCOL 8 has no text field; both values are already carried."""
+        return LOW_MEMORY_TEXT if self.free_system < self.floor else None
 
 
 def decode_status(payload: bytes) -> Status:
