@@ -65,7 +65,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "AM_QueryAvailableExternalTitleDatabase": _AM,
     "srvSetBlockingPolicy": (32, "libctru, sets one flag"),
     "memcpy": _LIBC, "memset": _LIBC, "memmove": _LIBC, "memcmp": _LIBC, "strlen": _LIBC, "strcmp": _LIBC,
-    "strncpy": _LIBC, "strcpy": _LIBC, "strnlen": _LIBC,
+    "strncpy": _LIBC, "strcpy": _LIBC, "strnlen": _LIBC, "strchr": _LIBC, "memchr": _LIBC, "strrchr": _LIBC,
     "__aeabi_memcpy": _LIBC, "__aeabi_memset": _LIBC, "__aeabi_memclr": _LIBC, "__aeabi_memcpy4": _LIBC,
     "__aeabi_memclr4": _LIBC, "__aeabi_uidiv": (16, "libgcc division helper, leaf"),
     "__aeabi_uidivmod": (16, "libgcc division helper, leaf"), "__aeabi_uldivmod": (64, "libgcc 64-bit division helper"),

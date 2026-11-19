@@ -25,6 +25,8 @@
  *     --stream               the live screen (capability bit 10): STREAM_START/SET/STOP work; a bar moves on the top screen
  *     --stream-still <n>     the picture stops moving after n changes (then 'same' records), --stream-stall-after <n>: the
  *                            stream peer stops reading after n frames, --stream-load <ms>: added to every encode time
+ *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
+ *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
  * Not yet (they need the file or AM commands of M6/M7): drop with half a buffer received, fail a write, AM error at finish,
  * power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
@@ -41,6 +43,7 @@
 
 #include "../src/core/cmd.h"
 #include "../src/core/cmd_stream.h"
+#include "../src/core/cmd_fs.h"
 #include "../src/core/journal.h"
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
@@ -74,9 +77,13 @@ typedef struct {
     long stream_still;     /* the picture stops moving after this many changes (-1 = never) */
     long stream_stall;     /* the stream peer stops reading after this many frames (-1 = never) */
     unsigned stream_load;  /* ms added to every measured encode time (an overloaded encoder) */
+    size_t fs_arena;   /* M6a: the file commands' block arena (0 = default 512 KiB) */
+    int no_write;      /* M6a: allow_write off */
 } Opts;
 
 static CmdCtx g_cmd;
+static CmdFs g_fs;
+static uint8_t g_fs_arena[1024u * 1024u];
 static Session g_sess[PX_CONNS];
 static PxSock g_sock[PX_CONNS];
 static int g_used[PX_CONNS];
@@ -193,6 +200,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->reboot_fails = 1;
         } else if (strcmp(a, "--stream") == 0) {
             o->stream = 1;
+        } else if (strcmp(a, "--no-write") == 0) {
+            o->no_write = 1;
         } else if (v == NULL) {
             return -1;
         } else if (strcmp(a, "--stream-still") == 0) {
@@ -203,6 +212,9 @@ static int parse_opts(int argc, char **argv, Opts *o)
             i++;
         } else if (strcmp(a, "--stream-load") == 0) {
             o->stream_load = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--fs-arena") == 0) {
+            o->fs_arena = (size_t)strtoul(v, NULL, 10);
             i++;
         } else if (strcmp(a, "--max-conns") == 0) {
             o->max_conns = (unsigned)strtoul(v, NULL, 10);
@@ -305,6 +317,9 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     g_cmd.journal = &g_journal;
     g_cmd.auto_worker = 0; /* the fake runs the worker itself, between pumps */
     g_cmd.test_job_secs = o->hash_s;
+    cmd_fs_init(&g_cmd, &g_fs, g_fs_arena, (o->fs_arena != 0u && o->fs_arena <= sizeof g_fs_arena) ? o->fs_arena : 512u * 1024u,
+                !o->no_write);
+    (void)cmd_fs_grants_load(&g_cmd);
     g_stalling = 0;
     if (o->stream) {
         g_stream_buf_used = 0;

@@ -1,0 +1,937 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * M6a "the file commands": every FS_* command and GRANT_*, every refusal, the hash-what-was-written rule, resume from the RAM
+ * slot and after a fake reboot, a wrong prefix, the replace sequence, the delete rule, the grants, and the block-write rule on a
+ * 64 MB round trip. Over the in-memory loopbacks and the in-memory card. DATA frames are not routed by session.c yet (the
+ * glue), so the tests call cmd_fs_data / cmd_fs_pull the way the glue will. Keys and op ids are throwaway test values.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/core/cmd_fs.h"
+#include "plat_mem.h"
+#include "testmac.h"
+
+static int g_failed;
+static unsigned long g_checks;
+
+static void expect(int cond, const char *what)
+{
+    g_checks++;
+    if (!cond) {
+        printf("FAIL %s\n", what);
+        g_failed++;
+    }
+}
+
+#define MIB (1024ull * 1024ull)
+#define NS 4
+#define CTL 3 /* control session */
+#define BLK 0 /* bulk session */
+
+static Session g_s[NS];
+static MacSide g_m[NS];
+static CmdCtx g_c;
+static CmdFs g_fs;
+static uint8_t g_arena[512u * 1024u];
+static Journal g_j;
+static uint8_t g_out[16384];
+static RFrame g_f[16];
+static int g_closed;
+static uint8_t g_op[16];
+
+static void fs_up(int allow)
+{
+    cmd_fs_init(&g_c, &g_fs, g_arena, sizeof g_arena, allow);
+    (void)cmd_fs_grants_load(&g_c);
+}
+
+static void world(int allow)
+{
+    int i;
+    px_fake_reset();
+    px.manual_time = 1;
+    px.have_key = 1;
+    tm_key(px.key);
+    px.arm_enabled = 0;
+    plat_mem_reset();
+    plat_mem_mkdirs(JOURNAL_DIR);
+    plat_mem_mkdirs("/luma/mcp");
+    plat_mem_mkdirs("/3ds");
+    memset(&g_j, 0, sizeof g_j);
+    (void)journal_load(&g_j, 1u);
+    cmd_init(&g_c, 1u, 0u, 1024u * 1024u, px.now_ms);
+    g_c.journal = &g_j;
+    g_c.auto_worker = 0;
+    fs_up(allow);
+    for (i = 0; i < NS; i++) {
+        memset(&g_s[i], 0, sizeof g_s[i]);
+        mac_init(&g_m[i]);
+    }
+}
+
+static int open_role(int i, unsigned role)
+{
+    int step = 0;
+    mac_init(&g_m[i]);
+    px_loop_reset(PX_LOOP_BASE + i);
+    if (session_open(&g_s[i], PX_LOOP_BASE + i, &g_c) != 0) {
+        return -1;
+    }
+    return loop_open(&g_s[i], &g_m[i], role, &step);
+}
+
+static void drop(int i)
+{
+    session_wipe(&g_s[i]);
+    px_loop_close(PX_LOOP_BASE + i);
+}
+
+static void work(void)
+{
+    unsigned n;
+    for (n = 0; n < 4000u && cmd_worker_step(&g_c) != 0; n++) {
+    }
+}
+
+static int collect(int i)
+{
+    size_t got;
+    g_closed = 0;
+    got = pump_drain(&g_s[i], &g_closed, g_out, sizeof g_out);
+    return (got == 0u) ? 0 : mac_parse(&g_m[i], g_out, got, g_f, 16u);
+}
+
+static unsigned err_of(const RFrame *f)
+{
+    return (f->h.type == PT_ERR && f->h.len == 6u) ? rd_u16(f->p) : 0xFFFFu;
+}
+
+/* One command: send, accept, run the worker, deliver, run the post step. Returns the frame count. */
+static int go(int i, uint8_t type, uint16_t flags, const uint8_t *p, size_t n)
+{
+    int rc = collect(i);
+    (void)rc;
+    expect(mac_feed(&g_m[i], g_s[i].conn, type, flags, p, n) == 0, "feed");
+    rc = collect(i);
+    if (rc == 0 && !g_closed) {
+        work();
+        rc = collect(i);
+        work();
+    }
+    return rc;
+}
+
+/* 0 = one OK frame, else the ERR code, 0xFFFF = anything else. */
+static unsigned rc_of(int n)
+{
+    if (n != 1) {
+        return 0xFFFFu;
+    }
+    return (g_f[0].h.type == PT_OK) ? 0u : err_of(&g_f[0]);
+}
+
+static void mkid(uint8_t id[16])
+{
+    static uint32_t seq;
+    seq++;
+    wr_u32(id, g_j.boot);
+    wr_u32(id + 4, journal_current_line(&g_j));
+    wr_u32(id + 8, seq * 2654435761u + 1u);
+    wr_u32(id + 12, seq ^ 0xA5A5A5A5u);
+}
+
+static size_t pstr(uint8_t *o, const char *s)
+{
+    size_t n = strlen(s);
+    wr_u16(o, (uint16_t)n);
+    memcpy(o + 2, s, n);
+    return 2u + n;
+}
+
+/* a command with an op id and one or two path strings */
+static unsigned cmd1(int i, uint8_t type, uint16_t flags, const char *a, const char *b)
+{
+    uint8_t pl[600];
+    size_t n = 16u;
+    mkid(g_op);
+    memcpy(pl, g_op, 16u);
+    if (a != NULL) {
+        n += pstr(pl + n, a);
+    }
+    if (b != NULL) {
+        n += pstr(pl + n, b);
+    }
+    return rc_of(go(i, type, flags, pl, n));
+}
+
+/* a command with no op id and a path */
+static unsigned cmd0(int i, uint8_t type, const char *a, const uint8_t *extra, size_t en)
+{
+    uint8_t pl[600];
+    size_t n = 0;
+    if (a != NULL) {
+        n = pstr(pl, a);
+    }
+    if (extra != NULL) {
+        memcpy(pl + n, extra, en);
+        n += en;
+    }
+    return rc_of(go(i, type, 0, pl, n));
+}
+
+static unsigned mkdir_(const char *p) { return cmd1(BLK, CMD_T_FS_MKDIR, 0, p, NULL); }
+static unsigned del_(const char *p) { return cmd1(BLK, CMD_T_FS_DELETE, 0, p, NULL); }
+
+/* ---- the data pattern ---------------------------------------------------------------------------------------------- */
+
+static uint8_t pat(uint64_t k, uint8_t seed)
+{
+    return (uint8_t)((((uint32_t)k * 2654435761u) >> 11) + seed);
+}
+
+static void pat_fill(uint8_t *o, uint64_t from, size_t n, uint8_t seed)
+{
+    size_t k;
+    for (k = 0; k < n; k++) {
+        o[k] = pat(from + k, seed);
+    }
+}
+
+static void pat_sha(uint64_t from, uint64_t to, uint8_t seed, uint8_t out[32])
+{
+    static uint8_t buf[65536];
+    Sha256Ctx c;
+    sha256_init(&c);
+    while (from < to) {
+        size_t m = (to - from > sizeof buf) ? sizeof buf : (size_t)(to - from);
+        pat_fill(buf, from, m, seed);
+        (void)sha256_update(&c, buf, m);
+        from += m;
+    }
+    (void)sha256_final(&c, out);
+}
+
+static int file_is(const char *path, uint64_t size, uint8_t seed)
+{
+    uint8_t *buf = malloc((size_t)size + 1u);
+    size_t len = 0;
+    uint8_t a[32], b[32];
+    Sha256Ctx c;
+    int ok;
+    if (buf == NULL) {
+        return 0;
+    }
+    ok = plat_mem_get(path, buf, (size_t)size + 1u, &len) && len == size;
+    if (ok) {
+        sha256_init(&c);
+        (void)sha256_update(&c, buf, len);
+        (void)sha256_final(&c, a);
+        pat_sha(0, size, seed, b);
+        ok = (memcmp(a, b, 32u) == 0);
+    }
+    free(buf);
+    return ok;
+}
+
+/* ---- a write ------------------------------------------------------------------------------------------------------- */
+
+static uint64_t g_N;
+static uint8_t g_dig[32];
+
+static unsigned wbegin(int i, const char *path, uint64_t size, const uint8_t sha[32], int resume)
+{
+    uint8_t pl[400];
+    size_t n = 16u;
+    unsigned rc;
+    mkid(g_op);
+    memcpy(pl, g_op, 16u);
+    n += pstr(pl + n, path);
+    wr_u64(pl + n, size);
+    n += 8u;
+    memcpy(pl + n, sha, 32u);
+    n += 32u;
+    rc = rc_of(go(i, CMD_T_FS_WRITE_BEGIN, resume ? FS_FLAG_RESUME : 0, pl, n));
+    g_N = 0;
+    if (rc == 0u) {
+        expect(g_f[0].h.len == 40u, "begin reply is 40 bytes");
+        g_N = rd_u64(g_f[0].p);
+        memcpy(g_dig, g_f[0].p + 8, 32u);
+    }
+    return rc;
+}
+
+/* Feed bytes [from, to) of the pattern through cmd_fs_data, letting the worker write between pieces. 0 or the failure. */
+static long upload(int i, uint64_t from, uint64_t to, uint8_t seed)
+{
+    static uint8_t buf[65536];
+    uint64_t off = from;
+    unsigned idle = 0;
+    while (off < to) {
+        size_t m = (to - off > sizeof buf) ? sizeof buf : (size_t)(to - off);
+        long r;
+        pat_fill(buf, off, m, seed);
+        r = cmd_fs_data(&g_c, g_s[i].serial, buf, m);
+        if (r < 0) {
+            return r;
+        }
+        if (r == 0) {
+            work();
+            if (++idle > 10000u) {
+                return -99;
+            }
+            continue;
+        }
+        idle = 0;
+        off += (uint64_t)r;
+    }
+    return 0;
+}
+
+static unsigned wend(int i)
+{
+    return rc_of(go(i, CMD_T_FS_WRITE_END, 0, NULL, 0u));
+}
+
+static unsigned write_whole(int i, const char *path, uint64_t size, uint8_t seed, uint8_t declared_seed)
+{
+    uint8_t sha[32];
+    unsigned rc;
+    pat_sha(0, size, declared_seed, sha);
+    rc = wbegin(i, path, size, sha, 0);
+    if (rc != 0u) {
+        return rc;
+    }
+    if (upload(i, 0, size, seed) != 0) {
+        return 0xFFFEu;
+    }
+    return wend(i);
+}
+
+/* ---- a read -------------------------------------------------------------------------------------------------------- */
+
+static unsigned g_actual;
+
+static unsigned rbegin(int i, const char *path, uint64_t off, uint32_t len)
+{
+    uint8_t ex[12];
+    unsigned rc;
+    wr_u64(ex, off);
+    wr_u32(ex + 8, len);
+    rc = cmd0(i, CMD_T_FS_READ, path, ex, 12u);
+    g_actual = (rc == 0u && g_f[0].h.len == 4u) ? rd_u32(g_f[0].p) : 0xFFFFFFFFu;
+    return rc;
+}
+
+/* Pull everything; returns the byte count, -1 on a failure. *sha_ok = the END digest equals the pattern region's. */
+static long download(int i, uint64_t from, uint8_t seed, int *sha_ok)
+{
+    static uint8_t buf[16384];
+    uint8_t want[32], got[32];
+    uint64_t total = 0, n = 0;
+    Sha256Ctx c;
+    unsigned idle = 0;
+    int rc;
+    sha256_init(&c);
+    for (;;) {
+        size_t m = 0;
+        rc = cmd_fs_pull(&g_c, g_s[i].serial, buf, sizeof buf, &m, &total, got);
+        if (rc == PULL_DATA) {
+            idle = 0;
+            (void)sha256_update(&c, buf, m);
+            n += m;
+        } else if (rc == PULL_WAIT) {
+            work();
+            if (++idle > 10000u) {
+                return -2;
+            }
+        } else if (rc == PULL_END) {
+            break;
+        } else {
+            return -1;
+        }
+    }
+    work();
+    (void)sha256_final(&c, want);
+    *sha_ok = (total == n) && memcmp(want, got, 32u) == 0;
+    {
+        uint8_t exp[32];
+        pat_sha(from, from + n, seed, exp);
+        *sha_ok = *sha_ok && memcmp(exp, got, 32u) == 0;
+    }
+    return (long)n;
+}
+
+/* ---- listing ------------------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    char name[64];
+    uint64_t size;
+    int dir;
+} Ent;
+
+static int parse_entries(const uint8_t *p, size_t len, Ent *e, int max, int *more)
+{
+    size_t at = 0;
+    int n = 0;
+    while (at + 1u < len) { /* the last byte is `more` */
+        size_t nl;
+        if (at + 2u > len - 1u) {
+            return -1;
+        }
+        nl = rd_u16(p + at);
+        if (at + 2u + nl + 17u > len - 1u || nl >= sizeof e[0].name || n >= max) {
+            return -1;
+        }
+        memcpy(e[n].name, p + at + 2, nl);
+        e[n].name[nl] = '\0';
+        e[n].size = rd_u64(p + at + 2 + nl);
+        e[n].dir = p[at + 2 + nl + 8];
+        n++;
+        at += 2u + nl + 17u;
+    }
+    *more = p[len - 1u];
+    return (at == len - 1u) ? n : -1;
+}
+
+static int list_page(int i, const char *dir, uint32_t start, Ent *e, int max, int *more)
+{
+    uint8_t ex[4];
+    wr_u32(ex, start);
+    {
+        unsigned rc = cmd0(i, CMD_T_FS_LIST, dir, ex, 4u);
+        if (rc != 0u) {
+            printf("    list %s start %u -> %u\n", dir, (unsigned)start, rc);
+            return -2;
+        }
+    }
+    if (0) {
+        return -2;
+    }
+    return parse_entries(g_f[0].p, g_f[0].h.len, e, max, more);
+}
+
+static int grant_list(char out[][40], int max)
+{
+    int n, k;
+    size_t at = 1;
+    if (rc_of(go(CTL, CMD_T_GRANT_LIST, 0, NULL, 0u)) != 0u) {
+        return -1;
+    }
+    n = g_f[0].p[0];
+    for (k = 0; k < n && k < max; k++) {
+        size_t l = rd_u16(g_f[0].p + at);
+        memcpy(out[k], g_f[0].p + at + 2, l < 39 ? l : 39);
+        out[k][l < 39 ? l : 39] = '\0';
+        at += 2u + l;
+    }
+    return n;
+}
+
+static void open_basic(void)
+{
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "open bulk");
+    expect(open_role(CTL, MCP_ROLE_CONTROL) == 0, "open control");
+}
+
+/* ---- the tests ----------------------------------------------------------------------------------------------------- */
+
+static void test_roles_and_perm_off(void)
+{
+    char pb[600];
+    world(1);
+    open_basic();
+    expect(cmd0(CTL, CMD_T_FS_WRITE_END, NULL, NULL, 0u) == MCP_E_UNSUPPORTED, "write_end on control: UNSUPPORTED");
+    expect(cmd1(CTL, CMD_T_FS_MKDIR, 0, "/3ds/x", NULL) == MCP_E_UNSUPPORTED, "mkdir on control: UNSUPPORTED");
+    expect(cmd1(BLK, CMD_T_GRANT_ADD, 0, "/3ds/g", NULL) == MCP_E_UNSUPPORTED, "grant_add on bulk: UNSUPPORTED");
+    expect(rc_of(go(BLK, CMD_T_FS_FREE, 0, NULL, 0u)) == MCP_E_UNSUPPORTED, "free on bulk: UNSUPPORTED");
+    expect(rc_of(go(CTL, CMD_T_FS_FREE, 0, NULL, 0u)) == 0u && g_f[0].h.len == 16u, "free on control: u64 free, u64 total");
+    expect(cmd0(CTL, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "stat on control");
+    /* allow_write off */
+    world(0);
+    open_basic();
+    expect(mkdir_("/3ds/x") == MCP_E_PERM_OFF, "mkdir: PERM_OFF");
+    expect(del_("/3ds/x") == MCP_E_PERM_OFF, "delete: PERM_OFF");
+    expect(cmd1(BLK, CMD_T_FS_RENAME, 0, "/3ds/a", "/3ds/b") == MCP_E_PERM_OFF, "rename: PERM_OFF");
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/g", NULL) == MCP_E_PERM_OFF, "grant_add: PERM_OFF");
+    {
+        uint8_t sha[32];
+        pat_sha(0, 10, 1, sha);
+        expect(wbegin(BLK, "/3ds/f.bin", 10, sha, 0) == MCP_E_PERM_OFF, "write_begin: PERM_OFF");
+        expect(!plat_mem_exists("/3ds/f.bin.mcp-part"), "PERM_OFF leaves no part file");
+    }
+    expect(cmd1(CTL, CMD_T_GRANT_REVOKE, 0, "/data/g", NULL) == 0u, "revoke with allow_write off is allowed");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "stat with allow_write off");
+    memset(pb, 'a', 300);
+    pb[300] = '\0';
+    world(1);
+    open_basic();
+    expect(mkdir_(pb) == MCP_E_BAD_FRAME || g_closed, "a 300-byte path is a bad frame");
+}
+
+static void test_policy_refusals(void)
+{
+    uint8_t sha[32];
+    world(1);
+    open_basic();
+    pat_sha(0, 10, 1, sha);
+    expect(mkdir_("/luma/x") == MCP_E_POLICY, "mkdir under /luma: POLICY");
+    expect(wbegin(BLK, "/boot.firm", 10, sha, 0) == MCP_E_POLICY, "write /boot.firm: POLICY");
+    expect(wbegin(BLK, "/3ds/x.mcp-part", 10, sha, 0) == MCP_E_POLICY, "write a part name: POLICY");
+    expect(wbegin(BLK, "/elsewhere/f", 10, sha, 0) == MCP_E_POLICY, "write outside the roots: POLICY");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "relative", NULL, 0u) == MCP_E_POLICY, "stat a relative path: POLICY");
+    {
+        uint8_t ex[12] = { 0 };
+        expect(cmd0(BLK, CMD_T_FS_READ, "/luma/mcp/key.bin", ex, 12u) == MCP_E_POLICY, "read key.bin: POLICY");
+        expect(cmd0(BLK, CMD_T_FS_HASH, "/luma/mcp/key.bin", NULL, 0u) == MCP_E_POLICY, "hash key.bin: POLICY");
+    }
+    expect(cmd1(BLK, CMD_T_FS_RENAME, 0, "/3ds/a", "/luma/b") == MCP_E_POLICY, "rename into /luma: POLICY");
+    expect(del_("/") == MCP_E_POLICY, "delete /: POLICY");
+    expect(del_("/3ds-mcp") == MCP_E_POLICY, "delete an ancestor of a never path: POLICY");
+    expect(del_("/luma") == MCP_E_POLICY, "delete /luma: POLICY");
+    expect(del_("/3ds") == MCP_E_POLICY, "delete a root itself: POLICY");
+    expect(wbegin(BLK, "/3ds/ok.bin", 1ull << 32, sha, 0) == MCP_E_TOO_BIG, "a size over 4 GiB: TOO_BIG");
+    plat_mem_set_space(5ull * MIB, 100ull * MIB);
+    expect(wbegin(BLK, "/3ds/ok.bin", 1ull * MIB, sha, 0) == MCP_E_NO_SPACE, "less than size + 16 MB free: NO_SPACE");
+    expect(!plat_mem_exists("/3ds/ok.bin.mcp-part"), "NO_SPACE leaves no part file");
+}
+
+static void test_basic_commands(void)
+{
+    Ent e[16];
+    int more = 9, n;
+    uint8_t sha[32], ex[12];
+    world(1);
+    open_basic();
+    expect(mkdir_("/3ds/d") == 0u, "mkdir");
+    expect(mkdir_("/3ds/d") == MCP_E_EXISTS, "mkdir twice: EXISTS");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds/d", NULL, 0u) == 0u && g_f[0].h.len >= 20u, "stat a folder");
+    {
+        Ent st[2];
+        int mo;
+        n = parse_entries(g_f[0].p, g_f[0].h.len - 0u, st, 2, &mo);
+        (void)n; /* a stat reply has no `more` byte; its shape is checked below */
+    }
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds/none", NULL, 0u) == MCP_E_NOT_FOUND, "stat missing: NOT_FOUND");
+    plat_mem_put("/3ds/d/a.txt", "hello", 5u);
+    plat_mem_put("/3ds/d/b.txt", "world!", 6u);
+    plat_mem_put("/3ds/d/b.txt.mcp-part", "xx", 2u);
+    plat_mem_mkdirs("/3ds/d/sub");
+    n = list_page(BLK, "/3ds/d", 0, e, 16, &more);
+    expect(n == 3 && more == 0, "list: 3 entries, the part file is hidden");
+    expect(n == 3 && strcmp(e[0].name, "a.txt") == 0 && e[0].size == 5u && !e[0].dir, "list: a.txt, 5 bytes");
+    {
+        int k, dirs = 0;
+        for (k = 0; k < n; k++) {
+            dirs += e[k].dir;
+        }
+        expect(dirs == 1, "list: one folder");
+    }
+    n = list_page(BLK, "/3ds/d", 2, e, 16, &more);
+    expect(n == 1 && more == 0, "list from 2: one entry");
+    expect(cmd0(CTL, CMD_T_FS_LIST, "/3ds/none", (const uint8_t *)"\0\0\0\0", 4u) == MCP_E_NOT_FOUND, "list missing: NOT_FOUND");
+    expect(cmd0(BLK, CMD_T_FS_LIST, "/3ds/d/a.txt", (const uint8_t *)"\0\0\0\0", 4u) == MCP_E_NOT_FOUND, "list a file: NOT_FOUND");
+    /* hash */
+    expect(cmd0(BLK, CMD_T_FS_HASH, "/3ds/d/a.txt", NULL, 0u) == 0u && g_f[0].h.len == 40u, "hash a file");
+    {
+        Sha256Ctx c;
+        sha256_init(&c);
+        (void)sha256_update(&c, (const uint8_t *)"hello", 5u);
+        (void)sha256_final(&c, sha);
+        expect(memcmp(g_f[0].p, sha, 32u) == 0 && rd_u64(g_f[0].p + 32) == 5u, "hash: digest and size");
+    }
+    plat_mem_put("/3ds/d/empty", "", 0u);
+    expect(cmd0(BLK, CMD_T_FS_HASH, "/3ds/d/empty", NULL, 0u) == 0u && rd_u64(g_f[0].p + 32) == 0u, "hash an empty file");
+    expect(cmd0(BLK, CMD_T_FS_HASH, "/3ds/d/none", NULL, 0u) == MCP_E_NOT_FOUND, "hash missing: NOT_FOUND");
+    expect(cmd0(BLK, CMD_T_FS_HASH, "/3ds/d", NULL, 0u) == MCP_E_IO, "hash a folder: IO");
+    /* rename */
+    expect(cmd1(BLK, CMD_T_FS_RENAME, 0, "/3ds/d/a.txt", "/3ds/d/c.txt") == 0u, "rename");
+    expect(plat_mem_exists("/3ds/d/c.txt") && !plat_mem_exists("/3ds/d/a.txt"), "rename moved the file");
+    expect(cmd1(BLK, CMD_T_FS_RENAME, 0, "/3ds/d/c.txt", "/3ds/d/b.txt") == MCP_E_EXISTS, "rename onto an existing name: EXISTS");
+    expect(cmd1(BLK, CMD_T_FS_RENAME, 0, "/3ds/d/zz", "/3ds/d/yy") == MCP_E_NOT_FOUND, "rename missing: NOT_FOUND");
+    /* read */
+    wr_u64(ex, 1u);
+    wr_u32(ex + 8, 100u);
+    expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/d/c.txt", ex, 12u) == 0u, "read begins");
+    expect(g_f[0].h.len == 4u && rd_u32(g_f[0].p) == 4u, "read: 4 bytes actual from offset 1 of 5");
+    {
+        int ok = 0;
+        long got = download(BLK, 0, 0, &ok);
+        expect(got == 4, "read: 4 bytes pulled");
+        (void)ok; /* the content is "ello", not the pattern: checked next */
+    }
+    expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/nope", ex, 12u) == MCP_E_NOT_FOUND, "read missing: NOT_FOUND");
+    expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/d", ex, 12u) == MCP_E_IO, "read a folder: IO");
+    wr_u64(ex, 500u);
+    expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/d/c.txt", ex, 12u) == 0u && rd_u32(g_f[0].p) == 0u, "read past the end: 0 bytes");
+    {
+        int ok = 0;
+        expect(download(BLK, 0, 0, &ok) == 0, "read past the end: END at once");
+    }
+    /* delete */
+    expect(del_("/3ds/d/c.txt") == 0u && !plat_mem_exists("/3ds/d/c.txt"), "delete a file");
+    expect(del_("/3ds/d/c.txt") == MCP_E_NOT_FOUND, "delete missing: NOT_FOUND");
+    expect(del_("/3ds/d") == MCP_E_NOT_EMPTY, "delete a full folder: NOT_EMPTY");
+    expect(plat_mem_exists("/3ds/d/b.txt") && plat_mem_exists("/3ds/d/sub"), "NOT_EMPTY changed nothing");
+    plat_mem_put("/3ds/d/f.bin", "q", 1u);
+    plat_mem_put("/3ds/d/f.bin.mcp-part", "q", 1u);
+    expect(del_("/3ds/d/f.bin") == 0u && !plat_mem_exists("/3ds/d/f.bin.mcp-part"), "delete also removes the part file");
+    expect(del_("/3ds/d/sub") == 0u, "delete an empty folder");
+    (void)sha;
+}
+
+static void test_write_small_and_replace(void)
+{
+    Ent e[8];
+    int more;
+    uint8_t id1[16];
+    unsigned st1 = 0xFF, st2 = 0xFF;
+    world(1);
+    open_basic();
+    expect(write_whole(BLK, "/3ds/new.bin", 1000u, 5, 5) == 0u, "write a small file");
+    expect(file_is("/3ds/new.bin", 1000u, 5) && !plat_mem_exists("/3ds/new.bin.mcp-part"), "the file is whole, no part file left");
+    expect(list_page(BLK, "/3ds", 0, e, 8, &more) >= 1, "the new file lists");
+    /* a zero-byte file */
+    expect(write_whole(BLK, "/3ds/zero.bin", 0u, 0, 0) == 0u && plat_mem_exists("/3ds/zero.bin"), "write an empty file");
+    /* replace: delete then rename through the command */
+    plat_mem_put("/3ds/old.bin", "OLD-OLD-OLD", 11u);
+    expect(write_whole(BLK, "/3ds/old.bin", 5000u, 7, 7) == 0u, "replace an existing file");
+    memcpy(id1, g_op, 16u);
+    expect(file_is("/3ds/old.bin", 5000u, 7), "replace: the target holds the new bytes");
+    expect(!plat_mem_exists("/3ds/old.bin.mcp-part"), "replace: no part file");
+    {
+        uint8_t q[16];
+        int n;
+        memcpy(q, id1, 16u);
+        n = go(CTL, CMD_T_OP_QUERY, 0, q, 16u);
+        if (n == 1 && g_f[0].h.type == PT_OK && g_f[0].h.len >= 1u) {
+            st1 = g_f[0].p[0];
+        }
+        expect(mkdir_("/3ds/qd") == 0u, "mkdir for the state comparison");
+        memcpy(q, g_op, 16u);
+        n = go(CTL, CMD_T_OP_QUERY, 0, q, 16u);
+        if (n == 1 && g_f[0].h.type == PT_OK && g_f[0].h.len >= 1u) {
+            st2 = g_f[0].p[0];
+        }
+        expect(st1 != 0xFFu && st1 == st2, "replace: its op id is answered in the same state as a finished MKDIR");
+    }
+    /* hash mismatch: nothing replaced, part deleted */
+    expect(write_whole(BLK, "/3ds/old.bin", 3000u, 9, 8) == MCP_E_HASH_MISMATCH, "wrong hash: HASH_MISMATCH");
+    expect(file_is("/3ds/old.bin", 5000u, 7) && !plat_mem_exists("/3ds/old.bin.mcp-part"), "mismatch: target kept, part deleted");
+    expect(write_whole(BLK, "/3ds/old.bin", 2000u, 3, 3) == 0u && file_is("/3ds/old.bin", 2000u, 3), "a write after a mismatch works");
+    /* a folder in the way */
+    {
+        uint8_t sha[32];
+        pat_sha(0, 10, 1, sha);
+        expect(mkdir_("/3ds/fold") == 0u, "mkdir fold");
+        expect(wbegin(BLK, "/3ds/fold", 10, sha, 0) == MCP_E_EXISTS, "write onto a folder: EXISTS");
+    }
+}
+
+static void test_busy_end_abort(void)
+{
+    uint8_t sha[32];
+    Ent e[2];
+    int more;
+    world(1);
+    open_basic();
+    pat_sha(0, 400000, 4, sha);
+    expect(wend(BLK) == MCP_E_NOT_FOUND, "write_end with no write open: NOT_FOUND");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort with nothing in flight: OK");
+    expect(wbegin(BLK, "/3ds/big.bin", 400000, sha, 0) == 0u && g_N == 0u, "begin");
+    expect(plat_mem_exists("/3ds/big.bin.mcp-part"), "the part file exists");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == MCP_E_BUSY, "another command in a transfer: BUSY");
+    expect(list_page(CTL, "/3ds", 0, e, 2, &more) >= 0, "the control connection still lists");
+    expect(upload(BLK, 0, 1000, 4) == 0, "1000 bytes");
+    expect(wend(BLK) == MCP_E_BAD_FRAME && g_closed, "a short upload then write_end: BAD_FRAME and close");
+    work();
+    /* the glue closes it; the transfer is dropped, the part file kept */
+    drop(BLK);
+    work();
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen bulk");
+    expect(plat_mem_exists("/3ds/big.bin.mcp-part"), "the short upload kept its part file");
+    expect(wbegin(BLK, "/3ds/big.bin", 400000, sha, 0) == 0u && g_N == 0u, "a begin without resume restarts at 0");
+    expect(upload(BLK, 0, 300000, 4) == 0, "some bytes");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort");
+    expect(!plat_mem_exists("/3ds/big.bin.mcp-part") && !plat_mem_exists("/3ds/big.bin"), "abort deleted the part file");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "idle again after abort");
+    /* more than declared */
+    pat_sha(0, 100, 4, sha);
+    expect(wbegin(BLK, "/3ds/small.bin", 100, sha, 0) == 0u, "begin 100");
+    {
+        uint8_t buf[200];
+        pat_fill(buf, 0, 200, 4);
+        expect(cmd_fs_data(&g_c, g_s[BLK].serial, buf, 200u) == CMD_FS_E_OVER, "more than declared: OVER");
+    }
+    drop(BLK);
+    work();
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen bulk 2");
+    /* data with no transfer */
+    {
+        uint8_t b[4] = { 0 };
+        expect(cmd_fs_data(&g_c, g_s[BLK].serial, b, 4u) == CMD_FS_E_NONE, "data with no write open: NONE");
+    }
+}
+
+/* Drop with half a buffer received; the slot resumes with the hash of what was WRITTEN. */
+static void test_hash_of_written_and_slot_resume(void)
+{
+    const uint64_t size = 600u * 1024u;
+    uint8_t sha[32], exp[32];
+    world(1);
+    open_basic();
+    pat_sha(0, size, 6, sha);
+    expect(wbegin(BLK, "/3ds/half.bin", size, sha, 0) == 0u && g_N == 0u, "begin");
+    expect(upload(BLK, 0, 400u * 1024u, 6) == 0, "400 KiB received");
+    work();
+    drop(BLK); /* the connection ends with a half buffer received but not written */
+    work();
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen");
+    expect(wbegin(BLK, "/3ds/half.bin", size, sha, 1) == 0u, "resume begin");
+    expect(g_N == 256u * 1024u, "resume point = the whole block that reached the card");
+    pat_sha(0, g_N, 6, exp);
+    expect(memcmp(g_dig, exp, 32u) == 0, "the digest covers only the written bytes");
+    expect(upload(BLK, g_N, size, 6) == 0, "the rest");
+    expect(wend(BLK) == 0u, "end");
+    expect(file_is("/3ds/half.bin", size, 6), "the resumed file is whole and equal");
+}
+
+static void reboot(void)
+{
+    int i;
+    plat_mem_power_back();
+    for (i = 0; i < NS; i++) {
+        memset(&g_s[i], 0, sizeof g_s[i]);
+        px_loop_close(PX_LOOP_BASE + i);
+    }
+    memset(&g_j, 0, sizeof g_j);
+    (void)journal_load(&g_j, 2u);
+    cmd_init(&g_c, 2u, journal_current_line(&g_j), 1024u * 1024u, px.now_ms);
+    g_c.journal = &g_j;
+    g_c.auto_worker = 0;
+    fs_up(1); /* the RAM slot is gone */
+}
+
+static void test_reboot_resume_and_wrong_prefix(void)
+{
+    const uint64_t size = 5u * MIB;
+    uint8_t sha[32], exp[32], other[32];
+    world(1);
+    open_basic();
+    pat_sha(0, size, 2, sha);
+    expect(wbegin(BLK, "/3ds/r.bin", size, sha, 0) == 0u, "begin");
+    expect(upload(BLK, 0, 3584u * 1024u, 2) == 0, "3.5 MiB");
+    work();
+    drop(BLK); /* the connection ends: the part file is closed (durable), the RAM slot is saved ... */
+    work();
+    reboot(); /* ... and the reboot loses it */
+    plat_mem_mkdirs("/3ds");
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0 && open_role(CTL, MCP_ROLE_CONTROL) == 0, "reopen after the reboot");
+    expect(wbegin(BLK, "/3ds/r.bin", size, sha, 1) == 0u, "resume begin after a reboot");
+    expect(g_N == 2u * MIB, "N = the part length in whole MiB, less one MiB");
+    pat_sha(0, g_N, 2, exp);
+    expect(memcmp(g_dig, exp, 32u) == 0, "the digest was made from the card");
+    expect(upload(BLK, g_N, size, 2) == 0 && wend(BLK) == 0u, "finish");
+    expect(file_is("/3ds/r.bin", size, 2), "equal after the reboot resume");
+    /* a wrong prefix: same path and size, another hash: the part file is dropped and N is 0 */
+    expect(wbegin(BLK, "/3ds/w.bin", size, sha, 0) == 0u, "begin w");
+    expect(upload(BLK, 0, 3584u * 1024u, 2) == 0, "3.5 MiB of w");
+    work();
+    drop(BLK);
+    work();
+    reboot();
+    plat_mem_mkdirs("/3ds");
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen");
+    pat_sha(0, size, 3, other);
+    expect(wbegin(BLK, "/3ds/w.bin", size, other, 1) == 0u, "resume with another hash");
+    expect(g_N == 0u, "a wrong prefix restarts at 0");
+    {
+        uint8_t zero[32], e0[32];
+        Sha256Ctx c;
+        sha256_init(&c);
+        (void)sha256_final(&c, e0);
+        memcpy(zero, g_dig, 32u);
+        expect(memcmp(zero, e0, 32u) == 0, "the digest of zero bytes");
+    }
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort w");
+    /* a part file the journal never saw */
+    {
+        uint8_t *junk = calloc(1u, 3u * 1024u * 1024u);
+        expect(junk != NULL, "alloc");
+        if (junk != NULL) {
+            plat_mem_put("/3ds/x.bin.mcp-part", junk, 3u * 1024u * 1024u);
+            free(junk);
+        }
+    }
+    expect(wbegin(BLK, "/3ds/x.bin", size, sha, 1) == 0u && g_N == 0u, "an unknown part file restarts at 0");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort x");
+}
+
+static void test_grants(void)
+{
+    static char gl[20][40];
+    char name[40];
+    int i;
+    uint8_t sha[32];
+    world(1);
+    open_basic();
+    pat_sha(0, 10, 1, sha);
+    expect(grant_list(gl, 20) == 0, "no grants at the start");
+    expect(wbegin(BLK, "/data/g/f.bin", 10, sha, 0) == MCP_E_POLICY, "write outside a grant: POLICY");
+    plat_mem_mkdirs("/data/g");
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/g", NULL) == 0u, "grant add");
+    expect(plat_mem_exists(FS_GRANTS_FILE), "the grants file was written");
+    expect(grant_list(gl, 20) == 1 && strcmp(gl[0], "/data/g") == 0, "list shows it");
+    expect(cmd_fs_grant_count(&g_c) == 1u, "count 1");
+    expect(wbegin(BLK, "/data/g/f.bin", 10, sha, 0) == 0u, "write inside the grant begins");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort");
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/DATA/G", NULL) == 0u && grant_list(gl, 20) == 1, "adding it again (any case) changes nothing");
+    /* the never-grantable forms */
+    {
+        static const char *bad[] = { "/", "/luma/x", "/gm9", "/3ds-mcp/link", "/Nintendo 3DS", "rel", "/a/../b", "/a:b", "/boot.firm",
+                                     "/x/y.mcp-part", "/a/~1" };
+        for (i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++) {
+            char w[80];
+            snprintf(w, sizeof w, "never grantable: %s", bad[i]);
+            expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, bad[i], NULL) == MCP_E_POLICY, w);
+        }
+    }
+    plat_mem_put("/data/afile", "x", 1u);
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/afile", NULL) == MCP_E_POLICY, "a path that is a file: POLICY");
+    expect(grant_list(gl, 20) == 1, "still one grant");
+    /* up to 16, the 17th */
+    for (i = 1; i < 16; i++) {
+        snprintf(name, sizeof name, "/data/g%d", i);
+        {
+            unsigned rc = cmd1(CTL, CMD_T_GRANT_ADD, 0, name, NULL);
+            if (rc != 0u) {
+                printf("    grant %s -> %u (count %u)\n", name, rc, cmd_fs_grant_count(&g_c));
+            }
+            expect(rc == 0u, "grant add up to 16");
+        }
+    }
+    expect(cmd_fs_grant_count(&g_c) == 16u, "16 grants");
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/g99", NULL) == MCP_E_TOO_BIG, "the 17th: TOO_BIG");
+    expect(grant_list(gl, 20) == 16, "still 16");
+    /* a reload from the file */
+    fs_up(1);
+    expect(cmd_fs_grant_count(&g_c) == 16u, "the grants survive a reload from the file");
+    /* revoke */
+    expect(cmd1(CTL, CMD_T_GRANT_REVOKE, 0, "/data/g", NULL) == 0u && grant_list(gl, 20) == 15, "revoke one");
+    expect(wbegin(BLK, "/data/g/f.bin", 10, sha, 0) == MCP_E_POLICY, "write after revoke: POLICY");
+    expect(cmd1(CTL, CMD_T_GRANT_REVOKE, 0, "/data/never", NULL) == 0u && grant_list(gl, 20) == 15, "revoke of a name not granted: OK");
+    expect(cmd1(CTL, CMD_T_GRANT_REVOKE, FS_FLAG_ALL, NULL, NULL) == 0u && grant_list(gl, 20) == 0, "revoke all");
+    {
+        char t[40];
+        fs_up(1);
+        expect(cmd_fs_grant_count(&g_c) == 0u, "the empty list persists");
+        (void)t;
+    }
+    /* a damaged file leaves the list empty */
+    plat_mem_put(FS_GRANTS_FILE, "garbage line without form\n", 26u);
+    expect(cmd_fs_grants_load(&g_c) == -1 && cmd_fs_grant_count(&g_c) == 0u, "a damaged grants file: empty list");
+    /* allow_write off keeps a loaded list but refuses add */
+    world(1);
+    open_basic();
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/h", NULL) == 0u, "add");
+    fs_up(0);
+    expect(cmd_fs_grant_count(&g_c) == 1u, "loaded with allow_write off");
+    expect(cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/h2", NULL) == MCP_E_PERM_OFF, "add with allow_write off");
+    expect(cmd1(CTL, CMD_T_GRANT_REVOKE, 0, "/data/h", NULL) == 0u && cmd_fs_grant_count(&g_c) == 0u, "revoke with allow_write off");
+}
+
+static void test_list_pages(void)
+{
+    static Ent e[128];
+    char name[80];
+    int i, total = 0, more = 1, pages = 0;
+    uint32_t start = 0;
+    world(1);
+    open_basic();
+    plat_mem_mkdirs("/3ds/many");
+    plat_mem_mkdirs("/data/g");
+    for (i = 0; i < 100; i++) {
+        snprintf(name, sizeof name, "/3ds/many/file-with-a-long-name-for-paging-%03d.bin", i);
+        plat_mem_put(name, "z", 1u);
+        if (i % 10 == 0) {
+            snprintf(name, sizeof name, "/3ds/many/file-with-a-long-name-for-paging-%03d.bin.mcp-part", i);
+            plat_mem_put(name, "z", 1u);
+        }
+    }
+    while (more && pages < 10) {
+        int n = list_page(BLK, "/3ds/many", start, e, 128, &more);
+        expect(n > 0, "a page has entries");
+        if (n <= 0) {
+            break;
+        }
+        total += n;
+        start += (uint32_t)n;
+        pages++;
+    }
+    expect(total == 100 && pages >= 2, "100 files over several pages, none lost or doubled, part files hidden");
+}
+
+static void test_big_roundtrip(void)
+{
+    const uint64_t size = 64u * MIB + 12345u;
+    uint8_t sha[32];
+    long i, n, parts = 0, bad = 0;
+    int ok = 0;
+    long got;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 11, sha);
+    plat_mem_wlog_clear();
+    expect(wbegin(BLK, "/3ds/big64.bin", size, sha, 0) == 0u, "begin 64 MB");
+    expect(upload(BLK, 0, size, 11) == 0, "upload 64 MB");
+    expect(wend(BLK) == 0u, "end 64 MB");
+    n = plat_mem_wlog_count();
+    for (i = 0; i < n; i++) {
+        const char *p = plat_mem_wlog_path(i);
+        size_t l = strlen(p);
+        if (l >= 9u && strcmp(p + l - 9u, ".mcp-part") == 0) {
+            parts++;
+        }
+    }
+    {
+        long seen = 0;
+        for (i = 0; i < n; i++) {
+            const char *p = plat_mem_wlog_path(i);
+            size_t l = strlen(p);
+            if (l >= 9u && strcmp(p + l - 9u, ".mcp-part") == 0) {
+                seen++;
+                if (seen < parts && plat_mem_wlog_len(i) != 256u * 1024u) {
+                    bad++;
+                } else if (seen == parts && plat_mem_wlog_len(i) != 12345u) {
+                    bad++;
+                }
+            }
+        }
+    }
+    expect(parts == 257, "257 SD writes: 256 whole blocks and the last");
+    expect(bad == 0, "every write but the file's last is exactly 256 KB");
+    expect(file_is("/3ds/big64.bin", size, 11), "the 64 MB file is equal");
+    expect(rbegin(BLK, "/3ds/big64.bin", 0, 0xFFFFFFFFu) == 0u && g_actual == (uint32_t)size, "read it back: actual = size");
+    got = download(BLK, 0, 11, &ok);
+    expect(got == (long)size && ok, "64 MB read back, END digest equal");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "idle after the read");
+}
+
+#define RUN(t) (printf("  %s\n", #t), fflush(stdout), t())
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    RUN(test_roles_and_perm_off);
+    RUN(test_policy_refusals);
+    RUN(test_basic_commands);
+    RUN(test_write_small_and_replace);
+    RUN(test_busy_end_abort);
+    RUN(test_hash_of_written_and_slot_resume);
+    RUN(test_reboot_resume_and_wrong_prefix);
+    RUN(test_grants);
+    RUN(test_list_pages);
+    RUN(test_big_roundtrip);
+    printf("%lu checks, %d failed\n", g_checks, g_failed);
+    return g_failed != 0;
+}

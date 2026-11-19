@@ -6,6 +6,7 @@
 
 #include <string.h>
 
+#include "cmd_fs.h"
 #include "plat.h"
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms)
@@ -38,7 +39,7 @@ const char *cmd_name(uint8_t type)
     case CMD_T_SELFTEST:
         return "SELFTEST";
     default:
-        return "UNKNOWN";
+        return cmd_fs_name(type);
     }
 }
 
@@ -80,6 +81,9 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
     case CMD_T_SELFTEST:
         return cmd_selftest(s, h, payload);
     default:
+        if (cmd_fs_is_type(h->type)) {
+            return cmd_fs_dispatch(s, h, payload); /* M6a: the file commands and the grants (cmd_fs.c) */
+        }
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
 }
@@ -92,7 +96,7 @@ static CmdPend *find_id(CmdCtx *c, const uint8_t *id8)
 {
     unsigned i;
     for (i = 0; i < CMD_PEND_MAX; i++) {
-        if (c->pend[i].state != PEND_FREE && memcmp(c->pend[i].op_id + 8, id8, 8u) == 0) {
+        if (c->pend[i].state != PEND_FREE && !c->pend[i].nolog && memcmp(c->pend[i].op_id + 8, id8, 8u) == 0) {
             return &c->pend[i]; /* TAKEN counts: the id is in use until the worker is done with it */
         }
     }
@@ -124,22 +128,28 @@ int cmd_outstanding(const Session *s)
     return r;
 }
 
-int cmd_s_accept(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8_t kind, uint8_t arg8, uint32_t arg32)
+/* One body for both forms. has_op = 1: payload starts with the op id (checked against the journal and the pending list);
+ * 0: no op id, the entry is nolog. */
+static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payload, int has_op, uint8_t kind, uint8_t arg8,
+                         uint32_t arg32, int *queued)
 {
     CmdCtx *c;
     CmdPend *p = NULL;
     unsigned i;
     unsigned err = 0u;
-    if (s == NULL || h == NULL || payload == NULL || s->cmd == NULL || h->len < 16u) {
+    if (queued != NULL) {
+        *queued = 0;
+    }
+    if (s == NULL || h == NULL || s->cmd == NULL || (has_op && (payload == NULL || h->len < 16u))) {
         return 1;
     }
     c = s->cmd;
     plat_lock();
-    if (c->journal == NULL && !c->allow_no_journal) {
+    if (has_op && c->journal == NULL && !c->allow_no_journal) {
         err = MCP_E_JOURNAL; /* S7: no journal, no S command */
-    } else if (c->journal != NULL && !journal_op_id_ok(c->journal, payload)) {
+    } else if (has_op && c->journal != NULL && !journal_op_id_ok(c->journal, payload)) {
         err = MCP_E_BAD_OP_ID; /* ahead of the console's boot count or line */
-    } else if (find_id(c, payload + 8) != NULL) {
+    } else if (has_op && find_id(c, payload + 8) != NULL) {
         err = MCP_E_BAD_OP_ID; /* the same id again while it is still here */
     } else if (outstanding_locked(c, s->serial)) {
         err = MCP_E_BUSY;
@@ -159,7 +169,10 @@ int cmd_s_accept(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8
             p->arg32 = arg32;
             p->owner = s->serial;
             p->order = ++c->pend_order;
-            memcpy(p->op_id, payload, 16u);
+            p->nolog = has_op ? 0u : 1u;
+            if (has_op) {
+                memcpy(p->op_id, payload, 16u);
+            }
             p->state = PEND_QUEUED;
         }
     }
@@ -167,8 +180,27 @@ int cmd_s_accept(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8
     if (err != 0u) {
         return (session_err(s, err, 0) != 0) ? 1 : 0;
     }
+    if (queued != NULL) {
+        *queued = 1;
+    }
     s->last_progress_ms = plat_now_ms();
     return 0;
+}
+
+int cmd_s_accept_q(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8_t kind, uint8_t arg8, uint32_t arg32,
+                   int *queued)
+{
+    return accept_common(s, h, payload, 1, kind, arg8, arg32, queued);
+}
+
+int cmd_s_accept(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8_t kind, uint8_t arg8, uint32_t arg32)
+{
+    return accept_common(s, h, payload, 1, kind, arg8, arg32, NULL);
+}
+
+int cmd_w_accept(Session *s, const ProtoHeader *h, uint8_t kind, uint8_t arg8, uint32_t arg32, int *queued)
+{
+    return accept_common(s, h, NULL, 0, kind, arg8, arg32, queued);
 }
 
 void cmd_session_gone(Session *s)
@@ -194,6 +226,7 @@ void cmd_session_gone(Session *s)
         }
     }
     plat_unlock();
+    cmd_fs_session_gone(s->cmd, s->serial); /* M6a: a transfer of this connection is dropped, a staged request freed */
     s->serial = 0u;
 }
 
@@ -213,6 +246,7 @@ int cmd_deliver(Session *s)
         uint32_t detail = 0u;
         uint8_t post = 0u;
         uint8_t reply_close = 0u;
+        uint16_t big = 0u;
         unsigned i;
         int rc;
         plat_lock();
@@ -228,12 +262,18 @@ int cmd_deliver(Session *s)
             detail = p->detail;
             post = p->post;
             reply_close = p->reply_close;
+            big = p->big_len;
         }
         plat_unlock();
         if (p == NULL) {
             break;
         }
-        rc = (code == 0u) ? session_ok(s, reply, reply_len) : session_err(s, code, detail);
+        if (big > 0u) { /* M6a: FS_LIST / FS_STAT: the reply sits in CmdFs.res, which stays ours until it is sent */
+            rc = session_ok(s, cmd_fs_res(c), big);
+            cmd_fs_res_free(c);
+        } else {
+            rc = (code == 0u) ? session_ok(s, reply, reply_len) : session_err(s, code, detail);
+        }
         if (rc != 0 || reply_close) {
             close_it = 1;
         }
@@ -293,12 +333,12 @@ int cmd_progress(Session *s)
 
 static void fill_line(const CmdCtx *c, const CmdPend *p, JournalStep step, unsigned result, JournalLine *l)
 {
-    (void)c;
     memset(l, 0, sizeof *l);
     memcpy(l->op_id, p->op_id, 16u);
     (void)strncpy(l->command, cmd_name(p->type), JOURNAL_COMMAND_MAX);
     l->target[0] = '-';
     l->step = step;
+    cmd_fs_line(c, p, l); /* M6a: the path (and for a write's begin, size and hash) of a file command */
     l->result = (uint8_t)result;
     l->secs = plat_clock_secs2000();
 }
@@ -351,8 +391,9 @@ void cmd_pend_err(CmdPend *p, unsigned code, uint32_t detail)
 }
 
 /* Worker side. A state change of an entry, and every read of its `owner` that decides one, happens under plat_lock. */
-static void release(CmdPend *p)
+static void release_c(CmdCtx *c, CmdPend *p)
 {
+    cmd_fs_req_free(c, p); /* M6a: the staged request of a file command, if this entry had one */
     plat_lock();
     memset(p, 0, sizeof *p);
     plat_unlock();
@@ -388,12 +429,18 @@ static void finish(CmdCtx *c, CmdPend *p)
         }
         plat_unlock();
         if (orphan) {
-            (void)cmd_journal_step(c, p, JSTEP_CANCEL); /* nobody to tell: the post step never runs */
-            release(p);
+            if (!p->nolog) {
+                (void)cmd_journal_step(c, p, JSTEP_CANCEL); /* nobody to tell: the post step never runs */
+            }
+            cmd_fs_undelivered(c, p);
+            release_c(c, p);
         }
         return;
     }
-    cmd_journal_done(c, p, p->code);
+    if (!p->nolog) {
+        cmd_journal_done(c, p, p->code);
+    }
+    cmd_fs_req_free(c, p);
     to_reply(p);
     mark_card(c);
 }
@@ -406,6 +453,9 @@ static int exec(CmdCtx *c, CmdPend *p)
     case CMD_T_NET_RELEASE:
         return cmd_exec_link(c, p);
     default:
+        if (cmd_fs_is_type(p->type)) {
+            return cmd_exec_fs(c, p);
+        }
         return cmd_exec_sys(c, p);
     }
 }
@@ -416,10 +466,13 @@ static void start(CmdCtx *c, CmdPend *p)
 {
     int rc = JOURNAL_OK;
     int orphan;
-    if (c->journal != NULL) {
+    if (c->journal != NULL && !p->nolog) {
         JournalLine l;
         fill_line(c, p, JSTEP_BEGIN, 0u, &l);
         rc = journal_write(c->journal, &l);
+    }
+    if (rc != JOURNAL_OK) {
+        cmd_fs_req_free(c, p); /* M6a: while the entry still carries its order (the early error path may clear it) */
     }
     plat_lock();
     orphan = (p->owner == 0u);
@@ -438,8 +491,10 @@ static void start(CmdCtx *c, CmdPend *p)
     }
     plat_unlock();
     if (orphan) {
-        (void)cmd_journal_step(c, p, JSTEP_CANCEL); /* the begin line has a closing line; the entry stays TAKEN till then */
-        release(p);
+        if (!p->nolog) {
+            (void)cmd_journal_step(c, p, JSTEP_CANCEL); /* the begin line has a closing line; the entry stays TAKEN till then */
+        }
+        release_c(c, p);
         return;
     }
     if (exec(c, p) == 0) {
@@ -450,17 +505,20 @@ static void start(CmdCtx *c, CmdPend *p)
 static void run_post(CmdCtx *c, CmdPend *p)
 {
     if (!p->delivered) { /* the Mac never heard OK: the link stays as it is */
-        if (c->journal != NULL) {
+        cmd_fs_undelivered(c, p);
+        if (c->journal != NULL && !p->nolog) {
             JournalLine l;
             fill_line(c, p, JSTEP_CANCEL, 0u, &l);
             (void)journal_write(c->journal, &l);
         }
+    } else if (cmd_fs_is_type(p->type)) {
+        cmd_post_fs(c, p);
     } else if (p->type == CMD_T_NET_RELEASE) {
         (void)cmd_post_link(c, p);
     } else {
         (void)cmd_post_sys(c, p);
     }
-    release(p);
+    release_c(c, p);
     mark_card(c);
 }
 
@@ -502,11 +560,11 @@ int cmd_worker_step(CmdCtx *c)
             finish(c, p);
             return 1;
         }
-        return 0;
+        return cmd_fs_is_type(p->type) ? 1 : 0; /* M6a: a hash job runs back to back */
     }
     p = pick(c, PEND_QUEUED, PEND_TAKEN);
     if (p == NULL) {
-        return 0;
+        return cmd_fs_pump(c); /* M6a: a running file transfer: write or read one block */
     }
     start(c, p);
     return 1;
