@@ -102,6 +102,8 @@ typedef struct LinkState {
     int release_on;
     uint32_t release_until_ms;
     int bulk_running;                 /* set by the bulk layer (M6); a sleep hold reason */
+    uint8_t send_active;              /* S1-1: SHOTs and SELFTEST 8 / 9 sends under way (set before the first byte, cleared on
+                                       * every exit path, under plat_lock); a sleep hold reason (HOLD_SEND) */
 } LinkState;
 
 typedef struct Session {
@@ -214,6 +216,7 @@ typedef enum { SR_NONE = 0, SR_ALLOW, SR_DENY } SleepReply;
 #define HOLD_BULK 2u           /* a bulk job is running */
 #define HOLD_KEEP_AWAKE 4u     /* KEEP_AWAKE is active (30 minutes after the last renewal) */
 #define HOLD_CONTROL_RECENT 8u /* a control connection was authenticated in the last 60 s */
+#define HOLD_SEND 16u          /* a SHOT or a SELFTEST 8 / 9 send is under way (S1-1, G1 rev3 review-2 m7) */
 
 #define SLA_SIGNAL_NET 1u   /* step 2: set sleep_wanted, signal mcp_net's wake event */
 #define SLA_WAIT_300 2u     /* step 2: wait on the handler's event for at most 300 ms, then raise SE_STEP4 */
@@ -248,10 +251,33 @@ uint32_t link_hold_mask(const LinkState *l, uint32_t now_ms, int input_or_debugg
  * the caller must not hold it. */
 void link_timers_expire(LinkState *l, uint32_t now_ms);
 
+/* The would-block rule (S1-1, G1 rev3 review-2 M2), called by plat_net_send in the glue and in host/plat_posix.c alike.
+ *   code      the send's real result: bytes sent (>= 0), a negative converted soc error, or an IPC failure
+ *   writable  the POLLOUT answer of the poll before the send (levers s0, s1) or of the one poll after it (s2 on); -1 when
+ *             that poll set POLLERR, POLLHUP or POLLNVAL, or failed
+ *   *wb_run   a per-connection count of would-blocks in a row
+ * Returns the bytes sent (and *wb_run = 0); 0 for a would-block while the socket is full (*wb_run = 0); PLAT_E_IO for any
+ * other negative code, an error bit, or the second would-block in a row while POLLOUT says writable (a full socket is not
+ * writable, so two in a row mean a fault; the first is counted in *wb_run). */
+#define NET_E_AGAIN (-11) /* -EAGAIN as minisoc converts it (EWOULDBLOCK is the same value) */
+int session_send_judge(int32_t code, int writable, uint8_t *wb_run);
+
 /* Send one frame (tagged when auth has finished and the type is not DATA). 0, or a negative PLAT_E_* / ProtoStatus. */
 int session_send(Session *s, uint8_t type, uint16_t flags, const uint8_t *payload, size_t len);
 /* ERR: u16 code, u32 detail. OK: payload as given. Same returns. */
 int session_err(Session *s, unsigned code, uint32_t detail);
 int session_ok(Session *s, const uint8_t *payload, size_t len);
+/* S1-1 lever s1: a DATA frame (untagged, so no tail) whose payload is sent straight from the caller's buffer: the 16 byte
+ * header from the stack, then the payload, as two sends. No copy into tx_buf. len <= 65536. Same returns as session_send. */
+int session_send_data_direct(Session *s, const uint8_t *payload, size_t len);
+
+/* The resumable bulk sender (S1-1; SELFTEST 8 and 9), built like pull_download: pump_tail calls this on the bulk session.
+ * At most one capture or one 64 KB DATA frame per call, only when the socket is writable, the 60 s stall rule, the
+ * low-water check between frames. 0 keep, 1 close. */
+int bulk_send_pump(Session *s);
+/* Apply lever s3 and s4 to this connection's socket (session_open does it for each new one; SELFTEST 7 for the open ones). */
+void session_apply_sockopts(Session *s);
+/* 1 while this session owns a bulk send under way (no idle close then). */
+int bulk_send_owns(const Session *s);
 
 #endif

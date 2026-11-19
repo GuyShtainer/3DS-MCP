@@ -33,6 +33,9 @@ TESTS += test_fs test_fs_console
 TESTS += test_jpeg test_jpeg32
 TESTS += test_stream
 
+# S1-1: the send levers, the timing record, the burst and the send test
+TESTS += test_shot_speed test_shot_speed_rel
+
 .PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
@@ -70,7 +73,7 @@ $(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src
 	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c plat_mem.c
 
 # M1s-1
-M1S1_CORE := ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
+M1S1_CORE := ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
 M1S1_DEPS := $(M1S1_CORE) plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
 ifeq ($(OS),Windows_NT)
 M1S1_LIBS := -lws2_32
@@ -80,7 +83,7 @@ endif
 M1S1_CORE += ../src/core/cmd_stream.c ../src/core/jpeg.c
 M1S1_DEPS += ../src/core/cmd_stream.c ../src/core/cmd_stream.h ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/crc32.c
 M1S1_LIBS += -lm
-$(addprefix $(BUILD)/,test_session test_shot test_link test_ops test_fakeconsole test_stream fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
+$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_fakeconsole test_stream fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_stream: test_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_pixfmt: test_pixfmt.c ../src/core/pixfmt.c $(M1A1_H) | $(BUILD)
@@ -89,6 +92,11 @@ $(BUILD)/test_session: test_session.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_session.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_shot: test_shot.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_shot.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_shot_speed: test_shot_speed.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_shot_speed.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# the same test as the release build sees it: no MCP_SELFTEST, a fixed lever mask from the build define
+$(BUILD)/test_shot_speed_rel: test_shot_speed.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(filter-out -DMCP_SELFTEST,$(CFLAGS)) -Wno-unused-function -DMCP_SHOT_LEVERS=5u -o $@ test_shot_speed.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_link: test_link.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_link.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_ops: test_ops.c $(M1S1_DEPS) | $(BUILD)

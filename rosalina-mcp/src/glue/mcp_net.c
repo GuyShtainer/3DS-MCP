@@ -104,6 +104,19 @@ int plat_net_writable(int conn)
     return (socPoll(&p, 1, 0) > 0 && (p.revents & POLLOUT) != 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) ? 1 : 0;
 }
 
+/* S1-1 STUB, for S1-2 to replace: the real call is minisoc's socSetsockoptCode (P10) with NET_LVL_* / NET_OPT_* passed
+ * straight through. Until then the levers s3 and s4 are refused here, the default socket stays, and the code says why. */
+int plat_net_setopt(int conn, int level, int name, const void *val, size_t len, int32_t *code)
+{
+    (void)level;
+    (void)name;
+    (void)val;
+    (void)len;
+    if (code != NULL)
+        *code = -38; /* not implemented yet (-ENOSYS) */
+    return conn_ok(conn) ? PLAT_E_IO : PLAT_E_INVAL;
+}
+
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
 {
     struct pollfd p;

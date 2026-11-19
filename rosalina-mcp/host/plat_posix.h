@@ -97,12 +97,44 @@ typedef struct {
     unsigned long order_stop;
     unsigned long order_reboot;
     unsigned long order_clock;
+    /* S1-1: the send model of the glue (plat_net_send runs session_send_judge as the glue does), the socket options, the
+     * arena ledger with the total-held cap */
+    int wb_as_minus1;            /* a full socket's raw send gives -1 (minisoc), mapped to NET_E_AGAIN by the post-poll */
+    int poll_err;                /* every poll sets the error bit: -1 */
+    int force_writable;          /* every poll says writable, even with no room */
+    int32_t send_fail_code;      /* when not 0, the raw send returns this code (NET_E_AGAIN, another negative) */
+    unsigned long pre_polls;     /* polls before a send (levers s2 off) */
+    unsigned long post_polls;    /* polls after a would-block (s2 on) */
+    unsigned long send_calls;
+    unsigned long fault_calls;   /* send passes made while an injected fault (send_fail_code, poll_err) was armed */
+    uint8_t wb_run[PX_CONNS + PX_LOOPS];
+    uint32_t send_rate_bps;      /* manual time: each send of n bytes advances now_ms by n * 1000 / rate */
+    uint64_t send_rate_acc;
+    void (*send_hook)(int conn, size_t n); /* after each send that moved bytes */
+    unsigned long setopt_calls[2];  /* 0 TCP_NODELAY, 1 SO_SNDBUF */
+    int setopt_last[2];
+    int setopt_conn[2];
+    int32_t setopt_code;         /* what the real call would answer (0 = ok) */
+    int setopt_fail;             /* plat_net_setopt returns PLAT_E_IO */
+    size_t cap_bytes;            /* total-held cap in bytes (0 = none beyond the floor); counted in 4096 byte pages */
+    size_t held_other;           /* bytes held on purpose (px_hold), in the ledger total */
+    struct { void *p; size_t bytes; } ledger[8];
+    int burst_held;
+    void *burst_p;
+    unsigned long arena_refused; /* takes the ledger refused */
 } PxFake;
 
 extern PxFake px;
 
 void px_fake_reset(void);                 /* frees and re-creates everything; default screens (565, 400/320 lines) */
 void px_random_seed(uint64_t seed);
+/* S1-1 arena ledger: bytes held by arenas (page-rounded) plus px_hold. 0 when the cap is off. */
+size_t px_ledger_total(void);
+uint32_t px_held_total(void);     /* the same, as the core's held_total hook */
+int px_hold(size_t bytes);        /* hold bytes on purpose (a probe hold); 0, or -1 when the cap refuses */
+void px_unhold(void);
+uint8_t *px_burst_take(size_t bytes); /* CmdCtx.burst_take: NULL while any arena is held or a burst is */
+void px_burst_give(uint8_t *p);
 void px_random_queue(const uint8_t *p, size_t n);
 /* The colour of the synthetic picture at stored column col, row row of screen: deterministic. */
 void px_pattern(unsigned screen, unsigned col, unsigned row, uint8_t *r, uint8_t *g, uint8_t *b, uint8_t *a);

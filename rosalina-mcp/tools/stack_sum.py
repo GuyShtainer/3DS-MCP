@@ -102,6 +102,15 @@ ALLOW_INDIRECT: dict[str, str] = {
     # mj_end call the sink through a pointer) when it builds the thread.
     "stream_hook_take": "calls the stream arena's take hook (cmd_stream.c, kept out of line for this check)",
     "stream_hook_give": "calls the stream arena's give hook (cmd_stream.c, kept out of line for this check)",
+    # S1-1: the burst arena hooks (CmdCtx.burst_take / burst_give / held_total, set by the glue; each is a one-line ledger call).
+    "bsend_end": "calls the burst arena's give hook (cmd_shot.c)",
+    "bsend_begin_burst": "calls the burst arena's take hook (cmd_shot.c)",
+    "run_shot": "calls the held_total hook, a one-line ledger read (cmd_shot.c)",
+    "cmd_shot": "run_shot inlined: the held_total hook (cmd_shot.c)",
+    "selftest_bulk": "the burst start or end inlined: the arena take / give hooks (cmd_sys.c)",
+    "bsend_capture": "stops a burst on the floor: the arena give hook (cmd_shot.c)",
+    "bulk_send_pump": "ends a burst: the arena give hook (session.c)",
+    "session_wipe": "ends a burst with the connection: the arena give hook (session.c)",
 }
 
 

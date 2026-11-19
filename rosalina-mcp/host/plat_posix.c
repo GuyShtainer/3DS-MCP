@@ -12,6 +12,8 @@
 #include <time.h>
 
 #include "../src/core/cmd_shot.h"
+#include "../src/core/session.h"
+#include "../src/core/shot_timing.h"
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
 
@@ -286,6 +288,9 @@ int plat_net_writable(int conn)
         r = 0; /* a peer that reads no more bytes */
     }
     LOOP_UNLOCK();
+    if (px.force_writable) {
+        r = 1;
+    }
     if (loop_of(conn) != NULL) {
         return r;
     }
@@ -294,13 +299,38 @@ int plat_net_writable(int conn)
     return (conn >= 0 && conn < PX_CONNS && g_socks[conn] != PX_NOSOCK) ? r : 0;
 }
 
-int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
+static int wb_index(int conn)
 {
-    plat_mem_nolock("plat_net_send");
-    Loop *l = loop_of(conn);
-    if (buf == NULL || sent == NULL) {
-        return PLAT_E_INVAL;
+    if (conn >= 0 && conn < PX_CONNS) {
+        return conn;
     }
+    return (conn >= PX_LOOP_BASE && conn < PX_LOOP_BASE + PX_LOOPS) ? PX_CONNS + (conn - PX_LOOP_BASE) : -1;
+}
+
+static int has_room(int conn)
+{
+    int room_ok = 1;
+    LOOP_LOCK();
+    if (px.net_room_on && (px.net_room_conn < 0 || px.net_room_conn == conn) && px.net_room == 0u) {
+        room_ok = 0;
+    }
+    LOOP_UNLOCK();
+    return room_ok;
+}
+
+/* The poll the glue runs: 1 writable, 0 full, -1 error bit. */
+static int fake_poll(int conn)
+{
+    if (px.poll_err) {
+        return -1;
+    }
+    return (has_room(conn) || px.force_writable) ? 1 : 0;
+}
+
+/* The bytes go out (the existing fake: a loopback buffer or a real socket). *sent = bytes taken. */
+static int raw_send(int conn, const void *buf, size_t len, size_t *sent)
+{
+    Loop *l = loop_of(conn);
     *sent = 0;
     LOOP_LOCK();
     if (px.net_room_on && (px.net_room_conn < 0 || px.net_room_conn == conn)) { /* M8b: a peer that reads only net_room more bytes */
@@ -334,6 +364,95 @@ int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
     }
     *sent = len;
     return PLAT_OK;
+}
+
+static void after_send(int conn, size_t n)
+{
+    if (n == 0u) {
+        return;
+    }
+    if (px.manual_time && px.send_rate_bps != 0u) { /* the link's speed in fake time */
+        px.send_rate_acc += (uint64_t)n * 1000u;
+        px.now_ms += (uint32_t)(px.send_rate_acc / px.send_rate_bps);
+        px.send_rate_acc %= px.send_rate_bps;
+    }
+    if (px.send_hook != NULL) {
+        px.send_hook(conn, n);
+    }
+}
+
+/* The glue's plat_net_send, modelled (PLAN 5.2): lever s2 off polls first; on, polls only after a would-block. The raw result
+ * goes through session_send_judge. */
+int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
+{
+    plat_mem_nolock("plat_net_send");
+    int s2 = (shot_levers() & LEVER_S2) != 0u;
+    int idx = wb_index(conn);
+    int w = 1;
+    int32_t code;
+    size_t n = 0;
+    uint8_t dummy = 0;
+    int rc;
+    if (buf == NULL || sent == NULL) {
+        return PLAT_E_INVAL;
+    }
+    *sent = 0;
+    px.send_calls++;
+    if (px.send_fail_code != 0 || px.poll_err != 0) {
+        px.fault_calls++;
+    }
+    if (!s2) {
+        px.pre_polls++;
+        w = fake_poll(conn);
+        if (w == 0) {
+            return PLAT_OK; /* nothing taken; the caller waits */
+        }
+    }
+    if (w > 0 && px.send_fail_code != 0) {
+        code = px.send_fail_code;
+    } else if (w > 0 && !has_room(conn)) {
+        code = px.wb_as_minus1 ? -1 : NET_E_AGAIN; /* a full socket */
+    } else if (w > 0) {
+        rc = raw_send(conn, buf, len, &n);
+        code = (rc != PLAT_OK) ? (int32_t)rc : (int32_t)n;
+        if (rc != PLAT_OK) {
+            return rc;
+        }
+    } else {
+        code = 0;
+    }
+    if (s2 && code < 0) {
+        px.post_polls++;
+        w = fake_poll(conn);
+        if (code == -1 && w == 0) {
+            code = NET_E_AGAIN;
+        }
+    }
+    rc = session_send_judge(code, w, idx >= 0 ? &px.wb_run[idx] : &dummy);
+    if (rc > 0) {
+        *sent = (size_t)rc;
+        after_send(conn, *sent);
+        return PLAT_OK;
+    }
+    return rc;
+}
+
+int plat_net_setopt(int conn, int level, int name, const void *val, size_t len, int32_t *code)
+{
+    unsigned which;
+    plat_mem_nolock("plat_net_setopt");
+    if (val == NULL || code == NULL || len != sizeof(int)) {
+        return PLAT_E_INVAL;
+    }
+    which = (level == NET_LVL_TCP && name == NET_OPT_NODELAY) ? 0u : (level == NET_LVL_SOCKET && name == NET_OPT_SNDBUF) ? 1u : 2u;
+    if (which > 1u) {
+        return PLAT_E_INVAL;
+    }
+    px.setopt_calls[which]++;
+    px.setopt_conn[which] = conn;
+    memcpy(&px.setopt_last[which], val, sizeof(int));
+    *code = px.setopt_code;
+    return (px.setopt_fail || px.setopt_code != 0) ? PLAT_E_IO : PLAT_OK;
 }
 
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
@@ -530,16 +649,54 @@ int plat_region_free(unsigned region, uint64_t *bytes)
     return PLAT_OK;
 }
 
+#define LEDGER_PAGE 4096u
+
+static size_t pages_of(size_t bytes)
+{
+    return (bytes + LEDGER_PAGE - 1u) / LEDGER_PAGE * LEDGER_PAGE;
+}
+
+size_t px_ledger_total(void)
+{
+    size_t t = px.held_other;
+    unsigned i;
+    for (i = 0; i < 8u; i++) {
+        if (px.ledger[i].p != NULL) {
+            t += px.ledger[i].bytes;
+        }
+    }
+    return t;
+}
+
+uint32_t px_held_total(void)
+{
+    return (uint32_t)px_ledger_total();
+}
+
 void *plat_arena_take(size_t bytes)
 {
     void *p;
+    unsigned i;
+    size_t pg = pages_of(bytes);
     px.arena_takes++;
     if (px.arena_fail > 0) {
         px.arena_fail--;
         return NULL;
     }
+    if (px.burst_held || (px.cap_bytes != 0u && px_ledger_total() + pg > px.cap_bytes)) {
+        px.arena_refused++;
+        return NULL;
+    }
+    for (i = 0; i < 8u && px.ledger[i].p != NULL; i++) {
+    }
+    if (i == 8u) {
+        px.arena_refused++;
+        return NULL;
+    }
     p = malloc(bytes);
     if (p != NULL) {
+        px.ledger[i].p = p;
+        px.ledger[i].bytes = pg;
         px.arena_live++;
         px.arena_last = bytes;
     }
@@ -548,9 +705,61 @@ void *plat_arena_take(size_t bytes)
 
 void plat_arena_give(void *p)
 {
+    unsigned i;
     plat_mem_nolock("plat_arena_give");
     if (p != NULL) {
+        for (i = 0; i < 8u; i++) {
+            if (px.ledger[i].p == p) {
+                px.ledger[i].p = NULL;
+                px.ledger[i].bytes = 0;
+            }
+        }
         free(p);
+        px.arena_live--;
+    }
+}
+
+int px_hold(size_t bytes)
+{
+    size_t pg = pages_of(bytes);
+    if (px.cap_bytes != 0u && px_ledger_total() + pg > px.cap_bytes) {
+        return -1;
+    }
+    px.held_other += pg;
+    return 0;
+}
+
+void px_unhold(void)
+{
+    px.held_other = 0;
+}
+
+/* The burst arena: outside the cap, and only when nothing else is held (PLAN 2.4) */
+uint8_t *px_burst_take(size_t bytes)
+{
+    uint8_t *p;
+    px.arena_takes++;
+    if (px.burst_held || px_ledger_total() != 0u) {
+        px.arena_refused++;
+        return NULL;
+    }
+    p = (uint8_t *)malloc(bytes);
+    if (p != NULL) {
+        px.burst_held = 1;
+        px.burst_p = p;
+        px.arena_live++;
+        px.arena_last = bytes;
+    }
+    return p;
+}
+
+void px_burst_give(uint8_t *p)
+{
+    plat_mem_nolock("px_burst_give");
+    if (p != NULL && p == px.burst_p) {
+        free(p);
+        px.burst_p = NULL;
+        px.burst_held = 0;
         px.arena_live--;
     }
 }

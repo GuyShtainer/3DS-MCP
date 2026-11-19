@@ -13,6 +13,7 @@
 #include "cmd.h"
 #include "pixfmt.h"
 #include "sha256.h"
+#include "shot_timing.h"
 
 #define RC_BROKEN (-1) /* the connection is unusable: close it */
 
@@ -184,10 +185,59 @@ static int copy_screen(const ShotGeom *g, uint8_t *dst)
     return 0;
 }
 
+/* Half size (S1-1 burst): 2 x 2 average, line pairs at a time through scratch (2 x stride bytes, at most one strip). The
+ * output has SHOT_PIXELS / 2 pixels of the same format per line. *conv gets the ticks spent averaging. */
+static void halve_pair(unsigned fmt, unsigned bpp, const uint8_t *l0, const uint8_t *l1, uint8_t *out)
+{
+    unsigned k;
+    for (k = 0; k < SHOT_PIXELS / 2u; k++) {
+        const uint8_t *q[4];
+        unsigned sum[3] = { 0u, 0u, 0u };
+        unsigned i;
+        q[0] = l0 + 2u * k * bpp;
+        q[1] = q[0] + bpp;
+        q[2] = l1 + 2u * k * bpp;
+        q[3] = q[2] + bpp;
+        for (i = 0; i < 4u; i++) {
+            uint8_t bgr[3] = { 0, 0, 0 };
+            (void)pixfmt_to_bgr8(fmt, q[i], bgr); /* fmt was checked by shot_geom; a failure leaves black */
+            sum[0] += bgr[0];
+            sum[1] += bgr[1];
+            sum[2] += bgr[2];
+        }
+        (void)pixfmt_from_rgba(fmt, (uint8_t)((sum[2] + 2u) / 4u), (uint8_t)((sum[1] + 2u) / 4u),
+                               (uint8_t)((sum[0] + 2u) / 4u), 0xFFu, out + k * bpp); /* ditto */
+    }
+}
+
+static int copy_screen_half(const ShotGeom *g, uint8_t *dst, uint8_t *scratch, uint64_t *conv)
+{
+    unsigned bpp = pixfmt_bpp(g->hdr.format);
+    uint32_t stride = g->hdr.stride;
+    uint32_t out_stride = (SHOT_PIXELS / 2u) * bpp;
+    uint32_t line;
+    if (bpp == 0u || scratch == NULL || 2u * stride > SHOT_STRIP_BYTES || (g->hdr.lines & 1u) != 0u) {
+        return MCP_E_BAD_FB;
+    }
+    for (line = 0; line < g->hdr.lines; line += 2u) {
+        int rc = read_strip(g, line * stride, 2u * stride, scratch);
+        uint64_t t0;
+        if (rc != 0) {
+            return rc;
+        }
+        t0 = plat_ticks();
+        halve_pair(g->hdr.format, bpp, scratch, scratch + stride, dst + (size_t)(line / 2u) * out_stride);
+        if (conv != NULL) {
+            *conv += plat_ticks() - t0;
+        }
+    }
+    return 0;
+}
+
 /* Copy, then read the register set again; a changed set means copy again, up to SHOT_TRIES copies in all (PLAN 5.1).
  * *torn = 1 when the last copy still crossed a change. A change of size or format is torn at once: the declared size
  * cannot be met by a later copy. */
-static int snapshot(ShotGeom *g, uint8_t *dst, uint8_t *torn)
+static int snapshot(ShotGeom *g, uint8_t *dst, uint8_t *torn, int half, uint8_t *scratch, uint64_t *conv)
 {
     unsigned attempt;
     *torn = 0;
@@ -196,7 +246,7 @@ static int snapshot(ShotGeom *g, uint8_t *dst, uint8_t *torn)
         ShotGeom ng;
         int rc;
         g->hdr.tick = plat_ticks();
-        rc = copy_screen(g, dst);
+        rc = half ? copy_screen_half(g, dst, scratch, conv) : copy_screen(g, dst);
         if (rc != 0) {
             return rc;
         }
@@ -223,14 +273,18 @@ static int snapshot(ShotGeom *g, uint8_t *dst, uint8_t *torn)
 static int send_data(Sender *x, const uint8_t *p, size_t n)
 {
     size_t off = 0;
+    int s1 = (shot_levers() & LEVER_S1) != 0u; /* lever s1: 64 KB frames, sent from the buffer with no copy into tx_buf */
+    size_t chunk = s1 ? (size_t)PROTO_MAX_LEN_BULK : (size_t)SESSION_DATA_CHUNK;
     while (off < n) {
-        size_t c = (n - off < SESSION_DATA_CHUNK) ? (n - off) : SESSION_DATA_CHUNK;
+        size_t c = (n - off < chunk) ? (n - off) : chunk;
         if (x->hashing) {
             (void)sha256_update(&x->sha, p + off, c);
         }
-        if (session_send(x->s, PT_DATA, 0, p + off, c) != 0) {
+        st_mark(ST_HASH);
+        if ((s1 ? session_send_data_direct(x->s, p + off, c) : session_send(x->s, PT_DATA, 0, p + off, c)) != 0) {
             return RC_BROKEN;
         }
+        st_mark(ST_SEND);
         off += c;
         x->sent += c;
     }
@@ -249,6 +303,7 @@ static int send_ok_headers(Sender *x, const ShotJob *j, uint8_t extra)
     if (session_ok(x->s, buf, j->n * SHOT_HDR_LEN) != 0) {
         return RC_BROKEN;
     }
+    st_mark(ST_SEND);
     x->sent_ok = 1;
     return 0;
 }
@@ -264,7 +319,12 @@ static int send_end(Sender *x)
         len += SHA256_DIGEST_LEN;
         flags |= SHOT_END_HASH;
     }
-    return (session_send(x->s, PT_END, flags, p, len) != 0) ? RC_BROKEN : 0;
+    st_mark(ST_HASH);
+    if (session_send(x->s, PT_END, flags, p, len) != 0) {
+        return RC_BROKEN;
+    }
+    st_mark(ST_SEND);
+    return 0;
 }
 
 static int run_whole(Sender *x, ShotJob *j, uint8_t *arena)
@@ -273,10 +333,11 @@ static int run_whole(Sender *x, ShotJob *j, uint8_t *arena)
     unsigned i;
     int rc;
     for (i = 0; i < j->n; i++) {
-        rc = snapshot(&j->g[i], arena + off, &j->torn[i]);
+        rc = snapshot(&j->g[i], arena + off, &j->torn[i], 0, NULL, NULL);
         if (rc != 0) {
             return rc;
         }
+        st_mark(ST_COPY);
         off += j->g[i].hdr.bytes;
     }
     rc = send_ok_headers(x, j, 0);
@@ -287,10 +348,11 @@ static int run_split(Sender *x, ShotJob *j, uint8_t *arena)
 {
     unsigned i;
     for (i = 0; i < j->n; i++) {
-        int rc = snapshot(&j->g[i], arena, &j->torn[i]);
+        int rc = snapshot(&j->g[i], arena, &j->torn[i], 0, NULL, NULL);
         if (rc != 0) {
             return rc;
         }
+        st_mark(ST_COPY);
         if (i == 0u) {
             rc = send_ok_headers(x, j, (j->n >= 2u) ? SHOT_F_SPLIT : 0u);
         } else if (j->torn[i]) {
@@ -318,6 +380,7 @@ static int run_strip(Sender *x, ShotJob *j, uint8_t *buf)
         for (off = 0; rc == 0 && off < g->hdr.bytes; off += sb) {
             uint32_t n = (g->hdr.bytes - off < sb) ? (g->hdr.bytes - off) : sb;
             rc = read_strip(g, off, n, buf);
+            st_mark(ST_COPY);
             if (rc == 0) {
                 rc = send_data(x, buf, n);
             }
@@ -388,6 +451,7 @@ static int run_shot(Sender *x, ShotJob *j, CmdCtx *c)
     uint8_t *arena = NULL;
     int rc;
     unsigned tries;
+    st_begin(j->n);
     if (plat_region_free(PLAT_REGION_SYSTEM, &freeb) != PLAT_OK) {
         freeb = 0;
     }
@@ -402,6 +466,9 @@ static int run_shot(Sender *x, ShotJob *j, CmdCtx *c)
     if (arena == NULL) {
         mode = SHOT_STRIP;
     }
+    st_mode((uint8_t)mode);
+    st_held((arena != NULL && c->held_total != NULL) ? c->held_total() : 0u);
+    st_mark(ST_ARENA);
     if (mode == SHOT_WHOLE) {
         rc = run_whole(x, j, arena);
     } else if (mode == SHOT_SPLIT) {
@@ -412,7 +479,23 @@ static int run_shot(Sender *x, ShotJob *j, CmdCtx *c)
     if (arena != NULL) {
         plat_arena_give(arena);
     }
-    return (rc != 0) ? rc : send_end(x);
+    rc = (rc != 0) ? rc : send_end(x);
+    st_end(x->sent);
+    return rc;
+}
+
+/* The sleep hold (HOLD_SEND, PLAN 2.4): counted from before the first byte of a shot's send to every way out. */
+static void send_hold(CmdCtx *c, int on)
+{
+    plat_lock();
+    if (on) {
+        if (c->link.send_active < 255u) {
+            c->link.send_active++;
+        }
+    } else if (c->link.send_active > 0u) {
+        c->link.send_active--;
+    }
+    plat_unlock();
 }
 
 int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload)
@@ -443,7 +526,9 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (x.hashing) {
         sha256_init(&x.sha);
     }
+    send_hold(s->cmd, 1);
     rc = run_shot(&x, &job, s->cmd);
+    send_hold(s->cmd, 0);
     if (rc == 0) {
         return 0;
     }
@@ -451,4 +536,172 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return (session_err(s, (unsigned)rc, 0) != 0) ? 1 : 0; /* nothing was sent yet: a clean refusal */
     }
     return 1; /* the reply was already under way: only closing tells the Mac */
+}
+
+/* ---- S1-1: the burst and the send test (SELFTEST 9 and 8, debug builds; the sender is in session.c) ---------------- */
+
+void bsend_end(CmdCtx *c)
+{
+    uint8_t *arena;
+    int held;
+    if (c == NULL) {
+        return;
+    }
+    arena = c->bsend.arena;
+    held = c->bsend.phase != BS_NONE;
+    c->bsend.arena = NULL;
+    c->bsend.phase = BS_NONE;
+    if (arena != NULL && c->burst_give != NULL) {
+        c->burst_give(arena);
+    }
+    if (held) {
+        send_hold(c, 0);
+    }
+}
+
+static int bsend_busy_or_arg(const CmdCtx *c)
+{
+    return (c->bsend.phase != BS_NONE) ? MCP_E_BUSY : 0;
+}
+
+int bsend_begin_test(CmdCtx *c, const Session *s, uint32_t bytes)
+{
+    BulkSend *b;
+    if (c == NULL || s == NULL || s->serial == 0u) {
+        return MCP_E_BAD_FRAME;
+    }
+    if (bsend_busy_or_arg(c) != 0) {
+        return MCP_E_BUSY;
+    }
+    if (bytes == 0u || bytes > SELFTEST_SEND_MAX) {
+        return MCP_E_TOO_BIG;
+    }
+    b = &c->bsend;
+    memset(b, 0, sizeof *b);
+    b->kind = SELFTEST_SENDTEST;
+    b->serial = s->serial;
+    b->total = bytes;
+    sha256_init(&b->sha);
+    b->phase = BS_SEND;
+    send_hold(c, 1);
+    st_ring_clear();
+    return 0;
+}
+
+static int burst_screen_ok(unsigned screen, const ShotGeom *g)
+{
+    PlatFbRegs r;
+    ShotGeom left;
+    if (screen != 2u) {
+        return 1;
+    }
+    if (plat_scr_regs(0, &r) != PLAT_OK || shot_geom(0, &r, &left) != 0) {
+        return 0;
+    }
+    return (left.hdr.flags & SHOT_F_3D) != 0u && g->addr != left.addr;
+}
+
+int bsend_begin_burst(CmdCtx *c, const Session *s, unsigned screen, int half, unsigned frames)
+{
+    PlatFbRegs r;
+    ShotGeom g;
+    BulkSend *b;
+    uint64_t freeb = 0;
+    uint64_t total;
+    uint32_t fb;
+    unsigned bpp;
+    if (c == NULL || s == NULL || s->serial == 0u || screen > 2u || frames == 0u) {
+        return MCP_E_BAD_FRAME;
+    }
+    if (c->burst_take == NULL || c->burst_give == NULL) {
+        return MCP_E_UNSUPPORTED;
+    }
+    if (bsend_busy_or_arg(c) != 0) {
+        return MCP_E_BUSY;
+    }
+    if (plat_scr_regs(screen, &r) != PLAT_OK) {
+        return MCP_E_IO;
+    }
+    if (shot_geom(screen, &r, &g) != 0 || !burst_screen_ok(screen, &g)) {
+        return MCP_E_BAD_FB;
+    }
+    bpp = pixfmt_bpp(g.hdr.format);
+    if (half && (2u * g.hdr.stride > SHOT_STRIP_BYTES || (g.hdr.lines & 1u) != 0u)) {
+        return MCP_E_BAD_FB;
+    }
+    fb = half ? (uint32_t)(g.hdr.lines / 2u) * ((SHOT_PIXELS / 2u) * bpp) : g.hdr.bytes;
+    total = (uint64_t)fb * frames;
+    if (total > BURST_MAX_BYTES) {
+        return MCP_E_TOO_BIG;
+    }
+    if (plat_menu_is_open() ||
+        plat_region_free(PLAT_REGION_SYSTEM, &freeb) != PLAT_OK || freeb < total || (freeb - total) < c->sys_floor) {
+        c->low_memory = 1;
+        return MCP_E_LOW_MEMORY;
+    }
+    b = &c->bsend;
+    memset(b, 0, sizeof *b);
+    b->arena = c->burst_take((size_t)total); /* the glue takes it only with no other arena held (PLAN 2.4) */
+    if (b->arena == NULL) {
+        c->low_memory = 1;
+        return MCP_E_LOW_MEMORY;
+    }
+    b->kind = SELFTEST_BURST;
+    b->half = (uint8_t)(half != 0);
+    b->serial = s->serial;
+    b->g = g;
+    b->frames = frames;
+    b->frame_bytes = fb;
+    b->total = total;
+    sha256_init(&b->sha);
+    b->phase = BS_CAPTURE;
+    send_hold(c, 1);
+    st_ring_clear();
+    return 0;
+}
+
+int bsend_capture(CmdCtx *c)
+{
+    BulkSend *b = &c->bsend;
+    PlatFbRegs r;
+    ShotGeom g;
+    uint8_t torn = 0;
+    uint64_t conv = 0;
+    uint64_t t0;
+    uint64_t span;
+    int rc;
+    if (b->phase != BS_CAPTURE || b->arena == NULL || b->done_frames >= b->frames) {
+        return -(int)MCP_E_BAD_FRAME;
+    }
+    if (plat_scr_regs(b->g.hdr.screen, &r) != PLAT_OK) {
+        return -(int)MCP_E_IO;
+    }
+    rc = shot_geom(b->g.hdr.screen, &r, &g);
+    if (rc != 0 || g.hdr.format != b->g.hdr.format || g.hdr.bytes != b->g.hdr.bytes || g.hdr.stride != b->g.hdr.stride ||
+        g.hdr.lines != b->g.hdr.lines) {
+        return -(int)MCP_E_BAD_FB; /* the picture changed shape: frames of two shapes cannot share one header */
+    }
+    t0 = plat_ticks();
+    rc = snapshot(&g, b->arena + (size_t)b->done_frames * b->frame_bytes, &torn, b->half, c->strip, &conv);
+    if (rc != 0) {
+        return -rc;
+    }
+    span = plat_ticks() - t0;
+    st_ring_push(b->done_frames, b->frame_bytes, (uint32_t)(span > conv ? span - conv : 0u), (uint32_t)conv, torn);
+    b->done_frames++;
+    return (b->done_frames >= b->frames) ? 1 : 0;
+}
+
+void bsend_burst_ok(const BulkSend *b, uint8_t out[SHOT_HDR_LEN + 2u])
+{
+    ShotHdr h = b->g.hdr;
+    if (b->half) {
+        h.pixels = (uint16_t)(SHOT_PIXELS / 2u);
+        h.lines = (uint16_t)(h.lines / 2u);
+        h.stride = (uint16_t)((SHOT_PIXELS / 2u) * pixfmt_bpp(h.format));
+        h.flags = (uint8_t)(h.flags | SHOT_F_HALF);
+    }
+    h.bytes = b->frame_bytes;
+    (void)shot_hdr_encode(out, &h);
+    wr_u16(out + SHOT_HDR_LEN, (uint16_t)b->frames);
 }

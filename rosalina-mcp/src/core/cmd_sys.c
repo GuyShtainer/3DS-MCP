@@ -7,6 +7,7 @@
 #include "cmd.h"
 #include "cmd_fs.h"
 #include "plat.h"
+#include "shot_timing.h"
 
 static uint32_t sat32(uint64_t v)
 {
@@ -269,7 +270,75 @@ static void run_self_remove(CmdCtx *c, CmdPend *p)
 
 /* ---- SELFTEST: the fake long jobs --------------------------------------------------------------------------------- */
 
-/* payload: op_id(16), u8 selector, u32 argument (seconds). Without MCP_SELFTEST (a release build) it is UNSUPPORTED. */
+#ifdef MCP_SELFTEST
+/* S1-1, the 5-byte form: u8 selector (6..9), u32 argument. 6 reads the timing record; 7 sets the lever mask; 8 starts the send
+ * test of that many bytes (bulk role only); 9 starts a burst (argument packing in cmd.h). Never queued: they answer here. */
+static int selftest_timing(Session *s)
+{
+    static uint8_t ser[ST_SER_MAX];
+    uint8_t len[4];
+    size_t n;
+    plat_lock();
+    n = st_serialize(ser, sizeof ser);
+    plat_unlock();
+    if (n == 0u) {
+        return (session_err(s, MCP_E_IO, 0) != 0) ? 1 : 0;
+    }
+    wr_u32(len, (uint32_t)n);
+    if (session_ok(s, len, sizeof len) != 0) {
+        return 1;
+    }
+    if (session_send(s, PT_DATA, 0, ser, n) != 0) { /* ST_SER_MAX is under one DATA frame */
+        return 1;
+    }
+    return (session_send(s, PT_END, 0, NULL, 0) != 0) ? 1 : 0;
+}
+
+static int selftest_levers(Session *s, uint32_t arg)
+{
+    uint8_t one;
+    unsigned k;
+    if (arg > LEVER_MASK) {
+        return (session_err(s, MCP_E_TOO_BIG, arg) != 0) ? 1 : 0;
+    }
+    shot_levers_set((uint8_t)arg);
+    for (k = 0; k < LINK_MAX_CONNS; k++) {
+        Session *v = s->cmd->link.sess[k];
+        if (v != NULL) {
+            session_apply_sockopts(v);
+        }
+    }
+    one = (uint8_t)arg;
+    return (session_ok(s, &one, 1u) != 0) ? 1 : 0;
+}
+
+static int selftest_bulk(Session *s, unsigned sel, uint32_t arg)
+{
+    CmdCtx *c = s->cmd;
+    int rc;
+    if (s->role != MCP_ROLE_BULK) {
+        return (session_err(s, MCP_E_UNSUPPORTED, sel) != 0) ? 1 : 0;
+    }
+    if (sel == SELFTEST_SENDTEST) {
+        uint8_t cnt[8];
+        rc = bsend_begin_test(c, s, arg);
+        if (rc != 0) {
+            return (session_err(s, (unsigned)rc, arg) != 0) ? 1 : 0;
+        }
+        wr_u64(cnt, arg);
+        return (session_ok(s, cnt, sizeof cnt) != 0) ? 1 : 0;
+    }
+    /* burst: bits 0..1 screen, bit 2 half size, bits 8..23 frames, every other bit 0 */
+    if ((arg & ~0x00FFFF07u) != 0u || (arg & 3u) > 2u || ((arg >> 8) & 0xFFFFu) == 0u) {
+        return (session_err(s, MCP_E_BAD_FRAME, arg) != 0) ? 1 : 0;
+    }
+    rc = bsend_begin_burst(c, s, arg & 3u, (arg & 4u) != 0u, (arg >> 8) & 0xFFFFu);
+    return (rc != 0 && session_err(s, (unsigned)rc, arg) != 0) ? 1 : 0; /* the OK follows the last capture */
+}
+#endif
+
+/* 21-byte payload: op_id(16), u8 selector, u32 argument (seconds): the fake long jobs (0x10, 0x11). 5-byte payload: see above
+ * (6..9). Told apart by length (PROTOCOL.md section 3). Without MCP_SELFTEST (a release build) everything is UNSUPPORTED. */
 int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
 #ifdef MCP_SELFTEST
@@ -281,12 +350,34 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (s->role != MCP_ROLE_CONTROL && s->role != MCP_ROLE_BULK) {
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
+    if (h->len == 5u) {
+        sel = payload[0];
+        secs = rd_u32(payload + 1);
+        if (sel == SELFTEST_FAKE_HASH || sel == SELFTEST_FAKE_STALL) {
+            (void)session_err(s, MCP_E_BAD_FRAME, sel); /* a job selector in the short form */
+            return 1;
+        }
+        if (sel == SELFTEST_TIMING) {
+            return selftest_timing(s);
+        }
+        if (sel == SELFTEST_LEVERS) {
+            return selftest_levers(s, secs);
+        }
+        if (sel == SELFTEST_SENDTEST || sel == SELFTEST_BURST) {
+            return selftest_bulk(s, sel, secs);
+        }
+        return (session_err(s, MCP_E_UNSUPPORTED, sel) != 0) ? 1 : 0;
+    }
     if (h->len != 21u) {
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
         return 1;
     }
     sel = payload[16];
     secs = (s->cmd->test_job_secs != 0u) ? s->cmd->test_job_secs : rd_u32(payload + 17);
+    if (sel >= SELFTEST_TIMING && sel <= SELFTEST_BURST) {
+        (void)session_err(s, MCP_E_BAD_FRAME, sel); /* a short-form selector in the long form */
+        return 1;
+    }
     if (sel != SELFTEST_FAKE_HASH && sel != SELFTEST_FAKE_STALL) {
         return (session_err(s, MCP_E_UNSUPPORTED, sel) != 0) ? 1 : 0;
     }
