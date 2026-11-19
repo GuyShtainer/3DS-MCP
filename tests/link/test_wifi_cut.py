@@ -23,7 +23,9 @@ def rig(tmp_path):
         f'echo "$@" >> "{calls}"\n'
         'case "$1" in\n'
         "  -listallhardwareports) printf 'Hardware Port: Wi-Fi\\nDevice: en9\\n' ;;\n"
-        '  -getairportpower) echo "Wi-Fi Power ($2): ${STUB_WIFI:-On}" ;;\n'
+        '  -getairportpower) [ -z "${STUB_SLEEP:-}" ] || sleep "$STUB_SLEEP"; echo "Wi-Fi Power ($2): ${STUB_WIFI:-On}" ;;\n'
+        '  -setairportpower) [ -n "${STUB_SET:-}" ] || { echo "stub: refusing set" >&2; exit 9; }\n'
+        '    [ "$3" = on ] || [ -z "${STUB_OFF_FAIL:-}" ] || exit 1 ;;\n'
         "  *) echo \"stub: refusing $1\" >&2; exit 9 ;;\n"
         "esac\n"
     )
@@ -31,11 +33,12 @@ def rig(tmp_path):
     tmpdir = tmp_path / "tmp"
     tmpdir.mkdir()
 
-    def run(*args, wifi="On"):
-        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(tmpdir), "STUB_WIFI": wifi}
+    def run(*args, wifi="On", **extra):
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(tmpdir), "STUB_WIFI": wifi, **extra}
         done = subprocess.run(["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=30, check=False, env=env)  # noqa: S603, S607
         return done
 
+    run.env = lambda **extra: {"PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(tmpdir), "STUB_WIFI": "On", **extra}
     run.calls = calls
     run.tmpdir = tmpdir
     return run
@@ -80,3 +83,25 @@ def test_child_checks_its_arguments(rig):
 def test_bad_usage_still_exits_2(rig):
     for bad in (["--dry-run"], ["--dry-run", "0"], ["--dry-run", "abc"], ["--dry-run", "9999"], ["--dry-run", "--device", "a;b", "5"]):
         assert rig(*bad).returncode == 2, bad
+
+
+def test_two_dry_runs_at_the_same_moment_run_exactly_one(rig):
+    env = rig.env(STUB_SLEEP="2")
+    procs = [subprocess.Popen(["sh", str(SCRIPT), "--dry-run", "5"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for _ in range(2)]  # noqa: S603
+    outs = [(p.communicate(timeout=30), p.returncode) for p in procs]
+    codes = sorted(rc for _, rc in outs)
+    assert codes == [0, 2], outs
+    refused = [o for o, rc in outs if rc == 2][0]
+    assert "another cut is running" in refused[1], refused
+    assert not (rig.tmpdir / "wifi_cut.lock").exists()  # the dry run let go of its lock
+    assert rig.calls.read_text().count("-getairportpower") == 1  # only the winner asked the stub
+
+
+def test_a_failed_off_is_logged_before_the_restore(rig):
+    log = rig.tmpdir / "wifi_cut.log"
+    done = rig("--child", "en9", "1", str(log), STUB_SET="1", STUB_OFF_FAIL="1")
+    assert done.returncode == 1, done
+    text = log.read_text()
+    assert "turning Wi-Fi en9 OFF failed" in text, text
+    calls = rig.calls.read_text()
+    assert calls.splitlines()[0] == "-setairportpower en9 off" and "-setairportpower en9 on" in calls, calls
