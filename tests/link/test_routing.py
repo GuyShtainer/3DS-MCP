@@ -458,15 +458,19 @@ def test_unused():
 
 
 # ---- 3ds-mcp rosalina remove, and tools/wifi_cut.sh (dry run only) -------------------------------------------------------
-def test_wifi_cut_dry_run_prints_and_changes_nothing():
+def test_wifi_cut_dry_run_prints_and_changes_nothing(tmp_path):
     import pathlib
     import subprocess
 
+    stub = tmp_path / "networksetup"  # never the real one: it would read this Mac's Wi-Fi
+    stub.write_text("#!/bin/sh\ncase \"$1\" in -listallhardwareports) printf 'Hardware Port: Wi-Fi\\nDevice: en9\\n' ;; -getairportpower) echo \"Wi-Fi Power ($2): On\" ;; *) exit 9 ;; esac\n")
+    stub.chmod(0o755)
+    env = {"PATH": f"{tmp_path}:/usr/bin:/bin", "TMPDIR": str(tmp_path)}
     script = pathlib.Path(__file__).resolve().parents[2] / "tools" / "wifi_cut.sh"
-    done = subprocess.run(["sh", str(script), "--dry-run", "5"], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
+    done = subprocess.run(["sh", str(script), "--dry-run", "5"], capture_output=True, text=True, timeout=30, check=False, env=env)  # noqa: S603, S607
     assert done.returncode == 0 and "dry" in done.stdout.lower(), done
     for bad in (["--dry-run"], ["--dry-run", "0"], ["--dry-run", "abc"], ["--dry-run", "9999"], ["--dry-run", "--device", "a;b", "5"]):
-        got = subprocess.run(["sh", str(script), *bad], capture_output=True, text=True, timeout=30, check=False)  # noqa: S603, S607
+        got = subprocess.run(["sh", str(script), *bad], capture_output=True, text=True, timeout=30, check=False, env=env)  # noqa: S603, S607
         assert got.returncode == 2, (bad, got)
 
 
