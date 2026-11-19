@@ -19,8 +19,8 @@ import anyio.to_thread
 
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
-from threeds_mcp.files.paths import basename
-from threeds_mcp.files.policy import wall_allows
+from threeds_mcp.files.paths import basename, is_under, key
+from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
@@ -36,7 +36,9 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
 LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
-LINK_CAP_BYTES = 4 * 1024 * 1024  # one link put or get (the stock cap is 30 s x the vFile throughput)
+LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vFile throughput)
+LINK_PUT_CAP_BYTES = 1024 * 1024  # one link put, until the H2 rows measure the block-write rate (M6b review S5)
+DUMPS_DIR = "sdmc:/luma/dumps"  # the link route also reads Luma's crash dumps (main loop's ruling on the M6b read scope)
 CRASH_DIRS = ("/luma/dumps/arm11", "/luma/dumps/arm9")
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
 
@@ -61,21 +63,50 @@ class LinkFiles:
     """The link route of the file tools (PLAN 6.2). Every change is checked against the Mac's wall and the console's granted
     folders first; a folder outside the roots is REFUSED ``not_granted`` with nothing sent (PLAN 6.3a)."""
 
-    def __init__(self, runner: LinkRunner) -> None:
+    def __init__(self, runner: LinkRunner, policy: Policy | None = None) -> None:
         self.runner = runner
+        # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
+        self.policy = policy or Policy(lambda: [], lambda: [], lambda: [])
 
     @staticmethod
     def path(text: str) -> str:
         return console_folder(text)
 
+    def read_refusal(self, kind: str, path: str) -> link.Settled | None:
+        """None when the link may read ``path``, else REFUSED ``path_policy`` (nothing is sent). The scope is the Mac's Policy read
+        list (``kind``: stat, read or list) plus ``/luma/dumps``, never the console's wider wall (so not ``/luma/mcp/grants.txt``)."""
+        canon = f"sdmc:{path}"
+        policy_ok = {"stat": self.policy.can_stat, "read": self.policy.can_read, "list": self.policy.can_list}[kind](canon)
+        dumps = is_under(key(canon), key(DUMPS_DIR))
+        if wall_allows("read", path) and (policy_ok or dumps):
+            return None
+        return link._refused("path_policy", f"the link reads only the policy read list and /luma/dumps; {path} is outside it")
+
+    def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
+        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs.
+        None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
+        for one in (path, path2):
+            if one is None:
+                continue
+            canon = f"sdmc:{one}"
+            probe = f"{canon}/x" if op == "mkdir" else canon
+            if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
+                return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
+        return None
+
     def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str]) -> link.Settled | None:
-        """None when the walls allow it, else a REFUSED ``Settled`` (``not_granted`` or ``path_policy``)."""
+        """None when the walls allow it, else a REFUSED ``Settled`` (``not_granted`` or ``path_policy``). The Mac's own wall comes
+        first, then the console's mirror."""
+        if (mac := self.mac_refusal(op, path, path2)) is not None:
+            return mac
         if wall_allows(op, path, grants, path2):
             return None
         for one in (path, path2):
             if one is None:
                 continue
             parent = one.rsplit("/", 1)[0] or "/"
+            if op == "mkdir" and parent == "/" and wall_allows("grant", one):
+                return link._refused("not_granted", f"{one} is a top-level folder that is not granted. Ask the user; if they agree, call n3ds_grant_folder")
             if parent != "/" and wall_allows("mkdir", one, [parent]) and not wall_allows("mkdir", one, grants):
                 return link._refused("not_granted", f"{parent} is not an allowed folder. Ask the user; if they agree, call n3ds_grant_folder")
         return link._refused("path_policy", f"the policy never allows {op} on {path}" + (f" -> {path2}" if path2 else ""))
@@ -88,7 +119,8 @@ class LinkFiles:
             refusal = self.wall(op, path, path2, self.runner.grants.folders)
             return refusal if refusal is not None else act(FsOps(lk), budget_s)
 
-        return await self.runner.run(session, tool, what, call, decision=decision, render_with=lambda settled: render(settled, what), margin_s=FILE_MARGIN_S)
+        return await self.runner.run(session, tool, what, call, decision=decision, render_with=lambda settled: render(settled, what),
+                                     margin_s=FILE_MARGIN_S, effect=f"{what} may be under way on the console")
 
 
 def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolSpec]:
@@ -116,10 +148,8 @@ def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolS
         target = link_files.path(path)
         decision = await runner.decide("n3ds_hash", link_only=True)
 
-        def call(lk: link.Link, _b: float) -> link.Settled:
-            if not wall_allows("read", target):
-                return link._refused("path_policy", f"the policy never allows reading {target}")
-            return FsOps(lk).hash(target)
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            return link_files.read_refusal("read", target) or FsOps(lk).hash(target, budget_s)
 
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is link.ResultKind.OK:
@@ -134,10 +164,11 @@ def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolS
         decision = await runner.decide("n3ds_crash_list", link_only=True)
         found: list[dict[str, Any]] = []
 
-        def call(lk: link.Link, _b: float) -> link.Settled:
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
             ops = FsOps(lk)
+            end = lk.clock.now() + budget_s
             for folder in CRASH_DIRS:
-                got = ops.list(folder)
+                got = ops.list(folder, max(end - lk.clock.now(), 0.0))
                 if got.kind is link.ResultKind.FAILED and got.code == "not_found":
                     continue  # no dump folder yet
                 if got.kind is not link.ResultKind.OK:
@@ -156,13 +187,13 @@ def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolS
     async def n3ds_crash_get(session: GateSession, name: str, dir: str = "arm11") -> ToolResult:  # noqa: A002
         """Read one crash dump (a file name from n3ds_crash_list; dir is arm11 or arm9). Link only, read-only. The text is
         kept in the run folder when a run is open."""
-        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or ""):
+        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name:
             return refused(Reason.BAD_ARGUMENT, "dir is arm11 or arm9 and name is a plain file name from n3ds_crash_list")
         target = f"/luma/dumps/{dir}/{name}"
         decision = await runner.decide("n3ds_crash_get", link_only=True)
 
-        def call(lk: link.Link, _b: float) -> link.Settled:
-            return FsOps(lk).get(target, LINK_CAP_BYTES)
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            return FsOps(lk).get(target, LINK_CAP_BYTES, budget_s)
 
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is not link.ResultKind.OK:
@@ -199,15 +230,14 @@ def build_file_tools(
         return Path(info.folder) if info and Path(info.folder).is_dir() else None
 
     async def _link_run(session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled],
-                        decision: Any, done: Callable[[link.Settled], ToolResult]) -> ToolResult:
+                        decision: Any, done: Callable[[link.Settled], ToolResult], *, effect: bool = False) -> ToolResult:
         assert link_files is not None  # noqa: S101
-        return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+        return await link_files.runner.run(session, tool, what, call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S,
+                                           effect=f"{what} may be under way on the console" if effect else None)
 
-    def _read_call(op: Callable[[FsOps, str], link.Settled], target: str) -> Callable[[link.Link, float], link.Settled]:
-        def call(lk: link.Link, _b: float) -> link.Settled:
-            if not wall_allows("read", target):
-                return link._refused("path_policy", f"the policy never allows reading {target}")
-            return op(FsOps(lk), target)
+    def _read_call(op: Callable[[FsOps, str, float], link.Settled], target: str, kind: str) -> Callable[[link.Link, float], link.Settled]:
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            return link_files.read_refusal(kind, target) or op(FsOps(lk), target, budget_s)  # type: ignore[union-attr]
 
         return call
 
@@ -221,7 +251,7 @@ def build_file_tools(
                 return ok(f"{path} does not exist", exists=False, route="link")
             return render(settled, f"exists {path}")
 
-        return await _link_run(session, "n3ds_exists", f"exists {path}", _read_call(lambda o, t: o.stat(t), target), decision, done)
+        return await _link_run(session, "n3ds_exists", f"exists {path}", _read_call(lambda o, t, b: o.stat(t, b), target, "stat"), decision, done)
 
     async def _link_get(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
@@ -239,7 +269,7 @@ def build_file_tools(
             return ok(f"read {len(data)} bytes from {path} (whole file, verified against the console's SHA-256)", size=len(data), sha1=digest,
                       saved_to=saved or None, cap_bytes=LINK_CAP_BYTES, route="link", **_preview(data))
 
-        return await _link_run(session, "n3ds_get", f"get {path}", _read_call(lambda o, t: o.get(t, LINK_CAP_BYTES), target), decision, done)
+        return await _link_run(session, "n3ds_get", f"get {path}", _read_call(lambda o, t, b: o.get(t, LINK_CAP_BYTES, b), target, "read"), decision, done)
 
     async def _link_put(session: GateSession, data: bytes, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
@@ -255,7 +285,7 @@ def build_file_tools(
                           size=v["size"], sha256=v["sha256"], resumes=v["resumes"], route="link")
             return render(settled, f"put {target}")
 
-        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done)
+        return await _link_run(session, "n3ds_put", f"put {target}", call, decision, done, effect=True)
 
     async def _link_rm(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
@@ -271,7 +301,7 @@ def build_file_tools(
                 return ok(f"deleted {path}", deleted=True, route="link")
             return render(settled, f"rm {path}")
 
-        return await _link_run(session, "n3ds_rm", f"rm {path}", call, decision, done)
+        return await _link_run(session, "n3ds_rm", f"rm {path}", call, decision, done, effect=True)
 
     async def _link_ls(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
@@ -282,20 +312,25 @@ def build_file_tools(
             rows = [_entry_dict(e) for e in settled.value]  # type: ignore[union-attr]
             return ok(f"{len(rows)} entries in {path}", entries=rows, truncated=False, seen=len(rows), route="link")
 
-        return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t: o.list(t), target), decision, done)
+        return await _link_run(session, "n3ds_ls", f"ls {path}", _read_call(lambda o, t, b: o.list(t, b), target, "list"), decision, done)
 
     async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
-        """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows."""
+        """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
+        scope is the same read list plus /luma/dumps (not the console's wider reach)."""
         if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
             return await _link_exists(session, path, road)
+        await session.require_gdb()  # the stock route needs the debugger (vFile); the link route does not
         found = await files.exists(path)
         return ok(f"{path} {'exists' if found else 'does not exist'}", exists=found)
 
     async def n3ds_get(session: GateSession, path: str) -> ToolResult:
         """Read a file from the SD card (manifest logs/saves/writable, sdmc:/3ds-mcp/, own shots, read_paths).
-        Capped at 30 s x the calibrated vFile throughput; the file is kept in the run folder when a run is open."""
+        Capped at 30 s x the calibrated vFile throughput; the file is kept in the run folder when a run is open. On the link
+        route (whole file, SHA-256 checked, at most 4 MiB) the scope is that read list plus /luma/dumps; a granted folder is
+        write-only and /luma/mcp (grants, config, key) is never readable."""
         if link_files is not None and (road := await link_files.runner.decide("n3ds_get")).route == "link" and road.refusal is None:
             return await _link_get(session, path, road)
+        await session.require_gdb()
         try:
             data = await files.get(path)
         except FileNotFoundError:
@@ -328,11 +363,15 @@ def build_file_tools(
         Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write, read-back, restore), lease 32 s;
         bytes are reserved so a restore fits: back-up + 2 x new + 2 x old <= cap (default 240 KB, so a new file may
         be 120 KB). Past 30 s it stops: worst case 31.2 s (1 s close grace + 0.2 s reconnect pause). A restore that
-        cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text."""
+        cannot finish inside the budget is UNKNOWN and latches; the back-up path is in every Unknown text.
+        Link route: at most 1 MiB, below /3ds-mcp, /3ds or a granted folder (never the probe tree or the evidence logs); the
+        console checks the SHA-256 before it replaces the target."""
         road = await link_files.runner.decide("n3ds_put") if link_files is not None else None
         on_link = road is not None and road.route == "link" and road.refusal is None
+        if not on_link:
+            await session.require_gdb()
         data = await anyio.to_thread.run_sync(
-            partial(_check_local, local, LINK_CAP_BYTES if on_link else files.cap_bytes, run_folder=run_folder(), sources=put_sources())
+            partial(_check_local, local, LINK_PUT_CAP_BYTES if on_link else files.cap_bytes, run_folder=run_folder(), sources=put_sources())
         )
         if on_link:
             return await _link_put(session, data, path, road)
@@ -349,9 +388,11 @@ def build_file_tools(
         )  # fmt: skip
 
     async def n3ds_rm(session: GateSession, path: str) -> ToolResult:
-        """Delete a file this server created in this run (nothing else, ever)."""
+        """Stock route: delete a file this server created in this run (nothing else, ever). Link route: delete a file or an empty
+        folder strictly below /3ds-mcp, /3ds or a granted folder (never the probe tree, the evidence logs or a system path)."""
         if link_files is not None and (road := await link_files.runner.decide("n3ds_rm")).route == "link" and road.refusal is None:
             return await _link_rm(session, path, road)
+        await session.require_gdb()
         try:
             gone = await files.rm(path)
         except FilesFailed as exc:
@@ -359,9 +400,11 @@ def build_file_tools(
         return ok(f"deleted {path}" if gone else f"{path} was already gone", deleted=gone)
 
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
-        """List an SD directory over ftpd. Works only while ftpd is the running app."""
+        """List an SD directory: over ftpd on the stock route (works only while ftpd is the running app), or through the link
+        (read list plus /luma/dumps)."""
         if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
             return await _link_ls(session, path, road)
+        await session.require_gdb()
         try:
             names = await files.ls(path)
         except FilesFailed as exc:
@@ -372,11 +415,11 @@ def build_file_tools(
         return ok(f"{len(names)} entries in {path}{note}", entries=list(names), truncated=truncated, seen=seen)
 
     return [
-        ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET, needs_gdb=True),
-        ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget(), needs_gdb=True),
-        ToolSpec("n3ds_put", n3ds_put, Kind.CONSOLE, n3ds_put.__doc__ or "", transfer_budget(), needs_gdb=True),
-        ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", SHORT_BUDGET, needs_gdb=True),
-        ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET, needs_gdb=True),
+        ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
+        ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget()),
+        ToolSpec("n3ds_put", n3ds_put, Kind.CONSOLE, n3ds_put.__doc__ or "", transfer_budget()),
+        ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", SHORT_BUDGET),
+        ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET),
     ]
 
 

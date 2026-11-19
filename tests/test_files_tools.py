@@ -47,7 +47,7 @@ def test_the_specs_are_console_tools_with_the_plan_budgets(s):
     by_name = {spec.name: spec for spec in s.specs}
     assert set(by_name) == {"n3ds_exists", "n3ds_get", "n3ds_put", "n3ds_rm", "n3ds_ls"}
     for spec in s.specs:
-        assert spec.kind.value == "console" and not spec.is_read_only and spec.needs_gdb
+        assert spec.kind.value == "console" and not spec.is_read_only and not spec.needs_gdb  # M6b S3: the stock branch calls session.require_gdb()
     for name in ("n3ds_get", "n3ds_put"):
         budget = by_name[name].budget_for({})
         assert budget.deadline_s == TRANSFER_DEADLINE_S and budget.lease_required_s == TRANSFER_DEADLINE_S + 2

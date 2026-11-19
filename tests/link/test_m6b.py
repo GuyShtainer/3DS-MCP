@@ -115,7 +115,7 @@ async def test_grant_without_the_users_words_is_refused(rig_for, words):
 async def test_grant_with_allow_write_off_is_not_ok_and_changes_nothing(rig_for):
     rig = rig_for("--no-write")
     text = await rig.text("n3ds_grant_folder", folders=["/stuff"], user_words=WORDS)
-    assert text.startswith(("REFUSED", "FAILED")) and "perm_off" in text.lower(), text
+    assert text.startswith("REFUSED") and "perm_off" in text.lower(), text
     assert (await rig.text("n3ds_grants")).startswith("OK") and rig.view.folders == []
 
 
@@ -144,11 +144,13 @@ async def test_revoke_by_tool_one_and_all(rig_for):
 
 async def test_a_grant_whose_log_cannot_be_written_is_never_ok(rig_for, isolated_env):
     rig = rig_for()
-    rig.log = GrantLog(lambda: Path("/proc/none/never"))  # a folder that cannot be made
-    specs = build_grant_tools(rig.runner, rig.view, rig.log)
-    assert {s.name for s in specs} == {"n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants"}
+    bad = GrantLog(lambda: Path("/proc/none/never"))  # a folder that cannot be made
     with pytest.raises(OSError):
-        rig.log.append("add", "/x", "w", "OK")
+        bad.append("add", "/x", "w", "OK")
+    broken = make_screen_rig(isolated_env, extra_specs=build_grant_tools(rig.runner, rig.view, bad))
+    text = await broken.text("n3ds_grant_folder", folders=["/stuff"], user_words=WORDS)
+    assert "UNKNOWN link_unsettled" in text and "log line" in text, text  # done on the console, never OK without the record
+    assert "LATCH SET" in text, text
 
 
 # ---- the wall and the roots ------------------------------------------------------------------------------------------
@@ -218,7 +220,7 @@ def test_a_write_outside_the_roots_is_not_sent_by_the_wall_and_a_card_error_is_f
     assert not wall_allows("write", "/other/x.bin", ())
     _, lk = lk_for("--fs-fail-write-at", "1000")
     done = FsOps(lk).write("/3ds-mcp/fail.bin", blob(200_000))
-    assert done.kind in (ResultKind.FAILED, ResultKind.UNKNOWN) and done.kind is not ResultKind.OK
+    assert done.kind is ResultKind.FAILED and done.code == "io", done  # the ERR-once rule: the one ERR is the whole answer
     assert FsOps(lk).stat("/3ds-mcp/fail.bin").code == "not_found"  # the target was never made
 
 
@@ -263,8 +265,10 @@ def test_cli_list_and_revoke(lk_for, isolated_env):
 
 
 # ---- lost replies (PLAN 6.3a table, PLAN 9.3): GRANT_LIST settles, else UNKNOWN ---------------------------------------
-def lost_reply(folders_after: list[str] | None):
-    """Connection 0 drops at GRANT_ADD with no reply. Later ones answer GRANT_LIST with ``folders_after`` (None: never again)."""
+def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(frames.OpState.DONE_OK),)):
+    """Connection 0 drops at GRANT_ADD with no reply. Later ones answer OP_QUERY with ``states`` in turn (the last repeats) and
+    GRANT_LIST with ``folders_after`` (None: never again)."""
+    asked: list[int] = []
 
     def scenario(conn):
         if conn.index > 0 and folders_after is None:
@@ -277,15 +281,32 @@ def lost_reply(folders_after: list[str] | None):
             shown = folders_after or []
             c.ok(bytes([len(shown)]) + b"".join(frames.encode_path(x) for x in shown))
 
-        conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_GRANT_ADD: add, frames.T_GRANT_LIST: listing})
+        def query(c, f):
+            asked.append(1)
+            c.ok(bytes([states[min(len(asked) - 1, len(states) - 1)]]))
 
+        conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_GRANT_ADD: add, frames.T_GRANT_LIST: listing,
+                    frames.T_OP_QUERY: query})
+
+    scenario.asked = asked  # type: ignore[attr-defined]
     return scenario
 
 
-@pytest.mark.parametrize(("after", "kind", "code"), [(["/stuff"], ResultKind.OK, "ok"), ([], ResultKind.FAILED, "not_done_after_loss"),
-                                                      (None, ResultKind.UNKNOWN, "no_reconnect")])
-def test_a_lost_grant_reply_is_settled_by_grant_list_else_unknown(make, after, kind, code):
-    console = make(lost_reply(after))
+NOT_SEEN, STARTED, DONE_OK, PENDING = (int(frames.OpState.NOT_SEEN), int(frames.OpState.STARTED), int(frames.OpState.DONE_OK),
+                                       int(frames.OpState.PENDING))
+
+
+@pytest.mark.parametrize(("after", "states", "kind", "code"), [
+    (["/stuff"], (DONE_OK,), ResultKind.OK, "ok"),
+    (["/stuff"], (PENDING, PENDING, DONE_OK), ResultKind.OK, "ok"),  # pending: asked again, never the list first
+    (["/stuff"], (STARTED,), ResultKind.OK, "ok"),  # started with no closing line: the list is the proof
+    ([], (STARTED,), ResultKind.FAILED, "not_in_place"),
+    ([], (NOT_SEEN,), ResultKind.FAILED, "not_received"),
+    ([], (DONE_OK,), ResultKind.UNKNOWN, "read_back_mismatch"),  # done on the console but the list disagrees: never weaker
+    (None, (DONE_OK,), ResultKind.UNKNOWN, "no_reconnect"),
+])
+def test_a_lost_grant_reply_is_asked_with_op_query_then_settled_by_the_list(make, after, states, kind, code):
+    console = make(lost_reply(after, states))
     with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=60.0)
     assert (settled.kind, settled.code) == (kind, code), settled

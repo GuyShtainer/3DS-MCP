@@ -28,6 +28,7 @@ from threeds_mcp.link.client import (
     ConsoleError,
     LinkError,
     LinkLost,
+    Op,
     LinkProtocolError,
     ResultKind,
     Settled,
@@ -81,7 +82,7 @@ class GrantLog:
 
 def console_folder(text: str) -> str:
     """``sdmc:/x/y/`` or ``/x/y/`` as the console's ``/x/y``."""
-    folder = text.strip()
+    folder = text.lstrip()  # trailing white space is kept: the wall refuses it as an alias form
     if folder.lower().startswith("sdmc:"):
         folder = folder[5:]
     return folder.rstrip("/") or "/"
@@ -113,12 +114,12 @@ def grant_change(lk: link.Link, *, add: bool, folder: str | None, budget_s: floa
     frame_type = frames.T_GRANT_ADD if add else frames.T_GRANT_REVOKE
     try:
         op_id = lk.new_op_id()
-        status = lk.last_status
+        client = lk.client(frames.ROLE_CONTROL)
+        status = lk.last_status or (client.status_info() if add else None)  # a read-only STATUS: the refusal sends nothing that changes
         if add and status is not None and status.permissions is not None and not status.permissions & PERMISSION_WRITE:
             return _refused("perm_off", "the console reports allow_write off; the user turns it on at the console first")
         body = op_id if folder is None else frames.encode_fs_one(op_id, folder)
         flags = frames.FLAG_REVOKE_ALL if folder is None else 0
-        client = lk.client(frames.ROLE_CONTROL)
     except frames.FrameError as exc:
         return _refused("bad_request", str(exc))
     except LinkError as exc:
@@ -128,6 +129,8 @@ def grant_change(lk: link.Link, *, add: bool, folder: str | None, budget_s: floa
         client.call_s(frame_type, body, flags=flags, deadline=budget_end)
         lost = False
     except ConsoleError as exc:
+        if exc.code == frames.ErrorCode.PERM_OFF:  # the console refuses before it changes anything (PLAN 6.3a table: REFUSED)
+            return _refused("perm_off", "the console says allow_write is off; the user turns it on at the console first")
         return settle_console_error(exc)
     except (LinkLost, LinkProtocolError):
         lk.close_role(frames.ROLE_CONTROL)
@@ -135,21 +138,38 @@ def grant_change(lk: link.Link, *, add: bool, folder: str | None, budget_s: floa
     except Exception as exc:  # noqa: BLE001 - the frame may have gone out: never FAILED
         lk.close_role(frames.ROLE_CONTROL)
         return _unknown("internal_after_send", f"{name} may have run; unexpected {type(exc).__name__} after the send")
-    deadline = min(lk.clock.now() + link.RECONNECT_S, budget_end) if lost else budget_end
-    folders = _read_list(lk, deadline)
+    if lost:
+        return _settle_lost(lk, op_id, name, frame_type, add, folder, budget_end)
+    folders = _read_list(lk, budget_end)
     if folders is None:
-        if lost:
-            return _unknown("no_reconnect", f"{name} was sent, its reply was lost and the link did not return within 30 s")
         return _unknown("read_back_missing", f"{name} was answered OK but the folder list could not be read back")
     done = _present(folders, folder) == add
-    if lost:
-        if done:
-            return Settled(ResultKind.OK, "ok", "grant_list", value=folders)
-        return Settled(ResultKind.FAILED, "not_done_after_loss", "grant_list",
-                       f"{name} was not done (the reply was lost; the list shows it absent). Safe to call again.", value=folders)
     if not done:
         return _unknown("read_back_mismatch", f"{name} was answered OK but the folder list does not show it")
     return Settled(ResultKind.OK, "ok", "console_reply+grant_list", value=folders)
+
+
+def _settle_lost(lk: link.Link, op_id: bytes, name: str, frame_type: int, add: bool, folder: str | None, budget_end: float) -> Settled:
+    """A lost GRANT_ADD / GRANT_REVOKE reply: OP_QUERY first (the console changes its list only after the SD rewrite, so a list
+    read while the worker is still on it proves nothing), then GRANT_LIST for the folders and the proof."""
+
+    def check(_lk: link.Link) -> bool | None:  # started with no closing line: the list is the proof
+        folders = _read_list(lk, budget_end)
+        return None if folders is None else _present(folders, folder) == add
+
+    op = Op(op_id, name, frame_type, role=frames.ROLE_CONTROL, check=check, budget_end=budget_end)
+    try:
+        settled = lk.settle(op)
+    except Exception as exc:  # noqa: BLE001 - the frame went out: never FAILED
+        return _unknown("internal_after_send", f"{name} may have run; unexpected {type(exc).__name__} while settling")
+    if settled.kind is not ResultKind.OK:
+        return settled
+    folders = _read_list(lk, budget_end)
+    if folders is None:
+        return _unknown("read_back_missing", f"{name} was settled done by OP_QUERY but the folder list could not be read back")
+    if _present(folders, folder) != add:
+        return _unknown("read_back_mismatch", f"{name} was settled done by OP_QUERY but the folder list does not show it")
+    return Settled(ResultKind.OK, "ok", "op_query+grant_list", value=folders)
 
 
 def grant_many(lk: link.Link, folders: list[str], budget_s: float) -> tuple[Settled, list[dict[str, Any]]]:
@@ -199,7 +219,8 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
             return _finish(settled, "grant", wanted, box.get("outcomes", []), user_words, add=True)
 
         decision = await runner.decide("n3ds_grant_folder", bit=CAP_GRANTS, link_only=True)
-        return await runner.run(session, "n3ds_grant_folder", "grant folder", call, decision=decision, render_with=render)
+        return await runner.run(session, "n3ds_grant_folder", "grant folder", call, decision=decision, render_with=render,
+                                effect="a grant may be under way on the console")
 
     async def n3ds_grant_revoke(session: GateSession, folder: str | None = None, user_words: str = "", all: bool = False) -> ToolResult:  # noqa: A002
         if (bad := _check_words(user_words)) is not None:
@@ -218,7 +239,8 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
             return _finish(settled, "revoke", [target or "all"], box.get("outcomes", []), user_words, add=False)
 
         decision = await runner.decide("n3ds_grant_revoke", bit=CAP_GRANTS, link_only=True)
-        return await runner.run(session, "n3ds_grant_revoke", "revoke grant", call, decision=decision, render_with=render)
+        return await runner.run(session, "n3ds_grant_revoke", "revoke grant", call, decision=decision, render_with=render,
+                                effect="a revoke may be under way on the console")
 
     def _finish(settled: Settled, action: str, folders: list[str], outcomes: list[dict[str, Any]], words: str, *, add: bool) -> ToolResult:
         sent = {o["folder"] for o in outcomes}
@@ -236,10 +258,11 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
                                outcomes=outcomes)
             return ok(f"{action}: {', '.join(sent)}; the console now lists {len(settled.value)} folders", outcomes=outcomes,  # type: ignore[arg-type]
                       folders=settled.value, logged=True)
-        result = _classed(settled, action, outcomes)
-        if result.cls is ResultClass.REFUSED and not sent:
-            return result
-        return result
+        if not written and any(o["result"] == ResultKind.OK.value for o in outcomes):
+            return unknown(Reason.LINK_UNSETTLED, f"{action}: an earlier folder of this call is {'granted' if add else 'revoked'} on the console, but a log line "
+                           "could not be written, so the record of who asked is incomplete. A person must check the console's list.",
+                           outcomes=outcomes)
+        return _classed(settled, action, outcomes)
 
     def _classed(settled: Settled, action: str, outcomes: list[dict[str, Any]]) -> ToolResult:
         from threeds_mcp.server.linkrun import render  # noqa: PLC0415
@@ -253,7 +276,7 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
         decision = await runner.decide("n3ds_grants", bit=CAP_GRANTS, link_only=True)
 
         def call(lk: link.Link, _budget_s: float) -> Settled:
-            return view.refresh(lk)
+            return view.last or view.refresh(lk)  # the runner read the list at this connect already
 
         def render(settled: Settled) -> ToolResult:
             if settled.kind is not ResultKind.OK:
@@ -272,7 +295,7 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
     )
     n3ds_grant_revoke.__doc__ = (
         "Take back a folder grant (or all=true for every one), only when the user asks in chat. `user_words` is the user's "
-        "sentence, quoted as typed. A lost reply is settled with GRANT_LIST within 30 s, else UNKNOWN (latched)."
+        "sentence, quoted as typed. A lost reply is asked with OP_QUERY, then settled with GRANT_LIST within 30 s, else UNKNOWN (latched)."
     )
     return [
         ToolSpec("n3ds_grant_folder", n3ds_grant_folder, Kind.CONSOLE, n3ds_grant_folder.__doc__ or "", budget),
