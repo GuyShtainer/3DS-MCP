@@ -52,7 +52,10 @@ from threeds_mcp.input import input_specs
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.run import ClockStore, RecordError, RunStore
+from threeds_mcp.link.client import default_link_target
+from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.screens import Screens, build_screen_specs
+from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
 from threeds_mcp.server.linktools import build_link_tools
@@ -221,6 +224,7 @@ def build_wiring(
     memory = MemoryTransport(client)
     probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
     wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
+    stream_hub = StreamHub(default_link_target)
     wiring.specs = [
         *input_specs(),
         *build_gdb_tools(console, client, hush_check=service.check_hush),
@@ -228,8 +232,9 @@ def build_wiring(
         *build_file_tools(console, files),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
-        *build_screen_specs(screens, console, routes=routes),
+        *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_link_tools(routes),
+        *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]
     wiring.extras.append(lambda: _files_status(files))
@@ -295,6 +300,12 @@ def _on_gdb_event(console: Console, manifests: ManifestRegistry, link: LinkWatch
 def _manifest_status(manifests: ManifestRegistry) -> dict[str, Any]:
     manifests.reload()  # status re-reads the manifests (W1: the registry reloads on accept; status shows the disk)
     return {"manifests": manifests.describe()}
+
+
+def _record_root(console: Console) -> Any:
+    """Where recordings and contact sheets go: the open run's folder, else ``<state dir>/records``."""
+    run = console.run.current()
+    return state_dir() / run.folder if run is not None else state_dir() / "records"
 
 
 def _files_status(files: SdFiles) -> dict[str, Any]:

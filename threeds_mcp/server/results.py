@@ -64,6 +64,9 @@ class Reason(str, Enum):
     MENU_UNPROVEN = "menu_unproven"  # Phase 2: the Rosalina menu may be open (deferred state) and this input is not allowed
     MENU_COMBO = "menu_combo"  # an input would hold (or cannot rule out) the Rosalina menu combo
     PATH_POLICY = "path_policy"  # a file path outside what the policy allows
+    STREAM_RUNNING = "stream_running"  # a stream is already running (or the other kind runs): the two never run together
+    NTR_RUNNING = "ntr_running"
+    NO_STREAM = "no_stream"  # no stream is running to read
     HEALTH_DUE = "health_due"  # the console link was lost: n3ds_ir_health or n3ds_screenshot must pass first
     # Phase 2 (PLAN 5.0): each lane's codes, merged here by the main loop
     TEMPLATE_MISMATCH = "template_mismatch"
