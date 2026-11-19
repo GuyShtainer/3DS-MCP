@@ -717,7 +717,10 @@ uint32_t link_hold_mask(const LinkState *l, uint32_t now_ms, int input_or_debugg
     if (l->bulk_running) {
         m |= HOLD_BULK;
     }
-    if (l->keep_on && !due(now_ms, l->keep_until_ms)) {
+    /* a keep-awake holds only while its time left is in (0, the cap]: every setter caps it, so a larger "left" is a stale
+     * deadline that wrapped (24.8 days past) and must not turn back into a sleep hold */
+    if (l->keep_on && !due(now_ms, l->keep_until_ms) &&
+        (uint32_t)(l->keep_until_ms - now_ms) <= KEEP_AWAKE_MAX_MIN * 60000u) {
         m |= HOLD_KEEP_AWAKE;
     }
     if (l->control_seen && (uint32_t)(now_ms - l->control_last_ms) < CONTROL_RECENT_MS) {

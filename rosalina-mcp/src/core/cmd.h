@@ -161,7 +161,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
 #define CMD_STATUS_LEN 94u
-/* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status clamps to them. */
+/* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status sends 0 for a time left above them (a stale deadline), never the ceiling. */
 #define CMD_STATUS_QUIET_MAX_MS 3600000u
 #define CMD_STATUS_KEEP_MAX_MS 1800000u
 #define CMD_STATUS_RELEASE_MAX_MS 3600000u

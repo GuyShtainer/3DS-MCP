@@ -2,7 +2,9 @@
  * B1 under ThreadSanitizer: the console's two threads as two pthreads. The main thread is mcp_net (sessions, pumps, the
  * Mac's side of the loopbacks); a second thread is mcp_work (cmd_worker_step). Part 1 is the review's scenario made
  * deterministic: the worker is held inside the begin write by the plat_mem hook while mcp_net drops the session and
- * accepts a new command. Part 2 is a stress loop of commands and drops. PC only (make -C rosalina-mcp/host tsan, needs
+ * accepts a new command. Part 2 is a stress loop of commands and drops. M1c-1 (review n4): the worker thread also runs
+ * the SD-free poll (cmd_sd_free_poll, which writes sd_free under the lock), and mcp_net sends STATUS while it does, so
+ * cmd_status reads those fields from the other thread. PC only (make -C rosalina-mcp/host tsan, needs
  * -fsanitize=thread): the lock of plat.h is a real mutex here (MCP_HOST_THREADS).
  */
 #include <pthread.h>
@@ -34,12 +36,19 @@ static uint8_t g_out[8192];
 static atomic_int g_in_begin;
 static atomic_int g_net_done;
 static atomic_int g_stop;
+static atomic_uint g_polls;
+static unsigned g_status_ok;
 
 static void *worker_main(void *arg)
 {
     (void)arg;
     while (!atomic_load(&g_stop)) {
-        if (cmd_worker_step(&g_c) == 0) {
+        int did = cmd_worker_step(&g_c);
+        if (cmd_sd_free_poll(&g_c) != 0) { /* every command marks the card dirty, so the poll runs often */
+            atomic_fetch_add(&g_polls, 1u);
+            did = 1;
+        }
+        if (did == 0) {
             sched_yield();
         }
     }
@@ -96,6 +105,20 @@ static void drop_session(void)
     px_loop_close(g_s.conn);
 }
 
+/* STATUS from mcp_net while the worker thread may be in its poll or a job: the reply must be the 94 bytes, byte 74
+ * either the reading or all ones (never torn: the u64 is copied under the lock). */
+static void send_status(void)
+{
+    uint8_t buf[512];
+    int closed = 0;
+    size_t n;
+    if (mac_feed(&g_m, g_s.conn, PT_STATUS, 0, NULL, 0) != 0 || session_pump(&g_s) != 0) {
+        return;
+    }
+    n = pump_drain(&g_s, &closed, buf, sizeof buf);
+    g_status_ok += (n != 0u) ? 1u : 0u;
+}
+
 /* Pump the session until its reply is there (or 2 s of yields). */
 static int wait_reply(void)
 {
@@ -103,6 +126,9 @@ static int wait_reply(void)
     int closed = 0;
     for (spins = 0; spins < 2000000u; spins++) {
         (void)pump_drain(&g_s, &closed, g_out, sizeof g_out);
+        if (spins % 64u == 0u) {
+            send_status();
+        }
         if (closed) {
             return -1;
         }
@@ -140,6 +166,7 @@ int main(void)
     px.arm_enabled = 1;
     plat_mem_reset();
     plat_mem_mkdirs(JOURNAL_DIR);
+    plat_mem_set_space(4096u, 99999u);
     memset(&g_j, 0, sizeof g_j);
     (void)journal_load(&g_j, 1u);
     cmd_init(&g_c, 1u, 0u, 1024u * 1024u, px.now_ms);
@@ -198,6 +225,8 @@ int main(void)
         done_ok += (st == JOP_DONE_OK) ? 1u : 0u;
         seen_started += (st == JOP_STARTED) ? 1u : 0u;
     }
+    expect(atomic_load(&g_polls) > 1u, "the worker thread ran the SD-free poll more than once");
+    expect(g_status_ok > 0u, "STATUS was answered while the worker polled");
     expect(seen_started == 0u, "no command left started");
     expect(done_ok == px.arm_calls, "nothing ran twice: done lines equal plat_arm calls");
     if (g_failed != 0) {

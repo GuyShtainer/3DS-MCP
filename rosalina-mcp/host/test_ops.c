@@ -487,15 +487,14 @@ static void test_status94(void)
     g_c.link.release_until_ms = base + 90000u;
     plat_unlock();
     expect(status94(&p) && rd_u32(p + 90) == 90000u, "release left at 90");
-    /* a timer that could leave its column is clamped, never sent over */
+    /* a time left above the ceiling can only be a stale deadline (24.8 days past): it reads 0, never the ceiling */
     plat_lock();
     g_c.link.quiet_until_ms = base + 0x7FFFFFFFu;
     g_c.link.keep_until_ms = base + 0x7FFFFFFFu;
     g_c.link.release_until_ms = base + 0x7FFFFFFFu;
     plat_unlock();
-    expect(status94(&p) && rd_u32(p + 82) == CMD_STATUS_QUIET_MAX_MS && rd_u32(p + 86) == CMD_STATUS_KEEP_MAX_MS &&
-               rd_u32(p + 90) == CMD_STATUS_RELEASE_MAX_MS && status_in_values(p),
-           "over-range timers are clamped to their Values column");
+    expect(status94(&p) && rd_u32(p + 82) == 0u && rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u && status_in_values(p),
+           "over-range (stale, wrapped) timers read 0, not the ceiling");
     plat_lock();
     g_c.link.quiet_until_ms = base - 5u;
     g_c.link.keep_until_ms = base - 0x70000000u;
@@ -518,7 +517,40 @@ static void test_status94(void)
     plat_unlock();
     vn = load_vec("status_ok_94.hex", vec, sizeof vec);
     expect(vn == 94u && vec[72] == 0x4Au && vec[73] == 1u, "status_ok_94.hex holds 94 bytes, the glue's battery in 72 and 73");
-    expect(status94(&p) && vn == 94u && memcmp(p + 74, vec + 74, 20u) == 0, "bytes 74..93 equal status_ok_94.hex");
+    /* bytes 0..71 too: put the fake in the vector's state. Three inputs the host cannot set are checked on their own
+     * and then taken from the vector: the build number (a compile-time define, 1 on the host), the wall clock at 12..15
+     * and the battery pair at 72, 73 (the M2 glue's, "not read" here). */
+    plat_lock();
+    g_c.journal = NULL;
+    g_c.boot_count = 7u;
+    g_c.journal_line = 40u;
+    g_c.sys_floor = 500u;
+    g_c.link_start_ms = px.now_ms - 100000u;
+    g_c.state_flags = 0u;
+    g_c.last_error = 0u;
+    g_c.job.active = 1;
+    g_c.job.kind = 3u;
+    g_c.job.done = 4096u;
+    g_c.job.total = 8192u;
+    g_c.job.call_start_ms = px.now_ms - 5000u;
+    plat_unlock();
+    px.free_bytes[PLAT_REGION_SYSTEM] = 1000u;
+    px.free_bytes[PLAT_REGION_BASE] = 2000u;
+    px.free_bytes[PLAT_REGION_APPLICATION] = 3000u;
+    px.rnd_source = 1u;
+    px.ticks = 0x0807060504030201ull;
+    if (status94(&p)) {
+        uint8_t got[94];
+        memcpy(got, p, sizeof got);
+        expect(rd_u16(got) == (uint16_t)MCP_BUILD_NUMBER && got[72] == 0xFFu && got[73] == 0xFFu,
+               "build number and the unread battery pair are the host's");
+        memcpy(got, vec, 2u);
+        memcpy(got + 12, vec + 12, 4u);
+        memcpy(got + 72, vec + 72, 2u);
+        expect(vn == 94u && memcmp(got, vec, 94u) == 0, "all 94 bytes equal status_ok_94.hex (build, clock, battery taken from it)");
+    } else {
+        expect(0, "STATUS for the whole-vector check");
+    }
 }
 
 /* No job runs while the worker is in one: the last reading stays (PROTOCOL.md 8.1 "Where the readings come from"). */

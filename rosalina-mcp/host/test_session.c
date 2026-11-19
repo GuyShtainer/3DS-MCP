@@ -443,8 +443,24 @@ static void test_timing_and_io(void)
     }
 }
 
+/* A keep-awake 25 days past its deadline gives no hold (the 32-bit difference wraps positive after 24.8 days). */
+static void test_hold_stale_keep_awake(void)
+{
+    LinkState l;
+    uint32_t now = 5000u;
+    uint32_t day = 86400000u;
+    memset(&l, 0, sizeof l);
+    l.keep_on = 1;
+    l.keep_until_ms = now + 60000u;
+    expect(link_hold_mask(&l, now, 0) == HOLD_KEEP_AWAKE, "stale: a live keep-awake holds");
+    expect(link_hold_mask(&l, now + 60001u, 0) == 0u, "stale: just past, no hold");
+    expect(link_hold_mask(&l, now + 25u * day, 0) == 0u, "keep-awake 25 days past its deadline gives no hold");
+    expect(link_hold_mask(&l, now + 49u * day, 0) == 0u, "keep-awake 49 days past gives no hold");
+}
+
 int main(void)
 {
+    test_hold_stale_keep_awake();
     test_vectors();
     test_vector_roundtrip();
     test_hello_auth_refusals();
