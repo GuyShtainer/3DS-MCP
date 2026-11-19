@@ -71,11 +71,17 @@ fi
 case "$dev" in *[!A-Za-z0-9]*) echo "wifi_cut: odd device name" >&2; exit 2 ;; esac
 
 # One cut at a time. The lock is one bare mkdir (atomic), taken before anything else is read, so two starts at the same
-# moment cannot both pass. A lock that exists is refused unless its pid is dead (stale): then it is removed and the mkdir
-# is tried once more. A lock with no pid yet is a start in progress: refused.
+# moment cannot both pass. A lock that exists is refused unless its pid is dead (stale). A stale lock is reaped only
+# under a second mkdir ("$lock.reap"), and the pid is read again inside it: if it is still the same dead pid the lock is
+# removed and the mkdir tried once more, else another start got there first and this one is refused. A lock with no pid
+# is a start in progress, or one killed half-way: refused, with the folder to remove by hand named.
 owned=0
+reaping=0
 # shellcheck disable=SC2329  # run by the EXIT trap below
-release() { if [ "$owned" -eq 1 ]; then rm -rf "${lock:?}"; fi; }
+release() {
+  if [ "$owned" -eq 1 ]; then rm -rf "${lock:?}"; fi
+  if [ "$reaping" -eq 1 ]; then rmdir "${lock:?}.reap" 2>/dev/null || :; fi
+}
 trap release EXIT
 trap 'exit 1' HUP INT TERM
 if ! mkdir "$lock" 2>/dev/null; then
@@ -83,8 +89,22 @@ if ! mkdir "$lock" 2>/dev/null; then
   case "$pid" in
     *[!0-9]*) pid="" ;;
   esac
-  if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then
-    echo "wifi_cut: another cut is running (lock $lock, pid ${pid:-unknown}); refusing" >&2
+  if [ -z "$pid" ]; then
+    echo "wifi_cut: a lock without a pid exists (lock $lock); refusing. If no cut is running, remove it by hand: rm -rf $lock" >&2
+    exit 2
+  fi
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "wifi_cut: another cut is running (lock $lock, pid $pid); refusing" >&2
+    exit 2
+  fi
+  if ! mkdir "$lock.reap" 2>/dev/null; then
+    echo "wifi_cut: another start is clearing the stale lock $lock; refusing (if none is, remove it by hand: rmdir $lock.reap)" >&2
+    exit 2
+  fi
+  reaping=1
+  again=$(cat "$lock/pid" 2>/dev/null) || again=""
+  if [ "$again" != "$pid" ]; then
+    echo "wifi_cut: another cut is running (lock $lock changed while clearing it); refusing" >&2
     exit 2
   fi
   rm -rf "${lock:?}"
@@ -92,6 +112,9 @@ if ! mkdir "$lock" 2>/dev/null; then
     echo "wifi_cut: another cut is running (lock $lock taken at the same moment); refusing" >&2
     exit 2
   fi
+  owned=1
+  rmdir "$lock.reap" 2>/dev/null || :
+  reaping=0
 fi
 owned=1
 echo "$$" >"$lock/pid"
