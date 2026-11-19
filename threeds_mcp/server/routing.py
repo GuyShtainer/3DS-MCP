@@ -16,8 +16,8 @@ link, bit missing              stock with a note (link-only: REFUSED)          R
 route from it and nowhere else, so a refresh or a link loss in the middle of a call cannot move the call to another road. A link
 failure inside a call is that call's result; nothing here re-runs a call on the stock route. The next call decides again.
 
-Detection runs at server start (``refresh``) and again, before the next call's timed window opens, after a link call
-found the connection lost (``mark_lost``). ``describe`` is the ``route`` section of ``n3ds_status``: it reads what was cached
+Detection runs at server start (``refresh``) and again after a link call found the connection lost (``mark_lost``): at the
+start of the next routed call, inside its body, before the tool reads its budget; never inside a settle window or a reply wait. ``describe`` is the ``route`` section of ``n3ds_status``: it reads what was cached
 and never connects.
 """
 

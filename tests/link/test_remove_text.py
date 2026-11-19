@@ -19,7 +19,7 @@ def test_err_reply_after_a_send_does_not_say_nothing_was_sent():
         code = run_remove(out, err, target=target, assume_yes=True,
                           link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
         text = out.getvalue() + err.getvalue()
-        assert code == 2 and "nothing was sent" not in text, text
-        assert "not_paired" in text and "nothing changed on the console" in text and KEY.hex() not in text
+        assert code == 1 and "nothing was sent" not in text, text
+        assert "not_paired" in text and "after the request" in text and "refused" not in text and KEY.hex() not in text
     finally:
         console.stop()

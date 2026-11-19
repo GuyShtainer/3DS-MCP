@@ -12,6 +12,7 @@ from typing import TextIO
 
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
+from threeds_mcp.server import latchfiles
 
 ASK = "Rename the module on the console to rosalina.cxi.off (stock Rosalina from the next boot)? [y/N] "
 
@@ -48,8 +49,17 @@ def run_remove(
         print(f"3ds-mcp rosalina remove: refused ({settled.code}); nothing changed on the console: {settled.message}", file=err)
         return 2
     if settled.kind is ResultKind.FAILED:
-        print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)
+        if settled.proof == "console_reply":
+            print(f"3ds-mcp rosalina remove: the console answered with the code {settled.code} after the request: "
+                  f"{settled.message}", file=err)
+        else:
+            print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)
         return 1
+    try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
+        latchfiles.write_pending(f"rosalina remove: {settled.code}")
+        latched = "the server is latched: clear it with c in the guard window after the check."
+    except OSError as exc:
+        latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
     print(f"3ds-mcp rosalina remove: UNKNOWN ({settled.code}): {settled.message} Check the SD card for "
-          "/luma/sysmodules/rosalina.cxi and rosalina.cxi.off (`3ds-mcp rosalina check --sd <mount>`).", file=err)
+          f"/luma/sysmodules/rosalina.cxi and rosalina.cxi.off (`3ds-mcp rosalina check --sd <mount>`). {latched}", file=err)
     return 1

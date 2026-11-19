@@ -1,6 +1,7 @@
 """How the server finds the fork (PLAN 9.2, D14): one short connect, HELLO, and AUTH when a key is held.
 
-Run it at server start and after a lost connection, never inside a timed window. It opens a connection of its own and
+Run it at server start and after a lost connection: at the start of the next routed call, inside its body, before the
+tool reads its budget; never inside a settle window or a reply wait. It opens a connection of its own and
 closes it again before it returns, so nothing is left holding the control role. The answer is a ``Detection``:
 
 ========================================  ===========  ===========================================================

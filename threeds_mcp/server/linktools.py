@@ -130,7 +130,7 @@ def build_link_tools(
                                 "force=true only if the user agrees.", result.data, result.latch)
         return result
 
-    _LOST_CODES = {"link_lost", "unreachable"}  # FAILED codes of a connection that never opened or went silent
+    _LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}  # FAILED codes of a connection that never opened, went silent, or was closed by the console (N1)
 
     async def _link_command(session: GateSession, tool: str, bit: int, what: str, call: Callable[[link.Link, float], link.Settled], *,
                             lost_after: bool = False) -> ToolResult:

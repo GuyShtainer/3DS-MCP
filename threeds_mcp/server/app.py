@@ -126,7 +126,7 @@ async def _serve_async() -> None:
         LOG.warning("calibration not accepted; staying inert")
         console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
     if wiring.routes is not None and not console.calibration.inert:
-        try:  # PLAN 9.2: look for the fork at server start, never inside a timed window; the answer is cached
+        try:  # PLAN 9.2: look for the fork at server start (later: at the start of the next routed call, before its budget is read; never inside a settle window or a reply wait); the answer is cached
             await anyio.to_thread.run_sync(wiring.routes.refresh)
         except Exception:  # noqa: BLE001 - detection is a convenience: a failure leaves "not detected yet" (stock)
             LOG.exception("route detection failed")

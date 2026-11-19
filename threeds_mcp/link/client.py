@@ -18,7 +18,7 @@ Rules kept here (M1a review):
   hash by default and verifies it; ``ShotResult.authenticated`` says whether the body was covered by a verified hash.
 
 Failure kinds (each a ``LinkError``): ``LinkUnreachable`` (nothing connected: nothing was sent), ``LinkNotPaired``,
-``LinkInert`` and ``LinkBadKey`` (refused before any command), ``LinkLost`` (the connection ended or stalled after a
+``LinkInert`` and ``LinkBadKey`` (refused at connect, before any command; the same ERR after a command frame is a ``ConsoleError``, FAILED), ``LinkLost`` (the connection ended or stalled after a
 command went out), ``LinkProtocolError`` (the peer broke the rules; the connection is closed), ``ConsoleError`` (the console
 answered ``ERR``).
 """
@@ -395,6 +395,9 @@ class LinkClient:
             code, detail = frames.decode_err(frame.payload)
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
+        if phase == "command" and code in (frames.ErrorCode.BAD_AUTH, frames.ErrorCode.NOT_PAIRED, frames.ErrorCode.INERT):
+            self.close()  # PLAN 9.3 / PROTOCOL 5: after a command frame went out the answer is a console reply, not a refusal
+            raise ConsoleError(code, detail, phase)
         if code == frames.ErrorCode.BAD_AUTH:
             self.close()
             raise LinkBadKey("the console refused the key")
@@ -624,11 +627,6 @@ def _unknown(code: str, message: str) -> Settled:
     return Settled(ResultKind.UNKNOWN, code, "none", message)
 
 
-# Errors the console answers, each with the state the PROTOCOL.md section 5 table gives. NOT_PAIRED and INERT mean the link
-# cannot be used at all (REFUSED); a code that is in neither set is not understood, so nothing can be said: UNKNOWN.
-_REFUSING_CODES = frozenset({frames.ErrorCode.NOT_PAIRED, frames.ErrorCode.INERT})
-
-
 def settle_console_error(exc: ConsoleError) -> Settled:
     """Class of an ERR the console sent as the reply to a command (PLAN 9.3 rows 2 and 5): the reply itself proves what
     state the console is in, so FAILED with the console's code. A code this build does not know is UNKNOWN."""
@@ -638,8 +636,6 @@ def settle_console_error(exc: ConsoleError) -> Settled:
         return _unknown(f"error_{exc.code}", f"the console answered an error code this client does not know ({exc.code})")
     if code is frames.ErrorCode.TORN:  # a flag in image headers, never an ERR
         return _unknown("error_torn", "the console answered ERR TORN, which is not an error code")
-    if code in _REFUSING_CODES:
-        return Settled(ResultKind.REFUSED, code.name.lower(), "console_reply", str(exc))
     return Settled(ResultKind.FAILED, code.name.lower(), "console_reply", str(exc))
 
 
@@ -1188,6 +1184,8 @@ class Link:
                     if not lost:
                         return settle_console_error(exc)
                     self.close_role(frames.ROLE_CONTROL)
+                    if exc.code in (frames.ErrorCode.BAD_AUTH, frames.ErrorCode.NOT_PAIRED, frames.ErrorCode.INERT):
+                        return _unknown("reconnect_refused", f"{name} lost its reply and the console can no longer be asked: {exc}")
                     return _unknown("resend_error", f"{name} lost its reply and the resend was answered: {exc}")
                 except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
                     if not lost:
