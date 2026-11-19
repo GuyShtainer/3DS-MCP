@@ -1,7 +1,8 @@
 """The live-screen tools (PLAN 5.4, 5.6, 9.4): ``n3ds_stream_start``, ``n3ds_stream_stop``, ``n3ds_screen``, ``n3ds_watch`` and
 ``n3ds_record``. Thin wrappers over ``StreamHub`` / ``StreamSession`` (``link/stream.py``) and ``link/streamview.py``.
 
-All five are CONSOLE tools (gate order unchanged, PLAN 9.2) and link-only. None is ever UNKNOWN: a stream leaves nothing on the
+Four are CONSOLE tools (gate order unchanged, PLAN 9.2); ``n3ds_stream_stop`` is SAFETY (it only ends activity, so it passes a latch
+like ``n3ds_stop``; ``StreamHub`` serializes it against a start). All are link-only. None is ever UNKNOWN: a stream leaves nothing on the
 console that a lost connection does not undo, and ``n3ds_screen``'s fallback is one read-only SHOT. A dead stream is never turned
 into a picture: ``stream_lost`` / ``stream_stopped`` / ``stale_frame`` are FAILED replies, and ``n3ds_watch`` / ``n3ds_record``
 that the stream ends under are FAILED too (``n3ds_record`` keeps what it wrote, and its manifest says why it is short).
@@ -115,13 +116,14 @@ def build_stream_specs(
         settled = await anyio.to_thread.run_sync(hub.stop)
         return _result(settled, "stream stop") if settled.kind is not link.ResultKind.OK else ok("the stream is stopped")
 
-    async def _shot(which: tuple[str, ...]) -> tuple[link.Settled, dict[str, Pixels]]:
+    async def _shot(which: tuple[str, ...]) -> ToolResult | tuple[link.Settled, dict[str, Pixels]]:
+        """One SHOT, or the ``ToolResult`` that says why it cannot be taken (the route's own refusal, reason kept)."""
         decision = await routes.resolve("auto", bit=CAP_RAW_SHOT, link_only=True, tool="n3ds_screen")
         if decision.refusal is not None:
-            return link.Settled(link.ResultKind.REFUSED, "no_route", "nothing_sent", decision.refusal.text), {}
+            return decision.refusal
         target = (link_target or link.default_link_target)()
         if target is None:
-            return link.Settled(link.ResultKind.REFUSED, "not_paired", "nothing_sent", "no link key is stored; pair first"), {}
+            return refused(Reason.LINK_NOT_PAIRED, "screen (no stream, SHOT): no link key is stored; pair first")
         wanted = sum(SCREENS[name] for name in which)
 
         def run() -> link.Settled:
@@ -143,7 +145,10 @@ def build_stream_specs(
         names = ("top", "bottom") if which == "both" else (which,)
         current = hub.session
         if current is None or current.state == "idle":
-            settled, pixels = await _shot(names)
+            shot = await _shot(names)
+            if isinstance(shot, ToolResult):
+                return shot
+            settled, pixels = shot
             if settled.kind is not link.ResultKind.OK:
                 _note_loss(settled)
                 return _result(settled, "screen (no stream, SHOT)")
@@ -189,6 +194,15 @@ def build_stream_specs(
         _note_loss(settled)
         return _result(settled, "stream")
 
+    def _start_check(current: Any) -> ToolResult | None:
+        """The reply when the window cannot start on a fresh picture: the newest frame older than the stale limit is FAILED
+        ``stale_frame`` (PLAN 5.6). No frame yet is fine: the window waits for the first one."""
+        settled = current.screen(None, 0.0, False)
+        if settled.kind is link.ResultKind.OK or settled.code == "no_frame":
+            return None
+        _note_loss(settled)
+        return _result(settled, "stream")
+
     def _base(current: Any) -> list[Any]:
         """The newest real frame already in the ring, so a window starts with the picture that is on screen."""
         ring = current.records()
@@ -212,6 +226,8 @@ def build_stream_specs(
         assert current is not None
 
         def run() -> tuple[str, list[Any], ToolResult | None, Pixels | None, list[streamview.Segment]]:
+            if (old := _start_check(current)) is not None:
+                return "start_stale", [], old, None, []
             records = _base(current)
             state = streamview.follow(current, float(seconds), records.append)
             if state != "done":
@@ -221,12 +237,18 @@ def build_stream_specs(
                 return state, records, failed(Reason.LINK_ERROR, f"watch: the stream held no {screen} frame in the window", code="no_frame"), None, []
             chosen = streamview.pick(held, max_frames)
             try:
-                cells = [(screen, seg.record.pixels()[screen]) for seg in chosen]
+                cells = [(screen, seg.record.pixels((screen,))[screen]) for seg in chosen]
             except (jpegdec.JpegError, ValueError) as exc:
                 return state, records, failed(Reason.LINK_ERROR, f"watch: a frame does not decode: {exc}", code="bad_jpeg"), None, []
             return state, records, None, streamview.contact_sheet(cells), chosen
 
         state, records, problem, sheet, chosen = await anyio.to_thread.run_sync(run)
+        if state == "start_stale":
+            assert problem is not None
+            return problem
+        if state == "stale":
+            return failed(Reason.LINK_ERROR, f"watch: no record came for over {current.stale_s:g} s; the window is not passed off as a "
+                          f"full one, no sheet. {sum(r.kind == 'real' for r in records)} frames had come", code="stale_frame")  # fmt: skip
         if state != "done":
             settled = current.screen(None, 0.0)
             _note_loss(settled)
@@ -274,6 +296,8 @@ def build_stream_specs(
 
         def run() -> tuple[str, str]:
             try:
+                if (old := _start_check(current)) is not None:
+                    return "stale", old.text or "the newest frame is stale"
                 for record in _base(current):
                     writer.add(record)
                 return streamview.follow(current, float(seconds), writer.add), ""
@@ -291,14 +315,16 @@ def build_stream_specs(
             return failed(Reason.INTERNAL, f"record: the manifest could not be written: {exc}", **counts)
         if state == "done":
             return ok(f"recorded {writer.real} frames and {writer.same} same records to {writer.folder}", **counts)
-        if state in ("lost", "stopped"):
+        if state == "lost":
             _note_loss(link.Settled(link.ResultKind.FAILED, "stream_lost", "stream", ""))
-        return failed(Reason.LINK_ERROR, f"record: ended early ({state}{': ' + cause if cause else ''}); what was written is in "
-                      f"{writer.folder}", code=f"stream_{state}" if state in ("lost", "stopped", "idle") else state, **counts)  # fmt: skip
+        reason = Reason.INTERNAL if state == "write_failed" else Reason.LINK_ERROR
+        code = {"stale": "stale_frame", "lost": "stream_lost", "stopped": "stream_stopped", "idle": "stream_idle"}.get(state, state)
+        return failed(reason, f"record: ended early ({state}{': ' + cause if cause else ''}); what was written is in "
+                      f"{writer.folder}", code=code, **counts)  # fmt: skip
 
     return [
-        ToolSpec("n3ds_stream_start", n3ds_stream_start, Kind.CONSOLE, n3ds_stream_start.__doc__ or "", ToolBudget.of(30.0)),
-        ToolSpec("n3ds_stream_stop", n3ds_stream_stop, Kind.CONSOLE, n3ds_stream_stop.__doc__ or "", ToolBudget.of(15.0)),
+        ToolSpec("n3ds_stream_start", n3ds_stream_start, Kind.CONSOLE, n3ds_stream_start.__doc__ or "", ToolBudget.of(60.0)),
+        ToolSpec("n3ds_stream_stop", n3ds_stream_stop, Kind.SAFETY, n3ds_stream_stop.__doc__ or "", ToolBudget.of(15.0)),
         ToolSpec("n3ds_screen", n3ds_screen, Kind.CONSOLE, n3ds_screen.__doc__ or "", ToolBudget.of(30.0)),
         ToolSpec("n3ds_watch", n3ds_watch, Kind.CONSOLE, n3ds_watch.__doc__ or "", _watch_budget),
         ToolSpec("n3ds_record", n3ds_record, Kind.CONSOLE, n3ds_record.__doc__ or "", _record_budget),
