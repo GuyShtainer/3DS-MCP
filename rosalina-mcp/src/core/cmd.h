@@ -106,6 +106,12 @@ typedef struct CmdCtx {
     uint32_t pend_order;
     uint32_t test_job_secs; /* host fault switch --hash-s: when not 0, every SELFTEST fake job lasts this long */
     CmdJob job;
+    /* M1c-1: the SD free reading STATUS byte 74 sends (all ones = not read). Written by cmd_sd_free_poll (the worker),
+     * read by cmd_status (mcp_net): both under plat_lock. The rest is the worker's bookkeeping for when to read again. */
+    uint64_t sd_free;
+    uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
+    int sd_polled;         /* 0 until the first reading (link start) */
+    int sd_dirty;          /* a command finished since the last reading: the card may have changed */
     CmdPend pend[CMD_PEND_MAX];
     uint8_t strip[CMD_STRIP_BYTES];
 } CmdCtx;
@@ -117,7 +123,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
 int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 
 /* STATUS reply layout (PROTOCOL.md section 8 names the fields and their order; this build carries the ones that exist,
- * little-endian, 72 bytes). A later slice that adds a field must say where in this table it goes.
+ * little-endian, 94 bytes since M1c-1: bytes 0..71 below, then 72..93 as the table that follows says). A later slice that adds a field must say where in this table it goes.
  *   0 u16 fork build   2 u8 Luma major   3 u8 Luma minor   4 [4] Luma commit   8 u32 link uptime s
  *  12 u32 console clock s (since 2000)   16 u64 tick counter   24 u16 state flags   26 u32 boot count
  *  30 u32 journal line   34 u32 free SYSTEM   38 u32 free BASE   42 u32 free APPLICATION (all saturate at 2^32-1)
@@ -125,7 +131,8 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *  (M1b-2: 26 and 30 come from the attached journal when there is one; 50..68 from CmdCtx.job)
  *  69 u8 random source (0 PS, 1 fallback)   70 u16 last error code
  *
- * PROTOCOL.md v3.3 section 8.1 fixes the bytes from 72 on (not sent by this build; it still sends 72). APPEND-ONLY: a
+ * PROTOCOL.md v3.3 section 8.1 fixes the bytes from 72 on. This build (M1c-1) sends bytes 0..93 (CMD_STATUS_LEN 94):
+ * 72 and 73 as nr until the M2 glue fills them, 74 and 82..93 from the core; bytes 94 and up are not sent yet. APPEND-ONLY: a
  * field keeps its offset for good, a new one goes after byte 118 with a plan note. "nr" = the "not read" value, which
  * the console sends for a reading it does not have, could not take, or cannot place in range. Whole table: 119 bytes.
  *  72 u8  battery percent 0..100           nr 0xFF                M2 glue (mcu)
@@ -153,7 +160,16 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * From byte 72 on, an out-of-range value is read as nr plus an anomaly, never a violation (PROTOCOL.md 8.1, v3.3
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
-#define CMD_STATUS_LEN 72u
+#define CMD_STATUS_LEN 94u
+/* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status clamps to them. */
+#define CMD_STATUS_QUIET_MAX_MS 3600000u
+#define CMD_STATUS_KEEP_MAX_MS 1800000u
+#define CMD_STATUS_RELEASE_MAX_MS 3600000u
+#define CMD_SD_POLL_MS 5000u
+/* Worker side (mcp_work and the fake's worker call it every pass). Reads plat_fs_free_space when no job runs and: it is
+ * the first call (link start), or a command finished since the last reading, or 5 s passed. The call is made outside the
+ * lock; the store is under it. A failed read stores all ones. Returns 1 when it took a reading. */
+int cmd_sd_free_poll(CmdCtx *c);
 
 int cmd_ping(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload);

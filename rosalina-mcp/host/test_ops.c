@@ -398,6 +398,153 @@ static void test_vectors_m1b(void)
                rd_u64(p + 9) == 4194304u && rd_u16(p + 17) == 2u, "PROGRESS: kind, done, total, seconds");
 }
 
+/* ---- M1c-1: the 94-byte STATUS (PROTOCOL.md 8.1) ---------------------------------------------------------------------- */
+
+#define SD_NR (~(uint64_t)0)
+
+/* Every value of bytes 72..93 inside its "Values" column or exactly "not read" (R-S4). */
+static int status_in_values(const uint8_t *p)
+{
+    uint32_t q = rd_u32(p + 82), k = rd_u32(p + 86), r = rd_u32(p + 90);
+    return p[72] == 0xFFu && p[73] == 0xFFu && q <= CMD_STATUS_QUIET_MAX_MS && k <= CMD_STATUS_KEEP_MAX_MS &&
+           r <= CMD_STATUS_RELEASE_MAX_MS;
+}
+
+static int status94(const uint8_t **p)
+{
+    int closed;
+    int n = xchg(0, PT_STATUS, NULL, 0, &closed);
+    if (n != 1 || g_f[0].h.type != PT_OK || g_f[0].h.len != CMD_STATUS_LEN) {
+        return 0;
+    }
+    *p = g_f[0].p;
+    return 1;
+}
+
+static void test_status94(void)
+{
+    static uint8_t vec[128];
+    const uint8_t *p = NULL;
+    uint8_t id[16];
+    uint8_t pl[17];
+    uint8_t one = 1;
+    uint8_t q[4];
+    size_t vn;
+    uint32_t base;
+    int closed;
+    world(1);
+    plat_mem_set_space(12345u, 99999u);
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "M1c-1: control");
+    expect(CMD_STATUS_LEN == 94u, "CMD_STATUS_LEN is 94");
+    expect(status94(&p) && p[72] == 0xFFu && p[73] == 0xFFu && rd_u64(p + 74) == SD_NR && rd_u32(p + 82) == 0u &&
+               rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u && status_in_values(p),
+           "before the first poll: 72, 73 and 74 are not read, the timers 0");
+    expect(cmd_sd_free_poll(&g_c) == 1, "the first poll (link start) reads the card");
+    expect(status94(&p) && rd_u64(p + 74) == 12345u && status_in_values(p), "SD free at 74 after the poll");
+    plat_mem_set_space(777u, 99999u);
+    expect(cmd_sd_free_poll(&g_c) == 0 && status94(&p) && rd_u64(p + 74) == 12345u, "no new reading inside 5 s");
+    px.now_ms += CMD_SD_POLL_MS - 1u;
+    expect(cmd_sd_free_poll(&g_c) == 0, "4.999 s: still no reading");
+    px.now_ms += 1u;
+    expect(cmd_sd_free_poll(&g_c) == 1 && status94(&p) && rd_u64(p + 74) == 777u, "every 5 s with no job");
+    /* a failed read stores all ones, never the older value */
+    plat_mem_set_space(888u, 99999u);
+    px.now_ms += CMD_SD_POLL_MS;
+    plat_mem_fail_once(plat_mem_calls());
+    expect(cmd_sd_free_poll(&g_c) == 1 && status94(&p) && rd_u64(p + 74) == SD_NR, "a failed SD read: all ones");
+    px.now_ms += CMD_SD_POLL_MS;
+    expect(cmd_sd_free_poll(&g_c) == 1 && status94(&p) && rd_u64(p + 74) == 888u, "the next good read replaces it");
+    /* after each command that changed the card */
+    plat_mem_set_space(999u, 99999u);
+    mkid(id, 40);
+    expect(send_only(0, CMD_T_ARM, pl, with_id(pl, id, &one, 1u)) == 0, "ARM accepted");
+    work();
+    expect(collect(0, &closed) == 1, "ARM answered");
+    expect(cmd_sd_free_poll(&g_c) == 1 && status94(&p) && rd_u64(p + 74) == 999u, "read again at once after a command");
+    expect(cmd_sd_free_poll(&g_c) == 0, "and only once");
+    /* the three timers at 82, 86 and 90 */
+    wr_u32(q, 1000u);
+    expect(xchg(0, CMD_T_QUIET, q, 4u, &closed) == 1 && g_f[0].h.type == PT_OK, "QUIET 1000 ms");
+    expect(status94(&p) && rd_u32(p + 82) == 1000u && rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u, "quiet left at 82");
+    px.now_ms += 400u;
+    expect(status94(&p) && rd_u32(p + 82) == 600u, "it counts down");
+    px.now_ms += 700u;
+    expect(status94(&p) && rd_u32(p + 82) == 0u && status_in_values(p), "past the deadline: 0, not a wrapped number");
+    wr_u32(q, CMD_STATUS_QUIET_MAX_MS);
+    expect(xchg(0, CMD_T_QUIET, q, 4u, &closed) == 1 && g_f[0].h.type == PT_OK, "QUIET at its maximum");
+    expect(status94(&p) && rd_u32(p + 82) == CMD_STATUS_QUIET_MAX_MS, "a timer at its maximum is sent whole");
+    q[0] = 2u;
+    q[1] = 0u;
+    expect(xchg(0, CMD_T_KEEP_AWAKE, q, 2u, &closed) == 1 && g_f[0].h.type == PT_OK, "KEEP_AWAKE 2 min");
+    expect(status94(&p) && rd_u32(p + 86) == 120000u, "keep-awake left at 86");
+    q[0] = 30u;
+    expect(xchg(0, CMD_T_KEEP_AWAKE, q, 2u, &closed) == 1 && status94(&p) && rd_u32(p + 86) == CMD_STATUS_KEEP_MAX_MS,
+           "keep-awake at its maximum, 1,800,000");
+    /* the release timer is set by NET_RELEASE after the link goes; here the field is set the way the worker sets it */
+    base = px.now_ms;
+    plat_lock();
+    g_c.link.release_on = 1;
+    g_c.link.release_until_ms = base + 90000u;
+    plat_unlock();
+    expect(status94(&p) && rd_u32(p + 90) == 90000u, "release left at 90");
+    /* a timer that could leave its column is clamped, never sent over */
+    plat_lock();
+    g_c.link.quiet_until_ms = base + 0x7FFFFFFFu;
+    g_c.link.keep_until_ms = base + 0x7FFFFFFFu;
+    g_c.link.release_until_ms = base + 0x7FFFFFFFu;
+    plat_unlock();
+    expect(status94(&p) && rd_u32(p + 82) == CMD_STATUS_QUIET_MAX_MS && rd_u32(p + 86) == CMD_STATUS_KEEP_MAX_MS &&
+               rd_u32(p + 90) == CMD_STATUS_RELEASE_MAX_MS && status_in_values(p),
+           "over-range timers are clamped to their Values column");
+    plat_lock();
+    g_c.link.quiet_until_ms = base - 5u;
+    g_c.link.keep_until_ms = base - 0x70000000u;
+    g_c.link.release_on = 0;
+    plat_unlock();
+    expect(status94(&p) && rd_u32(p + 82) == 0u && rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u && status_in_values(p),
+           "expired or off timers read 0");
+    /* the hand-written vector: bytes 74..93 equal what the core sends for the same state */
+    plat_mem_set_space(4ull << 30, 8ull << 30);
+    px.now_ms += CMD_SD_POLL_MS;
+    expect(cmd_sd_free_poll(&g_c) == 1, "poll for the vector state");
+    base = px.now_ms;
+    plat_lock();
+    g_c.link.quiet_on = 1;
+    g_c.link.quiet_until_ms = base + 1000u;
+    g_c.link.keep_on = 1;
+    g_c.link.keep_until_ms = base + 2000u;
+    g_c.link.release_on = 1;
+    g_c.link.release_until_ms = base + 3000u;
+    plat_unlock();
+    vn = load_vec("status_ok_94.hex", vec, sizeof vec);
+    expect(vn == 94u && vec[72] == 0x4Au && vec[73] == 1u, "status_ok_94.hex holds 94 bytes, the glue's battery in 72 and 73");
+    expect(status94(&p) && vn == 94u && memcmp(p + 74, vec + 74, 20u) == 0, "bytes 74..93 equal status_ok_94.hex");
+}
+
+/* No job runs while the worker is in one: the last reading stays (PROTOCOL.md 8.1 "Where the readings come from"). */
+static void test_status94_job_keeps_reading(void)
+{
+    const uint8_t *p = NULL;
+    uint8_t id[16];
+    uint8_t pl[32];
+    uint8_t a[5];
+    world(1);
+    plat_mem_set_space(5000u, 99999u);
+    expect(open_role(0, MCP_ROLE_CONTROL) == 0, "job: control");
+    expect(cmd_sd_free_poll(&g_c) == 1, "job: first poll");
+    mkid(id, 41);
+    a[0] = SELFTEST_FAKE_STALL;
+    wr_u32(a + 1, 20u);
+    expect(send_only(0, CMD_T_SELFTEST, pl, with_id(pl, id, a, 5u)) == 0, "job: stall accepted");
+    work();
+    plat_mem_set_space(6000u, 99999u);
+    px.now_ms += 3u * CMD_SD_POLL_MS;
+    expect(cmd_sd_free_poll(&g_c) == 0 && status94(&p) && rd_u64(p + 74) == 5000u, "during a job the reading keeps its value");
+    px.now_ms += 20000u;
+    work();
+    expect(cmd_sd_free_poll(&g_c) == 1 && status94(&p) && rd_u64(p + 74) == 6000u, "after the job it is read again");
+}
+
 static void test_queued_never_runs(void)
 {
     uint8_t id[16];
@@ -842,6 +989,8 @@ int main(void)
     test_drop_while_stalled();
     test_no_journal_refused();
     test_vectors_m1b();
+    test_status94();
+    test_status94_job_keeps_reading();
     test_queued_never_runs();
     test_one_at_a_time();
     test_progress_five_minute_hash();

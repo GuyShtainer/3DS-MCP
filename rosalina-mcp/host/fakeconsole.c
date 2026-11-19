@@ -275,6 +275,9 @@ static int work(const Opts *o)
         }
         did = 1;
     }
+    if (cmd_sd_free_poll(&g_cmd) != 0) { /* link start, every 5 s with no job, after a command (STATUS byte 74) */
+        did = 1;
+    }
     return did;
 }
 

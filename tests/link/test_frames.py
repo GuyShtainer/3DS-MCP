@@ -151,6 +151,19 @@ def test_status_119_vector_decodes_every_field():
     assert status.unread == {"module_headroom"} and not status.anomalies  # byte 104 is never filled
 
 
+def test_status_94_vector_decodes_what_the_console_sends_since_m1c_1():
+    """PROTOCOL 8.1 bytes 0 to 93 (hand written): the Mac decodes the 94 bytes and does not carry the fields past them."""
+    status = frames.decode_status(vector("status_ok_94"))
+    assert len(vector("status_ok_94")) == 94
+    assert (status.build, status.boot_count, status.journal_line, status.call_seconds) == (0x0102, 7, 40, 5)
+    assert (status.battery_pct, status.charging, status.sd_free) == (74, True, 4 << 30)
+    assert (status.quiet_ms_left, status.keep_awake_ms_left, status.release_ms_left) == (1000, 2000, 3000)
+    carried = {"battery_pct", "charging", "sd_free", "quiet_ms_left", "keep_awake_ms_left", "release_ms_left"}
+    assert carried <= status.carried
+    assert not ({"running_title", "cpu_mhz", "module_headroom", "permissions", "stream"} & status.carried)
+    assert status.unread == set() and not status.anomalies
+
+
 def test_byte_104_any_value_but_all_ones_is_an_anomaly_and_never_a_headroom():
     """R2-S1: PROTOCOL 8.1 row 104 is never filled (always 0xFFFFFFFF); a value there is not read as this console's headroom."""
     payload = bytearray(vector("status_ok_119"))

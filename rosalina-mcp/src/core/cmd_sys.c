@@ -25,11 +25,28 @@ int cmd_ping(Session *s, const ProtoHeader *h, const uint8_t *payload)
     return (session_ok(s, NULL, 0) != 0) ? 1 : 0;
 }
 
+/* ms left of a LinkState timer, 0 when off or past, never above its ceiling (PROTOCOL.md 8.1 "Values"). */
+static uint32_t timer_left(int on, uint32_t until_ms, uint32_t now, uint32_t max_ms)
+{
+    int32_t left;
+    if (!on) {
+        return 0u;
+    }
+    left = (int32_t)(until_ms - now);
+    if (left <= 0) {
+        return 0u;
+    }
+    return ((uint32_t)left > max_ms) ? max_ms : (uint32_t)left;
+}
+
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     uint8_t out[CMD_STATUS_LEN];
     const CmdCtx *c;
     CmdJob job;
+    uint64_t sd_free;
+    uint32_t now;
+    uint32_t tm[3] = { 0, 0, 0 };
     uint64_t fr[3] = { 0, 0, 0 };
     unsigned i;
     (void)payload;
@@ -51,6 +68,11 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     }
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
     job = c->job;
+    sd_free = c->sd_free;
+    now = plat_now_ms();
+    tm[0] = timer_left(c->link.quiet_on, c->link.quiet_until_ms, now, CMD_STATUS_QUIET_MAX_MS);
+    tm[1] = timer_left(c->link.keep_on, c->link.keep_until_ms, now, CMD_STATUS_KEEP_MAX_MS);
+    tm[2] = timer_left(c->link.release_on, c->link.release_until_ms, now, CMD_STATUS_RELEASE_MAX_MS);
     plat_unlock();
     memset(out, 0, sizeof out);
     wr_u16(out + 0, (uint16_t)MCP_BUILD_NUMBER);
@@ -79,6 +101,12 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     }
     out[69] = plat_random_source();
     wr_u16(out + 70, c->last_error);
+    out[72] = 0xFFu; /* battery and charging: the M2 glue fills them; until then "not read" */
+    out[73] = 0xFFu;
+    wr_u64(out + 74, sd_free);
+    wr_u32(out + 82, tm[0]);
+    wr_u32(out + 86, tm[1]);
+    wr_u32(out + 90, tm[2]);
     return (session_ok(s, out, sizeof out) != 0) ? 1 : 0;
 }
 
