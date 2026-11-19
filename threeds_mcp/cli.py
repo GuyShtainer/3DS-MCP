@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import socket
 import sys
-import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -27,7 +26,7 @@ from threeds_mcp.config import (
     write_console_config,
 )
 from threeds_mcp.guard import run_guard
-from threeds_mcp.ir import neutral_packet
+from threeds_mcp.ir import send_neutral_sequence
 from threeds_mcp.server.groups import GROUP_NAMES
 
 NEUTRAL_REPEATS = 3
@@ -35,15 +34,10 @@ NEUTRAL_GAP_S = 0.02
 
 
 def send_neutral(host: str, port: int, repeats: int = NEUTRAL_REPEATS) -> int:
-    """Send ``repeats`` neutral packets straight over UDP; return how many were sent."""
-    sent = 0
+    """Send ``repeats`` neutral packets straight over UDP, 20 ms apart, then wait the 50 ms settle (PLAN 4.3); return how
+    many were sent."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        for attempt in range(repeats):
-            sock.sendto(neutral_packet(), (host, port))
-            sent += 1
-            if attempt + 1 < repeats:
-                time.sleep(NEUTRAL_GAP_S)
-    return sent
+        return send_neutral_sequence(lambda packet: sock.sendto(packet, (host, port)), repeats=repeats, gap_s=NEUTRAL_GAP_S)
 
 
 def _build_parser() -> argparse.ArgumentParser:

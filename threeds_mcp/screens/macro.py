@@ -130,6 +130,7 @@ class MacroResult:
     hold_ms: int | None = None
     recovered: bool = False
     slider_up: bool | None = None
+    right_eye_may_exist: bool = False  # link route: the top image is flagged 3d and the right eye was not asked for
     last_shot_match: bool | None = None
     q_ms: float | None = None  # the counted clock sample: offset + A-to-name delay
     counted: bool = False

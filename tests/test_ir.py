@@ -84,3 +84,41 @@ def test_touch_is_clamped_to_the_screen():
 
 def test_opposite_directions_cancel_to_neutral():
     assert build_packet(["CP_UP", "CP_DOWN"]) == NEUTRAL_PACKET
+
+
+def test_send_neutral_sequence_three_packets_with_gaps_and_settle():
+    from threeds_mcp.ir import send_neutral_sequence
+
+    sent: list[bytes] = []
+    naps: list[float] = []
+    send_neutral_sequence(sent.append, sleep=naps.append)
+    assert sent == [NEUTRAL_PACKET] * 3
+    assert naps == [0.02, 0.02, 0.05]
+
+
+def test_send_neutral_sequence_raises_the_send_error_only_after_finishing():
+    from threeds_mcp.ir import send_neutral_sequence
+
+    calls: list[int] = []
+    naps: list[float] = []
+
+    def send(_: bytes) -> None:
+        calls.append(1)
+        raise OSError("down")
+
+    with pytest.raises(OSError):
+        send_neutral_sequence(send, sleep=naps.append)
+    assert len(calls) == 3 and naps[-1] == 0.05
+
+
+def test_stop_input_after_neutral_runs_stop_even_when_the_step_fails():
+    from threeds_mcp.ir import stop_input_after_neutral
+
+    stopped: list[int] = []
+
+    def send(_: bytes) -> None:
+        raise OSError("down")
+
+    with pytest.raises(OSError):
+        stop_input_after_neutral(send, lambda: stopped.append(1), sleep=lambda s: None)
+    assert stopped == [1]

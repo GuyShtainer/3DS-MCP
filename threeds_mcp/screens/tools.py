@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 IMAGE_MODES = ("none", "region", "screen")
 CAP_RAW_SHOT = 1  # PROTOCOL.md section 7 capability bit (not imported from link.detect: that module reaches screens.image)
+RIGHT_EYE_MAY_EXIST = "a right-eye image may exist; ask with right_eye=true"
 DETAIL_IS_A_NUMBER = frozenset({"TOO_BIG", "IO", "AM"})  # codes whose ERR detail is a protocol number (a limit, a result code)
 
 
@@ -185,7 +186,7 @@ def build_screen_specs(
         """The route="link" shot: one raw SHOT on a control connection, converted to RGB. Returns a ``MacroResult`` shaped
         like the macro's, or the ``ToolResult`` that ends the call (REFUSED before anything is sent, FAILED after)."""
         from threeds_mcp.link import client as link_client  # here: link.convert imports screens.image (import cycle)
-        from threeds_mcp.link.frames import SCREEN_BOTTOM, SCREEN_RIGHT_EYE, SCREEN_TOP
+        from threeds_mcp.link.frames import IMAGE_FLAG_3D, SCREEN_BOTTOM, SCREEN_RIGHT_EYE, SCREEN_TOP
 
         target = (link_target or link_client.default_link_target)()
         if target is None:
@@ -224,11 +225,16 @@ def build_screen_specs(
             notes.append("the shot body was not covered by a verified hash (unauthenticated)")
         if shot.late_torn or any(h.torn for h in shot.headers.values()):
             notes.append("the picture may be torn: the screen changed while it was read")
+        may_exist = False
         if right_eye and "top_right" not in shot.pixels:
-            notes.append("no right-eye image: the 3D slider is down")
+            notes.append("no right-eye image: the console reported no separate right-eye buffer")
+        elif not right_eye and which in ("top", "both") and "top" in shot.headers and shot.headers["top"].flags & IMAGE_FLAG_3D:
+            may_exist = True
+            notes.append(RIGHT_EYE_MAY_EXIST)
         return MacroResult(
-            note="; ".join(notes), stem=_stamp(console), provider="link", pixels=dict(shot.pixels), slider_up="top_right" in shot.pixels
-        )
+            note="; ".join(notes), stem=_stamp(console), provider="link", pixels=dict(shot.pixels),
+            slider_up="top_right" in shot.pixels, right_eye_may_exist=may_exist,
+        )  # fmt: skip
 
     async def n3ds_screenshot(
         session: GateSession,
@@ -240,7 +246,11 @@ def build_screen_specs(
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
-        right_eye adds the right-eye image when the 3D slider is up. A shot that cannot prove the menu closed
+        right_eye (default false; you choose per call) adds the right-eye image of the top screen: pass right_eye=true
+        whenever you need stereo 3D, because both eyes are needed to judge a 3D picture. A 3D top image sent without
+        its right eye says "a right-eye image may exist; ask with right_eye=true"; take the shot again with
+        right_eye=true to get it. A right eye costs another 288,000 bytes of transfer (about 1 to 2 s on the link route).
+        A shot that cannot prove the menu closed
         latches the server: clear it with c in the guard window. Without gdb_attach a shot cannot be tied to this
         run, so the files stay on the SD card (the reply's left_on_sd names them); with gdb_attach they are deleted.
         scale (1, 2 or 4) shrinks only the inline copy (a box filter); the full-size PNG stays in the run folder and
@@ -271,6 +281,9 @@ def build_screen_specs(
             result = await screens.capture(session, captures_for(which, right_eye))
         if not result.ok:
             return failure_result(result)
+        if route == "stock" and not right_eye and which in ("top", "both") and result.slider_up and not result.right_eye_may_exist:
+            result.right_eye_may_exist = True  # the stock route saw the right-eye file next to the top one, but was not asked for it
+            result.note = "; ".join(part for part in (result.note, RIGHT_EYE_MAY_EXIST) if part)
         shot = screens.to_shot_result(result)
         if not shot.ok:
             return failed(Reason.INTERNAL, f"{shot.status}: {shot.note}", stem=result.stem)
@@ -291,7 +304,9 @@ def build_screen_specs(
             "by_path_only": by_path,
             "inline_scale": scale,
             "inline_size": {name: sizes[name] for name in inline},
-            "slider_up": result.slider_up,
+            "slider_up": result.slider_up,  # kept until M10; right_eye_sent is the key to read
+            "right_eye_sent": "top_right" in result.pixels,
+            "right_eye_may_exist": result.right_eye_may_exist,
             "closed_check": result.provider,
             "left_on_sd": result.left_on_sd,
         }

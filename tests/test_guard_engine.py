@@ -259,3 +259,15 @@ def test_run_loop_stops_on_the_stop_event(rig):
     stop.set()
     run_loop(rig.engine, KeyHandler(rig.engine), ScriptedKeys(rig.clock, {}), stop, clock=rig.clock)
     assert rig.sent == []
+
+
+def test_shutdown_neutral_sends_the_spaced_step_and_the_settle_wait():
+    from threeds_mcp.guard import GuardEngine
+    from threeds_mcp.ir import NEUTRAL_PACKET
+
+    sent: list[bytes] = []
+    naps: list[float] = []
+    engine = GuardEngine(sent.append, sleep=naps.append)
+    engine.shutdown_neutral()
+    assert sent.count(NEUTRAL_PACKET) >= 6
+    assert naps[-3:] == [0.02, 0.02, 0.05]

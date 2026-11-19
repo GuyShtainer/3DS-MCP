@@ -424,6 +424,13 @@ ARM_REPLY_LEN = 10  # input then debugger: u8 state, i32 code
 REBOOT_FORCE = 0x01
 SELFTEST_FAKE_HASH = 0x10
 SELFTEST_FAKE_STALL = 0x11
+# Debug builds, the 5-byte form (u8 selector + u32 argument; PROTOCOL.md section 3, PLAN 12.1 S1-1 / S1-3)
+SELFTEST_TIMING = 6  # the timing record and the ring, sent as DATA
+SELFTEST_LEVERS = 7  # the send-lever mask (bit 0 s1 64 KB frames, 1 s2 no poll, 2 s3 TCP_NODELAY, 3 s4 SO_SNDBUF)
+SELFTEST_SENDTEST = 8  # a send test of the argument's byte count (at most SENDTEST_MAX), on the bulk connection
+SELFTEST_BURST = 9  # a burst; the argument is packed by ``pack_burst_arg`` (PROVISIONAL until S1-1 fixes the packing)
+SENDTEST_MAX = 8 * 1024 * 1024
+LEVER_MASK_MAX = 0x0F
 ARM_INPUT = 1
 ARM_DEBUGGER = 2
 PROGRESS_STALL_S = 120  # PROTOCOL.md 6.4: one SD or AM call longer than this and the Mac closes and settles
@@ -535,6 +542,24 @@ def encode_keep_awake(minutes: int) -> bytes:
 def encode_selftest(op_id: bytes, selector: int, seconds: int) -> bytes:
     """SELFTEST (fake console and debug builds): op id, selector, ``u32`` seconds."""
     return encode_op_query(op_id) + struct.pack("<BI", selector, seconds)
+
+
+def encode_selftest_small(selector: int, argument: int) -> bytes:
+    """SELFTEST, the 5-byte form (selectors 6 to 9): ``u8`` selector and ``u32`` argument. The console tells it from the
+    21-byte host form by length (PROTOCOL.md section 3)."""
+    if not 6 <= selector <= 9:
+        raise FrameError("the 5-byte SELFTEST form takes selectors 6 to 9")
+    if not 0 <= argument <= 0xFFFFFFFF:
+        raise FrameError("the SELFTEST argument is a u32")
+    return struct.pack("<BI", selector, argument)
+
+
+def pack_burst_arg(screen: int, half: bool, count: int) -> int:
+    """The argument of ``SELFTEST 9``: frame count in bits 0 to 15, half size in bit 16, screen (1 top, 2 bottom) in bits
+    17 to 18. PROVISIONAL: S1-1 owns the packing; a different one there is a one-line change here."""
+    if screen not in (1, 2) or not 1 <= count <= 0xFFFF:
+        raise FrameError("a burst is of the top (1) or the bottom (2) screen and 1 to 65535 frames")
+    return count | (int(half) << 16) | (screen << 17)
 
 
 @dataclass(frozen=True)

@@ -40,8 +40,11 @@ There is NO way to express POWER: the special word is built from a single boolea
 from __future__ import annotations
 
 import math
+import socket
 import struct
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
+from typing import TypeVar
 
 from threeds_mcp.buttons import CPAD_NAMES, CSTICK_NAMES, PAD_BITS, is_button
 
@@ -63,6 +66,7 @@ _IR_ZR_BIT = 1 << 1
 _IR_ZL_BIT = 1 << 2
 _SPECIAL_HOME = 1 << 0
 
+T = TypeVar("T")
 Axis = tuple[float, float]
 TouchPoint = tuple[int, int]
 
@@ -145,6 +149,62 @@ NEUTRAL_PACKET: bytes = pack_words(
 def neutral_packet() -> bytes:
     """Return the full 20-byte neutral packet (nothing pressed, sticks centred)."""
     return NEUTRAL_PACKET
+
+
+NEUTRAL_REPEATS = 3  # PLAN 4.3: neutral input before input stops (the stuck D-pad key of H1a)
+NEUTRAL_GAP_S = 0.02
+NEUTRAL_SETTLE_S = 0.05  # at least: the console's input thread polls every 10 ms
+
+
+def send_neutral_sequence(
+    send: Callable[[bytes], object],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    repeats: int = NEUTRAL_REPEATS,
+    gap_s: float = NEUTRAL_GAP_S,
+    settle_s: float = NEUTRAL_SETTLE_S,
+) -> int:
+    """The neutral step that comes before any input stop the Mac causes (``DISARM``, a guard exit, a sitting step where
+    input is turned off by hand): ``repeats`` neutral packets ``gap_s`` apart, then ``settle_s`` of waiting so the
+    console's input thread has taken the last one. Returns how many packets were sent. A send error does not stop the
+    step (the next packet and the wait still happen) and is raised after it."""
+    sent = 0
+    error: OSError | None = None
+    for attempt in range(repeats):
+        try:
+            send(NEUTRAL_PACKET)
+            sent += 1
+        except OSError as exc:
+            error = error or exc
+        if attempt + 1 < repeats:
+            sleep(gap_s)
+    sleep(settle_s)
+    if error is not None:
+        raise error
+    return sent
+
+
+def stop_input_after_neutral(
+    send: Callable[[bytes], object], stop: Callable[[], T], *, sleep: Callable[[float], None] = time.sleep
+) -> T:
+    """Run the neutral step, then ``stop`` (the ``DISARM`` call, the "now turn input off" line). ``stop`` runs even when
+    the neutral step raised (the error is then raised after it), so no input stop ever happens without the attempt and
+    no failed attempt keeps the stop from happening."""
+    try:
+        send_neutral_sequence(send, sleep=sleep)
+    finally:
+        result = stop()
+    return result
+
+
+def send_neutral_udp(host: str, port: int, *, sleep: Callable[[float], None] = time.sleep) -> int:
+    """``send_neutral_sequence`` straight over UDP to ``host:port``; return how many packets were sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+
+        def send(packet: bytes) -> None:
+            sock.sendto(packet, (host, port))
+
+        return send_neutral_sequence(send, sleep=sleep)
 
 
 def build_packet(

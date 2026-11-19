@@ -2,9 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Mac driver for the screenshot rows of sitting H1a (PLAN section 14): H1a-2, H1a-3, H1a-4, H1a-7, H1a-8, H1a-10.
 
-  rosalina_shots.py shots N [--gap-ms G] [--screens both|top|bottom] [--out DIR]
+  rosalina_shots.py shots N [--gap-ms G] [--screens both|top|bottom] [--out DIR] [--right-eye] [--timing]
+                            [--hold-connection] [--levers MASK [--label TEXT]] [--sendtest BYTES] [--burst SPEC]
                                       N raw shots over the link; one line per shot, then median / p90 / max, failures,
                                       strip count and the still-screen check (all hashes equal). PNGs go to --out.
+                                      --right-eye asks for the right eye too (mask bit 2): both eyes are essential for 3D.
+                                      --timing writes timing.csv (one row per shot, PLAN 5.2's Mac-side columns).
+                                      --hold-connection takes every shot on one connection (H1c-3: held against new).
+                                      --levers sets the send levers (SELFTEST 7, debug builds) before the shots, reads the
+                                      console's timing record (SELFTEST 6) after, and appends this run to levers.csv
+                                      (shot median, shot rate, the SELFTEST 8 rate beside it: H1c-2's keep rule).
+                                      --sendtest sends BYTES of fixed data on a bulk connection (SELFTEST 8), prints the rate.
+                                      --burst COUNT[:top|bottom][:half] runs SELFTEST 9 (H1c-5) with a PING and STATUS every second.
+  rosalina_shots.py neutral           the neutral step (3 packets 20 ms apart, 50 ms wait), then "now turn input off" (PLAN 4.3)
+  rosalina_shots.py keycheck          H1c-13's no-key-held check: two bottom-screen shots 5 s apart, compared
   rosalina_shots.py status            the STATUS fields
   rosalina_shots.py compare A B       pixel-equal, or the count and box of differing pixels (PNG or 24-bit BMP)
 
@@ -14,10 +25,12 @@ The host and the key come from the project's own config readers and are never pr
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import statistics
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -26,7 +39,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from threeds_mcp.config import state_dir  # noqa: E402
+from threeds_mcp.config import ir_port, resolve_host, state_dir  # noqa: E402
+from threeds_mcp.ir import send_neutral_udp  # noqa: E402
 from threeds_mcp.link import client as link_client  # noqa: E402
 from threeds_mcp.link import frames  # noqa: E402
 from threeds_mcp.screens.image import ImageError, Pixels, decode_png, encode_png  # noqa: E402
@@ -34,6 +48,12 @@ from threeds_mcp.screens.image import ImageError, Pixels, decode_png, encode_png
 MEDIAN_LIMIT_MS = 700
 SCREEN_BITS = {"both": frames.SCREEN_TOP | frames.SCREEN_BOTTOM, "top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
 Connect = Callable[[], "link_client.LinkClient"]
+SENDTEST_DEFAULT = 4 * 1024 * 1024
+RIGHT_EYE_HINT = "a right-eye image may exist; ask with right_eye=true (this driver: --right-eye)"
+TIMING_COLUMNS = ("index", "mask", "bytes", "connect_tcp_ms", "hello_auth_ms", "request_to_header_ms", "body_to_end_ms",
+                  "convert_ms", "total_ms", "error")
+LEVERS_COLUMNS = ("label", "mask", "shots_ok", "shots_failed", "shot_median_ms", "shot_bytes", "shot_rate_KBps",
+                  "sendtest_bytes", "sendtest_rate_KBps", "record_file")
 
 
 @dataclass
@@ -49,6 +69,11 @@ class ShotRow:
     headers: dict[str, str] = field(default_factory=dict)
     hashes: dict[str, str] = field(default_factory=dict)
     strip: bool = False
+    right_eye_sent: bool = False
+    right_eye_may_exist: bool = False
+    connect_tcp_ms: float = 0.0
+    hello_auth_ms: float = 0.0
+    phases: dict[str, float] = field(default_factory=dict)
 
 
 def _describe(header: frames.ImageHeader) -> str:
@@ -58,50 +83,275 @@ def _describe(header: frames.ImageHeader) -> str:
     return f"{header.pixels}x{header.lines} stride={header.stride} fmt={header.fmt} flags={flags}"
 
 
-def default_connect() -> Connect:
+def default_connect(role: int = frames.ROLE_CONTROL) -> Connect:
     """A factory of link clients for the stored target; exits with a message when nothing is paired."""
     target = link_client.default_link_target()
     if target is None:
         raise SystemExit("no link key is stored; pair the console first")
-    return lambda: link_client.LinkClient(target.host, target.port, target.key)
+    return lambda: link_client.LinkClient(target.host, target.port, target.key, role=role)
 
 
-def one_shot(connect: Connect, index: int, wanted: int, out: Path | None) -> ShotRow:
-    """Take one shot on a fresh connection; a link error becomes ``error`` on the row."""
+class Held:
+    """One connection reused for every shot (``--hold-connection``); reopened after a link error."""
+
+    def __init__(self, connect: Connect) -> None:
+        self._connect = connect
+        self.link: link_client.LinkClient | None = None
+
+    def get(self) -> tuple[link_client.LinkClient, bool]:
+        """The held link, and whether this call opened it."""
+        if self.link is not None:
+            return self.link, False
+        link = self._connect()
+        link.__enter__()
+        self.link = link
+        return link, True
+
+    def drop(self) -> None:
+        link, self.link = self.link, None
+        if link is not None:
+            link.__exit__(None, None, None)
+
+
+def _take(connect: Connect, wanted: int, held: Held | None) -> tuple[link_client.ShotResult, float, float]:
+    """The shot, with the connect time (TCP, HELLO+AUTH) that belongs to it: zero when a held connection was reused."""
+    if held is None:
+        with connect() as link:
+            tcp, auth = getattr(link, "connect_ms", {}).get("tcp", 0.0), getattr(link, "connect_ms", {}).get("hello_auth", 0.0)
+            return link.shot(wanted), tcp, auth
+    link, opened = held.get()
+    tcp, auth = (getattr(link, "connect_ms", {}).get("tcp", 0.0), getattr(link, "connect_ms", {}).get("hello_auth", 0.0)) if opened else (0.0, 0.0)
+    return link.shot(wanted), tcp, auth
+
+
+def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: Held | None = None) -> ShotRow:
+    """Take one shot (on a fresh connection unless ``held``); a link error becomes ``error`` on the row."""
     start = time.perf_counter()
     try:
-        with connect() as link:
-            shot = link.shot(wanted)
+        shot, tcp, auth = _take(connect, wanted, held)
     except link_client.LinkError as exc:
+        if held is not None:
+            held.drop()
         return ShotRow(index, (time.perf_counter() - start) * 1000, error=f"{type(exc).__name__}: {exc}")
     ms = (time.perf_counter() - start) * 1000
-    row = ShotRow(index, ms, total_bytes=shot.total_bytes, authenticated=shot.authenticated, late_torn=shot.late_torn)
+    row = ShotRow(index, ms, total_bytes=shot.total_bytes, authenticated=shot.authenticated, late_torn=shot.late_torn,
+                  connect_tcp_ms=tcp, hello_auth_ms=auth, phases=dict(getattr(shot, "phases", {})))
     for name, pixels in shot.pixels.items():
         row.hashes[name] = hashlib.sha256(pixels.rgb).hexdigest()
         row.headers[name] = _describe(shot.headers[name])
         if out is not None:
             (out / f"shot{index:03d}_{name}.png").write_bytes(encode_png(pixels))
     row.strip = any(h.flags & frames.IMAGE_FLAG_STRIP for h in shot.headers.values())
+    row.right_eye_sent = "top_right" in shot.pixels
+    top = shot.headers.get("top")
+    row.right_eye_may_exist = bool(not wanted & frames.SCREEN_RIGHT_EYE and top is not None and top.flags & frames.IMAGE_FLAG_3D)
     return row
 
 
-def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path | None) -> list[ShotRow]:
+def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path | None, *, right_eye: bool = False,
+              hold: bool = False) -> list[ShotRow]:
     """``count`` shots, ``gap_ms`` apart (0: back to back), printing one line each."""
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
+    wanted = SCREEN_BITS[screens] | (frames.SCREEN_RIGHT_EYE if right_eye and screens != "bottom" else 0)
+    held = Held(connect) if hold else None
     rows: list[ShotRow] = []
-    for index in range(count):
-        row = one_shot(connect, index, SCREEN_BITS[screens], out)
-        rows.append(row)
-        if row.error:
-            print(f"shot {index:3d} {row.ms:7.1f} ms FAILED {row.error}")
-        else:
-            heads = "; ".join(f"{n}: {h} sha={row.hashes[n][:12]}" for n, h in row.headers.items())
-            print(f"shot {index:3d} {row.ms:7.1f} ms bytes={row.total_bytes} auth={row.authenticated} "
-                  f"late_torn={row.late_torn} | {heads}")
-        if gap_ms and index + 1 < count:
-            time.sleep(gap_ms / 1000)
+    try:
+        for index in range(count):
+            row = one_shot(connect, index, wanted, out, held)
+            rows.append(row)
+            if row.error:
+                print(f"shot {index:3d} {row.ms:7.1f} ms FAILED {row.error}")
+            else:
+                heads = "; ".join(f"{n}: {h} sha={row.hashes[n][:12]}" for n, h in row.headers.items())
+                hint = f" | {RIGHT_EYE_HINT}" if row.right_eye_may_exist else ""
+                print(f"shot {index:3d} {row.ms:7.1f} ms bytes={row.total_bytes} auth={row.authenticated} "
+                      f"late_torn={row.late_torn} right_eye_sent={row.right_eye_sent} | {heads}{hint}")
+            if gap_ms and index + 1 < count:
+                time.sleep(gap_ms / 1000)
+    finally:
+        if held is not None:
+            held.drop()
     return rows
+
+
+def write_timing_csv(path: Path, rows: list[ShotRow], mask: int | None) -> None:
+    """``timing.csv``: one row per shot, the Mac-side columns of PLAN 5.2 (connect, HELLO and AUTH, request to first header,
+    first byte to END, convert) and the lever mask in force (empty when this run did not set one)."""
+    with path.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(TIMING_COLUMNS)
+        for r in rows:
+            writer.writerow([r.index, "" if mask is None else mask, r.total_bytes, f"{r.connect_tcp_ms:.1f}", f"{r.hello_auth_ms:.1f}",
+                             f"{r.phases.get('request_to_header', 0.0):.1f}", f"{r.phases.get('body_to_end', 0.0):.1f}",
+                             f"{r.phases.get('convert', 0.0):.1f}", f"{r.ms:.1f}", r.error])
+
+
+def append_levers_row(path: Path, row: dict[str, object]) -> None:
+    """One row per run in ``levers.csv`` (header written when the file is new)."""
+    new = not path.exists()
+    with path.open("a", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=LEVERS_COLUMNS)
+        if new:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+# ------------------------------------------------------------------------------------------ the debug levers
+def apply_levers(connect: Connect, mask: int) -> bool:
+    """SELFTEST 7: set the send-lever mask (debug builds; kept until the next reboot). False with a message when refused."""
+    if not 0 <= mask <= frames.LEVER_MASK_MAX:
+        print(f"FAIL levers: the mask is 0 to {frames.LEVER_MASK_MAX}")
+        return False
+    try:
+        with connect() as link:
+            link.selftest_small(frames.SELFTEST_LEVERS, mask)
+    except link_client.ConsoleError as exc:
+        print(f"FAIL levers: the console answered {exc.name} (a release build has no SELFTEST)")
+        return False
+    except link_client.LinkError as exc:
+        print(f"FAIL levers: {type(exc).__name__}: {exc}")
+        return False
+    print(f"levers: mask {mask} set (s1={mask & 1} s2={mask >> 1 & 1} s3={mask >> 2 & 1} s4={mask >> 3 & 1})")
+    return True
+
+
+def read_record(connect: Connect, out: Path, label: str) -> str:
+    """SELFTEST 6: the console's timing record and ring, saved raw to ``out``; returns the file name ('' when not read)."""
+    try:
+        with connect() as link:
+            reply = link.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True)
+    except link_client.LinkError as exc:
+        print(f"timing record not read: {type(exc).__name__}: {exc}")
+        return ""
+    name = f"record-{label}.bin"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / name).write_bytes(reply.body)
+    print(f"timing record: {len(reply.body)} bytes saved as {name} (authenticated={reply.authenticated})")
+    return name
+
+
+def run_sendtest(connect_bulk: Connect, size: int) -> float | None:
+    """SELFTEST 8 on a bulk connection: the console sends ``size`` fixed bytes; returns the rate in KB/s (None when it failed)."""
+    if not 1 <= size <= frames.SENDTEST_MAX:
+        print(f"FAIL sendtest: BYTES is 1 to {frames.SENDTEST_MAX}")
+        return None
+    try:
+        with connect_bulk() as link:
+            reply = link.selftest_small(frames.SELFTEST_SENDTEST, size, read_data=True)
+    except link_client.LinkError as exc:
+        print(f"FAIL sendtest: {type(exc).__name__}: {exc}")
+        return None
+    if len(reply.body) != size:
+        print(f"FAIL sendtest: {len(reply.body)} bytes arrived, {size} were asked for")
+        return None
+    rate = size / 1024 / (reply.ms / 1000)
+    print(f"sendtest: {size} bytes in {reply.ms:.0f} ms = {rate:.0f} KB/s (authenticated={reply.authenticated}); "
+          f"this is the line-rate ceiling only, the shots are what the levers are judged on")
+    return rate
+
+
+def parse_burst(spec: str) -> tuple[int, bool, int]:
+    """``COUNT[:top|bottom][:half]`` to (screen, half, count)."""
+    parts = spec.split(":")
+    try:
+        count = int(parts[0])
+    except ValueError as exc:
+        raise ValueError(f"--burst {spec!r}: the first part is the frame count") from exc
+    extra = parts[1:]
+    if any(word not in ("top", "bottom", "half") for word in extra):
+        raise ValueError(f"--burst {spec!r}: after the count only top, bottom and half are known")
+    return (2 if "bottom" in extra else 1), "half" in extra, count
+
+
+def run_burst(connect: Connect, connect_bulk: Connect, spec: str, say: Callable[[str], None] = print) -> bool:
+    """H1c-5: SELFTEST 9 on a bulk connection. While it sends, a PING and a STATUS go out on the control connection every
+    second; each must be answered within 1 s. The operator presses nothing (HOME included) until "burst sent"."""
+    try:
+        screen, half, count = parse_burst(spec)
+        argument = frames.pack_burst_arg(screen, half, count)
+    except (ValueError, frames.FrameError) as exc:
+        say(f"FAIL burst: {exc}")
+        return False
+    slowest = [0.0]
+    answered = [0, 0]  # answered in time, not
+    stop = threading.Event()
+
+    def watch() -> None:
+        try:
+            with connect() as control:
+                while not stop.wait(1.0):
+                    for call in (control.ping, control.status):
+                        began = time.perf_counter()
+                        call()
+                        took = time.perf_counter() - began
+                        slowest[0] = max(slowest[0], took)
+                        answered[0 if took <= 1.0 else 1] += 1
+        except link_client.LinkError as exc:
+            answered[1] += 1
+            say(f"burst watch: the control connection failed: {type(exc).__name__}: {exc}")
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    say("press nothing until the burst is sent (HOME included: the console holds its memory until then)")
+    watcher.start()
+    began = time.perf_counter()
+    try:
+        with connect_bulk() as link:
+            reply = link.selftest_small(frames.SELFTEST_BURST, argument, read_data=True)
+    except link_client.LinkError as exc:
+        stop.set()
+        watcher.join(5)
+        say(f"burst ended with {type(exc).__name__}: {exc}; check STATUS before you press anything")
+        return False
+    stop.set()
+    watcher.join(5)
+    secs = time.perf_counter() - began
+    say("burst sent")
+    say(f"burst: {count} frames asked, {len(reply.body)} bytes in {secs:.1f} s (screen {screen}, {'half' if half else 'full'} size)")
+    in_time = answered[1] == 0
+    say(f"{'PASS' if in_time else 'FAIL'} H1c-5 every PING and STATUS during the send answered within 1 s "
+        f"(slowest {slowest[0] * 1000:.0f} ms, {answered[0]} in time, {answered[1]} late or failed)")
+    return in_time
+
+
+# ------------------------------------------------------------------------------------------ neutral and key check
+def cmd_neutral(host_override: str | None) -> int:
+    """PLAN 4.3: the neutral step, then the line that tells Guy to turn input off. Nothing is sent to the host but the
+    neutral packets (the host and port come from the project's readers and are not printed)."""
+    host = resolve_host(host_override)
+    sent = send_neutral_udp(host, ir_port(host))
+    print(f"neutral step done: {sent} neutral packets 20 ms apart, then 50 ms waited")
+    print("now turn input off")
+    return 0
+
+
+def cmd_keycheck(connect: Connect, out: Path, gap_s: float = 5.0) -> int:
+    """H1c-13's named test: two link shots of the bottom screen ``gap_s`` apart, hands off the console. At HOME a held
+    key moves the cursor by itself between them. In the test app read its key line in the saved pictures instead."""
+    out.mkdir(parents=True, exist_ok=True)
+    pictures: list[Pixels] = []
+    for index in range(2):
+        try:
+            with connect() as link:
+                shot = link.shot(frames.SCREEN_BOTTOM)
+        except link_client.LinkError as exc:
+            print(f"FAIL keycheck: {type(exc).__name__}: {exc}")
+            return 1
+        pictures.append(shot.pixels["bottom"])
+        (out / f"keycheck{index}_bottom.png").write_bytes(encode_png(shot.pixels["bottom"]))
+        if index == 0:
+            time.sleep(gap_s)
+    first, second = pictures
+    if (first.width, first.height) != (second.width, second.height):
+        print("FAIL keycheck: the two pictures differ in size")
+        return 1
+    count, box = diff_pixels(first, second)
+    if count == 0:
+        print("PASS keycheck: the two bottom-screen shots are equal; no key is held (at HOME)")
+        return 0
+    print(f"CHANGED keycheck: {count} pixels differ, box x {box[0]}..{box[2]} y {box[1]}..{box[3]}; at HOME that means the cursor "
+          "moved by itself, so a key is held (look at the two PNGs; in the test app read its key line instead)")
+    return 1
 
 
 def summarize(rows: list[ShotRow]) -> int:
@@ -206,29 +456,82 @@ def cmd_compare(path_a: Path, path_b: Path) -> int:
     return 1
 
 
-def main(argv: list[str] | None = None, connect: Connect | None = None) -> int:
+def main(argv: list[str] | None = None, connect: Connect | None = None, connect_bulk: Connect | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--host", default=None, help="only for `neutral`: the console host (else the project's config)")
     sub = parser.add_subparsers(dest="command", required=True)
     shots = sub.add_parser("shots")
     shots.add_argument("count", type=int)
     shots.add_argument("--gap-ms", type=int, default=0)
     shots.add_argument("--screens", choices=tuple(SCREEN_BITS), default="both")
     shots.add_argument("--out", type=Path, default=None)
+    shots.add_argument("--right-eye", action="store_true", help="ask for the right eye too (screens mask bit 2)")
+    shots.add_argument("--timing", action="store_true", help="write timing.csv into --out")
+    shots.add_argument("--hold-connection", action="store_true", help="every shot on one connection")
+    shots.add_argument("--levers", type=int, default=None, metavar="MASK", help="set the send levers first (SELFTEST 7, debug builds)")
+    shots.add_argument("--label", default=None, help="name of this run in levers.csv (default: lever mask)")
+    shots.add_argument("--sendtest", type=int, default=None, metavar="BYTES", help="then SELFTEST 8 with this many bytes (bulk)")
+    shots.add_argument("--burst", default=None, metavar="SPEC", help="then SELFTEST 9: COUNT[:top|bottom][:half]")
     sub.add_parser("status")
+    sub.add_parser("neutral")
+    key = sub.add_parser("keycheck")
+    key.add_argument("--out", type=Path, default=None)
     comp = sub.add_parser("compare")
     comp.add_argument("a", type=Path)
     comp.add_argument("b", type=Path)
     args = parser.parse_args(argv)
     if args.command == "compare":
         return cmd_compare(args.a, args.b)
+    if args.command == "neutral":
+        return cmd_neutral(args.host)
     connect = connect or default_connect()
     if args.command == "status":
         return cmd_status(connect)
-    if args.count < 1:
-        parser.error("N must be at least 1")
-    out = args.out or state_dir() / "rosalina-shots" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    if args.command == "keycheck":
+        return cmd_keycheck(connect, args.out or _run_folder())
+    if args.count < 0 or (args.count == 0 and args.sendtest is None and args.burst is None):
+        parser.error("N must be at least 1 (0 only with --sendtest or --burst)")
+    out = args.out or _run_folder()
     print(f"pictures: {out}")
-    return summarize(run_shots(connect, args.count, args.gap_ms, args.screens, out))
+    bulk = connect_bulk or (default_connect(frames.ROLE_BULK) if args.sendtest is not None or args.burst is not None else connect)
+    if args.levers is not None and not apply_levers(connect, args.levers):
+        return 1
+    code = 0
+    rows: list[ShotRow] = []
+    if args.count:
+        rows = run_shots(connect, args.count, args.gap_ms, args.screens, out, right_eye=args.right_eye, hold=args.hold_connection)
+        code = summarize(rows)
+        sent = sum(r.right_eye_sent for r in rows if not r.error)
+        asked = "asked" if args.right_eye else "not asked"
+        print(f"right eye ({asked}): sent in {sent} of {sum(not r.error for r in rows)} shots"
+              + (f"; {RIGHT_EYE_HINT}" if not args.right_eye and any(r.right_eye_may_exist for r in rows) else ""))
+        timing_path = out / (f"timing-{args.label}.csv" if args.label else "timing.csv")
+        if args.timing:
+            write_timing_csv(timing_path, rows, args.levers)
+            print(f"timing: {timing_path}")
+    label = args.label or (f"mask{args.levers}" if args.levers is not None else "run")
+    record = read_record(connect, out, label) if args.levers is not None else ""
+    rate = run_sendtest(bulk, args.sendtest) if args.sendtest is not None else None
+    if args.levers is not None and rows:
+        good = [r for r in rows if not r.error]
+        median = statistics.median(r.ms for r in good) if good else 0.0
+        shot_bytes = good[0].total_bytes if good else 0
+        append_levers_row(out / "levers.csv", {
+            "label": label, "mask": args.levers, "shots_ok": len(good), "shots_failed": len(rows) - len(good),
+            "shot_median_ms": f"{median:.1f}", "shot_bytes": shot_bytes,
+            "shot_rate_KBps": f"{shot_bytes / 1024 / (median / 1000):.0f}" if median else "",
+            "sendtest_bytes": args.sendtest or "", "sendtest_rate_KBps": f"{rate:.0f}" if rate else "", "record_file": record,
+        })
+        print(f"levers row appended: {out / 'levers.csv'}")
+    if args.sendtest is not None and rate is None:
+        code = 1
+    if args.burst is not None and not run_burst(connect, bulk, args.burst):
+        code = 1
+    return code
+
+
+def _run_folder() -> Path:
+    return state_dir() / "rosalina-shots" / datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
 if __name__ == "__main__":
