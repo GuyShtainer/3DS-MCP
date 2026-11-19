@@ -49,9 +49,10 @@ MEDIAN_LIMIT_MS = 700
 SCREEN_BITS = {"both": frames.SCREEN_TOP | frames.SCREEN_BOTTOM, "top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
 Connect = Callable[[], "link_client.LinkClient"]
 SENDTEST_DEFAULT = 4 * 1024 * 1024
-RIGHT_EYE_HINT = "a right-eye image may exist; ask with right_eye=true (this driver: --right-eye)"
+RIGHT_EYE_HINT = ("the top screen was in 3D; this shot has the left eye only; ask again with right_eye=true for both eyes "
+                  "(this driver: --right-eye)")
 TIMING_COLUMNS = ("index", "mask", "bytes", "connect_tcp_ms", "hello_auth_ms", "request_to_header_ms", "body_to_end_ms",
-                  "convert_ms", "total_ms", "error")
+                  "convert_ms", "total_ms", "split_gap_ms", "held_at_take", "error")
 LEVERS_COLUMNS = ("label", "mask", "shots_ok", "shots_failed", "shot_median_ms", "shot_bytes", "shot_rate_KBps",
                   "sendtest_bytes", "sendtest_rate_KBps", "record_file")
 
@@ -71,6 +72,8 @@ class ShotRow:
     strip: bool = False
     right_eye_sent: bool = False
     right_eye_may_exist: bool = False
+    split_gap_ms: float | None = None  # split shots only
+    held_at_take: int | None = None  # not on the SHOT wire: empty until the timing record is read
     connect_tcp_ms: float = 0.0
     hello_auth_ms: float = 0.0
     phases: dict[str, float] = field(default_factory=dict)
@@ -143,6 +146,8 @@ def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: 
             (out / f"shot{index:03d}_{name}.png").write_bytes(encode_png(pixels))
     row.strip = any(h.flags & frames.IMAGE_FLAG_STRIP for h in shot.headers.values())
     row.right_eye_sent = "top_right" in shot.pixels
+    row.split_gap_ms = shot.split_gap_ms
+    row.held_at_take = shot.held_at_take
     top = shot.headers.get("top")
     row.right_eye_may_exist = bool(not wanted & frames.SCREEN_RIGHT_EYE and top is not None and top.flags & frames.IMAGE_FLAG_3D)
     return row
@@ -184,7 +189,8 @@ def write_timing_csv(path: Path, rows: list[ShotRow], mask: int | None) -> None:
         for r in rows:
             writer.writerow([r.index, "" if mask is None else mask, r.total_bytes, f"{r.connect_tcp_ms:.1f}", f"{r.hello_auth_ms:.1f}",
                              f"{r.phases.get('request_to_header', 0.0):.1f}", f"{r.phases.get('body_to_end', 0.0):.1f}",
-                             f"{r.phases.get('convert', 0.0):.1f}", f"{r.ms:.1f}", r.error])
+                             f"{r.phases.get('convert', 0.0):.1f}", f"{r.ms:.1f}",
+                             "" if r.split_gap_ms is None else f"{r.split_gap_ms:.3f}", "" if r.held_at_take is None else r.held_at_take, r.error])
 
 
 def append_levers_row(path: Path, row: dict[str, object]) -> None:
@@ -252,7 +258,7 @@ def run_sendtest(connect_bulk: Connect, size: int) -> float | None:
 
 
 def parse_burst(spec: str) -> tuple[int, bool, int]:
-    """``COUNT[:top|bottom][:half]`` to (screen, half, count)."""
+    """``COUNT[:top|bottom][:half]`` to (screen, half, count): screen 0 top, 1 bottom (the numbering of the image headers)."""
     parts = spec.split(":")
     try:
         count = int(parts[0])
@@ -261,7 +267,7 @@ def parse_burst(spec: str) -> tuple[int, bool, int]:
     extra = parts[1:]
     if any(word not in ("top", "bottom", "half") for word in extra):
         raise ValueError(f"--burst {spec!r}: after the count only top, bottom and half are known")
-    return (2 if "bottom" in extra else 1), "half" in extra, count
+    return (1 if "bottom" in extra else 0), "half" in extra, count
 
 
 def run_burst(connect: Connect, connect_bulk: Connect, spec: str, say: Callable[[str], None] = print) -> bool:
@@ -307,7 +313,7 @@ def run_burst(connect: Connect, connect_bulk: Connect, spec: str, say: Callable[
     watcher.join(5)
     secs = time.perf_counter() - began
     say("burst sent")
-    say(f"burst: {count} frames asked, {len(reply.body)} bytes in {secs:.1f} s (screen {screen}, {'half' if half else 'full'} size)")
+    say(f"burst: {count} frames asked, {len(reply.body)} bytes in {secs:.1f} s (screen {'bottom' if screen else 'top'}, {'half' if half else 'full'} size)")
     in_time = answered[1] == 0
     say(f"{'PASS' if in_time else 'FAIL'} H1c-5 every PING and STATUS during the send answered within 1 s "
         f"(slowest {slowest[0] * 1000:.0f} ms, {answered[0]} in time, {answered[1]} late or failed)")

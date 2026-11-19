@@ -167,6 +167,16 @@ class ShotResult:
     total_bytes: int = 0
     notes: list[str] = field(default_factory=list)
     phases: dict[str, float] = field(default_factory=dict)  # Mac-side milliseconds: request_to_header, body_to_end, convert
+    held_at_take: int | None = None  # the console's total held when the arena was taken; not on the SHOT wire, so None until the timing record is read
+
+    @property
+    def split_gap_ms(self) -> float | None:
+        """Milliseconds between the first and the last capture of a ``split`` shot (the ticks of the headers, 268.111 MHz
+        ARM11 clock); None when the shot is not split. 0.0 for a single screen."""
+        if not self.headers or not all(h.flags & frames.IMAGE_FLAG_SPLIT for h in self.headers.values()):
+            return None
+        ticks = [h.tick for h in self.headers.values()]
+        return (max(ticks) - min(ticks)) * 1000.0 / frames.TICKS_PER_SECOND
 
 
 @dataclass(frozen=True)
@@ -655,13 +665,16 @@ class LinkClient:
             2: bool(screens & frames.SCREEN_RIGHT_EYE),
         }
         headers: list[ImageHeader] = []
-        seen = -1
+        seen: set[int] = set()
+        last = -1
+        split = False
         for start in range(0, len(payload), frames.IMAGE_HEADER_LEN):
             header = frames.decode_image_header(payload[start : start + frames.IMAGE_HEADER_LEN])
             bpp = frames.FORMAT_BYTES.get(header.fmt)
+            split = split or bool(header.flags & frames.IMAGE_FLAG_SPLIT)
             if (
                 not asked.get(header.screen)
-                or header.screen <= seen
+                or header.screen in seen  # a screen is never given twice, in any mode
                 or bpp is None
                 or header.pixels != 240
                 or header.lines not in LINE_COUNTS
@@ -670,8 +683,13 @@ class LinkClient:
                 or header.length > MAX_SCREEN_BYTES
             ):
                 raise self._violation("an image header breaks the rules of PROTOCOL.md section 9")
-            seen = header.screen
+            if header.screen < last and not header.flags & frames.IMAGE_FLAG_SPLIT:
+                raise self._violation("an image header breaks the rules of PROTOCOL.md section 9")  # whole and strip: ascending
+            seen.add(header.screen)
+            last = header.screen
             headers.append(header)
+        if split and not all(h.flags & frames.IMAGE_FLAG_SPLIT for h in headers):
+            raise self._violation("an image header breaks the rules of PROTOCOL.md section 9")  # split marks every screen of its shot
         return headers
 
     def _read_body(self, declared: int, deadline: float) -> bytes:

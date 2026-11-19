@@ -64,7 +64,11 @@ if TYPE_CHECKING:
 
 IMAGE_MODES = ("none", "region", "screen")
 CAP_RAW_SHOT = 1  # PROTOCOL.md section 7 capability bit (not imported from link.detect: that module reaches screens.image)
-RIGHT_EYE_MAY_EXIST = "a right-eye image may exist; ask with right_eye=true"
+RIGHT_EYE_MAY_EXIST = "the top screen was in 3D; this shot has the left eye only; ask again with right_eye=true for both eyes"
+RIGHT_EYE_TOOL_TEXT = (
+    "Pass right_eye=true when you need the stereo pair: the projects on this console draw in stereo 3D, and the right eye "
+    "is the only way to see depth or a fault in one eye. It costs about one more top image of time."
+)
 DETAIL_IS_A_NUMBER = frozenset({"TOO_BIG", "IO", "AM"})  # codes whose ERR detail is a protocol number (a limit, a result code)
 
 
@@ -234,6 +238,7 @@ def build_screen_specs(
         return MacroResult(
             note="; ".join(notes), stem=_stamp(console), provider="link", pixels=dict(shot.pixels),
             slider_up="top_right" in shot.pixels, right_eye_may_exist=may_exist,
+            split_gap_ms=shot.split_gap_ms, held_at_take=shot.held_at_take,
         )  # fmt: skip
 
     async def n3ds_screenshot(
@@ -246,10 +251,11 @@ def build_screen_specs(
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
-        right_eye (default false; you choose per call) adds the right-eye image of the top screen: pass right_eye=true
-        whenever you need stereo 3D, because both eyes are needed to judge a 3D picture. A 3D top image sent without
-        its right eye says "a right-eye image may exist; ask with right_eye=true"; take the shot again with
-        right_eye=true to get it. A right eye costs another 288,000 bytes of transfer (about 1 to 2 s on the link route).
+        right_eye (default false; you choose per call) adds the right-eye image of the top screen. Pass right_eye=true
+        when you need the stereo pair: the projects on this console draw in stereo 3D, and the right eye is the only way
+        to see depth or a fault in one eye. It costs about one more top image of time (another 288,000 bytes, about 1 to 2 s
+        on the link route). A 3D top image sent without its right eye says "the top screen was in 3D; this shot has the left
+        eye only; ask again with right_eye=true for both eyes".
         A shot that cannot prove the menu closed
         latches the server: clear it with c in the guard window. Without gdb_attach a shot cannot be tied to this
         run, so the files stay on the SD card (the reply's left_on_sd names them); with gdb_attach they are deleted.
@@ -307,6 +313,8 @@ def build_screen_specs(
             "slider_up": result.slider_up,  # kept until M10; right_eye_sent is the key to read
             "right_eye_sent": "top_right" in result.pixels,
             "right_eye_may_exist": result.right_eye_may_exist,
+            "split_gap_ms": result.split_gap_ms,
+            "held_at_take": result.held_at_take,
             "closed_check": result.provider,
             "left_on_sd": result.left_on_sd,
         }

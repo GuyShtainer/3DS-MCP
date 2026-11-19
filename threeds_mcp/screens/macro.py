@@ -130,7 +130,9 @@ class MacroResult:
     hold_ms: int | None = None
     recovered: bool = False
     slider_up: bool | None = None
-    right_eye_may_exist: bool = False  # link route: the top image is flagged 3d and the right eye was not asked for
+    right_eye_may_exist: bool = False  # the top image was 3D (link: flagged 3d; stock: a right-eye file listed) and the eye was not asked for
+    split_gap_ms: float | None = None  # link route, split shots only: the first to last capture, from the header ticks
+    held_at_take: int | None = None  # link route: the console's total held at the take, when known
     last_shot_match: bool | None = None
     q_ms: float | None = None  # the counted clock sample: offset + A-to-name delay
     counted: bool = False
@@ -428,7 +430,7 @@ class ShotMacro:
         try:
             for capture in self._cfg.captures:
                 if capture.key == "top_right" and not r.slider_up:
-                    r.note = (r.note + " the 3D slider is down: no right-eye image.").strip()
+                    r.note = (r.note + " no right-eye image: the console reported no separate right-eye buffer.").strip()
                     continue
                 path = self._card.path(stem, SUFFIX[capture.key])
                 r.pixels[capture.key] = await read_bmp_pixels(
