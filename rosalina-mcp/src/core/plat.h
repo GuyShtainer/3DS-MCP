@@ -138,6 +138,8 @@ uint8_t plat_random_source(void);    /* 0 = the console's PS service, 1 = the fa
  * were read (0 when none are waiting); PLAT_E_CLOSED once the peer has closed and everything was delivered. */
 int plat_net_send(int conn, const void *buf, size_t len, size_t *sent);
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got);
+/* 1 when a send on this connection would take bytes now (the peer reads), 0 when it is full or the id is bad. Never blocks. */
+int plat_net_writable(int conn);
 /* The 32-byte key K (/luma/mcp/key.bin). PLAT_OK, PLAT_E_NOENT when there is none (not paired), PLAT_E_IO for a file
  * that cannot be read or is not exactly 32 bytes. It returns the RAM copy the glue loaded before mcp_net exists and
  * never touches the SD (PLAN 2.3: mcp_net never waits on the card). */

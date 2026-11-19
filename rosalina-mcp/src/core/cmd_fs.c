@@ -944,6 +944,17 @@ int cmd_fs_owns(const CmdCtx *c, uint32_t serial)
     return r;
 }
 
+int cmd_fs_owns_read(const CmdCtx *c, uint32_t serial)
+{
+    int r = 0;
+    if (c != NULL && c->fs != NULL && serial != 0u) {
+        plat_lock();
+        r = (c->fs->x.state != XS_IDLE && c->fs->x.kind != XK_WRITE && c->fs->x.owner == serial);
+        plat_unlock();
+    }
+    return r;
+}
+
 int cmd_fs_owns_write(const CmdCtx *c, uint32_t serial)
 {
     int r = 0;

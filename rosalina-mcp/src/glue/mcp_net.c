@@ -93,6 +93,17 @@ int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
     return PLAT_OK;
 }
 
+int plat_net_writable(int conn)
+{
+    struct pollfd p;
+    if (!conn_ok(conn))
+        return 0;
+    p.fd = g_fd[conn];
+    p.events = POLLOUT;
+    p.revents = 0;
+    return (socPoll(&p, 1, 0) > 0 && (p.revents & POLLOUT) != 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) ? 1 : 0;
+}
+
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
 {
     struct pollfd p;

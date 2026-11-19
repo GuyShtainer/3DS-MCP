@@ -1459,8 +1459,8 @@ static void test_n4_part_write_fail(void)
     world(1);
     open_basic();
     pat_sha(0, size, 8, sha);
+    plat_mem_fail_write_at(100000); /* armed before the begin: the begin line (a journal write) must not count */
     expect(wbegin(BLK, "/3ds/pf.bin", size, sha, 0) == 0u, "begin pf");
-    plat_mem_fail_write_at(100000); /* armed after the begin: journal lines never count */
     r = upload(BLK, 0, size, 8);
     expect(r == CMD_FS_E_FAILED, "the DATA that finds the failed block is answered FAILED");
     expect(wend(BLK) == MCP_E_IO, "WRITE_END answers IO");
@@ -1484,8 +1484,13 @@ static void test_s2_idle_owner(void)
     pat_sha(0, 100, 1, sha);
     expect(wbegin(BLK, "/3ds/id.bin", 100, sha, 0) == 0u, "begin id");
     px.now_ms += MCP_IDLE_TIMEOUT_MS + 10000u;
-    expect(session_pump(&g_s[BLK]) == 0, "an upload that waits is not closed");
+    expect(session_pump(&g_s[BLK]) != 0, "an upload that waits for the Mac is closed after 60 s (B2)");
     expect(session_pump(&g_s[CTL]) != 0, "an idle control connection is closed");
+    drop(BLK);
+    work();
+    expect(plat_mem_exists("/3ds/id.bin.mcp-part"), "the part file is kept");
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen bulk");
+    expect(wbegin(BLK, "/3ds/id.bin", 100, sha, 1) == 0u, "the slot is kept: resume begin works");
     expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort id");
     work();
     /* a download that waits: the worker has not run since the OK */
@@ -1499,6 +1504,177 @@ static void test_s2_idle_owner(void)
     expect(rc_of(n) == 0u, "read begin");
     px.now_ms += MCP_IDLE_TIMEOUT_MS + 10000u;
     expect(session_pump(&g_s[BLK]) == 0, "a download that waits is not closed");
+}
+
+/* B2: upload bytes received but not yet written (the card is slow) are not idle: more than 60 s behind a full arena stays open. */
+__attribute__((noinline)) static void test_b2_stalled_take_open(void)
+{
+    static uint8_t buf[65536];
+    uint8_t sha[32];
+    unsigned i;
+    world(1);
+    open_basic();
+    pat_sha(0, 2u * MIB, 5, sha);
+    expect(wbegin(BLK, "/3ds/st.bin", 2u * MIB, sha, 0) == 0u, "begin st");
+    for (i = 0; i < 10u; i++) {
+        pat_fill(buf, (uint64_t)i * sizeof buf, sizeof buf, 5);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA");
+        (void)session_pump(&g_s[BLK]);
+    }
+    px.now_ms += MCP_IDLE_TIMEOUT_MS + 10000u;
+    expect(session_pump(&g_s[BLK]) == 0, "bytes waiting for the worker: not closed after 60 s");
+}
+
+/* B1: one ERR per stopped upload. The FS_WRITE_END (or ABORT) sent behind the failing DATA gets no reply; the next command
+ * gets its own answer. */
+__attribute__((noinline)) static void b1_case(uint8_t behind)
+{
+    const uint64_t size = 3u * MIB;
+    static uint8_t buf[16384];
+    uint8_t sha[32];
+    uint64_t off;
+    unsigned iter, errs = 0, other = 0;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 9, sha);
+    expect(wbegin(BLK, "/3ds/b1.bin", size, sha, 0) == 0u, "begin b1");
+    plat_mem_fail_write_at(100000);
+    for (off = 0; off < size; off += sizeof buf) {
+        pat_fill(buf, off, sizeof buf, 9);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA");
+    }
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, behind, 0, NULL, 0u) == 0, "feed the frame behind the DATA");
+    for (iter = 0; iter < 6000u && !g_closed; iter++) {
+        int n = collect(BLK), k;
+        for (k = 0; k < n; k++) {
+            if (g_f[k].h.type == PT_ERR && err_of(&g_f[k]) == MCP_E_IO) {
+                errs++;
+            } else {
+                other++;
+            }
+        }
+        work();
+    }
+    plat_mem_fail_write_at(-1);
+    expect(errs == 1u && other == 0u && !g_closed, "exactly one ERR IO for the whole upload, nothing else");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "the next FS_STAT gets its own OK");
+}
+
+static void test_b1_one_err(void)
+{
+    b1_case(CMD_T_FS_WRITE_END);
+    b1_case(CMD_T_ABORT);
+}
+
+/* B1: a PING after the failure is answered and keeps the drop: the DATA behind it is dropped, not BAD_FRAME. And a failure
+ * found only after the last DATA still gives one ERR, from FS_WRITE_END. */
+__attribute__((noinline)) static void test_b1_ping_and_late(void)
+{
+    static uint8_t buf[16384];
+    uint8_t sha[32];
+    uint64_t off;
+    unsigned iter, errs = 0, oks = 0, other = 0;
+    const uint64_t size = 3u * MIB;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 9, sha);
+    expect(wbegin(BLK, "/3ds/b1p.bin", size, sha, 0) == 0u, "begin b1p");
+    plat_mem_fail_write_at(100000);
+    for (off = 0; off < size / 2u; off += sizeof buf) {
+        pat_fill(buf, off, sizeof buf, 9);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA");
+    }
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_PING, 0, NULL, 0u) == 0, "feed PING");
+    for (; off < size; off += sizeof buf) {
+        pat_fill(buf, off, sizeof buf, 9);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA behind the PING");
+    }
+    for (iter = 0; iter < 6000u && !g_closed; iter++) {
+        int n = collect(BLK), k;
+        for (k = 0; k < n; k++) {
+            if (g_f[k].h.type == PT_ERR && err_of(&g_f[k]) == MCP_E_IO) {
+                errs++;
+            } else if (g_f[k].h.type == PT_OK) {
+                oks++;
+            } else {
+                other++;
+            }
+        }
+        work();
+    }
+    plat_mem_fail_write_at(-1);
+    expect(errs == 1u && oks == 1u && other == 0u && !g_closed, "one ERR IO, one PING OK, the later DATA dropped (no BAD_FRAME)");
+    /* a failure the worker finds after the last DATA: one ERR, from FS_WRITE_END */
+    world(1);
+    open_basic();
+    pat_sha(0, 3u * MIB, 8, sha);
+    expect(wbegin(BLK, "/3ds/b1q.bin", 3u * MIB, sha, 0) == 0u, "begin b1q");
+    plat_mem_fail_write_at(100000);
+    (void)upload(BLK, 0, 3u * MIB, 8); /* straight to the core: no session ERR, so WRITE_END is the one answer */
+    expect(wend(BLK) == MCP_E_IO, "WRITE_END answers IO (one ERR)");
+    plat_mem_fail_write_at(-1);
+}
+
+/* PING behind a DATA that waits for the worker: it is answered only after the last DATA byte (probe 3). */
+__attribute__((noinline)) static void test_ping_behind_data(void)
+{
+    static uint8_t buf[65536];
+    uint8_t sha[32];
+    unsigned i, iter, oks = 0;
+    const uint64_t size = 1u * MIB + 65536u;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 5, sha);
+    expect(wbegin(BLK, "/3ds/pg.bin", size, sha, 0) == 0u, "begin pg");
+    for (i = 0; i < size / sizeof buf; i++) {
+        pat_fill(buf, (uint64_t)i * sizeof buf, sizeof buf, 5);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA");
+    }
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_PING, 0, NULL, 0u) == 0, "feed PING");
+    for (iter = 0; iter < 20u; iter++) {
+        (void)session_pump(&g_s[BLK]);
+    }
+    expect(g_fs.x.recv < size, "without the worker the DATA has not all been taken");
+    expect(collect(BLK) == 0, "and the PING is not answered yet");
+    for (iter = 0; iter < 20000u && !g_closed; iter++) {
+        int n = collect(BLK), k;
+        for (k = 0; k < n; k++) {
+            if (g_f[k].h.type == PT_OK) {
+                oks++;
+                expect(g_fs.x.recv == size, "the PING OK comes after the last DATA byte");
+            }
+        }
+        if (oks != 0u) {
+            break;
+        }
+        work();
+    }
+    expect(oks == 1u, "the PING is answered");
+}
+
+/* S1: a download to a peer that reads nothing does not hold mcp_net: STATUS on control is answered at once. */
+__attribute__((noinline)) static void test_s1_status_during_download(void)
+{
+    uint8_t ex[12], pl[600];
+    size_t k;
+    int n;
+    world(1);
+    open_basic();
+    plat_mem_put("/3ds/dl.bin", "abcdefghij", 10u);
+    wr_u64(ex, 0u);
+    wr_u32(ex + 8, 100u);
+    k = pstr(pl, "/3ds/dl.bin");
+    memcpy(pl + k, ex, 12u);
+    px.net_room_on = 1;
+    px.net_room_conn = g_s[BLK].conn;
+    px.net_room = 0u;
+    n = go_nopost(BLK, CMD_T_FS_READ, 0, pl, k + 12u);
+    (void)n;
+    expect(session_pump(&g_s[BLK]) == 0, "the bulk pump returns with the peer not reading");
+    n = go(CTL, PT_STATUS, 0, NULL, 0u);
+    expect(n == 1 && g_f[0].h.type != PT_ERR, "STATUS on control is answered");
+    px.net_room_on = 0;
+    px.net_room_conn = -1;
 }
 
 /* DATA frames through the session: a big frame streams (it is larger than rx_buf), odd sizes, a 0-byte frame. */
@@ -1644,6 +1820,11 @@ int main(void)
     RUN(test_n4_part_write_fail);
     RUN(test_s2_idle_owner);
     RUN(test_data_routing);
+    RUN(test_b2_stalled_take_open);
+    RUN(test_b1_one_err);
+    RUN(test_b1_ping_and_late);
+    RUN(test_ping_behind_data);
+    RUN(test_s1_status_during_download);
     RUN(test_data_refused);
     RUN(test_s1_upload_fail_through_session);
     RUN(test_s1_download_fail);

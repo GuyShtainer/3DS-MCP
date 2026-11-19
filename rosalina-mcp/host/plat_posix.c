@@ -277,6 +277,18 @@ void px_loop_close(int conn)
     LOOP_UNLOCK();
 }
 
+int plat_net_writable(int conn)
+{
+    int r = 1;
+    plat_mem_nolock("plat_net_writable");
+    LOOP_LOCK();
+    if (px.net_room_on && (px.net_room_conn < 0 || px.net_room_conn == conn) && px.net_room == 0u) {
+        r = 0; /* a peer that reads no more bytes */
+    }
+    LOOP_UNLOCK();
+    return (loop_of(conn) != NULL) ? r : 0;
+}
+
 int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
 {
     plat_mem_nolock("plat_net_send");
