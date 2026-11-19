@@ -761,8 +761,19 @@ static int pull_download(Session *s)
     for (k = 0; k < PULL_FRAMES_PER_PUMP; k++) {
         size_t n = 0;
         if (!plat_net_writable(s->conn)) {
-            break; /* the peer is not reading: do not wait in send_all, mcp_net serves the other sessions */
+            /* the peer is not reading: do not wait in send_all, mcp_net serves the other sessions. N-B1: but a peer that
+             * never reads must still be closed, 60 s after the socket was first found full (a flag, not a time value:
+             * time 0 is a valid time). */
+            uint32_t t = plat_now_ms();
+            if (!s->pull_blocked) {
+                s->pull_blocked = 1;
+                s->pull_block_ms = t;
+            } else if ((uint32_t)(t - s->pull_block_ms) > MCP_SEND_STALL_MS) {
+                return 1;
+            }
+            break;
         }
+        s->pull_blocked = 0;
         uint64_t total = 0;
         uint8_t sha[SHA256_DIGEST_LEN];
         uint8_t end[8u + SHA256_DIGEST_LEN];
