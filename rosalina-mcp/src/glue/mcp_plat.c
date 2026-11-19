@@ -473,6 +473,8 @@ int McpPlat_LoadKey(void)
     int state;
     if (rc == PLAT_E_NOENT)
         rc = recover_key_tmp(&f);
+    else if (rc == PLAT_OK)
+        (void)plat_fs_delete(KEY_TMP); /* key.bin exists: a temp left by a cut is a stale copy of a key, drop it */
     if (rc == PLAT_E_NOENT)
         state = PLAT_E_NOENT;
     else if (rc != PLAT_OK)

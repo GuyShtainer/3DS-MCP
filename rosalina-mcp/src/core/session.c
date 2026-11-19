@@ -614,7 +614,7 @@ static int take_data(Session *s)
                 (void)session_err(s, code != 0u ? code : MCP_E_IO, detail);
                 continue; /* the rest of this frame is now dropped */
             }
-            if (took < 0) {
+            if (took < 0 || (size_t)took > n) {
                 return 2;
             }
             if (took == 0) {
@@ -623,6 +623,7 @@ static int take_data(Session *s)
         }
         drop_front(s, (size_t)took);
         s->data_left -= (uint32_t)took;
+        s->last_rx_ms = plat_now_ms(); /* a long stall that drains starts the idle clock again */
     }
     return (s->data_left == 0u) ? 1 : 0;
 }
@@ -633,7 +634,7 @@ static int take_data(Session *s)
 static int open_data_frame(Session *s)
 {
     ProtoHeader h;
-    if (s->rx_len < PROTO_HEADER_LEN) {
+    if (s->rx_len < PROTO_HEADER_LEN) { /* same as proto_decode's NEED_MORE for a short header */
         return (s->rx_len > 3u && s->rx_buf[3] == PT_DATA && s->state == SESS_AUTHED && s->role == MCP_ROLE_BULK) ? 3 : 0;
     }
     if (s->rx_buf[3] != PT_DATA || s->state != SESS_AUTHED || s->role != MCP_ROLE_BULK || s->cmd == NULL) {
@@ -691,7 +692,18 @@ static int step_frame(Session *s)
         (void)session_err(s, MCP_E_BAD_FRAME, (uint32_t)(-rc));
         return 2;
     }
-    s->data_drop = 0; /* a command after a failed upload ends the silent drop */
+    if (s->data_drop) {
+        /* One ERR per stopped upload: the DATA's ERR was the answer, so this transfer's FS_WRITE_END or ABORT gets none.
+         * A PING is answered and keeps the drop (DATA may still be in flight behind it); any other command ends it. */
+        if (h.type == CMD_T_FS_WRITE_END || h.type == CMD_T_ABORT) {
+            s->data_drop = 0;
+            drop_front(s, consumed);
+            return 1;
+        }
+        if (h.type != PT_PING) {
+            s->data_drop = 0;
+        }
+    }
     act = on_frame(s, &h, payload);
     drop_front(s, consumed);
     return (act != 0) ? 2 : 1;
@@ -742,12 +754,15 @@ void link_timers_expire(LinkState *l, uint32_t now_ms)
 /* M6a: the download side of this session. Called from pump_tail on the bulk session: cmd_fs_pull hands over at most one chunk
  * per call (written in place after the header, so session_send adds no copy). A bounded number of frames per pump, so the
  * other sessions are served. 0 = fine, 1 = close. */
-#define PULL_FRAMES_PER_PUMP 8u
+#define PULL_FRAMES_PER_PUMP 2u
 static int pull_download(Session *s)
 {
     unsigned k;
     for (k = 0; k < PULL_FRAMES_PER_PUMP; k++) {
         size_t n = 0;
+        if (!plat_net_writable(s->conn)) {
+            break; /* the peer is not reading: do not wait in send_all, mcp_net serves the other sessions */
+        }
         uint64_t total = 0;
         uint8_t sha[SHA256_DIGEST_LEN];
         uint8_t end[8u + SHA256_DIGEST_LEN];
@@ -797,7 +812,10 @@ static int pump_tail(Session *s)
     if (s->state != SESS_AUTHED && (uint32_t)(now - s->start_ms) > MCP_AUTH_TIMEOUT_MS) {
         return 1;
     }
-    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && !cmd_fs_owns(s->cmd, s->serial) &&
+    /* Idle exemption only where the console holds things up: a download, or upload bytes received and not yet written.
+     * An upload that waits for the Mac's bytes is idle like any connection (a silent Mac must not hold HOLD_BULK). */
+    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && !cmd_fs_owns_read(s->cmd, s->serial) &&
+        !(cmd_fs_owns_write(s->cmd, s->serial) && s->data_left > 0u && s->rx_len > 0u) &&
         (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
         return 1;
     }
