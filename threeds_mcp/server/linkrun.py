@@ -36,6 +36,7 @@ class GrantView:
         self._lock = threading.Lock()
         self._folders: list[str] = []
         self.known = False
+        self.last: link.Settled | None = None
 
     @property
     def folders(self) -> list[str]:
@@ -46,11 +47,20 @@ class GrantView:
         with self._lock:
             self._folders, self.known = list(folders), True
 
+    def clear(self) -> None:
+        """Forget every grant (PLAN 6.3a): a grant has no meaning when the list could not be read or the route is not the link."""
+        with self._lock:
+            self._folders, self.known = [], False
+
     def refresh(self, lk: link.Link) -> link.Settled:
-        """GRANT_LIST over the control connection (read-only). A failed read keeps the old list."""
+        """GRANT_LIST over the control connection (read-only). A failed read empties the view (never keeps the old list).
+        The answer is kept in ``last`` for a tool that only wants the list read at this connect."""
         settled = lk.read_only(frames.ROLE_CONTROL, lambda c: frames.decode_grant_list(c.call_s(frames.T_GRANT_LIST, b"")))
         if settled.kind is link.ResultKind.OK:
             self.set(settled.value)  # type: ignore[arg-type]
+        else:
+            self.clear()
+        self.last = settled
         return settled
 
 
@@ -67,6 +77,7 @@ class LinkRunner:
     def __init__(self, routes: RouteTable, grants: GrantView, *, link_target: Callable[[], Any] | None = None,
                  link_factory: LinkFactory | None = None) -> None:
         self.routes, self.grants = routes, grants
+        routes.add_lost_hook(grants.clear)  # a lost link or a reboot: the view is read again at the next connect
         self._target = link_target or link.default_link_target
         self._factory = link_factory or (lambda target: link.Link(target))
 
@@ -76,10 +87,14 @@ class LinkRunner:
 
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
-                  margin_s: float = SETTLE_MARGIN_S) -> ToolResult:
-        """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``."""
+                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None) -> ToolResult:
+        """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``.
+        ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set before the worker starts and
+        cleared on the async side once the thread has returned, so a gate cut in between can only end UNKNOWN (PLAN 3.4)."""
         if decision is None:
             decision = await self.decide(tool, link_only=True)
+        if decision.refusal is not None or decision.route != "link":
+            self.grants.clear()  # a grant widens the link route only
         if decision.refusal is not None:
             return decision.refusal
         target = self._target()
@@ -89,6 +104,8 @@ class LinkRunner:
         budget_s = max(session.time_left_s() - margin_s, 0.0)  # read here: the worker thread cannot be cut
         detection = self.routes.detection
         has_grants = detection is not None and detection.has(CAP_GRANTS)
+        if not has_grants:
+            self.grants.clear()
 
         def work() -> link.Settled:
             with self._factory(target) as lk:
@@ -98,7 +115,11 @@ class LinkRunner:
                 self.routes.note_status(lk.last_status)
                 return settled
 
+        if effect:
+            session.mark_effect_pending(effect)
         settled = await anyio.to_thread.run_sync(work)
+        if effect:
+            session.clear_effect_pending()
         if settled.kind is link.ResultKind.UNKNOWN or settled.code in LOST_CODES:
             self.routes.mark_lost(f"{what}: the connection was lost")
         return render_with(settled) if render_with else render(settled, what)

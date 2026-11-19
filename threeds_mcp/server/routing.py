@@ -128,6 +128,7 @@ class RouteTable:
         self._status: frames.Status | None = None
         self._status_at = 0.0
         self.refreshes = 0
+        self._lost_hooks: list[Callable[[], None]] = []
 
     @property
     def detection(self) -> Detection | None:
@@ -149,6 +150,12 @@ class RouteTable:
         """A link call found the connection lost (or the console rebooted): detect again before the next call."""
         self._stale = True
         self._lost_why = why
+        for hook in self._lost_hooks:
+            hook()
+
+    def add_lost_hook(self, hook: Callable[[], None]) -> None:
+        """Call ``hook`` whenever ``mark_lost`` runs (the grant view empties itself: PLAN 6.3a)."""
+        self._lost_hooks.append(hook)
 
     def note_status(self, status: frames.Status | None) -> None:
         """Remember the newest STATUS any link call read, for ``describe``."""

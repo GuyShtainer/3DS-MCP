@@ -204,12 +204,12 @@ def build_wiring(
         bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
     grant_view = GrantView()  # the console's GRANT_LIST folders, read at every link connect (PLAN 6.3a)
     runner = LinkRunner(routes, grant_view)
-    link_files = LinkFiles(runner)
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
         connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),
-        record_reader=run_record_reader(run), grants=lambda: grant_view.folders,
+        record_reader=run_record_reader(run),
     )  # fmt: skip
+    link_files = LinkFiles(runner, files.policy)  # the Mac's first wall and read list; grants widen the link wall only
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
     # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).

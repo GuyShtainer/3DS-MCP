@@ -26,6 +26,7 @@ answered ``ERR``).
 from __future__ import annotations
 
 import hashlib
+import select
 import os
 import socket
 import time
@@ -312,11 +313,13 @@ class LinkClient:
         return hello
 
     # ---- frame I/O -------------------------------------------------------------------------------------------
-    def _send(self, frame_type: int, payload: bytes = b"", flags: int = 0) -> None:
+    def _send(self, frame_type: int, payload: bytes = b"", flags: int = 0, timeout_s: float | None = None) -> None:
         if self._sock is None:
             raise LinkLost("not connected")
         raw = frames.encode_frame(frame_type, payload, seq=self._tx, flags=flags, key=self._session_key)
         try:
+            if timeout_s is not None:  # a send's own limit; the receive poll's short timeout would cut a slow card
+                self._sock.settimeout(max(self._clock.real(timeout_s), 0.01))
             self._sock.sendall(raw)
         except OSError as exc:
             self.close()
@@ -457,9 +460,23 @@ class LinkClient:
             raise self._violation(f"expected OK, got type {reply.type:#x}")
         return reply.payload
 
-    def send_data(self, chunk: bytes) -> None:
-        """One DATA frame of an upload (at most 65,536 bytes; the console answers it only with an ERR)."""
-        self._send(frames.T_DATA, chunk)
+    def send_data(self, chunk: bytes, timeout_s: float | None = None) -> None:
+        """One DATA frame of an upload (at most 65,536 bytes; the console answers it only with an ERR). ``timeout_s`` is the
+        time the whole send may take (the silence rule, cut at the tool's budget); without it the last receive timeout holds."""
+        self._send(frames.T_DATA, chunk, timeout_s=timeout_s)
+
+    def poll_console_error(self) -> None:
+        """During an upload: when a frame is already waiting, read it. An ERR raises ``ConsoleError`` (the upload stopped; that
+        one ERR settles it, PROTOCOL.md 6.2: no FS_WRITE_END, no ABORT and no wait for a reply follow); anything else closes."""
+        sock = self._sock
+        if sock is None:
+            raise LinkLost("not connected")
+        if not select.select([sock], [], [], 0)[0]:
+            return
+        frame = self._recv(allow_data=True, silence_s=self._io_timeout)
+        if frame.type == frames.T_ERR:
+            self._raise_console_error(frame)
+        raise self._violation(f"unexpected frame type {frame.type:#x} during an upload")
 
     def fs_download(self, payload: bytes, *, deadline: float | None = None, silence_s: float = LOST_S) -> bytes:
         """FS_READ: OK with the actual length, DATA frames, a hashed END. The byte count and the SHA-256 are checked; an ERR
