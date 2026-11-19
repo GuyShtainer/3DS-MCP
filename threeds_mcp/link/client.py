@@ -445,12 +445,12 @@ class LinkClient:
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
 
-    def call_s(self, frame_type: int, payload: bytes, *, silence_s: float = LOST_S) -> bytes:
+    def call_s(self, frame_type: int, payload: bytes, *, silence_s: float = LOST_S, deadline: float | None = None) -> bytes:
         """A state-changing command: send it and wait for its reply (which may be deferred behind the worker). PROGRESS
-        frames keep the wait alive; ``silence_s`` without any frame, or a call over 120 s, raises ``LinkLost`` or
-        ``LinkStalled`` with the connection closed. ``ConsoleError`` for an ERR. Returns the OK payload."""
+        frames keep the silence clock alive but not ``deadline`` (a clock time): past it the wait ends ``LinkLost``. ``silence_s``
+        without any frame, or a call over 120 s, raises ``LinkLost`` or ``LinkStalled`` with the connection closed. ``ConsoleError`` for an ERR. Returns the OK payload."""
         self._send(frame_type, payload)
-        reply = self._recv(silence_s=silence_s)
+        reply = self._recv(silence_s=silence_s, deadline=deadline)
         if reply.type == frames.T_ERR:
             self._raise_console_error(reply)
         if reply.type != frames.T_OK:
@@ -847,11 +847,9 @@ class Link:
         if op.budget_end is not None:  # the wait for the reply is cut at the tool's budget too (review M4 S1)
             silence_s = min(LOST_S, max(op.budget_end - self.clock.now(), 0.0))
         try:
-            reply = client.call_s(op.frame_type, body, silence_s=silence_s)
+            reply = client.call_s(op.frame_type, body, silence_s=silence_s, deadline=op.budget_end)
         except ConsoleError as exc:
             return settle_console_error(exc)
-        except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
-            return settle_connect_error(exc)
         except (LinkLost, LinkProtocolError):
             self.close_role(op.role)
             return self._settle_guarded(op)
@@ -1086,7 +1084,7 @@ class Link:
         state, code))``. A service that failed (state 3) makes the result FAILED ``arm_failed``."""
         name, ftype = ("DISARM", frames.T_DISARM) if disarm else ("ARM", frames.T_ARM)
         try:
-            op_id = self.new_op_id()
+            op_id = self.new_op_id(fresh=True)
             body = frames.encode_arm(op_id, bits)
         except LinkError as exc:
             return settle_connect_error(exc)
@@ -1179,7 +1177,7 @@ class Link:
                 if silence <= 0:
                     return no_time()
                 try:
-                    reply = client.call_s(frame_type, body, silence_s=silence)
+                    reply = client.call_s(frame_type, body, silence_s=silence, deadline=budget_end)
                 except ConsoleError as exc:
                     if not lost:
                         return settle_console_error(exc)
@@ -1187,10 +1185,6 @@ class Link:
                     if exc.code in (frames.ErrorCode.BAD_AUTH, frames.ErrorCode.NOT_PAIRED, frames.ErrorCode.INERT):
                         return _unknown("reconnect_refused", f"{name} lost its reply and the console can no longer be asked: {exc}")
                     return _unknown("resend_error", f"{name} lost its reply and the resend was answered: {exc}")
-                except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
-                    if not lost:
-                        return settle_connect_error(exc)
-                    return _unknown("reconnect_refused", f"{name} lost its reply and the console can no longer be asked: {exc}")
                 except (LinkLost, LinkProtocolError):
                     self.close_role(frames.ROLE_CONTROL)
                     if lost:  # the resend was lost as well
@@ -1200,10 +1194,14 @@ class Link:
                     if budget_end is not None:
                         deadline = min(deadline, budget_end)
                     continue
-                except LinkError as exc:
+                except LinkError as exc:  # call_s cannot raise a refusal: the frame went out, so never REFUSED (review M4 d1)
+                    self.close_role(frames.ROLE_CONTROL)
                     if not lost:
-                        return settle_connect_error(exc)
+                        return _unknown("internal_after_send", f"{name} may have run; unexpected {type(exc).__name__} after the send")
                     return _unknown("resend_error", f"{name} lost its reply and the resend failed: {exc}")
+                except Exception as exc:  # noqa: BLE001 - the frame may have gone out: never FAILED (review M4 s2)
+                    self.close_role(frames.ROLE_CONTROL)
+                    return _unknown("internal_after_send", f"{name} may have run; unexpected {type(exc).__name__} after the send")
                 return _ok("resent_ok" if lost else "console_reply", reply=reply)
             # no connection (again) after the loss, or BUSY: wait and try again until the window ends
             if self.clock.now() + POLL_S > deadline:
@@ -1224,7 +1222,7 @@ class Link:
         """SELF_REMOVE on the bulk connection: the module is renamed to ``rosalina.cxi.off``. Settled by OP_QUERY; a
         ``started`` answer is asked again on the same boot count, FAILED on a newer one (PROTOCOL.md 11; review M4 S4)."""
         try:
-            op_id = self.new_op_id()
+            op_id = self.new_op_id(fresh=True)
         except LinkError as exc:
             return settle_connect_error(exc)
         return self.run(Op(op_id, "SELF_REMOVE", frames.T_SELF_REMOVE, role=frames.ROLE_BULK, ask_again=True, new_boot_failed=True), op_id)

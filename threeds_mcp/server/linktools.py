@@ -122,7 +122,7 @@ def build_link_tools(
 
         settled = await anyio.to_thread.run_sync(run)
         result = settled_result(settled, "reboot", route="link")
-        if settled.kind is link.ResultKind.OK or settled.code in {"link_lost", "no_reconnect", "no_restart", "no_reconnect_in_budget"}:
+        if settled.kind in (link.ResultKind.OK, link.ResultKind.UNKNOWN) or settled.code in _LOST_CODES:
             routes.mark_lost("the console was told to restart")  # the next call looks for the fork again
         if result.cls is ResultClass.FAILED and settled.code == "running_title":
             result = ToolResult(result.cls, result.reason,

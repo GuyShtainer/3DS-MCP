@@ -383,3 +383,21 @@ def test_a_started_op_whose_job_ends_is_asked_once_more_before_the_check(make):
 def _run_selftest(lk, check):
     op_id = lk.new_op_id()
     return lk.run(link.Op(op_id, "SELFTEST", frames.T_SELFTEST, check=check), frames.encode_selftest(op_id, 0x11, 1))
+
+
+# ---- review M4 d4: both services in one ARM / DISARM ---------------------------------------------------------------------
+@pytest.mark.parametrize("disarm", [False, True])
+def test_both_services_an_unreadable_byte_wins_over_a_failed_one(make, disarm):
+    bad = 2 if disarm else 0
+    ftype = frames.T_DISARM if disarm else frames.T_ARM
+    result, *_ = lost_command(make, lambda lk: lk.arm(3, disarm=disarm), ftype, [(2,)], [arm_status(inp=None, dbg=bad)])
+    assert result.kind is ResultKind.UNKNOWN and result.latches, result
+
+
+@pytest.mark.parametrize("disarm", [False, True])
+def test_both_services_one_failed_names_only_the_debugger(make, disarm):
+    good, bad = (0, 2) if disarm else (2, 0)
+    ftype = frames.T_DISARM if disarm else frames.T_ARM
+    result, *_ = lost_command(make, lambda lk: lk.arm(3, disarm=disarm), ftype, [(2,)], [arm_status(inp=good, dbg=bad)])
+    assert result.kind is ResultKind.FAILED and not result.latches, result
+    assert "debugger" in result.message and "input" not in result.message
