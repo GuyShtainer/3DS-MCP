@@ -29,7 +29,7 @@
  * then the worker runs the post step, then writes `done`. If the OK never reached the Mac the post step is not run (the
  * journal gets `cancel`). */
 #define CMD_PEND_MAX 8u
-#define CMD_REPLY_MAX 16u     /* bytes of an OK payload an S command can leave in its pending entry */
+#define CMD_REPLY_MAX 40u     /* bytes of an OK payload a command can leave in its pending entry (M6a: 40 = FS_WRITE_BEGIN, FS_HASH) */
 #define CMD_PROGRESS_MS 5000u /* PROTOCOL 6.4: a PROGRESS frame every 5 s while a command is queued or running */
 #define CMD_PROGRESS_LEN 19u  /* u8 job kind, u64 done, u64 total, u16 seconds in the current SD or AM call */
 
@@ -64,6 +64,8 @@ typedef struct CmdPend {
     uint8_t reply_len;
     uint8_t reply_close;
     uint8_t arg8;
+    uint8_t nolog;      /* M6a: a command without an op id: no `begin` / `done` / `cancel` line of its own */
+    uint16_t big_len;   /* M6a: the OK payload is this many bytes of CmdFs.res, not `reply` (FS_LIST, FS_STAT) */
     uint16_t code;      /* 0 = OK, else the ERR code of the reply */
     uint32_t owner;     /* Session.serial of the connection; 0 once it ended */
     uint32_t order;     /* arrival order */
@@ -114,6 +116,9 @@ typedef struct CmdCtx {
     int sd_dirty;          /* a command finished since the last reading: the card may have changed */
     CmdPend pend[CMD_PEND_MAX];
     uint8_t strip[CMD_STRIP_BYTES];
+    /* M6a: the file commands' state (cmd_fs.h), caller-owned and static. NULL = no file layer attached: every FS_* and
+     * GRANT_* type is then answered ERR UNSUPPORTED, as before M6a. */
+    struct CmdFs *fs;
 } CmdCtx;
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms);
@@ -214,6 +219,13 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * like cmd_dispatch (0 keep, 1 close); on 0 either the entry is queued or an ERR was sent (BAD_OP_ID: the id is ahead of
  * the console's or already known; BUSY: this connection already has a command outstanding, or the list is full). */
 int cmd_s_accept(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8_t kind, uint8_t arg8, uint32_t arg32);
+/* M6a. The same for a command without an op id (FS_LIST, FS_READ, FS_HASH, FS_WRITE_END, ...): nothing is checked against
+ * the journal and the worker writes no line of its own for it (CmdPend.nolog). *queued is set to 1 when an entry was queued
+ * and 0 when an ERR was sent instead (the caller then undoes what it staged). Same return as cmd_s_accept. */
+int cmd_w_accept(Session *s, const ProtoHeader *h, uint8_t kind, uint8_t arg8, uint32_t arg32, int *queued);
+/* The op-id form with the queued answer (the file layer stages a request before it accepts). */
+int cmd_s_accept_q(Session *s, const ProtoHeader *h, const uint8_t *payload, uint8_t kind, uint8_t arg8, uint32_t arg32,
+                   int *queued);
 /* 1 while the session has a command queued or running (no 60 s idle close then; a PROGRESS frame every 5 s). */
 int cmd_outstanding(const Session *s);
 /* Send the replies that are ready for this session. 0 keep, 1 close (a reply asked for it, or a send failed). */

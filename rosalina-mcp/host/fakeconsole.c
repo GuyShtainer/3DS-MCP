@@ -22,6 +22,8 @@
  *     --drop-after-frame <n> close the connection once the console has sent n frames on it
  *     --cut-after <n>        a power cut: file call number n+1 after the start, and every later one, fail (the card is an in-memory one)
  *     --fail-journal         every journal `begin` fails (the card refuses the write): ERR JOURNAL
+ *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
+ *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
  * Not yet (they need the file or AM commands of M6/M7): drop with half a buffer received, fail a write, AM error at finish,
  * power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
@@ -37,6 +39,7 @@
 #include <string.h>
 
 #include "../src/core/cmd.h"
+#include "../src/core/cmd_fs.h"
 #include "../src/core/journal.h"
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
@@ -66,9 +69,13 @@ typedef struct {
     long cut_after;
     int fail_journal;
     int reboot_fails;
+    size_t fs_arena;   /* M6a: the file commands' block arena (0 = default 512 KiB) */
+    int no_write;      /* M6a: allow_write off */
 } Opts;
 
 static CmdCtx g_cmd;
+static CmdFs g_fs;
+static uint8_t g_fs_arena[1024u * 1024u];
 static Session g_sess[PX_CONNS];
 static PxSock g_sock[PX_CONNS];
 static int g_used[PX_CONNS];
@@ -134,8 +141,13 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->fail_journal = 1;
         } else if (strcmp(a, "--reboot-fails") == 0) {
             o->reboot_fails = 1;
+        } else if (strcmp(a, "--no-write") == 0) {
+            o->no_write = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--fs-arena") == 0) {
+            o->fs_arena = (size_t)strtoul(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--max-conns") == 0) {
             o->max_conns = (unsigned)strtoul(v, NULL, 10);
             i++;
@@ -237,6 +249,9 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     g_cmd.journal = &g_journal;
     g_cmd.auto_worker = 0; /* the fake runs the worker itself, between pumps */
     g_cmd.test_job_secs = o->hash_s;
+    cmd_fs_init(&g_cmd, &g_fs, g_fs_arena, (o->fs_arena != 0u && o->fs_arena <= sizeof g_fs_arena) ? o->fs_arena : 512u * 1024u,
+                !o->no_write);
+    (void)cmd_fs_grants_load(&g_cmd);
     g_stalling = 0;
 }
 

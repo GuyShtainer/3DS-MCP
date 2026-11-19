@@ -30,6 +30,11 @@ int plat_mem_set_mtime(const char *path, uint64_t t); /* 1 when path exists */
 long plat_mem_calls(void);        /* plat_fs_* calls made since the last reset or power_back */
 void plat_mem_power_back(void);   /* the next boot: handles dead, unflushed data lost, failure disarmed, counter 0 */
 int plat_mem_open_handles(void);
+/* Write log (M6a): every successful plat_fs_write since the last clear or reset, as path (the node's) and length. */
+void plat_mem_wlog_clear(void);
+long plat_mem_wlog_count(void);
+size_t plat_mem_wlog_len(long i);
+const char *plat_mem_wlog_path(long i);
 
 /* B1 test hooks. The hook runs callback cb(arg) inside the nth plat_fs_write from now (n = 1: the next one), once, with
  * no lock held: the moment the worker is blocked on the card and mcp_net runs. plat_mem_reset clears it. */

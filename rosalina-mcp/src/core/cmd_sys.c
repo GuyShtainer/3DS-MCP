@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cmd.h"
+#include "cmd_fs.h"
 #include "plat.h"
 
 static uint32_t sat32(uint64_t v)
@@ -320,6 +321,10 @@ void cmd_job_tick(CmdCtx *c, CmdPend *p, int *finished)
     uint32_t now = plat_now_ms();
     uint32_t el = now - c->job.start_ms;
     *finished = 0;
+    if (cmd_fs_is_type(p->type)) {
+        cmd_fs_job_tick(c, p, finished); /* M6a: FS_LIST / FS_STAT waiting for CmdFs.res */
+        return;
+    }
     if ((int32_t)(now - c->job.end_ms) >= 0) {
         plat_lock();
         c->job.active = 0;

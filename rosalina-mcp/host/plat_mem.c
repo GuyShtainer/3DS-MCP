@@ -69,9 +69,9 @@ void plat_mem_on_write(long n, PlatMemHook cb, void *arg)
     g_hook_arg = arg;
 }
 
-#define MAX_NODES 160
+#define MAX_NODES 400
 #define MAX_HANDLES 8
-#define MAX_FILE (4u * 1024u * 1024u)
+#define MAX_FILE (96u * 1024u * 1024u)
 
 typedef struct {
     int used;
@@ -88,6 +88,7 @@ typedef struct {
     int writable;
     uint8_t *vol; /* the handle's view: durable bytes plus unflushed writes */
     size_t len;
+    size_t cap; /* allocated bytes of vol (geometric growth) */
 } Handle;
 
 static Node g_nodes[MAX_NODES];
@@ -277,16 +278,36 @@ static int grow(Handle *h, size_t want)
         return PLAT_E_NOSPC;
     }
     if (want > h->len) {
-        uint8_t *p = realloc(h->vol, want + 1u);
-        if (p == NULL) {
-            return PLAT_E_IO;
+        if (want + 1u > h->cap) {
+            size_t nc = h->cap < 4096u ? 4096u : h->cap;
+            uint8_t *p;
+            while (nc < want + 1u) {
+                nc *= 2u;
+            }
+            p = realloc(h->vol, nc);
+            if (p == NULL) {
+                return PLAT_E_IO;
+            }
+            h->vol = p;
+            h->cap = nc;
         }
-        memset(p + h->len, 0, want - h->len);
-        h->vol = p;
+        memset(h->vol + h->len, 0, want - h->len);
         h->len = want;
     }
     return PLAT_OK;
 }
+
+#define WLOG_MAX 4096
+static struct {
+    char path[PLAT_PATH_MAX + 1u];
+    size_t len;
+} g_wlog[WLOG_MAX];
+static long g_wlog_n;
+
+void plat_mem_wlog_clear(void) { g_wlog_n = 0; }
+long plat_mem_wlog_count(void) { return g_wlog_n; }
+size_t plat_mem_wlog_len(long i) { return (i >= 0 && i < g_wlog_n && i < WLOG_MAX) ? g_wlog[i].len : 0u; }
+const char *plat_mem_wlog_path(long i) { return (i >= 0 && i < g_wlog_n && i < WLOG_MAX) ? g_wlog[i].path : ""; }
 
 int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
 {
@@ -315,6 +336,12 @@ int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
     int rc = grow(h, (size_t)off + len);
     if (rc == PLAT_OK && len > 0) {
         memcpy(h->vol + off, buf, len);
+    }
+    if (rc == PLAT_OK && g_wlog_n < WLOG_MAX) {
+        strncpy(g_wlog[g_wlog_n].path, g_nodes[h->node].path, PLAT_PATH_MAX);
+        g_wlog[g_wlog_n].path[PLAT_PATH_MAX] = '\0';
+        g_wlog[g_wlog_n].len = len;
+        g_wlog_n++;
     }
     return rc;
 }
@@ -508,6 +535,7 @@ void plat_mem_reset(void)
         }
     }
     g_calls = 0;
+    g_wlog_n = 0;
     g_hook_cb = NULL;
     g_fail_after = -1;
     g_fail_once = -1;
