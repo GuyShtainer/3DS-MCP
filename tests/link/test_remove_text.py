@@ -23,3 +23,41 @@ def test_err_reply_after_a_send_does_not_say_nothing_was_sent():
         assert "not_paired" in text and "after the request" in text and "refused" not in text and KEY.hex() not in text
     finally:
         console.stop()
+
+
+def test_refused_text_says_nothing_was_sent(isolated_env):
+    from threeds_mcp.link.client import ResultKind, Settled
+
+    class Fake:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def self_remove(self):
+            return Settled(ResultKind.REFUSED, "link_not_paired", "none", "no key")
+
+    out, err = io.StringIO(), io.StringIO()
+    code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, 1), assume_yes=True, link_factory=lambda t: Fake())
+    assert code == 2 and "refused (link_not_paired); nothing was sent:" in err.getvalue() and "nothing changed" not in err.getvalue(), err.getvalue()
+
+
+def test_ctrl_c_during_the_settle_latches_and_prints_unknown(isolated_env):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE
+
+    class Fake:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def self_remove(self):
+            raise KeyboardInterrupt
+
+    out, err = io.StringIO(), io.StringIO()
+    code = run_remove(out, err, target=link.LinkTarget("127.0.0.1", KEY, 1), assume_yes=True, link_factory=lambda t: Fake())
+    assert code == 1 and "UNKNOWN" in err.getvalue() and "interrupted" in err.getvalue(), err.getvalue()
+    assert (state_dir() / PENDING_LATCH_FILE).exists() and KEY.hex() not in err.getvalue()

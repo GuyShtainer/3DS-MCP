@@ -97,16 +97,16 @@ def test_bad_console_proof_is_an_error(console):
 
 class Store:
     def __init__(self, key=None):
-        self.key, self.host, self.removed = key, None, False
+        self.key, self.host, self.removed, self.replaced = key, None, False, False  # removed stays False: no remove step exists
 
     def kwargs(self):
-        return dict(read_key=lambda: self.key, store_key=self._store, remove_key=self._remove, save_host=self._host)
+        return dict(read_key=lambda: self.key, store_key=self._store, save_host=self._host, replace_key=self._replace)
 
     def _store(self, key):
         self.key = key
 
-    def _remove(self):
-        self.removed, self.key = True, None
+    def _replace(self, key):
+        self.key, self.replaced = key, True
 
     def _host(self, host):
         self.host = host
@@ -140,7 +140,7 @@ def test_run_pair_replace_swaps_the_key(console):
     store = Store(OLD_KEY)
     status, _, err = run(c, store, replace=True)
     assert status == 0, err
-    assert store.removed and store.key == c.paired_key != OLD_KEY
+    assert store.replaced and store.key == c.paired_key != OLD_KEY  # via the atomic replace, no remove step
 
 
 def test_run_pair_wrong_code_exits_1_and_keeps_the_old_key(console):
@@ -166,7 +166,7 @@ def test_run_pair_unusable_stored_key_stops_first(console):
     def broken():
         raise ValueError("garbled")
 
-    status = pairing.run_pair("127.0.0.1", CODE, out, err, port=c.port, read_key=broken, store_key=print, remove_key=print, save_host=print)
+    status = pairing.run_pair("127.0.0.1", CODE, out, err, port=c.port, read_key=broken, store_key=print, save_host=print, replace_key=print)
     assert status == 2 and not c.connections
 
 
@@ -213,7 +213,7 @@ def test_replace_survives_a_crash_between_remove_and_store(console):
 
     status = pairing.run_pair(
         "127.0.0.1", CODE, io.StringIO(), io.StringIO(), port=c.port, replace=True, clock=link.Clock(50.0),
-        read_key=lambda: store.key, store_key=store._store, remove_key=store._remove, save_host=store._host, replace_key=crash,
+        read_key=lambda: store.key, store_key=store._store, save_host=store._host, replace_key=crash,
     )
     assert status == 1 and store.key == OLD_KEY and not store.removed  # no remove step ran before the failing write
 
@@ -237,3 +237,38 @@ def test_write_key_atomic_writes_0600_in_the_same_folder(tmp_path):
     assert path.read_bytes() == OLD_KEY and path.stat().st_mode & 0o777 == 0o600
     pairing.write_key_atomic(path, bytes(32))
     assert path.read_bytes() == bytes(32) and [p.name for p in path.parent.iterdir()] == ["rosalina.key"]
+
+
+def test_write_key_atomic_refuses_a_key_that_is_not_32_bytes(tmp_path):
+    path = tmp_path / "rosalina.key"
+    path.write_bytes(OLD_KEY)
+    for bad in (b"", bytes(31), bytes(33)):
+        with pytest.raises(ValueError):
+            pairing.write_key_atomic(path, bad)
+    assert path.read_bytes() == OLD_KEY and [p.name for p in tmp_path.iterdir()] == ["rosalina.key"]
+
+
+def test_write_key_atomic_reads_back_and_fsyncs_the_folder(tmp_path, monkeypatch):
+    path = tmp_path / "rosalina.key"
+    synced = []
+    real_fsync = pairing.os.fsync
+    monkeypatch.setattr(pairing.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    pairing.write_key_atomic(path, OLD_KEY)
+    assert len(synced) == 2, synced  # the file, then the folder
+    real_replace = pairing.os.replace
+
+    def corrupting(a, b):
+        real_replace(a, b)
+        b_path = pairing.Path(b)
+        b_path.write_bytes(bytes(32))
+
+    monkeypatch.setattr(pairing.os, "replace", corrupting)
+    with pytest.raises(OSError, match="read back"):
+        pairing.write_key_atomic(path, bytes(range(1, 33)))
+
+
+def test_run_pair_requires_replace_key(console):
+    c = console(code=CODE)
+    with pytest.raises(TypeError):
+        pairing.run_pair("127.0.0.1", CODE, io.StringIO(), io.StringIO(), port=c.port, read_key=lambda: OLD_KEY,
+                         store_key=print, save_host=print)

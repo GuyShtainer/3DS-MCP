@@ -219,7 +219,7 @@ def _pair(args: argparse.Namespace) -> int:
 
     return run_pair(
         host, code, sys.stdout, sys.stderr, replace=args.replace, read_key=read_rosalina_key,
-        store_key=store_rosalina_key, remove_key=lambda: rosalina_key_path().unlink(missing_ok=True), save_host=save_host,
+        store_key=store_rosalina_key, save_host=save_host,
         replace_key=lambda key: write_key_atomic(rosalina_key_path(), key),
     )
 

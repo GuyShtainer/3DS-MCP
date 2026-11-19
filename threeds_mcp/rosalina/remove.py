@@ -39,14 +39,17 @@ def run_remove(
         if ask(ASK).strip().lower() not in ("y", "yes"):
             print("nothing was sent", file=out)
             return 2
-    with link_factory(target) as lk:
-        settled = lk.self_remove()
+    try:
+        with link_factory(target) as lk:
+            settled = lk.self_remove()
+    except KeyboardInterrupt:  # s3: the human cut the settle short; the request may have gone out, so latch (safe side)
+        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.")
     if settled.kind is ResultKind.OK:
         print("done: the module is renamed to rosalina.cxi.off; it takes effect at the next boot. (An older .off file was "
               "replaced.)", file=out)
         return 0
     if settled.kind is ResultKind.REFUSED:
-        print(f"3ds-mcp rosalina remove: refused ({settled.code}); nothing changed on the console: {settled.message}", file=err)
+        print(f"3ds-mcp rosalina remove: refused ({settled.code}); nothing was sent: {settled.message}", file=err)
         return 2
     if settled.kind is ResultKind.FAILED:
         if settled.proof == "console_reply":
@@ -55,11 +58,15 @@ def run_remove(
         else:
             print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)
         return 1
+    return _unknown(err, settled.code, settled.message)
+
+
+def _unknown(err: TextIO, code: str, message: str) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina remove: {settled.code}")
+        latchfiles.write_pending(f"rosalina remove: {code}")
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
-    print(f"3ds-mcp rosalina remove: UNKNOWN ({settled.code}): {settled.message} Check the SD card for "
+    print(f"3ds-mcp rosalina remove: UNKNOWN ({code}): {message} Check the SD card for "
           f"/luma/sysmodules/rosalina.cxi and rosalina.cxi.off (`3ds-mcp rosalina check --sd <mount>`). {latched}", file=err)
     return 1
