@@ -77,7 +77,7 @@ M1S1_LIBS := -lws2_32
 endif
 # M8b: cmd.c dispatches STREAM_*, so every target that links the command layer links the stream core and the JPEG writer
 # (the 32-bit bit-writer, as on the console; -lm for the writer's tables).
-M1S1_CORE += ../src/core/cmd_stream.c ../src/core/jpeg.c ../src/core/crc32.c
+M1S1_CORE += ../src/core/cmd_stream.c ../src/core/jpeg.c
 M1S1_DEPS += ../src/core/cmd_stream.c ../src/core/cmd_stream.h ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/crc32.c
 M1S1_LIBS += -lm
 $(addprefix $(BUILD)/,test_session test_shot test_link test_ops test_fakeconsole test_stream fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
