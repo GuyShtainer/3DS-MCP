@@ -334,9 +334,6 @@ class LinkClient:
         left = count
         while left > 0:
             now = self._clock.now()
-            if deadline is not None and now > deadline:
-                self.close()
-                raise LinkLost("deadline passed")
             if now - self._last_frame_at > silence:
                 self.close()
                 raise LinkLost(f"no frame for {silence:g} s")
@@ -344,6 +341,9 @@ class LinkClient:
             try:
                 chunk = sock.recv(min(left, 65536))
             except TimeoutError:
+                if deadline is not None and self._clock.now() > deadline:  # only an empty socket ends at the deadline (r3-n1)
+                    self.close()
+                    raise LinkLost("deadline passed")
                 continue
             except OSError as exc:
                 self.close()
@@ -843,6 +843,8 @@ class Link:
             client = self.client(op.role)
         except LinkError as exc:
             return settle_connect_error(exc)
+        if op.budget_end is not None and self.clock.now() >= op.budget_end:  # the connect used it up: nothing sent (review M4 r3-s1)
+            return _refused("no_budget", f"{op.name} was not sent: the tool's time is used up")
         silence_s = LOST_S
         if op.budget_end is not None:  # the wait for the reply is cut at the tool's budget too (review M4 S1)
             silence_s = min(LOST_S, max(op.budget_end - self.clock.now(), 0.0))
@@ -1172,6 +1174,11 @@ class Link:
             except (LinkLost, LinkProtocolError, LinkError) as exc:
                 if not lost:
                     return settle_connect_error(exc)
+            except Exception as exc:  # noqa: BLE001 - after a loss the first send may have run: never FAILED (review M4 r3-n2)
+                if not lost:
+                    raise
+                self.close_role(frames.ROLE_CONTROL)
+                return _unknown("reconnect_error", f"{name} lost its reply and the reconnect raised {type(exc).__name__}")
             else:
                 silence = silence_left()  # after the connect: a slow connect uses the budget (R-S5)
                 if silence <= 0:

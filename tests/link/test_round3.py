@@ -118,3 +118,54 @@ async def test_d5_reboot_marks_routes_stale_on_any_unknown(routing_make, isolate
     text = await rig.text("n3ds_reboot")
     assert "UNKNOWN" in text and "boot_count_jump" in text, text
     assert rig.table.describe()["redetect_due"]
+
+
+# ---- round 4 (re-check of round 3): r3-s1, r3-n1, r3-n2 ----------------------------------------------------------------
+def test_r3s1_a_reboot_whose_status_and_connect_use_the_budget_is_refused_and_sends_nothing(make):
+    seen = []
+
+    def slow_status(conn: Conn, frame):
+        time.sleep(0.03)  # 6 fake seconds (under the 10 s silence rule), the budget is 5
+        conn.ok(status_payload(boot=5))
+
+    def reboot(conn: Conn, frame):
+        seen.append(frame)
+        conn.ok()
+
+    _, lk = make(lambda c: c.serve({frames.T_STATUS: slow_status, frames.T_REBOOT: reboot}))
+    result = lk.reboot(False, 5.0)
+    assert (result.kind, result.code) == (ResultKind.REFUSED, "no_budget") and not result.latches, result
+    assert not seen, "a REBOOT frame reached the console"
+
+
+def test_r3n1_a_reply_already_buffered_when_the_deadline_passes_is_read(make):
+    _, lk = make(lambda c: c.serve({frames.T_STATUS: lambda c2, f: c2.ok(status_payload(boot=5))}))
+    client = lk.client()
+    past = lk.clock.now() - 100.0
+    reply = client.call_s(frames.T_STATUS, b"", silence_s=link.LOST_S, deadline=past)
+    assert reply is not None
+
+
+def test_r3n2_a_reconnect_that_raises_after_a_loss_is_unknown_before_a_loss_it_propagates(make, monkeypatch):
+    _, lk = make(lambda c: c.serve({frames.T_STATUS: lambda c2, f: c2.ok(status_payload())}))
+    client = lk.client()
+
+    def lost(*_a, **_k):
+        raise link.LinkLost("gone")
+
+    monkeypatch.setattr(client, "call_s", lost)
+    real = lk.client
+    calls = []
+
+    def flaky(role=frames.ROLE_CONTROL):
+        calls.append(1)
+        if len(calls) == 1:
+            return real(role)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(lk, "client", flaky)
+    assert_unknown(lk.quiet(1000))
+    # before any loss the exception is not swallowed into a result
+    monkeypatch.setattr(lk, "client", lambda role=frames.ROLE_CONTROL: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        lk.quiet(1000)
