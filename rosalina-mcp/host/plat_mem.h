@@ -36,7 +36,7 @@ long plat_mem_wlog_count(void);
 size_t plat_mem_wlog_len(long i);
 const char *plat_mem_wlog_path(long i);
 uint64_t plat_mem_wlog_off(long i); /* the offset the write went to */
-/* The plat_fs_write call that crosses byte `byte` (counted over the bytes written since this call) fails with IO and has no
+/* The plat_fs_write call to a *.mcp-part file that crosses part-file byte `byte` (counted over the part-file bytes written since this call; other writes, journal lines included, neither count nor fail) fails with IO and has no
  * effect. byte < 0 disarms; plat_mem_reset disarms. */
 void plat_mem_fail_write_at(long long byte);
 
@@ -44,6 +44,9 @@ void plat_mem_fail_write_at(long long byte);
  * no lock held: the moment the worker is blocked on the card and mcp_net runs. plat_mem_reset clears it. */
 typedef void (*PlatMemHook)(void *arg);
 void plat_mem_on_write(long n, PlatMemHook cb, void *arg);
+/* R-S3: like plat_mem_on_write, but at the nth plat_unlock from now (n = 1: the next one): cb(arg) runs once, right after the
+ * lock was released (the moment another thread can take it). plat_mem_reset clears it. */
+void plat_mem_on_unlock(long n, PlatMemHook cb, void *arg);
 /* The lock of plat.h (plat_lock): 1 while this thread holds it; how often it was taken; the contract check other host
  * files call at the top of a plat_* function (aborts when the lock is held). */
 int plat_mem_lock_held(void);

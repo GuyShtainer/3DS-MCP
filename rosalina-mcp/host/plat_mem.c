@@ -33,6 +33,17 @@ void plat_lock(void)
     g_lock_takes++;
 }
 
+static long g_uhook_n;
+static void (*g_uhook_cb)(void *);
+static void *g_uhook_arg;
+
+void plat_mem_on_unlock(long n, void (*cb)(void *), void *arg)
+{
+    g_uhook_n = n;
+    g_uhook_cb = cb;
+    g_uhook_arg = arg;
+}
+
 void plat_unlock(void)
 {
     if (t_lock_depth != 1) {
@@ -43,6 +54,11 @@ void plat_unlock(void)
 #ifdef MCP_HOST_THREADS
     (void)pthread_mutex_unlock(&g_lock);
 #endif
+    if (g_uhook_cb != NULL && --g_uhook_n <= 0) { /* R-S3: the other thread's moment, right after the lock was released */
+        void (*cb)(void *) = g_uhook_cb;
+        g_uhook_cb = NULL;
+        cb(g_uhook_arg);
+    }
 }
 
 int plat_mem_lock_held(void) { return t_lock_depth; }
@@ -303,7 +319,7 @@ static struct {
     size_t len;
     uint64_t off;
 } g_wlog[WLOG_MAX];
-static long long g_fw_at = -1;   /* the write that crosses this many bytes (counted over the writes since arming) fails */
+static long long g_fw_at = -1;   /* the write to a *.mcp-part file that crosses this many part-file bytes (counted since arming) fails */
 static uint64_t g_fw_total;
 static long g_wlog_n;
 
@@ -318,6 +334,12 @@ void plat_mem_fail_write_at(long long byte)
 }
 const char *plat_mem_wlog_path(long i) { return (i >= 0 && i < g_wlog_n && i < WLOG_MAX) ? g_wlog[i].path : ""; }
 
+static int is_part_path(const char *p)
+{
+    size_t n = strlen(p);
+    return n >= 9u && strcmp(p + n - 9u, ".mcp-part") == 0;
+}
+
 int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
 {
     if (g_hook_cb != NULL && --g_hook_n <= 0) {
@@ -328,11 +350,13 @@ int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
     if (fails()) {
         return PLAT_E_IO;
     }
-    if (g_fw_at >= 0 && (uint64_t)g_fw_at >= g_fw_total && (uint64_t)g_fw_at < g_fw_total + len) {
-        return PLAT_E_IO; /* the write that crosses the chosen byte fails and has no effect */
-    }
-    g_fw_total += len;
     Handle *h = handle_of(f);
+    if (g_fw_at >= 0 && h != NULL && is_part_path(g_nodes[h->node].path)) { /* R-N4: only writes to *.mcp-part count */
+        if ((uint64_t)g_fw_at >= g_fw_total && (uint64_t)g_fw_at < g_fw_total + len) {
+            return PLAT_E_IO; /* the write that crosses the chosen byte fails and has no effect */
+        }
+        g_fw_total += len;
+    }
     if (h == NULL || !h->writable || (buf == NULL && len > 0) || off > MAX_FILE) {
         return PLAT_E_INVAL;
     }
@@ -553,6 +577,7 @@ void plat_mem_reset(void)
     g_fw_at = -1;
     g_fw_total = 0u;
     g_hook_cb = NULL;
+    g_uhook_cb = NULL;
     g_fail_after = -1;
     g_fail_once = -1;
     g_tear = -1;

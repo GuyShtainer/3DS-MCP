@@ -104,7 +104,9 @@ typedef struct CmdCtx {
      * the console sets it to 0 and runs mcp_work. Locking (B1): everything in this struct that both threads touch (pend,
      * job, link.release_*, link.bulk_running, the journal's ring) is read and written under plat_lock. */
     Journal *journal;
-    int allow_no_journal;
+#ifdef MCP_HOST_TEST
+    int allow_no_journal; /* host tests only: the console build has no such switch (R-N3) */
+#endif
     int auto_worker;
     uint32_t sess_serial;  /* last Session.serial handed out */
     uint32_t pend_order;

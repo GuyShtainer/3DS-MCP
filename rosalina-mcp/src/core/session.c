@@ -7,6 +7,7 @@
 
 #include "b32.h"
 #include "cmd.h"
+#include "cmd_fs.h"
 #include "cmd_stream.h"
 #include "hmac.h"
 #include "plat.h"
@@ -588,6 +589,71 @@ static void drop_front(Session *s, size_t n)
     s->rx_len -= n;
 }
 
+/* M6a: the file side of DATA. A DATA frame has no tag, so its payload is streamed: the header is consumed at once and
+ * data_left counts the payload bytes still to come. Bytes handed to cmd_fs_data leave rx_buf at once; bytes it did not take
+ * stay at the front, and the pump stops decoding and reading for this session until a later call takes them.
+ * Returns 0 = nothing more to do now (stalled or need more bytes), 1 = frame finished, 2 = close. */
+static int take_data(Session *s)
+{
+    while (s->data_left > 0u && s->rx_len > 0u) {
+        size_t n = (s->rx_len < s->data_left) ? s->rx_len : (size_t)s->data_left;
+        long took;
+        if (s->data_drop) {
+            took = (long)n; /* a failed upload: the bytes go nowhere and nothing is answered */
+        } else {
+            took = cmd_fs_data(s->cmd, s->serial, s->rx_buf, n);
+            if (took == CMD_FS_E_OVER || took == CMD_FS_E_NONE) {
+                (void)session_err(s, MCP_E_BAD_FRAME, PT_DATA);
+                return 2;
+            }
+            if (took == CMD_FS_E_FAILED) {
+                unsigned code = 0u;
+                uint32_t detail = 0u;
+                cmd_fs_net_fail(s->cmd, s->serial, &code, &detail);
+                s->data_drop = 1;
+                (void)session_err(s, code != 0u ? code : MCP_E_IO, detail);
+                continue; /* the rest of this frame is now dropped */
+            }
+            if (took < 0) {
+                return 2;
+            }
+            if (took == 0) {
+                return 0; /* the worker has to write a block first: offered again on the next pump */
+            }
+        }
+        drop_front(s, (size_t)took);
+        s->data_left -= (uint32_t)took;
+    }
+    return (s->data_left == 0u) ? 1 : 0;
+}
+
+/* The header of a DATA frame at the front of rx_buf, when this connection may send one: a bulk session that owns a write
+ * (or one whose upload failed). Anything else is left to the old path (BAD_FRAME). 0 = not this path, 1 = header taken,
+ * 3 = need more bytes, 2 = close. */
+static int open_data_frame(Session *s)
+{
+    ProtoHeader h;
+    if (s->rx_len < PROTO_HEADER_LEN) {
+        return (s->rx_len > 3u && s->rx_buf[3] == PT_DATA && s->state == SESS_AUTHED && s->role == MCP_ROLE_BULK) ? 3 : 0;
+    }
+    if (s->rx_buf[3] != PT_DATA || s->state != SESS_AUTHED || s->role != MCP_ROLE_BULK || s->cmd == NULL) {
+        return 0;
+    }
+    if (!s->data_drop && !cmd_fs_owns_write(s->cmd, s->serial)) {
+        return 0;
+    }
+    if (proto_header_decode(s->rx_buf, &h) != PROTO_OK || h.type != PT_DATA) {
+        return 0;
+    }
+    if (proto_seq_take(&s->rx, h.seq) != PROTO_OK) {
+        (void)session_err(s, MCP_E_BAD_FRAME, (uint32_t)(-PROTO_E_SEQ));
+        return 2;
+    }
+    drop_front(s, PROTO_HEADER_LEN);
+    s->data_left = h.len;
+    return 1;
+}
+
 /* One frame from the front of rx_buf. 0 = none complete yet, 1 = handled (keep), 2 = close. */
 static int step_frame(Session *s)
 {
@@ -596,6 +662,22 @@ static int step_frame(Session *s)
     size_t consumed = 0;
     int rc;
     int act;
+    if (s->data_left == 0u) {
+        rc = open_data_frame(s);
+        if (rc == 2) {
+            return 2;
+        }
+        if (rc == 3) {
+            return 0;
+        }
+        if (rc == 1) {
+            rc = take_data(s);
+            return rc == 2 ? 2 : (rc == 0 && s->data_left > 0u ? 0 : 1);
+        }
+    } else {
+        rc = take_data(s);
+        return rc == 2 ? 2 : (s->data_left > 0u ? 0 : 1);
+    }
     rc = proto_decode(s->rx_buf, s->rx_len, PROTO_DIR_MAC, s->have_key ? s->key : NULL, &s->rx, &h, &payload,
                       &consumed);
     if (rc == PROTO_NEED_MORE) {
@@ -609,6 +691,7 @@ static int step_frame(Session *s)
         (void)session_err(s, MCP_E_BAD_FRAME, (uint32_t)(-rc));
         return 2;
     }
+    s->data_drop = 0; /* a command after a failed upload ends the silent drop */
     act = on_frame(s, &h, payload);
     drop_front(s, consumed);
     return (act != 0) ? 2 : 1;
@@ -656,6 +739,42 @@ void link_timers_expire(LinkState *l, uint32_t now_ms)
     plat_unlock();
 }
 
+/* M6a: the download side of this session. Called from pump_tail on the bulk session: cmd_fs_pull hands over at most one chunk
+ * per call (written in place after the header, so session_send adds no copy). A bounded number of frames per pump, so the
+ * other sessions are served. 0 = fine, 1 = close. */
+#define PULL_FRAMES_PER_PUMP 8u
+static int pull_download(Session *s)
+{
+    unsigned k;
+    for (k = 0; k < PULL_FRAMES_PER_PUMP; k++) {
+        size_t n = 0;
+        uint64_t total = 0;
+        uint8_t sha[SHA256_DIGEST_LEN];
+        uint8_t end[8u + SHA256_DIGEST_LEN];
+        int rc = cmd_fs_pull(s->cmd, s->serial, s->tx_buf + PROTO_HEADER_LEN, SESSION_DATA_CHUNK, &n, &total, sha);
+        if (rc == PULL_DATA) {
+            if (session_send(s, PT_DATA, 0, s->tx_buf + PROTO_HEADER_LEN, n) != 0) {
+                return 1;
+            }
+            continue;
+        }
+        if (rc == PULL_END) {
+            wr_u64(end, total);
+            memcpy(end + 8, sha, SHA256_DIGEST_LEN);
+            return (session_send(s, PT_END, 1u, end, sizeof end) != 0) ? 1 : 0; /* flag bit 0: the SHA-256 follows */
+        }
+        if (rc == PULL_FAIL) {
+            unsigned code = 0u;
+            uint32_t detail = 0u;
+            cmd_fs_net_fail(s->cmd, s->serial, &code, &detail);
+            (void)session_err(s, MCP_E_IO, detail); /* PROTOCOL 6.3: ERR IO, detail = the result code */
+            return 0;
+        }
+        break; /* PULL_WAIT or PULL_NONE */
+    }
+    return 0;
+}
+
 /* After the frames: the worker (if ours), the replies it left, the post step they allow, PROGRESS, then the clocks. A
  * connection with a command queued or running is not idle (PROTOCOL 6.4). */
 static int pump_tail(Session *s)
@@ -669,13 +788,17 @@ static int pump_tail(Session *s)
         if (closing != 0 || cmd_progress(s) != 0) {
             return 1;
         }
+        if (s->role == MCP_ROLE_BULK && pull_download(s) != 0) {
+            return 1;
+        }
     }
     now = plat_now_ms();
     link_timers_expire(lk(s), now);
     if (s->state != SESS_AUTHED && (uint32_t)(now - s->start_ms) > MCP_AUTH_TIMEOUT_MS) {
         return 1;
     }
-    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
+    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && !cmd_fs_owns(s->cmd, s->serial) &&
+        (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
         return 1;
     }
     return 0;

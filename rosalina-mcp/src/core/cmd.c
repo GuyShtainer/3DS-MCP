@@ -137,6 +137,7 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
     CmdPend *p = NULL;
     unsigned i;
     unsigned err = 0u;
+    int no_journal_refused;
     if (queued != NULL) {
         *queued = 0;
     }
@@ -150,7 +151,9 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
 #else
 #define MCP_NO_JOURNAL_OK 0 /* on the console a missing journal always refuses (S7) */
 #endif
-    if (has_op && c->journal == NULL && !MCP_NO_JOURNAL_OK) {
+    no_journal_refused = (has_op && c->journal == NULL && !MCP_NO_JOURNAL_OK);
+#undef MCP_NO_JOURNAL_OK
+    if (no_journal_refused) {
         err = MCP_E_JOURNAL; /* S7: no journal, no S command */
     } else if (has_op && c->journal != NULL && !journal_op_id_ok(c->journal, payload)) {
         err = MCP_E_BAD_OP_ID; /* ahead of the console's boot count or line */

@@ -170,6 +170,13 @@ delete deny - /luma/mcp/key.bin
 read deny - /LUMA/MCP/KEY.BIN
 write deny - /LUMA/MCP/KEY.BIN
 read deny - /Luma/Mcp/Key.Bin
+read deny - /luma/mcp/key.bin.tmp
+write deny - /luma/mcp/key.bin.tmp
+mkdir deny - /luma/mcp/key.bin.tmp
+delete deny - /luma/mcp/key.bin.tmp
+read deny - /LUMA/MCP/KEY.BIN.TMP
+read deny - /Luma/Mcp/Key.Bin.Tmp
+read deny - /%20luma/mcp/key.bin.tmp
 write deny - /Luma/Mcp/Key.Bin
 read allow - /lumax/a
 write deny - /lumax/a

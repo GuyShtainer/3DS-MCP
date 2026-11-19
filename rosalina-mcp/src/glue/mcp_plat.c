@@ -442,6 +442,28 @@ uint8_t plat_random_source(void)
 }
 
 /* ---- the key ---- */
+/* key.bin is missing: a cut between delete and rename (plat_key_write) leaves the key only in key.bin.tmp. A temp of exactly
+ * 32 bytes finishes the rename (PLAN 6.2 rule); any other temp is deleted (it is never readable by a file command either way).
+ * Returns the open result of key.bin after the recovery, or PLAT_E_NOENT when nothing was recovered. */
+static int recover_key_tmp(PlatFile *out)
+{
+    PlatFile t;
+    uint8_t b[33];
+    size_t got = 0;
+    int ok = 0;
+    if (plat_fs_open(KEY_TMP, PLAT_O_READ, &t) != PLAT_OK)
+        return PLAT_E_NOENT;
+    if (plat_fs_read(t, 0, b, sizeof b, &got) == PLAT_OK && got == 32u)
+        ok = 1;
+    (void)plat_fs_close(t);
+    memset(b, 0, sizeof b);
+    if (ok && plat_fs_rename(KEY_TMP, KEY_PATH) == PLAT_OK)
+        return plat_fs_open(KEY_PATH, PLAT_O_READ, out);
+    if (!ok)
+        (void)plat_fs_delete(KEY_TMP);
+    return ok ? PLAT_E_IO : PLAT_E_NOENT;
+}
+
 int McpPlat_LoadKey(void)
 {
     PlatFile f;
@@ -449,6 +471,8 @@ int McpPlat_LoadKey(void)
     size_t got = 0;
     int rc = plat_fs_open(KEY_PATH, PLAT_O_READ, &f);
     int state;
+    if (rc == PLAT_E_NOENT)
+        rc = recover_key_tmp(&f);
     if (rc == PLAT_E_NOENT)
         state = PLAT_E_NOENT;
     else if (rc != PLAT_OK)

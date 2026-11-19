@@ -911,6 +911,50 @@ unsigned cmd_fs_fail_code(const CmdCtx *c)
     return code;
 }
 
+void cmd_fs_net_fail(CmdCtx *c, uint32_t serial, unsigned *code, uint32_t *detail)
+{
+    unsigned cd = 0u;
+    uint32_t dt = 0u;
+    if (c != NULL && c->fs != NULL && serial != 0u) {
+        FsXfer *x = &c->fs->x;
+        plat_lock();
+        cd = x->fail;
+        dt = x->fail_detail;
+        if (x->state != XS_IDLE && x->owner == serial && x->fail != 0u) {
+            x->drop = 1; /* the pump runs drop_write (part file and slot kept) or close_read */
+        }
+        plat_unlock();
+    }
+    if (code != NULL) {
+        *code = cd;
+    }
+    if (detail != NULL) {
+        *detail = dt;
+    }
+}
+
+int cmd_fs_owns(const CmdCtx *c, uint32_t serial)
+{
+    int r = 0;
+    if (c != NULL && c->fs != NULL && serial != 0u) {
+        plat_lock();
+        r = (c->fs->x.state != XS_IDLE && c->fs->x.owner == serial);
+        plat_unlock();
+    }
+    return r;
+}
+
+int cmd_fs_owns_write(const CmdCtx *c, uint32_t serial)
+{
+    int r = 0;
+    if (c != NULL && c->fs != NULL && serial != 0u) {
+        plat_lock();
+        r = (c->fs->x.state != XS_IDLE && c->fs->x.kind == XK_WRITE && c->fs->x.owner == serial);
+        plat_unlock();
+    }
+    return r;
+}
+
 int cmd_fs_pull(CmdCtx *c, uint32_t serial, uint8_t *out, size_t cap, size_t *n, uint64_t *total, uint8_t sha[32])
 {
     CmdFs *fs;
@@ -1514,14 +1558,16 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
     uint8_t digest[32];
     CmdPend t;
     int ok;
+    int failed_ok;
     int rc;
     int w;
     plat_lock();
     ok = (x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == p->owner && p->owner != 0u && !x->drop && !x->abort &&
           x->end_req && x->recv == x->size);
+    failed_ok = (x->fail != 0u && x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == p->owner && p->owner != 0u &&
+                 !x->drop && !x->abort && x->end_req);
     plat_unlock();
-    if (!ok && !(x->fail != 0u && x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == p->owner && p->owner != 0u &&
-                 !x->drop && !x->abort && x->end_req)) {
+    if (!ok && !failed_ok) {
         cmd_pend_err(p, MCP_E_NOT_FOUND, 1u);
         return 0;
     }
@@ -2077,7 +2123,10 @@ static int exec_grant_add(CmdCtx *c, CmdPend *p)
         cmd_pend_err(p, MCP_E_IO, 0u);
         return 0;
     }
-    if (!fs->allow_write) {
+    plat_lock();
+    rc = fs->allow_write;
+    plat_unlock();
+    if (!rc) {
         cmd_pend_err(p, MCP_E_PERM_OFF, 0u);
         return 0;
     }

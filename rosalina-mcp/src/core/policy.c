@@ -214,7 +214,10 @@ PolicyVerdict policy_may_read(const char *path)
     if (v != POLICY_OK) {
         return v;
     }
-    return eq_nocase(path, "/luma/mcp/key.bin") ? POLICY_NOT_READABLE : POLICY_OK;
+    if (eq_nocase(path, "/luma/mcp/key.bin") || eq_nocase(path, "/luma/mcp/key.bin.tmp")) {
+        return POLICY_NOT_READABLE; /* the key and its temp file (mcp_plat writes the key to the .tmp first) */
+    }
+    return POLICY_OK;
 }
 
 PolicyVerdict policy_may_write(const char *path, const PolicyGrants *grants)
