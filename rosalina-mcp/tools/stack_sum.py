@@ -91,6 +91,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "osGetTime": _IPC,
     "FSUSER_OpenDirectory": _IPC,
     "FSDIR_Close": _IPC,
+    "FSUSER_GetSdmcArchiveResource": _IPC,
 }
 
 # A caller that makes an indirect call, with why that is accepted. The callee is not a graph edge, so its own stack

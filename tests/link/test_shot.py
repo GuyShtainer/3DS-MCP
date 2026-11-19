@@ -153,7 +153,7 @@ def test_ping_status_and_two_shots_on_one_connection(start):
     fake = start()
     with client(fake.port) as c:
         c.ping()
-        assert len(c.status()) == frames.STATUS_LEN
+        assert len(c.status()) == 94  # the fake sends CMD_STATUS_LEN since M1c-1 (frames.STATUS_LEN is the 72-byte minimum)
         assert c.shot(frames.SCREEN_TOP).pixels == c.shot(frames.SCREEN_TOP).pixels
 
 

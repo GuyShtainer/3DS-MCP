@@ -513,6 +513,24 @@ def test_describe_lists_what_a_72_byte_status_does_not_carry():
     assert "battery_pct" not in data["console"]
 
 
+def _console_94() -> bytes:
+    """What the console sends since M1c-1: the hand-written 94 bytes with bytes 72 and 73 at 0xFF (the M2 glue fills them)."""
+    from tests.link.test_frames import vector
+
+    out = bytearray(vector("status_ok_94"))
+    out[72] = out[73] = 0xFF
+    return bytes(out)
+
+
+def test_describe_94_byte_status_lists_no_sd_timers_or_battery_charging():
+    data = _described(_console_94())
+    left = data["not_reported_yet"]
+    assert not ({"sd_free", "timers", "battery_charging"} & set(left)), left
+    assert {"running_title", "cpu_clock", "module_headroom", "permissions", "armed", "grants", "staged_update", "stream"} <= set(left)
+    assert data["console"]["sd_free"] == 4 << 30 and data["console"]["quiet_ms_left"] == 1000
+    assert "battery_pct" not in data["console"] and {"battery_pct", "charging"} <= set(data["not_read"])
+
+
 def test_describe_shows_carried_fields_and_hides_the_running_title():
     from tests.link.test_frames import vector
 

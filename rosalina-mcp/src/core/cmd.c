@@ -18,6 +18,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->sys_floor = sys_floor;
     c->link_start_ms = link_start_ms;
     c->auto_worker = 1;
+    c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
 }
 
 const char *cmd_name(uint8_t type)
@@ -362,6 +363,14 @@ static void to_reply(CmdPend *p)
     plat_unlock();
 }
 
+/* A command finished: it wrote journal lines, so the card changed and SD free is read again (M1c-1). */
+static void mark_card(CmdCtx *c)
+{
+    plat_lock();
+    c->sd_dirty = 1;
+    plat_unlock();
+}
+
 static void finish(CmdCtx *c, CmdPend *p)
 {
     if (p->code == 0u && p->post) { /* OK first, then the post step writes `done` */
@@ -380,6 +389,7 @@ static void finish(CmdCtx *c, CmdPend *p)
     }
     cmd_journal_done(c, p, p->code);
     to_reply(p);
+    mark_card(c);
 }
 
 static int exec(CmdCtx *c, CmdPend *p)
@@ -445,6 +455,7 @@ static void run_post(CmdCtx *c, CmdPend *p)
         (void)cmd_post_sys(c, p);
     }
     release(p);
+    mark_card(c);
 }
 
 /* The oldest entry in state `from`; with to != from it is moved to `to` in the same locked step (QUEUED -> TAKEN). */
@@ -492,5 +503,32 @@ int cmd_worker_step(CmdCtx *c)
         return 0;
     }
     start(c, p);
+    return 1;
+}
+
+int cmd_sd_free_poll(CmdCtx *c)
+{
+    uint64_t fr = 0, tot = 0;
+    uint32_t now;
+    int due;
+    if (c == NULL) {
+        return 0;
+    }
+    now = plat_now_ms();
+    plat_lock();
+    due = !c->job.active && (!c->sd_polled || c->sd_dirty || (uint32_t)(now - c->sd_read_ms) >= CMD_SD_POLL_MS);
+    plat_unlock();
+    if (!due) {
+        return 0;
+    }
+    if (plat_fs_free_space(&fr, &tot) != PLAT_OK) { /* outside the lock: plat.h never holds it across a plat_* call */
+        fr = ~(uint64_t)0;
+    }
+    plat_lock();
+    c->sd_free = fr;
+    c->sd_read_ms = now;
+    c->sd_polled = 1;
+    c->sd_dirty = 0;
+    plat_unlock();
     return 1;
 }

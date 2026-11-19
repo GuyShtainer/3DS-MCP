@@ -160,5 +160,6 @@ void McpWork_ThreadMain(void)
             if (cmd_worker_step(&g_cmd) == 0)
                 break;
         }
+        (void)cmd_sd_free_poll(&g_cmd); /* STATUS byte 74: link start, every 5 s with no job, after each command */
     }
 }

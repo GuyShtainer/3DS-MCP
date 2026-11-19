@@ -137,6 +137,19 @@ async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payloa
     assert text.startswith("REFUSED no_go") and word in text, text
 
 
+async def test_preflight_94_byte_status_battery_no_go_wording(make, isolated_env):
+    """M1c-1: bytes 72 and 73 are 0xFF until the M2 glue fills them; the no-go says so in these words, and it is expected."""
+    from tests.link.test_frames import vector
+
+    payload = bytearray(vector("status_ok_94"))
+    payload[72] = payload[73] = 0xFF
+    rig = rig_for(make(status_scenario(bytes(payload))), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith("REFUSED no_go"), text
+    assert "battery_unreadable: battery not read (this build may not read it yet)" in text, text
+    assert not any(w in text for w in ("sd_unreadable", "sd_not_reported", "sd_low")), text
+
+
 async def test_preflight_72_byte_status_names_both_missing_readings(make, isolated_env):
     rig = rig_for(make(status_scenario(status_payload())), isolated_env)
     text = await rig.text("n3ds_preflight")
