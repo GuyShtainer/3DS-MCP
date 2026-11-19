@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 IMAGE_MODES = ("none", "region", "screen")
 CAP_RAW_SHOT = 1  # PROTOCOL.md section 7 capability bit (not imported from link.detect: that module reaches screens.image)
+JPEG_QUALITY = 3  # the JPEG shot starts at the best quality and steps down on TOO_BIG
 RIGHT_EYE_MAY_EXIST = "the top screen was in 3D; this shot has the left eye only; ask again with right_eye=true for both eyes"
 RIGHT_EYE_TOOL_TEXT = (
     "Pass right_eye=true when you need the stereo pair: the projects on this console draw in stereo 3D, and the right eye "
@@ -186,7 +187,7 @@ def build_screen_specs(
         state = await screens.bootstrap(session, name)
         return ok(f"context {state.name} verified by {state.how}", name=state.name, how=state.how)
 
-    async def _link_capture(which: str, right_eye: bool) -> MacroResult | ToolResult:
+    async def _link_capture(which: str, right_eye: bool, jpeg: bool = False) -> MacroResult | ToolResult:
         """The route="link" shot: one raw SHOT on a control connection, converted to RGB. Returns a ``MacroResult`` shaped
         like the macro's, or the ``ToolResult`` that ends the call (REFUSED before anything is sent, FAILED after)."""
         from threeds_mcp.link import client as link_client  # here: link.convert imports screens.image (import cycle)
@@ -199,8 +200,24 @@ def build_screen_specs(
         if right_eye and which in ("top", "both"):
             wanted |= SCREEN_RIGHT_EYE
 
+        jpeg_notes: list[str] = []
+
         def run() -> link_client.ShotResult:
             with link_client.LinkClient(target.host, target.port, target.key) as link:
+                if jpeg:
+                    quality = JPEG_QUALITY
+                    while True:  # TOO_BIG: one quality lower, down to 0; LOW_MEMORY (or still too big): the raw shot
+                        try:
+                            return link.shot(wanted, fmt=1, quality=quality)
+                        except link_client.ConsoleError as exc:
+                            if exc.name == "TOO_BIG" and quality > 0:
+                                quality -= 1
+                                jpeg_notes.append(f"JPEG too big at quality {quality + 1}; retried at {quality}")
+                                continue
+                            if exc.name in ("TOO_BIG", "LOW_MEMORY"):
+                                jpeg_notes.append(f"JPEG refused ({exc.name}); raw shot instead")
+                                break
+                            raise
                 return link.shot(wanted)
 
         try:
@@ -224,7 +241,7 @@ def build_screen_specs(
             return failed(Reason.LINK_ERROR, f"the console refused the shot: {exc.name}", code=exc.name, **data)
         except link_client.LinkProtocolError as exc:
             return failed(Reason.LINK_PROTOCOL, f"the link broke its rules and was closed: {exc}")
-        notes = list(shot.notes)
+        notes = jpeg_notes + list(shot.notes)
         if not shot.authenticated:
             notes.append("the shot body was not covered by a verified hash (unauthenticated)")
         if shot.late_torn or any(h.torn for h in shot.headers.values()):
@@ -248,6 +265,7 @@ def build_screen_specs(
         inline_all: bool = False,
         scale: Literal[1, 2, 4] = 1,
         route: Literal["auto", "link", "stock"] = "auto",
+        format: Literal["raw", "jpeg"] = "raw",
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
@@ -264,8 +282,15 @@ def build_screen_specs(
         route "link" asks the Rosalina-MCP fork over Wi-Fi instead (needs the fork, a paired key and no verified context):
         no input is sent and the app is not paused; "stock" is the menu macro above; "auto" (the default) takes the link when
         the fork answered at the last detection and reports raw shots, else stock. The road is fixed when the call starts: a
-        link failure is this call's result and the call is never repeated on stock. On stock the reply says "weak route"."""
+        link failure is this call's result and the call is never repeated on stock. On stock the reply says "weak route".
+        format "jpeg" (link route only) asks the console for one small JPEG per screen (at most 65,512 bytes, quality loss,
+        far faster than raw); when a screen does not fit it retries one quality lower and, if the console has no room, takes
+        the raw shot and says so. right_eye works the same way on both formats."""
         scale = _check_scale(scale)
+        if format not in ("raw", "jpeg"):
+            raise Refused(Reason.BAD_ARGUMENT, 'format is "raw" or "jpeg"')
+        if format == "jpeg" and route == "stock":
+            raise Refused(Reason.BAD_ARGUMENT, 'format "jpeg" needs the link route')
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -278,7 +303,7 @@ def build_screen_specs(
             return decision.refusal
         route = decision.route  # fixed for the rest of this call
         if route == "link":
-            result = await _link_capture(which, right_eye)
+            result = await _link_capture(which, right_eye, format == "jpeg")
             if isinstance(result, ToolResult):
                 if routes is not None and result.reason in (Reason.LINK_LOST, Reason.LINK_UNREACHABLE, Reason.LINK_PROTOCOL):
                     routes.mark_lost(f"n3ds_screenshot: {result.reason.value}")

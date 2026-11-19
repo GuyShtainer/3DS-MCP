@@ -167,6 +167,7 @@ typedef struct CmdCtx {
     uint8_t *(*burst_take)(size_t bytes);
     void (*burst_give)(uint8_t *p);
     BulkSend bsend;
+    ShotJpeg sjpeg;          /* M8b-2: the JPEG SHOT pending on mcp_enc (cmd_shot.h) */
     uint8_t low_memory;      /* 1 after a burst or a send stopped on the floor; the glue shows "low memory (an applet may be open)" */
 } CmdCtx;
 
@@ -178,6 +179,20 @@ int bsend_begin_burst(CmdCtx *c, const Session *s, unsigned screen, int half, un
 int bsend_capture(CmdCtx *c);
 void bsend_end(CmdCtx *c);
 void bsend_burst_ok(const BulkSend *b, uint8_t out[SHOT_HDR_LEN + 2u]);
+
+/* M8b-2 (cmd_shot.c): the JPEG SHOT, PLAN 5.5. cmd_shot answers BUSY / LOW_MEMORY / BAD_FB clean, else takes the 64 KB output
+ * arena (the stream's hook) and the snapshot arena, copies the first group, and posts the job; no reply yet.
+ *   mcp_enc  : if (shot_jpeg_want(c)) shot_jpeg_encode(c);   (touches StreamCtx's strip, store and work: the stream is off)
+ *   mcp_net  : shot_jpeg_pump(c, s) for every session on each pass, and once with s = NULL (frees what an ended session left).
+ *              Sends OK, the DATA frames and END when the job is done; a failed encode answers ERR (TOO_BIG for the sink's
+ *              overflow, else IO); the SHOT_JPEG_DEADLINE_MS deadline answers ERR IO and raises abort. 0 keep, 1 close s.
+ *   shot_jpeg_session_gone: cmd_session_gone's hook. shot_jpeg_quiesced: the teardown waits for it (both arenas back).
+ * While pending or sending, HOLD_SEND is counted in link.send_active. */
+int shot_jpeg_want(CmdCtx *c);
+int shot_jpeg_encode(CmdCtx *c);
+int shot_jpeg_pump(CmdCtx *c, Session *s);
+void shot_jpeg_session_gone(CmdCtx *c, const Session *s);
+int shot_jpeg_quiesced(const CmdCtx *c);
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms);
 

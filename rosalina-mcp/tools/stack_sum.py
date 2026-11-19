@@ -111,6 +111,15 @@ ALLOW_INDIRECT: dict[str, str] = {
     "bsend_capture": "stops a burst on the floor: the arena give hook (cmd_shot.c)",
     "bulk_send_pump": "ends a burst: the arena give hook (session.c)",
     "session_wipe": "ends a burst with the connection: the arena give hook (session.c)",
+    # M8b-2: the JPEG encoder's write callback reaches the sink through a pointer (vendor JPEGENC.c calls pfnWrite from its
+    # flush paths; jpeg.c's write_cb calls the sink, a bounded copy into the 64 KB output arena in cmd_shot.c / cmd_stream.c).
+    "JPEGEncodeEnd": "flushes through pfnWrite -> write_cb -> the sink (vendor JPEGENC.c, jpeg.c)",
+    "JPEGAddMCU": "flushes through pfnWrite -> write_cb -> the sink (vendor JPEGENC.c, jpeg.c)",
+    "JPEGEncodeBegin": "writes the headers through pfnWrite -> write_cb -> the sink (vendor JPEGENC.c, jpeg.c)",
+    "write_cb": "calls the sink through a pointer (jpeg.c); the sink is a bounded copy",
+    "mj_begin": "the sink call, inlined (jpeg.c)",
+    "mj_feed": "the sink call, inlined (jpeg.c)",
+    "mj_end": "the sink call, inlined (jpeg.c)",
 }
 
 

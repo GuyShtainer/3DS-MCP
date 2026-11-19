@@ -21,6 +21,7 @@
 #define MCP_CORE_SYS 1
 #define MCP_PRIO_NET 0x21
 #define MCP_PRIO_WORK 0x30
+#define MCP_PRIO_ENC 0x3F
 
 /* Link status words (PLAN 8.1). The page prints them; the code is the last error where the word has one. */
 typedef enum {
@@ -57,6 +58,11 @@ void McpWork_ThreadMain(void);
 CmdCtx *McpWork_Cmd(void);
 
 /* ---- mcp_net.c ---- */
+void McpEnc_ThreadMain(void);
+void McpStream_StartThread(void);      /* mcp_enc: core 3 first, core 1 when that is refused */
+void McpStream_Attach(struct CmdCtx *c); /* start_link: after cmd_init */
+void McpStream_Detach(struct CmdCtx *c); /* mcp_net teardown: stop, wait until nothing is in the stream or a JPEG shot */
+int McpStream_Core(void);              /* the core mcp_enc runs on (-1 = not started); the STATUS table has no byte for it */
 void McpNet_ThreadMain(void);
 Result McpNet_Start(u32 port);
 void McpNet_Wake(void);

@@ -24,6 +24,8 @@
 #include "plat.h"
 #include "session.h"
 #include "shot_timing.h"
+#include "cmd_stream.h"
+#include "cmd_shot.h"
 
 #define NET_STACK 0x4000u
 #define NET_CONNS 4 /* the core admits LINK_MAX_CONNS of these; the extra id carries the ERR BUSY answer */
@@ -319,9 +321,19 @@ static void accept_one(void)
 
 static void pump_all(void)
 {
+    CmdCtx *c = McpWork_Cmd();
     for (int i = 0; i < NET_CONNS; i++)
-        if (g_used[i] && session_pump(&g_sess[i]) != 0)
+        if (g_used[i] && (session_pump(&g_sess[i]) != 0 || shot_jpeg_pump(c, &g_sess[i]) != 0))
             close_conn(i);
+    if (c->stream != NULL)
+    {
+        Session *ss = c->stream->sess;
+        if (ss == NULL)
+            ss = (c->stream->tx_sess != NULL) ? c->stream->tx_sess : c->stream->note_sess;
+        if (stream_pump(c, ss) != 0 && ss != NULL)
+            close_conn((int)(ss - g_sess));
+    }
+    (void)shot_jpeg_pump(c, NULL); /* sweeps a finished or aborted JPEG shot */
 }
 
 static bool wifi_up(void)
@@ -343,6 +355,7 @@ static void nap(u32 ms)
 static void teardown(void)
 {
     close_all_conns();
+    McpStream_Detach(McpWork_Cmd());
     close_fd(&g_listen);
     if (g_soc)
         (void)miniSocExit();
@@ -360,6 +373,8 @@ static void low_memory_check(void)
     uint64_t freeb = 0;
     if (c->low_memory != 0u && plat_region_free(PLAT_REGION_SYSTEM, &freeb) == PLAT_OK && freeb >= c->sys_floor)
         c->low_memory = 0u;
+    if (c->stream != NULL && plat_region_free(PLAT_REGION_SYSTEM, &freeb) == PLAT_OK)
+        stream_mem_poll(c, freeb);
 }
 
 /* One round while the listener is up: false when the listener or Wi-Fi is lost. */

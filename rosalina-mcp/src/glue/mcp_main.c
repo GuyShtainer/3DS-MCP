@@ -118,6 +118,7 @@ void Mcp_Init(void)
     }
     g_work_made = R_SUCCEEDED(MyThread_Create(&g_work_thread, McpWork_ThreadMain, g_work_stack, WORK_STACK,
                                               MCP_PRIO_WORK, MCP_CORE_SYS));
+    McpStream_StartThread();
 }
 
 /* PLAN 4.4: stop the stream, end the bulk job, close sockets, miniSocExit, free any arena. mcp_net does all of that

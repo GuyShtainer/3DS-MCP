@@ -212,6 +212,7 @@ static void start_link(void)
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
+    McpStream_Attach(&g_cmd);
     g_cmd.auto_worker = 0; /* this thread is the worker */
     g_cmd.held_cap = MCP_HELD_CAP; /* PLAN 2.4: 0 = no cap beyond the floor; the ledger in mcp_mem.c applies it */
     McpMem_SetHeldCap(g_cmd.held_cap);

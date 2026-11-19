@@ -220,6 +220,7 @@ void cmd_session_gone(Session *s)
         return;
     }
     stream_session_gone(s->cmd, s);
+    shot_jpeg_session_gone(s->cmd, s);
     plat_lock();
     for (i = 0; i < CMD_PEND_MAX; i++) {
         CmdPend *p = &s->cmd->pend[i];

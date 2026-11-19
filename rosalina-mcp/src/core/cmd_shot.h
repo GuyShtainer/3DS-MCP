@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * SHOT (PROTOCOL.md sections 4 and 9; PLAN 2.4, 5.1, 5.2) and its pure parts, exposed for the host tests.
  *
- * Request (4 bytes): screens (1 top, 2 bottom, 3 both, +4 right eye), format (0 raw; 1 jpeg is UNSUPPORTED until M8a),
+ * Request (4 bytes): screens (1 top, 2 bottom, 3 both, +4 right eye), format (0 raw, 1 jpeg: cmd.h shot_jpeg_*),
  * quality (0..3, ignored for raw), scale (1 or 2, ignored for raw). Frame flag bit 0 asks for a hashed END.
  * Reply: OK with one 21-byte image header per screen (order top left, bottom, top right), then DATA frames of at most
  * 16 KB carrying the screens' bytes one after the other, then END (u64 total, flag bit 0: SHA-256 of the DATA bytes
@@ -78,6 +78,48 @@ ShotMode shot_choose(uint64_t free_bytes, uint64_t floor_bytes, int menu_open, u
  * holds the left and right eye together (pair_largest = the larger of that pair and the other screen; 0 = there is no pair
  * to take, or it is no smaller than WHOLE), so the stereo pair is one instant. SINGLE: one screen at a time (largest = the
  * biggest one). STRIP: no arena. best is the first rung the caller may still use (after a refused arena, the next one). */
+/* One SHOT in flight: the screens asked for and how they split (cmd_shot.c; the JPEG branch keeps one in CmdCtx). */
+typedef struct {
+    ShotGeom g[3];
+    uint8_t torn[3];
+    unsigned n;
+    uint64_t total;   /* sum of bytes */
+    uint64_t largest; /* biggest single screen */
+    uint64_t pair_largest; /* both eyes and another screen: the larger of the eyes together and that screen; else 0 */
+    unsigned ngrp;    /* split only: the groups, in capture order (g[] is reordered to match) */
+    uint8_t gsz[3];   /* screens per group */
+} ShotJob;
+
+/* The JPEG SHOT (M8b-2, PLAN 5.5): cmd_shot posts it, mcp_enc encodes it, mcp_net's shot_jpeg_pump answers it. Every field is
+ * under plat_lock except what the owner thread of the state alone touches (job, jh, lens). */
+#define SHOT_JPEG_DEADLINE_MS 2000u
+enum { SJ_IDLE = 0, SJ_POSTED, SJ_RUNNING, SJ_DONE };
+#define SHOT_BUSY_STREAM 1u /* BUSY detail: a stream runs (or has not let go of its arena yet) */
+#define SHOT_BUSY_JPEG 2u   /* BUSY detail: a JPEG SHOT is pending */
+#define SHOT_LOWMEM_FLOOR 0u /* LOW_MEMORY detail: free memory would fall under the floor */
+#define SHOT_LOWMEM_ARENA 1u /* LOW_MEMORY detail: the output arena was refused, or the menu is open (no new arena, PLAN 2.4) */
+
+typedef struct ShotJpeg {
+    uint8_t state;
+    uint8_t abort;    /* the session ended or the deadline passed: no reply; mcp_enc stops, mcp_net frees */
+    uint8_t replied;  /* the deadline's ERR IO went out */
+    uint8_t hashing;
+    uint8_t quality;
+    uint8_t half;
+    uint8_t rung;     /* ShotRung of the snapshot: WHOLE, PAIR, SINGLE, or STRIP (no snapshot arena) */
+    uint8_t groups_done;
+    struct Session *sess;
+    uint8_t *out;     /* the 64 KB output arena (JPEG bytes from offset 0) */
+    uint8_t *snap;    /* the snapshot arena, or NULL */
+    uint32_t t0_ms;
+    int err;          /* MCP_E_ code of a failed encode, 0 = ok */
+    uint32_t total;   /* JPEG bytes in out */
+    uint32_t lens[3];
+    ShotHdr jh[3];
+    ShotJob job;
+    uint32_t n_done, n_failed, n_deadline; /* counters for the tests */
+} ShotJpeg;
+
 typedef enum { SHOT_RUNG_WHOLE = 0, SHOT_RUNG_PAIR = 1, SHOT_RUNG_SINGLE = 2, SHOT_RUNG_STRIP = 3 } ShotRung;
 ShotRung shot_choose_rung(uint64_t free_bytes, uint64_t floor_bytes, int menu_open, uint64_t total, uint64_t pair_largest,
                           uint64_t largest, ShotRung best);

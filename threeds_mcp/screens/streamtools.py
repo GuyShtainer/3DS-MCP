@@ -110,7 +110,7 @@ def build_stream_specs(
         _note_loss(settled)
         if settled.kind is not link.ResultKind.OK:
             return _result(settled, "stream start")
-        return ok(f"the {source} stream is running", source=source, screens=screens, quality=quality, scale=scale, route="link")
+        return ok(f"the {source} stream is running" + ("; left eye only" if source == "rosalina" else ""), source=source, screens=screens, quality=quality, scale=scale, route="link")
 
     async def n3ds_stream_stop(session: GateSession) -> ToolResult:
         """Stop the live screen (link only). OK also when no stream runs or its connection already ended."""
