@@ -236,8 +236,8 @@ def test_downscale_is_used_only_by_the_screen_tools():
     for path in PACKAGE.rglob("*.py"):
         if path.name == "image.py" and path.parent.name == "screens":
             continue
-        if path == PACKAGE / "screens" / "tools.py":
-            continue
+        if path in (PACKAGE / "screens" / "tools.py", PACKAGE / "screens" / "streamtools.py", PACKAGE / "link" / "streamview.py"):
+            continue  # the live-screen tools and the contact sheet: inline views only, never matched or stored as templates
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             imported = isinstance(node, ast.ImportFrom) and any(a.name == "downscale" for a in node.names)
             named = isinstance(node, ast.Attribute) and node.attr == "downscale"

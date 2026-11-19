@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 
@@ -45,7 +46,7 @@ from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.registry import REPLY_BUDGET_BYTES
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
-from threeds_mcp.server.routing import RouteTable, check_requested, decide
+from threeds_mcp.server.routing import RouteTable, check_requested, decide, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 ContextName = Literal[
@@ -54,9 +55,13 @@ ContextName = Literal[
 ]  # the contexts of PLAN 4.1; a test pins the FBI part to context.FBI_CONTEXTS
 WAIT_MIN_INTERVAL_S = 1.0  # between the starts of two polling shots
 WAIT_DEFAULT_TIMEOUT_S = 30.0
+STREAM_SLACK_S = 3.0  # budget kept for the decode of a frame judged just before the timeout
 CHANGE_THRESHOLD = 6.0  # mean absolute per-channel difference that counts as "the region changed"
 CAMERA_BUDGET = ToolBudget(8.0, 0.0)
 SCALES = (1, 2, 4)  # the inline-copy scales (Amendment 1, I2); the full PNG on disk is always full size
+if TYPE_CHECKING:
+    from threeds_mcp.link.streamhub import StreamHub
+
 IMAGE_MODES = ("none", "region", "screen")
 CAP_RAW_SHOT = 1  # PROTOCOL.md section 7 capability bit (not imported from link.detect: that module reaches screens.image)
 DETAIL_IS_A_NUMBER = frozenset({"TOO_BIG", "IO", "AM"})  # codes whose ERR detail is a protocol number (a limit, a result code)
@@ -141,22 +146,29 @@ def build_screen_specs(
     platform: str | None = None,
     link_target: Callable[[], Any] | None = None,  # () -> link.client.LinkTarget | None; None: the config folder's
     routes: RouteTable | None = None,  # the route table (PLAN 9.2); None: "auto" is stock, "link" tries the link
+    stream: StreamHub | None = None,  # the live screen (PLAN 5.4): while its stream runs, the wait tools read it, not shots
 ) -> list[ToolSpec]:
     """Return the screen tools' specs, bound to ``screens`` and ``console``."""
     store = lambda: TemplateStore(templates_dir() if templates_dir else state_dir() / "templates")  # noqa: E731
 
+    def _stream_slack() -> float:
+        """A decode started just before the timeout ends a little after it: while a stream runs the budget holds that."""
+        return STREAM_SLACK_S if stream is not None and stream.live() is not None else 0.0
+
     def wait_budget(args: dict[str, object]) -> ToolBudget:
         raw = args.get("timeout", WAIT_DEFAULT_TIMEOUT_S)
         seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else WAIT_DEFAULT_TIMEOUT_S
-        return wait_for_budget(min(max(seconds, 1.0), WAIT_FOR_MAX_S))
+        base = wait_for_budget(min(max(seconds, 1.0), WAIT_FOR_MAX_S))
+        return ToolBudget.of(base.deadline_s + _stream_slack())
 
     def change_budget(args: dict[str, object]) -> ToolBudget:
         raw = args.get("timeout", WAIT_DEFAULT_TIMEOUT_S)
         seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else WAIT_DEFAULT_TIMEOUT_S
         image = args.get("image")  # a bad value is REFUSED by the body; the budget only has to be a valid one
-        return wait_for_change_budget(
+        base = wait_for_change_budget(
             min(max(seconds, 1.0), WAIT_FOR_MAX_S), args.get("settle") is True, image if image in IMAGE_MODES else "none"
         )
+        return ToolBudget.of(base.deadline_s + _stream_slack())
 
     async def n3ds_context(session: GateSession, name: ContextName) -> ToolResult:
         """Tell the server what is in front of the console, verified without a screenshot.
@@ -338,6 +350,9 @@ def build_screen_specs(
         always taken."""
         if not 0 < timeout <= WAIT_FOR_MAX_S:
             raise Refused(Reason.BAD_ARGUMENT, f"timeout must be in (0, {WAIT_FOR_MAX_S:g}] seconds")
+        live = stream.live() if stream is not None else None
+        if live is not None:  # the road is fixed here: a stream that dies mid-wait is this call's FAILED result
+            return await _poll_stream(live, screen, area, timeout, judge, exhausted, extra)
         if screens.provider_for(console.context.current().name) != GFRAME:
             raise Refused(
                 Reason.FLAG_OFF,
@@ -378,6 +393,59 @@ def build_screen_specs(
         if exhausted is not None:
             return Watched(exhausted(shots), shots)
         return Watched(failed(Reason.DEADLINE, f"not seen within {shots} shots / {timeout:g} s", shots=shots), shots)
+
+    async def _poll_stream(
+        live: Any,
+        screen: str,
+        area: Region,
+        timeout: float,
+        judge: Callable[[Pixels], ToolResult | None],
+        exhausted: Callable[[int], ToolResult] | None,
+        extra: bool,
+    ) -> Watched:
+        """The polling loop on the stream (PLAN 5.6): no shot and no console round trip. It judges the newest real frame, then
+        waits for a record newer than the last one it saw; a frame it has judged is never judged again. A frame is decoded only
+        when it is judged (about 1 s each), so frames that come faster than that are skipped, newest wins. The baseline is the
+        frame on screen at the start. A half-size frame cannot be compared with a region in full-size coordinates: FAILED."""
+        started = time.monotonic()
+        shots = 0
+        seen = max((r.seq for r in live.records()), default=-1)
+        judged = -1
+        while True:
+            elapsed = time.monotonic() - started
+            if shots > 0:
+                if elapsed >= timeout:
+                    break
+                record = await anyio.to_thread.run_sync(live.wait_for_record, seen, min(timeout - elapsed, 1.0))
+                if record is None:
+                    if live.state != "running":
+                        return Watched(settled_result(await anyio.to_thread.run_sync(live.screen, (screen,), 0.0), "wait on the stream"), shots)
+                    continue
+                seen = record.seq
+            settled = await anyio.to_thread.run_sync(live.screen, (screen,), 3.0)
+            if settled.kind.value != "OK":
+                return Watched(settled_result(settled, "wait on the stream", route="stream"), shots)
+            got = settled.value
+            if got.record.seq == judged:
+                continue
+            if got.half:
+                return Watched(failed(Reason.LINK_ERROR, "the stream is at half size (the console lowered it): a region in full-size "
+                                      "coordinates cannot be compared; start the stream with pin_rungs for rung 4", code="half_size_frame"), shots)
+            judged = got.record.seq
+            whole = got.pixels[screen]
+            try:
+                part = whole.crop(area)
+            except ImageError as exc:
+                raise Refused(Reason.BAD_ARGUMENT, f"the region does not fit the {whole.width}x{whole.height} frame: {exc}") from exc
+            shots += 1
+            made = lambda pix: MacroResult(note=f"stream frame {got.record.seq}", stem=_stamp(console), provider="stream", pixels={screen: pix})  # noqa: E731
+            verdict = judge(part)
+            if verdict is None:
+                continue
+            return Watched(verdict, shots, made(part), made(whole) if extra and verdict.cls is ResultClass.OK else None)
+        if exhausted is not None:
+            return Watched(exhausted(shots), shots)
+        return Watched(failed(Reason.DEADLINE, f"not seen within {shots} frames / {timeout:g} s", shots=shots), shots)
 
     async def _watch(
         session: GateSession,

@@ -20,7 +20,8 @@ pytestmark = pytest.mark.anyio
 OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
 # called end to end in tests/test_e2e_screens.py (lane V's menu model); n3ds_camera_frame is not registered (flag off)
 SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
-LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release"}  # need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py
+LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release",
+              "n3ds_screen", "n3ds_stream_start", "n3ds_stream_stop", "n3ds_watch", "n3ds_record"}  # need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py
 LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect"}  # not gated: no transcript line
 
 
