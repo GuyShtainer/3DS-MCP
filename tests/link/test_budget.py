@@ -209,3 +209,53 @@ def test_reboot_that_never_shows_a_new_boot_ends_at_the_budget_not_at_120_s(make
     result = lk.reboot(False, 20.0)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches
     assert clock.now() - start < 30.0
+
+
+# ---- review M4 S1, S2 -------------------------------------------------------------------------------------------------
+def test_reboot_that_takes_the_command_and_never_answers_ends_at_the_budget(make):
+    """S1: the reply wait is cut at the tool's budget. The console takes REBOOT and goes quiet (it is resetting); the wait
+    used to run the full 60 s of silence, past the budget and past the guard lease."""
+    def scenario(conn: Conn):
+        if conn.index == 0:
+            conn.serve({frames.T_REBOOT: lambda c, f: time.sleep(5), frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5))})
+        # later connections are dropped after AUTH: the console is down
+
+    _, lk = make(scenario)
+    clock = link.Clock(SCALE)
+    start = clock.now()
+    result = lk.reboot(False, 20.0)
+    elapsed = clock.now() - start
+    assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches
+    assert elapsed <= 20.0 + SETTLE_MARGIN_S, elapsed
+    assert elapsed < link.LOST_S, elapsed  # the 60 s silence rule did not run its course
+
+
+def test_an_exception_from_a_check_after_started_is_unknown_and_latches(make):
+    """S2: a check that raises ValueError after the console said `started` must not escape (it ended FAILED INTERNAL)."""
+    def scenario(conn: Conn):
+        if conn.index == 0:
+            conn.serve({frames.T_ARM: lambda c, f: (_ for _ in ()).throw(ConnectionError()), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+        else:
+            conn.serve({frames.T_OP_QUERY: lambda c, f: c.ok(bytes([1])), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+
+    def bad_check(_lk):
+        raise ValueError("cannot decode the proof")
+
+    _, lk = make(scenario)
+    op_id = lk.new_op_id()
+    result = lk.run(link.Op(op_id, "ARM", frames.T_ARM, check=bad_check), frames.encode_arm(op_id, 1))
+    assert result.kind is ResultKind.UNKNOWN and result.latches, result
+
+
+def test_an_oserror_after_the_send_is_unknown_and_latches(make, monkeypatch):
+    """S2: an unwrapped socket error after the frame went out may mean the command ran."""
+    _, lk = make(lambda c: c.serve({frames.T_STATUS: lambda c2, f: c2.ok(status_payload())}))
+    op_id = lk.new_op_id()
+    client = lk.client()
+
+    def boom(*_a, **_k):
+        raise OSError("broken pipe")
+
+    monkeypatch.setattr(client, "call_s", boom)
+    result = lk.run(link.Op(op_id, "ARM", frames.T_ARM), frames.encode_arm(op_id, 1))
+    assert result.kind is ResultKind.UNKNOWN and result.latches, result

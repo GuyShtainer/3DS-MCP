@@ -125,7 +125,7 @@ def test_started_waits_while_a_job_runs(make):
     op_id = lk.new_op_id()
     seen.clear()
     result = lk.run(link.Op(op_id, "ARM", frames.T_ARM, check=lambda _l: True), frames.encode_arm(op_id, 1))
-    assert result.kind is ResultKind.OK and len(seen) == 3
+    assert result.kind is ResultKind.OK and len(seen) == 4  # N5: one more OP_QUERY (and STATUS) after the job ends
 
 
 def test_pending_is_asked_again_for_60_fake_seconds_then_unknown(make):
@@ -282,3 +282,104 @@ def test_call_over_120_seconds_is_closed_and_settled(make):
     _, lk = make(scenario_for(first, {**handlers, frames.T_STATUS: lambda c, f: c.ok(status_payload(job=8, call_seconds=125))}))
     result = lk.selftest(0x11, 300)
     assert (result.kind, result.code) == (ResultKind.UNKNOWN, "stalled") and result.latches
+
+
+# ---- review M4 S3, S4, N5: ARM / DISARM / SELF_REMOVE settle per PROTOCOL.md 11 (v3.3) ------------------------------------
+def arm_status(inp=None, dbg=None, boot=5, job=0, short=False):
+    if short:
+        return status_payload(boot=boot, job=job)
+    tail = {"input_arm": 0xFF if inp is None else inp, "debugger_arm": 0xFF if dbg is None else dbg}
+    return status_payload(boot=boot, job=job, tail=tail)
+
+
+def lost_command(make, run, ftype, queries, statuses):
+    """Every connection cuts on the command and answers OP_QUERY from ``queries`` (a list, the last repeats) and STATUS from
+    ``statuses`` (a list read after the op id's own STATUS at boot 5, the last repeats)."""
+    asked, read = [], []
+
+    def query(conn, frame):
+        asked.append(1)
+        conn.ok(op_reply(*queries[min(len(asked) - 1, len(queries) - 1)]))
+
+    def status(conn, frame):
+        read.append(1)
+        conn.ok(statuses[min(len(read) - 1, len(statuses) - 1)])
+
+    statuses = [status_payload()] + list(statuses)  # the first STATUS is the op id's
+    table_ = {ftype: lost_reply, OPQ: query, frames.T_STATUS: status}
+    _, lk = make(lambda conn: conn.serve(table_))  # every connection cuts the command and answers the rest
+    return run(lk), asked, read
+
+
+@pytest.mark.parametrize(
+    ("byte", "kind", "word"),
+    [(0, ResultKind.FAILED, "off at the check"), (2, ResultKind.OK, ""), (1, ResultKind.OK, "already on")],
+)
+def test_arm_input_done_ok_after_a_lost_reply_is_read_from_byte_110(make, byte, kind, word):
+    result, *_ = lost_command(make, lambda lk: lk.arm(1), frames.T_ARM, [(2,)], [arm_status(inp=byte)])
+    assert result.kind is kind, result
+    if kind is ResultKind.FAILED:
+        assert word in result.message and "the start failed" not in result.message
+        assert not result.latches
+    if word and kind is ResultKind.OK:
+        assert word in result.message
+
+
+@pytest.mark.parametrize("status", [arm_status(inp=None), arm_status(short=True)])
+def test_arm_done_ok_with_an_unreadable_byte_is_unknown_and_latches(make, status):
+    result, *_ = lost_command(make, lambda lk: lk.arm(1), frames.T_ARM, [(2,)], [status])
+    assert result.kind is ResultKind.UNKNOWN and result.latches, result
+
+
+@pytest.mark.parametrize(
+    ("byte", "kind", "word"),
+    [(2, ResultKind.FAILED, "still on"), (0, ResultKind.OK, ""), (1, ResultKind.OK, "not ours")],
+)
+def test_disarm_debugger_done_ok_after_a_lost_reply_is_read_from_byte_111(make, byte, kind, word):
+    result, *_ = lost_command(make, lambda lk: lk.arm(2, disarm=True), frames.T_DISARM, [(2,)], [arm_status(dbg=byte)])
+    assert result.kind is kind, result
+    if word:
+        assert word in result.message
+
+
+def test_arm_started_then_done_ok_on_the_next_query_is_ok(make):
+    result, asked, _ = lost_command(make, lambda lk: lk.arm(1), frames.T_ARM, [(1,), (2,)], [arm_status(inp=2)])
+    assert result.kind is ResultKind.OK, result
+    assert len(asked) == 2
+
+
+def test_arm_started_on_a_newer_boot_is_unknown(make):
+    result, *_ = lost_command(make, lambda lk: lk.arm(1), frames.T_ARM, [(1,)], [arm_status(inp=2, boot=6)])
+    assert result.kind is ResultKind.UNKNOWN and result.latches, result
+
+
+def test_self_remove_started_then_done_ok_is_ok(make):
+    result, asked, _ = lost_command(make, lambda lk: lk.self_remove(), frames.T_SELF_REMOVE, [(1,), (2,)], [status_payload()])
+    assert result.kind is ResultKind.OK, result
+    assert len(asked) == 2
+
+
+def test_self_remove_started_on_a_newer_boot_with_the_fork_answering_is_failed(make):
+    result, *_ = lost_command(make, lambda lk: lk.self_remove(), frames.T_SELF_REMOVE, [(1,)], [status_payload(boot=6)])
+    assert result.kind is ResultKind.FAILED and not result.latches, result
+
+
+def test_a_started_op_whose_job_ends_is_asked_once_more_before_the_check(make):
+    """N5: `started`, the job runs and then ends: one more OP_QUERY (it often says done ok) before the check runs."""
+    checked = []
+
+    def check(_lk):
+        checked.append(1)
+        return False
+
+    result, asked, _ = lost_command(
+        make, lambda lk: _run_selftest(lk, check), frames.T_SELFTEST, [(1,), (1,), (2,)],
+        [status_payload(job=8), status_payload(job=0), status_payload(job=0)],
+    )
+    assert result.kind is ResultKind.OK and result.proof == "op_query:done_ok", result
+    assert len(asked) == 3 and not checked
+
+
+def _run_selftest(lk, check):
+    op_id = lk.new_op_id()
+    return lk.run(link.Op(op_id, "SELFTEST", frames.T_SELFTEST, check=check), frames.encode_selftest(op_id, 0x11, 1))

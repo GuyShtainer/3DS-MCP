@@ -681,6 +681,13 @@ class Op:
     verify: Callable[[Link, Settled], Settled] | None = None
     reconnect_s: float = RECONNECT_S
     reboot: bool = False
+    # PROTOCOL.md 11: ``done ok`` after a lost reply proves the command ran, not what it did. This reads STATUS and says what
+    # became of it (ARM / DISARM: bytes 110 and 111).
+    on_done_ok: Callable[[frames.Status], Settled] | None = None
+    # ``started`` for ARM / DISARM / SELF_REMOVE: same boot count, ask again (the worker is on it). A newer boot count is
+    # UNKNOWN, or FAILED when ``new_boot_failed`` (the start-up recovery wrote ``cancel``).
+    ask_again: bool = False
+    new_boot_failed: bool = False
     budget_end: float | None = None  # clock time by which the caller's budget ends; settle never runs past it (review M9 S3)
 
     def __post_init__(self) -> None:
@@ -699,6 +706,25 @@ class _OutOfBudget(Exception):
 
 class _Unsettled(Exception):
     """Inside ``settle``: the question could not be put to the console (no reconnect in time)."""
+
+
+def _arm_from_status(name: str, bits: int, disarm: bool, status: frames.Status) -> Settled:
+    """PROTOCOL.md 11, ``done ok`` for ARM / DISARM after a lost reply: STATUS bytes 110 (input) and 111 (debugger) stand in
+    for the reply, for each service asked. ARM: 2 started, 1 already on, 0 FAILED "off at the check" (the byte is the state at
+    the read, not the command's result, so the text never says the start failed). DISARM: 0 stopped, 1 not ours, 2 FAILED still
+    on. A byte that is 0xFF, not carried or an anomaly (None) is UNKNOWN, which wins over FAILED."""
+    seen = {"input": status.input_arm if bits & 1 else 0, "debugger": status.debugger_arm if bits & 2 else 0}
+    asked = [(svc, seen[svc]) for svc, bit in (("input", 1), ("debugger", 2)) if bits & bit]
+    value = tuple(v for _svc, v in asked)
+    if any(v is None for _svc, v in asked):
+        return _unknown("arm_byte_unreadable", f"{name} was answered done ok, but STATUS does not say what each service did")
+    bad = [svc for svc, v in asked if (v == 2 if disarm else v == 0)]
+    if bad:
+        what = "still on" if disarm else "off at the check"
+        return Settled(ResultKind.FAILED, "still_on" if disarm else "off_at_check", "status_byte",
+                       f"{name}: {', '.join(bad)} {what}", value=value)
+    notes = [f"{svc} {'not ours, left alone' if disarm else 'already on'}" for svc, v in asked if v == 1]
+    return Settled(ResultKind.OK, "ok", "status_byte", f"{name} done" + (f" ({'; '.join(notes)})" if notes else ""), value=value)
 
 
 # ================================================================================================================ the link
@@ -821,17 +847,36 @@ class Link:
             client = self.client(op.role)
         except LinkError as exc:
             return settle_connect_error(exc)
+        silence_s = LOST_S
+        if op.budget_end is not None:  # the wait for the reply is cut at the tool's budget too (review M4 S1)
+            silence_s = min(LOST_S, max(op.budget_end - self.clock.now(), 0.0))
         try:
-            reply = client.call_s(op.frame_type, body)
+            reply = client.call_s(op.frame_type, body, silence_s=silence_s)
         except ConsoleError as exc:
             return settle_console_error(exc)
         except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
             return settle_connect_error(exc)
         except (LinkLost, LinkProtocolError):
             self.close_role(op.role)
-            return self.settle(op)
+            return self._settle_guarded(op)
+        except Exception as exc:  # noqa: BLE001 - the frame may have gone out: never FAILED (review M4 S2)
+            self.close_role(op.role)
+            return _unknown("internal_after_send", f"{op.name} may have run; unexpected {type(exc).__name__} after the send")
         result = _ok("console_reply", reply=reply)
-        return result if op.verify is None else op.verify(self, result)
+        if op.verify is None:
+            return result
+        try:
+            return op.verify(self, result)
+        except Exception as exc:  # noqa: BLE001
+            return _unknown("internal_after_send", f"{op.name} was answered OK; its proof raised {type(exc).__name__}")
+
+    def _settle_guarded(self, op: Op) -> Settled:
+        """``settle`` for a command that went out: an exception nobody expected is UNKNOWN, never FAILED."""
+        try:
+            return self.settle(op)
+        except Exception as exc:  # noqa: BLE001
+            self.close_role(op.role)
+            return _unknown("internal_after_send", f"{op.name} may have run; unexpected {type(exc).__name__} while settling")
 
     def settle(self, op: Op, *, since: float | None = None) -> Settled:
         """The lost-reply rules of PLAN 9.3 / PROTOCOL.md 11 as one function: reconnect (within ``op.reconnect_s``), ask
@@ -925,10 +970,15 @@ class Link:
     def _settle_by_query(self, op: Op, started: float) -> Settled:
         pending_since: float | None = None
         running_since: float | None = None
+        again_since: float | None = None
+        job_ended = False
         while True:
             state, code = self._ask(op, self._window_end(op, started))
             if state is frames.OpState.DONE_OK:
-                return _ok("op_query:done_ok", f"{op.name} finished on the console")
+                done = _ok("op_query:done_ok", f"{op.name} finished on the console")
+                if op.on_done_ok is None:
+                    return done
+                return op.on_done_ok(self._status(op, self._window_end(op, started)))
             if state is frames.OpState.DONE_ERROR:
                 return _failed(frames.error_name(code).lower(), "op_query:done_error", f"{op.name} ended with an error")
             if state is frames.OpState.CANCELLED:
@@ -946,6 +996,17 @@ class Link:
                 continue
             # started: still running, or ended without a closing line
             status = self._status(op, self._window_end(op, started))
+            if op.ask_again:
+                if status.boot_count != op.boot_count:
+                    if op.new_boot_failed:
+                        return _failed("cancelled", "boot_count:newer", f"{op.name} started, the console restarted and the start-up recovery undid it")
+                    return _unknown("started_new_boot", f"{op.name} started and the console restarted since: not provably done")
+                again_since = self.clock.now() if again_since is None else again_since
+                if self.clock.now() - again_since >= PENDING_S:
+                    return _unknown("started_timeout", f"{op.name} stayed started for {PENDING_S:g} s")
+                self._check_budget(op)
+                self.clock.sleep(POLL_S)
+                continue
             if status.job != 0:
                 running_since = self.clock.now() if running_since is None else running_since
                 if status.call_seconds > STALL_S:
@@ -954,6 +1015,9 @@ class Link:
                     return _unknown("still_running", f"{op.name} was still running after {RUNNING_WAIT_MAX_S:g} s")
                 self._check_budget(op)
                 self.clock.sleep(POLL_S)
+                continue
+            if running_since is not None and not job_ended:
+                job_ended = True  # N5: the job is over; ask once more, the answer is often `done ok` (no check needed)
                 continue
             return self._prove_started(op)
 
@@ -965,6 +1029,8 @@ class Link:
         except LinkError as exc:
             self.close_role(frames.ROLE_CONTROL)
             return _unknown("check_failed_to_run", f"the proof for {op.name} could not be read: {exc}")
+        except Exception as exc:  # noqa: BLE001 - the op started; a broken check proves nothing (review M4 S2)
+            return _unknown("check_raised", f"the proof for {op.name} raised {type(exc).__name__}")
         if verdict is True:
             return _ok("check", f"{op.name} is in place")
         if verdict is False:
@@ -1040,7 +1106,10 @@ class Link:
                 return Settled(ResultKind.FAILED, "arm_failed", "console_reply", f"{name} failed for a service", ok.reply, states)
             return Settled(ResultKind.OK, "ok", "console_reply", reply=ok.reply, value=states)
 
-        return self.run(Op(op_id, name, ftype, verify=verify), body)
+        def on_done_ok(status: frames.Status) -> Settled:
+            return _arm_from_status(name, bits, disarm, status)
+
+        return self.run(Op(op_id, name, ftype, verify=verify, on_done_ok=on_done_ok, ask_again=True), body)
 
     def net_release(self, minutes: int, budget_s: float | None = None) -> Settled:
         """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply
@@ -1155,9 +1224,9 @@ class Link:
 
     def self_remove(self) -> Settled:
         """SELF_REMOVE on the bulk connection: the module is renamed to ``rosalina.cxi.off``. Settled by OP_QUERY; a
-        ``started`` answer is UNKNOWN (no read-only call shows a rename on the module path)."""
+        ``started`` answer is asked again on the same boot count, FAILED on a newer one (PROTOCOL.md 11; review M4 S4)."""
         try:
             op_id = self.new_op_id()
         except LinkError as exc:
             return settle_connect_error(exc)
-        return self.run(Op(op_id, "SELF_REMOVE", frames.T_SELF_REMOVE, role=frames.ROLE_BULK), op_id)
+        return self.run(Op(op_id, "SELF_REMOVE", frames.T_SELF_REMOVE, role=frames.ROLE_BULK, ask_again=True, new_boot_failed=True), op_id)
