@@ -46,6 +46,9 @@ T_OP_QUERY = 0x16
 T_NET_RELEASE = 0x18
 T_REBOOT = 0x19
 T_SHOT = 0x20
+T_STREAM_START = 0x28
+T_STREAM_SET = 0x29
+T_STREAM_STOP = 0x2A
 T_FRAME = 0x2B
 T_SELF_REMOVE = 0x51
 T_SELFTEST = 0x60  # debug builds and the fake console only
@@ -74,6 +77,13 @@ IMAGE_FLAG_3D = 0x02
 IMAGE_FLAG_HALF = 0x04
 IMAGE_FLAG_STRIP = 0x08
 IMAGE_FLAG_SPLIT = 0x10
+STREAM_F_SAME = 0x0001  # FRAME flag bit 0: the picture is unchanged (12 bytes, no JPEG)
+STREAM_F_STOPPED = 0x0002  # FRAME flag bit 1: the stream ended by itself (6 bytes: u16 code, u32 detail)
+STREAM_RUNG_SHIFT = 4  # FRAME flag bits 4 to 7: the ladder rung in force
+STREAM_PIN_MASK = 0x007E  # STREAM_START / STREAM_SET flag bits 1 to 6: rung n is never taken
+STREAM_SAME_LEN = 12
+STREAM_STOPPED_LEN = 6
+FORMAT_JPEG = 16
 
 # Pixel formats (PROTOCOL.md section 9)
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
@@ -342,6 +352,12 @@ def decode_err(payload: bytes) -> tuple[int, int]:
 def encode_shot_request(screens: int, fmt: int = 0, quality: int = 0, scale: int = 1) -> bytes:
     """The SHOT payload: screens (1 top, 2 bottom, 3 both, +4 right eye), format, quality, scale."""
     return bytes([screens, fmt, quality, scale])
+
+
+def encode_stream_request(screens: int, quality: int, scale: int, max_fps: int) -> bytes:
+    """The STREAM_START / STREAM_SET payload: screens (1 top, 2 bottom, 3 both, +4 right eye), quality (0 low .. 3 best),
+    scale (1 full, 2 half), max fps (0 = the console's default)."""
+    return bytes([screens, quality, scale, max_fps])
 
 
 @dataclass(frozen=True)

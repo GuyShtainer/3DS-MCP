@@ -457,6 +457,34 @@ class LinkClient:
             raise self._violation(f"expected OK, got type {reply.type:#x}")
         return reply.payload
 
+    # ---- the stream role (PROTOCOL.md 4, FRAME and STREAM_*) ---------------------------------------------------
+    def stream_start(self, request: bytes, flags: int = 0) -> None:
+        """STREAM_START on a stream-role connection; returns when the console answered OK. ``ConsoleError`` for an ERR (BUSY,
+        LOW_MEMORY, BAD_FRAME ...)."""
+        self._ok(frames.T_STREAM_START, request, flags)
+
+    def read_stream_frame(self, silence_s: float) -> Frame:
+        """The next ``FRAME`` record. ``LinkLost`` (connection closed) after ``silence_s`` clock seconds with no frame or
+        when the console closed; ``LinkProtocolError`` for any other frame type; ``ConsoleError`` for an ERR."""
+        frame = self._recv(silence_s=silence_s)
+        if frame.type == frames.T_ERR:
+            self._raise_console_error(frame)
+        if frame.type != frames.T_FRAME:
+            raise self._violation(f"expected FRAME, got type {frame.type:#x}")
+        return frame
+
+    def stream_stop(self, silence_s: float = 5.0) -> None:
+        """STREAM_STOP, then read (and drop) the FRAMEs still in flight up to its OK."""
+        self._send(frames.T_STREAM_STOP)
+        while True:
+            frame = self._recv(silence_s=silence_s)
+            if frame.type == frames.T_OK:
+                return
+            if frame.type == frames.T_ERR:
+                self._raise_console_error(frame)
+            if frame.type != frames.T_FRAME:
+                raise self._violation(f"expected OK or FRAME after STREAM_STOP, got type {frame.type:#x}")
+
     def shot(
         self,
         screens: int = frames.SCREEN_TOP | frames.SCREEN_BOTTOM,

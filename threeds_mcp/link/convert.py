@@ -73,7 +73,12 @@ def to_pixels(header: ImageHeader, data: bytes) -> Pixels:
     row_bytes = header.pixels * bpp
     packed = b"".join(data[i * header.stride : i * header.stride + row_bytes] for i in range(header.lines))
     red, green, blue = _planes(header.fmt, packed)
-    height, width = header.pixels, header.lines
+    return upright(red, green, blue, header.pixels, header.lines)
+
+
+def upright(red: bytes, green: bytes, blue: bytes, height: int, width: int) -> Pixels:
+    """Turn colour planes in stored order (``width`` stored lines of ``height`` pixels each, no pad) into upright row-major
+    RGB: pixel 0 of a stored line is the bottom of the screen."""
     out = bytearray()
     for y in range(height):
         start = height - 1 - y  # stored pixel 0 is the bottom of the screen
