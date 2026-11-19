@@ -131,7 +131,10 @@ def pair(
 
 def write_key_atomic(path: Path, key: bytes) -> None:
     """Write ``key`` to ``path`` through a temp file in the same folder (mode 0600, fsync) and rename it over the old file:
-    a crash leaves the old key or the new one."""
+    a crash leaves the old key or the new one. Like ``store_rosalina_key``: exactly 32 bytes, read back after the rename,
+    the folder fsynced."""
+    if len(key) != frames.KEY_LEN:
+        raise ValueError(f"the link key must be {frames.KEY_LEN} bytes")
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".new")
     part.unlink(missing_ok=True)
@@ -145,6 +148,13 @@ def write_key_atomic(path: Path, key: bytes) -> None:
     except BaseException:
         part.unlink(missing_ok=True)
         raise
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    if path.read_bytes() != key:
+        raise OSError(f"{path.name} read back differently from what was written")
 
 
 # ---------------------------------------------------------------- the `3ds-mcp pair` command
@@ -158,9 +168,8 @@ def run_pair(
     replace: bool = False,
     read_key: Callable[[], bytes | None],
     store_key: Callable[[bytes], object],
-    remove_key: Callable[[], object],
     save_host: Callable[[str], object],
-    replace_key: Callable[[bytes], object] | None = None,
+    replace_key: Callable[[bytes], object],
     random_bytes: Callable[[int], bytes] = os.urandom,
     clock: link.Clock = link.SYSTEM_CLOCK,
 ) -> int:
@@ -198,11 +207,9 @@ def run_pair(
         print(f"3ds-mcp pair: pairing failed: {exc}", file=err)
         return 1
     try:
-        if existing is not None and replace_key is not None:
+        if existing is not None:
             replace_key(key)  # one atomic step: a crash leaves the old key or the new one, never none
         else:
-            if existing is not None:
-                remove_key()
             store_key(key)
         save_host(host)
     except Exception as exc:
