@@ -204,6 +204,14 @@ def encode_header(header: Header) -> bytes:
     return MAGIC + struct.pack("<BBIIHH", VERSION, header.type, header.seq, header.length, header.flags, 0)
 
 
+class FrameVersionError(FrameError):
+    """A header with a protocol version other than ``VERSION``: the peer is an older or newer fork (or client)."""
+
+    def __init__(self, version: int) -> None:
+        super().__init__(f"protocol version {version}, expected {VERSION}")
+        self.version = version
+
+
 def decode_header(raw: bytes) -> Header:
     """Parse 16 header bytes: magic, version, reserved and the length cap are checked, as ``proto_header_decode`` does."""
     if len(raw) != HEADER_LEN:
@@ -212,7 +220,7 @@ def decode_header(raw: bytes) -> Header:
         raise FrameError("bad magic")
     version, frame_type, seq, length, flags, reserved = struct.unpack("<BBIIHH", raw[2:])
     if version != VERSION:
-        raise FrameError(f"protocol version {version}, expected {VERSION}")
+        raise FrameVersionError(version)
     if length > max_len(frame_type):
         raise FrameError(f"payload of {length} bytes is over the cap of type {frame_type:#x}")
     if reserved != 0:

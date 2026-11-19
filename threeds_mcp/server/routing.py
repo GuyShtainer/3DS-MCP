@@ -42,7 +42,7 @@ ROUTES = ("auto", "link", "stock")
 
 _REASON_OF_CODE: dict[str, Reason] = {
     "not_paired": Reason.LINK_NOT_PAIRED, "inert": Reason.LINK_INERT, "bad_key": Reason.LINK_BAD_KEY,
-    "unsupported": Reason.LINK_UNSUPPORTED, "no_budget": Reason.DEADLINE,
+    "unsupported": Reason.LINK_UNSUPPORTED, "version": Reason.LINK_UNSUPPORTED, "no_budget": Reason.DEADLINE,
 }  # fmt: skip
 
 # What the plan asks of n3ds_status (PROTOCOL.md 8.1), by group: the STATUS fields each group needs. A group is "not reported
