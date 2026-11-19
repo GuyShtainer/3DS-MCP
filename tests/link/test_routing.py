@@ -545,6 +545,19 @@ def test_describe_shows_carried_fields_and_hides_the_running_title():
     assert "running_title" not in console and "0004000000abcdef" not in repr(data).lower()  # privacy (nit r4 is open)
 
 
+def test_describe_byte_104_anomaly_is_reported_and_headroom_stays_once_at_top_level():
+    from tests.link.test_frames import vector
+    from threeds_mcp.server.linktools import preflight_problems
+
+    payload = bytearray(vector("status_ok_119"))
+    payload[104:108] = (4096).to_bytes(4, "little")
+    data = _described(bytes(payload))
+    assert data["anomalies"] == ["module_headroom_out_of_range"]
+    assert any(x.startswith("module_headroom_out_of_range") for x in preflight_problems(frames.decode_status(bytes(payload))))
+    assert "module_headroom" not in data["console"] and "module_headroom" not in data["not_read"]
+    assert data["module_headroom"] == "not known"  # the one top-level value
+
+
 def test_describe_partial_status_names_the_missing_groups_and_the_anomalies():
     data = _described(status_payload(tail={"battery_pct": 50, "charging": 2}, length=74))
     assert "battery_charging" not in data["not_reported_yet"] and "sd_free" in data["not_reported_yet"] and "timers" in data["not_reported_yet"]

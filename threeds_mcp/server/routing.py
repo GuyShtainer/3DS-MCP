@@ -62,7 +62,7 @@ STATUS_DATA_HIDDEN = frozenset({"running_title"})
 
 def not_reported_yet(status: frames.Status) -> list[str]:
     """The groups of ``STATUS_GROUPS`` the console did not carry in this STATUS."""
-    return [group for group, names in STATUS_GROUPS.items() if not names or not all(n in status.carried for n in names)]
+    return [group for group, names in STATUS_GROUPS.items() if not all(n in status.carried for n in names)]
 
 
 @dataclass(frozen=True)
@@ -193,8 +193,8 @@ class RouteTable:
                 "seconds_in_current_call": s.call_seconds, "last_error": s.last_error,
             }  # fmt: skip
             data["not_reported_yet"] = not_reported_yet(s)
-            data["console"].update({name: _shown(getattr(s, name)) for name in sorted(s.carried - STATUS_DATA_HIDDEN)
-                                    if name not in s.unread})  # fmt: skip
+            data["console"].update({name: _shown(getattr(s, name)) for name in sorted(s.carried - STATUS_DATA_HIDDEN - {"module_headroom"})
+                                    if name not in s.unread})  # headroom: once, top level only  # fmt: skip
             data["not_read"] = sorted(s.unread - STATUS_DATA_HIDDEN - {"module_headroom"})  # carried, but the console could not read them
             data["module_headroom"] = self._headroom(s)
             if s.anomalies:
