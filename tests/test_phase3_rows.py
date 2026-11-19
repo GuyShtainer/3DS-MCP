@@ -1102,6 +1102,7 @@ def test_a_call_that_returns_with_its_mark_still_set_is_unknown(rig_env: Rehears
 
 def test_ctrl_c_during_a_sending_call_waits_for_the_call_and_stops_between_calls(rig_env: Rehearsal, monkeypatch):
     handler_before = signal.getsignal(signal.SIGINT)                 # SIG_IGN under a background shell (`sh -c '... & wait'`)
+    assert handler_before in (signal.SIG_DFL, signal.SIG_IGN, signal.default_int_handler)  # a custom handler leaked by an earlier test
     r = rig_env
     r.run("--rows", "PM3a,PM0")
     orig = r.rig.state

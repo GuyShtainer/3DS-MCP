@@ -510,6 +510,7 @@ def _described(payload):
 def test_describe_lists_what_a_72_byte_status_does_not_carry():
     data = _described(status_payload())
     assert data["not_reported_yet"] == list(STATUS_GROUPS)  # every group: nothing past byte 71 is carried
+    assert "module_headroom" not in STATUS_GROUPS and "module_headroom" not in data["not_reported_yet"]
     assert "battery_pct" not in data["console"]
 
 
@@ -526,7 +527,7 @@ def test_describe_94_byte_status_lists_no_sd_timers_or_battery_charging():
     data = _described(_console_94())
     left = data["not_reported_yet"]
     assert not ({"sd_free", "timers", "battery_charging"} & set(left)), left
-    assert {"running_title", "cpu_clock", "module_headroom", "permissions", "armed", "grants", "staged_update", "stream"} <= set(left)
+    assert {"running_title", "cpu_clock", "permissions", "armed", "grants", "staged_update", "stream"} <= set(left)
     assert data["console"]["sd_free"] == 4 << 30 and data["console"]["quiet_ms_left"] == 1000
     assert "battery_pct" not in data["console"] and {"battery_pct", "charging"} <= set(data["not_read"])
 
@@ -535,8 +536,9 @@ def test_describe_shows_carried_fields_and_hides_the_running_title():
     from tests.link.test_frames import vector
 
     data = _described(vector("status_ok_119"))
-    assert data["not_reported_yet"] == ["module_headroom"]  # byte 104 is never filled; only the manifest can report it (R2-S1)
-    assert "module_headroom" not in data["console"] and "module_headroom" in data["not_read"]
+    assert data["not_reported_yet"] == []  # byte 104 is never filled; only the manifest reports it, once, under its own key (R2-S1, n1)
+    assert "module_headroom" not in data["console"] and "module_headroom" not in data["not_read"]
+    assert data["module_headroom"] == "not known"  # no manifest in this table: said once
     console = data["console"]
     assert (console["battery_pct"], console["charging"], console["cpu_mhz"], console["delete_setting"]) == (74, True, 804, "own")
     assert console["staged_sha4"] == "deadbeef"

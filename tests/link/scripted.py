@@ -126,6 +126,10 @@ class ScriptedConsole:
 
     def stop(self) -> None:
         self._closing = True
+        try:
+            self.server.shutdown(socket.SHUT_RDWR)  # Linux: close() alone does not wake a thread blocked in accept()
+        except OSError:
+            pass  # macOS: ENOTCONN on a listening socket; its close() wakes accept()
         self.server.close()
         for conn in list(self.connections):
             try:
@@ -134,7 +138,7 @@ class ScriptedConsole:
                 pass
         deadline = time.monotonic() + 2.0  # the sockets are closed, so readers end; a scenario asleep is not waited for long
         for t in list(self._threads):
-            if t is not threading.current_thread():
+            if t is not threading.current_thread() and t.is_alive():  # a finished thread costs no wait
                 t.join(max(0.0, deadline - time.monotonic()))
 
     def _start(self, target: Callable[..., None], *args: object) -> None:

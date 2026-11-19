@@ -46,12 +46,13 @@ _REASON_OF_CODE: dict[str, Reason] = {
 }  # fmt: skip
 
 # What the plan asks of n3ds_status (PROTOCOL.md 8.1), by group: the STATUS fields each group needs. A group is "not reported
-# yet" until the payload holds every one of its fields whole. A group with no field ("module_headroom": the manifest, not
-# STATUS byte 104, is its only source; M1c-1) stays "not reported yet" for now.
+# yet" until the payload holds every one of its fields whole. "module_headroom" is not a group: the manifest, not STATUS
+# byte 104, is its only source, so describe() states it once under its own key (a value, or "not known"), never also as
+# "not reported yet" or "not read" (M1c-1 nit n1).
 STATUS_GROUPS: dict[str, tuple[str, ...]] = {
     "battery_charging": ("battery_pct", "charging"), "sd_free": ("sd_free",),
     "timers": ("quiet_ms_left", "keep_awake_ms_left", "release_ms_left"), "running_title": ("running_title",),
-    "cpu_clock": ("cpu_mhz",), "module_headroom": (), "permissions": ("permissions", "delete_setting"),
+    "cpu_clock": ("cpu_mhz",), "permissions": ("permissions", "delete_setting"),
     "armed": ("input_arm", "debugger_arm"), "grants": ("granted_folders",), "staged_update": ("staged_update", "staged_sha4"),
     "stream": ("stream",),
 }  # fmt: skip
@@ -194,7 +195,7 @@ class RouteTable:
             data["not_reported_yet"] = not_reported_yet(s)
             data["console"].update({name: _shown(getattr(s, name)) for name in sorted(s.carried - STATUS_DATA_HIDDEN)
                                     if name not in s.unread})  # fmt: skip
-            data["not_read"] = sorted(s.unread - STATUS_DATA_HIDDEN)  # carried, but the console could not read them
+            data["not_read"] = sorted(s.unread - STATUS_DATA_HIDDEN - {"module_headroom"})  # carried, but the console could not read them
             data["module_headroom"] = self._headroom(s)
             if s.anomalies:
                 data["anomalies"] = list(s.anomalies)
