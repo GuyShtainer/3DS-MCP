@@ -37,9 +37,10 @@ WATCH_MAX_FRAMES = 12
 RECORD_MAX_S = 300.0
 DECODE_S = 3.0  # budget kept per decoded frame (the pure Python decoder: about 1 s per 400x240 frame)
 _LOST = {"stream_lost", "link_lost", "unreachable"}
+_STATE_OF_CODE = {"stale_frame": "stale", "stream_lost": "lost", "stream_stopped": "stopped"}  # a start check's code as a record state
 _REFUSALS = {
     "already_running": Reason.STREAM_RUNNING, "stream_running": Reason.STREAM_RUNNING, "ntr_running": Reason.NTR_RUNNING,
-    "no_stream": Reason.NO_STREAM, "bad_argument": Reason.BAD_ARGUMENT, "ntr_unavailable": Reason.LINK_UNSUPPORTED,
+    "no_stream": Reason.NO_STREAM, "start_in_progress": Reason.START_IN_PROGRESS, "bad_argument": Reason.BAD_ARGUMENT, "ntr_unavailable": Reason.LINK_UNSUPPORTED,
 }  # fmt: skip
 
 
@@ -194,14 +195,15 @@ def build_stream_specs(
         _note_loss(settled)
         return _result(settled, "stream")
 
-    def _start_check(current: Any) -> ToolResult | None:
-        """The reply when the window cannot start on a fresh picture: the newest frame older than the stale limit is FAILED
-        ``stale_frame`` (PLAN 5.6). No frame yet is fine: the window waits for the first one."""
+    def _start_check(current: Any) -> link.Settled | None:
+        """Why the window cannot start on a fresh picture, or None: the newest frame older than the stale limit is FAILED
+        ``stale_frame`` (PLAN 5.6), a stream that ended meanwhile keeps its own code. No frame yet is fine: the window waits for
+        the first one."""
         settled = current.screen(None, 0.0, False)
         if settled.kind is link.ResultKind.OK or settled.code == "no_frame":
             return None
         _note_loss(settled)
-        return _result(settled, "stream")
+        return settled
 
     def _base(current: Any) -> list[Any]:
         """The newest real frame already in the ring, so a window starts with the picture that is on screen."""
@@ -224,10 +226,12 @@ def build_stream_specs(
         if (gone := _ended(current)) is not None:
             return gone
         assert current is not None
+        if not current.asks(screen):
+            return refused(Reason.SCREEN_ABSENT, f"watch: the running stream was not asked for the {screen} screen; nothing was waited for")
 
         def run() -> tuple[str, list[Any], ToolResult | None, Pixels | None, list[streamview.Segment]]:
             if (old := _start_check(current)) is not None:
-                return "start_stale", [], old, None, []
+                return "start_stale", [], _result(old, "stream"), None, []
             records = _base(current)
             state = streamview.follow(current, float(seconds), records.append)
             if state != "done":
@@ -297,7 +301,7 @@ def build_stream_specs(
         def run() -> tuple[str, str]:
             try:
                 if (old := _start_check(current)) is not None:
-                    return "stale", old.text or "the newest frame is stale"
+                    return _STATE_OF_CODE.get(old.code, old.code), old.message or old.code
                 for record in _base(current):
                     writer.add(record)
                 return streamview.follow(current, float(seconds), writer.add), ""

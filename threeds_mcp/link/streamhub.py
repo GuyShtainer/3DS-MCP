@@ -17,6 +17,7 @@ from threeds_mcp.link.client import LinkTarget, ResultKind, Settled, _ok, _refus
 from threeds_mcp.link.stream import StreamSession
 
 SOURCES = ("rosalina", "ntr")
+STOP_LOCK_S = 2.0  # real seconds a stop waits behind a start before it gives up (PLAN 9.3: no FAILED deadline after the fact)
 
 
 class StreamHub:
@@ -81,9 +82,14 @@ class StreamHub:
         return self._session.start(screens, quality, scale, max_fps, pin)
 
     def stop(self) -> Settled:
-        """Stop whichever stream the Mac started. OK also when none runs."""
-        with self._lock:
+        """Stop whichever stream the Mac started. OK also when none runs. A start that is still connecting holds the lock: after
+        ``STOP_LOCK_S`` the stop sends nothing and is REFUSED ``start_in_progress`` (call it again when the start returns)."""
+        if not self._lock.acquire(timeout=STOP_LOCK_S):
+            return _refused("start_in_progress", "a stream start is connecting; nothing was sent; call n3ds_stream_stop again when it returns")
+        try:
             return self._stop_locked()
+        finally:
+            self._lock.release()
 
     def _stop_locked(self) -> Settled:
         if self.ntr_running:
