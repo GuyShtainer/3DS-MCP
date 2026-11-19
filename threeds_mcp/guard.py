@@ -58,7 +58,7 @@ from typing import Any, Protocol
 
 from threeds_mcp import __version__
 from threeds_mcp.config import state_dir as default_state_dir
-from threeds_mcp.ir import neutral_packet
+from threeds_mcp.ir import neutral_packet, send_neutral_sequence
 from threeds_mcp.script import (
     ScriptError,
     Step,
@@ -244,8 +244,10 @@ class GuardEngine:
         state: Path | None = None,
         phase0: bool = False,
         pid_alive: Callable[[int], bool] = pid_is_alive,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._send_raw = send
+        self._sleep = sleep  # the neutral step's waits (PLAN 4.3)
         self.phase0 = phase0  # True: any local process may play until the first hello (the sittings)
         self._pid_alive = pid_alive
         self._clock = clock
@@ -701,9 +703,20 @@ class GuardEngine:
         After this ``tick`` is silent and no script can start. Safe to call repeatedly.
         """
         self._closed = True
-        self.neutral_burst()
-        self.answer_all_confirms("guard shutting down")
-        self._closed_neutral_sent = True
+        try:
+            self.neutral_burst()
+        finally:
+            self.answer_all_confirms("guard shutting down")
+            self._closed_neutral_sent = True
+        self.neutral_step()
+
+    def neutral_step(self) -> None:
+        """The neutral step of PLAN 4.3 before an input stop the Mac causes: three neutral packets 20 ms apart, then a wait
+        of 50 ms so the console's input thread has taken the last one. The guard's exits run it after the burst of
+        ``shutdown_neutral``; it holds the lock, so no play packet can slip in between."""
+        with self._lock:
+            self._note("neutral (step before input stops)")
+            send_neutral_sequence(self._send, sleep=self._sleep)
 
     def try_shutdown_neutral(self) -> bool:
         """Signal-handler form: close, and send the neutrals only if the lock is free.

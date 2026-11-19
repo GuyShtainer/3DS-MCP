@@ -377,3 +377,30 @@ def test_drive_net_levers_stops_on_no_connection_but_still_asks_stop_after_the_g
     assert len(prompts) == 2 and "Stop input" in prompts[1]
     _, prompts, _ = _drive(monkeypatch, [("noconn", "", 0, "no connection (x)")])
     assert prompts == []
+
+
+def test_drive_net_levers_runs_the_neutral_step_before_the_stop_prompt_even_when_it_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+
+    def neutral() -> None:
+        order.append("neutral")
+        raise OSError("down")
+
+    done_lines = iter([0, 1])
+    monkeypatch.setattr(probe, "fetch_log", lambda host, port=0: "H1a-12 probe net-levers done\n" * next(done_lines))
+    it = iter(_script(False))
+    monkeypatch.setattr(probe, "net_connection", lambda host, port, cut, wait, ask: _next(it, ask))
+    prompts: list[str] = []
+
+    def ask(m: str) -> str:
+        order.append("prompt:" + m[:10])
+        prompts.append(m)
+        return ""
+
+    try:
+        probe.drive_net_levers("h", 1, lambda m: None, ask, poll_s=0, sleep=lambda s: None, neutral=neutral)
+    except OSError:
+        pass
+    stop = [i for i, o in enumerate(order) if o == "neutral"]
+    assert stop and any("Stop input" in p for p in prompts)
+    assert order.index("neutral") < max(i for i, o in enumerate(order) if o.startswith("prompt:"))

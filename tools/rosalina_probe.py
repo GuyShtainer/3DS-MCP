@@ -607,7 +607,8 @@ def net_connection(host: str, port: int, cut_s: float, connect_wait_s: float, as
 
 def drive_net_levers(host: str, port: int, say: Callable[[str], None], ask: Callable[[str], str], *, cut_s: float = RUN_CUT_S,
                      connect_wait_s: float = 130.0, skip: tuple[str, ...] = (), pick_timeout_s: float = PICK_WAIT_S,
-                     poll_s: float = POLL_S, sleep: Callable[[float], None] = time.sleep, log_port: int = PORT) -> str:
+                     poll_s: float = POLL_S, sleep: Callable[[float], None] = time.sleep, log_port: int = PORT,
+                     neutral: Callable[[], None] | None = None) -> str:
     """H1a-12 driver: the probe pauses the 4961 server while it runs, so it is driven from its own port 4962 and the log
     is fetched from 4961 afterwards. The console leads: each connection's first line says whether it is a gate or which
     step and run it is, so a step the console skips (for example (c) when an app runs) cannot desync the Mac.
@@ -631,7 +632,11 @@ def drive_net_levers(host: str, port: int, say: Callable[[str], None], ask: Call
         if kind == "run" and step == "d" and run >= NET_RUNS_PER_STEP:
             break
     if gate_passed:  # input and the debugger are on: always ask for the stop before leaving the loop
-        ask("Stop input and the debugger now (menu), then press Enter here.")
+        try:
+            if neutral is not None:
+                neutral()  # PLAN 4.3: three neutral packets, the wait, and only then the line that turns input off
+        finally:
+            ask("Stop input and the debugger now (menu), then press Enter here.")
     deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
         try:
@@ -642,6 +647,22 @@ def drive_net_levers(host: str, port: int, say: Callable[[str], None], ask: Call
             pass
         sleep(poll_s)
     raise TimeoutError("net-levers did not finish; read the log copy from the card")
+
+
+def neutral_sender(host: str, say: Callable[[str], None]) -> Callable[[], None]:
+    """The neutral step of PLAN 4.3 for this host (the project's own packet builder; imported late so the rest of the
+    tool stays standard-library only). A failure is said, never raised: the stop prompt must still come."""
+    def send() -> None:
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            from threeds_mcp.config import ir_port
+            from threeds_mcp.ir import send_neutral_udp
+
+            sent = send_neutral_udp(host, ir_port(host))
+            say(f"neutral step done ({sent} packets, 50 ms waited); now turn input off")
+        except (ImportError, OSError) as err:
+            say(f"neutral step FAILED ({err}); run `3ds-mcp neutral` before you turn input off")
+    return send
 
 
 def report_net(text: str) -> str:
@@ -662,7 +683,7 @@ def run_h1a(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error("give --host, set PROBE_HOST, or pass a LOGFILE")
         elif args.command == "net-levers":
             text = drive_net_levers(args.host, NET_PORT, print, input, cut_s=args.cut, log_port=args.port,
-                                    skip=tuple(s for s in args.skip.split(",") if s))
+                                    skip=tuple(s for s in args.skip.split(",") if s), neutral=neutral_sender(args.host, print))
         else:
             text = pick_then_wait(lambda: fetch_log(args.host, args.port), args.command, print, args.command)
     except (OSError, TimeoutError) as err:

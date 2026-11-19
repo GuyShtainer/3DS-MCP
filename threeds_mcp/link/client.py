@@ -166,6 +166,18 @@ class ShotResult:
     late_torn: bool
     total_bytes: int = 0
     notes: list[str] = field(default_factory=list)
+    phases: dict[str, float] = field(default_factory=dict)  # Mac-side milliseconds: request_to_header, body_to_end, convert
+
+
+@dataclass(frozen=True)
+class SelftestReply:
+    """What a 5-byte SELFTEST returned: the OK payload, the DATA bytes (empty when none were asked for), whether the END's
+    SHA-256 covered them, and the Mac's milliseconds from the request to the last frame."""
+
+    ok_payload: bytes
+    body: bytes
+    authenticated: bool
+    ms: float
 
 
 class LinkClient:
@@ -200,6 +212,7 @@ class LinkClient:
         self._tx = 0
         self._rx = 0
         self.hello: HelloR | None = None
+        self.connect_ms: dict[str, float] = {}  # the last connect's TCP connect and HELLO+AUTH times (for the shot driver)
 
     @property
     def is_open(self) -> bool:
@@ -238,16 +251,20 @@ class LinkClient:
         self.close()
         self._tx = self._rx = 0
         self.last_progress = None
+        began = time.perf_counter()
         try:
             self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_timeout)
         except OSError as exc:
             raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}") from exc
+        connected = time.perf_counter()
         self._last_frame_at = self._last_activity_at = self._clock.now()
         try:
-            return self._handshake()
+            hello = self._handshake()
         except LinkError:
             self.close()
             raise
+        self.connect_ms = {"tcp": (connected - began) * 1000, "hello_auth": (time.perf_counter() - connected) * 1000}
+        return hello
 
     def open_hello(self) -> HelloR:
         """Open the connection and do HELLO only, for pairing (``pairing.py``): nothing is authenticated. Same errors as
@@ -517,6 +534,42 @@ class LinkClient:
             raise self._violation("the download does not match its END (count or SHA-256)")
         return body
 
+    def selftest_small(self, selector: int, argument: int, *, read_data: bool = False, deadline_s: float = 120.0) -> SelftestReply:
+        """SELFTEST in its 5-byte form (debug builds, selectors 6 to 9). With ``read_data`` the OK is followed by DATA frames
+        and an END, read to the end and checked against the END's count (and SHA-256 when it carries one). A release build
+        or the fake answers ``ConsoleError`` UNSUPPORTED (or BAD_FRAME). Use a bulk-role connection for 8 and 9."""
+        deadline = self._clock.now() + deadline_s
+        began = time.perf_counter()
+        self._send(frames.T_SELFTEST, frames.encode_selftest_small(selector, argument))
+        reply = self._recv(deadline=deadline)
+        if reply.type == frames.T_ERR:
+            self._raise_console_error(reply)
+        if reply.type != frames.T_OK:
+            raise self._violation(f"expected OK after SELFTEST, got type {reply.type:#x}")
+        if not read_data:
+            return SelftestReply(reply.payload, b"", False, (time.perf_counter() - began) * 1000)
+        chunks: list[bytes] = []
+        while True:
+            frame = self._recv(allow_data=True, deadline=deadline)
+            if frame.type == frames.T_DATA:
+                chunks.append(frame.payload)
+                continue
+            if frame.type == frames.T_ERR:
+                self._raise_console_error(frame)
+            if frame.type != frames.T_END:
+                raise self._violation(f"expected DATA or END in a SELFTEST download, got type {frame.type:#x}")
+            break
+        try:
+            total, digest = frames.decode_end(frame.payload)
+        except FrameError as exc:
+            raise self._violation(str(exc)) from exc
+        body = b"".join(chunks)
+        if total != len(body):
+            raise self._violation("END total does not match the bytes received")
+        if digest is not None and digest != hashlib.sha256(body).digest():
+            raise self._violation("the SHA-256 in END does not match the DATA bytes")
+        return SelftestReply(reply.payload, body, digest is not None, (time.perf_counter() - began) * 1000)
+
     # ---- the stream role (PROTOCOL.md 4, FRAME and STREAM_*) ---------------------------------------------------
     def stream_start(self, request: bytes, flags: int = 0) -> None:
         """STREAM_START on a stream-role connection; returns when the console answered OK. ``ConsoleError`` for an ERR (BUSY,
@@ -569,8 +622,10 @@ class LinkClient:
         if not self.hello.caps & CAP_RAW_SHOT:
             raise LinkUnsupported("this fork build has no raw shot (capability bit 1); use the stock screenshot route")
         deadline = self._clock.now() + deadline_s
+        began = time.perf_counter()
         self._send(frames.T_SHOT, frames.encode_shot_request(screens, fmt), frames.SHOT_FLAG_HASH if hashed else 0)
         first = self._recv(deadline=deadline)
+        header_at = time.perf_counter()
         if first.type == frames.T_ERR:
             self._raise_console_error(first)
         if first.type != frames.T_OK:
@@ -582,7 +637,13 @@ class LinkClient:
                 raise self._violation(f"the console left out the image of screen {screen}, which was asked for")
         declared = sum(h.length for h in headers)
         body = self._read_body(declared, deadline)
-        return self._finish(headers, body, hashed, deadline)
+        result = self._finish(headers, body, hashed, deadline)
+        done = time.perf_counter()
+        convert_ms = result.phases.get("convert", 0.0)
+        result.phases.update(
+            request_to_header=(header_at - began) * 1000, body_to_end=(done - header_at) * 1000 - convert_ms
+        )
+        return result
 
     def _parse_headers(self, payload: bytes, screens: int) -> list[ImageHeader]:
         """Image headers of a SHOT OK (the count is length / 21), each checked against what was asked for."""
@@ -658,6 +719,7 @@ class LinkClient:
         pixels: dict[str, Pixels] = {}
         out_headers: dict[str, ImageHeader] = {}
         offset = 0
+        convert_began = time.perf_counter()
         for header in headers:
             try:
                 pixels[SCREEN_NAMES[header.screen]] = to_pixels(header, body[offset : offset + header.length])
@@ -666,8 +728,9 @@ class LinkClient:
             out_headers[SCREEN_NAMES[header.screen]] = header
             offset += header.length
         return ShotResult(
-            pixels, out_headers, authenticated, bool(end.flags & frames.END_FLAG_LATE_TORN), total
-        )
+            pixels, out_headers, authenticated, bool(end.flags & frames.END_FLAG_LATE_TORN), total,
+            phases={"convert": (time.perf_counter() - convert_began) * 1000},
+        )  # fmt: skip
 
 
 # ================================================================================================================ results
@@ -828,9 +891,11 @@ class Link:
         random_bytes: Callable[[int], bytes] = os.urandom,
         connect_timeout: float = CONNECT_TIMEOUT_S,
         io_timeout: float = IO_TIMEOUT_S,
+        neutral_step: Callable[[], object] | None = None,
     ) -> None:
         self.target = target
         self.clock = clock
+        self._neutral_step = neutral_step  # PLAN 4.3: sends the neutral packets and waits; run before every input DISARM
         self._random = random_bytes
         self._connect_timeout, self._io_timeout = connect_timeout, io_timeout
         self._clients: dict[int, LinkClient] = {}
@@ -1173,6 +1238,11 @@ class Link:
         """ARM or DISARM (bits 1 input, 2 debugger). ``value`` is the decoded reply: ``((input state, code), (debugger
         state, code))``. A service that failed (state 3) makes the result FAILED ``arm_failed``."""
         name, ftype = ("DISARM", frames.T_DISARM) if disarm else ("ARM", frames.T_ARM)
+        if disarm and bits & 1 and self._neutral_step is not None:
+            try:
+                self._neutral_step()  # three neutral packets 20 ms apart and the 50 ms wait, before input stops (PLAN 4.3)
+            except OSError:
+                pass  # a failed neutral must not keep the DISARM from happening; the guard's own exits send neutral too
         try:
             op_id = self.new_op_id(fresh=True)
             body = frames.encode_arm(op_id, bits)

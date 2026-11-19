@@ -91,3 +91,171 @@ def test_compare_bmp_against_png(tmp_path: Path, capsys: pytest.CaptureFixture[s
     (tmp_path / "b.png").write_bytes(encode_png(Pixels(5, 2, bytes(other))))
     assert shots.main(["compare", str(tmp_path / "a.bmp"), str(tmp_path / "b.png")]) == 1
     assert "1 of 10 pixels differ, box x 3..3 y 0..0" in capsys.readouterr().out
+
+
+# ---- S1-3: right eye, timing, held connection, levers, sendtest, burst, neutral, keycheck -----------------------------
+class Scripted(StubLink):
+    """A stub link that records what was asked and answers the debug SELFTEST forms."""
+
+    log: list = []
+    connects = 0
+
+    def __init__(self, plan: list | None = None, *, selftest_error: int | None = None, shot_flags: int = 0) -> None:
+        super().__init__(plan if plan is not None else [])
+        self.selftest_error = selftest_error
+        self.shot_flags = shot_flags
+        self.connect_ms = {"tcp": 3.0, "hello_auth": 4.0}
+
+    def __enter__(self) -> Scripted:
+        Scripted.connects += 1
+        return self
+
+    def shot(self, wanted: int) -> link_client.ShotResult:
+        Scripted.log.append(("shot", wanted))
+        pix = Pixels(4, 2, bytes([9]) * 24)
+        pixels = {"top": pix}
+        heads = {"top": frames.ImageHeader(0, 1, 240, 400, 720, self.shot_flags, 288000, 5)}
+        if wanted & frames.SCREEN_RIGHT_EYE and self.shot_flags & frames.IMAGE_FLAG_3D:
+            pixels["top_right"], heads["top_right"] = pix, frames.ImageHeader(2, 1, 240, 400, 720, 0, 288000, 5)
+        return link_client.ShotResult(pixels, heads, True, False, 288000,
+                                      phases={"request_to_header": 5.0, "body_to_end": 20.0, "convert": 2.0})
+
+    def selftest_small(self, selector: int, argument: int, *, read_data: bool = False, deadline_s: float = 120.0):
+        Scripted.log.append(("selftest", selector, argument))
+        if self.selftest_error is not None:
+            raise link_client.ConsoleError(self.selftest_error, 0)
+        body = bytes(argument) if selector == frames.SELFTEST_SENDTEST else (b"R" * 64 if selector == frames.SELFTEST_TIMING else b"B" * 100)
+        return link_client.SelftestReply(b"", body if read_data else b"", True, 1000.0)
+
+    def ping(self) -> None:
+        Scripted.log.append(("ping",))
+
+    def status(self) -> bytes:
+        return b""
+
+
+@pytest.fixture(autouse=True)
+def _reset_scripted() -> None:
+    Scripted.log = []
+    Scripted.connects = 0
+
+
+def _main(args: list[str], **kw) -> int:
+    return shots.main(args, connect=lambda: Scripted(**kw), connect_bulk=lambda: Scripted(**kw))
+
+
+def test_right_eye_default_off_and_flag_sets_mask_bit_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _main(["shots", "1", "--out", str(tmp_path)], shot_flags=frames.IMAGE_FLAG_3D) in (0, 1)
+    out = capsys.readouterr().out
+    assert ("shot", 3) in Scripted.log and "a right-eye image may exist" in out and "right_eye_sent=False" in out
+    Scripted.log.clear()
+    _main(["shots", "1", "--out", str(tmp_path), "--right-eye"], shot_flags=frames.IMAGE_FLAG_3D)
+    out = capsys.readouterr().out
+    assert ("shot", 7) in Scripted.log and "may exist" not in out and "right_eye_sent=True" in out
+    assert "right eye (asked): sent in 1 of 1 shots" in out
+    assert (tmp_path / "shot000_top_right.png").exists()
+
+
+def test_right_eye_on_a_bottom_only_run_is_not_asked(tmp_path: Path) -> None:
+    _main(["shots", "1", "--out", str(tmp_path), "--screens", "bottom", "--right-eye"])
+    assert ("shot", 2) in Scripted.log
+
+
+def test_timing_csv_has_one_row_per_shot_and_the_columns(tmp_path: Path) -> None:
+    _main(["shots", "3", "--out", str(tmp_path), "--timing"])
+    lines = (tmp_path / "timing.csv").read_text().splitlines()
+    assert lines[0] == ",".join(shots.TIMING_COLUMNS) and len(lines) == 4
+    first = dict(zip(shots.TIMING_COLUMNS, lines[1].split(","), strict=True))
+    assert first["connect_tcp_ms"] == "3.0" and first["hello_auth_ms"] == "4.0" and first["request_to_header_ms"] == "5.0"
+    assert first["body_to_end_ms"] == "20.0" and first["convert_ms"] == "2.0" and first["bytes"] == "288000"
+
+
+def test_hold_connection_opens_once_for_all_shots(tmp_path: Path) -> None:
+    _main(["shots", "4", "--out", str(tmp_path), "--hold-connection", "--timing"])
+    assert Scripted.connects == 1
+    rows = (tmp_path / "timing.csv").read_text().splitlines()[1:]
+    assert [r.split(",")[3] for r in rows] == ["3.0", "0.0", "0.0", "0.0"]  # only the first shot paid for the connect
+    Scripted.connects = 0
+    _main(["shots", "4", "--out", str(tmp_path)])
+    assert Scripted.connects == 4
+
+
+def test_levers_run_sets_the_mask_reads_the_record_and_writes_the_ladder_row(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = _main(["shots", "10", "--out", str(tmp_path), "--levers", "5", "--sendtest", "4194304", "--label", "s2-off-1"])
+    out = capsys.readouterr().out
+    assert code == 1 or code == 0  # the stub's picture is tiny; H1a-2's own verdict is not under test here
+    selftests = [e[1:] for e in Scripted.log if e[0] == "selftest"]
+    assert selftests[0] == (frames.SELFTEST_LEVERS, 5) and (frames.SELFTEST_TIMING, 0) in selftests
+    assert selftests[-1] == (frames.SELFTEST_SENDTEST, 4194304)
+    assert "levers: mask 5 set (s1=1 s2=0 s3=1 s4=0)" in out and "line-rate ceiling" in out
+    rows = (tmp_path / "levers.csv").read_text().splitlines()
+    assert rows[0] == ",".join(shots.LEVERS_COLUMNS) and len(rows) == 2
+    row = dict(zip(shots.LEVERS_COLUMNS, rows[1].split(","), strict=True))
+    assert row["label"] == "s2-off-1" and row["mask"] == "5" and row["shots_ok"] == "10" and row["sendtest_bytes"] == "4194304"
+    assert float(row["shot_rate_KBps"]) > 0 and float(row["sendtest_rate_KBps"]) == 4096.0 and row["record_file"] == "record-s2-off-1.bin"
+    assert (tmp_path / "record-s2-off-1.bin").read_bytes() == b"R" * 64
+
+
+def test_levers_on_a_release_build_fail_and_take_no_shot(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = _main(["shots", "3", "--out", str(tmp_path), "--levers", "1"], selftest_error=int(frames.ErrorCode.UNSUPPORTED))
+    assert code == 1 and not any(e[0] == "shot" for e in Scripted.log)
+    assert "FAIL levers" in capsys.readouterr().out
+
+
+def test_levers_mask_out_of_range_is_refused(tmp_path: Path) -> None:
+    assert _main(["shots", "1", "--out", str(tmp_path), "--levers", "16"]) == 1 and Scripted.log == []
+
+
+def test_sendtest_alone_prints_rate_and_checks_the_byte_count(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _main(["shots", "0", "--out", str(tmp_path), "--sendtest", "1048576"]) == 0
+    assert "sendtest: 1048576 bytes in 1000 ms = 1024 KB/s" in capsys.readouterr().out
+    assert _main(["shots", "0", "--out", str(tmp_path), "--sendtest", str(frames.SENDTEST_MAX + 1)]) == 1
+
+
+def test_burst_says_press_nothing_then_burst_sent_and_watches_ping_and_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _main(["shots", "0", "--out", str(tmp_path), "--burst", "29:top"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("press nothing until the burst is sent") < out.index("burst sent\n") < out.index("PASS H1c-5")
+    assert ("selftest", frames.SELFTEST_BURST, frames.pack_burst_arg(1, False, 29)) in Scripted.log
+
+
+def test_burst_spec_parsing_and_bad_specs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert shots.parse_burst("116:top:half") == (1, True, 116)
+    assert shots.parse_burst("5:bottom") == (2, False, 5)
+    assert _main(["shots", "0", "--out", str(tmp_path), "--burst", "many"]) == 1
+    assert _main(["shots", "0", "--out", str(tmp_path), "--burst", "3:wide"]) == 1
+    assert "FAIL burst" in capsys.readouterr().out and not any(e[0] == "selftest" for e in Scripted.log)
+
+
+def test_burst_error_does_not_say_burst_sent(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = _main(["shots", "0", "--out", str(tmp_path), "--burst", "4"], selftest_error=int(frames.ErrorCode.LOW_MEMORY))
+    out = capsys.readouterr().out
+    assert code == 1 and "burst sent" not in out and "check STATUS" in out
+
+
+def test_neutral_command_sends_the_step_then_prints_the_off_line(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    calls: list[tuple] = []
+    monkeypatch.setattr(shots, "resolve_host", lambda override: "198.51.100.7")
+    monkeypatch.setattr(shots, "send_neutral_udp", lambda host, port: calls.append((host, port)) or 3)
+    assert shots.main(["neutral"]) == 0
+    out = capsys.readouterr().out
+    assert calls == [("198.51.100.7", 4950)] and out.index("neutral step done") < out.index("now turn input off")
+    assert "198.51.100.7" not in out  # the host is never printed
+
+
+def test_keycheck_equal_and_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(shots.time, "sleep", lambda s: None)
+
+    class Pair(StubLink):
+        def __init__(self, fills: list[int]) -> None:
+            super().__init__([])
+            self.fills = fills
+
+        def shot(self, _wanted: int) -> link_client.ShotResult:
+            fill = self.fills.pop(0)
+            return link_client.ShotResult({"bottom": Pixels(4, 2, bytes([fill]) * 24)}, {}, True, False, 24)
+
+    same = Pair([5, 5])
+    assert shots.cmd_keycheck(lambda: same, tmp_path) == 0 and "PASS keycheck" in capsys.readouterr().out
+    moved = Pair([5, 6])
+    assert shots.cmd_keycheck(lambda: moved, tmp_path) == 1 and "CHANGED keycheck: 8 pixels differ" in capsys.readouterr().out
