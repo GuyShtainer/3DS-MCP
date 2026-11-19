@@ -578,6 +578,14 @@ static void owed_done(void)
     expect("owed: a debt closed by its op's own line is gone", !g_j.owed && journal_write(&g_j, &b) == JOURNAL_OK && b.line == next);
 }
 
+static void fresh_card_not_seen(void)
+{
+    fresh(); /* empty card, boot 1 */
+    uint8_t id[16];
+    qid(id, 1, 0, 1, 0);
+    expect("fresh card: an op id with line 0 is not seen", journal_query(&g_j, id, NULL) == JOP_NOT_SEEN);
+}
+
 int main(void)
 {
     parse_cases();
@@ -592,6 +600,7 @@ int main(void)
     torn_then_rotation();
     duplicate_begin();
     owed_done();
+    fresh_card_not_seen();
     if (g_failed != 0) {
         printf("%d FAILED\n", g_failed);
         return 1;
