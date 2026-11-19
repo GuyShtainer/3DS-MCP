@@ -145,7 +145,12 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
     }
     c = s->cmd;
     plat_lock();
-    if (has_op && c->journal == NULL && !c->allow_no_journal) {
+#ifdef MCP_HOST_TEST
+#define MCP_NO_JOURNAL_OK (c->allow_no_journal)
+#else
+#define MCP_NO_JOURNAL_OK 0 /* on the console a missing journal always refuses (S7) */
+#endif
+    if (has_op && c->journal == NULL && !MCP_NO_JOURNAL_OK) {
         err = MCP_E_JOURNAL; /* S7: no journal, no S command */
     } else if (has_op && c->journal != NULL && !journal_op_id_ok(c->journal, payload)) {
         err = MCP_E_BAD_OP_ID; /* ahead of the console's boot count or line */
@@ -240,7 +245,7 @@ int cmd_deliver(Session *s)
     for (n = 0; n < CMD_PEND_MAX; n++) {
         CmdCtx *c = s->cmd;
         CmdPend *p = NULL;
-        uint8_t reply[CMD_REPLY_MAX];
+        uint8_t reply[CMD_REPLY_MAX]; /* on mcp_net's stack: CMD_REPLY_MAX (40) is bounded by the departure-1 limit, stack-checked */
         uint8_t reply_len = 0u;
         uint16_t code = 0u;
         uint32_t detail = 0u;
@@ -278,6 +283,9 @@ int cmd_deliver(Session *s)
             close_it = 1;
         }
         s->last_rx_ms = plat_now_ms(); /* the idle clock restarts when the answer is out */
+        if (rc == 0 && post && code == 0u && cmd_fs_is_type(p->type)) {
+            cmd_fs_delivered(c, p); /* B1: a transfer opens on this thread, the moment its OK is out */
+        }
         plat_lock();
         p->delivered = (rc == 0) ? 1u : 0u;
         if (post) {

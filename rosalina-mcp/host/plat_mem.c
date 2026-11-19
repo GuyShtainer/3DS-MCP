@@ -301,12 +301,21 @@ static int grow(Handle *h, size_t want)
 static struct {
     char path[PLAT_PATH_MAX + 1u];
     size_t len;
+    uint64_t off;
 } g_wlog[WLOG_MAX];
+static long long g_fw_at = -1;   /* the write that crosses this many bytes (counted over the writes since arming) fails */
+static uint64_t g_fw_total;
 static long g_wlog_n;
 
 void plat_mem_wlog_clear(void) { g_wlog_n = 0; }
 long plat_mem_wlog_count(void) { return g_wlog_n; }
 size_t plat_mem_wlog_len(long i) { return (i >= 0 && i < g_wlog_n && i < WLOG_MAX) ? g_wlog[i].len : 0u; }
+uint64_t plat_mem_wlog_off(long i) { return (i >= 0 && i < g_wlog_n && i < WLOG_MAX) ? g_wlog[i].off : 0u; }
+void plat_mem_fail_write_at(long long byte)
+{
+    g_fw_at = byte;
+    g_fw_total = 0u;
+}
 const char *plat_mem_wlog_path(long i) { return (i >= 0 && i < g_wlog_n && i < WLOG_MAX) ? g_wlog[i].path : ""; }
 
 int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
@@ -319,6 +328,10 @@ int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
     if (fails()) {
         return PLAT_E_IO;
     }
+    if (g_fw_at >= 0 && (uint64_t)g_fw_at >= g_fw_total && (uint64_t)g_fw_at < g_fw_total + len) {
+        return PLAT_E_IO; /* the write that crosses the chosen byte fails and has no effect */
+    }
+    g_fw_total += len;
     Handle *h = handle_of(f);
     if (h == NULL || !h->writable || (buf == NULL && len > 0) || off > MAX_FILE) {
         return PLAT_E_INVAL;
@@ -341,6 +354,7 @@ int plat_fs_write(PlatFile f, uint64_t off, const void *buf, size_t len)
         strncpy(g_wlog[g_wlog_n].path, g_nodes[h->node].path, PLAT_PATH_MAX);
         g_wlog[g_wlog_n].path[PLAT_PATH_MAX] = '\0';
         g_wlog[g_wlog_n].len = len;
+        g_wlog[g_wlog_n].off = off;
         g_wlog_n++;
     }
     return rc;
@@ -536,6 +550,8 @@ void plat_mem_reset(void)
     }
     g_calls = 0;
     g_wlog_n = 0;
+    g_fw_at = -1;
+    g_fw_total = 0u;
     g_hook_cb = NULL;
     g_fail_after = -1;
     g_fail_once = -1;

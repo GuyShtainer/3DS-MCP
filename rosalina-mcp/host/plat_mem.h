@@ -35,6 +35,10 @@ void plat_mem_wlog_clear(void);
 long plat_mem_wlog_count(void);
 size_t plat_mem_wlog_len(long i);
 const char *plat_mem_wlog_path(long i);
+uint64_t plat_mem_wlog_off(long i); /* the offset the write went to */
+/* The plat_fs_write call that crosses byte `byte` (counted over the bytes written since this call) fails with IO and has no
+ * effect. byte < 0 disarms; plat_mem_reset disarms. */
+void plat_mem_fail_write_at(long long byte);
 
 /* B1 test hooks. The hook runs callback cb(arg) inside the nth plat_fs_write from now (n = 1: the next one), once, with
  * no lock held: the moment the worker is blocked on the card and mcp_net runs. plat_mem_reset clears it. */
