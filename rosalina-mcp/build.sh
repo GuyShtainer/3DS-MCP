@@ -72,7 +72,7 @@ do_number() (
         case "$last" in ''|*[!0-9]*|0*) die "$counter does not hold a number" ;; esac
     elif [ -f "$OUT/MANIFEST.json" ]; then
         # a wiped state folder must not repeat the last build's number: continue after the manifest's, when it is valid
-        seen=$(python3 -c 'import json,sys
+        seen=$(python3 -I -c 'import json,sys
 try:
     n = json.load(open(sys.argv[1])).get("build_number")
 except Exception:
@@ -249,7 +249,8 @@ do_pc() {
     echo "sha256 $(shasum -a 256 "$OUT/rosalina-$NAME.cxi" | cut -d' ' -f1)"
 }
 
-case "$STEP" in
+# BUILD_SH_LIB=1 sources the functions only (tests/rosalina/test_build_number.py calls do_number in its own shell)
+[ -n "${BUILD_SH_LIB:-}" ] || case "$STEP" in
     fetch) do_fetch ;;
     build) do_build ;;
     number) do_number ;;

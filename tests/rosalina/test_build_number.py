@@ -167,24 +167,40 @@ def test_a_missing_counter_ignores_an_unusable_manifest(env, tmp_path, text):
 
 
 def test_the_lock_is_released_at_once_and_not_again_after_the_parents_later_work(env, tmp_path):
-    """`build.sh all` runs fetch then the PC build in one shell: model it with a parent that calls the number step twice
-    and keeps going; another process takes the lock meanwhile and its own release must not be undone."""
+    """`build.sh all` runs fetch then the PC build in one shell: model it by sourcing the functions (BUILD_SH_LIB) and calling
+    do_number twice in this shell, not in $( ). Another process then leaves an EMPTY lock folder; a stale EXIT trap
+    in the parent (a `{ }` body) would rmdir it at exit, so it must survive."""
     tree = make_tree(tmp_path / "t")
     lock = env["state"] / "rosalina-build-number.lock"
+    out = tmp_path / "numbers"
     script = (
-        f"set -eu\nB='{tree}/rosalina-mcp/build.sh'\n"
-        "a=$(sh \"$B\" number); [ ! -d '%(lock)s' ] || { echo lock-left; exit 3; }\n"
-        "b=$(sh \"$B\" number); [ ! -d '%(lock)s' ] || { echo lock-left; exit 3; }\n"
-        "echo \"$a $b\"\n"
-        "mkdir '%(lock)s'; touch '%(lock)s/held'\n"  # another process holds the lock during the parent's later work
+        "set -eu\nBUILD_SH_LIB=1\n. \"$0\"\n"
+        f"do_number > '{out}.1'\n[ ! -d '{lock}' ] || {{ echo lock-left; exit 3; }}\n"
+        f"do_number > '{out}.2'\n[ ! -d '{lock}' ] || {{ echo lock-left; exit 3; }}\n"
+        f"mkdir '{lock}'\n"  # another process takes the lock during the parent's later work
         "sleep 1\n"
-    ) % {"lock": lock}
-    done = subprocess.run(["sh", "-c", script], cwd=env["work"], env=env["env"], capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0 and done.stdout.split() == ["2", "3"], done.stdout + done.stderr
-    assert (lock / "held").exists()  # the parent's exit fired no stale rmdir
-    lock.joinpath("held").unlink()
+    )
+    done = subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [Path(f"{out}.{i}").read_text().strip() for i in (1, 2)] == ["2", "3"]
+    assert lock.is_dir()  # the parent's exit fired no stale rmdir
     lock.rmdir()
     assert sh(env, tree, "number").stdout.strip() == "4"
+
+
+def test_eight_parallel_runs_give_eight_different_numbers_and_leave_nothing(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    e = dict(env["env"], BUILD_NUMBER_LOCK_WAIT="30")
+    procs = [subprocess.Popen(["sh", str(tree / "rosalina-mcp" / "build.sh"), "number"], cwd=env["work"], env=e,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(8)]
+    results = [p.communicate(timeout=60) + (p.returncode,) for p in procs]
+    assert all(rc == 0 for _, _, rc in results), results
+    numbers = sorted(int(o) for o, _, _ in results)
+    assert numbers == list(range(2, 10))
+    assert (env["state"] / "rosalina-build-number").read_text().strip() == "9"
+    assert not (env["state"] / "rosalina-build-number.lock").exists()
+    assert not list(env["state"].glob("*.tmp.*"))
 
 
 @pytest.mark.parametrize("value", ["010", "02", "00"])
