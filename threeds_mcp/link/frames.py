@@ -90,6 +90,7 @@ IMAGE_FLAG_3D = 0x02
 IMAGE_FLAG_HALF = 0x04
 IMAGE_FLAG_STRIP = 0x08
 IMAGE_FLAG_SPLIT = 0x10
+TICKS_PER_SECOND = 268_111_856  # the ARM11 system tick (libctru SYSCLOCK_ARM11), the unit of the headers' tick field
 STREAM_F_SAME = 0x0001  # FRAME flag bit 0: the picture is unchanged (12 bytes, no JPEG)
 STREAM_F_STOPPED = 0x0002  # FRAME flag bit 1: the stream ended by itself (6 bytes: u16 code, u32 detail)
 STREAM_RUNG_SHIFT = 4  # FRAME flag bits 4 to 7: the ladder rung in force
@@ -428,7 +429,7 @@ SELFTEST_FAKE_STALL = 0x11
 SELFTEST_TIMING = 6  # the timing record and the ring, sent as DATA
 SELFTEST_LEVERS = 7  # the send-lever mask (bit 0 s1 64 KB frames, 1 s2 no poll, 2 s3 TCP_NODELAY, 3 s4 SO_SNDBUF)
 SELFTEST_SENDTEST = 8  # a send test of the argument's byte count (at most SENDTEST_MAX), on the bulk connection
-SELFTEST_BURST = 9  # a burst; the argument is packed by ``pack_burst_arg`` (PROVISIONAL until S1-1 fixes the packing)
+SELFTEST_BURST = 9  # a burst; the argument is packed by ``pack_burst_arg`` (the core's packing: screen bits 0-1, half bit 2, frames bits 8-23)
 SENDTEST_MAX = 8 * 1024 * 1024
 LEVER_MASK_MAX = 0x0F
 ARM_INPUT = 1
@@ -555,11 +556,11 @@ def encode_selftest_small(selector: int, argument: int) -> bytes:
 
 
 def pack_burst_arg(screen: int, half: bool, count: int) -> int:
-    """The argument of ``SELFTEST 9``: frame count in bits 0 to 15, half size in bit 16, screen (1 top, 2 bottom) in bits
-    17 to 18. PROVISIONAL: S1-1 owns the packing; a different one there is a one-line change here."""
-    if screen not in (1, 2) or not 1 <= count <= 0xFFFF:
-        raise FrameError("a burst is of the top (1) or the bottom (2) screen and 1 to 65535 frames")
-    return count | (int(half) << 16) | (screen << 17)
+    """The argument of ``SELFTEST 9`` as the core packs it (``cmd.h``, ``cmd_sys.c``): screen in bits 0 to 1 (0 top, 1 bottom,
+    2 right eye: the numbering of the image headers), half size in bit 2, frame count in bits 8 to 23, every other bit 0."""
+    if screen not in (0, 1, 2) or not 1 <= count <= 0xFFFF:
+        raise FrameError("a burst is of the top (0), bottom (1) or right-eye (2) screen and 1 to 65535 frames")
+    return screen | (int(half) << 2) | (count << 8)
 
 
 @dataclass(frozen=True)

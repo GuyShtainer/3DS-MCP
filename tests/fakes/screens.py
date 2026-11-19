@@ -98,6 +98,7 @@ class MenuConsole:
         self.opened = 0
         self.top_img = make_test_bmp(40, 24, lambda x, y: (x * 6 % 256, y * 10 % 256, 90))
         self.bot_img = make_test_bmp(32, 24, lambda x, y: (200, x * 7 % 256, y))
+        self.right_img = make_test_bmp(40, 24, lambda x, y: (255 - x * 6 % 256, 255 - y * 10 % 256, 20))  # not the left eye's picture
 
     def console_ms(self, mono: float) -> int:
         return int((self.clock.wall_at(mono) + EPOCH_1900_TO_1970_S) * 1000) + self.offset_ms
@@ -148,7 +149,7 @@ class MenuConsole:
         self.shot_files[f"{SHOT_DIR}/{stem}_top.bmp"] = (top, self.top_img)
         self.shot_files[f"{SHOT_DIR}/{stem}_bot.bmp"] = (bot, self.bot_img)
         if self.slider_up:
-            self.shot_files[f"{SHOT_DIR}/{stem}_top_right.bmp"] = (bot, self.top_img)
+            self.shot_files[f"{SHOT_DIR}/{stem}_top_right.bmp"] = (bot, self.right_img)
         self.pending.append((self.write_end, stem))
         self.state = "shooting"
         self.menu_log.append("shot")

@@ -147,11 +147,11 @@ def _main(args: list[str], **kw) -> int:
 def test_right_eye_default_off_and_flag_sets_mask_bit_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert _main(["shots", "1", "--out", str(tmp_path)], shot_flags=frames.IMAGE_FLAG_3D) in (0, 1)
     out = capsys.readouterr().out
-    assert ("shot", 3) in Scripted.log and "a right-eye image may exist" in out and "right_eye_sent=False" in out
+    assert ("shot", 3) in Scripted.log and "this shot has the left eye only; ask again with right_eye=true for both eyes" in out and "right_eye_sent=False" in out
     Scripted.log.clear()
     _main(["shots", "1", "--out", str(tmp_path), "--right-eye"], shot_flags=frames.IMAGE_FLAG_3D)
     out = capsys.readouterr().out
-    assert ("shot", 7) in Scripted.log and "may exist" not in out and "right_eye_sent=True" in out
+    assert ("shot", 7) in Scripted.log and "left eye only" not in out and "right_eye_sent=True" in out
     assert "right eye (asked): sent in 1 of 1 shots" in out
     assert (tmp_path / "shot000_top_right.png").exists()
 
@@ -216,12 +216,12 @@ def test_burst_says_press_nothing_then_burst_sent_and_watches_ping_and_status(tm
     assert _main(["shots", "0", "--out", str(tmp_path), "--burst", "29:top"]) == 0
     out = capsys.readouterr().out
     assert out.index("press nothing until the burst is sent") < out.index("burst sent\n") < out.index("PASS H1c-5")
-    assert ("selftest", frames.SELFTEST_BURST, frames.pack_burst_arg(1, False, 29)) in Scripted.log
+    assert ("selftest", frames.SELFTEST_BURST, frames.pack_burst_arg(0, False, 29)) in Scripted.log
 
 
 def test_burst_spec_parsing_and_bad_specs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert shots.parse_burst("116:top:half") == (1, True, 116)
-    assert shots.parse_burst("5:bottom") == (2, False, 5)
+    assert shots.parse_burst("116:top:half") == (0, True, 116)
+    assert shots.parse_burst("5:bottom") == (1, False, 5)
     assert _main(["shots", "0", "--out", str(tmp_path), "--burst", "many"]) == 1
     assert _main(["shots", "0", "--out", str(tmp_path), "--burst", "3:wide"]) == 1
     assert "FAIL burst" in capsys.readouterr().out and not any(e[0] == "selftest" for e in Scripted.log)
@@ -259,3 +259,29 @@ def test_keycheck_equal_and_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert shots.cmd_keycheck(lambda: same, tmp_path) == 0 and "PASS keycheck" in capsys.readouterr().out
     moved = Pair([5, 6])
     assert shots.cmd_keycheck(lambda: moved, tmp_path) == 1 and "CHANGED keycheck: 8 pixels differ" in capsys.readouterr().out
+
+
+def test_pack_burst_arg_is_the_cores_packing() -> None:
+    # screen bits 0-1 (0 top, 1 bottom, 2 right eye), half size bit 2, frames bits 8-23, every other bit 0
+    assert frames.pack_burst_arg(0, False, 29) == 29 << 8
+    assert frames.pack_burst_arg(1, True, 116) == 1 | 4 | (116 << 8)
+    assert frames.pack_burst_arg(2, False, 0xFFFF) == 2 | (0xFFFF << 8)
+    assert frames.pack_burst_arg(1, True, 5) & ~(3 | 4 | (0xFFFF << 8)) == 0
+    for bad in ((3, False, 1), (-1, False, 1), (0, False, 0), (0, False, 0x10000)):
+        with pytest.raises(frames.FrameError):
+            frames.pack_burst_arg(*bad)
+
+
+def test_timing_csv_carries_split_gap_and_held_at_take(tmp_path: Path) -> None:
+    assert shots.TIMING_COLUMNS[-3:] == ("split_gap_ms", "held_at_take", "error")
+    gap = 268_111_856 // 100  # 10 ms of ticks
+    pix = Pixels(4, 2, bytes([1]) * 24)
+    flags = frames.IMAGE_FLAG_SPLIT
+    heads = {"top": frames.ImageHeader(0, 1, 240, 400, 720, flags, 288000, 1000 + gap), "bottom": frames.ImageHeader(1, 1, 240, 320, 720, flags, 230400, 1000)}
+    split = link_client.ShotResult({"top": pix, "bottom": pix}, heads, True, False, 518400, held_at_take=1_501_440)
+    whole = _result(3)
+    plan = [split, whole]
+    shots.main(["shots", "2", "--out", str(tmp_path), "--timing"], connect=lambda: StubLink(plan))
+    rows = [dict(zip(shots.TIMING_COLUMNS, line.split(","), strict=True)) for line in (tmp_path / "timing.csv").read_text().splitlines()[1:]]
+    assert float(rows[0]["split_gap_ms"]) == pytest.approx(10.0, abs=0.01) and rows[0]["held_at_take"] == "1501440"
+    assert rows[1]["split_gap_ms"] == "" and rows[1]["held_at_take"] == ""
