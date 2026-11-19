@@ -7,6 +7,7 @@
 #                            `fetch` and `fetch --debug` call it and write STAMP_BUILD into the stamp (stock and drill take none)
 #   build.sh build [flags]   PC (run by build-pc): fail unless devkitARM, libctru and gcc equal pins.env, build
 #                            sysmodules/rosalina, run the checks, write this mode's outputs (below)
+#   build.sh lib             sourced by tests/rosalina/test_build_number.py (`set -- lib; . build.sh`): defines the functions, runs nothing
 #   build.sh [flags]         both, in order; the build step goes to the PC through tools/pc/build-pc (exit 77 = not run)
 # Flags: --stock (no patches, no src/)   --debug (exports MCP_DEFINES=-DMCP_DEBUG; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
@@ -28,7 +29,7 @@ SIZE_CAP=${SIZE_CAP_OVERRIDE:-$SIZE_CAP}
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
 
 STEP=all; STOCK=0; DEBUG=0; DRILL=0
-case "${1:-}" in fetch|build|number) STEP=$1; shift ;; esac
+case "${1:-}" in fetch|build|number|lib) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --stock) STOCK=1 ;;
@@ -51,7 +52,8 @@ if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ] && [ -z "${SIZE_CAP_OVERRIDE:-}" ];
 # THREEDS_MCP_STATE_DIR when set and not empty, else ~/.local/state/3ds-mcp). The file holds the last number given out;
 # the first one given is 2 (session.h keeps 1 for host builds). A mkdir lock guards read, add one, write. Prints the number.
 # It is a subshell on purpose: its traps die with it, so `build.sh all` (fetch, then the PC build, one shell) never fires
-# the release again later. A missing counter continues after out/MANIFEST.json's build_number when that is valid.
+# the release again later. A missing counter continues after the highest valid build_number of out/MANIFEST.json, MANIFEST-release.json and
+# MANIFEST-debug.json (PLAN 3.5 "Which manifests").
 # BUILD_NUMBER_LOCK_WAIT is the seconds to wait for the lock (default 10; the tests shorten it).
 do_number() (
     dir=${THREEDS_MCP_STATE_DIR:-}; [ -n "$dir" ] || dir=$HOME/.local/state/3ds-mcp
@@ -70,14 +72,18 @@ do_number() (
     if [ -f "$counter" ]; then
         last=$(cat "$counter")
         case "$last" in ''|*[!0-9]*|0*) die "$counter does not hold a number" ;; esac
-    elif [ -f "$OUT/MANIFEST.json" ]; then
-        # a wiped state folder must not repeat the last build's number: continue after the manifest's, when it is valid
+    else
+        # a wiped state folder must not repeat the last build's number: continue after the highest valid one of the three manifests
         seen=$(python3 -I -c 'import json,sys
-try:
-    n = json.load(open(sys.argv[1])).get("build_number")
-except Exception:
-    n = None
-print(n if isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 65535 else "")' "$OUT/MANIFEST.json") || seen=""
+best = ""
+for path in sys.argv[1:]:
+    try:
+        n = json.load(open(path)).get("build_number")
+    except Exception:
+        continue
+    if isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 65535 and (best == "" or n > best):
+        best = n
+print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json") || seen=""
         [ -z "$seen" ] || last=$seen
     fi
     [ "$last" -lt 65535 ] || die "build number counter is at 65535 (a u16); it never wraps: see PLAN 3.5"
@@ -133,6 +139,15 @@ clear_outputs() {
     rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt"
 }
 
+# PLAN 3.5: a patched build must carry its own STAMP_BUILD. The core keeps the string `MCP-BUILD <n>u`; if MCP_DEFINES
+# stopped reaching the compile, the module would report build 1 and every headroom lookup would say "not known".
+check_build_marker() { # $1 = the linked ELF, $2 = STAMP_BUILD
+    [ -f "$1" ] || die "$1 does not exist; cannot look for the build marker"
+    # grep -c exits 1 for a count of 0 and 2 for an error, so read the count and judge it
+    hits=$(grep -c -a "MCP-BUILD $2u" "$1" || true)
+    case "$hits" in ''|0|*[!0-9]*) die "the module does not carry build $2: MCP_DEFINES did not reach the compile (P1)" ;; esac
+}
+
 do_build() {
     unset STAMP_BUILD # an environment value must not stand in for a missing line of the stamp
     # shellcheck disable=SC1091
@@ -183,6 +198,7 @@ do_build() {
         fi
     fi
     python3 -m threeds_mcp.rosalina.cxi check "$BASE" --cap "$SIZE_CAP"
+    [ "$MODE" != patched ] || check_build_marker "$SM/rosalina/rosalina.elf" "$STAMP_BUILD"
     # M8a: what the JPEG writer costs (object size), and whether the linker kept it (nothing calls it before M8b)
     if [ "$STOCK" = 0 ] && [ -f "$SM/rosalina/build/jpeg.o" ]; then
         arm-none-eabi-size "$SM/rosalina/build/jpeg.o"
@@ -243,14 +259,16 @@ do_pc() {
         cp "$OUT/MANIFEST-$NAME.json" "$OUT/MANIFEST.json"
     else
         # the drill file fails the loader's magic check on purpose; compare it with the size and hash its manifest records
-        python3 -c 'import hashlib,json,sys; m=json.load(open(sys.argv[2])); d=open(sys.argv[1],"rb").read(); sys.exit(0 if (len(d),hashlib.sha256(d).hexdigest())==(m["drill_size"],m["drill_sha256"]) else 1)' \
+        python3 -I -c 'import hashlib,json,sys; m=json.load(open(sys.argv[2])); d=open(sys.argv[1],"rb").read(); sys.exit(0 if (len(d),hashlib.sha256(d).hexdigest())==(m["drill_size"],m["drill_sha256"]) else 1)' \
             "$OUT/rosalina-drill.cxi" "$OUT/MANIFEST-drill.json" || die "rosalina-drill.cxi does not match the drill size and hash in MANIFEST-drill.json"
     fi
     echo "sha256 $(shasum -a 256 "$OUT/rosalina-$NAME.cxi" | cut -d' ' -f1)"
 }
 
-# BUILD_SH_LIB=1 sources the functions only (tests/rosalina/test_build_number.py calls do_number in its own shell)
-[ -n "${BUILD_SH_LIB:-}" ] || case "$STEP" in
+# `lib` sources the functions only (tests/rosalina/test_build_number.py: `set -- lib; . build.sh`). A step argument, not an
+# environment variable: a stray exported switch must never turn a real build into a silent success (M1c-1 as-built d1).
+case "$STEP" in
+    lib) ;;
     fetch) do_fetch ;;
     build) do_build ;;
     number) do_number ;;

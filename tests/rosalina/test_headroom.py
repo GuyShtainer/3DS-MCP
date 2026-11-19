@@ -85,3 +85,57 @@ def test_card_headroom_not_known_for_another_file_no_build_number_or_no_manifest
     target = card_with(tmp_path / "second", make_file())
     assert "headroom: not known" in report(target, bare)
     assert "headroom: not known" in report(target, tmp_path / "missing")
+
+
+def put(directory, name, data, number, cap=CAP):
+    manifest = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "size_cap": cap}
+    if number is not None:
+        manifest["build_number"] = number
+    (directory / name).write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_build_release_install_build_debug_still_shows_the_releases_headroom(tmp_path):
+    """The debug build deleted MANIFEST.json (do_pc); the installed release is still under its own name."""
+    directory = tmp_path / "out"
+    directory.mkdir()
+    release, debug = make_file(), make_file() + b"\0" * 512
+    put(directory, "MANIFEST-release.json", release, 7)
+    put(directory, "MANIFEST-debug.json", debug, 8)
+    assert str(CAP - len(release)) in described(directory, 7)["module_headroom"]
+    assert str(CAP - len(debug)) in described(directory, 8)["module_headroom"]
+    text = report(card_with(tmp_path, release), directory)
+    assert str(CAP - len(release)) in text and "MANIFEST-release.json" in text
+    assert "not compared" in text  # MANIFEST.json is missing: said, and the lookup still works
+
+
+def test_a_failed_run_with_only_the_release_manifest_left(tmp_path):
+    directory = tmp_path / "out"
+    directory.mkdir()
+    put(directory, "MANIFEST-release.json", make_file(), 7)
+    (directory / "MANIFEST-debug.json").write_text("{broken", encoding="utf-8")
+    assert "under the size cap" in described(directory, 7)["module_headroom"]
+    assert described(directory, 9)["module_headroom"] == "not known"
+
+
+def test_two_manifests_with_one_number_and_different_sha_say_not_known(tmp_path):
+    directory = tmp_path / "out"
+    directory.mkdir()
+    put(directory, "MANIFEST-release.json", make_file(), 7)
+    put(directory, "MANIFEST-debug.json", make_file() + b"\0" * 512, 7)
+    assert described(directory, 7)["module_headroom"] == "not known"
+
+
+def test_two_manifests_with_one_number_and_the_same_sha_are_one_build(tmp_path):
+    directory = tmp_path / "out"
+    directory.mkdir()
+    put(directory, "MANIFEST.json", make_file(), 7)
+    put(directory, "MANIFEST-release.json", make_file(), 7)  # the pair is a copy of the release manifest
+    assert "under the size cap" in described(directory, 7)["module_headroom"]
+
+
+def test_the_card_report_names_the_first_manifest_with_the_cards_sha(tmp_path):
+    directory = tmp_path / "out"
+    directory.mkdir()
+    put(directory, "MANIFEST.json", make_file(), 7)
+    put(directory, "MANIFEST-release.json", make_file(), 7)
+    assert "(MANIFEST.json)" in report(card_with(tmp_path, make_file()), directory)

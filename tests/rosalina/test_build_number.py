@@ -167,14 +167,14 @@ def test_a_missing_counter_ignores_an_unusable_manifest(env, tmp_path, text):
 
 
 def test_the_lock_is_released_at_once_and_not_again_after_the_parents_later_work(env, tmp_path):
-    """`build.sh all` runs fetch then the PC build in one shell: model it by sourcing the functions (BUILD_SH_LIB) and calling
+    """`build.sh all` runs fetch then the PC build in one shell: model it by sourcing the functions (`set -- lib`) and calling
     do_number twice in this shell, not in $( ). Another process then leaves an EMPTY lock folder; a stale EXIT trap
     in the parent (a `{ }` body) would rmdir it at exit, so it must survive."""
     tree = make_tree(tmp_path / "t")
     lock = env["state"] / "rosalina-build-number.lock"
     out = tmp_path / "numbers"
     script = (
-        "set -eu\nBUILD_SH_LIB=1\n. \"$0\"\n"
+        "set -eu\nset -- lib\n. \"$0\"\n"
         f"do_number > '{out}.1'\n[ ! -d '{lock}' ] || {{ echo lock-left; exit 3; }}\n"
         f"do_number > '{out}.2'\n[ ! -d '{lock}' ] || {{ echo lock-left; exit 3; }}\n"
         f"mkdir '{lock}'\n"  # another process takes the lock during the parent's later work
@@ -216,3 +216,60 @@ def test_a_counter_with_a_leading_zero_fails(env, tmp_path):
     env["state"].mkdir()
     (env["state"] / "rosalina-build-number").write_text("010\n")
     assert "does not hold a number" in sh(env, tree, "number").stderr
+
+
+def test_an_exported_build_sh_lib_no_longer_turns_a_step_into_a_silent_no_op(env, tmp_path):
+    """M1c-1 as-built d1: the old environment switch is gone; `number` still prints a number with it set."""
+    tree = make_tree(tmp_path / "t")
+    e = {**env, "env": {**env["env"], "BUILD_SH_LIB": "1"}}
+    done = sh(e, tree, "number")
+    assert done.returncode == 0 and done.stdout.strip() == "2", done.stdout + done.stderr
+
+
+def test_a_missing_counter_continues_after_the_highest_of_the_three_manifests(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    out = tree / "rosalina-mcp" / "out"
+    out.mkdir()
+    (out / "MANIFEST.json").write_text('{"build_number": 5}')
+    (out / "MANIFEST-release.json").write_text('{"build_number": 21}')
+    (out / "MANIFEST-debug.json").write_text('{"build_number": 9}')
+    (out / "MANIFEST-drill.json").write_text('{"build_number": 500}')  # not one of the three
+    assert sh(env, tree, "number").stdout.strip() == "22"
+
+
+def test_a_missing_counter_uses_a_lone_release_manifest_and_skips_a_bad_one(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    out = tree / "rosalina-mcp" / "out"
+    out.mkdir()
+    (out / "MANIFEST-release.json").write_text('{"build_number": 30}')  # a failed run left only this
+    (out / "MANIFEST-debug.json").write_text("{broken")
+    assert sh(env, tree, "number").stdout.strip() == "31"
+
+
+def marker_check(env, tree, elf, number):
+    script = f"set -eu\nset -- lib\n. \"$0\"\ncheck_build_marker '{elf}' {number}\n"
+    return subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_the_elf_build_marker_check(env, tmp_path):
+    """PLAN 3.5 n10: the check `do_build` runs before makerom, on fake ELF files."""
+    tree = make_tree(tmp_path / "t")
+    good, none, other = tmp_path / "good.elf", tmp_path / "none.elf", tmp_path / "other.elf"
+    good.write_bytes(b"\x7fELF\0\0junk\0MCP-BUILD 7u\0more")
+    none.write_bytes(b"\x7fELF\0\0junk\0no marker here\0")
+    other.write_bytes(b"\x7fELF\0\0junk\0MCP-BUILD 17u\0MCP-BUILD 8u\0")
+    assert marker_check(env, tree, good, 7).returncode == 0
+    for elf in (none, other):
+        done = marker_check(env, tree, elf, 7)
+        assert done.returncode != 0
+        assert "the module does not carry build 7: MCP_DEFINES did not reach the compile (P1)" in done.stderr
+    assert marker_check(env, tree, other, 8).returncode == 0
+    assert marker_check(env, tree, other, 1).returncode != 0  # "MCP-BUILD 1u" is not inside "MCP-BUILD 17u"
+    missing = marker_check(env, tree, tmp_path / "absent.elf", 7)
+    assert missing.returncode != 0 and "does not exist" in missing.stderr
+
+
+def test_build_sh_calls_the_marker_check_for_patched_builds_before_makerom():
+    text = (RM / "build.sh").read_text()
+    assert '[ "$MODE" != patched ] || check_build_marker "$SM/rosalina/rosalina.elf" "$STAMP_BUILD"' in text
