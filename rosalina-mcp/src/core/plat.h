@@ -144,6 +144,11 @@ int plat_net_writable(int conn);
  * that cannot be read or is not exactly 32 bytes. It returns the RAM copy the glue loaded before mcp_net exists and
  * never touches the SD (PLAN 2.3: mcp_net never waits on the card). */
 int plat_key_read(uint8_t key[32]);
+/* S1-1 (G1 rev3 2026-11-19, the one addition after the freeze; the main loop's word at merge): set one socket option on
+ * connection conn. level, name and val are the soc's own numbers (shot_timing.h NET_LVL_* / NET_OPT_*), passed straight to
+ * minisoc's socSetsockoptCode. PLAT_OK, or PLAT_E_IO; *code is the real result either way (0, the converted soc error,
+ * or the IPC failure), for the timing record. The core calls it for lever s3 (TCP_NODELAY) and s4 (SO_SNDBUF). */
+int plat_net_setopt(int conn, int level, int name, const void *val, size_t len, int32_t *code);
 
 /* ---- M1b-1: pairing, quiet, keep-awake, release, arm ----------------------------------------------------------- */
 

@@ -9,9 +9,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cmd_shot.h"
 #include "journal.h"
 #include "proto.h"
 #include "session.h"
+#include "sha256.h"
 
 /* Frame type of SHOT (proto.h has no name for it yet). */
 #define CMD_T_SHOT 0x20u
@@ -54,6 +56,20 @@ enum { JOB_NONE = 0, JOB_WRITE, JOB_READ, JOB_HASH, JOB_INSTALL, JOB_TITLE_DELET
 #define SELFTEST_FAKE_HASH 0x10u
 #define SELFTEST_FAKE_STALL 0x11u
 #define SELFTEST_MAX_S 3600u
+/* S1-1: the 5-byte form (PROTOCOL.md section 3): u8 selector, u32 argument. Debug builds only, role control or bulk (8 and 9:
+ * bulk only). 6 = send the timing record and the ring (OK u32 length, DATA, END). 7 = set the lever mask (argument 0..15;
+ * OK 1 byte, the mask). 8 = the send test (argument = byte count 1..8 MB; OK u64 count; DATA frames of 64 KB of a fixed
+ * pattern; END hashed). 9 = a burst; the argument packs: bits 0..1 screen (0 top, 1 bottom, 2 right eye), bit 2 half size,
+ * bits 8..23 frame count (1..65535), every other bit 0. Reply: nothing while it captures (one frame per pass), then OK with a
+ * 21 byte image header of one frame (bytes = one frame) and u16 frames; DATA frames of at most 64 KB, each image after the
+ * other; END (u64 total, hashed). A refusal or a stop is ERR (TOO_BIG, LOW_MEMORY, BAD_FB, BUSY). The 21 byte host form
+ * keeps selectors 0x10 and 0x11 only; a selector in the wrong form is BAD_FRAME. */
+#define SELFTEST_TIMING 6u
+#define SELFTEST_LEVERS 7u
+#define SELFTEST_SENDTEST 8u
+#define SELFTEST_BURST 9u
+#define SELFTEST_SEND_MAX 0x800000u /* 8 MB */
+#define BURST_MAX_BYTES 0x800000u   /* 8 MB: the burst arena (PLAN 2.4) */
 
 typedef struct CmdPend {
     uint8_t state;
@@ -90,10 +106,29 @@ typedef struct CmdJob {
 /* State shared by every session of the link. The glue (or the fake console) fills the first block. */
 struct StreamCtx;
 
+/* S1-1: the one resumable bulk send of the link (SELFTEST 8 and 9). A burst captures one frame per pass (BS_CAPTURE), then
+ * sends (BS_SEND); the send test only sends. Owned by the bulk session whose serial is stored. */
+enum { BS_NONE = 0, BS_CAPTURE, BS_SEND };
+typedef struct BulkSend {
+    uint8_t phase;
+    uint8_t kind;            /* SELFTEST_SENDTEST or SELFTEST_BURST */
+    uint8_t half;
+    uint32_t serial;         /* Session.serial of the owner */
+    uint8_t *arena;          /* burst: frames x frame_bytes, from c->burst_take */
+    ShotGeom g;              /* burst: the geometry of the first frame (every frame must match it) */
+    uint32_t frames;
+    uint32_t frame_bytes;
+    uint32_t done_frames;    /* captured */
+    uint64_t total;          /* bytes to send */
+    uint64_t off;            /* bytes sent */
+    Sha256Ctx sha;
+} BulkSend;
+
 typedef struct CmdCtx {
     uint32_t boot_count;   /* STATUS: from /3ds-mcp/link/epoch */
     uint32_t journal_line; /* STATUS: the journal's current line (journal_current_line) */
     uint32_t sys_floor;    /* bytes; the SYSTEM-memory floor in force (PLAN 2.4) */
+    uint32_t held_cap;     /* bytes; the total-held cap the glue ledger enforces: 0 = none (the default), 960 KB a setting (PLAN 2.4) */
     uint32_t link_start_ms; /* plat_now_ms() when the link started: STATUS uptime */
     uint16_t state_flags;  /* HELLO_R / STATUS flags except bit 0 (paired), which the session sets */
     uint16_t last_error;   /* the last ERR code sent on any session; STATUS reports it */
@@ -125,7 +160,24 @@ typedef struct CmdCtx {
     /* M6a: the file commands' state (cmd_fs.h), caller-owned and static. NULL = no file layer attached: every FS_* and
      * GRANT_* type is then answered ERR UNSUPPORTED, as before M6a. */
     struct CmdFs *fs;
+    /* S1-1: the burst arena's take and give hooks, passed in by the glue as the stream's are (cmd_stream.h stream_init).
+     * NULL = no burst: SELFTEST 9 answers UNSUPPORTED. The hook refuses (NULL) unless no other arena is held; the core has
+     * already checked the SYSTEM floor. */
+    uint32_t (*held_total)(void); /* bytes now held in all arenas (page-rounded); NULL = unknown, recorded as 0 */
+    uint8_t *(*burst_take)(size_t bytes);
+    void (*burst_give)(uint8_t *p);
+    BulkSend bsend;
+    uint8_t low_memory;      /* 1 after a burst or a send stopped on the floor; the glue shows "low memory (an applet may be open)" */
 } CmdCtx;
+
+/* S1-1 (cmd_shot.c): the bulk send under way. begin: 0, or an MCP_E_ code (BUSY, TOO_BIG, LOW_MEMORY, BAD_FB, UNSUPPORTED,
+ * BAD_FRAME) with nothing taken. A begun send holds sleep (HOLD_SEND) until bsend_end, which is safe to call twice. capture:
+ * one frame; 0 = more, 1 = all captured, negative = -MCP_E_ code. */
+int bsend_begin_test(CmdCtx *c, const Session *s, uint32_t bytes);
+int bsend_begin_burst(CmdCtx *c, const Session *s, unsigned screen, int half, unsigned frames);
+int bsend_capture(CmdCtx *c);
+void bsend_end(CmdCtx *c);
+void bsend_burst_ok(const BulkSend *b, uint8_t out[SHOT_HDR_LEN + 2u]);
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms);
 

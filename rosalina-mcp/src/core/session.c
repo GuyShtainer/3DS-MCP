@@ -11,6 +11,8 @@
 #include "cmd_stream.h"
 #include "hmac.h"
 #include "plat.h"
+#include "sha256.h"
+#include "shot_timing.h"
 
 #define FRAMES_PER_PUMP 64u /* loop bound: a pump never runs more frames than this before it returns */
 #define NONCE_LEN 16u
@@ -57,6 +59,9 @@ void session_wipe(Session *s)
     if (s == NULL) {
         return;
     }
+    if (s->cmd != NULL && s->serial != 0u && s->cmd->bsend.phase != BS_NONE && s->cmd->bsend.serial == s->serial) {
+        bsend_end(s->cmd); /* S1-1: the owner of a burst or a send test ended: the arena goes back, the hold is dropped */
+    }
     cmd_session_gone(s);
     l = lk(s);
     if (l != NULL) {
@@ -90,7 +95,11 @@ static int send_all(int conn, const uint8_t *buf, size_t len)
     uint32_t t0 = plat_now_ms();
     while (off < len) {
         size_t n = 0;
+        uint64_t tk = st_recording() ? plat_ticks() : 0u;
         int rc = plat_net_send(conn, buf + off, len - off, &n);
+        if (st_recording()) {
+            st_send_call((uint32_t)(plat_ticks() - tk), n);
+        }
         if (rc != PLAT_OK) {
             return rc;
         }
@@ -103,10 +112,97 @@ static int send_all(int conn, const uint8_t *buf, size_t len)
         } else if ((uint32_t)(plat_now_ms() - t0) > MCP_SEND_STALL_MS) {
             return PLAT_E_IO; /* the peer stopped reading (PROTOCOL.md section 1) */
         } else {
+            st_idle(2u);
             plat_sleep_ms(2u);
         }
     }
     return PLAT_OK;
+}
+
+/* The would-block rule (session.h). */
+int session_send_judge(int32_t code, int writable, uint8_t *wb_run)
+{
+    if (wb_run == NULL) {
+        return PLAT_E_INVAL;
+    }
+    if (writable < 0) { /* POLLERR, POLLHUP, POLLNVAL or a failed poll */
+        *wb_run = 0;
+        return PLAT_E_IO;
+    }
+    if (code >= 0) {
+        *wb_run = 0;
+        return (int)code;
+    }
+    if (code != NET_E_AGAIN) {
+        *wb_run = 0;
+        return PLAT_E_IO;
+    }
+    if (writable == 0) { /* the socket is full: nothing taken, the caller waits and tries again */
+        *wb_run = 0;
+        return 0;
+    }
+    if (*wb_run >= 1u) { /* the second would-block in a row while POLLOUT says writable: a fault */
+        *wb_run = 0;
+        return PLAT_E_IO;
+    }
+    *wb_run = 1u;
+    return 0;
+}
+
+/* The 16 byte header of an untagged DATA frame of len bytes, taking the next sequence number. */
+static int data_header(Session *s, uint32_t len, uint8_t hdr[PROTO_HEADER_LEN])
+{
+    ProtoHeader h;
+    int rc;
+    if (s->tx.next > 0xFFFFFFFFu) {
+        return PROTO_E_SEQ;
+    }
+    h.type = PT_DATA;
+    h.seq = (uint32_t)s->tx.next;
+    h.len = len;
+    h.flags = 0;
+    rc = proto_header_encode(hdr, &h);
+    if (rc == PROTO_OK) {
+        s->tx.next++;
+    }
+    return rc;
+}
+
+int session_send_data_direct(Session *s, const uint8_t *payload, size_t len)
+{
+    uint8_t hdr[PROTO_HEADER_LEN];
+    int rc;
+    if (s == NULL || payload == NULL || len == 0u || len > PROTO_MAX_LEN_BULK || s->role == MCP_ROLE_STREAM) {
+        return PROTO_E_ARG;
+    }
+    rc = data_header(s, (uint32_t)len, hdr);
+    if (rc != PROTO_OK) {
+        return rc;
+    }
+    rc = send_all(s->conn, hdr, sizeof hdr);
+    return (rc != PLAT_OK) ? rc : send_all(s->conn, payload, len);
+}
+
+/* Lever s3 and s4 on this connection's socket; the codes go into the timing record. A refusal leaves the default. */
+void session_apply_sockopts(Session *s)
+{
+    uint8_t lv = shot_levers();
+    int32_t code = 0;
+    int val;
+    if (s == NULL) {
+        return;
+    }
+    if ((lv & LEVER_S3) != 0u) {
+        val = 1;
+        (void)plat_net_setopt(s->conn, NET_LVL_TCP, NET_OPT_NODELAY, &val, sizeof val, &code); /* the code is logged below */
+        st_opt(0, code);
+    }
+    if ((lv & LEVER_S4) != 0u) {
+        val = NET_SNDBUF_BYTES;
+        code = 0;
+        (void)plat_net_setopt(s->conn, NET_LVL_SOCKET, NET_OPT_SNDBUF, &val, sizeof val, &code); /* ditto */
+        st_opt(1, code);
+    }
 }
 
 /* The fourth connection: one untagged ERR BUSY (the first frame of its direction, seq 0). Best effort. */
@@ -169,6 +265,7 @@ int session_open(Session *s, int conn, struct CmdCtx *cmd)
             break;
         }
     }
+    session_apply_sockopts(s);
     return 0;
 }
 
@@ -751,6 +848,25 @@ void link_timers_expire(LinkState *l, uint32_t now_ms)
     plat_unlock();
 }
 
+/* The socket test shared by the resumable senders (pull_download, bulk_send_pump). 1 = writable now; 0 = full, try next
+ * pass; -1 = the peer has not read for MCP_SEND_STALL_MS: close. N-B1: a flag, not a time value (time 0 is a valid time). */
+static int writable_or_stall(Session *s)
+{
+    uint32_t t;
+    if (plat_net_writable(s->conn)) {
+        s->pull_blocked = 0;
+        return 1;
+    }
+    t = plat_now_ms();
+    if (!s->pull_blocked) {
+        s->pull_blocked = 1;
+        s->pull_block_ms = t;
+    } else if ((uint32_t)(t - s->pull_block_ms) > MCP_SEND_STALL_MS) {
+        return -1;
+    }
+    return 0;
+}
+
 /* M6a: the download side of this session. Called from pump_tail on the bulk session: cmd_fs_pull hands over at most one chunk
  * per call (written in place after the header, so session_send adds no copy). A bounded number of frames per pump, so the
  * other sessions are served. 0 = fine, 1 = close. */
@@ -760,20 +876,13 @@ static int pull_download(Session *s)
     unsigned k;
     for (k = 0; k < PULL_FRAMES_PER_PUMP; k++) {
         size_t n = 0;
-        if (!plat_net_writable(s->conn)) {
-            /* the peer is not reading: do not wait in send_all, mcp_net serves the other sessions. N-B1: but a peer that
-             * never reads must still be closed, 60 s after the socket was first found full (a flag, not a time value:
-             * time 0 is a valid time). */
-            uint32_t t = plat_now_ms();
-            if (!s->pull_blocked) {
-                s->pull_blocked = 1;
-                s->pull_block_ms = t;
-            } else if ((uint32_t)(t - s->pull_block_ms) > MCP_SEND_STALL_MS) {
-                return 1;
-            }
+        int w = writable_or_stall(s); /* the peer is not reading: do not wait in send_all, mcp_net serves the other sessions */
+        if (w < 0) {
+            return 1;
+        }
+        if (w == 0) {
             break;
         }
-        s->pull_blocked = 0;
         uint64_t total = 0;
         uint8_t sha[SHA256_DIGEST_LEN];
         uint8_t end[8u + SHA256_DIGEST_LEN];
@@ -801,6 +910,125 @@ static int pull_download(Session *s)
     return 0;
 }
 
+/* ---- S1-1: the resumable bulk sender (SELFTEST 8 and 9) --------------------------------------------------------- */
+
+int bulk_send_owns(const Session *s)
+{
+    return s != NULL && s->cmd != NULL && s->serial != 0u && s->cmd->bsend.phase != BS_NONE &&
+           s->cmd->bsend.serial == s->serial;
+}
+
+/* The send test's DATA frame: n bytes of the pattern byte(i) = (i % 16384 * 7 + 3) & 0xFF, sent as one header and pieces of
+ * the pattern block (c->strip is refilled each frame: a SHOT in strip mode shares it, one pass at a time). */
+static int send_pattern(Session *s, uint32_t n)
+{
+    CmdCtx *c = s->cmd;
+    uint8_t hdr[PROTO_HEADER_LEN];
+    uint32_t j;
+    uint32_t left = n;
+    int rc;
+    for (j = 0; j < CMD_STRIP_BYTES; j++) {
+        c->strip[j] = (uint8_t)((j * 7u + 3u) & 0xFFu);
+    }
+    rc = data_header(s, n, hdr);
+    if (rc == PROTO_OK) {
+        rc = send_all(s->conn, hdr, sizeof hdr);
+    }
+    while (rc == PROTO_OK && left > 0u) {
+        uint32_t piece = (left < CMD_STRIP_BYTES) ? left : CMD_STRIP_BYTES;
+        (void)sha256_update(&c->bsend.sha, c->strip, piece);
+        rc = send_all(s->conn, c->strip, piece);
+        left -= piece;
+    }
+    return rc;
+}
+
+static int low_water(const CmdCtx *c)
+{
+    uint64_t f = 0;
+    return plat_region_free(PLAT_REGION_SYSTEM, &f) == PLAT_OK && f < c->sys_floor;
+}
+
+/* One pass: a capture, or at most one DATA frame of 64 KB (one image's rest when that is less), or END. */
+int bulk_send_pump(Session *s)
+{
+    CmdCtx *c;
+    BulkSend *b;
+    uint8_t end[8u + SHA256_DIGEST_LEN];
+    uint32_t n;
+    uint32_t seq;
+    uint64_t t0;
+    uint64_t t1;
+    uint64_t t2;
+    int w;
+    int rc;
+    if (!bulk_send_owns(s)) {
+        return 0;
+    }
+    c = s->cmd;
+    b = &c->bsend;
+    if (low_water(c)) { /* a burst stops at once and frees its arena; frames already sent stay valid (PLAN 2.4) */
+        c->low_memory = 1;
+        bsend_end(c);
+        return (session_err(s, MCP_E_LOW_MEMORY, 0) != 0) ? 1 : 0;
+    }
+    if (b->phase == BS_CAPTURE) {
+        rc = bsend_capture(c);
+        if (rc < 0) {
+            bsend_end(c);
+            return (session_err(s, (unsigned)(-rc), 0) != 0) ? 1 : 0;
+        }
+        if (rc == 1) {
+            uint8_t ok[SHOT_HDR_LEN + 2u];
+            bsend_burst_ok(b, ok);
+            b->phase = BS_SEND;
+            if (session_ok(s, ok, sizeof ok) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (b->off >= b->total) {
+        wr_u64(end, b->total);
+        (void)sha256_final(&b->sha, end + 8);
+        bsend_end(c);
+        return (session_send(s, PT_END, 1u, end, sizeof end) != 0) ? 1 : 0;
+    }
+    w = writable_or_stall(s);
+    if (w < 0) {
+        return 1; /* the peer stopped reading: the glue closes, session_wipe gives the arena back */
+    }
+    if (w == 0) {
+        return 0;
+    }
+    n = (b->total - b->off > PROTO_MAX_LEN_BULK) ? PROTO_MAX_LEN_BULK : (uint32_t)(b->total - b->off);
+    if (b->kind == SELFTEST_BURST) {
+        uint32_t in_frame = b->frame_bytes - (uint32_t)(b->off % b->frame_bytes);
+        if (n > in_frame) {
+            n = in_frame;
+        }
+    }
+    seq = (b->kind == SELFTEST_BURST) ? (uint32_t)(b->off / b->frame_bytes) : 0u;
+    t0 = plat_ticks();
+    if (b->kind == SELFTEST_BURST) {
+        (void)sha256_update(&b->sha, b->arena + b->off, n);
+        t1 = plat_ticks();
+        rc = session_send_data_direct(s, b->arena + b->off, n);
+    } else {
+        t1 = t0; /* the pattern's hash is part of send_pattern */
+        rc = send_pattern(s, n);
+    }
+    t2 = plat_ticks();
+    if (rc != 0) {
+        return 1;
+    }
+    if (b->kind == SELFTEST_BURST) {
+        st_ring_add(seq, (uint32_t)(t1 - t0), (uint32_t)(t2 - t1));
+    }
+    b->off += n;
+    return 0;
+}
+
 /* After the frames: the worker (if ours), the replies it left, the post step they allow, PROGRESS, then the clocks. A
  * connection with a command queued or running is not idle (PROTOCOL 6.4). */
 static int pump_tail(Session *s)
@@ -814,7 +1042,7 @@ static int pump_tail(Session *s)
         if (closing != 0 || cmd_progress(s) != 0) {
             return 1;
         }
-        if (s->role == MCP_ROLE_BULK && pull_download(s) != 0) {
+        if (s->role == MCP_ROLE_BULK && (pull_download(s) != 0 || bulk_send_pump(s) != 0)) {
             return 1;
         }
     }
@@ -825,7 +1053,7 @@ static int pump_tail(Session *s)
     }
     /* Idle exemption only where the console holds things up: a download, or upload bytes received and not yet written.
      * An upload that waits for the Mac's bytes is idle like any connection (a silent Mac must not hold HOLD_BULK). */
-    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && !cmd_fs_owns_read(s->cmd, s->serial) &&
+    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && !cmd_fs_owns_read(s->cmd, s->serial) && !bulk_send_owns(s) &&
         !(cmd_fs_owns_write(s->cmd, s->serial) && s->data_left > 0u && s->rx_len > 0u) &&
         (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
         return 1;
@@ -907,6 +1135,9 @@ uint32_t link_hold_mask(const LinkState *l, uint32_t now_ms, int input_or_debugg
     }
     if (l->bulk_running) {
         m |= HOLD_BULK;
+    }
+    if (l->send_active != 0u) {
+        m |= HOLD_SEND;
     }
     /* a keep-awake holds only while its time left is in (0, the cap]: every setter caps it, so a larger "left" is a stale
      * deadline that wrapped (24.8 days past) and must not turn back into a sleep hold */
