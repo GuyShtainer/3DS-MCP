@@ -34,6 +34,12 @@
 #define MJ_Q_HIGH 2u
 #define MJ_Q_BEST 3u
 
+/* The chroma mapping every JPEG of the link uses (stream and SHOT): 4:4:4 at best, 4:2:0 at the other three. */
+static inline unsigned mj_sub420_for(unsigned quality)
+{
+    return (quality == MJ_Q_BEST) ? 0u : 1u;
+}
+
 typedef union {
     uint64_t align;
     uint8_t bytes[MJ_STATE_BYTES];

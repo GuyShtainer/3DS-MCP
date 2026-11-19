@@ -286,7 +286,7 @@ int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
     }
     *sent = 0;
     LOOP_LOCK();
-    if (px.net_room_on) { /* M8b: a peer that reads only net_room more bytes (0 = stalled) */
+    if (px.net_room_on && (px.net_room_conn < 0 || px.net_room_conn == conn)) { /* M8b: a peer that reads only net_room more bytes */
         if (len > px.net_room) {
             len = px.net_room;
         }
@@ -387,6 +387,7 @@ void px_fake_reset(void)
     px.free_bytes[PLAT_REGION_SYSTEM] = 8u * 1024u * 1024u;
     px.free_bytes[PLAT_REGION_BASE] = 20u * 1024u * 1024u;
     px.free_bytes[PLAT_REGION_APPLICATION] = 60u * 1024u * 1024u;
+    px.net_room_conn = -1;
     px.now_ms = 1000u;
     px.ticks = 1000000u;
     px.rnd_state = 0x9E3779B97F4A7C15ull;

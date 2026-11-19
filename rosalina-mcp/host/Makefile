@@ -121,12 +121,18 @@ bench: test_jpeg.c $(JPEG_SRC) | $(BUILD)
 	$(CC) -std=c11 -O2 -DMCP_SELFTEST -DMCP_JPEG_FORCE32 -o $(BUILD)/bench_jpeg32 test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
 	$(BUILD)/bench_jpeg32 --bench
 
-# B1 under ThreadSanitizer: net and worker as two pthreads. PC only; not part of `test` (needs -fsanitize=thread, which
+# B1 under ThreadSanitizer (and the stream core, tsan_stream: mcp_net and mcp_enc): net and worker as two pthreads. PC only; not part of `test` (needs -fsanitize=thread, which
 # the llvm-mingw toolchain on Windows may lack): make -C rosalina-mcp/host tsan CC=clang
 TSAN_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -DMCP_SELFTEST -DMCP_HOST_THREADS -fsanitize=thread -fno-omit-frame-pointer -pthread
-tsan: tsan_b1.c $(M1S1_DEPS) | $(BUILD)
+tsan: tsan_b1.c tsan_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(TSAN_FLAGS) -o $(BUILD)/tsan_b1 tsan_b1.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 	$(BUILD)/tsan_b1
+	$(CC) $(TSAN_FLAGS) -DMCP_JPEG_FORCE32 -o $(BUILD)/tsan_stream tsan_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(BUILD)/tsan_stream
+
+# the same two-thread run under ASan and UBSan, for hosts without ThreadSanitizer (the Windows PC): make build/tsan_stream_asan SAN=1
+$(BUILD)/tsan_stream_asan: tsan_stream.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_HOST_THREADS -DMCP_JPEG_FORCE32 -pthread -o $@ tsan_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 
 $(BUILD):
 	mkdir -p $@
