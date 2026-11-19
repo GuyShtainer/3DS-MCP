@@ -172,10 +172,13 @@ class ShotResult:
     @property
     def split_gap_ms(self) -> float | None:
         """Milliseconds between the first and the last capture of a ``split`` shot (the ticks of the headers, 268.111 MHz
-        ARM11 clock); None when the shot is not split. 0.0 for a single screen."""
+        ARM11 clock); None when the shot is not split, or when any header tick is 0 (a screen captured after the headers went out
+        has no tick on the wire: the gap is then in the timing record, ``timing.TimingRecord.split_gap_ms``)."""
         if not self.headers or not all(h.flags & frames.IMAGE_FLAG_SPLIT for h in self.headers.values()):
             return None
         ticks = [h.tick for h in self.headers.values()]
+        if 0 in ticks:
+            return None
         return (max(ticks) - min(ticks)) * 1000.0 / frames.TICKS_PER_SECOND
 
 

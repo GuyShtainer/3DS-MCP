@@ -1,6 +1,7 @@
 """Decode the SELFTEST 6 timing record (core ``shot_timing.h``, ``st_serialize``): pure, little-endian, no I/O.
 
-Layout: a 68-byte record, then ``u16 n`` and ``u16 0`` (byte 68 to 71), then ``n`` entries of 28 bytes from byte 72, oldest first.
+Layout: version 2 is a 72-byte record (version 1: 68 bytes, the same without ``split_gap``), then ``u16 n`` and ``u16 0``, then
+``n`` entries of 28 bytes, oldest first.
 Times are ARM11 system ticks (the core's own clock), not milliseconds."""
 
 from __future__ import annotations
@@ -8,10 +9,13 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-REC_LEN = 68
+REC_LEN = 68  # version 1
+REC_LEN_V2 = 72
+REC_LENS = {1: REC_LEN, 2: REC_LEN_V2}
 ENT_LEN = 28
 RING_MAX = 64
-VERSION = 1
+VERSION = 2
+TICKS_PER_SECOND = 268_111_856
 TORN = 0x80000000
 MODES = {0: "whole", 1: "split", 2: "strip", 255: "none"}
 PHASES = ("arena", "copy", "convert", "encode", "hash", "send")
@@ -56,6 +60,15 @@ class TimingRecord:
     sndbuf_code: int  # SO_SNDBUF setsockopt result (i32)
     held_at_take: int  # bytes held in all arenas right after the shot took its own
     ring: tuple[RingEntry, ...]
+    split_gap_ticks: int | None = None  # version 2: group 0 capture to the last group capture; None in version 1
+
+    @property
+    def split_gap_ms(self) -> float | None:
+        """Milliseconds from the first group's capture to the last group's capture: None in version 1, in a shot that was not split,
+        or when the record is of no shot yet."""
+        if self.split_gap_ticks is None or self.mode != 1:
+            return None
+        return self.split_gap_ticks * 1000.0 / TICKS_PER_SECOND
 
     @property
     def mode_name(self) -> str:
@@ -63,24 +76,30 @@ class TimingRecord:
 
 
 def decode(data: bytes) -> TimingRecord:
-    """Decode a whole SELFTEST 6 body; raises ``TimingError`` on a short body, a wrong version or a ring that does not fit."""
-    if len(data) < REC_LEN + _RING.size:
-        raise TimingError(f"timing record is {len(data)} bytes; at least {REC_LEN + _RING.size} are needed")
-    (version, mode, mask, screens, total, *rest) = _HEAD.unpack_from(data, 0)
-    if version != VERSION:
-        raise TimingError(f"timing record version {version}; this decoder knows {VERSION}")
+    """Decode a whole SELFTEST 6 body (version 1 or 2, told apart by byte 0); raises ``TimingError`` on a short body, an unknown
+    version or a ring that does not fit."""
+    if not data:
+        raise TimingError("timing record is empty")
+    version = data[0]
+    rec_len = REC_LENS.get(version)
+    if rec_len is None:
+        raise TimingError(f"timing record version {version}; this decoder knows 1 and 2")
+    if len(data) < rec_len + _RING.size:
+        raise TimingError(f"timing record is {len(data)} bytes; at least {rec_len + _RING.size} are needed")
+    (_v, mode, mask, screens, total, *rest) = _HEAD.unpack_from(data, 0)
     phases = rest[0:6]
     calls, largest, idle, slept, longest, sent = rest[6:12]
     nodelay, sndbuf, held = rest[12], rest[13], rest[14]
-    count, _zero = _RING.unpack_from(data, REC_LEN)
+    gap = struct.unpack_from("<I", data, REC_LEN)[0] if version == 2 else None
+    count, _zero = _RING.unpack_from(data, rec_len)
     if count > RING_MAX:
         raise TimingError(f"timing ring count {count} is above {RING_MAX}")
-    need = REC_LEN + _RING.size + count * ENT_LEN
+    need = rec_len + _RING.size + count * ENT_LEN
     if len(data) < need:
         raise TimingError(f"timing record is {len(data)} bytes; {count} ring entries need {need}")
     ring = []
     for i in range(count):
-        seq, size, capture, convert, encode, hsh, send = _ENT.unpack_from(data, REC_LEN + _RING.size + i * ENT_LEN)
+        seq, size, capture, convert, encode, hsh, send = _ENT.unpack_from(data, rec_len + _RING.size + i * ENT_LEN)
         ring.append(RingEntry(seq & ~TORN & 0xFFFFFFFF, bool(seq & TORN), size, capture, convert, encode, hsh, send))
     return TimingRecord(version, mode, mask, screens, total, dict(zip(PHASES, phases, strict=True)), calls, largest, idle, slept,
-                        longest, sent, nodelay, sndbuf, held, tuple(ring))
+                        longest, sent, nodelay, sndbuf, held, tuple(ring), gap)

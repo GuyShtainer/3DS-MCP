@@ -240,6 +240,11 @@ def test_split_in_ascending_order_still_parses_and_a_whole_shot_has_no_gap():
     assert take([(0, 0, 10), (1, 0, 20)]).split_gap_ms is None
 
 
+def test_a_split_header_with_tick_0_makes_the_gap_unknown():
+    """S1: a screen captured after the headers went out has tick 0 on the wire; the gap is then in the timing record."""
+    assert take([(0, SPLIT, 1000), (1, SPLIT, 0)]).split_gap_ms is None
+
+
 @pytest.mark.parametrize("order", [
     [(0, SPLIT, 1), (0, SPLIT, 2)],  # a screen twice, split
     [(1, SPLIT, 1), (0, SPLIT, 2), (1, SPLIT, 3)],  # a screen twice, split, with another between

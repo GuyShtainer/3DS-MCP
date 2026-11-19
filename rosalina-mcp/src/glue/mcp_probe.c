@@ -58,7 +58,7 @@
 #define MCP_PROBE_NET 0 /* H0-9 */
 #endif
 #ifndef MCP_PROBE_HOLD
-#define MCP_PROBE_HOLD 1 /* H0-11, the 704 KB hold */
+#define MCP_PROBE_HOLD 0 /* H0-11, the 704 KB hold; -DMCP_PROBE_HOLD=1 brings it back */
 #endif
 #ifndef MCP_PROBE_AM
 #define MCP_PROBE_AM 0 /* H1a-11 */

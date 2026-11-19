@@ -405,10 +405,20 @@ static int run_split(Sender *x, ShotJob *j, uint8_t *arena)
 {
     unsigned gi;
     unsigned k = 0;
+    uint64_t t_first = 0;
     for (gi = 0; gi < j->ngrp; gi++) {
         uint32_t off = 0;
         unsigned m;
         int rc = 0;
+        if (gi == 0u) { /* the header tick is the capture tick: stamp it here, just before the copy */
+            unsigned q;
+            t_first = plat_ticks();
+            for (q = 0; q < j->gsz[0]; q++) {
+                j->g[q].hdr.tick = t_first;
+            }
+        } else {
+            st_gap((uint32_t)(plat_ticks() - t_first)); /* the last group's capture so far; the final value stays */
+        }
         for (m = 0; m < j->gsz[gi] && rc == 0; m++, k++) {
             rc = snapshot(&j->g[k], arena + off, &j->torn[k], 0, NULL, NULL);
             off += j->g[k].hdr.bytes;
@@ -421,6 +431,10 @@ static int run_split(Sender *x, ShotJob *j, uint8_t *arena)
         }
         st_mark(ST_COPY);
         if (gi == 0u) {
+            unsigned q;
+            for (q = j->gsz[0]; q < j->n; q++) {
+                j->g[q].hdr.tick = 0u; /* captured after the headers went out: the wire says so with tick 0 */
+            }
             rc = send_ok_headers(x, j, (j->n >= 2u) ? SHOT_F_SPLIT : 0u);
         }
         if (rc == 0) {
@@ -721,6 +735,9 @@ int bsend_begin_burst(CmdCtx *c, const Session *s, unsigned screen, int half, un
         plat_region_free(PLAT_REGION_SYSTEM, &freeb) != PLAT_OK || freeb < total || (freeb - total) < c->sys_floor) {
         c->low_memory = 1;
         return MCP_E_LOW_MEMORY;
+    }
+    if (c->held_total != NULL && c->held_total() != 0u) {
+        return MCP_E_BUSY; /* another arena is held (the page's hold row, say): not a memory shortage, so the flag stays */
     }
     b = &c->bsend;
     memset(b, 0, sizeof *b);

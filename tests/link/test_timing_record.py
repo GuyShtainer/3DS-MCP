@@ -1,8 +1,7 @@
 """The SELFTEST 6 timing record decoder (threeds_mcp/link/timing.py) against the core's own bytes.
 
 REAL_* were produced by the real C: the host fakeconsole built from rosalina-mcp/host (MCP_SELFTEST, so the real st_serialize),
-started with `--fmt 2`, read through a control connection with SELFTEST 6 (the DATA body; the client's selftest_small cannot
-read it yet, see test_end_without_a_count). REAL_FRESH is the first read after boot (no shot yet); REAL_AFTER_SHOTS is the read after
+started with `--fmt 2`, read through a control connection with SELFTEST 6 (version 1 bytes, kept: the decoder still reads them). REAL_FRESH is the first read after boot (no shot yet); REAL_AFTER_SHOTS is the read after
 SELFTEST 7 with mask 5 and two SHOTs of both screens. The fake runs a fake clock and has no burst wiring, so its ring is empty and
 its held_at_take is 0; HAND_BUILT (from the layout in shot_timing.h) covers a ring, a torn entry and a non-zero held_at_take."""
 
@@ -73,15 +72,50 @@ def test_a_ring_that_is_cut_short_or_too_big_is_refused():
 
 def test_a_wrong_version_is_refused():
     with pytest.raises(timing.TimingError):
-        timing.decode(bytes([2]) + hand_built()[1:])
+        timing.decode(bytes([3]) + hand_built()[1:])
 
 
-def test_end_without_a_count(fake):
-    """Not a decoder test: the core ends the SELFTEST 6 download with an END that has NO payload, while the client wants 8 or 40
-    bytes, so selftest_small(read_data=True) raises on the real C. Marked here so it is fixed on one side (see the hand-back)."""
+def test_selftest_6_end_is_a_hashed_40_byte_end(fake):
+    """B1: the core ends the SELFTEST 6 download with u64 count, SHA-256, flag bit 0 (it was an empty END), so the strict client
+    reads the record end to end from the real C and the decoder takes it (version 2, no shot yet)."""
     from threeds_mcp.link import client as link
     from threeds_mcp.link import frames
 
     console = fake("--fmt", "2")
-    with link.LinkClient("127.0.0.1", console.port, bytes(range(32)), io_timeout=10.0) as c, pytest.raises(link.LinkProtocolError):
-        c.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True)
+    with link.LinkClient("127.0.0.1", console.port, bytes(range(32)), io_timeout=10.0) as c:
+        reply = c.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True)
+    assert reply.authenticated
+    rec = timing.decode(reply.body)
+    assert (rec.version, rec.mode, rec.lever_mask, rec.split_gap_ticks, rec.split_gap_ms) == (2, 255, 0, 0, None)
+
+
+def test_a_two_frame_burst_against_the_fake(fake):
+    """S2: the fake has the burst hooks, so SELFTEST 9 runs end to end: OK header and frame count, the DATA of two frames, a
+    hashed END; then SELFTEST 6 reads the two ring entries back."""
+    from threeds_mcp.link import client as link
+    from threeds_mcp.link import frames
+
+    console = fake("--fmt", "1")
+    with link.LinkClient("127.0.0.1", console.port, bytes(range(32)), role=frames.ROLE_BULK, io_timeout=30.0) as c:
+        reply = c.selftest_small(frames.SELFTEST_BURST, frames.pack_burst_arg(0, False, 2), read_data=True)
+    assert reply.authenticated
+    assert len(reply.ok_payload) == frames.IMAGE_HEADER_LEN + 2
+    assert int.from_bytes(reply.ok_payload[-2:], "little") == 2
+    assert len(reply.body) == 2 * frames.decode_image_header(reply.ok_payload[: frames.IMAGE_HEADER_LEN]).length
+    with link.LinkClient("127.0.0.1", console.port, bytes(range(32)), io_timeout=10.0) as c:
+        rec = timing.decode(c.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True).body)
+    assert [(e.seq, e.bytes) for e in rec.ring] == [(0, 288000), (1, 288000)]
+
+
+def test_version_2_split_gap_and_version_1_without_one():
+    v1 = hand_built()
+    v2 = bytes([2]) + v1[1:68] + struct.pack("<I", 268_111_856 // 2) + v1[68:]
+    rec2 = timing.decode(v2)
+    assert (rec2.version, rec2.split_gap_ticks, rec2.split_gap_ms, rec2.ring) == (2, 134_055_928, 500.0, ())
+    rec1 = timing.decode(v1)
+    assert (rec1.version, rec1.split_gap_ticks, rec1.split_gap_ms) == (1, None, None)
+    ents = [(1, 100, 10, 20, 30, 40, 50)]
+    v2e = bytes([2]) + hand_built(entries=ents)[1:68] + struct.pack("<I", 0) + hand_built(entries=ents)[68:]
+    assert [e.seq for e in timing.decode(v2e).ring] == [1]
+    unsplit = bytes([2, 0]) + v2[2:]
+    assert timing.decode(unsplit).split_gap_ms is None

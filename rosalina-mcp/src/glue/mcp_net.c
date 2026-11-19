@@ -351,15 +351,15 @@ static void teardown(void)
     McpMem_GiveAll();
 }
 
-/* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor: the core sets
- * CmdCtx.low_memory when a burst or a send stopped on the floor and never clears it, so this thread does, once a second,
- * when the memory is back. */
+/* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor. This thread
+ * reads it once a second and sets or clears CmdCtx.low_memory, so the flag follows the memory even before a burst or a
+ * send is refused, and it heals the u8 race against the refusal paths in the core. */
 static void low_memory_check(void)
 {
     CmdCtx *c = McpWork_Cmd();
     uint64_t freeb = 0;
-    if (c->low_memory != 0u && plat_region_free(PLAT_REGION_SYSTEM, &freeb) == PLAT_OK && freeb >= c->sys_floor)
-        c->low_memory = 0u;
+    if (plat_region_free(PLAT_REGION_SYSTEM, &freeb) == PLAT_OK)
+        c->low_memory = (freeb < c->sys_floor) ? 1u : 0u;
 }
 
 /* One round while the listener is up: false when the listener or Wi-Fi is lost. */

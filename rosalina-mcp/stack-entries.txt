@@ -15,7 +15,7 @@ McpProbe_Threads           0x4000  debug  optional
 McpProbe_Services          0x4000  debug  optional
 McpProbe_AmCancel          0x4000  debug  optional
 McpProbe_Net               0x4000  debug  optional
-McpProbe_Hold              0x4000  debug
+McpProbe_Hold              0x4000  debug  optional
 McpProbe_ServerMain        0x3000  debug
 McpProbe_ThreadBody        0x1000  debug  optional
 McpProbe_StepPs            0x1000  debug  optional

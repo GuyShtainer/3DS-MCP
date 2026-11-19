@@ -7,6 +7,7 @@
 #include "cmd.h"
 #include "cmd_fs.h"
 #include "plat.h"
+#include "sha256.h"
 #include "shot_timing.h"
 
 static uint32_t sat32(uint64_t v)
@@ -291,7 +292,15 @@ static int selftest_timing(Session *s)
     if (session_send(s, PT_DATA, 0, ser, n) != 0) { /* ST_SER_MAX is under one DATA frame */
         return 1;
     }
-    return (session_send(s, PT_END, 0, NULL, 0) != 0) ? 1 : 0;
+    {
+        Sha256Ctx sha; /* END as everywhere else: u64 count, the SHA-256 of the DATA, flag bit 0 */
+        uint8_t end[8u + SHA256_DIGEST_LEN];
+        sha256_init(&sha);
+        (void)sha256_update(&sha, ser, n);
+        wr_u64(end, (uint64_t)n);
+        (void)sha256_final(&sha, end + 8);
+        return (session_send(s, PT_END, 1u, end, sizeof end) != 0) ? 1 : 0;
+    }
 }
 
 static int selftest_levers(Session *s, uint32_t arg)

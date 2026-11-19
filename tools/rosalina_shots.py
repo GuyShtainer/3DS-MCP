@@ -8,7 +8,8 @@
                                       strip count and the still-screen check (all hashes equal). PNGs go to --out.
                                       --right-eye asks for the right eye too (mask bit 2): both eyes are essential for 3D.
                                       --timing writes timing.csv (one row per shot, PLAN 5.2's Mac-side columns).
-                                      --hold-connection takes every shot on one connection (H1c-3: held against new).
+                                      --hold-connection takes every shot on one connection (H1c-3: held against new). Set the levers
+                                      (--levers) before the held connection opens: an open connection keeps options a lever clears.
                                       --levers sets the send levers (SELFTEST 7, debug builds) before the shots, reads the
                                       console's timing record (SELFTEST 6) after, and appends this run to levers.csv
                                       (shot median, shot rate, the SELFTEST 8 rate beside it: H1c-2's keep rule).
