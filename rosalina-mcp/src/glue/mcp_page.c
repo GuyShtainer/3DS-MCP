@@ -88,8 +88,10 @@ static void page_draw(u32 selected)
                              (code != 0u || McpMain_State(NULL) == MCP_LINK_LISTEN_FAILED ||
                               McpMain_State(NULL) == MCP_LINK_START_FAILED) ? code : 0u,
                              McpMain_ClientCount());
+    Draw_DrawFormattedString(10, 42, COLOR_WHITE, "%-36s", /* PLAN 2.4: lasts while free SYSTEM is under the floor */
+                             McpWork_Cmd()->low_memory != 0u ? "Low memory (an applet may be open)" : "");
     if (McpNet_BadSockets() != 0u)
-        Draw_DrawFormattedString(10, 42, COLOR_WHITE, "Sockets closed (not non-blocking): %lu", McpNet_BadSockets());
+        Draw_DrawFormattedString(230, 42, COLOR_WHITE, "not non-blocking, closed: %lu", McpNet_BadSockets());
 #ifdef MCP_DEBUG
     Draw_DrawString(10, 52, COLOR_TITLE, "Probes (A = start and close the menu)");
     u32 count = McpProbe_Count();

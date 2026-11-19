@@ -42,6 +42,31 @@
 #include "MyThread.h"
 #include "sha256.h"
 
+/* Build switches, one per finished probe (PLAN section 3.5, the first of the order of cuts; S1-2). A probe whose row has
+ * been read is off by default: -DMCP_PROBE_<NAME>=1 brings it back when a row needs it. The two still wanted are on:
+ * HOLD (the H0-11 hold of 704 KB, for the burst arena rows) and NETLEVERS (H1a-12, whose H1c-12 run is still to come). */
+#ifndef MCP_PROBE_MEM
+#define MCP_PROBE_MEM 0 /* H0-6 */
+#endif
+#ifndef MCP_PROBE_THREADS
+#define MCP_PROBE_THREADS 0 /* H0-7 */
+#endif
+#ifndef MCP_PROBE_SERVICES
+#define MCP_PROBE_SERVICES 0 /* H0-8 and H0-8b */
+#endif
+#ifndef MCP_PROBE_NET
+#define MCP_PROBE_NET 0 /* H0-9 */
+#endif
+#ifndef MCP_PROBE_HOLD
+#define MCP_PROBE_HOLD 1 /* H0-11, the 704 KB hold */
+#endif
+#ifndef MCP_PROBE_AM
+#define MCP_PROBE_AM 0 /* H1a-11 */
+#endif
+#ifndef MCP_PROBE_NETLEVERS
+#define MCP_PROBE_NETLEVERS 1 /* H1a-12 */
+#endif
+
 #define PROBE_PORT 4961
 #define PROBE_DIR_A "/3ds-mcp"
 #define PROBE_DIR_B "/3ds-mcp/link"
@@ -88,7 +113,7 @@ static bool wait_menu_shut(void); /* defined with the probe thread, below */
 static union {
     volatile u8 dummy[DUMMY_SIZE];
     u8 buf[DUMMY_SIZE];
-} CTR_ALIGN(8) g_scr;
+} CTR_ALIGN(8) g_scr __attribute__((used)); /* the 112 KB of PLAN section 2.3 stays when every probe using it is off */
 static char g_log[LOG_SIZE];
 static volatile u32 g_log_len;
 static bool g_log_truncated; /* the oldest lines were dropped */
@@ -231,6 +256,7 @@ static s32 slot_take(void)
     return -1;
 }
 
+#if MCP_PROBE_SERVICES
 /* Run body on its own thread and wait up to limit_ms. Returns 0 finished, -1 not created, -2 timed out.
  * Only a wait result of exactly 0 means the thread ended (0x09401BFE, the kernel's timeout code, is not negative, so
  * R_FAILED would call it success): then the handle is closed and the slot is free again. On any other result the
@@ -266,6 +292,9 @@ static const char *run_word(int rc)
     return rc == 0 ? "ok" : (rc == -2 ? "timeout" : "not_started");
 }
 
+#endif
+
+#if MCP_PROBE_MEM || MCP_PROBE_HOLD
 /* ---- row H0-6: free bytes of the three regions, with and without the 384 KB socket block ---- */
 static void log_regions(const char *when)
 {
@@ -279,6 +308,9 @@ static void log_regions(const char *when)
          (unsigned long)osGetMemRegionSize(MEMREGION_BASE));
 }
 
+#endif
+
+#if MCP_PROBE_MEM
 static u32 dummy_touch(void)
 {
     u32 sum = 0;
@@ -289,6 +321,8 @@ static u32 dummy_touch(void)
     }
     return sum;
 }
+
+#endif
 
 /* The probe always takes its own reference: miniSocInit is refcounted and returns 0 when the soc is already up for
  * input redirection or the debugger. Without it, stopping those by hand would shut the soc under the 4961 server. */
@@ -754,6 +788,7 @@ static void server_start(void)
         net_down(); /* no server thread will ever give the soc reference back */
 }
 
+#if MCP_PROBE_MEM
 /* ---- H0-6 ---- */
 void McpProbe_Mem(void)
 {
@@ -767,6 +802,9 @@ void McpProbe_Mem(void)
     }
 }
 
+#endif /* MCP_PROBE_MEM */
+
+#if MCP_PROBE_THREADS
 /* ---- H0-7: 11 threads at once, the last one asked for core 3 ---- */
 static volatile u32 g_thr_started;
 static volatile u32 g_thr_ran;
@@ -840,6 +878,9 @@ void McpProbe_Threads(void)
     }
 }
 
+#endif /* MCP_PROBE_THREADS */
+
+#if MCP_PROBE_SERVICES
 /* ---- H0-8: services, each step on its own thread with a one second limit ---- */
 static Result g_svc_init, g_svc_a, g_svc_b;
 static u32 g_svc_x, g_svc_y;
@@ -939,6 +980,9 @@ void McpProbe_AmCancel(void)
     service_step("am-cancel(start,cancel)", McpProbe_StepAmCancel, "pending_before", "pending_after");
 }
 
+#endif /* MCP_PROBE_SERVICES */
+
+#if MCP_PROBE_NET
 /* ---- H0-9: sockets, then the server for the Mac's script ---- */
 void McpProbe_Net(void)
 {
@@ -961,6 +1005,9 @@ void McpProbe_Net(void)
     plog("H0-9 net sockets_opened=%lu of 11 (lines tried by the stall commands: T 1, T 2, T 3)", (unsigned long)opened);
 }
 
+#endif /* MCP_PROBE_NET */
+
+#if MCP_PROBE_HOLD
 /* ---- H0-11: map and hold the three arena ranges; a second press gives them back ---- */
 static const u32 k_hold_addr[3] = {0x0E000000u, 0x0E100000u, 0x0E180000u};
 static const u32 k_hold_size[3] = {0x40000u, 0x10000u, 0x60000u};
@@ -1018,6 +1065,9 @@ void McpProbe_Hold(void)
     log_regions(any ? "after_release" : "after_hold");
 }
 
+#endif /* MCP_PROBE_HOLD */
+
+#if MCP_PROBE_AM
 /* ---- H1a-11: the AM re-test (PLAN section 7.1 and row H1a-11; G0 2026-11-18, rev3) ----
  * The calls run on the probe thread. Every AM call is preceded by its own log line (or is the first of a line pair), so
  * a call that hangs leaves "step=... start" as the last line of the SD log. The scratch is g_scr: the CIA chunk at 0, a
@@ -1030,7 +1080,6 @@ void McpProbe_Hold(void)
 #define AM_OFF_LIST 0x2200u
 #define AM_LIST_MAX 896u
 #define AM_PAGES 256u
-#define AM_ERR_SHORT 0xFFFF0001u /* not an AM code: a read came back short */
 #define AM_ERR_SCAN 0xFFFF0004u /* not an AM code: the ticket scan ended before the whole list was read */
 #define AM_ERR_LONG 0xFFFF0002u /* not an AM code: more titles than the scratch can list */
 #define AM_ERR_BAD_CIA 0xFFFF0003u /* not an AM code: the CIA's header does not parse */
@@ -1479,12 +1528,16 @@ void McpProbe_AmAfterBoot(void)
     am_leave();
 }
 
+#endif /* MCP_PROBE_AM */
+
+#if MCP_PROBE_NETLEVERS
 /* ---- H1a-12: the speed levers (PLAN section 2.4, 2.5, 5.4 and row H1a-12; G0 2026-11-18, rev3) ----
  * Each step is two runs of an 8 MB Wi-Fi-to-SD receive over a connection the Mac makes to port NL_PORT (its own port,
  * so the 4961 server stays out of the measurement; it is paused while this probe runs). The receiver thread (priority
  * NL_RECV_PRIO, core 1, as mcp_net) fills one half of the arena while this thread, the writer (PROBE_PRIO, core 1, as
  * mcp_work), writes the other half to the SD. At NL_CUT_MS the receiver stops, the write call in progress finishes, and
  * what is still in the buffer is dropped, not drained. The log carries the rates; the Mac script drives the rest. */
+#define AM_ERR_SHORT 0xFFFF0001u /* not an AM code: a read came back short */
 #define NL_PORT 4962
 #define NL_FILE_PATH "/3ds-mcp/link/probe-nl.bin"
 #define NL_TOTAL (8u * 1024u * 1024u)
@@ -1547,7 +1600,10 @@ typedef struct {
 } NlStats;
 static NlStats g_nls;
 static u32 g_nl_arena_size;
+_Static_assert(sizeof g_nl + sizeof g_nls + sizeof g_nl_arena_size <= PROBE_MISC, "the H1a statics fit PROBE_MISC");
+#if MCP_PROBE_AM
 _Static_assert(sizeof g_am + sizeof g_nl + sizeof g_nls + sizeof g_nl_arena_size <= PROBE_MISC, "the H1a statics fit PROBE_MISC");
+#endif
 
 /* ---- the second soc:U session (design of PLAN section 2.5): no second SOCU_Initialize, the receive IPC on that handle ---- */
 /* A copy of minisoc.c's _socuipc_cmd7 (recv, no source address) on handle h. >0 bytes, 0 closed by the peer, <0 the
@@ -1784,7 +1840,7 @@ static int nl_listener(const NlStep *st)
     int fd = socSocket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
     {
-        plog("H1a-12 net-levers listener socket failed %d", fd);
+        plog("H1a-12 net-levers listener socket failed code=%d (%s, the soc's raw code)", fd, st->name);
         return -1;
     }
     (void)socSetsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -1798,12 +1854,17 @@ static int nl_listener(const NlStep *st)
     addr.sin_family = AF_INET;
     addr.sin_port = htons(NL_PORT);
     addr.sin_addr.s_addr = INADDR_ANY;
-    if (socBind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || socListen(fd, 1) != 0)
+    /* S1-2: each call's own code is logged (net_convert_error's value, as the listener in mcp_net reports it) */
+    int bound = socBind(fd, (struct sockaddr *)&addr, sizeof addr);
+    int listened = bound == 0 ? socListen(fd, 1) : -1;
+    if (bound != 0 || listened != 0)
     {
-        plog("H1a-12 net-levers listener bind/listen failed");
+        plog("H1a-12 net-levers listener failed step=%s socket=%d bind=%d listen=%d (listen -1 = not tried)", st->name, fd, bound,
+             listened);
         (void)socClose(fd);
         return -1;
     }
+    plog("H1a-12 net-levers listener ok step=%s socket=%d bind=%d listen=%d", st->name, fd, bound, listened);
     return fd;
 }
 
@@ -2103,20 +2164,37 @@ void McpProbe_NetLevers(void)
     plog("H1a-12 net-levers all steps done");
 }
 
+#endif /* MCP_PROBE_NETLEVERS */
+
 /* ---- the table, the probe thread, the page's entry points ---- */
 static const ProbeDef k_probes[] = {
+#if MCP_PROBE_MEM
     {"mem", "H0-6", McpProbe_Mem},
+#endif
+#if MCP_PROBE_THREADS
     {"threads", "H0-7", McpProbe_Threads},
+#endif
+#if MCP_PROBE_SERVICES
     {"services", "H0-8", McpProbe_Services},
     {"am-cancel", "H0-8b", McpProbe_AmCancel},
+#endif
+#if MCP_PROBE_NET
     {"net", "H0-9", McpProbe_Net},
+#endif
+#if MCP_PROBE_HOLD
     {"hold", "H0-11", McpProbe_Hold},
+#endif
+#if MCP_PROBE_AM
     {"am-retest", "H1a-11", McpProbe_AmRetest},
     {"am-retest-2-3", "H1a-11", McpProbe_AmRetest23},
     {"am-after-boot", "H1a-11", McpProbe_AmAfterBoot},
+#endif
+#if MCP_PROBE_NETLEVERS
     {"net-levers", "H1a-12", McpProbe_NetLevers},
+#endif
+    {"", "", 0}, /* keeps the table non-empty when every probe is switched off; never listed (PROBE_COUNT drops it) */
 };
-#define PROBE_COUNT ((u32)(sizeof k_probes / sizeof k_probes[0]))
+#define PROBE_COUNT ((u32)(sizeof k_probes / sizeof k_probes[0]) - 1u)
 
 u32 McpProbe_Count(void)
 {

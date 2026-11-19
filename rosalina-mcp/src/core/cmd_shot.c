@@ -23,6 +23,9 @@ typedef struct {
     unsigned n;
     uint64_t total;   /* sum of bytes */
     uint64_t largest; /* biggest single screen */
+    uint64_t pair_largest; /* both eyes and another screen: the larger of the eyes together and that screen; else 0 */
+    unsigned ngrp;    /* split only: the groups, in capture order (g[] is reordered to match) */
+    uint8_t gsz[3];   /* screens per group */
 } ShotJob;
 
 typedef struct {
@@ -96,19 +99,71 @@ static int fits(uint64_t free_bytes, uint64_t floor_bytes, uint64_t bytes)
     return bytes > 0u && free_bytes >= bytes && (free_bytes - bytes) >= floor_bytes;
 }
 
+ShotRung shot_choose_rung(uint64_t free_bytes, uint64_t floor_bytes, int menu_open, uint64_t total, uint64_t pair_largest,
+                          uint64_t largest, ShotRung best)
+{
+    if (menu_open) {
+        return SHOT_RUNG_STRIP; /* no new arena while the menu is open (PLAN 2.4) */
+    }
+    if (best <= SHOT_RUNG_WHOLE && fits(free_bytes, floor_bytes, total)) {
+        return SHOT_RUNG_WHOLE;
+    }
+    if (best <= SHOT_RUNG_PAIR && pair_largest != 0u && fits(free_bytes, floor_bytes, pair_largest)) {
+        return SHOT_RUNG_PAIR;
+    }
+    if (best <= SHOT_RUNG_SINGLE && fits(free_bytes, floor_bytes, largest)) {
+        return SHOT_RUNG_SINGLE;
+    }
+    return SHOT_RUNG_STRIP;
+}
+
 ShotMode shot_choose(uint64_t free_bytes, uint64_t floor_bytes, int menu_open, uint64_t total, uint64_t largest,
                      ShotMode best)
 {
-    if (menu_open) {
-        return SHOT_STRIP; /* no new arena while the menu is open (PLAN 2.4) */
+    ShotRung r = shot_choose_rung(free_bytes, floor_bytes, menu_open, total, 0u, largest,
+                                  best == SHOT_WHOLE ? SHOT_RUNG_WHOLE : (best == SHOT_SPLIT ? SHOT_RUNG_SINGLE : SHOT_RUNG_STRIP));
+    return (r == SHOT_RUNG_WHOLE) ? SHOT_WHOLE : (r == SHOT_RUNG_STRIP ? SHOT_STRIP : SHOT_SPLIT);
+}
+
+unsigned shot_split_layout(ShotGeom *g, unsigned n, int pair, uint8_t gsz[3])
+{
+    ShotGeom t[3];
+    unsigned i;
+    unsigned k = 0;
+    unsigned id;
+    if (g == NULL || gsz == NULL || n == 0u || n > 3u) {
+        return 0;
     }
-    if (best <= SHOT_WHOLE && fits(free_bytes, floor_bytes, total)) {
-        return SHOT_WHOLE;
+    memset(t, 0, sizeof t);
+    if (n == 3u) {
+        static const uint8_t ord[3] = { 0u, 2u, 1u }; /* left, right, bottom: the eyes next to each other */
+        for (id = 0; id < 3u; id++) {
+            for (i = 0; i < 3u; i++) {
+                if (g[i].hdr.screen == ord[id] && k < 3u) {
+                    t[k++] = g[i];
+                    break; /* one screen per id: a repeat leaves k short and the job is refused */
+                }
+            }
+        }
+        if (k != 3u) {
+            return 0; /* not left, right and bottom: the caller built a bad job */
+        }
+        memcpy(g, t, sizeof t);
+    } else if (n == 2u && g[1].hdr.bytes < g[0].hdr.bytes) {
+        ShotGeom sw = g[0]; /* the smaller screen first: the least gap before the second capture */
+        g[0] = g[1];
+        g[1] = sw;
     }
-    if (best <= SHOT_SPLIT && fits(free_bytes, floor_bytes, largest)) {
-        return SHOT_SPLIT;
+    if (pair && n == 3u) {
+        gsz[0] = 2u;
+        gsz[1] = 1u;
+        gsz[2] = 0u;
+        return 2u;
     }
-    return SHOT_STRIP;
+    for (i = 0; i < 3u; i++) {
+        gsz[i] = (i < n) ? 1u : 0u;
+    }
+    return n;
 }
 
 int shot_hdr_encode(uint8_t out[SHOT_HDR_LEN], const ShotHdr *h)
@@ -344,22 +399,32 @@ static int run_whole(Sender *x, ShotJob *j, uint8_t *arena)
     return (rc != 0) ? rc : send_data(x, arena, off);
 }
 
+/* S1-2: the groups in capture order. Each group is copied (its screens back to back) as soon as the group before has handed
+ * its last byte to the socket; the headers of every group go out with the first. */
 static int run_split(Sender *x, ShotJob *j, uint8_t *arena)
 {
-    unsigned i;
-    for (i = 0; i < j->n; i++) {
-        int rc = snapshot(&j->g[i], arena, &j->torn[i], 0, NULL, NULL);
+    unsigned gi;
+    unsigned k = 0;
+    for (gi = 0; gi < j->ngrp; gi++) {
+        uint32_t off = 0;
+        unsigned m;
+        int rc = 0;
+        for (m = 0; m < j->gsz[gi] && rc == 0; m++, k++) {
+            rc = snapshot(&j->g[k], arena + off, &j->torn[k], 0, NULL, NULL);
+            off += j->g[k].hdr.bytes;
+            if (rc == 0 && gi > 0u && j->torn[k]) {
+                x->late_torn = 1;
+            }
+        }
         if (rc != 0) {
             return rc;
         }
         st_mark(ST_COPY);
-        if (i == 0u) {
+        if (gi == 0u) {
             rc = send_ok_headers(x, j, (j->n >= 2u) ? SHOT_F_SPLIT : 0u);
-        } else if (j->torn[i]) {
-            x->late_torn = 1;
         }
         if (rc == 0) {
-            rc = send_data(x, arena, j->g[i].hdr.bytes);
+            rc = send_data(x, arena, off);
         }
         if (rc != 0) {
             return rc;
@@ -441,12 +506,29 @@ static int build_job(ShotJob *j, unsigned scr)
             j->largest = g.hdr.bytes;
         }
     }
+    if (j->n == 3u) { /* left, bottom, right: the eyes together are a group if they fit */
+        uint64_t eyes = 0;
+        uint64_t other = 0;
+        for (id = 0; id < 3u; id++) {
+            if (j->g[id].hdr.screen == 1u) {
+                other = j->g[id].hdr.bytes;
+            } else {
+                eyes += j->g[id].hdr.bytes;
+            }
+        }
+        j->pair_largest = (eyes > other) ? eyes : other;
+    }
     return (j->n == 0u) ? MCP_E_BAD_FB : 0;
+}
+
+static uint64_t rung_bytes(const ShotJob *j, ShotRung r)
+{
+    return (r == SHOT_RUNG_WHOLE) ? j->total : ((r == SHOT_RUNG_PAIR) ? j->pair_largest : j->largest);
 }
 
 static int run_shot(Sender *x, ShotJob *j, CmdCtx *c)
 {
-    ShotMode mode;
+    ShotRung rung;
     uint64_t freeb = 0;
     uint8_t *arena = NULL;
     int rc;
@@ -455,26 +537,27 @@ static int run_shot(Sender *x, ShotJob *j, CmdCtx *c)
     if (plat_region_free(PLAT_REGION_SYSTEM, &freeb) != PLAT_OK) {
         freeb = 0;
     }
-    mode = shot_choose(freeb, c->sys_floor, plat_menu_is_open(), j->total, j->largest, SHOT_WHOLE);
-    for (tries = 0; tries < 3u && mode != SHOT_STRIP; tries++) {
-        arena = (uint8_t *)plat_arena_take((mode == SHOT_WHOLE) ? (size_t)j->total : (size_t)j->largest);
+    rung = shot_choose_rung(freeb, c->sys_floor, plat_menu_is_open(), j->total, j->pair_largest, j->largest, SHOT_RUNG_WHOLE);
+    for (tries = 0; tries < 3u && rung != SHOT_RUNG_STRIP; tries++) {
+        arena = (uint8_t *)plat_arena_take((size_t)rung_bytes(j, rung));
         if (arena != NULL) {
             break;
         }
-        mode = shot_choose(freeb, c->sys_floor, 0, j->total, j->largest, (ShotMode)(mode + 1)); /* refused: smaller */
+        rung = shot_choose_rung(freeb, c->sys_floor, 0, j->total, j->pair_largest, j->largest, (ShotRung)(rung + 1)); /* refused: smaller */
     }
     if (arena == NULL) {
-        mode = SHOT_STRIP;
+        rung = SHOT_RUNG_STRIP;
     }
-    st_mode((uint8_t)mode);
+    st_mode((uint8_t)(rung == SHOT_RUNG_WHOLE ? SHOT_WHOLE : (rung == SHOT_RUNG_STRIP ? SHOT_STRIP : SHOT_SPLIT)));
     st_held((arena != NULL && c->held_total != NULL) ? c->held_total() : 0u);
     st_mark(ST_ARENA);
-    if (mode == SHOT_WHOLE) {
+    if (rung == SHOT_RUNG_WHOLE) {
         rc = run_whole(x, j, arena);
-    } else if (mode == SHOT_SPLIT) {
-        rc = run_split(x, j, arena);
-    } else {
+    } else if (rung == SHOT_RUNG_STRIP) {
         rc = run_strip(x, j, c->strip);
+    } else {
+        j->ngrp = shot_split_layout(j->g, j->n, rung == SHOT_RUNG_PAIR, j->gsz);
+        rc = (j->ngrp == 0u) ? MCP_E_BAD_FB : run_split(x, j, arena);
     }
     if (arena != NULL) {
         plat_arena_give(arena);

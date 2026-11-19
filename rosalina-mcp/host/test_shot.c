@@ -124,6 +124,52 @@ static void test_choose(void)
     expect(shot_choose(10000, 20000, 0, 5000, 3000, SHOT_WHOLE) == SHOT_STRIP, "floor above free: strip");
 }
 
+static void test_rungs(void)
+{
+    const uint64_t fl = 1000u;
+    /* total 5000, the eyes together or the bottom 4000 (pair_largest), one screen at most 2500 */
+    expect(shot_choose_rung(6000, fl, 0, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_WHOLE, "rungs: free - total == floor: whole");
+    expect(shot_choose_rung(5999, fl, 0, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_PAIR, "rungs: one byte short: the eyes together");
+    expect(shot_choose_rung(5000, fl, 0, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_PAIR, "rungs: pair fits exactly");
+    expect(shot_choose_rung(4999, fl, 0, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_SINGLE, "rungs: pair one byte short: one screen at a time");
+    expect(shot_choose_rung(3500, fl, 0, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_SINGLE, "rungs: single fits exactly");
+    expect(shot_choose_rung(3499, fl, 0, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_STRIP, "rungs: single one byte short: strip");
+    expect(shot_choose_rung(9000, fl, 0, 5000, 0, 2500, SHOT_RUNG_PAIR) == SHOT_RUNG_SINGLE, "rungs: no pair to take: skipped");
+    expect(shot_choose_rung(9000, fl, 0, 5000, 4000, 2500, SHOT_RUNG_PAIR) == SHOT_RUNG_PAIR, "rungs: best = pair, whole not used");
+    expect(shot_choose_rung(9000, fl, 0, 5000, 4000, 2500, SHOT_RUNG_SINGLE) == SHOT_RUNG_SINGLE, "rungs: best = single");
+    expect(shot_choose_rung(9000, fl, 1, 5000, 4000, 2500, SHOT_RUNG_WHOLE) == SHOT_RUNG_STRIP, "rungs: menu open: strip");
+}
+
+static ShotGeom geom_of(unsigned screen, uint32_t bytes)
+{
+    ShotGeom g;
+    memset(&g, 0, sizeof g);
+    g.hdr.screen = (uint8_t)screen;
+    g.hdr.bytes = bytes;
+    return g;
+}
+
+static void test_layout(void)
+{
+    ShotGeom g[3];
+    uint8_t gsz[3];
+    g[0] = geom_of(0, 192000u); g[1] = geom_of(1, 153600u); g[2] = geom_of(2, 192000u);
+    expect(shot_split_layout(g, 3, 1, gsz) == 2u && gsz[0] == 2u && gsz[1] == 1u, "layout: three screens, pair: two groups of 2 and 1");
+    expect(g[0].hdr.screen == 0u && g[1].hdr.screen == 2u && g[2].hdr.screen == 1u, "layout: left, right, bottom");
+    g[0] = geom_of(0, 192000u); g[1] = geom_of(1, 153600u); g[2] = geom_of(2, 192000u);
+    expect(shot_split_layout(g, 3, 0, gsz) == 3u && gsz[0] == 1u && gsz[1] == 1u && gsz[2] == 1u, "layout: three screens, no pair: three groups");
+    expect(g[0].hdr.screen == 0u && g[1].hdr.screen == 2u && g[2].hdr.screen == 1u, "layout: the eyes stay next to each other");
+    g[0] = geom_of(0, 192000u); g[1] = geom_of(1, 153600u);
+    expect(shot_split_layout(g, 2, 0, gsz) == 2u && g[0].hdr.screen == 1u && g[1].hdr.screen == 0u, "layout: two screens, the smaller first");
+    g[0] = geom_of(0, 192000u); g[1] = geom_of(2, 192000u);
+    expect(shot_split_layout(g, 2, 0, gsz) == 2u && g[0].hdr.screen == 0u && g[1].hdr.screen == 2u, "layout: a tie keeps the order (left, right)");
+    g[0] = geom_of(1, 153600u);
+    expect(shot_split_layout(g, 1, 0, gsz) == 1u && gsz[0] == 1u, "layout: one screen");
+    g[0] = geom_of(0, 1u); g[1] = geom_of(1, 1u); g[2] = geom_of(1, 1u);
+    expect(shot_split_layout(g, 3, 0, gsz) == 0u, "layout: not left, right and bottom: refused");
+    expect(shot_split_layout(g, 0, 0, gsz) == 0u && shot_split_layout(NULL, 1, 0, gsz) == 0u, "layout: bad arguments");
+}
+
 static void test_header(void)
 {
     uint8_t v[64];
@@ -347,7 +393,9 @@ static void test_modes(void)
     r = do_shot(3, 0, 0);
     expect(r.nscreens == 2u && (r.hdr[0].flags & SHOT_F_SPLIT) != 0u && r.data_len == 345600u && r.ends == 1, "split flag, all bytes");
     expect(px.arena_takes == 2u - 1u && px.arena_last == 192000u && px.arena_live == 0, "split: one arena of the largest screen");
-    expect(memcmp(g_data + 192000u, vram_at(px.regs[1].addr1), 153600u) == 0, "split: bottom bytes right");
+    expect(r.hdr[0].screen == 1u && r.hdr[1].screen == 0u, "split: the smaller screen (bottom) comes first, headers in capture order");
+    expect(memcmp(g_data, vram_at(px.regs[1].addr1), 153600u) == 0, "split: bottom bytes right (first)");
+    expect(memcmp(g_data + 153600u, vram_at(px.regs[0].addr1), 192000u) == 0, "split: top bytes right (second)");
     /* strip: menu open */
     world();
     px.menu_open = 1;
@@ -435,6 +483,8 @@ int main(void)
     test_range();
     test_geom();
     test_choose();
+    test_rungs();
+    test_layout();
     test_header();
     test_whole();
     test_formats_padded();

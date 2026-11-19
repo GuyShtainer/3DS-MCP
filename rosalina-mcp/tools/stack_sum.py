@@ -224,6 +224,11 @@ def _own_cost(graph: Graph, name: str, active: list[str]) -> tuple[int, str]:
     return node.frame, "defined"
 
 
+# Entries marked `optional` (S1-2): a probe behind its own build switch, off by default. If its function is not in the
+# call graph the switch is off and the line is reported as "skip"; a present one is checked like any other.
+OPTIONAL: set[str] = set()
+
+
 def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
     """Entries to check in `mode`: lines `name bytes [debug]`; `debug` lines are skipped in release mode."""
     entries: list[tuple[str, int]] = []
@@ -231,10 +236,12 @@ def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
         line = raw.split("#", 1)[0].split()
         if not line:
             continue
-        if len(line) not in (2, 3) or (len(line) == 3 and line[2] != "debug"):
-            raise StackError(f"{path}:{number}: expected 'name bytes [debug]'")
-        if len(line) == 3 and mode != "debug":
+        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug") or (len(line) == 4 and line[3] != "optional"):
+            raise StackError(f"{path}:{number}: expected 'name bytes [debug [optional]]'")
+        if len(line) >= 3 and mode != "debug":
             continue
+        if len(line) == 4:
+            OPTIONAL.add(line[0])
         entries.append((line[0], int(line[1], 0)))
     if not entries:
         raise StackError(f"{path}: no entries for mode {mode}")
@@ -246,6 +253,9 @@ def check(graph: Graph, entries: list[tuple[str, int]], percent: int) -> list[st
     lines: list[str] = []
     for name, stack in entries:
         limit = stack * percent // 100
+        if name in OPTIONAL and (name not in graph or graph[name].frame is None):
+            lines.append(f"skip {name}: not built (its MCP_PROBE_ switch is off)")
+            continue
         try:
             worst, path = worst_path(graph, name)
         except StackError as err:

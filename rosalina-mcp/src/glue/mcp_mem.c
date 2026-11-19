@@ -23,16 +23,22 @@
 typedef struct {
     u32 addr;
     u32 max;    /* the largest size this arena may take */
-    u32 size;   /* 0 = not held */
+    u32 size;   /* 0 = not held; whole pages */
+    bool dbg;   /* taken by the debug hold: counts in the cap, not in the applet room */
 } Arena;
 
+typedef enum { TAKE_NORMAL = 0, TAKE_DEBUG_HOLD, TAKE_BURST } TakeKind;
+
 static Arena g_arena[MCP_ARENA_COUNT] = {
-    {0x0E000000u, 0x80000u, 0u},   /* job: 512 KB, two 256 KB halves (PLAN 2.4) */
-    {0x0E100000u, 0x10000u, 0u},   /* stream output: 64 KB */
-    {0x0E180000u, 0x60000u, 0u},   /* stream snapshot: 384 KB */
-    {0x0E200000u, 0x107000u, 0u},  /* shot: at most 1,075,200 bytes (PLAN 5.1) */
+    {0x0E000000u, 0x80000u, 0u, false},   /* job: 512 KB, two 256 KB halves (PLAN 2.4) */
+    {0x0E100000u, 0x10000u, 0u, false},   /* stream output: 64 KB */
+    {0x0E180000u, 0x60000u, 0u, false},   /* stream snapshot: 384 KB */
+    {0x0E200000u, 0x107000u, 0u, false},  /* shot: at most 1,075,200 bytes (PLAN 5.1) */
+    {0x0E800000u, 0x800000u, 0u, false},  /* burst: at most 8 MB (UNVERIFIED that it is free in Rosalina's map, H1c) */
 };
 static volatile u32 g_floor = MCP_FLOOR_DEFAULT;
+static volatile u32 g_cap; /* the total-held cap, 0 = none */
+static int g_burst_which = -1; /* the arena a burst holds (its own, or the shot arena as the fallback), else -1 */
 static LightLock g_lock;
 #ifdef MCP_DEBUG
 static bool g_held;
@@ -65,7 +71,48 @@ bool McpMem_SocFloorOk(void)
     return osGetMemRegionFree(MEMREGION_SYSTEM) >= need;
 }
 
-void *McpMem_Take(unsigned which, u32 bytes)
+void McpMem_SetHeldCap(u32 bytes)
+{
+    g_cap = bytes;
+}
+
+/* The ledger, under g_lock. */
+static u32 total_locked(bool long_only)
+{
+    u32 t = 0;
+    for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
+    {
+        bool is_long = i == MCP_ARENA_JOB || i == MCP_ARENA_STREAM_OUT || i == MCP_ARENA_STREAM_SNAP;
+        if (!long_only || (is_long && !g_arena[i].dbg))
+            t += g_arena[i].size;
+    }
+    return t;
+}
+
+u32 McpMem_HeldTotal(void)
+{
+    u32 t;
+    lock();
+    t = total_locked(false);
+    LightLock_Unlock(&g_lock);
+    return t;
+}
+
+/* The ledger's rules (PLAN 2.4), under g_lock: a burst only with nothing held; nothing else while a burst is held; the
+ * total-held cap (a setting, 0 = none) on every other take; the applet room on a long hold (the debug hold excepted). */
+static bool take_allowed(unsigned which, u32 bytes, TakeKind kind)
+{
+    bool is_long = which == MCP_ARENA_JOB || which == MCP_ARENA_STREAM_OUT || which == MCP_ARENA_STREAM_SNAP;
+    if (kind == TAKE_BURST)
+        return g_burst_which < 0 && total_locked(false) == 0u;
+    if (g_burst_which >= 0)
+        return false;
+    if (g_cap != 0u && total_locked(false) + bytes > g_cap)
+        return false;
+    return !(kind == TAKE_NORMAL && is_long && total_locked(true) + bytes > MCP_APPLET_ROOM);
+}
+
+static void *take(unsigned which, u32 bytes, TakeKind kind)
 {
     void *res = NULL;
     u32 out = 0;
@@ -77,13 +124,15 @@ void *McpMem_Take(unsigned which, u32 bytes)
         return NULL; /* the menu holds its cache: no new arena while it is open (P11) */
     lock();
     free_sys = osGetMemRegionFree(MEMREGION_SYSTEM);
-    if (g_arena[which].size == 0u && free_sys >= bytes && free_sys - bytes >= g_floor)
+    if (g_arena[which].size == 0u && free_sys >= bytes && free_sys - bytes >= g_floor && take_allowed(which, bytes, kind))
     {
         Result r = svcControlMemoryEx(&out, g_arena[which].addr, 0, bytes, MEMOP_ALLOC | MEMOP_REGION_SYSTEM,
                                       MEMPERM_READ | MEMPERM_WRITE, true);
         if (R_SUCCEEDED(r) && out == g_arena[which].addr)
         {
             g_arena[which].size = bytes;
+            g_arena[which].dbg = kind == TAKE_DEBUG_HOLD;
+            g_burst_which = (kind == TAKE_BURST) ? (int)which : g_burst_which;
             res = (void *)out;
         }
         else if (R_SUCCEEDED(r))
@@ -94,6 +143,30 @@ void *McpMem_Take(unsigned which, u32 bytes)
     }
     LightLock_Unlock(&g_lock);
     return res;
+}
+
+void *McpMem_Take(unsigned which, u32 bytes)
+{
+    return take(which, bytes, TAKE_NORMAL);
+}
+
+uint8_t *McpMem_BurstTake(size_t bytes)
+{
+    void *p;
+    if (bytes == 0u || bytes > g_arena[MCP_ARENA_BURST].max)
+        return NULL;
+    p = take(MCP_ARENA_BURST, (u32)bytes, TAKE_BURST);
+    if (p == NULL && bytes <= MCP_BURST_FALLBACK)
+        p = take(MCP_ARENA_SHOT, (u32)bytes, TAKE_BURST); /* the burst address would not map: the shot arena's */
+    return (uint8_t *)p;
+}
+
+void McpMem_BurstGive(uint8_t *p)
+{
+    if (p == NULL || g_burst_which < 0)
+        return;
+    if (p == (uint8_t *)g_arena[g_burst_which].addr)
+        McpMem_Give((unsigned)g_burst_which);
 }
 
 void McpMem_Give(unsigned which)
@@ -107,7 +180,12 @@ void McpMem_Give(unsigned which)
         Result r = svcControlMemoryEx(&out, g_arena[which].addr, 0, g_arena[which].size, MEMOP_FREE, MEMPERM_DONTCARE,
                                       false);
         if (R_SUCCEEDED(r))
+        {
             g_arena[which].size = 0u; /* a refused free keeps the size, so the address is never taken twice */
+            g_arena[which].dbg = false;
+            if ((int)which == g_burst_which)
+                g_burst_which = -1;
+        }
     }
     LightLock_Unlock(&g_lock);
 }
@@ -134,11 +212,11 @@ bool McpMem_DebugHoldToggle(void)
         g_held = false;
         return false;
     }
-    bool any = McpMem_Take(MCP_ARENA_JOB, 0x80000u) != NULL;
+    bool any = take(MCP_ARENA_JOB, 0x80000u, TAKE_DEBUG_HOLD) != NULL;
     if (!any)
-        any = McpMem_Take(MCP_ARENA_JOB, 0x40000u) != NULL;
-    any = (McpMem_Take(MCP_ARENA_STREAM_OUT, 0x10000u) != NULL) || any;
-    any = (McpMem_Take(MCP_ARENA_STREAM_SNAP, 0x60000u) != NULL) || any;
+        any = take(MCP_ARENA_JOB, 0x40000u, TAKE_DEBUG_HOLD) != NULL;
+    any = (take(MCP_ARENA_STREAM_OUT, 0x10000u, TAKE_DEBUG_HOLD) != NULL) || any;
+    any = (take(MCP_ARENA_STREAM_SNAP, 0x60000u, TAKE_DEBUG_HOLD) != NULL) || any;
     g_held = any; /* set only when a take succeeded, so a failed hold can be tried again */
     return any;
 }

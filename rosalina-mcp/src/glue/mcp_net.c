@@ -10,9 +10,9 @@
 
 /* mcp_net (PLAN 2.3, 4.1, 4.6): the one thread that owns every socket of the link. It is the loop of the fake console
  * (host/fakeconsole.c, serve_all) on soc:U: wait for Wi-Fi, listen, admit, pump every session, close what the core says.
- * Every socket is set non-blocking with socFcntl (P10) and read back; a send waits for POLLOUT and carries MSG_DONTWAIT;
- * a receive waits for POLLIN. minisoc keeps no errno, so a failed call is told apart from "nothing waiting" only by the
- * poll that comes first. This thread never touches the SD (the one exception, plat_key_write, is in mcp_plat.c). */
+ * Every socket is set non-blocking with socFcntl (P10) and read back; a send carries MSG_DONTWAIT and goes through
+ * socSendCode (P10), which returns the soc's own result, so a would-block is told apart from a failure (session_send_judge,
+ * with one POLLOUT answer: before the send, or after a failed one when lever s2 is on); a receive waits for POLLIN. This thread never touches the SD (the one exception, plat_key_write, is in mcp_plat.c). */
 
 #include <3ds.h>
 #include <string.h>
@@ -23,6 +23,7 @@
 #include "mcp_glue.h"
 #include "plat.h"
 #include "session.h"
+#include "shot_timing.h"
 
 #define NET_STACK 0x4000u
 #define NET_CONNS 4 /* the core admits LINK_MAX_CONNS of these; the extra id carries the ERR BUSY answer */
@@ -51,6 +52,7 @@ static int g_fd[NET_CONNS];
 static u32 g_peer[NET_CONNS];
 static bool g_used[NET_CONNS];
 static Session g_sess[NET_CONNS];
+static uint8_t g_wb_run[NET_CONNS]; /* would-blocks in a row, per connection (session_send_judge) */
 
 u32 McpNet_BadSockets(void)
 {
@@ -69,28 +71,52 @@ static int conn_ok(int conn)
     return conn >= 0 && conn < NET_CONNS && g_fd[conn] != NO_FD;
 }
 
-int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
+/* 1 = POLLOUT, 0 = full, -1 = POLLERR, POLLHUP or POLLNVAL or a failed poll (session_send_judge's `writable`). */
+static int poll_out(int fd)
 {
     struct pollfd p;
     int r;
+    p.fd = fd;
+    p.events = POLLOUT;
+    p.revents = 0;
+    r = socPoll(&p, 1, 0);
+    if (r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+        return -1;
+    return (r > 0 && (p.revents & POLLOUT) != 0) ? 1 : 0;
+}
+
+/* PLAN 5.2, 12.1 S1-2. minisoc's socSendCode (P10) returns the soc's own result, so a would-block (-EAGAIN) and a real
+ * failure are told apart. Lever s2 off: poll first, send only when writable. On: send first, one poll only after a failed
+ * send. session_send_judge turns (code, writable, wb_run) into bytes taken, "full", or an error. */
+int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
+{
+    int s2;
+    int w = 1;
+    int32_t code = 0;
+    int rc;
     if (sent == NULL || buf == NULL || !conn_ok(conn))
         return PLAT_E_INVAL;
     *sent = 0;
     if (len == 0u)
         return PLAT_OK;
-    p.fd = g_fd[conn];
-    p.events = POLLOUT;
-    p.revents = 0;
-    r = socPoll(&p, 1, 0);
-    if (r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-        return PLAT_E_IO;
-    if (r == 0 || (p.revents & POLLOUT) == 0)
-        return PLAT_OK; /* full: nothing taken, the core tries again */
-    r = (int)socSend(g_fd[conn], buf, len, MSG_DONTWAIT);
-    if (r < 0)
-        return PLAT_E_IO;
-    *sent = (size_t)r;
-    return PLAT_OK;
+    s2 = (shot_levers() & LEVER_S2) != 0u;
+    if (!s2)
+    {
+        w = poll_out(g_fd[conn]);
+        if (w == 0)
+            return PLAT_OK; /* full: nothing taken, the core tries again */
+    }
+    if (w > 0)
+        code = (int32_t)socSendCode(g_fd[conn], buf, len, MSG_DONTWAIT);
+    if (s2 && code < 0)
+        w = poll_out(g_fd[conn]);
+    rc = session_send_judge(code, w, &g_wb_run[conn]);
+    if (rc > 0)
+    {
+        *sent = (size_t)rc;
+        return PLAT_OK;
+    }
+    return rc;
 }
 
 int plat_net_writable(int conn)
@@ -104,17 +130,17 @@ int plat_net_writable(int conn)
     return (socPoll(&p, 1, 0) > 0 && (p.revents & POLLOUT) != 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) ? 1 : 0;
 }
 
-/* S1-1 STUB, for S1-2 to replace: the real call is minisoc's socSetsockoptCode (P10) with NET_LVL_* / NET_OPT_* passed
- * straight through. Until then the levers s3 and s4 are refused here, the default socket stays, and the code says why. */
+/* Lever s3 and s4 (PLAN 5.2): minisoc's socSetsockoptCode (P10) with NET_LVL_* / NET_OPT_* passed straight through. *code is
+ * its real result either way (0, the converted soc error, or the IPC failure) for the timing record. */
 int plat_net_setopt(int conn, int level, int name, const void *val, size_t len, int32_t *code)
 {
-    (void)level;
-    (void)name;
-    (void)val;
-    (void)len;
+    int r;
+    if (!conn_ok(conn) || val == NULL || len == 0u)
+        return PLAT_E_INVAL;
+    r = socSetsockoptCode(g_fd[conn], level, name, val, (socklen_t)len);
     if (code != NULL)
-        *code = -38; /* not implemented yet (-ENOSYS) */
-    return conn_ok(conn) ? PLAT_E_IO : PLAT_E_INVAL;
+        *code = (int32_t)r;
+    return r == 0 ? PLAT_OK : PLAT_E_IO;
 }
 
 int plat_net_recv(int conn, void *buf, size_t cap, size_t *got)
@@ -179,6 +205,7 @@ static void close_conn(int i)
     close_fd(&g_fd[i]);
     g_used[i] = false;
     g_peer[i] = 0;
+    g_wb_run[i] = 0u;
 }
 
 static void close_all_conns(void)
@@ -260,6 +287,7 @@ static void admit(int fd, u32 peer)
     }
     g_fd[i] = fd;
     g_peer[i] = peer;
+    g_wb_run[i] = 0u;
     g_used[i] = true; /* plat_net_peer and the pump need it before session_open */
     rc = session_open(&g_sess[i], i, McpWork_Cmd());
     if (rc == 2)
@@ -323,6 +351,17 @@ static void teardown(void)
     McpMem_GiveAll();
 }
 
+/* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor: the core sets
+ * CmdCtx.low_memory when a burst or a send stopped on the floor and never clears it, so this thread does, once a second,
+ * when the memory is back. */
+static void low_memory_check(void)
+{
+    CmdCtx *c = McpWork_Cmd();
+    uint64_t freeb = 0;
+    if (c->low_memory != 0u && plat_region_free(PLAT_REGION_SYSTEM, &freeb) == PLAT_OK && freeb >= c->sys_floor)
+        c->low_memory = 0u;
+}
+
 /* One round while the listener is up: false when the listener or Wi-Fi is lost. */
 static bool serve_step(u32 *wifi_t)
 {
@@ -346,6 +385,7 @@ static bool serve_step(u32 *wifi_t)
     if ((u32)(now - *wifi_t) >= WIFI_CHECK_MS)
     {
         *wifi_t = now;
+        low_memory_check();
         if (!wifi_up())
             return false;
     }

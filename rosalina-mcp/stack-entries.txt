@@ -8,23 +8,24 @@ McpPage_Show               0x1800
 McpWork_ThreadMain         0x4000
 McpNet_ThreadMain          0x4000
 # Probe threads (mcp_probe.c): the probe thread, the 4961 server, and the sub-threads of services/threads.
+# `optional` = a probe behind its own MCP_PROBE_* switch (default off): skipped when its function is not built.
 McpProbe_ThreadMain        0x4000  debug
-McpProbe_Mem               0x4000  debug
-McpProbe_Threads           0x4000  debug
-McpProbe_Services          0x4000  debug
-McpProbe_AmCancel          0x4000  debug
-McpProbe_Net               0x4000  debug
+McpProbe_Mem               0x4000  debug  optional
+McpProbe_Threads           0x4000  debug  optional
+McpProbe_Services          0x4000  debug  optional
+McpProbe_AmCancel          0x4000  debug  optional
+McpProbe_Net               0x4000  debug  optional
 McpProbe_Hold              0x4000  debug
 McpProbe_ServerMain        0x3000  debug
-McpProbe_ThreadBody        0x1000  debug
-McpProbe_StepPs            0x1000  debug
-McpProbe_StepPtm           0x1000  debug
-McpProbe_StepMcu           0x1000  debug
-McpProbe_StepAm            0x1000  debug
-McpProbe_StepAmCancel      0x1000  debug
+McpProbe_ThreadBody        0x1000  debug  optional
+McpProbe_StepPs            0x1000  debug  optional
+McpProbe_StepPtm           0x1000  debug  optional
+McpProbe_StepMcu           0x1000  debug  optional
+McpProbe_StepAm            0x1000  debug  optional
+McpProbe_StepAmCancel      0x1000  debug  optional
 # H1a probes (G0 2026-11-18): the AM re-test and the speed levers run on the probe thread; the receiver is a 4 KB sub-slot thread.
-McpProbe_AmRetest          0x4000  debug
-McpProbe_AmRetest23        0x4000  debug
-McpProbe_AmAfterBoot       0x4000  debug
+McpProbe_AmRetest          0x4000  debug  optional
+McpProbe_AmRetest23        0x4000  debug  optional
+McpProbe_AmAfterBoot       0x4000  debug  optional
 McpProbe_NetLevers         0x4000  debug
 McpProbe_NlRecv            0x1000  debug

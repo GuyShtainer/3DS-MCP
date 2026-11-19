@@ -791,6 +791,209 @@ static void test_cap(void)
     expect((f & SHOT_F_STRIP) != 0u, "cap, the 960 KB hold: strip");
 }
 
+/* ---- the split groups (S1-2, PLAN 2.4 rev4) ------------------------------------------------------------------------ */
+
+#define SPLIT_RATE 192000u /* bytes a second in fake time: 192,000 bytes take exactly 1000 ms */
+#define PIC_MAX 540000u
+
+typedef struct {
+    ShotHdr h[3];
+    unsigned nh;
+    size_t arena_last;
+    unsigned long takes;
+    uint32_t gap;       /* the longest wait between two kernel copies, ms: the gap between two captures */
+    size_t data_len;
+    int ok;
+} SplitRun;
+
+static uint32_t g_copy_ms[4096];
+static unsigned long g_copy_n;
+static uint8_t g_pic[2][PIC_MAX];
+
+static void copy_clock(unsigned long idx)
+{
+    (void)idx;
+    if (g_copy_n < 4096u) {
+        g_copy_ms[g_copy_n++] = px.now_ms;
+    }
+}
+
+static uint32_t copy_gap(void)
+{
+    uint32_t worst = 0;
+    unsigned long i;
+    for (i = 1; i < g_copy_n; i++) {
+        if (g_copy_ms[i] - g_copy_ms[i - 1u] > worst) {
+            worst = g_copy_ms[i] - g_copy_ms[i - 1u];
+        }
+    }
+    return worst;
+}
+
+/* One SHOT of `mask` with `above` bytes free over the floor (0 = plenty); keep gets the data. */
+static SplitRun split_run(unsigned mask, int three_d, uint64_t above, int arena_refusals, uint8_t *keep)
+{
+    SplitRun r;
+    Col c;
+    unsigned i;
+    memset(&r, 0, sizeof r);
+    world_levers(0u, 0);
+    if (three_d) {
+        px.regs[0].fmt = 2u | 0x20u;
+        (void)px_fake_paint(0);
+    }
+    if (above != 0u) {
+        px.free_bytes[PLAT_REGION_SYSTEM] = 1024u * 1024u + above;
+    }
+    px.send_rate_bps = SPLIT_RATE;
+    px.arena_fail = arena_refusals;
+    px.hook = copy_clock;
+    g_copy_n = 0;
+    c = do_shot(mask, SHOT_END_HASH);
+    px.hook = NULL;
+    r.ok = (c.ends == 1 && c.err == 0 && hash_ok(&c) && c.ok_len % SHOT_HDR_LEN == 0u) ? 1 : 0;
+    r.nh = (unsigned)(c.ok_len / SHOT_HDR_LEN);
+    for (i = 0; i < r.nh && i < 3u; i++) {
+        (void)shot_hdr_decode(c.ok + i * SHOT_HDR_LEN, &r.h[i]);
+    }
+    r.arena_last = px.arena_last;
+    r.takes = px.arena_takes;
+    r.gap = copy_gap();
+    r.data_len = c.data_len;
+    if (keep != NULL && c.data_len <= PIC_MAX) {
+        memcpy(keep, g_data, c.data_len);
+    }
+    return r;
+}
+
+/* The picture of screen `id` inside a run's data, or NULL. */
+static const uint8_t *pic_of(const SplitRun *r, const uint8_t *data, unsigned id, uint32_t *bytes)
+{
+    uint32_t off = 0;
+    unsigned i;
+    for (i = 0; i < r->nh && i < 3u; i++) {
+        if (r->h[i].screen == id) {
+            *bytes = r->h[i].bytes;
+            return data + off;
+        }
+        off += r->h[i].bytes;
+    }
+    return NULL;
+}
+
+/* Every screen of `a` is byte for byte the same picture as in `b`. */
+static int same_pictures(const SplitRun *a, const uint8_t *da, const SplitRun *b, const uint8_t *db)
+{
+    unsigned i;
+    if (a->nh != b->nh || a->data_len != b->data_len) {
+        return 0;
+    }
+    for (i = 0; i < a->nh && i < 3u; i++) {
+        uint32_t na = 0;
+        uint32_t nb = 0;
+        const uint8_t *pa = pic_of(a, da, a->h[i].screen, &na);
+        const uint8_t *pb = pic_of(b, db, a->h[i].screen, &nb);
+        if (pa == NULL || pb == NULL || na != nb || memcmp(pa, pb, na) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int order_is(const SplitRun *r, unsigned a, unsigned b, unsigned c3)
+{
+    return r->nh >= 2u && r->h[0].screen == a && r->h[1].screen == b && (r->nh < 3u || r->h[2].screen == c3);
+}
+
+static int all_flag(const SplitRun *r, uint8_t flag)
+{
+    unsigned i;
+    for (i = 0; i < r->nh && i < 3u; i++) {
+        if ((r->h[i].flags & flag) == 0u) {
+            return 0;
+        }
+    }
+    return r->nh > 0u;
+}
+
+static void test_split_groups(void)
+{
+    SplitRun whole7, r;
+    SplitRun whole3;
+    SplitRun whole5;
+    SplitRun whole6;
+    /* the baselines: plenty of room, whole, ascending headers */
+    whole7 = split_run(7, 1, 0u, 0, g_pic[0]);
+    expect(whole7.ok && whole7.nh == 3u && order_is(&whole7, 0, 1, 2) && !all_flag(&whole7, SHOT_F_SPLIT) && whole7.gap == 0u &&
+               whole7.data_len == 537600u, "mask 7, 3D, plenty free: whole, headers ascending, the captures in one instant");
+    expect(whole7.h[0].flags & SHOT_F_3D, "mask 7: the top is flagged 3D");
+    /* mask 7: free fits the eyes together but not all three: one group of two, then the bottom */
+    r = split_run(7, 1, 384000u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && !all_flag(&r, SHOT_F_STRIP), "mask 7, room for the eyes together: split");
+    expect(order_is(&r, 0, 2, 1), "mask 7, pair: headers in capture order left, right, bottom, no screen twice");
+    expect(r.takes == 1u && r.arena_last == 384000u, "mask 7, pair: one arena holding both eyes");
+    expect(r.gap >= 2000u && r.gap < 2050u, "mask 7, pair: the gap before the bottom is the send of the eyes (2000 ms at 192,000 B/s)");
+    expect(g_copy_ms[0] == g_copy_ms[23], "mask 7, pair: the two eyes (24 copies) are one instant");
+    expect(same_pictures(&r, g_pic[1], &whole7, g_pic[0]), "mask 7, pair: pictures byte-equal to whole");
+    /* the pair does not fit, one screen does: left, right, bottom, one at a time */
+    r = split_run(7, 1, 383999u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && order_is(&r, 0, 2, 1), "mask 7, one byte short for the pair: split, left, right, bottom");
+    expect(r.takes == 1u && r.arena_last == 192000u, "mask 7, singles: one arena of the largest screen");
+    expect(r.gap >= 1000u && r.gap < 1050u, "mask 7, singles: the gap is one screen's send");
+    expect(same_pictures(&r, g_pic[1], &whole7, g_pic[0]), "mask 7, singles: pictures byte-equal to whole");
+    r = split_run(7, 1, 192000u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && r.arena_last == 192000u, "mask 7, room for one screen only: still split");
+    /* not even one screen: strip, ascending, same pictures */
+    r = split_run(7, 1, 191999u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_STRIP) && order_is(&r, 0, 1, 2) && r.takes == 0u, "mask 7, no screen fits: strip, headers ascending");
+    expect(same_pictures(&r, g_pic[1], &whole7, g_pic[0]), "mask 7, strip: pictures byte-equal to whole");
+    /* the pair arena refused: one screen at a time next */
+    r = split_run(7, 1, 384000u, 1, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && r.takes == 2u && r.arena_last == 192000u && order_is(&r, 0, 2, 1),
+           "mask 7, the pair arena refused: the singles are tried next");
+    r = split_run(7, 1, 537600u, 2, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && r.takes == 3u && order_is(&r, 0, 2, 1), "mask 7, whole refused, pair refused: singles");
+    r = split_run(7, 1, 537600u, 3, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_STRIP) && r.takes == 3u && order_is(&r, 0, 1, 2), "mask 7, all three refused: strip");
+    /* mask 3 (two screens, 2D): the smaller screen first */
+    whole3 = split_run(3, 0, 0u, 0, g_pic[0]);
+    expect(whole3.ok && order_is(&whole3, 0, 1, 0) && whole3.nh == 2u && whole3.data_len == 345600u, "mask 3: whole, top then bottom");
+    r = split_run(3, 0, 345599u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && r.nh == 2u && r.h[0].screen == 1u && r.h[1].screen == 0u,
+           "mask 3, one byte short: split, the bottom (the smaller) first");
+    expect(r.takes == 1u && r.arena_last == 192000u && r.gap >= 800u && r.gap < 850u,
+           "mask 3, split: the arena of the larger screen, and the gap is the bottom's send (800 ms)");
+    expect(same_pictures(&r, g_pic[1], &whole3, g_pic[0]), "mask 3, split: pictures byte-equal to whole");
+    r = split_run(3, 0, 191999u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_STRIP) && r.h[0].screen == 0u && r.h[1].screen == 1u, "mask 3, nothing fits: strip, ascending");
+    /* mask 5 (top and right eye) and mask 6 (bottom and right eye) */
+    whole5 = split_run(5, 1, 0u, 0, g_pic[0]);
+    expect(whole5.ok && whole5.nh == 2u && order_is(&whole5, 0, 2, 0), "mask 5: whole, left then right");
+    r = split_run(5, 1, 383999u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && r.nh == 2u && r.h[0].screen == 0u && r.h[1].screen == 2u && r.arena_last == 192000u,
+           "mask 5, short: split, left then right (a tie keeps the order)");
+    expect(same_pictures(&r, g_pic[1], &whole5, g_pic[0]), "mask 5, split: pictures byte-equal to whole");
+    whole6 = split_run(6, 1, 0u, 0, g_pic[0]);
+    expect(whole6.ok && whole6.nh == 2u && order_is(&whole6, 1, 2, 0), "mask 6: whole, bottom then right");
+    r = split_run(6, 1, 345599u, 0, g_pic[1]);
+    expect(r.ok && all_flag(&r, SHOT_F_SPLIT) && r.nh == 2u && r.h[0].screen == 1u && r.h[1].screen == 2u,
+           "mask 6, short: split, the bottom (the smaller) first, then the right eye");
+    expect(same_pictures(&r, g_pic[1], &whole6, g_pic[0]), "mask 6, split: pictures byte-equal to whole");
+    /* the right eye never asked for: mask 3 on a 3D top sends the left eye only, as before */
+    r = split_run(3, 1, 345599u, 0, g_pic[1]);
+    expect(r.ok && r.nh == 2u && r.data_len == 345600u && r.h[0].screen == 1u, "a 3D top without the right eye asked: two screens, the bottom first in split");
+    /* the order does not depend on the levers: s1 (64 KB frames) */
+    world_levers(LEVER_S1, 0);
+    px.regs[0].fmt = 2u | 0x20u;
+    (void)px_fake_paint(0);
+    px.free_bytes[PLAT_REGION_SYSTEM] = 1024u * 1024u + 384000u;
+    {
+        Col c = do_shot(7, SHOT_END_HASH);
+        expect(c.ends == 1 && hash_ok(&c) && c.data_len == 537600u && c.max_data == 65536u && c.ok[0] == 0u && c.ok[SHOT_HDR_LEN] == 2u &&
+                   c.ok[2u * SHOT_HDR_LEN] == 1u, "lever s1: the pair groups keep their order");
+    }
+}
+
 /* ---- the record, the hold -------------------------------------------------------------------------------------- */
 
 static uint32_t g_hold_seen;
@@ -906,6 +1109,7 @@ int main(void)
     test_burst_refusals();
     stop_cases();
     test_cap();
+    test_split_groups();
     test_record_and_hold();
     test_latency();
 #endif

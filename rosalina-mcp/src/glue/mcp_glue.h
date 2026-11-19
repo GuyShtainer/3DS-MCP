@@ -66,7 +66,15 @@ u32 McpNet_BadSockets(void); /* sockets closed because O_NONBLOCK did not set (n
 /* ---- mcp_mem.c ---- */
 #define MCP_FLOOR_DEFAULT 0x800000u /* PLAN 2.4: 8 MB, a build constant; mcp.ini may only raise it */
 #define MCP_SOC_BLOCK 0x60000u      /* the socket block miniSocInit takes */
-enum { MCP_ARENA_JOB = 0, MCP_ARENA_STREAM_OUT, MCP_ARENA_STREAM_SNAP, MCP_ARENA_SHOT, MCP_ARENA_COUNT };
+/* PLAN 2.4 (G1 rev4): the total-held cap is a value the core reads (CmdCtx.held_cap; 0 = none, the default); the applet room
+ * is the most the long holds (job, stream output, stream snapshot) may add up to, a measured margin under what H1a-8 left
+ * with the browser open (1,372,160 B less 60 KB). Only a shot goes above it, and only for its own send. */
+#ifndef MCP_HELD_CAP
+#define MCP_HELD_CAP 0u
+#endif
+#define MCP_APPLET_ROOM 0x140000u /* 1,310,720 B */
+#define MCP_BURST_FALLBACK 1075200u /* a burst arena that cannot be mapped at its own address uses the shot arena up to this */
+enum { MCP_ARENA_JOB = 0, MCP_ARENA_STREAM_OUT, MCP_ARENA_STREAM_SNAP, MCP_ARENA_SHOT, MCP_ARENA_BURST, MCP_ARENA_COUNT };
 void McpMem_Init(void);
 void McpMem_SetFloor(u32 bytes);
 u32 McpMem_Floor(void);
@@ -74,6 +82,13 @@ bool McpMem_SocFloorOk(void); /* free SYSTEM >= floor + socket block (or the blo
 void *McpMem_Take(unsigned which, u32 bytes); /* NULL when refused */
 void McpMem_Give(unsigned which);
 void McpMem_GiveAll(void);
+void McpMem_SetHeldCap(u32 bytes); /* 0 = no cap beyond the floor; counts every arena, the debug hold and the shot included */
+u32 McpMem_HeldTotal(void);        /* bytes held in all arenas, whole 4096-byte pages: CmdCtx.held_total */
+/* CmdCtx.burst_take / burst_give: the burst arena at its own address (VA 0x0E800000), or the shot arena up to
+ * MCP_BURST_FALLBACK bytes when that cannot be mapped. Taken only when nothing else is held, outside the cap and the room;
+ * while it is held no other arena is taken. NULL when refused. */
+uint8_t *McpMem_BurstTake(size_t bytes);
+void McpMem_BurstGive(uint8_t *p);
 #ifdef MCP_DEBUG
 bool McpMem_DebugHoldToggle(void); /* debug switch: hold the job, stream and snapshot arenas (960 KB); true = held now */
 #endif

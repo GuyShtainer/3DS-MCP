@@ -68,11 +68,26 @@ int shot_range_ok(uint64_t pa, uint64_t len);
 int shot_geom(unsigned screen, const PlatFbRegs *r, ShotGeom *g);
 
 /* The arena choice as a pure function of "free bytes, floor, menu open" (PLAN 2.4). WHOLE: one arena for every screen
- * asked for (total bytes); SPLIT: one arena for the largest screen, one screen at a time; STRIP: no arena. An arena is
+ * asked for (total bytes); SPLIT: one arena for the largest group, one group at a time; STRIP: no arena. An arena is
  * taken only when free - bytes stays at or above floor, and never while the menu is open. best caps the answer (after a
  * refused arena the caller asks again with the next mode). */
 ShotMode shot_choose(uint64_t free_bytes, uint64_t floor_bytes, int menu_open, uint64_t total, uint64_t largest,
                      ShotMode best);
+
+/* The same ladder with the two eyes as one group (S1-2, PLAN 2.4 rev4). WHOLE: every screen in one take. PAIR: the arena
+ * holds the left and right eye together (pair_largest = the larger of that pair and the other screen; 0 = there is no pair
+ * to take, or it is no smaller than WHOLE), so the stereo pair is one instant. SINGLE: one screen at a time (largest = the
+ * biggest one). STRIP: no arena. best is the first rung the caller may still use (after a refused arena, the next one). */
+typedef enum { SHOT_RUNG_WHOLE = 0, SHOT_RUNG_PAIR = 1, SHOT_RUNG_SINGLE = 2, SHOT_RUNG_STRIP = 3 } ShotRung;
+ShotRung shot_choose_rung(uint64_t free_bytes, uint64_t floor_bytes, int menu_open, uint64_t total, uint64_t pair_largest,
+                          uint64_t largest, ShotRung best);
+
+/* The order and the groups of a split shot (S1-2). g[0..n) are the screens in ascending id (top 0, bottom 1, right 2). They
+ * are reordered in place to capture order: three screens go left, right, bottom; two go the smaller first (a tie keeps
+ * the order given); one stays. gsz[] gets the screens per group and the return value is the number of groups: with pair
+ * set and three screens the eyes are one group of two, then the bottom; otherwise every screen is its own group. The
+ * headers then come in this order (PROTOCOL.md v3.6: in split any order, no screen twice; whole and strip ascend). */
+unsigned shot_split_layout(ShotGeom *g, unsigned n, int pair, uint8_t gsz[3]);
 
 int shot_hdr_encode(uint8_t out[SHOT_HDR_LEN], const ShotHdr *h);
 int shot_hdr_decode(const uint8_t in[SHOT_HDR_LEN], ShotHdr *h);

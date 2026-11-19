@@ -1,5 +1,5 @@
 diff --git a/sysmodules/rosalina/include/minisoc.h b/sysmodules/rosalina/include/minisoc.h
-index c735171..2534488 100644
+index c735171..5b61d81 100644
 --- a/sysmodules/rosalina/include/minisoc.h
 +++ b/sysmodules/rosalina/include/minisoc.h
 @@ -30,6 +30,11 @@ Result miniSocExit(void);
@@ -14,22 +14,54 @@ index c735171..2534488 100644
  int socSocket(int domain, int type, int protocol);
  int socBind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
  int socListen(int sockfd, int max_connections);
-@@ -37,6 +42,7 @@ int socAccept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+@@ -37,6 +42,10 @@ int socAccept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
  int socConnect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
  int socPoll(struct pollfd *fds, nfds_t nfds, int timeout);
  int socSetsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
 +int socFcntl(int sockfd, int cmd, int arg);
++// Rosalina-MCP (patch P10): the stock calls' bodies, returning the soc's own code (negative errno, -EAGAIN for would-block)
++int socSetsockoptCode(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
++ssize_t socSendCode(int sockfd, const void *buf, size_t len, int flags);
  int socClose(int sockfd);
  long socGethostid(void);
  
 diff --git a/sysmodules/rosalina/source/minisoc.c b/sysmodules/rosalina/source/minisoc.c
-index b763d1d..b0f7456 100644
+index b763d1d..ca72433 100644
 --- a/sysmodules/rosalina/source/minisoc.c
 +++ b/sysmodules/rosalina/source/minisoc.c
-@@ -503,6 +503,35 @@ int socSetsockopt(int sockfd, int level, int optname, const void *optval, sockle
+@@ -503,6 +503,64 @@ int socSetsockopt(int sockfd, int level, int optname, const void *optval, sockle
      return ret;
  }
  
++// Rosalina-MCP (patch P10): the body of socSetsockopt, but the result is the call's own: 0 on success, the converted soc
++// error (a negative errno) when the call failed, and the kernel Result of a failed svcSendSyncRequest as is (always below
++// -4095, so it never looks like an errno). The stock call drops the code and returns -1.
++int socSetsockoptCode(int sockfd, int level, int optname, const void *optval, socklen_t optlen)
++{
++    int ret = 0;
++    u32 *cmdbuf = getThreadCommandBuffer();
++
++    cmdbuf[0] = IPC_MakeHeader(0x12,4,4); // 0x120104
++    cmdbuf[1] = (u32)sockfd;
++    cmdbuf[2] = (u32)level;
++    cmdbuf[3] = (u32)optname;
++    cmdbuf[4] = (u32)optlen;
++    cmdbuf[5] = IPC_Desc_CurProcessId();
++    cmdbuf[7] = IPC_Desc_StaticBuffer(optlen,9);
++    cmdbuf[8] = (u32)optval;
++
++    ret = svcSendSyncRequest(miniSocHandle);
++    if(ret != 0) {
++        return ret;
++    }
++
++    ret = (int)cmdbuf[1];
++    if(ret == 0)
++        ret = _net_convert_error(cmdbuf[2]);
++
++    return ret;
++}
++
 +// Rosalina-MCP (patch P10): soc:U fcntl, modelled on libctru soc_fcntl.c. cmd and arg are the soc's own values
 +// (MINISOC_F_GETFL, MINISOC_F_SETFL, MINISOC_O_NONBLOCK in minisoc.h), not newlib's. No handle, no allocation.
 +int socFcntl(int sockfd, int cmd, int arg)
@@ -62,3 +94,50 @@ index b763d1d..b0f7456 100644
  long socGethostid(void)
  {
      int ret = 0;
+@@ -762,3 +820,46 @@ ssize_t socSendto(int sockfd, const void *buf, size_t len, int flags, const stru
+         return _socuipc_cmda(sockfd, buf, len, flags, dest_addr, addrlen);
+     return _socuipc_cmd9(sockfd, buf, len, flags, dest_addr, addrlen);
+ }
++
++// Rosalina-MCP (patch P10): the body of socSendto with no address (_socuipc_cmda under 0x2000 bytes, _socuipc_cmd9 from
++// 0x2000), returning the call's own result: the bytes sent (0 or more), the converted soc error (a negative errno,
++// -EAGAIN for would-block) when the call failed, and the kernel Result of a failed svcSendSyncRequest as is (always below
++// -4095). The stock send turns every failure into -1, would-block included.
++ssize_t socSendCode(int sockfd, const void *buf, size_t len, int flags)
++{
++    int ret = 0;
++    u32 *cmdbuf = getThreadCommandBuffer();
++    u8 tmpaddr[0x1c];
++
++    memset(tmpaddr, 0, 0x1c);
++
++    if(len < 0x2000) {
++        cmdbuf[0] = IPC_MakeHeader(0xA,4,6); // 0xA0106
++        cmdbuf[7] = IPC_Desc_StaticBuffer(len,2);
++        cmdbuf[8] = (u32)buf;
++        cmdbuf[9] = IPC_Desc_StaticBuffer(0,1);
++        cmdbuf[10] = (u32)tmpaddr;
++    } else {
++        cmdbuf[0] = IPC_MakeHeader(0x9,4,6); // 0x90106
++        cmdbuf[7] = IPC_Desc_StaticBuffer(0,1);
++        cmdbuf[8] = (u32)tmpaddr;
++        cmdbuf[9] = IPC_Desc_Buffer(len,IPC_BUFFER_R);
++        cmdbuf[10] = (u32)buf;
++    }
++    cmdbuf[1] = (u32)sockfd;
++    cmdbuf[2] = (u32)len;
++    cmdbuf[3] = (u32)flags;
++    cmdbuf[4] = 0;
++    cmdbuf[5] = IPC_Desc_CurProcessId();
++
++    ret = svcSendSyncRequest(miniSocHandle);
++    if(ret != 0) {
++        return ret;
++    }
++
++    ret = (int)cmdbuf[1];
++    if(ret == 0)
++        ret = _net_convert_error(cmdbuf[2]);
++
++    return ret;
++}

@@ -213,6 +213,13 @@ static void start_link(void)
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
     g_cmd.auto_worker = 0; /* this thread is the worker */
+    g_cmd.held_cap = MCP_HELD_CAP; /* PLAN 2.4: 0 = no cap beyond the floor; the ledger in mcp_mem.c applies it */
+    McpMem_SetHeldCap(g_cmd.held_cap);
+    g_cmd.held_total = McpMem_HeldTotal; /* the timing record's held_at_take */
+#ifdef MCP_DEBUG
+    g_cmd.burst_take = McpMem_BurstTake; /* SELFTEST 9 (a release build leaves them NULL: UNSUPPORTED until the burst tool) */
+    g_cmd.burst_give = McpMem_BurstGive;
+#endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
         Result r = McpNet_Start(LINK_PORT);
