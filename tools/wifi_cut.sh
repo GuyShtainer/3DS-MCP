@@ -42,7 +42,10 @@ if [ "${1:-}" = "--child" ]; then   # the detached half: $2 device, $3 seconds, 
   done_all() { rc=0; turn_on || rc=1; rm -rf "${lock:?}"; return "$rc"; }
   trap 'exit 1' HUP INT TERM
   trap done_all EXIT
-  networksetup -setairportpower "$dev" off
+  if ! networksetup -setairportpower "$dev" off; then   # logged first: the restore tries below are for a radio that may never have gone off
+    echo "$(date '+%Y-%m-%d %H:%M:%S') wifi_cut: turning Wi-Fi $dev OFF failed; it may still be on (the restore below runs anyway)" >>"$log"
+    exit 1
+  fi
   sleep "$secs"
   exit 0
 fi
@@ -67,17 +70,31 @@ if [ -z "$dev" ]; then
 fi
 case "$dev" in *[!A-Za-z0-9]*) echo "wifi_cut: odd device name" >&2; exit 2 ;; esac
 
-# One cut at a time. A lock whose pid is gone is stale and is taken over.
-lock_held() {
-  [ -d "$lock" ] || return 1
+# One cut at a time. The lock is one bare mkdir (atomic), taken before anything else is read, so two starts at the same
+# moment cannot both pass. A lock that exists is refused unless its pid is dead (stale): then it is removed and the mkdir
+# is tried once more. A lock with no pid yet is a start in progress: refused.
+owned=0
+# shellcheck disable=SC2329  # run by the EXIT trap below
+release() { if [ "$owned" -eq 1 ]; then rm -rf "${lock:?}"; fi; }
+trap release EXIT
+trap 'exit 1' HUP INT TERM
+if ! mkdir "$lock" 2>/dev/null; then
   pid=$(cat "$lock/pid" 2>/dev/null) || pid=""
-  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-  kill -0 "$pid" 2>/dev/null
-}
-if lock_held; then
-  echo "wifi_cut: another cut is running (lock $lock, pid $(cat "$lock/pid")); refusing" >&2
-  exit 2
+  case "$pid" in
+    *[!0-9]*) pid="" ;;
+  esac
+  if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then
+    echo "wifi_cut: another cut is running (lock $lock, pid ${pid:-unknown}); refusing" >&2
+    exit 2
+  fi
+  rm -rf "${lock:?}"
+  if ! mkdir "$lock" 2>/dev/null; then
+    echo "wifi_cut: another cut is running (lock $lock taken at the same moment); refusing" >&2
+    exit 2
+  fi
 fi
+owned=1
+echo "$$" >"$lock/pid"
 
 # Read the state first: only a Wi-Fi that is on is cut and turned on again.
 state=$(networksetup -getairportpower "$dev" 2>/dev/null) || state=""
@@ -103,8 +120,6 @@ if [ "$was" = off ]; then
   exit 0
 fi
 
-if ! { rm -rf "${lock:?}" && mkdir "$lock"; } 2>/dev/null; then echo "wifi_cut: cannot take the lock $lock" >&2; exit 2; fi
-echo "$$" >"$lock/pid"
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 # shellcheck disable=SC2094  # the log is only appended to; the child takes its name as an argument
 if command -v perl >/dev/null 2>&1; then   # own process group: a kill -9 of the caller's group does not reach the child
@@ -113,4 +128,5 @@ else
   nohup sh "$self" --child "$dev" "$secs" "$log" >/dev/null 2>>"$log" </dev/null &
 fi
 echo "$!" >"$lock/pid"
+owned=0   # the child owns the lock now and removes it when it ends
 echo "wifi_cut: Wi-Fi $dev goes off for $secs s and comes back on its own (child pid $!); a failed restore is logged to $log"
