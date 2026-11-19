@@ -29,8 +29,9 @@
  *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
  *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
- * Not yet (they need the file or AM commands of M6/M7): drop with half a buffer received, fail a write, AM error at finish,
- * power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
+ *     --fs-fail-write-at <n> the SD write that crosses byte n of the bytes written since the start fails with IO
+ *     --fs-drop-at <n>       close the connection after n DATA bytes (parsed; it acts only once session.c routes DATA to cmd_fs_data)
+ * Not yet (they need the AM commands of M7): AM error at finish, power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
  * refuses (plat_mem.c). Set MCP_SELFTEST to build the SELFTEST fake jobs the long-job switches use.
  * Up to four sockets at once, all through session_open / session_wipe like the console glue (N5): three authenticated
  * roles, a fourth connection answered BUSY, a pre-auth connection evicted to make room (S4), an older holder of a role
@@ -81,6 +82,8 @@ typedef struct {
     unsigned stream_load;  /* ms added to every measured encode time (an overloaded encoder) */
     size_t fs_arena;   /* M6a: the file commands' block arena (0 = default 512 KiB) */
     int no_write;      /* M6a: allow_write off */
+    long long fs_fail_write_at; /* M6a: the SD write that crosses this byte fails with IO (-1 = never) */
+    long long fs_drop_at;       /* M6a: close the connection after this many DATA bytes (-1 = never); inert until DATA is routed */
 } Opts;
 
 static CmdCtx g_cmd;
@@ -192,6 +195,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
     o->cut_after = -1;
     o->stream_still = -1;
     o->stream_stall = -1;
+    o->fs_fail_write_at = -1;
+    o->fs_drop_at = -1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -226,6 +231,12 @@ static int parse_opts(int argc, char **argv, Opts *o)
             i++;
         } else if (strcmp(a, "--stream-load") == 0) {
             o->stream_load = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--fs-fail-write-at") == 0) {
+            o->fs_fail_write_at = strtoll(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--fs-drop-at") == 0) {
+            o->fs_drop_at = strtoll(v, NULL, 10);
             i++;
         } else if (strcmp(a, "--fs-arena") == 0) {
             o->fs_arena = (size_t)strtoul(v, NULL, 10);
@@ -334,6 +345,7 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     cmd_fs_init(&g_cmd, &g_fs, g_fs_arena, (o->fs_arena != 0u && o->fs_arena <= sizeof g_fs_arena) ? o->fs_arena : 512u * 1024u,
                 !o->no_write);
     (void)cmd_fs_grants_load(&g_cmd);
+    plat_mem_fail_write_at(o->fs_fail_write_at);
     g_stalling = 0;
     if (o->stream) {
         g_stream_buf_used = 0;

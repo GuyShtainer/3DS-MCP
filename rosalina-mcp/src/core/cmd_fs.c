@@ -12,7 +12,7 @@
  * entry is released. The entry and the request are tied by CmdPend.order (= FsReq.order).
  *
  * A transfer (FsXfer) outlives the command that began it: FS_WRITE_BEGIN and FS_READ answer OK with `post` set; once the OK is
- * delivered cmd_post_fs turns the transfer OPEN and the bytes flow (cmd_fs_data / cmd_fs_pull on the net side, cmd_fs_pump on
+ * delivered cmd_fs_delivered (mcp_net) turns the transfer OPEN and the bytes flow (cmd_fs_data / cmd_fs_pull on the net side, cmd_fs_pump on
  * the worker's side). If the OK never reaches the Mac the transfer is dropped as if the connection had ended.
  */
 #include "cmd_fs.h"
@@ -315,6 +315,16 @@ int cmd_fs_grants_load(CmdCtx *c)
     if (!bad && grants_parse(fs->small, got, &fs->gtmp) != 0) {
         bad = 1;
     }
+    if (!bad) { /* the GRANT_LIST reply must fit one frame (B3): a longer list is a damaged file */
+        size_t total = 1u;
+        unsigned k;
+        for (k = 0; k < fs->gtmp.count && k < LISTS_MAX_GRANTS; k++) {
+            total += 2u + strlen(fs->gtmp.path[k]);
+        }
+        if (total > FS_RES_CAP) {
+            bad = 1;
+        }
+    }
     if (bad) {
         memset(&fs->gtmp, 0, sizeof fs->gtmp);
     }
@@ -323,6 +333,16 @@ int cmd_fs_grants_load(CmdCtx *c)
     sync_pg(fs);
     plat_unlock();
     return bad ? -1 : (int)fs->gl.count;
+}
+
+void cmd_fs_set_allow_write(CmdCtx *c, int on)
+{
+    if (c == NULL || c->fs == NULL) {
+        return;
+    }
+    plat_lock();
+    c->fs->allow_write = on ? 1 : 0;
+    plat_unlock();
 }
 
 unsigned cmd_fs_grant_count(const CmdCtx *c)
@@ -413,6 +433,14 @@ static void unclaim_req(CmdFs *fs, uint32_t order)
     plat_unlock();
 }
 
+/* Free the request slot at once (a bad frame, a refusal), under the lock. */
+static void drop_req(CmdFs *fs)
+{
+    plat_lock();
+    fs->req_state = 0;
+    plat_unlock();
+}
+
 /* Queue the staged request: with an op id (has_op) or without. xkind != XK_NONE also claims the transfer slot. */
 static int queue_req(Session *s, const ProtoHeader *h, const uint8_t *payload, int has_op, uint8_t jkind, int xkind)
 {
@@ -441,7 +469,7 @@ static int queue_req(Session *s, const ProtoHeader *h, const uint8_t *payload, i
     }
     plat_unlock();
     if (busy) {
-        fs->req_state = 0;
+        drop_req(fs);
         return refuse(s, MCP_E_BUSY, 0u);
     }
     rc = has_op ? cmd_s_accept_q(s, h, payload, jkind, 0u, 0u, &queued) : cmd_w_accept(s, h, jkind, 0u, 0u, &queued);
@@ -516,6 +544,7 @@ static int dispatch_grant_list(Session *s, const ProtoHeader *h)
     CmdFs *fs = s->cmd->fs;
     size_t at = 1u;
     unsigned i;
+    int overflow = 0;
     if (h->len != 0u) {
         return bad_frame(s, h);
     }
@@ -523,11 +552,18 @@ static int dispatch_grant_list(Session *s, const ProtoHeader *h)
     fs->gbuf[0] = (uint8_t)fs->gl.count;
     for (i = 0; i < fs->gl.count && i < LISTS_MAX_GRANTS; i++) {
         size_t n = strlen(fs->gl.path[i]);
+        if (at + 2u + n > sizeof fs->gbuf) {
+            overflow = 1;
+            break;
+        }
         wr_u16(fs->gbuf + at, (uint16_t)n);
         memcpy(fs->gbuf + at + 2u, fs->gl.path[i], n);
         at += 2u + n;
     }
     plat_unlock();
+    if (overflow) {
+        return refuse(s, MCP_E_IO, 0u);
+    }
     return (session_ok(s, fs->gbuf, at) != 0) ? 1 : 0;
 }
 
@@ -564,8 +600,7 @@ static int dispatch_grant_add(Session *s, const ProtoHeader *h, const uint8_t *p
         return (h->len < 18u) ? bad_frame(s, h) : refuse(s, MCP_E_BUSY, 0u);
     }
     if (rd_str(pl, h->len, &pos, fs->req.a) != 0 || pos != h->len) {
-        unclaim_req(fs, 0u);
-        fs->req_state = 0;
+        drop_req(fs);
         return bad_frame(s, h);
     }
     plat_lock();
@@ -583,9 +618,7 @@ static int dispatch_grant_add(Session *s, const ProtoHeader *h, const uint8_t *p
     }
     plat_unlock();
     if (err != 0u) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return refuse(s, err, det);
     }
     return queue_req(s, h, pl, 1, JOB_OTHER, XK_NONE);
@@ -604,9 +637,7 @@ static int dispatch_grant_revoke(Session *s, const ProtoHeader *h, const uint8_t
     }
     fs->req.flags = h->flags;
     if (!all && (rd_str(pl, h->len, &pos, fs->req.a) != 0 || pos != h->len)) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return bad_frame(s, h);
     }
     return queue_req(s, h, pl, 1, JOB_OTHER, XK_NONE);
@@ -624,9 +655,7 @@ static int dispatch_read_side(Session *s, const ProtoHeader *h, const uint8_t *p
         return refuse(s, MCP_E_BUSY, 0u);
     }
     if (rd_str(pl, h->len, &pos, fs->req.a) != 0 || pos + need_extra != h->len) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return bad_frame(s, h);
     }
     if (h->type == CMD_T_FS_LIST) {
@@ -638,15 +667,11 @@ static int dispatch_read_side(Session *s, const ProtoHeader *h, const uint8_t *p
     }
     v = policy_may_read(fs->req.a);
     if (v != POLICY_OK) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return refuse(s, MCP_E_POLICY, (uint32_t)v);
     }
     if (h->type == CMD_T_FS_READ && fs->arena == NULL) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return refuse(s, MCP_E_LOW_MEMORY, 0u);
     }
     return queue_req(s, h, pl, 0, job_kind_of((uint8_t)h->type), xkind);
@@ -662,9 +687,7 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
         return (h->len < 18u + 8u + 32u) ? bad_frame(s, h) : refuse(s, MCP_E_BUSY, 0u);
     }
     if (rd_str(pl, h->len, &pos, fs->req.a) != 0 || pos + 8u + 32u != h->len) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return bad_frame(s, h);
     }
     fs->req.size = rd_u64(pl + pos);
@@ -682,9 +705,7 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
         err = MCP_E_LOW_MEMORY;
     }
     if (err != 0u) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return refuse(s, err, det);
     }
     return queue_req(s, h, pl, 1, JOB_WRITE, XK_WRITE);
@@ -705,9 +726,7 @@ static int dispatch_change(Session *s, const ProtoHeader *h, const uint8_t *pl)
     }
     if (rd_str(pl, h->len, &pos, fs->req.a) != 0 ||
         (h->type == CMD_T_FS_RENAME && rd_str(pl, h->len, &pos, fs->req.b) != 0) || pos != h->len) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return bad_frame(s, h);
     }
     if (h->type == CMD_T_FS_RENAME) {
@@ -716,9 +735,7 @@ static int dispatch_change(Session *s, const ProtoHeader *h, const uint8_t *pl)
         err = state_refusal(fs, (h->type == CMD_T_FS_MKDIR) ? PK_MKDIR : PK_DELETE, fs->req.a, &det);
     }
     if (err != 0u) {
-        plat_lock();
-        fs->req_state = 0;
-        plat_unlock();
+        drop_req(fs);
         return refuse(s, err, det);
     }
     return queue_req(s, h, pl, 1, JOB_OTHER, XK_NONE);
@@ -736,10 +753,12 @@ static int dispatch_write_end(Session *s, const ProtoHeader *h)
         return bad_frame(s, h);
     }
     plat_lock();
-    open = (x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == s->serial && !x->drop && !x->end_req && !x->fail);
-    if (open && x->recv != x->size) {
+    open = (x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == s->serial && !x->drop && !x->end_req);
+    if (open && x->fail == 0u && x->recv != x->size) {
         short_up = 1;
         x->drop = 1; /* the part file and the slot keep what was written; the Mac may resume */
+    } else if (open) {
+        x->end_req = 1; /* before the job is queued: the worker may run the moment it is (B2) */
     }
     plat_unlock();
     if (!open) {
@@ -750,9 +769,9 @@ static int dispatch_write_end(Session *s, const ProtoHeader *h)
         return 1;
     }
     rc = queue_plain(s, h, JOB_WRITE, &queued);
-    if (queued) {
+    if (!queued) {
         plat_lock();
-        x->end_req = 1;
+        x->end_req = 0;
         plat_unlock();
     }
     return rc;
@@ -763,6 +782,7 @@ static int dispatch_abort(Session *s, const ProtoHeader *h)
     CmdFs *fs = s->cmd->fs;
     int mine;
     int queued = 0;
+    int rc;
     if (h->len != 0u) {
         return bad_frame(s, h);
     }
@@ -775,7 +795,15 @@ static int dispatch_abort(Session *s, const ProtoHeader *h)
     if (!mine) {
         return (session_ok(s, NULL, 0u) != 0) ? 1 : 0; /* nothing of this connection's is in flight */
     }
-    return queue_plain(s, h, JOB_OTHER, &queued);
+    rc = queue_plain(s, h, JOB_OTHER, &queued);
+    if (!queued) {
+        plat_lock();
+        if (fs->x.owner == s->serial) {
+            fs->x.abort = 0;
+        }
+        plat_unlock();
+    }
+    return rc;
 }
 
 int cmd_fs_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
@@ -1117,6 +1145,12 @@ static void abort_write(CmdCtx *c)
     x_idle(c);
 }
 
+/* B4: the never-write list and allow_write are checked again at the time of each write (PLAN 6.3a). 0 = still allowed. */
+static unsigned write_still_allowed(CmdFs *fs, const FsXfer *x, uint32_t *det)
+{
+    return state_refusal(fs, PK_WRITE, x->path, det);
+}
+
 /* Write the next READY block (a whole half, or the file's last shorter one). 1 = wrote, 0 = none ready, -1 = the card failed
  * (x.fail is set). The hash is fed only after the write returned success. */
 static int write_one(CmdCtx *c)
@@ -1133,6 +1167,17 @@ static int write_one(CmdCtx *c)
     plat_unlock();
     if (n == 0u) {
         return 0;
+    }
+    {
+        uint32_t pdet = 0u;
+        unsigned pcode = write_still_allowed(fs, x, &pdet);
+        if (pcode != 0u) { /* a revoke or allow_write off: no further byte goes to the card (B4) */
+            plat_lock();
+            x->fail = pcode;
+            x->fail_detail = pdet;
+            plat_unlock();
+            return -1;
+        }
     }
     rc = plat_fs_write(x->f, x->done, src, n);
     if (rc != PLAT_OK) {
@@ -1257,7 +1302,9 @@ int cmd_fs_pump(CmdCtx *c)
 
 /* ---- the worker: FS_WRITE_BEGIN --------------------------------------------------------------------------------------- */
 
-/* The newest `begin` line of another FS_WRITE_BEGIN for this path: does it name this size and hash? 0 = no such line (or the
+/* Only the current journal file is read, so after a rollover this finds no line and the resume restarts from 0: conservative
+ * and correct (N7).
+ * The newest `begin` line of another FS_WRITE_BEGIN for this path: does it name this size and hash? 0 = no such line (or the
  * journal cannot be read), 1 = it matches, -1 = it names another size or hash. */
 static int journal_begin_matches(CmdCtx *c, const CmdPend *p, const char *path, uint64_t size, const uint8_t sha[32])
 {
@@ -1369,9 +1416,16 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
         plat_err(p, rc);
         return 0;
     }
-    if (resume && rc == PLAT_OK && !ps.is_dir) {
+    if (resume && rc == PLAT_OK && !ps.is_dir && ps.size > r->size) {
+        rc = plat_fs_delete(part); /* longer than the declared size: stale or damaged, start at 0 (S1) */
+        if (rc != PLAT_OK && rc != PLAT_E_NOENT) {
+            plat_err(p, rc);
+            return 0;
+        }
+        fs->slot.valid = 0;
+    } else if (resume && rc == PLAT_OK && !ps.is_dir) {
         slot_hit = fs->slot.valid && path_eq(fs->slot.path, r->a) && fs->slot.size == r->size &&
-                   memcmp(fs->slot.sha, r->sha, 32u) == 0 && ps.size >= fs->slot.n;
+                   memcmp(fs->slot.sha, r->sha, 32u) == 0 && ps.size >= fs->slot.n && fs->slot.n <= r->size;
         if (slot_hit) {
             mode = 1;
             n0 = fs->slot.n;
@@ -1466,8 +1520,24 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
     ok = (x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == p->owner && p->owner != 0u && !x->drop && !x->abort &&
           x->end_req && x->recv == x->size);
     plat_unlock();
-    if (!ok) {
+    if (!ok && !(x->fail != 0u && x->state == XS_OPEN && x->kind == XK_WRITE && x->owner == p->owner && p->owner != 0u &&
+                 !x->drop && !x->abort && x->end_req)) {
         cmd_pend_err(p, MCP_E_NOT_FOUND, 1u);
+        return 0;
+    }
+    if (x->fail == 0u) {
+        uint32_t pdet = 0u;
+        unsigned pcode = write_still_allowed(fs, x, &pdet);
+        if (pcode != 0u) {
+            plat_lock();
+            x->fail = pcode;
+            x->fail_detail = pdet;
+            plat_unlock();
+        }
+    }
+    if (x->fail != 0u) { /* refused by the policy, or the card failed earlier: the part file and the slot are kept */
+        cmd_pend_err(p, x->fail, x->fail_detail);
+        drop_write(c, 1);
         return 0;
     }
     do { /* every byte is in the halves (recv == size): write what is left, whole blocks and the last shorter one */
@@ -1507,7 +1577,9 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
     op.secs = plat_clock_secs2000();
     if (c->journal != NULL) {
         rc = fsseq_file_replace(c->journal, &op, x->path, (uint32_t)x->size, x->sha);
-    } else { /* quick tests without a journal: the same two steps without the lines */
+    }
+#ifdef MCP_HOST_TEST
+    else { /* quick tests without a journal: the same two steps without the lines */
         rc = plat_fs_delete(x->path);
         if (rc == PLAT_OK || rc == PLAT_E_NOENT) {
             rc = (plat_fs_rename(x->part, x->path) == PLAT_OK) ? FSSEQ_OK : FSSEQ_E_IO;
@@ -1515,6 +1587,11 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
             rc = FSSEQ_E_IO;
         }
     }
+#else
+    else {
+        rc = FSSEQ_E_JOURNAL;
+    }
+#endif
     fs->lc_valid = 0;
     if (rc == FSSEQ_OK || rc == FSSEQ_DONE_UNLOGGED) {
         fs->slot.valid = 0;
@@ -1830,6 +1907,20 @@ static int exec_delete(CmdCtx *c, CmdPend *p)
         return 0;
     }
     rc = plat_fs_stat(r->a, &st);
+    if (rc == PLAT_E_NOENT && strlen(r->a) + sizeof FSSEQ_PART_SUFFIX - 1u <= PLAT_PATH_MAX) {
+        memcpy(part, r->a, strlen(r->a));
+        memcpy(part + strlen(r->a), FSSEQ_PART_SUFFIX, sizeof FSSEQ_PART_SUFFIX);
+        rc = plat_fs_delete(part); /* an orphan part file: its target never existed (S2) */
+        if (rc == PLAT_OK) {
+            if (fs->slot.valid && path_eq(fs->slot.path, r->a)) {
+                fs->slot.valid = 0;
+            }
+            fs->lc_valid = 0;
+            cmd_pend_ok(p, NULL, 0u);
+            return 0;
+        }
+        rc = PLAT_E_NOENT;
+    }
     if (rc != PLAT_OK) {
         plat_err(p, rc);
         return 0;
@@ -1900,6 +1991,15 @@ static int exec_rename(CmdCtx *c, CmdPend *p)
         return 0;
     }
     fs->lc_valid = 0;
+    if (strlen(r->a) + sizeof FSSEQ_PART_SUFFIX - 1u <= PLAT_PATH_MAX) { /* the old name's part file and slot go too (N2) */
+        char opart[PLAT_PATH_MAX + 1u];
+        memcpy(opart, r->a, strlen(r->a));
+        memcpy(opart + strlen(r->a), FSSEQ_PART_SUFFIX, sizeof FSSEQ_PART_SUFFIX);
+        (void)plat_fs_delete(opart);
+        if (fs->slot.valid && path_eq(fs->slot.path, r->a)) {
+            fs->slot.valid = 0;
+        }
+    }
     cmd_pend_ok(p, NULL, 0u);
     return 0;
 }
@@ -2077,7 +2177,29 @@ int cmd_exec_fs(CmdCtx *c, CmdPend *p)
     }
 }
 
-/* The OK of FS_WRITE_BEGIN / FS_READ reached the Mac: the transfer opens. */
+/* mcp_net, from cmd_deliver, right after the OK of FS_WRITE_BEGIN / FS_READ went out: the transfer opens NOW, because the Mac
+ * sends DATA (or FS_WRITE_END) as soon as it reads the OK and cmd_fs_data / cmd_fs_pull / dispatch_write_end run on this same
+ * thread next. Waiting for the worker's post step would leave a window where they see "not open" (B1). */
+void cmd_fs_delivered(CmdCtx *c, const CmdPend *p)
+{
+    FsXfer *x;
+    if (c == NULL || c->fs == NULL || p == NULL) {
+        return;
+    }
+    if (p->type != CMD_T_FS_WRITE_BEGIN && p->type != CMD_T_FS_READ) {
+        return;
+    }
+    x = &c->fs->x;
+    plat_lock();
+    if (x->state == XS_OPENING && x->order == p->order) {
+        x->state = XS_OPEN;
+        c->link.bulk_running = 1;
+    }
+    plat_unlock();
+}
+
+/* mcp_work, from run_post, after the OK was delivered (cmd_fs_delivered has already opened the transfer): only the case of a
+ * connection that ended before the post step, for a transfer still OPENING, is left. */
 void cmd_post_fs(CmdCtx *c, CmdPend *p)
 {
     FsXfer *x;

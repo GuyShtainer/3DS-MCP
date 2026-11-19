@@ -191,7 +191,14 @@ typedef struct CmdFs {
     unsigned last_fail; /* the ERR code of the last write the card failed (for the glue's reply) */
 } CmdFs;
 
-/* ---- the glue's calls ----------------------------------------------------------------------------------------------- */
+/* ---- the glue's calls ---
+ * Contract for the glue (S6). Threads: cmd_fs_data, cmd_fs_pull and cmd_fs_delivered run on mcp_net; cmd_fs_pump and
+ * cmd_fs_job_tick run on mcp_work. cmd_fs_data may take FEWER bytes than it was given: the glue keeps the rest of that DATA
+ * payload and stops reading the socket until a later call takes it (0 = the worker has to write a block first).
+ * CMD_FS_E_FAILED (cmd_fs_data) and PULL_FAIL (cmd_fs_pull) mean: send ERR with code cmd_fs_fail_code (IO, NO_SPACE, POLICY or
+ * PERM_OFF) and then close the transfer. CMD_FS_E_OVER means BAD_FRAME. CMD_FS_E_NONE is a DATA with no write open. */
+
+/* -------------------------------------------------------------------------------------------- */
 
 /* Zero the state and attach it to c (c->fs = fs). arena may be NULL. */
 void cmd_fs_init(struct CmdCtx *c, CmdFs *fs, uint8_t *arena, size_t arena_cap, int allow_write);
@@ -227,7 +234,10 @@ void cmd_fs_res_free(struct CmdCtx *c);
 void cmd_fs_req_free(struct CmdCtx *c, const struct CmdPend *p);
 void cmd_fs_line(const struct CmdCtx *c, const struct CmdPend *p, JournalLine *l);
 int cmd_exec_fs(struct CmdCtx *c, struct CmdPend *p);
+void cmd_fs_delivered(struct CmdCtx *c, const struct CmdPend *p); /* mcp_net, right after the OK of a BEGIN / READ was sent */
 void cmd_post_fs(struct CmdCtx *c, struct CmdPend *p);
+/* mcp_net or mcp_work: the user turned allow_write on or off (takes plat_lock). Off stops open uploads at the next block. */
+void cmd_fs_set_allow_write(struct CmdCtx *c, int on);
 void cmd_fs_undelivered(struct CmdCtx *c, struct CmdPend *p);
 void cmd_fs_job_tick(struct CmdCtx *c, struct CmdPend *p, int *finished);
 int cmd_fs_pump(struct CmdCtx *c);

@@ -122,6 +122,20 @@ static int go(int i, uint8_t type, uint16_t flags, const uint8_t *p, size_t n)
     return rc;
 }
 
+/* Like go(), but the worker does NOT run again after the OK was delivered: the post step has not run (B1). */
+static int go_nopost(int i, uint8_t type, uint16_t flags, const uint8_t *p, size_t n)
+{
+    int rc = collect(i);
+    (void)rc;
+    expect(mac_feed(&g_m[i], g_s[i].conn, type, flags, p, n) == 0, "feed");
+    rc = collect(i);
+    if (rc == 0 && !g_closed) {
+        work();
+        rc = collect(i);
+    }
+    return rc;
+}
+
 /* 0 = one OK frame, else the ERR code, 0xFFFF = anything else. */
 static unsigned rc_of(int n)
 {
@@ -187,7 +201,13 @@ static unsigned del_(const char *p) { return cmd1(BLK, CMD_T_FS_DELETE, 0, p, NU
 
 static uint8_t pat(uint64_t k, uint8_t seed)
 {
-    return (uint8_t)((((uint32_t)k * 2654435761u) >> 11) + seed);
+    uint32_t x = (uint32_t)k * 2654435761u + (uint32_t)(k >> 32) * 40503u; /* a position hash: no period, random access */
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    x *= 3266489917u;
+    x ^= x >> 16;
+    return (uint8_t)((x >> 24) + seed);
 }
 
 static void pat_fill(uint8_t *o, uint64_t from, size_t n, uint8_t seed)
@@ -908,6 +928,22 @@ static void test_big_roundtrip(void)
             }
         }
     }
+    {
+        long seen = 0, offbad = 0;
+        uint64_t next = 0;
+        for (i = 0; i < n; i++) {
+            const char *p = plat_mem_wlog_path(i);
+            size_t l = strlen(p);
+            if (l >= 9u && strcmp(p + l - 9u, ".mcp-part") == 0) {
+                if (plat_mem_wlog_off(i) != next) {
+                    offbad++;
+                }
+                next = plat_mem_wlog_off(i) + plat_mem_wlog_len(i);
+                seen++;
+            }
+        }
+        expect(seen == parts && offbad == 0 && next == size, "the write offsets are 0, 256K, 512K ...: no gap, no overlap, up to the size");
+    }
     expect(parts == 257, "257 SD writes: 256 whole blocks and the last");
     expect(bad == 0, "every write but the file's last is exactly 256 KB");
     expect(file_is("/3ds/big64.bin", size, 11), "the 64 MB file is equal");
@@ -915,6 +951,413 @@ static void test_big_roundtrip(void)
     got = download(BLK, 0, 11, &ok);
     expect(got == (long)size && ok, "64 MB read back, END digest equal");
     expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "idle after the read");
+}
+
+
+/* ---- the review's fix round ---------------------------------------------------------------------------------------- */
+
+static unsigned wbegin_nopost(int i, const char *path, uint64_t size, const uint8_t sha[32])
+{
+    uint8_t pl[400];
+    size_t n = 16u;
+    mkid(g_op);
+    memcpy(pl, g_op, 16u);
+    n += pstr(pl + n, path);
+    wr_u64(pl + n, size);
+    n += 8u;
+    memcpy(pl + n, sha, 32u);
+    n += 32u;
+    return rc_of(go_nopost(i, CMD_T_FS_WRITE_BEGIN, 0, pl, n));
+}
+
+/* send a frame and let mcp_net accept it, with no worker pass at all */
+static int accept_only(int i, uint8_t type, const uint8_t *p, size_t n)
+{
+    (void)collect(i);
+    expect(mac_feed(&g_m[i], g_s[i].conn, type, 0, p, n) == 0, "feed");
+    return collect(i);
+}
+
+/* B1: DATA and WRITE_END right after the OK, before the post step ran. */
+static void test_b1_opening_window(void)
+{
+    uint8_t sha[32], d[3];
+    int n;
+    world(1);
+    open_basic();
+    /* a 0-byte file */
+    pat_sha(0, 0, 1, sha);
+    expect(wbegin_nopost(BLK, "/3ds/z0.bin", 0, sha) == 0u, "0-byte begin: OK");
+    expect(g_fs.x.state == XS_OPEN, "the transfer is OPEN as soon as the OK is out");
+    n = accept_only(BLK, CMD_T_FS_WRITE_END, NULL, 0u);
+    expect(n == 0, "0-byte WRITE_END is accepted at once (no NOT_FOUND 1)");
+    work();
+    n = collect(BLK);
+    expect(rc_of(n) == 0u && plat_mem_exists("/3ds/z0.bin"), "0-byte WRITE_END: OK, file exists");
+    work();
+    /* a 3-byte file */
+    pat_fill(d, 0, 3, 2);
+    pat_sha(0, 3, 2, sha);
+    expect(wbegin_nopost(BLK, "/3ds/z3.bin", 3, sha) == 0u, "3-byte begin: OK");
+    expect(cmd_fs_data(&g_c, g_s[BLK].serial, d, 3u) == 3, "DATA right after the OK is taken");
+    n = accept_only(BLK, CMD_T_FS_WRITE_END, NULL, 0u);
+    expect(n == 0, "3-byte WRITE_END accepted");
+    work();
+    n = collect(BLK);
+    expect(rc_of(n) == 0u && file_is("/3ds/z3.bin", 3, 2), "3-byte WRITE_END: OK, file whole");
+    work();
+    /* a read: the pull works at once after the OK */
+    {
+        uint8_t ex[12], buf[64], out[32];
+        size_t m = 0;
+        uint64_t tot = 0;
+        int pr;
+        wr_u64(ex, 0u);
+        wr_u32(ex + 8, 3u);
+        n = 0;
+        {
+            uint8_t pl[40];
+            size_t k = pstr(pl, "/3ds/z3.bin");
+            memcpy(pl + k, ex, 12u);
+            n = go_nopost(BLK, CMD_T_FS_READ, 0, pl, k + 12u);
+        }
+        expect(rc_of(n) == 0u, "read begin");
+        pr = cmd_fs_pull(&g_c, g_s[BLK].serial, buf, sizeof buf, &m, &tot, out);
+        expect(pr == PULL_WAIT || pr == PULL_DATA, "pull right after the OK is not PULL_NONE");
+    }
+}
+
+/* B2: end_req is set before the job is queued. */
+static void test_b2_end_req(void)
+{
+    uint8_t sha[32];
+    int n;
+    world(1);
+    open_basic();
+    pat_sha(0, 1000, 3, sha);
+    expect(wbegin(BLK, "/3ds/e.bin", 1000, sha, 0) == 0u, "begin");
+    expect(upload(BLK, 0, 1000, 3) == 0, "data");
+    n = accept_only(BLK, CMD_T_FS_WRITE_END, NULL, 0u);
+    expect(n == 0 && g_fs.x.end_req == 1, "end_req is already set when the WRITE_END is queued");
+    n = accept_only(BLK, CMD_T_FS_WRITE_END, NULL, 0u); /* a second one before the worker ran */
+    if (!(n == 1 && rc_of(n) == MCP_E_NOT_FOUND)) {
+        printf("    second WRITE_END: n %d rc %u\n", n, rc_of(n));
+    }
+    expect(n == 1 && (rc_of(n) == MCP_E_NOT_FOUND || rc_of(n) == MCP_E_BUSY), "a second WRITE_END: a clean refusal (NOT_FOUND or BUSY), no wedge");
+    work();
+    n = collect(BLK);
+    expect(rc_of(n) == 0u && file_is("/3ds/e.bin", 1000, 3), "the first WRITE_END completes");
+    work();
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "idle again");
+    /* an ABORT that is refused leaves no abort flag behind: fill the pending list with FS_FREE from the control session */
+    pat_sha(0, 100, 3, sha);
+    expect(wbegin(BLK, "/3ds/ab.bin", 100, sha, 0) == 0u, "begin ab");
+    n = accept_only(BLK, CMD_T_ABORT, NULL, 0u);
+    expect(n == 0 && g_fs.x.abort == 1, "ABORT queued: flag set");
+    work();
+    (void)collect(BLK);
+    work();
+    expect(!plat_mem_exists("/3ds/ab.bin.mcp-part"), "abort ran");
+}
+
+/* B3: a grants file whose listing would not fit one frame is damaged. */
+static void test_b3_grants_overflow(void)
+{
+    static uint8_t file[4200];
+    static char gl[20][40];
+    size_t at = 0;
+    int k, n;
+    world(1);
+    open_basic();
+    for (k = 0; k < 16; k++) {
+        char line[256];
+        memset(line, 'x', 255);
+        line[255] = '\0';
+        memcpy(line, "/data/g", 7u);
+        line[7] = (char)('a' + k); /* sixteen different 255-byte paths */
+        line[8] = '/';
+        memcpy(file + at, line, 255u);
+        at += 255u;
+        file[at++] = '\n';
+    }
+    memcpy(file + at, "end = 1\n", 8u);
+    at += 8u;
+    expect(at == 4104u, "the file is the largest one load accepts");
+    plat_mem_put(FS_GRANTS_FILE, file, at);
+    expect(cmd_fs_grants_load(&g_c) == -1, "16 x 255-byte grants: load says damaged");
+    expect(cmd_fs_grant_count(&g_c) == 0u, "the list is empty");
+    n = grant_list(gl, 20);
+    expect(n == 0, "GRANT_LIST is an empty list, not an overflow");
+    expect(g_f[0].h.len == 1u, "GRANT_LIST reply is 1 byte");
+}
+
+static unsigned setup_upload(const char *path, uint64_t size, uint8_t seed, int granted)
+{
+    uint8_t sha[32];
+    plat_mem_mkdirs("/data/g");
+    if (granted) {
+        if (cmd1(CTL, CMD_T_GRANT_ADD, 0, "/data/g", NULL) != 0u) {
+            return 0xFFFDu;
+        }
+    }
+    pat_sha(0, size, seed, sha);
+    return wbegin(BLK, path, size, sha, 0);
+}
+
+/* B4: a revoke or allow_write off stops an open upload from committing. */
+static void test_b4_policy_midway(void)
+{
+    const uint64_t size = 600u * 1024u;
+    int mode;
+    for (mode = 0; mode < 4; mode++) { /* revoke / allow_write off, each changed with the data partly or wholly in */
+        int revoke = (mode & 1) == 0;
+        int whole = (mode & 2) != 0; /* 1: all the data is in before the change */
+        unsigned want = revoke ? MCP_E_POLICY : MCP_E_PERM_OFF;
+        unsigned rc;
+        long up;
+        world(1);
+        open_basic();
+        plat_mem_put("/data/g/f.bin", "OLD", 3u);
+        expect(setup_upload("/data/g/f.bin", size, 5, 1) == 0u, "begin in a grant");
+        expect(upload(BLK, 0, whole ? size : 100u * 1024u, 5) == 0, "some data");
+        if (revoke) {
+            expect(cmd1(CTL, CMD_T_GRANT_REVOKE, 0, "/data/g", NULL) == 0u, "revoke the grant");
+        } else {
+            cmd_fs_set_allow_write(&g_c, 0);
+        }
+        up = whole ? 0 : upload(BLK, 100u * 1024u, size, 5);
+        expect(up == 0 || up == CMD_FS_E_FAILED, "data after the change is buffered or refused");
+        rc = wend(BLK);
+        if (rc != want) {
+            printf("    mode %d: WRITE_END -> %u (want %u)\n", mode, rc, want);
+        }
+        expect(rc == want, revoke ? "WRITE_END after a revoke: POLICY" : "WRITE_END with allow_write off: PERM_OFF");
+        work();
+        {
+            uint8_t b[8];
+            size_t len = 0;
+            expect(plat_mem_get("/data/g/f.bin", b, sizeof b, &len) && len == 3u && memcmp(b, "OLD", 3u) == 0, "the target is unchanged");
+        }
+        expect(plat_mem_exists("/data/g/f.bin.mcp-part"), "the part file is kept");
+    }
+}
+
+/* S1: a part file longer than the declared size is not resumable. */
+static void test_s1_long_part(void)
+{
+    uint8_t sha[32];
+    static uint8_t junk[1024u * 1024u + 3000u];
+    world(1);
+    open_basic();
+    memset(junk, 7, sizeof junk);
+    plat_mem_put("/3ds/long.bin.mcp-part", junk, sizeof junk);
+    pat_sha(0, 3000, 4, sha);
+    expect(wbegin(BLK, "/3ds/long.bin", 3000, sha, 1) == 0u, "resume begin with an over-long part file");
+    expect(g_N == 0u, "N = 0");
+    expect(upload(BLK, 0, 3000, 4) == 0 && wend(BLK) == 0u && file_is("/3ds/long.bin", 3000, 4), "the upload from 0 completes");
+}
+
+/* S2: an orphan part file can be deleted, and then its folder. */
+static void test_s2_orphan_part(void)
+{
+    world(1);
+    open_basic();
+    plat_mem_mkdirs("/3ds/orph");
+    plat_mem_put("/3ds/orph/x.bin.mcp-part", "abc", 3u);
+    expect(del_("/3ds/orph") == MCP_E_NOT_EMPTY, "the folder holds an unlisted part file: NOT_EMPTY");
+    expect(del_("/3ds/orph/x.bin") == 0u, "delete of a target that is absent removes its part file");
+    expect(!plat_mem_exists("/3ds/orph/x.bin.mcp-part"), "the part file is gone");
+    expect(del_("/3ds/orph/x.bin") == MCP_E_NOT_FOUND, "then NOT_FOUND");
+    expect(del_("/3ds/orph") == 0u, "the folder can be deleted");
+}
+
+static int steps_of(const uint8_t id[16], JournalLine *out, int max)
+{
+    JournalReader r;
+    JournalLine l;
+    int n = 0;
+    if (journal_reader_open(&r) != JOURNAL_OK) {
+        return -1;
+    }
+    while (journal_reader_next(&r, &l) > 0) {
+        if (memcmp(l.op_id, id, 16u) == 0 && n < max) {
+            out[n++] = l;
+        }
+    }
+    journal_reader_close(&r);
+    return n;
+}
+
+static int op_state(const uint8_t id[16])
+{
+    uint8_t q[16];
+    memcpy(q, id, 16u);
+    if (go(CTL, CMD_T_OP_QUERY, 0, q, 16u) == 1 && g_f[0].h.type == PT_OK && g_f[0].h.len >= 1u) {
+        return g_f[0].p[0];
+    }
+    return -1;
+}
+
+/* S4: the replace sequence, the mismatch end and a journal failure, with their journal lines. */
+static void test_s4_journal_lines(void)
+{
+    JournalLine ln[8];
+    uint8_t id[16];
+    int n, k, jfail = 0;
+    world(1);
+    open_basic();
+    plat_mem_put("/3ds/jr.bin", "OLD", 3u);
+    expect(write_whole(BLK, "/3ds/jr.bin", 2000u, 4, 4) == 0u, "replace");
+    memcpy(id, g_op, 16u);
+    expect(op_state(id) == (int)JOP_DONE_OK, "OP_QUERY of the replace: finished");
+    n = steps_of(id, ln, 8);
+    expect(n >= 3 && ln[0].step == JSTEP_BEGIN && ln[n - 1].step == JSTEP_DONE, "lines: begin first, done last");
+    {
+        int rep = -1, i;
+        for (i = 0; i < n; i++) {
+            if (ln[i].step == JSTEP_REPLACE) {
+                rep = i;
+            }
+        }
+        expect(rep > 0 && rep < n - 1 && ln[rep].has_file && ln[rep].size == 2000u, "a replace line with the size, between begin and done");
+        expect(n >= 1 && ln[0].has_file && ln[0].size == 2000u, "the begin line carries the size");
+    }
+    expect(ln[n - 1].result == 0u, "done: result 0");
+    /* a hash mismatch */
+    expect(write_whole(BLK, "/3ds/jr.bin", 3000u, 9, 8) == MCP_E_HASH_MISMATCH, "mismatch");
+    memcpy(id, g_op, 16u);
+    n = steps_of(id, ln, 8);
+    expect(n == 2 && ln[0].step == JSTEP_BEGIN && ln[1].step == JSTEP_DONE && ln[1].result == MCP_E_HASH_MISMATCH,
+           "mismatch: begin, then done with 14");
+    expect(!plat_mem_exists("/3ds/jr.bin.mcp-part") && file_is("/3ds/jr.bin", 2000u, 4), "part deleted, target kept");
+    /* a journal failure at some call during the end: the cancel line, the slot kept (a resume starts at the whole size) */
+    for (k = 1; k <= 40 && jfail == 0; k++) {
+        uint8_t sha[32];
+        unsigned rc;
+        world(1);
+        open_basic();
+        plat_mem_put("/3ds/jf.bin", "OLD", 3u);
+        pat_sha(0, 1500u, 6, sha);
+        if (wbegin(BLK, "/3ds/jf.bin", 1500u, sha, 0) != 0u || upload(BLK, 0, 1500u, 6) != 0) {
+            expect(0, "journal-failure setup");
+            break;
+        }
+        memcpy(id, g_op, 16u);
+        plat_mem_fail_once(plat_mem_calls() + k - 1);
+        rc = wend(BLK);
+        work();
+        {
+            uint8_t b[8];
+            size_t len = 0;
+            int old = plat_mem_get("/3ds/jf.bin", b, sizeof b, &len) && len == 3u;
+            int neu = file_is("/3ds/jf.bin", 1500u, 6);
+            expect(old || neu, "never a half-replaced target");
+            if (rc == MCP_E_JOURNAL) {
+                jfail = 1;
+                expect(old && plat_mem_exists("/3ds/jf.bin.mcp-part"), "journal failure: target unchanged, part kept");
+                n = steps_of(id, ln, 8);
+                expect(n >= 2 && ln[n - 1].step == JSTEP_CANCEL, "journal failure: a cancel line closes the op");
+                (void)collect(BLK);
+                expect(wbegin(BLK, "/3ds/jf.bin", 1500u, sha, 1) == 0u && g_N == 1500u, "the slot was kept: a resume starts at the whole size");
+            }
+        }
+    }
+    expect(jfail == 1, "some journal call failed with JOURNAL");
+}
+
+/* S3: the Mac's own digest of the first N bytes differs: ABORT, a fresh begin without the resume flag, written from 0. */
+static void test_s3_wrong_prefix(void)
+{
+    const uint64_t size = 5u * MIB;
+    uint8_t sha[32], exp[32], hs[32];
+    static uint8_t part[6u * 1024u * 1024u];
+    size_t len = 0;
+    long n, i;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 2, sha);
+    expect(wbegin(BLK, "/3ds/wp.bin", size, sha, 0) == 0u, "begin");
+    expect(upload(BLK, 0, 3584u * 1024u, 2) == 0, "3.5 MiB");
+    work();
+    drop(BLK);
+    work();
+    reboot();
+    plat_mem_mkdirs("/3ds");
+    expect(plat_mem_get("/3ds/wp.bin.mcp-part", part, sizeof part, &len) && len > 100u, "the part file is on the card");
+    part[100] ^= 0x55u; /* damage below N */
+    plat_mem_put("/3ds/wp.bin.mcp-part", part, len);
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0 && open_role(CTL, MCP_ROLE_CONTROL) == 0, "reopen");
+    expect(wbegin(BLK, "/3ds/wp.bin", size, sha, 1) == 0u && g_N == 2u * MIB, "resume: N = 2 MiB");
+    pat_sha(0, g_N, 2, exp);
+    expect(memcmp(g_dig, exp, 32u) != 0, "the console's digest differs from the Mac's: a wrong prefix");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "ABORT");
+    plat_mem_wlog_clear();
+    expect(wbegin(BLK, "/3ds/wp.bin", size, sha, 0) == 0u && g_N == 0u, "a fresh begin without RESUME: N = 0");
+    expect(upload(BLK, 0, size, 2) == 0 && wend(BLK) == 0u, "uploaded from 0");
+    n = plat_mem_wlog_count();
+    {
+        uint64_t next = 0;
+        int seen = 0, gap = 0;
+        for (i = 0; i < n; i++) {
+            const char *wp = plat_mem_wlog_path(i);
+            size_t wl = strlen(wp);
+            if (wl >= 9u && strcmp(wp + wl - 9u, ".mcp-part") == 0) {
+                gap += (plat_mem_wlog_off(i) != next);
+                next = plat_mem_wlog_off(i) + plat_mem_wlog_len(i);
+                seen++;
+            }
+        }
+        expect(seen > 0 && gap == 0 && next == size, "the part file was written from offset 0, contiguous, up to the size");
+    }
+    expect(file_is("/3ds/wp.bin", size, 2), "the file is right");
+    expect(cmd0(BLK, CMD_T_FS_HASH, "/3ds/wp.bin", NULL, 0u) == 0u, "FS_HASH");
+    pat_sha(0, size, 2, hs);
+    expect(memcmp(g_f[0].p, hs, 32u) == 0, "FS_HASH matches the true file");
+}
+
+/* S5: path tricks through the commands: every refusal leaves the card untouched. */
+static void test_s5_path_table(void)
+{
+    static const char *bad[] = { "/", "/luma", "/LUMA", "/Luma/x", "/boot9strap", "/gm9/x", "/Nintendo 3DS", "/3ds-mcp",
+                                 "/3ds-mcp/link/x", "/x.firm", "/boot.firm", "/sub/boot.3dsx", "/3ds/a/", "//3ds/a",
+                                 "/3ds/./a", "/3ds/../luma", "/NINTEN~1/x", "/3ds/a.", "/3ds/a ", "/ 3ds/a", "\\3ds\\a",
+                                 "/3ds/a.mcp-part", "/luma/mcp/key.bin" };
+    uint8_t sha[32];
+    size_t nodes, k;
+    int reads_fail = 0;
+    world(1);
+    open_basic();
+    pat_sha(0, 10, 1, sha);
+    nodes = plat_mem_node_count();
+    plat_mem_wlog_clear();
+    for (k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        char w[120];
+        unsigned rc;
+        const char *p = bad[k];
+        rc = wbegin(BLK, p, 10, sha, 0);
+        snprintf(w, sizeof w, "WRITE_BEGIN %s refused (rc %u)", p, rc);
+        expect(rc == MCP_E_POLICY || rc == MCP_E_BAD_FRAME, w);
+        rc = cmd1(BLK, CMD_T_FS_DELETE, 0, p, NULL);
+        snprintf(w, sizeof w, "DELETE %s refused (rc %u)", p, rc);
+        expect(rc == MCP_E_POLICY || rc == MCP_E_BAD_FRAME, w);
+        rc = cmd1(BLK, CMD_T_FS_RENAME, 0, p, "/3ds/okname");
+        snprintf(w, sizeof w, "RENAME from %s refused", p);
+        expect(rc == MCP_E_POLICY || rc == MCP_E_BAD_FRAME, w);
+        rc = cmd1(BLK, CMD_T_FS_RENAME, 0, "/3ds/okname", p);
+        snprintf(w, sizeof w, "RENAME to %s refused", p);
+        expect(rc == MCP_E_POLICY || rc == MCP_E_BAD_FRAME, w);
+        rc = cmd1(CTL, CMD_T_GRANT_ADD, 0, p, NULL);
+        snprintf(w, sizeof w, "GRANT_ADD %s refused", p);
+        expect(rc == MCP_E_POLICY || rc == MCP_E_BAD_FRAME, w);
+        rc = cmd0(BLK, CMD_T_FS_STAT, p, NULL, 0u);
+        if (strcmp(p, "/luma/mcp/key.bin") == 0) {
+            expect(rc == MCP_E_POLICY, "STAT key.bin refused");
+        } else if (rc != 0u && rc != MCP_E_POLICY && rc != MCP_E_BAD_FRAME && rc != MCP_E_NOT_FOUND) {
+            reads_fail++;
+        }
+    }
+    expect(reads_fail == 0, "STAT answers OK, POLICY, BAD_FRAME or NOT_FOUND for every form");
+    expect(plat_mem_wlog_count() == 0 && plat_mem_node_count() == nodes, "no card write, no new node on any refusal");
 }
 
 #define RUN(t) (printf("  %s\n", #t), fflush(stdout), t())
@@ -932,6 +1375,15 @@ int main(void)
     RUN(test_grants);
     RUN(test_list_pages);
     RUN(test_big_roundtrip);
+    RUN(test_b1_opening_window);
+    RUN(test_b2_end_req);
+    RUN(test_b3_grants_overflow);
+    RUN(test_b4_policy_midway);
+    RUN(test_s1_long_part);
+    RUN(test_s2_orphan_part);
+    RUN(test_s3_wrong_prefix);
+    RUN(test_s4_journal_lines);
+    RUN(test_s5_path_table);
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

@@ -322,7 +322,7 @@ void cmd_job_tick(CmdCtx *c, CmdPend *p, int *finished)
     uint32_t el = now - c->job.start_ms;
     *finished = 0;
     if (cmd_fs_is_type(p->type)) {
-        cmd_fs_job_tick(c, p, finished); /* M6a: FS_LIST / FS_STAT waiting for CmdFs.res */
+        cmd_fs_job_tick(c, p, finished); /* M6a: FS_HASH and the resume hash of a write */
         return;
     }
     if ((int32_t)(now - c->job.end_ms) >= 0) {
