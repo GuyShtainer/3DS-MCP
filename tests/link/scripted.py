@@ -10,6 +10,7 @@ import hmac
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable
 
 from threeds_mcp.link import auth, frames
@@ -120,7 +121,8 @@ class ScriptedConsole:
         self.wrong_codes = 0
         self.paired_key: bytes | None = None
         self._closing = False
-        threading.Thread(target=self._accept, daemon=True).start()
+        self._threads: list[threading.Thread] = []
+        self._start(self._accept)
 
     def stop(self) -> None:
         self._closing = True
@@ -130,6 +132,15 @@ class ScriptedConsole:
                 conn.sock.close()
             except OSError:
                 pass
+        deadline = time.monotonic() + 2.0  # the sockets are closed, so readers end; a scenario asleep is not waited for long
+        for t in list(self._threads):
+            if t is not threading.current_thread():
+                t.join(max(0.0, deadline - time.monotonic()))
+
+    def _start(self, target: Callable[..., None], *args: object) -> None:
+        t = threading.Thread(target=target, args=args, daemon=True)
+        self._threads.append(t)
+        t.start()
 
     def _accept(self) -> None:
         while not self._closing:
@@ -139,7 +150,7 @@ class ScriptedConsole:
                 return
             conn = Conn(sock, self, len(self.connections))
             self.connections.append(conn)
-            threading.Thread(target=self._run, args=(conn,), daemon=True).start()
+            self._start(self._run, conn)
 
     def _hello(self, conn: Conn) -> None:
         flags = (1 if self.key else 0) | (8 if self.code else 0)

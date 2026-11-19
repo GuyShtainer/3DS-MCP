@@ -1101,6 +1101,7 @@ def test_a_call_that_returns_with_its_mark_still_set_is_unknown(rig_env: Rehears
 
 
 def test_ctrl_c_during_a_sending_call_waits_for_the_call_and_stops_between_calls(rig_env: Rehearsal, monkeypatch):
+    handler_before = signal.getsignal(signal.SIGINT)                 # SIG_IGN under a background shell (`sh -c '... & wait'`)
     r = rig_env
     r.run("--rows", "PM3a,PM0")
     orig = r.rig.state
@@ -1118,7 +1119,7 @@ def test_ctrl_c_during_a_sending_call_waits_for_the_call_and_stops_between_calls
     assert [ln for ln in r.calls("state")][-1]["class"] == "OK"      # its verdict was recorded
     assert UnknownLedger(r.state_dir).state().count == 0 and not (r.state_dir / PENDING_LATCH_FILE).exists()
     assert "Ctrl-C during state" in r.row("PM1")["note"]
-    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler          # the handler is back
+    assert signal.getsignal(signal.SIGINT) is handler_before          # the handler is back to what it was
 
 
 def test_a_call_with_no_time_left_sends_nothing_and_is_a_failed_row_not_unknown(rig_env: Rehearsal):
