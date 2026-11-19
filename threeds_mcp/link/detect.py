@@ -11,7 +11,8 @@ HELLO answered and auth passes            ``link``     (empty)
 HELLO says inert                          ``stock``    ``inert``
 HELLO says not paired, or no key is held  ``stock``    ``not_paired``
 auth fails                                ``stock``    ``bad_key``
-protocol version / other refusal          ``stock``    ``unsupported``, ``busy``, ``refused``
+frame version other than 3                ``stock``    ``version``
+other refusal                             ``stock``    ``busy``, ``refused``
 something answers but breaks the rules    ``stock``    ``protocol`` or ``lost``
 ========================================  ===========  ===========================================================
 
@@ -52,6 +53,7 @@ FIXES: dict[str, str] = {
     "inert": "the fork is inert (it does not match this Luma or console): `3ds-mcp rosalina check`",
     "bad_key": "the stored link key is not the one on the console: pair again with `3ds-mcp pair --replace`",
     "unsupported": "the console speaks a protocol this Mac does not: update one of them",
+    "version": "the fork speaks another frame version than this Mac (3): the fork is too old or too new, update it",
     "busy": "another session holds the control connection: close it and try again",
     "refused": "the console refused the connection",
     "protocol": "something answers on the link port but it is not the fork",
@@ -125,18 +127,20 @@ def detect(
             return _stock("not_paired", "", clock.now(), client.hello)
         except link.LinkBadKey:
             return _stock("bad_key", "", clock.now(), client.hello)
-        except link.LinkUnsupported:
-            return _stock("unsupported", "", clock.now(), client.hello)
         except link.ConsoleError as exc:
             if exc.code == frames.ErrorCode.BUSY:
                 return _stock("busy", "", clock.now())
             if exc.code == frames.ErrorCode.BAD_AUTH:
                 return _stock("bad_key", "", clock.now())
             return _stock("refused", f"the console refused the connection: {exc.name}", clock.now())
-        except link.LinkProtocolError:
+        except link.LinkProtocolError as exc:
+            if isinstance(exc.__cause__, frames.FrameVersionError):  # the header said version != 3
+                return _stock("version", "", clock.now())
             return _stock("protocol", "", clock.now())
         except link.LinkLost:
             return _stock("lost", "", clock.now())
+        if hello.version != frames.VERSION:  # a good header, but the payload names another version
+            return _stock("version", "", clock.now(), hello)
         if key is None:  # HELLO answered and there is nothing to authenticate with
             if hello.inert:
                 return _stock("inert", "", clock.now(), hello)

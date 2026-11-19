@@ -130,6 +130,8 @@ def build_link_tools(
                                 "force=true only if the user agrees.", result.data, result.latch)
         return result
 
+    _LOST_CODES = {"link_lost", "unreachable"}  # FAILED codes of a connection that never opened or went silent
+
     async def _link_command(session: GateSession, tool: str, bit: int, what: str, call: Callable[[link.Link, float], link.Settled], *,
                             lost_after: bool = False) -> ToolResult:
         """Route, open the link, run ``call`` and class the result by PLAN 9.3. ``lost_after``: the console is unreachable
@@ -157,6 +159,8 @@ def build_link_tools(
         settled = await anyio.to_thread.run_sync(run)
         if lost_after and settled.kind is not link.ResultKind.REFUSED:
             routes.mark_lost(f"{what}: the console may be unreachable")
+        elif settled.kind is link.ResultKind.UNKNOWN or settled.code in _LOST_CODES:
+            routes.mark_lost(f"{what}: the connection was lost")  # PLAN 9.2: detect again after every lost connection
         return settled_result(settled, what, route="link")
 
     async def n3ds_preflight(session: GateSession) -> ToolResult:
