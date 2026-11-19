@@ -459,6 +459,11 @@ int cmd_stream(Session *s, const ProtoHeader *h, const uint8_t *payload)
             return 1;
         }
         stream_stop(s->cmd);
+        plat_lock();
+        if (st->note_sess == s) {
+            st->note_sess = NULL; /* the Mac asked for this stop: no stopped record follows its OK */
+        }
+        plat_unlock();
         return (session_ok(s, NULL, 0u) != 0) ? 1 : 0;
     }
     if (h->len != STREAM_REQ_LEN || parse_req(payload, h->flags, &req, &st->tune) != 0) {
@@ -851,14 +856,22 @@ int stream_encode(struct CmdCtx *c)
         st->err_active = 0u;
     } else {
         stop = encode_failed(st, c, rc, plat_now_ms());
+        if (stop != 0u) { /* decided and done in this one lock section: a STOP then START cannot be hit by a stale stop */
+            if (st->running && st->sess != NULL) {
+                st->note_sess = st->sess;
+                st->note_code = (uint16_t)stop;
+                st->note_detail = 0u;
+                st->note_rung = st->lad.rung;
+            }
+            giveback = stop_locked(st, 1); /* state is IDLE: the buffer goes back below, mcp_net sends the record */
+        }
     }
     plat_unlock();
     if (giveback != NULL) {
         stream_hook_give(st, giveback);
-        return 0;
-    }
-    if (stop != 0u) {
-        stream_stop_why(c, stop, 0u); /* state is IDLE: the buffer goes back here, mcp_net sends the record */
+        if (stop == 0u) {
+            return 0;
+        }
     }
     return (rc == ENC_REAL || rc == ENC_SAME || rc == ENC_NOTHING) ? 0 : -rc;
 }
@@ -912,8 +925,9 @@ static int tx_conclude(struct CmdCtx *c, Adv res)
     StreamCtx *st = c->stream;
     uint8_t *give = NULL;
     int closing = (res == ADV_CLOSE || res == ADV_DROP_CLOSE);
-    uint32_t now = plat_now_ms();
+    uint32_t now;
     plat_lock();
+    now = plat_now_ms();
     st->tx_busy = 0u;
     if (res == ADV_MORE) {
         plat_unlock();
@@ -984,8 +998,8 @@ int stream_tx_finish(struct CmdCtx *c, Session *s)
     }
     st->tx_busy = 1u;
     plat_unlock();
-    for (;;) { /* ends: each pass takes a byte (the frame is finite) or runs toward MCP_SEND_STALL_MS */
-        res = tx_advance(st, s, MCP_SEND_STALL_MS);
+    for (;;) { /* ends: each pass takes a byte (the frame is finite) or runs toward tune.send_stall_ms */
+        res = tx_advance(st, s, st->tune.send_stall_ms);
         if (res != ADV_MORE) {
             break;
         }
@@ -1028,8 +1042,8 @@ int stream_pump(struct CmdCtx *c, Session *s)
         return 0;
     }
     st = c->stream;
-    now = plat_now_ms();
     plat_lock();
+    now = plat_now_ms(); /* after the lock: a frame finished while we waited must not look newer than now */
     if (st->state == STREAM_SENDING && st->tx_sess == s && !st->tx_busy) {
         st->tx_busy = 1u; /* a half-sent frame: one more try */
         plat_unlock();

@@ -1059,6 +1059,57 @@ static void test_resumable(void)
     cmd_session_gone(&g_s);
     expect(!stream_running(&g_c) && !g_arena_used && stream_quiesced(&g_c), "the connection ended: arena back");
     px.net_room_on = 0;
+
+    /* R-N2: a reply queued behind a stalled half frame waits send_stall_ms (2 s), not 60 s, then the link closes */
+    {
+        const uint8_t ping_start[4] = { 1, MJ_Q_LOW, 2, 10 };
+        uint32_t t_before;
+        int c3 = 0;
+        expect(world(MCP_ROLE_STREAM) == 0, "open");
+        expect(command(CMD_T_STREAM_START, ping_start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+        px.net_room_on = 1;
+        px.net_room_conn = g_s.conn;
+        px.net_room = 100u;
+        tick(100);
+        expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && stream_pump(&g_c, &g_s) == 0 &&
+                   g_st.state == STREAM_SENDING,
+               "half sent");
+        px.net_room = 0u;
+        t_before = px.now_ms;
+        (void)mac_feed(&g_m, g_s.conn, PT_PING, 0, NULL, 0u);
+        (void)pump_drain(&g_s, &c3, g_buf, sizeof g_buf);
+        expect(c3 && (uint32_t)(px.now_ms - t_before) >= g_st.tune.send_stall_ms &&
+                   (uint32_t)(px.now_ms - t_before) <= g_st.tune.send_stall_ms + 50u,
+               "a reply queued behind a stalled frame: the link closes after send_stall_ms, not 60 s");
+        cmd_session_gone(&g_s);
+        expect(!stream_running(&g_c) && !g_arena_used && stream_quiesced(&g_c), "arena back");
+        px.net_room_on = 0;
+    }
+}
+
+/* R-S1: the Mac's own STREAM_STOP leaves no stopped record behind its OK, even when mcp_enc's self-stop is still unsent. */
+static void test_stop_no_note(void)
+{
+    const uint8_t start[4] = { 3, MJ_Q_BEST, 1, 15 };
+    RFrame r;
+    int closed = 0;
+    unsigned k;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    fill_noise();
+    g_st.payload_cap = 2000u;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    for (k = 0; k < 100u && stream_running(&g_c); k++) { /* mcp_enc only: no stream_pump runs, so the record stays owed */
+        tick(100);
+        if (stream_want_frame(&g_c, px.now_ms)) {
+            (void)stream_encode(&g_c);
+        }
+    }
+    expect(!stream_running(&g_c), "TOO_BIG at the last rung stopped the stream, its record not yet sent");
+    expect(command(CMD_T_STREAM_STOP, NULL, 0, &r, &closed) == 1 && r.h.type == PT_OK && !closed, "STOP: OK");
+    tick(100);
+    (void)stream_step(&g_c);
+    expect(collect(g_f, 8) == 0, "and nothing follows the OK: no stopped record");
+    expect(!g_arena_used && stream_quiesced(&g_c), "arena back");
 }
 
 /* B1 on one thread: a stop while a frame is half sent keeps the arena until the frame is over. */
@@ -1203,6 +1254,7 @@ int main(void)
     test_menu();
     test_idle();
     test_resumable();
+    test_stop_no_note();
     test_stop_while_sending();
     test_newest_and_pins();
     test_modes();
