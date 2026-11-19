@@ -105,3 +105,24 @@ def test_a_failed_off_is_logged_before_the_restore(rig):
     assert "turning Wi-Fi en9 OFF failed" in text, text
     calls = rig.calls.read_text()
     assert calls.splitlines()[0] == "-setairportpower en9 off" and "-setairportpower en9 on" in calls, calls
+
+
+def test_two_starts_on_the_same_dead_pid_lock_run_exactly_one(rig):
+    lock = rig.tmpdir / "wifi_cut.lock"
+    lock.mkdir()
+    (lock / "pid").write_text("999999999")  # dead
+    env = rig.env(STUB_SLEEP="2")
+    procs = [subprocess.Popen(["sh", str(SCRIPT), "--dry-run", "5"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for _ in range(2)]  # noqa: S603
+    outs = [(p.communicate(timeout=30), p.returncode) for p in procs]
+    assert sorted(rc for _, rc in outs) == [0, 2], outs
+    assert not lock.exists() and not (rig.tmpdir / "wifi_cut.lock.reap").exists()
+    assert rig.calls.read_text().count("-getairportpower") == 1
+
+
+def test_a_lock_without_a_pid_is_refused_and_named(rig):
+    lock = rig.tmpdir / "wifi_cut.lock"
+    lock.mkdir()
+    done = rig("--dry-run", "5")
+    assert done.returncode == 2, done
+    assert f"rm -rf {lock}" in done.stderr, done.stderr
+    assert lock.exists()  # left alone for the human
