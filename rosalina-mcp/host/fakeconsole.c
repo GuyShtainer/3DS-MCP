@@ -24,7 +24,8 @@
  *     --fail-journal         every journal `begin` fails (the card refuses the write): ERR JOURNAL
  *     --stream               the live screen (capability bit 10): STREAM_START/SET/STOP work; a bar moves on the top screen
  *     --stream-still <n>     the picture stops moving after n changes (then 'same' records), --stream-stall-after <n>: the
- *                            stream peer stops reading after n frames, --stream-load <ms>: added to every encode time
+ *                            stream peer stops reading after n frames (only on the stream connection), --stream-stall-for <ms>: the
+ *                            stall ends after that long, --stream-load <ms>: added to every encode time
  *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
  *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
@@ -76,6 +77,7 @@ typedef struct {
     int stream;            /* M8b: the live screen exists (capability bit 10) */
     long stream_still;     /* the picture stops moving after this many changes (-1 = never) */
     long stream_stall;     /* the stream peer stops reading after this many frames (-1 = never) */
+    unsigned stream_stall_for; /* ms the stall lasts (0 = for good) */
     unsigned stream_load;  /* ms added to every measured encode time (an overloaded encoder) */
     size_t fs_arena;   /* M6a: the file commands' block arena (0 = default 512 KiB) */
     int no_write;      /* M6a: allow_write off */
@@ -92,6 +94,10 @@ static uint32_t g_boot = 7u;
 static uint32_t g_stall_until;
 static int g_stalling;
 static StreamCtx g_stream;
+static uint32_t g_stall_at;
+static int g_stall_done;
+static unsigned long g_scene_seen; /* stream_scene's counters; fresh_cmd resets them with the rest of a boot */
+static unsigned long g_scene_moves;
 static uint8_t g_stream_buf[STREAM_OUT_BYTES];
 static int g_stream_buf_used;
 
@@ -116,25 +122,30 @@ static void stream_give(uint8_t *p)
  * the peer takes no more bytes (px.net_room_on with room 0). The Mac side sees real FRAMEs from the real encoder. */
 static void stream_scene(const Opts *o)
 {
-    static unsigned long seen;
-    static unsigned long moves;
     unsigned long sent = g_stream.n_real + g_stream.n_same;
     const PlatFbRegs *r = &px.regs[0];
     uint32_t addr = ((r->sel & 1u) != 0u) ? r->addr2 : r->addr1;
     if (!stream_running(&g_cmd)) {
-        seen = sent;
+        g_scene_seen = sent;
         return;
     }
-    if (o->stream_stall >= 0 && sent >= (unsigned long)o->stream_stall && !px.net_room_on) {
+    if (o->stream_stall >= 0 && sent >= (unsigned long)o->stream_stall && !px.net_room_on && g_cmd.stream->sess != NULL &&
+        !g_stall_done) {
         px.net_room = 0;
+        px.net_room_conn = g_cmd.stream->sess->conn; /* only the stream connection stalls; control and bulk keep answering */
         px.net_room_on = 1;
+        g_stall_at = plat_now_ms();
     }
-    if (sent != seen) {
-        seen = sent;
-        if ((o->stream_still < 0 || (long)moves < o->stream_still) && px.vram != NULL && addr >= SHOT_VRAM_PA &&
+    if (px.net_room_on && o->stream_stall_for != 0u && (uint32_t)(plat_now_ms() - g_stall_at) >= o->stream_stall_for) {
+        px.net_room_on = 0; /* the peer reads again */
+        g_stall_done = 1;
+    }
+    if (sent != g_scene_seen) {
+        g_scene_seen = sent;
+        if ((o->stream_still < 0 || (long)g_scene_moves < o->stream_still) && px.vram != NULL && addr >= SHOT_VRAM_PA &&
             (uint64_t)addr + (uint64_t)r->stride * 400u <= (uint64_t)SHOT_VRAM_PA + SHOT_VRAM_SIZE) {
-            memset(px.vram + (addr - SHOT_VRAM_PA) + (size_t)(moves % 400u) * r->stride, (int)(0x11u + moves * 7u), r->stride);
-            moves++;
+            memset(px.vram + (addr - SHOT_VRAM_PA) + (size_t)(g_scene_moves % 400u) * r->stride, (int)(0x11u + g_scene_moves * 7u), r->stride);
+            g_scene_moves++;
         }
     }
 }
@@ -206,6 +217,9 @@ static int parse_opts(int argc, char **argv, Opts *o)
             return -1;
         } else if (strcmp(a, "--stream-still") == 0) {
             o->stream_still = strtol(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--stream-stall-for") == 0) {
+            o->stream_stall_for = (unsigned)strtoul(v, NULL, 10);
             i++;
         } else if (strcmp(a, "--stream-stall-after") == 0) {
             o->stream_stall = strtol(v, NULL, 10);
@@ -323,6 +337,9 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     g_stalling = 0;
     if (o->stream) {
         g_stream_buf_used = 0;
+        g_scene_seen = 0;
+        g_scene_moves = 0;
+        g_stall_done = 0;
         stream_init(&g_stream, stream_take, stream_give, NULL);
         g_stream.inject_enc_ms = o->stream_load;
         g_cmd.stream = &g_stream;
@@ -453,6 +470,9 @@ static int serve_all(PxSock l, const Opts *o)
         if (o->stream) {
             stream_scene(o);
             Session *ss = g_cmd.stream->sess;
+            if (ss == NULL) {
+                ss = (g_cmd.stream->tx_sess != NULL) ? g_cmd.stream->tx_sess : g_cmd.stream->note_sess;
+            }
             if (stream_step(&g_cmd) != 0 && ss != NULL) {
                 close_conn((int)(ss - g_sess)); /* a frame the peer took only in part, or a peer that stopped reading */
             }
@@ -500,7 +520,7 @@ int main(int argc, char **argv)
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
                         "       [--arm] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
-                        "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-load MS]\n");
+                        "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");
         return 2;
     }
     apply_opts(&o);

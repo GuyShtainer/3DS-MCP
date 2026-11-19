@@ -131,8 +131,10 @@ int cmd_quiet(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (rc != PLAT_OK) {
         return reply_err(s, MCP_E_IO, (uint32_t)rc);
     }
+    plat_lock(); /* mcp_enc reads both (stream_want_frame) */
     l->quiet_on = (ms != 0u);
     l->quiet_until_ms = plat_now_ms() + ms;
+    plat_unlock();
     return (session_ok(s, NULL, 0) != 0) ? 1 : 0;
 }
 

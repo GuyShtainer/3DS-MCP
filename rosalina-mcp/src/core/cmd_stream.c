@@ -23,10 +23,17 @@ const StreamTune STREAM_TUNE_DEFAULT = {
     8000u, /* up_hold_ms */
     500u,  /* same_ms (PLAN 5.4) */
     2000u, /* stale_ms (PLAN 5.6) */
-    100u   /* send_wait_ms */
+    2000u, /* send_stall_ms (H3) */
+    2000u  /* err_stop_ms (H3) */
 };
 
 /* ---- the ladder (pure) ------------------------------------------------------------------------------------------- */
+
+/* 1 when the Mac pinned rung n (never taken). */
+static int pinned(const StreamReq *req, unsigned rung)
+{
+    return rung >= 1u && rung < STREAM_RUNGS && (req->pin & (1u << rung)) != 0u;
+}
 
 StreamEff stream_effective(const StreamReq *req, unsigned rung, const StreamTune *t)
 {
@@ -42,21 +49,21 @@ StreamEff stream_effective(const StreamReq *req, unsigned rung, const StreamTune
     e.quality = req->quality;
     e.half = (req->scale == 2u) ? 1u : 0u;
     e.fps = (req->fps == 0u) ? 1u : req->fps;
-    e.drop = (rung >= RUNG_DROP) ? 1u : 0u;
-    if (rung >= RUNG_FPS && e.fps > t->fps_floor) {
+    e.drop = 1u; /* newest wins at every rung (PLAN 5.4) */
+    if (rung >= RUNG_FPS && !pinned(req, RUNG_FPS) && e.fps > t->fps_floor) {
         uint8_t half = (uint8_t)(e.fps / 2u);
         e.fps = (half < t->fps_floor) ? t->fps_floor : half;
     }
-    if (rung >= RUNG_QUAL && e.quality > 0u) {
+    if (rung >= RUNG_QUAL && !pinned(req, RUNG_QUAL) && e.quality > 0u) {
         e.quality--;
     }
-    if (rung >= RUNG_LOW) {
+    if (rung >= RUNG_LOW && !pinned(req, RUNG_LOW)) {
         e.quality = 0u;
     }
-    if (rung >= RUNG_HALF) {
+    if (rung >= RUNG_HALF && !pinned(req, RUNG_HALF)) {
         e.half = 1u;
     }
-    if (rung >= RUNG_TOP && (e.screens & 1u) != 0u) {
+    if (rung >= RUNG_TOP && !pinned(req, RUNG_TOP) && (e.screens & 1u) != 0u) {
         e.screens = (uint8_t)(e.screens & ~2u);
     }
     return e;
@@ -67,13 +74,17 @@ int stream_rung_noop(const StreamReq *req, unsigned rung, const StreamTune *t)
     if (req == NULL || t == NULL) {
         return 1;
     }
+    if (pinned(req, rung)) {
+        return 1;
+    }
     switch (rung) {
     case RUNG_FPS:
         return stream_effective(req, RUNG_FPS, t).fps == stream_effective(req, RUNG_DROP, t).fps;
     case RUNG_QUAL:
         return req->quality == 0u;
     case RUNG_LOW:
-        return req->quality <= 1u; /* the rung below already reached low */
+        /* from med or lower the rung below (when taken) already reached low */
+        return req->quality == 0u || (req->quality == 1u && !pinned(req, RUNG_QUAL));
     case RUNG_HALF:
         return req->scale == 2u;
     case RUNG_TOP:
@@ -112,6 +123,26 @@ LadderState ladder_start(uint32_t now_ms)
     s.changed_ms = now_ms;
     s.calm_since_ms = now_ms;
     return s;
+}
+
+LadderState ladder_force_down(const StreamTune *t, const StreamReq *req, LadderState cur, uint32_t now_ms, int *at_bottom)
+{
+    unsigned nr;
+    int bottom = 1;
+    if (t != NULL && req != NULL) {
+        nr = stream_rung_down(req, cur.rung, t);
+        if (nr != cur.rung) {
+            cur.rung = (uint8_t)nr;
+            cur.changed_ms = now_ms;
+            cur.over = 0u;
+            cur.calm_on = 0u;
+            bottom = 0;
+        }
+    }
+    if (at_bottom != NULL) {
+        *at_bottom = bottom;
+    }
+    return cur;
 }
 
 LadderState ladder_step(const StreamTune *t, const StreamReq *req, LadderState cur, const LadderIn *in, LadderAct *act)
@@ -177,7 +208,7 @@ LadderState ladder_step(const StreamTune *t, const StreamReq *req, LadderState c
 }
 
 /* The two calls through the arena hooks, kept out of line so the stack check (tools/stack_sum.py) can name them: they are
- * the only indirect calls the network thread's path makes. */
+ * the only indirect calls of the stream path besides the JPEG sink (the hooks run on mcp_net and on mcp_enc). */
 #if defined(__GNUC__)
 #define STREAM_NOINLINE __attribute__((noinline))
 #else
@@ -205,6 +236,7 @@ void stream_init(StreamCtx *st, uint8_t *(*take)(size_t), void (*give)(uint8_t *
     st->take = take;
     st->give = give;
     st->tune = (tune != NULL) ? *tune : STREAM_TUNE_DEFAULT;
+    st->payload_cap = STREAM_PAYLOAD_MAX;
 }
 
 static int reply_err(Session *s, unsigned code, uint32_t detail)
@@ -212,43 +244,125 @@ static int reply_err(Session *s, unsigned code, uint32_t detail)
     return (session_err(s, code, detail) != 0) ? 1 : 0;
 }
 
+/* Stop under the lock. keep_tx: a frame half on a live wire is finished first (the connection goes on); otherwise a
+ * frame in flight is abandoned. Returns the buffer to give back after the unlock, or NULL when a thread that is using it
+ * will give it back (abort set). */
+static uint8_t *stop_locked(StreamCtx *st, int keep_tx)
+{
+    uint8_t *p = NULL;
+    if (!st->running && st->out == NULL) {
+        return NULL;
+    }
+    st->running = 0u;
+    st->sess = NULL;
+    if (st->state == STREAM_ENCODING || st->tx_busy || (st->state == STREAM_SENDING && keep_tx)) {
+        st->abort = 1u;
+    } else {
+        p = st->out;
+        st->out = NULL;
+        st->state = STREAM_IDLE;
+        st->tx_sess = NULL;
+        st->abort = 0u;
+    }
+    return p;
+}
+
 void stream_stop(struct CmdCtx *c)
 {
     StreamCtx *st;
-    uint8_t *p = NULL;
+    uint8_t *p;
     if (c == NULL || c->stream == NULL) {
         return;
     }
     st = c->stream;
     plat_lock();
-    if (st->running || st->out != NULL) {
-        st->running = 0u;
-        st->sess = NULL;
-        if (st->state == STREAM_ENCODING) {
-            st->abort = 1u; /* mcp_enc gives the buffer back when it notices */
-        } else {
-            p = st->out;
-            st->out = NULL;
-            st->state = STREAM_IDLE;
-        }
-    }
+    p = stop_locked(st, 1);
     plat_unlock();
     if (p != NULL) {
         stream_hook_give(st, p);
     }
 }
 
-void stream_session_gone(struct CmdCtx *c, const Session *s)
+void stream_stop_why(struct CmdCtx *c, unsigned code, uint32_t detail)
 {
-    int mine;
-    if (c == NULL || c->stream == NULL || s == NULL) {
+    StreamCtx *st;
+    uint8_t *p;
+    if (c == NULL || c->stream == NULL) {
+        return;
+    }
+    st = c->stream;
+    plat_lock();
+    if (st->running && st->sess != NULL) {
+        st->note_sess = st->sess;
+        st->note_code = (uint16_t)code;
+        st->note_detail = detail;
+        st->note_rung = st->lad.rung;
+    }
+    p = stop_locked(st, 1);
+    plat_unlock();
+    if (p != NULL) {
+        stream_hook_give(st, p);
+    }
+}
+
+void stream_mem_poll(struct CmdCtx *c, uint64_t free_bytes)
+{
+    int low;
+    if (c == NULL || c->stream == NULL) {
         return;
     }
     plat_lock();
-    mine = (c->stream->sess == s);
+    low = c->stream->running && free_bytes < c->sys_floor;
     plat_unlock();
-    if (mine) {
-        stream_stop(c);
+    if (low) {
+        stream_stop_why(c, MCP_E_LOW_MEMORY, STREAM_LOWMEM_FLOOR);
+    }
+}
+
+int stream_owns(const struct CmdCtx *c, const Session *s)
+{
+    int r;
+    if (c == NULL || c->stream == NULL || s == NULL) {
+        return 0;
+    }
+    plat_lock();
+    r = c->stream->running && c->stream->sess == s;
+    plat_unlock();
+    return r;
+}
+
+int stream_quiesced(const struct CmdCtx *c)
+{
+    int r;
+    const StreamCtx *st;
+    if (c == NULL || c->stream == NULL) {
+        return 1;
+    }
+    st = c->stream;
+    plat_lock();
+    r = st->state == STREAM_IDLE && st->out == NULL && !st->abort && !st->tx_busy;
+    plat_unlock();
+    return r;
+}
+
+void stream_session_gone(struct CmdCtx *c, const Session *s)
+{
+    StreamCtx *st;
+    uint8_t *p = NULL;
+    if (c == NULL || c->stream == NULL || s == NULL) {
+        return;
+    }
+    st = c->stream;
+    plat_lock();
+    if (st->note_sess == s) {
+        st->note_sess = NULL;
+    }
+    if (st->sess == s || st->tx_sess == s) {
+        p = stop_locked(st, 0); /* the wire is gone: a half frame is abandoned */
+    }
+    plat_unlock();
+    if (p != NULL) {
+        stream_hook_give(st, p);
     }
 }
 
@@ -264,11 +378,12 @@ int stream_running(const struct CmdCtx *c)
     return r;
 }
 
-static int parse_req(const uint8_t *p, StreamReq *r, const StreamTune *t)
+static int parse_req(const uint8_t *p, uint16_t flags, StreamReq *r, const StreamTune *t)
 {
-    if ((p[0] & 3u) == 0u || p[0] > 7u || p[1] > MJ_Q_BEST || (p[2] != 1u && p[2] != 2u)) {
+    if ((p[0] & 3u) == 0u || p[0] > 7u || p[1] > MJ_Q_BEST || (p[2] != 1u && p[2] != 2u) || (flags & ~STREAM_PIN_MASK) != 0u) {
         return -1;
     }
+    r->pin = (uint8_t)(flags & STREAM_PIN_MASK);
     r->screens = p[0];
     r->quality = p[1];
     r->scale = p[2];
@@ -294,13 +409,16 @@ static int do_start(Session *s, StreamCtx *st, const StreamReq *req)
     if (quiet) {
         return reply_err(s, MCP_E_BUSY, STREAM_BUSY_QUIET);
     }
+    if (plat_menu_is_open()) { /* PLAN 2.4: no new arena while the menu is open */
+        return reply_err(s, MCP_E_BUSY, STREAM_BUSY_MENU);
+    }
     if (plat_region_free(PLAT_REGION_SYSTEM, &freeb) != PLAT_OK || freeb < STREAM_OUT_BYTES ||
         freeb - STREAM_OUT_BYTES < c->sys_floor) {
-        return reply_err(s, MCP_E_LOW_MEMORY, 0u);
+        return reply_err(s, MCP_E_LOW_MEMORY, STREAM_LOWMEM_FLOOR);
     }
     buf = stream_hook_take(st);
     if (buf == NULL) {
-        return reply_err(s, MCP_E_LOW_MEMORY, 0u);
+        return reply_err(s, MCP_E_LOW_MEMORY, STREAM_LOWMEM_ARENA);
     }
     now = plat_now_ms();
     plat_lock();
@@ -314,6 +432,8 @@ static int do_start(Session *s, StreamCtx *st, const StreamReq *req)
     st->last_start_ms = now - 1000u;
     st->last_emit_ms = now;
     st->refusing = 0u;
+    st->err_active = 0u;
+    st->note_sess = NULL;
     st->drops = 0u;
     st->have_real = 0;
     st->last_valid = 0;
@@ -341,7 +461,7 @@ int cmd_stream(Session *s, const ProtoHeader *h, const uint8_t *payload)
         stream_stop(s->cmd);
         return (session_ok(s, NULL, 0u) != 0) ? 1 : 0;
     }
-    if (h->len != STREAM_REQ_LEN || parse_req(payload, &req, &st->tune) != 0) {
+    if (h->len != STREAM_REQ_LEN || parse_req(payload, h->flags, &req, &st->tune) != 0) {
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
         return 1;
     }
@@ -460,7 +580,7 @@ static int crc_screen(StreamCtx *st, const ShotGeom *g, uint32_t *crc)
     return 0;
 }
 
-/* One screen into the frame buffer after `used` payload bytes. Returns 0, or an MCP_E_ code, or -ENC_NOTHING when aborted. */
+/* One screen into the frame buffer after `used` payload bytes. Returns 0, or an MCP_E_ code, or ENC_NOTHING when aborted. */
 static int encode_screen(StreamCtx *st, const ShotGeom *g, const StreamEff *e, uint8_t *dst, uint32_t avail,
                          uint32_t *len, uint8_t *torn)
 {
@@ -479,7 +599,7 @@ static int encode_screen(StreamCtx *st, const ShotGeom *g, const StreamEff *e, u
     cfg.height = g->hdr.lines;
     cfg.fmt = g->hdr.format;
     cfg.quality = e->quality;
-    cfg.sub420 = (e->quality == MJ_Q_BEST) ? 0u : 1u; /* best keeps full chroma */
+    cfg.sub420 = mj_sub420_for(e->quality); /* best keeps full chroma */
     cfg.half = e->half;
     cfg.sink = mj_sink_buf;
     cfg.sink_ctx = &b;
@@ -571,7 +691,7 @@ static int do_encode(StreamCtx *st, const EncSnap *sn, uint32_t t0)
         uint8_t torn = 0;
         ShotHdr hd;
         uint64_t tick = plat_ticks();
-        rc = encode_screen(st, &g[i], &e, sn->out + PROTO_HEADER_LEN + used, STREAM_PAYLOAD_MAX - used, &len, &torn);
+        rc = encode_screen(st, &g[i], &e, sn->out + PROTO_HEADER_LEN + used, st->payload_cap - used, &len, &torn);
         if (rc != 0) {
             return rc;
         }
@@ -601,20 +721,19 @@ int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
     StreamCtx *st;
     StreamEff e;
     int go = 0;
-    int quiet;
     if (c == NULL || c->stream == NULL) {
         return 0;
     }
     st = c->stream;
     plat_lock();
-    quiet = st->running && c->link.quiet_on;
-    if (st->running && !quiet) {
+    /* QUIET: no capture; mcp_net (stream_pump) does the stop, so this thread never gives a buffer back */
+    if (st->running && !c->link.quiet_on) {
         e = stream_effective(&st->req, st->lad.rung, &st->tune);
         if ((uint32_t)(now_ms - st->last_start_ms) >= 1000u / ((e.fps == 0u) ? 1u : e.fps)) {
             if (st->state == STREAM_IDLE) {
                 go = 1;
-            } else if (st->state == STREAM_READY && e.drop) {
-                st->n_dropped++; /* newest wins: the waiting frame is replaced */
+            } else if (st->state == STREAM_READY) {
+                st->n_dropped++; /* newest wins at every rung: the waiting frame is replaced */
                 st->drops++;
                 go = 1;
             }
@@ -625,10 +744,52 @@ int stream_want_frame(struct CmdCtx *c, uint32_t now_ms)
         }
     }
     plat_unlock();
-    if (quiet) {
-        stream_stop(c);
-    }
     return go;
+}
+
+/* One ladder step after a frame outcome. Caller holds the lock. A STOP (quiet) is acted on by the next stream_pump. */
+static void ladder_note(StreamCtx *st, struct CmdCtx *c, uint32_t now)
+{
+    LadderIn in;
+    LadderAct act;
+    in.now_ms = now;
+    in.enc_ms = st->enc_ms;
+    in.send_ms = st->send_ms;
+    in.queue = st->drops;
+    in.quiet = c->link.quiet_on;
+    st->lad = ladder_step(&st->tune, &st->req, st->lad, &in, &act);
+    if (act == LADDER_DOWN || act == LADDER_UP) {
+        st->drops = 0u; /* the queue count is per step; a good send also clears it (below) */
+    }
+}
+
+/* The outcome of an encode that failed, under the lock (B2). Returns the code to stop with, or 0. */
+static unsigned encode_failed(StreamCtx *st, struct CmdCtx *c, int rc, uint32_t now)
+{
+    unsigned stop = 0u;
+    st->state = STREAM_IDLE;
+    st->n_dropped++;
+    st->n_errors++;
+    st->drops++;
+    if (rc == MCP_E_TOO_BIG) {
+        int bottom = 0;
+        st->err_active = 0u;
+        st->lad = ladder_force_down(&st->tune, &st->req, st->lad, now, &bottom);
+        if (bottom) {
+            stop = (unsigned)rc; /* no frame fits even at the last rung */
+        } else {
+            st->drops = 0u;
+        }
+    } else {
+        if (!st->err_active) {
+            st->err_active = 1u;
+            st->err_since_ms = now;
+        } else if ((uint32_t)(now - st->err_since_ms) >= st->tune.err_stop_ms) {
+            stop = (unsigned)rc;
+        }
+        ladder_note(st, c, now);
+    }
+    return stop;
 }
 
 int stream_encode(struct CmdCtx *c)
@@ -638,6 +799,7 @@ int stream_encode(struct CmdCtx *c)
     uint32_t t0;
     uint32_t dt;
     uint8_t *giveback = NULL;
+    unsigned stop = 0u;
     int rc;
     if (c == NULL || c->stream == NULL) {
         return MCP_E_UNSUPPORTED;
@@ -682,99 +844,230 @@ int stream_encode(struct CmdCtx *c)
         st->frame_rung = (uint8_t)sn.rung;
         st->ready_ms = plat_now_ms();
         st->enc_ms = dt;
+        st->err_active = 0u;
     } else if (rc == ENC_NOTHING) {
         st->state = STREAM_IDLE;
         st->n_skipped++;
+        st->err_active = 0u;
     } else {
-        st->state = STREAM_IDLE;
-        st->n_dropped++;
-        st->n_errors++;
-        st->drops++;
+        stop = encode_failed(st, c, rc, plat_now_ms());
     }
     plat_unlock();
     if (giveback != NULL) {
         stream_hook_give(st, giveback);
         return 0;
     }
+    if (stop != 0u) {
+        stream_stop_why(c, stop, 0u); /* state is IDLE: the buffer goes back here, mcp_net sends the record */
+    }
     return (rc == ENC_REAL || rc == ENC_SAME || rc == ENC_NOTHING) ? 0 : -rc;
 }
 
 /* ---- sending (mcp_net) ---------------------------------------------------------------------------------------------- */
 
-/* One ladder step after a frame outcome. Caller holds the lock. A STOP (quiet) is acted on by the next want_frame / pump. */
-static void ladder_note(StreamCtx *st, struct CmdCtx *c, uint32_t now)
+typedef enum {
+    ADV_MORE = 0,    /* part of the frame is on the wire, more to come */
+    ADV_DONE,        /* the whole frame is out */
+    ADV_REFUSED,     /* the socket took no byte of a new frame: drop it, the stream goes on */
+    ADV_CLOSE,       /* socket error, or no byte taken for the stall time: close the link */
+    ADV_DROP,        /* stale or unusable before any byte: drop */
+    ADV_DROP_CLOSE   /* dropped, and the link must close */
+} Adv;
+
+/* One non-blocking send of the rest of the frame. mcp_net only, lock not held, tx_busy set. Consumes the seq at the first
+ * byte taken (those bytes are on the wire). stall_ms: no byte taken for longer than this is ADV_CLOSE. */
+static Adv tx_advance(StreamCtx *st, Session *s, uint32_t stall_ms)
 {
-    LadderIn in;
-    LadderAct act;
-    in.now_ms = now;
-    in.enc_ms = st->enc_ms;
-    in.send_ms = st->send_ms;
-    in.queue = st->drops;
-    in.quiet = c->link.quiet_on;
-    st->lad = ladder_step(&st->tune, &st->req, st->lad, &in, &act);
-    if (act == LADDER_DOWN || act == LADDER_UP) {
-        st->drops = 0u; /* the queue count is per step; a good send also clears it (below) */
+    size_t n = 0;
+    size_t left = (size_t)(st->tx_total - st->tx_off);
+    int first = (st->tx_off == 0u);
+    uint32_t now;
+    int rc = plat_net_send(s->conn, st->out + st->tx_off, left, &n);
+    if (rc != PLAT_OK || n > left) {
+        return ADV_CLOSE;
     }
+    now = plat_now_ms();
+    if (n > 0u) {
+        st->tx_off += (uint32_t)n;
+        st->tx_progress_ms = now;
+        if (first) {
+            s->tx.next++;
+        }
+    }
+    if (st->tx_off == st->tx_total) {
+        return ADV_DONE;
+    }
+    if (st->tx_off == 0u) {
+        return ADV_REFUSED;
+    }
+    if (n == 0u && (uint32_t)(now - st->tx_progress_ms) > stall_ms) {
+        return ADV_CLOSE;
+    }
+    return ADV_MORE;
 }
 
-static void drop_ready(StreamCtx *st, struct CmdCtx *c, uint32_t now)
+/* The bookkeeping of one send outcome, under the lock; gives the arena back when a stop came meanwhile. 1 = close. */
+static int tx_conclude(struct CmdCtx *c, Adv res)
 {
+    StreamCtx *st = c->stream;
+    uint8_t *give = NULL;
+    int closing = (res == ADV_CLOSE || res == ADV_DROP_CLOSE);
+    uint32_t now = plat_now_ms();
     plat_lock();
+    st->tx_busy = 0u;
+    if (res == ADV_MORE) {
+        plat_unlock();
+        return 0;
+    }
+    st->tx_sess = NULL;
     st->state = STREAM_IDLE;
-    st->n_dropped++;
-    st->drops++;
-    ladder_note(st, c, now);
+    st->tx_off = 0u;
+    if (st->abort || !st->running) {
+        give = st->out; /* stopped meanwhile: no success bookkeeping */
+        st->out = NULL;
+        st->abort = 0u;
+    } else if (res == ADV_CLOSE) {
+        st->n_dropped++;
+    } else if (res == ADV_DROP || res == ADV_DROP_CLOSE) {
+        st->n_dropped++;
+        st->drops++;
+        ladder_note(st, c, now);
+    } else if (res == ADV_REFUSED) {
+        st->n_dropped++;
+        st->drops++;
+        if (!st->refusing) {
+            st->refusing = 1u;
+            st->refused_since_ms = now;
+        } else if ((uint32_t)(now - st->refused_since_ms) >= MCP_SEND_STALL_MS) {
+            closing = 1; /* the peer stopped reading (PROTOCOL.md section 1) */
+        }
+        ladder_note(st, c, now);
+    } else {
+        st->refusing = 0u;
+        st->last_emit_ms = now;
+        st->send_ms = (uint32_t)(now - st->tx_t0);
+        if (st->tx_kind == STREAM_KIND_REAL) {
+            unsigned i;
+            for (i = 0; i < 3u; i++) {
+                st->last_crc[i] = st->cand_crc[i];
+            }
+            st->last_key = st->cand_key;
+            st->last_valid = 1;
+            st->have_real = 1;
+            st->last_real_seq = st->tx_seq;
+            st->n_real++;
+            st->drops = 0u;
+            ladder_note(st, c, now);
+        } else {
+            st->n_same++;
+        }
+    }
     plat_unlock();
+    if (give != NULL) {
+        stream_hook_give(st, give);
+    }
+    return closing;
+}
+
+int stream_tx_finish(struct CmdCtx *c, Session *s)
+{
+    StreamCtx *st;
+    Adv res;
+    if (c == NULL || c->stream == NULL || s == NULL) {
+        return 0;
+    }
+    st = c->stream;
+    plat_lock();
+    if (st->state != STREAM_SENDING || st->tx_sess != s || st->tx_busy) {
+        plat_unlock();
+        return 0;
+    }
+    st->tx_busy = 1u;
+    plat_unlock();
+    for (;;) { /* ends: each pass takes a byte (the frame is finite) or runs toward MCP_SEND_STALL_MS */
+        res = tx_advance(st, s, MCP_SEND_STALL_MS);
+        if (res != ADV_MORE) {
+            break;
+        }
+        plat_sleep_ms(2u);
+    }
+    return tx_conclude(c, res);
+}
+
+/* The stopped record owed to s, once no frame is half sent. 1 = the send failed (close). */
+static int send_note(struct CmdCtx *c, Session *s)
+{
+    StreamCtx *st = c->stream;
+    uint8_t p[STREAM_STOPPED_LEN];
+    uint16_t flags;
+    plat_lock();
+    if (st->note_sess != s || st->state == STREAM_SENDING) {
+        plat_unlock();
+        return 0;
+    }
+    wr_u16(p, st->note_code);
+    wr_u32(p + 2, st->note_detail);
+    flags = (uint16_t)(STREAM_F_STOPPED | ((uint16_t)st->note_rung << STREAM_RUNG_SHIFT));
+    st->note_sess = NULL;
+    plat_unlock();
+    return (session_send(s, PT_FRAME, flags, p, sizeof p) != 0) ? 1 : 0;
 }
 
 int stream_pump(struct CmdCtx *c, Session *s)
 {
     StreamCtx *st;
     uint32_t now;
-    uint32_t t0;
     uint32_t len;
-    uint32_t total;
     uint32_t seq;
     uint16_t flags;
     uint8_t kind;
     uint8_t *out;
+    uint32_t t0;
     ProtoHeader h;
-    size_t off = 0;
-    int closing = 0;
-    int refused = 0;
-    int quiet;
     if (c == NULL || c->stream == NULL || s == NULL) {
         return 0;
     }
     st = c->stream;
     now = plat_now_ms();
     plat_lock();
+    if (st->state == STREAM_SENDING && st->tx_sess == s && !st->tx_busy) {
+        st->tx_busy = 1u; /* a half-sent frame: one more try */
+        plat_unlock();
+        return tx_conclude(c, tx_advance(st, s, st->tune.send_stall_ms));
+    }
+    if (st->note_sess == s) {
+        plat_unlock();
+        return send_note(c, s);
+    }
     if (!st->running || st->sess != s) {
         plat_unlock();
         return 0;
     }
-    quiet = c->link.quiet_on;
-    if (quiet || st->state != STREAM_READY) {
+    if (c->link.quiet_on) {
         plat_unlock();
-        if (quiet) {
-            stream_stop(c);
-        }
+        stream_stop_why(c, MCP_E_BUSY, STREAM_BUSY_QUIET);
+        return send_note(c, s);
+    }
+    if (st->state != STREAM_READY) {
+        plat_unlock();
         return 0;
     }
     st->state = STREAM_SENDING;
+    st->tx_busy = 1u;
+    st->tx_sess = s;
+    st->tx_off = 0u;
     kind = st->kind;
     len = st->payload_len;
     out = st->out;
     flags = (uint16_t)((uint16_t)st->frame_rung << STREAM_RUNG_SHIFT);
     plat_unlock();
 
+    t0 = plat_now_ms(); /* before the tag: the HMAC over up to 64 KB counts in send_ms (S8) */
     if ((uint32_t)(now - st->ready_ms) > st->tune.stale_ms || (kind == STREAM_KIND_SAME && !st->have_real)) {
-        drop_ready(st, c, now); /* PLAN 5.6: nothing older than 2 s goes out as if it were current */
-        return 0;
+        return tx_conclude(c, ADV_DROP); /* PLAN 5.6: nothing older than 2 s goes out as if it were current */
     }
     if (s->tx.next > 0xFFFFFFFFu) {
-        drop_ready(st, c, now);
-        return 1;
+        return tx_conclude(c, ADV_DROP_CLOSE);
     }
     seq = (uint32_t)s->tx.next;
     if (kind == STREAM_KIND_SAME) {
@@ -789,70 +1082,13 @@ int stream_pump(struct CmdCtx *c, Session *s)
     h.flags = flags;
     if (proto_header_encode(out, &h) != PROTO_OK ||
         proto_tag(s->key, PROTO_DIR_CONSOLE, out, out + PROTO_HEADER_LEN, len, out + PROTO_HEADER_LEN + len) != PROTO_OK) {
-        drop_ready(st, c, now);
-        return 1;
+        return tx_conclude(c, ADV_DROP_CLOSE);
     }
-    total = PROTO_HEADER_LEN + len + PROTO_TAG_LEN;
-    t0 = plat_now_ms();
-    for (;;) {
-        size_t n = 0;
-        int rc = plat_net_send(s->conn, out + off, total - off, &n);
-        if (rc != PLAT_OK || n > total - off) {
-            closing = 1;
-            break;
-        }
-        off += n;
-        if (off == total) {
-            break;
-        }
-        if (off == 0u) {
-            refused = 1; /* the peer is not reading: drop the frame, the stream goes on */
-            break;
-        }
-        if ((uint32_t)(plat_now_ms() - t0) > st->tune.send_wait_ms) {
-            closing = 1; /* a half frame cannot be dropped */
-            break;
-        }
-        plat_sleep_ms(1u);
-    }
-    now = plat_now_ms();
-    plat_lock();
-    st->state = STREAM_IDLE;
-    if (closing) {
-        st->n_dropped++;
-    } else if (refused) {
-        st->n_dropped++;
-        st->drops++;
-        if (!st->refusing) {
-            st->refusing = 1u;
-            st->refused_since_ms = now;
-        } else if ((uint32_t)(now - st->refused_since_ms) >= MCP_SEND_STALL_MS) {
-            closing = 1; /* the peer stopped reading (PROTOCOL.md section 1) */
-        }
-        ladder_note(st, c, now);
-    } else {
-        s->tx.next++;
-        st->refusing = 0u;
-        st->last_emit_ms = now;
-        st->send_ms = (uint32_t)(now - t0);
-        if (kind == STREAM_KIND_REAL) {
-            unsigned i;
-            for (i = 0; i < 3u; i++) {
-                st->last_crc[i] = st->cand_crc[i];
-            }
-            st->last_key = st->cand_key;
-            st->last_valid = 1;
-            st->have_real = 1;
-            st->last_real_seq = seq;
-            st->n_real++;
-            st->drops = 0u;
-            ladder_note(st, c, now);
-        } else {
-            st->n_same++;
-        }
-    }
-    plat_unlock();
-    return closing ? 1 : 0;
+    st->tx_total = PROTO_HEADER_LEN + len + PROTO_TAG_LEN;
+    st->tx_seq = seq;
+    st->tx_kind = kind;
+    st->tx_t0 = t0;
+    return tx_conclude(c, tx_advance(st, s, st->tune.send_stall_ms));
 }
 
 int stream_step(struct CmdCtx *c)
@@ -866,6 +1102,9 @@ int stream_step(struct CmdCtx *c)
     }
     plat_lock();
     s = c->stream->sess;
+    if (s == NULL) {
+        s = (c->stream->tx_sess != NULL) ? c->stream->tx_sess : c->stream->note_sess;
+    }
     plat_unlock();
     return (s != NULL) ? stream_pump(c, s) : 0;
 }

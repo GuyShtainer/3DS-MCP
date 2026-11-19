@@ -7,6 +7,7 @@
 
 #include "b32.h"
 #include "cmd.h"
+#include "cmd_stream.h"
 #include "hmac.h"
 #include "plat.h"
 
@@ -177,6 +178,9 @@ int session_send(Session *s, uint8_t type, uint16_t flags, const uint8_t *payloa
     int rc;
     if (s == NULL || (payload == NULL && len > 0u) || len > PROTO_MAX_LEN_BULK) {
         return PROTO_E_ARG;
+    }
+    if (s->role == MCP_ROLE_STREAM && s->cmd != NULL && s->cmd->stream != NULL && stream_tx_finish(s->cmd, s) != 0) {
+        return PLAT_E_IO; /* a half-sent stream frame could not be finished: close */
     }
     h.type = type;
     h.seq = 0;
@@ -671,7 +675,7 @@ static int pump_tail(Session *s)
     if (s->state != SESS_AUTHED && (uint32_t)(now - s->start_ms) > MCP_AUTH_TIMEOUT_MS) {
         return 1;
     }
-    if (!cmd_outstanding(s) && (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
+    if (!cmd_outstanding(s) && !stream_owns(s->cmd, s) && (uint32_t)(now - s->last_rx_ms) > MCP_IDLE_TIMEOUT_MS) {
         return 1;
     }
     return 0;

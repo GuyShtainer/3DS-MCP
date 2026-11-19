@@ -32,6 +32,7 @@ static StreamReq req_of(unsigned screens, unsigned quality, unsigned scale, unsi
     r.quality = (uint8_t)quality;
     r.scale = (uint8_t)scale;
     r.fps = (uint8_t)fps;
+    r.pin = 0;
     return r;
 }
 
@@ -56,7 +57,7 @@ static void test_rungs(void)
     expect(stream_rung_up(&r, RUNG_FULL, t) == RUNG_FULL, "up at the first rung holds");
 
     e = stream_effective(&r, RUNG_FULL, t);
-    expect(e.screens == 3 && e.quality == MJ_Q_HIGH && !e.half && e.fps == 16 && !e.drop, "rung 0 = the request");
+    expect(e.screens == 3 && e.quality == MJ_Q_HIGH && !e.half && e.fps == 16 && e.drop, "rung 0 = the request, newest wins always");
     e = stream_effective(&r, RUNG_DROP, t);
     expect(e.drop && e.fps == 16 && e.quality == MJ_Q_HIGH, "rung drop: only the drop flag");
     e = stream_effective(&r, RUNG_FPS, t);
@@ -265,18 +266,23 @@ static int collect(RFrame *f, size_t max)
 }
 
 /* One command from the Mac and the one reply. */
-static int command(uint8_t type, const uint8_t *p, size_t n, RFrame *reply, int *closed)
+static int command_f(uint8_t type, uint16_t flags, const uint8_t *p, size_t n, RFrame *reply, int *closed)
 {
     int c = 0;
     size_t got;
     int cnt;
-    (void)mac_feed(&g_m, g_s.conn, type, 0, p, n);
+    (void)mac_feed(&g_m, g_s.conn, type, flags, p, n);
     got = pump_drain(&g_s, &c, g_buf, sizeof g_buf);
     if (closed != NULL) {
         *closed = c;
     }
     cnt = mac_parse(&g_m, g_buf, got, reply, 1);
     return cnt;
+}
+
+static int command(uint8_t type, const uint8_t *p, size_t n, RFrame *reply, int *closed)
+{
+    return command_f(type, 0u, p, n, reply, closed);
 }
 
 static unsigned err_code(const RFrame *f)
@@ -611,8 +617,9 @@ static void test_stop_in_frame(void)
     expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "START a fourth time");
     g_c.link.quiet_on = 1;
     tick(100);
-    expect(stream_want_frame(&g_c, px.now_ms) == 0 && !stream_running(&g_c) && !g_arena_used, "QUIET: stopped, no capture");
+    expect(stream_want_frame(&g_c, px.now_ms) == 0 && stream_running(&g_c), "QUIET: mcp_enc takes no capture and stops nothing (B1)");
     g_c.link.quiet_on = 0;
+    expect(command(CMD_T_STREAM_STOP, NULL, 0, &r, &closed) == 1 && !g_arena_used, "stopped again");
 }
 
 static void test_stalled_peer(void)
@@ -662,14 +669,6 @@ static void test_stalled_peer(void)
     expect(k >= 600, "and not before");
     px.net_room_on = 0;
 
-    /* a frame taken only in part: the link closes once send_wait_ms is up (a half frame cannot be dropped) */
-    expect(world(MCP_ROLE_STREAM) == 0, "reopen");
-    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "START");
-    px.net_room_on = 1;
-    px.net_room = 100u;
-    tick(100);
-    expect(stream_step(&g_c) == 1, "a half-sent frame: close");
-    expect(px_loop_pending(g_s.conn) == 100u, "exactly the bytes the peer took");
     px.net_room_on = 0;
 }
 
@@ -736,10 +735,10 @@ static void test_e2e_100(void)
     const uint8_t start[4] = { 3, MJ_Q_MED, 1, 30 };
     expect(world(MCP_ROLE_STREAM) == 0, "open");
     expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
-    for (k = 0; got < 100 && k < 1000; k++) {
+    for (k = 0; got < 100 && k < 2000; k++) {
         int cnt;
         int i;
-        if (k % 7 != 6) { /* now and then the picture holds still */
+        if (k % 60 < 40) { /* now and then the picture holds still (20 steps = 680 ms, over same_ms) */
             poke((unsigned)k);
         }
         tick(34);
@@ -773,8 +772,417 @@ static void test_e2e_100(void)
     expect(got == 100, "100 real frames arrived");
     expect(bad == 0, "every header, tag, sequence, rung, image header and JPEG checked out");
     expect(g_st.n_real >= 100u && g_st.n_errors == 0u, "no encode errors");
-    (void)same;
+    expect(same > 0, "the 'same' records were counted");
     expect(command(CMD_T_STREAM_STOP, NULL, 0, &r, &closed) == 1 && r.h.type == PT_OK, "STOP");
+}
+
+/* ---- the M8b fix round: stopped records, resumable sends, menu, pins, idle, modes ------------------------------------ */
+
+static void fill_noise(void)
+{
+    uint32_t x = 0x9E3779B9u;
+    size_t i;
+    for (i = 0; i < SHOT_VRAM_SIZE; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        px.vram[i] = (uint8_t)x;
+    }
+}
+
+/* The stopped record among frames f[0..cnt): its index, or -1. */
+static int find_note(const RFrame *f, int cnt, unsigned *code, uint32_t *detail)
+{
+    int i;
+    for (i = 0; i < cnt; i++) {
+        if (f[i].h.type == PT_FRAME && (f[i].h.flags & STREAM_F_STOPPED) != 0u && f[i].h.len == STREAM_STOPPED_LEN) {
+            *code = (unsigned)(f[i].p[0] | (f[i].p[1] << 8));
+            *detail = rd_u32(f[i].p + 2);
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Steps the stream every 100 ms for up to max_steps; returns at the first stopped record (index in *at) or when the
+ * stream has stopped. */
+static int run_until_note(unsigned max_steps, unsigned *code, uint32_t *detail, unsigned *rung, unsigned *real)
+{
+    unsigned k;
+    *real = 0;
+    for (k = 0; k < max_steps; k++) {
+        int cnt;
+        int i;
+        tick(100);
+        (void)stream_step(&g_c);
+        cnt = collect(g_f, 64);
+        if (cnt < 0) {
+            return -2;
+        }
+        for (i = 0; i < cnt; i++) {
+            if (g_f[i].h.type == PT_FRAME && (g_f[i].h.flags & (STREAM_F_SAME | STREAM_F_STOPPED)) == 0u) {
+                (*real)++;
+            }
+        }
+        if (find_note(g_f, cnt, code, detail) >= 0) {
+            i = find_note(g_f, cnt, code, detail);
+            *rung = (unsigned)(g_f[i].h.flags >> STREAM_RUNG_SHIFT);
+            return (int)k;
+        }
+    }
+    return -1;
+}
+
+static void test_too_big(void)
+{
+    const uint8_t start[4] = { 3, MJ_Q_BEST, 1, 15 };
+    RFrame r;
+    int closed = 0;
+    unsigned code = 0;
+    uint32_t detail = 99;
+    unsigned rung = 0;
+    unsigned real = 0;
+    int at;
+    /* noise on both screens at best: with the real 64 KB arena the ladder walks down until the frame fits */
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    fill_noise();
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    {
+        unsigned k;
+        unsigned total = 0;
+        for (k = 0; k < 200u; k++) {
+            int cnt;
+            int i;
+            tick(100);
+            (void)stream_step(&g_c);
+            cnt = collect(g_f, 64);
+            for (i = 0; i < cnt; i++) {
+                total += (g_f[i].h.type == PT_FRAME && (g_f[i].h.flags & (STREAM_F_SAME | STREAM_F_STOPPED)) == 0u) ? 1u : 0u;
+            }
+        }
+        expect(g_st.n_errors > 0u && g_st.lad.rung > 0u, "noise at best: TOO_BIG steps the ladder down at once");
+        expect(total > 0u && g_st.n_real > 0u, "and frames flow at a rung where they fit");
+    }
+    (void)command(CMD_T_STREAM_STOP, NULL, 0, &r, &closed);
+    /* a payload that never fits: down to the last rung, then a stopped record TOO_BIG */
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    fill_noise();
+    g_st.payload_cap = 2000u;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    at = run_until_note(100, &code, &detail, &rung, &real);
+    expect(at >= 0 && code == MCP_E_TOO_BIG && detail == 0u, "nothing fits: a stopped record TOO_BIG 0");
+    expect(rung == RUNG_TOP && real == 0u, "the record names the last rung; no frame was ever sent");
+    expect(!stream_running(&g_c) && !g_arena_used && stream_quiesced(&g_c), "stream stopped, arena back");
+    expect(at >= 6, "the ladder took a rung per frame time, not all at once");
+    (void)collect(g_f, 4);
+    expect(stream_step(&g_c) == 0 && collect(g_f, 4) == 0, "and the record comes once");
+}
+
+static void test_persistent_error(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    RFrame r;
+    int closed = 0;
+    unsigned code = 0;
+    uint32_t detail = 99;
+    unsigned rung = 0;
+    unsigned real = 0;
+    int at;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    px.regs[0].addr1 = 0x100u;
+    px.regs[0].addr2 = 0x100u; /* a bad top address: BAD_FB on every frame */
+    at = run_until_note(100, &code, &detail, &rung, &real);
+    expect(at >= 0 && code == MCP_E_BAD_FB && detail == 0u, "a persistent BAD_FB: a stopped record BAD_FB");
+    expect(at >= 19 && at <= 24, "after about err_stop_ms (2 s of 100 ms steps), not before");
+    expect(!stream_running(&g_c) && !g_arena_used, "stopped, arena back");
+    expect(g_st.n_errors >= 10u, "the errors were counted");
+}
+
+static void test_quiet_and_poll(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    RFrame r;
+    int closed = 0;
+    unsigned code = 0;
+    uint32_t detail = 99;
+    unsigned rung = 0;
+    unsigned real = 0;
+    int at;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    tick(100);
+    (void)stream_step(&g_c);
+    (void)collect(g_f, 8);
+    g_c.link.quiet_on = 1;
+    at = run_until_note(5, &code, &detail, &rung, &real);
+    expect(at == 0 && code == MCP_E_BUSY && detail == STREAM_BUSY_QUIET, "QUIET mid-stream: a stopped record BUSY 2");
+    expect(!stream_running(&g_c) && !g_arena_used, "and the stream is stopped");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && err_code(&r) == MCP_E_BUSY &&
+               err_detail(&r) == STREAM_BUSY_QUIET,
+           "START under QUIET: BUSY 2");
+    g_c.link.quiet_on = 0;
+
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    stream_mem_poll(&g_c, g_c.sys_floor);
+    expect(stream_running(&g_c), "the poll at the floor: still running");
+    stream_mem_poll(&g_c, g_c.sys_floor - 1u);
+    expect(!stream_running(&g_c) && !g_arena_used, "the poll under the floor: stopped, arena back");
+    at = run_until_note(3, &code, &detail, &rung, &real);
+    expect(at == 0 && code == MCP_E_LOW_MEMORY && detail == 0u, "a stopped record LOW_MEMORY 0");
+    stream_mem_poll(&g_c, 0u);
+    expect(stream_step(&g_c) == 0 && collect(g_f, 4) == 0, "a poll with nothing running says nothing");
+}
+
+static void test_menu(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    RFrame r;
+    int closed = 0;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    px.menu_open = 1;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && err_code(&r) == MCP_E_BUSY &&
+               err_detail(&r) == STREAM_BUSY_MENU && !closed,
+           "menu open: BUSY 4");
+    expect(g_arena_takes == 0 && !g_arena_used && !stream_running(&g_c), "and no arena was taken");
+    px.menu_open = 0;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "menu closed: OK");
+}
+
+/* B4: 70 s through session_pump with no byte from the Mac stays open while the stream runs, and closes without it. */
+static void test_idle(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    RFrame r;
+    int closed = 0;
+    int k;
+    int shut = 0;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    for (k = 0; k < 700 && !shut; k++) {
+        tick(100);
+        shut = session_pump(&g_s) != 0 || stream_step(&g_c) != 0;
+        expect(collect(g_f, 64) >= 0, "frames parse");
+    }
+    expect(!shut && stream_running(&g_c), "70 s with no Mac byte: the stream connection stays open");
+    expect(g_st.n_real >= 1u && g_st.n_same >= 100u, "and 'same' records flowed");
+    expect(command(CMD_T_STREAM_STOP, NULL, 0, &r, &closed) == 1 && r.h.type == PT_OK, "STOP");
+    shut = 0;
+    for (k = 0; k < 700 && !shut; k++) {
+        tick(100);
+        shut = session_pump(&g_s) != 0;
+    }
+    expect(shut, "with no stream running the 60 s idle rule closes it");
+}
+
+/* B5: a frame that the socket takes 100 bytes at a time. */
+static void test_resumable(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_LOW, 2, 10 };
+    RFrame r;
+    int closed = 0;
+    int k;
+    int rc = 0;
+    int cnt;
+    uint64_t seq0;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 100u;
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "a frame is ready");
+    seq0 = g_s.tx.next;
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.state == STREAM_SENDING && px_loop_pending(g_s.conn) == 100u &&
+               g_s.tx.next == seq0 + 1u,
+           "first offer: 100 bytes taken, the seq is consumed, the frame stays SENDING");
+    expect(!stream_quiesced(&g_c), "not quiesced while a frame is half sent");
+    for (k = 0; k < 5000 && g_st.state == STREAM_SENDING && rc == 0; k++) {
+        tick(500); /* slow progress: over send_stall_ms in all, never that long between two bytes */
+        px.net_room = 100u;
+        rc = stream_pump(&g_c, &g_s);
+    }
+    expect(rc == 0 && g_st.state == STREAM_IDLE && k > 4 && 500u * (unsigned)k > g_st.tune.send_stall_ms,
+           "finished over many passes and more than send_stall_ms in all, the link kept");
+    cnt = collect(g_f, 8);
+    expect(cnt == 1 && check_real(&g_f[0], 1, 1) == 1u && g_f[0].h.seq + 1u == g_s.tx.next, "arrived whole with its seq");
+    expect(g_st.n_real == 1u && g_st.send_ms == 500u * (unsigned)k, "counted once; send_ms spans first byte to last");
+    px.net_room_on = 0;
+    (void)command(CMD_T_STREAM_STOP, NULL, 0, &r, &closed);
+
+    /* a SET and a PING in the middle of a frame get their reply after it, and both parse */
+    {
+        const uint8_t set[4] = { 1, MJ_Q_LOW, 2, 10 };
+        unsigned pass;
+        for (pass = 0; pass < 2u; pass++) {
+            size_t got;
+            int c2 = 0;
+            expect(world(MCP_ROLE_STREAM) == 0, "open");
+            expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+            px.net_room_on = 1;
+            px.net_room_conn = g_s.conn;
+            px.net_room = 100u;
+            tick(100);
+            expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0, "ready");
+            expect(stream_pump(&g_c, &g_s) == 0 && g_st.state == STREAM_SENDING, "half sent");
+            px.net_room_on = 0; /* the peer reads again */
+            if (pass == 0u) {
+                (void)mac_feed(&g_m, g_s.conn, CMD_T_STREAM_SET, 0, set, 4u);
+            } else {
+                (void)mac_feed(&g_m, g_s.conn, PT_PING, 0, NULL, 0u);
+            }
+            got = pump_drain(&g_s, &c2, g_buf, sizeof g_buf);
+            cnt = mac_parse(&g_m, g_buf, got, g_f, 4);
+            expect(!c2 && cnt == 2 && g_f[0].h.type == PT_FRAME && check_real(&g_f[0], 1, 1) == 1u && g_f[1].h.type != PT_FRAME &&
+                       g_f[1].h.type != PT_ERR,
+                   pass == 0u ? "STREAM_SET mid-frame: the frame whole, then its OK" : "PING mid-frame: the frame whole, then its reply");
+            expect(g_st.state == STREAM_IDLE, "and the frame is over");
+        }
+    }
+
+    /* no progress for send_stall_ms closes the link */
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 100u;
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && stream_pump(&g_c, &g_s) == 0, "half sent");
+    px.net_room = 0u;
+    tick(1000);
+    expect(stream_pump(&g_c, &g_s) == 0, "1 s without a byte: the link stays");
+    tick(1000);
+    expect(stream_pump(&g_c, &g_s) == 0, "2 s without a byte: still not over");
+    tick(1);
+    expect(stream_pump(&g_c, &g_s) == 1, "over send_stall_ms without a byte: close");
+    cmd_session_gone(&g_s);
+    expect(!stream_running(&g_c) && !g_arena_used && stream_quiesced(&g_c), "the connection ended: arena back");
+    px.net_room_on = 0;
+}
+
+/* B1 on one thread: a stop while a frame is half sent keeps the arena until the frame is over. */
+static void test_stop_while_sending(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_LOW, 2, 10 };
+    RFrame r;
+    int closed = 0;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    expect(stream_owns(&g_c, &g_s), "the stream runs on this connection");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 100u;
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && stream_pump(&g_c, &g_s) == 0 &&
+               g_st.state == STREAM_SENDING,
+           "half sent");
+    stream_stop(&g_c);
+    expect(!stream_running(&g_c) && g_arena_used && !stream_quiesced(&g_c) && !stream_owns(&g_c, &g_s),
+           "stop while SENDING: the buffer is not given back");
+    px.net_room_on = 0;
+    expect(stream_step(&g_c) == 0, "the next pass finishes the frame");
+    expect(!g_arena_used && stream_quiesced(&g_c), "then gives the buffer back");
+    expect(collect(g_f, 4) == 1 && check_real(&g_f[0], 1, 1) == 1u, "the frame went out whole");
+    expect(g_st.n_real == 0u, "and is not counted as a success");
+
+    /* the connection ending mid-frame gives it back at once */
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START again");
+    px.net_room_on = 1;
+    px.net_room_conn = g_s.conn;
+    px.net_room = 100u;
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && stream_pump(&g_c, &g_s) == 0 &&
+               g_st.state == STREAM_SENDING,
+           "half sent again");
+    cmd_session_gone(&g_s);
+    expect(!g_arena_used && stream_quiesced(&g_c), "session gone mid-frame: back at once");
+    px.net_room_on = 0;
+}
+
+/* S1: a waiting READY frame is replaced at rung 0. S2: pins. */
+static void test_newest_and_pins(void)
+{
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    RFrame r;
+    int closed = 0;
+    const StreamTune *t = &STREAM_TUNE_DEFAULT;
+    StreamReq q = req_of(3, MJ_Q_HIGH, 1, 16);
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "START");
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "a frame waits");
+    poke(5);
+    tick(100);
+    expect(stream_want_frame(&g_c, px.now_ms) == 1 && g_st.n_dropped == 1u && g_st.lad.rung == 0u,
+           "rung 0: the waiting frame is replaced by the newer capture");
+    expect(stream_encode(&g_c) == 0 && g_st.state == STREAM_READY, "and the new one is ready");
+
+    q.pin = (1u << RUNG_FPS) | (1u << RUNG_QUAL);
+    expect(stream_rung_down(&q, RUNG_DROP, t) == RUNG_LOW, "pinned fps and quality rungs are skipped on the way down");
+    expect(stream_rung_up(&q, RUNG_LOW, t) == RUNG_DROP, "and on the way up");
+    {
+        StreamEff e = stream_effective(&q, RUNG_LOW, t);
+        expect(e.fps == 16 && e.quality == MJ_Q_LOW, "a pinned rung changes nothing in the settings");
+    }
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command_f(CMD_T_STREAM_START, 0x0001u, start, 4, &r, &closed) == 1 && err_code(&r) == MCP_E_BAD_FRAME && closed,
+           "flag bit 0: BAD_FRAME, closed");
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command_f(CMD_T_STREAM_START, 0x0080u, start, 4, &r, &closed) == 1 && err_code(&r) == MCP_E_BAD_FRAME && closed,
+           "flag bit 7: BAD_FRAME, closed");
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command_f(CMD_T_STREAM_START, 0x0014u, start, 4, &r, &closed) == 1 && r.h.type == PT_OK && g_st.req.pin == 0x14u,
+           "START with pins 2 and 4: OK, kept");
+    {
+        const uint8_t set[4] = { 1, MJ_Q_MED, 1, 10 };
+        expect(command_f(CMD_T_STREAM_SET, 0x0008u, set, 4, &r, &closed) == 1 && r.h.type == PT_OK && g_st.req.pin == 0x08u,
+               "SET replaces the pins");
+    }
+}
+
+/* The right eye with 3D on, and the 800-line wide mode, through the stream. */
+static void test_modes(void)
+{
+    const uint8_t start3d[4] = { 5, MJ_Q_MED, 1, 10 };
+    const uint8_t startw[4] = { 1, MJ_Q_LOW, 2, 10 };
+    RFrame r;
+    int closed = 0;
+    int cnt;
+    ShotHdr h0;
+    ShotHdr h1;
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    px.regs[0].fmt = (px.regs[0].fmt & ~0x40u) | 0x20u;
+    px.regs[2].fmt = px.regs[0].fmt;
+    (void)px_fake_paint(0);
+    (void)px_fake_paint(2);
+    expect(command(CMD_T_STREAM_START, start3d, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START left and right eye");
+    tick(100);
+    (void)stream_step(&g_c);
+    cnt = collect(g_f, 8);
+    expect(cnt == 1 && g_f[0].h.type == PT_FRAME && g_f[0].h.len > 2u * SHOT_HDR_LEN, "one frame");
+    if (cnt == 1 && g_f[0].h.len > 2u * SHOT_HDR_LEN) {
+        uint32_t off = 2u * SHOT_HDR_LEN;
+        expect(shot_hdr_decode(g_f[0].p, &h0) == 0 && shot_hdr_decode(g_f[0].p + SHOT_HDR_LEN, &h1) == 0 && h0.screen == 0 &&
+                   h1.screen == 2 && (h0.flags & SHOT_F_3D) != 0u && h0.format == STREAM_JPEG_FMT && h1.format == STREAM_JPEG_FMT,
+               "3D: left then right eye, JPEG headers");
+        expect(off + h0.bytes + h1.bytes == g_f[0].h.len && jpeg_ok(g_f[0].p + off, h0.bytes) &&
+                   jpeg_ok(g_f[0].p + off + h0.bytes, h1.bytes),
+               "both JPEGs whole");
+    }
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    px.regs[0].fmt &= ~0x60u; /* 800 lines */
+    (void)px_fake_paint(0);
+    expect(command(CMD_T_STREAM_START, startw, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START wide");
+    tick(100);
+    (void)stream_step(&g_c);
+    cnt = collect(g_f, 8);
+    expect(cnt == 1 && g_f[0].h.type == PT_FRAME && g_f[0].h.len > SHOT_HDR_LEN, "one wide frame");
+    if (cnt == 1 && g_f[0].h.len > SHOT_HDR_LEN) {
+        expect(shot_hdr_decode(g_f[0].p, &h0) == 0 && h0.format == STREAM_JPEG_FMT && h0.pixels == 120u && h0.lines == 400u &&
+                   h0.bytes + SHOT_HDR_LEN == g_f[0].h.len && jpeg_ok(g_f[0].p + SHOT_HDR_LEN, h0.bytes),
+               "wide mode at half size: 120 x 400 JPEG");
+    }
 }
 
 int main(void)
@@ -789,6 +1197,15 @@ int main(void)
     test_stalled_peer();
     test_ladder_live();
     test_e2e_100();
+    test_too_big();
+    test_persistent_error();
+    test_quiet_and_poll();
+    test_menu();
+    test_idle();
+    test_resumable();
+    test_stop_while_sending();
+    test_newest_and_pins();
+    test_modes();
     printf("test_stream: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }
