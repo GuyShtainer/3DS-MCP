@@ -67,6 +67,8 @@ class Reason(str, Enum):
     STREAM_RUNNING = "stream_running"  # a stream is already running (or the other kind runs): the two never run together
     NTR_RUNNING = "ntr_running"
     NO_STREAM = "no_stream"  # no stream is running to read
+    START_IN_PROGRESS = "start_in_progress"  # a stream start is connecting: a stop sent nothing
+    SCREEN_ABSENT = "screen_absent"  # the running stream was not asked for that screen
     HEALTH_DUE = "health_due"  # the console link was lost: n3ds_ir_health or n3ds_screenshot must pass first
     # Phase 2 (PLAN 5.0): each lane's codes, merged here by the main loop
     TEMPLATE_MISMATCH = "template_mismatch"

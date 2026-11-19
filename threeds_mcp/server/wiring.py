@@ -312,7 +312,7 @@ def _manifest_status(manifests: ManifestRegistry) -> dict[str, Any]:
 def _record_root(console: Console) -> Any:
     """Where recordings and contact sheets go: the open run's folder, else ``<state dir>/records``."""
     run = console.run.current()
-    return state_dir() / Path(run.folder) if run is not None else state_dir() / "records"
+    return Path(run.folder) if run is not None else state_dir() / "records"
 
 
 def _files_status(files: SdFiles) -> dict[str, Any]:

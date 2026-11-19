@@ -97,12 +97,13 @@ def follow(session: StreamSession, seconds: float, on_record: Callable[[StreamRe
     a window that falls into such a gap is not passed off as a full one (PLAN 5.6)."""
     now = time.monotonic()
     end = now + seconds
-    behind = session.quiet_s()  # the quiet time already behind the window counts (no record yet: the clock starts now)
+    behind = session.real(session.quiet_s())  # the quiet time already behind the window counts (no record yet: the clock starts now)
+    limit = session.real(session.stale_s)  # both in real seconds: the session clock may run fast under a test
     last = now if behind == float("inf") else now - behind
     seen = max((r.seq for r in session.records()), default=-1)
     while True:
         now = time.monotonic()
-        quiet = session.stale_s - (now - last)
+        quiet = limit - (now - last)
         if quiet <= 0:
             return "stale" if session.state == "running" else session.state
         left = end - now

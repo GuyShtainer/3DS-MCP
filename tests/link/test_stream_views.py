@@ -36,6 +36,7 @@ class Rig:
         self.hub = StreamHub(lambda: self.target, session_factory=lambda t: StreamSession(t, silence_s=silence), **ntr)
         table = RouteTable(lambda: det(), lambda: 0.0)
         table.refresh()
+        self.table = table
         self.root = directory / "rec"
         specs = build_stream_specs(self.hub, table, record_root=lambda: self.root, link_target=lambda: self.target)
         self.rig = make_screen_rig(directory, extra_specs=specs, spec_kw={"stream": self.hub})
@@ -294,3 +295,86 @@ async def test_both_screens_need_both_and_a_top_stream_leaves_the_bottom_to_the_
     text = await r.text("n3ds_wait_for_change", screen="bottom", region=[0, 0, 10, 10], timeout=2)
     assert text.startswith("REFUSED") and "screen_absent" not in text, text  # the shot road, which needs a context
 
+
+
+# ---- the second review round (M8c re-check: S6, N11 to N13, S4) ---------------------------------------------------------
+async def test_a_stop_behind_a_start_in_progress_is_refused_and_sends_nothing(rig):
+    r = rig("--stream")
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    holder_ready, release = threading.Event(), threading.Event()
+
+    def hold():  # a start that is still connecting holds the hub lock
+        with r.hub._lock:
+            holder_ready.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert holder_ready.wait(5)
+        began = time.monotonic()
+        text = await r.text("n3ds_stream_stop")
+        assert time.monotonic() - began < 3.0 and text.startswith("REFUSED start_in_progress"), text
+        assert r.hub.live() is not None  # nothing was sent: the fake's stream still runs
+    finally:
+        release.set()
+        thread.join()
+    assert (await r.text("n3ds_stream_stop")).startswith("OK") and r.hub.live() is None
+
+
+async def test_record_keeps_the_start_checks_own_code(rig, monkeypatch):
+    r = rig("--stream", "--stream-still", "0")
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    session = r.hub.session
+    assert wait_until(lambda: session.counts["real"] >= 1)
+    monkeypatch.setattr(session, "screen", lambda *a, **k: Settled(ResultKind.FAILED, "stream_lost", "stream", "the stream was lost"))
+    text = await r.text("n3ds_record", seconds=2)
+    assert text.startswith("FAILED") and "stream_lost" in text and "stale_frame" not in text, text
+    folder = next(r.root.glob("record-*"))
+    assert json.loads((folder / "manifest.json").read_text())["status"] == "lost"
+
+
+async def test_watch_on_a_screen_the_stream_did_not_ask_for_is_refused_at_once(rig):
+    r = rig("--stream")
+    assert (await r.text("n3ds_stream_start", screens="top")).startswith("OK")
+    began = time.monotonic()
+    text = await r.text("n3ds_watch", screen="bottom", seconds=5)
+    assert text.startswith("REFUSED screen_absent") and time.monotonic() - began < 2.0, text
+
+
+async def test_follow_measures_quiet_time_on_the_session_clock():
+    class Fast:
+        def real(self, seconds):
+            return seconds / 100.0
+
+    class Quiet:
+        stale_s = 2.0  # clock seconds: 0.02 real seconds on the fast clock
+        state = "running"
+
+        def __init__(self):
+            self._clock = Fast()
+
+        def real(self, seconds):
+            return self._clock.real(seconds)
+
+        def quiet_s(self):
+            return 0.0
+
+        def records(self):
+            return []
+
+        def wait_for_record(self, after, timeout):
+            time.sleep(timeout)
+            return None
+
+    began = time.monotonic()
+    assert streamview.follow(Quiet(), 5.0, lambda record: None) == "stale"
+    assert time.monotonic() - began < 1.0  # 0.02 real seconds, not the 2 real seconds a mixed-up unit would wait
+
+
+async def test_screen_without_a_stream_keeps_the_routes_own_refusal(rig):
+    r = rig("--stream")
+    r.table._detector = lambda: det("stock", "not_paired")
+    r.table.refresh()
+    text = await r.text("n3ds_screen")
+    assert text.startswith("REFUSED link_not_paired"), text

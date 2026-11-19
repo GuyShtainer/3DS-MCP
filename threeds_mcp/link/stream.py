@@ -200,6 +200,10 @@ class StreamSession:
         """The stale limit of this session, in clock seconds."""
         return self._stale_s
 
+    def real(self, seconds: float) -> float:
+        """The real seconds that ``seconds`` of this session's clock take."""
+        return self._clock.real(seconds)
+
     def asks(self, screen: str) -> bool:
         """True when the running stream was asked for ``screen`` (``top`` or ``bottom``)."""
         with self._cond:
