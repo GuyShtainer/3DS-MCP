@@ -222,9 +222,9 @@ void cmd_fs_net_fail(struct CmdCtx *c, uint32_t serial, unsigned *code, uint32_t
 /* mcp_net: does this connection own an open or opening transfer? (Locked.) For the session's 60 s idle rule, beside
  * stream_owns. Not part of cmd_outstanding: that would BUSY the transfer's own WRITE_END and ABORT. */
 int cmd_fs_owns(const struct CmdCtx *c, uint32_t serial);
-/* Same, for a write transfer only (DATA frames are routed by this). */
 /* A download is open for this serial (the console is the side that sends). */
 int cmd_fs_owns_read(const struct CmdCtx *c, uint32_t serial);
+/* Same, for a write transfer only (DATA frames are routed by this). */
 int cmd_fs_owns_write(const struct CmdCtx *c, uint32_t serial);
 
 #define PULL_DATA 1  /* *n bytes were copied */

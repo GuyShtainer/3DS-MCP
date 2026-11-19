@@ -1459,10 +1459,11 @@ static void test_n4_part_write_fail(void)
     world(1);
     open_basic();
     pat_sha(0, size, 8, sha);
-    plat_mem_fail_write_at(100000); /* armed before the begin: the begin line (a journal write) must not count */
-    expect(wbegin(BLK, "/3ds/pf.bin", size, sha, 0) == 0u, "begin pf");
+    plat_mem_fail_write_at(10); /* armed before the begin, and smaller than the begin line (100 bytes): the begin must still answer OK
+                                 * and the first part write is the one that fails (counting the journal too would fail the begin) */
+    expect(wbegin(BLK, "/3ds/pf.bin", size, sha, 0) == 0u, "begin pf: the journal line is not counted");
     r = upload(BLK, 0, size, 8);
-    expect(r == CMD_FS_E_FAILED, "the DATA that finds the failed block is answered FAILED");
+    expect(r == CMD_FS_E_FAILED, "the first DATA that reaches a part write is answered FAILED");
     expect(wend(BLK) == MCP_E_IO, "WRITE_END answers IO");
     work();
     expect(plat_mem_exists("/3ds/pf.bin.mcp-part"), "the part file is kept");
@@ -1523,11 +1524,21 @@ __attribute__((noinline)) static void test_b2_stalled_take_open(void)
     }
     px.now_ms += MCP_IDLE_TIMEOUT_MS + 10000u;
     expect(session_pump(&g_s[BLK]) == 0, "bytes waiting for the worker: not closed after 60 s");
+    /* R-N1: the worker drains the arena late; the take refreshes last_rx_ms, so the 60 s idle clock restarts there */
+    for (i = 0; i < 20000u && g_fs.x.recv < 10u * sizeof buf; i++) {
+        work();
+        expect(session_pump(&g_s[BLK]) == 0, "draining: still open");
+    }
+    expect(g_fs.x.recv == 10u * sizeof buf, "the worker took every byte");
+    px.now_ms += 30000u;
+    expect(session_pump(&g_s[BLK]) == 0, "30 s after the last take: still open (the take refreshed the idle clock)");
+    px.now_ms += 31000u;
+    expect(session_pump(&g_s[BLK]) != 0, "61 s after the last take, nothing more owed: closed (an upload that waits for the Mac)");
 }
 
 /* B1: one ERR per stopped upload. The FS_WRITE_END (or ABORT) sent behind the failing DATA gets no reply; the next command
  * gets its own answer. */
-__attribute__((noinline)) static void b1_case(uint8_t behind)
+__attribute__((noinline)) static void b1_case(uint8_t behind, long fail_at)
 {
     const uint64_t size = 3u * MIB;
     static uint8_t buf[16384];
@@ -1538,7 +1549,7 @@ __attribute__((noinline)) static void b1_case(uint8_t behind)
     open_basic();
     pat_sha(0, size, 9, sha);
     expect(wbegin(BLK, "/3ds/b1.bin", size, sha, 0) == 0u, "begin b1");
-    plat_mem_fail_write_at(100000);
+    plat_mem_fail_write_at(fail_at);
     for (off = 0; off < size; off += sizeof buf) {
         pat_fill(buf, off, sizeof buf, 9);
         expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA");
@@ -1562,12 +1573,15 @@ __attribute__((noinline)) static void b1_case(uint8_t behind)
 
 static void test_b1_one_err(void)
 {
-    b1_case(CMD_T_FS_WRITE_END);
-    b1_case(CMD_T_ABORT);
+    b1_case(CMD_T_FS_WRITE_END, 100000);
+    b1_case(CMD_T_ABORT, 100000);
+    /* departure 2: the failure falls in the last 100 bytes of the file, all DATA and the FS_WRITE_END go through the session:
+     * still exactly one ERR IO, nothing else, and the next command is answered */
+    b1_case(CMD_T_FS_WRITE_END, (long)(3u * MIB - 100u));
 }
 
-/* B1: a PING after the failure is answered and keeps the drop: the DATA behind it is dropped, not BAD_FRAME. And a failure
- * found only after the last DATA still gives one ERR, from FS_WRITE_END. */
+/* B1: a PING after the failure is answered and keeps the drop: the DATA behind it is dropped, not BAD_FRAME. (The late
+ * failure case is in test_b1_one_err.) */
 __attribute__((noinline)) static void test_b1_ping_and_late(void)
 {
     static uint8_t buf[16384];
@@ -1604,15 +1618,6 @@ __attribute__((noinline)) static void test_b1_ping_and_late(void)
     }
     plat_mem_fail_write_at(-1);
     expect(errs == 1u && oks == 1u && other == 0u && !g_closed, "one ERR IO, one PING OK, the later DATA dropped (no BAD_FRAME)");
-    /* a failure the worker finds after the last DATA: one ERR, from FS_WRITE_END */
-    world(1);
-    open_basic();
-    pat_sha(0, 3u * MIB, 8, sha);
-    expect(wbegin(BLK, "/3ds/b1q.bin", 3u * MIB, sha, 0) == 0u, "begin b1q");
-    plat_mem_fail_write_at(100000);
-    (void)upload(BLK, 0, 3u * MIB, 8); /* straight to the core: no session ERR, so WRITE_END is the one answer */
-    expect(wend(BLK) == MCP_E_IO, "WRITE_END answers IO (one ERR)");
-    plat_mem_fail_write_at(-1);
 }
 
 /* PING behind a DATA that waits for the worker: it is answered only after the last DATA byte (probe 3). */
@@ -1652,29 +1657,105 @@ __attribute__((noinline)) static void test_ping_behind_data(void)
     expect(oks == 1u, "the PING is answered");
 }
 
-/* S1: a download to a peer that reads nothing does not hold mcp_net: STATUS on control is answered at once. */
-__attribute__((noinline)) static void test_s1_status_during_download(void)
+/* A pattern file of n bytes (seed 3) and the FS_READ for all of it; returns the frame count of the OK (the worker has not run
+ * again, so no DATA yet). */
+static int start_download(const char *path, size_t n)
 {
+    static uint8_t data[300000];
     uint8_t ex[12], pl[600];
     size_t k;
-    int n;
-    world(1);
-    open_basic();
-    plat_mem_put("/3ds/dl.bin", "abcdefghij", 10u);
+    pat_fill(data, 0, n, 3);
+    plat_mem_put(path, data, n);
     wr_u64(ex, 0u);
-    wr_u32(ex + 8, 100u);
-    k = pstr(pl, "/3ds/dl.bin");
+    wr_u32(ex + 8, 0xFFFFFFFFu);
+    k = pstr(pl, path);
     memcpy(pl + k, ex, 12u);
+    return go_nopost(BLK, CMD_T_FS_READ, 0, pl, k + 12u);
+}
+
+static void bulk_stops_reading(void)
+{
     px.net_room_on = 1;
     px.net_room_conn = g_s[BLK].conn;
     px.net_room = 0u;
-    n = go_nopost(BLK, CMD_T_FS_READ, 0, pl, k + 12u);
-    (void)n;
-    expect(session_pump(&g_s[BLK]) == 0, "the bulk pump returns with the peer not reading");
-    n = go(CTL, PT_STATUS, 0, NULL, 0u);
-    expect(n == 1 && g_f[0].h.type != PT_ERR, "STATUS on control is answered");
+}
+
+static void bulk_reads_again(void)
+{
     px.net_room_on = 0;
     px.net_room_conn = -1;
+}
+
+/* S1 (N-S1): a download to a peer that reads nothing does not hold mcp_net: no wait in send_all (the manual clock does not move),
+ * no bulk frame, STATUS on control answered; then the peer reads and the download finishes with the right END. */
+__attribute__((noinline)) static void test_s1_status_during_download(void)
+{
+    const size_t size = 250000u;
+    uint32_t t0;
+    int ok = 0;
+    world(1);
+    open_basic();
+    expect(rc_of(start_download("/3ds/dl.bin", size)) == 0u, "the FS_READ OK is out before the peer stops reading");
+    work(); /* the worker has a chunk ready: only the gate stands between it and send_all */
+    bulk_stops_reading();
+    t0 = px.now_ms;
+    expect(session_pump(&g_s[BLK]) == 0, "the bulk pump returns with the peer not reading");
+    expect(px.now_ms == t0, "and it did not wait in send_all (the clock did not move)");
+    expect(collect(BLK) == 0 && !g_closed, "no bulk frame went out");
+    expect(px.now_ms == t0, "still no wait");
+    {
+        int n = go(CTL, PT_STATUS, 0, NULL, 0u);
+        expect(n == 1 && g_f[0].h.type != PT_ERR, "STATUS on control is answered");
+    }
+    bulk_reads_again();
+    expect(download(BLK, 0, 3, &ok) == (long)size && ok, "the peer reads again: every byte, END with the right total and SHA");
+}
+
+/* N-B1: a download to a peer that reads nothing is closed 60 s after the socket was first found full, and the transfer is freed. */
+__attribute__((noinline)) static void test_nb1_stalled_download_closed(void)
+{
+    uint32_t serial, first, el = 0;
+    unsigned i;
+    world(1);
+    open_basic();
+    expect(rc_of(start_download("/3ds/dn.bin", 250000u)) == 0u, "read begin");
+    work();
+    serial = g_s[BLK].serial;
+    expect(cmd_fs_owns_read(&g_c, serial), "the download is owned");
+    bulk_stops_reading();
+    first = px.now_ms;
+    expect(session_pump(&g_s[BLK]) == 0, "first blocked pump: open (the clock starts here)");
+    for (i = 0; i < 100u; i++) {
+        px.now_ms += 1000u;
+        if (session_pump(&g_s[BLK]) != 0) {
+            el = px.now_ms - first;
+            break;
+        }
+    }
+    expect(el > 60000u && el <= 62000u, "closed between 60 and 62 s after the first blocked pump");
+    drop(BLK);
+    work();
+    expect(!cmd_fs_owns_read(&g_c, serial), "the transfer is freed after the drop and the worker");
+    bulk_reads_again();
+}
+
+/* N-B1: a peer that pauses 30 s and then reads gets every byte and the right END (the clock restarts at the next byte taken). */
+__attribute__((noinline)) static void test_nb1_pause_then_read(void)
+{
+    const size_t size = 250000u;
+    unsigned i;
+    int ok = 0;
+    world(1);
+    open_basic();
+    expect(rc_of(start_download("/3ds/dp.bin", size)) == 0u, "read begin");
+    work();
+    bulk_stops_reading();
+    for (i = 0; i < 30u; i++) {
+        px.now_ms += 1000u;
+        expect(session_pump(&g_s[BLK]) == 0, "paused: still open");
+    }
+    bulk_reads_again();
+    expect(download(BLK, 0, 3, &ok) == (long)size && ok, "after the pause: every byte, END with the right total and SHA");
 }
 
 /* DATA frames through the session: a big frame streams (it is larger than rx_buf), odd sizes, a 0-byte frame. */
@@ -1825,6 +1906,8 @@ int main(void)
     RUN(test_b1_ping_and_late);
     RUN(test_ping_behind_data);
     RUN(test_s1_status_during_download);
+    RUN(test_nb1_stalled_download_closed);
+    RUN(test_nb1_pause_then_read);
     RUN(test_data_refused);
     RUN(test_s1_upload_fail_through_session);
     RUN(test_s1_download_fail);

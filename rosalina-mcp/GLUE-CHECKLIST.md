@@ -51,7 +51,7 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | `socFcntl` (GETFL, SETFL, read back) | `make_nonblocking`; a socket whose bit did not set is closed and counted in `McpNet_BadSockets` |
 | `socSetsockopt` (REUSEADDR) | ignored on purpose (an option only) |
 | `socAccept` | `accept_one`: a negative value means nothing taken (poll said readable first) |
-| `socPoll` | `plat_net_send`, `plat_net_recv`, `serve_step` (timeout 0 everywhere; the loop's wait is on `g_wake`, PLAN 2.5): negative or ERR/HUP/NVAL ends the connection or the listen |
+| `socPoll` | `plat_net_send`, `plat_net_recv`, `plat_net_writable` (timeout 0; ERR/HUP/NVAL gives 0 and the next recv ends the connection), `serve_step` (timeout 0 everywhere; the loop's wait is on `g_wake`, PLAN 2.5): negative or ERR/HUP/NVAL ends the connection or the listen |
 | `socSend`, `socRecv` | `plat_net_send` (negative = PLAT_E_IO), `plat_net_recv` (0 = PLAT_E_CLOSED, negative = PLAT_E_IO) |
 | `socClose` | ignored on purpose (nothing more can be done) |
 | `miniSocExit` | ignored on purpose in `teardown` |
