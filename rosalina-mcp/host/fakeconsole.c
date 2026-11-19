@@ -22,6 +22,9 @@
  *     --drop-after-frame <n> close the connection once the console has sent n frames on it
  *     --cut-after <n>        a power cut: file call number n+1 after the start, and every later one, fail (the card is an in-memory one)
  *     --fail-journal         every journal `begin` fails (the card refuses the write): ERR JOURNAL
+ *     --stream               the live screen (capability bit 10): STREAM_START/SET/STOP work; a bar moves on the top screen
+ *     --stream-still <n>     the picture stops moving after n changes (then 'same' records), --stream-stall-after <n>: the
+ *                            stream peer stops reading after n frames, --stream-load <ms>: added to every encode time
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
  * Not yet (they need the file or AM commands of M6/M7): drop with half a buffer received, fail a write, AM error at finish,
  * power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
@@ -37,6 +40,7 @@
 #include <string.h>
 
 #include "../src/core/cmd.h"
+#include "../src/core/cmd_stream.h"
 #include "../src/core/journal.h"
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
@@ -66,6 +70,10 @@ typedef struct {
     long cut_after;
     int fail_journal;
     int reboot_fails;
+    int stream;            /* M8b: the live screen exists (capability bit 10) */
+    long stream_still;     /* the picture stops moving after this many changes (-1 = never) */
+    long stream_stall;     /* the stream peer stops reading after this many frames (-1 = never) */
+    unsigned stream_load;  /* ms added to every measured encode time (an overloaded encoder) */
 } Opts;
 
 static CmdCtx g_cmd;
@@ -76,6 +84,53 @@ static Journal g_journal;
 static uint32_t g_boot = 7u;
 static uint32_t g_stall_until;
 static int g_stalling;
+static StreamCtx g_stream;
+static uint8_t g_stream_buf[STREAM_OUT_BYTES];
+static int g_stream_buf_used;
+
+static uint8_t *stream_take(size_t n)
+{
+    if (n > sizeof g_stream_buf || g_stream_buf_used) {
+        return NULL;
+    }
+    g_stream_buf_used = 1;
+    return g_stream_buf;
+}
+
+static void stream_give(uint8_t *p)
+{
+    if (p == g_stream_buf) {
+        g_stream_buf_used = 0;
+    }
+}
+
+/* The synthetic stream (M8b): while a stream runs, every frame the console has sent moves a bar across the top screen, until
+ * --stream-still changes have been made (then the picture is still and "same" records follow); after --stream-stall frames
+ * the peer takes no more bytes (px.net_room_on with room 0). The Mac side sees real FRAMEs from the real encoder. */
+static void stream_scene(const Opts *o)
+{
+    static unsigned long seen;
+    static unsigned long moves;
+    unsigned long sent = g_stream.n_real + g_stream.n_same;
+    const PlatFbRegs *r = &px.regs[0];
+    uint32_t addr = ((r->sel & 1u) != 0u) ? r->addr2 : r->addr1;
+    if (!stream_running(&g_cmd)) {
+        seen = sent;
+        return;
+    }
+    if (o->stream_stall >= 0 && sent >= (unsigned long)o->stream_stall && !px.net_room_on) {
+        px.net_room = 0;
+        px.net_room_on = 1;
+    }
+    if (sent != seen) {
+        seen = sent;
+        if ((o->stream_still < 0 || (long)moves < o->stream_still) && px.vram != NULL && addr >= SHOT_VRAM_PA &&
+            (uint64_t)addr + (uint64_t)r->stride * 400u <= (uint64_t)SHOT_VRAM_PA + SHOT_VRAM_SIZE) {
+            memset(px.vram + (addr - SHOT_VRAM_PA) + (size_t)(moves % 400u) * r->stride, (int)(0x11u + moves * 7u), r->stride);
+            moves++;
+        }
+    }
+}
 
 static int hexval(char c)
 {
@@ -117,6 +172,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
     o->free_bytes = 8u * 1024u * 1024u;
     o->floor = 1024u * 1024u;
     o->cut_after = -1;
+    o->stream_still = -1;
+    o->stream_stall = -1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -134,8 +191,19 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->fail_journal = 1;
         } else if (strcmp(a, "--reboot-fails") == 0) {
             o->reboot_fails = 1;
+        } else if (strcmp(a, "--stream") == 0) {
+            o->stream = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--stream-still") == 0) {
+            o->stream_still = strtol(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--stream-stall-after") == 0) {
+            o->stream_stall = strtol(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--stream-load") == 0) {
+            o->stream_load = (unsigned)strtoul(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--max-conns") == 0) {
             o->max_conns = (unsigned)strtoul(v, NULL, 10);
             i++;
@@ -238,6 +306,13 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     g_cmd.auto_worker = 0; /* the fake runs the worker itself, between pumps */
     g_cmd.test_job_secs = o->hash_s;
     g_stalling = 0;
+    if (o->stream) {
+        g_stream_buf_used = 0;
+        stream_init(&g_stream, stream_take, stream_give, NULL);
+        g_stream.inject_enc_ms = o->stream_load;
+        g_cmd.stream = &g_stream;
+        g_cmd.caps_extra = 1u << 10;
+    }
 }
 
 static int queued_command(void)
@@ -360,6 +435,13 @@ static int serve_all(PxSock l, const Opts *o)
                 }
             }
         }
+        if (o->stream) {
+            stream_scene(o);
+            Session *ss = g_cmd.stream->sess;
+            if (stream_step(&g_cmd) != 0 && ss != NULL) {
+                close_conn((int)(ss - g_sess)); /* a frame the peer took only in part, or a peer that stopped reading */
+            }
+        }
         for (i = 0; i < PX_CONNS; i++) {
             if (g_used[i] && o->drop_after != 0u && g_sess[i].tx.next >= o->drop_after) {
                 close_conn((int)i); /* a cut connection */
@@ -402,7 +484,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
                         "       [--arm] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
-                        "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n");
+                        "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
+                        "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-load MS]\n");
         return 2;
     }
     apply_opts(&o);

@@ -98,6 +98,10 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
 # is covered only if it is also an entry in the entries file (thread entry points are, by design).
 ALLOW_INDIRECT: dict[str, str] = {
     "McpProbe_ThreadMain": "starts a probe through a table of probe functions; each probe is also an entry in the entries file",
+    # M8b: the stream arena hooks (StreamCtx.take / give, set by the glue; each is a one-line arena take or give). The glue lane adds the mcp_enc entry and the JPEG sink callers (mj_begin, mj_feed,
+    # mj_end call the sink through a pointer) when it builds the thread.
+    "stream_hook_take": "calls the stream arena's take hook (cmd_stream.c, kept out of line for this check)",
+    "stream_hook_give": "calls the stream arena's give hook (cmd_stream.c, kept out of line for this check)",
 }
 
 

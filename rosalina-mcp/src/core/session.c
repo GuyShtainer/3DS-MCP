@@ -249,7 +249,7 @@ static int do_hello(Session *s, const ProtoHeader *h, const uint8_t *p)
     out[7] = (uint8_t)MCP_LUMA_COMMIT2;
     out[8] = (uint8_t)MCP_LUMA_COMMIT3;
     wr_u16(out + 9, flags);
-    wr_u32(out + 11, MCP_CAPS);
+    wr_u32(out + 11, MCP_CAPS | ((s->cmd != NULL) ? s->cmd->caps_extra : 0u));
     memcpy(out + 15, s->nc, NONCE_LEN);
     if (session_send(s, PT_HELLO_R, 0, out, sizeof out) != 0) {
         return 1;

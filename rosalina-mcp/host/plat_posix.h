@@ -75,6 +75,8 @@ typedef struct {
     unsigned long keep_calls;
     uint32_t release_min;
     unsigned long release_calls;
+    int net_room_on;             /* M8b: 1 = a loopback send takes at most net_room bytes in all (a peer that stopped reading) */
+    size_t net_room;
     int arm_enabled;             /* 0: plat_arm / plat_disarm return PLAT_E_NOSYS */
     PlatArmResult arm_result;    /* what an enabled plat_arm / plat_disarm fills */
     unsigned arm_bits;           /* last arm / disarm arguments */

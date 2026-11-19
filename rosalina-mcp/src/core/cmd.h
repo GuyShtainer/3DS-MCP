@@ -86,6 +86,8 @@ typedef struct CmdJob {
 } CmdJob;
 
 /* State shared by every session of the link. The glue (or the fake console) fills the first block. */
+struct StreamCtx;
+
 typedef struct CmdCtx {
     uint32_t boot_count;   /* STATUS: from /3ds-mcp/link/epoch */
     uint32_t journal_line; /* STATUS: the journal's current line (journal_current_line) */
@@ -112,6 +114,8 @@ typedef struct CmdCtx {
     uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
     int sd_polled;         /* 0 until the first reading (link start) */
     int sd_dirty;          /* a command finished since the last reading: the card may have changed */
+    struct StreamCtx *stream; /* M8b: the live screen (cmd_stream.h); NULL = none, STREAM_* answer UNSUPPORTED */
+    uint32_t caps_extra;      /* M8b: capability bits the glue adds to HELLO_R (bit 10 stream) */
     CmdPend pend[CMD_PEND_MAX];
     uint8_t strip[CMD_STRIP_BYTES];
 } CmdCtx;

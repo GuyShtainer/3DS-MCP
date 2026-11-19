@@ -2,6 +2,7 @@
  * Command dispatch, the pending list, the worker's step and the network side's delivery of replies. See cmd.h.
  */
 #include "cmd.h"
+#include "cmd_stream.h"
 
 #include <string.h>
 
@@ -58,6 +59,10 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return cmd_op_query(s, h, payload);
     case CMD_T_SHOT:
         return cmd_shot(s, h, payload);
+    case CMD_T_STREAM_START:
+    case CMD_T_STREAM_SET:
+    case CMD_T_STREAM_STOP:
+        return cmd_stream(s, h, payload);
     case CMD_T_ARM:
         return cmd_arm(s, h, payload, 0);
     case CMD_T_DISARM:
@@ -172,6 +177,7 @@ void cmd_session_gone(Session *s)
     if (s == NULL || s->cmd == NULL || s->serial == 0u) {
         return;
     }
+    stream_session_gone(s->cmd, s);
     plat_lock();
     for (i = 0; i < CMD_PEND_MAX; i++) {
         CmdPend *p = &s->cmd->pend[i];

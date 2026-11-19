@@ -285,6 +285,17 @@ int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
         return PLAT_E_INVAL;
     }
     *sent = 0;
+    LOOP_LOCK();
+    if (px.net_room_on) { /* M8b: a peer that reads only net_room more bytes (0 = stalled) */
+        if (len > px.net_room) {
+            len = px.net_room;
+        }
+        px.net_room -= len;
+    }
+    LOOP_UNLOCK();
+    if (len == 0u) {
+        return PLAT_OK;
+    }
     if (l != NULL) {
         LOOP_LOCK();
         if (grow(&l->out, l->out_len, len) != 0) {
