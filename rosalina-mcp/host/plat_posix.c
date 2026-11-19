@@ -286,7 +286,12 @@ int plat_net_writable(int conn)
         r = 0; /* a peer that reads no more bytes */
     }
     LOOP_UNLOCK();
-    return (loop_of(conn) != NULL) ? r : 0;
+    if (loop_of(conn) != NULL) {
+        return r;
+    }
+    socks_init();
+    /* A real socket (the fake console): plat_net_send blocks until all is sent, so it is writable while it is open. */
+    return (conn >= 0 && conn < PX_CONNS && g_socks[conn] != PX_NOSOCK) ? r : 0;
 }
 
 int plat_net_send(int conn, const void *buf, size_t len, size_t *sent)
