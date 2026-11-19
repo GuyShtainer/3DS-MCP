@@ -29,8 +29,9 @@
  *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
  *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
- *     --fs-fail-write-at <n> the SD write that crosses byte n of the bytes written since the start fails with IO
- *     --fs-drop-at <n>       close the connection after n DATA bytes (parsed; it acts only once session.c routes DATA to cmd_fs_data)
+ *     --fs-fail-write-at <n> the SD write to a *.mcp-part file that crosses part-file byte n (counted over part-file writes only) fails with IO
+ *     --fs-drop-at <n>       once, close the uploading connection after at least n DATA bytes went into cmd_fs_data (checked between
+ *                            pumps, so a chunk may carry it a little past n); the part file and the resume slot stay
  * Not yet (they need the AM commands of M7): AM error at finish, power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
  * refuses (plat_mem.c). Set MCP_SELFTEST to build the SELFTEST fake jobs the long-job switches use.
  * Up to four sockets at once, all through session_open / session_wipe like the console glue (N5): three authenticated
@@ -83,7 +84,7 @@ typedef struct {
     size_t fs_arena;   /* M6a: the file commands' block arena (0 = default 512 KiB) */
     int no_write;      /* M6a: allow_write off */
     long long fs_fail_write_at; /* M6a: the SD write that crosses this byte fails with IO (-1 = never) */
-    long long fs_drop_at;       /* M6a: close the connection after this many DATA bytes (-1 = never); inert until DATA is routed */
+    long long fs_drop_at;       /* M6a: close the uploading connection after this many DATA bytes (-1 = never), once */
 } Opts;
 
 static CmdCtx g_cmd;
@@ -96,6 +97,7 @@ static Journal g_journal;
 static uint32_t g_boot = 7u;
 static uint32_t g_stall_until;
 static int g_stalling;
+static int g_fs_dropped; /* --fs-drop-at fired */
 static StreamCtx g_stream;
 static uint32_t g_stall_at;
 static int g_stall_done;
@@ -476,6 +478,15 @@ static int serve_all(PxSock l, const Opts *o)
             for (i = 0; i < PX_CONNS; i++) {
                 if (g_used[i] && session_pump(&g_sess[i]) != 0) {
                     close_conn((int)i);
+                }
+            }
+        }
+        if (o->fs_drop_at >= 0 && !g_fs_dropped && g_fs.x.state == XS_OPEN && g_fs.x.kind == XK_WRITE && g_fs.x.recv >= (uint64_t)o->fs_drop_at) {
+            for (i = 0; i < PX_CONNS; i++) { /* the uploader's connection is cut, once */
+                if (g_used[i] && g_sess[i].serial == g_fs.x.owner) {
+                    g_fs_dropped = 1;
+                    close_conn((int)i);
+                    break;
                 }
             }
         }

@@ -343,41 +343,57 @@ static unsigned rbegin(int i, const char *path, uint64_t off, uint32_t len)
     return rc;
 }
 
-/* Pull everything; returns the byte count, -1 on a failure. *sha_ok = the END digest equals the pattern region's. */
+/* Pull everything the way the Mac does: the session pumps the download (session.c pull_download) and the test reads the DATA
+ * frames and the END off the connection. Returns the byte count, -1 on an ERR or a bad frame, -2 on no progress. *sha_ok =
+ * the END digest equals both the DATA bytes' hash and the pattern region's. */
+static uint8_t g_dl_buf[1u << 20];
+static RFrame g_dl_f[96];
+static unsigned g_dl_err; /* the ERR code that ended the last download (0 = none) */
+
 static long download(int i, uint64_t from, uint8_t seed, int *sha_ok)
 {
-    static uint8_t buf[16384];
-    uint8_t want[32], got[32];
+    uint8_t want[32];
     uint64_t total = 0, n = 0;
     Sha256Ctx c;
     unsigned idle = 0;
-    int rc;
+    int ended = 0;
+    const uint8_t *dig = NULL;
     sha256_init(&c);
-    for (;;) {
-        size_t m = 0;
-        rc = cmd_fs_pull(&g_c, g_s[i].serial, buf, sizeof buf, &m, &total, got);
-        if (rc == PULL_DATA) {
-            idle = 0;
-            (void)sha256_update(&c, buf, m);
-            n += m;
-        } else if (rc == PULL_WAIT) {
+    g_dl_err = 0;
+    while (!ended) {
+        size_t got = pump_drain(&g_s[i], &g_closed, g_dl_buf, sizeof g_dl_buf);
+        int k, cnt = (got == 0u) ? 0 : mac_parse(&g_m[i], g_dl_buf, got, g_dl_f, 96u);
+        if (cnt < 0) {
+            return -1;
+        }
+        for (k = 0; k < cnt; k++) {
+            if (g_dl_f[k].h.type == PT_DATA) {
+                (void)sha256_update(&c, g_dl_f[k].p, g_dl_f[k].h.len);
+                n += g_dl_f[k].h.len;
+            } else if (g_dl_f[k].h.type == PT_END && g_dl_f[k].h.len == 40u) {
+                total = rd_u64(g_dl_f[k].p);
+                dig = g_dl_f[k].p + 8;
+                ended = 1;
+            } else {
+                g_dl_err = err_of(&g_dl_f[k]);
+                return -1;
+            }
+        }
+        if (!ended) {
+            idle = (cnt > 0) ? 0u : idle + 1u;
             work();
-            if (++idle > 10000u) {
+            if (idle > 10000u || g_closed) {
                 return -2;
             }
-        } else if (rc == PULL_END) {
-            break;
-        } else {
-            return -1;
         }
     }
     work();
     (void)sha256_final(&c, want);
-    *sha_ok = (total == n) && memcmp(want, got, 32u) == 0;
+    *sha_ok = (total == n) && memcmp(want, dig, 32u) == 0;
     {
         uint8_t exp[32];
         pat_sha(from, from + n, seed, exp);
-        *sha_ok = *sha_ok && memcmp(exp, got, 32u) == 0;
+        *sha_ok = *sha_ok && memcmp(exp, dig, 32u) == 0;
     }
     return (long)n;
 }
@@ -583,10 +599,20 @@ static void test_basic_commands(void)
     expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/nope", ex, 12u) == MCP_E_NOT_FOUND, "read missing: NOT_FOUND");
     expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/d", ex, 12u) == MCP_E_IO, "read a folder: IO");
     wr_u64(ex, 500u);
-    expect(cmd0(BLK, CMD_T_FS_READ, "/3ds/d/c.txt", ex, 12u) == 0u && rd_u32(g_f[0].p) == 0u, "read past the end: 0 bytes");
     {
-        int ok = 0;
-        expect(download(BLK, 0, 0, &ok) == 0, "read past the end: END at once");
+        uint8_t pl[40];
+        size_t k = pstr(pl, "/3ds/d/c.txt");
+        int n;
+        memcpy(pl + k, ex, 12u);
+        n = go(BLK, CMD_T_FS_READ, 0, pl, k + 12u);
+        /* the END may already be on the wire behind the OK: the session pumps the download */
+        expect(n >= 1 && g_f[0].h.type == PT_OK && rd_u32(g_f[0].p) == 0u, "read past the end: OK, 0 bytes");
+        if (n == 2) {
+            expect(g_f[1].h.type == PT_END && g_f[1].h.len == 40u && rd_u64(g_f[1].p) == 0u, "read past the end: END at once, total 0");
+        } else {
+            int ok = 0;
+            expect(download(BLK, 0, 0, &ok) == 0, "read past the end: END at once");
+        }
     }
     /* delete */
     expect(del_("/3ds/d/c.txt") == 0u && !plat_mem_exists("/3ds/d/c.txt"), "delete a file");
@@ -1040,10 +1066,8 @@ static void test_b2_end_req(void)
     n = accept_only(BLK, CMD_T_FS_WRITE_END, NULL, 0u);
     expect(n == 0 && g_fs.x.end_req == 1, "end_req is already set when the WRITE_END is queued");
     n = accept_only(BLK, CMD_T_FS_WRITE_END, NULL, 0u); /* a second one before the worker ran */
-    if (!(n == 1 && rc_of(n) == MCP_E_NOT_FOUND)) {
-        printf("    second WRITE_END: n %d rc %u\n", n, rc_of(n));
-    }
-    expect(n == 1 && (rc_of(n) == MCP_E_NOT_FOUND || rc_of(n) == MCP_E_BUSY), "a second WRITE_END: a clean refusal (NOT_FOUND or BUSY), no wedge");
+    expect(n == 1 && rc_of(n) == MCP_E_BUSY && rd_u32(g_f[0].p + 2) == CMD_T_FS_WRITE_END,
+           "a second WRITE_END before the first is answered: BUSY, detail = the frame type (R-N5)");
     work();
     n = collect(BLK);
     expect(rc_of(n) == 0u && file_is("/3ds/e.bin", 1000, 3), "the first WRITE_END completes");
@@ -1321,7 +1345,7 @@ static void test_s5_path_table(void)
     static const char *bad[] = { "/", "/luma", "/LUMA", "/Luma/x", "/boot9strap", "/gm9/x", "/Nintendo 3DS", "/3ds-mcp",
                                  "/3ds-mcp/link/x", "/x.firm", "/boot.firm", "/sub/boot.3dsx", "/3ds/a/", "//3ds/a",
                                  "/3ds/./a", "/3ds/../luma", "/NINTEN~1/x", "/3ds/a.", "/3ds/a ", "/ 3ds/a", "\\3ds\\a",
-                                 "/3ds/a.mcp-part", "/luma/mcp/key.bin" };
+                                 "/3ds/a.mcp-part", "/luma/mcp/key.bin", "/luma/mcp/key.bin.tmp", "/LUMA/MCP/KEY.BIN.TMP" };
     uint8_t sha[32];
     size_t nodes, k;
     int reads_fail = 0;
@@ -1350,14 +1374,245 @@ static void test_s5_path_table(void)
         snprintf(w, sizeof w, "GRANT_ADD %s refused", p);
         expect(rc == MCP_E_POLICY || rc == MCP_E_BAD_FRAME, w);
         rc = cmd0(BLK, CMD_T_FS_STAT, p, NULL, 0u);
-        if (strcmp(p, "/luma/mcp/key.bin") == 0) {
-            expect(rc == MCP_E_POLICY, "STAT key.bin refused");
+        if (strcmp(p, "/luma/mcp/key.bin") == 0 || strcmp(p, "/luma/mcp/key.bin.tmp") == 0 ||
+            strcmp(p, "/LUMA/MCP/KEY.BIN.TMP") == 0) {
+            expect(rc == MCP_E_POLICY, "STAT key.bin / key.bin.tmp refused");
         } else if (rc != 0u && rc != MCP_E_POLICY && rc != MCP_E_BAD_FRAME && rc != MCP_E_NOT_FOUND) {
             reads_fail++;
         }
     }
     expect(reads_fail == 0, "STAT answers OK, POLICY, BAD_FRAME or NOT_FOUND for every form");
     expect(plat_mem_wlog_count() == 0 && plat_mem_node_count() == nodes, "no card write, no new node on any refusal");
+}
+
+
+/* ---- M6a-data: DATA through the session, the failed transfer, the idle rule, the unlock hook ------------------------- */
+
+static void cb_worker(void *arg)
+{
+    (void)arg;
+    (void)cmd_worker_step(&g_c);
+}
+
+/* R-S3 (B2): the worker runs at every unlock of the WRITE_END accept in turn; whichever moment it hits, the first WRITE_END
+ * must finish with OK (the old order answered NOT_FOUND 1 and wedged the transfer). */
+static void test_b2_unlock_hook_sweep(void)
+{
+    long k;
+    int hit = 0;
+    for (k = 1; k <= 14; k++) {
+        uint8_t sha[32];
+        int n;
+        world(1);
+        open_basic();
+        pat_sha(0, 1000, 3, sha);
+        expect(wbegin(BLK, "/3ds/e.bin", 1000, sha, 0) == 0u && upload(BLK, 0, 1000, 3) == 0, "sweep: begin and data");
+        (void)collect(BLK);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, CMD_T_FS_WRITE_END, 0, NULL, 0u) == 0, "sweep: feed");
+        plat_mem_on_unlock(k, cb_worker, NULL);
+        n = collect(BLK);
+        plat_mem_on_unlock(0, NULL, NULL);
+        if (n == 1 && rc_of(n) != 0u) {
+            hit = 1;
+        }
+        work();
+        if (n == 0) {
+            n = collect(BLK);
+        }
+        work();
+        expect(rc_of(n) == 0u && file_is("/3ds/e.bin", 1000, 3), "sweep: the WRITE_END ends with OK whatever moment the worker ran");
+        expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "sweep: no wedge, the next command is served");
+    }
+    expect(!hit, "sweep: no early NOT_FOUND");
+}
+
+/* R-S3 (S1): a part file longer than the declared size, with a matching begin line and no slot (after a reboot). */
+static void test_s1_matching_begin_long_part(void)
+{
+    const uint64_t size = 1u * MIB + 5u;
+    uint8_t sha[32];
+    static uint8_t pad[4u * 1024u * 1024u];
+    world(1);
+    open_basic();
+    pat_sha(0, size, 6, sha);
+    expect(wbegin(BLK, "/3ds/lp.bin", size, sha, 0) == 0u, "begin lp (writes the begin line)");
+    expect(upload(BLK, 0, 700u * 1024u, 6) == 0, "700 KiB");
+    work();
+    drop(BLK);
+    work();
+    reboot(); /* the slot is gone, the begin line and the part file stay */
+    plat_mem_mkdirs("/3ds");
+    memset(pad, 0, sizeof pad);
+    plat_mem_put("/3ds/lp.bin.mcp-part", pad, sizeof pad); /* now 4 MiB: longer than the declared size */
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0 && open_role(CTL, MCP_ROLE_CONTROL) == 0, "reopen");
+    expect(wbegin(BLK, "/3ds/lp.bin", size, sha, 1) == 0u, "resume begin");
+    expect(g_N == 0u, "N = 0: the over-long part file is dropped, no wrapped offset");
+    expect(upload(BLK, 0, size, 6) == 0 && wend(BLK) == 0u && file_is("/3ds/lp.bin", size, 6), "the upload from 0 completes");
+}
+
+/* R-N4: only part-file writes count; the failed part write gives IO to WRITE_END, the part file is kept, a resume finishes. */
+static void test_n4_part_write_fail(void)
+{
+    const uint64_t size = 3u * MIB;
+    uint8_t sha[32];
+    long r;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 8, sha);
+    expect(wbegin(BLK, "/3ds/pf.bin", size, sha, 0) == 0u, "begin pf");
+    plat_mem_fail_write_at(100000); /* armed after the begin: journal lines never count */
+    r = upload(BLK, 0, size, 8);
+    expect(r == CMD_FS_E_FAILED, "the DATA that finds the failed block is answered FAILED");
+    expect(wend(BLK) == MCP_E_IO, "WRITE_END answers IO");
+    work();
+    expect(plat_mem_exists("/3ds/pf.bin.mcp-part"), "the part file is kept");
+    expect(!plat_mem_exists("/3ds/pf.bin"), "the target was never created");
+    plat_mem_fail_write_at(-1);
+    expect(wbegin(BLK, "/3ds/pf.bin", size, sha, 1) == 0u, "resume begin");
+    expect(upload(BLK, g_N, size, 8) == 0 && wend(BLK) == 0u && file_is("/3ds/pf.bin", size, 8), "the resume finishes the file");
+}
+
+/* The idle rule (R-S2): an owned transfer is not idle for 60 s; a plain connection is. */
+static void test_s2_idle_owner(void)
+{
+    uint8_t sha[32], ex[12];
+    uint8_t pl[40];
+    size_t k;
+    int n;
+    world(1);
+    open_basic();
+    pat_sha(0, 100, 1, sha);
+    expect(wbegin(BLK, "/3ds/id.bin", 100, sha, 0) == 0u, "begin id");
+    px.now_ms += MCP_IDLE_TIMEOUT_MS + 10000u;
+    expect(session_pump(&g_s[BLK]) == 0, "an upload that waits is not closed");
+    expect(session_pump(&g_s[CTL]) != 0, "an idle control connection is closed");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort id");
+    work();
+    /* a download that waits: the worker has not run since the OK */
+    pat_sha(0, 4u * MIB, 1, sha);
+    wr_u64(ex, 0u);
+    wr_u32(ex + 8, 100u);
+    plat_mem_put("/3ds/idr.bin", "abcdefghij", 10u);
+    k = pstr(pl, "/3ds/idr.bin");
+    memcpy(pl + k, ex, 12u);
+    n = go_nopost(BLK, CMD_T_FS_READ, 0, pl, k + 12u);
+    expect(rc_of(n) == 0u, "read begin");
+    px.now_ms += MCP_IDLE_TIMEOUT_MS + 10000u;
+    expect(session_pump(&g_s[BLK]) == 0, "a download that waits is not closed");
+}
+
+/* DATA frames through the session: a big frame streams (it is larger than rx_buf), odd sizes, a 0-byte frame. */
+static void test_data_routing(void)
+{
+    const uint64_t size = 700000u;
+    static const uint32_t sz[] = { 65536u, 1u, 0u, 4000u, 30000u, 4096u, 5u };
+    static uint8_t buf[65536];
+    uint8_t sha[32];
+    uint64_t off = 0;
+    unsigned i = 0, iter;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 5, sha);
+    expect(wbegin(BLK, "/3ds/dr.bin", size, sha, 0) == 0u, "begin dr");
+    while (off < size) {
+        size_t m = sz[i++ % (sizeof sz / sizeof sz[0])];
+        if (m > size - off) {
+            m = (size_t)(size - off);
+        }
+        pat_fill(buf, off, m, 5);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, m) == 0, "feed DATA");
+        off += m;
+    }
+    for (iter = 0; iter < 20000u && g_fs.x.recv < size && !g_closed; iter++) {
+        (void)collect(BLK);
+        work();
+    }
+    expect(g_fs.x.recv == size && !g_closed, "every DATA byte reached the file core");
+    expect(wend(BLK) == 0u && file_is("/3ds/dr.bin", size, 5), "WRITE_END: OK, the file is right");
+    /* PING behind a DATA frame waits its turn and is then answered */
+    pat_sha(0, 20u, 5, sha);
+    expect(wbegin(BLK, "/3ds/dr2.bin", 20u, sha, 0) == 0u, "begin dr2");
+    pat_fill(buf, 0, 20u, 5);
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, 20u) == 0, "feed 20");
+    expect(wend(BLK) == 0u && file_is("/3ds/dr2.bin", 20u, 5), "a 20-byte frame, then WRITE_END");
+}
+
+static void test_data_refused(void)
+{
+    uint8_t sha[32], d[200];
+    int n;
+    memset(d, 1, sizeof d);
+    world(1);
+    open_basic();
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, d, 10u) == 0, "feed");
+    n = collect(BLK);
+    expect(g_closed && n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME, "DATA with no write open: BAD_FRAME, closed");
+    world(1);
+    open_basic();
+    pat_sha(0, 100, 1, sha);
+    expect(wbegin(BLK, "/3ds/dx.bin", 100, sha, 0) == 0u, "begin dx");
+    expect(mac_feed(&g_m[CTL], g_s[CTL].conn, PT_DATA, 0, d, 10u) == 0, "feed on control");
+    n = collect(CTL);
+    expect(g_closed && n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME, "DATA on a control session: BAD_FRAME, closed");
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, d, 101u) == 0, "feed 101 of 100");
+    n = collect(BLK);
+    expect(g_closed && n == 1 && err_of(&g_f[0]) == MCP_E_BAD_FRAME, "more DATA than declared: BAD_FRAME, closed");
+}
+
+/* R-S1: a card failure during an upload through the session: one ERR with the code, the later DATA is dropped without a
+ * reply, the transfer is closed (the part file kept) and the next command is served, not BUSY. */
+static void test_s1_upload_fail_through_session(void)
+{
+    const uint64_t size = 3u * MIB;
+    static uint8_t buf[16384];
+    uint8_t sha[32];
+    uint64_t off;
+    unsigned iter, errs = 0, other = 0;
+    world(1);
+    open_basic();
+    pat_sha(0, size, 9, sha);
+    expect(wbegin(BLK, "/3ds/uf.bin", size, sha, 0) == 0u, "begin uf");
+    plat_mem_fail_write_at(100000);
+    for (off = 0; off < size; off += sizeof buf) {
+        pat_fill(buf, off, sizeof buf, 9);
+        expect(mac_feed(&g_m[BLK], g_s[BLK].conn, PT_DATA, 0, buf, sizeof buf) == 0, "feed DATA");
+    }
+    for (iter = 0; iter < 6000u && !g_closed; iter++) {
+        int n = collect(BLK), k;
+        for (k = 0; k < n; k++) {
+            if (g_f[k].h.type == PT_ERR && err_of(&g_f[k]) == MCP_E_IO) {
+                errs++;
+            } else {
+                other++;
+            }
+        }
+        work();
+    }
+    expect(errs == 1u && other == 0u && !g_closed, "exactly one ERR IO, nothing else, the connection stays open");
+    plat_mem_fail_write_at(-1);
+    work();
+    expect(plat_mem_exists("/3ds/uf.bin.mcp-part"), "the part file is kept");
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "the next command is served: OK, not BUSY");
+    expect(wbegin(BLK, "/3ds/uf.bin", size, sha, 1) == 0u, "resume begin on the same connection");
+    expect(upload(BLK, g_N, size, 9) == 0 && wend(BLK) == 0u && file_is("/3ds/uf.bin", size, 9), "the resume finishes the file");
+}
+
+/* R-S1: a download that fails mid-way: ERR IO once, then FS_STAT on the same connection answers OK, not BUSY. */
+static void test_s1_download_fail(void)
+{
+    const uint64_t size = 3u * MIB;
+    int ok = 0;
+    long got;
+    world(1);
+    open_basic();
+    expect(write_whole(BLK, "/3ds/dl.bin", size, 12, 12) == 0u, "make the file");
+    work();
+    expect(rbegin(BLK, "/3ds/dl.bin", 0, (uint32_t)size) == 0u, "read begin");
+    plat_mem_fail_once(plat_mem_calls());
+    got = download(BLK, 0, 12, &ok);
+    expect(got == -1 && g_dl_err == MCP_E_IO, "the download ends with ERR IO");
+    work();
+    expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "FS_STAT on the same connection: OK, not BUSY");
 }
 
 #define RUN(t) (printf("  %s\n", #t), fflush(stdout), t())
@@ -1384,6 +1639,14 @@ int main(void)
     RUN(test_s3_wrong_prefix);
     RUN(test_s4_journal_lines);
     RUN(test_s5_path_table);
+    RUN(test_b2_unlock_hook_sweep);
+    RUN(test_s1_matching_begin_long_part);
+    RUN(test_n4_part_write_fail);
+    RUN(test_s2_idle_owner);
+    RUN(test_data_routing);
+    RUN(test_data_refused);
+    RUN(test_s1_upload_fail_through_session);
+    RUN(test_s1_download_fail);
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

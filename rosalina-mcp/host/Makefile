@@ -27,7 +27,7 @@ TESTS += test_pixfmt test_session test_shot test_fakeconsole
 TESTS += test_link test_ops
 
 # M6a: the file commands and the folder grants
-TESTS += test_fs
+TESTS += test_fs test_fs_console
 
 # M8a: the JPEG writer over the vendored JPEGENC, once with the host's own bit-writer and once with the 32-bit one the ARM11 takes
 TESTS += test_jpeg test_jpeg32
@@ -95,6 +95,9 @@ $(BUILD)/test_ops: test_ops.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_ops.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fs: test_fs.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fs.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# R-N3: the same test_fs built without -DMCP_HOST_TEST, the console form of cmd.c and cmd_fs.c (no journal-less escape)
+$(BUILD)/test_fs_console: test_fs.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(filter-out -DMCP_HOST_TEST,$(CFLAGS)) -o $@ test_fs.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)

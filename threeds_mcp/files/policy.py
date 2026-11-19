@@ -127,7 +127,7 @@ def wall_allows(op: str, path: str, grants: Sequence[str] = (), path2: str | Non
     """True when the console's second wall lets ``op`` through. ``op``: read, write, mkdir, delete, rename (path is
     the source, path2 the destination), grant (``is_file``: the folder exists as a file)."""
     if op == "read":
-        return _wall_form(path) == "ok" and path.lower() != "/luma/mcp/key.bin"
+        return _wall_form(path) == "ok" and path.lower() not in ("/luma/mcp/key.bin", "/luma/mcp/key.bin.tmp")
     if op in ("write", "delete"):
         return _wall_change(path, grants, True)
     if op == "mkdir":

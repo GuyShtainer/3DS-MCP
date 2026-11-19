@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "testmac.h"
+#include "../src/core/cmd_fs.h"
 #include "../src/core/cmd_shot.h"
 
 #ifdef _WIN32
@@ -330,6 +331,115 @@ static void test_many_connections(const char *bin)
     (void)PCLOSE(p);
 }
 
+/* --- M6a: --fs-drop-at. An upload of 5 MiB is cut by the fake after 3 MiB of DATA; the part file stays and a resume on a new
+ * connection finishes the file (WRITE_END is OK only when the console's SHA-256 of the whole file matches the declared one). */
+static uint8_t dpat(uint64_t k)
+{
+    uint32_t x = (uint32_t)k * 2654435761u + 12345u;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    return (uint8_t)(x >> 24);
+}
+
+static unsigned g_opn;
+static size_t op_pl(uint8_t *pl, const char *path)
+{
+    size_t n = strlen(path);
+    memset(pl, 0, 16u);
+    wr_u32(pl, 7u);
+    wr_u32(pl + 8, ++g_opn);
+    wr_u32(pl + 12, 0xC0DE0000u + g_opn);
+    wr_u16(pl + 16, (uint16_t)n);
+    memcpy(pl + 18, path, n);
+    return 18u + n;
+}
+
+static void test_fs_drop(const char *bin)
+{
+    const uint64_t size = 5u * 1024u * 1024u;
+    unsigned port = 0;
+    FILE *p = start(bin, "--max-conns 2 --fs-drop-at 3145728", &port);
+    PxSock s;
+    MacSide m;
+    RFrame f;
+    int paired = 0;
+    uint8_t pl[400];
+    uint8_t chunk[16384];
+    static uint8_t buf[PROTO_MAX_FRAME];
+    uint8_t sha[32];
+    uint64_t off, n_resume = 0;
+    size_t k, w;
+    Sha256Ctx c;
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    sha256_init(&c);
+    for (off = 0; off < size; off += sizeof chunk) {
+        for (k = 0; k < sizeof chunk; k++) {
+            chunk[k] = dpat(off + k);
+        }
+        (void)sha256_update(&c, chunk, sizeof chunk);
+    }
+    (void)sha256_final(&c, sha);
+    s = px_connect(port);
+    mac_init(&m);
+    expect(s != PX_NOSOCK && handshake_role(s, &m, &paired, 2u) == 0, "drop-at: bulk connected");
+    w = op_pl(pl, "/3ds");
+    expect(send_frame(s, &m, CMD_T_FS_MKDIR, 0, pl, w) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK,
+           "drop-at: MKDIR /3ds");
+    w = op_pl(pl, "/3ds/dr.bin");
+    wr_u64(pl + w, size);
+    memcpy(pl + w + 8, sha, 32u);
+    expect(send_frame(s, &m, CMD_T_FS_WRITE_BEGIN, 0, pl, w + 40u) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+               f.h.type == PT_OK && f.h.len == 40u && rd_u64(f.p) == 0u,
+           "drop-at: WRITE_BEGIN OK, N = 0");
+    for (off = 0; off < 3145728u + 65536u; off += sizeof chunk) {
+        for (k = 0; k < sizeof chunk; k++) {
+            chunk[k] = dpat(off + k);
+        }
+        if (send_frame(s, &m, PT_DATA, 0, chunk, sizeof chunk) != 0) {
+            break; /* the fake already cut the connection */
+        }
+    }
+    {
+        uint8_t b1[16];
+        long r = -1;
+        if (px_wait_readable(s, 10000u) == 1) {
+            r = px_sock_recv(s, b1, sizeof b1);
+        }
+        expect(r <= 0, "drop-at: the fake closed the connection after 3 MiB");
+    }
+    px_close(s);
+    s = px_connect(port);
+    mac_init(&m);
+    expect(s != PX_NOSOCK && handshake_role(s, &m, &paired, 2u) == 0, "drop-at: new bulk connection");
+    w = op_pl(pl, "/3ds/dr.bin");
+    wr_u64(pl + w, size);
+    memcpy(pl + w + 8, sha, 32u);
+    if (send_frame(s, &m, CMD_T_FS_WRITE_BEGIN, FS_FLAG_RESUME, pl, w + 40u) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+        f.h.type == PT_OK && f.h.len == 40u) {
+        n_resume = rd_u64(f.p);
+    }
+    expect(n_resume > 0u && n_resume < size && n_resume % (1024u * 1024u) == 0u, "drop-at: the part file was kept, resume N > 0");
+    for (off = n_resume; off < size; off += sizeof chunk) {
+        for (k = 0; k < sizeof chunk; k++) {
+            chunk[k] = dpat(off + k);
+        }
+        if (send_frame(s, &m, PT_DATA, 0, chunk, sizeof chunk) != 0) {
+            break;
+        }
+    }
+    expect(send_frame(s, &m, CMD_T_FS_WRITE_END, 0, NULL, 0u) == 0 && recv_frame(s, &m, buf, sizeof buf, &f) == 0 &&
+               f.h.type == PT_OK,
+           "drop-at: WRITE_END OK after the resume (the SHA-256 of the whole file matched)");
+    px_close(s);
+    if (g_failed != 0) {
+        dump_child(p);
+    }
+    (void)PCLOSE(p);
+}
+
 int main(int argc, char **argv)
 {
     const char *bin = (argc > 1) ? argv[1] : "build/fakeconsole";
@@ -382,6 +492,7 @@ int main(int argc, char **argv)
 
     test_reboot_fails(bin);
     test_many_connections(bin);
+    test_fs_drop(bin);
 
     if (g_failed != 0) {
         printf("test_fakeconsole: %d FAILED of %lu checks\n", g_failed, g_checks);

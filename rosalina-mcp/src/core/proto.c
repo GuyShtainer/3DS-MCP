@@ -168,7 +168,7 @@ int proto_encode(uint8_t *out, size_t cap, size_t *written, uint8_t dir, const u
     if (rc != PROTO_OK) {
         return rc;
     }
-    if (w.len > 0u) {
+    if (w.len > 0u && payload != out + PROTO_HEADER_LEN) { /* payload already built in place (a download chunk) */
         memcpy(out + PROTO_HEADER_LEN, payload, w.len);
     }
     if (proto_has_tag(w.type, key != NULL)) {

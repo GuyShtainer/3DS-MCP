@@ -124,6 +124,8 @@ typedef struct Session {
     uint32_t start_ms;
     uint32_t last_rx_ms;
     size_t rx_len;
+    uint32_t data_left; /* M6a: payload bytes of the DATA frame being taken (its header is already consumed); rx_buf's front is payload */
+    uint8_t data_drop;  /* M6a: a failed upload: this connection's DATA frames are dropped silently until the next command */
     struct CmdCtx *cmd;
     uint8_t rx_buf[SESSION_RX_CAP];
     uint8_t tx_buf[SESSION_TX_CAP];

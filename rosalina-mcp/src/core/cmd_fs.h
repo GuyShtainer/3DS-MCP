@@ -195,8 +195,9 @@ typedef struct CmdFs {
  * Contract for the glue (S6). Threads: cmd_fs_data, cmd_fs_pull and cmd_fs_delivered run on mcp_net; cmd_fs_pump and
  * cmd_fs_job_tick run on mcp_work. cmd_fs_data may take FEWER bytes than it was given: the glue keeps the rest of that DATA
  * payload and stops reading the socket until a later call takes it (0 = the worker has to write a block first).
- * CMD_FS_E_FAILED (cmd_fs_data) and PULL_FAIL (cmd_fs_pull) mean: send ERR with code cmd_fs_fail_code (IO, NO_SPACE, POLICY or
- * PERM_OFF) and then close the transfer. CMD_FS_E_OVER means BAD_FRAME. CMD_FS_E_NONE is a DATA with no write open. */
+ * CMD_FS_E_FAILED (cmd_fs_data) and PULL_FAIL (cmd_fs_pull) mean: call cmd_fs_net_fail, send ERR code/detail once, then drop
+ * that transfer's later DATA frames without a reply until the next command. CMD_FS_E_OVER means BAD_FRAME and a close.
+ * CMD_FS_E_NONE is a DATA with no write open. */
 
 /* -------------------------------------------------------------------------------------------- */
 
@@ -214,6 +215,15 @@ unsigned cmd_fs_grant_count(const struct CmdCtx *c); /* STATUS byte 112 */
  * to write a block first: try again later). Negative = CMD_FS_E_*. Never touches the SD. */
 long cmd_fs_data(struct CmdCtx *c, uint32_t serial, const uint8_t *p, size_t n);
 unsigned cmd_fs_fail_code(const struct CmdCtx *c);
+/* mcp_net: after CMD_FS_E_FAILED or PULL_FAIL. Reads the failed transfer's ERR code and detail in one locked step and, when
+ * this serial owns the transfer, marks it dropped so the pump closes it (a write keeps its part file and slot and journals
+ * `cancel`; a read closes). Without this call a failed transfer stays open and holds BUSY until the connection ends. */
+void cmd_fs_net_fail(struct CmdCtx *c, uint32_t serial, unsigned *code, uint32_t *detail);
+/* mcp_net: does this connection own an open or opening transfer? (Locked.) For the session's 60 s idle rule, beside
+ * stream_owns. Not part of cmd_outstanding: that would BUSY the transfer's own WRITE_END and ABORT. */
+int cmd_fs_owns(const struct CmdCtx *c, uint32_t serial);
+/* Same, for a write transfer only (DATA frames are routed by this). */
+int cmd_fs_owns_write(const struct CmdCtx *c, uint32_t serial);
 
 #define PULL_DATA 1  /* *n bytes were copied */
 #define PULL_WAIT 0  /* nothing yet: the worker is still reading */
