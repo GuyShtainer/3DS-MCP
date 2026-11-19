@@ -378,3 +378,62 @@ async def test_screen_without_a_stream_keeps_the_routes_own_refusal(rig):
     r.table.refresh()
     text = await r.text("n3ds_screen")
     assert text.startswith("REFUSED link_not_paired"), text
+
+
+# ---- N4 and N5 (M8c re-check) ---------------------------------------------------------------------------------------------
+class _Ring:
+    """A session stand-in: ``wait_for_record`` hands out the scripted records in order (seqs may skip)."""
+
+    stale_s = 2.0
+    state = "running"
+
+    def __init__(self, items):
+        self.items = list(items)
+
+    def real(self, seconds):
+        return seconds
+
+    def quiet_s(self):
+        return 0.0
+
+    def records(self):
+        return []
+
+    def wait_for_record(self, after, timeout):
+        for item in self.items:
+            if item.seq > after:
+                return item
+        time.sleep(min(timeout, 0.05))
+        return None
+
+
+def test_follow_reports_a_seq_gap_and_the_record_writer_notes_it(tmp_path):
+    items = [synthetic(0), synthetic(1, "same", 0.1), synthetic(5, "same", 0.2), synthetic(6, "same", 0.3)]
+    writer = streamview.RecordWriter(tmp_path / "rec")
+    seen = []
+    streamview.follow(_Ring(items), 0.3, lambda r: (seen.append(r.seq), writer.add(r)), writer.note_gap)
+    writer.finish("done")
+    assert seen == [0, 1, 5, 6]
+    lines = [json.loads(t) for t in (tmp_path / "rec" / "records.jsonl").read_text().splitlines()]
+    gaps = [ln for ln in lines if ln["kind"] == "gap"]
+    assert gaps == [{"n": 2, "kind": "gap", "first_seq": 2, "last_seq": 4, "missed": 3}]
+    manifest = json.loads((tmp_path / "rec" / "manifest.json").read_text())
+    assert manifest["missed_records"] == 3 and manifest["seq_gaps"] == [{"first_seq": 2, "last_seq": 4}]
+
+
+def test_a_gapless_run_notes_no_gap(tmp_path):
+    writer = streamview.RecordWriter(tmp_path / "rec")
+    streamview.follow(_Ring([synthetic(0), synthetic(1, "same"), synthetic(2, "same")]), 0.2, writer.add, writer.note_gap)
+    writer.finish("complete")
+    manifest = json.loads((tmp_path / "rec" / "manifest.json").read_text())
+    assert manifest["missed_records"] == 0 and manifest["seq_gaps"] == []
+
+
+def test_segment_collector_keeps_real_frames_only():
+    got = streamview.SegmentCollector()
+    for rec in [synthetic(0, "same", 0.0), synthetic(1, "real", 1.0), synthetic(2, "same", 1.5), synthetic(3, "same", 2.0), synthetic(4, "real", 3.0)]:
+        got.add(rec)
+    assert [s.record.seq for s in got.segments] == [1, 4] and got.real == 2 and got.same == 3
+    assert [(s.same_count, s.held_s) for s in got.segments] == [(2, 1.0), (0, 0.0)]
+    assert got.first_arrived == 0.0
+    assert not hasattr(got, "records") and len(got.segments) == got.real  # no same record is held

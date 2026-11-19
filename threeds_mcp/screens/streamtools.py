@@ -229,44 +229,46 @@ def build_stream_specs(
         if not current.asks(screen):
             return refused(Reason.SCREEN_ABSENT, f"watch: the running stream was not asked for the {screen} screen; nothing was waited for")
 
-        def run() -> tuple[str, list[Any], ToolResult | None, Pixels | None, list[streamview.Segment]]:
+        def run() -> tuple[str, streamview.SegmentCollector, ToolResult | None, Pixels | None, list[streamview.Segment]]:
+            got = streamview.SegmentCollector()
             if (old := _start_check(current)) is not None:
-                return "start_stale", [], _result(old, "stream"), None, []
-            records = _base(current)
-            state = streamview.follow(current, float(seconds), records.append)
+                return "start_stale", got, _result(old, "stream"), None, []
+            for base in _base(current):
+                got.add(base)
+            state = streamview.follow(current, float(seconds), got.add)
             if state != "done":
-                return state, records, None, None, []
-            held = [s for s in streamview.segments(records) if screen in s.record.screens]
+                return state, got, None, None, []
+            held = [s for s in got.segments if screen in s.record.screens]
             if not held:
-                return state, records, failed(Reason.LINK_ERROR, f"watch: the stream held no {screen} frame in the window", code="no_frame"), None, []
+                return state, got, failed(Reason.LINK_ERROR, f"watch: the stream held no {screen} frame in the window", code="no_frame"), None, []
             chosen = streamview.pick(held, max_frames)
             try:
                 cells = [(screen, seg.record.pixels((screen,))[screen]) for seg in chosen]
             except (jpegdec.JpegError, ValueError) as exc:
-                return state, records, failed(Reason.LINK_ERROR, f"watch: a frame does not decode: {exc}", code="bad_jpeg"), None, []
-            return state, records, None, streamview.contact_sheet(cells), chosen
+                return state, got, failed(Reason.LINK_ERROR, f"watch: a frame does not decode: {exc}", code="bad_jpeg"), None, []
+            return state, got, None, streamview.contact_sheet(cells), chosen
 
-        state, records, problem, sheet, chosen = await anyio.to_thread.run_sync(run)
+        state, got, problem, sheet, chosen = await anyio.to_thread.run_sync(run)
         if state == "start_stale":
             assert problem is not None
             return problem
         if state == "stale":
             return failed(Reason.LINK_ERROR, f"watch: no record came for over {current.stale_s:g} s; the window is not passed off as a "
-                          f"full one, no sheet. {sum(r.kind == 'real' for r in records)} frames had come", code="stale_frame")  # fmt: skip
+                          f"full one, no sheet. {got.real} frames had come", code="stale_frame")  # fmt: skip
         if state != "done":
             settled = current.screen(None, 0.0)
             _note_loss(settled)
             return failed(Reason.LINK_ERROR, f"watch: the stream ended ({state}) before {seconds:g} s were up; no sheet. "
-                          f"{sum(r.kind == 'real' for r in records)} frames had come", code=f"stream_{state}")  # fmt: skip
+                          f"{got.real} frames had come", code=f"stream_{state}")  # fmt: skip
         if problem is not None:
             return problem
         assert sheet is not None
-        t0 = records[0].arrived
+        t0 = got.first_arrived or 0.0
         listing = [{"frame": i + 1, "seq": seg.record.seq, "t_s": round(seg.record.arrived - t0, 2), "rung": seg.record.rung,
                     "same_after": seg.same_count, "held_s": round(seg.held_s, 2)} for i, seg in enumerate(chosen)]  # fmt: skip
         png = encode_png(sheet)
-        data: dict[str, Any] = {"seconds": seconds, "screen": screen, "frames": listing, "real_frames": sum(r.kind == "real" for r in records),
-                                "same_records": sum(r.kind == "same" for r in records), "shown": len(chosen), "route": "link",
+        data: dict[str, Any] = {"seconds": seconds, "screen": screen, "frames": listing, "real_frames": got.real,
+                                "same_records": got.same, "shown": len(chosen), "route": "link",
                                 "inline": ["sheet"], "inline_scale": 1}  # fmt: skip
         text = f"contact sheet of {len(chosen)} frames from {data['real_frames']} changes in {seconds:g} s"
         try:
@@ -304,13 +306,13 @@ def build_stream_specs(
                     return _STATE_OF_CODE.get(old.code, old.code), old.message or old.code
                 for record in _base(current):
                     writer.add(record)
-                return streamview.follow(current, float(seconds), writer.add), ""
+                return streamview.follow(current, float(seconds), writer.add, writer.note_gap), ""
             except OSError as exc:
                 return "write_failed", str(exc)
 
         state, cause = await anyio.to_thread.run_sync(run)
         counts = {"folder": str(writer.folder), "real_frames": writer.real, "same_records": writer.same, "jpeg_files": writer.files,
-                  "seconds": seconds, "route": "link"}  # fmt: skip
+                  "missed_records": writer.missed, "seq_gaps": [list(g) for g in writer.gaps], "seconds": seconds, "route": "link"}  # fmt: skip
         if state == "done" and writer.real + writer.same == 0:
             state, cause = "no_frames", "no record arrived in the window"
         try:
@@ -318,7 +320,8 @@ def build_stream_specs(
         except OSError as exc:
             return failed(Reason.INTERNAL, f"record: the manifest could not be written: {exc}", **counts)
         if state == "done":
-            return ok(f"recorded {writer.real} frames and {writer.same} same records to {writer.folder}", **counts)
+            return ok(f"recorded {writer.real} frames and {writer.same} same records to {writer.folder}"
+                      + (f"; {writer.missed} records were missed (seq gaps, see the manifest)" if writer.missed else ""), **counts)
         if state == "lost":
             _note_loss(link.Settled(link.ResultKind.FAILED, "stream_lost", "stream", ""))
         reason = Reason.INTERNAL if state == "write_failed" else Reason.LINK_ERROR

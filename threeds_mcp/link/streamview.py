@@ -4,7 +4,7 @@ compose the sheet, and write a run to a folder.
 Pure of sockets: it works on ``StreamRecord`` values and on files. JPEGs are decoded only for the frames a sheet shows (the pure
 Python decoder takes about a second per 400x240 frame); ``RecordWriter`` writes the JPEG bytes as they came, without decoding.
 A recorded folder holds ``NNNNN-sSEQ-<screen>.jpg`` per real frame, ``records.jsonl`` with ONE line for every record (real, same
-and stopped, so a still picture is visible in the clip), and ``manifest.json`` written last: ``status`` is ``complete``, or the
+and stopped, so a still picture is visible in the clip; a "gap" line names seqs the ring rolled past), and ``manifest.json`` written last: ``status`` is ``complete``, or the
 word of what ended the run early (``lost``, ``stopped``). A folder with no manifest is a run that was cut off.
 """
 
@@ -50,6 +50,29 @@ def segments(records: list[StreamRecord]) -> list[Segment]:
     return out
 
 
+class SegmentCollector:
+    """Collects a window as it arrives, keeping only what a sheet can show: one ``Segment`` per real frame (its JPEG bytes
+    stay with it) and the counts. "Same" and "stopped" records are counted and dropped at once, so memory grows with the real
+    frames of the window only (N5)."""
+
+    def __init__(self) -> None:
+        self.segments: list[Segment] = []
+        self.real = self.same = 0
+        self.first_arrived: float | None = None
+
+    def add(self, record: StreamRecord) -> None:
+        if self.first_arrived is None:
+            self.first_arrived = record.arrived
+        if record.kind == "real":
+            self.segments.append(Segment(record))
+            self.real += 1
+        elif record.kind == "same":
+            self.same += 1
+            if self.segments:
+                last = self.segments[-1]
+                self.segments[-1] = Segment(last.record, last.same_count + 1, record.arrived - last.record.arrived)
+
+
 def pick(items: list[Segment], max_frames: int) -> list[Segment]:
     """At most ``max_frames`` segments, spread evenly over the run, the first and the last always among them."""
     if max_frames < 1:
@@ -89,18 +112,25 @@ def contact_sheet(cells: list[tuple[str, Pixels]]) -> Pixels:
     return Pixels(width, height, bytes(canvas))
 
 
-def follow(session: StreamSession, seconds: float, on_record: Callable[[StreamRecord], None]) -> str:
+def follow(
+    session: StreamSession,
+    seconds: float,
+    on_record: Callable[[StreamRecord], None],
+    on_gap: Callable[[int, int], None] | None = None,
+) -> str:
     """Hand every record that arrives in the next ``seconds`` real seconds to ``on_record`` (in order, none missed while the
     ring still holds them), then return ``done``. Returns the session's state (``lost``, ``stopped``, ``idle``) when the stream
     ended before the time was up, after the records that were already in hand are delivered, and ``stale`` when no record of
     any kind (the console sends a "same" record at least every 500 ms) arrived for more than the session's stale limit:
-    a window that falls into such a gap is not passed off as a full one (PLAN 5.6)."""
+    a window that falls into such a gap is not passed off as a full one (PLAN 5.6). When the ring rolled past a slow consumer
+    the seqs skip (they rise by 1 per record): ``on_gap(first_missed, last_missed)`` is called before the next record (N4)."""
     now = time.monotonic()
     end = now + seconds
     behind = session.real(session.quiet_s())  # the quiet time already behind the window counts (no record yet: the clock starts now)
     limit = session.real(session.stale_s)  # both in real seconds: the session clock may run fast under a test
     last = now if behind == float("inf") else now - behind
     seen = max((r.seq for r in session.records()), default=-1)
+    counting = seen >= 0  # the first FRAME of a connection follows the handshake frames in the console's seq: no gap before it
     while True:
         now = time.monotonic()
         quiet = limit - (now - last)
@@ -115,7 +145,9 @@ def follow(session: StreamSession, seconds: float, on_record: Callable[[StreamRe
                 return session.state
             continue
         last = time.monotonic()
-        seen = record.seq
+        if on_gap is not None and counting and record.seq > seen + 1:
+            on_gap(seen + 1, record.seq - 1)
+        seen, counting = record.seq, True
         on_record(record)
         if record.kind == "stopped":
             return "stopped"
@@ -131,6 +163,15 @@ class RecordWriter:
         self._first: float | None = None
         self.real = self.same = 0
         self.files = 0
+        self.gaps: list[tuple[int, int]] = []  # seq ranges the ring rolled past before they were read
+        self.missed = 0
+
+    def note_gap(self, first: int, last: int) -> None:
+        """Records ``first`` to ``last`` (seq) were lost to the ring: a line in ``records.jsonl`` and an entry in the manifest."""
+        self.gaps.append((first, last))
+        self.missed += last - first + 1
+        self._log.write(json.dumps({"n": self.real + self.same, "kind": "gap", "first_seq": first, "last_seq": last, "missed": last - first + 1}) + "\n")
+        self._log.flush()
 
     def add(self, record: StreamRecord) -> None:
         if self._first is None:
@@ -158,7 +199,8 @@ class RecordWriter:
     def finish(self, status: str, cause: str = "") -> Path:
         """Close the log and write ``manifest.json`` (by a rename, so the file is whole or absent)."""
         self._log.close()
-        body = {"status": status, "cause": cause, "real_frames": self.real, "same_records": self.same, "jpeg_files": self.files}
+        body = {"status": status, "cause": cause, "real_frames": self.real, "same_records": self.same, "jpeg_files": self.files,
+                "missed_records": self.missed, "seq_gaps": [{"first_seq": a, "last_seq": b} for a, b in self.gaps]}
         tmp = self.folder / "manifest.json.part"
         tmp.write_text(json.dumps(body, indent=1), encoding="utf-8")
         os.replace(tmp, self.folder / "manifest.json")
