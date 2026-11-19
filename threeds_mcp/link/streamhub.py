@@ -9,6 +9,7 @@ Mac started: it never probes the console for an NTR that a person started by han
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 
 from threeds_mcp.link import frames
@@ -35,6 +36,7 @@ class StreamHub:
         self._ntr_starter, self._ntr_stopper = ntr_starter, ntr_stopper
         self._session: StreamSession | None = None
         self.ntr_running = False
+        self._lock = threading.Lock()  # start and stop never interleave: n3ds_stream_stop is a SAFETY tool and may run beside a start
 
     @property
     def session(self) -> StreamSession | None:
@@ -48,10 +50,14 @@ class StreamHub:
 
     def start(self, source: str = "rosalina", *, screens: int = frames.SCREEN_TOP, quality: int = 2, scale: int = 1,
               max_fps: int = 0, pin: int = 0) -> Settled:  # fmt: skip
-        """Start a stream. REFUSED ``bad_argument`` (unknown source), ``stream_running`` (NTR asked while the built-in stream runs),
+        """Start a stream (under the hub lock, so a stop cannot land between the checks and the send). REFUSED ``bad_argument`` (unknown source), ``stream_running`` (NTR asked while the built-in stream runs),
         ``ntr_running`` (built-in asked while NTR runs), ``ntr_unavailable``, ``already_running``, and the session's own results."""
         if source not in SOURCES:
             return _refused("bad_argument", "source is rosalina or ntr")
+        with self._lock:
+            return self._start_locked(source, screens, quality, scale, max_fps, pin)
+
+    def _start_locked(self, source: str, screens: int, quality: int, scale: int, max_fps: int, pin: int) -> Settled:
         if source == "ntr":
             if self.live() is not None:
                 return _refused("stream_running", "the built-in stream runs; stop it first: the two streams never run together")
@@ -60,7 +66,7 @@ class StreamHub:
             if self._ntr_starter is None:
                 return _refused("ntr_unavailable", "the NTR-HR receiver is not part of this build")
             settled = self._ntr_starter()
-            self.ntr_running = settled.kind is ResultKind.OK
+            self.ntr_running = settled.kind in (ResultKind.OK, ResultKind.UNKNOWN)  # an UNKNOWN start may be running
             return settled
         if self.ntr_running:
             return _refused("ntr_running", "the NTR stream runs; stop it first: the two streams never run together")
@@ -76,6 +82,10 @@ class StreamHub:
 
     def stop(self) -> Settled:
         """Stop whichever stream the Mac started. OK also when none runs."""
+        with self._lock:
+            return self._stop_locked()
+
+    def _stop_locked(self) -> Settled:
         if self.ntr_running:
             settled = self._ntr_stopper() if self._ntr_stopper is not None else _ok("not_running", "the NTR stream is marked stopped")
             self.ntr_running = False

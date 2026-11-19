@@ -351,7 +351,7 @@ def build_screen_specs(
         if not 0 < timeout <= WAIT_FOR_MAX_S:
             raise Refused(Reason.BAD_ARGUMENT, f"timeout must be in (0, {WAIT_FOR_MAX_S:g}] seconds")
         live = stream.live() if stream is not None else None
-        if live is not None:  # the road is fixed here: a stream that dies mid-wait is this call's FAILED result
+        if live is not None and live.asks(screen):  # a stream that did not ask for this screen leaves the shot road; the road is fixed here: a stream that dies mid-wait is this call's FAILED result
             return await _poll_stream(live, screen, area, timeout, judge, exhausted, extra)
         if screens.provider_for(console.context.current().name) != GFRAME:
             raise Refused(
@@ -406,11 +406,20 @@ def build_screen_specs(
         """The polling loop on the stream (PLAN 5.6): no shot and no console round trip. It judges the newest real frame, then
         waits for a record newer than the last one it saw; a frame it has judged is never judged again. A frame is decoded only
         when it is judged (about 1 s each), so frames that come faster than that are skipped, newest wins. The baseline is the
-        frame on screen at the start. A half-size frame cannot be compared with a region in full-size coordinates: FAILED."""
+        frame on screen at the start. A "same" record that names the judged frame counts as that frame again (the picture is
+        still), so a settle can complete; each judgment counts as one shot. A half-size frame cannot be compared with a region
+        in full-size coordinates: FAILED."""
         started = time.monotonic()
         shots = 0
         seen = max((r.seq for r in live.records()), default=-1)
         judged = -1
+        last_part: Pixels | None = None
+        last_whole: Pixels | None = None
+        trigger: Any = None
+
+        def made(pix: Pixels, seq: int) -> MacroResult:
+            return MacroResult(note=f"stream frame {seq}", stem=_stamp(console), provider="stream", pixels={screen: pix})
+
         while True:
             elapsed = time.monotonic() - started
             if shots > 0:
@@ -422,27 +431,35 @@ def build_screen_specs(
                         return Watched(settled_result(await anyio.to_thread.run_sync(live.screen, (screen,), 0.0), "wait on the stream"), shots)
                     continue
                 seen = record.seq
+                trigger = record
             settled = await anyio.to_thread.run_sync(live.screen, (screen,), 3.0)
             if settled.kind.value != "OK":
                 return Watched(settled_result(settled, "wait on the stream", route="stream"), shots)
             got = settled.value
             if got.record.seq == judged:
-                continue
+                if trigger is None or trigger.kind != "same" or trigger.ref_seq != judged or last_part is None:
+                    continue
+                shots += 1  # the picture is still the judged one: judge its crop again
+                verdict = judge(last_part)
+                if verdict is None:
+                    continue
+                return Watched(verdict, shots, made(last_part, judged), made(last_whole, judged) if extra and verdict.cls is ResultClass.OK and last_whole is not None else None)
             if got.half:
                 return Watched(failed(Reason.LINK_ERROR, "the stream is at half size (the console lowered it): a region in full-size "
-                                      "coordinates cannot be compared; start the stream with pin_rungs for rung 4", code="half_size_frame"), shots)
+                                      "coordinates cannot be compared; start the stream with pin_rungs [5] (rung 5 is half size) so the console never takes it", code="half_size_frame"), shots)
             judged = got.record.seq
             whole = got.pixels[screen]
+            last_part, last_whole = None, whole
             try:
                 part = whole.crop(area)
             except ImageError as exc:
                 raise Refused(Reason.BAD_ARGUMENT, f"the region does not fit the {whole.width}x{whole.height} frame: {exc}") from exc
+            last_part = part
             shots += 1
-            made = lambda pix: MacroResult(note=f"stream frame {got.record.seq}", stem=_stamp(console), provider="stream", pixels={screen: pix})  # noqa: E731
             verdict = judge(part)
             if verdict is None:
                 continue
-            return Watched(verdict, shots, made(part), made(whole) if extra and verdict.cls is ResultClass.OK else None)
+            return Watched(verdict, shots, made(part, got.record.seq), made(whole, got.record.seq) if extra and verdict.cls is ResultClass.OK else None)
         if exhausted is not None:
             return Watched(exhausted(shots), shots)
         return Watched(failed(Reason.DEADLINE, f"not seen within {shots} frames / {timeout:g} s", shots=shots), shots)
@@ -459,7 +476,9 @@ def build_screen_specs(
     async def n3ds_wait_for(session: GateSession, template: str, timeout: float = WAIT_FOR_MAX_S / 5) -> ToolResult:
         """Wait until the saved template's region looks like the template again. Polls the screenshot macro:
         at most 10 shots, at least 1 s apart, within `timeout` seconds; stops at the first failed shot. Refused
-        unless the g_frame closed check is available (test app with gdb_attach)."""
+        unless the g_frame closed check is available (test app with gdb_attach). While a stream
+        runs that asked for this screen, it waits on the stream instead (no shots); a half-size frame (rung 5) is FAILED
+        half_size_frame there: start the stream with pin_rungs [5]."""
         try:
             saved = store().load(template)
         except TemplateError as exc:
@@ -493,7 +512,9 @@ def build_screen_specs(
         screen (up to 15 s more, and one of the 10 shots); either one comes back inline at `scale` (1, 2 or 4; a
         region must divide by it) and as a full-size PNG in the run folder. The image comes with OK only. With settle or
         image="screen" a new shot also starts only while the call's own time still holds it (and the extra capture), so a
-        change seen in the last second or so can end FAILED deadline instead of OK."""
+        change seen in the last second or so can end FAILED deadline instead of OK. While a stream runs that asked for this screen the wait reads the stream
+        instead of shooting (a "same" record re-judges the still picture, so settle completes); a half-size frame (rung 5)
+        is FAILED half_size_frame there: start the stream with pin_rungs [5]."""
         try:
             area = Region.parse(region, screen)
         except ImageError as exc:

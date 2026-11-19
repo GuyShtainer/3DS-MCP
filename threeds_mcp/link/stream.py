@@ -45,6 +45,7 @@ from threeds_mcp.screens.image import Pixels
 RING_FRAMES = 120  # PLAN 5.6
 STALE_S = 2.0  # PLAN 5.6: older than this with no "same" record since is stale
 SILENCE_S = 8.0  # no record at all for this long: the connection is taken as lost (the console sends "same" every 500 ms)
+SCREENS_BIT = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
 STOP_WAIT_S = 6.0  # real seconds stop() waits for the receiver thread
 
 
@@ -71,20 +72,20 @@ class StreamRecord:
         """Names of the screens a real record holds."""
         return tuple(SCREEN_NAMES[h.screen] for h in self.headers)
 
-    def pixels(self) -> dict[str, Pixels]:
-        """The upright pictures by screen name (decoded on the first call, cached). Raises ``jpegdec.JpegError``. A half-size
-        frame is returned at its own size (see ``half``)."""
+    def pixels(self, only: tuple[str, ...] | None = None) -> dict[str, Pixels]:
+        """The upright pictures by screen name (each screen is decoded on the first ask for it, then cached; ``only`` names the
+        screens wanted, None is all). Raises ``jpegdec.JpegError``. A half-size frame is returned at its own size (see
+        ``half``)."""
         if self.kind != "real":
             raise ValueError("only a real record holds a picture")
         if self._pixels is None:
-            out: dict[str, Pixels] = {}
-            for header, data in zip(self.headers, self.jpegs, strict=True):
-                width, height, red, green, blue = jpegdec.decode(data)
-                if (width, height) != (header.pixels, header.lines):
-                    raise jpegdec.JpegError("the JPEG size is not the one its image header declares")
-                out[SCREEN_NAMES[header.screen]] = upright(red, green, blue, header.pixels, header.lines)
-            self._pixels = out
-        return self._pixels
+            self._pixels = {}
+        for header, data in zip(self.headers, self.jpegs, strict=True):
+            name = SCREEN_NAMES[header.screen]
+            if (only is None or name in only) and name not in self._pixels:
+                width, height, red, green, blue = jpegdec.decode(data, (header.pixels, header.lines))
+                self._pixels[name] = upright(red, green, blue, header.pixels, header.lines)
+        return {name: pic for name, pic in self._pixels.items() if only is None or name in only}
 
     @property
     def half(self) -> bool:
@@ -92,12 +93,14 @@ class StreamRecord:
         return bool(self.headers and self.headers[0].flags & frames.IMAGE_FLAG_HALF)
 
 
-def parse_record(frame: frames.Frame, arrived: float, asked: int, have_real: bool) -> StreamRecord:
+def parse_record(frame: frames.Frame, arrived: float, asked: int, have_real: bool, last_real: int | None = None) -> StreamRecord:
     """Turn one ``FRAME`` into a record. ``asked`` is the screens bit mask of the request, ``have_real`` whether a real record
-    came before on this connection. Raises ``frames.FrameError`` when the payload breaks PROTOCOL.md 4 or 9."""
+    came before on this connection, ``last_real`` the seq of the newest one (a "same" record must name it). Raises ``frames.FrameError`` when the payload breaks PROTOCOL.md 4 or 9."""
     flags = frame.flags
     rung = (flags >> frames.STREAM_RUNG_SHIFT) & 15
     low = flags & ~0xF0
+    if rung > 6:
+        raise frames.FrameError("a FRAME names a rung above 6")
     if low & ~(frames.STREAM_F_SAME | frames.STREAM_F_STOPPED):
         raise frames.FrameError("a FRAME sets a reserved flag bit")
     if low == frames.STREAM_F_SAME | frames.STREAM_F_STOPPED:
@@ -108,6 +111,8 @@ def parse_record(frame: frames.Frame, arrived: float, asked: int, have_real: boo
         if not have_real:
             raise frames.FrameError("a same record came before any real frame")
         ref, tick = struct.unpack("<IQ", frame.payload)
+        if last_real is not None and ref != last_real:
+            raise frames.FrameError("a same record names a frame that is not the newest real one")
         return StreamRecord(frame.seq, "same", rung, arrived, ref_seq=ref, tick=tick)
     if low == frames.STREAM_F_STOPPED:
         if len(frame.payload) != frames.STREAM_STOPPED_LEN:
@@ -134,7 +139,8 @@ def _parse_real(frame: frames.Frame, arrived: float, asked: int, rung: int) -> S
         if (
             screens != sorted(set(screens))
             or any(not allowed.get(s) for s in screens)
-            or any(h.fmt != frames.FORMAT_JPEG or h.pixels < 1 or h.lines < 1 or h.length < 4 for h in headers)
+            or any(h.fmt != frames.FORMAT_JPEG or h.pixels < 1 or h.lines < 1 or h.length < 4 or h.stride != 0 for h in headers)
+            or len({bool(h.flags & frames.IMAGE_FLAG_HALF) for h in headers}) != 1
         ):
             raise frames.FrameError("an image header of a FRAME breaks the rules of PROTOCOL.md 9")
         jpegs: list[bytes] = []
@@ -171,6 +177,7 @@ class StreamSession:
         self._cond = threading.Condition()
         self._ring: deque[StreamRecord] = deque(maxlen=ring_frames)
         self._latest_real: StreamRecord | None = None
+        self._latest_by: dict[str, StreamRecord] = {}  # the newest real record that holds each screen (rung 6 sends one screen)
         self._last_same_at = 0.0
         self._state = "idle"
         self._cause = ""
@@ -187,6 +194,22 @@ class StreamSession:
         """``idle``, ``running``, ``lost`` or ``stopped`` (the console ended it)."""
         with self._cond:
             return self._state
+
+    @property
+    def stale_s(self) -> float:
+        """The stale limit of this session, in clock seconds."""
+        return self._stale_s
+
+    def asks(self, screen: str) -> bool:
+        """True when the running stream was asked for ``screen`` (``top`` or ``bottom``)."""
+        with self._cond:
+            return self._state == "running" and bool(self._asked & SCREENS_BIT[screen])
+
+    def quiet_s(self) -> float:
+        """Clock seconds since the newest record of any kind (a real or "same" record) arrived; infinite when none came."""
+        with self._cond:
+            last = self._ring[-1].arrived if self._ring else None
+        return float("inf") if last is None else max(self._clock.now() - last, 0.0)
 
     def records(self) -> list[StreamRecord]:
         """A copy of the ring, oldest first."""
@@ -234,6 +257,7 @@ class StreamSession:
         with self._cond:
             self._ring.clear()
             self._latest_real = self._stopped = None
+            self._latest_by = {}
             self._last_same_at = 0.0
             self.counts = {"real": 0, "same": 0}
             self._cause = ""
@@ -258,6 +282,7 @@ class StreamSession:
             was = self._state
             self._state = "idle"
             self._latest_real = None
+            self._latest_by = {}
             self._cond.notify_all()
         return _ok("console_reply" if was == "running" else "not_running", "the stream is stopped" if thread else "no stream was running")
 
@@ -269,12 +294,13 @@ class StreamSession:
 
     # ---- the receiver thread -----------------------------------------------------------------------------------
     def _receive(self, client: LinkClient) -> None:
-        have_real = False
+        last_real: int | None = None
         try:
             while not self._stop.is_set():
                 frame = client.read_stream_frame(self._silence_s)
-                record = parse_record(frame, self._clock.now(), self._asked, have_real)
-                have_real = have_real or record.kind == "real"
+                record = parse_record(frame, self._clock.now(), self._asked, last_real is not None, last_real)
+                if record.kind == "real":
+                    last_real = record.seq
                 with self._cond:
                     self._take(record)
                     self._cond.notify_all()
@@ -295,11 +321,16 @@ class StreamSession:
         except LinkError as exc:
             client.close()
             self._end("lost", str(exc))
+        except Exception as exc:  # noqa: BLE001 - a thread must never die silently with the state left "running"
+            client.close()
+            self._end("lost", f"the receiver failed: {type(exc).__name__}: {exc}")
 
     def _take(self, record: StreamRecord) -> None:
         self._ring.append(record)
         if record.kind == "real":
             self._latest_real = record
+            for name in record.screens:
+                self._latest_by[name] = record
             self._last_same_at = 0.0
             self.counts["real"] += 1
         elif record.kind == "same":
@@ -317,12 +348,15 @@ class StreamSession:
             self._cond.notify_all()
 
     # ---- the newest frame --------------------------------------------------------------------------------------
-    def screen(self, which: tuple[str, ...] | None = None, wait_s: float = 3.0) -> Settled:
-        """The newest real frame, decoded, with its age (``Settled.value`` is a ``ScreenResult``). While the stream runs and no
-        frame has come yet it waits up to ``wait_s`` real seconds. FAILED ``stale_frame`` when the newest frame is older
-        than the stale limit with no "same" record since; FAILED ``stream_lost`` or ``stream_stopped`` once the stream
-        ended (a dead stream is never reported as a picture); REFUSED ``no_stream`` when none was started; FAILED
-        ``bad_jpeg`` for a picture that does not decode; FAILED ``screen_absent`` when ``which`` names no screen in the frame."""
+    def screen(self, which: tuple[str, ...] | None = None, wait_s: float = 3.0, decode: bool = True) -> Settled:
+        """The newest real frame of each asked screen, decoded, with its age (``Settled.value`` is a ``ScreenResult``). While the
+        stream runs and no frame has come yet it waits up to ``wait_s`` real seconds. Every asked screen must be present and
+        fresh: FAILED ``stale_frame`` when any is older than the stale limit with no "same" record since (a "same" record
+        covers only a screen whose newest record is the one it names); FAILED ``stream_lost`` or ``stream_stopped`` once the
+        stream ended (a dead stream is never reported as a picture); REFUSED ``no_stream`` when none was started; FAILED
+        ``bad_jpeg`` for a picture that does not decode; FAILED ``screen_absent`` when an asked screen never came (rung 6
+        sends the top screen only). ``which`` None is the screens of the newest frame. ``decode`` False checks the frame
+        and its age only (``ScreenResult.pixels`` is empty)."""
         end = time.monotonic() + wait_s
         with self._cond:
             if self._state == "idle" and self._latest_real is None:
@@ -330,22 +364,29 @@ class StreamSession:
             while self._latest_real is None and self._state == "running" and time.monotonic() < end:
                 self._cond.wait(max(end - time.monotonic(), 0.0))
             state, cause, stopped = self._state, self._cause, self._stopped
-            record, same_at = self._latest_real, self._last_same_at
+            newest, same_at, by = self._latest_real, self._last_same_at, dict(self._latest_by)
         if state == "lost":
             return _failed("stream_lost", "stream", f"the stream connection ended: {cause}")
         if state == "stopped" and stopped is not None:
             return _failed("stream_stopped", "stream", f"the console stopped the stream: {frames.error_name(stopped.code)} detail {stopped.detail}")
-        if record is None:
+        if newest is None:
             return _failed("no_frame", "stream", "the stream is running but no frame has arrived yet")
-        age = self._clock.now() - max(record.arrived, same_at)
-        if age > self._stale_s:
-            return _failed("stale_frame", "stream", f"the newest frame is {age:.1f} s old (limit {self._stale_s:g} s)")
-        try:
-            pixels = record.pixels()
-        except (jpegdec.JpegError, ValueError) as exc:
-            return _failed("bad_jpeg", "stream", f"the frame does not decode: {exc}")
-        if which is not None:
-            pixels = {name: pic for name, pic in pixels.items() if name in which}
-            if not pixels:
-                return _failed("screen_absent", "stream", f"the frame (rung {record.rung}) holds {', '.join(record.screens)}, not what was asked")
-        return Settled(ResultKind.OK, "ok", "stream", f"frame {record.seq}, {age:.2f} s old, rung {record.rung}", value=ScreenResult(pixels, record, age, record.half))
+        names = tuple(which) if which is not None else newest.screens
+        missing = [name for name in names if name not in by]
+        if missing:
+            return _failed("screen_absent", "stream", f"no frame of {', '.join(missing)} has come (rung {newest.rung}; newest frame holds {', '.join(newest.screens)})")
+        now = self._clock.now()
+        ages = {name: now - max(by[name].arrived, same_at if by[name] is newest else 0.0) for name in names}
+        worst = max(ages.values())
+        if worst > self._stale_s:
+            return _failed("stale_frame", "stream", f"the newest frame is {worst:.1f} s old (limit {self._stale_s:g} s)")
+        record = max((by[name] for name in names), key=lambda r: r.seq)
+        pixels: dict[str, Pixels] = {}
+        if decode:
+            try:
+                for name in names:
+                    pixels[name] = by[name].pixels((name,))[name]
+            except (jpegdec.JpegError, ValueError) as exc:
+                return _failed("bad_jpeg", "stream", f"the frame does not decode: {exc}")
+        half = any(by[name].half for name in names)
+        return Settled(ResultKind.OK, "ok", "stream", f"frame {record.seq}, {worst:.2f} s old, rung {record.rung}", value=ScreenResult(pixels, record, worst, half))

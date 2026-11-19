@@ -172,8 +172,9 @@ def _decode_block(bits: _Bits, comp: _Component, dc: _Huffman, ac: _Huffman, qua
     return coef
 
 
-def decode(data: bytes) -> tuple[int, int, bytes, bytes, bytes]:
+def decode(data: bytes, expect: tuple[int, int] | None = None) -> tuple[int, int, bytes, bytes, bytes]:
     """Decode a baseline JPEG to ``(width, height, red, green, blue)``; each plane is ``width * height`` bytes, row-major.
+    With ``expect`` ``(width, height)`` a frame header of another size is ``JpegError`` before any pixel work.
 
     Raises ``JpegError`` for anything that is not a baseline, 8-bit, single-scan JPEG of 1 or 3 components, or whose
     data is damaged or cut short.
@@ -244,6 +245,8 @@ def decode(data: bytes) -> tuple[int, int, bytes, bytes, bytes]:
         raise JpegError("no frame and scan")
     if not (0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
         raise JpegError("the picture size is out of range")
+    if expect is not None and (width, height) != tuple(expect):
+        raise JpegError("the JPEG size is not the one its image header declares")
     hmax, vmax = max(c.h for c in comps), max(c.v for c in comps)
     if any(not (1 <= c.h <= 4 and 1 <= c.v <= 4 and hmax % c.h == 0 and vmax % c.v == 0) for c in comps):
         raise JpegError("the sampling factors are not whole ratios")

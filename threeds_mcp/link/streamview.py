@@ -92,17 +92,28 @@ def contact_sheet(cells: list[tuple[str, Pixels]]) -> Pixels:
 def follow(session: StreamSession, seconds: float, on_record: Callable[[StreamRecord], None]) -> str:
     """Hand every record that arrives in the next ``seconds`` real seconds to ``on_record`` (in order, none missed while the
     ring still holds them), then return ``done``. Returns the session's state (``lost``, ``stopped``, ``idle``) when the stream
-    ended before the time was up, after the records that were already in hand are delivered."""
-    end = time.monotonic() + seconds
+    ended before the time was up, after the records that were already in hand are delivered, and ``stale`` when no record of
+    any kind (the console sends a "same" record at least every 500 ms) arrived for more than the session's stale limit:
+    a window that falls into such a gap is not passed off as a full one (PLAN 5.6)."""
+    now = time.monotonic()
+    end = now + seconds
+    behind = session.quiet_s()  # the quiet time already behind the window counts (no record yet: the clock starts now)
+    last = now if behind == float("inf") else now - behind
     seen = max((r.seq for r in session.records()), default=-1)
     while True:
-        left = end - time.monotonic()
+        now = time.monotonic()
+        quiet = session.stale_s - (now - last)
+        if quiet <= 0:
+            return "stale" if session.state == "running" else session.state
+        left = end - now
         if left <= 0:
             return "done"
-        record = session.wait_for_record(seen, left)
+        record = session.wait_for_record(seen, min(left, quiet))
         if record is None:
-            state = session.state
-            return "done" if state == "running" else state
+            if session.state != "running":
+                return session.state
+            continue
+        last = time.monotonic()
         seen = record.seq
         on_record(record)
         if record.kind == "stopped":
@@ -154,7 +165,7 @@ class RecordWriter:
 
 
 def sheet_from_run(folder: Path, max_frames: int = 6, screen: str = "top") -> tuple[Pixels, list[dict[str, object]]]:
-    """A contact sheet from a recorded folder: the real frames of ``records.jsonl`` that hold ``screen``, collapsed and picked
+    """An offline and test helper: no tool reaches it. A contact sheet from a recorded folder: the real frames of ``records.jsonl`` that hold ``screen``, collapsed and picked
     like ``pick``, decoded from their JPEG files. Returns the sheet and one dict per shown frame (``seq``, ``t_s``,
     ``same_after``, ``held_s``). Raises ``FileNotFoundError``, ``ValueError`` (no such frame) or ``jpegdec.JpegError``."""
     lines = [json.loads(text) for text in (folder / "records.jsonl").read_text(encoding="utf-8").splitlines() if text]

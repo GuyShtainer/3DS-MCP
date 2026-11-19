@@ -30,10 +30,10 @@ def anyio_backend():
 
 
 class Rig:
-    def __init__(self, fake, directory, **ntr):
+    def __init__(self, fake, directory, silence=3.0, **ntr):
         self.fake = fake
         self.target = LinkTarget("127.0.0.1", KEY, fake.port)
-        self.hub = StreamHub(lambda: self.target, session_factory=lambda t: StreamSession(t, silence_s=3.0), **ntr)
+        self.hub = StreamHub(lambda: self.target, session_factory=lambda t: StreamSession(t, silence_s=silence), **ntr)
         table = RouteTable(lambda: det(), lambda: 0.0)
         table.refresh()
         self.root = directory / "rec"
@@ -228,3 +228,69 @@ async def test_ntr_without_a_receiver_is_refused(rig):
     assert (await r.text("n3ds_stream_start", source="ntr")).startswith("REFUSED link_unsupported")
     assert (await r.text("n3ds_stream_start", max_fps=300)).startswith("REFUSED bad_argument")
     assert (await r.text("n3ds_stream_start", pin_rungs=[7])).startswith("REFUSED bad_argument")
+
+
+# ---- the review fixes (M8c follow-up) -----------------------------------------------------------------------------------
+async def test_watch_and_record_on_a_stalled_stream_are_stale_never_ok(rig):
+    r = rig("--stream", "--stream-stall-after", "1", "--stream-stall-for", "9000", silence=20.0)
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    assert wait_until(lambda: r.hub.session.counts["real"] >= 1)
+    text = await r.text("n3ds_watch", seconds=6)  # falls into the gap inside the window
+    assert text.startswith("FAILED") and "stale_frame" in text and "contact sheet" not in text, text
+    again = await r.text("n3ds_watch", seconds=2)  # starts on a frame that is already old
+    assert again.startswith("FAILED") and "stale_frame" in again, again
+    assert (await r.text("n3ds_screen")).startswith("FAILED")  # the same rule as n3ds_screen
+    rec = await r.text("n3ds_record", seconds=3)
+    assert rec.startswith("FAILED") and "stale_frame" in rec, rec
+    folder = next(r.root.glob("record-*"))
+    assert json.loads((folder / "manifest.json").read_text())["status"] == "stale"
+
+
+async def test_settle_completes_when_the_picture_comes_to_rest(rig):
+    r = rig("--stream", "--stream-still", "8", "--stream-load", "300")
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    text = await r.text("n3ds_wait_for_change", region=[0, 0, 400, 240], timeout=10, threshold=0.3, settle=True)
+    assert text.startswith("OK") and "settled" in text, text
+    assert r.hub.session.counts["same"] >= 1
+
+
+async def test_wait_for_reads_the_stream(rig, isolated_env):
+    from threeds_mcp.config import state_dir  # noqa: PLC0415
+    from threeds_mcp.screens.image import Region  # noqa: PLC0415
+    from threeds_mcp.screens.templates import TemplateStore  # noqa: PLC0415
+
+    r = rig("--stream", "--stream-still", "0")
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    got = r.hub.session.screen(("top",)).value.pixels["top"]
+    region = Region.parse([0, 0, 40, 40], "top")
+    TemplateStore(state_dir() / "templates").save("corner", "top", region, got.crop(region))
+    text = await r.text("n3ds_wait_for", template="corner", timeout=8)
+    assert text.startswith("OK") and "seen" in text, text
+    assert r.fake.proc.poll() is None
+
+
+async def test_stream_stop_passes_a_latch_and_ends_the_stream(rig):
+    r = rig("--stream")
+    assert (await r.text("n3ds_stream_start")).startswith("OK")
+    r.rig.harness.gate.memory_latch = "a test latch"
+    assert "REFUSED latch_set" in await r.text("n3ds_stream_start")  # CONSOLE tools are refused under the latch
+    assert (await r.text("n3ds_stream_stop")).startswith("OK")  # SAFETY: it passes
+    assert r.hub.session.state == "idle" and r.hub.live() is None
+
+
+async def test_both_screens_need_both_and_a_top_stream_leaves_the_bottom_to_the_shot_road(rig):
+    r = rig("--stream", "--stream-still", "0")
+    assert (await r.text("n3ds_stream_start", screens="both")).startswith("OK")
+    session = r.hub.session
+    assert wait_until(lambda: session.counts["real"] >= 1)
+    assert session.screen(("top", "bottom")).kind is ResultKind.OK
+    with session._cond:  # what rung 6 leaves: the top screen only
+        session._latest_by.pop("bottom")
+    absent = session.screen(("top", "bottom"))
+    assert (absent.kind, absent.code) == (ResultKind.FAILED, "screen_absent")
+    assert session.screen(("top",)).kind is ResultKind.OK
+    assert (await r.text("n3ds_stream_stop")).startswith("OK")
+    assert (await r.text("n3ds_stream_start", screens="top")).startswith("OK")
+    text = await r.text("n3ds_wait_for_change", screen="bottom", region=[0, 0, 10, 10], timeout=2)
+    assert text.startswith("REFUSED") and "screen_absent" not in text, text  # the shot road, which needs a context
+

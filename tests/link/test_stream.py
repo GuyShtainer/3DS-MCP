@@ -161,6 +161,33 @@ def test_records_that_break_the_protocol_are_rejected(payload, flags, have_real)
         parse_record(frame_of(payload, flags), 1.0, 1, have_real)
 
 
+def _real_payload(count=1, stride=0, flags=(0, 0), screens=(0, 1)):
+    jpeg = b"\xff\xd8\xff\xd9"
+    heads = b"".join(
+        frames.encode_image_header(frames.ImageHeader(screens[i], frames.FORMAT_JPEG, 240, 400, stride, flags[i], len(jpeg), 0))
+        for i in range(count)
+    )
+    return heads + jpeg * count
+
+
+@pytest.mark.parametrize(
+    ("payload", "flags", "last_real"),
+    [
+        (struct.pack("<IQ", 7, 0), frames.STREAM_F_SAME, 9),  # a same record that names an older frame
+        (struct.pack("<IQ", 7, 0), frames.STREAM_F_SAME | (7 << frames.STREAM_RUNG_SHIFT), 7),  # rung 7 to 15
+        (_real_payload(stride=480), 0, None),  # a JPEG header carries stride 0
+        (_real_payload(2, flags=(0, frames.IMAGE_FLAG_HALF)), 0, None),  # mixed half flags in one frame
+    ],
+)
+def test_the_checks_the_parser_added_after_review(payload, flags, last_real):
+    with pytest.raises(frames.FrameError):
+        parse_record(frame_of(payload, flags), 1.0, 3, True, last_real)
+
+
+def test_a_clean_real_record_still_parses():
+    assert parse_record(frame_of(_real_payload(2), 0), 1.0, 3, False).screens == ("top", "bottom")
+
+
 def test_stopped_by_the_console_after_a_self_stop():
     """TOO_BIG at the last rung (PROTOCOL.md 4): the console ends the stream itself; the next screen says so."""
 
