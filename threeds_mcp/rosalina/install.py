@@ -394,6 +394,24 @@ def read_manifest(path: Path) -> dict[str, object]:
     return manifest
 
 
+def manifest_headroom(build_dir: Path | None = None) -> tuple[int, int, str] | None:
+    """(headroom in bytes, build number, sha256) from the build dir's `MANIFEST.json`; None ("not known") when it is missing,
+    fails `read_manifest`, or has no `build_number` (a stock or older build). Headroom is `size_cap - size` (PLAN 3.5)."""
+    try:
+        manifest = read_manifest((build_dir or DEFAULT_BUILD_DIR) / "MANIFEST.json")
+    except InstallError:
+        return None
+    number = manifest.get("build_number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        return None
+    return int(manifest["size_cap"]) - int(manifest["size"]), number, str(manifest["sha256"])  # type: ignore[call-overload]
+
+
+def headroom_text(headroom: int) -> str:
+    """The headroom as one phrase, bytes and KiB."""
+    return f"{headroom} bytes ({headroom / 1024:.1f} KiB) under the size cap"
+
+
 def find_leftovers(target: Target, keep: Sequence[str]) -> list[str]:
     """Step 2: paths under `/luma` that the loader would take up once the option is on (PLAN section 3.1).
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
@@ -116,8 +117,9 @@ class RouteTable:
     """The last detection, and when to detect again. ``detector`` is a blocking call that returns a ``Detection`` (None: no
     detection is possible, as in a server with no console address; every ``auto`` call is then stock)."""
 
-    def __init__(self, detector: Callable[[], Detection] | None, now: Callable[[], float]) -> None:
+    def __init__(self, detector: Callable[[], Detection] | None, now: Callable[[], float], build_dir: Path | None = None) -> None:
         self._detector = detector
+        self._build_dir = build_dir  # where MANIFEST.json is read for the headroom; None: the install's default
         self._now = now
         self._detection: Detection | None = None
         self._stale = False
@@ -158,6 +160,15 @@ class RouteTable:
             await anyio.to_thread.run_sync(self.refresh)
         return decide(requested, self._detection, bit=bit, link_only=link_only, tool=tool)
 
+    def _headroom(self, status: frames.Status) -> str:
+        """PLAN 3.5: the manifest's headroom when its `build_number` is STATUS byte 0 (the build the console runs), else "not known"."""
+        from threeds_mcp.rosalina import install  # noqa: PLC0415
+
+        found = install.manifest_headroom(self._build_dir)
+        if found is None or found[1] != status.build:
+            return "not known"
+        return install.headroom_text(found[0])
+
     def describe(self) -> dict[str, Any]:
         """The ``route`` section of ``n3ds_status``. Never connects; no address, key or code appears in it."""
         found = self._detection
@@ -184,6 +195,7 @@ class RouteTable:
             data["console"].update({name: _shown(getattr(s, name)) for name in sorted(s.carried - STATUS_DATA_HIDDEN)
                                     if name not in s.unread})  # fmt: skip
             data["not_read"] = sorted(s.unread - STATUS_DATA_HIDDEN)  # carried, but the console could not read them
+            data["module_headroom"] = self._headroom(s)
             if s.anomalies:
                 data["anomalies"] = list(s.anomalies)
         return data

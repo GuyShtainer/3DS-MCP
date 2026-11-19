@@ -3,6 +3,8 @@
 # Rosalina-MCP build (PLAN 3.1, 3.3, 3.5). Two steps, because nothing that compiles runs on the Mac and the PC has no git:
 #   build.sh fetch [flags]   Mac: clone Luma3DS into .upstream/, check out and verify LUMA_COMMIT, apply patches/series
 #                            (git apply --check first), copy src/; writes out/fetch-stamp.env
+#   build.sh number          Mac: print the next build number (PLAN 3.5) from the counter file of the 3ds-mcp state folder;
+#                            `fetch` and `fetch --debug` call it and write STAMP_BUILD into the stamp (stock and drill take none)
 #   build.sh build [flags]   PC (run by build-pc): fail unless devkitARM, libctru and gcc equal pins.env, build
 #                            sysmodules/rosalina, run the checks, write this mode's outputs (below)
 #   build.sh [flags]         both, in order; the build step goes to the PC through tools/pc/build-pc (exit 77 = not run)
@@ -26,7 +28,7 @@ SIZE_CAP=${SIZE_CAP_OVERRIDE:-$SIZE_CAP}
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
 
 STEP=all; STOCK=0; DEBUG=0; DRILL=0
-case "${1:-}" in fetch|build) STEP=$1; shift ;; esac
+case "${1:-}" in fetch|build|number) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --stock) STOCK=1 ;;
@@ -44,6 +46,46 @@ else NAME=release; fi
 # PLAN 3.5: until sitting H0 has measured the cap, the probe (debug) build is judged against the first drill size
 # (stock + 96 KB), not the stock size. SIZE_CAP_OVERRIDE still wins.
 if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ] && [ -z "${SIZE_CAP_OVERRIDE:-}" ]; then SIZE_CAP=$PROBE_CAP; fi
+
+# PLAN 3.5: one build number per patched fetch, from one counter file per Mac user (same rule as config.state_dir():
+# THREEDS_MCP_STATE_DIR when set and not empty, else ~/.local/state/3ds-mcp). The file holds the last number given out;
+# the first one given is 2 (session.h keeps 1 for host builds). A mkdir lock guards read, add one, write. Prints the number.
+# It is a subshell on purpose: its traps die with it, so `build.sh all` (fetch, then the PC build, one shell) never fires
+# the release again later. A missing counter continues after out/MANIFEST.json's build_number when that is valid.
+# BUILD_NUMBER_LOCK_WAIT is the seconds to wait for the lock (default 10; the tests shorten it).
+do_number() (
+    dir=${THREEDS_MCP_STATE_DIR:-}; [ -n "$dir" ] || dir=$HOME/.local/state/3ds-mcp
+    counter=$dir/rosalina-build-number
+    LOCK=$counter.lock
+    # shellcheck disable=SC2174 # -m on the deepest folder only is meant: parents keep the default mode
+    mkdir -p -m 700 "$dir" || die "cannot make $dir"
+    waited=0; limit=${BUILD_NUMBER_LOCK_WAIT:-10}
+    until mkdir "$LOCK" 2> /dev/null; do
+        [ "$waited" -lt "$limit" ] || die "build counter locked: $LOCK; remove it if no fetch is running"
+        sleep 1; waited=$((waited + 1))
+    done
+    trap 'rmdir "$LOCK"' EXIT
+    trap 'exit 1' INT TERM HUP
+    last=1
+    if [ -f "$counter" ]; then
+        last=$(cat "$counter")
+        case "$last" in ''|*[!0-9]*|0*) die "$counter does not hold a number" ;; esac
+    elif [ -f "$OUT/MANIFEST.json" ]; then
+        # a wiped state folder must not repeat the last build's number: continue after the manifest's, when it is valid
+        seen=$(python3 -c 'import json,sys
+try:
+    n = json.load(open(sys.argv[1])).get("build_number")
+except Exception:
+    n = None
+print(n if isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 65535 else "")' "$OUT/MANIFEST.json") || seen=""
+        [ -z "$seen" ] || last=$seen
+    fi
+    [ "$last" -lt 65535 ] || die "build number counter is at 65535 (a u16); it never wraps: see PLAN 3.5"
+    next=$((last + 1))
+    printf '%s\n' "$next" > "$counter.tmp.$$" || die "cannot write $counter.tmp.$$"
+    mv -f "$counter.tmp.$$" "$counter" || die "cannot replace $counter"
+    printf '%s\n' "$next"
+)
 
 do_fetch() {
     [ -d "$UP/.git" ] || git clone -q "$LUMA_URL" "$UP"
@@ -66,7 +108,13 @@ do_fetch() {
         fi
     fi
     mkdir -p "$OUT"
+    build_line=""
+    if [ "$STOCK" = 0 ]; then # only a patched fetch takes a number (taken last, so a failed fetch burns none)
+        number=$(do_number) || exit 1
+        build_line="STAMP_BUILD=$number"
+    fi
     printf 'STAMP_COMMIT=%s\nSTAMP_MODE=%s\nSTAMP_DEBUG=%s\n' "$LUMA_COMMIT" "$MODE" "$DEBUG" > "$OUT/fetch-stamp.env"
+    [ -z "$build_line" ] || echo "$build_line" >> "$OUT/fetch-stamp.env"
     echo "fetch ok: $LUMA_TAG $LUMA_COMMIT ($MODE)"
 }
 
@@ -86,13 +134,21 @@ clear_outputs() {
 }
 
 do_build() {
+    unset STAMP_BUILD # an environment value must not stand in for a missing line of the stamp
     # shellcheck disable=SC1091
     . "$OUT/fetch-stamp.env"
     [ "$STAMP_MODE" = "$MODE" ] && [ "$STAMP_DEBUG" = "$DEBUG" ] || die "fetch stamp ($STAMP_MODE, debug $STAMP_DEBUG) does not match the flags; run fetch again"
+    # a patched build needs the stamp's number; tested with ${..:-} because set -u names no cause (before any toolchain check)
+    if [ "$MODE" = patched ]; then
+        [ -n "${STAMP_BUILD:-}" ] || die "fetch stamp has no STAMP_BUILD; run fetch again"
+        case "$STAMP_BUILD" in ''|*[!0-9]*|0*) die "STAMP_BUILD '$STAMP_BUILD' is not a decimal number without a leading zero (C reads 010u as octal); run fetch again" ;; esac
+        [ "$STAMP_BUILD" -ge 2 ] && [ "$STAMP_BUILD" -le 65535 ] || die "STAMP_BUILD $STAMP_BUILD is outside 2..65535; run fetch again"
+    fi
     [ "$SIZE_CAP" -gt 0 ] || die "SIZE_CAP is 0: set it in pins.env (first build: SIZE_CAP_OVERRIDE=99999999)"
     [ "$DRILL" = 0 ] || [ "$STOCK" = 1 ] || die "--drill needs a stock build"
     unset MCP_DEFINES # patch P1 reads it: a stray value in the job's environment must not turn a release build into a debug build
     [ "$DEBUG" = 0 ] || export MCP_DEFINES=-DMCP_DEBUG
+    [ "$MODE" != patched ] || export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }-DMCP_BUILD_NUMBER=${STAMP_BUILD}u"
     PYTHONPATH="$ROOT"; export PYTHONPATH
     SM="$UP/sysmodules"
     arm-none-eabi-gcc --version > /dev/null || die "no arm-none-eabi-gcc on PATH"
@@ -152,11 +208,12 @@ do_build() {
         dsha=$(sha256sum "$OUT/rosalina-drill.cxi" | cut -d' ' -f1)
         drillfields="--json-field drill_size=$dsize --field drill_sha256=$dsha"
     fi
-    # shellcheck disable=SC2086 # $drillfields is a flag list on purpose (no spaces inside a value)
+    numfields=""; [ "$MODE" != patched ] || numfields="--json-field build_number=$STAMP_BUILD"
+    # shellcheck disable=SC2086 # $drillfields and $numfields are flag lists on purpose (no spaces inside a value)
     python3 -m threeds_mcp.rosalina.cxi manifest "$BASE" --cap "$SIZE_CAP" --out "$OUT/MANIFEST-$NAME.json" \
         --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$NAME" --field "debug=$DEBUG" \
         --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
-        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields
+        --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields
 }
 
 do_pc() {
@@ -195,5 +252,6 @@ do_pc() {
 case "$STEP" in
     fetch) do_fetch ;;
     build) do_build ;;
+    number) do_number ;;
     all) do_fetch; do_pc ;;
 esac

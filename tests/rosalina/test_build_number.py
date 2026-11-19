@@ -1,0 +1,202 @@
+"""PLAN 3.5 / M1c-1: `build.sh number` (the per-user counter and its lock) and the stamp's STAMP_BUILD rule.
+
+Every run is `sh <tree>/rosalina-mcp/build.sh ...` from a cwd outside every repo, with a scratch THREEDS_MCP_STATE_DIR and a
+scratch HOME: the real state folder and the real rosalina-mcp/out/ are never touched."""
+
+import os
+import shutil
+import stat
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+RM = Path(__file__).resolve().parents[2] / "rosalina-mcp"
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+
+
+def make_tree(root: Path) -> Path:
+    (root / "rosalina-mcp").mkdir(parents=True)
+    for name in ("build.sh", "pins.env"):
+        shutil.copy(RM / name, root / "rosalina-mcp" / name)
+    return root
+
+
+def run_git(*args, cwd):
+    subprocess.run([*GIT, *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture
+def env(tmp_path):
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "cwd"  # the third folder, outside every repo
+    work.mkdir()
+    return {"state": state, "work": work, "env": {**os.environ, "THREEDS_MCP_STATE_DIR": str(state), "HOME": str(home)}}
+
+
+def sh(env, tree, *args, wait=None, timeout=60):
+    e = dict(env["env"])
+    if wait is not None:
+        e["BUILD_NUMBER_LOCK_WAIT"] = str(wait)
+    return subprocess.run(["sh", str(tree / "rosalina-mcp" / "build.sh"), *args], cwd=env["work"], env=e, capture_output=True,
+                          text=True, timeout=timeout)
+
+
+def test_six_runs_from_two_clones_and_a_worktree_give_six_different_numbers(env, tmp_path):
+    origin = make_tree(tmp_path / "origin")
+    run_git("init", "-q", cwd=origin)
+    run_git("add", ".", cwd=origin)
+    run_git("commit", "-q", "-m", "x", cwd=origin)
+    clone_a, clone_b, worktree = tmp_path / "clone_a", tmp_path / "clone_b", tmp_path / "worktree"
+    run_git("clone", "-q", str(origin), str(clone_a), cwd=tmp_path)
+    run_git("clone", "-q", str(origin), str(clone_b), cwd=tmp_path)
+    run_git("worktree", "add", "-q", "-b", "wt", str(worktree), cwd=clone_a)
+    numbers = []
+    for tree in (clone_a, clone_b, worktree, clone_a, clone_b, worktree):
+        done = sh(env, tree, "number")
+        assert done.returncode == 0, done.stderr
+        numbers.append(int(done.stdout))
+    assert len(set(numbers)) == 6 and numbers == [2, 3, 4, 5, 6, 7]
+    assert (env["state"] / "rosalina-build-number").read_text().strip() == "7"
+    assert stat.S_IMODE(env["state"].stat().st_mode) == 0o700
+    assert not (env["state"] / "rosalina-build-number.lock").exists()
+    assert not list(env["state"].glob("*.tmp.*"))
+
+
+def test_the_default_folder_is_under_home_when_the_variable_is_empty(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    env["env"]["THREEDS_MCP_STATE_DIR"] = ""
+    assert sh(env, tree, "number").stdout.strip() == "2"
+    assert (Path(env["env"]["HOME"]) / ".local" / "state" / "3ds-mcp" / "rosalina-build-number").read_text().strip() == "2"
+
+
+def test_fails_at_65535_and_never_wraps(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    env["state"].mkdir()
+    counter = env["state"] / "rosalina-build-number"
+    counter.write_text("65534\n")
+    assert sh(env, tree, "number").stdout.strip() == "65535"
+    done = sh(env, tree, "number")
+    assert done.returncode != 0 and "65535" in done.stderr and done.stdout == ""
+    assert counter.read_text().strip() == "65535"
+    assert not (env["state"] / "rosalina-build-number.lock").exists()  # the failure released the lock
+
+
+def test_a_damaged_counter_fails(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    env["state"].mkdir()
+    (env["state"] / "rosalina-build-number").write_text("abc\n")
+    done = sh(env, tree, "number")
+    assert done.returncode != 0 and "does not hold a number" in done.stderr
+
+
+def test_a_left_lock_fails_after_the_wait_naming_the_folder(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    lock = env["state"] / "rosalina-build-number.lock"
+    lock.mkdir(parents=True)
+    started = time.monotonic()
+    done = sh(env, tree, "number", wait=2)
+    assert 1.5 <= time.monotonic() - started < 8
+    assert done.returncode != 0 and f"build counter locked: {lock}" in done.stderr
+    assert lock.is_dir()  # it is not ours to remove
+
+
+def test_a_left_lock_with_the_default_wait_fails_after_about_ten_seconds(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    lock = env["state"] / "rosalina-build-number.lock"
+    lock.mkdir(parents=True)
+    started = time.monotonic()
+    done = sh(env, tree, "number")
+    elapsed = time.monotonic() - started
+    assert 9.5 <= elapsed < 12 and done.returncode != 0 and str(lock) in done.stderr
+
+
+def stamp(tree, text):
+    out = tree / "rosalina-mcp" / "out"
+    out.mkdir(exist_ok=True)
+    (out / "fetch-stamp.env").write_text(text)
+
+
+@pytest.mark.parametrize("flags,mode,debug", [([], "patched", 0), (["--debug"], "patched", 1)])
+def test_a_patched_build_without_stamp_build_fails_before_any_toolchain_check(env, tmp_path, flags, mode, debug):
+    tree = make_tree(tmp_path / "t")
+    stamp(tree, f"STAMP_COMMIT=abc\nSTAMP_MODE={mode}\nSTAMP_DEBUG={debug}\n")
+    env["env"]["STAMP_BUILD"] = "9"  # a value from the environment must not stand in for the stamp's line
+    done = sh(env, tree, "build", *flags)
+    assert done.returncode != 0 and "fetch stamp has no STAMP_BUILD; run fetch again" in done.stderr, done.stderr
+    assert "devkitARM" not in done.stderr and "arm-none-eabi" not in done.stderr
+
+
+def test_a_stock_build_does_not_ask_for_stamp_build(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    stamp(tree, "STAMP_COMMIT=abc\nSTAMP_MODE=stock\nSTAMP_DEBUG=0\n")
+    done = sh(env, tree, "build", "--stock")
+    assert "STAMP_BUILD" not in done.stderr  # it goes on to the toolchain checks, which fail here (no PC tools)
+
+
+def test_a_bad_stamp_build_value_is_refused(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    stamp(tree, "STAMP_COMMIT=abc\nSTAMP_MODE=patched\nSTAMP_DEBUG=0\nSTAMP_BUILD=1\n")
+    assert "outside 2..65535" in sh(env, tree, "build").stderr
+
+
+def test_a_stamp_build_that_is_not_a_number_fails_too(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    stamp(tree, "STAMP_COMMIT=abc\nSTAMP_MODE=patched\nSTAMP_DEBUG=0\nSTAMP_BUILD=abc\n")
+    done = sh(env, tree, "build")
+    assert done.returncode != 0 and "not a decimal number" in done.stderr and "arm-none-eabi" not in done.stderr
+
+
+def test_a_missing_counter_continues_after_the_manifests_build_number(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    (tree / "rosalina-mcp" / "out").mkdir()
+    (tree / "rosalina-mcp" / "out" / "MANIFEST.json").write_text('{"build_number": 41}')
+    assert sh(env, tree, "number").stdout.strip() == "42"
+    assert sh(env, tree, "number").stdout.strip() == "43"  # now the counter leads
+
+
+@pytest.mark.parametrize("text", ['{"build_number": "x"}', "{broken", '{"build_number": 70000}', '{"build_number": 1}', "{}", '{"build_number": 010}', '{"build_number": "010"}'])
+def test_a_missing_counter_ignores_an_unusable_manifest(env, tmp_path, text):
+    tree = make_tree(tmp_path / "t")
+    (tree / "rosalina-mcp" / "out").mkdir()
+    (tree / "rosalina-mcp" / "out" / "MANIFEST.json").write_text(text)
+    assert sh(env, tree, "number").stdout.strip() == "2"
+
+
+def test_the_lock_is_released_at_once_and_not_again_after_the_parents_later_work(env, tmp_path):
+    """`build.sh all` runs fetch then the PC build in one shell: model it with a parent that calls the number step twice
+    and keeps going; another process takes the lock meanwhile and its own release must not be undone."""
+    tree = make_tree(tmp_path / "t")
+    lock = env["state"] / "rosalina-build-number.lock"
+    script = (
+        f"set -eu\nB='{tree}/rosalina-mcp/build.sh'\n"
+        "a=$(sh \"$B\" number); [ ! -d '%(lock)s' ] || { echo lock-left; exit 3; }\n"
+        "b=$(sh \"$B\" number); [ ! -d '%(lock)s' ] || { echo lock-left; exit 3; }\n"
+        "echo \"$a $b\"\n"
+        "mkdir '%(lock)s'; touch '%(lock)s/held'\n"  # another process holds the lock during the parent's later work
+        "sleep 1\n"
+    ) % {"lock": lock}
+    done = subprocess.run(["sh", "-c", script], cwd=env["work"], env=env["env"], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and done.stdout.split() == ["2", "3"], done.stdout + done.stderr
+    assert (lock / "held").exists()  # the parent's exit fired no stale rmdir
+    lock.joinpath("held").unlink()
+    lock.rmdir()
+    assert sh(env, tree, "number").stdout.strip() == "4"
+
+
+@pytest.mark.parametrize("value", ["010", "02", "00"])
+def test_a_stamp_build_with_a_leading_zero_fails_before_any_toolchain_check(env, tmp_path, value):
+    tree = make_tree(tmp_path / "t")
+    stamp(tree, f"STAMP_COMMIT=abc\nSTAMP_MODE=patched\nSTAMP_DEBUG=0\nSTAMP_BUILD={value}\n")
+    done = sh(env, tree, "build")
+    assert done.returncode != 0 and "leading zero" in done.stderr and "run fetch again" in done.stderr and "arm-none-eabi" not in done.stderr
+
+
+def test_a_counter_with_a_leading_zero_fails(env, tmp_path):
+    tree = make_tree(tmp_path / "t")
+    env["state"].mkdir()
+    (env["state"] / "rosalina-build-number").write_text("010\n")
+    assert "does not hold a number" in sh(env, tree, "number").stderr

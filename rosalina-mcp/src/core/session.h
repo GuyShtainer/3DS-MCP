@@ -34,7 +34,9 @@ enum {
 #define MCP_ROLE_STREAM 3u
 
 /* The build this core reports in HELLO_R and STATUS. Luma base: v13.4, commit b3282131 (rosalina-mcp/pins.env). */
+#ifndef MCP_BUILD_NUMBER /* build.sh passes -DMCP_BUILD_NUMBER=<n>u (PLAN 3.5); 1u is the host build and never matches a manifest */
 #define MCP_BUILD_NUMBER 1u
+#endif
 #define MCP_LUMA_MAJOR 13u
 #define MCP_LUMA_MINOR 4u
 #define MCP_LUMA_COMMIT0 0xB3u

@@ -132,6 +132,7 @@ def card_report(target: install.Target, out: TextIO, build_dir: Path | None = No
         wanted = install.read_manifest((build_dir or install.DEFAULT_BUILD_DIR) / "MANIFEST.json")["sha256"]
     except install.InstallError as exc:
         out.write(f"manifest: not compared ({exc})\n")
+        out.write("headroom: not known\n")
         return ok
     if module.sha256 is None:
         out.write("manifest: no rosalina.cxi on the card to compare\n")
@@ -140,6 +141,11 @@ def card_report(target: install.Target, out: TextIO, build_dir: Path | None = No
     else:
         out.write("manifest: rosalina.cxi on the card DIFFERS from MANIFEST.json (another build, a drill file, or a bad card write)\n")
         ok = False
+    found = install.manifest_headroom(build_dir)
+    if found is not None and module.sha256 == found[2]:
+        out.write(f"headroom of the build on the card: {install.headroom_text(found[0])}; the console runs it after a reboot\n")
+    else:
+        out.write("headroom: not known\n")
     return ok
 
 
