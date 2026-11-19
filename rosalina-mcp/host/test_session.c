@@ -458,8 +458,46 @@ static void test_hold_stale_keep_awake(void)
     expect(link_hold_mask(&l, now + 49u * day, 0) == 0u, "keep-awake 49 days past gives no hold");
 }
 
+/* n10: the marker string is "MCP-BUILD <n>u" for the compiled build number. */
+static void test_build_marker(void)
+{
+    char want[64];
+    (void)snprintf(want, sizeof want, "MCP-BUILD %uu", (unsigned)MCP_BUILD_NUMBER);
+    expect(strcmp(mcp_build_marker, want) == 0, "n10: the marker matches the compiled build number");
+    expect(strncmp(mcp_build_marker, "MCP-BUILD ", 10u) == 0 && mcp_build_marker[strlen(mcp_build_marker) - 1u] == 'u',
+           "n10: the marker has the form MCP-BUILD <n>u");
+}
+
+/* d3: once a deadline is due the pump clears its flag, so it cannot read as live at the 2^32 ms wrap. */
+static void test_timers_expire_wrap(void)
+{
+    LinkState l;
+    uint32_t t0 = 123456u;
+    uint32_t wrap_back = 0u - 10u * 60000u; /* 2^32 - 10 min */
+    memset(&l, 0, sizeof l);
+    l.quiet_on = l.keep_on = l.release_on = 1;
+    l.quiet_until_ms = l.keep_until_ms = l.release_until_ms = t0;
+    link_timers_expire(&l, t0 - 1u);
+    expect(l.quiet_on && l.keep_on && l.release_on, "expire: 1 ms before the deadline, all stay on");
+    link_timers_expire(&l, t0);
+    expect(!l.quiet_on && !l.keep_on && !l.release_on, "expire: at the deadline all three are cleared");
+    /* the clock has gone on to 2^32 - 10 min past the deadline: the 32-bit difference reads 10 min ahead */
+    expect((uint32_t)(t0 - (t0 + wrap_back)) == 10u * 60000u, "expire: the wrap case is what the test says");
+    expect(link_hold_mask(&l, t0 + wrap_back, 0) == 0u, "expire: a deadline 2^32 - 10 min in the past holds nothing");
+    /* the range check stays as a second guard, and the pump clears an out-of-range flag too */
+    l.keep_on = 1;
+    l.keep_until_ms = t0 + 60000u + 1u + (30u * 60000u);
+    expect(link_hold_mask(&l, t0 + 60000u, 0) == 0u, "expire: the range check alone refuses cap + 1 ms");
+    link_timers_expire(&l, t0 + 60000u);
+    expect(!l.keep_on, "expire: and the pump clears an out-of-range flag");
+    link_timers_expire(NULL, t0);
+    expect(1, "expire: NULL is harmless");
+}
+
 int main(void)
 {
+    test_build_marker();
+    test_timers_expire_wrap();
     test_hold_stale_keep_awake();
     test_vectors();
     test_vector_roundtrip();

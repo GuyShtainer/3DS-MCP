@@ -105,18 +105,41 @@ static void drop_session(void)
     px_loop_close(g_s.conn);
 }
 
+/* Parse what the console sent (this also keeps the Mac side's sequence in step: a frame left unparsed would fail the next
+ * one) and count the real STATUS replies: type OK, 94 bytes, byte 74 either the reading (4096) or all ones. The drain
+ * may also hold an ARM reply or PROGRESS; those are parsed and not counted. */
+static void absorb(const uint8_t *buf, size_t n)
+{
+    RFrame f[16];
+    int i;
+    int cnt;
+    if (n == 0u) {
+        return;
+    }
+    cnt = mac_parse(&g_m, buf, n, f, 16);
+    expect(cnt >= 0, "the drained bytes are whole, well-formed frames in sequence");
+    for (i = 0; i < cnt; i++) {
+        if (f[i].h.type == PT_OK && f[i].h.len == CMD_STATUS_LEN) {
+            uint64_t sd = rd_u64(f[i].p + 74);
+            if (sd == 4096u || sd == ~(uint64_t)0) {
+                g_status_ok++;
+            }
+        }
+    }
+}
+
 /* STATUS from mcp_net while the worker thread may be in its poll or a job: the reply must be the 94 bytes, byte 74
  * either the reading or all ones (never torn: the u64 is copied under the lock). */
 static void send_status(void)
 {
-    uint8_t buf[512];
+    static uint8_t buf[8192];
     int closed = 0;
     size_t n;
     if (mac_feed(&g_m, g_s.conn, PT_STATUS, 0, NULL, 0) != 0 || session_pump(&g_s) != 0) {
         return;
     }
     n = pump_drain(&g_s, &closed, buf, sizeof buf);
-    g_status_ok += (n != 0u) ? 1u : 0u;
+    absorb(buf, n);
 }
 
 /* Pump the session until its reply is there (or 2 s of yields). */
@@ -125,7 +148,7 @@ static int wait_reply(void)
     unsigned spins;
     int closed = 0;
     for (spins = 0; spins < 2000000u; spins++) {
-        (void)pump_drain(&g_s, &closed, g_out, sizeof g_out);
+        absorb(g_out, pump_drain(&g_s, &closed, g_out, sizeof g_out));
         if (spins % 64u == 0u) {
             send_status();
         }

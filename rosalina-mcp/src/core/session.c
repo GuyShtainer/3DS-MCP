@@ -14,6 +14,8 @@
 #define NONCE_LEN 16u
 #define MAC_LEN 32u
 
+const char mcp_build_marker[] __attribute__((used)) = MCP_BUILD_MARKER_TEXT;
+
 static const uint8_t L_AUTH[] = { 'M', '3', '-', 'a', 'u', 't', 'h', '-', 'v', '1' };
 static const uint8_t L_OK[] = { 'M', '3', '-', 'o', 'k', '-', 'v', '1' };
 static const uint8_t L_SESS[] = { 'M', '3', '-', 's', 'e', 's', 's', '-', 'v', '1' };
@@ -237,6 +239,7 @@ static int do_hello(Session *s, const ProtoHeader *h, const uint8_t *p)
         flags |= MCP_SF_CODE_SHOWN;
     }
     hmac_wipe(key, sizeof key);
+    (void)*(const volatile char *)mcp_build_marker; /* keeps the marker in the link (n10) */
     out[0] = (uint8_t)PROTO_VERSION;
     wr_u16(out + 1, (uint16_t)MCP_BUILD_NUMBER);
     out[3] = (uint8_t)MCP_LUMA_MAJOR;
@@ -618,6 +621,37 @@ static void auto_work(Session *s)
     }
 }
 
+/* d3 (M1c-1 as-built): a run-out timer's flag is cleared once its deadline is due, so a stale deadline cannot read as live
+ * again when the 32-bit clock wraps (49.7 days). A time left outside (0, cap] is treated the same (no setter makes one).
+ * One lock for all three: the worker writes release_on (cmd_post_link) under it, and STATUS reads all three under it. */
+static int timer_spent(int on, uint32_t until_ms, uint32_t now_ms, uint32_t cap_ms)
+{
+    int32_t left;
+    if (!on) {
+        return 0;
+    }
+    left = (int32_t)(until_ms - now_ms);
+    return (left <= 0 || (uint32_t)left > cap_ms) ? 1 : 0;
+}
+
+void link_timers_expire(LinkState *l, uint32_t now_ms)
+{
+    if (l == NULL) {
+        return;
+    }
+    plat_lock();
+    if (timer_spent(l->quiet_on, l->quiet_until_ms, now_ms, QUIET_MAX_MS)) {
+        l->quiet_on = 0;
+    }
+    if (timer_spent(l->keep_on, l->keep_until_ms, now_ms, KEEP_AWAKE_MAX_MIN * 60000u)) {
+        l->keep_on = 0;
+    }
+    if (timer_spent(l->release_on, l->release_until_ms, now_ms, NET_RELEASE_MAX_MIN * 60000u)) {
+        l->release_on = 0;
+    }
+    plat_unlock();
+}
+
 /* After the frames: the worker (if ours), the replies it left, the post step they allow, PROGRESS, then the clocks. A
  * connection with a command queued or running is not idle (PROTOCOL 6.4). */
 static int pump_tail(Session *s)
@@ -633,6 +667,7 @@ static int pump_tail(Session *s)
         }
     }
     now = plat_now_ms();
+    link_timers_expire(lk(s), now);
     if (s->state != SESS_AUTHED && (uint32_t)(now - s->start_ms) > MCP_AUTH_TIMEOUT_MS) {
         return 1;
     }

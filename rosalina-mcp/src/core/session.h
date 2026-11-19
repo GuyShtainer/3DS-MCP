@@ -37,6 +37,13 @@ enum {
 #ifndef MCP_BUILD_NUMBER /* build.sh passes -DMCP_BUILD_NUMBER=<n>u (PLAN 3.5); 1u is the host build and never matches a manifest */
 #define MCP_BUILD_NUMBER 1u
 #endif
+/* n10: the linked ELF carries "MCP-BUILD <n>u" (n = MCP_BUILD_NUMBER, with the define's own u), so build.sh can grep for it and
+ * catch a MCP_DEFINES that never reached the compile. Referenced from the HELLO_R builder so --gc-sections keeps it. */
+#define MCP_STR_(x) #x
+#define MCP_STR(x) MCP_STR_(x)
+#define MCP_BUILD_MARKER_TEXT "MCP-BUILD " MCP_STR(MCP_BUILD_NUMBER)
+extern const char mcp_build_marker[];
+
 #define MCP_LUMA_MAJOR 13u
 #define MCP_LUMA_MINOR 4u
 #define MCP_LUMA_COMMIT0 0xB3u
@@ -233,6 +240,9 @@ void sleep_init(SleepState *st);
 int sleep_step(SleepState *st, const SleepIn *in, SleepOut *out);
 /* The hold reasons now true (HOLD_* bits). input_or_debugger comes from the glue: it is not link state. */
 uint32_t link_hold_mask(const LinkState *l, uint32_t now_ms, int input_or_debugger);
+/* Clears the *_on flag of every timer that is due (or outside its cap): the pump calls it. Takes plat_lock itself, so
+ * the caller must not hold it. */
+void link_timers_expire(LinkState *l, uint32_t now_ms);
 
 /* Send one frame (tagged when auth has finished and the type is not DATA). 0, or a negative PLAT_E_* / ProtoStatus. */
 int session_send(Session *s, uint8_t type, uint16_t flags, const uint8_t *payload, size_t len);

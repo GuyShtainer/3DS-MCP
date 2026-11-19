@@ -502,6 +502,42 @@ static void test_status94(void)
     plat_unlock();
     expect(status94(&p) && rd_u32(p + 82) == 0u && rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u && status_in_values(p),
            "expired or off timers read 0");
+    /* d3: cap + 1 ms reads 0 and holds nothing; exactly the cap reads whole and holds (the setters never make cap + 1) */
+    base = px.now_ms;
+    plat_lock();
+    g_c.link.quiet_on = 1;
+    g_c.link.quiet_until_ms = base + CMD_STATUS_QUIET_MAX_MS + 1u;
+    g_c.link.keep_on = 1;
+    g_c.link.keep_until_ms = base + CMD_STATUS_KEEP_MAX_MS + 1u;
+    g_c.link.release_on = 1;
+    g_c.link.release_until_ms = base + CMD_STATUS_RELEASE_MAX_MS + 1u;
+    plat_unlock();
+    expect(status94(&p) && rd_u32(p + 82) == 0u && rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u,
+           "d3: cap + 1 ms reads 0 on all three timers");
+    expect((link_hold_mask(&g_c.link, px.now_ms, 0) & HOLD_KEEP_AWAKE) == 0u, "d3: a keep-awake cap + 1 ms ahead holds nothing");
+    expect(!g_c.link.quiet_on && !g_c.link.keep_on && !g_c.link.release_on, "d3: the pump cleared the out-of-range flags");
+    base = px.now_ms;
+    plat_lock();
+    g_c.link.quiet_on = 1;
+    g_c.link.quiet_until_ms = base + CMD_STATUS_QUIET_MAX_MS;
+    g_c.link.keep_on = 1;
+    g_c.link.keep_until_ms = base + CMD_STATUS_KEEP_MAX_MS;
+    g_c.link.release_on = 1;
+    g_c.link.release_until_ms = base + CMD_STATUS_RELEASE_MAX_MS;
+    plat_unlock();
+    expect(status94(&p) && rd_u32(p + 82) == CMD_STATUS_QUIET_MAX_MS && rd_u32(p + 86) == CMD_STATUS_KEEP_MAX_MS &&
+               rd_u32(p + 90) == CMD_STATUS_RELEASE_MAX_MS,
+           "d3: exactly the cap reads whole");
+    expect((link_hold_mask(&g_c.link, px.now_ms, 0) & HOLD_KEEP_AWAKE) != 0u, "d3: exactly the cap holds");
+    expect(g_c.link.quiet_on && g_c.link.keep_on && g_c.link.release_on, "d3: the pump leaves a live timer on");
+    px.now_ms += CMD_STATUS_KEEP_MAX_MS; /* the keep-awake is due now; the quiet and the release have 30 min left */
+    expect(status94(&p) && rd_u32(p + 86) == 0u && rd_u32(p + 82) == CMD_STATUS_QUIET_MAX_MS - CMD_STATUS_KEEP_MAX_MS,
+           "d3: a due keep-awake reads 0, the others count on");
+    expect(!g_c.link.keep_on && g_c.link.quiet_on && g_c.link.release_on, "d3: only the due timer's flag was cleared");
+    plat_lock();
+    g_c.link.quiet_on = 0;
+    g_c.link.release_on = 0;
+    plat_unlock();
     /* the hand-written vector: bytes 74..93 equal what the core sends for the same state */
     plat_mem_set_space(4ull << 30, 8ull << 30);
     px.now_ms += CMD_SD_POLL_MS;

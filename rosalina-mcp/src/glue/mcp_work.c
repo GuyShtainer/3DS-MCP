@@ -87,6 +87,95 @@ static int epoch_next(uint32_t *boot)
     return rc;
 }
 
+#ifdef MCP_DEBUG
+/* n5 (debug builds only): the time of each cmd_sd_free_poll that read the card goes to boot.log (M2-1's log file): the first
+ * call after each link start, and the slowest of each minute. plat.h has no log call, so the glue appends the line itself. */
+#define BOOT_LOG_PATH "/3ds-mcp/link/boot.log"
+#define BOOT_LOG_MAX 16384u /* a debug sitting is hours at most; past this the lines stop, the file does not grow */
+#define SDPOLL_WINDOW_MS 60000u
+
+static bool g_sdpoll_first; /* the next card-reading poll is the first after a link start */
+static bool g_sdpoll_seen;  /* the current minute has a call in it */
+static uint32_t g_sdpoll_win_ms;
+static uint32_t g_sdpoll_worst_ms;
+
+static size_t put_u32(char *out, uint32_t v)
+{
+    char tmp[10];
+    size_t n = 0, i = 0;
+    do
+    {
+        tmp[n++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v != 0u);
+    while (n != 0u)
+        out[i++] = tmp[--n];
+    return i;
+}
+
+static void boot_log(const char *tag, uint32_t ms)
+{
+    char line[48];
+    size_t n = 0;
+    PlatStat st;
+    PlatFile f;
+    const char *p = "sd_free ";
+    while (*p != '\0')
+        line[n++] = *p++;
+    while (*tag != '\0')
+        line[n++] = *tag++;
+    line[n++] = ' ';
+    n += put_u32(line + n, ms);
+    line[n++] = 'm';
+    line[n++] = 's';
+    line[n++] = '\n';
+    if (plat_fs_stat(BOOT_LOG_PATH, &st) != PLAT_OK)
+        st.size = 0;
+    if (st.size >= BOOT_LOG_MAX)
+        return;
+    if (plat_fs_open(BOOT_LOG_PATH, PLAT_O_RDWR | PLAT_O_CREATE, &f) != PLAT_OK)
+        return;
+    (void)plat_fs_write(f, st.size, line, n);
+    (void)plat_fs_close(f);
+}
+
+/* One poll of the SD-free reading, timed. A poll that did not read the card (cmd_sd_free_poll returns 0) is not timed. */
+static void sd_free_poll_timed(void)
+{
+    uint32_t t0 = plat_now_ms();
+    uint32_t dt, now;
+    if (cmd_sd_free_poll(&g_cmd) == 0)
+        return;
+    now = plat_now_ms();
+    dt = now - t0;
+    if (g_sdpoll_first)
+    {
+        g_sdpoll_first = false;
+        boot_log("first", dt);
+        g_sdpoll_win_ms = now;
+        g_sdpoll_seen = false;
+        g_sdpoll_worst_ms = 0;
+        return;
+    }
+    if (!g_sdpoll_seen)
+    {
+        g_sdpoll_seen = true;
+        g_sdpoll_win_ms = now;
+        g_sdpoll_worst_ms = 0;
+    }
+    if (dt > g_sdpoll_worst_ms)
+        g_sdpoll_worst_ms = dt;
+    if (now - g_sdpoll_win_ms >= SDPOLL_WINDOW_MS)
+    {
+        boot_log("slowest-60s", g_sdpoll_worst_ms);
+        g_sdpoll_seen = false;
+    }
+}
+#define SD_FREE_POLL() sd_free_poll_timed()
+#else
+#define SD_FREE_POLL() ((void)cmd_sd_free_poll(&g_cmd))
+#endif
+
 static void start_fail(int code)
 {
     McpMain_SetState(MCP_LINK_START_FAILED, (u32)code);
@@ -133,6 +222,10 @@ static void start_link(void)
             return;
         }
     }
+#ifdef MCP_DEBUG
+    g_sdpoll_first = true;
+    g_sdpoll_seen = false;
+#endif
     g_started = true;
 }
 
@@ -160,6 +253,6 @@ void McpWork_ThreadMain(void)
             if (cmd_worker_step(&g_cmd) == 0)
                 break;
         }
-        (void)cmd_sd_free_poll(&g_cmd); /* STATUS byte 74: link start, every 5 s with no job, after each command */
+        SD_FREE_POLL(); /* STATUS byte 74: link start, every 5 s with no job, after each command */
     }
 }
