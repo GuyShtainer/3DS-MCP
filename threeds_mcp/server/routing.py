@@ -162,13 +162,11 @@ class RouteTable:
         return decide(requested, self._detection, bit=bit, link_only=link_only, tool=tool)
 
     def _headroom(self, status: frames.Status) -> str:
-        """PLAN 3.5: the manifest's headroom when its `build_number` is STATUS byte 0 (the build the console runs), else "not known"."""
+        """PLAN 3.5: the headroom of the manifest (of the three, "Which manifests") whose `build_number` is STATUS byte 0, else "not known"."""
         from threeds_mcp.rosalina import install  # noqa: PLC0415
 
-        found = install.manifest_headroom(self._build_dir)
-        if found is None or found[1] != status.build:
-            return "not known"
-        return install.headroom_text(found[0])
+        found = install.headroom_for_number(self._build_dir, status.build)
+        return "not known" if found is None else install.headroom_text(found)
 
     def describe(self) -> dict[str, Any]:
         """The ``route`` section of ``n3ds_status``. Never connects; no address, key or code appears in it."""

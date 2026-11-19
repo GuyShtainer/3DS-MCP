@@ -394,17 +394,41 @@ def read_manifest(path: Path) -> dict[str, object]:
     return manifest
 
 
-def manifest_headroom(build_dir: Path | None = None) -> tuple[int, int, str] | None:
-    """(headroom in bytes, build number, sha256) from the build dir's `MANIFEST.json`; None ("not known") when it is missing,
-    fails `read_manifest`, or has no `build_number` (a stock or older build). Headroom is `size_cap - size` (PLAN 3.5)."""
-    try:
-        manifest = read_manifest((build_dir or DEFAULT_BUILD_DIR) / "MANIFEST.json")
-    except InstallError:
+MANIFEST_NAMES = ("MANIFEST.json", "MANIFEST-release.json", "MANIFEST-debug.json")  # PLAN 3.5 "Which manifests", in this order
+
+
+def manifest_headrooms(build_dir: Path | None = None) -> list[tuple[int, int, str, str]]:
+    """(headroom in bytes, build number, sha256, file name) of each of the three manifests of PLAN 3.5 that passes
+    `read_manifest` and has a `build_number`, in the order of `MANIFEST_NAMES`; the others are skipped. Headroom is
+    `size_cap - size`."""
+    found = []
+    for name in MANIFEST_NAMES:
+        try:
+            manifest = read_manifest((build_dir or DEFAULT_BUILD_DIR) / name)
+        except InstallError:
+            continue
+        number = manifest.get("build_number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            continue
+        found.append((int(manifest["size_cap"]) - int(manifest["size"]), number, str(manifest["sha256"]), name))  # type: ignore[call-overload]
+    return found
+
+
+def headroom_for_number(build_dir: Path | None, number: int) -> int | None:
+    """The headroom of the manifest whose `build_number` is `number`; None ("not known") when none matches, or when
+    two matches have different SHA-256 (a repeated number: PLAN 3.5)."""
+    hits = [entry for entry in manifest_headrooms(build_dir) if entry[1] == number]
+    if not hits or len({entry[2] for entry in hits}) != 1:
         return None
-    number = manifest.get("build_number")
-    if not isinstance(number, int) or isinstance(number, bool):
-        return None
-    return int(manifest["size_cap"]) - int(manifest["size"]), number, str(manifest["sha256"])  # type: ignore[call-overload]
+    return hits[0][0]
+
+
+def headroom_for_sha(build_dir: Path | None, sha256: str | None) -> tuple[int, str] | None:
+    """(headroom, manifest file name) of the first manifest whose SHA-256 is `sha256`, else None."""
+    for headroom, _, digest, name in manifest_headrooms(build_dir):
+        if sha256 is not None and digest == sha256:
+            return headroom, name
+    return None
 
 
 def headroom_text(headroom: int) -> str:
