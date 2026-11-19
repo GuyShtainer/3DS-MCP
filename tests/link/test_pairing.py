@@ -168,3 +168,72 @@ def test_run_pair_unusable_stored_key_stops_first(console):
 
     status = pairing.run_pair("127.0.0.1", CODE, out, err, port=c.port, read_key=broken, store_key=print, remove_key=print, save_host=print)
     assert status == 2 and not c.connections
+
+
+# ---- N6: after the PAIR frame went out, the output has no host, the key store is atomic ---------------------------------
+def test_run_pair_output_names_no_host(console):
+    c = console(code=CODE)
+    status, out, err = run(c, Store())
+    assert status == 0, err
+    assert "127.0.0.1" not in out + err and out.strip().startswith("paired")
+
+
+def lost_pair_ok(c):
+    """A console that takes the key and then goes away before PAIR_OK."""
+    def pairing_then_silence(conn, begin):
+        conn.send(frames.T_PAIR_R, b"\x60" * 16)
+        conn.read_frame()  # PAIR_FINISH arrived: the console may now hold the key
+        raise ConnectionError
+
+    c._pairing = pairing_then_silence
+
+
+def test_lost_pair_ok_says_the_console_may_hold_the_key(console):
+    c = console(code=CODE)
+    lost_pair_ok(c)
+    store = Store()
+    status, out, err = run(c, store)
+    assert status == 1 and store.key is None
+    assert "may now hold the new key" in err and "Press Y on the console's MCP page" in err
+    assert CODE not in out + err
+
+
+def test_a_failure_before_the_pair_frame_does_not_say_so(console):
+    c = console()  # no code shown: nothing was sent
+    status, _, err = run(c, Store())
+    assert status == 1 and "may now hold" not in err
+
+
+def test_replace_survives_a_crash_between_remove_and_store(console):
+    c = console(code=CODE)
+    store = Store(OLD_KEY)
+
+    def crash(key):
+        raise OSError("power cut")
+
+    status = pairing.run_pair(
+        "127.0.0.1", CODE, io.StringIO(), io.StringIO(), port=c.port, replace=True, clock=link.Clock(50.0),
+        read_key=lambda: store.key, store_key=store._store, remove_key=store._remove, save_host=store._host, replace_key=crash,
+    )
+    assert status == 1 and store.key == OLD_KEY and not store.removed  # no remove step ran before the failing write
+
+
+def test_write_key_atomic_keeps_the_old_file_when_the_rename_fails(tmp_path, monkeypatch):
+    path = tmp_path / "rosalina.key"
+    path.write_bytes(OLD_KEY)
+
+    def broken(*_a):
+        raise OSError("power cut")
+
+    monkeypatch.setattr(pairing.os, "replace", broken)
+    with pytest.raises(OSError, match="power cut"):
+        pairing.write_key_atomic(path, bytes(32))
+    assert path.read_bytes() == OLD_KEY and [p.name for p in tmp_path.iterdir()] == ["rosalina.key"]
+
+
+def test_write_key_atomic_writes_0600_in_the_same_folder(tmp_path):
+    path = tmp_path / "sub" / "rosalina.key"
+    pairing.write_key_atomic(path, OLD_KEY)
+    assert path.read_bytes() == OLD_KEY and path.stat().st_mode & 0o777 == 0o600
+    pairing.write_key_atomic(path, bytes(32))
+    assert path.read_bytes() == bytes(32) and [p.name for p in path.parent.iterdir()] == ["rosalina.key"]

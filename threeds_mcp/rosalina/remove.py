@@ -45,7 +45,7 @@ def run_remove(
               "replaced.)", file=out)
         return 0
     if settled.kind is ResultKind.REFUSED:
-        print(f"3ds-mcp rosalina remove: refused, nothing was sent ({settled.code}): {settled.message}", file=err)
+        print(f"3ds-mcp rosalina remove: refused ({settled.code}); nothing changed on the console: {settled.message}", file=err)
         return 2
     if settled.kind is ResultKind.FAILED:
         print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)

@@ -108,13 +108,14 @@ def test_op_query_of_an_unsent_op_is_not_seen_and_failed(lk_for):
     assert (result.kind, result.code, result.proof) == (ResultKind.FAILED, "not_received", "op_query:not_seen")
 
 
-def test_op_made_on_a_fresh_card_asks_unknown(lk_for):
-    """C observation (reported): on a card with no journal line yet STATUS gives line 0 and the ring starts at 1, so the
-    id of an op that never arrived is `unknown`, not `not seen`. The conservative side; UNKNOWN latches."""
+def test_op_made_on_an_empty_card_after_boot_1_is_unknown(lk_for):
+    """The fake runs as boot 7 with an empty journal: lines of earlier boots are gone, so the id of an op that never arrived
+    is `unknown` (journal.c: last == 0 and boot > 1 sets parse_failed). UNKNOWN latches. The boot-1 fresh card answers
+    `not seen`: pinned in the C vector (host/test_journal.c, fresh_card_not_seen)."""
     _, lk = lk_for()
     op_id = lk.new_op_id()
     result = lk.settle(link.Op(op_id, "ARM", frames.T_ARM))
-    assert result.kind in (ResultKind.UNKNOWN, ResultKind.FAILED)
+    assert (result.kind, result.code, result.proof) == (ResultKind.UNKNOWN, "op_unknown", "none") and result.latches, result
 
 
 def test_op_query_of_a_done_op_is_done_ok(lk_for):
@@ -182,5 +183,4 @@ def test_drop_after_the_command_went_out_is_settled_by_op_query(lk_for):
     asked about on a new connection (cut again after 3 frames: HELLO_R, AUTH_R and the answer)."""
     _, lk = lk_for("--drop-after-frame", "3", "--hash-s", "5", "--fake-clock", str(FAST), scale=FAST)
     result = lk.selftest(frames.SELFTEST_FAKE_HASH, 5, check=lambda _l: None)
-    assert result.proof.startswith("op_query") or result.latches, result
-    assert result.kind is not ResultKind.FAILED or result.code in ("not_received", "cancelled"), result
+    assert (result.kind, result.code, result.proof) == (ResultKind.UNKNOWN, "op_unknown", "none") and result.latches, result

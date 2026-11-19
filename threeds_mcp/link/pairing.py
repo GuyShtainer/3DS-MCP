@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp.link import client as link
@@ -28,7 +29,11 @@ HELLO_FLAG_CODE_SHOWN = 0x0008  # HELLO_R state flag bit 3
 
 
 class PairingError(link.LinkError):
-    """Pairing did not finish. Nothing was stored on the Mac."""
+    """Pairing did not finish. Nothing was stored on the Mac (the console may hold the key: see ``PairingMaybeStored``)."""
+
+
+class PairingMaybeStored(PairingError):
+    """The PAIR frame went out and no valid PAIR_OK came back: the console may now hold the new key."""
 
 
 class PairingNotOpen(PairingError):
@@ -90,6 +95,7 @@ def pair(
     nm = random_bytes(NONCE_LEN)
     # the client is given a throwaway key: this connection never authenticates
     client = link.LinkClient(host, port, bytes(frames.KEY_LEN), io_timeout=io_timeout, random_bytes=random_bytes, clock=clock)
+    sent = False
     try:
         hello = client.open_hello()
         if hello.inert:
@@ -105,6 +111,7 @@ def pair(
         if begin.type != frames.T_PAIR_R or len(begin.payload) != NONCE_LEN:
             raise link.LinkProtocolError("expected PAIR_R")
         wrapped, tag = wrap_key(code, key, nm, begin.payload)
+        sent = True  # from here the console may hold the key even when no answer comes back
         finish = client.exchange(frames.T_PAIR_FINISH, wrapped + tag)
         if finish.type == frames.T_ERR:
             error = client.error_of(finish)
@@ -112,8 +119,32 @@ def pair(
         if finish.type != frames.T_PAIR_OK or not hmac.compare_digest(finish.payload, paired_proof(key, nm)):
             raise PairingError("the console did not prove it stored the key")
         return key
+    except (PairingWrongCode, link.ConsoleError):
+        raise  # the console answered with a refusal: it did not store the key
+    except link.LinkError as exc:
+        if sent:
+            raise PairingMaybeStored(str(exc)) from exc
+        raise
     finally:
         client.close()
+
+
+def write_key_atomic(path: Path, key: bytes) -> None:
+    """Write ``key`` to ``path`` through a temp file in the same folder (mode 0600, fsync) and rename it over the old file:
+    a crash leaves the old key or the new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".new")
+    part.unlink(missing_ok=True)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
 # ---------------------------------------------------------------- the `3ds-mcp pair` command
@@ -129,6 +160,7 @@ def run_pair(
     store_key: Callable[[bytes], object],
     remove_key: Callable[[], object],
     save_host: Callable[[str], object],
+    replace_key: Callable[[bytes], object] | None = None,
     random_bytes: Callable[[int], bytes] = os.urandom,
     clock: link.Clock = link.SYSTEM_CLOCK,
 ) -> int:
@@ -158,13 +190,20 @@ def run_pair(
         print("3ds-mcp pair: the console refused that code. Read the code on the console again (it changes after three "
               "wrong tries and after five minutes).", file=err)
         return 1
+    except PairingMaybeStored as exc:
+        print(f"3ds-mcp pair: pairing failed after the key was sent: {exc}. The console may now hold the new key and this Mac "
+              "does not. Press Y on the console's MCP page to forget this Mac, then pair again.", file=err)
+        return 1
     except link.LinkError as exc:
         print(f"3ds-mcp pair: pairing failed: {exc}", file=err)
         return 1
     try:
-        if existing is not None:
-            remove_key()
-        store_key(key)
+        if existing is not None and replace_key is not None:
+            replace_key(key)  # one atomic step: a crash leaves the old key or the new one, never none
+        else:
+            if existing is not None:
+                remove_key()
+            store_key(key)
         save_host(host)
     except Exception as exc:
         print(f"3ds-mcp pair: the console accepted the key but this Mac could not save it ({type(exc).__name__}). Press Y "
@@ -177,5 +216,5 @@ def run_pair(
     except link.LinkError as exc:
         print(f"3ds-mcp pair: paired and saved, but the first connection failed: {exc}", file=err)
         return 1
-    print(f"paired with {host}; the key is stored in the server's config folder", file=out)
+    print("paired; the key is stored in the server's config folder", file=out)
     return 0
