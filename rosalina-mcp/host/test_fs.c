@@ -1739,6 +1739,94 @@ __attribute__((noinline)) static void test_nb1_stalled_download_closed(void)
     bulk_reads_again();
 }
 
+/* M6 step 7 (N2): the stall clock runs only while a download is owned. A bulk session whose socket is full but which owns no
+ * download (an upload is arriving: its bytes keep the idle clock fresh) stays open for 90 s; a download started afterwards
+ * gets a fresh 60 s clock, not the 90 s already gone. */
+__attribute__((noinline)) static void test_n2_no_download_no_stall_clock(void)
+{
+    uint32_t first, el = 0;
+    unsigned i;
+    world(1);
+    open_basic();
+    bulk_stops_reading();
+    for (i = 0; i < 90u; i++) {
+        px.now_ms += 1000u;
+        g_s[BLK].last_rx_ms = px.now_ms; /* the upload's bytes arrive: not idle */
+        expect(session_pump(&g_s[BLK]) == 0, "no download owned: the bulk session stays open, full socket or not");
+        if (g_failed != 0) {
+            break;
+        }
+    }
+    bulk_reads_again();
+    expect(rc_of(start_download("/3ds/n2.bin", 250000u)) == 0u, "N2: read begin after the 90 s");
+    work();
+    expect(cmd_fs_owns_read(&g_c, g_s[BLK].serial), "N2: the download is owned");
+    bulk_stops_reading();
+    first = px.now_ms;
+    expect(session_pump(&g_s[BLK]) == 0, "N2: first blocked pump of the download: open (a fresh clock starts here)");
+    for (i = 0; i < 100u; i++) {
+        px.now_ms += 1000u;
+        if (session_pump(&g_s[BLK]) != 0) {
+            el = px.now_ms - first;
+            break;
+        }
+    }
+    expect(el > 60000u && el <= 62000u, "N2: the download closes between 60 and 62 s after its own first blocked pump");
+    drop(BLK);
+    work();
+    bulk_reads_again();
+}
+
+/* M6 step 7 follow-up (S2): a download that ends while blocked (cancelled here) leaves the stall flag set with its old time. The
+ * next pump with nothing owned clears it, so a second download starts fresh and a spurious full socket on its first pull cannot
+ * close it at once. Fails without the clearing line in pull_download: the flag stays 1 and D2 closes on its first blocked pump. */
+__attribute__((noinline)) static void test_n2_stale_flag_cleared(void)
+{
+    uint32_t serial, first, el = 0;
+    unsigned i;
+    world(1);
+    open_basic();
+    expect(rc_of(start_download("/3ds/s2a.bin", 250000u)) == 0u, "S2: D1 read begin");
+    work();
+    serial = g_s[BLK].serial;
+    expect(cmd_fs_owns_read(&g_c, serial), "S2: D1 is owned");
+    bulk_stops_reading();
+    expect(session_pump(&g_s[BLK]) == 0, "S2: first blocked pump of D1");
+    expect(g_s[BLK].pull_blocked == 1, "S2: the stall flag is set");
+    for (i = 0; i < 30u; i++) {
+        px.now_ms += 1000u;
+        expect(session_pump(&g_s[BLK]) == 0, "S2: D1 still open at 30 s");
+    }
+    cmd_work_cancel(&g_c); /* D1 ends while still blocked */
+    expect(!cmd_fs_owns_read(&g_c, serial), "S2: D1 is no longer owned");
+    px.now_ms += 1000u;
+    expect(session_pump(&g_s[BLK]) == 0, "S2: a pump with nothing owned");
+    expect(g_s[BLK].pull_blocked == 0, "S2: the stale stall flag is cleared");
+    for (i = 0; i < 40u; i++) { /* the old clock would be 70 s old by the end of this idle time */
+        px.now_ms += 1000u;
+        g_s[BLK].last_rx_ms = px.now_ms;
+        expect(session_pump(&g_s[BLK]) == 0, "S2: idle, open");
+    }
+    bulk_reads_again();
+    expect(rc_of(start_download("/3ds/s2b.bin", 250000u)) == 0u, "S2: D2 read begin");
+    work();
+    expect(cmd_fs_owns_read(&g_c, g_s[BLK].serial), "S2: D2 is owned");
+    bulk_stops_reading();
+    first = px.now_ms;
+    expect(session_pump(&g_s[BLK]) == 0, "S2: D2 first blocked pump: open");
+    for (i = 0; i < 100u; i++) {
+        px.now_ms += 1000u;
+        if (session_pump(&g_s[BLK]) != 0) {
+            el = px.now_ms - first;
+            break;
+        }
+    }
+    expect(el > 60000u && el <= 62000u, "S2: D2 closes between 60 and 62 s after its own first blocked pump");
+    drop(BLK);
+    work();
+    bulk_reads_again();
+}
+
 /* M2-2 S1: the link ends under a running file job (a download, a hash). cmd_work_cancel, which mcp_work calls when the job will not end
  * by itself, leaves no handle of the fake card open and the file layer idle. */
 __attribute__((noinline)) static void test_m22_stop_under_file_job(void)
@@ -1938,6 +2026,8 @@ int main(void)
     RUN(test_ping_behind_data);
     RUN(test_s1_status_during_download);
     RUN(test_nb1_stalled_download_closed);
+    RUN(test_n2_no_download_no_stall_clock);
+    RUN(test_n2_stale_flag_cleared);
     RUN(test_m22_stop_under_file_job);
     RUN(test_nb1_pause_then_read);
     RUN(test_data_refused);

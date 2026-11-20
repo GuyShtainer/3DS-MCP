@@ -10,6 +10,9 @@
 static const char *const k_never_trees[] = {"/luma", "/Nintendo 3DS", "/gm9", "/boot9strap", "/3ds-mcp/link"};
 static const char *const k_never_files[] = {"/boot.firm", "/boot.3dsx"};
 static const char *const k_roots[] = {"/3ds-mcp", "/3ds"};
+/* M6 step 7: the evidence trees. The folder itself is never deleted, renamed or replaced by a file; below it the normal rules hold. */
+static const char *const k_evidence[] = {"/3ds-mcp/probe", "/3ds-mcp/testapp", "/3ds-mcp/fsmatrix"};
+#define N_EVIDENCE (sizeof k_evidence / sizeof k_evidence[0])
 #define N_NEVER_TREES (sizeof k_never_trees / sizeof k_never_trees[0])
 #define N_NEVER_FILES (sizeof k_never_files / sizeof k_never_files[0])
 #define N_ROOTS (sizeof k_roots / sizeof k_roots[0])
@@ -193,6 +196,17 @@ static int in_allowed_root(const char *path, const PolicyGrants *grants, int str
     return 0;
 }
 
+/* Exactly one of the evidence tree roots (ASCII case folded). */
+static int is_evidence_root(const char *path)
+{
+    for (size_t i = 0; i < N_EVIDENCE; i++) {
+        if (eq_nocase(path, k_evidence[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static PolicyVerdict state_change(const char *path, const PolicyGrants *grants, int strict)
 {
     PolicyVerdict v = policy_check_form(path);
@@ -220,9 +234,16 @@ PolicyVerdict policy_may_read(const char *path)
     return POLICY_OK;
 }
 
+/* A write, delete or rename end: the evidence roots are refused as POLICY_NEVER after the form check. */
+static PolicyVerdict state_change_kept(const char *path, const PolicyGrants *grants)
+{
+    PolicyVerdict v = state_change(path, grants, 1);
+    return (v == POLICY_OK && is_evidence_root(path)) ? POLICY_NEVER : v;
+}
+
 PolicyVerdict policy_may_write(const char *path, const PolicyGrants *grants)
 {
-    return state_change(path, grants, 1);
+    return state_change_kept(path, grants);
 }
 
 PolicyVerdict policy_may_mkdir(const char *path, const PolicyGrants *grants)
@@ -232,7 +253,7 @@ PolicyVerdict policy_may_mkdir(const char *path, const PolicyGrants *grants)
 
 PolicyVerdict policy_may_delete(const char *path, const PolicyGrants *grants)
 {
-    return state_change(path, grants, 1);
+    return state_change_kept(path, grants);
 }
 
 PolicyVerdict policy_may_rename(const char *from, const char *to, const PolicyGrants *grants)

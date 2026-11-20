@@ -56,6 +56,8 @@ _STEM = re.compile(r"[0-9A-Za-z_.\-]{1,64}")
 WALL_NEVER_TREES = ("/luma", "/nintendo 3ds", "/gm9", "/boot9strap", "/3ds-mcp/link")
 WALL_NEVER_FILES = ("/boot.firm", "/boot.3dsx")
 WALL_ROOTS = ("/3ds-mcp", "/3ds")
+# M6 step 7: the evidence trees; the folder itself is never deleted, renamed or replaced by a file (below it the usual rules).
+WALL_EVIDENCE_ROOTS = ("/3ds-mcp/probe", "/3ds-mcp/testapp", "/3ds-mcp/fsmatrix")
 WALL_MAX_PATH = 255
 WALL_MAX_GRANTS = 16
 WALL_BAD_CHARS = frozenset('"*:<>?|')
@@ -123,17 +125,22 @@ def _wall_change(path: str, grants: Sequence[str], strict: bool) -> bool:
     return _wall_in_root(path, grants, strict)
 
 
+def _wall_keep(path: str, grants: Sequence[str]) -> bool:
+    """A write, delete or rename end: ``_wall_change`` (strict) and not exactly an evidence tree root."""
+    return _wall_change(path, grants, True) and path.lower() not in WALL_EVIDENCE_ROOTS
+
+
 def wall_allows(op: str, path: str, grants: Sequence[str] = (), path2: str | None = None, is_file: bool = False) -> bool:
     """True when the console's second wall lets ``op`` through. ``op``: read, write, mkdir, delete, rename (path is
     the source, path2 the destination), grant (``is_file``: the folder exists as a file)."""
     if op == "read":
         return _wall_form(path) == "ok" and path.lower() not in ("/luma/mcp/key.bin", "/luma/mcp/key.bin.tmp")
     if op in ("write", "delete"):
-        return _wall_change(path, grants, True)
+        return _wall_keep(path, grants)
     if op == "mkdir":
         return _wall_change(path, grants, False)
     if op == "rename":
-        return path2 is not None and _wall_change(path, grants, True) and _wall_change(path2, grants, True)
+        return path2 is not None and _wall_keep(path, grants) and _wall_keep(path2, grants)
     if op == "grant":
         return _wall_grantable(path, is_file)
     raise ValueError(f"unknown op {op!r}")

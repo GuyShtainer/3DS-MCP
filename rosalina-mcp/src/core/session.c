@@ -874,6 +874,14 @@ static int writable_or_stall(Session *s)
 static int pull_download(Session *s)
 {
     unsigned k;
+    if (!cmd_fs_owns_read(s->cmd, s->serial)) {
+        /* M6 step 7 (N2): no download owned: no stall clock here, and a later download starts a fresh one. The flag is shared
+         * with bulk_send_pump (a burst's clock): leave it alone while that sender runs. */
+        if (!bulk_send_owns(s)) {
+            s->pull_blocked = 0;
+        }
+        return 0;
+    }
     for (k = 0; k < PULL_FRAMES_PER_PUMP; k++) {
         size_t n = 0;
         int w = writable_or_stall(s); /* the peer is not reading: do not wait in send_all, mcp_net serves the other sessions */

@@ -56,7 +56,7 @@ def test_vector(number: int, op: str, verdict: str, want: bool, grants: list[str
 
 
 def _mac_wall(op: str, paths: list[str], grants: list[str]) -> bool | None:
-    """The Mac's real pre-send wall: ``paths.canonical`` plus ``Policy``. The vectors are console paths, so each
+    """The Mac's real pre-send wall: ``paths.canonical`` + ``Policy`` + ``holds_protected_tree`` (the link route's ``mac_refusal``). The vectors are console paths, so each
     is placed on the card as ``sdmc:<path>``; the grants become one manifest's writable folders. None when the Mac
     has no such operation (grant, grantfile: it never sends a folder to grant)."""
     try:
@@ -69,8 +69,11 @@ def _mac_wall(op: str, paths: list[str], grants: list[str]) -> bool | None:
     policy = Policy(lambda: [manifest], lambda: [], lambda: [])
     if op == "read":
         return policy.can_read(canons[0])
-    if op in ("write", "delete", "mkdir"):
+    if op == "mkdir":
         return policy.can_write(canons[0])
+    # write, delete, rename: the link route's mac_refusal also refuses a path that is, or holds, a protected tree
+    if any(policy.holds_protected_tree(c) for c in canons):
+        return False
     return all(policy.can_write(c) for c in canons)  # rename: source and destination
 
 
@@ -91,7 +94,7 @@ def test_the_mac_wall_never_allows_what_the_console_wall_denies_for_a_leading_sp
 
 
 def test_the_mac_wall_report() -> None:
-    """S2: every vector through the real Mac wall (canonical + Policy). Where the two walls differ is pinned here, by
+    """S2: every vector through the real Mac wall (canonical + Policy + holds_protected_tree, the link route's mac_refusal). Where the two walls differ is pinned here, by
     cause, so a change in either wall shows up. Neither wall is weakened to match the other.
 
     * ``mac_stricter``: the Mac says deny, the console says allow. The Mac has no /3ds root (a path is writable
@@ -129,3 +132,4 @@ KNOWN_MAC_LOOSER = [
     ("write", ("/Photos/a.mcp-part",), ("/Photos",)),
     ("rename", ("/Photos/a", "/Photos/a.mcp-part"), ("/Photos",)),
 ]
+

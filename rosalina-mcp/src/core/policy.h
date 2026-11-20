@@ -16,6 +16,8 @@
  *  - never "/" and never a proper ancestor of a never path (so /3ds-mcp itself) for any state change;
  *  - state changes need an allowed root: /3ds-mcp, /3ds, or a valid granted folder. A file write, delete or rename
  *    needs a path STRICTLY below a root; a folder make may also name the root itself (a grant need not exist yet);
+ *  - never delete, rename from or onto, or write a file at exactly /3ds-mcp/probe, /3ds-mcp/testapp or /3ds-mcp/fsmatrix
+ *    (POLICY_NEVER); mkdir of them and everything below them follow the rules above;
  *  - read: any well-formed path except /luma/mcp/key.bin.
  */
 #ifndef MCP_POLICY_H
