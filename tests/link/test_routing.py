@@ -624,3 +624,21 @@ def test_debug_set_not_known_when_unmatched_or_ambiguous(tmp_path):
     assert _debug_set_of(tmp_path, 3) == "not known"
     _manifest(tmp_path, "MANIFEST-debug-h1b.json", 7, "b", debug_set="h1b", mode="debug")  # same number, other build
     assert _debug_set_of(tmp_path, 7) == "not known"
+
+
+def test_table_with_its_own_build_dir_ignores_the_default_build_folder(tmp_path, monkeypatch):
+    """A manifest with the vector's build number (258) in the DEFAULT folder must not reach a table given another, empty folder."""
+    from threeds_mcp.rosalina import install
+
+    default = tmp_path / "default"
+    own = tmp_path / "own"
+    default.mkdir()
+    own.mkdir()
+    _manifest(default, "MANIFEST-release.json", 258, "e", mode="release", debug_set="release", headroom=12345)
+    monkeypatch.setattr(install, "DEFAULT_BUILD_DIR", default)
+    table = RouteTable(lambda: det(), lambda: 0.0, build_dir=own)
+    table.refresh()
+    table.note_status(_status_with_build(258))
+    data = table.describe()
+    assert data["module_headroom"] == "not known"
+    assert data["debug_set"] == "not known"

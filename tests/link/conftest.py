@@ -54,3 +54,12 @@ def fake(fakeconsole):
     yield make
     for item in started:
         item.stop()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_build_folder(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A RouteTable built without a build_dir reads install.DEFAULT_BUILD_DIR (the worktree's real rosalina-mcp/out/, written by
+    real builds). Point that default at an empty folder for every link test, so no result depends on what builds left there."""
+    from threeds_mcp.rosalina import install  # noqa: PLC0415
+
+    monkeypatch.setattr(install, "DEFAULT_BUILD_DIR", tmp_path_factory.mktemp("no_builds"))
