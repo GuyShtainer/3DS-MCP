@@ -75,9 +75,15 @@ class FileSource:
     context manager: the descriptor is closed on every path."""
 
     def __init__(self, path: str, size: int, sha256_hex: str, *, fd: int | None = None) -> None:
-        self.path, self.size, self.sha = path, size, bytes.fromhex(sha256_hex)
+        self._fd = -1
         if fd is not None:  # a descriptor the caller opened and checked: it is adopted (and closed by ``close``), never reopened by name
             self._fd = fd
+        try:
+            self.path, self.size, self.sha = path, size, bytes.fromhex(sha256_hex)
+        except ValueError:
+            self.close()
+            raise
+        if fd is not None:
             return
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:

@@ -672,7 +672,7 @@ def test_a_whole_job_over_the_real_console_core_then_again_skips_everything(lk_f
     plan = scanned(6)
     f, lk = lk_for("--fs-drop-at", "1200", "--fs-arena", "65536")
     lk.close()
-    mk = lambda: LinkTreeOps(open_link(f))  # noqa: E731
+    mk = lambda: LinkTreeOps(open_link(f), plan.root)  # noqa: E731
     dest = "/3ds-mcp/tree-a"
     job = TreeJob("tree-real", plan, dest, mk(), wall=lambda op, path, grants: None, grants=["/3ds-mcp"])
     job.run()
@@ -929,6 +929,26 @@ def test_b1_a_latch_written_between_two_files_stops_the_job_with_no_more_frames(
     assert sd.writes_started.total() == 3 and files[3] not in sd.writes_started  # no write frame for file 4
     assert all(call[1] != files[3] for call in sd.calls)  # not even a stat of it
     assert sd.closed == 1
+
+
+def test_n3_a_latch_that_lands_during_a_files_stat_sends_no_write_begin_for_it(scanned):
+    plan, clock = scanned(4), FakeClock()
+    files = [f"{ROOT}/{f.rel}" for f in plan.files]
+    latches: list[str] = []
+
+    class LatchInStat(FakeSd):
+        def stat(self, path):
+            settled = super().stat(path)
+            if path == files[1]:  # the latch turns on while file 2's stat is out
+                latches.append("a human latched during the stat")
+            return settled
+
+    sd = LatchInStat(clock)
+    job = new_job(plan, sd, clock, latched=lambda: latches[0] if latches else None)
+    job.run()
+    snap = job.snapshot()
+    assert snap["state"] == "cancelled" and snap["code"] == "latch_set", snap
+    assert files[1] not in sd.writes_started and sd.writes_started.total() == 1  # only file 1 was ever started
 
 
 def test_b1_a_latch_that_is_already_set_stops_the_job_before_the_first_mkdir(scanned):
@@ -1284,10 +1304,16 @@ def test_n5_the_send_refuses_a_file_that_became_a_link_or_gained_a_hard_link(lk_
     assert FsOps(lk).stat("/3ds-mcp/n5b.bin").code == "not_found"
 
 
-def test_n5_the_unchanged_scanned_file_is_still_sent_through_the_checked_descriptor(lk_for, one_scanned_file):
+def test_n5_the_unchanged_scanned_file_is_still_sent_through_the_checked_descriptor(lk_for, one_scanned_file, monkeypatch):
     plan, item = one_scanned_file
     _, lk = lk_for()
+
+    def no_open_by_name(*_args, **_kwargs):
+        raise AssertionError("the send reopened the file by name instead of using the checked descriptor")
+
+    monkeypatch.setattr("threeds_mcp.link.fsops.os.open", no_open_by_name)  # FileSource's own open by name; the scan's checked open keeps its own handle
     done = LinkTreeOps(lk, plan.root).write("/3ds-mcp/n5c.bin", item, lambda: False, lambda pos: None)
+    monkeypatch.undo()
     assert done.kind is ResultKind.OK, done
     assert FsOps(lk).hash("/3ds-mcp/n5c.bin").value[0] == item.sha256
 
@@ -1351,3 +1377,49 @@ def test_n8_a_server_exit_with_no_job_or_a_job_that_ends_in_time_latches_nothing
     sd.release.set()  # the write answers once cancelled, well inside the wait
     assert t.wiring.shutdown_jobs(wait_s=5.0) is None
     assert job.state == "cancelled" and not t.rig.guard.pending
+
+
+def test_n5_a_job_stuck_in_a_read_between_changes_latches_nothing_at_exit(rig_for, tmp_path):
+    t = rig_for()
+    inside, release = threading.Event(), threading.Event()
+
+    class StuckStat(FakeSd):
+        def stat(self, path):
+            inside.set()
+            release.wait(10)
+            return super().stat(path)
+
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    job = new_job(plan, StuckStat(FakeClock()), FakeClock())
+    t.jobs.start(job)
+    assert inside.wait(10)
+    try:
+        assert job.in_flight == "" and not job.latching
+        assert t.wiring.shutdown_jobs(wait_s=0.3) is None  # between changes: a part file at most, no latch
+        assert not t.rig.guard.pending
+    finally:
+        release.set()
+
+
+def test_n5_a_job_stuck_inside_its_own_unknown_latch_is_latched_at_exit(rig_for, tmp_path):
+    t = rig_for()
+    inside, release = threading.Event(), threading.Event()
+
+    def slow_latch(reason):
+        inside.set()
+        release.wait(10)
+
+    clock = FakeClock()
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    sd = FakeSd(clock)
+    sd.write_script[f"{ROOT}/{plan.files[0].rel}"] = ("unknown",)
+    job = new_job(plan, sd, clock, on_unknown=slow_latch)
+    t.jobs.start(job)
+    assert inside.wait(10)
+    try:
+        assert job.in_flight == "" and job.latching and job.active
+        reason = t.wiring.shutdown_jobs(wait_s=0.3)
+        assert reason is not None and job.job_id in reason and "half change" in reason and "latched" in reason, reason
+        assert t.rig.guard.pending == [reason]
+    finally:
+        release.set()

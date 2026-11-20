@@ -263,13 +263,13 @@ class LinkTreeOps:
     def _open_source(self, file: TreeFile) -> FileSource:
         """The upload source for ``file``. With the folder known, the file is opened through the scan's own checks (no link, one hard
         link, inside the folder, not a secret) and must be the very inode the scan hashed; that descriptor is what is sent from."""
-        if self.root is None or not (file.dev or file.ino):
-            return FileSource(file.src, file.size, file.sha256)
+        if self.root is None or not (file.dev or file.ino):  # fail closed: a send never falls back to opening by name
+            raise SourceChanged(f"{file.rel}: no checked folder or recorded file identity to send from")
         from threeds_mcp.server.results import Refused  # noqa: PLC0415 - as in ``_measure``
 
         try:
             fd, opened = open_tree_file(self.root, file.src)
-        except Refused as exc:
+        except (Refused, OSError) as exc:
             raise SourceChanged(f"{file.rel}: {exc}") from exc
         if (opened.st_dev, opened.st_ino) != (file.dev, file.ino):
             os.close(fd)
@@ -385,6 +385,7 @@ class TreeJob:
         self.paused_total = 0.0
         self.paused_since: float | None = None
         self.in_flight = ""  # a state-changing call is out for this path
+        self.latching = False  # the job's own UNKNOWN is being handed to ``on_unknown`` (in_flight is already clear by then)
         self.lines: dict[str, dict[str, Any]] = {f.rel: {"path": f.rel, "size": f.size, "sha256": f.sha256, "status": "pending"} for f in plan.files}
         self.mismatches: list[str] = []
         self._last_pos: int | None = None
@@ -521,6 +522,8 @@ class TreeJob:
                 return self._end("failed", refusal.code, f"{dest}: {refusal.message}")
             if (changed := self._source_changed(item)) is not None:
                 return self._end("failed", "source_changed", changed)
+            if self._halt():  # a latch or cancel that landed during the stat or hash: no FS_WRITE_BEGIN goes out
+                return self._stopped()
             self._last_pos = None
             with self._lock:
                 self.in_flight = dest
@@ -659,6 +662,8 @@ class TreeJob:
 
     def _unknown(self, code: str, message: str) -> bool:
         reason = f"folder copy {self.job_id}: {message}"
+        with self._lock:
+            self.latching = True
         try:  # latch first: until the latch is on disk or with the guard the job still counts as running (the gate refuses `busy`)
             if self.on_unknown is not None:
                 self.on_unknown(reason)
@@ -734,10 +739,11 @@ class TreeJobs:
         self._threads[job.job_id] = thread
         return thread
 
-    def shutdown(self, wait_s: float = 3.0) -> TreeJob | None:
+    def shutdown(self, wait_s: float = 3.0) -> tuple[TreeJob, str] | None:
         """The server is exiting (M6c re-check N8, R2-N5): cancel the running job and wait up to ``wait_s`` real seconds for its thread.
-        Returns the job when it is still active afterwards and a change was out (``in_flight``), so its state on the card is not
-        known and the caller must latch; None when nothing ran, the job ended, or it was only between changes (a part file at most)."""
+        Returns ``(job, path)`` when the job is still active afterwards and a change was out (``in_flight``, ``path`` read once) or its
+        own UNKNOWN was still being latched (``path`` is then ""), so the caller must latch; None when nothing ran, the job ended, or it
+        was only between changes (a part file at most)."""
         job = self.running()
         if job is None:
             return None
@@ -745,4 +751,6 @@ class TreeJobs:
         thread = self._threads.get(job.job_id)
         if thread is not None:
             thread.join(wait_s)
-        return job if job.active and job.in_flight else None
+        with job._lock:
+            path, latching = job.in_flight, job.latching
+        return (job, path) if job.active and (path or latching) else None

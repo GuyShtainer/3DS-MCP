@@ -112,10 +112,12 @@ class Wiring:
     def shutdown_jobs(self, wait_s: float = 3.0) -> str | None:
         """Server exit: cancel a running folder copy, wait briefly, and when a change of its is still out record the pending latch
         (a human clears it). Returns the reason it latched, or None. Blocking: call it in a worker thread."""
-        job = self.jobs.shutdown(wait_s)
-        if job is None:
+        stopped = self.jobs.shutdown(wait_s)
+        if stopped is None:
             return None
-        reason = f"folder copy {job.job_id}: the server stopped while {job.in_flight} was being written; the card may hold a half change"
+        job, path = stopped
+        what = f"{path} was being written" if path else "its own unknown result was being latched"
+        reason = f"folder copy {job.job_id}: the server stopped while {what}; the card may hold a half change"
         self.job_latch(reason)
         return reason
 
