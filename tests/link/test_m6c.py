@@ -977,7 +977,8 @@ def test_b1_a_job_unknown_without_an_event_loop_still_writes_the_pending_record_
 def test_the_wiring_hooks_fail_closed_with_no_gate():
     wiring = Wiring(console=None, link=LinkWatch())  # type: ignore[arg-type]
     assert wiring.job_latched()  # no gate: it reads as latched
-    assert wiring.in_flight  # (the no-gate latch is covered below)
+    with pytest.raises(LookupError):  # no gate: the run store reads the raise as "busy" (R2-N1; the no-gate latch is covered below)
+        wiring.in_flight()
 
 
 def test_b1_new_job_latch_with_no_gate_writes_the_pending_record(rig_for):
@@ -999,7 +1000,10 @@ async def test_b1_new_latch_from_thread_survives_any_error_from_the_loop_hop(rig
         raise concurrent.futures.CancelledError
 
     monkeypatch.setattr(anyio.from_thread, "run", cancelled)
+    t.rig.rig.console.context.set("no_app", "test")  # a known context and a closed menu (R2-N2)
+    assert t.rig.rig.console.context.current().name == "no_app" and t.rig.rig.console.context.menu().state == "closed"
     t.gate.latch_from_thread("folder copy tree-c: the loop was cancelled")
+    assert t.rig.rig.console.context.current().name == "unknown" and t.rig.rig.console.context.menu().state == "deferred"  # the fallback drops both
     assert t.rig.guard.pending == ["folder copy tree-c: the loop was cancelled"]
     assert any("tree-c" in note for note in t.rig.rig.console.run.latches)
 
@@ -1225,3 +1229,125 @@ async def test_n7_a_job_that_cannot_start_closes_its_link(rig_for, tmp_path, mon
     text = await t.text("n3ds_tree_put", local=str(make_tree(tmp_path, 2)), path="/3ds-mcp/tree-n7")
     assert not text.startswith("OK"), text
     assert closed == [1]
+
+
+# ---- M6c re-check notes: N5 (the send holds the scanned file), N6 (the root's name), R2-N4 (a lost latch is logged) ---------------
+def test_n6_the_root_folders_own_name_is_held_to_the_same_denylist_as_its_children(tmp_path):
+    from threeds_mcp.files.local import check_local_folder  # noqa: PLC0415
+    from threeds_mcp.server.results import Refused  # noqa: PLC0415
+
+    secret, fine = tmp_path / ".ssh", tmp_path / "plain"
+    for folder in (secret, fine):
+        folder.mkdir()
+        (folder / "a.txt").write_text("x")
+    with pytest.raises(Refused, match="does not read"):
+        check_local_folder(str(secret), sources=[str(tmp_path)])
+    assert check_local_folder(str(fine), sources=[str(tmp_path)]) == os.path.realpath(fine)
+
+
+@pytest.fixture
+def one_scanned_file(tmp_path):
+    plan, problems = scan_tree(os.path.realpath(make_tree(tmp_path, 1, nested=False)))
+    assert plan is not None, problems
+    return plan, plan.files[0]
+
+
+def test_n5_the_send_refuses_a_file_swapped_after_the_scan_for_another_inode(lk_for, one_scanned_file, tmp_path):
+    plan, item = one_scanned_file
+    _, lk = lk_for()
+    original = Path(item.src)
+    data = original.read_bytes()
+    stamp = original.stat()
+    other = tmp_path / "other.bin"
+    other.write_bytes(data)  # the same bytes, size and (below) mtime: only the inode differs
+    os.utime(other, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    os.replace(other, original)
+    done = LinkTreeOps(lk, plan.root).write("/3ds-mcp/n5.bin", item, lambda: False, lambda pos: None)
+    assert done.kind is ResultKind.FAILED and done.code == "source_changed" and "scan hashed" in done.message, done
+    assert FsOps(lk).stat("/3ds-mcp/n5.bin").code == "not_found"  # nothing was sent
+
+
+def test_n5_the_send_refuses_a_file_that_became_a_link_or_gained_a_hard_link(lk_for, one_scanned_file, tmp_path):
+    plan, item = one_scanned_file
+    _, lk = lk_for()
+    ops = LinkTreeOps(lk, plan.root)
+    os.link(item.src, tmp_path / "second-name")  # a second name: a multiply linked file
+    done = ops.write("/3ds-mcp/n5b.bin", item, lambda: False, lambda pos: None)
+    assert done.kind is ResultKind.FAILED and done.code == "source_changed", done
+    os.unlink(tmp_path / "second-name")
+    elsewhere = tmp_path / "elsewhere.bin"
+    elsewhere.write_bytes(Path(item.src).read_bytes())
+    os.unlink(item.src)
+    os.symlink(elsewhere, item.src)  # a link to another file of the same size
+    done = ops.write("/3ds-mcp/n5b.bin", item, lambda: False, lambda pos: None)
+    assert done.kind is ResultKind.FAILED and done.code == "source_changed", done
+    assert FsOps(lk).stat("/3ds-mcp/n5b.bin").code == "not_found"
+
+
+def test_n5_the_unchanged_scanned_file_is_still_sent_through_the_checked_descriptor(lk_for, one_scanned_file):
+    plan, item = one_scanned_file
+    _, lk = lk_for()
+    done = LinkTreeOps(lk, plan.root).write("/3ds-mcp/n5c.bin", item, lambda: False, lambda pos: None)
+    assert done.kind is ResultKind.OK, done
+    assert FsOps(lk).hash("/3ds-mcp/n5c.bin").value[0] == item.sha256
+
+
+def test_r2_n4_a_job_whose_latch_fails_is_logged_not_swallowed(tmp_path, caplog):
+    clock = FakeClock()
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    sd = FakeSd(clock)
+    sd.write_script[f"{ROOT}/{plan.files[0].rel}"] = ("unknown",)
+
+    def cannot_latch(reason: str) -> None:
+        raise OSError("disk full")
+
+    job = new_job(plan, sd, clock, on_unknown=cannot_latch)
+    with caplog.at_level("ERROR"):
+        job.run()
+    assert job.state == "unknown", job.snapshot()  # the hook's `finally` still ends it
+    assert any("disk full" in r.getMessage() or (r.exc_info and "disk full" in str(r.exc_info[1])) for r in caplog.records), caplog.records
+
+
+# ---- M6c re-check N8 / R2-N5: a server exit during a job ------------------------------------------------------------------------
+class StuckSd(FakeSd):
+    """A card whose write never returns until released: a job stuck inside a change when the server exits."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__(clock)
+        self.inside, self.release = threading.Event(), threading.Event()
+
+    def write(self, dest, file, stop, progress):
+        self.inside.set()
+        self.release.wait(10)
+        return Settled(ResultKind.FAILED, "cancelled", "stopped")
+
+
+def test_n8_a_server_exit_cancels_the_job_and_latches_when_a_change_was_out(rig_for, tmp_path):
+    t = rig_for()
+    clock = FakeClock()
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    sd = StuckSd(clock)
+    job = new_job(plan, sd, clock, on_unknown=t.wiring.job_latch, latched=t.wiring.job_latched)
+    t.jobs.start(job)
+    assert sd.inside.wait(10)
+    try:
+        reason = t.wiring.shutdown_jobs(wait_s=0.3)
+        assert reason is not None and job.job_id in reason and "half change" in reason
+        assert t.rig.guard.pending == [reason]  # the pending record: a human clears it
+        assert job._stop.is_set()  # and the job was told to stop
+    finally:
+        sd.release.set()
+
+
+def test_n8_a_server_exit_with_no_job_or_a_job_that_ends_in_time_latches_nothing(rig_for, tmp_path):
+    t = rig_for()
+    assert t.wiring.shutdown_jobs(wait_s=0.1) is None
+    clock = FakeClock()
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    sd = StuckSd(clock)
+    job = new_job(plan, sd, clock)
+    t.jobs.start(job)
+    assert sd.inside.wait(10)
+    sd.release.set()  # the write answers once cancelled, well inside the wait
+    assert t.wiring.shutdown_jobs(wait_s=5.0) is None
+    assert job.state == "cancelled" and not t.rig.guard.pending

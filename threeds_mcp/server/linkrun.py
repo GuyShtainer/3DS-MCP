@@ -116,7 +116,8 @@ class LinkRunner:
 
         def work() -> link.Settled:
             with self._factory(target) as lk:
-                lk.set_limit(lk.clock.now() + budget_s)  # every wait of this call, the connect and the grant list included, ends with its budget
+                left = max(budget_s - (time.monotonic() - t0), 0.0)  # the thread start and the factory are spent: one end for the limit (M6 re-check 3 N2)
+                lk.set_limit(lk.clock.now() + left)  # every wait of this call, the connect and the grant list included, ends with its budget
                 if has_grants:
                     self.grants.refresh(lk)  # read-only: nothing changes on the console, so no mark yet (M6b re-check 2 S2)
                 if effect:

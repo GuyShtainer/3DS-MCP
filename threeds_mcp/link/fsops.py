@@ -74,8 +74,11 @@ class FileSource:
     ``read`` and ``prefix_sha`` raise ``SourceChanged`` when the file is shorter than the size it was scanned with. Use as a
     context manager: the descriptor is closed on every path."""
 
-    def __init__(self, path: str, size: int, sha256_hex: str) -> None:
+    def __init__(self, path: str, size: int, sha256_hex: str, *, fd: int | None = None) -> None:
         self.path, self.size, self.sha = path, size, bytes.fromhex(sha256_hex)
+        if fd is not None:  # a descriptor the caller opened and checked: it is adopted (and closed by ``close``), never reopened by name
+            self._fd = fd
+            return
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             self._fd = os.open(path, flags)

@@ -141,6 +141,10 @@ async def _serve_async() -> None:
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
+                try:  # a folder copy still writing when the server exits: cancel it, wait a few seconds, latch if a change is out
+                    await anyio.to_thread.run_sync(wiring.shutdown_jobs)
+                except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed
+                    LOG.exception("folder copy shutdown failed")
                 await guard.aclose()
             gate.lock.release()
             close = getattr(console.files, "close", None)

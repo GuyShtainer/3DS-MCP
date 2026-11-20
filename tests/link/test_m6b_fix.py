@@ -332,12 +332,28 @@ async def test_the_runner_marks_the_effect_before_the_thread_and_clears_it_after
     ("n3ds_rename", {"source": "/3ds-mcp/old", "target": "/3ds-mcp/testapp"}),
     ("n3ds_rename", {"source": "/3ds-mcp/fsmatrix", "target": "/3ds-mcp/old"}),
     ("n3ds_rm", {"path": "/3ds/demo"}), ("n3ds_rm", {"path": "/3ds-mcp/testapp"}),  # a delete of a folder that holds evidence
+    # re-check 3 N3: case, trailing slash and `sdmc:` variants of the same folders
+    ("n3ds_rename", {"source": "/3DS/Demo/", "target": "/3ds/m"}),
+    ("n3ds_rename", {"source": "/3ds/fake", "target": "SDMC:/3DS/DEMO/"}),
+    ("n3ds_rm", {"path": "/3Ds/dEmo/"}),
+    ("n3ds_rename", {"source": "/3ds-mcp/TestApp/", "target": "/3ds-mcp/o"}),
+    # re-check 3 N6: a file put at an evidence folder's own path, or at an ancestor, would stand where the app makes its folder
+    ("n3ds_put", {"path": "/3ds/demo"}), ("n3ds_put", {"path": "/3ds-mcp/testapp"}), ("n3ds_put", {"path": "/3ds/DEMO/"}),
 ])
 async def test_a_folder_that_holds_evidence_is_never_renamed_or_removed(tools_for, tool, kw):
     t, seen = tools_for([], policy=LOGS_POLICY())
     if tool == "n3ds_put":
         kw = {**kw, "local": str(t.source_file)}
     text = await t.text(tool, **kw)
+    assert text.startswith("REFUSED") and "path_policy" in text, text
+    assert not seen
+
+
+async def test_a_file_type_logs_entry_protects_its_folder_too(tools_for):
+    """Re-check 3 N3: a manifest whose ``logs`` names a file keeps that file's folder in place, whatever the case."""
+    policy = Policy(lambda: [Manifest("demo", "000400000F3DE7AA", "demo", logs=("sdmc:/3ds/other/boot.txt",))], lambda: [], lambda: [])
+    t, seen = tools_for([], policy=policy)
+    text = await t.text("n3ds_rename", source="/3ds/x", target="/3ds/Other")
     assert text.startswith("REFUSED") and "path_policy" in text, text
     assert not seen
 
@@ -551,3 +567,60 @@ def test_a_download_that_gets_err_io_in_the_middle_is_failed_io(make):
         done = FsOps(lk).get("/3ds-mcp/big.bin", 1000, 30.0)
     assert (done.kind, done.code) == (ResultKind.FAILED, "io"), done
     assert done.kind is not ResultKind.UNKNOWN
+
+
+# ---- M6 re-check 3 N1 and N2: the runner itself wires the deadline, counted from the call's own start -----------------------
+def runner_for(console, factory=None):
+    table = RouteTable(lambda: det(), lambda: 0.0)
+    table.refresh()
+    target = link.LinkTarget("127.0.0.1", KEY, console.port)
+    return LinkRunner(table, GrantView(), link_target=lambda: target,
+                      link_factory=factory or (lambda t: link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)))
+
+
+async def test_the_runner_ends_a_slow_put_with_its_budget_and_clears_the_mark(make, isolated_env):
+    """N1: the runner (not a hand-set limit) keeps a put with 9 s replies inside budget + one poll, and the mark is cleared
+    because the thread returned normally. Without ``lk.set_limit`` in ``work`` the worker overruns and the test fails."""
+    console = slow_console(make, 9.0)
+    clock = link.Clock(SCALE)
+    events: list[str] = []
+    session = SimpleNamespace(time_left_s=lambda: 16.0, mark_effect_pending=lambda text: events.append("mark"),
+                              clear_effect_pending=lambda: events.append("clear"))
+    seen: list[link.Settled] = []
+
+    def call(lk, budget_s):
+        done = FsOps(lk).write("/3ds-mcp/up.bin", DATA, budget_s)
+        seen.append(done)
+        return done
+
+    runner = runner_for(console, lambda t: link.Link(t, clock=clock, io_timeout=10.0))
+    started = clock.now()
+    await runner.run(session, "n3ds_put", "put", call, effect="x", margin_s=6.0)  # type: ignore[arg-type]
+    elapsed = clock.now() - started
+    assert seen and seen[0].kind not in (ResultKind.OK, ResultKind.REFUSED), seen
+    assert elapsed <= 10.0 + link.POLL_S + 1.5, elapsed
+    assert events == ["mark", "clear"]
+
+
+async def test_the_limit_and_the_call_budget_end_together_after_a_slow_thread_start(make, isolated_env):
+    """N2: a slow start (here a factory that takes 0.4 real s) is taken off the limit as well as off the call's budget."""
+    console = slow_console(make, 0.0)
+    clock = link.Clock(1.0)
+    box: dict[str, float] = {}
+
+    def factory(target):
+        time.sleep(0.4)
+        return link.Link(target, clock=clock, io_timeout=10.0)
+
+    session = SimpleNamespace(time_left_s=lambda: 10.0, mark_effect_pending=lambda text: None, clear_effect_pending=lambda: None)
+
+    def call(lk, budget_s):
+        box["limit_left"] = lk._limit - clock.now()
+        box["budget"] = budget_s
+        return link.Settled(ResultKind.OK, "ok", "console_reply")
+
+    started = time.monotonic()
+    await runner_for(console, factory).run(session, "n3ds_put", "put", call, margin_s=0.0)  # type: ignore[arg-type]
+    assert box["limit_left"] <= 10.0 - 0.4 + 0.05, box  # without the fix the limit sits a whole 10 s past the call's start
+    assert abs(box["limit_left"] - box["budget"]) < 0.3, box
+    assert time.monotonic() - started < 5.0

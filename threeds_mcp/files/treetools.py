@@ -132,7 +132,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             if job_lk is None:
                 return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
             folder = run_folder()
-            ops = LinkTreeOps(job_lk)
+            ops = LinkTreeOps(job_lk, plan.root)
             job = TreeJob(registry.new_id(), plan, target, ops, wall=mac_wall, grants=runner.grants.folders,
                           on_unknown=latch, report_dir=folder, latched=latched)
             try:

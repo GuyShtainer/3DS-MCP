@@ -204,6 +204,8 @@ def check_local_folder(local: str, *, run_folder: Path | None = None, sources: I
         raise _refuse("the local folder must be non-empty text without NUL")
     real = os.path.realpath(os.path.expanduser(local))
     _check_name(real, _allowed_roots(run_folder, sources), run_folder)
+    if (why := denied_name(os.path.basename(real))) is not None:  # the root is held to the same names as every child (re-check N6)
+        raise _refuse(f"a folder copy does not read {why}")
     if not os.path.isdir(real):
         raise _refuse(f"{local!r} is not a folder")
     return real

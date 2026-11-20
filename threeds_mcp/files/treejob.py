@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -38,6 +39,7 @@ from threeds_mcp.link.client import SYSTEM_CLOCK, ResultKind, Settled
 from threeds_mcp.link.fsops import RESUMABLE, FileSource, FsOps, SourceChanged
 from threeds_mcp.server.linkrun import GrantView
 
+LOG = logging.getLogger(__name__)
 PAUSE_S = link.RECONNECT_FOLDER_COPY_S  # 10 minutes of reconnecting, then "paused, link lost"
 POLL_S = 2.0  # the job asks for the link this often while it is down
 FREE_MARGIN = 64 * 1024 * 1024
@@ -68,6 +70,8 @@ class TreeFile:
     sha256: str
     sha1: str
     mtime_ns: int
+    dev: int = 0  # the scan's (st_dev, st_ino); 0 for both means "not recorded" (a model in a test)
+    ino: int = 0
 
 
 @dataclass(frozen=True)
@@ -163,7 +167,7 @@ def _measure(full: str, rel: str, info: os.stat_result, open_file: Callable[[str
     if count != opened.st_size:
         problems.append(f"{rel}: changed while it was read")
         return None
-    return TreeFile(rel, full, count, sha256.hexdigest(), sha1.hexdigest(), opened.st_mtime_ns)
+    return TreeFile(rel, full, count, sha256.hexdigest(), sha1.hexdigest(), opened.st_mtime_ns, opened.st_dev, opened.st_ino)
 
 
 def check_hash_list(plan: TreePlan, listed: Mapping[str, str]) -> list[str]:
@@ -223,7 +227,8 @@ class TreeOps(Protocol):
 class LinkTreeOps:
     """``TreeOps`` over one ``Link`` (its own, so the job outlives the tool call that started it)."""
 
-    def __init__(self, lk: link.Link) -> None:
+    def __init__(self, lk: link.Link, root: str | None = None) -> None:
+        self.root = root  # the checked source folder: with it, a send re-checks and holds the file it opens (re-check N5)
         self.link = lk  # no ``set_limit`` on purpose: every op here passes its own reconnect window (``PAUSE_S``), so the job never uses a default
         self.fs = FsOps(lk)
 
@@ -248,12 +253,28 @@ class LinkTreeOps:
 
     def write(self, dest: str, file: TreeFile, stop: Callable[[], bool], progress: Callable[[int], None]) -> Settled:
         try:
-            source = FileSource(file.src, file.size, file.sha256)
+            source = self._open_source(file)
         except SourceChanged as exc:
             return link._failed("source_changed", "nothing_sent", str(exc))
         with source:
             return self.fs.write_source(dest, source, None, resume_first=True, max_resumes=MAX_FILE_RESUMES, reconnect_s=PAUSE_S,
                                         stop=stop, progress=progress)
+
+    def _open_source(self, file: TreeFile) -> FileSource:
+        """The upload source for ``file``. With the folder known, the file is opened through the scan's own checks (no link, one hard
+        link, inside the folder, not a secret) and must be the very inode the scan hashed; that descriptor is what is sent from."""
+        if self.root is None or not (file.dev or file.ino):
+            return FileSource(file.src, file.size, file.sha256)
+        from threeds_mcp.server.results import Refused  # noqa: PLC0415 - as in ``_measure``
+
+        try:
+            fd, opened = open_tree_file(self.root, file.src)
+        except Refused as exc:
+            raise SourceChanged(f"{file.rel}: {exc}") from exc
+        if (opened.st_dev, opened.st_ino) != (file.dev, file.ino):
+            os.close(fd)
+            raise SourceChanged(f"{file.rel}: the file is not the one the scan hashed (replaced by another file or a link)")
+        return FileSource(file.src, file.size, file.sha256, fd=fd)
 
     def close(self) -> None:
         self.link.close()
@@ -422,6 +443,7 @@ class TreeJob:
             if self._folders() and self._files() and self._proof():
                 self._end("done", "", f"{len(self.plan.files)} files copied and proven by read-back")
         except Exception as exc:  # noqa: BLE001 - a job thread must end with a state, never silently
+            LOG.exception("folder copy %s ended with an error", self.job_id)  # a failed latch must reach the log (M6c re-check 2 R2-N4)
             text = f"unexpected {type(exc).__name__}: {exc}"
             if self.in_flight:
                 self._unknown("internal_after_send", f"{self.in_flight} may have changed: {text}")
@@ -686,6 +708,7 @@ class TreeJobs:
         self._jobs: dict[str, TreeJob] = {}
         self._order: list[str] = []
         self._thread_factory = thread_factory
+        self._threads: dict[str, threading.Thread] = {}
 
     @staticmethod
     def new_id() -> str:
@@ -708,4 +731,18 @@ class TreeJobs:
             self._order.append(job.job_id)
         thread = self._thread_factory(target=job.run, name=job.job_id, daemon=True)
         thread.start()
+        self._threads[job.job_id] = thread
         return thread
+
+    def shutdown(self, wait_s: float = 3.0) -> TreeJob | None:
+        """The server is exiting (M6c re-check N8, R2-N5): cancel the running job and wait up to ``wait_s`` real seconds for its thread.
+        Returns the job when it is still active afterwards and a change was out (``in_flight``), so its state on the card is not
+        known and the caller must latch; None when nothing ran, the job ended, or it was only between changes (a part file at most)."""
+        job = self.running()
+        if job is None:
+            return None
+        job.cancel()
+        thread = self._threads.get(job.job_id)
+        if thread is not None:
+            thread.join(wait_s)
+        return job if job.active and job.in_flight else None

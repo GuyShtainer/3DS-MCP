@@ -265,7 +265,7 @@ def test_cli_list_and_revoke(lk_for, isolated_env):
 
 
 # ---- lost replies (PLAN 6.3a table, PLAN 9.3): GRANT_LIST settles, else UNKNOWN ---------------------------------------
-def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(frames.OpState.DONE_OK),), *, hidden_until_done: bool = False):
+def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(frames.OpState.DONE_OK),), *, hidden_until_done: bool = False, boot_later: int | None = None):
     """Connection 0 drops at GRANT_ADD with no reply. Later ones answer OP_QUERY with ``states`` in turn (the last repeats) and
     GRANT_LIST with ``folders_after`` (None: never again). ``hidden_until_done``: the list shows ``folders_after`` only after an
     OP_QUERY answered done ok (the console swaps its list after the SD rewrite)."""
@@ -287,7 +287,8 @@ def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(f
             asked.append(1)
             c.ok(bytes([states[min(len(asked) - 1, len(states) - 1)]]))
 
-        conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=5)), frames.T_GRANT_ADD: add, frames.T_GRANT_LIST: listing,
+        boot = 5 if conn.index == 0 or boot_later is None else boot_later  # ``boot_later``: the boot count the reconnect reports
+        conn.serve({frames.T_STATUS: lambda c, f: c.ok(status_payload(boot=boot)), frames.T_GRANT_ADD: add, frames.T_GRANT_LIST: listing,
                     frames.T_OP_QUERY: query})
 
     scenario.asked = asked  # type: ignore[attr-defined]
@@ -330,6 +331,15 @@ def test_a_started_grant_with_a_short_budget_is_unknown_never_failed(make):
     with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
         settled = grant_change(lk, add=True, folder="/stuff", budget_s=20.0)
     assert settled.kind is ResultKind.UNKNOWN and settled.latches, settled
+
+
+def test_a_started_grant_after_a_reboot_is_unknown_started_new_boot_never_failed(make):
+    """M6 re-check 3 N4: the console reloads grants.txt at boot, so a grant that was STARTED may have landed: UNKNOWN, which latches.
+    FAILED `cancelled` here would report no change for a change that may have happened (`new_boot_failed` must stay False)."""
+    console = make(lost_reply(["/stuff"], (STARTED,), hidden_until_done=True, boot_later=6))
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        settled = grant_change(lk, add=True, folder="/stuff", budget_s=120.0)
+    assert (settled.kind, settled.code) == (ResultKind.UNKNOWN, "started_new_boot") and settled.latches, settled
 
 
 async def test_an_unknown_grant_latches_through_the_gate(make, isolated_env):
