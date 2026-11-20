@@ -7,7 +7,15 @@
 #include <string.h>
 
 #include "cmd_fs.h"
+#include "cmd_title.h"
 #include "plat.h"
+
+/* M7-1: only a build with titles has a command that writes its own journal lines; the other builds keep their code as it was */
+#ifdef MCP_TITLES
+#define NOT_DEFER(p) (!(p)->defer)
+#else
+#define NOT_DEFER(p) 1
+#endif
 
 void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sys_floor, uint32_t link_start_ms)
 {
@@ -43,6 +51,9 @@ const char *cmd_name(uint8_t type)
     case CMD_T_SELFTEST:
         return "SELFTEST";
     default:
+        if (cmd_title_is_type(type)) {
+            return cmd_title_name(type);
+        }
         return cmd_fs_name(type);
     }
 }
@@ -87,6 +98,9 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
     default:
         if (cmd_fs_is_type(h->type)) {
             return cmd_fs_dispatch(s, h, payload); /* M6a: the file commands and the grants (cmd_fs.c) */
+        }
+        if (cmd_title_is_type((uint8_t)h->type)) {
+            return cmd_title_dispatch(s, h, payload); /* M7-1: titles (cmd_title.c) */
         }
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
@@ -186,6 +200,9 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
             p->owner = s->serial;
             p->order = ++c->pend_order;
             p->nolog = has_op ? 0u : 1u;
+#ifdef MCP_TITLES
+            p->defer = cmd_title_defer_type((uint8_t)h->type) ? 1u : 0u;
+#endif
             if (has_op) {
                 memcpy(p->op_id, payload, 16u);
             }
@@ -243,6 +260,7 @@ void cmd_session_gone(Session *s)
         }
     }
     plat_unlock();
+    cmd_title_session_gone(s->cmd, s->serial); /* M7-1: an install of this connection is dropped, the result buffer freed */
     cmd_fs_session_gone(s->cmd, s->serial); /* M6a: a transfer of this connection is dropped, a staged request freed */
     s->serial = 0u;
 }
@@ -285,11 +303,22 @@ int cmd_deliver(Session *s)
         if (p == NULL) {
             break;
         }
+#ifdef MCP_TITLES
+        if (big > 0u && p->type == CMD_T_TITLE_LIST) { /* M7-1: the page sits in CmdTitle.res */
+            rc = session_ok(s, cmd_title_res(c), big);
+            cmd_title_res_free(c);
+        } else
+#endif
         if (big > 0u) { /* M6a: FS_LIST / FS_STAT: the reply sits in CmdFs.res, which stays ours until it is sent */
             rc = session_ok(s, cmd_fs_res(c), big);
             cmd_fs_res_free(c);
         } else {
             rc = (code == 0u) ? session_ok(s, reply, reply_len) : session_err(s, code, detail);
+#ifdef MCP_TITLES
+            if (p->type == CMD_T_TITLE_LIST) {
+                cmd_title_res_free(c); /* M7-1: a refused TITLE_LIST still holds the page buffer */
+            }
+#endif
         }
         if (rc != 0 || reply_close) {
             close_it = 1;
@@ -297,6 +326,9 @@ int cmd_deliver(Session *s)
         s->last_rx_ms = plat_now_ms(); /* the idle clock restarts when the answer is out */
         if (rc == 0 && post && code == 0u && cmd_fs_is_type(p->type)) {
             cmd_fs_delivered(c, p); /* B1: a transfer opens on this thread, the moment its OK is out */
+        }
+        if (rc == 0 && post && code == 0u && cmd_title_is_type(p->type)) {
+            cmd_title_delivered(c, p); /* M7-1: same rule for the install's two phases */
         }
         plat_lock();
         p->delivered = (rc == 0) ? 1u : 0u;
@@ -414,20 +446,36 @@ void cmd_pend_err(CmdPend *p, unsigned code, uint32_t detail)
 static void release_c(CmdCtx *c, CmdPend *p)
 {
     cmd_fs_req_free(c, p); /* M6a: the staged request of a file command, if this entry had one */
+    cmd_title_req_free(c, p);
     plat_lock();
     memset(p, 0, sizeof *p);
     plat_unlock();
 }
 
-static void to_reply(CmdPend *p)
+static void to_reply(CmdCtx *c, CmdPend *p)
 {
+#ifdef MCP_TITLES
+    int orphan_list;
+    uint32_t order;
+#else
+    (void)c;
+#endif
     plat_lock();
+#ifdef MCP_TITLES
+    orphan_list = (p->owner == 0u && p->type == CMD_T_TITLE_LIST);
+    order = p->order;
+#endif
     if (p->owner == 0u) {
         memset(p, 0, sizeof *p); /* the connection ended while it ran: nobody to answer */
     } else {
         p->state = PEND_REPLY;
     }
     plat_unlock();
+#ifdef MCP_TITLES
+    if (orphan_list) {
+        cmd_title_res_free_order(c, order); /* only while the buffer is still this entry's (N7) */
+    }
+#endif
 }
 
 /* A command finished: it wrote journal lines, so the card changed and SD free is read again (M1c-1). */
@@ -449,19 +497,21 @@ static void finish(CmdCtx *c, CmdPend *p)
         }
         plat_unlock();
         if (orphan) {
-            if (!p->nolog) {
+            if (!p->nolog && NOT_DEFER(p)) {
                 (void)cmd_journal_step(c, p, JSTEP_CANCEL); /* nobody to tell: the post step never runs */
             }
             cmd_fs_undelivered(c, p);
+            cmd_title_undelivered(c, p);
             release_c(c, p);
         }
         return;
     }
-    if (!p->nolog) {
+    if (!p->nolog && NOT_DEFER(p)) {
         cmd_journal_done(c, p, p->code);
     }
     cmd_fs_req_free(c, p);
-    to_reply(p);
+    cmd_title_req_free(c, p);
+    to_reply(c, p);
     mark_card(c);
 }
 
@@ -476,6 +526,9 @@ static int exec(CmdCtx *c, CmdPend *p)
         if (cmd_fs_is_type(p->type)) {
             return cmd_exec_fs(c, p);
         }
+        if (cmd_title_is_type(p->type)) {
+            return cmd_exec_title(c, p);
+        }
         return cmd_exec_sys(c, p);
     }
 }
@@ -486,13 +539,14 @@ static void start(CmdCtx *c, CmdPend *p)
 {
     int rc = JOURNAL_OK;
     int orphan;
-    if (c->journal != NULL && !p->nolog) {
+    if (c->journal != NULL && !p->nolog && NOT_DEFER(p)) {
         JournalLine l;
         fill_line(c, p, JSTEP_BEGIN, 0u, &l);
         rc = journal_write(c->journal, &l);
     }
     if (rc != JOURNAL_OK) {
         cmd_fs_req_free(c, p); /* M6a: while the entry still carries its order (the early error path may clear it) */
+        cmd_title_req_free(c, p);
     }
     plat_lock();
     orphan = (p->owner == 0u);
@@ -511,7 +565,7 @@ static void start(CmdCtx *c, CmdPend *p)
     }
     plat_unlock();
     if (orphan) {
-        if (!p->nolog) {
+        if (!p->nolog && NOT_DEFER(p)) {
             (void)cmd_journal_step(c, p, JSTEP_CANCEL); /* the begin line has a closing line; the entry stays TAKEN till then */
         }
         release_c(c, p);
@@ -526,13 +580,16 @@ static void run_post(CmdCtx *c, CmdPend *p)
 {
     if (!p->delivered) { /* the Mac never heard OK: the link stays as it is */
         cmd_fs_undelivered(c, p);
-        if (c->journal != NULL && !p->nolog) {
+        cmd_title_undelivered(c, p);
+        if (c->journal != NULL && !p->nolog && NOT_DEFER(p)) {
             JournalLine l;
             fill_line(c, p, JSTEP_CANCEL, 0u, &l);
             (void)journal_write(c->journal, &l);
         }
     } else if (cmd_fs_is_type(p->type)) {
         cmd_post_fs(c, p);
+    } else if (cmd_title_is_type(p->type)) {
+        (void)cmd_post_title(c, p);
     } else if (p->type == CMD_T_NET_RELEASE) {
         (void)cmd_post_link(c, p);
     } else {
@@ -584,7 +641,7 @@ int cmd_worker_step(CmdCtx *c)
     }
     p = pick(c, PEND_QUEUED, PEND_TAKEN);
     if (p == NULL) {
-        return cmd_fs_pump(c); /* M6a: a running file transfer: write or read one block */
+        return cmd_fs_pump(c) | cmd_title_pump(c); /* M6a / M7-1: a running file or install transfer: one block */
     }
     start(c, p);
     return 1;
@@ -619,6 +676,7 @@ void cmd_work_cancel(CmdCtx *c)
         return;
     }
     cmd_fs_abandon(c);
+    cmd_title_abandon(c); /* M7-1: an install gets its own drop path (AM cancel, ticket rule, `cancel` line), never the blanket cancel */
     if (c->job.active) {
         CmdPend *p = &c->pend[c->job.slot % CMD_PEND_MAX];
         if (p->state != PEND_FREE && !p->nolog) {

@@ -18,6 +18,7 @@
 #include "mcp_glue.h"
 #include "plat.h"
 #include "cmd.h"
+#include "cmd_title.h"
 #include "journal.h"
 #include "fsseq.h"
 #include "lists.h"
@@ -31,6 +32,9 @@
 #define EPOCH_READ_MAX (LISTS_EPOCH_FILE_MAX + 1u)
 
 static CmdCtx g_cmd;
+#ifdef MCP_TITLES
+static CmdTitle g_title; /* M7-1: the install and delete state (cmd_title.c) */
+#endif
 static Journal g_journal;
 static bool g_started;
 static bool g_stopping;    /* M2-2 S1: mcp_net ended with a job still running: the worker steps it on, with no session */
@@ -231,6 +235,14 @@ static bool start_link(bool from_page)
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
+#ifdef MCP_TITLES
+    cmd_title_init(&g_cmd, &g_title);
+    {
+        static McpIni ini; /* static: the protect list is 16 ids, and this thread's stack is small */
+        McpMain_GetIni(&ini);
+        cmd_title_set_protect(&g_cmd, ini.protect, ini.protect_count);
+    }
+#endif
 #ifdef MCP_LOSSLESS
     g_cmd.caps_extra |= CMD_CAP_LOSSLESS; /* SHOT format 2 (S2-1): the encoder is in this build */
 #endif
@@ -251,6 +263,11 @@ static bool start_link(bool from_page)
 #endif
 #if defined(MCP_SELFTEST_RADIO) || defined(MCP_SELFTEST_BOOT)
     g_cmd.selftest_glue = McpPlat_RunSelftestGlue; /* SELFTEST 4 wireless_off N (PLAN 4.6); other builds answer UNSUPPORTED */
+#endif
+#ifdef MCP_TITLES
+    (void)cmd_title_boot(&g_cmd); /* PLAN 7.2: remove what a cut install left, before any command is taken */
+    if (g_title.boot_lost != 0u)
+        McpBoot_Log("title_lost", g_title.boot_lost, false); /* ops past the 8 boot slots stay uncleaned (N-C) */
 #endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
@@ -298,7 +315,8 @@ void McpWork_ThreadMain(void)
     {
         (void)svcWaitSynchronization(McpMain_WorkEvent(), g_started ? BUSY_WAIT_NS : IDLE_WAIT_NS);
         if (McpMain_StopRequested())
-            break;
+            break; /* an open install is NOT cancelled here (PLAN 4.4 would): the process ends, and the boot clean-up (cmd_title_boot,
+                    * from the `begin` line without an end line) removes the pending title and the ticket rule's ticket (N2) */
         McpMain_MarkerTick();
         McpMain_SleepTick();
         McpPlat_WorkTick();

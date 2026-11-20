@@ -470,7 +470,11 @@ static void ring_apply(Journal *j, const JournalLine *l)
     if (l->step == JSTEP_DONE) {
         op->state = (l->result == 0) ? JOP_DONE_OK : JOP_DONE_ERR;
         op->result = l->result;
+#ifdef MCP_TITLES
+    } else if (l->step == JSTEP_CANCEL) { /* cancel-at-boot is not an end line (PROTOCOL v3.2): it changes no state; only a titles build writes one */
+#else
     } else if (l->step == JSTEP_CANCEL || l->step == JSTEP_CANCEL_AT_BOOT) {
+#endif
         op->state = JOP_CANCELLED;
         op->result = l->result;
     }

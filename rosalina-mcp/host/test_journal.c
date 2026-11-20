@@ -176,7 +176,7 @@ static void basic(void)
     qid(id, 12, 0, 0, 0);
     expect("cancel", journal_query(&g_j, id, NULL) == JOP_CANCELLED);
     qid(id, 13, 0, 0, 0);
-    expect("cancel-at-boot", journal_query(&g_j, id, NULL) == JOP_CANCELLED);
+    expect("cancel-at-boot leaves a started op started (v3.2)", journal_query(&g_j, id, NULL) == JOP_STARTED);
     /* a new boot reads the same answers from the files */
     expect("reload", journal_load(&g_j2, 2) == JOURNAL_OK && g_j2.next_line == journal_current_line(&g_j) + 1u &&
            g_j2.boot_first_line == g_j2.next_line && !g_j2.parse_failed && !g_j2.unreadable);

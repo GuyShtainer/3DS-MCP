@@ -66,6 +66,8 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "AM_DeletePendingTitle": _AM, "AM_DeleteTicket": _AM, "AM_DeleteTitle": _AM, "AM_FinishCiaInstall": _AM,
     "AM_GetTicketCount": _AM, "AM_GetTicketList": _AM, "AM_GetTitleList": _AM,
     "AM_QueryAvailableExternalTitleDatabase": _AM,
+    # M7-1 (mcp_am.c): same libctru am.c shape, one command buffer plus one svcSendSyncRequest, no array local.
+    "AM_DeleteUserTitle": _AM, "AM_GetTitleInfo": _AM, "AM_GetTitleProductCode": _AM,
     "srvSetBlockingPolicy": (32, "libctru, sets one flag"),
     "memcpy": _LIBC, "memset": _LIBC, "memmove": _LIBC, "memcmp": _LIBC, "strlen": _LIBC, "strcmp": _LIBC,
     "strncpy": _LIBC, "strncmp": _LIBC, "strcpy": _LIBC, "strnlen": _LIBC, "strchr": _LIBC, "memchr": _LIBC, "strrchr": _LIBC,

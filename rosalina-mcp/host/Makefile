@@ -52,6 +52,9 @@ TESTS += test_shot_nolz
 # SN-1: the sensor probe's pure parts (result lines, the holder-check decision, the numbers of a picture and a sound)
 TESTS += test_sense_probe
 
+# M7-1: titles on the console (the fake AM is host/plat_am.c, linked with the command layer)
+TESTS += test_title test_title_off
+
 .PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
@@ -97,7 +100,8 @@ $(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src
 
 # M1s-1
 M1S1_CORE := ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
-M1S1_DEPS := $(M1S1_CORE) plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
+M1S1_CORE += ../src/core/cmd_title.c ../src/core/cia.c plat_am.c
+M1S1_DEPS := $(M1S1_CORE) plat_am.h plat_posix.c plat_posix.h plat_mem.c plat_mem.h testmac.h $(M1A1_H)
 ifeq ($(OS),Windows_NT)
 M1S1_LIBS := -lws2_32
 endif
@@ -109,7 +113,7 @@ M1S1_LIBS += -lm
 # S2-1: the lossless coder; the shot core calls it only when built with MCP_LOSSLESS, so every target that links it defines that
 M1S1_CORE += ../src/core/lossless.c
 M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
-CFLAGS += -DMCP_LOSSLESS
+CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES
 $(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_stream: test_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
@@ -145,6 +149,13 @@ $(BUILD)/test_fs: test_fs.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
 # R-N3: the same test_fs built without -DMCP_HOST_TEST, the console form of cmd.c and cmd_fs.c (no journal-less escape)
 $(BUILD)/test_fs_console: test_fs.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(filter-out -DMCP_HOST_TEST,$(CFLAGS)) -o $@ test_fs.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# M7-1 ruling: the console sets without MCP_TITLES (h1c, h1b, h1b-sense) link no title code at all
+M1S1_CORE_NOTITLES := $(filter-out ../src/core/cmd_title.c ../src/core/cia.c plat_am.c,$(M1S1_CORE))
+$(BUILD)/test_title_off: CFLAGS += -UMCP_TITLES
+$(BUILD)/test_title_off: test_title_off.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_title_off.c $(M1S1_CORE_NOTITLES) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_title: test_title.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_title.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fakeconsole.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/fakeconsole: fakeconsole.c $(M1S1_DEPS) | $(BUILD)

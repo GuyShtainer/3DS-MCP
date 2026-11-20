@@ -83,6 +83,9 @@ typedef struct CmdPend {
     uint8_t reply_len;
     uint8_t reply_close;
     uint8_t arg8;
+#ifdef MCP_TITLES
+    uint8_t defer;      /* M7-1: the command writes its own `begin` / `done` / `cancel` lines (cmd_title.c): the worker writes none */
+#endif
     uint8_t nolog;      /* M6a: a command without an op id: no `begin` / `done` / `cancel` line of its own */
     uint16_t big_len;   /* M6a: the OK payload is this many bytes of CmdFs.res, not `reply` (FS_LIST, FS_STAT) */
     uint16_t code;      /* 0 = OK, else the ERR code of the reply */
@@ -108,6 +111,7 @@ typedef struct CmdJob {
 
 /* State shared by every session of the link. The glue (or the fake console) fills the first block. */
 struct StreamCtx;
+struct CmdTitle;
 
 /* S1-1: the one resumable bulk send of the link (SELFTEST 8 and 9). A burst captures one frame per pass (BS_CAPTURE), then
  * sends (BS_SEND); the send test only sends. Owned by the bulk session whose serial is stored. */
@@ -166,6 +170,10 @@ typedef struct CmdCtx {
     /* M6a: the file commands' state (cmd_fs.h), caller-owned and static. NULL = no file layer attached: every FS_* and
      * GRANT_* type is then answered ERR UNSUPPORTED, as before M6a. */
     struct CmdFs *fs;
+    /* M7-1: the title commands' state (cmd_title.h), caller-owned and static. NULL = every title type answers UNSUPPORTED. */
+#ifdef MCP_TITLES
+    struct CmdTitle *title;
+#endif
     /* S1-1: the burst arena's take and give hooks, passed in by the glue as the stream's are (cmd_stream.h stream_init).
      * NULL = no burst: SELFTEST 9 answers UNSUPPORTED. The hook refuses (NULL) unless no other arena is held; the core has
      * already checked the SYSTEM floor. */

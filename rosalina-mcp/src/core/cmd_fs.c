@@ -16,6 +16,7 @@
  * the worker's side). If the OK never reaches the Mac the transfer is dropped as if the connection had ended.
  */
 #include "cmd_fs.h"
+#include "cmd_title.h"
 
 #include <string.h>
 
@@ -816,8 +817,9 @@ int cmd_fs_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (fs == NULL || !role_ok((uint8_t)h->type, s->role)) {
         return refuse(s, MCP_E_UNSUPPORTED, h->type);
     }
-    if (transfer_busy(fs, s->serial, (uint8_t)h->type)) {
-        return refuse(s, MCP_E_BUSY, 0u);
+    if (transfer_busy(fs, s->serial, (uint8_t)h->type) ||
+        (cmd_title_busy(s->cmd) && (h->type == CMD_T_FS_WRITE_BEGIN || h->type == CMD_T_FS_READ || h->type == CMD_T_FS_HASH))) {
+        return refuse(s, MCP_E_BUSY, 0u); /* M7-1: one bulk transfer at a time, an install included */
     }
     switch (h->type) {
     case CMD_T_GRANT_LIST:
@@ -862,6 +864,9 @@ long cmd_fs_data(CmdCtx *c, uint32_t serial, const uint8_t *p, size_t n)
     size_t room;
     size_t m;
     uint8_t *dst;
+    if (c != NULL && serial != 0u && cmd_title_owns_write(c, serial)) {
+        return cmd_title_data(c, serial, p, n); /* M7-1: an install's DATA */
+    }
     if (c == NULL || c->fs == NULL || (p == NULL && n > 0u) || serial == 0u) {
         return CMD_FS_E_NONE;
     }
@@ -915,6 +920,10 @@ void cmd_fs_net_fail(CmdCtx *c, uint32_t serial, unsigned *code, uint32_t *detai
 {
     unsigned cd = 0u;
     uint32_t dt = 0u;
+    if (c != NULL && serial != 0u && cmd_title_owns_write(c, serial)) {
+        cmd_title_net_fail(c, serial, code, detail);
+        return;
+    }
     if (c != NULL && c->fs != NULL && serial != 0u) {
         FsXfer *x = &c->fs->x;
         plat_lock();
@@ -958,6 +967,9 @@ int cmd_fs_owns_read(const CmdCtx *c, uint32_t serial)
 int cmd_fs_owns_write(const CmdCtx *c, uint32_t serial)
 {
     int r = 0;
+    if (cmd_title_owns_write(c, serial)) {
+        return 1; /* M7-1 */
+    }
     if (c != NULL && c->fs != NULL && serial != 0u) {
         plat_lock();
         r = (c->fs->x.state != XS_IDLE && c->fs->x.kind == XK_WRITE && c->fs->x.owner == serial);

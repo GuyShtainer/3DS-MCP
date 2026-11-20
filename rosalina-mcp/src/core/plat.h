@@ -34,6 +34,7 @@
 #define PLAT_E_ISDIR (-7)    /* a file call on a folder */
 #define PLAT_E_CLOSED (-8)   /* the peer closed the connection (plat_net_recv, after the last byte was delivered) */
 #define PLAT_E_NOSYS (-9)    /* this build has no such service (plat_arm in a build before M5): the core answers UNSUPPORTED */
+#define PLAT_E_BUSY (-10)    /* M7-1: a service could not be opened without waiting (plat_am_open) */
 
 /* ---- the one process-wide lock (B1) ------------------------------------------------------------------------------
  * mcp_net (session_pump) and mcp_work (cmd_worker_step) share the pending list, the op ring, the job and the link
@@ -197,5 +198,49 @@ int plat_stop_link(void);
 /* APT_HardwareResetAsync (PLAN 4.8). Called last, after the journal's `done` line. Returns only when it failed; when it
  * returns, the glue starts the link again exactly as for SLA_START_LINK (the stop path already closed it). */
 int plat_reboot(void);
+
+/* ---- M7-1: titles (AM) -------------------------------------------------------------------------------------------
+ * The title part of the seam (the main loop's word, brief M7-1). Only the worker (mcp_work) calls any of it, never mcp_net.
+ * Return convention of every plat_am_* call: 0 (PLAT_OK) = done, positive = the call's own documented answer, and a
+ * negative value is either a PLAT_E_* code (small) or a raw AM result code (libctru Result, always below -0x10000000).
+ * The core tells them apart with plat_am_is_invalid_state, never by the number. One AM session at a time: plat_am_open,
+ * the calls, plat_am_close. Every handle is closed by plat_am_close at the latest. */
+#define PLAT_AM_PRODUCT_LEN 16u
+typedef struct {
+    uint64_t id;
+    uint64_t size;
+    uint16_t version;
+    char product[PLAT_AM_PRODUCT_LEN]; /* NUL padded, not necessarily terminated */
+} PlatTitle;
+
+/* Opens am:net without waiting (PLAT_E_BUSY or the service's code when it cannot). */
+int plat_am_open(void);
+void plat_am_close(void);
+/* 1 when code is an AM answer of result summary 5 (InvalidState): ((code >> 21) & 0x3F) == 5, as 0xD8A08004 and 0xD8A08009. */
+int plat_am_is_invalid_state(int32_t code);
+/* *avail = 1 when the SD title database exists (AM_QueryAvailableExternalTitleDatabase). */
+int plat_am_db_available(int *avail);
+/* SD titles in AM's order: skip the first `start`, fill at most `max` entries, *got = entries filled, *more = 1 when
+ * entries are left. A title whose info cannot be read is kept with its id and zeroed version, size and product code. */
+int plat_am_title_list(uint32_t start, uint32_t max, PlatTitle *out, uint32_t *got, int *more);
+/* One SD title: 0 installed (*version, *size filled), 1 not installed, negative = a failure that is not "not found". */
+int plat_am_title_info(uint64_t tid, uint16_t *version, uint64_t *size);
+/* Tickets, paged: the ids from index `skip`, at most cap; *got = count read (0 at the end). */
+int plat_am_ticket_list(uint32_t skip, uint64_t *ids, uint32_t cap, uint32_t *got);
+/* SD pending installs (AM_GetPendingTitleList), at most cap. */
+int plat_am_pending_list(uint64_t *ids, uint32_t cap, uint32_t *got);
+/* The CIA install: start (AM_StartCiaInstall, SD), write at the end of what was written, finish or cancel. At most one is
+ * open. write: *written = bytes the call reported written. finish and cancel end the install handle in every case. */
+int plat_am_start(void);
+int plat_am_write(const void *buf, size_t len, size_t *written);
+int plat_am_finish(void);
+int plat_am_cancel(void);
+int plat_am_delete_title(uint64_t tid);   /* AM_DeleteUserTitle (SD), never AM_DeleteTitle */
+int plat_am_delete_ticket(uint64_t tid);  /* AM_DeleteTicket */
+int plat_am_delete_pending(uint64_t tid); /* AM_DeletePendingTitle (SD) of this one title, never the delete-all call */
+/* The job arena (PLAN 2.4, 4.4): a take of the 512 KB job buffer, NULL when refused; *cap = its size. The caller has set
+ * link.bulk_running (alone: the job arena is held by it, job.active is not used) in one plat_lock section BEFORE it asks. plat_job_arena_give returns it. */
+uint8_t *plat_job_arena_take(size_t *cap);
+void plat_job_arena_give(uint8_t *p);
 
 #endif
