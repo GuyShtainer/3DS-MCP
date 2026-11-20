@@ -44,6 +44,7 @@ from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.grants import build_grant_tools
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
+from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
 from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
 from threeds_mcp.files.records import run_record_reader
@@ -83,6 +84,7 @@ class Wiring:
     specs: list[ToolSpec] = field(default_factory=list)
     extras: list[Callable[[], Mapping[str, Any]]] = field(default_factory=list)
     _gates: list[Any] = field(default_factory=list)
+    jobs: TreeJobs = field(default_factory=TreeJobs)  # the folder copies of this server
     # The services behind the specs, for a caller that is not the gate (the Phase 3 sitting script, tools/phase3_rig.py). All None
     # for an inert console (no host).
     files: SdFiles | None = None
@@ -91,8 +93,20 @@ class Wiring:
     memory: MemoryTransport | None = None
 
     def bind_gate(self, gate: Any) -> None:
-        """Give the run store its in-flight source (``gate.in_flight``)."""
+        """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
+        job counts as busy, and keeps foreground console tools out)."""
         self._gates[:] = [gate]
+        gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
+
+    def job_latched(self) -> str | None:
+        """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""
+        return self._gates[0].latch_reason() if self._gates else "no gate is bound"
+
+    def job_latch(self, reason: str) -> None:
+        """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
+        if not self._gates:
+            raise LookupError("no gate yet")
+        self._gates[0].latch_from_thread(reason)
 
     def in_flight(self) -> int:
         """The gate's count of console calls; raises ``LookupError`` before ``bind_gate`` (RunStore: PASS refused)."""
@@ -237,7 +251,7 @@ def build_wiring(
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console),
-        *build_tree_tools(link_files, console),
+        *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=wiring.job_latch),
         *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),

@@ -63,8 +63,12 @@ def _shown(names: Sequence[str]) -> str:
 
 
 def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs | None = None,
-                     put_sources: Callable[[], Sequence[str]] = default_put_sources) -> list[ToolSpec]:
-    """The three folder-copy tool specs. ``jobs`` is the registry (a test passes its own)."""
+                     put_sources: Callable[[], Sequence[str]] = default_put_sources,
+                     latched: Callable[[], str | None] | None = None,
+                     on_unknown: Callable[[str], None] | None = None) -> list[ToolSpec]:
+    """The three folder-copy tool specs. ``jobs`` is the registry (a test passes its own). ``latched`` and ``on_unknown`` are the
+    gate's hooks (``Gate.latch_reason``, ``Gate.latch_from_thread``): the job reads the latch before each change and an UNKNOWN
+    latches through the gate. Without them (a console with no gate) the job only writes the pending record and reads no latch."""
     registry = jobs or TreeJobs()
     runner = link_files.runner
 
@@ -76,7 +80,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         return link_files.wall(op, path, None, grants)
 
     def latch(reason: str) -> None:
-        console.guard.latch_pending(reason)
+        (on_unknown or console.guard.latch_pending)(reason)
 
     async def n3ds_tree_put(session: GateSession, local: str, path: str, hash_list: str = "") -> ToolResult:
         """Copy a host folder to a folder on the SD card as a background job, over the link (needs the pairing and a granted
@@ -85,7 +89,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         'sha1  relative path' lines (sha1sum format); the copy is refused if the folder does not match it. Returns a job id at once;
         poll n3ds_job_status. Files already on the card with the same SHA-256 are skipped and a part file is continued, so the same
         call made again resumes a copy that paused or was cancelled. The job ends with a read-back proof of every file and writes
-        tree-report.json to the run folder. Refused up front for a bad name, low space, a low battery, input or the debugger armed."""
+        tree-report.json to the run folder when a run is open (without one, no report or manifest is written). Refused up front for a bad name, low space, a low battery, input or the debugger armed."""
         if (running := registry.running()) is not None:
             return refused(Reason.BUSY, f"folder copy {running.job_id} is still running; wait for it or call n3ds_job_cancel")
         decision = await runner.decide("n3ds_tree_put", link_only=True)
@@ -128,9 +132,14 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             if job_lk is None:
                 return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
             folder = run_folder()
-            job = TreeJob(registry.new_id(), plan, target, LinkTreeOps(job_lk), wall=mac_wall, grants=runner.grants.folders,
-                          on_unknown=latch, report_dir=folder)
-            registry.start(job)
+            ops = LinkTreeOps(job_lk)
+            job = TreeJob(registry.new_id(), plan, target, ops, wall=mac_wall, grants=runner.grants.folders,
+                          on_unknown=latch, report_dir=folder, latched=latched)
+            try:
+                registry.start(job)
+            except BaseException:  # the job thread never ran: its link is closed here, since the job's own finally never will
+                ops.close()
+                raise
             result = settled.value
             return ok(f"folder copy {job.job_id} started: {len(plan.files)} files, {plan.total_bytes} bytes, "
                       f"{result.to_send} bytes to send", job_id=job.job_id, files=len(plan.files), bytes=plan.total_bytes,  # type: ignore[union-attr]

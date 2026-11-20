@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from threeds_mcp.files.local import open_tree_file
+from threeds_mcp.files.local import denied_name, open_tree_file
 from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.files.policy import wall_allows
 from threeds_mcp.link import client as link
@@ -44,6 +44,9 @@ FREE_MARGIN = 64 * 1024 * 1024
 MIN_BATTERY_PCT = 50
 MAX_FILES = 5000
 MAX_FILE_RESUMES = 50
+MAX_FILE_ATTEMPTS = 10  # turns of one file's stat / hash / write loop that end in a resumable FAILED with the link up
+LATCH_POLL_S = 0.25  # real seconds between two latch reads inside an upload (the steps between files read it every time)
+NO_WAIT_CODES = frozenset({"not_paired", "inert", "bad_key"})  # a console-answered FAILED that waiting cannot cure
 READ_CHUNK = 1 << 20
 LOSS_CODES = frozenset({"link_lost", "unreachable"})  # the command did not reach the console, or a read lost its reply
 RETRY_CODES = LOSS_CODES | RESUMABLE  # RESUMABLE: settled by the console as "target unchanged", the part file may be kept
@@ -111,6 +114,8 @@ def scan_tree(root_real: str, open_file: Callable[[str, str], tuple[int, os.stat
                 continue
             if os.path.islink(full):
                 problems.append(f"{rel}: is a symbolic link")
+            elif (why := denied_name(name)) is not None and (os.path.isdir(full) or os.path.isfile(full)):
+                problems.append(f"{rel}: a folder copy does not read {why}")  # the same names a single put refuses; not walked
             elif os.path.isdir(full):
                 folders.append(rel)
                 walk(full, rel + "/")
@@ -173,7 +178,8 @@ def check_hash_list(plan: TreePlan, listed: Mapping[str, str]) -> list[str]:
 
 
 def _norm(rel: str) -> str:
-    return rel.replace("\\", "/").lstrip("./") if rel.startswith("./") else rel.replace("\\", "/")
+    rel = rel.replace("\\", "/")
+    return rel[2:] if rel.startswith("./") else rel  # a prefix, not lstrip's character set: "./.hidden/x" keeps its dot
 
 
 def bad_names(plan: TreePlan, sd_folder: str, mac_refusal: Callable[[str], Settled | link.Settled | None]) -> list[str]:
@@ -218,7 +224,7 @@ class LinkTreeOps:
     """``TreeOps`` over one ``Link`` (its own, so the job outlives the tool call that started it)."""
 
     def __init__(self, lk: link.Link) -> None:
-        self.link = lk
+        self.link = lk  # no ``set_limit`` on purpose: every op here passes its own reconnect window (``PAUSE_S``), so the job never uses a default
         self.fs = FsOps(lk)
 
     def stat(self, path: str) -> Settled:
@@ -340,10 +346,13 @@ class TreeJob:
 
     def __init__(self, job_id: str, plan: TreePlan, sd_folder: str, ops: TreeOps, *, wall: Wall, grants: Sequence[str],
                  clock: Any = SYSTEM_CLOCK, on_unknown: Callable[[str], None] | None = None, report_dir: Path | None = None,
-                 pause_s: float = PAUSE_S, poll_s: float = POLL_S) -> None:
+                 pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None) -> None:
         self.job_id, self.plan, self.sd_folder, self.ops = job_id, plan, sd_folder, ops
         self.wall, self.grants, self.clock, self.on_unknown = wall, list(grants), clock, on_unknown
         self.report_dir, self.pause_s, self.poll_s = report_dir, pause_s, poll_s
+        self.latched = latched  # the gate's latch read: a latch means no more changes until a human has looked
+        self._latch_reason = ""
+        self._latch_polled = 0.0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.state, self.phase, self.code, self.message = "pending", "", "", ""
@@ -367,6 +376,27 @@ class TreeJob:
     def cancel(self) -> None:
         """Ask the job to stop at the next piece or step. The part file is kept; nothing on the card is removed."""
         self._stop.set()
+
+    def _halt(self) -> bool:
+        """True when the job must stop: cancelled, or the console is latched (read now). A latch sets the stop flag, so a write in
+        flight stops at its next piece and every wait ends."""
+        if self._stop.is_set():
+            return True
+        if self.latched is not None and (reason := self.latched()):
+            self._latch_reason = str(reason)
+            self._stop.set()
+            return True
+        return False
+
+    def _halt_piece(self) -> bool:
+        """``_halt`` for the upload's per-piece stop callback: the latch is read at most every ``LATCH_POLL_S`` real seconds."""
+        if self._stop.is_set():
+            return True
+        now = time.monotonic()
+        if now - self._latch_polled < LATCH_POLL_S:
+            return False
+        self._latch_polled = now
+        return self._halt()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -440,8 +470,9 @@ class TreeJob:
     def _file(self, item: TreeFile) -> bool:
         dest = f"{self.sd_folder}/{item.rel}"
         self._set(current=item.rel, cur_bytes=0)
+        attempts = 0
         while True:
-            if self._stop.is_set():
+            if self._halt():
                 return self._stopped()
             found = self._retry(lambda: self.ops.stat(dest))
             if found is None:
@@ -471,7 +502,7 @@ class TreeJob:
             self._last_pos = None
             with self._lock:
                 self.in_flight = dest
-            written = self.ops.write(dest, item, self._stop.is_set, self._progress)
+            written = self.ops.write(dest, item, self._halt_piece, self._progress)
             with self._lock:
                 self.in_flight = ""
             if written.kind is ResultKind.OK:
@@ -488,6 +519,10 @@ class TreeJob:
             if self._stop.is_set() and written.kind is ResultKind.FAILED:
                 return self._stopped()
             if written.kind is ResultKind.FAILED and written.code in RETRY_CODES:
+                attempts += 1
+                if attempts >= MAX_FILE_ATTEMPTS:  # the link is up and the console keeps giving the same answer: waiting cannot help
+                    return self._end("failed", written.code, f"the console kept answering {written.code} for {dest} "
+                                     f"({attempts} attempts): {written.message or written.code}")
                 with self._lock:
                     self.drops += 1
                 if not self._wait_link():
@@ -548,7 +583,7 @@ class TreeJob:
         """Run ``call`` until its answer is not a lost link. None: the job has ended (cancelled, paused, unknown, failed). A
         state-changing call (``changing`` names its path) that ends UNKNOWN ends the job UNKNOWN."""
         while True:
-            if self._stop.is_set():
+            if self._halt():
                 self._stopped()
                 return None
             with self._lock:
@@ -575,7 +610,7 @@ class TreeJob:
             self.paused_since = t0
         try:
             while True:
-                if self._stop.is_set():
+                if self._halt():
                     return self._stopped() and False
                 answer = self.ops.status()
                 if answer.kind is ResultKind.OK:
@@ -583,7 +618,7 @@ class TreeJob:
                     if fresh is not None:
                         self.grants = fresh
                     return True
-                if answer.kind is ResultKind.REFUSED:  # not paired, inert, a key gone: waiting will not help
+                if answer.kind is ResultKind.REFUSED or (answer.kind is ResultKind.FAILED and answer.code in NO_WAIT_CODES):  # not paired, inert, a key gone or changed: waiting will not help
                     return self._end("failed", answer.code, f"the link cannot be used: {answer.message}") and False
                 if self.clock.now() - t0 >= self.pause_s:
                     self._end("paused", "link_lost", f"paused, link lost: no connection for {self.pause_s / 60:g} minutes; "
@@ -608,6 +643,9 @@ class TreeJob:
         return False
 
     def _stopped(self) -> bool:
+        if self._latch_reason:
+            return self._end("cancelled", "latch_set", f"stopped after {self.files_done} of {len(self.plan.files)} files: the console is "
+                             f"latched ({self._latch_reason}); nothing more is sent. A human clears the latch, then call n3ds_tree_put again")
         return self._end("cancelled", "cancelled", f"cancelled after {self.files_done} of {len(self.plan.files)} files; "
                          "a part file is kept and nothing was removed")
 

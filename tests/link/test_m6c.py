@@ -20,7 +20,7 @@ from tests.link.test_m6b_fix import LOGS_POLICY, Tools, console_with
 from tests.link.test_routing import SCALE, anyio_backend, det, make  # noqa: F401 - fixtures
 from threeds_mcp.files import treejob
 from threeds_mcp.files.policy import Policy
-from threeds_mcp.files.tools import LinkFiles, build_file_tools, build_link_file_tools
+from threeds_mcp.files.tools import RM_MIN_STEP_S, RM_TREE_MAX, LinkFiles, build_file_tools, build_link_file_tools, remove_tree
 from threeds_mcp.files.treejob import (
     LinkTreeOps,
     TreeFile,
@@ -39,6 +39,8 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind, Settled
 from threeds_mcp.link.fsops import BytesSource, FileSource, FsOps
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
+from threeds_mcp.server.linkwatch import LinkWatch
+from threeds_mcp.server.wiring import Wiring
 from threeds_mcp.server.routing import RouteTable
 
 pytestmark = pytest.mark.anyio
@@ -110,6 +112,24 @@ class FakeSd:
         self.calls: list[tuple[str, str]] = []
         self.free_bytes = free
         self.events: list[str] = []
+        self.boot = 1  # the console's boot count; a reboot bumps it and empties the journal
+        self.journal: set[tuple[int, int]] = set()  # (boot, line) of the write ops the console still remembers
+        self.line = 0
+        self.settles: list[str] = []  # the answer of every settle of an op: "done", "unknown"
+        self.reboot_at_stat: dict[int, float] = {}
+        self.fail_write: tuple[str, str] | None = None  # (code, kind): every write answers it, the link staying up
+
+    def reboot(self, down_s: float) -> None:
+        """A real reboot: boot count +1, the journal gone, the link down for ``down_s``. The card (files, part files) stays."""
+        self.boot += 1
+        self.journal.clear()
+        self.down_until = self.clock.now() + down_s
+
+    def settle(self, op: tuple[int, int]) -> str:
+        """A settle asks about an op by (boot, line): an op of an older boot is ``unknown`` (the ring is gone, journal.c)."""
+        answer = "done" if op in self.journal else "unknown"
+        self.settles.append(answer)
+        return answer
 
     def _up(self) -> Settled | None:
         return lost() if self.clock.now() < self.down_until else None
@@ -118,6 +138,10 @@ class FakeSd:
         if (down := self._up()) is not None:
             return down
         self.stats += 1
+        if (cut := self.reboot_at_stat.pop(self.stats, None)) is not None:
+            self.reboot(cut)
+            self.events.append(f"reboot {cut:g}s at stat {self.stats}")
+            return lost()
         if (cut := self.cut_at_stat.pop(self.stats, None)) is not None:
             self.down_until = self.clock.now() + cut
             self.events.append(f"cut {cut:g}s at stat {self.stats}")
@@ -164,6 +188,11 @@ class FakeSd:
             return down
         self.writes_started[dest] += 1
         self.calls.append(("write", dest))
+        if self.fail_write is not None:
+            return Settled(ResultKind.FAILED, self.fail_write[0], self.fail_write[1], "the model keeps answering this")
+        self.line += 1
+        op = (self.boot, self.line)
+        self.journal.add(op)
         data = Path(file.src).read_bytes()
         start = self.parts.get(dest, 0)
         event = self.write_script.pop(dest, None)
@@ -178,6 +207,11 @@ class FakeSd:
                 self.events.append(f"{event[0]} at {dest}")
                 if event[0] == "unknown":
                     return Settled(ResultKind.UNKNOWN, "no_reconnect", "none", "the model lost the link in a write")
+                if event[0] == "reboot":  # the console restarts mid-write: the part file stays, the op is forgotten
+                    self.parts[dest] = pos
+                    self.reboot(event[1])
+                    assert self.settle(op) == "unknown"  # the old op cannot be settled; the next try decides from stat and hash alone
+                    return Settled(ResultKind.FAILED, "not_received", "console_reply")
                 if event[0] == "not_received":
                     self.parts[dest] = pos
                     self.down_until = self.clock.now() + event[1]
@@ -386,7 +420,8 @@ def test_the_big_run_with_cuts_a_stall_and_a_reboot_ends_hash_equal_and_sends_no
     sd.write_script[files[120]] = ("resume", 20)  # a 20 s stall: closed and resumed
     sd.write_script[files[150]] = ("not_received", 15)  # a write that ends FAILED: the job waits and continues
     sd.cut_at_stat[120] = 100  # a cut between two operations
-    sd.cut_at_stat[330] = 90  # the console reboots during the read-back proof
+    sd.write_script[files[100]] = ("reboot", 60)  # a real reboot inside a write: boot count +1, journal empty, old op unknown
+    sd.reboot_at_stat[330] = 90  # and another during the read-back proof
     started = clock.now()
     report = tmp_path / "run"
     report.mkdir()
@@ -394,10 +429,13 @@ def test_the_big_run_with_cuts_a_stall_and_a_reboot_ends_hash_equal_and_sends_no
     job.run()
     assert job.state == "done", job.snapshot()
     assert sd.files == source_files(plan)
-    assert max(sd.writes_started.values()) == 2 and [p for p, n in sd.writes_started.items() if n == 2] == [files[150]]  # only the FAILED one restarted
-    assert sd.sent == plan.total_bytes  # not one byte twice: the part file was continued
-    assert len(sd.events) == 5, sd.events
-    assert job.drops >= 4 and clock.now() - started >= 100 + 90 + 15 + 30 + 20
+    assert max(sd.writes_started.values()) == 2 and sorted(p for p, n in sd.writes_started.items() if n == 2) == sorted([files[100], files[150]])  # only the FAILED ones restarted
+    assert sd.sent == plan.total_bytes  # not one byte twice: the part files were continued, the missing bytes only
+    assert len(sd.events) == 6, sd.events
+    assert sd.boot == 3 and not sd.journal  # two reboots; the second came after the last write, so the journal is empty
+    assert sd.settles == ["unknown"]  # the old-boot op was asked once, and answered unknown ...
+    assert sd.writes_started[files[100]] == 2  # ... so the file was resumed from its stat and hash, not from that settle
+    assert job.drops >= 5 and clock.now() - started >= 100 + 90 + 60 + 15 + 30 + 20
     assert sd.grants_read >= 3  # the grants are read again after each link loss
     lines = json.loads((report / "tree-report.json").read_text())["lines"]
     assert len(lines) == 200 and all(line["match"] for line in lines)
@@ -698,8 +736,12 @@ class Rig:
         self.jobs = jobs or TreeJobs()
         specs = [*build_file_tools(stub, SimpleNamespace(cap_bytes=1000), put_sources=lambda: [str(tmp)], link_files=self.link_files),  # type: ignore[arg-type]
                  *build_link_file_tools(self.link_files, stub),
-                 *build_tree_tools(self.link_files, stub, jobs=self.jobs, put_sources=lambda: [str(tmp)])]  # type: ignore[arg-type]
+                 *build_tree_tools(self.link_files, stub, jobs=self.jobs, put_sources=lambda: [str(tmp)],  # type: ignore[arg-type]
+                                   latched=lambda: self.wiring.job_latched(), on_unknown=lambda reason: self.wiring.job_latch(reason))]
         self.rig = make_screen_rig(directory, extra_specs=specs)
+        self.gate = self.rig.harness.gate
+        self.wiring = Wiring(console=self.rig.rig.console, link=LinkWatch(), jobs=self.jobs)  # the real hooks, bound to the real gate
+        self.wiring.bind_gate(self.gate)
 
     async def text(self, tool, **kw):
         return await self.rig.text(tool, **kw)
@@ -828,3 +870,267 @@ async def test_job_status_and_cancel_on_unknown_and_running_jobs(rig_for, tmp_pa
     assert text.startswith("OK") and "will stop" in text and job._stop.is_set()
     job.state = "cancelled"
     assert "already ended" in await t.text("n3ds_job_cancel")
+
+
+# ---- the fix lane: B1 (the gate and the latch), B2 (the denylist), S1, S2 and the notes ----------------------------------------------
+def running_job(t, tmp_path) -> TreeJob:
+    """A job the registry sees as running (a model: nothing is sent); ``t.gate`` sees it through the wiring's probe."""
+    clock = FakeClock()
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 2)))
+    job = new_job(plan, FakeSd(clock), clock)
+    job.state = "running"
+    t.jobs._jobs["tree-test"], t.jobs._order = job, ["tree-test"]
+    return job
+
+
+async def test_b1_a_foreground_link_tool_during_a_job_is_refused_busy_and_sends_nothing(rig_for, tmp_path):
+    t = rig_for()
+    job = running_job(t, tmp_path)
+    for tool, args in (("n3ds_put", {"local": str(tmp_path / "src" / "d0"), "path": "/3ds-mcp/x.bin"}), ("n3ds_ls", {"path": "/3ds-mcp"}),
+                       ("n3ds_rm", {"path": "/3ds-mcp/x.bin"}), ("n3ds_rm", {"path": "/3ds-mcp/x", "recursive": True})):
+        text = await t.text(tool, **args)
+        assert text.startswith("REFUSED") and "busy" in text and "tree-test is running" in text, (tool, text)
+    assert not t.links  # not one connection was opened, so not one frame went out
+    assert (await t.text("n3ds_job_status")).startswith("OK")  # the job tools stay allowed
+    assert (await t.text("n3ds_job_cancel")).startswith("OK") and job._stop.is_set()
+    job.state = "cancelled"
+    assert not (await t.text("n3ds_ls", path="/3ds-mcp")).startswith("REFUSED busy")  # the job ended: the tool is let in again
+
+
+async def test_b1_a_running_job_counts_as_busy_for_the_lock_and_for_n3ds_release(rig_for, tmp_path):
+    t = rig_for()
+    gate = t.gate
+    assert gate.lock.acquire() is None  # this server holds the machine lock
+    assert not gate.busy
+    job = running_job(t, tmp_path)
+    assert gate.busy  # the job alone makes the gate busy
+    assert (await t.text("n3ds_release")).startswith("REFUSED") and gate.lock.holder() is not None
+    gate.lock._clock = lambda: gate.lock._last_used + 10 * 3600  # ten idle hours
+    assert gate.lock.release_if_idle(gate.busy) is False and gate.lock._fd is not None  # the idle release leaves the lock under a job
+    job.state = "done"
+    assert not gate.busy
+    assert gate.lock.release_if_idle(gate.busy) is True
+
+
+def latch_after(sd: FakeSd, files: list[str], index: int, latches: list[str]) -> None:
+    """A latch appears the moment file ``index`` is on the card."""
+    sd.after_write = lambda dest: latches.append("a human has not looked yet") if dest == files[index] else None
+
+
+def test_b1_a_latch_written_between_two_files_stops_the_job_with_no_more_frames(scanned):
+    plan, clock = scanned(6), FakeClock()
+    sd = FakeSd(clock)
+    files = [f"{ROOT}/{f.rel}" for f in plan.files]
+    latches: list[str] = []
+    latch_after(sd, files, 2, latches)  # file 3 lands, then the latch is written
+    job = new_job(plan, sd, clock, latched=lambda: latches[0] if latches else None)
+    job.run()
+    snap = job.snapshot()
+    assert snap["state"] == "cancelled" and snap["code"] == "latch_set" and "latched" in snap["message"], snap
+    assert sd.writes_started.total() == 3 and files[3] not in sd.writes_started  # no write frame for file 4
+    assert all(call[1] != files[3] for call in sd.calls)  # not even a stat of it
+    assert sd.closed == 1
+
+
+def test_b1_a_latch_that_is_already_set_stops_the_job_before_the_first_mkdir(scanned):
+    plan, clock = scanned(3), FakeClock()
+    sd = FakeSd(clock)
+    job = new_job(plan, sd, clock, latched=lambda: "latched earlier")
+    job.run()
+    assert job.state == "cancelled" and job.code == "latch_set" and not [c for c in sd.calls if c[0] in ("mkdir", "write")]
+
+
+def test_b1_a_latch_inside_an_upload_stops_it_at_the_next_piece(scanned, monkeypatch):
+    plan, clock = scanned(3), FakeClock()
+    sd = FakeSd(clock)
+    pieces = {"n": 0}
+
+    def latched():
+        pieces["n"] += 1
+        return "late latch" if pieces["n"] > 6 else None
+
+    monkeypatch.setattr(treejob, "LATCH_POLL_S", 0.0)  # read the latch at every piece
+    job = new_job(plan, sd, clock, latched=latched)
+    job.run()
+    assert job.state == "cancelled" and job.code == "latch_set" and sd.sent < plan.total_bytes
+
+
+async def test_b1_a_job_unknown_leaves_the_runs_latch_note_and_the_guards_latch(rig_for, tmp_path):
+    t = rig_for()
+    assert (await t.text("n3ds_job_status")).startswith("FAILED")  # a LOCAL tool: the gate has not seen the loop yet
+    await t.text("n3ds_ls", path="/3ds-mcp")  # a gated console tool: the gate keeps the event loop for job threads
+    import anyio.to_thread  # noqa: PLC0415
+
+    await anyio.to_thread.run_sync(t.wiring.job_latch, "folder copy tree-x: the write may have changed the card")
+    run, guard = t.rig.rig.console.run, t.rig.guard
+    assert any("tree-x" in note for note in run.latches), run.latches  # W2: PASS is refused after this
+    assert any("tree-x" in reason for reason in guard.latch_calls)  # the guard's own latch was asked first
+    assert t.rig.rig.console.context is not None
+
+
+def test_b1_a_job_unknown_without_an_event_loop_still_writes_the_pending_record_and_the_note(rig_for, isolated_env, tmp_path):
+    t = rig_for()
+    assert t.gate._token is None  # no gated call yet
+    t.wiring.job_latch("folder copy tree-y: lost")
+    assert t.rig.guard.pending == ["folder copy tree-y: lost"] and any("tree-y" in n for n in t.rig.rig.console.run.latches)
+
+
+def test_the_wiring_hooks_fail_closed_with_no_gate():
+    wiring = Wiring(console=None, link=LinkWatch())  # type: ignore[arg-type]
+    assert wiring.job_latched()  # no gate: it reads as latched
+    with pytest.raises(LookupError):
+        wiring.job_latch("x")
+
+
+def make_secret_tree(base: Path) -> Path:
+    root = make_tree(base, 2)
+    (root / ".env").write_text("TOKEN=not-a-real-token\n")
+    (root / "sub").mkdir()
+    (root / "sub" / "id_rsa").write_text("not a real key\n")
+    return root
+
+
+def test_b2_the_scan_refuses_the_names_a_single_put_refuses_and_lists_them_all(tmp_path):
+    root = make_secret_tree(tmp_path)
+    (root / ".ssh").mkdir()
+    (root / ".ssh" / "config").write_text("x")
+    plan, problems = scan_tree(os.path.realpath(root))
+    text = " | ".join(problems)
+    assert plan is None and ".env:" in text and "sub/id_rsa:" in text and ".ssh:" in text, problems
+    assert ".ssh/config" not in text  # a secret folder is named once, not walked
+
+
+def test_b2_open_tree_file_applies_the_put_denylist_to_the_real_name(tmp_path):
+    from threeds_mcp.files.local import open_tree_file  # noqa: PLC0415
+    from threeds_mcp.server.results import Refused  # noqa: PLC0415
+
+    root = make_secret_tree(tmp_path)
+    with pytest.raises(Refused, match="does not read"):
+        open_tree_file(os.path.realpath(root), os.path.realpath(root / ".env"))
+    fd, _ = open_tree_file(os.path.realpath(root), os.path.realpath(root / "d0" / "s0" / "f000.bin"))
+    os.close(fd)
+
+
+async def test_b2_tree_put_of_a_folder_with_a_dot_env_and_an_id_rsa_is_refused_naming_both_and_sends_nothing(rig_for, tmp_path, monkeypatch):
+    monkeypatch.setattr(treejob, "tree_problems", lambda status: [])
+    t = rig_for()
+    text = await t.text("n3ds_tree_put", local=str(make_secret_tree(tmp_path)), path="/3ds-mcp/tree-s")
+    assert text.startswith("REFUSED") and "bad_argument" in text and ".env" in text and "id_rsa" in text, text
+    assert not t.links and t.jobs.get(None) is None
+
+
+class RmOps:
+    """The three calls ``remove_tree`` makes, over a fake clock: every delete takes ``cost`` seconds."""
+
+    def __init__(self, entries: dict[str, list[tuple[str, bool]]], cost: float = 0.0, fail_on: int | None = None) -> None:
+        self.entries, self.cost, self.fail_on = entries, cost, fail_on
+        self.now = 0.0
+        self.deleted: list[str] = []
+        self.link = SimpleNamespace(clock=SimpleNamespace(now=lambda: self.now))
+
+    def stat(self, path, budget):
+        return ok(SimpleNamespace(is_dir=True))
+
+    def list(self, path, budget):
+        return ok([SimpleNamespace(name=n, is_dir=d, size=0, mtime=0) for n, d in self.entries.get(path, [])])
+
+    def delete(self, path, budget):
+        if self.fail_on is not None and len(self.deleted) == self.fail_on:
+            return Settled(ResultKind.FAILED, "io_error", "console_reply", "the card said no")
+        self.deleted.append(path)
+        self.now += self.cost
+        return ok()
+
+
+def rm_files(walls: list[str]) -> SimpleNamespace:
+    def wall(op, path, path2, grants):
+        walls.append(path)
+        return None
+
+    return SimpleNamespace(runner=SimpleNamespace(grants=SimpleNamespace(folders=["/3ds"])), wall=wall)
+
+
+def test_s1_a_recursive_rm_with_less_than_the_floor_left_stops_failed_with_the_count_not_unknown():
+    ops = RmOps({"/3ds/x": [(f"f{i}", False) for i in range(8)]}, cost=4.0)
+    result = remove_tree(rm_files([]), ops, "/3ds/x", 10.0)  # 10 s: two deletes (8 s), then 2 s < the 3 s floor
+    assert RM_MIN_STEP_S == 3.0
+    assert result.kind is ResultKind.FAILED and result.code == "budget_exhausted" and "after 2 of 9 deletes" in result.message, result
+    assert len(ops.deleted) == 2
+
+
+def test_s1_too_many_entries_is_refused_before_the_listing_is_walked_and_with_zero_deletes():
+    ops = RmOps({"/3ds/x": [(f"f{i}", False) for i in range(RM_TREE_MAX + 200)]})
+    walls: list[str] = []
+    result = remove_tree(rm_files(walls), ops, "/3ds/x", 30.0)
+    assert result.kind is ResultKind.REFUSED and result.code == "too_many" and not ops.deleted
+    assert len(walls) <= RM_TREE_MAX + 1  # the root and at most the cap: not all 500 names went through the wall
+
+
+def test_s1_a_delete_that_fails_half_way_is_failed_partial_with_the_count():
+    ops = RmOps({"/3ds/x": [(f"f{i}", False) for i in range(5)]}, fail_on=2)
+    result = remove_tree(rm_files([]), ops, "/3ds/x", 30.0)
+    assert result.kind is ResultKind.FAILED and result.code == "io_error" and "2 entries were deleted before it" in result.message, result
+    assert len(ops.deleted) == 2
+
+
+def test_s2_a_file_that_keeps_failing_resumable_with_the_link_up_ends_failed_after_the_cap(scanned):
+    plan, clock = scanned(3), FakeClock()
+    sd = FakeSd(clock)
+    sd.fail_write = ("not_in_place", "console_reply")
+    job = new_job(plan, sd, clock)
+    worker = threading.Thread(target=job.run, daemon=True)
+    worker.start()
+    worker.join(20)  # no pytest-timeout here: a hang is caught by the join, then the job is cancelled
+    hung = worker.is_alive()
+    job.cancel()
+    worker.join(5)
+    assert not hung, "the job loops forever on a resumable FAILED with the link up"
+    first = f"{ROOT}/{plan.files[0].rel}"
+    assert job.state == "failed" and job.code == "not_in_place" and "kept answering not_in_place" in job.message and first in job.message
+    assert sd.writes_started[first] == treejob.MAX_FILE_ATTEMPTS
+
+
+def test_n1_a_hash_list_with_dot_prefixes_keeps_hidden_names(tmp_path):
+    root = tmp_path / "h"
+    (root / ".hidden").mkdir(parents=True)
+    (root / ".hidden" / "x.bin").write_bytes(b"abc")
+    (root / "..a").write_bytes(b"d")
+    plan, problems = scan_tree(os.path.realpath(root))
+    assert plan is not None, problems
+    listed = {f"./{f.rel}": f.sha1 for f in plan.files}
+    assert check_hash_list(plan, listed) == []  # "./.hidden/x.bin" and "./..a" keep their dots
+    listed["./.hidden/x.bin"] = "0" * 40
+    assert ".hidden/x.bin: SHA-1 differs" in " ".join(check_hash_list(plan, listed))
+
+
+def test_n3_a_console_answered_not_paired_or_bad_key_ends_the_job_failed_at_once_not_after_ten_minutes(scanned):
+    for code in ("not_paired", "inert", "bad_key"):
+        plan, clock = scanned(4), FakeClock()
+        sd = FakeSd(clock)
+        sd.cut_at_stat[3] = 5.0
+        sd.status = lambda code=code: Settled(ResultKind.FAILED, code, "console_reply", "the console says no")  # type: ignore[method-assign]
+        started = clock.now()
+        job = new_job(plan, sd, clock)
+        job.run()
+        assert job.state == "failed" and job.code == code and clock.now() - started < 60, (code, job.snapshot())
+
+
+def test_n4_the_tool_text_says_the_report_needs_a_run(rig_for):
+    specs = build_tree_tools(rig_for().link_files, SimpleNamespace(), jobs=TreeJobs())  # type: ignore[arg-type]
+    assert "when a run is open" in next(sp for sp in specs if sp.name == "n3ds_tree_put").description
+
+
+async def test_n7_a_job_that_cannot_start_closes_its_link(rig_for, tmp_path, monkeypatch):
+    monkeypatch.setattr(treejob, "tree_problems", lambda status: [])
+    closed: list[int] = []
+    real_close = LinkTreeOps.close
+    monkeypatch.setattr(LinkTreeOps, "close", lambda self: (closed.append(1), real_close(self))[1])
+
+    class Boom(TreeJobs):
+        def start(self, job):
+            raise RuntimeError("no thread")
+
+    t = rig_for(jobs=Boom())
+    text = await t.text("n3ds_tree_put", local=str(make_tree(tmp_path, 2)), path="/3ds-mcp/tree-n7")
+    assert not text.startswith("OK"), text
+    assert closed == [1]

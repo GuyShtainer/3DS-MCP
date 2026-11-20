@@ -80,6 +80,18 @@ def _denied(parts: _Parts) -> str | None:
     return None
 
 
+def denied_name(name: str) -> str | None:
+    """Why a single file or folder ``name`` is a secret wherever it sits (``SECRET_NAMES``, and the one-component ``SECRET_HOMES``
+    such as ``.ssh`` or ``.gnupg``), or None. A folder copy checks every component below its root with this; ``_denied`` checks the
+    real path of each file."""
+    folded = _fold(name)
+    if folded in SECRET_NAMES:
+        return f"a name {name!r} (a secret)"
+    if any("/" not in home and folded == _fold(home) for home in SECRET_HOMES):
+        return f"a name {name!r} (a secret folder or file)"
+    return None
+
+
 def _allowed_roots(run_folder: Path | None, sources: Iterable[str]) -> list[_Parts]:
     roots = [_parts(run_folder)] if run_folder is not None else []
     roots += [_parts(os.path.expanduser(source)) for source in sources if source]
@@ -222,6 +234,9 @@ def open_tree_file(root_real: str, path: str) -> tuple[int, os.stat_result]:
         named = _fd_path(fd)
         if named is not None and not _under(_parts(named), root):
             raise _refuse(f"{os.path.basename(path)!r} resolves outside the folder; refused")
+        for real in (path, named):  # the put denylist on the file's real name, as ``read_local`` does
+            if real is not None and (why := _denied(_parts(real))) is not None:
+                raise _refuse(f"a folder copy does not read from {why}")
     except BaseException:
         os.close(fd)
         raise

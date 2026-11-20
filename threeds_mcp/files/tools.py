@@ -35,6 +35,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
+RM_MIN_STEP_S = 3.0  # a recursive rm starts no delete with less than this left (about one settle window): the end is FAILED partial, not a latch
 RM_TREE_MAX = 300  # entries one recursive rm walks (each is one settled delete inside the 30 s budget)
 LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vFile throughput)
@@ -80,15 +81,15 @@ def remove_tree(link_files: LinkFiles, ops: FsOps, root: str, budget_s: float) -
         if listing.kind is not link.ResultKind.OK:
             return listing
         for entry in listing.value:  # type: ignore[union-attr]
+            if len(order) + len(todo) >= RM_TREE_MAX:  # before the entry is appended or walked through the wall
+                return link._refused("too_many", f"{root} holds more than {RM_TREE_MAX} entries; remove it in parts")
             child = f"{folder}/{entry.name}"
             if (refusal := link_files.wall("delete", child, None, grants)) is not None:
                 return refusal
             (todo if entry.is_dir else order).append(child)
-        if len(order) + len(todo) > RM_TREE_MAX:
-            return link._refused("too_many", f"{root} holds more than {RM_TREE_MAX} entries; remove it in parts")
     for done_count, victim in enumerate(reversed(order)):
         left = budget_s - (clock.now() - started)
-        if left <= 0:
+        if left < RM_MIN_STEP_S:
             return link._failed("budget_exhausted", "partial", f"stopped after {done_count} of {len(order)} deletes: the tool's time ran out; call again")
         settled = ops.delete(victim, left)
         if settled.kind is link.ResultKind.FAILED and settled.code == "not_found":
