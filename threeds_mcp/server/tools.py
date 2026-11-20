@@ -125,7 +125,7 @@ def build_small_tools(
         return await _send_neutral(console, abort=False)
 
     async def n3ds_stop(session: GateSession) -> ToolResult:
-        """Abort whatever the guard is playing, then send neutral straight to the console."""
+        """Abort whatever the guard is playing, then send neutral straight to the console. It does not stop a running folder copy (n3ds_job_cancel does)."""
         return await _send_neutral(console, abort=True)
 
     async def n3ds_release() -> ToolResult:

@@ -521,8 +521,8 @@ class TreeJob:
             if written.kind is ResultKind.FAILED and written.code in RETRY_CODES:
                 attempts += 1
                 if attempts >= MAX_FILE_ATTEMPTS:  # the link is up and the console keeps giving the same answer: waiting cannot help
-                    return self._end("failed", written.code, f"the console kept answering {written.code} for {dest} "
-                                     f"({attempts} attempts): {written.message or written.code}")
+                    return self._end("failed", written.code, f"the write failed {attempts} times ({written.code}) for {dest}: "
+                                     f"{written.message or written.code}")
                 with self._lock:
                     self.drops += 1
                 if not self._wait_link():
@@ -637,9 +637,11 @@ class TreeJob:
 
     def _unknown(self, code: str, message: str) -> bool:
         reason = f"folder copy {self.job_id}: {message}"
-        self._end("unknown", code, message)
-        if self.on_unknown is not None:
-            self.on_unknown(reason)
+        try:  # latch first: until the latch is on disk or with the guard the job still counts as running (the gate refuses `busy`)
+            if self.on_unknown is not None:
+                self.on_unknown(reason)
+        finally:
+            self._end("unknown", code, message)
         return False
 
     def _stopped(self) -> bool:

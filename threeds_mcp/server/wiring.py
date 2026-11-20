@@ -104,15 +104,16 @@ class Wiring:
 
     def job_latch(self, reason: str) -> None:
         """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
-        if not self._gates:
-            raise LookupError("no gate yet")
+        if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
+            self.console.guard.latch_pending(reason)
+            return
         self._gates[0].latch_from_thread(reason)
 
     def in_flight(self) -> int:
         """The gate's count of console calls; raises ``LookupError`` before ``bind_gate`` (RunStore: PASS refused)."""
         if not self._gates:
             raise LookupError("no gate yet")
-        return int(self._gates[0].in_flight)
+        return int(self._gates[0].in_flight) + (1 if self.jobs.running() is not None else 0)  # a folder copy is a console call in flight
 
     def status_extras(self) -> dict[str, Any]:
         """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised."""

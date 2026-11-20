@@ -323,8 +323,9 @@ class Gate:
             try:
                 anyio.from_thread.run(self._latch_for_job, reason, token=token)
                 return
-            except RuntimeError as exc:  # the loop has stopped: fall through to the records, which need no loop
-                LOG.error("job latch could not reach the event loop: %r", exc)
+            except Exception as exc:  # noqa: BLE001 - a stopped loop, a cancelled task, a guard error: the latch must still land
+                LOG.error("job latch could not go through the event loop: %r", exc)
+        self._invalidate_context()
         self._write_pending(None, reason)
         self._note_run_latch(reason)
 

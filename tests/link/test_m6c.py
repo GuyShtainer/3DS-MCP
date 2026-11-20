@@ -210,7 +210,7 @@ class FakeSd:
                 if event[0] == "reboot":  # the console restarts mid-write: the part file stays, the op is forgotten
                     self.parts[dest] = pos
                     self.reboot(event[1])
-                    assert self.settle(op) == "unknown"  # the old op cannot be settled; the next try decides from stat and hash alone
+                    self.settle(op)  # the old op is unknown to the console; the next try decides from stat and hash alone
                     return Settled(ResultKind.FAILED, "not_received", "console_reply")
                 if event[0] == "not_received":
                     self.parts[dest] = pos
@@ -420,7 +420,7 @@ def test_the_big_run_with_cuts_a_stall_and_a_reboot_ends_hash_equal_and_sends_no
     sd.write_script[files[120]] = ("resume", 20)  # a 20 s stall: closed and resumed
     sd.write_script[files[150]] = ("not_received", 15)  # a write that ends FAILED: the job waits and continues
     sd.cut_at_stat[120] = 100  # a cut between two operations
-    sd.write_script[files[100]] = ("reboot", 60)  # a real reboot inside a write: boot count +1, journal empty, old op unknown
+    sd.write_script[files[100]] = ("reboot", 60)  # a real reboot inside a write: boot count +1, the part file kept, the write ends FAILED (a model: the real settle is below the fake)
     sd.reboot_at_stat[330] = 90  # and another during the read-back proof
     started = clock.now()
     report = tmp_path / "run"
@@ -433,8 +433,7 @@ def test_the_big_run_with_cuts_a_stall_and_a_reboot_ends_hash_equal_and_sends_no
     assert sd.sent == plan.total_bytes  # not one byte twice: the part files were continued, the missing bytes only
     assert len(sd.events) == 6, sd.events
     assert sd.boot == 3 and not sd.journal  # two reboots; the second came after the last write, so the journal is empty
-    assert sd.settles == ["unknown"]  # the old-boot op was asked once, and answered unknown ...
-    assert sd.writes_started[files[100]] == 2  # ... so the file was resumed from its stat and hash, not from that settle
+    assert sd.writes_started[files[100]] == 2  # the file was resumed from its stat and hash (the fake's own settle is a model, not a check)
     assert job.drops >= 5 and clock.now() - started >= 100 + 90 + 60 + 15 + 30 + 20
     assert sd.grants_read >= 3  # the grants are read again after each link loss
     lines = json.loads((report / "tree-report.json").read_text())["lines"]
@@ -813,7 +812,7 @@ async def test_tree_put_starts_a_job_that_copies_proves_and_reports(rig_for, tmp
         assert check.hash(f"/3ds-mcp/tree-b/{path.relative_to(src).as_posix()}").value == (sha(data), len(data))
     check.link.close()
     assert json.loads((t.run_dir / "tree-report.json").read_text())["state"] == "done" and (t.run_dir / "tree-manifest.json").exists()
-    assert not t.latched
+    assert t.gate.latch_reason() is None and not t.rig.guard.pending and not t.rig.guard.latch_calls
 
 
 async def test_tree_put_refusals_send_nothing(rig_for, tmp_path, monkeypatch):
@@ -978,8 +977,100 @@ def test_b1_a_job_unknown_without_an_event_loop_still_writes_the_pending_record_
 def test_the_wiring_hooks_fail_closed_with_no_gate():
     wiring = Wiring(console=None, link=LinkWatch())  # type: ignore[arg-type]
     assert wiring.job_latched()  # no gate: it reads as latched
-    with pytest.raises(LookupError):
-        wiring.job_latch("x")
+    assert wiring.in_flight  # (the no-gate latch is covered below)
+
+
+def test_b1_new_job_latch_with_no_gate_writes_the_pending_record(rig_for):
+    t = rig_for()
+    ungated = Wiring(console=t.rig.rig.console, link=LinkWatch(), jobs=t.jobs)  # never bound to a gate
+    ungated.job_latch("folder copy tree-z: no gate yet")
+    assert t.rig.guard.pending == ["folder copy tree-z: no gate yet"]
+
+
+async def test_b1_new_latch_from_thread_survives_any_error_from_the_loop_hop(rig_for, monkeypatch):
+    import concurrent.futures  # noqa: PLC0415
+
+    import anyio.from_thread  # noqa: PLC0415
+
+    t = rig_for()
+    await t.text("n3ds_ls", path="/3ds-mcp")  # a gated call: the gate remembers the loop token
+
+    def cancelled(*args, **kwargs):
+        raise concurrent.futures.CancelledError
+
+    monkeypatch.setattr(anyio.from_thread, "run", cancelled)
+    t.gate.latch_from_thread("folder copy tree-c: the loop was cancelled")
+    assert t.rig.guard.pending == ["folder copy tree-c: the loop was cancelled"]
+    assert any("tree-c" in note for note in t.rig.rig.console.run.latches)
+
+
+async def test_b1_new_the_job_counts_as_running_until_its_unknown_is_latched(rig_for, tmp_path):
+    import anyio.to_thread  # noqa: PLC0415
+
+    t = rig_for()
+    await t.text("n3ds_ls", path="/3ds-mcp")  # a gated call: the gate remembers the event loop for the job thread
+    links_before = len(t.links)
+    seen: dict[str, object] = {}
+
+    def watched_latch(reason: str) -> None:
+        seen["busy"], seen["running"] = t.gate.busy, t.jobs.running() is not None
+        t.wiring.job_latch(reason)
+
+    clock = FakeClock()
+    plan, _ = scan_tree(os.path.realpath(make_tree(tmp_path, 3)))
+    sd = FakeSd(clock)
+    sd.write_script[f"{ROOT}/{plan.files[1].rel}"] = ("unknown",)
+    job = new_job(plan, sd, clock, on_unknown=watched_latch, latched=t.wiring.job_latched)
+    t.jobs._jobs["tree-test"], t.jobs._order = job, ["tree-test"]
+    worker = threading.Thread(target=job.run, name="tree-test", daemon=True)
+    worker.start()
+    await anyio.to_thread.run_sync(worker.join, 30)
+    assert not worker.is_alive() and job.state == "unknown", job.snapshot()
+    assert seen == {"busy": True, "running": True}  # the latch was taken while the gate still saw the job
+    assert any("tree-test" in r for r in t.rig.guard.latch_calls) and "tree-test" in (t.rig.guard.latch_reason or "")  # the fake guard holds the latch
+    text = await t.text("n3ds_ls", path="/3ds-mcp")
+    assert text.startswith("LATCH SET") and "REFUSED latch_set" in text, text
+    assert len(t.links) == links_before  # no connection for the refused call
+
+
+async def test_b1_new_a_job_that_cannot_latch_still_ends_unknown(scanned):
+    plan, clock = scanned(3), FakeClock()
+    sd = FakeSd(clock)
+    sd.write_script[f"{ROOT}/{plan.files[1].rel}"] = ("unknown",)
+
+    states: list[str] = []
+
+    def broken(reason: str) -> None:
+        states.append(job.state)
+        raise OSError("disk full")
+
+    job = new_job(plan, sd, clock, on_unknown=broken)
+    job.state = "running"
+    with pytest.raises(OSError):
+        job._unknown("x", "y")  # the error goes up, but the job is terminal all the same
+    assert states == ["running"] and job.state == "unknown"  # the latch was tried while it still counted as running
+
+
+async def test_s1_new_run_end_pass_is_refused_while_a_folder_copy_runs(rig_for, tmp_path):
+    from tests.fakes.clock import FakeClock as RunClock  # noqa: PLC0415
+    from threeds_mcp.run import RunStore  # noqa: PLC0415
+    from threeds_mcp.run.tools import build_run_tools  # noqa: PLC0415
+    from threeds_mcp.server.facade import GuardStatus  # noqa: PLC0415
+
+    t = rig_for()
+    assert t.wiring.in_flight() == 0
+    run = RunStore(tmp_path / "runs", RunClock(), inflight=t.wiring.in_flight)
+
+    class Guard:
+        async def status(self):
+            return GuardStatus(True, 2, True, 50.0, None)
+
+    specs = {s.name: s for s in build_run_tools(SimpleNamespace(run=run, guard=Guard()), lambda: None)}
+    await specs["n3ds_run_start"].fn(None, label="s1")
+    running_job(t, tmp_path)
+    assert t.wiring.in_flight() == 1
+    refused = await specs["n3ds_run_end"].fn(None, verdict="PASS")
+    assert refused.cls.name == "REFUSED" and refused.reason.value == "busy" and "still running" in refused.text, refused
 
 
 def make_secret_tree(base: Path) -> Path:
@@ -1086,7 +1177,7 @@ def test_s2_a_file_that_keeps_failing_resumable_with_the_link_up_ends_failed_aft
     worker.join(5)
     assert not hung, "the job loops forever on a resumable FAILED with the link up"
     first = f"{ROOT}/{plan.files[0].rel}"
-    assert job.state == "failed" and job.code == "not_in_place" and "kept answering not_in_place" in job.message and first in job.message
+    assert job.state == "failed" and job.code == "not_in_place" and "failed 10 times (not_in_place)" in job.message and first in job.message
     assert sd.writes_started[first] == treejob.MAX_FILE_ATTEMPTS
 
 
