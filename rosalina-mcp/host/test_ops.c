@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/core/fsseq.h"
 #include "plat_mem.h"
 #include "testmac.h"
 
@@ -992,7 +993,7 @@ static int file_is(const char *path, const char *want)
     return plat_mem_get(path, b, sizeof b, &n) && n == strlen(want) && memcmp(b, want, n) == 0;
 }
 
-static void self_remove_cut(int old_off, long cut, int *finished)
+static void self_remove_cut(int old_off, long cut, int *finished, int *recovered, int *recovered_cancel)
 {
     uint8_t id[16];
     unsigned st;
@@ -1032,6 +1033,21 @@ static void self_remove_cut(int old_off, long cut, int *finished)
     if (st == JOP_NOT_SEEN) {
         expect(file_is(SELF_REMOVE_CXI, "module"), "no begin line: nothing changed");
     }
+    if (st == JOP_STARTED) { /* S5: the start-up recovery closes it by where the module is */
+        FsSeqReport rep;
+        int in_place = file_is(SELF_REMOVE_CXI, "module");
+        unsigned st2;
+        expect(fsseq_recover(&g_j2, 30u, &rep) == FSSEQ_OK && rep.found == 1u && rep.recovered == 1u && rep.failed == 0u,
+               "recovery closes the open SELF_REMOVE");
+        st2 = journal_query(&g_j2, id, NULL);
+        if (in_place) {
+            expect(st2 == JOP_CANCELLED && file_is(SELF_REMOVE_CXI, "module"), "cut before the rename: cancel (4), module in place");
+        } else {
+            expect(st2 == JOP_DONE_OK && file_is(SELF_REMOVE_OFF, "module"), "cut after the rename: done 0 (2)");
+        }
+        *recovered += 1;
+        *recovered_cancel += in_place ? 1 : 0;
+    }
 }
 
 static void test_self_remove_cuts(void)
@@ -1042,10 +1058,14 @@ static void test_self_remove_cuts(void)
         int finished = 0;
         int seen_both = 0;
         int seen_unmoved = 0;
+        int recovered = 0;
+        int rec_cancel = 0;
         for (cut = 0; cut < 60 && !finished; cut++) {
-            self_remove_cut(variant, cut, &finished);
+            self_remove_cut(variant, cut, &finished, &recovered, &rec_cancel);
             seen_unmoved |= !finished;
         }
+        expect(recovered > rec_cancel && rec_cancel > 0,
+               "S5: some cuts leave an open sequence that recovery cancels, and the cut after the rename gets done 0");
         seen_both = finished && seen_unmoved;
         expect(seen_both, "a cut at every file call: some leave the module in place, the first uncut run moves it");
         expect(cut >= 6, "the sequence has at least six numbered calls");
@@ -1100,6 +1120,7 @@ static void test_self_remove_cuts(void)
 
 int main(void)
 {
+    expect(strcmp(FSSEQ_SELF_REMOVE_CXI, SELF_REMOVE_CXI) == 0, "S5: fsseq's module path is cmd.h's");
     test_row_done_ok();
     test_row_done_error();
     test_row_cancelled();

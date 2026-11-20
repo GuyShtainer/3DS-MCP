@@ -185,6 +185,10 @@ void McpMem_Give(unsigned which)
             g_arena[which].dbg = false;
             if ((int)which == g_burst_which)
                 g_burst_which = -1;
+#ifdef MCP_TOOL_HOLD
+            if (which == MCP_ARENA_JOB)
+                g_held = false; /* N3: a kept job arena given by the worker was the hold's; the next toggle must take */
+#endif
         }
     }
     LightLock_Unlock(&g_lock);

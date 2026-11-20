@@ -426,14 +426,15 @@ static void note_line(const JournalLine *l, Scan *sc)
             return;
         }
     }
-    if (l->step != JSTEP_REPLACE && l->step != JSTEP_SWAP) {
+    int self_rm = strcmp(l->command, "SELF_REMOVE") == 0 && !is_end(l->step);
+    if (!self_rm && l->step != JSTEP_REPLACE && l->step != JSTEP_SWAP) {
         return;
     }
     if (l->step == JSTEP_REPLACE && !l->has_file) {
         sc->bad_lines++; /* no size and hash to compare with: acting on it could destroy a good part file */
         return;
     }
-    for (unsigned i = 0; i < MAX_PENDING; i++) { /* only the newest open sequence of a target may touch its files */
+    for (unsigned i = 0; i < MAX_PENDING && !self_rm; i++) { /* only the newest open sequence of a target may touch its files */
         if (g_pending[i].used && same_target(g_pending[i].target, l->target)) {
             g_pending[i].superseded = 1;
         }
@@ -482,6 +483,15 @@ static int collect(Scan *sc)
 
 #define MAX_ROUNDS 32u
 
+/* An interrupted SELF_REMOVE: the module still under its own name = the rename did not happen (cancel), else it did (done 0). */
+static int close_self_remove(Journal *j, const FsSeqOp *op, const char *target)
+{
+    if (exists(FSSEQ_SELF_REMOVE_CXI)) {
+        return close_line(j, op, JSTEP_CANCEL, target, 0, NULL);
+    }
+    return close_line(j, op, JSTEP_DONE, target, 0, NULL);
+}
+
 /* One round: runs the sequences the table holds. */
 static void run_round(Journal *j, uint32_t secs, FsSeqReport *rep)
 {
@@ -495,7 +505,9 @@ static void run_round(Journal *j, uint32_t secs, FsSeqReport *rep)
         op.secs = secs;
         rep->found++;
         int r;
-        if (g_pending[i].superseded) { /* a newer sequence owns the target (and the part file name): no file action */
+        if (strcmp(op.command, "SELF_REMOVE") == 0) { /* its target is "-": the module's own place decides */
+            r = close_self_remove(j, &op, g_pending[i].target);
+        } else if (g_pending[i].superseded) { /* a newer sequence owns the target (and the part file name): no file action */
             r = close_line(j, &op, JSTEP_DONE, g_pending[i].target, (uint8_t)FSSEQ_ERR_IO, NULL);
         } else {
             r = (g_pending[i].step == JSTEP_REPLACE) ? recover_file(j, &g_pending[i], &op, NULL)

@@ -90,6 +90,27 @@ int rng_expand(const uint8_t seed[SHA256_DIGEST_LEN], uint32_t *counter, uint8_t
     return 0;
 }
 
+int rng_rekey(uint8_t seed[SHA256_DIGEST_LEN], uint8_t tag, const void *data, size_t len)
+{
+    static const uint8_t label[5] = {'r', 'e', 'k', 'e', 'y'};
+    Sha256Ctx h;
+    uint8_t out[SHA256_DIGEST_LEN];
+    if (seed == NULL || data == NULL || len == 0u || len > RNG_INPUT_MAX) {
+        return -1;
+    }
+    sha256_init(&h);
+    (void)sha256_update(&h, label, sizeof label);
+    (void)sha256_update(&h, seed, SHA256_DIGEST_LEN);
+    (void)sha256_update(&h, &tag, 1u);
+    (void)sha256_update(&h, (const uint8_t *)data, len);
+    if (sha256_final(&h, out) != 0) {
+        return -1;
+    }
+    memcpy(seed, out, sizeof out);
+    memset(out, 0, sizeof out);
+    return 0;
+}
+
 int rng_jitter_plausible(const uint32_t *ticks, size_t n)
 {
     size_t differ = 0;

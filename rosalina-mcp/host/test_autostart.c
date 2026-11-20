@@ -110,6 +110,36 @@ static void marker(void)
     expect(auto_marker_due(0xFFFFFF00u, 0xFFFFFF80u, 0xFFFFFF80u + 9999u) == 0, "wrap-safe, not yet");
 }
 
+/* auto_marker_act: the 10 s count from READY, and the 120 s cap when READY never comes */
+static void marker_act_at(uint32_t c, const char *tag)
+{
+    char m[80];
+    (void)snprintf(m, sizeof m, "%s: READY never seen, KEEP at 10 s", tag);
+    expect(auto_marker_act(c, 0, c + 10000u) == AUTO_MARK_KEEP, m);
+    (void)snprintf(m, sizeof m, "%s: KEEP at 60 s", tag);
+    expect(auto_marker_act(c, 0, c + 60000u) == AUTO_MARK_KEEP, m);
+    (void)snprintf(m, sizeof m, "%s: KEEP at 119.999 s", tag);
+    expect(auto_marker_act(c, 0, c + 119999u) == AUTO_MARK_KEEP, m);
+    (void)snprintf(m, sizeof m, "%s: DELETE_CAP at 120 s", tag);
+    expect(auto_marker_act(c, 0, c + 120000u) == AUTO_MARK_DELETE_CAP, m);
+    (void)snprintf(m, sizeof m, "%s: READY at 30 s, KEEP at 39.999 s", tag);
+    expect(auto_marker_act(c, c + 30000u, c + 39999u) == AUTO_MARK_KEEP, m);
+    (void)snprintf(m, sizeof m, "%s: READY at 30 s, DELETE_UP at 40 s", tag);
+    expect(auto_marker_act(c, c + 30000u, c + 40000u) == AUTO_MARK_DELETE_UP, m);
+    (void)snprintf(m, sizeof m, "%s: READY before the create counts from the create", tag);
+    expect(auto_marker_act(c + 5000u, c + 1000u, c + 14999u) == AUTO_MARK_KEEP &&
+           auto_marker_act(c + 5000u, c + 1000u, c + 15000u) == AUTO_MARK_DELETE_UP, m);
+    (void)snprintf(m, sizeof m, "%s: READY up, the cap does not apply (KEEP at 119 s, no early delete)", tag);
+    expect(auto_marker_act(c, c + 115000u, c + 119000u) == AUTO_MARK_KEEP, m);
+}
+
+static void marker_act(void)
+{
+    marker_act_at(1000u, "plain");
+    marker_act_at(0xFFFFFF00u, "wrap");
+    marker_act_at(0xFFFF0000u, "wrap2");
+}
+
 static void cfg(void)
 {
     McpIni c;
@@ -145,18 +175,21 @@ static void cfg(void)
 static void bootlog(void)
 {
     char b[96];
-    size_t n = bootlog_step(b, sizeof b, 1234u, "delay_done ly", 1u, 0);
-    expect(n == strlen("t=1234 delay_done ly 1\n") && memcmp(b, "t=1234 delay_done ly 1\n", n) == 0, "decimal line");
-    n = bootlog_step(b, sizeof b, 0u, "net_start", 0xC8A04002u, 1);
-    expect(n == strlen("t=0 net_start 0xc8a04002\n") && memcmp(b, "t=0 net_start 0xc8a04002\n", n) == 0, "hex line");
-    n = bootlog_step(b, sizeof b, 4294967295u, "x", 4294967295u, 0);
-    expect(n == strlen("t=4294967295 x 4294967295\n"), "the largest numbers fit in 80 bytes");
-    expect(bootlog_step(b, 79, 1, "a", 1, 0) == 0, "cap under 80 refused");
-    expect(bootlog_step(b, sizeof b, 1, "", 1, 0) == 0, "empty name refused");
-    expect(bootlog_step(b, sizeof b, 1, "a\nb", 1, 0) == 0, "a name with a line end refused");
-    expect(bootlog_step(b, sizeof b, 1, "0123456789012345678901234567890123456789", 1, 0) != 0, "40 characters fit");
-    expect(bootlog_step(b, sizeof b, 1, "01234567890123456789012345678901234567890", 1, 0) == 0, "41 characters refused");
-    expect(bootlog_step(NULL, sizeof b, 1, "a", 1, 0) == 0 && bootlog_step(b, sizeof b, 1, NULL, 1, 0) == 0, "NULL refused");
+    size_t n = bootlog_step(b, sizeof b, 7u, 1234u, "delay_done ly", 1u, 0);
+    expect(n == strlen("b=7 t=1234 delay_done ly 1\n") && memcmp(b, "b=7 t=1234 delay_done ly 1\n", n) == 0, "decimal line with the boot count");
+    n = bootlog_step(b, sizeof b, 0u, 0u, "net_start", 0xC8A04002u, 1);
+    expect(n == strlen("b=0 t=0 net_start 0xc8a04002\n") && memcmp(b, "b=0 t=0 net_start 0xc8a04002\n", n) == 0, "hex line");
+    n = bootlog_step(b, sizeof b, 4294967295u, 4294967295u, "x", 4294967295u, 0);
+    expect(n == strlen("b=4294967295 t=4294967295 x 4294967295\n"), "the largest numbers fit");
+    n = bootlog_step(b, sizeof b, 4294967295u, 4294967295u, "0123456789012345678901234567890123456789", 0xFFFFFFFFu, 1);
+    expect(n == strlen("b=4294967295 t=4294967295 0123456789012345678901234567890123456789 0xffffffff\n") && n <= 96u,
+           "the widest line fits 96");
+    expect(bootlog_step(b, 95, 1, 1, "a", 1, 0) == 0, "cap under 96 refused");
+    expect(bootlog_step(b, sizeof b, 1, 1, "", 1, 0) == 0, "empty name refused");
+    expect(bootlog_step(b, sizeof b, 1, 1, "a\nb", 1, 0) == 0, "a name with a line end refused");
+    expect(bootlog_step(b, sizeof b, 1, 1, "0123456789012345678901234567890123456789", 1, 0) != 0, "40 characters fit");
+    expect(bootlog_step(b, sizeof b, 1, 1, "01234567890123456789012345678901234567890", 1, 0) == 0, "41 characters refused");
+    expect(bootlog_step(NULL, sizeof b, 1, 1, "a", 1, 0) == 0 && bootlog_step(b, sizeof b, 1, 1, NULL, 1, 0) == 0, "NULL refused");
 }
 
 static int seed_of(const uint8_t *pool, uint32_t tick, uint8_t seed[32])
@@ -202,6 +235,19 @@ static void fallback(void)
     for (unsigned i = 0; i < 64u; i++) {
         ticks[i] = 1000u + i * 37u;
     }
+    {
+        uint8_t k1[32], k2[32], k3[32], keep[32];
+        expect(rng_begin(&m, NULL) == 0 && rng_add(&m, 1, "a", 1) == 0 && rng_seed(&m, k1) == 0, "rekey: a seed");
+        memcpy(k2, k1, 32);
+        memcpy(k3, k1, 32);
+        expect(rng_rekey(k1, 7, "key", 3) == 0 && memcmp(k1, k2, 32) != 0, "rekey: the seed changes");
+        expect(rng_rekey(k2, 7, "key", 3) == 0 && memcmp(k1, k2, 32) == 0, "rekey: the same inputs give the same seed");
+        expect(rng_rekey(k3, 8, "key", 3) == 0 && memcmp(k3, k1, 32) != 0, "rekey: another tag, another seed");
+        memcpy(keep, k1, 32);
+        expect(rng_rekey(k1, 7, "key", 0) == -1 && rng_rekey(k1, 7, NULL, 3) == -1 && rng_rekey(NULL, 7, "key", 3) == -1 &&
+                   memcmp(k1, keep, 32) == 0,
+               "rekey: len 0 or NULL refused, the seed unchanged");
+    }
     expect(rng_jitter_plausible(ticks, 64) == 1, "moving readings are plausible");
     for (unsigned i = 0; i < 64u; i++) {
         ticks[i] = 77u;
@@ -216,6 +262,7 @@ int main(void)
     selfcheck();
     decide();
     marker();
+    marker_act();
     cfg();
     bootlog();
     fallback();

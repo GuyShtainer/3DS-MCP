@@ -92,6 +92,14 @@ int auto_marker_due(uint32_t created_ms, uint32_t up_ms, uint32_t now_ms)
     return (uint32_t)(now_ms - base) >= AUTO_MARKER_HOLD_MS;
 }
 
+AutoMarkAct auto_marker_act(uint32_t created_ms, uint32_t up_ms, uint32_t now_ms)
+{
+    if (up_ms != 0u) {
+        return auto_marker_due(created_ms, up_ms, now_ms) ? AUTO_MARK_DELETE_UP : AUTO_MARK_KEEP;
+    }
+    return (uint32_t)(now_ms - created_ms) >= AUTO_MARKER_CAP_MS ? AUTO_MARK_DELETE_CAP : AUTO_MARK_KEEP;
+}
+
 static size_t put_num(char *out, size_t at, size_t cap, uint32_t v, int hex)
 {
     char tmp[11];
@@ -118,7 +126,7 @@ static size_t put_num(char *out, size_t at, size_t cap, uint32_t v, int hex)
     return at;
 }
 
-size_t bootlog_step(char *out, size_t cap, uint32_t t_ms, const char *name, uint32_t value, int hex)
+size_t bootlog_step(char *out, size_t cap, uint32_t boot, uint32_t t_ms, const char *name, uint32_t value, int hex)
 {
     size_t at = 0;
     size_t nn;
@@ -126,7 +134,7 @@ size_t bootlog_step(char *out, size_t cap, uint32_t t_ms, const char *name, uint
         return 0;
     }
     nn = strlen(name);
-    if (nn == 0u || nn > 40u || cap < 80u) {
+    if (nn == 0u || nn > 40u || cap < 96u) {
         return 0;
     }
     for (size_t i = 0; i < nn; i++) {
@@ -134,6 +142,13 @@ size_t bootlog_step(char *out, size_t cap, uint32_t t_ms, const char *name, uint
             return 0;
         }
     }
+    out[at++] = 'b';
+    out[at++] = '=';
+    at = put_num(out, at, cap, boot, 0);
+    if (at == 0u || at + 3u > cap) {
+        return 0;
+    }
+    out[at++] = ' ';
     out[at++] = 't';
     out[at++] = '=';
     at = put_num(out, at, cap, t_ms, 0);

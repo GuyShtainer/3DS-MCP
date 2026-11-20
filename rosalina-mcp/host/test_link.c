@@ -1078,7 +1078,8 @@ static void test_sleep_late_wake(void)
 }
 
 /* M2-2 S2: step 4 is the real recheck. A hold that appears between SE_QUERY (step 1) and SE_STEP4 denies and arms the 10 s window of
- * step 4a; with no hold the same sequence allows. Passing the hold as 0 at SE_STEP4 (the old glue call) fails the first check. */
+ * step 4a; with no hold the same sequence allows. The sim computes the hold itself at every event, so this proves the core rule
+ * (on_step4 denies on a hold); that the glue's hold_now() passes the real hold at SE_STEP4 is proven only at H1b-4. */
 static void test_sleep_step4_hold(void)
 {
     Sim m;

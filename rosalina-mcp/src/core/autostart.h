@@ -15,6 +15,7 @@
 #define AUTO_KEY_Y 0x800u
 #define AUTO_DELAY_MS 5000u        /* PLAN 4.1 step 2 */
 #define AUTO_MARKER_HOLD_MS 10000u /* PLAN 3.3 E2 */
+#define AUTO_MARKER_CAP_MS 120000u /* no READY in this long: the marker goes anyway (no Wi-Fi is not a crash) */
 
 /* ---- the 5 s start delay with the pad read the whole time (E3) ---- */
 typedef struct {
@@ -72,9 +73,14 @@ void auto_cfg(const McpIni *cfg, uint32_t floor_min_bytes, AutoCfg *out);
  * up (up_ms, 0 = not up yet), so a slow SD cannot shorten the 10 s. Wrap-safe. */
 int auto_marker_due(uint32_t created_ms, uint32_t up_ms, uint32_t now_ms);
 
+typedef enum { AUTO_MARK_KEEP = 0, AUTO_MARK_DELETE_UP, AUTO_MARK_DELETE_CAP } AutoMarkAct;
+/* up_ms != 0 and auto_marker_due: DELETE_UP. up_ms == 0 and AUTO_MARKER_CAP_MS since created_ms: DELETE_CAP. Else KEEP. Wrap-safe. */
+AutoMarkAct auto_marker_act(uint32_t created_ms, uint32_t up_ms, uint32_t now_ms);
+
 /* ---- boot.log ---- */
-/* "t=<ms> <name> <value>\n" with value in decimal (hex = 0) or "0x<hex>" (hex = 1). name: 1 to 40 characters of 0x21..0x7E
- * or space. Returns the length written (no NUL), or 0 when the arguments are bad or cap is too small (cap >= 80 is enough). */
-size_t bootlog_step(char *out, size_t cap, uint32_t t_ms, const char *name, uint32_t value, int hex);
+/* "b=<boot> t=<ms> <name> <value>\n" with value in decimal (hex = 0) or "0x<hex>" (hex = 1). name: 1 to 40 characters of
+ * 0x21..0x7E or space. Returns the length written (no NUL), or 0 when the arguments are bad or cap is too small (cap >= 96
+ * is enough). */
+size_t bootlog_step(char *out, size_t cap, uint32_t boot, uint32_t t_ms, const char *name, uint32_t value, int hex);
 
 #endif
