@@ -52,6 +52,12 @@ void McpStream_Detach(CmdCtx *c)
         svcSleepThread(50000000ll);
 }
 
+/* The network is back (after a park or a Wi-Fi loss): the encoder may run again. */
+void McpStream_Resume(void)
+{
+    g_live = 1;
+}
+
 int McpStream_Core(void)
 {
     return g_core;

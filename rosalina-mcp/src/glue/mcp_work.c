@@ -211,6 +211,7 @@ static bool start_link(bool from_page)
 #ifdef MCP_DEBUG
     g_cmd.burst_take = McpMem_BurstTake; /* SELFTEST 9 (a release build leaves them NULL: UNSUPPORTED until the burst tool) */
     g_cmd.burst_give = McpMem_BurstGive;
+    g_cmd.selftest_glue = McpPlat_RunSelftestGlue; /* SELFTEST 4 wireless_off N (PLAN 4.6); debug builds only, a release build answers UNSUPPORTED */
 #endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
@@ -242,6 +243,11 @@ void McpWork_ThreadMain(void)
         if (McpMain_StopRequested())
             break;
         McpMain_MarkerTick();
+        McpMain_SleepTick();
+        McpPlat_WorkTick();
+        McpMain_ServeRequests();
+        if (g_started && !McpNet_Running())
+            g_started = false; /* the page turned the link off (or mcp_net ended on low memory): no worker steps without a net */
 #ifdef MCP_DEBUG
         if (!plat_menu_is_open() && McpMain_TakeHoldRequest())
             (void)McpMem_DebugHoldToggle();

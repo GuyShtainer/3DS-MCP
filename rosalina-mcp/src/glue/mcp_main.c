@@ -29,6 +29,10 @@
 #include "session.h"
 #include "plat.h"
 #include "ini.h"
+#include "page.h"
+#include "fsseq.h"
+#include "netctl.h"
+#include "lists.h"
 
 extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is on */
 
@@ -39,7 +43,10 @@ extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is o
 #define PAD_KEYS 0xFFFu           /* HID_PAD (menu.h) reads the register: no hidInit needed; the 12 pad keys */
 #define WAIT_POLLS_MAX 1200u      /* 5 min of 250 ms: HOME never came up, so no autostart (rule 2: a bound) */
 #define INI_PATH "/luma/mcp/mcp.ini"
+#define GRANTS_PATH "/luma/mcp/grants.txt"
 #define MARKER_PATH "/3ds-mcp/link/starting"
+#define SLEEP_WAIT_MS 300u         /* PLAN 4.5 step 2: the handler waits at most this long for mcp_net */
+#define ALLOWED_FALLBACK_MS 60000u /* PLAN 4.5 step 5: a wake notification that never came: the link starts again after this long */
 #define BASE_VERSION (((u32)MCP_LUMA_MAJOR << 24) | ((u32)MCP_LUMA_MINOR << 16)) /* SYSTEM_VERSION(13, 4, 0) */
 #define BASE_COMMIT (((u32)MCP_LUMA_COMMIT0 << 24) | ((u32)MCP_LUMA_COMMIT1 << 16) | ((u32)MCP_LUMA_COMMIT2 << 8) | MCP_LUMA_COMMIT3)
 
@@ -54,7 +61,11 @@ static volatile u32 g_code;
 static volatile u32 g_clients;
 static volatile u32 g_inert;       /* AutoSelf: 0 = fine; set once in Mcp_Init, never cleared */
 static volatile u32 g_denied;      /* PTMNOTIFID_SLEEP_DENIED notifications seen */
-static McpIni g_ini;
+static McpIni g_ini;               /* mcp_work writes it (under plat_lock); the page reads a copy */
+static GrantList g_grants;         /* the folders read from grants.txt at start-up (read-only here; the file layer owns changes, M6a) */
+static volatile u32 g_req;         /* MCP_REQ_* bits, set by the page (atomic), taken by mcp_work */
+static SleepState g_sleep;         /* PLAN 4.5; guarded by plat_lock */
+static volatile u32 g_allowed_ms;  /* when the handler last answered "allow" (0 = never) */
 static AutoCfg g_cfg;
 static u8 g_ini_buf[INI_MAX_FILE + 1u];
 static bool g_marker_on;           /* mcp_work only */
@@ -165,20 +176,111 @@ Result Mcp_SaveSettingsGate(void)
     return g_inert == 0u ? 0 : MAKERESULT(RL_PERMANENT, RS_NOTSUPPORTED, RM_APPLICATION, RD_NOT_AUTHORIZED);
 }
 
-/* Patch P4, PLAN 4.5. Stock Rosalina denies every sleep query while miniSocEnabled (input, the debugger or any socket user).
- * This build keeps that rule exactly: the teardown handshake (steps 2 to 5: wake mcp_net, close the link's sockets, reply
- * "allow" only once miniSocEnabled is false) needs mcp_net's side, which arrives with M2-2. Until then a running link denies
- * sleep as in stock, and an inert, off or paused fork is stock. The core's hold-reason function and the state machine
- * (link_hold_mask, sleep_step) are the M2-2 handler's input; this handler runs on Rosalina's main thread and touches no file. */
-void Mcp_OnSleepQuery(void)
+/* Patch P4, PLAN 4.5. Stock Rosalina denies every sleep query while miniSocEnabled. This build keeps that rule for input and
+ * the debugger and for the link's own hold reasons (link_hold_mask), and otherwise tears the link's sockets down within 300 ms
+ * so a closed lid can sleep: step 1 here, step 2 and 3 on mcp_net (McpNet_Suspend), step 4 here. The machine itself is
+ * sleep_step in session.c; this file feeds it the events and acts on its answers. An inert, off or paused fork has no soc in
+ * use, so the machine answers "allow" exactly as stock does. */
+static u32 hold_now(void)
 {
-    PTMSYSM_ReplyToSleepQuery(miniSocEnabled);
+    u32 m;
+    plat_lock();
+    m = link_hold_mask(&McpWork_Cmd()->link, plat_now_ms(), (inputRedirectionEnabled || gdbServer.super.running) ? 1 : 0);
+    plat_unlock();
+    return m;
 }
 
-/* Patch P4: PTMNOTIFID_SLEEP_DENIED. Counted only (row H1b-4 records whether the notification came); step 4a's restart is M2-2. */
+static SleepOut sleep_run(SleepEvent ev, u32 hold)
+{
+    SleepIn in;
+    SleepOut out;
+    in.ev = ev;
+    in.now_ms = plat_now_ms();
+    in.hold_mask = hold;
+    in.soc_enabled = miniSocEnabled ? 1 : 0;
+    plat_lock();
+    if (sleep_step(&g_sleep, &in, &out) != 0)
+    {
+        out.reply = SR_NONE;
+        out.actions = 0;
+    }
+    plat_unlock();
+    return out;
+}
+
+static void sleep_act(const SleepOut *out)
+{
+    if ((out->actions & SLA_START_LINK) != 0u)
+        McpNet_Resume(NCR_SLEEP); /* steps 4a and 5: the link starts again (floor check, miniSocInit, listen) */
+}
+
+void Mcp_OnSleepQuery(void)
+{
+    SleepOut out;
+    if (g_inert != 0u || !g_work_made)
+    {
+        PTMSYSM_ReplyToSleepQuery(miniSocEnabled);
+        return;
+    }
+    out = sleep_run(SE_QUERY, hold_now());
+    if ((out.actions & SLA_SIGNAL_NET) != 0u)
+    {
+        out = sleep_run(SE_NET_WOKE, hold_now()); /* step 3's check: a job that began since step 1 keeps the link up */
+        if ((out.actions & SLA_TEARDOWN) != 0u)
+        {
+            McpNet_Suspend(NCR_SLEEP, 0u);
+            (void)McpNet_WaitParked(SLEEP_WAIT_MS);
+        }
+        else if ((out.actions & SLA_STAY_UP) != 0u)
+        {
+            McpNet_Resume(NCR_SLEEP);
+        }
+        out = sleep_run(SE_STEP4, 0u);
+    }
+    if (out.reply == SR_ALLOW)
+        g_allowed_ms = plat_now_ms() | 1u;
+    sleep_act(&out);
+    PTMSYSM_ReplyToSleepQuery(out.reply != SR_ALLOW); /* anything but a clear "allow" denies */
+}
+
+/* Patch P4: PTMNOTIFID_SLEEP_DENIED: step 4a. Counted too (row H1b-4 records whether the notification came). */
 void Mcp_OnSleepDenied(void)
 {
+    SleepOut out;
     g_denied++;
+    if (g_inert != 0u || !g_work_made)
+        return;
+    out = sleep_run(SE_DENIED, 0u);
+    sleep_act(&out);
+}
+
+/* Patch P4 (the third call of that patch): PTMNOTIFID_FULLY_AWAKE: step 5. */
+void Mcp_OnWake(void)
+{
+    SleepOut out;
+    if (g_inert != 0u || !g_work_made)
+        return;
+    g_allowed_ms = 0u;
+    out = sleep_run(SE_WAKE, 0u);
+    sleep_act(&out);
+}
+
+/* mcp_work, every pass: the 10 s timer of step 4a. And the wake fallback: an "allow" followed by 60 s of this thread running
+ * means the system did not sleep, or the wake notification was missed; either way the link starts again. */
+void McpMain_SleepTick(void)
+{
+    SleepOut out;
+    u32 t = g_allowed_ms;
+    if (g_inert != 0u)
+        return;
+    out = sleep_run(SE_TICK, 0u);
+    sleep_act(&out);
+    if (t != 0u && (u32)(plat_now_ms() - t) >= ALLOWED_FALLBACK_MS)
+    {
+        g_allowed_ms = 0u;
+        out = sleep_run(SE_WAKE, 0u);
+        sleep_act(&out);
+    }
 }
 
 u32 McpMain_SleepDeniedCount(void)
@@ -202,6 +304,7 @@ void Mcp_Init(void)
     if (g_inert != 0u)
     {
         McpMain_SetState(MCP_LINK_INERT, g_inert); /* no thread, no event, no lock: no MCP service runs */
+        McpPage_SetInert(McpMain_InertWord());
         return;
     }
     McpMain_SetState(MCP_LINK_STARTING, 0); /* until McpMain_Boot has decided */
@@ -273,25 +376,29 @@ static bool start_delay(int *ly_seen)
  * or not strict = damaged (everything off). Returns the outcome. */
 static IniOutcome load_ini(void)
 {
+    McpIni cur;
     PlatFile f;
     size_t got = 0;
     int rc = plat_fs_open(INI_PATH, PLAT_O_READ, &f);
     IniOutcome o;
     if (rc == PLAT_E_NOENT)
     {
-        o = ini_load(NULL, 0, 0, &g_ini);
+        o = ini_load(NULL, 0, 0, &cur);
     }
     else if (rc != PLAT_OK)
     {
-        o = ini_load(NULL, 0, 1, &g_ini); /* there but unreadable: damaged */
+        o = ini_load(NULL, 0, 1, &cur); /* there but unreadable: damaged */
     }
     else
     {
         int rr = plat_fs_read(f, 0, g_ini_buf, sizeof g_ini_buf, &got);
         (void)plat_fs_close(f);
-        o = (rr == PLAT_OK) ? ini_load(g_ini_buf, got, 1, &g_ini) : ini_load(NULL, 0, 1, &g_ini);
+        o = (rr == PLAT_OK) ? ini_load(g_ini_buf, got, 1, &cur) : ini_load(NULL, 0, 1, &cur);
     }
-    auto_cfg(&g_ini, MCP_FLOOR_DEFAULT, &g_cfg);
+    plat_lock();
+    g_ini = cur;
+    plat_unlock();
+    auto_cfg(&cur, MCP_FLOOR_DEFAULT, &g_cfg);
     return o;
 }
 
@@ -324,12 +431,59 @@ static McpLinkState state_for(AutoWhy why)
     }
 }
 
+static int ini_valid(const uint8_t *d, size_t n)
+{
+    McpIni t;
+    return ini_load(d, n, 1, &t) == INI_WHOLE ? 0 : -1;
+}
+
+static int grants_valid(const uint8_t *d, size_t n)
+{
+    static GrantList t; /* mcp_work only; 4 KB kept off the stack */
+    return grants_parse(d, n, &t) == 0 ? 0 : -1;
+}
+
+/* A write of mcp.ini or grants.txt that a power cut stopped: adopt the whole temp file, or drop it (fsseq.h). The page's
+ * saves go through fsseq_list_replace, so a cut leaves one of the two. */
+static void recover_lists(void)
+{
+    int a = fsseq_list_recover(INI_PATH, "end = 1", ini_valid, g_ini_buf, sizeof g_ini_buf);
+    static uint8_t gbuf[LISTS_GRANTS_FILE_MAX + 1u];
+    int b = fsseq_list_recover(GRANTS_PATH, "end = 1", grants_valid, gbuf, sizeof gbuf);
+    McpBoot_Log("ini_recover", (u32)a, true);
+    McpBoot_Log("grants_recover", (u32)b, true);
+}
+
+/* grants.txt into g_grants for the page's folder list (the file layer, M6a, loads its own copy through cmd_fs_grants_load).
+ * Missing or damaged = an empty list. */
+static void load_grants(void)
+{
+    static uint8_t gbuf[LISTS_GRANTS_FILE_MAX + 1u];
+    static GrantList t;
+    PlatFile f;
+    size_t got = 0;
+    memset(&t, 0, sizeof t);
+    if (plat_fs_open(GRANTS_PATH, PLAT_O_READ, &f) == PLAT_OK)
+    {
+        int rr = plat_fs_read(f, 0, gbuf, sizeof gbuf, &got);
+        (void)plat_fs_close(f);
+        if (rr != PLAT_OK || grants_parse(gbuf, got, &t) != 0)
+            memset(&t, 0, sizeof t);
+    }
+    plat_lock();
+    g_grants = t;
+    plat_unlock();
+}
+
 /* Steps 3 and 4: read mcp.ini, apply the escape order, write the marker. */
 static bool decide_and_mark(int ly_seen)
 {
     AutoIn in;
     AutoWhy why;
-    IniOutcome o = load_ini();
+    IniOutcome o;
+    recover_lists();
+    o = load_ini();
+    load_grants();
     int rc;
     PlatFile f;
     memset(&in, 0, sizeof in);
@@ -345,6 +499,7 @@ static bool decide_and_mark(int ly_seen)
     McpBoot_Log("decision", (u32)why, false);
     if (why != AUTO_WHY_RUN)
     {
+        McpPage_SetSkipped(why == AUTO_WHY_LY);
         McpMain_SetState(state_for(why), 0);
         return false;
     }
@@ -389,6 +544,7 @@ bool McpMain_Boot(void)
  * ini is damaged now, the state says so and the caller does not start. */
 void McpMain_PrepareStart(void)
 {
+    McpPage_SetSkipped(false);
     if (load_ini() == INI_DAMAGED)
     {
         McpBoot_Log("page_start_ini_damaged", 0, false);
@@ -427,6 +583,129 @@ void McpMain_MarkerTick(void)
     {
         g_marker_on = false;
         McpBoot_Log("marker_deleted", 0, false);
+    }
+}
+
+/* ---- the page's settings (PLAN 8.1, 8.2): the page sets a bit, mcp_work writes the file and acts ------------------------------ */
+
+void McpMain_GetIni(McpIni *out)
+{
+    if (out == NULL)
+        return;
+    plat_lock();
+    *out = g_ini;
+    plat_unlock();
+}
+
+const GrantList *McpMain_Grants(void)
+{
+    return &g_grants; /* the file layer (M6a) keeps its own copy in CmdFs.gl; it must call load_grants' twin when GRANT_ADD or GRANT_REVOKE changes the file */
+}
+
+bool McpMain_LinkRunning(void)
+{
+    switch (McpMain_State(NULL))
+    {
+        case MCP_LINK_STARTING:
+        case MCP_LINK_SETTLING:
+        case MCP_LINK_WAIT_WIFI:
+        case MCP_LINK_LISTEN_FAILED:
+        case MCP_LINK_READY:
+        case MCP_LINK_RELEASED:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void McpMain_Request(u32 req)
+{
+    if (!g_work_made || g_inert != 0u || req == 0u)
+        return;
+    if (req == MCP_REQ_ENABLE && McpMain_Startable())
+        McpMain_SetState(MCP_LINK_STARTING, 0); /* the page shows it at once; a second press finds the link not startable */
+    (void)__atomic_fetch_or(&g_req, req, __ATOMIC_SEQ_CST);
+    (void)svcSignalEvent(g_work_event);
+}
+
+/* Writes tmp as /luma/mcp/mcp.ini through the two-file replace; on success it becomes the running copy. 0 = saved. */
+static int save_ini(const McpIni *tmp)
+{
+    size_t n = 0;
+    int rc;
+    if (ini_format(tmp, (char *)g_ini_buf, sizeof g_ini_buf, &n) != 0)
+        return PLAT_E_INVAL;
+    rc = fsseq_list_replace(INI_PATH, g_ini_buf, n, "end = 1");
+    if (rc == 0)
+    {
+        plat_lock();
+        g_ini = *tmp;
+        plat_unlock();
+        auto_cfg(tmp, MCP_FLOOR_DEFAULT, &g_cfg);
+    }
+    return rc;
+}
+
+/* The running link takes a changed allow-set at once (PLAN 8.1: SELECT "saves"); everything else in the ini needs a restart. */
+static void apply_live(void)
+{
+    CmdCtx *c = McpWork_Cmd();
+    plat_lock();
+    c->perm_bits = g_cfg.perm_bits;
+    c->delete_setting = g_cfg.delete_setting;
+    plat_unlock();
+}
+
+static void req_reset(void)
+{
+    McpIni d;
+    static const char empty[] = "end = 1\n";
+    int rc;
+    ini_defaults(&d);
+    rc = save_ini(&d);
+    McpBoot_Log("reset_ini", (u32)rc, true);
+    if (rc != 0)
+        return; /* the file is still damaged and the page still says so */
+    rc = fsseq_list_replace(GRANTS_PATH, (const uint8_t *)empty, sizeof empty - 1u, "end = 1");
+    McpBoot_Log("reset_grants", (u32)rc, true);
+    plat_lock();
+    memset(&g_grants, 0, sizeof g_grants);
+    plat_unlock();
+    McpMain_SetState(MCP_LINK_OFF, 0);
+}
+
+void McpMain_ServeRequests(void)
+{
+    u32 r = __atomic_exchange_n(&g_req, 0u, __ATOMIC_SEQ_CST);
+    McpIni t;
+    if (r == 0u)
+        return;
+    if ((r & MCP_REQ_RESET) != 0u)
+        req_reset();
+    if ((r & MCP_REQ_PRESET) != 0u && McpMain_State(NULL) != MCP_LINK_INI_DAMAGED)
+    {
+        McpMain_GetIni(&t);
+        page_preset_next(&t);
+        if (save_ini(&t) == 0)
+            apply_live();
+    }
+    if ((r & MCP_REQ_FORGET) != 0u)
+        McpBoot_Log("key_forget", (u32)McpPlat_KeyForget(), true);
+    if ((r & MCP_REQ_DISABLE) != 0u)
+    {
+        McpMain_GetIni(&t);
+        t.enabled = 0;
+        McpBoot_Log("disable_save", (u32)save_ini(&t), true); /* the link stops either way */
+        McpNet_StopLink();
+    }
+    if ((r & MCP_REQ_ENABLE) != 0u)
+    {
+        McpMain_GetIni(&t);
+        t.enabled = 1;
+        if (save_ini(&t) != 0)
+            McpMain_SetState(MCP_LINK_START_FAILED, (u32)PLAT_E_IO);
+        else
+            g_start_req = 1u; /* the loop starts it after this call: McpMain_PrepareStart reads the file just written */
     }
 }
 

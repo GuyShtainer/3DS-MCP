@@ -1,18 +1,19 @@
 diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
 --- a/sysmodules/rosalina/source/main.c
 +++ b/sysmodules/rosalina/source/main.c
-@@ -139,6 +139,10 @@
+@@ -139,6 +139,11 @@
      (void)notificationId;
  }
  
-+// Rosalina-MCP (patch P4): the sleep handshake of PLAN section 4.5; Mcp_OnSleepQuery replies to PTM, Mcp_OnSleepDenied counts the denial
++// Rosalina-MCP (patch P4): the sleep handshake of PLAN section 4.5; Mcp_OnSleepQuery replies to PTM, Mcp_OnSleepDenied and Mcp_OnWake run steps 4a and 5
 +void Mcp_OnSleepQuery(void);
 +void Mcp_OnSleepDenied(void);
++void Mcp_OnWake(void);
 +
  static void handleSleepNotification(u32 notificationId)
  {
      ptmSysmInit();
-@@ -147,7 +151,7 @@
+@@ -147,7 +152,7 @@
      {
          case PTMNOTIFID_SLEEP_REQUESTED:
              menuShouldExit = true;
@@ -21,7 +22,7 @@ diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main
              break;
          case PTMNOTIFID_GOING_TO_SLEEP:
          case PTMNOTIFID_SLEEP_ALLOWED:
-@@ -156,6 +160,9 @@
+@@ -156,6 +161,10 @@
              PTMSYSM_NotifySleepPreparationComplete(ackValue);
              break;
          case PTMNOTIFID_SLEEP_DENIED:
@@ -29,5 +30,6 @@ diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main
 +            menuShouldExit = false;
 +            break;
          case PTMNOTIFID_FULLY_AWAKE:
++            Mcp_OnWake(); // Rosalina-MCP (patch P4): step 5, the link starts again
              menuShouldExit = false;
              break;

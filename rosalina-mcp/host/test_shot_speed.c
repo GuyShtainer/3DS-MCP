@@ -391,6 +391,42 @@ static Col raw_selftest(Session *s, MacSide *m, const uint8_t *pl, size_t n)
     return c;
 }
 
+/* M2-2: the console glue's selectors (4 wireless_off, 5 a fake teardown delay) reach CmdCtx.selftest_glue; a selector it does not
+ * serve is UNSUPPORTED, an argument out of range is TOO_BIG, and with no hook every one of 1 to 5 is UNSUPPORTED. */
+static unsigned g_glue_sel;
+static uint32_t g_glue_arg;
+static unsigned g_glue_calls;
+static int glue_hook(unsigned sel, uint32_t arg)
+{
+    g_glue_calls++;
+    g_glue_sel = sel;
+    g_glue_arg = arg;
+    if (sel == 4u) {
+        return (arg >= 1u && arg <= 60u) ? 0 : PLAT_E_INVAL;
+    }
+    return PLAT_E_NOSYS;
+}
+
+static void test_selftest_glue(void)
+{
+    Col c;
+    g_c.selftest_glue = glue_hook;
+    c = selftest(&g_s, &g_m, 4u, 20u, 4);
+    expect(c.oks == 1 && c.ok_len == 0u && !c.closed && g_glue_calls == 1u && g_glue_sel == 4u && g_glue_arg == 20u,
+           "SELFTEST 4 wireless_off 20: OK with no payload, the hook saw (4, 20)");
+    c = selftest(&g_s, &g_m, 4u, 0u, 4);
+    expect(c.err == MCP_E_TOO_BIG && !c.closed, "SELFTEST 4 of 0 s: TOO_BIG");
+    c = selftest(&g_s, &g_m, 4u, 61u, 4);
+    expect(c.err == MCP_E_TOO_BIG && !c.closed, "SELFTEST 4 of 61 s: TOO_BIG");
+    c = selftest(&g_s, &g_m, 1u, 0u, 4);
+    expect(c.err == MCP_E_UNSUPPORTED && !c.closed, "SELFTEST 1: the hook says NOSYS, UNSUPPORTED");
+    c = selftest(&g_s, &g_m, 6u, 0u, 4);
+    expect(c.oks == 1 && g_glue_calls == 4u, "SELFTEST 6 never reaches the hook");
+    g_c.selftest_glue = NULL;
+    c = selftest(&g_s, &g_m, 4u, 20u, 4);
+    expect(c.err == MCP_E_UNSUPPORTED && g_glue_calls == 4u, "no hook: selector 4 is UNSUPPORTED");
+}
+
 static void test_selftest_forms(void)
 {
     Col c;
@@ -1126,6 +1162,7 @@ int main(void)
     test_wouldblock_switch();
     test_error_cases();
     test_selftest_forms();
+    test_selftest_glue();
     test_sendtest();
     test_burst_content();
     test_burst_refusals();

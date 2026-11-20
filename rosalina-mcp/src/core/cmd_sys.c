@@ -375,6 +375,14 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
         if (sel == SELFTEST_SENDTEST || sel == SELFTEST_BURST) {
             return selftest_bulk(s, sel, secs);
         }
+        if (sel >= 1u && sel <= 5u && s->cmd->selftest_glue != NULL) {
+            int g = s->cmd->selftest_glue(sel, secs);
+            if (g == 0) {
+                return (session_ok(s, NULL, 0u) != 0) ? 1 : 0;
+            }
+            return (session_err(s, g == PLAT_E_INVAL ? MCP_E_TOO_BIG : g == PLAT_E_NOSYS ? MCP_E_UNSUPPORTED : MCP_E_IO, sel) != 0)
+                       ? 1 : 0;
+        }
         return (session_err(s, MCP_E_UNSUPPORTED, sel) != 0) ? 1 : 0;
     }
     if (h->len != 21u) {

@@ -26,6 +26,7 @@
 #include "shot_timing.h"
 #include "cmd_stream.h"
 #include "cmd_shot.h"
+#include "netctl.h"
 
 #define NET_STACK 0x4000u
 #define NET_CONNS 4 /* the core admits LINK_MAX_CONNS of these; the extra id carries the ERR BUSY answer */
@@ -55,6 +56,12 @@ static u32 g_peer[NET_CONNS];
 static bool g_used[NET_CONNS];
 static Session g_sess[NET_CONNS];
 static uint8_t g_wb_run[NET_CONNS]; /* would-blocks in a row, per connection (session_send_judge) */
+static NetCtl g_ctl;                /* why the network is down on purpose (netctl.h); guarded by plat_lock */
+static Handle g_ack;                /* ONESHOT event: mcp_net signals it once it has torn down for a reason (PLAN 4.5 step 3) */
+static volatile u32 g_parked;       /* mcp_net is torn down and waiting for the reasons to end */
+static volatile u32 g_off;          /* the page turned the mode off: the thread ends and the state becomes OFF (PLAN 4.4) */
+#define PARK_DRAIN_ROUNDS 10u       /* rounds of pump_all before a park closes the sockets, so an OK sent just before goes out */
+#define PARK_WAIT_MS 250u
 
 u32 McpNet_BadSockets(void)
 {
@@ -65,6 +72,76 @@ void McpNet_Wake(void)
 {
     if (g_wake != 0)
         (void)svcSignalEvent(g_wake); /* ignored on purpose: the wait has a timeout of 50 ms */
+}
+
+static bool ending(void)
+{
+    return McpMain_StopRequested() || g_off != 0u;
+}
+
+/* The reasons that keep the network down now (an expired release is cleared). */
+static u32 ctl_reasons(void)
+{
+    u32 r;
+    plat_lock();
+    r = netctl_active(&g_ctl, plat_now_ms());
+    plat_unlock();
+    return r;
+}
+
+void McpNet_Suspend(u32 reason, u32 minutes)
+{
+    if (g_ack != 0)
+        (void)svcClearEvent(g_ack);
+    plat_lock();
+    (void)netctl_suspend(&g_ctl, reason, plat_now_ms(), minutes);
+    plat_unlock();
+    McpNet_Wake();
+}
+
+void McpNet_Resume(u32 reason)
+{
+    plat_lock();
+    (void)netctl_resume(&g_ctl, reason);
+    plat_unlock();
+    McpNet_Wake();
+}
+
+bool McpNet_Running(void)
+{
+    return g_done == 0u;
+}
+
+/* true once mcp_net has torn down for the reason, or is not running at all (then there is nothing to tear down). */
+bool McpNet_WaitParked(u32 ms)
+{
+    Result r;
+    if (g_done != 0u || g_parked != 0u)
+        return true;
+    if (g_ack == 0)
+        return false;
+    r = svcWaitSynchronization(g_ack, (s64)ms * 1000000ll);
+    return r == 0 || g_done != 0u || g_parked != 0u;
+}
+
+u32 McpNet_ReleaseLeftMin(void)
+{
+    u32 m;
+    plat_lock();
+    m = netctl_release_left_min(&g_ctl, plat_now_ms());
+    plat_unlock();
+    return m;
+}
+
+void McpNet_StopLink(void)
+{
+    g_off = 1u;
+    McpNet_Wake();
+}
+
+u32 McpNet_Ip(void)
+{
+    return g_soc ? (u32)socGethostid() : 0u;
 }
 
 /* ---- plat.h: the socket calls (run on this thread, from session_pump) ---- */
@@ -344,7 +421,7 @@ static bool wifi_up(void)
 /* Sleeps ms in slices so a stop is seen within 50 ms. */
 static void nap(u32 ms)
 {
-    while (ms != 0u && !McpMain_StopRequested())
+    while (ms != 0u && !ending() && ctl_reasons() == 0u)
     {
         u32 s = ms > 50u ? 50u : ms;
         svcSleepThread((s64)s * 1000000ll);
@@ -362,6 +439,35 @@ static void teardown(void)
     g_soc = false;
     McpMain_SetClientCount(0);
     McpMem_GiveAll();
+}
+
+/* A reason to be down (netctl.h): let a reply that was just queued go out, tear everything down as for a stop, tell the waiter,
+ * then wait until no reason is left (a release ends by itself at its time). The caller starts the network again. */
+static void park(void)
+{
+    for (u32 i = 0; i < PARK_DRAIN_ROUNDS; i++)
+    {
+        pump_all();
+        svcSleepThread((s64)LOOP_BUSY_MS * 1000000ll);
+    }
+    teardown();
+    g_parked = 1u;
+    if (g_ack != 0)
+        (void)svcSignalEvent(g_ack);
+    while (!ending())
+    {
+        u32 left;
+        if (ctl_reasons() == 0u)
+            break;
+        left = McpNet_ReleaseLeftMin();
+        McpMain_SetState(left != 0u ? MCP_LINK_RELEASED : MCP_LINK_WAIT_WIFI, 0);
+        if (g_wake != 0)
+            (void)svcWaitSynchronization(g_wake, (s64)PARK_WAIT_MS * 1000000ll);
+        else
+            svcSleepThread((s64)PARK_WAIT_MS * 1000000ll);
+    }
+    g_parked = 0u;
+    McpStream_Resume();
 }
 
 /* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor. This thread
@@ -385,6 +491,8 @@ static bool serve_step(u32 *wifi_t)
     struct pollfd p;
     int r;
     u32 now = plat_now_ms();
+    if (ctl_reasons() != 0u)
+        return false; /* a release, a sleep or a stop: the caller parks */
     p.fd = g_listen;
     p.events = POLLIN;
     p.revents = 0;
@@ -414,9 +522,16 @@ void McpNet_ThreadMain(void)
     u32 wifi_t = plat_now_ms();
     u32 down_t = 0u;
     bool down = false; /* Wi-Fi has been seen lost since the last time the link served */
-    while (!McpMain_StopRequested())
+    while (!ending())
     {
         u32 step;
+        if (ctl_reasons() != 0u)
+        {
+            park();
+            down = false;
+            wifi_t = plat_now_ms();
+            continue;
+        }
         if (!g_soc)
         {
             Result r;
@@ -458,18 +573,26 @@ void McpNet_ThreadMain(void)
         }
         McpMain_SetState(MCP_LINK_READY, 0);
         wifi_t = plat_now_ms();
-        while (!McpMain_StopRequested() && serve_step(&wifi_t))
+        while (!ending() && serve_step(&wifi_t))
         {
         }
+        if (!ending() && ctl_reasons() != 0u)
+            continue; /* the top of the loop parks; the sockets stay open until the drain */
         down = true;
         down_t = plat_now_ms();
         close_all_conns(); /* Wi-Fi or the listener is gone, or Luma is ending: every socket of this try is closed */
         close_fd(&g_listen);
         McpMain_SetClientCount(0);
-        if (!McpMain_StopRequested())
+        if (!ending())
+        {
+            McpStream_Detach(McpWork_Cmd()); /* PLAN 4.6: the stream ends with the connection; the encoder may run again at once */
+            McpStream_Resume();
             McpMain_SetState(MCP_LINK_WAIT_WIFI, 0);
+        }
     }
     teardown();
+    if (g_off != 0u && !McpMain_StopRequested())
+        McpMain_SetState(MCP_LINK_OFF, 0); /* PLAN 4.4: toggled off; the page's A starts it again */
     g_done = 1u;
 }
 
@@ -506,6 +629,20 @@ Result McpNet_Start(u32 port)
             return r;
         }
     }
+    if (g_ack == 0)
+    {
+        r = svcCreateEvent(&g_ack, RESET_ONESHOT);
+        if (R_FAILED(r))
+        {
+            g_ack = 0;
+            return r;
+        }
+    }
+    plat_lock();
+    netctl_init(&g_ctl); /* a start begins with no reason to be down */
+    plat_unlock();
+    g_parked = 0u;
+    g_off = 0u;
     for (int i = 0; i < NET_CONNS; i++)
     {
         g_fd[i] = NO_FD;

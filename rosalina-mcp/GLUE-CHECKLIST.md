@@ -1,4 +1,4 @@
-# Glue checklist (M1s-2, updated M2-1)
+# Glue checklist (M1s-2, updated M2-2)
 
 One line per handle, allocation and result code of `src/glue/`. Format: what, where made, where it is closed, freed or
 checked. "Process life" means it lives until Luma ends the module; nothing frees it.
@@ -78,8 +78,20 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | `plat_fs_open` CREATE (marker) | `decide_and_mark`: a failure is START_FAILED with the code and no start (never an unprotected autostart) |
 | `plat_fs_delete` (marker) | `marker_delete`: NOENT counts as done; any other failure keeps the marker and retries on the next pass |
 | `Mcp_SaveSettingsGate` | P8 in `LumaConfig_SaveSettings`: the result is returned to Luma when it fails |
-| `Mcp_OnSleepQuery`, `Mcp_OnSleepDenied` | P4: the query replies `miniSocEnabled` as stock until M2-2; the denial is counted |
+| `Mcp_OnSleepQuery`, `Mcp_OnSleepDenied`, `Mcp_OnWake` | P4 (M2-2): the query runs the pure `sleep_step` (PLAN 4.5): inert or no worker gives the stock reply; else SE_QUERY, the teardown through `McpNet_Suspend(NCR_SLEEP)` and `McpNet_WaitParked(300)`, SE_STEP4; the reply is `ReplyToSleepQuery(reply != SR_ALLOW)`. The denial is counted and runs SE_DENIED. `Mcp_OnWake` (third hook, plan deviation) runs SE_WAKE; `McpMain_SleepTick` falls back to a wake after 60 s allowed |
 | `cmd_worker_step` | the loop ends when it returns 0 |
 | `session_open` (2 = full) | `admit`: evicts the oldest pre-AUTH session and asks once more; any other non-zero closes the socket |
 | `session_pump` (non-zero) | `pump_all`: `close_conn` |
-| `plat_arm`, `plat_disarm`, `plat_stop_link`, `plat_reboot`, `plat_net_release`, `plat_running_title` | answer PLAT_E_NOSYS in this slice (the core already maps it to UNSUPPORTED or a cancelled reboot) |
+| `plat_arm`, `plat_disarm` | still PLAT_E_NOSYS (arming is M5) |
+| `plat_net_release` | M2-2: minutes range-checked, then `McpNet_Suspend(NCR_RELEASE, min)`; PLAT_E_INVAL out of range |
+| `plat_stop_link` | M2-2: `McpNet_Suspend(NCR_STOP)` and a wait of 3 s for the park; on a timeout the reason is resumed and PLAT_E_IO is returned |
+| `plat_reboot` | M2-2: `APT_HardwareResetAsync` (void, async), then a 5 s sleep; if still alive, `McpNet_Resume(NCR_STOP)` and PLAT_E_IO |
+| `plat_running_title` | M2-2: `PMDBG_GetCurrentAppInfo`; a failure is read as "no app" (tid 0, PLAT_OK), Luma's own convention. UNVERIFIED on hardware (row H1b-2) |
+| `nwmExtInit`, `NWMEXT_ControlWirelessEnabled`, `nwmExtExit` | debug only (`McpPlat_Radio`, `SELFTEST wireless_off N`): guarded by `isServiceUsable("nwm::EXT")`; any failure is PLAT_E_IO |
+| `fsseq_list_replace` / `fsseq_list_recover` (mcp.ini, grants.txt) | M2-2 `save_ini`, `recover_lists`: a failed write keeps the old file and the page shows the old value; recovery results are logged, a damaged list stays damaged (deny-all) |
+| `McpPlat_KeyForget` | M2-2: deletes key.bin and its .tmp, clears the RAM key, bumps `link.key_gen` so every session ends; a delete failure other than NOENT is returned and the key RAM copy is kept |
+| `CmdCtx.selftest_glue` | M2-2 (debug): SELFTEST selectors 1..5; 0 = OK, PLAT_E_INVAL = TOO_BIG, PLAT_E_NOSYS = UNSUPPORTED, else IO |
+| `McpNet_WaitParked`, `g_ack` | M2-2: ONESHOT event, cleared by `McpNet_Suspend`, signalled by `park()`; the wait is bounded (300 ms for sleep, 3 s for stop) |
+| `link_code_new/check/clear` (page) | M2-2: the return of `link_code_new` decides `g_have_code`; no random = no code and the page says so |
+| `g_ctl` (NetCtl), `g_sleep`, `g_ini`, `g_grants` | M2-2: every access is under `plat_lock`; no other lock is taken inside it except `plat_now_ms` |
+| P2 (title and item arrays), P4 (third hook) | M2-2: `git apply --check` passes on the series |

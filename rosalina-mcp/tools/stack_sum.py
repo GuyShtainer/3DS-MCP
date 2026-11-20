@@ -48,7 +48,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "svcSleepThread": _SVC, "svcWaitSynchronization": _SVC, "svcCloseHandle": _SVC, "svcCreateThread": _SVC,
     "svcExitThread": _SVC, "svcGetSystemTick": _SVC, "svcGetProcessorID": _SVC, "svcControlMemory": _SVC,
     "svcControlMemoryEx": _SVC, "svcSendSyncRequest": _SVC, "svcCreateMemoryBlock": _SVC, "svcBreak": _SVC,
-    "svcGetSystemInfo": _SVC, "svcGetProcessList": _SVC, "svcOpenProcess": _SVC, "svcGetProcessInfo": _SVC, "svcKernelSetState": _SVC, "svcCreateEvent": _SVC, "svcSignalEvent": _SVC,
+    "svcGetSystemInfo": _SVC, "svcGetProcessList": _SVC, "svcOpenProcess": _SVC, "svcGetProcessInfo": _SVC, "svcKernelSetState": _SVC, "svcCreateEvent": _SVC, "svcSignalEvent": _SVC, "svcClearEvent": _SVC,
     "svcArbitrateAddress": _SVC, "svcArbitrateAddressNoTimeout": _SVC, "svcGetThreadId": _SVC,
     "svcCreateMutex": _SVC, "svcReleaseMutex": _SVC, "svcOutputDebugString": _SVC,
     "FSUSER_OpenFileDirectly": _IPC, "FSUSER_OpenArchive": _IPC, "FSUSER_CloseArchive": _IPC,
@@ -92,11 +92,16 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "FSUSER_OpenDirectory": _IPC,
     "FSDIR_Close": _IPC,
     "FSUSER_GetSdmcArchiveResource": _IPC,
+    "APT_HardwareResetAsync": _IPC,
+    "nwmExtInit": _INIT, "nwmExtExit": _INIT, "NWMEXT_ControlWirelessEnabled": _IPC,
+    "PMDBG_GetCurrentAppInfo": _IPC, "pmDbgGetSessionHandle": _IPC,
 }
 
 # A caller that makes an indirect call, with why that is accepted. The callee is not a graph edge, so its own stack
 # is covered only if it is also an entry in the entries file (thread entry points are, by design).
 ALLOW_INDIRECT: dict[str, str] = {
+    "cmd_selftest": "debug builds: calls the CmdCtx.selftest_glue hook (McpPlat_RunSelftestGlue: one lock, a few stores, no deep call; M2-2)",
+    "fsseq_list_recover": "calls the validate callback it is given (the ini or grants parser, a pure function with a small frame; M2-2)",
     "McpProbe_ThreadMain": "starts a probe through a table of probe functions; each probe is also an entry in the entries file",
     # M8b: the stream arena hooks (StreamCtx.take / give, set by the glue; each is a one-line arena take or give). The glue lane adds the mcp_enc entry and the JPEG sink callers (mj_begin, mj_feed,
     # mj_end call the sink through a pointer) when it builds the thread.

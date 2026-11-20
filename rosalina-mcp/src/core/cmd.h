@@ -52,7 +52,7 @@ enum { JOB_NONE = 0, JOB_WRITE, JOB_READ, JOB_HASH, JOB_INSTALL, JOB_TITLE_DELET
 #define SELF_REMOVE_OFF "/luma/sysmodules/rosalina.cxi.off"
 /* SELFTEST (host and debug builds): payload op_id(16), u8 selector, u32 argument. Selectors 0x10 = a fake long job of
  * <arg> seconds that is a hash (a new SD call every second), 0x11 = a fake job of <arg> seconds that is ONE stalled SD
- * call. Roles control and bulk. PROTOCOL.md's selectors 1 to 5 are the console glue's and answer UNSUPPORTED here. */
+ * call. Roles control and bulk. PROTOCOL.md's selectors 1 to 5 are the console glue's (CmdCtx.selftest_glue; NULL answers UNSUPPORTED). */
 #define SELFTEST_FAKE_HASH 0x10u
 #define SELFTEST_FAKE_STALL 0x11u
 #define SELFTEST_MAX_S 3600u
@@ -168,6 +168,10 @@ typedef struct CmdCtx {
     uint32_t (*held_total)(void); /* bytes now held in all arenas (page-rounded); NULL = unknown, recorded as 0 */
     uint8_t *(*burst_take)(size_t bytes);
     void (*burst_give)(uint8_t *p);
+    /* M2-2: the console glue's SELFTEST selectors (PROTOCOL.md section 3: 1 to 5; the glue serves 4 `wireless_off` and 5 a fake
+     * teardown delay). NULL = UNSUPPORTED. Returns 0 (the core answers OK, no payload), PLAT_E_INVAL (TOO_BIG: the argument is
+     * out of range), PLAT_E_NOSYS (UNSUPPORTED: not this selector) or another negative code (IO). Debug and host builds only. */
+    int (*selftest_glue)(unsigned selector, uint32_t arg);
     BulkSend bsend;
     ShotJpeg sjpeg;          /* M8b-2: the JPEG SHOT pending on mcp_enc (cmd_shot.h) */
     uint8_t low_memory;      /* 1 after a burst or a send stopped on the floor; the glue shows "low memory (an applet may be open)" */

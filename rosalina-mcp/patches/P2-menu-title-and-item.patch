@@ -2,12 +2,14 @@ diff --git a/sysmodules/rosalina/source/menus.c b/sysmodules/rosalina/source/men
 index 3a9ff5b..748e43b 100644
 --- a/sysmodules/rosalina/source/menus.c
 +++ b/sysmodules/rosalina/source/menus.c
-@@ -42,8 +42,12 @@
+@@ -42,8 +42,14 @@
  #include "process_patches.h"
  #include "luma_config.h"
  
-+// Rosalina-MCP: the title marks this as a modified version (Luma3DS additional term 7.b/7.c); the page is in mcp_page.c
-+extern const char McpPage_MenuTitle[];
++// Rosalina-MCP: the title marks this as a modified version (Luma3DS additional term 7.b/7.c); the page is in mcp_page.c.
++// Both texts are writable: Mcp_Init puts the inert-mode words in them, and the item says when autostart was skipped (PLAN 3.3, 3.4).
++extern char McpPage_MenuTitle[];
++extern char McpPage_ItemName[];
 +void McpPage_Show(void);
 +
  Menu rosalinaMenu = {
@@ -16,11 +18,11 @@ index 3a9ff5b..748e43b 100644
      {
          { "Take screenshot", METHOD, .method = &RosalinaMenu_TakeScreenshot },
          { "Screen filters...", MENU, .menu = &screenFiltersMenu },
-@@ -54,6 +58,7 @@ Menu rosalinaMenu = {
+@@ -54,6 +60,7 @@ Menu rosalinaMenu = {
          { "Debugger options...", MENU, .menu = &debuggerMenu },
          { "System configuration...", MENU, .menu = &sysconfigMenu },
          { "Miscellaneous options...", MENU, .menu = &miscellaneousMenu },
-+        { "MCP...", METHOD, .method = &McpPage_Show },
++        { McpPage_ItemName, METHOD, .method = &McpPage_Show },
          { "Save settings", METHOD, .method = &RosalinaMenu_SaveSettings },
          { "Return To HOME Menu", METHOD, .method = &RosalinaMenu_ReturnToHomeMenu },
          { "Power off / reboot", METHOD, .method = &RosalinaMenu_PowerOffOrReboot },

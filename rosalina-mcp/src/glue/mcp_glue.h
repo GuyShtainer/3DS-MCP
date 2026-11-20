@@ -18,6 +18,8 @@
 #include <3ds.h>
 #include "cmd.h"
 #include "autostart.h"
+#include "ini.h"
+#include "lists.h"
 
 #define MCP_CORE_SYS 1
 #define MCP_PRIO_NET 0x21
@@ -37,7 +39,8 @@ typedef enum {
     MCP_LINK_INI_DAMAGED,    /* mcp.ini is there and does not parse: the link stays off (PLAN 8.2) */
     MCP_LINK_INERT,          /* the self-check failed (another Luma, or an Old 3DS): no MCP services at all (PLAN 3.4) */
     MCP_LINK_SKIPPED,        /* L+Y was held in the start delay: skipped this boot (PLAN 3.3 E3); A starts it */
-    MCP_LINK_PAUSED          /* the boot marker was there: "paused after a failed start", A = try again (PLAN 3.3 E2) */
+    MCP_LINK_PAUSED,         /* the boot marker was there: "paused after a failed start", A = try again (PLAN 3.3 E2) */
+    MCP_LINK_RELEASED        /* NET_RELEASE: mcp_net is parked until the time is up (PLAN 4.7); McpNet_ReleaseLeftMin has the minutes */
 } McpLinkState;
 
 /* ---- mcp_main.c ---- */
@@ -48,8 +51,10 @@ void McpMain_RequestStart(void); /* the page's A: start the link for this boot; 
 bool Mcp_IsInert(void);            /* PLAN 3.4: the self-check failed; no MCP service runs, "Save settings" is refused (P8) */
 const char *McpMain_InertWord(void); /* what the page says in inert mode ("" when not inert) */
 Result Mcp_SaveSettingsGate(void); /* patch P8: 0, or an error result in inert mode */
-void Mcp_OnSleepQuery(void);       /* patch P4: replies to PTM's sleep query (PLAN 4.5 step 1; steps 2 to 5 come with mcp_net, M2-2) */
-void Mcp_OnSleepDenied(void);      /* patch P4: PTMNOTIFID_SLEEP_DENIED */
+void Mcp_OnSleepQuery(void);       /* patch P4: the sleep handshake of PLAN 4.5, steps 1 to 4 (runs on Rosalina's main thread, waits at most 300 ms) */
+void Mcp_OnSleepDenied(void);      /* patch P4: PTMNOTIFID_SLEEP_DENIED: step 4a */
+void Mcp_OnWake(void);             /* patch P4: PTMNOTIFID_FULLY_AWAKE: step 5 */
+void McpMain_SleepTick(void);      /* mcp_work, every pass: the 10 s timer of step 4a, and the wake fallback */
 u32 McpMain_SleepDeniedCount(void); /* how many SLEEP_DENIED notifications came (row H1b-4 records whether the notification fired) */
 bool McpMain_Boot(void);           /* mcp_work, at its start: PLAN 4.1 steps 1 to 4. true = start the link now */
 void McpMain_StartEnded(bool ok);  /* mcp_work: a start finished (ok or failed): the boot marker's clock, or its removal */
@@ -69,6 +74,22 @@ void McpMain_RequestHoldToggle(void); /* the debug page: hold or free the arenas
 bool McpMain_TakeHoldRequest(void);
 #endif
 
+/* The page's settings requests (PLAN 8.1, 8.2). The page only sets a bit; mcp_work does the file writes and the start or stop. */
+#define MCP_REQ_ENABLE 1u   /* A with the mode off: enabled = 1, saved, the link starts */
+#define MCP_REQ_DISABLE 2u  /* A with the link running: enabled = 0, saved, the link stops (PLAN 4.4) */
+#define MCP_REQ_PRESET 4u   /* SELECT: the next preset, saved, applied to the running link */
+#define MCP_REQ_RESET 8u    /* A on a damaged mcp.ini: the shipped defaults and an empty grants.txt */
+#define MCP_REQ_FORGET 16u  /* Y: key.bin deleted, the RAM key cleared, every session closed */
+void McpMain_Request(u32 req);
+void McpMain_ServeRequests(void);  /* mcp_work, every pass */
+void McpMain_GetIni(McpIni *out);  /* a copy of the settings as last read or saved (the page's lines) */
+const GrantList *McpMain_Grants(void); /* the granted folders; read-only, may change between two reads (a shown line can be stale) */
+bool McpMain_LinkRunning(void);    /* up or on its way (ready, waiting for Wi-Fi, listen failed, starting, settling, released) */
+
+/* ---- mcp_page.c ---- */
+void McpPage_SetInert(const char *word); /* Mcp_Init, inert: the menu title becomes the word (PLAN 3.4) */
+void McpPage_SetSkipped(bool skipped);   /* the root item says "MCP... (skipped this boot)" while autostart was skipped (PLAN 3.3) */
+
 /* ---- mcp_boot.c (mcp_work only: they touch the SD) ---- */
 void McpBoot_MakeFolders(void);  /* /luma/mcp and /3ds-mcp/link, when missing */
 void McpBoot_Reset(void);        /* delete boot.log: the start of a boot sequence */
@@ -83,11 +104,21 @@ void McpEnc_ThreadMain(void);
 void McpStream_StartThread(void);      /* mcp_enc: core 3 first, core 1 when that is refused */
 void McpStream_Attach(struct CmdCtx *c); /* start_link: after cmd_init */
 void McpStream_Detach(struct CmdCtx *c); /* mcp_net teardown: stop, wait until nothing is in the stream or a JPEG shot */
+void McpStream_Resume(void);           /* mcp_net, when the network is back after a park or a Wi-Fi loss: the encoder may run again */
 int McpStream_Core(void);              /* the core mcp_enc runs on (-1 = not started); the STATUS table has no byte for it */
 void McpNet_ThreadMain(void);
 Result McpNet_Start(u32 port);
 void McpNet_Wake(void);
 Result McpNet_Join(s64 timeout_ns);
+/* Why the network is down on purpose (netctl.h): the reason is added under plat_lock and mcp_net is woken; it closes
+ * everything, calls miniSocExit, and stays parked until the reason is cleared (or the release time is up). */
+void McpNet_Suspend(u32 reason, u32 minutes);
+void McpNet_Resume(u32 reason);
+bool McpNet_WaitParked(u32 ms);   /* true once mcp_net has torn down (or is not running); false on the timeout */
+u32 McpNet_ReleaseLeftMin(void);  /* PLAN 4.7: minutes left of a release, rounded up; 0 = none */
+void McpNet_StopLink(void);       /* the page's A (turn off): mcp_net ends and the state becomes OFF */
+bool McpNet_Running(void);        /* the thread has not ended */
+u32 McpNet_Ip(void);              /* socGethostid(): the live address in network order, 0 when none (the page; never stored) */
 u32 McpNet_BadSockets(void); /* sockets closed because O_NONBLOCK did not set (named on the page) */
 
 /* ---- mcp_mem.c ---- */
@@ -122,5 +153,10 @@ void McpPlat_Init(void);
 int McpPlat_LoadKey(void);
 int McpPlat_RandomPrime(const uint8_t pool[32], int *jitter_ok); /* mcp_work, once per boot before the link starts: the PLAN 9.1 fallback seed when PS fails; 0 = PS works, 1 = fallback ready, <0 = no random at all */
 void McpPlat_RandomFeed(uint32_t keys); /* the page: a button event, mixed into the fallback seed */
+bool McpPlat_Paired(void);    /* a key is stored (key.bin was read or written); the key itself never leaves mcp_plat.c */
+int McpPlat_KeyForget(void);  /* mcp_work: key.bin and its .tmp deleted, the RAM key cleared, the key generation bumped; 0 or a PLAT_E_* */
+void McpPlat_Radio(int on);   /* the debug SELFTEST wireless_off: nwm::EXT wireless on or off (no-op in a release build) */
+int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg); /* CmdCtx.selftest_glue (debug builds) */
+void McpPlat_WorkTick(void);  /* mcp_work, every pass: the debug radio timer */
 
 #endif

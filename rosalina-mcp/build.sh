@@ -162,7 +162,7 @@ do_build() {
     [ "$SIZE_CAP" -gt 0 ] || die "SIZE_CAP is 0: set it in pins.env (first build: SIZE_CAP_OVERRIDE=99999999)"
     [ "$DRILL" = 0 ] || [ "$STOCK" = 1 ] || die "--drill needs a stock build"
     unset MCP_DEFINES # patch P1 reads it: a stray value in the job's environment must not turn a release build into a debug build
-    [ "$DEBUG" = 0 ] || export MCP_DEFINES=-DMCP_DEBUG
+    [ "$DEBUG" = 0 ] || export MCP_DEFINES="-DMCP_DEBUG -DMCP_SELFTEST" # SELFTEST is the core's test hook; a debug build compiles it in (M2-2, SELFTEST wireless_off)
     [ "$MODE" != patched ] || export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }-DMCP_BUILD_NUMBER=${STAMP_BUILD}u"
     PYTHONPATH="$ROOT"; export PYTHONPATH
     SM="$UP/sysmodules"

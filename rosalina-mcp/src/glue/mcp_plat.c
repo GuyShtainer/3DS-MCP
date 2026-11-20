@@ -18,6 +18,10 @@
 #include "mcp_glue.h"
 #include "plat.h"
 #include "rngfb.h"
+#include "netctl.h"
+#include "utils.h"
+#include "pmdbgext.h"
+#include "session.h"
 
 #define SD_FILES 8u
 #define DIR_PATH_MAX (PLAT_PATH_MAX + 1u)
@@ -643,10 +647,14 @@ int plat_keep_awake(uint32_t minutes)
     return PLAT_OK;
 }
 
+/* NET_RELEASE (PLAN 4.7): the core has sent OK. mcp_net closes everything, calls miniSocExit and starts again by itself at
+ * the time. No wait: the reply is already out, and the core writes the release time into LinkState after this returns. */
 int plat_net_release(uint32_t minutes)
 {
-    (void)minutes;
-    return PLAT_E_NOSYS; /* M2-2 */
+    if (minutes < NETCTL_RELEASE_MIN_MIN || minutes > NETCTL_RELEASE_MAX_MIN)
+        return PLAT_E_INVAL;
+    McpNet_Suspend(NCR_RELEASE, minutes);
+    return PLAT_OK;
 }
 
 int plat_has_arm(void)
@@ -669,18 +677,157 @@ int plat_disarm(unsigned bits, PlatArmResult *out)
     return PLAT_E_NOSYS;
 }
 
+/* PLAN 4.8. PM tells which application runs: Luma's own menus treat a failed call as "no application" (the HBL title picker,
+ * the cheats menu), and so does this: 0 is HOME or nothing. UNVERIFIED on hardware (row H1b-2): if PM fails for another
+ * reason, a REBOOT is not refused for a running title. */
 int plat_running_title(uint64_t *tid)
 {
-    (void)tid;
-    return PLAT_E_NOSYS; /* the core then refuses REBOOT: it never guesses */
+    FS_ProgramInfo info;
+    u32 pid = 0, flags = 0;
+    if (tid == NULL)
+        return PLAT_E_INVAL;
+    memset(&info, 0, sizeof info);
+    *tid = R_SUCCEEDED(PMDBG_GetCurrentAppInfo(&info, &pid, &flags)) ? (uint64_t)info.programId : 0u;
+    return PLAT_OK;
 }
 
+/* PLAN 4.4 for a REBOOT: mcp_net does the stop path (stream, job, sockets, miniSocExit, arenas) as for a release without a
+ * time. When it does not answer in 3 s the reason is taken back, so the link is never left stopped. */
 int plat_stop_link(void)
 {
-    return PLAT_E_NOSYS; /* M2-2; the core cancels the reboot */
+    McpNet_Suspend(NCR_STOP, 0u);
+    if (McpNet_WaitParked(3000u))
+        return PLAT_OK;
+    McpNet_Resume(NCR_STOP);
+    return PLAT_E_IO;
 }
 
+/* PLAN 4.8: the call the Rosalina menu's own item makes. It is asynchronous: when the console is still running 5 s later the
+ * call failed, and the link is started again exactly as for SLA_START_LINK. */
 int plat_reboot(void)
 {
-    return PLAT_E_NOSYS;
+    APT_HardwareResetAsync();
+    for (u32 i = 0; i < 50u; i++)
+        svcSleepThread(100000000ll);
+    McpNet_Resume(NCR_STOP);
+    return PLAT_E_IO;
 }
+
+bool McpPlat_Paired(void)
+{
+    int state;
+    plat_lock();
+    state = g_key_state;
+    plat_unlock();
+    return state == PLAT_OK;
+}
+
+/* The page's Y (PLAN 8.1), on mcp_work: delete key.bin and any temp, clear the RAM key, and end every session made under it
+ * (the key generation, as pairing a second Mac does). 0 or a PLAT_E_*. A file that was not there counts. */
+int McpPlat_KeyForget(void)
+{
+    int a = plat_fs_delete(KEY_PATH);
+    int b = plat_fs_delete(KEY_TMP);
+    CmdCtx *c = McpWork_Cmd();
+    int rc = (a == PLAT_OK || a == PLAT_E_NOENT) && (b == PLAT_OK || b == PLAT_E_NOENT) ? PLAT_OK : PLAT_E_IO;
+    plat_lock();
+    if (rc == PLAT_OK)
+    {
+        memset(g_key, 0, sizeof g_key);
+        g_key_state = PLAT_E_NOENT;
+        c->link.key_gen++;
+    }
+    plat_unlock();
+    return rc;
+}
+
+#ifdef MCP_DEBUG
+/* SELFTEST 4 wireless_off N (PLAN 4.6, row H1b-5): the console turns its own radio off with the call the stock menu item uses
+ * (NWMEXT_ControlWirelessEnabled) about 300 ms after the OK, so the OK is out first, and on again after N seconds. The calls
+ * run on mcp_work (McpPlat_WorkTick). That the call works while minisoc holds NDM's lock is UNVERIFIED (the plan names the
+ * fallback). */
+#define RADIO_DELAY_MS 300u
+#define RADIO_MAX_S 60u
+typedef enum { RADIO_IDLE = 0, RADIO_WAIT_OFF, RADIO_IS_OFF } RadioPhase;
+static RadioPhase g_radio_phase;
+static uint32_t g_radio_at_ms;
+static uint32_t g_radio_secs;
+
+void McpPlat_Radio(int on)
+{
+    Result r = 0;
+    if (!isServiceUsable("nwm::EXT"))
+    {
+        McpBoot_Log("radio_no_service", (u32)on, false);
+        return;
+    }
+    r = nwmExtInit();
+    if (R_SUCCEEDED(r))
+    {
+        r = NWMEXT_ControlWirelessEnabled(on != 0);
+        nwmExtExit();
+    }
+    McpBoot_Log(on ? "radio_on" : "radio_off", (u32)r, true);
+}
+
+int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
+{
+    if (selector != 4u)
+        return PLAT_E_NOSYS;
+    if (arg < 1u || arg > RADIO_MAX_S)
+        return PLAT_E_INVAL;
+    plat_lock();
+    if (g_radio_phase != RADIO_IDLE)
+    {
+        plat_unlock();
+        return PLAT_E_IO; /* one at a time */
+    }
+    g_radio_secs = arg;
+    g_radio_at_ms = plat_now_ms() + RADIO_DELAY_MS;
+    g_radio_phase = RADIO_WAIT_OFF;
+    plat_unlock();
+    return PLAT_OK;
+}
+
+void McpPlat_WorkTick(void)
+{
+    uint32_t now = plat_now_ms();
+    RadioPhase ph;
+    uint32_t at;
+    plat_lock();
+    ph = g_radio_phase;
+    at = g_radio_at_ms;
+    plat_unlock();
+    if (ph == RADIO_IDLE || (int32_t)(now - at) < 0)
+        return;
+    if (ph == RADIO_WAIT_OFF)
+    {
+        McpPlat_Radio(0);
+        plat_lock();
+        g_radio_phase = RADIO_IS_OFF;
+        g_radio_at_ms = plat_now_ms() + g_radio_secs * 1000u;
+        plat_unlock();
+        return;
+    }
+    McpPlat_Radio(1);
+    plat_lock();
+    g_radio_phase = RADIO_IDLE;
+    plat_unlock();
+}
+#else
+void McpPlat_Radio(int on)
+{
+    (void)on;
+}
+
+int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
+{
+    (void)selector;
+    (void)arg;
+    return PLAT_E_NOSYS; /* a release build has no SELFTEST glue */
+}
+
+void McpPlat_WorkTick(void)
+{
+}
+#endif

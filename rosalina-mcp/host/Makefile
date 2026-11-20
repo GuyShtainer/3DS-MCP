@@ -39,6 +39,9 @@ TESTS += test_shot_speed test_shot_speed_rel
 # M2-1: the start-up decisions, the ini's values for the link, the boot.log line, the random fallback's mixing
 TESTS += test_autostart
 
+# M2-2: the network reasons and release timer, the MCP page's lines and keys
+TESTS += test_page
+
 .PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
@@ -63,6 +66,9 @@ $(BUILD)/test_proto: test_proto.c ../src/core/proto.c ../src/core/hmac.c ../src/
 	$(CC) $(CFLAGS) -o $@ test_proto.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
 $(BUILD)/test_ini: test_ini.c ../src/core/ini.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_ini.c ../src/core/ini.c
+$(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/lists.c
+
 $(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)

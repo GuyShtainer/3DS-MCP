@@ -13,18 +13,48 @@
 *   modified version, marked as different from the original in the menu title below.
 */
 
-/* The MCP page (PLAN section 8.1, stub for M0b): the menu title, one line of text and, in debug builds, the probe list.
- * Choosing a probe only starts it on a background thread and closes the menu (PLAN section 14, H0): the numbers are
- * taken with the menu shut. */
+/* The MCP page (PLAN section 8.1, 8.3): what Guy sees on the bottom screen, as the pure lines of src/core/page.c printed
+ * twice a second, and the keys. The page only reads status and sets request bits (McpMain_Request); every file write and every
+ * start or stop happens on mcp_work. Every button that closes the menu waits until every key is released first (G0
+ * 2026-11-18), so the press never reaches the app beneath. In debug builds START opens the probe list of PLAN section 14:
+ * choosing a probe starts it on a background thread and closes the menu, because the numbers are taken with the menu shut. */
 
 #include <3ds.h>
+#include <string.h>
 #include "draw.h"
 #include "menu.h"
 #include "fmt.h"
+#include "minisoc.h"
+#include "input_redirection.h"
+#include "gdb/server.h"
 #include "mcp_glue.h"
+#include "session.h"
+#include "plat.h"
+#include "page.h"
 
-/* The build name here must equal BUILD_NAME in rosalina-mcp/pins.env; build.sh checks it. */
-const char McpPage_MenuTitle[] = "Rosalina-MCP mcp-0 (modified Luma3DS v13.4)";
+extern GDBServer gdbServer; /* menus/debugger.c */
+
+/* The build name here must equal BUILD_NAME in rosalina-mcp/pins.env; build.sh checks it. The two texts are writable: the root
+ * menu points at them (patch P2), and Mcp_Init puts the inert words in the title (PLAN 3.4). */
+char McpPage_MenuTitle[96] = "Rosalina-MCP mcp-0 (modified Luma3DS v13.4)";
+char McpPage_ItemName[32] = "MCP...";
+
+void McpPage_SetInert(const char *word)
+{
+    size_t n;
+    if (word == NULL || word[0] == '\0')
+        return;
+    n = strlen(word);
+    if (n >= sizeof McpPage_MenuTitle)
+        n = sizeof McpPage_MenuTitle - 1u;
+    memcpy(McpPage_MenuTitle, word, n);
+    McpPage_MenuTitle[n] = '\0';
+}
+
+void McpPage_SetSkipped(bool skipped)
+{
+    strcpy(McpPage_ItemName, skipped ? "MCP... (skipped this boot)" : "MCP...");
+}
 
 #ifdef MCP_DEBUG
 /* mcp_probe.c (debug builds only). Declared here because M0b-1 adds no header. */
@@ -34,9 +64,12 @@ const char *McpProbe_Row(u32 index);
 void McpProbe_Start(u32 index);
 #endif
 
-#define PAGE_MAX_WAITS 100000u /* each wait is up to 1 s; a hard cap on the loop (C golden rule 2) */
+#define PAGE_MAX_WAITS 100000u /* each wait is up to 0.5 s; a hard cap on the loop (C golden rule 2) */
+#define REDRAW_MS 500          /* PLAN 8.1: the page redraws twice a second */
 #define RELEASE_POLLS 300u     /* the key-release wait: 300 x 10 ms, then close anyway */
-#define ALL_KEYS 0xFFFu /* the 12 pad keys; ZL, ZR and the C-stick (New 3DS) are not read: the page binds none of them */
+#define CODE_DELAY_MS 1000u    /* the pairing code appears this long after the page opens (PLAN 8.3) */
+#define ALL_KEYS 0xFFFu        /* the 12 pad keys; ZL, ZR and the C-stick (New 3DS) are not read: the page binds none of them */
+#define ROW_Y(n) (10u + (n) * SPACING_Y)
 
 /* PLAN 8.1: a button that closes the menu must not reach the app beneath. Wait until every key is up, then close. Every
  * menuRequestClose of this page goes through here. */
@@ -47,74 +80,38 @@ static void page_close(void)
     menuRequestClose();
 }
 
-static const char *link_word(u32 *code)
+static PageLink link_of(McpLinkState s)
 {
-    switch (McpMain_State(code))
+    switch (s)
     {
-        case MCP_LINK_OFF: return "off (A = start)";
-        case MCP_LINK_STARTING: return "starting";
-        case MCP_LINK_SETTLING: return "finishing an interrupted write";
-        case MCP_LINK_WAIT_WIFI: return "waiting for Wi-Fi";
-        case MCP_LINK_LISTEN_FAILED: return "listen failed 0x";
-        case MCP_LINK_READY: return "ready";
-        case MCP_LINK_LOW_MEMORY: return "not enough memory, link off";
-        case MCP_LINK_START_FAILED: return "paused after a failed start 0x";
-        case MCP_LINK_INI_DAMAGED: return "settings file damaged, link off";
-        case MCP_LINK_INERT: return "inert: not this Luma";
-        case MCP_LINK_SKIPPED: return "skipped (L+Y at boot), A = start";
-        case MCP_LINK_PAUSED: return "paused: last start did not finish, A = start";
+        case MCP_LINK_STARTING: return PG_STARTING;
+        case MCP_LINK_SETTLING: return PG_SETTLING;
+        case MCP_LINK_WAIT_WIFI: return PG_WAIT_WIFI;
+        case MCP_LINK_LISTEN_FAILED: return PG_LISTEN_FAILED;
+        case MCP_LINK_READY: return PG_READY;
+        case MCP_LINK_LOW_MEMORY: return PG_LOW_MEMORY;
+        case MCP_LINK_START_FAILED: return PG_START_FAILED;
+        case MCP_LINK_INI_DAMAGED: return PG_INI_DAMAGED;
+        case MCP_LINK_INERT: return PG_INERT;
+        case MCP_LINK_SKIPPED: return PG_SKIPPED;
+        case MCP_LINK_PAUSED: return PG_PAUSED;
+        case MCP_LINK_RELEASED: return PG_RELEASED;
+        default: return PG_OFF;
     }
-    return "?";
 }
 
-#ifndef MCP_DEBUG
-static bool link_startable(void)
-{
-    return McpMain_Startable();
-}
-#endif
+/* All page state is static: the menu thread's stack is small, and only this thread touches it. */
+static McpIni g_ini;
+static char g_line[PAGE_COLS + 1u];
+static char g_code[PAIR_CODE_LEN];
+static bool g_have_code;
+static u32 g_open_ms;
+static bool g_folders;
 
-#ifdef MCP_DEBUG
-#define EXTRA_ROWS 2u /* after the probes: start the link, hold memory */
-#else
-#define EXTRA_ROWS 0u
-#endif
-
-static void page_draw(u32 selected)
+static void put(u32 row, u32 color, size_t n)
 {
-    u32 code = 0;
-    const char *word = link_word(&code);
-    Draw_Lock();
-    Draw_DrawString(10, 10, COLOR_TITLE, McpPage_MenuTitle);
-    Draw_DrawFormattedString(10, 30, COLOR_WHITE, "Link:    %s%-6lX   clients %lu          ", word,
-                             (code != 0u || McpMain_State(NULL) == MCP_LINK_LISTEN_FAILED ||
-                              McpMain_State(NULL) == MCP_LINK_START_FAILED) ? code : 0u,
-                             McpMain_ClientCount());
-    Draw_DrawFormattedString(10, 42, COLOR_WHITE, "%-36s", /* PLAN 2.4: lasts while free SYSTEM is under the floor */
-                             McpWork_Cmd()->low_memory != 0u ? "Low memory (an applet may be open)" : "");
-    if (McpNet_BadSockets() != 0u)
-        Draw_DrawFormattedString(230, 42, COLOR_WHITE, "not non-blocking, closed: %lu", McpNet_BadSockets());
-#ifdef MCP_DEBUG
-    Draw_DrawString(10, 52, COLOR_TITLE, "Probes (A = start and close the menu)");
-    u32 count = McpProbe_Count();
-    for (u32 i = 0; i < count; i++)
-    {
-        Draw_DrawCharacter(10, 66 + i * SPACING_Y, COLOR_TITLE, i == selected ? '>' : ' ');
-        Draw_DrawFormattedString(24, 66 + i * SPACING_Y, COLOR_WHITE, "%-14s %s", McpProbe_Name(i), McpProbe_Row(i));
-    }
-    Draw_DrawCharacter(10, 66 + count * SPACING_Y, COLOR_TITLE, selected == count ? '>' : ' ');
-    Draw_DrawString(24, 66 + count * SPACING_Y, COLOR_WHITE, "link           start the link, close the menu");
-    Draw_DrawCharacter(10, 66 + (count + 1u) * SPACING_Y, COLOR_TITLE, selected == count + 1u ? '>' : ' ');
-    Draw_DrawString(24, 66 + (count + 1u) * SPACING_Y, COLOR_WHITE, "hold           hold or free 960 KB of arenas");
-    Draw_DrawString(10, 66 + (count + 2u) * SPACING_Y + 8, COLOR_WHITE, "Run mem first after a boot. B = back");
-#else
-    (void)selected;
-    Draw_DrawString(10, 52, link_startable() ? COLOR_TITLE : COLOR_WHITE,
-                    link_startable() ? "A = start the link, close the menu" : "The link is running or starting");
-    Draw_DrawString(10, 66, COLOR_WHITE, "B = back");
-#endif
-    Draw_FlushFramebuffer();
-    Draw_Unlock();
+    (void)n;
+    Draw_DrawString(10, ROW_Y(row), color, g_line);
 }
 
 static void page_clear(void)
@@ -125,50 +122,234 @@ static void page_clear(void)
     Draw_Unlock();
 }
 
-void McpPage_Show(void)
+/* The pairing code: made once the link is ready and the page has been open a second, never while paired; replaced by the core
+ * when it expires; cleared when the page closes (PLAN 8.3). */
+static void code_tick(PageLink link, bool paired)
+{
+    CmdCtx *c = McpWork_Cmd();
+    if (paired || link != PG_READY)
+    {
+        if (g_have_code)
+            link_code_clear(c);
+        g_have_code = false;
+        return;
+    }
+    if (!g_have_code && (u32)(plat_now_ms() - g_open_ms) >= CODE_DELAY_MS)
+        (void)link_code_new(c);
+    else if (g_have_code)
+        (void)link_code_check(c);
+    g_have_code = link_code_text(c, g_code) != 0;
+}
+
+static void draw_folders(void)
+{
+    const GrantList *g = McpMain_Grants();
+    u32 n = page_folder_count(g);
+    Draw_Lock();
+    Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, "Folders the AI may write (R or B: back)");
+    for (u32 i = 0; i < n && i < 18u; i++)
+    {
+        (void)page_folder_line(g, i, g_line, sizeof g_line);
+        Draw_DrawString(10, ROW_Y(2u + i), COLOR_WHITE, g_line);
+    }
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+}
+
+static void draw_inert(void)
+{
+    Draw_Lock();
+    Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
+    Draw_DrawString(10, ROW_Y(3), COLOR_WHITE, McpMain_InertWord());
+    Draw_DrawString(10, ROW_Y(8), COLOR_WHITE, "B: back");
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+}
+
+static void draw_page(PageLink link, bool paired)
+{
+    PageLinkIn li;
+    u32 code = 0;
+    u32 ip = McpNet_Ip();
+    u32 st_code = 0;
+    McpLinkState st = McpMain_State(&st_code);
+    CmdCtx *c = McpWork_Cmd();
+    uint64_t freeb = 0;
+    int a_mode;
+    size_t n;
+    (void)code;
+    memset(&li, 0, sizeof li);
+    li.link = link;
+    li.code = st_code;
+    li.minutes = McpNet_ReleaseLeftMin();
+    li.clients = McpMain_ClientCount();
+    li.paired = paired ? 1 : 0;
+    McpMain_GetIni(&g_ini);
+    (void)plat_region_free(PLAT_REGION_SYSTEM, &freeb);
+    a_mode = (st == MCP_LINK_INI_DAMAGED) ? PAGE_A_RESET : McpMain_LinkRunning() ? PAGE_A_OFF : (g_ini.enabled ? PAGE_A_START : PAGE_A_ON);
+    Draw_Lock();
+    Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
+    n = page_line_mode(g_ini.enabled, g_line, sizeof g_line);
+    put(2, COLOR_WHITE, n);
+    n = page_line_link(&li, g_line, sizeof g_line);
+    put(3, COLOR_WHITE, n);
+    n = page_line_wifi(link, ip, g_line, sizeof g_line);
+    put(4, COLOR_WHITE, n);
+    n = page_line_ports(g_ini.port, g_line, sizeof g_line);
+    put(5, COLOR_WHITE, n);
+    n = page_line_onoff("Input:      ", inputRedirectionEnabled, g_line, sizeof g_line);
+    put(6, COLOR_WHITE, n);
+    n = page_line_onoff("Debugger:   ", gdbServer.super.running, g_line, sizeof g_line);
+    put(7, COLOR_WHITE, n);
+    n = page_line_allowed(&g_ini, g_line, sizeof g_line);
+    put(8, COLOR_WHITE, n);
+    n = page_line_ai_writes(McpMain_Grants(), g_line, sizeof g_line);
+    put(9, COLOR_WHITE, n);
+    n = page_line_memory(freeb, McpMem_Floor(), c->low_memory != 0u, g_line, sizeof g_line);
+    put(10, COLOR_WHITE, n);
+    if (McpNet_BadSockets() != 0u)
+        Draw_DrawFormattedString(10, ROW_Y(11), COLOR_WHITE, "not non-blocking, closed: %-6lu             ", McpNet_BadSockets());
+    for (u32 row = 0; row < 3u; row++)
+    {
+        n = page_line_pair(paired ? 1 : 0, (int)row, ip, g_code, g_have_code ? 1 : 0, g_line, sizeof g_line);
+        put(13u + row, COLOR_WHITE, n);
+    }
+    for (u32 row = 0; row < 3u; row++)
+    {
+        n = page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
+        put(17u + row, COLOR_TITLE, n);
+    }
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+}
+
+#ifdef MCP_DEBUG
+#define EXTRA_ROWS 2u /* after the probes: start the link, hold memory */
+
+static void probes_draw(u32 selected)
+{
+    Draw_Lock();
+    Draw_DrawString(10, 10, COLOR_TITLE, "Probes (A = start and close the menu)");
+    u32 count = McpProbe_Count();
+    for (u32 i = 0; i < count; i++)
+    {
+        Draw_DrawCharacter(10, 24 + i * SPACING_Y, COLOR_TITLE, i == selected ? '>' : ' ');
+        Draw_DrawFormattedString(24, 24 + i * SPACING_Y, COLOR_WHITE, "%-14s %s", McpProbe_Name(i), McpProbe_Row(i));
+    }
+    Draw_DrawCharacter(10, 24 + count * SPACING_Y, COLOR_TITLE, selected == count ? '>' : ' ');
+    Draw_DrawString(24, 24 + count * SPACING_Y, COLOR_WHITE, "link           start the link, close the menu");
+    Draw_DrawCharacter(10, 24 + (count + 1u) * SPACING_Y, COLOR_TITLE, selected == count + 1u ? '>' : ' ');
+    Draw_DrawString(24, 24 + (count + 1u) * SPACING_Y, COLOR_WHITE, "hold           hold or free 960 KB of arenas");
+    Draw_DrawString(10, 24 + (count + 2u) * SPACING_Y + 8, COLOR_WHITE, "Run mem first after a boot. B = back");
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+}
+
+/* true = the menu was closed (a probe or the hold was started). */
+static bool probes_page(void)
 {
     u32 selected = 0;
     page_clear();
     for (u32 waits = 0; waits < PAGE_MAX_WAITS && !menuShouldExit; waits++)
     {
-        page_draw(selected);
-        u32 pressed = waitInputWithTimeout(1000);
-        if (pressed != 0u)
-            McpPlat_RandomFeed(pressed);
-#ifdef MCP_DEBUG
         u32 count = McpProbe_Count() + EXTRA_ROWS;
         u32 probes = count - EXTRA_ROWS;
+        u32 pressed;
+        probes_draw(selected);
+        pressed = waitInputWithTimeout(1000);
         if ((pressed & KEY_DOWN) && count > 0)
             selected = (selected + 1) % count;
         else if ((pressed & KEY_UP) && count > 0)
             selected = (selected + count - 1) % count;
         else if ((pressed & KEY_A) && selected < probes)
-        {
             McpProbe_Start(selected);
-            page_close();
-            return;
-        }
         else if ((pressed & KEY_A) && selected == probes)
-        {
             McpMain_RequestStart();
-            page_close();
-            return;
-        }
         else if ((pressed & KEY_A) && selected == probes + 1u)
-        {
             McpMain_RequestHoldToggle(); /* mcp_work takes or frees the arenas once the menu is shut (P11) */
-            page_close();
-            return;
-        }
-#else
-        if ((pressed & KEY_A) && link_startable())
+        else if (pressed & KEY_B)
+            return false;
+        if (pressed & KEY_A)
         {
-            McpMain_RequestStart();
             page_close();
-            return;
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+/* One key press. true = leave the page. */
+static bool act(PageAct a, PageLink link)
+{
+    switch (a)
+    {
+        case PA_ENABLE: McpMain_Request(MCP_REQ_ENABLE); page_close(); return true;
+        case PA_DISABLE: McpMain_Request(MCP_REQ_DISABLE); page_close(); return true;
+        case PA_START: McpMain_RequestStart(); page_close(); return true;
+        case PA_RESET: McpMain_Request(MCP_REQ_RESET); break;
+        case PA_PRESET: McpMain_Request(MCP_REQ_PRESET); break;
+        case PA_FORGET: McpMain_Request(MCP_REQ_FORGET); break;
+        case PA_NEWCODE:
+            if (link == PG_READY)
+                g_have_code = link_code_new(McpWork_Cmd()) == 0;
+            break;
+        case PA_FOLDERS:
+            g_folders = !g_folders;
+            page_clear();
+            break;
+        case PA_BACK: return true;
+        default: break; /* PA_NONE, and the update answers (M6d has no update to answer yet) */
+    }
+    return false;
+}
+
+void McpPage_Show(void)
+{
+    g_open_ms = plat_now_ms();
+    g_have_code = false;
+    g_folders = false;
+    page_clear();
+    for (u32 waits = 0; waits < PAGE_MAX_WAITS && !menuShouldExit; waits++)
+    {
+        PageKeyIn ki;
+        PageLink link = link_of(McpMain_State(NULL));
+        bool paired = McpPlat_Paired();
+        u32 pressed;
+        if (link == PG_INERT)
+            draw_inert();
+        else
+        {
+            code_tick(link, paired);
+            if (g_folders)
+                draw_folders();
+            else
+                draw_page(link, paired);
+        }
+        pressed = waitInputWithTimeout(REDRAW_MS);
+        if (pressed == 0u)
+            continue;
+        McpPlat_RandomFeed(pressed);
+#ifdef MCP_DEBUG
+        if ((pressed & KEY_START) && probes_page())
+            break;
+        if (pressed & KEY_START)
+        {
+            page_clear();
+            continue;
         }
 #endif
-        if (pressed & KEY_B)
-            return;
+        ki.link = link;
+        McpMain_GetIni(&g_ini);
+        ki.enabled = g_ini.enabled;
+        ki.link_running = McpMain_LinkRunning() ? 1 : 0;
+        ki.update_ready = 0;
+        ki.folder_view = g_folders ? 1 : 0;
+        if (act(page_key(&ki, pressed), link))
+            break;
     }
+    if (g_have_code)
+        link_code_clear(McpWork_Cmd()); /* the code is shown only while the page is open (PLAN 8.3) */
+    g_have_code = false;
+    memset(g_code, 0, sizeof g_code);
 }
