@@ -704,8 +704,10 @@ void McpMain_ServeRequests(void)
         t.enabled = 1;
         if (save_ini(&t) != 0)
             McpMain_SetState(MCP_LINK_START_FAILED, (u32)PLAT_E_IO);
-        else
+        else if (McpMain_Startable() || (McpMain_State(NULL) == MCP_LINK_STARTING && !McpNet_Running()))
             g_start_req = 1u; /* the loop starts it after this call: McpMain_PrepareStart reads the file just written */
+        else
+            McpBoot_Log("enable_saved_running", 0, false); /* B1: the link runs already (debug start with enabled 0): only the file changed */
     }
 }
 

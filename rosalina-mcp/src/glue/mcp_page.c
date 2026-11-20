@@ -172,10 +172,11 @@ static void draw_page(PageLink link, bool paired)
     u32 code = 0;
     u32 ip = McpNet_Ip();
     u32 st_code = 0;
-    McpLinkState st = McpMain_State(&st_code);
+    (void)McpMain_State(&st_code);
     CmdCtx *c = McpWork_Cmd();
     uint64_t freeb = 0;
     int a_mode;
+    PageKeyIn ka;
     size_t n;
     (void)code;
     memset(&li, 0, sizeof li);
@@ -186,7 +187,11 @@ static void draw_page(PageLink link, bool paired)
     li.paired = paired ? 1 : 0;
     McpMain_GetIni(&g_ini);
     (void)plat_region_free(PLAT_REGION_SYSTEM, &freeb);
-    a_mode = (st == MCP_LINK_INI_DAMAGED) ? PAGE_A_RESET : McpMain_LinkRunning() ? PAGE_A_OFF : (g_ini.enabled ? PAGE_A_START : PAGE_A_ON);
+    memset(&ka, 0, sizeof ka);
+    ka.link = link;
+    ka.enabled = g_ini.enabled;
+    ka.link_running = McpMain_LinkRunning() ? 1 : 0;
+    a_mode = page_a_mode(&ka);
     Draw_Lock();
     Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
     n = page_line_mode(g_ini.enabled, g_line, sizeof g_line);

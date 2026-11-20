@@ -111,5 +111,9 @@ typedef struct {
  * both leave it. An update ready: A and X answer it and nothing else but B. A damaged settings file: A resets and nothing
  * else but B acts (a preset on a damaged file would widen it). */
 PageAct page_key(const PageKeyIn *in, uint32_t pressed);
+/* The one rule for A and its legend (B1): RESET on a damaged file, else OFF while the link runs (checked before enabled, so A never
+ * starts over a live link), else START when enabled, else ON. page_key maps it: RESET, DISABLE, START, ENABLE. An update ready
+ * takes A first in page_key. */
+int page_a_mode(const PageKeyIn *in);
 
 #endif

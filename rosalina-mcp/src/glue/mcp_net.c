@@ -430,11 +430,29 @@ static void nap(u32 ms)
     }
 }
 
+static int g_resume_pending; /* the encoder was still busy at the last detach: McpStream_Resume waits until it is quiet */
+
+/* McpStream_Resume only over a quiet encoder: a busy one keeps g_live off; the next call detaches again and resumes when it is out. */
+static void resume_if_quiet(void)
+{
+    if (g_resume_pending)
+    {
+        g_resume_pending = McpStream_Detach(McpWork_Cmd());
+        if (g_resume_pending)
+        {
+            McpBoot_Log("enc_busy_resume_deferred", 0, false);
+            return;
+        }
+    }
+    McpStream_Resume();
+}
+
 static void teardown(void)
 {
     int enc_busy;
     close_all_conns();
     enc_busy = McpStream_Detach(McpWork_Cmd());
+    g_resume_pending = enc_busy;
     close_fd(&g_listen);
     if (g_soc)
         (void)miniSocExit();
@@ -475,7 +493,7 @@ static void park(void)
             svcSleepThread((s64)PARK_WAIT_MS * 1000000ll);
     }
     g_parked = 0u;
-    McpStream_Resume();
+    resume_if_quiet();
 }
 
 /* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor. This thread
@@ -579,6 +597,7 @@ void McpNet_ThreadMain(void)
             nap(RETRY_MS);
             continue;
         }
+        resume_if_quiet(); /* a deferred Resume (busy encoder at the last detach) is retried before serving */
         McpMain_SetState(MCP_LINK_READY, 0);
         wifi_t = plat_now_ms();
         while (!ending() && serve_step(&wifi_t))
@@ -593,8 +612,11 @@ void McpNet_ThreadMain(void)
         McpMain_SetClientCount(0);
         if (!ending())
         {
-            McpStream_Detach(McpWork_Cmd()); /* PLAN 4.6: the stream ends with the connection; the encoder may run again at once */
-            McpStream_Resume();
+            g_resume_pending = McpStream_Detach(McpWork_Cmd()); /* PLAN 4.6: the stream ends with the connection */
+            if (g_resume_pending)
+                McpBoot_Log("enc_busy_wifi_loss", 0, false); /* encoder still busy: no arena freed, no Resume yet; retried before the next serve */
+            else
+                McpStream_Resume();
             McpMain_SetState(MCP_LINK_WAIT_WIFI, 0);
         }
     }
@@ -650,6 +672,7 @@ Result McpNet_Start(u32 port)
     netctl_init(&g_ctl); /* a start begins with no reason to be down */
     plat_unlock();
     g_parked = 0u;
+    g_resume_pending = 0;
     g_off = 0u;
     for (int i = 0; i < NET_CONNS; i++)
     {

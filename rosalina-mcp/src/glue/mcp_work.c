@@ -161,6 +161,11 @@ static bool start_link(bool from_page)
     const AutoCfg *cfg;
     int rc, jit = 0, rsrc;
     bool have;
+    if (McpNet_Running())
+    {
+        McpBoot_Log("start_refused_running", 0, false); /* B1: never a second start over a live link; g_started and g_cmd stay as they are */
+        return false;
+    }
     g_started = false; /* the worker must not run on a half-made command layer */
     if (from_page)
     {
@@ -264,7 +269,7 @@ void McpWork_ThreadMain(void)
 #endif
         if (McpMain_StartRequested())
         {
-            bool ok = start_link(true); /* from a state McpMain_Startable allows: mcp_net is not running then (McpNet_Start checks) */
+            bool ok = start_link(true); /* from a state McpMain_Startable allows; start_link itself refuses at once while mcp_net runs (B1) */
             McpMain_StartEnded(ok);
             McpMain_EndStart();
             continue;

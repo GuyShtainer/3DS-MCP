@@ -361,6 +361,20 @@ size_t page_folder_line(const GrantList *g, uint32_t i, char *out, size_t cap)
 }
 
 /* ---- keys ---- */
+int page_a_mode(const PageKeyIn *in)
+{
+    if (in == NULL) {
+        return PAGE_A_ON;
+    }
+    if (in->link == PG_INI_DAMAGED) {
+        return PAGE_A_RESET;
+    }
+    if (in->link_running) {
+        return PAGE_A_OFF; /* before enabled: a link started from the debug page with enabled 0 is running, and A stops it */
+    }
+    return in->enabled ? PAGE_A_START : PAGE_A_ON;
+}
+
 PageAct page_key(const PageKeyIn *in, uint32_t pressed)
 {
     uint32_t k;
@@ -378,13 +392,16 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         if (in->update_ready) {
             return PA_UPDATE_USE;
         }
-        if (in->link == PG_INI_DAMAGED) {
+        switch (page_a_mode(in)) {
+        case PAGE_A_RESET:
             return PA_RESET;
-        }
-        if (!in->enabled) {
+        case PAGE_A_OFF:
+            return PA_DISABLE;
+        case PAGE_A_START:
+            return PA_START;
+        default:
             return PA_ENABLE;
         }
-        return in->link_running ? PA_DISABLE : PA_START;
     }
     if (k & PAGE_K_X) {
         if (in->update_ready) {

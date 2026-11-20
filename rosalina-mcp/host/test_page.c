@@ -274,6 +274,47 @@ static void page_keys(void)
     expect(page_key(NULL, PAGE_K_A) == PA_NONE, "NULL");
 }
 
+/* B1: every combination of link word x enabled x link_running x update_ready. A's action equals the action page_a_mode names, and a
+ * running link never gives PA_ENABLE or PA_START. Fails if page_key tests enabled before link_running again. */
+static void page_a_exhaustive(void)
+{
+    int l, en, run, upd;
+    for (l = 0; l < (int)PG_LINK_KINDS; l++) {
+        for (en = 0; en <= 1; en++) {
+            for (run = 0; run <= 1; run++) {
+                for (upd = 0; upd <= 1; upd++) {
+                    PageKeyIn in;
+                    PageAct a, want;
+                    int m;
+                    in.link = (PageLink)l;
+                    in.enabled = en;
+                    in.link_running = run;
+                    in.update_ready = upd;
+                    in.folder_view = 0;
+                    m = page_a_mode(&in);
+                    a = page_key(&in, PAGE_K_A);
+                    if (l == PG_INERT) {
+                        expect(a == PA_NONE, "A inert: nothing");
+                        continue;
+                    }
+                    if (upd) {
+                        expect(a == PA_UPDATE_USE, "A, update ready: use it");
+                        continue;
+                    }
+                    want = m == PAGE_A_RESET ? PA_RESET : m == PAGE_A_OFF ? PA_DISABLE : m == PAGE_A_START ? PA_START : PA_ENABLE;
+                    expect(a == want, "A equals the action page_a_mode names");
+                    expect(m == (l == PG_INI_DAMAGED ? PAGE_A_RESET : run ? PAGE_A_OFF : en ? PAGE_A_START : PAGE_A_ON), "page_a_mode: reset, off, start, on");
+                    if (run) {
+                        expect(a != PA_ENABLE && a != PA_START, "a running link never gets enable or start");
+                    }
+                }
+            }
+        }
+    }
+    expect(key(PG_READY, 0, 1, 0, 0, PAGE_K_A) == PA_DISABLE, "B1: debug start with enabled 0, A stops it");
+    expect(page_a_mode(NULL) == PAGE_A_ON, "page_a_mode NULL");
+}
+
 int main(void)
 {
     netctl_release_timer();
@@ -283,6 +324,7 @@ int main(void)
     page_presets();
     page_folders();
     page_keys();
+    page_a_exhaustive();
     if (g_failed != 0) {
         printf("test_page: %d of %d checks FAILED\n", g_failed, g_checks);
         return 1;

@@ -95,3 +95,5 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | `link_code_new/check/clear` (page) | M2-2: the return of `link_code_new` decides `g_have_code`; no random = no code and the page says so |
 | `g_ctl` (NetCtl), `g_sleep`, `g_ini`, `g_grants` | M2-2: every access is under `plat_lock`; no other lock is taken inside it except `plat_now_ms` |
 | P2 (title and item arrays), P4 (third hook) | M2-2: `git apply --check` passes on the series |
+| ENABLE never starts over a running link (B1) | `page_a_mode` checks link_running before enabled; the ENABLE branch only saves when the link runs. H1c: start from the debug page with `enabled 0`, press A: the link stops, `enabled` stays 0 |
+| `start_link` refuses while `McpNet_Running()` (B1) | returns false before touching `g_started`/`g_cmd`, logs `start_refused_running`. H1c: same check; boot.log shows no second start |
