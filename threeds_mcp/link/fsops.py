@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -46,6 +47,69 @@ RESUMABLE = frozenset({"cancelled", "not_in_place", "not_received"})  # the targ
 BUSY_RETRY_S = 10.0  # a role still held by a dead session answers BUSY for a moment
 MAX_LIST_ENTRIES = 20000
 UPLOAD_END_MARGIN_S = 5.0  # the time FS_WRITE_END (the console's hash and replace) and a settle need before the budget ends
+
+
+class SourceChanged(Exception):
+    """The host file an upload streams from is no longer what was hashed (shorter, or unreadable): the upload stops."""
+
+
+class BytesSource:
+    """An upload source held in memory."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.size = len(data)
+        self.sha = hashlib.sha256(data).digest()
+
+    def prefix_sha(self, count: int) -> bytes:
+        return hashlib.sha256(self.data[:count]).digest()
+
+    def read(self, pos: int, length: int) -> bytes:
+        return self.data[pos : pos + length]
+
+
+class FileSource:
+    """An upload source streamed from a host file of known size and SHA-256 (a 512 MB file is never held whole).
+
+    ``read`` and ``prefix_sha`` raise ``SourceChanged`` when the file is shorter than the size it was scanned with. Use as a
+    context manager: the descriptor is closed on every path."""
+
+    def __init__(self, path: str, size: int, sha256_hex: str) -> None:
+        self.path, self.size, self.sha = path, size, bytes.fromhex(sha256_hex)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            self._fd = os.open(path, flags)
+        except OSError as exc:
+            raise SourceChanged(f"cannot open {path}: {exc.strerror}") from exc
+
+    def __enter__(self) -> FileSource:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+    def read(self, pos: int, length: int) -> bytes:
+        want = min(length, self.size - pos)
+        try:
+            data = os.pread(self._fd, want, pos)
+        except OSError as exc:
+            raise SourceChanged(f"cannot read {self.path}: {exc.strerror}") from exc
+        if len(data) != want:
+            raise SourceChanged(f"{self.path} is shorter than the {self.size} bytes it was scanned with")
+        return data
+
+    def prefix_sha(self, count: int) -> bytes:
+        digest, pos = hashlib.sha256(), 0
+        while pos < count:
+            piece = self.read(pos, min(1 << 20, count - pos))
+            digest.update(piece)
+            pos += len(piece)
+        return digest.digest()
 
 
 class FsOps:
@@ -157,7 +221,7 @@ class FsOps:
         return budget_end is not None and self.link.clock.now() + 1.0 > budget_end
 
     def _change(self, name: str, frame_type: int, build: Callable[[bytes], bytes], check: Callable[[float | None], bool | None],
-                budget_s: float | None) -> Settled:
+                budget_s: float | None, reconnect_s: float | None = None) -> Settled:
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", f"{name} was not sent: the tool's time is used up")
         try:
@@ -168,19 +232,20 @@ class FsOps:
         except LinkError as exc:
             return settle_connect_error(exc)
         budget_end = None if budget_s is None else self.link.clock.now() + budget_s
-        op = Op(op_id, name, frame_type, role=frames.ROLE_BULK, check=lambda _lk: check(budget_end), budget_end=budget_end)
+        window = {} if reconnect_s is None else {"reconnect_s": reconnect_s}
+        op = Op(op_id, name, frame_type, role=frames.ROLE_BULK, check=lambda _lk: check(budget_end), budget_end=budget_end, **window)
         return self.link.run(op, body)
 
-    def mkdir(self, path: str, budget_s: float | None = None) -> Settled:
+    def mkdir(self, path: str, budget_s: float | None = None, reconnect_s: float | None = None) -> Settled:
         def check(end: float | None) -> bool | None:
             entry = self._probe(path, end)
             return None if entry is None else entry.is_dir
 
-        return self._change("FS_MKDIR", frames.T_FS_MKDIR, lambda i: frames.encode_fs_one(i, path), check, budget_s)
+        return self._change("FS_MKDIR", frames.T_FS_MKDIR, lambda i: frames.encode_fs_one(i, path), check, budget_s, reconnect_s)
 
-    def delete(self, path: str, budget_s: float | None = None) -> Settled:
+    def delete(self, path: str, budget_s: float | None = None, reconnect_s: float | None = None) -> Settled:
         return self._change("FS_DELETE", frames.T_FS_DELETE, lambda i: frames.encode_fs_one(i, path),
-                            lambda end: self._probe(path, end) is None, budget_s)
+                            lambda end: self._probe(path, end) is None, budget_s, reconnect_s)
 
     def rename(self, source: str, target: str, budget_s: float | None = None) -> Settled:
         def check(end: float | None) -> bool | None:
@@ -233,30 +298,41 @@ class FsOps:
         ``value`` is a dict with the size, the SHA-256 and the number of resumes. A drop is resumed (up to ``MAX_RESUMES``
         times). After the first attempt no REFUSED is returned: a failed reconnect gives the earlier settled answer. Every
         blocking step is cut at the budget."""
+        return self.write_source(path, BytesSource(data), budget_s)
+
+    def write_source(self, path: str, source: BytesSource | FileSource, budget_s: float | None = None, *, resume_first: bool = False,
+                     max_resumes: int = MAX_RESUMES, reconnect_s: float | None = None, stop: Callable[[], bool] | None = None,
+                     progress: Callable[[int], None] | None = None) -> Settled:
+        """``write`` for any source. ``resume_first`` sends the first attempt with the resume flag (a folder copy: a part file
+        left by an earlier run is continued; with none the console starts at 0). ``reconnect_s`` is the window for settling a
+        lost reply (a folder copy passes 600). ``stop()`` true ends the upload at the next piece: the connection is closed, the
+        console keeps the part file and writes ``cancel``, and the settled answer is returned without a resume. ``progress(pos)``
+        is called after each piece sent. A source that changed ends FAILED ``source_changed``."""
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", "FS_WRITE_BEGIN was not sent: the tool's time is used up")
         clock = self.link.clock
         budget_end = None if budget_s is None else clock.now() + budget_s
-        sha = hashlib.sha256(data).digest()
-        resume, resumes = False, 0
+        sha, size = source.sha, source.size
+        resume, resumes = resume_first, 0
         earlier: Settled | None = None  # the settled answer of the attempt before (set once a resume is wanted)
+        window = {} if reconnect_s is None else {"reconnect_s": reconnect_s}
 
         def valued(settled: Settled) -> Settled:
             """The proven OK of a settle carries the same value as a plain OK (the tool reads it)."""
             if settled.kind is ResultKind.OK and settled.value is None:
-                return replace(settled, value={"size": len(data), "sha256": sha.hex(), "resumes": resumes})
+                return replace(settled, value={"size": size, "sha256": sha.hex(), "resumes": resumes})
             return settled
 
         while True:
             try:
                 op_id = self.link.new_op_id()
-                body = frames.encode_write_begin(op_id, path, len(data), sha)
+                body = frames.encode_write_begin(op_id, path, size, sha)
             except FrameError as exc:
                 return earlier or _refused("bad_request", str(exc))
             except LinkError as exc:
                 return earlier or settle_connect_error(exc)
             op = Op(op_id, "FS_WRITE", frames.T_FS_WRITE_BEGIN, role=frames.ROLE_BULK, budget_end=budget_end,
-                    check=lambda _lk: self._hash_matches(path, sha, budget_end))
+                    check=lambda _lk: self._hash_matches(path, sha, budget_end), **window)
             try:
                 deadline = clock.now() + 30.0 if budget_end is None else min(clock.now() + 30.0, budget_end)
                 client = self._bulk_client(deadline)
@@ -265,7 +341,10 @@ class FsOps:
             if client is None:
                 return earlier or _failed("link_lost", "nothing_sent", "no bulk connection")
             try:
-                outcome = self._upload_once(client, op, body, data, sha, resume, budget_end)
+                outcome = self._upload_once(client, op, body, source, resume, budget_end, stop, progress)
+            except SourceChanged as exc:
+                self.link.close_role(frames.ROLE_BULK)  # the console keeps the part file and writes `cancel`; the target is unchanged
+                return _failed("source_changed", "console_reply", str(exc))
             except ConsoleError as exc:
                 self.link.close_role(frames.ROLE_BULK)  # an upload the console stopped is closed, not reused; its ERR settles it
                 return settle_console_error(exc)
@@ -277,7 +356,9 @@ class FsOps:
                 except Exception as exc:  # noqa: BLE001 - the frame went out: never FAILED
                     return _unknown("internal_after_send", f"FS_WRITE may have run; unexpected {type(exc).__name__} while settling")
                 out_of_time = budget_end is not None and clock.now() + 5.0 > budget_end
-                if (settled.kind is ResultKind.FAILED and settled.code in RESUMABLE and resumes < MAX_RESUMES and not out_of_time):
+                stopped = stop is not None and stop()
+                if (settled.kind is ResultKind.FAILED and settled.code in RESUMABLE and resumes < max_resumes and not out_of_time
+                        and not stopped):
                     resumes += 1
                     resume = True
                     earlier = settled  # settled: the target is unchanged
@@ -291,31 +372,46 @@ class FsOps:
                 continue
             return valued(_ok("console_reply", f"{path} written and checked by the console"))
 
-    def _upload_once(self, client, op: Op, body: bytes, data: bytes, sha: bytes, resume: bool, budget_end: float | None) -> str:  # noqa: ANN001
+    def _upload_once(self, client, op: Op, body: bytes, source: BytesSource | FileSource, resume: bool,  # noqa: ANN001
+                     budget_end: float | None, stop: Callable[[], bool] | None = None,
+                     progress: Callable[[int], None] | None = None) -> str:
         clock = self.link.clock
         silence = self._silence(budget_end)
+        size = source.size
         reply = client.call_s(frames.T_FS_WRITE_BEGIN, body, silence_s=silence, deadline=budget_end,
                               flags=frames.FLAG_RESUME if resume else 0)
         try:
             offset, prefix = frames.decode_write_begin_reply(reply)
         except FrameError as exc:
             raise LinkProtocolError(str(exc)) from exc
-        if offset > len(data) or (not resume and offset != 0):
+        if offset > size or (not resume and offset != 0):
             raise LinkProtocolError("the console offered an offset the upload cannot use")
-        if offset and hashlib.sha256(data[:offset]).digest() != prefix:
+        if offset and source.prefix_sha(offset) != prefix:
             client.call_s(frames.T_ABORT, b"", silence_s=silence, deadline=budget_end)  # the part file is deleted
             return "restart"
         pos = offset
-        while pos < len(data):
+        if progress is not None:
+            progress(pos)
+        while pos < size:
             if budget_end is not None and clock.now() + UPLOAD_END_MARGIN_S > budget_end:
                 client.close()  # the rest cannot be sent in time: the console writes `cancel` for a drop before WRITE_END
                 raise LinkLost("the tool's time ends before the upload can finish")
+            if stop is not None and stop():
+                client.close()  # a stop: the console writes `cancel` and keeps the part file
+                raise LinkLost("the upload was stopped by the caller")
             client.poll_console_error()  # an ERR the console already sent settles the upload: no more DATA, no WRITE_END
-            client.send_data(data[pos : pos + frames.MAX_LEN_BULK], timeout_s=self._silence(budget_end))
-            pos += frames.MAX_LEN_BULK
+            piece = source.read(pos, frames.MAX_LEN_BULK)
+            client.send_data(piece, timeout_s=self._silence(budget_end))
+            pos += len(piece)
+            if progress is not None:
+                progress(pos)
         if budget_end is not None and clock.now() + UPLOAD_END_MARGIN_S > budget_end:
             client.close()
             raise LinkLost("the tool's time ends before FS_WRITE_END can be answered")
         client.poll_console_error()
         client.call_s(frames.T_FS_WRITE_END, b"", silence_s=self._silence(budget_end), deadline=budget_end)
         return "done"
+
+    def status(self) -> Settled:
+        """``value`` is the console's ``Status`` (read-only; a lost reply is FAILED ``link_lost``)."""
+        return self.link.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())

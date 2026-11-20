@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import anyio.from_thread
+import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
 from threeds_mcp.script import ScriptError, Step, validate_script
@@ -56,6 +58,8 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 LOG = logging.getLogger("threeds_mcp.gate")
 
 CLEANUP_TIMEOUT_S = 3.0
+JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
+JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
 ABORT_ACK_S = 0.5  # an abort the guard does not acknowledge within this is treated as not delivered (SR-2)
 RECORD_BOUND_S = 1.0  # the transcript line of an interrupted call must be written within this, else the server latches
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
@@ -287,6 +291,8 @@ class Gate:
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
+        self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
+        self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
 
     @property
@@ -296,8 +302,32 @@ class Gate:
 
     @property
     def busy(self) -> bool:
-        """True while a console tool holds the mutex."""
-        return self._mutex.locked()
+        """True while a console tool holds the mutex or a background job (a folder copy) runs: the machine lock is never
+        released under a job (``release_if_idle``, ``n3ds_release``)."""
+        return self._mutex.locked() or self._job_probe() is not None
+
+    def set_job_probe(self, probe: Callable[[], str | None]) -> None:
+        """Tell the gate how to see a background job: ``probe()`` is the running job's id, or None."""
+        self._job_probe = probe
+
+    def latch_reason(self) -> str | None:
+        """The reason of any latch (the in-memory one, then the two on-disk records), or None. No network; any thread."""
+        return self.memory_latch or self.peek_latch()
+
+    def latch_from_thread(self, reason: str) -> None:
+        """Latch for a background job's UNKNOWN, from the job's thread: what ``_ensure_latched`` does for a foreground UNKNOWN
+        (the guard's durable latch with a short timeout, else the pending record, then the run's note and the context). It runs
+        on the server's event loop; with no loop to reach it writes the pending record and the run's note directly."""
+        token = self._token
+        if token is not None:
+            try:
+                anyio.from_thread.run(self._latch_for_job, reason, token=token)
+                return
+            except Exception as exc:  # noqa: BLE001 - a stopped loop, a cancelled task, a guard error: the latch must still land
+                LOG.error("job latch could not go through the event loop: %r", exc)
+        self._invalidate_context()
+        self._write_pending(None, reason)
+        self._note_run_latch(reason)
 
     def peek_latch(self) -> str | None:
         """The on-disk latch reason (no network); used to name the latch on early refusals."""
@@ -366,6 +396,9 @@ class Gate:
         if holder is not None:
             return self._finish(refused(Reason.LOCK_HELD, f"held by pid {holder.pid} in {holder.session_dir}"))
         async with self._mutex:
+            self._token = anyio.lowlevel.current_token()
+            if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
+                return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
             try:
                 try:
                     budget = spec.budget_for(args)  # SR-3: the budget of the console as it is NOW, not as it was queued
@@ -532,13 +565,27 @@ class Gate:
         session.latch_seen = f"guard lost during {session.spec.name}"
         self._invalidate_context()
 
-    def _write_pending(self, session: GateSession, reason: str) -> None:
+    async def _latch_for_job(self, reason: str) -> None:
+        self._invalidate_context()
+        done = False
+        with anyio.CancelScope(shield=True):
+            try:
+                with anyio.fail_after(JOB_LATCH_TIMEOUT_S):
+                    done = await self.console.guard.latch(reason)
+            except (OSError, TimeoutError):
+                done = False
+            if not done:
+                self._write_pending(None, reason)
+        self._note_run_latch(reason)
+
+    def _write_pending(self, session: GateSession | None, reason: str) -> None:
         """Write latch-pending; if that fails the gate keeps the latch in memory (until restart)."""
         try:
             self.console.guard.latch_pending(reason)
         except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
             LOG.error("latch-pending write failed: %r", exc)
-            session.latch_error = f"{type(exc).__name__}: {exc}"
+            if session is not None:
+                session.latch_error = f"{type(exc).__name__}: {exc}"
             self.memory_latch = self.memory_latch or reason
 
     def _invalidate_context(self) -> None:

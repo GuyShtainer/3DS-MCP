@@ -35,6 +35,8 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 
 SHORT_BUDGET = ToolBudget.of(10.0)  # exists, rm, ls: a few round trips
 PREVIEW_CHARS = 2000
+RM_MIN_STEP_S = 3.0  # a recursive rm starts no delete with less than this left (about one settle window): the end is FAILED partial, not a latch
+RM_TREE_MAX = 300  # entries one recursive rm walks (each is one settled delete inside the 30 s budget)
 LINK_BUDGET = ToolBudget.of(30.0)  # the link-only file tools: 24 s of work after the margin
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vFile throughput)
 LINK_PUT_CAP_BYTES = 1024 * 1024  # one link put, until the H2 rows measure the block-write rate (M6b review S5)
@@ -53,6 +55,54 @@ def _preview(data: bytes) -> dict[str, str]:
 def _check_local(local: str, cap: int, *, run_folder: Path | None = None, sources: Iterable[str] = ()) -> bytes:
     """The bytes of the host file a put reads (allowlist, denylist and inode-checked read: see the local module)."""
     return read_local(local, cap, run_folder=run_folder, sources=sources)
+
+
+def remove_tree(link_files: LinkFiles, ops: FsOps, root: str, budget_s: float) -> link.Settled:
+    """Delete ``root`` and everything below it over the link. OK carries the number of entries removed (the root included).
+    Order: the root through the wall first (``holds_protected_tree`` is in it), then the whole walk, then every entry through the
+    wall, and only then the first delete; a refusal at any of these sends nothing. Each delete is its own settled call, so a
+    FAILED half-way is a known state (the entries already deleted stay deleted); an UNKNOWN delete is returned as UNKNOWN."""
+    grants = link_files.runner.grants.folders
+    if (refusal := link_files.wall("delete", root, None, grants)) is not None:
+        return refusal
+    clock = ops.link.clock  # the budget is in the link clock's seconds
+    started = clock.now()
+    found = ops.stat(root, budget_s)
+    if found.kind is not link.ResultKind.OK:
+        return found
+    if not found.value.is_dir:  # type: ignore[union-attr]
+        return link._refused("not_a_folder", f"{root} is a file; call rm without recursive")
+    order: list[str] = []  # parents before children; deleted in reverse
+    todo = [root]
+    while todo:
+        folder = todo.pop()
+        order.append(folder)
+        listing = ops.list(folder, max(budget_s - (clock.now() - started), 0.1))
+        if listing.kind is not link.ResultKind.OK:
+            return listing
+        for entry in listing.value:  # type: ignore[union-attr]
+            if len(order) + len(todo) >= RM_TREE_MAX:  # before the entry is appended or walked through the wall
+                return link._refused("too_many", f"{root} holds more than {RM_TREE_MAX} entries; remove it in parts")
+            child = f"{folder}/{entry.name}"
+            if (refusal := link_files.wall("delete", child, None, grants)) is not None:
+                return refusal
+            (todo if entry.is_dir else order).append(child)
+    for done_count, victim in enumerate(reversed(order)):
+        left = budget_s - (clock.now() - started)
+        if left < RM_MIN_STEP_S:
+            return link._failed("budget_exhausted", "partial", f"stopped after {done_count} of {len(order)} deletes: the tool's time ran out; call again")
+        settled = ops.delete(victim, left)
+        if settled.kind is link.ResultKind.FAILED and settled.code == "not_found":
+            continue  # already gone
+        if settled.kind is not link.ResultKind.OK:
+            if settled.kind is link.ResultKind.FAILED:
+                return link._failed(settled.code, "partial", f"{victim}: {settled.message}; {done_count} entries were deleted before it")
+            return settled
+    return _ok_count(len(order))
+
+
+def _ok_count(count: int) -> link.Settled:
+    return link.Settled(link.ResultKind.OK, "ok", "deleted", value=count)
 
 
 def _entry_dict(entry: Any) -> dict[str, Any]:
@@ -84,7 +134,7 @@ class LinkFiles:
 
     def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
         """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs
-        (and, for a rename or delete, any folder that holds them: M6b re-check 2 B1). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
+        (and, for a rename, delete or write, any folder that holds them: M6b re-check 2 B1, re-check 3 N6). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
         for one in (path, path2):
             if one is None:
                 continue
@@ -92,7 +142,8 @@ class LinkFiles:
             probe = f"{canon}/x" if op == "mkdir" else canon
             if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
-            if op in ("rename", "delete") and self.policy.holds_protected_tree(canon):
+            if op in ("rename", "delete", "write") and self.policy.holds_protected_tree(canon):
+                # "write" (M6 re-check 3 N6): a file put at a protected folder's own path, or above it, would stand where the app makes its folder
                 return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of evidence logs or of the test app")
         return None
 
@@ -309,6 +360,23 @@ def build_file_tools(
 
         return await _link_run(session, "n3ds_rm", f"rm {path}", call, decision, done, effect=True)
 
+    async def _link_rm_tree(session: GateSession, path: str, decision: Any) -> ToolResult:
+        """``n3ds_rm recursive``: the Mac walks the folder and sends one delete per entry, deepest first (PLAN 6.6). Nothing is
+        sent until the root has passed ``holds_protected_tree`` and every entry has passed the wall (M6 re-check 3 N5)."""
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            return remove_tree(link_files, FsOps(lk), target, budget_s)  # type: ignore[arg-type]
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is link.ResultKind.FAILED and settled.code == "not_found":
+                return ok(f"{path} was already gone", deleted=False, route="link")
+            if settled.kind is link.ResultKind.OK:
+                return ok(f"deleted {path} and the {settled.value} entries below it", deleted=True, entries=settled.value, route="link")
+            return render(settled, f"rm -r {path}")
+
+        return await _link_run(session, "n3ds_rm", f"rm -r {path}", call, decision, done, effect=True)
+
     async def _link_ls(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
 
@@ -393,11 +461,15 @@ def build_file_tools(
             backup_tail=detail.backup_tail or None,
         )  # fmt: skip
 
-    async def n3ds_rm(session: GateSession, path: str) -> ToolResult:
+    async def n3ds_rm(session: GateSession, path: str, recursive: bool = False) -> ToolResult:
         """Stock route: delete a file this server created in this run (nothing else, ever). Link route: delete a file or an empty
-        folder strictly below /3ds-mcp, /3ds or a granted folder (never the probe tree, the evidence logs or a system path)."""
+        folder strictly below /3ds-mcp, /3ds or a granted folder (never the probe tree, the evidence logs or a system path).
+        With recursive=true (link route only) the folder and everything in it go, one delete per entry; a folder that holds
+        evidence logs or the test app's folder is refused before anything is sent, and at most 300 entries are walked."""
         if link_files is not None and (road := await link_files.runner.decide("n3ds_rm")).route == "link" and road.refusal is None:
-            return await _link_rm(session, path, road)
+            return await (_link_rm_tree if recursive else _link_rm)(session, path, road)
+        if recursive:
+            return refused(Reason.PATH_POLICY, "recursive rm needs the Rosalina link; the stock route deletes one file this server created")
         await session.require_gdb()
         try:
             gone = await files.rm(path)
@@ -424,7 +496,8 @@ def build_file_tools(
         ToolSpec("n3ds_exists", n3ds_exists, Kind.CONSOLE, n3ds_exists.__doc__ or "", SHORT_BUDGET),
         ToolSpec("n3ds_get", n3ds_get, Kind.CONSOLE, n3ds_get.__doc__ or "", transfer_budget()),
         ToolSpec("n3ds_put", n3ds_put, Kind.CONSOLE, n3ds_put.__doc__ or "", transfer_budget()),
-        ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "", SHORT_BUDGET),
+        ToolSpec("n3ds_rm", n3ds_rm, Kind.CONSOLE, n3ds_rm.__doc__ or "",
+                 lambda args: transfer_budget() if args.get("recursive") else SHORT_BUDGET),  # a recursive rm walks and deletes entry by entry
         ToolSpec("n3ds_ls", n3ds_ls, Kind.CONSOLE, n3ds_ls.__doc__ or "", SHORT_BUDGET),
     ]
 

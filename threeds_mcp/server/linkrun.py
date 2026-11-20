@@ -82,6 +82,11 @@ class LinkRunner:
         self._target = link_target or link.default_link_target
         self._factory = link_factory or (lambda target: link.Link(target))
 
+    def open_link(self) -> link.Link | None:
+        """A new ``Link`` for a job that outlives one tool call (a folder copy), or None when no key is stored. The caller closes it."""
+        target = self._target()
+        return None if target is None else self._factory(target)
+
     async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False) -> RouteDecision:
         """The road for ``tool``: link, or stock for a tool that has one (``auto``)."""
         return await self.routes.resolve("auto", bit=bit, link_only=link_only, tool=tool)
