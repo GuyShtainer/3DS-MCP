@@ -95,6 +95,20 @@ and `sense-ir` H1b-18, `sense-nfc` H1b-19, `sense-scan` and `sense-cecd` H1b-20.
 Each probe also prints the usual `<row> probe <name> start` and `done` markers. The arena at 0x0E400000 is zeroed and
 freed on every path (`arena-free res=0`); a failed mic unmap keeps it mapped and unused.
 
+Fix notes (SN-1 line review):
+- The `arena` line has `flush=`: the code of `svcFlushProcessDataCache` over the arena after the zeroing (the cache is
+  cleaned to RAM before any DMA writes into it). `0xffffffff` means the map failed and no flush was made.
+- `sense-nfc`'s `scan` line has `open=` (the private nfc:u handle) and `tries=` (Initialize tries, at most 20, 50 ms apart).
+- `sense-scan` writes the plain lines `<row> sense-scan scan-start` and `scan-end` around the one request. The Mac measures
+  the link's silence only between the last ping reply before `scan-start` and the first reply after `scan-end`; with
+  `sent=0` or no result line, check (b) is NOT RUN ("no scan sent"), and so is it when no ping reply came before the scan.
+- Departures to read the numbers with: the pair capture does not call `CAMU_SynchronizeVsyncTiming`; the light read inside
+  `sense-cam` starts a capture without SetReceiving; the camera status calls IsBusy on port 1 and port 2 (two calls, not
+  one, PLAN/SENSORS 25.7 counts one); `sense-motion` counts changes of the HID ring's tick and index word (a ring that
+  takes a new entry), read straight from the shared memory, so a rate is the ring's update rate, not a change of value;
+  a kept mic arena is zeroed but cannot be unmapped later (the mic session is closed in this debug build).
+- `sense-light` and the light read use a private `qtm:s` session, never libctru's shared QTM handle.
+
 ## Unchanged (H0)
 
 `H0-6 mem`, `H0-7 threads`, `H0-8 services`, `H0-9 net`, `H0-11 hold` lines are as in H0. New in this build: `H0-9 net

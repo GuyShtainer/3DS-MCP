@@ -151,6 +151,8 @@ static void holder(void)
     h = hin(0u, 1, 0u, 0, 1, 0);
     o = sense_holder_decide(0u, SENSE_PORT_CAM_Q, &h);
     check("system-holder port, idle: free", o.verdict == SENSE_VERDICT_FREE && o.detail == 0u);
+    o = sense_holder_decide(0u, SENSE_PORT_CAM_C, &h);
+    check("system-holder cam:c, status read, not busy: free (review S3)", o.verdict == SENSE_VERDICT_FREE && o.detail == 0u);
     h = hin(0u, 1, 0u, 1, 1, 0);
     o = sense_holder_decide(0u, SENSE_PORT_CAM_Q, &h);
     expect_u32("system-holder port, busy: BUSY", o.detail, 0u | (3u << 8) | (1u << 12) | (1u << 13));

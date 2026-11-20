@@ -98,6 +98,15 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "APT_HardwareResetAsync": _IPC,
     "nwmExtInit": _INIT, "nwmExtExit": _INIT, "NWMEXT_ControlWirelessEnabled": _IPC,
     "PMDBG_GetCurrentAppInfo": _IPC, "pmDbgGetSessionHandle": _IPC,
+    # SN-1 sensor probes (review S6). Each wrapper below is one command-buffer body plus one svcSendSyncRequest, as read in the
+    # pinned libctru 2.7.1 sources (services/cam.c, hid.c, ir.c, ptmu.c; no array local), so the _IPC bound covers it. camInit,
+    # iruInit and their exits open or close a service session and a few handles (the _INIT estimate).
+    "CAMU_Activate": _IPC, "CAMU_ClearBuffer": _IPC, "CAMU_GetMaxBytes": _IPC, "CAMU_IsBusy": _IPC, "CAMU_SetAutoExposure": _IPC, "CAMU_SetAutoWhiteBalance": _IPC, "CAMU_SetFrameRate": _IPC, "CAMU_SetNoiseFilter": _IPC, "CAMU_SetOutputFormat": _IPC, "CAMU_SetReceiving": _IPC, "CAMU_SetSize": _IPC, "CAMU_SetTransferBytes": _IPC, "CAMU_SetTrimming": _IPC, "CAMU_StartCapture": _IPC, "CAMU_StopCapture": _IPC,
+    "IRU_GetRecvFinishedEvent": _IPC, "IRU_SetBitRate": _IPC, "IRU_Shutdown": _IPC, "IRU_StartRecvTransfer": _IPC, "IRU_WaitRecvTransfer": _IPC,
+    "HIDUSER_EnableAccelerometer": _IPC, "HIDUSER_DisableAccelerometer": _IPC, "HIDUSER_EnableGyroscope": _IPC,
+    "HIDUSER_DisableGyroscope": _IPC, "PTMU_GetStepHistory": _IPC, "PTMU_GetTotalStepCount": _IPC,
+    "camInit": _INIT, "camExit": _INIT, "iruInit": _INIT, "iruExit": _INIT,
+    "svcControlService": _SVC, "svcInvalidateProcessDataCache": _SVC,
 }
 
 # A caller that makes an indirect call, with why that is accepted. The callee is not a graph edge, so its own stack

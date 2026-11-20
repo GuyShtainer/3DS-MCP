@@ -2237,7 +2237,7 @@ static void sn_emit(SenseLine *l)
     if (s != NULL)
         plog("%s", s);
     else
-        plog("H1b-15 sense line refused (a key, a word or the length)");
+        plog("%.6s sense line refused (a key, a word or the length)", l->buf != NULL ? l->buf : "H1b");  /* the row: the line's first word */
 }
 
 static bool sn_stop(void)
@@ -2264,12 +2264,49 @@ static void sn_close(Handle *h)
     *h = 0;
 }
 
+/* ---- qtm:s luminance on a PRIVATE handle (SN-1 review S1) ----
+ * libctru's qtm globals (the session handle and its refcount) are shared with Rosalina, which writes a stolen qtm:sp session
+ * straight into the global handle: the library's init, exit and wrappers would overwrite and then close it. The probe never calls them: it
+ * opens its own session and sends GetCameraLuminance (0x402,0,0) as qtm.c QTMS_GetCameraLuminance does (result cmdbuf[1],
+ * the float in cmdbuf[2]). */
+static Result sn_qtm_open(Handle *h)
+{
+    return sn_open(h, "qtm:s");
+}
+
+static Result sn_qtm_lux(Handle h, float *out)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+    Result r;
+    cmdbuf[0] = IPC_MakeHeader(0x402, 0, 0);
+    r = svcSendSyncRequest(h);
+    if (R_FAILED(r))
+        return r;
+    r = (Result)cmdbuf[1];
+    if (R_SUCCEEDED(r))
+        memcpy(out, &cmdbuf[2], sizeof(float));
+    return r;
+}
+
+/* lux as hundredths, clamped first: a NaN or a huge value must not reach the float to int cast (review N11) */
+static int32_t sn_lux_x100(float lux)
+{
+    float v = lux * 100.0f;
+    if (!(v == v)) /* NaN */
+        return 0;
+    if (v > 2000000000.0f)
+        return 2000000000;
+    if (v < -2000000000.0f)
+        return -2000000000;
+    return (int32_t)v;
+}
+
 /* ---- the arena ---- */
 static bool sn_arena_map(const char *row, const char *name)
 {
     u32 out = 0;
     u32 free_sys = osGetMemRegionFree(MEMREGION_SYSTEM);
-    Result res = 0;
+    Result res = 0, flush = 0xFFFFFFFFu;
     bool ok = false;
     if (g_sn.arena_kept)
     {
@@ -2289,10 +2326,13 @@ static bool sn_arena_map(const char *row, const char *name)
         {
             g_sn.arena_up = true;
             memset((void *)SN_ARENA_ADDR, 0, SN_ARENA_SIZE);
+            /* the zeroing leaves dirty lines in L1 (and L2): clean them to RAM before any DMA writes underneath (review S4) */
+            flush = svcFlushProcessDataCache(CUR_PROCESS_HANDLE, SN_ARENA_ADDR, SN_ARENA_SIZE);
         }
     }
     SN_LINE(l, b, row, name, "arena");
     sense_line_hex(&l, "res", (u32)res);
+    sense_line_hex(&l, "flush", (u32)flush);
     sense_line_dec(&l, "free_kb", free_sys >> 10);
     sense_line_dec(&l, "up", ok ? 1u : 0u);
     sn_emit(&l);
@@ -2370,6 +2410,18 @@ static SenseHolderOut sn_check(u8 bit, u8 port, const char *name, int kind, int 
         {
             in.status_made = 1;
             in.status_code = (u32)sn_status(h, kind, &in.status_busy);
+            if (in.status_code != 0u && kind == SN_STATUS_CAM)
+            {
+                /* the stolen session would not answer: the four camera ports drive the same hardware, so read IsBusy on a
+                 * session of cam:u (review S3) */
+                Handle u = 0;
+                if (R_SUCCEEDED(sn_open(&u, "cam:u")))
+                {
+                    in.status_busy = 0;
+                    in.status_code = (u32)sn_status(u, kind, &in.status_busy);
+                }
+                sn_close(&u);
+            }
         }
     }
     sn_close(&h);
@@ -2386,16 +2438,16 @@ typedef struct {
 
 static const SnPort k_sn_ports[] = {
     {"cam:u", SENSE_PORT_CAM_U, SN_BIT_CAM, SN_STATUS_CAM, 0},
-    {"cam:c", SENSE_PORT_CAM_C, SN_BIT_CAM, SN_STATUS_NONE, 0},
+    {"cam:c", SENSE_PORT_CAM_C, SN_BIT_CAM, SN_STATUS_CAM, 0},
     {"cam:s", SENSE_PORT_CAM_S, SN_BIT_CAM, SN_STATUS_CAM, 0},
-    {"cam:q", SENSE_PORT_CAM_Q, SN_BIT_CAM, SN_STATUS_NONE, 1},
+    {"cam:q", SENSE_PORT_CAM_Q, SN_BIT_CAM, SN_STATUS_CAM, 1},
     {"mic:u", SENSE_PORT_MIC_U, SN_BIT_MIC, SN_STATUS_MIC, 0},
 };
 #define SN_PORTS (sizeof k_sn_ports / sizeof k_sn_ports[0])
 
 /* the harmless services the canary may use: no sensor port, none of 25.17's locked names (G-SN picks the one held by no
  * process in any of its places); the line carries the index, never the name */
-static const char *const k_sn_canary[] = {"news:u", "news:s", "boss:U", "boss:P", "nim:aoc", "frd:n", "ampxi:u"};
+static const char *const k_sn_canary[] = {"news:u", "news:s", "boss:U", "boss:P", "nim:aoc", "frd:n"};
 #define SN_CANARY_N (sizeof k_sn_canary / sizeof k_sn_canary[0])
 
 /* The canary of 25.1: fs:USER found, and one fresh session of a candidate found. Returns the SENSOR_FAIL detail (0 = reliable).
@@ -2665,7 +2717,7 @@ void McpProbe_SenseCam(void)
     u32 hold = sn_holders_cam();
     u32 canary = sn_canary(row, name, false);
     Result cam_res = 0;
-    bool qtm_up = false;
+    Handle qtm = 0;
     {
         SN_LINE(l, b, row, name, "check");
         sense_line_hex(&l, "holder", hold);
@@ -2687,28 +2739,27 @@ void McpProbe_SenseCam(void)
     }
     if (R_SUCCEEDED(cam_res))
     {
-        qtm_up = R_SUCCEEDED(qtmInit(QTM_SERVICE_SYSTEM));
+        (void)sn_qtm_open(&qtm); /* a private handle, never libctru's shared one (review S1) */
         for (u32 i = 0; i < SN_CAMS && !sn_stop(); i++)
         {
             sn_cam_one(&k_sn_cams[i]);
         }
-        if (qtm_up) /* light during a camera frame (rev2 review 2 section 4): one read while the outer camera runs */
+        if (qtm != 0) /* light during a camera frame (rev2 review 2 section 4): one read while the outer camera runs */
         {
             float lux = 0.0f;
             Result lr;
             (void)CAMU_Activate(SELECT_OUT1);
             (void)CAMU_StartCapture(PORT_CAM1);
             svcSleepThread(SN_WAIT_NS(200));
-            lr = QTMS_GetCameraLuminance(&lux);
+            lr = sn_qtm_lux(qtm, &lux);
             (void)CAMU_StopCapture(PORT_BOTH);
             (void)CAMU_Activate(SELECT_NONE);
             SN_LINE(l, b, row, name, "light-frame");
             sense_line_hex(&l, "res", (u32)lr);
-            sense_line_sdec(&l, "lux_x100", (int32_t)(lux * 100.0f));
+            sense_line_sdec(&l, "lux_x100", sn_lux_x100(lux));
             sn_emit(&l);
         }
-        if (qtm_up)
-            qtmExit();
+        sn_close(&qtm);
         camExit(); /* CAMU_DriverFinalize and the session closed */
     }
     sn_arena_free(row, name);
@@ -2835,7 +2886,8 @@ void McpProbe_SenseMic(void)
     if (mapped && R_FAILED(r_unmap))
     {
         g_sn.arena_kept = true; /* the mic may still write into it: kept mapped, never reused this boot */
-        plog("%s %s arena kept: the unmap failed", row, name);
+        memset((void *)SN_ARENA_ADDR, 0, SN_ARENA_SIZE); /* our own mapping stays writable: no sample stays behind (review N6) */
+        plog("%s %s arena kept, zeroed: the unmap failed; no retry is possible, the mic session is closed (debug build)", row, name);
     }
     else
         sn_arena_free(row, name);
@@ -2843,25 +2895,45 @@ void McpProbe_SenseMic(void)
 }
 
 /* ---- H1b-17 sense-motion: the HID rings, read from the shared memory the menu thread set up ---- */
+/* The HID rings are read straight from the shared memory (review S2): hidAccelRead/hidGyroRead return a copy that only
+ * hidScanInput updates, and the probe must not call that (it would move the menu's key state). Each ring (accel at word 66,
+ * gyro at word 86, as hid.c lays them out) has its tick at +0/+1 and its latest index at +4; the entries start at +8.
+ * A "mark" is index and low tick word: it changes whenever the ring takes a new entry. */
+#define SN_RING_ACCEL 66u
+#define SN_RING_GYRO 86u
+static u64 sn_ring_mark(u32 word)
+{
+    return ((u64)hidSharedMem[word + 4u] << 32) | (u64)hidSharedMem[word];
+}
+
+/* 1 when any of the latest entry's three 16-bit axes is non-zero */
+static u32 sn_ring_nz(u32 word)
+{
+    u32 id = hidSharedMem[word + 4u];
+    const volatile s16 *e;
+    if (id > 7u) /* the ring holds 8 entries */
+        return 0u;
+    e = (const volatile s16 *)&hidSharedMem[word + 8u] + id * 3u;
+    return (e[0] != 0 || e[1] != 0 || e[2] != 0) ? 1u : 0u;
+}
+
 static u32 sn_motion_burst(u32 ms, u32 *changed_accel, u32 *changed_gyro, u32 *nz)
 {
-    accelVector pa = {0, 0, 0}, a;
-    angularRate pg = {0, 0, 0}, g;
+    u64 pa = sn_ring_mark(SN_RING_ACCEL), pg = sn_ring_mark(SN_RING_GYRO);
     u64 t0 = svcGetSystemTick();
     u32 n = 0;
     *changed_accel = *changed_gyro = *nz = 0;
-    hidAccelRead(&pa);
-    hidGyroRead(&pg);
     while (elapsed_ms(t0) < ms && !sn_stop())
     {
+        u64 a, g;
         svcSleepThread(SN_WAIT_NS(10));
-        hidAccelRead(&a);
-        hidGyroRead(&g);
-        if (a.x != pa.x || a.y != pa.y || a.z != pa.z)
+        a = sn_ring_mark(SN_RING_ACCEL);
+        g = sn_ring_mark(SN_RING_GYRO);
+        if (a != pa)
             (*changed_accel)++;
-        if (g.x != pg.x || g.y != pg.y || g.z != pg.z)
+        if (g != pg)
             (*changed_gyro)++;
-        if (a.x != 0 || a.y != 0 || a.z != 0 || g.x != 0 || g.y != 0 || g.z != 0)
+        if (sn_ring_nz(SN_RING_ACCEL) != 0u || sn_ring_nz(SN_RING_GYRO) != 0u)
             (*nz)++;
         pa = a;
         pg = g;
@@ -2947,6 +3019,8 @@ void McpProbe_SenseSteps(void)
 {
     SN_TAG();
     const char *row = "H1b-18", *name = "sense-steps";
+    /* N2 (review): 0xC is GetTotalStepCount on ptm:u (ptmu.c); on these five ports 3dbrew does not list 0xC as the same command and
+     * it may be a write. UNVERIFIED: check the five ports' command tables on 3dbrew before the H1b sitting. */
     static const char *const ports[] = {"ptm:s", "ptm:sysm", "ptm:gets", "ptm:sets", "ptm:play"};
     Result r_init = ptmuInit(), r_total = 0xFFFFFFFFu, r_hist = 0xFFFFFFFFu;
     u32 total = 0;
@@ -3013,29 +3087,50 @@ void McpProbe_SenseNfc(void)
         return;
     }
     {
-        Result r_init = nfcInit(NFC_OpType_NFCTag), r_scan = 0xFFFFFFFFu, r_load = 0xFFFFFFFFu;
-        u32 seen = 0, amiibo = 0, polls = 0;
+        /* hand IPC on a private nfc:u handle (review S5): libctru's nfcInit loops without a cap while Initialize answers
+         * 0xD0A17480, and nfcStopScanning opens an APT session. Ids from the pinned nfc.c: Initialize 0x1 (1 param, the op
+         * type), Shutdown 0x2, StartTagScanning 0x5 (1 param), StopTagScanning 0x6, LoadAmiiboData 0x7, GetTagState 0xD
+         * (state in cmdbuf[2], low byte). New 3DS only: the Old 3DS comms adapter steps are left out (best-effort target). */
+        Handle nh = 0;
+        Result r_open = sn_open(&nh, "nfc:u"), r_init = 0xFFFFFFFFu, r_scan = 0xFFFFFFFFu, r_load = 0xFFFFFFFFu;
+        u32 seen = 0, amiibo = 0, polls = 0, tries = 0;
         u64 t0 = svcGetSystemTick();
-        if (R_SUCCEEDED(r_init))
+        if (R_SUCCEEDED(r_open))
         {
-            r_scan = nfcStartScanning(0);
+            for (tries = 0; tries < 20u && !sn_stop();) /* at most 20 tries, 50 ms apart: 1 s in all */
+            {
+                tries++;
+                r_init = sn_mic_cmd(nh, 0x1, 1, 2u /* NFC_OpType_NFCTag */, 0, 0, 0, 0, NULL);
+                if ((u32)r_init != 0xD0A17480u)
+                    break;
+                svcSleepThread(SN_WAIT_NS(50));
+            }
+        }
+        if (R_SUCCEEDED(r_open) && R_SUCCEEDED(r_init))
+        {
+            r_scan = sn_mic_cmd(nh, 0x5, 1, 0, 0, 0, 0, 0, NULL);
+            t0 = svcGetSystemTick();
             while (R_SUCCEEDED(r_scan) && elapsed_ms(t0) < 5000u && !sn_stop())
             {
-                NFC_TagState st = NFC_TagState_Uninitialized;
+                u32 st = 0;
                 svcSleepThread(SN_WAIT_NS(100));
                 polls++;
-                if (R_SUCCEEDED(nfcGetTagState(&st)) && (st == NFC_TagState_InRange || st == NFC_TagState_DataReady))
+                if (R_SUCCEEDED(sn_mic_cmd(nh, 0xD, 0, 0, 0, 0, 0, 0, &st)) &&
+                    ((st & 0xFFu) == 3u /* InRange */ || (st & 0xFFu) == 5u /* DataReady */))
                 {
                     seen = 1;
-                    r_load = nfcLoadAmiiboData();
+                    r_load = sn_mic_cmd(nh, 0x7, 0, 0, 0, 0, 0, 0, NULL);
                     amiibo = R_SUCCEEDED(r_load) ? 1u : 0u;
                     break;
                 }
             }
-            nfcStopScanning();
-            nfcExit();
+            (void)sn_mic_cmd(nh, 0x6, 0, 0, 0, 0, 0, 0, NULL); /* StopTagScanning */
+            (void)sn_mic_cmd(nh, 0x2, 1, 2u, 0, 0, 0, 0, NULL); /* Shutdown */
         }
+        sn_close(&nh);
         SN_LINE(l, b, row, name, "scan");
+        sense_line_hex(&l, "open", (u32)r_open);
+        sense_line_dec(&l, "tries", tries);
         sense_line_hex(&l, "init", (u32)r_init);
         sense_line_hex(&l, "start", (u32)r_scan);
         sense_line_dec(&l, "polls", polls);
@@ -3052,7 +3147,8 @@ void McpProbe_SenseLight(void)
 {
     SN_TAG();
     const char *row = "H1b-18", *name = "sense-light";
-    Result r_init = qtmInit(QTM_SERVICE_SYSTEM), first = 0, bad = 0;
+    Handle qtm = 0;
+    Result r_init = sn_qtm_open(&qtm), first = 0, bad = 0;
     int32_t lo = 0, hi = 0;
     u32 ok = 0;
     if (R_SUCCEEDED(r_init))
@@ -3060,12 +3156,12 @@ void McpProbe_SenseLight(void)
         for (u32 i = 0; i < 10u && !sn_stop(); i++)
         {
             float lux = 0.0f;
-            Result r = QTMS_GetCameraLuminance(&lux);
+            Result r = sn_qtm_lux(qtm, &lux);
             if (i == 0u)
                 first = r;
             if (R_SUCCEEDED(r))
             {
-                int32_t v = (int32_t)(lux * 100.0f);
+                int32_t v = sn_lux_x100(lux);
                 if (ok == 0u || v < lo)
                     lo = v;
                 if (ok == 0u || v > hi)
@@ -3076,7 +3172,7 @@ void McpProbe_SenseLight(void)
                 bad = r;
             svcSleepThread(SN_WAIT_NS(500));
         }
-        qtmExit();
+        sn_close(&qtm);
     }
     SN_LINE(l, b, row, name, "result");
     sense_line_hex(&l, "init", (u32)r_init);
@@ -3169,8 +3265,11 @@ void McpProbe_SenseIr(void)
         if (R_FAILED(r_prot))
         {
             u32 o2 = 0;
-            (void)svcControlMemoryEx(&o2, SN_ARENA_ADDR, 0, SN_ARENA_SIZE, MEMOP_FREE, MEMPERM_DONTCARE, false);
-            g_sn.arena_up = false;
+            Result r_free = svcControlMemoryEx(&o2, SN_ARENA_ADDR, 0, SN_ARENA_SIZE, MEMOP_FREE, MEMPERM_DONTCARE, false);
+            if (R_SUCCEEDED(r_free))
+                g_sn.arena_up = false;
+            else
+                g_sn.arena_kept = true; /* a failed free keeps the arena marked (review N5) */
         }
         else
             sn_arena_free(row, name);
@@ -3200,12 +3299,14 @@ void McpProbe_SenseScan(void)
             cmdbuf[3] = 0u;
             cmdbuf[4] = IPC_Desc_Buffer(0x2000u, IPC_BUFFER_W);
             cmdbuf[5] = SN_ARENA_ADDR;
+            plog("%s %s scan-start", row, name); /* the Mac measures the link's silence only between these two lines (S7) */
             r_scan = svcSendSyncRequest(h);
             if (R_SUCCEEDED(r_scan))
             {
                 r_scan = (Result)cmdbuf[1];
                 entries = *(volatile u32 *)SN_ARENA_ADDR & 0xFFFFu;
             }
+            plog("%s %s scan-end", row, name);
             sn_arena_free(row, name);
         }
     }
@@ -3231,6 +3332,7 @@ void McpProbe_SenseCecd(void)
     if (R_SUCCEEDED(r_open) && sn_arena_map(row, name))
     {
         u32 *cmdbuf = getThreadCommandBuffer();
+        /* 3dbrew Cecd:OpenAndRead (cecd:u command 0x12, 4 normal and 4 translate words); the layout stays UNVERIFIED until H1b-20 (c) */
         cmdbuf[0] = IPC_MakeHeader(0x12, 4, 4); /* OpenAndRead(size, program id, path type, open mode) */
         cmdbuf[1] = 0x200u;
         cmdbuf[2] = 0u;

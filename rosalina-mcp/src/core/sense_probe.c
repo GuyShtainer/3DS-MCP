@@ -93,13 +93,13 @@ static int key_char(char c)
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-static int all_chars(const char *s, int (*ok)(char), uint32_t max)
+static int all_chars(const char *s, int is_key, uint32_t max)
 {
     uint32_t n = 0;
     if (s == NULL || *s == '\0')
         return 0;
     for (; *s != '\0'; s++, n++)
-        if (!ok(*s) || n >= max)
+        if (!(is_key ? key_char(*s) : word_char(*s)) || n >= max)
             return 0;
     return 1;
 }
@@ -120,7 +120,7 @@ static void put(SenseLine *l, const char *s)
 
 static void put_word(SenseLine *l, const char *w, uint32_t max)
 {
-    if (!all_chars(w, word_char, max)) {
+    if (!all_chars(w, 0, max)) {
         l->bad = 1;
         return;
     }
@@ -145,7 +145,7 @@ void sense_line_begin(SenseLine *l, char *buf, uint32_t cap, const char *row, co
 
 static void put_key(SenseLine *l, const char *key)
 {
-    if (!all_chars(key, key_char, 23u)) {
+    if (!all_chars(key, 1, 23u)) {
         l->bad = 1;
         return;
     }
@@ -332,7 +332,7 @@ int sense_line_get(const SenseParsed *p, const char *key, int64_t *out)
 }
 
 /* ---- numbers of a picture or a sound ---- */
-uint32_t sense_fnv1a(const uint8_t *data, size_t len)
+uint32_t sense_fnv1a(const uint8_t *data, uint32_t len)
 {
     uint32_t h = 0x811C9DC5u;
     size_t i;
@@ -345,7 +345,7 @@ uint32_t sense_fnv1a(const uint8_t *data, size_t len)
     return h;
 }
 
-uint32_t sense_mean_green_x100(const uint8_t *rgb565, size_t len)
+uint32_t sense_mean_green_x100(const uint8_t *rgb565, uint32_t len)
 {
     uint64_t sum = 0;
     size_t i, n = len / 2u;
@@ -386,7 +386,7 @@ uint32_t sense_isqrt64(uint64_t v)
     return (uint32_t)lo;
 }
 
-void sense_pcm16_stats(const uint8_t *pcm, size_t len, uint32_t *rms, uint32_t *peak)
+void sense_pcm16_stats(const uint8_t *pcm, uint32_t len, uint32_t *rms, uint32_t *peak)
 {
     uint64_t sq = 0;
     uint32_t pk = 0;
@@ -429,7 +429,7 @@ int sense_any_nonzero16(const uint16_t *v, uint32_t n)
     return 0;
 }
 
-uint32_t sense_cec_box_count(const uint8_t *list, size_t len)
+uint32_t sense_cec_box_count(const uint8_t *list, uint32_t len)
 {
     uint32_t count = 0, i;
     if (list == NULL)

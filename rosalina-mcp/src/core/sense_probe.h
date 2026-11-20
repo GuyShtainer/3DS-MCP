@@ -12,7 +12,6 @@
 #ifndef MCP_SENSE_PROBE_H
 #define MCP_SENSE_PROBE_H
 
-#include <stddef.h>
 #include <stdint.h>
 
 /* ---- ports: the number in bits 8-11 of the SENSOR_BUSY detail (SENSORS.md 25.6) ---- */
@@ -106,19 +105,19 @@ int sense_line_parse(const char *line, SenseParsed *p);
 int sense_line_get(const SenseParsed *p, const char *key, int64_t *out);
 
 /* ---- numbers of a picture or a sound ---- */
-uint32_t sense_fnv1a(const uint8_t *data, size_t len);
+uint32_t sense_fnv1a(const uint8_t *data, uint32_t len);
 /* RGB565 little-endian pixels: the mean of the 6-bit green, times 100 (0 to 6300). Odd trailing byte ignored. */
-uint32_t sense_mean_green_x100(const uint8_t *rgb565, size_t len);
+uint32_t sense_mean_green_x100(const uint8_t *rgb565, uint32_t len);
 /* The first frame whose mean (x100) is within 2 % of the next frame's, or n when none is. */
 uint32_t sense_settle_frame(const uint32_t *means, uint32_t n);
 /* PCM16 signed little-endian samples (len in bytes): RMS and peak (|sample|, 32768 for -32768). */
-void sense_pcm16_stats(const uint8_t *pcm, size_t len, uint32_t *rms, uint32_t *peak);
+void sense_pcm16_stats(const uint8_t *pcm, uint32_t len, uint32_t *rms, uint32_t *peak);
 uint32_t sense_isqrt64(uint64_t v);
 /* count events in ms milliseconds, per second (rounded down); 0 for ms == 0 */
 uint32_t sense_rate_per_s(uint32_t count, uint32_t ms);
 /* n 16-bit values to a flag: 1 when any is non-zero (the step probe keeps only this, never a count) */
 int sense_any_nonzero16(const uint16_t *v, uint32_t n);
 /* the box list of cecd (MBoxList____): the number of non-empty 16-byte names from offset 0xC, at most 24 */
-uint32_t sense_cec_box_count(const uint8_t *list, size_t len);
+uint32_t sense_cec_box_count(const uint8_t *list, uint32_t len);
 
 #endif

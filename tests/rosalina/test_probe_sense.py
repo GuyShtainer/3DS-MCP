@@ -224,6 +224,42 @@ def test_scan_silence_limit() -> None:
     assert _verdicts(probe.judge_sense("sense-scan", SCAN_SENT))["(b) the link's longest silence during the scan"] == NOT_RUN
 
 
+def test_scan_silence_not_run_without_a_sent_scan() -> None:
+    """Review S7: (b) is NOT RUN when sent=0, whatever the measured silence is (0.0 and 9.9 s both)."""
+    for silence in (0.0, 9.9):
+        verdicts = _verdicts(probe.judge_sense("sense-scan", SCAN_UNSENT, silence_s=silence))
+        assert verdicts["(b) the link's longest silence during the scan"] == NOT_RUN
+    no_result = _log("H1b-20", "sense-scan", "end")
+    assert _verdicts(probe.judge_sense("sense-scan", no_result, silence_s=0.1))["(b) the link's longest silence during the scan"] == NOT_RUN
+
+
+def test_scan_silence_note_makes_it_not_run() -> None:
+    verdicts = _verdicts(probe.judge_sense("sense-scan", SCAN_SENT, silence_s=0.1, silence_note="server not up: run sense-hold first"))
+    assert verdicts["(b) the link's longest silence during the scan"] == NOT_RUN
+
+
+def _marks(polls: list[tuple[float, int, int]]) -> "probe.ScanMarks":
+    m = probe.ScanMarks()
+    for t, starts, ends in polls:
+        text = "\n".join(["H1b-20 sense-scan scan-start"] * starts + ["H1b-20 sense-scan scan-end"] * ends)
+        m.observe(text, t)
+    return m
+
+
+def test_scan_silence_between_the_bracketing_replies() -> None:
+    # polls at 1, 2 (no start), 3 (start seen), 5 (end seen); replies every 0.5 s except a hole from 3.0 to 4.4
+    marks = _marks([(1.0, 0, 0), (2.0, 0, 0), (3.0, 1, 0), (5.0, 1, 1)])
+    times = [0.5, 1.0, 1.5, 2.0, 3.0, 4.4, 5.0, 5.5]
+    silence, why = probe.scan_silence(times, marks, 6.0)
+    assert why == "" and silence == pytest.approx(1.4)
+
+
+def test_scan_silence_needs_a_reply_before_and_both_lines() -> None:
+    marks = _marks([(1.0, 0, 0), (3.0, 1, 1)])
+    assert probe.scan_silence([2.0, 3.5], marks, 4.0)[0] is None  # no reply at or before the last poll without the start
+    assert probe.scan_silence([0.5], _marks([(1.0, 0, 0), (2.0, 0, 0)]), 3.0)[0] is None  # no scan lines at all
+
+
 def test_only_the_last_run_counts() -> None:
     old = HOLD.replace("canary-end detail=0x00000000 reliable=1", "canary-end detail=0x00000002 reliable=0")
     assert _all(probe.judge_sense("sense-hold", old + HOLD), PASS)

@@ -717,13 +717,13 @@ SENSE_LINE_RE = re.compile(
 SENSE_KEYS = frozenset((
     "accel_changes", "accel_per_s", "accel_still", "accel_was_on", "act", "act_ms", "after", "amiibo", "bad",
     "before", "bit", "blk", "boxes", "busy1", "busy2", "bytes", "cache_same", "cam", "canary", "class", "cmd",
-    "detail", "dis_accel", "dis_gyro", "en_accel", "en_gyro", "entries", "first", "free_kb", "getpow", "got",
+    "detail", "dis_accel", "dis_gyro", "en_accel", "en_gyro", "entries", "first", "flush", "free_kb", "getpow", "got",
     "gyro_changes", "gyro_per_s", "gyro_still", "gyro_was_on", "hid_mem", "hist", "hist_nonzero", "holder",
     "home_idle", "i", "init", "kept", "layout_verified", "load", "lux_max_x100", "lux_min_x100", "lux_x100", "map",
     "mean_first_x100", "mean_last_x100", "moved", "ms", "nonzero", "ok", "open", "opened", "p", "pages", "pages_ok",
     "peak", "polls", "powback", "prot", "rate_hz", "read", "reads", "recv", "recv_port", "reliable", "res", "rms",
     "samples", "sampling_after_stop", "sampling_before_stop", "scan", "sent", "setpow", "settle", "signaled", "size",
-    "start", "steal", "stop", "sum", "tag_seen", "title_known", "total", "total_nonzero", "unmap", "up", "verdict",
+    "start", "steal", "stop", "sum", "tag_seen", "title_known", "total", "total_nonzero", "tries", "unmap", "up", "verdict",
     "wait", "was_power",
 ))
 PING_INTERVAL_S = 0.1
@@ -771,7 +771,7 @@ def _text_has(text: str, name: str, word: str) -> bool:
     return any(len(t) > 2 and t[1] == name and word in line for line in text.splitlines() for t in [line.split()])
 
 
-def judge_sense(name: str, text: str, silence_s: float | None = None) -> list[Check]:
+def judge_sense(name: str, text: str, silence_s: float | None = None, silence_note: str = "") -> list[Check]:
     """PASS / FAIL / NOT RUN per pass line of the named sense probe, from its log text (the last run only)."""
     checks: list[Check] = []
     run = last_run(text, name)
@@ -793,7 +793,13 @@ def judge_sense(name: str, text: str, silence_s: float | None = None) -> list[Ch
     }[name]
     checks.extend(judge(records, skipped))
     if name == "sense-scan":
-        if silence_s is None:
+        # (b) needs a scan that was really sent (review S7): with sent=0, or no result line, there is nothing to measure
+        sent = [r.get("sent") for k, r in records if k == "result"]
+        if not sent or sent[0] != 1:
+            checks.append(("(b) the link's longest silence during the scan", NOT_RUN, "no scan sent"))
+        elif silence_note:
+            checks.append(("(b) the link's longest silence during the scan", NOT_RUN, silence_note))
+        elif silence_s is None:
             checks.append(("(b) the link's longest silence during the scan", NOT_RUN, "no ping record (run with a host)"))
         else:
             ok = silence_s < SCAN_SILENCE_LIMIT_S
@@ -926,6 +932,47 @@ def longest_silence(times: list[float], start: float, end: float) -> float:
     return max(b - a for a, b in zip(marks, marks[1:]))
 
 
+def count_scan_marks(text: str, word: str) -> int:
+    """How many plain `<row> sense-scan <word>` lines (scan-start, scan-end) the log has."""
+    return sum(1 for line in text.splitlines() for t in [line.split()] if len(t) == 3 and t[1] == "sense-scan" and t[2] == word)
+
+
+class ScanMarks:
+    """Watches the log polls for the console's scan-start and scan-end lines and keeps, in the Mac's clock, the last poll
+    that did not yet show the start and the first poll that showed the end (the scan lies between them; review S7)."""
+
+    def __init__(self) -> None:
+        self.base_start = self.base_end = -1
+        self.before_start: float | None = None  # the last poll time that did not yet show scan-start
+        self.start_seen = False
+        self.end_at: float | None = None
+
+    def observe(self, text: str, now: float) -> None:
+        starts, ends = count_scan_marks(text, "scan-start"), count_scan_marks(text, "scan-end")
+        if self.base_start < 0:
+            self.base_start, self.base_end = starts, ends
+        if not self.start_seen:
+            if starts > self.base_start:
+                self.start_seen = True
+            else:
+                self.before_start = now
+        if self.end_at is None and ends > self.base_end:
+            self.end_at = now
+
+
+def scan_silence(times: list[float], marks: ScanMarks, watch_end: float) -> tuple[float | None, str]:
+    """The longest silence between the last reply before the scan started and the first reply after it ended, or
+    (None, why) when the window cannot be found."""
+    if not marks.start_seen or marks.end_at is None or marks.before_start is None:
+        return None, "no scan-start / scan-end lines in the log"
+    before = [t for t in times if t <= marks.before_start]
+    if not before:
+        return None, "no ping reply before the scan: the server is not up, run sense-hold first"
+    after = [t for t in times if t >= marks.end_at]
+    start = max(before)
+    return longest_silence(times, start, min(after) if after else watch_end), ""
+
+
 def ping_hello(host: str, port: int) -> bool:
     """One H hello to the probe server; True when it answered."""
     try:
@@ -969,26 +1016,40 @@ def run_sense(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """sense-*: a LOGFILE only judges; a host waits for Guy's pick, (for sense-scan) pings the link and judges the log."""
     name = args.command
     silence: float | None = None
+    note = ""
     try:
         if args.logfile:
             text = open(args.logfile, encoding="utf-8", errors="replace").read()
         elif not args.host:
             parser.error("give --host, set PROBE_HOST, or pass a LOGFILE")
         else:
-            watch = PingWatch(lambda: ping_hello(args.host, args.port)) if name == "sense-scan" else None
-            if watch is not None:
-                watch.begin()
+            watch = marks = None
+            if name == "sense-scan":
+                if not ping_hello(args.host, args.port):  # the 4961 server starts only after a probe has finished
+                    note = "server not up: run sense-hold first"
+                    print(f"rosalina_probe: {note}; the scan's silence will be NOT RUN")
+                else:
+                    watch, marks = PingWatch(lambda: ping_hello(args.host, args.port)), ScanMarks()
+                    watch.begin()
+
+            def fetch() -> str:
+                got = fetch_log(args.host, args.port)
+                if marks is not None:
+                    marks.observe(got, time.monotonic())
+                return got
+
             try:
-                text = pick_then_wait(lambda: fetch_log(args.host, args.port), name, print, name)
+                text = pick_then_wait(fetch, name, print, name)
             finally:
-                if watch is not None:
-                    silence = watch.finish()
+                if watch is not None and marks is not None:
+                    watch.finish()
+                    silence, note = scan_silence(watch.times, marks, watch.end)
     except (OSError, TimeoutError) as err:
         print(f"rosalina_probe: FAIL: {err}", file=sys.stderr)
         return 1
     if log_is_truncated(text):
         print(LOG_FULL_NOTE)
-    print(format_checks(f"{SENSE_ENTRIES[name]} {name} pass lines", judge_sense(name, text, silence)))
+    print(format_checks(f"{SENSE_ENTRIES[name]} {name} pass lines", judge_sense(name, text, silence, note)))
     return 0
 
 

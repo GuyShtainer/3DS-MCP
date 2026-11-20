@@ -32,3 +32,15 @@ McpProbe_AmRetest23        0x4000  debug  optional
 McpProbe_AmAfterBoot       0x4000  debug  optional
 McpProbe_NetLevers         0x4000  debug  MCP_PROBE_NETLEVERS
 McpProbe_NlRecv            0x1000  debug  MCP_PROBE_NETLEVERS
+# SN-1 sensor probes (mcp_probe.c, set h1b-sense): each is started by McpProbe_ThreadMain through the probe table, on the 0x4000
+# probe stack, so each is an entry here (review S6).
+McpProbe_SenseHold         0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseCam          0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseMic          0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseMotion       0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseSteps        0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseNfc          0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseLight        0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseIr           0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseScan         0x4000  debug  MCP_PROBE_SENSE
+McpProbe_SenseCecd         0x4000  debug  MCP_PROBE_SENSE
