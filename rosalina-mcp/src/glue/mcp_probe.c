@@ -43,6 +43,10 @@
 #include "MyThread.h"
 #include "sha256.h"
 #include "mcp_glue.h"
+#ifdef MCP_PROBE_SENSE
+#include "plat.h"
+#include "sense_probe.h"
+#endif
 
 /* Build switches, one per finished probe (PLAN section 3.5, the first of the order of cuts; S1-2). A probe whose row has
  * been read is off by default: -DMCP_PROBE_<NAME>=1 brings it back when a row needs it. HOLD here is the old H0-11
@@ -2188,6 +2192,1077 @@ void McpProbe_NetLevers(void)
 
 #endif /* MCP_PROBE_NETLEVERS */
 
+#ifdef MCP_PROBE_SENSE
+/* ---- SN-1: the sensor probes (SENSORS.md 25.9a; rows H1b-15 to H1b-20; debug set h1b-sense only) ----
+ * Each probe writes result lines of numbers and codes only (sense_probe.c writes them and refuses anything else). No
+ * picture, sound, motion sample, step count, tag field or network name is kept: only counts, checksums, flags and codes.
+ * Every path puts the power state back, closes every handle it opened and zeroes and frees the arena at SN_ARENA_ADDR.
+ * The holder check never captures through a stolen session: the stolen handle gets one read-only status call, then closes. */
+const char mcp_tag_probe_sense[] = "S1"; /* read by every sense probe (one macro) */
+#define SN_TAG() ((void)*(const volatile char *)mcp_tag_probe_sense)
+
+#define SN_ARENA_ADDR 0x0E400000u
+#define SN_ARENA_SIZE 0x96000u
+#define SN_FRAME_BYTES (320u * 240u * 2u)
+#define SN_FRAMES 8u
+#define SN_MIC_BLOCK 0x9000u /* 1 s at 16,360 Hz is 32,720 B; the last 4 bytes are the mic's offset word */
+#define SN_BIT_CAM 0u
+#define SN_BIT_MIC 3u
+#define SN_BIT_PTM 4u
+#define SN_BIT_NFC 5u
+#define SN_BIT_NET 6u
+#define SN_BIT_IR 7u
+#define SN_OPEN_MAX 8u
+#define SN_WAIT_NS(ms) ((s64)(ms) * 1000000ll)
+/* The nwm::INF scan command's layout is not confirmed (only libctru's nwm::UDS variant is known). With 0 the probe opens the
+ * port and reports the codes but sends no scan; the line review turns it to 1 once the layout is checked (UNVERIFIED). */
+#ifndef SN_SCAN_LAYOUT_VERIFIED
+#define SN_SCAN_LAYOUT_VERIFIED 0
+#endif
+
+static struct {
+    bool arena_up;   /* the arena is mapped */
+    bool arena_kept; /* a free failed or a mic block could not be unmapped: nothing may reuse it this boot */
+} g_sn;
+_Static_assert(sizeof g_sn <= PROBE_MISC, "the sense statics fit PROBE_MISC");
+
+#define SN_LINE(l, buf, row, name, kind)                  \
+    char buf[SENSE_LINE_MAX + 24u];                       \
+    SenseLine l;                                          \
+    sense_line_begin(&l, buf, sizeof buf, row, name, kind)
+
+static void sn_emit(SenseLine *l)
+{
+    const char *s = sense_line_end(l);
+    if (s != NULL)
+        plog("%s", s);
+    else
+        plog("H1b-15 sense line refused (a key, a word or the length)");
+}
+
+static bool sn_stop(void)
+{
+    return preTerminationRequested;
+}
+
+static Result sn_open(Handle *h, const char *name)
+{
+    *h = 0;
+    return srvGetServiceHandle(h, name);
+}
+
+static Result sn_steal(Handle *h, const char *name)
+{
+    *h = 0;
+    return svcControlService(SERVICEOP_STEAL_CLIENT_SESSION, h, name);
+}
+
+static void sn_close(Handle *h)
+{
+    if (*h != 0)
+        (void)svcCloseHandle(*h);
+    *h = 0;
+}
+
+/* ---- the arena ---- */
+static bool sn_arena_map(const char *row, const char *name)
+{
+    u32 out = 0;
+    u32 free_sys = osGetMemRegionFree(MEMREGION_SYSTEM);
+    Result res = 0;
+    bool ok = false;
+    if (g_sn.arena_kept)
+    {
+        SN_LINE(l, b, row, name, "arena");
+        sense_line_dec(&l, "kept", 1u);
+        sn_emit(&l);
+        return false;
+    }
+    if (free_sys < SN_ARENA_SIZE || free_sys - SN_ARENA_SIZE < HOLD_FLOOR)
+        res = 0xFFFFFFFEu; /* refused by the floor test, not by the kernel */
+    else
+    {
+        res = svcControlMemoryEx(&out, SN_ARENA_ADDR, 0, SN_ARENA_SIZE, MEMOP_ALLOC | MEMOP_REGION_SYSTEM,
+                                 MEMPERM_READ | MEMPERM_WRITE, true);
+        ok = R_SUCCEEDED(res) && out == SN_ARENA_ADDR;
+        if (ok)
+        {
+            g_sn.arena_up = true;
+            memset((void *)SN_ARENA_ADDR, 0, SN_ARENA_SIZE);
+        }
+    }
+    SN_LINE(l, b, row, name, "arena");
+    sense_line_hex(&l, "res", (u32)res);
+    sense_line_dec(&l, "free_kb", free_sys >> 10);
+    sense_line_dec(&l, "up", ok ? 1u : 0u);
+    sn_emit(&l);
+    return ok;
+}
+
+/* zero first, then give back; a free that fails keeps the arena marked so nothing reuses it */
+static void sn_arena_free(const char *row, const char *name)
+{
+    u32 out = 0;
+    Result res;
+    if (!g_sn.arena_up)
+        return;
+    memset((void *)SN_ARENA_ADDR, 0, SN_ARENA_SIZE);
+    res = svcControlMemoryEx(&out, SN_ARENA_ADDR, 0, SN_ARENA_SIZE, MEMOP_FREE, MEMPERM_DONTCARE, false);
+    if (R_SUCCEEDED(res))
+        g_sn.arena_up = false;
+    else
+        g_sn.arena_kept = true;
+    SN_LINE(l, b, row, name, "arena-free");
+    sense_line_hex(&l, "res", (u32)res);
+    sn_emit(&l);
+}
+
+/* ---- the holder check (SENSORS.md 25.5, 25.6) ---- */
+#define SN_STATUS_NONE 0
+#define SN_STATUS_CAM 1 /* CAMU_IsBusy on both ports */
+#define SN_STATUS_MIC 2 /* MICU_IsSampling */
+
+static Result sn_status(Handle h, int kind, int *busy)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+    Result first = 0;
+    *busy = 0;
+    if (kind == SN_STATUS_CAM)
+    {
+        for (u32 port = PORT_CAM1; port <= PORT_CAM2; port <<= 1)
+        {
+            cmdbuf[0] = IPC_MakeHeader(0x3, 1, 0); /* IsBusy(port) */
+            cmdbuf[1] = port;
+            Result r = svcSendSyncRequest(h);
+            if (R_SUCCEEDED(r))
+                r = (Result)cmdbuf[1];
+            if (R_SUCCEEDED(r) && (cmdbuf[2] & 0xFFu) != 0u)
+                *busy = 1;
+            if (R_FAILED(r) && first == 0)
+                first = r;
+        }
+        return first;
+    }
+    if (kind == SN_STATUS_MIC)
+    {
+        cmdbuf[0] = IPC_MakeHeader(0x6, 0, 0); /* IsSampling */
+        Result r = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(r))
+            r = (Result)cmdbuf[1];
+        if (R_SUCCEEDED(r) && (cmdbuf[2] & 0xFFu) != 0u)
+            *busy = 1;
+        return r;
+    }
+    return 0;
+}
+
+static SenseHolderOut sn_check(u8 bit, u8 port, const char *name, int kind, int sysholder, int presence, u32 *steal_out)
+{
+    SenseHolderIn in;
+    Handle h = 0;
+    memset(&in, 0, sizeof in);
+    in.steal_code = (u32)sn_steal(&h, name);
+    in.system_holder = sysholder;
+    in.presence_only = presence;
+    if (in.steal_code == 0u && h != 0)
+    {
+        if (!presence && kind != SN_STATUS_NONE)
+        {
+            in.status_made = 1;
+            in.status_code = (u32)sn_status(h, kind, &in.status_busy);
+        }
+    }
+    sn_close(&h);
+    if (steal_out != NULL)
+        *steal_out = in.steal_code;
+    return sense_holder_decide(bit, port, &in);
+}
+
+typedef struct {
+    const char *name;
+    u8 port, bit;
+    int status, sysholder;
+} SnPort;
+
+static const SnPort k_sn_ports[] = {
+    {"cam:u", SENSE_PORT_CAM_U, SN_BIT_CAM, SN_STATUS_CAM, 0},
+    {"cam:c", SENSE_PORT_CAM_C, SN_BIT_CAM, SN_STATUS_NONE, 0},
+    {"cam:s", SENSE_PORT_CAM_S, SN_BIT_CAM, SN_STATUS_CAM, 0},
+    {"cam:q", SENSE_PORT_CAM_Q, SN_BIT_CAM, SN_STATUS_NONE, 1},
+    {"mic:u", SENSE_PORT_MIC_U, SN_BIT_MIC, SN_STATUS_MIC, 0},
+};
+#define SN_PORTS (sizeof k_sn_ports / sizeof k_sn_ports[0])
+
+/* the harmless services the canary may use: no sensor port, none of 25.17's locked names (G-SN picks the one held by no
+ * process in any of its places); the line carries the index, never the name */
+static const char *const k_sn_canary[] = {"news:u", "news:s", "boss:U", "boss:P", "nim:aoc", "frd:n", "ampxi:u"};
+#define SN_CANARY_N (sizeof k_sn_canary / sizeof k_sn_canary[0])
+
+/* The canary of 25.1: fs:USER found, and one fresh session of a candidate found. Returns the SENSOR_FAIL detail (0 = reliable).
+ * With verbose it also writes a line for each candidate (the open code, the steal before and after): H1b-15 (f). */
+static u32 sn_canary(const char *row, const char *name, bool verbose)
+{
+    Handle h = 0, f = 0, g = 0;
+    u32 fs_steal = (u32)sn_steal(&h, "fs:USER");
+    u32 fresh_open = 0xFFFFFFFFu, fresh_steal = 0xFFFFFFFFu;
+    bool chosen = false;
+    sn_close(&h);
+    for (u32 i = 0; i < SN_CANARY_N; i++)
+    {
+        u32 before, open_res, after;
+        if (chosen && !verbose)
+            break;
+        before = (u32)sn_steal(&g, k_sn_canary[i]);
+        sn_close(&g);
+        open_res = (u32)sn_open(&f, k_sn_canary[i]);
+        after = (u32)sn_steal(&g, k_sn_canary[i]);
+        sn_close(&g);
+        sn_close(&f);
+        if (verbose)
+        {
+            SN_LINE(l, b, row, name, "canary");
+            sense_line_dec(&l, "i", i);
+            sense_line_hex(&l, "before", before);
+            sense_line_hex(&l, "open", open_res);
+            sense_line_hex(&l, "after", after);
+            sn_emit(&l);
+        }
+        if (!chosen && before == SENSE_RES_STEAL_NONE && open_res == 0u)
+        {
+            chosen = true;
+            fresh_open = open_res;
+            fresh_steal = after;
+        }
+    }
+    if (!chosen)
+        return 2u; /* no candidate was free of every holder and openable: the second check cannot run */
+    return sense_canary_detail(fs_steal, fresh_open, fresh_steal);
+}
+
+/* The holder check of every camera port; 0 = free, else the first SENSOR_BUSY or SENSOR_FAIL detail (bit 31 set for FAIL) */
+static u32 sn_holders_cam(void)
+{
+    u32 first = 0;
+    for (u32 i = 0; i < SN_PORTS; i++)
+    {
+        const SnPort *p = &k_sn_ports[i];
+        u32 steal = 0;
+        SenseHolderOut o;
+        if (p->bit != SN_BIT_CAM)
+            continue;
+        o = sn_check(p->bit, p->port, p->name, p->status, p->sysholder, 0, &steal);
+        if (o.verdict != SENSE_VERDICT_FREE && first == 0)
+            first = o.detail | (o.verdict == SENSE_VERDICT_FAIL ? 0x80000000u : 0u) | 0x40000000u;
+    }
+    return first;
+}
+
+/* ---- H1b-15 sense-hold ---- */
+void McpProbe_SenseHold(void)
+{
+    SN_TAG();
+    const char *row = "H1b-15", *name = "sense-hold";
+    uint64_t tid = 0;
+    int pt = plat_running_title(&tid);
+    {
+        SN_LINE(l, b, row, name, "begin");
+        sense_line_dec(&l, "title_known", pt == PLAT_OK ? 1u : 0u);
+        sense_line_dec(&l, "home_idle", (pt == PLAT_OK && tid == 0u) ? 1u : 0u);
+        sense_line_dec(&l, "free_kb", osGetMemRegionFree(MEMREGION_SYSTEM) >> 10);
+        sn_emit(&l);
+    }
+    for (u32 i = 0; i < SN_PORTS && !sn_stop(); i++)
+    {
+        const SnPort *p = &k_sn_ports[i];
+        u32 steal = 0;
+        SenseHolderOut o = sn_check(p->bit, p->port, p->name, p->status, p->sysholder, 0, &steal);
+        SN_LINE(l, b, row, name, "port");
+        sense_line_dec(&l, "p", p->port);
+        sense_line_dec(&l, "bit", p->bit);
+        sense_line_hex(&l, "steal", steal);
+        sense_line_dec(&l, "verdict", (u32)o.verdict);
+        sense_line_hex(&l, "detail", o.detail);
+        sn_emit(&l);
+    }
+    for (u32 i = 0; i < SN_PORTS && !sn_stop(); i++) /* (a) the session count: open until the port is full or 8 handles */
+    {
+        const SnPort *p = &k_sn_ports[i];
+        Handle hs[SN_OPEN_MAX];
+        u32 n = 0;
+        Result res = 0;
+        SenseHolderOut o;
+        memset(hs, 0, sizeof hs);
+        while (n < SN_OPEN_MAX)
+        {
+            res = sn_open(&hs[n], p->name);
+            if (R_FAILED(res))
+                break;
+            n++;
+        }
+        for (u32 k = 0; k < n; k++)
+            sn_close(&hs[k]);
+        o = sense_open_decide(p->bit, (u32)res);
+        SN_LINE(l, b, row, name, "fill");
+        sense_line_dec(&l, "p", p->port);
+        sense_line_dec(&l, "opened", n);
+        sense_line_hex(&l, "res", (u32)res);
+        sense_line_dec(&l, "class", (u32)sense_open_class((u32)res));
+        sense_line_dec(&l, "verdict", n == 0u ? (u32)o.verdict : 0u);
+        sn_emit(&l);
+    }
+    {
+        u32 detail = sn_canary(row, name, true);
+        SN_LINE(l, b, row, name, "canary-end");
+        sense_line_hex(&l, "detail", detail);
+        sense_line_dec(&l, "reliable", detail == 0u ? 1u : 0u);
+        sn_emit(&l);
+    }
+    if (sn_arena_map(row, name)) /* (e) the arena: mapped, written, zeroed and given back */
+    {
+        u32 n = 0;
+        for (u32 off = 0; off < SN_ARENA_SIZE; off += 0x1000u)
+            *(volatile u8 *)(SN_ARENA_ADDR + off) = 0xA5u;
+        for (u32 off = 0; off < SN_ARENA_SIZE; off += 0x1000u)
+            n += (*(volatile u8 *)(SN_ARENA_ADDR + off) == 0xA5u) ? 1u : 0u;
+        SN_LINE(l, b, row, name, "arena-test");
+        sense_line_dec(&l, "pages_ok", n);
+        sense_line_dec(&l, "pages", SN_ARENA_SIZE >> 12);
+        sn_emit(&l);
+        sn_arena_free(row, name);
+    }
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-16 sense-cam ---- */
+typedef struct {
+    u32 select; /* libctru CAMU select */
+    u32 ports;  /* ports to start and to receive from; 0 = find out (the inner camera) */
+    u32 id;     /* the number the line carries */
+} SnCam;
+static const SnCam k_sn_cams[] = {
+    {SELECT_OUT1, PORT_CAM1, 1u},
+    {SELECT_OUT2, PORT_CAM2, 2u},
+    {SELECT_IN1, 0u, 3u},
+    {SELECT_OUT1_OUT2, PORT_BOTH, 4u},
+};
+#define SN_CAMS (sizeof k_sn_cams / sizeof k_sn_cams[0])
+
+static bool sn_cam_wait(Handle ev, u32 ms)
+{
+    Result r = svcWaitSynchronization(ev, SN_WAIT_NS(ms));
+    return r == 0;
+}
+
+/* One camera or the pair: QVGA RGB565, SN_FRAMES frames. Returns false when the camera did not run. */
+static void sn_cam_one(const SnCam *c)
+{
+    const char *row = "H1b-16", *name = "sense-cam";
+    u32 means[SN_FRAMES];
+    u32 bufs[2] = {SN_ARENA_ADDR, SN_ARENA_ADDR + SN_FRAME_BYTES};
+    Handle ev[2] = {0, 0};
+    u32 ports = c->ports, recv_ports, maxb = 0;
+    u32 got = 0, sum = 0, sum_inv = 0, busy1 = 0, busy2 = 0;
+    Result r_act, r_size, r_start, r_recv = 0;
+    u64 t0 = svcGetSystemTick();
+    u32 act_ms = 0, frame_ms = 0;
+    bool b1 = false, b2 = false;
+    memset(means, 0, sizeof means);
+    r_act = CAMU_Activate(c->select);
+    act_ms = elapsed_ms(t0);
+    r_size = CAMU_SetSize(c->select, SIZE_QVGA, CONTEXT_A);
+    (void)CAMU_SetOutputFormat(c->select, OUTPUT_RGB_565, CONTEXT_A);
+    (void)CAMU_SetFrameRate(c->select, FRAME_RATE_15);
+    (void)CAMU_SetNoiseFilter(c->select, true);
+    (void)CAMU_SetAutoExposure(c->select, true);
+    (void)CAMU_SetAutoWhiteBalance(c->select, true);
+    (void)CAMU_SetTrimming(PORT_BOTH, false);
+    (void)CAMU_GetMaxBytes(&maxb, 320, 240);
+    if (maxb == 0u)
+        maxb = 0x2800u;
+    (void)CAMU_SetTransferBytes(PORT_BOTH, maxb, 320, 240);
+    (void)CAMU_ClearBuffer(PORT_BOTH);
+    r_start = CAMU_StartCapture(ports != 0u ? ports : PORT_BOTH);
+    svcSleepThread(SN_WAIT_NS(150));
+    (void)CAMU_IsBusy(&b1, PORT_CAM1);
+    (void)CAMU_IsBusy(&b2, PORT_CAM2);
+    busy1 = b1 ? 1u : 0u;
+    busy2 = b2 ? 1u : 0u;
+    recv_ports = ports;
+    if (recv_ports == 0u)
+        recv_ports = busy1 ? PORT_CAM1 : (busy2 ? PORT_CAM2 : PORT_CAM1);
+    t0 = svcGetSystemTick();
+    for (u32 f = 0; f < SN_FRAMES && R_SUCCEEDED(r_start) && !sn_stop(); f++)
+    {
+        bool all = true;
+        for (u32 k = 0; k < 2u; k++)
+        {
+            u32 port = k == 0u ? PORT_CAM1 : PORT_CAM2;
+            if ((recv_ports & port) == 0u)
+                continue;
+            r_recv = CAMU_SetReceiving(&ev[k], (void *)bufs[k], port, SN_FRAME_BYTES, (s16)maxb);
+            if (R_FAILED(r_recv))
+                all = false;
+        }
+        for (u32 k = 0; k < 2u && all; k++)
+        {
+            if (ev[k] == 0)
+                continue;
+            if (!sn_cam_wait(ev[k], 1000u))
+                all = false;
+        }
+        for (u32 k = 0; k < 2u; k++)
+            sn_close(&ev[k]);
+        if (!all)
+        {
+            (void)CAMU_StopCapture(PORT_BOTH);
+            (void)CAMU_ClearBuffer(PORT_BOTH);
+            break;
+        }
+        (void)svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, bufs[0], SN_FRAME_BYTES * 2u);
+        means[f] = sense_mean_green_x100((const uint8_t *)bufs[(recv_ports & PORT_CAM1) ? 0 : 1], SN_FRAME_BYTES);
+        got++;
+    }
+    frame_ms = elapsed_ms(t0);
+    /* (a) the cache: the checksum of the last frame as the CPU read it, then after an explicit invalidate */
+    sum = sense_fnv1a((const uint8_t *)bufs[(recv_ports & PORT_CAM1) ? 0 : 1], SN_FRAME_BYTES);
+    (void)svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, bufs[0], SN_FRAME_BYTES * 2u);
+    sum_inv = sense_fnv1a((const uint8_t *)bufs[(recv_ports & PORT_CAM1) ? 0 : 1], SN_FRAME_BYTES);
+    (void)CAMU_StopCapture(PORT_BOTH);
+    (void)CAMU_ClearBuffer(PORT_BOTH);
+    (void)CAMU_Activate(SELECT_NONE); /* power state back: no camera active */
+    {
+        SN_LINE(l, b, row, name, "shot");
+        sense_line_dec(&l, "cam", c->id);
+        sense_line_hex(&l, "act", (u32)r_act);
+        sense_line_hex(&l, "size", (u32)r_size);
+        sense_line_hex(&l, "start", (u32)r_start);
+        sense_line_hex(&l, "recv", (u32)r_recv);
+        sense_line_dec(&l, "act_ms", act_ms);
+        sense_line_dec(&l, "busy1", busy1);
+        sense_line_dec(&l, "busy2", busy2);
+        sense_line_dec(&l, "recv_port", recv_ports);
+        sn_emit(&l);
+    }
+    {
+        SN_LINE(l, b, row, name, "frames");
+        sense_line_dec(&l, "cam", c->id);
+        sense_line_dec(&l, "got", got);
+        sense_line_dec(&l, "ms", frame_ms);
+        sense_line_dec(&l, "bytes", got != 0u ? SN_FRAME_BYTES : 0u);
+        sense_line_hex(&l, "sum", sum);
+        sense_line_dec(&l, "cache_same", sum == sum_inv ? 1u : 0u);
+        sense_line_dec(&l, "mean_first_x100", means[0]);
+        sense_line_dec(&l, "mean_last_x100", got != 0u ? means[got - 1u] : 0u);
+        sense_line_dec(&l, "settle", got != 0u ? sense_settle_frame(means, got) : 0u);
+        sn_emit(&l);
+    }
+}
+
+void McpProbe_SenseCam(void)
+{
+    SN_TAG();
+    const char *row = "H1b-16", *name = "sense-cam";
+    u32 hold = sn_holders_cam();
+    u32 canary = sn_canary(row, name, false);
+    Result cam_res = 0;
+    bool qtm_up = false;
+    {
+        SN_LINE(l, b, row, name, "check");
+        sense_line_hex(&l, "holder", hold);
+        sense_line_hex(&l, "canary", canary);
+        sn_emit(&l);
+    }
+    if (hold != 0u || canary != 0u)
+    {
+        plog("%s %s skipped: a holder or an unreliable check", row, name);
+        return;
+    }
+    if (!sn_arena_map(row, name))
+        return;
+    cam_res = camInit();
+    {
+        SN_LINE(l, b, row, name, "init");
+        sense_line_hex(&l, "cam", (u32)cam_res);
+        sn_emit(&l);
+    }
+    if (R_SUCCEEDED(cam_res))
+    {
+        qtm_up = R_SUCCEEDED(qtmInit(QTM_SERVICE_SYSTEM));
+        for (u32 i = 0; i < SN_CAMS && !sn_stop(); i++)
+        {
+            sn_cam_one(&k_sn_cams[i]);
+        }
+        if (qtm_up) /* light during a camera frame (rev2 review 2 section 4): one read while the outer camera runs */
+        {
+            float lux = 0.0f;
+            Result lr;
+            (void)CAMU_Activate(SELECT_OUT1);
+            (void)CAMU_StartCapture(PORT_CAM1);
+            svcSleepThread(SN_WAIT_NS(200));
+            lr = QTMS_GetCameraLuminance(&lux);
+            (void)CAMU_StopCapture(PORT_BOTH);
+            (void)CAMU_Activate(SELECT_NONE);
+            SN_LINE(l, b, row, name, "light-frame");
+            sense_line_hex(&l, "res", (u32)lr);
+            sense_line_sdec(&l, "lux_x100", (int32_t)(lux * 100.0f));
+            sn_emit(&l);
+        }
+        if (qtm_up)
+            qtmExit();
+        camExit(); /* CAMU_DriverFinalize and the session closed */
+    }
+    sn_arena_free(row, name);
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-17 sense-mic: hand IPC on our own mic:u handle, so the power state can be read before it is changed ---- */
+static Result sn_mic_cmd(Handle h, u32 cmd, u32 nparam, u32 p1, u32 p2, u32 p3, u32 p4, u32 p5, u32 *out)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+    cmdbuf[0] = IPC_MakeHeader(cmd, nparam, 0);
+    cmdbuf[1] = p1;
+    cmdbuf[2] = p2;
+    cmdbuf[3] = p3;
+    cmdbuf[4] = p4;
+    cmdbuf[5] = p5;
+    Result r = svcSendSyncRequest(h);
+    if (R_SUCCEEDED(r))
+        r = (Result)cmdbuf[1];
+    if (out != NULL)
+        *out = cmdbuf[2];
+    return r;
+}
+
+void McpProbe_SenseMic(void)
+{
+    SN_TAG();
+    const char *row = "H1b-17", *name = "sense-mic";
+    Handle hm = 0, blk = 0;
+    SenseHolderOut o;
+    u32 steal = 0, canary;
+    Result r_open = 0, r_blk = 0, r_getpow = 0, r_setpow = 0, r_map = 0, r_start = 0, r_stop = 0, r_unmap = 0, r_pow_back = 0;
+    u32 was_power = 0, last_off = 0, samples = 0, rms = 0, peak = 0, sampling_after = 0, sampling_before = 0;
+    bool mapped = false, started = false;
+    u64 t0 = 0;
+    o = sn_check(SN_BIT_MIC, SENSE_PORT_MIC_U, "mic:u", SN_STATUS_MIC, 0, 0, &steal);
+    canary = sn_canary(row, name, false);
+    {
+        SN_LINE(l, b, row, name, "check");
+        sense_line_dec(&l, "verdict", (u32)o.verdict);
+        sense_line_hex(&l, "detail", o.detail);
+        sense_line_hex(&l, "canary", canary);
+        sn_emit(&l);
+    }
+    if (o.verdict != SENSE_VERDICT_FREE || canary != 0u)
+    {
+        plog("%s %s skipped: a holder or an unreliable check", row, name);
+        return;
+    }
+    if (!sn_arena_map(row, name))
+        return;
+    r_blk = svcCreateMemoryBlock(&blk, SN_ARENA_ADDR, SN_MIC_BLOCK, MEMPERM_READ | MEMPERM_WRITE, MEMPERM_READ | MEMPERM_WRITE);
+    r_open = sn_open(&hm, "mic:u");
+    if (R_SUCCEEDED(r_blk) && R_SUCCEEDED(r_open))
+    {
+        r_getpow = sn_mic_cmd(hm, 0xB, 0, 0, 0, 0, 0, 0, &was_power); /* GetPower */
+        was_power &= 0xFFu;
+        if (R_SUCCEEDED(r_getpow) && was_power == 0u)
+            r_setpow = sn_mic_cmd(hm, 0xA, 1, 1, 0, 0, 0, 0, NULL); /* SetPower(true) */
+        {
+            u32 *cmdbuf = getThreadCommandBuffer();
+            cmdbuf[0] = IPC_MakeHeader(0x1, 1, 2); /* MapSharedMem(size, handle) */
+            cmdbuf[1] = SN_MIC_BLOCK;
+            cmdbuf[2] = IPC_Desc_SharedHandles(1);
+            cmdbuf[3] = blk;
+            r_map = svcSendSyncRequest(hm);
+            if (R_SUCCEEDED(r_map))
+                r_map = (Result)cmdbuf[1];
+        }
+        mapped = R_SUCCEEDED(r_map);
+        if (mapped)
+        {
+            /* Start(encoding PCM16 signed = 3, rate 16,360 Hz = 1, offset 0, size, loop) */
+            r_start = sn_mic_cmd(hm, 0x3, 5, 3u, 1u, 0u, SN_MIC_BLOCK - 4u, 1u, NULL);
+            started = R_SUCCEEDED(r_start);
+            (void)sn_mic_cmd(hm, 0x6, 0, 0, 0, 0, 0, 0, &sampling_before);
+            t0 = svcGetSystemTick();
+            while (started && elapsed_ms(t0) < 1000u && !sn_stop())
+                svcSleepThread(SN_WAIT_NS(50));
+        }
+        /* teardown, the order of 25.1: stop, power as found, unmap, close the block, close the session, zero, free */
+        if (started)
+        {
+            r_stop = sn_mic_cmd(hm, 0x5, 0, 0, 0, 0, 0, 0, NULL);
+            (void)sn_mic_cmd(hm, 0x6, 0, 0, 0, 0, 0, 0, &sampling_after);
+            (void)svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, SN_ARENA_ADDR, SN_MIC_BLOCK);
+            last_off = *(volatile u32 *)(SN_ARENA_ADDR + SN_MIC_BLOCK - 4u);
+            if (last_off > SN_MIC_BLOCK - 4u)
+                last_off = SN_MIC_BLOCK - 4u;
+            samples = last_off / 2u;
+            sense_pcm16_stats((const uint8_t *)SN_ARENA_ADDR, last_off, &rms, &peak);
+        }
+        if (R_SUCCEEDED(r_getpow) && was_power == 0u)
+            r_pow_back = sn_mic_cmd(hm, 0xA, 1, 0, 0, 0, 0, 0, NULL); /* SetPower(false): as found */
+        if (mapped)
+            r_unmap = sn_mic_cmd(hm, 0x2, 0, 0, 0, 0, 0, 0, NULL);
+    }
+    {
+        SN_LINE(l, b, row, name, "mic");
+        sense_line_hex(&l, "blk", (u32)r_blk);
+        sense_line_hex(&l, "open", (u32)r_open);
+        sense_line_hex(&l, "getpow", (u32)r_getpow);
+        sense_line_dec(&l, "was_power", was_power);
+        sense_line_hex(&l, "setpow", (u32)r_setpow);
+        sense_line_hex(&l, "map", (u32)r_map);
+        sense_line_hex(&l, "start", (u32)r_start);
+        sense_line_hex(&l, "stop", (u32)r_stop);
+        sense_line_hex(&l, "powback", (u32)r_pow_back);
+        sense_line_hex(&l, "unmap", (u32)r_unmap);
+        sn_emit(&l);
+    }
+    {
+        SN_LINE(l, b, row, name, "result");
+        sense_line_dec(&l, "samples", samples);
+        sense_line_dec(&l, "rate_hz", 16360u);
+        sense_line_dec(&l, "rms", rms);
+        sense_line_dec(&l, "peak", peak);
+        sense_line_dec(&l, "sampling_before_stop", sampling_before & 0xFFu);
+        sense_line_dec(&l, "sampling_after_stop", sampling_after & 0xFFu);
+        sn_emit(&l);
+    }
+    sn_close(&blk);
+    sn_close(&hm);
+    if (mapped && R_FAILED(r_unmap))
+    {
+        g_sn.arena_kept = true; /* the mic may still write into it: kept mapped, never reused this boot */
+        plog("%s %s arena kept: the unmap failed", row, name);
+    }
+    else
+        sn_arena_free(row, name);
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-17 sense-motion: the HID rings, read from the shared memory the menu thread set up ---- */
+static u32 sn_motion_burst(u32 ms, u32 *changed_accel, u32 *changed_gyro, u32 *nz)
+{
+    accelVector pa = {0, 0, 0}, a;
+    angularRate pg = {0, 0, 0}, g;
+    u64 t0 = svcGetSystemTick();
+    u32 n = 0;
+    *changed_accel = *changed_gyro = *nz = 0;
+    hidAccelRead(&pa);
+    hidGyroRead(&pg);
+    while (elapsed_ms(t0) < ms && !sn_stop())
+    {
+        svcSleepThread(SN_WAIT_NS(10));
+        hidAccelRead(&a);
+        hidGyroRead(&g);
+        if (a.x != pa.x || a.y != pa.y || a.z != pa.z)
+            (*changed_accel)++;
+        if (g.x != pg.x || g.y != pg.y || g.z != pg.z)
+            (*changed_gyro)++;
+        if (a.x != 0 || a.y != 0 || a.z != 0 || g.x != 0 || g.y != 0 || g.z != 0)
+            (*nz)++;
+        pa = a;
+        pg = g;
+        n++;
+    }
+    return n;
+}
+
+void McpProbe_SenseMotion(void)
+{
+    SN_TAG();
+    const char *row = "H1b-17", *name = "sense-motion";
+    u32 ca, cg, nz, reads;
+    Result r_ea = 0, r_eg = 0, r_da = 0, r_dg = 0;
+    bool accel_was_on, gyro_was_on;
+    if (hidSharedMem == NULL)
+    {
+        SN_LINE(l, b, row, name, "result");
+        sense_line_dec(&l, "hid_mem", 0u);
+        sn_emit(&l);
+        return;
+    }
+    reads = sn_motion_burst(300u, &ca, &cg, &nz); /* did it move before our enable */
+    accel_was_on = ca > 2u;
+    gyro_was_on = cg > 2u;
+    {
+        SN_LINE(l, b, row, name, "before");
+        sense_line_dec(&l, "reads", reads);
+        sense_line_dec(&l, "accel_changes", ca);
+        sense_line_dec(&l, "gyro_changes", cg);
+        sense_line_dec(&l, "nonzero", nz);
+        sn_emit(&l);
+    }
+    r_ea = HIDUSER_EnableAccelerometer();
+    r_eg = HIDUSER_EnableGyroscope();
+    reads = sn_motion_burst(2000u, &ca, &cg, &nz);
+    {
+        SN_LINE(l, b, row, name, "during");
+        sense_line_hex(&l, "en_accel", (u32)r_ea);
+        sense_line_hex(&l, "en_gyro", (u32)r_eg);
+        sense_line_dec(&l, "accel_was_on", accel_was_on ? 1u : 0u);
+        sense_line_dec(&l, "gyro_was_on", gyro_was_on ? 1u : 0u);
+        sense_line_dec(&l, "reads", reads);
+        sense_line_dec(&l, "accel_per_s", sense_rate_per_s(ca, 2000u));
+        sense_line_dec(&l, "gyro_per_s", sense_rate_per_s(cg, 2000u));
+        sense_line_dec(&l, "nonzero", nz);
+        sn_emit(&l);
+    }
+    if (!accel_was_on || !gyro_was_on) /* (c) the enable count: two enables, one disable, does it still run (only for ours) */
+    {
+        u32 ca2 = 0, cg2 = 0, nz2 = 0;
+        if (!accel_was_on)
+            (void)HIDUSER_EnableAccelerometer();
+        if (!gyro_was_on)
+            (void)HIDUSER_EnableGyroscope();
+        if (!accel_was_on)
+            r_da = HIDUSER_DisableAccelerometer();
+        if (!gyro_was_on)
+            r_dg = HIDUSER_DisableGyroscope();
+        (void)sn_motion_burst(300u, &ca2, &cg2, &nz2);
+        SN_LINE(l, b, row, name, "count");
+        sense_line_hex(&l, "dis_accel", (u32)r_da);
+        sense_line_hex(&l, "dis_gyro", (u32)r_dg);
+        sense_line_dec(&l, "accel_still", (!accel_was_on && ca2 > 2u) ? 1u : 0u);
+        sense_line_dec(&l, "gyro_still", (!gyro_was_on && cg2 > 2u) ? 1u : 0u);
+        sn_emit(&l);
+        if (!accel_was_on)
+            r_da = HIDUSER_DisableAccelerometer(); /* back to off, as found */
+        if (!gyro_was_on)
+            r_dg = HIDUSER_DisableGyroscope();
+    }
+    {
+        SN_LINE(l, b, row, name, "restored");
+        sense_line_hex(&l, "dis_accel", (u32)r_da);
+        sense_line_hex(&l, "dis_gyro", (u32)r_dg);
+        sn_emit(&l);
+    }
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-18 sense-steps: codes and whether the numbers are non-zero, never a count ---- */
+void McpProbe_SenseSteps(void)
+{
+    SN_TAG();
+    const char *row = "H1b-18", *name = "sense-steps";
+    static const char *const ports[] = {"ptm:s", "ptm:sysm", "ptm:gets", "ptm:sets", "ptm:play"};
+    Result r_init = ptmuInit(), r_total = 0xFFFFFFFFu, r_hist = 0xFFFFFFFFu;
+    u32 total = 0;
+    u16 hist[24];
+    memset(hist, 0, sizeof hist);
+    if (R_SUCCEEDED(r_init))
+    {
+        r_total = PTMU_GetTotalStepCount(&total);
+        r_hist = PTMU_GetStepHistory(24, hist);
+    }
+    {
+        SN_LINE(l, b, row, name, "ptm-u");
+        sense_line_hex(&l, "init", (u32)r_init);
+        sense_line_hex(&l, "total", (u32)r_total);
+        sense_line_dec(&l, "total_nonzero", total != 0u ? 1u : 0u);
+        sense_line_hex(&l, "hist", (u32)r_hist);
+        sense_line_dec(&l, "hist_nonzero", (uint32_t)sense_any_nonzero16(hist, 24u));
+        sn_emit(&l);
+    }
+    total = 0;
+    memset(hist, 0, sizeof hist);
+    if (R_SUCCEEDED(r_init))
+        ptmuExit();
+    for (u32 i = 0; i < sizeof ports / sizeof ports[0] && !sn_stop(); i++) /* which ports answer GetTotalStepCount (0xC) */
+    {
+        Handle h = 0;
+        Result r_open = sn_open(&h, ports[i]), r_cmd = 0xFFFFFFFFu;
+        u32 v = 0;
+        if (R_SUCCEEDED(r_open))
+            r_cmd = sn_mic_cmd(h, 0xC, 0, 0, 0, 0, 0, 0, &v);
+        sn_close(&h);
+        SN_LINE(l, b, row, name, "ptm-port");
+        sense_line_dec(&l, "i", i);
+        sense_line_hex(&l, "open", (u32)r_open);
+        sense_line_hex(&l, "cmd", (u32)r_cmd);
+        sense_line_dec(&l, "nonzero", v != 0u ? 1u : 0u);
+        sn_emit(&l);
+    }
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-19 sense-nfc: presence on the six ports, then a 5 s scan; never a UID or a field ---- */
+void McpProbe_SenseNfc(void)
+{
+    SN_TAG();
+    const char *row = "H1b-19", *name = "sense-nfc";
+    static const char *const ports[] = {"nfc:u", "nfc:m", "nfc:dev", "nfc:p", "nfc:r", "nfc:s"};
+    bool any_held = false;
+    for (u32 i = 0; i < sizeof ports / sizeof ports[0] && !sn_stop(); i++)
+    {
+        u32 steal = 0;
+        SenseHolderOut o = sn_check(SN_BIT_NFC, SENSE_PORT_NFC, ports[i], SN_STATUS_NONE, 0, 1, &steal);
+        if (o.verdict != SENSE_VERDICT_FREE)
+            any_held = true;
+        SN_LINE(l, b, row, name, "port");
+        sense_line_dec(&l, "i", i);
+        sense_line_hex(&l, "steal", steal);
+        sense_line_dec(&l, "verdict", (u32)o.verdict);
+        sn_emit(&l);
+    }
+    if (any_held)
+    {
+        plog("%s %s scan skipped: a holder", row, name);
+        return;
+    }
+    {
+        Result r_init = nfcInit(NFC_OpType_NFCTag), r_scan = 0xFFFFFFFFu, r_load = 0xFFFFFFFFu;
+        u32 seen = 0, amiibo = 0, polls = 0;
+        u64 t0 = svcGetSystemTick();
+        if (R_SUCCEEDED(r_init))
+        {
+            r_scan = nfcStartScanning(0);
+            while (R_SUCCEEDED(r_scan) && elapsed_ms(t0) < 5000u && !sn_stop())
+            {
+                NFC_TagState st = NFC_TagState_Uninitialized;
+                svcSleepThread(SN_WAIT_NS(100));
+                polls++;
+                if (R_SUCCEEDED(nfcGetTagState(&st)) && (st == NFC_TagState_InRange || st == NFC_TagState_DataReady))
+                {
+                    seen = 1;
+                    r_load = nfcLoadAmiiboData();
+                    amiibo = R_SUCCEEDED(r_load) ? 1u : 0u;
+                    break;
+                }
+            }
+            nfcStopScanning();
+            nfcExit();
+        }
+        SN_LINE(l, b, row, name, "scan");
+        sense_line_hex(&l, "init", (u32)r_init);
+        sense_line_hex(&l, "start", (u32)r_scan);
+        sense_line_dec(&l, "polls", polls);
+        sense_line_dec(&l, "tag_seen", seen);
+        sense_line_hex(&l, "load", (u32)r_load);
+        sense_line_dec(&l, "amiibo", amiibo);
+        sn_emit(&l);
+    }
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-18 sense-light: qtm:s GetCameraLuminance ten times, 0.5 s apart ---- */
+void McpProbe_SenseLight(void)
+{
+    SN_TAG();
+    const char *row = "H1b-18", *name = "sense-light";
+    Result r_init = qtmInit(QTM_SERVICE_SYSTEM), first = 0, bad = 0;
+    int32_t lo = 0, hi = 0;
+    u32 ok = 0;
+    if (R_SUCCEEDED(r_init))
+    {
+        for (u32 i = 0; i < 10u && !sn_stop(); i++)
+        {
+            float lux = 0.0f;
+            Result r = QTMS_GetCameraLuminance(&lux);
+            if (i == 0u)
+                first = r;
+            if (R_SUCCEEDED(r))
+            {
+                int32_t v = (int32_t)(lux * 100.0f);
+                if (ok == 0u || v < lo)
+                    lo = v;
+                if (ok == 0u || v > hi)
+                    hi = v;
+                ok++;
+            }
+            else
+                bad = r;
+            svcSleepThread(SN_WAIT_NS(500));
+        }
+        qtmExit();
+    }
+    SN_LINE(l, b, row, name, "result");
+    sense_line_hex(&l, "init", (u32)r_init);
+    sense_line_hex(&l, "first", (u32)first);
+    sense_line_hex(&l, "bad", (u32)bad);
+    sense_line_dec(&l, "ok", ok);
+    sense_line_sdec(&l, "lux_min_x100", lo);
+    sense_line_sdec(&l, "lux_max_x100", hi);
+    sense_line_dec(&l, "moved", hi != lo ? 1u : 0u);
+    sn_emit(&l);
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-18 sense-ir: only at idle HOME with no title suspended (rev2 N5) ---- */
+void McpProbe_SenseIr(void)
+{
+    SN_TAG();
+    const char *row = "H1b-18", *name = "sense-ir";
+    static const char *const ports[] = {"ir:u", "ir:USER", "ir:rst"};
+    uint64_t tid = 0;
+    int pt = plat_running_title(&tid);
+    bool home = (pt == PLAT_OK && tid == 0u);
+    for (u32 i = 0; i < sizeof ports / sizeof ports[0] && !sn_stop(); i++)
+    {
+        u32 steal = 0;
+        SenseHolderOut o = sn_check(SN_BIT_IR, (u8)(SENSE_PORT_IR_U + i), ports[i], SN_STATUS_NONE, 0, 1, &steal);
+        SN_LINE(l, b, row, name, "port");
+        sense_line_dec(&l, "i", i);
+        sense_line_hex(&l, "steal", steal);
+        sense_line_dec(&l, "verdict", (u32)o.verdict);
+        sense_line_dec(&l, "home_idle", home ? 1u : 0u);
+        sn_emit(&l);
+    }
+    if (!home)
+    {
+        plog("%s %s steal-detect only: a title runs or the title is unknown", row, name);
+        return;
+    }
+    {
+        Handle hs[SN_OPEN_MAX];
+        u32 n = 0;
+        Result res = 0;
+        memset(hs, 0, sizeof hs);
+        while (n < SN_OPEN_MAX)
+        {
+            res = sn_open(&hs[n], "ir:u");
+            if (R_FAILED(res))
+                break;
+            n++;
+        }
+        for (u32 k = 0; k < n; k++)
+            sn_close(&hs[k]);
+        SN_LINE(l, b, row, name, "fill");
+        sense_line_dec(&l, "opened", n);
+        sense_line_hex(&l, "res", (u32)res);
+        sn_emit(&l);
+    }
+    if (sn_arena_map(row, name))
+    {
+        Result r_init, r_start = 0xFFFFFFFFu, r_wait = 0xFFFFFFFFu, r_prot = 0;
+        Handle ev = 0;
+        u32 count = 0, signaled = 0, out = 0;
+        r_init = iruInit((u32 *)SN_ARENA_ADDR, 0x1000u);
+        if (R_SUCCEEDED(r_init))
+        {
+            (void)IRU_SetBitRate(4);
+            r_start = IRU_StartRecvTransfer(256u, 0);
+            if (R_SUCCEEDED(r_start) && R_SUCCEEDED(IRU_GetRecvFinishedEvent(&ev)))
+            {
+                signaled = svcWaitSynchronization(ev, SN_WAIT_NS(2000)) == 0 ? 1u : 0u;
+                if (signaled)
+                    r_wait = IRU_WaitRecvTransfer(&count);
+            }
+            sn_close(&ev);
+            (void)IRU_Shutdown();
+            iruExit();
+        }
+        /* iruInit made the memory read-only for us: restore it before the zeroing; if that fails, free without writing */
+        r_prot = svcControlMemory(&out, SN_ARENA_ADDR, 0, SN_ARENA_SIZE, MEMOP_PROT, MEMPERM_READ | MEMPERM_WRITE);
+        {
+            SN_LINE(l, b, row, name, "recv");
+            sense_line_hex(&l, "init", (u32)r_init);
+            sense_line_hex(&l, "start", (u32)r_start);
+            sense_line_dec(&l, "signaled", signaled);
+            sense_line_hex(&l, "wait", (u32)r_wait);
+            sense_line_dec(&l, "bytes", count);
+            sense_line_hex(&l, "prot", (u32)r_prot);
+            sn_emit(&l);
+        }
+        if (R_FAILED(r_prot))
+        {
+            u32 o2 = 0;
+            (void)svcControlMemoryEx(&o2, SN_ARENA_ADDR, 0, SN_ARENA_SIZE, MEMOP_FREE, MEMPERM_DONTCARE, false);
+            g_sn.arena_up = false;
+        }
+        else
+            sn_arena_free(row, name);
+    }
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-20 sense-scan: one nwm::INF beacon scan with the link up ---- */
+void McpProbe_SenseScan(void)
+{
+    SN_TAG();
+    const char *row = "H1b-20", *name = "sense-scan";
+    Handle h = 0;
+    Result r_open = sn_open(&h, "nwm::INF"), r_scan = 0xFFFFFFFFu;
+    u32 entries = 0, sent = 0;
+    if (R_SUCCEEDED(r_open) && SN_SCAN_LAYOUT_VERIFIED)
+    {
+        /* UNVERIFIED layout (modelled on libctru's nwm::UDS RecvBeaconBroadcastData): the reply buffer is the 0x2000-byte start of
+         * the arena. The line review decides whether SN_SCAN_LAYOUT_VERIFIED may be 1. */
+        if (sn_arena_map(row, name))
+        {
+            u32 *cmdbuf = getThreadCommandBuffer();
+            sent = 1;
+            cmdbuf[0] = IPC_MakeHeader(0x6, 3, 2);
+            cmdbuf[1] = 0x2000u;
+            cmdbuf[2] = 0u;
+            cmdbuf[3] = 0u;
+            cmdbuf[4] = IPC_Desc_Buffer(0x2000u, IPC_BUFFER_W);
+            cmdbuf[5] = SN_ARENA_ADDR;
+            r_scan = svcSendSyncRequest(h);
+            if (R_SUCCEEDED(r_scan))
+            {
+                r_scan = (Result)cmdbuf[1];
+                entries = *(volatile u32 *)SN_ARENA_ADDR & 0xFFFFu;
+            }
+            sn_arena_free(row, name);
+        }
+    }
+    sn_close(&h);
+    SN_LINE(l, b, row, name, "result");
+    sense_line_hex(&l, "open", (u32)r_open);
+    sense_line_dec(&l, "layout_verified", SN_SCAN_LAYOUT_VERIFIED ? 1u : 0u);
+    sense_line_dec(&l, "sent", sent);
+    sense_line_hex(&l, "scan", (u32)r_scan);
+    sense_line_dec(&l, "entries", entries);
+    sn_emit(&l);
+    plog("%s %s end", row, name);
+}
+
+/* ---- H1b-20 sense-cecd: cecd:u OpenAndRead of the box list: the code and the number of boxes ---- */
+void McpProbe_SenseCecd(void)
+{
+    SN_TAG();
+    const char *row = "H1b-20", *name = "sense-cecd";
+    Handle h = 0;
+    Result r_open = sn_open(&h, "cecd:u"), r_cmd = 0xFFFFFFFFu;
+    u32 got = 0, boxes = 0;
+    if (R_SUCCEEDED(r_open) && sn_arena_map(row, name))
+    {
+        u32 *cmdbuf = getThreadCommandBuffer();
+        cmdbuf[0] = IPC_MakeHeader(0x12, 4, 4); /* OpenAndRead(size, program id, path type, open mode) */
+        cmdbuf[1] = 0x200u;
+        cmdbuf[2] = 0u;
+        cmdbuf[3] = 1u; /* MBoxList____ */
+        cmdbuf[4] = 2u; /* read */
+        cmdbuf[5] = IPC_Desc_CurProcessId();
+        cmdbuf[6] = 0u;
+        cmdbuf[7] = IPC_Desc_Buffer(0x200u, IPC_BUFFER_W);
+        cmdbuf[8] = SN_ARENA_ADDR;
+        r_cmd = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(r_cmd))
+        {
+            r_cmd = (Result)cmdbuf[1];
+            got = cmdbuf[2];
+        }
+        (void)svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, SN_ARENA_ADDR, 0x1000u);
+        if (got > 0x200u)
+            got = 0x200u;
+        boxes = sense_cec_box_count((const uint8_t *)SN_ARENA_ADDR, got);
+        sn_arena_free(row, name);
+    }
+    sn_close(&h);
+    SN_LINE(l, b, row, name, "result");
+    sense_line_hex(&l, "open", (u32)r_open);
+    sense_line_hex(&l, "read", (u32)r_cmd);
+    sense_line_dec(&l, "bytes", got);
+    sense_line_dec(&l, "boxes", boxes);
+    sn_emit(&l);
+    plog("%s %s end", row, name);
+}
+#endif /* MCP_PROBE_SENSE */
+
 /* ---- the table, the probe thread, the page's entry points ---- */
 static const ProbeDef k_probes[] = {
 #if MCP_PROBE_MEM
@@ -2213,6 +3288,18 @@ static const ProbeDef k_probes[] = {
 #endif
 #ifdef MCP_PROBE_NETLEVERS
     {"net-levers", "H1a-12", McpProbe_NetLevers},
+#endif
+#ifdef MCP_PROBE_SENSE
+    {"sense-hold", "H1b-15", McpProbe_SenseHold},
+    {"sense-cam", "H1b-16", McpProbe_SenseCam},
+    {"sense-mic", "H1b-17", McpProbe_SenseMic},
+    {"sense-motion", "H1b-17", McpProbe_SenseMotion},
+    {"sense-steps", "H1b-18", McpProbe_SenseSteps},
+    {"sense-light", "H1b-18", McpProbe_SenseLight},
+    {"sense-ir", "H1b-18", McpProbe_SenseIr},
+    {"sense-nfc", "H1b-19", McpProbe_SenseNfc},
+    {"sense-scan", "H1b-20", McpProbe_SenseScan},
+    {"sense-cecd", "H1b-20", McpProbe_SenseCecd},
 #endif
     {"", "", 0}, /* keeps the table non-empty when every probe is switched off; never listed (PROBE_COUNT drops it) */
 };

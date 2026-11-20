@@ -74,6 +74,27 @@ follow as above (a new connection per run). Steps in order: `a0 a b c d0 d`, two
 The H0-9 comparison numbers are 44 KiB/s (a0) and 29 KiB/s (d0). The 20 % rule: a lever is kept only if both of its runs
 beat the mean of the step before it by 20 % or more: (b) against (a), (c) against (b), (d) against (d0).
 
+## Sensor probes (SN-1; the debug set `h1b-sense` only)
+
+Every line is `<row> <name> <kind> key=value ...`; every value is a number (decimal or `0x` hex). The writer takes only
+numbers and the Mac parser (`tools/rosalina_probe.py sense-*`) rejects anything else, a repeated key or an unknown key.
+No tag field, step count, beacon name or address, picture or sound is ever written; only counts, codes and checksums.
+Rows: `sense-hold` H1b-15, `sense-cam` H1b-16, `sense-mic` and `sense-motion` H1b-17, `sense-steps`, `sense-light`
+and `sense-ir` H1b-18, `sense-nfc` H1b-19, `sense-scan` and `sense-cecd` H1b-20.
+
+| Kinds | Meaning |
+|---|---|
+| `begin`, `port`, `fill`, `canary`, `canary-end`, `arena`, `arena-test`, `arena-free`, `end` | `sense-hold`: the steal-detect per port, the fill test, the seven canary candidates (`reliable=1` needed), the arena map/test/free |
+| `check`, `init`, `shot`, `frames`, `light-frame` | `sense-cam`: holder check, per camera one shot and 8 frames (bytes, FNV sum, cache, mean green x100, settle frame) |
+| `mic`, `result` | `sense-mic`: every IPC code, the power read and put back, samples, rate, RMS, peak |
+| `before`, `during`, `count`, `restored` | `sense-motion`: HID reads per second, enable/disable codes |
+| `ptm-u`, `ptm-port` | `sense-steps`: codes and whether a value is non-zero (never the value) |
+| `recv`, `scan` | `sense-ir`, `sense-nfc`: receive try at idle HOME only; the 5 s scan result without any tag field |
+| `result` | `sense-scan` (sends no scan unless the layout is verified; `layout_verified=0 sent=0`), `sense-cecd` (box count only), `sense-light` |
+
+Each probe also prints the usual `<row> probe <name> start` and `done` markers. The arena at 0x0E400000 is zeroed and
+freed on every path (`arena-free res=0`); a failed mic unmap keeps it mapped and unused.
+
 ## Unchanged (H0)
 
 `H0-6 mem`, `H0-7 threads`, `H0-8 services`, `H0-9 net`, `H0-11 hold` lines are as in H0. New in this build: `H0-9 net

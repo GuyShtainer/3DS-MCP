@@ -96,6 +96,9 @@ extern const char mcp_tag_probe_netcmds[]; /* T2: cmd_send */
 #ifdef MCP_PROBE_NETLEVERS
 extern const char mcp_tag_probe_netlevers[]; /* T3: McpProbe_NetLevers */
 #endif
+#ifdef MCP_PROBE_SENSE
+extern const char mcp_tag_probe_sense[]; /* T1 sense set: the SN-1 probes */
+#endif
 
 /* ---- mcp_page.c ---- */
 void McpPage_SetInert(const char *word); /* Mcp_Init, inert: the menu title becomes the word (PLAN 3.4) */

@@ -20,6 +20,11 @@ reading by line 1 (socFcntl, patch P10), 2 or 3 of PLAN section 2.5, U unguarded
                                                H1a-12: the 8 MB sender per run (cut at 60 s) on port 4962, the gate prompt
                                                before (d0) and the stop prompt after (d), the clock triples and the rate table with the 20 % rule
 
+  rosalina_probe.py --host HOST sense-hold|sense-cam|sense-mic|sense-motion|sense-steps|sense-light|sense-ir|sense-nfc|sense-scan|sense-cecd [LOGFILE]
+                                               H1b-15 to H1b-20 (debug set h1b-sense): tell Guy which page entry to pick, wait for it,
+                                               print PASS / FAIL / NOT RUN per pass line; numbers only, nothing else is kept;
+                                               sense-scan also pings the link every 100 ms and reports the longest silence
+
 The host comes from --host or the PROBE_HOST environment variable; nothing is stored. Standard library only.
 """
 
@@ -31,6 +36,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -698,18 +704,308 @@ def run_h1a(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+# ---- SN-1: the sensor probes (rows H1b-15 to H1b-20; SENSORS.md 25.9a). Debug set h1b-sense only. ----
+# The console writes numbers and codes only; this side refuses to judge a line that holds anything else, so a name, a
+# picture byte or a tag field in a log is a FAIL, not a result. Nothing here keeps a picture, a sound or a count of steps.
+SENSE_ENTRIES = {
+    "sense-hold": "H1b-15", "sense-cam": "H1b-16", "sense-mic": "H1b-17", "sense-motion": "H1b-17", "sense-steps": "H1b-18",
+    "sense-light": "H1b-18", "sense-ir": "H1b-18", "sense-nfc": "H1b-19", "sense-scan": "H1b-20", "sense-cecd": "H1b-20",
+}
+SENSE_VALUE = r"(?:-?\d{1,10}|0x[0-9a-fA-F]{1,8})"
+SENSE_LINE_RE = re.compile(
+    rf"^(?P<row>H1b-\d+) (?P<name>sense-[a-z]+) (?P<kind>[A-Za-z0-9-]+)(?P<fields>(?: [a-z0-9_]+={SENSE_VALUE})*)$")
+SENSE_KEYS = frozenset((
+    "accel_changes", "accel_per_s", "accel_still", "accel_was_on", "act", "act_ms", "after", "amiibo", "bad",
+    "before", "bit", "blk", "boxes", "busy1", "busy2", "bytes", "cache_same", "cam", "canary", "class", "cmd",
+    "detail", "dis_accel", "dis_gyro", "en_accel", "en_gyro", "entries", "first", "free_kb", "getpow", "got",
+    "gyro_changes", "gyro_per_s", "gyro_still", "gyro_was_on", "hid_mem", "hist", "hist_nonzero", "holder",
+    "home_idle", "i", "init", "kept", "layout_verified", "load", "lux_max_x100", "lux_min_x100", "lux_x100", "map",
+    "mean_first_x100", "mean_last_x100", "moved", "ms", "nonzero", "ok", "open", "opened", "p", "pages", "pages_ok",
+    "peak", "polls", "powback", "prot", "rate_hz", "read", "reads", "recv", "recv_port", "reliable", "res", "rms",
+    "samples", "sampling_after_stop", "sampling_before_stop", "scan", "sent", "setpow", "settle", "signaled", "size",
+    "start", "steal", "stop", "sum", "tag_seen", "title_known", "total", "total_nonzero", "unmap", "up", "verdict",
+    "wait", "was_power",
+))
+PING_INTERVAL_S = 0.1
+SCAN_SILENCE_LIMIT_S = 2.0  # H1b-20 (b): the link's longest silence during the scan must stay under this
+
+
+def sense_number(text: str) -> int:
+    return int(text, 16) if text.startswith("0x") else int(text)
+
+
+def sense_lines(text: str, name: str) -> tuple[list[tuple[str, dict[str, int]]], list[str]]:
+    """The result lines of one sense probe as (kind, {key: number}), and the lines of that probe that break the
+    numbers-only rule (a field whose value is not a number, a repeated key, a key the console's writer does not use). Plain word lines (end, skipped) are neither."""
+    records: list[tuple[str, dict[str, int]]] = []
+    bad: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        tokens = line.split()
+        if len(tokens) < 2 or not ROW_RE.match(tokens[0]) or tokens[1] != name:
+            continue
+        if "=" not in line:
+            continue
+        match = SENSE_LINE_RE.match(line)
+        if not match:
+            bad.append(line[:60])
+            continue
+        values: dict[str, int] = {}
+        repeated = False
+        for field_text in match["fields"].split():
+            key, _, value = field_text.partition("=")
+            repeated = repeated or key in values or key not in SENSE_KEYS  # a key the console never writes is a leak, too
+            values[key] = sense_number(value)
+        if repeated:
+            bad.append(line[:60])
+            continue
+        records.append((match["kind"], values))
+    return records, bad
+
+
+def _kinds(records: list[tuple[str, dict[str, int]]], kind: str) -> list[dict[str, int]]:
+    return [v for k, v in records if k == kind]
+
+
+def _text_has(text: str, name: str, word: str) -> bool:
+    return any(len(t) > 2 and t[1] == name and word in line for line in text.splitlines() for t in [line.split()])
+
+
+def judge_sense(name: str, text: str, silence_s: float | None = None) -> list[Check]:
+    """PASS / FAIL / NOT RUN per pass line of the named sense probe, from its log text (the last run only)."""
+    checks: list[Check] = []
+    run = last_run(text, name)
+    records, bad = sense_lines(run, name)
+    done = count_markers(run, name, "done") > 0
+    checks.append(("the probe ran to its done line", PASS if done else FAIL, "" if done else "no done line"))
+    checks.append(("every result line holds numbers only", PASS if not bad else FAIL, "; ".join(bad[:2])))
+    skipped = _text_has(run, name, "skipped")
+    arenas = _kinds(records, "arena")
+    frees = _kinds(records, "arena-free")
+    if arenas and any(a.get("up") == 1 for a in arenas):
+        freed = bool(frees) and all(f["res"] == 0 for f in frees)
+        checks.append(("the arena was zeroed and given back", PASS if freed else FAIL,
+                       "" if freed else "no arena_free line, or its code is not 0"))
+    judge = {
+        "sense-hold": _judge_hold, "sense-cam": _judge_cam, "sense-mic": _judge_mic, "sense-motion": _judge_motion,
+        "sense-steps": _judge_steps, "sense-light": _judge_light, "sense-ir": _judge_ir, "sense-nfc": _judge_nfc,
+        "sense-scan": _judge_scan, "sense-cecd": _judge_cecd,
+    }[name]
+    checks.extend(judge(records, skipped))
+    if name == "sense-scan":
+        if silence_s is None:
+            checks.append(("(b) the link's longest silence during the scan", NOT_RUN, "no ping record (run with a host)"))
+        else:
+            ok = silence_s < SCAN_SILENCE_LIMIT_S
+            checks.append(("(b) the link's longest silence during the scan is under 2 s", PASS if ok else FAIL, f"{silence_s:.2f} s"))
+    return checks
+
+
+def _judge_hold(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    ports, fills = _kinds(records, "port"), _kinds(records, "fill")
+    canary = _kinds(records, "canary-end")
+    test = _kinds(records, "arena-test")
+    held = [f"p{p['p']}:v{p['verdict']}:0x{p['detail']:x}" for p in ports if p["verdict"] != 0]
+    return [
+        ("(b) the steal-detect code and verdict of each of the five ports", PASS if len(ports) == 5 else FAIL,
+         "held: " + (", ".join(held) or "none")),
+        ("(a) the session count of each port (the open that ends the count)", PASS if len(fills) == 5 else FAIL,
+         " ".join(f"p{f['p']}={f['opened']}@0x{f['res']:x}" for f in fills)),
+        ("(f) the canary: fs:USER found and a fresh session found", PASS if canary and canary[0]["reliable"] == 1 else FAIL,
+         f"detail=0x{canary[0]['detail']:x}" if canary else "no canary_result"),
+        ("(e) the arena: every page wrote and read back", PASS if test and test[0]["pages_ok"] == test[0]["pages"] else FAIL, ""),
+    ]
+
+
+def _judge_cam(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    if skipped:
+        check = _kinds(records, "check")
+        return [("the cameras ran", NOT_RUN, f"holder=0x{check[0]['holder']:x} canary=0x{check[0]['canary']:x}" if check else "")]
+    shots, frames = _kinds(records, "shot"), _kinds(records, "frames")
+    out: list[Check] = [("(a/b) one QVGA run per camera and the pair", PASS if len(frames) == 4 else FAIL, f"{len(frames)} of 4")]
+    for shot, fr in zip(shots, frames):
+        ok = fr["got"] == 8 and fr["bytes"] == 153600
+        out.append((f"camera {shot['cam']}: 8 frames of 153600 bytes", PASS if ok else FAIL,
+                    f"port1_busy={shot['busy1']} port2_busy={shot['busy2']} settle={fr['settle']} act_ms={shot['act_ms']} "
+                    f"cache_same={fr['cache_same']}"))
+    return out
+
+
+def _judge_mic(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    if skipped:
+        check = _kinds(records, "check")
+        return [("(b) the holder check", PASS, f"verdict={check[0]['verdict']} detail=0x{check[0]['detail']:x}" if check else "")]
+    mic, res = _kinds(records, "mic"), _kinds(records, "result")
+    if not mic or not res:
+        return [("the mic lines are there", FAIL, "")]
+    m, r = mic[0], res[0]
+    codes_ok = all(m[k] == 0 for k in ("blk", "open", "getpow", "map", "start", "stop", "unmap"))
+    return [
+        ("(a) the open, block, map, start, stop and unmap codes are 0", PASS if codes_ok else FAIL,
+         " ".join(f"{k}=0x{m[k]:x}" for k in ("blk", "open", "getpow", "map", "start", "stop", "unmap"))),
+        ("the power was put back as found", PASS if m["was_power"] == 1 or m["powback"] == 0 else FAIL, f"was_power={m['was_power']}"),
+        ("(a) a second of samples with RMS and peak", PASS if r["samples"] > 10000 else FAIL,
+         f"samples={r['samples']} rms={r['rms']} peak={r['peak']}"),
+    ]
+
+
+def _judge_motion(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    before, during, restored = _kinds(records, "before"), _kinds(records, "during"), _kinds(records, "restored")
+    if not before or not during:
+        return [("(c) the rings' rates", FAIL, "no before/during line")]
+    d = during[0]
+    return [
+        ("(c) whether each ring moved before our enable", PASS, f"accel_was_on={d['accel_was_on']} gyro_was_on={d['gyro_was_on']}"),
+        ("(c) each ring's changes a second", PASS if d["accel_per_s"] > 0 or d["gyro_per_s"] > 0 else FAIL,
+         f"accel={d['accel_per_s']} gyro={d['gyro_per_s']}"),
+        ("the enables are back as found", PASS if restored else FAIL, ""),
+    ]
+
+
+def _judge_steps(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    u, ports = _kinds(records, "ptm-u"), _kinds(records, "ptm-port")
+    return [
+        ("(a) ptm:u total and history codes, and whether non-zero", PASS if u else FAIL,
+         f"total=0x{u[0]['total']:x} nonzero={u[0]['total_nonzero']} hist_nonzero={u[0]['hist_nonzero']}" if u else ""),
+        ("(a) which ptm: ports answer GetTotalStepCount", PASS if len(ports) == 5 else FAIL,
+         " ".join(f"i{p['i']}=0x{p['cmd']:x}" for p in ports)),
+    ]
+
+
+def _judge_light(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    res = _kinds(records, "result")
+    return [("(b) ten reads of the light value: codes and whether it moved", PASS if res and res[0]["ok"] > 0 else FAIL,
+            f"ok={res[0]['ok']} moved={res[0]['moved']} first=0x{res[0]['first']:x}" if res else "")]
+
+
+def _judge_ir(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    ports, fills, recv = _kinds(records, "port"), _kinds(records, "fill"), _kinds(records, "recv")
+    out: list[Check] = [("(a) steal-detect on ir:u, ir:USER, ir:rst", PASS if len(ports) == 3 else FAIL,
+                         " ".join(f"i{p['i']}=v{p['verdict']}" for p in ports))]
+    if ports and ports[0]["home_idle"] == 0:
+        out.append(("the multi-open and the receive (idle HOME only)", NOT_RUN, "not idle HOME: steal-detect only, as designed"))
+        return out
+    out.append(("(a) the ir:u session count", PASS if fills else FAIL, f"opened={fills[0]['opened']} res=0x{fills[0]['res']:x}" if fills else ""))
+    out.append(("(a) a 2 s receive: the codes and the bytes seen", PASS if recv else FAIL,
+                f"init=0x{recv[0]['init']:x} signaled={recv[0]['signaled']} bytes={recv[0]['bytes']}" if recv else ""))
+    return out
+
+
+def _judge_nfc(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    ports, scan_lines = _kinds(records, "port"), _kinds(records, "scan")
+    out: list[Check] = [("(b) presence on the six nfc: ports", PASS if len(ports) == 6 else FAIL,
+                         " ".join(f"i{p['i']}=v{p['verdict']}" for p in ports))]
+    if not scan_lines:
+        out.append(("(a) the 5 s scan", NOT_RUN, "skipped: a port was held"))
+    else:
+        s = scan_lines[0]
+        out.append(("(a) the 5 s scan: codes, tag seen, amiibo yes or no", PASS, f"init=0x{s['init']:x} tag_seen={s['tag_seen']} amiibo={s['amiibo']}"))
+    return out
+
+
+def _judge_scan(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    res = _kinds(records, "result")
+    if not res:
+        return [("(a) the scan's code and entry count", FAIL, "no result line")]
+    r = res[0]
+    if r["sent"] == 0:
+        return [("(a) the scan's code and entry count", NOT_RUN,
+                 f"open=0x{r['open']:x}; no scan sent (layout_verified={r['layout_verified']}, UNVERIFIED until the line review)")]
+    return [("(a) the scan's code and entry count", PASS if r["scan"] == 0 else FAIL, f"scan=0x{r['scan']:x} entries={r['entries']}")]
+
+
+def _judge_cecd(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
+    res = _kinds(records, "result")
+    return [("(c) the box list: the code and the box count", PASS if res and res[0]["read"] == 0 else FAIL,
+             f"open=0x{res[0]['open']:x} read=0x{res[0]['read']:x} boxes={res[0]['boxes']}" if res else "")]
+
+
+def longest_silence(times: list[float], start: float, end: float) -> float:
+    """The longest gap between replies (and from `start` to the first, and from the last to `end`), in seconds."""
+    marks = [start, *sorted(t for t in times if start <= t <= end), end]
+    return max(b - a for a, b in zip(marks, marks[1:]))
+
+
+def ping_hello(host: str, port: int) -> bool:
+    """One H hello to the probe server; True when it answered."""
+    try:
+        with connect(host, port, timeout=1.0) as sock:
+            sock.sendall(b"H")
+            return bool(sock.recv(64))
+    except OSError:
+        return False
+
+
+class PingWatch:
+    """Pings the link every 100 ms on a thread (H1b-20: the Mac pings while the console scans) and keeps the reply times."""
+
+    def __init__(self, ping: Callable[[], bool], clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep, interval_s: float = PING_INTERVAL_S) -> None:
+        self.ping, self.clock, self.sleep, self.interval_s = ping, clock, sleep, interval_s
+        self.times: list[float] = []
+        self.start = 0.0
+        self.end = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self.ping():
+                self.times.append(self.clock())
+            self.sleep(self.interval_s)
+
+    def begin(self) -> None:
+        self.start = self.clock()
+        self._thread.start()
+
+    def finish(self) -> float:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+        self.end = self.clock()
+        return longest_silence(self.times, self.start, self.end)
+
+
+def run_sense(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """sense-*: a LOGFILE only judges; a host waits for Guy's pick, (for sense-scan) pings the link and judges the log."""
+    name = args.command
+    silence: float | None = None
+    try:
+        if args.logfile:
+            text = open(args.logfile, encoding="utf-8", errors="replace").read()
+        elif not args.host:
+            parser.error("give --host, set PROBE_HOST, or pass a LOGFILE")
+        else:
+            watch = PingWatch(lambda: ping_hello(args.host, args.port)) if name == "sense-scan" else None
+            if watch is not None:
+                watch.begin()
+            try:
+                text = pick_then_wait(lambda: fetch_log(args.host, args.port), name, print, name)
+            finally:
+                if watch is not None:
+                    silence = watch.finish()
+    except (OSError, TimeoutError) as err:
+        print(f"rosalina_probe: FAIL: {err}", file=sys.stderr)
+        return 1
+    if log_is_truncated(text):
+        print(LOG_FULL_NOTE)
+    print(format_checks(f"{SENSE_ENTRIES[name]} {name} pass lines", judge_sense(name, text, silence)))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--host", default=os.environ.get("PROBE_HOST", ""))
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("command", choices=("log", "net", "send", "recv", "file", "stall1", "stall2", "stall3", "unguarded",
-                                            *AM_ENTRIES, "net-levers"))
+                                            *AM_ENTRIES, "net-levers", *SENSE_ENTRIES))
     parser.add_argument("logfile", nargs="?", help="am-* and net-levers: a probe.log copy to judge instead of the live server")
     parser.add_argument("--skip", default="", help="net-levers: comma list of steps to skip (for example c when an app runs)")
     parser.add_argument("--cut", type=float, default=RUN_CUT_S, help="net-levers: seconds before a run's sender stops")
     args = parser.parse_args(argv)
     if args.command in AM_ENTRIES or args.command == "net-levers":
         return run_h1a(args, parser)
+    if args.command in SENSE_ENTRIES:
+        return run_sense(args, parser)
     if not args.host:
         parser.error("give --host or set PROBE_HOST")
     steps = {

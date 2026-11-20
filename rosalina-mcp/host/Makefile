@@ -44,6 +44,9 @@ TESTS += test_autostart
 # M2-2: the network reasons and release timer, the MCP page's lines and keys
 TESTS += test_page
 
+# SN-1: the sensor probe's pure parts (result lines, the holder-check decision, the numbers of a picture and a sound)
+TESTS += test_sense_probe
+
 .PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
 	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
@@ -73,6 +76,8 @@ $(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/c
 
 $(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c
+$(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c
 
