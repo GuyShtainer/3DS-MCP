@@ -106,6 +106,8 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     install.add_argument("--key-over-ftp", action="store_true",
                          help="with --ftp, also write the link key; this SENDS THE KEY IN CLEAR over the Wi-Fi. "
                               "Without it an --ftp install writes no key (use --sd once)")
+    install.add_argument("--set", dest="set_name", metavar="NAME",
+                         help="the debug set (or `release`) this sitting wants; reads rosalina-debug-NAME.cxi and its manifest")
     install.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with rosalina.cxi and MANIFEST.json "
                          "(default: rosalina-mcp/out)")
     remove = rsub.add_parser("remove", help="rename the module on the console to rosalina.cxi.off (do this before a "
@@ -116,6 +118,8 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     cwhere = check.add_mutually_exclusive_group()
     cwhere.add_argument("--sd", metavar="MOUNT", help="where the card is mounted")
     cwhere.add_argument("--ftp", metavar="HOST:PORT", help="the console's ftpd")
+    check.add_argument("--set", dest="set_name", metavar="NAME",
+                       help="compare the card with this set's own build (needs --sd or --ftp); `release` for the release build")
     check.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with the MANIFEST.json to compare the "
                        "card's rosalina.cxi with (default: rosalina-mcp/out)")
 
@@ -264,6 +268,9 @@ def _rosalina(args: argparse.Namespace) -> int:
         return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty())
     from threeds_mcp.rosalina.check import run_check
 
+    if getattr(args, "set_name", None) and args.sd is None and args.ftp is None:
+        print("3ds-mcp: rosalina check: --set needs a card to compare: pass --sd or --ftp", file=sys.stderr)
+        return 2
     try:
         host: str | None = resolve_host(args.host)
     except ConfigError:

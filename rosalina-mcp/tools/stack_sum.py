@@ -13,10 +13,13 @@ frames along every path from a thread's entry function and fails when:
   * a call is indirect (shown as `__indirect_call`) and the caller is not in ALLOW_INDIRECT;
   * an entry named in the entries file is not in the graph.
 
-Entries file: one line per thread, `entry_function stack_bytes [debug]`; `#` starts a comment. A line ending in
-`debug` is checked only with `--mode debug`.
+Entries file: one line per thread, `entry_function stack_bytes [debug [optional | MCP_SWITCH]]`; `#` starts a comment.
+A line with `debug` is checked only with `--mode debug`. `debug optional` is skipped when its function is not built.
+`debug MCP_SWITCH` (SZ-1) belongs to one build switch of a debug set: with `--switches` it is required when the set
+holds the switch, skipped when the function is absent and the set lacks it, and an error when the function is built
+although the set lacks the switch. Without `--switches` every such line is required.
 
-Usage: stack_sum.py --ci-dir DIR --entries FILE [--mode release|debug] [--percent 60]
+Usage: stack_sum.py --ci-dir DIR --entries FILE [--mode release|debug] [--switches "MCP_A MCP_B"] [--percent 60]
 Pure Python, standard library only (the build host runs it under Python 3.10).
 """
 
@@ -241,20 +244,26 @@ def _own_cost(graph: Graph, name: str, active: list[str]) -> tuple[int, str]:
 # Entries marked `optional` (S1-2): a probe behind its own build switch, off by default. If its function is not in the
 # call graph the switch is off and the line is reported as "skip"; a present one is checked like any other.
 OPTIONAL: set[str] = set()
+# Entries tied to one switch (`name bytes debug MCP_SWITCH`), filled by read_entries (SZ-1, PLAN 3.5).
+REQUIRES: dict[str, str] = {}
 
 
 def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
     """Entries to check in `mode`: lines `name bytes [debug]`; `debug` lines are skipped in release mode."""
     entries: list[tuple[str, int]] = []
+    REQUIRES.clear()
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.split("#", 1)[0].split()
         if not line:
             continue
-        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug") or (len(line) == 4 and line[3] != "optional"):
-            raise StackError(f"{path}:{number}: expected 'name bytes [debug [optional]]'")
+        is_switch = len(line) == 4 and re.fullmatch(r"MCP_[A-Z0-9_]+", line[3]) is not None
+        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug") or (len(line) == 4 and line[3] != "optional" and not is_switch):
+            raise StackError(f"{path}:{number}: expected 'name bytes [debug [optional | MCP_SWITCH]]'")
         if len(line) >= 3 and mode != "debug":
             continue
-        if len(line) == 4:
+        if len(line) == 4 and is_switch:
+            REQUIRES[line[0]] = line[3]
+        elif len(line) == 4:
             OPTIONAL.add(line[0])
         entries.append((line[0], int(line[1], 0)))
     if not entries:
@@ -262,11 +271,26 @@ def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
     return entries
 
 
-def check(graph: Graph, entries: list[tuple[str, int]], percent: int) -> list[str]:
-    """One report line per entry; a line starting FAIL means the check failed."""
+def _switch_line(graph: Graph, name: str, switch: str, switches: set[str]) -> str | None:
+    """The report line for an entry tied to `switch` when the answer needs no walk, else None (walk it)."""
+    built = name in graph and graph[name].frame is not None
+    if switch in switches:
+        return None  # required: the walk fails when it is not in the graph
+    if built:
+        return f"FAIL {name}: built although the set lacks {switch}"
+    return f"skip {name}: not built (the set lacks {switch})"
+
+
+def check(graph: Graph, entries: list[tuple[str, int]], percent: int, switches: set[str] | None = None) -> list[str]:
+    """One report line per entry; a line starting FAIL means the check failed. `switches` is the debug set's list."""
     lines: list[str] = []
     for name, stack in entries:
         limit = stack * percent // 100
+        if switches is not None and name in REQUIRES:
+            early = _switch_line(graph, name, REQUIRES[name], switches)
+            if early is not None:
+                lines.append(early)
+                continue
         if name in OPTIONAL and (name not in graph or graph[name].frame is None):
             lines.append(f"skip {name}: not built (its MCP_PROBE_ switch is off)")
             continue
@@ -285,10 +309,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ci-dir", type=Path, required=True)
     parser.add_argument("--entries", type=Path, required=True)
     parser.add_argument("--mode", choices=("release", "debug"), default="release")
+    parser.add_argument("--switches", default=None, help="the debug set's switches, space separated (debug mode only)")
     parser.add_argument("--percent", type=int, default=60)
     args = parser.parse_args(argv)
+    switches = None if args.switches is None else set(args.switches.split())
     try:
-        report = check(load_dir(args.ci_dir), read_entries(args.entries, args.mode), args.percent)
+        report = check(load_dir(args.ci_dir), read_entries(args.entries, args.mode), args.percent, switches)
     except StackError as err:
         print(f"stack_sum: FAIL: {err}", file=sys.stderr)
         return 1

@@ -741,7 +741,9 @@ int McpPlat_KeyForget(void)
     return rc;
 }
 
-#ifdef MCP_DEBUG
+#ifdef MCP_SELFTEST_RADIO
+const char mcp_tag_selftest_radio[] = "T5c"; /* read by McpPlat_RunSelftestGlue, selector 4: in the ELF exactly when T5c is linked */
+
 /* SELFTEST 4 wireless_off N (PLAN 4.6, row H1b-5): the console turns its own radio off with the call the stock menu item uses
  * (NWMEXT_ControlWirelessEnabled) about 300 ms after the OK, so the OK is out first, and on again after N seconds. The calls
  * run on mcp_work (McpPlat_WorkTick). That the call works while minisoc holds NDM's lock is UNVERIFIED (the plan names the
@@ -770,10 +772,8 @@ void McpPlat_Radio(int on)
     McpBoot_Log(on ? "radio_on" : "radio_off", (u32)r, true);
 }
 
-int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
+static int radio_request(uint32_t arg)
 {
-    if (selector != 4u)
-        return PLAT_E_NOSYS;
     if (arg < 1u || arg > RADIO_MAX_S)
         return PLAT_E_INVAL;
     plat_lock();
@@ -820,14 +820,31 @@ void McpPlat_Radio(int on)
     (void)on;
 }
 
+void McpPlat_WorkTick(void)
+{
+}
+#endif
+
+/* CmdCtx.selftest_glue: wired (mcp_work.c) when the radio or the boot selectors are built; the other builds have no glue. */
+#if defined(MCP_SELFTEST_RADIO) || defined(MCP_SELFTEST_BOOT)
+int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
+{
+#ifdef MCP_SELFTEST_RADIO
+    if (selector == 4u)
+    {
+        (void)*(const volatile char *)mcp_tag_selftest_radio;
+        return radio_request(arg);
+    }
+#endif
+    (void)selector;
+    (void)arg;
+    return PLAT_E_NOSYS; /* any selector this build does not hold answers as the stub does */
+}
+#else
 int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
 {
     (void)selector;
     (void)arg;
-    return PLAT_E_NOSYS; /* a release build has no SELFTEST glue */
-}
-
-void McpPlat_WorkTick(void)
-{
+    return PLAT_E_NOSYS; /* this build has no SELFTEST glue */
 }
 #endif

@@ -46,6 +46,9 @@ enum { JOB_NONE = 0, JOB_WRITE, JOB_READ, JOB_HASH, JOB_INSTALL, JOB_TITLE_DELET
 #define CMD_T_REBOOT 0x19u
 #define CMD_T_SELF_REMOVE 0x51u
 #define CMD_T_SELFTEST 0x60u /* debug builds only (MCP_SELFTEST); release answers UNSUPPORTED */
+#ifdef MCP_SELFTEST
+extern const char mcp_tag_selftest[]; /* T5a's tag (PLAN 3.5), read by cmd_selftest */
+#endif
 
 #define REBOOT_FORCE 1u
 #define SELF_REMOVE_CXI "/luma/sysmodules/rosalina.cxi"

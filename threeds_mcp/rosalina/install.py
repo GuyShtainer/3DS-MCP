@@ -338,29 +338,71 @@ def pinned_cap() -> int:
     return cap
 
 
-def load_build(build_dir: Path, drill: bool) -> Build:
+SET_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def set_files(set_name: str) -> tuple[str, str]:
+    """(module file, manifest file) of a named set in the build folder: `release`, or a debug set such as `h1c`."""
+    if not SET_NAME_RE.fullmatch(set_name):
+        raise InstallError(f"{set_name!r} is not a set name (lower-case letters, digits and '-')")
+    if set_name == "release":
+        return "rosalina-release.cxi", "MANIFEST-release.json"
+    return f"rosalina-debug-{set_name}.cxi", f"MANIFEST-debug-{set_name}.json"
+
+
+def manifest_set(manifest: dict[str, object]) -> str | None:
+    """The set a manifest records: its `debug_set`; `release` for an older release manifest; None when unknown."""
+    named = manifest.get("debug_set")
+    if isinstance(named, str) and named:
+        return named
+    return "release" if manifest.get("mode") == "release" else None
+
+
+def load_build(build_dir: Path, drill: bool, set_name: str | None = None) -> Build:
     """Step 1: read the build file and check it against its manifest, `pins.env` and the loader's header rules.
 
     A normal install reads `rosalina.cxi` and `MANIFEST.json` and needs every `cxi.check` to pass, so a cut file, a
     padded file, a wrong title or a wrong magic (the drill's `NCCX` too) is refused. A drill install reads
     `rosalina-drill.cxi`, which must fail the magic check and nothing else; it has no manifest (its size is the point).
+    With `set_name` the set's own pair is read (`set_files`) and its recorded set must be that name. Without it, a
+    debug `MANIFEST.json` is refused: the sitting has to name its set.
     """
+    if drill and set_name is not None:
+        raise InstallError("--set and --drill do not go together; the drill file belongs to no set")
     name = DRILL_FILE_NAME if drill else MODULE_NAME
+    manifest_name = "MANIFEST.json"
+    if set_name is not None:
+        name, manifest_name = set_files(set_name)
     path = build_dir / name
     try:
         data = path.read_bytes()
     except OSError as exc:
+        if set_name is not None and not path.exists():
+            raise InstallError(f"no build for set {set_name} in {build_dir.name}/ ({name} is missing); build it first") from exc
         raise InstallError(f"cannot read {path}: {exc.strerror or type(exc).__name__}") from exc
     if drill:
         found = cxi.problems_bytes(data, len(data))  # the drill is over the cap on purpose: its cap is its own size
         if found != ["magic"] or cxi.parse_bytes(data).magic != cxi.MAGIC_DRILL:
             raise InstallError(f"{name} is not a drill file: it must fail the magic check only (failed: {', '.join(found) or 'none'})")
         return Build(data, sha256(data), True)
-    manifest = read_manifest(build_dir / "MANIFEST.json")
+    manifest_path = build_dir / manifest_name
+    if set_name is not None and not manifest_path.exists():
+        raise InstallError(f"no build for set {set_name} in {build_dir.name}/ ({manifest_name} is missing); build it first")
+    manifest = read_manifest(manifest_path)
+    if manifest.get("measure_only"):
+        raise InstallError(f"{manifest_name} is a measure-only build; it is not installed")
+    recorded = manifest_set(manifest)
+    if set_name is not None:
+        if recorded != set_name:
+            raise InstallError(f"this build is set {recorded or 'unknown'}, the sitting wants {set_name}")
+    elif manifest.get("mode") == "debug" or (recorded not in (None, "release", "stock", "drill") and manifest.get("debug")):
+        if "debug_set" not in manifest:
+            raise InstallError("a debug build from before SZ-1: build it again")
+        raise InstallError(f"this is debug set {recorded}: name it with --set {recorded}")
     cap = pinned_cap()
     if manifest["size_cap"] != cap:
         raise InstallError(
-            f"MANIFEST.json records size cap {manifest['size_cap']} but {PINS_FILE.name} says SIZE_CAP {cap} "
+            f"{manifest_name} records size cap {manifest['size_cap']} but {PINS_FILE.name} says SIZE_CAP {cap} "
             f"(a SIZE_CAP_OVERRIDE build?); build again with the pinned cap")
     if len(data) >= 4 and data[cxi.NCCH_MAGIC_OFFSET : cxi.NCCH_MAGIC_OFFSET + 4] == cxi.MAGIC_DRILL:
         raise InstallError(f"{name} is a drill file (magic NCCX); install it with --drill or not at all")
@@ -368,10 +410,10 @@ def load_build(build_dir: Path, drill: bool) -> Build:
     if found:
         raise InstallError(f"{name} fails the loader's checks: {', '.join(found)} (size {len(data)}, cap {cap})")
     if len(data) != manifest["size"]:
-        raise InstallError(f"{name} is {len(data)} bytes; MANIFEST.json says {manifest['size']}")
+        raise InstallError(f"{name} is {len(data)} bytes; {manifest_name} says {manifest['size']}")
     digest = sha256(data)
     if digest != manifest["sha256"]:
-        raise InstallError(f"{name} does not match the SHA-256 in MANIFEST.json")
+        raise InstallError(f"{name} does not match the SHA-256 in {manifest_name}")
     return Build(data, digest, False)
 
 
@@ -394,15 +436,28 @@ def read_manifest(path: Path) -> dict[str, object]:
     return manifest
 
 
-MANIFEST_NAMES = ("MANIFEST.json", "MANIFEST-release.json", "MANIFEST-debug.json")  # PLAN 3.5 "Which manifests", in this order
+_FIXED_MANIFESTS = ("MANIFEST.json", "MANIFEST-release.json", "MANIFEST-debug.json")  # PLAN 3.5 "Which manifests", in this order
+
+
+def manifest_names(build_dir: Path | None = None) -> list[str]:
+    """The manifests to look at: the three fixed names, then every `MANIFEST-debug-<set>.json` in the folder, sorted."""
+    folder = build_dir or DEFAULT_BUILD_DIR
+    try:
+        extra = sorted(p.name for p in folder.glob("MANIFEST-debug-*.json"))
+    except OSError:
+        extra = []
+    return [*_FIXED_MANIFESTS, *extra]
+
+
+MANIFEST_NAMES = _FIXED_MANIFESTS  # kept for callers that want only the fixed names
 
 
 def manifest_headrooms(build_dir: Path | None = None) -> list[tuple[int, int, str, str]]:
     """(headroom in bytes, build number, sha256, file name) of each of the three manifests of PLAN 3.5 that passes
-    `read_manifest` and has a `build_number`, in the order of `MANIFEST_NAMES`; the others are skipped. Headroom is
+    `read_manifest` and has a `build_number`, in the order of `manifest_names`; the others are skipped. Headroom is
     `size_cap - size`."""
     found = []
-    for name in MANIFEST_NAMES:
+    for name in manifest_names(build_dir):
         try:
             manifest = read_manifest((build_dir or DEFAULT_BUILD_DIR) / name)
         except InstallError:
@@ -421,6 +476,18 @@ def headroom_for_number(build_dir: Path | None, number: int) -> int | None:
     if not hits or len({entry[2] for entry in hits}) != 1:
         return None
     return hits[0][0]
+
+
+def set_for_number(build_dir: Path | None, number: int) -> str | None:
+    """The set of the manifest whose `build_number` is `number`: its `debug_set`, `release` for a release manifest;
+    None ("not known") when none matches, when two matches differ in SHA-256, or when the set is not recorded."""
+    hits = [(name, digest) for _, n, digest, name in manifest_headrooms(build_dir) if n == number]
+    if not hits or len({digest for _, digest in hits}) != 1:
+        return None
+    try:
+        return manifest_set(read_manifest((build_dir or DEFAULT_BUILD_DIR) / hits[0][0]))
+    except InstallError:
+        return None
 
 
 def headroom_for_sha(build_dir: Path | None, sha256: str | None) -> tuple[int, str] | None:
@@ -601,9 +668,10 @@ def state_unknown(target: Target, cause: TargetError) -> InstallError:
     return InstallError("\n".join(lines))
 
 
-def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, out: TextIO, key_over_ftp: bool = False) -> None:
+def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, out: TextIO, key_over_ftp: bool = False,
+            set_name: str | None = None) -> None:
     """Run the six steps of PLAN section 3.2. Raises `InstallError` at the first failure."""
-    build = load_build(build_dir, drill)
+    build = load_build(build_dir, drill, set_name)
     mac_key = None if drill else mac_key_state()
     out.write(f"build ok: {len(build.data)} bytes, sha256 {build.sha256}{' (drill)' if drill else ''}\n")
     leftovers = find_leftovers(target, keep)
@@ -686,7 +754,8 @@ def run_install(args: object, out: TextIO, err: TextIO, ftp_factory: Callable[[s
             raise InstallError("--key-over-ftp only makes sense with --ftp")
         target = open_target(getattr(args, "sd"), getattr(args, "ftp"), ftp_factory)
         build_dir = getattr(args, "build_dir") or DEFAULT_BUILD_DIR
-        install(target, Path(build_dir), tuple(getattr(args, "keep") or ()), bool(getattr(args, "drill")), out, key_over_ftp)
+        install(target, Path(build_dir), tuple(getattr(args, "keep") or ()), bool(getattr(args, "drill")), out, key_over_ftp,
+                getattr(args, "set_name", None))
     except InstallError as exc:
         err.write(f"3ds-mcp: rosalina install: {exc}\n")
         return 1

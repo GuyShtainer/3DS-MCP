@@ -56,8 +56,8 @@ void McpPage_SetSkipped(bool skipped)
     strcpy(McpPage_ItemName, skipped ? "MCP... (skipped this boot)" : "MCP...");
 }
 
-#ifdef MCP_DEBUG
-/* mcp_probe.c (debug builds only). Declared here because M0b-1 adds no header. */
+#ifdef MCP_TOOL_PROBE
+/* mcp_probe.c (builds with the probe tool T1 only). Declared here because M0b-1 adds no header. */
 u32 McpProbe_Count(void);
 const char *McpProbe_Name(u32 index);
 const char *McpProbe_Row(u32 index);
@@ -166,6 +166,43 @@ static void draw_inert(void)
     Draw_Unlock();
 }
 
+#ifdef MCP_DEBUG
+/* The tools this debug set holds (PLAN 3.5), made at compile time from the switches (never from the tags): T1 T2 T3 T4 T5a
+ * T5b T5c, then B for the boot selectors, S for the sensing probes, L for the lossless encoder. */
+static const char k_debug_tools[] = "debug tools:"
+#ifdef MCP_TOOL_PROBE
+    " T1"
+#endif
+#ifdef MCP_PROBE_NETCMDS
+    " T2"
+#endif
+#ifdef MCP_PROBE_NETLEVERS
+    " T3"
+#endif
+#ifdef MCP_TOOL_HOLD
+    " T4"
+#endif
+#ifdef MCP_SELFTEST
+    " T5a"
+#endif
+#ifdef MCP_SELFTEST_TIMING
+    " T5b"
+#endif
+#ifdef MCP_SELFTEST_RADIO
+    " T5c"
+#endif
+#ifdef MCP_SELFTEST_BOOT
+    " B"
+#endif
+#ifdef MCP_PROBE_SENSE
+    " S"
+#endif
+#ifdef MCP_LOSSLESS
+    " L"
+#endif
+    ;
+#endif
+
 static void draw_page(PageLink link, bool paired)
 {
     PageLinkIn li;
@@ -214,6 +251,9 @@ static void draw_page(PageLink link, bool paired)
     put(10, COLOR_WHITE, n);
     if (McpNet_BadSockets() != 0u)
         Draw_DrawFormattedString(10, ROW_Y(11), COLOR_WHITE, "not non-blocking, closed: %-6lu             ", McpNet_BadSockets());
+#ifdef MCP_DEBUG
+    Draw_DrawString(10, ROW_Y(20), COLOR_WHITE, k_debug_tools);
+#endif
     for (u32 row = 0; row < 3u; row++)
     {
         n = page_line_pair(paired ? 1 : 0, (int)row, ip, g_code, g_have_code ? 1 : 0, g_line, sizeof g_line);
@@ -228,8 +268,12 @@ static void draw_page(PageLink link, bool paired)
     Draw_Unlock();
 }
 
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_PROBE
+#ifdef MCP_TOOL_HOLD
 #define EXTRA_ROWS 2u /* after the probes: start the link, hold memory */
+#else
+#define EXTRA_ROWS 1u /* after the probes: start the link */
+#endif
 
 static void probes_draw(u32 selected)
 {
@@ -243,9 +287,11 @@ static void probes_draw(u32 selected)
     }
     Draw_DrawCharacter(10, 24 + count * SPACING_Y, COLOR_TITLE, selected == count ? '>' : ' ');
     Draw_DrawString(24, 24 + count * SPACING_Y, COLOR_WHITE, "link           start the link, close the menu");
+#ifdef MCP_TOOL_HOLD
     Draw_DrawCharacter(10, 24 + (count + 1u) * SPACING_Y, COLOR_TITLE, selected == count + 1u ? '>' : ' ');
     Draw_DrawString(24, 24 + (count + 1u) * SPACING_Y, COLOR_WHITE, "hold           hold or free 960 KB of arenas");
-    Draw_DrawString(10, 24 + (count + 2u) * SPACING_Y + 8, COLOR_WHITE, "Run mem first after a boot. B = back");
+#endif
+    Draw_DrawString(10, 24 + (count + EXTRA_ROWS) * SPACING_Y + 8, COLOR_WHITE, "Run mem first after a boot. B = back");
     Draw_FlushFramebuffer();
     Draw_Unlock();
 }
@@ -270,8 +316,10 @@ static bool probes_page(void)
             McpProbe_Start(selected);
         else if ((pressed & KEY_A) && selected == probes)
             McpMain_RequestStart();
+#ifdef MCP_TOOL_HOLD
         else if ((pressed & KEY_A) && selected == probes + 1u)
             McpMain_RequestHoldToggle(); /* mcp_work takes or frees the arenas once the menu is shut (P11) */
+#endif
         else if (pressed & KEY_B)
             return false;
         if (pressed & KEY_A)
@@ -335,7 +383,7 @@ void McpPage_Show(void)
         if (pressed == 0u)
             continue;
         McpPlat_RandomFeed(pressed);
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_PROBE
         if ((pressed & KEY_START) && probes_page())
             break;
         if (pressed & KEY_START)

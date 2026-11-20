@@ -8,7 +8,8 @@
 *   modified version, marked as different from the original in the menu title.
 */
 
-/* Debug-only hardware probes (PLAN section 14, rows H0-6 to H0-9, H0-11, H1a-11 and H1a-12). Built only with -DMCP_DEBUG.
+/* Debug-only hardware probes (PLAN section 14, rows H0-6 to H0-9, H0-11, H1a-11 and H1a-12). Built only with -DMCP_TOOL_PROBE (T1;
+ * the network commands S R F T U are T2, MCP_PROBE_NETCMDS, and the speed levers are T3, MCP_PROBE_NETLEVERS: PLAN 3.5).
  *
  * The page starts a probe on a background thread and closes the menu; the probe waits until the menu is shut, runs,
  * appends its lines to /3ds-mcp/link/probe.log and keeps the same text in memory. Port 4961 serves that text and the
@@ -25,7 +26,7 @@
 
 #include <3ds.h>
 
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_PROBE
 
 #include <string.h>
 #include <stdarg.h>
@@ -41,10 +42,12 @@
 #include "minisoc.h"
 #include "MyThread.h"
 #include "sha256.h"
+#include "mcp_glue.h"
 
 /* Build switches, one per finished probe (PLAN section 3.5, the first of the order of cuts; S1-2). A probe whose row has
- * been read is off by default: -DMCP_PROBE_<NAME>=1 brings it back when a row needs it. The two still wanted are on:
- * HOLD (the H0-11 hold of 704 KB, for the burst arena rows) and NETLEVERS (H1a-12, whose H1c-12 run is still to come). */
+ * been read is off by default: -DMCP_PROBE_<NAME>=1 brings it back when a row needs it. HOLD here is the old H0-11
+ * probe and stays off (the page's hold row is the tool T4, MCP_TOOL_HOLD). NETLEVERS (H1a-12) is no longer defaulted
+ * here: build.sh's debug sets say whether it is built (the guard is #ifdef MCP_PROBE_NETLEVERS). */
 #ifndef MCP_PROBE_MEM
 #define MCP_PROBE_MEM 0 /* H0-6 */
 #endif
@@ -62,9 +65,6 @@
 #endif
 #ifndef MCP_PROBE_AM
 #define MCP_PROBE_AM 0 /* H1a-11 */
-#endif
-#ifndef MCP_PROBE_NETLEVERS
-#define MCP_PROBE_NETLEVERS 1 /* H1a-12 */
 #endif
 
 #define PROBE_PORT 4961
@@ -123,12 +123,16 @@ static bool g_inited;
 static u8 CTR_ALIGN(8) g_io[IO_SIZE];
 static u8 CTR_ALIGN(8) g_probe_stack[PROBE_STACK];
 static u8 CTR_ALIGN(8) g_server_stack[SERVER_STACK];
+/* the sub-thread slots exist only where a probe that starts sub-threads is built (the old services and threads probes, T3) */
+#if MCP_PROBE_SERVICES || MCP_PROBE_THREADS || defined(MCP_PROBE_NETLEVERS)
+#define PROBE_SLOTS 1
 static u8 CTR_ALIGN(8) g_sub_stack[SUB_SLOTS][SUB_STACK];
 static bool g_slot_leaked[SUB_SLOTS];
+static MyThread g_sub_thread[SUB_SLOTS];
+#endif
 static bool g_soc_ref; /* this probe holds one miniSocInit reference */
 static MyThread g_probe_thread;
 static MyThread g_server_thread;
-static MyThread g_sub_thread[SUB_SLOTS];
 static volatile u32 g_busy;
 static volatile u32 g_current;
 static bool g_server_up;
@@ -140,15 +144,12 @@ static u32 elapsed_ms(u64 since)
     return (u32)((svcGetSystemTick() - since) / MS_TICKS);
 }
 
-static u32 elapsed_us(u64 since)
-{
-    return (u32)(((svcGetSystemTick() - since) * 1000ull) / MS_TICKS);
-}
-
+#if defined(MCP_PROBE_NETCMDS) || defined(MCP_PROBE_NETLEVERS)
 static u32 kbps(u32 bytes, u32 ms)
 {
     return ms == 0 ? 0 : (u32)(((u64)bytes * 1000ull) / ((u64)ms * 1024ull));
 }
+#endif
 
 /* ---- SD ---- */
 static Result sd_open(IFile *file, const char *path, u32 flags)
@@ -248,6 +249,7 @@ static void plog(const char *fmt, ...)
 }
 
 /* ---- sub-threads: one slot per thread; a slot whose thread did not finish is never reused ---- */
+#ifdef PROBE_SLOTS
 static s32 slot_take(void)
 {
     for (u32 i = 0; i < SUB_SLOTS; i++)
@@ -255,6 +257,7 @@ static s32 slot_take(void)
             return (s32)i;
     return -1;
 }
+#endif
 
 #if MCP_PROBE_SERVICES
 /* Run body on its own thread and wait up to limit_ms. Returns 0 finished, -1 not created, -2 timed out.
@@ -405,6 +408,14 @@ static int recv_some(int fd, u8 *buf, u32 len)
     return r > 0 ? r : (r == 0 ? -2 : -1);
 }
 
+#ifdef MCP_PROBE_NETCMDS
+const char mcp_tag_probe_netcmds[] = "T2"; /* read by cmd_send: in the ELF exactly when T2 is linked */
+
+static u32 elapsed_us(u64 since)
+{
+    return (u32)(((svcGetSystemTick() - since) * 1000ull) / MS_TICKS);
+}
+
 static void fill_pattern(void)
 {
     for (u32 i = 0; i < IO_SIZE; i++)
@@ -413,6 +424,7 @@ static void fill_pattern(void)
 
 static void cmd_send(int fd)
 {
+    (void)*(const volatile char *)mcp_tag_probe_netcmds;
     u64 t0 = svcGetSystemTick();
     u32 sent = 0;
     int rc = 0;
@@ -644,6 +656,7 @@ static void cmd_nonblock(int fd)
          (unsigned)after, (after >= 0 && (after & MINISOC_O_NONBLOCK)) ? 1 : 0);
     unguarded_sends(fd, "stall1", 0);
 }
+#endif /* MCP_PROBE_NETCMDS */
 
 static void cmd_log(int fd)
 {
@@ -681,6 +694,7 @@ static void serve_client(int fd)
     }
     if (got == 0)
         return;
+#ifdef MCP_PROBE_NETCMDS
     if (cmd[0] == 'T')
         while (recv_some(fd, &cmd[1], 1) == 0 && elapsed_ms(t0) < STALL_MS)
             svcSleepThread(SLEEP_SHORT_NS);
@@ -689,10 +703,12 @@ static void serve_client(int fd)
         plog("H0-9 net stall needs line 1, 2 or 3, got 0x%02x", (unsigned)cmd[1]);
         return;
     }
+#endif
     switch (cmd[0])
     {
         case 'H': (void)send_all(fd, (const u8 *)"mcp-probe 1\n", 12); break;
         case 'L': cmd_log(fd); break;
+#ifdef MCP_PROBE_NETCMDS
         case 'S': cmd_send(fd); break;
         case 'R': cmd_recv(fd); break;
         case 'F': cmd_file(fd); break;
@@ -703,9 +719,12 @@ static void serve_client(int fd)
                 cmd_stall(fd, (char)cmd[1]);
             break;
         case 'U': unguarded_sends(fd, "unguarded", MSG_DONTWAIT); break;
+#endif
         default: plog("H0-9 net unknown command 0x%02x", (unsigned)cmd[0]); break;
     }
 }
+
+const char mcp_tag_tool_probe[] = "T1"; /* read by McpProbe_Start (the page calls it whatever the table holds): in the ELF exactly when T1 is built */
 
 void McpProbe_ServerMain(void)
 {
@@ -1530,7 +1549,9 @@ void McpProbe_AmAfterBoot(void)
 
 #endif /* MCP_PROBE_AM */
 
-#if MCP_PROBE_NETLEVERS
+#ifdef MCP_PROBE_NETLEVERS
+const char mcp_tag_probe_netlevers[] = "T3"; /* read by McpProbe_NetLevers */
+
 /* ---- H1a-12: the speed levers (PLAN section 2.4, 2.5, 5.4 and row H1a-12; G0 2026-11-18, rev3) ----
  * Each step is two runs of an 8 MB Wi-Fi-to-SD receive over a connection the Mac makes to port NL_PORT (its own port,
  * so the 4961 server stays out of the measurement; it is paused while this probe runs). The receiver thread (priority
@@ -2137,6 +2158,7 @@ static void nl_step(const NlStep *st, bool *gate_ok)
 void McpProbe_NetLevers(void)
 {
     bool gate_ok = false;
+    (void)*(const volatile char *)mcp_tag_probe_netlevers;
     if (!net_up())
     {
         plog("H1a-12 net-levers not run: network not available");
@@ -2189,12 +2211,14 @@ static const ProbeDef k_probes[] = {
     {"am-retest-2-3", "H1a-11", McpProbe_AmRetest23},
     {"am-after-boot", "H1a-11", McpProbe_AmAfterBoot},
 #endif
-#if MCP_PROBE_NETLEVERS
+#ifdef MCP_PROBE_NETLEVERS
     {"net-levers", "H1a-12", McpProbe_NetLevers},
 #endif
     {"", "", 0}, /* keeps the table non-empty when every probe is switched off; never listed (PROBE_COUNT drops it) */
 };
-#define PROBE_COUNT ((u32)(sizeof k_probes / sizeof k_probes[0]) - 1u)
+/* a variable, not a constant: with every probe switched off the count is 0 and `index < 0` would trip -Wtype-limits */
+static const u32 g_probe_count = (u32)(sizeof k_probes / sizeof k_probes[0]) - 1u;
+#define PROBE_COUNT g_probe_count
 
 u32 McpProbe_Count(void)
 {
@@ -2247,6 +2271,7 @@ void McpProbe_ThreadMain(void)
 
 void McpProbe_Start(u32 index)
 {
+    (void)*(const volatile char *)mcp_tag_tool_probe;
     if (!g_inited)
     {
         LightLock_Init(&g_log_lock);

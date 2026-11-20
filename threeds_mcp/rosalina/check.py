@@ -116,8 +116,23 @@ def verdict(info: CfwInfo, pins: Pins) -> tuple[bool, str]:
     return False, f"NO-GO: console reports {shown}; differs: {', '.join(differs)}"
 
 
-def card_report(target: install.Target, out: TextIO, build_dir: Path | None = None) -> bool:
-    """Print the three names and compare `rosalina.cxi` with the build's MANIFEST.json.
+def _card_set(folder: Path, digest: str | None) -> str | None:
+    """The set of the manifest in `folder` whose SHA-256 is `digest`, else None."""
+    if digest is None:
+        return None
+    for name in install.manifest_names(folder):
+        try:
+            manifest = install.read_manifest(folder / name)
+        except install.InstallError:
+            continue
+        if manifest["sha256"] == digest:
+            return install.manifest_set(manifest)
+    return None
+
+
+def card_report(target: install.Target, out: TextIO, build_dir: Path | None = None, set_name: str | None = None) -> bool:
+    """Print the three names and compare `rosalina.cxi` with the build's MANIFEST.json (or, with `set_name`, with that
+    set's own manifest). Also says which set the card holds; that line never changes the result.
 
     Returns False (and says so) when a swap was cut or the module on the card is not the manifest's build. A manifest
     that cannot be read is said, not failed."""
@@ -128,19 +143,33 @@ def card_report(target: install.Target, out: TextIO, build_dir: Path | None = No
         out.write("a swap was cut; run the install again\n")
         ok = False
     module = next(state for state in states if state.name == install.MODULE_NAME)
+    folder = build_dir or install.DEFAULT_BUILD_DIR
+    label = "MANIFEST.json"
     try:
-        wanted = install.read_manifest((build_dir or install.DEFAULT_BUILD_DIR) / "MANIFEST.json")["sha256"]
+        if set_name is not None:
+            label = install.set_files(set_name)[1]
+            if not (folder / label).exists():
+                raise install.InstallError(f"no build for set {set_name} in {folder.name}/ ({label} is missing)")
+        wanted = install.read_manifest(folder / label)["sha256"]
     except install.InstallError as exc:
         out.write(f"manifest: not compared ({exc})\n")
         wanted = None
+        if set_name is not None:
+            ok = False
+    what = f"set {set_name}" if set_name is not None else label
     if wanted is not None:
         if module.sha256 is None:
             out.write("manifest: no rosalina.cxi on the card to compare\n")
         elif module.sha256 == wanted:
-            out.write("manifest: rosalina.cxi on the card matches MANIFEST.json\n")
+            number = install.read_manifest(folder / label).get("build_number")
+            out.write(f"manifest: card matches {what}" + (f" (build {number})" if set_name is not None and number is not None else "") + "\n")
         else:
-            out.write("manifest: rosalina.cxi on the card DIFFERS from MANIFEST.json (another build, a drill file, or a bad card write)\n")
+            out.write(f"manifest: rosalina.cxi on the card DIFFERS from {what} (another build, a drill file, or a bad card write)\n")
             ok = False
+    held = _card_set(folder, module.sha256)
+    out.write(f"the card holds set {held}\n" if held else "the card's module matches no manifest\n")
+    if set_name is not None and held and held != set_name:
+        out.write(f"the sitting wants {set_name}\n")
     found = install.headroom_for_sha(build_dir, module.sha256)
     if found is not None:
         out.write(f"headroom of the build on the card ({found[1]}): {install.headroom_text(found[0])}; the console runs it after a reboot\n")
@@ -182,7 +211,7 @@ def run_check(
             out.write(text + "\n")
             ok = go
         if sd is not None or ftp is not None:
-            ok = card_report(install.open_target(sd, ftp, ftp_factory), out, build_dir) and ok
+            ok = card_report(install.open_target(sd, ftp, ftp_factory), out, build_dir, getattr(args, "set_name", None)) and ok
     except (install.InstallError, config.ConfigError) as exc:
         err.write(f"3ds-mcp: rosalina check: {exc}\n")
         return 1

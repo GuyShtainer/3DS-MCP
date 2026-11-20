@@ -8,7 +8,9 @@ ifeq ($(shell command -v $(CC) >/dev/null 2>&1 && echo yes),)
 $(error host C compiler '$(CC)' not found: the host tests must not be skipped)
 endif
 CFLAGS ?= -std=c11 -O1 -g
-CFLAGS += -Wall -Wextra -Werror -Wpedantic -DMCP_SELFTEST -DMCP_HOST_TEST
+# the four self-test switches travel together here (SZ-1, PLAN 3.5): the host build holds every self-test the console sets can hold
+ST_SWITCHES := -DMCP_SELFTEST -DMCP_SELFTEST_TIMING -DMCP_SELFTEST_RADIO -DMCP_SELFTEST_BOOT
+CFLAGS += -Wall -Wextra -Werror -Wpedantic $(ST_SWITCHES) -DMCP_HOST_TEST
 ifeq ($(SAN),1)
 CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 endif
@@ -107,9 +109,9 @@ $(BUILD)/test_shot: test_shot.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_shot.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_shot_speed: test_shot_speed.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_shot_speed.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
-# the same test as the release build sees it: no MCP_SELFTEST, a fixed lever mask from the build define
+# the same test as the release build sees it: no self-test switches, a fixed lever mask from the build define
 $(BUILD)/test_shot_speed_rel: test_shot_speed.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(filter-out -DMCP_SELFTEST,$(CFLAGS)) -Wno-unused-function -DMCP_SHOT_LEVERS=5u -o $@ test_shot_speed.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(filter-out $(ST_SWITCHES),$(CFLAGS)) -Wno-unused-function -DMCP_SHOT_LEVERS=5u -o $@ test_shot_speed.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_link: test_link.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_link.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_ops: test_ops.c $(M1S1_DEPS) | $(BUILD)
@@ -140,14 +142,14 @@ $(BUILD)/test_jpeg32: test_jpeg.c $(JPEG_SRC) | $(BUILD)
 # S6: host speed baseline of the JPEG writer, optimised and unsanitised, not part of `test`:
 #   make -C rosalina-mcp/host bench
 bench: test_jpeg.c $(JPEG_SRC) | $(BUILD)
-	$(CC) -std=c11 -O2 -DMCP_SELFTEST -o $(BUILD)/bench_jpeg test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+	$(CC) -std=c11 -O2 $(ST_SWITCHES) -o $(BUILD)/bench_jpeg test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
 	$(BUILD)/bench_jpeg --bench
-	$(CC) -std=c11 -O2 -DMCP_SELFTEST -DMCP_JPEG_FORCE32 -o $(BUILD)/bench_jpeg32 test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
+	$(CC) -std=c11 -O2 $(ST_SWITCHES) -DMCP_JPEG_FORCE32 -o $(BUILD)/bench_jpeg32 test_jpeg.c ../src/core/jpeg.c ../src/core/pixfmt.c ../src/core/crc32.c -lm
 	$(BUILD)/bench_jpeg32 --bench
 
 # B1 under ThreadSanitizer (and the stream core, tsan_stream: mcp_net and mcp_enc): net and worker as two pthreads. PC only; not part of `test` (needs -fsanitize=thread, which
 # the llvm-mingw toolchain on Windows may lack): make -C rosalina-mcp/host tsan CC=clang
-TSAN_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -DMCP_SELFTEST -DMCP_HOST_THREADS -fsanitize=thread -fno-omit-frame-pointer -pthread
+TSAN_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic $(ST_SWITCHES) -DMCP_HOST_THREADS -fsanitize=thread -fno-omit-frame-pointer -pthread
 tsan: tsan_b1.c tsan_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(TSAN_FLAGS) -o $(BUILD)/tsan_b1 tsan_b1.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 	$(BUILD)/tsan_b1

@@ -175,6 +175,12 @@ class RouteTable:
         found = install.headroom_for_number(self._build_dir, status.build)
         return "not known" if found is None else install.headroom_text(found)
 
+    def _debug_set(self, status: frames.Status) -> str:
+        """Which debug set the running build is: the matched manifest's `debug_set` (STATUS byte 0), else "not known"."""
+        from threeds_mcp.rosalina import install  # noqa: PLC0415
+
+        return install.set_for_number(self._build_dir, status.build) or "not known"
+
     def describe(self) -> dict[str, Any]:
         """The ``route`` section of ``n3ds_status``. Never connects; no address, key or code appears in it."""
         found = self._detection
@@ -206,6 +212,7 @@ class RouteTable:
                                     if name not in s.unread})  # headroom: once, top level only  # fmt: skip
             data["not_read"] = sorted(s.unread - STATUS_DATA_HIDDEN - {"module_headroom"})  # carried, but the console could not read them
             data["module_headroom"] = self._headroom(s)
+            data["debug_set"] = self._debug_set(s)
             if s.anomalies:
                 data["anomalies"] = list(s.anomalies)
         return data

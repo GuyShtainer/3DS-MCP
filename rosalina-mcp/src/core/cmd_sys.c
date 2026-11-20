@@ -283,7 +283,7 @@ static void run_self_remove(CmdCtx *c, CmdPend *p)
 
 /* ---- SELFTEST: the fake long jobs --------------------------------------------------------------------------------- */
 
-#ifdef MCP_SELFTEST
+#ifdef MCP_SELFTEST_TIMING
 /* S1-1, the 5-byte form: u8 selector (6..9), u32 argument. 6 reads the timing record; 7 sets the lever mask; 8 starts the send
  * test of that many bytes (bulk role only); 9 starts a burst (argument packing in cmd.h). Never queued: they answer here. */
 static int selftest_timing(Session *s)
@@ -356,14 +356,20 @@ static int selftest_bulk(Session *s, unsigned sel, uint32_t arg)
     rc = bsend_begin_burst(c, s, arg & 3u, (arg & 4u) != 0u, (arg >> 8) & 0xFFFFu);
     return (rc != 0 && session_err(s, (unsigned)rc, arg) != 0) ? 1 : 0; /* the OK follows the last capture */
 }
+#endif /* MCP_SELFTEST_TIMING */
+
+#ifdef MCP_SELFTEST
+const char mcp_tag_selftest[] = "T5a"; /* read by cmd_selftest: in the ELF exactly when T5a is linked */
 #endif
 
 /* 21-byte payload: op_id(16), u8 selector, u32 argument (seconds): the fake long jobs (0x10, 0x11). 5-byte payload: see above
- * (6..9). Told apart by length (PROTOCOL.md section 3). Without MCP_SELFTEST (a release build) everything is UNSUPPORTED. */
+ * (6..9). Told apart by length (PROTOCOL.md section 3). Without MCP_SELFTEST (a release build) everything is UNSUPPORTED;
+ * 6..9 need MCP_SELFTEST_TIMING (T5b), and 1..5 reach the glue only where MCP_SELFTEST_RADIO or MCP_SELFTEST_BOOT builds it. */
 int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
 #ifdef MCP_SELFTEST
     uint32_t secs;
+    (void)*(const volatile char *)mcp_tag_selftest;
     uint8_t sel;
     if (s == NULL || h == NULL || s->cmd == NULL || payload == NULL) {
         return 1;
@@ -378,6 +384,7 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
             (void)session_err(s, MCP_E_BAD_FRAME, sel); /* a job selector in the short form */
             return 1;
         }
+#ifdef MCP_SELFTEST_TIMING
         if (sel == SELFTEST_TIMING) {
             return selftest_timing(s);
         }
@@ -387,6 +394,7 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
         if (sel == SELFTEST_SENDTEST || sel == SELFTEST_BURST) {
             return selftest_bulk(s, sel, secs);
         }
+#endif
         if (sel >= 1u && sel <= 5u && s->cmd->selftest_glue != NULL) {
             int g = s->cmd->selftest_glue(sel, secs);
             if (g == 0) {
