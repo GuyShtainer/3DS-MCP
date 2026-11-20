@@ -66,8 +66,9 @@ _TOP_KEYS = frozenset(
      "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
+# title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
 # fbi_notify: FBI's own "Install finished." notify is the proof (any app; the default). Code reads were dropped (Guy).
-_INSTALL_PROOF = frozenset({"build_id", "fbi_notify"})
+_INSTALL_PROOF = frozenset({"build_id", "fbi_notify", "title_list"})  # title_list: the link's TITLE_LIST shows the id and TMD version (request X7)
 MAX_SAVE_COPY_KIB = 64 * 1024  # 64 MiB of save copy at most
 MAX_BOOT_MS = 120_000
 MAX_QUIET_MS = 60_000
@@ -369,7 +370,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
     if install_proof == "code_match":
         raise ManifestError("install_proof 'code_match' no longer exists (code reads were dropped); use 'fbi_notify' or 'build_id'")
     if install_proof not in _INSTALL_PROOF:
-        raise ManifestError("install_proof must be 'build_id' or 'fbi_notify'")
+        raise ManifestError("install_proof must be 'build_id', 'fbi_notify' or 'title_list'")
     boot_ms = _bounded_int(table, "boot_ms", 6000, 100, MAX_BOOT_MS)
     quiet_ms = _bounded_int(table, "quiet_ms", 0, 0, MAX_QUIET_MS)
     lists = {

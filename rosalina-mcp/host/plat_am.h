@@ -14,7 +14,7 @@
 
 #include "../src/core/plat.h"
 
-#define AMF_TITLES 40
+#define AMF_TITLES 600
 #define AMF_TICKETS 400
 #define AMF_PENDING 8
 #define AMF_INVALID_STATE ((int32_t)0xD8A08004u) /* result summary 5 */
@@ -55,6 +55,10 @@ typedef struct {
     int ticket_list_fails;
     int arena_fail;           /* plat_job_arena_take returns NULL */
     int write_partial;        /* plat_am_write reports at most this many bytes per call (0 = all) */
+    uint32_t scan_cap;        /* the glue's AM_SCAN_MAX (512 on the console; 0 = off): plat_am_title_list leaves out titles past it with more = 0
+                               * (N-G), plat_am_title_info answers PLAT_E_NOSPC while the card holds more (N-A) */
+    long cut_after;           /* a power cut: once this many mutating calls ran, every AM call fails (sticky, until am_power_cut); < 0 = off */
+    int cut;                  /* the cut has happened */
     /* the install in progress */
     int is_open;              /* plat_am_open done */
     int inst_open;
@@ -64,6 +68,7 @@ typedef struct {
     int inst_ticket_added;
     /* counters */
     unsigned long mutations;  /* start / write / finish / cancel / delete* */
+    unsigned long finishes;   /* plat_am_finish calls (the fake console's "lose the INSTALL_END reply" switch watches it) */
     unsigned long opens;
     unsigned long closes;
     int arena_live;

@@ -1,0 +1,84 @@
+"""The link's part of ``n3ds_launch`` and ``n3ds_kill`` for a title the link installed (request X7; PLAN 7.5 steps 3 and 4).
+
+``gdb/`` may not import ``link/``, so the wiring hands it three hooks (``gdb.tools.LinkHooks``) built here:
+
+- ``owned``: does the console's title list show the title, installed by the link? (the launch of any app but the test app needs it)
+- ``arm``: ARM the debugger (bit 2) unless it is on. The reply says who started it: state 1 the link, state 2 already on (by
+  hand). True only for state 1, so the one ``DISARM`` after the kill is never for a debugger started by hand.
+- ``disarm``: DISARM the debugger. A lost-reply settle reads STATUS byte 111 instead (2 = by the link): ``_started_by_link``
+  knows both forms.
+
+The clock lever (a boosted-job launch refusal) is NOT here: H1a-12 did not keep it (PLAN 5.4).
+"""
+
+from __future__ import annotations
+
+from threeds_mcp.gdb.tools import LinkHooks
+from threeds_mcp.install.link_install import LinkTitles
+from threeds_mcp.link import client as link
+from threeds_mcp.link.detect import CAP_ARM, CAP_TITLE_LIST
+from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
+from threeds_mcp.server.results import Reason, Unknown, ok
+
+DEBUGGER_BIT = 2
+
+
+def _started_by_link(settled: link.Settled) -> bool:
+    """Who started the debugger, from an ARM answer. A console reply: state 1 is the link, 2 already on. A STATUS-byte settle
+    (a lost reply): 2 is the link, 1 by hand (PROTOCOL.md 11)."""
+    value = settled.value
+    if settled.proof == "status_byte":
+        return isinstance(value, tuple) and len(value) == 1 and value[0] == 2
+    try:
+        return value[1][0] == 1  # type: ignore[index]
+    except (TypeError, IndexError):
+        return False
+
+
+def build_link_hooks(runner: LinkRunner) -> LinkHooks:
+    async def one(session: GateSession, tool: str, bit: int, call, effect: str | None) -> link.Settled | None:  # noqa: ANN001
+        """One link call, or None when the link route is not there for it (a stock console, no capability)."""
+        decision = await runner.decide(tool, bit=bit, link_only=True)
+        if decision.refusal is not None or decision.route != "link":
+            return None
+        box: list[link.Settled] = []
+
+        def with_box(lk: link.Link, budget_s: float) -> link.Settled:
+            got = call(lk, budget_s)
+            box.append(got)
+            return got
+
+        await runner.run(session, tool, tool, with_box, decision=decision, render_with=lambda _s: ok(""), margin_s=FILE_MARGIN_S,
+                         effect=effect)
+        return box[0] if box else None
+
+    async def owned(session: GateSession, title_id_hex: str) -> bool:
+        got = await one(session, "n3ds_launch", CAP_TITLE_LIST, lambda lk, b: LinkTitles(lk).list(b), None)
+        if got is None or got.kind is not link.ResultKind.OK:
+            return False
+        entry = got.value.find(int(title_id_hex, 16))  # type: ignore[union-attr]
+        return entry is not None and entry.owned
+
+    async def arm(session: GateSession) -> bool:
+        got = await one(session, "n3ds_launch", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT), "ARM the debugger")
+        if got is None:
+            return False  # no link ARM: the debugger is on by hand, as before
+        if got.kind is link.ResultKind.UNKNOWN:
+            raise Unknown(Reason.LINK_UNSETTLED, f"ARM of the debugger could not be proven: {got.message or got.code}")
+        return got.kind is link.ResultKind.OK and _started_by_link(got)
+
+    async def disarm(session: GateSession) -> str:
+        got = await one(session, "n3ds_kill", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT, disarm=True), "DISARM the debugger")
+        if got is None:
+            return "the link could not be reached to stop the debugger it started"
+        if got.kind is link.ResultKind.UNKNOWN:
+            raise Unknown(Reason.LINK_UNSETTLED, f"DISARM of the debugger could not be proven: {got.message or got.code}")
+        if got.kind is not link.ResultKind.OK:
+            return f"DISARM of the debugger did not complete ({got.code}); it may still be on"
+        return ""
+
+    return LinkHooks(owned=owned, arm=arm, disarm=disarm)
+
+
+__all__ = ["build_link_hooks"]

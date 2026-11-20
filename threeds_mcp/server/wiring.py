@@ -52,6 +52,9 @@ from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.input import input_specs
+from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.install.link_launch import build_link_hooks
+from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.run import ClockStore, RecordError, RunStore
@@ -260,7 +263,7 @@ def build_wiring(
     stream_hub = StreamHub(default_link_target)
     wiring.specs = [
         *input_specs(),
-        *build_gdb_tools(console, client, hush_check=service.check_hush),
+        *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=build_link_hooks(runner)),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console),
@@ -268,6 +271,7 @@ def build_wiring(
         *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
+        *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_link_tools(routes),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
@@ -305,6 +309,14 @@ def _title_id_of(manifests: ManifestRegistry, app: str) -> int | None:
         return int(manifest.title_id, 16)
     except ValueError:
         return None
+
+
+def _title_manifest(manifests: ManifestRegistry, app: str) -> TitleManifest | None:
+    """What the link install needs of the accepted manifest ``app``, or None."""
+    tid, manifest, digest = _title_id_of(manifests, app), manifests.get(app), manifests.widening_digest(app)
+    if tid is None or manifest is None or digest is None:
+        return None
+    return TitleManifest(app, tid, manifest.install_proof, digest, manifest.save_size)
 
 
 def _vfile_connect(host: str, *, nodelay: bool = False) -> Callable[[str, int, float], socket.socket] | None:

@@ -16,7 +16,17 @@ void am_reset(void)
     am.keep_ticket = 1;
     am.keep_after = 16384u;
     am.write_fail_at = -1;
+    am.cut_after = -1;
     am.install_version = 1u;
+}
+
+/* The power cut of --am-cut-after: after cut_after mutating calls everything fails until am_power_cut (the next boot). */
+static int cut_now(void)
+{
+    if (!am.cut && am.cut_after >= 0 && am.mutations >= (unsigned long)am.cut_after) {
+        am.cut = 1;
+    }
+    return am.cut;
 }
 
 static int title_idx(uint64_t id)
@@ -80,6 +90,8 @@ int am_has_pending(uint64_t id) { return pending_idx(id) >= 0; }
 
 void am_power_cut(void)
 {
+    am.cut = 0;
+    am.cut_after = -1;
     am.inst_open = 0;
     am.is_open = 0;
     if (cur_arena != NULL) { /* the RAM went with the power: the test must not leak it */
@@ -113,6 +125,9 @@ uint64_t am_fingerprint(void)
 
 int plat_am_open(void)
 {
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
     if (am.open_busy) {
         return PLAT_E_BUSY;
     }
@@ -153,6 +168,9 @@ int plat_am_title_list(uint32_t start, uint32_t max, PlatTitle *out, uint32_t *g
         if (!am.title[i].used) {
             continue;
         }
+        if (am.scan_cap != 0u && seen >= am.scan_cap) {
+            break; /* past the glue's scan: left out, and more stays 0 (N-G) */
+        }
         if (seen++ < start) {
             continue;
         }
@@ -183,6 +201,16 @@ int plat_am_title_info(uint64_t tid, uint16_t *version, uint64_t *size)
     }
     if (am.title_info_invalid) {
         return AMF_INVALID_STATE;
+    }
+    if (am.scan_cap != 0u) {
+        uint32_t total = 0u;
+        int k;
+        for (k = 0; k < AMF_TITLES; k++) {
+            total += am.title[k].used ? 1u : 0u;
+        }
+        if (total > am.scan_cap) {
+            return PLAT_E_NOSPC; /* mcp_am.c: a card with more titles than the scan holds is unknown, so refused (N-A) */
+        }
     }
     i = title_idx(tid);
     if (i < 0) {
@@ -221,6 +249,9 @@ int plat_am_pending_list(uint64_t *ids, uint32_t cap, uint32_t *got)
 
 int plat_am_start(void)
 {
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
     if (!am.is_open || am.inst_open) {
         return AMF_GENERIC_FAIL;
     }
@@ -240,6 +271,9 @@ int plat_am_start(void)
 
 int plat_am_write(const void *buf, size_t len, size_t *written)
 {
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
     const uint8_t *b = (const uint8_t *)buf;
     size_t n = len, k;
     *written = 0u;
@@ -268,10 +302,14 @@ int plat_am_write(const void *buf, size_t len, size_t *written)
 int plat_am_finish(void)
 {
     int i;
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
     if (!am.inst_open) {
         return AMF_GENERIC_FAIL;
     }
     am.mutations++;
+    am.finishes++;
     am.inst_open = 0;
     if (am.finish_fails) {
         return AMF_GENERIC_FAIL;
@@ -292,6 +330,9 @@ int plat_am_finish(void)
 int plat_am_cancel(void)
 {
     int i;
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
     if (!am.inst_open) {
         return AMF_GENERIC_FAIL;
     }
@@ -315,7 +356,11 @@ int plat_am_cancel(void)
 
 int plat_am_delete_title(uint64_t tid)
 {
-    int i = title_idx(tid);
+    int i;
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
+    i = title_idx(tid);
     if (am.delete_title_fails) {
         return AMF_GENERIC_FAIL;
     }
@@ -332,7 +377,11 @@ int plat_am_delete_title(uint64_t tid)
 
 int plat_am_delete_ticket(uint64_t tid)
 {
-    int i = ticket_idx(tid);
+    int i;
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
+    i = ticket_idx(tid);
     if (am.delete_ticket_fails) {
         return AMF_GENERIC_FAIL;
     }
@@ -346,7 +395,11 @@ int plat_am_delete_ticket(uint64_t tid)
 
 int plat_am_delete_pending(uint64_t tid)
 {
-    int i = pending_idx(tid);
+    int i;
+    if (cut_now()) {
+        return AMF_GENERIC_FAIL;
+    }
+    i = pending_idx(tid);
     if (am.delete_pending_fails) {
         return AMF_GENERIC_FAIL;
     }

@@ -505,6 +505,16 @@ class LinkClient:
             raise self._violation(f"expected OK, got type {reply.type:#x}")
         return reply.payload
 
+    def await_ok(self, *, silence_s: float = LOST_S, deadline: float | None = None) -> bytes:
+        """The next reply of a command already sent (an install's phase 2 follows the header DATA): OK payload, or
+        ``ConsoleError`` for an ERR. Same silence and deadline rules as ``call_s``."""
+        reply = self._recv(silence_s=silence_s, deadline=deadline)
+        if reply.type == frames.T_ERR:
+            self._raise_console_error(reply)
+        if reply.type != frames.T_OK:
+            raise self._violation(f"expected OK, got type {reply.type:#x}")
+        return reply.payload
+
     def send_data(self, chunk: bytes, timeout_s: float | None = None) -> None:
         """One DATA frame of an upload (at most 65,536 bytes; the console answers it only with an ERR). ``timeout_s`` is the
         time the whole send may take (the silence rule, cut at the tool's budget); without it the last receive timeout holds."""
@@ -972,6 +982,10 @@ class Op:
     ask_again: bool = False
     new_boot_failed: bool = False
     budget_end: float | None = None  # clock time by which the caller's budget ends; settle never runs past it (review M9 S3)
+    # An install the connection dropped under: the console's drop path (cmd_title_session_gone, then the worker's cancel line)
+    # runs a moment after the Mac reconnects, so a `started` answer with no job running is asked again for this long before
+    # it is called unproven. A power cut never writes the line, so the wait ends in the same UNKNOWN (M7-2 review S6).
+    started_wait_s: float = 0.0
 
     def __post_init__(self) -> None:
         if len(self.op_id) != frames.OP_ID_LEN:
@@ -1272,6 +1286,7 @@ class Link:
         running_since: float | None = None
         again_since: float | None = None
         job_ended = False
+        quiet_since: float | None = None
         while True:
             state, code = self._ask(op, self._window_end(op, started))
             if state is frames.OpState.DONE_OK:
@@ -1319,6 +1334,12 @@ class Link:
             if running_since is not None and not job_ended:
                 job_ended = True  # N5: the job is over; ask once more, the answer is often `done ok` (no check needed)
                 continue
+            if op.started_wait_s > 0.0:
+                quiet_since = self.clock.now() if quiet_since is None else quiet_since
+                if self.clock.now() - quiet_since < op.started_wait_s:
+                    self._check_budget(op)
+                    self.clock.sleep(POLL_S)
+                    continue
             return self._prove_started(op)
 
     def _prove_started(self, op: Op) -> Settled:

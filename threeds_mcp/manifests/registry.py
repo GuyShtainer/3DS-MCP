@@ -281,6 +281,11 @@ class ManifestRegistry:
         known = {f.name for f in dataclasses.fields(Manifest)}
         return Manifest(**{k: v for k, v in fields.items() if k in known})
 
+    def widening_digest(self, name: str) -> str | None:
+        """The accepted manifest's widening digest (what the install confirm is recorded against), or None."""
+        model = self._model(name)
+        return model.widening_digest if model else None
+
     def names(self) -> list[str]:
         """The accepted manifest names."""
         return [e.name for e in self._entries if e.status == "accepted"]

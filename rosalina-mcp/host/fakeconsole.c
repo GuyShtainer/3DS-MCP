@@ -15,6 +15,8 @@
  *     --top-addr <hex>     physical address of the top buffer (to try a bad framebuffer address)
  * Fault switches (PLAN 9.5; all off by default, none changes the bytes of HELLO, AUTH, PING, STATUS or SHOT):
  *     --arm                  plat_arm / plat_disarm exist (ARM and DISARM are then answered, not UNSUPPORTED)
+ *     --arm-state <n>        the state byte of the debugger service in the ARM / DISARM answer (needs --arm): 0 as before, 1 = started by
+ *                            the link, 2 = already running (started by hand)
  *     --running-title <hex>  an application with this title id runs (REBOOT then needs force)
  *     --fake-clock <k>       time is a counter that runs k times faster than real time (every 50 ms loop = 50 k ms)
  *     --hash-s <n>           every SELFTEST fake job lasts n seconds of that clock (a 5-minute hash is --hash-s 300)
@@ -38,7 +40,31 @@
  *     --fs-fail-write-at <n> the SD write to a *.mcp-part file that crosses part-file byte n (counted over part-file writes only) fails with IO
  *     --fs-drop-at <n>       once, close the uploading connection after at least n DATA bytes went into cmd_fs_data (checked between
  *                            pumps, so a chunk may carry it a little past n); the part file and the resume slot stay
- * Not yet (they need the AM commands of M7): AM error at finish, power cut before the journal's end line (--cut-after covers it by number). A rename onto an existing name always
+ * Titles (M7-2 step 0; a build with MCP_TITLES; PLAN 7, PROTOCOL 6.3; all off by default, so every other test's bytes stay the same):
+ *     --titles               cmd_title_init: HELLO_R sets capability bits 6, 7 and 8; TITLE_LIST, INSTALL_BEGIN, INSTALL_END,
+ *                            TITLE_DELETE are served over the fake AM (plat_am.c, in memory). The boot clean-up (cmd_title_boot) runs at
+ *                            every start and after REBOOT. allow_install is on, the delete setting is "off" until --delete-setting
+ *     --delete-setting <0|1|2>  the ini's delete setting: 0 never (also refuses a replace), 1 own, 2 any (STATUS byte 109)
+ *     --no-install           allow_install off (STATUS byte 108 bit 1): the install and delete commands answer ERR PERM_OFF
+ *     --title <HEX:VER:SIZE[:o][:p]>  seed one SD title (made-up id; version and size decimal); ":o" the link installed it (it is
+ *                            in /luma/mcp/owned.txt with this version and size), ":p" it is on the ini's protect list. Repeatable
+ *     --protect <HEX>        a title id on the ini's protect list (the built-in FBI entry is always there). Repeatable, 16 at most
+ *     --title-fill <n>       n more filler SD titles (ids 0x00040000_00F00000 + i, 1 KiB each, not owned): with --am-scan-cap 512 and
+ *                            513 titles in all, the console's 512-title scan (N-A, N-G)
+ *     --am-scan-cap <n>      the glue's AM_SCAN_MAX: TITLE_LIST leaves out titles past n with more = 0; an install or delete over a card
+ *                            holding more than n titles answers AM_BUSY (title info is unknown, so refused)
+ *     --am-open-busy         plat_am_open fails (AM_BUSY, detail = the result code)
+ *     --am-db-missing | --am-db-invalid   no title database (NO_TITLE_DB) | the database check answers InvalidState (AM_BUSY, am_refused)
+ *     --am-start-invalid     plat_am_start answers InvalidState (another application holds AM)
+ *     --am-delete-invalid | --am-delete-title-fails | --am-delete-ticket-fails   the old copy's delete answers InvalidState | fails | the ticket delete fails
+ *     --am-write-fail-at <n> an AM write that would pass n bytes fails; --am-finish-fails: the finish fails (ERR AM, the half install)
+ *     --am-refuse-cancel     a cancel answers InvalidState (pending title and ticket stay); --am-no-keep-ticket: an accepted cancel
+ *                            removes the ticket too (the old "no ticket left" case)
+ *     --am-cut-after <n>     an AM power cut: after n mutating AM calls (start, write, finish, cancel, delete) every AM call fails until
+ *                            REBOOT (the next boot runs the clean-up). Pair with --cut-after n (file calls) for the journal
+ *     --drop-on-finish       the connection is cut when the install's finish ran and before the reply to INSTALL_END is delivered
+ *                            (a lost reply; OP_QUERY on the next connection then settles it from the journal)
+ * AM error at finish is --am-finish-fails; power cut before the journal's end line is --cut-after (file calls) or --am-cut-after. A rename onto an existing name always
  * refuses (plat_mem.c). Set MCP_SELFTEST to build the SELFTEST fake jobs the long-job switches use.
  * Up to four sockets at once, all through session_open / session_wipe like the console glue (N5): three authenticated
  * roles, a fourth connection answered BUSY, a pre-auth connection evicted to make room (S4), an older holder of a role
@@ -54,9 +80,16 @@
 #include "../src/core/cmd_stream.h"
 #include "../src/core/cmd_fs.h"
 #include "../src/core/journal.h"
+#include "../src/core/lists.h"
+#ifdef MCP_TITLES
+#include "../src/core/cmd_title.h"
+#include "plat_am.h"
+#endif
 #include "../src/core/pixfmt.h"
 #include "plat_mem.h"
 #include "plat_posix.h"
+
+#define OPT_SEEDS 64u
 
 typedef struct {
     unsigned port;
@@ -74,6 +107,7 @@ typedef struct {
     int have_top_addr;
     uint32_t top_addr;
     int arm;
+    unsigned arm_state;
     uint64_t running_title;
     unsigned fake_clock;
     unsigned hash_s;
@@ -97,6 +131,24 @@ typedef struct {
     int no_write;      /* M6a: allow_write off */
     long long fs_fail_write_at; /* M6a: the SD write that crosses this byte fails with IO (-1 = never) */
     long long fs_drop_at;       /* M6a: close the uploading connection after this many DATA bytes (-1 = never), once */
+    /* M7-2 step 0: titles */
+    int titles;
+    int no_install;
+    int delete_setting;
+    unsigned n_seed;
+    uint64_t seed_id[OPT_SEEDS];
+    unsigned seed_ver[OPT_SEEDS];
+    uint64_t seed_size[OPT_SEEDS];
+    int seed_owned[OPT_SEEDS];
+    unsigned n_protect;
+    uint64_t protect[16];
+    unsigned fill;
+    unsigned scan_cap;
+    int am_open_busy, am_db_missing, am_db_invalid, am_start_invalid, am_delete_invalid, am_delete_title_fails,
+        am_delete_ticket_fails, am_finish_fails, am_refuse_cancel, am_no_keep_ticket;
+    long long am_write_fail_at;
+    long am_cut_after;
+    int drop_on_finish;
 } Opts;
 
 static CmdCtx g_cmd;
@@ -110,6 +162,10 @@ static uint32_t g_boot = 7u;
 static uint32_t g_stall_until;
 static int g_stalling;
 static int g_fs_dropped; /* --fs-drop-at fired */
+#ifdef MCP_TITLES
+static CmdTitle g_title; /* static: about 40 KB */
+static unsigned long g_finishes_seen; /* --drop-on-finish */
+#endif
 static StreamCtx g_stream;
 static uint32_t g_stall_at;
 static int g_stall_done;
@@ -212,6 +268,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
     o->stream_stall = -1;
     o->fs_fail_write_at = -1;
     o->fs_drop_at = -1;
+    o->am_write_fail_at = -1;
+    o->am_cut_after = -1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = (i + 1 < argc) ? argv[i + 1] : NULL;
@@ -239,8 +297,90 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->jpeg_lowmem = 1;
         } else if (strcmp(a, "--no-write") == 0) {
             o->no_write = 1;
+        } else if (strcmp(a, "--titles") == 0) {
+            o->titles = 1;
+        } else if (strcmp(a, "--no-install") == 0) {
+            o->no_install = 1;
+        } else if (strcmp(a, "--am-open-busy") == 0) {
+            o->am_open_busy = 1;
+        } else if (strcmp(a, "--am-db-missing") == 0) {
+            o->am_db_missing = 1;
+        } else if (strcmp(a, "--am-db-invalid") == 0) {
+            o->am_db_invalid = 1;
+        } else if (strcmp(a, "--am-start-invalid") == 0) {
+            o->am_start_invalid = 1;
+        } else if (strcmp(a, "--am-delete-invalid") == 0) {
+            o->am_delete_invalid = 1;
+        } else if (strcmp(a, "--am-delete-title-fails") == 0) {
+            o->am_delete_title_fails = 1;
+        } else if (strcmp(a, "--am-delete-ticket-fails") == 0) {
+            o->am_delete_ticket_fails = 1;
+        } else if (strcmp(a, "--am-finish-fails") == 0) {
+            o->am_finish_fails = 1;
+        } else if (strcmp(a, "--am-refuse-cancel") == 0) {
+            o->am_refuse_cancel = 1;
+        } else if (strcmp(a, "--am-no-keep-ticket") == 0) {
+            o->am_no_keep_ticket = 1;
+        } else if (strcmp(a, "--drop-on-finish") == 0) {
+            o->drop_on_finish = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--arm-state") == 0) {
+            char *end;
+            unsigned long n = strtoul(v, &end, 10);
+            if (*v == '\0' || *end != '\0' || n > 3ul) {
+                return -1; /* a number 0 to 3 is required */
+            }
+            o->arm_state = (unsigned)n;
+            i++;
+        } else if (strcmp(a, "--delete-setting") == 0) {
+            o->delete_setting = (int)strtol(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--title") == 0) {
+            char *e1, *e2;
+            if (o->n_seed >= OPT_SEEDS) {
+                return -1;
+            }
+            o->seed_id[o->n_seed] = strtoull(v, &e1, 16);
+            if (*e1 != ':') {
+                return -1;
+            }
+            o->seed_ver[o->n_seed] = (unsigned)strtoul(e1 + 1, &e2, 10);
+            if (*e2 != ':') {
+                return -1;
+            }
+            o->seed_size[o->n_seed] = strtoull(e2 + 1, &e1, 10);
+            o->seed_owned[o->n_seed] = 0;
+            while (*e1 == ':') {
+                if (e1[1] == 'o') {
+                    o->seed_owned[o->n_seed] = 1;
+                } else if (e1[1] == 'p' && o->n_protect < 16u) {
+                    o->protect[o->n_protect++] = o->seed_id[o->n_seed];
+                } else {
+                    return -1;
+                }
+                e1 += 2;
+            }
+            o->n_seed++;
+            i++;
+        } else if (strcmp(a, "--protect") == 0) {
+            if (o->n_protect >= 16u) {
+                return -1;
+            }
+            o->protect[o->n_protect++] = strtoull(v, NULL, 16);
+            i++;
+        } else if (strcmp(a, "--title-fill") == 0) {
+            o->fill = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--am-scan-cap") == 0) {
+            o->scan_cap = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--am-write-fail-at") == 0) {
+            o->am_write_fail_at = strtoll(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--am-cut-after") == 0) {
+            o->am_cut_after = strtol(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--jpeg-cap") == 0) {
             o->jpeg_cap = (unsigned)strtoul(v, NULL, 10);
             i++;
@@ -337,6 +477,7 @@ static void apply_opts(const Opts *o)
     memcpy(px.key, o->key, 32u);
     px.menu_open = o->menu;
     px.arm_enabled = o->arm;
+    px.arm_result.state[1] = (uint8_t)o->arm_state; /* index 1: the debugger service (0 is input) */
     px.running_title = o->running_title;
     px.reboot_fail = o->reboot_fails;
     if (o->fake_clock != 0u) {
@@ -407,7 +548,59 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
         g_cmd.caps_extra |= CMD_CAP_LOSSLESS;
     }
 #endif
+#ifdef MCP_TITLES
+    if (o->titles) {
+        memset(&g_title, 0, sizeof g_title); /* every start is a boot: the RAM-only am_refused flag is gone with it */
+        cmd_title_init(&g_cmd, &g_title);
+        cmd_title_set_protect(&g_cmd, o->protect, o->n_protect);
+        g_cmd.perm_bits = (uint8_t)((o->no_write ? 0u : 1u) | (o->no_install ? 0u : 2u));
+        g_cmd.delete_setting = (uint8_t)o->delete_setting;
+        (void)cmd_title_boot(&g_cmd); /* closes what a cut left open, like the console at link start */
+    }
+#endif
 }
+
+#ifdef MCP_TITLES
+/* The fake AM and the owned list as --title, --title-fill and the --am-* switches say. */
+static void seed_titles(const Opts *o)
+{
+    static OwnedList owned;
+    static char text[LISTS_OWNED_FILE_MAX];
+    size_t n = 0;
+    unsigned k;
+    am_reset();
+    am.scan_cap = o->scan_cap;
+    am.open_busy = o->am_open_busy;
+    am.db_missing = o->am_db_missing;
+    am.db_invalid = o->am_db_invalid;
+    am.start_invalid_state = o->am_start_invalid;
+    am.delete_title_invalid = o->am_delete_invalid;
+    am.delete_title_fails = o->am_delete_title_fails;
+    am.delete_ticket_fails = o->am_delete_ticket_fails;
+    am.finish_fails = o->am_finish_fails;
+    am.refuse_cancel = o->am_refuse_cancel;
+    am.keep_ticket = o->am_no_keep_ticket ? 0 : 1;
+    am.write_fail_at = o->am_write_fail_at;
+    am.cut_after = o->am_cut_after;
+    memset(&owned, 0, sizeof owned);
+    for (k = 0; k < o->n_seed; k++) {
+        am_add_title(o->seed_id[k], (uint16_t)o->seed_ver[k], o->seed_size[k]);
+        am_add_ticket(o->seed_id[k]);
+        if (o->seed_owned[k] && owned.count < LISTS_MAX_OWNED) {
+            owned.e[owned.count].id = o->seed_id[k];
+            owned.e[owned.count].version = (uint16_t)o->seed_ver[k];
+            owned.e[owned.count].size = o->seed_size[k];
+            owned.count++;
+        }
+    }
+    for (k = 0; k < o->fill; k++) {
+        am_add_title(0x0004000000F00000ull + k, 1u, 1024u);
+    }
+    if (owned.count != 0u && owned_format(&owned, text, sizeof text, &n) == 0) {
+        plat_mem_put(TITLE_OWNED_FILE, text, n);
+    }
+}
+#endif
 
 static int queued_command(void)
 {
@@ -439,6 +632,11 @@ static int work(const Opts *o)
         if (o->fail_journal && queued_command() && !g_cmd.job.active) {
             plat_mem_fail_once(plat_mem_calls());
         }
+#ifdef MCP_TITLES
+        if (o->titles && g_cmd.title != NULL) {
+            am.install_tid = g_cmd.title->x.tid; /* plat_am_start takes no title id: the fake AM learns it from the install under way */
+        }
+#endif
         if (cmd_worker_step(&g_cmd) == 0) {
             break;
         }
@@ -525,7 +723,18 @@ static int serve_all(PxSock l, const Opts *o)
                 close_conn((int)i);
             }
         }
-        if (work(o)) {
+        int worked = work(o);
+#ifdef MCP_TITLES
+        if (o->drop_on_finish && am.finishes != g_finishes_seen) {
+            g_finishes_seen = am.finishes;
+            for (i = 0; i < PX_CONNS; i++) { /* AM finished, the reply to INSTALL_END is not delivered: the Mac sees a dead link */
+                if (g_used[i]) {
+                    close_conn((int)i);
+                }
+            }
+        }
+#endif
+        if (worked) {
             for (i = 0; i < PX_CONNS; i++) {
                 if (g_used[i] && session_pump(&g_sess[i]) != 0) {
                     close_conn((int)i);
@@ -576,6 +785,11 @@ static int serve_all(PxSock l, const Opts *o)
             }
             g_boot++;
             plat_mem_power_back();
+#ifdef MCP_TITLES
+            if (o->titles) {
+                am_power_cut(); /* the open install handle is gone, the cut is over; pending titles and tickets stay for the clean-up */
+            }
+#endif
             rebooted = 1;
         }
         if (rebooted) { /* the console starts over, the card stays */
@@ -603,14 +817,20 @@ int main(int argc, char **argv)
     if (parse_opts(argc, argv, &o) != 0 || px_net_startup() != 0) {
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
-                        "       [--arm] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
+                        "       [--arm] [--arm-state N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
+                        "       [--titles] [--delete-setting N] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
                         "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");
         return 2;
     }
     apply_opts(&o);
     plat_mem_reset();
     plat_mem_put(SELF_REMOVE_CXI, "module", 6u);
+#ifdef MCP_TITLES
+    if (o.titles) {
+        seed_titles(&o);
+    }
+#endif
     fresh_cmd(&o, g_boot);
     if (o.cut_after >= 0) {
         plat_mem_fail_after(o.cut_after + plat_mem_calls());

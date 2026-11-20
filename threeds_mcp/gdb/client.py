@@ -831,24 +831,30 @@ class GdbClient:
                 await self._halting(name, again, lambda: self._detach(conn, again, budget))
             return False
 
-    async def launch(self) -> ProcessInfo:
-        """Start the test app (``vRun``), let it run and wait until it is in the process list.
+    async def launch(self, app: str = TEST_APP_NAME) -> ProcessInfo:
+        """Start manifest app ``app`` (``vRun`` of its title id from the SD card), let it run and wait until it is listed.
 
-        Needs ``gdb_launch_vrun`` (``vRun`` is not an attach, so not ``gdb_attach``). OK only when the app appears
-        within ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
+        The test app by default; any other app with an accepted manifest (request X7: a title the link installed; the caller
+        proves that, ``gdb/`` does not know the link). The never-attach list is checked first, as for every target. Needs
+        ``gdb_launch_vrun`` (``vRun`` is not an attach, so not ``gdb_attach``). OK only when the app appears within
+        ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
         """
         self._require_flag("gdb_launch_vrun")
-        manifest = self._manifests.for_process(TEST_APP_NAME)
-        if manifest is None or manifest.title_id.upper() != TEST_APP_TITLE_ID:
+        is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
+        manifest = self._manifests.for_process(TEST_APP_NAME) if is_test else self.resolve_target(app)
+        if manifest is None or (is_test and manifest.title_id.upper() != TEST_APP_TITLE_ID):
             raise Refused(Reason.BAD_ARGUMENT, "the test app has no manifest with the expected title id")
+        if is_denied(manifest.process_name):
+            raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
+        name, title_id = manifest.process_name, manifest.title_id.upper()
         async with self._lock:
             self._event("process_changing", manifest.name)
             await self._drop()
             conn, found = await self._list()
-            if self._unique(found, TEST_APP_NAME) is not None:
-                raise Refused(Reason.BAD_ARGUMENT, f"{TEST_APP_NAME} is already running")
+            if self._unique(found, name) is not None:
+                raise Refused(Reason.BAD_ARGUMENT, f"{name} is already running")
             timeout = self._rsp_timeout
-            args = ";".join(a.encode().hex() for a in (TEST_APP_TITLE_ID, SD_MEDIA))
+            args = ";".join(a.encode().hex() for a in (title_id, SD_MEDIA))
             halt = _Halt(anyio.current_time())
 
             async def body() -> None:
@@ -859,25 +865,25 @@ class GdbClient:
                 if not is_stop_reply(reply):
                     raise GdbError(f"vRun refused: {reply[:40]!r}")
                 conn.attached_pid = stop_pid(reply)
-                self._owned.add(normalise(TEST_APP_NAME))
+                self._owned.add(normalise(name))
                 await self._detach(conn, halt, timeout)
 
-            await self._halting(TEST_APP_NAME, halt, body)
-            return await self._await_listed(timeout)
+            await self._halting(name, halt, body)
+            return await self._await_listed(timeout, name)
 
-    async def _await_listed(self, timeout: float) -> ProcessInfo:
+    async def _await_listed(self, timeout: float, name: str = TEST_APP_NAME) -> ProcessInfo:
         """Poll ``osdata`` until the launched app is listed (exactly once), else ``Unknown`` + latch."""
         deadline = anyio.current_time() + LAUNCH_APPEAR_FACTOR * timeout
         while True:
             try:
                 _, after = await self._list()
-                proc = self._unique(after, TEST_APP_NAME)
+                proc = self._unique(after, name)
             except (GdbError, Refused) as exc:
                 raise Unknown(Reason.INTERNAL, f"vRun succeeded but the process list could not be read: {exc}") from exc
             if proc is not None:
                 return proc
             if anyio.current_time() >= deadline:
-                raise Unknown(Reason.INTERNAL, f"vRun succeeded but {TEST_APP_NAME} never appeared in the process list")
+                raise Unknown(Reason.INTERNAL, f"vRun succeeded but {name} never appeared in the process list")
             await anyio.sleep(LAUNCH_POLL_S)
 
     # ---- clock refresh --------------------------------------------------------------------------------

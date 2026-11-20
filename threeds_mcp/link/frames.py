@@ -59,6 +59,10 @@ T_FS_MKDIR = 0x36
 T_FS_RENAME = 0x37
 T_FS_HASH = 0x38
 T_FS_FREE = 0x39
+T_TITLE_LIST = 0x40
+T_INSTALL_BEGIN = 0x41
+T_INSTALL_END = 0x42
+T_TITLE_DELETE = 0x43
 T_STREAM_START = 0x28
 T_STREAM_SET = 0x29
 T_STREAM_STOP = 0x2A
@@ -799,3 +803,62 @@ def decode_grant_list(payload: bytes) -> list[str]:
     if pos != len(payload):
         raise FrameError("GRANT_LIST reply has bytes after its paths")
     return folders
+
+
+# ---- titles (PROTOCOL.md 4, 6.3; rosalina-mcp/src/core/cmd_title.h) -------------------------------------------------------
+TITLE_ENTRY_LEN = 35
+TITLE_PAGE_MAX = 28
+TITLE_HEADER_MAX = 16384  # the console wants min(size, 16384) bytes of the CIA first (phase 1 of INSTALL_BEGIN)
+TITLE_SCAN_MAX = 512  # mcp_am.c AM_SCAN_MAX: a card with more SD titles is listed up to here only, with `more` = 0 (re-check 2, N-G)
+SD_APP_HIGH = 0x00040000
+
+
+@dataclass(frozen=True)
+class TitleEntry:
+    """One TITLE_LIST entry. ``owned``: installed by this link and still the version and size it installed."""
+
+    title_id: int
+    version: int
+    size: int
+    product: str
+    owned: bool
+
+
+def encode_title_list(start: int = 0) -> bytes:
+    """TITLE_LIST (control role, no op id): ``u32`` start."""
+    return struct.pack("<I", start)
+
+
+def decode_title_list(payload: bytes) -> tuple[list[TitleEntry], bool]:
+    """TITLE_LIST reply: 35-byte entries then ``u8 more``. Raises ``FrameError`` for a length that is not that."""
+    if len(payload) < 1 or (len(payload) - 1) % TITLE_ENTRY_LEN:
+        raise FrameError("a TITLE_LIST reply is whole entries and one `more` byte")
+    entries: list[TitleEntry] = []
+    for pos in range(0, len(payload) - 1, TITLE_ENTRY_LEN):
+        tid, version, size = struct.unpack_from("<QHQ", payload, pos)
+        product = payload[pos + 18 : pos + 34].split(b"\0", 1)[0].decode("ascii", "replace")
+        entries.append(TitleEntry(tid, version, size, product, bool(payload[pos + 34] & 1)))
+    if len(entries) > TITLE_PAGE_MAX:
+        raise FrameError("a TITLE_LIST page holds at most 28 entries")
+    return entries, payload[-1] == 1
+
+
+def encode_install_begin(op_id: bytes, size: int, sha256: bytes, title_id: int, replace: bool) -> bytes:
+    """INSTALL_BEGIN (bulk): op id, ``u64`` CIA size, SHA-256 of the whole CIA, ``u64`` title id, ``u8`` replace."""
+    if len(sha256) != 32:
+        raise FrameError("a SHA-256 is 32 bytes")
+    return _op_id(op_id) + struct.pack("<Q", size) + sha256 + struct.pack("<QB", title_id, 1 if replace else 0)
+
+
+def decode_install_phase(payload: bytes) -> tuple[int, int]:
+    """INSTALL_BEGIN reply: phase 1 is ``u8 1, u32 header_len``; phase 2 is ``u8 2``. Returns ``(phase, header_len)``."""
+    if len(payload) == 5 and payload[0] == 1:
+        return 1, struct.unpack_from("<I", payload, 1)[0]
+    if len(payload) == 1 and payload[0] == 2:
+        return 2, 0
+    raise FrameError("an INSTALL_BEGIN reply is `1, u32 header_len` or `2`")
+
+
+def encode_title_delete(op_id: bytes, title_id: int, also_ticket: bool) -> bytes:
+    """TITLE_DELETE (bulk): op id, ``u64`` title id, ``u8`` also-ticket."""
+    return _op_id(op_id) + struct.pack("<QB", title_id, 1 if also_ticket else 0)

@@ -118,7 +118,20 @@ def parse_cia(data: bytes) -> CiaInfo:
         raise CiaError("CIA_INVALID", "malformed header") from exc
 
 
-def _parse(data: bytes) -> CiaInfo:
+@dataclass(frozen=True)
+class _Located:
+    """Where the walk of the CIA ended: the TMD's facts and where content 0 starts."""
+
+    title_id: int
+    version: int
+    c_type: int
+    c_size: int
+    content_at: int
+    content_size: int
+
+
+def _locate(data: bytes) -> _Located:
+    """The CIA header, section sizes, TMD and content chunk 0 (everything before content 0 is read)."""
     _need(data, 0, 0x20, "CIA header")
     header_size = _u32(data, 0)
     if header_size != CIA_HEADER_SIZE:
@@ -142,6 +155,7 @@ def _parse(data: bytes) -> CiaInfo:
     head = 4 + _SIG_SIZES[sig_type]
     _need(tmd, head, _TMD_HEADER + _TMD_INFO_RECORDS, "TMD header")
     title_id = _u64(tmd, head + 0x4C, big=True)
+    version = struct.unpack_from(">H", tmd, head + 0x9C)[0]
     count = struct.unpack_from(">H", tmd, head + 0x9E)[0]
     if count < 1:
         raise CiaError("CIA_INVALID", "TMD lists no content")
@@ -153,6 +167,12 @@ def _parse(data: bytes) -> CiaInfo:
         raise CiaError("CIA_INVALID", "first content chunk is not index 0")
     if title_id >> 32 != USER_TITLE_HIGH:
         raise CiaError("CIA_INVALID", f"title ID high {title_id >> 32:#010x} is not an application (0x00040000)")
+    return _Located(title_id, version, c_type, c_size, content_at, content_size)
+
+
+def _parse(data: bytes) -> CiaInfo:
+    where = _locate(data)
+    title_id, c_type, c_size, content_at, content_size = where.title_id, where.c_type, where.c_size, where.content_at, where.content_size
     if c_type & 0x0001:
         raise CiaError("CIA_ENCRYPTED", "content 0 is encrypted; 3DS-MCP never decrypts")
     if c_size > content_size:
@@ -199,3 +219,53 @@ def _parse(data: bytes) -> CiaInfo:
 def inspect_cia(path: Path, *, max_bytes: int = MAX_CIA_BYTES) -> CiaInfo:
     """Read ``path`` (regular file, no symlink, <= ``max_bytes``) and parse it."""
     return parse_cia(read_regular(Path(path), max_bytes))
+
+
+# ---- what the link install needs (PLAN 7.2 step 1) -----------------------------------------------------------------------
+NCCH_SEED_FLAG = 0x20  # NCCH flags byte 7 (header offset 0x18F): "using a new keyY generator" (3dbrew NCCH); the title needs a seed
+
+
+@dataclass(frozen=True)
+class InstallFacts:
+    """The facts ``n3ds_title_install`` needs. ``needs_seed`` is None when content 0 is encrypted (the flags cannot be read:
+    the reply says ``seed not checked``). A CIA that needs no decrypting by this tool is not required: AM installs it."""
+
+    title_id: int
+    version: int
+    size: int
+    sha256: str
+    content0_encrypted: bool
+    needs_seed: bool | None
+    save_size: int | None = None  # exheader SaveDataSize; None when content 0 is encrypted, the NCCH is not NoCrypto or it has no exheader to read
+
+
+def install_facts(data: bytes) -> InstallFacts:
+    """Parse the bytes of a CIA for an install over the link. Raises only ``CiaError`` (``CIA_INVALID``). The seed flag at
+    0x18F, bit 0x20, is read only when content 0 is not encrypted."""
+    try:
+        where = _locate(data)
+        encrypted = bool(where.c_type & 0x0001)
+        needs_seed: bool | None = None
+        save_size: int | None = None
+        if not encrypted:
+            if where.c_size > where.content_size:
+                raise CiaError("CIA_INVALID", "content 0 is larger than the content section")
+            ncch = data[where.content_at : where.content_at + where.c_size]
+            _need(ncch, 0, 0x200, "NCCH header")
+            if ncch[0x100:0x104] != b"NCCH":
+                raise CiaError("CIA_INVALID", "content 0 is not an NCCH")
+            needs_seed = bool(ncch[0x18F] & NCCH_SEED_FLAG)
+            # the exheader is plain only when the NCCH says NoCrypto (0x18F bit 0x04); otherwise its bytes are ciphertext
+            if ncch[0x18F] & 0x04 and _u32(ncch, 0x180) >= 0x400 and len(ncch) >= 0x200 + 0x400:
+                save_size = _u64(ncch, 0x200 + 0x1C0)
+    except CiaError:
+        raise
+    except (struct.error, IndexError, ValueError, OverflowError) as exc:
+        raise CiaError("CIA_INVALID", "malformed header") from exc
+    return InstallFacts(where.title_id, where.version, len(data), hashlib.sha256(data).hexdigest(), encrypted, needs_seed, save_size)
+
+
+def inspect_install(path: Path, *, max_bytes: int = MAX_CIA_BYTES) -> tuple[InstallFacts, bytes]:
+    """Read ``path`` (regular file, no symlink, <= ``max_bytes``) and return its install facts and its bytes."""
+    data = read_regular(Path(path), max_bytes)
+    return install_facts(data), data

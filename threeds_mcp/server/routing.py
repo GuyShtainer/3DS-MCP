@@ -108,6 +108,8 @@ def decide(requested: str, detection: Detection | None, *, bit: int | None, link
 
         name = CAP_NAMES.get(bit, f"bit {bit}")
         text = f"the console's fork does not report the capability {name}"
+        if detection.hello is not None:
+            text += f" (fork build {detection.hello.build}; a newer fork build adds it)"
         if requested == "link" or link_only:
             return RouteDecision("stock", requested, refusal=refused(Reason.LINK_UNSUPPORTED, f"{tool}: {text}"))
         return RouteDecision("stock", requested, f"stock route: {text}")

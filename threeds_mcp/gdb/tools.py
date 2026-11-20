@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import anyio
@@ -34,6 +35,23 @@ PEEK_CHAR_MAX = 4096  # one name stays one read chunk (MAX_READ_BYTES): the budg
 _PEEK_CHAR = re.compile(r"char\[([1-9][0-9]{0,3})\]")
 G_FRAME_GAP_S = 0.1  # the resume proof: two frame-counter reads this far apart (PLAN 3.7's g_frame rule)
 RESUME_PROOF_LIMIT_S = 10.0  # the proof runs shielded (it may outlive the tool's deadline) but never longer than this
+
+
+LINK_STEP_S = 40.0  # the time the link's ARM or DISARM and the title-list read add to a launch or a kill
+
+
+@dataclass(frozen=True)
+class LinkHooks:
+    """What ``gdb/`` may not import from ``link/`` (request X7, PLAN 7.5 steps 3 and 4). The wiring supplies them.
+
+    ``owned(session, title_id_hex)``: True when the console lists the title as installed by the link (a launch of any app
+    but the test app needs it). ``arm(session)``: make sure the debugger is on; True when the LINK started it (state 1), False
+    when it was on already (by hand) or the link has no ARM; it raises ``Unknown`` when the answer cannot be proven.
+    ``disarm(session)``: DISARM the debugger; returns a note for the reply ("" when it went as planned)."""
+
+    owned: Callable[[GateSession, str], Awaitable[bool]]
+    arm: Callable[[GateSession], Awaitable[bool]]
+    disarm: Callable[[GateSession], Awaitable[str]]
 
 
 def clock_offset_ms(g_ms: int, host_unix_s: float) -> float:
@@ -112,17 +130,21 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
         return failed(exc.reason, str(exc))
 
 
-def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None) -> list[ToolSpec]:
+def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
+                    link_hooks: LinkHooks | None = None) -> list[ToolSpec]:
     """The tool specs, bound to ``client`` (which must also be ``console.gdb`` for gate step 7). ``hush_check`` is
     ``ProbeService.check_hush``: ``n3ds_peek`` of a manifest with a ``probe`` is refused PROBE_HUSHED in a hush window (a GDB
     halt is forbidden in a timed window, PLAN P3); the wiring passes it, and without it a probe manifest is refused."""
     calibration = console.calibration
 
+    armed_by_link: set[str] = set()  # manifest names whose debugger the LINK started (state 1): the one DISARM after their kill
+
     def halt_read_budget(_args: Mapping[str, Any]) -> ToolBudget:
         return read_budget(calibration.param("halt_budget_s"))
 
     def op_budget(multiple: float) -> Callable[[Mapping[str, Any]], ToolBudget]:
-        return lambda _args: ToolBudget.of(multiple * calibration.param("rsp_timeout_s"))
+        extra = LINK_STEP_S if link_hooks is not None else 0.0
+        return lambda _args: ToolBudget.of(multiple * calibration.param("rsp_timeout_s") + extra)
 
     async def n3ds_processes(session: GateSession) -> ToolResult:
         """List the processes Luma reports (pid and 8-character name). Does not attach to anything."""
@@ -176,27 +198,55 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         """Terminate a manifest process that this server attached or launched.
 
         Needs BOTH gdb_attach and gdb_kill (kill attaches first, re-checks the pid still has the expected
-        name, then sends k). OK only when the process is gone from the process list afterwards.
+        name, then sends k). OK only when the process is gone from the process list afterwards. When the link started the
+        debugger for that process's launch, the link stops it again (one DISARM, never for a debugger started by hand).
         """
         async def run() -> ToolResult:
             gone = await client.kill(target)
-            if gone:
-                return ok(f"{target} terminated")
-            return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after k")
+            if not gone:
+                return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after k")
+            name = client.resolve_target(target).name
+            if link_hooks is not None and name in armed_by_link:
+                armed_by_link.discard(name)  # one DISARM per arm, whatever it answers
+                note = await link_hooks.disarm(session)
+                return ok(f"{target} terminated" + (f"; {note}" if note else "; the debugger the link started is off"))
+            return ok(f"{target} terminated")
 
         return await _mapped(run(), session, client, target)
 
-    async def n3ds_launch(session: GateSession) -> ToolResult:
-        """Start the 3DS-MCP test app (the only title this tool can launch).
+    async def n3ds_launch(session: GateSession, app: str = TEST_APP_NAME) -> ToolResult:
+        """Start an app by its manifest: the 3DS-MCP test app by default, or any app with an accepted manifest that the console
+        lists as installed by the link (n3ds_title_install). The link starts the debugger when it is off.
 
         Needs gdb_launch_vrun (vRun is a launch, not an attach, so gdb_attach is not required). OK only when
         the app shows up in the process list; a launch that never shows up is UNKNOWN and latches.
         """
         async def run() -> ToolResult:
-            proc = await client.launch()
-            return ok(f"{TEST_APP_NAME} running", pid=proc.pid)
+            manifest = client.resolve_target(app)
+            if manifest.process_name != TEST_APP_NAME:
+                if link_hooks is None:
+                    raise Refused(Reason.BAD_ARGUMENT, f"{app}: only the test app can be launched without the link")
+                if not await link_hooks.owned(session, manifest.title_id.upper()):
+                    raise Refused(Reason.BAD_ARGUMENT, f"{app}: the console does not list {manifest.title_id.upper()} as installed by the link")
+            started = False
+            if link_hooks is not None:
+                started = await link_hooks.arm(session)
+            try:
+                proc = await client.launch(manifest.name if manifest.process_name != TEST_APP_NAME else TEST_APP_NAME)
+            except Unknown:
+                if started:
+                    armed_by_link.add(manifest.name)  # the app may be running: the kill still owes the DISARM
+                raise
+            except BaseException:
+                if started:
+                    with anyio.CancelScope(shield=True):
+                        await link_hooks.disarm(session)  # type: ignore[union-attr]
+                raise
+            if started:
+                armed_by_link.add(manifest.name)
+            return ok(f"{manifest.process_name} running", pid=proc.pid)
 
-        return await _mapped(run(), session, client, TEST_APP_NAME)
+        return await _mapped(run(), session, client, app)
 
     def peek_budget(args: Mapping[str, Any]) -> ToolBudget:
         names = args.get("names")
