@@ -43,7 +43,7 @@ static int is_deny(const McpIni *c)
 
 static const char k_full[] =
     "enabled = 1\nport = 5000\nallow_write = 0\nallow_install = 1\nallow_delete = any\n"
-    "protect = 0004000000aabbcc,0004000000112233\nstream_quality = 3\nstream_fps = 30\nsys_floor_kb = 2048\nend = 1\n";
+    "protect = 0004000000aabbcc,0004000000112233\nstream_quality = 3\nstream_fps = 30\nsys_floor_kb = 2048\nheld_cap_kb = 960\nend = 1\n";
 
 static void outcomes(void)
 {
@@ -58,8 +58,11 @@ static void outcomes(void)
     expect(load(k_full, &c) == INI_WHOLE && c.enabled == 1 && c.port == 5000 && c.allow_write == 0 &&
                c.allow_install == 1 && c.allow_delete == INI_DELETE_ANY && c.protect_count == 2 &&
                c.protect[0] == 0x0004000000aabbccull && c.protect[1] == 0x0004000000112233ull &&
-               c.stream_quality == 3 && c.stream_fps == 30 && c.sys_floor_kb == 2048,
+               c.stream_quality == 3 && c.stream_fps == 30 && c.sys_floor_kb == 2048 && c.held_cap_kb == 960,
            "whole: every key read");
+    expect(d.held_cap_kb == 0, "M2-1: the default held cap is 0 (none)");
+    expect(load("held_cap_kb = 0\nend = 1\n", &c) == INI_WHOLE && c.held_cap_kb == 0, "held_cap_kb = 0 is no cap");
+    expect(load("held_cap_kb = 65536\nend = 1\n", &c) == INI_WHOLE && c.held_cap_kb == 65536u, "held_cap_kb at its top");
     expect(load("end = 1\n", &c) == INI_WHOLE && memcmp(&c, &d, sizeof c) == 0, "whole, no keys: the defaults");
     expect(load("", &c) == INI_DAMAGED && is_deny(&c), "present but empty: damaged");
     expect(ini_load(NULL, 0, 1, &c) == INI_DAMAGED && is_deny(&c), "present, NULL data: damaged");
@@ -99,6 +102,10 @@ static void refusals(void)
     damaged("quality 4", "stream_quality = 4\nend = 1\n");
     damaged("fps 0", "stream_fps = 0\nend = 1\n");
     damaged("fps 61", "stream_fps = 61\nend = 1\n");
+    damaged("held cap 65537", "held_cap_kb = 65537\nend = 1\n");
+    damaged("held cap negative", "held_cap_kb = -1\nend = 1\n");
+    damaged("held cap twice", "held_cap_kb = 1\nheld_cap_kb = 2\nend = 1\n");
+    damaged("held cap leading zero", "held_cap_kb = 0960\nend = 1\n");
     damaged("floor 127", "sys_floor_kb = 127\nend = 1\n");
     damaged("floor 32769", "sys_floor_kb = 32769\nend = 1\n");
     damaged("protect id too short", "protect = 0004000000aabb\nend = 1\n");
@@ -204,6 +211,9 @@ static void round_trip(void)
     }
     a.port = 80;
     expect(ini_format(&a, buf, sizeof buf, &w) == -1, "a value the parser would refuse is not written");
+    ini_defaults(&a);
+    a.held_cap_kb = INI_HELD_KB_MAX + 1u;
+    expect(ini_format(&a, buf, sizeof buf, &w) == -1, "M2-1: a held cap over the top is not written");
     ini_defaults(&a);
     a.allow_delete = 3;
     expect(ini_format(&a, buf, sizeof buf, &w) == -1, "bad delete value");

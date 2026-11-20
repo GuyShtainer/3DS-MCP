@@ -17,6 +17,7 @@
 
 #include <3ds.h>
 #include "cmd.h"
+#include "autostart.h"
 
 #define MCP_CORE_SYS 1
 #define MCP_PRIO_NET 0x21
@@ -33,13 +34,28 @@ typedef enum {
     MCP_LINK_READY,
     MCP_LINK_LOW_MEMORY,     /* below the floor plus the socket block: link off */
     MCP_LINK_START_FAILED,   /* a start step failed; code = the call's result */
-    MCP_LINK_INI_DAMAGED     /* mcp.ini is there and does not parse: the link stays off (PLAN 8.2) */
+    MCP_LINK_INI_DAMAGED,    /* mcp.ini is there and does not parse: the link stays off (PLAN 8.2) */
+    MCP_LINK_INERT,          /* the self-check failed (another Luma, or an Old 3DS): no MCP services at all (PLAN 3.4) */
+    MCP_LINK_SKIPPED,        /* L+Y was held in the start delay: skipped this boot (PLAN 3.3 E3); A starts it */
+    MCP_LINK_PAUSED          /* the boot marker was there: "paused after a failed start", A = try again (PLAN 3.3 E2) */
 } McpLinkState;
 
 /* ---- mcp_main.c ---- */
 void Mcp_Init(void);       /* patch P3: creates mcp_work and returns; reads no file */
 void Mcp_OnPreTerm(void);  /* patch P5: stops the link, bounded wait */
+bool McpMain_Startable(void);      /* the state allows a start (the page's A) */
 void McpMain_RequestStart(void); /* the page's A: start the link for this boot; ignored while it runs */
+bool Mcp_IsInert(void);            /* PLAN 3.4: the self-check failed; no MCP service runs, "Save settings" is refused (P8) */
+const char *McpMain_InertWord(void); /* what the page says in inert mode ("" when not inert) */
+Result Mcp_SaveSettingsGate(void); /* patch P8: 0, or an error result in inert mode */
+void Mcp_OnSleepQuery(void);       /* patch P4: replies to PTM's sleep query (PLAN 4.5 step 1; steps 2 to 5 come with mcp_net, M2-2) */
+void Mcp_OnSleepDenied(void);      /* patch P4: PTMNOTIFID_SLEEP_DENIED */
+u32 McpMain_SleepDeniedCount(void); /* how many SLEEP_DENIED notifications came (row H1b-4 records whether the notification fired) */
+bool McpMain_Boot(void);           /* mcp_work, at its start: PLAN 4.1 steps 1 to 4. true = start the link now */
+void McpMain_StartEnded(bool ok);  /* mcp_work: a start finished (ok or failed): the boot marker's clock, or its removal */
+void McpMain_MarkerTick(void);     /* mcp_work, every pass: deletes the boot marker 10 s after the link is up (PLAN 3.3 E2) */
+void McpMain_PrepareStart(void);   /* mcp_work: before any start: reads mcp.ini; clears a stale marker when the page asked */
+const AutoCfg *McpMain_Cfg(void); /* the link's settings from mcp.ini (the deny-all values while it is damaged) */
 void McpMain_SetState(McpLinkState s, u32 code);
 McpLinkState McpMain_State(u32 *code);
 u32 McpMain_ClientCount(void);
@@ -52,6 +68,11 @@ Handle McpMain_WorkEvent(void);
 void McpMain_RequestHoldToggle(void); /* the debug page: hold or free the arenas after the menu closes */
 bool McpMain_TakeHoldRequest(void);
 #endif
+
+/* ---- mcp_boot.c (mcp_work only: they touch the SD) ---- */
+void McpBoot_MakeFolders(void);  /* /luma/mcp and /3ds-mcp/link, when missing */
+void McpBoot_Reset(void);        /* delete boot.log: the start of a boot sequence */
+void McpBoot_Log(const char *name, u32 value, bool hex); /* append "t=<ms> <name> <value>" (PLAN 8.2) */
 
 /* ---- mcp_work.c ---- */
 void McpWork_ThreadMain(void);
@@ -75,9 +96,6 @@ u32 McpNet_BadSockets(void); /* sockets closed because O_NONBLOCK did not set (n
 /* PLAN 2.4 (G1 rev4): the total-held cap is a value the core reads (CmdCtx.held_cap; 0 = none, the default); the applet room
  * is the most the long holds (job, stream output, stream snapshot) may add up to, a measured margin under what H1a-8 left
  * with the browser open (1,372,160 B less 60 KB). Only a shot goes above it, and only for its own send. */
-#ifndef MCP_HELD_CAP
-#define MCP_HELD_CAP 0u
-#endif
 #define MCP_APPLET_ROOM 0x140000u /* 1,310,720 B */
 #define MCP_BURST_FALLBACK 1075200u /* a burst arena that cannot be mapped at its own address uses the shot arena up to this */
 enum { MCP_ARENA_JOB = 0, MCP_ARENA_STREAM_OUT, MCP_ARENA_STREAM_SNAP, MCP_ARENA_SHOT, MCP_ARENA_BURST, MCP_ARENA_COUNT };
@@ -102,5 +120,7 @@ bool McpMem_DebugHoldToggle(void); /* debug switch: hold the job, stream and sna
 /* ---- mcp_plat.c ---- */
 void McpPlat_Init(void);
 int McpPlat_LoadKey(void);
+int McpPlat_RandomPrime(const uint8_t pool[32], int *jitter_ok); /* mcp_work, once per boot before the link starts: the PLAN 9.1 fallback seed when PS fails; 0 = PS works, 1 = fallback ready, <0 = no random at all */
+void McpPlat_RandomFeed(uint32_t keys); /* the page: a button event, mixed into the fallback seed */
 
 #endif

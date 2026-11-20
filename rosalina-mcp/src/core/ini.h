@@ -26,6 +26,7 @@
 #define INI_FPS_MAX 60u
 #define INI_FLOOR_KB_MIN 128u
 #define INI_FLOOR_KB_MAX 32768u
+#define INI_HELD_KB_MAX 65536u /* held_cap_kb: 0 = no cap (the default); the most a setting may ask for is 64 MB */
 
 typedef enum { INI_DELETE_OWN = 0, INI_DELETE_ANY = 1, INI_DELETE_OFF = 2 } IniDelete;
 typedef enum { INI_MISSING = 0, INI_WHOLE = 1, INI_DAMAGED = 2 } IniOutcome;
@@ -41,6 +42,7 @@ typedef struct {
     uint8_t stream_quality;            /* 0..3 */
     uint8_t stream_fps;                /* 1..INI_FPS_MAX */
     uint32_t sys_floor_kb;
+    uint32_t held_cap_kb; /* the total-held cap in KB; 0 = none (PLAN 2.4); from M2-1 the glue passes it to CmdCtx.held_cap */
 } McpIni;
 
 /* The shipped defaults: enabled 0, port 4960, write and install allowed, delete "own", no protect ids (the

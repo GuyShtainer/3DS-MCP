@@ -5,3 +5,5 @@ P11-menu-is-open.patch
 P10-minisoc-fcntl.patch
 P3-mcp-init.patch
 P5-mcp-preterm.patch
+P4-mcp-sleep.patch
+P8-save-settings-gate.patch

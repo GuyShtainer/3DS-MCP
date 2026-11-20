@@ -1,0 +1,33 @@
+diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
+--- a/sysmodules/rosalina/source/main.c
++++ b/sysmodules/rosalina/source/main.c
+@@ -139,6 +139,10 @@
+     (void)notificationId;
+ }
+ 
++// Rosalina-MCP (patch P4): the sleep handshake of PLAN section 4.5; Mcp_OnSleepQuery replies to PTM, Mcp_OnSleepDenied counts the denial
++void Mcp_OnSleepQuery(void);
++void Mcp_OnSleepDenied(void);
++
+ static void handleSleepNotification(u32 notificationId)
+ {
+     ptmSysmInit();
+@@ -147,7 +151,7 @@
+     {
+         case PTMNOTIFID_SLEEP_REQUESTED:
+             menuShouldExit = true;
+-            PTMSYSM_ReplyToSleepQuery(miniSocEnabled); // deny sleep request if we have network stuff running
++            Mcp_OnSleepQuery(); // Rosalina-MCP (patch P4): was PTMSYSM_ReplyToSleepQuery(miniSocEnabled)
+             break;
+         case PTMNOTIFID_GOING_TO_SLEEP:
+         case PTMNOTIFID_SLEEP_ALLOWED:
+@@ -156,6 +160,9 @@
+             PTMSYSM_NotifySleepPreparationComplete(ackValue);
+             break;
+         case PTMNOTIFID_SLEEP_DENIED:
++            Mcp_OnSleepDenied(); // Rosalina-MCP (patch P4)
++            menuShouldExit = false;
++            break;
+         case PTMNOTIFID_FULLY_AWAKE:
+             menuShouldExit = false;
+             break;

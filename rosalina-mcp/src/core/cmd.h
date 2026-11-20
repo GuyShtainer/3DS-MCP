@@ -130,6 +130,8 @@ typedef struct CmdCtx {
     uint32_t sys_floor;    /* bytes; the SYSTEM-memory floor in force (PLAN 2.4) */
     uint32_t held_cap;     /* bytes; the total-held cap the glue ledger enforces: 0 = none (the default), 960 KB a setting (PLAN 2.4) */
     uint32_t link_start_ms; /* plat_now_ms() when the link started: STATUS uptime */
+    uint8_t perm_bits;      /* STATUS byte 108 (M2-1, from mcp.ini; sent when STATUS grows past 94 bytes): bit 0 allow_write, bit 1 allow_install; 0xFF = not read */
+    uint8_t delete_setting; /* STATUS byte 109 (M2-1): 0 off, 1 own, 2 any; 0xFF = not read */
     uint16_t state_flags;  /* HELLO_R / STATUS flags except bit 0 (paired), which the session sets */
     uint16_t last_error;   /* the last ERR code sent on any session; STATUS reports it */
     LinkState link;        /* roles, the pairing code and the QUIET / KEEP_AWAKE / NET_RELEASE timers (session.h) */

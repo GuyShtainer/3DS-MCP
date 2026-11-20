@@ -17,6 +17,7 @@
 #include <string.h>
 #include "mcp_glue.h"
 #include "plat.h"
+#include "rngfb.h"
 
 #define SD_FILES 8u
 #define DIR_PATH_MAX (PLAT_PATH_MAX + 1u)
@@ -423,12 +424,28 @@ void plat_sleep_ms(uint32_t ms)
     svcSleepThread((s64)ms * 1000000ll);
 }
 
-int plat_random(void *buf, size_t n)
+/* PLAN 9.1 fallback, used only when the PS service cannot be opened. The seed is made once per boot by McpPlat_RandomPrime (on
+ * mcp_work, before the link starts: it sleeps 64 x 15 ms for the jitter readings); plat_random then draws counter-mode blocks
+ * from it under plat_lock. The page feeds button events into a small ring. */
+#define RNG_FEED_N 16u
+static uint32_t g_feed[RNG_FEED_N][2];
+static volatile uint32_t g_feed_n;
+static uint8_t g_fb_seed[SHA256_DIGEST_LEN];
+static uint32_t g_fb_ctr;
+static volatile uint32_t g_fb_ready;
+static volatile uint32_t g_fb_used; /* the last PS attempt failed */
+
+void McpPlat_RandomFeed(uint32_t keys)
 {
-    Result r;
-    if (buf == NULL || n == 0u)
-        return PLAT_E_INVAL;
-    r = psInit();
+    uint32_t i = g_feed_n;
+    g_feed[i % RNG_FEED_N][0] = keys;
+    g_feed[i % RNG_FEED_N][1] = (uint32_t)svcGetSystemTick();
+    g_feed_n = i + 1u;
+}
+
+static int ps_random(void *buf, size_t n)
+{
+    Result r = psInit();
     if (R_FAILED(r))
         return PLAT_E_IO;
     r = PS_GenerateRandomBytes(buf, n);
@@ -436,9 +453,79 @@ int plat_random(void *buf, size_t n)
     return R_SUCCEEDED(r) ? PLAT_OK : PLAT_E_IO;
 }
 
+int McpPlat_RandomPrime(const uint8_t pool[RNG_POOL_LEN], int *jitter_ok)
+{
+    uint8_t probe[4];
+    uint32_t ticks[RNG_JITTER_N];
+    uint32_t w[4];
+    RngMix m;
+    s64 mem = 0;
+    if (jitter_ok != NULL)
+        *jitter_ok = 0;
+    if (ps_random(probe, sizeof probe) == PLAT_OK)
+    {
+        g_fb_used = 0u;
+        return 0;
+    }
+    g_fb_used = 1u;
+    for (uint32_t i = 0; i < RNG_JITTER_N; i++)
+    {
+        svcSleepThread(15000000ll);
+        ticks[i] = (uint32_t)svcGetSystemTick();
+    }
+    if (jitter_ok != NULL)
+        *jitter_ok = rng_jitter_plausible(ticks, RNG_JITTER_N);
+    if (rng_begin(&m, pool) != 0)
+        return PLAT_E_IO;
+    w[0] = (uint32_t)(osGetTime() & 0xFFFFFFFFu);
+    w[1] = (uint32_t)(osGetTime() >> 32);
+    w[2] = (uint32_t)svcGetSystemTick();
+    w[3] = (uint32_t)(svcGetSystemTick() >> 32);
+    (void)rng_add(&m, 1, w, sizeof w);
+    for (u32 k = 0; k < 3u; k++)
+    {
+        uint32_t v = 0;
+        if (R_SUCCEEDED(svcGetSystemInfo(&mem, 0, (s32)k)))
+            v = (uint32_t)mem;
+        (void)rng_add(&m, (uint8_t)(2u + k), &v, sizeof v);
+    }
+    (void)rng_add(&m, 5, ticks, sizeof ticks);
+    (void)rng_add(&m, 6, g_feed, sizeof g_feed);
+    plat_lock();
+    if (rng_seed(&m, g_fb_seed) != 0)
+    {
+        plat_unlock();
+        return PLAT_E_IO;
+    }
+    g_fb_ctr = 0;
+    g_fb_ready = 1u;
+    plat_unlock();
+    memset(&m, 0, sizeof m);
+    return 1;
+}
+
+int plat_random(void *buf, size_t n)
+{
+    int rc;
+    if (buf == NULL || n == 0u)
+        return PLAT_E_INVAL;
+    if (g_fb_used == 0u)
+    {
+        rc = ps_random(buf, n);
+        if (rc == PLAT_OK)
+            return PLAT_OK;
+    }
+    if (g_fb_ready == 0u)
+        return PLAT_E_IO;
+    plat_lock();
+    rc = rng_expand(g_fb_seed, &g_fb_ctr, (uint8_t *)buf, n);
+    plat_unlock();
+    return rc == 0 ? PLAT_OK : PLAT_E_IO;
+}
+
 uint8_t plat_random_source(void)
 {
-    return 0; /* the PS service; the fallback of PLAN 9.1 comes with M2-1 */
+    return g_fb_used != 0u ? 1 : 0; /* 0 = the console's PS service, 1 = the fallback of PLAN 9.1 */
 }
 
 /* ---- the key ---- */

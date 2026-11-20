@@ -1,0 +1,19 @@
+diff --git a/sysmodules/rosalina/source/luma_config.c b/sysmodules/rosalina/source/luma_config.c
+--- a/sysmodules/rosalina/source/luma_config.c
++++ b/sysmodules/rosalina/source/luma_config.c
+@@ -202,8 +202,15 @@
+     saveSettingsRequest = true;
+ }
+ 
++// Rosalina-MCP (patch P8): 0, or an error in inert mode, where config.ini must not be rewritten in this build's format (PLAN section 3.4)
++Result Mcp_SaveSettingsGate(void);
++
+ Result LumaConfig_SaveSettings(void)
+ {
++    Result gate = Mcp_SaveSettingsGate();
++    if (R_FAILED(gate))
++        return gate;
++
+     char inibuf[0x2000 + 0x400]; // eyeballed. TODO use #embed
+ 
+     Result res;

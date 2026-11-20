@@ -20,6 +20,7 @@ void ini_defaults(McpIni *c)
     c->stream_quality = 2;
     c->stream_fps = 10;
     c->sys_floor_kb = 1024u;
+    c->held_cap_kb = 0u; /* 0 = no cap beyond the floor (PLAN 2.4, G1 rev4) */
 }
 
 void ini_deny_all(McpIni *c)
@@ -115,7 +116,7 @@ typedef struct {
     int end_seen;
 } Parse;
 
-enum { K_ENABLED, K_PORT, K_WRITE, K_INSTALL, K_DELETE, K_PROTECT, K_QUALITY, K_FPS, K_FLOOR, K_COUNT };
+enum { K_ENABLED, K_PORT, K_WRITE, K_INSTALL, K_DELETE, K_PROTECT, K_QUALITY, K_FPS, K_FLOOR, K_HELD, K_COUNT };
 
 static int apply_flag(const uint8_t *v, size_t vn, uint8_t *dst)
 {
@@ -159,6 +160,11 @@ static int apply_num(const uint8_t *v, size_t vn, int which, McpIni *c)
             return -1;
         }
         c->stream_fps = (uint8_t)x;
+    } else if (which == K_HELD) {
+        if (parse_dec(v, vn, 0, INI_HELD_KB_MAX, &x) != 0) {
+            return -1;
+        }
+        c->held_cap_kb = x;
     } else {
         if (parse_dec(v, vn, INI_FLOOR_KB_MIN, INI_FLOOR_KB_MAX, &x) != 0) {
             return -1;
@@ -227,6 +233,8 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
         which = K_FPS;
     } else if (key_is(line, kn, "sys_floor_kb")) {
         which = K_FLOOR;
+    } else if (key_is(line, kn, "held_cap_kb")) {
+        which = K_HELD;
     }
     if (which < 0) {
         return 0; /* unknown key, well-formed: ignored */
@@ -362,7 +370,7 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
     if (c->enabled > 1u || c->allow_write > 1u || c->allow_install > 1u || c->allow_delete > 2u ||
         c->protect_count > INI_MAX_PROTECT || c->port < INI_PORT_MIN || c->stream_quality > 3u ||
         c->stream_fps < 1u || c->stream_fps > INI_FPS_MAX || c->sys_floor_kb < INI_FLOOR_KB_MIN ||
-        c->sys_floor_kb > INI_FLOOR_KB_MAX) {
+        c->sys_floor_kb > INI_FLOOR_KB_MAX || c->held_cap_kb > INI_HELD_KB_MAX) {
         return -1;
     }
     for (unsigned i = 0; i < c->protect_count; i++) {
@@ -399,6 +407,8 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
     put_dec(&o, c->stream_fps);
     put_str(&o, "\nsys_floor_kb = ");
     put_dec(&o, c->sys_floor_kb);
+    put_str(&o, "\nheld_cap_kb = ");
+    put_dec(&o, c->held_cap_kb);
     put_str(&o, "\nend = 1\n");
     if (o.bad) {
         return -1;

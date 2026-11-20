@@ -21,8 +21,9 @@
 #include "journal.h"
 #include "fsseq.h"
 #include "lists.h"
+#include "rngfb.h"
+#include "autostart.h"
 
-#define LINK_PORT 4960u
 #define IDLE_WAIT_NS 250000000ll
 #define BUSY_WAIT_NS 20000000ll
 #define EPOCH_PATH "/3ds-mcp/link/epoch"
@@ -38,31 +39,47 @@ CmdCtx *McpWork_Cmd(void)
     return &g_cmd;
 }
 
-/* Reads the epoch, writes the next boot's number. Missing or damaged = a fresh pool and boot 1 (the journal then keeps its
- * own line numbers). Returns the new boot count in *boot, or a PLAT_E_* when the write failed. */
-static int epoch_next(uint32_t *boot)
+/* Reads the epoch. Missing or damaged = no record (boot 1, a fresh pool). */
+static bool epoch_read(EpochRec *rec)
 {
-    EpochRec rec;
     uint8_t buf[EPOCH_READ_MAX];
-    char out[LISTS_EPOCH_FILE_MAX + 4u];
-    size_t got = 0, wrote = 0;
+    size_t got = 0;
     PlatFile f;
-    int rc;
     bool have = false;
+    memset(rec, 0, sizeof *rec);
     if (plat_fs_open(EPOCH_PATH, PLAT_O_READ, &f) == PLAT_OK)
     {
-        rc = plat_fs_read(f, 0, buf, sizeof buf, &got);
+        int rc = plat_fs_read(f, 0, buf, sizeof buf, &got);
         (void)plat_fs_close(f);
-        have = rc == PLAT_OK && epoch_parse(buf, got, &rec) == 0;
+        have = rc == PLAT_OK && epoch_parse(buf, got, rec) == 0;
     }
     if (!have)
-    {
-        memset(&rec, 0, sizeof rec);
-        if (plat_random(rec.pool, sizeof rec.pool) != PLAT_OK)
-            return PLAT_E_IO;
-    }
-    rec.boot_count++; /* the parser keeps it under 0xFFFFFFFF */
-    if (epoch_format(&rec, out, sizeof out, &wrote) != 0)
+        memset(rec, 0, sizeof *rec);
+    return have;
+}
+
+/* Writes the next boot's number and a refreshed pool (PLAN 9.1: the pool is new every boot, from the old pool and fresh
+ * bytes, so two boots never start from the same state even when PS is down). Returns the new boot count in *boot. */
+static int epoch_write(EpochRec *rec, bool have, uint32_t *boot)
+{
+    char out[LISTS_EPOCH_FILE_MAX + 4u];
+    uint8_t extra[20];
+    uint8_t next[RNG_POOL_LEN];
+    size_t wrote = 0;
+    PlatFile f;
+    int rc;
+    uint32_t t = plat_now_ms();
+    if (!have && plat_random(rec->pool, sizeof rec->pool) != PLAT_OK)
+        return PLAT_E_IO;
+    if (plat_random(extra, 16u) != PLAT_OK)
+        memset(extra, 0, 16u); /* the old pool and the clock still change the next pool */
+    memcpy(extra + 16, &t, 4u);
+    if (rng_next_pool(rec->pool, extra, sizeof extra, next) != 0)
+        return PLAT_E_IO;
+    memcpy(rec->pool, next, sizeof next);
+    memset(next, 0, sizeof next);
+    rec->boot_count++; /* the parser keeps it under 0xFFFFFFFF */
+    if (epoch_format(rec, out, sizeof out, &wrote) != 0)
         return PLAT_E_IO;
     (void)plat_fs_delete(EPOCH_TMP);
     rc = plat_fs_open(EPOCH_TMP, PLAT_O_RDWR | PLAT_O_CREATE, &f);
@@ -82,62 +99,19 @@ static int epoch_next(uint32_t *boot)
         rc = plat_fs_rename(EPOCH_TMP, EPOCH_PATH);
     }
     if (rc == PLAT_OK)
-        *boot = rec.boot_count;
-    memset(&rec, 0, sizeof rec);
+        *boot = rec->boot_count;
     return rc;
 }
 
-#ifdef MCP_DEBUG
-/* n5 (debug builds only): the time of each cmd_sd_free_poll that read the card goes to boot.log (M2-1's log file): the first
- * call after each link start, and the slowest of each minute. plat.h has no log call, so the glue appends the line itself. */
-#define BOOT_LOG_PATH "/3ds-mcp/link/boot.log"
-#define BOOT_LOG_MAX 16384u /* a debug sitting is hours at most; past this the lines stop, the file does not grow */
+/* n5 (PLAN 12.1 M2-1): the time of each cmd_sd_free_poll that read the card goes to boot.log: the first call after each link
+ * start ("sd_free first"), and the slowest of each minute ("sd_free slowest-60s"). A release build keeps it too: a line is one
+ * short append on mcp_work, and the log stops at its cap. */
 #define SDPOLL_WINDOW_MS 60000u
 
 static bool g_sdpoll_first; /* the next card-reading poll is the first after a link start */
 static bool g_sdpoll_seen;  /* the current minute has a call in it */
 static uint32_t g_sdpoll_win_ms;
 static uint32_t g_sdpoll_worst_ms;
-
-static size_t put_u32(char *out, uint32_t v)
-{
-    char tmp[10];
-    size_t n = 0, i = 0;
-    do
-    {
-        tmp[n++] = (char)('0' + v % 10u);
-        v /= 10u;
-    } while (v != 0u);
-    while (n != 0u)
-        out[i++] = tmp[--n];
-    return i;
-}
-
-static void boot_log(const char *tag, uint32_t ms)
-{
-    char line[48];
-    size_t n = 0;
-    PlatStat st;
-    PlatFile f;
-    const char *p = "sd_free ";
-    while (*p != '\0')
-        line[n++] = *p++;
-    while (*tag != '\0')
-        line[n++] = *tag++;
-    line[n++] = ' ';
-    n += put_u32(line + n, ms);
-    line[n++] = 'm';
-    line[n++] = 's';
-    line[n++] = '\n';
-    if (plat_fs_stat(BOOT_LOG_PATH, &st) != PLAT_OK)
-        st.size = 0;
-    if (st.size >= BOOT_LOG_MAX)
-        return;
-    if (plat_fs_open(BOOT_LOG_PATH, PLAT_O_RDWR | PLAT_O_CREATE, &f) != PLAT_OK)
-        return;
-    (void)plat_fs_write(f, st.size, line, n);
-    (void)plat_fs_close(f);
-}
 
 /* One poll of the SD-free reading, timed. A poll that did not read the card (cmd_sd_free_poll returns 0) is not timed. */
 static void sd_free_poll_timed(void)
@@ -151,7 +125,7 @@ static void sd_free_poll_timed(void)
     if (g_sdpoll_first)
     {
         g_sdpoll_first = false;
-        boot_log("first", dt);
+        McpBoot_Log("sd_free_first_ms", dt, false);
         g_sdpoll_win_ms = now;
         g_sdpoll_seen = false;
         g_sdpoll_worst_ms = 0;
@@ -167,54 +141,71 @@ static void sd_free_poll_timed(void)
         g_sdpoll_worst_ms = dt;
     if (now - g_sdpoll_win_ms >= SDPOLL_WINDOW_MS)
     {
-        boot_log("slowest-60s", g_sdpoll_worst_ms);
+        McpBoot_Log("sd_free_slowest_60s_ms", g_sdpoll_worst_ms, false);
         g_sdpoll_seen = false;
     }
 }
 #define SD_FREE_POLL() sd_free_poll_timed()
-#else
-#define SD_FREE_POLL() ((void)cmd_sd_free_poll(&g_cmd))
-#endif
 
 static void start_fail(int code)
 {
     McpMain_SetState(MCP_LINK_START_FAILED, (u32)code);
 }
 
-/* PLAN 4.1 steps 5 to 7 for this slice (no mcp.ini, no autostart, no boot marker: the link starts from the page). */
-static void start_link(void)
+/* PLAN 4.1 steps 5 to 7. Returns true when the link is started. */
+static bool start_link(bool from_page)
 {
     FsSeqReport rep;
+    EpochRec erec;
     uint32_t boot = 0;
-    int rc;
+    const AutoCfg *cfg;
+    int rc, jit = 0, rsrc;
+    bool have;
     g_started = false; /* the worker must not run on a half-made command layer */
+    if (from_page)
+    {
+        McpMain_PrepareStart();
+        if (McpMain_State(NULL) == MCP_LINK_INI_DAMAGED)
+            return false;
+    }
+    cfg = McpMain_Cfg();
+    McpMem_SetFloor(cfg->floor_bytes);
     if (!McpMem_SocFloorOk())
     {
+        McpBoot_Log("low_memory", 0, false);
         McpMain_SetState(MCP_LINK_LOW_MEMORY, 0);
-        return;
+        return false;
     }
     McpMain_SetState(MCP_LINK_SETTLING, 0);
-    (void)plat_fs_mkdir("/luma");
-    (void)plat_fs_mkdir("/luma/mcp");
-    (void)plat_fs_mkdir("/3ds-mcp");
-    (void)plat_fs_mkdir("/3ds-mcp/link");
+    McpBoot_MakeFolders();
     (void)McpPlat_LoadKey(); /* NOENT = not paired, IO = damaged: the core answers by what plat_key_read says */
-    rc = epoch_next(&boot);
+    McpBoot_Log("key_loaded", 0, false);
+    have = epoch_read(&erec);
+    rsrc = McpPlat_RandomPrime(erec.pool, &jit);
+    McpBoot_Log("random_source", (u32)(rsrc < 0 ? 2 : rsrc), false);
+    if (rsrc == 1)
+        McpBoot_Log("jitter_plausible", (u32)jit, false);
+    rc = epoch_write(&erec, have, &boot);
+    memset(&erec, 0, sizeof erec);
+    McpBoot_Log("epoch", (u32)rc, true);
     if (rc != PLAT_OK)
     {
         start_fail(rc);
-        return;
+        return false;
     }
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
     (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
+    McpBoot_Log("recover", 0, false);
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
     McpStream_Attach(&g_cmd);
     g_cmd.auto_worker = 0; /* this thread is the worker */
-    g_cmd.held_cap = MCP_HELD_CAP; /* PLAN 2.4: 0 = no cap beyond the floor; the ledger in mcp_mem.c applies it */
+    g_cmd.held_cap = cfg->held_cap_bytes; /* PLAN 2.4: 0 = no cap beyond the floor; the ledger in mcp_mem.c applies it */
+    g_cmd.perm_bits = cfg->perm_bits;
+    g_cmd.delete_setting = cfg->delete_setting;
     McpMem_SetHeldCap(g_cmd.held_cap);
     g_cmd.held_total = McpMem_HeldTotal; /* the timing record's held_at_take */
 #ifdef MCP_DEBUG
@@ -223,34 +214,42 @@ static void start_link(void)
 #endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
-        Result r = McpNet_Start(LINK_PORT);
+        Result r = McpNet_Start(cfg->port);
+        McpBoot_Log("net_start", (u32)r, true);
         if (R_FAILED(r))
         {
             start_fail((int)r);
-            return;
+            return false;
         }
     }
-#ifdef MCP_DEBUG
     g_sdpoll_first = true;
     g_sdpoll_seen = false;
-#endif
     g_started = true;
+    return true;
 }
 
 void McpWork_ThreadMain(void)
 {
+    if (McpMain_Boot())
+    {
+        bool ok = start_link(false);
+        McpMain_StartEnded(ok);
+        McpMain_EndStart();
+    }
     for (;;)
     {
         (void)svcWaitSynchronization(McpMain_WorkEvent(), g_started ? BUSY_WAIT_NS : IDLE_WAIT_NS);
         if (McpMain_StopRequested())
             break;
+        McpMain_MarkerTick();
 #ifdef MCP_DEBUG
         if (!plat_menu_is_open() && McpMain_TakeHoldRequest())
             (void)McpMem_DebugHoldToggle();
 #endif
         if (McpMain_StartRequested())
         {
-            start_link(); /* from OFF, LOW_MEMORY or START_FAILED: mcp_net is not running then (McpNet_Start checks) */
+            bool ok = start_link(true); /* from a state McpMain_Startable allows: mcp_net is not running then (McpNet_Start checks) */
+            McpMain_StartEnded(ok);
             McpMain_EndStart();
             continue;
         }

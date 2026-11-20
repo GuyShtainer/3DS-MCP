@@ -21,6 +21,8 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->held_cap = 0u;
     c->held_total = NULL;
     c->link_start_ms = link_start_ms;
+    c->perm_bits = 0xFFu; /* not read until the glue has read mcp.ini (STATUS byte 108) */
+    c->delete_setting = 0xFFu;
     c->auto_worker = 1;
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
 }

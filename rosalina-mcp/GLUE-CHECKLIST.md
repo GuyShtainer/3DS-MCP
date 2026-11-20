@@ -1,4 +1,4 @@
-# Glue checklist (M1s-2)
+# Glue checklist (M1s-2, updated M2-1)
 
 One line per handle, allocation and result code of `src/glue/`. Format: what, where made, where it is closed, freed or
 checked. "Process life" means it lives until Luma ends the module; nothing frees it.
@@ -17,7 +17,13 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | SD file handles (`g_file[]`, 8 slots) | `plat_fs_open` | `plat_fs_close`; every open in mcp_work.c and mcp_plat.c is paired with a close on all paths |
 | directory handle (`g_dir.h`) | `plat_fs_list` | `dir_cache_close` on end of listing, on a read error, on a different folder, and before delete or rename |
 | archive handles | `sd_open_archive` | `FSUSER_CloseArchive` on the same call path, success or failure |
-| PS service (`psInit`) | `plat_random` | `psExit` in the same call |
+| PS service (`psInit`) | `ps_random` (mcp_plat.c; `plat_random` and `McpPlat_RandomPrime`) | `psExit` in the same call |
+| `/3ds-mcp/link/starting` (boot marker) | `decide_and_mark` (mcp_main.c), `plat_fs_open` CREATE then `plat_fs_close` at once; only when the decision is RUN | `marker_delete`: 10 s after the later of its create call returning and the link being up (`McpMain_MarkerTick`), at once on a failed start (`McpMain_StartEnded`), or by the page's A (`McpMain_PrepareStart`). A cut leaves it: that is the escape (PLAN 3.3 E2) |
+| `/3ds-mcp/link/boot.log` | `McpBoot_Log` (mcp_boot.c): open, one append, close per line; mcp_work only | Closed in the same call. Reset at each boot by `McpBoot_Reset` (delete); capped at 16384 bytes, past which lines stop |
+| `/3ds-mcp`, `/3ds-mcp/link`, `/luma`, `/luma/mcp` | `McpBoot_MakeFolders` (boot) and `start_link`; `plat_fs_mkdir`, exists is fine | Never removed |
+| `/luma/mcp/mcp.ini` read | `load_ini` (mcp_main.c): `plat_fs_open` READ, one read into `g_ini_buf`, `plat_fs_close` | Same call. NOENT = defaults; any other open or read failure = damaged |
+| `g_inert` | `Mcp_Init` (the self-check), set once | Never cleared; inert means no event, no thread, no lock, no soc |
+| pad register (`HID_PAD`) | `start_delay`, every 50 ms for the 5 s | A register read, no handle |
 | `FSUSER_OpenFileDirectly` handles | `kind_of` | `FSFILE_Close` in the same call |
 | `FSUSER_OpenDirectory` handle in `kind_of` | `kind_of` | `FSDIR_Close` in the same call |
 | LightLocks (`g_lock` in mcp_plat.c and mcp_mem.c) | `McpPlat_Init`, which calls `McpMem_Init` (`Mcp_Init` calls `McpPlat_Init` first, before any thread of ours) | Never closed (no kernel object) |
@@ -32,6 +38,7 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | shot arena, 0x0E200000, up to 1,075,200 B | `plat_arena_take` (the core, per shot, never while the menu is open) | `plat_arena_give` (the core ends every shot), `McpMem_GiveAll` as the last guard |
 | mapping that landed at the wrong address | `McpMem_Take` | freed in the same call (`MEMOP_FREE`) |
 | arena whose free was refused | `McpMem_Give` | keeps its size, so the address is never taken twice; the next `McpMem_Give` retries |
+| `g_ini_buf` (4097 B), `g_ini`, `g_cfg`, fallback seed and button ring (mcp_plat.c) | link time | none; the ini buffer is on `.bss`, not the stack (`load_ini` uses no local buffer) |
 | static buffers (stacks, sessions, `CmdCtx`, journal) | link time | none; sized in `stack-entries.txt` and checked by `stack_sum.py` |
 | the soc block (0x60000 bytes, inside miniSocInit) | `miniSocInit` | `miniSocExit` |
 
@@ -62,9 +69,16 @@ checked. "Process life" means it lives until Luma ends the module; nothing frees
 | `FSUSER_*`, `FSFILE_*`, `FSDIR_*` | `map_res` in mcp_plat.c: exists, not found, card full, else PLAT_E_IO; no code is hard-coded in the core |
 | `FSFILE_Write` short count | `plat_fs_write`: a short write is PLAT_E_IO |
 | `FSFILE_Flush` in `plat_fs_close` | its result is returned if the close itself was fine |
-| `PS_GenerateRandomBytes` | `plat_random`: failure is PLAT_E_IO |
-| `epoch_next`, `plat_key_write` | write to a `.tmp`, flush, close, delete the old name, rename; any failure returns a PLAT_E_* and the old file is kept or absent, never half (the key's RAM copy changes only after the SD copy is durable) |
+| `PS_GenerateRandomBytes` | `ps_random`: failure is PLAT_E_IO. `McpPlat_RandomPrime` (once per boot, from `start_link`) probes it; on failure it builds the PLAN 9.1 seed (clock, three free-memory figures, tick, 64 jitter readings after 15 ms sleeps, button events, the epoch pool) and `plat_random` then draws counter-mode blocks under `plat_lock`; `plat_random_source()` is 1. No seed = PLAT_E_IO |
+| `epoch_write`, `plat_key_write` | write to a `.tmp`, flush, close, delete the old name, rename; any failure returns a PLAT_E_* and the old file is kept or absent, never half (the key's RAM copy changes only after the SD copy is durable) |
 | `journal_load`, `fsseq_recover` | return values are read for effect only: the core reports what it left undone for the next start (`FsSeqReport`) |
+| `svcGetSystemInfo` (0x10000, 0 / 1 / 0x201) | `run_selfcheck`: any failure counts as a mismatch (inert); family 0 = Old 3DS (inert) |
+| `isServiceUsable`, `OpenProcessByName("menu")` | `wait_for_system`: polled every 250 ms, at most 1200 times; the stop flag is checked each round; a handle opened is closed at once |
+| `plat_fs_stat` (marker) | `marker_exists`: only PLAT_OK counts as present |
+| `plat_fs_open` CREATE (marker) | `decide_and_mark`: a failure is START_FAILED with the code and no start (never an unprotected autostart) |
+| `plat_fs_delete` (marker) | `marker_delete`: NOENT counts as done; any other failure keeps the marker and retries on the next pass |
+| `Mcp_SaveSettingsGate` | P8 in `LumaConfig_SaveSettings`: the result is returned to Luma when it fails |
+| `Mcp_OnSleepQuery`, `Mcp_OnSleepDenied` | P4: the query replies `miniSocEnabled` as stock until M2-2; the denial is counted |
 | `cmd_worker_step` | the loop ends when it returns 0 |
 | `session_open` (2 = full) | `admit`: evicts the oldest pre-AUTH session and asks once more; any other non-zero closes the socket |
 | `session_pump` (non-zero) | `pump_all`: `close_conn` |

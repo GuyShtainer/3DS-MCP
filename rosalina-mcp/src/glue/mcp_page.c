@@ -59,7 +59,10 @@ static const char *link_word(u32 *code)
         case MCP_LINK_READY: return "ready";
         case MCP_LINK_LOW_MEMORY: return "not enough memory, link off";
         case MCP_LINK_START_FAILED: return "paused after a failed start 0x";
-        case MCP_LINK_INI_DAMAGED: return "settings file damaged";
+        case MCP_LINK_INI_DAMAGED: return "settings file damaged, link off";
+        case MCP_LINK_INERT: return "inert: not this Luma";
+        case MCP_LINK_SKIPPED: return "skipped (L+Y at boot), A = start";
+        case MCP_LINK_PAUSED: return "paused: last start did not finish, A = start";
     }
     return "?";
 }
@@ -67,8 +70,7 @@ static const char *link_word(u32 *code)
 #ifndef MCP_DEBUG
 static bool link_startable(void)
 {
-    McpLinkState s = McpMain_State(NULL);
-    return s == MCP_LINK_OFF || s == MCP_LINK_LOW_MEMORY || s == MCP_LINK_START_FAILED || s == MCP_LINK_INI_DAMAGED;
+    return McpMain_Startable();
 }
 #endif
 
@@ -131,6 +133,8 @@ void McpPage_Show(void)
     {
         page_draw(selected);
         u32 pressed = waitInputWithTimeout(1000);
+        if (pressed != 0u)
+            McpPlat_RandomFeed(pressed);
 #ifdef MCP_DEBUG
         u32 count = McpProbe_Count() + EXTRA_ROWS;
         u32 probes = count - EXTRA_ROWS;
