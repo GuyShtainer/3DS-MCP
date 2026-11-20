@@ -10,7 +10,8 @@
 
 
 /* boot.log (PLAN 8.2, 4.1): the steps of the last start, for diagnosis from the SD. One line per step: "b=<boot> t=<ms> <step> <value>".
- * The file is deleted when mcp_work begins its boot sequence and appended to after that; a page-started link adds its own
+ * When mcp_work begins its boot sequence, the file is renamed to boot.prev.log if a boot marker is there (a failed start), then
+ * deleted, and it is appended to after that; a page-started link adds its own
  * lines to the same file. It stops growing at BOOT_LOG_MAX. No console detail goes in it: step names and numbers only.
  * SD rule (PLAN 2.3): every function here is called from mcp_work only. A log that cannot be written is dropped; the start
  * never waits on it. Also makes the two folders the link needs when they are missing. */

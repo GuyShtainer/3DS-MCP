@@ -901,10 +901,12 @@ static void boot_tick(void)
     req = g_boot_req;
     g_boot_req = 0u;
     plat_unlock();
-    if ((req & BOOT_REQ_MARKER) != 0u) /* the marker is left to this boot's end unwatched: g_marker_on stays false, the next boot is PAUSED */
+    if ((req & BOOT_REQ_MARKER) != 0u) /* the marker is left to this boot's end unwatched: disowned first, so even an autostarted boot never deletes it; the next boot is PAUSED */
     {
         PlatFile f;
-        int rc = plat_fs_open("/3ds-mcp/link/starting", PLAT_O_RDWR | PLAT_O_CREATE, &f);
+        int rc;
+        McpMain_MarkerDisown();
+        rc = plat_fs_open(MARKER_PATH, PLAT_O_RDWR | PLAT_O_CREATE, &f);
         if (rc == PLAT_OK)
             rc = plat_fs_close(f);
         McpBoot_Log("selftest_marker", (u32)rc, true);

@@ -44,7 +44,6 @@ extern GDBServer gdbServer; /* menus/debugger.c: running while the debugger is o
 #define WAIT_POLLS_MAX 1200u      /* 5 min of 250 ms: HOME never came up, so no autostart (rule 2: a bound) */
 #define INI_PATH "/luma/mcp/mcp.ini"
 #define GRANTS_PATH "/luma/mcp/grants.txt"
-#define MARKER_PATH "/3ds-mcp/link/starting"
 #define SLEEP_WAIT_MS 300u         /* PLAN 4.5 step 2: the handler waits at most this long for mcp_net */
 #define ALLOWED_FALLBACK_MS 60000u /* PLAN 4.5 step 5: a wake notification that never came: the link starts again after this long */
 #define BASE_VERSION (((u32)MCP_LUMA_MAJOR << 24) | ((u32)MCP_LUMA_MINOR << 16)) /* SYSTEM_VERSION(13, 4, 0) */
@@ -602,6 +601,14 @@ static void marker_drop(u32 why)
         McpBoot_Log("marker_delete_failed", (u32)rc, true);
     }
 }
+
+#ifdef MCP_SELFTEST_BOOT
+/* SELFTEST 1 (mcp_work, from boot_tick): this boot lets go of the marker, so it never deletes it. */
+void McpMain_MarkerDisown(void)
+{
+    g_marker_on = false;
+}
+#endif
 
 void McpMain_MarkerTick(void)
 {
