@@ -463,6 +463,7 @@ static void teardown(void)
 {
     int enc_busy;
     unsigned ka = MCP_ARENA_COUNT, kb = MCP_ARENA_COUNT, kc = MCP_ARENA_COUNT; /* arenas to keep: none */
+    bool job_holds;
     close_all_conns();
     enc_busy = McpStream_Detach(McpWork_Cmd());
     g_resume_pending = enc_busy;
@@ -477,7 +478,10 @@ static void teardown(void)
         ka = MCP_ARENA_STREAM_OUT;
         kb = MCP_ARENA_SHOT;
     }
-    if (cmd_work_busy(McpWork_Cmd()))
+    plat_lock();
+    job_holds = McpWork_Cmd()->job.active != 0 || McpWork_Cmd()->link.bulk_running != 0; /* N2: what can hold the arena, not a POST entry */
+    plat_unlock();
+    if (job_holds)
     {
         g_job_kept = 1u; /* S1: a bulk job still runs in the job arena; mcp_work gives it when the job ends */
         kc = MCP_ARENA_JOB;

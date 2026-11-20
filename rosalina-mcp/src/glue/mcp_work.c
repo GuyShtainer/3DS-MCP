@@ -106,9 +106,10 @@ static int epoch_write(EpochRec *rec, bool have, uint32_t *boot)
     return rc;
 }
 
-/* n5 (PLAN 12.1 M2-1): the time of each cmd_sd_free_poll that read the card goes to boot.log: the first call after each link
- * start ("sd_free first"), and the slowest of each minute ("sd_free slowest-60s"). A release build keeps it too: a line is one
- * short append on mcp_work, and the log stops at its cap. */
+/* n5 (PLAN 12.1 M2-1), MCP_DEBUG only: the time of each cmd_sd_free_poll that read the card goes to boot.log: the first call
+ * after each link start ("sd_free first"), and the slowest of each minute ("sd_free slowest-60s"). A release build calls
+ * cmd_sd_free_poll plainly and builds none of this. */
+#ifdef MCP_DEBUG
 #define SDPOLL_WINDOW_MS 60000u
 
 static bool g_sdpoll_first; /* the next card-reading poll is the first after a link start */
@@ -149,6 +150,9 @@ static void sd_free_poll_timed(void)
     }
 }
 #define SD_FREE_POLL() sd_free_poll_timed()
+#else
+#define SD_FREE_POLL() ((void)cmd_sd_free_poll(&g_cmd))
+#endif
 
 static void start_fail(int code)
 {
@@ -190,6 +194,15 @@ static bool start_link(bool from_page)
     (void)McpPlat_LoadKey(); /* NOENT = not paired, IO = damaged: the core answers by what plat_key_read says */
     McpBoot_Log("key_loaded", 0, false);
     have = epoch_read(&erec);
+#ifdef MCP_SELFTEST_BOOT
+    {
+        PlatStat fst; /* SELFTEST 3: the file present = skip ps:ps at this start (H1b-3's two reboots) */
+        bool forced = plat_fs_stat(MCP_RNG_FB_PATH, &fst) == PLAT_OK;
+        McpPlat_ForceFallback(forced ? 1 : 0);
+        if (forced)
+            McpBoot_Log("rng_fallback_forced", 1, false);
+    }
+#endif
     rsrc = McpPlat_RandomPrime(erec.pool, &jit);
     McpBoot_Log("random_source", (u32)(rsrc < 0 ? 2 : rsrc), false);
     if (rsrc == 1)
@@ -202,6 +215,8 @@ static bool start_link(bool from_page)
         start_fail(rc);
         return false;
     }
+    McpBoot_SetBoot(boot);
+    McpBoot_Log("boot_count", boot, false);
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
@@ -244,8 +259,10 @@ static bool start_link(bool from_page)
             return false;
         }
     }
+#ifdef MCP_DEBUG
     g_sdpoll_first = true;
     g_sdpoll_seen = false;
+#endif
     g_started = true;
     return true;
 }

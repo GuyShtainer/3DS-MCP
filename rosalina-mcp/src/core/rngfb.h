@@ -34,6 +34,9 @@ int rng_seed(RngMix *m, uint8_t seed[SHA256_DIGEST_LEN]);
 int rng_next_pool(const uint8_t old_pool[RNG_POOL_LEN], const void *extra, size_t extra_len, uint8_t out[RNG_POOL_LEN]);
 /* n bytes from the seed: block i is SHA-256("out" || seed || i); *counter advances by the blocks used. 0 or -1. */
 int rng_expand(const uint8_t seed[SHA256_DIGEST_LEN], uint32_t *counter, uint8_t *out, size_t n);
+/* Folds a later input into a seed already made: seed = SHA-256("rekey" || seed || tag || data). 0 or -1 (NULL seed or data,
+ * len 0 or over RNG_INPUT_MAX); a refused call leaves the seed unchanged. The glue resets its output counter after it. */
+int rng_rekey(uint8_t seed[SHA256_DIGEST_LEN], uint8_t tag, const void *data, size_t len);
 /* A sanity check on the jitter readings: 1 when at least 4 of the n readings differ from the first (a frozen counter or a
  * stubbed clock gives 0). The glue notes the result in boot.log; the seed is made either way. */
 int rng_jitter_plausible(const uint32_t *ticks, size_t n);

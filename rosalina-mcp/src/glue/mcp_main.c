@@ -521,9 +521,18 @@ static bool decide_and_mark(int ly_seen)
 bool McpMain_Boot(void)
 {
     int ly_seen = 0;
+    bool kept = false;
+    int krc = 0;
     McpBoot_MakeFolders();
+    if (marker_exists()) /* the last start did not finish: keep its log for the diagnosis */
+    {
+        krc = McpBoot_KeepPrev();
+        kept = true;
+    }
     McpBoot_Reset();
     McpBoot_Log("work_start", 0, false);
+    if (kept)
+        McpBoot_Log("kept_prev_log", (u32)krc, true);
     McpMain_SetState(MCP_LINK_STARTING, 0);
     if (!wait_for_system())
     {
@@ -545,6 +554,7 @@ bool McpMain_Boot(void)
 void McpMain_PrepareStart(void)
 {
     McpPage_SetSkipped(false);
+    recover_lists(); /* N10: a cut page save (mcp.ini.tmp) is adopted before the file is read, as at boot */
     if (load_ini() == INI_DAMAGED)
     {
         McpBoot_Log("page_start_ini_damaged", 0, false);
@@ -558,31 +568,64 @@ void McpMain_PrepareStart(void)
     }
 }
 
-/* The start ended. ok: the marker's 10 s run from now (or from the create call, whichever is later). Failed: a start that
+/* The start ended. ok: the net thread is up (the marker's 10 s count from READY, see MarkerTick). Failed: a start that
  * returns is not a hang; the marker goes at once. */
 void McpMain_StartEnded(bool ok)
 {
-    u32 now = plat_now_ms();
     if (!g_marker_on)
         return;
     if (ok)
     {
-        g_marker_up_ms = (now != 0u) ? now : 1u;
-        McpBoot_Log("link_up", 0, false);
+        McpBoot_Log("net_thread_up", 0, false);
         return;
     }
     McpBoot_Log("marker_deleted_on_fail", marker_delete() ? 1u : 0u, false);
     g_marker_on = false;
 }
 
-void McpMain_MarkerTick(void)
+/* Deletes the marker for MarkerTick; the first failed delete is logged once, retries stay silent. */
+static void marker_drop(u32 why)
 {
-    if (!g_marker_on || !auto_marker_due(g_marker_created_ms, g_marker_up_ms, plat_now_ms()))
-        return;
-    if (marker_delete())
+    static bool failed_logged;
+    int rc = plat_fs_delete(MARKER_PATH);
+    if (rc == PLAT_OK || rc == PLAT_E_NOENT)
     {
         g_marker_on = false;
-        McpBoot_Log("marker_deleted", 0, false);
+        if (why == 2u)
+            McpBoot_Log("marker_deleted_low_memory", 0, false);
+        else
+            McpBoot_Log("marker_deleted", why, false); /* 0 = after READY, 1 = the cap */
+    }
+    else if (!failed_logged)
+    {
+        failed_logged = true;
+        McpBoot_Log("marker_delete_failed", (u32)rc, true);
+    }
+}
+
+void McpMain_MarkerTick(void)
+{
+    McpLinkState st;
+    u32 now;
+    if (!g_marker_on)
+        return;
+    now = plat_now_ms();
+    st = McpMain_State(NULL);
+    if (g_marker_up_ms == 0u && st == MCP_LINK_READY)
+    {
+        g_marker_up_ms = (now != 0u) ? now : 1u;
+        McpBoot_Log("link_ready", 0, false);
+    }
+    if (st == MCP_LINK_LOW_MEMORY)
+    {
+        marker_drop(2u);
+        return;
+    }
+    switch (auto_marker_act(g_marker_created_ms, g_marker_up_ms, now))
+    {
+        case AUTO_MARK_DELETE_UP: marker_drop(0u); break;
+        case AUTO_MARK_DELETE_CAP: marker_drop(1u); break;
+        default: break;
     }
 }
 

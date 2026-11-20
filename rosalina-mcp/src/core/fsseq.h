@@ -24,6 +24,9 @@
  * List rewrites are not journaled: after FSSEQ_E_IO the caller writes nothing, the start-up fsseq_list_recover
  * decides from the two files.
  *
+ * SELF_REMOVE (a rename of the module to .off, journaled begin / delete_old / swap): an open one is closed at the next start by
+ * where the module is: still under its own name = `cancel` (the rename did not happen), else `done` 0.
+ *
  * Recovery acts only for the NEWEST open sequence of a target (part file names are per target). Older open ones on
  * the same target are closed with `done` and result FSSEQ_ERR_IO without touching any file.
  * Callers keep every Journal, OwnedList, GrantList and PolicyGrants static: none may sit on a Rosalina stack.
@@ -43,6 +46,7 @@
 #define FSSEQ_E_JOURNAL (-2) /* a journal line before a state change failed: nothing was changed by this call */
 #define FSSEQ_E_IO (-3)      /* a file call failed; recovery already ran in the call (see above): write no closing line */
 #define FSSEQ_E_NOENT (-4)   /* swap: the staged .new file is missing; nothing was changed */
+#define FSSEQ_SELF_REMOVE_CXI "/luma/sysmodules/rosalina.cxi" /* = SELF_REMOVE_CXI of cmd.h (host test checks); the recovery of SELF_REMOVE reads it */
 #define FSSEQ_ERR_IO 15u     /* PROTOCOL 5 `IO`: the result code on a `done` line when the old file is lost */
 
 typedef struct {

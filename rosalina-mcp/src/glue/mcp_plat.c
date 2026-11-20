@@ -445,6 +445,14 @@ void McpPlat_RandomFeed(uint32_t keys)
     g_feed[i % RNG_FEED_N][0] = keys;
     g_feed[i % RNG_FEED_N][1] = (uint32_t)svcGetSystemTick();
     g_feed_n = i + 1u;
+    if (g_fb_used != 0u && g_fb_ready != 0u) /* N3: a later press changes the seed in use, not only the next boot's */
+    {
+        uint32_t w[2] = {keys, (uint32_t)svcGetSystemTick()};
+        plat_lock();
+        if (rng_rekey(g_fb_seed, 8, w, sizeof w) == 0)
+            g_fb_ctr = 0;
+        plat_unlock();
+    }
 }
 
 static int ps_random(void *buf, size_t n)
@@ -457,6 +465,15 @@ static int ps_random(void *buf, size_t n)
     return R_SUCCEEDED(r) ? PLAT_OK : PLAT_E_IO;
 }
 
+#ifdef MCP_SELFTEST_BOOT
+static volatile uint32_t g_force_fb; /* SELFTEST 3: skip the ps:ps probe at this start */
+
+void McpPlat_ForceFallback(int on)
+{
+    g_force_fb = on != 0 ? 1u : 0u;
+}
+#endif
+
 int McpPlat_RandomPrime(const uint8_t pool[RNG_POOL_LEN], int *jitter_ok)
 {
     uint8_t probe[4];
@@ -466,10 +483,15 @@ int McpPlat_RandomPrime(const uint8_t pool[RNG_POOL_LEN], int *jitter_ok)
     s64 mem = 0;
     if (jitter_ok != NULL)
         *jitter_ok = 0;
-    if (ps_random(probe, sizeof probe) == PLAT_OK)
+#ifdef MCP_SELFTEST_BOOT
+    if (g_force_fb == 0u)
+#endif
     {
-        g_fb_used = 0u;
-        return 0;
+        if (ps_random(probe, sizeof probe) == PLAT_OK)
+        {
+            g_fb_used = 0u;
+            return 0;
+        }
     }
     g_fb_used = 1u;
     for (uint32_t i = 0; i < RNG_JITTER_N; i++)
@@ -489,7 +511,7 @@ int McpPlat_RandomPrime(const uint8_t pool[RNG_POOL_LEN], int *jitter_ok)
     for (u32 k = 0; k < 3u; k++)
     {
         uint32_t v = 0;
-        if (R_SUCCEEDED(svcGetSystemInfo(&mem, 0, (s32)k)))
+        if (R_SUCCEEDED(svcGetSystemInfo(&mem, 0, (s32)(k + 1u))))
             v = (uint32_t)mem;
         (void)rng_add(&m, (uint8_t)(2u + k), &v, sizeof v);
     }
@@ -808,7 +830,7 @@ static int radio_request(uint32_t arg)
     return PLAT_OK;
 }
 
-void McpPlat_WorkTick(void)
+static void radio_tick(void)
 {
     uint32_t now = plat_now_ms();
     RadioPhase ph;
@@ -838,10 +860,6 @@ void McpPlat_Radio(int on)
 {
     (void)on;
 }
-
-void McpPlat_WorkTick(void)
-{
-}
 #endif
 
 /* CmdCtx.selftest_glue: wired (mcp_work.c) when the radio or the boot selectors are built; the other builds have no glue. */
@@ -860,6 +878,51 @@ u32 McpPlat_TakeParkDelay(void)
     plat_unlock();
     return d;
 }
+
+/* SELFTEST 1 and 3 (M2-1 step 2): mcp_net does no SD call, so a selector only sets a request bit under plat_lock; mcp_work's tick
+ * (McpPlat_WorkTick) does the SD work and logs it. */
+#define BOOT_REQ_MARKER 1u
+#define BOOT_REQ_FB_ON 2u
+#define BOOT_REQ_FB_OFF 4u
+static uint32_t g_boot_req; /* guarded by plat_lock */
+
+static int boot_request(uint32_t bit)
+{
+    plat_lock();
+    g_boot_req |= bit;
+    plat_unlock();
+    return PLAT_OK;
+}
+
+static void boot_tick(void)
+{
+    uint32_t req;
+    plat_lock();
+    req = g_boot_req;
+    g_boot_req = 0u;
+    plat_unlock();
+    if ((req & BOOT_REQ_MARKER) != 0u) /* the marker is left to this boot's end unwatched: g_marker_on stays false, the next boot is PAUSED */
+    {
+        PlatFile f;
+        int rc = plat_fs_open("/3ds-mcp/link/starting", PLAT_O_RDWR | PLAT_O_CREATE, &f);
+        if (rc == PLAT_OK)
+            rc = plat_fs_close(f);
+        McpBoot_Log("selftest_marker", (u32)rc, true);
+    }
+    if ((req & BOOT_REQ_FB_ON) != 0u)
+    {
+        PlatFile f;
+        int rc = plat_fs_open(MCP_RNG_FB_PATH, PLAT_O_RDWR | PLAT_O_CREATE, &f);
+        if (rc == PLAT_OK)
+            rc = plat_fs_close(f);
+        McpBoot_Log("selftest_rngfb_on", (u32)rc, true);
+    }
+    if ((req & BOOT_REQ_FB_OFF) != 0u)
+    {
+        int rc = plat_fs_delete(MCP_RNG_FB_PATH);
+        McpBoot_Log("selftest_rngfb_off", (u32)rc, true);
+    }
+}
 #endif
 
 int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
@@ -874,6 +937,16 @@ int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
         g_park_delay_ms = arg;
         plat_unlock();
         return PLAT_OK;
+    }
+    if (selector == 1u) /* create the boot marker; the next boot is PAUSED */
+    {
+        (void)*(const volatile char *)mcp_tag_selftest_boot;
+        return arg == 0u ? boot_request(BOOT_REQ_MARKER) : PLAT_E_INVAL;
+    }
+    if (selector == 3u) /* 1 = the fallback from the next start on, 0 = back to ps:ps */
+    {
+        (void)*(const volatile char *)mcp_tag_selftest_boot;
+        return arg <= 1u ? boot_request(arg == 1u ? BOOT_REQ_FB_ON : BOOT_REQ_FB_OFF) : PLAT_E_INVAL;
     }
 #endif
 #ifdef MCP_SELFTEST_RADIO
@@ -895,3 +968,14 @@ int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
     return PLAT_E_NOSYS; /* this build has no SELFTEST glue */
 }
 #endif
+
+/* mcp_work, every pass: the radio timer (MCP_SELFTEST_RADIO) and the boot selectors' SD work (MCP_SELFTEST_BOOT). */
+void McpPlat_WorkTick(void)
+{
+#ifdef MCP_SELFTEST_RADIO
+    radio_tick();
+#endif
+#ifdef MCP_SELFTEST_BOOT
+    boot_tick();
+#endif
+}

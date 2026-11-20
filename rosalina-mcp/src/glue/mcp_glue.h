@@ -103,6 +103,8 @@ void McpPage_SetSkipped(bool skipped);   /* the root item says "MCP... (skipped 
 
 /* ---- mcp_boot.c (mcp_work only: they touch the SD) ---- */
 void McpBoot_MakeFolders(void);  /* /luma/mcp and /3ds-mcp/link, when missing */
+void McpBoot_SetBoot(u32 boot); /* the boot count every later boot.log line carries */
+int McpBoot_KeepPrev(void);     /* boot.log -> boot.prev.log (a failed start's log); the rename result */
 void McpBoot_Reset(void);        /* delete boot.log: the start of a boot sequence */
 void McpBoot_Log(const char *name, u32 value, bool hex); /* append "t=<ms> <name> <value>" (PLAN 8.2) */
 
@@ -175,10 +177,12 @@ int McpPlat_KeyForget(void);  /* mcp_work: key.bin and its .tmp deleted, the RAM
 void McpPlat_Radio(int on);   /* the SELFTEST wireless_off: nwm::EXT wireless on or off (real under MCP_SELFTEST_RADIO, else a no-op stub) */
 #ifdef MCP_SELFTEST_BOOT
 extern const char mcp_tag_selftest_boot[]; /* the boot selectors' tag (PLAN 3.5): read by McpPlat_RunSelftestGlue, selector 5 */
+#define MCP_RNG_FB_PATH "/3ds-mcp/link/rng-fallback" /* SELFTEST 3: this file present = start_link skips ps:ps */
+void McpPlat_ForceFallback(int on);       /* SELFTEST 3: McpPlat_RandomPrime takes the fallback without probing ps:ps */
 u32 McpPlat_TakeParkDelay(void);          /* SELFTEST 5: the fake teardown delay in ms, 0 = none; reading it clears it (one shot) */
 #endif
 int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg); /* CmdCtx.selftest_glue: real under MCP_SELFTEST_RADIO or MCP_SELFTEST_BOOT, else a stub */
-void McpPlat_WorkTick(void);  /* mcp_work, every pass: the radio timer under MCP_SELFTEST_RADIO, else a stub */
+void McpPlat_WorkTick(void);  /* mcp_work, every pass: the radio timer (MCP_SELFTEST_RADIO) and the boot selectors (MCP_SELFTEST_BOOT) */
 #ifdef MCP_SELFTEST_RADIO
 extern const char mcp_tag_selftest_radio[]; /* T5c's tag (PLAN 3.5) */
 #endif
