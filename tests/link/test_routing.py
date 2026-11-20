@@ -536,6 +536,18 @@ def test_describe_94_byte_status_lists_no_sd_timers_or_battery_charging():
     assert "battery_pct" not in data["console"] and {"battery_pct", "charging"} <= set(data["not_read"])
 
 
+def test_describe_names_the_encoder_core():
+    from tests.link.test_frames import vector
+
+    payload = bytearray(vector("status_ok_120"))
+    assert _described(bytes(payload))["console"]["encoder"] == "encoder core 3"
+    payload[119] = 1
+    assert _described(bytes(payload))["console"]["encoder"] == "encoder core 1 (fallback)"
+    payload[119] = 0xFF
+    data = _described(bytes(payload))
+    assert "encoder" not in data["console"] and "enc_core" in data["not_read"]
+
+
 def test_describe_shows_carried_fields_and_hides_the_running_title():
     from tests.link.test_frames import vector
 

@@ -165,6 +165,7 @@ typedef struct CmdCtx {
     /* S1-1: the burst arena's take and give hooks, passed in by the glue as the stream's are (cmd_stream.h stream_init).
      * NULL = no burst: SELFTEST 9 answers UNSUPPORTED. The hook refuses (NULL) unless no other arena is held; the core has
      * already checked the SYSTEM floor. */
+    volatile int enc_core;        /* STATUS byte 119: the core mcp_enc runs on (3 or 1), written by mcp_enc; anything else = not running, sent as 0xFF */
     uint32_t (*held_total)(void); /* bytes now held in all arenas (page-rounded); NULL = unknown, recorded as 0 */
     uint8_t *(*burst_take)(size_t bytes);
     void (*burst_give)(uint8_t *p);
@@ -213,8 +214,8 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *
  * PROTOCOL.md v3.3 section 8.1 fixes the bytes from 72 on. This build (M1c-1) sends bytes 0..93 (CMD_STATUS_LEN 94):
  * 72 and 73 as nr until the M2 glue fills them, 74 and 82..93 from the core; bytes 94 and up are not sent yet. APPEND-ONLY: a
- * field keeps its offset for good, a new one goes after byte 118 with a plan note. "nr" = the "not read" value, which
- * the console sends for a reading it does not have, could not take, or cannot place in range. Whole table: 119 bytes.
+ * field keeps its offset for good, a new one goes after byte 119 with a plan note. "nr" = the "not read" value, which
+ * the console sends for a reading it does not have, could not take, or cannot place in range. Whole table: 120 bytes. This build (M8b-2 fix) sends all 120: the fields no slice fills yet (94..107, 110..113, 118) hold their "not read" value.
  *  72 u8  battery percent 0..100           nr 0xFF                M2 glue (mcu)
  *  73 u8  charging 0 no, 1 yes             nr 0xFF                M2 glue (ptm)
  *  74 u64 SD free bytes                    nr all ones            M1c-1 (plat_fs_free_space, by mcp_work)
@@ -234,13 +235,14 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * 113 u8  staged update 0 none, 1 waiting  nr 0xFF                M6d
  * 114 [4] staged SHA-256, first 4 bytes    all zero unless 113 is 1 (0xFF included)   M6d
  * 118 u8  stream 0 off, 1 running          nr 0xFF                M8b
+ * 119 u8  encoder core, 3 or 1             nr 0xFF (thread not running)   M8b-2 fix (CmdCtx.enc_core, the glue's McpStream_Core)
  * Service and card readings (72..81, 94..103) are mcp_work's last ones (link start, every 5 s with no job, SD free also
  * after each command that changed the card); STATUS answers from memory and never waits. A failed read is nr, never an
- * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores bytes past 118.
+ * older value. The Mac reads len >= 72, a field only when the payload holds all of it, and ignores bytes past 119.
  * From byte 72 on, an out-of-range value is read as nr plus an anomaly, never a violation (PROTOCOL.md 8.1, v3.3
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
-#define CMD_STATUS_LEN 94u
+#define CMD_STATUS_LEN 120u
 /* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status sends 0 for a time left above them (a stale deadline), never the ceiling. */
 #define CMD_STATUS_QUIET_MAX_MS 3600000u
 #define CMD_STATUS_KEEP_MAX_MS 1800000u

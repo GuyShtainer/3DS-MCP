@@ -45,7 +45,8 @@ static struct {
     int32_t opt[2];
     uint32_t held;
     uint32_t gap;
-} g_rec = { 0, 0, 0, 255u, 0, 0, { 0 }, 0, 0, 0, 0, 0, 0, { 0, 0 }, 0, 0 };
+    uint64_t added; /* spans added with st_add: part of the total, not of the clock */
+} g_rec = { 0, 0, 0, 255u, 0, 0, { 0 }, 0, 0, 0, 0, 0, 0, { 0, 0 }, 0, 0, 0 };
 
 static StEnt g_ring[ST_RING];
 static uint32_t g_ring_n;    /* entries pushed since the clear (the ring keeps the last ST_RING) */
@@ -85,12 +86,21 @@ void st_mark(StPhase p)
     g_rec.last = now;
 }
 
+void st_add(StPhase p, uint64_t ticks)
+{
+    if (!g_rec.recording || (unsigned)p >= ST_PHASES) {
+        return;
+    }
+    g_rec.ph[p] = sat32((uint64_t)g_rec.ph[p] + ticks);
+    g_rec.added += ticks;
+}
+
 void st_end(uint64_t bytes_sent)
 {
     if (!g_rec.recording) {
         return;
     }
-    g_rec.total = sat32(g_rec.last - g_rec.start);
+    g_rec.total = sat32((g_rec.last - g_rec.start) + g_rec.added);
     g_rec.sent = sat32(bytes_sent);
     g_rec.recording = 0;
 }
@@ -145,7 +155,7 @@ void st_ring_clear(void)
     g_ring_n = 0;
 }
 
-void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t convert, int torn)
+void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t convert, uint32_t encode, int torn)
 {
     StEnt *e = &g_ring[g_ring_n % ST_RING];
     memset(e, 0, sizeof *e);
@@ -153,6 +163,7 @@ void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t conve
     e->bytes = bytes;
     e->t[0] = capture;
     e->t[1] = convert;
+    e->t[2] = encode;
     g_ring_n++;
 }
 

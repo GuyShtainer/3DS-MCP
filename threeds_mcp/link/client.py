@@ -652,7 +652,7 @@ class LinkClient:
             self._raise_console_error(first)
         if first.type != frames.T_OK:
             raise self._violation(f"expected OK after SHOT, got type {first.type:#x}")
-        headers = self._parse_headers(first.payload, screens, jpeg=fmt == 1)
+        headers = self._parse_headers(first.payload, screens, jpeg=fmt == 1, scale=scale)
         got = {h.screen for h in headers}
         for bit, screen in ((frames.SCREEN_TOP, 0), (frames.SCREEN_BOTTOM, 1)):
             if screens & bit and screen not in got:  # screen 2 (right eye) may be absent in 2D
@@ -667,7 +667,7 @@ class LinkClient:
         )
         return result
 
-    def _parse_headers(self, payload: bytes, screens: int, jpeg: bool = False) -> list[ImageHeader]:
+    def _parse_headers(self, payload: bytes, screens: int, jpeg: bool = False, scale: int = 1) -> list[ImageHeader]:
         """Image headers of a SHOT OK (the count is length / 21), each checked against what was asked for."""
         if len(payload) == 0 or len(payload) % frames.IMAGE_HEADER_LEN != 0:
             raise self._violation("SHOT OK is not a whole number of image headers")
@@ -692,6 +692,7 @@ class LinkClient:
                     or header.stride != 0
                     or not 1 <= header.length <= JPEG_MAX_BYTES
                     or header.pixels not in (240, 120)
+                    or bool(header.flags & frames.IMAGE_FLAG_HALF) != (scale == 2)  # HALF must match the scale asked
                     or header.lines not in LINE_COUNTS + tuple(n // 2 for n in LINE_COUNTS)
                 ):
                     raise self._violation("an image header breaks the rules of PROTOCOL.md section 9")

@@ -57,7 +57,7 @@ def test_status_lengths_that_raise(length):
 
 
 def test_each_not_read_value_is_none_and_unread():
-    status = frames.decode_status(status_payload(tail={"stream": 0xFF}))  # every other field is "not read"
+    status = frames.decode_status(status_payload(tail={"enc_core": 0xFF}))  # every other field is "not read"
     for name, *_ in frames.STATUS_FIELDS:
         if name == "staged_sha4":
             assert name in status.carried and getattr(status, name) is None

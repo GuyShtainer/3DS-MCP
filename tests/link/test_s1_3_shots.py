@@ -177,6 +177,42 @@ def test_driver_burst_prints_press_nothing_then_burst_sent(fake, tmp_path, capsy
     assert text.index("press nothing until the burst is sent") < text.index("burst sent")
 
 
+def test_driver_jpeg_at_every_quality_and_scale_2_against_the_fake(fake, tmp_path, capsys):
+    """F1: the driver takes the JPEG SHOT at each quality (and scale 2 once); the CSV names format, quality, scale and each
+    screen's header length, which is the real JPEG length, and TOO_BIG is a failed row with no step-down."""
+    import csv
+
+    console = fake("--fmt", "2", "--jpeg")
+    control, _bulk = connectors(console.port)
+    worked = 0
+    for quality in range(4):
+        out = tmp_path / f"q{quality}"
+        shots.main(["shots", "1", "--out", str(out), "--format", "jpeg", "--quality", str(quality), "--timing"], connect=control)
+        rows = list(csv.DictReader((out / "timing.csv").read_text().splitlines()))
+        assert len(rows) == 1, rows
+        assert (rows[0]["format"], rows[0]["quality"], rows[0]["scale"]) == ("jpeg", str(quality), "1")
+        text = capsys.readouterr().out
+        assert f"format=jpeg quality={quality} scale=1" in text
+        if rows[0]["error"]:  # the best quality may not fit the 65,512-byte cap: a printed TOO_BIG, not a retry
+            assert "TOO_BIG" in rows[0]["error"] and rows[0]["header_lens"] == ""
+            continue
+        worked += 1
+        lens = dict(part.split(":") for part in rows[0]["header_lens"].split("|"))
+        assert set(lens) == {"top", "bottom"} and all(1 <= int(v) <= 65512 for v in lens.values())
+    assert worked >= 1
+    out = tmp_path / "half"
+    shots.main(["shots", "1", "--out", str(out), "--format", "jpeg", "--quality", "1", "--scale", "2", "--timing"], connect=control)
+    row = next(csv.DictReader((out / "timing.csv").read_text().splitlines()))
+    assert (row["format"], row["quality"], row["scale"], row["error"]) == ("jpeg", "1", "2", "")
+    capsys.readouterr()
+    small = fake("--fmt", "2", "--jpeg", "--jpeg-cap", "300")
+    out = tmp_path / "big"
+    shots.main(["shots", "1", "--out", str(out), "--format", "jpeg", "--quality", "3", "--timing"], connect=connectors(small.port)[0])
+    text = capsys.readouterr().out
+    row = next(csv.DictReader((out / "timing.csv").read_text().splitlines()))
+    assert "TOO_BIG" in text and "TOO_BIG" in row["error"] and row["quality"] == "3"
+
+
 def _selftest_scenario(payload: bytes, *, digest: bytes | None = None, total: int | None = None, err: bool = False):
     import hashlib as _h
 

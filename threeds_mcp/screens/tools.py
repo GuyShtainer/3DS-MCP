@@ -201,14 +201,22 @@ def build_screen_specs(
             wanted |= SCREEN_RIGHT_EYE
 
         jpeg_notes: list[str] = []
+        jpeg_done: list[int] = []  # the quality that succeeded (empty: the shot was raw)
 
         def run() -> link_client.ShotResult:
+            end = time.monotonic() + link_client.SHOT_DEADLINE_S  # one deadline for the whole retry chain
+
+            def left() -> float:
+                return max(end - time.monotonic(), 0.1)
+
             with link_client.LinkClient(target.host, target.port, target.key) as link:
                 if jpeg:
                     quality = JPEG_QUALITY
-                    while True:  # TOO_BIG: one quality lower, down to 0; LOW_MEMORY (or still too big): the raw shot
+                    while True:  # TOO_BIG: one quality lower, down to 0; LOW_MEMORY, BUSY (or still too big): the raw shot
                         try:
-                            return link.shot(wanted, fmt=1, quality=quality)
+                            got = link.shot(wanted, fmt=1, quality=quality, deadline_s=left())
+                            jpeg_done.append(quality)
+                            return got
                         except link_client.ConsoleError as exc:
                             if exc.name == "TOO_BIG" and quality > 0:
                                 quality -= 1
@@ -217,8 +225,11 @@ def build_screen_specs(
                             if exc.name in ("TOO_BIG", "LOW_MEMORY"):
                                 jpeg_notes.append(f"JPEG refused ({exc.name}); raw shot instead")
                                 break
+                            if exc.name == "BUSY":
+                                jpeg_notes.append(f"JPEG busy (detail {exc.detail}); raw shot instead")
+                                break
                             raise
-                return link.shot(wanted)
+                return link.shot(wanted, deadline_s=left())
 
         try:
             shot = await anyio.to_thread.run_sync(run)
@@ -256,6 +267,7 @@ def build_screen_specs(
             note="; ".join(notes), stem=_stamp(console), provider="link", pixels=dict(shot.pixels),
             slider_up="top_right" in shot.pixels, right_eye_may_exist=may_exist,
             split_gap_ms=shot.split_gap_ms, held_at_take=shot.held_at_take,
+            jpeg_quality=jpeg_done[0] if jpeg_done else None,
         )  # fmt: skip
 
     async def n3ds_screenshot(
@@ -340,6 +352,7 @@ def build_screen_specs(
             "right_eye_may_exist": result.right_eye_may_exist,
             "split_gap_ms": result.split_gap_ms,
             "held_at_take": result.held_at_take,
+            "jpeg_quality": result.jpeg_quality,
             "closed_check": result.provider,
             "left_on_sd": result.left_on_sd,
         }

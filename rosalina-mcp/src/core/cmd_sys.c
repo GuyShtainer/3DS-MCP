@@ -43,6 +43,17 @@ static uint32_t timer_left(int on, uint32_t until_ms, uint32_t now, uint32_t max
     return (uint32_t)left;
 }
 
+/* Bytes 94..119 (cmd.h table): the fields no slice fills yet at "not read", the ini's two bytes, the encoder core. */
+static void status_tail(const CmdCtx *c, uint8_t *t)
+{
+    int core = c->enc_core;
+    memset(t, 0xFF, CMD_STATUS_LEN - 94u); /* 94 title, 102 MHz, 104 headroom, 110..113, 118: all "not read" */
+    t[108 - 94] = c->perm_bits;
+    t[109 - 94] = c->delete_setting;
+    memset(t + (114 - 94), 0, 4u); /* the staged SHA-256: all zero unless 113 is 1 */
+    t[119 - 94] = (core == 1 || core == 3) ? (uint8_t)core : 0xFFu;
+}
+
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
 {
     uint8_t out[CMD_STATUS_LEN];
@@ -113,6 +124,7 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     wr_u32(out + 82, tm[0]);
     wr_u32(out + 86, tm[1]);
     wr_u32(out + 90, tm[2]);
+    status_tail(c, out + 94);
     return (session_ok(s, out, sizeof out) != 0) ? 1 : 0;
 }
 

@@ -327,6 +327,7 @@ static void pump_all(void)
             close_conn(i);
     if (c->stream != NULL)
     {
+        /* N3: sess, tx_sess and note_sess are read without plat_lock on purpose: only mcp_net (this thread) ever writes them. */
         Session *ss = c->stream->sess;
         if (ss == NULL)
             ss = (c->stream->tx_sess != NULL) ? c->stream->tx_sess : c->stream->note_sess;
@@ -354,14 +355,21 @@ static void nap(u32 ms)
 
 static void teardown(void)
 {
+    int enc_busy;
     close_all_conns();
-    McpStream_Detach(McpWork_Cmd());
+    enc_busy = McpStream_Detach(McpWork_Cmd());
     close_fd(&g_listen);
     if (g_soc)
         (void)miniSocExit();
     g_soc = false;
     McpMain_SetClientCount(0);
-    McpMem_GiveAll();
+    if (enc_busy)
+    {
+        McpBoot_Log("enc_busy_teardown", 0, false); /* the encoder gives the stream output and the shot arena back itself */
+        McpMem_GiveAllBut(MCP_ARENA_STREAM_OUT, MCP_ARENA_SHOT);
+    }
+    else
+        McpMem_GiveAll();
 }
 
 /* The page's "low memory (an applet may be open)" line (PLAN 2.4) lasts while free SYSTEM is under the floor. This thread

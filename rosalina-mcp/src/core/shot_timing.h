@@ -62,6 +62,7 @@ void shot_levers_set(uint8_t mask); /* ignores bits above LEVER_MASK */
 void st_begin(unsigned screens);       /* reset the record and start the clock */
 void st_mode(uint8_t mode);            /* ShotMode of this shot */
 void st_mark(StPhase p);
+void st_add(StPhase p, uint64_t ticks); /* add a measured span to a phase (and to the total); the clock is not touched */
 void st_end(uint64_t bytes_sent);      /* stop recording */
 int st_recording(void);
 void st_send_call(uint32_t ticks, size_t n);
@@ -71,7 +72,7 @@ void st_held(uint32_t bytes);          /* bytes held in all arenas right after t
 void st_opt(unsigned which, int32_t code); /* 0 TCP_NODELAY, 1 SO_SNDBUF */
 void st_ring_clear(void);
 /* Add a frame's entry (st_ring_add then adds the send side by seq). */
-void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t convert, int torn);
+void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t convert, uint32_t encode, int torn);
 void st_ring_add(uint32_t seq, uint32_t hash, uint32_t send); /* adds to the entry named seq if still in the ring */
 size_t st_serialize(uint8_t *out, size_t cap); /* bytes written, 0 when cap is too small */
 uint32_t st_total(void);
@@ -81,6 +82,7 @@ uint32_t st_ring_count(void);
 static inline void st_begin(unsigned screens) { (void)screens; }
 static inline void st_mode(uint8_t mode) { (void)mode; }
 static inline void st_mark(StPhase p) { (void)p; }
+static inline void st_add(StPhase p, uint64_t ticks) { (void)p; (void)ticks; }
 static inline void st_end(uint64_t bytes_sent) { (void)bytes_sent; }
 static inline int st_recording(void) { return 0; }
 static inline void st_send_call(uint32_t ticks, size_t n) { (void)ticks; (void)n; }
@@ -89,9 +91,9 @@ static inline void st_gap(uint32_t ticks) { (void)ticks; }
 static inline void st_held(uint32_t bytes) { (void)bytes; }
 static inline void st_opt(unsigned which, int32_t code) { (void)which; (void)code; }
 static inline void st_ring_clear(void) {}
-static inline void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t convert, int torn)
+static inline void st_ring_push(uint32_t seq, uint32_t bytes, uint32_t capture, uint32_t convert, uint32_t encode, int torn)
 {
-    (void)seq; (void)bytes; (void)capture; (void)convert; (void)torn;
+    (void)seq; (void)bytes; (void)capture; (void)convert; (void)encode; (void)torn;
 }
 static inline void st_ring_add(uint32_t seq, uint32_t hash, uint32_t send) { (void)seq; (void)hash; (void)send; }
 #endif

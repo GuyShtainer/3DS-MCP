@@ -12,6 +12,7 @@
 #include "testmac.h"
 #include "../src/core/cmd_stream.h"
 #include "../src/core/sha256.h"
+#include "../src/core/shot_timing.h"
 
 static int g_failed;
 static unsigned long g_checks;
@@ -294,7 +295,12 @@ static void test_refusals(void)
            "posted: nothing sent yet, HOLD_SEND counted, the output arena held");
     expect(ping_ok(), "a PING is answered while the encode is pending");
     post(1, 0, 1, 0, r);
-    expect(!r->closed && r->err == MCP_E_BUSY && r->detail == SHOT_BUSY_JPEG, "a second JPEG SHOT: BUSY 2");
+    expect(!r->closed && r->err == MCP_E_BUSY && r->detail == CMD_T_SHOT,
+           "a second JPEG SHOT on the same connection: BUSY from the one-command rule (F4; detail = the command type)");
+    g_c.sjpeg.sess_serial = 0u; /* as if another connection owned the job: the SHOT's own test answers BUSY 2 */
+    post(1, 0, 1, 0, r);
+    expect(!r->closed && r->err == MCP_E_BUSY && r->detail == SHOT_BUSY_JPEG, "a JPEG SHOT while another connection's is pending: BUSY 2");
+    g_c.sjpeg.sess_serial = g_s.serial;
     /* STREAM_START is refused BUSY by do_start's own test of sjpeg.state (it runs on the stream role, which this control
      * session is not; the stream-side refusal is covered by test_stream's busy cases) */
     memset(r, 0, sizeof *r);
@@ -335,7 +341,9 @@ static void test_too_big(void)
            "two noise screens at best overflow 65,512 B: TOO_BIG, one ERR frame, nothing sent before it");
     expect(ping_ok(), "the session is still open after TOO_BIG");
     jshot(1, 0, 2, 0, r);
-    expect(r->err == 0 || r->err == MCP_E_TOO_BIG, "a smaller ask can be tried on the same session");
+    expect(r->err == 0 && r->nscreens == 1u && r->hdr[0].bytes > 100u && r->hdr[0].bytes <= STREAM_PAYLOAD_MAX &&
+               jpeg_ok(r->data, r->hdr[0].bytes) && arenas_back(),
+           "a smaller ask (one screen, quality 0, half) on the same session is OK within the cap");
     world();
     g_st.payload_cap = 2000u; /* a pattern picture that does not fit 2,000 bytes */
     jshot(3, 3, 1, 0, r);
@@ -398,6 +406,20 @@ static void test_deadline_running(void)
     expect(r->err == 0 && r->ends == 1, "a SHOT afterwards works");
 }
 
+static int g_hook_gone;
+static unsigned g_gone_state;
+static int g_gone_abort;
+static void hook_gone_midway(unsigned long idx)
+{
+    (void)idx;
+    g_hook_n++;
+    if (g_hook_n == 3u && g_hook_gone) {
+        g_gone_state = g_c.sjpeg.state;
+        cmd_session_gone(&g_s); /* the connection ends while mcp_enc is inside its encode */
+        g_gone_abort = g_c.sjpeg.abort;
+    }
+}
+
 static void test_gone(void)
 {
     Res *r = &g_r;
@@ -406,17 +428,104 @@ static void test_gone(void)
     expect(g_c.sjpeg.state == SJ_POSTED, "posted");
     cmd_session_gone(&g_s);
     expect(arenas_back(), "session gone while pending: arenas back, HOLD_SEND cleared");
+    /* F6 (S2): gone while the encoder really runs (strip mode: the hook fires inside the encode). The state is RUNNING because
+     * shot_jpeg_encode put it there; when it returns, the arenas are back with no pump and no sweep. */
     world();
     px.arena_fail = 3;
     g_hook_n = 0;
+    g_hook_gone = 1;
+    px.hook = hook_gone_midway;
     post(1, 0, 1, 0, r);
-    /* gone while the encoder runs: abort is raised, the arenas return when it lets go */
-    g_c.sjpeg.state = SJ_RUNNING;
-    cmd_session_gone(&g_s);
-    expect(g_c.sjpeg.abort && g_arena_used == 1, "session gone while encoding: abort, arena held until the encoder lets go");
-    g_c.sjpeg.state = SJ_DONE;
+    expect(r->err == 0 && g_c.sjpeg.state == SJ_POSTED, "posted");
+    (void)shot_jpeg_encode(&g_c);
+    px.hook = NULL;
+    g_hook_gone = 0;
+    expect(g_gone_state == SJ_RUNNING && g_gone_abort, "the session went while the state was RUNNING: abort raised");
+    expect(arenas_back(), "the encoder gave both arenas back itself: no pump, no sweep, send_active 0");
+    take_reply(r);
+    expect(r->nframes == 0, "nothing was sent to the gone session");
+    /* S1: a job left DONE with abort (the deadline fired while it ran) is not quiet until one sweep */
+    world();
+    px.arena_fail = 3;
+    g_hook_n = 0;
+    g_hook_deadline = 1;
+    px.hook = hook_deadline_midway;
+    post(1, 0, 1, 0, r);
+    (void)shot_jpeg_encode(&g_c);
+    px.hook = NULL;
+    g_hook_deadline = 0;
+    expect(!shot_jpeg_quiesced(&g_c), "DONE with abort: not quiet before the sweep");
     shot_jpeg_pump(&g_c, NULL);
-    expect(arenas_back(), "the sweep frees it");
+    expect(shot_jpeg_quiesced(&g_c) && arenas_back(), "one sweep: quiet, arenas back (what McpStream_Detach loops on)");
+}
+
+/* F2: the console-side record of a JPEG SHOT (selftest builds): mode follows the rung, the encode phase is real, the phases
+ * add up to the total. */
+static void test_record(void)
+{
+    Res *r = &g_r;
+    unsigned long sum;
+    long diff;
+    unsigned p;
+    world();
+    jshot(3, 1, 1, 0, r);
+    expect(r->err == 0 && r->nscreens == 2u, "two screens");
+    sum = 0;
+    for (p = 0; p < ST_PHASES; p++) {
+        sum += st_phase((StPhase)p);
+    }
+    diff = (long)sum - (long)st_total();
+    expect(st_phase(ST_ENCODE) > 0u && st_phase(ST_COPY) > 0u && st_phase(ST_ARENA) > 0u && st_phase(ST_SEND) > 0u,
+           "the record has arena, copy, encode and send phases");
+    expect(st_total() > 0u && diff >= -1 && diff <= 1, "the phases add up to the total");
+    expect(!st_recording(), "the record is closed after the END");
+    world();
+    jshot(3, 1, 1, 0, r);
+    {
+        uint8_t ser[ST_SER_MAX];
+        expect(st_serialize(ser, sizeof ser) != 0u && ser[1] == SHOT_WHOLE && ser[3] == 2u, "whole rung: mode WHOLE, two screens");
+    }
+    world();
+    px.arena_fail = 3;
+    jshot(3, 1, 1, 0, r);
+    {
+        uint8_t ser[ST_SER_MAX];
+        expect(st_serialize(ser, sizeof ser) != 0u && ser[1] == SHOT_STRIP && st_phase(ST_ENCODE) > 0u,
+               "strip rung: mode STRIP, encode phase real");
+    }
+    world_3d();
+    px.arena_fail = 1;
+    jshot(7, 1, 1, 0, r);
+    {
+        uint8_t ser[ST_SER_MAX];
+        expect(r->err == 0 && st_serialize(ser, sizeof ser) != 0u && ser[1] == SHOT_SPLIT && ser[3] == 3u && st_phase(ST_COPY) > 0u,
+               "pair rung: mode SPLIT, three screens");
+    }
+}
+
+/* F4 (S4): while a JPEG SHOT is pending, a raw SHOT is refused BUSY (the one-command rule), a PING is answered at once, and the
+ * JPEG's reply comes first. */
+static void test_outstanding(void)
+{
+    Res *r = &g_r;
+    uint8_t req[4] = { 1, 0, 0, 0 }; /* a raw SHOT of the top screen */
+    int closed = 0;
+    size_t w;
+    RFrame f[2];
+    world();
+    post(3, 1, 1, 0, r);
+    expect(r->err == 0 && g_c.sjpeg.state == SJ_POSTED && cmd_outstanding(&g_s), "a pending JPEG SHOT is outstanding");
+    expect(ping_ok(), "a PING is answered at once");
+    expect(mac_feed(&g_m, g_s.conn, CMD_T_SHOT, 0, req, 4) == 0, "feed a raw SHOT");
+    w = pump_drain(&g_s, &closed, g_wire, sizeof g_wire);
+    expect(mac_parse(&g_m, g_wire, w, f, 2) == 1 && f[0].h.type == PT_ERR && rd_u16(f[0].p) == MCP_E_BUSY && !closed,
+           "a raw SHOT meanwhile: ERR BUSY, the connection stays");
+    memset(r, 0, sizeof *r);
+    finish(r);
+    expect(r->err == 0 && r->nscreens == 2u && r->ends == 1 && r->hdr[0].format == 16u && !cmd_outstanding(&g_s) && arenas_back(),
+           "the JPEG's own reply came first and in full; nothing is outstanding after");
+    jshot(1, 0, 1, 0, r);
+    expect(r->err == 0 && r->ends == 1, "the next command works");
 }
 
 static void test_eyes(void)
@@ -525,6 +634,8 @@ int main(void)
     test_deadline();
     test_deadline_running();
     test_gone();
+    test_record();
+    test_outstanding();
     test_eyes();
     test_torn();
     printf("test_shot_jpeg: %lu checks, %d failed\n", g_checks, g_failed);

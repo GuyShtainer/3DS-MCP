@@ -659,9 +659,12 @@ static int do_encode(StreamCtx *st, const EncSnap *sn, uint32_t t0)
     int changed;
     int rc = build_geoms(e.screens, g, &n);
     uint32_t used;
+    uint64_t tk0;
+    uint64_t tk1;
     if (rc != 0) {
         return rc;
     }
+    tk0 = plat_ticks();
     changed = !sn->last_valid;
     for (i = 0; i < n; i++) {
         PlatFbRegs after;
@@ -680,6 +683,9 @@ static int do_encode(StreamCtx *st, const EncSnap *sn, uint32_t t0)
             return ENC_NOTHING;
         }
     }
+    tk1 = plat_ticks();
+    st->cand_cap_tk = (uint32_t)(tk1 - tk0);
+    st->cand_enc_tk = 0u;
     key |= (uint32_t)e.quality << 4;
     key |= (uint32_t)e.half << 6;
     if (key != sn->last_key) {
@@ -716,6 +722,7 @@ static int do_encode(StreamCtx *st, const EncSnap *sn, uint32_t t0)
         used += len;
     }
     st->payload_len = used;
+    st->cand_enc_tk = (uint32_t)(plat_ticks() - tk1);
     for (i = 0; i < 3u; i++) {
         st->cand_crc[i] = crc[i];
     }
@@ -907,6 +914,8 @@ static Adv tx_advance(StreamCtx *st, Session *s, uint32_t stall_ms)
         st->tx_progress_ms = now;
         if (first) {
             s->tx.next++;
+            /* the seq is consumed: one ring entry per seq, never for a refused frame (the entry is pushed here, not before) */
+            st_ring_push(st->tx_seq, st->tx_total - PROTO_HEADER_LEN - PROTO_TAG_LEN, st->cand_cap_tk, 0u, st->cand_enc_tk, 0);
         }
     }
     if (st->tx_off == st->tx_total) {
@@ -928,6 +937,7 @@ static int tx_conclude(struct CmdCtx *c, Adv res)
     uint8_t *give = NULL;
     int closing = (res == ADV_CLOSE || res == ADV_DROP_CLOSE);
     uint32_t now;
+    uint32_t send_tk = (uint32_t)(plat_ticks() - st->tx_t0_tk); /* ticks, taken before the lock (plat_ticks is not for under it) */
     plat_lock();
     now = plat_now_ms();
     st->tx_busy = 0u;
@@ -962,7 +972,7 @@ static int tx_conclude(struct CmdCtx *c, Adv res)
         st->refusing = 0u;
         st->last_emit_ms = now;
         st->send_ms = (uint32_t)(now - st->tx_t0);
-        st_ring_add(st->tx_seq, 0u, st->send_ms);
+        st_ring_add(st->tx_seq, 0u, send_tk);
         if (st->tx_kind == STREAM_KIND_REAL) {
             unsigned i;
             for (i = 0; i < 3u; i++) {
@@ -1040,6 +1050,7 @@ int stream_pump(struct CmdCtx *c, Session *s)
     uint8_t kind;
     uint8_t *out;
     uint32_t t0;
+    uint64_t tk0;
     ProtoHeader h;
     if (c == NULL || c->stream == NULL || s == NULL) {
         return 0;
@@ -1080,6 +1091,7 @@ int stream_pump(struct CmdCtx *c, Session *s)
     plat_unlock();
 
     t0 = plat_now_ms(); /* before the tag: the HMAC over up to 64 KB counts in send_ms (S8) */
+    tk0 = plat_ticks();
     if ((uint32_t)(now - st->ready_ms) > st->tune.stale_ms || (kind == STREAM_KIND_SAME && !st->have_real)) {
         return tx_conclude(c, ADV_DROP); /* PLAN 5.6: nothing older than 2 s goes out as if it were current */
     }
@@ -1105,7 +1117,7 @@ int stream_pump(struct CmdCtx *c, Session *s)
     st->tx_seq = seq;
     st->tx_kind = kind;
     st->tx_t0 = t0;
-    st_ring_push(seq, len, st->enc_ms, 0u, 0); /* the per-frame timing ring: every real and same frame (selftest builds) */
+    st->tx_t0_tk = tk0;
     return tx_conclude(c, tx_advance(st, s, st->tune.send_stall_ms));
 }
 

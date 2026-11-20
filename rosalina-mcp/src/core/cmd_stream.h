@@ -194,6 +194,9 @@ typedef struct StreamCtx {
     uint32_t err_since_ms;
     uint32_t enc_ms;
     uint32_t send_ms;
+    uint32_t cand_cap_tk;                 /* the READY frame's capture (the CRC pass) and encode, in ticks: the timing ring's t[0], t[2] */
+    uint32_t cand_enc_tk;
+    uint64_t tx_t0_tk;                    /* ticks at tx_t0: the ring's send time is in ticks too */
     uint32_t drops;                       /* since the last ladder step */
     uint32_t cand_crc[3];                 /* of the READY real frame; committed to last_crc when it is sent */
     uint32_t last_crc[3];

@@ -81,9 +81,11 @@ CmdCtx *McpWork_Cmd(void);
 /* ---- mcp_net.c ---- */
 void McpEnc_ThreadMain(void);
 void McpStream_StartThread(void);      /* mcp_enc: core 3 first, core 1 when that is refused */
-void McpStream_Attach(struct CmdCtx *c); /* start_link: after cmd_init */
-void McpStream_Detach(struct CmdCtx *c); /* mcp_net teardown: stop, wait until nothing is in the stream or a JPEG shot */
-int McpStream_Core(void);              /* the core mcp_enc runs on (-1 = not started); the STATUS table has no byte for it */
+int McpStream_WaitIdle(void);          /* start_link, before it wipes the command layer: wait (2 s) for mcp_enc to leave its pass; 1 = idle */
+int McpStream_Attach(struct CmdCtx *c); /* start_link: after cmd_init; 0, or -1 when mcp_enc is still busy (nothing was touched) */
+int McpStream_Detach(struct CmdCtx *c); /* mcp_net teardown: stop, wait (2 s) for mcp_enc and the arenas; 1 = the encoder is still busy */
+int McpStream_Core(void);              /* the core mcp_enc runs on (-1 = not running); STATUS byte 119 via CmdCtx.enc_core */
+Result McpStream_Join(s64 timeout_ns); /* pre-term: wait for mcp_enc to end */
 void McpNet_ThreadMain(void);
 Result McpNet_Start(u32 port);
 void McpNet_Wake(void);
@@ -106,6 +108,7 @@ bool McpMem_SocFloorOk(void); /* free SYSTEM >= floor + socket block (or the blo
 void *McpMem_Take(unsigned which, u32 bytes); /* NULL when refused */
 void McpMem_Give(unsigned which);
 void McpMem_GiveAll(void);
+void McpMem_GiveAllBut(unsigned a, unsigned b); /* teardown with mcp_enc still busy: leave arenas a and b to it */
 void McpMem_SetHeldCap(u32 bytes); /* 0 = no cap beyond the floor; counts every arena, the debug hold and the shot included */
 u32 McpMem_HeldTotal(void);        /* bytes held in all arenas, whole 4096-byte pages: CmdCtx.held_total */
 /* CmdCtx.burst_take / burst_give: the burst arena at its own address (VA 0x0E800000), or the shot arena up to

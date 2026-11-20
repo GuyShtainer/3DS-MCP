@@ -435,7 +435,15 @@ static void test_status94(void)
     world(1);
     plat_mem_set_space(12345u, 99999u);
     expect(open_role(0, MCP_ROLE_CONTROL) == 0, "M1c-1: control");
-    expect(CMD_STATUS_LEN == 94u, "CMD_STATUS_LEN is 94");
+    expect(CMD_STATUS_LEN == 120u, "CMD_STATUS_LEN is 120 (the whole table of PROTOCOL 8.1, v3.6)");
+    expect(status94(&p) && p[119] == 0xFFu, "byte 119 (encoder core) is not read while no hook reports a core");
+    g_c.enc_core = 3;
+    expect(status94(&p) && p[119] == 3u, "byte 119 is 3 when mcp_enc runs on core 3");
+    g_c.enc_core = 1;
+    expect(status94(&p) && p[119] == 1u, "byte 119 is 1 on the fallback core");
+    g_c.enc_core = -1;
+    expect(status94(&p) && p[119] == 0xFFu, "byte 119 is 0xFF when the encoder is not running");
+    g_c.enc_core = 0;
     expect(status94(&p) && p[72] == 0xFFu && p[73] == 0xFFu && rd_u64(p + 74) == SD_NR && rd_u32(p + 82) == 0u &&
                rd_u32(p + 86) == 0u && rd_u32(p + 90) == 0u && status_in_values(p),
            "before the first poll: 72, 73 and 74 are not read, the timers 0");

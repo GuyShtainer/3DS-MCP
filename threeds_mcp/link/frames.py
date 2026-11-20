@@ -102,7 +102,7 @@ FORMAT_JPEG = 16
 # Pixel formats (PROTOCOL.md section 9)
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
 STATUS_MIN_LEN = 72  # bytes 0 to 71: what every console sends (PROTOCOL.md 8.1)
-STATUS_TABLE_LEN = 119  # the whole table of PROTOCOL.md 8.1; bytes past it are ignored
+STATUS_TABLE_LEN = 120  # the whole table of PROTOCOL.md 8.1; bytes past it are ignored
 STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
 DELETE_SETTINGS = ("off", "own", "any")  # byte 109: 0, 1, 2
 LOW_MEMORY_TEXT = "low memory (an applet may be open)"
@@ -137,6 +137,7 @@ STATUS_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ..
     ("staged_update", 113, "B", _U8, _in(0, 1)),
     ("staged_sha4", 114, "4s", None, lambda v: True),
     ("stream", 118, "B", _U8, _in(0, 1)),
+    ("enc_core", 119, "B", _U8, _in(1, 3)),  # M8b-2 fix: the core mcp_enc runs on (3, or 1 as the fallback)
 )  # fmt: skip
 STATUS_FIELD_ENDS = frozenset(off + struct.calcsize("<" + code) for _, off, code, _, _ in STATUS_FIELDS)
 
@@ -605,6 +606,7 @@ class Status:
     staged_update: bool | None = None
     staged_sha4: bytes | None = None
     stream: bool | None = None
+    enc_core: int | None = None  # 3, or 1 (the fallback); None while the encoder thread is not running
     carried: frozenset[str] = frozenset()  # fields the payload holds whole
     unread: frozenset[str] = frozenset()  # carried fields that hold their "not read" value
     anomalies: tuple[str, ...] = ()  # carried fields out of range (R-S4): decoded as not read, named here
@@ -618,7 +620,7 @@ class Status:
 
 def decode_status(payload: bytes) -> Status:
     """Parse a STATUS payload: 72 bytes or more, PROTOCOL.md 8.1. Under 72 bytes, or a length that ends inside a field, is a
-    ``FrameError``; bytes past 119 are ignored. Bytes 0 to 71 are strict. For each field of bytes 72 to 118 that the payload
+    ``FrameError``; bytes past 120 are ignored. Bytes 0 to 71 are strict. For each field of bytes 72 to 119 that the payload
     holds whole: the "not read" value gives None (and the name goes in ``unread``); a value outside the field's range gives
     None and a name in ``anomalies`` (R-S4: one odd glue reading must not take the link down)."""
     n = len(payload)

@@ -29,6 +29,7 @@
  *     --jpeg                 the JPEG SHOT (capability bit 9) without the stream (--stream has both)
  *     --jpeg-cap <bytes>     the JPEG output holds at most this many bytes (a smaller cap makes a high quality answer TOO_BIG)
  *     --jpeg-lowmem          the 64 KB output arena is always refused: every JPEG SHOT answers LOW_MEMORY
+ *     --jpeg-busy <n>        every JPEG SHOT answers BUSY with detail n (1: a stream holds the encoder, 2: another JPEG SHOT is pending)
  *     --arena-refuse <n>     the first n snapshot-arena takes of each SHOT are refused (1: the eyes as a pair, 3: strip)
  *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
  *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
@@ -84,6 +85,7 @@ typedef struct {
     int jpeg;              /* M8b-2: the JPEG SHOT exists (capability bit 9); --stream implies it */
     unsigned jpeg_cap;     /* payload cap of the JPEG output (0 = the stream's 65,512) */
     int jpeg_lowmem;       /* the output arena is refused */
+    int jpeg_busy;         /* every JPEG SHOT answers BUSY with this detail (1 or 2; 0 = off) */
     int arena_refuse;      /* snapshot-arena takes refused at the start of every SHOT */
     long stream_still;     /* the picture stops moving after this many changes (-1 = never) */
     long stream_stall;     /* the stream peer stops reading after this many frames (-1 = never) */
@@ -238,6 +240,9 @@ static int parse_opts(int argc, char **argv, Opts *o)
         } else if (strcmp(a, "--jpeg-cap") == 0) {
             o->jpeg_cap = (unsigned)strtoul(v, NULL, 10);
             i++;
+        } else if (strcmp(a, "--jpeg-busy") == 0) {
+            o->jpeg_busy = (int)strtol(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--arena-refuse") == 0) {
             o->arena_refuse = (int)strtol(v, NULL, 10);
             i++;
@@ -384,6 +389,11 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
         g_stream.inject_enc_ms = o->stream_load;
         if (o->jpeg_cap != 0u && o->jpeg_cap < g_stream.payload_cap) {
             g_stream.payload_cap = o->jpeg_cap;
+        }
+        if (o->jpeg_busy == 1) {
+            g_stream.abort = 1u; /* the stream "has not let go yet": the JPEG SHOT answers BUSY 1 */
+        } else if (o->jpeg_busy == 2) {
+            g_cmd.sjpeg.abort = 1u; /* an abandoned JPEG SHOT "not yet freed": BUSY 2 */
         }
         g_cmd.stream = &g_stream;
         g_cmd.caps_extra = (o->stream ? (1u << 10) : 0u) | (1u << 9);

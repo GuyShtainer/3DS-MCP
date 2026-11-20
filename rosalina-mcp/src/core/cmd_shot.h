@@ -107,11 +107,19 @@ typedef struct ShotJpeg {
     uint8_t quality;
     uint8_t half;
     uint8_t rung;     /* ShotRung of the snapshot: WHOLE, PAIR, SINGLE, or STRIP (no snapshot arena) */
-    uint8_t groups_done;
     struct Session *sess;
+    uint32_t sess_serial; /* Session.serial of sess, so cmd_outstanding never reads through the pointer */
     uint8_t *out;     /* the 64 KB output arena (JPEG bytes from offset 0) */
     uint8_t *snap;    /* the snapshot arena, or NULL */
     uint32_t t0_ms;
+    /* console-side timing (F2): ticks, written by mcp_net before the post and by mcp_enc only while RUNNING; mcp_net reads
+     * them only after DONE, under the lock. mcp_enc never calls st_*. */
+    uint64_t tk_snap0;   /* before the first snapshot */
+    uint64_t tk_snap_n;  /* after the last snapshot */
+    uint64_t tk_copy;    /* all snapshot time added up (a split shot copies later groups between encodes) */
+    uint64_t tk_arena;   /* taking the two arenas */
+    uint64_t tk_enc[3];  /* each screen's encode */
+    uint32_t held;       /* bytes held in all arenas right after the shot took its own */
     int err;          /* MCP_E_ code of a failed encode, 0 = ok */
     uint32_t total;   /* JPEG bytes in out */
     uint32_t lens[3];
