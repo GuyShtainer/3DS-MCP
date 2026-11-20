@@ -117,6 +117,10 @@ static int outstanding_locked(const CmdCtx *c, uint32_t serial)
             return 1;
         }
     }
+    /* F4: a JPEG SHOT replies later, from shot_jpeg_pump: until its OK or ERR is out it is outstanding on its connection. */
+    if (c->sjpeg.state != SJ_IDLE && c->sjpeg.sess != NULL && c->sjpeg.sess_serial == serial && !c->sjpeg.replied) {
+        return 1;
+    }
     return 0;
 }
 

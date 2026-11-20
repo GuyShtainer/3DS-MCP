@@ -199,6 +199,8 @@ class RouteTable:
             }  # fmt: skip
             if s.low_memory is not None:
                 data["console"]["low_memory"] = s.low_memory
+            if s.enc_core is not None:
+                data["console"]["encoder"] = "encoder core 3" if s.enc_core == 3 else "encoder core 1 (fallback)"
             data["not_reported_yet"] = not_reported_yet(s)
             data["console"].update({name: _shown(getattr(s, name)) for name in sorted(s.carried - STATUS_DATA_HIDDEN - {"module_headroom"})
                                     if name not in s.unread})  # headroom: once, top level only  # fmt: skip

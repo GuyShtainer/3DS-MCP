@@ -30,6 +30,7 @@ def _result(fill: int, flags: int = 0) -> link_client.ShotResult:
 class StubLink:
     def __init__(self, plan: list) -> None:
         self.plan = plan
+        self.asked: list[dict[str, object]] = []
 
     def __enter__(self) -> StubLink:
         return self
@@ -37,7 +38,8 @@ class StubLink:
     def __exit__(self, *_exc: object) -> None:
         return None
 
-    def shot(self, _wanted: int) -> link_client.ShotResult:
+    def shot(self, _wanted: int, **kw: object) -> link_client.ShotResult:
+        self.asked.append(kw)
         item = self.plan.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -67,6 +69,41 @@ def test_changing_screen_and_strip_and_failure(tmp_path: Path, capsys: pytest.Ca
     code, out = _run(tmp_path, plan, 3, capsys)
     assert code == 1
     assert "all hashes equal: False" in out and "failed=1 strip=1" in out and "FAIL H1a-2" in out
+
+
+def test_jpeg_options_reach_the_client_and_too_big_does_not_step_down(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """F1: --format jpeg asks fmt=1 with the given quality and scale on every shot; TOO_BIG is a printed failure, never a retry."""
+    links: list[StubLink] = []
+    plan = [link_client.ConsoleError(int(frames.ErrorCode.TOO_BIG), 0), _result(4)]
+
+    def connect() -> StubLink:
+        links.append(StubLink(plan))
+        return links[-1]
+
+    code = shots.main(["shots", "2", "--out", str(tmp_path / "o"), "--format", "jpeg", "--quality", "2", "--scale", "2", "--timing"],
+                      connect=connect)
+    out = capsys.readouterr().out
+    assert code == 1 and "FAILED" in out and "TOO_BIG" in out
+    asked = [kw for item in links for kw in item.asked]
+    assert asked == [{"fmt": 1, "quality": 2, "scale": 2}] * 2  # one request per shot: no step-down after TOO_BIG
+    assert "format=jpeg quality=2 scale=2" in out
+    import csv
+
+    table = list(csv.DictReader((tmp_path / "o" / "timing.csv").read_text().splitlines()))
+    assert [(r["format"], r["quality"], r["scale"]) for r in table] == [("jpeg", "2", "2")] * 2
+    assert "TOO_BIG" in table[0]["error"] and table[0]["header_lens"] == ""
+    assert table[1]["header_lens"] == "top:288000" and table[1]["error"] == ""
+
+
+def test_raw_is_the_default_and_asks_nothing_extra(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    links: list[StubLink] = []
+
+    def connect() -> StubLink:
+        links.append(StubLink([_result(1)]))
+        return links[-1]
+
+    assert shots.main(["shots", "1", "--out", str(tmp_path / "o")], connect=connect) == 0
+    assert links[0].asked == [{}] and "format=raw quality=- scale=1" in capsys.readouterr().out
 
 
 def test_status_prints_fields(capsys: pytest.CaptureFixture[str]) -> None:
@@ -113,7 +150,7 @@ class Scripted(StubLink):
         Scripted.connects += 1
         return self
 
-    def shot(self, wanted: int) -> link_client.ShotResult:
+    def shot(self, wanted: int, **_kw: object) -> link_client.ShotResult:
         Scripted.log.append(("shot", wanted))
         pix = Pixels(4, 2, bytes([9]) * 24)
         pixels = {"top": pix}
@@ -254,7 +291,7 @@ def test_keycheck_equal_and_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             super().__init__([])
             self.fills = fills
 
-        def shot(self, _wanted: int) -> link_client.ShotResult:
+        def shot(self, _wanted: int, **_kw: object) -> link_client.ShotResult:
             fill = self.fills.pop(0)
             return link_client.ShotResult({"bottom": Pixels(4, 2, bytes([fill]) * 24)}, {}, True, False, 24)
 

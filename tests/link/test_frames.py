@@ -147,8 +147,28 @@ def test_status_119_vector_decodes_every_field():
     assert (status.running_title, status.cpu_mhz, status.module_headroom) == (0x0004000000ABCDEF, 804, None)
     assert (status.permissions, status.delete_setting, status.input_arm, status.debugger_arm) == (3, "own", 2, 1)
     assert (status.granted_folders, status.staged_update, status.staged_sha4, status.stream) == (5, True, bytes.fromhex("deadbeef"), True)
-    assert status.carried == {name for name, *_ in frames.STATUS_FIELDS}
+    assert status.carried == {name for name, *_ in frames.STATUS_FIELDS} - {"enc_core"}  # a 119-byte console: no byte 119
+    assert status.enc_core is None
     assert status.unread == {"module_headroom"} and not status.anomalies  # byte 104 is never filled
+
+
+def test_status_120_vector_carries_the_encoder_core():
+    """M8b-2 fix (PROTOCOL v3.6): byte 119 is the core mcp_enc runs on; 0xFF is not running; anything but 1 or 3 is an anomaly."""
+    status = frames.decode_status(vector("status_ok_120"))
+    assert frames.STATUS_TABLE_LEN == 120 and len(vector("status_ok_120")) == 120
+    assert status.enc_core == 3 and status.carried == {name for name, *_ in frames.STATUS_FIELDS}
+    assert status.unread == {"module_headroom"} and not status.anomalies
+    for raw, core in ((1, 1), (3, 3)):
+        payload = bytearray(vector("status_ok_120"))
+        payload[119] = raw
+        assert frames.decode_status(bytes(payload)).enc_core == core
+    payload = bytearray(vector("status_ok_120"))
+    payload[119] = 0xFF
+    off = frames.decode_status(bytes(payload))
+    assert off.enc_core is None and "enc_core" in off.unread and not off.anomalies
+    payload[119] = 2
+    bad = frames.decode_status(bytes(payload))
+    assert bad.enc_core is None and bad.anomalies == ("enc_core_out_of_range",)
 
 
 def test_status_94_vector_decodes_what_the_console_sends_since_m1c_1():

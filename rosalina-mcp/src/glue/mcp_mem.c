@@ -190,6 +190,13 @@ void McpMem_Give(unsigned which)
     LightLock_Unlock(&g_lock);
 }
 
+void McpMem_GiveAllBut(unsigned a, unsigned b)
+{
+    for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
+        if (i != a && i != b)
+            McpMem_Give(i);
+}
+
 void McpMem_GiveAll(void)
 {
     for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
@@ -204,6 +211,9 @@ void McpMem_GiveAll(void)
  * If the 512 KB mapping fails, the job arena is tried at 256 KB (the §2.4 fallback), so the hold is 704 KB. */
 bool McpMem_DebugHoldToggle(void)
 {
+    /* N10: STREAM_OUT is given by index, not by owner: refuse the toggle while a JPEG shot or a stream holds an arena */
+    if (g_held && g_arena[MCP_ARENA_STREAM_OUT].size != 0u && !g_arena[MCP_ARENA_STREAM_OUT].dbg)
+        return g_held; /* a stream or a JPEG shot owns the output arena: giving it by index would free their buffer */
     if (g_held)
     {
         McpMem_Give(MCP_ARENA_JOB);

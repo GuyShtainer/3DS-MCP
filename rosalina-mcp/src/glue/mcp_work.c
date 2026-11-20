@@ -198,10 +198,20 @@ static bool start_link(bool from_page)
     memset(&rep, 0, sizeof rep);
     (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
     McpBoot_Log("recover", 0, false);
+    if (!McpStream_WaitIdle()) /* S1: mcp_enc may still be in a pass of the last link: wiping under it would crash it */
+    {
+        McpBoot_Log("enc_busy", 0, false);
+        start_fail(-1);
+        return false;
+    }
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
-    McpStream_Attach(&g_cmd);
+    if (McpStream_Attach(&g_cmd) != 0)
+    {
+        start_fail(-1);
+        return false;
+    }
     g_cmd.auto_worker = 0; /* this thread is the worker */
     g_cmd.held_cap = cfg->held_cap_bytes; /* PLAN 2.4: 0 = no cap beyond the floor; the ledger in mcp_mem.c applies it */
     g_cmd.perm_bits = cfg->perm_bits;
@@ -249,7 +259,7 @@ void McpWork_ThreadMain(void)
         if (g_started && !McpNet_Running())
             g_started = false; /* the page turned the link off (or mcp_net ended on low memory): no worker steps without a net */
 #ifdef MCP_DEBUG
-        if (!plat_menu_is_open() && McpMain_TakeHoldRequest())
+        if (!plat_menu_is_open() && g_cmd.link.send_active == 0u && McpMain_TakeHoldRequest()) /* N10: not while a shot sends */
             (void)McpMem_DebugHoldToggle();
 #endif
         if (McpMain_StartRequested())

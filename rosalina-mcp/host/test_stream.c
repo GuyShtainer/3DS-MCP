@@ -10,6 +10,7 @@
 #include "testmac.h"
 #include "../src/core/cmd_stream.h"
 #include "../src/core/pixfmt.h"
+#include "../src/core/shot_timing.h"
 
 static int g_failed;
 static unsigned long g_checks;
@@ -1236,6 +1237,75 @@ static void test_modes(void)
     }
 }
 
+/* F3 (S3): the timing ring is in ticks, in the right slots, with one entry per consumed seq. Two frames go out, a third is
+ * refused by the socket in between: the refused one makes no entry, and the next one does not repeat a seq. The tick source is
+ * the host's manual one (every plat_ticks call advances it by one), so the times are small whole numbers and the ms clock,
+ * which stands still here, cannot have produced them. */
+static uint32_t ent_u32(const uint8_t *ser, unsigned i, unsigned off)
+{
+    return rd_u32(ser + ST_REC_LEN + 4u + (size_t)i * ST_ENT_LEN + off);
+}
+
+static void test_ring_ticks(void)
+{
+    static uint8_t ser[ST_SER_MAX];
+    RFrame r;
+    int closed = 0;
+    int k;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK, "START");
+    st_ring_clear();
+    px.ticks = 5000000u; /* a fake tick source far from any ms count */
+    poke(1u);
+    tick(100);
+    expect(stream_step(&g_c) == 0 && st_ring_count() == 1u, "the first frame: one ring entry");
+    (void)collect(g_f, 8);
+    px.net_room_on = 1; /* the socket takes nothing: a refused frame */
+    px.net_room = 0;
+    px.net_room_conn = g_s.conn;
+    for (k = 0; k < 3; k++) {
+        poke(10u + (unsigned)k);
+        tick(100);
+        (void)stream_step(&g_c);
+    }
+    expect(g_st.n_dropped >= 1u && st_ring_count() == 1u, "refused frames make no ring entry");
+    px.net_room_on = 0;
+    for (k = 0; k < 20 && st_ring_count() < 2u; k++) {
+        poke(40u + (unsigned)k);
+        tick(100);
+        (void)stream_step(&g_c);
+    }
+    expect(st_ring_count() == 2u, "the next sent frame makes the second entry");
+    expect(st_serialize(ser, sizeof ser) != 0u, "serialize");
+    expect(ent_u32(ser, 1, 0) == ent_u32(ser, 0, 0) + 1u, "two entries, two seqs in a row (no repeat)");
+    expect(ent_u32(ser, 0, 8) > 0u && ent_u32(ser, 0, 8) < 1000u, "capture is in ticks (a small count here, not ms)");
+    expect(ent_u32(ser, 0, 16) > 0u && ent_u32(ser, 0, 16) < 1000u, "encode is in t[2], in ticks");
+    expect(ent_u32(ser, 0, 12) == 0u, "convert stays 0 on the stream");
+    expect(ent_u32(ser, 0, 24) > 0u && ent_u32(ser, 0, 24) < 1000u, "send is in t[4], in ticks");
+    expect(ent_u32(ser, 0, 4) > 100u && ent_u32(ser, 0, 4) <= STREAM_PAYLOAD_MAX, "bytes are the payload length");
+}
+
+/* F9 (N11): a STREAM_START while a JPEG SHOT is pending answers BUSY 1 (cmd_stream.c's do_start). */
+static void test_start_busy_jpeg(void)
+{
+    RFrame r;
+    int closed = 0;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "open");
+    g_c.sjpeg.state = SJ_POSTED; /* what do_start reads; the SHOT path itself is test_shot_jpeg's */
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && err_code(&r) == MCP_E_BUSY &&
+               err_detail(&r) == STREAM_BUSY_RUNNING && !stream_running(&g_c) && !g_arena_used,
+           "START while a JPEG SHOT is pending: BUSY 1, nothing taken");
+    g_c.sjpeg.state = SJ_IDLE;
+    g_c.sjpeg.abort = 1u;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && err_code(&r) == MCP_E_BUSY && !g_arena_used,
+           "START while a JPEG job is aborted but not yet let go: BUSY");
+    g_c.sjpeg.abort = 0u;
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1 && r.h.type == PT_OK && stream_running(&g_c),
+           "START once the JPEG side is idle: OK");
+}
+
 int main(void)
 {
     test_rungs();
@@ -1258,6 +1328,8 @@ int main(void)
     test_stop_while_sending();
     test_newest_and_pins();
     test_modes();
+    test_ring_ticks();
+    test_start_busy_jpeg();
     printf("test_stream: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

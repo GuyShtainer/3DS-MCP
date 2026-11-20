@@ -133,6 +133,7 @@ class MacroResult:
     right_eye_may_exist: bool = False  # the top image was 3D (link: flagged 3d; stock: a right-eye file listed) and the eye was not asked for
     split_gap_ms: float | None = None  # link route, split shots only: the first to last capture, from the header ticks
     held_at_take: int | None = None  # link route: the console's total held at the take, when known
+    jpeg_quality: int | None = None  # link route: the JPEG quality that succeeded; None when the shot was raw
     last_shot_match: bool | None = None
     q_ms: float | None = None  # the counted clock sample: offset + A-to-name delay
     counted: bool = False

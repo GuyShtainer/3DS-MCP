@@ -709,6 +709,7 @@ static int sj_run(CmdCtx *c)
         uint32_t off = 0u;
         unsigned m;
         if (gi > 0u) { /* the arena holds one group: copy the next one now that the one before is encoded */
+            uint64_t tk0 = plat_ticks();
             for (m = 0; m < cnt; m++) {
                 int rc = snapshot(&j->g[k + m], sj->snap + off, &j->torn[k + m], 0, NULL, NULL);
                 if (rc != 0) {
@@ -716,6 +717,8 @@ static int sj_run(CmdCtx *c)
                 }
                 off += j->g[k + m].hdr.bytes;
             }
+            sj->tk_snap_n = plat_ticks();
+            sj->tk_copy += sj->tk_snap_n - tk0;
             off = 0u;
         }
         for (m = 0; m < cnt; m++) {
@@ -723,14 +726,17 @@ static int sj_run(CmdCtx *c)
             ShotHdr *hd = &sj->jh[k + m];
             uint32_t len = 0u;
             uint8_t torn = j->torn[k + m];
+            uint64_t tk_e;
             int rc;
             if (sj_aborted(c)) {
                 return MCP_E_IO;
             }
+            tk_e = plat_ticks();
             if (!snap_mode) {
-                g->hdr.tick = plat_ticks();
+                g->hdr.tick = tk_e;
             }
             rc = sj_encode_screen(c, g, snap_mode ? sj->snap + off : NULL, sj->out + used, cap - used, &len, &torn);
+            sj->tk_enc[k + m] = plat_ticks() - tk_e;
             if (rc != 0) {
                 return rc;
             }
@@ -768,6 +774,8 @@ int shot_jpeg_want(CmdCtx *c)
 int shot_jpeg_encode(CmdCtx *c)
 {
     ShotJpeg *sj;
+    uint8_t *out = NULL;
+    uint8_t *snap = NULL;
     int rc;
     if (c == NULL || c->stream == NULL) {
         return MCP_E_UNSUPPORTED;
@@ -790,7 +798,11 @@ int shot_jpeg_encode(CmdCtx *c)
     plat_lock();
     sj->err = rc;
     sj->state = SJ_DONE;
+    if (sj->abort && sj->sess == NULL) { /* orphaned (session gone while RUNNING): nobody will send it, give the arenas back now */
+        sj_release_locked(c, &out, &snap);
+    }
     plat_unlock();
+    sj_give(c, out, snap);
     return (rc == 0) ? 0 : -rc;
 }
 
@@ -808,6 +820,10 @@ static int shot_jpeg_begin(Session *s, const ProtoHeader *h, const uint8_t *payl
     unsigned busy = 0u;
     unsigned tries;
     unsigned k;
+    uint64_t tk_a0 = 0u;
+    uint64_t tk_s0 = 0u;
+    uint64_t tk_s1 = 0u;
+    uint32_t held = 0u;
     int rc;
     if (st == NULL || !st->enabled) {
         return SJ_ERR_REPLY(s, MCP_E_UNSUPPORTED, payload[1]);
@@ -834,6 +850,7 @@ static int shot_jpeg_begin(Session *s, const ProtoHeader *h, const uint8_t *payl
         freeb - STREAM_OUT_BYTES < c->sys_floor) {
         return SJ_ERR_REPLY(s, MCP_E_LOW_MEMORY, plat_menu_is_open() ? SHOT_LOWMEM_ARENA : SHOT_LOWMEM_FLOOR);
     }
+    tk_a0 = plat_ticks();
     out = stream_hook_take(st); /* first: a refusal is clean, nothing has been read yet */
     if (out == NULL) {
         return SJ_ERR_REPLY(s, MCP_E_LOW_MEMORY, SHOT_LOWMEM_ARENA);
@@ -852,6 +869,8 @@ static int shot_jpeg_begin(Session *s, const ProtoHeader *h, const uint8_t *payl
     if (snap == NULL) {
         rung = SHOT_RUNG_STRIP;
     }
+    held = (c->held_total != NULL) ? c->held_total() : 0u;
+    tk_s0 = plat_ticks();
     rc = 0;
     if (rung == SHOT_RUNG_PAIR || rung == SHOT_RUNG_SINGLE) {
         j->ngrp = shot_split_layout(j->g, j->n, rung == SHOT_RUNG_PAIR, j->gsz);
@@ -870,11 +889,18 @@ static int shot_jpeg_begin(Session *s, const ProtoHeader *h, const uint8_t *payl
             off += j->g[k].hdr.bytes;
         }
     }
+    tk_s1 = plat_ticks();
     if (rc != 0) {
         sj_give(c, out, snap);
         return SJ_ERR_REPLY(s, (unsigned)rc, 0);
     }
     plat_lock();
+    sj->tk_arena = tk_s0 - tk_a0;
+    sj->tk_snap0 = tk_s0;
+    sj->tk_snap_n = tk_s1;
+    sj->tk_copy = (snap != NULL) ? (tk_s1 - tk_s0) : 0u;
+    sj->tk_enc[0] = sj->tk_enc[1] = sj->tk_enc[2] = 0u;
+    sj->held = (snap != NULL) ? held : 0u;
     sj->out = out;
     sj->snap = snap;
     sj->rung = (uint8_t)rung;
@@ -882,6 +908,7 @@ static int shot_jpeg_begin(Session *s, const ProtoHeader *h, const uint8_t *payl
     sj->half = (payload[3] == 2u) ? 1u : 0u;
     sj->hashing = (h->flags & SHOT_END_HASH) != 0u;
     sj->sess = s;
+    sj->sess_serial = s->serial;
     sj->abort = 0u;
     sj->replied = 0u;
     sj->err = 0;
@@ -893,6 +920,22 @@ static int shot_jpeg_begin(Session *s, const ProtoHeader *h, const uint8_t *payl
     }
     plat_unlock();
     return 0;
+}
+
+/* The timing record of a JPEG SHOT, filled from the job's own tick fields (F2). mcp_net only; no-ops in release builds. */
+static void sj_record(const ShotJpeg *sj)
+{
+    uint64_t enc = 0u;
+    unsigned i;
+    for (i = 0; i < 3u; i++) {
+        enc += sj->tk_enc[i];
+    }
+    st_begin(sj->job.n);
+    st_mode((uint8_t)(sj->rung == SHOT_RUNG_WHOLE ? SHOT_WHOLE : (sj->rung == SHOT_RUNG_STRIP ? SHOT_STRIP : SHOT_SPLIT)));
+    st_held(sj->held);
+    st_add(ST_ARENA, sj->tk_arena);
+    st_add(ST_COPY, sj->tk_copy);
+    st_add(ST_ENCODE, enc);
 }
 
 /* mcp_net: send the finished job. Blocking in the way raw SHOT's sends are (progress-based stall rule). 0 keep, 1 close. */
@@ -913,6 +956,7 @@ static int sj_send(CmdCtx *c, Session *s)
     for (i = 0; i < n; i++) {
         (void)shot_hdr_encode(hb + i * SHOT_HDR_LEN, &sj->jh[i]);
     }
+    sj_record(sj); /* the job is DONE: mcp_enc is out of these fields (read here on mcp_net, never written from mcp_enc) */
     rc = (session_ok(s, hb, n * SHOT_HDR_LEN) != 0) ? RC_BROKEN : 0;
     if (rc == 0) {
         x.sent_ok = 1;
@@ -921,6 +965,7 @@ static int sj_send(CmdCtx *c, Session *s)
     if (rc == 0) {
         rc = send_end(&x);
     }
+    st_end(x.sent);
     return (rc != 0) ? 1 : 0;
 }
 
@@ -1206,7 +1251,7 @@ int bsend_capture(CmdCtx *c)
         return -rc;
     }
     span = plat_ticks() - t0;
-    st_ring_push(b->done_frames, b->frame_bytes, (uint32_t)(span > conv ? span - conv : 0u), (uint32_t)conv, torn);
+    st_ring_push(b->done_frames, b->frame_bytes, (uint32_t)(span > conv ? span - conv : 0u), (uint32_t)conv, 0u, torn);
     b->done_frames++;
     return (b->done_frames >= b->frames) ? 1 : 0;
 }

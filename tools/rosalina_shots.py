@@ -3,11 +3,15 @@
 """Mac driver for the screenshot rows of sitting H1a (PLAN section 14): H1a-2, H1a-3, H1a-4, H1a-7, H1a-8, H1a-10.
 
   rosalina_shots.py shots N [--gap-ms G] [--screens both|top|bottom] [--out DIR] [--right-eye] [--timing]
+                            [--format raw|jpeg] [--quality 0..3] [--scale 1|2]
                             [--hold-connection] [--levers MASK [--label TEXT]] [--sendtest BYTES] [--burst SPEC]
                                       N raw shots over the link; one line per shot, then median / p90 / max, failures,
                                       strip count and the still-screen check (all hashes equal). PNGs go to --out.
                                       --right-eye asks for the right eye too (mask bit 2): both eyes are essential for 3D.
                                       --timing writes timing.csv (one row per shot, PLAN 5.2's Mac-side columns).
+                                      --format jpeg takes the JPEG SHOT (format 1) at --quality (default 3) and --scale (default 1);
+                                      every row carries the format, quality, scale and each screen's header length, and with --timing
+                                      the console's record of that shot. A TOO_BIG shot is printed as a failure; there is no step-down.
                                       --hold-connection takes every shot on one connection (H1c-3: held against new). Set the levers
                                       (--levers) before the held connection opens: an open connection keeps options a lever clears.
                                       --levers sets the send levers (SELFTEST 7, debug builds) before the shots, reads the
@@ -58,7 +62,7 @@ RECORD_COLUMNS = ("rec_mode", "rec_lever_mask", "rec_screens", "rec_total_ticks"
                   "rec_encode_ticks", "rec_hash_ticks", "rec_send_ticks", "rec_send_calls", "rec_largest_call_bytes", "rec_idle_passes",
                   "rec_slept_ms", "rec_longest_send_ticks", "rec_bytes_sent", "rec_nodelay_code", "rec_sndbuf_code", "rec_ring_n")
 TIMING_COLUMNS = ("index", "mask", "bytes", "connect_tcp_ms", "hello_auth_ms", "request_to_header_ms", "body_to_end_ms",
-                  "convert_ms", "total_ms", *RECORD_COLUMNS, "split_gap_ms", "held_at_take", "error")
+                  "convert_ms", "total_ms", *RECORD_COLUMNS, "format", "quality", "scale", "header_lens", "split_gap_ms", "held_at_take", "error")
 LEVERS_COLUMNS = ("label", "mask", "shots_ok", "shots_failed", "shot_median_ms", "shot_bytes", "shot_rate_KBps",
                   "sendtest_bytes", "sendtest_rate_KBps", "record_file")
 
@@ -84,6 +88,22 @@ class ShotRow:
     connect_tcp_ms: float = 0.0
     hello_auth_ms: float = 0.0
     phases: dict[str, float] = field(default_factory=dict)
+    fmt: str = "raw"  # "raw" or "jpeg"
+    quality: int | None = None  # jpeg only
+    scale: int = 1
+    header_lens: dict[str, int] = field(default_factory=dict)  # each screen's header length (the JPEG bytes, or the raw size)
+
+
+@dataclass(frozen=True)
+class ShotOptions:
+    """What kind of SHOT to ask: raw, or JPEG at a quality and scale."""
+
+    fmt: str = "raw"
+    quality: int = 3
+    scale: int = 1
+
+    def kwargs(self) -> dict[str, int]:
+        return {"fmt": 1, "quality": self.quality, "scale": self.scale} if self.fmt == "jpeg" else {}
 
 
 def _describe(header: frames.ImageHeader) -> str:
@@ -123,32 +143,37 @@ class Held:
             link.__exit__(None, None, None)
 
 
-def _take(connect: Connect, wanted: int, held: Held | None) -> tuple[link_client.ShotResult, float, float]:
+def _take(connect: Connect, wanted: int, held: Held | None, opts: ShotOptions = ShotOptions()) -> tuple[link_client.ShotResult, float, float]:
     """The shot, with the connect time (TCP, HELLO+AUTH) that belongs to it: zero when a held connection was reused."""
     if held is None:
         with connect() as link:
             tcp, auth = getattr(link, "connect_ms", {}).get("tcp", 0.0), getattr(link, "connect_ms", {}).get("hello_auth", 0.0)
-            return link.shot(wanted), tcp, auth
+            return link.shot(wanted, **opts.kwargs()), tcp, auth
     link, opened = held.get()
     tcp, auth = (getattr(link, "connect_ms", {}).get("tcp", 0.0), getattr(link, "connect_ms", {}).get("hello_auth", 0.0)) if opened else (0.0, 0.0)
-    return link.shot(wanted), tcp, auth
+    return link.shot(wanted, **opts.kwargs()), tcp, auth
 
 
-def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: Held | None = None) -> ShotRow:
+def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: Held | None = None,
+             opts: ShotOptions = ShotOptions()) -> ShotRow:
     """Take one shot (on a fresh connection unless ``held``); a link error becomes ``error`` on the row."""
     start = time.perf_counter()
     try:
-        shot, tcp, auth = _take(connect, wanted, held)
+        shot, tcp, auth = _take(connect, wanted, held, opts)
     except link_client.LinkError as exc:
         if held is not None:
             held.drop()
-        return ShotRow(index, (time.perf_counter() - start) * 1000, error=f"{type(exc).__name__}: {exc}")
+        name = getattr(exc, "name", "")  # a ConsoleError names its code (TOO_BIG, BUSY ...)
+        return ShotRow(index, (time.perf_counter() - start) * 1000, error=f"{type(exc).__name__}: {name or exc}",
+                       fmt=opts.fmt, quality=opts.quality if opts.fmt == "jpeg" else None, scale=opts.scale)
     ms = (time.perf_counter() - start) * 1000
     row = ShotRow(index, ms, total_bytes=shot.total_bytes, authenticated=shot.authenticated, late_torn=shot.late_torn,
-                  connect_tcp_ms=tcp, hello_auth_ms=auth, phases=dict(getattr(shot, "phases", {})))
+                  connect_tcp_ms=tcp, hello_auth_ms=auth, phases=dict(getattr(shot, "phases", {})), fmt=opts.fmt,
+                  quality=opts.quality if opts.fmt == "jpeg" else None, scale=opts.scale)
     for name, pixels in shot.pixels.items():
         row.hashes[name] = hashlib.sha256(pixels.rgb).hexdigest()
         row.headers[name] = _describe(shot.headers[name])
+        row.header_lens[name] = shot.headers[name].length
         if out is not None:
             (out / f"shot{index:03d}_{name}.png").write_bytes(encode_png(pixels))
     row.strip = any(h.flags & frames.IMAGE_FLAG_STRIP for h in shot.headers.values())
@@ -161,8 +186,9 @@ def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: 
 
 
 def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path | None, *, right_eye: bool = False,
-              hold: bool = False) -> list[ShotRow]:
-    """``count`` shots, ``gap_ms`` apart (0: back to back), printing one line each."""
+              hold: bool = False, opts: ShotOptions = ShotOptions(), record_each: bool = False) -> list[ShotRow]:
+    """``count`` shots, ``gap_ms`` apart (0: back to back), printing one line each. ``record_each``: after every good shot read
+    the console's SELFTEST 6 record onto its row (JPEG runs with --timing: the record holds the last shot only)."""
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
     wanted = SCREEN_BITS[screens] | (frames.SCREEN_RIGHT_EYE if right_eye and screens != "bottom" else 0)
@@ -170,21 +196,47 @@ def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path
     rows: list[ShotRow] = []
     try:
         for index in range(count):
-            row = one_shot(connect, index, wanted, out, held)
+            row = one_shot(connect, index, wanted, out, held, opts)
+            if record_each and not row.error:
+                row.record = fetch_record(connect)
+                row.held_at_take = row.record.held_at_take if row.record is not None else row.held_at_take
             rows.append(row)
             if row.error:
-                print(f"shot {index:3d} {row.ms:7.1f} ms FAILED {row.error}")
+                print(f"shot {index:3d} {row.ms:7.1f} ms FAILED {row.error} | {_kind(row)}")
             else:
                 heads = "; ".join(f"{n}: {h} sha={row.hashes[n][:12]}" for n, h in row.headers.items())
                 hint = f" | {RIGHT_EYE_HINT}" if row.right_eye_may_exist else ""
-                print(f"shot {index:3d} {row.ms:7.1f} ms bytes={row.total_bytes} auth={row.authenticated} "
-                      f"late_torn={row.late_torn} right_eye_sent={row.right_eye_sent} | {heads}{hint}")
+                lens = " ".join(f"{n}={v}" for n, v in row.header_lens.items())
+                print(f"shot {index:3d} {row.ms:7.1f} ms {_kind(row)} header_len[{lens}] bytes={row.total_bytes} "
+                      f"auth={row.authenticated} late_torn={row.late_torn} right_eye_sent={row.right_eye_sent} | {heads}{hint}")
+                if record_each and row.record is not None:
+                    print(f"  console record: {_record_line(row.record)}")
             if gap_ms and index + 1 < count:
                 time.sleep(gap_ms / 1000)
     finally:
         if held is not None:
             held.drop()
     return rows
+
+
+def _kind(row: ShotRow) -> str:
+    return f"format={row.fmt} quality={'-' if row.quality is None else row.quality} scale={row.scale}"
+
+
+def _record_line(rec: timing.TimingRecord) -> str:
+    p = rec.phase_ticks
+    return (f"mode={rec.mode_name} total={rec.total_ticks} arena={p['arena']} copy={p['copy']} convert={p['convert']} "
+            f"encode={p['encode']} hash={p['hash']} send={p['send']} ticks")
+
+
+def fetch_record(connect: Connect) -> timing.TimingRecord | None:
+    """SELFTEST 6 decoded, or None (a release build has none; a failed read is not an error of the shot)."""
+    try:
+        with connect() as link:
+            reply = link.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True)
+        return timing.decode(reply.body)
+    except (link_client.LinkError, timing.TimingError):
+        return None
 
 
 def record_fields(rec: timing.TimingRecord | None) -> list[object]:
@@ -207,7 +259,9 @@ def write_timing_csv(path: Path, rows: list[ShotRow], mask: int | None) -> None:
             writer.writerow([r.index, "" if mask is None else mask, r.total_bytes, f"{r.connect_tcp_ms:.1f}", f"{r.hello_auth_ms:.1f}",
                              f"{r.phases.get('request_to_header', 0.0):.1f}", f"{r.phases.get('body_to_end', 0.0):.1f}",
                              f"{r.phases.get('convert', 0.0):.1f}", f"{r.ms:.1f}",
-                             *record_fields(r.record), "" if r.split_gap_ms is None else f"{r.split_gap_ms:.3f}", "" if r.held_at_take is None else r.held_at_take, r.error])
+                             *record_fields(r.record),
+                             r.fmt, "" if r.quality is None else r.quality, r.scale, "|".join(f"{n}:{v}" for n, v in r.header_lens.items()),
+                             "" if r.split_gap_ms is None else f"{r.split_gap_ms:.3f}", "" if r.held_at_take is None else r.held_at_take, r.error])
 
 
 def append_levers_row(path: Path, row: dict[str, object]) -> None:
@@ -501,6 +555,9 @@ def main(argv: list[str] | None = None, connect: Connect | None = None, connect_
     shots.add_argument("--out", type=Path, default=None)
     shots.add_argument("--right-eye", action="store_true", help="ask for the right eye too (screens mask bit 2)")
     shots.add_argument("--timing", action="store_true", help="write timing.csv into --out")
+    shots.add_argument("--format", choices=("raw", "jpeg"), default="raw", help="raw (default) or the JPEG SHOT")
+    shots.add_argument("--quality", type=int, choices=range(4), default=3, help="JPEG quality 0 (low) to 3 (best); default 3")
+    shots.add_argument("--scale", type=int, choices=(1, 2), default=1, help="JPEG scale: 1 full size, 2 half size; default 1")
     shots.add_argument("--hold-connection", action="store_true", help="every shot on one connection")
     shots.add_argument("--levers", type=int, default=None, metavar="MASK", help="set the send levers first (SELFTEST 7, debug builds)")
     shots.add_argument("--label", default=None, help="name of this run in levers.csv (default: lever mask)")
@@ -533,7 +590,9 @@ def main(argv: list[str] | None = None, connect: Connect | None = None, connect_
     code = 0
     rows: list[ShotRow] = []
     if args.count:
-        rows = run_shots(connect, args.count, args.gap_ms, args.screens, out, right_eye=args.right_eye, hold=args.hold_connection)
+        opts = ShotOptions(args.format, args.quality, args.scale)
+        rows = run_shots(connect, args.count, args.gap_ms, args.screens, out, right_eye=args.right_eye, hold=args.hold_connection,
+                         opts=opts, record_each=args.timing and args.format == "jpeg")
         code = summarize(rows)
         sent = sum(r.right_eye_sent for r in rows if not r.error)
         asked = "asked" if args.right_eye else "not asked"

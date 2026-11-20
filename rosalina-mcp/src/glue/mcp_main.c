@@ -720,4 +720,5 @@ void Mcp_OnPreTerm(void)
         (void)svcSignalEvent(g_work_event);
     McpNet_Wake();
     (void)McpNet_Join(PRETERM_WAIT_NS);
+    (void)McpStream_Join(PRETERM_WAIT_NS); /* N9: mcp_enc sees the stop within 5 ms */
 }
