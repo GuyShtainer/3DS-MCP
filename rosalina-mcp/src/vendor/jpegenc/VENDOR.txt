@@ -3,9 +3,16 @@ Source:  https://github.com/bitbank2/JPEGENC
 Commit:  f51421bdaba8e098dc82130a17adaae6d61c3377 (2025-06-11, "Merge pull request #8")
 Licence: Apache-2.0. Copyright as found upstream: LICENSE says "Copyright 2020 BitBank Software, Inc."; the
          source headers say 2021 ("Copyright (c) 2021 BitBank Software, Inc.", "SPDX-FileCopyrightText: 2021 Larry Bank").
-Files:   JPEGENC.h (src/JPEGENC.h), jpegenc.inl (src/jpegenc.inl), LICENSE: UNCHANGED, blob-identical with that commit
-         (git hash-object: 12d7e176..., 69f1459..., 716f427...). tools/public_allow.txt pins the jpegenc.inl blob so the
-         public check's content scan excuses it; the file itself carries no marker.
+Files:   JPEGENC.h (src/JPEGENC.h), jpegenc.inl (src/jpegenc.inl), LICENSE. JPEGENC.h and LICENSE unchanged
+         (blob-identical with that commit: 12d7e176d3828b2773c6ef57fcbb43fc76912512, 716f427d0630b6712b3782ad8cd5ffa365aa2f94);
+         jpegenc.inl modified (SZ-3), upstream blob 69f1459646509ebea1458ed94a62494b08638cc7, the changes listed below
+         and marked in the file under JPEGE_MCP_SZ3 (Apache-2.0 section 4(b): the file carries a notice of them).
 Left out: JPEGENC.cpp (the Arduino C++ class), examples, linux and MacOS folders.
-Changes: none. The encoder is used through ../../core/jpeg.c, which includes jpegenc.inl the way the upstream
-JPEGENC.cpp does, and which holds the only code of ours (input conversion, strips, the output sink).
+Changes: four, all in jpegenc.inl under JPEGE_MCP_SZ3 (defined by ../../core/jpeg.c before the include):
+  (1) ulMagnitudeFix is built at start-up instead of stored;
+  (2) hufftable is built at start-up by JPEGMakeHuffTablesE, adapted from the USE_RAM_FOR_TABLES branch of JPEGMakeHuffE;
+  (3) pixel types other than RGB888, grayscale included, are compiled out and refused;
+  (4) a commented-out debug block that wrote hufftable to a file is deleted.
+The encoder is used through ../../core/jpeg.c, which includes jpegenc.inl the way the upstream JPEGENC.cpp does, and
+which holds our code (input conversion, strips, the output sink, the start-up tables); the vendor file's own changes
+are listed here.

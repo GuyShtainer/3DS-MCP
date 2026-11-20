@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * The JPEG writer of SHOT and the live screen (PLAN 5.5): bitbank2/JPEGENC (Apache-2.0, src/vendor/jpegenc, unchanged)
- * behind a strip-fed interface. Our code is only the reader: console-format lines in (pixfmt.c to BGR), optional
+ * The JPEG writer of SHOT and the live screen (PLAN 5.5): bitbank2/JPEGENC (Apache-2.0, src/vendor/jpegenc, four marked changes, SZ-3)
+ * behind a strip-fed interface. Our code is only the reader and the start-up tables: console-format lines in (pixfmt.c to BGR), optional
  * half size, edge padding to whole blocks, and the output sink. Pure C: this header needs <stddef.h> and <stdint.h>
  * only (jpeg.c pulls the vendored header, which adds <stdlib.h> and <stdio.h>, into that one file).
  *
@@ -12,8 +12,9 @@
  * The output goes to a sink in chunks of up to about 2 KB, in order. A sink that returns nonzero (buffer full, socket
  * gone) stops the encode: every later call returns MJ_E_SINK and the sink is not called again.
  *
- * Memory: McpJpegStore (8 KB, caller-owned) and a work buffer of mj_work_bytes() bytes. No heap, no static state: two
- * encoders can run at once on two stores.
+ * Memory: McpJpegStore (8 KB, caller-owned) and a work buffer of mj_work_bytes() bytes. No heap. The only static
+ * state is the two encoder tables, built once at start-up before any thread and only read after, so two encoders
+ * can still run at once on two stores.
  */
 #ifndef MCP_JPEG_H
 #define MCP_JPEG_H
@@ -26,7 +27,7 @@
 
 #define MJ_E_PARAM (-1) /* bad argument, or a call that does not fit the state */
 #define MJ_E_SINK (-2)  /* the sink refused a chunk */
-#define MJ_E_ENC (-3)   /* the encoder failed, or its self-check (guard, table alignment) found damage */
+#define MJ_E_ENC (-3)   /* the encoder failed, or its self-check (guard, table alignment, start-up table check) found damage */
 
 /* Quality codes of SHOT and stream_quality (PROTOCOL.md): 0 low, 1 med, 2 high, 3 best. JPEGENC has these four. */
 #define MJ_Q_LOW 0u
@@ -92,6 +93,13 @@ int mj_sink_buf(void *ctx, const uint8_t *data, uint32_t len);
 
 #ifdef MCP_SELFTEST
 /* Host tests only. */
+enum { MJ_ST_GRAY = 0, MJ_ST_RGB565 = 1, MJ_ST_RGB888 = 2, MJ_ST_ARGB8888 = 3, MJ_ST_YUV422 = 4 };
+/* CRC-32 of the little-endian bytes of ulMagnitudeFix (which 0) or hufftable (which 1). */
+uint32_t mj_selftest_table_crc(unsigned which);
+/* JPEGEncodeBegin on a 64 x 64 image of the given vendor pixel type, in the caller's store; 1 if it succeeded. */
+int mj_selftest_begin_type(McpJpegStore *mem, unsigned type);
+/* Sets or clears the start-up table check flag that start() reads. */
+void mj_selftest_tables_ok(int on);
 uint32_t mj_selftest_max_chunk(const McpJpeg *j);
 /* The vendor's own whole-image path (JPEGAddFrame) on a block-padded BGR image: bgr holds pw x ph pixels, pitch pw * 3,
  * pw and ph multiples of the block size, output dimensions ow x oh (ow <= pw, oh <= ph). */

@@ -932,6 +932,51 @@ static void bench(void)
     img_free(&im);
 }
 
+/* SZ-3: the start-up tables are the bytes the stored tables were; a type other than RGB888 is refused. */
+static void test_tables(void)
+{
+    expect(mj_selftest_table_crc(0) == 0xb0e12855u, "ulMagnitudeFix built at start-up has the stored table's CRC");
+    expect(mj_selftest_table_crc(1) == 0x2c72a906u, "hufftable built at start-up has the stored table's CRC");
+}
+
+static void test_pixel_types(void)
+{
+    McpJpegStore *mem = malloc(sizeof *mem);
+    expect(mj_selftest_begin_type(mem, MJ_ST_GRAY) == 0, "grayscale is refused");
+    expect(mj_selftest_begin_type(mem, MJ_ST_RGB565) == 0, "RGB565 is refused");
+    expect(mj_selftest_begin_type(mem, MJ_ST_ARGB8888) == 0, "ARGB8888 is refused");
+    expect(mj_selftest_begin_type(mem, MJ_ST_YUV422) == 0, "YUV422 is refused");
+    expect(mj_selftest_begin_type(mem, MJ_ST_RGB888) == 1, "RGB888 begins");
+    free(mem);
+}
+
+/* Single-threaded; runs after the golden CRCs. A cleared table flag makes mj_begin fail with MJ_E_ENC. */
+static void test_tables_flag(void)
+{
+    McpJpegStore *mem = malloc(sizeof *mem);
+    McpJpeg *j = NULL;
+    McpJpegCfg c;
+    Out o;
+    memset(&o, 0, sizeof o);
+    memset(&c, 0, sizeof c);
+    c.width = 240;
+    c.height = 20;
+    c.fmt = PIX_RGB565;
+    c.quality = MJ_Q_HIGH;
+    c.sub420 = 1;
+    c.sink = sink_grow;
+    c.sink_ctx = &o;
+    c.work = g_work;
+    c.work_cap = sizeof g_work;
+    mj_selftest_tables_ok(0);
+    expect(mj_begin(&j, mem, &c) == MJ_E_ENC, "mj_begin fails with MJ_E_ENC when the start-up table check failed");
+    mj_selftest_tables_ok(1);
+    j = NULL;
+    expect(mj_begin(&j, mem, &c) == 0 && j != NULL, "mj_begin succeeds again once the flag is back");
+    free(o.p);
+    free(mem);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--bench") == 0) {
@@ -945,6 +990,8 @@ int main(int argc, char **argv)
            "native"
 #endif
     );
+    test_tables();
+    test_pixel_types();
     test_fixtures();
     test_formats_and_chunks();
     test_vendor_whole();
@@ -954,6 +1001,7 @@ int main(int argc, char **argv)
     test_sink_fails_once();
     test_noise();
     test_params();
+    test_tables_flag();
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

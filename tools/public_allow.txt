@@ -7,8 +7,8 @@ testapp/banner.png fd928e809160c861c4d55bd2f241e0ace488354a
 testapp/banner.wav f66fd525ae184c5ea87bd0ce3f54902b544275fd
 debugprobe/tests/golden/frame-row-rgba8.hex 6ba75752f640657d157738d560075aae99da7587
 # A trailing " content" also excuses that exact blob from the content-pattern scan; plain lines do not.
-# Vendored JPEGENC (bitbank2/JPEGENC f51421bd), byte-identical with upstream; the content scan would flag the
-# upstream author's folder in a commented-out line of jpegenc.inl. JPEGENC.h and LICENSE need no line.
+# Vendored JPEGENC (bitbank2/JPEGENC f51421bd): the line below is a past blob that history keeps; the current file
+# needs no line since SZ-3 deleted the upstream author's local path. JPEGENC.h and LICENSE need no line.
 # A content line is also right for a past blob that history keeps and cannot rewrite (see the next entry).
 rosalina-mcp/src/vendor/jpegenc/jpegenc.inl 69f1459646509ebea1458ed94a62494b08638cc7 content
 # tests/test_public_check.py as first committed (6304f24) held a fake home-folder path as test data; that

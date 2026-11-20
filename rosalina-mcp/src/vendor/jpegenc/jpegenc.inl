@@ -19,8 +19,18 @@
 // limitations under the License.
 //===========================================================================
 //
+// Modified for Rosalina-MCP, 2026-11 (SZ-3), under the same Apache-2.0 licence.
+// Under JPEGE_MCP_SZ3: (1) ulMagnitudeFix is built at start-up instead of stored;
+// (2) hufftable is built at start-up by JPEGMakeHuffTablesE, adapted from the
+// USE_RAM_FOR_TABLES branch of JPEGMakeHuffE; (3) pixel types other than RGB888,
+// grayscale included, are compiled out and refused. (4) A commented-out debug block
+// that wrote hufftable to a file is deleted.
+//
 // Returns the magnitude and fixes negative values for JPEG encoding
 // Upper 16 bits is the new delta value, lower 16 is the magnitude
+#ifdef JPEGE_MCP_SZ3
+extern uint32_t ulMagnitudeFix[2048];
+#else
 const uint32_t ulMagnitudeFix[2048] PROGMEM = {
     0x03ff000b, 0x0000000a, 0x0001000a, 0x0002000a, 0x0003000a, 0x0004000a, 0x0005000a, 0x0006000a,
     0x0007000a, 0x0008000a, 0x0009000a, 0x000a000a, 0x000b000a, 0x000c000a, 0x000d000a, 0x000e000a,
@@ -278,6 +288,7 @@ const uint32_t ulMagnitudeFix[2048] PROGMEM = {
     0x03e8000a, 0x03e9000a, 0x03ea000a, 0x03eb000a, 0x03ec000a, 0x03ed000a, 0x03ee000a, 0x03ef000a,
     0x03f0000a, 0x03f1000a, 0x03f2000a, 0x03f3000a, 0x03f4000a, 0x03f5000a, 0x03f6000a, 0x03f7000a,
     0x03f8000a, 0x03f9000a, 0x03fa000a, 0x03fb000a, 0x03fc000a, 0x03fd000a, 0x03fe000a, 0x03ff000a};
+#endif
 
 const unsigned char cMagnitudes[512] PROGMEM = {0,1,2,2,3,3,3,3,4,4,4,4,4,4,4,4,
     5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,
@@ -411,6 +422,9 @@ const int iScaleBits[64] PROGMEM = {16384, 22725, 21407, 19266, 16384, 12873,  8
     4520,  6270,  5906,  5315,  4520,  3552,  2446,  1247};
 
 // Pre-calculated Huffman encode tables (4K bytes)
+#ifdef JPEGE_MCP_SZ3
+extern uint8_t hufftable[4096];
+#else
 const uint8_t hufftable[] PROGMEM = {
     0x00,0x00,0x02,0x00,0x03,0x00,0x04,0x00,0x05,0x00,0x06,0x00,0x0e,0x00,0x1e,0x00,
     0x3e,0x00,0x7e,0x00,0xfe,0x00,0xfe,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -668,6 +682,7 @@ const uint8_t hufftable[] PROGMEM = {
     0x10,0x00,0x10,0x00,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     0x0a,0x00,0x0f,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,0x10,0x00,
     0x10,0x00,0x10,0x00,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+#endif
 void JPEGFixQuantE(JPEGE_IMAGE *pJPEG)
 {
     int iTable, iTableOffset;
@@ -782,19 +797,80 @@ void JPEGMakeHuffE(JPEGE_IMAGE *pJPEG)
             cc <<= 1;
         }
     }
-    // write it to a file
-//    {
-//        FILE *ohandle = fopen("/Users/laurencebank/Downloads/hufftable.bin", "w+b");
-//        if (ohandle) {
-//            fwrite(pJPEG->ucHuffACDCBuf, 1, 4096, ohandle);
-//            fclose(ohandle);
-//        }
-//    }
 #else // read it from FLASH
     pJPEG->huffdc[0] = (int *)&hufftable[0];
     pJPEG->huffdc[1] = (int *)&hufftable[2048];
 #endif // USE_RAM_FOR_TABLES
 } /* JPEGMakeHuffE() */
+#ifdef JPEGE_MCP_SZ3
+// SZ-3: builds the two Huffman tables (DC+AC each, 2K per table) into pOut, which must be zero first.
+// Adapted from the USE_RAM_FOR_TABLES branch of JPEGMakeHuffE().
+void JPEGMakeHuffTablesE(uint8_t *pOut)
+{
+    int code, iLen, iTable;
+    unsigned short *pTable;
+    int iBitNum; // current code bit length
+    int n_bits; // number of bits to do
+    int cc; // code
+    unsigned char *p, *pBits;
+    const int iTableCount = 2;
+
+    // first do DC components (up to 12-bit codes)
+    for (iTable = 0; iTable < iTableCount; iTable++)
+    {
+        pTable = (unsigned short *)&pOut[iTable * 0x800]; // each table gets 2K
+        if (iTable == 0)
+            pBits = (unsigned char *)huffl_dc;
+        else
+            pBits = (unsigned char *)huffcr_dc;
+        p = (unsigned char *)pBits;
+        p += 16; // point to bit data
+        iBitNum = 1;
+        cc = 0; // start with a code of 0
+        for (n_bits = 0; n_bits < 16; n_bits++)
+        {
+            iLen = *pBits++; // get number of codes for this bit length
+            while (iLen)
+            {
+                code = *p++;  // get actual huffman code
+                pTable[code] = (unsigned short)cc;
+                pTable[code+256] = (unsigned short)iBitNum; // store the length here
+                cc++;
+                iLen--;
+            }
+            iBitNum++;
+            cc <<= 1;
+        }
+    }
+    // now do AC components (up to 16-bit codes)
+    for (iTable = 0; iTable < iTableCount; iTable++)
+    {
+        pTable = (unsigned short *)&pOut[iTable * 0x800];
+        if (iTable == 0)
+            pBits = (unsigned char *)huffl_ac;
+        else
+            pBits = (unsigned char *)huffcr_ac;
+        p = (unsigned char *)pBits;
+        p += 16; // point to bit data
+        iBitNum = 1;
+        cc = 0; // start with a code of 0
+        for (n_bits = 0; n_bits < 16; n_bits++)
+        {
+            iLen = *pBits++; // get number of codes for this bit length
+            while (iLen)
+            {
+                code = *p++;  // get actual huffman code
+                pTable[512+code] = (unsigned short)cc;
+                pTable[768+code] = (unsigned short)iBitNum;
+                cc++;
+                iLen--;
+            }
+            iBitNum++;
+            cc <<= 1;
+        }
+    }
+} /* JPEGMakeHuffTablesE() */
+#endif // JPEGE_MCP_SZ3
 //
 // Finish the file
 //
@@ -834,7 +910,11 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
     if (iWidth < 1 || iHeight < 1) {
         return JPEGE_INVALID_PARAMETER;
     }
+#ifdef JPEGE_MCP_SZ3
+    if (ucPixelType >= JPEGE_PIXEL_COUNT || ucPixelType != JPEGE_PIXEL_RGB888 || (ucSubSample != JPEGE_SUBSAMPLE_444 && ucSubSample != JPEGE_SUBSAMPLE_420) || ucQFactor > JPEGE_Q_LOW) {
+#else
     if (ucPixelType >= JPEGE_PIXEL_COUNT || (ucSubSample != JPEGE_SUBSAMPLE_444 && ucSubSample != JPEGE_SUBSAMPLE_420) || ucQFactor > JPEGE_Q_LOW) {
+#endif
         return JPEGE_INVALID_PARAMETER;
     }
     pJPEG->iDCPred0 = pJPEG->iDCPred1 = pJPEG->iDCPred2 = 0; // DC predictor values reset to 0
@@ -860,10 +940,14 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
         pBuf = pJPEG->ucFileBuf;
     }
     // Write the JPEG header
+#ifdef JPEGE_MCP_SZ3
+    pJPEG->ucNumComponents = 3;
+#else
     if (pJPEG->ucPixelType == JPEGE_PIXEL_GRAYSCALE)
         pJPEG->ucNumComponents = 1;
     else
         pJPEG->ucNumComponents = 3;
+#endif
     WRITEMOTO32(pBuf, iOffset, 0xffd8ffe0); // write app0 marker
     iOffset += 4;
     WRITEMOTO32(pBuf, iOffset, 0x00104a46); // JFIF
@@ -906,7 +990,9 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
 //                break;
         }
     }
+#ifndef JPEGE_MCP_SZ3
     if (pJPEG->ucPixelType != JPEGE_PIXEL_GRAYSCALE) // add color quant tables
+#endif
     {
         WRITEMOTO16(pBuf, iOffset, 0xffdb); // quantization table
         iOffset += 2;
@@ -937,7 +1023,11 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
     }
     // store the restart interval
     // use an interval of one MCU row
+#ifdef JPEGE_MCP_SZ3
+    if (pJPEG->ucSubSample == JPEGE_SUBSAMPLE_420)
+#else
     if (pJPEG->ucPixelType != JPEGE_PIXEL_GRAYSCALE && pJPEG->ucSubSample == JPEGE_SUBSAMPLE_420)
+#endif
         i = (pJPEG->iWidth + 15) / 16; // number of MCUs in a row
     else
         i = (pJPEG->iWidth + 7) / 8;
@@ -951,6 +1041,7 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
     // store the frame header
     WRITEMOTO16(pBuf, iOffset, 0xffc0); // SOF0 marker
     iOffset += 2;
+#ifndef JPEGE_MCP_SZ3
     if (pJPEG->ucPixelType == JPEGE_PIXEL_GRAYSCALE)
     {
         pBuf[iOffset++] = 0;
@@ -966,6 +1057,7 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
         iOffset += 2;
     }
     else  // set up color stuff
+#endif
     {
         pBuf[iOffset++] = 0;
         pBuf[iOffset++] = 17; // length = 17
@@ -1008,7 +1100,9 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
     pBuf[iOffset++] = 0x10; // table class = 1 (AC), id = 0
     memcpy(&pBuf[iOffset], huffl_ac, 178); // copy AC table
     iOffset += 178;
+#ifndef JPEGE_MCP_SZ3
     if (pJPEG->ucPixelType != JPEGE_PIXEL_GRAYSCALE) // define a second set of tables for color
+#endif
     {
         WRITEMOTO16(pBuf, iOffset, 0xffc4); // Huffman DC table
         iOffset += 2;
@@ -1029,6 +1123,7 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
     // Define the start of scan header (SOS)
     WRITEMOTO16(pBuf, iOffset, 0xffda); // SOS
     iOffset += 2;
+#ifndef JPEGE_MCP_SZ3
     if (pJPEG->ucPixelType == JPEGE_PIXEL_GRAYSCALE)
     {
         WRITEMOTO16(pBuf, iOffset, 0x8); // Table length = 8
@@ -1038,6 +1133,7 @@ int JPEGEncodeBegin(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, int iWidth, int iHe
         pBuf[iOffset++] = 0; // dc/ac huffman table = 0/0
     }
     else // color
+#endif
     {
         WRITEMOTO16(pBuf, iOffset, 0xc); // Table length = 12
         iOffset += 2;
@@ -1231,6 +1327,7 @@ encodemcuz:
     
 } /* JPEGEncodeMCU() */
 
+#ifndef JPEGE_MCP_SZ3
 void JPEGGetMCU(unsigned char *pSrc, int iPitch, signed char *pMCU)
 {
     int cy;
@@ -1242,6 +1339,7 @@ void JPEGGetMCU(unsigned char *pSrc, int iPitch, signed char *pMCU)
         pSrc += iPitch; // - 8; // skip to next line
     }
 } /* JPEGGetMCU() */
+#endif
 
 void JPEGSubSample24(unsigned char *pSrc, signed char *pLUM, signed char *pCb, signed char *pCr, int lsize, int cx, int cy)
 {
@@ -1308,6 +1406,7 @@ void JPEGSubSample24(unsigned char *pSrc, signed char *pLUM, signed char *pCb, s
     } // for y
     
 } /* JPEGSubSample24() */
+#ifndef JPEGE_MCP_SZ3
 void JPEGSubSample16(unsigned char *pSrc, signed char *pLUM, signed char *pCb, signed char *pCr, int lsize, int cx, int cy)
 {
     int x, y;
@@ -1543,6 +1642,7 @@ uint32_t *pU32;
         pU32++;
     }
 } /* JPEGSubSampleYUV422() */
+#endif
 
 void JPEGGetMCU22(unsigned char *pImage, JPEGE_IMAGE *pPage, int iPitch)
 {
@@ -1573,6 +1673,21 @@ void JPEGGetMCU22(unsigned char *pImage, JPEGE_IMAGE *pPage, int iPitch)
 //        cy = 8;
 //    if (cy != 8 || cx != 8) // for edge MCUs, make sure all unused slots are 0
 //        memset(pMCUData, 0, 6*64*sizeof(short));
+#ifdef JPEGE_MCP_SZ3
+    // upper left
+    JPEGSubSample24(pImage, pMCUData, &pMCUData[DCTSIZE*4], &pMCUData[DCTSIZE*5], iPitch, cx, cy);
+    // upper right
+    if (width > 8)
+        JPEGSubSample24(pImage+8*3, &pMCUData[DCTSIZE*1], &pMCUData[4+DCTSIZE*4], &pMCUData[4+DCTSIZE*5], iPitch, width-8, cy);
+    if (height > 8)
+    {
+        // lower left
+        JPEGSubSample24(pImage+8*iPitch, &pMCUData[DCTSIZE*2], &pMCUData[32+DCTSIZE*4], &pMCUData[32+DCTSIZE*5], iPitch, cx, height - 8);
+        // lower right
+        if (width > 8)
+            JPEGSubSample24(pImage+8*iPitch + 8*3, &pMCUData[DCTSIZE*3], &pMCUData[36+DCTSIZE*4], &pMCUData[36+DCTSIZE*5], iPitch, width - 8, height - 8);
+    }
+#else
     if (pPage->ucPixelType == JPEGE_PIXEL_YUV422) // U0 Y0 V0 Y1 U2 Y2 V2 Y3
     {
         JPEGSubSampleYUV422(pImage, pMCUData, iPitch);
@@ -1625,8 +1740,10 @@ void JPEGGetMCU22(unsigned char *pImage, JPEGE_IMAGE *pPage, int iPitch)
                 JPEGSubSample32(pImage+8*iPitch + 8*4, &pMCUData[DCTSIZE*3], &pMCUData[36+DCTSIZE*4], &pMCUData[36+DCTSIZE*5], iPitch, width - 8, height - 8);
         }
     }
+#endif
 } /* JPEGGetMCU22() */
 
+#ifndef JPEGE_MCP_SZ3
 /****************************************************************************
  *                                                                          *
  *  FUNCTION   : JPEGSample16()                                             *
@@ -1664,6 +1781,7 @@ void JPEGSample16(unsigned char *pSrc, signed char *pMCU, int lsize, int cx, int
     } // for y
     
 } /* JPEGSample16() */
+#endif
 
 /****************************************************************************
  *                                                                          *
@@ -1715,12 +1833,16 @@ void JPEGGetMCU11(unsigned char *pImage, JPEGE_IMAGE *pPage, int iPitch)
         cy = 8;
 //    if (cy != 8 || cx != 8)
 //        memset(pMCUData, 0, 3*64*sizeof(short)); // make sure unused pixels are 0
+#ifdef JPEGE_MCP_SZ3
+    JPEGSample24(pImage, pMCUData, iPitch, cx, cy);
+#else
     if (pPage->ucPixelType == JPEGE_PIXEL_RGB888)
         JPEGSample24(pImage, pMCUData, iPitch, cx, cy);
     else if (pPage->ucPixelType == JPEGE_PIXEL_RGB565)
         JPEGSample16(pImage, pMCUData, iPitch, cx, cy);
     else // must be 32-bpp
         JPEGSample32(pImage, pMCUData, iPitch, cx, cy);
+#endif
     
 } /* JPEGGetMCU11() */
 
@@ -1832,6 +1954,9 @@ int JPEGAddMCU(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, uint8_t *pPixels, int iP
         pJPEG->iError = JPEGE_INVALID_PARAMETER;
         return JPEGE_INVALID_PARAMETER;
     }
+#ifdef JPEGE_MCP_SZ3
+    {
+#else
     if (pJPEG->ucPixelType == JPEGE_PIXEL_GRAYSCALE) {
         JPEGGetMCU(pPixels, iPitch, pJPEG->MCUc);
         JPEGFDCT(pJPEG->MCUc, pJPEG->MCUs);
@@ -1853,6 +1978,7 @@ int JPEGAddMCU(JPEGE_IMAGE *pJPEG, JPEGENCODE *pEncode, uint8_t *pPixels, int iP
             pEncode->x += pEncode->cx;
         } // grayscale
     } else { // color
+#endif
         if (pJPEG->ucSubSample == JPEGE_SUBSAMPLE_444) {
             JPEGGetMCU11(pPixels, pJPEG, iPitch);
             JPEGFDCT(&pJPEG->MCUc[0*DCTSIZE], pJPEG->MCUs);

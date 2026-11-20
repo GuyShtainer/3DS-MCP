@@ -188,6 +188,7 @@ check_toolchain() {
 # Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
 clear_outputs() {
     rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt"
+    rm -rf "$OUT/obj-$NAME"
 }
 
 # PLAN 3.5: a patched build must carry its own STAMP_BUILD. The core keeps the string `MCP-BUILD <n>u`; if MCP_DEFINES
@@ -247,6 +248,10 @@ do_build() {
     BASE="$SM/rosalina/rosalina.cxi"
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
+    if [ "$STOCK" = 0 ]; then # SZ-3: the encoder's two objects, for the identity check of the hot code
+        mkdir -p "$OUT/obj-$NAME"
+        cp "$SM/rosalina/build/jpeg.o" "$SM/rosalina/build/pixfmt.o" "$OUT/obj-$NAME/"
+    fi
     if [ "$STOCK" = 0 ]; then
         # Not piped: the nm status must show. A symbol list that cannot be read fails the build too.
         arm-none-eabi-nm "$SM/rosalina/rosalina.elf" > "$OUT/nm-$NAME.txt" || die "nm could not read rosalina.elf"
@@ -324,6 +329,8 @@ do_pc() {
     for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt" "nm-$NAME.txt"; do
         [ ! -f "$OUT/pc/rosalina-mcp/out/$f" ] || cp "$OUT/pc/rosalina-mcp/out/$f" "$OUT/$f"
     done
+    # SZ-3: the objects too (clear_outputs above removed the old copy; out/pc is wiped on the next run)
+    [ ! -d "$OUT/pc/rosalina-mcp/out/obj-$NAME" ] || cp -R "$OUT/pc/rosalina-mcp/out/obj-$NAME" "$OUT/obj-$NAME"
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
     if [ "$DRILL" = 0 ]; then
         PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"

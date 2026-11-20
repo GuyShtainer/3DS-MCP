@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "crc32.h"
 #include "pixfmt.h"
 
 #ifdef MCP_JPEG_FORCE32
@@ -46,6 +47,7 @@
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
 #define __LINUX__ /* the vendored header's way to include <stdlib.h> <string.h> <stdint.h> <stdio.h> instead of Arduino.h */
+#define JPEGE_MCP_SZ3 /* the vendored file's marked changes (see src/vendor/jpegenc/VENDOR.txt) */
 #include "../vendor/jpegenc/JPEGENC.h"
 #include "../vendor/jpegenc/jpegenc.inl"
 #if defined(__clang__)
@@ -53,6 +55,44 @@
 #elif defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+/* The encoder's two tables, built once at start-up (SZ-3) instead of stored. Not static: the vendored code names them. */
+uint32_t ulMagnitudeFix[2048];
+uint8_t hufftable[4096] __attribute__((aligned(4))); /* the vendor reads it as int * */
+static uint8_t g_mj_tables_ok;
+
+#ifdef MCP_SELFTEST
+_Static_assert((int)MJ_ST_GRAY == (int)JPEGE_PIXEL_GRAYSCALE, "pixel type");
+_Static_assert((int)MJ_ST_RGB565 == (int)JPEGE_PIXEL_RGB565, "pixel type");
+_Static_assert((int)MJ_ST_RGB888 == (int)JPEGE_PIXEL_RGB888, "pixel type");
+_Static_assert((int)MJ_ST_ARGB8888 == (int)JPEGE_PIXEL_ARGB8888, "pixel type");
+_Static_assert((int)MJ_ST_YUV422 == (int)JPEGE_PIXEL_YUV422, "pixel type");
+#endif
+
+#define MJ_CRC_MAGFIX 0xb0e12855u
+#define MJ_CRC_HUFF 0x2c72a906u
+
+/* Runs from __libc_init_array (console) or before main (host): after .bss is zero, before any thread. Unsigned
+ * arithmetic only, so host clang and console gcc build the same bytes; the CRCs below prove it. */
+static void mj_tables_init(void) __attribute__((constructor));
+static void mj_tables_init(void)
+{
+    uint32_t i;
+    for (i = 0u; i < 2048u; i++) {
+        int d = (int)i - 1024;
+        uint32_t a = d < 0 ? 0u - (uint32_t)d : (uint32_t)d;
+        uint32_t m = 0u;
+        uint32_t nd;
+        while ((a >> m) != 0u) {
+            m++;
+        }
+        nd = d >= 0 ? (uint32_t)d : ((uint32_t)d - 1u) & ((1u << m) - 1u);
+        ulMagnitudeFix[i] = (nd << 16) | m;
+    }
+    JPEGMakeHuffTablesE(hufftable);
+    g_mj_tables_ok = (uint8_t)(crc32_update(CRC32_START, (const uint8_t *)ulMagnitudeFix, sizeof ulMagnitudeFix) == MJ_CRC_MAGFIX &&
+                               crc32_update(CRC32_START, hufftable, sizeof hufftable) == MJ_CRC_HUFF);
+}
 
 #define SLACK 3072u
 #define GUARD 0x4A504547u /* "JPEG" */
@@ -144,7 +184,7 @@ static int start(McpJpeg *j, unsigned ow, unsigned oh, unsigned quality, unsigne
 {
     Vendor *v = &j->v;
     /* the encoder reads its Huffman tables as 16-bit values from a byte array */
-    if (((uintptr_t)hufftable & 1u) != 0u) {
+    if (((uintptr_t)hufftable & 1u) != 0u || !g_mj_tables_ok) {
         return MJ_E_ENC;
     }
     memset(v, 0, sizeof *v);
@@ -373,5 +413,37 @@ int mj_selftest_whole(McpJpegStore *mem, const uint8_t *bgr, unsigned ow, unsign
         *total_len = j->out_len;
     }
     return 0;
+}
+
+uint32_t mj_selftest_table_crc(unsigned which)
+{
+    return which == 0u ? crc32_update(CRC32_START, (const uint8_t *)ulMagnitudeFix, sizeof ulMagnitudeFix)
+                       : crc32_update(CRC32_START, hufftable, sizeof hufftable);
+}
+
+static int selftest_sink_ok(void *ctx, const uint8_t *data, uint32_t len)
+{
+    (void)ctx;
+    (void)data;
+    (void)len;
+    return 0;
+}
+
+int mj_selftest_begin_type(McpJpegStore *mem, unsigned type)
+{
+    McpJpeg *j = (McpJpeg *)mem;
+    Vendor *v = &j->v;
+    memset(mem, 0, sizeof *mem);
+    j->sink = selftest_sink_ok;
+    v->guard = GUARD;
+    v->img.pfnWrite = write_cb;
+    v->img.JPEGFile.fHandle = j;
+    v->img.pHighWater = &v->img.ucFileBuf[JPEGE_FILE_BUF_SIZE - 512];
+    return JPEGEncodeBegin(&v->img, &j->enc, 64, 64, (uint8_t)type, JPEGE_SUBSAMPLE_444, JPEGE_Q_HIGH) == JPEGE_SUCCESS ? 1 : 0;
+}
+
+void mj_selftest_tables_ok(int on)
+{
+    g_mj_tables_ok = (uint8_t)(on != 0);
 }
 #endif
