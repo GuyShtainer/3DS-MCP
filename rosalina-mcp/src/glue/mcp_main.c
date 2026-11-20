@@ -71,7 +71,7 @@ static u8 g_ini_buf[INI_MAX_FILE + 1u];
 static bool g_marker_on;           /* mcp_work only */
 static u32 g_marker_created_ms;
 static u32 g_marker_up_ms;         /* 0 = the link is not up yet */
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
 static volatile u32 g_hold_req;
 #endif
 
@@ -108,7 +108,7 @@ Handle McpMain_WorkEvent(void)
     return g_work_event;
 }
 
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
 void McpMain_RequestHoldToggle(void)
 {
     g_hold_req = 1u;

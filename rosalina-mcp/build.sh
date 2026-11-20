@@ -9,14 +9,19 @@
 #                            sysmodules/rosalina, run the checks, write this mode's outputs (below)
 #   build.sh lib             sourced by tests/rosalina/test_build_number.py (`set -- lib; . build.sh`): defines the functions, runs nothing
 #   build.sh [flags]         both, in order; the build step goes to the PC through tools/pc/build-pc (exit 77 = not run)
-# Flags: --stock (no patches, no src/)   --debug (exports MCP_DEFINES=-DMCP_DEBUG; read by patch P1)
+#   build.sh sets            print the debug sets the merged gate builds (SETS), on one line
+# Flags: --stock (no patches, no src/)   --debug[=SET] (a debug set of the table below; bare --debug is --debug=full; exports
+#        MCP_DEFINES=-DMCP_DEBUG plus one -D per switch of the set; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
-# Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode:
-#   rosalina-<mode>.cxi   MANIFEST-<mode>.json   stack-<mode>.txt (release and debug only)
+#        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
+# Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
+# set is named debug-<set>):
+#   rosalina-<name>.cxi   MANIFEST-<name>.json   stack-<name>.txt   nm-<name>.txt (release and debug only for the last two)
 # The build step deletes this mode's outputs first, so a failed build leaves no stale file. The drill manifest records
 # the drill file's size S and SHA-256 (drill_size, drill_sha256); its own sha256/size are the stock file it was cut from.
 # After a good PC run the Mac copies rosalina-<mode>.cxi and MANIFEST-<mode>.json to out/rosalina.cxi and
 # out/MANIFEST.json (the pair `3ds-mcp rosalina install` reads; a drill run makes no pair) and deletes the old pair first.
+# shellcheck disable=SC2034 # the SET_* variables are read by set_members through eval
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RM="$ROOT/rosalina-mcp"
@@ -26,24 +31,70 @@ OUT="$RM/out"
 . "$RM/pins.env"
 SIZE_CAP=${SIZE_CAP_OVERRIDE:-$SIZE_CAP}
 
+# The debug sets (PLAN 3.5, SZ-1): one debug build per sitting, holding only that sitting's tools. A set name maps to its
+# variable by '-' -> '_'. A switch is off when it is not defined; the guards are #ifdef.
+SET_h1c="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING"
+SET_h1b="MCP_TOOL_PROBE MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_LOSSLESS"
+SET_h1b_sense="MCP_TOOL_PROBE MCP_PROBE_SENSE"
+SET_h1c_nonet="MCP_TOOL_PROBE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING"  # fallback: h1c without T3 (PLAN 3.5 cut (3))
+SET_h1c_net="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS"                               # fallback: H1c-12 after step 20
+SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_PROBE_SENSE MCP_LOSSLESS MCP_SENSORS"
+SET_release=""                                     # S2-1 adds MCP_LOSSLESS while it fits (R1)
+RELEASE_OK="MCP_LOSSLESS MCP_SENSORS"              # the only switches a release build may hold
+TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO"
+KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full"
+SETS="h1c h1b full"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
+NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST"
+
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
 
-STEP=all; STOCK=0; DEBUG=0; DRILL=0
-case "${1:-}" in fetch|build|number|lib) STEP=$1; shift ;; esac
+# The switches of a set, one line (empty for release). $1 is a set name that passed check_set.
+set_members() {
+    var=$(printf '%s' "$1" | tr '-' '_')
+    eval "printf '%s' \"\${SET_$var:-}\""
+}
+
+# Fails before any fetch on an unknown or empty set name, or a set whose switch lacks the one it needs.
+check_set() { # $1 = set name
+    case "$1" in ''|*[!a-z0-9-]*) die "debug set '$1' is not a name of [a-z0-9-]+ (known: $KNOWN_SETS)" ;; esac
+    case " $KNOWN_SETS " in *" $1 "*) ;; *) die "unknown debug set '$1' (known: $KNOWN_SETS)" ;; esac
+    members=$(set_members "$1")
+    for pair in $NEEDS; do
+        have=${pair%%:*}; need=${pair##*:}
+        case " $members " in *" $have "*) case " $members " in *" $need "*) ;; *) die "set $1 holds $have but not $need" ;; esac ;; esac
+    done
+}
+
+# A release build holds only what RELEASE_OK allows.
+check_release_members() {
+    for m in $SET_release; do
+        case " $RELEASE_OK " in *" $m "*) ;; *) die "SET_release holds $m, which a release build may not (RELEASE_OK: $RELEASE_OK)" ;; esac
+    done
+}
+
+STEP=all; STOCK=0; DEBUG=0; DRILL=0; SETNAME=""; HOST_TESTS=1
+case "${1:-}" in fetch|build|number|lib|sets) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --stock) STOCK=1 ;;
-        --debug) DEBUG=1 ;;
+        --debug) DEBUG=1; SETNAME=full ;;
+        --debug=*) DEBUG=1; SETNAME=${1#--debug=}; check_set "$SETNAME" ;;
+        --no-host-tests) HOST_TESTS=0 ;;
         --drill) [ $# -ge 2 ] || die "--drill needs a size"; DRILL=$2; STOCK=1; shift ;;
         *) die "unknown flag $1" ;;
     esac
     shift
 done
 MODE=patched; [ "$STOCK" = 1 ] && MODE=stock
-if [ "$DRILL" != 0 ]; then NAME=drill
-elif [ "$STOCK" = 1 ]; then NAME=stock
-elif [ "$DEBUG" = 1 ]; then NAME=debug
-else NAME=release; fi
+[ "$DEBUG" = 0 ] || check_set "$SETNAME"
+# SET = what the stamp and the manifest call this build; MEMBERS = the -D switches it compiles with (patched builds only)
+MEMBERS=""
+if [ "$DRILL" != 0 ]; then NAME=drill; SET=drill
+elif [ "$STOCK" = 1 ]; then NAME=stock; SET=stock
+elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
+else NAME=release; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members; fi
+# shellcheck disable=SC2086 # $MEMBERS is a word list on purpose
+SWITCHES_JSON=$(printf '%s\n' $MEMBERS | sort | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
 # PLAN 3.5: until sitting H0 has measured the cap, the probe (debug) build is judged against the first drill size
 # (stock + 96 KB), not the stock size. SIZE_CAP_OVERRIDE still wins.
 if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ] && [ -z "${SIZE_CAP_OVERRIDE:-}" ]; then SIZE_CAP=$PROBE_CAP; fi
@@ -53,7 +104,7 @@ if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ] && [ -z "${SIZE_CAP_OVERRIDE:-}" ];
 # the first one given is 2 (session.h keeps 1 for host builds). A mkdir lock guards read, add one, write. Prints the number.
 # It is a subshell on purpose: its traps die with it, so `build.sh all` (fetch, then the PC build, one shell) never fires
 # the release again later. A missing counter continues after the highest valid build_number of out/MANIFEST.json, MANIFEST-release.json and
-# MANIFEST-debug.json (PLAN 3.5 "Which manifests").
+# MANIFEST-debug.json and every MANIFEST-debug-<set>.json (PLAN 3.5 "Which manifests").
 # BUILD_NUMBER_LOCK_WAIT is the seconds to wait for the lock (default 10; the tests shorten it).
 do_number() (
     dir=${THREEDS_MCP_STATE_DIR:-}; [ -n "$dir" ] || dir=$HOME/.local/state/3ds-mcp
@@ -83,7 +134,7 @@ for path in sys.argv[1:]:
         continue
     if isinstance(n, int) and not isinstance(n, bool) and 2 <= n <= 65535 and (best == "" or n > best):
         best = n
-print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json") || seen=""
+print(best)' "$OUT/MANIFEST.json" "$OUT/MANIFEST-release.json" "$OUT/MANIFEST-debug.json" "$OUT"/MANIFEST-debug-*.json) || seen=""
         [ -z "$seen" ] || last=$seen
     fi
     [ "$last" -lt 65535 ] || die "build number counter is at 65535 (a u16); it never wraps: see PLAN 3.5"
@@ -119,7 +170,7 @@ do_fetch() {
         number=$(do_number) || exit 1
         build_line="STAMP_BUILD=$number"
     fi
-    printf 'STAMP_COMMIT=%s\nSTAMP_MODE=%s\nSTAMP_DEBUG=%s\n' "$LUMA_COMMIT" "$MODE" "$DEBUG" > "$OUT/fetch-stamp.env"
+    printf 'STAMP_COMMIT=%s\nSTAMP_MODE=%s\nSTAMP_DEBUG=%s\nSTAMP_SET=%s\n' "$LUMA_COMMIT" "$MODE" "$DEBUG" "$SET" > "$OUT/fetch-stamp.env"
     [ -z "$build_line" ] || echo "$build_line" >> "$OUT/fetch-stamp.env"
     echo "fetch ok: $LUMA_TAG $LUMA_COMMIT ($MODE)"
 }
@@ -136,7 +187,7 @@ check_toolchain() {
 
 # Delete this mode's outputs (M0 SF-10), so a failed build cannot leave a stale file behind.
 clear_outputs() {
-    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt"
+    rm -f "$OUT/rosalina-$NAME.cxi" "$OUT/MANIFEST-$NAME.json" "$OUT/stack-$NAME.txt" "$OUT/nm-$NAME.txt"
 }
 
 # PLAN 3.5: a patched build must carry its own STAMP_BUILD. The core keeps the string `MCP-BUILD <n>u`; if MCP_DEFINES
@@ -148,11 +199,27 @@ check_build_marker() { # $1 = the linked ELF, $2 = STAMP_BUILD
     case "$hits" in ''|0|*[!0-9]*) die "the module does not carry build $2: MCP_DEFINES did not reach the compile (P1)" ;; esac
 }
 
+# Review 2 S1: each tagged switch's tag (mcp_tag_<switch without MCP_, lower case>) is in the ELF exactly when the switch is
+# in this build's set. $1 = the nm listing.
+check_tags() {
+    for sw in $TAGGED; do
+        tag=mcp_tag_$(printf '%s' "${sw#MCP_}" | tr '[:upper:]' '[:lower:]')
+        case " $MEMBERS " in *" $sw "*) want=1 ;; *) want=0 ;; esac
+        if grep -q " $tag\$" "$1"; then have=1; else have=0; fi
+        [ "$have" = "$want" ] || die "tag proof: $tag is $([ "$have" = 1 ] && echo present || echo absent) but $sw is $([ "$want" = 1 ] && echo in || echo not in) set $SET"
+    done
+    echo "tag proof ok: set $SET"
+}
+
 do_build() {
-    unset STAMP_BUILD # an environment value must not stand in for a missing line of the stamp
+    unset STAMP_BUILD STAMP_SET # an environment value must not stand in for a missing line of the stamp
     # shellcheck disable=SC1091
     . "$OUT/fetch-stamp.env"
     [ "$STAMP_MODE" = "$MODE" ] && [ "$STAMP_DEBUG" = "$DEBUG" ] || die "fetch stamp ($STAMP_MODE, debug $STAMP_DEBUG) does not match the flags; run fetch again"
+    if [ "$MODE" = patched ] && [ "$DEBUG" = 1 ]; then # S4: a debug stamp belongs to one set
+        [ -n "${STAMP_SET:-}" ] || die "fetch stamp has no STAMP_SET; run fetch again"
+        [ "$STAMP_SET" = "$SETNAME" ] || die "fetch stamp (set $STAMP_SET) does not match --debug=$SETNAME; run fetch again"
+    fi
     # a patched build needs the stamp's number; tested with ${..:-} because set -u names no cause (before any toolchain check)
     if [ "$MODE" = patched ]; then
         [ -n "${STAMP_BUILD:-}" ] || die "fetch stamp has no STAMP_BUILD; run fetch again"
@@ -162,7 +229,10 @@ do_build() {
     [ "$SIZE_CAP" -gt 0 ] || die "SIZE_CAP is 0: set it in pins.env (first build: SIZE_CAP_OVERRIDE=99999999)"
     [ "$DRILL" = 0 ] || [ "$STOCK" = 1 ] || die "--drill needs a stock build"
     unset MCP_DEFINES # patch P1 reads it: a stray value in the job's environment must not turn a release build into a debug build
-    [ "$DEBUG" = 0 ] || export MCP_DEFINES="-DMCP_DEBUG -DMCP_SELFTEST" # SELFTEST is the core's test hook; a debug build compiles it in (M2-2, SELFTEST wireless_off)
+    defs=""
+    [ "$DEBUG" = 0 ] || defs="-DMCP_DEBUG"
+    for m in $MEMBERS; do defs="${defs:+$defs }-D$m"; done # one -D per switch of the set, table order, never =1
+    [ -z "$defs" ] || export MCP_DEFINES="$defs"
     [ "$MODE" != patched ] || export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }-DMCP_BUILD_NUMBER=${STAMP_BUILD}u"
     PYTHONPATH="$ROOT"; export PYTHONPATH
     SM="$UP/sysmodules"
@@ -177,21 +247,21 @@ do_build() {
     BASE="$SM/rosalina/rosalina.cxi"
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
-    if [ "$STOCK" = 0 ] && [ "$DEBUG" = 0 ]; then
-        # a release build carries no probe code: #ifdef and the unset above are the means, this is the proof (M1s-2 review nit 9).
+    if [ "$STOCK" = 0 ]; then
         # Not piped: the nm status must show. A symbol list that cannot be read fails the build too.
-        arm-none-eabi-nm "$SM/rosalina/rosalina.elf" > "$OUT/nm-release.txt" || die "nm could not read rosalina.elf"
-        [ -s "$OUT/nm-release.txt" ] || die "nm gave no symbols for rosalina.elf"
-        if grep -q 'McpProbe_' "$OUT/nm-release.txt"; then die "release build carries McpProbe_ symbols"; fi
-        rm -f "$OUT/nm-release.txt"
+        arm-none-eabi-nm "$SM/rosalina/rosalina.elf" > "$OUT/nm-$NAME.txt" || die "nm could not read rosalina.elf"
+        [ -s "$OUT/nm-$NAME.txt" ] || die "nm gave no symbols for rosalina.elf"
+        # a release build carries no probe code: #ifdef and the unset above are the means, this is the proof (M1s-2 review nit 9)
+        if [ "$DEBUG" = 0 ] && grep -q 'McpProbe_' "$OUT/nm-$NAME.txt"; then die "release build carries McpProbe_ symbols"; fi
+        check_tags "$OUT/nm-$NAME.txt"
     fi
     if [ "$STOCK" = 0 ]; then
         # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
-        mode=release; [ "$DEBUG" = 0 ] || mode=debug
+        mode=release; SWITCHES_ARG=""; [ "$DEBUG" = 0 ] || { mode=debug; SWITCHES_ARG=1; }
         rm -rf "$OUT/ci"; mkdir -p "$OUT/ci"
         cp "$SM"/rosalina/build/*.ci "$OUT/ci/"
         # not piped to tee: a pipe would hide the check's exit status
-        if python3 "$RM/tools/stack_sum.py" --ci-dir "$OUT/ci" --entries "$RM/stack-entries.txt" --mode "$mode" > "$OUT/stack-$NAME.txt"; then
+        if python3 "$RM/tools/stack_sum.py" --ci-dir "$OUT/ci" --entries "$RM/stack-entries.txt" --mode "$mode" ${SWITCHES_ARG:+--switches "$MEMBERS"} > "$OUT/stack-$NAME.txt"; then
             cat "$OUT/stack-$NAME.txt"
         else
             cat "$OUT/stack-$NAME.txt"; die "stack check failed"
@@ -214,7 +284,7 @@ do_build() {
     tools=$(printf '{"gcc":"%s","pacman":"%s"}' "$(arm-none-eabi-gcc -dumpfullversion)" \
         "$(pacman -Q devkitARM libctru 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')")
     [ -x "$HOST_CC" ] || [ -x "$HOST_CC.exe" ] || die "host C compiler $HOST_CC not found (B0-4 must not be skipped)"
-    make -C "$RM/host" test CC="$HOST_CC"
+    if [ "$HOST_TESTS" = 1 ]; then make -C "$RM/host" test CC="$HOST_CC"; fi
     # the file for this mode appears only after every check above and the host tests passed
     [ "$DRILL" != 0 ] || cp "$BASE" "$OUT/rosalina-$NAME.cxi"
     drillfields=""
@@ -227,7 +297,8 @@ do_build() {
     numfields=""; [ "$MODE" != patched ] || numfields="--json-field build_number=$STAMP_BUILD"
     # shellcheck disable=SC2086 # $drillfields and $numfields are flag lists on purpose (no spaces inside a value)
     python3 -m threeds_mcp.rosalina.cxi manifest "$BASE" --cap "$SIZE_CAP" --out "$OUT/MANIFEST-$NAME.json" \
-        --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$NAME" --field "debug=$DEBUG" \
+        --field "luma_tag=$LUMA_TAG" --field "luma_commit=$STAMP_COMMIT" --field "mode=$(case $NAME in debug-*) echo debug ;; *) echo "$NAME" ;; esac)" --field "debug=$DEBUG" \
+        --field "host_tests=$([ "$HOST_TESTS" = 1 ] && echo ran || echo skipped)" --field "debug_set=$SET" --json-field "debug_switches=$SWITCHES_JSON" \
         --field "build_name=$([ "$STOCK" = 1 ] && echo "stock-$LUMA_TAG" || echo "$BUILD_NAME")" \
         --json-field "toolchain=$tools" --json-field "elf_size=$elfsize" --json-field "stock_modules=$modules" $drillfields $numfields
 }
@@ -239,7 +310,8 @@ do_pc() {
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
-    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug"
+    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"
+    [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
     clear_outputs
     [ "$DRILL" != 0 ] || rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json"
@@ -249,7 +321,7 @@ do_pc() {
         --into "$OUT/pc" --devkitpro "${DEVKITPRO_PC_OVERRIDE:-$DEVKITPRO_PC}" --env "SIZE_CAP_OVERRIDE=$SIZE_CAP" \
         --pull 'rosalina-mcp/out/**' -- "sh rosalina-mcp/build.sh build$flags" || return $?
     # only this mode's files: the PC tree persists and holds other modes' and legacy files
-    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt"; do
+    for f in "rosalina-$NAME.cxi" "MANIFEST-$NAME.json" "stack-$NAME.txt" "nm-$NAME.txt"; do
         [ ! -f "$OUT/pc/rosalina-mcp/out/$f" ] || cp "$OUT/pc/rosalina-mcp/out/$f" "$OUT/$f"
     done
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
@@ -272,5 +344,6 @@ case "$STEP" in
     fetch) do_fetch ;;
     build) do_build ;;
     number) do_number ;;
+    sets) printf '%s\n' "$SETS" ;;
     all) do_fetch; do_pc ;;
 esac

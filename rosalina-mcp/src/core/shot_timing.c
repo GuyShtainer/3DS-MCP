@@ -20,7 +20,9 @@ void shot_levers_set(uint8_t mask)
     g_levers = (uint8_t)(mask & LEVER_MASK);
 }
 
-#ifdef MCP_SELFTEST
+#ifdef MCP_SELFTEST_TIMING
+
+const char mcp_tag_selftest_timing[] = "T5b"; /* read by st_serialize: in the ELF exactly when T5b is linked */
 
 typedef struct {
     uint32_t seq;
@@ -198,6 +200,7 @@ uint32_t st_ring_count(void)
 
 size_t st_serialize(uint8_t *out, size_t cap)
 {
+    (void)*(const volatile char *)mcp_tag_selftest_timing;
     uint32_t n = st_ring_count();
     uint32_t first = (g_ring_n < ST_RING) ? 0u : (g_ring_n % ST_RING);
     uint32_t i;
@@ -238,4 +241,4 @@ size_t st_serialize(uint8_t *out, size_t cap)
     return need;
 }
 
-#endif /* MCP_SELFTEST */
+#endif /* MCP_SELFTEST_TIMING */

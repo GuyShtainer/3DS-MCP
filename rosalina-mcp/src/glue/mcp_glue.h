@@ -69,7 +69,7 @@ bool McpMain_StopRequested(void);
 bool McpMain_StartRequested(void); /* the worker: a start was asked for */
 void McpMain_EndStart(void);       /* the worker: the start ended (ok or failed); a new request is allowed */
 Handle McpMain_WorkEvent(void);
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
 void McpMain_RequestHoldToggle(void); /* the debug page: hold or free the arenas after the menu closes */
 bool McpMain_TakeHoldRequest(void);
 #endif
@@ -85,6 +85,17 @@ void McpMain_ServeRequests(void);  /* mcp_work, every pass */
 void McpMain_GetIni(McpIni *out);  /* a copy of the settings as last read or saved (the page's lines) */
 const GrantList *McpMain_Grants(void); /* the granted folders; read-only, may change between two reads (a shown line can be stale) */
 bool McpMain_LinkRunning(void);    /* up or on its way (ready, waiting for Wi-Fi, listen failed, starting, settling, released) */
+
+/* ---- mcp_probe.c: the tags of the probe tools (PLAN 3.5; each is read once by one entry function) ---- */
+#ifdef MCP_TOOL_PROBE
+extern const char mcp_tag_tool_probe[]; /* T1: McpProbe_Start */
+#endif
+#ifdef MCP_PROBE_NETCMDS
+extern const char mcp_tag_probe_netcmds[]; /* T2: cmd_send */
+#endif
+#ifdef MCP_PROBE_NETLEVERS
+extern const char mcp_tag_probe_netlevers[]; /* T3: McpProbe_NetLevers */
+#endif
 
 /* ---- mcp_page.c ---- */
 void McpPage_SetInert(const char *word); /* Mcp_Init, inert: the menu title becomes the word (PLAN 3.4) */
@@ -147,7 +158,8 @@ u32 McpMem_HeldTotal(void);        /* bytes held in all arenas, whole 4096-byte 
  * while it is held no other arena is taken. NULL when refused. */
 uint8_t *McpMem_BurstTake(size_t bytes);
 void McpMem_BurstGive(uint8_t *p);
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
+extern const char mcp_tag_tool_hold[]; /* T4's tag (PLAN 3.5): read by McpMem_DebugHoldToggle */
 bool McpMem_DebugHoldToggle(void); /* debug switch: hold the job, stream and snapshot arenas (960 KB); true = held now */
 #endif
 
@@ -158,8 +170,11 @@ int McpPlat_RandomPrime(const uint8_t pool[32], int *jitter_ok); /* mcp_work, on
 void McpPlat_RandomFeed(uint32_t keys); /* the page: a button event, mixed into the fallback seed */
 bool McpPlat_Paired(void);    /* a key is stored (key.bin was read or written); the key itself never leaves mcp_plat.c */
 int McpPlat_KeyForget(void);  /* mcp_work: key.bin and its .tmp deleted, the RAM key cleared, the key generation bumped; 0 or a PLAT_E_* */
-void McpPlat_Radio(int on);   /* the debug SELFTEST wireless_off: nwm::EXT wireless on or off (no-op in a release build) */
-int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg); /* CmdCtx.selftest_glue (debug builds) */
-void McpPlat_WorkTick(void);  /* mcp_work, every pass: the debug radio timer */
+void McpPlat_Radio(int on);   /* the SELFTEST wireless_off: nwm::EXT wireless on or off (real under MCP_SELFTEST_RADIO, else a no-op stub) */
+int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg); /* CmdCtx.selftest_glue: real under MCP_SELFTEST_RADIO or MCP_SELFTEST_BOOT, else a stub */
+void McpPlat_WorkTick(void);  /* mcp_work, every pass: the radio timer under MCP_SELFTEST_RADIO, else a stub */
+#ifdef MCP_SELFTEST_RADIO
+extern const char mcp_tag_selftest_radio[]; /* T5c's tag (PLAN 3.5) */
+#endif
 
 #endif

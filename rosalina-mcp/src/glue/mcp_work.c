@@ -223,10 +223,12 @@ static bool start_link(bool from_page)
     g_cmd.delete_setting = cfg->delete_setting;
     McpMem_SetHeldCap(g_cmd.held_cap);
     g_cmd.held_total = McpMem_HeldTotal; /* the timing record's held_at_take */
-#ifdef MCP_DEBUG
+#ifdef MCP_SELFTEST_TIMING
     g_cmd.burst_take = McpMem_BurstTake; /* SELFTEST 9 (a release build leaves them NULL: UNSUPPORTED until the burst tool) */
     g_cmd.burst_give = McpMem_BurstGive;
-    g_cmd.selftest_glue = McpPlat_RunSelftestGlue; /* SELFTEST 4 wireless_off N (PLAN 4.6); debug builds only, a release build answers UNSUPPORTED */
+#endif
+#if defined(MCP_SELFTEST_RADIO) || defined(MCP_SELFTEST_BOOT)
+    g_cmd.selftest_glue = McpPlat_RunSelftestGlue; /* SELFTEST 4 wireless_off N (PLAN 4.6); other builds answer UNSUPPORTED */
 #endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
@@ -263,7 +265,7 @@ void McpWork_ThreadMain(void)
         McpMain_ServeRequests();
         if (g_started && !McpNet_Running())
             g_started = false; /* the page turned the link off (or mcp_net ended on low memory): no worker steps without a net */
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
         if (!plat_menu_is_open() && g_cmd.link.send_active == 0u && McpMain_TakeHoldRequest()) /* N10: not while a shot sends */
             (void)McpMem_DebugHoldToggle();
 #endif

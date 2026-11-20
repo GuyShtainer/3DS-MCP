@@ -7,7 +7,7 @@
  *   s2 no poll before a send (the plat layer polls only after a would-block; session_send_judge decides)
  *   s3 TCP_NODELAY on each link socket     s4 SO_SNDBUF of 64 KB on each link socket
  *
- * Timing record (MCP_SELFTEST builds only; release builds compile every st_* call to nothing): the ticks of one SHOT
+ * Timing record (MCP_SELFTEST_TIMING builds only, T5b; release builds compile every st_* call to nothing): the ticks of one SHOT
  * split over the phases, one phase at a time: st_mark(p) adds the ticks since the last mark to phase p, so the phases
  * sum to the total exactly. A ring of 64 per-frame records serves a burst. mcp_net writes nothing to the SD.
  *
@@ -58,7 +58,8 @@ typedef enum { ST_ARENA = 0, ST_COPY, ST_CONVERT, ST_ENCODE, ST_HASH, ST_SEND, S
 uint8_t shot_levers(void);
 void shot_levers_set(uint8_t mask); /* ignores bits above LEVER_MASK */
 
-#ifdef MCP_SELFTEST
+#ifdef MCP_SELFTEST_TIMING
+extern const char mcp_tag_selftest_timing[]; /* T5b's tag (PLAN 3.5), read by st_serialize */
 void st_begin(unsigned screens);       /* reset the record and start the clock */
 void st_mode(uint8_t mode);            /* ShotMode of this shot */
 void st_mark(StPhase p);

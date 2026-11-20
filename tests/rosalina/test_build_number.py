@@ -123,7 +123,7 @@ def stamp(tree, text):
 @pytest.mark.parametrize("flags,mode,debug", [([], "patched", 0), (["--debug"], "patched", 1)])
 def test_a_patched_build_without_stamp_build_fails_before_any_toolchain_check(env, tmp_path, flags, mode, debug):
     tree = make_tree(tmp_path / "t")
-    stamp(tree, f"STAMP_COMMIT=abc\nSTAMP_MODE={mode}\nSTAMP_DEBUG={debug}\n")
+    stamp(tree, f"STAMP_COMMIT=abc\nSTAMP_MODE={mode}\nSTAMP_DEBUG={debug}\n" + ("STAMP_SET=full\n" if debug else ""))
     env["env"]["STAMP_BUILD"] = "9"  # a value from the environment must not stand in for the stamp's line
     done = sh(env, tree, "build", *flags)
     assert done.returncode != 0 and "fetch stamp has no STAMP_BUILD; run fetch again" in done.stderr, done.stderr

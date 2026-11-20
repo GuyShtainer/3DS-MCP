@@ -40,7 +40,7 @@ static volatile u32 g_floor = MCP_FLOOR_DEFAULT;
 static volatile u32 g_cap; /* the total-held cap, 0 = none */
 static int g_burst_which = -1; /* the arena a burst holds (its own, or the shot arena as the fallback), else -1 */
 static LightLock g_lock;
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
 static bool g_held;
 #endif
 
@@ -201,16 +201,19 @@ void McpMem_GiveAll(void)
 {
     for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
         McpMem_Give(i);
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
     g_held = false; /* nothing is held after this: the next toggle must take, not give */
 #endif
 }
 
-#ifdef MCP_DEBUG
+#ifdef MCP_TOOL_HOLD
+const char mcp_tag_tool_hold[] = "T4"; /* read by McpMem_DebugHoldToggle: in the ELF exactly when T4 is linked */
+
 /* The debug hold switch (PLAN 2.4 "Proof on hardware"): job 512 KB + stream output 64 KB + snapshot 384 KB = 960 KB.
  * If the 512 KB mapping fails, the job arena is tried at 256 KB (the §2.4 fallback), so the hold is 704 KB. */
 bool McpMem_DebugHoldToggle(void)
 {
+    (void)*(const volatile char *)mcp_tag_tool_hold;
     /* N10: STREAM_OUT is given by index, not by owner: refuse the toggle while a JPEG shot or a stream holds an arena */
     if (g_held && g_arena[MCP_ARENA_STREAM_OUT].size != 0u && !g_arena[MCP_ARENA_STREAM_OUT].dbg)
         return g_held; /* a stream or a JPEG shot owns the output arena: giving it by index would free their buffer */

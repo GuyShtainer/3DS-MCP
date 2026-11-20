@@ -114,3 +114,52 @@ def test_entries_file_rejects_a_bad_line(tmp_path: Path) -> None:
     bad.write_text("entry\n", encoding="utf-8")
     with pytest.raises(stack_sum.StackError):
         stack_sum.read_entries(bad, "release")
+
+
+def _switch_fixture(tmp_path: Path, built: bool) -> tuple[Path, Path]:
+    nodes = {"root": frame(8)}
+    if built:
+        nodes["tied"] = frame(8)
+    (tmp_path / "a.ci").write_text(ci(nodes, []), encoding="utf-8")
+    entries = tmp_path / "entries.txt"
+    entries.write_text("root 0x1000\ntied 0x1000 debug MCP_TOOL_X\nplain 0x1000 debug optional\n", encoding="utf-8")
+    return tmp_path, entries
+
+
+def _run(tmp_path: Path, built: bool, switches: str | None) -> int:
+    ci_dir, entries = _switch_fixture(tmp_path, built)
+    argv = ["--ci-dir", str(ci_dir), "--entries", str(entries), "--mode", "debug"]
+    if switches is not None:
+        argv += ["--switches", switches]
+    return stack_sum.main(argv)
+
+
+def test_switch_entry_is_required_when_the_set_holds_it(tmp_path: Path) -> None:
+    assert _run(tmp_path, True, "MCP_TOOL_X MCP_OTHER") == 0
+    assert _run(tmp_path, False, "MCP_TOOL_X") == 1  # on but not built
+
+
+def test_switch_entry_is_skipped_when_off_and_absent(tmp_path: Path) -> None:
+    assert _run(tmp_path, False, "MCP_OTHER") == 0
+    assert _run(tmp_path, False, "") == 0
+
+
+def test_switch_entry_built_while_off_is_an_error(tmp_path: Path) -> None:
+    assert _run(tmp_path, True, "MCP_OTHER") == 1
+
+
+def test_switch_entry_without_switches_is_required(tmp_path: Path) -> None:
+    assert _run(tmp_path, True, None) == 0
+    assert _run(tmp_path, False, None) == 1
+
+
+def test_old_debug_forms_are_unchanged(tmp_path: Path) -> None:
+    entries = tmp_path / "e.txt"
+    entries.write_text("a 0x100\nb 0x100 debug\nc 0x100 debug optional\n", encoding="utf-8")
+    assert [e[0] for e in stack_sum.read_entries(entries, "release")] == ["a"]
+    assert [e[0] for e in stack_sum.read_entries(entries, "debug")] == ["a", "b", "c"]
+    assert "c" in stack_sum.OPTIONAL and stack_sum.REQUIRES == {}
+    bad = tmp_path / "bad.txt"
+    bad.write_text("a 0x100 debug lowercase\n", encoding="utf-8")
+    with pytest.raises(stack_sum.StackError):
+        stack_sum.read_entries(bad, "debug")

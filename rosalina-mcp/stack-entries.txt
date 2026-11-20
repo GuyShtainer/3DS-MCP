@@ -10,14 +10,16 @@ McpNet_ThreadMain          0x4000
 McpEnc_ThreadMain          0x4000
 # Probe threads (mcp_probe.c): the probe thread, the 4961 server, and the sub-threads of services/threads.
 # `optional` = a probe behind its own MCP_PROBE_* switch (default off): skipped when its function is not built.
-McpProbe_ThreadMain        0x4000  debug
+# `debug MCP_X` (SZ-1) = tied to one switch of the debug set: required when build.sh's set holds MCP_X, an error when the
+# function is built and the set lacks it (stack_sum.py --switches).
+McpProbe_ThreadMain        0x4000  debug  MCP_TOOL_PROBE
 McpProbe_Mem               0x4000  debug  optional
 McpProbe_Threads           0x4000  debug  optional
 McpProbe_Services          0x4000  debug  optional
 McpProbe_AmCancel          0x4000  debug  optional
 McpProbe_Net               0x4000  debug  optional
 McpProbe_Hold              0x4000  debug  optional
-McpProbe_ServerMain        0x3000  debug
+McpProbe_ServerMain        0x3000  debug  MCP_TOOL_PROBE
 McpProbe_ThreadBody        0x1000  debug  optional
 McpProbe_StepPs            0x1000  debug  optional
 McpProbe_StepPtm           0x1000  debug  optional
@@ -28,5 +30,5 @@ McpProbe_StepAmCancel      0x1000  debug  optional
 McpProbe_AmRetest          0x4000  debug  optional
 McpProbe_AmRetest23        0x4000  debug  optional
 McpProbe_AmAfterBoot       0x4000  debug  optional
-McpProbe_NetLevers         0x4000  debug
-McpProbe_NlRecv            0x1000  debug
+McpProbe_NetLevers         0x4000  debug  MCP_PROBE_NETLEVERS
+McpProbe_NlRecv            0x1000  debug  MCP_PROBE_NETLEVERS

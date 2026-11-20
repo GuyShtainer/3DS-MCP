@@ -586,3 +586,41 @@ def test_describe_says_low_memory_under_the_floor_and_not_at_it():
     assert under["low_memory"] == "low memory (an applet may be open)"
     at = _described(status_payload(free_system=1000, floor=1000))["console"]
     assert "low_memory" not in at
+
+
+def _status_with_build(number):
+    from tests.link.test_frames import vector
+
+    payload = bytearray(vector("status_ok_119"))
+    payload[0:2] = number.to_bytes(2, "little")
+    return frames.decode_status(bytes(payload))
+
+
+def _manifest(folder, name, number, digest, **extra):
+    import json
+
+    body = {"sha256": digest * 64, "size": 1000, "size_cap": 2000, "build_number": number, **extra}
+    (folder / name).write_text(json.dumps(body), encoding="utf-8")
+
+
+def _debug_set_of(folder, number):
+    table = RouteTable(lambda: det(), lambda: 0.0, build_dir=folder)
+    table.refresh()
+    table.note_status(_status_with_build(number))
+    return table.describe()["debug_set"]
+
+
+def test_debug_set_is_the_matched_manifests_set_or_release(tmp_path):
+    _manifest(tmp_path, "MANIFEST-debug-h1c.json", 7, "a", debug_set="h1c", mode="debug")
+    _manifest(tmp_path, "MANIFEST-debug-h1b.json", 8, "b", debug_set="h1b", mode="debug")
+    _manifest(tmp_path, "MANIFEST-release.json", 9, "c", mode="release", debug_set="release")
+    assert _debug_set_of(tmp_path, 7) == "h1c"
+    assert _debug_set_of(tmp_path, 8) == "h1b"
+    assert _debug_set_of(tmp_path, 9) == "release"
+
+
+def test_debug_set_not_known_when_unmatched_or_ambiguous(tmp_path):
+    _manifest(tmp_path, "MANIFEST-debug-h1c.json", 7, "a", debug_set="h1c", mode="debug")
+    assert _debug_set_of(tmp_path, 3) == "not known"
+    _manifest(tmp_path, "MANIFEST-debug-h1b.json", 7, "b", debug_set="h1b", mode="debug")  # same number, other build
+    assert _debug_set_of(tmp_path, 7) == "not known"
