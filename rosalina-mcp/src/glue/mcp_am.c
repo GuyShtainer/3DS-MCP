@@ -32,7 +32,7 @@ static u8 *g_arena;
 
 static int fail(Result r)
 {
-    return (int)r; /* a libctru Result is below -0x10000000 when it failed; the core tells it from a PLAT_E_* by that */
+    return (int)r; /* a libctru Result is below -0x1000 when it failed; the core tells it from a PLAT_E_* by that */
 }
 
 int plat_am_open(void)
@@ -105,7 +105,7 @@ int plat_am_title_list(uint32_t start, uint32_t max, PlatTitle *out, uint32_t *g
             b = max - k;
         r = AM_GetTitleInfo(MEDIATYPE_SD, b, &g_ids[i], g_info);
         if (R_FAILED(r))
-            b_ok = false; /* one title in the batch has no readable info: read them one at a time, leave that one out (N5) */
+            b_ok = false; /* one title in the batch has no readable info: read them one at a time, skip that one's info */
         for (j = 0; j < b; j++)
         {
             PlatTitle *t;

@@ -361,7 +361,7 @@ async def test_a_cia_that_needs_a_seed_is_refused_before_the_link(trig):
 async def test_an_encrypted_cia_is_refused_because_its_save_size_is_unknown(trig):
     t = trig(dead_link=True)  # nothing may be sent
     text = await t.text("n3ds_title_install", path=cia_file(t, encrypted=True), app="app1")
-    assert text.startswith("REFUSED save_in_title") and "unknown" in text and t.rig.guard.confirms == [], text
+    assert text.startswith("REFUSED cia_encrypted") and "unknown" in text and t.rig.guard.confirms == [], text
 
 
 @pytest.mark.parametrize(("bit", "tool"), [(CAP_TITLE_LIST, "n3ds_title_list"), (CAP_INSTALL, "n3ds_title_install"),
@@ -610,9 +610,9 @@ async def test_s3_the_tool_description_carries_the_reboot_first_line(trig):
 
 async def test_s_a_an_ncch_without_nocrypto_or_without_an_exheader_is_refused_save_size_unknown(trig):
     t = trig(dead_link=True)
-    for kw in ({"nocrypto": False}, {"exheader": False}):
+    for kw, code in (({"nocrypto": False}, "cia_encrypted"), ({"exheader": False}, "save_in_title")):
         text = await t.text("n3ds_title_install", path=cia_file(t, **kw), app="app1")
-        assert text.startswith("REFUSED save_in_title") and "unknown" in text, (kw, text)
+        assert text.startswith(f"REFUSED {code}") and "unknown" in text, (kw, text)
 
 
 async def test_s_a_a_manifest_with_a_save_size_is_refused_before_any_byte(trig):
@@ -689,3 +689,16 @@ def test_n_b_the_fake_arm_state_without_a_good_value_is_a_usage_error_not_a_cras
     done = subprocess.run([str(fakeconsole), "--port", "0", *args], capture_output=True, text=True, timeout=20, check=False)
     assert done.returncode == 2, done  # the usage exit, never a signal (negative)
     assert "usage" in done.stderr
+
+
+def test_n4_an_old_routeless_confirm_record_reads_as_no_yes(tmp_path):
+    import json
+    import os
+    d = tmp_path / "state"
+    d.mkdir(mode=0o700)
+    old_key = f"digest-app1:{TID:016X}"  # the pre-route key shape
+    p = d / "installs.json"
+    p.write_text(json.dumps({"version": 1, "confirmed": {old_key: {"utc": "2026-01-01T00:00:00Z"}}}))
+    os.chmod(p, 0o600)
+    c = InstallConfirms(d)
+    assert not c.has("link", "digest-app1", TID) and not c.has("fbi", "digest-app1", TID)

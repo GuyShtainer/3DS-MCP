@@ -16,7 +16,7 @@
 
 #define AMF_TITLES 600
 #define AMF_TICKETS 400
-#define AMF_PENDING 8
+#define AMF_PENDING 16
 #define AMF_INVALID_STATE ((int32_t)0xD8A08004u) /* result summary 5 */
 #define AMF_NOT_FOUND ((int32_t)0xD8A08005u)     /* a made-up "not found" for delete calls (its summary is 5 too, like InvalidState) */
 #define AMF_GENERIC_FAIL ((int32_t)0xC8804478u)  /* some other AM failure */

@@ -45,8 +45,8 @@ typedef struct {
     uint32_t held_cap_kb; /* the total-held cap in KB; 0 = none (PLAN 2.4); from M2-1 the glue passes it to CmdCtx.held_cap */
 } McpIni;
 
-/* The shipped defaults: enabled 0, port 4960, write and install allowed, delete "own", no protect ids (the
- * shipped protect list of PLAN 7.3 is the caller's to fill in), quality 2, 10 fps, floor 1,024 KB. */
+/* The shipped defaults: enabled 0, port 4960, write and install allowed, delete "own", no protect ids of its own (the
+ * built-in protect floor, TITLE_BUILTIN_PROTECT_FBI in cmd_title.h, applies in addition to the ini's ids), quality 2, 10 fps, floor 1,024 KB. */
 void ini_defaults(McpIni *c);
 
 /* The damaged state: link off, allow_write 0, allow_install 0, delete off, no protect ids, other fields default. */

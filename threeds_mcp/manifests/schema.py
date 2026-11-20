@@ -33,8 +33,9 @@ PROBE_TREE = "sdmc:/3ds-mcp/probe"  # the probe folders (Phase 3 PLAN 3.7): neve
 PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")  # a probe folder name = process8; the same rule the app's path builder applies
 
 # The fields that decide what the server may do with an app. A change to any of them makes the manifest
-# pending again (a guard ``confirm``); a change only to the others (``title``, ``save_size``, comments,
-# formatting, key order) does not. ``symbols`` covers each symbol's NAME and SIZE, never its address (an address
+# pending again (a guard ``confirm``); a change only to the others (``title``, comments,
+# formatting, key order) does not. ``save_size`` is a widening field (the link install
+# leans on it). ``symbols`` covers each symbol's NAME and SIZE, never its address (an address
 # is only a cross-check; a rebuild moves it, W1-1).
 WIDENING_FIELDS = (
     "title_id",

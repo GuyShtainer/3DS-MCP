@@ -931,6 +931,7 @@ static void test_hash_mismatch_and_tickets(void)
 static void test_refused_cancel_and_invalid_state(void)
 {
     Snap a, b;
+    unsigned i;
     /* AM refuses the cancel: ERR AM, am_refused, cancel result 16 */
     world(1);
     open_basic();
@@ -991,6 +992,19 @@ static void test_refused_cancel_and_invalid_state(void)
     am.finish_fails = 0;
     expect(reboot() == 1, "finish fails: the next boot closes the op");
     expect(!am_has_pending(TID(1)) && !am_has_title(TID(1)), "finish fails: still nothing pending after the boot");
+    /* N-I: a failed finish with 16 foreign pending titles: ours may be beyond the read, so unknown, never clean */
+    world(1);
+    open_basic();
+    for (i = 0; i < 16u; i++) {
+        am.pending[i] = TID(0x800 + i);
+    }
+    am.n_pending = 16;
+    am.finish_fails = 1;
+    expect(install(BLK, BIG, TID(1), 0) == MCP_E_AM, "16 pending: finish fails, ERR AM");
+    expect(jc(JSTEP_CANCEL) == 1 && jlast(JSTEP_CANCEL) != 0u, "16 pending: the cancel line is non-zero");
+    expect(am_has_ticket(TID(1)), "16 pending: the ticket rule is skipped, the ticket is kept");
+    am.finish_fails = 0;
+    expect(reboot() == 0 && jc(JSTEP_CANCEL_AT_BOOT) == 0, "16 pending: no cancel-at-boot line while the read is full");
 }
 
 static void test_cancel_paths(void)
@@ -1518,6 +1532,36 @@ static void test_review_fixes(void)
     expect(am_has_pending(TID(1)), "slots: the cut left a pending title");
     expect(reboot() == 1, "slots: the ninth cut install is cleaned at boot");
     expect(!am_has_pending(TID(1)) && g_t.boot_lost == 0u, "slots: nothing pending, nothing lost");
+    /* N-J: eight closed ops (cancel-at-boot written) hold no slot; two open ops in the same scan are both taken */
+    world(1);
+    open_basic();
+    for (i = 0; i < TITLE_BOOT_OPS; i++) {
+        JournalLine l;
+        memset(&l, 0, sizeof l);
+        wr_u32(l.op_id, 1u);
+        wr_u32(l.op_id + 8, 0x3000u + i);
+        strcpy(l.command, "INSTALL_BEGIN");
+        snprintf(l.target, sizeof l.target, "%016llx", (unsigned long long)TID(0x900 + i));
+        l.step = JSTEP_BEGIN;
+        l.secs = 1u;
+        expect(journal_write(&g_j, &l) == JOURNAL_OK, "order: begin line written");
+        l.step = JSTEP_CANCEL_AT_BOOT;
+        expect(journal_write(&g_j, &l) == JOURNAL_OK, "order: closing line written");
+    }
+    for (i = 0; i < 2u; i++) {
+        JournalLine l;
+        memset(&l, 0, sizeof l);
+        wr_u32(l.op_id, 1u);
+        wr_u32(l.op_id + 8, 0x4000u + i);
+        strcpy(l.command, "INSTALL_BEGIN");
+        snprintf(l.target, sizeof l.target, "%016llx", (unsigned long long)TID(0xA00 + i));
+        l.step = JSTEP_BEGIN;
+        l.secs = 1u;
+        expect(journal_write(&g_j, &l) == JOURNAL_OK, "order: open begin line written");
+        am.pending[am.n_pending++] = TID(0xA00 + i);
+    }
+    expect(reboot() == 2, "order: both open ops are cleaned in the same scan");
+    expect(g_t.boot_lost == 0u && !am_has_pending(TID(0xA00)) && !am_has_pending(TID(0xA01)), "order: closed slots were reused, nothing lost");
     /* S-B: the built-in id is protected with an empty ini list, and the ini cannot remove it */
     world(1);
     open_basic();

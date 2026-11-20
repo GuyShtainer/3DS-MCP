@@ -227,8 +227,8 @@ NCCH_SEED_FLAG = 0x20  # NCCH flags byte 7 (header offset 0x18F): "using a new k
 
 @dataclass(frozen=True)
 class InstallFacts:
-    """The facts ``n3ds_title_install`` needs. ``needs_seed`` is None when content 0 is encrypted (the flags cannot be read:
-    the reply says ``seed not checked``). A CIA that needs no decrypting by this tool is not required: AM installs it."""
+    """The facts ``n3ds_title_install`` needs. ``needs_seed`` is None when content 0 is encrypted (the flags cannot be read); the link
+    install then refuses the CIA as ``CIA_ENCRYPTED``, as it does when the NCCH lacks NoCrypto. A CIA that needs no decrypting by this tool is not required: AM installs it."""
 
     title_id: int
     version: int
@@ -236,6 +236,7 @@ class InstallFacts:
     sha256: str
     content0_encrypted: bool
     needs_seed: bool | None
+    nocrypto: bool = False  # NCCH flag 0x18F bit 0x04; False when content 0 is encrypted (not read)
     save_size: int | None = None  # exheader SaveDataSize; None when content 0 is encrypted, the NCCH is not NoCrypto or it has no exheader to read
 
 
@@ -247,6 +248,7 @@ def install_facts(data: bytes) -> InstallFacts:
         encrypted = bool(where.c_type & 0x0001)
         needs_seed: bool | None = None
         save_size: int | None = None
+        nocrypto = False
         if not encrypted:
             if where.c_size > where.content_size:
                 raise CiaError("CIA_INVALID", "content 0 is larger than the content section")
@@ -255,6 +257,7 @@ def install_facts(data: bytes) -> InstallFacts:
             if ncch[0x100:0x104] != b"NCCH":
                 raise CiaError("CIA_INVALID", "content 0 is not an NCCH")
             needs_seed = bool(ncch[0x18F] & NCCH_SEED_FLAG)
+            nocrypto = bool(ncch[0x18F] & 0x04)
             # the exheader is plain only when the NCCH says NoCrypto (0x18F bit 0x04); otherwise its bytes are ciphertext
             if ncch[0x18F] & 0x04 and _u32(ncch, 0x180) >= 0x400 and len(ncch) >= 0x200 + 0x400:
                 save_size = _u64(ncch, 0x200 + 0x1C0)
@@ -262,7 +265,7 @@ def install_facts(data: bytes) -> InstallFacts:
         raise
     except (struct.error, IndexError, ValueError, OverflowError) as exc:
         raise CiaError("CIA_INVALID", "malformed header") from exc
-    return InstallFacts(where.title_id, where.version, len(data), hashlib.sha256(data).hexdigest(), encrypted, needs_seed, save_size)
+    return InstallFacts(where.title_id, where.version, len(data), hashlib.sha256(data).hexdigest(), encrypted, needs_seed, nocrypto, save_size)
 
 
 def inspect_install(path: Path, *, max_bytes: int = MAX_CIA_BYTES) -> tuple[InstallFacts, bytes]:

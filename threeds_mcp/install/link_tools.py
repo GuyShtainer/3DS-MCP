@@ -7,7 +7,6 @@ or an answer that is not an explicit ``y``, is REFUSED). Every state-changing ca
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -133,7 +132,7 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         (SaveDataSize 0), and the first install of a manifest asks the human at the guard window once (the agent cannot answer).
         replace is own (default: replace a copy this link installed; any other installed title is REFUSED), never (an installed
         title is REFUSED) or any (replace any SD title: a human at the guard window must say yes first). A replace deletes the
-        installed copy first, and if the install then fails no copy is left. The CIA's content must not need a seed. A system
+        installed copy first, and if the install then fails no copy is left. The CIA's content must not need a seed, and content 0 must be unencrypted (NoCrypto) so its save size can be read. A system
         title, a running title and a protected title are refused by the console. After an OK the title list is read again and
         must show the title with the TMD's version. If an install was cancelled in FBI or another installer since the last
         boot, reboot first. If AM refuses a cancel, the next install needs a reboot: call n3ds_reboot."""
@@ -154,9 +153,12 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         if manifest.save_size != 0:
             return refused(Reason.SAVE_IN_TITLE, f"the manifest of {app} says save_size {manifest.save_size}: a reinstall would delete a save archive; "
                            "the link installs only titles with save_size 0 (keep saves on the SD card)")
+        if facts.content0_encrypted or not facts.nocrypto:
+            return refused(Reason.CIA_ENCRYPTED, "content 0 is encrypted or its NCCH is not marked NoCrypto, so its SaveDataSize is unknown "
+                           "and a save archive cannot be ruled out; 3DS-MCP never decrypts; nothing was sent")
         if facts.save_size is None:
-            return refused(Reason.SAVE_IN_TITLE, "the CIA's SaveDataSize is unknown (content 0 is encrypted, has no readable extended header, or "
-                           "the NCCH is not NoCrypto), so a save archive cannot be ruled out; nothing was sent")
+            return refused(Reason.SAVE_IN_TITLE, "the CIA's SaveDataSize is unknown (no readable extended header), so a save archive "
+                           "cannot be ruled out; nothing was sent")
         if facts.save_size != 0:
             return refused(Reason.SAVE_IN_TITLE, f"the CIA carries a save archive (SaveDataSize {facts.save_size}): a reinstall would delete it; "
                            "keep saves on the SD card")
