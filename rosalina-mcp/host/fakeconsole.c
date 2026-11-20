@@ -26,6 +26,10 @@
  *     --stream-still <n>     the picture stops moving after n changes (then 'same' records), --stream-stall-after <n>: the
  *                            stream peer stops reading after n frames (only on the stream connection), --stream-stall-for <ms>: the
  *                            stall ends after that long, --stream-load <ms>: added to every encode time
+ *     --jpeg                 the JPEG SHOT (capability bit 9) without the stream (--stream has both)
+ *     --jpeg-cap <bytes>     the JPEG output holds at most this many bytes (a smaller cap makes a high quality answer TOO_BIG)
+ *     --jpeg-lowmem          the 64 KB output arena is always refused: every JPEG SHOT answers LOW_MEMORY
+ *     --arena-refuse <n>     the first n snapshot-arena takes of each SHOT are refused (1: the eyes as a pair, 3: strip)
  *     --no-write             allow_write is off (M6a: every writing file command is ERR PERM_OFF)
  *     --fs-arena <bytes>     the file commands' block arena (default 512 KiB, at most 1 MiB; a write moves whole halves of it)
  *     --reboot-fails         plat_reboot returns an error. (A reboot that works restarts the fake's boot count + 1.)
@@ -77,6 +81,10 @@ typedef struct {
     int fail_journal;
     int reboot_fails;
     int stream;            /* M8b: the live screen exists (capability bit 10) */
+    int jpeg;              /* M8b-2: the JPEG SHOT exists (capability bit 9); --stream implies it */
+    unsigned jpeg_cap;     /* payload cap of the JPEG output (0 = the stream's 65,512) */
+    int jpeg_lowmem;       /* the output arena is refused */
+    int arena_refuse;      /* snapshot-arena takes refused at the start of every SHOT */
     long stream_still;     /* the picture stops moving after this many changes (-1 = never) */
     long stream_stall;     /* the stream peer stops reading after this many frames (-1 = never) */
     unsigned stream_stall_for; /* ms the stall lasts (0 = for good) */
@@ -105,10 +113,11 @@ static unsigned long g_scene_seen; /* stream_scene's counters; fresh_cmd resets 
 static unsigned long g_scene_moves;
 static uint8_t g_stream_buf[STREAM_OUT_BYTES];
 static int g_stream_buf_used;
+static int g_stream_refuse; /* --jpeg-lowmem */
 
 static uint8_t *stream_take(size_t n)
 {
-    if (n > sizeof g_stream_buf || g_stream_buf_used) {
+    if (n > sizeof g_stream_buf || g_stream_buf_used || g_stream_refuse) {
         return NULL;
     }
     g_stream_buf_used = 1;
@@ -218,10 +227,20 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->reboot_fails = 1;
         } else if (strcmp(a, "--stream") == 0) {
             o->stream = 1;
+        } else if (strcmp(a, "--jpeg") == 0) {
+            o->jpeg = 1;
+        } else if (strcmp(a, "--jpeg-lowmem") == 0) {
+            o->jpeg_lowmem = 1;
         } else if (strcmp(a, "--no-write") == 0) {
             o->no_write = 1;
         } else if (v == NULL) {
             return -1;
+        } else if (strcmp(a, "--jpeg-cap") == 0) {
+            o->jpeg_cap = (unsigned)strtoul(v, NULL, 10);
+            i++;
+        } else if (strcmp(a, "--arena-refuse") == 0) {
+            o->arena_refuse = (int)strtol(v, NULL, 10);
+            i++;
         } else if (strcmp(a, "--stream-still") == 0) {
             o->stream_still = strtol(v, NULL, 10);
             i++;
@@ -355,15 +374,19 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     (void)cmd_fs_grants_load(&g_cmd);
     plat_mem_fail_write_at(o->fs_fail_write_at);
     g_stalling = 0;
-    if (o->stream) {
+    if (o->stream || o->jpeg) {
         g_stream_buf_used = 0;
+        g_stream_refuse = o->jpeg_lowmem;
         g_scene_seen = 0;
         g_scene_moves = 0;
         g_stall_done = 0;
         stream_init(&g_stream, stream_take, stream_give, NULL);
         g_stream.inject_enc_ms = o->stream_load;
+        if (o->jpeg_cap != 0u && o->jpeg_cap < g_stream.payload_cap) {
+            g_stream.payload_cap = o->jpeg_cap;
+        }
         g_cmd.stream = &g_stream;
-        g_cmd.caps_extra = 1u << 10;
+        g_cmd.caps_extra = (o->stream ? (1u << 10) : 0u) | (1u << 9);
     }
 }
 
@@ -475,6 +498,9 @@ static int serve_all(PxSock l, const Opts *o)
             accepted += admit(c) ? 1u : 0u;
             idle_ms = 0;
         }
+        if (o->arena_refuse > 0 && g_cmd.sjpeg.state == SJ_IDLE) {
+            px.arena_fail = o->arena_refuse; /* every SHOT starts with this many refusals (the route under test) */
+        }
         for (i = 0; i < PX_CONNS; i++) {
             if (g_used[i] && session_pump(&g_sess[i]) != 0) {
                 close_conn((int)i);
@@ -495,6 +521,17 @@ static int serve_all(PxSock l, const Opts *o)
                     break;
                 }
             }
+        }
+        if (o->stream || o->jpeg) { /* mcp_enc and mcp_net's pump for the JPEG SHOT, in this one thread */
+            if (shot_jpeg_want(&g_cmd)) {
+                (void)shot_jpeg_encode(&g_cmd);
+            }
+            for (i = 0; i < PX_CONNS; i++) {
+                if (g_used[i] && shot_jpeg_pump(&g_cmd, &g_sess[i]) != 0) {
+                    close_conn((int)i);
+                }
+            }
+            (void)shot_jpeg_pump(&g_cmd, NULL);
         }
         if (o->stream) {
             stream_scene(o);

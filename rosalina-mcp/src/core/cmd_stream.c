@@ -9,6 +9,7 @@
 
 #include "cmd.h"
 #include "crc32.h"
+#include "shot_timing.h"
 #include "pixfmt.h"
 
 /* The one place the starting values live (PLAN 12.1: replaced by the H3 numbers). */
@@ -400,7 +401,8 @@ static int do_start(Session *s, StreamCtx *st, const StreamReq *req)
     int quiet;
     uint32_t now;
     plat_lock();
-    busy = st->running || st->state != STREAM_IDLE || st->abort || st->out != NULL;
+    busy = st->running || st->state != STREAM_IDLE || st->abort || st->out != NULL || c->sjpeg.state != SJ_IDLE ||
+           c->sjpeg.abort; /* the JPEG SHOT shares the encoder's buffers */
     quiet = c->link.quiet_on;
     plat_unlock();
     if (busy) {
@@ -960,6 +962,7 @@ static int tx_conclude(struct CmdCtx *c, Adv res)
         st->refusing = 0u;
         st->last_emit_ms = now;
         st->send_ms = (uint32_t)(now - st->tx_t0);
+        st_ring_add(st->tx_seq, 0u, st->send_ms);
         if (st->tx_kind == STREAM_KIND_REAL) {
             unsigned i;
             for (i = 0; i < 3u; i++) {
@@ -1102,6 +1105,7 @@ int stream_pump(struct CmdCtx *c, Session *s)
     st->tx_seq = seq;
     st->tx_kind = kind;
     st->tx_t0 = t0;
+    st_ring_push(seq, len, st->enc_ms, 0u, 0); /* the per-frame timing ring: every real and same frame (selftest builds) */
     return tx_conclude(c, tx_advance(st, s, st->tune.send_stall_ms));
 }
 

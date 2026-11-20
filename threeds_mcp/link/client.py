@@ -35,8 +35,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from types import TracebackType
 
-from threeds_mcp.link import auth, frames
-from threeds_mcp.link.convert import ConvertError, to_pixels
+from threeds_mcp.link import auth, frames, jpegdec
+from threeds_mcp.link.convert import ConvertError, to_pixels, upright
 from threeds_mcp.link.frames import Frame, FrameError, HelloR, ImageHeader
 from threeds_mcp.screens.image import Pixels
 
@@ -54,6 +54,8 @@ RUNNING_WAIT_MAX_S = 3600.0  # a `started` op whose job still runs is waited for
 IDLE_PING_S = 20.0  # a connection quiet for this long is pinged before a state-changing command (the console idles at 60 s)
 SHOT_DEADLINE_S = 20.0  # a whole shot (PLAN 5.2 aims at 0.7 s)
 CAP_RAW_SHOT = 1 << 1  # PROTOCOL.md 7 capability bit 1
+CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console without it answers UNSUPPORTED
+JPEG_MAX_BYTES = 65512
 MAX_SCREEN_BYTES = 0x200000  # cmd_shot.h SHOT_MAX_SCREEN_BYTES
 SCREEN_NAMES = {0: "top", 1: "bottom", 2: "top_right"}
 LINE_COUNTS = (400, 320, 800)
@@ -616,12 +618,17 @@ class LinkClient:
         screens: int = frames.SCREEN_TOP | frames.SCREEN_BOTTOM,
         *,
         fmt: int = 0,
+        quality: int = 0,
+        scale: int = 1,
         hashed: bool = True,
         deadline_s: float = SHOT_DEADLINE_S,
     ) -> ShotResult:
         """Take a raw shot. ``screens``: 1 top, 2 bottom, 3 both, +4 right eye (left out by the console in 2D).
 
-        ``fmt`` 1 (JPEG) is sent as asked and the console answers ``ConsoleError`` UNSUPPORTED until M8a. With
+        ``fmt`` 1 (JPEG, capability bit 9) takes ``quality`` 0 (low) .. 3 (best) and ``scale`` 1 or 2 (half size); each screen
+        is one JPEG of 1 to 65,512 bytes and is decoded here. The console answers TOO_BIG when a screen does not fit (ask one
+        quality lower), LOW_MEMORY when it has no room for the work arena (ask raw) and BUSY while a stream or another JPEG
+        shot holds the encoder; ``ConsoleError`` carries each. With
         ``hashed`` (the default) the END must carry a SHA-256 of the DATA bytes, which is verified; without it the body is
         unauthenticated and ``ShotResult.authenticated`` is False. A lost reply is ``LinkLost`` (a shot changes nothing on
         the console); a broken rule is ``LinkProtocolError`` and closes the connection.
@@ -630,20 +637,22 @@ class LinkClient:
             raise ValueError("screens must ask for the top and/or the bottom screen (1..3, +4 right eye)")
         if fmt not in (0, 1):
             raise ValueError("format 0 is raw, 1 is JPEG")
+        if not (0 <= quality <= 3 and scale in (1, 2)):
+            raise ValueError("quality is 0 to 3 and scale is 1 or 2")
         if self.hello is None or self.hello.version != frames.VERSION:
             raise LinkUnsupported("the console speaks another protocol version than this client (3)")
         if not self.hello.caps & CAP_RAW_SHOT:
             raise LinkUnsupported("this fork build has no raw shot (capability bit 1); use the stock screenshot route")
         deadline = self._clock.now() + deadline_s
         began = time.perf_counter()
-        self._send(frames.T_SHOT, frames.encode_shot_request(screens, fmt), frames.SHOT_FLAG_HASH if hashed else 0)
+        self._send(frames.T_SHOT, frames.encode_shot_request(screens, fmt, quality, scale), frames.SHOT_FLAG_HASH if hashed else 0)
         first = self._recv(deadline=deadline)
         header_at = time.perf_counter()
         if first.type == frames.T_ERR:
             self._raise_console_error(first)
         if first.type != frames.T_OK:
             raise self._violation(f"expected OK after SHOT, got type {first.type:#x}")
-        headers = self._parse_headers(first.payload, screens)
+        headers = self._parse_headers(first.payload, screens, jpeg=fmt == 1)
         got = {h.screen for h in headers}
         for bit, screen in ((frames.SCREEN_TOP, 0), (frames.SCREEN_BOTTOM, 1)):
             if screens & bit and screen not in got:  # screen 2 (right eye) may be absent in 2D
@@ -658,7 +667,7 @@ class LinkClient:
         )
         return result
 
-    def _parse_headers(self, payload: bytes, screens: int) -> list[ImageHeader]:
+    def _parse_headers(self, payload: bytes, screens: int, jpeg: bool = False) -> list[ImageHeader]:
         """Image headers of a SHOT OK (the count is length / 21), each checked against what was asked for."""
         if len(payload) == 0 or len(payload) % frames.IMAGE_HEADER_LEN != 0:
             raise self._violation("SHOT OK is not a whole number of image headers")
@@ -675,6 +684,23 @@ class LinkClient:
             header = frames.decode_image_header(payload[start : start + frames.IMAGE_HEADER_LEN])
             bpp = frames.FORMAT_BYTES.get(header.fmt)
             split = split or bool(header.flags & frames.IMAGE_FLAG_SPLIT)
+            if jpeg:  # format 16 only when JPEG was asked: stride 0, the real length of one JPEG, 1 to 65,512 bytes
+                if (
+                    not asked.get(header.screen)
+                    or header.screen in seen
+                    or header.fmt != frames.FORMAT_JPEG
+                    or header.stride != 0
+                    or not 1 <= header.length <= JPEG_MAX_BYTES
+                    or header.pixels not in (240, 120)
+                    or header.lines not in LINE_COUNTS + tuple(n // 2 for n in LINE_COUNTS)
+                ):
+                    raise self._violation("an image header breaks the rules of PROTOCOL.md section 9")
+                if header.screen < last and not header.flags & frames.IMAGE_FLAG_SPLIT:
+                    raise self._violation("an image header breaks the rules of PROTOCOL.md section 9")
+                seen.add(header.screen)
+                last = header.screen
+                headers.append(header)
+                continue
             if (
                 not asked.get(header.screen)
                 or header.screen in seen  # a screen is never given twice, in any mode
@@ -743,8 +769,14 @@ class LinkClient:
         convert_began = time.perf_counter()
         for header in headers:
             try:
-                pixels[SCREEN_NAMES[header.screen]] = to_pixels(header, body[offset : offset + header.length])
-            except ConvertError as exc:
+                if header.fmt == frames.FORMAT_JPEG:
+                    width, height, red, green, blue = jpegdec.decode(
+                        body[offset : offset + header.length], (header.pixels, header.lines)
+                    )
+                    pixels[SCREEN_NAMES[header.screen]] = upright(red, green, blue, header.pixels, header.lines)
+                else:
+                    pixels[SCREEN_NAMES[header.screen]] = to_pixels(header, body[offset : offset + header.length])
+            except (ConvertError, jpegdec.JpegError) as exc:
                 raise self._violation(str(exc)) from exc
             out_headers[SCREEN_NAMES[header.screen]] = header
             offset += header.length

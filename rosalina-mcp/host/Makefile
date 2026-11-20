@@ -31,7 +31,7 @@ TESTS += test_fs test_fs_console
 
 # M8a: the JPEG writer over the vendored JPEGENC, once with the host's own bit-writer and once with the 32-bit one the ARM11 takes
 TESTS += test_jpeg test_jpeg32
-TESTS += test_stream
+TESTS += test_stream test_shot_jpeg
 
 # S1-1: the send levers, the timing record, the burst and the send test
 TESTS += test_shot_speed test_shot_speed_rel
@@ -83,9 +83,11 @@ endif
 M1S1_CORE += ../src/core/cmd_stream.c ../src/core/jpeg.c
 M1S1_DEPS += ../src/core/cmd_stream.c ../src/core/cmd_stream.h ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/crc32.c
 M1S1_LIBS += -lm
-$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_fakeconsole test_stream fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
+$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_stream: test_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_shot_jpeg: test_shot_jpeg.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_shot_jpeg.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_pixfmt: test_pixfmt.c ../src/core/pixfmt.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_pixfmt.c ../src/core/pixfmt.c
 $(BUILD)/test_session: test_session.c $(M1S1_DEPS) | $(BUILD)

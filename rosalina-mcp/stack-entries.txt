@@ -7,6 +7,7 @@ McpPage_Show               0x1800
 # The link's threads (mcp_work.c, mcp_net.c): static stacks 0x4000 each (mcp_main.c, mcp_net.c).
 McpWork_ThreadMain         0x4000
 McpNet_ThreadMain          0x4000
+McpEnc_ThreadMain          0x4000
 # Probe threads (mcp_probe.c): the probe thread, the 4961 server, and the sub-threads of services/threads.
 # `optional` = a probe behind its own MCP_PROBE_* switch (default off): skipped when its function is not built.
 McpProbe_ThreadMain        0x4000  debug
