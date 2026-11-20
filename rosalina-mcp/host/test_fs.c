@@ -1739,6 +1739,44 @@ __attribute__((noinline)) static void test_nb1_stalled_download_closed(void)
     bulk_reads_again();
 }
 
+/* M6 step 7 (N2): the stall clock runs only while a download is owned. A bulk session whose socket is full but which owns no
+ * download (an upload is arriving: its bytes keep the idle clock fresh) stays open for 90 s; a download started afterwards
+ * gets a fresh 60 s clock, not the 90 s already gone. */
+__attribute__((noinline)) static void test_n2_no_download_no_stall_clock(void)
+{
+    uint32_t first, el = 0;
+    unsigned i;
+    world(1);
+    open_basic();
+    bulk_stops_reading();
+    for (i = 0; i < 90u; i++) {
+        px.now_ms += 1000u;
+        g_s[BLK].last_rx_ms = px.now_ms; /* the upload's bytes arrive: not idle */
+        expect(session_pump(&g_s[BLK]) == 0, "no download owned: the bulk session stays open, full socket or not");
+        if (g_failed != 0) {
+            break;
+        }
+    }
+    bulk_reads_again();
+    expect(rc_of(start_download("/3ds/n2.bin", 250000u)) == 0u, "N2: read begin after the 90 s");
+    work();
+    expect(cmd_fs_owns_read(&g_c, g_s[BLK].serial), "N2: the download is owned");
+    bulk_stops_reading();
+    first = px.now_ms;
+    expect(session_pump(&g_s[BLK]) == 0, "N2: first blocked pump of the download: open (a fresh clock starts here)");
+    for (i = 0; i < 100u; i++) {
+        px.now_ms += 1000u;
+        if (session_pump(&g_s[BLK]) != 0) {
+            el = px.now_ms - first;
+            break;
+        }
+    }
+    expect(el > 60000u && el <= 62000u, "N2: the download closes between 60 and 62 s after its own first blocked pump");
+    drop(BLK);
+    work();
+    bulk_reads_again();
+}
+
 /* M2-2 S1: the link ends under a running file job (a download, a hash). cmd_work_cancel, which mcp_work calls when the job will not end
  * by itself, leaves no handle of the fake card open and the file layer idle. */
 __attribute__((noinline)) static void test_m22_stop_under_file_job(void)
@@ -1938,6 +1976,7 @@ int main(void)
     RUN(test_ping_behind_data);
     RUN(test_s1_status_during_download);
     RUN(test_nb1_stalled_download_closed);
+    RUN(test_n2_no_download_no_stall_clock);
     RUN(test_m22_stop_under_file_job);
     RUN(test_nb1_pause_then_read);
     RUN(test_data_refused);

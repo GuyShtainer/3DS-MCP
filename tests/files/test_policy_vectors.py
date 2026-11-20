@@ -119,7 +119,7 @@ def test_the_mac_wall_report() -> None:
 
 # The vectors where the real Mac wall allows and the console wall denies. Reported, not "fixed" by weakening a wall:
 # the Mac wall has no .mcp-part rule (S3 is the console's own: the Mac never names a part file, the console refuses the
-# name for every op), a manifest writable folder written with a trailing slash is canonicalized by the Mac but is not a
+# name for every op), M6 step 7 (below), a manifest writable folder written with a trailing slash is canonicalized by the Mac but is not a
 # valid grant on the console, and the console denies a write below a folder named like a boot file (x.firm) that the Mac's
 # never-write list only matches by exact file name.
 KNOWN_MAC_LOOSER = [
@@ -128,4 +128,20 @@ KNOWN_MAC_LOOSER = [
     ("write", ("/3ds-mcp/x/y.mcp-part",), ()),
     ("write", ("/Photos/a.mcp-part",), ("/Photos",)),
     ("rename", ("/Photos/a", "/Photos/a.mcp-part"), ("/Photos",)),
+]
+
+
+# M6 step 7: the console wall refuses a delete, a rename from or onto, and a file write at exactly /3ds-mcp/testapp and
+# /3ds-mcp/fsmatrix (the probe root the Mac's wall refuses already). The Mac knows those two folders only as
+# manifest ``logs`` trees, and there are none in this report, so it allows. The console holds the three fixed roots only.
+_EVIDENCE_ONLY_CONSOLE = ("/3ds-mcp/testapp", "/3ds-mcp/fsmatrix", "/3DS-MCP/TestApp", "/3ds-MCP/FSMatrix")
+KNOWN_MAC_LOOSER += [
+    entry
+    for root in _EVIDENCE_ONLY_CONSOLE
+    for entry in (
+        ("delete", (root,), ()),
+        ("write", (root,), ()),
+        ("rename", (root, "/3ds-mcp/old"), ()),
+        ("rename", ("/3ds-mcp/x", root), ()),
+    )
 ]

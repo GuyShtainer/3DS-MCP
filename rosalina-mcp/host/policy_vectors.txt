@@ -504,3 +504,44 @@ write allow - /3ds/a.mcp-par
 write allow - /3ds/a.mcp-part.txt
 write allow - /3ds/mcp-part
 read allow - /3ds/a.mcp-part/b
+# the evidence trees (M6 step 7): the three roots are never deleted, renamed from or onto, or replaced by a file; mkdir and everything below stay
+delete deny - /3ds-mcp/probe
+write deny - /3ds-mcp/probe
+mkdir allow - /3ds-mcp/probe
+rename deny - /3ds-mcp/probe /3ds-mcp/old
+rename deny - /3ds-mcp/x /3ds-mcp/probe
+delete deny - /3ds-mcp/testapp
+write deny - /3ds-mcp/testapp
+mkdir allow - /3ds-mcp/testapp
+rename deny - /3ds-mcp/testapp /3ds-mcp/old
+rename deny - /3ds-mcp/x /3ds-mcp/testapp
+delete deny - /3ds-mcp/fsmatrix
+write deny - /3ds-mcp/fsmatrix
+mkdir allow - /3ds-mcp/fsmatrix
+rename deny - /3ds-mcp/fsmatrix /3ds-mcp/old
+rename deny - /3ds-mcp/x /3ds-mcp/fsmatrix
+delete deny - /3DS-MCP/Probe
+write deny - /3DS-MCP/Probe
+mkdir allow - /3DS-MCP/Probe
+rename deny - /3DS-MCP/Probe /3ds-mcp/old
+rename deny - /3ds-mcp/x /3DS-MCP/Probe
+delete deny - /3DS-MCP/TestApp
+write deny - /3DS-MCP/TestApp
+mkdir allow - /3DS-MCP/TestApp
+rename deny - /3DS-MCP/TestApp /3ds-mcp/old
+rename deny - /3ds-mcp/x /3DS-MCP/TestApp
+delete deny - /3ds-MCP/FSMatrix
+write deny - /3ds-MCP/FSMatrix
+mkdir allow - /3ds-MCP/FSMatrix
+rename deny - /3ds-MCP/FSMatrix /3ds-mcp/old
+rename deny - /3ds-mcp/x /3ds-MCP/FSMatrix
+write allow - /3ds-mcp/testapp/a.txt
+write allow - /3DS-MCP/TestApp/a.txt
+delete allow - /3ds-mcp/fsmatrix/a
+delete allow - /3DS-MCP/FSMatrix/a
+rename allow - /3ds-mcp/probe/a /3ds-mcp/probe/b
+rename allow - /3DS-MCP/Probe/a /3DS-MCP/Probe/b
+rename allow - /3ds-mcp/testapp2 /3ds-mcp/old
+rename allow - /3ds-mcp/old /3ds-mcp/testapp2
+delete allow - /3ds-mcp/probex
+write allow - /3ds-mcp/fsmatrix2
