@@ -44,6 +44,7 @@ from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.grants import build_grant_tools
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
+from threeds_mcp.files.treetools import build_tree_tools
 from threeds_mcp.files.ftpls import FTPD_PORT, FtplibLister
 from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files import vfile
@@ -236,6 +237,7 @@ def build_wiring(
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console),
+        *build_tree_tools(link_files, console),
         *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),

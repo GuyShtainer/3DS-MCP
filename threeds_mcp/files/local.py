@@ -183,3 +183,46 @@ def _read_fd(fd: int, limit: int, local: str) -> bytes:
         if len(out) > limit:
             raise _refuse(f"{local!r} grew past the {limit}-byte put limit while being read")
     return bytes(out)
+
+
+def check_local_folder(local: str, *, run_folder: Path | None = None, sources: Iterable[str] = ()) -> str:
+    """The resolved path of host folder ``local`` when a folder copy may read below it (the same allowlist and denylist as a
+    single put); ``Refused`` otherwise. The folder itself must be a real directory (not a link)."""
+    if not isinstance(local, str) or not local or "\0" in local:
+        raise _refuse("the local folder must be non-empty text without NUL")
+    real = os.path.realpath(os.path.expanduser(local))
+    _check_name(real, _allowed_roots(run_folder, sources), run_folder)
+    if not os.path.isdir(real):
+        raise _refuse(f"{local!r} is not a folder")
+    return real
+
+
+def open_tree_file(root_real: str, path: str) -> tuple[int, os.stat_result]:
+    """Open a regular file inside the checked folder ``root_real`` for a folder copy: no symbolic link, one hard link, the same
+    inode as the check saw, and the OS's own name for the descriptor still inside the folder. The caller closes the descriptor.
+    Raises ``Refused`` (the text says why) otherwise."""
+    root = _parts(root_real)
+    try:
+        checked = os.lstat(path)
+    except OSError as exc:
+        raise _refuse(f"cannot read {os.path.basename(path)!r}: {exc.strerror}") from exc
+    if not stat_module.S_ISREG(checked.st_mode):
+        raise _refuse(f"{os.path.basename(path)!r} is not a regular file (a link or a special file is refused)")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = _open(path, flags)
+    except OSError as exc:
+        raise _refuse(f"cannot open {os.path.basename(path)!r}: {exc.strerror}") from exc
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino) or not stat_module.S_ISREG(opened.st_mode):
+            raise _refuse(f"{os.path.basename(path)!r} changed between the check and the open; refused")
+        if opened.st_nlink > 1:
+            raise _refuse(f"{os.path.basename(path)!r} has {opened.st_nlink} hard links; a folder copy refuses a multiply linked file")
+        named = _fd_path(fd)
+        if named is not None and not _under(_parts(named), root):
+            raise _refuse(f"{os.path.basename(path)!r} resolves outside the folder; refused")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, opened
