@@ -265,9 +265,10 @@ def test_cli_list_and_revoke(lk_for, isolated_env):
 
 
 # ---- lost replies (PLAN 6.3a table, PLAN 9.3): GRANT_LIST settles, else UNKNOWN ---------------------------------------
-def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(frames.OpState.DONE_OK),)):
+def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(frames.OpState.DONE_OK),), *, hidden_until_done: bool = False):
     """Connection 0 drops at GRANT_ADD with no reply. Later ones answer OP_QUERY with ``states`` in turn (the last repeats) and
-    GRANT_LIST with ``folders_after`` (None: never again)."""
+    GRANT_LIST with ``folders_after`` (None: never again). ``hidden_until_done``: the list shows ``folders_after`` only after an
+    OP_QUERY answered done ok (the console swaps its list after the SD rewrite)."""
     asked: list[int] = []
 
     def scenario(conn):
@@ -278,7 +279,8 @@ def lost_reply(folders_after: list[str] | None, states: tuple[int, ...] = (int(f
             raise ConnectionError
 
         def listing(c, f):
-            shown = folders_after or []
+            done = bool(asked) and states[min(len(asked) - 1, len(states) - 1)] == int(frames.OpState.DONE_OK)
+            shown = [] if hidden_until_done and not done else folders_after or []
             c.ok(bytes([len(shown)]) + b"".join(frames.encode_path(x) for x in shown))
 
         def query(c, f):
@@ -299,18 +301,35 @@ NOT_SEEN, STARTED, DONE_OK, PENDING = (int(frames.OpState.NOT_SEEN), int(frames.
 @pytest.mark.parametrize(("after", "states", "kind", "code"), [
     (["/stuff"], (DONE_OK,), ResultKind.OK, "ok"),
     (["/stuff"], (PENDING, PENDING, DONE_OK), ResultKind.OK, "ok"),  # pending: asked again, never the list first
-    (["/stuff"], (STARTED,), ResultKind.OK, "ok"),  # started with no closing line: the list is the proof
-    ([], (STARTED,), ResultKind.FAILED, "not_in_place"),
+    (["/stuff"], (STARTED,), ResultKind.UNKNOWN, "started_timeout"),  # started: the worker is on the SD rewrite, asked again, never the list
+    ([], (STARTED,), ResultKind.UNKNOWN, "started_timeout"),  # M6b re-check 2 S2: never FAILED not_in_place for a grant that may land
     ([], (NOT_SEEN,), ResultKind.FAILED, "not_received"),
     ([], (DONE_OK,), ResultKind.UNKNOWN, "read_back_mismatch"),  # done on the console but the list disagrees: never weaker
     (None, (DONE_OK,), ResultKind.UNKNOWN, "no_reconnect"),
 ])
 def test_a_lost_grant_reply_is_asked_with_op_query_then_settled_by_the_list(make, after, states, kind, code):
-    console = make(lost_reply(after, states))
+    console = make(lost_reply(after, states, hidden_until_done=True))
     with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
-        settled = grant_change(lk, add=True, folder="/stuff", budget_s=60.0)
+        settled = grant_change(lk, add=True, folder="/stuff", budget_s=120.0)
     assert (settled.kind, settled.code) == (kind, code), settled
     assert settled.latches == (kind is ResultKind.UNKNOWN)
+
+
+def test_a_started_grant_that_finishes_while_asked_again_is_ok(make):
+    """STARTED twice (the worker is on the SD rewrite, the list still shows nothing), then done ok and the list shows the folder."""
+    scenario = lost_reply(["/stuff"], (STARTED, STARTED, DONE_OK), hidden_until_done=True)
+    console = make(scenario)
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        settled = grant_change(lk, add=True, folder="/stuff", budget_s=60.0)
+    assert (settled.kind, settled.code) == (ResultKind.OK, "ok"), settled
+    assert len(scenario.asked) >= 3
+
+
+def test_a_started_grant_with_a_short_budget_is_unknown_never_failed(make):
+    console = make(lost_reply([], (STARTED,), hidden_until_done=True))
+    with link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=10.0) as lk:
+        settled = grant_change(lk, add=True, folder="/stuff", budget_s=20.0)
+    assert settled.kind is ResultKind.UNKNOWN and settled.latches, settled
 
 
 async def test_an_unknown_grant_latches_through_the_gate(make, isolated_env):
@@ -329,14 +348,6 @@ async def test_an_unknown_grant_latches_through_the_gate(make, isolated_env):
 
 
 # ---- the allowed roots in policy.py and schema.py -----------------------------------------------------------------------
-def test_policy_roots_gain_the_granted_folders_but_never_a_protected_one():
-    policy = Policy(lambda: [], lambda: [], lambda: [], grants=lambda: ["/stuff", "/luma/x", "/3ds-mcp/link"])
-    assert policy.in_allowed_roots("sdmc:/stuff/a/b") and policy.in_allowed_roots("sdmc:/3ds/x") and policy.in_allowed_roots("sdmc:/3ds-mcp/t")
-    assert not policy.in_allowed_roots("sdmc:/other/a") and not policy.in_allowed_roots("sdmc:/luma/x/a")
-    assert policy.granted_folders() == ["/stuff"]
-    assert any(p.endswith("stuff") for p in policy.write_prefixes())
-
-
 def test_manifest_writable_may_lie_below_a_granted_folder():
     text = 'title = "T"\ntitle_id = "000400000F3DE7AA"\nprocess_name = "T"\nwritable = ["sdmc:/stuff/t/out"]\n'
     with pytest.raises(ManifestError):

@@ -83,8 +83,8 @@ class LinkFiles:
         return link._refused("path_policy", f"the link reads only the policy read list and /luma/dumps; {path} is outside it")
 
     def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
-        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs.
-        None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
+        """The Mac's first wall for a change (PLAN 6.3): never-write zones, the probe tree and the protected evidence logs
+        (and, for a rename or delete, any folder that holds them: M6b re-check 2 B1). None when it lets the change through. A new top-level folder is not a root file, so ``mkdir`` skips that one rule."""
         for one in (path, path2):
             if one is None:
                 continue
@@ -92,6 +92,8 @@ class LinkFiles:
             probe = f"{canon}/x" if op == "mkdir" else canon
             if never_write(probe) or in_probe_tree(canon) or self.policy.is_protected_log(canon):
                 return link._refused("path_policy", f"the policy never allows {op} on {one} (system paths, the probe tree and the evidence logs are protected)")
+            if op in ("rename", "delete") and self.policy.holds_protected_tree(canon):
+                return link._refused("path_policy", f"the policy never allows {op} on {one}: it is, or holds, a folder of evidence logs or of the test app")
         return None
 
     def wall(self, op: str, path: str, path2: str | None, grants: Sequence[str]) -> link.Settled | None:
@@ -101,10 +103,14 @@ class LinkFiles:
             return mac
         if wall_allows(op, path, grants, path2):
             return None
+        unread = self.runner.grants.last
+        needs_list = not self.runner.grants.known and unread is not None and unread.kind is not link.ResultKind.OK
         for one in (path, path2):
             if one is None:
                 continue
             parent = one.rsplit("/", 1)[0] or "/"
+            if needs_list and (wall_allows("mkdir", one, [parent]) or (op == "mkdir" and parent == "/" and wall_allows("grant", one))):
+                return unread  # the GRANT_LIST of this connect failed: say so (FAILED), not "not granted, ask the user again" (re-check 2 N1)
             if op == "mkdir" and parent == "/" and wall_allows("grant", one):
                 return link._refused("not_granted", f"{one} is a top-level folder that is not granted. Ask the user; if they agree, call n3ds_grant_folder")
             if parent != "/" and wall_allows("mkdir", one, [parent]) and not wall_allows("mkdir", one, grants):

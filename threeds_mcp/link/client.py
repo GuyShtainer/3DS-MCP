@@ -227,6 +227,7 @@ class LinkClient:
         self._tx = 0
         self._rx = 0
         self.hello: HelloR | None = None
+        self.limit: float | None = None  # clock time past which no wait starts or goes on (the caller's hard stop; see ``Link.set_limit``)
         self.connect_ms: dict[str, float] = {}  # the last connect's TCP connect and HELLO+AUTH times (for the shot driver)
 
     @property
@@ -268,7 +269,7 @@ class LinkClient:
         self.last_progress = None
         began = time.perf_counter()
         try:
-            self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_timeout)
+            self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_wait())
         except OSError as exc:
             raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}") from exc
         connected = time.perf_counter()
@@ -280,6 +281,15 @@ class LinkClient:
             raise
         self.connect_ms = {"tcp": (connected - began) * 1000, "hello_auth": (time.perf_counter() - connected) * 1000}
         return hello
+
+    def _connect_wait(self) -> float:
+        """The real seconds a TCP connect may take: the connect timeout, cut at ``limit``. ``LinkUnreachable`` when none is left."""
+        if self.limit is None:
+            return self._connect_timeout
+        left = self._clock.real(self.limit - self._clock.now())
+        if left <= 0:
+            raise LinkUnreachable("no time left to connect")
+        return min(self._connect_timeout, left)
 
     def open_hello(self) -> HelloR:
         """Open the connection and do HELLO only, for pairing (``pairing.py``): nothing is authenticated. Same errors as
@@ -364,6 +374,8 @@ class LinkClient:
         sock = self._sock
         if sock is None:
             raise LinkLost("not connected")
+        if self.limit is not None:
+            deadline = self.limit if deadline is None else min(deadline, self.limit)
         poll = max(0.01, min(1.0, silence / 5))
         chunks: list[bytes] = []
         left = count
@@ -954,6 +966,7 @@ class Link:
         self._connect_timeout, self._io_timeout = connect_timeout, io_timeout
         self._clients: dict[int, LinkClient] = {}
         self._last_status: frames.Status | None = None
+        self._limit: float | None = None
 
     @property
     def last_status(self) -> frames.Status | None:
@@ -962,10 +975,21 @@ class Link:
 
     # ---- roles and reconnect ---------------------------------------------------------------------------------
     def _new_client(self, role: int) -> LinkClient:
-        return LinkClient(
+        client = LinkClient(
             self.target.host, self.target.port, self.target.key, role=role, connect_timeout=self._connect_timeout,
             io_timeout=self._io_timeout, random_bytes=self._random, clock=self.clock,
         )  # fmt: skip
+        client.limit = self._limit
+        return client
+
+    def set_limit(self, end: float | None) -> None:
+        """A hard stop (clock time) for every wait of this link, on every connection now and later: the connect, HELLO and AUTH,
+        and any reply that has no deadline of its own (STATUS, PING, OP_QUERY, GRANT_LIST, a range read). A wait that reaches it
+        ends ``LinkLost`` (a connect that cannot start, ``LinkUnreachable``), so the worker thread is back by the gate's
+        deadline. Classing is unchanged: a state-changing command cut by it goes to ``settle``, which is UNKNOWN when unproven."""
+        self._limit = end
+        for client in self._clients.values():
+            client.limit = end
 
     def client(self, role: int = frames.ROLE_CONTROL) -> LinkClient:
         """A connected client for ``role``. A connection quiet for 20 s is pinged first, and replaced if it is dead, so a
@@ -1035,6 +1059,9 @@ class Link:
         except (LinkLost, LinkProtocolError) as exc:
             self.close_role(role)
             return _failed("link_lost", "read_only", str(exc))
+        except FrameError as exc:  # a reply that does not decode (empty, overlong): the connection is not trusted any more
+            self.close_role(role)
+            return _failed("protocol", "read_only", f"the console's reply could not be read: {exc}")
         return Settled(ResultKind.OK, "ok", "console_reply", value=value)
 
     # ---- state-changing commands -----------------------------------------------------------------------------

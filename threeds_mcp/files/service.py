@@ -175,7 +175,6 @@ class SdFiles:
         lister: FtpLister | None = None,
         mono: Callable[[], float] = time.monotonic,
         pause_s: float = RECONNECT_PAUSE_S,
-        grants: Callable[[], Sequence[str]] = lambda: (),
     ) -> None:
         self._host, self._run, self._gdb, self._cal = host, run, gdb, calibration
         self._connect, self._mono, self._pause_s = connect, mono, pause_s
@@ -183,7 +182,6 @@ class SdFiles:
         self.records = OwnRecords(run, record_reader)
         self.policy = Policy(
             lambda: self._manifests(manifests), read_paths, self.records.stems, lambda canon: self.records.spelling(canon) is not None,
-            grants,
         )
         self._lock = anyio.Lock()
         self._client_cache: VFileClient | None = None

@@ -150,14 +150,11 @@ def grant_change(lk: link.Link, *, add: bool, folder: str | None, budget_s: floa
 
 
 def _settle_lost(lk: link.Link, op_id: bytes, name: str, frame_type: int, add: bool, folder: str | None, budget_end: float) -> Settled:
-    """A lost GRANT_ADD / GRANT_REVOKE reply: OP_QUERY first (the console changes its list only after the SD rewrite, so a list
-    read while the worker is still on it proves nothing), then GRANT_LIST for the folders and the proof."""
-
-    def check(_lk: link.Link) -> bool | None:  # started with no closing line: the list is the proof
-        folders = _read_list(lk, budget_end)
-        return None if folders is None else _present(folders, folder) == add
-
-    op = Op(op_id, name, frame_type, role=frames.ROLE_CONTROL, check=check, budget_end=budget_end)
+    """A lost GRANT_ADD / GRANT_REVOKE reply: OP_QUERY first, then GRANT_LIST for the folders and the proof. The console changes
+    its list only after the SD rewrite, so ``started`` (the worker is on it) is asked again, never judged by the list: after the
+    pending window it is UNKNOWN ``started_timeout``, and on a newer boot UNKNOWN ``started_new_boot`` (the console reloads
+    grants.txt at boot, so the grant may have landed; ``new_boot_failed`` stays False). M6b re-check 2 S2."""
+    op = Op(op_id, name, frame_type, role=frames.ROLE_CONTROL, budget_end=budget_end, ask_again=True)
     try:
         settled = lk.settle(op)
     except Exception as exc:  # noqa: BLE001 - the frame went out: never FAILED

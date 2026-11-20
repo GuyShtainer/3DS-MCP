@@ -36,7 +36,7 @@ class GrantView:
         self._lock = threading.Lock()
         self._folders: list[str] = []
         self.known = False
-        self.last: link.Settled | None = None
+        self.last: link.Settled | None = None  # the newest GRANT_LIST answer; None after a clear (a lost route, a failed read)
 
     @property
     def folders(self) -> list[str]:
@@ -51,6 +51,7 @@ class GrantView:
         """Forget every grant (PLAN 6.3a): a grant has no meaning when the list could not be read or the route is not the link."""
         with self._lock:
             self._folders, self.known = [], False
+            self.last = None
 
     def refresh(self, lk: link.Link) -> link.Settled:
         """GRANT_LIST over the control connection (read-only). A failed read empties the view (never keeps the old list).
@@ -89,8 +90,9 @@ class LinkRunner:
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
                   margin_s: float = SETTLE_MARGIN_S, effect: str | None = None) -> ToolResult:
         """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``.
-        ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set before the worker starts and
-        cleared on the async side once the thread has returned, so a gate cut in between can only end UNKNOWN (PLAN 3.4)."""
+        ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set in the worker thread once the
+        grant list is read (before ``call`` and its wall) and cleared on the async side once the thread has returned, so a gate cut
+        or an exception after that can only end UNKNOWN (PLAN 3.4). A failure of the read-only grant list sends nothing and is not marked."""
         if decision is None:
             decision = await self.decide(tool, link_only=True)
         if decision.refusal is not None or decision.route != "link":
@@ -109,17 +111,18 @@ class LinkRunner:
 
         def work() -> link.Settled:
             with self._factory(target) as lk:
+                lk.set_limit(lk.clock.now() + budget_s)  # every wait of this call, the connect and the grant list included, ends with its budget
                 if has_grants:
-                    self.grants.refresh(lk)
+                    self.grants.refresh(lk)  # read-only: nothing changes on the console, so no mark yet (M6b re-check 2 S2)
+                if effect:
+                    session.mark_effect_pending(effect)  # a plain attribute write: from here a frame may go out
                 settled = call(lk, max(budget_s - (time.monotonic() - t0), 0.0))
                 self.routes.note_status(lk.last_status)
                 return settled
 
+        settled = await anyio.to_thread.run_sync(work)  # an exception here leaves a set mark in place: the gate ends it UNKNOWN
         if effect:
-            session.mark_effect_pending(effect)
-        settled = await anyio.to_thread.run_sync(work)
-        if effect:
-            session.clear_effect_pending()
+            session.clear_effect_pending()  # the thread returned a verdict; an UNKNOWN verdict is latched by the gate itself
         if settled.kind is link.ResultKind.UNKNOWN or settled.code in LOST_CODES:
             self.routes.mark_lost(f"{what}: the connection was lost")
         return render_with(settled) if render_with else render(settled, what)
