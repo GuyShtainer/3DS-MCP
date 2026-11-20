@@ -131,6 +131,8 @@ bool McpNet_WaitParked(u32 ms);   /* true once mcp_net has torn down (or is not 
 u32 McpNet_ReleaseLeftMin(void);  /* PLAN 4.7: minutes left of a release, rounded up; 0 = none */
 void McpNet_StopLink(void);       /* the page's A (turn off): mcp_net ends and the state becomes OFF */
 bool McpNet_Running(void);        /* the thread has not ended */
+bool McpNet_JobArenaKept(void);   /* M2-2 S1: teardown left the job arena to mcp_work because a job was running; false once given */
+void McpNet_JobArenaGiven(void);  /* mcp_work: the job ended and it gave the arena */
 u32 McpNet_Ip(void);              /* socGethostid(): the live address in network order, 0 when none (the page; never stored) */
 u32 McpNet_BadSockets(void); /* sockets closed because O_NONBLOCK did not set (named on the page) */
 
@@ -150,7 +152,7 @@ bool McpMem_SocFloorOk(void); /* free SYSTEM >= floor + socket block (or the blo
 void *McpMem_Take(unsigned which, u32 bytes); /* NULL when refused */
 void McpMem_Give(unsigned which);
 void McpMem_GiveAll(void);
-void McpMem_GiveAllBut(unsigned a, unsigned b); /* teardown with mcp_enc still busy: leave arenas a and b to it */
+void McpMem_GiveAllBut(unsigned a, unsigned b, unsigned c); /* teardown: leave arenas a, b (mcp_enc still busy) and c (a job running) alone; MCP_ARENA_COUNT = none */
 void McpMem_SetHeldCap(u32 bytes); /* 0 = no cap beyond the floor; counts every arena, the debug hold and the shot included */
 u32 McpMem_HeldTotal(void);        /* bytes held in all arenas, whole 4096-byte pages: CmdCtx.held_total */
 /* CmdCtx.burst_take / burst_give: the burst arena at its own address (VA 0x0E800000), or the shot arena up to
@@ -171,6 +173,10 @@ void McpPlat_RandomFeed(uint32_t keys); /* the page: a button event, mixed into 
 bool McpPlat_Paired(void);    /* a key is stored (key.bin was read or written); the key itself never leaves mcp_plat.c */
 int McpPlat_KeyForget(void);  /* mcp_work: key.bin and its .tmp deleted, the RAM key cleared, the key generation bumped; 0 or a PLAT_E_* */
 void McpPlat_Radio(int on);   /* the SELFTEST wireless_off: nwm::EXT wireless on or off (real under MCP_SELFTEST_RADIO, else a no-op stub) */
+#ifdef MCP_SELFTEST_BOOT
+extern const char mcp_tag_selftest_boot[]; /* the boot selectors' tag (PLAN 3.5): read by McpPlat_RunSelftestGlue, selector 5 */
+u32 McpPlat_TakeParkDelay(void);          /* SELFTEST 5: the fake teardown delay in ms, 0 = none; reading it clears it (one shot) */
+#endif
 int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg); /* CmdCtx.selftest_glue: real under MCP_SELFTEST_RADIO or MCP_SELFTEST_BOOT, else a stub */
 void McpPlat_WorkTick(void);  /* mcp_work, every pass: the radio timer under MCP_SELFTEST_RADIO, else a stub */
 #ifdef MCP_SELFTEST_RADIO

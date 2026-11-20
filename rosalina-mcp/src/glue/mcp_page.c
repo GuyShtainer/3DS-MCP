@@ -367,18 +367,21 @@ void McpPage_Show(void)
     {
         PageKeyIn ki;
         PageLink link = link_of(McpMain_State(NULL));
-        bool paired = McpPlat_Paired();
+        bool paired;
         u32 pressed;
-        if (link == PG_INERT)
-            draw_inert();
-        else
+        if (link == PG_INERT) /* N1: checked before anything that takes plat_lock (McpPlat_Paired, McpMain_GetIni): an inert boot has no lock set up */
         {
-            code_tick(link, paired);
-            if (g_folders)
-                draw_folders();
-            else
-                draw_page(link, paired);
+            draw_inert();
+            if (waitInputWithTimeout(REDRAW_MS) & KEY_B)
+                break;
+            continue;
         }
+        paired = McpPlat_Paired();
+        code_tick(link, paired);
+        if (g_folders)
+            draw_folders();
+        else
+            draw_page(link, paired);
         pressed = waitInputWithTimeout(REDRAW_MS);
         if (pressed == 0u)
             continue;

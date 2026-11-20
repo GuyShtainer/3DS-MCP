@@ -33,6 +33,9 @@
 static CmdCtx g_cmd;
 static Journal g_journal;
 static bool g_started;
+static bool g_stopping;    /* M2-2 S1: mcp_net ended with a job still running: the worker steps it on, with no session */
+static uint32_t g_stop_ms; /* plat_now_ms() when g_stopping began */
+#define STOP_GRACE_MS 5000u /* a job that has not ended this long after the link did is cancelled */
 
 CmdCtx *McpWork_Cmd(void)
 {
@@ -167,6 +170,7 @@ static bool start_link(bool from_page)
         return false;
     }
     g_started = false; /* the worker must not run on a half-made command layer */
+    g_stopping = false;
     if (from_page)
     {
         McpMain_PrepareStart();
@@ -246,6 +250,22 @@ static bool start_link(bool from_page)
     return true;
 }
 
+/* S1: one round of the end of a link that left a job running. The job ends by itself (a file job sees no owner and stops) or, after
+ * STOP_GRACE_MS, is cancelled: every handle closed, its journal sequence `cancel`. Then the arena is given and the worker rests. */
+static void stop_check(void)
+{
+    bool late = (uint32_t)(plat_now_ms() - g_stop_ms) >= STOP_GRACE_MS;
+    if (cmd_work_busy(&g_cmd) && !late)
+        return;
+    if (late && cmd_work_busy(&g_cmd))
+        cmd_work_cancel(&g_cmd);
+    McpBoot_Log("job_finished_after_stop", late ? 1u : 0u, false);
+    McpNet_JobArenaGiven();
+    McpMem_Give(MCP_ARENA_JOB);
+    g_stopping = false;
+    g_started = false;
+}
+
 void McpWork_ThreadMain(void)
 {
     if (McpMain_Boot())
@@ -263,13 +283,28 @@ void McpWork_ThreadMain(void)
         McpMain_SleepTick();
         McpPlat_WorkTick();
         McpMain_ServeRequests();
-        if (g_started && !McpNet_Running())
-            g_started = false; /* the page turned the link off (or mcp_net ended on low memory): no worker steps without a net */
+        if (g_started && !g_stopping && !McpNet_Running()) /* the page turned the link off (or mcp_net ended on low memory) */
+        {
+            if (cmd_work_busy(&g_cmd))
+            {
+                g_stopping = true; /* S1: a job is still running: its replies go nowhere (cmd_session_gone), it is stepped to its end */
+                g_stop_ms = plat_now_ms();
+            }
+            else
+                g_started = false; /* no worker steps without a net */
+        }
+        if (g_stopping)
+            stop_check();
+        else if (McpNet_JobArenaKept() && !cmd_work_busy(&g_cmd)) /* a park left the arena to the job: it has ended */
+        {
+            McpNet_JobArenaGiven();
+            McpMem_Give(MCP_ARENA_JOB);
+        }
 #ifdef MCP_TOOL_HOLD
         if (!plat_menu_is_open() && g_cmd.link.send_active == 0u && McpMain_TakeHoldRequest()) /* N10: not while a shot sends */
             (void)McpMem_DebugHoldToggle();
 #endif
-        if (McpMain_StartRequested())
+        if (!g_stopping && McpMain_StartRequested()) /* a start waits for the last job of the old link to end */
         {
             bool ok = start_link(true); /* from a state McpMain_Startable allows; start_link itself refuses at once while mcp_net runs (B1) */
             McpMain_StartEnded(ok);

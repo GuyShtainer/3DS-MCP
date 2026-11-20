@@ -324,6 +324,51 @@ static void test_drop_while_stalled(void)
     expect(journal_current_line(&g_j) == line0 + 1u, "only the stalled job wrote its done line; nothing for the dropped command");
 }
 
+/* M2-2 S1: the link ends (a stop, a release, low memory) while a job runs. The worker keeps the job going with no session
+ * (cmd_work_busy says so, which is what the glue keeps the job arena for); a job that ends by itself writes its `done`; one that
+ * does not is cancelled by cmd_work_cancel: the job cleared, its journal sequence closed with `cancel`, no handle open. */
+static void test_stop_under_job(void)
+{
+    uint8_t id[16];
+    uint8_t a[5];
+    uint8_t pl[32];
+    uint32_t line0;
+    uint8_t res = 0;
+    world(1);
+    expect(open_role(1, MCP_ROLE_BULK) == 0, "bulk");
+    expect(!cmd_work_busy(&g_c), "idle: not busy");
+    mkid(id, 12);
+    a[0] = SELFTEST_FAKE_HASH;
+    wr_u32(a + 1, 20u);
+    expect(send_only(1, CMD_T_SELFTEST, pl, with_id(pl, id, a, 5u)) == 0, "fake job accepted");
+    work();
+    line0 = journal_current_line(&g_j);
+    expect(cmd_work_busy(&g_c) && g_c.job.active && g_c.link.bulk_running, "the job runs");
+    drop(1); /* the link ends: every session is wiped */
+    work();
+    expect(cmd_work_busy(&g_c) && g_c.job.active, "S1: after the link ended the job is still there, still busy (the arena stays)");
+    expect(journal_query(&g_j, id, &res) == JOP_STARTED, "its journal sequence is open");
+    cmd_work_cancel(&g_c);
+    expect(!cmd_work_busy(&g_c) && !g_c.job.active && !g_c.link.bulk_running, "cancelled: no job, not busy, no bulk flag");
+    expect(journal_current_line(&g_j) == line0 + 1u && journal_query(&g_j, id, &res) == JOP_CANCELLED, "the sequence is closed with cancel");
+    expect(plat_mem_open_handles() == 0, "no handle open");
+    work();
+    expect(journal_current_line(&g_j) == line0 + 1u, "nothing more is written");
+    /* the same, but the job ends by itself after the stop: done, not cancel */
+    world(1);
+    expect(open_role(1, MCP_ROLE_BULK) == 0, "bulk again");
+    mkid(id, 13);
+    wr_u32(a + 1, 3u);
+    expect(send_only(1, CMD_T_SELFTEST, pl, with_id(pl, id, a, 5u)) == 0, "a 3 s job accepted");
+    work();
+    drop(1);
+    px.now_ms += 3500u;
+    work();
+    expect(!cmd_work_busy(&g_c) && journal_query(&g_j, id, &res) == JOP_DONE_OK, "a job that ends by itself: done, not busy");
+    cmd_work_cancel(&g_c);
+    expect(journal_query(&g_j, id, &res) == JOP_DONE_OK, "a cancel with no job changes nothing");
+}
+
 /* S7: no journal and no allow_no_journal flag: every S command answers JOURNAL, nothing runs */
 static void test_no_journal_refused(void)
 {
@@ -1063,6 +1108,7 @@ int main(void)
     test_op_id_check();
     test_journal_refusal();
     test_drop_while_stalled();
+    test_stop_under_job();
     test_no_journal_refused();
     test_vectors_m1b();
     test_status94();

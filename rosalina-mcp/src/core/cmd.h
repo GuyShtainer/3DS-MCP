@@ -322,6 +322,10 @@ void cmd_session_gone(Session *s);
 /* Worker side. One step: a post step, or the running job's tick, or the oldest queued command. Returns 1 when it did
  * something (call again), 0 when idle or waiting for the clock. Never blocks. */
 int cmd_worker_step(CmdCtx *c);
+/* M2-2 S1: after the link ended (a stop, a release, low memory) the worker keeps stepping while cmd_work_busy; when the job will
+ * not end by itself, cmd_work_cancel closes every handle, journals `cancel` and clears the job. */
+int cmd_work_busy(CmdCtx *c);
+void cmd_work_cancel(CmdCtx *c);
 
 /* The worker's helpers, shared by cmd_link.c and cmd_sys.c. cmd_exec_*: run the command; return 0 when it is finished
  * (code and reply set by cmd_pend_ok / cmd_pend_err), 1 when a long job began (CmdCtx.job). cmd_post_*: the step after OK

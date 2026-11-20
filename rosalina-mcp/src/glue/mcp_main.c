@@ -235,7 +235,7 @@ void Mcp_OnSleepQuery(void)
         {
             McpNet_Resume(NCR_SLEEP);
         }
-        out = sleep_run(SE_STEP4, 0u);
+        out = sleep_run(SE_STEP4, hold_now()); /* S2: step 3's recheck, now that the teardown is done */
     }
     if (out.reply == SR_ALLOW)
         g_allowed_ms = plat_now_ms() | 1u;

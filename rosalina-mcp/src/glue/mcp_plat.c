@@ -677,18 +677,35 @@ int plat_disarm(unsigned bits, PlatArmResult *out)
     return PLAT_E_NOSYS;
 }
 
-/* PLAN 4.8. PM tells which application runs: Luma's own menus treat a failed call as "no application" (the HBL title picker,
- * the cheats menu), and so does this: 0 is HOME or nothing. UNVERIFIED on hardware (row H1b-2): if PM fails for another
- * reason, a REBOOT is not refused for a running title. */
+/* PLAN 4.8. PM tells which application runs. Only PM's own "no application" code (Luma pm/source/info.c) means tid 0 (HOME or
+ * nothing); any other failure is PLAT_E_IO, so a REBOOT never resets over an app on a guess (M2-2 S4). UNVERIFIED on hardware:
+ * the code with no app running (row H1b-2). */
 int plat_running_title(uint64_t *tid)
 {
+    static bool g_pm_logged;
     FS_ProgramInfo info;
     u32 pid = 0, flags = 0;
+    Result r;
     if (tid == NULL)
         return PLAT_E_INVAL;
     memset(&info, 0, sizeof info);
-    *tid = R_SUCCEEDED(PMDBG_GetCurrentAppInfo(&info, &pid, &flags)) ? (uint64_t)info.programId : 0u;
-    return PLAT_OK;
+    r = PMDBG_GetCurrentAppInfo(&info, &pid, &flags);
+    if (R_SUCCEEDED(r))
+    {
+        *tid = (uint64_t)info.programId;
+        return PLAT_OK;
+    }
+    if (r == MAKERESULT(RL_TEMPORARY, RS_NOTFOUND, RM_PM, 0x100)) /* Luma's PM answers exactly this when no application runs (pm/source/info.c) */
+    {
+        *tid = 0u;
+        return PLAT_OK;
+    }
+    if (!g_pm_logged)
+    {
+        g_pm_logged = true; /* once: the result is a code, not a title */
+        McpBoot_Log("running_title_failed", (u32)r, true);
+    }
+    return PLAT_E_IO;
 }
 
 /* PLAN 4.4 for a REBOOT: mcp_net does the stop path (stream, job, sockets, miniSocExit, arenas) as for a release without a
@@ -702,13 +719,15 @@ int plat_stop_link(void)
     return PLAT_E_IO;
 }
 
-/* PLAN 4.8: the call the Rosalina menu's own item makes. It is asynchronous: when the console is still running 5 s later the
+/* PLAN 4.8: the call the Rosalina menu's own item makes. It is asynchronous: when the console is still running 20 s later the
  * call failed, and the link is started again exactly as for SLA_START_LINK. */
 int plat_reboot(void)
 {
+    u32 t0 = plat_now_ms();
     APT_HardwareResetAsync();
-    for (u32 i = 0; i < 50u; i++)
+    for (u32 i = 0; i < 200u; i++) /* S3: 20 s, with the link still parked; an app may take long to close */
         svcSleepThread(100000000ll);
+    McpBoot_Log("reset_not_taken", plat_now_ms() - t0, false); /* elapsed ms; the Mac settles UNKNOWN */
     McpNet_Resume(NCR_STOP);
     return PLAT_E_IO;
 }
@@ -827,8 +846,36 @@ void McpPlat_WorkTick(void)
 
 /* CmdCtx.selftest_glue: wired (mcp_work.c) when the radio or the boot selectors are built; the other builds have no glue. */
 #if defined(MCP_SELFTEST_RADIO) || defined(MCP_SELFTEST_BOOT)
+#ifdef MCP_SELFTEST_BOOT
+const char mcp_tag_selftest_boot[] = "B"; /* read by McpPlat_RunSelftestGlue, selector 5: in the ELF exactly when MCP_SELFTEST_BOOT is linked */
+#define PARK_DELAY_MAX_MS 5000u
+static uint32_t g_park_delay_ms; /* SELFTEST 5: guarded by plat_lock */
+
+u32 McpPlat_TakeParkDelay(void)
+{
+    u32 d;
+    plat_lock();
+    d = g_park_delay_ms;
+    g_park_delay_ms = 0u;
+    plat_unlock();
+    return d;
+}
+#endif
+
 int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
 {
+#ifdef MCP_SELFTEST_BOOT
+    if (selector == 5u) /* M2-2 step 7: a fake teardown delay, 1 to 5,000 ms, used once by the next park (mcp_net.c) */
+    {
+        (void)*(const volatile char *)mcp_tag_selftest_boot;
+        if (arg < 1u || arg > PARK_DELAY_MAX_MS)
+            return PLAT_E_INVAL;
+        plat_lock();
+        g_park_delay_ms = arg;
+        plat_unlock();
+        return PLAT_OK;
+    }
+#endif
 #ifdef MCP_SELFTEST_RADIO
     if (selector == 4u)
     {

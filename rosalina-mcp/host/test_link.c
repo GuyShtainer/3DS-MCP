@@ -1002,11 +1002,12 @@ static void test_sleep_slow_and_races(void)
     expect(m.st.phase == SL_IDLE, "back to idle");
     sim_run(&m, 15000u);
     expect(m.starts == 0u && m.listening, "no restart needed");
-    /* a job that starts after step 3 began (the teardown owns the sockets by then): the answer follows miniSocEnabled */
+    /* a job that starts after step 3 began (the teardown owns the sockets by then): M2-2 S2, step 4 now rechecks the hold and denies
+     * (it allowed here before, following miniSocEnabled alone); the 10 s window of step 4a is armed */
     memset(&g_ls, 0, sizeof g_ls);
     sim_init(&m, &g_ls, 20u);
-    expect(sim_query(&m, 10u) == SR_ALLOW, "job after step 3: the teardown already ran, allow");
-    expect(m.teardowns == 1u && m.stay_ups == 0u, "teardown ran");
+    expect(sim_query(&m, 10u) == SR_DENY, "job after step 3: the teardown already ran, step 4 sees the hold: deny");
+    expect(m.teardowns == 1u && m.stay_ups == 0u && m.st.phase == SL_DENIED_TEARDOWN, "teardown ran, the 4a window is armed");
     /* second query during the teardown: still going on -> deny again, the timer keeps its time; later, down -> allow */
     memset(&g_ls, 0, sizeof g_ls);
     sim_init(&m, &g_ls, 600u);
@@ -1074,6 +1075,38 @@ static void test_sleep_late_wake(void)
     g_ls.bulk_running = 1;
     (void)sim_event(&m, SE_NET_WOKE);
     expect(m.teardowns == 0u && m.stay_ups == 1u && m.st.phase == SL_IDLE, "late wake with a job: stay up");
+}
+
+/* M2-2 S2: step 4 is the real recheck. A hold that appears between SE_QUERY (step 1) and SE_STEP4 denies and arms the 10 s window of
+ * step 4a; with no hold the same sequence allows. Passing the hold as 0 at SE_STEP4 (the old glue call) fails the first check. */
+static void test_sleep_step4_hold(void)
+{
+    Sim m;
+    uint32_t t0;
+    SleepOut o;
+    memset(&g_ls, 0, sizeof g_ls);
+    sim_init(&m, &g_ls, 20u);
+    t0 = m.now;
+    (void)sim_event(&m, SE_QUERY);
+    sim_run(&m, 3u);
+    (void)sim_event(&m, SE_NET_WOKE);
+    sim_run(&m, 50u);
+    expect(!m.soc && m.st.phase == SL_TEARDOWN, "torn down, step 4 not yet asked");
+    g_ls.bulk_running = 1; /* a job began after step 3 */
+    o = sim_event(&m, SE_STEP4);
+    expect(o.reply == SR_DENY && m.st.phase == SL_DENIED_TEARDOWN, "a hold between the query and step 4: deny, the 4a window armed");
+    while (m.starts == 0u && (m.now - t0) < 20000u) {
+        sim_ms(&m);
+    }
+    expect(m.starts == 1u && (m.now - t0) >= SLEEP_DENIED_WINDOW_MS && (m.now - t0) <= 11000u, "the link starts again after the 10 s window");
+    memset(&g_ls, 0, sizeof g_ls);
+    sim_init(&m, &g_ls, 20u);
+    (void)sim_event(&m, SE_QUERY);
+    sim_run(&m, 3u);
+    (void)sim_event(&m, SE_NET_WOKE);
+    sim_run(&m, 50u);
+    o = sim_event(&m, SE_STEP4);
+    expect(o.reply == SR_ALLOW && m.st.phase == SL_ALLOWED, "no hold at step 4: allow, as before");
 }
 
 static void test_sleep_deny_no_second_query(void)
@@ -1157,6 +1190,7 @@ int main(void)
     test_sleep_holds();
     test_sleep_slow_and_races();
     test_sleep_late_wake();
+    test_sleep_step4_hold();
     test_sleep_deny_no_second_query();
     test_sleep_edges();
     if (g_failed != 0) {

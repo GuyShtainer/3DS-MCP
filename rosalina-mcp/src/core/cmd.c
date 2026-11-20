@@ -590,6 +590,49 @@ int cmd_worker_step(CmdCtx *c)
     return 1;
 }
 
+/* M2-2 S1. 1 while a job runs or a command is TAKEN, RUNNING or waiting for its post step: the glue keeps the job arena and
+ * keeps stepping the worker until this is 0. */
+int cmd_work_busy(CmdCtx *c)
+{
+    unsigned i;
+    int busy;
+    if (c == NULL) {
+        return 0;
+    }
+    plat_lock();
+    busy = (c->job.active != 0 || c->link.bulk_running != 0);
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        uint8_t st = c->pend[i].state;
+        if (st == PEND_TAKEN || st == PEND_RUNNING || st == PEND_POST) {
+            busy = 1;
+        }
+    }
+    plat_unlock();
+    return busy;
+}
+
+/* M2-2 S1. The link has ended and the job did not: end it now. Every handle of the file layer is closed, the job's journal
+ * sequence gets `cancel` (a command with an op id), and the job and its entry are cleared. Worker thread only. */
+void cmd_work_cancel(CmdCtx *c)
+{
+    if (c == NULL) {
+        return;
+    }
+    cmd_fs_abandon(c);
+    if (c->job.active) {
+        CmdPend *p = &c->pend[c->job.slot % CMD_PEND_MAX];
+        if (p->state != PEND_FREE && !p->nolog) {
+            (void)cmd_journal_step(c, p, JSTEP_CANCEL);
+        }
+        plat_lock();
+        c->job.active = 0;
+        c->link.bulk_running = 0;
+        plat_unlock();
+        release_c(c, p);
+    }
+    mark_card(c);
+}
+
 int cmd_sd_free_poll(CmdCtx *c)
 {
     uint64_t fr = 0, tot = 0;

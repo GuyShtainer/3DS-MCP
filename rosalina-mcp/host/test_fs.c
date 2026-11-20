@@ -1739,6 +1739,37 @@ __attribute__((noinline)) static void test_nb1_stalled_download_closed(void)
     bulk_reads_again();
 }
 
+/* M2-2 S1: the link ends under a running file job (a download, a hash). cmd_work_cancel, which mcp_work calls when the job will not end
+ * by itself, leaves no handle of the fake card open and the file layer idle. */
+__attribute__((noinline)) static void test_m22_stop_under_file_job(void)
+{
+    static uint8_t data[300000];
+    uint8_t pl[600];
+    size_t k;
+    world(1);
+    open_basic();
+    expect(rc_of(start_download("/3ds/st.bin", 250000u)) == 0u, "S1: read begin");
+    work();
+    expect(plat_mem_open_handles() > 0 && cmd_work_busy(&g_c), "S1: the download holds a handle and the worker is busy");
+    drop(BLK); /* the link ends */
+    cmd_work_cancel(&g_c);
+    expect(!cmd_work_busy(&g_c) && plat_mem_open_handles() == 0, "S1: download: not busy, no handle open");
+    world(1);
+    open_basic();
+    pat_fill(data, 0, sizeof data, 3);
+    plat_mem_put("/3ds/hs.bin", data, sizeof data);
+    k = pstr(pl, "/3ds/hs.bin");
+    expect(mac_feed(&g_m[BLK], g_s[BLK].conn, CMD_T_FS_HASH, 0, pl, k) == 0, "S1: feed FS_HASH");
+    (void)collect(BLK);
+    (void)cmd_worker_step(&g_c);
+    (void)cmd_worker_step(&g_c);
+    expect(g_c.job.active && plat_mem_open_handles() > 0 && cmd_work_busy(&g_c), "S1: a hash job half done holds its file");
+    drop(BLK);
+    cmd_work_cancel(&g_c);
+    expect(!g_c.job.active && !g_c.link.bulk_running && !cmd_work_busy(&g_c) && plat_mem_open_handles() == 0,
+           "S1: hash: job cleared, not busy, no handle open");
+}
+
 /* N-B1: a peer that pauses 30 s and then reads gets every byte and the right END (the clock restarts at the next byte taken). */
 __attribute__((noinline)) static void test_nb1_pause_then_read(void)
 {
@@ -1907,6 +1938,7 @@ int main(void)
     RUN(test_ping_behind_data);
     RUN(test_s1_status_during_download);
     RUN(test_nb1_stalled_download_closed);
+    RUN(test_m22_stop_under_file_job);
     RUN(test_nb1_pause_then_read);
     RUN(test_data_refused);
     RUN(test_s1_upload_fail_through_session);

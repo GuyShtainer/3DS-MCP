@@ -190,10 +190,10 @@ void McpMem_Give(unsigned which)
     LightLock_Unlock(&g_lock);
 }
 
-void McpMem_GiveAllBut(unsigned a, unsigned b)
+void McpMem_GiveAllBut(unsigned a, unsigned b, unsigned c)
 {
     for (unsigned i = 0; i < MCP_ARENA_COUNT; i++)
-        if (i != a && i != b)
+        if (i != a && i != b && i != c)
             McpMem_Give(i);
 }
 

@@ -2307,6 +2307,43 @@ void cmd_fs_undelivered(CmdCtx *c, CmdPend *p)
     }
 }
 
+/* M2-2 S1, mcp_work after the link ended (cmd_work_cancel): close every handle the file layer holds. An open transfer is dropped the
+ * way a connection end drops it (the part file kept at its written length, `cancel`); a hash job's file, or the handle of a transfer
+ * that never opened for the Mac, is closed here. Nothing is left open and the layer is idle. */
+void cmd_fs_abandon(CmdCtx *c)
+{
+    CmdFs *fs;
+    FsXfer *x;
+    unsigned n;
+    int st;
+    if (c == NULL || c->fs == NULL) {
+        return;
+    }
+    fs = c->fs;
+    x = &fs->x;
+    if (fs->hj.open) {
+        (void)plat_fs_close(fs->hj.f);
+        fs->hj.open = 0;
+    }
+    plat_lock();
+    if (x->state == XS_OPEN) {
+        x->drop = 1;
+    }
+    plat_unlock();
+    for (n = 0; n < 4u && cmd_fs_pump(c) != 0; n++) {
+    }
+    plat_lock();
+    st = x->state;
+    plat_unlock();
+    if (st != XS_IDLE) {
+        if (x->open) {
+            (void)plat_fs_close(x->f);
+            x->open = 0;
+        }
+        x_idle(c);
+    }
+}
+
 /* One step of a job this file's commands started: FS_HASH, or the hash of the first N bytes of a write's part file. */
 void cmd_fs_job_tick(CmdCtx *c, CmdPend *p, int *finished)
 {

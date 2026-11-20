@@ -404,6 +404,9 @@ static int glue_hook(unsigned sel, uint32_t arg)
     if (sel == 4u) {
         return (arg >= 1u && arg <= 60u) ? 0 : PLAT_E_INVAL;
     }
+    if (sel == 5u) {
+        return (arg >= 1u && arg <= 5000u) ? 0 : PLAT_E_INVAL; /* the glue's fake teardown delay in ms */
+    }
     return PLAT_E_NOSYS;
 }
 
@@ -425,6 +428,18 @@ static void test_selftest_glue(void)
     g_c.selftest_glue = NULL;
     c = selftest(&g_s, &g_m, 4u, 20u, 4);
     expect(c.err == MCP_E_UNSUPPORTED && g_glue_calls == 4u, "no hook: selector 4 is UNSUPPORTED");
+    /* M2-2 step 7: selector 5 reaches the hook with its argument */
+    g_c.selftest_glue = glue_hook;
+    c = selftest(&g_s, &g_m, 5u, 1500u, 4);
+    expect(c.oks == 1 && c.ok_len == 0u && !c.closed && g_glue_calls == 5u && g_glue_sel == 5u && g_glue_arg == 1500u,
+           "SELFTEST 5 of 1500 ms: OK with no payload, the hook saw (5, 1500)");
+    c = selftest(&g_s, &g_m, 5u, 0u, 4);
+    expect(c.err == MCP_E_TOO_BIG && g_glue_sel == 5u && g_glue_arg == 0u, "SELFTEST 5 of 0 ms: the hook refuses, TOO_BIG");
+    c = selftest(&g_s, &g_m, 5u, 5001u, 4);
+    expect(c.err == MCP_E_TOO_BIG && g_glue_sel == 5u && g_glue_arg == 5001u, "SELFTEST 5 of 5001 ms: the hook refuses, TOO_BIG");
+    g_c.selftest_glue = NULL;
+    c = selftest(&g_s, &g_m, 5u, 1500u, 4);
+    expect(c.err == MCP_E_UNSUPPORTED && g_glue_calls == 7u, "no hook: selector 5 is UNSUPPORTED");
 }
 
 static void test_selftest_forms(void)

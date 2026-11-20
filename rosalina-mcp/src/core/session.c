@@ -1174,13 +1174,14 @@ static void on_query(SleepState *st, const SleepIn *in, SleepOut *out)
     out->actions = SLA_SIGNAL_NET | SLA_WAIT_300;
 }
 
-/* Step 4: allow only when miniSocEnabled is now false; otherwise deny, let the teardown go on, and arm step 4a. */
+/* Step 4: allow only when miniSocEnabled is now false and no hold reason is set (M2-2 S2: the real recheck, taken now, after
+ * the teardown); otherwise deny, let the teardown go on, and arm step 4a. */
 static void on_step4(SleepState *st, const SleepIn *in, SleepOut *out)
 {
     if (st->phase == SL_IDLE) { /* step 3 said STAY_UP: nothing was torn down */
         out->reply = in->soc_enabled ? SR_DENY : SR_ALLOW;
     } else if (st->phase == SL_TEARDOWN) {
-        if (in->soc_enabled) {
+        if (in->soc_enabled || in->hold_mask != 0u) {
             out->reply = SR_DENY;
             st->phase = SL_DENIED_TEARDOWN;
             st->restart_at_ms = in->now_ms + SLEEP_DENIED_WINDOW_MS;

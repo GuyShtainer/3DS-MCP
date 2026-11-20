@@ -253,5 +253,6 @@ void cmd_fs_set_allow_write(struct CmdCtx *c, int on);
 void cmd_fs_undelivered(struct CmdCtx *c, struct CmdPend *p);
 void cmd_fs_job_tick(struct CmdCtx *c, struct CmdPend *p, int *finished);
 int cmd_fs_pump(struct CmdCtx *c);
+void cmd_fs_abandon(struct CmdCtx *c); /* M2-2 S1: close every handle of the file layer (a stop with a job running) */
 
 #endif

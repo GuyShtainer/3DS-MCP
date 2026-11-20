@@ -26,6 +26,7 @@
 #include "shot_timing.h"
 #include "cmd_stream.h"
 #include "cmd_shot.h"
+#include "cmd.h"
 #include "netctl.h"
 
 #define NET_STACK 0x4000u
@@ -59,6 +60,7 @@ static uint8_t g_wb_run[NET_CONNS]; /* would-blocks in a row, per connection (se
 static NetCtl g_ctl;                /* why the network is down on purpose (netctl.h); guarded by plat_lock */
 static Handle g_ack;                /* ONESHOT event: mcp_net signals it once it has torn down for a reason (PLAN 4.5 step 3) */
 static volatile u32 g_parked;       /* mcp_net is torn down and waiting for the reasons to end */
+static volatile u32 g_job_kept;     /* M2-2 S1: a teardown found a job running and left its arena to mcp_work */
 static volatile u32 g_off;          /* the page turned the mode off: the thread ends and the state becomes OFF (PLAN 4.4) */
 #define PARK_DRAIN_ROUNDS 10u       /* rounds of pump_all before a park closes the sockets, so an OK sent just before goes out */
 #define PARK_WAIT_MS 250u
@@ -110,6 +112,16 @@ void McpNet_Resume(u32 reason)
 bool McpNet_Running(void)
 {
     return g_done == 0u;
+}
+
+bool McpNet_JobArenaKept(void)
+{
+    return g_job_kept != 0u;
+}
+
+void McpNet_JobArenaGiven(void)
+{
+    g_job_kept = 0u;
 }
 
 /* true once mcp_net has torn down for the reason, or is not running at all (then there is nothing to tear down). */
@@ -450,6 +462,7 @@ static void resume_if_quiet(void)
 static void teardown(void)
 {
     int enc_busy;
+    unsigned ka = MCP_ARENA_COUNT, kb = MCP_ARENA_COUNT, kc = MCP_ARENA_COUNT; /* arenas to keep: none */
     close_all_conns();
     enc_busy = McpStream_Detach(McpWork_Cmd());
     g_resume_pending = enc_busy;
@@ -461,25 +474,52 @@ static void teardown(void)
     if (enc_busy)
     {
         McpBoot_Log("enc_busy_teardown", 0, false); /* the encoder gives the stream output and the shot arena back itself */
-        McpMem_GiveAllBut(MCP_ARENA_STREAM_OUT, MCP_ARENA_SHOT);
+        ka = MCP_ARENA_STREAM_OUT;
+        kb = MCP_ARENA_SHOT;
     }
-    else
+    if (cmd_work_busy(McpWork_Cmd()))
+    {
+        g_job_kept = 1u; /* S1: a bulk job still runs in the job arena; mcp_work gives it when the job ends */
+        kc = MCP_ARENA_JOB;
+        McpBoot_Log("job_arena_kept", 0, false);
+    }
+    if (ka == MCP_ARENA_COUNT && kc == MCP_ARENA_COUNT)
         McpMem_GiveAll();
+    else
+        McpMem_GiveAllBut(ka, kb, kc);
 }
 
 /* A reason to be down (netctl.h): let a reply that was just queued go out, tear everything down as for a stop, tell the waiter,
  * then wait until no reason is left (a release ends by itself at its time). The caller starts the network again. */
 static void park(void)
 {
-    for (u32 i = 0; i < PARK_DRAIN_ROUNDS; i++)
+    u32 t0 = plat_now_ms();
+    u32 park_ms;
+#ifdef MCP_SELFTEST_BOOT
+    u32 fake_ms = McpPlat_TakeParkDelay(); /* SELFTEST 5: one shot */
+#endif
+    if ((ctl_reasons() & ~NCR_SLEEP) != 0u) /* S2: no drain for a sleep alone; pump_all would read and accept new frames after step 3's check */
     {
-        pump_all();
-        svcSleepThread((s64)LOOP_BUSY_MS * 1000000ll);
+        for (u32 i = 0; i < PARK_DRAIN_ROUNDS; i++)
+        {
+            pump_all();
+            svcSleepThread((s64)LOOP_BUSY_MS * 1000000ll);
+        }
     }
+#ifdef MCP_SELFTEST_BOOT
+    if (fake_ms != 0u)
+        svcSleepThread((s64)fake_ms * 1000000ll); /* a slow teardown for H1b-4's park-time rows */
+#endif
     teardown();
+    park_ms = plat_now_ms() - t0;
     g_parked = 1u;
     if (g_ack != 0)
         (void)svcSignalEvent(g_ack);
+#ifdef MCP_SELFTEST_BOOT
+    if (fake_ms != 0u)
+        McpBoot_Log("park_fake_delay_ms", fake_ms, false);
+#endif
+    McpBoot_Log("park_ms", park_ms, false); /* after the signal: the waiter is not held by the SD write */
     while (!ending())
     {
         u32 left;
