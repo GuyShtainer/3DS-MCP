@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from types import TracebackType
 
-from threeds_mcp.link import auth, frames, jpegdec
+from threeds_mcp.link import auth, frames, jpegdec, lossless
 from threeds_mcp.link.convert import ConvertError, to_pixels, upright
 from threeds_mcp.link.frames import Frame, FrameError, HelloR, ImageHeader
 from threeds_mcp.screens.image import Pixels
@@ -55,6 +55,7 @@ IDLE_PING_S = 20.0  # a connection quiet for this long is pinged before a state-
 SHOT_DEADLINE_S = 20.0  # a whole shot (PLAN 5.2 aims at 0.7 s)
 CAP_RAW_SHOT = 1 << 1  # PROTOCOL.md 7 capability bit 1
 CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console without it answers UNSUPPORTED
+CAP_LOSSLESS_SHOT = 1 << 13  # capability bit 13: SHOT format 2 (lossless); a console without it answers UNSUPPORTED
 JPEG_MAX_BYTES = 65512
 MAX_SCREEN_BYTES = 0x200000  # cmd_shot.h SHOT_MAX_SCREEN_BYTES
 SCREEN_NAMES = {0: "top", 1: "bottom", 2: "top_right"}
@@ -637,7 +638,9 @@ class LinkClient:
     ) -> ShotResult:
         """Take a raw shot. ``screens``: 1 top, 2 bottom, 3 both, +4 right eye (left out by the console in 2D).
 
-        ``fmt`` 1 (JPEG, capability bit 9) takes ``quality`` 0 (low) .. 3 (best) and ``scale`` 1 or 2 (half size); each screen
+        ``fmt`` 2 (lossless, capability bit 13) returns the very pixels a raw shot would, as coded blocks (one per strip of 16
+        stored lines, PROTOCOL.md section 9) that are decoded here; without the bit the console answers UNSUPPORTED and this
+        raises ``LinkUnsupported`` before anything is sent. ``fmt`` 1 (JPEG, capability bit 9) takes ``quality`` 0 (low) .. 3 (best) and ``scale`` 1 or 2 (half size); each screen
         is one JPEG of 1 to 65,512 bytes and is decoded here. The console answers TOO_BIG when a screen does not fit (ask one
         quality lower), LOW_MEMORY when it has no room for the work arena (ask raw) and BUSY while a stream or another JPEG
         shot holds the encoder; ``ConsoleError`` carries each. With
@@ -647,14 +650,16 @@ class LinkClient:
         """
         if not 1 <= (screens & 3) <= 3 or screens > 7:
             raise ValueError("screens must ask for the top and/or the bottom screen (1..3, +4 right eye)")
-        if fmt not in (0, 1):
-            raise ValueError("format 0 is raw, 1 is JPEG")
+        if fmt not in (0, 1, 2):
+            raise ValueError("format 0 is raw, 1 is JPEG, 2 is lossless")
         if not (0 <= quality <= 3 and scale in (1, 2)):
             raise ValueError("quality is 0 to 3 and scale is 1 or 2")
         if self.hello is None or self.hello.version != frames.VERSION:
             raise LinkUnsupported("the console speaks another protocol version than this client (3)")
         if not self.hello.caps & CAP_RAW_SHOT:
             raise LinkUnsupported("this fork build has no raw shot (capability bit 1); use the stock screenshot route")
+        if fmt == 2 and not self.hello.caps & CAP_LOSSLESS_SHOT:
+            raise LinkUnsupported("this fork build has no lossless shot (capability bit 13); ask for raw")
         deadline = self._clock.now() + deadline_s
         began = time.perf_counter()
         self._send(frames.T_SHOT, frames.encode_shot_request(screens, fmt, quality, scale), frames.SHOT_FLAG_HASH if hashed else 0)
@@ -664,14 +669,19 @@ class LinkClient:
             self._raise_console_error(first)
         if first.type != frames.T_OK:
             raise self._violation(f"expected OK after SHOT, got type {first.type:#x}")
-        headers = self._parse_headers(first.payload, screens, jpeg=fmt == 1, scale=scale)
+        headers = self._parse_headers(first.payload, screens, jpeg=fmt == 1, scale=scale, coded=fmt == 2)
         got = {h.screen for h in headers}
         for bit, screen in ((frames.SCREEN_TOP, 0), (frames.SCREEN_BOTTOM, 1)):
             if screens & bit and screen not in got:  # screen 2 (right eye) may be absent in 2D
                 raise self._violation(f"the console left out the image of screen {screen}, which was asked for")
-        declared = sum(h.length for h in headers)
-        body = self._read_body(declared, deadline)
-        result = self._finish(headers, body, hashed, deadline)
+        if fmt == 2:  # the headers give the decoded size; the wire is shorter, and END says where it stops
+            cap = sum(lossless.max_wire_bytes(h.lines, h.length // h.lines // 240) for h in headers)
+            body, end_frame = self._read_until_end(cap, deadline)
+            result = self._finish(headers, body, hashed, deadline, end=end_frame)
+        else:
+            declared = sum(h.length for h in headers)
+            body = self._read_body(declared, deadline)
+            result = self._finish(headers, body, hashed, deadline)
         done = time.perf_counter()
         convert_ms = result.phases.get("convert", 0.0)
         result.phases.update(
@@ -679,7 +689,31 @@ class LinkClient:
         )
         return result
 
-    def _parse_headers(self, payload: bytes, screens: int, jpeg: bool = False, scale: int = 1) -> list[ImageHeader]:
+    def shot_exact(
+        self,
+        screens: int = frames.SCREEN_TOP | frames.SCREEN_BOTTOM,
+        *,
+        hashed: bool = True,
+        deadline_s: float = SHOT_DEADLINE_S,
+    ) -> ShotResult:
+        """A shot whose pixels are exact (templates compare them): lossless when the console reports capability bit 13
+        (fewer bytes, the same pixels as raw), else raw. A console that answers UNSUPPORTED to the lossless form anyway is
+        asked again for raw on the same connection with the time that is left of ``deadline_s``; the note says which one was used."""
+        if self.hello is not None and self.hello.caps & CAP_LOSSLESS_SHOT:
+            ends = self._clock.now() + deadline_s
+            try:
+                return self.shot(screens, fmt=2, hashed=hashed, deadline_s=deadline_s)
+            except ConsoleError as exc:
+                if exc.name != "UNSUPPORTED":
+                    raise
+                got = self.shot(screens, hashed=hashed, deadline_s=max(ends - self._clock.now(), 0.001))
+                got.notes.append("lossless refused (UNSUPPORTED); raw shot instead")
+                return got
+        return self.shot(screens, hashed=hashed, deadline_s=deadline_s)
+
+    def _parse_headers(
+        self, payload: bytes, screens: int, jpeg: bool = False, scale: int = 1, coded: bool = False
+    ) -> list[ImageHeader]:
         """Image headers of a SHOT OK (the count is length / 21), each checked against what was asked for."""
         if len(payload) == 0 or len(payload) % frames.IMAGE_HEADER_LEN != 0:
             raise self._violation("SHOT OK is not a whole number of image headers")
@@ -694,7 +728,7 @@ class LinkClient:
         split = False
         for start in range(0, len(payload), frames.IMAGE_HEADER_LEN):
             header = frames.decode_image_header(payload[start : start + frames.IMAGE_HEADER_LEN])
-            bpp = frames.FORMAT_BYTES.get(header.fmt)
+            bpp = frames.FORMAT_BYTES.get(header.fmt - frames.FORMAT_LOSSLESS_BASE if coded else header.fmt)
             split = split or bool(header.flags & frames.IMAGE_FLAG_SPLIT)
             if jpeg:  # format 16 only when JPEG was asked: stride 0, the real length of one JPEG, 1 to 65,512 bytes
                 if (
@@ -721,6 +755,7 @@ class LinkClient:
                 or header.pixels != 240
                 or header.lines not in LINE_COUNTS
                 or header.stride < header.pixels * bpp
+                or (coded and header.stride != header.pixels * bpp)  # the pad is dropped: the stride is the pixels' bytes
                 or header.length != header.stride * header.lines
                 or header.length > MAX_SCREEN_BYTES
             ):
@@ -751,8 +786,30 @@ class LinkClient:
             chunks.append(frame.payload)
         return b"".join(chunks)
 
-    def _finish(self, headers: list[ImageHeader], body: bytes, hashed: bool, deadline: float) -> ShotResult:
-        end = self._recv(allow_data=True, deadline=deadline)  # allow_data only to name an overrun as such below
+    def _read_until_end(self, cap: int, deadline: float) -> tuple[bytes, Frame]:
+        """DATA frames until the END arrives (a lossless shot's length is not in its headers); more than ``cap`` bytes, the
+        most the headers allow, closes the connection. Returns the bytes and the END frame."""
+        chunks: list[bytes] = []
+        got = 0
+        while True:
+            frame = self._recv(allow_data=True, deadline=deadline)
+            if frame.type == frames.T_ERR:
+                self.close()
+                self._raise_console_error(frame)
+            if frame.type == frames.T_END:
+                return b"".join(chunks), frame
+            if frame.type != frames.T_DATA:
+                raise self._violation("the shot ended before the END frame")
+            got += len(frame.payload)
+            if got > cap:
+                raise self._violation("DATA overran the size the image headers allow")
+            chunks.append(frame.payload)
+
+    def _finish(
+        self, headers: list[ImageHeader], body: bytes, hashed: bool, deadline: float, end: Frame | None = None
+    ) -> ShotResult:
+        if end is None:
+            end = self._recv(allow_data=True, deadline=deadline)  # allow_data only to name an overrun as such below
         if end.type == frames.T_DATA:
             raise self._violation("DATA after the declared bytes")
         if end.type == frames.T_ERR:
@@ -782,6 +839,17 @@ class LinkClient:
         convert_began = time.perf_counter()
         for header in headers:
             try:
+                if header.fmt >= frames.FORMAT_LOSSLESS_BASE:
+                    base = header.fmt - frames.FORMAT_LOSSLESS_BASE
+                    native, offset = lossless.decode_screen(
+                        body, offset, header.lines, frames.FORMAT_BYTES[base], coded_ok=base in (1, 2)  # BGR8 and RGB565 only
+                    )
+                    plain = ImageHeader(
+                        header.screen, base, header.pixels, header.lines, header.stride, header.flags, header.length, header.tick
+                    )
+                    pixels[SCREEN_NAMES[header.screen]] = to_pixels(plain, native)
+                    out_headers[SCREEN_NAMES[header.screen]] = header
+                    continue
                 if header.fmt == frames.FORMAT_JPEG:
                     width, height, red, green, blue = jpegdec.decode(
                         body[offset : offset + header.length], (header.pixels, header.lines)
@@ -789,10 +857,12 @@ class LinkClient:
                     pixels[SCREEN_NAMES[header.screen]] = upright(red, green, blue, header.pixels, header.lines)
                 else:
                     pixels[SCREEN_NAMES[header.screen]] = to_pixels(header, body[offset : offset + header.length])
-            except (ConvertError, jpegdec.JpegError) as exc:
+            except (ConvertError, jpegdec.JpegError, lossless.LosslessError) as exc:
                 raise self._violation(str(exc)) from exc
             out_headers[SCREEN_NAMES[header.screen]] = header
             offset += header.length
+        if any(h.fmt >= frames.FORMAT_LOSSLESS_BASE for h in headers) and offset != len(body):
+            raise self._violation("lossless blocks end before the DATA bytes do")
         return ShotResult(
             pixels, out_headers, authenticated, bool(end.flags & frames.END_FLAG_LATE_TORN), total,
             phases={"convert": (time.perf_counter() - convert_began) * 1000},

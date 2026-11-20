@@ -161,7 +161,8 @@ typedef struct CmdCtx {
     struct StreamCtx *stream; /* M8b: the live screen (cmd_stream.h); NULL = none, STREAM_* answer UNSUPPORTED */
     uint32_t caps_extra;      /* M8b: capability bits the glue adds to HELLO_R (bit 10 stream) */
     CmdPend pend[CMD_PEND_MAX];
-    uint8_t strip[CMD_STRIP_BYTES];
+    uint8_t strip[CMD_STRIP_BYTES]; /* shared by three users that never overlap (all run on the network thread's session pump):
+                                       SHOT whole/split/strip blocks (cmd_shot.c), send_pattern (session.c), bsend_capture */
     /* M6a: the file commands' state (cmd_fs.h), caller-owned and static. NULL = no file layer attached: every FS_* and
      * GRANT_* type is then answered ERR UNSUPPORTED, as before M6a. */
     struct CmdFs *fs;

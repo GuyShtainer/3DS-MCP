@@ -27,6 +27,7 @@
  *                            stream peer stops reading after n frames (only on the stream connection), --stream-stall-for <ms>: the
  *                            stall ends after that long, --stream-load <ms>: added to every encode time
  *     --jpeg                 the JPEG SHOT (capability bit 9) without the stream (--stream has both)
+ *     --lossless             the lossless SHOT (format 2, capability bit 13); a build with MCP_LOSSLESS (the Makefile has it)
  *     --jpeg-cap <bytes>     the JPEG output holds at most this many bytes (a smaller cap makes a high quality answer TOO_BIG)
  *     --jpeg-lowmem          the 64 KB output arena is always refused: every JPEG SHOT answers LOW_MEMORY
  *     --jpeg-busy <n>        every JPEG SHOT answers BUSY with detail n (1: a stream holds the encoder, 2: another JPEG SHOT is pending)
@@ -85,6 +86,7 @@ typedef struct {
     int jpeg;              /* M8b-2: the JPEG SHOT exists (capability bit 9); --stream implies it */
     unsigned jpeg_cap;     /* payload cap of the JPEG output (0 = the stream's 65,512) */
     int jpeg_lowmem;       /* the output arena is refused */
+    int lossless;          /* S2-1: capability bit 13 */
     int jpeg_busy;         /* every JPEG SHOT answers BUSY with this detail (1 or 2; 0 = off) */
     int arena_refuse;      /* snapshot-arena takes refused at the start of every SHOT */
     long stream_still;     /* the picture stops moving after this many changes (-1 = never) */
@@ -231,6 +233,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->stream = 1;
         } else if (strcmp(a, "--jpeg") == 0) {
             o->jpeg = 1;
+        } else if (strcmp(a, "--lossless") == 0) {
+            o->lossless = 1;
         } else if (strcmp(a, "--jpeg-lowmem") == 0) {
             o->jpeg_lowmem = 1;
         } else if (strcmp(a, "--no-write") == 0) {
@@ -398,6 +402,11 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
         g_cmd.stream = &g_stream;
         g_cmd.caps_extra = (o->stream ? (1u << 10) : 0u) | (1u << 9);
     }
+#ifdef MCP_LOSSLESS
+    if (o->lossless) {
+        g_cmd.caps_extra |= CMD_CAP_LOSSLESS;
+    }
+#endif
 }
 
 static int queued_command(void)

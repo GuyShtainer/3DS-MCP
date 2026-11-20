@@ -39,7 +39,7 @@ SET_h1b_sense="MCP_TOOL_PROBE MCP_PROBE_SENSE"
 SET_h1c_nonet="MCP_TOOL_PROBE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING"  # fallback: h1c without T3 (PLAN 3.5 cut (3))
 SET_h1c_net="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS"                               # fallback: H1c-12 after step 20
 SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_PROBE_SENSE MCP_LOSSLESS MCP_SENSORS"
-SET_release=""                                     # S2-1 adds MCP_LOSSLESS while it fits (R1)
+SET_release="MCP_LOSSLESS"                          # S2-1 (R1 takes it out if the size needs the room)
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS"              # the only switches a release build may hold
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT"
 KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full"
@@ -318,6 +318,9 @@ do_pc() {
     flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"
     [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
+    # S2-1: the lossless host fixture is generated (git-ignored, 895 KB), here on the Mac, before the tree goes to the PC; the list
+    # above ships rosalina-mcp/host whole, and build-pc ships working-tree files whatever .gitignore says
+    python3 -I "$ROOT/tools/gen_lossless_vectors.py" || die "tools/gen_lossless_vectors.py failed (the lossless host test needs its fixture)"
     clear_outputs
     [ "$DRILL" != 0 ] || rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json"
     rm -rf "$OUT/pc"

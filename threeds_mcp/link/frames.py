@@ -98,6 +98,7 @@ STREAM_PIN_MASK = 0x007E  # STREAM_START / STREAM_SET flag bits 1 to 6: rung n i
 STREAM_SAME_LEN = 12
 STREAM_STOPPED_LEN = 6
 FORMAT_JPEG = 16
+FORMAT_LOSSLESS_BASE = 32  # SHOT format 2: the image header's format is 32 + the pixel format (PROTOCOL.md section 9)
 
 # Pixel formats (PROTOCOL.md section 9)
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}

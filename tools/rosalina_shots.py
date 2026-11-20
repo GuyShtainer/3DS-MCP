@@ -3,7 +3,7 @@
 """Mac driver for the screenshot rows of sitting H1a (PLAN section 14): H1a-2, H1a-3, H1a-4, H1a-7, H1a-8, H1a-10.
 
   rosalina_shots.py shots N [--gap-ms G] [--screens both|top|bottom] [--out DIR] [--right-eye] [--timing]
-                            [--format raw|jpeg] [--quality 0..3] [--scale 1|2]
+                            [--format raw|jpeg|lossless] [--beside-raw] [--quality 0..3] [--scale 1|2]
                             [--hold-connection] [--levers MASK [--label TEXT]] [--sendtest BYTES] [--burst SPEC]
                                       N raw shots over the link; one line per shot, then median / p90 / max, failures,
                                       strip count and the still-screen check (all hashes equal). PNGs go to --out.
@@ -12,6 +12,11 @@
                                       --format jpeg takes the JPEG SHOT (format 1) at --quality (default 3) and --scale (default 1);
                                       every row carries the format, quality, scale and each screen's header length, and with --timing
                                       the console's record of that shot. A TOO_BIG shot is printed as a failure; there is no step-down.
+                                      --format lossless takes the lossless SHOT (format 2, capability bit 13; REFUSED-style error on a
+                                      console without it). --beside-raw (lossless only) takes a raw shot right after each lossless one
+                                      and compares the pixels byte for byte (H1c-16): one line per shot with the wire bytes of each, the
+                                      ratio, the round-trip times, and with --timing the console's ENCODE ticks; exit 1 on any mismatch
+                                      (a moving screen differs by itself: use a still card or HOME without the clock moving).
                                       --hold-connection takes every shot on one connection (H1c-3: held against new). Set the levers
                                       (--levers) before the held connection opens: an open connection keeps options a lever clears.
                                       --levers sets the send levers (SELFTEST 7, debug builds) before the shots, reads the
@@ -88,10 +93,11 @@ class ShotRow:
     connect_tcp_ms: float = 0.0
     hello_auth_ms: float = 0.0
     phases: dict[str, float] = field(default_factory=dict)
-    fmt: str = "raw"  # "raw" or "jpeg"
+    fmt: str = "raw"  # "raw", "jpeg" or "lossless"
     quality: int | None = None  # jpeg only
     scale: int = 1
     header_lens: dict[str, int] = field(default_factory=dict)  # each screen's header length (the JPEG bytes, or the raw size)
+    mismatch: bool = False  # --beside-raw: the lossless pixels differ from the raw shot taken right after, or that shot failed
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ class ShotOptions:
     scale: int = 1
 
     def kwargs(self) -> dict[str, int]:
+        if self.fmt == "lossless":
+            return {"fmt": 2}
         return {"fmt": 1, "quality": self.quality, "scale": self.scale} if self.fmt == "jpeg" else {}
 
 
@@ -186,9 +194,11 @@ def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: 
 
 
 def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path | None, *, right_eye: bool = False,
-              hold: bool = False, opts: ShotOptions = ShotOptions(), record_each: bool = False) -> list[ShotRow]:
+              hold: bool = False, opts: ShotOptions = ShotOptions(), record_each: bool = False,
+              beside_raw: bool = False) -> list[ShotRow]:
     """``count`` shots, ``gap_ms`` apart (0: back to back), printing one line each. ``record_each``: after every good shot read
-    the console's SELFTEST 6 record onto its row (JPEG runs with --timing: the record holds the last shot only)."""
+    the console's SELFTEST 6 record onto its row (JPEG and lossless runs with --timing: the record holds the last shot only, so it is
+    read before the raw shot beside). ``beside_raw``: a raw shot after each good lossless one, pixels compared byte for byte."""
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
     wanted = SCREEN_BITS[screens] | (frames.SCREEN_RIGHT_EYE if right_eye and screens != "bottom" else 0)
@@ -211,12 +221,29 @@ def run_shots(connect: Connect, count: int, gap_ms: int, screens: str, out: Path
                       f"auth={row.authenticated} late_torn={row.late_torn} right_eye_sent={row.right_eye_sent} | {heads}{hint}")
                 if record_each and row.record is not None:
                     print(f"  console record: {_record_line(row.record)}")
+                if beside_raw and opts.fmt == "lossless":
+                    _beside(connect, index, wanted, held, row)
             if gap_ms and index + 1 < count:
                 time.sleep(gap_ms / 1000)
     finally:
         if held is not None:
             held.drop()
     return rows
+
+
+def _beside(connect: Connect, index: int, wanted: int, held: Held | None, row: ShotRow) -> None:
+    """A raw shot right after the lossless one: compare the pixels of every screen byte for byte and print the cost of each."""
+    raw = one_shot(connect, index, wanted, None, held, ShotOptions())
+    if raw.error:
+        row.mismatch = True
+        print(f"  beside raw: MISMATCH the raw shot failed: {raw.error}")
+        return
+    same = row.hashes == raw.hashes
+    row.mismatch = not same
+    ratio = row.total_bytes / raw.total_bytes if raw.total_bytes else 0.0
+    enc = f" encode_ticks={row.record.phase_ticks['encode']}" if row.record is not None else ""
+    print(f"  beside raw: {'EQUAL' if same else 'MISMATCH'} wire lossless={row.total_bytes} raw={raw.total_bytes} ratio={ratio:.3f} "
+          f"round_trip lossless={row.ms:.1f} ms raw={raw.ms:.1f} ms{enc}")
 
 
 def _kind(row: ShotRow) -> str:
@@ -555,7 +582,10 @@ def main(argv: list[str] | None = None, connect: Connect | None = None, connect_
     shots.add_argument("--out", type=Path, default=None)
     shots.add_argument("--right-eye", action="store_true", help="ask for the right eye too (screens mask bit 2)")
     shots.add_argument("--timing", action="store_true", help="write timing.csv into --out")
-    shots.add_argument("--format", choices=("raw", "jpeg"), default="raw", help="raw (default) or the JPEG SHOT")
+    shots.add_argument("--format", choices=("raw", "jpeg", "lossless"), default="raw",
+                       help="raw (default), the JPEG SHOT, or the lossless SHOT (format 2)")
+    shots.add_argument("--beside-raw", action="store_true",
+                       help="lossless only: a raw shot after each one, pixels compared byte for byte; exit 1 on a mismatch")
     shots.add_argument("--quality", type=int, choices=range(4), default=3, help="JPEG quality 0 (low) to 3 (best); default 3")
     shots.add_argument("--scale", type=int, choices=(1, 2), default=1, help="JPEG scale: 1 full size, 2 half size; default 1")
     shots.add_argument("--hold-connection", action="store_true", help="every shot on one connection")
@@ -580,6 +610,8 @@ def main(argv: list[str] | None = None, connect: Connect | None = None, connect_
         return cmd_status(connect)
     if args.command == "keycheck":
         return cmd_keycheck(connect, args.out or _run_folder())
+    if args.beside_raw and args.format != "lossless":
+        parser.error("--beside-raw needs --format lossless")
     if args.count < 0 or (args.count == 0 and args.sendtest is None and args.burst is None):
         parser.error("N must be at least 1 (0 only with --sendtest or --burst)")
     out = args.out or _run_folder()
@@ -592,8 +624,13 @@ def main(argv: list[str] | None = None, connect: Connect | None = None, connect_
     if args.count:
         opts = ShotOptions(args.format, args.quality, args.scale)
         rows = run_shots(connect, args.count, args.gap_ms, args.screens, out, right_eye=args.right_eye, hold=args.hold_connection,
-                         opts=opts, record_each=args.timing and args.format == "jpeg")
+                         opts=opts, record_each=args.timing and args.format in ("jpeg", "lossless"),
+                         beside_raw=args.beside_raw)
         code = summarize(rows)
+        if args.beside_raw:
+            bad = sum(r.mismatch or bool(r.error) for r in rows)  # a failed lossless shot has no partner: it counts
+            print(f"{'FAIL' if bad else 'PASS'} H1c-16 lossless equals raw: {bad} of {len(rows)} shots differ, failed or lack a raw partner")
+            code = 1 if bad else 0  # H1c-16 alone decides the exit code (the H1a lines above stay printed as records)
         sent = sum(r.right_eye_sent for r in rows if not r.error)
         asked = "asked" if args.right_eye else "not asked"
         print(f"right eye ({asked}): sent in {sent} of {sum(not r.error for r in rows)} shots"

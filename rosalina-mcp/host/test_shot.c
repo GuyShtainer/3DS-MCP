@@ -478,6 +478,40 @@ static void test_tear(void)
     expect((r.end_flags & SHOT_END_LATE_TORN) != 0u && (r.hdr[0].flags & SHOT_F_TORN) == 0u, "strip: late tear in END flag bit 1");
 }
 
+#ifndef MCP_LOSSLESS
+/* S2-1: the build without MCP_LOSSLESS (make test_shot_nolz: -UMCP_LOSSLESS, no lossless.c), as h1c and h1b-sense are on the
+ * console: format 2 is a malformed request, raw still works, and HELLO_R never advertises capability bit 13. */
+static void test_nolz(void)
+{
+    Result r;
+    MacSide m2;
+    Session s2;
+    RFrame f[2];
+    uint8_t hello = (uint8_t)PROTO_VERSION;
+    uint8_t buf[512];
+    int closed = 0;
+    size_t n;
+    world();
+    r = do_shot(1, 0, 2);
+    expect(r.err == MCP_E_BAD_FRAME && r.closed && px.copy_calls == 0u, "no MCP_LOSSLESS: format 2 is BAD_FRAME and the session closes");
+    world();
+    g_c.caps_extra |= CMD_CAP_LOSSLESS; /* even with the bit forced on, the build has no format 2 */
+    r = do_shot(1, 0, 2);
+    expect(r.err == MCP_E_BAD_FRAME && r.closed, "no MCP_LOSSLESS: format 2 stays BAD_FRAME even with the bit set by hand");
+    world();
+    r = do_shot(1, 0, 0);
+    expect(r.err == 0 && r.nscreens == 1u && r.data_len == 192000u && r.ends == 1, "no MCP_LOSSLESS: format 0 is unchanged");
+    expect((g_c.caps_extra & CMD_CAP_LOSSLESS) == 0u, "no MCP_LOSSLESS: nothing sets capability bit 13 in the command context");
+    world();
+    session_init(&s2, PX_LOOP_BASE, &g_c);
+    mac_init(&m2);
+    expect(mac_feed(&m2, s2.conn, PT_HELLO, 0, &hello, 1) == 0, "feed HELLO");
+    n = pump_drain(&s2, &closed, buf, sizeof buf);
+    expect(mac_parse(&m2, buf, n, f, 2) == 1 && f[0].h.type == PT_HELLO_R && f[0].h.len == 31u, "HELLO_R arrives");
+    expect((rd_u32(f[0].p + 11) & CMD_CAP_LOSSLESS) == 0u, "no MCP_LOSSLESS: HELLO_R caps never include bit 13");
+}
+#endif
+
 int main(void)
 {
     test_range();
@@ -491,6 +525,9 @@ int main(void)
     test_refusals();
     test_modes();
     test_tear();
+#ifndef MCP_LOSSLESS
+    test_nolz();
+#endif
     if (g_failed != 0) {
         printf("test_shot: %d FAILED of %lu checks\n", g_failed, g_checks);
         return 1;

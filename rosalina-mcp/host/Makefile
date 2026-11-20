@@ -44,6 +44,11 @@ TESTS += test_autostart
 # M2-2: the network reasons and release timer, the MCP page's lines and keys
 TESTS += test_page
 
+# S2-1: the lossless screenshot format (MCP_LOSSLESS); the fake console has it too (--lossless)
+TESTS += test_lossless
+# S2-1 fix: the same shot test built without MCP_LOSSLESS (format 2 refused, no bit 13), as the h1c and h1b-sense console sets are
+TESTS += test_shot_nolz
+
 # SN-1: the sensor probe's pure parts (result lines, the holder-check decision, the numbers of a picture and a sound)
 TESTS += test_sense_probe
 
@@ -101,11 +106,25 @@ endif
 M1S1_CORE += ../src/core/cmd_stream.c ../src/core/jpeg.c
 M1S1_DEPS += ../src/core/cmd_stream.c ../src/core/cmd_stream.h ../src/core/jpeg.c ../src/core/jpeg.h ../src/core/crc32.c
 M1S1_LIBS += -lm
+# S2-1: the lossless coder; the shot core calls it only when built with MCP_LOSSLESS, so every target that links it defines that
+M1S1_CORE += ../src/core/lossless.c
+M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
+CFLAGS += -DMCP_LOSSLESS
 $(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_stream: test_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_shot_jpeg: test_shot_jpeg.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_shot_jpeg.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# the .bin is generated (git-ignored, 895 KB); rosalina-mcp/build.sh and the lane gate run the generator on the Mac before shipping
+lossless_vectors.bin:
+	@echo "lossless_vectors.bin is missing: run python3 -I tools/gen_lossless_vectors.py from the repo root first" >&2; exit 1
+$(BUILD)/test_lossless: test_lossless.c lossless_vectors.bin lossless_vectors.txt lossless_scenes.sha $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_lossless.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# no -DMCP_LOSSLESS (the later -U wins) and no lossless.c: the console form of the sets without the format
+M1S1_CORE_NOLZ := $(filter-out ../src/core/lossless.c,$(M1S1_CORE))
+$(BUILD)/test_shot_nolz: CFLAGS += -UMCP_LOSSLESS -DMCP_JPEG_FORCE32
+$(BUILD)/test_shot_nolz: test_shot.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_shot.c $(M1S1_CORE_NOLZ) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_pixfmt: test_pixfmt.c ../src/core/pixfmt.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_pixfmt.c ../src/core/pixfmt.c
 $(BUILD)/test_session: test_session.c $(M1S1_DEPS) | $(BUILD)

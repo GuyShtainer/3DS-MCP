@@ -13,6 +13,7 @@
 #include "cmd.h"
 #include "cmd_stream.h"
 #include "jpeg.h"
+#include "lossless.h"
 #include "pixfmt.h"
 #include "sha256.h"
 #include "shot_timing.h"
@@ -26,6 +27,9 @@ typedef struct {
     int sent_ok;
     int late_torn;
     uint64_t sent;
+#ifdef MCP_LOSSLESS
+    int lz; /* SHOT format 2: every screen goes out as strip blocks (lossless.h) */
+#endif
 } Sender;
 
 /* ---- pure parts ------------------------------------------------------------------------------------------------ */
@@ -344,6 +348,13 @@ static int send_ok_headers(Sender *x, const ShotJob *j, uint8_t extra)
     for (i = 0; i < j->n; i++) {
         ShotHdr h = j->g[i].hdr;
         h.flags = (uint8_t)(h.flags | extra | (j->torn[i] ? SHOT_F_TORN : 0u));
+#ifdef MCP_LOSSLESS
+        if (x->lz) { /* the decoded size: the blocks are self-delimiting and END carries the bytes sent (PROTOCOL.md 9) */
+            h.format = (uint8_t)(LZ_FMT_BASE + h.format);
+            h.stride = (uint16_t)(SHOT_PIXELS * pixfmt_bpp(j->g[i].hdr.format));
+            h.bytes = (uint32_t)h.stride * h.lines;
+        }
+#endif
         (void)shot_hdr_encode(buf + i * SHOT_HDR_LEN, &h);
     }
     if (session_ok(x->s, buf, j->n * SHOT_HDR_LEN) != 0) {
@@ -373,6 +384,127 @@ static int send_end(Sender *x)
     return 0;
 }
 
+#ifdef MCP_LOSSLESS
+#define LZ_CHUNK_LINES 4u /* strip mode reads this many lines at a time into the first LZ_SRC_BYTES of buf_shot */
+#define LZ_SRC_BYTES 4096u
+/* the shared strip buffer (CmdCtx.strip) holds: a raw whole/split block at 4 bytes a pixel (tag + 16 lines), and in strip mode the
+ * source chunk followed by the largest coded block (tag, length and a body under 16 lines of 3-byte pixels) */
+_Static_assert(1u + LZ_STRIP_LINES * SHOT_PIXELS * 4u <= CMD_STRIP_BYTES, "lossless raw block fits the strip buffer");
+_Static_assert(LZ_SRC_BYTES + LZ_STRIP_LINES * SHOT_PIXELS * 3u <= CMD_STRIP_BYTES, "lossless strip-mode source plus coded block fit");
+
+/* The n lines at line `at` of g: a pointer into base (the whole screen in memory), or, with base NULL (strip mode), read from the
+ * framebuffer into src. NULL with *rc set when the read failed. */
+static const uint8_t *lz_fetch(const ShotGeom *g, const uint8_t *base, uint8_t *src, unsigned at, unsigned n, int *rc)
+{
+    if (base != NULL) {
+        return base + (size_t)at * g->hdr.stride;
+    }
+    *rc = read_strip(g, (uint32_t)at * g->hdr.stride, n * g->hdr.stride, src);
+    st_mark(ST_COPY);
+    return (*rc == 0) ? src : NULL;
+}
+
+/* One block of nl lines from line0 of g, coded when that is smaller, else raw. base = the screen in memory (whole and split), or
+ * NULL = read LZ_CHUNK_LINES at a time into src (strip mode). out: tag, u16 length, body (3 + nl x 240 x bpp - 3 bytes at most). */
+static int lz_block(Sender *x, const ShotGeom *g, const uint8_t *base, unsigned line0, unsigned nl, uint8_t *src, uint8_t *out)
+{
+    unsigned fmt = g->hdr.format;
+    unsigned bpp = pixfmt_bpp(fmt);
+    uint32_t ll = SHOT_PIXELS * bpp;
+    uint32_t stride = g->hdr.stride;
+    unsigned per = (base != NULL) ? nl : LZ_CHUNK_LINES;
+    unsigned l;
+    unsigned k;
+    int rc = 0;
+    if (lz_fmt_ok(fmt)) {
+        LzEnc e;
+        int32_t len;
+        lz_begin(&e, bpp, out + 3, nl * ll - 3u); /* coded + 3 must be no larger than the raw pixels */
+        for (l = 0; l < nl && !e.over; l += per) {
+            unsigned n = (nl - l < per) ? (nl - l) : per;
+            const uint8_t *p = lz_fetch(g, base, src, line0 + l, n, &rc);
+            if (p == NULL) {
+                return rc;
+            }
+            for (k = 0; k < n; k++) {
+                lz_line(&e, p + (size_t)k * stride);
+            }
+            st_mark(ST_ENCODE); /* the fetch above was charged to COPY; this chunk's coding to ENCODE */
+        }
+        len = lz_end(&e);
+        if (len >= 0) {
+            out[0] = 1u;
+            wr_u16(out + 1, (uint16_t)len);
+            return (send_data(x, out, 3u + (uint32_t)len) != 0) ? RC_BROKEN : 0;
+        }
+    }
+    out[0] = 0u; /* raw: the tag goes out with the first chunk, the pad of each line is dropped */
+    for (l = 0; l < nl; l += per) {
+        unsigned n = (nl - l < per) ? (nl - l) : per;
+        const uint8_t *p = lz_fetch(g, base, src, line0 + l, n, &rc);
+        if (p == NULL) {
+            return rc;
+        }
+        for (k = 0; k < n; k++) {
+            memcpy(out + 1 + (size_t)k * ll, p + (size_t)k * stride, ll);
+        }
+        st_mark(ST_ENCODE); /* the pad-dropping copy of the raw block */
+        if (send_data(x, out + (l != 0u ? 1u : 0u), n * ll + (l == 0u ? 1u : 0u)) != 0) {
+            return RC_BROKEN;
+        }
+    }
+    return 0;
+}
+
+/* The screens of one group, back to back in arena, as strip blocks. */
+static int send_screens(Sender *x, const ShotGeom *g, unsigned cnt, const uint8_t *arena)
+{
+    uint8_t *buf = x->s->cmd->strip;
+    unsigned i;
+    uint32_t off = 0;
+    for (i = 0; i < cnt; i++) {
+        unsigned line0;
+        for (line0 = 0; line0 < g[i].hdr.lines; line0 += LZ_STRIP_LINES) {
+            unsigned nl = (g[i].hdr.lines - line0 < LZ_STRIP_LINES) ? (g[i].hdr.lines - line0) : LZ_STRIP_LINES;
+            int rc = lz_block(x, &g[i], arena + off, line0, nl, NULL, buf);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        off += g[i].hdr.bytes;
+    }
+    return 0;
+}
+
+static int run_strip_lz(Sender *x, ShotJob *j, uint8_t *buf)
+{
+    unsigned i;
+    int rc;
+    for (i = 0; i < j->n; i++) { /* before the headers: a stride the 4-line read cannot hold is a clean refusal */
+        if (LZ_CHUNK_LINES * (unsigned)j->g[i].hdr.stride > LZ_SRC_BYTES) {
+            return MCP_E_BAD_FB;
+        }
+    }
+    rc = send_ok_headers(x, j, SHOT_F_STRIP);
+    for (i = 0; rc == 0 && i < j->n; i++) {
+        const ShotGeom *g = &j->g[i];
+        unsigned line0;
+        PlatFbRegs after;
+        for (line0 = 0; rc == 0 && line0 < g->hdr.lines; line0 += LZ_STRIP_LINES) {
+            unsigned nl = (g->hdr.lines - line0 < LZ_STRIP_LINES) ? (g->hdr.lines - line0) : LZ_STRIP_LINES;
+            rc = lz_block(x, g, NULL, line0, nl, buf, buf + LZ_SRC_BYTES);
+        }
+        if (rc == 0 && plat_scr_regs(g->hdr.screen, &after) == PLAT_OK && !regs_equal(&g->regs, &after)) {
+            x->late_torn = 1;
+        }
+    }
+    return rc;
+}
+#define SEND_PIX(x, g, n, arena, off) ((x)->lz ? send_screens(x, g, n, arena) : send_data(x, arena, off))
+#else
+#define SEND_PIX(x, g, n, arena, off) send_data(x, arena, off)
+#endif
+
 static int run_whole(Sender *x, ShotJob *j, uint8_t *arena)
 {
     uint32_t off = 0;
@@ -387,7 +519,7 @@ static int run_whole(Sender *x, ShotJob *j, uint8_t *arena)
         off += j->g[i].hdr.bytes;
     }
     rc = send_ok_headers(x, j, 0);
-    return (rc != 0) ? rc : send_data(x, arena, off);
+    return (rc != 0) ? rc : SEND_PIX(x, j->g, j->n, arena, off);
 }
 
 /* S1-2: the groups in capture order. Each group is copied (its screens back to back) as soon as the group before has handed
@@ -429,7 +561,7 @@ static int run_split(Sender *x, ShotJob *j, uint8_t *arena)
             rc = send_ok_headers(x, j, (j->n >= 2u) ? SHOT_F_SPLIT : 0u);
         }
         if (rc == 0) {
-            rc = send_data(x, arena, off);
+            rc = SEND_PIX(x, j->g + k - j->gsz[gi], j->gsz[gi], arena, off);
         }
         if (rc != 0) {
             return rc;
@@ -559,7 +691,11 @@ static int run_shot(Sender *x, ShotJob *j, CmdCtx *c)
     if (rung == SHOT_RUNG_WHOLE) {
         rc = run_whole(x, j, arena);
     } else if (rung == SHOT_RUNG_STRIP) {
+#ifdef MCP_LOSSLESS
+        rc = x->lz ? run_strip_lz(x, j, c->strip) : run_strip(x, j, c->strip);
+#else
         rc = run_strip(x, j, c->strip);
+#endif
     } else {
         j->ngrp = shot_split_layout(j->g, j->n, rung == SHOT_RUNG_PAIR, j->gsz);
         rc = (j->ngrp == 0u) ? MCP_E_BAD_FB : run_split(x, j, arena);
@@ -1070,7 +1206,16 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (s->role != MCP_ROLE_CONTROL) {
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
+#ifdef MCP_LOSSLESS
+    if (h->len == 4u && payload[1] == 2u) { /* lossless: capability bit 13; a console without it says so and stays open */
+        if ((s->cmd->caps_extra & CMD_CAP_LOSSLESS) == 0u) {
+            return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
+        }
+    }
+    if (h->len != 4u || (payload[0] & 3u) == 0u || payload[0] > 7u || payload[1] > 2u) {
+#else
     if (h->len != 4u || (payload[0] & 3u) == 0u || payload[0] > 7u || payload[1] > 1u) {
+#endif
         (void)session_err(s, MCP_E_BAD_FRAME, h->type);
         return 1;
     }
@@ -1087,6 +1232,9 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (x.hashing) {
         sha256_init(&x.sha);
     }
+#ifdef MCP_LOSSLESS
+    x.lz = payload[1] == 2u;
+#endif
     send_hold(s->cmd, 1);
     rc = run_shot(&x, &job, s->cmd);
     send_hold(s->cmd, 0);

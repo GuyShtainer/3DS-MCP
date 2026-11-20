@@ -129,7 +129,7 @@ def build_stream_specs(
 
         def run() -> link.Settled:
             with factory(target) as lk:
-                return lk.read_only(frames.ROLE_CONTROL, lambda client: client.shot(wanted))
+                return lk.read_only(frames.ROLE_CONTROL, lambda client: client.shot_exact(wanted))
 
         settled = await anyio.to_thread.run_sync(run)
         return settled, ({k: v for k, v in settled.value.pixels.items() if k in which} if settled.kind is link.ResultKind.OK else {})

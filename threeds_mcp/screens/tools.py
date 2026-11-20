@@ -187,7 +187,7 @@ def build_screen_specs(
         state = await screens.bootstrap(session, name)
         return ok(f"context {state.name} verified by {state.how}", name=state.name, how=state.how)
 
-    async def _link_capture(which: str, right_eye: bool, jpeg: bool = False) -> MacroResult | ToolResult:
+    async def _link_capture(which: str, right_eye: bool, jpeg: bool = False, lossless: bool = False) -> MacroResult | ToolResult:
         """The route="link" shot: one raw SHOT on a control connection, converted to RGB. Returns a ``MacroResult`` shaped
         like the macro's, or the ``ToolResult`` that ends the call (REFUSED before anything is sent, FAILED after)."""
         from threeds_mcp.link import client as link_client  # here: link.convert imports screens.image (import cycle)
@@ -229,7 +229,9 @@ def build_screen_specs(
                                 jpeg_notes.append(f"JPEG busy (detail {exc.detail}); raw shot instead")
                                 break
                             raise
-                return link.shot(wanted, deadline_s=left())
+                if lossless:  # format "lossless": exact pixels in fewer bytes, or a plain refusal when the console has no bit
+                    return link.shot(wanted, fmt=2, deadline_s=left())
+                return link.shot(wanted, deadline_s=left())  # raw means a raw SHOT (format 0), whatever the console can do
 
         try:
             shot = await anyio.to_thread.run_sync(run)
@@ -277,7 +279,7 @@ def build_screen_specs(
         inline_all: bool = False,
         scale: Literal[1, 2, 4] = 1,
         route: Literal["auto", "link", "stock"] = "auto",
-        format: Literal["raw", "jpeg"] = "raw",
+        format: Literal["raw", "jpeg", "lossless"] = "raw",
     ) -> ToolResult:
         """Take a screenshot with Rosalina (combo, A, B, B), one critical section; needs a verified context
         (n3ds_context). The top screen comes back inline, other screens by file path unless inline_all is true;
@@ -297,12 +299,15 @@ def build_screen_specs(
         link failure is this call's result and the call is never repeated on stock. On stock the reply says "weak route".
         format "jpeg" (link route only) asks the console for one small JPEG per screen (at most 65,512 bytes, quality loss,
         far faster than raw); when a screen does not fit it retries one quality lower and, if the console has no room, takes
-        the raw shot and says so. right_eye works the same way on both formats."""
+        the raw shot and says so. format "lossless" (link route only) asks for the very pixels of a raw shot, sent as coded
+        blocks (smaller on most screens, at most one byte more per 16 lines); a console without the lossless bit is REFUSED
+        with the reason.
+        right_eye works the same way on all formats."""
         scale = _check_scale(scale)
-        if format not in ("raw", "jpeg"):
-            raise Refused(Reason.BAD_ARGUMENT, 'format is "raw" or "jpeg"')
-        if format == "jpeg" and route == "stock":
-            raise Refused(Reason.BAD_ARGUMENT, 'format "jpeg" needs the link route')
+        if format not in ("raw", "jpeg", "lossless"):
+            raise Refused(Reason.BAD_ARGUMENT, 'format is "raw", "jpeg" or "lossless"')
+        if format != "raw" and route == "stock":
+            raise Refused(Reason.BAD_ARGUMENT, f'format "{format}" needs the link route')
         try:
             requested = check_requested(route)
         except ValueError as exc:
@@ -315,7 +320,7 @@ def build_screen_specs(
             return decision.refusal
         route = decision.route  # fixed for the rest of this call
         if route == "link":
-            result = await _link_capture(which, right_eye, format == "jpeg")
+            result = await _link_capture(which, right_eye, format == "jpeg", format == "lossless")
             if isinstance(result, ToolResult):
                 if routes is not None and result.reason in (Reason.LINK_LOST, Reason.LINK_UNREACHABLE, Reason.LINK_PROTOCOL):
                     routes.mark_lost(f"n3ds_screenshot: {result.reason.value}")

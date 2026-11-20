@@ -254,3 +254,61 @@ def test_selftest_small_mismatch_is_a_protocol_violation(kw):
 def test_selftest_small_err_raises_console_error():
     with pytest.raises(link.ConsoleError):
         _selftest(_selftest_scenario(b"", err=True))
+
+
+def test_driver_lossless_beside_raw_is_equal_and_a_mismatch_exits_nonzero(fake, tmp_path, capsys, monkeypatch):
+    """S2-1 fix S5: --format lossless sends format byte 2, --beside-raw takes a raw shot after each and compares the pixels."""
+    asked: list[int] = []
+    real = link.LinkClient.shot
+
+    def spy(self, screens=3, *, fmt=0, **kw):
+        asked.append(fmt)
+        return real(self, screens, fmt=fmt, **kw)
+
+    monkeypatch.setattr(link.LinkClient, "shot", spy)
+    console = fake("--fmt", "2", "--lossless")
+    control, _bulk = connectors(console.port)
+    code = shots.main(["shots", "2", "--out", str(tmp_path / "ok"), "--format", "lossless", "--beside-raw"], connect=control)
+    text = capsys.readouterr().out
+    assert asked == [2, 0, 2, 0]
+    assert text.count("beside raw: EQUAL") == 2 and "ratio=" in text and "PASS H1c-16" in text
+    assert code == 0
+    # a raw shot whose pixels differ from the lossless one: the run fails
+    flip = {"n": 0}
+
+    def drift(self, screens=3, *, fmt=0, **kw):
+        got = real(self, screens, fmt=fmt, **kw)
+        if fmt == 0:
+            flip["n"] += 1
+            top = got.pixels["top"]
+            got.pixels["top"] = type(top)(top.width, top.height, bytes([top.rgb[0] ^ 1]) + top.rgb[1:])
+        return got
+
+    monkeypatch.setattr(link.LinkClient, "shot", drift)
+    code = shots.main(["shots", "1", "--out", str(tmp_path / "bad"), "--format", "lossless", "--beside-raw"], connect=control)
+    text = capsys.readouterr().out
+    assert code == 1 and "MISMATCH" in text and "FAIL H1c-16" in text
+    with pytest.raises(SystemExit):
+        shots.main(["shots", "1", "--beside-raw"], connect=control)  # needs --format lossless
+
+
+def test_driver_beside_raw_exit_code_is_the_h1c16_verdict_alone(fake, tmp_path, capsys, monkeypatch):
+    """S2-1 fix 2 NS1: a correct run exits 0 even when H1a-2's rule fails (here a median limit nothing can meet, as a strip run
+    or a slow one would); a failed lossless shot gives FAIL H1c-16 and exit 1."""
+    console = fake("--fmt", "2", "--lossless")
+    control, _bulk = connectors(console.port)
+    monkeypatch.setattr(shots, "MEDIAN_LIMIT_MS", 0.0)
+    code = shots.main(["shots", "2", "--out", str(tmp_path / "ok"), "--format", "lossless", "--beside-raw"], connect=control)
+    text = capsys.readouterr().out
+    assert "FAIL H1a-2" in text and "PASS H1c-16" in text and code == 0
+    real = link.LinkClient.shot
+
+    def broken(self, screens=3, *, fmt=0, **kw):
+        if fmt == 2:
+            raise link.LinkProtocolError("lossless strip is malformed")
+        return real(self, screens, fmt=fmt, **kw)
+
+    monkeypatch.setattr(link.LinkClient, "shot", broken)
+    code = shots.main(["shots", "2", "--out", str(tmp_path / "bad"), "--format", "lossless", "--beside-raw"], connect=control)
+    text = capsys.readouterr().out
+    assert "FAIL H1c-16" in text and "2 of 2" in text and code == 1

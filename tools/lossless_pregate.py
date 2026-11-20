@@ -192,8 +192,9 @@ def pack(pixels: list[Pixel], bpp: int) -> bytes:
 # ---------------------------------------------------------------- codec A: QOI-style
 
 # 24-bit is QOI's own RGB form (no alpha). 16-bit applies the same ideas to RGB565 channels (5, 6, 5 bits).
-# Tags (both forms): 00iiiiii index; 01 small diff; 10 luma; 110rrrrr run of 1..32 (QOI uses 62 runs with its own
-# tag layout; ours keeps the top bit for raw); 111xxxxx raw pixel follows. Same op set as QOI, bits differ for 565.
+# Tags (both forms): 00iiiiii index; 01drdgdb small diff; 10gggggg luma (+ one byte); 110rrrrr run of 1..62 (0xC0..0xFD);
+# 11111110 raw pixel follows (0xFF is unused). Same op set as QOI, bits differ for 565; tools/gen_lossless_vectors.py and
+# rosalina-mcp/src/core/lossless.c are the twins.
 
 
 def _qoi_hash(px: tuple[int, ...]) -> int:

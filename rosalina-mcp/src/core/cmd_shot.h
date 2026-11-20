@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * SHOT (PROTOCOL.md sections 4 and 9; PLAN 2.4, 5.1, 5.2) and its pure parts, exposed for the host tests.
  *
- * Request (4 bytes): screens (1 top, 2 bottom, 3 both, +4 right eye), format (0 raw, 1 jpeg: cmd.h shot_jpeg_*),
+ * Request (4 bytes): screens (1 top, 2 bottom, 3 both, +4 right eye), format (0 raw, 1 jpeg: cmd.h shot_jpeg_*, 2 lossless: lossless.h, MCP_LOSSLESS builds),
  * quality (0..3, ignored for raw), scale (1 or 2, ignored for raw). Frame flag bit 0 asks for a hashed END.
  * Reply: OK with one 21-byte image header per screen (order top left, bottom, top right), then DATA frames of at most
  * 16 KB carrying the screens' bytes one after the other, then END (u64 total, flag bit 0: SHA-256 of the DATA bytes
@@ -34,6 +34,8 @@
 #define SHOT_F_HALF 0x04u
 #define SHOT_F_STRIP 0x08u
 #define SHOT_F_SPLIT 0x10u
+
+#define CMD_CAP_LOSSLESS (1u << 13) /* capability bit 13: SHOT format 2 (lossless.h); the glue sets it in CmdCtx.caps_extra */
 
 #define SHOT_END_HASH 0x0001u /* END flag bit 0 */
 #define SHOT_END_LATE_TORN 0x0002u /* END flag bit 1 (this build's addition, see cmd_shot.c) */

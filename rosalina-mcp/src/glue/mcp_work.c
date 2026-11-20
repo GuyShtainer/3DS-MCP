@@ -231,6 +231,9 @@ static bool start_link(bool from_page)
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
+#ifdef MCP_LOSSLESS
+    g_cmd.caps_extra |= CMD_CAP_LOSSLESS; /* SHOT format 2 (S2-1): the encoder is in this build */
+#endif
     if (McpStream_Attach(&g_cmd) != 0)
     {
         start_fail(-1);
