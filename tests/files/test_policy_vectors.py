@@ -56,7 +56,7 @@ def test_vector(number: int, op: str, verdict: str, want: bool, grants: list[str
 
 
 def _mac_wall(op: str, paths: list[str], grants: list[str]) -> bool | None:
-    """The Mac's real pre-send wall: ``paths.canonical`` plus ``Policy``. The vectors are console paths, so each
+    """The Mac's real pre-send wall: ``paths.canonical`` + ``Policy`` + ``holds_protected_tree`` (the link route's ``mac_refusal``). The vectors are console paths, so each
     is placed on the card as ``sdmc:<path>``; the grants become one manifest's writable folders. None when the Mac
     has no such operation (grant, grantfile: it never sends a folder to grant)."""
     try:
@@ -69,8 +69,11 @@ def _mac_wall(op: str, paths: list[str], grants: list[str]) -> bool | None:
     policy = Policy(lambda: [manifest], lambda: [], lambda: [])
     if op == "read":
         return policy.can_read(canons[0])
-    if op in ("write", "delete", "mkdir"):
+    if op == "mkdir":
         return policy.can_write(canons[0])
+    # write, delete, rename: the link route's mac_refusal also refuses a path that is, or holds, a protected tree
+    if any(policy.holds_protected_tree(c) for c in canons):
+        return False
     return all(policy.can_write(c) for c in canons)  # rename: source and destination
 
 
@@ -91,7 +94,7 @@ def test_the_mac_wall_never_allows_what_the_console_wall_denies_for_a_leading_sp
 
 
 def test_the_mac_wall_report() -> None:
-    """S2: every vector through the real Mac wall (canonical + Policy). Where the two walls differ is pinned here, by
+    """S2: every vector through the real Mac wall (canonical + Policy + holds_protected_tree, the link route's mac_refusal). Where the two walls differ is pinned here, by
     cause, so a change in either wall shows up. Neither wall is weakened to match the other.
 
     * ``mac_stricter``: the Mac says deny, the console says allow. The Mac has no /3ds root (a path is writable
@@ -119,7 +122,7 @@ def test_the_mac_wall_report() -> None:
 
 # The vectors where the real Mac wall allows and the console wall denies. Reported, not "fixed" by weakening a wall:
 # the Mac wall has no .mcp-part rule (S3 is the console's own: the Mac never names a part file, the console refuses the
-# name for every op), M6 step 7 (below), a manifest writable folder written with a trailing slash is canonicalized by the Mac but is not a
+# name for every op), a manifest writable folder written with a trailing slash is canonicalized by the Mac but is not a
 # valid grant on the console, and the console denies a write below a folder named like a boot file (x.firm) that the Mac's
 # never-write list only matches by exact file name.
 KNOWN_MAC_LOOSER = [
@@ -130,18 +133,3 @@ KNOWN_MAC_LOOSER = [
     ("rename", ("/Photos/a", "/Photos/a.mcp-part"), ("/Photos",)),
 ]
 
-
-# M6 step 7: the console wall refuses a delete, a rename from or onto, and a file write at exactly /3ds-mcp/testapp and
-# /3ds-mcp/fsmatrix (the probe root the Mac's wall refuses already). The Mac knows those two folders only as
-# manifest ``logs`` trees, and there are none in this report, so it allows. The console holds the three fixed roots only.
-_EVIDENCE_ONLY_CONSOLE = ("/3ds-mcp/testapp", "/3ds-mcp/fsmatrix", "/3DS-MCP/TestApp", "/3ds-MCP/FSMatrix")
-KNOWN_MAC_LOOSER += [
-    entry
-    for root in _EVIDENCE_ONLY_CONSOLE
-    for entry in (
-        ("delete", (root,), ()),
-        ("write", (root,), ()),
-        ("rename", (root, "/3ds-mcp/old"), ()),
-        ("rename", ("/3ds-mcp/x", root), ()),
-    )
-]
