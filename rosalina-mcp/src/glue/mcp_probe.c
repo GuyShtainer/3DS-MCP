@@ -2887,7 +2887,8 @@ void McpProbe_SenseMic(void)
     {
         g_sn.arena_kept = true; /* the mic may still write into it: kept mapped, never reused this boot */
         memset((void *)SN_ARENA_ADDR, 0, SN_ARENA_SIZE); /* our own mapping stays writable: no sample stays behind (review N6) */
-        plog("%s %s arena kept, zeroed: the unmap failed; no retry is possible, the mic session is closed (debug build)", row, name);
+        (void)svcFlushProcessDataCache(CUR_PROCESS_HANDLE, SN_ARENA_ADDR, SN_ARENA_SIZE); /* the zeroes reach RAM too (review N-D) */
+        plog("%s %s arena kept, zeroed and flushed: the unmap failed; no retry is possible, the mic session is closed; later DMA writes are possible when stop was not 0 (debug build)", row, name);
     }
     else
         sn_arena_free(row, name);
@@ -2906,12 +2907,13 @@ static u64 sn_ring_mark(u32 word)
     return ((u64)hidSharedMem[word + 4u] << 32) | (u64)hidSharedMem[word];
 }
 
-/* 1 when any of the latest entry's three 16-bit axes is non-zero */
-static u32 sn_ring_nz(u32 word)
+/* 1 when any of the latest entry's three 16-bit axes is non-zero. n is the ring size: 8 for the accel, 32 for the gyro
+ * (libctru hid.c caps the gyro index at 31; review N-A). */
+static u32 sn_ring_nz(u32 word, u32 n)
 {
     u32 id = hidSharedMem[word + 4u];
     const volatile s16 *e;
-    if (id > 7u) /* the ring holds 8 entries */
+    if (id >= n)
         return 0u;
     e = (const volatile s16 *)&hidSharedMem[word + 8u] + id * 3u;
     return (e[0] != 0 || e[1] != 0 || e[2] != 0) ? 1u : 0u;
@@ -2933,7 +2935,7 @@ static u32 sn_motion_burst(u32 ms, u32 *changed_accel, u32 *changed_gyro, u32 *n
             (*changed_accel)++;
         if (g != pg)
             (*changed_gyro)++;
-        if (sn_ring_nz(SN_RING_ACCEL) != 0u || sn_ring_nz(SN_RING_GYRO) != 0u)
+        if (sn_ring_nz(SN_RING_ACCEL, 8u) != 0u || sn_ring_nz(SN_RING_GYRO, 32u) != 0u)
             (*nz)++;
         pa = a;
         pg = g;
@@ -3011,6 +3013,14 @@ void McpProbe_SenseMotion(void)
         sense_line_hex(&l, "dis_gyro", (u32)r_dg);
         sn_emit(&l);
     }
+    { /* (N-C) one more burst after the final disables: did the enables go back as found */
+        u32 caf = 0, cgf = 0, nzf = 0;
+        (void)sn_motion_burst(300u, &caf, &cgf, &nzf);
+        SN_LINE(l, b, row, name, "after");
+        sense_line_dec(&l, "accel_changes", caf);
+        sense_line_dec(&l, "gyro_changes", cgf);
+        sn_emit(&l);
+    }
     plog("%s %s end", row, name);
 }
 
@@ -3019,9 +3029,10 @@ void McpProbe_SenseSteps(void)
 {
     SN_TAG();
     const char *row = "H1b-18", *name = "sense-steps";
-    /* N2 (review): 0xC is GetTotalStepCount on ptm:u (ptmu.c); on these five ports 3dbrew does not list 0xC as the same command and
-     * it may be a write. UNVERIFIED: check the five ports' command tables on 3dbrew before the H1b sitting. */
-    static const char *const ports[] = {"ptm:s", "ptm:sysm", "ptm:gets", "ptm:sets", "ptm:play"};
+    /* N2 (review, settled SN-1b): 0xC is GetTotalStepCount on ptm:u only (libctru ptmu.c:121). The libctru command tables of ptm:sysm
+     * (0x402-0x40A, 0x805/0x806/0x80A/0x80C/0x80D, 0x816-0x818), ptm:gets (0x401), ptm:sets (0x1) and ptm:plays (0x807-0x80A) have no 0xC;
+     * libctru has no ptm:s at all, and Luma's sources (ntp.c) only use sysm and sets for the clock. 3dbrew refused the fetch (403).
+     * A raw 0xC on a port whose table lacks it might be a write, so those five ports are dropped: only ptm:u is probed. */
     Result r_init = ptmuInit(), r_total = 0xFFFFFFFFu, r_hist = 0xFFFFFFFFu;
     u32 total = 0;
     u16 hist[24];
@@ -3044,21 +3055,6 @@ void McpProbe_SenseSteps(void)
     memset(hist, 0, sizeof hist);
     if (R_SUCCEEDED(r_init))
         ptmuExit();
-    for (u32 i = 0; i < sizeof ports / sizeof ports[0] && !sn_stop(); i++) /* which ports answer GetTotalStepCount (0xC) */
-    {
-        Handle h = 0;
-        Result r_open = sn_open(&h, ports[i]), r_cmd = 0xFFFFFFFFu;
-        u32 v = 0;
-        if (R_SUCCEEDED(r_open))
-            r_cmd = sn_mic_cmd(h, 0xC, 0, 0, 0, 0, 0, 0, &v);
-        sn_close(&h);
-        SN_LINE(l, b, row, name, "ptm-port");
-        sense_line_dec(&l, "i", i);
-        sense_line_hex(&l, "open", (u32)r_open);
-        sense_line_hex(&l, "cmd", (u32)r_cmd);
-        sense_line_dec(&l, "nonzero", v != 0u ? 1u : 0u);
-        sn_emit(&l);
-    }
     plog("%s %s end", row, name);
 }
 

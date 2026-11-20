@@ -87,8 +87,8 @@ and `sense-ir` H1b-18, `sense-nfc` H1b-19, `sense-scan` and `sense-cecd` H1b-20.
 | `begin`, `port`, `fill`, `canary`, `canary-end`, `arena`, `arena-test`, `arena-free`, `end` | `sense-hold`: the steal-detect per port, the fill test, the seven canary candidates (`reliable=1` needed), the arena map/test/free |
 | `check`, `init`, `shot`, `frames`, `light-frame` | `sense-cam`: holder check, per camera one shot and 8 frames (bytes, FNV sum, cache, mean green x100, settle frame) |
 | `mic`, `result` | `sense-mic`: every IPC code, the power read and put back, samples, rate, RMS, peak |
-| `before`, `during`, `count`, `restored` | `sense-motion`: HID reads per second, enable/disable codes |
-| `ptm-u`, `ptm-port` | `sense-steps`: codes and whether a value is non-zero (never the value) |
+| `before`, `during`, `count`, `restored`, `after` | `sense-motion`: HID reads per second, enable/disable codes; `after` is one more 300 ms burst (`accel_changes`, `gyro_changes`) once the enables are put back, and the judge compares it with `before` per ring (changes > 2 on both or neither) |
+| `ptm-u` | `sense-steps`: codes and whether a value is non-zero (never the value); ptm:u only, command 0xC exists on no other ptm port |
 | `recv`, `scan` | `sense-ir`, `sense-nfc`: receive try at idle HOME only; the 5 s scan result without any tag field |
 | `result` | `sense-scan` (sends no scan unless the layout is verified; `layout_verified=0 sent=0`), `sense-cecd` (box count only), `sense-light` |
 

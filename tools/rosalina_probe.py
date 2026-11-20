@@ -716,7 +716,7 @@ SENSE_LINE_RE = re.compile(
     rf"^(?P<row>H1b-\d+) (?P<name>sense-[a-z]+) (?P<kind>[A-Za-z0-9-]+)(?P<fields>(?: [a-z0-9_]+={SENSE_VALUE})*)$")
 SENSE_KEYS = frozenset((
     "accel_changes", "accel_per_s", "accel_still", "accel_was_on", "act", "act_ms", "after", "amiibo", "bad",
-    "before", "bit", "blk", "boxes", "busy1", "busy2", "bytes", "cache_same", "cam", "canary", "class", "cmd",
+    "before", "bit", "blk", "boxes", "busy1", "busy2", "bytes", "cache_same", "cam", "canary", "class",
     "detail", "dis_accel", "dis_gyro", "en_accel", "en_gyro", "entries", "first", "flush", "free_kb", "getpow", "got",
     "gyro_changes", "gyro_per_s", "gyro_still", "gyro_was_on", "hid_mem", "hist", "hist_nonzero", "holder",
     "home_idle", "i", "init", "kept", "layout_verified", "load", "lux_max_x100", "lux_min_x100", "lux_x100", "map",
@@ -856,25 +856,31 @@ def _judge_mic(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list
 
 
 def _judge_motion(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
-    before, during, restored = _kinds(records, "before"), _kinds(records, "during"), _kinds(records, "restored")
+    before, during, after = _kinds(records, "before"), _kinds(records, "during"), _kinds(records, "after")
     if not before or not during:
         return [("(c) the rings' rates", FAIL, "no before/during line")]
     d = during[0]
+    if not after:
+        back = ("the enables are back as found", NOT_RUN, "no after line")
+    else:  # N-C: per ring, the ring moved after the probe exactly when it moved before
+        bad = [r for r in ("accel", "gyro") if (before[0][f"{r}_changes"] > 2) != (after[0][f"{r}_changes"] > 2)]
+        back = ("the enables are back as found", FAIL if bad else PASS,
+                f"changed after the restore: {', '.join(bad)}" if bad else
+                f"accel {before[0]['accel_changes']}/{after[0]['accel_changes']} gyro {before[0]['gyro_changes']}/{after[0]['gyro_changes']}")
     return [
         ("(c) whether each ring moved before our enable", PASS, f"accel_was_on={d['accel_was_on']} gyro_was_on={d['gyro_was_on']}"),
         ("(c) each ring's changes a second", PASS if d["accel_per_s"] > 0 or d["gyro_per_s"] > 0 else FAIL,
          f"accel={d['accel_per_s']} gyro={d['gyro_per_s']}"),
-        ("the enables are back as found", PASS if restored else FAIL, ""),
+        back,
     ]
 
 
 def _judge_steps(records: list[tuple[str, dict[str, int]]], skipped: bool) -> list[Check]:
-    u, ports = _kinds(records, "ptm-u"), _kinds(records, "ptm-port")
+    # N2 (settled SN-1b): only ptm:u has command 0xC (GetTotalStepCount); the five other ports are not probed
+    u = _kinds(records, "ptm-u")
     return [
         ("(a) ptm:u total and history codes, and whether non-zero", PASS if u else FAIL,
          f"total=0x{u[0]['total']:x} nonzero={u[0]['total_nonzero']} hist_nonzero={u[0]['hist_nonzero']}" if u else ""),
-        ("(a) which ptm: ports answer GetTotalStepCount", PASS if len(ports) == 5 else FAIL,
-         " ".join(f"i{p['i']}=0x{p['cmd']:x}" for p in ports)),
     ]
 
 

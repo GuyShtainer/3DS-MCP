@@ -175,9 +175,9 @@ def test_motion_steps_light_cecd_nfc_good_logs_pass() -> None:
     motion = _log("H1b-17", "sense-motion", "before reads=30 accel_changes=0 gyro_changes=0 nonzero=30",
                   "during en_accel=0x00000000 en_gyro=0x00000000 accel_was_on=0 gyro_was_on=0 reads=190 accel_per_s=60 gyro_per_s=58 nonzero=190",
                   "count dis_accel=0x00000000 dis_gyro=0x00000000 accel_still=1 gyro_still=0",
-                  "restored dis_accel=0x00000000 dis_gyro=0x00000000", "end")
-    steps = _log("H1b-18", "sense-steps", "ptm-u init=0x00000000 total=0x00000000 total_nonzero=1 hist=0x00000000 hist_nonzero=1",
-                 *[f"ptm-port i={i} open=0x00000000 cmd=0x00000000 nonzero=0" for i in range(5)], "end")
+                  "restored dis_accel=0x00000000 dis_gyro=0x00000000",
+                  "after accel_changes=0 gyro_changes=0", "end")
+    steps = _log("H1b-18", "sense-steps", "ptm-u init=0x00000000 total=0x00000000 total_nonzero=1 hist=0x00000000 hist_nonzero=1", "end")
     light = _log("H1b-18", "sense-light", "result init=0x00000000 first=0x00000000 bad=0x00000000 ok=10 lux_min_x100=40000 lux_max_x100=40000 moved=0", "end")
     cecd = _log("H1b-20", "sense-cecd", "arena res=0x00000000 free_kb=21000 up=1", "result open=0x00000000 read=0x00000000 bytes=396 boxes=3", "arena-free res=0x00000000", "end")
     nfc = _log("H1b-19", "sense-nfc", *[f"port i={i} steal=0x09401bfe verdict=0" for i in range(6)],
@@ -313,3 +313,86 @@ def test_every_sense_command_is_accepted_by_the_parser(tmp_path: Path) -> None:
     log.write_text("", encoding="utf-8")
     for name in probe.SENSE_ENTRIES:
         assert probe.main([name, str(log)]) == 0
+
+
+def _motion(before: str, after: str | None) -> str:
+    lines = [f"before reads=30 {before} nonzero=0",
+             "during en_accel=0x00000000 en_gyro=0x00000000 accel_was_on=0 gyro_was_on=0 reads=190 accel_per_s=60 gyro_per_s=58 nonzero=190",
+             "restored dis_accel=0x00000000 dis_gyro=0x00000000"]
+    if after is not None:
+        lines.append(f"after {after}")
+    return _log("H1b-17", "sense-motion", *lines, "end")
+
+
+BACK = "the enables are back as found"
+
+
+def test_motion_enables_back_as_found_pass() -> None:
+    for b, a in (("accel_changes=0 gyro_changes=0", "accel_changes=1 gyro_changes=2"),
+                 ("accel_changes=20 gyro_changes=0", "accel_changes=18 gyro_changes=0")):
+        assert _verdicts(probe.judge_sense("sense-motion", _motion(b, a)))[BACK] == PASS
+
+
+def test_motion_enables_leaked_either_way_fail() -> None:
+    off_then_on = _motion("accel_changes=0 gyro_changes=0", "accel_changes=30 gyro_changes=0")  # the probe's enable never undone
+    on_then_off = _motion("accel_changes=0 gyro_changes=20", "accel_changes=0 gyro_changes=0")  # the sensor ended up off
+    for text in (off_then_on, on_then_off):
+        assert _verdicts(probe.judge_sense("sense-motion", text))[BACK] == FAIL
+
+
+def test_motion_without_an_after_line_is_not_run() -> None:
+    assert _verdicts(probe.judge_sense("sense-motion", _motion("accel_changes=0 gyro_changes=0", None)))[BACK] == NOT_RUN
+
+
+def _run_sense_with_fakes(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pings: list[bool],
+                          times: list[float]) -> str:
+    """run_sense for sense-scan against a fake link: ping_hello answers from `pings`, the log grows poll by poll."""
+    polls = iter([
+        "",  # before the pick
+        _log("H1b-20", "sense-scan", "arena res=0x00000000 free_kb=21000 up=1", done=False),
+        _log("H1b-20", "sense-scan", "scan-start", done=False),
+        SCAN_SENT.replace("H1b-20 sense-scan arena", "H1b-20 sense-scan scan-start\nH1b-20 sense-scan scan-end\nH1b-20 sense-scan arena", 1),
+    ])
+    answers = iter(pings)
+    clock = iter(range(1, 100))
+
+    class FakeMarks(probe.ScanMarks):
+        def observe(self, text: str, now: float) -> None:
+            super().observe(text, float(next(clock)))
+
+    class FakeWatch:
+        def __init__(self, ping) -> None:  # type: ignore[no-untyped-def]
+            self.times, self.end = list(times), 5.0
+
+        def begin(self) -> None:
+            pass
+
+        def finish(self) -> None:
+            pass
+
+    def fake_pick(fetch, name, say, entry):  # type: ignore[no-untyped-def]
+        text = ""
+        for _ in range(4):
+            text = fetch()
+        return text
+
+    monkeypatch.setattr(probe, "ping_hello", lambda host, port: next(answers))
+    monkeypatch.setattr(probe, "fetch_log", lambda host, port=probe.PORT: next(polls))
+    monkeypatch.setattr(probe, "ScanMarks", FakeMarks)
+    monkeypatch.setattr(probe, "PingWatch", FakeWatch)
+    monkeypatch.setattr(probe, "pick_then_wait", fake_pick)
+    assert probe.main(["--host", "console.invalid", "sense-scan"]) == 0
+    return capsys.readouterr().out
+
+
+SCAN_B = "(b) the link's longest silence during the scan"
+
+
+def test_run_sense_scan_wiring_gives_the_silence_verdict(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """N-E: the first ping answers False (server not up) -> NOT RUN with the note; the second run pings True -> PASS."""
+    out = _run_sense_with_fakes(monkeypatch, capsys, [False], [])
+    line = next(ln for ln in out.splitlines() if SCAN_B in ln)
+    assert line.startswith("NOT RUN") and "server not up: run sense-hold first" in line
+    out = _run_sense_with_fakes(monkeypatch, capsys, [True], [0.5, 1.5, 2.5, 3.5, 4.0])
+    line = next(ln for ln in out.splitlines() if SCAN_B in ln)
+    assert line.startswith("PASS") and "1.0" in line, out
