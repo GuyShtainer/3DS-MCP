@@ -542,6 +542,10 @@ int peer_verdict(const peer_run *r, const peer_stats *s, int tick_state, int hit
 		*reason = "the app was closed";
 		return PEER_V_FAIL;
 	}
+	if (s->init_failed) {
+		*reason = "local wireless could not start (udsInit); the release did not free the radio";
+		return PEER_V_FAIL;
+	}
 	if (s->bad > 0) {
 		*reason = "a message was bad";
 		return PEER_V_FAIL;

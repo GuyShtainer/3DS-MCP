@@ -105,6 +105,7 @@ typedef struct {
 	int connected;               /* join: 1 once connected; host: 1 once listening or the network is up */
 	int script_done;             /* 1 once every step ran to its end */
 	uint8_t steps_done;          /* join: steps that ran to their end (an echo step sent all its messages, a hold ran its seconds) */
+	int init_failed;             /* 1 when udsInit failed: the release did not free the radio */
 	int quit;                    /* 1 when the app was closed (HOME then close, or killed) before the run ended */
 	peer_rtt rtt;
 } peer_stats;

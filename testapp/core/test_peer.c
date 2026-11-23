@@ -393,6 +393,12 @@ static void test_verdict(void) {
 	CHECK(peer_verdict(&j, &s, PEER_T_GO, 1, &why) == PEER_V_FAIL);
 	CHECK(peer_verdict(&j, &s, PEER_T_MISSED, 0, &why) == PEER_V_MISSED);
 	s.quit = 0;
+	/* N6: a failed udsInit says so in plain words */
+	s.init_failed = 1;
+	s.errors = 1;
+	CHECK(peer_verdict(&j, &s, PEER_T_GO, 0, &why) == PEER_V_FAIL && strstr(why, "udsInit") != NULL);
+	s.init_failed = 0;
+	s.errors = 0;
 	/* S1: every echo lost is FAIL, a few lost is not */
 	{
 		peer_stats z = s;

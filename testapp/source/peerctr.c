@@ -715,9 +715,10 @@ static void run_session(ctx_t *c) {
 		ev_closed(c, "socExit");
 		free(buf);
 	} else {
-		Result rc = udsInit(UDS_SHARED, NULL);
+		Result rc = udsInit(UDS_SHARED, "mcp-peer");
 		if (R_FAILED(rc)) {
-			ev_fatal(c, "udsInit", (uint32_t)rc);   // the release did not free NDM: the plain words go in the verdict
+			c->st.init_failed = 1;   // the verdict says it in plain words
+			ev_fatal(c, "udsInit", (uint32_t)rc);
 			return;
 		}
 		if (c->run.role == PEER_ROLE_HOST) {
