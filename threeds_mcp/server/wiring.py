@@ -53,6 +53,7 @@ from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.install.hbtools import build_hb_tools
 from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
@@ -276,6 +277,7 @@ def build_wiring(
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
+        *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_link_tools(routes),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
@@ -283,6 +285,16 @@ def build_wiring(
     ]
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _console_host() -> str | None:
+    """The console's address from console.toml for the 3dsx sender, or None when the file is unusable."""
+    from threeds_mcp.config import ConfigError, read_console_config  # noqa: PLC0415
+
+    try:
+        return read_console_config().host
+    except ConfigError:
+        return None
 
 
 def _detector(host: str | None) -> Callable[[], Any] | None:

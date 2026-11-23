@@ -1,0 +1,173 @@
+"""``n3ds_3dsx_run`` (KIT-PLAN 2.K4a): send a ``.3dsx`` of a manifest project to the Homebrew Menu's network loader and start it.
+
+Order, so that nothing reaches the console before it is reviewed (R10): arguments, the route, the build record and its commit
+(``c10_untracked``), the scan and the human's yes (``c10_scan_hit``), the screen check, and only then the first socket. The tool
+does not open the Homebrew Menu: the AI does (HOME and taps, by template). The tool checks the screen matches the template
+``hbmenu-netloader``; if it matches ``hbmenu`` it presses Y and checks again. Two-core apps stay ``.cia`` (a ``.3dsx`` cannot
+claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Protocol
+
+import anyio.to_thread
+
+from threeds_mcp.config import config_dir, state_dir
+from threeds_mcp.files.grants import GrantLog
+from threeds_mcp.input._rules import check_script, configured_combo, forbidden_combos, hold_cap_ms
+from threeds_mcp.input.tools import press_steps
+from threeds_mcp.install import scan
+from threeds_mcp.install import threedslink as tl
+from threeds_mcp.screens.image import ImageError, decode_png
+from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, TemplateError, TemplateStore, matches
+from threeds_mcp.server.deadlines import SHOT_GFRAME_DEADLINE_S, ToolBudget
+from threeds_mcp.server.facade import Console
+from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused, unknown
+from threeds_mcp.server.spec import Kind, ToolSpec
+
+ROUTES = ("hbldr", "3dslink")
+TEMPLATE_NETLOADER = "hbmenu-netloader"
+TEMPLATE_MENU = "hbmenu"
+UPLOAD_BYTES_PER_S = 100 * 1024  # a slow Wi-Fi floor for the budget, not a promise
+STDIO_EXTRA_S = 30.0
+FIRST_LINES = 8
+
+
+class MenuProbe(Protocol):
+    """What the tool needs of the screen: which Homebrew Menu screen is up, and a press of Y."""
+
+    async def state(self, session: GateSession) -> str:
+        """``netloader`` (the network loader is waiting), ``hbmenu`` (the menu) or ``other``."""
+        ...
+
+    async def press_y(self, session: GateSession) -> bool:
+        """Press Y once; True when the press played."""
+        ...
+
+
+class ScreenMenuProbe:
+    """The real probe: one bottom-screen shot compared with the saved templates, and one Y press through the session."""
+
+    def __init__(self, console: Console, templates_dir: Callable[[], Path] | None = None) -> None:
+        self._console = console
+        self._store = lambda: TemplateStore(templates_dir() if templates_dir else state_dir() / "templates")
+
+    async def state(self, session: GateSession) -> str:
+        shot = await self._console.screens.shot(session, "bottom")
+        png = shot.images.get("bottom")
+        if shot.status != "ok" or png is None:
+            return "other"
+        try:
+            pixels = decode_png(png)
+            for name, label in ((TEMPLATE_NETLOADER, "netloader"), (TEMPLATE_MENU, "hbmenu")):
+                template = self._store().load(name)
+                if matches(pixels.crop(template.region), template.pixels, DEFAULT_TOLERANCE):
+                    return label
+        except (ImageError, TemplateError):
+            return "other"
+        return "other"
+
+    async def press_y(self, session: GateSession) -> bool:
+        calibration = session.console.calibration
+        steps = press_steps(["Y"], hold_cap_ms(calibration), min(int(calibration.param("press_gap_ms")), 500))
+        script = check_script(steps, combos=forbidden_combos(configured_combo), cap_ms=hold_cap_ms(calibration), allow_touch=False)
+        return bool((await session.play(script)).ok)
+
+
+def run_budget(args: dict[str, Any]) -> ToolBudget:
+    """Three shots and a press for the screen check, the transfer at a floor rate, and the app's output wait."""
+    try:
+        size = os.path.getsize(str(args.get("local_file", "")))
+    except OSError:
+        size = 0
+    extra = STDIO_EXTRA_S if args.get("stdio") else 0.0
+    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0)
+
+
+def repo_of(console: Console, path: Path, base: Path) -> Path | None:
+    """The repo folder of the manifest project that holds ``path`` (a manifest's ``repo``; relative: against ``base``), or None."""
+    target = path.resolve()
+    for name in console.manifests.names():
+        manifest = console.manifests.get(name)
+        text = getattr(manifest, "repo", "") if manifest is not None else ""
+        if not text:
+            continue
+        repo = (Path(text) if os.path.isabs(text) else base / text).resolve()
+        if repo in target.parents:
+            return repo
+    return None
+
+
+def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of: Callable[[], str | None] | None = None,
+                   log: scan.ApprovalLog | None = None, config_base: Callable[[], Path] = config_dir,
+                   port: int = tl.NETLOADER_PORT, stdio_port: int = tl.NETLOADER_PORT, git: Callable[..., Any] | None = None) -> list[ToolSpec]:
+    """``probe`` and ``host_of`` are given by the wiring (tests give fakes). Without a host, every send is REFUSED."""
+    menu = probe or ScreenMenuProbe(console)
+    approvals = log if log is not None else GrantLog()
+
+    async def n3ds_3dsx_run(session: GateSession, local_file: str, args: list[str] | None = None, route: str = "hbldr",
+                            stdio: bool = False) -> ToolResult:
+        """Send a .3dsx of a manifest project to the Homebrew Menu's network loader (route "3dslink") and start it with args
+        (at most 16, each at most 128 characters). stdio=true also returns the app's first output lines. The file must come from
+        a clean, committed build of a manifest project (its build-record.json); a scan lists any reach beyond an ordinary app
+        (system services, kernel calls, NAND ids) and then needs the human's yes at the guard window. Open the Homebrew Menu and
+        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet."""
+        arguments = list(args or [])
+        if route not in ROUTES:
+            return refused(Reason.BAD_ARGUMENT, f"route is one of {', '.join(ROUTES)}")
+        if len(arguments) > tl.MAX_ARGS or any(len(a) > tl.MAX_ARG_CHARS or not a.isascii() or not a.isprintable() for a in arguments):
+            return refused(Reason.BAD_ARGUMENT, f"at most {tl.MAX_ARGS} printable ASCII arguments of {tl.MAX_ARG_CHARS} characters each")
+        path = Path(local_file)
+        if path.suffix.lower() != ".3dsx":
+            return refused(Reason.BAD_ARGUMENT, "local_file must be a .3dsx (a two-core app stays .cia: n3ds_title_install)")
+        if route == "hbldr":
+            return refused(Reason.NOT_BUILT, "route hbldr (K4b) is not built yet; use route=\"3dslink\"")
+        repo = repo_of(console, path, config_base())
+        if repo is None:
+            return refused(Reason.C10_UNTRACKED, "no manifest project names a repo that holds this file")
+        try:
+            vetted = await anyio.to_thread.run_sync(lambda: scan.vet(path, repo, **({"git": git} if git else {})))
+        except scan.Untracked as exc:
+            return refused(Reason.C10_UNTRACKED, str(exc))
+        if not await scan.approve(vetted.hits, path.name, getattr(session.console, "guard", None), tool="n3ds_3dsx_run", log=approvals):
+            return refused(Reason.C10_SCAN_HIT, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
+        host = host_of() if host_of else None
+        if not host:
+            return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
+        screen = await menu.state(session)
+        if screen == "hbmenu":
+            if await menu.press_y(session):
+                screen = await menu.state(session)
+        if screen != "netloader":
+            return refused(Reason.CONTEXT_UNKNOWN, "the Homebrew Menu's network loader is not on screen")
+        lines: list[str] = []
+
+        def send() -> tl.SendResult:
+            return tl.send_file(host, path.name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append)
+
+        try:
+            sent = await anyio.to_thread.run_sync(send)
+        except tl.NetloaderAbsent as exc:
+            return failed(Reason.NETLOADER_ABSENT, str(exc))
+        except tl.SendRefused as exc:
+            return failed(Reason.LINK_ERROR, str(exc), code=exc.code)
+        except tl.SendLost as exc:
+            return failed(Reason.LINK_LOST, str(exc))
+        except tl.SendUnsettled as exc:
+            return unknown(Reason.LINK_UNSETTLED, str(exc), latch="3dsx send cut after the file began")
+        data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
+                                "hits": [h.text() for h in vetted.hits]}
+        if stdio:
+            data["stdout"] = sent.stdio[:FIRST_LINES]
+        return ok(f"{path.name} sent and started", **data)
+
+    return [ToolSpec("n3ds_3dsx_run", n3ds_3dsx_run, Kind.CONSOLE, n3ds_3dsx_run.__doc__ or "", run_budget,
+                     reasons=frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.NETLOADER_ABSENT}))]
+
+
+__all__ = ["MenuProbe", "ScreenMenuProbe", "build_hb_tools", "repo_of", "run_budget"]

@@ -1,0 +1,112 @@
+"""``n3ds_3dsx_run`` end to end with fakes: order of the checks, the reasons, and that nothing is sent before the scan."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests.fakes.elfgen import elf
+from tests.fakes.netloader import FakeNetloader
+from tests.test_c10_scan import Guard, Log, git_ok, make_repo
+from threeds_mcp.install.hbtools import build_hb_tools
+from threeds_mcp.server.results import Reason, ResultClass
+
+pytestmark = pytest.mark.anyio
+
+
+class Probe:
+    def __init__(self, *states):
+        self.states, self.pressed = list(states), 0
+
+    async def state(self, session):
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    async def press_y(self, session):
+        self.pressed += 1
+        return True
+
+
+def rig(tmp_path: Path, *, services=(), probe=None, guard=None, port=1, host="127.0.0.1"):
+    binary = make_repo(tmp_path, image=elf(services=services))
+    manifests = SimpleNamespace(names=lambda: ["demo"], get=lambda n: SimpleNamespace(repo=str(tmp_path)))
+    console = SimpleNamespace(manifests=manifests)
+    session = SimpleNamespace(console=SimpleNamespace(guard=guard))
+    log = Log()
+    spec = build_hb_tools(console, probe=probe or Probe("netloader"), host_of=lambda: host, log=log, config_base=lambda: tmp_path, port=port, git=git_ok)[0]
+    return spec, session, binary, log
+
+
+async def test_a_clean_build_is_sent_and_started(tmp_path):
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), ["x"], route="3dslink")
+    fake.thread.join(5)
+    assert result.cls is ResultClass.OK and fake.file == b"3dsx-bytes" and fake.args[-1] == "x"
+
+
+async def test_hbldr_is_not_built_and_opens_no_socket(tmp_path):
+    spec, session, binary, _ = rig(tmp_path)
+    result = await spec.fn(session, str(binary))
+    assert result.cls is ResultClass.REFUSED and result.reason is Reason.NOT_BUILT
+
+
+async def test_a_file_outside_any_manifest_repo_is_untracked(tmp_path):
+    spec, session, binary, _ = rig(tmp_path)
+    stray = tmp_path.parent / "stray.3dsx"
+    stray.write_bytes(b"x")
+    result = await spec.fn(session, str(stray), route="3dslink")
+    assert result.reason is Reason.C10_UNTRACKED
+
+
+async def test_a_scan_hit_without_a_yes_is_refused_before_the_screen_is_looked_at(tmp_path):
+    probe = Probe("netloader")
+    spec, session, binary, log = rig(tmp_path, services=("am:u",), probe=probe, guard=Guard(yes=False))
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.reason is Reason.C10_SCAN_HIT and "not a proof" in result.text and probe.pressed == 0
+
+
+async def test_a_yes_lets_it_go_on_and_is_logged(tmp_path):
+    fake = FakeNetloader()
+    spec, session, binary, log = rig(tmp_path, services=("am:u",), guard=Guard(yes=True), port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.OK and log.rows and result.data["hits"]
+
+
+async def test_the_menu_screen_gets_a_y_press_then_goes_on(tmp_path):
+    fake = FakeNetloader()
+    probe = Probe("hbmenu", "netloader")
+    spec, session, binary, _ = rig(tmp_path, probe=probe, port=fake.port)
+    assert (await spec.fn(session, str(binary), route="3dslink")).cls is ResultClass.OK and probe.pressed == 1
+
+
+async def test_another_screen_is_refused_and_nothing_is_sent(tmp_path):
+    spec, session, binary, _ = rig(tmp_path, probe=Probe("other"))
+    assert (await spec.fn(session, str(binary), route="3dslink")).reason is Reason.CONTEXT_UNKNOWN
+
+
+async def test_a_closed_netloader_is_failed_netloader_absent(tmp_path):
+    spec, session, binary, _ = rig(tmp_path, port=1)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.FAILED and result.reason is Reason.NETLOADER_ABSENT
+
+
+async def test_a_cut_after_the_file_is_unknown_and_latches(tmp_path):
+    fake = FakeNetloader(cut_after="file")
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.UNKNOWN and result.latch
+
+
+@pytest.mark.parametrize("kwargs", [{"route": "ftp"}, {"args": ["a"] * 17}, {"args": ["é"]}, {"args": ["x" * 129]}])
+async def test_bad_arguments_are_refused(tmp_path, kwargs):
+    spec, session, binary, _ = rig(tmp_path)
+    kwargs.setdefault("route", "3dslink")
+    assert (await spec.fn(session, str(binary), **kwargs)).reason is Reason.BAD_ARGUMENT
+
+
+async def test_a_cia_is_refused(tmp_path):
+    spec, session, _, _ = rig(tmp_path)
+    assert (await spec.fn(session, str(tmp_path / "a.cia"), route="3dslink")).reason is Reason.BAD_ARGUMENT
