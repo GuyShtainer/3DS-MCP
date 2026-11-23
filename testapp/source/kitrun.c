@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,6 +26,10 @@
 #define TONE_WAVES 30   // 0.1 s each
 #define TONE_WAVE_SAMPLES (TONE_SAMPLES / TONE_WAVES)
 #define TONE_END_MS 3600u
+#define STARVE_GAP_MS 100u
+#define STARVE_END_MS 4500u   // 3 s of tone plus seven 100 ms gaps, with room to spare
+#define LAST_LINE_MAX 40
+#define LAST_LINE_ROW 28
 #define PLANT_X 150u
 #define PLANT_Y 100u
 #define PLANT_SIZE 32u
@@ -39,11 +44,17 @@ static int g_argc;
 static char **g_argv;
 static int g_plant;
 static int g_soc_ok;
+static void *g_soc_buf;
+static char g_last_line[LAST_LINE_MAX];
 static int g_listen_fd = -1;
 static uint64_t g_next_target_ms;
 static LightLock g_lock_a, g_lock_b;
 
 static int g_tone_on;
+static int g_tone_starve;
+static int g_tone_next;       // starve: the next wave to queue
+static int g_gap_count;
+static uint64_t g_gap_start;  // starve: when the queue ran dry before the wave being held back (0: not waiting)
 static uint64_t g_tone_end_ms;
 static s16 *g_tone_buf;
 static ndspWaveBuf g_tone_waves[TONE_WAVES];
@@ -51,7 +62,11 @@ static ndspWaveBuf g_tone_waves[TONE_WAVES];
 static void kit_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void kit_log(const char *fmt, ...) {
 	va_list ap;
-	FILE *fp = fopen(KIT_LOG, "ab");
+	FILE *fp;
+	va_start(ap, fmt);   // the last line also goes to the bottom screen (kit_draw_bottom)
+	vsnprintf(g_last_line, sizeof(g_last_line), fmt, ap);
+	va_end(ap);
+	fp = fopen(KIT_LOG, "ab");
 	if (fp == NULL) {
 		return;
 	}
@@ -104,16 +119,51 @@ static void kit_errf(void) {
 }
 
 // ---- print: once through stdout, once through stderr
-static void kit_print(void) {
+// On the console the two lines go through the debugger's HIO device, and only for the two prints: the device is
+// initialised once, the std streams are redirected around the two calls, flushed, then put back (the UI's own printf
+// must stay on the screen). Every return value goes to kit.log.
 #ifndef THREEDS_MCP_PROBE
-	static int redirected;
-	if (!redirected) {   // no probe helper here: route the std streams through the debugger's HIO device
-		(void)gdbHioDevRedirectStdStreams(false, true, true);
-		redirected = 1;
+static void kit_print_hio(void) {
+	static int hio_state;   // 0: not tried, 1: ready, -1: failed
+	int saved_out, saved_err, rc;
+	if (hio_state == 0) {
+		int init = gdbHioDevInit();
+		kit_log("print gdbHioDevInit %d", init);
+		hio_state = init == 0 ? 1 : -1;
 	}
-#endif
+	fflush(stdout);
+	fflush(stderr);
+	if (hio_state < 0) {
+		printf("kit-print %lu\n", (unsigned long)g_kit_counter);   // no debugger device: the screen console
+		fprintf(stderr, "kit-print %lu\n", (unsigned long)g_kit_counter);
+		return;
+	}
+	saved_out = dup(1);
+	saved_err = dup(2);
+	rc = gdbHioDevRedirectStdStreams(false, true, true);
+	kit_log("print redirect %d saved %d %d", rc, saved_out, saved_err);
 	printf("kit-print %lu\n", (unsigned long)g_kit_counter);
 	fprintf(stderr, "kit-print %lu\n", (unsigned long)g_kit_counter);
+	fflush(stdout);
+	fflush(stderr);
+	if (saved_out >= 0) {
+		kit_log("print restore out %d", dup2(saved_out, 1));
+		close(saved_out);
+	}
+	if (saved_err >= 0) {
+		kit_log("print restore err %d", dup2(saved_err, 2));
+		close(saved_err);
+	}
+}
+#endif
+
+static void kit_print(void) {
+#ifndef THREEDS_MCP_PROBE
+	kit_print_hio();
+#else
+	printf("kit-print %lu\n", (unsigned long)g_kit_counter);
+	fprintf(stderr, "kit-print %lu\n", (unsigned long)g_kit_counter);
+#endif
 }
 
 // ---- listen: a TCP listener on a fixed port; the result goes to the log
@@ -125,8 +175,10 @@ static void kit_listen(void) {
 		return;
 	}
 	if (!g_soc_ok) {
-		void *buf = memalign(0x1000, SOC_BUF_SIZE);
-		if (buf == NULL || R_FAILED(socInit((u32 *)buf, SOC_BUF_SIZE))) {
+		g_soc_buf = memalign(0x1000, SOC_BUF_SIZE);
+		if (g_soc_buf == NULL || R_FAILED(socInit((u32 *)g_soc_buf, SOC_BUF_SIZE))) {
+			free(g_soc_buf);
+			g_soc_buf = NULL;
 			kit_log("listen failed soc");
 			return;
 		}
@@ -151,18 +203,45 @@ static void kit_listen(void) {
 	kit_log("listen ok");
 }
 
-// ---- tone / starve: a 1 kHz sine through ndsp for 3 s; starve leaves every fourth wave buffer out
+// ---- tone / starve: a 1 kHz sine through ndsp for 3 s. Tone queues all 30 waves at once. Starve feeds them from
+// kit_frame, two ahead, and before every fourth wave waits until the queue has run dry and holds that wave back for
+// 100 ms, so the DSP really underruns (one logged gap each).
 static void tone_stop(void) {
 	if (!g_tone_on) {
 		return;
 	}
 	ndspChnReset(0);
 	ndspExit();
+	g_tone_starve = 0;
 	if (g_tone_buf != NULL) {
 		linearFree(g_tone_buf);
 		g_tone_buf = NULL;
 	}
 	g_tone_on = 0;
+}
+
+static void tone_feed(uint64_t now) {
+	while (g_tone_starve && g_tone_next < TONE_WAVES) {
+		int i = g_tone_next;
+		if ((i % 4) == 3) {
+			if (g_tone_waves[i - 1].status != NDSP_WBUF_DONE) {
+				break;   // the wave before is still playing: the queue is not dry yet
+			}
+			if (g_gap_start == 0) {
+				g_gap_start = now;
+			}
+			if (now < g_gap_start + STARVE_GAP_MS) {
+				break;   // dry: hold this wave back
+			}
+			g_gap_count++;
+			kit_log("starve gap %d", g_gap_count);
+			g_gap_start = 0;
+		} else if (i >= 2 && g_tone_waves[i - 2].status != NDSP_WBUF_DONE) {
+			break;   // two ahead is enough: one wave is always playing or queued
+		}
+		ndspChnWaveBufAdd(0, &g_tone_waves[i]);
+		g_tone_next++;
+	}
 }
 
 static void kit_tone(int starve) {
@@ -195,13 +274,17 @@ static void kit_tone(int starve) {
 	for (i = 0; i < TONE_WAVES; i++) {
 		g_tone_waves[i].data_pcm16 = g_tone_buf + (size_t)i * TONE_WAVE_SAMPLES;
 		g_tone_waves[i].nsamples = TONE_WAVE_SAMPLES;
-		if (starve && (i % 4) == 3) {
-			continue;   // not queued: the DSP runs dry here
+		if (!starve) {
+			ndspChnWaveBufAdd(0, &g_tone_waves[i]);
 		}
-		ndspChnWaveBufAdd(0, &g_tone_waves[i]);
 	}
+	g_tone_starve = starve;
+	g_tone_next = 0;
+	g_gap_count = 0;
+	g_gap_start = 0;
 	g_tone_on = 1;
-	g_tone_end_ms = osGetTime() + TONE_END_MS;
+	g_tone_end_ms = osGetTime() + (starve ? STARVE_END_MS : TONE_END_MS);
+	tone_feed(osGetTime());
 	kit_log(starve ? "starve started" : "tone started");
 }
 
@@ -263,8 +346,11 @@ void kit_frame(uint32_t held, uint32_t down) {
 		g_next_target_ms = now + 1000u;
 		kit_target_fn();
 	}
-	if (g_tone_on && now >= g_tone_end_ms) {
-		tone_stop();
+	if (g_tone_on) {
+		tone_feed(now);
+		if (now >= g_tone_end_ms) {
+			tone_stop();
+		}
 	}
 	kit_run(mcp_kit_from_chord(held, down));
 }
@@ -273,6 +359,9 @@ void kit_draw_bottom(void) {
 	u16 fw, fh;
 	uint32_t bpp, x, y;
 	uint8_t *fb;
+	if (g_last_line[0] != '\0') {   // HK1-7: the app's last kit log line, one row at the bottom (the bottom console is selected)
+		printf("\x1b[%d;1Hkit: %.35s\x1b[K", LAST_LINE_ROW, g_last_line);
+	}
 	if (!g_plant) {
 		return;
 	}
@@ -294,5 +383,11 @@ void kit_exit(void) {
 	if (g_listen_fd >= 0) {
 		close(g_listen_fd);
 		g_listen_fd = -1;
+	}
+	if (g_soc_ok) {
+		socExit();
+		g_soc_ok = 0;
+		free(g_soc_buf);
+		g_soc_buf = NULL;
 	}
 }

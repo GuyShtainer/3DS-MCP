@@ -10,7 +10,7 @@
 
 extern volatile uint32_t g_kit_counter;   // .bss; bumped each frame (K6's variable)
 
-void kit_init(int argc, char **argv);     // once: runs the command argv[1] names, notes plant=1
+void kit_init(int argc, char **argv);     // once: runs the first command any argv[i] (i >= 1) names, notes plant=1
 void kit_frame(uint32_t held, uint32_t down);   // each frame: the chord, the counter, kit_target_fn once a second
 void kit_draw_bottom(void);               // after the bottom screen is drawn: the plant square
 void kit_exit(void);                      // at shutdown
