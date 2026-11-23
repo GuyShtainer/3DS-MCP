@@ -8,6 +8,10 @@ copy, never the lane's). Exit 1, printing what it found, when any of these holds
 * ``git diff --name-only main...<lane> -- <FORK_PATHS>`` is not empty;
 * the lane's diff names this script or its test (a lane may not edit its own check);
 * an added line of the lane's diff outside ``docs`` holds both ``build.sh`` and ``--debug``.
+
+Every git call runs from the repository's top level, so the pathspecs mean the same wherever the script is started.
+The debug test is a heuristic: it sees only one added line, so ``FLAGS=--debug=x`` on one line and ``build.sh $FLAGS``
+on the next passes.
 """
 
 from __future__ import annotations
@@ -22,13 +26,22 @@ FORK_PATHS = (
     "threeds_mcp/__init__.py",
     "tests/link/vectors/",
     "tools/gen_lossless_vectors.py",
+    "tools/lossless_pregate.py",  # imported by gen_lossless_vectors.py, which build.sh runs before every PC build
 )
 SELF_PATHS = ("tools/r0_check.py", "tests/test_r0_check.py")
 BASE = "main"
 
 
+def _top() -> str:
+    done = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        print(f"r0_check: not inside a git repository: {done.stderr.strip()}")
+        sys.exit(2)
+    return done.stdout.strip()
+
+
 def _git(*args: str) -> str:
-    done = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    done = subprocess.run(["git", *args], capture_output=True, text=True, check=False, cwd=_top())
     if done.returncode != 0:
         print(f"r0_check: git {' '.join(args)} failed: {done.stderr.strip()}")
         sys.exit(2)
@@ -41,7 +54,7 @@ def check(lane: str) -> list[str]:
     found = [f"fork path touched: {name}" for name in _git("diff", "--name-only", span, "--", *FORK_PATHS).split()]
     names = set(_git("diff", "--name-only", span, "--").split())
     found += [f"the lane edits its own check: {name}" for name in SELF_PATHS if name in names]
-    for line in _git("diff", "-U0", span, "--", ".", ":!docs").splitlines():
+    for line in _git("diff", "--no-ext-diff", "--no-textconv", "-U0", span, "--", ".", ":!docs").splitlines():
         if line.startswith("+") and not line.startswith("+++") and "build.sh" in line and "--debug" in line:
             found.append(f"debug set of the fork added: {line[1:].strip()}")
     return found
