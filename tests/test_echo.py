@@ -1,0 +1,154 @@
+"""The echo-test driver (threeds_mcp/input/echo.py) against fakes; tests 10 to 12 of H2-GAPS 1.7 are in tests/link/test_echo_cli.py."""
+
+from __future__ import annotations
+
+import random
+import re
+from pathlib import Path
+
+import pytest
+
+from tests.fakes.echo import FakeClock, FakeEdges, FakeGuard, FakeLoad
+from threeds_mcp.input import echo
+from threeds_mcp.server import latchfiles
+
+pytestmark = pytest.mark.anyio
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+async def scenario(tmp_path: Path, *, seed: int = 11, guard: dict | None = None, load: dict | None = None, edges: dict | None = None,
+                   input_state: int | None = 2, latched: str | None = None) -> tuple[echo.EchoReport, FakeGuard, list[str]]:
+    clock = FakeClock()
+    fguard = FakeGuard(clock, **(guard or {}))
+    fload = FakeLoad(clock, **(load or {}))
+    fedges = FakeEdges(clock, fguard, fload, random.Random(seed + 1), **(edges or {}))
+    unknown: list[str] = []
+
+    def on_unknown(reason: str) -> None:
+        unknown.append(reason)
+        latchfiles.write_pending(reason, tmp_path)
+
+    report = await echo.run_echo(fguard, fedges.read, fload, rng=random.Random(seed), input_state=lambda: input_state,
+                                 latched=lambda: latched, on_unknown=on_unknown, clock=clock.now, sleep=clock.sleep)  # fmt: skip
+    return report, fguard, unknown
+
+
+# 1
+async def test_no_added_latency_with_drift_and_quantization_is_ok(tmp_path):
+    report, _, _ = await scenario(tmp_path, edges={"drift_ppm": 150.0})
+    assert report.kind == "OK" and report.exit_code == 0, report.message
+    assert abs(report.added_ms) <= 3.0, report.added_ms
+    assert report.load["rounds"] >= 1 and report.load["bytes"] == 8_294_400 * report.load["rounds"]
+
+
+# 2
+async def test_thirty_ms_added_fails_and_fifteen_passes(tmp_path):
+    report, _, _ = await scenario(tmp_path, edges={"load_extra_ms": 30.0})
+    assert (report.kind, report.code) == ("FAILED", "over_bound") and abs(report.added_ms - 30.0) <= 3.0, report
+    report, _, _ = await scenario(tmp_path, edges={"load_extra_ms": 15.0})
+    assert report.kind == "OK" and abs(report.added_ms - 15.0) <= 3.0, report
+
+
+# 3
+async def test_a_drift_of_400_ppm_is_fitted_not_averaged_in(tmp_path):
+    report, _, _ = await scenario(tmp_path, edges={"drift_ppm": 400.0})
+    assert report.kind == "OK" and abs(report.added_ms) <= 3.0, report
+    assert abs(report.drift_ppm - 400.0) <= 60.0, report.drift_ppm  # the 200 ppm clamp of run.clock would read about 200
+    over, _, _ = await scenario(tmp_path, edges={"drift_ppm": 900.0})
+    assert (over.kind, over.code) == ("FAILED", "clock_drift")
+
+
+def test_the_fit_alone_reads_a_slope_the_clock_module_would_clamp():
+    points = [(float(s), 7.0 + 400e-6 * s) for s in range(0, 90_000, 1500)]
+    a, b = echo.fit_baseline(points)
+    assert abs(b - 400e-6) < 1e-9 and abs(a - 7.0) < 1e-6
+
+
+# 4
+async def test_a_dropped_press_an_extra_edge_and_a_replaced_log(tmp_path):
+    lost, _, _ = await scenario(tmp_path, edges={"drop_press": 5})
+    assert (lost.kind, lost.code) == ("FAILED", "press_lost")
+    extra, _, _ = await scenario(tmp_path, edges={"extra_edge_after": 5})
+    assert (extra.kind, extra.code) == ("FAILED", "edge_count")
+    replaced, _, _ = await scenario(tmp_path, edges={"replace_at_read": 3})
+    assert (replaced.kind, replaced.code) == ("FAILED", "log_replaced")
+    quiet, _, _ = await scenario(tmp_path, edges={"drop_press": 0})
+    assert (quiet.kind, quiet.code) == ("FAILED", "no_input")  # the warm-up press left no edge
+
+
+# 5
+@pytest.mark.parametrize(
+    ("kw", "code"),
+    [
+        ({"edges": {"missing": "no_edges_log"}}, "no_edges_log"),
+        ({"edges": {"missing": "debugger_off"}}, "debugger_off"),
+        ({"input_state": 0}, "input_off"),
+        ({"input_state": None}, "input_unreadable"),
+        ({"guard": {"bound": False}}, "not_bound"),
+        ({"guard": {"reachable": False}}, "guard_absent"),
+        ({"latched": "echo-test: play_lost"}, "latched"),
+        ({"load": {"unavailable": "FS_STAT said UNSUPPORTED"}}, "load_unavailable"),
+    ],
+)
+async def test_each_precondition_refuses_and_sends_nothing(tmp_path, kw, code):
+    report, guard, unknown = await scenario(tmp_path, **kw)
+    assert (report.kind, report.code, report.exit_code) == ("REFUSED", code, 2)
+    assert guard.plays == [] and unknown == []
+
+
+# 6
+async def test_a_lost_play_is_unknown_latches_and_nothing_follows(tmp_path):
+    report, guard, unknown = await scenario(tmp_path, guard={"lost": True})
+    assert (report.kind, report.exit_code) == ("UNKNOWN", 3) and len(unknown) == 1
+    assert latchfiles.read_latch(tmp_path) == "echo-test: play_lost"
+    assert guard.plays == []
+    failed, _, none = await scenario(tmp_path / "x", guard={"not_ok": True})
+    assert (failed.kind, failed.code) == ("FAILED", "play_failed") and none == []
+
+
+# 7
+async def test_a_load_failing_mid_phase_and_a_load_too_short(tmp_path):
+    report, _, _ = await scenario(tmp_path, load={"fail_after_ms": 3000.0})
+    assert (report.kind, report.code) == ("FAILED", "load_failed")
+    short, _, _ = await scenario(tmp_path, load={"round_ms": 1500.0})
+    assert (short.kind, short.code) == ("FAILED", "too_few_load_presses")
+    assert short.load["rounds"] == echo.MAX_LOAD_ROUNDS
+
+
+# 8
+async def test_a_press_outside_the_load_window_is_not_counted_in_l(tmp_path):
+    seen_dropped = 0
+    for seed in range(1, 9):
+        clock = FakeClock()
+        guard, load = FakeGuard(clock), FakeLoad(clock, round_ms=6000.0)
+        edges = FakeEdges(clock, guard, load, random.Random(seed))
+        report = await echo.run_echo(guard, edges.read, load, rng=random.Random(seed), input_state=lambda: 2, latched=lambda: None,
+                                     on_unknown=lambda _r: None, clock=clock.now, sleep=clock.sleep)  # fmt: skip
+        windows = [(h.first_ms, h.end_ms - echo.LOAD_TAIL_MS) for h in load.rounds]
+        in_l = [r for r in report.rows if r.phase == "L"]
+        assert all(any(lo <= r.sent_ms <= hi for lo, hi in windows) for r in in_l)
+        assert not any(any(lo <= r.sent_ms <= hi for lo, hi in windows) for r in report.dropped)
+        seen_dropped += len(report.dropped)
+    assert seen_dropped > 0, "some press in flight at a round's end must have been left out of L"
+
+
+# 9
+def test_parse_down_edges_ignores_half_lines_other_keys_and_up_edges():
+    data = b"ms,frame,input,edge\n10,1,X,down\n20,2,X,up\n30,3,A,down\n40,4,X,down\n50,5,X,do"
+    assert echo.parse_down_edges(data, "X") == [10, 40]
+    assert echo.parse_down_edges(b"10,1,X,down\nxx,2,X,down\n", "X") == [10]
+
+
+def test_the_edges_path_is_the_test_apps_log_dir():
+    source = (ROOT / "testapp" / "source" / "main.c").read_text()
+    log_dir = re.search(r'#define LOG_DIR "sdmc:([^"]+)"', source)
+    assert log_dir is not None and echo.EDGES_PATH == log_dir.group(1) + "/edges.csv"
+    from tests.fakes.manifests import TESTAPP  # noqa: PLC0415
+
+    manifest_edges = next(p for p in TESTAPP.logs if p.endswith("/edges.csv"))
+    assert manifest_edges == "sdmc:" + echo.EDGES_PATH  # what input.tools._edges_path reads
