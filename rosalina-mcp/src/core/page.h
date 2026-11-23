@@ -47,6 +47,9 @@ size_t page_line_mode(int enabled, char *out, size_t cap);
 /* ip is in network order as socGethostid() returns it (first octet in the lowest byte), 0 = no address. */
 size_t page_line_wifi(PageLink link, uint32_t ip, char *out, size_t cap);
 size_t page_line_ports(uint32_t link_port, char *out, size_t cap);
+/* PLAN 4.4, the link ended by itself on low memory: row 0 says the link stopped and which service is still on for the Mac,
+ * row 1 how to go on or stop them. Only a state of 2 (STATUS bytes 110, 111: on by the link) counts; otherwise both rows are blank. */
+size_t page_line_lost(unsigned input_state, unsigned debugger_state, int row, char *out, size_t cap);
 size_t page_line_onoff(const char *label, int on, char *out, size_t cap); /* "Input:      off" */
 /* low: a job was refused for memory ("low" in place of the number). */
 size_t page_line_memory(uint64_t free_bytes, uint32_t floor_bytes, int low, char *out, size_t cap);

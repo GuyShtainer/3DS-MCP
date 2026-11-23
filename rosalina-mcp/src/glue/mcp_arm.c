@@ -16,7 +16,9 @@
  *
  * Thread rules: plat_arm and plat_disarm run on mcp_work and may wait (10 s, 5 s). plat_arm_state never waits (mcp_net calls
  * it). McpArm_DisarmAll runs on mcp_work (the page's toggle-off) or on Rosalina's main thread (PreTerm), before the sockets
- * close. The build without MCP_ARM keeps only the stubs below, so P6 and P7 still compile and always see filter 0. */
+ * close. The build without MCP_ARM keeps only the stubs below, so P6 and P7 still compile and always see filter 0.
+ * A failed or timed-out stop never writes the filter (M5-1A-FIX B1, S1): only the service's own thread clears it when it
+ * ends (P6), and server_init's memset clears the debugger's at its next start. */
 #include <3ds.h>
 #include <arpa/inet.h>
 #include <string.h>
@@ -30,6 +32,12 @@
 #include "mcp_glue.h"
 #include "plat.h"
 
+/* P6's patch lock is initialized here in every build, first thing in Mcp_Init (before the inert check): Disable takes it */
+void McpArm_Init(void)
+{
+    InputRedirection_McpLockInit();
+}
+
 #ifdef MCP_ARM
 extern GDBServer gdbServer; /* menus/debugger.c */
 MyThread *debuggerCreateSocketThread(void); /* upstream menus/debugger.c: not in a header */
@@ -40,12 +48,26 @@ MyThread *debuggerCreateDebugThread(void);
 #define DBG_START_WAIT_NS (5LL * 1000 * 1000 * 1000)  /* the menu's wait for the GDB server */
 #define STOP_WAIT_NS (2LL * 1000 * 1000 * 1000)       /* the menu's join timeout for the debugger */
 #define IR_STOP_WAIT_NS (5LL * 1000 * 1000 * 1000)    /* the menu's join timeout for input */
+#define FINAL_WAIT_NS (200LL * 1000 * 1000)            /* PreTerm: upstream's own PreTerm waits 100 ms; the threads end on their own */
 #define TICK_MS 2000u                                  /* McpArm_Tick looks at the address this often */
+#define STOP_SPIN_MAX 30                               /* the page's toggle-off waits up to 3 s for an op in flight */
 
-static volatile u32 g_ir_filter;  /* host order; 0 = started by hand or off. Set before the thread starts; the thread clears it (P6) */
+static u32 g_ir_filter;           /* host order; 0 = started by hand or off. Set before the thread starts; the thread clears it (P6). __atomic only */
 static u32 g_ir_ip;               /* network order: the address the input socket was bound to (mcp_work only) */
 static u32 g_next_tick_ms;        /* mcp_work only */
+static ArmTick g_tick;            /* mcp_work only */
 static u32 g_busy;                /* one ARM or DISARM at a time; the stop path sets it for good */
+static u32 g_final;               /* PreTerm has begun: plat_arm refuses (set whether or not g_busy could be taken) */
+
+static u32 ir_filter(void)
+{
+    return __atomic_load_n(&g_ir_filter, __ATOMIC_SEQ_CST);
+}
+
+static u32 dbg_filter(void)
+{
+    return __atomic_load_n(&gdbServer.super.accept_filter, __ATOMIC_SEQ_CST);
+}
 
 static bool claim(void)
 {
@@ -65,11 +87,20 @@ static void fail(PlatArmResult *out, unsigned i, int code)
 }
 
 /* ---- input ---- */
+/* The menu's start (miscellaneous.c), plus the filter. The patch toggle is taken under P6's lock and never across a wait.
+ * The filter is set before the thread exists. On a failure the thread reported itself (it has ended) or that never made
+ * one, it is cleared; on a TIMEOUT it stays: the thread may still come up, then it is filtered and reads 2 (S1). */
 static Result ir_start(u32 filter)
 {
     Result res;
+    bool timed_out = false;
     __atomic_store_n(&g_ir_filter, filter, __ATOMIC_SEQ_CST);
-    res = InputRedirection_DoOrUndoPatches();
+    InputRedirection_McpLock();
+    if (menuIsOpen()) /* again, right before the toggle: the menu may have opened since arm_input looked (S2) */
+        res = (Result)PLAT_E_BUSY;
+    else
+        res = InputRedirection_DoOrUndoPatches();
+    InputRedirection_McpUnlock();
     if (R_SUCCEEDED(res))
     {
         res = svcCreateEvent(&inputRedirectionThreadStartedEvent, RESET_STICKY);
@@ -80,26 +111,33 @@ static Result ir_start(u32 filter)
             res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, IR_START_WAIT_NS);
             if (res == 0)
                 res = (Result)inputRedirectionStartResult;
+            else
+                timed_out = true;
             if (res != 0)
             {
                 svcCloseHandle(inputRedirectionThreadStartedEvent);
+                InputRedirection_McpLock();
                 (void)InputRedirection_DoOrUndoPatches();
                 inputRedirectionEnabled = false;
+                InputRedirection_McpUnlock();
             }
             inputRedirectionStartResult = 0;
         }
     }
-    if (res != 0)
+    if (res != 0 && !timed_out)
         __atomic_store_n(&g_ir_filter, 0u, __ATOMIC_SEQ_CST);
-    else
+    else if (res == 0)
         miscellaneousMenu.items[2].title = "Stop InputRedirection"; /* as the menu shows it (question 8) */
     return res;
 }
 
-static Result ir_stop(void)
+/* B1: the filter is not written here. A failed Disable leaves the service on and still by the link (byte 110 stays 2). */
+static Result ir_stop(s64 wait_ns, bool user)
 {
-    Result res = InputRedirection_Disable(IR_STOP_WAIT_NS);
-    __atomic_store_n(&g_ir_filter, 0u, __ATOMIC_SEQ_CST);
+    Result res;
+    if (user && menuIsOpen())
+        return (Result)PLAT_E_BUSY;
+    res = InputRedirection_Disable(wait_ns);
     if (R_SUCCEEDED(res))
         miscellaneousMenu.items[2].title = "Start InputRedirection";
     return res;
@@ -116,8 +154,7 @@ static void arm_input(uint32_t peer, PlatArmResult *out)
     if (inputRedirectionEnabled)
     {
         out->state[0] = 2u;
-        if (g_ir_filter != 0u)
-            __atomic_store_n(&g_ir_filter, peer, __ATOMIC_SEQ_CST); /* by the link: follow the new control address (question 2) */
+        (void)arm_repoint(&g_ir_filter, peer); /* by the link: follow the new control address (question 2); a compare-exchange (N3) */
         return;
     }
     res = ir_start(peer);
@@ -141,8 +178,12 @@ static void arm_debugger(uint32_t peer, PlatArmResult *out)
     if (gdbServer.super.running)
     {
         out->state[1] = 2u;
-        if (gdbServer.super.accept_filter != 0u)
-            gdbServer.super.accept_filter = peer;
+        (void)arm_repoint(&gdbServer.super.accept_filter, peer);
+        return;
+    }
+    if (menuIsOpen()) /* again, right before the start (S2) */
+    {
+        fail(out, 1u, PLAT_E_BUSY);
         return;
     }
     res = GDB_InitializeServer(&gdbServer);
@@ -156,13 +197,10 @@ static void arm_debugger(uint32_t peer, PlatArmResult *out)
         debuggerCreateDebugThread();
         res = svcWaitSynchronizationN(&idx, handles, 3, false, DBG_START_WAIT_NS);
         if (res == 0)
-            res = gdbServer.super.init_result;
+            res = (idx == 0) ? gdbServer.super.init_result : (Result)PLAT_E_IO; /* N1: a wake by terminate or PreTerm is not a start */
     }
-    if (res != 0)
-    {
-        gdbServer.super.accept_filter = 0u;
+    if (res != 0) /* the filter stays (S1): a late start is filtered; server_init's memset clears it at the next start (B1) */
         fail(out, 1u, (int)res);
-    }
     else
         out->state[1] = 1u;
 }
@@ -177,7 +215,7 @@ int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
     if (out == NULL || (bits & ~(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER)) != 0u)
         return PLAT_E_INVAL;
     memset(out, 0, sizeof *out);
-    if (!claim())
+    if (__atomic_load_n(&g_final, __ATOMIC_SEQ_CST) != 0u || !claim()) /* S4: after PreTerm began, nothing starts */
     {
         if (bits & PLAT_ARM_INPUT)
             fail(out, 0u, PLAT_E_BUSY);
@@ -193,31 +231,31 @@ int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
     return PLAT_OK;
 }
 
-static void disarm_input(PlatArmResult *out)
+/* user: the Mac's DISARM or the Tick (refused while the menu is open); false for the console's own stops */
+static void disarm_input(PlatArmResult *out, s64 wait_ns, bool user)
 {
     Result res;
-    if (!inputRedirectionEnabled || g_ir_filter == 0u)
+    if (!inputRedirectionEnabled || ir_filter() == 0u)
     {
-        out->state[0] = 2u; /* off, or on by hand: not ours */
+        out->state[0] = 2u; /* off, or on by hand: not ours (PROTOCOL 0x13: off answers 2 too, N7) */
         return;
     }
-    res = ir_stop();
+    res = ir_stop(wait_ns, user);
     if (res != 0)
         fail(out, 0u, (int)res);
     else
         out->state[0] = 1u;
 }
 
-static void disarm_debugger(PlatArmResult *out)
+static void disarm_debugger(PlatArmResult *out, s64 wait_ns)
 {
     Result res;
-    if (!gdbServer.super.running || gdbServer.super.accept_filter == 0u)
+    if (!gdbServer.super.running || dbg_filter() == 0u)
     {
         out->state[1] = 2u;
         return;
     }
-    res = debuggerDisable(STOP_WAIT_NS);
-    gdbServer.super.accept_filter = 0u;
+    res = debuggerDisable(wait_ns); /* B1: accept_filter is not written; a failed stop leaves byte 111 at 2 */
     if (res != 0)
         fail(out, 1u, (int)res);
     else
@@ -226,21 +264,25 @@ static void disarm_debugger(PlatArmResult *out)
 
 int plat_disarm(unsigned bits, PlatArmResult *out)
 {
+    bool got;
     if (out == NULL || (bits & ~(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER)) != 0u)
         return PLAT_E_INVAL;
     memset(out, 0, sizeof *out);
-    if (!claim())
+    got = claim();
+    if (!got || menuIsOpen()) /* S2: no DISARM beside the menu's own Stop */
     {
         if (bits & PLAT_ARM_INPUT)
             fail(out, 0u, PLAT_E_BUSY);
         if (bits & PLAT_ARM_DEBUGGER)
             fail(out, 1u, PLAT_E_BUSY);
+        if (got)
+            release();
         return PLAT_OK;
     }
     if (bits & PLAT_ARM_INPUT)
-        disarm_input(out);
+        disarm_input(out, IR_STOP_WAIT_NS, true);
     if (bits & PLAT_ARM_DEBUGGER)
-        disarm_debugger(out);
+        disarm_debugger(out, STOP_WAIT_NS);
     release();
     return PLAT_OK;
 }
@@ -249,52 +291,57 @@ int plat_arm_state(uint8_t st[2])
 {
     if (st == NULL)
         return PLAT_E_INVAL;
-    st[0] = inputRedirectionEnabled ? (g_ir_filter != 0u ? 2u : 1u) : 0u;
-    st[1] = gdbServer.super.running ? (gdbServer.super.accept_filter != 0u ? 2u : 1u) : 0u;
+    st[0] = (uint8_t)arm_state_word(inputRedirectionEnabled ? 1 : 0, ir_filter());
+    st[1] = (uint8_t)arm_state_word(gdbServer.super.running ? 1 : 0, dbg_filter());
     return PLAT_OK;
 }
 
-/* PLAN 4.4: stop what the link started, before the sockets close and miniSocExit. Services on by hand stay as they are. The
- * busy word is taken for good, so no ARM starts a service after this (an ARM in flight is waited for at most one wait). */
+/* PLAN 4.4: stop what the link started, before the sockets close and miniSocExit. Services on by hand stay as they are.
+ * final (PreTerm, Rosalina's main thread): g_final is set first, so no ARM starts anything; one try for the busy word (an
+ * op in flight is not waited for), stop waits of about 200 ms (S4). Not final (the page's toggle-off, mcp_work): it waits
+ * up to 3 s for an op in flight, and the stops keep the menu's own waits. */
 void McpArm_DisarmAll(bool final)
 {
     PlatArmResult r;
-    u32 zero = 0u;
+    bool got = claim();
     int spins = 0;
-    while (!__atomic_compare_exchange_n(&g_busy, &zero, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    if (final)
+        __atomic_store_n(&g_final, 1u, __ATOMIC_SEQ_CST);
+    while (!got && !final && ++spins <= STOP_SPIN_MAX)
     {
-        zero = 0u;
-        if (++spins > 30) /* 3 s (PreTerm is bounded); then go on without the word */
-            break;
         svcSleepThread(100LL * 1000 * 1000);
+        got = claim();
     }
     memset(&r, 0, sizeof r);
-    disarm_input(&r);
-    disarm_debugger(&r);
-    if (!final)
+    disarm_input(&r, final ? FINAL_WAIT_NS : IR_STOP_WAIT_NS, false);
+    disarm_debugger(&r, final ? FINAL_WAIT_NS : STOP_WAIT_NS);
+    if (!final && got)
         release();
 }
 
-/* PLAN 2.5 (provisional, row H2): the input socket is bound to the console's address. When that changes, link-armed input is
- * restarted for the same peer. Runs on mcp_work, every pass; looks at most every TICK_MS. */
+/* PLAN 2.5 (provisional, row H2): the input socket is bound to the console's address. When the address changes (the same
+ * new one on two Ticks in a row, S3), link-armed input is restarted for the same peer. Runs on mcp_work, every pass; looks at
+ * most every TICK_MS. It can hold mcp_work up to about 15 s (the stop, then the start): job steps and stop_check wait (N10). */
 void McpArm_Tick(void)
 {
     u32 now = plat_now_ms();
-    u32 ip, filter;
+    u32 filter;
     PlatArmResult r;
     if ((s32)(now - g_next_tick_ms) < 0)
         return;
     g_next_tick_ms = now + TICK_MS;
-    filter = g_ir_filter;
+    filter = ir_filter();
     if (!inputRedirectionEnabled || filter == 0u || menuIsOpen())
+    {
+        arm_tick_reset(&g_tick);
         return;
-    ip = McpNet_Ip();
-    if (ip == 0u || ip == g_ir_ip)
-        return; /* no address now: wait for one */
+    }
+    if (!arm_tick(&g_tick, g_ir_ip, McpNet_Ip()))
+        return;
     if (!claim())
         return;
     memset(&r, 0, sizeof r);
-    if (ir_stop() == 0)
+    if (ir_stop(IR_STOP_WAIT_NS, true) == 0)
         arm_input(filter, &r);
     release();
 }
@@ -302,12 +349,15 @@ void McpArm_Tick(void)
 /* ---- the hunks' calls (P6, P7): addresses arrive in network order ---- */
 int McpArm_IrPacket(u32 from_net, u8 *buf, int len)
 {
-    return arm_ir_packet(g_ir_filter, ntohl(from_net), buf, len < 0 ? 0u : (size_t)len);
+    return arm_ir_packet(ir_filter(), ntohl(from_net), buf, len < 0 ? 0u : (size_t)len);
 }
 
-void McpArm_IrEnded(void)
+/* The input thread ends (P6, under the patch lock): the filter clears. 1 = the patches come off now (the thread ended on an
+ * error and the service was still on); the stub answers 0, which is stock Luma (N4). */
+int McpArm_IrEnded(bool failed, bool was_on)
 {
     __atomic_store_n(&g_ir_filter, 0u, __ATOMIC_SEQ_CST);
+    return (failed && was_on) ? 1 : 0;
 }
 
 int McpArm_AcceptPeer(u32 filter, u32 peer_net)
@@ -360,8 +410,11 @@ int McpArm_IrPacket(u32 from_net, u8 *buf, int len)
     return 1;
 }
 
-void McpArm_IrEnded(void)
+int McpArm_IrEnded(bool failed, bool was_on)
 {
+    (void)failed;
+    (void)was_on;
+    return 0; /* stock: no undo on an error exit */
 }
 
 int McpArm_AcceptPeer(u32 filter, u32 peer_net)

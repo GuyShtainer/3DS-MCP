@@ -153,7 +153,8 @@ void McpNet_StopLink(void)
 
 u32 McpNet_Ip(void)
 {
-    return g_soc ? (u32)socGethostid() : 0u;
+    u32 ip = g_soc ? (u32)socGethostid() : 0u;
+    return ip == 0xFFFFFFFFu ? 0u : ip; /* socGethostid answers -1 on a failed call: that is no address (S3) */
 }
 
 /* ---- plat.h: the socket calls (run on this thread, from session_pump) ---- */

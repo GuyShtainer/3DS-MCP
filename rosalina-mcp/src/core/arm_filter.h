@@ -20,4 +20,21 @@ int arm_accept(uint32_t filter_addr, uint32_t peer_addr);
  * dropped, as is one shorter than the specialButtons word; a kept one has the POWER and long POWER bits cleared in place. */
 int arm_ir_packet(uint32_t filter_addr, uint32_t from_addr, uint8_t *buf, size_t len);
 
+
+/* The reply state of one service (STATUS bytes 110 and 111, PROTOCOL 8.1): 0 off, 1 on by hand (no filter), 2 on by the link. */
+unsigned arm_state_word(int on, uint32_t filter_addr);
+/* Point a by-the-link filter at a new peer: one compare-exchange from the value read to peer, so a service that ended in
+ * between (its filter cleared) is not given a filter back (N3). 1 = re-pointed, 0 = the slot is 0 (by hand or off) or changed. */
+int arm_repoint(uint32_t *slot, uint32_t peer_addr);
+
+/* The Tick's address rule (S3). Addresses are what socGethostid returns (one byte order, used as is). 0 and 0xFFFFFFFF are no
+ * address (a failed call). A change counts only when the same new address is seen on two calls in a row. */
+#define ARM_ADDR_ERR 0xFFFFFFFFu
+typedef struct {
+    uint32_t cand; /* the new address seen once; 0 = none */
+} ArmTick;
+void arm_tick_reset(ArmTick *t);
+/* 1 = restart now: ip is a real address, differs from bound, and was the candidate on the call before. */
+int arm_tick(ArmTick *t, uint32_t bound_ip, uint32_t ip);
+
 #endif

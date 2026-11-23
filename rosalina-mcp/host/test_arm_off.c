@@ -2,6 +2,11 @@
  * M5-1: a build without MCP_ARM (the h1c, h1b and h1b-sense console sets) answers ARM and DISARM with UNSUPPORTED,
  * reports capability bit 3 clear, reads 0xFF in STATUS bytes 110 and 111, and holds no filter code. Built like
  * test_title_off.
+ *
+ * What this proves and what it does not (review N5): the CORE answers UNSUPPORTED when the platform says plat_has_arm() == 0
+ * (px.arm_enabled = 0, set at run time); -UMCP_ARM only leaves arm_filter.c out of the link. The bit-3 test below is true
+ * for any run, because only the glue (mcp_work.c) and the fake set that bit. So the console's off-build stubs in mcp_arm.c
+ * and bit 3 as the console sets it have no host check: they are read in review and by the console build (the sets compile).
  */
 #include <stdio.h>
 #include <string.h>

@@ -249,6 +249,15 @@ static void draw_page(PageLink link, bool paired)
     put(9, COLOR_WHITE, n);
     n = page_line_memory(freeb, McpMem_Floor(), c->low_memory != 0u, g_line, sizeof g_line);
     put(10, COLOR_WHITE, n);
+    if (link == PG_LOW_MEMORY) /* PLAN 4.4: the link ended by itself; what it armed stays on for the Mac, and the user is told */
+    {
+        uint8_t st[2] = { 0u, 0u };
+        (void)plat_arm_state(st);
+        n = page_line_lost(st[0], st[1], 0, g_line, sizeof g_line);
+        put(12, COLOR_WHITE, n);
+        n = page_line_lost(st[0], st[1], 1, g_line, sizeof g_line);
+        put(16, COLOR_WHITE, n);
+    }
     if (McpNet_BadSockets() != 0u)
         Draw_DrawFormattedString(10, ROW_Y(11), COLOR_WHITE, "not non-blocking, closed: %-6lu             ", McpNet_BadSockets());
 #ifdef MCP_DEBUG

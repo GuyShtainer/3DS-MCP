@@ -327,6 +327,12 @@ void McpWork_ThreadMain(void)
         McpArm_Tick();
         if (g_started && !g_stopping && !McpNet_Running()) /* the page turned the link off (or mcp_net ended on low memory) */
         {
+            if (McpMain_State(NULL) == MCP_LINK_LOW_MEMORY) /* PLAN 4.4 (Guy 2026-11-23): no disarm; the page says what stays on */
+            {
+                uint8_t st[2] = { 0u, 0u };
+                (void)plat_arm_state(st);
+                McpBoot_Log("link_lost_low_memory", (u32)st[0] | ((u32)st[1] << 4), false); /* bytes 110 and 111 as they stand */
+            }
             if (cmd_work_busy(&g_cmd))
             {
                 g_stopping = true; /* S1: a job is still running: its replies go nowhere (cmd_session_gone), it is stepped to its end */

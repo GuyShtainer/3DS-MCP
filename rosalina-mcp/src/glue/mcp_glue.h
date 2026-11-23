@@ -102,9 +102,10 @@ extern const char mcp_tag_probe_sense[]; /* T1 sense set: the SN-1 probes */
 
 /* ---- mcp_arm.c (M5-1; stubs without MCP_ARM) ---- */
 void McpArm_DisarmAll(bool final); /* PLAN 4.4: stop what the link armed; may wait (mcp_work, or Rosalina's main thread in PreTerm). final: no ARM after it */
+void McpArm_Init(void);            /* first thing in Mcp_Init: P6's patch lock */
 void McpArm_Tick(void);            /* mcp_work, every pass: restart link-armed input when the console's address changed */
 int McpArm_IrPacket(u32 from_net, u8 *buf, int len); /* patch P6: 1 to use the packet; the sender address is in network order */
-void McpArm_IrEnded(void);         /* patch P6: the input thread ends; the filter is cleared */
+int McpArm_IrEnded(bool failed, bool was_on); /* patch P6: the input thread ends; the filter is cleared; 1 = undo the patches (stub: 0, stock) */
 int McpArm_AcceptPeer(u32 filter, u32 peer_net); /* patch P7: 1 to keep the connection (filter in host order, peer in network order) */
 
 /* ---- mcp_page.c ---- */

@@ -162,6 +162,21 @@ size_t page_line_ports(uint32_t link_port, char *out, size_t cap)
     return finish(&w);
 }
 
+size_t page_line_lost(unsigned input_state, unsigned debugger_state, int row, char *out, size_t cap)
+{
+    W w;
+    int inp = (input_state == 2u), dbg = (debugger_state == 2u);
+    if (!begin(&w, out, cap)) {
+        return 0;
+    }
+    if ((inp || dbg) && row == 0) {
+        w_s(&w, inp && dbg ? "Link stopped; input + debugger still on for Mac" : inp ? "Link stopped; input still on for the Mac" : "Link stopped; debugger still on for the Mac");
+    } else if ((inp || dbg) && row == 1) {
+        w_s(&w, "Close the applet, A = link again, or stop in menu");
+    }
+    return finish(&w);
+}
+
 size_t page_line_onoff(const char *label, int on, char *out, size_t cap)
 {
     W w;

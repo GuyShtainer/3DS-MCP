@@ -503,6 +503,9 @@ static int parse_opts(int argc, char **argv, Opts *o)
             return -1;
         }
     }
+    if (o->arm == 0 && (o->arm_hand != 0u || o->arm_byte[0] >= 0 || o->arm_byte[1] >= 0)) {
+        return -1; /* N8: --arm-hand and --arm-byte-* need --arm; without it the bytes read 0xFF and a test would pass for the wrong reason */
+    }
     return (o->fmt < PIX_FORMATS) ? 0 : -1;
 }
 

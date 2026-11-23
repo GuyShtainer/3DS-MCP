@@ -1,8 +1,36 @@
+diff --git a/sysmodules/rosalina/include/input_redirection.h b/sysmodules/rosalina/include/input_redirection.h
+index ad80677..d188511 100644
+--- a/sysmodules/rosalina/include/input_redirection.h
++++ b/sysmodules/rosalina/include/input_redirection.h
+@@ -39,3 +39,9 @@ void inputRedirectionThreadMain(void);
+ Result InputRedirection_Disable(s64 timeout);
+ Result InputRedirection_DoOrUndoPatches(void);
+ 
++// Rosalina-MCP (source/mcp/glue/mcp_arm.c)
++int McpArm_IrPacket(u32 from_net, u8 *buf, int len);
++int McpArm_IrEnded(bool failed, bool was_on); // 1 = undo the patches now (the caller holds the patch lock)
++void InputRedirection_McpLockInit(void);
++void InputRedirection_McpLock(void);
++void InputRedirection_McpUnlock(void);
 diff --git a/sysmodules/rosalina/source/input_redirection.c b/sysmodules/rosalina/source/input_redirection.c
-index 60c1821..1ae3c3b 100644
+index 60c1821..5452796 100644
 --- a/sysmodules/rosalina/source/input_redirection.c
 +++ b/sysmodules/rosalina/source/input_redirection.c
-@@ -116,6 +116,7 @@ void inputRedirectionThreadMain(void)
+@@ -55,6 +55,13 @@ static u32 irData[] = { 0x80800081 }; // Default: C-Stick at the center, no butt
+ 
+ int inputRedirectionStartResult;
+ 
++// Rosalina-MCP: one lock around every toggle of the hid/ir patches that we make (the toggle is an XOR, two overlapping
++// callers leave the patches on with no thread). Never held across a join. The menu's own calls do not take it.
++static LightLock mcpPatchLock;
++void InputRedirection_McpLockInit(void) { LightLock_Init(&mcpPatchLock); }
++void InputRedirection_McpLock(void) { LightLock_Lock(&mcpPatchLock); }
++void InputRedirection_McpUnlock(void) { LightLock_Unlock(&mcpPatchLock); }
++
+ void inputRedirectionThreadMain(void)
+ {
+     Result res = 0;
+@@ -116,6 +123,7 @@ void inputRedirectionThreadMain(void)
  
      char buf[20];
      u32 oldSpecialButtons = 0, specialButtons = 0;
@@ -10,13 +38,15 @@ index 60c1821..1ae3c3b 100644
      while(inputRedirectionEnabled && !preTerminationRequested)
      {
          struct pollfd pfd;
-@@ -133,11 +134,18 @@ void inputRedirectionThreadMain(void)
+@@ -133,11 +141,20 @@ void inputRedirectionThreadMain(void)
          int pollres = socPoll(&pfd, 1, 10);
          if(pollres > 0 && (pfd.revents & POLLIN))
          {
 -            int n = socRecvfrom(sock, buf, 20, 0, NULL, 0);
 +            struct sockaddr_in mcpFrom; // Rosalina-MCP: who sent it (the peer filter of ARM)
 +            socklen_t mcpFromLen = sizeof(mcpFrom);
++            memset(&mcpFrom, 0, sizeof(mcpFrom));
++            // (minisoc sets mcpFromLen to the console's address length, 8 for IPv4: family, port, address)
 +            int n = socRecvfrom(sock, buf, 20, 0, (struct sockaddr *)&mcpFrom, &mcpFromLen);
              if(n < 0)
 +            {
@@ -25,12 +55,12 @@ index 60c1821..1ae3c3b 100644
 +            }
              else if(n < 12)
                  continue;
-+            if(!McpArm_IrPacket(mcpFrom.sin_addr.s_addr, (u8 *)buf, n))
++            if(mcpFromLen < 8 || !McpArm_IrPacket(mcpFrom.sin_addr.s_addr, (u8 *)buf, n))
 +                continue;
  
              memcpy(hidDataPhys, buf, 12);
              if(n >= 20)
-@@ -160,10 +168,17 @@ void inputRedirectionThreadMain(void)
+@@ -160,10 +177,18 @@ void inputRedirectionThreadMain(void)
              }
          }
          else if(pollres < -10000)
@@ -41,22 +71,35 @@ index 60c1821..1ae3c3b 100644
      }
  
 -    inputRedirectionEnabled = false;
-+    // Rosalina-MCP: take the "on" word with one exchange, so a Disable that ran first is not undone twice
++    // Rosalina-MCP: take the "on" word with one exchange under the patch lock, so a Disable that ran first is not undone twice
++    InputRedirection_McpLock();
 +    bool mcpWasOn = __atomic_exchange_n(&inputRedirectionEnabled, false, __ATOMIC_SEQ_CST);
-+    McpArm_IrEnded();
-+    if(mcpFailed && mcpWasOn)
-+        InputRedirection_DoOrUndoPatches(); // the thread ends on an error: the patches come off
++    if(McpArm_IrEnded(mcpFailed, mcpWasOn))
++        InputRedirection_DoOrUndoPatches(); // the thread ended on an error: the patches come off (the glue decides; stock does not)
++    InputRedirection_McpUnlock();
      struct linger linger;
      linger.l_onoff = 1;
      linger.l_linger = 0;
-diff --git a/sysmodules/rosalina/include/input_redirection.h b/sysmodules/rosalina/include/input_redirection.h
-index ad80677..815a221 100644
---- a/sysmodules/rosalina/include/input_redirection.h
-+++ b/sysmodules/rosalina/include/input_redirection.h
-@@ -39,3 +39,6 @@ void inputRedirectionThreadMain(void);
- Result InputRedirection_Disable(s64 timeout);
- Result InputRedirection_DoOrUndoPatches(void);
+@@ -419,14 +444,22 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
  
-+// Rosalina-MCP (source/mcp/glue/mcp_arm.c)
-+int McpArm_IrPacket(u32 from_net, u8 *buf, int len);
-+void McpArm_IrEnded(void);
+ Result InputRedirection_Disable(s64 timeout)
+ {
++    InputRedirection_McpLock(); // Rosalina-MCP: the test, the undo and the flag are one step against the thread's exit
+     if(!inputRedirectionEnabled)
++    {
++        InputRedirection_McpUnlock();
+         return 0;
++    }
+ 
+     Result res = InputRedirection_DoOrUndoPatches();
+     if(R_FAILED(res))
++    {
++        InputRedirection_McpUnlock();
+         return res;
++    }
+ 
+     inputRedirectionEnabled = false;
++    InputRedirection_McpUnlock(); // never held across the join
+     res = MyThread_Join(&inputRedirectionThread, timeout);
+     svcCloseHandle(inputRedirectionThreadStartedEvent);
+ 

@@ -299,6 +299,7 @@ static u32 run_selfcheck(void)
 
 void Mcp_Init(void)
 {
+    McpArm_Init(); /* before the inert test: the menu's Stop takes P6's patch lock whether or not MCP runs */
     g_inert = run_selfcheck();
     if (g_inert != 0u)
     {

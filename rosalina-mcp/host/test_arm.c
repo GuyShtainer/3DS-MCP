@@ -62,6 +62,34 @@ int main(void)
     expect(arm_ir_packet(a, b, buf, 20u) == 0 && memcmp(buf, ref, sizeof buf) == 0, "another sender: dropped, untouched");
     expect(arm_ir_packet(a, a, buf, 19u) == 0 && arm_ir_packet(a, a, buf, 0u) == 0 && memcmp(buf, ref, sizeof buf) == 0, "shorter than 20: dropped, untouched");
     expect(arm_ir_packet(a, a, NULL, 20u) == 0, "NULL buffer: dropped");
+    /* the reply state (B1: a service that is on and filtered reads 2 whatever a stop did to it; off reads 0 even with a stale filter) */
+    expect(arm_state_word(0, 0u) == 0u && arm_state_word(0, a) == 0u, "state: off is 0, a stale filter or not");
+    expect(arm_state_word(1, 0u) == 1u && arm_state_word(1, a) == 2u, "state: on by hand 1, on by the link 2");
+    /* the re-point (N3): only a non-zero slot, only from the value read */
+    {
+        uint32_t slot = a;
+        expect(arm_repoint(&slot, b) == 1 && slot == b, "repoint: a by-the-link slot follows the peer");
+        slot = 0u;
+        expect(arm_repoint(&slot, b) == 0 && slot == 0u, "repoint: a slot that ended (0) is not given a filter back");
+        slot = a;
+        expect(arm_repoint(&slot, 0u) == 0 && slot == a && arm_repoint(NULL, b) == 0, "repoint: peer 0 and NULL refused");
+    }
+    /* the Tick's address rule (S3) */
+    {
+        ArmTick t;
+        arm_tick_reset(&t);
+        expect(arm_tick(&t, a, a) == 0, "tick: the bound address is no change");
+        expect(arm_tick(&t, a, 0u) == 0 && arm_tick(&t, a, 0xFFFFFFFFu) == 0 && arm_tick(&t, a, 0xFFFFFFFFu) == 0, "tick: 0 and 0xFFFFFFFF are no address, even twice");
+        expect(arm_tick(&t, a, b) == 0, "tick: a new address once is not enough");
+        expect(arm_tick(&t, a, b) == 1, "tick: the same new address twice restarts");
+        expect(arm_tick(&t, a, b) == 0, "tick: the candidate is used up after a restart");
+        expect(arm_tick(&t, a, b) == 1, "tick: and counts again from two reads");
+        arm_tick_reset(&t);
+        expect(arm_tick(&t, a, b) == 0 && arm_tick(&t, a, 0xFFFFFFFFu) == 0 && arm_tick(&t, a, b) == 0, "tick: an error read between resets the count");
+        expect(arm_tick(&t, a, b) == 1, "tick: two clean reads after it");
+        expect(arm_tick(&t, a, 0x0A000030u) == 0 && arm_tick(&t, a, b) == 0 && arm_tick(&t, a, a) == 0 && arm_tick(&t, a, b) == 0, "tick: flapping addresses never restart, the bound one clears the count");
+        expect(arm_tick(NULL, a, b) == 0, "tick: NULL refused");
+    }
     printf("test_arm: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }
