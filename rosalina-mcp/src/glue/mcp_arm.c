@@ -59,6 +59,9 @@ static ArmTick g_tick;            /* mcp_work only */
 static u32 g_busy;                /* one ARM or DISARM at a time; the stop path sets it for good */
 static u32 g_final;               /* PreTerm has begun: plat_arm refuses (set whether or not g_busy could be taken) */
 static Handle g_ir_thread;        /* our own copy of the input thread's handle (S1): upstream's Join closes its handle on a timeout; mcp_work only */
+static MyThread *g_ir_mt;         /* upstream's MyThread of the input thread, kept to close its handle once it has ended (N-A); mcp_work only */
+static Handle g_dbg_copy[2];      /* our copies of the two debugger threads' handles (S-A): socket, debug; mcp_work only */
+static MyThread *g_dbg_mt[2];     /* upstream's MyThreads of the two debugger threads, kept as above (N3); mcp_work only */
 
 static u32 ir_filter(void)
 {
@@ -92,17 +95,31 @@ static void fail(PlatArmResult *out, unsigned i, int code)
     out->code[i] = (int32_t)code;
 }
 
+/* Closes upstream's own handle of a thread that has ended and nobody joined (a self-ended thread: no Disable ran). Only an
+ * ended thread is touched, so it is safe even if a start by hand has reused the MyThread meanwhile (it then lives: skipped). */
+static void thread_reap(MyThread *t)
+{
+    if (t != NULL && t->handle != 0 && svcWaitSynchronization(t->handle, 0) == 0)
+        (void)MyThread_Join(t, 0); /* signaled: closes the handle and zeroes it; the result is 0 */
+}
+
 /* ---- input ---- */
 /* S1: a new start never begins while the previous input thread lives (it shares one static stack and one MyThread). Our copy
  * of the thread handle is signaled once the thread has ended: then it is closed (N3). 0 = go on, else PLAT_E_BUSY. */
 static Result ir_old_thread_gone(void)
 {
     if (g_ir_thread == 0)
+    {
+        thread_reap(g_ir_mt); /* no copy was made (or already closed): an ended thread's own handle still goes (N-A) */
+        g_ir_mt = NULL;
         return 0;
+    }
     if (svcWaitSynchronization(g_ir_thread, 0) != 0)
         return (Result)PLAT_E_BUSY;
     svcCloseHandle(g_ir_thread);
     g_ir_thread = 0;
+    thread_reap(g_ir_mt); /* N-A: upstream's own handle of a thread that ended by itself */
+    g_ir_mt = NULL;
     return 0;
 }
 
@@ -121,6 +138,7 @@ static Result ir_run_thread(bool *timed_out)
     MyThread *t;
     g_ir_ip = McpNet_Ip();
     t = inputRedirectionCreateThread();
+    g_ir_mt = t;
     if (t == NULL || R_FAILED(svcDuplicateHandle(&g_ir_thread, t->handle)))
         g_ir_thread = 0; /* no copy: the S1 guard cannot see this thread (the old behavior) */
     res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, IR_START_WAIT_NS);
@@ -202,6 +220,37 @@ static void arm_input(uint32_t peer, PlatArmResult *out)
 }
 
 /* ---- debugger ---- */
+/* S-A: a new start never begins while one of the two previous debugger threads lives (the socket thread runs the finalizer
+ * after the count reaches 0, and the new threads would take its static stack). Both copies signaled: closed, and upstream's
+ * own handles of the ended threads with them (N3). 0 = go on, else PLAT_E_BUSY. */
+static Result dbg_old_threads_gone(void)
+{
+    unsigned i;
+    for (i = 0u; i < 2u; i++)
+        if (g_dbg_copy[i] != 0 && svcWaitSynchronization(g_dbg_copy[i], 0) != 0)
+            return (Result)PLAT_E_BUSY;
+    for (i = 0u; i < 2u; i++)
+    {
+        if (g_dbg_copy[i] != 0)
+            svcCloseHandle(g_dbg_copy[i]);
+        g_dbg_copy[i] = 0;
+        thread_reap(g_dbg_mt[i]);
+        g_dbg_mt[i] = NULL;
+    }
+    return 0;
+}
+
+/* The two create calls return the MyThreads (debugger.c's statics): keep them and duplicate both handles */
+static void dbg_keep_threads(void)
+{
+    unsigned i;
+    g_dbg_mt[0] = debuggerCreateSocketThread();
+    g_dbg_mt[1] = debuggerCreateDebugThread();
+    for (i = 0u; i < 2u; i++)
+        if (g_dbg_mt[i] == NULL || R_FAILED(svcDuplicateHandle(&g_dbg_copy[i], g_dbg_mt[i]->handle)))
+            g_dbg_copy[i] = 0; /* no copy: the guard cannot see this thread (the referenceCount test stays) */
+}
+
 static void arm_debugger(uint32_t peer, PlatArmResult *out)
 {
     Result res;
@@ -216,6 +265,12 @@ static void arm_debugger(uint32_t peer, PlatArmResult *out)
     {
         out->state[1] = 2u;
         (void)arm_repoint(&gdbServer.super.accept_filter, peer);
+        return;
+    }
+    res = dbg_old_threads_gone();
+    if (res != 0) /* S-A: an old thread still runs (it may be in the finalizer): nothing initialized or created */
+    {
+        fail(out, 1u, (int)res);
         return;
     }
     if (gdbServer.referenceCount != 0) /* S1: not running but a thread still holds the server (a stop that timed out) */
@@ -235,8 +290,7 @@ static void arm_debugger(uint32_t peer, PlatArmResult *out)
         handles[0] = gdbServer.super.started_event;
         handles[1] = gdbServer.super.shall_terminate_event;
         handles[2] = preTerminationEvent;
-        debuggerCreateSocketThread();
-        debuggerCreateDebugThread();
+        dbg_keep_threads();
         res = svcWaitSynchronizationN(&idx, handles, 3, false, DBG_START_WAIT_NS);
         if (res == 0)
             res = (idx == 0) ? gdbServer.super.init_result : (Result)PLAT_E_IO; /* N1: a wake by terminate or PreTerm is not a start */
@@ -394,6 +448,8 @@ void McpArm_Tick(void)
     stopped = ir_stop(IR_STOP_WAIT_NS, true);
     if (stopped == 0)
         arm_input(filter, &r);
+    else
+        g_ir_ip = McpNet_Ip(); /* N-B: a failed stop gives up on this address (one log line, not one per 4 s); the Mac's DISARM and ARM rebinds */
     /* N8: one line per restart: the stop's error, else the start's error, else 0 (H2-15's console-side proof) */
     McpBoot_Log("arm_tick_restart", stopped != 0 ? (u32)stopped : (r.state[0] == 3u ? (u32)r.code[0] : 0u), true);
     release();
