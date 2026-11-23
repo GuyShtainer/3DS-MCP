@@ -174,7 +174,7 @@ static int read_run(char *buf, size_t cap, size_t *len) {
 static void write_bad(const char *reason) {
 	char b[PEER_EV_LINE_MAX];
 	int n = peer_fmt_badrun(b, sizeof(b), now_tick(), reason);
-	FILE *fp = fopen(BAD_PATH, "wb");
+	FILE *fp = fopen(BAD_PATH, "ab");
 	if (fp != NULL) {
 		if (n > 0) {
 			(void)fputs(b, fp);
@@ -619,15 +619,15 @@ static int uds_find_and_connect(ctx_t *c, uds_t *u) {
 	}
 	while (!ok && (left = peer_scan_left_ms(now_tick(), c->t_begin, &c->run)) > 0 && !ended(c)) {
 		uint64_t t0 = now_tick();
-		if (!peer_may_block(t0, &c->run)) {   // S2: under 10 s to end_tick, no new blocking NWM call
-			ev_event(c, "scan_stopped", 0);
-			break;
-		}
 		udsNetworkScanInfo *nets = NULL;
 		size_t total = 0, k;
 		uint32_t used;
 		Result rc;
 		uint64_t t1 = 0;
+		if (!peer_may_block(t0, &c->run)) {   // S2: under 10 s to end_tick, no new blocking NWM call
+			ev_event(c, "scan_stopped", 0);
+			break;
+		}
 		tries++;
 		memset(tmp, 0, 0x4000);
 		rc = udsScanBeacons(tmp, 0x4000, &nets, &total, UDS_WLANCOMM, 0, NULL, false);
@@ -802,6 +802,7 @@ int peerctr_main(void) {
 	} else {
 		ev_event(&c, "start_missed", (uint32_t)tick_state);
 	}
+	c.state = "done";
 	finish(&c, tick_state);
 	if (c.fp != NULL) {
 		(void)fclose(c.fp);
