@@ -161,6 +161,8 @@ do_fetch() {
         if [ -d "$RM/src" ]; then
             grep -q "\"Rosalina-MCP $BUILD_NAME (modified Luma3DS $LUMA_TAG)\"" "$RM/src/glue/mcp_page.c" ||
                 die "menu title in src/glue/mcp_page.c does not match BUILD_NAME $BUILD_NAME and $LUMA_TAG"
+            grep -q "\"Rosalina-MCP $BUILD_NAME (Old 3DS test" "$RM/src/glue/mcp_main.c" ||
+                die "Old 3DS title in src/glue/mcp_main.c does not match BUILD_NAME $BUILD_NAME"
             mkdir -p "$UP/sysmodules/rosalina/source/mcp"
             cp -R "$RM/src/." "$UP/sysmodules/rosalina/source/mcp/"
         fi
