@@ -31,6 +31,7 @@
 #include "ini.h"
 #include "page.h"
 #include "fsseq.h"
+#include "cmd_fs.h"
 #include "netctl.h"
 #include "lists.h"
 
@@ -742,6 +743,10 @@ void McpMain_ServeRequests(void)
     }
     if ((r & MCP_REQ_FORGET) != 0u)
         McpBoot_Log("key_forget", (u32)McpPlat_KeyForget(), true);
+    if ((r & MCP_REQ_UPDATE_DISCARD) != 0u)
+        cmd_update_discard(McpWork_Cmd()); /* M6d: only the page's X sets it, and only while an update is ready */
+    if ((r & MCP_REQ_UPDATE_USE) != 0u)
+        cmd_update_use(McpWork_Cmd());     /* M6d: the swap; the next boot loads the new module */
     if ((r & MCP_REQ_DISABLE) != 0u)
     {
         McpMain_GetIni(&t);

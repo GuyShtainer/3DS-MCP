@@ -67,6 +67,7 @@ T_STREAM_START = 0x28
 T_STREAM_SET = 0x29
 T_STREAM_STOP = 0x2A
 T_FRAME = 0x2B
+T_SELF_UPDATE = 0x50
 T_SELF_REMOVE = 0x51
 T_SELFTEST = 0x60  # debug builds and the fake console only
 T_DATA = 0x70
@@ -725,6 +726,13 @@ def encode_write_begin(op_id: bytes, path: str, size: int, sha256: bytes) -> byt
     if len(sha256) != SHA256_LEN or size < 0:
         raise FrameError("FS_WRITE_BEGIN needs a size and a 32-byte SHA-256")
     return _op_id(op_id) + encode_path(path) + struct.pack("<Q", size) + sha256
+
+
+def encode_self_update(op_id: bytes, size: int, sha256: bytes) -> bytes:
+    """SELF_UPDATE (0x50): op id, u64 size, SHA-256 of the whole module file (no path: the console stages it by name)."""
+    if len(sha256) != SHA256_LEN or size < 0:
+        raise FrameError("SELF_UPDATE needs a size and a 32-byte SHA-256")
+    return _op_id(op_id) + struct.pack("<Q", size) + sha256
 
 
 def decode_write_begin_reply(payload: bytes) -> tuple[int, bytes]:

@@ -56,6 +56,17 @@ struct CmdPend;
 #define CMD_T_FS_HASH 0x38u
 #define CMD_T_FS_FREE 0x39u
 #define CMD_T_ABORT 0x72u /* PT_ABORT */
+#define CMD_T_SELF_UPDATE 0x50u /* M6d: stages the new module (PLAN 6.4); queued as an FS_WRITE_BEGIN of UPD_NEW with FsReq.selfup set */
+
+/* M6d (PLAN 6.4, PROTOCOL 0x50): the staged update. UPD_CXI is the module, UPD_NEW the staged file beside it. MCP_SIZE_CAP is
+ * SIZE_CAP of pins.env; build.sh passes it with -D (a host build takes the default, and a test holds the two equal). */
+#define UPD_CXI "/luma/sysmodules/rosalina.cxi"
+#define UPD_NEW "/luma/sysmodules/rosalina.cxi.new"
+#ifndef MCP_SIZE_CAP
+#define MCP_SIZE_CAP 204288u
+#endif
+#define UPD_MEDIA 0x200u  /* NCCH media unit */
+#define UPD_TINY 0xC00u   /* sizeof(Cxi) 0xA00 + 0x200: the loader refuses this size or less (firm.c:518); cxi.py TINY_LIMIT */
 
 #define FS_FLAG_RESUME 1u /* FS_WRITE_BEGIN */
 #define FS_FLAG_ALL 1u    /* GRANT_REVOKE */
@@ -107,6 +118,7 @@ typedef struct {
     uint64_t size;  /* FS_WRITE_BEGIN size; FS_READ offset */
     uint32_t len;   /* FS_READ length; FS_LIST start index */
     uint8_t sha[32];
+    uint8_t selfup; /* M6d: this FS_WRITE_BEGIN is a SELF_UPDATE (no policy check, never resumed, journal name SELF_UPDATE) */
     char a[PLAT_PATH_MAX + 1u];
     char b[PLAT_PATH_MAX + 1u];
 } FsReq;
@@ -129,6 +141,7 @@ typedef struct {
     Sha256Ctx hash;
     PlatFile f;
     int open;
+    uint8_t selfup; /* M6d: a staged update: a drop deletes the part file and keeps no slot */
     int drop;       /* the connection ended: the worker drops the transfer */
     int end_req;    /* write: FS_WRITE_END was accepted; read: unused */
     int abort;      /* ABORT was accepted */
@@ -189,6 +202,11 @@ typedef struct CmdFs {
     JournalReader jr;
     JournalLine jl;
     unsigned last_fail; /* the ERR code of the last write the card failed (for the glue's reply) */
+    /* M6d: the staged update, set only after the file was read back from the SD and passed (cmd_fs.c upd_verify) */
+    int upd_ready;
+    uint32_t upd_build;   /* the build number found in the file ("MCP-BUILD n"), 0 = not found */
+    uint64_t upd_size;
+    uint8_t upd_sha[32];
 } CmdFs;
 
 /* ---- the glue's calls ---
@@ -253,6 +271,15 @@ void cmd_fs_set_allow_write(struct CmdCtx *c, int on);
 void cmd_fs_undelivered(struct CmdCtx *c, struct CmdPend *p);
 void cmd_fs_job_tick(struct CmdCtx *c, struct CmdPend *p, int *finished);
 int cmd_fs_pump(struct CmdCtx *c);
+/* M6d. cmd_update_info: 1 and the build number and the first 4 SHA-256 bytes when a verified staged update waits (page, STATUS 113 and
+ * 114; takes plat_lock). cmd_update_use is the page's A (mcp_work): reads the staged file back once more and, only if it still passes,
+ * runs the module swap of PLAN 6.2a (journal `swap`, delete the old .bak, two renames, `done`). cmd_update_discard is X: deletes the
+ * staged file. cmd_update_stale runs at every link start, after the file recovery: a leftover .new is deleted (never offered), but only
+ * while the module itself is there. */
+int cmd_update_info(const struct CmdCtx *c, uint32_t *build, uint8_t sha4[4]);
+void cmd_update_use(struct CmdCtx *c);
+void cmd_update_discard(struct CmdCtx *c);
+void cmd_update_stale(void);
 void cmd_fs_abandon(struct CmdCtx *c); /* M2-2 S1: close every handle of the file layer (a stop with a job running) */
 
 #endif

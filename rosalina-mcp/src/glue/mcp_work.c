@@ -21,6 +21,7 @@
 #include "cmd_title.h"
 #include "journal.h"
 #include "fsseq.h"
+#include "cmd_fs.h"
 #include "lists.h"
 #include "rngfb.h"
 #include "autostart.h"
@@ -225,6 +226,7 @@ static bool start_link(bool from_page)
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
     (void)fsseq_recover(&g_journal, plat_clock_secs2000(), &rep); /* what it leaves undone it reports for the next start */
+    cmd_update_stale(); /* M6d: a .new left over is never offered: deleted (only while the module is there) */
     McpBoot_Log("recover", 0, false);
     if (!McpStream_WaitIdle()) /* S1: mcp_enc may still be in a pass of the last link: wiping under it would crash it */
     {

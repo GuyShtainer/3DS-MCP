@@ -328,6 +328,22 @@ static void page_a_exhaustive(void)
     expect(page_a_mode(NULL) == PAGE_A_ON, "page_a_mode NULL");
 }
 
+static void page_update_lines(void)
+{
+    char b[96];
+    const uint8_t sha[4] = {0x1a, 0x2b, 0x3c, 0x4d};
+    size_t n = page_line_update(266u, sha, 0, b, sizeof b);
+    line_is(b, n, "Update ready: mcp-266, sha 1a2b3c4d", "M6d row 0: build and the same eight digits the Mac prints");
+    n = page_line_update(0u, sha, 0, b, sizeof b);
+    line_is(b, n, "Update ready: mcp-?, sha 1a2b3c4d", "M6d row 0: no marker");
+    n = page_line_update(1u, sha, 1, b, sizeof b);
+    line_is(b, n, "A = use it from the next boot, X = discard", "M6d row 1");
+    n = page_line_update(1u, sha, 2, b, sizeof b);
+    line_is(b, n, "B: back", "M6d row 2");
+    expect(page_line_update(1u, NULL, 0, b, sizeof b) == 0u, "M6d: no hash, no line");
+    expect(page_line_update(1u, sha, 0, b, 8u) == 0u, "M6d: a buffer too small gives nothing");
+}
+
 int main(void)
 {
     netctl_release_timer();
@@ -337,6 +353,7 @@ int main(void)
     page_presets();
     page_folders();
     page_keys();
+    page_update_lines();
     page_a_exhaustive();
     if (g_failed != 0) {
         printf("test_page: %d of %d checks FAILED\n", g_failed, g_checks);

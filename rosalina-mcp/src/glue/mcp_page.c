@@ -31,6 +31,7 @@
 #include "session.h"
 #include "plat.h"
 #include "page.h"
+#include "cmd_fs.h"
 
 extern GDBServer gdbServer; /* menus/debugger.c */
 
@@ -215,6 +216,8 @@ static void draw_page(PageLink link, bool paired)
     int a_mode;
     PageKeyIn ka;
     size_t n;
+    u32 upd_build = 0;
+    u8 upd_sha[4];
     (void)code;
     memset(&li, 0, sizeof li);
     li.link = link;
@@ -228,6 +231,7 @@ static void draw_page(PageLink link, bool paired)
     ka.link = link;
     ka.enabled = g_ini.enabled;
     ka.link_running = McpMain_LinkRunning() ? 1 : 0;
+    ka.update_ready = cmd_update_info(c, &upd_build, upd_sha); /* M6d: only a file that passed the read-back is offered */
     a_mode = page_a_mode(&ka);
     Draw_Lock();
     Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
@@ -270,7 +274,8 @@ static void draw_page(PageLink link, bool paired)
     }
     for (u32 row = 0; row < 3u; row++)
     {
-        n = page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
+        n = ka.update_ready ? page_line_update(upd_build, upd_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
+                            : page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
         put(17u + row, COLOR_TITLE, n);
     }
     Draw_FlushFramebuffer();
@@ -361,7 +366,9 @@ static bool act(PageAct a, PageLink link)
             page_clear();
             break;
         case PA_BACK: return true;
-        default: break; /* PA_NONE, and the update answers (M6d has no update to answer yet) */
+        case PA_UPDATE_USE: McpMain_Request(MCP_REQ_UPDATE_USE); page_close(); return true; /* M6d: the keys are up before the menu closes (PLAN 8.1) */
+        case PA_UPDATE_DISCARD: McpMain_Request(MCP_REQ_UPDATE_DISCARD); page_close(); return true;
+        default: break; /* PA_NONE */
     }
     return false;
 }
@@ -375,6 +382,8 @@ void McpPage_Show(void)
     for (u32 waits = 0; waits < PAGE_MAX_WAITS && !menuShouldExit; waits++)
     {
         PageKeyIn ki;
+        u32 upd_build = 0;
+        u8 upd_sha[4];
         PageLink link = link_of(McpMain_State(NULL));
         bool paired;
         u32 pressed;
@@ -408,7 +417,7 @@ void McpPage_Show(void)
         McpMain_GetIni(&g_ini);
         ki.enabled = g_ini.enabled;
         ki.link_running = McpMain_LinkRunning() ? 1 : 0;
-        ki.update_ready = 0;
+        ki.update_ready = cmd_update_info(McpWork_Cmd(), &upd_build, upd_sha); /* M6d: only a file that passed the read-back */
         ki.folder_view = g_folders ? 1 : 0;
         if (act(page_key(&ki, pressed), link))
             break;

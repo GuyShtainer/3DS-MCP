@@ -80,6 +80,8 @@ bool McpMain_TakeHoldRequest(void);
 #define MCP_REQ_PRESET 4u   /* SELECT: the next preset, saved, applied to the running link */
 #define MCP_REQ_RESET 8u    /* A on a damaged mcp.ini: the shipped defaults and an empty grants.txt */
 #define MCP_REQ_FORGET 16u  /* Y: key.bin deleted, the RAM key cleared, every session closed */
+#define MCP_REQ_UPDATE_USE 32u     /* M6d, A with an update ready: the module swap of PLAN 6.2a (cmd_update_use) */
+#define MCP_REQ_UPDATE_DISCARD 64u /* M6d, X with an update ready: the staged file deleted (cmd_update_discard) */
 void McpMain_Request(u32 req);
 void McpMain_ServeRequests(void);  /* mcp_work, every pass */
 void McpMain_GetIni(McpIni *out);  /* a copy of the settings as last read or saved (the page's lines) */

@@ -249,7 +249,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * 111 u8  debugger, as 110                                                    nr 0xFF   M5-1 (plat_arm_state)
  *         (110 and 111 also settle a lost ARM / DISARM reply after OP_QUERY done ok, PROTOCOL.md 11)
  * 112 u8  granted folders 0..16            nr 0xFF                M6a
- * 113 u8  staged update 0 none, 1 waiting  nr 0xFF                M6d
+ * 113 u8  staged update 0 none, 1 waiting  nr 0xFF (no file layer)  M6d (cmd_update_info: only a file that passed the read-back)
  * 114 [4] staged SHA-256, first 4 bytes    all zero unless 113 is 1 (0xFF included)   M6d
  * 118 u8  stream 0 off, 1 running          nr 0xFF                M8b
  * 119 u8  encoder core, 3 or 1             nr 0xFF (thread not running)   M8b-2 fix (CmdCtx.enc_core, the glue's McpStream_Core)
