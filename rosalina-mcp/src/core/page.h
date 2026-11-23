@@ -51,7 +51,7 @@ typedef struct {
 /* WO-1 (WIRELESS-OFF.md 26.6): the radio text, wrapped to PAGE_COLS. Row 0 up to PAGE_RADIO_ROWS - 1; a row past the text is blank
  * (returns 0). The time left is written as N seconds under 2 min, minutes under 2 h, hours under 2 days, else days, rounded up. */
 #define PAGE_RADIO_ROWS 6
-#if MCP_RADIO
+#ifdef MCP_RADIO
 size_t page_line_radio(const PageLinkIn *in, int row, char *out, size_t cap);
 #endif
 

@@ -189,7 +189,7 @@ int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload)
     return cmd_s_accept(s, h, payload, JOB_OTHER, 0u, min);
 }
 
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* ---- WO-1: RADIO_OFF (WIRELESS-OFF.md 26.2.1; PROTOCOL.md 4). The state machine behind plat_radio_* is the plat's. ---- */
 
 /* The capability: set when the service is usable, cleared otherwise (link start, and the fake's tests). */
@@ -207,9 +207,12 @@ void cmd_radio_init(CmdCtx *c)
     }
 }
 
-/* A job is running or a job command has been taken: bulk_running (a transfer or install holds it), job.active, or an entry of a
- * job kind that is TAKEN or RUNNING. A merely QUEUED one is not counted: it runs first, and exec asks again (C2b). */
-static int radio_job_busy(const CmdCtx *c)
+/* A bulk job is running, queued or on its way out: bulk_running (a transfer or install holds it), job.active, or any entry of a
+ * job kind (JOB_WRITE to JOB_RECOVERY) in any state but free: QUEUED, RUNNING, REPLY, POST or TAKEN. A job queued ahead of the
+ * off runs first and could still be in its reply or post when the off is taken (B1, C2b); the radio's own entry is JOB_OTHER and
+ * does not count. The same function runs on accept (self NULL: every job entry is ahead) and again in exec (self = the radio's
+ * own entry: only entries that arrived before it are ahead; a job queued behind it is dropped by the park, like any NET_RELEASE). */
+static int radio_job_busy(const CmdCtx *c, const CmdPend *self)
 {
     unsigned i;
     int busy;
@@ -217,7 +220,7 @@ static int radio_job_busy(const CmdCtx *c)
     busy = (c->link.bulk_running != 0 || c->job.active != 0);
     for (i = 0; i < CMD_PEND_MAX; i++) {
         const CmdPend *p = &c->pend[i];
-        if ((p->state == PEND_TAKEN || p->state == PEND_RUNNING) && p->kind >= JOB_WRITE && p->kind <= JOB_RECOVERY) {
+        if (p->state != PEND_FREE && p->kind >= JOB_WRITE && p->kind <= JOB_RECOVERY && (self == NULL || (int32_t)(p->order - self->order) < 0)) {
             busy = 1;
         }
     }
@@ -225,21 +228,21 @@ static int radio_job_busy(const CmdCtx *c)
     return busy;
 }
 
-/* Accept checks 3 to 6, in order. 0 = go on, else the BUSY detail. Used on accept (network side) and again in exec (worker). */
-uint32_t cmd_radio_refusal(CmdCtx *c)
+/* Accept checks 3 to 6, in order. 0 = go on, else the BUSY detail. Used on accept (network side, self NULL) and again in exec (worker, self = its entry). */
+uint32_t cmd_radio_refusal(CmdCtx *c, const CmdPend *self)
 {
     PlatRadioState st;
     if (c == NULL) {
         return RADIO_BUSY_JOB;
     }
-    if (radio_job_busy(c)) {
+    if (radio_job_busy(c, self)) {
         return RADIO_BUSY_JOB;
     }
     memset(&st, 0, sizeof st);
     if (plat_radio_state(&st) == PLAT_OK && st.phase != RADIO_PH_IDLE) {
         return RADIO_BUSY_OFF; /* an off in force, a debug SELFTEST 4 included */
     }
-#if !MCP_RADIO_UNDER_LOCK
+#ifndef MCP_RADIO_UNDER_LOCK
     if (plat_radio_hand_on() != 0) {
         return RADIO_BUSY_HAND;
     }
@@ -274,7 +277,7 @@ int cmd_radio_off(Session *s, const ProtoHeader *h, const uint8_t *payload)
     if (secs < RADIO_SECONDS_MIN || secs > RADIO_SECONDS_MAX) {
         return reply_err(s, MCP_E_TOO_BIG, secs);
     }
-    why = cmd_radio_refusal(s->cmd);
+    why = cmd_radio_refusal(s->cmd, NULL);
     if (why != 0u) {
         return reply_err(s, MCP_E_BUSY, why);
     }
@@ -302,7 +305,7 @@ int cmd_exec_radio(CmdCtx *c, CmdPend *p)
     if (c == NULL || p == NULL) {
         return 0;
     }
-    why = cmd_radio_refusal(c);
+    why = cmd_radio_refusal(c, p);
     if (why != 0u) {
         cmd_pend_err(p, MCP_E_BUSY, why); /* byte 130 is not touched: nothing was tried */
         return 0;
@@ -356,7 +359,8 @@ int cmd_post_radio(CmdCtx *c, CmdPend *p)
     return (made != 0) ? 0 : -1;
 }
 
-/* Every worker pass: step the plat's machine, then write the `done` line the post owes once the plat has a verdict. */
+/* Every worker pass (only while the service runs): write the `done` line the post owes once the plat has a verdict. The plat's own
+ * machine is stepped by plat_radio_tick, called by the plat's work tick on every pass, started or not (S1), never from here. */
 void cmd_radio_tick(CmdCtx *c)
 {
     PlatRadioState st;
@@ -365,7 +369,6 @@ void cmd_radio_tick(CmdCtx *c)
     if (c == NULL) {
         return;
     }
-    plat_radio_tick();
     plat_lock();
     owed = (c->radio.pending_done != 0u);
     plat_unlock();

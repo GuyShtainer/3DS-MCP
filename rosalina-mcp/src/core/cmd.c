@@ -46,7 +46,7 @@ const char *cmd_name(uint8_t type)
         return "NET_RELEASE";
     case CMD_T_REBOOT:
         return "REBOOT";
-#if MCP_RADIO
+#ifdef MCP_RADIO
     case CMD_T_RADIO_OFF:
         return "RADIO_OFF";
 #endif
@@ -93,7 +93,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return cmd_keep_awake(s, h, payload);
     case CMD_T_NET_RELEASE:
         return cmd_net_release(s, h, payload);
-#if MCP_RADIO
+#ifdef MCP_RADIO
     case CMD_T_RADIO_OFF:
         return cmd_radio_off(s, h, payload);
 #endif
@@ -510,7 +510,7 @@ static void finish(CmdCtx *c, CmdPend *p)
             }
             cmd_fs_undelivered(c, p);
             cmd_title_undelivered(c, p);
-#if MCP_RADIO
+#ifdef MCP_RADIO
             cmd_radio_undelivered(c, p);
 #endif
             release_c(c, p);
@@ -533,7 +533,7 @@ static int exec(CmdCtx *c, CmdPend *p)
     case CMD_T_DISARM:
     case CMD_T_NET_RELEASE:
         return cmd_exec_link(c, p);
-#if MCP_RADIO
+#ifdef MCP_RADIO
     case CMD_T_RADIO_OFF:
         return cmd_exec_radio(c, p);
 #endif
@@ -596,7 +596,7 @@ static void run_post(CmdCtx *c, CmdPend *p)
     if (!p->delivered) { /* the Mac never heard OK: the link stays as it is */
         cmd_fs_undelivered(c, p);
         cmd_title_undelivered(c, p);
-#if MCP_RADIO
+#ifdef MCP_RADIO
         cmd_radio_undelivered(c, p);
 #endif
         if (c->journal != NULL && !p->nolog && NOT_DEFER(p)) {
@@ -610,7 +610,7 @@ static void run_post(CmdCtx *c, CmdPend *p)
         (void)cmd_post_title(c, p);
     } else if (p->type == CMD_T_NET_RELEASE) {
         (void)cmd_post_link(c, p);
-#if MCP_RADIO
+#ifdef MCP_RADIO
     } else if (p->type == CMD_T_RADIO_OFF) {
         (void)cmd_post_radio(c, p);
 #endif
@@ -647,7 +647,7 @@ int cmd_worker_step(CmdCtx *c)
     if (c == NULL) {
         return 0;
     }
-#if MCP_RADIO
+#ifdef MCP_RADIO
     cmd_radio_tick(c);
 #endif
     p = pick(c, PEND_POST, PEND_POST);

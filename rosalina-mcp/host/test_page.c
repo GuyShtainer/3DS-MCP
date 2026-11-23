@@ -312,7 +312,7 @@ static void page_a_exhaustive(void)
                         expect(a == PA_NONE, "A inert: nothing");
                         continue;
                     }
-#if MCP_RADIO
+#ifdef MCP_RADIO
                     if (l == PG_RADIO_OFF || l == PG_RADIO_RETRY) {
                         expect(a == PA_RADIO_ON && m == PAGE_A_RADIO, "A in the radio states turns the radio on, whatever else is set");
                         continue;
@@ -336,7 +336,7 @@ static void page_a_exhaustive(void)
     expect(page_a_mode(NULL) == PAGE_A_ON, "page_a_mode NULL");
 }
 
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* C9 (WO-1): the radio states. All rows of page_line_radio joined with single spaces, each row within PAGE_COLS. */
 static void radio_text(const PageLinkIn *in, char *all, size_t cap)
 {
@@ -438,7 +438,7 @@ int main(void)
     page_folders();
     page_keys();
     page_a_exhaustive();
-#if MCP_RADIO
+#ifdef MCP_RADIO
     page_radio();
 #endif
     if (g_failed != 0) {

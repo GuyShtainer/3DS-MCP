@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "../src/core/cmd_stream.h"
+#include "../src/core/cmd_fs.h"
 #include "../src/core/netctl.h"
 #include "plat_mem.h"
 #include "testmac.h"
@@ -50,7 +51,7 @@ static void world(int arm)
     cmd_init(&g_c, 1u, 0u, 1024u * 1024u, px.now_ms);
     g_c.journal = &g_j;
     g_c.auto_worker = 0;
-#if MCP_RADIO
+#ifdef MCP_RADIO
     cmd_radio_init(&g_c);
 #endif
     for (i = 0; i < NS; i++) {
@@ -81,10 +82,19 @@ static void ctl(void) /* session 0, control, fresh */
     expect(open_role(0, MCP_ROLE_CONTROL) == 0, "control session opens");
 }
 
+/* One pass of the console's work thread: the plat's own tick (called whether or not the service runs, S1), then the core's worker step. */
+static int step(void)
+{
+#ifdef MCP_RADIO
+    plat_radio_tick();
+#endif
+    return cmd_worker_step(&g_c);
+}
+
 static void work(void)
 {
     unsigned n;
-    for (n = 0; n < 200u && cmd_worker_step(&g_c) != 0; n++) {
+    for (n = 0; n < 200u && step() != 0; n++) {
     }
 }
 
@@ -170,7 +180,7 @@ static int status(void)
     return 1;
 }
 
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* ---- helpers of the off ---- */
 
 /* RADIO_OFF through accept and exec; the OK is delivered and the post is waiting. Returns the frame count. */
@@ -185,13 +195,13 @@ static int send_off(uint8_t seed, uint32_t secs, uint8_t id[16], int *closed)
 static void pass(unsigned ms)
 {
     px.now_ms += ms;
-    (void)cmd_worker_step(&g_c);
+    (void)step();
 }
 
 /* The off call: the post step, exactly one worker step (its tick runs first, so no pass is counted yet). */
 static void run_post(void)
 {
-    (void)cmd_worker_step(&g_c);
+    (void)step();
 }
 
 static void drain_off(void)
@@ -254,10 +264,8 @@ static void test_c1_bounds(void)
 static void test_c2_job(void)
 {
     uint8_t id[16];
-    uint8_t pl[20];
     int closed;
     int n;
-    unsigned code = 0;
     world(1);
     g_c.link.bulk_running = 1;
     n = send_off(1, 30u, id, &closed);
@@ -268,18 +276,107 @@ static void test_c2_job(void)
     n = send_off(2, 30u, id, &closed);
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D01u, "C2: job.active: BUSY 0x1D01");
     g_c.job.active = 0;
-    /* C2b: accepted, then a transfer that was queued ahead has begun by the time the worker gets to it */
-    ctl();
-    mkid(id, 3);
-    expect(mac_feed(&g_m[0], g_s[0].conn, CMD_T_RADIO_OFF, 0, pl, off_payload(pl, id, 30u)) == 0, "C2b: feed");
-    (void)session_pump(&g_s[0]);
-    g_c.link.bulk_running = 1; /* what a PUT ahead of it does when it starts */
+}
+
+/* ---- C2b (B1): a real write queued ahead of the off, or one in its reply, or one behind it. No flag is set by hand. ---- */
+static CmdFs g_fs;
+static uint8_t g_arena[512u * 1024u];
+
+static void world_fs(void)
+{
+    world(1);
+    plat_mem_mkdirs("/luma/mcp");
+    plat_mem_mkdirs("/3ds");
+    cmd_fs_init(&g_c, &g_fs, g_arena, sizeof g_arena, 1);
+    (void)cmd_fs_grants_load(&g_c);
+}
+
+/* FS_WRITE_BEGIN of a 100-byte file on the bulk session 1: fed and accepted (QUEUED), the worker not run. */
+static int write_queue(uint8_t seed)
+{
+    uint8_t pl[200];
+    uint8_t id[16];
+    const char *path = "/3ds/wo1.bin";
+    size_t n = 16u;
+    drop(1);
+    if (open_role(1, MCP_ROLE_BULK) != 0) {
+        return 0;
+    }
+    mkid(id, seed);
+    memcpy(pl, id, 16u);
+    wr_u16(pl + n, (uint16_t)strlen(path));
+    memcpy(pl + n + 2u, path, strlen(path));
+    n += 2u + strlen(path);
+    wr_u64(pl + n, 100u);
+    n += 8u;
+    memset(pl + n, 0x5A, 32u);
+    n += 32u;
+    if (mac_feed(&g_m[1], g_s[1].conn, CMD_T_FS_WRITE_BEGIN, 0, pl, n) != 0) {
+        return 0;
+    }
+    (void)session_pump(&g_s[1]);
+    return 1;
+}
+
+static unsigned pend_state_of(uint8_t type)
+{
+    unsigned i;
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        if (g_c.pend[i].state != PEND_FREE && g_c.pend[i].type == type) {
+            return g_c.pend[i].state;
+        }
+    }
+    return PEND_FREE;
+}
+
+static void test_c2b_real_jobs(void)
+{
+    uint8_t id[16];
+    uint8_t pl[20];
+    int closed;
+    int n;
+    unsigned k;
+    unsigned code = 0;
+    /* ahead, QUEUED: the write is accepted, nothing has run yet */
+    world_fs();
+    expect(write_queue(1) && pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_QUEUED, "C2b: a real FS_WRITE_BEGIN is queued");
+    n = send_off(2, 30u, id, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D01u && !closed, "C2b: a write queued ahead: BUSY 0x1D01");
+    expect(px.radio.note_writes == 0u && px.radio.off_calls == 0u && px.radio.note_present == 0, "C2b: no note, no off call");
+    /* ahead, in its REPLY: the worker has run it, the OK is waiting in the entry (the case bulk_running does not see) */
+    world_fs();
+    expect(write_queue(1), "C2b: write queued");
+    for (k = 0; k < 8u && pend_state_of(CMD_T_FS_WRITE_BEGIN) != PEND_REPLY; k++) {
+        (void)step();
+    }
+    expect(pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_REPLY && g_c.link.bulk_running == 0, "C2b: the write is in REPLY and bulk_running is not set yet");
+    n = send_off(3, 30u, id, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D01u, "C2b: a write in its reply: BUSY 0x1D01");
+    expect(px.radio.note_writes == 0u && px.radio.off_calls == 0u, "C2b: nothing written, nothing off");
+    /* the write finishes its way out: it is untouched, and then the off is accepted */
     work();
+    (void)collect(1, &closed); /* its OK goes out: the transfer opens */
+    work();
+    expect(g_fs.x.state == XS_OPEN, "C2b: the write was not disturbed: its transfer is open");
+    /* behind: the off is accepted first, the write queues behind it and does not stop it */
+    world_fs();
+    ctl();
+    mkid(id, 4);
+    expect(mac_feed(&g_m[0], g_s[0].conn, CMD_T_RADIO_OFF, 0, pl, off_payload(pl, id, 30u)) == 0, "C2b: feed the off");
+    (void)session_pump(&g_s[0]);
+    expect(write_queue(5) && pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_QUEUED && pend_state_of(CMD_T_RADIO_OFF) == PEND_QUEUED, "C2b: the write queues behind the off");
+    work(); /* the oldest first: the off runs, then the write; both replies wait for delivery */
     n = collect(0, &closed);
-    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D01u, "C2b: exec refuses BUSY 0x1D01");
-    expect(query_fresh(id, &code) == JOP_DONE_ERR && code == MCP_E_BUSY, "C2b: a `done` line with the error");
-    expect(px.radio.note_writes == 0u && px.radio.note_present == 0, "C2b: no note left");
-    g_c.link.bulk_running = 0;
+    expect(accept_ok(n, closed), "C2b: the off goes first: OK, a write behind it does not refuse it");
+    run_post();
+    expect(px.radio.off_calls == 1u && px.radio.note_present == 1, "C2b: the off call was made");
+    drop(1); /* the park closes every connection: the write behind it is dropped */
+    work();
+    expect(g_fs.x.state != XS_OPEN && pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_FREE, "C2b: the write behind is dropped by the park");
+    drain_off();
+    clean_end("C2b behind");
+    expect(query_fresh(id, &code) == JOP_DONE_OK, "C2b: the off's done line is ok");
+    drop(1);
 }
 
 static int glue_calls;
@@ -392,9 +489,10 @@ static void test_c6_stops_and_refusals(void)
     px.radio.svc_on[0] = 1;
     px.arm_cur[0] = 1u; /* by hand */
     n = send_off(2, 30u, id, &closed);
-#if MCP_RADIO_UNDER_LOCK
+#ifdef MCP_RADIO_UNDER_LOCK
     expect(accept_ok(n, closed) && g_f[0].p[4] == 0u, "C6: input on by hand with MCP_RADIO_UNDER_LOCK 1: accepted, checks 5 skipped");
     run_post();
+    expect(px.radio.off_calls == 1u, "C6 (N5): with MCP_RADIO_UNDER_LOCK 1 the off call is made where a hand-on would have refused");
     expect(px.arm_cur[0] == 1u, "C6: a hand-started service is left as it was");
     drain_off();
     clean_end("C6 under lock");
@@ -486,6 +584,7 @@ static void test_c8_status_whole_off(void)
     uint32_t got;
     world(1);
     px.radio.land_passes = 2u;
+    px.radio.assoc_ms = 8000u; /* the association is long: it must not be counted as off time (S3) */
     expect(status() && g_st[130] == 0u && g_st[131] == 0u && rd_u32(g_st + 132) == 0xFFFFFFFFu, "C8: before: none, 0, no length");
     for (k = 120u; k < 130u; k++) {
         expect(g_st[k] == 0xFFu, "C8: bytes 120 to 129 are the filler");
@@ -499,10 +598,24 @@ static void test_c8_status_whole_off(void)
     expect(g_st[130] == 1u && g_st[131] == 1u, "C8: end reason 1 (the timer), count 1");
     want = 20u * 1000u - px.radio.confirm_ms;
     got = rd_u32(g_st + 132);
-    expect(got + 1000u >= want && got <= want + 30000u, "C8: off_ms runs from the first off reading to the end (the on, the assoc): at least seconds * 1000 - the confirm delay");
+    expect(got + 1000u >= want && got <= want + 1000u, "C8: off_ms runs from the first off reading to the first on reading: seconds * 1000 - the confirm delay, within one pass (the 8 s of assoc are not in it)");
 }
 
-#if !MCP_RADIO_UNDER_LOCK /* with the lock held across the call, check 3c is skipped (WIRELESS-OFF.md 26.2.1) */
+#ifdef MCP_RADIO_UNDER_LOCK
+static void test_c13_lock(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    world(1);
+    px.radio.net_held = 1;
+    n = send_off(1, 20u, id, &closed);
+    run_post();
+    expect(accept_ok(n, closed) && px.radio.off_calls == 1u && px.radio.resume_calls == 0u, "C13 (N5): with MCP_RADIO_UNDER_LOCK 1 minisoc held after the park is allowed: the off call is made");
+    drain_off();
+    clean_end("C13 under lock");
+}
+#else /* with the lock held across the call, check 3c is skipped (WIRELESS-OFF.md 26.2.1) */
 static void test_c13_net_held(void)
 {
     uint8_t id[16];
@@ -583,6 +696,12 @@ static void test_c17_never_lands(void)
     px.radio.byte = 0u; /* our own off lands late */
     pass(1000u);
     expect(px.radio.on_calls == 2u && px.radio.late_off_calls == 1u, "C17: a fall in the settle: one more on call");
+    for (k = 0; k < 40u && px.radio.phase != RADIO_PH_SETTLE; k++) {
+        pass(1000u);
+    }
+    px.radio.byte = 0u; /* a second fall in the same off */
+    pass(1000u);
+    expect(px.radio.on_calls == 3u && px.radio.late_off_calls == 2u, "C17 (N1): a second fall in the settle makes its own on call");
     drain_off();
     clean_end("C17");
     expect(status() && g_st[130] == 4u && rd_u32(g_st + 132) == 0u, "C17: reason stays 4, off_ms 0 (never seen)");
@@ -601,7 +720,7 @@ static void test_c18_not_delivered(void)
     expect(mac_feed(&g_m[0], g_s[0].conn, CMD_T_RADIO_OFF, 0, pl, off_payload(pl, id, 30u)) == 0, "C18: feed");
     (void)session_pump(&g_s[0]);
     for (k = 0; k < 4u; k++) {
-        (void)cmd_worker_step(&g_c); /* begin, exec (the note is written), the OK waits in the entry */
+        (void)step(); /* begin, exec (the note is written), the OK waits in the entry */
     }
     expect(px.radio.note_writes == 1u && px.radio.note_present == 1, "C18: the note is on the card before the OK");
     drop(0); /* the connection ends before the OK went out */
@@ -621,7 +740,7 @@ static void test_c25_nosys(void)
     world(0); /* no arming: plat_arm_state answers NOSYS */
     px.radio.svc_on[0] = 1;
     n = send_off(1, 30u, id, &closed);
-#if MCP_RADIO_UNDER_LOCK
+#ifdef MCP_RADIO_UNDER_LOCK
     expect(accept_ok(n, closed), "C25: with MCP_RADIO_UNDER_LOCK 1 the check is skipped");
     run_post();
     drain_off();
@@ -667,6 +786,59 @@ static void test_c26_between_accept_and_exec(void)
     px.radio.selftest4 = 0;
 }
 
+/* S1: the service is stopped during the off, so no worker step runs; the plat's own tick still brings the radio back. */
+static void test_s1_service_stopped(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    unsigned k;
+    unsigned code = 0;
+    world(1);
+    px.radio.assoc_ms = 2000u;
+    n = send_off(1, 20u, id, &closed);
+    expect(accept_ok(n, closed), "S1: accepted");
+    run_post();
+    expect(px.radio.phase == RADIO_PH_OFF_PENDING && g_c.radio.pending_done == 1u, "S1: the off call is made, the done line is owed");
+    for (k = 0; k < 400u && px.radio.phase != RADIO_PH_IDLE; k++) { /* only the plat's tick: cmd_worker_step is never called */
+        px.now_ms += 1000u;
+        plat_radio_tick();
+    }
+    clean_end("S1 service stopped");
+    expect(px.radio.ncr_set == 0u && px.radio.on_calls == 1u && px.radio.end == RADIO_END_TIMER, "S1: the radio is on again by the timer with no worker step, the link resumed");
+    expect(g_c.radio.pending_done == 1u, "S1: the done line is still owed (the core writes it when the service runs)");
+    (void)step();
+    expect(g_c.radio.pending_done == 0u && query_fresh(id, &code) == JOP_DONE_OK, "S1: the service runs again: the done line is written");
+}
+
+/* N2: a fake reboot starts the radio's counters and bytes 130 to 132 over, and keeps the knobs. */
+static void test_n2_reboot(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    world(1);
+    px.radio.land_passes = 2u;
+    n = send_off(1, 10u, id, &closed);
+    run_post();
+    drain_off();
+    clean_end("N2 first off");
+    expect(accept_ok(n, closed) && px.radio.count == 1u && px.radio.off_ms_set == 1 && px.radio.end == RADIO_END_TIMER, "N2: one off done");
+    px_radio_reboot();
+    expect(px.radio.count == 0u && px.radio.off_ms_set == 0 && px.radio.end == 0u && px.radio.off_calls == 0u && px.radio.byte == 1u, "N2: a reboot with no off in force: counters and bytes start over");
+    expect(px.radio.land_passes == 2u, "N2: the knobs stay");
+    expect(status() && g_st[130] == 0u && g_st[131] == 0u && rd_u32(g_st + 132) == 0xFFFFFFFFu, "N2: STATUS reads this boot's: none, 0, no length");
+    n = send_off(2, 60u, id, &closed);
+    run_post();
+    px.radio.byte = 0u;
+    pass(1000u);
+    expect(accept_ok(n, closed) && px.radio.phase == RADIO_PH_OFF, "N2: an off is under way");
+    px_radio_reboot();
+    expect(px.radio.phase == RADIO_PH_IDLE && px.radio.byte == 1u && px.radio.ncr_set == 0u && px.radio.note_present == 0 && px.radio.end == RADIO_END_REBOOT,
+           "N2: a reboot during the off: the radio is on, the note gone, reason 5");
+    expect(status() && g_st[130] == 5u && g_st[131] == 0u, "N2: STATUS byte 130 = 5, count 0");
+}
+
 static void test_c23_netctl(void)
 {
     NetCtl n;
@@ -705,9 +877,10 @@ static void test_off_build(void)
 
 int main(void)
 {
-#if MCP_RADIO
+#ifdef MCP_RADIO
     test_c1_bounds();
     test_c2_job();
+    test_c2b_real_jobs();
     test_c3_in_force();
     test_c4_capability();
     test_c5_note_fail();
@@ -715,12 +888,16 @@ int main(void)
     test_c7_c15_journal_and_landing();
     test_c7_post_failures();
     test_c8_status_whole_off();
-#if !MCP_RADIO_UNDER_LOCK
+#ifndef MCP_RADIO_UNDER_LOCK
     test_c13_net_held();
+#else
+    test_c13_lock();
 #endif
     test_c16_menu();
     test_c17_never_lands();
     test_c18_not_delivered();
+    test_s1_service_stopped();
+    test_n2_reboot();
     test_c23_netctl();
     test_c25_nosys();
     test_c26_between_accept_and_exec();

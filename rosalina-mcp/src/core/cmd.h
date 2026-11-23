@@ -132,7 +132,7 @@ typedef struct BulkSend {
     Sha256Ctx sha;
 } BulkSend;
 
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* WO-1 (WIRELESS-OFF.md 26.2.1 3e): what the deferred `done` line needs after run_post has released the pending slot. */
 typedef struct {
     uint8_t pending_done;  /* 1 from the post until cmd_radio_tick has written the `done` line */
@@ -197,7 +197,7 @@ typedef struct CmdCtx {
      * teardown delay). NULL = UNSUPPORTED. Returns 0 (the core answers OK, no payload), PLAT_E_INVAL (TOO_BIG: the argument is
      * out of range), PLAT_E_NOSYS (UNSUPPORTED: not this selector) or another negative code (IO). Debug and host builds only. */
     int (*selftest_glue)(unsigned selector, uint32_t arg);
-#if MCP_RADIO
+#ifdef MCP_RADIO
     CmdRadio radio;
 #endif
     BulkSend bsend;
@@ -273,7 +273,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * From byte 72 on, an out-of-range value is read as nr plus an anomaly, never a violation (PROTOCOL.md 8.1, v3.3
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
-#if MCP_RADIO
+#ifdef MCP_RADIO
 #define CMD_STATUS_LEN 136u /* WO-1: 120..129 filler 0xFF (the sensors plan's), 130 end reason, 131 count, 132 off_ms */
 #else
 #define CMD_STATUS_LEN 120u
@@ -367,12 +367,12 @@ int cmd_journal_step(CmdCtx *c, const CmdPend *p, JournalStep step);
 void cmd_journal_done(CmdCtx *c, const CmdPend *p, unsigned code);
 void cmd_pend_ok(CmdPend *p, const uint8_t *reply, size_t len);
 void cmd_pend_err(CmdPend *p, unsigned code, uint32_t detail);
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* WO-1. RADIO_OFF (control, S): payload op_id(16), u32 seconds 10..1,209,600. Accept, exec, post, the undelivered hook and the
  * tick that writes the deferred `done` (cmd_link.c). cmd_radio_refusal: 0, or the BUSY detail (0x1D01, 0x1D02, 0x1D03, 0x1D05)
  * of accept checks 3 to 6; worker and network side both call it (it takes plat_lock itself). */
 int cmd_radio_off(Session *s, const ProtoHeader *h, const uint8_t *payload);
-uint32_t cmd_radio_refusal(CmdCtx *c);
+uint32_t cmd_radio_refusal(CmdCtx *c, const CmdPend *self);
 void cmd_radio_init(CmdCtx *c); /* sets or clears CMD_CAP_RADIO from plat_radio_state().usable; the glue calls it at link start */
 int cmd_exec_radio(CmdCtx *c, CmdPend *p);
 int cmd_post_radio(CmdCtx *c, CmdPend *p);

@@ -1,21 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Wireless off on request (WIRELESS-OFF.md section 26): the build switches and the constants the core, the page and the
- * tests share. MCP_RADIO is 0 unless the build names it: every console set leaves it 0 (WO-2 turns it on), the host build sets
- * it to 1. Everything radio-related in the core sits under `#if MCP_RADIO`, so a build with it 0 is byte for byte as before.
+ * tests share. MCP_RADIO is defined only when the build names it (-DMCP_RADIO, as for every other MCP_* switch): every console
+ * set leaves it out (WO-2 turns it on), the host build defines it. Everything radio-related in the core sits under
+ * `#ifdef MCP_RADIO`, so a build without it has no radio code change. (A few inert fields of page.h are not guarded; they
+ * do not move any size.)
  */
 #ifndef MCP_RADIO_H
 #define MCP_RADIO_H
 
 #include <stdint.h>
 
-#ifndef MCP_RADIO
-#define MCP_RADIO 0
-#endif
-/* 1 = something else (a tool that holds the network on purpose) is allowed to hold input or the debugger or minisoc during an off:
- * accept checks 5 and the "network still held" check of the post are then skipped. 0 = they refuse (the shipped value). */
-#ifndef MCP_RADIO_UNDER_LOCK
-#define MCP_RADIO_UNDER_LOCK 0
-#endif
+/* MCP_RADIO_UNDER_LOCK, when defined: something else (a tool that holds the network on purpose) is allowed to hold input or the debugger or minisoc during an off:
+ * accept checks 5 and the "network still held" check of the post are then skipped. Undefined = they refuse (the shipped value). */
 
 #define RADIO_SECONDS_MIN 10u
 #define RADIO_SECONDS_MAX 1209600u /* 14 days */

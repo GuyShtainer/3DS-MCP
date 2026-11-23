@@ -111,7 +111,7 @@ size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
     case PG_SKIPPED: w_s(&w, "skipped this boot"); break;
     case PG_PAUSED: w_s(&w, "paused after a failed start"); break;
     case PG_RELEASED: w_s(&w, "released for "); w_u(&w, in->minutes); w_s(&w, " min"); break;
-#if MCP_RADIO
+#ifdef MCP_RADIO
     case PG_RADIO_OFF: w_s(&w, in->radio_settle ? "wireless on again, link not back yet" : "wireless off by MCP"); break;
     case PG_RADIO_RETRY: w_s(&w, "wireless could not be turned on"); break;
 #endif
@@ -121,7 +121,7 @@ size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
 }
 
 /* ---- WO-1: the radio text (WIRELESS-OFF.md 26.6) ---- */
-#if MCP_RADIO
+#ifdef MCP_RADIO
 #define RADIO_TXT 256u
 
 static size_t tcat(char *d, size_t len, const char *s)
@@ -423,7 +423,7 @@ size_t page_line_keys(int a_mode, int row, char *out, size_t cap)
         w_s(&w, a_mode == PAGE_A_OFF ? "A: turn off        X: new code"
                 : a_mode == PAGE_A_START ? "A: start the link  X: new code"
                 : a_mode == PAGE_A_RESET ? "A: reset settings  X: new code"
-#if MCP_RADIO
+#ifdef MCP_RADIO
                 : a_mode == PAGE_A_RADIO ? "A: wireless on now X: new code"
                 : a_mode == PAGE_A_RADIO_WAIT ? "A: (wait)          X: new code"
 #endif
@@ -518,7 +518,7 @@ int page_a_mode(const PageKeyIn *in)
     if (in->link == PG_INI_DAMAGED) {
         return PAGE_A_RESET;
     }
-#if MCP_RADIO
+#ifdef MCP_RADIO
     if (in->link == PG_RADIO_OFF || in->link == PG_RADIO_RETRY) { /* before link_running: the link is parked on purpose */
         return in->radio_settle ? PAGE_A_RADIO_WAIT : PAGE_A_RADIO;
     }
@@ -543,7 +543,7 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
     }
     k = pressed & (PAGE_K_A | PAGE_K_X | PAGE_K_Y | PAGE_K_SELECT | PAGE_K_R | PAGE_K_B);
     if (k & PAGE_K_A) {
-#if MCP_RADIO
+#ifdef MCP_RADIO
         if (in->link == PG_RADIO_OFF || in->link == PG_RADIO_RETRY) { /* wins over the mode toggle and over an update (WO-1) */
             return in->radio_settle ? PA_NONE : PA_RADIO_ON;
         }

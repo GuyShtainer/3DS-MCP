@@ -43,7 +43,7 @@ static uint32_t timer_left(int on, uint32_t until_ms, uint32_t now, uint32_t max
     return (uint32_t)left;
 }
 
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* Bytes 130..135 (WO-1): meaningful only when the radio_off bit is set and the service is usable, else all 0xFF. t points at 130. */
 static void status_radio(const CmdCtx *c, uint8_t *t)
 {
@@ -72,7 +72,7 @@ static void status_tail(const CmdCtx *c, uint8_t *t)
     t[109 - 94] = c->delete_setting;
     memset(t + (114 - 94), 0, 4u); /* the staged SHA-256: all zero unless 113 is 1 */
     t[119 - 94] = (core == 1 || core == 3) ? (uint8_t)core : 0xFFu;
-#if MCP_RADIO
+#ifdef MCP_RADIO
     status_radio(c, t + (130 - 94)); /* 120..129 stay 0xFF: the sensors plan's bytes, sent as filler until that plan builds */
 #endif
 }
@@ -425,7 +425,7 @@ int cmd_selftest(Session *s, const ProtoHeader *h, const uint8_t *payload)
             return selftest_bulk(s, sel, secs);
         }
 #endif
-#if MCP_RADIO
+#ifdef MCP_RADIO
         if (sel == 4u) { /* a radio off in force owns the radio: SELFTEST 4 waits (PROTOCOL.md SELFTEST) */
             PlatRadioState rst;
             memset(&rst, 0, sizeof rst);

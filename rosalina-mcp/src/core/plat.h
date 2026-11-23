@@ -251,7 +251,7 @@ void plat_job_arena_give(uint8_t *p);
 
 /* ---- WO-1: wireless off on request (radio.h; WIRELESS-OFF.md 26.2). The state machine of 26.2.1 step 4 is the plat's (the glue's
  * tick, the host's fake); the core decides what to accept, writes the note, calls plat_radio_off and journals the end. ---- */
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* What the radio is doing and how the last off ended. Filled by plat_radio_state; reads never block. */
 typedef struct {
     uint8_t usable;      /* 0 when the service is unusable (nwm::EXT): the capability bit is then clear and bytes 130..135 read 0xFF */
@@ -265,6 +265,9 @@ typedef struct {
     uint32_t count;      /* STATUS 131: offs confirmed this boot */
     uint32_t left_s;     /* seconds left of the off, for the page (0 outside OFF_PENDING and OFF) */
 } PlatRadioState;
+/* Contract notes (N6): the radio plat calls are made with no plat_lock held (the lock is a LightLock and is not recursive);
+ * plat_radio_state is read from mcp_net too, so it never blocks; plat_radio_off resets `done` to PENDING; plat_radio_note_delete
+ * logs its own failure (the core ignores the result). */
 /* 1 when input or the debugger is on BY HAND (plat_arm_state word 1; word 2 does not count; PLAT_E_NOSYS counts as by hand). */
 int plat_radio_hand_on(void);
 /* 1 when a forced wireless connection is set (isConnectionForced). */
@@ -277,7 +280,9 @@ int plat_radio_note_delete(void); /* PLAT_OK also when there was none */
  * bit 1 debugger). Returns 1 when the off call was made; 0 when a post failure ended it (3a held, 3b park timeout, 3c network
  * held): the plat then has resumed the network and set `end`, `done` FAILED and `done_detail`, and the core deletes the note. */
 int plat_radio_off(uint32_t seconds, unsigned *disarm);
-/* One pass of the tick: reads the byte and moves the phase. Called by the core on every worker pass. */
+/* One pass of the tick: reads the byte and moves the phase. Called by the plat's own work tick on every pass, started or not (the
+ * core does not call it: the radio must come back on whatever happens to the service, WIRELESS-OFF.md W8). The host tests' pass()
+ * and the fake console's loop call it the same way. */
 void plat_radio_tick(void);
 int plat_radio_state(PlatRadioState *st); /* PLAT_OK */
 /* The page's A in PG_RADIO_OFF / PG_RADIO_RETRY: a request bit under plat_lock that the tick acts on. */

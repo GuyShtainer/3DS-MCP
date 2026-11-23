@@ -527,7 +527,7 @@ void px_fake_reset(void)
     px.now_ms = 1000u;
     px.ticks = 1000000u;
     px.rnd_state = 0x9E3779B97F4A7C15ull;
-#if MCP_RADIO
+#ifdef MCP_RADIO
     px.radio.byte = 1u;
 #endif
     /* top: RGB565, 400 lines (3D bit 5 clear, normal-2D bit 6 set), buffer 1 at VRAM+0; bottom: RGB565, 320 lines */
@@ -1043,11 +1043,39 @@ int plat_has_arm(void)
     return px.arm_enabled;
 }
 
-#if MCP_RADIO
+#ifdef MCP_RADIO
 /* ---- WO-1: the fake radio (see PxRadio in plat_posix.h; WIRELESS-OFF.md 26.2.1 step 4 in fake time) ---- */
 void px_radio_hand_on(void)
 {
     px.radio.byte = 1u;
+}
+
+/* A fake reboot (N2): bytes 130 to 132 are "this boot", so the machine and its counters start over. The knobs (what the fake
+ * answers) stay; the byte reads on again; an off that was under way ends as reason 5, and the boot's own recovery has turned the
+ * radio on and deleted the note. */
+void px_radio_reboot(void)
+{
+    PxRadio keep = px.radio;
+    int had = (keep.phase != RADIO_PH_IDLE) || keep.note_present;
+    PxRadio *r = &px.radio;
+    memset(r, 0, sizeof *r);
+    r->not_usable = keep.not_usable;
+    r->land_mode = keep.land_mode;
+    r->land_passes = keep.land_passes;
+    r->land_ms = keep.land_ms;
+    r->on_fail_calls = keep.on_fail_calls;
+    r->assoc_ms = keep.assoc_ms;
+    r->svc_on[0] = keep.svc_on[0];
+    r->svc_on[1] = keep.svc_on[1];
+    r->forced = keep.forced;
+    r->note_fail = keep.note_fail;
+    r->fail_disarm = keep.fail_disarm;
+    r->park_timeout = keep.park_timeout;
+    r->net_held = keep.net_held;
+    r->byte = 1u;
+    if (had) {
+        r->end = RADIO_END_REBOOT;
+    }
 }
 
 void px_radio_boot_with_note(void)
@@ -1150,12 +1178,14 @@ int plat_radio_off(uint32_t seconds, unsigned *disarm)
         radio_fail(RADIO_END_PARK, RADIO_IO_PARK);
         return 0;
     }
-    if (r->net_held && !MCP_RADIO_UNDER_LOCK) { /* 3c */
+#ifndef MCP_RADIO_UNDER_LOCK
+    if (r->net_held) { /* 3c (skipped when the lock is held across the call) */
         r->ncr_set = 0u;
         r->resume_calls++;
         radio_fail(RADIO_END_HELD, RADIO_IO_HELD);
         return 0;
     }
+#endif
     r->off_calls++; /* 3d: from here OFF_PENDING whatever the call returned */
     r->last_seconds = seconds;
     r->call_ms = plat_now_ms();
@@ -1200,12 +1230,8 @@ static void radio_to_on_confirm(PxRadio *r, uint8_t end)
 
 static void radio_end(PxRadio *r, uint32_t now)
 {
-    if (r->seen_off) {
-        r->off_ms_last = now - r->off_seen_ms;
-    } else {
-        r->off_ms_last = 0u;
-    }
-    r->off_ms_set = 1;
+    (void)now;
+    r->off_ms_set = 1; /* the length itself was latched at the first on reading (radio_enter_assoc) */
     r->end = r->pend_end;
     r->note_present = 0; /* the end deletes the note */
     r->ncr_set = 0u; /* McpNet_Resume(NCR_RADIO) */
@@ -1216,6 +1242,10 @@ static void radio_end(PxRadio *r, uint32_t now)
 
 static void radio_enter_assoc(PxRadio *r, uint32_t now)
 {
+    /* STATUS byte 132 (S3, WIRELESS-OFF.md 26.6, W9): the off's own length, from the first off reading to the first on reading. Every
+     * way into ASSOC (the on after the confirm, the retry, the hand-on edge) is a first on reading; the association time after it
+     * is not part of it. 0 when the off was never seen. */
+    r->off_ms_last = r->seen_off ? (uint32_t)(now - r->off_seen_ms) : 0u;
     r->phase = RADIO_PH_ASSOC;
     r->phase_ms = now;
 }
@@ -1225,6 +1255,8 @@ static void radio_pending(PxRadio *r, uint32_t now, uint32_t dt)
     if (r->land_mode == PX_LAND_PASSES && r->passes_since_call >= r->land_passes) {
         r->byte = 0u;
     } else if (r->land_mode == PX_LAND_AT_MENU_CLOSE && !px.menu_open) {
+        r->byte = 0u;
+    } else if (r->land_mode == PX_LAND_MS && (uint32_t)(now - r->call_ms) >= r->land_ms) {
         r->byte = 0u;
     }
     if (r->page_req) {
@@ -1304,7 +1336,7 @@ static void radio_assoc_settle(PxRadio *r, uint32_t now, uint32_t dt)
         }
         return;
     }
-    if (r->byte == 0u && !r->late_logged) { /* our own off landing late: one more on call */
+    if (r->byte == 0u) { /* our own off landing late: one more on call, on every fall (the log line is once: late_logged) */
         r->late_logged = 1u;
         r->late_off_calls++;
         radio_to_on_confirm(r, 0u);

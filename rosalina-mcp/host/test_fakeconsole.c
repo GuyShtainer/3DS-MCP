@@ -338,6 +338,134 @@ static void test_arm_switches(const char *bin)
     expect(len == CMD_STATUS_LEN && b110 == 255 && b111 == 255, "M5-1: no --arm: both read 0xFF");
 }
 
+#ifdef MCP_RADIO
+/* ---- WO-1 S4, S5, S6: the --radio switches, end to end. One RADIO_OFF of `secs` seconds on a fresh fake, then the reconnect after it. ---- */
+typedef struct {
+    int started;
+    uint8_t type;       /* the answer to RADIO_OFF: PT_OK or PT_ERR */
+    unsigned err;       /* PT_ERR: the code */
+    uint32_t detail;    /* PT_ERR: the detail */
+    int cut;            /* the connection was closed after the answer (an OK carries `post`) */
+    int back;           /* a new connection was made and STATUS read after the off */
+    uint8_t b130, b131;
+    uint32_t b132, boot;
+} RadioRun;
+
+static int status_bytes(PxSock s, MacSide *m, RadioRun *r)
+{
+    RFrame f;
+    static uint8_t buf[PROTO_MAX_FRAME];
+    if (send_frame(s, m, PT_STATUS, 0, NULL, 0) != 0 || recv_frame(s, m, buf, sizeof buf, &f) != 0 || f.h.type != PT_OK || f.h.len < 136u) {
+        return -1;
+    }
+    r->boot = rd_u32(f.p + 26);
+    r->b130 = f.p[130];
+    r->b131 = f.p[131];
+    r->b132 = rd_u32(f.p + 132);
+    return 0;
+}
+
+static void radio_run(const char *bin, const char *opts, uint32_t secs, RadioRun *r)
+{
+    unsigned port = 0;
+    char o[300];
+    FILE *p;
+    PxSock s;
+    MacSide m;
+    RFrame f;
+    int paired = 0;
+    uint8_t pl[20];
+    uint8_t b1[16];
+    unsigned k;
+    static uint8_t buf[PROTO_MAX_FRAME];
+    memset(r, 0, sizeof *r);
+    snprintf(o, sizeof o, "--radio --max-conns 4 %s", opts);
+    p = start(bin, o, &port);
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    r->started = 1;
+    s = px_connect(port);
+    mac_init(&m);
+    if (s == PX_NOSOCK || handshake(s, &m, &paired) != 0) {
+        (void)PCLOSE(p);
+        return;
+    }
+    memset(pl, 0, 16u);
+    wr_u32(pl, 7u);
+    wr_u32(pl + 8, 0x51525354u + secs);
+    wr_u32(pl + 12, 0xC0DE0001u);
+    wr_u32(pl + 16, secs);
+    if (send_frame(s, &m, CMD_T_RADIO_OFF, 0, pl, 20u) != 0 || recv_frame(s, &m, buf, sizeof buf, &f) != 0) {
+        px_close(s);
+        (void)PCLOSE(p);
+        return;
+    }
+    r->type = f.h.type;
+    if (f.h.type == PT_ERR && f.h.len == 6u) {
+        r->err = rd_u16(f.p);
+        r->detail = rd_u32(f.p + 2);
+        r->back = (status_bytes(s, &m, r) == 0); /* a refusal keeps the connection */
+        px_close(s);
+        (void)PCLOSE(p);
+        return;
+    }
+    if (px_wait_readable(s, 10000u) == 1) {
+        long n = px_sock_recv(s, b1, sizeof b1);
+        r->cut = (n <= 0);
+    }
+    px_close(s);
+    for (k = 0; k < 1500u && !r->back; k++) { /* up to 30 s: the listener is back only at the end of the off */
+        s = px_connect(port);
+        if (s != PX_NOSOCK) {
+            mac_init(&m);
+            if (handshake(s, &m, &paired) == 0 && status_bytes(s, &m, r) == 0) {
+                r->back = 1;
+            }
+            px_close(s);
+        }
+        if (!r->back) {
+            plat_sleep_ms(20u);
+        }
+    }
+    (void)PCLOSE(p);
+}
+
+static void test_radio_switches(const char *bin)
+{
+    RadioRun r, now;
+    radio_run(bin, "--fake-clock 10", 10u, &now);
+    expect(now.type == PT_OK && now.cut && now.back && now.b130 == 1u && now.b131 == 1u && now.b132 >= 9000u,
+           "S6: --radio alone: OK, the connection closes, the listener is back at the end: byte 130 = 1, 131 = 1, off_ms about the off");
+    expect(now.back && now.boot == 7u, "S5: the first connection that gets in already sees the end of the off (no connection during ON_CONFIRM, ASSOC or SETTLE)");
+    radio_run(bin, "--fake-clock 10 --radio-land late", 10u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 1u && r.b131 == 1u && r.b132 + 1000u <= now.b132, "S6: --radio-land late: the byte falls about 2 s after the call: a shorter off_ms than 'now'");
+    radio_run(bin, "--fake-clock 10 --radio-land never", 10u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 4u && r.b131 == 0u && r.b132 == 0u, "S6: --radio-land never: reason 4, no off confirmed, off_ms 0");
+    radio_run(bin, "--fake-clock 10 --radio-hand-on-after 3", 20u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 2u && r.b131 == 1u, "S6: --radio-hand-on-after 3: reason 2 (the user turned it on), the off was confirmed");
+    radio_run(bin, "--fake-clock 10 --radio-net-held", 10u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 7u && r.b131 == 0u, "S6: --radio-net-held: byte 130 = 7, nothing confirmed");
+    radio_run(bin, "--fake-clock 10 --radio-park-timeout", 10u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 8u && r.b131 == 0u, "S6: --radio-park-timeout: byte 130 = 8");
+    radio_run(bin, "--fake-clock 10 --radio-note-fail", 10u, &r);
+    expect(r.type == PT_ERR && r.err == MCP_E_IO && r.back && r.b130 == 9u, "S6: --radio-note-fail: ERR IO, the connection stays, byte 130 = 9");
+    radio_run(bin, "--fake-clock 10 --arm --radio-by-hand input", 10u, &r);
+    expect(r.type == PT_ERR && r.err == MCP_E_BUSY && r.detail == 0x1D03u, "S6: --radio-by-hand input: BUSY 0x1D03");
+    radio_run(bin, "--fake-clock 10 --arm --radio-by-hand debugger", 10u, &r);
+    expect(r.type == PT_ERR && r.err == MCP_E_BUSY && r.detail == 0x1D03u, "S6: --radio-by-hand debugger: BUSY 0x1D03");
+    radio_run(bin, "--fake-clock 10 --radio-forced", 10u, &r);
+    expect(r.type == PT_ERR && r.err == MCP_E_BUSY && r.detail == 0x1D05u, "S6: --radio-forced: BUSY 0x1D05");
+    radio_run(bin, "--fake-clock 10 --radio-reboot-after 3", 30u, &r);
+    expect(r.type == PT_OK && r.back && r.boot == 8u && r.b130 == 5u && r.b131 == 0u && r.b132 == 0xFFFFFFFFu, "S6/N2: --radio-reboot-after 3: boot count 8, reason 5, this boot's count 0 and no length");
+    radio_run(bin, "--fake-clock 10 --radio-on-fail 1", 10u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 1u && r.b132 >= 20000u, "S6: --radio-on-fail 1: the first on call fails, the retry brings it back 15 s later: a longer off_ms");
+    radio_run(bin, "--idle-s 1 --fake-clock 5", 10u, &r);
+    expect(r.type == PT_OK && r.back && r.b130 == 1u, "S4: an off longer than --idle-s: the fake is still there when the off ends");
+}
+#endif
+
 /* N5 and S5: several connections at once. Control and bulk side by side; a second control replaces the first. */
 static void test_many_connections(const char *bin)
 {
@@ -545,6 +673,9 @@ int main(int argc, char **argv)
     test_arm_switches(bin);
     test_many_connections(bin);
     test_fs_drop(bin);
+#ifdef MCP_RADIO
+    test_radio_switches(bin);
+#endif
 
     if (g_failed != 0) {
         printf("test_fakeconsole: %d FAILED of %lu checks\n", g_failed, g_checks);

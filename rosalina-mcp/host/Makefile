@@ -119,14 +119,14 @@ M1S1_LIBS += -lm
 # S2-1: the lossless coder; the shot core calls it only when built with MCP_LOSSLESS, so every target that links it defines that
 M1S1_CORE += ../src/core/lossless.c
 M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
-CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO=1
+CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO
 $(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
 $(BUILD)/test_radio: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_radio_lock: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
-	$(CC) $(CFLAGS) -DMCP_RADIO_UNDER_LOCK=1 -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -DMCP_RADIO_UNDER_LOCK -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_radio_off: test_radio.c $(M1S1_DEPS) | $(BUILD)
-	$(CC) $(CFLAGS) -UMCP_RADIO -DMCP_RADIO=0 -o $@ test_radio.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+	$(CC) $(CFLAGS) -UMCP_RADIO -o $@ test_radio.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_stream: test_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_shot_jpeg: test_shot_jpeg.c $(M1S1_DEPS) | $(BUILD)
