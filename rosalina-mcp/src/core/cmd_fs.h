@@ -207,6 +207,7 @@ typedef struct CmdFs {
     uint32_t upd_build;   /* the build number found in the file ("MCP-BUILD n"), 0 = not found */
     uint64_t upd_size;
     uint8_t upd_sha[32];
+    int upd_swap_open;    /* RAM only: a swap ended in E_IO and its `swap` line is still open; a new SELF_UPDATE is BUSY until the next link start (re-init) */
 } CmdFs;
 
 /* ---- the glue's calls ---

@@ -732,7 +732,7 @@ static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t 
     if (h->len != 16u + 8u + 32u) {
         return bad_frame(s, h);
     }
-    if (claim_req(fs) != 0) {
+    if (fs->upd_swap_open || claim_req(fs) != 0) { /* S1: an open `swap` line must meet recovery before a new .new exists */
         return refuse(s, MCP_E_BUSY, 0u);
     }
     copy_str(fs->req.a, sizeof fs->req.a, UPD_NEW);
@@ -2548,6 +2548,8 @@ void cmd_update_use(CmdCtx *c)
         plat_unlock();
     } else if (rc != FSSEQ_E_IO) { /* nothing was changed: close the op (E_IO: the recovery inside the call did) */
         (void)cmd_journal_step(c, &t, JSTEP_CANCEL);
+    } else {
+        fs->upd_swap_open = 1; /* S1: the `swap` line stays open until the next link start's recovery; no new stage meanwhile */
     }
 }
 

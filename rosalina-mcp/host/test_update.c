@@ -489,6 +489,37 @@ static void test_use_cut_every_step(void)
     expect(window == 1, "cut loop: the no-module window is one cut point wide");
 }
 
+/* S1: after an E_IO the swap line stays open; a new stage is BUSY (it would put a never-offered .new where recovery swaps it in)
+ * until the next link start re-inits the layer. */
+static void test_swap_io_error_blocks_new_stage(void)
+{
+    long n;
+    int hits = 0;
+    for (n = 0; n < 60; n++) {
+        world(1);
+        open_basic();
+        put_module();
+        mkimg(IMG, 20u);
+        expect(stage(IMG, g_sha) == 0u && offered(), "S1: staged");
+        plat_mem_fail_after(n);
+        cmd_update_use(&g_c);
+        plat_mem_power_back();
+        if (g_fs.upd_swap_open) {
+            hits++;
+            mkimg(IMG, 21u);
+            expect(upd_begin(BLK, IMG, g_sha) == MCP_E_BUSY, "S1: after an E_IO a new SELF_UPDATE begin is BUSY");
+            cmd_fs_attach(&g_c, &g_fs, 1u); /* the next link start */
+            expect(g_fs.upd_swap_open == 0, "S1: the re-init clears the flag");
+        }
+    }
+    expect(hits > 0, "S1: some cut point ended in E_IO");
+    world(1);
+    open_basic();
+    put_module();
+    mkimg(IMG, 22u);
+    expect(stage(IMG, g_sha) == 0u && !g_fs.upd_swap_open, "S1: a clean run leaves the flag clear");
+}
+
 static void test_stale_new_deleted(void)
 {
     world(1);
@@ -537,8 +568,9 @@ static void test_attach_at_link_start(void)
     expect(rc_of(go(CTL, CMD_T_GRANT_LIST, 0, NULL, 0u)) == 0u, "after cmd_fs_attach a file command answers OK");
     expect(g_fs.allow_write == 1 && g_fs.arena == NULL, "attach: allow_write from perm bit 0, no arena");
     g_fs.upd_ready = 1;
+    g_fs.upd_swap_open = 1;
     cmd_fs_attach(&g_c, &g_fs, 2u);
-    expect(g_fs.upd_ready == 0 && g_fs.allow_write == 0, "a second attach (the next link start) resets the RAM state");
+    expect(g_fs.upd_ready == 0 && g_fs.upd_swap_open == 0 && g_fs.allow_write == 0, "a second attach (the next link start) resets the RAM state");
 }
 
 int main(void)
@@ -553,6 +585,7 @@ int main(void)
     RUN(test_use_recheck_fails);
     RUN(test_use_refused_while_stage_open);
     RUN(test_use_cut_every_step);
+    RUN(test_swap_io_error_blocks_new_stage);
     RUN(test_stale_new_deleted);
     RUN(test_perm_off_and_roles);
     RUN(test_attach_at_link_start);
