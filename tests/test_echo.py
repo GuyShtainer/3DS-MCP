@@ -69,6 +69,32 @@ def test_the_fit_alone_reads_a_slope_the_clock_module_would_clamp():
     assert abs(b - 400e-6) < 1e-9 and abs(a - 7.0) < 1e-6
 
 
+# 4a: the baseline check (H2-GAPS 1.2); each arm of it fails the run alone
+def _phases_with_a_shifted_part(shifted_a: int) -> dict[str, list[echo.Sample]]:
+    """A, L and B on a clean 12 ms baseline, except that the first ``shifted_a`` presses of A are 10 ms late (a step the line cannot follow)."""
+    mk = lambda ph, n, t0, extra: [echo.Sample(ph, i, t0 + i * 400.0, 5e6 + t0 + i * 400.0 + 12.0 + extra(i)) for i in range(n)]  # noqa: E731
+    return {"A": mk("A", 30, 1000.0, lambda i: 10.0 if i < shifted_a else 0.0), "L": mk("L", 24, 20000.0, lambda i: 0.0),
+            "B": mk("B", 30, 40000.0, lambda i: 0.0)}  # fmt: skip
+
+
+def test_a_baseline_whose_a_and_b_medians_differ_is_unstable():
+    verdict = echo.judge(_phases_with_a_shifted_part(21))
+    assert (verdict.kind, verdict.code) == ("FAILED", "baseline_unstable"), verdict
+    assert abs(verdict.stats["A"]["median_ms"] - verdict.stats["B"]["median_ms"]) > echo.BASELINE_SHIFT_MS
+    assert echo.judge(_phases_with_a_shifted_part(0)).kind == "OK"  # the same data without the shift passes
+
+
+async def test_a_slower_b_phase_never_reads_ok(tmp_path):
+    # a whole-phase step is fitted as drift, so it ends clock_drift (or baseline_unstable), never an OK against a false baseline
+    report, _, _ = await scenario(tmp_path, edges={"phase_extra": {"B": 40.0}})
+    assert report.kind == "FAILED" and report.code in ("clock_drift", "baseline_unstable"), report
+
+
+async def test_a_scattered_baseline_is_unstable(tmp_path):
+    report, _, _ = await scenario(tmp_path, edges={"jitter_ms": 60.0})
+    assert (report.kind, report.code) == ("FAILED", "baseline_unstable"), report
+
+
 # 4
 async def test_a_dropped_press_an_extra_edge_and_a_replaced_log(tmp_path):
     lost, _, _ = await scenario(tmp_path, edges={"drop_press": 5})

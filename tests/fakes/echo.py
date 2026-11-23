@@ -1,7 +1,8 @@
 """Fakes for the echo-test driver (threeds_mcp/input/echo.py): a guard, an edges log and a load that share one fake clock.
 
 The fake console's clock is the guard's clock plus ``offset_ms`` and ``drift_ppm``; a press lands after ``latency_ms`` (plus
-``load_extra_ms`` while a load round is running), is rounded up to a 16.7 ms frame with a random phase, and then a 0 to 10 ms
+``load_extra_ms`` while a load round is running; ``phase_extra`` adds more per phase: A before the first round, L during a round,
+B after the last one; ``jitter_ms`` adds a uniform 0 to jitter each press), is rounded up to a 16.7 ms frame with a random phase, and then a 0 to 10 ms
 input poll. All randomness comes from the seeded ``random.Random`` given to the fakes."""
 
 from __future__ import annotations
@@ -107,18 +108,26 @@ class FakeEdges:
     def __init__(self, clock: FakeClock, guard: FakeGuard, load: FakeLoad, rng: random.Random, *, offset_ms: float = 5_000_000.0,
                  drift_ppm: float = 0.0, latency_ms: float = 12.0, load_extra_ms: float = 0.0, quantize: bool = True,
                  drop_press: int | None = None, extra_edge_after: int | None = None, replace_at_read: int | None = None,
-                 missing: str | None = None, missing_after_reads: int = 0) -> None:  # fmt: skip
+                 missing: str | None = None, missing_after_reads: int = 0, phase_extra: dict[str, float] | None = None,
+                 jitter_ms: float = 0.0) -> None:  # fmt: skip
         self.clock, self.guard, self.load, self.rng = clock, guard, load, rng
         self.offset_ms, self.drift_ppm, self.latency_ms, self.load_extra_ms = offset_ms, drift_ppm, latency_ms, load_extra_ms
         self.quantize, self.drop_press, self.extra_edge_after = quantize, drop_press, extra_edge_after
         self.replace_at_read, self.missing, self.missing_after_reads = replace_at_read, missing, missing_after_reads
+        self.phase_extra, self.jitter_ms = phase_extra or {}, jitter_ms
         self.reads = 0
         self._landed: dict[int, int] = {}  # play index -> landing ms (drawn once, so the file only grows)
         self._phase0 = rng.uniform(0.0, FRAME_MS)
 
+    def _phase(self, sent: float) -> str:
+        if not self.load.rounds or sent < self.load.rounds[0].first_ms:
+            return "A"
+        return "L" if self.load.active(sent) else "B"
+
     def _land(self, index: int, sent: float) -> int:
         if index not in self._landed:
-            lat = self.latency_ms + (self.load_extra_ms if self.load.active(sent) else 0.0)
+            lat = self.latency_ms + (self.load_extra_ms if self.load.active(sent) else 0.0) + self.phase_extra.get(self._phase(sent), 0.0)
+            lat += self.rng.uniform(0.0, self.jitter_ms) if self.jitter_ms else 0.0
             true = self.offset_ms + sent * (1.0 + self.drift_ppm * 1e-6) + lat
             if self.quantize:
                 frames = (true - self._phase0) // FRAME_MS + 1
