@@ -18,6 +18,7 @@ __pycache__/
 runs/
 state/
 console.toml
+build-record.json
 *.local.*
 
 # NEVER commit copyrighted or personal console data (bring your own)

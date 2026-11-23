@@ -235,7 +235,7 @@ ifeq ($(strip $(NO_SMDH)),)
 	export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 endif
 
-.PHONY: $(BUILD) clean all cia 3dsx
+.PHONY: $(BUILD) clean all cia 3dsx build-record
 
 all: $(BUILD)
 
@@ -301,6 +301,19 @@ $(OUTPUT).cia: $(BUILD) $(BUILD)/banner.bnr
 
 $(BUILD)/banner.bnr: $(BANNER_IMAGE) $(BANNER_AUDIO) | $(BUILD)
 	@$(BANNERTOOL) makebanner -i $(BANNER_IMAGE) -a $(BANNER_AUDIO) -o $@
+
+# KIT-PLAN R10.1: write build-record.json at the repo root (git-ignored): the commit, whether tracked files were dirty, the ELF's
+# build id (the g_build_id text in build/build_id.c), the SHA-256 of the .3dsx and the ELF's path. n3ds_3dsx_run reads it.
+# Run it right after `make`.
+build-record: 3dsx
+	@root=$$(git -C $(CURDIR) rev-parse --show-toplevel) && \
+	commit=$$(git -C $(CURDIR) rev-parse HEAD) && \
+	if [ -n "$$(git -C $(CURDIR) status --porcelain --untracked-files=no)" ]; then dirty=true; else dirty=false; fi && \
+	id=$$(sed -n 's/.*g_build_id\[\] = "\([^"]*\)".*/\1/p' $(BUILD)/build_id.c) && \
+	sha=$$(shasum -a 256 $(OUTPUT).3dsx | cut -d' ' -f1) && \
+	elf=$$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' $(OUTPUT).elf "$$root") && \
+	printf '{"commit": "%s", "dirty": %s, "build_id": "%s", "sha256": "%s", "elf": "%s"}\n' "$$commit" "$$dirty" "$$id" "$$sha" "$$elf" > "$$root/build-record.json" && \
+	echo wrote ... build-record.json
 
 clean:
 	@echo clean ...

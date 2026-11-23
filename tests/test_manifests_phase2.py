@@ -47,7 +47,7 @@ def test_all_new_fields_parse() -> None:
 
 def test_widening_fields_gain_exactly_the_four_named() -> None:
     assert {"save_size", "kill_safe", "backup", "transient", "optional_saves", "save_copy_kib"} <= set(WIDENING_FIELDS)
-    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe"}  # `probe` is in the snapshot only when the manifest has one
+    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo"}  # `probe` is in the snapshot only when the manifest has one
 
 
 @pytest.mark.parametrize(

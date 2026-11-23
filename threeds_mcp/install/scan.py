@@ -1,0 +1,303 @@
+"""C10: only reviewed code goes to the console (KIT-PLAN R10). The build-record check and the scan of the ELF.
+
+``load_record`` and ``check_tracked`` (R10.1) prove the binary was built from a clean, committed tree of a manifest project:
+the project's build wrote ``<repo>/build-record.json`` (``{commit, dirty, build_id, sha256, elf}``), ``git`` knows the commit
+and a branch holds it. ``vet`` then (R10.2) checks the binary's SHA-256 equals the record's, that the ELF the record names
+carries the recorded build id, and scans that ELF. ``scan_elf`` lists a fixed set of hits: service names (NUL-terminated
+strings in the data sections), ``svc`` instructions of four kernel calls (ARM and Thumb encodings in executable sections),
+and NAND archive ids as literal words. ``scan_cia_services`` lists the same service names from a ``.cia``'s exheader.
+``approve`` asks the human at the guard window: any hit needs a yes, which the agent can never give.
+
+The scan is a heuristic of names and instructions. A clean scan is not a proof of safety; its job is to make the reach of
+the code visible to Guy. Known limits, kept visible: a name built at run time, an ``svc`` reached through a table, or a NAND id
+computed in code is not found; a literal that only looks like one of the patterns is a false hit (shown, not hidden); the
+NAND id is looked for as a 4-aligned literal word anywhere in the loaded sections, not only "next to a call" of
+``FSUSER_OpenArchive`` (that adjacency needs the symbol table of a non-stripped ELF; see KIT-K4A-NOTES).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import struct
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from threeds_mcp.install.cia import CiaError, parse_cia, read_regular
+from threeds_mcp.manifests.elf import MAX_ELF_BYTES, ElfError, _Section, _read_header, _read_sections, parse_elf  # noqa: PLC2701
+
+# R10.3: the existing n3ds_title_install joins the scan only after H3, in its own small commit (like R1.1's flip).
+C10_ON_TITLE_INSTALL: Final = False
+
+RECORD_NAME: Final = "build-record.json"
+MAX_RECORD_BYTES: Final = 64 * 1024
+GIT_TIMEOUT_S: Final = 20.0
+SCAN_NOTE: Final = "found by a scan of names and instructions; a clean scan is not a proof"
+
+SERVICE_NAMES: Final[tuple[str, ...]] = ("am:net", "am:sys", "am:u", "cfg:s", "cfg:nor", "ptm:sysm", "ptm:s", "fs:LDR", "ps:ps")
+SERVICE_PREFIXES: Final[tuple[str, ...]] = ("pxi:",)
+MAX_PREFIXED_NAME: Final = 32  # a ``pxi:`` string longer than this is shown cut
+SVC_NAMES: Final[dict[int, str]] = {0x7B: "svcBackdoor", 0x7C: "svcKernelSetState", 0x71: "svcMapProcessMemory", 0x70: "svcControlProcessMemory"}
+NAND_IDS: Final[dict[int, str]] = {0x1234567D: "NAND RW archive id", 0x1234567E: "NAND RO archive id", 0x1234567F: "NAND RO write archive id"}
+
+SHT_NOTE: Final = 7
+SHT_NOBITS: Final = 8
+SHF_EXEC: Final = 4
+SHF_ALLOC: Final = 2
+_HEX = re.compile(r"[0-9a-f]+")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class Untracked(Exception):
+    """The binary is not vouched for by a clean tracked build record (REFUSED ``c10_untracked``); the text says which part failed."""
+
+
+@dataclass(frozen=True)
+class BuildRecord:
+    """What a project's build wrote: the commit, whether the tree was dirty, the ELF's build id, the output's SHA-256 and the ELF's path (relative to the repo)."""
+
+    commit: str
+    dirty: bool
+    build_id: str
+    sha256: str
+    elf: str
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One thing the scan found: ``kind`` is ``service``, ``svc`` or ``nand``; ``where`` is the first place; ``count`` how many."""
+
+    kind: str
+    name: str
+    where: str
+    count: int = 1
+
+    def text(self) -> str:
+        return f"{self.kind} {self.name}" + (f" (x{self.count})" if self.count > 1 else "") + f" at {self.where}"
+
+
+@dataclass(frozen=True)
+class Vetted:
+    """A binary that passed R10.1 and the hash checks: its bytes, its record and the scan's hits."""
+
+    data: bytes
+    record: BuildRecord
+    hits: tuple[Hit, ...]
+
+
+# ---------------------------------------------------------------------------------------------------- R10.1: the build record
+def load_record(repo: Path) -> BuildRecord:
+    """Read ``<repo>/build-record.json`` (a regular file, no symlink, at most 64 KiB). Raises :class:`Untracked`."""
+    path = Path(repo) / RECORD_NAME
+    try:
+        raw = read_regular(path, MAX_RECORD_BYTES)
+    except (OSError, ValueError, CiaError) as exc:
+        raise Untracked(f"the project has no readable {RECORD_NAME} ({exc})") from exc
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise Untracked(f"{RECORD_NAME} is not JSON") from exc
+    if not isinstance(doc, dict):
+        raise Untracked(f"{RECORD_NAME} is not an object")
+    commit, dirty, build_id, sha, elf = (doc.get(k) for k in ("commit", "dirty", "build_id", "sha256", "elf"))
+    if not (isinstance(commit, str) and 7 <= len(commit) <= 64 and _HEX.fullmatch(commit)):
+        raise Untracked(f"{RECORD_NAME}: commit is not a hex commit id")
+    if not isinstance(dirty, bool):
+        raise Untracked(f"{RECORD_NAME}: dirty is not true or false")
+    if not (isinstance(build_id, str) and 1 <= len(build_id) <= 128 and all(0x20 <= ord(c) < 0x7F for c in build_id)):
+        raise Untracked(f"{RECORD_NAME}: build_id is missing or not printable")
+    if not (isinstance(sha, str) and _SHA256.fullmatch(sha)):
+        raise Untracked(f"{RECORD_NAME}: sha256 is not 64 lower-case hex digits")
+    if not (isinstance(elf, str) and 1 <= len(elf) <= 256 and "\0" not in elf):
+        raise Untracked(f"{RECORD_NAME}: elf is missing")
+    return BuildRecord(commit, dirty, build_id, sha, elf)
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=GIT_TIMEOUT_S, check=False)
+
+
+def check_tracked(record: BuildRecord, repo: Path, *, git: Callable[..., subprocess.CompletedProcess[bytes]] = _git) -> None:
+    """R10.1: a dirty build is refused; ``git cat-file -e <commit>`` must succeed and ``git branch --contains <commit>`` must not be empty."""
+    if record.dirty:
+        raise Untracked("the build record says the tree was dirty when it was built")
+    try:
+        known = git(Path(repo), "cat-file", "-e", f"{record.commit}^{{commit}}")
+        held = git(Path(repo), "branch", "--contains", record.commit)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Untracked(f"git could not be asked about commit {record.commit[:12]} ({type(exc).__name__})") from exc
+    if known.returncode != 0:
+        raise Untracked(f"git does not know commit {record.commit[:12]}")
+    if held.returncode != 0 or not held.stdout.strip():
+        raise Untracked(f"no branch holds commit {record.commit[:12]}")
+
+
+def record_elf(record: BuildRecord, repo: Path) -> bytes:
+    """The bytes of the ELF the record names. It must lie inside the repo (no ``..``, no symlink out) and be a regular file."""
+    root = Path(repo).resolve()
+    path = (root / record.elf).resolve()
+    if root != path and root not in path.parents:
+        raise Untracked("the build record names an ELF outside the project's folder")
+    try:
+        return read_regular(path, MAX_ELF_BYTES)
+    except (OSError, ValueError, CiaError) as exc:
+        raise Untracked(f"the ELF the build record names cannot be read ({exc})") from exc
+
+
+def elf_build_id(elf: bytes) -> str | None:
+    """The ELF's build id: ``.note.gnu.build-id`` as lower-case hex, else the text of its ``g_build_id`` symbol (the test app's), else None."""
+    try:
+        shoff, shnum, shstrndx = _read_header(elf)
+        _raw, sections = _read_sections(elf, shoff, shnum, shstrndx)
+    except (ElfError, struct.error, IndexError, OverflowError):
+        return None
+    for sec in sections:
+        if sec.name == ".note.gnu.build-id" and sec.kind == SHT_NOTE and 16 <= sec.size <= 4096 and sec.offset + sec.size <= len(elf):
+            note = elf[sec.offset : sec.offset + sec.size]
+            namesz, descsz, _kind = struct.unpack_from("<III", note, 0)
+            start = 12 + (namesz + 3) // 4 * 4
+            if start + descsz <= len(note) and descsz:
+                return note[start : start + descsz].hex()
+    try:
+        return parse_elf(elf).text("g_build_id")
+    except ElfError:
+        return None
+
+
+# ---------------------------------------------------------------------------------------------------- R10.2: the scan
+def _bounded(elf: bytes, sec: _Section) -> bytes:
+    if sec.kind == SHT_NOBITS or sec.offset > len(elf) or sec.size > len(elf) - sec.offset:
+        return b""
+    return elf[sec.offset : sec.offset + sec.size]
+
+
+def scan_elf(elf: bytes) -> list[Hit]:
+    """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one."""
+    if len(elf) > MAX_ELF_BYTES:
+        raise ElfError("ELF is too large to scan")
+    shoff, shnum, shstrndx = _read_header(elf)
+    _raw, sections = _read_sections(elf, shoff, shnum, shstrndx)
+    found: dict[tuple[str, str], list[Any]] = {}  # (kind, name) -> [first where, count]
+
+    def add(kind: str, name: str, sec: _Section, offset: int) -> None:
+        entry = found.setdefault((kind, name), [f"{sec.name}+{offset:#x}", 0])
+        entry[1] += 1
+
+    for sec in sections:
+        if not sec.flags & SHF_ALLOC or sec.kind == SHT_NOBITS:
+            continue
+        body = _bounded(elf, sec)
+        if sec.flags & SHF_EXEC:
+            for match in re.finditer(rb"(?=([\x70\x71\x7b\x7c])\x00\x00[\x0f\x1f\x2f\x3f\x4f\x5f\x6f\x7f\x8f\x9f\xaf\xbf\xcf\xdf\xef])", body):
+                if match.start() % 4 == 0:  # ARM: ``svc #n`` is cond:1111 then the number (0xEF0000nn when always)
+                    add("svc", SVC_NAMES[match.group(1)[0]], sec, match.start())
+            for match in re.finditer(rb"(?=([\x70\x71\x7b\x7c])\xdf)", body):
+                if match.start() % 2 == 0:  # Thumb: ``svc #n`` is 0xDFnn
+                    add("svc", SVC_NAMES[match.group(1)[0]], sec, match.start())
+        else:
+            for name in SERVICE_NAMES:
+                needle = name.encode() + b"\0"
+                at = body.find(needle)
+                while at >= 0:
+                    if at == 0 or body[at - 1] == 0:
+                        add("service", name, sec, at)
+                    at = body.find(needle, at + 1)
+            for prefix in SERVICE_PREFIXES:
+                at = body.find(prefix.encode())
+                while at >= 0:
+                    if at == 0 or body[at - 1] == 0:
+                        end = body.find(b"\0", at, at + MAX_PREFIXED_NAME)
+                        text = body[at : end if end >= 0 else at + MAX_PREFIXED_NAME]
+                        add("service", "".join(chr(b) if 0x20 <= b < 0x7F else "?" for b in text), sec, at)
+                    at = body.find(prefix.encode(), at + 1)
+        for word_id, label in NAND_IDS.items():  # literal words, 4-aligned, in code (literal pools) and data
+            needle = struct.pack("<I", word_id)
+            at = body.find(needle)
+            while at >= 0:
+                if at % 4 == 0:
+                    add("nand", f"{word_id:#010x} ({label})", sec, at)
+                at = body.find(needle, at + 1)
+    return [Hit(kind, name, str(info[0]), int(info[1])) for (kind, name), info in found.items()]
+
+
+def scan_cia_services(cia: bytes) -> list[Hit]:
+    """The R10.2 service names in a ``.cia``'s exheader service access list (read through ``install/cia.py``). Raises :class:`CiaError`."""
+    hits = []
+    for name in parse_cia(cia).services:
+        if name in SERVICE_NAMES or any(name.startswith(p) for p in SERVICE_PREFIXES):
+            hits.append(Hit("service", name, "exheader service access list"))
+    return hits
+
+
+def vet(binary: Path, repo: Path, *, git: Callable[..., subprocess.CompletedProcess[bytes]] = _git) -> Vetted:
+    """R10.1 and R10.2 for one local binary of a manifest project at ``repo``: the record, the commit, the hashes and the scan.
+
+    Raises :class:`Untracked` for every way the binary is not vouched for. ``CiaError`` and ``ElfError`` are folded into it: a
+    binary or ELF that cannot be read is not reviewed code. Nothing here touches the network."""
+    record = load_record(repo)
+    check_tracked(record, repo, git=git)
+    try:
+        data = read_regular(Path(binary), 64 << 20)
+    except (OSError, ValueError, CiaError) as exc:
+        raise Untracked(f"the file cannot be read ({exc})") from exc
+    if hashlib.sha256(data).hexdigest() != record.sha256:
+        raise Untracked("the file's SHA-256 is not the one in the build record (it was not made by that build)")
+    elf = record_elf(record, repo)
+    if elf_build_id(elf) != record.build_id:
+        raise Untracked("the ELF the build record names does not carry the recorded build id")
+    try:
+        hits = scan_elf(elf)
+        if Path(binary).suffix.lower() == ".cia":
+            hits += scan_cia_services(data)
+    except (ElfError, CiaError) as exc:
+        raise Untracked(f"the scan could not read the binary or its ELF ({exc})") from exc
+    return Vetted(data, record, tuple(hits))
+
+
+# ---------------------------------------------------------------------------------------------------- R10.2: the human's yes
+class GuardLike(Protocol):
+    async def confirm(self, question: str, tool: str) -> Any: ...
+
+
+class ApprovalLog(Protocol):
+    def append(self, action: str, folder: str, words: str, result: str) -> None: ...
+
+
+def describe(hits: Sequence[Hit], limit: int = 12) -> str:
+    shown = "; ".join(h.text() for h in hits[:limit])
+    return shown + (f"; and {len(hits) - limit} more" if len(hits) > limit else "")
+
+
+async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, tool: str = "n3ds_3dsx_run",
+                  log: ApprovalLog | None = None) -> bool:
+    """No hits: True without a question. Hits: ask the human at the guard window (``guard.confirm``); True only on an explicit yes.
+
+    No guard, an unreachable guard, a no and no answer are all False. The yes or no goes to the private grant log (never a
+    tracked file); a log line that cannot be written makes a yes a no (the record of what Guy allowed must exist)."""
+    if not hits:
+        return True
+    question = (f"{binary} reaches beyond an ordinary app. The scan found: {describe(hits)}.\n"
+                f"({SCAN_NOTE}.)\nSend it to the console anyway? y/N")
+    answer_yes, why = False, "no guard"
+    if guard is not None:
+        try:
+            answer = await guard.confirm(question, tool)
+            answer_yes = getattr(answer, "yes", None) is True
+            why = "yes" if answer_yes else (getattr(answer, "reason", "") or "no")
+        except OSError:
+            why = "the guard did not answer"
+    if log is not None:
+        try:
+            log.append("c10_scan", binary, f"{len(hits)} hits", "yes" if answer_yes else f"no: {why}")
+        except OSError:
+            return False
+    return answer_yes
+
+
+__all__ = ["C10_ON_TITLE_INSTALL", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_tracked", "describe", "elf_build_id",
+           "load_record", "record_elf", "scan_cia_services", "scan_elf", "vet"]

@@ -388,6 +388,7 @@ class Manifest:
     probe: bool = False
     probe_boot: str = ""
     symbols: tuple = ()
+    repo: str = ""  # K4a: the project's repo folder for the C10 scan ("" = none; relative: to the config folder)
 
 
 class ManifestsFacade(Protocol):
