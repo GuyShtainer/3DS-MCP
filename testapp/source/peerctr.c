@@ -715,7 +715,13 @@ static void run_session(ctx_t *c) {
 		ev_closed(c, "socExit");
 		free(buf);
 	} else {
-		Result rc = udsInit(UDS_SHARED, "mcp-peer");
+		Result rc;
+		if (!peer_may_block(now_tick(), &c->run)) {   // R1: under 10 s to end_tick, local wireless is not started at all
+			c->hit_end = 1;
+			ev_event(c, "start_stopped", 0);
+			return;
+		}
+		rc = udsInit(UDS_SHARED, "mcp-peer");
 		if (R_FAILED(rc)) {
 			c->st.init_failed = 1;   // the verdict says it in plain words
 			ev_fatal(c, "udsInit", (uint32_t)rc);
