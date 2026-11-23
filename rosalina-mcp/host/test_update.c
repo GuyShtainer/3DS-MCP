@@ -153,6 +153,7 @@ static void open_basic(void)
 #define IMG 0x4000u
 static uint8_t g_img[IMG];
 static uint8_t g_sha[32];
+static unsigned g_build; /* the build number the next SELF_UPDATE begin frame carries (S3) */
 
 static void sha_of(const uint8_t *p, size_t n, uint8_t out[32])
 {
@@ -162,11 +163,11 @@ static void sha_of(const uint8_t *p, size_t n, uint8_t out[32])
     (void)sha256_final(&c, out);
 }
 
-/* A good image of `size` bytes: NCCH at 0x100, contentSize at 0x104, "rosalina" at 0x200, a build marker deep inside. */
+/* A good image of `size` bytes: NCCH at 0x100, contentSize at 0x104, "rosalina" at 0x200. `build` rides in the begin frame (S3), not in the file. */
 static void mkimg(size_t size, unsigned build)
 {
     size_t k;
-    char mk[32];
+    g_build = build;
     for (k = 0; k < size; k++) {
         g_img[k] = (uint8_t)(k * 7u + 3u);
     }
@@ -174,18 +175,17 @@ static void mkimg(size_t size, unsigned build)
     wr_u32(g_img + 0x104, (uint32_t)(size / 0x200u));
     memset(g_img + 0x200, 0, 8u);
     memcpy(g_img + 0x200, "rosalina", 8u);
-    snprintf(mk, sizeof mk, "MCP-BUILD %u", build);
-    memcpy(g_img + 0x3000, mk, strlen(mk) + 1u);
     sha_of(g_img, size, g_sha);
 }
 
 static unsigned upd_begin(int i, uint64_t size, const uint8_t sha[32])
 {
-    uint8_t pl[56];
+    uint8_t pl[60];
     mkid(g_op);
     memcpy(pl, g_op, 16u);
     wr_u64(pl + 16, size);
     memcpy(pl + 24, sha, 32u);
+    wr_u32(pl + 56, g_build);
     {
         unsigned rc = rc_of(go(i, CMD_T_SELF_UPDATE, 0, pl, sizeof pl));
         if (rc == 0u) { /* the begin answer is the write-begin one: offset 0 and the hash of nothing */
@@ -564,12 +564,13 @@ static void test_perm_off_and_roles(void)
     world(1);
     open_basic();
     {
-        uint8_t pl[56];
+        uint8_t pl[60];
         mkid(g_op);
         memcpy(pl, g_op, 16u);
-        memset(pl + 16, 0, 40u);
+        memset(pl + 16, 0, 44u);
         expect(rc_of(go(CTL, CMD_T_SELF_UPDATE, 0, pl, sizeof pl)) == MCP_E_UNSUPPORTED, "SELF_UPDATE on the control session: UNSUPPORTED");
         expect(rc_of(go(BLK, CMD_T_SELF_UPDATE, 0, pl, 10u)) != 0u, "a short payload is refused");
+        expect(rc_of(go(BLK, CMD_T_SELF_UPDATE, 0, pl, 56u)) != 0u, "S3: the old 56-byte begin is refused (the frame is 60 bytes)");
     }
 }
 

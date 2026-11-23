@@ -9,7 +9,6 @@ see that the page offers the file just sent. Exit code: 0 staged, 1 the console 
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
@@ -19,15 +18,6 @@ from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.rosalina import install
 from threeds_mcp.server import latchfiles
-
-_MARKER = re.compile(rb"MCP-BUILD (\d+)")
-
-
-def build_number(data: bytes) -> int | None:
-    """The number after the first ``MCP-BUILD`` marker in the file (the console's page shows the same), or None."""
-    found = _MARKER.search(data)
-    return int(found.group(1)) if found else None
-
 
 def run_update(
     out: TextIO,
@@ -48,11 +38,11 @@ def run_update(
         print(f"3ds-mcp rosalina update: {exc}; nothing was sent.", file=err)
         return 2
     short = build.sha256[:8]
-    number = build_number(build.data)
-    label = f"mcp-{number}" if number is not None else "this build"
+    number = build.build_number  # from MANIFEST-release.json; the console only shows it (the SHA binds the file)
+    label = f"mcp-{number}" if number else "this build"
     try:
         with link_factory(target) as lk:
-            settled = FsOps(lk).self_update(build.data)
+            settled = FsOps(lk).self_update(build.data, number)
     except KeyboardInterrupt:  # the human cut the settle short; the request may have gone out, so latch (safe side)
         return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.")
     if settled.kind is ResultKind.OK:

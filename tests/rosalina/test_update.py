@@ -14,7 +14,7 @@ from tests.rosalina.test_install import module, pinned_cap, write_build  # noqa:
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.rosalina import check, cxi, install
-from threeds_mcp.rosalina.update import build_number, run_update
+from threeds_mcp.rosalina.update import run_update
 from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE
 
 KEY = bytes(range(90, 122))
@@ -22,8 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def staged_build(size=0x6000, number=266):
+    """A module file. The build number is not inside it (the real CXI is compressed): `write_build(..., build_number=)` carries it."""
     data = bytearray(make_file(size))
-    data[0x800:0x800 + len(f"MCP-BUILD {number}")] = f"MCP-BUILD {number}".encode()
+    data[0x800] = number & 0xFF  # differs per number, so two builds hash differently
     return bytes(data)
 
 
@@ -31,7 +32,8 @@ class Staging:
     """The console's side of SELF_UPDATE: it keeps what it was sent, then runs the read-back checks of the console core."""
 
     def __init__(self, *, drop_at_data=False, lose_end_reply=False, op_state=None, corrupt=False):
-        self.size = self.sha = None
+        self.size = self.sha = self.build = None
+        self.begin_len = 0
         self.data = bytearray()
         self.types: list[int] = []
         self.drop_at_data, self.lose_end_reply, self.op_state, self.corrupt = drop_at_data, lose_end_reply, op_state, corrupt
@@ -43,6 +45,8 @@ class Staging:
             self.types.append(f.type)
             self.size = int.from_bytes(f.payload[16:24], "little")
             self.sha = f.payload[24:56]
+            self.begin_len = len(f.payload)
+            self.build = int.from_bytes(f.payload[56:60], "little")
             c.ok(bytes(8) + bytes(32))
 
         def data(c, f):
@@ -99,17 +103,23 @@ def stage():
 def test_good_build_is_staged_and_prints_the_eight_digits(tmp_path, stage):
     data = staged_build()
     model, console = stage()
-    code, out, err = run(console, write_build(tmp_path / "b", data))
+    code, out, err = run(console, write_build(tmp_path / "b", data, build_number=266))
     sha = hashlib.sha256(data).hexdigest()
     assert code == 0, err
+    assert model.begin_len == 60 and model.build == 266  # S3: the begin frame carries the manifest's number
     assert f"sha {sha[:8]}" in out and "mcp-266" in out and "press A" in out and "nothing is renamed" in out
     assert model.staged == data and model.types[0] == frames.T_SELF_UPDATE and model.types[-1] == frames.T_FS_WRITE_END
     assert frames.T_FS_RENAME not in model.types and frames.T_FS_DELETE not in model.types
     assert not (tmp_path / "st" / PENDING_LATCH_FILE).exists() and KEY.hex() not in out + err
 
 
-def test_build_number_reads_the_marker():
-    assert build_number(staged_build(number=17)) == 17 and build_number(make_file()) is None
+def test_the_number_sent_is_the_manifests_and_zero_without_one(tmp_path, stage):
+    model, console = stage()
+    code, out, err = run(console, write_build(tmp_path / "a", staged_build(), build_number=4242))
+    assert code == 0 and model.build == 4242 and "mcp-4242" in out, err
+    model, console = stage()
+    code, out, err = run(console, write_build(tmp_path / "b", staged_build()))
+    assert code == 0 and model.build == 0 and "this build" in out, err
 
 
 @pytest.mark.parametrize("name", ["cut", "padded", "mis-titled", "wrong magic", "over cap", "tiny"])

@@ -421,7 +421,7 @@ class FsOps:
         client.call_s(frames.T_FS_WRITE_END, b"", silence_s=self._silence(budget_end), deadline=budget_end)
         return "done"
 
-    def self_update(self, data: bytes, budget_s: float | None = None) -> Settled:
+    def self_update(self, data: bytes, build_number: int = 0, budget_s: float | None = None) -> Settled:
         """SELF_UPDATE (PROTOCOL 0x50): stage ``data`` as the console's next module. One attempt, never resumed: a staged
         update that is cut is deleted by the console, so a drop settles FAILED (or OK when OP_QUERY proves it finished). OK
         means the console read the file back from its card and every check passed (SHA-256, NCCH magic, exheader title,
@@ -434,7 +434,7 @@ class FsOps:
         source = BytesSource(data)
         try:
             op_id = self.link.new_op_id(fresh=True)
-            body = frames.encode_self_update(op_id, source.size, source.sha)
+            body = frames.encode_self_update(op_id, source.size, source.sha, build_number)
         except FrameError as exc:
             return _refused("bad_request", str(exc))
         except LinkError as exc:

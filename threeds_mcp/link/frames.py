@@ -728,11 +728,12 @@ def encode_write_begin(op_id: bytes, path: str, size: int, sha256: bytes) -> byt
     return _op_id(op_id) + encode_path(path) + struct.pack("<Q", size) + sha256
 
 
-def encode_self_update(op_id: bytes, size: int, sha256: bytes) -> bytes:
-    """SELF_UPDATE (0x50): op id, u64 size, SHA-256 of the whole module file (no path: the console stages it by name)."""
-    if len(sha256) != SHA256_LEN or size < 0:
-        raise FrameError("SELF_UPDATE needs a size and a 32-byte SHA-256")
-    return _op_id(op_id) + struct.pack("<Q", size) + sha256
+def encode_self_update(op_id: bytes, size: int, sha256: bytes, build_number: int = 0) -> bytes:
+    """SELF_UPDATE (0x50): op id, u64 size, SHA-256 of the whole module file, u32 build number (shown on the console's page only;
+    0 = unknown). No path: the console stages it by name."""
+    if len(sha256) != SHA256_LEN or size < 0 or not 0 <= build_number < 2**32:
+        raise FrameError("SELF_UPDATE needs a size, a 32-byte SHA-256 and a u32 build number")
+    return _op_id(op_id) + struct.pack("<Q", size) + sha256 + struct.pack("<I", build_number)
 
 
 def decode_write_begin_reply(payload: bytes) -> tuple[int, bytes]:

@@ -119,6 +119,7 @@ typedef struct {
     uint32_t len;   /* FS_READ length; FS_LIST start index */
     uint8_t sha[32];
     uint8_t selfup; /* M6d: this FS_WRITE_BEGIN is a SELF_UPDATE (no policy check, never resumed, journal name SELF_UPDATE) */
+    uint32_t build; /* S3: the build number the SELF_UPDATE begin frame carried (shown only; the SHA binds the file) */
     char a[PLAT_PATH_MAX + 1u];
     char b[PLAT_PATH_MAX + 1u];
 } FsReq;
@@ -142,6 +143,7 @@ typedef struct {
     PlatFile f;
     int open;
     uint8_t selfup; /* M6d: a staged update: a drop deletes the part file and keeps no slot */
+    uint32_t build; /* S3: its declared build number */
     int drop;       /* the connection ended: the worker drops the transfer */
     int end_req;    /* write: FS_WRITE_END was accepted; read: unused */
     int abort;      /* ABORT was accepted */
@@ -204,7 +206,7 @@ typedef struct CmdFs {
     unsigned last_fail; /* the ERR code of the last write the card failed (for the glue's reply) */
     /* M6d: the staged update, set only after the file was read back from the SD and passed (cmd_fs.c upd_verify) */
     int upd_ready;
-    uint32_t upd_build;   /* the build number found in the file ("MCP-BUILD n"), 0 = not found */
+    uint32_t upd_build;   /* the build number the begin frame declared (S3), 0 = none */
     uint64_t upd_size;
     uint8_t upd_sha[32];
     int upd_swap_open;    /* RAM only: a swap ended in E_IO and its `swap` line is still open; a new SELF_UPDATE is BUSY until the next link start (re-init) */

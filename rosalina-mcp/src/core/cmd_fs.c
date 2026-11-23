@@ -722,14 +722,14 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
     return queue_req(s, h, pl, 1, JOB_WRITE, XK_WRITE);
 }
 
-/* M6d: SELF_UPDATE = op id, u64 size, SHA-256 (no path: the staged file is always UPD_NEW). It runs as an FS_WRITE_BEGIN of that file with
+/* M6d: SELF_UPDATE = op id, u64 size, SHA-256, u32 build number (S3; shown only; no path: the staged file is always UPD_NEW). It runs as an FS_WRITE_BEGIN of that file with
  * FsReq.selfup set: the same part file, the same hash of what was written, the same DATA and FS_WRITE_END. A size no module can have
  * (the loader's floor, not a whole media unit, over SIZE_CAP) is refused before a byte is taken. */
 static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t *pl)
 {
     CmdFs *fs = s->cmd->fs;
     ProtoHeader w = *h;
-    if (h->len != 16u + 8u + 32u) {
+    if (h->len != 16u + 8u + 32u + 4u) {
         return bad_frame(s, h);
     }
     if (fs->upd_swap_open || claim_req(fs) != 0) { /* S1: an open `swap` line must meet recovery before a new .new exists */
@@ -738,6 +738,7 @@ static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t 
     copy_str(fs->req.a, sizeof fs->req.a, UPD_NEW);
     fs->req.size = rd_u64(pl + 16u);
     memcpy(fs->req.sha, pl + 24u, 32u);
+    fs->req.build = rd_u32(pl + 56u);
     fs->req.selfup = 1u;
     if (fs->req.size <= UPD_TINY || fs->req.size > MCP_SIZE_CAP || fs->req.size % UPD_MEDIA != 0u || fs->arena == NULL) {
         unsigned err = (fs->arena == NULL) ? MCP_E_LOW_MEMORY : MCP_E_BAD_MODULE;
@@ -1454,6 +1455,7 @@ static void x_prepare(CmdFs *fs, const CmdPend *p, const FsReq *r, uint64_t n0)
     memcpy(x->part + strlen(r->a), FSSEQ_PART_SUFFIX, sizeof FSSEQ_PART_SUFFIX);
     x->size = r->size;
     x->selfup = r->selfup;
+    x->build = r->build;
     memcpy(x->sha, r->sha, 32u);
     x->off = 0u;
     x->done = n0;
@@ -1636,10 +1638,9 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
 /* Reads `path` back from the SD, whole, and checks it as PLAN 6.4 says. 0 = it passes. Details (BAD_MODULE's detail byte): 2 missing,
  * 3 not the declared size or no module's size (the loader's floor, SIZE_CAP), 4 a read failed, 5 magic is not NCCH, 6 size is not
  * contentSize x 0x200 (cut or padded), 7 exheader title is not "rosalina", 8 the SHA-256 of what the card returned is not the declared
- * one. *build gets n of the "MCP-BUILD n" marker the module carries (0 = not found: the page then says mcp-?). Uses fs->small. */
-static unsigned upd_verify(CmdFs *fs, const char *path, uint64_t size, const uint8_t sha[32], uint32_t *build)
+ * one. Uses fs->small. */
+static unsigned upd_verify(CmdFs *fs, const char *path, uint64_t size, const uint8_t sha[32])
 {
-    static const char mark[] = "MCP-BUILD ";
     PlatStat st;
     PlatFile f;
     Sha256Ctx h;
@@ -1647,11 +1648,7 @@ static unsigned upd_verify(CmdFs *fs, const char *path, uint64_t size, const uin
     uint64_t off = 0u;
     size_t got = 0u;
     size_t n;
-    size_t i;
     unsigned bad = 0u;
-    unsigned m = 0u;
-    uint32_t v = 0u;
-    *build = 0u;
     if (plat_fs_stat(path, &st) != PLAT_OK || st.is_dir) {
         return 2u;
     }
@@ -1674,18 +1671,6 @@ static unsigned upd_verify(CmdFs *fs, const char *path, uint64_t size, const uin
                   : (memcmp(fs->small + 0x200, "rosalina", 8u) != 0) ? 7u : 0u;
         }
         (void)sha256_update(&h, fs->small, n);
-        for (i = 0u; i < n && *build == 0u; i++) { /* "MCP-BUILD " then digits; the first one with digits counts */
-            unsigned char ch = fs->small[i];
-            if (m < sizeof mark - 1u) {
-                m = (ch == (unsigned char)mark[m]) ? m + 1u : (ch == 'M') ? 1u : 0u;
-            } else if (ch >= '0' && ch <= '9') {
-                v = (v < 100000u) ? v * 10u + (unsigned)(ch - '0') : v;
-            } else {
-                *build = v;
-                m = (ch == 'M') ? 1u : 0u;
-                v = 0u;
-            }
-        }
         off += n;
     }
     (void)plat_fs_close(f);
@@ -1702,7 +1687,6 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
     FsXfer *x = &fs->x;
     FsSeqOp op;
     uint8_t digest[32];
-    uint32_t bld = 0u;
     unsigned bad;
     CmdPend t;
     int ok;
@@ -1756,7 +1740,7 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
     }
     hash_digest(&x->hash, digest);
     /* M6d: a staged update is also read back from the SD (closed, under its part name: the rename adds no byte) before it is offered */
-    bad = (memcmp(digest, x->sha, 32u) != 0) ? 1u : (x->selfup ? upd_verify(fs, x->part, x->size, x->sha, &bld) : 0u);
+    bad = (memcmp(digest, x->sha, 32u) != 0) ? 1u : (x->selfup ? upd_verify(fs, x->part, x->size, x->sha) : 0u);
     if (bad != 0u) {
         unsigned ecode = x->selfup ? MCP_E_BAD_MODULE : MCP_E_HASH_MISMATCH;
         (void)plat_fs_delete(x->part);
@@ -1796,7 +1780,7 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
         if (x->selfup) { /* the file is in place under its staged name and passed the read-back: only now is it offered */
             plat_lock();
             fs->upd_ready = 1;
-            fs->upd_build = bld;
+            fs->upd_build = x->build;
             fs->upd_size = x->size;
             memcpy(fs->upd_sha, x->sha, 32u);
             plat_unlock();
@@ -2506,7 +2490,6 @@ void cmd_update_use(CmdCtx *c, const uint8_t sha4[4])
     CmdFs *fs;
     CmdPend t;
     FsSeqOp op;
-    uint32_t bld;
     uint8_t sha[32];
     uint64_t size;
     int ready;
@@ -2523,7 +2506,7 @@ void cmd_update_use(CmdCtx *c, const uint8_t sha4[4])
     if (!ready) {
         return;
     }
-    if (upd_verify(fs, UPD_NEW, size, sha, &bld) != 0u) {
+    if (upd_verify(fs, UPD_NEW, size, sha) != 0u) {
         upd_drop(fs); /* it no longer passes: never swapped, and gone */
         return;
     }
