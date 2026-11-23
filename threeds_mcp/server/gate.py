@@ -39,7 +39,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
-from threeds_mcp.server.latchfiles import read_latch
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, read_latch
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.server.results import (
@@ -337,6 +337,11 @@ class Gate:
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
+
+    @property
+    def console_id(self) -> str:
+        """The one console's id (``n1``) until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)."""
+        return ONE_CONSOLE_ID
 
     @property
     def lock(self) -> MachineLock:
@@ -671,13 +676,21 @@ class Gate:
         session.latch_seen = f"guard lost during {session.spec.name}"
         self._invalidate_context()
 
+    async def latch_from_task(self, console_id: str, reason: Reason | str, text: str = "") -> None:
+        """Latch ``console_id`` for a loss found outside a tool call (a catch session's reader, its idle end, the shutdown,
+        the start-up read; KIT-PLAN R1.14): the guard's durable latch, else the pending record, then the run's note.
+        ``reason`` is the result reason (``catch_lost_stopped``) and ``text`` the line a human reads in the latch."""
+        check_console_id(console_id)
+        name = reason.value if isinstance(reason, Reason) else reason
+        await self._latch_for_job(f"{name}: {text}" if text else name)
+
     async def _latch_for_job(self, reason: str) -> None:
         self._invalidate_context()
         done = False
         with anyio.CancelScope(shield=True):
             try:
                 with anyio.fail_after(JOB_LATCH_TIMEOUT_S):
-                    done = await self.console.guard.latch(reason)
+                    done = await self.console.guard.latch(self.console_id, reason)
             except (OSError, TimeoutError):
                 done = False
             if not done:
@@ -687,7 +700,7 @@ class Gate:
     def _write_pending(self, session: GateSession | None, reason: str) -> None:
         """Write latch-pending; if that fails the gate keeps the latch in memory (until restart)."""
         try:
-            self.console.guard.latch_pending(reason)
+            self.console.guard.latch_pending(self.console_id, reason)
         except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
             LOG.error("latch-pending write failed: %r", exc)
             if session is not None:
@@ -713,7 +726,7 @@ class Gate:
             done = False
             try:
                 with anyio.fail_after(CLEANUP_TIMEOUT_S):
-                    done = await self.console.guard.latch(reason)
+                    done = await self.console.guard.latch(self.console_id, reason)
             except (OSError, TimeoutError):
                 done = False
             if not done:
@@ -885,12 +898,12 @@ class Gate:
             done = False
             try:
                 with anyio.fail_after(CLEANUP_TIMEOUT_S):
-                    done = await self.console.guard.latch(reason)
+                    done = await self.console.guard.latch(self.console_id, reason)
             except (OSError, TimeoutError):
                 done = False
             if not done:
                 try:
-                    self.console.guard.latch_pending(reason)
+                    self.console.guard.latch_pending(self.console_id, reason)
                 except Exception as exc:  # noqa: BLE001 - whatever the write raised, the server must stay latched
                     LOG.error("latch-pending write failed: %r", exc)
                     self.memory_latch = self.memory_latch or reason

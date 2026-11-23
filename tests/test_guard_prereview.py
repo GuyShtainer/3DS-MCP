@@ -210,7 +210,7 @@ async def test_FINDING_P8_asyncguard_latch_reports_failure_when_the_guard_could_
     with LiveGuard(udp_receiver, guard_socket_path()) as live:
         live.engine.state = state_dir() / "blocked"
         (state_dir() / "blocked").write_text("a file where the state dir should be")
-        assert await AsyncGuard().latch("menu possibly open") is False
+        assert await AsyncGuard().latch("n1", "menu possibly open") is False
 
 
 # --- P9: confirm after shutdown -------------------------------------------------------------

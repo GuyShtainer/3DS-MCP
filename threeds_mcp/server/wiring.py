@@ -64,6 +64,7 @@ from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
@@ -111,7 +112,7 @@ class Wiring:
     def job_latch(self, reason: str) -> None:
         """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
         if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
-            self.console.guard.latch_pending(reason)
+            self.console.guard.latch_pending(ONE_CONSOLE_ID, reason)
             return
         self._gates[0].latch_from_thread(reason)
 

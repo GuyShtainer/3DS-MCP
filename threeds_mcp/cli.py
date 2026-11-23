@@ -242,7 +242,7 @@ def _grants(args: argparse.Namespace) -> int:
     print(text, file=sys.stderr if code else sys.stdout)
     if code == 3:  # UNKNOWN latches the server too; the guard loads this record at its start
         try:
-            latchfiles.write_pending("grants revoke: unsettled")
+            latchfiles.write_pending("grants revoke: unsettled", console_id=latchfiles.ONE_CONSOLE_ID)
         except OSError:
             print("the latch record could not be written; latch the server by hand.", file=sys.stderr)
     return code

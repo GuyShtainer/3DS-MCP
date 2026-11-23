@@ -89,11 +89,11 @@ class GuardFacade(Protocol):
         """Ask the human in the guard window; no answer within the confirm bound = no."""
         ...
 
-    async def latch(self, reason: str) -> bool:
-        """Ask the guard to set its durable latch; False when it is unreachable."""
+    async def latch(self, console_id: str, reason: str) -> bool:
+        """Ask the guard to set ``console_id``'s durable latch; False when it is unreachable."""
         ...
 
-    def latch_pending(self, reason: str) -> None:
+    def latch_pending(self, console_id: str, reason: str) -> None:
         """Write the on-disk ``latch-pending`` record (the guard is gone). Synchronous: it must
         work inside a cancelled, shielded cleanup. The server never deletes it."""
         ...

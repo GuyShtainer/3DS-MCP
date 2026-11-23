@@ -63,7 +63,7 @@ def run_remove(
 
 def _unknown(err: TextIO, code: str, message: str) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina remove: {code}")
+        latchfiles.write_pending(f"rosalina remove: {code}", console_id=latchfiles.ONE_CONSOLE_ID)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."

@@ -17,6 +17,7 @@ import anyio
 from threeds_mcp.config import ConfigError
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.gate import Gate, GateSession, ServerIdentity
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -166,7 +167,7 @@ async def _send_neutral(console: Console, *, abort: bool) -> ToolResult:
         if abort:
             aborted = await _bounded_abort(console)
         try:
-            console.guard.latch_pending(f"direct neutral failed: {exc}")
+            console.guard.latch_pending(ONE_CONSOLE_ID, f"direct neutral failed: {exc}")
         except OSError as write_exc:
             return unknown(Reason.INTERNAL, f"neutral could not be sent: {exc}; latch not written: {write_exc}",
                            guard_aborted=aborted)  # fmt: skip

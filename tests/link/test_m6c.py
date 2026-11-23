@@ -732,7 +732,7 @@ class Rig:
         self.run_dir = tmp / "run"
         self.run_dir.mkdir()
         stub = SimpleNamespace(run=SimpleNamespace(current=lambda: SimpleNamespace(folder=str(self.run_dir)), record=lambda event: None),
-                               guard=SimpleNamespace(latch_pending=self.latched.append))
+                               guard=SimpleNamespace(latch_pending=lambda console_id, reason: self.latched.append(reason)))
         self.jobs = jobs or TreeJobs()
         specs = [*build_file_tools(stub, SimpleNamespace(cap_bytes=1000), put_sources=lambda: [str(tmp)], link_files=self.link_files),  # type: ignore[arg-type]
                  *build_link_file_tools(self.link_files, stub),
