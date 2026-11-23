@@ -335,7 +335,7 @@ def test_the_release_branch_adds_only_the_two_defines(tmp_path: Path) -> None:
     for banned in ("debugprobe", "THREEDS_MCP_PROBE", "-include", "fsmatrix", "testapp_probe"):
         assert banned not in v["CFLAGS"] and banned not in v["INCLUDES"] and banned not in v["SOURCES"], banned
     assert v["SOURCES"] == "source core" and v["INCLUDES"] == "include core"
-    assert v["CFILES"] == "cards.c main.c edges.c build_id.c"  # exactly the base's object list (cards.c: S1-4)
+    assert v["CFILES"] == "cards.c main.c peerctr.c edges.c peer.c build_id.c"  # the base's object list (cards.c: S1-4; peerctr.c, peer.c: MC-4)
 
 
 @_NEEDS_MAKE
@@ -474,7 +474,7 @@ def test_the_fsmatrix_branch_is_the_release_flags_plus_the_matrix_and_no_probe(t
         assert banned not in v["CFLAGS"] and banned not in v["INCLUDES"] and banned not in v["SOURCES"], banned
     assert v["SOURCES"] == "source core fsmatrix/core fsmatrix/ctr" and v["INCLUDES"] == "include core fsmatrix/core fsmatrix/ctr"
     files = v["CFILES"].split()
-    assert files == ["cards.c", "main.c", "edges.c", "fsmatrix_core.c", "fsmatrix_ctr.c", "build_id.c"]
+    assert files == ["cards.c", "main.c", "peerctr.c", "edges.c", "peer.c", "fsmatrix_core.c", "fsmatrix_ctr.c", "build_id.c"]
     assert not any(f.startswith("mcpprobe") or f == "testapp_probe.c" or f.startswith("test_") for f in files)
     rule = _main_rule(root, "FSMATRIX=1")
     assert rule.endswith("-include $(TOPDIR)/fsmatrix/ctr/testapp_fsmatrix.h") and "testapp_probe" not in rule
