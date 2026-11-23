@@ -39,7 +39,7 @@ from threeds_mcp.files.vfile import VFileClient, VFileError  # noqa: E402
 from threeds_mcp.input import echo  # noqa: E402
 from threeds_mcp.link import client as link_client  # noqa: E402
 from threeds_mcp.link import frames  # noqa: E402
-from threeds_mcp.link.armctl import release_link_armed_bits  # noqa: E402
+from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits  # noqa: E402
 from threeds_mcp.link.client import CAP_RAW_SHOT, Link, ResultKind  # noqa: E402
 from threeds_mcp.link.fsops import FsOps  # noqa: E402
 from threeds_mcp.server import latchfiles  # noqa: E402
@@ -248,6 +248,8 @@ def run_disarm(link_factory: Callable[[link_client.LinkTarget], Link] | None, la
             return echo.EXIT_CODES[echo.FAILED]
         print("before: " + _bytes_line(before.value), file=out)
         settled, stopped = release_link_armed_bits(lk, 40.0, arm_carried=True)
+        if settled is not None:
+            settled = after_disarm(settled, stopped)  # a REFUSED re-read after a good DISARM is FAILED: input was stopped
         after = lk.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())
         if after.kind is ResultKind.OK:
             print("after:  " + _bytes_line(after.value), file=out)
@@ -262,7 +264,7 @@ def run_disarm(link_factory: Callable[[link_client.LinkTarget], Link] | None, la
         if settled.kind is ResultKind.REFUSED:
             print(f"REFUSED {text}", file=out)
             return echo.EXIT_CODES[echo.REFUSED]
-        print(f"FAILED {'still_on' if settled.code == 'still_on' else 'arm_failed'} ({text})", file=out)
+        print(f"FAILED {settled.code} ({text})", file=out)
         return echo.EXIT_CODES[echo.FAILED]
     finally:
         lk.close()

@@ -74,6 +74,36 @@ def test_a_lost_disarm_reply_is_unknown_and_latches(fake, monkeypatch, tmp_path)
     assert (latchfiles.read_latch(tmp_path) or "").startswith("echo-test disarm")
 
 
+class _RefusingReread:
+    """A Link whose ``n``-th ``read_only`` is REFUSED (a connect failure), the rest are the real thing."""
+
+    def __init__(self, real: link.Link, n: int) -> None:
+        self._real, self._n, self.calls = real, n, 0
+
+    def read_only(self, role, call):  # noqa: ANN001, ANN201
+        self.calls += 1
+        if self.calls == self._n:
+            return link.Settled(link.ResultKind.REFUSED, "unreachable", "nothing_sent", "the console did not answer the connect")
+        return self._real.read_only(role, call)
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._real, name)
+
+
+def test_a_refused_reread_after_a_good_disarm_is_failed_not_refused(fake, monkeypatch, tmp_path):
+    # read 1 = before, read 2 = the release's look, read 3 = its re-read after the DISARM: that one is REFUSED
+    target = target_for(monkeypatch, fake("--arm").port)
+    lk = link.Link(target)
+    try:
+        assert lk.arm(1).kind.name == "OK"
+    finally:
+        lk.close()
+    out = io.StringIO()
+    code = tool.main(["disarm"], link_factory=lambda t: _RefusingReread(bare_link(t), 3), latch_dir=tmp_path, out=out)
+    text = out.getvalue()
+    assert code == 1 and text.count("REFUSED") == 0 and "FAILED unreachable" in text and "was stopped" in text, (code, text)
+
+
 # 11
 class SlowGuard(FakeGuard):
     """A real 4 ms per press, so the load thread makes progress while the fake clock runs on."""
