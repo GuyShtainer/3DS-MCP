@@ -374,6 +374,17 @@ uint32_t peer_scan_left_ms(uint64_t now, uint64_t since_tick, const peer_run *r)
 	return ms == 0 ? 1u : ms;
 }
 
+int peer_may_block(uint64_t now, const peer_run *r) {
+	if (now >= r->end_tick) {
+		return 0;
+	}
+	return r->end_tick - now >= (uint64_t)PEER_BLOCK_GUARD_S * PEER_TICKS_PER_S;
+}
+
+uint32_t peer_over_ms(uint64_t now, const peer_run *r) {
+	return now <= r->end_tick ? 0u : peer_ticks_to_ms(now - r->end_tick);
+}
+
 /* ---------------------------------------------------------------------------------------------
  * messages */
 
@@ -492,6 +503,18 @@ void peer_stats_init(peer_stats *s) {
 	peer_rtt_init(&s->rtt);
 }
 
+int peer_host_take(peer_stats *s, uint32_t *byed, unsigned src, uint8_t type) {
+	if (type == PEER_MSG_BYE) {
+		if (src < 32u && !(*byed & (1u << src))) {
+			*byed |= 1u << src;
+			s->byes++;
+		}
+		return 0;
+	}
+	s->recv++;
+	return 1;
+}
+
 const char *peer_verdict_name(int v) {
 	switch (v) {
 	case PEER_V_PASS: return "PASS";
@@ -515,6 +538,10 @@ int peer_verdict(const peer_run *r, const peer_stats *s, int tick_state, int hit
 		*reason = "start missed: later than start tick plus 60 s";
 		return PEER_V_MISSED;
 	}
+	if (s->quit) {
+		*reason = "the app was closed";
+		return PEER_V_FAIL;
+	}
 	if (s->bad > 0) {
 		*reason = "a message was bad";
 		return PEER_V_FAIL;
@@ -535,6 +562,21 @@ int peer_verdict(const peer_run *r, const peer_stats *s, int tick_state, int hit
 		if (r->role == PEER_ROLE_HOST && s->joins_seen < r->joins) {
 			*reason = "fewer joins than expected";
 			return PEER_V_FAIL;
+		}
+		if (r->role == PEER_ROLE_JOIN) {
+			uint32_t k;
+			int echo = 0;
+			if (s->steps_done != r->n_steps) {
+				*reason = "script steps not all done";
+				return PEER_V_FAIL;
+			}
+			for (k = 0; k < r->n_steps; k++) {
+				echo |= r->steps[k].kind == PEER_STEP_ECHO;
+			}
+			if (echo && s->recv == 0) {
+				*reason = "no echo came back";
+				return PEER_V_FAIL;
+			}
 		}
 		*reason = "script done";
 		return PEER_V_PASS;
@@ -703,6 +745,24 @@ int peer_fmt_event(char *buf, size_t cap, const peer_run *r, uint64_t tick, cons
 	return peer_jw_end(&w);
 }
 
+int peer_fmt_timed(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *ev, uint32_t n, uint32_t ms) {
+	peer_jw w;
+	peer_jw_begin(&w, buf, cap);
+	common(&w, ev, r, tick);
+	peer_jw_u(&w, "n", n);
+	peer_jw_u(&w, "ms", ms);
+	return peer_jw_end(&w);
+}
+
+int peer_fmt_closed(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *what, uint32_t over_ms) {
+	peer_jw w;
+	peer_jw_begin(&w, buf, cap);
+	common(&w, "closed", r, tick);
+	peer_jw_str(&w, "what", what);
+	peer_jw_u(&w, "over_ms", over_ms);
+	return peer_jw_end(&w);
+}
+
 int peer_fmt_err(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *what, uint32_t rc) {
 	peer_jw w;
 	peer_jw_begin(&w, buf, cap);
@@ -721,6 +781,7 @@ int peer_fmt_summary(char *buf, size_t cap, const peer_run *r, uint64_t tick, co
 	peer_jw_u(&w, "bad", s->bad);
 	peer_jw_u(&w, "lost", s->lost);
 	peer_jw_u(&w, "errors", s->errors);
+	peer_jw_u(&w, "steps_done", s->steps_done);
 	peer_jw_u(&w, "joins_seen", s->joins_seen);
 	peer_jw_u(&w, "byes", s->byes);
 	peer_jw_u(&w, "rtt_n", s->rtt.n);

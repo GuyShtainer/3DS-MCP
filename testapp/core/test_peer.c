@@ -342,6 +342,33 @@ static peer_run mk(int role) {
 	return r;
 }
 
+static void test_guards(void) {
+	peer_run r = mk(PEER_ROLE_JOIN);
+	peer_stats s;
+	uint32_t byed = 0;
+	char b[PEER_EV_LINE_MAX];
+	int n;
+	/* S2: no blocking UDS call with under 10 s left; over_ms */
+	CHECK(peer_may_block(r.end_tick - 10 * TPS, &r) == 1);
+	CHECK(peer_may_block(r.end_tick - 10 * TPS + 1, &r) == 0);
+	CHECK(peer_may_block(r.end_tick, &r) == 0 && peer_may_block(r.end_tick + 5, &r) == 0);
+	CHECK(peer_over_ms(r.end_tick - 1, &r) == 0 && peer_over_ms(r.end_tick, &r) == 0);
+	CHECK(peer_over_ms(r.end_tick + TPS, &r) == 1000);
+	n = peer_fmt_timed(b, sizeof(b), &r, 5, "scan", 3, 1234);
+	CHECK(n > 0 && strstr(b, "\"ev\":\"scan\"") != NULL && strstr(b, "\"ms\":1234") != NULL);
+	n = peer_fmt_closed(b, sizeof(b), &r, 9, "udsExit", 250);
+	CHECK(n > 0 && strstr(b, "\"ev\":\"closed\"") != NULL && strstr(b, "\"over_ms\":250") != NULL);
+	CHECK(strstr(b, "\"tick\":9") != NULL && strstr(b, "192.0.2") == NULL);
+	/* S5: DATA counts in recv, BYE only in byes, once per source */
+	peer_stats_init(&s);
+	CHECK(peer_host_take(&s, &byed, 1, PEER_MSG_DATA) == 1 && s.recv == 1 && s.byes == 0);
+	CHECK(peer_host_take(&s, &byed, 1, PEER_MSG_BYE) == 0 && s.recv == 1 && s.byes == 1);
+	CHECK(peer_host_take(&s, &byed, 1, PEER_MSG_BYE) == 0 && peer_host_take(&s, &byed, 1, PEER_MSG_BYE) == 0);
+	CHECK(s.recv == 1 && s.byes == 1);
+	CHECK(peer_host_take(&s, &byed, 2, PEER_MSG_BYE) == 0 && s.byes == 2);
+	CHECK(peer_host_take(&s, &byed, 40, PEER_MSG_BYE) == 0 && s.byes == 2);
+}
+
 static void test_verdict(void) {
 	peer_run j = mk(PEER_ROLE_JOIN), h = mk(PEER_ROLE_HOST);
 	peer_stats s;
@@ -355,7 +382,26 @@ static void test_verdict(void) {
 	s.connected = 1;
 	s.sent = s.recv = 200;
 	s.script_done = 1;
+	s.steps_done = j.n_steps;
 	CHECK(peer_verdict(&j, &s, PEER_T_GO, 0, &why) == PEER_V_PASS && strcmp(why, "script done") == 0);
+	/* B1: a closed app (script_done set by a glue bug, or steps short) is never PASS */
+	s.steps_done = (uint8_t)(j.n_steps - 1);
+	CHECK(peer_verdict(&j, &s, PEER_T_GO, 0, &why) == PEER_V_FAIL && strstr(why, "steps") != NULL);
+	s.steps_done = j.n_steps;
+	s.quit = 1;
+	CHECK(peer_verdict(&j, &s, PEER_T_GO, 0, &why) == PEER_V_FAIL && strstr(why, "closed") != NULL);
+	CHECK(peer_verdict(&j, &s, PEER_T_GO, 1, &why) == PEER_V_FAIL);
+	CHECK(peer_verdict(&j, &s, PEER_T_MISSED, 0, &why) == PEER_V_MISSED);
+	s.quit = 0;
+	/* S1: every echo lost is FAIL, a few lost is not */
+	{
+		peer_stats z = s;
+		z.recv = 0;
+		z.lost = 200;
+		CHECK(peer_verdict(&j, &z, PEER_T_GO, 0, &why) == PEER_V_FAIL && strstr(why, "no echo") != NULL);
+		z.recv = 1;
+		CHECK(peer_verdict(&j, &z, PEER_T_GO, 0, &why) == PEER_V_PASS);
+	}
 	/* loss alone does not fail one app (the Mac applies the script's limit) */
 	s.recv = 150;
 	s.lost = 50;
@@ -399,6 +445,7 @@ int main(void) {
 	test_rtt();
 	test_jw_and_caps();
 	test_verdict();
+	test_guards();
 	if (g_fail != 0) {
 		printf("%d check(s) FAILED\n", g_fail);
 		return 1;

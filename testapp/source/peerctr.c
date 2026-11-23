@@ -19,7 +19,7 @@
 
 #define PEER_DIR "sdmc:/3ds-mcp/testapp"
 #define RUN_PATH PEER_DIR "/peer-run.json"
-#define USED_PATH PEER_DIR "/peer-run.used"
+#define USED_PATH PEER_DIR "/peer-run.used"   // an old copy of the run file: removed, never written any more
 #define BAD_PATH PEER_DIR "/peer-bad.jsonl"
 #define SOC_BUF 0x40000u
 #define UDS_SHARED 0x3000u
@@ -31,6 +31,9 @@
 #define PROGRESS_EVERY 50u
 #define CONNECT_MS 2000u
 #define SEND_MS 1000u
+#define SHOW_MS 250u
+#define BYE_COPIES 3u
+#define BYE_GAP_MS 20u
 
 // libctru's UDS_CHECK_SENDTO_FATALERROR compares a signed Result with an unsigned constant (-Werror=sign-compare)
 static int send_fatal(Result rc) {
@@ -49,6 +52,8 @@ typedef struct {
 	uint32_t seq;
 	uint64_t t_begin;   // tick when the retry loops began
 	int hit_end;
+	const char *state;   // for the status line
+	uint64_t t_show;     // tick of the last status refresh
 } ctx_t;
 
 // A transport as the join's echo loop sees it. recv: 1 = got a whole message, 0 = nothing yet, -1 = stream bad.
@@ -66,12 +71,38 @@ static void sleep_ms(uint32_t ms) {
 	svcSleepThread((int64_t)ms * 1000000LL);
 }
 
+// S4: one status line at a fixed place, refreshed at most every 250 ms, then flushed so a screenshot sees it.
+static void show(ctx_t *c) {
+	uint64_t now = now_tick();
+	uint64_t to;
+	if (c->t_show != 0 && now - c->t_show < (uint64_t)SHOW_MS * PEER_TICKS_PER_S / 1000u) {
+		return;
+	}
+	c->t_show = now;
+	if (now < c->run.start_tick) {
+		to = (c->run.start_tick - now) / PEER_TICKS_PER_S;
+		printf("\x1b[4;1H\x1b[2K%s sent %lu recv %lu lost %lu start in %lus", c->state, (unsigned long)c->st.sent,
+			(unsigned long)c->st.recv, (unsigned long)c->st.lost, (unsigned long)to);
+	} else {
+		to = now < c->run.end_tick ? (c->run.end_tick - now) / PEER_TICKS_PER_S : 0;
+		printf("\x1b[4;1H\x1b[2K%s sent %lu recv %lu lost %lu end in %lus", c->state, (unsigned long)c->st.sent,
+			(unsigned long)c->st.recv, (unsigned long)c->st.lost, (unsigned long)to);
+	}
+	gfxFlushBuffers();
+	gfxSwapBuffers();
+}
+
 static int ended(ctx_t *c) {
+	show(c);
 	if (peer_past_end(now_tick(), &c->run)) {
 		c->hit_end = 1;
 		return 1;
 	}
-	return !aptMainLoop();
+	if (!aptMainLoop()) {
+		c->st.quit = 1;   // B1: the app was closed; the verdict never calls this a finished script
+		return 1;
+	}
+	return 0;
 }
 
 // ---- evidence ----
@@ -99,6 +130,18 @@ static void ev_err(ctx_t *c, const char *what, uint32_t rc) {
 	}
 }
 
+static void ev_timed(ctx_t *c, const char *ev, uint32_t n, uint64_t t0) {
+	char b[PEER_EV_LINE_MAX];
+	uint64_t now = now_tick();
+	emit(c, b, peer_fmt_timed(b, sizeof(b), &c->run, now, ev, n, peer_ticks_to_ms(now - t0)), 0);
+}
+
+static void ev_closed(ctx_t *c, const char *what) {
+	char b[PEER_EV_LINE_MAX];
+	uint64_t now = now_tick();
+	emit(c, b, peer_fmt_closed(b, sizeof(b), &c->run, now, what, peer_over_ms(now, &c->run)), 0);
+}
+
 static void ev_fatal(ctx_t *c, const char *what, uint32_t rc) {
 	c->st.errors++;
 	ev_err(c, what, rc);
@@ -110,6 +153,8 @@ int peerctr_pending(void) {
 	return stat(RUN_PATH, &sb) == 0;
 }
 
+static void write_bad(const char *reason);
+
 static int read_run(char *buf, size_t cap, size_t *len) {
 	FILE *fp = fopen(RUN_PATH, "rb");
 	size_t n;
@@ -118,8 +163,10 @@ static int read_run(char *buf, size_t cap, size_t *len) {
 	}
 	n = fread(buf, 1, cap, fp);   // cap is PEER_RUN_MAX + 1: one byte over is "too big" to the parser
 	(void)fclose(fp);
-	(void)remove(USED_PATH);
-	(void)rename(RUN_PATH, USED_PATH);
+	(void)remove(USED_PATH);   // S3: the run file may hold the host's address; it never stays on the card
+	if (remove(RUN_PATH) != 0) {
+		write_bad("run file not removed");   // the Mac sees that the next launch would loop into peer mode
+	}
 	*len = n;
 	return 0;
 }
@@ -174,12 +221,15 @@ static int wait_reply(ctx_t *c, io_t *io, uint32_t want_seq, uint8_t *m, uint64_
 static void join_script(ctx_t *c, io_t *io) {
 	uint8_t out[PEER_MSG_MAX], in[PEER_MSG_MAX];
 	uint32_t s, i;
-	for (s = 0; s < c->run.n_steps && !c->hit_end; s++) {
+	for (s = 0; s < c->run.n_steps && !c->hit_end && !c->st.quit; s++) {
 		const peer_step *st = &c->run.steps[s];
 		if (st->kind == PEER_STEP_HOLD) {
 			uint64_t until = now_tick() + (uint64_t)st->a * PEER_TICKS_PER_S;
 			while (now_tick() < until && !ended(c)) {
 				sleep_ms(20);
+			}
+			if (now_tick() >= until) {
+				c->st.steps_done++;
 			}
 			continue;
 		}
@@ -210,10 +260,18 @@ static void join_script(ctx_t *c, io_t *io) {
 				ev_event(c, "progress", c->st.sent);
 			}
 		}
+		if (i == st->a) {
+			c->st.steps_done++;
+		}
 	}
-	if (!c->hit_end && c->st.errors == 0) {
-		if (peer_msg_build(out, sizeof(out), c->gid_hash, c->seq++, PEER_MSG_BYE, PEER_MSG_MIN) > 0) {
-			(void)io->send(io->h, out, PEER_MSG_MIN);   // a lost BYE only leaves the host to run to end_tick
+	if (!c->hit_end && !c->st.quit && c->st.errors == 0 && c->st.steps_done == c->run.n_steps) {
+		for (i = 0; i < BYE_COPIES; i++) {   // S5: a UDS frame can be lost; the host counts each source's BYE once
+			if (peer_msg_build(out, sizeof(out), c->gid_hash, c->seq++, PEER_MSG_BYE, PEER_MSG_MIN) > 0) {
+				(void)io->send(io->h, out, PEER_MSG_MIN);
+			}
+			if (i + 1 < BYE_COPIES) {
+				sleep_ms(BYE_GAP_MS);
+			}
 		}
 		c->st.script_done = 1;
 	}
@@ -307,7 +365,7 @@ static void sock_host(ctx_t *c) {
 	int lfd = socket(AF_INET, SOCK_STREAM, 0);
 	struct sockaddr_in a;
 	tcp_t conn[PEER_JOINS_MAX];
-	uint32_t nconn = 0, i;
+	uint32_t nconn = 0, i, byed = 0;
 	uint8_t m[PEER_MSG_MAX];
 	if (lfd < 0 || set_nonblock(lfd) != 0) {
 		ev_fatal(c, "socket", (uint32_t)errno);
@@ -366,10 +424,10 @@ static void sock_host(ctx_t *c) {
 					c->st.bad++;
 					continue;
 				}
-				c->st.recv++;
-				if (type == PEER_MSG_BYE) {
-					c->st.byes++;
-				} else if (tcp_send_all(conn[i].fd, m, n, c) == 0) {
+				if (!peer_host_take(&c->st, &byed, i, type)) {
+					continue;
+				}
+				if (tcp_send_all(conn[i].fd, m, n, c) == 0) {
 					c->st.sent++;
 				} else {
 					c->st.lost++;
@@ -426,6 +484,7 @@ static int sock_connect_try(ctx_t *c, uint32_t wait_ms) {
 
 static void sock_join(ctx_t *c) {
 	uint32_t tries = 0, left;
+	uint64_t t_try = 0;
 	tcp_t t;
 	void *h[2];
 	io_t io;
@@ -435,6 +494,7 @@ static void sock_join(ctx_t *c) {
 		uint64_t t0 = now_tick();
 		uint32_t used;
 		tries++;
+		t_try = t0;
 		t.fd = sock_connect_try(c, left < CONNECT_MS ? left : CONNECT_MS);
 		if (t.fd >= 0) {
 			break;
@@ -450,7 +510,7 @@ static void sock_join(ctx_t *c) {
 		return;
 	}
 	c->st.connected = 1;
-	ev_event(c, "connected", tries);
+	ev_timed(c, "connected", tries, t_try);
 	h[0] = &t;
 	h[1] = c;
 	io.send = sock_io_send;
@@ -529,13 +589,7 @@ static void uds_host(ctx_t *c) {
 				c->st.bad++;
 				continue;
 			}
-			c->st.recv++;
-			if (type == PEER_MSG_BYE) {
-				if (src < 16u && !(byed & (1u << src))) {
-					byed |= 1u << src;
-					c->st.byes++;
-				}
-			} else {
+			if (peer_host_take(&c->st, &byed, src, type)) {
 				rc = udsSendTo(src, UDS_CHANNEL, UDS_SENDFLAG_Default, m, n);
 				if (send_fatal(rc)) {
 					c->st.lost++;
@@ -558,20 +612,26 @@ static int uds_find_and_connect(ctx_t *c, uds_t *u) {
 	void *tmp = malloc(0x4000);
 	uint32_t tries = 0, left;
 	int ok = 0;
+	uint64_t t_conn = 0;
 	if (tmp == NULL) {
 		ev_fatal(c, "malloc", 0);
 		return 0;
 	}
 	while (!ok && (left = peer_scan_left_ms(now_tick(), c->t_begin, &c->run)) > 0 && !ended(c)) {
 		uint64_t t0 = now_tick();
+		if (!peer_may_block(t0, &c->run)) {   // S2: under 10 s to end_tick, no new blocking NWM call
+			ev_event(c, "scan_stopped", 0);
+			break;
+		}
 		udsNetworkScanInfo *nets = NULL;
 		size_t total = 0, k;
 		uint32_t used;
 		Result rc;
+		uint64_t t1 = 0;
 		tries++;
 		memset(tmp, 0, 0x4000);
 		rc = udsScanBeacons(tmp, 0x4000, &nets, &total, UDS_WLANCOMM, 0, NULL, false);
-		ev_event(c, "scan", tries);
+		ev_timed(c, "scan", tries, t0);
 		if (R_FAILED(rc)) {
 			ev_err(c, "udsScanBeacons", (uint32_t)rc);
 		}
@@ -586,10 +646,15 @@ static int uds_find_and_connect(ctx_t *c, uds_t *u) {
 			if (h != c->gid_hash) {
 				continue;
 			}
+			t1 = now_tick();
+			if (!peer_may_block(t1, &c->run)) {
+				break;
+			}
 			rc = udsConnectNetwork(&nets[k].network, UDS_PASS, sizeof(UDS_PASS), &u->bind,
 				UDS_BROADCAST_NETWORKNODEID, UDSCONTYPE_Client, UDS_CHANNEL, UDS_DEFAULT_RECVBUFSIZE);
 			if (R_SUCCEEDED(rc)) {
 				ok = 1;
+				t_conn = t1;
 			} else {
 				ev_err(c, "udsConnectNetwork", (uint32_t)rc);
 			}
@@ -606,7 +671,7 @@ static int uds_find_and_connect(ctx_t *c, uds_t *u) {
 	}
 	free(tmp);
 	if (ok) {
-		ev_event(c, "connected", tries);
+		ev_timed(c, "connected", tries, t_conn);
 	}
 	return ok;
 }
@@ -647,6 +712,7 @@ static void run_session(ctx_t *c) {
 			sock_join(c);
 		}
 		(void)socExit();
+		ev_closed(c, "socExit");
 		free(buf);
 	} else {
 		Result rc = udsInit(UDS_SHARED, NULL);
@@ -660,6 +726,7 @@ static void run_session(ctx_t *c) {
 			uds_join(c);
 		}
 		udsExit();
+		ev_closed(c, "udsExit");
 	}
 }
 
@@ -669,7 +736,7 @@ static void finish(ctx_t *c, int tick_state) {
 	int v = peer_verdict(&c->run, &c->st, tick_state, c->hit_end, &why);
 	emit(c, b, peer_fmt_summary(b, sizeof(b), &c->run, now_tick(), &c->st, &c->ev), 0);
 	emit(c, b, peer_fmt_verdict(b, sizeof(b), &c->run, now_tick(), v, why), 1);
-	printf("peer %s: %s (%s)\n", c->run.gid, peer_verdict_name(v), why);
+	printf("\x1b[6;1Hpeer %s: %s (%s)\n", c->run.gid, peer_verdict_name(v), why);
 }
 
 static void wait_leave(void) {
@@ -709,12 +776,15 @@ int peerctr_main(void) {
 	c.fp = fopen(path, "wb");
 	emit(&c, b, peer_fmt_start(b, sizeof(b), &c.run, now_tick(), c.gid_hash), 0);
 	tick_state = peer_tick_check(now_tick(), &c.run);
+	c.state = "waiting";
 	while (tick_state == PEER_T_WAIT && aptMainLoop() && !peer_past_end(now_tick(), &c.run)) {
+		show(&c);
 		sleep_ms(2);
 		tick_state = peer_tick_check(now_tick(), &c.run);
 	}
 	if (tick_state == PEER_T_GO) {
 		c.t_begin = now_tick();
+		c.state = "running";
 		ev_event(&c, "go", 0);
 		run_session(&c);
 	} else if (tick_state == PEER_T_WAIT) {

@@ -49,6 +49,8 @@ typedef struct {
 	peer_step steps[PEER_STEP_MAX];
 } peer_run;
 
+/* The host never runs its script: it echoes until every join's BYE or end_tick. The parser still wants a non-empty
+ * script for it. */
 /* Parse the run file: one flat JSON object. Keys: role ("host"|"join"), transport ("sock"|"uds"), gid ([A-Za-z0-9_-],
  * 1 to 32), fit_tick, start_tick, end_tick (unsigned integers, fit <= start < end), script (array of "echo <count>
  * <size>" or "hold <seconds>"), and optional peer (join + sock: dotted IPv4), port, scan_s, joins. Unknown keys, a
@@ -68,6 +70,12 @@ int peer_past_end(uint64_t now, const peer_run *r);       /* 1 when now >= end_t
 uint32_t peer_ticks_to_ms(uint64_t ticks);                /* saturates at 0xFFFFFFFF */
 /* Milliseconds a retry loop may still run: min(scan_s * 1000 since `since_tick`, until end_tick); 0 = stop. */
 uint32_t peer_scan_left_ms(uint64_t now, uint64_t since_tick, const peer_run *r);
+
+/* S2: a blocking UDS call (scan, connect, create) may start only with at least PEER_BLOCK_GUARD_S before end_tick. */
+#define PEER_BLOCK_GUARD_S 10u
+int peer_may_block(uint64_t now, const peer_run *r);
+/* Milliseconds past end_tick (0 when now is before it); saturates. For the "closed" line. */
+uint32_t peer_over_ms(uint64_t now, const peer_run *r);
 
 /* ---- messages: 16-byte header (magic "MCPP", gid hash u32, seq u32, type u8, 0, length u16), then a fill the
  * receiver checks. All little-endian. ---- */
@@ -96,9 +104,16 @@ typedef struct {
 	uint32_t joins_seen, byes;   /* host */
 	int connected;               /* join: 1 once connected; host: 1 once listening or the network is up */
 	int script_done;             /* 1 once every step ran to its end */
+	uint8_t steps_done;          /* join: steps that ran to their end (an echo step sent all its messages, a hold ran its seconds) */
+	int quit;                    /* 1 when the app was closed (HOME then close, or killed) before the run ended */
 	peer_rtt rtt;
 } peer_stats;
 void peer_stats_init(peer_stats *s);
+
+/* S5: the host takes one message from `src` (a UDS node id, or a socket's index; below 32). DATA counts in recv and
+ * returns 1 (echo it back). BYE counts in byes once per src (`*byed` is the host's bitmask) and returns 0; a repeated
+ * BYE changes nothing. Neither counts BYE in recv. */
+int peer_host_take(peer_stats *s, uint32_t *byed, unsigned src, uint8_t type);
 
 /* ---- the app's own verdict (the Mac decides the group's; this is one app's reading of its own run) ---- */
 enum { PEER_V_PASS = 0, PEER_V_FAIL = 1, PEER_V_MISSED = 2, PEER_V_ENDED = 3 };
@@ -136,6 +151,10 @@ void peer_ev_refuse(peer_ev *e);
 /* Whole lines the peer mode writes; each returns the length or -1 (see peer_jw_end). `tick` is the console tick. */
 int peer_fmt_start(char *buf, size_t cap, const peer_run *r, uint64_t tick, uint32_t gid_hash);
 int peer_fmt_event(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *ev, uint32_t n);
+/* Like peer_fmt_event, plus the call's elapsed milliseconds ("scan", "connected" lines; S2). */
+int peer_fmt_timed(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *ev, uint32_t n, uint32_t ms);
+/* After udsExit / socExit returned: `what` names the call, over_ms is peer_over_ms at that moment (S2). */
+int peer_fmt_closed(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *what, uint32_t over_ms);
 int peer_fmt_err(char *buf, size_t cap, const peer_run *r, uint64_t tick, const char *what, uint32_t rc);
 int peer_fmt_summary(char *buf, size_t cap, const peer_run *r, uint64_t tick, const peer_stats *s, const peer_ev *e);
 /* The last line: the app's own verdict. */
