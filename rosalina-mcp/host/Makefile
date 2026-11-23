@@ -17,7 +17,8 @@ endif
 
 TESTS := test_smoke test_sha256
 TESTS += test_hmac test_b32 test_crc32 test_proto test_ini test_lists
-BUILD := build
+# SAN=1 builds into its own folder: a leftover ASan binary run without the ASan DLL on PATH dies silently (2026-11-23)
+BUILD := build$(if $(filter 1,$(SAN)),-san,)
 
 # M1a-2: policy, journal, replace sequences
 TESTS += test_policy test_journal test_fsseq
@@ -60,7 +61,7 @@ TESTS += test_arm test_arm_off
 
 .PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
-	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || exit 1; done
+	@for t in $(TESTS); do echo "== $$t"; if [ "$$t" = test_fakeconsole ]; then $(BUILD)/$$t $(BUILD)/fakeconsole; else $(BUILD)/$$t; fi || { echo "FAIL $$t: exit $$?"; exit 1; }; done
 	@echo "host tests green"
 
 $(BUILD)/%: %.c | $(BUILD)
@@ -212,4 +213,4 @@ $(BUILD):
 	mkdir -p $@
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf build build-san

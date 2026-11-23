@@ -41,4 +41,5 @@ console.toml
 rosalina-mcp/.upstream/
 rosalina-mcp/out/
 rosalina-mcp/host/build/
+rosalina-mcp/host/build-san/
 rosalina-mcp/tools-win/
