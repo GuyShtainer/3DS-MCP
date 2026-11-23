@@ -715,7 +715,8 @@ class Rig:
     def __init__(self, fake, directory, tmp: Path, *options: str, policy: Policy | None = None, jobs: TreeJobs | None = None):
         self.fake = fake(*options)
         self.view = GrantView()
-        self.table = RouteTable(lambda: det(), lambda: 0.0)
+        caps = 0x1FFF if "--arm" in options else 0x1FFF & ~(1 << 3)  # CAP_ARM only for a fake that carries bytes 110 and 111 (M5-1 B fix 2, N4)
+        self.table = RouteTable(lambda: det(caps=caps), lambda: 0.0)
         self.table.refresh()
         target = link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port)
         self.links: list[link.Link] = []

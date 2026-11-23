@@ -119,7 +119,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         disarmed: list[int] = []  # the ARM bits the link stopped before the walls spoke: a refusal after that is FAILED (S5)
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
-            problem, stopped_bits = release_link_armed_bits(lk)  # PLAN 2.5: bulk jobs disarm what the link armed, then read STATUS again
+            problem, stopped_bits = release_link_armed_bits(lk, budget_s, arm_carried=runner.arm_carried)  # PLAN 2.5: bulk jobs disarm what the link armed, then read STATUS again
             disarmed.append(stopped_bits)
             if problem is not None:
                 return after_disarm(problem, stopped_bits)

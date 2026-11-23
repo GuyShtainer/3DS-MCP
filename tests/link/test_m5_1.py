@@ -24,15 +24,15 @@ from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.ir import NEUTRAL_PACKET, send_neutral_udp
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.link.armctl import release_link_armed
-from threeds_mcp.link.armstate import arm_notice, armed_bits
+from threeds_mcp.link.armctl import release_link_armed, release_link_armed_bits
+from threeds_mcp.link.armstate import arm_notice, armed_bits, started_by_link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.detect import CAP_ARM
 from threeds_mcp.input.tools import play_budget
 from threeds_mcp.server.deadlines import read_budget
 from threeds_mcp.server.facade import LumaCheck
 from threeds_mcp.server.latchfiles import read_latch
-from threeds_mcp.server.linkarm import ArmLink
+from threeds_mcp.server.linkarm import ARM_STEP_S, ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -228,6 +228,7 @@ class ArmRig:
         target = link.LinkTarget("127.0.0.1", FAKE_KEY, port) if target_ok else None
         self.neutral, self.neutral_times = neutral_recorder()
         self.arms: list[tuple[int, bool]] = []
+        self.budgets: list[float | None] = []  # the budget each ARM / DISARM was given (S-1)
         self.runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=self._factory)
         specs = [ToolSpec("n3ds_t_read5", n3ds_t_read, Kind.CONSOLE, "test read", read_budget(HALT_S), needs_gdb=True),
                  ToolSpec("n3ds_t_press5", n3ds_t_press, Kind.CONSOLE, "test press", play_budget([100]))]  # the REAL budgets (B1)
@@ -240,9 +241,10 @@ class ArmRig:
         lk = link.Link(target, clock=link.Clock(5.0), io_timeout=10.0, neutral_step=self.neutral)
         original = lk.arm
 
-        def counting(bits, *, disarm=False):  # noqa: ANN001
+        def counting(bits, *, disarm=False, budget_s=None):  # noqa: ANN001
             self.arms.append((bits, disarm))
-            return original(bits, disarm=disarm)
+            self.budgets.append(budget_s)
+            return original(bits, disarm=disarm, budget_s=budget_s)
 
         lk.arm = counting  # type: ignore[method-assign]
         return lk
@@ -676,9 +678,9 @@ async def test_s2_a_launch_whose_check_7_started_the_debugger_gets_its_disarm_af
     sent: list[bool] = []
     original = link.Link.arm
 
-    def counting(self, bits, *, disarm=False):  # noqa: ANN001
+    def counting(self, bits, *, disarm=False, budget_s=None):  # noqa: ANN001
         sent.append(disarm)
-        return original(self, bits, disarm=disarm)
+        return original(self, bits, disarm=disarm, budget_s=budget_s)
 
     monkeypatch.setattr(link.Link, "arm", counting)
     runner = arm_runner(f)
@@ -834,9 +836,9 @@ async def test_s5_a_cancel_during_check_7s_arm_writes_a_transcript_line_that_mat
     r = arm_rig()
     original = link.Link.arm
 
-    def slow(self, bits, *, disarm=False):  # noqa: ANN001
+    def slow(self, bits, *, disarm=False, budget_s=None):  # noqa: ANN001
         time.sleep(0.6)  # the ARM thread cannot be cut: the cancel meets it with the effect pending
-        return original(self, bits, disarm=disarm)
+        return original(self, bits, disarm=disarm, budget_s=budget_s)
 
     monkeypatch.setattr(link.Link, "arm", slow)
     proof = r.h.rig.gdb.check
@@ -854,3 +856,213 @@ async def test_s5_a_cancel_during_check_7s_arm_writes_a_transcript_line_that_mat
     assert len(lines) == 1 and lines[-1]["class"] == "FAILED" and lines[-1]["reason"] == "cancelled", lines  # never "REFUSED: nothing was sent"
     assert bool(lines[-1]["latch"]) == bool(r.h.rig.guard.latch_calls)  # the line matches the latch (the ARM was answered, so none)
     assert r.byte("debugger") == 2  # and the debugger really is on, which the line says
+
+
+# ==== fix lane 2 (M5-1 B re-check): S-1, S-2, N4, N-C and the nits ====================================================================
+from tests.link.scripted import Conn, ScriptedConsole  # noqa: E402
+from threeds_mcp.server.results import Unknown  # noqa: E402
+
+LOST_ARM_KEY = bytes(range(10, 42))
+LOST_ARM_SCALE = 200.0
+
+
+def test_s1_a_lost_arm_reply_with_no_reconnect_ends_at_the_step_time_not_69_s_later():
+    """The console takes the ARM and never answers, then drops every new connection. With the step's own time (the real
+    ``ARM_STEP_S``) the wait and the settle end there: UNKNOWN ``no_reconnect_in_budget``. Without it the reply wait alone
+    ran 60 s and the settle 30 s more."""
+
+    def scenario(conn: Conn) -> None:
+        if conn.index == 0:
+            conn.serve({frames.T_ARM: lambda c, f: time.sleep(5), frames.T_STATUS: lambda c, f: c.ok(status_payload())})
+        # later connections are dropped after AUTH: the console is away
+
+    console = ScriptedConsole(LOST_ARM_KEY, scenario)
+    console.scale = LOST_ARM_SCALE
+    clock = link.Clock(LOST_ARM_SCALE)
+    try:
+        with link.Link(link.LinkTarget("127.0.0.1", LOST_ARM_KEY, console.port), clock=clock, io_timeout=10.0) as lk:
+            start = clock.now()
+            result = lk.arm(2, budget_s=ARM_STEP_S)
+            elapsed = clock.now() - start
+    finally:
+        console.stop()
+    assert (result.kind, result.code) == (ResultKind.UNKNOWN, "no_reconnect_in_budget") and result.latches, result
+    assert elapsed <= ARM_STEP_S + 3.0, elapsed  # scaled clock jitter; the unfixed step ran about 90 s
+
+
+def test_s1_an_arm_with_no_time_left_sends_nothing(fake, sent_frames):
+    with new_link(fake("--arm")) as lk:
+        result = lk.arm(2, budget_s=0.0)
+        gone = lk.arm(2, disarm=True, budget_s=0.0)
+    assert (result.kind, result.code, result.proof) == (ResultKind.REFUSED, "no_budget", "nothing_sent") and gone.code == "no_budget"
+    assert frames.T_ARM not in sent_frames and frames.T_DISARM not in sent_frames
+
+
+async def test_s1_check_7_hands_the_step_time_to_the_link(arm_rig):
+    r = arm_rig()
+    assert (await r.text("n3ds_t_read5")).startswith("OK")
+    assert r.arms == [(2, False)] and r.budgets[0] is not None and 0 < r.budgets[0] <= ARM_STEP_S
+
+
+async def test_s1_the_input_arm_hands_the_step_time_to_the_link(arm_rig):
+    r2 = arm_rig()
+    assert (await r2.text("n3ds_t_press5")).startswith("REFUSED health_due")
+    assert r2.arms == [(1, False)] and r2.budgets[0] is not None and 0 < r2.budgets[0] <= ARM_STEP_S
+
+
+async def test_s1_the_launch_hooks_and_the_bulk_disarm_hand_the_time_they_have_to_the_link(fake, monkeypatch):
+    f = fake("--arm")
+    table = RouteTable(lambda: det(), lambda: 0.0)
+    table.refresh()
+    runner = LinkRunner(table, GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
+                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+    seen: list[float | None] = []
+    original = link.Link.arm
+
+    def recording(self, bits, *, disarm=False, budget_s=None):  # noqa: ANN001
+        seen.append(budget_s)
+        return original(self, bits, disarm=disarm, budget_s=budget_s)
+
+    monkeypatch.setattr(link.Link, "arm", recording)
+    hooks = build_link_hooks(runner)
+    session = SimpleNamespace(time_left_s=lambda: 100.0, mark_effect_pending=lambda e: None, clear_effect_pending=lambda: None)
+    assert await hooks.arm(session) is True and await hooks.disarm(session) == ""
+    assert len(seen) == 2 and all(b is not None and b > 0 for b in seen), seen
+    with new_link(f) as lk:
+        assert original(lk, 2).kind is ResultKind.OK
+        problem, stopped = release_link_armed_bits(lk, 0.0)  # no time left: the DISARM is not sent, nothing is stopped
+    assert problem is not None and problem.code == "no_budget" and stopped == 0
+    assert read_status(f).debugger_arm == 2
+
+
+def lowmem(monkeypatch) -> None:  # noqa: ANN001
+    original = link.LinkClient.status_info
+    monkeypatch.setattr(link.LinkClient, "status_info", lambda self: dataclasses.replace(original(self), free_system=1, floor=100))
+
+
+async def test_s2_check_7_with_a_lost_arm_reply_and_a_low_memory_status_names_the_cause_and_the_fix(arm_rig, lose_reply, monkeypatch):
+    r = arm_rig("--arm-byte-debugger", "255")
+    lowmem(monkeypatch)
+    lose_reply(frames.T_ARM)
+    text = await r.text("n3ds_t_read5")
+    assert "UNKNOWN" in text and text.startswith("LATCH SET"), text
+    assert "low memory" in text and "Close any open applet" in text, text
+
+
+async def test_s2_a_launch_arm_with_a_lost_reply_and_a_low_memory_status_names_the_cause_and_the_fix(fake, lose_reply, monkeypatch):
+    f = fake("--arm", "--arm-byte-debugger", "255")
+    table = RouteTable(lambda: det(), lambda: 0.0)
+    table.refresh()
+    runner = LinkRunner(table, GrantView(), link_target=lambda: link.LinkTarget("127.0.0.1", FAKE_KEY, f.port),
+                        link_factory=lambda t: link.Link(t, clock=link.Clock(5.0), io_timeout=10.0))
+    lowmem(monkeypatch)
+    lose_reply(frames.T_ARM)
+    session = SimpleNamespace(time_left_s=lambda: 100.0, mark_effect_pending=lambda e: None, clear_effect_pending=lambda: None)
+    with pytest.raises(Unknown) as raised:
+        await build_link_hooks(runner).arm(session)
+    assert "low memory" in raised.value.text and "Close any open applet" in raised.value.text, raised.value.text
+
+
+async def test_s2_a_call_that_ends_ok_gets_no_low_memory_words(arm_rig, monkeypatch):
+    r = arm_rig()
+    lowmem(monkeypatch)  # low on memory but the ARM is answered: nothing to explain
+    assert (await r.text("n3ds_t_read5")).startswith("OK")
+
+
+async def test_n4_an_unreadable_byte_110_sends_no_arm_plays_the_old_way_and_says_so(arm_rig, caplog):
+    r = arm_rig("--arm-byte-input", "255")
+    with caplog.at_level("WARNING", logger="threeds_mcp.gate"):
+        result = await r.h.call("n3ds_t_press5")
+    assert result.content[0].text.startswith("OK"), result  # type: ignore[union-attr]
+    assert r.arms == [] and len(r.h.rig.guard.plays) == 1
+    assert '"arm_byte": "unreadable"' in result.content[0].text, result  # type: ignore[union-attr]
+    assert any("byte 110" in rec.getMessage() for rec in caplog.records)
+
+
+async def test_n4_a_byte_110_that_status_does_not_carry_is_the_same_case(arm_rig):
+    r = arm_rig("--status-len", "110")
+    result = await r.h.call("n3ds_t_press5")
+    assert result.content[0].text.startswith("OK") and r.arms == []  # type: ignore[union-attr]
+    assert '"arm_byte": "unreadable"' in result.content[0].text  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("opts", [("--arm-byte-input", "255"), ("--arm-byte-debugger", "7"), ("--status-len", "111")])
+def test_n4_the_bulk_release_on_a_console_with_arm_is_refused_before_any_disarm(fake, sent_frames, opts):
+    f = fake("--arm", *opts)
+    with new_link(f, neutral=neutral_recorder()[0]) as lk:
+        problem, stopped = release_link_armed_bits(lk, None, arm_carried=True)
+    assert problem is not None and (problem.kind, problem.code, problem.proof) == (ResultKind.REFUSED, "arm_unreadable", "nothing_sent")
+    assert stopped == 0 and frames.T_DISARM not in sent_frames
+
+
+def test_n4_a_console_without_arm_keeps_installing(fake, sent_frames):
+    with new_link(fake("--arm", "--status-len", "110")) as lk:
+        assert release_link_armed_bits(lk, None) == (None, 0)
+
+
+async def test_n4_a_folder_copy_on_a_console_with_arm_and_an_unreadable_byte_is_refused(fake, isolated_env, tmp_path, monkeypatch):
+    real = treejob.tree_problems
+    monkeypatch.setattr(treejob, "tree_problems", lambda status: [p for p in real(status) if "armed" in p])
+    t = TreeRig(fake, isolated_env, tmp_path, "--arm", "--arm-byte-debugger", "255")
+    src = make_tree(tmp_path, 2)
+    text = await t.text("n3ds_tree_put", local=str(src), path="/3ds-mcp/tree-unreadable")
+    assert text.startswith("REFUSED") and "cannot be read" in text, text
+
+
+async def test_nc_an_arm_answered_busy_is_refused_with_what_to_do(arm_rig, monkeypatch):
+    r = arm_rig()
+    original = link.LinkClient.call_s
+
+    def busy(self, frame_type, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if frame_type == frames.T_ARM:
+            raise link.ConsoleError(int(frames.ErrorCode.BUSY), 0)
+        return original(self, frame_type, *args, **kwargs)
+
+    monkeypatch.setattr(link.LinkClient, "call_s", busy)
+    text = await r.text("n3ds_t_read5")
+    assert text.startswith("REFUSED"), text
+    assert "close the Rosalina menu" in text and "wait a minute" in text and "reboot" in text, text
+    assert read_latch(state_dir()) is None
+
+
+async def test_n2_an_arm_answered_already_on_says_the_debugger_is_on_not_that_the_link_started_it(arm_rig):
+    r = arm_rig("--arm-state", "2", luma="v0.0-not-accepted")
+    text = await r.text("n3ds_t_read5")
+    assert text.startswith("FAILED luma_version") and "the debugger is on" in text and "the link started" not in text, text
+
+
+async def test_n3_a_lease_that_ended_during_the_arm_is_failed_and_says_the_debugger_is_on(arm_rig, monkeypatch):
+    from threeds_mcp.server.gate import GateSession
+    from threeds_mcp.server.results import Reason, Refused
+
+    r = arm_rig()
+    original = GateSession.recheck
+    calls = {"n": 0}
+
+    async def recheck(self, lease_required_s=None):  # noqa: ANN001, ANN202
+        calls["n"] += 1
+        if calls["n"] == 2:  # the first is the gate's own (checks 5 and 6); the second is the one after the OK ARM
+            raise Refused(Reason.LEASE_SHORT, "the lease ended")
+        return await original(self, lease_required_s)
+
+    monkeypatch.setattr(GateSession, "recheck", recheck)
+    text = await r.text("n3ds_t_read5")
+    assert text.startswith("FAILED") and "the debugger is on" in text, text
+    assert r.arms == [(2, False)]
+
+
+def test_n5_started_reads_only_the_pair_the_arm_asked_for():
+    both = link.Settled(ResultKind.OK, "ok", "console_reply", value=((1, 0), (2, 0)))
+    assert started_by_link(both, 1) is True and started_by_link(both, 2) is False
+    other = link.Settled(ResultKind.OK, "ok", "console_reply", value=((2, 0), (1, 0)))
+    assert started_by_link(other, 1) is False and started_by_link(other, 2) is True
+
+
+def test_n6_n3ds_status_showing_the_arm_notice_keeps_the_next_link_result_from_repeating_it():
+    base = frames.decode_status(status_payload(tail={"input_arm": 2, "debugger_arm": 0}))
+    table = RouteTable(lambda: det(), lambda: 0.0)
+    table.refresh()
+    table.mark_lost("the link was lost (test)")
+    table.note_status(base)
+    assert table.describe()["console"]["arm_notice"]
+    assert table.take_notice() is None

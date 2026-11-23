@@ -27,7 +27,7 @@ from threeds_mcp.install.link_tools import REBOOT_FIRST, TitleManifest, build_li
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
-from threeds_mcp.link.detect import CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
+from threeds_mcp.link.detect import CAP_ARM, CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TitleEntry
 from threeds_mcp.server.app import assemble
 from threeds_mcp.server.gate import ServerIdentity
@@ -241,6 +241,7 @@ def manifest_of(app):
 class TRig:
     def __init__(self, fake, directory, *options, caps=CAPS_ALL, dead_link=False, confirmed=True):
         self.fake = fake("--titles", *options)
+        caps = caps if "--arm" in options else caps & ~(1 << CAP_ARM)  # CAP_ARM only for a fake that carries bytes 110 and 111 (M5-1 B fix 2, N4)
         self.table = RouteTable(lambda: det(caps=caps), lambda: 0.0)
         self.table.refresh()
         port = 9 if dead_link else self.fake.port
@@ -668,9 +669,9 @@ async def test_s7_launch_and_kill_over_the_wire_send_one_disarm_only_for_a_debug
     sent: list[bool] = []
     original = link.Link.arm
 
-    def counting(self, bits, *, disarm=False):  # noqa: ANN001
+    def counting(self, bits, *, disarm=False, budget_s=None):  # noqa: ANN001
         sent.append(disarm)
-        return original(self, bits, disarm=disarm)
+        return original(self, bits, disarm=disarm, budget_s=budget_s)
 
     monkeypatch.setattr(link.Link, "arm", counting)
     ctx, g, h = await x7_rig(state_dir(), RealHooks(arm_runner(f)))

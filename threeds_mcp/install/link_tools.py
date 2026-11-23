@@ -211,7 +211,7 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             if now != entry:
                 changed.append(True)
                 return link._refused("title_changed", "the title changed on the console since the decision; nothing was sent")
-            problem, stopped_bits = release_link_armed_bits(lk)  # PLAN 2.5: an install disarms what the link armed first
+            problem, stopped_bits = release_link_armed_bits(lk, max(end - lk.clock.now(), 0.0), arm_carried=runner.arm_carried)  # PLAN 2.5: an install disarms what the link armed first
             if problem is not None:
                 return after_disarm(problem, stopped_bits)
             return after_disarm(titles.install(data, facts, replace_old=replace_old, before=now, budget_s=max(end - lk.clock.now(), 0.0)),

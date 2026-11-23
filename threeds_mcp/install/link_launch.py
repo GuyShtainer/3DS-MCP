@@ -17,6 +17,7 @@ from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
 from threeds_mcp.link.armstate import started_by_link as _started_by_link
+from threeds_mcp.link.armstate import with_low_memory
 from threeds_mcp.link.detect import CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
@@ -35,7 +36,7 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
 
         def with_box(lk: link.Link, budget_s: float) -> link.Settled:
             got = call(lk, budget_s)
-            box.append(got)
+            box.append(with_low_memory(got, lk.last_status))  # S-2: the cause and the way out ride on the outcome's text
             return got
 
         await runner.run(session, tool, tool, with_box, decision=decision, render_with=lambda _s: ok(""), margin_s=FILE_MARGIN_S,
@@ -50,7 +51,7 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
         return entry is not None and entry.owned
 
     async def arm(session: GateSession) -> bool:
-        got = await one(session, "n3ds_launch", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT), "ARM the debugger")
+        got = await one(session, "n3ds_launch", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT, budget_s=b), "ARM the debugger")
         if got is None:
             return False  # no link ARM: the debugger is on by hand, as before
         if got.kind is link.ResultKind.UNKNOWN:
@@ -62,13 +63,13 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
         return _started_by_link(got) or bool(getattr(session, "debugger_started_by_link", False))
 
     async def disarm(session: GateSession) -> str:
-        got = await one(session, "n3ds_kill", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT, disarm=True), "DISARM the debugger")
+        got = await one(session, "n3ds_kill", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT, disarm=True, budget_s=b), "DISARM the debugger")
         if got is None:
             return "the link could not be reached to stop the debugger it started"
         if got.kind is link.ResultKind.UNKNOWN:
             raise Unknown(Reason.LINK_UNSETTLED, f"DISARM of the debugger could not be proven: {got.message or got.code}")
         if got.kind is not link.ResultKind.OK:
-            return f"DISARM of the debugger did not complete ({got.code}); it may still be on"
+            return f"DISARM of the debugger did not complete ({got.message or got.code}); it may still be on"
         return ""
 
     return LinkHooks(owned=owned, arm=arm, disarm=disarm)

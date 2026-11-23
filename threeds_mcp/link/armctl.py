@@ -16,10 +16,18 @@ def _names(bits: int) -> str:
     return " and ".join(name for name, bit in (("input", 1), ("the debugger", 2)) if bits & bit)
 
 
-def release_link_armed_bits(lk: Link) -> tuple[Settled | None, int]:
+def release_link_armed_bits(lk: Link, budget_s: float | None = None, *, arm_carried: bool = False) -> tuple[Settled | None, int]:
     """``release_link_armed`` and the ARM bits whose ``DISARM`` was answered OK (0 when nothing was stopped). A caller that refuses
-    for another reason afterwards says what changed with ``after_disarm``."""
-    return _release(lk)
+    for another reason afterwards says what changed with ``after_disarm``. ``budget_s`` is the time the caller has left: the
+    ``DISARM``'s settle never runs past it (M5-1 B fix 2, S-1). ``arm_carried`` is True for a console with CAP_ARM: a byte 110
+    or 111 that STATUS does not carry or cannot read then ends REFUSED ``arm_unreadable`` before any ``DISARM`` (N4)."""
+    return _release(lk, budget_s, arm_carried)
+
+
+def _refused_unreadable() -> Settled:
+    return Settled(ResultKind.REFUSED, "arm_unreadable", "nothing_sent",
+                   "STATUS byte 110 or 111 (who started input and the debugger) cannot be read on this console, so the job cannot tell what "
+                   "the link armed; nothing was stopped. Restart the link from the Rosalina menu (the Rosalina-MCP page), or reboot the console")
 
 
 def after_disarm(settled: Settled, stopped: int) -> Settled:
@@ -31,14 +39,16 @@ def after_disarm(settled: Settled, stopped: int) -> Settled:
     return Settled(ResultKind.FAILED, settled.code, settled.proof, f"{settled.message}; {note}" if settled.message else note)
 
 
-def _release(lk: Link) -> tuple[Settled | None, int]:
+def _release(lk: Link, budget_s: float | None = None, arm_carried: bool = False) -> tuple[Settled | None, int]:
     seen = _read_status(lk)
     if seen.kind is not ResultKind.OK:
         return seen, 0
+    if arm_carried and (seen.value.input_arm is None or seen.value.debugger_arm is None):  # type: ignore[union-attr]
+        return _refused_unreadable(), 0
     bits = armed_bits(seen.value)  # type: ignore[arg-type]
     if not bits:
         return None, 0
-    done = lk.arm(bits, disarm=True)
+    done = lk.arm(bits, disarm=True, budget_s=budget_s)
     if done.kind is not ResultKind.OK:
         return done, 0
     again = _read_status(lk)

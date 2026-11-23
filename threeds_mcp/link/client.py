@@ -1427,10 +1427,15 @@ class Link:
             return False
         return True
 
-    def arm(self, bits: int, *, disarm: bool = False) -> Settled:
+    def arm(self, bits: int, *, disarm: bool = False, budget_s: float | None = None) -> Settled:
         """ARM or DISARM (bits 1 input, 2 debugger). ``value`` is the decoded reply: ``((input state, code), (debugger
-        state, code))``. A service that failed (state 3) makes the result FAILED ``arm_failed``."""
+        state, code))``. A service that failed (state 3) makes the result FAILED ``arm_failed``. ``budget_s`` is the time the
+        caller has left (as for ``net_release``): a lost reply's settle never runs past it and ends UNKNOWN
+        ``no_reconnect_in_budget`` (M5-1 B fix 2, S-1: a worker thread cannot be cut by the gate's deadline). With no budget left
+        nothing is sent: REFUSED ``no_budget``."""
         name, ftype = ("DISARM", frames.T_DISARM) if disarm else ("ARM", frames.T_ARM)
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", f"{name} was not sent: the time for this step is used up")
         if disarm and bits & 1:
             if self._neutral_step is None:  # fail closed (M5-1 B1): no input stop without the neutral step; nothing is sent
                 return _refused("no_neutral_step", "DISARM of input was not sent: this link has no neutral step to run before input stops")
@@ -1456,7 +1461,8 @@ class Link:
         def on_done_ok(status: frames.Status) -> Settled:
             return _arm_from_status(name, bits, disarm, status)
 
-        return self.run(Op(op_id, name, ftype, verify=verify, on_done_ok=on_done_ok, ask_again=True), body)
+        budget_end = None if budget_s is None else self.clock.now() + budget_s  # after the neutral step: its 50 ms are not the step's
+        return self.run(Op(op_id, name, ftype, verify=verify, on_done_ok=on_done_ok, ask_again=True, budget_end=budget_end), body)
 
     def net_release(self, minutes: int, budget_s: float | None = None) -> Settled:
         """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply

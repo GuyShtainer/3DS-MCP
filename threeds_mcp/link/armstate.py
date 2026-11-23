@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 from threeds_mcp.link import frames
@@ -42,17 +43,30 @@ def low_memory_notice(status: frames.Status | None) -> str | None:
     return f"The console reports {status.low_memory}. {LOW_MEMORY_FIX}"
 
 
-def started_by_link(settled: Any) -> bool:
+def with_low_memory(settled: Any, status: frames.Status | None) -> Any:
+    """``settled`` with the low-memory words (cause and the way out) added to its message when the call did not end OK and its last
+    STATUS shows the sign (M5-1 B fix 2, S-2). The kind, code and proof are untouched; a call that ended OK passes through. For a
+    step whose result the user never sees on its own (the arming step, a launch or kill hook): ``LinkRunner`` leaves the arm
+    notice alone there, but the cause of a lost link must still reach the outcome."""
+    note = None if getattr(settled.kind, "value", None) == "OK" else low_memory_notice(status)
+    if note is None:
+        return settled
+    message = f"{settled.message}. {note}" if settled.message else note
+    return dataclasses.replace(settled, message=message)
+
+
+def started_by_link(settled: Any, bit: int = DEBUGGER_BIT) -> bool:
     """Who started a service, from an ``ARM`` answer (a ``Settled``). A console reply: the first service's state 1 is the link, 2
     already on. A STATUS-byte settle (a lost reply): 2 is the link, 1 by hand (PROTOCOL.md 11). The ARM of one bit carries one value
-    in the settle and a pair per service in the reply; the debugger is the second pair."""
+    in the settle and a pair per service in the reply: the pair read is the one ``bit`` asked for (input the first, the debugger the
+    second; N-5)."""
     value = settled.value
     if settled.proof == "status_byte":
         return isinstance(value, tuple) and len(value) == 1 and value[0] == 2
     try:
-        return value[1][0] == 1  # type: ignore[index]
+        return value[0 if bit == INPUT_BIT else 1][0] == 1  # type: ignore[index]
     except (TypeError, IndexError):
         return False
 
 
-__all__ = ["DEBUGGER_BIT", "INPUT_BIT", "LOW_MEMORY_FIX", "arm_notice", "armed_bits", "low_memory_notice", "started_by_link"]
+__all__ = ["DEBUGGER_BIT", "INPUT_BIT", "LOW_MEMORY_FIX", "arm_notice", "armed_bits", "low_memory_notice", "started_by_link", "with_low_memory"]

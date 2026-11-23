@@ -236,6 +236,7 @@ class RouteTable:
                 data["console"]["low_memory"] = s.low_memory
             if self.arm_notice is not None:
                 data["console"]["arm_notice"] = self.arm_notice
+                self._notice_unshown = False  # n3ds_status showed it: the next link result does not repeat it (N-6)
             if s.enc_core is not None:
                 data["console"]["encoder"] = "encoder core 3" if s.enc_core == 3 else "encoder core 1 (fallback)"
             data["not_reported_yet"] = not_reported_yet(s)

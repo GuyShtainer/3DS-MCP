@@ -82,7 +82,8 @@ Body = Callable[["GateSession"], Awaitable[ToolResult]]
 class ArmOutcome:
     """What the link's ARM step said to the gate (M5-1 lane B). ``kind``: ``none`` (no link route or no ARM capability: the gate
     goes on as before), ``on`` (already on, nothing sent), ``armed`` (ARM answered OK), ``refused`` (nothing was sent),
-    ``failed`` (the answer is known and it is a failure) or ``unknown`` (the outcome could not be proven: the gate latches)."""
+    ``failed`` (the answer is known and it is a failure), ``unreadable`` (input only: STATUS byte 110 could not be read; nothing was
+    sent and the play goes the old way) or ``unknown`` (the outcome could not be proven: the gate latches)."""
 
     kind: str
     text: str = ""
@@ -142,6 +143,7 @@ class GateSession:
         self.settled_reason = ""
         self._gdb_checked = False
         self.input_arm_checked = False  # the link's input ARM step ran once in this call
+        self.arm_byte: str | None = None  # "unreadable": STATUS byte 110 could not be read on a console with ARM; the play went the old way (N4)
         self.debugger_arm_sent = False  # check 7's ARM of the debugger was answered OK in this call: a later refusal is FAILED (S1)
         self.debugger_started_by_link = False  # ... and the console said the link started it: the launch hook owes the DISARM (S2)
         self.latched = False  # this session already latched (or wrote latch-pending)
@@ -525,6 +527,8 @@ class Gate:
             return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"the tool returned {result.cls.value} while an effect was pending")
         if result.cls is ResultClass.UNKNOWN and spec.kind is Kind.CONSOLE:
             await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}")  # UNKNOWN means latched
+        if session.arm_byte is not None:
+            result = dataclasses.replace(result, data={**result.data, "arm_byte": session.arm_byte})
         return self._finish(result, session)
 
     async def _pending_unknown(self, session: GateSession, reason: Reason, text: str) -> ToolResult:
@@ -603,7 +607,8 @@ class Gate:
         if check.version not in accepted:
             text = f"Luma {check.version!r}; accepted: {', '.join(accepted)}"
             if session is not None and session.debugger_arm_sent:  # the version is part of check 7's proof: an OK ARM was sent before it (S1)
-                raise Failed(Reason.LUMA_VERSION, f"{text}; the debugger the link started is on")
+                on = "the debugger the link started is on" if session.debugger_started_by_link else "the debugger is on"  # N-2: an ARM answered "already on" did not start it
+                raise Failed(Reason.LUMA_VERSION, f"{text}; {on}")
             raise Refused(Reason.LUMA_VERSION, text)
 
     async def _arm_debugger(self, session: GateSession | None, check: LumaCheck) -> LumaCheck:
@@ -623,6 +628,10 @@ class Gate:
             raise Failed(Reason.LINK_ERROR, f"ARM of the debugger failed: {out.text}")
         session.debugger_arm_sent = True
         session.debugger_started_by_link = out.started
+        try:
+            await session.recheck()  # N-3: the ARM took up to ARM_STEP_S of extra time; the lease the human gave may be over
+        except Refused as exc:
+            raise Failed(exc.reason, f"{exc.text}; the debugger is on (the link's ARM turned it on)") from exc
         proof = await self.console.gdb.check()
         if not proof.ok:
             raise Failed(Reason.GDB_UNAVAILABLE, f"ARM of the debugger was answered, then the debugger check failed: {proof.error}; the debugger may be on")
@@ -638,7 +647,10 @@ class Gate:
             return
         session.input_arm_checked = True
         out = await self.arm_link.arm_input(session)
-        if out.kind == "armed":
+        if out.kind == "unreadable":  # N4: no ARM on a guess, no refusal on one bad byte; the anomaly is not silent
+            session.arm_byte = "unreadable"
+            LOG.warning("STATUS byte 110 (input) is unreadable on a console with ARM: no ARM sent, input goes the old way")
+        elif out.kind == "armed":
             self.link.owe(out.text)
         elif out.kind == "unknown":
             raise Unknown(Reason.LINK_UNSETTLED, f"ARM of input could not be proven: {out.text}")
