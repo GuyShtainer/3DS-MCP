@@ -13,6 +13,7 @@
 #include "buttons.h"
 #include "cards.h"
 #include "edges.h"
+#include "peerctr.h"
 
 #define LOG_DIR_ROOT "sdmc:/3ds-mcp"
 #define LOG_DIR "sdmc:/3ds-mcp/testapp"
@@ -771,6 +772,9 @@ static void shutdown_app(app_t *a) {
 }
 
 int main(void) {
+	if (peerctr_pending()) {   // MC-4: a run file waits, so this launch is a peer-mode session
+		return peerctr_main();
+	}
 	init_app(&g_app);
 	while (aptMainLoop()) {
 		if (frame_step(&g_app)) {
