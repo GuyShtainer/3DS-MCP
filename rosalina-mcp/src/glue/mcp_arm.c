@@ -58,6 +58,7 @@ static u32 g_next_tick_ms;        /* mcp_work only */
 static ArmTick g_tick;            /* mcp_work only */
 static u32 g_busy;                /* one ARM or DISARM at a time; the stop path sets it for good */
 static u32 g_final;               /* PreTerm has begun: plat_arm refuses (set whether or not g_busy could be taken) */
+static Handle g_ir_thread;        /* our own copy of the input thread's handle (S1): upstream's Join closes its handle on a timeout; mcp_work only */
 
 static u32 ir_filter(void)
 {
@@ -67,6 +68,11 @@ static u32 ir_filter(void)
 static u32 dbg_filter(void)
 {
     return __atomic_load_n(&gdbServer.super.accept_filter, __ATOMIC_SEQ_CST);
+}
+
+static bool final_now(void)
+{
+    return __atomic_load_n(&g_final, __ATOMIC_SEQ_CST) != 0u;
 }
 
 static bool claim(void)
@@ -87,6 +93,44 @@ static void fail(PlatArmResult *out, unsigned i, int code)
 }
 
 /* ---- input ---- */
+/* S1: a new start never begins while the previous input thread lives (it shares one static stack and one MyThread). Our copy
+ * of the thread handle is signaled once the thread has ended: then it is closed (N3). 0 = go on, else PLAT_E_BUSY. */
+static Result ir_old_thread_gone(void)
+{
+    if (g_ir_thread == 0)
+        return 0;
+    if (svcWaitSynchronization(g_ir_thread, 0) != 0)
+        return (Result)PLAT_E_BUSY;
+    svcCloseHandle(g_ir_thread);
+    g_ir_thread = 0;
+    return 0;
+}
+
+static void ir_undo(void)
+{
+    InputRedirection_McpLock();
+    (void)InputRedirection_DoOrUndoPatches();
+    inputRedirectionEnabled = false;
+    InputRedirection_McpUnlock();
+}
+
+/* The thread is created and waited for; the copy of its handle is kept for S1. res: the start result, or a timeout. */
+static Result ir_run_thread(bool *timed_out)
+{
+    Result res;
+    MyThread *t;
+    g_ir_ip = McpNet_Ip();
+    t = inputRedirectionCreateThread();
+    if (t == NULL || R_FAILED(svcDuplicateHandle(&g_ir_thread, t->handle)))
+        g_ir_thread = 0; /* no copy: the S1 guard cannot see this thread (the old behavior) */
+    res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, IR_START_WAIT_NS);
+    if (res == 0)
+        res = (Result)inputRedirectionStartResult;
+    else
+        *timed_out = true;
+    return res;
+}
+
 /* The menu's start (miscellaneous.c), plus the filter. The patch toggle is taken under P6's lock and never across a wait.
  * The filter is set before the thread exists. On a failure the thread reported itself (it has ended) or that never made
  * one, it is cleared; on a TIMEOUT it stays: the thread may still come up, then it is filtered and reads 2 (S1). */
@@ -94,9 +138,12 @@ static Result ir_start(u32 filter)
 {
     Result res;
     bool timed_out = false;
+    res = ir_old_thread_gone();
+    if (res != 0)
+        return res; /* S1: the old thread still runs; nothing stored, toggled or created */
     __atomic_store_n(&g_ir_filter, filter, __ATOMIC_SEQ_CST);
     InputRedirection_McpLock();
-    if (menuIsOpen()) /* again, right before the toggle: the menu may have opened since arm_input looked (S2) */
+    if (final_now() || menuIsOpen()) /* again, right before the toggle: the menu may have opened (S2), PreTerm may have begun (N1) */
         res = (Result)PLAT_E_BUSY;
     else
         res = InputRedirection_DoOrUndoPatches();
@@ -106,23 +153,13 @@ static Result ir_start(u32 filter)
         res = svcCreateEvent(&inputRedirectionThreadStartedEvent, RESET_STICKY);
         if (R_SUCCEEDED(res))
         {
-            g_ir_ip = McpNet_Ip();
-            inputRedirectionCreateThread();
-            res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, IR_START_WAIT_NS);
-            if (res == 0)
-                res = (Result)inputRedirectionStartResult;
-            else
-                timed_out = true;
+            res = ir_run_thread(&timed_out);
             if (res != 0)
-            {
                 svcCloseHandle(inputRedirectionThreadStartedEvent);
-                InputRedirection_McpLock();
-                (void)InputRedirection_DoOrUndoPatches();
-                inputRedirectionEnabled = false;
-                InputRedirection_McpUnlock();
-            }
             inputRedirectionStartResult = 0;
         }
+        if (res != 0)
+            ir_undo(); /* N4: also when the event could not be made */
     }
     if (res != 0 && !timed_out)
         __atomic_store_n(&g_ir_filter, 0u, __ATOMIC_SEQ_CST);
@@ -181,7 +218,12 @@ static void arm_debugger(uint32_t peer, PlatArmResult *out)
         (void)arm_repoint(&gdbServer.super.accept_filter, peer);
         return;
     }
-    if (menuIsOpen()) /* again, right before the start (S2) */
+    if (gdbServer.referenceCount != 0) /* S1: not running but a thread still holds the server (a stop that timed out) */
+    {
+        fail(out, 1u, PLAT_E_BUSY);
+        return;
+    }
+    if (final_now() || menuIsOpen()) /* again, right before the start (S2, N1) */
     {
         fail(out, 1u, PLAT_E_BUSY);
         return;
@@ -215,7 +257,7 @@ int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
     if (out == NULL || (bits & ~(PLAT_ARM_INPUT | PLAT_ARM_DEBUGGER)) != 0u)
         return PLAT_E_INVAL;
     memset(out, 0, sizeof *out);
-    if (__atomic_load_n(&g_final, __ATOMIC_SEQ_CST) != 0u || !claim()) /* S4: after PreTerm began, nothing starts */
+    if (final_now() || !claim()) /* S4: after PreTerm began, nothing starts */
     {
         if (bits & PLAT_ARM_INPUT)
             fail(out, 0u, PLAT_E_BUSY);
@@ -299,7 +341,8 @@ int plat_arm_state(uint8_t st[2])
 /* PLAN 4.4: stop what the link started, before the sockets close and miniSocExit. Services on by hand stay as they are.
  * final (PreTerm, Rosalina's main thread): g_final is set first, so no ARM starts anything; one try for the busy word (an
  * op in flight is not waited for), stop waits of about 200 ms (S4). Not final (the page's toggle-off, mcp_work): it waits
- * up to 3 s for an op in flight, and the stops keep the menu's own waits. */
+ * up to 3 s for a claim held by another thread (only PreTerm can hold one: every other claimer runs on mcp_work, N7), and the
+ * stops keep the menu's own waits. */
 void McpArm_DisarmAll(bool final)
 {
     PlatArmResult r;
@@ -327,12 +370,19 @@ void McpArm_Tick(void)
     u32 now = plat_now_ms();
     u32 filter;
     PlatArmResult r;
+    Result stopped;
     if ((s32)(now - g_next_tick_ms) < 0)
         return;
     g_next_tick_ms = now + TICK_MS;
     filter = ir_filter();
-    if (!inputRedirectionEnabled || filter == 0u || menuIsOpen())
+    if (!inputRedirectionEnabled || filter == 0u || final_now() || menuIsOpen())
     {
+        arm_tick_reset(&g_tick);
+        return;
+    }
+    if (g_ir_ip == 0u) /* N9: the start could not read the address; the first good read is the bound one, no restart */
+    {
+        g_ir_ip = McpNet_Ip();
         arm_tick_reset(&g_tick);
         return;
     }
@@ -341,8 +391,11 @@ void McpArm_Tick(void)
     if (!claim())
         return;
     memset(&r, 0, sizeof r);
-    if (ir_stop(IR_STOP_WAIT_NS, true) == 0)
+    stopped = ir_stop(IR_STOP_WAIT_NS, true);
+    if (stopped == 0)
         arm_input(filter, &r);
+    /* N8: one line per restart: the stop's error, else the start's error, else 0 (H2-15's console-side proof) */
+    McpBoot_Log("arm_tick_restart", stopped != 0 ? (u32)stopped : (r.state[0] == 3u ? (u32)r.code[0] : 0u), true);
     release();
 }
 

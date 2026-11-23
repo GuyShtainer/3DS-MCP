@@ -675,6 +675,13 @@ int plat_net_release(uint32_t minutes)
 {
     if (minutes < NETCTL_RELEASE_MIN_MIN || minutes > NETCTL_RELEASE_MAX_MIN)
         return PLAT_E_INVAL;
+    {
+        uint8_t st[2];
+        /* N2: the core has just disarmed and threw the result away; the words after it say whether a service stayed on (2 = the
+         * menu was open, so the release goes on with it armed). Value: byte 110's state, plus byte 111's shifted left 4. */
+        if (plat_arm_state(st) == PLAT_OK)
+            McpBoot_Log("release_arm_state", (u32)st[0] | ((u32)st[1] << 4), false);
+    }
     McpNet_Suspend(NCR_RELEASE, minutes);
     return PLAT_OK;
 }
