@@ -13,22 +13,25 @@ import pytest
 from threeds_mcp.run.claims import ClaimRefused, hardware_claim
 
 PHRASE = "works on hardware"
-GOOD = {"route": "hardware", "verdict": "PASS", "build_id": "abc123", "manifest_build_id": "abc123", "console_id": "n1"}
+GOOD = {"route": "hardware", "verdict": "PASS", "build_id": "abc123", "console_id": "n1"}
+MANIFEST = "abc123"  # the caller reads it from manifests/, never from the record
 
 
 def test_a_good_record_gets_the_claim():
-    assert PHRASE in hardware_claim(GOOD)
-    assert "abc123" in hardware_claim(GOOD) and "n1" in hardware_claim(GOOD)
+    claim = hardware_claim(GOOD, manifest_build_id=MANIFEST)
+    assert PHRASE in claim and "abc123" in claim and "n1" in claim
 
 
 @pytest.mark.parametrize(
     "change",
     [
         {"route": "emulator"},
+        {"route": "vrun"},   # a launch route is never a back end
+        {"route": "3dslink"},
         {"route": None},
         {"verdict": "FAIL"},
         {"verdict": "UNPROVEN"},
-        {"manifest_build_id": "other"},
+        {"build_id": "other"},
         {"build_id": ""},
         {"console_id": None},
         {"console_id": ""},
@@ -36,13 +39,22 @@ def test_a_good_record_gets_the_claim():
 )
 def test_hardware_claim_raises_when_the_record_does_not_support_it(change):
     with pytest.raises(ClaimRefused):
-        hardware_claim({**GOOD, **change})
+        hardware_claim({**GOOD, **change}, manifest_build_id=MANIFEST)
+
+
+def test_the_manifest_id_is_an_argument_and_must_match_and_be_set():
+    with pytest.raises(ClaimRefused):
+        hardware_claim(GOOD, manifest_build_id="other")
+    with pytest.raises(ClaimRefused):
+        hardware_claim(GOOD, manifest_build_id="")
+    with pytest.raises(ClaimRefused):   # a field of the record itself is no proof
+        hardware_claim({**GOOD, "manifest_build_id": "abc123", "build_id": "zzz"}, manifest_build_id="other")
 
 
 def test_hardware_claim_raises_on_a_missing_key():
     for key in GOOD:
         with pytest.raises(ClaimRefused):
-            hardware_claim({k: v for k, v in GOOD.items() if k != key})
+            hardware_claim({k: v for k, v in GOOD.items() if k != key}, manifest_build_id=MANIFEST)
 
 
 def phrase_sites(root: Path) -> list[str]:

@@ -10,18 +10,24 @@ from collections.abc import Mapping
 from typing import Any
 
 HARDWARE_ROUTES: frozenset[str] = frozenset({"hardware"})
-"""The ``route`` values of a run record that ran on the console (an emulator route is never in it)."""
+"""The ``route`` values of a run record that ran on the console (an emulator route is never in it).
+
+``route`` is the back end K8's ``results.json`` names (``"hardware"`` for the console back end, ``"emulator"`` for
+K13's), never a launch or install route (``vrun``, ``hbldr``, ``3dslink``, ``home``, ``link``).
+"""
 
 
 class ClaimRefused(Exception):
     """The run record does not support the claim."""
 
 
-def hardware_claim(run: Mapping[str, Any]) -> str:
+def hardware_claim(run: Mapping[str, Any], *, manifest_build_id: str) -> str:
     """Return the hardware claim for ``run``, or raise ``ClaimRefused``.
 
-    The record must say: ``route`` is a hardware one, ``verdict`` is ``PASS``, ``build_id`` equals
-    ``manifest_build_id`` (the manifest's), and ``console_id`` names the console.
+    ``run`` is K8's ``results.json`` (top-level ``route``, ``verdict``, ``build_id``, ``console_id``).
+    ``manifest_build_id`` is read by the caller from ``manifests/``, never from the record, so whoever wrote the record
+    did not also write the proof. The record must say: ``route`` is a hardware one, ``verdict`` is ``PASS``,
+    ``build_id`` equals ``manifest_build_id``, and ``console_id`` names the console.
     """
     route = run.get("route")
     if route not in HARDWARE_ROUTES:
@@ -29,7 +35,7 @@ def hardware_claim(run: Mapping[str, Any]) -> str:
     if run.get("verdict") != "PASS":
         raise ClaimRefused(f"verdict {run.get('verdict')!r} is not PASS")
     build_id = run.get("build_id")
-    if not build_id or build_id != run.get("manifest_build_id"):
+    if not manifest_build_id or not build_id or build_id != manifest_build_id:
         raise ClaimRefused("the run's build id does not match the manifest's")
     console_id = run.get("console_id")
     if not console_id:
