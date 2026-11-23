@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Any
 
 from threeds_mcp.server.deadlines import LOCAL_BUDGET, ToolBudget
+from threeds_mcp.server.results import Reason
 
 
 class Kind(str, Enum):
@@ -46,6 +47,9 @@ class ToolSpec:
     # CONSOLE only: ``precheck(args)`` runs inside the gate after checks 5 and 6 and BEFORE check 7 (``check_gdb``), so a
     # ``Refused`` it raises sends no packet to the console (PLAN 5). It must only decide from the arguments and local state.
     precheck: Callable[[Mapping[str, Any]], None] | None = None
+    # The kit reasons this tool can return (KIT-PLAN R11, R12): tests/test_fixlines.py checks that every kit reason is
+    # declared by some tool. Empty for a tool with no kit reason.
+    reasons: frozenset[Reason] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.name.startswith("n3ds_"):

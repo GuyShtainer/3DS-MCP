@@ -18,9 +18,26 @@ def table_value(name: str) -> str:
     return match.group(1)
 
 
-def test_sets_step_lists_the_three_default_sets(env, tmp_path):
+def test_sets_step_lists_the_default_sets_and_the_old_set(env, tmp_path):
     done = sh(env, make_tree(tmp_path / "t"), "sets")
-    assert done.returncode == 0 and done.stdout.split() == ["h1c", "h1b", "full"]
+    assert done.returncode == 0 and done.stdout.split() == ["h1c", "h1b", "full", "old"]
+
+
+def test_old_set_is_the_release_plus_the_old_switch_and_never_a_release_member(env, tmp_path):
+    """MULTI-CONSOLE 5.1 items 2 and 3, through `build.sh lib` (functions only, nothing runs)."""
+    tree = make_tree(tmp_path / "t")
+    script = (
+        'set -eu; set -- lib; . "$0"; '
+        'printf "MEMBERS=%s\n" "$(set_members old)"; printf "RELEASE=%s\n" "$SET_release"; '
+        'printf "TAGGED=%s\n" "$TAGGED"; printf "RELEASE_OK=%s\n" "$RELEASE_OK"; check_set old; echo CHECK_OK'
+    )
+    done = subprocess.run(["sh", "-c", script, str(tree / "rosalina-mcp" / "build.sh")], cwd=env["work"], env=env["env"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and "CHECK_OK" in done.stdout, done.stderr
+    got = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+    assert got["MEMBERS"].split() == got["RELEASE"].split() + ["MCP_OLD3DS_OK"]
+    assert "MCP_OLD3DS_OK" in got["TAGGED"].split()
+    assert "MCP_OLD3DS_OK" not in got["RELEASE_OK"].split()
 
 
 def test_unknown_set_and_release_as_a_debug_set_are_refused(env, tmp_path):

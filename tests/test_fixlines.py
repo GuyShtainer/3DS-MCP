@@ -1,0 +1,153 @@
+"""KIT-PLAN R11: every kit reason has a fix line, a row in §2.0's table and a declaring tool.
+
+Kit reasons are computed, never listed: every ``Reason`` less ``PRE_KIT_REASONS`` (today's, copied once in S0 and never
+edited after) less ``MC_REASONS`` (MULTI-CONSOLE §2.3's new members, copied once in S0; ``mac_busy`` and ``audio_busy``
+are left out because both plans share them, so they count as kit reasons). Each test fails the moment a lane adds a
+reason without its row, its line or its declaration (``test_the_checks_fail_on_a_reason_without_its_parts`` shows it on
+a fixture, since S0 itself adds no reason).
+"""
+
+from __future__ import annotations
+
+from tests.kitplan import plan_reasons
+from threeds_mcp.server import fixlines
+from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS
+from threeds_mcp.server.results import Reason, ResultClass, failed, refused, unknown
+
+PRE_KIT_REASONS = frozenset({
+    "not_registered", "inert", "flag_off", "fence_no_record", "fence_unavailable", "lock_held",
+    "state_dir_unusable", "busy", "latch_set", "guard_unreachable", "guard_too_old", "guard_not_bound",
+    "lease_none", "lease_short", "luma_version", "debugger_off", "gdb_unavailable", "bad_argument",
+    "context_unknown", "play_failed", "guard_lost", "deadline", "cancelled", "internal", "build_mismatch",
+    "halt_budget", "target_crashed", "menu_unproven", "menu_combo", "path_policy", "stream_running", "ntr_running",
+    "no_stream", "start_in_progress", "screen_absent", "health_due", "template_mismatch", "clock_stale",
+    "fbi_version", "no_prompt", "no_launch", "wrong_process", "cia_invalid", "cia_encrypted", "no_proof",
+    "not_fbi", "no_listener", "no_ack", "no_get", "answered_no", "partial_transfer", "save_in_title",
+    "title_mismatch", "save_missing", "save_too_large", "save_copy_short", "app_running", "not_kill_safe",
+    "not_suspended", "not_quiet", "files_changed", "needs_confirm", "probe_absent", "probe_abi", "probe_nonce",
+    "probe_clock", "app_not_running", "probe_hushed", "probe_frame_too_slow", "probe_name_taken",
+    "probe_no_answer", "probe_bad_answer", "probe_no_frame", "probe_no_eye", "probe_too_big", "probe_torn",
+    "probe_hello_unanswered", "probe_hush_unreadable", "probe_marker_unsure", "not_settled", "link_unreachable",
+    "link_not_paired", "link_inert", "link_bad_key", "link_unsupported", "link_lost", "link_error",
+    "link_protocol", "no_go", "needs_seed", "title_exists", "not_owned", "not_granted", "grant_never",
+    "link_unsettled", "not_built"
+})  # fmt: skip
+
+MC_REASONS = frozenset({
+    "console_required", "console_unknown", "console_disabled", "console_host_duplicate", "key_shared", "released",
+    "group_open", "group_late", "member_away", "window_short", "link_not_proven", "guard_no_console",
+    "guard_host_mismatch", "bulk_busy", "stream_busy", "recipe_console",
+})  # fmt: skip
+
+
+def kit_reasons() -> set[str]:
+    return {r.value for r in Reason} - PRE_KIT_REASONS - MC_REASONS
+
+
+def declared_reasons() -> set[str]:
+    """The reasons declared by the kit tools' specs (S0: none are built; each lane's tools join the list here)."""
+    from tests.test_tool_groups import selection_for, wired
+
+    declared: set[str] = set()
+    for spec in wired(selection_for("all"))._specs.values():  # noqa: SLF001
+        declared |= {r.value for r in spec.reasons}
+    return declared
+
+
+def test_pre_kit_set_is_todays_enum_and_frozen():
+    assert PRE_KIT_REASONS <= {r.value for r in Reason}
+    assert len(PRE_KIT_REASONS) == 96
+    assert not PRE_KIT_REASONS & MC_REASONS
+
+
+def problems(kit: set[str], plan: set[str], lines: dict[Reason, str], declared: set[str]) -> list[str]:
+    """What is wrong with the kit reasons ``kit``: each part a lane must add, found missing."""
+    out = [f"{r}: no row in KIT-PLAN section 2.0's table" for r in sorted(kit - plan)]
+    have = {r.value for r in lines}
+    out += [f"{r}: no fix line" for r in sorted(kit - have)]
+    out += [f"{r}: no tool declares it" for r in sorted(kit - declared)]
+    return out
+
+
+def test_kit_reasons_match_plan():
+    assert kit_reasons() <= plan_reasons(), sorted(kit_reasons() - plan_reasons())  # a subset, not equality (rev2)
+
+
+def test_every_kit_reason_has_fix_line():
+    missing = kit_reasons() - {r.value for r in FIX_LINES}
+    assert not missing, sorted(missing)
+    for reason, line in FIX_LINES.items():
+        assert "\n" not in line and len(line) <= MAX_LINE_CHARS and line.endswith("."), (reason, line)
+
+
+def test_kit_reasons_declared():
+    assert kit_reasons() <= declared_reasons(), sorted(kit_reasons() - declared_reasons())
+
+
+def test_the_checks_fail_on_a_reason_added_without_its_parts():
+    """S0 adds no reason itself, so a fixture shows what the checks find the day a lane adds a member and nothing else."""
+    found = problems({"mac_busy"}, set(), {}, set())
+    assert len(found) == 3 and "mac_busy: no row" in found[0] and "no fix line" in found[1] and "no tool" in found[2]
+    assert problems({"mac_busy"}, {"mac_busy"}, {Reason.BUSY: "x."}, {"mac_busy"}) == ["mac_busy: no fix line"]
+    assert problems(set(), set(), {}, set()) == []
+
+
+# The 35 reasons of §2.0's table, written out here (not read from the plan), so a renamed or dropped row fails while a
+# row a later lane adds breaks nothing.
+PLAN_REASONS = frozenset({
+    "audio_busy",
+    "audio_input_absent",
+    "break_outside_text",
+    "c10_scan_hit",
+    "c10_untracked",
+    "catch_attach_old",
+    "catch_fence",
+    "catch_live",
+    "catch_lost",
+    "catch_lost_stopped",
+    "catch_packet",
+    "catch_stopped",
+    "catch_unready",
+    "catch_wireless_off",
+    "crash_undecodable",
+    "display_absent",
+    "elf_mismatch",
+    "elf_too_big",
+    "emulator_unavailable",
+    "game_patching_off",
+    "hang_not_caught",
+    "human_no",
+    "kit_absent",
+    "kit_hash_unreviewed",
+    "kit_no_result",
+    "kit_refused",
+    "mac_busy",
+    "netloader_absent",
+    "not_a_global",
+    "not_caught",
+    "plugin_loader_off",
+    "probe_write_race",
+    "reset_part_failed",
+    "room_mic_not_allowed",
+    "run_incomparable",
+})
+
+
+def test_the_plan_table_lists_every_planned_reason():
+    reasons = plan_reasons()
+    assert {"catch_live", "kit_no_result", "mac_busy", "audio_busy", "human_no"} <= reasons
+    assert PLAN_REASONS <= reasons, sorted(PLAN_REASONS - reasons)
+    assert not reasons & (PRE_KIT_REASONS | MC_REASONS), "the plan's table lists a reason that is not a kit one"
+
+
+def test_refused_and_failed_append_the_fix_line(monkeypatch):
+    lines = dict(FIX_LINES)
+    lines[Reason.NOT_BUILT] = "Build it first."
+    monkeypatch.setattr(fixlines, "FIX_LINES", lines)
+    assert refused(Reason.NOT_BUILT, "no tool").text == "no tool Build it first."
+    assert refused(Reason.NOT_BUILT).text == "Build it first."
+    assert failed(Reason.NOT_BUILT, "bad").text == "bad Build it first."
+    assert refused(Reason.NOT_BUILT, "x Build it first.").text == "x Build it first."  # not appended twice
+    assert refused(Reason.BUSY, "x").text == "x"  # a reason with no line is unchanged
+    assert unknown(Reason.NOT_BUILT, "u").text == "u"  # only refused() and failed() append
+    assert refused(Reason.NOT_BUILT, "t").cls is ResultClass.REFUSED
