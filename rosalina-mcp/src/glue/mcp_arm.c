@@ -98,7 +98,7 @@ static void fail(PlatArmResult *out, unsigned i, int code)
 
 /* Closes upstream's own handle of a thread that has ended and nobody joined (a self-ended thread: no Disable ran). Only an
  * ended thread is touched, so it is safe even if a start by hand has reused the MyThread meanwhile (it then lives: skipped).
- * The field is read once (N-1): wait on that value, close it, and zero the field only if it still holds it. True when a handle
+ * The field is read once (N-1): wait on that value, zero the field by compare-exchange from it, and only the winner closes it (whoever zeroes the field owns the close). True when a handle
  * was closed: then no Disable joined this thread (Join zeroes the field, also on a timeout). */
 static bool thread_reap(MyThread *t)
 {
@@ -108,8 +108,9 @@ static bool thread_reap(MyThread *t)
     h = t->handle;
     if (h == 0 || svcWaitSynchronization(h, 0) != 0)
         return false;
-    svcCloseHandle(h);
-    (void)__atomic_compare_exchange_n(&t->handle, &h, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); /* a changed field is a new start's: kept */
+    if (!__atomic_compare_exchange_n(&t->handle, &h, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return false; /* the field changed (a Disable's Join or a new start took it): not ours to close */
+    svcCloseHandle(h); /* whoever zeroes the field owns the close */
     return true;
 }
 
