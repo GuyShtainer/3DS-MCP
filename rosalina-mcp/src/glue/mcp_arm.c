@@ -58,6 +58,7 @@ static u32 g_next_tick_ms;        /* mcp_work only */
 static ArmTick g_tick;            /* mcp_work only */
 static u32 g_busy;                /* one ARM or DISARM at a time; the stop path sets it for good */
 static u32 g_final;               /* PreTerm has begun: plat_arm refuses (set whether or not g_busy could be taken) */
+static Handle g_ir_event;         /* the start event of our own successful input start (N-3): closed with the thread's handle when a reap proves no Disable joined; mcp_work only */
 static Handle g_ir_thread;        /* our own copy of the input thread's handle (S1): upstream's Join closes its handle on a timeout; mcp_work only */
 static MyThread *g_ir_mt;         /* upstream's MyThread of the input thread, kept to close its handle once it has ended (N-A); mcp_work only */
 static Handle g_dbg_copy[2];      /* our copies of the two debugger threads' handles (S-A): socket, debug; mcp_work only */
@@ -96,11 +97,30 @@ static void fail(PlatArmResult *out, unsigned i, int code)
 }
 
 /* Closes upstream's own handle of a thread that has ended and nobody joined (a self-ended thread: no Disable ran). Only an
- * ended thread is touched, so it is safe even if a start by hand has reused the MyThread meanwhile (it then lives: skipped). */
-static void thread_reap(MyThread *t)
+ * ended thread is touched, so it is safe even if a start by hand has reused the MyThread meanwhile (it then lives: skipped).
+ * The field is read once (N-1): wait on that value, close it, and zero the field only if it still holds it. True when a handle
+ * was closed: then no Disable joined this thread (Join zeroes the field, also on a timeout). */
+static bool thread_reap(MyThread *t)
 {
-    if (t != NULL && t->handle != 0 && svcWaitSynchronization(t->handle, 0) == 0)
-        (void)MyThread_Join(t, 0); /* signaled: closes the handle and zeroes it; the result is 0 */
+    Handle h;
+    if (t == NULL)
+        return false;
+    h = t->handle;
+    if (h == 0 || svcWaitSynchronization(h, 0) != 0)
+        return false;
+    svcCloseHandle(h);
+    (void)__atomic_compare_exchange_n(&t->handle, &h, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); /* a changed field is a new start's: kept */
+    return true;
+}
+
+/* N-3: the reap of the input thread. When it closed a handle and the start event still holds the value our own successful
+ * start made, the event is ours and open (a hand start or a failed start changes the value): it is closed too. */
+static void ir_reap(void)
+{
+    if (thread_reap(g_ir_mt) && g_ir_event != 0 && inputRedirectionThreadStartedEvent == g_ir_event)
+        svcCloseHandle(g_ir_event);
+    g_ir_event = 0;
+    g_ir_mt = NULL;
 }
 
 /* ---- input ---- */
@@ -108,18 +128,18 @@ static void thread_reap(MyThread *t)
  * of the thread handle is signaled once the thread has ended: then it is closed (N3). 0 = go on, else PLAT_E_BUSY. */
 static Result ir_old_thread_gone(void)
 {
+    if (final_now()) /* N-2: PreTerm's own Disable may be joining this MyThread: no reap after it began */
+        return (Result)PLAT_E_BUSY;
     if (g_ir_thread == 0)
     {
-        thread_reap(g_ir_mt); /* no copy was made (or already closed): an ended thread's own handle still goes (N-A) */
-        g_ir_mt = NULL;
+        ir_reap(); /* no copy was made (or already closed): an ended thread's own handle still goes (N-A) */
         return 0;
     }
     if (svcWaitSynchronization(g_ir_thread, 0) != 0)
         return (Result)PLAT_E_BUSY;
     svcCloseHandle(g_ir_thread);
     g_ir_thread = 0;
-    thread_reap(g_ir_mt); /* N-A: upstream's own handle of a thread that ended by itself */
-    g_ir_mt = NULL;
+    ir_reap(); /* N-A: upstream's own handle of a thread that ended by itself */
     return 0;
 }
 
@@ -174,6 +194,8 @@ static Result ir_start(u32 filter)
             res = ir_run_thread(&timed_out);
             if (res != 0)
                 svcCloseHandle(inputRedirectionThreadStartedEvent);
+            else
+                g_ir_event = inputRedirectionThreadStartedEvent; /* N-3: ours, open; see ir_reap */
             inputRedirectionStartResult = 0;
         }
         if (res != 0)
@@ -226,6 +248,8 @@ static void arm_input(uint32_t peer, PlatArmResult *out)
 static Result dbg_old_threads_gone(void)
 {
     unsigned i;
+    if (final_now()) /* N-2: PreTerm's own debuggerDisable may be joining these MyThreads: no reap after it began */
+        return (Result)PLAT_E_BUSY;
     for (i = 0u; i < 2u; i++)
         if (g_dbg_copy[i] != 0 && svcWaitSynchronization(g_dbg_copy[i], 0) != 0)
             return (Result)PLAT_E_BUSY;
@@ -234,7 +258,7 @@ static Result dbg_old_threads_gone(void)
         if (g_dbg_copy[i] != 0)
             svcCloseHandle(g_dbg_copy[i]);
         g_dbg_copy[i] = 0;
-        thread_reap(g_dbg_mt[i]);
+        (void)thread_reap(g_dbg_mt[i]); /* the result is not needed: the debugger has no event to close */
         g_dbg_mt[i] = NULL;
     }
     return 0;
