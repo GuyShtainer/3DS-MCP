@@ -108,6 +108,13 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "HIDUSER_EnableAccelerometer": _IPC, "HIDUSER_DisableAccelerometer": _IPC, "HIDUSER_EnableGyroscope": _IPC,
     "HIDUSER_DisableGyroscope": _IPC, "PTMU_GetStepHistory": _IPC, "PTMU_GetTotalStepCount": _IPC,
     "camInit": _INIT, "camExit": _INIT, "iruInit": _INIT, "iruExit": _INIT,
+    # M5-1 arming (Guy 2026-11-23, "Allow, as before"): reached from mcp_work through mcp_arm.c and upstream
+    # input_redirection.c (InputRedirection_DoOrUndoPatches) and the debugger start. SVC stubs as above;
+    # PMDBG_RunQueuedProcess is one libctru pmdbg command buffer plus one svcSendSyncRequest (the _IPC bound).
+    "svcConvertVAToPA": _SVC, "svcMapProcessMemoryEx": _SVC, "svcUnmapProcessMemoryEx": _SVC,
+    "svcInvalidateEntireInstructionCache": _SVC, "svcWaitSynchronizationN": _SVC,
+    "PMDBG_RunQueuedProcess": _IPC,
+    "RecursiveLock_Init": (64, "libctru, a few stores (estimate, as RecursiveLock_Lock)"),
     "svcControlService": _SVC, "svcInvalidateProcessDataCache": _SVC,
 }
 
