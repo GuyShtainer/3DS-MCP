@@ -590,7 +590,7 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
             g_cmd.sjpeg.abort = 1u; /* an abandoned JPEG SHOT "not yet freed": BUSY 2 */
         }
         g_cmd.stream = &g_stream;
-        g_cmd.caps_extra = (o->stream ? (1u << 10) : 0u) | (1u << 9);
+        g_cmd.caps_extra |= (o->stream ? (1u << 10) : 0u) | (1u << 9);
     }
 #ifdef MCP_LOSSLESS
     if (o->lossless) {

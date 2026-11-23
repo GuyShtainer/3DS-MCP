@@ -32,6 +32,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->perm_bits = 0xFFu; /* not read until the glue has read mcp.ini (STATUS byte 108) */
     c->delete_setting = 0xFFu;
     c->auto_worker = 1;
+    c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT; /* PROTOCOL 7: bits 2 and 11, code that is always here */
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
 }
 

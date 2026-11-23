@@ -260,6 +260,11 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
 #define CMD_STATUS_LEN 120u
+#define CMD_CAP_PAIROPS (1u << 2)  /* capability bit 2: OP_QUERY, QUIET, KEEP_AWAKE, NET_RELEASE; cmd_init sets it (cmd.c is always in the build) */
+#define CMD_CAP_FILES (1u << 4)    /* capability bit 4: the file commands; cmd_fs_init sets it */
+#define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */
+#define CMD_CAP_REBOOT (1u << 11)  /* capability bit 11: REBOOT and SELF_REMOVE; cmd_init sets it */
+#define CMD_CAP_GRANTS (1u << 12)  /* capability bit 12: GRANT_ADD, GRANT_REVOKE, GRANT_LIST; cmd_fs_init sets it */
 #define CMD_CAP_ARM (1u << 3) /* capability bit 3: ARM and DISARM exist (M5-1); the glue and the fake set it in CmdCtx.caps_extra */
 /* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status sends 0 for a time left above them (a stale deadline), never the ceiling. */
 #define CMD_STATUS_QUIET_MAX_MS 3600000u
