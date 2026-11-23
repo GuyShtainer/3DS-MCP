@@ -48,7 +48,7 @@ _AM = (160, "libctru am.c wrapper: command-buffer pointer, a few stores, one svc
 _INIT = (320, "libctru service init/exit: srvGetServiceHandle plus a lock (estimate)")
 _LIBC = (96, "newlib string/memory routine, leaf (estimate)")
 ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
-    "svcSleepThread": _SVC, "svcWaitSynchronization": _SVC, "svcCloseHandle": _SVC, "svcCreateThread": _SVC,
+    "svcSleepThread": _SVC, "svcWaitSynchronization": _SVC, "svcCloseHandle": _SVC, "svcCreateThread": _SVC, "svcDuplicateHandle": _SVC,
     "svcExitThread": _SVC, "svcGetSystemTick": _SVC, "svcGetProcessorID": _SVC, "svcControlMemory": _SVC,
     "svcControlMemoryEx": _SVC, "svcSendSyncRequest": _SVC, "svcCreateMemoryBlock": _SVC, "svcBreak": _SVC,
     "svcGetSystemInfo": _SVC, "svcGetProcessList": _SVC, "svcOpenProcess": _SVC, "svcGetProcessInfo": _SVC, "svcKernelSetState": _SVC, "svcCreateEvent": _SVC, "svcSignalEvent": _SVC, "svcClearEvent": _SVC,
