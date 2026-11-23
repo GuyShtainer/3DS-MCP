@@ -809,12 +809,18 @@ static int step_frame(Session *s)
 /* M1b-2: run the worker when the caller has no second thread (CmdCtx.auto_worker), bounded. */
 static void auto_work(Session *s)
 {
+#ifdef MCP_NO_AUTO_WORKER
+    /* The console build: mcp_work is the only worker, so the worker's plat calls (ARM waits, installs) are not reachable
+     * from mcp_net's call graph (M5-1 ruling 2026-11-23: the stack gate sees one worker thread). */
+    (void)s;
+#else
     unsigned n;
     if (s->cmd == NULL || !s->cmd->auto_worker) {
         return;
     }
     for (n = 0; n < 3u * CMD_PEND_MAX && cmd_worker_step(s->cmd) != 0; n++) {
     }
+#endif
 }
 
 /* d3 (M1c-1 as-built): a run-out timer's flag is cleared once its deadline is due, so a stale deadline cannot read as live
