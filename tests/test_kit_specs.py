@@ -7,19 +7,27 @@ step is listed. Fails the first time a merged lane forgets a tool, gives it anot
 
 from __future__ import annotations
 
-import inspect
 import re
+from collections.abc import Mapping
+
+import pytest
+from mcp.server import MCPServer
 
 from tests.kitplan import PLAN, Row, plan_rows, section
 from tests.test_tool_groups import selection_for, wired
 from threeds_mcp.server.groups import TOOL_GROUP
+from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.spec import Kind, ToolSpec
 
-MERGED_STEPS: frozenset[str] = frozenset()
-"""Step ids as §5.4's last column writes them (``K1``, ``K6-1``, ``K9b``, ...); a lane adds its own."""
+# Step ids as §5.4's last column writes them (``K1``, ``K6-1``, ``K9b``, ...). A lane adds its own steps, one per line,
+# in sorted order, so two lanes that merge in parallel do not conflict on one line.
+# (A list inside, because an empty ``{}`` would be a dict; a lane writes ``"K1",`` on a line of its own.)
+MERGED_STEPS: frozenset[str] = frozenset(
+    [
+    ]
+)
 
-CONSOLE_ARG_LANDED = False
-"""MC-1b1 gives every console tool the ``console`` argument; until then no kit tool takes it, so that column is not checked."""
+pytestmark = pytest.mark.anyio
 
 KIND = {"C": Kind.CONSOLE, "L": Kind.LOCAL}
 
@@ -28,8 +36,24 @@ def steps_of(row: Row) -> set[str]:
     return {s.strip() for s in row.step.split(",")}
 
 
-def mismatches(rows: list[Row], specs: dict[str, ToolSpec], groups: dict[str, str], merged: frozenset[str]) -> list[str]:
-    """Return one line per difference between the plan's rows and the built specs."""
+def console_arg_landed(published: Mapping[str, set[str]]) -> bool:
+    """``console`` is in ``n3ds_screenshot``'s published input schema (MC-1b1 gave every console tool the argument)."""
+    return "console" in published.get("n3ds_screenshot", set())
+
+
+def mismatches(
+    rows: list[Row],
+    specs: dict[str, ToolSpec],
+    groups: dict[str, str],
+    merged: frozenset[str],
+    published: Mapping[str, set[str]] | None = None,
+) -> list[str]:
+    """Return one line per difference between the plan's rows and the built specs.
+
+    ``published`` maps each tool to the argument names of its published input schema (what the AI sees). The ``console``
+    column is checked only once ``n3ds_screenshot`` publishes ``console``; before MC-1b1 no tool does, so it is not.
+    """
+    check_console = published is not None and console_arg_landed(published)
     out = []
     for row in rows:
         spec = specs.get(row.tool)
@@ -46,13 +70,21 @@ def mismatches(rows: list[Row], specs: dict[str, ToolSpec], groups: dict[str, st
         flags = spec.required_flags
         if flags != ((row.requires_flag,) if row.requires_flag else ()):
             out.append(f"{row.tool}: requires_flag {flags}, the plan says {row.requires_flag}")
-        if CONSOLE_ARG_LANDED and ("console" in inspect.signature(spec.fn).parameters) != row.console:
-            out.append(f"{row.tool}: takes console {not row.console}, the plan says {row.console}")
+        if check_console and published is not None and ("console" in published.get(row.tool, set())) != row.console:
+            out.append(f"{row.tool}: publishes console {not row.console}, the plan says {row.console}")
     return out
 
 
 def built_specs() -> dict[str, ToolSpec]:
     return dict(wired(selection_for("all"))._specs)  # noqa: SLF001
+
+
+async def published_arguments(registry: Registry) -> dict[str, set[str]]:
+    """The argument names of each built tool's published input schema, from the SDK server the registry would build."""
+    server = MCPServer("kit-specs", log_level="WARNING")
+    for spec in registry._specs.values():  # noqa: SLF001
+        server.add_tool(registry._callable(spec), name=spec.name, description=spec.description or spec.fn.__doc__, structured_output=False)  # noqa: SLF001
+    return {tool.name: set(tool.input_schema.get("properties", {})) for tool in await server.list_tools()}
 
 
 def test_the_parser_reads_the_plans_table():
@@ -70,12 +102,15 @@ def test_the_parser_reads_the_plans_table():
     assert "34 new tools" in section(text, "### 5.4 ")
 
 
-def test_kit_specs_match_plan():
-    found = mismatches(plan_rows(), built_specs(), {k: v.value for k, v in TOOL_GROUP.items()}, MERGED_STEPS)
+async def test_kit_specs_match_plan():
+    registry = wired(selection_for("all"))
+    published = await published_arguments(registry)
+    assert "n3ds_screenshot" in published, "the detection reads n3ds_screenshot's schema, so it must be built"
+    found = mismatches(plan_rows(), dict(registry._specs), {k: v.value for k, v in TOOL_GROUP.items()}, MERGED_STEPS, published)  # noqa: SLF001
     assert not found, found
 
 
-def test_every_kit_row_of_a_step_with_a_group_entry_is_in_the_table():
+def test_every_built_kit_tool_has_a_group_entry():
     """A lane that builds a kit tool also adds its ``TOOL_GROUP`` entry (R12); a plan row with no entry is a step not merged."""
     for row in plan_rows():
         if row.tool in built_specs():
@@ -103,3 +138,21 @@ def test_the_check_fails_on_each_kind_of_difference():
     bad["n3ds_catch_log"] = ToolSpec("n3ds_catch_log", noop, Kind.CONSOLE)  # needs_gdb forgotten
     found = mismatches(rows, bad, {**groups, "n3ds_catch_log": "all"}, frozenset())
     assert len(found) == 4 and re.search("requires_flag", " ".join(found)) and "group" in " ".join(found)
+
+
+def test_the_console_column_is_checked_only_once_screenshot_publishes_console():
+    rows = [r for r in plan_rows() if r.tool in {"n3ds_break", "n3ds_run_diff"}]
+    specs = {
+        "n3ds_break": ToolSpec("n3ds_break", noop, Kind.CONSOLE, needs_gdb=True, requires_flag="gdb_break"),
+        "n3ds_run_diff": ToolSpec("n3ds_run_diff", noop, Kind.LOCAL),
+    }
+    groups = {"n3ds_break": "all", "n3ds_run_diff": "default"}
+    before = {"n3ds_screenshot": {"name"}, "n3ds_break": set(), "n3ds_run_diff": set()}
+    assert not console_arg_landed(before)
+    assert mismatches(rows, specs, groups, frozenset(), before) == []  # no kit tool takes console yet: unchecked
+    after = {"n3ds_screenshot": {"name", "console"}, "n3ds_break": set(), "n3ds_run_diff": set()}
+    assert console_arg_landed(after)
+    found = mismatches(rows, specs, groups, frozenset(), after)
+    assert found == ["n3ds_break: publishes console False, the plan says True"]
+    after["n3ds_break"] = {"console"}
+    assert mismatches(rows, specs, groups, frozenset(), after) == []

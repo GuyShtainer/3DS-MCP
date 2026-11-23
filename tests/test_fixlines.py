@@ -92,10 +92,51 @@ def test_the_checks_fail_on_a_reason_added_without_its_parts():
     assert problems(set(), set(), {}, set()) == []
 
 
+# The 35 reasons of §2.0's table, written out here (not read from the plan), so a renamed or dropped row fails while a
+# row a later lane adds breaks nothing.
+PLAN_REASONS = frozenset({
+    "audio_busy",
+    "audio_input_absent",
+    "break_outside_text",
+    "c10_scan_hit",
+    "c10_untracked",
+    "catch_attach_old",
+    "catch_fence",
+    "catch_live",
+    "catch_lost",
+    "catch_lost_stopped",
+    "catch_packet",
+    "catch_stopped",
+    "catch_unready",
+    "catch_wireless_off",
+    "crash_undecodable",
+    "display_absent",
+    "elf_mismatch",
+    "elf_too_big",
+    "emulator_unavailable",
+    "game_patching_off",
+    "hang_not_caught",
+    "human_no",
+    "kit_absent",
+    "kit_hash_unreviewed",
+    "kit_no_result",
+    "kit_refused",
+    "mac_busy",
+    "netloader_absent",
+    "not_a_global",
+    "not_caught",
+    "plugin_loader_off",
+    "probe_write_race",
+    "reset_part_failed",
+    "room_mic_not_allowed",
+    "run_incomparable",
+})
+
+
 def test_the_plan_table_lists_every_planned_reason():
     reasons = plan_reasons()
     assert {"catch_live", "kit_no_result", "mac_busy", "audio_busy", "human_no"} <= reasons
-    assert len(reasons) == 35
+    assert PLAN_REASONS <= reasons, sorted(PLAN_REASONS - reasons)
     assert not reasons & (PRE_KIT_REASONS | MC_REASONS), "the plan's table lists a reason that is not a kit one"
 
 
