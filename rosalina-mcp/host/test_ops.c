@@ -481,7 +481,7 @@ static void test_status94(void)
     world(1);
     plat_mem_set_space(12345u, 99999u);
     expect(open_role(0, MCP_ROLE_CONTROL) == 0, "M1c-1: control");
-    expect(CMD_STATUS_LEN == 120u, "CMD_STATUS_LEN is 120 (the whole table of PROTOCOL 8.1, v3.6)");
+    expect(CMD_STATUS_LEN == (MCP_RADIO ? 136u : 120u), "CMD_STATUS_LEN is 120 (PROTOCOL 8.1, v3.6), 136 with the radio bytes (WO-1)");
     expect(status94(&p) && p[119] == 0xFFu, "byte 119 (encoder core) is not read while no hook reports a core");
     g_c.enc_core = 3;
     expect(status94(&p) && p[119] == 3u, "byte 119 is 3 when mcp_enc runs on core 3");

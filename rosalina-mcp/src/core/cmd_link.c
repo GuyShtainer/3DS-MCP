@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cmd.h"
+#include "cmd_stream.h"
 #include "plat.h"
 
 #define OP_ID_LEN 16u
@@ -187,3 +188,200 @@ int cmd_net_release(Session *s, const ProtoHeader *h, const uint8_t *payload)
     }
     return cmd_s_accept(s, h, payload, JOB_OTHER, 0u, min);
 }
+
+#if MCP_RADIO
+/* ---- WO-1: RADIO_OFF (WIRELESS-OFF.md 26.2.1; PROTOCOL.md 4). The state machine behind plat_radio_* is the plat's. ---- */
+
+/* The capability: set when the service is usable, cleared otherwise (link start, and the fake's tests). */
+void cmd_radio_init(CmdCtx *c)
+{
+    PlatRadioState st;
+    if (c == NULL) {
+        return;
+    }
+    memset(&st, 0, sizeof st);
+    if (plat_radio_state(&st) == PLAT_OK && st.usable != 0u) {
+        c->caps_extra |= CMD_CAP_RADIO;
+    } else {
+        c->caps_extra &= ~CMD_CAP_RADIO;
+    }
+}
+
+/* A job is running or a job command has been taken: bulk_running (a transfer or install holds it), job.active, or an entry of a
+ * job kind that is TAKEN or RUNNING. A merely QUEUED one is not counted: it runs first, and exec asks again (C2b). */
+static int radio_job_busy(const CmdCtx *c)
+{
+    unsigned i;
+    int busy;
+    plat_lock();
+    busy = (c->link.bulk_running != 0 || c->job.active != 0);
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        const CmdPend *p = &c->pend[i];
+        if ((p->state == PEND_TAKEN || p->state == PEND_RUNNING) && p->kind >= JOB_WRITE && p->kind <= JOB_RECOVERY) {
+            busy = 1;
+        }
+    }
+    plat_unlock();
+    return busy;
+}
+
+/* Accept checks 3 to 6, in order. 0 = go on, else the BUSY detail. Used on accept (network side) and again in exec (worker). */
+uint32_t cmd_radio_refusal(CmdCtx *c)
+{
+    PlatRadioState st;
+    if (c == NULL) {
+        return RADIO_BUSY_JOB;
+    }
+    if (radio_job_busy(c)) {
+        return RADIO_BUSY_JOB;
+    }
+    memset(&st, 0, sizeof st);
+    if (plat_radio_state(&st) == PLAT_OK && st.phase != RADIO_PH_IDLE) {
+        return RADIO_BUSY_OFF; /* an off in force, a debug SELFTEST 4 included */
+    }
+#if !MCP_RADIO_UNDER_LOCK
+    if (plat_radio_hand_on() != 0) {
+        return RADIO_BUSY_HAND;
+    }
+#endif
+    if (plat_radio_forced() != 0) {
+        return RADIO_BUSY_FORCED;
+    }
+    return 0u;
+}
+
+int cmd_radio_off(Session *s, const ProtoHeader *h, const uint8_t *payload)
+{
+    uint32_t secs;
+    uint32_t why;
+    int done;
+    int rc;
+    if (s == NULL || h == NULL || s->cmd == NULL || payload == NULL) {
+        return 1;
+    }
+    rc = gate(s, h, OP_ID_LEN + 4u, &done);
+    if (done != 0) {
+        return rc;
+    }
+    if ((s->cmd->caps_extra & CMD_CAP_RADIO) == 0u) {
+        return reply_err(s, MCP_E_UNSUPPORTED, h->type);
+    }
+    secs = rd_u32(payload + OP_ID_LEN);
+    if (secs == 0u) {
+        (void)session_err(s, MCP_E_BAD_FRAME, h->type);
+        return 1;
+    }
+    if (secs < RADIO_SECONDS_MIN || secs > RADIO_SECONDS_MAX) {
+        return reply_err(s, MCP_E_TOO_BIG, secs);
+    }
+    why = cmd_radio_refusal(s->cmd);
+    if (why != 0u) {
+        return reply_err(s, MCP_E_BUSY, why);
+    }
+    return cmd_s_accept(s, h, payload, JOB_OTHER, 0u, secs);
+}
+
+/* Bit 0 the stream runs, bit 1 input armed by the link, bit 2 the debugger armed by the link (STATUS bytes 118, 110, 111). */
+static uint8_t radio_stops(const CmdCtx *c)
+{
+    uint8_t arm[2] = { 0u, 0u };
+    uint8_t bits = (stream_running(c) != 0) ? 1u : 0u;
+    if (plat_arm_state(arm) == PLAT_OK) {
+        bits = (uint8_t)(bits | ((arm[0] == 2u) ? 2u : 0u) | ((arm[1] == 2u) ? 4u : 0u));
+    }
+    return bits;
+}
+
+/* The worker's half: ask again, write the note, answer OK with what will stop. */
+int cmd_exec_radio(CmdCtx *c, CmdPend *p)
+{
+    uint8_t note[RADIO_NOTE_LEN];
+    uint8_t out[8];
+    uint32_t why;
+    int rc;
+    if (c == NULL || p == NULL) {
+        return 0;
+    }
+    why = cmd_radio_refusal(c);
+    if (why != 0u) {
+        cmd_pend_err(p, MCP_E_BUSY, why); /* byte 130 is not touched: nothing was tried */
+        return 0;
+    }
+    memset(note, 0, sizeof note);
+    wr_u32(note, RADIO_NOTE_MAGIC);
+    wr_u32(note + 4, (c->journal != NULL) ? c->journal->boot : c->boot_count);
+    wr_u32(note + 8, p->arg32);
+    rc = plat_radio_note_write(note);
+    if (rc != PLAT_OK) {
+        c->radio.note_failed = 1u; /* STATUS byte 130 = 9 */
+        cmd_pend_err(p, MCP_E_IO, (uint32_t)rc);
+        return 0;
+    }
+    c->radio.note_failed = 0u;
+    memset(out, 0, sizeof out);
+    wr_u32(out, p->arg32);
+    out[4] = radio_stops(c);
+    p->post = 1u; /* OK first; then the post step makes the off call */
+    p->reply_close = 1u;
+    cmd_pend_ok(p, out, sizeof out);
+    return 0;
+}
+
+/* The OK did not reach the Mac: nothing was turned off, the note goes (the caller writes `cancel`). */
+void cmd_radio_undelivered(CmdCtx *c, CmdPend *p)
+{
+    if (c == NULL || p == NULL || p->type != CMD_T_RADIO_OFF) {
+        return;
+    }
+    (void)plat_radio_note_delete();
+}
+
+/* Step 3: disarm, park, off call (all behind plat_radio_off). The `done` line is deferred (3e): copy what it needs first. */
+int cmd_post_radio(CmdCtx *c, CmdPend *p)
+{
+    unsigned disarm = 0u;
+    int made;
+    if (c == NULL || p == NULL) {
+        return -1;
+    }
+    plat_lock();
+    c->radio.pending_done = 1u;
+    c->radio.type = CMD_T_RADIO_OFF;
+    memcpy(c->radio.op_id, p->op_id, sizeof c->radio.op_id);
+    plat_unlock();
+    made = plat_radio_off(p->arg32, &disarm);
+    if (made == 0) {
+        (void)plat_radio_note_delete(); /* the plat has resumed the network; its state says why (done FAILED, detail, end 7 or 8) */
+    }
+    return (made != 0) ? 0 : -1;
+}
+
+/* Every worker pass: step the plat's machine, then write the `done` line the post owes once the plat has a verdict. */
+void cmd_radio_tick(CmdCtx *c)
+{
+    PlatRadioState st;
+    CmdPend q;
+    int owed;
+    if (c == NULL) {
+        return;
+    }
+    plat_radio_tick();
+    plat_lock();
+    owed = (c->radio.pending_done != 0u);
+    plat_unlock();
+    if (!owed) {
+        return;
+    }
+    memset(&st, 0, sizeof st);
+    if (plat_radio_state(&st) != PLAT_OK || st.done == RADIO_DONE_PENDING) {
+        return;
+    }
+    memset(&q, 0, sizeof q);
+    q.type = c->radio.type;
+    memcpy(q.op_id, c->radio.op_id, sizeof q.op_id);
+    cmd_journal_done(c, &q, (st.done == RADIO_DONE_OK) ? 0u : (unsigned)MCP_E_IO);
+    plat_lock();
+    c->radio.pending_done = 0u;
+    plat_unlock();
+}
+#endif

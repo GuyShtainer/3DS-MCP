@@ -249,6 +249,7 @@ static void page_folders(void)
 static PageAct key(PageLink l, int en, int run, int upd, int fold, uint32_t k)
 {
     PageKeyIn in;
+    memset(&in, 0, sizeof in);
     in.link = l;
     in.enabled = en;
     in.link_running = run;
@@ -304,12 +305,19 @@ static void page_a_exhaustive(void)
                     in.link_running = run;
                     in.update_ready = upd;
                     in.folder_view = 0;
+                    in.radio_settle = 0;
                     m = page_a_mode(&in);
                     a = page_key(&in, PAGE_K_A);
                     if (l == PG_INERT) {
                         expect(a == PA_NONE, "A inert: nothing");
                         continue;
                     }
+#if MCP_RADIO
+                    if (l == PG_RADIO_OFF || l == PG_RADIO_RETRY) {
+                        expect(a == PA_RADIO_ON && m == PAGE_A_RADIO, "A in the radio states turns the radio on, whatever else is set");
+                        continue;
+                    }
+#endif
                     if (upd) {
                         expect(a == PA_UPDATE_USE, "A, update ready: use it");
                         continue;
@@ -328,6 +336,98 @@ static void page_a_exhaustive(void)
     expect(page_a_mode(NULL) == PAGE_A_ON, "page_a_mode NULL");
 }
 
+#if MCP_RADIO
+/* C9 (WO-1): the radio states. All rows of page_line_radio joined with single spaces, each row within PAGE_COLS. */
+static void radio_text(const PageLinkIn *in, char *all, size_t cap)
+{
+    char b[PAGE_COLS + 1u];
+    int r;
+    all[0] = '\0';
+    for (r = 0; r < PAGE_RADIO_ROWS; r++) {
+        size_t n = page_line_radio(in, r, b, sizeof b);
+        expect(n <= PAGE_COLS && strlen(b) <= PAGE_COLS, "C9: a radio row fits the page width");
+        b[n] = '\0'; /* the row is padded to the page width; the text is the first n bytes */
+        while (n > 0u && b[n - 1u] == ' ') {
+            b[--n] = '\0';
+        }
+        if (n > 0u && strlen(all) + n + 2u < cap) {
+            if (all[0] != '\0') {
+                strcat(all, " ");
+            }
+            strcat(all, b);
+        }
+    }
+}
+
+static void radio_left(uint32_t sec, const char *want)
+{
+    char all[512];
+    char key[64];
+    PageLinkIn in;
+    memset(&in, 0, sizeof in);
+    in.link = PG_RADIO_OFF;
+    in.radio_s = sec;
+    radio_text(&in, all, sizeof all);
+    snprintf(key, sizeof key, "on again in %s.", want);
+    expect(strstr(all, key) != NULL, want);
+    expect(strstr(all, "MCP still turns it on in ") != NULL && strstr(all, want) != NULL, "C9: the hand line has the same time");
+}
+
+static void page_radio(void)
+{
+    char all[512];
+    char b[PAGE_COLS + 1u];
+    PageLinkIn in;
+    PageKeyIn k;
+    memset(&in, 0, sizeof in);
+    radio_left(1u, "1 second");
+    radio_left(119u, "119 seconds");
+    radio_left(120u, "2 minutes");
+    radio_left(121u, "3 minutes");
+    radio_left(7199u, "120 minutes");
+    radio_left(7200u, "2 hours");
+    radio_left(172799u, "48 hours");
+    radio_left(172800u, "2 days");
+    radio_left(1209600u, "14 days");
+    in.link = PG_RADIO_OFF;
+    in.radio_s = 30u;
+    radio_text(&in, all, sizeof all);
+    expect(strstr(all, "A: turn it on now") != NULL && strstr(all, "Toggle Wireless") != NULL, "C9: the off page names A and a way that needs no fork thread");
+    in.radio_settle = 1;
+    radio_text(&in, all, sizeof all);
+    expect(strstr(all, "waits for this menu to close") != NULL && strstr(all, "A:") == NULL, "C9: ASSOC / SETTLE: the wait line, no A line");
+    in.radio_settle = 0;
+    in.radio_boot = 1;
+    radio_text(&in, all, sizeof all);
+    expect(strstr(all, "off by MCP when the console restarted") != NULL, "C9: the boot line");
+    memset(&in, 0, sizeof in);
+    in.link = PG_RADIO_RETRY;
+    radio_text(&in, all, sizeof all);
+    expect(strstr(all, "could not turn it back on") != NULL && strstr(all, "Wireless Communication") != NULL, "C9: the retry line");
+    expect(page_line_radio(&in, PAGE_RADIO_ROWS, b, sizeof b) == 0u && page_line_radio(&in, -1, b, sizeof b) == 0u && page_line_radio(NULL, 0, b, sizeof b) == 0u,
+           "C9: rows out of range and NULL give nothing");
+    expect(page_line_radio(&in, 0, b, 10u) == 0u, "C9: a buffer under 51 bytes gives nothing");
+    check_word(PG_RADIO_OFF, 0, 0, 0, 0, "wireless off by MCP");
+    check_word(PG_RADIO_RETRY, 0, 0, 0, 0, "wireless could not be turned on");
+    memset(&k, 0, sizeof k);
+    k.link = PG_RADIO_OFF;
+    k.link_running = 1;
+    k.enabled = 1;
+    expect(page_a_mode(&k) == PAGE_A_RADIO && page_key(&k, PAGE_K_A) == PA_RADIO_ON, "C9: A in PG_RADIO_OFF turns the radio on");
+    k.update_ready = 1;
+    expect(page_key(&k, PAGE_K_A) == PA_RADIO_ON, "C9: A wins over an update ready");
+    k.update_ready = 0;
+    k.radio_settle = 1;
+    expect(page_a_mode(&k) == PAGE_A_RADIO_WAIT && page_key(&k, PAGE_K_A) == PA_NONE, "C9: A in ASSOC / SETTLE does nothing");
+    k.radio_settle = 0;
+    k.link = PG_RADIO_RETRY;
+    expect(page_key(&k, PAGE_K_A) == PA_RADIO_ON, "C9: A in PG_RADIO_RETRY turns the radio on");
+    expect(page_key(&k, PAGE_K_B) == PA_BACK && page_key(&k, PAGE_K_X) == PA_NEWCODE, "C9: the other keys keep their meaning");
+    expect(page_line_keys(PAGE_A_RADIO, 0, b, sizeof b) > 0u && strstr(b, "wireless on now") != NULL, "C9: legend, A turns wireless on");
+    expect(page_line_keys(PAGE_A_RADIO_WAIT, 0, b, sizeof b) > 0u && strstr(b, "A: (wait)") != NULL, "C9: legend, A waits");
+}
+#endif
+
 int main(void)
 {
     netctl_release_timer();
@@ -338,6 +438,9 @@ int main(void)
     page_folders();
     page_keys();
     page_a_exhaustive();
+#if MCP_RADIO
+    page_radio();
+#endif
     if (g_failed != 0) {
         printf("test_page: %d of %d checks FAILED\n", g_failed, g_checks);
         return 1;

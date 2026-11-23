@@ -115,6 +115,7 @@ typedef struct {
     int have_top_addr;
     uint32_t top_addr;
     int arm;
+    int radio;              /* --radio (WO-1): RADIO_OFF exists, capability bit 14; the listener closes while the off is in force */
     unsigned arm_state;
     int have_arm_state;     /* --arm-state was given (even 0): the ARM / DISARM answer is forced */
     unsigned arm_hand;      /* --arm-hand bits */
@@ -297,6 +298,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->td = 1;
         } else if (strcmp(a, "--arm") == 0) {
             o->arm = 1;
+        } else if (strcmp(a, "--radio") == 0) {
+            o->radio = 1;
         } else if (strcmp(a, "--fail-journal") == 0) {
             o->fail_journal = 1;
         } else if (strcmp(a, "--reboot-fails") == 0) {
@@ -600,6 +603,11 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     if (o->arm) {
         g_cmd.caps_extra |= CMD_CAP_ARM; /* M5-1: ARM and DISARM exist (capability bit 3) */
     }
+#if MCP_RADIO
+    if (o->radio) {
+        cmd_radio_init(&g_cmd); /* capability bit 14, set when the fake radio is usable */
+    }
+#endif
     g_cmd.test_status_len = o->status_len;
 #ifdef MCP_TITLES
     if (o->titles) {
@@ -752,13 +760,57 @@ static int admit(PxSock c)
 }
 
 /* The loop of the glue's mcp_net and the fake's worker: accept, pump every session, run the worker, deliver. */
-static int serve_all(PxSock l, const Opts *o)
+#if MCP_RADIO
+/* WO-1: while the off is in force the console has no network: close the listener and every connection, refuse connects, and
+ * listen again on the same port when the wireless is back (the phases after OFF). Returns the listener (PX_NOSOCK while off). */
+static PxSock radio_listener(PxSock l, unsigned port, const Opts *o)
 {
+    int off = o->radio && (px.radio.phase == RADIO_PH_OFF_PENDING || px.radio.phase == RADIO_PH_OFF);
+    unsigned i;
+    unsigned p = port;
+    if (off && l != PX_NOSOCK) {
+        for (i = 0; i < PX_CONNS; i++) {
+            if (g_used[i] && px.radio.phase == RADIO_PH_OFF) {
+                close_conn((int)i);
+            }
+        }
+        if (px.radio.phase == RADIO_PH_OFF) {
+            px_close(l);
+            return PX_NOSOCK;
+        }
+    } else if (!off && l == PX_NOSOCK) {
+        return px_listen(port, &p);
+    }
+    return l;
+}
+#endif
+
+static int radio_busy(const Opts *o)
+{
+#if MCP_RADIO
+    return o->radio && px.radio.phase != RADIO_PH_IDLE;
+#else
+    (void)o;
+    return 0;
+#endif
+}
+
+static int serve_all(PxSock *lp, const Opts *o, unsigned port)
+{
+    (void)port;
     unsigned accepted = 0;
     uint64_t idle_ms = 0; /* real time without a connection: counted in loop waits, not by the (possibly fake) clock */
     for (;;) {
         unsigned wait_ms = (used_count() == 0u) ? 50u : 5u;
-        PxSock c = px_accept(l, wait_ms);
+        PxSock c = PX_NOSOCK;
+#if MCP_RADIO
+        *lp = radio_listener(*lp, port, o);
+#endif
+        if (*lp != PX_NOSOCK) {
+            c = px_accept(*lp, wait_ms);
+        } else {
+            plat_sleep_ms(wait_ms); /* no listener: a connect is refused by the OS */
+        }
         unsigned i;
         int rebooted = 0;
         if (o->fake_clock != 0u) {
@@ -855,7 +907,7 @@ static int serve_all(PxSock l, const Opts *o)
             if (o->max_conns != 0u && accepted >= o->max_conns) {
                 return 0;
             }
-            if (idle_ms > (uint64_t)o->idle_s * 1000u) {
+            if (idle_ms > (uint64_t)o->idle_s * 1000u && !radio_busy(o)) {
                 return 0; /* nobody came: the fake does not linger */
             }
         }
@@ -870,7 +922,7 @@ int main(int argc, char **argv)
     if (parse_opts(argc, argv, &o) != 0 || px_net_startup() != 0) {
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
-                        "       [--arm] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
+                        "       [--arm] [--radio] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
                         "       [--titles] [--delete-setting N] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
                         "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");
@@ -895,7 +947,9 @@ int main(int argc, char **argv)
     }
     printf("port %u\n", port);
     (void)fflush(stdout);
-    (void)serve_all(l, &o);
-    px_close(l);
+    (void)serve_all(&l, &o, port);
+    if (l != PX_NOSOCK) {
+        px_close(l);
+    }
     return 0;
 }
