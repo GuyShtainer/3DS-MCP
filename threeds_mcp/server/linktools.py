@@ -18,6 +18,7 @@ from threeds_mcp.link import frames
 from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.linkrun import default_link_factory
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, ok, refused
 from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -38,8 +39,7 @@ STATE_PAUSED = 1 << 2
 LinkFactory = Callable[[link.LinkTarget], link.Link]
 
 
-def _default_factory(target: link.LinkTarget) -> link.Link:
-    return link.Link(target)
+_default_factory = default_link_factory  # the neutral step is wired in (PLAN 4.3: before NET_RELEASE and REBOOT)
 
 
 def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:

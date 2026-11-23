@@ -35,6 +35,7 @@ from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.files.policy import wall_allows
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
+from threeds_mcp.link.armstate import low_memory_notice
 from threeds_mcp.link.client import SYSTEM_CLOCK, ResultKind, Settled
 from threeds_mcp.link.fsops import RESUMABLE, FileSource, FsOps, SourceChanged
 from threeds_mcp.server.linkrun import GrantView
@@ -384,6 +385,7 @@ class TreeJob:
         self.started = self.ended = 0.0
         self.paused_total = 0.0
         self.paused_since: float | None = None
+        self.notice = ""  # what the user must hear about the link (the console came back low on memory): shown before the job settles anything
         self.in_flight = ""  # a state-changing call is out for this path
         self.latching = False  # the job's own UNKNOWN is being handed to ``on_unknown`` (in_flight is already clear by then)
         self.lines: dict[str, dict[str, Any]] = {f.rel: {"path": f.rel, "size": f.size, "sha256": f.sha256, "status": "pending"} for f in plan.files}
@@ -433,7 +435,7 @@ class TreeJob:
                     "bytes_done": done, "bytes_total": self.plan.total_bytes, "rate_bytes_s": round(rate),
                     "eta_s": round(left / rate) if rate > 0 and self.state == "running" else None, "current": self.current or None,
                     "drops": self.drops, "waiting_for_link_s": round(now - self.paused_since) if self.paused_since is not None else 0,
-                    "mismatches": list(self.mismatches), "sd_folder": self.sd_folder}
+                    "mismatches": list(self.mismatches), "sd_folder": self.sd_folder, "notice": self.notice or None}
 
     # ---- the run
     def run(self) -> None:
@@ -639,6 +641,10 @@ class TreeJob:
                     return self._stopped() and False
                 answer = self.ops.status()
                 if answer.kind is ResultKind.OK:
+                    words = low_memory_notice(answer.value)  # type: ignore[arg-type]
+                    if words:  # PLAN 4.4: tell the user the cause and the way out before the job goes on, pauses or cancels
+                        with self._lock:
+                            self.notice = words
                     fresh = self.ops.grants()
                     if fresh is not None:
                         self.grants = fresh
@@ -647,7 +653,7 @@ class TreeJob:
                     return self._end("failed", answer.code, f"the link cannot be used: {answer.message}") and False
                 if self.clock.now() - t0 >= self.pause_s:
                     self._end("paused", "link_lost", f"paused, link lost: no connection for {self.pause_s / 60:g} minutes; "
-                              "call n3ds_tree_put again with the same arguments to continue")
+                              "call n3ds_tree_put again with the same arguments to continue" + (f". {self.notice}" if self.notice else ""))
                     return False
                 self.clock.sleep(self.poll_s)
         finally:

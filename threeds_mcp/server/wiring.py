@@ -64,6 +64,7 @@ from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
+from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
 from threeds_mcp.server.linkwatch import LinkWatch
@@ -94,11 +95,13 @@ class Wiring:
     service: ProbeService | None = None
     client: GdbClient | None = None
     memory: MemoryTransport | None = None
+    arm_link: ArmLink | None = None  # the link's ARM for the gate (M5-1); None for an inert console
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
         job counts as busy, and keeps foreground console tools out)."""
         self._gates[:] = [gate]
+        gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
 
     def job_latched(self) -> str | None:
@@ -235,6 +238,7 @@ def build_wiring(
         bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
     grant_view = GrantView()  # the console's GRANT_LIST folders, read at every link connect (PLAN 6.3a)
     runner = LinkRunner(routes, grant_view)
+    wiring.arm_link = ArmLink(runner)
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
         connect=_vfile_connect(host, nodelay=loaded.flag("vfile_nodelay")), lister=FtplibLister(host, port=loopback_port(ENV_FTP_PORT, host, FTPD_PORT)),

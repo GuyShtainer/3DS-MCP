@@ -23,6 +23,10 @@ class LinkWatch:
         self.due = why or "the console link was lost"
         self.events += 1
 
+    def owe(self, why: str) -> None:
+        """A health check is owed for a reason that is not a loss (the link just armed input: nothing shows yet that packets land)."""
+        self.due = why
+
     def healthy(self, tool: str) -> None:
         """``tool`` returned OK; when it is a health tool, nothing is owed any more."""
         if tool in HEALTH_TOOLS:

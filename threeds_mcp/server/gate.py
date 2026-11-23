@@ -29,7 +29,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 import anyio.from_thread
@@ -38,11 +38,12 @@ import anyio.lowlevel
 from threeds_mcp.config import state_dir
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ToolBudget
-from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, Origin, PlayOutcome
+from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
 from threeds_mcp.server.machinelock import MachineLock
 from threeds_mcp.server.results import (
+    Failed,
     Reason,
     Refused,
     ResultClass,
@@ -75,6 +76,26 @@ class ServerIdentity:
 
 
 Body = Callable[["GateSession"], Awaitable[ToolResult]]
+
+
+@dataclass(frozen=True)
+class ArmOutcome:
+    """What the link's ARM step said to the gate (M5-1 lane B). ``kind``: ``none`` (no link route or no ARM capability: the gate
+    goes on as before), ``on`` (already on, nothing sent), ``armed`` (ARM answered OK), ``refused`` (nothing was sent),
+    ``failed`` (the answer is known and it is a failure), ``unreadable`` (input only: STATUS byte 110 could not be read; nothing was
+    sent and the play goes the old way) or ``unknown`` (the outcome could not be proven: the gate latches)."""
+
+    kind: str
+    text: str = ""
+    started: bool = False  # ``armed`` only: the console's answer says the LINK started the service (state 1), not that it was on already
+
+
+class ArmService(Protocol):
+    """The link's ARM for the gate; the wiring supplies it (the gate may not import ``link/`` or ``server/linkrun``)."""
+
+    async def arm_debugger(self, session: GateSession) -> ArmOutcome: ...
+
+    async def arm_input(self, session: GateSession) -> ArmOutcome: ...
 
 
 @dataclass
@@ -121,6 +142,10 @@ class GateSession:
         self.settled = False  # proven settled since the last play (menu closed / app proven running): see settle()
         self.settled_reason = ""
         self._gdb_checked = False
+        self.input_arm_checked = False  # the link's input ARM step ran once in this call
+        self.arm_byte: str | None = None  # "unreadable": STATUS byte 110 could not be read on a console with ARM; the play went the old way (N4)
+        self.debugger_arm_sent = False  # check 7's ARM of the debugger was answered OK in this call: a later refusal is FAILED (S1)
+        self.debugger_started_by_link = False  # ... and the console said the link started it: the launch hook owes the DISARM (S2)
         self.latched = False  # this session already latched (or wrote latch-pending)
         self.latch_seen: str | None = None
         self.latch_error = ""  # why the durable latch could not be written (the in-memory latch holds)
@@ -146,6 +171,22 @@ class GateSession:
         if scope is None:
             return self.budget.deadline_s
         return scope.deadline - anyio.current_time()
+
+    @asynccontextmanager
+    async def extra_time(self, limit_s: float) -> AsyncIterator[None]:
+        """Room in this call's deadline for a step that has its own time (the link's ARM step, B1): the deadline moves out by
+        ``limit_s`` at once and, when the step ends, back by what it did not use, so the tool's own budget is untouched.
+        With no deadline scope (a body called directly) nothing changes."""
+        scope = self._scope
+        if scope is None:
+            yield
+            return
+        started = anyio.current_time()
+        scope.deadline += limit_s
+        try:
+            yield
+        finally:
+            scope.deadline -= max(limit_s - (anyio.current_time() - started), 0.0)
 
     @asynccontextmanager
     async def shielded(self, limit_s: float = SHIELD_LIMIT_S) -> AsyncIterator[anyio.CancelScope]:
@@ -174,7 +215,7 @@ class GateSession:
         """Gate check 7 (Luma version and debugger) for a tool that decides at run time to use GDB.
         Raises ``Refused``. Done once per call."""
         if not self._gdb_checked:
-            await self._gate.check_gdb()
+            await self._gate.check_gdb(self)
             self._gdb_checked = True
 
     async def recheck(self, lease_required_s: float | None = None) -> GuardStatus:
@@ -228,6 +269,7 @@ class GateSession:
             steps = validate_script(script)
         except ScriptError as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"invalid script: {exc}") from exc
+        await self._gate.ensure_input_armed(self)
         link = self._gate.link
         if link.due and self.spec.name not in HEALTH_TOOLS:
             raise Refused(Reason.HEALTH_DUE, f"{link.due}; run n3ds_ir_health (test app) or n3ds_screenshot first")
@@ -293,6 +335,7 @@ class Gate:
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
+        self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
 
     @property
@@ -446,7 +489,7 @@ class Gate:
                     if spec.precheck is not None:
                         spec.precheck(args)  # everything decidable without the console: Refused, zero packets (PLAN 5)
                     if spec.needs_gdb:
-                        await self.check_gdb()
+                        await self.check_gdb(session)
                 session.call.body_started = True
                 result = await body(session)
         except Refused as exc:
@@ -462,6 +505,13 @@ class Gate:
         except Unknown as exc:
             await self._ensure_latched(session, exc.text or exc.reason.value)
             return self._finish(self._unknown(session, exc.reason, exc.text), session)
+        except Failed as exc:
+            if session.effect_pending is not None:
+                return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"{exc.reason.value}: {exc.text}")
+            if session.unsettled:
+                await self._ensure_latched(session, f"{spec.name}: {exc.reason.value} after a play")
+                return self._finish(self._unknown(session, exc.reason, f"{exc.text} (after a play was sent)"), session)
+            return self._finish(failed(exc.reason, exc.text), session)
         except TimeoutError as exc:
             if scope.cancelled_caught:
                 return await self._deadline(session)
@@ -477,6 +527,8 @@ class Gate:
             return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"the tool returned {result.cls.value} while an effect was pending")
         if result.cls is ResultClass.UNKNOWN and spec.kind is Kind.CONSOLE:
             await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}")  # UNKNOWN means latched
+        if session.arm_byte is not None:
+            result = dataclasses.replace(result, data={**result.data, "arm_byte": session.arm_byte})
         return self._finish(result, session)
 
     async def _pending_unknown(self, session: GateSession, reason: Reason, text: str) -> ToolResult:
@@ -543,15 +595,69 @@ class Gate:
         return unknown(reason, text)
 
     # ---- check 7 -------------------------------------------------------------------------
-    async def check_gdb(self) -> None:
+    async def check_gdb(self, session: GateSession | None = None) -> None:
         check = await self.console.gdb.check()
         if not check.ok:
             raise Refused(Reason.GDB_UNAVAILABLE, check.error)
         if not check.debugger_on:
+            check = await self._arm_debugger(session, check)
+        if not check.debugger_on:
             raise Refused(Reason.DEBUGGER_OFF, "enable the debugger in Rosalina's menu")
         accepted = self.console.calibration.accepted_luma()
         if check.version not in accepted:
-            raise Refused(Reason.LUMA_VERSION, f"Luma {check.version!r}; accepted: {', '.join(accepted)}")
+            text = f"Luma {check.version!r}; accepted: {', '.join(accepted)}"
+            if session is not None and session.debugger_arm_sent:  # the version is part of check 7's proof: an OK ARM was sent before it (S1)
+                on = "the debugger the link started is on" if session.debugger_started_by_link else "the debugger is on"  # N-2: an ARM answered "already on" did not start it
+                raise Failed(Reason.LUMA_VERSION, f"{text}; {on}")
+            raise Refused(Reason.LUMA_VERSION, text)
+
+    async def _arm_debugger(self, session: GateSession | None, check: LumaCheck) -> LumaCheck:
+        """Check 7 on the link route (PLAN 9.2): port 4000 did not answer, so send ``ARM`` bit 2, then the same proof again. With
+        no link route or no ARM capability the check is unchanged (REFUSED ``DEBUGGER_OFF`` by the caller). An OK ``ARM`` followed
+        by a failed proof is FAILED, not REFUSED: a service was started and the debugger may be on."""
+        if self.arm_link is None or session is None:
+            return check
+        out = await self.arm_link.arm_debugger(session)
+        if out.kind == "none":
+            return check
+        if out.kind == "unknown":
+            raise Unknown(Reason.LINK_UNSETTLED, f"ARM of the debugger could not be proven: {out.text}")
+        if out.kind == "refused":
+            raise Refused(Reason.DEBUGGER_OFF, f"ARM of the debugger was not sent: {out.text}")
+        if out.kind == "failed":
+            raise Failed(Reason.LINK_ERROR, f"ARM of the debugger failed: {out.text}")
+        session.debugger_arm_sent = True
+        session.debugger_started_by_link = out.started
+        try:
+            await session.recheck()  # N-3: the ARM took up to ARM_STEP_S of extra time; the lease the human gave may be over
+        except Refused as exc:
+            raise Failed(exc.reason, f"{exc.text}; the debugger is on (the link's ARM turned it on)") from exc
+        proof = await self.console.gdb.check()
+        if not proof.ok:
+            raise Failed(Reason.GDB_UNAVAILABLE, f"ARM of the debugger was answered, then the debugger check failed: {proof.error}; the debugger may be on")
+        if not proof.debugger_on:
+            raise Failed(Reason.DEBUGGER_OFF, "ARM of the debugger was answered OK, but port 4000 still does not answer; the debugger may be on")
+        return proof
+
+    async def ensure_input_armed(self, session: GateSession) -> None:
+        """The "input on" step of the link route (PLAN 9.2, ruling Q10): at the first play of a call, when STATUS byte 110 reads
+        0, send ``ARM`` bit 1 and owe a health check. No input is sent in that call: the play then ends REFUSED ``HEALTH_DUE`` for
+        any tool but the health tools. No link route, no capability or an unreadable byte: nothing changes."""
+        if self.arm_link is None or session.input_arm_checked:
+            return
+        session.input_arm_checked = True
+        out = await self.arm_link.arm_input(session)
+        if out.kind == "unreadable":  # N4: no ARM on a guess, no refusal on one bad byte; the anomaly is not silent
+            session.arm_byte = "unreadable"
+            LOG.warning("STATUS byte 110 (input) is unreadable on a console with ARM: no ARM sent, input goes the old way")
+        elif out.kind == "armed":
+            self.link.owe(out.text)
+        elif out.kind == "unknown":
+            raise Unknown(Reason.LINK_UNSETTLED, f"ARM of input could not be proven: {out.text}")
+        elif out.kind == "failed":
+            raise Failed(Reason.LINK_ERROR, f"ARM of input failed: {out.text}")
+        elif out.kind == "refused":
+            raise Refused(Reason.LINK_ERROR, f"ARM of input was not sent: {out.text}")
 
     # ---- the unhappy paths -----------------------------------------------------------------
     async def guard_lost(self, session: GateSession, detail: str) -> None:
@@ -704,12 +810,14 @@ class Gate:
           but a cancelled body cannot prove what it left behind, so it fails closed.
         """
         session = call.session
-        if session is None or not call.body_started:
-            result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)
-        elif session.latched or session.unsettled:
+        if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
+            result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
+        elif session.latched or session.unsettled or session.effect_pending is not None:
             result = self._unknown_cancel(session)
         elif session.played:
             result = self._finish(failed(Reason.CANCELLED, "cancelled; nothing was left half done"), session)
+        elif session.debugger_arm_sent and not call.body_started:  # check 7's ARM was answered OK, then the cancel came
+            result = self._finish(failed(Reason.CANCELLED, "cancelled after the link's ARM turned the debugger on; it is on now"), session)
         else:
             text = "cancelled while the tool ran; it may be half done"
             with anyio.CancelScope(shield=True):

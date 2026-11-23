@@ -29,6 +29,7 @@ from threeds_mcp.files.treejob import (
     scan_tree,
 )
 from threeds_mcp.link import client as link
+from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -115,14 +116,20 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             return refused(Reason.PATH_POLICY, f"names that cannot be copied to {target}: {_shown(names)}")
         manifest = _write_manifest(run_folder(), plan, target)
 
+        disarmed: list[int] = []  # the ARM bits the link stopped before the walls spoke: a refusal after that is FAILED (S5)
+
         def call(lk: link.Link, budget_s: float) -> link.Settled:
+            problem, stopped_bits = release_link_armed_bits(lk, budget_s, arm_carried=runner.arm_carried)  # PLAN 2.5: bulk jobs disarm what the link armed, then read STATUS again
+            disarmed.append(stopped_bits)
+            if problem is not None:
+                return after_disarm(problem, stopped_bits)
             result = preflight(plan, target, LinkTreeOps(lk), mac_wall, runner.grants.folders)
             if result.refusal is not None:
-                return result.refusal
+                return after_disarm(result.refusal, stopped_bits)
             if result.failure is not None:
                 return result.failure
             if result.problems:
-                return link._refused("preflight", _shown(result.problems))
+                return after_disarm(link._refused("preflight", _shown(result.problems)), stopped_bits)
             return link.Settled(link.ResultKind.OK, "ok", "preflight", value=result)
 
         def done(settled: link.Settled) -> ToolResult:
@@ -130,6 +137,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
                 return render(settled, f"tree_put {target}")
             job_lk = runner.open_link()
             if job_lk is None:
+                if disarmed and disarmed[0]:
+                    return failed(Reason.LINK_NOT_PAIRED, "no link key is stored; before that the link's input or debugger was stopped (DISARM) and is off now")
                 return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
             folder = run_folder()
             ops = LinkTreeOps(job_lk, plan.root)
@@ -156,7 +165,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
             return failed(Reason.BAD_ARGUMENT, f"no folder copy {job_id!r} in this server" if job_id else "no folder copy has run in this server")
         snap = job.snapshot()
         return ok(f"folder copy {snap['job_id']}: {snap['state']}, {snap['files_done']} of {snap['files_total']} files"
-                  + (f" ({snap['message']})" if snap["message"] else ""), **snap)
+                  + (f" ({snap['message']})" if snap["message"] else "") + (f". {snap['notice']}" if snap["notice"] else ""), **snap)
 
     async def n3ds_job_cancel(job_id: str = "") -> ToolResult:
         """Stop a running folder copy at the next piece. Nothing on the card is removed; a part file is kept, and the same
