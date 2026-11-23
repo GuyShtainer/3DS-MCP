@@ -40,7 +40,7 @@ TESTS += test_stream test_shot_jpeg
 TESTS += test_shot_speed test_shot_speed_rel
 
 # M2-1: the start-up decisions, the ini's values for the link, the boot.log line, the random fallback's mixing
-TESTS += test_autostart
+TESTS += test_autostart test_autostart_old
 
 # M2-2: the network reasons and release timer, the MCP page's lines and keys
 TESTS += test_page
@@ -88,6 +88,9 @@ $(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/c
 
 $(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c
+# the same test with the Old consoles switch on (MULTI-CONSOLE 5.1 item 1): family 0 goes on to the version tests
+$(BUILD)/test_autostart_old: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c
 $(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
 $(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)

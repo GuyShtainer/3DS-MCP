@@ -61,8 +61,13 @@ static void selfcheck(void)
     expect(auto_selfcheck(bv, 0xB3282131u, 1, bv, 0xB3282131u) == AUTO_SELF_OK, "same version and commit: ok");
     expect(auto_selfcheck(bv + (1u << 16), 0xB3282131u, 1, bv, 0xB3282131u) == AUTO_SELF_VERSION, "another version: inert");
     expect(auto_selfcheck(bv, 0xB3282132u, 1, bv, 0xB3282131u) == AUTO_SELF_VERSION, "another commit: inert");
+#ifndef MCP_OLD3DS_OK
     expect(auto_selfcheck(bv, 0xB3282131u, 0, bv, 0xB3282131u) == AUTO_SELF_OLD3DS, "Old 3DS: inert");
     expect(auto_selfcheck(bv + 1u, 1u, 0, bv, 0xB3282131u) == AUTO_SELF_OLD3DS, "Old 3DS wins over a version mismatch");
+#else
+    expect(auto_selfcheck(bv, 0xB3282131u, 0, bv, 0xB3282131u) == AUTO_SELF_OK, "old set, Old 3DS, same version: ok");
+    expect(auto_selfcheck(bv + 1u, 1u, 0, bv, 0xB3282131u) == AUTO_SELF_VERSION, "old set, Old 3DS, another version: inert");
+#endif
 }
 
 static void decide(void)
