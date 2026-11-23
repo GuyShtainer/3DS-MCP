@@ -84,6 +84,14 @@ typedef struct {
     uint32_t arm_peer;
     unsigned long arm_calls;
     unsigned long disarm_calls;
+    /* M5-1: the model of the two services. 0 (the default of every older test): plat_arm / plat_disarm return arm_result as
+     * they always did, and plat_arm_state reports arm_cur. 1: the answers follow arm_cur (each 0 off, 1 on by hand, 2 on by
+     * the link), unless arm_force (--arm-state) is set, which keeps the arm_result answer (the model still moves). */
+    int arm_model;
+    int arm_force;
+    uint8_t arm_cur[2];          /* index 0 input, 1 debugger */
+    int arm_byte_set[2];         /* STATUS byte 110 / 111 always reads arm_byte_val (--arm-byte-input, --arm-byte-debugger) */
+    uint8_t arm_byte_val[2];
     /* M1b-2 */
     uint64_t running_title;      /* plat_running_title: 0 = HOME */
     int running_title_fail;

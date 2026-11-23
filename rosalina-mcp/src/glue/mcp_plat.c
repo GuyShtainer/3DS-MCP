@@ -679,25 +679,7 @@ int plat_net_release(uint32_t minutes)
     return PLAT_OK;
 }
 
-int plat_has_arm(void)
-{
-    return 0;
-}
-
-int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
-{
-    (void)bits;
-    (void)peer_addr;
-    (void)out;
-    return PLAT_E_NOSYS;
-}
-
-int plat_disarm(unsigned bits, PlatArmResult *out)
-{
-    (void)bits;
-    (void)out;
-    return PLAT_E_NOSYS;
-}
+/* plat_has_arm, plat_arm, plat_disarm and plat_arm_state: mcp_arm.c (M5-1; its stubs when MCP_ARM is off) */
 
 /* PLAN 4.8. PM tells which application runs. Only PM's own "no application" code (Luma pm/source/info.c) means tid 0 (HOME or
  * nothing); any other failure is PLAT_E_IO, so a REBOOT never resets over an app on a guess (M2-2 S4). UNVERIFIED on hardware:

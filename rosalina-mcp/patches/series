@@ -7,3 +7,5 @@ P3-mcp-init.patch
 P5-mcp-preterm.patch
 P4-mcp-sleep.patch
 P8-save-settings-gate.patch
+P6-input-peer-filter.patch
+P7-accept-filter.patch

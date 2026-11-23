@@ -913,6 +913,38 @@ int plat_net_release(uint32_t minutes)
     return PLAT_OK;
 }
 
+/* M5-1: one service's step in the model. ARM: off becomes 2 (started by the link, reply 1); on by hand or by the link answers
+ * 2 (already on) and stays. DISARM: a 2 becomes 0 (reply 1); anything else answers 2 (not ours) and stays. */
+static uint8_t arm_step(unsigned i, int disarm)
+{
+    uint8_t cur = px.arm_cur[i];
+    if (disarm) {
+        if (cur == 2u) {
+            px.arm_cur[i] = 0u;
+            return 1u;
+        }
+        return 2u;
+    }
+    if (cur == 0u) {
+        px.arm_cur[i] = 2u;
+        return 1u;
+    }
+    return 2u;
+}
+
+static void arm_model_apply(unsigned bits, int disarm, PlatArmResult *out)
+{
+    unsigned i;
+    PlatArmResult r;
+    memset(&r, 0, sizeof r);
+    for (i = 0; i < 2u; i++) {
+        if ((bits & (1u << i)) != 0u) {
+            r.state[i] = arm_step(i, disarm);
+        }
+    }
+    *out = px.arm_force ? px.arm_result : r;
+}
+
 int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
 {
     plat_mem_nolock("plat_arm");
@@ -925,7 +957,11 @@ int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out)
     px.arm_bits = bits;
     px.arm_peer = peer_addr;
     px.arm_calls++;
-    *out = px.arm_result;
+    if (px.arm_model) {
+        arm_model_apply(bits, 0, out);
+    } else {
+        *out = px.arm_result;
+    }
     return PLAT_OK;
 }
 
@@ -941,7 +977,27 @@ int plat_disarm(unsigned bits, PlatArmResult *out)
     px.arm_bits = bits;
     px.disarm_calls++;
     px.order_disarm = ++px.order_clock;
-    *out = px.arm_result;
+    if (px.arm_model) {
+        arm_model_apply(bits, 1, out);
+    } else {
+        *out = px.arm_result;
+    }
+    return PLAT_OK;
+}
+
+int plat_arm_state(uint8_t st[2])
+{
+    unsigned i;
+    plat_mem_nolock("plat_arm_state");
+    if (st == NULL) {
+        return PLAT_E_INVAL;
+    }
+    if (!px.arm_enabled) {
+        return PLAT_E_NOSYS;
+    }
+    for (i = 0; i < 2u; i++) {
+        st[i] = px.arm_byte_set[i] ? px.arm_byte_val[i] : px.arm_cur[i];
+    }
     return PLAT_OK;
 }
 

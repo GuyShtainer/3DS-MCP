@@ -504,7 +504,7 @@ def test_the_arm_answer_says_who_started_the_debugger():
 
 
 async def test_x7_the_real_hooks_arm_and_disarm_over_the_link(fake, isolated_env):
-    f = fake("--titles", "--arm", "--title", f"{TID:016X}:1:100:o")
+    f = fake("--titles", "--arm", "--arm-state", "0", "--title", f"{TID:016X}:1:100:o")
     table = RouteTable(lambda: det(), lambda: 0.0)
     table.refresh()
     target = link.LinkTarget("127.0.0.1", FAKE_KEY, f.port)

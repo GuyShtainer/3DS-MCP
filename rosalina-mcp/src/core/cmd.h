@@ -150,6 +150,7 @@ typedef struct CmdCtx {
     Journal *journal;
 #ifdef MCP_HOST_TEST
     int allow_no_journal; /* host tests only: the console build has no such switch (R-N3) */
+    uint32_t test_status_len; /* host fault switch --status-len: when 72 or more, the STATUS reply is cut to this many bytes */
 #endif
     int auto_worker;
     uint32_t sess_serial;  /* last Session.serial handed out */
@@ -244,8 +245,8 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *         value is the anomaly module_headroom_out_of_range, fix round 3 R2-S1)
  * 108 u8  permission bits: 0 allow_write, 1 allow_install, 2..7 zero        nr 0xFF   M2-1 (mcp.ini)
  * 109 u8  delete setting 0 off, 1 own, 2 any                                  nr 0xFF   M2-1 (mcp.ini)
- * 110 u8  input 0 off, 1 on by hand, 2 on by the link                         nr 0xFF   M5
- * 111 u8  debugger, as 110                                                    nr 0xFF   M5
+ * 110 u8  input 0 off, 1 on by hand, 2 on by the link                         nr 0xFF   M5-1 (plat_arm_state)
+ * 111 u8  debugger, as 110                                                    nr 0xFF   M5-1 (plat_arm_state)
  *         (110 and 111 also settle a lost ARM / DISARM reply after OP_QUERY done ok, PROTOCOL.md 11)
  * 112 u8  granted folders 0..16            nr 0xFF                M6a
  * 113 u8  staged update 0 none, 1 waiting  nr 0xFF                M6d
@@ -259,6 +260,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
 #define CMD_STATUS_LEN 120u
+#define CMD_CAP_ARM (1u << 3) /* capability bit 3: ARM and DISARM exist (M5-1); the glue and the fake set it in CmdCtx.caps_extra */
 /* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status sends 0 for a time left above them (a stale deadline), never the ceiling. */
 #define CMD_STATUS_QUIET_MAX_MS 3600000u
 #define CMD_STATUS_KEEP_MAX_MS 1800000u

@@ -746,6 +746,7 @@ void McpMain_ServeRequests(void)
         McpMain_GetIni(&t);
         t.enabled = 0;
         McpBoot_Log("disable_save", (u32)save_ini(&t), true); /* the link stops either way */
+        McpArm_DisarmAll(false); /* PLAN 4.4: what the link armed stops before its sockets close (this thread may wait) */
         McpNet_StopLink();
     }
     if ((r & MCP_REQ_ENABLE) != 0u)
@@ -767,6 +768,7 @@ void Mcp_OnPreTerm(void)
 {
     if (g_inert != 0u)
         return; /* nothing was started */
+    McpArm_DisarmAll(true); /* PLAN 4.4: before the sockets close and miniSocExit; Rosalina's main thread may wait here */
     g_stop = 1u;
     if (g_work_event != 0)
         (void)svcSignalEvent(g_work_event);

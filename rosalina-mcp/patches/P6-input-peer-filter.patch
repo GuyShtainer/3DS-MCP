@@ -1,0 +1,62 @@
+diff --git a/sysmodules/rosalina/source/input_redirection.c b/sysmodules/rosalina/source/input_redirection.c
+index 60c1821..1ae3c3b 100644
+--- a/sysmodules/rosalina/source/input_redirection.c
++++ b/sysmodules/rosalina/source/input_redirection.c
+@@ -116,6 +116,7 @@ void inputRedirectionThreadMain(void)
+ 
+     char buf[20];
+     u32 oldSpecialButtons = 0, specialButtons = 0;
++    bool mcpFailed = false;
+     while(inputRedirectionEnabled && !preTerminationRequested)
+     {
+         struct pollfd pfd;
+@@ -133,11 +134,18 @@ void inputRedirectionThreadMain(void)
+         int pollres = socPoll(&pfd, 1, 10);
+         if(pollres > 0 && (pfd.revents & POLLIN))
+         {
+-            int n = socRecvfrom(sock, buf, 20, 0, NULL, 0);
++            struct sockaddr_in mcpFrom; // Rosalina-MCP: who sent it (the peer filter of ARM)
++            socklen_t mcpFromLen = sizeof(mcpFrom);
++            int n = socRecvfrom(sock, buf, 20, 0, (struct sockaddr *)&mcpFrom, &mcpFromLen);
+             if(n < 0)
++            {
++                mcpFailed = true;
+                 break;
++            }
+             else if(n < 12)
+                 continue;
++            if(!McpArm_IrPacket(mcpFrom.sin_addr.s_addr, (u8 *)buf, n))
++                continue;
+ 
+             memcpy(hidDataPhys, buf, 12);
+             if(n >= 20)
+@@ -160,10 +168,17 @@ void inputRedirectionThreadMain(void)
+             }
+         }
+         else if(pollres < -10000)
++        {
++            mcpFailed = true;
+             break;
++        }
+     }
+ 
+-    inputRedirectionEnabled = false;
++    // Rosalina-MCP: take the "on" word with one exchange, so a Disable that ran first is not undone twice
++    bool mcpWasOn = __atomic_exchange_n(&inputRedirectionEnabled, false, __ATOMIC_SEQ_CST);
++    McpArm_IrEnded();
++    if(mcpFailed && mcpWasOn)
++        InputRedirection_DoOrUndoPatches(); // the thread ends on an error: the patches come off
+     struct linger linger;
+     linger.l_onoff = 1;
+     linger.l_linger = 0;
+diff --git a/sysmodules/rosalina/include/input_redirection.h b/sysmodules/rosalina/include/input_redirection.h
+index ad80677..815a221 100644
+--- a/sysmodules/rosalina/include/input_redirection.h
++++ b/sysmodules/rosalina/include/input_redirection.h
+@@ -39,3 +39,6 @@ void inputRedirectionThreadMain(void);
+ Result InputRedirection_Disable(s64 timeout);
+ Result InputRedirection_DoOrUndoPatches(void);
+ 
++// Rosalina-MCP (source/mcp/glue/mcp_arm.c)
++int McpArm_IrPacket(u32 from_net, u8 *buf, int len);
++void McpArm_IrEnded(void);

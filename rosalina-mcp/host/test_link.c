@@ -717,6 +717,97 @@ static void test_link_commands(void)
     expect(n == 1 && err_of(&f[0]) == MCP_E_BUSY && rd_u32(f[0].p + 2) == 1u && px.arm_calls == 0u, "N2: no control address: ARM is BUSY with detail 1, plat_arm not called");
 }
 
+/* M5-1: the fake's model of the two services, ARM / DISARM answers that follow it, and STATUS bytes 110 and 111 */
+static int status_arm(uint8_t *b110, uint8_t *b111, size_t *len)
+{
+    RFrame f[2];
+    int closed;
+    int n = xchg(0, PT_STATUS, NULL, 0, f, 2, &closed);
+    if (n != 1 || f[0].h.type != PT_OK || f[0].h.len < 72u) {
+        return -1;
+    }
+    *len = f[0].h.len;
+    *b110 = (f[0].h.len > 110u) ? f[0].p[110] : 0xEEu; /* 0xEE: not carried */
+    *b111 = (f[0].h.len > 111u) ? f[0].p[111] : 0xEEu;
+    return 0;
+}
+
+static int arm_cmd(uint8_t type, uint8_t bits, RFrame *f)
+{
+    int closed;
+    size_t pl = with_op(&bits, 1u);
+    return xchg(0, type, g_pl, pl, f, 2, &closed);
+}
+
+static void test_arm_model(void)
+{
+    RFrame f[2];
+    uint8_t b110 = 0, b111 = 0;
+    size_t len = 0;
+    int n;
+    /* the model: off -> ARM -> 2 -> DISARM -> 0 */
+    world(1);
+    px.arm_enabled = 1;
+    px.arm_model = 1;
+    px.peer_addr[PX_CONNS + 0] = 0x0A00002Au;
+    expect(open_role(0, 1u) == 0, "control");
+    expect(status_arm(&b110, &b111, &len) == 0 && len == CMD_STATUS_LEN && b110 == 0u && b111 == 0u, "STATUS before ARM: both off");
+    n = arm_cmd(CMD_T_ARM, 3u, f);
+    expect(n == 1 && f[0].h.type == PT_OK && f[0].h.len == CMD_ARM_REPLY_LEN && f[0].p[0] == 1u && f[0].p[5] == 1u, "ARM 3: both started (1)");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 2u && b111 == 2u, "ARM sets bytes 110 and 111 to 2");
+    n = arm_cmd(CMD_T_ARM, 1u, f);
+    expect(n == 1 && f[0].p[0] == 2u && f[0].p[5] == 0u, "ARM input again: already on (2), the debugger not asked (0)");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 2u && b111 == 2u, "still 2 and 2");
+    n = arm_cmd(CMD_T_DISARM, 3u, f);
+    expect(n == 1 && f[0].h.type == PT_OK && f[0].p[0] == 1u && f[0].p[5] == 1u, "DISARM 3: both stopped (1)");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 0u && b111 == 0u, "DISARM sets bytes 110 and 111 to 0");
+    n = arm_cmd(CMD_T_DISARM, 2u, f);
+    expect(n == 1 && f[0].p[0] == 0u && f[0].p[5] == 2u, "DISARM of a service that is off: not ours (2)");
+    /* a service on by hand stays 1; DISARM says not ours */
+    world(1);
+    px.arm_enabled = 1;
+    px.arm_model = 1;
+    px.arm_cur[0] = 1u;
+    px.peer_addr[PX_CONNS + 0] = 0x0A00002Au;
+    expect(open_role(0, 1u) == 0, "control");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 1u && b111 == 0u, "input by hand reads 1");
+    n = arm_cmd(CMD_T_ARM, 3u, f);
+    expect(n == 1 && f[0].p[0] == 2u && f[0].p[5] == 1u, "ARM: input already on (2), the debugger started (1)");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 1u && b111 == 2u, "a read while armed: input 1 (by hand), debugger 2");
+    n = arm_cmd(CMD_T_DISARM, 3u, f);
+    expect(n == 1 && f[0].p[0] == 2u && f[0].p[5] == 1u, "DISARM: input not ours (2), the debugger stopped (1)");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 1u && b111 == 0u, "the by-hand service stays 1");
+    /* --arm-state forces the answer, the model still moves */
+    world(1);
+    px.arm_enabled = 1;
+    px.arm_model = 1;
+    px.arm_force = 1;
+    px.arm_result.state[1] = 2u;
+    px.peer_addr[PX_CONNS + 0] = 0x0A00002Au;
+    expect(open_role(0, 1u) == 0, "control");
+    n = arm_cmd(CMD_T_ARM, 3u, f);
+    expect(n == 1 && f[0].p[0] == 0u && f[0].p[5] == 2u, "forced reply: input 0, debugger 2");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 2u && b111 == 2u, "the model moved all the same");
+    /* the byte switches and the short STATUS */
+    world(1);
+    px.arm_enabled = 1;
+    px.arm_model = 1;
+    px.arm_byte_set[0] = 1;
+    px.arm_byte_val[0] = 0xFFu;
+    px.arm_byte_set[1] = 1;
+    px.arm_byte_val[1] = 7u;
+    expect(open_role(0, 1u) == 0, "control");
+    expect(status_arm(&b110, &b111, &len) == 0 && b110 == 0xFFu && b111 == 7u, "--arm-byte-*: always the forced value (0xFF, and out of range)");
+    g_c.test_status_len = 110u;
+    expect(status_arm(&b110, &b111, &len) == 0 && len == 110u && b110 == 0xEEu && b111 == 0xEEu, "--status-len 110: neither byte is carried");
+    g_c.test_status_len = 111u;
+    expect(status_arm(&b110, &b111, &len) == 0 && len == 111u && b110 == 0xFFu && b111 == 0xEEu, "--status-len 111: byte 110 carried, 111 not");
+    /* a build without arming: 0xFF in both */
+    world(1);
+    expect(open_role(0, 1u) == 0, "control");
+    expect(status_arm(&b110, &b111, &len) == 0 && len == CMD_STATUS_LEN && b110 == 0xFFu && b111 == 0xFFu, "no arming: bytes 110 and 111 read 0xFF");
+}
+
 static void test_roles_for_commands(void)
 {
     RFrame f[2];
@@ -1185,6 +1276,7 @@ int main(void)
     test_pairing();
     test_pair_replaces();
     test_link_commands();
+    test_arm_model();
     test_roles_for_commands();
     test_hold_mask();
     test_frame_burst();

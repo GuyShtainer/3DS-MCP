@@ -287,6 +287,57 @@ static void test_reboot_fails(const char *bin)
     (void)PCLOSE(p);
 }
 
+/* M5-1: the arming switches. STATUS bytes 110 and 111 from --arm-hand, --arm-byte-*, and the cut of --status-len. */
+static void arm_status(const char *bin, const char *opts, size_t *len, int *b110, int *b111)
+{
+    unsigned port = 0;
+    FILE *p = start(bin, opts, &port);
+    PxSock s;
+    MacSide m;
+    RFrame f;
+    int paired = 0;
+    static uint8_t buf[PROTO_MAX_FRAME];
+    *len = 0;
+    *b110 = -1;
+    *b111 = -1;
+    if (p == NULL) {
+        printf("test_fakeconsole: cannot start %s\n", bin);
+        exit(77);
+    }
+    s = px_connect(port);
+    mac_init(&m);
+    if (s != PX_NOSOCK && handshake(s, &m, &paired) == 0 && send_frame(s, &m, PT_STATUS, 0, NULL, 0) == 0 &&
+        recv_frame(s, &m, buf, sizeof buf, &f) == 0 && f.h.type == PT_OK) {
+        *len = f.h.len;
+        *b110 = (f.h.len > 110u) ? (int)f.p[110] : -2;
+        *b111 = (f.h.len > 111u) ? (int)f.p[111] : -2;
+    }
+    px_close(s);
+    (void)PCLOSE(p);
+}
+
+static void test_arm_switches(const char *bin)
+{
+    size_t len;
+    int b110, b111;
+    arm_status(bin, "--arm", &len, &b110, &b111);
+    expect(len == CMD_STATUS_LEN && b110 == 0 && b111 == 0, "M5-1: --arm alone: both services off (0)");
+    arm_status(bin, "--arm --arm-hand 1", &len, &b110, &b111);
+    expect(b110 == 1 && b111 == 0, "M5-1: --arm-hand 1: input by hand (1)");
+    arm_status(bin, "--arm --arm-hand 3", &len, &b110, &b111);
+    expect(b110 == 1 && b111 == 1, "M5-1: --arm-hand 3: both by hand");
+    arm_status(bin, "--arm --arm-byte-input 255 --arm-byte-debugger 7", &len, &b110, &b111);
+    expect(b110 == 255 && b111 == 7, "M5-1: --arm-byte-*: the forced values, 0xFF and out of range");
+    arm_status(bin, "--arm --arm-byte-input 0 --arm-hand 3", &len, &b110, &b111);
+    expect(b110 == 0 && b111 == 1, "M5-1: --arm-byte-input 0 overrides the model, the other stays");
+    arm_status(bin, "--arm --arm-hand 3 --status-len 110", &len, &b110, &b111);
+    expect(len == 110u && b110 == -2 && b111 == -2, "M5-1: --status-len 110: neither byte carried");
+    arm_status(bin, "--arm --arm-hand 3 --status-len 111", &len, &b110, &b111);
+    expect(len == 111u && b110 == 1 && b111 == -2, "M5-1: --status-len 111: byte 110 carried, 111 not");
+    arm_status(bin, "", &len, &b110, &b111);
+    expect(len == CMD_STATUS_LEN && b110 == 255 && b111 == 255, "M5-1: no --arm: both read 0xFF");
+}
+
 /* N5 and S5: several connections at once. Control and bulk side by side; a second control replaces the first. */
 static void test_many_connections(const char *bin)
 {
@@ -491,6 +542,7 @@ int main(int argc, char **argv)
     run_variant(bin, "--fmt 0 --stride 1024", 2, 0, 0, 320u * 1024u, 0, "RGBA8 with a padded stride");
 
     test_reboot_fails(bin);
+    test_arm_switches(bin);
     test_many_connections(bin);
     test_fs_drop(bin);
 

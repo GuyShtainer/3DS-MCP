@@ -14,9 +14,17 @@
  *     --free <bytes>       free SYSTEM memory; --floor <bytes> the floor in force (defaults 8 MiB and 1 MiB)
  *     --top-addr <hex>     physical address of the top buffer (to try a bad framebuffer address)
  * Fault switches (PLAN 9.5; all off by default, none changes the bytes of HELLO, AUTH, PING, STATUS or SHOT):
- *     --arm                  plat_arm / plat_disarm exist (ARM and DISARM are then answered, not UNSUPPORTED)
- *     --arm-state <n>        the state byte of the debugger service in the ARM / DISARM answer (needs --arm): 0 as before, 1 = started by
- *                            the link, 2 = already running (started by hand)
+ *     --arm                  plat_arm / plat_disarm exist (ARM and DISARM are then answered, not UNSUPPORTED); capability bit 3 is set;
+ *                            STATUS bytes 110 and 111 come from a model: ARM turns a service that is off to 2 (by the link), DISARM a 2 to 0
+ *     --arm-state <n>        the state byte of the debugger service in the ARM / DISARM answer (needs --arm), forced as before the model
+ *                            existed (input is then always 0): 0, 1 = started by the link, 2 = already running (started by hand).
+ *                            Without it the answers follow the model
+ *     --arm-hand <bits>      (needs --arm) the services in these bits (1 input, 2 debugger) are on by hand at start: STATUS byte 110 / 111
+ *                            reads 1, ARM answers "already on" (2) and DISARM "not ours" (2), and neither moves it
+ *     --arm-byte-input <v>   (needs --arm) STATUS byte 110 always reads v, 0 to 255 (0xFF and out-of-range values included), whatever
+ *     --arm-byte-debugger <v>  the model says; the same for byte 111. The model itself (ARM sets a service to 2, DISARM a 2 to 0) still runs
+ *     --status-len <n>       the STATUS reply is cut to n bytes (n from 72 to 119); byte 110 is "not carried" at n 110, byte 111 at n 111
+ *                            (the tag covers the cut frame: it is a short STATUS, not a damaged one)
  *     --running-title <hex>  an application with this title id runs (REBOOT then needs force)
  *     --fake-clock <k>       time is a counter that runs k times faster than real time (every 50 ms loop = 50 k ms)
  *     --hash-s <n>           every SELFTEST fake job lasts n seconds of that clock (a 5-minute hash is --hash-s 300)
@@ -108,6 +116,10 @@ typedef struct {
     uint32_t top_addr;
     int arm;
     unsigned arm_state;
+    int have_arm_state;     /* --arm-state was given (even 0): the ARM / DISARM answer is forced */
+    unsigned arm_hand;      /* --arm-hand bits */
+    int arm_byte[2];        /* --arm-byte-input / -debugger: -1 = follow the model */
+    unsigned status_len;    /* --status-len: 0 = the whole reply */
     uint64_t running_title;
     unsigned fake_clock;
     unsigned hash_s;
@@ -264,6 +276,8 @@ static int parse_opts(int argc, char **argv, Opts *o)
     o->free_bytes = 8u * 1024u * 1024u;
     o->floor = 1024u * 1024u;
     o->cut_after = -1;
+    o->arm_byte[0] = -1;
+    o->arm_byte[1] = -1;
     o->stream_still = -1;
     o->stream_stall = -1;
     o->fs_fail_write_at = -1;
@@ -332,6 +346,31 @@ static int parse_opts(int argc, char **argv, Opts *o)
                 return -1; /* a number 0 to 3 is required */
             }
             o->arm_state = (unsigned)n;
+            o->have_arm_state = 1;
+            i++;
+        } else if (strcmp(a, "--arm-hand") == 0) {
+            char *end;
+            unsigned long n = strtoul(v, &end, 10);
+            if (*v == '\0' || *end != '\0' || n > 3ul) {
+                return -1;
+            }
+            o->arm_hand = (unsigned)n;
+            i++;
+        } else if (strcmp(a, "--arm-byte-input") == 0 || strcmp(a, "--arm-byte-debugger") == 0) {
+            char *end;
+            unsigned long n = strtoul(v, &end, 10);
+            if (*v == '\0' || *end != '\0' || n > 255ul) {
+                return -1; /* 0 to 255 */
+            }
+            o->arm_byte[(a[11] == 'i') ? 0 : 1] = (int)n; /* "--arm-byte-i..." or "--arm-byte-d..." */
+            i++;
+        } else if (strcmp(a, "--status-len") == 0) {
+            char *end;
+            unsigned long n = strtoul(v, &end, 10);
+            if (*v == '\0' || *end != '\0' || n < 72ul || n > 119ul) {
+                return -1; /* from 72 (the Mac reads len >= 72) to 119 (120 is the whole reply) */
+            }
+            o->status_len = (unsigned)n;
             i++;
         } else if (strcmp(a, "--delete-setting") == 0) {
             o->delete_setting = (int)strtol(v, NULL, 10);
@@ -478,6 +517,13 @@ static void apply_opts(const Opts *o)
     px.menu_open = o->menu;
     px.arm_enabled = o->arm;
     px.arm_result.state[1] = (uint8_t)o->arm_state; /* index 1: the debugger service (0 is input) */
+    px.arm_model = o->arm;
+    px.arm_force = o->have_arm_state;
+    for (s = 0; s < 2u; s++) {
+        px.arm_cur[s] = (uint8_t)(((o->arm_hand >> s) & 1u) != 0u ? 1u : 0u);
+        px.arm_byte_set[s] = (o->arm_byte[s] >= 0);
+        px.arm_byte_val[s] = (uint8_t)((o->arm_byte[s] >= 0) ? o->arm_byte[s] : 0);
+    }
     px.running_title = o->running_title;
     px.reboot_fail = o->reboot_fails;
     if (o->fake_clock != 0u) {
@@ -548,6 +594,10 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
         g_cmd.caps_extra |= CMD_CAP_LOSSLESS;
     }
 #endif
+    if (o->arm) {
+        g_cmd.caps_extra |= CMD_CAP_ARM; /* M5-1: ARM and DISARM exist (capability bit 3) */
+    }
+    g_cmd.test_status_len = o->status_len;
 #ifdef MCP_TITLES
     if (o->titles) {
         memset(&g_title, 0, sizeof g_title); /* every start is a boot: the RAM-only am_refused flag is gone with it */
@@ -817,7 +867,7 @@ int main(int argc, char **argv)
     if (parse_opts(argc, argv, &o) != 0 || px_net_startup() != 0) {
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
-                        "       [--arm] [--arm-state N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
+                        "       [--arm] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
                         "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
                         "       [--titles] [--delete-setting N] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
                         "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");

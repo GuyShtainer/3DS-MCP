@@ -315,8 +315,7 @@ static void test_commands(void)
     expect(n == 1 && f[0].h.type == PT_OK && f[0].h.len == 0u && !closed, "PING after an UNSUPPORTED");
     n = exchange(PT_PING, 0, &b, 1, f, 4, &closed);
     expect(n == 1 && err_code(&f[0]) == MCP_E_BAD_FRAME && closed, "PING with a payload: BAD_FRAME and close");
-    n = (open_ok(1), exchange(0x12, 0, &b, 1, f, 4, &closed));
-    expect(n == 1 && err_code(&f[0]) == MCP_E_UNSUPPORTED, "ARM (M5): UNSUPPORTED");
+    open_ok(1); /* M5-1 (question 7): ARM without the platform is UNSUPPORTED, checked in test_arm_off (built without MCP_ARM) */
     n = exchange(0x30, 0, NULL, 0, f, 4, &closed);
     expect(n == 1 && err_code(&f[0]) == MCP_E_UNSUPPORTED, "FS_LIST (M6a): UNSUPPORTED");
     /* BYE closes without an answer */

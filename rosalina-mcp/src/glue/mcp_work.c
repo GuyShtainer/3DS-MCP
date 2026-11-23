@@ -243,6 +243,9 @@ static bool start_link(bool from_page)
         cmd_title_set_protect(&g_cmd, ini.protect, ini.protect_count);
     }
 #endif
+#ifdef MCP_ARM
+    g_cmd.caps_extra |= CMD_CAP_ARM; /* ARM and DISARM (M5-1): mcp_arm.c is in this build */
+#endif
 #ifdef MCP_LOSSLESS
     g_cmd.caps_extra |= CMD_CAP_LOSSLESS; /* SHOT format 2 (S2-1): the encoder is in this build */
 #endif
@@ -321,6 +324,7 @@ void McpWork_ThreadMain(void)
         McpMain_SleepTick();
         McpPlat_WorkTick();
         McpMain_ServeRequests();
+        McpArm_Tick();
         if (g_started && !g_stopping && !McpNet_Running()) /* the page turned the link off (or mcp_net ended on low memory) */
         {
             if (cmd_work_busy(&g_cmd))

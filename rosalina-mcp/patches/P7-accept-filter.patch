@@ -1,0 +1,37 @@
+diff --git a/sysmodules/rosalina/source/sock_util.c b/sysmodules/rosalina/source/sock_util.c
+index c68ea11..2769576 100644
+--- a/sysmodules/rosalina/source/sock_util.c
++++ b/sysmodules/rosalina/source/sock_util.c
+@@ -218,7 +218,7 @@ void server_run(struct sock_server *serv)
+                     if(server_should_exit(serv))
+                         goto abort_connections;
+ 
+-                    if(client_sockfd < 0 || curr_ctx->n == serv->clients_per_server || serv->nfds == MAX_CTXS)
++                    if(client_sockfd < 0 || !McpArm_AcceptPeer(serv->accept_filter, saddr.sin_addr.s_addr) || curr_ctx->n == serv->clients_per_server || serv->nfds == MAX_CTXS)
+                         socClose(client_sockfd);
+ 
+                     else
+diff --git a/sysmodules/rosalina/include/sock_util.h b/sysmodules/rosalina/include/sock_util.h
+index ed33866..7ec1901 100644
+--- a/sysmodules/rosalina/include/sock_util.h
++++ b/sysmodules/rosalina/include/sock_util.h
+@@ -12,6 +12,9 @@
+ #include <poll.h>
+ #include <netinet/in.h>
+ 
++// Rosalina-MCP (source/mcp/glue/mcp_arm.c): 1 to keep a connection from this peer (filter host order, peer network order)
++int McpArm_AcceptPeer(u32 filter, u32 peer_net);
++
+ #define MAX_PORTS (3+1)
+ #define MAX_CTXS  (2 * MAX_PORTS)
+ 
+@@ -59,6 +62,9 @@ typedef struct sock_server
+     Handle started_event;
+     bool compact_needed;
+ 
++    // Rosalina-MCP: only this IPv4 address (host byte order) may connect; 0 = anyone (stock)
++    u32 accept_filter;
++
+     // callbacks
+     sock_accept_cb accept_cb;
+     sock_data_cb data_cb;

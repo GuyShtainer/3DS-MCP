@@ -185,6 +185,10 @@ int plat_has_arm(void);
 int plat_arm(unsigned bits, uint32_t peer_addr, PlatArmResult *out);
 /* DISARM: only services the link started; same shape. */
 int plat_disarm(unsigned bits, PlatArmResult *out);
+/* M5-1 (STATUS bytes 110 and 111): who runs each service now, read from the services themselves at every call, never
+ * from a flag of ours. st[0] input, st[1] debugger; each 0 off, 1 on by hand, 2 on by the link. Never blocks (mcp_net calls
+ * it from the STATUS handler). PLAT_E_NOSYS in a build without arming: the core then sends 0xFF in both bytes. */
+int plat_arm_state(uint8_t st[2]);
 
 /* ---- M1b-2: reboot and the running title ------------------------------------------------------------------------- */
 

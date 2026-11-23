@@ -43,11 +43,16 @@ static uint32_t timer_left(int on, uint32_t until_ms, uint32_t now, uint32_t max
     return (uint32_t)left;
 }
 
-/* Bytes 94..119 (cmd.h table): the fields no slice fills yet at "not read", the ini's two bytes, the encoder core. */
+/* Bytes 94..119 (cmd.h table): the fields no slice fills yet at "not read", the ini's two bytes, 110 and 111 (M5-1), the encoder core. */
 static void status_tail(const CmdCtx *c, uint8_t *t)
 {
     int core = c->enc_core;
+    uint8_t arm[2] = { 0xFFu, 0xFFu };
     memset(t, 0xFF, CMD_STATUS_LEN - 94u); /* 94 title, 102 MHz, 104 headroom, 110..113, 118: all "not read" */
+    if (plat_arm_state(arm) == PLAT_OK) { /* M5-1: who runs input and the debugger; a build without arming leaves 0xFF */
+        t[110 - 94] = arm[0];
+        t[111 - 94] = arm[1];
+    }
     t[108 - 94] = c->perm_bits;
     t[109 - 94] = c->delete_setting;
     memset(t + (114 - 94), 0, 4u); /* the staged SHA-256: all zero unless 113 is 1 */
@@ -64,6 +69,7 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     uint32_t jline;
     uint32_t tm[3] = { 0, 0, 0 };
     uint64_t fr[3] = { 0, 0, 0 };
+    size_t olen;
     unsigned i;
     (void)payload;
     if (s == NULL || h == NULL || s->cmd == NULL) {
@@ -125,7 +131,13 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     wr_u32(out + 86, tm[1]);
     wr_u32(out + 90, tm[2]);
     status_tail(c, out + 94);
-    return (session_ok(s, out, sizeof out) != 0) ? 1 : 0;
+    olen = sizeof out;
+#ifdef MCP_HOST_TEST
+    if (c->test_status_len >= 72u && c->test_status_len < olen) {
+        olen = c->test_status_len; /* a short STATUS (the fake's --status-len): bytes from olen on are "not carried" */
+    }
+#endif
+    return (session_ok(s, out, olen) != 0) ? 1 : 0;
 }
 
 /* ---- OP_QUERY ----------------------------------------------------------------------------------------------------- */
