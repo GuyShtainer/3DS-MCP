@@ -1,0 +1,46 @@
+/* Host test of the kit command tables: make -C testapp/core test */
+#include <stdio.h>
+#include <string.h>
+
+#include "edges.h"
+#include "kitcmd.h"
+
+static int fails;
+
+#define CHECK(cond) do { if (!(cond)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); fails++; } } while (0)
+
+static const uint32_t CH = MCP_HID_ZL | MCP_HID_ZR;
+
+int main(void) {
+	static const struct { uint32_t key; mcp_kit_cmd cmd; const char *name; } table[] = {
+		{MCP_HID_A, MCP_KIT_CRASH, "crash"}, {MCP_HID_B, MCP_KIT_HANG, "hang"}, {MCP_HID_X, MCP_KIT_ERRF, "errf"},
+		{MCP_HID_Y, MCP_KIT_PRINT, "print"}, {MCP_HID_DUP, MCP_KIT_LISTEN, "listen"},
+		{MCP_HID_DDOWN, MCP_KIT_TONE, "tone"}, {MCP_HID_DLEFT, MCP_KIT_STARVE, "starve"},
+		{MCP_HID_DRIGHT, MCP_KIT_SVCBREAK, "svcbreak"}, {MCP_HID_START, MCP_KIT_ARGS, "args"},
+		{MCP_HID_SELECT, MCP_KIT_PLANT, "plant"},
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		CHECK(mcp_kit_from_chord(CH | table[i].key, table[i].key) == table[i].cmd);
+		CHECK(mcp_kit_from_chord(CH | table[i].key, 0u) == MCP_KIT_NONE);             /* held, not newly down */
+		CHECK(mcp_kit_from_chord(MCP_HID_ZL | table[i].key, table[i].key) == MCP_KIT_NONE);   /* ZR missing */
+		CHECK(mcp_kit_from_chord(MCP_HID_ZR | table[i].key, table[i].key) == MCP_KIT_NONE);   /* ZL missing */
+		CHECK(mcp_kit_from_chord(table[i].key, table[i].key) == MCP_KIT_NONE);
+		CHECK(mcp_kit_from_chord(CH | MCP_HID_L | MCP_HID_R | table[i].key, table[i].key) == MCP_KIT_NONE); /* picture modes */
+		CHECK(mcp_kit_from_chord(CH | MCP_HID_L | table[i].key, table[i].key) == table[i].cmd);   /* L alone is fine */
+		CHECK(mcp_kit_from_arg(table[i].name) == table[i].cmd);
+		CHECK(strcmp(mcp_kit_name(table[i].cmd), table[i].name) == 0);
+	}
+	CHECK(mcp_kit_from_chord(CH | MCP_HID_A | MCP_HID_B, MCP_HID_A | MCP_HID_B) == MCP_KIT_NONE);  /* two at once */
+	CHECK(mcp_kit_from_chord(CH, 0u) == MCP_KIT_NONE);
+	CHECK(mcp_kit_from_chord(CH | MCP_HID_TOUCH, MCP_HID_TOUCH) == MCP_KIT_NONE);
+	CHECK(mcp_kit_from_arg("plant=1") == MCP_KIT_PLANT && mcp_kit_from_arg("plant=0") == MCP_KIT_NONE);
+	CHECK(mcp_kit_from_arg(NULL) == MCP_KIT_NONE && mcp_kit_from_arg("") == MCP_KIT_NONE);
+	CHECK(mcp_kit_from_arg("Crash") == MCP_KIT_NONE && mcp_kit_from_arg("crashx") == MCP_KIT_NONE);
+	CHECK(strcmp(mcp_kit_name(MCP_KIT_NONE), "") == 0 && strcmp(mcp_kit_name(MCP_KIT_COUNT), "") == 0);
+	if (fails == 0) {
+		printf("kitcmd: all checks passed\n");
+	}
+	return fails != 0;
+}

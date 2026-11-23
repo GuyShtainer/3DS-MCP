@@ -1,0 +1,298 @@
+// The kit commands (KIT-PLAN section 2.0, S0). Compiled only with KITCMDS=1. The chord and argv tables are pure C in
+// core/kitcmd.c; each command here is one function. Log lines go to LOG_DIR/kit.log.
+#include <3ds.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <malloc.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "kitcmd.h"
+#include "kitrun.h"
+
+#define KIT_LOG "sdmc:/3ds-mcp/testapp/kit.log"
+#define KIT_LISTEN_PORT 7655
+#define SOC_BUF_SIZE 0x20000
+#define KIT_ERRF_RESULT MAKERESULT(RL_PERMANENT, RS_INVALIDSTATE, RM_APPLICATION, 1000)
+#define TONE_RATE 32000
+#define TONE_SECONDS 3
+#define TONE_SAMPLES (TONE_RATE * TONE_SECONDS)
+#define TONE_WAVES 30   // 0.1 s each
+#define TONE_WAVE_SAMPLES (TONE_SAMPLES / TONE_WAVES)
+#define TONE_END_MS 3600u
+#define PLANT_X 150u
+#define PLANT_Y 100u
+#define PLANT_SIZE 32u
+#define BOTTOM_H 240u
+
+volatile uint32_t g_kit_counter;
+static volatile uint32_t g_kit_sink;
+static volatile uintptr_t g_kit_bad_addr = 0x4u;
+static volatile uint32_t g_kit_target_calls;
+
+static int g_argc;
+static char **g_argv;
+static int g_plant;
+static int g_soc_ok;
+static int g_listen_fd = -1;
+static uint64_t g_next_target_ms;
+static LightLock g_lock_a, g_lock_b;
+
+static int g_tone_on;
+static uint64_t g_tone_end_ms;
+static s16 *g_tone_buf;
+static ndspWaveBuf g_tone_waves[TONE_WAVES];
+
+static void kit_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void kit_log(const char *fmt, ...) {
+	va_list ap;
+	FILE *fp = fopen(KIT_LOG, "ab");
+	if (fp == NULL) {
+		return;
+	}
+	va_start(ap, fmt);
+	vfprintf(fp, fmt, ap);
+	va_end(ap);
+	fputc('\n', fp);
+	fclose(fp);
+}
+
+// ---- crash: a data abort in a function the symbolizer can name
+__attribute__((noinline)) static void kit_crash_here(void) {
+	volatile uint32_t *p = (volatile uint32_t *)g_kit_bad_addr;   // read from a variable: the compiler cannot see address 4
+	g_kit_sink = *p;
+}
+
+// ---- hang: two threads, each takes one lock then waits on the other's; the main thread waits on both
+__attribute__((noinline)) static void kit_deadlock_a(void *arg) {
+	(void)arg;
+	LightLock_Lock(&g_lock_a);
+	svcSleepThread(100000000LL);
+	LightLock_Lock(&g_lock_b);
+}
+
+__attribute__((noinline)) static void kit_deadlock_b(void *arg) {
+	(void)arg;
+	LightLock_Lock(&g_lock_b);
+	svcSleepThread(100000000LL);
+	LightLock_Lock(&g_lock_a);
+}
+
+static void kit_hang(void) {
+	Thread ta, tb;
+	LightLock_Init(&g_lock_a);
+	LightLock_Init(&g_lock_b);
+	ta = threadCreate(kit_deadlock_a, NULL, 8192, 0x30, -2, false);
+	tb = threadCreate(kit_deadlock_b, NULL, 8192, 0x30, -2, false);
+	if (ta != NULL) {
+		threadJoin(ta, U64_MAX);
+	}
+	if (tb != NULL) {
+		threadJoin(tb, U64_MAX);
+	}
+}
+
+// ---- errf: the err:f fatal screen with a fixed result code and message
+static void kit_errf(void) {
+	errfInit();
+	ERRF_ThrowResultWithMessage(KIT_ERRF_RESULT, "3ds-mcp kit test");
+}
+
+// ---- print: once through stdout, once through stderr
+static void kit_print(void) {
+#ifndef THREEDS_MCP_PROBE
+	static int redirected;
+	if (!redirected) {   // no probe helper here: route the std streams through the debugger's HIO device
+		(void)gdbHioDevRedirectStdStreams(false, true, true);
+		redirected = 1;
+	}
+#endif
+	printf("kit-print %lu\n", (unsigned long)g_kit_counter);
+	fprintf(stderr, "kit-print %lu\n", (unsigned long)g_kit_counter);
+}
+
+// ---- listen: a TCP listener on a fixed port; the result goes to the log
+static void kit_listen(void) {
+	struct sockaddr_in addr;
+	int fd;
+	if (g_listen_fd >= 0) {
+		kit_log("listen ok");
+		return;
+	}
+	if (!g_soc_ok) {
+		void *buf = memalign(0x1000, SOC_BUF_SIZE);
+		if (buf == NULL || R_FAILED(socInit((u32 *)buf, SOC_BUF_SIZE))) {
+			kit_log("listen failed soc");
+			return;
+		}
+		g_soc_ok = 1;
+	}
+	fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+	if (fd < 0) {
+		kit_log("listen failed %d", errno);
+		return;
+	}
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(KIT_LISTEN_PORT);
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+		int e = errno;
+		close(fd);
+		kit_log("listen failed %d", e);
+		return;
+	}
+	g_listen_fd = fd;
+	kit_log("listen ok");
+}
+
+// ---- tone / starve: a 1 kHz sine through ndsp for 3 s; starve leaves every fourth wave buffer out
+static void tone_stop(void) {
+	if (!g_tone_on) {
+		return;
+	}
+	ndspChnReset(0);
+	ndspExit();
+	if (g_tone_buf != NULL) {
+		linearFree(g_tone_buf);
+		g_tone_buf = NULL;
+	}
+	g_tone_on = 0;
+}
+
+static void kit_tone(int starve) {
+	int i;
+	Result rc;
+	if (g_tone_on) {
+		return;
+	}
+	rc = ndspInit();
+	if (R_FAILED(rc)) {
+		kit_log("tone failed ndspInit %08lx", (unsigned long)rc);
+		return;
+	}
+	g_tone_buf = (s16 *)linearAlloc(TONE_SAMPLES * sizeof(s16));
+	if (g_tone_buf == NULL) {
+		ndspExit();
+		kit_log("tone failed linearAlloc");
+		return;
+	}
+	for (i = 0; i < TONE_SAMPLES; i++) {   // 32 samples per period at 32 kHz: exactly 1 kHz
+		g_tone_buf[i] = (s16)(12000.0f * sinf(6.2831853f * (float)(i % 32) / 32.0f));
+	}
+	DSP_FlushDataCache(g_tone_buf, TONE_SAMPLES * sizeof(s16));
+	ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+	ndspChnReset(0);
+	ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+	ndspChnSetRate(0, (float)TONE_RATE);
+	ndspChnSetFormat(0, NDSP_FORMAT_MONO_PCM16);
+	memset(g_tone_waves, 0, sizeof(g_tone_waves));
+	for (i = 0; i < TONE_WAVES; i++) {
+		g_tone_waves[i].data_pcm16 = g_tone_buf + (size_t)i * TONE_WAVE_SAMPLES;
+		g_tone_waves[i].nsamples = TONE_WAVE_SAMPLES;
+		if (starve && (i % 4) == 3) {
+			continue;   // not queued: the DSP runs dry here
+		}
+		ndspChnWaveBufAdd(0, &g_tone_waves[i]);
+	}
+	g_tone_on = 1;
+	g_tone_end_ms = osGetTime() + TONE_END_MS;
+	kit_log(starve ? "starve started" : "tone started");
+}
+
+// ---- svcbreak: a user break in a function the symbolizer can name
+__attribute__((noinline)) static void kit_break_here(void) {
+	svcBreak(USERBREAK_USER);
+}
+
+// ---- args: argc and each argv through stdout
+static void kit_args(void) {
+	int i;
+	printf("kit-args argc=%d\n", g_argc);
+	for (i = 0; i < g_argc; i++) {
+		printf("kit-args argv[%d]=%s\n", i, g_argv[i] != NULL ? g_argv[i] : "(null)");
+	}
+}
+
+static void kit_run(mcp_kit_cmd cmd) {
+	switch (cmd) {
+	case MCP_KIT_CRASH: kit_crash_here(); break;
+	case MCP_KIT_HANG: kit_hang(); break;
+	case MCP_KIT_ERRF: kit_errf(); break;
+	case MCP_KIT_PRINT: kit_print(); break;
+	case MCP_KIT_LISTEN: kit_listen(); break;
+	case MCP_KIT_TONE: kit_tone(0); break;
+	case MCP_KIT_STARVE: kit_tone(1); break;
+	case MCP_KIT_SVCBREAK: kit_break_here(); break;
+	case MCP_KIT_ARGS: kit_args(); break;
+	case MCP_KIT_PLANT: g_plant = 1; break;
+	default: break;
+	}
+}
+
+__attribute__((noinline)) void kit_target_fn(void) {
+	g_kit_target_calls++;
+}
+
+void kit_init(int argc, char **argv) {
+	int i;
+	mcp_kit_cmd cmd, first = MCP_KIT_NONE;
+	g_argc = argc;
+	g_argv = argv;
+	g_next_target_ms = osGetTime() + 1000u;
+	for (i = 1; i < argc; i++) {
+		cmd = mcp_kit_from_arg(argv[i]);
+		if (cmd == MCP_KIT_PLANT) {
+			g_plant = 1;
+		} else if (first == MCP_KIT_NONE) {
+			first = cmd;
+		}
+	}
+	kit_run(first);
+}
+
+void kit_frame(uint32_t held, uint32_t down) {
+	uint64_t now = osGetTime();
+	g_kit_counter++;
+	if (now >= g_next_target_ms) {
+		g_next_target_ms = now + 1000u;
+		kit_target_fn();
+	}
+	if (g_tone_on && now >= g_tone_end_ms) {
+		tone_stop();
+	}
+	kit_run(mcp_kit_from_chord(held, down));
+}
+
+void kit_draw_bottom(void) {
+	u16 fw, fh;
+	uint32_t bpp, x, y;
+	uint8_t *fb;
+	if (!g_plant) {
+		return;
+	}
+	fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &fw, &fh);
+	switch (gfxGetScreenFormat(GFX_BOTTOM)) {
+	case GSP_RGBA8_OES: bpp = 4u; break;
+	case GSP_BGR8_OES: bpp = 3u; break;
+	default: bpp = 2u; break;
+	}
+	for (x = PLANT_X; x < PLANT_X + PLANT_SIZE; x++) {
+		for (y = PLANT_Y; y < PLANT_Y + PLANT_SIZE; y++) {
+			memset(fb + ((size_t)x * BOTTOM_H + (BOTTOM_H - 1u - y)) * bpp, 0xFF, bpp);   // white, whatever the format
+		}
+	}
+}
+
+void kit_exit(void) {
+	tone_stop();
+	if (g_listen_fd >= 0) {
+		close(g_listen_fd);
+		g_listen_fd = -1;
+	}
+}
