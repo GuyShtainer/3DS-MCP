@@ -140,6 +140,7 @@ class Reason(str, Enum):
     LINK_UNSETTLED = "link_unsettled"  # UNKNOWN: a state-changing command's outcome could not be proven (latches)
     # stubs
     NOT_BUILT = "not_built"
+    PROBE_WRITE_RACE = "probe_write_race"  # FAILED (K5): another writer took the request's name between the stat and the rename
 
 
 @dataclass(frozen=True)

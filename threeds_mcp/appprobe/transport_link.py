@@ -1,0 +1,332 @@
+"""Probe data over the link (KIT-PLAN 2.K5, mcp-305): the ``files`` object of ``FilesTransport`` on the Rosalina link.
+
+``LinkProbeFiles`` has the methods the transport calls (``put_new``, ``exists``, ``get_probe_answer``, ``cap_bytes``) and
+sends them as the link's file commands when the route table says the link is up; otherwise (and for a call the link
+could not even start) it hands the call to ``fallback``, the vFile ``SdFiles``, unchanged.
+
+The write is create-exclusive without an exclusive flag (Q4 of KIT-PLAN, "the write check"): the console's ``FS_RENAME``
+never replaces (``plat_fs_rename`` returns EXISTS before it calls ``FSUSER_RenameFile``), so the bytes go to
+``<name>.tmp`` with the link's ordinary write and are then renamed onto the final name. A rename that finds the name taken
+lost a race: a request is FAILED ``probe_write_race`` (never a silent overwrite), a marker is ``ProbeNameTaken`` (the same
+marker name is the same request CRC, so the marker the transport wanted exists). Only the names of PLAN 3.2/3.3 (``req-*.bin``
+and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
+may only STAT there.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from typing import Any
+
+import anyio
+import anyio.to_thread
+
+from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, FilesFailed, PutNewResult, ProbeNameTaken, _tag, sha1
+from threeds_mcp.link import client as link
+from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.link import frames
+from threeds_mcp.link.frames import FsEntry
+from threeds_mcp.server.linkrun import LOST_CODES, LinkRunner
+from threeds_mcp.server.results import Reason, Refused, Unknown
+
+LOG = logging.getLogger(__name__)
+LINK_CAP_BYTES = 4 * 1024 * 1024  # one link read (the same cap as the file tools' link get)
+TMP_SUFFIX = ".tmp"
+_SCHEME = "sdmc:"
+_NOT_STARTED = frozenset({"not_paired", "inert", "bad_key", "unsupported", "unreachable"})  # nothing went out: the old route may be used
+
+
+def _console_path(canon: str) -> str:
+    """``sdmc:/3ds-mcp/...`` as the link names it (``/3ds-mcp/...``)."""
+    return canon[len(_SCHEME):] if canon.lower().startswith(_SCHEME) else canon
+
+
+class _NotSent(Exception):
+    """Internal: the link could not start the call; nothing changed, so the caller may use the old route."""
+
+
+class LinkProbeFiles:
+    """``FilesTransport``'s ``files`` over the link, with ``fallback`` (the vFile ``SdFiles``) as the other route."""
+
+    def __init__(self, runner: LinkRunner, fallback: Any, *, record: Callable[[dict[str, Any]], None] | None = None) -> None:
+        self.runner, self.fallback = runner, fallback
+        self._record = record or (lambda _event: None)
+        self._lock = anyio.Lock()
+        self._link: link.Link | None = None
+        self.last_route = ""  # "link" or "stock": the road the latest call took (tests, status)
+
+    def __getattr__(self, name: str) -> Any:  # everything the probe service reads off ``files`` besides the four methods
+        return getattr(self.fallback, name)
+
+    @property
+    def cap_bytes(self) -> int:
+        """The most one read returns: the link's cap when the link route is current, else the fallback's."""
+        return LINK_CAP_BYTES if self.last_route == "link" else int(self.fallback.cap_bytes)
+
+    def close(self) -> None:
+        if self._link is not None:
+            self._link.close()
+            self._link = None
+        close = getattr(self.fallback, "close", None)
+        if close is not None:
+            close()
+
+    # ---- the road ------------------------------------------------------------------------------------
+    async def _on_link(self) -> bool:
+        decision = await self.runner.decide("probe", link_only=False)
+        up = decision.refusal is None and decision.route == "link" and self.runner.open_link is not None
+        self.last_route = "link" if up else "stock"
+        return up
+
+    def _drop(self, why: str) -> None:
+        """The link was lost or is unusable: close it, and have the route table detect again before the next call."""
+        if self._link is not None:
+            self._link.close()
+            self._link = None
+        self.runner.routes.mark_lost(f"probe files: {why}")
+
+    def _open(self, budget_s: float) -> link.Link:
+        """The kept link (opened on first use), limited to ``budget_s`` seconds from now."""
+        if self._link is None:
+            fresh = self.runner.open_link()
+            if fresh is None:
+                raise _NotSent("no link key is stored")
+            self._link = fresh
+        self._link.set_limit(self._link.clock.now() + budget_s)
+        return self._link
+
+    def _retrying(self, lk: link.Link, call: Callable[[], link.Settled]) -> link.Settled:
+        """``call`` again (up to 3 times, the bulk connection renewed, a second apart) while the console answers BUSY: a bulk
+        connection that has just finished a transfer may still be held for a moment."""
+        settled = call()
+        for _ in range(3):
+            if settled.code != "busy":
+                break
+            lk.close_role(frames.ROLE_BULK)
+            lk.clock.sleep(1.0)
+            settled = call()
+        return settled
+
+    def _settle_read(self, settled: link.Settled, what: str) -> None:
+        """Raise for a read-only call that did not end OK: ``_NotSent`` when it could not start, ``FilesFailed`` otherwise."""
+        if settled.code in _NOT_STARTED:
+            self._drop(settled.message or settled.code)
+            raise _NotSent(settled.message or settled.code)
+        if settled.code in LOST_CODES:
+            self._drop(settled.message or settled.code)
+        raise FilesFailed(f"{what} over the link failed: {settled.code}: {settled.message}", Reason.LINK_ERROR)
+
+    # ---- names -----------------------------------------------------------------------------------------
+    @staticmethod
+    def _canon(path: str) -> str:
+        from threeds_mcp.files.paths import PathError, canonical  # noqa: PLC0415
+
+        try:
+            return canonical(path)
+        except PathError as exc:
+            raise Refused(Reason.PATH_POLICY, f"path refused: {exc}") from exc
+
+    @staticmethod
+    def _name(canon: str, kinds: tuple[str, ...], *, proc8: str, session: int | None, seq: int | None) -> str:
+        """The kind (``req``, ``go``, ``rsp`` or ``boot``) of a probe name in the caller's own folder, else ``Refused``."""
+        head, _, name = canon.rpartition("/")
+        root, _, folder = head.rpartition("/")
+        if root != PROBE_ROOT or not _PROBE_PROC8.fullmatch(folder):
+            raise Refused(Reason.PATH_POLICY, f"{canon} is not a file directly in {PROBE_ROOT}/<process>/")
+        if not _PROBE_PROC8.fullmatch(proc8) or folder != proc8:
+            raise Refused(Reason.PATH_POLICY, f"{canon} is not in the caller's own probe folder {PROBE_ROOT}/{proc8}/")
+        if "boot" in kinds and name == "boot.txt":
+            if session is not None or seq is not None:
+                raise Refused(Reason.PATH_POLICY, "the boot file belongs to no session or seq")
+            return "boot"
+        for kind in kinds:
+            pattern = _PROBE_NAMES.get(kind)
+            found = pattern.fullmatch(name) if pattern is not None else None
+            if found:
+                fields = tuple(int(g, 16) for g in found.groups())
+                if session is None or seq is None or fields[0] != session or fields[1] != seq:
+                    raise Refused(Reason.PATH_POLICY, f"{canon} is not the caller's own session and seq")
+                return kind
+        raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may use ({', '.join(kinds)})")
+
+    # ---- exists ----------------------------------------------------------------------------------------
+    async def exists(self, path: str, *, time_cap_s: float | None = None) -> bool:
+        canon = self._canon(path)
+        if not await self._on_link():
+            return bool(await self.fallback.exists(path, time_cap_s=time_cap_s))
+        if not (in_probe_tree(canon) and wall_allows("read", _console_path(canon))):
+            raise Refused(Reason.PATH_POLICY, f"exists of {canon} refused: the link stats only the probe folders here")
+        cap = 30.0 if time_cap_s is None else max(time_cap_s, 0.1)
+        try:
+            async with self._lock:
+                settled = await anyio.to_thread.run_sync(self._stat_sync, _console_path(canon), cap)
+        except _NotSent:
+            self.last_route = "stock"
+            return bool(await self.fallback.exists(path, time_cap_s=time_cap_s))
+        if settled.kind is link.ResultKind.OK:
+            return True
+        if settled.code == "not_found":
+            return False
+        try:
+            self._settle_read(settled, f"exists {canon}")
+        except _NotSent:
+            self.last_route = "stock"
+            return bool(await self.fallback.exists(path, time_cap_s=time_cap_s))
+        return False  # unreachable: _settle_read always raises
+
+    def _stat_sync(self, target: str, cap_s: float) -> link.Settled:
+        try:
+            lk = self._open(cap_s)
+        except link.LinkError as exc:
+            return link.settle_connect_error(exc)
+        return self._retrying(lk, lambda: FsOps(lk).stat(target, cap_s))
+
+    # ---- get_probe_answer ------------------------------------------------------------------------------
+    async def get_probe_answer(
+        self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None, offset: int = 0, count: int | None = None
+    ) -> bytes:  # fmt: skip
+        canon = self._canon(path)
+        self._name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
+        if offset < 0 or (count is not None and (count < 0 or count > LINK_CAP_BYTES)):
+            raise Refused(Reason.BAD_ARGUMENT, "get_probe_answer needs a non-negative offset and a count within the transfer cap")
+        if not await self._on_link():
+            return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
+        target = _console_path(canon)
+        try:
+            async with self._lock:
+                settled = await anyio.to_thread.run_sync(self._get_sync, target, offset, count)
+        except _NotSent:
+            self.last_route = "stock"
+            return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
+        if settled.kind is link.ResultKind.OK:
+            return bytes(settled.value)  # type: ignore[arg-type]
+        if settled.code == "not_found":
+            raise FileNotFoundError(canon)
+        try:
+            self._settle_read(settled, f"read {canon}")
+        except _NotSent:
+            self.last_route = "stock"
+            return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
+        raise AssertionError("unreachable")  # noqa: EM101
+
+    def _get_sync(self, target: str, offset: int, count: int | None) -> link.Settled:
+        try:
+            lk = self._open(30.0)
+        except link.LinkError as exc:
+            return link.settle_connect_error(exc)
+        ops = FsOps(lk)
+        if count is None:
+            return self._retrying(lk, lambda: ops.get(target, LINK_CAP_BYTES, 30.0))
+        found = self._retrying(lk, lambda: ops.stat(target, 30.0))
+        if found.kind is not link.ResultKind.OK:
+            return found
+        entry: FsEntry = found.value  # type: ignore[assignment]
+        want = max(min(count, entry.size - offset), 0)
+        if want == 0:
+            return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=b"")
+        return self._retrying(lk, lambda: ops.read_range(target, offset, want))
+
+    # ---- put_new ---------------------------------------------------------------------------------------
+    async def put_new(
+        self, path: str, data: bytes, *, time_cap_s: float, session: int, seq: int, proc8: str,
+        on_sent: Callable[[], None] | None = None,
+    ) -> PutNewResult:  # fmt: skip
+        """Create a request (``req-``) or marker (``go-``) file that does not exist yet, over the link (see the module text).
+        ``on_sent`` runs immediately before the rename packet goes out (from a worker thread; it only sets a flag)."""
+        canon = self._canon(path)
+        kind = self._name(canon, ("req", "go"), proc8=proc8, session=session, seq=seq)
+        if not data or len(data) > PUT_NEW_MAX_BYTES:
+            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {PUT_NEW_MAX_BYTES} bytes, got {len(data)}")
+        if not await self._on_link():
+            return await self.fallback.put_new(path, data, time_cap_s=time_cap_s, session=session, seq=seq, proc8=proc8, on_sent=on_sent)
+        final, tmp = _console_path(canon), _console_path(canon) + TMP_SUFFIX
+        if not (wall_allows("write", tmp) and wall_allows("rename", tmp, path2=final)):  # the console's own wall, mirrored
+            raise Refused(Reason.PATH_POLICY, f"the console's wall does not allow writing {canon}")
+        outcome: list[str] = []
+        try:
+            async with self._lock:
+                result = await anyio.to_thread.run_sync(self._put_sync, final, tmp, data, kind, max(time_cap_s, 0.1), on_sent, outcome)
+            outcome.append("ok")
+            return PutNewResult(canon, len(data), result)
+        except _NotSent:
+            self.last_route = "stock"
+            outcome[:] = ["stock"]
+            return await self.fallback.put_new(path, data, time_cap_s=time_cap_s, session=session, seq=seq, proc8=proc8, on_sent=on_sent)
+        except ProbeNameTaken:
+            outcome.append("name_taken")
+            raise
+        except (Refused, FilesFailed, Unknown):
+            outcome.append(outcome[-1] if outcome else "failed")
+            raise
+        except BaseException:
+            outcome.append("interrupted")
+            raise
+        finally:
+            if outcome[-1:] != ["stock"]:
+                self._record({"event": "put_new", "path": canon, "kind": kind, "outcome": outcome[-1] if outcome else "failed",
+                              "size": len(data), "sha1": sha1(data), "route": "link"})  # fmt: skip
+
+    def _put_sync(self, final: str, tmp: str, data: bytes, kind: str, cap_s: float, on_sent: Callable[[], None] | None,
+                  outcome: list[str]) -> str:  # fmt: skip
+        """Worker thread. Returns the SHA-1 of ``data``. ``_NotSent`` only before anything was written."""
+        start = time.monotonic()
+
+        def left() -> float:
+            return max(cap_s - (time.monotonic() - start), 0.0)
+
+        try:
+            lk = self._open(cap_s)
+        except link.LinkError as exc:
+            self._start_failure(link.settle_connect_error(exc))
+            raise AssertionError from exc  # unreachable
+        ops = FsOps(lk)
+        before = self._retrying(lk, lambda: ops.stat(final, left()))
+        if before.kind is link.ResultKind.OK:
+            raise ProbeNameTaken(final)
+        if before.code != "not_found":
+            self._start_failure(before)
+        written = ops.write(tmp, data, left())
+        if written.kind is not link.ResultKind.OK:
+            outcome.append("failed")
+            self._lost_check(written)
+            reason = Reason.DEADLINE if written.code == "no_budget" else Reason.LINK_ERROR
+            raise FilesFailed(f"writing the temporary file {tmp} over the link failed ({written.code}: {written.message}); "
+                              "the request name was never touched", reason)
+        if on_sent is not None:
+            on_sent()  # the rename packet goes out next: from here the file may exist under its final name
+        moved = ops.rename(tmp, final, left())
+        if moved.kind is link.ResultKind.OK:
+            return sha1(data)
+        if moved.kind is link.ResultKind.FAILED and moved.code == "exists":
+            ops.delete(tmp, 5.0)  # best effort: the loser's temporary file
+            if kind == "go":
+                raise ProbeNameTaken(final)  # the same marker name is the same request CRC
+            failure = FilesFailed(f"{final} was taken by another writer between the stat and the rename; the name was not overwritten",
+                                  Reason.PROBE_WRITE_RACE)
+            _tag(failure, sent=True, confirmed=True)
+            raise failure
+        self._lost_check(moved)
+        if moved.kind is link.ResultKind.UNKNOWN or moved.code in LOST_CODES:
+            text = f"the rename onto {final} was sent but not settled ({moved.code}: {moved.message}); it may exist"
+            if kind == "go":  # a marker that may exist may be acted on by the app
+                unknown = Unknown(Reason.PROBE_MARKER_UNSURE, text)
+                _tag(unknown, sent=True, confirmed=False)
+                raise unknown
+            failure = FilesFailed(text + " (a request alone is inert until its marker)", Reason.LINK_ERROR)
+            _tag(failure, sent=True, confirmed=False)
+            raise failure
+        failure = FilesFailed(f"the rename onto {final} failed ({moved.code}: {moved.message})", Reason.LINK_ERROR)
+        _tag(failure, sent=True, confirmed=moved.kind is link.ResultKind.FAILED)
+        raise failure
+
+    def _lost_check(self, settled: link.Settled) -> None:
+        if settled.kind is link.ResultKind.UNKNOWN or settled.code in LOST_CODES:
+            self._drop(settled.message or settled.code)
+
+    def _start_failure(self, settled: link.Settled) -> None:
+        """The first call (before any write) did not work: nothing changed, so the old route takes over."""
+        self._drop(settled.message or settled.code)
+        raise _NotSent(settled.message or settled.code)

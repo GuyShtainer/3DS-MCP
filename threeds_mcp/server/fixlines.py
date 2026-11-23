@@ -14,7 +14,9 @@ from threeds_mcp.server.results import Reason
 
 MAX_LINE_CHARS = 160
 
-FIX_LINES: Mapping[Reason, str] = {}
+FIX_LINES: Mapping[Reason, str] = {
+    Reason.PROBE_WRITE_RACE: "another request took this id; send the request again.",
+}
 
 
 def with_fix_line(reason: Reason, text: str) -> str:
