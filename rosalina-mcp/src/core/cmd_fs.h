@@ -221,6 +221,8 @@ typedef struct CmdFs {
 
 /* Zero the state and attach it to c (c->fs = fs). arena may be NULL. */
 void cmd_fs_init(struct CmdCtx *c, CmdFs *fs, uint8_t *arena, size_t arena_cap, int allow_write);
+/* start_link, right after cmd_init: cmd_fs_init (arena NULL, allow_write = perm_bits bit 0) then cmd_fs_grants_load. */
+void cmd_fs_attach(struct CmdCtx *c, CmdFs *fs, uint8_t perm_bits);
 /* Read /luma/mcp/grants.txt into the live list (start-up, after fsseq_list_recover). A missing, damaged or over-long file
  * leaves no grants. Returns the count, or -1 when the file was damaged. */
 int cmd_fs_grants_load(struct CmdCtx *c);

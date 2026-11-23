@@ -37,6 +37,7 @@ static CmdCtx g_cmd;
 static CmdTitle g_title; /* M7-1: the install and delete state (cmd_title.c) */
 #endif
 static Journal g_journal;
+static CmdFs g_fs; /* static: about 30 KB, and this thread's stack is small */
 static bool g_started;
 static bool g_stopping;    /* M2-2 S1: mcp_net ended with a job still running: the worker steps it on, with no session */
 static uint32_t g_stop_ms; /* plat_now_ms() when g_stopping began */
@@ -237,6 +238,7 @@ static bool start_link(bool from_page)
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
+    cmd_fs_attach(&g_cmd, &g_fs, cfg->perm_bits); /* B0: every link start; arena NULL (see M6D-FIX-NOTES), allow_write = mcp.ini perm bit 0 */
 #ifdef MCP_TITLES
     cmd_title_init(&g_cmd, &g_title);
     {

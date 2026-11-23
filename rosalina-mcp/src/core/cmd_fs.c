@@ -284,6 +284,14 @@ void cmd_fs_init(CmdCtx *c, CmdFs *fs, uint8_t *arena, size_t arena_cap, int all
     c->fs = fs;
 }
 
+/* The glue's one call at every link start: attach the file layer with no job arena, allow_write from the ini's perm bit 0, then
+ * read grants.txt. The state is zeroed each time (the staged-update flags too). */
+void cmd_fs_attach(CmdCtx *c, CmdFs *fs, uint8_t perm_bits)
+{
+    cmd_fs_init(c, fs, NULL, 0u, perm_bits & 1u);
+    (void)cmd_fs_grants_load(c);
+}
+
 int cmd_fs_grants_load(CmdCtx *c)
 {
     CmdFs *fs;

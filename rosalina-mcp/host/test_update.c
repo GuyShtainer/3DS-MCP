@@ -522,6 +522,25 @@ static void test_perm_off_and_roles(void)
     }
 }
 
+/* B0 (mcp-321): start_link calls cmd_fs_attach right after cmd_init (a glue file the host cannot build; tests/rosalina/test_glue_attach.py
+ * pins the call, this test the call's effect). Without it CmdCtx.fs is NULL and every file command answers UNSUPPORTED. */
+static void test_attach_at_link_start(void)
+{
+    world(1);
+    memset(&g_c, 0, sizeof g_c); /* start_link: memset + cmd_init, no file layer yet */
+    cmd_init(&g_c, 1u, 0u, 1024u * 1024u, px.now_ms);
+    g_c.journal = &g_j;
+    g_c.auto_worker = 0;
+    open_basic();
+    expect(rc_of(go(CTL, CMD_T_GRANT_LIST, 0, NULL, 0u)) == MCP_E_UNSUPPORTED, "no file layer attached: a file command answers UNSUPPORTED");
+    cmd_fs_attach(&g_c, &g_fs, 1u);
+    expect(rc_of(go(CTL, CMD_T_GRANT_LIST, 0, NULL, 0u)) == 0u, "after cmd_fs_attach a file command answers OK");
+    expect(g_fs.allow_write == 1 && g_fs.arena == NULL, "attach: allow_write from perm bit 0, no arena");
+    g_fs.upd_ready = 1;
+    cmd_fs_attach(&g_c, &g_fs, 2u);
+    expect(g_fs.upd_ready == 0 && g_fs.allow_write == 0, "a second attach (the next link start) resets the RAM state");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -536,6 +555,7 @@ int main(void)
     RUN(test_use_cut_every_step);
     RUN(test_stale_new_deleted);
     RUN(test_perm_off_and_roles);
+    RUN(test_attach_at_link_start);
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
