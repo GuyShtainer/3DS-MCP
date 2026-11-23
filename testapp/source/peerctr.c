@@ -793,7 +793,9 @@ int peerctr_main(void) {
 		c.t_begin = now_tick();
 		c.state = "running";
 		ev_event(&c, "go", 0);
+		aptSetHomeAllowed(false);   // R2: a HOME press would block aptMainLoop() with the radio held
 		run_session(&c);
+		aptSetHomeAllowed(true);
 	} else if (tick_state == PEER_T_WAIT) {
 		c.hit_end = 1;   // the end came, or the user left, before the start
 		tick_state = PEER_T_MISSED;
