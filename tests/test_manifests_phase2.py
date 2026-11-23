@@ -488,6 +488,49 @@ def test_only_the_probe_build_force_includes_the_probe_glue_and_release_includes
     assert release_rule == "main.o: CFLAGS += -fno-toplevel-reorder"  # exactly the base's rule
 
 
+# ---- KIT-PLAN section 2.0 (lane kit-s0, review B1): KITCMDS=1, the kit's test commands -------------------------------
+
+
+@_NEEDS_MAKE
+@pytest.mark.parametrize("bad", ["0", "2", "yes", "true", "1 1", "-1", "10", '"; echo PWNED; "', "1;id", "$$", "`id`"])
+def test_kitcmds_must_be_unset_or_exactly_one(bad: str) -> None:
+    result = _make(_GOOD_ID, f"KITCMDS={bad}")
+    assert result.returncode != 0 and "KITCMDS must be unset or exactly 1" in result.stderr
+    assert "PWNED" not in result.stdout and "PWNED" not in result.stderr  # the value is never echoed or run
+
+
+@_NEEDS_MAKE
+def test_kitcmds_and_fsmatrix_exclude_each_other() -> None:
+    result = _make(_GOOD_ID, "KITCMDS=1", "FSMATRIX=1")
+    assert result.returncode != 0 and "exclude each other" in result.stderr
+
+
+@_NEEDS_MAKE
+def test_mcpprobe_implies_kitcmds(tmp_path: Path) -> None:
+    v = _vars(_tree(tmp_path), "MCPPROBE=1")
+    assert "-DTHREEDS_KITCMDS" in v["CFLAGS"] and "source/kitrun.h" in v["CFLAGS"]
+    assert "kitrun.c" in v["CFILES"].split() and "kitcmd.c" in v["CFILES"].split()
+    assert "-DTHREEDS_MCP_PROBE" in v["CFLAGS"]  # the probe flags stay
+
+
+@_NEEDS_MAKE
+def test_kitcmds_alone_is_the_kit_build_with_its_own_id_and_mode_stamp() -> None:
+    out = _make(_GOOD_ID, "KITCMDS=1").stdout
+    assert 'id="$id+kit"' in out and "+probe" not in out and "+fsmatrix" not in out
+    assert 'echo "kit" > build/.mode' in out
+    v = _vars(Path(__file__).resolve().parents[1] / "testapp", "KITCMDS=1")
+    assert "-DTHREEDS_KITCMDS" in v["CFLAGS"] and "THREEDS_MCP_PROBE" not in v["CFLAGS"]
+    assert "kitrun.c" in v["CFILES"].split() and "kitcmd.c" in v["CFILES"].split()
+
+
+@_NEEDS_MAKE
+def test_the_release_build_names_no_kit_file_and_no_kit_flag() -> None:
+    assert 'echo "release" > build/.mode' in _make(_GOOD_ID).stdout
+    v = _vars(Path(__file__).resolve().parents[1] / "testapp")
+    assert "KITCMDS" not in v["CFLAGS"] and "kitrun" not in v["CFLAGS"]
+    assert v["CFILES"] == "cards.c main.c edges.c build_id.c"  # the kit files stay out of the release build
+
+
 @_NEEDS_MAKE
 @pytest.mark.parametrize(
     "bad", ["a b", "a;b", 'a"b', "a'b", "a`id`b", "$(id)", "a$b", "a&b", "a|b", "a\\b", "../debug probe", "$(shell echo PWNED)"]
