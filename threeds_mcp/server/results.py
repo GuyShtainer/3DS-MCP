@@ -140,6 +140,10 @@ class Reason(str, Enum):
     LINK_UNSETTLED = "link_unsettled"  # UNKNOWN: a state-changing command's outcome could not be proven (latches)
     # stubs
     NOT_BUILT = "not_built"
+    # kit reasons, append-only (KIT-PLAN section 2.0, R11); each lane keeps its own lines together
+    CRASH_UNDECODABLE = "crash_undecodable"  # FAILED (K2): the crash file is not one the decoder knows
+    ELF_MISMATCH = "elf_mismatch"  # REFUSED (K2): no ELF with the manifest's build id
+    ELF_TOO_BIG = "elf_too_big"  # REFUSED (K2): the ELF is over the 64 MiB symbolizer cap
 
 
 @dataclass(frozen=True)

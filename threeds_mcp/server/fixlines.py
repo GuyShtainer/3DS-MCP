@@ -14,7 +14,12 @@ from threeds_mcp.server.results import Reason
 
 MAX_LINE_CHARS = 160
 
-FIX_LINES: Mapping[Reason, str] = {}
+FIX_LINES: Mapping[Reason, str] = {
+    # K2
+    Reason.CRASH_UNDECODABLE: "the crash file is not one this decoder knows; it was saved raw in the run folder.",
+    Reason.ELF_MISMATCH: "no ELF with this build id; build the app again and accept its manifest.",
+    Reason.ELF_TOO_BIG: "that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.",
+}
 
 
 def with_fix_line(reason: Reason, text: str) -> str:
