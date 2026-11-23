@@ -3,7 +3,7 @@
  * RADIO_OFF's accept checks, exec and post, the deferred `done`, STATUS bytes 130 to 135, over the in-memory loopbacks and the
  * fake radio of plat_posix.c. Time is a counter the test advances (px.manual_time). Keys and op ids are throwaway values.
  * Every test that makes the off call ends with the fake byte on and the note gone (checked by clean_end).
- * Built three ways (host/Makefile): this file as is, with MCP_RADIO_UNDER_LOCK 1 (test_radio_lock), and with MCP_RADIO 0
+ * Built three ways (host/Makefile): this file as is, with MCP_RADIO_UNDER_LOCK defined (test_radio_lock), and with MCP_RADIO undefined
  * (test_radio_off: the console form of every set).
  */
 #include <stdio.h>
@@ -358,25 +358,48 @@ static void test_c2b_real_jobs(void)
     (void)collect(1, &closed); /* its OK goes out: the transfer opens */
     work();
     expect(g_fs.x.state == XS_OPEN, "C2b: the write was not disturbed: its transfer is open");
-    /* behind: the off is accepted first, the write queues behind it and does not stop it */
+    /* behind (R1): the off is accepted first; a write sent now is refused at accept, BUSY 0x1D02, and its connection stays open */
     world_fs();
     ctl();
     mkid(id, 4);
     expect(mac_feed(&g_m[0], g_s[0].conn, CMD_T_RADIO_OFF, 0, pl, off_payload(pl, id, 30u)) == 0, "C2b: feed the off");
     (void)session_pump(&g_s[0]);
-    expect(write_queue(5) && pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_QUEUED && pend_state_of(CMD_T_RADIO_OFF) == PEND_QUEUED, "C2b: the write queues behind the off");
-    work(); /* the oldest first: the off runs, then the write; both replies wait for delivery */
+    expect(pend_state_of(CMD_T_RADIO_OFF) == PEND_QUEUED, "C2b: the off is queued");
+    expect(write_queue(5), "C2b: the write is sent behind the off");
+    n = collect(1, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D02u && !closed, "C2b: a write behind the off: BUSY 0x1D02, the connection stays open");
+    expect(pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_FREE && g_fs.x.state != XS_OPEN, "C2b: nothing of the write is queued or open");
+    work(); /* the off runs; no write runs behind it */
     n = collect(0, &closed);
-    expect(accept_ok(n, closed), "C2b: the off goes first: OK, a write behind it does not refuse it");
+    expect(accept_ok(n, closed), "C2b: the off goes first: OK");
     run_post();
     expect(px.radio.off_calls == 1u && px.radio.note_present == 1, "C2b: the off call was made");
-    drop(1); /* the park closes every connection: the write behind it is dropped */
-    work();
-    expect(g_fs.x.state != XS_OPEN && pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_FREE, "C2b: the write behind is dropped by the park");
     drain_off();
     clean_end("C2b behind");
     expect(query_fresh(id, &code) == JOP_DONE_OK, "C2b: the off's done line is ok");
     drop(1);
+}
+
+/* ---- C2c (R4): the exec-time refusal, hand-set: a transfer began after the accept ---- */
+static void test_c2c_exec_refusal(void)
+{
+    uint8_t id[16];
+    uint8_t pl[20];
+    int closed;
+    int n;
+    unsigned code = 0;
+    world(1);
+    ctl();
+    mkid(id, 3);
+    expect(mac_feed(&g_m[0], g_s[0].conn, CMD_T_RADIO_OFF, 0, pl, off_payload(pl, id, 30u)) == 0, "C2c: feed");
+    (void)session_pump(&g_s[0]);
+    g_c.link.bulk_running = 1; /* what a PUT ahead of it does when it starts */
+    work();
+    n = collect(0, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D01u, "C2c: exec refuses BUSY 0x1D01");
+    expect(query_fresh(id, &code) == JOP_DONE_ERR && code == MCP_E_BUSY, "C2c: a `done` line with the error");
+    expect(px.radio.note_writes == 0u && px.radio.note_present == 0, "C2c: no note left");
+    g_c.link.bulk_running = 0;
 }
 
 static int glue_calls;
@@ -490,9 +513,9 @@ static void test_c6_stops_and_refusals(void)
     px.arm_cur[0] = 1u; /* by hand */
     n = send_off(2, 30u, id, &closed);
 #ifdef MCP_RADIO_UNDER_LOCK
-    expect(accept_ok(n, closed) && g_f[0].p[4] == 0u, "C6: input on by hand with MCP_RADIO_UNDER_LOCK 1: accepted, checks 5 skipped");
+    expect(accept_ok(n, closed) && g_f[0].p[4] == 0u, "C6: input on by hand with MCP_RADIO_UNDER_LOCK defined: accepted, checks 5 skipped");
     run_post();
-    expect(px.radio.off_calls == 1u, "C6 (N5): with MCP_RADIO_UNDER_LOCK 1 the off call is made where a hand-on would have refused");
+    expect(px.radio.off_calls == 1u, "C6 (N5): with MCP_RADIO_UNDER_LOCK defined the off call is made where a hand-on would have refused");
     expect(px.arm_cur[0] == 1u, "C6: a hand-started service is left as it was");
     drain_off();
     clean_end("C6 under lock");
@@ -611,7 +634,7 @@ static void test_c13_lock(void)
     px.radio.net_held = 1;
     n = send_off(1, 20u, id, &closed);
     run_post();
-    expect(accept_ok(n, closed) && px.radio.off_calls == 1u && px.radio.resume_calls == 0u, "C13 (N5): with MCP_RADIO_UNDER_LOCK 1 minisoc held after the park is allowed: the off call is made");
+    expect(accept_ok(n, closed) && px.radio.off_calls == 1u && px.radio.resume_calls == 0u, "C13 (N5): with MCP_RADIO_UNDER_LOCK defined minisoc held after the park is allowed: the off call is made");
     drain_off();
     clean_end("C13 under lock");
 }
@@ -741,7 +764,7 @@ static void test_c25_nosys(void)
     px.radio.svc_on[0] = 1;
     n = send_off(1, 30u, id, &closed);
 #ifdef MCP_RADIO_UNDER_LOCK
-    expect(accept_ok(n, closed), "C25: with MCP_RADIO_UNDER_LOCK 1 the check is skipped");
+    expect(accept_ok(n, closed), "C25: with MCP_RADIO_UNDER_LOCK defined the check is skipped");
     run_post();
     drain_off();
 #else
@@ -865,13 +888,13 @@ static void test_off_build(void)
     int closed;
     int n;
     world(1);
-    expect(CMD_STATUS_LEN == 120u, "MCP_RADIO 0: STATUS is 120 bytes");
-    expect((g_c.caps_extra & (1u << 14)) == 0u, "MCP_RADIO 0: capability bit 14 clear");
+    expect(CMD_STATUS_LEN == 120u, "MCP_RADIO undefined: STATUS is 120 bytes");
+    expect((g_c.caps_extra & (1u << 14)) == 0u, "MCP_RADIO undefined: capability bit 14 clear");
     ctl();
     mkid(id, 1);
     n = xchg(0, 0x1Du, pl, off_payload(pl, id, 30u), &closed);
-    expect(n == 1 && err_of(&g_f[0]) == MCP_E_UNSUPPORTED, "MCP_RADIO 0: type 0x1D answers UNSUPPORTED");
-    expect(status() && g_f[0].h.len == 120u, "MCP_RADIO 0: STATUS reply has 120 bytes");
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_UNSUPPORTED, "MCP_RADIO undefined: type 0x1D answers UNSUPPORTED");
+    expect(status() && g_f[0].h.len == 120u, "MCP_RADIO undefined: STATUS reply has 120 bytes");
 }
 #endif
 
@@ -881,6 +904,7 @@ int main(void)
     test_c1_bounds();
     test_c2_job();
     test_c2b_real_jobs();
+    test_c2c_exec_refusal();
     test_c3_in_force();
     test_c4_capability();
     test_c5_note_fail();

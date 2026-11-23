@@ -158,6 +158,23 @@ int cmd_outstanding(const Session *s)
     return r;
 }
 
+#ifdef MCP_RADIO
+/* R1: a RADIO_OFF is accepted and not ended: its entry is not free, or its `done` line is still owed. Core state only, caller holds plat_lock. */
+static int radio_off_live(const CmdCtx *c)
+{
+    unsigned i;
+    if (c->radio.pending_done != 0u) {
+        return 1;
+    }
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        if (c->pend[i].state != PEND_FREE && c->pend[i].type == CMD_T_RADIO_OFF) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 /* One body for both forms. has_op = 1: payload starts with the op id (checked against the journal and the pending list);
  * 0: no op id, the entry is nolog. */
 static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payload, int has_op, uint8_t kind, uint8_t arg8,
@@ -167,6 +184,7 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
     CmdPend *p = NULL;
     unsigned i;
     unsigned err = 0u;
+    uint32_t err_detail = 0u;
     int no_journal_refused;
     if (queued != NULL) {
         *queued = 0;
@@ -191,6 +209,11 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
         err = MCP_E_BAD_OP_ID; /* the same id again while it is still here */
     } else if (outstanding_locked(c, s->serial)) {
         err = MCP_E_BUSY;
+#ifdef MCP_RADIO
+    } else if (radio_off_live(c) && kind >= JOB_WRITE && kind <= JOB_RECOVERY) {
+        err = MCP_E_BUSY; /* R1: no bulk job queues behind a wireless off (it would get its OK, then be cut by the park) */
+        err_detail = RADIO_BUSY_OFF;
+#endif
     } else {
         for (i = 0; i < CMD_PEND_MAX && p == NULL; i++) {
             if (c->pend[i].state == PEND_FREE) {
@@ -219,7 +242,7 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
     }
     plat_unlock();
     if (err != 0u) {
-        return (session_err(s, err, 0) != 0) ? 1 : 0;
+        return (session_err(s, err, err_detail) != 0) ? 1 : 0;
     }
     if (queued != NULL) {
         *queued = 1;

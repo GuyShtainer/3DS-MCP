@@ -5,6 +5,7 @@
  * child (the test did not run).
  */
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -351,6 +352,9 @@ typedef struct {
     uint32_t b132, boot;
 } RadioRun;
 
+static unsigned g_reconnect_wait_ms; /* S4: the client waits this long after the off's OK before it tries again */
+static unsigned g_off_rounds = 1u;    /* R6: how many offs in a row on the same fake */
+
 static int status_bytes(PxSock s, MacSide *m, RadioRun *r)
 {
     RFrame f;
@@ -377,6 +381,8 @@ static void radio_run(const char *bin, const char *opts, uint32_t secs, RadioRun
     uint8_t pl[20];
     uint8_t b1[16];
     unsigned k;
+    unsigned round;
+    time_t t0;
     static uint8_t buf[PROTO_MAX_FRAME];
     memset(r, 0, sizeof *r);
     snprintf(o, sizeof o, "--radio --max-conns 4 %s", opts);
@@ -392,42 +398,65 @@ static void radio_run(const char *bin, const char *opts, uint32_t secs, RadioRun
         (void)PCLOSE(p);
         return;
     }
-    memset(pl, 0, 16u);
-    wr_u32(pl, 7u);
-    wr_u32(pl + 8, 0x51525354u + secs);
-    wr_u32(pl + 12, 0xC0DE0001u);
-    wr_u32(pl + 16, secs);
-    if (send_frame(s, &m, CMD_T_RADIO_OFF, 0, pl, 20u) != 0 || recv_frame(s, &m, buf, sizeof buf, &f) != 0) {
-        px_close(s);
-        (void)PCLOSE(p);
-        return;
-    }
-    r->type = f.h.type;
-    if (f.h.type == PT_ERR && f.h.len == 6u) {
-        r->err = rd_u16(f.p);
-        r->detail = rd_u32(f.p + 2);
-        r->back = (status_bytes(s, &m, r) == 0); /* a refusal keeps the connection */
-        px_close(s);
-        (void)PCLOSE(p);
-        return;
-    }
-    if (px_wait_readable(s, 10000u) == 1) {
-        long n = px_sock_recv(s, b1, sizeof b1);
-        r->cut = (n <= 0);
-    }
-    px_close(s);
-    for (k = 0; k < 1500u && !r->back; k++) { /* up to 30 s: the listener is back only at the end of the off */
-        s = px_connect(port);
-        if (s != PX_NOSOCK) {
-            mac_init(&m);
-            if (handshake(s, &m, &paired) == 0 && status_bytes(s, &m, r) == 0) {
-                r->back = 1;
-            }
+    for (round = 0; round < g_off_rounds; round++) {
+        r->back = 0;
+        memset(pl, 0, 16u);
+        wr_u32(pl, 7u);
+        wr_u32(pl + 8, 0x51525354u + secs + round);
+        wr_u32(pl + 12, 0xC0DE0001u);
+        wr_u32(pl + 16, secs);
+        if (send_frame(s, &m, CMD_T_RADIO_OFF, 0, pl, 20u) != 0 || recv_frame(s, &m, buf, sizeof buf, &f) != 0) {
             px_close(s);
+            (void)PCLOSE(p);
+            return;
+        }
+        r->type = f.h.type;
+        if (f.h.type == PT_ERR && f.h.len == 6u) {
+            r->err = rd_u16(f.p);
+            r->detail = rd_u32(f.p + 2);
+            r->back = (status_bytes(s, &m, r) == 0); /* a refusal keeps the connection */
+            px_close(s);
+            (void)PCLOSE(p);
+            return;
+        }
+        if (px_wait_readable(s, 10000u) == 1) {
+            long n = px_sock_recv(s, b1, sizeof b1);
+            r->cut = (n <= 0);
+        }
+        px_close(s);
+        if (g_reconnect_wait_ms != 0u) {
+            plat_sleep_ms(g_reconnect_wait_ms);
+        }
+        t0 = time(NULL);
+        for (k = 0; k < 1500u && !r->back && time(NULL) - t0 < 45; k++) { /* up to 30 s (45 s wall cap: a refused connect takes 2 s on Windows): the listener is back only at the end of the off */
+            s = px_connect(port);
+            if (s != PX_NOSOCK) {
+                mac_init(&m);
+                if (handshake(s, &m, &paired) == 0 && status_bytes(s, &m, r) == 0) {
+                    r->back = 1;
+                } else {
+                    px_close(s);
+                }
+            }
+            if (!r->back) {
+                plat_sleep_ms(20u);
+            }
         }
         if (!r->back) {
-            plat_sleep_ms(20u);
+            break;
         }
+        if (round + 1u < g_off_rounds) { /* the next round starts on a fresh connection */
+            px_close(s);
+            s = px_connect(port);
+            mac_init(&m);
+            if (s == PX_NOSOCK || handshake(s, &m, &paired) != 0) {
+                (void)PCLOSE(p);
+                return;
+            }
+        }
+    }
+    if (r->back) {
+        px_close(s);
     }
     (void)PCLOSE(p);
 }
@@ -438,7 +467,7 @@ static void test_radio_switches(const char *bin)
     radio_run(bin, "--fake-clock 10", 10u, &now);
     expect(now.type == PT_OK && now.cut && now.back && now.b130 == 1u && now.b131 == 1u && now.b132 >= 9000u,
            "S6: --radio alone: OK, the connection closes, the listener is back at the end: byte 130 = 1, 131 = 1, off_ms about the off");
-    expect(now.back && now.boot == 7u, "S5: the first connection that gets in already sees the end of the off (no connection during ON_CONFIRM, ASSOC or SETTLE)");
+    expect(now.back && now.boot == 7u && now.b130 == 1u && now.b131 == 1u, "S5: the first connection that gets in already sees the end of the off (a 3 s ASSOC lies before it; no connection during ON_CONFIRM, ASSOC or SETTLE)");
     radio_run(bin, "--fake-clock 10 --radio-land late", 10u, &r);
     expect(r.type == PT_OK && r.back && r.b130 == 1u && r.b131 == 1u && r.b132 + 1000u <= now.b132, "S6: --radio-land late: the byte falls about 2 s after the call: a shorter off_ms than 'now'");
     radio_run(bin, "--fake-clock 10 --radio-land never", 10u, &r);
@@ -461,8 +490,15 @@ static void test_radio_switches(const char *bin)
     expect(r.type == PT_OK && r.back && r.boot == 8u && r.b130 == 5u && r.b131 == 0u && r.b132 == 0xFFFFFFFFu, "S6/N2: --radio-reboot-after 3: boot count 8, reason 5, this boot's count 0 and no length");
     radio_run(bin, "--fake-clock 10 --radio-on-fail 1", 10u, &r);
     expect(r.type == PT_OK && r.back && r.b130 == 1u && r.b132 >= 20000u, "S6: --radio-on-fail 1: the first on call fails, the retry brings it back 15 s later: a longer off_ms");
-    radio_run(bin, "--idle-s 1 --fake-clock 5", 10u, &r);
-    expect(r.type == PT_OK && r.back && r.b130 == 1u, "S4: an off longer than --idle-s: the fake is still there when the off ends");
+    g_reconnect_wait_ms = 5000u; /* a 20 s off at --fake-clock 5 takes about 4 to 5 s: the client comes back after it, outside the 50 ms accept window.
+                                  * --idle-s 4: the old rule (idle counted during the off) exits the fake at 4 s, before the off ends; the fix counts from its end. */
+    radio_run(bin, "--idle-s 4 --fake-clock 5", 20u, &r);
+    g_reconnect_wait_ms = 0u;
+    expect(r.type == PT_OK && r.back && r.b130 == 1u, "S4: an off longer than --idle-s: the fake is still there when the off ends (idle counts from its end)");
+    g_off_rounds = 2u; /* R6: a second off after a scripted reboot gets its scripted reboot again */
+    radio_run(bin, "--fake-clock 10 --max-conns 8 --radio-reboot-after 3", 30u, &r);
+    g_off_rounds = 1u;
+    expect(r.type == PT_OK && r.back && r.boot == 9u && r.b130 == 5u, "R6: --radio-reboot-after: the second off after the reboot reboots again (boot count 9, reason 5)");
 }
 #endif
 

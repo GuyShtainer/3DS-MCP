@@ -608,6 +608,7 @@ static void apply_opts(const Opts *o)
     if (o->radio) {
         px.radio.land_mode = (o->radio_land == 1) ? PX_LAND_MS : (o->radio_land == 2) ? PX_LAND_NEVER : PX_LAND_PASSES;
         px.radio.land_ms = 2000u;
+        px.radio.assoc_ms = 3000u; /* R3: a real ASSOC, so S5 (the listener opens only at the end) has a window to show */
         px.radio.net_held = o->radio_net_held;
         px.radio.park_timeout = o->radio_park_timeout;
         px.radio.note_fail = o->radio_note_fail ? PLAT_E_IO : 0;
@@ -880,14 +881,16 @@ static PxSock radio_listener(PxSock l, unsigned port, const Opts *o)
 static void radio_events(const Opts *o)
 {
     static unsigned long seen_calls;
+    static uint32_t seen_call_ms;
     static int hand_done;
     static int reboot_done;
     uint32_t el;
     if (!o->radio) {
         return;
     }
-    if (px.radio.off_calls != seen_calls) {
+    if (px.radio.off_calls != seen_calls || px.radio.call_ms != seen_call_ms) { /* R6: a reboot makes the count start over, so the call time tells a new off */
         seen_calls = px.radio.off_calls;
+        seen_call_ms = px.radio.call_ms;
         hand_done = 0;
         reboot_done = 0;
     }
