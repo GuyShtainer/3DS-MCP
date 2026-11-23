@@ -1056,12 +1056,36 @@ class Link:
         self._connect_timeout, self._io_timeout = connect_timeout, io_timeout
         self._clients: dict[int, LinkClient] = {}
         self._last_status: frames.Status | None = None
+        self._status_observers: list[Callable[[frames.Status], None]] = []
         self._limit: float | None = None
 
     @property
     def last_status(self) -> frames.Status | None:
         """The newest STATUS this link read (op ids and settling read it), or None."""
         return self._last_status
+
+    def add_status_observer(self, callback: Callable[[frames.Status], None]) -> Callable[[], None]:
+        """Call ``callback(status)`` with each STATUS this link reads (a catch session watches the boot count; KIT-PLAN S5).
+        Returns the function that removes it (safe to call twice). A callback that raises is logged and never stops the read."""
+        self._status_observers.append(callback)
+
+        def remove() -> None:
+            if callback in self._status_observers:
+                self._status_observers.remove(callback)
+
+        return remove
+
+    def _observed(self, status: frames.Status) -> frames.Status:
+        self._note_status(status)
+        return status
+
+    def _note_status(self, status: frames.Status) -> None:
+        self._last_status = status
+        for callback in list(self._status_observers):
+            try:
+                callback(status)
+            except Exception:  # noqa: BLE001 - an observer's fault never fails the read
+                LOG.exception("a STATUS observer failed")
 
     # ---- roles and reconnect ---------------------------------------------------------------------------------
     def _new_client(self, role: int) -> LinkClient:
@@ -1131,7 +1155,7 @@ class Link:
         """Boot count and journal line as the Mac last read them in STATUS, then 8 random bytes. ``fresh`` reads STATUS
         now (a REBOOT needs the boot count to be today's). Raises the connect errors and ``LinkLost`` when STATUS fails."""
         if fresh or self._last_status is None:
-            self._last_status = self.client().status_info()
+            self._note_status(self.client().status_info())
         return frames.make_op_id(self._last_status.boot_count, self._last_status.journal_line, self._random(8))
 
     # ---- read-only calls -------------------------------------------------------------------------------------
@@ -1284,7 +1308,7 @@ class Link:
                 self.close_role(frames.ROLE_CONTROL)
                 self._wait_or_give_up(deadline, op)
                 continue
-            self._last_status = status
+            self._note_status(status)
             return status
 
     def _settle_by_query(self, op: Op, started: float) -> Settled:
@@ -1511,7 +1535,7 @@ class Link:
             while True:
                 self.close_role(frames.ROLE_CONTROL)  # the console closes the connection that carried the release
                 self.set_limit(end)
-                seen = self.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())
+                seen = self.read_only(frames.ROLE_CONTROL, lambda c: self._observed(c.status_info()))
                 if seen.kind is not ResultKind.OK:
                     return 0  # the console is already away (or never answered): that says nothing
                 bits = armed_bits(seen.value)  # type: ignore[arg-type]
