@@ -238,7 +238,7 @@ static bool start_link(bool from_page)
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
     g_cmd.journal = &g_journal;
-    cmd_fs_attach(&g_cmd, &g_fs, cfg->perm_bits); /* B0: every link start; arena NULL (see M6D-FIX-NOTES), allow_write = mcp.ini perm bit 0 */
+    cmd_fs_attach(&g_cmd, &g_fs, cfg->perm_bits); /* B0: every link start; job arena taken per job, allow_write = mcp.ini perm bit 0 */
 #ifdef MCP_TITLES
     cmd_title_init(&g_cmd, &g_title);
     {

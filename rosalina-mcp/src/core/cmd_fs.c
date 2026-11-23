@@ -282,14 +282,50 @@ void cmd_fs_init(CmdCtx *c, CmdFs *fs, uint8_t *arena, size_t arena_cap, int all
     }
     fs->allow_write = allow_write;
     c->fs = fs;
+    c->caps_extra |= CMD_CAP_FILES | CMD_CAP_UPDATE | CMD_CAP_GRANTS; /* PROTOCOL 7: bits 4, 5 and 12 */
 }
 
-/* The glue's one call at every link start: attach the file layer with no job arena, allow_write from the ini's perm bit 0, then
- * read grants.txt. The state is zeroed each time (the staged-update flags too). */
+/* The glue's one call at every link start: attach the file layer, allow_write from the ini's perm bit 0, then read grants.txt.
+ * The job arena (PLAN 2.4) is not held: each read, write or staged update takes it when its job starts and gives it back when
+ * the transfer goes idle (arena_job; a refusal is LOW_MEMORY). The state is zeroed each time (the staged-update flags too). */
 void cmd_fs_attach(CmdCtx *c, CmdFs *fs, uint8_t perm_bits)
 {
     cmd_fs_init(c, fs, NULL, 0u, perm_bits & 1u);
+    fs->arena_job = 1;
     (void)cmd_fs_grants_load(c);
+}
+
+/* 0 = the job has an arena (a fixed one from cmd_fs_init, or the one taken now); -1 = LOW_MEMORY. */
+static int arena_hold(CmdFs *fs)
+{
+    size_t cap = 0u;
+    uint8_t *a;
+    if (fs->arena != NULL) {
+        return 0;
+    }
+    a = fs->arena_job ? plat_job_arena_take(&cap) : NULL;
+    cap &= ~(size_t)1u;
+    if (a == NULL || cap < 2u) {
+        if (a != NULL) {
+            plat_job_arena_give(a);
+        }
+        return -1;
+    }
+    fs->arena = a;
+    fs->arena_cap = cap;
+    fs->arena_held = 1;
+    return 0;
+}
+
+static void arena_put(CmdFs *fs)
+{
+    uint8_t *a = fs->arena;
+    if (fs->arena_held) {
+        fs->arena_held = 0;
+        fs->arena = NULL;
+        fs->arena_cap = 0u;
+        plat_job_arena_give(a);
+    }
 }
 
 int cmd_fs_grants_load(CmdCtx *c)
@@ -681,7 +717,7 @@ static int dispatch_read_side(Session *s, const ProtoHeader *h, const uint8_t *p
         drop_req(fs);
         return refuse(s, MCP_E_POLICY, (uint32_t)v);
     }
-    if (h->type == CMD_T_FS_READ && fs->arena == NULL) {
+    if (h->type == CMD_T_FS_READ && fs->arena == NULL && !fs->arena_job) {
         drop_req(fs);
         return refuse(s, MCP_E_LOW_MEMORY, 0u);
     }
@@ -712,7 +748,7 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
     if (err == 0u && fs->req.size > FS_FILE_MAX) {
         err = MCP_E_TOO_BIG;
     }
-    if (err == 0u && fs->arena == NULL) {
+    if (err == 0u && fs->arena == NULL && !fs->arena_job) {
         err = MCP_E_LOW_MEMORY;
     }
     if (err != 0u) {
@@ -740,8 +776,8 @@ static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t 
     memcpy(fs->req.sha, pl + 24u, 32u);
     fs->req.build = rd_u32(pl + 56u);
     fs->req.selfup = 1u;
-    if (fs->req.size <= UPD_TINY || fs->req.size > MCP_SIZE_CAP || fs->req.size % UPD_MEDIA != 0u || fs->arena == NULL) {
-        unsigned err = (fs->arena == NULL) ? MCP_E_LOW_MEMORY : MCP_E_BAD_MODULE;
+    if (fs->req.size <= UPD_TINY || fs->req.size > MCP_SIZE_CAP || fs->req.size % UPD_MEDIA != 0u || (fs->arena == NULL && !fs->arena_job)) {
+        unsigned err = (fs->arena == NULL && !fs->arena_job) ? MCP_E_LOW_MEMORY : MCP_E_BAD_MODULE;
         drop_req(fs);
         return refuse(s, err, 3u);
     }
@@ -1199,6 +1235,7 @@ static void x_idle(CmdCtx *c)
     c->fs->x.state = XS_IDLE;
     c->link.bulk_running = 0;
     plat_unlock();
+    arena_put(c->fs);
 }
 
 /* The connection ended (or its OK never arrived, or a write failed): the part file is flushed and closed at its written
@@ -1490,7 +1527,7 @@ static void begin_ready(CmdCtx *c, CmdPend *p)
     cmd_pend_ok(p, reply, sizeof reply);
 }
 
-static int exec_write_begin(CmdCtx *c, CmdPend *p)
+static int exec_write_begin_in(CmdCtx *c, CmdPend *p)
 {
     CmdFs *fs = c->fs;
     FsReq *r = req_of(fs, p);
@@ -1507,7 +1544,7 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
     int slot_hit = 0;
     int rc;
     char part[PLAT_PATH_MAX + 1u];
-    if (r == NULL || fs->arena == NULL) {
+    if (r == NULL || arena_hold(fs) != 0) {
         cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_LOW_MEMORY, 0u);
         return 0;
     }
@@ -1679,6 +1716,16 @@ static unsigned upd_verify(CmdFs *fs, const char *path, uint64_t size, const uin
         bad = (memcmp(d, sha, 32u) != 0) ? 8u : 0u;
     }
     return bad;
+}
+
+/* An error here gives the arena back at once; a success keeps it until the transfer goes idle (x_idle). */
+static int exec_write_begin(CmdCtx *c, CmdPend *p)
+{
+    int rc = exec_write_begin_in(c, p);
+    if (rc == 0 && p->code != 0u) {
+        arena_put(c->fs);
+    }
+    return rc;
 }
 
 static int exec_write_end(CmdCtx *c, CmdPend *p)
@@ -1967,7 +2014,7 @@ static int exec_stat(CmdCtx *c, CmdPend *p)
     return 0;
 }
 
-static int exec_read(CmdCtx *c, CmdPend *p)
+static int exec_read_in(CmdCtx *c, CmdPend *p)
 {
     CmdFs *fs = c->fs;
     FsReq *r = req_of(fs, p);
@@ -1976,7 +2023,7 @@ static int exec_read(CmdCtx *c, CmdPend *p)
     uint64_t actual = 0u;
     uint8_t reply[4];
     int rc;
-    if (r == NULL || fs->arena == NULL) {
+    if (r == NULL || arena_hold(fs) != 0) {
         cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_LOW_MEMORY, 0u);
         return 0;
     }
@@ -2032,6 +2079,15 @@ static int exec_read(CmdCtx *c, CmdPend *p)
     p->post = 1u;
     cmd_pend_ok(p, reply, sizeof reply);
     return 0;
+}
+
+static int exec_read(CmdCtx *c, CmdPend *p)
+{
+    int rc = exec_read_in(c, p);
+    if (rc == 0 && p->code != 0u) {
+        arena_put(c->fs);
+    }
+    return rc;
 }
 
 static int exec_hash(CmdCtx *c, CmdPend *p)

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "../src/core/cmd_fs.h"
+#include "plat_am.h"
 #include "plat_mem.h"
 #include "testmac.h"
 
@@ -587,11 +588,43 @@ static void test_attach_at_link_start(void)
     expect(rc_of(go(CTL, CMD_T_GRANT_LIST, 0, NULL, 0u)) == MCP_E_UNSUPPORTED, "no file layer attached: a file command answers UNSUPPORTED");
     cmd_fs_attach(&g_c, &g_fs, 1u);
     expect(rc_of(go(CTL, CMD_T_GRANT_LIST, 0, NULL, 0u)) == 0u, "after cmd_fs_attach a file command answers OK");
-    expect(g_fs.allow_write == 1 && g_fs.arena == NULL, "attach: allow_write from perm bit 0, no arena");
+    expect(g_fs.allow_write == 1 && g_fs.arena == NULL && g_fs.arena_job == 1, "attach: allow_write from perm bit 0, arena taken per job");
     g_fs.upd_ready = 1;
     g_fs.upd_swap_open = 1;
     cmd_fs_attach(&g_c, &g_fs, 2u);
     expect(g_fs.upd_ready == 0 && g_fs.upd_swap_open == 0 && g_fs.allow_write == 0, "a second attach (the next link start) resets the RAM state");
+}
+
+/* B0 arena (coordinator ruling, option a): after cmd_fs_attach the 512 KB job arena is taken when a stage begins and given back
+ * when the transfer ends, on success, on a refused take and on a dropped link. */
+static void test_per_job_arena(void)
+{
+    uint32_t b = 0;
+    uint8_t s4[4];
+    world(1);
+    am_reset();
+    memset(&g_c, 0, sizeof g_c);
+    cmd_init(&g_c, 1u, 0u, 1024u * 1024u, px.now_ms);
+    g_c.journal = &g_j;
+    g_c.auto_worker = 0;
+    cmd_fs_attach(&g_c, &g_fs, 1u);
+    open_basic();
+    put_module();
+    mkimg(IMG, 90u);
+    expect(am.arena_live == 0, "attached: no arena is held while idle");
+    expect(upd_begin(BLK, IMG, g_sha) == 0u, "a stage begins on a per-job arena");
+    expect(am.arena_live == 1 && g_fs.arena_held == 1, "the job arena is taken at the begin");
+    expect(upd_feed(BLK, 0, IMG) == 0 && rc_of(go(BLK, CMD_T_FS_WRITE_END, 0, NULL, 0u)) == 0u, "the stage ends OK");
+    expect(am.arena_live == 0 && g_fs.arena == NULL && cmd_update_info(&g_c, &b, s4) && b == 90u, "the arena is given back at the end and the file is offered");
+    am.arena_fail = 1;
+    expect(upd_begin(BLK, IMG, g_sha) == MCP_E_LOW_MEMORY, "no job arena: LOW_MEMORY, not a stage");
+    expect(am.arena_live == 0 && g_fs.arena_held == 0, "a refused take holds nothing");
+    am.arena_fail = 0;
+    expect(upd_begin(BLK, IMG, g_sha) == 0u && am.arena_live == 1, "the next stage takes it again");
+    drop(BLK);
+    work();
+    expect(am.arena_live == 0 && g_fs.arena == NULL, "a dropped link gives the arena back");
+    am_reset();
 }
 
 int main(void)
@@ -611,6 +644,7 @@ int main(void)
     RUN(test_stale_new_deleted);
     RUN(test_perm_off_and_roles);
     RUN(test_attach_at_link_start);
+    RUN(test_per_job_arena);
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

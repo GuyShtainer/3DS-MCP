@@ -177,6 +177,8 @@ typedef struct CmdFs {
     /* set by the glue before the link starts */
     uint8_t *arena;     /* the job arena (PLAN 2.4); NULL = FS_WRITE_BEGIN and FS_READ answer LOW_MEMORY */
     size_t arena_cap;   /* even; the halves are arena_cap / 2 (256 KB for 512 KB) */
+    int arena_job;      /* the glue's mode: take the job arena per job (plat_job_arena_take) and give it back when the transfer goes idle */
+    int arena_held;     /* arena is a per-job one that cmd_fs must give back */
     int allow_write;    /* mcp.ini allow_write; off: every state change is PERM_OFF */
     /* Named levers H1a-12 may keep (PLAN 12.1 M6a): unused by the core, the glue sets and reads them. */
     uint32_t lever_sock_buf;
@@ -224,7 +226,7 @@ typedef struct CmdFs {
 
 /* Zero the state and attach it to c (c->fs = fs). arena may be NULL. */
 void cmd_fs_init(struct CmdCtx *c, CmdFs *fs, uint8_t *arena, size_t arena_cap, int allow_write);
-/* start_link, right after cmd_init: cmd_fs_init (arena NULL, allow_write = perm_bits bit 0) then cmd_fs_grants_load. */
+/* start_link, right after cmd_init: cmd_fs_init (arena taken per job, allow_write = perm_bits bit 0) then cmd_fs_grants_load. */
 void cmd_fs_attach(struct CmdCtx *c, CmdFs *fs, uint8_t perm_bits);
 /* Read /luma/mcp/grants.txt into the live list (start-up, after fsseq_list_recover). A missing, damaged or over-long file
  * leaves no grants. Returns the count, or -1 when the file was damaged. */

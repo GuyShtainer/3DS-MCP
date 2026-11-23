@@ -1039,3 +1039,20 @@ int plat_has_arm(void)
     plat_mem_nolock("plat_has_arm");
     return px.arm_enabled;
 }
+
+#ifndef MCP_TITLES
+/* A set without the title commands has no host/plat_am.c: the file layer's per-job arena comes from here (plat_am.c has the counted one). */
+uint8_t *plat_job_arena_take(size_t *cap)
+{
+    uint8_t *p = (uint8_t *)malloc(512u * 1024u);
+    if (p != NULL) {
+        *cap = 512u * 1024u;
+    }
+    return p;
+}
+
+void plat_job_arena_give(uint8_t *p)
+{
+    free(p);
+}
+#endif
