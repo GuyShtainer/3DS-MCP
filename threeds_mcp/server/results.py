@@ -201,6 +201,16 @@ class Refused(Exception):
         self.text = text
 
 
+class Failed(Exception):
+    """Raised inside a gated tool to end it as FAILED (something was sent and its outcome is known; for example gate check 7's
+    ``ARM`` was answered OK and the proof that follows it failed)."""
+
+    def __init__(self, reason: Reason, text: str = "") -> None:
+        super().__init__(f"{reason.value}: {text}")
+        self.reason = reason
+        self.text = text
+
+
 class Unknown(Exception):
     """Raised inside a gated tool to end it as UNKNOWN (the gate sets the latch)."""
 

@@ -24,7 +24,8 @@ def make():
     def build(scenario, **kw):
         console = ScriptedConsole(KEY, scenario, **kw)
         made.append(console)
-        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=5.0)
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, console.port), clock=link.Clock(SCALE), io_timeout=5.0,
+                       neutral_step=lambda: 3)  # M5-1 B1: an input DISARM needs a neutral step (here a no-op)
         links.append(lk)
         return console, lk
 

@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import anyio
 
 from threeds_mcp.link import frames
+from threeds_mcp.link.armstate import arm_notice, armed_bits
 from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused, unknown
 
 if TYPE_CHECKING:  # link.client reaches screens.image, which this module is imported from: no runtime import at the top
@@ -131,6 +132,8 @@ class RouteTable:
         self._status_at = 0.0
         self.refreshes = 0
         self._lost_hooks: list[Callable[[], None]] = []
+        self._arm_check_due = True  # the next STATUS is the first since a loss (or since the server started): look for a leftover arm
+        self.arm_notice: str | None = None  # M5-1 B: words for the user when a service the link started is still on after a loss
 
     @property
     def detection(self) -> Detection | None:
@@ -152,6 +155,7 @@ class RouteTable:
         """A link call found the connection lost (or the console rebooted): detect again before the next call."""
         self._stale = True
         self._lost_why = why
+        self._arm_check_due = True
         for hook in self._lost_hooks:
             hook()
 
@@ -163,6 +167,11 @@ class RouteTable:
         """Remember the newest STATUS any link call read, for ``describe``."""
         if status is not None:
             self._status, self._status_at = status, self._now()
+            if self._arm_check_due:
+                self._arm_check_due = False
+                self.arm_notice = arm_notice(status)  # PLAN 4.4: the link ended by itself (low memory) and left a service on
+            elif self.arm_notice is not None and not armed_bits(status):
+                self.arm_notice = None  # it was stopped (by hand, or by the Mac's own DISARM)
 
     async def resolve(self, requested: str, *, bit: int | None = None, link_only: bool = False, tool: str) -> RouteDecision:
         """Decide the road for one call that is starting. Detects first when the last link call found a loss."""
@@ -207,6 +216,8 @@ class RouteTable:
             }  # fmt: skip
             if s.low_memory is not None:
                 data["console"]["low_memory"] = s.low_memory
+            if self.arm_notice is not None:
+                data["console"]["arm_notice"] = self.arm_notice
             if s.enc_core is not None:
                 data["console"]["encoder"] = "encoder core 3" if s.enc_core == 3 else "encoder core 1 (fallback)"
             data["not_reported_yet"] = not_reported_yet(s)

@@ -19,6 +19,7 @@ from threeds_mcp.install.cia import CiaError, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, decide_replace
 from threeds_mcp.link import client as link
+from threeds_mcp.link.armctl import release_link_armed
 from threeds_mcp.link.detect import CAP_DELETE, CAP_INSTALL, CAP_TITLE_LIST
 from threeds_mcp.link.frames import TITLE_SCAN_MAX, TitleEntry
 from threeds_mcp.server.deadlines import ToolBudget
@@ -210,6 +211,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             if now != entry:
                 changed.append(True)
                 return link._refused("title_changed", "the title changed on the console since the decision; nothing was sent")
+            if (stopped := release_link_armed(lk)) is not None:  # PLAN 2.5: an install disarms what the link armed first
+                return stopped
             return titles.install(data, facts, replace_old=replace_old, before=now, budget_s=max(end - lk.clock.now(), 0.0))
 
         def done(settled: link.Settled) -> ToolResult:

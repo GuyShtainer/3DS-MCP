@@ -18,6 +18,7 @@ import anyio
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.detect import CAP_FILES, CAP_GRANTS
+from threeds_mcp.link.neutral import udp_neutral_step
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, refused
 from threeds_mcp.server.routing import RouteDecision, RouteTable, settled_result
@@ -27,6 +28,12 @@ FILE_MARGIN_S = 6.0  # the file tools: a connect and one poll; their budgets are
 LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}
 LinkFactory = Callable[[link.LinkTarget], link.Link]
 _REFUSAL_REASONS = {"not_granted": Reason.NOT_GRANTED, "path_policy": Reason.PATH_POLICY, "grant_never": Reason.GRANT_NEVER}
+
+
+def default_link_factory(target: link.LinkTarget) -> link.Link:
+    """The real ``Link``: with the neutral step to the console's input port, run before an input ``DISARM``, ``NET_RELEASE`` and
+    ``REBOOT`` (PLAN 4.3). A test passes its own factory."""
+    return link.Link(target, neutral_step=udp_neutral_step(target.host))
 
 
 class GrantView:
@@ -80,7 +87,7 @@ class LinkRunner:
         self.routes, self.grants = routes, grants
         routes.add_lost_hook(grants.clear)  # a lost link or a reboot: the view is read again at the next connect
         self._target = link_target or link.default_link_target
-        self._factory = link_factory or (lambda target: link.Link(target))
+        self._factory = link_factory or default_link_factory
 
     def open_link(self) -> link.Link | None:
         """A new ``Link`` for a job that outlives one tool call (a folder copy), or None when no key is stored. The caller closes it."""
@@ -134,4 +141,4 @@ class LinkRunner:
         return render_with(settled) if render_with else render(settled, what)
 
 
-__all__ = ["GrantView", "LinkFactory", "LinkRunner", "render"]
+__all__ = ["GrantView", "LinkFactory", "LinkRunner", "default_link_factory", "render"]

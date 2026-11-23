@@ -31,11 +31,12 @@ import os
 import socket
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import TracebackType
 
 from threeds_mcp.link import auth, frames, jpegdec, lossless
+from threeds_mcp.link.armstate import armed_bits
 from threeds_mcp.link.convert import ConvertError, to_pixels, upright
 from threeds_mcp.link.frames import Frame, FrameError, HelloR, ImageHeader
 from threeds_mcp.screens.image import Pixels
@@ -46,6 +47,7 @@ IO_TIMEOUT_S = 10.0  # the longest the console may be silent in the middle of a 
 LOST_S = 60.0  # PROTOCOL.md 6.4: no frame of any type for this long on a connection with a command out = lost
 STALL_S = float(frames.PROGRESS_STALL_S)  # one SD or AM call longer than this: close and settle
 POLL_S = 1.0  # settle asks again this often (pending, running job, reconnect)
+RELEASE_STATUS_S = 2.0  # after NET_RELEASE OK: one STATUS read, this long at most, to see a service the console could not stop (N2)
 PENDING_S = 60.0  # PLAN 9.3: `pending` is asked again for this long, then UNKNOWN
 RECONNECT_S = 30.0  # no reconnect within this long: UNKNOWN
 RECONNECT_FOLDER_COPY_S = 600.0  # inside a folder-copy job
@@ -1390,6 +1392,7 @@ class Link:
         ``budget_s`` is the time the caller has left: the settle never runs past it and ends UNKNOWN ``no_reconnect_in_budget``."""
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", "REBOOT was not sent: the tool's time is used up")
+        self._run_neutral_step()  # PLAN 4.3 (P12 line): the console stops input itself when it restarts
         budget_end = None if budget_s is None else self.clock.now() + budget_s
         try:
             op_id = self.new_op_id(fresh=True)
@@ -1406,15 +1409,25 @@ class Link:
         except _Unsettled as exc:
             return _unknown("no_reconnect_in_budget" if self._clipped(op, started) else "no_reconnect", str(exc))
 
+    def _run_neutral_step(self) -> None:
+        """The neutral step before an input stop the Mac causes: ``DISARM`` of input, ``NET_RELEASE`` and ``REBOOT`` (PLAN 4.3,
+        the P12 line). A link built without one skips it here (only an input ``DISARM`` insists, see ``arm``). A failed send
+        must not keep the command from going: the step finishes its wait either way, and the guard's own exits send neutral too."""
+        if self._neutral_step is None:
+            return
+        try:
+            self._neutral_step()
+        except OSError:
+            pass
+
     def arm(self, bits: int, *, disarm: bool = False) -> Settled:
         """ARM or DISARM (bits 1 input, 2 debugger). ``value`` is the decoded reply: ``((input state, code), (debugger
         state, code))``. A service that failed (state 3) makes the result FAILED ``arm_failed``."""
         name, ftype = ("DISARM", frames.T_DISARM) if disarm else ("ARM", frames.T_ARM)
-        if disarm and bits & 1 and self._neutral_step is not None:
-            try:
-                self._neutral_step()  # three neutral packets 20 ms apart and the 50 ms wait, before input stops (PLAN 4.3)
-            except OSError:
-                pass  # a failed neutral must not keep the DISARM from happening; the guard's own exits send neutral too
+        if disarm and bits & 1:
+            if self._neutral_step is None:  # fail closed (M5-1 B1): no input stop without the neutral step; nothing is sent
+                return _refused("no_neutral_step", "DISARM of input was not sent: this link has no neutral step to run before input stops")
+            self._run_neutral_step()  # three neutral packets 20 ms apart and the 50 ms wait, before input stops (PLAN 4.3)
         try:
             op_id = self.new_op_id(fresh=True)
             body = frames.encode_arm(op_id, bits)
@@ -1445,6 +1458,7 @@ class Link:
         ``no_budget`` (nit r8)."""
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", "NET_RELEASE was not sent: the tool's time is used up")
+        self._run_neutral_step()  # PLAN 4.3 (P12 line): the console ends the link and its input when the network is handed back
         try:
             op_id = self.new_op_id()
             body = frames.encode_net_release(op_id, minutes)
@@ -1454,7 +1468,33 @@ class Link:
             return _refused("bad_request", str(exc))
         # The console is away for the whole time: a lost reply is settled at the first reconnect after it (PROTOCOL.md 11).
         budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
-        return self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE, reconnect_s=minutes * 60.0 + 60.0, budget_end=budget_end), body)
+        done = self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE, reconnect_s=minutes * 60.0 + 60.0, budget_end=budget_end), body)
+        return self._note_still_armed(done)
+
+    def _note_still_armed(self, done: Settled) -> Settled:
+        """N2 (M5-1 glue review): the console's disarm before a release is refused while the Rosalina menu is open, and the release
+        then goes on with link-armed input or the debugger still on (they hold the network, so it is not given back). After an OK,
+        one short STATUS read (no reconnect; the console may already be away, which says nothing) names a service that still reads 2.
+        The result stays OK: the console agreed. Only the message grows."""
+        if done.kind is not ResultKind.OK:
+            return done
+        saved = self._limit
+        self.close_role(frames.ROLE_CONTROL)  # the console closes the connection that carried the release
+        self.set_limit(self.clock.now() + RELEASE_STATUS_S)
+        try:
+            seen = self.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())
+        finally:
+            self.close_role(frames.ROLE_CONTROL)
+            self.set_limit(saved)
+        if seen.kind is not ResultKind.OK:
+            return done
+        bits = armed_bits(seen.value)  # type: ignore[arg-type]
+        if not bits:
+            return done
+        names = " and ".join(n for n, bit in (("input", 1), ("the debugger", 2)) if bits & bit)
+        return replace(done, message=(f"{done.message + '; ' if done.message else ''}{names} still on from the link: the console's stop "
+                                      "was refused (the Rosalina menu may be open), so the network may not be given back. Close the menu "
+                                      "and stop it with the menu's Stop item. Nothing was stopped for you."))
 
     def quiet(self, milliseconds: int, budget_s: float | None = None) -> Settled:
         """QUIET: the stream stops and bulk jobs pause for ``milliseconds`` (0 ends it, at most one hour)."""

@@ -14,7 +14,8 @@ FAST = 100  # the console's --fake-clock factor; the Mac's clock runs at the sam
 
 
 def open_link(fake, scale: float = 1.0) -> link.Link:
-    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0)
+    return link.Link(link.LinkTarget("127.0.0.1", KEY, fake.port), clock=link.Clock(scale), io_timeout=10.0,
+                     neutral_step=lambda: 3)  # M5-1 B1: an input DISARM needs a neutral step (here a no-op)
 
 
 @pytest.fixture

@@ -29,6 +29,7 @@ from threeds_mcp.files.treejob import (
     scan_tree,
 )
 from threeds_mcp.link import client as link
+from threeds_mcp.link.armctl import release_link_armed
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -116,6 +117,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         manifest = _write_manifest(run_folder(), plan, target)
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
+            if (stopped := release_link_armed(lk)) is not None:  # PLAN 2.5: bulk jobs disarm what the link armed, then read STATUS again
+                return stopped
             result = preflight(plan, target, LinkTreeOps(lk), mac_wall, runner.grants.folders)
             if result.refusal is not None:
                 return result.refusal
