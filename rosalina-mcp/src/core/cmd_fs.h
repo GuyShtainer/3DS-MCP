@@ -280,8 +280,9 @@ int cmd_fs_pump(struct CmdCtx *c);
  * staged file. cmd_update_stale runs at every link start, after the file recovery: a leftover .new is deleted (never offered), but only
  * while the module itself is there. */
 int cmd_update_info(const struct CmdCtx *c, uint32_t *build, uint8_t sha4[4]);
-void cmd_update_use(struct CmdCtx *c);
-void cmd_update_discard(struct CmdCtx *c);
+/* S2: use and discard act only while the offered file's first 4 SHA bytes equal sha4 (the ones the page showed); otherwise they do nothing. */
+void cmd_update_use(struct CmdCtx *c, const uint8_t sha4[4]);
+void cmd_update_discard(struct CmdCtx *c, const uint8_t sha4[4]);
 void cmd_update_stale(void);
 void cmd_fs_abandon(struct CmdCtx *c); /* M2-2 S1: close every handle of the file layer (a stop with a job running) */
 

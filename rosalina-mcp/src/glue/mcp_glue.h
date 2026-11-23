@@ -83,6 +83,7 @@ bool McpMain_TakeHoldRequest(void);
 #define MCP_REQ_UPDATE_USE 32u     /* M6d, A with an update ready: the module swap of PLAN 6.2a (cmd_update_use) */
 #define MCP_REQ_UPDATE_DISCARD 64u /* M6d, X with an update ready: the staged file deleted (cmd_update_discard) */
 void McpMain_Request(u32 req);
+void McpMain_RequestUpdate(u32 req, const u8 sha4[4]); /* S2: MCP_REQ_UPDATE_USE or _DISCARD for the file whose first 4 SHA bytes the page showed */
 void McpMain_ServeRequests(void);  /* mcp_work, every pass */
 void McpMain_GetIni(McpIni *out);  /* a copy of the settings as last read or saved (the page's lines) */
 const GrantList *McpMain_Grants(void); /* the granted folders; read-only, may change between two reads (a shown line can be stale) */

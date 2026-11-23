@@ -398,12 +398,32 @@ static void test_discard(void)
     put_module();
     mkimg(IMG, 8u);
     expect(stage(IMG, g_sha) == 0u && offered(), "staged");
-    cmd_update_discard(&g_c);
+    cmd_update_discard(&g_c, g_sha);
     expect(!offered() && !plat_mem_exists(UPD_NEW), "X: discarded, the file is gone");
     expect(content_is(UPD_CXI, "OLDMODULE", 9u) && !plat_mem_exists(UPD_CXI ".bak"), "X: the module is untouched");
-    cmd_update_discard(&g_c); /* nothing to discard: harmless */
-    cmd_update_use(&g_c);     /* nothing offered: does nothing */
+    cmd_update_discard(&g_c, g_sha); /* nothing to discard: harmless */
+    cmd_update_use(&g_c, g_sha);     /* nothing offered: does nothing */
     expect(content_is(UPD_CXI, "OLDMODULE", 9u), "A with nothing offered changes nothing");
+}
+
+/* S2: the page acts on the file it showed. A use or a discard with other 4 SHA bytes (a newer stage replaced the shown one) does nothing. */
+static void test_use_and_discard_need_the_shown_sha(void)
+{
+    uint8_t wrong[4];
+    world(1);
+    open_basic();
+    put_module();
+    mkimg(IMG, 30u);
+    expect(stage(IMG, g_sha) == 0u && offered(), "S2: staged");
+    memcpy(wrong, g_sha, 4u);
+    wrong[2] ^= 0x01u;
+    cmd_update_use(&g_c, wrong);
+    expect(content_is(UPD_CXI, "OLDMODULE", 9u) && !plat_mem_exists(UPD_CXI ".bak") && plat_mem_exists(UPD_NEW) && offered(),
+           "S2: a USE with the wrong 4 bytes swaps nothing and keeps the offer");
+    cmd_update_discard(&g_c, wrong);
+    expect(plat_mem_exists(UPD_NEW) && offered(), "S2: a DISCARD with the wrong 4 bytes deletes nothing");
+    cmd_update_use(&g_c, g_sha);
+    expect(content_is(UPD_CXI, g_img, IMG), "S2: the right 4 bytes swap");
 }
 
 static void test_use_swaps(void)
@@ -414,7 +434,7 @@ static void test_use_swaps(void)
     plat_mem_put(UPD_CXI ".bak", "ANCIENT", 7u);
     mkimg(IMG, 10u);
     expect(stage(IMG, g_sha) == 0u && offered(), "staged");
-    cmd_update_use(&g_c);
+    cmd_update_use(&g_c, g_sha);
     expect(!offered(), "A: no longer offered");
     expect(content_is(UPD_CXI, g_img, IMG) && !plat_mem_exists(UPD_NEW), "A: the new module is in place, no .new");
     expect(content_is(UPD_CXI ".bak", "OLDMODULE", 9u), "A: the old module is the .bak, the older .bak is gone");
@@ -429,7 +449,7 @@ static void test_use_recheck_fails(void)
     expect(stage(IMG, g_sha) == 0u && offered(), "staged");
     g_img[0x1000] ^= 0xFFu; /* the card changed it after the read-back */
     plat_mem_put(UPD_NEW, g_img, IMG);
-    cmd_update_use(&g_c);
+    cmd_update_use(&g_c, g_sha);
     expect(content_is(UPD_CXI, "OLDMODULE", 9u) && !plat_mem_exists(UPD_CXI ".bak"), "re-read failed: no swap");
     expect(!offered() && !plat_mem_exists(UPD_NEW), "re-read failed: dropped and deleted");
 }
@@ -444,7 +464,7 @@ static void test_use_refused_while_stage_open(void)
     mkimg(IMG, 13u);
     expect(upd_begin(BLK, IMG, g_sha) == 0u, "a second stage opens");
     expect(!offered(), "a stage in progress withdraws the offer");
-    cmd_update_use(&g_c);
+    cmd_update_use(&g_c, g_sha);
     expect(content_is(UPD_CXI, "OLDMODULE", 9u), "A with a stage in progress changes nothing");
 }
 
@@ -461,7 +481,7 @@ static void test_use_cut_every_step(void)
         mkimg(IMG, 14u);
         expect(stage(IMG, g_sha) == 0u && offered(), "cut loop: staged");
         plat_mem_fail_after(n);
-        cmd_update_use(&g_c);
+        cmd_update_use(&g_c, g_sha);
         finished = plat_mem_calls() <= n;
         plat_mem_power_back();
         has_cxi = plat_mem_exists(UPD_CXI);
@@ -502,7 +522,7 @@ static void test_swap_io_error_blocks_new_stage(void)
         mkimg(IMG, 20u);
         expect(stage(IMG, g_sha) == 0u && offered(), "S1: staged");
         plat_mem_fail_after(n);
-        cmd_update_use(&g_c);
+        cmd_update_use(&g_c, g_sha);
         plat_mem_power_back();
         if (g_fs.upd_swap_open) {
             hits++;
@@ -581,6 +601,7 @@ int main(void)
     RUN(test_bad_stage_keeps_old_staged_out);
     RUN(test_drop_mid_stage);
     RUN(test_discard);
+    RUN(test_use_and_discard_need_the_shown_sha);
     RUN(test_use_swaps);
     RUN(test_use_recheck_fails);
     RUN(test_use_refused_while_stage_open);

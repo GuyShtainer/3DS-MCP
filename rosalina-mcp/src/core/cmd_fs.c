@@ -2491,9 +2491,9 @@ static void upd_drop(CmdFs *fs)
     (void)plat_fs_delete(UPD_NEW);
 }
 
-void cmd_update_discard(CmdCtx *c)
+void cmd_update_discard(CmdCtx *c, const uint8_t sha4[4])
 {
-    if (c != NULL && c->fs != NULL && c->fs->upd_ready) {
+    if (c != NULL && c->fs != NULL && c->fs->upd_ready && memcmp(c->fs->upd_sha, sha4, 4u) == 0) {
         upd_drop(c->fs);
     }
 }
@@ -2501,7 +2501,7 @@ void cmd_update_discard(CmdCtx *c)
 /* A: the file is read back once more (a card that changed it since staging, or a card swapped, is caught here), then PLAN 6.2a's swap.
  * The `begin` line comes first; a swap that could not even start writes `cancel`. The staged flag stays until the swap is done, so a
  * press that failed before changing anything can be repeated. */
-void cmd_update_use(CmdCtx *c)
+void cmd_update_use(CmdCtx *c, const uint8_t sha4[4])
 {
     CmdFs *fs;
     CmdPend t;
@@ -2516,7 +2516,7 @@ void cmd_update_use(CmdCtx *c)
     }
     fs = c->fs;
     plat_lock();
-    ready = fs->upd_ready && fs->x.state == XS_IDLE;
+    ready = fs->upd_ready && fs->x.state == XS_IDLE && memcmp(fs->upd_sha, sha4, 4u) == 0; /* S2: the file the page showed */
     size = fs->upd_size;
     memcpy(sha, fs->upd_sha, 32u);
     plat_unlock();
