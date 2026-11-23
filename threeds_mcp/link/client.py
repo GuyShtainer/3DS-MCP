@@ -26,6 +26,7 @@ answered ``ERR``).
 from __future__ import annotations
 
 import hashlib
+import logging
 import select
 import os
 import socket
@@ -41,12 +42,15 @@ from threeds_mcp.link.convert import ConvertError, to_pixels, upright
 from threeds_mcp.link.frames import Frame, FrameError, HelloR, ImageHeader
 from threeds_mcp.screens.image import Pixels
 
+LOG = logging.getLogger(__name__)
+
 DEFAULT_PORT = 4960
 CONNECT_TIMEOUT_S = 3.0
 IO_TIMEOUT_S = 10.0  # the longest the console may be silent in the middle of a reply to a read-only command
 LOST_S = 60.0  # PROTOCOL.md 6.4: no frame of any type for this long on a connection with a command out = lost
 STALL_S = float(frames.PROGRESS_STALL_S)  # one SD or AM call longer than this: close and settle
 POLL_S = 1.0  # settle asks again this often (pending, running job, reconnect)
+RELEASE_POLL_S = 0.25  # how often the read repeats inside that window
 RELEASE_STATUS_S = 2.0  # after NET_RELEASE OK: one STATUS read, this long at most, to see a service the console could not stop (N2)
 PENDING_S = 60.0  # PLAN 9.3: `pending` is asked again for this long, then UNKNOWN
 RECONNECT_S = 30.0  # no reconnect within this long: UNKNOWN
@@ -1409,16 +1413,19 @@ class Link:
         except _Unsettled as exc:
             return _unknown("no_reconnect_in_budget" if self._clipped(op, started) else "no_reconnect", str(exc))
 
-    def _run_neutral_step(self) -> None:
+    def _run_neutral_step(self) -> bool:
         """The neutral step before an input stop the Mac causes: ``DISARM`` of input, ``NET_RELEASE`` and ``REBOOT`` (PLAN 4.3,
         the P12 line). A link built without one skips it here (only an input ``DISARM`` insists, see ``arm``). A failed send
-        must not keep the command from going: the step finishes its wait either way, and the guard's own exits send neutral too."""
+        must not keep a release or a reboot from going: the step finishes its wait either way, and the guard's own exits send neutral too.
+        Returns False when a send failed; an input ``DISARM`` then does not go (fail closed, M5-1 B1 / review N3)."""
         if self._neutral_step is None:
-            return
+            return True
         try:
             self._neutral_step()
-        except OSError:
-            pass
+        except OSError as exc:
+            LOG.warning("the neutral step failed to send: %s", exc)
+            return False
+        return True
 
     def arm(self, bits: int, *, disarm: bool = False) -> Settled:
         """ARM or DISARM (bits 1 input, 2 debugger). ``value`` is the decoded reply: ``((input state, code), (debugger
@@ -1427,7 +1434,8 @@ class Link:
         if disarm and bits & 1:
             if self._neutral_step is None:  # fail closed (M5-1 B1): no input stop without the neutral step; nothing is sent
                 return _refused("no_neutral_step", "DISARM of input was not sent: this link has no neutral step to run before input stops")
-            self._run_neutral_step()  # three neutral packets 20 ms apart and the 50 ms wait, before input stops (PLAN 4.3)
+            if not self._run_neutral_step():  # three neutral packets 20 ms apart and the 50 ms wait, before input stops (PLAN 4.3)
+                return _refused("neutral_failed", "DISARM of input was not sent: the neutral packets before it could not be sent, so input stays on")
         try:
             op_id = self.new_op_id(fresh=True)
             body = frames.encode_arm(op_id, bits)
@@ -1474,27 +1482,39 @@ class Link:
     def _note_still_armed(self, done: Settled) -> Settled:
         """N2 (M5-1 glue review): the console's disarm before a release is refused while the Rosalina menu is open, and the release
         then goes on with link-armed input or the debugger still on (they hold the network, so it is not given back). After an OK,
-        one short STATUS read (no reconnect; the console may already be away, which says nothing) names a service that still reads 2.
+        STATUS is read for up to about 2 s (no reconnect; the console may already be away, which says nothing) and names a service that still reads 2 at the end.
         The result stays OK: the console agreed. Only the message grows."""
         if done.kind is not ResultKind.OK:
             return done
-        saved = self._limit
-        self.close_role(frames.ROLE_CONTROL)  # the console closes the connection that carried the release
-        self.set_limit(self.clock.now() + RELEASE_STATUS_S)
-        try:
-            seen = self.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())
-        finally:
-            self.close_role(frames.ROLE_CONTROL)
-            self.set_limit(saved)
-        if seen.kind is not ResultKind.OK:
-            return done
-        bits = armed_bits(seen.value)  # type: ignore[arg-type]
+        bits = self._release_bits_after_wait()
         if not bits:
             return done
         names = " and ".join(n for n, bit in (("input", 1), ("the debugger", 2)) if bits & bit)
         return replace(done, message=(f"{done.message + '; ' if done.message else ''}{names} still on from the link: the console's stop "
                                       "was refused (the Rosalina menu may be open), so the network may not be given back. Close the menu "
                                       "and stop it with the menu's Stop item. Nothing was stopped for you."))
+
+    def _release_bits_after_wait(self) -> int:
+        """The services STATUS still says are the link's at the end of ``RELEASE_STATUS_S``. The console replies OK first and its
+        worker then disarms and releases, so a read right after the OK may still see 2: it is read again every ``RELEASE_POLL_S``
+        and only a byte that still reads 2 at the end counts (S4). A link that has gone, or a byte that reads 0 at any read, says nothing."""
+        saved = self._limit
+        end = self.clock.now() + RELEASE_STATUS_S
+        bits = 0
+        try:
+            while True:
+                self.close_role(frames.ROLE_CONTROL)  # the console closes the connection that carried the release
+                self.set_limit(end)
+                seen = self.read_only(frames.ROLE_CONTROL, lambda c: c.status_info())
+                if seen.kind is not ResultKind.OK:
+                    return 0  # the console is already away (or never answered): that says nothing
+                bits = armed_bits(seen.value)  # type: ignore[arg-type]
+                if not bits or self.clock.now() + RELEASE_POLL_S >= end:
+                    return bits
+                self.clock.sleep(RELEASE_POLL_S)
+        finally:
+            self.close_role(frames.ROLE_CONTROL)
+            self.set_limit(saved)
 
     def quiet(self, milliseconds: int, budget_s: float | None = None) -> Settled:
         """QUIET: the stream stops and bulk jobs pause for ``milliseconds`` (0 ends it, at most one hour)."""

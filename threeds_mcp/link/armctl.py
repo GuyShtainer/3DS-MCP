@@ -12,27 +12,50 @@ def _read_status(lk: Link) -> Settled:
     return lk.read_only(frames.ROLE_CONTROL, lambda client: client.status_info())
 
 
+def _names(bits: int) -> str:
+    return " and ".join(name for name, bit in (("input", 1), ("the debugger", 2)) if bits & bit)
+
+
+def release_link_armed_bits(lk: Link) -> tuple[Settled | None, int]:
+    """``release_link_armed`` and the ARM bits whose ``DISARM`` was answered OK (0 when nothing was stopped). A caller that refuses
+    for another reason afterwards says what changed with ``after_disarm``."""
+    return _release(lk)
+
+
+def after_disarm(settled: Settled, stopped: int) -> Settled:
+    """A REFUSED that comes after a ``DISARM`` already stopped the link's service is FAILED, naming what was stopped: REFUSED
+    means nothing changed (M5-1 B S5). Every other kind, and a call that stopped nothing, passes through."""
+    if not stopped or settled.kind is not ResultKind.REFUSED:
+        return settled
+    note = f"before that the link's {_names(stopped)} was stopped (DISARM), and it is off now"
+    return Settled(ResultKind.FAILED, settled.code, settled.proof, f"{settled.message}; {note}" if settled.message else note)
+
+
+def _release(lk: Link) -> tuple[Settled | None, int]:
+    seen = _read_status(lk)
+    if seen.kind is not ResultKind.OK:
+        return seen, 0
+    bits = armed_bits(seen.value)  # type: ignore[arg-type]
+    if not bits:
+        return None, 0
+    done = lk.arm(bits, disarm=True)
+    if done.kind is not ResultKind.OK:
+        return done, 0
+    again = _read_status(lk)
+    if again.kind is not ResultKind.OK:
+        return again, bits
+    left = armed_bits(again.value)  # type: ignore[arg-type]
+    if left:
+        return Settled(ResultKind.FAILED, "still_on", "status_byte", f"DISARM was answered but STATUS still says bits {left} are the link's"), bits
+    return None, bits
+
+
 def release_link_armed(lk: Link) -> Settled | None:
     """Bulk jobs disarm first (PLAN 2.5, ruling Q1): ``DISARM`` what bytes 110 and 111 say the link armed (input with the neutral
     step, which ``Link.arm`` runs), then read STATUS again. Returns ``None`` when nothing was the link's or all of it stopped,
     else the ``Settled`` that says why the job must not start (a failed read, a failed or unproven ``DISARM`` which keeps its
     kind, a service still on). A service on by hand (1) is left alone: the caller's own check refuses it as before."""
-    seen = _read_status(lk)
-    if seen.kind is not ResultKind.OK:
-        return seen
-    bits = armed_bits(seen.value)  # type: ignore[arg-type]
-    if not bits:
-        return None
-    done = lk.arm(bits, disarm=True)
-    if done.kind is not ResultKind.OK:
-        return done
-    again = _read_status(lk)
-    if again.kind is not ResultKind.OK:
-        return again
-    left = armed_bits(again.value)  # type: ignore[arg-type]
-    if left:
-        return Settled(ResultKind.FAILED, "still_on", "status_byte", f"DISARM was answered but STATUS still says bits {left} are the link's")
-    return None
+    return _release(lk)[0]
 
 
-__all__ = ["release_link_armed"]
+__all__ = ["after_disarm", "release_link_armed", "release_link_armed_bits"]

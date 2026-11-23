@@ -8,6 +8,7 @@ UNKNOWN. UNKNOWN is never weakened; the gate latches it.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
 from collections.abc import Callable
@@ -17,6 +18,7 @@ import anyio
 
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
+from threeds_mcp.link.armstate import low_memory_notice
 from threeds_mcp.link.detect import CAP_FILES, CAP_GRANTS
 from threeds_mcp.link.neutral import udp_neutral_step
 from threeds_mcp.server.gate import GateSession
@@ -100,11 +102,15 @@ class LinkRunner:
 
     async def run(self, session: GateSession, tool: str, what: str, call: Callable[[link.Link, float], link.Settled], *,
                   decision: RouteDecision | None = None, render_with: Callable[[link.Settled], ToolResult] | None = None,
-                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None) -> ToolResult:
+                  margin_s: float = SETTLE_MARGIN_S, effect: str | None = None, own_budget_s: float | None = None, notices: bool = True) -> ToolResult:
         """Resolve (link only unless ``decision`` is passed), connect, read the grants, run ``call`` and class its ``Settled``.
         ``effect`` (a text) marks the call as state-changing: the gate's effect-pending mark is set in the worker thread once the
         grant list is read (before ``call`` and its wall) and cleared on the async side once the thread has returned, so a gate cut
-        or an exception after that can only end UNKNOWN (PLAN 3.4). A failure of the read-only grant list sends nothing and is not marked."""
+        or an exception after that can only end UNKNOWN (PLAN 3.4). A failure of the read-only grant list sends nothing and is not marked.
+        ``own_budget_s`` gives the call its own time instead of the gate's time left minus ``margin_s`` (the arming step of the gate,
+        which the caller has made room for in the gate's deadline). The first result after a loss carries the arm notice, and a
+        call that ends short of OK with the console low on memory says so and how to fix it (PLAN 4.4, S3); ``notices=False`` for a
+        step whose result is thrown away (it must not use the notice up)."""
         if decision is None:
             decision = await self.decide(tool, link_only=True)
         if decision.refusal is not None or decision.route != "link":
@@ -115,11 +121,13 @@ class LinkRunner:
         if target is None:
             return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
         t0 = time.monotonic()
-        budget_s = max(session.time_left_s() - margin_s, 0.0)  # read here: the worker thread cannot be cut
+        budget_s = own_budget_s if own_budget_s is not None else max(session.time_left_s() - margin_s, 0.0)  # read here: the worker thread cannot be cut
         detection = self.routes.detection
         has_grants = detection is not None and detection.has(CAP_GRANTS)
         if not has_grants:
             self.grants.clear()
+
+        last_status: list[Any] = []
 
         def work() -> link.Settled:
             with self._factory(target) as lk:
@@ -131,6 +139,7 @@ class LinkRunner:
                     session.mark_effect_pending(effect)  # a plain attribute write: from here a frame may go out
                 settled = call(lk, max(budget_s - (time.monotonic() - t0), 0.0))
                 self.routes.note_status(lk.last_status)
+                last_status.append(lk.last_status)
                 return settled
 
         settled = await anyio.to_thread.run_sync(work)  # an exception here leaves a set mark in place: the gate ends it UNKNOWN
@@ -138,7 +147,18 @@ class LinkRunner:
             session.clear_effect_pending()  # the thread returned a verdict; an UNKNOWN verdict is latched by the gate itself
         if settled.kind is link.ResultKind.UNKNOWN or settled.code in LOST_CODES:
             self.routes.mark_lost(f"{what}: the connection was lost")
-        return render_with(settled) if render_with else render(settled, what)
+        result = render_with(settled) if render_with else render(settled, what)
+        return self._with_notices(result, settled, last_status[0] if last_status else None) if notices else result
+
+    def _with_notices(self, result: ToolResult, settled: link.Settled, status: Any) -> ToolResult:
+        """Add to the result's text and data, once: the arm notice of a link that came back with a service still on, and (for a call
+        that did not end OK) the low-memory words with the way out. Nothing about the result's class changes."""
+        notes = [n for n in (self.routes.take_notice(),
+                             low_memory_notice(status) if settled.kind is not link.ResultKind.OK else None) if n]
+        if not notes:
+            return result
+        text = " ".join(notes)
+        return dataclasses.replace(result, text=f"{result.text}. {text}" if result.text else text, data={**result.data, "notice": text})
 
 
 __all__ = ["GrantView", "LinkFactory", "LinkRunner", "default_link_factory", "render"]

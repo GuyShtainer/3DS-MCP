@@ -86,6 +86,7 @@ class ArmOutcome:
 
     kind: str
     text: str = ""
+    started: bool = False  # ``armed`` only: the console's answer says the LINK started the service (state 1), not that it was on already
 
 
 class ArmService(Protocol):
@@ -141,6 +142,8 @@ class GateSession:
         self.settled_reason = ""
         self._gdb_checked = False
         self.input_arm_checked = False  # the link's input ARM step ran once in this call
+        self.debugger_arm_sent = False  # check 7's ARM of the debugger was answered OK in this call: a later refusal is FAILED (S1)
+        self.debugger_started_by_link = False  # ... and the console said the link started it: the launch hook owes the DISARM (S2)
         self.latched = False  # this session already latched (or wrote latch-pending)
         self.latch_seen: str | None = None
         self.latch_error = ""  # why the durable latch could not be written (the in-memory latch holds)
@@ -166,6 +169,22 @@ class GateSession:
         if scope is None:
             return self.budget.deadline_s
         return scope.deadline - anyio.current_time()
+
+    @asynccontextmanager
+    async def extra_time(self, limit_s: float) -> AsyncIterator[None]:
+        """Room in this call's deadline for a step that has its own time (the link's ARM step, B1): the deadline moves out by
+        ``limit_s`` at once and, when the step ends, back by what it did not use, so the tool's own budget is untouched.
+        With no deadline scope (a body called directly) nothing changes."""
+        scope = self._scope
+        if scope is None:
+            yield
+            return
+        started = anyio.current_time()
+        scope.deadline += limit_s
+        try:
+            yield
+        finally:
+            scope.deadline -= max(limit_s - (anyio.current_time() - started), 0.0)
 
     @asynccontextmanager
     async def shielded(self, limit_s: float = SHIELD_LIMIT_S) -> AsyncIterator[anyio.CancelScope]:
@@ -582,7 +601,10 @@ class Gate:
             raise Refused(Reason.DEBUGGER_OFF, "enable the debugger in Rosalina's menu")
         accepted = self.console.calibration.accepted_luma()
         if check.version not in accepted:
-            raise Refused(Reason.LUMA_VERSION, f"Luma {check.version!r}; accepted: {', '.join(accepted)}")
+            text = f"Luma {check.version!r}; accepted: {', '.join(accepted)}"
+            if session is not None and session.debugger_arm_sent:  # the version is part of check 7's proof: an OK ARM was sent before it (S1)
+                raise Failed(Reason.LUMA_VERSION, f"{text}; the debugger the link started is on")
+            raise Refused(Reason.LUMA_VERSION, text)
 
     async def _arm_debugger(self, session: GateSession | None, check: LumaCheck) -> LumaCheck:
         """Check 7 on the link route (PLAN 9.2): port 4000 did not answer, so send ``ARM`` bit 2, then the same proof again. With
@@ -599,6 +621,8 @@ class Gate:
             raise Refused(Reason.DEBUGGER_OFF, f"ARM of the debugger was not sent: {out.text}")
         if out.kind == "failed":
             raise Failed(Reason.LINK_ERROR, f"ARM of the debugger failed: {out.text}")
+        session.debugger_arm_sent = True
+        session.debugger_started_by_link = out.started
         proof = await self.console.gdb.check()
         if not proof.ok:
             raise Failed(Reason.GDB_UNAVAILABLE, f"ARM of the debugger was answered, then the debugger check failed: {proof.error}; the debugger may be on")
@@ -774,12 +798,14 @@ class Gate:
           but a cancelled body cannot prove what it left behind, so it fails closed.
         """
         session = call.session
-        if session is None or not call.body_started:
-            result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)
-        elif session.latched or session.unsettled:
+        if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
+            result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
+        elif session.latched or session.unsettled or session.effect_pending is not None:
             result = self._unknown_cancel(session)
         elif session.played:
             result = self._finish(failed(Reason.CANCELLED, "cancelled; nothing was left half done"), session)
+        elif session.debugger_arm_sent and not call.body_started:  # check 7's ARM was answered OK, then the cancel came
+            result = self._finish(failed(Reason.CANCELLED, "cancelled after the link's ARM turned the debugger on; it is on now"), session)
         else:
             text = "cancelled while the tool ran; it may be half done"
             with anyio.CancelScope(shield=True):

@@ -16,24 +16,13 @@ from __future__ import annotations
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
+from threeds_mcp.link.armstate import started_by_link as _started_by_link
 from threeds_mcp.link.detect import CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
 from threeds_mcp.server.results import Reason, Unknown, ok
 
 DEBUGGER_BIT = 2
-
-
-def _started_by_link(settled: link.Settled) -> bool:
-    """Who started the debugger, from an ARM answer. A console reply: state 1 is the link, 2 already on. A STATUS-byte settle
-    (a lost reply): 2 is the link, 1 by hand (PROTOCOL.md 11)."""
-    value = settled.value
-    if settled.proof == "status_byte":
-        return isinstance(value, tuple) and len(value) == 1 and value[0] == 2
-    try:
-        return value[1][0] == 1  # type: ignore[index]
-    except (TypeError, IndexError):
-        return False
 
 
 def build_link_hooks(runner: LinkRunner) -> LinkHooks:
@@ -50,7 +39,7 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             return got
 
         await runner.run(session, tool, tool, with_box, decision=decision, render_with=lambda _s: ok(""), margin_s=FILE_MARGIN_S,
-                         effect=effect)
+                         effect=effect, notices=False)
         return box[0] if box else None
 
     async def owned(session: GateSession, title_id_hex: str) -> bool:
@@ -66,7 +55,11 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             return False  # no link ARM: the debugger is on by hand, as before
         if got.kind is link.ResultKind.UNKNOWN:
             raise Unknown(Reason.LINK_UNSETTLED, f"ARM of the debugger could not be proven: {got.message or got.code}")
-        return got.kind is link.ResultKind.OK and _started_by_link(got)
+        if got.kind is not link.ResultKind.OK:
+            return False
+        # Check 7 may have started the debugger in this very call (its ARM answered state 1); this ARM then reads "already on", but
+        # the service is still the link's to stop after the kill (S2, PLAN 2.5).
+        return _started_by_link(got) or bool(getattr(session, "debugger_started_by_link", False))
 
     async def disarm(session: GateSession) -> str:
         got = await one(session, "n3ds_kill", CAP_ARM, lambda lk, b: lk.arm(DEBUGGER_BIT, disarm=True), "DISARM the debugger")
