@@ -140,6 +140,17 @@ class Reason(str, Enum):
     LINK_UNSETTLED = "link_unsettled"  # UNKNOWN: a state-changing command's outcome could not be proven (latches)
     # stubs
     NOT_BUILT = "not_built"
+    # kit K1 (catch runs; append-only, KIT-PLAN R11 and §2.0)
+    CATCH_LIVE = "catch_live"  # REFUSED: a catch run is live; end it first (a read of another process, a second launch, a bulk job)
+    CATCH_STOPPED = "catch_stopped"  # REFUSED: the caught app is stopped on a fault; collect it, then end it
+    CATCH_LOST_STOPPED = "catch_lost_stopped"  # UNKNOWN (latches): the debugger connection was lost while the app was stopped
+    CATCH_LOST = "catch_lost"  # FAILED when a reconnect proved the app runs, else UNKNOWN (latches)
+    CATCH_UNREADY = "catch_unready"  # REFUSED: the server has no task group yet (or is shutting down)
+    CATCH_FENCE = "catch_fence"  # REFUSED: a read outside what a catch run may read (R2)
+    CATCH_PACKET = "catch_packet"  # REFUSED: a packet the catch connection never sends (R2.5); nothing was sent
+    CATCH_ATTACH_OLD = "catch_attach_old"  # REFUSED: the process ran before our own start action (R1.9)
+    CATCH_WIRELESS_OFF = "catch_wireless_off"  # REFUSED: crash catch is off while wireless is off (R1.8)
+    NOT_CAUGHT = "not_caught"  # REFUSED: no catch run is live
 
 
 @dataclass(frozen=True)
@@ -172,11 +183,11 @@ class ToolResult:
         return head
 
 
-def _fixed(reason: Reason, text: str) -> str:
-    """``text`` with ``reason``'s fix line appended (imported late: ``fixlines`` imports ``Reason`` from here)."""
+def _fixed(reason: Reason, text: str, kind: ResultClass) -> str:
+    """``text`` with ``reason``'s fix line appended when the line is for ``kind`` (imported late: ``fixlines`` imports ``Reason``)."""
     from threeds_mcp.server.fixlines import with_fix_line
 
-    return with_fix_line(reason, text)
+    return with_fix_line(reason, text, kind)
 
 
 def ok(text: str = "", **data: Any) -> ToolResult:
@@ -186,17 +197,17 @@ def ok(text: str = "", **data: Any) -> ToolResult:
 
 def refused(reason: Reason, text: str = "", latch: str | None = None) -> ToolResult:
     """Build a REFUSED result (nothing was sent); the reason's fix line, if any, ends the text (KIT-PLAN R11)."""
-    return ToolResult(ResultClass.REFUSED, reason, _fixed(reason, text), {}, latch)
+    return ToolResult(ResultClass.REFUSED, reason, _fixed(reason, text, ResultClass.REFUSED), {}, latch)
 
 
 def failed(reason: Reason, text: str = "", latch: str | None = None, **data: Any) -> ToolResult:
     """Build a FAILED result (sent, ended neutral, state known); the reason's fix line, if any, ends the text."""
-    return ToolResult(ResultClass.FAILED, reason, _fixed(reason, text), dict(data), latch)
+    return ToolResult(ResultClass.FAILED, reason, _fixed(reason, text, ResultClass.FAILED), dict(data), latch)
 
 
 def unknown(reason: Reason, text: str = "", latch: str | None = None, **data: Any) -> ToolResult:
-    """Build an UNKNOWN result (sent, state not known; the latch is set)."""
-    return ToolResult(ResultClass.UNKNOWN, reason, text, dict(data), latch)
+    """Build an UNKNOWN result (sent, state not known; the latch is set); the reason's fix line ends the text when it is for UNKNOWN."""
+    return ToolResult(ResultClass.UNKNOWN, reason, _fixed(reason, text, ResultClass.UNKNOWN), dict(data), latch)
 
 
 class Refused(Exception):

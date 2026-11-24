@@ -38,6 +38,7 @@ import anyio.lowlevel
 from threeds_mcp.config import state_dir
 from threeds_mcp.script import ScriptError, Step, validate_script
 from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, read_latch
 from threeds_mcp.server.linkwatch import HEALTH_TOOLS, LinkWatch
@@ -337,6 +338,28 @@ class Gate:
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
+        self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
+        self.recovered_catches: list[str] = []  # the latch texts written at start from stale catch records (for the status line)
+        self.recover_catch_records()
+
+    def recover_catch_records(self) -> None:
+        """Before any tool is served (KIT-PLAN R1.13): for each catch record whose server pid is dead, latch UNKNOWN
+        ``catch_lost_stopped`` (stopped, or any ``Z`` set) or ``catch_lost`` (running) on its console id, keep its armed bits owed
+        for the first ``n3ds_catch_end``/``n3ds_kill`` after the clear, and remove the record. Synchronous: the pending record
+        is written before the first gate check. A record whose server is alive is left alone."""
+        from threeds_mcp.gdb import catchrecord  # noqa: PLC0415 - deferred: the gdb package imports this module through the input tools
+
+        for record in catchrecord.stale_at_start(self.directory):
+            reason = Reason.CATCH_LOST_STOPPED if record.stopped_like else Reason.CATCH_LOST
+            fix = with_fix_line(reason, "", ResultClass.UNKNOWN)
+            text = f"{reason.value}: the server that held this catch ended without closing it. {fix}"
+            self._invalidate_context()
+            self._write_pending(None, text)
+            self._note_run_latch(text)
+            self.recovered_catches.append(text)
+            if record.armed_bits:
+                self.owed_arm_bits[record.console_id] = self.owed_arm_bits.get(record.console_id, 0) | record.armed_bits
+            catchrecord.remove(record.console_id, self.directory)
 
     @property
     def console_id(self) -> str:
