@@ -667,6 +667,7 @@ bool McpMain_LinkRunning(void)
         case MCP_LINK_LISTEN_FAILED:
         case MCP_LINK_READY:
         case MCP_LINK_RELEASED:
+        case MCP_LINK_RADIO_OFF:
             return true;
         default:
             return false;

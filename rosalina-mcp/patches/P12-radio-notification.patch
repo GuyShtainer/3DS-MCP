@@ -1,0 +1,25 @@
+diff --git a/sysmodules/rosalina/source/main.c b/sysmodules/rosalina/source/main.c
+index 3973951..cfaac9d 100644
+--- a/sysmodules/rosalina/source/main.c
++++ b/sysmodules/rosalina/source/main.c
+@@ -251,6 +251,10 @@ static const ServiceManagerServiceEntry services[] = {
+     { NULL },
+ };
+ 
++#ifdef MCP_SELFTEST_RADIO
++void McpPlat_Note206(u32 notificationId); // Rosalina-MCP: NWM's wireless-switch notification, logged by the debug build only
++#endif
++
+ static const ServiceManagerNotificationEntry notifications[] = {
+     { 0x100 ,                       handleTermNotification                  },
+     { PTMNOTIFID_SLEEP_REQUESTED,   handleSleepNotification                 },
+@@ -265,6 +269,9 @@ static const ServiceManagerNotificationEntry notifications[] = {
+     { 0x1000,                       handleNextApplicationDebuggedByForce    },
+     { 0x2000,                       handlePreTermNotification               },
+     { 0x1001,                       PluginLoader__HandleKernelEvent         },
++#ifdef MCP_SELFTEST_RADIO
++    { 0x206,                        McpPlat_Note206                         },
++#endif
+     { 0x000, NULL },
+ };
+ 

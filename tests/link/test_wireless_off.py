@@ -248,6 +248,20 @@ def test_m21_done_io_uses_the_words_of_byte_130_and_busy_the_generic_words(end):
     assert radioreport.BUSY_WORDS in busy.text
 
 
+def test_b1_the_core_backstop_done_0xfe_is_unknown_never_failed():
+    asked = radioreport.Asked(10, bytes(16), 5, 0, 7, 0)
+    st = frames.decode_status(radio_status(end=0, count=7), radio=True)
+    v = radioreport.classify(asked, link.RadioFacts(st, frames.OpState.DONE_ERROR, 0xFE, 40.0))
+    assert v.cls == "UNKNOWN" and v.code == "radio_backstop", v
+    assert radioreport.classify(asked, link.RadioFacts(st, frames.OpState.DONE_ERROR, int(frames.ErrorCode.IO), 40.0)).cls == "FAILED"
+
+
+async def test_b1_a_backstop_done_reaches_the_tool_as_unknown_and_latched(rig):
+    r = rig(FakeRadio(end=0, count=7, op_state=3, op_code=0xFE))
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert "UNKNOWN" in text and text.startswith("LATCH SET") and "FAILED" not in text.split("\n")[0], text
+
+
 def test_the_report_kinds_by_state():
     asked = radioreport.Asked(10, bytes(16), 5, 0, 7, 2)
     ok_status = frames.decode_status(radio_status(end=1, count=8, off_ms=9000), radio=True)
