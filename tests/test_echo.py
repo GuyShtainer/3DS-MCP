@@ -117,6 +117,11 @@ def test_a_press_paired_with_a_far_edge_is_a_pairing_failure():
     assert (verdict.kind, verdict.code) == ("FAILED", "pairing"), verdict
 
 
+async def test_a_load_penalty_over_150_ms_is_over_bound_not_pairing(tmp_path):
+    report, _, _ = await scenario(tmp_path, edges={"load_extra_ms": 200.0})
+    assert (report.kind, report.code) == ("FAILED", "over_bound") and report.added_ms > 150.0, report
+
+
 # 4
 async def test_a_dropped_press_an_extra_edge_and_a_replaced_log(tmp_path):
     lost, _, _ = await scenario(tmp_path, edges={"drop_press": 5})

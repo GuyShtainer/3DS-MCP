@@ -133,7 +133,9 @@ def judge(phases: dict[str, list[Sample]]) -> EchoVerdict:
     verdict = EchoVerdict(FAILED, added_ms=added, drift_ppm=drift, stats=stats, step_ms=step_ms)
     ra, rb = [s.resid_ms for s in phases.get("A", [])], [s.resid_ms for s in phases.get("B", [])]
     allres = ra + rb
-    if any(abs(s.resid_ms) > PAIRING_RESIDUAL_MS for rows in phases.values() for s in rows):
+    # L carries the load penalty in every residual, so L is checked against its own median; A and B against the baseline line
+    med_l = statistics.median(s.resid_ms for s in loaded) if loaded else 0.0
+    if any(abs(s.resid_ms - (med_l if name == "L" else 0.0)) > PAIRING_RESIDUAL_MS for name, rows in phases.items() for s in rows):
         verdict.code, verdict.message = "pairing", "a press and its edge are far apart (a lost press hidden by a stray edge?): run the row again"
     elif not ra or not rb or abs(statistics.median(ra) - statistics.median(rb)) > BASELINE_SHIFT_MS \
             or _pct(allres, 0.9) - _pct(allres, 0.1) > BASELINE_SPREAD_MS:  # fmt: skip
