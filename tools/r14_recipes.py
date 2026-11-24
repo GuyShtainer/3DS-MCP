@@ -99,7 +99,7 @@ def is_rev3(kind, kinds):
     return any(kind.startswith(k[:-1]) if k.endswith("*") else kind == k for k in kinds)
 
 
-def walk(node, kinds_seen, apps, problems):
+def walk(node, kinds_seen, apps, problems, tids):
     if isinstance(node, dict):
         for key, val in node.items():
             if key in STEP_KEYS:
@@ -114,11 +114,13 @@ def walk(node, kinds_seen, apps, problems):
                     apps.append(val)
                 else:
                     problems.append("an 'app' value that is not a string")
+            elif key == "title_id":
+                tids.append(val)
             if isinstance(val, (dict, list)):
-                walk(val, kinds_seen, apps, problems)
+                walk(val, kinds_seen, apps, problems, tids)
     elif isinstance(node, list):
         for item in node:
-            walk(item, kinds_seen, apps, problems)
+            walk(item, kinds_seen, apps, problems, tids)
 
 
 def owned_manifest(app, manifests, own):
@@ -146,8 +148,8 @@ def check_recipes(kinds, own, entries):
         if data is None:
             bad.append(f"{path}: not parseable, so its steps cannot be checked")
             continue
-        seen, apps, problems = [], [], []
-        walk(data, seen, apps, problems)
+        seen, apps, problems, tids = [], [], [], []
+        walk(data, seen, apps, problems, tids)
         if problems:
             bad.append(f"{path}: unknown shape ({problems[0]})")
             continue
@@ -160,6 +162,8 @@ def check_recipes(kinds, own, entries):
             why = "its header app has no tracked manifest of an owned title"
         elif tid is not None and not (isinstance(tid, str) and tid.upper() in own):
             why = "its header title_id is not in tools/own_title_ids.txt"
+        elif any(not (isinstance(t, str) and t.upper() in own) for t in tids):
+            why = "a title_id in it (a step's too) is not in tools/own_title_ids.txt"
         elif any(not owned_manifest(a, manifests, own) for a in apps):
             why = "an app named in it has no tracked manifest of an owned title"
         if why:

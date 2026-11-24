@@ -257,6 +257,7 @@ def _fail_f(repo, mode, body, owner):
     ("step-table", f'app = "demo"\n[step.a]\ndo = "mem_write"\n'),
     ("nested", f'app = "demo"\n[[step]]\ndo = "wait"\n[step.sub]\n[[step.sub.more]]\ndo = "mem_write"\n'),
     ("step-level-foreign-app", f'app = "demo"\n[[step]]\ndo = "mem_write"\napp = "evil"\n'),
+    ("step-level-foreign-title-id", f'app = "demo"\n[[step]]\ndo = "mem_write"\ntitle_id = "{FOREIGN}"\n'),
     ("foreign-header-title-id", f'app = "demo"\ntitle_id = "{FOREIGN}"\n[[step]]\ndo = "mem_write"\n'),
     ("unknown-shape", f'app = "demo"\n[[step]]\ndo = 5\n'),
     ("app-not-a-string", f'app = 7\n[[step]]\ndo = "mem_write"\n'),
@@ -269,7 +270,7 @@ def test_recipe_shapes_that_must_fail(repo, mode, name, body):
     if name == "step-level-foreign-app":
         manifest(repo, "evil", FOREIGN)
     # the header's manifest is ours only where the case is about another field
-    owned_header = name in ("step-level-foreign-app", "foreign-header-title-id", "unknown-shape", "app-not-a-string")
+    owned_header = name in ("step-level-foreign-app", "step-level-foreign-title-id", "foreign-header-title-id", "unknown-shape", "app-not-a-string")
     _fail_f(repo, mode, body, OWN if owned_header else FOREIGN)
 
 
@@ -297,6 +298,23 @@ def test_history_fails_for_an_added_then_deleted_foreign_recipe(repo):
     assert rc == 1 and "R14 f" in out, out
     rc, out = run(repo, "--tree")
     assert rc == 0, out
+
+
+def test_history_fails_for_a_foreign_recipe_on_a_merged_then_deleted_branch(repo):
+    """S1: default history simplification prunes a side branch whose net change to recipes/ is nil."""
+    commit(repo, "base")
+    git(repo, "checkout", "-q", "-b", "side")
+    recipe_repo(repo, FOREIGN)
+    commit(repo, "add on side")
+    git(repo, "rm", "-rq", "recipes")
+    commit(repo, "delete on side")
+    git(repo, "checkout", "-q", "main")
+    put(repo, "data/other.md", "other\n")
+    commit(repo, "main moves")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    git(repo, "branch", "-q", "-D", "side")
+    rc, out = run(repo, "--history")
+    assert rc == 1 and "R14 f" in out, out
 
 
 @pytest.mark.parametrize("mode", MODES)

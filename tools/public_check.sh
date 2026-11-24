@@ -415,7 +415,7 @@ fi
 if [ -s "$kinds" ] && grep -qv '^[[:space:]]*\(#.*\)\{0,1\}$' "$kinds"; then   # (f) only matters once kinds are listed
   if [ "$mode" = history ]; then
     : >"$T/seen_trees"
-    for c in $(git log $REFS --format=%H -- recipes 2>/dev/null); do
+    for c in $(git log $REFS --full-history --format=%H -- recipes 2>/dev/null); do
       tr_id=$(git rev-parse -q --verify "$c:recipes" 2>/dev/null) || continue
       grep -qxF "$tr_id" "$T/seen_trees" && continue
       printf '%s\n' "$tr_id" >>"$T/seen_trees"
