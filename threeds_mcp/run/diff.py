@@ -20,7 +20,7 @@ from typing import Any
 
 import anyio.to_thread
 
-from threeds_mcp.run.evidence import _SAFE, EvidenceRefused, evidence_path
+from threeds_mcp.run.evidence import _SAFE, EvidenceRefused, evidence_path, write_evidence
 from threeds_mcp.run.results import BIN_EDGES_US, MAX_STR, ResultsError, read_regular, read_results
 from threeds_mcp.screens.image import MAX_PNG_BYTES, ImageError, Pixels, decode_png, encode_png
 from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused
@@ -106,7 +106,7 @@ def _save_picture(dir_b: Path, run_a: str, name: str, a: Pixels, b: Pixels) -> t
     key = re.sub(r"[^A-Za-z0-9._-]", "_", name)[:MAX_STR]
     try:
         target = evidence_path(dir_b, "diff", f"{run_a}--{key}.png")
-        target.write_bytes(encode_png(side_by_side(a, b)))
+        write_evidence(target, encode_png(side_by_side(a, b)))
     except (OSError, ImageError, EvidenceRefused) as exc:
         return None, f"picture not saved: {str(exc)[:100]}"
     return str(target), None

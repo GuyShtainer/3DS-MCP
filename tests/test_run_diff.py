@@ -440,3 +440,32 @@ def test_s_k8_1_a_key_with_an_underscore_gets_its_stable_name(tmp_path):
         (folder / f"shot-{stamp}-{counter:03d}_top_right.png").write_bytes(shot)
     names = [s["name"] for s in shots_block(tmp_path / "a")]
     assert names == ["top_right-1"] == [s["name"] for s in shots_block(tmp_path / "b")]
+
+
+def _planted(tmp_path):
+    a = make_run(tmp_path, "a", shot=png(still))
+    b = make_run(tmp_path, "b", shot=png(lambda x, y: (200, 30, 30)))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    return a, b, outside
+
+
+def test_s_k8_2_a_linked_diff_folder_in_run_b_is_refused_and_nothing_outside_changes(tmp_path):
+    a, b, outside = _planted(tmp_path)
+    os.symlink(outside, tmp_path / "b" / "diff")
+    res = diff(tmp_path, a, b)
+    entry = res.data["shots_past_noise"][0]
+    assert res.cls is ResultClass.OK and entry["picture"] is None and "not saved" in entry["note"]
+    assert list(outside.iterdir()) == []
+
+
+def test_s_k8_2_a_linked_picture_file_in_run_b_is_refused_and_the_victim_is_unchanged(tmp_path):
+    a, b, _ = _planted(tmp_path)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    (tmp_path / "b" / "diff").mkdir(mode=0o700)
+    os.symlink(victim, tmp_path / "b" / "diff" / "a--boot.png")
+    res = diff(tmp_path, a, b)
+    entry = res.data["shots_past_noise"][0]
+    assert entry["picture"] is None and "not saved" in entry["note"] and res.data["pictures"] == []
+    assert victim.read_text() == "keep"
