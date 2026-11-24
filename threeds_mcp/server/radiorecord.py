@@ -83,6 +83,10 @@ def read_record(directory: Path) -> Record | None:
                         (None if pre[0] is None else int(pre[0]), None if pre[1] is None else int(pre[1])))
         if not 0 <= record.until - record.written <= LONGEST_OFF_S:
             raise ValueError("the record lasts longer than any off can")
+        if len(record.op_id) != 32 or not all(c in "0123456789abcdefABCDEF" for c in record.op_id):
+            raise ValueError("the op id is not 32 hex digits")
+        if not 0 <= record.boot <= 0xFFFFFFFF or any(b is not None and not 0 <= b <= 0xFF for b in record.pre):
+            raise ValueError("the boot count or a STATUS byte is out of range")
         return record
     except FileNotFoundError:
         return None
@@ -207,7 +211,13 @@ class RadioGate:
         record, target = live
         if self._too_soon(record) or not await self._back(target):
             return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
-        settle = None if self._settle is None else await anyio.to_thread.run_sync(self._settle, record, target, max(min(budget_s, SETTLE_S), 0.0))
+        settle = None
+        if self._settle is not None:
+            try:
+                settle = await anyio.to_thread.run_sync(self._settle, record, target, max(min(budget_s, SETTLE_S), 0.0))
+            except Exception as exc:  # noqa: BLE001 - the gate has four result kinds: an error in the settle is UNKNOWN, latched (S-B)
+                LOG.exception("the radio-off settle raised")
+                settle = Settle("UNKNOWN", "settle_failed", f"the off's outcome could not be settled ({type(exc).__name__})", {})
         if settle is not None and settle.cls == "no_connect":  # the console answered the connect and not the settle: the off stays known
             return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
         if settle is None or settle.cls != "UNKNOWN":  # an UNKNOWN settle's record ends in ``end_record``, after the gate latched (N-2)

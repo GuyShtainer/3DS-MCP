@@ -703,3 +703,27 @@ async def test_s_a_a_set_latch_refuses_before_the_settle_sends_any_frame(rig):
     assert text.startswith("LATCH SET") and "latch_set" in text, text
     assert len(r.console.roles) == roles_before and len(radio.wire) == wire_before  # no AUTH, no STATUS, no OP_QUERY
     assert r.record() is not None  # the settle did not run: the record stays
+
+
+async def test_s_b_a_record_with_a_bad_op_id_is_unreadable_and_the_tool_gets_a_result_kind(rig):
+    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    write(r, time.time() + 600)
+    body = json.loads((r.directory / "radio-off.json").read_text())
+    body["op_id"] = "zz"
+    (r.directory / "radio-off.json").write_text(json.dumps(body))
+    text = await r.text("n3ds_preflight")  # a result kind, not a raised error
+    assert text.startswith("REFUSED") and "unreadable" in text, text
+    assert (r.directory / "radio-off.json.bad").exists()
+
+
+async def test_s_b_an_error_in_the_settle_is_unknown_and_latches(rig, monkeypatch):
+    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    write(r, time.time() + 600)
+
+    def boom(record, target, budget):
+        raise RuntimeError("factory broke")
+
+    monkeypatch.setattr(r.gate.radio, "_settle", boom)
+    text = await r.text("n3ds_preflight")
+    assert text.startswith("LATCH SET") and "settle" in text, text
+    assert r.screen.guard.latch_reason is not None and r.record() is None
