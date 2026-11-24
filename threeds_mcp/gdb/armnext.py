@@ -7,7 +7,7 @@ address or a refusal out; no I/O, no session.
 It is an allow-list. An instruction that is not classed as plain (it goes to the next address) or as one of the unconditional
 immediate branches B, BL and BLX is refused ("refuse when unsure"; the way on is to clear the breakpoint and continue). Anything
 that can write the PC in another way is refused: ``mov pc``, ``ldr pc``, ``pop {.., pc}``, ``bx``/``blx`` register, conditional
-branches, ``cbz``, ``tbb``, ``svc``, an instruction inside an IT block, and a branch to itself.
+branches, ``cbz``, ``tbb``, ``svc``, an instruction inside an IT block, and a branch to itself. ARMv6K has no Thumb-2, so a lone BL/BLX suffix is refused.
 
 Sources: ARM Architecture Reference Manual ARMv7-A/R (DDI 0406C), A5 (the ARM encodings), A6 (the Thumb encodings) and
 A8.8.18 to A8.8.25 (B, BL, BLX). The PC reads as ``pc + 8`` in ARM and ``pc + 4`` in Thumb.
@@ -79,13 +79,28 @@ def _arm(pc: int, raw: bytes) -> Next | Refuse:
     if (w >> 25) & 7 == 0 and (w >> 7) & 1:  # multiplies and the extra load/stores
         if ((w >> 4) & 1 and (w >> 5) & 3 == 0 or (w >> 4) & 1 == 0 and (w >> 23) & 3 == 2) and (w >> 16) & 0xF == 15:
             return Refuse("a multiply with the PC as its destination register")
-    if (w >> 25) & 7 == 3 and (w >> 4) & 1 and (w >> 16) & 0xF == 15:
-        return Refuse("a media instruction with the PC as its destination register")
+    if (w >> 25) & 7 == 3 and (w >> 4) & 1 and (w >> 16) & 0xF == 15 and ((w >> 23) & 3 == 2 or (w >> 20) & 0x1F == 0b11000):
+        return Refuse("a signed multiply, divide or usad8 with the PC as its destination register (Rd is bits 19:16 there)")
+    if _writeback_to_pc(w):
+        return Refuse("a load or store with writeback to the PC (unpredictable)")
     if (w >> 25) & 7 == 0b100 and (w >> 20) & 1 and (w >> 15) & 1:
         return Refuse("a load multiple with the PC in the list (pop {.., pc})")
     if (w >> 25) & 7 == 0 and (w >> 4) & 0xF == 0xD and not (w >> 20) & 1 and (w >> 12) & 0xF == 14:
         return Refuse("ldrd into lr and the PC")
     return Next((pc + 4) & _WORD, False)
+
+
+def _writeback_to_pc(w: int) -> bool:
+    """N4: Rn = PC with writeback (UNPREDICTABLE): post-indexed or ``!`` single and extra load/stores, and ldm/stm with ``!``."""
+    if (w >> 16) & 0xF != 15:
+        return False
+    group = (w >> 25) & 7
+    indexed_writeback = not (w >> 24) & 1 or bool((w >> 21) & 1)
+    if group == 0b100:
+        return bool((w >> 21) & 1)
+    if group == 0b010 or (group == 0b011 and not (w >> 4) & 1):  # ldr/str immediate and register offset (not media)
+        return indexed_writeback
+    return group == 0 and bool((w >> 7) & 1) and bool((w >> 4) & 1) and (w >> 5) & 3 != 0 and indexed_writeback  # ldrh, ldrd ...
 
 
 # ---------------------------------------------------------------------------------------------------- Thumb
@@ -95,11 +110,20 @@ def _thumb(pc: int, cpsr: int, raw: bytes) -> Next | Refuse:
     if len(raw) < 2:
         return Refuse("fewer than 2 bytes of the instruction could be read")
     hw1 = int.from_bytes(raw[:2], "little")
-    if hw1 >> 11 not in (0b11101, 0b11110, 0b11111):
+    top = hw1 >> 11
+    if top not in (0b11101, 0b11110, 0b11111):
         return _thumb16(pc, hw1)
+    # S2: the ARM11 MPCore is ARMv6K and has no Thumb-2. Each half of a BL/BLX pair is a 16-bit instruction of its own, and the
+    # suffix (F800-FFFF for BL, E800-EFFF for BLX) writes the PC from LR. A lone suffix is refused; a prefix (F000-F7FF) is taken
+    # with its suffix as the pair, and refused when no suffix follows.
+    if top != 0b11110:
+        return Refuse("a Thumb branch suffix (the second half of bl or blx), or a Thumb-2 encoding, which this ARMv6K core has none of")
     if len(raw) < 4:
-        return Refuse("fewer than 4 bytes of the 32-bit instruction could be read")
-    return _thumb32(pc, hw1, int.from_bytes(raw[2:4], "little"))
+        return Refuse("fewer than 4 bytes of the bl or blx pair could be read")
+    hw2 = int.from_bytes(raw[2:4], "little")
+    if hw2 >> 11 not in (0b11111, 0b11101):
+        return Refuse("a bl or blx prefix not followed by its suffix")
+    return _thumb_bl(pc, hw1, hw2)
 
 
 def _thumb16(pc: int, hw: int) -> Next | Refuse:
@@ -122,49 +146,15 @@ def _thumb16(pc: int, hw: int) -> Next | Refuse:
     return Next((pc + 2) & _WORD, True)
 
 
-def _thumb32(pc: int, hw1: int, hw2: int) -> Next | Refuse:
-    plain = Next((pc + 4) & _WORD, True)
-    group = hw1 >> 11
-    rd = (hw2 >> 8) & 0xF
-    if group == 0b11110:
-        if hw2 >> 15:  # branches and miscellaneous control
-            if hw2 & 0x1000 == 0 and hw2 >> 14 == 0b10:
-                return Refuse("a conditional branch, msr, mrs or hint")
-            s, j1, j2 = (hw1 >> 10) & 1, (hw2 >> 13) & 1, (hw2 >> 11) & 1
-            i1, i2 = 1 - (j1 ^ s), 1 - (j2 ^ s)
-            if hw2 & 0x1000:  # B.W (T4) and BL (T1)
-                imm = _sext((s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1), 25)
-                return Next((pc + 4 + imm) & _WORD, True)
-            if hw2 & 1:
-                return Refuse("an undefined branch encoding")
-            imm = _sext((s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | (((hw2 >> 1) & 0x3FF) << 2), 25)
-            return Next(((pc + 4) & ~3) + imm & _WORD, False)  # BLX immediate (T2): to ARM, Align(pc+4, 4)
-        return Refuse("the PC as the destination of a data-processing instruction") if rd == 15 else plain
-    if group == 0b11101:
-        if hw1 >> 9 == 0b1110100:
-            if hw1 & 0x40:  # load/store dual, exclusive, table branch
-                if hw1 & 0x10 and (hw2 >> 12 == 15 or rd == 15):
-                    return Refuse("ldrd, ldrex or tbb with the PC as a destination")
-                return plain
-            op = (hw1 >> 7) & 3
-            if op in (0, 3):
-                return Refuse("srs or rfe")
-            if hw1 & 0x10 and hw2 >> 15:
-                return Refuse("a load multiple with the PC in the list (pop.w {.., pc})")
-            return plain
-        if hw1 >> 9 == 0b1110101:
-            return Refuse("the PC as the destination of a data-processing instruction") if rd == 15 else plain
-        return plain  # coprocessor
-    # 0b11111
-    kind = (hw1 >> 9) & 3
-    if kind == 0:  # load and store single data item, memory hints
-        if hw1 & 0x10 and hw2 >> 12 == 15:
-            return Refuse("a load into the PC (ldr pc, or a preload hint)")
-        return plain
-    if kind == 1:  # data processing (register), multiplies
-        if rd == 15:
-            return Refuse("the PC as the destination register")
-        if (hw1 >> 8) & 1 and hw1 & 0x80 and hw2 >> 12 == 15:
-            return Refuse("a long multiply or divide with the PC as a destination")
-        return plain
-    return plain  # coprocessor, advanced SIMD and floating point
+def _thumb_bl(pc: int, hw1: int, hw2: int) -> Next | Refuse:
+    """The BL (suffix 0b11111) or BLX (suffix 0b11101) pair: an unconditional branch with a 23-bit signed offset (the Thumb-2 J1/J2
+    form agrees with it here because both suffix bits J1 and J2 are 1)."""
+    s, j1, j2 = (hw1 >> 10) & 1, (hw2 >> 13) & 1, (hw2 >> 11) & 1
+    i1, i2 = 1 - (j1 ^ s), 1 - (j2 ^ s)
+    if hw2 & 0x1000:  # BL
+        imm = _sext((s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1), 25)
+        return Next((pc + 4 + imm) & _WORD, True)
+    if hw2 & 1:
+        return Refuse("an undefined blx suffix (H = 1)")
+    imm = _sext((s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | (((hw2 >> 1) & 0x3FF) << 2), 25)
+    return Next((((pc + 4) & ~3) + imm) & _WORD, False)  # BLX: to ARM, Align(pc+4, 4)

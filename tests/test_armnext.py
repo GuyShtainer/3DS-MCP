@@ -48,14 +48,13 @@ def test_arm_short_read_refused() -> None:
 
 def test_thumb_width_16_and_32() -> None:
     assert thumb(0xB510) == Next(PC + 2, True)  # push {r4, lr}
-    assert thumb(0xE92D, 0x4FF0) == Next(PC + 4, True)  # push.w {r4-r11, lr}
+    assert thumb(0xF000, 0xF800) == Next(PC + 4, True)  # bl, a prefix and its suffix
     assert thumb(0x2001) == Next(PC + 2, True)  # movs r0, #1
 
 
 def test_thumb_branch_targets() -> None:
     assert thumb(0xF000, 0xF800) == Next(PC + 4, True)  # bl
     assert thumb(0xF000, 0xE800) == Next(PC + 4, False)  # blx: Align(pc+4, 4), ARM
-    assert thumb(0xF000, 0xB800) == Next(PC + 4, True)  # b.w
     assert thumb(0xE001) == Next(PC + 6, True)  # b
 
 
@@ -66,7 +65,8 @@ def test_thumb_blx_aligns_pc() -> None:
 
 @pytest.mark.parametrize(("hw1", "hw2"), [(0xBD10, None), (0x4770, None), (0x4798, None), (0x46F7, None), (0x4487, None), (0xB100, None),
                                           (0xD000, None), (0xDF00, None), (0xBF08, None), (0xF000, 0x8000), (0xF85D, 0xFB04), (0xE8BD, 0x8010),
-                                          (0xE8DF, 0xF000), (0xBE00, None), (0xEA4F, 0x0F00)])
+                                          (0xE8DF, 0xF000), (0xBE00, None), (0xEA4F, 0x0F00),
+                                          (0xF000, 0xB800), (0xF000, 0x0000), (0xF000, 0xE801)])
 def test_thumb_pc_writers_refused(hw1, hw2) -> None:
     assert isinstance(thumb(hw1, hw2), Refuse)
 
@@ -80,9 +80,41 @@ def test_inside_it_block_refused() -> None:
 def test_branch_to_self_refused() -> None:
     assert isinstance(arm(0xEAFFFFFE), Refuse)
     assert isinstance(thumb(0xE7FE), Refuse)
-    assert isinstance(thumb(0xF7FF, 0xBFFE), Refuse)  # b.w .
+    assert isinstance(thumb(0xF7FF, 0xFFFE), Refuse)  # bl . (offset -4)
 
 
 def test_thumb_short_read_refused() -> None:
     assert isinstance(next_after(PC, 0x30, b"\x00"), Refuse)
     assert isinstance(next_after(PC, 0x30, (0xE92D).to_bytes(2, "little")), Refuse)  # 32-bit with 2 bytes left
+
+
+@pytest.mark.parametrize(("hw1", "hw2"), [(0xF800, 0x0000), (0xFA00, 0x1234), (0xFC00, 0x0000), (0xFFFF, 0xFFFF),  # a lone BL suffix (S2)
+                                          (0xE800, 0x0000), (0xEA00, 0x0000), (0xEC00, 0x0000), (0xEFFF, 0x0000),  # a lone BLX suffix
+                                          (0xE92D, 0x4FF0)])  # no Thumb-2 on ARMv6K: push.w is not an instruction here
+def test_thumb_lone_suffix_refused(hw1, hw2) -> None:
+    assert isinstance(thumb(hw1, hw2), Refuse)
+
+
+def test_thumb_blx_suffix_with_h_set_refused() -> None:  # T12: bit 0 of a BLX suffix must be 0
+    assert isinstance(thumb(0xF000, 0xE801), Refuse)
+
+
+def test_thumb_prefix_short_read_refused() -> None:
+    assert isinstance(next_after(PC, 0x30, (0xF000).to_bytes(2, "little")), Refuse)
+
+
+def test_thumb_hi_register_add_to_a_low_register_is_plain() -> None:  # T9b: add r7, r0 (0x4407) writes r7, not the PC
+    assert thumb(0x4407) == Next(PC + 2, True)
+
+
+@pytest.mark.parametrize("word", [0xE00F0190, 0xE0CF0190, 0xE70F0113, 0xE1C0E0D0, 0xE49F0004, 0xE8BF0001, 0xE1FF00B2, 0xE0DF00B2,
+                                  0xE53F0004, 0xE5BF0004])
+def test_arm_more_pc_writers_refused(word) -> None:
+    """A9 mul with Rd = PC; smull-class; A10 smlad with Rd = PC; A12 ldrd lr; N4 writeback with Rn = PC (ldr post-index, ldm !, ldrh ! , ldrh post, ldr ! with a negative offset, ldr !)."""
+    assert isinstance(arm(word), Refuse)
+
+
+@pytest.mark.parametrize("word", [0xE6EF0070, 0xE6BF0F30, 0xE6FF0070, 0xE59F0008, 0xE1DF00B4])
+def test_arm_extend_and_pc_relative_loads_are_plain(word) -> None:
+    """N5: uxtb, rev, uxth (Rn = 1111 means no add) and a PC-relative load without writeback are not PC writers. 0xE1DF00B4 is ldrh r0, [pc, #4]."""
+    assert arm(word) == Next(PC + 4, False)
