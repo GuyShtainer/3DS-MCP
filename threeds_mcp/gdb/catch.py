@@ -43,6 +43,7 @@ from threeds_mcp.gdb.rsp import (
     parse_threads_xml,
     unescape,
 )
+from threeds_mcp.gdb.rsp import _FUNC_RE  # noqa: PLC2701 - the one name pattern of an F request
 from threeds_mcp.gdb.stops import STAYS_STOPPED, WIDENING_KINDS, StopKind, classify
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
@@ -82,6 +83,12 @@ def packet_head(packet: bytes | str) -> str:
     if text[:1] in ("v", "q"):
         return re.split(r"[;:]", text, maxsplit=1)[0]
     return text[:1]
+
+
+def _is_hio_request(packet: bytes) -> bool:
+    """A stop-time ``F`` packet is a request when its name (up to the first comma) is a ``parse_file_io`` function name, so
+    ``Fclose`` and ``Ffstat`` are requests and ``F5`` or ``F-1,9`` are not."""
+    return _FUNC_RE.fullmatch(packet[1:].split(b",", 1)[0].decode("latin-1")) is not None
 
 
 def set_keepalive(sock: socket.socket) -> None:
@@ -319,7 +326,7 @@ class CatchSession:
             with contextlib.suppress(RspError):
                 self.log.add("debug", parse_output(packet))
             return
-        if head == b"F" and packet != b"F" and not re.match(rb"F-?[0-9a-fA-F]", packet):
+        if head == b"F" and _is_hio_request(packet):
             if self._waiter is not None:
                 self._deferred.append(packet)
             else:
