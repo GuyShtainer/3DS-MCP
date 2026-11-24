@@ -240,12 +240,14 @@ class CatchSession:
         self.disarm_owed = False
         self.loss_reported = False  # the loss's one UNKNOWN is its written latch (B1); set when the write failed and a tool raised it
         self.stops_collected = 0
+        self.hangs = 0  # K3: hang reports saved (hang-<n>.json)
         self.started = self.last_used = clock()
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
         self._send_lock = anyio.Lock()
         self._waiter: _Waiter | None = None
         self._interrupt_sent = False
         self._deferred: list[bytes] = []
+        self._interrupt_held = False  # K3: a hang snapshot holds the app on our interrupt, so its stack reads pass the fence
         self._hold_deferred = False  # a read holds the app halted: deferred F requests are served after it resumes it
         self._lost_started = False
         self._unhooks: list[Callable[[], None]] = []
@@ -534,12 +536,41 @@ class CatchSession:
         finally:
             self._hold_deferred = False  # N-K1-4: the reader serves the deferred F requests at its next turn, after the read's own ``c``
 
+    async def snapshot_interrupted(self) -> tuple[Stop, list[dict[str, Any]]] | None:
+        """K3: interrupt the running app, read every thread's registers and stack (R2.2), then continue (the ``c`` follows the read,
+        also when the read failed). ``None`` when the interrupt raced a fault or breakpoint: that stop is handled and stays stopped."""
+        self._hold_deferred = True
+        try:
+            kind, _ = await self.interrupt_and_wait()
+            stop = self.last_stop
+            if kind != "interrupt" or stop is None:
+                return None
+            self._interrupt_held = True
+            try:
+                return stop, await self.read_threads(stop)
+            finally:
+                self._interrupt_held = False
+                if self._still_our_interrupt():
+                    await self.continue_()
+        finally:
+            self._hold_deferred = False
+
+    def hook_frames(self, stop: Stop, threads: list[dict[str, Any]]) -> list[str] | None:
+        """The session's frame hook on ``stop`` and ``threads`` (``None`` when there is no hook); a raising hook gives no frames."""
+        if self._symbolize is None:
+            return None
+        try:
+            return self._symbolize(stop, threads)
+        except Exception as exc:  # noqa: BLE001 - as in collect: a raising hook must not end the call
+            self.log.add("note", f"symbolizing failed: {type(exc).__name__}")
+            return []
+
     def _still_our_interrupt(self) -> bool:
         """True while the session is alive, still running, and the last stop is the interrupt this read made (S5)."""
         return self.ended is None and self.state == "running" and self.kind == "interrupt"
 
     def _fence_stack(self, sp: int, address: int, length: int, mapping_end: int | None) -> None:
-        if self.kind not in WIDENING_KINDS or self.state != "stopped":
+        if self.kind not in WIDENING_KINDS or (self.state != "stopped" and not self._interrupt_held):
             raise Refused(Reason.CATCH_FENCE, "stack reads are open only while the caught app is stopped on a fault, break or interrupt")
         end = address + length
         limit = min(sp + STACK_READ_MAX, mapping_end if mapping_end is not None else sp + STACK_READ_MAX)
@@ -612,6 +643,26 @@ class CatchSession:
         """R2.2 after a fault, ``svcBreak`` or breakpoint: the registers, the thread list, each thread's stack, then the file
         ``<run>/catch/stop-<n>.json`` (raw bytes stay in that local file, R7) and a summary in the log."""
         number = self.stops_collected + 1
+        threads = await self.read_threads(stop)
+        frames: list[str] = []
+        if self._symbolize is not None:
+            try:
+                frames = self._symbolize(stop, threads)
+            except Exception as exc:  # noqa: BLE001 - S4b: a raising hook must not cancel the server's task group; the stop stays recorded
+                self.log.add("note", f"symbolizing the stop failed: {type(exc).__name__}")
+                frames = []
+        self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
+        if self._run_dir is not None:
+            path = self._run_dir / "catch" / f"stop-{number}.json"
+            with contextlib.suppress(OSError):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}), encoding="utf-8")
+        self.stops_collected = number
+        self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}")
+
+    async def read_threads(self, stop: Stop) -> list[dict[str, Any]]:
+        """The registers and the stack above sp of every thread (R2.2); the caller holds the app stopped. Each entry is
+        ``{"id", "registers", "stack" (hex)}`` or carries ``"error"``."""
         threads: list[dict[str, Any]] = []
         try:
             ids = await self._threads()
@@ -640,21 +691,7 @@ class CatchSession:
         if len(ids) > 1 and _THREAD_ID.fullmatch(stop.thread):
             with contextlib.suppress(Unknown, Refused, RspError):
                 await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
-        frames: list[str] = []
-        if self._symbolize is not None:
-            try:
-                frames = self._symbolize(stop, threads)
-            except Exception as exc:  # noqa: BLE001 - S4b: a raising hook must not cancel the server's task group; the stop stays recorded
-                self.log.add("note", f"symbolizing the stop failed: {type(exc).__name__}")
-                frames = []
-        self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
-        if self._run_dir is not None:
-            path = self._run_dir / "catch" / f"stop-{number}.json"
-            with contextlib.suppress(OSError):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps({"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}), encoding="utf-8")
-        self.stops_collected = number
-        self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}")
+        return threads
 
     # -- HIO (R2.3) -------------------------------------------------------------------------------------------------------
     async def _serve_deferred(self) -> None:

@@ -29,8 +29,8 @@ import anyio.lowlevel
 
 from threeds_mcp.appprobe.hush import HushWindows
 from threeds_mcp.appprobe.service import ProbeService
-from threeds_mcp.appprobe.tools import build_probe_tools
-from threeds_mcp.appprobe.transport_files import FilesTransport, RealTime
+from threeds_mcp.appprobe.tools import build_probe_tools, effect_of
+from threeds_mcp.appprobe.transport_files import FilesTransport, ProbeFailed, RealTime
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
 from threeds_mcp.calibration import Calibration, load_calibration
 from threeds_mcp.config import (
@@ -54,6 +54,7 @@ from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
+from threeds_mcp.gdb.hang import HangDeps, SourceFailed, SourceUnavailable
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
@@ -67,6 +68,7 @@ from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.client import default_link_target
 from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.screens import Screens, build_screen_specs
+from threeds_mcp.server.results import Reason, Refused
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
@@ -353,7 +355,7 @@ def build_wiring(
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
-                        radio_off=lambda: off_in_force(where)),
+                        radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens)),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
@@ -370,6 +372,28 @@ def build_wiring(
     ]
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _hang_deps(service: ProbeService, screens: Screens) -> HangDeps:
+    """The hang check's sources (K3): the probe's counters and the top screen's shot. The probe's own refusals mean "no probe here"
+    (nothing was sent); a probe failure after a send is the tool's FAILED. No stream is wired: ``source="stream"`` is refused."""
+
+    async def counters(session: Any, name: str) -> dict[str, Any]:
+        try:
+            service.precheck("counters", name)
+            return await service.counters(name, effect_of(session))
+        except Refused as exc:
+            raise SourceUnavailable(str(exc)) from None
+        except ProbeFailed as exc:
+            raise SourceFailed(exc.reason, exc.text) from None
+
+    async def shot(session: Any) -> bytes:
+        got = await screens.shot(session, "top")
+        if got.status != "ok" or "top" not in got.images:
+            raise SourceFailed(Reason.GDB_UNAVAILABLE, f"the screenshot for the hang check failed: {got.status} {got.note}".strip())
+        return got.images["top"]
+
+    return HangDeps(counters=counters, shot=shot)
 
 
 def _console_host() -> str | None:
