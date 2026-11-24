@@ -19,6 +19,7 @@ import anyio
 
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.catch import CATCH_DEFAULT
+from threeds_mcp.gdb.hang import BUDGET_EXTRA_S, SECONDS_MAX, SECONDS_MIN, SNAPSHOT_RESERVE_S, SOURCES, HangDeps, SourceFailed, SourceUnavailable, format_report, save_report, thread_report, watch
 from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, GdbClient, GdbError, HaltExpired
 from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
@@ -148,7 +149,7 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
 def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
                     link_hooks: LinkHooks | None = None, arming: LaunchArming | None = None,
                     play: Callable[[GateSession, list[dict[str, Any]]], Awaitable[ToolResult]] | None = None,
-                    radio_off: Callable[[], bool] | None = None) -> list[ToolSpec]:
+                    radio_off: Callable[[], bool] | None = None, hang: HangDeps | None = None) -> list[ToolSpec]:
     """The tool specs, bound to ``client`` (which must also be ``console.gdb`` for gate step 7). ``hush_check`` is
     ``ProbeService.check_hush``: ``n3ds_peek`` of a manifest with a ``probe`` is refused PROBE_HUSHED in a hush window (a GDB
     halt is forbidden in a timed window, PLAN P3); the wiring passes it, and without it a probe manifest is refused."""
@@ -385,6 +386,73 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
         return await _mapped(run(), session, client, live.name if live is not None else TEST_APP_NAME)
 
+    def hang_budget(args: Mapping[str, Any]) -> ToolBudget:
+        seconds = args.get("seconds", 10)
+        return ToolBudget.of((seconds if isinstance(seconds, int) and SECONDS_MIN <= seconds <= SECONDS_MAX else SECONDS_MAX) + BUDGET_EXTRA_S)
+
+    async def n3ds_hang_check(session: GateSession, seconds: int = 10, source: str = "auto") -> ToolResult:
+        """Is the caught app hung? Watches it for `seconds` (2 to 120): the probe's frame counter (and the helper's GPU-hang marker) when the app
+        has a probe, else two screenshots compared by what changed on screen (source: auto, shots, stream, probe). Moving: answers "alive". Not moving:
+        interrupts the app, reads every thread's registers and stack, answers "hung" with each thread's pc and symbolized backtrace (a frame's
+        [guessed], [fp] or [lr] mark says how the unwinder found it), saves the full report in the run folder, and lets the app continue. It never kills
+        the app. Needs a live catch run (n3ds_launch catch=true or n3ds_catch_attach); a catch that is already stopped on a fault is read with n3ds_catch_log."""
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or not SECONDS_MIN <= seconds <= SECONDS_MAX or source not in SOURCES:
+            raise Refused(Reason.BAD_ARGUMENT, f"seconds is {SECONDS_MIN} to {SECONDS_MAX}; source is one of {', '.join(SOURCES)}")
+        live = client.catch_session
+        if live is None:
+            raise Refused(Reason.HANG_NOT_CAUGHT, "no catch run in this run of the server")
+        lost = report_loss(live, safe_lines([live.status_line()]))
+        if lost is not None:
+            return lost
+        if live.ended is not None:
+            raise Refused(Reason.HANG_NOT_CAUGHT, f"the catch run has ended ({live.ended.why})")
+        if live.state == "stopped":
+            raise Refused(Reason.CATCH_STOPPED, f"{live.name} is already stopped ({live.kind or 'a stop'}): read it with n3ds_catch_log")
+        if hang is None:
+            raise Refused(Reason.BAD_ARGUMENT, "this server has no probe or screenshot service for the hang check")
+
+        def hushed() -> None:
+            """S1: no halt in a hush window (PLAN P3), as n3ds_peek: checked before the watch and again before the interrupt."""
+            manifest = client.resolve_target(live.name)
+            if hush_check is not None and getattr(manifest, "probe", False):
+                hush_check(manifest)
+
+        async def run() -> ToolResult:
+            hushed()
+            try:
+                verdict = await watch(hang, session, live.name, seconds, source)
+            except SourceUnavailable as exc:
+                raise Refused(Reason.BAD_ARGUMENT, f"source {source} cannot be used: {exc}") from None
+            except SourceFailed as exc:
+                return failed(exc.reason, exc.text)
+            if verdict.alive:
+                extra = {} if verdict.stalls is None else {"gpu_stalls": verdict.stalls}
+                return ok(safe_lines([verdict.text, *verdict.notes]), tags=[Tag.CATCH_ON.value], hung=False, source=verdict.source, **extra)
+            if live.ended is not None or live.state == "stopped":  # the app crashed or ended while we watched: that stop is the news
+                raise Refused(Reason.CATCH_STOPPED, f"{live.name} {'ended' if live.ended is not None else 'stopped'} while the check ran ({live.ended.why if live.ended is not None else live.kind or 'a stop'}): read it with n3ds_catch_log")  # N4
+            hushed()
+            left = getattr(session, "time_left_s", None)
+            if left is not None and left() < SNAPSHOT_RESERVE_S:  # B1: nothing is sent unless the reads and the continue fit in what is left
+                return failed(Reason.DEADLINE, f"the watch used the budget: under {SNAPSHOT_RESERVE_S:.0f} s are left to read the threads, so the app was not interrupted; ask again")
+            taken = await live.snapshot_interrupted()
+            if live.ended is not None:  # B2: a session lost (or ended) mid-snapshot is never an OK "hung"
+                if live.ended.why.startswith("lost"):
+                    raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the threads were read ({live.ended.why})")
+                raise Refused(Reason.CATCH_STOPPED, f"{live.name} ended while the threads were read ({live.ended.why})")
+            if taken is None:
+                raise Refused(Reason.CATCH_STOPPED, f"{live.name} stopped on {live.kind} while the check ran: read it with n3ds_catch_log")
+            stop, threads = taken
+            rows = thread_report(stop, threads, live.hook_frames)
+            live.hangs += 1
+            name = save_report(live._run_dir, live.hangs, verdict, stop, threads, rows)  # noqa: SLF001 - the session's own run folder
+            live.log.add("note", f"hang check: hung ({verdict.source}); {len(rows)} thread(s)")
+            lines = [*format_report(verdict, rows), *verdict.notes]
+            if live._symbolize is None or not any(row.get("frames") for row in rows):  # noqa: SLF001 - N6: no hook, or one still loading or failed
+                lines.append("no symbols for this app (none, still loading, or not loaded): pcs are shown without function names")
+            return ok(safe_lines(lines), tags=[Tag.CATCH_ON.value], hung=True, source=verdict.source, threads=len(rows), file=name)
+
+        return await _mapped(run(), session, client, live.name)
+
     def attach_budget(_args: Mapping[str, Any]) -> ToolBudget:
         rsp = calibration.param("rsp_timeout_s")
         return ToolBudget.of(CATCH_ATTACH_START_S + (LAUNCH_APPEAR_FACTOR + 4) * rsp + (LINK_STEP_S if link_hooks is not None else 0.0))
@@ -433,6 +501,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         ToolSpec("n3ds_catch_log", n3ds_catch_log, Kind.CONSOLE, n3ds_catch_log.__doc__ or "", op_budget(1), needs_gdb=True, reasons=reasons(Reason.NOT_CAUGHT, *LOST)),
         ToolSpec("n3ds_catch_end", n3ds_catch_end, Kind.CONSOLE, n3ds_catch_end.__doc__ or "", op_budget(4), needs_gdb=True,
                  reasons=reasons(Reason.NOT_CAUGHT, Reason.CATCH_STOPPED, *LOST)),
+        ToolSpec("n3ds_hang_check", n3ds_hang_check, Kind.CONSOLE, n3ds_hang_check.__doc__ or "", hang_budget, needs_gdb=True,
+                 reasons=reasons(Reason.HANG_NOT_CAUGHT, Reason.CATCH_STOPPED, Reason.PROBE_HUSHED, Reason.DEADLINE, *LOST)),
         ToolSpec("n3ds_catch_attach", n3ds_catch_attach, Kind.CONSOLE, n3ds_catch_attach.__doc__ or "", attach_budget, needs_gdb=True, requires_flag="gdb_attach",
                  reasons=reasons(Reason.CATCH_ATTACH_OLD, Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.CATCH_WIRELESS_OFF, Reason.CATCH_UNREADY, *LOST)),
     ]  # fmt: skip
