@@ -36,7 +36,7 @@ MAX_STEPS = 256
 MAX_TAGS = 64
 MAX_SPANS = 64
 MAX_REGIONS = 8
-_SHOT_FILE = re.compile(r"shot-.*-(\d+)_([A-Za-z0-9]+)\Z")
+_SHOT_FILE = re.compile(r"shot-.*-(\d+)_([A-Za-z0-9_]+)\Z")
 
 
 @dataclass(frozen=True)

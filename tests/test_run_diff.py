@@ -430,3 +430,13 @@ def test_n2_a_p99_in_the_open_last_bin_says_at_least_50_ms(tmp_path):
     assert "p99 at least 50 ms" in diff(tmp_path, a, b).text
     assert "at least 50 ms" not in diff(tmp_path, b, b).text
 
+
+
+def test_s_k8_1_a_key_with_an_underscore_gets_its_stable_name(tmp_path):
+    shot = png(still)
+    for run, stamp, counter in (("a", "s1", 8), ("b", "s2", 311)):
+        folder = tmp_path / run
+        folder.mkdir()
+        (folder / f"shot-{stamp}-{counter:03d}_top_right.png").write_bytes(shot)
+    names = [s["name"] for s in shots_block(tmp_path / "a")]
+    assert names == ["top_right-1"] == [s["name"] for s in shots_block(tmp_path / "b")]
