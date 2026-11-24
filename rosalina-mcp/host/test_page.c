@@ -92,11 +92,11 @@ static void page_words(void)
     check_word(PG_OFF, 0, 0, 0, 0, "off");
     check_word(PG_STARTING, 0, 0, 0, 0, "starting");
     check_word(PG_WAIT_WIFI, 0, 0, 0, 0, "waiting for Wi-Fi");
-    check_word(PG_LISTEN_FAILED, 0x3BEEFu, 0, 0, 0, "listen failed 0x3BEEF");
+    check_word(PG_LISTEN_FAILED, 0x3BEEFu, 0, 0, 0, "listen failed 0x3beef");
     check_word(PG_READY, 0, 0, 1, 1, "ready, paired, 1 client");
     check_word(PG_READY, 0, 0, 0, 0, "ready, not paired, 0 clients");
     check_word(PG_READY, 0, 0, 3, 1, "ready, paired, 3 clients");
-    check_word(PG_START_FAILED, 0xC8A0u, 0, 0, 0, "paused after a failed start 0xC8A0");
+    check_word(PG_START_FAILED, 0xC8A0u, 0, 0, 0, "paused after a failed start 0xc8a0");
     check_word(PG_PAUSED, 0, 0, 0, 0, "paused after a failed start");
     check_word(PG_SKIPPED, 0, 0, 0, 0, "skipped this boot");
     check_word(PG_INERT, 0, 0, 0, 0, "does not match this Luma");

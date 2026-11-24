@@ -38,13 +38,14 @@ static void w_u(W *w, uint64_t v)
     }
 }
 
+static const char hexd[] = "0123456789abcdef"; /* lowercase: the SHA row and the hex codes share it */
+
 static void w_hex(W *w, uint32_t v)
 {
-    static const char d[] = "0123456789ABCDEF";
     char t[8];
     size_t k = 0;
     do {
-        t[k++] = d[v & 15u];
+        t[k++] = hexd[v & 15u];
         v >>= 4;
     } while (v != 0u && k < sizeof t);
     while (k != 0u) {
@@ -102,7 +103,7 @@ size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *ou
         }
         w_s(&w, ", sha ");
         for (unsigned i = 0; i < 8u; i++) {
-            w_ch(&w, "0123456789abcdef"[(sha4[i >> 1] >> ((i & 1u) ? 0 : 4)) & 15u]);
+            w_ch(&w, hexd[(sha4[i >> 1] >> ((i & 1u) ? 0 : 4)) & 15u]);
         }
     } else if (row == 1) {
         w_s(&w, "A: use at next boot  X: discard");
