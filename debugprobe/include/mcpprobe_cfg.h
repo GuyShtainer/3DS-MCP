@@ -51,12 +51,28 @@
 #ifndef MCPPROBE_STDOUT
 #define MCPPROBE_STDOUT 1 /* 1: mcpprobe_init sends stdout and stderr to the debugger (svcOutputDebugString, lines of 256 bytes at most) */
 #endif
+/* ABI 1.2 (helper v2 overrides and replay, KIT-PLAN 2.K9b). */
+#ifndef MCPPROBE_OVERRIDE
+#define MCPPROBE_OVERRIDE 1 /* 1 = the -Wl,--wrap overrides are compiled (the app's LDFLAGS then need every --wrap of INTEGRATION.md section 5b); 0 = none, cmds 8 and 9 answer "unsupported" */
+#endif
+#ifndef MCPPROBE_SCRIPT_FRAMES
+#define MCPPROBE_SCRIPT_FRAMES 36000 /* the input script buffer holds this many frames (16 bytes each, in .bss); 0 = no script (1-36000) */
+#endif
+#ifndef MCPPROBE_REC_FRAMES
+#define MCPPROBE_REC_FRAMES 3600 /* the recording buffer holds this many frames (16 bytes each, in .bss); 0 = no recording (1-36000) */
+#endif
 #ifndef MCPPROBE_STACK_BYTES
 #define MCPPROBE_STACK_BYTES 16384
 #endif
 
 #if MCPPROBE_IDLE != 0 && MCPPROBE_IDLE != 1
 #error "MCPPROBE_IDLE must be 0 or 1"
+#endif
+#if MCPPROBE_OVERRIDE != 0 && MCPPROBE_OVERRIDE != 1
+#error "MCPPROBE_OVERRIDE must be 0 or 1"
+#endif
+#if MCPPROBE_SCRIPT_FRAMES < 0 || MCPPROBE_SCRIPT_FRAMES > 36000 || MCPPROBE_REC_FRAMES < 0 || MCPPROBE_REC_FRAMES > 36000
+#error "MCPPROBE_SCRIPT_FRAMES and MCPPROBE_REC_FRAMES must be 0-36000"
 #endif
 #if MCPPROBE_GPU_HANG_MS < 50 || MCPPROBE_GPU_HANG_MS > 60000
 #error "MCPPROBE_GPU_HANG_MS must be 50-60000"

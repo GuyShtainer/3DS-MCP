@@ -130,7 +130,7 @@ void mcpprobe_v2_ctr_start(void)
 void mcpprobe_v2_ctr_exit(void)
 {
 	int i;
-	mcpprobe_v2_idle_end(core());
+	mcpprobe_v2_idle_end(core(), svcGetSystemTick());
 	__atomic_store_n(&g_idle_stop, 1, __ATOMIC_RELEASE);
 	for (i = 0; i < IDLE_CORES; i++) {
 		if (g_idle_thread[i] != NULL) {
@@ -154,7 +154,7 @@ void mcpprobe_idle_start(void)
 
 void mcpprobe_idle_stop(void)
 {
-	mcpprobe_v2_idle_end(core());
+	mcpprobe_v2_idle_end(core(), svcGetSystemTick());
 }
 
 void mcpprobe_set_clock(int mode, int l2_on, int core2_claimed)

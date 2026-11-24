@@ -174,6 +174,11 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ifeq ($(MCPPROBE),1)
+# K9b: the input / time overrides (debugprobe/ctr/mcpprobe_override_ctr.c). Every flag needs its __wrap_ definition.
+LDFLAGS	+=	$(foreach s,hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRead hidCircleRead hidAccelRead \
+		hidGyroRead HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time,-Wl,--wrap=$(s))
+endif
 
 LIBS	:= -lctru -lm
 

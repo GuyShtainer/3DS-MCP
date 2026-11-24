@@ -25,6 +25,11 @@ void mcpprobe_v2_ctr_frame_end(void);
 void mcpprobe_v2_ctr_exit(void);
 void mcpprobe_v2_ctr_watch(void);
 
+/* mcpprobe_override_ctr.c (ABI 1.2): the script and recording buffers into the core's params, and the clock the probe itself reads
+   (the time override must not move the probe's own jump detector) */
+void mcpprobe_override_ctr_params(mcpprobe_params *p);
+uint64_t mcpprobe_ctr_wall_ms(void);
+
 /* mcpprobe_stdout.c: stdout and stderr through svcOutputDebugString (MCPPROBE_STDOUT); no-ops when it is 0 */
 void mcpprobe_stdout_install(void);
 void mcpprobe_stdout_flush(void);

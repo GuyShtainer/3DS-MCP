@@ -315,6 +315,7 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	memset(c, 0, sizeof *c);
 	c->p = *p;
 	c->wh = -1;
+	mcpprobe_ovr_init(&c->ovr, p->script_buf, p->script_frames, p->rec_buf, p->rec_frames);
 	good = p->mailbox != NULL && p->mailbox_bytes >= MCPPROBE_HEADER_BYTES && (((uintptr_t)p->mailbox) & 7u) == 0u;
 	if (!good) {
 		return -1;
@@ -880,6 +881,7 @@ uint32_t mcpprobe_core_tick(mcpprobe_core *c)
 			return c->p.poll_ms;
 		}
 	}
+	mcpprobe_i_ovr_tick(c);
 	mcpprobe_i_poll(c);
 	if (c->wait.active) {
 		return c->p.poll_ms < 20u ? c->p.poll_ms : 20u;

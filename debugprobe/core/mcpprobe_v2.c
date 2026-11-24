@@ -70,13 +70,21 @@ void mcpprobe_v2_idle_begin(mcpprobe_core *c, uint64_t now_ticks)
 	for (i = 0; i < 4; i++) {
 		MP_ST(&v2(c)->idle_ticks[i], 0u);
 	}
+	MP_ST(&v2(c)->idle_until_ticks, 0u);
 	MP_ST(&v2(c)->idle_since_ticks, now_ticks >= c->t0_ticks ? now_ticks - c->t0_ticks : 0u);
 	MP_ST(&c->v2.idle_run, 1u);
 }
 
-void mcpprobe_v2_idle_end(mcpprobe_core *c)
+void mcpprobe_v2_idle_end(mcpprobe_core *c, uint64_t now_ticks)
 {
+	uint64_t at;
+	if (!c->ok || MP_LD(&c->v2.idle_run) != 1u) {
+		MP_ST(&c->v2.idle_run, 0u); /* a stop that finds it stopped moves nothing */
+		return;
+	}
 	MP_ST(&c->v2.idle_run, 0u);
+	at = now_ticks >= c->t0_ticks ? now_ticks - c->t0_ticks : 0u;
+	MP_ST(&v2(c)->idle_until_ticks, at == 0u ? 1u : at); /* 0 means "still counting", so a stop at tick 0 writes 1 */
 }
 
 int mcpprobe_v2_idle_running(const mcpprobe_core *c)

@@ -21,10 +21,12 @@ void mcpprobe_v2_idle_acc_init(mcpprobe_core *c, mcpprobe_idle_acc *a, uint64_t 
 void mcpprobe_v2_idle_note(mcpprobe_core *c, int core, mcpprobe_idle_acc *a, uint64_t now, uint64_t gap_max, uint64_t flush_ticks);
 /* Store the local total now (a thread that finds the counting stopped calls it, so the frozen counts are exact). */
 void mcpprobe_v2_idle_flush(mcpprobe_core *c, int core, mcpprobe_idle_acc *a);
-/* Start counting: zero idle_ticks, idle_since_ticks = ticks since the probe started (so one read gives the window: pub uptime
-   minus this), new generation, run flag 1. Stop: run flag 0 (the counts stay readable). */
+/* Start counting: zero idle_ticks and idle_until_ticks, idle_since_ticks = ticks since the probe started (so one read gives the
+   window: pub uptime minus this), new generation, run flag 1. Stop: run flag 0 (the counts stay readable) and, when it was
+   running, idle_until_ticks = now_ticks since the probe started (ABI 1.2: the window's end, 0 while counting; a second stop
+   does not move it). */
 void mcpprobe_v2_idle_begin(mcpprobe_core *c, uint64_t now_ticks);
-void mcpprobe_v2_idle_end(mcpprobe_core *c);
+void mcpprobe_v2_idle_end(mcpprobe_core *c, uint64_t now_ticks);
 int mcpprobe_v2_idle_running(const mcpprobe_core *c);
 /* 1 while an idle thread should spin: the run flag is set and the app is not suspended or asleep. */
 int mcpprobe_v2_idle_active(const mcpprobe_core *c);

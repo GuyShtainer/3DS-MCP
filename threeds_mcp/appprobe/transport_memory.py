@@ -89,12 +89,17 @@ class MemoryTransport:
         return boot, header
 
     async def read_pub(self, target: str) -> Pub:
-        """The ``pub`` snapshot, untorn: exactly one retry on TORN (and on nothing else), then PROBE_TORN."""
+        """The ``pub`` snapshot, untorn: exactly one retry on TORN (and on nothing else), then PROBE_TORN. A copy whose
+        ``step_seq`` is odd (the app is writing the step name) is read once more as well: the same one retry, so the read count
+        does not change; if the second copy is odd too it is returned, and the summary reports the name as None (O7)."""
         boot, header = await self._open(target)
         for attempt in (1, 2):
             raw = await self._span(target, boot, header.pub_off, header.pub_bytes)
             try:
-                return parse_pub(raw, expected_total=header.total_bytes, nonce=header.boot_nonce)
+                pub = parse_pub(raw, expected_total=header.total_bytes, nonce=header.boot_nonce)
+                if attempt == 1 and pub.counters.step_seq is not None and pub.counters.step_seq % 2 == 1:
+                    continue
+                return pub
             except ProbeDecodeError as exc:
                 if exc.reason == REASON_TORN and attempt == 1:
                     continue

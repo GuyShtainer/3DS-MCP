@@ -20,7 +20,7 @@ if TYPE_CHECKING:  # typing only: request.py imports this module, so no runtime 
         nonce: int
 
 ABI_MAJOR = 1
-ABI_MINOR = 1  # the newest minor this module knows; a larger minor is read for known fields only (4.1)
+ABI_MINOR = 2  # the newest minor this module knows; a larger minor is read for known fields only (4.1)
 
 # Reason codes (PLAN 5, result reasons). Strings here; the main loop maps them into ``Reason``.
 REASON_ABI = "PROBE_ABI"  # REFUSED: unknown major, bad magic, a header that disagrees with itself
@@ -283,6 +283,7 @@ class Counters:
     v2_present: int | None = None
     idle_ticks: tuple[int, ...] | None = None  # per core, 4
     idle_since_ticks: int | None = None
+    idle_until_ticks: int | None = None  # ABI 1.2 (K9b): 0 while counting; the stop writes ticks since probe start (0x4F0)
     mem_free: tuple[int, ...] | None = None  # application, system, base
     linear_free: int | None = None
     vram_free: int | None = None
@@ -309,7 +310,8 @@ _V2_OFF = 0x440
 
 # group -> (field names, struct format at an offset); one table drives decode and encode
 _V2_FIELDS = (
-    (V2_IDLE, (("idle_ticks", 0x448, "<4Q", True), ("idle_since_ticks", 0x468, "<Q", False))),
+    (V2_IDLE, (("idle_ticks", 0x448, "<4Q", True), ("idle_since_ticks", 0x468, "<Q", False),
+                ("idle_until_ticks", 0x4F0, "<Q", False))),
     (V2_MEMORY, (("mem_free", 0x470, "<3I", True), ("linear_free", 0x47C, "<I", False),
                  ("heap_high_water", 0x480, "<I", False), ("vram_free", 0x49C, "<I", False))),
     (V2_SOUND, (("ndsp_queued", 0x484, "<I", False), ("ndsp_late", 0x488, "<I", False),
@@ -324,6 +326,7 @@ _V2_FIELDS = (
 )  # fmt: skip
 
 
+_MINOR2_FIELDS = frozenset({"idle_until_ticks"})
 MAX_COUNTERS = 32
 MAX_SPANS = 8
 _CTR_OFF = 0x40
@@ -358,6 +361,8 @@ def parse_counters(data: bytes, minor: int = 0) -> Counters:
             if not present & bit:
                 continue
             for name, off, fmt, many in fields:
+                if name in _MINOR2_FIELDS and minor < 2:
+                    continue  # the bytes are reserved zero in a minor-1 mailbox: absent, not "0 = still counting"
                 vals = struct.unpack_from(fmt, data, off)
                 v2[name] = tuple(vals) if many else vals[0]
         if present & V2_STEPS:

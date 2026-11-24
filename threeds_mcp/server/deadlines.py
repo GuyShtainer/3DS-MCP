@@ -134,6 +134,15 @@ def probe_hush_budget(cal: Any) -> ToolBudget:
     return ToolBudget.of(files_deadline_s(Timing.of(cal), CMD_HUSH))
 
 
+def probe_command_budget(cal: Any, cmd: int, *, upload_bytes: int = 0) -> ToolBudget:
+    """``n3ds_probe_override`` / ``_override_clear`` / ``_script`` / ``_record`` (and the idle sender): the ``hello`` and one
+    small request; a ``script`` adds its ``scr-`` file's upload (put and read-back, in whole 30 s transfers)."""
+    from threeds_mcp.appprobe.service import files_deadline_s  # noqa: PLC0415
+    from threeds_mcp.appprobe.transport_files import Timing  # noqa: PLC0415
+
+    return ToolBudget.of(files_deadline_s(Timing.of(cal), cmd, upload_bytes=upload_bytes))
+
+
 def probe_memory_budget(cal: Any, service: Any, what: str, app: Any) -> ToolBudget:
     """``n3ds_probe_mem``: 10 s + the GDB reads + one boot get (``memory_deadline_s``)."""
     from threeds_mcp.appprobe.tools import memory_deadline_s  # noqa: PLC0415

@@ -540,6 +540,16 @@ int rig_init(rig *r, const rig_opts *o)
 	snprintf(r->bid_src, sizeof r->bid_src, "%s", "0123456789ab+probe");
 	r->p.proc8 = r->proc8_src;
 	r->p.build_id = r->bid_src;
+	if (o->script_frames != 0u) {
+		r->script_buf = calloc(MCPPROBE_SCR_HDR_BYTES + (size_t)MCPPROBE_SCR_FRAME_BYTES * o->script_frames + 1u, 1);
+		r->p.script_buf = r->script_buf;
+		r->p.script_frames = o->script_frames;
+	}
+	if (o->rec_frames != 0u) {
+		r->rec_buf = calloc((size_t)MCPPROBE_SCR_FRAME_BYTES * o->rec_frames, 1);
+		r->p.rec_buf = r->rec_buf;
+		r->p.rec_frames = o->rec_frames;
+	}
 	r->p.nonce_seed = 0x1234u;
 	r->p.build_id_addr = 0x00300000u;
 	r->p.mailbox_addr = 0x00310000u;
@@ -579,6 +589,8 @@ void rig_free(rig *r)
 	free(r->f.log);
 	free(r->mb);
 	free(r->staging);
+	free(r->script_buf);
+	free(r->rec_buf);
 	free(r->g_pix);
 }
 
@@ -646,6 +658,7 @@ void rig_put_req(rig *r, reqspec *s)
 	rq.session = s->session;
 	rq.seq = s->seq;
 	rq.arg = s->arg;
+	memcpy(rq.fields, s->fields, sizeof rq.fields);
 	mcpprobe_req_build(buf, &rq);
 	s->crc_out = rq.crc;
 	if (s->session == r->f.live_session && s->seq > r->f.live_seq) {
