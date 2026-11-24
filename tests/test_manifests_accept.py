@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.guard import FakeGuard
-from tests.fakes.manifests import RECIPES, boot_text, real_elf_path
+from tests.fakes.manifests import RECIPES, boot_text, fresh_real_elf_path
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools
 from threeds_mcp.manifests.accept import ACCEPTED_FILE
 from threeds_mcp.server.facade import ConfirmResult
@@ -212,7 +212,7 @@ async def test_tool_spec_kind_and_results(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------- the real files together
 async def test_real_recipe_and_real_elf_load_and_resolve_together(tmp_path: Path) -> None:
-    elf = real_elf_path()
+    elf = fresh_real_elf_path()
     if elf is None:
         pytest.skip("testapp/0MCPTEST.elf not built here")
     reg = ManifestRegistry(tmp_path / "state", recipes_dir=RECIPES, elf_dirs=[elf.parent])

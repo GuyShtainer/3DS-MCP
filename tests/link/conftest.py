@@ -10,7 +10,6 @@ import pytest
 from tests.link._shared import HOST_DIR, KEY_HEX
 
 
-
 @pytest.fixture(scope="session")
 def fakeconsole(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if shutil.which("make") is None or not any(shutil.which(cc) for cc in ("cc", "clang", "gcc")):

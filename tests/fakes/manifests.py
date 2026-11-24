@@ -53,15 +53,21 @@ def _newest_input_mtime(testapp: Path) -> float:
 
 
 def real_elf_path() -> Path | None:
-    """``testapp/0MCPTEST.elf`` (git-ignored): this checkout's, else the main checkout's next to it; None if absent.
-    Skips the calling test when the ELF is older than the newest file that builds it (a stale ELF; never rebuilt here)."""
+    """``testapp/0MCPTEST.elf`` (git-ignored): this checkout's, else the main checkout's next to it; None if absent."""
     for root in (_REPO, _REPO.parent / "3DS-MCP"):
         candidate = root / "testapp" / "0MCPTEST.elf"
         if candidate.is_file():
-            if candidate.stat().st_mtime < _newest_input_mtime(_REPO / "testapp"):
-                pytest.skip("testapp/0MCPTEST.elf is older than the testapp sources that build it (stale; rebuild on the PC)")
             return candidate
     return None
+
+
+def fresh_real_elf_path() -> Path | None:
+    """Like ``real_elf_path()``, but call it only inside a test: skips when the ELF is older than the newest file that
+    builds it (a stale ELF; never rebuilt here)."""
+    elf = real_elf_path()
+    if elf is not None and elf.stat().st_mtime < _newest_input_mtime(_REPO / "testapp"):
+        pytest.skip("testapp/0MCPTEST.elf is older than the testapp sources that build it (stale; rebuild on the PC)")
+    return elf
 
 
 def make_elf(symbols: dict[str, tuple[int, int]] | None = None, build_id: str = "abc123", *, machine: int = 40,
