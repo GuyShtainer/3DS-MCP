@@ -117,7 +117,7 @@ typedef struct {
 	uint32_t vram_free;             /* 0x49C vramSpaceFree (group memory) */
 	uint32_t gpu_hang_count, gpu_hang_frame;   /* 0x4A0 */
 	uint8_t clock_mode, l2_on, core2_claimed, pad1; /* 0x4A8 clock_mode 0 = 268 MHz, 1 = 804 MHz */
-	uint32_t step_seq;              /* 0x4AC bumped by each mcpprobe_step */
+	uint32_t step_seq;              /* 0x4AC odd while the name is being written */
 	char step_name[MCPPROBE_V2_STEP_NAME];       /* 0x4B0 */
 	uint8_t selftest[MCPPROBE_V2_SELFTESTS];     /* 0x4D0 0 none, 1 pass, 2 fail */
 	uint8_t reserved[0x800 - 0x4F0]; /* 0x4F0 */

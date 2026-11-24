@@ -859,3 +859,13 @@ def test_summary_idle_permille_is_per_core_over_the_window_since_probe_start_s2(
     struct.pack_into("<Q", blk, 0x468, int(1000 * TICKS_PER_MS))
     p = abi.parse_pub(_pub_at_minor(1, bytes(blk), uptime_ms=1000))
     assert summarise_counters(p.counters, p.header, p.pub_uptime_ms)["idle_permille"] is None
+
+
+def test_summary_step_name_is_none_while_step_seq_is_odd_o7() -> None:
+    from threeds_mcp.appprobe.service import summarise_counters
+
+    for seq, expect in ((2, "hello"), (3, None)):
+        blk = bytearray(_v2_block())
+        struct.pack_into("<I", blk, 0x4AC, seq)
+        p = abi.parse_pub(_pub_at_minor(1, bytes(blk)))
+        assert summarise_counters(p.counters, p.header, p.pub_uptime_ms)["step_name"] == expect
