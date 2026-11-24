@@ -307,7 +307,6 @@ def build_link_file_tools(
             return failed(Reason.CRASH_UNDECODABLE, f"{target}: {exc}.{where}", path=target, saved_to=got["saved"] or None)
         frames_found: list[Any] = []
         note: str | None = None
-        refusal: tuple[Reason, str] | None = None
         symbols = crash_symbols(report.title_id) if crash_symbols is not None and report.title_id else None
         if report.processor == 9 or report.title_id is None:
             note = "an ARM9 dump names no process"
@@ -322,8 +321,7 @@ def build_link_file_tools(
                                                   expected_build_id=symbols.expected_build_id, cache_dir=where)
                 frames_found = candidate_frames(report, sym)
             except Refused as exc:
-                refusal = (exc.reason, exc.text)
-                note = exc.text
+                note = f"{exc.reason.value}: {exc.text}"  # the file was read: OK with the registers, never REFUSED
         text = summary(report, frames_found, note)
         body = report_data(report, frames_found, note)
         if (folder := folder_of()) is not None:
@@ -333,8 +331,6 @@ def build_link_file_tools(
                 body["decoded_to"] = str(path)
             except EvidenceRefused:
                 pass  # the run folder is in a git tree: nothing is saved there (R7)
-        if refusal is not None:
-            return refused(refusal[0], f"{text} (raw dump at {got['saved']})" if got["saved"] else text)
         kept = {k: v for k, v in result.data.items() if k not in ("preview", "preview_hex")}  # the decode replaces the raw preview
         return dataclasses.replace(result, text=f"{text}\n{result.text}", data={**kept, **body})
 

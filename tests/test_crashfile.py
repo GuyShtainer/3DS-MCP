@@ -116,11 +116,12 @@ async def test_decode_off_still_returns_the_raw_preview(monkeypatch, tmp_path):
     assert text.startswith("OK: read ") and "crash_undecodable" not in text
 
 
-async def test_decode_with_the_wrong_build_id_is_refused_elf_mismatch(monkeypatch, tmp_path):
+async def test_decode_with_the_wrong_build_id_is_ok_with_the_registers_and_the_reason(monkeypatch, tmp_path):
     rig = crash_rig(monkeypatch, tmp_path, ELF, build_id="another-build")
     rig.world.files[f"/luma/dumps/arm11/{NAME}"] = DUMP
     text = await rig.text("n3ds_crash_get", name=NAME, decode=True)
-    assert text.startswith("REFUSED elf_mismatch") and "build the app again" in text
+    assert text.startswith("OK:") and "no symbols: elf_mismatch:" in text and "another-build" in text
+    assert '"r0": "0x00000000"' in text and '"symbols": "elf_mismatch:' in text
 
 
 async def test_decode_with_an_unknown_build_id_says_so_and_keeps_the_registers(monkeypatch, tmp_path):
