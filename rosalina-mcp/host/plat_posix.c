@@ -78,6 +78,14 @@ PxSock px_listen(unsigned port, unsigned *actual_port)
         return PX_NOSOCK;
     }
     loopback_addr(&a, port);
+#ifndef _WIN32
+    {
+        /* the fake closes its side first in an off, so its connections sit in TIME_WAIT on this port;
+           without SO_REUSEADDR the re-listen fails with EADDRINUSE (Mac). Windows: it means port sharing, so not there. */
+        int one = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    }
+#endif
     if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 4) != 0 ||
         getsockname(s, (struct sockaddr *)&a, &al) != 0) {
         raw_close(s);

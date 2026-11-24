@@ -490,8 +490,9 @@ static void test_radio_switches(const char *bin)
     expect(r.type == PT_OK && r.back && r.boot == 8u && r.b130 == 5u && r.b131 == 0u && r.b132 == 0xFFFFFFFFu, "S6/N2: --radio-reboot-after 3: boot count 8, reason 5, this boot's count 0 and no length");
     radio_run(bin, "--fake-clock 10 --radio-on-fail 1", 10u, &r);
     expect(r.type == PT_OK && r.back && r.b130 == 1u && r.b132 >= 20000u, "S6: --radio-on-fail 1: the first on call fails, the retry brings it back 15 s later: a longer off_ms");
-    g_reconnect_wait_ms = 5000u; /* a 20 s off at --fake-clock 5 takes about 4 to 5 s: the client comes back after it, outside the 50 ms accept window.
-                                  * --idle-s 4: the old rule (idle counted during the off) exits the fake at 4 s, before the off ends; the fix counts from its end. */
+    g_reconnect_wait_ms = 2000u; /* the off is over at once in real time (--fake-clock: plat_sleep_ms only moves the fake clock), so the fake's 4 s idle count starts at once:
+                                  * the client must come back inside it (a Mac with 5000 here found the fake gone) and still outside the 50 ms accept window.
+                                  * --idle-s 4: the old rule (idle counted during the off) exits the fake after 4 s of fake loop waits, before the off ends; the fix counts from its end. */
     radio_run(bin, "--idle-s 4 --fake-clock 5", 20u, &r);
     g_reconnect_wait_ms = 0u;
     expect(r.type == PT_OK && r.back && r.b130 == 1u, "S4: an off longer than --idle-s: the fake is still there when the off ends (idle counts from its end)");
