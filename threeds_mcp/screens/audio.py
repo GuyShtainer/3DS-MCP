@@ -53,6 +53,10 @@ WINDOW_MS = 100
 CLICK_STEP = 0.35 * FULL_SCALE  # a residual above 35 percent of full scale (against the sine's expected next sample, or
 # against the previous sample when the clip has no steady tone: a clean tone's own step can pass it at 16 kHz)
 RAIL = (32767, -32768)  # a sample here is clipped
+HOT = 0.8  # a rail run inside a tone above this fraction of full scale is clipping, not a glitch
+CLICK_REL = 0.35  # with a steady tone a click is a residual above this fraction of the tone's amplitude
+CLICK_MIN = 0.02  # ... and at least this fraction of full scale
+MIN_TONE_SHARE = 0.2  # the Goertzel peak must hold this share of the chunk's energy (a pure tone holds 0.5)
 CLICK_MERGE_MS = 5.0
 LOUD = 0.02 * FULL_SCALE  # a sample above this is "in the tone"
 QUIET = 0.003 * FULL_SCALE  # a sample at or below this is "near silence"
@@ -129,26 +133,42 @@ def is_room_mic(name: str) -> bool:
     return bool(_ROOM.search(name))
 
 
+def unsafe_name(name: str, devices: Sequence[tuple[int, str]]) -> str:
+    """Why ffmpeg's avfoundation would not open exactly the device ``name`` (it cuts the text at a ``:``, reads a leading number
+    as an index, opens the default input for ``default`` and nothing for ``none``, and takes the first device whose name
+    STARTS with the text); empty when the name opens that device."""
+    text = name.lstrip()
+    if ":" in name:
+        return "its name holds a colon, which ffmpeg cuts the name at"
+    if text[:1] in "+-" or text[:1].isdigit():
+        return "its name starts with a sign or a digit, which ffmpeg reads as an index"
+    if text.casefold().startswith(("default", "none")):
+        return 'its name starts with "default" or "none", which ffmpeg treats as a keyword'
+    if any(other != name and other.startswith(name) for _i, other in devices):
+        return "its name is the start of another input's name, and ffmpeg takes the first that starts with it"
+    return ""
+
+
 def pick_device(devices: Sequence[tuple[int, str]], want: str, override: str | None = None) -> tuple[tuple[int, str] | None, str]:
     """``(device, why)``: the device for ``want``, or None and the reason.
 
-    "room" takes the Mac's own microphone. "cable" is an allowlist: a device that is neither a room microphone nor a virtual
-    input; the one named by ``override`` (``THREEDS_MCP_AUDIO_DEVICE``, a name, exact, any case), else the only candidate.
-    Zero or several candidates, or an override that matches nothing usable, give None."""
+    "room" takes the Mac's own microphone. "cable" takes only the device ``THREEDS_MCP_AUDIO_DEVICE`` names (exact, any case):
+    no name list can tell a cable from a headset, a USB microphone or an aggregate device, so there is no fallback. A name
+    that classes as a room microphone or a virtual input, or that ffmpeg would not open exactly, is refused."""
     if want == "room":
         found = next((d for d in devices if _BUILT_IN.search(d[1])), None)
-        return found, "" if found else "ffmpeg lists no built-in microphone"
-    candidates = [d for d in devices if not is_room_mic(d[1]) and not _VIRTUAL.search(d[1])]
-    if override:
-        named = [d for d in candidates if d[1].casefold() == override.strip().casefold()]
-        if len(named) == 1:
-            return named[0], ""
-        return None, "THREEDS_MCP_AUDIO_DEVICE names no usable cable input"
-    if len(candidates) == 1:
-        return candidates[0], ""
-    if not candidates:
-        return None, "ffmpeg lists no audio input that is not a microphone"
-    return None, f"{len(candidates)} inputs could be the cable; set THREEDS_MCP_AUDIO_DEVICE to the cable's name"
+        if found is None:
+            return None, "ffmpeg lists no built-in microphone"
+    else:
+        wanted = (override or "").strip()
+        if not wanted:
+            return None, f"set {ENV_AUDIO_DEVICE} to the cable input's name ({len(devices)} audio inputs listed)"
+        named = [d for d in devices if d[1].casefold() == wanted.casefold() and not is_room_mic(d[1]) and not _VIRTUAL.search(d[1])]
+        if len(named) != 1:
+            return None, f"{ENV_AUDIO_DEVICE} names no usable cable input ({len(devices)} audio inputs listed)"
+        found = named[0]
+    problem = unsafe_name(found[1], devices)
+    return (None, f"the chosen input cannot be opened by name: {problem}") if problem else (found, "")
 
 
 def capture_command(name: str, seconds: float, out: Path) -> list[str]:
@@ -318,22 +338,56 @@ def _frequency(samples: Sequence[int], rate: int, first: int, last: int, gaps: S
         return round(estimate, 1)
     best = max((estimate * (1 + k * 0.01) for k in range(-GOERTZEL_SPAN, GOERTZEL_SPAN + 1)),
                key=lambda f: goertzel_power(chunk, rate, f))
+    energy = sum(v * v for v in chunk)
+    if energy <= 0 or goertzel_power(chunk, rate, best) < MIN_TONE_SHARE * len(chunk) * energy:
+        return None  # noise: the zero crossings are not a tone
     return round(best, 1)
 
 
-def _clicks(x: Sequence[float], raw: Sequence[int], rate: int, freq: float | None) -> list[int]:
+def _rail_mask(raw: Sequence[int]) -> bytearray:
+    """1 for each sample inside a run of two or more rail samples whose neighbours outside the run are hot (above
+    ``HOT`` of full scale): a clipped loud tone, which the clipping count reports. A lone rail sample, or a run in a
+    quieter stretch (a spike or a burst of digital garbage), stays visible to the click check."""
+    mask = bytearray(len(raw))
+    i, n = 0, len(raw)
+    while i < n:
+        if raw[i] not in RAIL:
+            i += 1
+            continue
+        j = i
+        while j < n and raw[j] in RAIL:
+            j += 1
+        before_hot = i == 0 or abs(raw[i - 1]) > HOT * FULL_SCALE
+        after_hot = j == n or abs(raw[j]) > HOT * FULL_SCALE
+        if j - i >= 2 and before_hot and after_hot:
+            mask[i:j] = b"\x01" * (j - i)
+        i = j
+    return mask
+
+
+def _clicks(x: Sequence[float], raw: Sequence[int], rate: int, freq: float | None,
+            edges: tuple[int, int] | None = None) -> list[int]:
     """Indexes of clicks: with a steady tone the residual of the sine recurrence (against its expected next sample), else the
     step from the previous sample. A run of steps closer than ``CLICK_MERGE_MS`` is one click (merged against the last step
-    seen); samples in a clipped run are left to the clipping count."""
+    seen). With a tone the threshold follows its level; the tone's own start and end (``edges``, the first and last loud
+    sample, one merge window each) are not counted; clipped runs are left to the clipping count."""
     merge = max(1, int(rate * CLICK_MERGE_MS / 1000))
     c = 2.0 * math.cos(2.0 * math.pi * freq / rate) if freq else None
+    threshold = CLICK_STEP
+    if c is not None:
+        loud = [v * v for v in x if abs(v) > LOUD]
+        amp = math.sqrt(2.0 * sum(loud) / len(loud)) if loud else 0.0
+        threshold = max(CLICK_REL * amp, CLICK_MIN * FULL_SCALE)
+    masked = _rail_mask(raw)
     found: list[int] = []
     last = -10**9
     for i in range(2 if c is not None else 1, len(x)):
-        if raw[i] in RAIL or raw[i - 1] in RAIL or (c is not None and raw[i - 2] in RAIL):
+        if masked[i] or masked[i - 1] or (c is not None and masked[i - 2]):
+            continue
+        if c is not None and edges is not None and (i <= edges[0] + merge or i >= edges[1] - merge):
             continue
         step = abs(x[i] - c * x[i - 1] + x[i - 2]) if c is not None else abs(x[i] - x[i - 1])
-        if step > CLICK_STEP:
+        if step > threshold:
             if i - last > merge:
                 found.append(i)
             last = i
@@ -365,7 +419,7 @@ def analyse(samples: Sequence[int], rate: int) -> Analysis:
     first, last = loud[0], loud[-1]
     gaps = _gaps(x, rate, first, last)
     freq = _frequency(x, rate, first, last, gaps)
-    found = _clicks(x, samples, rate, freq)
+    found = _clicks(x, samples, rate, freq, (first, last))
     listed = tuple((round(s * 1000 / rate), round(n * 1000 / rate)) for s, n in gaps)
     return Analysis(seconds, rate, db(peak), db(rms), loudness, False, freq, len(found), clipped, zero,
                     tuple(round(i * 1000 / rate) for i in found), listed)
@@ -455,11 +509,11 @@ def build_audio_tools(
     dry" counter of the running helper v2 app (None where nothing can); ``directory`` is the state folder."""
 
     async def n3ds_audio_capture(session: GateSession, seconds: float = 5.0, input: str = "cable") -> ToolResult:  # noqa: A002
-        """Record 1 to 30 s from the Mac's audio input (input="cable": the console's headphone socket plugged into the Mac)
+        """Record 1 to 30 s from the Mac's audio input (input="cable": the console's headphone socket plugged into a Mac audio input named in THREEDS_MCP_AUDIO_DEVICE)
         with ffmpeg and report numbers: peak and RMS in dBFS, a loudness figure per 100 ms, the strongest frequency, clicks and
         gaps (near-silent stretches inside a tone). With a helper v2 build running the ndsp "ran dry" counter is read before
         and after and put beside the gaps. input="room" uses the Mac's own microphone and is REFUSED unless Guy said yes for
-        this sitting; the reply then says "room sound". The clip stays in the run folder; the reply carries numbers only.
+        this run; the reply then says "room sound". The clip stays in the run folder; the reply carries numbers only.
         One capture at a time on the Mac (audio_busy), and it uses one of the two stream slots (stream_busy)."""
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not MIN_SECONDS <= seconds <= MAX_SECONDS:
             return refused(Reason.BAD_ARGUMENT, f"seconds is {MIN_SECONDS:g} to {MAX_SECONDS:g}")
@@ -476,7 +530,7 @@ def build_audio_tools(
         if plat != "darwin":
             return refused(Reason.AUDIO_INPUT_ABSENT, "audio capture is wired for the Mac's avfoundation input only")
         try:
-            out = evidence_path(state / current.folder if current is not None else state / "audio", "audio",
+            out = evidence_path(state / current.folder if current is not None else state, "audio",
                                 f"audio-{_stamp(clock())}.wav")
         except EvidenceRefused as exc:
             return refused(Reason.PATH_POLICY, f"the clip cannot be saved: {exc}")

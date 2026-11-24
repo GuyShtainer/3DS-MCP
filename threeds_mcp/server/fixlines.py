@@ -64,8 +64,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # K8
     Reason.RUN_INCOMPARABLE: ("Run both again with this server (it writes results.json when a run ends), then diff.", frozenset({R})),
     # K14
-    Reason.AUDIO_INPUT_ABSENT: ("Plug the console's headphone socket into the Mac's input, then ask again.", frozenset({R})),
-    Reason.ROOM_MIC_NOT_ALLOWED: ("The room microphone needs Guy's yes for this sitting.", frozenset({R})),
+    Reason.AUDIO_INPUT_ABSENT: ("Plug the console's headphone socket into a Mac audio input, set THREEDS_MCP_AUDIO_DEVICE to that input's name, then ask again.", frozenset({R})),
+    Reason.ROOM_MIC_NOT_ALLOWED: ("The room microphone needs Guy's yes for this run.", frozenset({R})),
     Reason.AUDIO_BUSY: ("Another audio capture holds the Mac's audio input; ask again when it ends.", frozenset({R})),
 }
 

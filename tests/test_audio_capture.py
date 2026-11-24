@@ -51,6 +51,12 @@ def no_real_ffmpeg(monkeypatch):
     monkeypatch.setattr(audio, "subprocess", stub)
 
 
+@pytest.fixture(autouse=True)
+def cable_name(monkeypatch):
+    """HK3-0 sets the variable once; each test that wants it unset deletes it."""
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "USB Audio Device")
+
+
 def sine(seconds=2.0, hz=440.0, amp=0.5, silent_every=0, buf=1600):
     out = []
     for i in range(int(seconds * RATE)):
@@ -132,7 +138,7 @@ async def test_the_cable_capture_runs_the_exact_commands_and_reports_numbers(tmp
     assert capture[0] == audio.capture_command("USB Audio Device", 3.0, out)
     assert capture[0][capture[0].index("-i") + 1] == ":USB Audio Device"  # by name: an index shifts when a device joins
     assert res.data["input_index"] == 1 and "USB Audio" not in res.text
-    assert out.parent == tmp_path / "audio" / "audio" and out.is_file()  # the clip stays in a state folder; the reply has its name only
+    assert out.parent == tmp_path / "audio" and out.is_file()  # the clip stays in a state folder; the reply has its name only
     assert str(tmp_path) not in res.text and res.data["file"] == out.name
 
 
@@ -254,22 +260,38 @@ def test_the_capture_locks_raise_refused_directly(tmp_path):
 
 
 # ---- review fixes ----------------------------------------------------------------------------------------------------
+# generic product names beside the Mac's own microphone, as ffmpeg lists them with the cable not yet plugged in
+WOULD_BE_PICKED = [
+    "WH-1000XM4", "Bose QC35 II", "Galaxy Buds2 Pro", "Jabra Evolve2 65", "Powerbeats Pro", "Blue Snowball", "RODE NT-USB",
+    "AT2020USB+", "Elgato Wave:3", "HyperX QuadCast", "Shure MV7", "Logitech BRIO", "Micr\u00f3fono USB", "Mikrofon USB",
+    "Microfono USB", "USB-Mikrofon", "\u30de\u30a4\u30af USB", "Aggregat-Ger\u00e4t", "Dispositif agr\u00e9g\u00e9",
+    "Dispositivo aggregato", "Background Music", "VB-Cable",
+]
+
+
+@pytest.mark.parametrize("other", WOULD_BE_PICKED)
+async def test_cable_with_no_variable_set_never_picks_whatever_is_left(tmp_path, monkeypatch, other):
+    monkeypatch.delenv(audio.ENV_AUDIO_DEVICE)
+    spec, runner = rig(tmp_path, listing=listing_of("MacBook Pro Microphone", other))
+    res = await call(spec)
+    assert res.reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1 and audio.ENV_AUDIO_DEVICE in res.text
+
+
 @pytest.mark.parametrize("names", [
-    ("MacBook Pro Microphone", "Guy's iPhone Microphone"),  # Continuity phone listed beside the Mac's
-    ("iMac Microphone",), ("Studio Display Microphone",), ("Logitech Webcam C920",), ("AirPods Pro",),
-    ("BlackHole 2ch",), ("Zoom Audio Device",),  # virtual inputs carry other apps' sound
-    ("USB Audio Device", "Scarlett 2i2 USB"),  # two real cables: never the first by luck
+    ("MacBook Pro Microphone", "Guy's iPhone Microphone"), ("iMac Microphone",), ("Studio Display Microphone",),
+    ("Logitech Webcam C920",), ("AirPods Pro",), ("BlackHole 2ch",), ("Zoom Audio Device",),
 ])
-async def test_cable_takes_only_a_certain_cable_and_starts_no_capture_otherwise(tmp_path, names):
+async def test_an_override_naming_a_room_or_virtual_input_is_refused(tmp_path, monkeypatch, names):
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, names[-1])
     spec, runner = rig(tmp_path, listing=listing_of(*names))
     res = await call(spec)
     assert res.reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1
 
 
-async def test_a_phone_mic_beside_one_cable_does_not_confuse_the_pick(tmp_path):
+async def test_a_phone_mic_beside_the_named_cable_does_not_confuse_the_pick(tmp_path):
     spec, runner = rig(tmp_path, listing=listing_of("Guy's iPhone Microphone", "USB Audio Device"))
     res = await call(spec)
-    assert res.cls is ResultClass.OK and runner.commands[1][0][-1].endswith(".wav") and ":USB Audio Device" in runner.commands[1][0]
+    assert res.cls is ResultClass.OK and ":USB Audio Device" in runner.commands[1][0]
 
 
 async def test_the_override_names_the_cable_and_a_stale_one_is_refused(tmp_path, monkeypatch):
@@ -280,9 +302,29 @@ async def test_the_override_names_the_cable_and_a_stale_one_is_refused(tmp_path,
     monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "Gone Device")
     spec, runner = rig(tmp_path / "b", listing=both)
     assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1
-    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "MacBook Pro Microphone")  # an override can never name a room device
-    spec, runner = rig(tmp_path / "c", listing=CABLE)
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "   ")  # blank is unset
+    spec, runner = rig(tmp_path / "c", listing=both)
     assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1
+
+
+@pytest.mark.parametrize(("chosen", "others"), [
+    ("Elgato Wave:3", ()),                     # ffmpeg cuts the name at the colon
+    ("4K Capture Audio", ()),                  # a leading number is an index
+    ("+1 Line In", ()), ("-1 Line In", ()), (" 7 Line In", ()),
+    ("Default Output Cable", ()), ("NONE cable", ()), ("default", ()),   # keywords, any case
+    ("USB Audio", ("USB Audio Microphone",)),  # the first device that starts with the text wins
+])
+async def test_a_name_ffmpeg_would_not_open_exactly_starts_no_capture(tmp_path, monkeypatch, chosen, others):
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, chosen)
+    spec, runner = rig(tmp_path, listing=listing_of(*others, chosen))
+    res = await call(spec)
+    assert res.reason is Reason.AUDIO_INPUT_ABSENT and "cannot be opened by name" in res.text and len(runner.commands) == 1
+
+
+def test_a_prefix_is_judged_case_sensitively_like_strncmp():
+    devices = [(0, "usb audio"), (1, "USB Audio Microphone")]
+    assert audio.unsafe_name("usb audio", devices) == ""
+    assert audio.unsafe_name("USB Audio", devices) != ""  # but it does start the other one
 
 
 def test_a_bracketed_name_keeps_its_own_index():
@@ -386,3 +428,97 @@ def test_an_oversize_wav_is_not_read(tmp_path):
     write_wav(big, [0] * (RATE * 40))
     with pytest.raises(audio.AudioError):
         audio.read_wav(big)
+
+
+def _spiked(positions, value, amp=0.5, width=1):
+    clip = sine(seconds=1.0, hz=440, amp=amp)
+    for p in positions:
+        for k in range(width):
+            clip[p + k] = value
+    return clip
+
+
+SPOTS = [2000, 4000, 6000, 8000, 10000, 12000]
+
+
+def test_full_scale_spikes_on_a_half_tone_are_clicks_not_just_clipping():
+    a = analyse(_spiked(SPOTS, 32767), RATE)
+    assert a.clicks == 6 and a.clipped == 6
+
+
+def test_rail_to_rail_bursts_on_a_half_tone_are_clicks():
+    clip = _spiked(SPOTS, 32767, width=20)
+    for p in SPOTS:
+        clip[p + 10 : p + 20] = [-32768] * 10
+    assert analyse(clip, RATE).clicks == 6
+
+
+@pytest.mark.parametrize("amp", [0.2, 0.05])
+def test_sign_flips_on_a_quiet_tone_are_clicks_above_the_absolute_step(amp):
+    clip = sine(seconds=1.0, hz=440, amp=amp)
+    for spot in SPOTS:
+        peak = max(range(spot, spot + 36), key=lambda i: abs(clip[i]))  # a flip at a crest is the biggest step
+        clip[peak] = -clip[peak]
+    assert analyse(clip, RATE).clicks == 6
+
+
+@pytest.mark.parametrize("amp", [0.2, 0.1])
+def test_clicks_on_a_quiet_tone_are_found_relative_to_its_level(amp):
+    clip = _spiked(SPOTS, int(0.9 * 32767), amp=amp)
+    assert analyse(clip, RATE).clicks == 6
+    assert analyse(sine(seconds=1.0, hz=440, amp=amp), RATE).clicks == 0  # and the clean quiet tone has none
+
+
+@pytest.mark.parametrize(("hz", "amp", "n"), [(1000, 0.95, 16000), (440, 0.5, 15800)])
+def test_a_tones_own_start_and_end_are_not_clicks(hz, amp, n):
+    tone = [int(amp * 32767 * math.sin(2 * math.pi * hz * i / RATE)) for i in range(n)]
+    a = analyse([0] * 4000 + tone + [0] * 4000, RATE)
+    assert a.clicks == 0 and a.frequency_hz is not None
+
+
+def test_white_noise_has_no_steady_frequency():
+    import random
+
+    rng = random.Random(1)
+    a = analyse([int(max(-1, min(1, rng.gauss(0, 0.1))) * 32767) for _ in range(RATE)], RATE)
+    assert a.frequency_hz is None and "no steady frequency" in audio.describe(a, room=False)
+
+
+def test_the_lock_fd_is_closed_when_the_holder_record_cannot_be_written(tmp_path, monkeypatch):
+    opened = []
+    real_open = audio.os.open
+
+    def spy(*a, **k):
+        opened.append(real_open(*a, **k))
+        return opened[-1]
+
+    monkeypatch.setattr(audio.os, "open", spy)
+    monkeypatch.setattr(audio.os, "pwrite", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        audio._try_lock(tmp_path, "x.lock", {"pid": 1})
+    with pytest.raises(OSError):
+        audio.os.fstat(opened[0])  # closed: EBADF
+
+
+def test_a_clip_at_another_rate_is_not_read(tmp_path):
+    path = tmp_path / "slow.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\x00\x00" * 800)
+    with pytest.raises(audio.AudioError, match="rate"):
+        audio.read_wav(path)
+
+
+async def test_with_no_run_open_the_clip_goes_to_one_audio_folder(tmp_path):
+    spec, _ = rig(tmp_path)
+    res = await call(spec)
+    assert (tmp_path / "audio" / res.data["file"]).is_file() and not (tmp_path / "audio" / "audio").exists()
+
+
+def test_the_fix_lines_name_the_variable_and_this_run():
+    from threeds_mcp.server.fixlines import FIX_LINES
+
+    assert audio.ENV_AUDIO_DEVICE in FIX_LINES[Reason.AUDIO_INPUT_ABSENT][0]
+    assert "this run" in FIX_LINES[Reason.ROOM_MIC_NOT_ALLOWED][0]
