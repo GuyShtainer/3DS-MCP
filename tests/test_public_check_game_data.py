@@ -73,10 +73,15 @@ def expect_ok(repo, mode):
     assert rc == 0, (mode, out)
 
 
-def recipe_repo(repo, owner_id, app="demo"):
+def manifest(repo, app, title_id):
+    put(repo, f"recipes/{app}/app.toml", f'title = "X"\ntitle_id = "{title_id}"\n')
+
+
+def recipe_repo(repo, owner_id, app="demo", body=None):
+    """A tracked manifest plus a recipe in K7's real shape (the step key is `do`); the kinds file is a throwaway."""
     put(repo, "tools/r14_kinds.txt", "# throwaway kinds\nmem_write\n")
-    put(repo, f"recipes/{app}/app.toml", f'title = "X"\ntitle_id = "{owner_id}"\n')
-    put(repo, f"recipes/{app}/run.toml", f'app = "{app}"\n[[step]]\nkind = "mem_write"\n')
+    manifest(repo, app, owner_id)
+    put(repo, f"recipes/{app}/run.toml", body or f'app = "{app}"\ntitle_id = "{owner_id}"\n[[step]]\ndo = "mem_write"\n')
 
 
 def test_helper_exists():
@@ -177,12 +182,28 @@ def test_recipe_passes_while_the_kinds_file_is_empty(repo, mode):
     expect_ok(repo, mode)
 
 
+def _local_recipe_repo(repo):
+    put(repo, ".gitignore", "recipes/local/\n")
+    recipe_repo(repo, FOREIGN)  # tracked manifest of a foreign title, recipes/demo/run.toml
+    (repo / "recipes" / "demo" / "run.toml").rename(repo / "recipes" / "demo" / "run.toml.moved")
+    put(repo, "recipes/local/run.toml", (repo / "recipes" / "demo" / "run.toml.moved").read_text())
+    (repo / "recipes" / "demo" / "run.toml.moved").unlink()
+
+
 @pytest.mark.parametrize("mode", MODES)
-def test_recipe_under_recipes_local_is_not_checked(repo, mode):
-    recipe_repo(repo, FOREIGN, app="demo")
-    (repo / "recipes" / "local").mkdir()
-    (repo / "recipes" / "demo").rename(repo / "recipes" / "local" / "demo")
+def test_git_ignored_recipes_local_is_not_checked(repo, mode):
+    _local_recipe_repo(repo)
     expect_ok(repo, mode)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_force_added_recipes_local_is_still_checked(repo, mode):
+    _local_recipe_repo(repo)
+    git(repo, "add", "-A")
+    git(repo, "add", "-f", "recipes/local")
+    git(repo, "commit", "-qm", "c")
+    rc, out = run(repo, mode)
+    assert rc == 1 and "R14 f" in out, (mode, out)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -195,7 +216,8 @@ def test_our_own_fixture_code_list_passes(repo, mode):
 
 @pytest.mark.parametrize("mode", MODES)
 def test_policy_vectors_as_tracked_today_pass(repo, mode):
-    put(repo, "rosalina-mcp/host/policy_vectors.txt", "vector " + "ab" * 150 + "\n")
+    real = SCRIPT.parent.parent / "rosalina-mcp" / "host" / "policy_vectors.txt"
+    put(repo, "rosalina-mcp/host/policy_vectors.txt", real.read_bytes())
     expect_ok(repo, mode)
 
 
@@ -217,3 +239,142 @@ def test_history_fails_when_the_bad_file_was_added_and_deleted(repo):
     # the tree is clean now, so only history sees it
     rc, out = run(repo, "--tree")
     assert rc == 0, out
+
+
+# ---- the review's fixes (KIT-R14-ASBUILT): B1 shapes, S1, S2, S4, N1, N2, N3 ----
+
+def _fail_f(repo, mode, body, owner):
+    recipe_repo(repo, owner, body=body)
+    expect_fail(repo, mode, "f")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name,body", [
+    ("do-foreign-manifest", None),
+    ("finally", f'app = "demo"\n[[step]]\ndo = "wait"\n[[finally]]\ndo = "mem_write"\n'),
+    ("step-and-steps", f'app = "demo"\n[[step]]\ndo = "wait"\n[[steps]]\ndo = "mem_write"\n'),
+    ("kind-and-op", f'app = "demo"\n[[step]]\nkind = "wait"\nop = "mem_write"\n'),
+    ("step-table", f'app = "demo"\n[step.a]\ndo = "mem_write"\n'),
+    ("nested", f'app = "demo"\n[[step]]\ndo = "wait"\n[step.sub]\n[[step.sub.more]]\ndo = "mem_write"\n'),
+    ("step-level-foreign-app", f'app = "demo"\n[[step]]\ndo = "mem_write"\napp = "evil"\n'),
+    ("foreign-header-title-id", f'app = "demo"\ntitle_id = "{FOREIGN}"\n[[step]]\ndo = "mem_write"\n'),
+    ("unknown-shape", f'app = "demo"\n[[step]]\ndo = 5\n'),
+    ("app-not-a-string", f'app = 7\n[[step]]\ndo = "mem_write"\n'),
+])
+def test_recipe_shapes_that_must_fail(repo, mode, name, body):
+    if name == "do-foreign-manifest":
+        recipe_repo(repo, FOREIGN)
+        expect_fail(repo, mode, "f")
+        return
+    if name == "step-level-foreign-app":
+        manifest(repo, "evil", FOREIGN)
+    # the header's manifest is ours only where the case is about another field
+    owned_header = name in ("step-level-foreign-app", "foreign-header-title-id", "unknown-shape", "app-not-a-string")
+    _fail_f(repo, mode, body, OWN if owned_header else FOREIGN)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_recipe_with_only_benign_steps_passes(repo, mode):
+    recipe_repo(repo, OWN, body='app = "demo"\n[[step]]\ndo = "wait"\n[[finally]]\ndo = "close"\n')
+    expect_ok(repo, mode)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_recipe_prefix_kind_and_owned_step_app_pass(repo, mode):
+    put(repo, "tools/r14_kinds.txt", "mem_*\n")
+    manifest(repo, "demo", OWN)
+    manifest(repo, "other", OWN)
+    put(repo, "recipes/demo/run.toml", f'app = "demo"\ntitle_id = "{OWN}"\n[[step]]\ndo = "mem_read"\napp = "other"\n')
+    expect_ok(repo, mode)
+
+
+def test_history_fails_for_an_added_then_deleted_foreign_recipe(repo):
+    recipe_repo(repo, FOREIGN)
+    commit(repo, "add")
+    git(repo, "rm", "-rq", "recipes")
+    commit(repo, "delete")
+    rc, out = run(repo, "--history")
+    assert rc == 1 and "R14 f" in out, out
+    rc, out = run(repo, "--tree")
+    assert rc == 0, out
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_content_line_does_not_excuse_a_long_hex_run_in_a_later_blob(repo, mode):
+    """S1: the excuse is per blob; a changed file loses it."""
+    put(repo, "data/own.md", "small\n")
+    sha = git(repo, "hash-object", "data/own.md").strip()
+    put(repo, "tools/public_allow.txt", f"data/own.md {sha} content\n")
+    put(repo, "data/own.md", "small\n" + "C" * 300 + "\n")
+    expect_fail(repo, mode, "e")
+
+
+SYMBOL_SPELLINGS = {
+    "table": '[symbol.g]\naddress = "0x1"\n',
+    "dotted": 'symbol.g.address = "0x1"\n',
+    "quoted": '["symbol".g]\naddress = "0x1"\n',
+    "inline": 'symbol = { g = { address = "0x1" } }\n',
+}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("spelling", sorted(SYMBOL_SPELLINGS))
+def test_symbol_spellings_for_a_foreign_title_fail(repo, mode, spelling):
+    put(repo, "manifests/g.toml", f'title_id = "{FOREIGN}"\n' + SYMBOL_SPELLINGS[spelling])
+    expect_fail(repo, mode, "d")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_symbols_with_no_title_id_fail(repo, mode):
+    put(repo, "manifests/g.toml", SYMBOL_SPELLINGS["table"])
+    expect_fail(repo, mode, "d")
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("magic", [b"PATCH", b"BPS1", b"UPS1"])
+def test_patch_magic_under_another_name_fails(repo, mode, magic):
+    put(repo, "docs/blob.dat", magic + b"\x00\x01\x02")
+    expect_fail(repo, mode, "b")
+
+
+def test_patch_magic_inside_the_fixture_folder_is_judged_by_its_id(repo):
+    put(repo, f"tests/fixtures/mods/{OWN}/code.ips", b"PATCH\x00EOF")
+    expect_ok(repo, "--tree")
+
+
+@pytest.mark.parametrize("mode", ("--staged", "--tree"))
+def test_a_relative_script_path_from_a_subfolder(repo, mode, tmp_path):
+    """N1: a hand run as `cd docs && ../tools/public_check.sh` found no helper."""
+    import shutil
+    (repo / "tools").mkdir(exist_ok=True)
+    shutil.copy(SCRIPT, repo / "tools" / "public_check.sh")
+    shutil.copy(HELPER, repo / "tools" / "r14_recipes.py")
+    put(repo, "recipes/demo/app.toml", f'title_id = "{OWN}"\n')
+    commit(repo)
+    env = {"PATH": os.environ["PATH"], "THREEDS_MCP_DENYLIST": str(repo / "deny.txt"), "HOME": str(repo)}
+    p = subprocess.run(["bash", "../tools/public_check.sh", mode], cwd=repo / "recipes", capture_output=True,
+                       text=True, env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
+def _helper_without_tomllib(*args):
+    code = ("import sys, runpy; sys.modules['tomllib'] = None; sys.argv = ['h'] + sys.argv[1:]; "
+            f"runpy.run_path({str(HELPER)!r}, run_name='__main__')")
+    return subprocess.run(["python3", "-I", "-c", code, *args], capture_output=True, text=True)
+
+
+def test_python_before_3_11_gives_one_plain_line(tmp_path):
+    kinds, own, lst, toml = (tmp_path / n for n in ("k", "o", "l", "t.toml"))
+    kinds.write_text("mem_write\n")
+    own.write_text(OWN + "\n")
+    toml.write_text('app = "x"\n')
+    lst.write_text(f"recipes/x/run.toml\t{toml}\n")
+    p = _helper_without_tomllib("--recipes", str(kinds), str(own), str(lst))
+    assert p.returncode == 1 and "Python 3.11" in p.stdout and "Traceback" not in p.stderr, (p.stdout, p.stderr)
+    kinds.write_text("")
+    p = _helper_without_tomllib("--recipes", str(kinds), str(own), str(lst))
+    assert p.returncode == 0, (p.stdout, p.stderr)
+    toml.write_text(f'title_id = "{FOREIGN}"\n[symbol.g]\na = 1\n')
+    lst.write_text(f"m.toml\t{toml}\n")
+    p = _helper_without_tomllib("--symbols", str(own), str(lst))
+    assert p.returncode == 1 and "m.toml" in p.stdout, (p.stdout, p.stderr)

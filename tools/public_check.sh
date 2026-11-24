@@ -38,6 +38,7 @@ case "${1:-}" in
   *) echo "usage: $0 [--staged|--tree|--history]" >&2; exit 2 ;;
 esac
 
+here=$(cd "$(dirname "$0")" && pwd) || exit 2   # before the cd: $0 may be relative
 root=$(git rev-parse --show-toplevel) || exit 2
 cd "$root" || exit 2
 git() { command git -c core.quotepath=off "$@"; }
@@ -149,10 +150,10 @@ case "$mode" in
     done < <(git ls-files -s -z) ;;
   tree)
     while IFS= read -r -d '' path; do
-      if [ -L "$path" ]; then add_entry 120000 "" "$path" 0; continue; fi
-      if [ -d "$path" ]; then add_entry 160000 "" "$path" 0; continue; fi
+      if [ -L "$path" ]; then add_entry 120000 - "$path" 0; continue; fi
+      if [ -d "$path" ]; then add_entry 160000 - "$path" 0; continue; fi
       [ -f "$path" ] || continue
-      add_entry 100644 "" "$path" "$(wc -c <"$path" | tr -d ' ')"
+      add_entry 100644 - "$path" "$(wc -c <"$path" | tr -d ' ')"
     done < <(git ls-files -co --exclude-standard -z) ;;
   history)
     : >"$T/pairs"
@@ -225,7 +226,8 @@ while IFS=$'\t' read -r sz sha path; do
   [ "$sz" -gt "$MAX_BYTES" ] 2>/dev/null && needs_allow=1
   printf '%s\n' "$path" | grep -Eq -e "$shot_re" && needs_allow=1
   [ "$needs_allow" -eq 1 ] || continue
-  [ -n "$sha" ] || sha=$(git hash-object -- "$path" 2>/dev/null)
+  # tree mode writes "-" for the sha (an empty field would collapse in read: tab is IFS whitespace)
+  if [ -z "$sha" ] || [ "$sha" = - ]; then sha=$(git hash-object -- "$path" 2>/dev/null); fi
   grep -qxF -e "$path $sha" "$T/allow" && continue
   printf '%s\n' "$path" | grep -Eiq -e "$banned_ext" && report "file of a banned type (original art only, via tools/public_allow.txt '<path> <git hash-object sha>'): $path"
   [ "$sz" -gt "$MAX_BYTES" ] 2>/dev/null && report "file over 512 KB ($sz bytes; needs a tools/public_allow.txt entry): $path"
@@ -348,7 +350,7 @@ esac
 
 # ---- 8. game data (R14): no code lists, patches, memory maps or dumps of a title we did not make ----
 # The marker "public-check: allow" does not excuse (a)-(d) or (f); only a "content" line in public_allow.txt
-# (our own data) excuses a blob, and (e) also takes plain path lines. Hits are listed as file:line, never content.
+# (our own data) excuses a blob, per blob. Hits are listed as file:line, never content.
 FIXD='^tests/fixtures/(codes|mods)/'
 fcat() { case "$mode" in tree) cat -- "$1" 2>/dev/null ;; *) git cat-file blob "$2" 2>/dev/null ;; esac; }
 case "$mode" in
@@ -356,15 +358,12 @@ case "$mode" in
   tree) cat tools/own_title_ids.txt 2>/dev/null ;;
   history) git show HEAD:tools/own_title_ids.txt 2>/dev/null ;;
 esac | sed -n 's/^[[:space:]]*\([0-9A-Fa-f]\{16\}\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p' | tr 'a-f' 'A-F' >"$T/own"
-# tab-split with an empty sha would collapse in read (tab is IFS whitespace): mark it "-"
-awk -F'\t' 'BEGIN { OFS = "\t" } { if ($2 == "") $2 = "-"; print }' "$T/files" >"$T/files8"
 own_has() { grep -qxF -e "$(printf '%s' "$1" | tr 'a-f' 'A-F')" "$T/own"; }
 # (a) a code line (Luma's cheat format) anywhere outside tests/fixtures/codes/
 out=$(scan -E '^[[:space:]]*[0-9A-Fa-f]{8} [0-9A-Fa-f]{8}[[:space:]]*$' '' 2 '^tests/fixtures/codes/' | sort -u)
 [ -n "$out" ] && report "game data (R14 a): a code line (XXXXXXXX YYYYYYYY shape) outside tests/fixtures/codes/ at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
-# (e) a run of 256+ hex digits on one line (a pasted dump), outside our own vectors and path-allowed files
-sed -e 's/[[:space:]]*content$//' -e 's/ [0-9a-f]\{40\}$//' "$T/allow" >"$T/e_paths"
-echo 'rosalina-mcp/host/policy_vectors.txt' >>"$T/e_paths"
+# (e) a run of 256+ hex digits on one line (a pasted dump), outside our own vectors (a path excuse; any other blob needs its own "content" line)
+echo 'rosalina-mcp/host/policy_vectors.txt' >"$T/e_paths"
 out=$(scan -E '([0-9A-Fa-f]{128}){2}' '' 2 '' "$T/e_paths" | sort -u)
 [ -n "$out" ] && report "game data (R14 e): a run of 256 or more hex digits on one line at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
 # (b) cheats.txt, <16 hex>.txt, *.ips *.bps *.ups by file name, outside the two fixture folders;
@@ -386,28 +385,51 @@ while IFS=$'\t' read -r _ sha path; do
   for i in $ids; do found=1; own_has "$i" || okid=0; done
   if [ "$found" -eq 0 ]; then report "game data (R14 c): fixture with no title id (name, parent folder or '# title <id>' first line): $path"
   elif [ "$okid" -eq 0 ]; then report "game data (R14 c): fixture whose title id is not in tools/own_title_ids.txt: $path"; fi
-done <"$T/files8"
-# (d) a tracked manifest with a [symbol.*] table for a title that is not ours
-while IFS=$'\t' read -r _ sha path; do
-  case "$path" in *.toml) ;; *) continue ;; esac
-  fcat "$path" "$sha" >"$T/toml"
-  grep -Eq '^[[:space:]]*\[+[[:space:]]*symbol[[:space:]]*[].]' "$T/toml" || continue
-  okid=0
-  for i in $(sed -n 's/^[[:space:]]*title_id[[:space:]]*=[[:space:]]*"\([0-9A-Fa-f]\{16\}\)".*$/\1/p' "$T/toml"); do
-    okid=1; own_has "$i" || { okid=0; break; }
-  done
-  [ "$okid" -eq 1 ] || report "game data (R14 d): a manifest with a [symbol.*] table for a title not in tools/own_title_ids.txt: $path"
-done <"$T/files8"
-# (f) a tracked recipe with a rev3 step kind for a title that is not ours (TOML needs python3; history checks HEAD's tree)
+done <"$T/files"
+# (N3) a patch file renamed: line 1 of any file outside the two fixture folders starts like an IPS, BPS or UPS file
+out=$(scan -E '^(PATCH|BPS1|UPS1)' '' 2 "$FIXD" | grep ':1$' | sort -u)
+[ -n "$out" ] && report "game data (R14 b): a file that starts like an IPS/BPS/UPS patch (keep it local) at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+# (d) a tracked manifest with a symbol table for a title that is not ours, and (f) a tracked recipe with a rev3 step
+# kind for a title that is not ours. TOML is read by tools/r14_recipes.py, which gets the files git sees as a list
+# of "<path> TAB <content file>"; history lists every *.toml blob ever added, and (f) also each distinct recipes/ tree.
+mkdir -p "$T/b"
+blobfile() { [ -f "$T/b/$1" ] || git cat-file blob "$1" >"$T/b/$1" 2>/dev/null; printf '%s' "$T/b/$1"; }
+: >"$T/dlist"
 case "$mode" in
-  tree) mat=$root ;;
-  staged) mat=$T/mat; mkdir -p "$mat"; git checkout-index -a --prefix="$mat/" 2>/dev/null ;;
-  history) mat=$T/mat; mkdir -p "$mat"; git archive HEAD 2>/dev/null | tar -x -C "$mat" 2>/dev/null ;;
+  tree) git ls-files -co --exclude-standard -z -- '*.toml' | while IFS= read -r -d '' f; do [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\t%s\n' "$f" "$f"; done >"$T/dlist" ;;
+  staged) git ls-files -s -z -- '*.toml' | while IFS= read -r -d '' rec; do
+            sha=$(printf '%s' "${rec%%$'\t'*}" | awk '{print $2}'); printf '%s\t%s\n' "${rec#*$'\t'}" "$(blobfile "$sha")"; done >"$T/dlist" ;;
+  history) while IFS=$'\t' read -r _ sha path; do
+             case "$path" in *.toml) printf '%s\t%s\n' "$path" "$(blobfile "$sha")" ;; esac; done <"$T/files" >"$T/dlist" ;;
 esac
-kinds=$mat/tools/r14_kinds.txt; [ -f "$kinds" ] || { : >"$T/kinds"; kinds=$T/kinds; }
-if [ -d "$mat/recipes" ]; then
-  out=$(python3 -I "$(dirname "$0")/r14_recipes.py" "$mat" "$kinds" 2>&1); rrc=$?
-  [ "$rrc" -eq 0 ] || report "game data (R14 f): ${out:-r14_recipes.py failed (exit $rrc)}"
+case "$mode" in
+  tree) kinds=tools/r14_kinds.txt ;;
+  staged) git show :tools/r14_kinds.txt >"$T/kinds" 2>/dev/null; kinds=$T/kinds ;;
+  history) git show HEAD:tools/r14_kinds.txt >"$T/kinds" 2>/dev/null; kinds=$T/kinds ;;
+esac
+[ -f "$kinds" ] || { : >"$T/kinds"; kinds=$T/kinds; }
+if [ -s "$T/dlist" ]; then
+  out=$(python3 -I "$here/r14_recipes.py" --symbols "$T/own" "$T/dlist" 2>&1); rrc=$?
+  [ "$rrc" -eq 0 ] || report "game data (R14 d): ${out:-r14_recipes.py failed (exit $rrc)}"
+fi
+if [ -s "$kinds" ] && grep -qv '^[[:space:]]*\(#.*\)\{0,1\}$' "$kinds"; then   # (f) only matters once kinds are listed
+  if [ "$mode" = history ]; then
+    : >"$T/seen_trees"
+    for c in $(git log $REFS --format=%H -- recipes 2>/dev/null); do
+      tr_id=$(git rev-parse -q --verify "$c:recipes" 2>/dev/null) || continue
+      grep -qxF "$tr_id" "$T/seen_trees" && continue
+      printf '%s\n' "$tr_id" >>"$T/seen_trees"
+      git ls-tree -r "$c" -- recipes 2>/dev/null | while IFS=$'\t' read -r meta path; do
+        case "$path" in *.toml) set -- $meta; printf '%s\t%s\n' "$path" "$(blobfile "$3")" ;; esac
+      done >"$T/rlist"
+      [ -s "$T/rlist" ] || continue
+      out=$(python3 -I "$here/r14_recipes.py" --recipes "$kinds" "$T/own" "$T/rlist" 2>&1); rrc=$?
+      [ "$rrc" -eq 0 ] || report "game data (R14 f, history, recipes tree of commit ${c%"${c#???????}"}): ${out:-r14_recipes.py failed (exit $rrc)}"
+    done
+  elif [ -s "$T/dlist" ]; then
+    out=$(python3 -I "$here/r14_recipes.py" --recipes "$kinds" "$T/own" "$T/dlist" 2>&1); rrc=$?
+    [ "$rrc" -eq 0 ] || report "game data (R14 f): ${out:-r14_recipes.py failed (exit $rrc)}"
+  fi
 fi
 
 [ "$fail" -eq 0 ] && echo "public_check: OK ($mode)"
