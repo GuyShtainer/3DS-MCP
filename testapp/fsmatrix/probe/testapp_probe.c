@@ -31,7 +31,7 @@ void testapp_probe_init(void) {
 	g_span_draw = mcpprobe_span("draw");
 	g_live = 1;
 	// ABI 1.1 setters (KIT-PLAN 2.K9a): the app's own clock record. app.rsf asks for CpuSpeed 804MHz and EnableL2Cache, which
-	// the system grants on a New 3DS (and ignores on an Old one), so the record is (n3ds, n3ds); the app makes no thread of its
+	// the system grants on a New 3DS (and ignores on an Old one), so the record is (n3ds && cia, n3ds && cia), a .3dsx claims neither; the app makes no thread of its
 	// own on core 2, so that claim is 0. A step name and one self-test result follow, so a K8 sitting sees every v2 group a
 	// plain app can fill. The GPU group comes only from a citro3d app that calls mcpprobe_c3d_frame_begin/end; this app links
 	// no citro3d, so that group is recorded absent here (HK2-2).
@@ -40,7 +40,8 @@ void testapp_probe_init(void) {
 		if (R_FAILED(APT_CheckNew3DS(&n3ds))) {
 			n3ds = false;
 		}
-		mcpprobe_set_clock(n3ds ? 1 : 0, n3ds ? 1 : 0, 0);
+		bool cia = !envIsHomebrew(); // the RSF's 804 MHz and L2 flags take effect only for the installed title
+		mcpprobe_set_clock((n3ds && cia) ? 1 : 0, (n3ds && cia) ? 1 : 0, 0);
 	}
 	mcpprobe_step("init");
 	mcpprobe_selftest(0, 1);
