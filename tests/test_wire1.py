@@ -206,7 +206,7 @@ def test_every_n3ds_tool_is_gated_except_the_known_local_ones(isolated_env):
     write_calibration("")
     _, registry, _ = wire()
     local = {s.name for s in registry.active() if s.kind is Kind.LOCAL}
-    assert local == {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_job_status", "n3ds_job_cancel"} | (local & {"n3ds_run_status"})
+    assert local == {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_job_status", "n3ds_job_cancel", "n3ds_run_diff"} | (local & {"n3ds_run_status"})
     assert "n3ds_save_copy" not in local
 
 

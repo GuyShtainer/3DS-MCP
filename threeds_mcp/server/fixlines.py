@@ -61,6 +61,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     ),
     Reason.ELF_MISMATCH: ("no ELF with this build id; build the app again and accept its manifest.", frozenset({R})),
     Reason.ELF_TOO_BIG: ("that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.", frozenset({R})),
+    # K8
+    Reason.RUN_INCOMPARABLE: ("Run both again with this server (it writes results.json when a run ends), then diff.", frozenset({R})),
 }
 
 

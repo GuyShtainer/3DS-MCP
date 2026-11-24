@@ -161,6 +161,8 @@ class Reason(str, Enum):
     CRASH_UNDECODABLE = "crash_undecodable"  # FAILED (K2): the crash file is not one the decoder knows
     ELF_MISMATCH = "elf_mismatch"  # REFUSED (K2): no ELF with the manifest's build id
     ELF_TOO_BIG = "elf_too_big"  # REFUSED (K2): the ELF is over the 64 MiB symbolizer cap
+    # K8: the run diff.
+    RUN_INCOMPARABLE = "run_incomparable"  # REFUSED: a run has no results.json, or one of another schema
 
 
 @dataclass(frozen=True)
