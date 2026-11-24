@@ -87,21 +87,26 @@ case "$mode" in
     ;;
 esac
 
-# scan FLAGS PATTERN SCOPE-ERE RESPECT-MARKER -> prints loc of each hit
+# scan FLAGS PATTERN SCOPE-ERE RESPECT [SKIP-ERE [SKIP-PATHS-FILE]] -> prints loc of each hit
+# RESPECT 1: the marker and the "content" lines excuse; 2: only the "content" lines (section 8); 0: nothing.
+# SKIP-ERE / SKIP-PATHS-FILE (exact paths, one per line) drop hits in those files (section 8's own folders).
 scan() {
-  local flags=$1 pat=$2 scope=$3 respect=$4
+  local flags=$1 pat=$2 scope=$3 respect=$4 skip=${5:-} skipf=${6:-}
+  [ -n "$skipf" ] || skipf=/dev/null
   grep -an $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
   [ -s "$T/nums" ] || return 0
   # respect=1 (content patterns) also skips blobs allowed "<path> <sha> content"; respect=0 (denylist) never.
   # Column 4 is the row's blob (history); in staged/tree it comes from $T/curblob (path TAB blob).
-  awk -F'\t' -v scope="$scope" -v respect="$respect" -v okf="$T/okpairs" -v curf="$T/curblob" '
-    BEGIN { if (respect == 1) {
+  awk -F'\t' -v scope="$scope" -v respect="$respect" -v okf="$T/okpairs" -v curf="$T/curblob" -v skip="$skip" -v skipf="$skipf" '
+    BEGIN { while ((getline l < skipf) > 0) sp[l] = 1
+            if (respect >= 1) {
               while ((getline l < okf) > 0) okp[l] = 1
               while ((getline l < curf) > 0) { split(l, a, "\t"); cur[a[1]] = a[2] } } }
     NR == FNR { want[$1] = 1; next }
     (FNR in want) { b = ($4 != "" ? $4 : cur[$1])
-                    if (respect == 1 && ($3 == 1 || ((($1 " " b)) in okp))) next
+                    if (respect >= 1 && (($3 == 1 && respect == 1) || ((($1 " " b)) in okp))) next
                     if (scope != "" && $1 !~ scope) next
+                    if (($1 in sp) || (skip != "" && $1 ~ skip)) next
                     print $2 }' "$T/nums" "$T/meta"
 }
 check_pattern() {   # LABEL FLAGS PATTERN SCOPE RESPECT
@@ -340,6 +345,70 @@ case "$mode" in
     [ -s "$T/msgaddr" ] && report "commit message carries an address that is not a no-reply one, at:"$'\n'"$(sed 's/^/  /' "$T/msgaddr")"
     ;;
 esac
+
+# ---- 8. game data (R14): no code lists, patches, memory maps or dumps of a title we did not make ----
+# The marker "public-check: allow" does not excuse (a)-(d) or (f); only a "content" line in public_allow.txt
+# (our own data) excuses a blob, and (e) also takes plain path lines. Hits are listed as file:line, never content.
+FIXD='^tests/fixtures/(codes|mods)/'
+fcat() { case "$mode" in tree) cat -- "$1" 2>/dev/null ;; *) git cat-file blob "$2" 2>/dev/null ;; esac; }
+case "$mode" in
+  staged) git show :tools/own_title_ids.txt 2>/dev/null ;;
+  tree) cat tools/own_title_ids.txt 2>/dev/null ;;
+  history) git show HEAD:tools/own_title_ids.txt 2>/dev/null ;;
+esac | sed -n 's/^[[:space:]]*\([0-9A-Fa-f]\{16\}\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p' | tr 'a-f' 'A-F' >"$T/own"
+# tab-split with an empty sha would collapse in read (tab is IFS whitespace): mark it "-"
+awk -F'\t' 'BEGIN { OFS = "\t" } { if ($2 == "") $2 = "-"; print }' "$T/files" >"$T/files8"
+own_has() { grep -qxF -e "$(printf '%s' "$1" | tr 'a-f' 'A-F')" "$T/own"; }
+# (a) a code line (Luma's cheat format) anywhere outside tests/fixtures/codes/
+out=$(scan -E '^[[:space:]]*[0-9A-Fa-f]{8} [0-9A-Fa-f]{8}[[:space:]]*$' '' 2 '^tests/fixtures/codes/' | sort -u)
+[ -n "$out" ] && report "game data (R14 a): a code line (XXXXXXXX YYYYYYYY shape) outside tests/fixtures/codes/ at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+# (e) a run of 256+ hex digits on one line (a pasted dump), outside our own vectors and path-allowed files
+sed -e 's/[[:space:]]*content$//' -e 's/ [0-9a-f]\{40\}$//' "$T/allow" >"$T/e_paths"
+echo 'rosalina-mcp/host/policy_vectors.txt' >>"$T/e_paths"
+out=$(scan -E '([0-9A-Fa-f]{128}){2}' '' 2 '' "$T/e_paths" | sort -u)
+[ -n "$out" ] && report "game data (R14 e): a run of 256 or more hex digits on one line at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+# (b) cheats.txt, <16 hex>.txt, *.ips *.bps *.ups by file name, outside the two fixture folders;
+# (c) a file inside them must carry an own title id (name, parent folder, "# title <id>" first line), and one is required
+while IFS=$'\t' read -r _ sha path; do
+  [ -n "$path" ] || continue
+  base=${path##*/}
+  if ! printf '%s\n' "$path" | grep -Eq -e "$FIXD"; then
+    printf '%s\n' "$base" | grep -Eiq -e '^(cheats[.]txt|[0-9a-f]{16}[.]txt|.*[.](ips|bps|ups))$' \
+      && report "game data (R14 b): a code list or patch file by name (keep it local): $path"
+    continue
+  fi
+  ids=$(printf '%s\n' "$base" | sed -n 's/^\([0-9A-Fa-f]\{16\}\)\([.].*\)\{0,1\}$/\1/p')
+  parent=${path%/*}; parent=${parent##*/}
+  printf '%s\n' "$parent" | grep -Eq '^[0-9A-Fa-f]{16}$' && ids="$ids $parent"
+  hid=$(fcat "$path" "$sha" | head -n 1 | tr -d '\000\r' | sed -n 's/^#[[:space:]]*title[[:space:]][[:space:]]*\([0-9A-Fa-f]\{16\}\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p')
+  ids="$ids $hid"
+  found=0; okid=1
+  for i in $ids; do found=1; own_has "$i" || okid=0; done
+  if [ "$found" -eq 0 ]; then report "game data (R14 c): fixture with no title id (name, parent folder or '# title <id>' first line): $path"
+  elif [ "$okid" -eq 0 ]; then report "game data (R14 c): fixture whose title id is not in tools/own_title_ids.txt: $path"; fi
+done <"$T/files8"
+# (d) a tracked manifest with a [symbol.*] table for a title that is not ours
+while IFS=$'\t' read -r _ sha path; do
+  case "$path" in *.toml) ;; *) continue ;; esac
+  fcat "$path" "$sha" >"$T/toml"
+  grep -Eq '^[[:space:]]*\[+[[:space:]]*symbol[[:space:]]*[].]' "$T/toml" || continue
+  okid=0
+  for i in $(sed -n 's/^[[:space:]]*title_id[[:space:]]*=[[:space:]]*"\([0-9A-Fa-f]\{16\}\)".*$/\1/p' "$T/toml"); do
+    okid=1; own_has "$i" || { okid=0; break; }
+  done
+  [ "$okid" -eq 1 ] || report "game data (R14 d): a manifest with a [symbol.*] table for a title not in tools/own_title_ids.txt: $path"
+done <"$T/files8"
+# (f) a tracked recipe with a rev3 step kind for a title that is not ours (TOML needs python3; history checks HEAD's tree)
+case "$mode" in
+  tree) mat=$root ;;
+  staged) mat=$T/mat; mkdir -p "$mat"; git checkout-index -a --prefix="$mat/" 2>/dev/null ;;
+  history) mat=$T/mat; mkdir -p "$mat"; git archive HEAD 2>/dev/null | tar -x -C "$mat" 2>/dev/null ;;
+esac
+kinds=$mat/tools/r14_kinds.txt; [ -f "$kinds" ] || { : >"$T/kinds"; kinds=$T/kinds; }
+if [ -d "$mat/recipes" ]; then
+  out=$(python3 -I "$(dirname "$0")/r14_recipes.py" "$mat" "$kinds" 2>&1); rrc=$?
+  [ "$rrc" -eq 0 ] || report "game data (R14 f): ${out:-r14_recipes.py failed (exit $rrc)}"
+fi
 
 [ "$fail" -eq 0 ] && echo "public_check: OK ($mode)"
 exit "$fail"
