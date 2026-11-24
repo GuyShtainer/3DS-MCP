@@ -100,6 +100,14 @@ class FakeRspStub:
         self.selected = False  # W0: a process is selected in Rosalina (Process list -> Debug): attached at accept, "?" -> T05
         self.violations: list[str] = []  # selected mode: every packet that followed the "?"
         self.status_raw: list[bytes] | None = None  # send these raw chunks instead of a framed reply to "?"
+        self.regions_text: str | None = None  # the getmemregions answer, Luma's ``%08lx - %08lx %s %s`` lines (None: not answered)
+        self.regions_cut = False  # cut the answer at 477 bytes as Luma does
+        self.breakpoints: dict[int, int] = {}  # address -> size, every Z0/Z1 (Luma's own cap is 64, include/gdb.h:24)
+        self.hw_watch: list[tuple[int, int, int]] = []  # the hardware slots (kind, address, size), shared by every debug handle
+        self.ctx_watch: list[tuple[int, int, int]] = []  # this debug handle's own array, shifted down on a removal (watchpoints.c:127-137)
+        self.watch_cap = 2  # Luma's hardware slots (gdb/watchpoints.c:34); the Mac allows one (R3)
+        self.foreign_watch = False  # a developer's own debugger holds the slots: every Z2-Z4 answers -EBUSY
+        self.step_reply: bytes | None = None  # the stop reply to vCont;s (None: a bare T05)
         self.attached: StubProcess | None = None
         self._attached_by: anyio.abc.ByteStream | None = None
         self.port = 0
@@ -321,6 +329,7 @@ class FakeRspStub:
                     return b"E8a", held  # EILSEQ: a bare D is refused and NOTHING is detached
                 if held is not None and int(payload[2:].decode(), 16) != held.pid:  # (a scripted vRun may leave no held process)
                     return b"E01", held  # EPERM
+            self._detach_points()
             self.attached = None
             self.event("detach")
             return b"OK", None
@@ -351,7 +360,73 @@ class FakeRspStub:
             return b"E0e", held  # gdb.c:156-157 a detach clears ctx->debug; mem.c:179-181 no handle -> E0e (EFAULT) (R4-B1)
         if payload.startswith(b"m"):
             return await self._memory(stream, payload), held
+        if payload[:1] in (b"Z", b"z"):
+            return self._point(payload), held
+        if payload == b"vCont;s":
+            self.event("step")
+            pid = held.pid if held is not None else 1
+            return (self.step_reply or b"T05thread:p%x.%x;core:0;" % (pid, pid)), held
+        if payload == b"qRcmd,6765746d656d726567696f6e73":
+            if self.regions_text is None:
+                return b"", held
+            text = self.regions_text.encode()
+            return (text[:477] if self.regions_cut else text).hex().encode(), held
         return b"", held
+
+    # ---- breakpoints and watchpoints (Luma gdb/breakpoints.c, gdb/watchpoints.c) -------------------
+    def _point(self, payload: bytes) -> bytes:
+        """``Z``/``z`` kind 0-4. Watchpoints sit in one aligned word, at most ``watch_cap`` in hardware (a full table or a foreign
+        debugger answers -EBUSY, ``E10``). A ``z2``-``z4`` removes the first slot of this handle whatever its address: Luma's search
+        joins its tests with ``&&`` (watchpoints.c:113), so only an exact ``z`` is safe and the Mac sends only that."""
+        text = payload.decode()
+        add = text[0] == "Z"
+        kind_text, address_text, size_text = text[1:].split(",")
+        kind, address, size = int(kind_text), int(address_text, 16), int(size_text, 16)
+        self.event("Z" if add else "z")
+        if kind in (0, 1):
+            if add:
+                if len(self.breakpoints) >= 64:
+                    return b"E0c"
+                self.breakpoints[address] = size
+                return b"OK"
+            return b"OK" if self.breakpoints.pop(address, None) is not None else b"E16"
+        if kind not in (2, 3, 4):
+            return b""
+        if add:
+            if size not in (1, 2, 4) or (address & 3) + size > 4:
+                return b"E16"
+            if self.foreign_watch or len(self.hw_watch) >= self.watch_cap:
+                return b"E10"
+            self.hw_watch.append((kind, address, size))
+            self.ctx_watch.append((kind, address, size))
+            return b"OK"
+        if not self.ctx_watch:
+            return b"E16"
+        self._remove_first_watch()
+        return b"OK"
+
+    def _remove_first_watch(self) -> None:
+        """Remove this handle's FIRST slot from hardware and shift its array down (the ``&&`` search and the shift of Luma)."""
+        slot = self.ctx_watch.pop(0)
+        if slot in self.hw_watch:
+            self.hw_watch.remove(slot)
+
+    def _detach_points(self) -> None:
+        """``GDB_DetachFromProcess``: every breakpoint is restored and removed; the watchpoint loop (gdb.c:122-127) walks ``i`` up
+        while the array shifts down, so with two set the second is never visited and stays armed in hardware until reboot."""
+        self.breakpoints.clear()
+        index = 0
+        while index < len(self.ctx_watch):
+            self._remove_first_watch()
+            index += 1
+        self.ctx_watch.clear()  # the handle's array is zeroed (gdb.c:125); the hardware slot of the missed one is not
+
+    async def push_break(self, address: int, *, pid: int = 0, sp: int = 0x200000) -> None:
+        """Send a breakpoint stop (``T05`` with ``swbreak:;``, Luma debug.c:546-555) at ``address``."""
+        pid = pid or (self.attached.pid if self.attached else 1)
+        word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731
+        regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(address)};19:{word(0x60000010)};"
+        await self._streams[-1].send(frame(f"T05thread:p{pid:x}.{pid:x};core:0;swbreak:;{regs}".encode()))
 
     def _osdata(self, payload: bytes) -> bytes:
         rest = payload.decode().partition("osdata:read:")[2]

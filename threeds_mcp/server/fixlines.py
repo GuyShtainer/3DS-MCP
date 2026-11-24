@@ -63,6 +63,13 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.ELF_TOO_BIG: ("that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.", frozenset({R})),
     # K8
     Reason.RUN_INCOMPARABLE: ("Run both again with this server (it writes results.json when a run ends), then diff.", frozenset({R})),
+    # K6
+    Reason.BREAK_OUTSIDE_TEXT: ("breakpoints go only in the caught app's own code; name a function of it.", frozenset({R})),
+    Reason.NOT_A_GLOBAL: ("name a .data or .bss variable of the caught app's own ELF.", frozenset({R})),
+    Reason.WATCH_LIMIT: (
+        "one watchpoint per console (Luma's detach leaves a second one armed); clear the one that is set, then ask again.",
+        frozenset({R}),
+    ),
 }
 
 

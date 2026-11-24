@@ -140,6 +140,9 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         for tool in ("n3ds_catch_log", "n3ds_catch_end"):  # K1: no catch lives (the launch above is not caught), so each says so
             text = await rig.call(tool)
             assert text.startswith("REFUSED not_caught"), (tool, text)
+        for tool, args in (("n3ds_regs", {}), ("n3ds_threads", {}), ("n3ds_backtrace", {}), ("n3ds_memmap", {}), ("n3ds_var", {"name": "g_frame"})):
+            text = await rig.call(tool, **args)  # K6: the read tools refuse the same way with no catch
+            assert text.startswith("REFUSED not_caught"), (tool, text)
         text = await rig.call("n3ds_catch_attach", app="testapp", start=[])  # an empty start list is refused before any packet
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_home")

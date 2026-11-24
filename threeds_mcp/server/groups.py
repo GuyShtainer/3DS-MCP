@@ -72,7 +72,9 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "probe_mem", "reboot", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
                 "grants",
                 "errf_check",  # K2
-                "catch_attach"),  # K1
+                "catch_attach",  # K1
+                "regs", "threads", "backtrace", "memmap", "var",  # K6-1
+                "break", "watchpoint", "continue", "step_over_break"),  # K6-2
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

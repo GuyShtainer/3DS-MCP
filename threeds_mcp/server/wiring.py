@@ -38,6 +38,7 @@ from threeds_mcp.config import (
     ENV_GDB_PORT,
     ENV_VFILE_PORT,
     ConfigError,
+    config_dir,
     loopback_port,
     resolve_host,
     state_dir,
@@ -55,6 +56,9 @@ from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.breaks import build_break_tools
+from threeds_mcp.gdb.debugview import DebugSource
+from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
@@ -350,10 +354,13 @@ def build_wiring(
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
     wiring.extras.append(lambda: _catch_status(client, arming))
+    debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir)  # K6: the caught app's ELF and its build-record check
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where)),
+        *build_inspect_tools(client, debug, console.calibration),
+        *build_break_tools(client, debug, console.calibration),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),

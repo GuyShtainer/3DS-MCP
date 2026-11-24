@@ -47,3 +47,33 @@ def test_whole_packet_match_not_head() -> None:
         assert packet_allowed(ok), ok
     for bad in ("c1234", "Z0,100,4", "z0,100,4", "vCont;c:p1.2", "D;", "vKill", "m10", "gg", "F-1,zz"):
         assert not packet_allowed(bad), bad
+
+
+GETMEMREGIONS = "qRcmd,6765746d656d726567696f6e73"
+
+
+def test_getmemregions_exact_only() -> None:
+    """K6 (R2.5a): the one ``qRcmd`` that may go is ``getmemregions``, whole; any other command or a trailing argument is refused."""
+    assert packet_allowed(GETMEMREGIONS)
+    for bad in ("qRcmd,746f67676c65657874206d656d20616363657373",  # toggleextmemaccess's cousin
+                "qRcmd," + "toggleextmemaccess".encode().hex(), GETMEMREGIONS + "20", GETMEMREGIONS + ";", "qRcmd,6765746d656d726567696f6e", "qRcmd"):
+        assert not packet_allowed(bad), bad
+
+
+@pytest.mark.parametrize("packet", ["Z0,100000,4", "z0,100000,4", "Z2,200010,4", "z4,200010,4"])
+async def test_z_packets_need_allow_breaks(tmp_path, packet: str) -> None:
+    """K6: Z and z are refused whole until the break tools have passed their checks and opened the session."""
+    async with catch_rig(tmp_path) as rig:
+        assert not packet_allowed(packet) and packet_allowed(packet, breaks=True)
+        sent_before = len(rig.stub.log)
+        with pytest.raises(Refused) as caught:
+            await rig.session.request(packet)
+        assert caught.value.reason.value == "catch_packet" and len(rig.stub.log) == sent_before
+        rig.session.allow_breaks = True
+        reply = await rig.session.request(packet, "any")  # a z of a point never set is the stub's E16, not a refusal here
+        assert reply == (b"OK" if packet.startswith("Z") else b"E16")
+
+
+def test_z_pattern_is_narrow() -> None:
+    for bad in ("Z5,100,4", "Z0,100", "Z0,100,4,5", "Z0,zz,4", "Z0,100,4;cond", "ZZ0,1,1"):
+        assert not packet_allowed(bad, breaks=True), bad

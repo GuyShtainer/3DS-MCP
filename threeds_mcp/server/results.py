@@ -163,6 +163,10 @@ class Reason(str, Enum):
     ELF_TOO_BIG = "elf_too_big"  # REFUSED (K2): the ELF is over the 64 MiB symbolizer cap
     # K8: the run diff.
     RUN_INCOMPARABLE = "run_incomparable"  # REFUSED: a run has no results.json, or one of another schema
+    # K6: breakpoints, watchpoints and globals.
+    BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
+    NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF
+    WATCH_LIMIT = "watch_limit"  # REFUSED: one watchpoint per console (Luma's detach leaves a second one armed)
 
 
 @dataclass(frozen=True)
