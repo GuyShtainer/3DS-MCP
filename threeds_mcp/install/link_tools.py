@@ -15,6 +15,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.install.cia import CiaError, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, decide_replace
@@ -137,6 +138,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
         title, a running title and a protected title are refused by the console. After an OK the title list is read again and
         must show the title with the TMD's version. If an install was cancelled in FBI or another installer since the last
         boot, reboot first. If AM refuses a cancel, the next install needs a reboot: call n3ds_reboot."""
+        if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
+            return held
         tool = "n3ds_title_install"
         if replace not in MODES:
             return refused(Reason.BAD_ARGUMENT, f"replace is one of {', '.join(MODES)}")

@@ -16,6 +16,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.files.local import check_local_folder, default_put_sources, read_local
 from threeds_mcp.files.tools import LinkFiles
 from threeds_mcp.files.treejob import (
@@ -95,6 +96,8 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         poll n3ds_job_status. Files already on the card with the same SHA-256 are skipped and a part file is continued, so the same
         call made again resumes a copy that paused or was cancelled. The job ends with a read-back proof of every file and writes
         tree-report.json to the run folder when a run is open (without one, no report or manifest is written). Refused up front for a bad name, low space, a low battery, input or the debugger armed."""
+        if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
+            return held
         if (running := registry.running()) is not None:
             return refused(Reason.BUSY, f"folder copy {running.job_id} is still running; wait for it or call n3ds_job_cancel")
         decision = await runner.decide("n3ds_tree_put", link_only=True)

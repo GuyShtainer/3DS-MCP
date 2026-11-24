@@ -20,6 +20,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.config import state_dir
 from threeds_mcp.files import errfcheck
 from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
@@ -687,6 +688,8 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         The process list is read again after the copy: an app that started meanwhile makes the copy FAILED
         (FILES_CHANGED), not a backup. Lengths are checked against the console's advisory stat size, so a stat that is
         wrong the same way as a cut-short read cannot be caught. A restore is a manual n3ds_put."""
+        if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
+            return held
         manifest = console.manifests.get(app)
         if manifest is None:
             raise Refused(Reason.BAD_ARGUMENT, f"no manifest called {app!r}")
