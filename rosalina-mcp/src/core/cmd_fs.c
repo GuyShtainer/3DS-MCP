@@ -1211,6 +1211,7 @@ void cmd_fs_line(const CmdCtx *c, const CmdPend *p, JournalLine *l)
 {
     const CmdFs *fs;
     const char *target = NULL;
+    int su = 0;
     if (c == NULL || c->fs == NULL || p == NULL || l == NULL || !cmd_fs_is_type(p->type)) {
         return;
     }
@@ -1226,14 +1227,13 @@ void cmd_fs_line(const CmdCtx *c, const CmdPend *p, JournalLine *l)
             l->size = (uint32_t)fs->req.size;
             memcpy(l->sha, fs->req.sha, 32u);
         }
-        if (fs->req.selfup) {
-            copy_str(l->command, sizeof l->command, "SELF_UPDATE");
-        }
+        su = fs->req.selfup;
     } else if (p->type == CMD_T_FS_WRITE_BEGIN && fs->x.path[0] != '\0') {
         target = fs->x.path;
-        if (fs->x.selfup) {
-            copy_str(l->command, sizeof l->command, "SELF_UPDATE");
-        }
+        su = fs->x.selfup;
+    }
+    if (su) {
+        copy_str(l->command, sizeof l->command, "SELF_UPDATE");
     }
     if (target != NULL && target[0] != '\0') {
         copy_str(l->target, sizeof l->target, target);
