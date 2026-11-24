@@ -173,6 +173,16 @@ static void draw_inert(void)
     Draw_Lock();
     Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
     Draw_DrawString(10, ROW_Y(3), COLOR_WHITE, McpMain_InertWord());
+#ifdef MCP_RADIO
+    {
+        PlatStat st; /* WIRELESS-OFF.md 26.2.4: one stat when the page opens (the SD is up by then), never in Mcp_Init */
+        if (plat_fs_stat(RADIO_NOTE_PATH, &st) == PLAT_OK)
+        {
+            Draw_DrawString(10, ROW_Y(5), COLOR_WHITE, "If MCP turned Wi-Fi off before this restart,");
+            Draw_DrawString(10, ROW_Y(6), COLOR_WHITE, "turn it on in HOME Menu settings");
+        }
+    }
+#endif
     Draw_DrawString(10, ROW_Y(8), COLOR_WHITE, "B: back");
     Draw_FlushFramebuffer();
     Draw_Unlock();

@@ -65,6 +65,8 @@ typedef struct {
     int note_present;
     /* the machine */
     uint8_t phase, end, pend_end, done, seen_off, page_req, late_logged, on_failed_logged, boot_line, ncr_set;
+    uint8_t boot, stage, boot_watch_end; /* BOOT_ON (C12, C24, S1): a boot that found the note; boot_watch_end counts the watch's ends */
+    uint32_t t_watch;
     uint32_t done_detail, count, passes_since_call;
     uint64_t deadline_ms;    /* u64, as the glue's deadlines are */
     uint32_t call_ms, off_seen_ms, confirm_ms, last_tick_ms, window_ms, phase_ms, retry_ms, off_ms_last;
@@ -180,6 +182,11 @@ void px_radio_hand_on(void);
 void px_radio_boot_with_note(void);
 /* A fake reboot: the radio state starts over (counters and bytes 130 to 132 are this boot's), the knobs and nothing else stay. */
 void px_radio_reboot(void);
+/* The glue's boot check (McpPlat_RadioBoot, in fake time): the note in px.radio.note, a boot count `boot`; sets ncr_set as the first
+ * reasons McpNet_Start gets, and the BOOT_ON machine when the note is from an earlier boot. Returns ncr_set. */
+unsigned px_radio_boot_start(uint32_t boot);
+/* start_link running again (the page's stop and start, the low-memory start): the link starts parked when the phase is not IDLE. */
+void px_radio_link_restart(void);
 #endif
 
 void px_fake_reset(void);                 /* frees and re-creates everything; default screens (565, 400/320 lines) */

@@ -25,6 +25,7 @@
 #define RADIO_IO_NOT_SEEN 0x1D07u /* the off was not confirmed */
 
 /* The radio note /3ds-mcp/link/radio-note: u32 magic, u32 boot count, u32 seconds, u32 0 (all little-endian). */
+#define RADIO_NOTE_PATH "/3ds-mcp/link/radio-note"
 #define RADIO_NOTE_LEN 16u
 #define RADIO_NOTE_MAGIC 0x464F4452u /* "RDOF" */
 

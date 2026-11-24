@@ -286,7 +286,7 @@ static bool start_link(bool from_page)
 #endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
-        #ifdef MCP_RADIO
+#ifdef MCP_RADIO
         Result r = McpNet_Start(cfg->port, radio_first);
 #else
         Result r = McpNet_Start(cfg->port, 0u);

@@ -852,13 +852,15 @@ static int radio_request(uint32_t arg)
 static uint32_t g_n206[N206_MAX];
 static uint32_t g_n206_n;
 static uint32_t g_n206_done;
+static uint32_t g_n206_drop_done;
 
 void McpPlat_Note206(u32 notificationId)
 {
-    uint32_t i = __atomic_fetch_add(&g_n206_n, 1u, __ATOMIC_SEQ_CST);
+    uint32_t i = __atomic_load_n(&g_n206_n, __ATOMIC_SEQ_CST); /* the one writer is the service manager's thread */
     (void)notificationId;
-    if (i < N206_MAX)
+    if (i < N206_MAX) /* the slot is stored before the count that publishes it */
         __atomic_store_n(&g_n206[i], plat_now_ms() - __atomic_load_n(&g_radio_call_ms, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_n206_n, i + 1u, __ATOMIC_SEQ_CST); /* the count goes past N206_MAX: the drop is read from it */
 }
 
 static void radio_tick(void)
@@ -866,6 +868,11 @@ static void radio_tick(void)
     uint32_t n = __atomic_load_n(&g_n206_n, __ATOMIC_SEQ_CST);
     while (g_n206_done < n && g_n206_done < N206_MAX)
         McpBoot_Log("radio_note_206", __atomic_load_n(&g_n206[g_n206_done++], __ATOMIC_SEQ_CST), false); /* ms since the off call */
+    if (n > N206_MAX && n - N206_MAX != g_n206_drop_done) /* notes past the 4 slots: counted, not timed */
+    {
+        g_n206_drop_done = n - N206_MAX;
+        McpBoot_Log("radio_note_206_dropped", g_n206_drop_done, false);
+    }
     uint32_t now = plat_now_ms();
     RadioPhase ph;
     uint32_t at;
@@ -908,7 +915,6 @@ void McpPlat_Radio(int on)
 
 extern GDBServer gdbServer; /* menus/debugger.c */
 
-#define RADIO_NOTE_PATH "/3ds-mcp/link/radio-note"
 #define RAD_CONFIRM_MS 5000u  /* menu-closed time the off call has to show in the byte */
 #define RAD_ON_MS 10000u      /* ... the on call */
 #define RAD_RETRY_MS 5000u
@@ -919,7 +925,7 @@ extern GDBServer gdbServer; /* menus/debugger.c */
 
 typedef struct {
     uint8_t phase, stage, end, pend_end, done, seen_off, latched, late, page_req, boot_line, usable, usable_known, off_pub, boot;
-    uint32_t done_detail, off_len, count, t_tick, win_ms, t_phase, t_retry, t_seen, t_watch;
+    uint32_t done_detail, off_len, count, t_tick, win_ms, t_phase, t_retry, t_seen, t_watch, t_call, t_oncall, off_res, on_res;
     uint64_t until_tick, until_rtc;
 } Rad;
 static Rad g_rad; /* guarded by plat_lock */
@@ -1014,6 +1020,9 @@ int plat_radio_off(uint32_t seconds, unsigned *disarm)
     g_rad.done_detail = 0u;
     g_rad.page_req = 0u;
     g_rad.seen_off = g_rad.latched = g_rad.late = g_rad.boot = g_rad.stage = g_rad.boot_line = 0u;
+    g_rad.t_oncall = 0u;
+    g_rad.off_pub = 0u; /* N6: a new off starts with no published end */
+    g_rad.end = 0u;
     plat_unlock();
     if (plat_arm_state(st) == PLAT_OK)
         bits = (st[0] == 2u ? PLAT_ARM_INPUT : 0u) | (st[1] == 2u ? PLAT_ARM_DEBUGGER : 0u);
@@ -1025,6 +1034,7 @@ int plat_radio_off(uint32_t seconds, unsigned *disarm)
         (void)plat_disarm(bits, &ar);
         if (plat_arm_state(st) != PLAT_OK || st[0] == 2u || st[1] == 2u)
         {
+            McpBoot_Log("radio_net_held", 1u, false);
             rad_fail(RADIO_END_HELD, RADIO_IO_HELD);
             return 0;
         }
@@ -1033,6 +1043,7 @@ int plat_radio_off(uint32_t seconds, unsigned *disarm)
     if (!McpNet_WaitParked(RAD_PARK_MS))
     {
         McpNet_Resume(NCR_RADIO);
+        McpBoot_Log("radio_park_timeout", 0u, false);
         rad_fail(RADIO_END_PARK, RADIO_IO_PARK);
         return 0;
     }
@@ -1040,6 +1051,7 @@ int plat_radio_off(uint32_t seconds, unsigned *disarm)
     if (miniSocEnabled) /* 3c */
     {
         McpNet_Resume(NCR_RADIO);
+        McpBoot_Log("radio_net_held", 2u, false);
         rad_fail(RADIO_END_HELD, RADIO_IO_HELD);
         return 0;
     }
@@ -1047,7 +1059,8 @@ int plat_radio_off(uint32_t seconds, unsigned *disarm)
     r = McpPlat_RadioSet(0); /* 3d: from here OFF_PENDING whatever the call returned */
     McpBoot_Log("radio_off_req", (u32)r, true);
     plat_lock();
-    g_rad.t_tick = plat_now_ms();
+    g_rad.t_tick = g_rad.t_call = plat_now_ms();
+    g_rad.off_res = (uint32_t)r;
     g_rad.win_ms = 0u;
     g_rad.until_tick = svcGetSystemTick() + (u64)seconds * SYSCLOCK_ARM11;
     g_rad.until_rtc = osGetTime() + (u64)seconds * 1000ull;
@@ -1064,7 +1077,9 @@ static void rad_to_on_confirm(Rad *r, uint8_t end)
 {
     if (end != 0u)
         r->pend_end = end;
-    (void)McpPlat_RadioSet(1);
+    r->on_res = (uint32_t)McpPlat_RadioSet(1);
+    if (!r->t_oncall)
+        r->t_oncall = plat_now_ms() | 1u; /* the first on call of this off (never 0) */
     r->phase = RADIO_PH_ON_CONFIRM;
     r->win_ms = 0u;
 }
@@ -1076,7 +1091,7 @@ static void rad_to_assoc(Rad *r, uint32_t now)
     {
         r->latched = 1u;
         r->off_len = r->seen_off ? (uint32_t)(now - r->t_seen) : 0u;
-        McpBoot_Log("radio_off_ms", r->off_len, false);
+        McpBoot_Log("radio_on_ms", r->t_oncall ? (uint32_t)(now - (r->t_oncall & ~1u)) : 0u, false); /* 0 for a hand-on */
     }
     r->phase = RADIO_PH_ASSOC;
     r->t_phase = now;
@@ -1090,6 +1105,7 @@ static void rad_end(Rad *r)
     r->boot_line = 0u;
     McpNet_Resume(NCR_RADIO);
     McpBoot_Log("radio_end", r->end, false);
+    McpBoot_Log("radio_end_ms", r->off_len, false);
     if (r->boot)
     {
         r->phase = RADIO_PH_BOOT_ON;
@@ -1116,6 +1132,7 @@ static void rad_not_seen(Rad *r, uint8_t end)
 {
     r->done = RADIO_DONE_FAILED;
     r->done_detail = RADIO_IO_NOT_SEEN;
+    McpBoot_Log("radio_off_failed", r->off_res, true);
     rad_to_on_confirm(r, end);
 }
 
@@ -1138,6 +1155,7 @@ static void rad_step(Rad *r, uint32_t now, uint32_t dt, uint8_t b, int *used)
             r->count++;
             r->t_seen = now;
             r->done = RADIO_DONE_OK;
+            McpBoot_Log("radio_off_ms", (uint32_t)(now - r->t_call), false);
         }
         else if (rad_due(r))
             rad_not_seen(r, RADIO_END_NOT_CONFIRMED);
@@ -1174,7 +1192,7 @@ static void rad_step(Rad *r, uint32_t now, uint32_t dt, uint8_t b, int *used)
             {
                 r->phase = RADIO_PH_ON_RETRY;
                 r->t_retry = now;
-                McpBoot_Log("radio_on_failed", 0u, false);
+                McpBoot_Log("radio_on_failed", r->on_res, true);
             }
         }
         break;
@@ -1262,6 +1280,7 @@ static void rad_boot_step(Rad *r, uint32_t now, uint8_t b)
     else if ((uint32_t)(now - r->t_watch) >= RAD_WATCH_MS)
     {
         McpBoot_Log("radio_boot_byte", (u32)b | 0x100u, true);
+        McpNet_Resume(NCR_RADIO); /* S1: a link that restarted inside the watch started parked (RadioBoot); resume is idempotent */
         (void)plat_radio_note_delete();
         r->phase = RADIO_PH_IDLE;
         r->boot = 0u;
@@ -1367,13 +1386,13 @@ uint32_t McpPlat_RadioBoot(uint32_t boot)
         return 0u;
     rc = plat_fs_read(f, 0, buf, sizeof buf, &got);
     (void)plat_fs_close(f);
-    nb = rd_u32(buf + 4);
     if (rc != PLAT_OK || got != RADIO_NOTE_LEN || rd_u32(buf) != RADIO_NOTE_MAGIC)
     {
         McpBoot_Log("radio_note_bad", (u32)got, false);
         (void)plat_radio_note_delete();
         return 0u;
     }
+    nb = rd_u32(buf + 4);
     if (nb >= boot) /* not from an earlier boot: nothing to recover */
     {
         (void)plat_radio_note_delete();

@@ -113,6 +113,9 @@ def stop_advice(names: list[str], *, lost: bool) -> str:
     return f"{' and '.join(names)} {lead}{advice}"
 
 
+BACKSTOP_CODE = 0xFE  # `done` written by the core when the firmware gave no verdict in the off's seconds + 28 s (not an MCP_E_ code)
+
+
 def classify(asked: Asked, facts: RadioFacts) -> Verdict:
     """Class what the console said after the off. ``done ok`` gets the full check (end reason 1 to 3 and the count one higher) and
     ``started`` or ``pending`` after the re-ask is UNKNOWN, on every path (rev2 amendment of 26.4, review S2): with the link up the
@@ -130,6 +133,9 @@ def classify(asked: Asked, facts: RadioFacts) -> Verdict:
         return Verdict(FAILED, "not_received", f"not_received: {NOT_RECEIVED_WORDS}", base)
     if state is frames.OpState.UNKNOWN:
         return Verdict(UNKNOWN, "op_unknown", f"the console cannot say what became of the off; {seen}", base)
+    if state is frames.OpState.DONE_ERROR and facts.op_code == BACKSTOP_CODE:  # the core's backstop: it cannot say whether the radio came back
+        return Verdict(UNKNOWN, "radio_backstop", f"the console's own time limit for the off ran out with no verdict, so it cannot say whether the "
+                       f"radio came back; {seen}", base)
     if state is frames.OpState.DONE_ERROR:
         return _failed_after_ok(asked, facts, base, seen)
     if state in (frames.OpState.STARTED, frames.OpState.PENDING):
