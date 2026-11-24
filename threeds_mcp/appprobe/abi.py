@@ -20,7 +20,7 @@ if TYPE_CHECKING:  # typing only: request.py imports this module, so no runtime 
         nonce: int
 
 ABI_MAJOR = 1
-ABI_MINOR = 0  # the newest minor this module knows; a larger minor is read for known fields only (4.1)
+ABI_MINOR = 1  # the newest minor this module knows; a larger minor is read for known fields only (4.1)
 
 # Reason codes (PLAN 5, result reasons). Strings here; the main loop maps them into ``Reason``.
 REASON_ABI = "PROBE_ABI"  # REFUSED: unknown major, bad magic, a header that disagrees with itself
@@ -278,6 +278,50 @@ class Counters:
     hist: tuple[int, ...]  # < 15 / < 17.5 / < 20 / < 25 / < 33.5 / < 50 / >= 50 ms
     counters: tuple[tuple[str, int], ...]
     spans: tuple[Span, ...]
+    # ABI 1.1 (KIT-PLAN 2.K9a), in the old reserved space. ``None`` = absent: a minor-0 mailbox, or a group whose
+    # ``v2_present`` bit is off. The names are the C struct's (K8 reads them).
+    v2_present: int | None = None
+    idle_ticks: tuple[int, ...] | None = None  # per core, 4
+    idle_since_ticks: int | None = None
+    mem_free: tuple[int, ...] | None = None  # application, system, base
+    linear_free: int | None = None
+    vram_free: int | None = None
+    heap_high_water: int | None = None
+    ndsp_queued: int | None = None
+    ndsp_late: int | None = None
+    ndsp_dry: int | None = None
+    ndsp_peak_last: int | None = None
+    ndsp_peak_max: int | None = None
+    gpu_us_last: int | None = None
+    gpu_us_max: int | None = None
+    gpu_hang_count: int | None = None
+    gpu_hang_frame: int | None = None
+    clock_mode: int | None = None
+    l2_on: int | None = None
+    core2_claimed: int | None = None
+    step_seq: int | None = None
+    step_name: str | None = None
+    selftest: tuple[int, ...] | None = None  # 32 results: 0 none, 1 pass, 2 fail
+
+
+V2_IDLE, V2_MEMORY, V2_SOUND, V2_GPU, V2_CLOCK, V2_STEPS, V2_SELFTEST = (1 << i for i in range(7))
+_V2_OFF = 0x440
+
+# group -> (field names, struct format at an offset); one table drives decode and encode
+_V2_FIELDS = (
+    (V2_IDLE, (("idle_ticks", 0x448, "<4Q", True), ("idle_since_ticks", 0x468, "<Q", False))),
+    (V2_MEMORY, (("mem_free", 0x470, "<3I", True), ("linear_free", 0x47C, "<I", False),
+                 ("heap_high_water", 0x480, "<I", False), ("vram_free", 0x49C, "<I", False))),
+    (V2_SOUND, (("ndsp_queued", 0x484, "<I", False), ("ndsp_late", 0x488, "<I", False),
+                ("ndsp_dry", 0x48C, "<I", False), ("ndsp_peak_last", 0x490, "<H", False),
+                ("ndsp_peak_max", 0x492, "<H", False))),
+    (V2_GPU, (("gpu_us_last", 0x494, "<I", False), ("gpu_us_max", 0x498, "<I", False),
+              ("gpu_hang_count", 0x4A0, "<I", False), ("gpu_hang_frame", 0x4A4, "<I", False))),
+    (V2_CLOCK, (("clock_mode", 0x4A8, "<B", False), ("l2_on", 0x4A9, "<B", False),
+                ("core2_claimed", 0x4AA, "<B", False))),
+    (V2_STEPS, (("step_seq", 0x4AC, "<I", False),)),
+    (V2_SELFTEST, (("selftest", 0x4D0, "<32B", True),)),
+)  # fmt: skip
 
 
 MAX_COUNTERS = 32
@@ -286,7 +330,8 @@ _CTR_OFF = 0x40
 _SPAN_OFF = 0x340
 
 
-def parse_counters(data: bytes) -> Counters:
+def parse_counters(data: bytes, minor: int = 0) -> Counters:
+    """Decode the counters section. ``minor`` is the header's ABI minor: the v2 block (0x440) is read only from 1 up."""
     data = bytes(data)
     if len(data) < COUNTERS_BYTES:
         raise _bad(f"counters section too short ({len(data)} bytes)")
@@ -305,7 +350,19 @@ def parse_counters(data: bytes) -> Counters:
         o = _SPAN_OFF + 32 * i
         busy, count, max_us = struct.unpack_from("<QII", data, o + 16)
         spans.append(Span(_cstr(data[o : o + 16]), busy, count, max_us))
-    return Counters(n_counters, n_spans, frames, last, mx, epoch, hist, tuple(counters), tuple(spans))
+    v2: dict[str, object] = {}
+    if minor >= 1:
+        (present,) = struct.unpack_from("<I", data, _V2_OFF)
+        v2["v2_present"] = present
+        for bit, fields in _V2_FIELDS:
+            if not present & bit:
+                continue
+            for name, off, fmt, many in fields:
+                vals = struct.unpack_from(fmt, data, off)
+                v2[name] = tuple(vals) if many else vals[0]
+        if present & V2_STEPS:
+            v2["step_name"] = _cstr(data[0x4B0:0x4D0])
+    return Counters(n_counters, n_spans, frames, last, mx, epoch, hist, tuple(counters), tuple(spans), **v2)
 
 
 def encode_counters(c: Counters) -> bytes:
@@ -326,6 +383,15 @@ def encode_counters(c: Counters) -> bytes:
         o = _SPAN_OFF + 32 * i
         _put_cstr(buf, o, 16, s.name)
         struct.pack_into("<QII", buf, o + 16, s.busy_ticks, s.count, s.max_us)
+    if c.v2_present is not None:
+        struct.pack_into("<I", buf, _V2_OFF, c.v2_present)
+        for _bit, fields in _V2_FIELDS:
+            for name, off, fmt, many in fields:
+                v = getattr(c, name)
+                if v is not None:
+                    struct.pack_into(fmt, buf, off, *(v if many else (v,)))
+        if c.step_name is not None:
+            _put_cstr(buf, 0x4B0, 32, c.step_name)
     return bytes(buf)
 
 
@@ -368,7 +434,7 @@ def parse_pub(
     (pub_begin,) = struct.unpack_from("<I", data, begin_off)
     if pub_done != pub_begin:
         raise _torn(f"pub bracket open (done {pub_done}, begin {pub_begin})", files=files)
-    counters = parse_counters(data[ctr_off:begin_off])
+    counters = parse_counters(data[ctr_off:begin_off], header.abi_minor)
     return Pub(pub_done, uptime, pub_begin, header, counters)
 
 

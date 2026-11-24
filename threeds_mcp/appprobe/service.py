@@ -767,6 +767,16 @@ def summarise_header(header: Header) -> dict[str, Any]:
     }
 
 
+_V2_KEYS = ("idle_ticks", "idle_since_ticks", "mem_free", "linear_free", "vram_free", "heap_high_water", "ndsp_queued",
+            "ndsp_late", "ndsp_dry", "ndsp_peak_last", "ndsp_peak_max", "gpu_us_last", "gpu_us_max", "gpu_hang_count",
+            "gpu_hang_frame", "clock_mode", "l2_on", "core2_claimed", "step_seq", "step_name", "selftest")  # fmt: skip
+
+
+def _v2_summary(counters: Counters) -> dict[str, Any]:
+    """The ABI 1.1 fields: every key is present, ``None`` when the app is older or the group is not reported."""
+    return {k: getattr(counters, k) for k in _V2_KEYS}
+
+
 def summarise_counters(counters: Counters, header: Header) -> dict[str, Any]:
     """The counters fields (the max is always reported with its epoch)."""
     ticks = max(header.uptime_ms, 1) * TICKS_PER_MS
@@ -782,4 +792,5 @@ def summarise_counters(counters: Counters, header: Header) -> dict[str, Any]:
             for s in counters.spans
         ],
         "uptime_ms": header.uptime_ms,
+        **_v2_summary(counters),
     }  # fmt: skip

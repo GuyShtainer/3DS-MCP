@@ -125,7 +125,10 @@ def build_probe_tools(
         return ok(f"probe of {app}: {', '.join(data['state']) or 'no state bits'}", **data)
 
     async def n3ds_probe_counters(session: GateSession, app: str, reset_max: bool = False) -> ToolResult:
-        """Frame counter, histogram, last and max frame time (with the reset epoch), the app's counters and spans. With
+        """Frame counter, histogram, last and max frame time (with the reset epoch), the app's counters and spans. An ABI 1.1 app
+        also reports idle_ticks (per core), mem_free, linear_free, vram_free, heap_high_water, ndsp_* (queued, late, dry,
+        peak), gpu_us_*, gpu_hang_*, clock_mode, l2_on, core2_claimed, step_seq/step_name and selftest; a field the app
+        does not report is null. With
         reset_max the longest frame time is reset afterwards (a separate `reset` request; its answer carries the new epoch)."""
         pre_counters({"app": app})
         try:
