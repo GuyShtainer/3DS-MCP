@@ -53,9 +53,12 @@ WINDOW_MS = 100
 CLICK_STEP = 0.35 * FULL_SCALE  # a residual above 35 percent of full scale (against the sine's expected next sample, or
 # against the previous sample when the clip has no steady tone: a clean tone's own step can pass it at 16 kHz)
 RAIL = (32767, -32768)  # a sample here is clipped
-HOT = 0.8  # a rail run inside a tone above this fraction of full scale is clipping, not a glitch
 CLICK_REL = 0.35  # with a steady tone a click is a residual above this fraction of the tone's amplitude
 CLICK_MIN = 0.02  # ... and at least this fraction of full scale
+REFINE_STEPS = 50  # the second Goertzel pass: this many steps each way of REFINE_STEP of the first estimate
+REFINE_STEP = 0.0002
+CLICK_SPREAD = 10.0  # with a steady tone a click is also above this many times the median absolute residual (noise)
+RAIL_PASSED = 0.98  # the sine recurrence must predict at least this fraction of full scale for a rail run to be clipping
 MIN_TONE_SHARE = 0.2  # the Goertzel peak must hold this share of the chunk's energy (a pure tone holds 0.5)
 CLICK_MERGE_MS = 5.0
 LOUD = 0.02 * FULL_SCALE  # a sample above this is "in the tone"
@@ -338,55 +341,76 @@ def _frequency(samples: Sequence[int], rate: int, first: int, last: int, gaps: S
         return round(estimate, 1)
     best = max((estimate * (1 + k * 0.01) for k in range(-GOERTZEL_SPAN, GOERTZEL_SPAN + 1)),
                key=lambda f: goertzel_power(chunk, rate, f))
+    best = max((best * (1 + k * REFINE_STEP) for k in range(-REFINE_STEPS, REFINE_STEPS + 1)),
+               key=lambda f: goertzel_power(chunk, rate, f))  # the first grid can be off by more than half a bin
     energy = sum(v * v for v in chunk)
     if energy <= 0 or goertzel_power(chunk, rate, best) < MIN_TONE_SHARE * len(chunk) * energy:
         return None  # noise: the zero crossings are not a tone
     return round(best, 1)
 
 
-def _rail_mask(raw: Sequence[int]) -> bytearray:
-    """1 for each sample inside a run of two or more rail samples whose neighbours outside the run are hot (above
-    ``HOT`` of full scale): a clipped loud tone, which the clipping count reports. A lone rail sample, or a run in a
-    quieter stretch (a spike or a burst of digital garbage), stays visible to the click check."""
+def _rail_mask(x: Sequence[float], raw: Sequence[int], c: float | None) -> bytearray:
+    """1 for each sample inside a run of two or more samples on ONE rail that a steady tone explains: the sine recurrence
+    (``c * x[i-1] - x[i-2]``, ``c`` from the tone) from the two samples before the run, and backwards from the two after
+    it, predicts that rail passed (its sign, at least ``RAIL_PASSED`` of full scale). That is a clipped loud tone, which the
+    clipping count reports. A lone rail sample, a run the tone does not predict (a spike, a drop to the other rail, a burst
+    of digital garbage) and every run without a tone stay visible to the click check."""
     mask = bytearray(len(raw))
+    if c is None:
+        return mask
     i, n = 0, len(raw)
+    reach = RAIL_PASSED * FULL_SCALE
     while i < n:
         if raw[i] not in RAIL:
             i += 1
             continue
         j = i
-        while j < n and raw[j] in RAIL:
+        while j < n and raw[j] == raw[i]:
             j += 1
-        before_hot = i == 0 or abs(raw[i - 1]) > HOT * FULL_SCALE
-        after_hot = j == n or abs(raw[j]) > HOT * FULL_SCALE
-        if j - i >= 2 and before_hot and after_hot:
+        sign = 1 if raw[i] > 0 else -1
+        before = i < 2 or sign * (c * x[i - 1] - x[i - 2]) >= reach
+        after = j + 2 > n or sign * (c * x[j] - x[j + 1]) >= reach
+        if j - i >= 2 and before and after:
             mask[i:j] = b"\x01" * (j - i)
         i = j
     return mask
 
 
 def _clicks(x: Sequence[float], raw: Sequence[int], rate: int, freq: float | None,
-            edges: tuple[int, int] | None = None) -> list[int]:
+            edges: tuple[int, int] | None = None, gaps: Sequence[tuple[int, int]] = ()) -> list[int]:
     """Indexes of clicks: with a steady tone the residual of the sine recurrence (against its expected next sample), else the
     step from the previous sample. A run of steps closer than ``CLICK_MERGE_MS`` is one click (merged against the last step
-    seen). With a tone the threshold follows its level; the tone's own start and end (``edges``, the first and last loud
-    sample, one merge window each) are not counted; clipped runs are left to the clipping count."""
+    seen). With a tone the threshold follows its level and the residual's own spread (noise); the tone's own start and end
+    (``edges``, the first and last loud sample) and the edges of each gap in it (``gaps``) are not counted, one merge window
+    each; clipped runs are left to the clipping count."""
     merge = max(1, int(rate * CLICK_MERGE_MS / 1000))
     c = 2.0 * math.cos(2.0 * math.pi * freq / rate) if freq else None
+    masked = _rail_mask(x, raw, c)
+    skip = bytearray(len(x))
+    if c is not None:
+        if edges is not None:
+            skip[: edges[0] + merge + 1] = b"\x01" * min(len(x), edges[0] + merge + 1)
+            skip[max(0, edges[1] - merge) :] = b"\x01" * (len(x) - max(0, edges[1] - merge))
+        for start, length in gaps:
+            for edge in (start, start + length):
+                lo, hi = max(0, edge - merge), min(len(x), edge + merge + 1)
+                skip[lo:hi] = b"\x01" * (hi - lo)
+    steps: list[tuple[int, float]] = []
+    for i in range(2 if c is not None else 1, len(x)):
+        if masked[i] or masked[i - 1] or (c is not None and masked[i - 2]) or skip[i]:
+            continue
+        steps.append((i, abs(x[i] - c * x[i - 1] + x[i - 2]) if c is not None else abs(x[i] - x[i - 1])))
     threshold = CLICK_STEP
     if c is not None:
         loud = [v * v for v in x if abs(v) > LOUD]
         amp = math.sqrt(2.0 * sum(loud) / len(loud)) if loud else 0.0
         threshold = max(CLICK_REL * amp, CLICK_MIN * FULL_SCALE)
-    masked = _rail_mask(raw)
+        if steps:
+            spread = sorted(step for _, step in steps)[len(steps) // 2]
+            threshold = max(threshold, CLICK_SPREAD * spread)
     found: list[int] = []
     last = -10**9
-    for i in range(2 if c is not None else 1, len(x)):
-        if masked[i] or masked[i - 1] or (c is not None and masked[i - 2]):
-            continue
-        if c is not None and edges is not None and (i <= edges[0] + merge or i >= edges[1] - merge):
-            continue
-        step = abs(x[i] - c * x[i - 1] + x[i - 2]) if c is not None else abs(x[i] - x[i - 1])
+    for i, step in steps:
         if step > threshold:
             if i - last > merge:
                 found.append(i)
@@ -419,7 +443,7 @@ def analyse(samples: Sequence[int], rate: int) -> Analysis:
     first, last = loud[0], loud[-1]
     gaps = _gaps(x, rate, first, last)
     freq = _frequency(x, rate, first, last, gaps)
-    found = _clicks(x, samples, rate, freq, (first, last))
+    found = _clicks(x, samples, rate, freq, (first, last), gaps)
     listed = tuple((round(s * 1000 / rate), round(n * 1000 / rate)) for s, n in gaps)
     return Analysis(seconds, rate, db(peak), db(rms), loudness, False, freq, len(found), clipped, zero,
                     tuple(round(i * 1000 / rate) for i in found), listed)

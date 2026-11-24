@@ -522,3 +522,58 @@ def test_the_fix_lines_name_the_variable_and_this_run():
 
     assert audio.ENV_AUDIO_DEVICE in FIX_LINES[Reason.AUDIO_INPUT_ABSENT][0]
     assert "this run" in FIX_LINES[Reason.ROOM_MIC_NOT_ALLOWED][0]
+
+
+# ---- fix pass 3: the refined tone, the rail only when the tone predicts it, noise, gap edges ----------------------------
+def _tone(hz, seconds, amp=0.5, lead=0.25, total=1.1):
+    n = int(seconds * RATE)
+    tone = [int(amp * 32767 * math.sin(2 * math.pi * hz * i / RATE)) for i in range(n)]
+    return [0] * int(lead * RATE) + tone + [0] * (int(total * RATE) - int(lead * RATE) - n)
+
+
+@pytest.mark.parametrize(("hz", "seconds"), [(2000, 0.6), (2000, 0.8), (3000, 0.6), (3000, 0.8), (4000, 0.6), (6000, 0.6)])
+def test_a_short_clean_tone_reads_its_frequency_and_no_clicks(hz, seconds):
+    a = analyse(_tone(hz, seconds), RATE)
+    assert a.frequency_hz is not None and abs(a.frequency_hz - hz) < hz * 0.01 and a.clicks == 0
+
+
+def test_rail_to_rail_bursts_on_a_loud_one_khz_tone_are_six_clicks():
+    clip = sine(seconds=1.0, hz=1000, amp=0.95)
+    for p in SPOTS:
+        clip[p : p + 10] = [32767] * 10
+        clip[p + 10 : p + 20] = [-32768] * 10
+    assert analyse(clip, RATE).clicks == 6
+
+
+def test_drops_to_the_other_rail_at_a_crest_are_clicks():
+    clip = sine(seconds=2.0, hz=440, amp=0.9)
+    for k in range(6):
+        crest = int((k * 0.3 + 0.1) * RATE) + 9  # sin peaks every 36.4 samples; find the nearest crest of the positive half
+        crest = max(range(crest, crest + 37), key=lambda i: clip[i])
+        clip[crest : crest + 2] = [-32768, -32768]
+    assert analyse(clip, RATE).clicks == 6
+
+
+@pytest.mark.parametrize("gain", [1.02, 1.5, 3.0, 5.0])
+def test_a_hard_clipped_tone_reads_at_most_one_click(gain):
+    clipped = [max(-32768, min(32767, int(v * gain))) for v in sine(seconds=2.0, hz=440, amp=0.5)]
+    a = analyse(clipped, RATE)
+    assert a.clicks <= 1
+
+
+def test_a_quiet_tone_over_noise_reads_no_clicks():
+    import random
+
+    rng = random.Random(3)
+    clip = [int(0.03 * 32767 * math.sin(2 * math.pi * 1000 * i / RATE) + rng.gauss(0, 0.003 * 32767 / 1.0))
+            for i in range(2 * RATE)]
+    assert analyse(clip, RATE).clicks == 0
+
+
+@pytest.mark.parametrize("hz", [440, 1000, 2000])
+def test_a_dropout_is_a_gap_not_two_clicks(hz):
+    clip = sine(seconds=5.0, hz=hz, amp=0.5)
+    for start in (0.8, 2.3, 3.9):
+        clip[int(start * RATE) : int((start + 0.02) * RATE)] = [0] * int(0.02 * RATE)
+    a = analyse(clip, RATE)
+    assert len(a.gaps) == 3 and a.clicks == 0
