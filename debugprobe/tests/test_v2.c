@@ -231,6 +231,38 @@ static void test_v2_step_selftest_mem_reset(void)
 	rig_free(&r);
 }
 
+/* review B1: a core whose init failed (or never ran) has ctr NULL; no v2 call may read through it */
+static void test_v2_failed_init_is_safe(void)
+{
+	mcpprobe_core c;
+	memset(&c, 0, sizeof c);
+	CHECK_EQ(mcpprobe_v2_mem_due(&c, 30), 0);
+	mcpprobe_v2_mem(&c, 1, 2, 3, 4, 5, 6);
+	mcpprobe_v2_ndsp_queue(&c, 0, 1);
+	mcpprobe_v2_ndsp_check(&c, 0, 0);
+	mcpprobe_v2_gpu_time(&c, 5);
+	mcpprobe_v2_step(&c, "x");
+	mcpprobe_v2_idle_begin(&c, 5);
+	CHECK_EQ(mcpprobe_v2_gpu_watch(&c, 99999999u, 50), 0);
+}
+
+static void test_v2_mem_due(void)
+{
+	rig r;
+	mcpprobe_counters *c;
+	ready(&r);
+	c = rig_ctr(&r);
+	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 1); /* nothing sampled yet */
+	mcpprobe_v2_mem(&r.core, 1, 2, 3, 4, 5, 6);
+	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 0);
+	c->frames = 29;
+	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 0);
+	c->frames = 30;
+	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 1);
+	CHECK_EQ(mcpprobe_v2_mem_due(&r.core, 30), 0); /* once per period */
+	rig_free(&r);
+}
+
 /* a v1 reader of a v2 mailbox: every v1 field unchanged by any v2 write (the v2 block is inside the old reserved space) */
 static void test_v2_v1_reader_unharmed(void)
 {
@@ -262,5 +294,7 @@ void run_v2(void)
 	RUN(test_v2_ndsp_and_peak);
 	RUN(test_v2_gpu_hang_once);
 	RUN(test_v2_step_selftest_mem_reset);
+	RUN(test_v2_failed_init_is_safe);
+	RUN(test_v2_mem_due);
 	RUN(test_v2_v1_reader_unharmed);
 }

@@ -91,6 +91,20 @@ void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t app_free, uint32_t sys_free, uin
 	mark(c, MCPPROBE_V2_G_MEM);
 }
 
+int mcpprobe_v2_mem_due(mcpprobe_core *c, uint32_t every)
+{
+	uint32_t frames;
+	if (!c->ok || c->ctr == NULL) {
+		return 0;
+	}
+	frames = (uint32_t)MP_LD(&c->ctr->frames);
+	if ((MP_LD(&v2(c)->v2_present) & MCPPROBE_V2_G_MEM) == 0u || frames - c->v2.last_mem_frame >= every) {
+		c->v2.last_mem_frame = frames;
+		return 1;
+	}
+	return 0;
+}
+
 /* ---- sound ---- */
 
 void mcpprobe_v2_ndsp_queue(mcpprobe_core *c, int chn, uint32_t pending_before)

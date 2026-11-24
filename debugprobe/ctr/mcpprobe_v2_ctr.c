@@ -239,7 +239,9 @@ void mcpprobe_c3d_frame_end(uint8_t flags)
 void mcpprobe_v2_ctr_frame_end(void)
 {
 	mcpprobe_core *c = core();
-	uint32_t frames = (uint32_t)MP_LD(&c->ctr->frames);
+	if (!c->ok) {
+		return; /* init failed or never ran: c->ctr is NULL (review B1) */
+	}
 	if (g_wblock_init && g_nwb > 0 && LightLock_TryLock(&g_wblock) == 0) {
 		int chn;
 		for (chn = 0; chn < MCPPROBE_V2_NDSP_CHN; chn++) {
@@ -249,7 +251,7 @@ void mcpprobe_v2_ctr_frame_end(void)
 		}
 		LightLock_Unlock(&g_wblock);
 	}
-	if (frames % MCPPROBE_MEM_EVERY == 0u) {
+	if (mcpprobe_v2_mem_due(c, MCPPROBE_MEM_EVERY)) {
 		struct mallinfo mi = mallinfo();
 		mcpprobe_v2_mem(c, osGetMemRegionFree(MEMREGION_APPLICATION), osGetMemRegionFree(MEMREGION_SYSTEM),
 		                osGetMemRegionFree(MEMREGION_BASE), linearSpaceFree(), vramSpaceFree(), (uint32_t)mi.uordblks);

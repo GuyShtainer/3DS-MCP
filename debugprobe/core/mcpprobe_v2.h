@@ -25,6 +25,10 @@ uint32_t mcpprobe_v2_idle_permille(uint64_t idle_ticks, uint64_t since_ticks, ui
 void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t app_free, uint32_t sys_free, uint32_t base_free, uint32_t linear_free,
                      uint32_t vram_free, uint32_t heap_used);
 
+/* 1 when a memory sample is due: the probe is up (0 whenever init failed or never ran) and either no sample was taken yet or
+   `every` frames passed since the last one; it records the frame count it answered 1 at. Never dereferences a missing mailbox. */
+int mcpprobe_v2_mem_due(mcpprobe_core *c, uint32_t every);
+
 /* Sound. queue_note: a buffer is about to be queued on channel chn while pending buffers (queued or playing) remain;
    ndsp_check: the frame-end look at a channel with pending buffers. A channel that had a buffer and has none pending at the
    check is "dry" (counted once until it is refilled); a buffer queued onto a channel with none pending that had one before
