@@ -1,4 +1,5 @@
-"""Every ``self._conn`` use in ``gdb/client.py`` sits in a function named in ``tests/fixtures/conn_allowlist.txt`` (KIT-PLAN S1)."""
+"""Every ``._conn`` attribute and every ``"_conn"`` string in the package sits in a function named in ``tests/fixtures/conn_allowlist.txt``
+(KIT-PLAN S1; N6: the whole package, any receiver, and ``getattr``/``setattr`` strings too)."""
 
 from __future__ import annotations
 
@@ -6,33 +7,46 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CLIENT = ROOT / "threeds_mcp" / "gdb" / "client.py"
+PACKAGE = ROOT / "threeds_mcp"
 ALLOWLIST = ROOT / "tests" / "fixtures" / "conn_allowlist.txt"
+
+
+def _hits(tree: ast.AST) -> list[ast.AST]:
+    return [
+        n for n in ast.walk(tree)
+        if (isinstance(n, ast.Attribute) and n.attr == "_conn") or (isinstance(n, ast.Constant) and n.value == "_conn")
+    ]  # fmt: skip
+
+
+def scan_source(source: str, module: str) -> dict[str, int]:
+    """``{module:Class.function: count}`` for every hit in ``source``."""
+    found: dict[str, int] = {}
+
+    def walk(node: ast.AST, stack: list[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+                inner = [*stack, child.name]
+                if isinstance(child, ast.ClassDef):
+                    walk(child, inner)
+                    continue
+                count = len(_hits(child))
+                if count:
+                    key = f"{module}:{'.'.join(inner)}"
+                    found[key] = found.get(key, 0) + count
+                # nested functions are counted inside their parent's walk
+            else:
+                walk(child, stack)
+
+    walk(ast.parse(source), [])
+    return found
 
 
 def scan() -> dict[str, int]:
     found: dict[str, int] = {}
-
-    class Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self.stack: list[str] = []
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            self.stack.append(node.name)
-            self.generic_visit(node)
-            self.stack.pop()
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self.stack.append(node.name)
-            name = ".".join(self.stack)
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Attribute) and sub.attr == "_conn" and isinstance(sub.value, ast.Name) and sub.value.id == "self":
-                    found[name] = found.get(name, 0) + 1
-            self.stack.pop()
-
-        visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
-
-    Visitor().visit(ast.parse(CLIENT.read_text()))
+    for path in sorted(PACKAGE.rglob("*.py")):
+        module = path.relative_to(PACKAGE).with_suffix("").as_posix()
+        for name, count in scan_source(path.read_text(), module).items():
+            found[name] = found.get(name, 0) + count
     return found
 
 
@@ -47,4 +61,14 @@ def allowed() -> dict[str, int]:
 
 
 def test_conn_touched_only_in_allowlist() -> None:
-    assert scan() == allowed(), "a self._conn use moved: edit tests/fixtures/conn_allowlist.txt in the same diff"
+    assert scan() == allowed(), "a _conn use moved: edit tests/fixtures/conn_allowlist.txt in the same diff"
+
+
+def test_the_scan_sees_aliases_other_receivers_and_strings() -> None:
+    src = (
+        "class A:\n"
+        "    def f(self, client):\n"
+        "        s = self\n"
+        "        return s._conn, client._conn, getattr(self, '_conn')\n"
+    )
+    assert scan_source(src, "m") == {"m:A.f": 3}
