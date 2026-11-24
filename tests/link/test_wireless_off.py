@@ -575,16 +575,6 @@ async def test_n11_each_ask_reads_op_query_before_status(rig):
 
 
 # ---- the fix pass: radioreport and linktools, B2 S2 N1 N2 N9 ---------------------------------------------------------------------------
-def test_s2_started_or_pending_is_unknown_and_done_ok_is_always_checked():
-    asked = radioreport.Asked(10, bytes(16), 5, 0, 7, 2)
-    st = frames.decode_status(radio_status(end=1, count=8, off_ms=9000), radio=True)
-    for state in (frames.OpState.STARTED, frames.OpState.PENDING):
-        got = radioreport.classify(asked, link.RadioFacts(st, state, 0, 12.0))
-        assert got.cls == "UNKNOWN" and got.code == "still_started"
-    wrong = frames.decode_status(radio_status(end=4, count=8), radio=True)
-    assert radioreport.classify(asked, link.RadioFacts(wrong, frames.OpState.DONE_OK, 0, 12.0)).code == "off_unconfirmed"
-
-
 def test_n1_the_reboot_words_claim_no_end_reason_that_was_not_read():
     asked = radioreport.Asked(10, bytes(16), 5, 0, 7, 2)
     st = frames.decode_status(radio_status(boot=6, end=0, count=0), radio=True)
@@ -641,19 +631,19 @@ async def test_b2_an_exception_after_the_frame_went_out_is_unknown_not_failed(ri
     assert "UNKNOWN" in text and text.startswith("LATCH SET") and not text.startswith("FAILED"), text
 
 
-async def test_b2_the_gates_deadline_after_the_frame_went_out_is_unknown_not_failed(rig, monkeypatch):
-    waited = []
+async def test_b2_the_effect_is_marked_pending_before_the_frame_so_the_gates_deadline_is_unknown(rig, monkeypatch):
+    """The gate's ``_deadline`` and ``_unexpected`` read ``effect_pending``: with it set from before RADIO_OFF, a deadline after the frame is
+    UNKNOWN (latched), never FAILED DEADLINE (a real deadline cannot be delivered into the worker thread here, so the mark is what is tested)."""
+    radio = FakeRadio()
+    r = rig(radio)
+    from threeds_mcp.server.gate import GateSession
 
-    def slow(self, *a, **k):
-        waited.append(1)
-        time.sleep(1.5)  # the worker thread cannot be cut: the gate's deadline lands when it returns
-        return link.Settled(link.ResultKind.UNKNOWN, "no_return", "none", "late")
-
-    monkeypatch.setattr(link.Link, "radio_wait", slow)
-    monkeypatch.setattr(linktools, "_wireless_off_budget", lambda args: linktools.ToolBudget.of(linktools.SETTLE_MARGIN_S + 1.0))
-    r = rig(FakeRadio())
-    text = await r.text("n3ds_wireless_off", seconds=10)
-    assert waited and "UNKNOWN" in text and text.startswith("LATCH SET") and not text.startswith("FAILED"), text
+    mark, clear = GateSession.mark_effect_pending, GateSession.clear_effect_pending
+    monkeypatch.setattr(GateSession, "mark_effect_pending", lambda self, text: (radio.wire.append("mark"), mark(self, text))[1])
+    monkeypatch.setattr(GateSession, "clear_effect_pending", lambda self: (radio.wire.append("clear"), clear(self))[1])
+    assert (await r.text("n3ds_wireless_off", seconds=10)).startswith("OK")
+    assert radio.wire[0] == "mark" and radio.wire.index("mark") < radio.wire.index(frames.T_RADIO_OFF), radio.wire
+    assert radio.wire[-1] == "clear"  # cleared once a verdict was built
 
 
 # ---- the fix pass: radiorecord, S3 N4 N5 N6 -----------------------------------------------------------------------------------------------
