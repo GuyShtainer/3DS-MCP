@@ -1044,15 +1044,20 @@ int plat_has_arm(void)
 /* A set without the title commands has no host/plat_am.c: the file layer's per-job arena comes from here (plat_am.c has the counted one). */
 uint8_t *plat_job_arena_take(size_t *cap)
 {
-    uint8_t *p = (uint8_t *)malloc(512u * 1024u);
+    size_t n = px.job_cap != 0u ? px.job_cap : 512u * 1024u;
+    uint8_t *p = (uint8_t *)malloc(n);
     if (p != NULL) {
-        *cap = 512u * 1024u;
+        *cap = n;
+        px.job_live++;
     }
     return p;
 }
 
 void plat_job_arena_give(uint8_t *p)
 {
+    if (p != NULL) {
+        px.job_live--;
+    }
     free(p);
 }
 #endif

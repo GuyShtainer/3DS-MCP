@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "../src/core/cmd_fs.h"
+#include "plat_am.h"
 #include "plat_mem.h"
 #include "testmac.h"
 
@@ -40,8 +41,14 @@ static RFrame g_f[16];
 static int g_closed;
 static uint8_t g_op[16];
 
+static int g_perjob; /* S2: 1 = the console's way: cmd_fs_attach, the 512 KB arena taken per job and given back at its end */
+
 static void fs_up(int allow)
 {
+    if (g_perjob) {
+        cmd_fs_attach(&g_c, &g_fs, allow ? 1u : 0u);
+        return;
+    }
     cmd_fs_init(&g_c, &g_fs, g_arena, sizeof g_arena, allow);
     (void)cmd_fs_grants_load(&g_c);
 }
@@ -1991,6 +1998,86 @@ static void test_s1_download_fail(void)
     expect(cmd0(BLK, CMD_T_FS_STAT, "/3ds", NULL, 0u) == 0u, "FS_STAT on the same connection: OK, not BUSY");
 }
 
+/* S2 (M6d fix look): every path that takes the per-job arena gives it back, and bulk_running goes with it. */
+static int job_live(void)
+{
+#ifdef MCP_TITLES
+    return am.arena_live;
+#else
+    return px.job_live;
+#endif
+}
+
+static void idle_check(const char *what)
+{
+    char m[96];
+    snprintf(m, sizeof m, "%s: no arena held, flag clear, transfer idle", what);
+    expect(job_live() == 0 && g_fs.arena == NULL && g_c.link.bulk_running == 0 && g_fs.x.state == XS_IDLE, m);
+}
+
+static void test_per_job_files(void)
+{
+    const uint64_t size = 5u * MIB;
+    uint8_t sha[32];
+    int ok = 0;
+    g_perjob = 1;
+    am_reset();
+    am.bulk_watch = &g_c.link.bulk_running; /* the fake take counts a take made before bulk_running was set */
+    world(1);
+    open_basic();
+    idle_check("attached");
+    pat_sha(0, size, 5, sha);
+    /* a whole write, then a read to its close */
+    expect(write_whole(BLK, "/3ds/pj.bin", size, 5, 5) == 0u, "per-job write");
+    work();
+    idle_check("a write at its end");
+    expect(rbegin(BLK, "/3ds/pj.bin", 0, (uint32_t)size) == 0u, "per-job read begin");
+    expect(job_live() == 1 && g_c.link.bulk_running == 1, "a read holds the arena and the flag");
+    expect(download(BLK, 0, 5, &ok) == (long)size && ok, "per-job read to its close");
+    work();
+    idle_check("a read at its close");
+    /* a read whose link goes before the download ends */
+    expect(rbegin(BLK, "/3ds/pj.bin", 0, (uint32_t)size) == 0u, "read begin 2");
+    drop(BLK);
+    work();
+    idle_check("a dropped read");
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen after the dropped read");
+    /* a read refused after the take: a missing file, a folder */
+    expect(rbegin(BLK, "/3ds/none.bin", 0, 10u) != 0u, "read of a missing file refused");
+    idle_check("a refused read");
+    expect(rbegin(BLK, "/3ds", 0, 10u) != 0u, "read of a folder refused");
+    idle_check("a read of a folder");
+    /* a write refused after the take: a folder in the way */
+    expect(wbegin(BLK, "/3ds", 100u, sha, 0) != 0u, "write begin onto a folder refused");
+    idle_check("a refused write begin");
+    /* an aborted write, a dropped write */
+    expect(wbegin(BLK, "/3ds/pa.bin", size, sha, 0) == 0u && job_live() == 1, "write begin holds the arena");
+    expect(rc_of(go(BLK, CMD_T_ABORT, 0, NULL, 0u)) == 0u, "abort the write");
+    work();
+    idle_check("an aborted write");
+    expect(wbegin(BLK, "/3ds/pd.bin", size, sha, 0) == 0u && upload(BLK, 0, 1u * MIB, 5) == 0, "write begin, some bytes");
+    drop(BLK);
+    work();
+    idle_check("a dropped write");
+    /* a write whose OK was never delivered (the link goes before the reply) */
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen");
+    expect(wbegin(BLK, "/3ds/pd.bin", size, sha, 1) == 0u, "mode 0/1 resume begin");
+    drop(BLK);
+    work();
+    idle_check("a resume begin dropped");
+    /* mode 2: a resume from the card after a reboot: the hash job reads the part file into the arena */
+    reboot();
+    plat_mem_mkdirs("/3ds");
+    expect(open_role(BLK, MCP_ROLE_BULK) == 0 && open_role(CTL, MCP_ROLE_CONTROL) == 0, "reopen after the reboot");
+    expect(wbegin(BLK, "/3ds/pd.bin", size, sha, 1) == 0u, "mode 2 resume begin");
+    expect(upload(BLK, g_N, size, 5) == 0 && wend(BLK) == 0u && file_is("/3ds/pd.bin", size, 5), "the mode 2 resume finishes the file");
+    work();
+    idle_check("a mode 2 resume at its end");
+    expect(am.bulk_bad == 0, "S1: no take came before bulk_running was set");
+    am_reset();
+    g_perjob = 0;
+}
+
 #define RUN(t) (printf("  %s\n", #t), fflush(stdout), t())
 
 int main(void)
@@ -2033,6 +2120,7 @@ int main(void)
     RUN(test_data_refused);
     RUN(test_s1_upload_fail_through_session);
     RUN(test_s1_download_fail);
+    RUN(test_per_job_files);
     printf("%lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }
