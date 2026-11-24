@@ -796,10 +796,12 @@ static Result McpPlat_RadioSet(int on)
     return r;
 }
 
+#ifdef MCP_RADIO
 static uint8_t McpPlat_RadioByte(void)
 {
     return *(vu8 *)((0x10140000 | (1u << 31)) + 0x180);
 }
+#endif
 #endif
 
 #ifdef MCP_SELFTEST_RADIO
