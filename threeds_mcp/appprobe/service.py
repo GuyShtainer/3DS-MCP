@@ -785,7 +785,10 @@ def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...]
 
 def _v2_summary(counters: Counters, uptime_ms: int) -> dict[str, Any]:
     """The ABI 1.1 fields: every key is present, ``None`` when the app is older or the group is not reported."""
-    return {**{k: getattr(counters, k) for k in _V2_KEYS}, "idle_permille": _idle_permille(counters, uptime_ms)}
+    out = {k: getattr(counters, k) for k in _V2_KEYS}
+    if counters.step_seq is not None and counters.step_seq % 2 == 1:
+        out["step_name"] = None  # the name is being written (O7); a reader retries
+    return {**out, "idle_permille": _idle_permille(counters, uptime_ms)}
 
 
 def summarise_counters(counters: Counters, header: Header, pub_uptime_ms: int | None = None) -> dict[str, Any]:
