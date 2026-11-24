@@ -354,6 +354,12 @@ class GdbClient:
         handshake handler classifies it as it always did."""
         return await conn.transact("?", timeout) == b"W00"
 
+    def _raw_conn(self, purpose: str) -> RspStream | None:
+        """The control connection for a site that talks to it directly (R1.4 (e)): the guard first, so under a live catch session
+        the site is REFUSED and never sees a socket the reader owns."""
+        self._conn_for(purpose)
+        return self._conn
+
     async def _open(self) -> LumaCheck:
         """Connect, negotiate, and read the Luma version: a NEW connection is a NEW Luma check."""
         self._conn_for("opening a new connection")
@@ -687,7 +693,7 @@ class GdbClient:
         True when a ``D`` reply confirmed the detach. Bounded by ``CLEANUP_BOUND_S``.
         """
         confirmed = False
-        conn = self._conn
+        conn = self._raw_conn("cleaning up the control connection")
         if conn is not None and not conn.pending:
             with anyio.move_on_after(CLEANUP_BOUND_S):
                 try:
@@ -737,7 +743,7 @@ class GdbClient:
     async def _read_halted(
         self, proc: ProcessInfo, address: int, length: int, build: tuple[int, bytes] | None, budget: float, *, leave_running: bool
     ) -> bytes:
-        conn = self._conn
+        conn = self._raw_conn("a halted read")
         assert conn is not None  # _list just ensured it  # noqa: S101
         halt = _Halt(anyio.current_time())
         stamps: dict[str, float] = {}
@@ -799,7 +805,7 @@ class GdbClient:
 
     async def _read_running(self, name: str, address: int, length: int, build: tuple[int, bytes] | None) -> bytes:
         """A read of the process this connection left attached and continued; the build id is checked on every call."""
-        conn = self._conn
+        conn = self._raw_conn("a running read")
         assert conn is not None  # noqa: S101
         halt = _Halt(anyio.current_time())
         chunks = math.ceil(length / MEM_READ_MAX) + (1 if build is not None else 0)
@@ -1066,7 +1072,7 @@ class GdbClient:
     async def _end_attached_checked(self) -> None:
         """R1.4 (g): a session never starts beside ``_attached``; that attachment is ended with a checked ``D`` first (an
         unconfirmed one is UNKNOWN and no session starts)."""
-        conn = self._conn
+        conn = self._raw_conn("ending the attachment")
         if self._attached is None or conn is None:
             return
         halt = _Halt(anyio.current_time(), possibly=True)

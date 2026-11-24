@@ -1,0 +1,12 @@
+# Every `self._conn` use in threeds_mcp/gdb/client.py, by function: "<Class.function> <count>  # the row or guard that covers it".
+# A change that adds a use edits this file in the same diff (KIT-PLAN S1, R1.4 (e)).
+GdbClient.__init__ 1  # the field
+GdbClient._drop 2  # guard: _conn_for runs first (row _open, the drop sites)
+GdbClient._raw_conn 1  # guard: _conn_for runs first; every direct reader below goes through it
+GdbClient._open 1  # guard at entry; stores the new connection
+GdbClient._ensure 3  # guard at entry; hands the connection out
+GdbClient._list 1  # a live session returns first (row _list); only the no-session path reads it
+GdbClient.check 2  # a live session returns its cached check first (row check); only the no-session path reads it
+GdbClient.kill 1  # a live session is handled at method entry (row kill); the identity compare is the no-session path
+GdbClient._release_session 1  # closes the ended session's slot; runs with no live session
+GdbClient._handover 1  # hands the stream to the session: the one place _conn is cleared for it
