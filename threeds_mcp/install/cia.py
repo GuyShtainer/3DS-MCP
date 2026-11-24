@@ -63,6 +63,7 @@ class CiaInfo:
     size: int
     sha1: str
     code_compressed: bool = False  # exheader compress bit; BLZ decompression is not implemented (scope change)
+    services: tuple[str, ...] = ()  # the exheader's ARM11 service access list (KIT-PLAN R10.2); empty names left out
 
 
 def _align(value: int, to: int = 0x40) -> int:
@@ -102,6 +103,20 @@ def read_regular(path: Path, max_bytes: int) -> bytes:
     if len(data) > max_bytes:
         raise CiaError("CIA_INVALID", f"larger than {max_bytes} bytes")
     return data
+
+
+SERVICE_LIST_AT = 0x250  # exheader offsets of the ARM11 local caps' service access list (3dbrew "NCCH/Extended Header")
+SERVICE_LIST_ENTRIES = 32 + 2  # 32 entries at 0x250, then the 2 extended entries at 0x350; 8 bytes each, NUL padded
+
+
+def _services(exh: bytes) -> tuple[str, ...]:
+    """The service names the exheader asks for (printable ASCII only; an entry that is not printable is shown as ``?``-filled)."""
+    names = []
+    for index in range(SERVICE_LIST_ENTRIES):
+        raw = exh[SERVICE_LIST_AT + 8 * index : SERVICE_LIST_AT + 8 * index + 8].split(b"\0", 1)[0]
+        if raw:
+            names.append("".join(chr(b) if 0x20 <= b < 0x7F else "?" for b in raw))
+    return tuple(names)
 
 
 def _segment(exh: bytes, at: int) -> Segment:
@@ -212,7 +227,7 @@ def _parse(data: bytes) -> CiaInfo:
     return CiaInfo(
         title_id=title_id, save_size=save_size, content0_encrypted=False, nocrypto=True, text=text, ro=ro, data=dat,
         code=code, code_sha1=hashlib.sha1(code).hexdigest(), size=len(data), sha1=hashlib.sha1(data).hexdigest(),
-        code_compressed=compressed,
+        code_compressed=compressed, services=_services(exh),
     )  # fmt: skip
 
 

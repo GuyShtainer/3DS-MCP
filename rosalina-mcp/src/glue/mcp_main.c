@@ -31,6 +31,7 @@
 #include "ini.h"
 #include "page.h"
 #include "fsseq.h"
+#include "cmd_fs.h"
 #include "netctl.h"
 #include "lists.h"
 
@@ -672,6 +673,16 @@ bool McpMain_LinkRunning(void)
     }
 }
 
+static u32 g_upd_sha4; /* S2: the 4 SHA bytes the page showed, stored before the request bit is set */
+
+void McpMain_RequestUpdate(u32 req, const u8 sha4[4])
+{
+    u32 v;
+    memcpy(&v, sha4, 4u);
+    __atomic_store_n(&g_upd_sha4, v, __ATOMIC_SEQ_CST);
+    McpMain_Request(req);
+}
+
 void McpMain_Request(u32 req)
 {
     if (!g_work_made || g_inert != 0u || req == 0u)
@@ -708,6 +719,7 @@ static void apply_live(void)
     c->perm_bits = g_cfg.perm_bits;
     c->delete_setting = g_cfg.delete_setting;
     plat_unlock();
+    cmd_fs_set_allow_write(c, (g_cfg.perm_bits & 1u) != 0u); /* B1: the setter takes the lock itself; a preset with writes off stops a running link's writes */
 }
 
 static void req_reset(void)
@@ -745,6 +757,16 @@ void McpMain_ServeRequests(void)
     }
     if ((r & MCP_REQ_FORGET) != 0u)
         McpBoot_Log("key_forget", (u32)McpPlat_KeyForget(), true);
+    if ((r & (MCP_REQ_UPDATE_DISCARD | MCP_REQ_UPDATE_USE)) != 0u)
+    {
+        u32 v = __atomic_load_n(&g_upd_sha4, __ATOMIC_SEQ_CST);
+        u8 sha4[4];
+        memcpy(sha4, &v, 4u);
+        if ((r & MCP_REQ_UPDATE_DISCARD) != 0u)
+            cmd_update_discard(McpWork_Cmd(), sha4); /* M6d: only the page's X sets it; S2: only for the file it showed */
+        if ((r & MCP_REQ_UPDATE_USE) != 0u)
+            cmd_update_use(McpWork_Cmd(), sha4);     /* M6d: the swap; the next boot loads the new module */
+    }
     if ((r & MCP_REQ_DISABLE) != 0u)
     {
         McpMain_GetIni(&t);

@@ -1,0 +1,380 @@
+"""K5 (mcp-305): the probe's request, marker and answer files over the link, against the real console core (``fakeconsole``).
+The same cases run on both routes: the link (LinkProbeFiles) and the vFile stand-in (a dict), and must agree."""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.link.conftest import KEY as FAKE_KEY
+from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fixtures
+from threeds_mcp.appprobe.transport_link import LinkProbeFiles
+from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
+from threeds_mcp.link import client as link
+from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.server.linkrun import GrantView, LinkRunner
+from threeds_mcp.server.results import Reason, Refused, Unknown
+from threeds_mcp.server.routing import RouteTable
+
+pytestmark = pytest.mark.anyio
+PROC = "tapp"
+SESSION, SEQ = 0x11, 0x22
+FOLDER = f"sdmc:/3ds-mcp/probe/{PROC}"
+REQ = f"{FOLDER}/req-{SESSION:08x}-{SEQ:08x}.bin"
+GO = f"{FOLDER}/go-{SESSION:08x}-{SEQ:08x}-00000001-00000002"
+RSP = f"{FOLDER}/rsp-{SESSION:08x}-{SEQ:08x}.bin"
+KW = {"time_cap_s": 20.0, "session": SESSION, "seq": SEQ, "proc8": PROC}
+
+
+class StockFiles:
+    """The vFile route's stand-in: a dict of files with the same four methods and the same refusals for the same names."""
+
+    cap_bytes = 4096
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {FOLDER: b""}
+        self.puts: list[str] = []
+
+    async def exists(self, path: str, *, time_cap_s: float | None = None) -> bool:
+        return path in self.files
+
+    async def put_new(self, path, data, *, on_sent=None, **_kw):  # noqa: ANN001, ANN003
+        if path in self.files:
+            raise ProbeNameTaken(path)
+        if on_sent:
+            on_sent()
+        self.files[path] = data
+        self.puts.append(path)
+        return "stock"
+
+    async def get_probe_answer(self, path, *, offset=0, count=None, **_kw):  # noqa: ANN001, ANN003
+        if path not in self.files:
+            raise FileNotFoundError(path)
+        data = self.files[path]
+        return data if count is None else data[offset:offset + count]
+
+
+class Rig:
+    def __init__(self, fake, *, detection=True):
+        self.fake = fake()
+        table = RouteTable((lambda: det()) if detection else None, lambda: 0.0)
+        if detection:
+            table.refresh()
+        target = link.LinkTarget("127.0.0.1", FAKE_KEY, self.fake.port)
+        self.links: list[link.Link] = []
+
+        def factory(t):  # noqa: ANN001, ANN202
+            lk = link.Link(t, clock=link.Clock(SCALE), io_timeout=10.0)
+            self.links.append(lk)
+            return lk
+
+        self.runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=factory)
+        self.stock = StockFiles()
+        self.records: list[dict] = []
+        self.files = LinkProbeFiles(self.runner, self.stock, record=self.records.append)
+        with factory(target) as lk:  # the app's probe folder, as the app makes it
+            FsOps(lk).mkdir("/3ds-mcp/probe") if FsOps(lk).stat("/3ds-mcp/probe").code == "not_found" else None
+            assert FsOps(lk).mkdir(f"/3ds-mcp/probe/{PROC}").kind is link.ResultKind.OK
+
+    def peek(self, console_path: str):
+        # the fake serves one connection at a time: look through the link the files object keeps
+        lk = self.files._open(10.0)  # noqa: SLF001
+        return self.files._retrying(lk, lambda: FsOps(lk).get(console_path, 1 << 20))  # noqa: SLF001
+
+    def close(self):
+        self.files.close()
+        for lk in self.links:
+            lk.close()
+
+
+@pytest.fixture
+def rig(fake):
+    made: list[Rig] = []
+
+    def make(**kw):
+        made.append(Rig(fake, **kw))
+        return made[-1]
+
+    yield make
+    for r in made:
+        r.close()
+
+
+async def test_a_request_and_a_marker_go_over_the_link_and_the_transcript_says_so(rig):
+    r = rig()
+    sent: list[int] = []
+    done = await r.files.put_new(REQ, b"R" * 64, **KW)
+    assert done.size == 64 and r.files.last_route == "link" and not r.stock.puts
+    assert r.peek(REQ[5:] ).value == b"R" * 64
+    assert r.peek(REQ[5:] + ".tmp").code == "not_found"
+    await r.files.put_new(GO, b"\0\0\0\0", on_sent=lambda: sent.append(1), **KW)
+    assert sent == [1] and r.peek(GO[5:]).value == b"\0\0\0\0"
+    assert [x["route"] for x in r.records] == ["link", "link"] and r.records[0]["outcome"] == "ok" and r.records[0]["kind"] == "req"
+
+
+async def test_a_taken_name_is_never_overwritten(rig):
+    r = rig()
+    await r.files.put_new(REQ, b"first", **KW)
+    with pytest.raises(ProbeNameTaken):
+        await r.files.put_new(REQ, b"second", **KW)
+    assert r.peek(REQ[5:]).value == b"first"
+
+
+async def test_two_writers_racing_on_one_request_name_give_one_ok_and_one_write_race(rig, monkeypatch):
+    r = rig()
+    real_write = FsOps.write
+
+    def write_then_rival(self, path, data, budget_s=None):  # noqa: ANN001, ANN202
+        done = real_write(self, path, data, budget_s)
+        if path.endswith(".tmp"):  # the other writer's rename lands between our write and our rename
+            assert real_write(self, path[: -len(".tmp")], b"rival", budget_s).kind is link.ResultKind.OK
+        return done
+
+    monkeypatch.setattr(FsOps, "write", write_then_rival)
+    with pytest.raises(FilesFailed) as lost:
+        await r.files.put_new(REQ, b"mine", **KW)
+    assert lost.value.reason is Reason.PROBE_WRITE_RACE
+    assert r.peek(REQ[5:]).value == b"rival" and r.peek(REQ[5:] + ".tmp").code == "not_found"
+    assert r.records[-1]["outcome"] == "failed"
+    monkeypatch.undo()
+    other = f"{FOLDER}/req-{SESSION:08x}-{0x23:08x}.bin"
+    done = await r.files.put_new(other, b"x", **{**KW, "seq": 0x23})  # a free name afterwards: OK on the link, not the old route
+    assert done.size == 1 and r.files.last_route == "link" and not r.stock.puts
+    assert r.peek(other[5:]).value == b"x"
+
+
+async def test_a_marker_that_loses_the_race_is_name_taken(rig, monkeypatch):
+    r = rig()
+    real_write = FsOps.write
+
+    def write_then_rival(self, path, data, budget_s=None):  # noqa: ANN001, ANN202
+        done = real_write(self, path, data, budget_s)
+        if path.endswith(".tmp"):
+            real_write(self, path[: -len(".tmp")], b"\0\0\0\0", budget_s)
+        return done
+
+    monkeypatch.setattr(FsOps, "write", write_then_rival)
+    sent: list[int] = []
+    with pytest.raises(ProbeNameTaken):
+        await r.files.put_new(GO, b"\0\0\0\0", on_sent=lambda: sent.append(1), **KW)
+    assert sent == [1]
+
+
+@pytest.mark.parametrize("path", [
+    f"{FOLDER}/req-notahex-00000022.bin", f"{FOLDER}/rsp-{SESSION:08x}-{SEQ:08x}.bin", f"{FOLDER}/boot.txt",
+    f"{FOLDER}/req-{SESSION:08x}-{SEQ:08x}.bin.tmp", f"{FOLDER}/req-{SESSION + 1:08x}-{SEQ:08x}.bin",
+    "sdmc:/3ds-mcp/probe/other/req-00000011-00000022.bin", "sdmc:/3ds-mcp/x.bin", f"{FOLDER}/sub/req-{SESSION:08x}-{SEQ:08x}.bin",
+])
+async def test_a_write_outside_the_two_name_forms_is_refused_and_nothing_is_sent(rig, path):
+    r = rig()
+    with pytest.raises(Refused):
+        await r.files.put_new(path, b"x", **KW)
+    assert not r.stock.puts and not r.records
+
+
+async def test_with_the_link_down_the_old_route_is_used(rig):
+    r = rig(detection=False)
+    await r.files.put_new(REQ, b"abc", **KW)
+    assert r.files.last_route == "stock" and r.stock.puts == [REQ] and not r.records  # the stock route writes its own transcript line
+    assert await r.files.exists(REQ) is True
+
+
+@pytest.mark.parametrize("route", ["link", "stock"])
+async def test_the_same_answers_on_both_routes(rig, route):
+    r = rig(detection=route == "link")
+    path_in_console = RSP[5:]
+    if route == "link":
+        assert FsOps(r.files._open(10.0)).write(path_in_console, bytes(range(200))).kind is link.ResultKind.OK  # noqa: SLF001
+    else:
+        r.stock.files[RSP] = bytes(range(200))
+    assert await r.files.exists(FOLDER) is True
+    assert await r.files.exists(RSP) is True and await r.files.exists(RSP + "x") is False
+    assert r.files.last_route == route
+    assert await r.files.get_probe_answer(RSP, proc8=PROC, session=SESSION, seq=SEQ) == bytes(range(200))
+    assert await r.files.get_probe_answer(RSP, proc8=PROC, session=SESSION, seq=SEQ, offset=10, count=5) == bytes(range(10, 15))
+    with pytest.raises(FileNotFoundError):
+        await r.files.get_probe_answer(f"{FOLDER}/rsp-{SESSION:08x}-{SEQ + 1:08x}.bin", proc8=PROC, session=SESSION, seq=SEQ + 1)
+    with pytest.raises(Refused):
+        await r.files.get_probe_answer(REQ, proc8=PROC, session=SESSION, seq=SEQ)  # a request is never read back
+
+
+# ---- S1 (review KIT-K4A-K5-ASBUILT): the kept link is only for one probe tool call -----------------------------------
+async def test_a_connection_closed_between_two_writes_is_retried_on_the_link(rig):
+    r = rig()
+    await r.files.put_new(REQ, b"R" * 8, **KW)
+    r.files._link._clients[link.frames.ROLE_BULK]._sock.close()  # noqa: SLF001 - the console closed it (another tool's AUTH replaced the role)
+    await r.files.put_new(GO, b"\0\0\0\0", **KW)
+    assert r.files.last_route == "link" and not r.stock.puts and r.runner.routes._stale is False  # noqa: SLF001
+    assert r.peek(GO[5:]).value == b"\0\0\0\0"
+
+
+async def test_the_link_is_closed_when_the_call_ends_and_when_the_route_is_lost(rig):
+    r = rig()
+    await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert r.files._link is not None  # noqa: SLF001
+    r.files.end_call()
+    assert r.files._link is None  # noqa: SLF001
+    await r.files.put_new(GO, b"\0\0\0\0", **KW)  # reopens by itself
+    assert r.files._link is not None  # noqa: SLF001
+    r.runner.routes.mark_lost("test")  # a reboot or a wireless off: the route table's lost hook
+    assert r.files._link is None  # noqa: SLF001
+
+
+async def test_the_probe_service_scope_ends_the_link_when_a_tool_call_ends(rig):
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from threeds_mcp.appprobe.service import _scoped  # noqa: PLC0415
+
+    r = rig()
+
+    class Svc:
+        transport = SimpleNamespace(writes=0)
+        files = r.files
+
+        @_scoped
+        async def op(self):  # noqa: ANN202
+            await self.files.put_new(REQ, b"R" * 8, **KW)
+            assert self.files._link is not None  # noqa: SLF001
+
+    await Svc().op()
+    assert r.files._link is None  # noqa: SLF001
+
+
+# ---- S2: a BUSY answer is the console's own, not "the link could not start" --------------------------------------------
+def _stat_answers(monkeypatch, settled: link.Settled) -> list[str]:
+    calls: list[str] = []
+
+    def stat(self, path, budget_s=None):  # noqa: ANN001, ANN202
+        calls.append(path)
+        return settled
+
+    monkeypatch.setattr(FsOps, "stat", stat)
+    return calls
+
+
+async def test_a_wireless_off_busy_on_the_stat_is_failed_busy_and_never_sent_down_the_other_road(rig, monkeypatch):
+    r = rig()
+    calls = _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, "busy", "console_reply", "console error: BUSY (4)", detail=0x1D02))
+    with pytest.raises(FilesFailed) as busy:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert busy.value.reason is Reason.BUSY and "wireless off is in progress" in busy.value.text
+    assert len(calls) == 1  # 0x1D02 is never renewed or retried
+    assert not r.stock.puts and r.files.last_route == "link" and r.runner.routes._stale is False  # noqa: SLF001
+
+
+async def test_a_held_role_busy_is_retried_then_still_failed_busy_without_the_other_road(rig, monkeypatch):
+    r = rig()
+    calls = _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, "busy", "console_reply", "console error: BUSY (4)"))
+    with pytest.raises(FilesFailed) as busy:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert busy.value.reason is Reason.BUSY and len(calls) == 4 and not r.stock.puts
+    assert r.runner.routes._stale is False  # noqa: SLF001
+
+
+@pytest.mark.parametrize("code", ["path_policy", "not_granted", "protocol"])
+async def test_any_other_stat_answer_is_failed_link_error_without_losing_the_route(rig, monkeypatch, code):
+    r = rig()
+    _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, code, "console_reply", "no"))
+    with pytest.raises(FilesFailed) as failed:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert failed.value.reason is Reason.LINK_ERROR and not r.stock.puts and r.runner.routes._stale is False  # noqa: SLF001
+
+
+async def test_a_busy_read_is_failed_busy_on_exists_and_get(rig, monkeypatch):
+    r = rig()
+    _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, "busy", "console_reply", "x", detail=0x1D02))
+    with pytest.raises(FilesFailed) as busy:
+        await r.files.exists(RSP)
+    assert busy.value.reason is Reason.BUSY and r.runner.routes._stale is False  # noqa: SLF001
+    with pytest.raises(FilesFailed) as busy2:
+        await r.files.get_probe_answer(RSP, proc8=PROC, session=SESSION, seq=SEQ, count=4)
+    assert busy2.value.reason is Reason.BUSY
+
+
+# ---- S3: the transport round on both routes, the UNKNOWN marker branch, the start-failure fallback ----------------------
+NONCE = 0x5EED1234
+
+
+class AppTime:
+    """Virtual time for ``FilesTransport``; every ``sleep`` is the app's turn: it answers a request whose ``go-`` marker is there."""
+
+    def __init__(self, app) -> None:  # noqa: ANN001
+        self.t, self.app = 5000.0, app
+
+    def mono(self) -> float:
+        return self.t
+
+    def wall(self) -> float:
+        return 1.8e9 + self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.t += seconds
+        self.app()
+
+
+def _transport_rig(r: Rig, route: str):  # noqa: ANN001, ANN202
+    from tests.appprobe_support import PCal  # noqa: PLC0415
+    from threeds_mcp.appprobe.clock import ClockFit  # noqa: PLC0415
+    from threeds_mcp.appprobe.request import CMD_HELLO, encode_response, response_name  # noqa: PLC0415
+    from threeds_mcp.appprobe.transport_files import AppLink, Effect, FilesTransport  # noqa: PLC0415
+
+    answered: list[str] = []
+    session = 0x0A0B0C0D
+
+    def names() -> list[str]:
+        if route == "stock":
+            return [p.rsplit("/", 1)[1] for p in r.stock.files if p.startswith(FOLDER + "/")]
+        lk = r.files._open(10.0)  # noqa: SLF001
+        return [e.name for e in FsOps(lk).list(f"/3ds-mcp/probe/{PROC}").value]
+
+    def app() -> None:  # the app: a marker for seq 1 is there and no answer yet: write the hello answer
+        rsp = response_name(session, 1)
+        if answered or not any(n.startswith("go-") for n in names()):
+            return
+        data = encode_response(CMD_HELLO, 0, nonce=NONCE, session=session, seq=1, payload=b"hello")
+        if route == "stock":
+            r.stock.files[f"{FOLDER}/{rsp}"] = data
+        else:
+            assert FsOps(r.files._open(10.0)).write(f"/3ds-mcp/probe/{PROC}/{rsp}", data).kind is link.ResultKind.OK  # noqa: SLF001
+        answered.append(rsp)
+
+    transport = FilesTransport(r.files, PCal({"probe_put_s": 30.0}), AppTime(app), session=session)
+    app_link = AppLink("tapp", FOLDER, 42, ClockFit(50.0, 5.0))
+    effect = Effect(lambda _text: None, lambda: None, lambda: 1e9)
+    return transport, app_link, effect, CMD_HELLO, answered
+
+
+@pytest.mark.parametrize("route", ["link", "stock"])
+async def test_one_transport_round_gives_the_same_answer_on_both_routes(rig, route):
+    r = rig(detection=route == "link")
+    transport, app_link, effect, cmd, answered = _transport_rig(r, route)
+    answer = await transport.exchange(app_link, cmd, effect=effect, answer_bytes=64)
+    assert answered and answer.response.nonce == NONCE and answer.response.payload == b"hello" and answer.seq == 1
+    assert r.files.last_route == route and transport.writes == 2  # the request and the marker
+    assert bool(r.stock.puts) is (route == "stock")
+
+
+async def test_a_marker_rename_sent_but_not_settled_is_unknown_and_latches_the_route(rig, monkeypatch):
+    r = rig()
+    sent: list[int] = []
+    monkeypatch.setattr(FsOps, "rename", lambda self, a, b, budget_s=None: link.Settled(link.ResultKind.UNKNOWN, "not_received", "none", "cut"))
+    with pytest.raises(Unknown) as cut:
+        await r.files.put_new(GO, b"\0\0\0\0", on_sent=lambda: sent.append(1), **KW)
+    assert cut.value.reason is Reason.PROBE_MARKER_UNSURE and sent == [1]
+    assert cut.value.open_sent is True and cut.value.open_confirmed is False  # the gate ends the call UNKNOWN and latches it
+    assert r.runner.routes._stale is True and r.records[-1]["outcome"] == "failed"  # noqa: SLF001
+
+
+async def test_a_request_rename_sent_but_not_settled_is_failed_not_unknown(rig, monkeypatch):
+    r = rig()
+    monkeypatch.setattr(FsOps, "rename", lambda self, a, b, budget_s=None: link.Settled(link.ResultKind.UNKNOWN, "not_received", "none", "cut"))
+    with pytest.raises(FilesFailed) as cut:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert cut.value.open_sent is True and cut.value.open_confirmed is False and cut.value.reason is Reason.LINK_ERROR
+
+
+async def test_a_link_that_cannot_start_hands_the_call_to_the_old_route_and_loses_the_route(rig):
+    r = rig()
+    r.fake.stop()  # the console is gone: the connect is refused before anything is sent
+    await r.files.put_new(REQ, b"abc", **KW)
+    assert r.files.last_route == "stock" and r.stock.puts == [REQ] and r.runner.routes._stale is True  # noqa: SLF001
+    assert not r.records  # the stock route writes its own transcript line

@@ -151,6 +151,16 @@ class Reason(str, Enum):
     CATCH_ATTACH_OLD = "catch_attach_old"  # REFUSED: the process ran before our own start action (R1.9)
     CATCH_WIRELESS_OFF = "catch_wireless_off"  # REFUSED: crash catch is off while wireless is off (R1.8)
     NOT_CAUGHT = "not_caught"  # REFUSED: no catch run is live
+    # KIT-PLAN section 2.0 (append-only, R11): each lane adds its own members below, each with its fix line in fixlines.py.
+    # K4a: the .3dsx sender and the C10 scan.
+    C10_UNTRACKED = "c10_untracked"  # REFUSED: no clean build record of a manifest project vouches for the binary (R10.1)
+    C10_SCAN_HIT = "c10_scan_hit"  # REFUSED: the scan found names, SVCs or NAND ids and the human did not say yes (R10.2)
+    NETLOADER_ABSENT = "netloader_absent"  # FAILED: nothing answered on the netloader port; nothing was sent
+    PROBE_WRITE_RACE = "probe_write_race"  # FAILED (K5): another writer took the request's name between the stat and the rename
+    # kit reasons, append-only (KIT-PLAN section 2.0, R11); each lane keeps its own lines together
+    CRASH_UNDECODABLE = "crash_undecodable"  # FAILED (K2): the crash file is not one the decoder knows
+    ELF_MISMATCH = "elf_mismatch"  # REFUSED (K2): no ELF with the manifest's build id
+    ELF_TOO_BIG = "elf_too_big"  # REFUSED (K2): the ELF is over the 64 MiB symbolizer cap
 
 
 @dataclass(frozen=True)

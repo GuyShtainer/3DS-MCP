@@ -12,6 +12,7 @@
 #include "cmd_shot.h"
 #include "journal.h"
 #include "proto.h"
+#include "radio.h"
 #include "session.h"
 #include "sha256.h"
 
@@ -131,6 +132,16 @@ typedef struct BulkSend {
     Sha256Ctx sha;
 } BulkSend;
 
+#ifdef MCP_RADIO
+/* WO-1 (WIRELESS-OFF.md 26.2.1 3e): what the deferred `done` line needs after run_post has released the pending slot. */
+typedef struct {
+    uint8_t pending_done;  /* 1 from the post until cmd_radio_tick has written the `done` line */
+    uint8_t type;          /* CMD_T_RADIO_OFF */
+    uint8_t note_failed;   /* 1 when the last attempt ended on a failed note write (STATUS byte 130 = 9) */
+    uint8_t op_id[16];
+} CmdRadio;
+#endif
+
 typedef struct CmdCtx {
     uint32_t boot_count;   /* STATUS: from /3ds-mcp/link/epoch */
     uint32_t journal_line; /* STATUS: the journal's current line (journal_current_line) */
@@ -186,6 +197,9 @@ typedef struct CmdCtx {
      * teardown delay). NULL = UNSUPPORTED. Returns 0 (the core answers OK, no payload), PLAT_E_INVAL (TOO_BIG: the argument is
      * out of range), PLAT_E_NOSYS (UNSUPPORTED: not this selector) or another negative code (IO). Debug and host builds only. */
     int (*selftest_glue)(unsigned selector, uint32_t arg);
+#ifdef MCP_RADIO
+    CmdRadio radio;
+#endif
     BulkSend bsend;
     ShotJpeg sjpeg;          /* M8b-2: the JPEG SHOT pending on mcp_enc (cmd_shot.h) */
     uint8_t low_memory;      /* 1 after a burst or a send stopped on the floor; the glue shows "low memory (an applet may be open)" */
@@ -249,7 +263,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * 111 u8  debugger, as 110                                                    nr 0xFF   M5-1 (plat_arm_state)
  *         (110 and 111 also settle a lost ARM / DISARM reply after OP_QUERY done ok, PROTOCOL.md 11)
  * 112 u8  granted folders 0..16            nr 0xFF                M6a
- * 113 u8  staged update 0 none, 1 waiting  nr 0xFF                M6d
+ * 113 u8  staged update 0 none, 1 waiting  nr 0xFF (no file layer)  M6d (cmd_update_info: only a file that passed the read-back)
  * 114 [4] staged SHA-256, first 4 bytes    all zero unless 113 is 1 (0xFF included)   M6d
  * 118 u8  stream 0 off, 1 running          nr 0xFF                M8b
  * 119 u8  encoder core, 3 or 1             nr 0xFF (thread not running)   M8b-2 fix (CmdCtx.enc_core, the glue's McpStream_Core)
@@ -259,7 +273,17 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * From byte 72 on, an out-of-range value is read as nr plus an anomaly, never a violation (PROTOCOL.md 8.1, v3.3
  * fix round 2); the length rules stay strict. Bytes 0..71 are read as before: only their length is checked (fix round 3,
  * nit 6). This console never sends an out-of-range value. */
+#ifdef MCP_RADIO
+#define CMD_STATUS_LEN 136u /* WO-1: 120..129 filler 0xFF (the sensors plan's), 130 end reason, 131 count, 132 off_ms */
+#else
 #define CMD_STATUS_LEN 120u
+#endif
+#define CMD_CAP_RADIO (1u << 14) /* capability bit 14: RADIO_OFF exists (WO-1); set at run time from plat_radio_state.usable */
+#define CMD_CAP_PAIROPS (1u << 2)  /* capability bit 2: OP_QUERY, QUIET, KEEP_AWAKE, NET_RELEASE; cmd_init sets it (cmd.c is always in the build) */
+#define CMD_CAP_FILES (1u << 4)    /* capability bit 4: the file commands; cmd_fs_init sets it */
+#define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */
+#define CMD_CAP_REBOOT (1u << 11)  /* capability bit 11: REBOOT and SELF_REMOVE; cmd_init sets it */
+#define CMD_CAP_GRANTS (1u << 12)  /* capability bit 12: GRANT_ADD, GRANT_REVOKE, GRANT_LIST; cmd_fs_init sets it */
 #define CMD_CAP_ARM (1u << 3) /* capability bit 3: ARM and DISARM exist (M5-1); the glue and the fake set it in CmdCtx.caps_extra */
 /* The ceilings of the timer fields (the "Values" column of PROTOCOL.md 8.1); cmd_status sends 0 for a time left above them (a stale deadline), never the ceiling. */
 #define CMD_STATUS_QUIET_MAX_MS 3600000u
@@ -283,6 +307,7 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_T_QUIET 0x14u
 #define CMD_T_KEEP_AWAKE 0x15u
 #define CMD_T_NET_RELEASE 0x18u
+#define CMD_T_RADIO_OFF 0x1Du /* WO-1: wireless off on request (MCP_RADIO; PROTOCOL.md 4) */
 /* ARM / DISARM / NET_RELEASE are S commands: the payload starts with the 16-byte op_id (PROTOCOL.md 4.1). Since M1b-2
  * they go through cmd_s_accept: op id check, pending list, journal lines, deferred reply (see the block at the top).
  *   ARM payload: op_id(16), u8 bits (1 input, 2 debugger). DISARM the same.
@@ -347,6 +372,18 @@ int cmd_journal_step(CmdCtx *c, const CmdPend *p, JournalStep step);
 void cmd_journal_done(CmdCtx *c, const CmdPend *p, unsigned code);
 void cmd_pend_ok(CmdPend *p, const uint8_t *reply, size_t len);
 void cmd_pend_err(CmdPend *p, unsigned code, uint32_t detail);
+#ifdef MCP_RADIO
+/* WO-1. RADIO_OFF (control, S): payload op_id(16), u32 seconds 10..1,209,600. Accept, exec, post, the undelivered hook and the
+ * tick that writes the deferred `done` (cmd_link.c). cmd_radio_refusal: 0, or the BUSY detail (0x1D01, 0x1D02, 0x1D03, 0x1D05)
+ * of accept checks 3 to 6; worker and network side both call it (it takes plat_lock itself). */
+int cmd_radio_off(Session *s, const ProtoHeader *h, const uint8_t *payload);
+uint32_t cmd_radio_refusal(CmdCtx *c, const CmdPend *self);
+void cmd_radio_init(CmdCtx *c); /* sets or clears CMD_CAP_RADIO from plat_radio_state().usable; the glue calls it at link start */
+int cmd_exec_radio(CmdCtx *c, CmdPend *p);
+int cmd_post_radio(CmdCtx *c, CmdPend *p);
+void cmd_radio_undelivered(CmdCtx *c, CmdPend *p);
+void cmd_radio_tick(CmdCtx *c);
+#endif
 int cmd_exec_link(CmdCtx *c, CmdPend *p);
 int cmd_post_link(CmdCtx *c, CmdPend *p);
 int cmd_exec_sys(CmdCtx *c, CmdPend *p);

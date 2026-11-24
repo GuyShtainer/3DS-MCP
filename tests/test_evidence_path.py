@@ -14,7 +14,7 @@ import pytest
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
 from threeds_mcp.server.facade import RunInfo
 
-KINDS = ["catch", "crash", "stack", "audio", "probe", "shot"]
+KINDS = ["catch", "crash", "stack", "audio", "probe", "shot", "files"]
 
 
 def info(folder: Path) -> RunInfo:

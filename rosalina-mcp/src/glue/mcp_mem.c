@@ -275,3 +275,31 @@ void plat_arena_give(void *p)
     if (p == (void *)g_arena[MCP_ARENA_SHOT].addr)
         McpMem_Give(MCP_ARENA_SHOT);
 }
+
+/* The job arena (PLAN 2.4) for the title commands and the file layer: 512 KB, or the 256 KB fallback. One holder at a time. */
+static u8 *g_job_arena;
+
+uint8_t *plat_job_arena_take(size_t *cap)
+{
+    u8 *p = (u8 *)McpMem_Take(MCP_ARENA_JOB, 0x80000u);
+    size_t n = 0x80000u;
+    if (p == NULL)
+    {
+        p = (u8 *)McpMem_Take(MCP_ARENA_JOB, 0x40000u); /* the 256 KB fallback of PLAN 2.4 */
+        n = 0x40000u;
+    }
+    if (p == NULL)
+        return NULL;
+    g_job_arena = p;
+    *cap = n;
+    return p;
+}
+
+void plat_job_arena_give(uint8_t *p)
+{
+    if (p != NULL && p == g_job_arena)
+    {
+        g_job_arena = NULL;
+        McpMem_Give(MCP_ARENA_JOB);
+    }
+}

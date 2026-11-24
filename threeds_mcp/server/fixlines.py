@@ -49,6 +49,18 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         frozenset({R}),
     ),
     Reason.NOT_CAUGHT: ("No catch run is live; start one with n3ds_launch(catch=true).", frozenset({R})),
+    # K4a
+    Reason.C10_UNTRACKED: ("Build it from a clean, committed tree of a manifest project (build-record.json), then send.", frozenset({R})),
+    Reason.C10_SCAN_HIT: ("Guy must say yes at the guard window to send it.", frozenset({R})),
+    Reason.NETLOADER_ABSENT: ("Open the Homebrew Menu's network loader (press Y) and use route=\"3dslink\".", frozenset({F})),
+    Reason.PROBE_WRITE_RACE: ("another request took this id; send the request again.", frozenset({F})),
+    # K2
+    Reason.CRASH_UNDECODABLE: (
+        "the crash file is not one this decoder knows; it is kept raw in the run folder when a run is open.",
+        frozenset({F}),
+    ),
+    Reason.ELF_MISMATCH: ("no ELF with this build id; build the app again and accept its manifest.", frozenset({R})),
+    Reason.ELF_TOO_BIG: ("that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.", frozenset({R})),
 }
 
 

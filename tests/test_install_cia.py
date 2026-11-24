@@ -16,9 +16,11 @@ TEST_TITLE = 0x000400000F3DE700
 
 def build_ncch(title_id: int = TEST_TITLE, *, nocrypto: bool = True, save_size: int = 0, compress: bool = True,
                code: bytes = b"CODE" * 64, text=(0x100000, 1, 0x100), ro=(0x101000, 1, 0x80), data=(0x102000, 1, 0x40),
-               with_code: bool = True) -> bytes:  # fmt: skip
+               with_code: bool = True, services: tuple[str, ...] = ()) -> bytes:  # fmt: skip
     exh = bytearray(0x400)
     exh[0:8] = b"TESTAPP\0"
+    for index, name in enumerate(services):  # the ARM11 service access list (R10.2): 8 bytes each from 0x250
+        exh[0x250 + 8 * index : 0x250 + 8 * index + 8] = name.encode().ljust(8, b"\0")
     exh[0x0D] = 1 if compress else 0
     for at, seg in ((0x10, text), (0x20, ro), (0x30, data)):
         exh[at : at + 12] = struct.pack("<III", *seg)

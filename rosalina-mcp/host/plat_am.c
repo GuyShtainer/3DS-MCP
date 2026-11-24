@@ -414,12 +414,16 @@ int plat_am_delete_pending(uint64_t tid)
 uint8_t *plat_job_arena_take(size_t *cap)
 {
     uint8_t *p;
+    if (am.bulk_watch != NULL && *am.bulk_watch != 1) {
+        am.bulk_bad++;
+    }
     if (am.arena_fail) {
         return NULL;
     }
-    p = (uint8_t *)malloc(512u * 1024u);
+    size_t n = am.job_cap != 0u ? am.job_cap : 512u * 1024u;
+    p = (uint8_t *)malloc(n);
     if (p != NULL) {
-        *cap = 512u * 1024u;
+        *cap = n;
         am.arena_live++;
         cur_arena = p;
     }
