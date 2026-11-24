@@ -1,10 +1,9 @@
-# R14 (f): the rev3 step kinds of docs/phase4/PLAN.md v4, section 4.6 (its R14 column). tests/test_r14_kinds.py keeps them equal.
+# R14 (f): the rev3 step kinds of docs/phase4/PLAN.md v5, section 4.6 (its R14 column). tests/test_r14_kinds.py keeps them equal.
+# A trailing "*" is a prefix: "mem_*" makes every K19 mem kind rev3 by default (plan v5, review 3 N2).
 break
 watchpoint
+kit_save
 plugin
 mod
-mem_read
-mem_search
-mem_write
-mem_freeze
+mem_*
 cheats

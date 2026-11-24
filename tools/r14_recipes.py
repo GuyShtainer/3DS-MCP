@@ -8,7 +8,8 @@ Usage (stdlib only, run with `python3 -I`):
 <list file>: one "<repo path><TAB><content file>" per line; the shell builds it from the files git sees
 (tracked, or untracked and not ignored), so ignored files are never listed and tracked ones always are.
 <own ids file>: one 16-hex title id per line. <kinds file>: one rev3 step kind per line ("#" comments, a trailing
-"*" is a prefix such as "mem_*"); while it is empty every recipe passes.
+"*" is a prefix such as "mem_*"). An empty kinds file fails closed: --recipes then reports one line and exits 1
+(public_check.sh itself skips (f) until the file lists a kind).
 
 --symbols (d): a *.toml whose parsed top level has a "symbol" key (dotted keys, a quoted key and an inline table all
 parse to it) is a memory map; it needs a title_id, and every title_id in it must be in the own ids file.
@@ -134,9 +135,12 @@ def owned_manifest(app, manifests, own):
     return isinstance(tid, str) and tid.upper() in own
 
 
+NO_KINDS = "R14 f: the kinds file lists no rev3 kind, so no recipe can be checked (fail closed)"
+
+
 def check_recipes(kinds, own, entries):
     if not kinds:
-        return []
+        return [NO_KINDS]
     if tomllib is None:
         return ["R14 f needs Python 3.11 or newer (tomllib) to read recipes"]
     manifests = {p: c for p, c in entries}
