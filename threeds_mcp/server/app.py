@@ -13,7 +13,7 @@ import secrets
 import string
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import anyio
@@ -86,6 +86,7 @@ def assemble(
     directory: Path | None = None,
     status_extras: StatusExtras | None = None,
     link: LinkWatch | None = None,
+    effects_left: Callable[[], list[str]] | None = None,
 ) -> tuple[Registry, Gate]:
     """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
@@ -98,7 +99,7 @@ def assemble(
                 not_registered_hint=group_hint)  # fmt: skip
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
-    registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch()))
+    registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch(), effects_left=effects_left))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
                                    lambda: console.calibration.param("shot_noise")))
     registry.add(*extra_specs)
@@ -133,7 +134,7 @@ async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
 def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -> tuple[Registry, Gate]:
     """``assemble`` around a built ``Wiring``: its lane specs, status sections and link watch."""
     registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs,
-                              status_extras=wiring.status_extras, link=wiring.link)  # fmt: skip
+                              status_extras=wiring.status_extras, link=wiring.link, effects_left=wiring.effects_left)  # fmt: skip
     wiring.bind_gate(gate)
     return registry, gate
 

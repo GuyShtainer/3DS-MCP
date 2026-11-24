@@ -97,8 +97,22 @@ def test_an_unknown_reason_shows_its_fix_line():
     assert unknown(Reason.CATCH_LOST, "x").text.endswith("start a new catch run.")
 
 
+#: Ledger reasons no tool returns yet (K19 declares them with its tools); the enum member and the ledger's own test keep them real.
+LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_no_save_copy"})
+
+
 def test_kit_reasons_declared():
-    assert kit_reasons() <= declared_reasons(), sorted(kit_reasons() - declared_reasons())
+    assert kit_reasons() <= declared_reasons() | LEDGER_REASONS_NO_TOOL_YET, sorted(kit_reasons() - declared_reasons() - LEDGER_REASONS_NO_TOOL_YET)
+
+
+def test_no_tool_declares_a_reason_it_cannot_return():
+    """S5: ``n3ds_break`` needs no save copy (R15: breakpoints need none), so no tool declares ``mem_no_save_copy`` yet."""
+    assert not declared_reasons() & LEDGER_REASONS_NO_TOOL_YET, sorted(declared_reasons() & LEDGER_REASONS_NO_TOOL_YET)
+
+
+def test_the_save_copy_fix_line_keeps_before_launching_it_within_the_cap():
+    line = FIX_LINES[Reason.MEM_NO_SAVE_COPY][0]
+    assert "before launching it" in line and len(line) <= 160
 
 
 def test_the_checks_fail_on_a_reason_added_without_its_parts():

@@ -73,10 +73,20 @@ def _write_results(folder: str, provider: Callable[[], ResultsContext] | None, v
     return True
 
 
+def _left(provider: Callable[[], list[str]] | None) -> list[str]:
+    """The effects still on, from local state; a failing provider never undoes a run end."""
+    try:
+        return provider() if provider is not None else []
+    except Exception as exc:  # noqa: BLE001 - a note must never undo a run end
+        LOG.warning("effects_left not read: %r", exc)
+        return []
+
+
 def build_run_tools(
     console: Console,
     local_latch: Callable[[], str | None],
     results_context: Callable[[], ResultsContext] | None = None,
+    effects_left: Callable[[], list[str]] | None = None,
 ) -> list[ToolSpec]:
     """Return the two run tools bound to ``console``.
 
@@ -87,6 +97,8 @@ def build_run_tools(
     ``results_context`` (optional) supplies what ``results.json`` needs beyond the run folder (K8): build id, route,
     tags, steps and the probe's counters. A run end writes ``results.json`` either way; without a context it carries
     the folder's shots and empty counters.
+    ``effects_left`` (optional, K18) names the effects still on in a caught title, from local state only: the run end
+    reports them and sends nothing (a catch's end clears them, K9b B-R1).
     """
 
     async def n3ds_run_start(session: GateSession, label: str = "run") -> ToolResult:
@@ -115,8 +127,11 @@ def build_run_tools(
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
         wrote = _write_results(info.folder, results_context, info.verdict)
-        return ok(f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)"),
-                  **dataclasses.asdict(info))
+        left = _left(effects_left)
+        text = f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)")
+        if left:
+            text += f"; still set: {', '.join(left)}; n3ds_catch_end clears them"
+        return ok(text, **dataclasses.asdict(info), **({"effects_left": left} if left else {}))
 
     return [
         ToolSpec("n3ds_run_start", n3ds_run_start, Kind.SAFETY, n3ds_run_start.__doc__ or "", RUN_BUDGET, inert_ok=True),
