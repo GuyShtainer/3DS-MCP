@@ -83,3 +83,14 @@ def test_stdio_lines_come_back():
     result = tl.send_file("127.0.0.1", "a.3dsx", b"x", port=fake.port, stdio=True, stdio_port=sport, sink=lines.append, stdio_first_s=5)
     t.join(5)
     assert result.stdio == ["hello", "argc=2"] == lines
+
+
+def test_random_bytes_never_make_a_chunk_over_16_kib():
+    """Random data does not compress: zlib gives out more than 16 KiB at once. The loader's buffer is 16 KiB."""
+    import random
+
+    data = random.Random(7).randbytes(64 * 1024)
+    fake = FakeNetloader()
+    result = tl.send_file("127.0.0.1", "a.3dsx", data, port=fake.port)
+    fake.thread.join(5)
+    assert fake.oversize == 0 and fake.file == data and result.chunks >= 4

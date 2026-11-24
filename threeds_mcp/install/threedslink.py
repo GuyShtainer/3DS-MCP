@@ -143,17 +143,13 @@ def send_file(host: str, name: str, data: bytes, args: Sequence[str] = (), *, po
                     raise SendRefused(code)
                 phase = "file"
                 comp = zlib.compressobj()
-                for at in range(0, len(data), CHUNK):
-                    out = comp.compress(data[at : at + CHUNK])
-                    if out:
-                        sock.sendall(le32(len(out)) + out)
-                        result.compressed_bytes += len(out)
+                pieces = (comp.compress(data[at : at + CHUNK]) for at in range(0, len(data), CHUNK))
+                for out in (*pieces, comp.flush()):  # the flush tail too; each piece cut to the loader's 16 KiB receive buffer
+                    for cut in range(0, len(out), CHUNK):
+                        part = out[cut : cut + CHUNK]
+                        sock.sendall(le32(len(part)) + part)
+                        result.compressed_bytes += len(part)
                         result.chunks += 1
-                tail = comp.flush()
-                if tail:
-                    sock.sendall(le32(len(tail)) + tail)
-                    result.compressed_bytes += len(tail)
-                    result.chunks += 1
                 _answer(sock)  # the host ignores its value
                 sock.sendall(block)
                 phase = "done"

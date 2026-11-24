@@ -8,6 +8,9 @@ import threading
 import zlib
 
 
+CHUNK_CAP = 16 * 1024
+
+
 class FakeNetloader:
     """``answer`` is the first answer (0 go, -1..-3 refuse); ``cut_after`` ends the connection after that stage:
     ``None`` normal, ``"name"`` after reading the name, ``"file"`` after the file bytes (before the second answer)."""
@@ -18,6 +21,7 @@ class FakeNetloader:
         self.length = 0
         self.file = b""
         self.args: list[str] = []
+        self.oversize = 0  # the size of the first chunk over the cap (the connection is closed on it)
         self.server = socket.socket()
         self.server.bind(("127.0.0.1", 0))
         self.server.listen(1)
@@ -55,6 +59,9 @@ class FakeNetloader:
                 dec = zlib.decompressobj()
                 while len(self.file) < self.length:
                     (c,) = struct.unpack("<I", self._read(conn, 4))
+                    if c > CHUNK_CAP:  # the real loader reads into a 16 KiB buffer: more is a memory overwrite
+                        self.oversize = c
+                        return
                     self.file += dec.decompress(self._read(conn, c))
                 if self.cut_after == "file":
                     return
