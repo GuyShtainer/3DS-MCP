@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.screens import make_screen_rig
-from tests.link.conftest import KEY as FAKE_KEY
+from tests.link._shared import KEY as FAKE_KEY
 from tests.link.scripted import status_payload
 from tests.link.test_m6b_fix import LOGS_POLICY, Tools, console_with
 from tests.link.test_routing import SCALE, anyio_backend, det, make  # noqa: F401 - fixtures

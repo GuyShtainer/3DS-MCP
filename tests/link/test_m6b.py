@@ -12,7 +12,7 @@ import pytest
 
 from tests.fakes.screens import make_screen_rig
 from tests.link.scripted import status_payload
-from tests.link.conftest import KEY as FAKE_KEY
+from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_routing import KEY, SCALE, anyio_backend, det, make  # noqa: F401 - fixtures
 from threeds_mcp.files.grants import GrantLog, build_grant_tools, cli_grants, grant_change, grant_many
 from threeds_mcp.files.policy import Policy, wall_allows

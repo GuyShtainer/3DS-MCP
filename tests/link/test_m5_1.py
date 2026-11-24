@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.link.conftest import KEY as FAKE_KEY
+from tests.link._shared import KEY as FAKE_KEY
 from tests.link.scripted import status_payload
 from tests.link.test_m6c import FakeClock, FakeSd, new_job, make_tree, ok, wait_for_job
 from tests.link.test_m6c import Rig as TreeRig

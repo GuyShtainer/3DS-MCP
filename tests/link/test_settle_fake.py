@@ -8,7 +8,7 @@ import pytest
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.client import ResultKind
-from tests.link.conftest import KEY
+from tests.link._shared import KEY
 
 FAST = 100  # the console's --fake-clock factor; the Mac's clock runs at the same factor
 
