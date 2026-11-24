@@ -106,10 +106,12 @@ def test_a_refused_reread_after_a_good_disarm_is_failed_not_refused(fake, monkey
 
 # 11
 class SlowGuard(FakeGuard):
-    """A real 20 ms per press (a fast host must not finish all 16 shots of a round inside two presses), so the load thread makes progress while the fake clock runs on."""
+    """Each press yields for 1 ms of real time and no longer: the shorter the wait, the more presses a round gets, so a fast host does not
+    starve the run of presses inside the windows (a long wait per press cuts the presses per round). Not 0: then the fake clock outruns the
+    load thread by thousands of presses and the step guard reads the huge gap."""
 
     async def play(self, steps):  # noqa: ANN001, ANN201
-        await anyio.sleep(0.02)
+        await anyio.sleep(0.001)
         return await super().play(steps)
 
 
