@@ -88,6 +88,8 @@ class FakeRspStub:
         self.thread_pages: list[bytes] = []  # extra "m<ids>" pages qsThreadInfo answers, in order, then "l" (N4)
         self._pages_left: list[bytes] = []
         self.regs_hex = (b"00000000" * 13) + (0x200000).to_bytes(4, "little").hex().encode() + b"00000000" * 2 + b"10000060"  # g reply
+        self.thread_regs: dict[str, bytes] = {}  # thread id -> the ``g`` reply after ``Hg<id>`` (K3: a thread that sits at its own pc)
+        self.hg_thread = ""  # the id of the last ``Hg``
         self.inject_before: dict[str, list[bytes]] = {}  # payload head -> raw frames sent BEFORE its answer (an O or F in between)
         self.received: list[str] = []  # the same packets, less cut (60 characters)
         self.received_heads: list[str] = []  # every packet head the stub got (R2.5's "all sent packets are allowed" test)
@@ -151,6 +153,19 @@ class FakeRspStub:
     async def drop_socket(self) -> None:
         """Close every client connection now (a Wi-Fi drop looks like this)."""
         await self.drop_connections()
+
+    def set_threads(self, pid: int, pcs: list[int], *, sp: int = 0x200000) -> list[str]:
+        """K3: the held process has one thread per pc in ``pcs`` (the first is the one a ``\\x03`` stops, its registers ride in that
+        stop reply as Luma's do; the others answer ``g`` after ``Hg``). Every pc stays where it is: a spin or a deadlock. Returns the ids."""
+        word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731
+        ids = [f"p{pid:x}.{pid:x}"] + [f"p{pid:x}.{pid + n:x}" for n in range(1, len(pcs))]
+        self.thread_ids = ids
+        self.thread_regs = {
+            tid: ((b"00000000" * 13) + word(sp).encode() + b"00000000" + word(pc).encode() + b"10000060") for tid, pc in zip(ids[1:], pcs[1:], strict=True)
+        }
+        regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(pcs[0])};19:{word(0x60000010)};"
+        self.interrupt_reply = f"T02thread:{ids[0]};core:0;{regs}".encode()
+        return ids
 
     def event(self, what: str) -> None:
         self.events.append((what, anyio.current_time()))
@@ -344,9 +359,11 @@ class FakeRspStub:
         if payload == b"qsThreadInfo":
             return (self._pages_left.pop(0) if self._pages_left else b"l"), held
         if payload.startswith((b"Hg", b"Hc")):
+            if payload.startswith(b"Hg"):
+                self.hg_thread = payload[2:].decode(errors="replace")
             return self.hg_reply or b"OK", held
         if payload == b"g":
-            return self.regs_hex, held
+            return self.thread_regs.get(self.hg_thread, self.regs_hex), held
         if payload.startswith((b"m", b"M", b"X")) and self.attached is None:
             return b"E0e", held  # gdb.c:156-157 a detach clears ctx->debug; mem.c:179-181 no handle -> E0e (EFAULT) (R4-B1)
         if payload.startswith(b"m"):

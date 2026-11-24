@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.link.conftest import KEY as FAKE_KEY
+from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fixtures
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken

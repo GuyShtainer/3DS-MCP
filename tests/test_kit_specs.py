@@ -25,6 +25,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 MERGED_STEPS: frozenset[str] = frozenset(
     [
         "K2",
+        "K3",
         "K4a",
         "K8",
         "K9b",
@@ -93,10 +94,11 @@ async def published_arguments(registry: Registry) -> dict[str, set[str]]:
 
 def test_the_parser_reads_the_plans_table():
     rows = plan_rows()
-    assert len(rows) == 34 and len({r.tool for r in rows}) == 34
+    # rev3 added six rows (K19's four, K20's two), all in group `all`, each taking console
+    assert len(rows) == 40 and len({r.tool for r in rows}) == 40
     counts = {g: sum(r.group == g for r in rows) for g in ("default", "all", "core")}
-    assert counts == {"default": 5, "all": 25, "core": 4}
-    assert sum(r.console for r in rows) == 28
+    assert counts == {"default": 5, "all": 31, "core": 4}
+    assert sum(r.console for r in rows) == 34
     by = {r.tool: r for r in rows}
     assert by["n3ds_break"].requires_flag == "gdb_break" and by["n3ds_break"].needs_gdb
     assert by["n3ds_catch_end"].requires_flag is None and by["n3ds_catch_attach"].requires_flag == "gdb_attach"

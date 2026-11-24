@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from tests.link.conftest import KEY
+from tests.link._shared import KEY
 from tests.link.scripted import ScriptedConsole
 from tests.link.test_shot import expected_picture
 from threeds_mcp.link import frames, jpegdec

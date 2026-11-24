@@ -67,7 +67,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "install_cia", "close", "return_to", "screen", "stream_start", "stream_stop", "watch", "mkdir", "rename", "hash",
              "crash_list", "crash_get", "tree_put", "job_status", "job_cancel", "title_list", "title_install", "title_delete",
              "3dsx_run", "run_diff",
-             "catch_log", "catch_end"),  # K1
+             "catch_log", "catch_end",  # K1
+             "hang_check"),  # K3
     everything=("camera_frame", "peek", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
                 "probe_mem", "probe_override", "probe_override_clear", "probe_script", "probe_record", "reboot", "preflight", "keep_awake", "quiet", "net_release", "wireless_off", "record", "grant_folder", "grant_revoke",
                 "grants",

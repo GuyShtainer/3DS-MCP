@@ -12,7 +12,7 @@ from tests.fakes.cia import make_cia, sd_title
 from tests.fakes.gdb import gdb_calibration, gdb_rig
 from tests.fakes.manifests import FakeManifests
 from tests.fakes.screens import make_screen_rig
-from tests.link.conftest import KEY as FAKE_KEY
+from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_m6c import lk_for, open_link  # noqa: F401 - fixture
 from tests.link.test_routing import CAPS_ALL, SCALE, anyio_backend, det  # noqa: F401 - fixtures
 from tests.server_helpers import Harness

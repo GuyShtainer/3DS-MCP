@@ -84,7 +84,7 @@ class Sd:
 def _hdr(app: FakeApp, t: float) -> bytes:
     h = bytearray(0x100)
     h[0:4] = b"MCPB"
-    struct.pack_into("<HH", h, 4, 1, app.minor)
+    struct.pack_into("<HH", h, 4, 1, max(app.minor, 1 if app.gpu_hang is not None else 0))
     struct.pack_into("<II", h, 8, 0x100, MAILBOX_TOTAL)
     struct.pack_into("<II", h, 0x10, app.nonce, app.state_bits())
     struct.pack_into("<IIIIII", h, 0x18, app.poll_ms, app.app_ms(t), app.polls, app.poll_errors, app.poll_wall_ms, app.poll_us_max)
@@ -112,6 +112,9 @@ def _counters(app: FakeApp, t: float) -> bytes:
     for i, (name, value) in enumerate((("frames", app.frames_at(t)), ("edges", 1234))):
         c[0x40 + 24 * i : 0x40 + 24 * i + len(name)] = name.encode()
         struct.pack_into("<Q", c, 0x50 + 24 * i, value)
+    if app.gpu_hang is not None:  # K9a's ABI 1.1 GPU group: the helper's hang marker (count and the frame of the last hang)
+        struct.pack_into("<I", c, 0x440, 1 << 3)
+        struct.pack_into("<II", c, 0x4A0, *app.gpu_hang)
     c[0x340:0x346] = b"render"
     struct.pack_into("<QII", c, 0x350, 0x123456789, 7380, 16000)
     return bytes(c)
@@ -194,6 +197,9 @@ class FakeApp:
         self.needs_hello = False
         self.max_epoch = 0
         self.frame_us_max = 49900
+        self.frame_period_s = FRAME_PERIOD_S  # K3: a slow app counts a frame every few seconds
+        self.frozen_at: float | None = None  # K3: the world time the frame counter stops (a hung app); None = it keeps counting
+        self.gpu_hang: tuple[int, int] | None = None  # K3: (gpu_hang_count, gpu_hang_frame); None = a minor-0 app that reports none
         self.pubs = 0
         self.log: list[bytes] = []
         self.log_head = 0
@@ -211,7 +217,8 @@ class FakeApp:
         return int((t - self.boot_t) * 1000 * self.rate) & 0xFFFFFFFF
 
     def frames_at(self, t: float) -> int:
-        return int((t - self.boot_t) / FRAME_PERIOD_S)
+        t = t if self.frozen_at is None else min(t, self.frozen_at)
+        return int((t - self.boot_t) / self.frame_period_s)
 
     def state_bits(self) -> int:
         return 1 | (2 if self.hushed else 0) | (4 if self.frames_enabled else 0) | 8

@@ -7,9 +7,7 @@ from pathlib import Path
 
 import pytest
 
-HOST_DIR = Path(__file__).resolve().parents[2] / "rosalina-mcp" / "host"
-KEY = bytes(range(32))
-KEY_HEX = KEY.hex()
+from tests.link._shared import HOST_DIR, KEY_HEX
 
 
 @pytest.fixture(scope="session")
