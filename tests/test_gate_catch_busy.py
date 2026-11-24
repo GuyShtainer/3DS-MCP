@@ -44,3 +44,18 @@ async def test_probe_is_read_each_time(isolated_env) -> None:
     assert gate.busy
     live[0] = False
     assert not gate.busy
+
+
+async def test_idle_catch_guard_holds_the_mutex_and_never_waits(isolated_env) -> None:
+    """Open point 4: the idle tick takes the gate's mutex through ``idle_catch_guard``, and skips the tick (False) when a tool holds it."""
+    import inspect
+
+    from threeds_mcp.server import app
+
+    gate = build().gate
+    async with gate.idle_catch_guard() as free:
+        assert free is True and gate.busy  # the mutex is held: the machine lock is not released under the tick
+        async with gate.idle_catch_guard() as second:
+            assert second is False  # a second taker never waits
+    assert not gate.busy
+    assert "_mutex" not in inspect.getsource(app)

@@ -379,6 +379,16 @@ class Gate:
         released under one (``release_if_idle``, ``n3ds_release``)."""
         return self._mutex.locked() or self._job_probe() is not None or self._catch_probe()
 
+    @asynccontextmanager
+    async def idle_catch_guard(self) -> AsyncIterator[bool]:
+        """The idle end of a running catch (R1.6) runs inside this: it yields True holding the gate's mutex, or False at once when a tool
+        holds it (the tick never waits on a tool). The one place outside the gate that takes the mutex, so none reads ``_mutex``."""
+        if self._mutex.locked():
+            yield False
+            return
+        async with self._mutex:
+            yield True
+
     def set_catch_probe(self, probe: Callable[[], bool]) -> None:
         """Tell the gate how to see a live catch session: ``probe()`` is True while one holds the console (R1.5)."""
         self._catch_probe = probe

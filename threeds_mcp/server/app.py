@@ -107,9 +107,11 @@ async def catch_idle_tick(gate: Gate, wiring: Wiring, now: float | None = None) 
     mutex; a stopped session never ends here. True when a session ended."""
     client = wiring.client
     session = client.catch_session if client is not None else None
-    if session is None or session.ended is not None or gate._mutex.locked():  # noqa: SLF001 - the one caller that must not wait on the mutex
+    if session is None or session.ended is not None:
         return False
-    async with gate._mutex:  # noqa: SLF001
+    async with gate.idle_catch_guard() as free:
+        if not free:
+            return False
         return await session.idle_check(time.monotonic() if now is None else now, LOCK_IDLE_RELEASE_S)
 
 
