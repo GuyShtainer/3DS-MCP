@@ -441,4 +441,7 @@ def test_testapp_prints_getters_and_uses_tick_timers():  # S4 (source pin: no de
     line = kit.split("static void kit_getters_line", 1)[1].split("\n}\n", 1)[0]
     assert "mcpprobe_get_3d_slider()" in line and "(double)osGet3DSliderState()" not in line
     writer = main.split("static void writer_main", 1)[1].split("\n}\n", 1)[0]
-    assert "osGetTime" not in writer and "writer_now_ms" in writer
+    assert "osGetTime" not in writer and "WRITER_NOW_MS" in writer
+    # R4: the release test app must keep the plain osGetTime() (the PC release compare showed .text +16 bytes with the tick)
+    assert "#ifdef THREEDS_MCP_PROBE\n#define WRITER_NOW_MS() (svcGetSystemTick()" in main
+    assert "#else\n#define WRITER_NOW_MS() osGetTime()" in main
