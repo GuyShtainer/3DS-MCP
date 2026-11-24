@@ -25,10 +25,10 @@ G_COUNTER, G_BIG, G_SPLIT, G_BSS, G_RO = 0x200010, 0x200020, 0x200032, BSS_ADDR,
 KIT_TEXT = bytes.fromhex("0100a0e3") * 16 + bytes.fromhex("0120") * 32
 
 
-def kit_elf(build_id: str = BUILD_ID) -> bytes:
+def kit_elf(build_id: str = BUILD_ID, text: bytes = KIT_TEXT) -> bytes:
     """An ELF: ``main`` and ``work`` (Thumb) in .text; globals in .data and .bss; a .rodata object."""
     return build_elf(
-        text=KIT_TEXT,
+        text=text,
         funcs=[Func("main", MAIN, 0x40), Func("work", WORK, 0x40, thumb=True)],
         objects=[Obj("g_counter", G_COUNTER, 4), Obj("g_big", G_BIG, 16), Obj("g_split", G_SPLIT, 4), Obj("g_bss", G_BSS, 4, ".bss"),
                  Obj("g_ro", G_RO, 4, ".rodata")],
@@ -41,11 +41,11 @@ def fake_git(*_args: Any, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
 
 
 def make_source(root: Path, *, record: bool = True, dirty: bool = False, record_build_id: str = BUILD_ID, running_build_id: str = BUILD_ID,
-                elf_sha: str | None = "", ) -> DebugSource:
+                elf_sha: str | None = "", text: bytes = KIT_TEXT) -> DebugSource:
     """A ``DebugSource`` whose manifest has a repo folder under ``root`` with (or without) a build record."""
     repo = root / "proj"
     repo.mkdir(exist_ok=True)
-    elf = kit_elf()
+    elf = kit_elf(text=text)
     (repo / "app.elf").write_bytes(elf)
     if record:
         doc = {"commit": "abc1234def", "dirty": dirty, "build_id": record_build_id, "sha256": "0" * 64, "elf": "app.elf"}

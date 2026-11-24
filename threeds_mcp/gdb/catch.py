@@ -254,6 +254,7 @@ class CatchSession:
         self.any_z = False
         self.allow_breaks = False  # K6: set by the break tools after the build-record, text and limit checks; ``Z``/``z`` go only then
         self.points: dict[tuple[int, int, int], str] = {}  # (kind, address, size) -> label, for each Z that is set
+        self.break_history: set[int] = set()  # N3: addresses a user breakpoint was set at in this session (cleared ones stay)
         self.point_bytes: dict[tuple[int, int, int], bytes] = {}  # SO1: the original bytes read at a breakpoint before its Z
         self._stop_serial = 0
         self._regions: tuple[int, list[Any], bool] | None = None
@@ -493,11 +494,18 @@ class CatchSession:
     async def continue_(self) -> None:
         """``c`` on the session's channel (the caller is the launch handover, a read, or a tool); records the running state."""
         self._interrupt_sent = False
-        self.state = "running"
-        self._record("running")
+        previous = self.state
         async with self._send_lock:
             self._waiter = None
-            await self._send("c")  # Luma answers `c` with a stop reply only when the app stops; the ack is read by the reader
+            self.state = "running"  # before the send, so a stop that comes at once is not overwritten; a send that fails undoes it (N2)
+            self._record("running")
+            try:
+                await self._send("c")  # Luma answers `c` with a stop reply only when the app stops; the ack is read by the reader
+            except BaseException:
+                if self.state == "running":
+                    self.state = previous
+                    self._record(previous)
+                raise
 
     async def interrupt_and_wait(self) -> tuple[StopKind, bytes]:
         """``\\x03``, then the stop reply within the halt budget (R1.4 (a)); the reply is classified and, when it is not our
@@ -811,10 +819,15 @@ class CatchSession:
             self._interrupt_sent = False
             self.state = "running"
             self._record("running")
+            cancelled: BaseException | None = None
             try:
                 await self._send("c")
-                with anyio.fail_after(self._halt_budget):
-                    await waiter.event.wait()
+                try:
+                    with anyio.fail_after(self._halt_budget):
+                        await waiter.event.wait()
+                except anyio.get_cancelled_exc_class() as exc:  # S3: the c is out, so the app runs: stop it (\x03) and wait shielded for the stop
+                    cancelled = exc
+                    await self._stop_after_cancelled_continue(waiter)
             except TimeoutError:
                 await self.lose("no stop reply to the continue")
                 raise Unknown(Reason.CATCH_LOST, "the caught app did not stop where the step expected") from None
@@ -823,14 +836,36 @@ class CatchSession:
                 raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
             finally:
                 self._waiter = None
-            if waiter.error is not None:
+            if cancelled is None and waiter.error is not None:
                 raise waiter.error
+        if cancelled is not None:
+            with anyio.CancelScope(shield=True):
+                if waiter.reply is not None and self.ended is None and is_stop_reply(waiter.reply):
+                    kind = await self.on_stop(waiter.reply, from_reader=True)
+                    if kind == "interrupt" and self.ended is None:  # our \x03 halted it: it stays halted, and says so, for the caller's cleanup
+                        self.state = "stopped"
+                        self._record("stopped")
+            raise cancelled
         assert waiter.reply is not None  # noqa: S101
         if not is_stop_reply(waiter.reply):
             self.state = previous
             self._record(previous)
             return None, waiter.reply
         return await self.on_stop(waiter.reply), waiter.reply
+
+    async def _stop_after_cancelled_continue(self, waiter: _Waiter) -> None:
+        """S3: a cancel while the app runs after our ``c``. A stop that has not come is asked for with ``\\x03`` and waited for shielded
+        (bounded by ``halt_budget``), as K3b does after an interrupt, so the caller's cleanup sends its ``z``/``Z`` to a halted app. A
+        send that fails or a stop that never comes is the session's loss."""
+        with anyio.CancelScope(shield=True):
+            if not waiter.event.is_set():
+                self._interrupt_sent = True
+                try:
+                    await self._send("\x03")
+                except (RspError, OSError, anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+                    await self.lose(f"the interrupt after the cancelled continue was not sent ({type(exc).__name__})", force_latch=True)
+                    return
+            await self._wait_shielded(waiter)
 
     async def read_halted(self, address: int, length: int) -> bytes:
         """``m`` for a caller inside ``while_halted`` (the app is stopped); a short reply is what the mapping held."""
@@ -845,6 +880,8 @@ class CatchSession:
         if reply != b"OK":
             raise PointRefused(f"the stub refused Z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}", reply.decode("ascii", "replace"))
         self.points[(kind, address, size)] = label
+        if kind in (0, 1) and original:  # N3: a user breakpoint's address is remembered after a clear, so a stop on it is still ours
+            self.break_history.add(address & ~1)
         if original:
             self.point_bytes[(kind, address, size)] = original
 

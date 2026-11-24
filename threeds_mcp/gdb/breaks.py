@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import re
 import weakref
-
-import anyio
 from collections.abc import Awaitable, Mapping
 from typing import Any
+
+import anyio
 
 from threeds_mcp.gdb.armnext import Next, next_after
 from threeds_mcp.gdb.catch import CatchSession, PointRefused
@@ -209,6 +209,10 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         stopped(live)
         if live.kind == "fault":
             raise Refused(Reason.CATCH_STOPPED, "the app stopped on a fault; continuing would fault again")
+        if live.kind == "breakpoint" and live.last_stop is not None and not any(key in live.last_stop.extra for key in WATCH_KEYS):
+            pc = live.last_stop.registers.get("pc")
+            if pc is None or (pc & ~1) not in live.break_history:  # N3, SO8: a breakpoint-class stop at a PC that was never ours (a hard-coded bkpt)
+                raise Refused(Reason.BAD_ARGUMENT, "the app stopped on a breakpoint that is not one of ours (a bkpt in its code); continuing would hit it again")
         if our_breakpoint(live) is not None:
             raise Refused(Reason.BAD_ARGUMENT, f"the app is stopped on one of our breakpoints, and a continue would hit it again: {STEP_FIX}")
 
@@ -262,7 +266,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
                 if placed and temp in live.points:
                     await live.clear_point(*temp)
                 await live.set_point(0, address, size, label, original)
-            except RspError as exc:
+            except (RspError, Refused) as exc:  # S3: a Refused (the app was not halted) leaves the table and the stub apart: lose latched
                 raise await lose_latched("restoring the breakpoints after the step", exc) from exc
 
         async def run() -> ToolResult:

@@ -9,6 +9,7 @@ from tests.catch_support import catch_client, catch_rig, run_session
 from tests.kit6_support import G_BSS, G_COUNTER, G_RO, G_SPLIT, KIT_TEXT, MAIN, WORK, caught, kit_tools, make_source
 from tests.test_tool_groups import selection_for, wired
 from threeds_mcp.gdb.breaks import WatchBook
+from threeds_mcp.gdb.rsp import RspError, frame
 from threeds_mcp.server.results import Reason, Refused, ResultClass, Unknown
 
 pytestmark = pytest.mark.anyio
@@ -509,10 +510,143 @@ async def test_continue_on_own_breakpoint_refused(isolated_env, tmp_path) -> Non
         assert rig.g.stub.log[mark:] == [] and rig.g.client.catch_session.state == "stopped"
 
 
-async def test_continue_after_other_stop(isolated_env, tmp_path) -> None:
+async def test_continue_after_foreign_breakpoint_stop_refused(isolated_env, tmp_path) -> None:
+    """N3, SO8: a breakpoint-class stop at a PC that was never ours (a hard-coded bkpt) is not continued: it would hit again."""
     async with catch_client(tmp_path, flags=FLAGS) as rig:
         specs = kit_tools(rig, make_source(tmp_path))
         await caught(rig, specs)
-        await _stopped_with(rig, MAIN + 8)  # not one of our points
+        await _stopped_with(rig, MAIN + 8)  # not one of our points, never was
+        mark = len(rig.g.stub.log)
+        await refused(specs["n3ds_continue"](None), Reason.BAD_ARGUMENT)
+        assert rig.g.stub.log[mark:] == [] and rig.g.client.catch_session.state == "stopped"
+
+
+async def test_continue_after_clearing_our_breakpoint(isolated_env, tmp_path) -> None:
+    """The way out the refusals name: clear the breakpoint it stopped on, then continue (the address stays ours for N3)."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        await specs["n3ds_break"](None, "main+4", False)
         result = await specs["n3ds_continue"](None)
         assert "continued" in result.text and rig.g.client.catch_session.state == "running"
+
+
+async def test_continue_after_watch_stop(isolated_env, tmp_path) -> None:
+    """A watchpoint hit is a breakpoint-class stop at a PC that is not ours, and continuing it is what the tool is for."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await specs["n3ds_watchpoint"](None, "g_counter")
+        live = rig.g.client.catch_session
+        await anyio.sleep(0.1)
+        serial = live._stop_serial  # noqa: SLF001
+        stub = rig.g.stub
+        await stub._streams[-1].send(frame(stub.break_reply(MAIN + 8).replace(b"swbreak:;", b"watch:00200010;")))  # noqa: SLF001
+        with anyio.fail_after(3):
+            while live.state != "stopped" or live._stop_serial == serial:  # noqa: SLF001
+                await anyio.sleep(0.02)
+        result = await specs["n3ds_continue"](None)
+        assert "continued" in result.text and live.state == "running"
+
+
+async def test_step_over_process_exit_is_not_caught(isolated_env, tmp_path) -> None:
+    """N1, B20: the app exits during the step (a W reply to the c): the catch is over, and the tool says so."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        rig.g.stub.c_replies = [b"W00"]
+        await refused(specs["n3ds_step_over_break"](None), Reason.NOT_CAUGHT)
+        assert rig.g.client.catch_session is None or rig.g.client.catch_session.ended is not None
+
+
+async def test_step_over_cancelled_mid_step_halts_and_restores(isolated_env, tmp_path) -> None:
+    """S3, B21: an MCP cancel while the app runs to the temporary point: the app is interrupted (\\x03) and waited for, the points are
+    put back to a halted app, and the session stays alive and stopped."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        stub, live = rig.g.stub, rig.g.client.catch_session
+        stub.run_path = [MAIN + 4]  # the temporary point is never reached: the app just runs
+        mark, heads = len(stub.log), len(stub.received_heads)
+        with anyio.move_on_after(0.2) as scope:
+            await specs["n3ds_step_over_break"](None)
+        assert scope.cancel_called
+        assert "\x03" in stub.received_heads[heads:]
+        assert _wire(rig, mark) == [f"z0,{MAIN + 4:x},4", f"Z0,{MAIN + 8:x},4", "c", f"z0,{MAIN + 8:x},4", f"Z0,{MAIN + 4:x},4"]
+        assert stub.breakpoints == {MAIN + 4: 4} and list(live.points) == [(0, MAIN + 4, 4)]
+        assert live.ended is None and live.state == "stopped"
+
+
+async def test_step_over_cleanup_failure_forces_the_latch(isolated_env, tmp_path) -> None:
+    """B19: a failed restore loses the session with ``force_latch`` (the loss must latch whatever a resume proof says)."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        live = rig.g.client.catch_session
+        calls: list[bool] = []
+        real = live.lose
+
+        async def spy(why: str, *, force_latch: bool = False) -> None:
+            calls.append(force_latch)
+            await real(why, force_latch=force_latch)
+
+        live.lose = spy  # type: ignore[method-assign]
+        rig.g.stub.run_path = [MAIN + 4, MAIN + 8]
+        rig.g.stub.refuse_z_at = {MAIN + 8}
+        with pytest.raises(Unknown):
+            await specs["n3ds_step_over_break"](None)
+        assert calls and all(calls)
+
+
+async def test_step_over_without_kept_bytes_refused(isolated_env, tmp_path) -> None:
+    """B22: no bytes were kept under the breakpoint (empty read): nothing is sent."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        rig.g.client.catch_session.point_bytes.clear()
+        mark = len(rig.g.stub.log)
+        await refused(specs["n3ds_step_over_break"](None), Reason.BAD_ARGUMENT)
+        assert rig.g.stub.log[mark:] == []
+
+
+async def test_break_with_less_than_one_instruction_left_refused(isolated_env, tmp_path) -> None:
+    """B18: the text ends one byte past the last whole word, so no instruction fits there."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path, text=KIT_TEXT + b"\x00"))
+        await caught(rig, specs)
+        await refused(specs["n3ds_break"](None, f"{MAIN + len(KIT_TEXT):#x}"), Reason.BREAK_OUTSIDE_TEXT)
+        assert z_sent(rig) == []
+
+
+@pytest.mark.parametrize("word", [0xE49F0004, 0xE8BF0001])
+async def test_step_over_writeback_to_pc_refused(isolated_env, tmp_path, word) -> None:
+    """N4 through the tool: ``ldr r0, [pc], #4`` and ``ldm pc!, {r0}`` send nothing."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs, text=_text(at4=word))
+        mark = len(rig.g.stub.log)
+        await refused(specs["n3ds_step_over_break"](None), Reason.BAD_ARGUMENT)
+        assert rig.g.stub.log[mark:] == []
+
+
+async def test_continue_send_failure_leaves_the_state_stopped(isolated_env, tmp_path) -> None:
+    """N2: ``continue_`` says "running" only once the ``c`` is out; a send that fails leaves the state as it was."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _stopped_with(rig, MAIN + 8)
+        live = rig.g.client.catch_session
+
+        async def broken(_packet) -> None:
+            raise RspError("the socket broke")
+
+        live._send = broken  # type: ignore[method-assign]  # noqa: SLF001
+        with pytest.raises(RspError):
+            await live.continue_()
+        assert live.state == "stopped"

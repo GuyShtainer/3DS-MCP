@@ -57,7 +57,7 @@ from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.gdb.hang import HangDeps, SourceFailed, SourceUnavailable
 from threeds_mcp.gdb.arming import LaunchArming
-from threeds_mcp.gdb.breaks import build_break_tools
+from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
 from threeds_mcp.gdb.debugview import DebugSource
 from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
@@ -363,7 +363,7 @@ def build_wiring(
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
         *build_inspect_tools(client, debug, console.calibration),
-        *build_break_tools(client, debug, console.calibration),
+        *build_break_tools(client, debug, console.calibration, WatchBook()),  # N8: one book per wiring (one client, so one per console)
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
