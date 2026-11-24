@@ -44,6 +44,7 @@ T_QUIET = 0x14
 T_KEEP_AWAKE = 0x15
 T_OP_QUERY = 0x16
 T_NET_RELEASE = 0x18
+T_RADIO_OFF = 0x1D  # WIRELESS-OFF.md 26.2: turn the Wi-Fi radio off for a time
 T_REBOOT = 0x19
 T_GRANT_ADD = 0x1A
 T_GRANT_REVOKE = 0x1B
@@ -108,7 +109,9 @@ FORMAT_LOSSLESS_BASE = 32  # SHOT format 2: the image header's format is 32 + th
 # Pixel formats (PROTOCOL.md section 9)
 FORMAT_BYTES = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2}
 STATUS_MIN_LEN = 72  # bytes 0 to 71: what every console sends (PROTOCOL.md 8.1)
-STATUS_TABLE_LEN = 120  # the whole table of PROTOCOL.md 8.1; bytes past it are ignored
+STATUS_TABLE_LEN = 136  # the whole table: PROTOCOL.md 8.1 to byte 119, 120 to 129 the filler, 130 to 135 the radio off (WIRELESS-OFF.md 26.5)
+STATUS_BASE_LEN = 120  # the table before the radio bytes; a build without the radio_off bit may send this
+RADIO_END_MAX = 9  # byte 130: 0 none, 1 timer, 2 hand, 3 page, 4 not confirmed, 5 reboot, 6 hand-off, 7 held, 8 park, 9 note
 STATUS_LEN = STATUS_MIN_LEN  # the length of the base part (``cmd.h`` CMD_STATUS_LEN)
 DELETE_SETTINGS = ("off", "own", "any")  # byte 109: 0, 1, 2
 LOW_MEMORY_TEXT = "low memory (an applet may be open)"
@@ -144,6 +147,12 @@ STATUS_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ..
     ("staged_sha4", 114, "4s", None, lambda v: True),
     ("stream", 118, "B", _U8, _in(0, 1)),
     ("enc_core", 119, "B", _U8, _in(1, 3)),  # M8b-2 fix: the core mcp_enc runs on (3, or 1 as the fallback)
+)  # fmt: skip
+# Bytes 130 to 135, read only when the console's ``radio_off`` capability bit is set (WIRELESS-OFF.md 26.5).
+RADIO_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ...] = (
+    ("radio_end", 130, "B", _U8, _upto(RADIO_END_MAX)),
+    ("radio_count", 131, "B", _U8, lambda v: True),
+    ("radio_ms", 132, "I", _U32, lambda v: True),
 )  # fmt: skip
 STATUS_FIELD_ENDS = frozenset(off + struct.calcsize("<" + code) for _, off, code, _, _ in STATUS_FIELDS)
 
@@ -523,6 +532,30 @@ def decode_arm_reply(payload: bytes) -> tuple[tuple[int, int], tuple[int, int]]:
     return (a_state, a_code), (b_state, b_code)
 
 
+RADIO_OFF_MIN_S = 10
+RADIO_OFF_MAX_S = 1_209_600  # 14 days
+RADIO_OFF_REPLY_LEN = 8
+RADIO_STOP_STREAM, RADIO_STOP_INPUT, RADIO_STOP_DEBUGGER = 1, 2, 4  # reply byte 4: what the off stopped
+
+
+def encode_radio_off(op_id: bytes, seconds: int) -> bytes:
+    """RADIO_OFF: op id, ``u32`` seconds (10 to 1,209,600)."""
+    if not RADIO_OFF_MIN_S <= seconds <= RADIO_OFF_MAX_S:
+        raise FrameError("RADIO_OFF seconds are 10 to 1,209,600")
+    return encode_op_query(op_id) + struct.pack("<I", seconds)
+
+
+def decode_radio_off_reply(payload: bytes) -> tuple[int, int]:
+    """RADIO_OFF OK reply: ``(seconds taken, stops)``; stops bit 0 stream, bit 1 input, bit 2 debugger, bits 3 to 7 zero,
+    then 3 zero bytes (WIRELESS-OFF.md 26.2)."""
+    if len(payload) != RADIO_OFF_REPLY_LEN:
+        raise FrameError(f"RADIO_OFF reply is {RADIO_OFF_REPLY_LEN} bytes, got {len(payload)}")
+    seconds, stops, pad = struct.unpack("<IB3s", payload)
+    if stops & 0xF8 or any(pad):
+        raise FrameError("RADIO_OFF reply has bits set that must be zero")
+    return seconds, stops
+
+
 def encode_net_release(op_id: bytes, minutes: int) -> bytes:
     """NET_RELEASE: op id, ``u16`` minutes (1 to 60)."""
     if not 1 <= minutes <= 60:
@@ -612,6 +645,9 @@ class Status:
     staged_update: bool | None = None
     staged_sha4: bytes | None = None
     stream: bool | None = None
+    radio_end: int | None = None  # byte 130 how the last off ended (0 none this boot); only with the radio_off bit
+    radio_count: int | None = None  # byte 131 offs confirmed this boot (wraps at 255)
+    radio_ms: int | None = None  # bytes 132 to 135 ms the last off lasted; None when none
     enc_core: int | None = None  # 3, or 1 (the fallback); None while the encoder thread is not running
     carried: frozenset[str] = frozenset()  # fields the payload holds whole
     unread: frozenset[str] = frozenset()  # carried fields that hold their "not read" value
@@ -624,15 +660,15 @@ class Status:
         return LOW_MEMORY_TEXT if self.free_system < self.floor else None
 
 
-def decode_status(payload: bytes) -> Status:
+def decode_status(payload: bytes, radio: bool = False) -> Status:
     """Parse a STATUS payload: 72 bytes or more, PROTOCOL.md 8.1. Under 72 bytes, or a length that ends inside a field, is a
-    ``FrameError``; bytes past 120 are ignored. Bytes 0 to 71 are strict. For each field of bytes 72 to 119 that the payload
+    ``FrameError``; bytes 120 to 129 are the filler and ignored; bytes 130 to 135 are read only with ``radio`` (the console's radio_off bit) and a 136-byte table. Bytes 0 to 71 are strict. For each field of bytes 72 to 119 that the payload
     holds whole: the "not read" value gives None (and the name goes in ``unread``); a value outside the field's range gives
     None and a name in ``anomalies`` (R-S4: one odd glue reading must not take the link down)."""
     n = len(payload)
     if n < STATUS_MIN_LEN:
         raise FrameError(f"STATUS is at least {STATUS_MIN_LEN} bytes, got {n}")
-    if n < STATUS_TABLE_LEN and n != STATUS_MIN_LEN and n not in STATUS_FIELD_ENDS:
+    if n < STATUS_BASE_LEN and n != STATUS_MIN_LEN and n not in STATUS_FIELD_ENDS:
         raise FrameError(f"STATUS of {n} bytes ends inside a field")
     build, major, minor = struct.unpack_from("<HBB", payload, 0)
     uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
@@ -642,7 +678,7 @@ def decode_status(payload: bytes) -> Status:
     carried: set[str] = set()
     unread: set[str] = set()
     anomalies: list[str] = []
-    for name, off, code, not_read, allowed in STATUS_FIELDS:
+    for name, off, code, not_read, allowed in STATUS_FIELDS + (RADIO_FIELDS if radio and n >= STATUS_TABLE_LEN else ()):
         if off + struct.calcsize("<" + code) > n:
             break
         (raw,) = struct.unpack_from("<" + code, payload, off)

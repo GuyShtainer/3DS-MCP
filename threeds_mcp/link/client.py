@@ -62,6 +62,11 @@ SHOT_DEADLINE_S = 20.0  # a whole shot (PLAN 5.2 aims at 0.7 s)
 CAP_RAW_SHOT = 1 << 1  # PROTOCOL.md 7 capability bit 1
 CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console without it answers UNSUPPORTED
 CAP_LOSSLESS_SHOT = 1 << 13  # capability bit 13: SHOT format 2 (lossless); a console without it answers UNSUPPORTED
+CAP_RADIO_OFF = 1 << 14  # capability bit 14: RADIO_OFF and STATUS bytes 130 to 135 (WIRELESS-OFF.md 26.2)
+RADIO_FIRST_TRY_S = 10.0  # the first try after a RADIO_OFF reply: not earlier, the console is still draining its connections (S10)
+RADIO_TRY_EVERY_S = 10.0  # one try this often until the asked time is over (an early end by hand)
+RADIO_RETURN_WINDOW_S = 120.0  # then a try every POLL_S for this long: the on, the association, DHCP and the listen (W-H1 may shorten it)
+RADIO_STARTED_WAIT_S = 60.0  # a started or pending op is asked again every second for this long, then UNKNOWN
 JPEG_MAX_BYTES = 65512
 MAX_SCREEN_BYTES = 0x200000  # cmd_shot.h SHOT_MAX_SCREEN_BYTES
 SCREEN_NAMES = {0: "top", 1: "bottom", 2: "top_right"}
@@ -487,7 +492,7 @@ class LinkClient:
     def status_info(self) -> frames.Status:
         """STATUS, parsed (boot count and journal line for op ids, the job and the seconds in its current call)."""
         try:
-            return frames.decode_status(self.status())
+            return frames.decode_status(self.status(), radio=self.hello is not None and bool(self.hello.caps & CAP_RADIO_OFF))
         except FrameError as exc:
             raise self._violation(str(exc)) from exc
 
@@ -913,6 +918,29 @@ class Settled:
     def latches(self) -> bool:
         """True for UNKNOWN: the caller must record it in the guard's list, and only a human clears it."""
         return self.kind is ResultKind.UNKNOWN
+
+
+@dataclass(frozen=True)
+class RadioOffSent:
+    """A ``RADIO_OFF`` that went out. ``pre`` is the STATUS read just before it (the boot count, the job, bytes 110, 111, 118, 130
+    and 131); ``t0`` the clock time of the OK (or of the loss); ``reply`` is ``(seconds taken, stop bits)`` or None when the reply
+    was lost or unreadable."""
+
+    op_id: bytes
+    pre: frames.Status
+    t0: float
+    reply: tuple[int, int] | None
+
+
+@dataclass(frozen=True)
+class RadioFacts:
+    """What the console said when it came back after a ``RADIO_OFF``: its STATUS and the OP_QUERY answer (None when the boot
+    count had changed, so the op id says nothing), and the seconds from ``t0`` to the first connection that passed AUTH."""
+
+    status: frames.Status
+    op_state: frames.OpState | None
+    op_code: int
+    back_after_s: float
 
 
 def _ok(proof: str, message: str = "", reply: bytes = b"") -> Settled:
@@ -1522,6 +1550,133 @@ class Link:
         finally:
             self.close_role(frames.ROLE_CONTROL)
             self.set_limit(saved)
+
+    # ---- RADIO_OFF (WIRELESS-OFF.md 26.2 to 26.4) --------------------------------------------------------------
+    def radio_off(self, seconds: int, budget_s: float | None = None) -> Settled | RadioOffSent:
+        """RADIO_OFF: the console turns its Wi-Fi radio off for ``seconds`` and on again by itself. One STATUS read first (a
+        bulk job: REFUSED ``busy_job``, nothing sent; the rest, bytes 110, 111, 118, 130 and 131, is kept for the report), then
+        the neutral step (the console disarms input on the off, PLAN 4.3), then the frame with a new op id. A ``Settled`` is
+        returned when the console did not act (nothing sent, or an ERR: FAILED with the console's code and ``detail``). A
+        ``RadioOffSent`` is returned when the frame went out: its ``reply`` is the 8-byte OK, or None when the reply was lost
+        (the radio may go off seconds after the console answers, so a lost reply is the likely case and is not settled here:
+        ``radio_wait`` asks about the op id once the console is back). Every connection is closed afterwards."""
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", "RADIO_OFF was not sent: the tool's time is used up")
+        budget_end = None if budget_s is None else self.clock.now() + budget_s
+        try:
+            op_id = self.new_op_id(fresh=True)  # the pre-read: STATUS now
+            pre = self._last_status
+            assert pre is not None
+            if pre.job != 0:
+                return _refused("busy_job", "a file or install job is running on the console")
+            body = frames.encode_radio_off(op_id, seconds)
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        self._run_neutral_step()  # before the frame: the console stops input itself when the radio goes off
+        if budget_end is not None and self.clock.now() >= budget_end:
+            return _refused("no_budget", "RADIO_OFF was not sent: the tool's time is used up")
+        try:
+            client = self.client()
+            silence_s = LOST_S if budget_end is None else min(LOST_S, max(budget_end - self.clock.now(), 0.0))
+            reply = client.call_s(frames.T_RADIO_OFF, body, silence_s=silence_s, deadline=budget_end)
+        except ConsoleError as exc:
+            self.close()
+            return settle_console_error(exc)
+        except (LinkLost, LinkProtocolError):
+            self.close()
+            return RadioOffSent(op_id, pre, self.clock.now(), None)
+        except LinkError as exc:  # a connect failure after the pre-read: nothing was sent
+            self.close()
+            return settle_connect_error(exc)
+        t0 = self.clock.now()
+        self.close()  # the console closes every connection after its OK
+        try:
+            taken, stops = frames.decode_radio_off_reply(reply)
+        except FrameError:
+            return RadioOffSent(op_id, pre, t0, None)  # an OK that is not ours to read: settled by OP_QUERY like a lost reply
+        return RadioOffSent(op_id, pre, t0, (taken, stops))
+
+    def radio_wait(self, sent: RadioOffSent, seconds: int, *, budget_s: float | None = None, one_try: bool = False) -> Settled:
+        """Wait for the console after a ``RADIO_OFF`` that went out, then ask what became of it. The first try is at ``t0 + 10 s``
+        (never earlier), one every 10 s until ``t0 + seconds``, then one every ``POLL_S`` until ``t0 + seconds + 120 s``, never
+        past ``budget_s``. A try is a whole connection (HELLO and AUTH). On the first that passes: STATUS (the boot count and
+        bytes 130 and 131), then OP_QUERY (``started`` and ``pending`` are asked again every second for 60 s). ``one_try``: one
+        try at ``t0 + 10 s`` only (a ``wait=false`` call whose reply was lost). The result is an OK ``Settled`` whose ``value`` is
+        a ``RadioFacts``, or UNKNOWN ``no_return`` (the console never answered); how the facts class is the tool's business."""
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+        first = sent.t0 + RADIO_FIRST_TRY_S
+        window_end = first if one_try else sent.t0 + seconds + RADIO_RETURN_WINDOW_S
+        end = window_end if budget_end is None else min(window_end, budget_end)
+        saved = self._limit
+        try:
+            self.close()
+            self.set_limit(None if budget_end is None else budget_end)
+            while True:
+                moment = self.clock.now()
+                if moment < first:
+                    if first > end:
+                        break
+                    self.clock.sleep(first - moment)
+                elif moment > end:
+                    break
+                try:
+                    client = self.client(frames.ROLE_CONTROL)
+                except (LinkNotPaired, LinkInert, LinkBadKey) as exc:
+                    return _unknown("no_return", f"the console cannot be asked after the off: {exc}")
+                except LinkError:  # unreachable, lost mid-handshake, role busy: the radio is still off
+                    self.close()
+                    if one_try:
+                        break
+                    gap = RADIO_TRY_EVERY_S if self.clock.now() < sent.t0 + seconds else POLL_S
+                    if self.clock.now() + gap > end:
+                        break
+                    self.clock.sleep(gap)
+                    continue
+                return self._radio_facts(client, sent.op_id, sent.pre.boot_count, self.clock.now() - sent.t0, budget_end)
+            return _unknown("no_return", "the console did not answer again within the time allowed after the off")
+        finally:
+            self.close()
+            self.set_limit(saved)
+
+    def radio_ask(self, op_id: bytes, boot_count: int, budget_s: float | None = None) -> Settled:
+        """One try: connect and ask how the ``RADIO_OFF`` of ``op_id`` (sent at ``boot_count``) ended. For a ``wait=false`` off whose
+        record is settled by the first call that reaches the console. UNKNOWN ``no_return`` when it does not answer."""
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+        saved = self._limit
+        try:
+            self.set_limit(budget_end)
+            try:
+                client = self.client(frames.ROLE_CONTROL)
+            except LinkError as exc:
+                return _unknown("no_return", f"the console did not answer: {exc}")
+            return self._radio_facts(client, op_id, boot_count, 0.0, budget_end)
+        finally:
+            self.close()
+            self.set_limit(saved)
+
+    def _radio_facts(self, client: LinkClient, op_id: bytes, boot_count: int, back_s: float, budget_end: float | None) -> Settled:
+        """STATUS and OP_QUERY on the first connection that came back. A connection that breaks here is UNKNOWN ``no_return``."""
+        started = self.clock.now()
+        status: frames.Status
+        try:
+            while True:
+                status = client.status_info()
+                self._last_status = status
+                if status.boot_count != boot_count:
+                    return Settled(ResultKind.OK, "ok", "boot_count", value=RadioFacts(status, None, 0, back_s))
+                state, code = client.op_query(op_id)
+                if state not in (frames.OpState.STARTED, frames.OpState.PENDING):
+                    break
+                if self.clock.now() - started >= RADIO_STARTED_WAIT_S or (budget_end is not None and self.clock.now() + POLL_S > budget_end):
+                    break
+                self.clock.sleep(POLL_S)
+        except ConsoleError as exc:
+            return _unknown("no_return", f"the console came back and could not answer about the off: {exc}")
+        except (LinkLost, LinkProtocolError) as exc:
+            return _unknown("no_return", f"the console came back and the connection broke before it could say how the off ended: {exc}")
+        return Settled(ResultKind.OK, "ok", "op_query", value=RadioFacts(status, state, code, back_s))
 
     def quiet(self, milliseconds: int, budget_s: float | None = None) -> Settled:
         """QUIET: the stream stops and bulk jobs pause for ``milliseconds`` (0 ends it, at most one hour)."""

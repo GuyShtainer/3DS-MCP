@@ -155,7 +155,7 @@ def test_status_119_vector_decodes_every_field():
 def test_status_120_vector_carries_the_encoder_core():
     """M8b-2 fix (PROTOCOL v3.6): byte 119 is the core mcp_enc runs on; 0xFF is not running; anything but 1 or 3 is an anomaly."""
     status = frames.decode_status(vector("status_ok_120"))
-    assert frames.STATUS_TABLE_LEN == 120 and len(vector("status_ok_120")) == 120
+    assert frames.STATUS_BASE_LEN == 120 and len(vector("status_ok_120")) == 120
     assert status.enc_core == 3 and status.carried == {name for name, *_ in frames.STATUS_FIELDS}
     assert status.unread == {"module_headroom"} and not status.anomalies
     for raw, core in ((1, 1), (3, 3)):
