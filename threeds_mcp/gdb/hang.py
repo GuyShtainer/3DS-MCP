@@ -3,7 +3,7 @@
 Three ways to tell, chosen by ``source`` (``auto`` takes the probe when the app has one, else two shots):
 
 * ``probe``: the mailbox frame counter, read twice ``seconds`` apart (``g_frame`` publishes through it); from K9a on also the
-  helper's GPU-hang marker (``gpu_hang_count`` rising, or already set while the counter is frozen);
+  helper's GPU-hang marker (a rising ``gpu_hang_count`` whose last hang is at the newest frame, or any count while the counter is frozen);
 * ``shots``: two screenshots ``seconds`` apart, compared by K8's perceptual block difference (``run.diff.block_difference``);
 * ``stream``: the same compare on two frames of a running stream.
 
@@ -23,13 +23,13 @@ from typing import Any
 
 import anyio
 
-from threeds_mcp.run.diff import block_difference
+from threeds_mcp.run.diff import DEFAULT_SHOT_NOISE, NOISE_FACTOR, block_difference
 from threeds_mcp.screens.image import ImageError, decode_png
 
 SOURCES = ("auto", "shots", "stream", "probe")
 SECONDS_MIN, SECONDS_MAX = 2, 120
-CHANGE_SHARE = 0.01  # two shots differ when at least 1 % of their 4x4 blocks moved by more than K8's BLOCK_LEVELS
 BUDGET_EXTRA_S = 30.0  # the tool's budget is seconds + 30 (the interrupt, the reads, the continue)
+SNAPSHOT_RESERVE_S = 20.0  # the interrupt is sent only with this much of the call's deadline left (B1)
 
 
 class SourceUnavailable(Exception):
@@ -51,11 +51,13 @@ class HangDeps:
     ``counters(session, process_name)`` is ``ProbeService.counters``'s dict (raises ``SourceUnavailable`` for an app without a probe and
     ``SourceFailed`` when the probe was asked and failed);
     ``shot(session)`` is one PNG of the top screen; ``stream_frame(session)`` is one PNG of a running stream or raises
-    ``SourceUnavailable``; ``sleep`` is ``anyio.sleep`` (a test passes a virtual clock's)."""
+    ``SourceUnavailable``; ``noise()`` is the calibration's ``shot_noise`` or ``None`` while HK1 has not measured it (K8's rule: two shots
+    are the same up to ``shot_noise * NOISE_FACTOR``); ``sleep`` is ``anyio.sleep`` (a test passes a virtual clock's)."""
 
     counters: Callable[[Any, str], Awaitable[dict[str, Any]]] | None = None
     shot: Callable[[Any], Awaitable[bytes]] | None = None
     stream_frame: Callable[[Any], Awaitable[bytes]] | None = None
+    noise: Callable[[], float | None] = lambda: None
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep
 
 
@@ -68,6 +70,7 @@ class Verdict:
     text: str
     gpu_hang: str = ""
     notes: list[str] = field(default_factory=list)
+    stalls: int | None = None  # alive, but the GPU stalled this many times while we watched (S3)
 
 
 def _int(counters: dict[str, Any], key: str) -> int | None:
@@ -76,7 +79,8 @@ def _int(counters: dict[str, Any], key: str) -> int | None:
 
 
 async def watch_probe(deps: HangDeps, session: Any, name: str, seconds: int) -> Verdict:
-    """Two counter reads ``seconds`` apart. Alive when the frame counter moved and no GPU hang was reported in between."""
+    """Two counter reads ``seconds`` apart. Hung when the frame counter stayed put, or when the helper's GPU-hang count rose and its last hang
+    is at the newest frame (stuck now). A count that rose with frames still coming after it is a stall the app recovered from: alive, said so (S3)."""
     if deps.counters is None:
         raise SourceUnavailable("the server has no probe service")
     first = await deps.counters(session, name)
@@ -85,32 +89,44 @@ async def watch_probe(deps: HangDeps, session: Any, name: str, seconds: int) -> 
     f0, f1 = _int(first, "frames"), _int(second, "frames")
     if f0 is None or f1 is None:
         raise SourceUnavailable("the probe answered no frame counter")
-    gpu = ""
     c0, c1 = _int(first, "gpu_hang_count"), _int(second, "gpu_hang_count")
-    if c1 is not None and (c1 > (c0 or 0) or (c1 > 0 and f1 == f0)):
-        gpu = f"GPU hang marker: {c1} hang(s), the last at frame {_int(second, 'gpu_hang_frame')}"
-    if f1 != f0 and not gpu:
-        return Verdict(True, "probe", f"alive: the frame counter moved {f1 - f0} frames in {seconds} s ({(f1 - f0) / seconds:.1f} frames/s)")
-    why = f"the frame counter stayed at {f1} for {seconds} s" if f1 == f0 else f"the frame counter moved {f1 - f0} frames, but the GPU reported a hang"
-    return Verdict(False, "probe", why, gpu_hang=gpu)
+    last = _int(second, "gpu_hang_frame")
+    rose = c1 is not None and c1 > (c0 or 0)
+    if f1 == f0:
+        gpu = ""
+        if c1:
+            gpu = f"GPU hang marker: {c1} hang(s), the last at frame {last}" if rose else f"GPU hang marker (set earlier, since boot): {c1} hang(s), the last at frame {last}"
+        return Verdict(False, "probe", f"the frame counter stayed at {f1} for {seconds} s", gpu_hang=gpu)
+    if rose and last is not None and last >= f1:
+        return Verdict(False, "probe", f"the frame counter moved {f1 - f0} frames, but the GPU is hung at the newest frame",
+                       gpu_hang=f"GPU hang marker: {c1} hang(s), the last at frame {last}")  # fmt: skip
+    text = f"alive: the frame counter moved {f1 - f0} frames in {seconds} s ({(f1 - f0) / seconds:.1f} frames/s)"
+    if rose:
+        stalls = (c1 or 0) - (c0 or 0)
+        return Verdict(True, "probe", text, notes=[f"GPU stalled {stalls} time(s) over 500 ms, the last at frame {last}"], stalls=stalls)
+    return Verdict(True, "probe", text)
 
 
-def _changed(png_a: bytes, png_b: bytes) -> tuple[bool, float]:
+def _changed(png_a: bytes, png_b: bytes, noise: float) -> tuple[bool, float]:
+    """K8's rule: two pictures are the same up to ``noise * NOISE_FACTOR`` of their blocks (``run.diff``)."""
     share = block_difference(decode_png(png_a), decode_png(png_b))
-    return share >= CHANGE_SHARE, share
+    return share > noise * NOISE_FACTOR, share
 
 
 async def _watch_pictures(deps: HangDeps, session: Any, seconds: int, take: Callable[[Any], Awaitable[bytes]], source: str) -> Verdict:
     first = await take(session)
     await deps.sleep(seconds)
     second = await take(session)
+    measured = deps.noise()
+    noise = DEFAULT_SHOT_NOISE if measured is None else float(measured)
     try:
-        moved, share = _changed(first, second)
+        moved, share = _changed(first, second, noise)
     except ImageError as exc:
         raise SourceUnavailable(f"the two pictures cannot be compared: {exc}") from exc
+    notes = [f"shot noise {DEFAULT_SHOT_NOISE} is a default: HK1 has not measured it yet (noise not calibrated)"] if measured is None else []
     if moved:
-        return Verdict(True, source, f"alive: screen changing ({share * 100:.1f} % of the picture moved in {seconds} s)")
-    return Verdict(False, source, f"the screen did not change for {seconds} s ({share * 100:.2f} % of the picture moved)")
+        return Verdict(True, source, f"alive: screen changing ({share * 100:.1f} % of the picture moved in {seconds} s)", notes=notes)
+    return Verdict(False, source, f"the screen did not change for {seconds} s ({share * 100:.2f} % of the picture moved)", notes=notes)
 
 
 async def watch_shots(deps: HangDeps, session: Any, seconds: int) -> Verdict:
@@ -157,6 +173,8 @@ def thread_report(stop: Any, threads: list[dict[str, Any]], frames_of: Callable[
             rows.append(row)
             continue
         row["pc"] = regs.get("pc", 0)
+        if "error" in entry:  # the registers came, the stack did not (N1)
+            row["error"] = entry["error"]
         pretend = SimpleNamespace(thread=entry.get("id"), registers=regs)  # the hook picks the entry named by ``thread``
         try:
             frames = frames_of(pretend, [entry])
@@ -175,7 +193,7 @@ def format_report(verdict: Verdict, rows: list[dict[str, Any]]) -> list[str]:
         if "error" in row and "pc" not in row:
             lines.append(f"thread {row['id']}: registers not read ({row['error']})")
             continue
-        lines.append(f"thread {row['id']}: pc {row['pc']:#x}")
+        lines.append(f"thread {row['id']}: pc {row['pc']:#x}" + (f" (stack not read: {row['error']})" if "error" in row else ""))
         lines += [f"  frame {i}: {frame}" for i, frame in enumerate(row["frames"])]
     return lines
 

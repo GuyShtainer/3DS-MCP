@@ -19,7 +19,7 @@ import anyio
 
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.catch import CATCH_DEFAULT
-from threeds_mcp.gdb.hang import BUDGET_EXTRA_S, SECONDS_MAX, SECONDS_MIN, SOURCES, HangDeps, SourceFailed, SourceUnavailable, format_report, save_report, thread_report, watch
+from threeds_mcp.gdb.hang import BUDGET_EXTRA_S, SECONDS_MAX, SECONDS_MIN, SNAPSHOT_RESERVE_S, SOURCES, HangDeps, SourceFailed, SourceUnavailable, format_report, save_report, thread_report, watch
 from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, GdbClient, GdbError, HaltExpired
 from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
@@ -411,7 +411,14 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         if hang is None:
             raise Refused(Reason.BAD_ARGUMENT, "this server has no probe or screenshot service for the hang check")
 
+        def hushed() -> None:
+            """S1: no halt in a hush window (PLAN P3), as n3ds_peek: checked before the watch and again before the interrupt."""
+            manifest = client.resolve_target(live.name)
+            if hush_check is not None and getattr(manifest, "probe", False):
+                hush_check(manifest)
+
         async def run() -> ToolResult:
+            hushed()
             try:
                 verdict = await watch(hang, session, live.name, seconds, source)
             except SourceUnavailable as exc:
@@ -419,10 +426,19 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             except SourceFailed as exc:
                 return failed(exc.reason, exc.text)
             if verdict.alive:
-                return ok(safe_lines([verdict.text, *verdict.notes]), tags=[Tag.CATCH_ON.value], hung=False, source=verdict.source)
+                extra = {} if verdict.stalls is None else {"gpu_stalls": verdict.stalls}
+                return ok(safe_lines([verdict.text, *verdict.notes]), tags=[Tag.CATCH_ON.value], hung=False, source=verdict.source, **extra)
             if live.ended is not None or live.state == "stopped":  # the app crashed or ended while we watched: that stop is the news
-                raise Refused(Reason.CATCH_STOPPED, f"{live.name} stopped while the check ran ({live.kind or 'a stop'}): read it with n3ds_catch_log")
+                raise Refused(Reason.CATCH_STOPPED, f"{live.name} {'ended' if live.ended is not None else 'stopped'} while the check ran ({live.ended.why if live.ended is not None else live.kind or 'a stop'}): read it with n3ds_catch_log")  # N4
+            hushed()
+            left = getattr(session, "time_left_s", None)
+            if left is not None and left() < SNAPSHOT_RESERVE_S:  # B1: nothing is sent unless the reads and the continue fit in what is left
+                return failed(Reason.DEADLINE, f"the watch used the budget: under {SNAPSHOT_RESERVE_S:.0f} s are left to read the threads, so the app was not interrupted; ask again")
             taken = await live.snapshot_interrupted()
+            if live.ended is not None:  # B2: a session lost (or ended) mid-snapshot is never an OK "hung"
+                if live.ended.why.startswith("lost"):
+                    raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the threads were read ({live.ended.why})")
+                raise Refused(Reason.CATCH_STOPPED, f"{live.name} ended while the threads were read ({live.ended.why})")
             if taken is None:
                 raise Refused(Reason.CATCH_STOPPED, f"{live.name} stopped on {live.kind} while the check ran: read it with n3ds_catch_log")
             stop, threads = taken
@@ -431,8 +447,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             name = save_report(live._run_dir, live.hangs, verdict, stop, threads, rows)  # noqa: SLF001 - the session's own run folder
             live.log.add("note", f"hang check: hung ({verdict.source}); {len(rows)} thread(s)")
             lines = [*format_report(verdict, rows), *verdict.notes]
-            if live._symbolize is None:  # noqa: SLF001
-                lines.append("no symbols for this app: pcs are shown without function names")
+            if live._symbolize is None or not any(row.get("frames") for row in rows):  # noqa: SLF001 - N6: no hook, or one still loading or failed
+                lines.append("no symbols for this app (none, still loading, or not loaded): pcs are shown without function names")
             return ok(safe_lines(lines), tags=[Tag.CATCH_ON.value], hung=True, source=verdict.source, threads=len(rows), file=name)
 
         return await _mapped(run(), session, client, live.name)
@@ -486,7 +502,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         ToolSpec("n3ds_catch_end", n3ds_catch_end, Kind.CONSOLE, n3ds_catch_end.__doc__ or "", op_budget(4), needs_gdb=True,
                  reasons=reasons(Reason.NOT_CAUGHT, Reason.CATCH_STOPPED, *LOST)),
         ToolSpec("n3ds_hang_check", n3ds_hang_check, Kind.CONSOLE, n3ds_hang_check.__doc__ or "", hang_budget, needs_gdb=True,
-                 reasons=reasons(Reason.HANG_NOT_CAUGHT, Reason.CATCH_STOPPED, *LOST)),
+                 reasons=reasons(Reason.HANG_NOT_CAUGHT, Reason.CATCH_STOPPED, Reason.PROBE_HUSHED, Reason.DEADLINE, *LOST)),
         ToolSpec("n3ds_catch_attach", n3ds_catch_attach, Kind.CONSOLE, n3ds_catch_attach.__doc__ or "", attach_budget, needs_gdb=True, requires_flag="gdb_attach",
                  reasons=reasons(Reason.CATCH_ATTACH_OLD, Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.CATCH_WIRELESS_OFF, Reason.CATCH_UNREADY, *LOST)),
     ]  # fmt: skip

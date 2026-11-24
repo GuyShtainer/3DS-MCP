@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -38,7 +39,7 @@ def code(addr: int) -> bool:
     return WAIT_RANGE[0] <= addr < WAIT_RANGE[1] or SPIN_RANGE[0] <= addr < SPIN_RANGE[1]
 
 
-async def caught(rig, *, probe: ProbeRig | None = None, deps: HangDeps | None = None, frames: bool = True):
+async def caught(rig, *, probe: ProbeRig | None = None, deps: HangDeps | None = None, frames: bool = True, hush_check=None):
     """The hang check's spec on a launched catch run; the symbolize hook is the fake's two-symbol table."""
     import dataclasses
 
@@ -50,13 +51,26 @@ async def caught(rig, *, probe: ProbeRig | None = None, deps: HangDeps | None = 
             return await probe.service.counters("testapp", probe.effect())
 
         deps = HangDeps(counters=counters, sleep=probe.world.sleep)
-    specs = {s.name: s.fn for s in build_gdb_tools(rig.g.rig.console, client, arming=arming, hang=deps)}
+    specs = {s.name: s.fn for s in build_gdb_tools(rig.g.rig.console, client, arming=arming, hang=deps, hush_check=hush_check)}
     hook = frame_hook(describe, is_code=code) if frames else None
     old = client._catch_deps
     client.configure_catch(dataclasses.replace(old, mark_owed=arming.mark_owed, armed_bits=arming.bits, symbolize=(lambda name: hook) if hook else None))
     await specs["n3ds_launch"](None, "0MCPTEST", True)
     rig.g.stub.memory[STACK_BASE] = bytes(range(256)) * 64
     return specs, client.catch_session
+
+
+def record_sends(session) -> list[str]:
+    """Every packet the session writes from now on (the stub's serial handler cannot log a ``c`` that waits behind a stalled ``m``)."""
+    sent: list[str] = []
+    real = session._send
+
+    async def send(packet, *args, **kw):
+        sent.append(packet)
+        return await real(packet, *args, **kw)
+
+    session._send = send
+    return sent
 
 
 def after_interrupt(stub) -> list[str]:
@@ -119,21 +133,47 @@ async def test_a_slow_but_moving_frame_is_alive(isolated_env, tmp_path) -> None:
         result = await specs["n3ds_hang_check"](None, 10, "probe")
         assert not result.is_error and result.data["hung"] is False
         assert result.text.startswith("alive: the frame counter moved") and "frames/s" in result.text
-        assert rig.g.stub.events == before  # nothing was sent to the stub: no interrupt, no read
+        assert [n for n, _ in rig.g.stub.events if n == "interrupt"] == [n for n, _ in before if n == "interrupt"]  # no interrupt, no read from the check itself (N7: the real probe's own counters listing is the session's, R1.4 (e))
         assert not (tmp_path / "run" / "catch").exists() or not list((tmp_path / "run" / "catch").glob("hang-*"))
 
 
 async def test_the_gpu_hang_marker_is_found(isolated_env, tmp_path) -> None:
+    """S3: a GPU hang whose last frame is the newest one is stuck now: hung, even while the counter moved."""
     probe = ProbeRig()
     probe.app.gpu_hang = (0, 0)  # ABI 1.1, K9a's GPU group, nothing hung yet
-    probe.world.at(probe.world.t + 3.0, lambda: setattr(probe.app, "gpu_hang", (1, 77)))  # the helper marks a hang while we watch
+    probe.world.at(probe.world.t + 3.0, lambda: setattr(probe.app, "gpu_hang", (1, 10**9)))  # marked at the newest frame while we watch
     async with catch_client(tmp_path) as rig:
         specs, session = await caught(rig, probe=probe)
         rig.g.stub.set_threads(session.pid, [SPIN_PC])
         result = await specs["n3ds_hang_check"](None, 10, "probe")
-        assert result.data["hung"] is True  # the frame counter is moving, the GPU marker is what says hung
-        assert "GPU hang marker: 1 hang(s), the last at frame 77" in result.text
+        assert result.data["hung"] is True
+        assert "GPU hang marker: 1 hang(s), the last at frame 1000000000" in result.text
         assert "frame counter moved" in result.text
+
+
+async def test_a_recovered_gpu_stall_is_alive_with_a_note(isolated_env, tmp_path) -> None:
+    """S3: the count rose but frames came after it: a stall, not a hang. No interrupt; the stall is said and counted."""
+    probe = ProbeRig()
+    probe.app.gpu_hang = (0, 0)
+    probe.world.at(probe.world.t + 3.0, lambda: setattr(probe.app, "gpu_hang", (1, 77)))
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        result = await specs["n3ds_hang_check"](None, 10, "probe")
+        assert result.data["hung"] is False and result.data["gpu_stalls"] == 1
+        assert "GPU stalled 1 time(s) over 500 ms, the last at frame 77" in result.text
+        assert "interrupt" not in [n for n, _ in rig.g.stub.events]
+
+
+async def test_an_old_gpu_count_with_a_frozen_counter_says_since_boot(isolated_env, tmp_path) -> None:
+    """N3: a count that did not rise during the watch is not reported as a hang that happened now."""
+    probe = ProbeRig()
+    probe.app.gpu_hang = (2, 5)
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+        result = await specs["n3ds_hang_check"](None, 5, "probe")
+        assert result.data["hung"] is True and "(set earlier, since boot): 2 hang(s)" in result.text
 
 
 async def test_a_minor_zero_app_has_no_gpu_marker(isolated_env, tmp_path) -> None:
@@ -205,8 +245,13 @@ async def test_an_unwired_stream_is_refused(isolated_env, tmp_path) -> None:
 
 
 # ---- the screenshot route (K8's perceptual compare) ----------------------------------------------------------------------------------
-def picture(*, noise: int = 0, bar: bool = False) -> bytes:
+def picture(*, noise: int = 0, bar: bool = False, blocks: int = 0) -> bytes:
     rgb = bytearray([90] * (400 * 240 * 3))
+    for index in range(blocks):  # the first ``blocks`` 4x4 blocks (100 to a row, 6000 in all) turn bright
+        for y in range(4):
+            for x in range(4):
+                at = ((index // 100 * 4 + y) * 400 + index % 100 * 4 + x) * 3
+                rgb[at : at + 3] = b"\xf0\xf0\xf0"
     if noise:  # one block a few levels brighter: under K8's BLOCK_LEVELS, so the compare sees no change
         for y in range(4):
             for x in range(4):
@@ -269,3 +314,252 @@ async def test_a_failed_source_is_failed(isolated_env, tmp_path) -> None:
         specs, _ = await caught(rig, deps=HangDeps(shot=broken))
         result = await specs["n3ds_hang_check"](None, 2, "shots")
         assert result.is_error and result.reason is Reason.GDB_UNAVAILABLE
+
+
+async def test_the_shot_threshold_is_k8s_calibrated_noise_times_three(isolated_env, tmp_path) -> None:
+    """S2: 2 % of the blocks moved is the same picture at K8's default (3 %), a change at a measured noise of 0.005 (1.5 %)."""
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, deps=shots_deps(picture(), picture(blocks=120)))
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+        result = await specs["n3ds_hang_check"](None, 3, "shots")
+        assert result.data["hung"] is True and "noise not calibrated" in result.text  # the default, said as K8 says it
+    base = shots_deps(picture(), picture(blocks=120))
+    async with catch_client(tmp_path) as rig:
+        specs, _ = await caught(rig, deps=HangDeps(shot=base.shot, sleep=base.sleep, noise=lambda: 0.005))
+        result = await specs["n3ds_hang_check"](None, 3, "shots")
+        assert result.data["hung"] is False and "noise not calibrated" not in result.text
+
+
+# ---- review fixes (Opus as-built review) --------------------------------------------------------------------------------------------
+async def test_a_deadline_mid_snapshot_still_sends_the_continue(isolated_env, tmp_path) -> None:
+    """B1: the gate's deadline cancelling the tool in the middle of the reads must not leave the app halted on our interrupt."""
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+        rig.g.stub.stall_m_times = 1  # the first read never answers
+        sent = record_sends(session)
+        with anyio.move_on_after(0.3) as scope:
+            await specs["n3ds_hang_check"](None, 5, "probe")
+        assert scope.cancelled_caught
+        assert "c" in sent  # the c went out although the call was cancelled
+        assert session._interrupt_held is False
+
+
+async def test_a_continue_that_cannot_be_sent_loses_the_session(isolated_env, tmp_path) -> None:
+    """B1: no ``c`` means the app may stay halted: the session is lost and the tool answers UNKNOWN (the gate latches)."""
+    from threeds_mcp.gdb.rsp import RspError
+    from threeds_mcp.server.results import Unknown
+
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+
+        async def broken() -> None:
+            raise RspError("socket closed")
+
+        session.continue_ = broken  # type: ignore[method-assign]
+        with pytest.raises(Unknown) as why:
+            await specs["n3ds_hang_check"](None, 5, "probe")
+        assert why.value.reason is Reason.CATCH_LOST and session.ended is not None and session.ended.why.startswith("lost")
+
+
+async def test_too_little_budget_left_sends_no_interrupt(isolated_env, tmp_path) -> None:
+    """B1: the interrupt is sent only when the reads and the continue fit in what is left of the call's deadline."""
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        result = await specs["n3ds_hang_check"](SimpleNamespace(time_left_s=lambda: 5.0), 5, "probe")
+        assert result.is_error and result.reason is Reason.DEADLINE and "not interrupted" in result.text
+        assert "interrupt" not in [n for n, _ in rig.g.stub.events]
+
+
+async def test_a_read_and_a_continue_that_share_the_shield(isolated_env, tmp_path) -> None:
+    """B1 (read and osdata): the same shielded continue; a cancelled interrupted read still resumes the app."""
+    async with catch_client(tmp_path) as rig:
+        _specs, session = await caught(rig, probe=ProbeRig())
+        rig.g.stub.stall_m_times = 1
+        sent = record_sends(session)
+        with anyio.move_on_after(0.3):
+            await session.read(STACK_BASE, 16)
+        assert "c" in sent
+
+
+async def test_an_interrupted_read_whose_continue_fails_is_unknown(isolated_env, tmp_path) -> None:
+    """B1 (read): the helper itself ends UNKNOWN when the ``c`` cannot be sent, whoever called it."""
+    from threeds_mcp.gdb.rsp import RspError
+    from threeds_mcp.server.results import Unknown
+
+    async with catch_client(tmp_path) as rig:
+        _specs, session = await caught(rig, probe=ProbeRig())
+
+        async def broken() -> None:
+            raise RspError("socket closed")
+
+        session.continue_ = broken  # type: ignore[method-assign]
+        with pytest.raises(Unknown) as why:
+            await session.read(STACK_BASE, 16)
+        assert why.value.reason is Reason.CATCH_LOST and session.ended is not None
+
+
+async def test_a_session_lost_mid_snapshot_is_unknown_not_hung(isolated_env, tmp_path) -> None:
+    """B2: a read that times out loses the session; the tool must not answer OK "hung" with the thread's error inside."""
+    from threeds_mcp.server.results import Unknown
+
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+        rig.g.stub.stall_m = True
+        with pytest.raises(Unknown) as why:
+            await specs["n3ds_hang_check"](None, 5, "probe")
+        assert why.value.reason is Reason.CATCH_LOST
+        assert not (tmp_path / "run" / "catch").exists() or not list((tmp_path / "run" / "catch").glob("hang-*"))
+
+
+async def test_a_hush_window_refuses_both_sources_before_any_interrupt(isolated_env, tmp_path) -> None:
+    """S1: no halt in a hush window (PLAN P3). Auto and shots are refused alike, and the stub never sees the interrupt."""
+
+    def hush(manifest: Any) -> None:
+        raise Refused(Reason.PROBE_HUSHED, "a hush window is open")
+
+    for source in ("auto", "shots"):
+        async with catch_client(tmp_path) as rig:
+            specs, _ = await caught(rig, deps=shots_deps(picture(), picture()), hush_check=hush)
+            rig.g.client.resolve_target = lambda app: SimpleNamespace(probe=True)  # type: ignore[method-assign]
+            with pytest.raises(Refused) as why:
+                await specs["n3ds_hang_check"](None, 3, source)
+            assert why.value.reason is Reason.PROBE_HUSHED
+            assert "interrupt" not in [n for n, _ in rig.g.stub.events]
+
+
+async def test_a_hush_window_opening_during_the_watch_stops_the_interrupt(isolated_env, tmp_path) -> None:
+    """S1: checked again right before the interrupt, for a window that opened while the check watched."""
+    calls: list[int] = []
+
+    def hush(manifest: Any) -> None:
+        calls.append(1)
+        if len(calls) > 1:
+            raise Refused(Reason.PROBE_HUSHED, "a hush window opened")
+
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, deps=shots_deps(picture(), picture()), hush_check=hush)
+        rig.g.client.resolve_target = lambda app: SimpleNamespace(probe=True)  # type: ignore[method-assign]
+        with pytest.raises(Refused) as why:
+            await specs["n3ds_hang_check"](None, 3, "shots")
+        assert why.value.reason is Reason.PROBE_HUSHED and "interrupt" not in [n for n, _ in rig.g.stub.events]
+
+
+async def test_the_probe_hush_refusal_is_not_a_fall_through_to_shots(isolated_env, tmp_path) -> None:
+    """S1 in the wiring: the probe's hush refusal reaches the tool as itself; another refusal still means "no probe here"."""
+    from threeds_mcp.server.wiring import _hang_deps
+
+    class Service:
+        def __init__(self, reason: Reason) -> None:
+            self.reason = reason
+
+        def precheck(self, tool: str, name: str) -> None:
+            raise Refused(self.reason, "x")
+
+    with pytest.raises(Refused) as why:
+        await _hang_deps(Service(Reason.PROBE_HUSHED), None).counters(SimpleNamespace(), "a")  # type: ignore[arg-type]
+    assert why.value.reason is Reason.PROBE_HUSHED
+    with pytest.raises(SourceUnavailable):
+        await _hang_deps(Service(Reason.PROBE_ABSENT), None).counters(SimpleNamespace(), "a")  # type: ignore[arg-type]
+
+
+async def test_a_failed_screenshot_keeps_the_screen_tools_reason() -> None:
+    """N2: a screenshot that missed is PLAY_FAILED as n3ds_screen says it, not a debugger fault."""
+    from threeds_mcp.server.facade import ShotResult
+    from threeds_mcp.server.wiring import _hang_deps
+
+    class Screens:
+        async def shot(self, session: Any, which: str) -> ShotResult:
+            return ShotResult("missed", note="no bot")
+
+    with pytest.raises(SourceFailed) as why:
+        await _hang_deps(None, Screens()).shot(SimpleNamespace())  # type: ignore[arg-type]
+    assert why.value.reason is Reason.PLAY_FAILED
+
+
+async def test_a_thread_whose_stack_failed_is_named_and_the_continue_still_follows(isolated_env, tmp_path) -> None:
+    """N1: the report says a pc came without its stack. The snapshot goes on to the other thread and still sends the c."""
+    from threeds_mcp.gdb.rsp import RspError
+
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        ids = rig.g.stub.set_threads(session.pid, [SPIN_PC, SPIN_PC + 4])
+        real, first = session.read_stack, []
+
+        async def flaky(*args: Any, **kw: Any) -> bytes:
+            if not first:
+                first.append(1)
+                raise RspError("short read")
+            return await real(*args, **kw)
+
+        session.read_stack = flaky  # type: ignore[method-assign]
+        result = await specs["n3ds_hang_check"](None, 5, "probe")
+        await anyio.sleep(0.1)
+        assert result.data["hung"] is True and "(stack not read: RspError)" in result.text
+        assert f"thread {ids[1]}: pc {SPIN_PC + 4:#x}" in result.text and "stack not read" not in result.text.split(f"thread {ids[1]}")[1]
+        assert after_interrupt(rig.g.stub)[-1] == "continue"
+
+
+async def test_a_fault_mid_snapshot_ends_the_read_and_is_not_resumed(isolated_env, tmp_path) -> None:
+    """N8: a stop that came in mid-snapshot is the news: the loop stops, REFUSED catch_stopped, no ``c``."""
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC, SPIN_PC + 4])
+        calls: list[int] = []
+
+        async def faulting(*args: Any, **kw: Any) -> bytes:
+            calls.append(1)
+            session.state, session.kind = "stopped", "fault"
+            raise Refused(Reason.CATCH_STOPPED, "stopped")
+
+        session.read_stack = faulting  # type: ignore[method-assign]
+        with pytest.raises(Refused) as why:
+            await specs["n3ds_hang_check"](None, 5, "probe")
+        await anyio.sleep(0.1)
+        assert why.value.reason is Reason.CATCH_STOPPED and len(calls) == 1
+        assert after_interrupt(rig.g.stub)[-1] != "continue"
+
+
+async def test_symbols_still_loading_are_said(isolated_env, tmp_path) -> None:
+    """N6: a hook that answers nothing (ELF still loading) gets the same "no symbols" line as a session without one."""
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        rig.g.stub.set_threads(session.pid, [SPIN_PC])
+        session._symbolize = lambda stop, threads: []
+        result = await specs["n3ds_hang_check"](None, 5, "probe")
+        assert "no symbols for this app" in result.text
+
+
+async def test_a_process_that_ended_during_the_watch_says_ended(isolated_env, tmp_path) -> None:
+    """N4: the refusal after the watch says "ended", not "stopped", when the session ended."""
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+        real = probe.service.counters
+
+        async def counters_then_exit(name: str, effect: Any) -> dict[str, Any]:
+            got = await real(name, effect)
+            session.ended = SimpleNamespace(why="exited", result="ok", latched=False)  # type: ignore[assignment]
+            return got
+
+        probe.service.counters = counters_then_exit  # type: ignore[method-assign]
+        with pytest.raises(Refused) as why:
+            await specs["n3ds_hang_check"](None, 5, "probe")
+        assert why.value.reason is Reason.CATCH_STOPPED and "ended while the check ran (exited)" in why.value.text

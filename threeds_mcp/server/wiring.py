@@ -355,7 +355,7 @@ def build_wiring(
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
-                        radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens)),
+                        radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
@@ -374,7 +374,15 @@ def build_wiring(
     return wiring
 
 
-def _hang_deps(service: ProbeService, screens: Screens) -> HangDeps:
+def _shot_noise(console: Any) -> float | None:
+    """The calibration's ``shot_noise`` (what ``n3ds_run_diff`` uses), or ``None`` while HK1 has not measured it."""
+    try:
+        return float(console.calibration.param("shot_noise"))
+    except Exception:  # noqa: BLE001 - a calibration without the value means "not measured yet"
+        return None
+
+
+def _hang_deps(service: ProbeService, screens: Screens, shot_noise: Callable[[], float | None] = lambda: None) -> HangDeps:
     """The hang check's sources (K3): the probe's counters and the top screen's shot. The probe's own refusals mean "no probe here"
     (nothing was sent); a probe failure after a send is the tool's FAILED. No stream is wired: ``source="stream"`` is refused."""
 
@@ -383,6 +391,8 @@ def _hang_deps(service: ProbeService, screens: Screens) -> HangDeps:
             service.precheck("counters", name)
             return await service.counters(name, effect_of(session))
         except Refused as exc:
+            if exc.reason is Reason.PROBE_HUSHED:  # S1: a hush window is a refusal of the whole check (no halt in it), never a fall-through to shots
+                raise
             raise SourceUnavailable(str(exc)) from None
         except ProbeFailed as exc:
             raise SourceFailed(exc.reason, exc.text) from None
@@ -390,10 +400,11 @@ def _hang_deps(service: ProbeService, screens: Screens) -> HangDeps:
     async def shot(session: Any) -> bytes:
         got = await screens.shot(session, "top")
         if got.status != "ok" or "top" not in got.images:
-            raise SourceFailed(Reason.GDB_UNAVAILABLE, f"the screenshot for the hang check failed: {got.status} {got.note}".strip())
+            reason = Reason.CANCELLED if got.status == "cancelled" else Reason.INTERNAL if got.status in {"pull_failed", "png_failed"} else Reason.PLAY_FAILED
+            raise SourceFailed(reason, f"the screenshot for the hang check failed: {got.status} {got.note}".strip())  # N2: n3ds_screen's own mapping
         return got.images["top"]
 
-    return HangDeps(counters=counters, shot=shot)
+    return HangDeps(counters=counters, shot=shot, noise=shot_noise)
 
 
 def _console_host() -> str | None:
