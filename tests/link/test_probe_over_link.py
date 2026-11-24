@@ -12,7 +12,7 @@ from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Reason, Refused, Unknown
 from threeds_mcp.server.routing import RouteTable
 
 pytestmark = pytest.mark.anyio
@@ -285,3 +285,93 @@ async def test_a_busy_read_is_failed_busy_on_exists_and_get(rig, monkeypatch):
     with pytest.raises(FilesFailed) as busy2:
         await r.files.get_probe_answer(RSP, proc8=PROC, session=SESSION, seq=SEQ, count=4)
     assert busy2.value.reason is Reason.BUSY
+
+
+# ---- S3: the transport round on both routes, the UNKNOWN marker branch, the start-failure fallback ----------------------
+NONCE = 0x5EED1234
+
+
+class AppTime:
+    """Virtual time for ``FilesTransport``; every ``sleep`` is the app's turn: it answers a request whose ``go-`` marker is there."""
+
+    def __init__(self, app) -> None:  # noqa: ANN001
+        self.t, self.app = 5000.0, app
+
+    def mono(self) -> float:
+        return self.t
+
+    def wall(self) -> float:
+        return 1.8e9 + self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.t += seconds
+        self.app()
+
+
+def _transport_rig(r: Rig, route: str):  # noqa: ANN001, ANN202
+    from tests.appprobe_support import PCal  # noqa: PLC0415
+    from threeds_mcp.appprobe.clock import ClockFit  # noqa: PLC0415
+    from threeds_mcp.appprobe.request import CMD_HELLO, encode_response, response_name  # noqa: PLC0415
+    from threeds_mcp.appprobe.transport_files import AppLink, Effect, FilesTransport  # noqa: PLC0415
+
+    answered: list[str] = []
+    session = 0x0A0B0C0D
+
+    def names() -> list[str]:
+        if route == "stock":
+            return [p.rsplit("/", 1)[1] for p in r.stock.files if p.startswith(FOLDER + "/")]
+        lk = r.files._open(10.0)  # noqa: SLF001
+        return [e.name for e in FsOps(lk).list(f"/3ds-mcp/probe/{PROC}").value]
+
+    def app() -> None:  # the app: a marker for seq 1 is there and no answer yet: write the hello answer
+        rsp = response_name(session, 1)
+        if answered or not any(n.startswith("go-") for n in names()):
+            return
+        data = encode_response(CMD_HELLO, 0, nonce=NONCE, session=session, seq=1, payload=b"hello")
+        if route == "stock":
+            r.stock.files[f"{FOLDER}/{rsp}"] = data
+        else:
+            assert FsOps(r.files._open(10.0)).write(f"/3ds-mcp/probe/{PROC}/{rsp}", data).kind is link.ResultKind.OK  # noqa: SLF001
+        answered.append(rsp)
+
+    transport = FilesTransport(r.files, PCal({"probe_put_s": 30.0}), AppTime(app), session=session)
+    app_link = AppLink("tapp", FOLDER, 42, ClockFit(50.0, 5.0))
+    effect = Effect(lambda _text: None, lambda: None, lambda: 1e9)
+    return transport, app_link, effect, CMD_HELLO, answered
+
+
+@pytest.mark.parametrize("route", ["link", "stock"])
+async def test_one_transport_round_gives_the_same_answer_on_both_routes(rig, route):
+    r = rig(detection=route == "link")
+    transport, app_link, effect, cmd, answered = _transport_rig(r, route)
+    answer = await transport.exchange(app_link, cmd, effect=effect, answer_bytes=64)
+    assert answered and answer.response.nonce == NONCE and answer.response.payload == b"hello" and answer.seq == 1
+    assert r.files.last_route == route and transport.writes == 2  # the request and the marker
+    assert bool(r.stock.puts) is (route == "stock")
+
+
+async def test_a_marker_rename_sent_but_not_settled_is_unknown_and_latches_the_route(rig, monkeypatch):
+    r = rig()
+    sent: list[int] = []
+    monkeypatch.setattr(FsOps, "rename", lambda self, a, b, budget_s=None: link.Settled(link.ResultKind.UNKNOWN, "not_received", "none", "cut"))
+    with pytest.raises(Unknown) as cut:
+        await r.files.put_new(GO, b"\0\0\0\0", on_sent=lambda: sent.append(1), **KW)
+    assert cut.value.reason is Reason.PROBE_MARKER_UNSURE and sent == [1]
+    assert cut.value.open_sent is True and cut.value.open_confirmed is False  # the gate ends the call UNKNOWN and latches it
+    assert r.runner.routes._stale is True and r.records[-1]["outcome"] == "failed"  # noqa: SLF001
+
+
+async def test_a_request_rename_sent_but_not_settled_is_failed_not_unknown(rig, monkeypatch):
+    r = rig()
+    monkeypatch.setattr(FsOps, "rename", lambda self, a, b, budget_s=None: link.Settled(link.ResultKind.UNKNOWN, "not_received", "none", "cut"))
+    with pytest.raises(FilesFailed) as cut:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert cut.value.open_sent is True and cut.value.open_confirmed is False and cut.value.reason is Reason.LINK_ERROR
+
+
+async def test_a_link_that_cannot_start_hands_the_call_to_the_old_route_and_loses_the_route(rig):
+    r = rig()
+    r.fake.stop()  # the console is gone: the connect is refused before anything is sent
+    await r.files.put_new(REQ, b"abc", **KW)
+    assert r.files.last_route == "stock" and r.stock.puts == [REQ] and r.runner.routes._stale is True  # noqa: SLF001
+    assert not r.records  # the stock route writes its own transcript line
