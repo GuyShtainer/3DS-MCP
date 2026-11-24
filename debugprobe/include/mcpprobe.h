@@ -27,7 +27,7 @@ extern "C" {
 extern const char mcpprobe_build_id[];
 
 /* 0 ok; never fatal: on an error the header's init_error bit is set and the app runs on. Creates the probe thread
-   (the only allocation) and registers the APT hook. Call from the main thread, after the app's SD/diag init. */
+   (the only allocation, with the idle threads' stacks) and registers the APT hook. Call from the main thread, after the app's SD/diag init. */
 int mcpprobe_init(const mcpprobe_config *cfg);
 /* The boot lines of plan 3.8 (key=value, one per line, no build_id line, no blank line), for an app's own boot
    block. Returns the length (without a NUL), or -1 if cap is too small. */
@@ -55,13 +55,13 @@ void mcpprobe_busy(int on);
 
 /* ---- ABI 1.1, helper v2 counters (INTEGRATION.md section 9). All opt-in: a call you do not make leaves its group absent. ---- */
 /* Record what the app is running on: mode 0 = 268 MHz, 1 = 804 MHz (libctru has no getter, so this is the app's own record),
-   the L2 cache and whether core 2 is claimed (a claimed core 2 gets its own idle thread). */
+   the L2 cache and whether the app claims core 2 (a record only). */
 void mcpprobe_set_clock(int mode, int l2_on, int core2_claimed);
 /* A named step of a scripted run (31 characters), and a self-test result i in 0..31 (ok != 0 pass, 0 fail). */
 void mcpprobe_step(const char *name);
 void mcpprobe_selftest(int i, int ok);
-/* The idle threads: mcpprobe_start() starts them (cores 0 and 1, lowest priority; core 2 too once set_clock claimed it) when
-   MCPPROBE_IDLE is 1. idle_start zeroes the counts and starts a window, idle_stop ends it (the counts stay readable); the
+/* The idle threads: mcpprobe_init creates them when MCPPROBE_IDLE is 1 (cores 0, 1 and 2 where the app may use them, lowest
+   priority) and mcpprobe_start() starts the counting. idle_start zeroes the counts and starts a window, idle_stop ends it (the counts stay readable); the
    server's `idle` request (cmd 5) does the same. */
 void mcpprobe_idle_start(void);
 void mcpprobe_idle_stop(void);

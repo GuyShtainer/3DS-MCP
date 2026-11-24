@@ -34,7 +34,7 @@
 #endif
 /* ABI 1.1 (helper v2 counters). */
 #ifndef MCPPROBE_IDLE
-#define MCPPROBE_IDLE 1 /* 1 = mcpprobe_start() starts the idle threads (cores 0 and 1; core 2 when claimed); 0 = none */
+#define MCPPROBE_IDLE 1 /* 1 = mcpprobe_init creates the idle threads (cores 0, 1, 2 where allowed), mcpprobe_start() starts the counting; 0 = none */
 #endif
 #ifndef MCPPROBE_IDLE_STACK_BYTES
 #define MCPPROBE_IDLE_STACK_BYTES 2048

@@ -593,8 +593,9 @@ static void cmd_reset(mcpprobe_core *c)
 	}
 }
 
-/* ABI 1.1: cmd 5 idle. arg 1 starts the idle counting (idle_ticks zeroed, idle_since_ticks = now), arg 0 stops it; the answer
-   is OK {u32 running_after, u32 0}. Applied right after the rename, like reset: late execution only moves the idle window. */
+/* ABI 1.1: cmd 5 idle. arg 1 starts the idle counting (idle_ticks zeroed, idle_since_ticks = ticks since probe start), arg 0
+   stops it; the answer is OK {u32 arg, u32 idle threads alive} (the second word is 0 when MCPPROBE_IDLE is 0 or no thread could
+   be made). Applied right after the rename, like reset: late execution only moves the idle window. */
 static void cmd_idle(mcpprobe_core *c, const mcpprobe_req *rq)
 {
 	uint8_t pl[8];
@@ -606,7 +607,7 @@ static void cmd_idle(mcpprobe_core *c, const mcpprobe_req *rq)
 		return;
 	}
 	mcpprobe_put_u32(pl, rq->arg);
-	mcpprobe_put_u32(pl + 4, 0u);
+	mcpprobe_put_u32(pl + 4, MP_LD(&c->v2.idle_threads));
 	st = answer(c, MCPPROBE_RES_OK, pl, sizeof pl);
 	if (st == ANS_OK) {
 		if (rq->arg != 0u) {

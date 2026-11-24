@@ -4,7 +4,9 @@
    MCPPROBE=1 builds (the Makefile reaches this directory only there). Rules this file keeps:
    - nothing here starts a GPU call of its own: mcpprobe_c3d_frame_begin calls the app's C3D_FrameBegin under the hang watch
      (where citro3d waits), mcpprobe_c3d_frame_end calls C3D_FrameEnd (it never waits) and reads the frame's GPU time;
-   - the idle threads run at the lowest user priority (0x3F) and never on core 3;
+   - the idle threads are created at init (never later: no heap after init), run at the lowest user priority (0x3F), never on
+     core 3, yield on every loop, and make none on a core whose probe thread itself runs at 0x3F;
+   - nothing here takes the malloc lock on the render thread: the heap is read by the probe thread (mcpprobe_v2_ctr_watch);
    - citro3d is referenced weakly, so an app that does not link it still links (the GPU group then stays absent). */
 #include <3ds.h>
 
@@ -31,8 +33,6 @@ extern float C3D_GetDrawingTime(void) __attribute__((weak));
 
 static Thread g_idle_thread[IDLE_CORES];
 static volatile int g_idle_stop;
-static int g_idle_on;       /* mcpprobe_start / mcpprobe_idle_start ran */
-static int g_core2_claimed;
 static LightLock g_wblock;
 static int g_wblock_init;
 
@@ -50,23 +50,34 @@ static mcpprobe_core *core(void)
 }
 
 /* ---- the idle threads ---- */
+#if MCPPROBE_IDLE
+#define IDLE_FLUSH_TICKS 268112ULL /* about 1 ms: each thread stores its total this often */
+
 static void idle_main(void *arg)
 {
 	int cid = (int)(intptr_t)arg;
 	mcpprobe_core *c = core();
-	uint64_t last = svcGetSystemTick();
+	mcpprobe_idle_acc acc;
+	int was_active = 0;
+	mcpprobe_v2_idle_acc_init(c, &acc, svcGetSystemTick());
 	while (!__atomic_load_n(&g_idle_stop, __ATOMIC_ACQUIRE)) {
 		uint64_t now;
-		if (!mcpprobe_v2_idle_running(c)) {
-			svcSleepThread(5000000LL); /* 5 ms: not counting, only watching */
+		if (!mcpprobe_v2_idle_active(c)) {
+			if (was_active) { /* the counting just stopped: the frozen counts are exact */
+				mcpprobe_v2_idle_flush(c, cid, &acc);
+				was_active = 0;
+			}
+			svcSleepThread(5000000LL); /* 5 ms: not counting (or the app is suspended), only watching */
 			now = svcGetSystemTick();
 			(void)mcpprobe_v2_gpu_watch(c, now, MCPPROBE_GPU_HANG_MS);
-			last = now;
+			mcpprobe_v2_idle_note(c, cid, &acc, now, 0u, IDLE_FLUSH_TICKS); /* a gap of 0 counts nothing: it re-bases */
 			continue;
 		}
+		was_active = 1;
 		now = svcGetSystemTick();
-		last = mcpprobe_v2_idle_note(c, cid, last, now, MCPPROBE_IDLE_GAP_TICKS);
+		mcpprobe_v2_idle_note(c, cid, &acc, now, MCPPROBE_IDLE_GAP_TICKS, IDLE_FLUSH_TICKS);
 		(void)mcpprobe_v2_gpu_watch(c, now, MCPPROBE_GPU_HANG_MS);
+		svcSleepThread(0); /* a yield: an app thread at the same priority is never starved by the spinner (S3) */
 	}
 }
 
@@ -80,8 +91,9 @@ static void idle_spawn(int cid)
 		mcpprobe_v2_idle_present(core());
 	}
 }
+#endif
 
-void mcpprobe_v2_ctr_init(void)
+void mcpprobe_v2_ctr_init(int probe_core, int probe_prio)
 {
 	if (!g_wblock_init) {
 		LightLock_Init(&g_wblock);
@@ -90,8 +102,21 @@ void mcpprobe_v2_ctr_init(void)
 	g_idle_stop = 0;
 	g_nwb = 0;
 #if MCPPROBE_IDLE
-	idle_spawn(0);
-	idle_spawn(1); /* NULL on a console whose core 1 the app may not use: that core stays 0 in the counters */
+	{
+		int cid;
+		/* probe_core -2 is the process's own core: core 0 on an app. A probe thread at 0x3F would share its core with an idle
+		   thread at 0x3F, and the spinner could then delay the very request that stops it: no idle thread on that core. */
+		int skip = probe_prio >= 0x3F ? (probe_core == -2 ? 0 : probe_core) : -1;
+		for (cid = 0; cid < IDLE_CORES; cid++) {
+			if (cid != skip) {
+				idle_spawn(cid); /* NULL where the exheader denies that core (core 1 without a time limit, core 2 without
+				                    CanAccessCore2): that core stays 0 in the counters */
+			}
+		}
+	}
+#else
+	(void)probe_core;
+	(void)probe_prio;
 #endif
 }
 
@@ -116,7 +141,6 @@ void mcpprobe_v2_ctr_exit(void)
 		}
 	}
 	g_nwb = 0;
-	g_idle_on = 0;
 }
 
 void mcpprobe_idle_start(void)
@@ -124,10 +148,6 @@ void mcpprobe_idle_start(void)
 	mcpprobe_core *c = core();
 	if (!c->ok) {
 		return;
-	}
-	g_idle_on = 1;
-	if (g_core2_claimed) {
-		idle_spawn(2);
 	}
 	mcpprobe_v2_idle_begin(c, svcGetSystemTick());
 }
@@ -139,11 +159,7 @@ void mcpprobe_idle_stop(void)
 
 void mcpprobe_set_clock(int mode, int l2_on, int core2_claimed)
 {
-	mcpprobe_v2_clock(core(), mode, l2_on, core2_claimed);
-	g_core2_claimed = core2_claimed != 0;
-	if (g_core2_claimed && g_idle_on) {
-		idle_spawn(2);
-	}
+	mcpprobe_v2_clock(core(), mode, l2_on, core2_claimed); /* a record only: the idle threads were made at init */
 }
 
 void mcpprobe_step(const char *name)
@@ -253,7 +269,7 @@ void mcpprobe_c3d_frame_end(uint8_t flags)
 	}
 }
 
-/* ---- frame end (render thread): the ndsp check and the memory reads ---- */
+/* ---- frame end (render thread): the ndsp check only. The memory reads are on the probe thread (S5) ---- */
 void mcpprobe_v2_ctr_frame_end(void)
 {
 	mcpprobe_core *c = core();
@@ -269,15 +285,17 @@ void mcpprobe_v2_ctr_frame_end(void)
 		}
 		LightLock_Unlock(&g_wblock);
 	}
+}
+
+/* the probe thread, once per loop: a hang is also noticed when no idle thread runs, and the memory is read here, off the render
+   thread, because mallinfo takes the malloc lock (S5). It is due every MCPPROBE_MEM_EVERY frame ends, and once at the start. */
+void mcpprobe_v2_ctr_watch(void)
+{
+	mcpprobe_core *c = core();
+	(void)mcpprobe_v2_gpu_watch(c, svcGetSystemTick(), MCPPROBE_GPU_HANG_MS);
 	if (mcpprobe_v2_mem_due(c, MCPPROBE_MEM_EVERY)) {
 		struct mallinfo mi = mallinfo();
 		mcpprobe_v2_mem(c, osGetMemRegionFree(MEMREGION_APPLICATION), osGetMemRegionFree(MEMREGION_SYSTEM),
 		                osGetMemRegionFree(MEMREGION_BASE), linearSpaceFree(), vramSpaceFree(), (uint32_t)mi.uordblks);
 	}
-}
-
-/* the probe thread, once per loop: a hang is also noticed when no idle thread runs */
-void mcpprobe_v2_ctr_watch(void)
-{
-	(void)mcpprobe_v2_gpu_watch(core(), svcGetSystemTick(), MCPPROBE_GPU_HANG_MS);
 }

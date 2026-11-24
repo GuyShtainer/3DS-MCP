@@ -218,7 +218,7 @@ Payloads:
 | frame | NO_FRAME, NO_EYE, BAD_SCREEN | empty |
 | hush | HUSH_SET | `{u32 hush_until_ms; u32 clock_epoch}` |
 | reset | OK | `{u32 max_epoch}` after the reset |
-| idle | OK | `{u32 arg; u32 0}`: the idle counting is started (arg 1, counts zeroed, `idle_since_ticks` set) or stopped (arg 0, the counts stay readable) |
+| idle | OK | `{u32 arg; u32 idle_threads}`: the idle counting is started (arg 1, counts zeroed, `idle_since_ticks` set) or stopped (arg 0, the counts stay readable); `idle_threads` is how many idle threads exist (0 when `MCPPROBE_IDLE` is 0 or none could be made) |
 
 NO_FRAME is also the answer when no `mcpprobe_frame_end` ran within **half of the remaining window** after the request
 was taken (**Choice**: the plan fixes no number), when the getter returns no buffer, when the format is unknown, or when
@@ -306,7 +306,7 @@ reader reports them absent.
 |---|---|---|
 | 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests |
 | 0x448 | u64[4] | idle_ticks per core (the idle thread's run time; 0 for a core with none) |
-| 0x468 | u64 | idle_since_ticks (the `svcGetSystemTick` value when counting started) |
+| 0x468 | u64 | idle_since_ticks (system ticks from the probe's start to the moment counting started; a reader's window is `pub_uptime_ms` in ticks minus this) |
 | 0x470 | u32[3] | mem_free: application, system, base regions |
 | 0x47C | u32 | linear_free |
 | 0x480 | u32 | heap_high_water (most `mallinfo().uordblks` seen) |
@@ -321,9 +321,9 @@ reader reports them absent.
 | 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
 | 0x4F0 | | reserved to 0x800 |
 
-The idle threads (lowest priority, cores 0 and 1, plus core 2 when claimed) add the time they ran; a gap longer than
+The idle threads (lowest priority, cores 0, 1 and 2, created at `mcpprobe_init`; core 2 only where the exheader lets the app use it) add the time they ran (each keeps a local total and stores it about every millisecond; a thread yields every loop and counts nothing while the app is suspended); a gap longer than
 `MCPPROBE_IDLE_GAP_TICKS` means the thread was preempted and is not counted. A `reset` request also zeroes `ndsp_peak_max`
-(not `gpu_us_max` or `heap_high_water`).
+(not `gpu_us_max` or `heap_high_water`); it also forgets the ndsp channels' history. `step_seq` is odd while a step name is being written and even when it is whole (a reader retries on an odd value). `ndsp_late` and `ndsp_dry` count only a streaming channel (one that has had a buffer queued while another was pending); one-shot sound effects count 0.
 
 ## Boot fields
 

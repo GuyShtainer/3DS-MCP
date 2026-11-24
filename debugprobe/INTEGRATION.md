@@ -73,7 +73,7 @@ int main(void) {
 
 | Call | Where | Notes |
 |---|---|---|
-| `mcpprobe_init(&cfg)` | main thread, after SD/diag init | creates the probe thread (the only allocation) and registers the APT hook; never fatal: on an error the header's `init_error` bit is set and `-1` is returned. `cfg = {process name, core, prio_offset}`: core `-2` (the process's own core; the default only when you write it, or pass `NULL`), `0`, or `1` (only if you set an app CPU time limit; never 2). **A zero-initialised config (`{ .proc_name = "x" }`) has `core = 0`, not `-2`**: write `-2` explicitly. `prio_offset <= 0` means the default (+4); the probe thread runs at main priority + offset, clamped to `0x3F` (a **higher number** is a lower priority) |
+| `mcpprobe_init(&cfg)` | main thread, after SD/diag init | creates the probe thread and, when `MCPPROBE_IDLE` is 1, the idle threads (their stacks are the only other allocation; nothing is allocated after init) and registers the APT hook; never fatal: on an error the header's `init_error` bit is set and `-1` is returned. `cfg = {process name, core, prio_offset}`: core `-2` (the process's own core; the default only when you write it, or pass `NULL`), `0`, or `1` (only if you set an app CPU time limit; never 2). **A zero-initialised config (`{ .proc_name = "x" }`) has `core = 0`, not `-2`**: write `-2` explicitly. `prio_offset <= 0` means the default (+4); the probe thread runs at main priority + offset, clamped to `0x3F` (a **higher number** is a lower priority) |
 | `mcpprobe_boot_fields(buf, cap)` | while you write your own boot block | returns the five `mcpprobe_*` lines for it; if you never call it, the probe appends its own block at `mcpprobe_start` |
 | `mcpprobe_start()` | after your boot block is closed | the server reads the boot file only after a `hello` answered, which proves your append is closed |
 | `mcpprobe_exit()` | before `gfxExit` | stops all FS work at once (no FS call starts after it; the tick ends at its next check), then joins the thread with a timeout of one chunk plus one poll. `0` joined; `-1` timed out: nothing was touched, let the process end. The probe takes its own `fsInit()` reference and drops it only after a successful join, so your own `fsExit()` is harmless |
@@ -116,16 +116,23 @@ values you built with are in the mailbox header, so the server never assumes the
 All of this is MCPPROBE-only (the macros and wrappers vanish from a release build) and each group stays absent until
 something fills it.
 
-- **Idle**: `mcpprobe_init` starts one lowest-priority idle thread per core (0, 1, and 2 when claimed; never 3), on by
-  default (`MCPPROBE_IDLE 0` removes them). `mcpprobe_idle_start()` / `mcpprobe_idle_stop()` or the server's `idle` request
+- **Idle**: `mcpprobe_init` creates one lowest-priority (0x3F) idle thread per core (0, 1 and 2; never 3), on by default
+  (`MCPPROBE_IDLE 0` creates none and the cmd 5 answer reports 0 threads). A core the app may not use (core 1 without a CPU time
+  limit, core 2 without `CanAccessCore2`) simply gets none; none is made on the core of a probe thread that itself runs at 0x3F.
+  The counting starts at `mcpprobe_start()`. Each thread yields on every loop, counts nothing while the app is suspended, and
+  stores its total about once a millisecond. `mcpprobe_idle_start()` / `mcpprobe_idle_stop()` or the server's `idle` request
   zero and run the counting. The threads cost a little CPU on cores that have none to spare, so a timed step stops them.
 - **Clock, steps, self-tests**: `mcpprobe_set_clock(mode, l2_on, core2_claimed)` after the app sets its speed (libctru has no
   getter, so this is the app's own record), `mcpprobe_step("name")` at a stage change, `mcpprobe_selftest(i, ok)`.
-- **Memory**: read automatically every `MCPPROBE_MEM_EVERY` (30) frames from `mcpprobe_frame_end` (region free, linear,
-  VRAM, heap high water). Not every frame: `mallinfo` takes the malloc lock.
+- **Memory**: read automatically by the probe thread (never the render thread: `mallinfo` takes the malloc lock) once at the
+  start and then every `MCPPROBE_MEM_EVERY` (30) frame ends counted by `mcpprobe_frame_end` (region free, linear, VRAM, heap
+  high water).
 - **Sound** (opt in): call `mcpprobe_ndsp_queue(chn, &wavebuf)` in place of `ndspChnWaveBufAdd`; `mcpprobe_ndsp_peak(samples,
   n)` with a block of PCM16 gives the peak level. A buffer is "late" when it is queued onto a channel that had run dry,
-  and "dry" is counted once per gap, from the buffers' status at each frame end.
+  and "dry" is counted once per gap, from the buffers' status at each frame end. Only a **streaming** channel counts (one that
+  has had a buffer queued while another was still pending); a channel used for one-shot effects reads 0 late and 0 dry. The
+  wrapper tracks at most 32 buffers at once; with more pending the extra ones are not tracked, which can add false late and
+  dry counts, so keep the pending buffers of a counted app under 32.
 - **GPU** (opt in): call `mcpprobe_c3d_frame_begin(flags)` in place of `C3D_FrameBegin(flags)` and `mcpprobe_c3d_frame_end(flags)`
   in place of `C3D_FrameEnd(flags)`. Begin returns citro3d's result and carries the hang watch: citro3d waits for the previous
   frame inside `C3D_FrameBegin` (never in `C3D_FrameEnd`), so a call that did not return in `MCPPROBE_GPU_HANG_MS` (500)

@@ -19,7 +19,7 @@ void mcpprobe_ctr_fs_fill(mcpprobe_plat *p);
 mcpprobe_core *mcpprobe_ctr_core(void);
 
 /* mcpprobe_v2_ctr.c (ABI 1.1): called from mcpprobe_ctr.c at init, start, frame end, exit, and once per probe-thread loop */
-void mcpprobe_v2_ctr_init(void);
+void mcpprobe_v2_ctr_init(int probe_core, int probe_prio); /* the probe thread's core (-2 own) and priority: no idle thread beside a 0x3F probe */
 void mcpprobe_v2_ctr_start(void);
 void mcpprobe_v2_ctr_frame_end(void);
 void mcpprobe_v2_ctr_exit(void);

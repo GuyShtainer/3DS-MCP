@@ -20,12 +20,43 @@ static void mark(mcpprobe_core *c, uint32_t groups)
 
 /* ---- idle ---- */
 
-uint64_t mcpprobe_v2_idle_note(mcpprobe_core *c, int core, uint64_t last, uint64_t now, uint64_t gap_max)
+void mcpprobe_v2_idle_acc_init(mcpprobe_core *c, mcpprobe_idle_acc *a, uint64_t now)
 {
-	if (c->ok && core >= 0 && core < 4 && MP_LD(&c->v2.idle_run) == 1u && now >= last && now - last <= gap_max) {
-		MP_ADD(&v2(c)->idle_ticks[core], now - last);
+	a->last = now;
+	a->flushed = now;
+	a->total = 0u;
+	a->gen = MP_LD(&c->v2.idle_gen);
+}
+
+void mcpprobe_v2_idle_flush(mcpprobe_core *c, int core, mcpprobe_idle_acc *a)
+{
+	if (c->ok && core >= 0 && core < 4 && a->gen == MP_LD(&c->v2.idle_gen)) {
+		MP_ST(&v2(c)->idle_ticks[core], a->total);
 	}
-	return now;
+}
+
+void mcpprobe_v2_idle_note(mcpprobe_core *c, int core, mcpprobe_idle_acc *a, uint64_t now, uint64_t gap_max, uint64_t flush_ticks)
+{
+	uint32_t gen;
+	if (!c->ok || core < 0 || core >= 4) {
+		return;
+	}
+	gen = MP_LD(&c->v2.idle_gen);
+	if (gen != a->gen) { /* a new window began: what this thread had gathered belongs to the old one */
+		a->gen = gen;
+		a->total = 0u;
+		a->last = now;
+		a->flushed = now;
+		return;
+	}
+	if (mcpprobe_v2_idle_active(c) && now >= a->last && now - a->last <= gap_max) {
+		a->total += now - a->last;
+	}
+	a->last = now;
+	if (now < a->flushed || now - a->flushed >= flush_ticks) {
+		a->flushed = now;
+		mcpprobe_v2_idle_flush(c, core, a);
+	}
 }
 
 void mcpprobe_v2_idle_begin(mcpprobe_core *c, uint64_t now_ticks)
@@ -35,10 +66,11 @@ void mcpprobe_v2_idle_begin(mcpprobe_core *c, uint64_t now_ticks)
 		return;
 	}
 	MP_ST(&c->v2.idle_run, 0u); /* the threads stop adding before the counts are cleared */
+	MP_ADD(&c->v2.idle_gen, 1u);
 	for (i = 0; i < 4; i++) {
 		MP_ST(&v2(c)->idle_ticks[i], 0u);
 	}
-	MP_ST(&v2(c)->idle_since_ticks, now_ticks);
+	MP_ST(&v2(c)->idle_since_ticks, now_ticks >= c->t0_ticks ? now_ticks - c->t0_ticks : 0u);
 	MP_ST(&c->v2.idle_run, 1u);
 }
 
@@ -52,24 +84,17 @@ int mcpprobe_v2_idle_running(const mcpprobe_core *c)
 	return MP_LD(&c->v2.idle_run) == 1u;
 }
 
-void mcpprobe_v2_idle_present(mcpprobe_core *c)
+int mcpprobe_v2_idle_active(const mcpprobe_core *c)
 {
-	mark(c, MCPPROBE_V2_G_IDLE);
+	return MP_LD(&c->v2.idle_run) == 1u && !mcpprobe_i_suspended(c);
 }
 
-uint32_t mcpprobe_v2_idle_permille(uint64_t idle_ticks, uint64_t since_ticks, uint64_t now_ticks)
+void mcpprobe_v2_idle_present(mcpprobe_core *c)
 {
-	uint64_t win, share;
-	if (now_ticks <= since_ticks) {
-		return 0;
+	if (c->ok) {
+		MP_ADD(&c->v2.idle_threads, 1u);
 	}
-	win = now_ticks - since_ticks;
-	if (idle_ticks >= win) {
-		return 1000u;
-	}
-	/* idle_ticks < win < 2^64: scale in two steps so the product cannot overflow */
-	share = (idle_ticks / win) * 1000u + ((idle_ticks % win) * 1000u) / win;
-	return (uint32_t)share;
+	mark(c, MCPPROBE_V2_G_IDLE);
 }
 
 /* ---- memory ---- */
@@ -113,8 +138,10 @@ void mcpprobe_v2_ndsp_queue(mcpprobe_core *c, int chn, uint32_t pending_before)
 		return;
 	}
 	MP_ADD(&v2(c)->ndsp_queued, 1u);
-	if (pending_before == 0u && c->v2.ndsp_seen[chn] != 0u) {
-		MP_ADD(&v2(c)->ndsp_late, 1u); /* it arrives after the channel had run out */
+	if (pending_before > 0u) {
+		c->v2.ndsp_stream[chn] = 1u; /* a buffer queued behind another: this channel streams */
+	} else if (c->v2.ndsp_stream[chn] != 0u) {
+		MP_ADD(&v2(c)->ndsp_late, 1u); /* it arrives after the streaming channel had run out */
 	}
 	c->v2.ndsp_seen[chn] = 1u;
 	c->v2.ndsp_dry[chn] = 0u; /* refilled: a new gap counts again */
@@ -126,7 +153,7 @@ void mcpprobe_v2_ndsp_check(mcpprobe_core *c, int chn, uint32_t pending)
 	if (!c->ok || chn < 0 || chn >= MCPPROBE_V2_NDSP_CHN) {
 		return;
 	}
-	if (pending == 0u && c->v2.ndsp_seen[chn] != 0u && c->v2.ndsp_dry[chn] == 0u) {
+	if (pending == 0u && c->v2.ndsp_stream[chn] != 0u && c->v2.ndsp_dry[chn] == 0u) {
 		c->v2.ndsp_dry[chn] = 1u;
 		MP_ADD(&v2(c)->ndsp_dry, 1u);
 		mark(c, MCPPROBE_V2_G_SOUND);
@@ -189,8 +216,8 @@ int mcpprobe_v2_gpu_watch(mcpprobe_core *c, uint64_t now_ticks, uint32_t hang_ms
 {
 	uint64_t t0, limit;
 	uint32_t zero = 0u;
-	if (!c->ok || MP_LD(&c->v2.gpu_in) != 1u) {
-		return 0;
+	if (!c->ok || MP_LD(&c->v2.gpu_in) != 1u || mcpprobe_i_suspended(c)) {
+		return 0; /* a console asleep inside the call is not a hang (N7) */
 	}
 	t0 = MP_LD(&c->v2.gpu_t0);
 	limit = (uint64_t)hang_ms * c->p.tick_hz / 1000u;
@@ -235,10 +262,11 @@ void mcpprobe_v2_step(mcpprobe_core *c, const char *name)
 	for (i = 0; i < MCPPROBE_V2_STEP_NAME - 1u && name[i] != '\0'; i++) {
 		buf[i] = (name[i] >= 0x20 && name[i] < 0x7F) ? name[i] : '?';
 	}
+	__atomic_fetch_add(&v->step_seq, 1u, __ATOMIC_ACQ_REL); /* odd: the name is being written (N1) */
 	for (i = 0; i < MCPPROBE_V2_STEP_NAME; i++) {
 		__atomic_store_n((uint8_t *)&v->step_name[i], (uint8_t)buf[i], __ATOMIC_RELAXED);
 	}
-	__atomic_fetch_add(&v->step_seq, 1u, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&v->step_seq, 1u, __ATOMIC_RELEASE); /* even: whole */
 	mark(c, MCPPROBE_V2_G_STEPS);
 }
 
@@ -255,5 +283,8 @@ void mcpprobe_v2_reset(mcpprobe_core *c)
 {
 	if (c->ok) {
 		__atomic_store_n(&v2(c)->ndsp_peak_max, (uint16_t)0, __ATOMIC_RELAXED);
+		memset(c->v2.ndsp_seen, 0, sizeof c->v2.ndsp_seen); /* "since the last reset" */
+		memset(c->v2.ndsp_stream, 0, sizeof c->v2.ndsp_stream);
+		memset(c->v2.ndsp_dry, 0, sizeof c->v2.ndsp_dry);
 	}
 }

@@ -215,6 +215,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	g_thread = threadCreate(probe_main, NULL, MCPPROBE_STACK_BYTES, tprio, core, false);
 	if (g_thread == NULL && core != -2) {
 		g_thread = threadCreate(probe_main, NULL, MCPPROBE_STACK_BYTES, tprio, -2, false); /* the core-1 slot may be taken */
+		core = -2;
 	}
 	if (g_thread == NULL) {
 		MP_OR(&g_core.hdr->state, MCPPROBE_ST_INIT_ERROR);
@@ -224,7 +225,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	aptHook(&g_cookie, apt_cb, NULL); /* registered from the main thread, before mcpprobe_start */
 	g_hooked = 1;
 	g_inited = 1;
-	mcpprobe_v2_ctr_init(); /* ABI 1.1: the idle threads (counting starts at mcpprobe_start) */
+	mcpprobe_v2_ctr_init(core, tprio); /* ABI 1.1: the idle threads (counting starts at mcpprobe_start) */
 	return 0;
 }
 

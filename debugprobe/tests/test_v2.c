@@ -69,39 +69,89 @@ static void test_v2_idle_math(void)
 {
 	rig r;
 	mcpprobe_counters *c;
-	uint64_t last;
+	mcpprobe_idle_acc a;
 	ready(&r);
 	c = rig_ctr(&r);
+	mcpprobe_v2_idle_acc_init(&r.core, &a, 100);
 	/* not running: nothing counts */
-	last = mcpprobe_v2_idle_note(&r.core, 0, 100, 200, 1000);
-	CHECK_EQ(last, 200);
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 200, 1000, 0);
+	CHECK_EQ(a.last, 200);
 	CHECK_EQ(c->v2.idle_ticks[0], 0);
-	mcpprobe_v2_idle_begin(&r.core, 5000);
-	CHECK_EQ(c->v2.idle_since_ticks, 5000);
+	r.core.t0_ticks = 1234; /* the probe started at tick 1234: since is relative to it */
+	mcpprobe_v2_idle_begin(&r.core, r.core.t0_ticks + 5000);
+	CHECK_EQ(c->v2.idle_since_ticks, 5000); /* S2: ticks since the probe started, not a raw system tick */
 	mcpprobe_v2_idle_present(&r.core);
 	CHECK(mcpprobe_v2_idle_running(&r.core));
-	last = mcpprobe_v2_idle_note(&r.core, 1, 5000, 5100, 1000);
-	last = mcpprobe_v2_idle_note(&r.core, 1, last, 5300, 1000);
+	CHECK(mcpprobe_v2_idle_active(&r.core));
+	/* the first note after a start re-bases the thread (a new generation): it counts nothing */
+	mcpprobe_v2_idle_note(&r.core, 1, &a, 5000, 1000, 0);
+	CHECK_EQ(a.total, 0);
+	mcpprobe_v2_idle_note(&r.core, 1, &a, 5100, 1000, 0);
+	mcpprobe_v2_idle_note(&r.core, 1, &a, 5300, 1000, 0);
 	CHECK_EQ(c->v2.idle_ticks[1], 300);
 	/* a gap over the threshold is a preemption: not counted, the clock moves on */
-	last = mcpprobe_v2_idle_note(&r.core, 1, last, 9000, 1000);
-	CHECK_EQ(last, 9000);
+	mcpprobe_v2_idle_note(&r.core, 1, &a, 9000, 1000, 0);
+	CHECK_EQ(a.last, 9000);
 	CHECK_EQ(c->v2.idle_ticks[1], 300);
 	/* a backwards clock and a bad core count nothing */
-	mcpprobe_v2_idle_note(&r.core, 1, 9000, 8000, 1000);
-	mcpprobe_v2_idle_note(&r.core, 7, 9000, 9100, 1000);
+	mcpprobe_v2_idle_note(&r.core, 1, &a, 8000, 1000, 0);
+	mcpprobe_v2_idle_note(&r.core, 7, &a, 9100, 1000, 0);
 	CHECK_EQ(c->v2.idle_ticks[1], 300);
 	CHECK_EQ(c->v2.idle_ticks[3], 0);
-	/* permille */
-	CHECK_EQ(mcpprobe_v2_idle_permille(500, 0, 1000), 500);
-	CHECK_EQ(mcpprobe_v2_idle_permille(2000, 0, 1000), 1000); /* clamped */
-	CHECK_EQ(mcpprobe_v2_idle_permille(5, 100, 100), 0);      /* empty window */
-	CHECK_EQ(mcpprobe_v2_idle_permille(5, 200, 100), 0);      /* backwards */
+	CHECK_EQ(r.core.v2.idle_threads, 1);
 	mcpprobe_v2_idle_end(&r.core);
 	CHECK(!mcpprobe_v2_idle_running(&r.core));
-	mcpprobe_v2_idle_note(&r.core, 1, 9000, 9100, 1000);
+	mcpprobe_v2_idle_note(&r.core, 1, &a, 9200, 1000, 0);
 	CHECK_EQ(c->v2.idle_ticks[1], 300); /* stopped counts stay readable, unchanged */
 	CHECK(c->v2.v2_present & 1u);
+	rig_free(&r);
+}
+
+/* N2: a thread stores about once per flush period, and a restart drops what it had gathered */
+static void test_v2_idle_flush_and_restart(void)
+{
+	rig r;
+	mcpprobe_counters *c;
+	mcpprobe_idle_acc a;
+	ready(&r);
+	c = rig_ctr(&r);
+	mcpprobe_v2_idle_begin(&r.core, r.core.t0_ticks + 10);
+	mcpprobe_v2_idle_acc_init(&r.core, &a, 1000);
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1100, 1000, 500);
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1200, 1000, 500);
+	CHECK_EQ(a.total, 200);
+	CHECK_EQ(c->v2.idle_ticks[0], 0); /* inside the flush period: not stored yet */
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1500, 1000, 500);
+	CHECK_EQ(c->v2.idle_ticks[0], 500);
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1600, 1000, 500);
+	mcpprobe_v2_idle_flush(&r.core, 0, &a); /* the frozen counts are exact */
+	CHECK_EQ(c->v2.idle_ticks[0], 600);
+	/* a restart: the old total (600) is not added to the new window, nor stored by a late flush */
+	mcpprobe_v2_idle_begin(&r.core, r.core.t0_ticks + 4000);
+	CHECK_EQ(c->v2.idle_ticks[0], 0);
+	mcpprobe_v2_idle_flush(&r.core, 0, &a);
+	CHECK_EQ(c->v2.idle_ticks[0], 0);
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1700, 1000, 0); /* sees the new generation: drops its total */
+	CHECK_EQ(a.total, 0);
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1750, 1000, 0);
+	CHECK_EQ(c->v2.idle_ticks[0], 50);
+	rig_free(&r);
+}
+
+/* S3: a suspended app counts no idle time */
+static void test_v2_idle_not_while_suspended(void)
+{
+	rig r;
+	mcpprobe_idle_acc a;
+	ready(&r);
+	mcpprobe_v2_idle_begin(&r.core, r.core.t0_ticks + 10);
+	mcpprobe_v2_idle_acc_init(&r.core, &a, 1000);
+	mcpprobe_core_apt_event(&r.core, MCPPROBE_APT_SUSPEND);
+	CHECK(mcpprobe_v2_idle_running(&r.core));
+	CHECK(!mcpprobe_v2_idle_active(&r.core));
+	mcpprobe_v2_idle_note(&r.core, 0, &a, 1100, 1000, 0);
+	CHECK_EQ(rig_ctr(&r)->v2.idle_ticks[0], 0);
+	mcpprobe_core_apt_event(&r.core, MCPPROBE_APT_WAKE);
 	rig_free(&r);
 }
 
@@ -112,6 +162,8 @@ static void test_v2_cmd_idle(void)
 	mcpprobe_resp_hdr rh;
 	uint32_t before;
 	ready(&r);
+	mcpprobe_v2_idle_present(&r.core); /* a thread was made: cmd 5 says how many */
+	mcpprobe_v2_idle_present(&r.core);
 	before = rig_hdr(&r)->req_rejected;
 	rig_put_cmd(&r, MCPPROBE_CMD_IDLE, S1, 2, 1, 3000);
 	rig_tick_adv(&r);
@@ -121,6 +173,7 @@ static void test_v2_cmd_idle(void)
 	if (f != NULL) {
 		CHECK_EQ(rh.result, MCPPROBE_RES_OK);
 		CHECK_EQ(mcpprobe_get_u32(f->data + 32), 1);
+		CHECK_EQ(mcpprobe_get_u32(f->data + 36), 2); /* N4: the live idle threads */
 	}
 	CHECK(mcpprobe_v2_idle_running(&r.core));
 	rig_put_cmd(&r, MCPPROBE_CMD_IDLE, S1, 3, 0, 3000);
@@ -147,7 +200,8 @@ static void test_v2_ndsp_and_peak(void)
 	ready(&r);
 	c = rig_ctr(&r);
 	mcpprobe_v2_ndsp_queue(&r.core, 0, 0); /* first buffer: not late */
-	CHECK_EQ(c->v2.ndsp_queued, 1);
+	mcpprobe_v2_ndsp_queue(&r.core, 0, 1); /* queued behind another: channel 0 streams */
+	CHECK_EQ(c->v2.ndsp_queued, 2);
 	CHECK_EQ(c->v2.ndsp_late, 0);
 	mcpprobe_v2_ndsp_check(&r.core, 0, 1);
 	CHECK_EQ(c->v2.ndsp_dry, 0);
@@ -156,19 +210,46 @@ static void test_v2_ndsp_and_peak(void)
 	CHECK_EQ(c->v2.ndsp_dry, 1);
 	mcpprobe_v2_ndsp_queue(&r.core, 0, 0); /* arrives after the gap */
 	CHECK_EQ(c->v2.ndsp_late, 1);
-	CHECK_EQ(c->v2.ndsp_queued, 2);
+	CHECK_EQ(c->v2.ndsp_queued, 3);
 	mcpprobe_v2_ndsp_check(&r.core, 0, 0); /* a second gap counts again */
 	CHECK_EQ(c->v2.ndsp_dry, 2);
 	mcpprobe_v2_ndsp_check(&r.core, 5, 0); /* a channel never used is not dry */
 	CHECK_EQ(c->v2.ndsp_dry, 2);
 	mcpprobe_v2_ndsp_queue(&r.core, 99, 0); /* bad channel ignored */
-	CHECK_EQ(c->v2.ndsp_queued, 2);
+	CHECK_EQ(c->v2.ndsp_queued, 3);
 	mcpprobe_v2_ndsp_peak(&r.core, 1000);
 	mcpprobe_v2_ndsp_peak(&r.core, 70000);
 	mcpprobe_v2_ndsp_peak(&r.core, 20);
 	CHECK_EQ(c->v2.ndsp_peak_last, 20);
 	CHECK_EQ(c->v2.ndsp_peak_max, 0xFFFF);
 	CHECK(c->v2.v2_present & (1u << 2));
+	rig_free(&r);
+}
+
+/* S8: a channel used for one-shot effects (never a buffer behind another) counts neither late nor dry */
+static void test_v2_ndsp_one_shot_channel_counts_nothing(void)
+{
+	rig r;
+	mcpprobe_counters *c;
+	int k;
+	ready(&r);
+	c = rig_ctr(&r);
+	for (k = 0; k < 5; k++) {
+		mcpprobe_v2_ndsp_queue(&r.core, 3, 0); /* an effect starts on an idle channel */
+		mcpprobe_v2_ndsp_check(&r.core, 3, 1); /* it plays */
+		mcpprobe_v2_ndsp_check(&r.core, 3, 0); /* it ends */
+	}
+	CHECK_EQ(c->v2.ndsp_queued, 5);
+	CHECK_EQ(c->v2.ndsp_late, 0);
+	CHECK_EQ(c->v2.ndsp_dry, 0);
+	/* a reset forgets the channel history ("since the last reset") */
+	mcpprobe_v2_ndsp_queue(&r.core, 4, 1);
+	CHECK_EQ(r.core.v2.ndsp_stream[4], 1);
+	mcpprobe_v2_reset(&r.core);
+	CHECK_EQ(r.core.v2.ndsp_seen[4], 0);
+	CHECK_EQ(r.core.v2.ndsp_stream[4], 0);
+	mcpprobe_v2_ndsp_check(&r.core, 4, 0);
+	CHECK_EQ(c->v2.ndsp_dry, 0);
 	rig_free(&r);
 }
 
@@ -226,6 +307,21 @@ static void test_v2_guarded_begin_counts_a_stall(void)
 	rig_free(&r);
 }
 
+/* N7: a console that sleeps inside a guarded call is not a hang */
+static void test_v2_gpu_hang_not_while_suspended(void)
+{
+	rig r;
+	uint64_t hz;
+	ready(&r);
+	hz = r.p.tick_hz;
+	mcpprobe_v2_gpu_begin(&r.core, 1000);
+	mcpprobe_core_apt_event(&r.core, MCPPROBE_APT_SLEEP);
+	CHECK_EQ(mcpprobe_v2_gpu_watch(&r.core, 1000 + 5 * hz, 500), 0);
+	CHECK_EQ(rig_ctr(&r)->v2.gpu_hang_count, 0);
+	mcpprobe_core_apt_event(&r.core, MCPPROBE_APT_WAKE);
+	rig_free(&r);
+}
+
 static void test_v2_step_selftest_mem_reset(void)
 {
 	rig r;
@@ -233,11 +329,11 @@ static void test_v2_step_selftest_mem_reset(void)
 	ready(&r);
 	c = rig_ctr(&r);
 	mcpprobe_v2_step(&r.core, "loading the save game with a very long name indeed");
-	CHECK_EQ(c->v2.step_seq, 1);
+	CHECK_EQ(c->v2.step_seq, 2); /* N1: odd while writing, even when whole */
 	CHECK_EQ(strlen((const char *)c->v2.step_name), 31);
 	CHECK(memcmp(c->v2.step_name, "loading the save game with a ve", 31) == 0);
 	mcpprobe_v2_step(&r.core, "b\x01" "c");
-	CHECK_EQ(c->v2.step_seq, 2);
+	CHECK_EQ(c->v2.step_seq, 4);
 	CHECK(strncmp((const char *)c->v2.step_name, "b", 1) == 0);
 	CHECK(c->v2.step_name[1] >= 0x20 || c->v2.step_name[1] == 0);
 	mcpprobe_v2_selftest(&r.core, 3, 1);
@@ -276,6 +372,7 @@ static void test_v2_failed_init_is_safe(void)
 	mcpprobe_v2_gpu_time(&c, 5);
 	mcpprobe_v2_step(&c, "x");
 	mcpprobe_v2_idle_begin(&c, 5);
+	mcpprobe_v2_idle_present(&c);
 	CHECK_EQ(mcpprobe_v2_gpu_watch(&c, 99999999u, 50), 0);
 }
 
@@ -323,9 +420,13 @@ void run_v2(void)
 	RUN(test_v2_offsets);
 	RUN(test_v2_absent_until_set);
 	RUN(test_v2_idle_math);
+	RUN(test_v2_idle_flush_and_restart);
+	RUN(test_v2_idle_not_while_suspended);
 	RUN(test_v2_cmd_idle);
 	RUN(test_v2_ndsp_and_peak);
+	RUN(test_v2_ndsp_one_shot_channel_counts_nothing);
 	RUN(test_v2_gpu_hang_once);
+	RUN(test_v2_gpu_hang_not_while_suspended);
 	RUN(test_v2_guarded_begin_counts_a_stall);
 	RUN(test_v2_step_selftest_mem_reset);
 	RUN(test_v2_failed_init_is_safe);
