@@ -335,6 +335,7 @@ class Gate:
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
+        self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
 
@@ -442,6 +443,10 @@ class Gate:
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
+            if self.radio is not None:  # WIRELESS-OFF.md 26.4: a console tool never meets an off that MCP asked for without a word
+                gone = await self.radio.check()
+                if gone is not None:
+                    return self._finish(gone)
             try:
                 try:
                     budget = spec.budget_for(args)  # SR-3: the budget of the console as it is NOW, not as it was queued

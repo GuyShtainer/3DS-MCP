@@ -58,7 +58,9 @@ STATUS_GROUPS: dict[str, tuple[str, ...]] = {
     "stream": ("stream",),
 }  # fmt: skip
 # Fields kept out of the n3ds_status data: the title id would reach the AI, which may quote it (privacy; nit r4 is open).
-STATUS_DATA_HIDDEN = frozenset({"running_title"})
+STATUS_DATA_HIDDEN = frozenset({"running_title", "radio_end", "radio_count", "radio_ms"})  # the radio bytes are shown as radio_last
+RADIO_END_WORDS = {0: "none this boot", 1: "timer", 2: "hand", 3: "page", 4: "not_confirmed", 5: "cut_by_reboot", 6: "hand_off",
+                   7: "network_held", 8: "park_timeout", 9: "note_failed"}  # STATUS byte 130 (WIRELESS-OFF.md 26.5)
 
 
 def not_reported_yet(status: frames.Status) -> list[str]:
@@ -247,6 +249,15 @@ class RouteTable:
             data["debug_set"] = self._debug_set(s)
             if s.anomalies:
                 data["anomalies"] = list(s.anomalies)
+            from threeds_mcp.link.detect import CAP_RADIO_OFF  # noqa: PLC0415
+
+            if found.has(CAP_RADIO_OFF):
+                if "radio_end" in s.carried and s.radio_end is not None:
+                    data["radio_last"] = {"ended_by": RADIO_END_WORDS.get(s.radio_end, f"code {s.radio_end}"), "off_ms": s.radio_ms}
+                if s.radio_count is not None:
+                    data["radio_off_count"] = s.radio_count
+            else:
+                data["radio"] = "not on this console"
         return data
 
 
