@@ -106,15 +106,15 @@ def test_a_refused_reread_after_a_good_disarm_is_failed_not_refused(fake, monkey
 
 # 11
 class SlowGuard(FakeGuard):
-    """A real 4 ms per press, so the load thread makes progress while the fake clock runs on."""
+    """A real 20 ms per press (a fast host must not finish all 16 shots of a round inside two presses), so the load thread makes progress while the fake clock runs on."""
 
     async def play(self, steps):  # noqa: ANN001, ANN201
-        await anyio.sleep(0.004)
+        await anyio.sleep(0.02)
         return await super().play(steps)
 
 
 def test_run_with_the_shots_load_against_the_fake_console(fake, monkeypatch, tmp_path):
-    console = fake("--fmt", "2", "--arm", "--arm-hand", "1")  # input is on (by hand): STATUS byte 110 reads 1
+    console = fake("--fmt", "1", "--arm", "--arm-hand", "1")  # BGR8 (24-bit): 518400 B a pair; input is on (by hand): STATUS byte 110 reads 1
     target_for(monkeypatch, console.port)
     clock = FakeClock()
     guard = SlowGuard(clock)
@@ -127,7 +127,7 @@ def test_run_with_the_shots_load_against_the_fake_console(fake, monkeypatch, tmp
     assert "127.0.0.1" not in text and str(console.port) not in text and KEY.hex() not in text  # 12: the host never shows
     summary = json.loads((out_dir / "echo-summary.json").read_text())
     assert summary["kind"] == "OK" and summary["seed"] == 5
-    assert summary["load"]["shots_per_round"] == 16 and summary["load"]["bytes_per_round"] == 16 * 345_600  # the fake's screens are smaller than the real 518400 B pair
+    assert summary["load"]["shots_per_round"] == 16 and summary["load"]["bytes_per_round"] == 16 * 518_400 == 8_294_400
     header = (out_dir / "echo.csv").read_text().splitlines()[0]
     assert header == "phase,i,sent_ms,edge_ms,d_ms,resid_ms"
 
