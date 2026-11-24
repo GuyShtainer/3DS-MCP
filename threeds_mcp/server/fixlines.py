@@ -52,9 +52,14 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
 }
 
 
-# Reasons the catch session (K1-A) raises before any tool declares them: K1-B's tools put each in a ``ToolSpec.reasons`` and this
+# The ten K1 reasons the catch session (K1-A) raises before any tool declares them: K1-B's tools put each in a ``ToolSpec.reasons`` and this
 # set is then deleted (``test_fixlines.declared_reasons`` reads it only until then).
-UNDECLARED_UNTIL_K1B: frozenset[Reason] = frozenset(FIX_LINES)
+UNDECLARED_UNTIL_K1B: frozenset[Reason] = frozenset(
+    {
+        Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.CATCH_LOST_STOPPED, Reason.CATCH_LOST, Reason.CATCH_UNREADY,
+        Reason.CATCH_FENCE, Reason.CATCH_PACKET, Reason.CATCH_ATTACH_OLD, Reason.CATCH_WIRELESS_OFF, Reason.NOT_CAUGHT,
+    }
+)  # the ten K1 reasons by name (S11): never every FIX_LINES key, or a later lane's reason would be exempt too  # fmt: skip
 
 
 def with_fix_line(reason: Reason, text: str, kind: ResultClass) -> str:

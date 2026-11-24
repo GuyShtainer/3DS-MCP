@@ -170,3 +170,16 @@ def test_refused_and_failed_append_the_fix_line(monkeypatch):
     assert refused(Reason.BUSY, "x").text == "x"  # a reason with no line is unchanged
     assert unknown(Reason.NOT_BUILT, "u").text == "u"  # a kind the line is not for gets none
     assert refused(Reason.NOT_BUILT, "t").cls is ResultClass.REFUSED
+
+
+def test_undeclared_until_k1b_is_the_ten_k1_reasons_by_name():
+    """S11: the exemption lists the K1 reasons, not every FIX_LINES key; a reason another lane adds must still be declared by a tool."""
+    import inspect
+
+    from threeds_mcp.server import fixlines
+
+    assert {r.value for r in fixlines.UNDECLARED_UNTIL_K1B} == {
+        "catch_live", "catch_stopped", "catch_lost_stopped", "catch_lost", "catch_unready", "catch_fence", "catch_packet",
+        "catch_attach_old", "catch_wireless_off", "not_caught",
+    }  # fmt: skip
+    assert "frozenset(FIX_LINES)" not in inspect.getsource(fixlines)
