@@ -12,7 +12,7 @@ from tests.fakes.elfgen import elf
 from tests.fakes.netloader import FakeNetloader
 from tests.test_c10_scan import Guard, Log, git_ok, make_repo
 from threeds_mcp.install.hbtools import build_hb_tools
-from threeds_mcp.server.results import Reason, ResultClass
+from threeds_mcp.server.results import Reason, ResultClass, Unknown
 
 pytestmark = pytest.mark.anyio
 
@@ -132,8 +132,20 @@ async def test_a_closed_netloader_is_failed_netloader_absent(tmp_path):
 async def test_a_cut_after_the_file_is_unknown_and_latches(tmp_path):
     fake = FakeNetloader(cut_after="file")
     spec, session, binary, _ = rig(tmp_path, port=fake.port)
-    result = await spec.fn(session, str(binary), route="3dslink")
-    assert result.cls is ResultClass.UNKNOWN and result.latch
+    with pytest.raises(Unknown) as raised:
+        await spec.fn(session, str(binary), route="3dslink")
+    assert raised.value.reason is Reason.LINK_UNSETTLED
+
+
+async def test_a_cut_after_the_file_keeps_its_reason_through_the_gate(isolated_env, tmp_path):
+    from tests.server_helpers import build
+
+    fake = FakeNetloader(cut_after="file")
+    spec, _, binary, _ = rig(tmp_path, port=fake.port)
+    h = build(specs=[spec])
+    text = await h.text("n3ds_3dsx_run", local_file=str(binary), route="3dslink")
+    assert text.startswith("LATCH SET") and "link_unsettled" in text and "probe_marker_unsure" not in text, text
+    assert h.rig.guard.latch_reason
 
 
 @pytest.mark.parametrize("kwargs", [{"route": "ftp"}, {"args": ["a"] * 17}, {"args": ["é"]}, {"args": ["x" * 129]}])

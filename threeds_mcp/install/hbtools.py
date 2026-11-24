@@ -28,7 +28,7 @@ from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, TemplateError, Temp
 from threeds_mcp.server.deadlines import SHOT_GFRAME_DEADLINE_S, ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused, unknown
+from threeds_mcp.server.results import Reason, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 ROUTES = ("hbldr", "3dslink")
@@ -208,7 +208,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         except tl.SendLost as exc:
             return failed(Reason.LINK_LOST, f"{exc}{LEFT_ON_LOADER}")
         except tl.SendUnsettled as exc:
-            return unknown(Reason.LINK_UNSETTLED, str(exc), latch="3dsx send cut after the file began")
+            raise Unknown(Reason.LINK_UNSETTLED, str(exc)) from exc  # the gate latches it and keeps this reason and text
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
                                 "hits": [h.text() for h in vetted.hits],
                                 "sd_path": f"sdmc:/3ds/{sent_name}"}
