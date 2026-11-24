@@ -27,6 +27,9 @@ import anyio.abc
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.gdb.rsp import (
     MEM_READ_MAX,
+    OSDATA_CHUNK,
+    OSDATA_MAX_BYTES,
+    OSDATA_MAX_CHUNKS,
     FileIo,
     RspError,
     RspStream,
@@ -437,6 +440,29 @@ class CatchSession:
         self._fence_stack(sp, address, length, mapping_end)
         return await self._m(address, length)
 
+    async def osdata(self, annex: str = "processes") -> str:
+        """R1.4 (e): the console's osdata through the session. Stopped: as is. Running: interrupt, ask, continue (until HK1-1
+        settles whether Luma answers while running). Bounded in chunks and bytes like ``RspStream.osdata``."""
+        running = self.state == "running"
+        if running:
+            kind, _ = await self.interrupt_and_wait()
+            running = kind == "interrupt"
+        out = b""
+        try:
+            for _ in range(OSDATA_MAX_CHUNKS):
+                reply = await self.request(f"qXfer:osdata:read:{annex}:{len(out):x},{OSDATA_CHUNK:x}", "xfer")
+                if reply[:1] not in (b"m", b"l"):
+                    raise RspError(f"osdata read failed: {reply[:40]!r}")
+                out += unescape(reply[1:])
+                if len(out) > OSDATA_MAX_BYTES:
+                    raise RspError("osdata is too long")
+                if reply[:1] == b"l":
+                    return out.decode(errors="replace")
+            raise RspError("osdata needs too many chunks")
+        finally:
+            if running and self.ended is None:
+                await self.continue_()
+
     # -- collect ----------------------------------------------------------------------------------------------------------
     async def _threads(self) -> list[str]:
         """Thread ids: ``qXfer:threads`` when the stub has it, else ``qfThreadInfo`` (the pinned Luma has only the latter)."""
@@ -601,13 +627,16 @@ class CatchSession:
         if self._scope is not None:
             self._scope.cancel()
 
-    async def end(self, *, kill_if_stopped: bool = False, why: str = "asked") -> str:
+    async def end(self, *, kill_if_stopped: bool = False, why: str = "asked", kill: bool = False) -> str:
         """R1.4: a running session ends with ``D;pid`` (reply checked); a stopped one only with ``kill_if_stopped`` (``vKill``, the
         caller proves the process gone with ``osdata``). Returns "detached" or "killed"."""
         if self.ended is not None:
             raise Refused(Reason.CATCH_STOPPED if self.ended.why.startswith("lost") else Reason.BAD_ARGUMENT, f"the catch already ended: {self.ended.why}")
+        if kill and self.state == "running":
+            await self.interrupt_and_wait()  # a running app is killed after a halt; vKill is a stopped-state command
+            self.state = "stopped" if self.ended is None else self.state
         if self.state == "stopped":
-            if not kill_if_stopped:
+            if not kill_if_stopped and not kill:
                 raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped on a fault: collect it, then end with kill_if_stopped")
             try:
                 reply = await self.request(f"vKill;{self.pid:x}", "any")
