@@ -57,3 +57,25 @@ async def test_no_answer_is_none(tmp_path) -> None:
     async with catch_rig(tmp_path) as rig:
         assert await rig.session.mapping_end(STACK_BASE) is None
         assert await rig.session.memory_regions() is None
+
+
+def test_unknown_perms_row_kept() -> None:
+    """N2: Luma prints ``???`` for a permission it does not know; the row is kept, not dropped."""
+    regions, _ = parse_memregions("00100000 - 00180000 ??? Code\n")
+    assert [(r.start, r.perms) for r in regions] == [(0x100000, "???")]
+
+
+def test_fake_cut_is_whole_lines() -> None:
+    """N1: Luma stops between whole lines once the text holds 477 bytes, so a reply is whole lines of at most 511 bytes."""
+    import asyncio
+
+    from tests.fakes.gdb import FakeRspStub
+
+    stub = FakeRspStub()
+    row = "00100000 - 00180000 r-x Code\n"
+    stub.regions_text, stub.regions_cut = row * 30, True
+    reply, _held = asyncio.run(stub._answer(None, b"qRcmd,6765746d656d726567696f6e73", None))  # noqa: SLF001 - the fake's own answer
+    text = bytes.fromhex(reply.decode()).decode()
+    assert text.endswith("\n") and len(text) % len(row) == 0 and MEMREGIONS_CUT <= len(text) <= 511
+    regions, partial = parse_memregions(text)
+    assert len(regions) == len(text) // len(row) and partial is True

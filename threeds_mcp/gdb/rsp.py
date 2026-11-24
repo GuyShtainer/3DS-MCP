@@ -502,7 +502,7 @@ def parse_memory_map_xml(text: str) -> list[MapRegion]:
 
 
 MEMREGIONS_CUT = 477  # Luma stops its getmemregions reply here, so a reply this long may have lost rows
-_MEMREGION_LINE = re.compile(r"^([0-9a-fA-F]{8}) - ([0-9a-fA-F]{8}) ([r-][w-][x-]) (\S{1,32})$")
+_MEMREGION_LINE = re.compile(r"^([0-9a-fA-F]{8}) - ([0-9a-fA-F]{8}) ([r-][w-][x-]|\?\?\?) (\S{1,32})$")
 
 
 def parse_memregions(text: str) -> tuple[list[MapRegion], bool]:

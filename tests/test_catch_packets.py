@@ -12,7 +12,7 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.mark.parametrize("packet", ["Maa,1:00", "Xaa,1:00", "G00", "P1=00", "R00", "qRcmd,6d6f6e", "vFile:open:00", "qXfer:osdata:write::0:00",
-                                    "c1234", "cdeadbeef", "Z0,100,4", "z1,100,4", "vCont;c:p1.2", "Dx", "vKill;zz", "m10", "g1", "Hgzz", "qXfer:osdata:read::0,fff;x"])
+                                    "c1234", "cdeadbeef", "Z0,100,4", "z1,100,4", "vCont;c:p1.2", "vCont;s", "vCont;s:p1.2", "s", "Dx", "vKill;zz", "m10", "g1", "Hgzz", "qXfer:osdata:read::0,fff;x"])
 async def test_banned_packet_refused(tmp_path, packet: str) -> None:
     async with catch_rig(tmp_path) as rig:
         sent_before = len(rig.stub.log)
@@ -75,5 +75,5 @@ async def test_z_packets_need_allow_breaks(tmp_path, packet: str) -> None:
 
 
 def test_z_pattern_is_narrow() -> None:
-    for bad in ("Z5,100,4", "Z0,100", "Z0,100,4,5", "Z0,zz,4", "Z0,100,4;cond", "ZZ0,1,1"):
+    for bad in ("Z1,100,4", "z1,100,4", "Z5,100,4", "Z0,100", "Z0,100,4,5", "Z0,zz,4", "Z0,100,4;cond", "ZZ0,1,1"):
         assert not packet_allowed(bad, breaks=True), bad

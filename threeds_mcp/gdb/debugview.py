@@ -3,12 +3,13 @@
 ``DebugSource.view(name)`` is the manifest's ELF (``crash_symbols``, build id checked) for the read tools: symbols, the
 symbolizer and the unwinder's call-frame index. ``DebugSource.vetted(name)`` is the same for the break tools, and also
 proves a clean build record: the manifest's ``repo`` holds a ``build-record.json`` with ``dirty: false`` and a commit git
-holds, and the record's build id equals the running app's build id and the ELF's. Anything else is REFUSED
+holds, and the record's build id equals the running app's build id and the ELF's, and the ELF's SHA-256 equals the record's ``elf_sha256`` (S2). Anything else is REFUSED
 ``c10_untracked``, before any ``Z`` is sent. The ELF is decoded in a worker thread and kept per build id.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -108,6 +109,10 @@ class DebugSource:
                 elf = scan.record_elf(record, repo)
             except scan.Untracked as exc:
                 raise Refused(Reason.C10_UNTRACKED, str(exc)) from exc
+            if record.elf_sha256 is None:
+                raise Refused(Reason.C10_UNTRACKED, "the build record has no elf_sha256, so the ELF is not proven to be the one built")
+            if hashlib.sha256(elf).hexdigest() != record.elf_sha256:
+                raise Refused(Reason.C10_UNTRACKED, "the ELF's SHA-256 is not the one in the build record (it was not made by that build)")
             if record.build_id != symbols.expected_build_id or scan.elf_build_id(elf) != record.build_id:
                 raise Refused(Reason.C10_UNTRACKED, "the build record's build id is not the running app's build id")
             try:

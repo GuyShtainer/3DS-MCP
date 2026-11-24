@@ -57,7 +57,7 @@ _TID = rf"p{_H}\.{_H}"
 #: Z/z are not on it: ``packet_allowed(..., breaks=True)`` adds them for a session the K6 break tools opened.
 CATCH_PACKET_PATTERNS: Final[tuple[str, ...]] = (
     r"\?", r"!", r"\x03", r"c", r"g", r"D", rf"D;{_H}", rf"vKill;{_H}", rf"vAttach;{_H}", rf"vRun(?:;{_H})*",
-    r"vCont;c", r"vCont;s", rf"Hg(?:{_TID}|-?{_H})", rf"Hc(?:{_TID}|-?{_H})", rf"p{_H}", rf"m{_H},{_H}",
+    r"vCont;c", rf"Hg(?:{_TID}|-?{_H})", rf"Hc(?:{_TID}|-?{_H})", rf"p{_H}", rf"m{_H},{_H}",
     r"qSupported(?::[A-Za-z0-9_+.;=-]*)?", r"qfThreadInfo", r"qsThreadInfo",
     rf"qXfer:(?:osdata|threads|memory-map):read:[A-Za-z0-9_.-]*:{_H},{_H}",
     rf"F-?{_H}(?:,{_H})?(?:,C)?",
@@ -65,7 +65,7 @@ CATCH_PACKET_PATTERNS: Final[tuple[str, ...]] = (
 )  # fmt: skip
 _ALLOWED_RE: Final = re.compile("|".join(f"(?:{p})" for p in CATCH_PACKET_PATTERNS))
 #: K6 (R3): the break and watch packets, allowed only on a session whose break tools passed the build-record check
-_POINT_RE: Final = re.compile(rf"[Zz][0-4],{_H},{_H}")
+_POINT_RE: Final = re.compile(rf"[Zz][0234],{_H},{_H}")  # N3: Luma answers Z1/z1 empty, so they never go
 GETMEMREGIONS: Final = "qRcmd,6765746d656d726567696f6e73"
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
 HIO_WRITE_MAX: Final = 4096  # R2.3
@@ -90,7 +90,7 @@ def packet_allowed(packet: bytes | str, breaks: bool = False) -> bool:
 
 
 def packet_head(packet: bytes | str) -> str:
-    """The head ``CATCH_PACKETS`` is checked against: ``qXfer:<object>``, ``vCont;<c|s>``, ``Z``/``z`` plus the kind digit, the
+    """The head ``CATCH_PACKETS`` is checked against: ``qXfer:<object>``, ``vCont;c``, ``Z``/``z`` plus the kind digit, the
     ``v``/``q`` command name, ``Hg``/``Hc``, or the first character."""
     text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
     if text.startswith("qXfer:"):
@@ -254,6 +254,7 @@ class CatchSession:
         self.any_z = False
         self.allow_breaks = False  # K6: set by the break tools after the build-record, text and limit checks; ``Z``/``z`` go only then
         self.points: dict[tuple[int, int, int], str] = {}  # (kind, address, size) -> label, for each Z that is set
+        self.point_bytes: dict[tuple[int, int, int], bytes] = {}  # SO1: the original bytes read at a breakpoint before its Z
         self._stop_serial = 0
         self._regions: tuple[int, list[Any], bool] | None = None
         self.disarm_owed = False
@@ -716,26 +717,45 @@ class CatchSession:
             raise RspError("the register reply is short")
         return dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
 
-    async def step(self) -> tuple[StopKind, bytes]:
-        """``vCont;s`` and the stop reply that answers it within the halt budget; the reply is handled as that stop."""
+    async def continue_and_wait(self) -> tuple[StopKind | None, bytes]:
+        """``c`` and the reply within the halt budget (SO5). A stop reply is handled as that stop and ``(kind, reply)`` returned. Any
+        other reply (``E01``, empty, ``OK``) is never fed to ``on_stop``: ``kind`` and ``last_stop`` stay, the state goes back to what
+        it was (the app did not run) and ``(None, reply)`` comes back. No reply in time is the session's loss (UNKNOWN)."""
         self._mark_used()
         async with self._send_lock:
+            if self.ended is not None:
+                raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
+            previous = self.state
             waiter = self._waiter = _Waiter("stop")
+            self._interrupt_sent = False
+            self.state = "running"
+            self._record("running")
             try:
-                await self._send("vCont;s")
+                await self._send("c")
                 with anyio.fail_after(self._halt_budget):
                     await waiter.event.wait()
             except TimeoutError:
-                await self.lose("no stop reply to the step")
-                raise Unknown(Reason.CATCH_LOST, "the caught app did not answer the step") from None
+                await self.lose("no stop reply to the continue")
+                raise Unknown(Reason.CATCH_LOST, "the caught app did not stop where the step expected") from None
+            except RspError as exc:
+                await self.lose(f"transport: {exc}")
+                raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
             finally:
                 self._waiter = None
             if waiter.error is not None:
                 raise waiter.error
         assert waiter.reply is not None  # noqa: S101
+        if not is_stop_reply(waiter.reply):
+            self.state = previous
+            self._record(previous)
+            return None, waiter.reply
         return await self.on_stop(waiter.reply), waiter.reply
 
-    async def set_point(self, kind: int, address: int, size: int, label: str = "") -> None:
+    async def read_halted(self, address: int, length: int) -> bytes:
+        """``m`` for a caller inside ``while_halted`` (the app is stopped); a short reply is what the mapping held."""
+        return await self._m(address, length, short_ok=True)
+
+    async def set_point(self, kind: int, address: int, size: int, label: str = "", original: bytes = b"") -> None:
         """``Z<kind>,<address>,<size>`` (K6; the break tools set ``allow_breaks`` first). The stub's reply must be ``OK``; an
         ``E`` reply raises ``RspError`` carrying it, which the tool maps. The record learns ``any_z`` before the packet goes."""
         self.any_z = True
@@ -744,6 +764,8 @@ class CatchSession:
         if reply != b"OK":
             raise PointRefused(f"the stub refused Z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}", reply.decode("ascii", "replace"))
         self.points[(kind, address, size)] = label
+        if original:
+            self.point_bytes[(kind, address, size)] = original
 
     async def clear_point(self, kind: int, address: int, size: int) -> None:
         """``z`` with the exact kind, address and size that were set (R3); a point never set is refused with nothing sent."""
@@ -753,6 +775,7 @@ class CatchSession:
         if reply != b"OK":
             raise RspError(f"the stub refused z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}")
         del self.points[(kind, address, size)]
+        self.point_bytes.pop((kind, address, size), None)
         self.any_z = bool(self.points)
         self._record(self.state)
 
@@ -851,6 +874,7 @@ class CatchSession:
             return
         self.ended, self.state = ended, "ended"
         self.points.clear()
+        self.point_bytes.clear()
         self.allow_breaks = False
         for remove in self._unhooks:
             with contextlib.suppress(Exception):

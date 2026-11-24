@@ -107,7 +107,11 @@ class FakeRspStub:
         self.ctx_watch: list[tuple[int, int, int]] = []  # this debug handle's own array, shifted down on a removal (watchpoints.c:127-137)
         self.watch_cap = 2  # Luma's hardware slots (gdb/watchpoints.c:34); the Mac allows one (R3)
         self.foreign_watch = False  # a developer's own debugger holds the slots: every Z2-Z4 answers -EBUSY
-        self.step_reply: bytes | None = None  # the stop reply to vCont;s (None: a bare T05)
+        self.text_blocks: dict[int, bytes] = {}  # the app's code, served by ``m`` before ``memory`` (K6: n3ds_break reads the original bytes)
+        self.pc: int | None = None  # where the app is stopped (set by push_break / push_fault); ``c`` re-hits a set Z0 there, as Luma does
+        self.run_path: list[int | str] | None = None  # scripted run: addresses the PC walks on ``c``; "fault" ends it with a fault stop
+        self.refuse_z_at: set[int] = set()  # a ``z0`` at these addresses answers E01 and keeps the point (a cleanup that fails)
+        self.c_replies: list[bytes] = []  # answers to the next ``c`` packets, in order (an E01, another thread's stop ...); then the model
         self.attached: StubProcess | None = None
         self._attached_by: anyio.abc.ByteStream | None = None
         self.port = 0
@@ -152,6 +156,7 @@ class FakeRspStub:
     async def push_fault(self, signal: int = 0x0B, *, pc: int = 0x100010, sp: int = 0x200000, pid: int = 0) -> None:
         """Send a fault stop reply in Luma's shape (debug.c:335-359): ``T<sig>thread:p<pid>.<tid>;core:0;`` and the registers."""
         pid = pid or (self.attached.pid if self.attached else 1)
+        self.pc = pc
         word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731 - Luma prints the byte-swapped word
         regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(pc)};19:{word(0x60000010)};"
         await self._streams[-1].send(frame(f"T{signal:02x}thread:p{pid:x}.{pid:x};core:0;{regs}".encode()))
@@ -322,7 +327,7 @@ class FakeRspStub:
             return (self.vrun_reply if self.vrun_reply is not None else b"T05thread:p%x.%x;" % (target.pid, target.pid)), target
         if payload == b"c":
             self.event("continue")
-            return None, held
+            return self._continue(held), held
         if payload == b"D" or payload.startswith(b"D;"):
             if id(stream) in self._multiprocess:  # debug.c:155-165
                 if not payload.startswith(b"D;"):
@@ -362,15 +367,23 @@ class FakeRspStub:
             return await self._memory(stream, payload), held
         if payload[:1] in (b"Z", b"z"):
             return self._point(payload), held
-        if payload == b"vCont;s":
-            self.event("step")
-            pid = held.pid if held is not None else 1
-            return (self.step_reply or b"T05thread:p%x.%x;core:0;" % (pid, pid)), held
+        if payload == b"vCont?":
+            return b"vCont;c;C", held  # verbose.c:56-59: the pinned Luma has no single step
+        if payload.startswith(b"vCont;") and payload not in (b"vCont;c", b"vCont;C"):
+            self.event("vcont_refused")
+            return b"E01", held  # debug.c:272-273: EPERM to anything but c and C
         if payload == b"qRcmd,6765746d656d726567696f6e73":
             if self.regions_text is None:
                 return b"", held
             text = self.regions_text.encode()
-            return (text[:477] if self.regions_cut else text).hex().encode(), held
+            if self.regions_cut:  # utils.c:69-113: whole lines, and it stops once the text holds 477 bytes or more
+                kept = b""
+                for line in text.splitlines(keepends=True):
+                    if len(kept) >= 477:
+                        break
+                    kept += line
+                text = kept
+            return text.hex().encode(), held
         return b"", held
 
     # ---- breakpoints and watchpoints (Luma gdb/breakpoints.c, gdb/watchpoints.c) -------------------
@@ -389,6 +402,8 @@ class FakeRspStub:
                     return b"E0c"
                 self.breakpoints[address] = size
                 return b"OK"
+            if address in self.refuse_z_at:
+                return b"E01"
             return b"OK" if self.breakpoints.pop(address, None) is not None else b"E16"
         if kind not in (2, 3, 4):
             return b""
@@ -421,12 +436,17 @@ class FakeRspStub:
             index += 1
         self.ctx_watch.clear()  # the handle's array is zeroed (gdb.c:125); the hardware slot of the missed one is not
 
-    async def push_break(self, address: int, *, pid: int = 0, sp: int = 0x200000) -> None:
-        """Send a breakpoint stop (``T05`` with ``swbreak:;``, Luma debug.c:546-555) at ``address``."""
+    def break_reply(self, address: int, *, pid: int = 0, sp: int = 0x200000, cpsr: int = 0x60000010, tid: int = 0) -> bytes:
+        """A breakpoint stop (``T05`` with ``swbreak:;``, Luma debug.c:546-555) at ``address``; ``cpsr`` bit 5 is the Thumb state."""
         pid = pid or (self.attached.pid if self.attached else 1)
         word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731
-        regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(address)};19:{word(0x60000010)};"
-        await self._streams[-1].send(frame(f"T05thread:p{pid:x}.{pid:x};core:0;swbreak:;{regs}".encode()))
+        regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(address)};19:{word(cpsr)};"
+        return f"T05thread:p{pid:x}.{tid or pid:x};core:0;swbreak:;{regs}".encode()
+
+    async def push_break(self, address: int, *, pid: int = 0, sp: int = 0x200000, cpsr: int = 0x60000010) -> None:
+        """Send a breakpoint stop at ``address`` and note it as the app's PC."""
+        self.pc = address
+        await self._streams[-1].send(frame(self.break_reply(address, pid=pid, sp=sp, cpsr=cpsr)))
 
     def _osdata(self, payload: bytes) -> bytes:
         rest = payload.decode().partition("osdata:read:")[2]
@@ -465,8 +485,29 @@ class FakeRspStub:
             self.memory[FRAME_ADDRESS] = (int.from_bytes(word[:4], "little") + 1).to_bytes(4, "little") + word[4:]
         return answer
 
+    def _continue(self, held: StubProcess | None) -> bytes | None:
+        """The answer to ``c``: a queued reply, else the run model. From a PC that holds a set Z0 the first instruction is the trap
+        again, an immediate re-hit (the pinned Luma has no step over it); a scripted path walks on to the first set Z0 (the start
+        included) or ends in a fault; with neither the app just runs (no reply)."""
+        if self.c_replies:
+            return self.c_replies.pop(0)
+        pid = held.pid if held is not None else 1
+        if self.run_path is not None:
+            path = self.run_path
+            start = path.index(self.pc) if self.pc in path else 0
+            for entry in path[start:]:
+                if entry == "fault":
+                    return b"T0bthread:p%x.%x;core:0;" % (pid, pid)
+                if entry in self.breakpoints:
+                    self.pc = entry  # type: ignore[assignment]
+                    return self.break_reply(entry, pid=pid)  # type: ignore[arg-type]
+            return None
+        if self.pc is not None and self.pc in self.breakpoints:
+            return self.break_reply(self.pc, pid=pid)
+        return None
+
     def _read(self, address: int, length: int) -> bytes:
-        for start, blob in self.memory.items():
+        for start, blob in [*self.text_blocks.items(), *self.memory.items()]:
             if start <= address and address + length <= start + len(blob):
                 return blob[address - start : address - start + length].hex().encode()
             if self.short_reads and start <= address < start + len(blob):
