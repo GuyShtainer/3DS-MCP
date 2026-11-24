@@ -163,6 +163,8 @@ class Reason(str, Enum):
     ELF_TOO_BIG = "elf_too_big"  # REFUSED (K2): the ELF is over the 64 MiB symbolizer cap
     # K8: the run diff.
     RUN_INCOMPARABLE = "run_incomparable"  # REFUSED: a run has no results.json, or one of another schema
+    # K3: the hang check.
+    HANG_NOT_CAUGHT = "hang_not_caught"  # REFUSED: the hang check needs a live catch run
 
 
 @dataclass(frozen=True)
