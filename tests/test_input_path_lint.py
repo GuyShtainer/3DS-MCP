@@ -1,6 +1,6 @@
 """PLAN 7.1: no new way to send input. A module outside ``input/`` and ``screens/macro.py`` (and the few modules that
 own the wire format or the guard itself) must not import the IR packet builder or ``guardclient``'s send functions,
-and only ``server/gate.py`` may call ``AsyncGuard.play`` (the real async sender, reached through ``GateSession.play``,
+and only ``server/gate.py`` (and the stand-alone echo sitting driver ``input/echo.py``) may call ``AsyncGuard.play`` (the real async sender, reached through ``GateSession.play``,
 which calls ``ContextTracker.admit()`` first).
 """
 
@@ -18,7 +18,9 @@ WATCHED = {"ir": BUILDERS, "guardclient": SENDERS}
 # the sender; cli: the human's `neutral` / `abort` commands; server/asyncguard: the async twin).
 ALLOWED_FILES = {"ir.py", "script.py", "guard.py", "guardclient.py", "cli.py", "screens/macro.py", "server/asyncguard.py"}
 ALLOWED_DIRS = ("input/",)
-PLAY_CALLERS = {"server/gate.py", "server/asyncguard.py"}  # `<x>.guard.play(...)`
+# `<x>.guard.play(...)`. input/echo.py: the guard's echo test, a stand-alone sitting driver with an injected guard
+# (Guy 2026-11-24 good morning, word for word: "Allow as sitting tool (Recommended)"; mcp-275).
+PLAY_CALLERS = {"server/gate.py", "server/asyncguard.py", "input/echo.py"}
 
 
 def _watched_module(name: str) -> str | None:
