@@ -58,7 +58,7 @@ CATCH_PACKETS: Final[frozenset[str]] = frozenset(
 )  # fmt: skip
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
 HIO_WRITE_MAX: Final = 4096  # R2.3
-HIO_ENOSYS: Final = b"F-1,58"  # errno 88 (ENOSYS) in GDB's File-I/O errno table
+HIO_EUNKNOWN: Final = "F-1,270f"  # errno 9999 (EUNKNOWN) in GDB's File-I/O errno table; it has no ENOSYS (S2). Luma maps it (hio.c)
 READER_POLL_S: Final = 1.0
 LOG_TAIL: Final = 2000
 LOG_LINE_MAX: Final = 512
@@ -569,7 +569,7 @@ class CatchSession:
         try:
             io: FileIo = parse_file_io(packet)
         except RspError:
-            await self._send("F")  # not a request we understand: a bare F is "no result"; Luma treats it as an error
+            await self._send(HIO_EUNKNOWN)  # S1: never a bare F (Luma reads it as EILSEQ and keeps the HIO open): always F-1,<errno>
             return
         taken = None
         if io.func == "write" and len(io.args) == 3 and io.args[0] in ("1", "2"):
@@ -581,7 +581,7 @@ class CatchSession:
             text = data.decode("utf-8", "replace")
             self.log.add("stdout" if io.args[0] == "1" else "stderr", text)
             taken = len(data)
-        await self._send(f"F{taken:x}" if taken is not None else HIO_ENOSYS.decode())
+        await self._send(f"F{taken:x}" if taken is not None else HIO_EUNKNOWN)
 
     # -- ending -----------------------------------------------------------------------------------------------------------
     def _record(self, state: str) -> None:
