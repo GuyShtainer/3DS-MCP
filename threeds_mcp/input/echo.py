@@ -21,7 +21,7 @@ from threeds_mcp.input.tools import IR_HEALTH_KEY, press_steps
 EDGES_PATH = "/3ds-mcp/testapp/edges.csv"  # the test app's LOG_DIR plus edges.csv; a test pins it to the C source
 HOLD_MS = 100  # about 6 frames and 10 input polls: the down edge always lands
 GAP_MIN_MS, GAP_MAX_MS = 250, 550  # a random gap keeps the presses from locking to the 60 Hz frame
-FLUSH_WAIT_S = 1.5  # the test app's log writer flushes once a second
+FLUSH_WAIT_S = 1.5  # the test app's log writer flushes once a second (at most about 1.05 s after an edge); a short read waits this long once more
 PRESSES = 30
 MAX_LOAD_ROUNDS = 4
 MIN_LOAD_PRESSES = 20
@@ -284,15 +284,19 @@ async def run_echo(
 
     async def collect(phase: str, sent: list[float], first: int) -> list[Sample]:
         """Read the log after the phase; pair its new X,down lines with ``sent`` by order."""
-        await sleep(FLUSH_WAIT_S)
-        try:
-            data = await read_edges()
-        except EdgesUnavailable as exc:
-            raise failed(exc.code, f"the edge log became unreadable after phase {phase}") from exc
-        if not data.startswith(state["log"]):
-            raise failed("log_replaced", "edges.csv shrank or was replaced during the run: the proof is void")
-        state["log"] = data
-        new = parse_down_edges(data)[state["seen"] :]
+        new: list[int] = []
+        for attempt in range(2):
+            await sleep(FLUSH_WAIT_S)
+            try:
+                data = await read_edges()
+            except EdgesUnavailable as exc:
+                raise failed(exc.code, f"the edge log became unreadable after phase {phase}") from exc
+            if not data.startswith(state["log"]):
+                raise failed("log_replaced", "edges.csv shrank or was replaced during the run: the proof is void")
+            state["log"] = data
+            new = parse_down_edges(data)[state["seen"] :]
+            if len(new) >= len(sent) or attempt:  # too many is never re-read; too few gets one more look (a slow SD flush)
+                break
         state["seen"] += len(new)
         if len(new) < len(sent):
             raise failed("press_lost" if phase != "W" else "no_input", f"phase {phase}: {len(sent)} presses, {len(new)} edges")

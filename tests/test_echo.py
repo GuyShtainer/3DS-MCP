@@ -107,6 +107,29 @@ async def test_a_dropped_press_an_extra_edge_and_a_replaced_log(tmp_path):
     assert (quiet.kind, quiet.code) == ("FAILED", "no_input")  # the warm-up press left no edge
 
 
+# 4b: reads are 1 precheck, 2 after W, 3 after A, 4 after L, 5 after B
+async def _reads(tmp_path: Path, **edges) -> tuple[echo.EchoReport, FakeEdges]:  # noqa: ANN003
+    clock = FakeClock()
+    guard, load = FakeGuard(clock), FakeLoad(clock)
+    fedges = FakeEdges(clock, guard, load, random.Random(12), **edges)
+    report = await echo.run_echo(guard, fedges.read, load, rng=random.Random(11), input_state=lambda: 2, latched=lambda: None,
+                                 on_unknown=lambda _r: None, clock=clock.now, sleep=clock.sleep)  # fmt: skip
+    return report, fedges
+
+
+async def test_a_short_read_gets_one_more_look_after_another_flush_wait(tmp_path):
+    report, edges = await _reads(tmp_path, stale_read=3)  # the log after A misses its last edge on the first read
+    assert report.kind == "OK", report
+    assert edges.reads == 6  # 5 as usual plus the one more look
+    lost, edges = await _reads(tmp_path, drop_press=5)  # really lost: still press_lost, after exactly one more look
+    assert (lost.kind, lost.code) == ("FAILED", "press_lost") and edges.reads == 4
+
+
+async def test_too_many_edges_are_never_read_again(tmp_path):
+    report, edges = await _reads(tmp_path, extra_edge_after=5)
+    assert (report.kind, report.code) == ("FAILED", "edge_count") and edges.reads == 3
+
+
 # 5
 @pytest.mark.parametrize(
     ("kw", "code"),

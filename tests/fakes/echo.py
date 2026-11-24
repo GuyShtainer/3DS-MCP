@@ -2,7 +2,7 @@
 
 The fake console's clock is the guard's clock plus ``offset_ms`` and ``drift_ppm``; a press lands after ``latency_ms`` (plus
 ``load_extra_ms`` while a load round is running; ``phase_extra`` adds more per phase: A before the first round, L during a round,
-B after the last one; ``jitter_ms`` adds a uniform 0 to jitter each press), is rounded up to a 16.7 ms frame with a random phase, and then a 0 to 10 ms
+B after the last one; ``jitter_ms`` adds a uniform 0 to jitter each press; read number ``stale_read`` leaves out the newest press, as a slow SD flush would), is rounded up to a 16.7 ms frame with a random phase, and then a 0 to 10 ms
 input poll. All randomness comes from the seeded ``random.Random`` given to the fakes."""
 
 from __future__ import annotations
@@ -109,12 +109,12 @@ class FakeEdges:
                  drift_ppm: float = 0.0, latency_ms: float = 12.0, load_extra_ms: float = 0.0, quantize: bool = True,
                  drop_press: int | None = None, extra_edge_after: int | None = None, replace_at_read: int | None = None,
                  missing: str | None = None, missing_after_reads: int = 0, phase_extra: dict[str, float] | None = None,
-                 jitter_ms: float = 0.0) -> None:  # fmt: skip
+                 jitter_ms: float = 0.0, stale_read: int | None = None) -> None:  # fmt: skip
         self.clock, self.guard, self.load, self.rng = clock, guard, load, rng
         self.offset_ms, self.drift_ppm, self.latency_ms, self.load_extra_ms = offset_ms, drift_ppm, latency_ms, load_extra_ms
         self.quantize, self.drop_press, self.extra_edge_after = quantize, drop_press, extra_edge_after
         self.replace_at_read, self.missing, self.missing_after_reads = replace_at_read, missing, missing_after_reads
-        self.phase_extra, self.jitter_ms = phase_extra or {}, jitter_ms
+        self.phase_extra, self.jitter_ms, self.stale_read = phase_extra or {}, jitter_ms, stale_read
         self.reads = 0
         self._landed: dict[int, int] = {}  # play index -> landing ms (drawn once, so the file only grows)
         self._phase0 = rng.uniform(0.0, FRAME_MS)
@@ -141,7 +141,7 @@ class FakeEdges:
             raise EdgesUnavailable(self.missing)
         lines = ["ms,frame,input,edge"]
         for index, sent in enumerate(self.guard.plays):
-            if index == self.drop_press:
+            if index == self.drop_press or (self.reads == self.stale_read and index == len(self.guard.plays) - 1):  # a slow flush
                 continue
             ms = self._land(index, sent)
             lines += [f"{ms},{ms // 17},X,down", f"{ms + 100},{ms // 17 + 6},X,up", f"{ms + 120},{ms // 17 + 7},A,down"]
