@@ -18,6 +18,7 @@ from tests.elf_synth import Sym, data_sec, make_elf, rodata, text
 TEXT_ADDR = 0x00100000
 DATA_ADDR = 0x00200000
 RODATA_ADDR = 0x00180000
+BSS_ADDR = 0x00300000
 SHF_WRITE, SHF_ALLOC, SHF_EXEC = 1, 2, 4
 
 
@@ -103,7 +104,7 @@ def debug_frame(frames: list[Frame]) -> bytes:
 def build_elf(*, text: bytes = b"\x00" * 64, funcs: list[Func] | None = None, objects: list[Obj] | None = None,
               build_id: str | None = "kit-build-1", rodata: bytes = b"", lines: list[tuple[int, int]] | None = None,
               line_file: str = "kitmain.c", padding: int = 0,
-              frames: list[Frame] | None = None) -> bytes:
+              frames: list[Frame] | None = None, bss_size: int = 0) -> bytes:
     """Return the bytes of a small ARM ELF. ``padding`` appends that many zero bytes (for the size-cap tests)."""
     funcs = list(funcs or [])
     objects = list(objects or [])
@@ -115,6 +116,8 @@ def build_elf(*, text: bytes = b"\x00" * 64, funcs: list[Func] | None = None, ob
         objects.append(Obj("g_build_id", DATA_ADDR, len(data)))
     sections.append((".data", 1, SHF_ALLOC | SHF_WRITE, DATA_ADDR, data or b"\x00" * 4))
     sections.append((".rodata", 1, SHF_ALLOC, RODATA_ADDR, rodata or b"\x00" * 4))
+    if bss_size:  # K6: a .bss (NOBITS) at BSS_ADDR; the writer keeps its zero bytes in the file, which no reader of the symbols looks at
+        sections.append((".bss", 8, SHF_ALLOC | SHF_WRITE, BSS_ADDR, b"\x00" * bss_size))
     if lines or frames:
         info_body = struct.pack("<HIB", 2, 0, 4) + b"\x01" + struct.pack("<I", 0) + line_file.encode() + b"\x00"
         sections.append((".debug_info", 1, 0, 0, struct.pack("<I", len(info_body)) + info_body))

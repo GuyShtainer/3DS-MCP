@@ -50,7 +50,7 @@ FAULT_SIGNALS: Final = frozenset({SIGILL, SIGSEGV, SIGSYS})
 WIDENING_KINDS: Final = frozenset({"fault", "svcbreak", "interrupt", "breakpoint"})
 #: The kinds that leave the process stopped for good until the session acts (an interrupt we sent continues after its read).
 STAYS_STOPPED: Final = frozenset({"fault", "svcbreak", "breakpoint"})
-_WATCH_KEYS: Final = ("watch", "rwatch", "awatch")
+WATCH_KEYS: Final = ("watch", "rwatch", "awatch")
 
 
 def classify(reply: bytes, *, entry: bool = False, interrupt_sent: bool = False) -> tuple[StopKind, Stop | None]:
@@ -69,7 +69,7 @@ def classify(reply: bytes, *, entry: bool = False, interrupt_sent: bool = False)
         return "other", stop
     if stop.signal in FAULT_SIGNALS:
         return "fault", stop
-    if stop.signal == SIGTRAP and ("swbreak" in stop.extra or any(key in stop.extra for key in _WATCH_KEYS)):
+    if stop.signal == SIGTRAP and ("swbreak" in stop.extra or any(key in stop.extra for key in WATCH_KEYS)):
         return "breakpoint", stop
     if stop.signal == SIGINT and stop.thread:
         return ("interrupt" if interrupt_sent else "svcbreak"), stop

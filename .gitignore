@@ -17,6 +17,7 @@ __pycache__/
 # Machine-local state: console address, lease, lock, run evidence (frames, clips, pulled logs)
 runs/
 state/
+.lane-saved/
 console.toml
 build-record.json
 *.local.*
@@ -44,3 +45,6 @@ rosalina-mcp/out/
 rosalina-mcp/host/build/
 rosalina-mcp/host/build-san/
 rosalina-mcp/tools-win/
+
+# R14: recipes with game steps stay local (tools/r14_recipes.py)
+recipes/local/

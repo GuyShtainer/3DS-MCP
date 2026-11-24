@@ -1,7 +1,7 @@
 """C10: only reviewed code goes to the console (KIT-PLAN R10). The build-record check and the scan of the ELF.
 
 ``load_record`` and ``check_tracked`` (R10.1) prove the binary was built from a clean, committed tree of a manifest project:
-the project's build wrote ``<repo>/build-record.json`` (``{commit, dirty, build_id, sha256, elf}``), ``git`` knows the commit
+the project's build wrote ``<repo>/build-record.json`` (``{commit, dirty, build_id, sha256, elf}``, and ``elf_sha256`` for the debugger), ``git`` knows the commit
 and a branch holds it. ``vet`` then (R10.2) checks the binary's SHA-256 equals the record's, that the ELF the record names
 carries the recorded build id, and scans that ELF. ``scan_elf`` lists a fixed set of hits: service names (NUL-terminated
 strings in the data sections), ``svc`` instructions of four kernel calls (ARM and Thumb encodings in executable sections),
@@ -65,6 +65,7 @@ class BuildRecord:
     build_id: str
     sha256: str
     elf: str
+    elf_sha256: str | None = None  # S2: the ELF's own SHA-256; the debugger's ``vetted`` view needs it (``sha256`` is the output file's)
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,10 @@ def load_record(repo: Path) -> BuildRecord:
         raise Untracked(f"{RECORD_NAME}: sha256 is not 64 lower-case hex digits")
     if not (isinstance(elf, str) and 1 <= len(elf) <= 256 and "\0" not in elf):
         raise Untracked(f"{RECORD_NAME}: elf is missing")
-    return BuildRecord(commit, dirty, build_id, sha, elf)
+    elf_sha = doc.get("elf_sha256")
+    if elf_sha is not None and not (isinstance(elf_sha, str) and _SHA256.fullmatch(elf_sha)):
+        raise Untracked(f"{RECORD_NAME}: elf_sha256 is not 64 lower-case hex digits")
+    return BuildRecord(commit, dirty, build_id, sha, elf, elf_sha)
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:

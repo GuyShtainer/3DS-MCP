@@ -28,6 +28,7 @@ SHN_UNDEF = 0
 SHN_LORESERVE = 0xFF00
 SHN_ABS = 0xFFF1
 SHF_ALLOC = 2
+SHF_EXECINSTR = 4
 _EHDR = struct.Struct("<16sHHIIIIIHHHHHH")  # 52 bytes
 _SHDR = struct.Struct("<IIIIIIIIII")  # 40 bytes
 _SYM = struct.Struct("<IIIBBH")  # 16 bytes
@@ -94,6 +95,10 @@ class ElfSymbols:
             raise ElfError(f"symbol {name!r} lies outside its section")
         begin = section.offset + start
         return self._data[begin : begin + length]
+
+    def executable_ranges(self) -> list[tuple[int, int]]:
+        """The ``[start, end)`` address range of every allocated section flagged ``SHF_EXECINSTR`` (``.text`` and its kin)."""
+        return [(sec.addr, sec.addr + sec.size) for sec in self._sections if sec.flags & SHF_ALLOC and sec.flags & SHF_EXECINSTR and sec.size]
 
     def text(self, name: str) -> str:
         """Return the NUL-terminated ASCII string held by symbol ``name`` (1 to 64 characters)."""

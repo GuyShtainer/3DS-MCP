@@ -152,3 +152,17 @@ async def test_a_log_that_cannot_be_written_turns_yes_into_no():
 
 def test_title_install_scan_is_off_by_default():
     assert scan.C10_ON_TITLE_INSTALL is False
+
+
+def test_elf_sha256_is_optional_and_checked_when_present(tmp_path):
+    """S2: the record may carry the ELF's own SHA-256 (the debugger's vetted view needs it); a malformed one is untracked."""
+    make_repo(tmp_path)
+    assert scan.load_record(tmp_path).elf_sha256 is None
+    doc = json.loads((tmp_path / "build-record.json").read_text())
+    doc["elf_sha256"] = hashlib.sha256(elf()).hexdigest()
+    (tmp_path / "build-record.json").write_text(json.dumps(doc))
+    assert scan.load_record(tmp_path).elf_sha256 == doc["elf_sha256"]
+    doc["elf_sha256"] = "XYZ"
+    (tmp_path / "build-record.json").write_text(json.dumps(doc))
+    with pytest.raises(scan.Untracked):
+        scan.load_record(tmp_path)

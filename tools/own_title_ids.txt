@@ -1,0 +1,5 @@
+# Title ids of our own titles (R14 (c), (d), (f) of tools/public_check.sh). One 16-hex id per line; "#" comments.
+# A fixture, manifest or recipe that names any other title id is game data and fails the public check.
+# The local-only app's id is never listed here.
+000400000F3DE700  # the test app (threeds_mcp/testapp.py)
+000400000F3DBA00  # the public 3DGBA example manifest (docs/phase2/3dgba-manifest.example.toml)

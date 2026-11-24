@@ -28,7 +28,8 @@ from threeds_mcp.screens.image import ImageError, decode_png
 
 SOURCES = ("auto", "shots", "stream", "probe")
 SECONDS_MIN, SECONDS_MAX = 2, 120
-BUDGET_EXTRA_S = 30.0  # the tool's budget is seconds + 30 (the interrupt, the reads, the continue)
+BUDGET_EXTRA_S = 30.0  # the tool's budget is seconds + 30 (the interrupt, the reads, the continue), plus two shot deadlines for ``auto`` and ``shots``
+SHOT_SOURCES = ("auto", "shots")  # the sources that may take screenshots
 SNAPSHOT_RESERVE_S = 20.0  # the interrupt is sent only with this much of the call's deadline left (B1)
 
 
@@ -59,6 +60,7 @@ class HangDeps:
     stream_frame: Callable[[Any], Awaitable[bytes]] | None = None
     noise: Callable[[], float | None] = lambda: None
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep
+    shot_deadline_s: Callable[[], float] = lambda: 0.0  # the screenshot service's deadline now (``Screens.shot_budget``); two of them join the budget of a shot source
 
 
 @dataclass

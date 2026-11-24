@@ -78,6 +78,7 @@ class FakeRspStub:
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
         self.memory: dict[int, bytes] = {}
         self.stall_m = False
+        self.interrupt_delay_s = 0.0  # seconds before the stop reply to a bare \x03 (a slow Luma)
         self.hg_reply: bytes | None = None  # the answer to Hg/Hc (None: OK)
         self.short_reads = False  # a read that runs past the end of its memory block answers the bytes that exist (Luma mem.c:166-187)
         self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
@@ -102,6 +103,18 @@ class FakeRspStub:
         self.selected = False  # W0: a process is selected in Rosalina (Process list -> Debug): attached at accept, "?" -> T05
         self.violations: list[str] = []  # selected mode: every packet that followed the "?"
         self.status_raw: list[bytes] | None = None  # send these raw chunks instead of a framed reply to "?"
+        self.regions_text: str | None = None  # the getmemregions answer, Luma's ``%08lx - %08lx %s %s`` lines (None: not answered)
+        self.regions_cut = False  # cut the answer at 477 bytes as Luma does
+        self.breakpoints: dict[int, int] = {}  # address -> size, every Z0/Z1 (Luma's own cap is 64, include/gdb.h:24)
+        self.hw_watch: list[tuple[int, int, int]] = []  # the hardware slots (kind, address, size), shared by every debug handle
+        self.ctx_watch: list[tuple[int, int, int]] = []  # this debug handle's own array, shifted down on a removal (watchpoints.c:127-137)
+        self.watch_cap = 2  # Luma's hardware slots (gdb/watchpoints.c:34); the Mac allows one (R3)
+        self.foreign_watch = False  # a developer's own debugger holds the slots: every Z2-Z4 answers -EBUSY
+        self.text_blocks: dict[int, bytes] = {}  # the app's code, served by ``m`` before ``memory`` (K6: n3ds_break reads the original bytes)
+        self.pc: int | None = None  # where the app is stopped (set by push_break / push_fault); ``c`` re-hits a set Z0 there, as Luma does
+        self.run_path: list[int | str] | None = None  # scripted run: addresses the PC walks on ``c``; "fault" ends it with a fault stop
+        self.refuse_z_at: set[int] = set()  # a ``z0`` at these addresses answers E01 and keeps the point (a cleanup that fails)
+        self.c_replies: list[bytes] = []  # answers to the next ``c`` packets, in order (an E01, another thread's stop ...); then the model
         self.attached: StubProcess | None = None
         self._attached_by: anyio.abc.ByteStream | None = None
         self.port = 0
@@ -146,6 +159,7 @@ class FakeRspStub:
     async def push_fault(self, signal: int = 0x0B, *, pc: int = 0x100010, sp: int = 0x200000, pid: int = 0) -> None:
         """Send a fault stop reply in Luma's shape (debug.c:335-359): ``T<sig>thread:p<pid>.<tid>;core:0;`` and the registers."""
         pid = pid or (self.attached.pid if self.attached else 1)
+        self.pc = pc
         word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731 - Luma prints the byte-swapped word
         regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(pc)};19:{word(0x60000010)};"
         await self._streams[-1].send(frame(f"T{signal:02x}thread:p{pid:x}.{pid:x};core:0;{regs}".encode()))
@@ -244,6 +258,8 @@ class FakeRspStub:
                     self.received_heads.append("\x03")
                     self.event("interrupt")
                     held_pid = held.pid if held is not None else 1
+                    if self.interrupt_delay_s:
+                        await anyio.sleep(self.interrupt_delay_s)
                     await stream.send(frame(self.interrupt_reply or b"T02thread:p%x.%x;" % (held_pid, held_pid)))
                     continue
                 if buf[:1] == b"+":  # net.c:194-213
@@ -329,13 +345,14 @@ class FakeRspStub:
             return (self.vrun_reply if self.vrun_reply is not None else b"T05thread:p%x.%x;" % (target.pid, target.pid)), target
         if payload == b"c":
             self.event("continue")
-            return None, held
+            return self._continue(held), held
         if payload == b"D" or payload.startswith(b"D;"):
             if id(stream) in self._multiprocess:  # debug.c:155-165
                 if not payload.startswith(b"D;"):
                     return b"E8a", held  # EILSEQ: a bare D is refused and NOTHING is detached
                 if held is not None and int(payload[2:].decode(), 16) != held.pid:  # (a scripted vRun may leave no held process)
                     return b"E01", held  # EPERM
+            self._detach_points()
             self.attached = None
             self.event("detach")
             return b"OK", None
@@ -368,7 +385,88 @@ class FakeRspStub:
             return b"E0e", held  # gdb.c:156-157 a detach clears ctx->debug; mem.c:179-181 no handle -> E0e (EFAULT) (R4-B1)
         if payload.startswith(b"m"):
             return await self._memory(stream, payload), held
+        if payload[:1] in (b"Z", b"z"):
+            return self._point(payload), held
+        if payload == b"vCont?":
+            return b"vCont;c;C", held  # verbose.c:56-59: the pinned Luma has no single step
+        if payload.startswith(b"vCont;") and payload not in (b"vCont;c", b"vCont;C"):
+            self.event("vcont_refused")
+            return b"E01", held  # debug.c:272-273: EPERM to anything but c and C
+        if payload == b"qRcmd,6765746d656d726567696f6e73":
+            if self.regions_text is None:
+                return b"", held
+            text = self.regions_text.encode()
+            if self.regions_cut:  # utils.c:69-113: whole lines, and it stops once the text holds 477 bytes or more
+                kept = b""
+                for line in text.splitlines(keepends=True):
+                    if len(kept) >= 477:
+                        break
+                    kept += line
+                text = kept
+            return text.hex().encode(), held
         return b"", held
+
+    # ---- breakpoints and watchpoints (Luma gdb/breakpoints.c, gdb/watchpoints.c) -------------------
+    def _point(self, payload: bytes) -> bytes:
+        """``Z``/``z`` kind 0-4. Watchpoints sit in one aligned word, at most ``watch_cap`` in hardware (a full table or a foreign
+        debugger answers -EBUSY, ``E10``). A ``z2``-``z4`` removes the first slot of this handle whatever its address: Luma's search
+        joins its tests with ``&&`` (watchpoints.c:113), so only an exact ``z`` is safe and the Mac sends only that."""
+        text = payload.decode()
+        add = text[0] == "Z"
+        kind_text, address_text, size_text = text[1:].split(",")
+        kind, address, size = int(kind_text), int(address_text, 16), int(size_text, 16)
+        self.event("Z" if add else "z")
+        if kind in (0, 1):
+            if add:
+                if len(self.breakpoints) >= 64:
+                    return b"E0c"
+                self.breakpoints[address] = size
+                return b"OK"
+            if address in self.refuse_z_at:
+                return b"E01"
+            return b"OK" if self.breakpoints.pop(address, None) is not None else b"E16"
+        if kind not in (2, 3, 4):
+            return b""
+        if add:
+            if size not in (1, 2, 4) or (address & 3) + size > 4:
+                return b"E16"
+            if self.foreign_watch or len(self.hw_watch) >= self.watch_cap:
+                return b"E10"
+            self.hw_watch.append((kind, address, size))
+            self.ctx_watch.append((kind, address, size))
+            return b"OK"
+        if not self.ctx_watch:
+            return b"E16"
+        self._remove_first_watch()
+        return b"OK"
+
+    def _remove_first_watch(self) -> None:
+        """Remove this handle's FIRST slot from hardware and shift its array down (the ``&&`` search and the shift of Luma)."""
+        slot = self.ctx_watch.pop(0)
+        if slot in self.hw_watch:
+            self.hw_watch.remove(slot)
+
+    def _detach_points(self) -> None:
+        """``GDB_DetachFromProcess``: every breakpoint is restored and removed; the watchpoint loop (gdb.c:122-127) walks ``i`` up
+        while the array shifts down, so with two set the second is never visited and stays armed in hardware until reboot."""
+        self.breakpoints.clear()
+        index = 0
+        while index < len(self.ctx_watch):
+            self._remove_first_watch()
+            index += 1
+        self.ctx_watch.clear()  # the handle's array is zeroed (gdb.c:125); the hardware slot of the missed one is not
+
+    def break_reply(self, address: int, *, pid: int = 0, sp: int = 0x200000, cpsr: int = 0x60000010, tid: int = 0) -> bytes:
+        """A breakpoint stop (``T05`` with ``swbreak:;``, Luma debug.c:546-555) at ``address``; ``cpsr`` bit 5 is the Thumb state."""
+        pid = pid or (self.attached.pid if self.attached else 1)
+        word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731
+        regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(address)};19:{word(cpsr)};"
+        return f"T05thread:p{pid:x}.{tid or pid:x};core:0;swbreak:;{regs}".encode()
+
+    async def push_break(self, address: int, *, pid: int = 0, sp: int = 0x200000, cpsr: int = 0x60000010) -> None:
+        """Send a breakpoint stop at ``address`` and note it as the app's PC."""
+        self.pc = address
+        await self._streams[-1].send(frame(self.break_reply(address, pid=pid, sp=sp, cpsr=cpsr)))
 
     def _osdata(self, payload: bytes) -> bytes:
         rest = payload.decode().partition("osdata:read:")[2]
@@ -407,8 +505,29 @@ class FakeRspStub:
             self.memory[FRAME_ADDRESS] = (int.from_bytes(word[:4], "little") + 1).to_bytes(4, "little") + word[4:]
         return answer
 
+    def _continue(self, held: StubProcess | None) -> bytes | None:
+        """The answer to ``c``: a queued reply, else the run model. From a PC that holds a set Z0 the first instruction is the trap
+        again, an immediate re-hit (the pinned Luma has no step over it); a scripted path walks on to the first set Z0 (the start
+        included) or ends in a fault; with neither the app just runs (no reply)."""
+        if self.c_replies:
+            return self.c_replies.pop(0)
+        pid = held.pid if held is not None else 1
+        if self.run_path is not None:
+            path = self.run_path
+            start = path.index(self.pc) if self.pc in path else 0
+            for entry in path[start:]:
+                if entry == "fault":
+                    return b"T0bthread:p%x.%x;core:0;" % (pid, pid)
+                if entry in self.breakpoints:
+                    self.pc = entry  # type: ignore[assignment]
+                    return self.break_reply(entry, pid=pid)  # type: ignore[arg-type]
+            return None
+        if self.pc is not None and self.pc in self.breakpoints:
+            return self.break_reply(self.pc, pid=pid)
+        return None
+
     def _read(self, address: int, length: int) -> bytes:
-        for start, blob in self.memory.items():
+        for start, blob in [*self.text_blocks.items(), *self.memory.items()]:
             if start <= address and address + length <= start + len(blob):
                 return blob[address - start : address - start + length].hex().encode()
             if self.short_reads and start <= address < start + len(blob):

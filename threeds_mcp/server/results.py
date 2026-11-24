@@ -165,6 +165,15 @@ class Reason(str, Enum):
     RUN_INCOMPARABLE = "run_incomparable"  # REFUSED: a run has no results.json, or one of another schema
     # K3: the hang check.
     HANG_NOT_CAUGHT = "hang_not_caught"  # REFUSED: the hang check needs a live catch run
+    # K14: audio out. STREAM_BUSY is MULTI-CONSOLE's value (reused here, whichever lands first); AUDIO_BUSY is shared with it.
+    AUDIO_INPUT_ABSENT = "audio_input_absent"  # REFUSED: ffmpeg lists no audio input for the capture
+    ROOM_MIC_NOT_ALLOWED = "room_mic_not_allowed"  # REFUSED: the room microphone needs Guy's yes for this run
+    AUDIO_BUSY = "audio_busy"  # REFUSED: another capture holds the Mac's audio input (audio.lock)
+    STREAM_BUSY = "stream_busy"  # REFUSED: both of the Mac's stream slots are held
+    # K6: breakpoints, watchpoints and globals.
+    BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
+    NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF
+    WATCH_LIMIT = "watch_limit"  # REFUSED: one watchpoint per console (Luma's detach leaves a second one armed)
 
 
 @dataclass(frozen=True)
