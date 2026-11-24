@@ -445,7 +445,13 @@ class Gate:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
             if self.radio is not None:  # WIRELESS-OFF.md 26.4: a console tool never meets an off that MCP asked for without a word
                 gone = await self.radio.check()
+                if self.radio.settled is not None:  # the settle sent frames to the console: they get their own transcript line (review B1)
+                    await self._record_radio_settle(call, self.radio.settled)
                 if gone is not None:
+                    if self.radio.latch_text:  # an UNKNOWN settle latches like an UNKNOWN console tool (every UNKNOWN latches)
+                        call.session = GateSession(self, spec, budget, call)
+                        await self._ensure_latched(call.session, self.radio.latch_text)
+                        return self._finish(gone, call.session)
                     return self._finish(gone)
             try:
                 try:
@@ -883,6 +889,26 @@ class Gate:
         except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
             LOG.error("transcript record failed: %r", exc)
         return result
+
+    async def _record_radio_settle(self, call: CallInfo, settle: Any) -> None:
+        """The transcript line of the frames a settle of an earlier ``wait=false`` Wi-Fi off sent (its own line, before the call's)."""
+        from threeds_mcp.run import RecordError  # noqa: PLC0415 - deferred: the run package imports this module
+
+        entry: dict[str, Any] = {
+            "tool": "radio_settle", "args": {}, "class": settle.cls, "reason": settle.code, "latch": "",
+            "call_id": f"{call.call_id}-radio", "anchor_wall": call.anchor_wall, "anchor_mono": call.anchor_mono, "sent_ms": [],
+            "lease_left_s": call.lease_left_s, "luma": "",
+        }
+        try:
+            self.console.run.record(entry)
+        except NotImplementedError:
+            return  # the transcript lane is not wired (tests with UnbuiltRun)
+        except RecordError as exc:
+            reason = f"transcript write failed: {exc}"
+            LOG.error("%s (radio settle)", reason)
+            await self._latch_outside_session(reason)
+        except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
+            LOG.error("transcript record failed: %r", exc)
 
     async def _latch_outside_session(self, reason: str) -> None:
         """Latch when no tool session is left (the transcript path): the guard, else latch-pending, else memory."""

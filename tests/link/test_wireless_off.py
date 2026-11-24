@@ -373,7 +373,9 @@ async def test_m12_an_old_console_is_refused_without_sending(rig):
 
 # ---- M13, M17, M18, M23: the record and the gate -----------------------------------------------------------------------------------
 def write(r, until, wall=None, op=None):
-    radiorecord.write_record(r.directory, Record(until, 100, (wall or until - 100), (op or bytes(16)).hex(), 5, (0, 7)))
+    """A record. By default it was written long enough ago (30 s) for the gate to try (S1 keeps it away for the first 10 s)."""
+    written = min(until - 100, time.time() - 30) if wall is None else wall
+    radiorecord.write_record(r.directory, Record(until, 100, written, (op or bytes(16)).hex(), 5, (0, 7)))
 
 
 async def test_m13_during_a_known_off_another_console_tool_is_refused_by_one_connect_only_try(rig):
@@ -406,18 +408,81 @@ async def test_m18_a_second_server_sees_the_record_and_a_past_record_is_dropped(
     assert await second.check() is None and first.record() is None  # past its end: dropped, the tool runs as normal
 
 
-async def test_m23_after_the_return_the_wait_false_op_id_is_settled_first(rig):
-    radio = FakeRadio(off_real=0.01)
-    r = rig(radio, gate_port=None)
+class Spy:
+    """Stands in for ``console.run.record``: keeps every transcript entry."""
+
+    def __init__(self) -> None:
+        self.entries: list[dict] = []
+
+    def __call__(self, entry) -> None:
+        self.entries.append(dict(entry))
+
+
+async def test_m23_an_unknown_settle_latches_and_refuses_the_tool_that_triggered_it(rig, monkeypatch):
+    radio = FakeRadio(op_state=5, off_real=0.0)  # the console cannot say what became of the off
+    r = rig(radio, wall=lambda: time.time() + 30)
+    spy = Spy()
+    monkeypatch.setattr(r.gate.console.run, "record", spy)
     assert (await r.text("n3ds_wireless_off", seconds=10, wait=False)).startswith("OK")
-    status = await r.text("n3ds_status")
-    assert "settled" in status and r.record() is None, status
+    assert r.record() is not None  # wait=false keeps it
+    text = await r.text("n3ds_preflight")
+    assert text.startswith("LATCH SET") and "latch_set" in text and "cannot say what became of the off" in text, text
+    assert r.record() is None  # settled (UNKNOWN is latched, not forgotten)
+    assert "latch_set" in await r.text("n3ds_wireless_off", seconds=10)
+    lines = [e for e in spy.entries if e["tool"] == "radio_settle"]  # the settle's frames have their own transcript line
+    assert len(lines) == 1 and lines[0]["class"] == "UNKNOWN" and lines[0]["reason"] == "op_unknown", spy.entries
 
 
-def test_an_unreadable_record_is_dropped(isolated_env):
-    (isolated_env / "radio-off.json").write_text("{not json")
-    assert radiorecord.read_record(isolated_env) is None
-    assert not (isolated_env / "radio-off.json").exists()
+async def test_m23_an_ok_settle_ends_the_record_and_n3ds_status_shows_it_once(rig, monkeypatch):
+    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    spy = Spy()
+    monkeypatch.setattr(r.gate.console.run, "record", spy)
+    assert (await r.text("n3ds_wireless_off", seconds=10, wait=False)).startswith("OK")
+    text = await r.text("n3ds_preflight")
+    assert "radio_off" not in text and "latch_set" not in text, text  # the gate let the tool run
+    assert r.record() is None and read_latch(r.directory) is None
+    assert [e["class"] for e in spy.entries if e["tool"] == "radio_settle"] == ["OK"]
+    shown = await r.text("n3ds_status")
+    assert "last_off" in shown and "ended OK" in shown, shown
+    assert "last_off" not in await r.text("n3ds_status")
+
+
+async def test_m23_a_settle_that_cannot_connect_keeps_the_record_and_refuses_with_the_off_words(rig, monkeypatch):
+    r = rig(FakeRadio(), gate_port=closed_port(), wall=lambda: time.time() + 30)
+    monkeypatch.setattr(r.gate.radio, "_connect", lambda host, port: True)  # the connect try passes, the settle's own connection does not
+    write(r, time.time() + 600)
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert text.startswith("REFUSED link_unreachable") and "until about" in text, text
+    assert r.record() is not None and read_latch(r.directory) is None
+
+
+async def test_b1_n3ds_status_sends_no_frame_and_keeps_the_record(rig):
+    radio = FakeRadio()
+    r = rig(radio, wall=lambda: time.time() + 30)
+    write(r, time.time() + 600)
+    text = await r.text("n3ds_status")
+    assert "settles the off" in text, text
+    assert radio.wire == [] and r.record() is not None  # the connect-only try, no AUTH, no STATUS, no OP_QUERY
+
+
+async def test_s1_a_connect_that_passes_within_10_s_of_the_record_is_not_a_return(rig, monkeypatch):
+    radio = FakeRadio(never_back=True)
+    radio.off_at = time.monotonic()  # the console drains its sessions: it accepts a connect and then closes it
+    r = rig(radio)
+    tries = []
+    real = r.gate.radio._connect
+    monkeypatch.setattr(r.gate.radio, "_connect", lambda h, p: tries.append(1) or real(h, p))
+    lost = []
+    monkeypatch.setattr(r.table, "mark_lost", lambda why: lost.append(why))
+    write(r, time.time() + 600, wall=time.time() - 2)
+    refused = await r.gate.radio.check()
+    assert refused is not None and "until about" in refused.text and tries == [] and lost == []  # not even a try
+    assert r.record() is not None and radio.wire == []
+    section = await r.gate.radio.status_section()
+    assert section["unreachable"] is True and tries == []
+    write(r, time.time() + 600, wall=time.time() - 30)  # past the 10 s: now the try is made (and it passes the connect, then the settle)
+    await r.gate.radio.check()
+    assert tries == [1]
 
 
 # ---- M14, M19, M20, M22 ---------------------------------------------------------------------------------------------------------------
@@ -589,3 +654,48 @@ async def test_b2_the_gates_deadline_after_the_frame_went_out_is_unknown_not_fai
     r = rig(FakeRadio())
     text = await r.text("n3ds_wireless_off", seconds=10)
     assert waited and "UNKNOWN" in text and text.startswith("LATCH SET") and not text.startswith("FAILED"), text
+
+
+# ---- the fix pass: radiorecord, S3 N4 N5 N6 -----------------------------------------------------------------------------------------------
+def test_s3_the_time_carries_the_date_when_it_is_not_today():
+    day = time.mktime((2026, 11, 24, 9, 30, 0, 0, 0, -1))
+    assert radiorecord.local_time_text(day + 3600, now=day) == "10:30"
+    assert radiorecord.local_time_text(day + 3 * 86400, now=day) == "Fri 27 Nov 09:30"
+
+
+def test_n6_the_state_folder_is_private(isolated_env):
+    target = isolated_env / "nested" / "state"
+    radiorecord.write_record(target, Record(time.time() + 100, 10, time.time(), "00" * 16, 5, (0, 7)))
+    assert (target.stat().st_mode & 0o777) == 0o700
+
+
+async def test_n4_an_unreadable_record_is_set_aside_and_the_gate_fails_closed(rig):
+    r = rig(FakeRadio())
+    (r.directory / "radio-off.json").write_text("{not json")
+    with pytest.raises(radiorecord.RecordUnreadable):
+        radiorecord.read_record(r.directory)
+    bad = r.directory / "radio-off.json.bad"
+    assert bad.exists() and not (r.directory / "radio-off.json").exists()
+    for _ in range(2):  # the refusal stays until a person deletes the file
+        refused = await r.gate.radio.check()
+        assert refused is not None and refused.text.startswith("radio_off:") and "radio-off.json.bad" in refused.text and "unreadable" in refused.text
+    assert "unreadable" in (await r.gate.radio.status_section())["wifi_off_by_mcp"]
+    bad.unlink()
+    assert await r.gate.radio.check() is None
+
+
+async def test_n5_a_record_longer_than_any_off_is_unreadable(rig):
+    r = rig(FakeRadio(), gate_port=closed_port())
+    radiorecord.write_record(r.directory, Record(time.time() + 1_209_780 + 1000, 100, time.time() - 30, "00" * 16, 5, (0, 7)))
+    refused = await r.gate.radio.check()
+    assert refused is not None and "unreadable" in refused.text and (r.directory / "radio-off.json.bad").exists()
+
+
+async def test_n5_a_clock_that_jumped_back_keeps_the_record_until_its_end(rig):
+    now = [time.time()]
+    r = rig(FakeRadio(), gate_port=closed_port(), wall=lambda: now[0])
+    written = now[0] + 3600  # written "in the future": the clock was set back afterwards
+    radiorecord.write_record(r.directory, Record(written + 220, 100, written, "00" * 16, 5, (0, 7)))
+    assert await r.gate.radio.check() is not None and r.record() is not None  # kept, not dropped as unreadable
+    now[0] = written + 221
+    assert await r.gate.radio.check() is None and r.record() is None  # gone at its end

@@ -5,8 +5,9 @@ seconds). Every session and a restarted server read it. It holds the times, the 
 read before the call, and nothing else: no address, no name of the console.
 
 ``RadioGate`` is the one place that uses it: before a console tool runs (and in ``n3ds_status``), one connect-only try (a TCP
-connect and nothing sent, so AUTH is never reached and the try is safe to abandon) says whether the console is back. It passes
-and the record ends (a hand-on early end gives the console back at once); it fails and the tool is refused with the time.
+connect and nothing sent, so AUTH is never reached and the try is safe to abandon) says whether the console is back. It fails and the
+tool is refused with the time. It passes: ``n3ds_status`` stops there and keeps the record; the gate (under the machine lock) settles
+the off by its op id, then ends the record (WO-3 fix pass, review B1). Within 10 s of the record nobody tries (the console still drains).
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ from threeds_mcp.server.results import Reason, ToolResult, refused
 
 LOG = logging.getLogger(__name__)
 RECORD_FILE = "radio-off.json"
+BAD_SUFFIX = ".bad"
+LONGEST_OFF_S = 1_209_600 + 120 + 60  # the plan's longest off, its return window, and a margin: no record lasts longer (N5)
+CLOCK_BACK_S = 60.0  # a record written this far ahead of the clock means the clock jumped back
 
 
 @dataclass(frozen=True)
@@ -48,7 +52,7 @@ def _path(directory: Path) -> Path:
 
 def write_record(directory: Path, record: Record) -> None:
     """Write the record atomically (a temp file and a rename, as ``latchfiles.write_pending`` does)."""
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = _path(directory)
     temp = directory / (RECORD_FILE + ".tmp")
     body = {"until": record.until, "asked_s": record.asked_s, "written": record.written, "op_id": record.op_id,
@@ -57,19 +61,39 @@ def write_record(directory: Path, record: Record) -> None:
     os.replace(temp, target)
 
 
+class RecordUnreadable(Exception):
+    """The record exists and cannot be trusted: it was renamed to ``radio-off.json.bad`` and the gate fails closed (N4)."""
+
+    def __init__(self, bad: Path, why: str) -> None:
+        super().__init__(why)
+        self.bad = bad
+
+
+def bad_path(directory: Path) -> Path:
+    return directory / (RECORD_FILE + BAD_SUFFIX)
+
+
 def read_record(directory: Path) -> Record | None:
-    """The record, or None when there is none or it cannot be read (a record that cannot be read says nothing about the console)."""
+    """The record, or None when there is none. A record that cannot be read, or that lasts longer than any off can (N5), is renamed to
+    ``radio-off.json.bad`` and ``RecordUnreadable`` is raised: it may be an off nobody knows the end of, so it is never forgotten."""
     try:
         raw = json.loads(_path(directory).read_text(encoding="utf-8"))
         pre = raw["pre"]
-        return Record(float(raw["until"]), int(raw["asked_s"]), float(raw["written"]), str(raw["op_id"]), int(raw["boot"]),
-                      (None if pre[0] is None else int(pre[0]), None if pre[1] is None else int(pre[1])))
+        record = Record(float(raw["until"]), int(raw["asked_s"]), float(raw["written"]), str(raw["op_id"]), int(raw["boot"]),
+                        (None if pre[0] is None else int(pre[0]), None if pre[1] is None else int(pre[1])))
+        if not 0 <= record.until - record.written <= LONGEST_OFF_S:
+            raise ValueError("the record lasts longer than any off can")
+        return record
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
-        LOG.warning("the radio-off record cannot be read; it is dropped")
-        delete_record(directory)
-        return None
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        LOG.warning("the radio-off record cannot be read; it is set aside as %s", bad_path(directory).name)
+        bad = bad_path(directory)
+        try:
+            os.replace(_path(directory), bad)
+        except OSError as rename_exc:
+            LOG.warning("the radio-off record could not be set aside: %s", rename_exc)
+        raise RecordUnreadable(bad, str(exc)) from exc
 
 
 def delete_record(directory: Path) -> None:
@@ -91,9 +115,14 @@ def connect_only(host: str, port: int, timeout_s: float = link.CONNECT_TIMEOUT_S
         return False
 
 
-def local_time_text(epoch: float) -> str:
-    """The clock time ``epoch`` falls on, as the person at the Mac reads it ("14:05")."""
-    return time.strftime("%H:%M", time.localtime(epoch))
+def local_time_text(epoch: float, now: float | None = None) -> str:
+    """The clock time ``epoch`` falls on, as the person at the Mac reads it ("14:05"); with the weekday and date ("Thu 26 Nov 14:05")
+    when it is not today (an off lasts up to 14 days)."""
+    when = time.localtime(epoch)
+    today = time.localtime(time.time() if now is None else now)
+    if (when.tm_year, when.tm_yday) == (today.tm_year, today.tm_yday):
+        return time.strftime("%H:%M", when)
+    return time.strftime("%a %d %b %H:%M", when)
 
 
 def off_words(until: float) -> str:
@@ -101,27 +130,53 @@ def off_words(until: float) -> str:
             "someone at the console turns Wi-Fi on")
 
 
+def unreadable_words(bad: Path) -> str:
+    return (f"the off-until record is unreadable (set aside as {bad}); the console may be off the air. Delete that file after checking "
+            "the console")
+
+
+@dataclass(frozen=True)
+class Settle:
+    """How a ``wait=false`` off was settled by its op id: ``cls`` OK, FAILED or UNKNOWN, or ``no_connect`` (nothing was asked)."""
+
+    cls: str
+    code: str
+    text: str
+    data: dict[str, Any]
+    status: Any = None  # the STATUS read, for ``radio_last``
+
+
 class RadioGate:
     """The record's reader for the gate and ``n3ds_status``. ``target`` returns the ``LinkTarget`` (or None); ``on_back`` runs when a
-    try passes (the route table detects again); ``wall`` is the Mac wall clock (a test sets it)."""
+    settled record ends (the route table detects again); ``wall`` is the Mac wall clock (a test sets it). ``settle`` asks the console how
+    the off of a record ended (frames: it runs only from ``check``, which the gate calls under the machine lock). After ``check`` the gate
+    reads ``settled`` (for a transcript line) and ``latch_text`` (set for an UNKNOWN settle: the gate latches with it)."""
 
     def __init__(self, directory: Callable[[], Path], target: Callable[[], Any], on_back: Callable[[str], None],
                  *, wall: Callable[[], float] = time.time, connect: Callable[[str, int], bool] = connect_only,
-                 settle: Callable[[Record, Any], Any] | None = None) -> None:
+                 settle: Callable[[Record, Any], Settle | None] | None = None,
+                 note_status: Callable[[Any], None] | None = None) -> None:
         self._directory = directory
         self._target = target
         self._on_back = on_back
         self._wall = wall
         self._connect = connect
-        self._settle = settle  # (record, target) -> dict for n3ds_status: the op id settled, or None
+        self._settle = settle
+        self._note_status = note_status
+        self.settled: Settle | None = None
+        self.latch_text: str | None = None
+        self.last_words: str | None = None  # the words of the last OK or FAILED settle, shown once by ``n3ds_status``
 
     def _live(self) -> tuple[Record, Any] | None:
-        """The record while it is in force and a target exists; a record past its end is deleted."""
+        """The record while it is in force and a target exists; a record past its end is deleted. ``RecordUnreadable`` for a bad one.
+        The end is ``until``, and never later than ``written + LONGEST_OFF_S`` (a clock that jumped back keeps it that long, no longer)."""
         directory = self._directory()
+        if bad_path(directory).exists():
+            raise RecordUnreadable(bad_path(directory), "set aside earlier")
         record = read_record(directory)
         if record is None:
             return None
-        if self._wall() >= record.until:
+        if self._wall() >= min(record.until, record.written + LONGEST_OFF_S):
             delete_record(directory)
             return None
         target = self._target()
@@ -130,50 +185,75 @@ class RadioGate:
     async def _back(self, target: Any) -> bool:
         return await anyio.to_thread.run_sync(self._connect, target.host, target.port)
 
-    async def check(self) -> ToolResult | None:
-        """For a console tool, before it runs: None to go on, or the REFUSED result. A pass ends the record and detects again."""
-        live = self._live()
-        if live is None:
-            return None
-        record, target = live
-        if await self._back(target):
-            delete_record(self._directory())
-            self._on_back("the console answered again before the end of its Wi-Fi off")
-            return None
-        return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
+    def _too_soon(self, record: Record) -> bool:
+        """The console still drains its sessions for a while after its OK: a connect that passes then is not a return (S1)."""
+        return self._wall() < record.written + link.RADIO_FIRST_TRY_S
 
-    async def status_section(self) -> dict[str, Any]:
-        """For ``n3ds_status``: ``{}`` with no record in force; the try fails: the "unreachable" words and the time; the try passes:
-        the op id settled first (a ``wait=false`` off), then the record ends."""
-        live = self._live()
+    async def check(self) -> ToolResult | None:
+        """For a console tool, before it runs, under the machine lock: None to go on, or the REFUSED result. A pass settles the off by its
+        op id, ends the record and detects again; an UNKNOWN settle sets ``latch_text`` and refuses ``latch_set`` with its words."""
+        self.settled = None
+        self.latch_text = None
+        try:
+            live = self._live()
+        except RecordUnreadable as exc:
+            return refused(Reason.LINK_UNREACHABLE, f"radio_off: {unreadable_words(exc.bad)}")
         if live is None:
-            return {}
+            return None
         record, target = live
-        if not await self._back(target):
-            return {"wifi_off_by_mcp": f"Wi-Fi off by MCP until about {local_time_text(record.until)}", "unreachable": True,
-                    "until": local_time_text(record.until)}
-        section: dict[str, Any] = {"wifi_off_by_mcp": "ended: the console answered again", "unreachable": False}
-        if self._settle is not None:
-            settled = await anyio.to_thread.run_sync(self._settle, record, target)
-            if settled:
-                section["settled"] = settled
+        if self._too_soon(record) or not await self._back(target):
+            return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
+        settle = None if self._settle is None else await anyio.to_thread.run_sync(self._settle, record, target)
+        if settle is not None and settle.cls == "no_connect":  # the console answered the connect and not the settle: the off stays known
+            return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
         delete_record(self._directory())
         self._on_back("the console answered again before the end of its Wi-Fi off")
-        return section
+        if settle is None:
+            return None
+        self.settled = settle
+        if self._note_status is not None and settle.status is not None:
+            self._note_status(settle.status)
+        if settle.cls == "UNKNOWN":
+            self.latch_text = f"the Wi-Fi off of an earlier call could not be settled: {settle.text}"
+            return refused(Reason.LATCH_SET, f"radio_off: {settle.text}")
+        self.last_words = f"the earlier Wi-Fi off ended {settle.cls}: {settle.text}" if settle.text else f"the earlier Wi-Fi off ended {settle.cls}"
+        return None
+
+    async def status_section(self) -> dict[str, Any]:
+        """For ``n3ds_status``: no frame is sent, only the connect-only try. ``{}`` with no record in force; the try fails (or it is within
+        10 s of the record): the "unreachable" words and the time; the try passes: the record is kept and the next console tool settles it."""
+        out: dict[str, Any] = {}
+        if self.last_words:
+            out["last_off"] = self.last_words
+            self.last_words = None
+        try:
+            live = self._live()
+        except RecordUnreadable as exc:
+            return {**out, "wifi_off_by_mcp": unreadable_words(exc.bad), "unreachable": True}
+        if live is None:
+            return out
+        record, target = live
+        if self._too_soon(record) or not await self._back(target):
+            return {**out, "wifi_off_by_mcp": f"Wi-Fi off by MCP until about {local_time_text(record.until)}", "unreachable": True,
+                    "until": local_time_text(record.until)}
+        return {**out, "wifi_off_by_mcp": "the console answers again; the next console tool settles the off (n3ds_preflight does)",
+                "unreachable": False}
 
 
-def settle_record(record: Record, target: Any, factory: Callable[[Any], Any]) -> dict[str, Any] | None:
+def settle_record(record: Record, target: Any, factory: Callable[[Any], Any]) -> Settle:
     """Ask the console how the off of ``record`` ended (a ``wait=false`` off: nobody waited for it) and class it as the tool would.
-    Blocking: run it in a worker thread."""
+    Blocking: run it in a worker thread, under the machine lock."""
     from threeds_mcp.server import radioreport  # noqa: PLC0415
 
     asked = radioreport.Asked(record.asked_s, bytes.fromhex(record.op_id), record.boot, record.pre[0], record.pre[1], None)
     with factory(target) as lk:
         got = lk.radio_ask(asked.op_id, record.boot, 20.0)
     if got.kind is not link.ResultKind.OK or not isinstance(got.value, link.RadioFacts):
-        return {"class": "UNKNOWN", "text": "the off's outcome could not be read: " + (got.message or got.code)}
+        if got.code == "no_connect":
+            return Settle("no_connect", got.code, got.message or got.code, {})
+        return Settle("UNKNOWN", "no_return", "the off's outcome could not be read: " + (got.message or got.code), {})
     verdict = radioreport.classify(asked, got.value)
-    return {"class": verdict.cls, "code": verdict.code, "text": verdict.text, **verdict.data}
+    return Settle(verdict.cls, verdict.code, verdict.text, dict(verdict.data), got.value.status)
 
 
 def build_radio_gate(routes: Any, directory: Callable[[], Path], *, target: Callable[[], Any] | None = None,
@@ -190,4 +270,5 @@ def build_radio_gate(routes: Any, directory: Callable[[], Path], *, target: Call
         except Exception:  # noqa: BLE001 - an unreadable config means no record can be tried
             return None
 
-    return RadioGate(directory, safe_target, routes.mark_lost, wall=wall, settle=lambda record, tgt: settle_record(record, tgt, make))
+    return RadioGate(directory, safe_target, routes.mark_lost, wall=wall, settle=lambda record, tgt: settle_record(record, tgt, make),
+                     note_status=routes.note_status)
