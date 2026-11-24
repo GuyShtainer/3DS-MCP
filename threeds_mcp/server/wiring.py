@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import anyio.lowlevel
+
 from threeds_mcp.appprobe.hush import HushWindows
 from threeds_mcp.appprobe.service import ProbeService
 from threeds_mcp.appprobe.tools import build_probe_tools
@@ -52,6 +54,8 @@ from threeds_mcp.files.records import run_record_reader
 from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
+from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.hbtools import build_hb_tools
@@ -70,7 +74,7 @@ from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
-from threeds_mcp.server.radiorecord import build_radio_gate
+from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import ToolSpec
@@ -100,6 +104,9 @@ class Wiring:
     client: GdbClient | None = None
     memory: MemoryTransport | None = None
     arm_link: ArmLink | None = None  # the link's ARM for the gate (M5-1); None for an inert console
+    arming: Any = None  # the one LaunchArming (KIT-PLAN R1.11): every launch and every DISARM goes through it
+    runner: LinkRunner | None = None  # its links carry the catch session's STATUS observer (S5, N8)
+    symbolize: Any = None  # the catch's frame-hook provider (S4): process name -> hook
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
@@ -118,12 +125,26 @@ class Wiring:
 
         client, watch = self.client, self.link
 
+        arming, runner, run = self.arming, self.runner, getattr(self.console, "run", None)
+        if arming is not None:
+            arming.load_owed(gate.owed_arm_bits.get(gate.console_id, 0))  # a killed server's arm: the first end after the clear pays it
+
         def hooks(session: Any) -> list[Callable[[], None]]:
-            return [watch.subscribe(session.on_link_lost)]
+            removers = [watch.subscribe(session.on_link_lost)]
+            if runner is not None:  # N8: the link calls from a worker thread; the callback hops to this loop
+                removers.append(runner.add_status_observer(session.status_observer(anyio.lowlevel.current_token())))
+            return removers
+
+        def run_dir() -> Path | None:
+            info = run.current() if run is not None else None
+            return Path(info.folder) if info is not None else None
 
         client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(_cid, reason, text),
-                                         console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks,
-                                         record_dir=gate.directory))  # fmt: skip
+                                         console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks, run_dir=run_dir,
+                                         record_dir=gate.directory,
+                                         symbolize=self.symbolize,
+                                         mark_owed=arming.mark_owed if arming is not None else None,
+                                         armed_bits=arming.bits if arming is not None else None))  # fmt: skip
         gate.set_catch_probe(lambda: (live := client.catch_session) is not None and live.ended is None)  # R1.5: the lock is kept while a session is live
 
     def start_catch(self, spawn: Callable[..., object]) -> None:
@@ -182,6 +203,18 @@ class Wiring:
                 LOG.exception("status section failed")
                 data.setdefault("status_errors", []).append(f"{type(exc).__name__}: {exc}")
         return data
+
+
+def _catch_status(client: GdbClient, arming: Any) -> dict[str, Any]:
+    """``n3ds_status``'s catch section: the session's line (running since / STOPPED on / ended) and a debugger the link left on."""
+    session = client.catch_session
+    data: dict[str, Any] = {}
+    if session is not None:
+        data["catch"] = session.status_line()
+    note = arming.describe()
+    if note is not None:
+        data["catch_arming"] = note
+    return data
 
 
 class _GdbProcesses:
@@ -306,9 +339,21 @@ def build_wiring(
     probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
     wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
     stream_hub = StreamHub(default_link_target)
+    inputs = input_specs()
+    sequence = next(spec for spec in inputs if spec.name == "n3ds_sequence")
+
+    async def play(session: Any, steps: list[dict[str, Any]]) -> Any:
+        return await sequence.fn(session, steps=steps)  # n3ds_catch_attach's start action: the same script n3ds_sequence plays
+
+    link_hooks = build_link_hooks(runner)
+    arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
+    wiring.arming, wiring.runner = arming, runner
+    wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
+    wiring.extras.append(lambda: _catch_status(client, arming))
     wiring.specs = [
-        *input_specs(),
-        *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=build_link_hooks(runner)),
+        *inputs,
+        *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
+                        radio_off=lambda: off_in_force(where)),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
@@ -319,7 +364,7 @@ def build_wiring(
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
         *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
-        *build_link_tools(routes, radio_directory=lambda: where),
+        *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]

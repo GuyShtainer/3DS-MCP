@@ -61,6 +61,16 @@ def write_record(directory: Path, record: Record) -> None:
     os.replace(temp, target)
 
 
+def off_in_force(directory: Path, wall: Callable[[], float] = time.time) -> bool:
+    """True while an off-until record is in force (R1.8). A record that cannot be read counts as in force: it may be an off nobody
+    knows the end of. Reads only; ``RadioGate`` is the one that deletes a record past its end."""
+    try:
+        record = read_record(directory)
+    except RecordUnreadable:
+        return True
+    return record is not None and wall() < min(record.until, record.written + LONGEST_OFF_S)
+
+
 class RecordUnreadable(Exception):
     """The record exists and cannot be trusted: it was renamed to ``radio-off.json.bad`` and the gate fails closed (N4)."""
 

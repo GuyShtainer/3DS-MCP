@@ -30,6 +30,15 @@ class Func:
 
 
 @dataclass(frozen=True)
+class Frame:
+    """One FDE for a GCC-style ``push {fp, lr}`` function: from ``start+after`` the CFA is sp+8, fp saved at CFA-8, lr at CFA-4."""
+
+    start: int
+    size: int
+    after: int = 4
+
+
+@dataclass(frozen=True)
 class Obj:
     name: str
     addr: int
@@ -78,9 +87,23 @@ def line_program(rows: list[tuple[int, int]], end_addr: int, file_name: str = "k
     return struct.pack("<I", len(body)) + body
 
 
+def debug_frame(frames: list[Frame]) -> bytes:
+    """A ``.debug_frame``: one version-1 CIE (CFA = sp+0 on entry) and one FDE per ``Frame``."""
+    cie_body = struct.pack("<IB", 0xFFFFFFFF, 1) + b"\x00" + _uleb(1) + _sleb(-4) + bytes([14]) + b"\x0c\x0d\x00"  # def_cfa r13, 0
+    cie_body += b"\x00" * (-(len(cie_body)) % 4)
+    out = struct.pack("<I", len(cie_body)) + cie_body
+    for fr in frames:
+        body = struct.pack("<III", 0, fr.start, fr.size)
+        body += bytes([0x40 | fr.after, 0x0E, 8, 0x80 | 11, 2, 0x80 | 14, 1])  # advance_loc, def_cfa_offset 8, offset fp, offset lr
+        body += b"\x00" * (-(len(body)) % 4)
+        out += struct.pack("<I", len(body)) + body
+    return out
+
+
 def build_elf(*, text: bytes = b"\x00" * 64, funcs: list[Func] | None = None, objects: list[Obj] | None = None,
               build_id: str | None = "kit-build-1", rodata: bytes = b"", lines: list[tuple[int, int]] | None = None,
-              line_file: str = "kitmain.c", padding: int = 0) -> bytes:
+              line_file: str = "kitmain.c", padding: int = 0,
+              frames: list[Frame] | None = None) -> bytes:
     """Return the bytes of a small ARM ELF. ``padding`` appends that many zero bytes (for the size-cap tests)."""
     funcs = list(funcs or [])
     objects = list(objects or [])
@@ -92,12 +115,14 @@ def build_elf(*, text: bytes = b"\x00" * 64, funcs: list[Func] | None = None, ob
         objects.append(Obj("g_build_id", DATA_ADDR, len(data)))
     sections.append((".data", 1, SHF_ALLOC | SHF_WRITE, DATA_ADDR, data or b"\x00" * 4))
     sections.append((".rodata", 1, SHF_ALLOC, RODATA_ADDR, rodata or b"\x00" * 4))
-    if lines:
-        end = TEXT_ADDR + len(text)
+    if lines or frames:
         info_body = struct.pack("<HIB", 2, 0, 4) + b"\x01" + struct.pack("<I", 0) + line_file.encode() + b"\x00"
         sections.append((".debug_info", 1, 0, 0, struct.pack("<I", len(info_body)) + info_body))
         sections.append((".debug_abbrev", 1, 0, 0, b"\x01\x11\x00\x10\x06\x03\x08\x00\x00\x00"))
-        sections.append((".debug_line", 1, 0, 0, line_program(lines, end, line_file)))
+        if lines:
+            sections.append((".debug_line", 1, 0, 0, line_program(lines, TEXT_ADDR + len(text), line_file)))
+        if frames:
+            sections.append((".debug_frame", 1, 0, 0, debug_frame(frames)))
     index_of = {name: i + 1 for i, (name, *_rest) in enumerate(sections)}
     strtab = bytearray(b"\x00")
     symtab = bytearray(b"\x00" * 16)

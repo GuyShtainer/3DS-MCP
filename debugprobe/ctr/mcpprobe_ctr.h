@@ -25,4 +25,8 @@ void mcpprobe_v2_ctr_frame_end(void);
 void mcpprobe_v2_ctr_exit(void);
 void mcpprobe_v2_ctr_watch(void);
 
+/* mcpprobe_stdout.c: stdout and stderr through svcOutputDebugString (MCPPROBE_STDOUT); no-ops when it is 0 */
+void mcpprobe_stdout_install(void);
+void mcpprobe_stdout_flush(void);
+
 #endif

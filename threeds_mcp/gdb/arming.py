@@ -1,0 +1,134 @@
+"""One owner of the link's debugger arming for every launch (KIT-PLAN R1.11).
+
+``armed_by_link`` used to be a local set of ``build_gdb_tools``. It lives here now, built once in the wiring and handed to every
+place that starts or ends a debugged app: ``n3ds_launch``, ``n3ds_kill``, ``n3ds_catch_attach``, ``n3ds_catch_end`` and, later, the
+kit app client (K10), K4b's homebrew start, K11, K12 and the recipe runner (K7). No other module calls ``LinkHooks.arm`` or ``disarm``
+(``tests/test_launch_arming.py::test_no_arm_call_outside_arming`` greps the package).
+
+* ``launch`` / ``attach``: arm the debugger through the link when it is off, record the arm, then call the client.
+* ``owe_disarm``: send the one DISARM the arm owes (one per arm; a second call is a no-op).
+* ``mark_owed`` (N4): a lost session only MARKS the DISARM owed; it never sends it, because the console may sit at Luma's crash screen.
+* ``bits`` / ``load_owed`` (R1.13): the owed arm survives a killed server in the catch record; the restarted server loads it here.
+
+State changes run under one ``anyio.Lock``. ``mark_owed`` is synchronous (the session calls it from ``_mark_lost`` before any await) and
+only touches two sets, which no other task can interleave with inside one synchronous call.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
+
+import anyio
+
+from threeds_mcp.testapp import TEST_APP_NAME
+
+if TYPE_CHECKING:
+    from threeds_mcp.gdb.client import GdbClient
+    from threeds_mcp.gdb.tools import LinkHooks
+    from threeds_mcp.server.facade import Manifest, ProcessInfo
+    from threeds_mcp.server.gate import GateSession
+
+ARMED_BIT = 1  # the one bit the catch record keeps: "the link armed the debugger and owes a DISARM"
+
+
+class LaunchArming:
+    """See the module docstring. ``hooks`` is None for a server without the link: nothing is armed or disarmed then."""
+
+    def __init__(self, client: GdbClient, hooks: LinkHooks | None = None) -> None:
+        self._client = client
+        self._hooks = hooks
+        self._lock = anyio.Lock()
+        self._armed: set[str] = set()  # manifest names whose debugger the LINK started (state 1)
+        self._owed: set[str] = set()  # the subset a lost session marked (its DISARM was not sent)
+        self._orphan = False  # a killed server's record said a DISARM was owed (load_owed)
+        self.disarms_sent = 0
+
+    # -- state ------------------------------------------------------------------------------------------------------------
+    @property
+    def hooks(self) -> LinkHooks | None:
+        return self._hooks
+
+    @property
+    def armed(self) -> frozenset[str]:
+        return frozenset(self._armed)
+
+    @property
+    def left_on(self) -> bool:
+        """True while the link-armed debugger is left on with a DISARM owed (``n3ds_status`` says so)."""
+        return bool(self._owed) or self._orphan
+
+    def bits(self) -> int:
+        """The bits the catch record stores (R1.13): ``ARMED_BIT`` while any arm of ours is outstanding."""
+        return ARMED_BIT if self._armed or self._orphan else 0
+
+    def load_owed(self, bits: int) -> None:
+        """At start, from a stale catch record's bits: the first ``owe_disarm`` after the latch is cleared sends one DISARM."""
+        if bits & ARMED_BIT:
+            self._orphan = True
+
+    def mark_owed(self, name: str) -> None:
+        """A lost or idle-ended session: the DISARM is owed, never sent here (N4)."""
+        try:
+            name = self._client.resolve_target(name).name  # the session knows the process name; arms are kept by manifest name
+        except Exception:  # noqa: BLE001 - a name no manifest knows: keep it as given
+            pass
+        if name in self._armed:
+            self._owed.add(name)
+
+    def describe(self) -> str | None:
+        """The status line about a debugger the link left on, or None."""
+        if not self.left_on:
+            return None
+        return "debugger left on by the link: n3ds_catch_end or n3ds_kill sends the DISARM"
+
+    # -- the arm -----------------------------------------------------------------------------------------------------------
+    async def _armed_call(self, session: GateSession, name: str, call: Callable[[], Awaitable[ProcessInfo]]) -> ProcessInfo:
+        """Arm when off, record it (before the call, so the catch record's bits already hold it), run ``call``. An error that proves
+        the app did not start disarms again; an UNKNOWN keeps the arm owed (the app may be running)."""
+        from threeds_mcp.server.results import Unknown  # noqa: PLC0415 - gdb/ imports server/results lazily here only
+
+        started = False
+        if self._hooks is not None:
+            started = await self._hooks.arm(session)
+            if started:
+                async with self._lock:
+                    self._armed.add(name)
+        try:
+            return await call()
+        except Unknown:
+            raise  # the app may be running: the kill or catch end still owes the DISARM
+        except BaseException:
+            if started and self._hooks is not None:
+                async with self._lock:
+                    self._armed.discard(name)
+                    self._owed.discard(name)
+                with anyio.CancelScope(shield=True):
+                    await self._hooks.disarm(session)
+            raise
+
+    async def launch(self, session: GateSession, manifest: Manifest, *, catch: bool = False) -> ProcessInfo:
+        """Arm if needed, then ``GdbClient.launch`` (R1.11's ``arming.launch``)."""
+        app = TEST_APP_NAME if manifest.process_name == TEST_APP_NAME else manifest.name
+        return await self._armed_call(session, manifest.name, lambda: self._client.launch(app, catch=catch))
+
+    async def attach(self, session: GateSession, manifest: Manifest, before: frozenset[int]) -> ProcessInfo:
+        """Arm if needed, then ``GdbClient.attach`` (R1.9): the debugger the attach needs is the link's."""
+        return await self._armed_call(session, manifest.name, lambda: self._client.attach(manifest.name, before))
+
+    # -- the disarm --------------------------------------------------------------------------------------------------------
+    async def owe_disarm(self, session: GateSession, name: str) -> str | None:
+        """Send the one DISARM the arm of ``name`` owes. None when none is owed (a second call, a hand-armed debugger, no link);
+        else the note for the reply ('' when it went as planned). One DISARM per arm, whatever it answers."""
+        async with self._lock:
+            owed = name in self._armed
+            if owed:
+                self._armed.discard(name)
+                self._owed.discard(name)
+            elif self._orphan:
+                owed = True  # a killed server's arm: the first end after the latch is cleared pays it
+            if not owed or self._hooks is None:
+                return None
+            self._orphan = False
+        self.disarms_sent += 1
+        return await self._hooks.disarm(session)

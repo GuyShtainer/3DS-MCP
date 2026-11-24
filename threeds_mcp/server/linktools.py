@@ -15,6 +15,7 @@ from typing import Any
 
 import anyio
 
+from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
@@ -114,6 +115,7 @@ def build_link_tools(
     *,
     link_target: Callable[[], Any] | None = None,
     link_factory: LinkFactory | None = None,
+    catch_client: Callable[[], Any] = lambda: None,
     radio_directory: Callable[[], Path] | None = None,
 ) -> list[ToolSpec]:
     """The link-only tool specs. ``link_target`` returns a ``LinkTarget`` or None (default: the config folder's);
@@ -129,6 +131,8 @@ def build_link_tools(
         counts it in its own clock's seconds; the two agree at scale 1. Tests run a fast clock (budget 165 clock seconds is
         about 0.83 s real, the gate allows 199 s), so no test makes the gate cut a link tool.
         """
+        if (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger
+            return held
         decision = await routes.resolve("auto", bit=CAP_REBOOT, link_only=True, tool="n3ds_reboot")
         if decision.refusal is not None:
             return decision.refusal
@@ -235,6 +239,8 @@ def build_link_tools(
         result is UNKNOWN and latches."""
         if not 0 <= seconds <= frames.QUIET_MAX_MS // 1000:
             return refused(Reason.BAD_ARGUMENT, "seconds are 0 to 3600 (0 ends quiet mode)")
+        if seconds > 0 and (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger; ending quiet is always allowed
+            return held
         what = "quiet off" if seconds == 0 else f"quiet {seconds} s"
         return await _link_command(session, "n3ds_quiet", CAP_PAIRING_OPS, what, lambda lk, b: lk.quiet(seconds * 1000, b))
 
@@ -243,6 +249,8 @@ def build_link_tools(
         the link starts again by itself afterwards (link only). The console cannot be reached meanwhile: OK means the
         console agreed, and every later link call finds the fork again when the time is up. A lost reply is settled only if
         the console answers after the time; no answer within the minutes plus 60 s is UNKNOWN and latches."""
+        if (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger
+            return held
         if not 1 <= minutes <= 60:
             return refused(Reason.BAD_ARGUMENT, "minutes are 1 to 60")
         return await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
@@ -263,6 +271,8 @@ def build_link_tools(
             return refused(Reason.BAD_ARGUMENT, f"seconds are {frames.RADIO_OFF_MIN_S} to {frames.RADIO_OFF_MAX_S}")
         if wait and seconds > WAIT_LONGEST_S:
             return refused(Reason.BAD_ARGUMENT, f"use wait=false above {WAIT_LONGEST_S} s (the call can wait for the console at most that long)")
+        if (held := catch_guard(catch_client())) is not None:  # R1.7: a Wi-Fi off drops the debugger link a live catch holds
+            return held
         decision = await routes.resolve("auto", bit=CAP_RADIO_OFF, link_only=True, tool="n3ds_wireless_off")
         if decision.refusal is not None:
             return decision.refusal

@@ -37,3 +37,17 @@ def test_separators_do_not_hide_a_run():
         check_no_raw_bytes(":".join(["ab"] * 20))
     with pytest.raises(RawBytesInReply):
         check_no_raw_bytes(", ".join(["0xabcd"] * 9))
+
+
+def test_newline_joined_and_json_list_runs_are_found():
+    """N-K1-1: the separators are whitespace, colons, commas, quotes and brackets, so a run cannot hide in a joined text or a JSON list."""
+    import json
+
+    words = ["ab"] * 20
+    with pytest.raises(RawBytesInReply):
+        check_no_raw_bytes("\n".join(words))
+    with pytest.raises(RawBytesInReply):
+        check_no_raw_bytes(json.dumps(words))
+    with pytest.raises(RawBytesInReply):
+        check_no_raw_bytes(json.dumps(["0x01020304"] * 5))
+    check_no_raw_bytes("\n".join(["12 stdout: hello", "13 stdout: world", "14 stop: fault"]))

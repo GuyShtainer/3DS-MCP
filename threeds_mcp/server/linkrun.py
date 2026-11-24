@@ -90,6 +90,7 @@ class LinkRunner:
         routes.add_lost_hook(grants.clear)  # a lost link or a reboot: the view is read again at the next connect
         self._target = link_target or link.default_link_target
         self._factory = link_factory or default_link_factory
+        self._status_observers: list[Callable[[Any], None]] = []  # a catch session's boot-count watch (KIT-PLAN S5, N8)
 
     @property
     def arm_carried(self) -> bool:
@@ -97,10 +98,26 @@ class LinkRunner:
         detection = self.routes.detection
         return detection is not None and detection.has(CAP_ARM)
 
+    def add_status_observer(self, callback: Callable[[Any], None]) -> Callable[[], None]:
+        """Call ``callback(status)`` with each STATUS any link of this runner reads (every call makes its own ``Link``, so the
+        observer rides on each one). Returns the remover (safe twice)."""
+        self._status_observers.append(callback)
+
+        def remove() -> None:
+            if callback in self._status_observers:
+                self._status_observers.remove(callback)
+
+        return remove
+
+    def _observe(self, lk: link.Link) -> link.Link:
+        for callback in list(self._status_observers):
+            lk.add_status_observer(callback)
+        return lk
+
     def open_link(self) -> link.Link | None:
         """A new ``Link`` for a job that outlives one tool call (a folder copy), or None when no key is stored. The caller closes it."""
         target = self._target()
-        return None if target is None else self._factory(target)
+        return None if target is None else self._observe(self._factory(target))
 
     async def decide(self, tool: str, *, bit: int = CAP_FILES, link_only: bool = False) -> RouteDecision:
         """The road for ``tool``: link, or stock for a tool that has one (``auto``)."""
@@ -136,7 +153,7 @@ class LinkRunner:
         last_status: list[Any] = []
 
         def work() -> link.Settled:
-            with self._factory(target) as lk:
+            with self._observe(self._factory(target)) as lk:
                 left = max(budget_s - (time.monotonic() - t0), 0.0)  # the thread start and the factory are spent: one end for the limit (M6 re-check 3 N2)
                 lk.set_limit(lk.clock.now() + left)  # every wait of this call, the connect and the grant list included, ends with its budget
                 if has_grants:

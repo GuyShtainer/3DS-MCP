@@ -137,6 +137,11 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and facts["title_id"] == f"{TEST_TITLE:016X}" and facts["save_size"] == 0x20000, text
         text = await rig.call("n3ds_launch")
         assert text.startswith("OK"), text
+        for tool in ("n3ds_catch_log", "n3ds_catch_end"):  # K1: no catch lives (the launch above is not caught), so each says so
+            text = await rig.call(tool)
+            assert text.startswith("REFUSED not_caught"), (tool, text)
+        text = await rig.call("n3ds_catch_attach", app="testapp", start=[])  # an empty start list is refused before any packet
+        assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_home")
         assert text.startswith("OK"), text
         text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us

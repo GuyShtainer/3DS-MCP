@@ -48,6 +48,9 @@
 #ifndef MCPPROBE_MEM_EVERY
 #define MCPPROBE_MEM_EVERY 30 /* the memory reads (three svcGetSystemInfo and one mallinfo) run every this many frame ends */
 #endif
+#ifndef MCPPROBE_STDOUT
+#define MCPPROBE_STDOUT 1 /* 1: mcpprobe_init sends stdout and stderr to the debugger (svcOutputDebugString, lines of 256 bytes at most) */
+#endif
 #ifndef MCPPROBE_STACK_BYTES
 #define MCPPROBE_STACK_BYTES 16384
 #endif

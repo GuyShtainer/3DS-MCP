@@ -132,6 +132,13 @@ BID_SUFFIX	:=	+probe
 BID_EXTRA	=	printf 'const char mcpprobe_build_id[] = "%s";\n' "$$id" >> $@/build_id.c.new;
 SOURCES		+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/core $(DEBUGPROBE)/ctr
 INCLUDES	+=	fsmatrix/core fsmatrix/ctr fsmatrix/probe $(DEBUGPROBE)/include
+# B2: the stdout/stderr tee to the debugger (debugprobe/ctr/mcpprobe_stdout.c) is OFF in the test app (0): its screen is a printf console
+# drawn every frame. `make MCPPROBE=1 MCPPROBE_STDOUT=1` turns it on for a hardware check of the forwarding tee.
+MCPPROBE_STDOUT	?=	0
+ifneq ($(filter-out 0 1,$(MCPPROBE_STDOUT)),)
+$(error MCPPROBE_STDOUT must be 0 or 1)
+endif
+CFLAGS		+=	-DMCPPROBE_STDOUT=$(MCPPROBE_STDOUT)
 CFLAGS		+=	-DTHREEDS_MCP_PROBE -include $(TOPDIR)/$(DEBUGPROBE)/include/mcpprobe.h
 endif
 
