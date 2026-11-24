@@ -126,3 +126,49 @@ def test_ten_addresses_match_addr2line(tmp_path):
         if ref_loc.startswith("??"):
             continue
         assert ref_loc.rsplit(":", 1)[-1].split()[0] == str(frame.line), hex(addr)
+
+
+# ---- review S4, N6, N7 --------------------------------------------------------------------------------------------------
+def test_odd_dwarf_errors_of_any_kind_mean_no_line_table(monkeypatch):
+    import struct
+
+    import elftools.elf.elffile as elffile
+
+    for exc in (struct.error("odd"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "odd"), TypeError("odd"), RecursionError()):
+        def boom(*_a, _e=exc, **_k):
+            raise _e
+
+        monkeypatch.setattr(elffile, "ELFFile", boom)
+        frame = make().lookup(B + 0xA)  # the function name comes from our own ELF reader; only the line table is lost
+        assert (frame.function, frame.file, frame.line) == ("kit_crash_here", None, None)
+
+
+def test_a_missing_pyelftools_is_no_line_table_not_a_dead_server(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "elftools.elf.elffile", None)  # an import of it now raises ImportError
+    frame = make().lookup(B + 0xA)
+    assert (frame.function, frame.line) == ("kit_crash_here", None)
+
+
+def test_importing_the_symbolizer_does_not_import_pyelftools():
+    import subprocess
+    import sys
+
+    code = "import sys; import threeds_mcp.gdb.symbolize; print('elftools' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=os.getcwd()).stdout
+    assert out.strip() == "False"
+
+
+def test_an_elf_over_the_cap_is_a_typed_elf_too_big_not_a_message_match(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from threeds_mcp.manifests import registry
+
+    (tmp_path / "kit.elf").write_bytes(b"\x00" * 64)
+    monkeypatch.setattr(registry, "_symbolize_cap", lambda: 16)
+    holder = SimpleNamespace(_elf_dirs=[str(tmp_path)])
+    with pytest.raises(Refused) as exc:
+        registry.ManifestRegistry._read_symbolize_elf(holder, SimpleNamespace(title="kit"))  # type: ignore[arg-type]
+    assert exc.value.reason is Reason.ELF_TOO_BIG
+    assert issubclass(registry.FileTooLarge, registry.ManifestError)

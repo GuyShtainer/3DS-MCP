@@ -57,6 +57,10 @@ def default_recipes_dir() -> Path:
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
+class FileTooLarge(ManifestError):
+    """A file is over the read limit (a typed error, so callers never match its message)."""
+
+
 def _read_regular(path: Path, limit: int, what: str, *, owned: bool = False) -> bytes:
     """Read a plain file at most ``limit`` bytes: opened without following links and checked on the descriptor.
 
@@ -73,7 +77,7 @@ def _read_regular(path: Path, limit: int, what: str, *, owned: bool = False) -> 
         if not stat.S_ISREG(info.st_mode):
             raise ManifestError(f"{what} is not a plain file")
         if info.st_size > limit:
-            raise ManifestError(f"{what} is larger than {limit} bytes")
+            raise FileTooLarge(f"{what} is larger than {limit} bytes")
         if owned and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
             raise ManifestError(f"{what} is not owned by you, or is writable by others")
         with os.fdopen(fd, "rb", closefd=False) as handle:
@@ -315,9 +319,9 @@ class ManifestRegistry:
                 return _read_regular(path, _symbolize_cap(), "ELF", owned=True)
             except FileNotFoundError:
                 continue
-            except (OSError, ManifestError) as exc:
-                if "larger than" in str(exc):
-                    raise Refused(Reason.ELF_TOO_BIG, "the ELF is over the 64 MiB symbolizer cap") from exc
+            except FileTooLarge as exc:
+                raise Refused(Reason.ELF_TOO_BIG, "the ELF is over the 64 MiB symbolizer cap") from exc
+            except (OSError, ManifestError):
                 continue
         raise Refused(Reason.ELF_MISMATCH, f"no ELF for {model.title} was found in the ELF folders")
 

@@ -21,8 +21,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import anyio.to_thread
-from elftools.common.exceptions import ELFError as PyElfError
-from elftools.elf.elffile import ELFFile
 
 from threeds_mcp.manifests.elf import ElfError, parse_elf
 from threeds_mcp.server.results import Reason, Refused
@@ -64,6 +62,10 @@ def _read_dwarf(data: bytes) -> tuple[list[tuple[int, int, int, bool]], list[str
     rows: list[tuple[int, int, int, bool]] = []
     files: list[str] = []
     try:
+        from elftools.elf.elffile import ELFFile  # here, so a missing package costs the line table and nothing else
+    except ImportError:
+        return rows, files
+    try:
         elf = ELFFile(io.BytesIO(data))
         if not elf.has_dwarf_info():
             return rows, files
@@ -83,7 +85,7 @@ def _read_dwarf(data: bytes) -> tuple[list[tuple[int, int, int, bool]], list[str
                     continue
                 index = state.file - (1 if version < 5 else 0)  # DWARF 2-4 files are 1-based
                 rows.append((state.address, base + max(index, 0), state.line, bool(state.end_sequence)))
-    except (PyElfError, ValueError, KeyError, IndexError, AssertionError, EOFError):  # a damaged table is "no line table"
+    except Exception:  # noqa: BLE001 - pyelftools on odd DWARF raises struct.error, TypeError, construct errors, RecursionError: all are "no line table"
         return [], files
     rows.sort(key=lambda r: (r[0], not r[3]))  # an end marker sorts before a row that starts at the same address
     return rows, files
