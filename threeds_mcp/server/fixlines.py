@@ -63,6 +63,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.ELF_TOO_BIG: ("that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.", frozenset({R})),
     # K8
     Reason.RUN_INCOMPARABLE: ("Run both again with this server (it writes results.json when a run ends), then diff.", frozenset({R})),
+    # K3
+    Reason.HANG_NOT_CAUGHT: ("The hang check needs a live catch run; start one with n3ds_launch(catch=true) or n3ds_catch_attach.", frozenset({R})),
 }
 
 
