@@ -35,6 +35,8 @@ from threeds_mcp.server.results import Reason, Refused, Unknown
 LOG = logging.getLogger(__name__)
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link read (the same cap as the file tools' link get)
 TMP_SUFFIX = ".tmp"
+BUSY_WIRELESS_OFF = 0x1D02  # the console's BUSY detail while a wireless off is in progress (PROTOCOL, RADIO_OFF)
+BUSY_TEXT = "a wireless off is in progress; ask again after it"
 _SCHEME = "sdmc:"
 _NOT_STARTED = frozenset({"not_paired", "inert", "bad_key", "unsupported", "unreachable"})  # nothing went out: the old route may be used
 
@@ -108,23 +110,31 @@ class LinkProbeFiles:
     def _retrying(self, lk: link.Link, call: Callable[[], link.Settled]) -> link.Settled:
         """``call`` (a read-only command) again: once after a lost link (``read_only`` has closed the role, so the retry
         reconnects; the call changes nothing), then up to 3 times, the bulk connection renewed, a second apart, while the console
-        answers BUSY because a role is still held."""
+        answers BUSY because a role is still held. A BUSY from a wireless off in progress (``BUSY_WIRELESS_OFF``) is the console's
+        own answer on a working link: it is returned at once, never renewed or retried."""
         settled = call()
         if settled.code == "link_lost":
             settled = call()
         for _ in range(3):
-            if settled.code != "busy":
+            if settled.code != "busy" or settled.detail == BUSY_WIRELESS_OFF:
                 break
             lk.close_role(frames.ROLE_BULK)
             lk.clock.sleep(1.0)
             settled = call()
         return settled
 
+    @staticmethod
+    def _busy(settled: link.Settled, what: str) -> FilesFailed:
+        text = BUSY_TEXT if settled.detail == BUSY_WIRELESS_OFF else f"the console is busy ({settled.message})"
+        return FilesFailed(f"{what} over the link was refused: {text}", Reason.BUSY)
+
     def _settle_read(self, settled: link.Settled, what: str) -> None:
         """Raise for a read-only call that did not end OK: ``_NotSent`` when it could not start, ``FilesFailed`` otherwise."""
         if settled.code in _NOT_STARTED:
             self._drop(settled.message or settled.code)
             raise _NotSent(settled.message or settled.code)
+        if settled.code == "busy":
+            raise self._busy(settled, what)
         if settled.code in LOST_CODES:
             self._drop(settled.message or settled.code)
         raise FilesFailed(f"{what} over the link failed: {settled.code}: {settled.message}", Reason.LINK_ERROR)
@@ -302,7 +312,7 @@ class LinkProbeFiles:
         if written.kind is not link.ResultKind.OK:
             outcome.append("failed")
             self._lost_check(written)
-            reason = Reason.DEADLINE if written.code == "no_budget" else Reason.LINK_ERROR
+            reason = {"no_budget": Reason.DEADLINE, "busy": Reason.BUSY}.get(written.code, Reason.LINK_ERROR)
             raise FilesFailed(f"writing the temporary file {tmp} over the link failed ({written.code}: {written.message}); "
                               "the request name was never touched", reason)
         if on_sent is not None:
@@ -337,6 +347,13 @@ class LinkProbeFiles:
             self._drop(settled.message or settled.code)
 
     def _start_failure(self, settled: link.Settled) -> None:
-        """The first call (before any write) did not work: nothing changed, so the old route takes over."""
-        self._drop(settled.message or settled.code)
-        raise _NotSent(settled.message or settled.code)
+        """The first call (before any write) did not work and nothing changed. Only a call the link could not start (a not-started
+        code, or a lost link that one retry did not mend) goes to the old route and marks the route lost. BUSY is the console's
+        own answer on a working link: FAILED ``busy``. Any other answer is FAILED ``link_error``; neither is sent down the other
+        road, which would go around the console's refusal."""
+        if settled.code in _NOT_STARTED or settled.code == "link_lost":
+            self._drop(settled.message or settled.code)
+            raise _NotSent(settled.message or settled.code)
+        if settled.code == "busy":
+            raise self._busy(settled, "the stat before the write")
+        raise FilesFailed(f"the stat before the write over the link failed: {settled.code}: {settled.message}", Reason.LINK_ERROR)

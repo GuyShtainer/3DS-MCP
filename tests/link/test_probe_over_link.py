@@ -234,3 +234,54 @@ async def test_the_probe_service_scope_ends_the_link_when_a_tool_call_ends(rig):
 
     await Svc().op()
     assert r.files._link is None  # noqa: SLF001
+
+
+# ---- S2: a BUSY answer is the console's own, not "the link could not start" --------------------------------------------
+def _stat_answers(monkeypatch, settled: link.Settled) -> list[str]:
+    calls: list[str] = []
+
+    def stat(self, path, budget_s=None):  # noqa: ANN001, ANN202
+        calls.append(path)
+        return settled
+
+    monkeypatch.setattr(FsOps, "stat", stat)
+    return calls
+
+
+async def test_a_wireless_off_busy_on_the_stat_is_failed_busy_and_never_sent_down_the_other_road(rig, monkeypatch):
+    r = rig()
+    calls = _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, "busy", "console_reply", "console error: BUSY (4)", detail=0x1D02))
+    with pytest.raises(FilesFailed) as busy:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert busy.value.reason is Reason.BUSY and "wireless off is in progress" in busy.value.text
+    assert len(calls) == 1  # 0x1D02 is never renewed or retried
+    assert not r.stock.puts and r.files.last_route == "link" and r.runner.routes._stale is False  # noqa: SLF001
+
+
+async def test_a_held_role_busy_is_retried_then_still_failed_busy_without_the_other_road(rig, monkeypatch):
+    r = rig()
+    calls = _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, "busy", "console_reply", "console error: BUSY (4)"))
+    with pytest.raises(FilesFailed) as busy:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert busy.value.reason is Reason.BUSY and len(calls) == 4 and not r.stock.puts
+    assert r.runner.routes._stale is False  # noqa: SLF001
+
+
+@pytest.mark.parametrize("code", ["path_policy", "not_granted", "protocol"])
+async def test_any_other_stat_answer_is_failed_link_error_without_losing_the_route(rig, monkeypatch, code):
+    r = rig()
+    _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, code, "console_reply", "no"))
+    with pytest.raises(FilesFailed) as failed:
+        await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert failed.value.reason is Reason.LINK_ERROR and not r.stock.puts and r.runner.routes._stale is False  # noqa: SLF001
+
+
+async def test_a_busy_read_is_failed_busy_on_exists_and_get(rig, monkeypatch):
+    r = rig()
+    _stat_answers(monkeypatch, link.Settled(link.ResultKind.FAILED, "busy", "console_reply", "x", detail=0x1D02))
+    with pytest.raises(FilesFailed) as busy:
+        await r.files.exists(RSP)
+    assert busy.value.reason is Reason.BUSY and r.runner.routes._stale is False  # noqa: SLF001
+    with pytest.raises(FilesFailed) as busy2:
+        await r.files.get_probe_answer(RSP, proc8=PROC, session=SESSION, seq=SEQ, count=4)
+    assert busy2.value.reason is Reason.BUSY

@@ -907,6 +907,7 @@ class Settled:
     message: str = ""
     reply: bytes = b""
     value: object = None
+    detail: int = 0  # the console's ERR detail word (a console error only); never put in text for the model
 
     @property
     def latches(self) -> bool:
@@ -939,7 +940,7 @@ def settle_console_error(exc: ConsoleError) -> Settled:
         return _unknown(f"error_{exc.code}", f"the console answered an error code this client does not know ({exc.code})")
     if code is frames.ErrorCode.TORN:  # a flag in image headers, never an ERR
         return _unknown("error_torn", "the console answered ERR TORN, which is not an error code")
-    return Settled(ResultKind.FAILED, code.name.lower(), "console_reply", str(exc))
+    return Settled(ResultKind.FAILED, code.name.lower(), "console_reply", str(exc), detail=exc.detail)
 
 
 def settle_connect_error(exc: LinkError) -> Settled:
