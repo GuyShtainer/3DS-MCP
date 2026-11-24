@@ -15,8 +15,9 @@ class FakeNetloader:
     """``answer`` is the first answer (0 go, -1..-3 refuse); ``cut_after`` ends the connection after that stage:
     ``None`` normal, ``"name"`` after reading the name, ``"file"`` after the file bytes (before the second answer)."""
 
-    def __init__(self, answer: int = 0, cut_after: str | None = None) -> None:
-        self.answer, self.cut_after = answer, cut_after
+    def __init__(self, answer: int = 0, cut_after: str | None = None, stall_s: float = 0.0) -> None:
+        self.answer, self.cut_after, self.stall_s = answer, cut_after, stall_s
+        self.connections = 0
         self.name = b""
         self.length = 0
         self.file = b""
@@ -46,6 +47,7 @@ class FakeNetloader:
             conn, _ = self.server.accept()
         except OSError:
             return
+        self.connections += 1
         with conn:
             try:
                 (n,) = struct.unpack("<I", self._read(conn, 4))
@@ -65,6 +67,8 @@ class FakeNetloader:
                     self.file += dec.decompress(self._read(conn, c))
                 if self.cut_after == "file":
                     return
+                if self.stall_s:
+                    threading.Event().wait(self.stall_s)  # slow to settle: the answer comes late
                 conn.sendall(struct.pack("<i", 0))
                 (m,) = struct.unpack("<I", self._read(conn, 4))
                 parts = self._read(conn, m).split(b"\0")[:-1]

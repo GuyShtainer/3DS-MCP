@@ -36,6 +36,7 @@ TEMPLATE_MENU = "hbmenu"
 UPLOAD_BYTES_PER_S = 100 * 1024  # a slow Wi-Fi floor for the budget, not a promise
 STDIO_EXTRA_S = 30.0
 FIRST_LINES = 8
+FILE_PENDING = "3dsx send: the file may be on the SD card and started"
 
 
 class MenuProbe(Protocol):
@@ -148,10 +149,13 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         lines: list[str] = []
 
         def send() -> tl.SendResult:
-            return tl.send_file(host, path.name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append)
+            return tl.send_file(host, path.name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append,
+                                on_file_start=lambda: session.mark_effect_pending(FILE_PENDING))  # a plain attribute write: safe from the worker
 
         try:
             sent = await anyio.to_thread.run_sync(send)
+            await anyio.lowlevel.checkpoint()  # a gate cut that came during the send lands here, and the mark stays: UNKNOWN + latch
+            session.clear_effect_pending()  # the send reached its verdict
         except tl.NetloaderAbsent as exc:
             return failed(Reason.NETLOADER_ABSENT, str(exc))
         except tl.SendRefused as exc:

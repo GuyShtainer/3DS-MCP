@@ -33,7 +33,8 @@ def rig(tmp_path: Path, *, services=(), probe=None, guard=None, port=1, host="12
     binary = make_repo(tmp_path, image=elf(services=services))
     manifests = SimpleNamespace(names=lambda: ["demo"], get=lambda n: SimpleNamespace(repo=str(tmp_path)))
     console = SimpleNamespace(manifests=manifests)
-    session = SimpleNamespace(console=SimpleNamespace(guard=guard))
+    session = SimpleNamespace(console=SimpleNamespace(guard=guard), marks=[], mark_effect_pending=lambda t: session.marks.append(t),
+                              clear_effect_pending=lambda: session.marks.clear())
     log = Log()
     spec = build_hb_tools(console, probe=probe or Probe("netloader"), host_of=lambda: host, log=log, config_base=lambda: tmp_path, port=port, git=git_ok)[0]
     return spec, session, binary, log
@@ -110,3 +111,18 @@ async def test_bad_arguments_are_refused(tmp_path, kwargs):
 async def test_a_cia_is_refused(tmp_path):
     spec, session, _, _ = rig(tmp_path)
     assert (await spec.fn(session, str(tmp_path / "a.cia"), route="3dslink")).reason is Reason.BAD_ARGUMENT
+
+
+async def test_a_gate_cut_during_the_file_phase_ends_unknown_and_latches(isolated_env, tmp_path):
+    """The send thread outlives the gate's deadline and ends fine: without the mark that is FAILED deadline, with it UNKNOWN."""
+    import dataclasses
+
+    from tests.server_helpers import build
+    from threeds_mcp.server.deadlines import ToolBudget
+
+    fake = FakeNetloader(stall_s=1.0)
+    spec, _, binary, _ = rig(tmp_path, port=fake.port)
+    h = build(specs=[dataclasses.replace(spec, budget=ToolBudget(0.3, 0.8))])
+    text = await h.text("n3ds_3dsx_run", local_file=str(binary), route="3dslink")
+    assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
+    assert h.rig.guard.latch_reason

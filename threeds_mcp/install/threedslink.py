@@ -108,7 +108,8 @@ def _answer(sock: socket.socket) -> int:
 def send_file(host: str, name: str, data: bytes, args: Sequence[str] = (), *, port: int = NETLOADER_PORT, stdio: bool = False,
               stdio_port: int = NETLOADER_PORT, sink: Callable[[str], None] | None = None, argv0: str | None = None,
               connect_timeout_s: float = CONNECT_TIMEOUT_S, answer_timeout_s: float = ANSWER_TIMEOUT_S,
-              stdio_first_s: float = STDIO_FIRST_S, stdio_total_s: float = 20.0) -> SendResult:
+              stdio_first_s: float = STDIO_FIRST_S, stdio_total_s: float = 20.0,
+              on_file_start: Callable[[], None] | None = None) -> SendResult:
     """Send ``data`` as ``name`` and start it with ``args``. With ``stdio`` collect the app's output lines (also passed to ``sink``).
 
     ``name`` is a base name (no ``/``). Raises one of the :class:`SendError` outcomes; every socket is closed on the way out.
@@ -142,6 +143,8 @@ def send_file(host: str, name: str, data: bytes, args: Sequence[str] = (), *, po
                 if code != 0:
                     raise SendRefused(code)
                 phase = "file"
+                if on_file_start is not None:
+                    on_file_start()  # just before the first chunk: from here the file may land and the app may start
                 comp = zlib.compressobj()
                 pieces = (comp.compress(data[at : at + CHUNK]) for at in range(0, len(data), CHUNK))
                 for out in (*pieces, comp.flush()):  # the flush tail too; each piece cut to the loader's 16 KiB receive buffer
