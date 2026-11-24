@@ -9,6 +9,7 @@ part: lane F owns the file port. Facts (docs/research/console-side.md section 2)
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 import xml.etree.ElementTree as ET
 
 import anyio
@@ -333,3 +334,152 @@ def decode_memory(reply: bytes, count: int) -> bytes:
         return bytes.fromhex(reply.decode("ascii"))
     except ValueError as exc:
         raise RspReplyError(f"memory reply is not hex: {reply[:40]!r}") from exc
+
+
+# ---- parsers for a catch run (KIT-PLAN section 2.K1): pure, bounded, no xml.etree on network text -----------------------
+PARSE_MAX_BYTES = 0x10000  # the longest text any parser below reads
+PARSE_MAX_ITEMS = 256  # the most threads or map rows kept
+_REG_NAMES = {**{f"{i:x}": f"r{i}" for i in range(13)}, "d": "sp", "e": "lr", "f": "pc", "19": "cpsr"}
+
+
+@dataclass(frozen=True)
+class Stop:
+    """A parsed ``T`` stop reply: the signal, the thread token, the core, the CPU registers and the other ``key:value`` fields."""
+
+    signal: int
+    thread: str = ""
+    core: int | None = None
+    registers: dict[str, int] = field(default_factory=dict)
+    extra: dict[str, str] = field(default_factory=dict)
+    pid: int | None = None
+
+
+def parse_stop(reply: bytes) -> Stop:
+    """Parse a ``T<sig>thread:..;core:..;<reg>:<8 hex>;...`` reply (Luma debug.c:335-359). ``S``/``W``/``X`` give the signal alone.
+
+    Registers are byte-swapped words as Luma sends them (``__builtin_bswap32``), so ``0:78563412`` is r0 = 0x12345678.
+    Floating-point registers (``1a:`` and up) are skipped; bare flags (``swbreak:``) land in ``extra`` with an empty value.
+    """
+    if len(reply) > MAX_PACKET_BYTES or not is_stop_reply(reply):
+        raise RspError(f"not a stop reply: {reply[:24]!r}")
+    signal = int(reply[1:3], 16)
+    if reply[:1] != b"T":
+        return Stop(signal)
+    thread = ""
+    core = None
+    registers: dict[str, int] = {}
+    extra: dict[str, str] = {}
+    for item in reply[3:].decode("ascii", errors="replace").split(";"):
+        key, sep, value = item.partition(":")
+        if not sep:
+            continue
+        if key == "thread":
+            thread = value
+        elif key == "core":
+            core = _hex_or_none(value)
+        elif key in _REG_NAMES:
+            word = _hex_or_none(value)
+            if word is None or len(value) != 8:
+                raise RspError(f"stop register {key!r} is not an 8-digit word: {value[:20]!r}")
+            registers[_REG_NAMES[key]] = int.from_bytes(word.to_bytes(4, "big"), "little")
+        else:
+            extra[key] = value
+    return Stop(signal, thread, core, registers, extra, stop_pid(reply))
+
+
+def _hex_or_none(text: str) -> int | None:
+    return int(text, 16) if re.fullmatch(r"[0-9a-fA-F]{1,16}", text) else None
+
+
+def parse_output(packet: bytes) -> str:
+    """The text of an ``O<hex>`` console-output packet (UTF-8, bad bytes replaced); RspError when it is not one."""
+    if packet[:1] != b"O" or len(packet) > MAX_PACKET_BYTES or not re.fullmatch(rb"[0-9a-fA-F]*", packet[1:]) or len(packet) % 2 == 0:
+        raise RspError(f"not an O packet: {packet[:24]!r}")
+    return bytes.fromhex(packet[1:].decode("ascii")).decode("utf-8", errors="replace")
+
+
+@dataclass(frozen=True)
+class FileIo:
+    """A GDB File-I/O request ``F<func>,<arg>,...`` (Luma hio.c:37-62); each arg is its raw text (``addr/len`` for strings)."""
+
+    func: str
+    args: tuple[str, ...]
+
+
+_FUNC_RE = re.compile(r"[a-z_]{1,16}")
+_ARG_RE = re.compile(r"[0-9a-fA-F]{1,16}(?:/[0-9a-fA-F]{1,8})?")
+
+
+def parse_file_io(packet: bytes) -> FileIo:
+    """Parse an ``F`` request. Not an ``F<name>`` request (including an ``F<n>`` reply), a long one or a bad argument: RspError."""
+    if packet[:1] != b"F" or len(packet) > 256:
+        raise RspError(f"not an F request: {packet[:24]!r}")
+    func, *args = packet[1:].decode("ascii", errors="replace").split(",")
+    if not _FUNC_RE.fullmatch(func) or len(args) > 8 or any(not _ARG_RE.fullmatch(a) for a in args):
+        raise RspError(f"bad F request: {packet[:40]!r}")
+    return FileIo(func, tuple(args))
+
+
+@dataclass(frozen=True)
+class ThreadInfo:
+    id: str
+    core: int | None = None
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class MapRegion:
+    kind: str
+    start: int
+    length: int
+
+
+_TAG_RE = re.compile(r"<(/?)([a-z-]+)((?:\s+[a-z-]+=\"[^\"<>]*\")*)\s*(/?)>")
+_ATTR_RE = re.compile(r"([a-z-]+)=\"([^\"<>]*)\"")
+
+
+def _tags(text: str, root: str, item: str) -> list[dict[str, str]]:
+    """The attribute dicts of every ``<item .../>`` inside ``<root>``; any other shape is an RspError (fixed shapes only)."""
+    if len(text) > PARSE_MAX_BYTES:
+        raise RspError(f"{root} text longer than {PARSE_MAX_BYTES} bytes")
+    body = re.sub(r"^\s*<\?xml[^>]*\?>\s*|<!DOCTYPE[^>]*>\s*", "", text)
+    found: list[dict[str, str]] = []
+    depth = 0
+    for match in _TAG_RE.finditer(body):
+        closing, name, attrs, selfclose = match.groups()
+        if name == root and not closing:
+            depth += 1
+            if selfclose:
+                depth -= 1
+        elif name == root and closing:
+            depth -= 1
+        elif name == item and depth == 1 and not closing:
+            if len(found) >= PARSE_MAX_ITEMS:
+                raise RspError(f"{root} has more than {PARSE_MAX_ITEMS} rows")
+            found.append(dict(_ATTR_RE.findall(attrs)))
+        elif name != item:
+            raise RspError(f"unexpected <{name}> in {root}")
+    if depth != 0 or not re.search(rf"<{root}[\s>/]", body):
+        raise RspError(f"{root} is not the expected document")
+    return found
+
+
+def parse_threads_xml(text: str) -> list[ThreadInfo]:
+    """``<threads><thread id="p1.2" core="0" name="x"/></threads>`` (the GDB ``qXfer:threads:read`` shape)."""
+    out = []
+    for attrs in _tags(text, "threads", "thread"):
+        if not attrs.get("id"):
+            raise RspError("a thread row has no id")
+        out.append(ThreadInfo(attrs["id"], _hex_or_none(attrs.get("core", "")), attrs.get("name", "")[:64]))
+    return out
+
+
+def parse_memory_map_xml(text: str) -> list[MapRegion]:
+    """``<memory-map><memory type="ram" start="0x100000" length="0x4000"/></memory-map>`` (``qXfer:memory-map:read``)."""
+    out = []
+    for attrs in _tags(text, "memory-map", "memory"):
+        try:
+            out.append(MapRegion(attrs.get("type", ""), int(attrs["start"], 0), int(attrs["length"], 0)))
+        except (KeyError, ValueError) as exc:
+            raise RspError(f"a memory row has no usable start and length: {attrs!r}") from exc
+    return out
