@@ -16,6 +16,14 @@
 #include "kitcmd.h"
 #include "kitrun.h"
 
+/* KIT-PLAN 2.K9a (review S7): in an MCPPROBE=1 build the tone's buffers go through the probe wrapper, so the sound group (queued,
+   late, dry) can be present; the release build calls ndspChnWaveBufAdd exactly as before (R4 pattern). */
+#ifdef THREEDS_MCP_PROBE
+#define KIT_NDSP_ADD(chn, buf) mcpprobe_ndsp_queue((chn), (buf))
+#else
+#define KIT_NDSP_ADD(chn, buf) ndspChnWaveBufAdd((chn), (buf))
+#endif
+
 #define KIT_LOG "sdmc:/3ds-mcp/testapp/kit.log"
 #define KIT_LISTEN_PORT 7655
 #define SOC_BUF_SIZE 0x20000
@@ -239,7 +247,7 @@ static void tone_feed(uint64_t now) {
 		} else if (i >= 2 && g_tone_waves[i - 2].status != NDSP_WBUF_DONE) {
 			break;   // two ahead is enough: one wave is always playing or queued
 		}
-		ndspChnWaveBufAdd(0, &g_tone_waves[i]);
+		KIT_NDSP_ADD(0, &g_tone_waves[i]);
 		g_tone_next++;
 	}
 }
@@ -275,7 +283,7 @@ static void kit_tone(int starve) {
 		g_tone_waves[i].data_pcm16 = g_tone_buf + (size_t)i * TONE_WAVE_SAMPLES;
 		g_tone_waves[i].nsamples = TONE_WAVE_SAMPLES;
 		if (!starve) {
-			ndspChnWaveBufAdd(0, &g_tone_waves[i]);
+			KIT_NDSP_ADD(0, &g_tone_waves[i]);
 		}
 	}
 	g_tone_starve = starve;

@@ -18,8 +18,8 @@ VERSION = 1
 REQ_MAGIC = b"MCPQ"
 RSP_MAGIC = b"MCPR"
 
-CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET = range(5)
-CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset"}
+CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET, CMD_IDLE = range(6)  # idle: ABI 1.1 only
+CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle"}
 
 RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN, RESULT_HUSH_SET = range(6)
 RESULT_NAMES = {0: "OK", 1: "NO_FRAME", 2: "NO_EYE", 3: "TOO_BIG", 4: "BAD_SCREEN", 5: "HUSH_SET"}
@@ -33,6 +33,7 @@ ALLOWED_RESULTS = {
     CMD_FRAME: frozenset({RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN}),
     CMD_HUSH: frozenset({RESULT_HUSH_SET}),
     CMD_RESET: frozenset({RESULT_OK}),
+    CMD_IDLE: frozenset({RESULT_OK}),
 }
 
 
@@ -69,8 +70,11 @@ def validate_request(r: Request) -> None:
     if r.cmd == CMD_HUSH:
         if not HUSH_MIN_S <= r.arg <= HUSH_MAX_S:
             raise ValueError("hush seconds must be 1..600")
+    elif r.cmd == CMD_IDLE:
+        if r.arg not in (0, 1):
+            raise ValueError("idle arg is 0 (stop) or 1 (start)")
     elif r.arg:
-        raise ValueError("arg is 0 except for hush")
+        raise ValueError("arg is 0 except for hush and idle")
     if r.cmd != CMD_FRAME and (r.screen or r.eye):
         raise ValueError("screen and eye are for frame only")
     if not (0 <= r.screen <= 255 and 0 <= r.eye <= 255):

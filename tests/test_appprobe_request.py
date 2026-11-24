@@ -256,7 +256,7 @@ def test_a_result_code_the_command_may_not_answer_with_is_bad_answer(cmd, result
 
 def test_the_allowed_result_sets_are_exactly_the_plan_4_8_ones():
     assert rq.ALLOWED_RESULTS == {
-        rq.CMD_HELLO: {0}, rq.CMD_STATE: {0}, rq.CMD_RESET: {0}, rq.CMD_HUSH: {5}, rq.CMD_FRAME: {0, 1, 2, 3, 4},
+        rq.CMD_HELLO: {0}, rq.CMD_STATE: {0}, rq.CMD_RESET: {0}, rq.CMD_HUSH: {5}, rq.CMD_FRAME: {0, 1, 2, 3, 4}, rq.CMD_IDLE: {0},
     }
     for cmd, allowed in rq.ALLOWED_RESULTS.items():
         for result in allowed:

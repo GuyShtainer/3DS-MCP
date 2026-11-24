@@ -3,6 +3,7 @@
 // Capture: this app registers NO getter. It is CPU-drawn and single-buffered with consoleInit on both screens, so the
 // probe's default getter (gfxGetFramebuffer, with its VRAM guard) is exactly the path INTEGRATION.md documents and PM4
 // proves (review m14). The hook runs after the last console write of the frame; the right eye is NO_EYE (the app is 2D).
+#include <3ds.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,6 +30,20 @@ void testapp_probe_init(void) {
 	(void)mcpprobe_init(&cfg);   // never fatal: on an error the probe records it and the app runs on
 	g_span_draw = mcpprobe_span("draw");
 	g_live = 1;
+	// ABI 1.1 setters (KIT-PLAN 2.K9a): the app's own clock record. app.rsf asks for CpuSpeed 804MHz and EnableL2Cache, which
+	// the system grants on a New 3DS (and ignores on an Old one), so the record is (n3ds, n3ds); the app makes no thread of its
+	// own on core 2, so that claim is 0. A step name and one self-test result follow, so a K8 sitting sees every v2 group a
+	// plain app can fill. The GPU group comes only from a citro3d app that calls mcpprobe_c3d_frame_begin/end; this app links
+	// no citro3d, so that group is recorded absent here (HK2-2).
+	{
+		bool n3ds = false;
+		if (R_FAILED(APT_CheckNew3DS(&n3ds))) {
+			n3ds = false;
+		}
+		mcpprobe_set_clock(n3ds ? 1 : 0, n3ds ? 1 : 0, 0);
+	}
+	mcpprobe_step("init");
+	mcpprobe_selftest(0, 1);
 }
 
 // The lines go BEFORE the app's own fprintf, inside the same block (no blank line between): boot.txt's parser takes
@@ -55,6 +70,7 @@ void testapp_probe_boot_fields(FILE *boot_fp) {
 void testapp_probe_start(void) {
 	if (g_live) {
 		mcpprobe_start();
+		mcpprobe_step("running");
 	}
 }
 

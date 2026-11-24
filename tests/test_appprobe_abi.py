@@ -754,3 +754,108 @@ def test_answers_skipped_is_in_the_pub_copy_and_the_status_summary():
     parsed = abi.parse_pub(pub)
     assert parsed.header.answers_skipped == 3
     assert summarise_header(parsed.header)["answers_skipped"] == 3
+
+
+# --------------------------------------------------------------------------- ABI 1.1 v2 counters (KIT-PLAN 2.K9a)
+
+
+def _v2_block() -> bytes:
+    buf = bytearray(abi.COUNTERS_BYTES)
+    struct.pack_into("<II", buf, 0, 0, 0)
+    struct.pack_into("<I", buf, 0x440, 0x7F)
+    struct.pack_into("<4Q", buf, 0x448, 11, 22, 33, 0)
+    struct.pack_into("<Q", buf, 0x468, 99)
+    struct.pack_into("<3I", buf, 0x470, 1, 2, 3)
+    struct.pack_into("<III", buf, 0x47C, 4, 5, 6)  # linear_free, heap_high_water, ndsp_queued
+    struct.pack_into("<II", buf, 0x488, 7, 8)  # ndsp_late, ndsp_dry
+    struct.pack_into("<HH", buf, 0x490, 9, 10)
+    struct.pack_into("<II", buf, 0x494, 11, 12)
+    struct.pack_into("<I", buf, 0x49C, 13)
+    struct.pack_into("<II", buf, 0x4A0, 14, 15)
+    buf[0x4A8:0x4AB] = bytes([1, 1, 1])
+    struct.pack_into("<I", buf, 0x4AC, 16)
+    buf[0x4B0:0x4B6] = b"hello\0"
+    buf[0x4D0 + 3] = 1
+    buf[0x4D0 + 4] = 2
+    return bytes(buf)
+
+
+def test_v2_counters_decode_every_field() -> None:
+    c = abi.parse_counters(_v2_block(), 1)
+    assert c.v2_present == 0x7F
+    assert c.idle_ticks == (11, 22, 33, 0) and c.idle_since_ticks == 99
+    assert c.mem_free == (1, 2, 3) and (c.linear_free, c.heap_high_water, c.vram_free) == (4, 5, 13)
+    assert (c.ndsp_queued, c.ndsp_late, c.ndsp_dry, c.ndsp_peak_last, c.ndsp_peak_max) == (6, 7, 8, 9, 10)
+    assert (c.gpu_us_last, c.gpu_us_max, c.gpu_hang_count, c.gpu_hang_frame) == (11, 12, 14, 15)
+    assert (c.clock_mode, c.l2_on, c.core2_claimed, c.step_seq, c.step_name) == (1, 1, 1, 16, "hello")
+    assert c.selftest is not None and c.selftest[3:5] == (1, 2) and len(c.selftest) == 32
+    assert abi.encode_counters(c) == _v2_block()  # the encoder is the decoder's inverse
+
+
+def test_v2_absent_groups_and_old_minor_are_none() -> None:
+    v1 = abi.parse_counters(golden("counters.hex"))
+    assert v1.v2_present is None and v1.idle_ticks is None and v1.step_name is None and v1.selftest is None
+    # a minor-1 mailbox that never set a group: the bits say absent, the bytes are not read
+    blk = bytearray(_v2_block())
+    struct.pack_into("<I", blk, 0x440, 1 << 4)  # clock only
+    c = abi.parse_counters(bytes(blk), 1)
+    assert c.clock_mode == 1 and c.idle_ticks is None and c.mem_free is None and c.step_name is None
+    # a minor-0 reader ignores the same bytes
+    assert abi.parse_counters(bytes(blk), 0).clock_mode is None
+    # the golden counters still decode the same at minor 1 (its v2_present word is 0)
+    g = abi.parse_counters(golden("counters.hex"), 1)
+    assert g.v2_present == 0 and g.clock_mode is None and g.frames == v1.frames
+
+
+def test_v2_idle_request_allows_only_0_and_1() -> None:
+    base = dict(nonce=NONCE, session=1, seq=1)
+    assert rq.CMD_NAMES[rq.CMD_IDLE] == "idle"
+    rq.validate_request(rq.Request(cmd=rq.CMD_IDLE, arg=1, **base))
+    rq.validate_request(rq.Request(cmd=rq.CMD_IDLE, arg=0, **base))
+    with pytest.raises(ValueError):
+        rq.validate_request(rq.Request(cmd=rq.CMD_IDLE, arg=2, **base))
+
+
+# --------------------------------------------------------------------------- K9a fix pass: S6 (production decode paths) and S2 (idle share)
+
+
+def _pub_at_minor(minor: int, block: bytes, uptime_ms: int = 1000) -> bytes:
+    hdr = bytearray(golden("header.hex"))
+    struct.pack_into("<H", hdr, 6, minor)
+    return abi.encode_pub(bytes(hdr), block, pub_done=2, pub_uptime_ms=uptime_ms)
+
+
+def test_parse_pub_passes_the_header_minor_to_the_counters_decode_s6() -> None:
+    """parse_pub must hand header.abi_minor on: a minor-1 pub shows the v2 block, a minor-0 pub of the same bytes does not."""
+    p1 = abi.parse_pub(_pub_at_minor(1, _v2_block()))
+    assert p1.counters.clock_mode == 1 and p1.counters.idle_ticks == (11, 22, 33, 0)
+    p0 = abi.parse_pub(_pub_at_minor(0, _v2_block()))
+    assert p0.counters.clock_mode is None and p0.counters.v2_present is None
+
+
+def test_summary_has_v2_keys_and_none_on_minor_0_s6() -> None:
+    from threeds_mcp.appprobe.service import summarise_counters
+
+    p1 = abi.parse_pub(_pub_at_minor(1, _v2_block()))
+    s1 = summarise_counters(p1.counters, p1.header, p1.pub_uptime_ms)
+    assert s1["clock_mode"] == 1 and s1["step_name"] == "hello" and s1["mem_free"] == (1, 2, 3)
+    p0 = abi.parse_pub(_pub_at_minor(0, _v2_block()))
+    s0 = summarise_counters(p0.counters, p0.header, p0.pub_uptime_ms)
+    for key in ("clock_mode", "step_name", "mem_free", "idle_ticks", "idle_permille", "gpu_hang_count"):
+        assert key in s0 and s0[key] is None
+
+
+def test_summary_idle_permille_is_per_core_over_the_window_since_probe_start_s2() -> None:
+    from threeds_mcp.appprobe.service import TICKS_PER_MS, summarise_counters
+
+    blk = bytearray(_v2_block())
+    since = 200 * TICKS_PER_MS  # counting started 200 ms into the run
+    struct.pack_into("<Q", blk, 0x468, int(since))
+    struct.pack_into("<4Q", blk, 0x448, int(400 * TICKS_PER_MS), int(100 * TICKS_PER_MS), 0, int(900 * TICKS_PER_MS))
+    p = abi.parse_pub(_pub_at_minor(1, bytes(blk), uptime_ms=1000))  # window = 800 ms
+    out = summarise_counters(p.counters, p.header, p.pub_uptime_ms)
+    assert out["idle_permille"] == (500, 125, 0, 1000)  # core 3's 900 ms is clamped to the window
+    # an empty window (the counting started at the snapshot) has no share
+    struct.pack_into("<Q", blk, 0x468, int(1000 * TICKS_PER_MS))
+    p = abi.parse_pub(_pub_at_minor(1, bytes(blk), uptime_ms=1000))
+    assert summarise_counters(p.counters, p.header, p.pub_uptime_ms)["idle_permille"] is None

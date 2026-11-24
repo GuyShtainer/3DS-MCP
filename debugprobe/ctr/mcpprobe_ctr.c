@@ -54,6 +54,11 @@ static aptHookCookie g_cookie;
 static volatile int g_stop;
 static int g_inited, g_hooked, g_fs_ref;
 
+mcpprobe_core *mcpprobe_ctr_core(void)
+{
+	return &g_core;
+}
+
 /* ---- platform callbacks ---- */
 static uint64_t p_ticks(void *ctx)
 {
@@ -129,6 +134,7 @@ static void probe_main(void *arg)
 	(void)arg;
 	while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
 		uint32_t ms = mcpprobe_core_tick(&g_core);
+		mcpprobe_v2_ctr_watch();
 		LightEvent_WaitTimeout(&g_wake, (s64)ms * 1000000LL); /* non-zero on timeout: either way, loop */
 	}
 }
@@ -209,6 +215,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	g_thread = threadCreate(probe_main, NULL, MCPPROBE_STACK_BYTES, tprio, core, false);
 	if (g_thread == NULL && core != -2) {
 		g_thread = threadCreate(probe_main, NULL, MCPPROBE_STACK_BYTES, tprio, -2, false); /* the core-1 slot may be taken */
+		core = -2;
 	}
 	if (g_thread == NULL) {
 		MP_OR(&g_core.hdr->state, MCPPROBE_ST_INIT_ERROR);
@@ -218,6 +225,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	aptHook(&g_cookie, apt_cb, NULL); /* registered from the main thread, before mcpprobe_start */
 	g_hooked = 1;
 	g_inited = 1;
+	mcpprobe_v2_ctr_init(core, tprio); /* ABI 1.1: the idle threads (counting starts at mcpprobe_start) */
 	return 0;
 }
 
@@ -231,6 +239,7 @@ void mcpprobe_start(void)
 	if (g_inited) {
 		mcpprobe_core_start(&g_core);
 		LightEvent_Signal(&g_wake);
+		mcpprobe_v2_ctr_start();
 	}
 }
 
@@ -241,6 +250,7 @@ int mcpprobe_exit(void)
 		return 0;
 	}
 	mcpprobe_core_stop(&g_core); /* no FS call starts from here on; the tick ends at its next check */
+	mcpprobe_v2_ctr_exit();
 	__atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
 	LightEvent_Signal(&g_wake);
 	rc = threadJoin(g_thread, (u64)(MCPPROBE_CHUNK_MS_MAX + MCPPROBE_POLL_MS) * 1000000ULL);
@@ -266,6 +276,7 @@ int mcpprobe_exit(void)
 void mcpprobe_frame_end(void)
 {
 	mcpprobe_core_frame_end(&g_core);
+	mcpprobe_v2_ctr_frame_end();
 }
 
 void mcpprobe_log(const char *fmt, ...)

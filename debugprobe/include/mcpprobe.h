@@ -11,11 +11,14 @@
 #ifndef MCPPROBE_H
 #define MCPPROBE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "mcpprobe_types.h"
 
 #define MCPPROBE(...)      __VA_ARGS__
 #define MCPPROBE_DECL(...) __VA_ARGS__
+
+struct tag_ndspWaveBuf; /* libctru's ndspWaveBuf: the wrapper below takes a pointer, so no libctru header is pulled in here */
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,7 +27,7 @@ extern "C" {
 extern const char mcpprobe_build_id[];
 
 /* 0 ok; never fatal: on an error the header's init_error bit is set and the app runs on. Creates the probe thread
-   (the only allocation) and registers the APT hook. Call from the main thread, after the app's SD/diag init. */
+   (the only allocation, with the idle threads' stacks) and registers the APT hook. Call from the main thread, after the app's SD/diag init. */
 int mcpprobe_init(const mcpprobe_config *cfg);
 /* The boot lines of plan 3.8 (key=value, one per line, no build_id line, no blank line), for an app's own boot
    block. Returns the length (without a NUL), or -1 if cap is too small. */
@@ -49,6 +52,32 @@ void mcpprobe_capture_source(int screen, int eye, mcpprobe_getter g, void *ctx);
 /* Wrap the app's SD saves: busy(1) sets a flag and returns at once (it never waits); the probe makes no new FS call
    while it is set. The app's next FS request may queue behind at most one probe FS request. busy(0) clears it. */
 void mcpprobe_busy(int on);
+
+/* ---- ABI 1.1, helper v2 counters (INTEGRATION.md section 9). All opt-in: a call you do not make leaves its group absent. ---- */
+/* Record what the app is running on: mode 0 = 268 MHz, 1 = 804 MHz (libctru has no getter, so this is the app's own record),
+   the L2 cache and whether the app claims core 2 (a record only). */
+void mcpprobe_set_clock(int mode, int l2_on, int core2_claimed);
+/* A named step of a scripted run (31 characters), and a self-test result i in 0..31 (ok != 0 pass, 0 fail). */
+void mcpprobe_step(const char *name);
+void mcpprobe_selftest(int i, int ok);
+/* The idle threads: mcpprobe_init creates them when MCPPROBE_IDLE is 1 (cores 0, 1 and 2 where the app may use them, lowest
+   priority) and mcpprobe_start() starts the counting. idle_start zeroes the counts and starts a window, idle_stop ends it (the counts stay readable); the
+   server's `idle` request (cmd 5) does the same. */
+void mcpprobe_idle_start(void);
+void mcpprobe_idle_stop(void);
+/* In place of ndspChnWaveBufAdd(chn, buf): queues it, and counts queued / late / dry from the buffers' status at each frame
+   end. mcpprobe_ndsp_peak: the largest |sample| of n signed 16-bit samples the app is about to play (PCM16 only). */
+void mcpprobe_ndsp_queue(int chn, struct tag_ndspWaveBuf *buf);
+void mcpprobe_ndsp_peak(const int16_t *pcm, uint32_t n);
+/* An app that links citro3d: call mcpprobe_c3d_frame_begin(flags) in place of C3D_FrameBegin(flags) (it returns citro3d's result)
+   and mcpprobe_c3d_frame_end(flags) in place of C3D_FrameEnd(flags). Begin is where citro3d waits for the previous frame, so
+   begin carries the hang watch: a call that did not return in MCPPROBE_GPU_HANG_MS counts as a hang. End never waits; it only
+   reads C3D_GetDrawingTime (the GPU time of the last frame). mcpprobe_gpu_guard_begin/end wrap any other wait that may hang
+   (a fence); never nest them. */
+bool mcpprobe_c3d_frame_begin(uint8_t flags);
+void mcpprobe_c3d_frame_end(uint8_t flags);
+void mcpprobe_gpu_guard_begin(void);
+void mcpprobe_gpu_guard_end(void);
 
 #ifdef __cplusplus
 }
