@@ -41,7 +41,7 @@ _REG_NAMES = [*(f"r{i}" for i in range(13)), "sp", "lr", "pc"]
 @dataclass(frozen=True)
 class UFrame:
     pc: int  # for a caller frame, the return address (Thumb bit kept)
-    how: str  # "pc" (the stop itself), "cfi", "fp" or "guessed"
+    how: str  # "pc" (the stop itself), "cfi", "fp", "lr" or "guessed"
 
 
 class StackView:
@@ -182,6 +182,7 @@ def unwind(
     seen = {(regs[_PC], regs[_SP])}
     thumb = first_thumb
     first = True
+    weak: str | None = None  # the first mark that was not CFI: sp is unproven from there on, so deeper CFI frames carry it
     while len(frames) < min(max_frames, MAX_FRAMES):
         lookup_pc = regs[_PC] if first else (regs[_PC] & ~1) - 1  # a return address is one past the call
         row = cfi.row(lookup_pc) if cfi is not None else None
@@ -198,13 +199,15 @@ def unwind(
             break
         if not (nxt[_PC] & ~1) or (is_code is not None and not is_code(nxt[_PC] & ~1)):
             break  # a return address outside the app's text ends the chain (a clean end, or garbage)
-        if how != "lr" and nxt[_SP] <= regs[_SP]:
-            break  # sp must grow on every step: a frame never unwinds downward or onto itself
+        if how != "lr" and (nxt[_SP] < regs[_SP] or (nxt[_SP] == regs[_SP] and not first)):
+            break  # sp must grow on every step (frame 0 may keep it: a leaf or a first prologue instruction has CFA = sp+0)
         key = (nxt[_PC], nxt[_SP])
         if key in seen:
             break  # a loop in the frame chain
         seen.add(key)
-        frames.append(UFrame(nxt[_PC], how))
+        if how != "cfi" and weak is None:
+            weak = how
+        frames.append(UFrame(nxt[_PC], (weak or how) if how == "cfi" else how))
         regs, thumb, first = nxt, bool(nxt[_PC] & 1), False
     if len(frames) == 1 and is_code is not None:
         frames += _guess(view, is_code, {regs[_PC]})[: max_frames - 1]

@@ -144,3 +144,20 @@ def test_frame_hook_describes_the_stop_thread():
     lines = hook(Stop(), [{"id": "p1.2", "registers": regs, "stack": stack.hex()}])
     assert lines[0] == f"{regs['pc']:#x}" and len(lines) == 3
     assert lines[1].endswith(" [fp]") and not lines[0].endswith("]")
+
+
+def test_a_frameless_leaf_at_frame_0_keeps_its_caller():
+    # pc = F0+2: CFA = sp+0 (before the push), so the step keeps sp; the caller in lr must still be shown
+    cfi = CfiIndex.from_elf(cfi_elf())
+    regs = {"pc": F0 + 2, "sp": SP, "lr": F1 + 0x14, "cpsr": 0x10}
+    frames = unwind(regs, words(0, 0, 0, 0), cfi=cfi, is_code=CODE)
+    assert [f.pc for f in frames][:2] == [F0 + 2, F1 + 0x14] and frames[1].how == "cfi"
+
+
+def test_a_cfi_frame_after_an_lr_step_is_not_marked_cfi():
+    # the stop is in F2 (no FDE) and sp is not corrected by the [lr] step: F1's row then reads the stop's own saved r5 as a return address
+    cfi = CfiIndex.from_elf(cfi_elf())
+    regs = {"pc": F2 + 8, "sp": SP, "lr": F1 + 0x14, "cpsr": 0x10}
+    frames = unwind(regs, words(0, F0 + 0x14, 0, 0), cfi=cfi, is_code=CODE)
+    assert frames[1].how == "lr"
+    assert len(frames) >= 3 and frames[2].pc == F0 + 0x14 and frames[2].how != "cfi"
