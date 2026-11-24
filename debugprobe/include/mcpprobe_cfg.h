@@ -32,6 +32,9 @@
 #ifndef MCPPROBE_CHUNK_MS_MAX
 #define MCPPROBE_CHUNK_MS_MAX 1000 /* join timeout of mcpprobe_exit = this + poll_ms */
 #endif
+#ifndef MCPPROBE_STDOUT
+#define MCPPROBE_STDOUT 1 /* 1: mcpprobe_init sends stdout and stderr to the debugger (svcOutputDebugString, lines of 256 bytes at most) */
+#endif
 #ifndef MCPPROBE_STACK_BYTES
 #define MCPPROBE_STACK_BYTES 16384
 #endif

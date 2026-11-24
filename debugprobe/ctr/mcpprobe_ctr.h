@@ -15,4 +15,8 @@ int mcpprobe_ctr_fs_open(void);   /* 0 ok */
 void mcpprobe_ctr_fs_close(void);
 void mcpprobe_ctr_fs_fill(mcpprobe_plat *p);
 
+/* mcpprobe_stdout.c: stdout and stderr through svcOutputDebugString (MCPPROBE_STDOUT); no-ops when it is 0 */
+void mcpprobe_stdout_install(void);
+void mcpprobe_stdout_flush(void);
+
 #endif

@@ -218,6 +218,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	aptHook(&g_cookie, apt_cb, NULL); /* registered from the main thread, before mcpprobe_start */
 	g_hooked = 1;
 	g_inited = 1;
+	mcpprobe_stdout_install(); /* stdout and stderr to the debugger (no-op when MCPPROBE_STDOUT is 0) */
 	return 0;
 }
 
@@ -240,6 +241,7 @@ int mcpprobe_exit(void)
 	if (!g_inited) {
 		return 0;
 	}
+	mcpprobe_stdout_flush();
 	mcpprobe_core_stop(&g_core); /* no FS call starts from here on; the tick ends at its next check */
 	__atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
 	LightEvent_Signal(&g_wake);
