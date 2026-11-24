@@ -150,8 +150,9 @@ async def test_refused_thread_select_ends_the_session(isolated_env, tmp_path) ->
     not out of ``launch`` with a live reader and a stopped app nothing ends."""
     async with catch_client(tmp_path) as rig:
         rig.g.stub.hg_reply = b"E01"
-        with pytest.raises(Exception, match="thread select"):
+        with pytest.raises(Unknown) as raised:  # N-K1-2: a lost handover is UNKNOWN catch_lost_stopped, not a plain GdbError
             await rig.g.client.launch(catch=True)
+        assert raised.value.reason is Reason.CATCH_LOST_STOPPED
         session = rig.g.client.catch_session
         with anyio.fail_after(3):
             while not rig.latches:

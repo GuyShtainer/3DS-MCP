@@ -30,7 +30,7 @@ import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import anyio
 import anyio.abc
@@ -203,6 +203,8 @@ class CatchDeps:
     record_dir: Path | None = None
     boot_count: Callable[[], int | None] | None = None
     armed_bits: Callable[[], int] | None = None
+    mark_owed: Callable[[str], None] | None = None  # LaunchArming.mark_owed: a lost session marks its DISARM owed, never sends it
+    symbolize: Callable[[str], Callable[[Any, list[dict[str, Any]]], list[str]] | None] | None = None  # process name -> the session's frame hook
 
 
 class _UnlockedReader:
@@ -1025,21 +1027,51 @@ class GdbClient:
                 return await self._handover(conn, entry, name, frozenset(p.pid for p in found), timeout)
             return await self._await_listed(timeout, name)
 
-    async def attach(self, name: str, before: frozenset[int] | None) -> ProcessInfo:
-        """R1.9: catch a process that appeared after the AI's own start action. ``before`` is the pid set recorded before that
-        action; a pid in it is REFUSED ``catch_attach_old``, and no ``before`` (no start action in this run) is too. ``vAttach``
-        runs inside ``_halting`` and the same handover as a caught launch follows."""
+    def attach_precheck(self, name: str) -> Manifest:
+        """Everything about an attach decidable without a packet (``n3ds_catch_attach`` runs it before the start action): the flag,
+        the manifest and the denylist, the server's task group, and a live catch. Returns the manifest."""
         self._require_flag("gdb_attach")
         manifest = self.resolve_target(name)
-        pname = manifest.process_name
         if self._spawn is None or self._catch_deps is None:
             raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
-        if before is None:
-            raise Refused(Reason.CATCH_ATTACH_OLD, "no start action was recorded in this run: only a process that appeared after it may be attached")
         held = self._live_catch()
         if held is not None:
             reason = Reason.CATCH_STOPPED if held.state == "stopped" else Reason.CATCH_LIVE
             raise Refused(reason, f"a catch run holds {held.name}: end it before attaching another process")
+        return manifest
+
+    async def end_catch(self, *, kill: bool = False) -> str:
+        """``n3ds_catch_end``: end the live session (a checked ``D``; ``kill`` is ``vKill`` of a stopped app) and close its stream.
+        ``Refused(not_caught)`` with none live. Returns "detached", "killed" or "still listed" (``vKill`` answered but ``osdata``
+        still lists the process)."""
+        session = self._live_catch()
+        if session is None:
+            raise Refused(Reason.NOT_CAUGHT, "no catch run is live")
+        name = session.name
+        async with self._lock:
+            if kill:
+                self._event("process_changing", name)
+            how = await session.end(kill_if_stopped=kill, kill=kill, why="asked")
+            await self._release_session(session)
+            if how != "killed":
+                return how
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"vKill of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return "killed"
+            return "still listed"
+
+    async def attach(self, name: str, before: frozenset[int] | None) -> ProcessInfo:
+        """R1.9: catch a process that appeared after the AI's own start action. ``before`` is the pid set recorded before that
+        action; a pid in it is REFUSED ``catch_attach_old``, and no ``before`` (no start action in this run) is too. ``vAttach``
+        runs inside ``_halting`` and the same handover as a caught launch follows."""
+        manifest = self.attach_precheck(name)
+        pname = manifest.process_name
+        if before is None:
+            raise Refused(Reason.CATCH_ATTACH_OLD, "no start action was recorded in this run: only a process that appeared after it may be attached")
         self.catch_note = ""
         async with self._lock:
             await self._end_attached_checked()
@@ -1088,7 +1120,7 @@ class GdbClient:
         assert deps is not None and self._spawn is not None  # noqa: S101 - launch checked both before any packet
         pid = conn.attached_pid or 0
         try:
-            catchrecord.write(deps.console_id, pid, "stopped", directory=deps.record_dir)
+            catchrecord.write(deps.console_id, pid, "stopped", directory=deps.record_dir, armed_bits=deps.armed_bits() if deps.armed_bits else 0)
         except catchrecord.CatchRecordError:
             halt = _Halt(anyio.current_time(), possibly=True)
             await self._halting(name, halt, lambda: self._detach(conn, halt, timeout))
@@ -1112,6 +1144,8 @@ class GdbClient:
             run_dir=deps.run_dir() if deps.run_dir else None, record_dir=deps.record_dir, timeout=timeout,
             halt_budget=self._calibration.param("halt_budget_s"), touch=deps.touch, before=before,
             boot_count=deps.boot_count() if deps.boot_count else None,
+            symbolize=deps.symbolize(name) if deps.symbolize else None,
+            on_lost=(lambda: deps.mark_owed(name)) if deps.mark_owed else None,
         )  # fmt: skip
         self._conn = None  # the session owns the stream; ``_check`` stays so ``check`` answers from it while the session lives
         self._catch = session
@@ -1140,6 +1174,8 @@ class GdbClient:
             if session.ended is None:  # an ``end`` (not listed) or a loss the session already made is not made twice
                 with anyio.CancelScope(shield=True):
                     await session.lose(f"launch handover error: {type(exc).__name__}")
+            if isinstance(exc, GdbError | Refused):  # N-K1-2: the app is stopped under a lost session: UNKNOWN, never a plain error
+                raise Unknown(Reason.CATCH_LOST_STOPPED, f"the catch handover failed ({type(exc).__name__}); the app may be stopped") from exc
             raise
 
     async def _await_listed(self, timeout: float, name: str = TEST_APP_NAME) -> ProcessInfo:

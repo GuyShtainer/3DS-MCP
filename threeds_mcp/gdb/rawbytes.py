@@ -1,6 +1,6 @@
 """The reply filter of R7: a catch tool's reply never carries a hex run longer than 16 bytes (KIT-PLAN R7, review K1-A N7).
 
-K1-B's tools call ``check_no_raw_bytes`` on every reply text they build. A run is hex words joined by spaces, colons or commas;
+K1-B's tools call ``check_no_raw_bytes`` on every reply text they build. A run is hex words joined by whitespace, colons, commas, quotes or brackets;
 a word may carry a ``0x`` prefix (``0x01020304 0x05060708 ...``), and the prefix is not a byte. Bytes are counted as hex digits
 over two, so a run of ``0x`` words is measured by its digits, not by how many words it has.
 """
@@ -11,7 +11,8 @@ import re
 
 MAX_BYTES = 16
 _WORD = r"(?:0[xX])?[0-9a-fA-F]{2,}"
-_RUN = re.compile(rf"{_WORD}(?:[ :,]+{_WORD})*")
+_SEP = r"[\s:,\"'\[\]]+"  # N-K1-1: spaces, newlines, colons, commas, quotes and brackets (a JSON list or a joined text) all join words
+_RUN = re.compile(rf"{_WORD}(?:{_SEP}{_WORD})*")
 _DIGITS = re.compile(r"(?<![0-9a-zA-Z])0[xX]|[0-9a-fA-F]")
 
 

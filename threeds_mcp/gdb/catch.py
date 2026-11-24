@@ -65,7 +65,7 @@ _ALLOWED_RE: Final = re.compile("|".join(f"(?:{p})" for p in CATCH_PACKET_PATTER
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
 HIO_WRITE_MAX: Final = 4096  # R2.3
 HIO_EUNKNOWN: Final = "F-1,270f"  # errno 9999 (EUNKNOWN) in GDB's File-I/O errno table; it has no ENOSYS (S2). Luma maps it (hio.c)
-READER_POLL_S: Final = 1.0
+READER_POLL_S: Final = 0.05  # also how soon the reader serves an F request a read held back (N-K1-4)
 LOG_TAIL: Final = 2000
 LOG_LINE_MAX: Final = 512
 LOG_FILE_MAX: Final = 8 * 1024 * 1024
@@ -168,6 +168,24 @@ class Ended:
     kind: str = ""  # the stop kind at the end, "" when none
     latched: bool = False
     result: str = ""  # "failed" when a loss was proven harmless, "unknown" when latched
+    reason: Reason | None = None  # a loss's reason code: catch_lost or catch_lost_stopped
+
+
+_HEX_RE = re.compile(rb"(?:[0-9a-fA-F]{2})*")
+
+
+def reply_fits(expect: str, packet: bytes) -> bool:
+    """N-K1-3: does ``packet`` have the shape a request of kind ``expect`` wants? An ``E`` error reply and the empty reply
+    ("not supported") fit every kind."""
+    if not packet or (packet[:1] == b"E" and len(packet) == 3):
+        return True
+    if expect == "ok":
+        return packet == b"OK"
+    if expect == "hex":
+        return _HEX_RE.fullmatch(packet) is not None
+    if expect == "xfer":
+        return packet[:1] in (b"m", b"l")
+    return True
 
 
 @dataclass
@@ -203,12 +221,14 @@ class CatchSession:
         before: frozenset[int] = frozenset(),
         boot_count: int | None = None,
         wall: Callable[[], float] = time.time,
+        on_lost: Callable[[], None] | None = None,
     ) -> None:
         self.stream, self.pid, self.name, self.console_id = stream, pid, name, console_id
         self._latch, self._proof, self._lock = latch, proof, lock or anyio.Lock()
         self._run_dir, self._record_dir = run_dir, record_dir
         self._timeout, self._halt_budget, self._touch, self._clock = timeout, halt_budget, touch, clock
         self._symbolize = symbolize
+        self._on_lost = on_lost  # sync; marks the arming's DISARM owed (N4, R1.11): never sends it
         self.before, self.boot_count = before, boot_count
         self.log = CatchLog(run_dir / "catch" / "log.jsonl" if run_dir else None, wall=wall)
         self.state = "running"  # running / stopped / ended
@@ -218,6 +238,7 @@ class CatchSession:
         self.ended: Ended | None = None
         self.any_z = False
         self.disarm_owed = False
+        self.loss_reported = False  # the first tool that sees the loss answers UNKNOWN; later ones show the log (a cleared latch must not re-latch)
         self.stops_collected = 0
         self.started = self.last_used = clock()
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
@@ -225,10 +246,21 @@ class CatchSession:
         self._waiter: _Waiter | None = None
         self._interrupt_sent = False
         self._deferred: list[bytes] = []
+        self._hold_deferred = False  # a read holds the app halted: deferred F requests are served after it resumes it
         self._lost_started = False
         self._unhooks: list[Callable[[], None]] = []
         self._scope: anyio.CancelScope | None = None
         self._reader_gone = False  # N2: set when the reader task has ended (its group was cancelled at shutdown); requests then read inline
+
+    def status_line(self, wall: Callable[[], float] = time.time) -> str:
+        """The ``n3ds_status`` / ``n3ds_catch_log`` line: ``catch: <app> running since <t>``, ``catch: <app> STOPPED on <kind> since <t>``
+        or ``catch: <app> ended (<why>)``."""
+        since = time.strftime("%H:%M:%S", time.localtime(wall() - (self._clock() - self.started)))
+        if self.ended is not None:
+            return f"catch: {self.name} ended ({self.ended.why})"
+        if self.state == "stopped":
+            return f"catch: {self.name} STOPPED on {self.kind or 'a stop'} since {since}"
+        return f"catch: {self.name} running since {since}"
 
     # -- start and hooks --------------------------------------------------------------------------------------------------
     def start(self, spawn: Callable[..., Any]) -> None:
@@ -345,6 +377,9 @@ class CatchSession:
             with anyio.CancelScope() as scope:
                 self._scope = scope
                 while self.ended is None:
+                    if self._deferred and not self._hold_deferred and self._waiter is None:
+                        await self._serve_deferred()  # only the reader reads the socket, so only it may serve an F request
+                        continue
                     packet = await self.stream.poll_packet(READER_POLL_S)
                     if packet is None:
                         continue
@@ -375,6 +410,8 @@ class CatchSession:
             return
         waiter = self._waiter
         if waiter is not None and waiter.reply is None and waiter.stopped is None:
+            if not reply_fits(waiter.expect, packet):  # N-K1-3: a reply of the wrong kind is a protocol break, the session's loss
+                raise RspError(f"a {waiter.expect!r} reply was expected, got {packet[:12]!r}")
             waiter.reply = packet
             self._interrupt_sent = False  # S4: a waiter's reply ends the question the \x03 asked
             await self._release(waiter)
@@ -383,7 +420,8 @@ class CatchSession:
 
     async def _release(self, waiter: _Waiter) -> None:
         """Serve the F requests that arrived while a request waited, BEFORE the requester can send again, then wake it."""
-        await self._serve_deferred()
+        if not self._hold_deferred:  # N-K1-4: while a read has the app halted, an F request waits for the read's ``finally``
+            await self._serve_deferred()
         waiter.event.set()
 
     async def _route_stop(self, reply: bytes) -> None:
@@ -483,14 +521,18 @@ class CatchSession:
         has already fenced the range to the manifest's regions (``GdbClient._in_regions``)."""
         if self.state == "stopped":
             return await self._m(address, length)
-        kind, _ = await self.interrupt_and_wait()
-        if kind != "interrupt":  # a fault or breakpoint raced the interrupt: that stop is handled, the read goes stopped, no c
-            return await self._m(address, length)
+        self._hold_deferred = True
         try:
-            return await self._m(address, length)
+            kind, _ = await self.interrupt_and_wait()
+            if kind != "interrupt":  # a fault or breakpoint raced the interrupt: that stop is handled, the read goes stopped, no c
+                return await self._m(address, length)
+            try:
+                return await self._m(address, length)
+            finally:
+                if self._still_our_interrupt():  # S5: a fault that arrived mid-read stays stopped, never resumed
+                    await self.continue_()
         finally:
-            if self._still_our_interrupt():  # S5: a fault that arrived mid-read stays stopped, never resumed
-                await self.continue_()
+            self._hold_deferred = False  # N-K1-4: the reader serves the deferred F requests at its next turn, after the read's own ``c``
 
     def _still_our_interrupt(self) -> bool:
         """True while the session is alive, still running, and the last stop is the interrupt this read made (S5)."""
@@ -696,6 +738,8 @@ class CatchSession:
             self._waiter.error = Unknown(Reason.CATCH_LOST, why)
             self._waiter.event.set()
         self.disarm_owed = True
+        if self._on_lost is not None:
+            self._on_lost()
         return was_stopped, kind
 
     async def _lost_body(self, why: str, marked: tuple[bool, str], link_only: bool, force_latch: bool) -> None:
@@ -713,7 +757,7 @@ class CatchSession:
                     except Exception as exc:  # noqa: BLE001 - a proof that cannot run proves nothing: latch
                         self.log.add("note", f"the resume proof failed: {type(exc).__name__}")
                 if moved:
-                    self.ended = Ended(f"lost: {why}", kind, False, "failed")
+                    self.ended = Ended(f"lost: {why}", kind, False, "failed", Reason.CATCH_LOST)
                 else:
                     reason = Reason.CATCH_LOST_STOPPED if was_stopped else Reason.CATCH_LOST
                     text = (
@@ -730,7 +774,7 @@ class CatchSession:
                     except Exception as exc:  # noqa: BLE001 - S8: a failed latch write must not cancel the server; the record stays
                         written = False
                         self.log.add("note", f"the latch write failed: {type(exc).__name__}")
-                    self.ended = Ended(f"lost: {why}", kind, written, "unknown")
+                    self.ended = Ended(f"lost: {why}", kind, written, "unknown", reason)
                     if not written:
                         self._unhook_all()
                         if self._scope is not None:
@@ -794,7 +838,7 @@ class CatchSession:
         if self.state == "stopped" or self.any_z:
             await self._latch(Reason.CATCH_LOST_STOPPED, "the server shut down with the caught app stopped: the console may be at Luma's crash screen; press A to save the crash file, then clear the latch")
             self._lost_started = True
-            await self._finish(Ended("shutdown", self.kind or "", True, "unknown"), remove_record=True)
+            await self._finish(Ended("shutdown", self.kind or "", True, "unknown", Reason.CATCH_LOST_STOPPED), remove_record=True)
             return
         try:
             with anyio.CancelScope(shield=True):  # N2: the checked D finishes even when the server's group is being cancelled
@@ -802,3 +846,15 @@ class CatchSession:
         except (Unknown, Refused):
             if self.ended is None or not self.ended.latched:
                 await self._latch(Reason.CATCH_LOST, "the server shut down and the detach was not confirmed")
+
+
+def catch_guard(client: Any) -> Any:
+    """R1.7: the two-line check of a tool a live catch makes unsafe. ``None`` when no session is live, else REFUSED ``catch_live``
+    (or ``catch_stopped`` when the caught app is stopped on a fault). Use: ``if (held := catch_guard(client)) is not None: return held``."""
+    from threeds_mcp.server.results import refused  # noqa: PLC0415
+
+    session = getattr(client, "catch_session", None)
+    if session is None or session.ended is not None:
+        return None
+    reason = Reason.CATCH_STOPPED if session.state == "stopped" else Reason.CATCH_LIVE
+    return refused(reason, f"a catch run holds {session.name}: end it with n3ds_catch_end first")
