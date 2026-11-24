@@ -277,7 +277,7 @@ def build_wiring(
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=build_link_hooks(runner)),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
-        *build_link_file_tools(link_files, console),
+        *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
         *build_tree_tools(link_files, console, jobs=wiring.jobs, latched=wiring.job_latched, on_unknown=wiring.job_latch),
         *build_grant_tools(runner, grant_view),
         build_save_copy_tool(console, files),
