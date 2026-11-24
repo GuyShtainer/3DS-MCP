@@ -1,5 +1,6 @@
 """The catch record survives a killed server (KIT-PLAN R1.13, review B1)."""
 
+import json
 import os
 import subprocess
 import sys
@@ -70,10 +71,19 @@ async def test_stale_record_keeps_disarm_owed(isolated_env):
 
 
 async def test_live_pid_record_left_alone(isolated_env):
-    catchrecord.write("n1", 7, "stopped", server_pid=os.getppid())  # alive: another server holds the lock
+    catchrecord.write("n1", 7, "stopped", server_pid=os.getppid())  # alive, and it holds the machine lock: another server
+    (state_dir() / "console.lock").write_text(json.dumps({"pid": os.getppid(), "session_dir": "x", "since_wall": 1.0}))
     h = build()
     assert h.rig.guard.pending == [] and h.gate.owed_arm_bits == {}
     assert catchrecord.read("n1") is not None
+
+
+async def test_reused_pid_that_holds_no_lock_is_stale(isolated_env):
+    """S10: after a kill -9 or a reboot the recorded server pid is often another process; alive but not the lock holder, it latches."""
+    catchrecord.write("n1", 7, "stopped", server_pid=os.getppid())  # alive (our parent), no lock file names it
+    h = build()
+    assert h.rig.guard.pending and h.rig.guard.pending[0].startswith("catch_lost_stopped:")
+    assert catchrecord.read("n1") is None
 
 
 async def test_unreadable_record_latches(isolated_env):

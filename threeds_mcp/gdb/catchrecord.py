@@ -9,7 +9,7 @@ The session therefore keeps ``<state>/catch-live-<console id>.json`` on the patt
 * ``update`` rewrites it on each stop, continue and ``Z`` set or cleared.
 * ``remove`` runs only on a clean end (a checked ``D``, a ``vKill`` proven by ``osdata``, a loss whose latch is written or
   whose resume proof showed the app moved), never before.
-* ``stale_at_start`` lists the records whose server pid is dead: the server latches from each one before it serves a tool.
+* ``stale_at_start`` lists the records whose server pid is dead, or alive but not holding the machine lock (a reused pid): the server latches from each one before it serves a tool.
 
 The file holds the console id, the server's pid, the caught pid on the console, the state, whether any ``Z`` is set and the
 link-armed bits the arming object owes a DISARM for. It holds no address, no name of an app and no raw byte (R7).
@@ -149,9 +149,10 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def stale_at_start(directory: Path | None = None) -> list[CatchRecord]:
-    """Every record whose server pid is not alive, in file-name order. A record whose pid is alive is left alone (that
-    server holds the machine lock). An unreadable record counts as stale for the console in its name, as a stopped one:
+def stale_at_start(directory: Path | None = None, lock_holder_pid: int | None = None) -> list[CatchRecord]:
+    """Every record whose server is gone, in file-name order. A server is gone when its pid is dead, or alive but not the process
+    that holds the machine lock now (``lock_holder_pid``): after a ``kill -9`` or a reboot the pid is often reused by another
+    process (S10). A record whose server is alive AND holds the lock is left alone. An unreadable record counts as stale for the console in its name, as a stopped one:
     a damaged file must latch, never be skipped."""
     base = directory or state_dir()
     found: list[CatchRecord] = []
@@ -166,6 +167,6 @@ def stale_at_start(directory: Path | None = None) -> list[CatchRecord]:
             except ValueError:
                 continue
             continue
-        if not pid_alive(record.server_pid):
+        if not pid_alive(record.server_pid) or record.server_pid != lock_holder_pid:
             found.append(record)
     return found
