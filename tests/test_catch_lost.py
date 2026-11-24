@@ -125,3 +125,25 @@ def test_keepalive_options_set() -> None:
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 3
     finally:
         sock.close()
+
+
+async def test_old_stream_closes_before_the_resume_proof(tmp_path) -> None:
+    """S7: Luma holds one debugger socket; the proof's fresh connection must not compete with the old one."""
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        order: list[str] = []
+        real_close = rig.session.stream.aclose
+
+        async def close() -> None:
+            order.append("close")
+            await real_close()
+
+        async def proof() -> str:
+            order.append("proof")
+            return ""
+
+        rig.session.stream.aclose = close  # type: ignore[method-assign]
+        rig.session._proof = proof
+        await rig.stub.drop_socket()
+        await _until_ended(rig)
+        assert order == ["close", "proof"]

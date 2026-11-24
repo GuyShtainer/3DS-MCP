@@ -639,6 +639,7 @@ class CatchSession:
             self._waiter.event.set()
         self.disarm_owed = True
         with anyio.CancelScope(shield=True):
+            await self.stream.aclose()  # S7: the old socket goes first, so the proof's fresh connection does not compete with it
             async with self._lock:  # (3)
                 moved = False
                 if not was_stopped and not force_latch:
@@ -663,8 +664,6 @@ class CatchSession:
                 remove()
         self._unhooks.clear()
         self.log.add("note", f"catch lost: {why}")
-        with anyio.CancelScope(shield=True):
-            await self.stream.aclose()
         if self._scope is not None:
             self._scope.cancel()
 
