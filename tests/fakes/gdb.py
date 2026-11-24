@@ -85,6 +85,7 @@ class FakeRspStub:
         self.thread_ids = ["p%x.%x"]  # qfThreadInfo answers these ("%x" filled with the held pid); a catch run collects them
         self.regs_hex = (b"00000000" * 13) + (0x200000).to_bytes(4, "little").hex().encode() + b"00000000" * 2 + b"10000060"  # g reply
         self.inject_before: dict[str, list[bytes]] = {}  # payload head -> raw frames sent BEFORE its answer (an O or F in between)
+        self.received: list[str] = []  # the same packets, less cut (60 characters)
         self.received_heads: list[str] = []  # every packet head the stub got (R2.5's "all sent packets are allowed" test)
         self.vrun_reply: bytes | None = None  # None: a T05 naming the new process (debug.c:335, thread.c:105)
         self.log: list[str] = []
@@ -185,7 +186,10 @@ class FakeRspStub:
                         tasks.cancel_scope.cancel()
 
                 tasks.start_soon(reader)
-                await self._serve(stream, queue_out)
+                try:
+                    await self._serve(stream, queue_out)
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    pass  # the client closed while the stub was answering (a session's teardown races the last ack)
         finally:
             if self.attached is not None and self._attached_by is stream:
                 self.attached = None
@@ -245,6 +249,7 @@ class FakeRspStub:
                 has_loop = False
                 self.log.append(payload.decode(errors="replace")[:60])
                 self.received_heads.append(payload.decode(errors="replace")[:6])
+                self.received.append(payload.decode(errors="replace")[:60])
                 for raw in self.inject_before.pop(payload.decode(errors="replace")[:1], []):
                     await stream.send(raw)
                 if payload == b"QStartNoAckMode":

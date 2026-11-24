@@ -1,0 +1,50 @@
+"""One reader per session (KIT-PLAN R1.4 (f)): async packets between a request and its reply are sorted, not taken as it."""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.catch_support import catch_rig, run_session
+from threeds_mcp.server.results import Refused
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_output_before_the_reply_is_logged_not_taken(tmp_path) -> None:
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        rig.stub.inject_before["m"] = [__import__("threeds_mcp.gdb.rsp", fromlist=["frame"]).frame(b"O" + b"hello".hex().encode())]
+        data = await rig.session.read(0x100000, 8)
+        assert data[:4] == (7).to_bytes(4, "little")
+        assert any(r["text"] == "hello" and r["kind"] == "debug" for r in rig.session.log.tail)
+
+
+async def test_output_between_interrupt_and_stop(tmp_path) -> None:
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        await rig.stub.push_output("between")
+        kind, _ = await rig.session.interrupt_and_wait()
+        assert kind == "interrupt" and any(r["text"] == "between" for r in rig.session.log.tail)
+
+
+async def test_hio_between_m_and_its_reply_is_deferred(tmp_path) -> None:
+    from threeds_mcp.gdb.rsp import frame
+
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        rig.stub.inject_before["m"] = [frame(b"Fwrite,1,100000,4")]
+        assert len(await rig.session.read(0x100000, 8)) == 8
+        import anyio
+
+        await anyio.sleep(0.1)
+        assert rig.stub.sent("F4")  # served after the read, with the exact byte count
+
+
+async def test_stop_while_waiting_for_hex_is_handled_and_raised(tmp_path) -> None:
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        rig.stub.crash_reply = b"T0bthread:p1.1;core:0;d:00002000;f:10000100;"  # a fault answers the next m
+        with pytest.raises(Refused) as caught:
+            await rig.session._m(0x100000, 8)
+        assert caught.value.reason.value == "catch_stopped"
+        assert rig.session.kind == "fault" and rig.session.state == "stopped"

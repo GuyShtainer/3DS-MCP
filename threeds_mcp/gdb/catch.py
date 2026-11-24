@@ -71,7 +71,7 @@ def packet_head(packet: bytes | str) -> str:
     if text.startswith("qXfer:"):
         return ":".join(text.split(":", 2)[:2])
     if text.startswith("vCont;"):
-        return text[:6]
+        return text[:7]
     if text[:1] in ("Z", "z"):
         return text[:2]
     if text[:2] in ("Hg", "Hc"):
@@ -239,6 +239,8 @@ class CatchSession:
         head = packet_head(packet)
         if head not in CATCH_PACKETS:
             raise Refused(Reason.CATCH_PACKET, f"the catch connection never sends {head!r}")
+        if head.startswith("qXfer:") and ":write:" in (packet.decode("latin-1") if isinstance(packet, bytes) else packet):
+            raise Refused(Reason.CATCH_PACKET, "the catch connection never writes a qXfer object")
         self.sent.append(head)
         if head == "\x03":
             await self.stream.send_interrupt()
@@ -267,7 +269,6 @@ class CatchSession:
                 self._waiter = None
             if waiter.error is not None:
                 raise waiter.error
-            await self._serve_deferred()
             if waiter.stopped is not None:
                 raise Refused(Reason.CATCH_STOPPED, "the app stopped while the request waited")
             assert waiter.reply is not None  # noqa: S101
@@ -314,9 +315,14 @@ class CatchSession:
         waiter = self._waiter
         if waiter is not None and waiter.reply is None and waiter.stopped is None:
             waiter.reply = packet
-            waiter.event.set()
+            await self._release(waiter)
         else:
             self.log.add("note", f"unexpected packet {packet[:24]!r} dropped")
+
+    async def _release(self, waiter: _Waiter) -> None:
+        """Serve the F requests that arrived while a request waited, BEFORE the requester can send again, then wake it."""
+        await self._serve_deferred()
+        waiter.event.set()
 
     async def _route_stop(self, reply: bytes) -> None:
         waiter = self._waiter
@@ -328,12 +334,12 @@ class CatchSession:
             return
         if waiter is not None and waiter.expect == "stop" and waiter.reply is None:
             waiter.reply = reply  # the request that wanted a stop takes it and handles it
-            waiter.event.set()
+            await self._release(waiter)
             return
         await self.on_stop(reply, from_reader=True)
         if waiter is not None and waiter.reply is None:
             waiter.stopped = reply
-            waiter.event.set()
+            await self._release(waiter)
 
     # -- stops ------------------------------------------------------------------------------------------------------------
     async def on_stop(self, reply: bytes, *, entry: bool = False, from_reader: bool = False) -> StopKind:
