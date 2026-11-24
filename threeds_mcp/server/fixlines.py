@@ -63,6 +63,10 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.ELF_TOO_BIG: ("that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.", frozenset({R})),
     # K8
     Reason.RUN_INCOMPARABLE: ("Run both again with this server (it writes results.json when a run ends), then diff.", frozenset({R})),
+    # K14
+    Reason.AUDIO_INPUT_ABSENT: ("Plug the console's headphone socket into the Mac's input, then ask again.", frozenset({R})),
+    Reason.ROOM_MIC_NOT_ALLOWED: ("The room microphone needs Guy's yes for this sitting.", frozenset({R})),
+    Reason.AUDIO_BUSY: ("Another audio capture holds the Mac's audio input; ask again when it ends.", frozenset({R})),
 }
 
 

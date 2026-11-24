@@ -1,0 +1,242 @@
+"""K14: ``n3ds_audio_capture`` on tones made by our own code, through an injected runner (KIT-PLAN section 2.K14).
+
+Fails on today's main: ``screens/audio.py`` does not exist. No real ffmpeg (S13): the autouse fixture makes
+``subprocess`` inside ``screens/audio.py`` raise, so a path that skipped the injected runner fails.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
+from threeds_mcp.screens import audio
+from threeds_mcp.screens.audio import AudioRun, analyse, build_audio_tools, capture_locks
+from threeds_mcp.server.results import Reason, ResultClass, Refused
+
+pytestmark = pytest.mark.anyio
+
+RATE = audio.SAMPLE_RATE
+CABLE = "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n[AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n[AVFoundation indev @ 0x1] [1] USB Audio Device\n"
+ROOM_ONLY = "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n[AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n"
+NONE = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n[AVFoundation indev @ 0x1] [0] Camera\n"
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+def _boom(*_a, **_k):
+    raise AssertionError("ffmpeg must come through the injected runner")
+
+
+@pytest.fixture(autouse=True)
+def no_real_ffmpeg(monkeypatch):
+    stub = SimpleNamespace(run=_boom, Popen=_boom, DEVNULL=-3, PIPE=-1, TimeoutExpired=TimeoutError)
+    monkeypatch.setattr(audio, "subprocess", stub)
+
+
+def sine(seconds=2.0, hz=440.0, amp=0.5, silent_every=0, buf=1600):
+    out = []
+    for i in range(int(seconds * RATE)):
+        gap = silent_every and (i // buf) % silent_every == silent_every - 1
+        out.append(0 if gap else int(amp * 32767 * math.sin(2 * math.pi * hz * i / RATE)))
+    return out
+
+
+def write_wav(path: Path, samples):
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+
+class Runner:
+    """Records every command; the capture command writes ``samples`` to its output path."""
+
+    def __init__(self, samples, listing=CABLE, code=0):
+        self.samples, self.listing, self.code, self.commands = samples, listing, code, []
+
+    def __call__(self, command, timeout):
+        self.commands.append((list(command), timeout))
+        if "-list_devices" in command:
+            return AudioRun(1, self.listing)
+        if self.code == 0:
+            write_wav(Path(command[-1]), self.samples)
+        return AudioRun(self.code, "")
+
+
+def rig(tmp_path, samples=None, **kw):
+    runner = Runner(sine() if samples is None else samples, **{k: kw.pop(k) for k in ("listing", "code") if k in kw})
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: None))
+    spec = build_audio_tools(console, runner=runner, platform="darwin", directory=lambda: tmp_path, **kw)[0]
+    return spec, runner
+
+
+async def call(spec, **kw):
+    return await spec.fn(SimpleNamespace(), **kw)
+
+
+# ---- the analysis ---------------------------------------------------------------------------------------------------
+def test_a_clean_sine_has_level_frequency_and_no_gaps_or_clicks():
+    a = analyse(sine(amp=0.5), RATE)
+    assert -6.5 < a.peak_db < -5.5 and -9.5 < a.rms_db < -8.5
+    assert a.frequency_hz is not None and abs(a.frequency_hz - 440) < 9
+    assert a.gaps == () and a.clicks == 0 and not a.silent and len(a.loudness_db) == 20
+
+
+def test_silence_every_fourth_buffer_is_found_as_gaps():
+    a = analyse(sine(silent_every=4), RATE)
+    assert len(a.gaps) >= 4 and all(length >= 90 for _s, length in a.gaps)
+    assert a.frequency_hz is not None and abs(a.frequency_hz - 440) < 9
+    assert analyse(sine(), RATE).gaps == ()  # the clean tone has none
+
+
+def test_silence_is_silence():
+    a = analyse([0] * RATE, RATE)
+    assert a.silent and a.frequency_hz is None and a.gaps == () and a.peak_db == audio.FLOOR_DB
+
+
+def test_a_click_is_a_step_above_the_threshold():
+    clip = sine(amp=0.1)
+    clip[8000] = 30000
+    assert analyse(clip, RATE).clicks == 1
+
+
+# ---- the tool -------------------------------------------------------------------------------------------------------
+async def test_the_cable_capture_runs_the_exact_commands_and_reports_numbers(tmp_path):
+    spec, runner = rig(tmp_path, sine(seconds=3))
+    res = await call(spec, seconds=3)
+    assert res.cls is ResultClass.OK and "1 click" not in res.text and "0 gap(s)" in res.text
+    assert "room sound" not in res.text and "ndsp ran-dry counter not read" in res.text
+    check_no_raw_bytes(res.text)
+    listing, capture = runner.commands
+    assert listing[0] == audio.list_command()
+    out = Path(capture[0][-1])
+    assert capture[0] == audio.capture_command(1, 3.0, out) and capture[0][capture[0].index("-i") + 1] == ":1"
+    assert out.parent == tmp_path / "audio" and out.is_file()  # the clip stays in a state folder; the reply has its name only
+    assert str(tmp_path) not in res.text and res.data["file"] == out.name
+
+
+async def test_gaps_are_found_in_the_second_clip_and_not_the_first(tmp_path):
+    clean, _ = rig(tmp_path / "a", sine())
+    gappy, _ = rig(tmp_path / "b", sine(silent_every=4))
+    assert (await call(clean)).data["gaps"] == 0
+    assert (await call(gappy)).data["gaps"] >= 4
+
+
+async def test_ndsp_counter_before_and_after_sits_beside_the_gaps(tmp_path):
+    reads = iter([3, 8])
+
+    async def reader(_session):
+        return next(reads)
+
+    spec, _ = rig(tmp_path, sine(silent_every=4), dry_reader=reader)
+    res = await call(spec)
+    assert "ran dry 5 time(s)" in res.text and res.data["ndsp_dry_before"] == 3 and res.data["ndsp_dry_after"] == 8
+
+
+async def test_a_counter_that_cannot_be_read_is_not_read_not_a_failure(tmp_path):
+    async def reader(_session):
+        raise OSError("no helper")
+
+    spec, _ = rig(tmp_path, dry_reader=reader)
+    res = await call(spec)
+    assert res.cls is ResultClass.OK and res.data["ndsp_dry_before"] is None
+
+
+async def test_room_is_refused_without_the_yes_and_nothing_is_started(tmp_path):
+    spec, runner = rig(tmp_path)
+    res = await call(spec, input="room")
+    assert res.cls is ResultClass.REFUSED and res.reason is Reason.ROOM_MIC_NOT_ALLOWED and runner.commands == []
+
+
+async def test_room_with_the_yes_says_room_sound_and_uses_the_room_mic(tmp_path):
+    (tmp_path / audio.ROOM_MIC_FLAG).write_text("yes")
+    spec, runner = rig(tmp_path)
+    res = await call(spec, input="room")
+    assert res.cls is ResultClass.OK and res.text.startswith("room sound:") and res.data["room_sound"] is True
+    assert runner.commands[1][0][runner.commands[1][0].index("-i") + 1] == ":0"
+    assert audio.clear_room_mic_yes(tmp_path) and not audio.room_mic_yes(tmp_path)
+
+
+async def test_the_cable_never_falls_back_to_the_room_mic(tmp_path):
+    spec, runner = rig(tmp_path, listing=ROOM_ONLY)
+    res = await call(spec)
+    assert res.reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1  # only the listing ran
+
+
+async def test_no_audio_device_at_all_is_input_absent(tmp_path):
+    spec, _ = rig(tmp_path, listing=NONE)
+    assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT
+
+
+async def test_bad_arguments_are_refused(tmp_path):
+    spec, runner = rig(tmp_path)
+    for kw in ({"seconds": 0.5}, {"seconds": 31}, {"input": "usb"}):
+        res = await call(spec, **kw)
+        assert res.reason is Reason.BAD_ARGUMENT
+    assert runner.commands == []
+
+
+async def test_an_ffmpeg_failure_is_failed(tmp_path):
+    spec, _ = rig(tmp_path, code=1)
+    res = await call(spec)
+    assert res.cls is ResultClass.FAILED and "exit 1" in res.text
+
+
+async def test_another_platform_is_refused(tmp_path):
+    console = SimpleNamespace(run=None)
+    spec = build_audio_tools(console, runner=Runner([0]), platform="linux", directory=lambda: tmp_path)[0]
+    assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT
+
+
+# ---- the locks ------------------------------------------------------------------------------------------------------
+async def test_a_second_capture_is_audio_busy_naming_the_holder_and_the_locks_are_freed(tmp_path):
+    spec, _ = rig(tmp_path)
+    with capture_locks(tmp_path):
+        res = await call(spec)
+        assert res.cls is ResultClass.REFUSED and res.reason is Reason.AUDIO_BUSY and f"pid {__import__('os').getpid()}" in res.text
+    assert (await call(spec)).cls is ResultClass.OK  # freed
+    assert (await call(spec)).cls is ResultClass.OK  # and freed again after a capture
+
+
+async def test_both_stream_slots_held_is_stream_busy_and_the_audio_lock_is_given_back(tmp_path):
+    folder = tmp_path / audio.BUDGET_FOLDER
+    held = [audio._try_lock(folder, name, {"pid": 1, "console": "n1", "tool": "stream", "since": 0}) for name in audio.STREAM_LOCKS]
+    spec, runner = rig(tmp_path)
+    try:
+        res = await call(spec)
+        assert res.reason is Reason.STREAM_BUSY and runner.commands == []
+    finally:
+        for h in held:
+            audio._release(h)
+    assert (await call(spec)).cls is ResultClass.OK  # audio.lock was not left held
+
+
+def test_one_free_stream_slot_is_enough(tmp_path):
+    folder = tmp_path / audio.BUDGET_FOLDER
+    first = audio._try_lock(folder, audio.STREAM_LOCKS[0], {"pid": 1, "console": "n1", "tool": "s", "since": 0})
+    try:
+        with capture_locks(tmp_path):
+            pass
+    finally:
+        audio._release(first)
+
+
+def test_the_guard_against_real_subprocess_works():
+    with pytest.raises(AssertionError):
+        audio.run_ffmpeg(["ffmpeg"], 1.0)
+
+
+def test_the_capture_locks_raise_refused_directly(tmp_path):
+    with capture_locks(tmp_path), pytest.raises(Refused):
+        with capture_locks(tmp_path):
+            pass
