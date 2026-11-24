@@ -41,6 +41,10 @@
  *     --hash-s <n>           every SELFTEST fake job lasts n seconds of that clock (a 5-minute hash is --hash-s 300)
  *     --stall-s <n>          the worker waits n seconds before it takes a queued command (an SD call that stalls)
  *     --drop-after-frame <n> close the connection once the console has sent n frames on it
+ *     --drop-update-end      once, the reply to the staged update's END frame (FS_WRITE_END of a SELF_UPDATE) is lost: the file is staged and
+ *                            offered, the connection is closed before the OK goes out (H2-GAPS 4.2 item 3). The console stays up and its
+ *                            journal says done ok, so the Mac settles it OK by proof
+ *     --drop-update-end-gone the same, and the console then stops answering at all (the fake exits): the proof cannot be asked, UNKNOWN
  *     --cut-after <n>        a power cut: file call number n+1 after the start, and every later one, fail (the card is an in-memory one)
  *     --fail-journal         every journal `begin` fails (the card refuses the write): ERR JOURNAL
  *     --stream               the live screen (capability bit 10): STREAM_START/SET/STOP work; a bar moves on the top screen
@@ -146,6 +150,7 @@ typedef struct {
     unsigned hash_s;
     unsigned stall_s;
     unsigned drop_after;
+    int drop_update_end;    /* --drop-update-end (1) / --drop-update-end-gone (2): lose the END reply of a staged update, once */
     long cut_after;
     int fail_journal;
     int reboot_fails;
@@ -194,6 +199,7 @@ static uint32_t g_boot = 7u;
 static uint32_t g_stall_until;
 static int g_stalling;
 static int g_fs_dropped; /* --fs-drop-at fired */
+static int g_upd_dropped; /* --drop-update-end fired */
 #ifdef MCP_TITLES
 static CmdTitle g_title; /* static: about 40 KB */
 static unsigned long g_finishes_seen; /* --drop-on-finish */
@@ -367,6 +373,10 @@ static int parse_opts(int argc, char **argv, Opts *o)
             o->am_refuse_cancel = 1;
         } else if (strcmp(a, "--am-no-keep-ticket") == 0) {
             o->am_no_keep_ticket = 1;
+        } else if (strcmp(a, "--drop-update-end") == 0) {
+            o->drop_update_end = 1;
+        } else if (strcmp(a, "--drop-update-end-gone") == 0) {
+            o->drop_update_end = 2;
         } else if (strcmp(a, "--drop-on-finish") == 0) {
             o->drop_on_finish = 1;
         } else if (v == NULL) {
@@ -980,6 +990,21 @@ static int serve_all(PxSock *lp, const Opts *o, unsigned port)
             }
         }
 #endif
+        if (o->drop_update_end && !g_upd_dropped) {
+            uint32_t upd_build = 0;
+            uint8_t upd_sha4[4];
+            if (cmd_update_info(&g_cmd, &upd_build, upd_sha4)) { /* the END ran and the file is offered: its OK has not gone out yet */
+                g_upd_dropped = 1;
+                for (i = 0; i < PX_CONNS; i++) {
+                    if (g_used[i]) {
+                        close_conn((int)i);
+                    }
+                }
+                if (o->drop_update_end == 2) {
+                    return 0; /* the console is gone: nothing answers a reconnect or an OP_QUERY */
+                }
+            }
+        }
         if (worked) {
             for (i = 0; i < PX_CONNS; i++) {
                 if (g_used[i] && session_pump(&g_sess[i]) != 0) {
@@ -1073,7 +1098,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: fakeconsole --port N [--key-hex H] [--once] [--idle-s N] [--fmt N] [--stride N]\n"
                         "       [--top-wide|--top-3d] [--menu] [--free N] [--floor N] [--top-addr HEX]\n"
                         "       [--arm] [--radio] [--arm-state N] [--arm-hand BITS] [--arm-byte-input V] [--arm-byte-debugger V] [--status-len N] [--running-title HEX] [--fake-clock K] [--hash-s N] [--stall-s N]\n"
-                        "       [--drop-after-frame N] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
+                        "       [--drop-after-frame N] [--drop-update-end|--drop-update-end-gone] [--cut-after N] [--fail-journal] [--reboot-fails] [--max-conns N]\n"
                         "       [--titles] [--delete-setting N] [--title HEX:VER:SIZE[:o][:p]] [--protect HEX] [--title-fill N] [--am-*] [--drop-on-finish]\n"
                         "       [--stream] [--stream-still N] [--stream-stall-after N] [--stream-stall-for MS] [--stream-load MS]\n");
         return 2;

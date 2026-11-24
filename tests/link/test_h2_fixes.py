@@ -122,3 +122,55 @@ async def test_the_grant_tools_carry_the_route_on_the_real_hello(rig):
     assert head.startswith("OK") and got["route"] == "link" and got["folders"] == [], (head, got)
     head, got = await rig.call("n3ds_grant_folder", folders=["/luma"], user_words="try luma")
     assert head.startswith("REFUSED grant_never")  # refused before anything is sent: no route to report
+
+
+# ---- F1: the fake loses exactly the END reply of a staged update ----------------------------------------------------------
+def _update(fake_port, build_dir):
+    import io  # noqa: PLC0415
+
+    from threeds_mcp.rosalina.update import run_update  # noqa: PLC0415
+
+    out, err = io.StringIO(), io.StringIO()
+    code = run_update(out, err, target=link.LinkTarget("127.0.0.1", KEY, fake_port), build_dir=build_dir,
+                      link_factory=lambda t: link.Link(t, clock=link.Clock(200.0), io_timeout=5.0))
+    return code, out.getvalue(), err.getvalue()
+
+
+def _module_build(tmp_path):
+    from tests.rosalina.test_cxi import make_file  # noqa: PLC0415
+    from tests.rosalina.test_install import write_build  # noqa: PLC0415
+
+    return write_build(tmp_path / "b", make_file(), build_number=432)
+
+
+@pytest.fixture
+def pinned(tmp_path, monkeypatch):
+    from tests.rosalina.test_cxi import CAP  # noqa: PLC0415
+    from threeds_mcp.rosalina import install  # noqa: PLC0415
+
+    pins = tmp_path / "pins.env"
+    pins.write_text(f"LUMA_TAG=v13.4\nSIZE_CAP={CAP}\n", encoding="utf-8")
+    monkeypatch.setattr(install, "PINS_FILE", pins)
+
+
+def test_the_fake_stages_an_update_when_nothing_is_dropped(fake, tmp_path, pinned, isolated_env):
+    code, out, err = _update(fake().port, _module_build(tmp_path))
+    assert code == 0 and "staged:" in out, (out, err)
+
+
+def test_a_lost_end_reply_is_settled_ok_by_proof_while_the_console_can_vouch(fake, tmp_path, pinned, isolated_env):
+    from threeds_mcp.config import state_dir  # noqa: PLC0415
+    from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE  # noqa: PLC0415
+
+    code, out, err = _update(fake("--drop-update-end").port, _module_build(tmp_path))
+    assert code == 0 and "staged:" in out, (out, err)  # the journal's done ok proves the stage ran: no latch
+    assert not (state_dir() / PENDING_LATCH_FILE).exists()
+
+
+def test_a_lost_end_reply_of_a_staged_update_is_unknown_and_latched(fake, tmp_path, pinned, isolated_env):
+    from threeds_mcp.config import state_dir  # noqa: PLC0415
+    from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE  # noqa: PLC0415
+
+    code, out, err = _update(fake("--drop-update-end-gone").port, _module_build(tmp_path))
+    assert code == 1 and "UNKNOWN" in err and "staged:" not in out, (out, err)
+    assert (state_dir() / PENDING_LATCH_FILE).exists()
