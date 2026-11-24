@@ -55,7 +55,7 @@ def _hex(text: str | None) -> int | None:
 
 def parse_errdisp(text: str) -> ErrReport:
     """Parse the newest entry of ``text``; an empty or foreign text gives a report with every field None."""
-    text = text[:MAX_TEXT_BYTES].replace("\r\n", "\n")
+    text = text[-MAX_TEXT_BYTES:].replace("\r\n", "\n")
     parts = [p for p in text.split(SEPARATOR) if p.strip()]
     entry = parts[-1] if parts else ""
     fields: dict[str, str] = {}

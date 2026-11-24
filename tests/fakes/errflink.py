@@ -58,6 +58,7 @@ class World:
         self.presses: list[tuple[str, ...]] = []
         self.reboots: list[bool] = []
         self.shots = 0
+        self.ranges: list[tuple[int, int]] = []
 
 
 class FakeClient:
@@ -108,7 +109,15 @@ class FakeFsOps:
 
     def get(self, path: str, cap: int, budget_s: float | None = None) -> link.Settled:
         if path in self.world.files:
+            if len(self.world.files[path]) > cap:  # as FsOps.get does
+                return link._failed("too_big", "console_reply", f"{path} is {len(self.world.files[path])} bytes; one read is at most {cap}")
             return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=self.world.files[path])
+        return link._failed("not_found", "read_only", path)
+
+    def read_range(self, path: str, offset: int, length: int) -> link.Settled:
+        if path in self.world.files:
+            self.world.ranges.append((offset, length))
+            return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=self.world.files[path][offset : offset + length])
         return link._failed("not_found", "read_only", path)
 
 
@@ -142,3 +151,4 @@ class Rig:
 
     async def text(self, tool: str, **kw: Any) -> str:
         return await self.rig.text(tool, **kw)
+

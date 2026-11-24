@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from threeds_mcp.files.errdisp import SEPARATOR
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.screens.image import Pixels
@@ -26,9 +27,10 @@ from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, Template, match_sco
 
 ERRDISP_PATH = "/luma/errdisp.txt"
 TEMPLATE_NAME = "errdisp-top"
+SEPARATOR_BYTES = SEPARATOR.encode()
 PRESS_WAIT_S = 5.0
 POLL_S = 0.5
-READ_CAP_BYTES = 256 * 1024
+TAIL_BYTES = 64 * 1024  # the log only grows and the newest entry is at its end: read this much of the tail
 
 
 def screen_matches(pixels: Pixels, template: Template) -> tuple[bool, float]:
@@ -82,13 +84,23 @@ def recover(lk: link.Link, ops: FsOps, *, pressed: bool, baseline: int | None, b
     refusal = read_allowed(ERRDISP_PATH)
     if refusal is not None:
         return Recovery(settled=refusal)
-    got = ops.get(ERRDISP_PATH, READ_CAP_BYTES, max(end - lk.clock.now(), 1.0))
-    if got.kind is link.ResultKind.OK:
-        data: bytes = got.value  # type: ignore[assignment]
-        return Recovery(text=data, file_size=len(data), appeared_before_reboot=appeared)
+    found = ops.stat(ERRDISP_PATH, max(end - lk.clock.now(), 1.0))
+    if found.kind is link.ResultKind.FAILED and found.code == "not_found":
+        return Recovery(appeared_before_reboot=appeared)
+    if found.kind is not link.ResultKind.OK:
+        return Recovery(settled=found)
+    size = int(found.value.size)  # type: ignore[union-attr]
+    offset = max(size - TAIL_BYTES, 0)
+    got = ops.read_range(ERRDISP_PATH, offset, size - offset)
     if got.kind is link.ResultKind.FAILED and got.code == "not_found":
         return Recovery(appeared_before_reboot=appeared)
-    return Recovery(settled=got)
+    if got.kind is not link.ResultKind.OK:
+        return Recovery(settled=got)
+    data: bytes = got.value  # type: ignore[assignment]
+    if offset > 0:  # the cut falls inside an entry: start at the first whole one
+        cut = data.find(SEPARATOR_BYTES)
+        data = data[cut + len(SEPARATOR_BYTES):] if cut >= 0 else data
+    return Recovery(text=data, file_size=size, appeared_before_reboot=appeared)
 
 
 def describe(report: object) -> str:

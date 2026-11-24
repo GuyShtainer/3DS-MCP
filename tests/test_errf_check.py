@@ -38,6 +38,12 @@ def test_errdisp_parse_result_failure_and_newest_entry():
     assert report.entries == 2
 
 
+def test_errdisp_parse_keeps_the_newest_entry_of_a_long_text():
+    old = errdisp_text(kind="generic", pc=0x1111, process="old") * 3000  # far over the parser's cap
+    report = parse_errdisp(old + errdisp_text(kind="generic", pc=0x2222, process="newest"))
+    assert report.process == "newest" and report.pc == 0x2222
+
+
 def test_errdisp_parse_never_raises_on_odd_text():
     assert parse_errdisp("").error_type is None and parse_errdisp("\x00garbage\n-----").pc is None
 
@@ -120,6 +126,16 @@ async def test_a_file_that_did_not_grow_since_the_last_check_is_not_reported_as_
     assert "may be an old one" in first
     second = await rig.text("n3ds_errf_check")  # the same file again: Rosalina wrote nothing new
     assert "no new errdisp entry" in second
+
+
+async def test_a_300_kib_log_is_read_by_its_tail(rig):
+    rig.world.armed = 0
+    old = entry(kind="generic", pc=0x1111, process="old")
+    rig.world.file_on_reboot = old * (300 * 1024 // len(old) + 1) + entry(kind="generic", pc=0x2222, process="newest")
+    assert len(rig.world.file_on_reboot) > 300 * 1024
+    text = await rig.text("n3ds_errf_check")
+    assert text.startswith("OK: error screen: generic in newest") and "at 0x00002222" in text
+    assert len(rig.world.ranges) == 1 and rig.world.ranges[0][1] <= 64 * 1024 and rig.world.ranges[0][0] > 0
 
 
 async def test_the_template_is_needed(monkeypatch, tmp_path):
