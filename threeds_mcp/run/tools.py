@@ -62,11 +62,11 @@ async def _latch_state(console: Console, local_latch: Callable[[], str | None]) 
     return latch or local, unreachable
 
 
-def _write_results(folder: str, provider: Callable[[], ResultsContext] | None) -> bool:
+def _write_results(folder: str, provider: Callable[[], ResultsContext] | None, verdict: str | None = None) -> bool:
     """Write ``results.json`` into the finished run's folder; False (logged) on any failure, never an error to the caller."""
     try:
         ctx = provider() if provider is not None else ResultsContext()
-        write_results(Path(folder), ctx)
+        write_results(Path(folder), ctx, verdict)
     except Exception as exc:  # noqa: BLE001 - a summary file must never undo a run end
         LOG.warning("results.json not written for %s: %r", folder, exc)
         return False
@@ -114,7 +114,7 @@ def build_run_tools(
             return refused(_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
-        wrote = _write_results(info.folder, results_context)
+        wrote = _write_results(info.folder, results_context, info.verdict)
         return ok(f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)"),
                   **dataclasses.asdict(info))
 
