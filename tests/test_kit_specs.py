@@ -25,6 +25,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 MERGED_STEPS: frozenset[str] = frozenset(
     [
         "K2",
+        "K4a",
     ]
 )
 

@@ -32,6 +32,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->perm_bits = 0xFFu; /* not read until the glue has read mcp.ini (STATUS byte 108) */
     c->delete_setting = 0xFFu;
     c->auto_worker = 1;
+    c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT; /* PROTOCOL 7: bits 2 and 11, code that is always here */
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
 }
 
@@ -46,6 +47,10 @@ const char *cmd_name(uint8_t type)
         return "NET_RELEASE";
     case CMD_T_REBOOT:
         return "REBOOT";
+#ifdef MCP_RADIO
+    case CMD_T_RADIO_OFF:
+        return "RADIO_OFF";
+#endif
     case CMD_T_SELF_REMOVE:
         return "SELF_REMOVE";
     case CMD_T_SELFTEST:
@@ -89,6 +94,10 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return cmd_keep_awake(s, h, payload);
     case CMD_T_NET_RELEASE:
         return cmd_net_release(s, h, payload);
+#ifdef MCP_RADIO
+    case CMD_T_RADIO_OFF:
+        return cmd_radio_off(s, h, payload);
+#endif
     case CMD_T_REBOOT:
         return cmd_reboot(s, h, payload);
     case CMD_T_SELF_REMOVE:
@@ -150,6 +159,23 @@ int cmd_outstanding(const Session *s)
     return r;
 }
 
+#ifdef MCP_RADIO
+/* R1: a RADIO_OFF is accepted and not ended: its entry is not free, or its `done` line is still owed. Core state only, caller holds plat_lock. */
+static int radio_off_live(const CmdCtx *c)
+{
+    unsigned i;
+    if (c->radio.pending_done != 0u) {
+        return 1;
+    }
+    for (i = 0; i < CMD_PEND_MAX; i++) {
+        if (c->pend[i].state != PEND_FREE && c->pend[i].type == CMD_T_RADIO_OFF) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 /* One body for both forms. has_op = 1: payload starts with the op id (checked against the journal and the pending list);
  * 0: no op id, the entry is nolog. */
 static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payload, int has_op, uint8_t kind, uint8_t arg8,
@@ -159,6 +185,7 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
     CmdPend *p = NULL;
     unsigned i;
     unsigned err = 0u;
+    uint32_t err_detail = 0u;
     int no_journal_refused;
     if (queued != NULL) {
         *queued = 0;
@@ -183,6 +210,11 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
         err = MCP_E_BAD_OP_ID; /* the same id again while it is still here */
     } else if (outstanding_locked(c, s->serial)) {
         err = MCP_E_BUSY;
+#ifdef MCP_RADIO
+    } else if (radio_off_live(c) && kind >= JOB_WRITE && kind <= JOB_RECOVERY) {
+        err = MCP_E_BUSY; /* R1: no bulk job queues behind a wireless off (it would get its OK, then be cut by the park) */
+        err_detail = RADIO_BUSY_OFF;
+#endif
     } else {
         for (i = 0; i < CMD_PEND_MAX && p == NULL; i++) {
             if (c->pend[i].state == PEND_FREE) {
@@ -211,7 +243,7 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
     }
     plat_unlock();
     if (err != 0u) {
-        return (session_err(s, err, 0) != 0) ? 1 : 0;
+        return (session_err(s, err, err_detail) != 0) ? 1 : 0;
     }
     if (queued != NULL) {
         *queued = 1;
@@ -502,6 +534,9 @@ static void finish(CmdCtx *c, CmdPend *p)
             }
             cmd_fs_undelivered(c, p);
             cmd_title_undelivered(c, p);
+#ifdef MCP_RADIO
+            cmd_radio_undelivered(c, p);
+#endif
             release_c(c, p);
         }
         return;
@@ -522,6 +557,10 @@ static int exec(CmdCtx *c, CmdPend *p)
     case CMD_T_DISARM:
     case CMD_T_NET_RELEASE:
         return cmd_exec_link(c, p);
+#ifdef MCP_RADIO
+    case CMD_T_RADIO_OFF:
+        return cmd_exec_radio(c, p);
+#endif
     default:
         if (cmd_fs_is_type(p->type)) {
             return cmd_exec_fs(c, p);
@@ -581,6 +620,9 @@ static void run_post(CmdCtx *c, CmdPend *p)
     if (!p->delivered) { /* the Mac never heard OK: the link stays as it is */
         cmd_fs_undelivered(c, p);
         cmd_title_undelivered(c, p);
+#ifdef MCP_RADIO
+        cmd_radio_undelivered(c, p);
+#endif
         if (c->journal != NULL && !p->nolog && NOT_DEFER(p)) {
             JournalLine l;
             fill_line(c, p, JSTEP_CANCEL, 0u, &l);
@@ -592,6 +634,10 @@ static void run_post(CmdCtx *c, CmdPend *p)
         (void)cmd_post_title(c, p);
     } else if (p->type == CMD_T_NET_RELEASE) {
         (void)cmd_post_link(c, p);
+#ifdef MCP_RADIO
+    } else if (p->type == CMD_T_RADIO_OFF) {
+        (void)cmd_post_radio(c, p);
+#endif
     } else {
         (void)cmd_post_sys(c, p);
     }
@@ -625,6 +671,9 @@ int cmd_worker_step(CmdCtx *c)
     if (c == NULL) {
         return 0;
     }
+#ifdef MCP_RADIO
+    cmd_radio_tick(c);
+#endif
     p = pick(c, PEND_POST, PEND_POST);
     if (p != NULL) {
         run_post(c, p);

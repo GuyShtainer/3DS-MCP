@@ -15,6 +15,11 @@ from threeds_mcp.server.results import Reason
 MAX_LINE_CHARS = 160
 
 FIX_LINES: Mapping[Reason, str] = {
+    # K4a
+    Reason.C10_UNTRACKED: "Build it from a clean, committed tree of a manifest project (build-record.json), then send.",
+    Reason.C10_SCAN_HIT: "Guy must say yes at the guard window to send it.",
+    Reason.NETLOADER_ABSENT: "Open the Homebrew Menu's network loader (press Y) and use route=\"3dslink\".",
+    Reason.PROBE_WRITE_RACE: "another request took this id; send the request again.",
     # K2
     Reason.CRASH_UNDECODABLE: "the crash file is not one this decoder knows; it is kept raw in the run folder when a run is open.",
     Reason.ELF_MISMATCH: "no ELF with this build id; build the app again and accept its manifest.",

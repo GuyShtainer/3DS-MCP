@@ -31,6 +31,7 @@
 #include "session.h"
 #include "plat.h"
 #include "page.h"
+#include "cmd_fs.h"
 
 extern GDBServer gdbServer; /* menus/debugger.c */
 
@@ -107,6 +108,8 @@ static char g_code[PAIR_CODE_LEN];
 static bool g_have_code;
 static u32 g_open_ms;
 static bool g_folders;
+static int g_shown_ready; /* S2: what draw_page last drew: an update offered, and its first 4 SHA bytes; the keys act on this */
+static u8 g_shown_sha[4];
 
 static void put(u32 row, u32 color, size_t n)
 {
@@ -215,6 +218,7 @@ static void draw_page(PageLink link, bool paired)
     int a_mode;
     PageKeyIn ka;
     size_t n;
+    u32 upd_build = 0;
     (void)code;
     memset(&li, 0, sizeof li);
     li.link = link;
@@ -228,7 +232,9 @@ static void draw_page(PageLink link, bool paired)
     ka.link = link;
     ka.enabled = g_ini.enabled;
     ka.link_running = McpMain_LinkRunning() ? 1 : 0;
+    ka.update_ready = cmd_update_info(c, &upd_build, g_shown_sha); /* M6d: only a file that passed the read-back is offered */
     a_mode = page_a_mode(&ka);
+    g_shown_ready = (a_mode == PAGE_A_UPDATE); /* a radio state wins over an offer: the page then draws the radio legend */
     Draw_Lock();
     Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
     n = page_line_mode(g_ini.enabled, g_line, sizeof g_line);
@@ -270,7 +276,8 @@ static void draw_page(PageLink link, bool paired)
     }
     for (u32 row = 0; row < 3u; row++)
     {
-        n = page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
+        n = (a_mode == PAGE_A_UPDATE) ? page_line_update(upd_build, g_shown_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
+                            : page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
         put(17u + row, COLOR_TITLE, n);
     }
     Draw_FlushFramebuffer();
@@ -361,7 +368,9 @@ static bool act(PageAct a, PageLink link)
             page_clear();
             break;
         case PA_BACK: return true;
-        default: break; /* PA_NONE, and the update answers (M6d has no update to answer yet) */
+        case PA_UPDATE_USE: McpMain_RequestUpdate(MCP_REQ_UPDATE_USE, g_shown_sha); page_close(); return true; /* M6d: the keys are up before the menu closes (PLAN 8.1) */
+        case PA_UPDATE_DISCARD: McpMain_RequestUpdate(MCP_REQ_UPDATE_DISCARD, g_shown_sha); page_close(); return true;
+        default: break; /* PA_NONE */
     }
     return false;
 }
@@ -371,6 +380,7 @@ void McpPage_Show(void)
     g_open_ms = plat_now_ms();
     g_have_code = false;
     g_folders = false;
+    g_shown_ready = 0;
     page_clear();
     for (u32 waits = 0; waits < PAGE_MAX_WAITS && !menuShouldExit; waits++)
     {
@@ -388,7 +398,10 @@ void McpPage_Show(void)
         paired = McpPlat_Paired();
         code_tick(link, paired);
         if (g_folders)
+        {
+            g_shown_ready = 0; /* the folder view offers nothing */
             draw_folders();
+        }
         else
             draw_page(link, paired);
         pressed = waitInputWithTimeout(REDRAW_MS);
@@ -408,7 +421,7 @@ void McpPage_Show(void)
         McpMain_GetIni(&g_ini);
         ki.enabled = g_ini.enabled;
         ki.link_running = McpMain_LinkRunning() ? 1 : 0;
-        ki.update_ready = 0;
+        ki.update_ready = g_shown_ready; /* S2: what was drawn, not a second read */
         ki.folder_view = g_folders ? 1 : 0;
         if (act(page_key(&ki, pressed), link))
             break;

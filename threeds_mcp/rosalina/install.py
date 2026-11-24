@@ -325,6 +325,7 @@ class Build:
     data: bytes
     sha256: str
     drill: bool
+    build_number: int = 0  # from the manifest (0 = none); SELF_UPDATE carries it to the console's page
 
 
 def pinned_cap() -> int:
@@ -414,7 +415,9 @@ def load_build(build_dir: Path, drill: bool, set_name: str | None = None) -> Bui
     digest = sha256(data)
     if digest != manifest["sha256"]:
         raise InstallError(f"{name} does not match the SHA-256 in {manifest_name}")
-    return Build(data, digest, False)
+    number = manifest.get("build_number")
+    ok = isinstance(number, int) and not isinstance(number, bool) and 0 < number < 2**32
+    return Build(data, digest, False, number if ok else 0)
 
 
 def read_manifest(path: Path) -> dict[str, object]:

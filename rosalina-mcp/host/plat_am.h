@@ -72,6 +72,9 @@ typedef struct {
     unsigned long opens;
     unsigned long closes;
     int arena_live;
+    size_t job_cap;           /* 0 = 512 KiB: the size the take hands out (fakeconsole --fs-arena) */
+    const int *bulk_watch;    /* S1: when set, plat_job_arena_take counts a take made while *bulk_watch != 1 (plat.h: the flag comes first) */
+    int bulk_bad;
     uint64_t last_written_hash; /* a cheap sum of all bytes written, for "AM got the file" checks */
 } AmFake;
 

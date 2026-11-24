@@ -28,7 +28,6 @@ static Handle g_cia;  /* the install handle; 0 = none */
 static u64 g_wrote;   /* bytes written to g_cia */
 static u64 g_ids[AM_SCAN_MAX];
 static AM_TitleInfo g_info[AM_INFO_BATCH];
-static u8 *g_arena;
 
 static int fail(Result r)
 {
@@ -264,31 +263,6 @@ int plat_am_delete_pending(uint64_t tid)
         return PLAT_E_INVAL;
     r = AM_DeletePendingTitle(MEDIATYPE_SD, tid);
     return R_FAILED(r) ? fail(r) : PLAT_OK;
-}
-
-uint8_t *plat_job_arena_take(size_t *cap)
-{
-    u8 *p = (u8 *)McpMem_Take(MCP_ARENA_JOB, 0x80000u);
-    size_t n = 0x80000u;
-    if (p == NULL)
-    {
-        p = (u8 *)McpMem_Take(MCP_ARENA_JOB, 0x40000u); /* the 256 KB fallback of PLAN 2.4 */
-        n = 0x40000u;
-    }
-    if (p == NULL)
-        return NULL;
-    g_arena = p;
-    *cap = n;
-    return p;
-}
-
-void plat_job_arena_give(uint8_t *p)
-{
-    if (p != NULL && p == g_arena)
-    {
-        g_arena = NULL;
-        McpMem_Give(MCP_ARENA_JOB);
-    }
 }
 
 #endif /* MCP_TITLES */

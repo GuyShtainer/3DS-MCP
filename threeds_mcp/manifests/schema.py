@@ -59,12 +59,15 @@ WIDENING_FIELDS = (
     # Phase 3 (PLAN 5): lets the server make the app write files in its probe folder; present in the snapshot ONLY when the
     # manifest has a ``probe`` (so manifests accepted before Phase 3 keep their digest and stay accepted).
     "probe",
+    # KIT-PLAN R10.1 (K4a): the project's repo folder decides which build record the C10 scan trusts. In the snapshot ONLY when
+    # the manifest names one, so manifests accepted before K4a keep their digest and stay accepted.
+    "repo",
 )
 
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
@@ -131,6 +134,7 @@ class ManifestModel:
     quiet_ms: int = 0
     probe: bool = False  # Phase 3: the app links the debug probe; its folder is sdmc:/3ds-mcp/probe/<process8>/
     probe_boot: str = ""  # ``probe.boot``: the boot file when it is not the logs entry ending in /boot.txt
+    repo: str = ""  # K4a: the project's repo folder on this computer (absolute, or relative to the config folder); "" = none
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -277,6 +281,10 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
             if model["probe"]:
                 snapshot["probe"] = {"boot": model["probe_boot"]}
             continue
+        if key == "repo":
+            if model["repo"]:
+                snapshot["repo"] = model["repo"]
+            continue
         value = model[key]
         if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
             value = sorted(value, key=lambda p: p.casefold())
@@ -323,6 +331,22 @@ def _probe(table: dict[str, Any], process_name: str, logs: tuple[str, ...]) -> t
     elif path_key(path) not in {path_key(item) for item in logs}:
         raise ManifestError("probe.boot outside the probe folder must also be listed in 'logs'")
     return True, path
+
+
+MAX_REPO_CHARS = 256
+
+
+def _repo(table: dict[str, Any]) -> str:
+    """``repo``: where the project's ``build-record.json`` lives (K4a, R10.1). Printable ASCII, no ``..`` segment; a relative
+    path is read against the config folder, where the manifests live. Never written into a tracked file of this repo."""
+    value = _expect(table, "repo", str, default="")
+    if not value:
+        return ""
+    if len(value) > MAX_REPO_CHARS or any(not 0x20 <= ord(c) < 0x7F for c in value):
+        raise ManifestError(f"repo must be 1 to {MAX_REPO_CHARS} printable ASCII characters")
+    if ".." in value.replace("\\", "/").split("/"):
+        raise ManifestError("repo must not contain a .. segment")
+    return value
 
 
 def _digest(payload: dict[str, Any]) -> str:
@@ -415,6 +439,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "save_copy_kib": save_copy_kib,
         "probe": probe,
         "probe_boot": probe_boot,
+        "repo": _repo(table),
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -465,5 +490,6 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "save_copy_kib": model.save_copy_kib,
         "probe": model.probe,
         "probe_boot": model.probe_boot,
+        "repo": model.repo,
         "symbols": model.symbols,  # SymbolSpec: name, address, size, type (the probe and n3ds_peek read name, size, type)
     }

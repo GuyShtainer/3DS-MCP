@@ -113,6 +113,11 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     remove = rsub.add_parser("remove", help="rename the module on the console to rosalina.cxi.off (do this before a "
                                             "Luma update); takes effect at the next boot")
     remove.add_argument("--yes", action="store_true", help="do not ask")
+    update = rsub.add_parser("update", help="send a new module build to the console over the link and stage it (a person "
+                                            "presses A on the console's page to use it); needs a paired console")
+    update.add_argument("--build-dir", type=Path, metavar="DIR", help="folder with rosalina.cxi and MANIFEST.json "
+                        "(default: rosalina-mcp/out)")
+    update.add_argument("--set", dest="set_name", metavar="NAME", help="the debug set (or `release`) to stage")
     check = rsub.add_parser("check", help="go or no-go for the pinned Luma3DS (console on, debugger on); with a card, "
                                           "also the three-name report")
     cwhere = check.add_mutually_exclusive_group()
@@ -249,7 +254,7 @@ def _grants(args: argparse.Namespace) -> int:
 
 
 def _rosalina(args: argparse.Namespace) -> int:
-    """Run `rosalina install`, `check` or `remove`."""
+    """Run `rosalina install`, `check`, `update` or `remove`."""
     if args.rosalina_cmd == "install":
         from threeds_mcp.rosalina.install import run_install
 
@@ -266,6 +271,18 @@ def _rosalina(args: argparse.Namespace) -> int:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
         return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty())
+    if args.rosalina_cmd == "update":
+        from threeds_mcp.config import read_rosalina_key
+        from threeds_mcp.link.client import LinkTarget
+        from threeds_mcp.rosalina.update import run_update
+
+        try:
+            key = read_rosalina_key()
+            target = None if key is None else LinkTarget(resolve_host(args.host), key)
+        except ConfigError as exc:
+            print(f"3ds-mcp: {exc}", file=sys.stderr)
+            return 2
+        return run_update(sys.stdout, sys.stderr, target=target, build_dir=args.build_dir, set_name=args.set_name)
     from threeds_mcp.rosalina.check import run_check
 
     if getattr(args, "set_name", None) and args.sd is None and args.ftp is None:

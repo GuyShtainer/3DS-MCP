@@ -237,7 +237,7 @@ do_build() {
     [ "$DEBUG" = 0 ] || defs="-DMCP_DEBUG"
     for m in $MEMBERS; do defs="${defs:+$defs }-D$m"; done # one -D per switch of the set, table order, never =1
     [ -z "$defs" ] || export MCP_DEFINES="$defs"
-    [ "$MODE" != patched ] || export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }-DMCP_BUILD_NUMBER=${STAMP_BUILD}u -DMCP_NO_AUTO_WORKER" # the console build has one worker thread, mcp_work
+    [ "$MODE" != patched ] || export MCP_DEFINES="${MCP_DEFINES:+$MCP_DEFINES }-DMCP_BUILD_NUMBER=${STAMP_BUILD}u -DMCP_SIZE_CAP=${SIZE_CAP}u -DMCP_NO_AUTO_WORKER" # the console build has one worker thread, mcp_work
     PYTHONPATH="$ROOT"; export PYTHONPATH
     SM="$UP/sysmodules"
     arm-none-eabi-gcc --version > /dev/null || die "no arm-none-eabi-gcc on PATH"

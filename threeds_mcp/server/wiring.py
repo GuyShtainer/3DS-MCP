@@ -43,6 +43,7 @@ from threeds_mcp.config import (
 from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.grants import build_grant_tools
+from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
@@ -53,6 +54,7 @@ from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.install.hbtools import build_hb_tools
 from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
@@ -248,9 +250,10 @@ def build_wiring(
     # Phase 3: the probe service reads the process list through the same forwarder as ``SdFiles`` (the client does not exist
     # yet), and the client hands it the two hooks ``gdb/`` may not import: ``hello_seen`` (a boot file of a probe manifest is
     # read only after a ``hello``) and ``note_processes`` (every osdata read prunes hush entries of pids that are gone).
+    probe_files = LinkProbeFiles(runner, files, record=run.record)  # K5: the probe's request/answer files go over the link when it is up
     service = ProbeService(
-        files=files, gdb=gdb_ref, manifests=manifests, calibration=loaded, run=run, hush=HushWindows(where, time.time),
-        transport=None if transport_factory is None else transport_factory(files, loaded, RealTime()),
+        files=probe_files, gdb=gdb_ref, manifests=manifests, calibration=loaded, run=run, hush=HushWindows(where, time.time),
+        transport=None if transport_factory is None else transport_factory(probe_files, loaded, RealTime()),
     )  # fmt: skip
     client = GdbClient(
         host=host, calibration=loaded, manifests=manifests, files=files, clock=clock, run=run,
@@ -276,6 +279,7 @@ def build_wiring(
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
+        *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_link_tools(routes),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
@@ -283,6 +287,16 @@ def build_wiring(
     ]
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _console_host() -> str | None:
+    """The console's address from console.toml for the 3dsx sender, or None when the file is unusable."""
+    from threeds_mcp.config import ConfigError, read_console_config  # noqa: PLC0415
+
+    try:
+        return read_console_config().host
+    except ConfigError:
+        return None
 
 
 def _detector(host: str | None) -> Callable[[], Any] | None:

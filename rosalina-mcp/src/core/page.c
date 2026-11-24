@@ -38,13 +38,14 @@ static void w_u(W *w, uint64_t v)
     }
 }
 
+static const char hexd[] = "0123456789abcdef"; /* lowercase: the SHA row and the hex codes share it */
+
 static void w_hex(W *w, uint32_t v)
 {
-    static const char d[] = "0123456789ABCDEF";
     char t[8];
     size_t k = 0;
     do {
-        t[k++] = d[v & 15u];
+        t[k++] = hexd[v & 15u];
         v >>= 4;
     } while (v != 0u && k < sizeof t);
     while (k != 0u) {
@@ -85,6 +86,33 @@ static size_t finish(W *w)
 }
 
 /* ---- lines ---- */
+/* M6d (PLAN 6.4, 8.1): the three rows that replace the key legend while an update is staged. Row 0 names the build and the first
+ * four bytes of the SHA-256 in lowercase hex (the Mac CLI prints the same eight digits); build 0 = the marker was not found. */
+size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *out, size_t cap)
+{
+    W w;
+    if (!begin(&w, out, cap) || sha4 == NULL) {
+        return 0;
+    }
+    if (row == 0) {
+        w_s(&w, "Update ready: mcp-");
+        if (build != 0u) {
+            w_u(&w, build);
+        } else {
+            w_ch(&w, '?');
+        }
+        w_s(&w, ", sha ");
+        for (unsigned i = 0; i < 8u; i++) {
+            w_ch(&w, hexd[(sha4[i >> 1] >> ((i & 1u) ? 0 : 4)) & 15u]);
+        }
+    } else if (row == 1) {
+        w_s(&w, "A: use at next boot  X: discard");
+    } else if (row == 2) {
+        w_s(&w, "B: back");
+    }
+    return finish(&w);
+}
+
 size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
 {
     W w;
@@ -111,10 +139,140 @@ size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
     case PG_SKIPPED: w_s(&w, "skipped this boot"); break;
     case PG_PAUSED: w_s(&w, "paused after a failed start"); break;
     case PG_RELEASED: w_s(&w, "released for "); w_u(&w, in->minutes); w_s(&w, " min"); break;
+#ifdef MCP_RADIO
+    case PG_RADIO_OFF: w_s(&w, in->radio_settle ? "wireless on again, link not back yet" : "wireless off by MCP"); break;
+    case PG_RADIO_RETRY: w_s(&w, "wireless could not be turned on"); break;
+#endif
     default: w_s(&w, "?"); break;
     }
     return finish(&w);
 }
+
+/* ---- WO-1: the radio text (WIRELESS-OFF.md 26.6) ---- */
+#ifdef MCP_RADIO
+#define RADIO_TXT 256u
+
+static size_t tcat(char *d, size_t len, const char *s)
+{
+    while (*s != '\0' && len + 1u < RADIO_TXT) {
+        d[len++] = *s++;
+    }
+    d[len] = '\0';
+    return len;
+}
+
+/* "N seconds" under 2 min, "N minutes" under 2 h, "N hours" under 2 days, else "N days"; rounded up; "1 second" in the singular. */
+static size_t tleft(char *d, size_t len, uint32_t sec)
+{
+    uint32_t n;
+    const char *unit;
+    char num[PAGE_COLS + 1u];
+    W w;
+    if (sec < 120u) {
+        n = sec;
+        unit = " second";
+    } else if (sec < 7200u) {
+        n = (sec + 59u) / 60u;
+        unit = " minute";
+    } else if (sec < 172800u) {
+        n = (sec + 3599u) / 3600u;
+        unit = " hour";
+    } else {
+        n = (sec + 86399u) / 86400u;
+        unit = " day";
+    }
+    w.o = num;
+    w.n = 0;
+    w_u(&w, n);
+    num[w.n] = '\0';
+    len = tcat(d, len, num);
+    len = tcat(d, len, unit);
+    return (n == 1u) ? len : tcat(d, len, "s");
+}
+
+/* The start and length of wrapped row `row` of text: at most PAGE_COLS, broken at the last space that fits. Returns 0 when the text
+ * has no such row. Bounded: at most `row` + 1 passes over a string of at most RADIO_TXT characters. */
+static size_t wrap_at(const char *t, unsigned row, size_t *start)
+{
+    size_t pos = 0;
+    size_t n = strlen(t);
+    unsigned r;
+    for (r = 0; r <= row && pos < n; r++) {
+        size_t len = n - pos;
+        if (len > PAGE_COLS) {
+            len = PAGE_COLS;
+            while (len > 1u && t[pos + len] != ' ') {
+                len--; /* the break is the last space inside the row (t[pos + len] is the first character of the next row) */
+            }
+            if (len <= 1u) {
+                len = PAGE_COLS;
+            }
+        }
+        if (r == row) {
+            *start = pos;
+            return len;
+        }
+        pos += len;
+        if (pos < n && t[pos] == ' ') {
+            pos++;
+        }
+    }
+    return 0;
+}
+
+static unsigned wrap_rows(const char *t)
+{
+    size_t st;
+    unsigned r = 0;
+    while (r < (unsigned)PAGE_RADIO_ROWS && wrap_at(t, r, &st) != 0u) {
+        r++;
+    }
+    return r;
+}
+
+size_t page_line_radio(const PageLinkIn *in, int row, char *out, size_t cap)
+{
+    W w;
+    char p1[RADIO_TXT];
+    char p2[RADIO_TXT];
+    const char *t;
+    size_t len = 0;
+    size_t st = 0;
+    size_t n;
+    unsigned r1;
+    if (!begin(&w, out, cap) || in == NULL || row < 0 || row >= PAGE_RADIO_ROWS) {
+        return 0;
+    }
+    p1[0] = '\0';
+    p2[0] = '\0';
+    if (in->link == PG_RADIO_RETRY) {
+        (void)tcat(p1, 0, "Wireless: MCP could not turn it back on. Use HOME Menu settings, Wireless Communication, or this menu's "
+                          "System configuration, Toggle Wireless");
+    } else if (in->link == PG_RADIO_OFF && in->radio_boot) {
+        (void)tcat(p1, 0, "Wireless was off by MCP when the console restarted; it is on again");
+    } else if (in->link == PG_RADIO_OFF && in->radio_settle) {
+        (void)tcat(p1, 0, "Wireless on; MCP waits for this menu to close before the link comes back");
+    } else if (in->link == PG_RADIO_OFF) {
+        len = tcat(p1, 0, "Wireless off by MCP: on again in ");
+        len = tleft(p1, len, in->radio_s);
+        (void)tcat(p1, len, ". A: turn it on now. Or: System configuration, Toggle Wireless");
+        len = tcat(p2, 0, "Turned off by hand meanwhile? MCP still turns it on in ");
+        len = tleft(p2, len, in->radio_s);
+        (void)tcat(p2, len, "; turn it off again after.");
+    }
+    r1 = wrap_rows(p1);
+    t = ((unsigned)row < r1) ? p1 : p2;
+    n = wrap_at(t, (unsigned)row - (((unsigned)row < r1) ? 0u : r1), &st);
+    if (n == 0u) {
+        return finish(&w);
+    }
+    for (len = 0; len < n; len++) {
+        w_ch(&w, t[st + len]);
+    }
+    return finish(&w);
+}
+
+#endif /* MCP_RADIO */
 
 size_t page_line_mode(int enabled, char *out, size_t cap)
 {
@@ -293,6 +451,10 @@ size_t page_line_keys(int a_mode, int row, char *out, size_t cap)
         w_s(&w, a_mode == PAGE_A_OFF ? "A: turn off        X: new code"
                 : a_mode == PAGE_A_START ? "A: start the link  X: new code"
                 : a_mode == PAGE_A_RESET ? "A: reset settings  X: new code"
+#ifdef MCP_RADIO
+                : a_mode == PAGE_A_RADIO ? "A: wireless on now X: new code"
+                : a_mode == PAGE_A_RADIO_WAIT ? "A: (wait)          X: new code"
+#endif
                                          : "A: turn on         X: new code");
     } else if (row == 1) {
         w_s(&w, "Y: forget the Mac  SELECT: change what is allowed");
@@ -381,6 +543,14 @@ int page_a_mode(const PageKeyIn *in)
     if (in == NULL) {
         return PAGE_A_ON;
     }
+#ifdef MCP_RADIO
+    if (in->link == PG_RADIO_OFF || in->link == PG_RADIO_RETRY) { /* before link_running: the link is parked on purpose; wins over an update (WO-1) */
+        return in->radio_settle ? PAGE_A_RADIO_WAIT : PAGE_A_RADIO;
+    }
+#endif
+    if (in->update_ready) {
+        return PAGE_A_UPDATE;
+    }
     if (in->link == PG_INI_DAMAGED) {
         return PAGE_A_RESET;
     }
@@ -393,6 +563,7 @@ int page_a_mode(const PageKeyIn *in)
 PageAct page_key(const PageKeyIn *in, uint32_t pressed)
 {
     uint32_t k;
+    int m;
     if (in == NULL) {
         return PA_NONE;
     }
@@ -403,11 +574,17 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         return (pressed & (PAGE_K_B | PAGE_K_R)) ? PA_FOLDERS : PA_NONE; /* the same action closes the list */
     }
     k = pressed & (PAGE_K_A | PAGE_K_X | PAGE_K_Y | PAGE_K_SELECT | PAGE_K_R | PAGE_K_B);
+    m = page_a_mode(in);
     if (k & PAGE_K_A) {
-        if (in->update_ready) {
+        switch (m) {
+#ifdef MCP_RADIO
+        case PAGE_A_RADIO:
+            return PA_RADIO_ON;
+        case PAGE_A_RADIO_WAIT:
+            return PA_NONE;
+#endif
+        case PAGE_A_UPDATE:
             return PA_UPDATE_USE;
-        }
-        switch (page_a_mode(in)) {
         case PAGE_A_RESET:
             return PA_RESET;
         case PAGE_A_OFF:
@@ -419,12 +596,12 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         }
     }
     if (k & PAGE_K_X) {
-        if (in->update_ready) {
+        if (m == PAGE_A_UPDATE) {
             return PA_UPDATE_DISCARD;
         }
         return in->link == PG_INI_DAMAGED ? PA_NONE : PA_NEWCODE;
     }
-    if (in->update_ready) {
+    if (m == PAGE_A_UPDATE) {
         return (k & PAGE_K_B) ? PA_BACK : PA_NONE;
     }
     if (in->link == PG_INI_DAMAGED) {

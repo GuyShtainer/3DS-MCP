@@ -75,6 +75,7 @@ static void test_vectors(void)
     HmacCtx c;
     uint8_t k[32];
     fresh(1);
+    g_c.caps_extra = 0u; /* hello_r.hex is the bare M1s hello (capability bits 0 and 1); cmd_init now adds bits 2 and 11 */
     px_random_queue(TM_NC, 16u);
     n = load_vec("hello.hex", v, sizeof v);
     expect(n == 17u, "hello.hex is 17 bytes");

@@ -207,7 +207,7 @@ static int bad_frame(Session *s, const ProtoHeader *h)
 int cmd_fs_is_type(uint8_t type)
 {
     return (type >= CMD_T_GRANT_ADD && type <= CMD_T_GRANT_LIST) || (type >= CMD_T_FS_LIST && type <= CMD_T_FS_FREE) ||
-           type == CMD_T_ABORT;
+           type == CMD_T_ABORT || type == CMD_T_SELF_UPDATE;
 }
 
 const char *cmd_fs_name(uint8_t type)
@@ -241,6 +241,8 @@ const char *cmd_fs_name(uint8_t type)
         return "FS_FREE";
     case CMD_T_ABORT:
         return "ABORT";
+    case CMD_T_SELF_UPDATE:
+        return "SELF_UPDATE";
     default:
         return "UNKNOWN";
     }
@@ -280,6 +282,89 @@ void cmd_fs_init(CmdCtx *c, CmdFs *fs, uint8_t *arena, size_t arena_cap, int all
     }
     fs->allow_write = allow_write;
     c->fs = fs;
+    c->caps_extra |= CMD_CAP_FILES | CMD_CAP_UPDATE | CMD_CAP_GRANTS; /* PROTOCOL 7: bits 4, 5 and 12 */
+}
+
+/* The glue's one call at every link start: attach the file layer, allow_write from the ini's perm bit 0, then read grants.txt.
+ * The job arena (PLAN 2.4) is not held: each read, write or staged update takes it when its job starts and gives it back when
+ * the transfer goes idle (arena_job; a refusal is LOW_MEMORY). The state is zeroed each time (the staged-update flags too). */
+void cmd_fs_attach(CmdCtx *c, CmdFs *fs, uint8_t perm_bits)
+{
+    cmd_fs_init(c, fs, NULL, 0u, perm_bits & 1u);
+    fs->arena_job = 1;
+    (void)cmd_fs_grants_load(c);
+}
+
+/* The file layer clears link.bulk_running only when it set it (bulk_mine): an install's flag is never cleared from here. Caller holds the lock. */
+static void bulk_set_locked(CmdCtx *c)
+{
+    c->link.bulk_running = 1;
+    c->fs->bulk_mine = 1;
+}
+
+static void bulk_clear_locked(CmdCtx *c)
+{
+    if (c->fs->bulk_mine) {
+        c->fs->bulk_mine = 0;
+        c->link.bulk_running = 0;
+    }
+}
+
+static void bulk_flag(CmdCtx *c, int on)
+{
+    plat_lock();
+    if (on) {
+        bulk_set_locked(c);
+    } else {
+        bulk_clear_locked(c);
+    }
+    plat_unlock();
+}
+
+/* 0 = the job has an arena (a fixed one from cmd_fs_init, or the one taken now); -1 = LOW_MEMORY. bulk_running is set first, under the
+ * lock, then the arena is asked for (plat.h: the take's contract); a refused take clears it again. */
+static int arena_hold(CmdCtx *c)
+{
+    CmdFs *fs = c->fs;
+    size_t cap = 0u;
+    uint8_t *a;
+    int busy;
+    if (fs->arena != NULL) {
+        return 0;
+    }
+    plat_lock();
+    busy = (c->link.bulk_running != 0);
+    if (!busy) {
+        bulk_set_locked(c);
+    }
+    plat_unlock();
+    if (busy) {
+        return -1;
+    }
+    a = fs->arena_job ? plat_job_arena_take(&cap) : NULL;
+    cap &= ~(size_t)1u;
+    if (a == NULL || cap < 2u) {
+        if (a != NULL) {
+            plat_job_arena_give(a);
+        }
+        bulk_flag(c, 0);
+        return -1;
+    }
+    fs->arena = a;
+    fs->arena_cap = cap;
+    fs->arena_held = 1;
+    return 0;
+}
+
+static void arena_put(CmdFs *fs)
+{
+    uint8_t *a = fs->arena;
+    if (fs->arena_held) {
+        fs->arena_held = 0;
+        fs->arena = NULL;
+        fs->arena_cap = 0u;
+        plat_job_arena_give(a);
+    }
 }
 
 int cmd_fs_grants_load(CmdCtx *c)
@@ -533,7 +618,7 @@ static int transfer_busy(CmdFs *fs, uint32_t serial, uint8_t type)
         if (fs->x.owner == serial) {
             busy = (type != CMD_T_FS_WRITE_END && type != CMD_T_ABORT);
         } else {
-            busy = (type == CMD_T_FS_WRITE_BEGIN || type == CMD_T_FS_READ || type == CMD_T_FS_HASH);
+            busy = (type == CMD_T_FS_WRITE_BEGIN || type == CMD_T_SELF_UPDATE || type == CMD_T_FS_READ || type == CMD_T_FS_HASH);
         }
     }
     plat_unlock();
@@ -671,7 +756,7 @@ static int dispatch_read_side(Session *s, const ProtoHeader *h, const uint8_t *p
         drop_req(fs);
         return refuse(s, MCP_E_POLICY, (uint32_t)v);
     }
-    if (h->type == CMD_T_FS_READ && fs->arena == NULL) {
+    if (h->type == CMD_T_FS_READ && fs->arena == NULL && !fs->arena_job) {
         drop_req(fs);
         return refuse(s, MCP_E_LOW_MEMORY, 0u);
     }
@@ -702,7 +787,7 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
     if (err == 0u && fs->req.size > FS_FILE_MAX) {
         err = MCP_E_TOO_BIG;
     }
-    if (err == 0u && fs->arena == NULL) {
+    if (err == 0u && fs->arena == NULL && !fs->arena_job) {
         err = MCP_E_LOW_MEMORY;
     }
     if (err != 0u) {
@@ -710,6 +795,33 @@ static int dispatch_write_begin(Session *s, const ProtoHeader *h, const uint8_t 
         return refuse(s, err, det);
     }
     return queue_req(s, h, pl, 1, JOB_WRITE, XK_WRITE);
+}
+
+/* M6d: SELF_UPDATE = op id, u64 size, SHA-256, u32 build number (S3; shown only; no path: the staged file is always UPD_NEW). It runs as an FS_WRITE_BEGIN of that file with
+ * FsReq.selfup set: the same part file, the same hash of what was written, the same DATA and FS_WRITE_END. A size no module can have
+ * (the loader's floor, not a whole media unit, over SIZE_CAP) is refused before a byte is taken. */
+static int dispatch_self_update(Session *s, const ProtoHeader *h, const uint8_t *pl)
+{
+    CmdFs *fs = s->cmd->fs;
+    ProtoHeader w = *h;
+    if (h->len != 16u + 8u + 32u + 4u) {
+        return bad_frame(s, h);
+    }
+    if (fs->upd_swap_open || claim_req(fs) != 0) { /* S1: an open `swap` line must meet recovery before a new .new exists */
+        return refuse(s, MCP_E_BUSY, 0u);
+    }
+    copy_str(fs->req.a, sizeof fs->req.a, UPD_NEW);
+    fs->req.size = rd_u64(pl + 16u);
+    memcpy(fs->req.sha, pl + 24u, 32u);
+    fs->req.build = rd_u32(pl + 56u);
+    fs->req.selfup = 1u;
+    if (fs->req.size <= UPD_TINY || fs->req.size > MCP_SIZE_CAP || fs->req.size % UPD_MEDIA != 0u || (fs->arena == NULL && !fs->arena_job)) {
+        unsigned err = (fs->arena == NULL && !fs->arena_job) ? MCP_E_LOW_MEMORY : MCP_E_BAD_MODULE;
+        drop_req(fs);
+        return refuse(s, err, 3u);
+    }
+    w.type = CMD_T_FS_WRITE_BEGIN;
+    return queue_req(s, &w, pl, 1, JOB_STAGED, XK_WRITE);
 }
 
 /* DELETE, MKDIR (one path) and RENAME (two). */
@@ -818,7 +930,8 @@ int cmd_fs_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return refuse(s, MCP_E_UNSUPPORTED, h->type);
     }
     if (transfer_busy(fs, s->serial, (uint8_t)h->type) ||
-        (cmd_title_busy(s->cmd) && (h->type == CMD_T_FS_WRITE_BEGIN || h->type == CMD_T_FS_READ || h->type == CMD_T_FS_HASH))) {
+        (cmd_title_busy(s->cmd) && (h->type == CMD_T_FS_WRITE_BEGIN || h->type == CMD_T_SELF_UPDATE || h->type == CMD_T_FS_READ ||
+                                    h->type == CMD_T_FS_HASH))) {
         return refuse(s, MCP_E_BUSY, 0u); /* M7-1: one bulk transfer at a time, an install included */
     }
     switch (h->type) {
@@ -835,6 +948,8 @@ int cmd_fs_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         return dispatch_read_side(s, h, payload);
     case CMD_T_FS_WRITE_BEGIN:
         return dispatch_write_begin(s, h, payload);
+    case CMD_T_SELF_UPDATE:
+        return dispatch_self_update(s, h, payload);
     case CMD_T_FS_WRITE_END:
         return dispatch_write_end(s, h);
     case CMD_T_FS_DELETE:
@@ -1115,6 +1230,7 @@ void cmd_fs_line(const CmdCtx *c, const CmdPend *p, JournalLine *l)
 {
     const CmdFs *fs;
     const char *target = NULL;
+    int su = 0;
     if (c == NULL || c->fs == NULL || p == NULL || l == NULL || !cmd_fs_is_type(p->type)) {
         return;
     }
@@ -1130,8 +1246,13 @@ void cmd_fs_line(const CmdCtx *c, const CmdPend *p, JournalLine *l)
             l->size = (uint32_t)fs->req.size;
             memcpy(l->sha, fs->req.sha, 32u);
         }
+        su = fs->req.selfup;
     } else if (p->type == CMD_T_FS_WRITE_BEGIN && fs->x.path[0] != '\0') {
         target = fs->x.path;
+        su = fs->x.selfup;
+    }
+    if (su) {
+        copy_str(l->command, sizeof l->command, "SELF_UPDATE");
     }
     if (target != NULL && target[0] != '\0') {
         copy_str(l->target, sizeof l->target, target);
@@ -1140,19 +1261,13 @@ void cmd_fs_line(const CmdCtx *c, const CmdPend *p, JournalLine *l)
 
 /* ---- the worker: writing ---------------------------------------------------------------------------------------------- */
 
-static void bulk_flag(CmdCtx *c, int on)
-{
-    plat_lock();
-    c->link.bulk_running = on ? 1 : 0;
-    plat_unlock();
-}
-
 static void x_idle(CmdCtx *c)
 {
     plat_lock();
     c->fs->x.state = XS_IDLE;
-    c->link.bulk_running = 0;
+    bulk_clear_locked(c);
     plat_unlock();
+    arena_put(c->fs);
 }
 
 /* The connection ended (or its OK never arrived, or a write failed): the part file is flushed and closed at its written
@@ -1167,7 +1282,9 @@ static void drop_write(CmdCtx *c, int cancel_line)
         x->open = 0;
     }
     fs->slot.valid = 0;
-    if (ok && x->done_valid) {
+    if (x->selfup) {
+        (void)plat_fs_delete(x->part); /* M6d: a staged update whose connection ends is deleted (PROTOCOL 6.2), never resumed */
+    } else if (ok && x->done_valid) {
         fs->slot.valid = 1;
         copy_str(fs->slot.path, sizeof fs->slot.path, x->path);
         fs->slot.size = x->size;
@@ -1215,7 +1332,7 @@ static void abort_write(CmdCtx *c)
 /* B4: the never-write list and allow_write are checked again at the time of each write (PLAN 6.3a). 0 = still allowed. */
 static unsigned write_still_allowed(CmdFs *fs, const FsXfer *x, uint32_t *det)
 {
-    return state_refusal(fs, PK_WRITE, x->path, det);
+    return x->selfup ? 0u : state_refusal(fs, PK_WRITE, x->path, det); /* M6d: the staged file is the fork's own */
 }
 
 /* Write the next READY block (a whole half, or the file's last shorter one). 1 = wrote, 0 = none ready, -1 = the card failed
@@ -1406,6 +1523,8 @@ static void x_prepare(CmdFs *fs, const CmdPend *p, const FsReq *r, uint64_t n0)
     memcpy(x->part, r->a, strlen(r->a));
     memcpy(x->part + strlen(r->a), FSSEQ_PART_SUFFIX, sizeof FSSEQ_PART_SUFFIX);
     x->size = r->size;
+    x->selfup = r->selfup;
+    x->build = r->build;
     memcpy(x->sha, r->sha, 32u);
     x->off = 0u;
     x->done = n0;
@@ -1440,7 +1559,7 @@ static void begin_ready(CmdCtx *c, CmdPend *p)
     cmd_pend_ok(p, reply, sizeof reply);
 }
 
-static int exec_write_begin(CmdCtx *c, CmdPend *p)
+static int exec_write_begin_in(CmdCtx *c, CmdPend *p)
 {
     CmdFs *fs = c->fs;
     FsReq *r = req_of(fs, p);
@@ -1457,11 +1576,11 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
     int slot_hit = 0;
     int rc;
     char part[PLAT_PATH_MAX + 1u];
-    if (r == NULL || fs->arena == NULL) {
+    if (r == NULL || arena_hold(c) != 0) {
         cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_LOW_MEMORY, 0u);
         return 0;
     }
-    code = state_refusal(fs, PK_WRITE, r->a, &det);
+    code = r->selfup ? 0u : state_refusal(fs, PK_WRITE, r->a, &det); /* M6d: the staged file is the fork's own: no allow_write, no list */
     if (code != 0u) {
         cmd_pend_err(p, code, det);
         return 0;
@@ -1477,7 +1596,17 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
         plat_err(p, rc);
         return 0;
     }
-    resume = (r->flags & FS_FLAG_RESUME) != 0u;
+    resume = (r->flags & FS_FLAG_RESUME) != 0u && !r->selfup; /* a staged update is never resumed */
+    if (r->selfup) { /* a new staging replaces the old one: nothing is offered from here until the new file passed */
+        plat_lock();
+        fs->upd_ready = 0;
+        plat_unlock();
+        rc = plat_fs_delete(r->a);
+        if (rc != PLAT_OK && rc != PLAT_E_NOENT) {
+            plat_err(p, rc);
+            return 0;
+        }
+    }
     rc = plat_fs_stat(part, &ps);
     if (rc != PLAT_OK && rc != PLAT_E_NOENT) {
         plat_err(p, rc);
@@ -1568,9 +1697,68 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
     c->job.start_ms = plat_now_ms();
     c->job.call_start_ms = c->job.start_ms;
     c->job.total = n0;
-    c->link.bulk_running = 1;
+    bulk_set_locked(c);
     plat_unlock();
     return 1;
+}
+
+/* ---- M6d: the staged update (PLAN 6.4) ------------------------------------------------------------------------------- */
+
+/* Reads `path` back from the SD, whole, and checks it as PLAN 6.4 says. 0 = it passes. Details (BAD_MODULE's detail byte): 2 missing,
+ * 3 not the declared size or no module's size (the loader's floor, SIZE_CAP), 4 a read failed, 5 magic is not NCCH, 6 size is not
+ * contentSize x 0x200 (cut or padded), 7 exheader title is not "rosalina", 8 the SHA-256 of what the card returned is not the declared
+ * one. Uses fs->small. */
+static unsigned upd_verify(CmdFs *fs, const char *path, uint64_t size, const uint8_t sha[32])
+{
+    PlatStat st;
+    PlatFile f;
+    Sha256Ctx h;
+    uint8_t d[32];
+    uint64_t off = 0u;
+    size_t got = 0u;
+    size_t n;
+    unsigned bad = 0u;
+    if (plat_fs_stat(path, &st) != PLAT_OK || st.is_dir) {
+        return 2u;
+    }
+    if (st.size != size || size <= UPD_TINY || size > MCP_SIZE_CAP) {
+        return 3u;
+    }
+    if (plat_fs_open(path, PLAT_O_READ, &f) != PLAT_OK) {
+        return 4u;
+    }
+    sha256_init(&h);
+    while (off < size && bad == 0u) {
+        n = (size - off < sizeof fs->small) ? (size_t)(size - off) : sizeof fs->small;
+        if (plat_fs_read(f, off, fs->small, n, &got) != PLAT_OK || got != n) {
+            bad = 4u;
+            break;
+        }
+        if (off == 0u) { /* size > 0xC00: the whole header is in this block */
+            bad = (memcmp(fs->small + 0x100, "NCCH", 4u) != 0) ? 5u
+                  : ((uint64_t)rd_u32(fs->small + 0x104) * UPD_MEDIA != size) ? 6u
+                  : (memcmp(fs->small + 0x200, "rosalina", 8u) != 0) ? 7u : 0u;
+        }
+        (void)sha256_update(&h, fs->small, n);
+        off += n;
+    }
+    (void)plat_fs_close(f);
+    if (bad == 0u) {
+        (void)sha256_final(&h, d);
+        bad = (memcmp(d, sha, 32u) != 0) ? 8u : 0u;
+    }
+    return bad;
+}
+
+/* An error here gives the arena back at once; a success keeps it until the transfer goes idle (x_idle). */
+static int exec_write_begin(CmdCtx *c, CmdPend *p)
+{
+    int rc = exec_write_begin_in(c, p);
+    if (rc == 0 && p->code != 0u) {
+        arena_put(c->fs);
+        bulk_flag(c, 0);
+    }
+    return rc;
 }
 
 static int exec_write_end(CmdCtx *c, CmdPend *p)
@@ -1579,6 +1767,7 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
     FsXfer *x = &fs->x;
     FsSeqOp op;
     uint8_t digest[32];
+    unsigned bad;
     CmdPend t;
     int ok;
     int failed_ok;
@@ -1630,19 +1819,22 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
         return 0;
     }
     hash_digest(&x->hash, digest);
-    if (memcmp(digest, x->sha, 32u) != 0) {
+    /* M6d: a staged update is also read back from the SD (closed, under its part name: the rename adds no byte) before it is offered */
+    bad = (memcmp(digest, x->sha, 32u) != 0) ? 1u : (x->selfup ? upd_verify(fs, x->part, x->size, x->sha) : 0u);
+    if (bad != 0u) {
+        unsigned ecode = x->selfup ? MCP_E_BAD_MODULE : MCP_E_HASH_MISMATCH;
         (void)plat_fs_delete(x->part);
         fs->slot.valid = 0;
         temp_pend(x, &t);
-        cmd_journal_done(c, &t, MCP_E_HASH_MISMATCH);
-        cmd_pend_err(p, MCP_E_HASH_MISMATCH, 0u);
+        cmd_journal_done(c, &t, ecode);
+        cmd_pend_err(p, ecode, x->selfup ? bad : 0u);
         fs->lc_valid = 0;
         x_idle(c);
         return 0;
     }
     memset(&op, 0, sizeof op);
     memcpy(op.op_id, x->op_id, 16u);
-    op.command = "FS_WRITE_BEGIN";
+    op.command = x->selfup ? "SELF_UPDATE" : "FS_WRITE_BEGIN";
     op.secs = plat_clock_secs2000();
     if (c->journal != NULL) {
         rc = fsseq_file_replace(c->journal, &op, x->path, (uint32_t)x->size, x->sha);
@@ -1663,8 +1855,17 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
 #endif
     fs->lc_valid = 0;
     if (rc == FSSEQ_OK || rc == FSSEQ_DONE_UNLOGGED) {
+        static const uint8_t staged = 1u;
         fs->slot.valid = 0;
-        cmd_pend_ok(p, NULL, 0u);
+        if (x->selfup) { /* the file is in place under its staged name and passed the read-back: only now is it offered */
+            plat_lock();
+            fs->upd_ready = 1;
+            fs->upd_build = x->build;
+            fs->upd_size = x->size;
+            memcpy(fs->upd_sha, x->sha, 32u);
+            plat_unlock();
+        }
+        cmd_pend_ok(p, x->selfup ? &staged : NULL, x->selfup ? 1u : 0u);
         x_idle(c);
         return 0;
     }
@@ -1675,12 +1876,16 @@ static int exec_write_end(CmdCtx *c, CmdPend *p)
         return 0;
     }
     /* nothing was changed (journal, inval, noent): the part file is whole and closed; a resume on the slot finishes it */
-    fs->slot.valid = 1;
-    copy_str(fs->slot.path, sizeof fs->slot.path, x->path);
-    fs->slot.size = x->size;
-    memcpy(fs->slot.sha, x->sha, 32u);
-    fs->slot.n = x->done;
-    fs->slot.hash = x->hash;
+    if (x->selfup) {
+        (void)plat_fs_delete(x->part); /* a staged update is never resumed */
+    } else {
+        fs->slot.valid = 1;
+        copy_str(fs->slot.path, sizeof fs->slot.path, x->path);
+        fs->slot.size = x->size;
+        memcpy(fs->slot.sha, x->sha, 32u);
+        fs->slot.n = x->done;
+        fs->slot.hash = x->hash;
+    }
     temp_pend(x, &t);
     (void)cmd_journal_step(c, &t, JSTEP_CANCEL);
     cmd_pend_err(p, (rc == FSSEQ_E_JOURNAL) ? MCP_E_JOURNAL : MCP_E_IO, (uint32_t)(-rc));
@@ -1842,7 +2047,7 @@ static int exec_stat(CmdCtx *c, CmdPend *p)
     return 0;
 }
 
-static int exec_read(CmdCtx *c, CmdPend *p)
+static int exec_read_in(CmdCtx *c, CmdPend *p)
 {
     CmdFs *fs = c->fs;
     FsReq *r = req_of(fs, p);
@@ -1851,7 +2056,7 @@ static int exec_read(CmdCtx *c, CmdPend *p)
     uint64_t actual = 0u;
     uint8_t reply[4];
     int rc;
-    if (r == NULL || fs->arena == NULL) {
+    if (r == NULL || arena_hold(c) != 0) {
         cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_LOW_MEMORY, 0u);
         return 0;
     }
@@ -1881,6 +2086,7 @@ static int exec_read(CmdCtx *c, CmdPend *p)
     }
     memcpy(x->op_id, p->op_id, 16u);
     copy_str(x->path, sizeof x->path, r->a);
+    x->selfup = 0u;
     x->size = actual;
     x->off = r->size;
     x->done = 0u;
@@ -1906,6 +2112,16 @@ static int exec_read(CmdCtx *c, CmdPend *p)
     p->post = 1u;
     cmd_pend_ok(p, reply, sizeof reply);
     return 0;
+}
+
+static int exec_read(CmdCtx *c, CmdPend *p)
+{
+    int rc = exec_read_in(c, p);
+    if (rc == 0 && p->code != 0u) {
+        arena_put(c->fs);
+        bulk_flag(c, 0);
+    }
+    return rc;
 }
 
 static int exec_hash(CmdCtx *c, CmdPend *p)
@@ -1952,7 +2168,7 @@ static int exec_hash(CmdCtx *c, CmdPend *p)
     c->job.start_ms = plat_now_ms();
     c->job.call_start_ms = c->job.start_ms;
     c->job.total = st.size;
-    c->link.bulk_running = 1;
+    bulk_set_locked(c);
     plat_unlock();
     return 1;
 }
@@ -2265,7 +2481,7 @@ void cmd_fs_delivered(CmdCtx *c, const CmdPend *p)
     plat_lock();
     if (x->state == XS_OPENING && x->order == p->order) {
         x->state = XS_OPEN;
-        c->link.bulk_running = 1;
+        bulk_set_locked(c);
     }
     plat_unlock();
 }
@@ -2288,7 +2504,7 @@ void cmd_post_fs(CmdCtx *c, CmdPend *p)
             x->drop = 1; /* the connection ended between the OK and now */
         }
         x->state = XS_OPEN;
-        c->link.bulk_running = 1;
+        bulk_set_locked(c);
     }
     plat_unlock();
 }
@@ -2322,6 +2538,99 @@ void cmd_fs_undelivered(CmdCtx *c, CmdPend *p)
 /* M2-2 S1, mcp_work after the link ended (cmd_work_cancel): close every handle the file layer holds. An open transfer is dropped the
  * way a connection end drops it (the part file kept at its written length, `cancel`); a hash job's file, or the handle of a transfer
  * that never opened for the Mac, is closed here. Nothing is left open and the layer is idle. */
+/* ---- M6d: what the page and STATUS ask, and the swap ----------------------------------------------------------------- */
+
+int cmd_update_info(const CmdCtx *c, uint32_t *build, uint8_t sha4[4])
+{
+    int ready = 0;
+    if (c == NULL || c->fs == NULL) {
+        return 0;
+    }
+    plat_lock();
+    if (c->fs->upd_ready) {
+        ready = 1;
+        *build = c->fs->upd_build;
+        memcpy(sha4, c->fs->upd_sha, 4u);
+    }
+    plat_unlock();
+    return ready;
+}
+
+/* Forget the staged update and delete its file (X, or a file that no longer passes: cmd_update_use calls this too). */
+void cmd_update_discard(CmdCtx *c, const uint8_t sha4[4])
+{
+    if (c != NULL && c->fs != NULL && c->fs->upd_ready && memcmp(c->fs->upd_sha, sha4, 4u) == 0) {
+        plat_lock();
+        c->fs->upd_ready = 0;
+        plat_unlock();
+        (void)plat_fs_delete(UPD_NEW);
+    }
+}
+
+/* A: the file is read back once more (a card that changed it since staging, or a card swapped, is caught here), then PLAN 6.2a's swap.
+ * The `begin` line comes first; a swap that could not even start writes `cancel`. The staged flag stays until the swap is done, so a
+ * press that failed before changing anything can be repeated. */
+void cmd_update_use(CmdCtx *c, const uint8_t sha4[4])
+{
+    CmdFs *fs;
+    CmdPend t;
+    FsSeqOp op;
+    uint8_t sha[32];
+    uint64_t size;
+    int ready;
+    int rc;
+    if (c == NULL || c->fs == NULL || c->journal == NULL) {
+        return;
+    }
+    fs = c->fs;
+    plat_lock();
+    ready = fs->upd_ready && fs->x.state == XS_IDLE && memcmp(fs->upd_sha, sha4, 4u) == 0; /* S2: the file the page showed */
+    size = fs->upd_size;
+    memcpy(sha, fs->upd_sha, 32u);
+    plat_unlock();
+    if (!ready) {
+        return;
+    }
+    if (upd_verify(fs, UPD_NEW, size, sha) != 0u) {
+        cmd_update_discard(c, sha4); /* it no longer passes: never swapped, and gone */
+        return;
+    }
+    memset(&t, 0, sizeof t);
+    t.type = CMD_T_SELF_UPDATE;
+    wr_u32(t.op_id, c->boot_count);
+    wr_u32(t.op_id + 4, journal_current_line(c->journal) + 1u);
+    if (plat_random(t.op_id + 8, 8u) != PLAT_OK) {
+        memset(t.op_id + 8, 0, 8u);
+    }
+    if (cmd_journal_step(c, &t, JSTEP_BEGIN) != JOURNAL_OK) {
+        return; /* nothing changed; the page still offers it */
+    }
+    memset(&op, 0, sizeof op);
+    memcpy(op.op_id, t.op_id, 16u);
+    op.command = "SELF_UPDATE";
+    op.secs = plat_clock_secs2000();
+    rc = fsseq_module_swap(c->journal, &op, UPD_CXI);
+    if (rc == FSSEQ_OK || rc == FSSEQ_DONE_UNLOGGED) {
+        plat_lock();
+        fs->upd_ready = 0;
+        plat_unlock();
+    } else if (rc != FSSEQ_E_IO) { /* nothing was changed: close the op (E_IO: the recovery inside the call did) */
+        (void)cmd_journal_step(c, &t, JSTEP_CANCEL);
+    } else {
+        fs->upd_swap_open = 1; /* S1: the `swap` line stays open until the next link start's recovery; no new stage meanwhile */
+    }
+}
+
+/* Every link start, after fsseq_recover: a .new left over (a stage cut by a power loss, or a staged update the last boot never
+ * answered) is deleted, not offered. Only while the module is there: with no module, .new may be the one half of a cut swap. */
+void cmd_update_stale(void)
+{
+    PlatStat st;
+    if (plat_fs_stat(UPD_CXI, &st) == PLAT_OK && !st.is_dir) {
+        (void)plat_fs_delete(UPD_NEW);
+    }
+}
+
 void cmd_fs_abandon(CmdCtx *c)
 {
     CmdFs *fs;
@@ -2408,7 +2717,7 @@ void cmd_fs_job_tick(CmdCtx *c, CmdPend *p, int *finished)
         }
         plat_lock();
         c->job.active = 0;
-        c->link.bulk_running = 0;
+        bulk_clear_locked(c);
         plat_unlock();
         cmd_pend_err(p, MCP_E_IO, (uint32_t)(-rc));
         *finished = 1;

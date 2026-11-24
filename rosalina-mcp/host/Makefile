@@ -27,10 +27,10 @@ TESTS += test_policy test_journal test_fsseq
 TESTS += test_pixfmt test_session test_shot test_fakeconsole
 
 # M1b-1: pairing, roles, link commands, the sleep machine
-TESTS += test_link test_ops
+TESTS += test_link test_ops test_radio test_radio_lock test_radio_off
 
 # M6a: the file commands and the folder grants
-TESTS += test_fs test_fs_console
+TESTS += test_fs test_fs_console test_update
 
 # M8a: the JPEG writer over the vendored JPEGENC, once with the host's own bit-writer and once with the 32-bit one the ARM11 takes
 TESTS += test_jpeg test_jpeg32
@@ -122,8 +122,14 @@ M1S1_LIBS += -lm
 # S2-1: the lossless coder; the shot core calls it only when built with MCP_LOSSLESS, so every target that links it defines that
 M1S1_CORE += ../src/core/lossless.c
 M1S1_DEPS += ../src/core/lossless.c ../src/core/lossless.h
-CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM
-$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
+CFLAGS += -DMCP_LOSSLESS -DMCP_TITLES -DMCP_ARM -DMCP_RADIO
+$(addprefix $(BUILD)/,test_session test_shot test_shot_speed test_shot_speed_rel test_link test_ops test_radio test_radio_lock test_radio_off test_fakeconsole test_stream test_shot_jpeg fakeconsole): CFLAGS += -DMCP_JPEG_FORCE32
+$(BUILD)/test_radio: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_radio_lock: test_radio.c $(M1S1_DEPS) ../src/core/netctl.c | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_RADIO_UNDER_LOCK -o $@ test_radio.c $(M1S1_CORE) ../src/core/netctl.c plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_radio_off: test_radio.c $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -UMCP_RADIO -o $@ test_radio.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_stream: test_stream.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_stream.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_shot_jpeg: test_shot_jpeg.c $(M1S1_DEPS) | $(BUILD)
@@ -155,6 +161,8 @@ $(BUILD)/test_ops: test_ops.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_ops.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fs: test_fs.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_fs.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+$(BUILD)/test_update: test_update.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_update.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 # R-N3: the same test_fs built without -DMCP_HOST_TEST, the console form of cmd.c and cmd_fs.c (no journal-less escape)
 $(BUILD)/test_fs_console: test_fs.c ../src/core/cmd_fs.h $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(filter-out -DMCP_HOST_TEST,$(CFLAGS)) -o $@ test_fs.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
