@@ -797,11 +797,36 @@ def test_s4_a_disarm_the_console_makes_a_moment_after_its_ok_is_not_reported_as_
     assert reads["n"] >= 3
 
 
-def test_s4_a_byte_that_still_reads_2_at_the_end_of_the_wait_is_named(fake):
+class SteppedClock(link.Clock):
+    """Clock time moves only when the code sleeps on it, so a slow machine (a slow connect or reply) cannot eat the 2 s window
+    of the check after NET_RELEASE (it did with ``scale=10``: 0.2 s of real time, and one slow connect ended the check silently)."""
+
+    def __init__(self) -> None:
+        super().__init__(1.0)
+        self.t = 0.0
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.t += max(seconds, 0.0)
+        time.sleep(0.001)
+
+
+def test_s4_a_byte_that_still_reads_2_at_the_end_of_the_wait_is_named(fake, monkeypatch):
     f = fake("--arm", "--arm-byte-input", "2")
-    with new_link(f, neutral=lambda: 3, scale=10) as lk:
+    connect = link.LinkClient.connect
+
+    def slow_connect(self):  # noqa: ANN001, ANN202
+        time.sleep(0.25)  # a loaded machine: every connect takes longer than the whole window used to last in real time
+        return connect(self)
+
+    monkeypatch.setattr(link.LinkClient, "connect", slow_connect)
+    link_clock = SteppedClock()
+    with link.Link(link.LinkTarget("127.0.0.1", FAKE_KEY, f.port), clock=link_clock, io_timeout=10.0, neutral_step=lambda: 3) as lk:
         result = lk.net_release(1)
     assert result.kind is ResultKind.OK and "input still on from the link" in result.message, result
+    assert link_clock.t >= link.RELEASE_STATUS_S - link.RELEASE_POLL_S  # the whole window was waited out, on the test's own clock
 
 
 # ---- fix lane: S5, a refusal after a DISARM is FAILED; a cancel during check 7's ARM is a line that matches the latch ---------
