@@ -97,6 +97,15 @@ static PageLink link_of(McpLinkState s)
         case MCP_LINK_SKIPPED: return PG_SKIPPED;
         case MCP_LINK_PAUSED: return PG_PAUSED;
         case MCP_LINK_RELEASED: return PG_RELEASED;
+#ifdef MCP_RADIO
+        case MCP_LINK_RADIO_OFF:
+        {
+            PlatRadioState rs;
+            memset(&rs, 0, sizeof rs);
+            (void)plat_radio_state(&rs);
+            return rs.phase == RADIO_PH_ON_RETRY ? PG_RADIO_RETRY : PG_RADIO_OFF; /* the on call keeps failing: the hand text */
+        }
+#endif
         default: return PG_OFF;
     }
 }
@@ -164,6 +173,16 @@ static void draw_inert(void)
     Draw_Lock();
     Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
     Draw_DrawString(10, ROW_Y(3), COLOR_WHITE, McpMain_InertWord());
+#ifdef MCP_RADIO
+    {
+        PlatStat st; /* WIRELESS-OFF.md 26.2.4: one stat when the page opens (the SD is up by then), never in Mcp_Init */
+        if (plat_fs_stat(RADIO_NOTE_PATH, &st) == PLAT_OK)
+        {
+            Draw_DrawString(10, ROW_Y(5), COLOR_WHITE, "If MCP turned Wi-Fi off before this restart,");
+            Draw_DrawString(10, ROW_Y(6), COLOR_WHITE, "turn it on in HOME Menu settings");
+        }
+    }
+#endif
     Draw_DrawString(10, ROW_Y(8), COLOR_WHITE, "B: back");
     Draw_FlushFramebuffer();
     Draw_Unlock();
@@ -230,6 +249,18 @@ static void draw_page(PageLink link, bool paired)
     (void)plat_region_free(PLAT_REGION_SYSTEM, &freeb);
     memset(&ka, 0, sizeof ka);
     ka.link = link;
+#ifdef MCP_RADIO
+    if (link == PG_RADIO_OFF || link == PG_RADIO_RETRY)
+    {
+        PlatRadioState rs;
+        memset(&rs, 0, sizeof rs);
+        (void)plat_radio_state(&rs);
+        li.radio_s = rs.left_s;
+        li.radio_settle = rs.settle;
+        li.radio_boot = rs.boot_line;
+        ka.radio_settle = rs.settle;
+    }
+#endif
     ka.enabled = g_ini.enabled;
     ka.link_running = McpMain_LinkRunning() ? 1 : 0;
     ka.update_ready = cmd_update_info(c, &upd_build, g_shown_sha); /* M6d: only a file that passed the read-back is offered */
@@ -264,10 +295,24 @@ static void draw_page(PageLink link, bool paired)
         n = page_line_lost(st[0], st[1], 1, g_line, sizeof g_line);
         put(16, COLOR_WHITE, n);
     }
+#ifdef MCP_RADIO
+    if (link == PG_RADIO_OFF || link == PG_RADIO_RETRY) /* the radio text takes rows 11 to 16, the pairing block waits (WIRELESS-OFF.md 26.6) */
+    {
+        for (u32 row = 0; row < (u32)PAGE_RADIO_ROWS; row++)
+        {
+            n = page_line_radio(&li, (int)row, g_line, sizeof g_line);
+            put(11u + row, COLOR_WHITE, n);
+        }
+    }
+    else
+#endif
     if (McpNet_BadSockets() != 0u)
         Draw_DrawFormattedString(10, ROW_Y(11), COLOR_WHITE, "not non-blocking, closed: %-6lu             ", McpNet_BadSockets());
 #ifdef MCP_DEBUG
     Draw_DrawString(10, ROW_Y(20), COLOR_WHITE, k_debug_tools);
+#endif
+#ifdef MCP_RADIO
+    if (link != PG_RADIO_OFF && link != PG_RADIO_RETRY)
 #endif
     for (u32 row = 0; row < 3u; row++)
     {
@@ -368,6 +413,9 @@ static bool act(PageAct a, PageLink link)
             page_clear();
             break;
         case PA_BACK: return true;
+#ifdef MCP_RADIO
+        case PA_RADIO_ON: plat_radio_page_on(); break; /* the tick makes the on call; the page stays open and shows the settle line */
+#endif
         case PA_UPDATE_USE: McpMain_RequestUpdate(MCP_REQ_UPDATE_USE, g_shown_sha); page_close(); return true; /* M6d: the keys are up before the menu closes (PLAN 8.1) */
         case PA_UPDATE_DISCARD: McpMain_RequestUpdate(MCP_REQ_UPDATE_DISCARD, g_shown_sha); page_close(); return true;
         default: break; /* PA_NONE */
@@ -423,6 +471,17 @@ void McpPage_Show(void)
         ki.link_running = McpMain_LinkRunning() ? 1 : 0;
         ki.update_ready = g_shown_ready; /* S2: what was drawn, not a second read */
         ki.folder_view = g_folders ? 1 : 0;
+#ifdef MCP_RADIO
+        if (link == PG_RADIO_OFF || link == PG_RADIO_RETRY)
+        {
+            PlatRadioState rs;
+            memset(&rs, 0, sizeof rs);
+            (void)plat_radio_state(&rs);
+            ki.radio_settle = rs.settle;
+        }
+        else
+            ki.radio_settle = 0u;
+#endif
         if (act(page_key(&ki, pressed), link))
             break;
     }

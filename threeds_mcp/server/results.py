@@ -176,6 +176,11 @@ class Reason(str, Enum):
     WATCH_LIMIT = "watch_limit"  # REFUSED: one watchpoint per console (Luma's detach leaves a second one armed)
     # K4a / kit-r14b (R10.2a): the secure-value refusal.
     C10_SECURE_VALUE = "c10_secure_value"  # REFUSED: the build can reach the save-data secure value; no yes window opens
+    # K18 (R15, R3.2): effects in a title we did not build; K19 reuses the memory ones.
+    MEM_MAP_PARTIAL = "mem_map_partial"  # REFUSED: Luma cut its process map short past this address
+    MEM_NOT_WRITABLE = "mem_not_writable"  # REFUSED: writes and watchpoints go only in rw- Private or Continuous mappings
+    MEM_NO_SAVE_COPY = "mem_no_save_copy"  # REFUSED: a write effect needs the save and extdata copies of this run first (R15, B3)
+    EFFECTS_CLASH = "effects_clash"  # REFUSED: another effect is live on this title (R15's clash list)
 
 
 @dataclass(frozen=True)

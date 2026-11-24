@@ -137,6 +137,8 @@ typedef struct BulkSend {
 typedef struct {
     uint8_t pending_done;  /* 1 from the post until cmd_radio_tick has written the `done` line */
     uint8_t type;          /* CMD_T_RADIO_OFF */
+    uint32_t secs;         /* the op's own requested seconds (L4: the backstop is taken from it) */
+    uint32_t t0_ms;        /* plat_now_ms() at the post */
     uint8_t note_failed;   /* 1 when the last attempt ended on a failed note write (STATUS byte 130 = 9) */
     uint8_t op_id[16];
 } CmdRadio;

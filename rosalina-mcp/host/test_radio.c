@@ -368,7 +368,7 @@ static void test_c2b_real_jobs(void)
     expect(write_queue(5), "C2b: the write is sent behind the off");
     n = collect(1, &closed);
     expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D02u && !closed, "C2b: a write behind the off: BUSY 0x1D02, the connection stays open");
-    expect(pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_FREE && g_fs.x.state != XS_OPEN, "C2b: nothing of the write is queued or open");
+    expect(pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_FREE && g_fs.x.state == XS_IDLE, "C2b: nothing of the write is queued or open");
     work(); /* the off runs; no write runs behind it */
     n = collect(0, &closed);
     expect(accept_ok(n, closed), "C2b: the off goes first: OK");
@@ -719,7 +719,7 @@ static void test_c17_never_lands(void)
     px.radio.byte = 0u; /* our own off lands late */
     pass(1000u);
     expect(px.radio.on_calls == 2u && px.radio.late_off_calls == 1u, "C17: a fall in the settle: one more on call");
-    for (k = 0; k < 40u && px.radio.phase != RADIO_PH_SETTLE; k++) {
+    for (k = 0; k < 80u && px.radio.phase != RADIO_PH_SETTLE; k++) {
         pass(1000u);
     }
     px.radio.byte = 0u; /* a second fall in the same off */
@@ -753,6 +753,251 @@ static void test_c18_not_delivered(void)
     expect(px.radio.off_calls == 0u && g_c.radio.pending_done == 0u, "C18: no post");
     expect(query_fresh(id, &code) == JOP_CANCELLED, "C18: journal cancel");
     clean_end("C18");
+}
+
+/* L2: a RADIO_OFF in flight (its `done` line owed) keeps the entry live, so a second job is BUSY even after the entry is free. */
+static void test_l2_window(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    unsigned k;
+    unsigned live = 0;
+    world_fs();
+    n = send_off(8, 30u, id, &closed);
+    run_post();
+    expect(accept_ok(n, closed) && g_c.radio.pending_done == 1u, "L2: after the post the done line is owed");
+    for (k = 0; k < CMD_PEND_MAX; k++) {
+        live += (g_c.pend[k].state != PEND_FREE && g_c.pend[k].type == CMD_T_RADIO_OFF);
+    }
+    expect(live == 0u, "L2: the off's entry is free while the done line is owed");
+    px.radio.hold_verdict = 1; /* the plat is idle again but the done line is not yet written: only the owed line holds a job back */
+    px.radio.phase = RADIO_PH_IDLE;
+    expect(write_queue(9), "L2: a write is sent");
+    n = collect(1, &closed);
+    expect(n == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D02u, "L2: a write while the done line is owed answers BUSY 0x1D02");
+    drop(1);
+    px.radio.hold_verdict = 0;
+    px.radio.done = RADIO_DONE_OK;
+    work();
+    expect(g_c.radio.pending_done == 0u, "L2: the line is written once the verdict is in");
+}
+
+/* L4: the plat never gives a verdict; the core's wait ends at secs + the legal path. */
+static void test_l4_backstop(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    unsigned code = 0;
+    unsigned k;
+    world(1);
+    px.radio.hold_verdict = 1;
+    n = send_off(2, 30u, id, &closed);
+    run_post();
+    for (k = 0; k < 57u; k++) {
+        pass(1000u);
+    }
+    expect(accept_ok(n, closed) && g_c.radio.pending_done == 1u, "L4a: at 57 s the core still waits");
+    pass(1500u);
+    expect(g_c.radio.pending_done == 0u, "L4b: past the bound the wait ends");
+    expect(query_fresh(id, &code) == JOP_DONE_ERR && code == RADIO_RESULT_UNKNOWN, "L4b: journal done carries RADIO_RESULT_UNKNOWN");
+    px.radio.hold_verdict = 0;
+    drain_off();
+    clean_end("L4");
+}
+
+/* L4c: the plat never ran the off (phase IDLE, no verdict): the result is IO, not UNKNOWN. */
+static void test_l4_never_ran(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    unsigned code = 0;
+    unsigned k;
+    world(1);
+    px.radio.hold_verdict = 1;
+    n = send_off(3, 10u, id, &closed);
+    run_post();
+    px.radio.phase = RADIO_PH_IDLE;
+    px.radio.done = RADIO_DONE_PENDING;
+    for (k = 0; k < 40u; k++) {
+        pass(1000u);
+    }
+    expect(accept_ok(n, closed) && g_c.radio.pending_done == 0u, "L4c: ended at the bound");
+    expect(query_fresh(id, &code) == JOP_DONE_ERR && code == MCP_E_IO, "L4c: phase IDLE: IO, not UNKNOWN");
+    px.radio.hold_verdict = 0;
+}
+
+/* L4 (brief amendment 4): bulk is accepted again after the bound with no cmd_init; a verdict one tick before the bound stands. */
+static void test_l4_after_and_before(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    unsigned code = 0;
+    unsigned k;
+    world_fs();
+    px.radio.hold_verdict = 1;
+    n = send_off(2, 30u, id, &closed);
+    run_post();
+    expect(accept_ok(n, closed) && g_c.radio.pending_done == 1u, "L4d: the off is in flight");
+    expect(write_queue(6) == 1 && collect(1, &closed) == 1 && err_of(&g_f[0]) == MCP_E_BUSY && detail_of(&g_f[0]) == 0x1D02u, "L4d: before the bound a write is BUSY 0x1D02");
+    drop(1);
+    for (k = 0; k < 58u; k++) {
+        pass(1000u);
+    }
+    pass(1500u);
+    expect(g_c.radio.pending_done == 0u, "L4d: the bound has passed, the wait ended");
+    expect(write_queue(7) && pend_state_of(CMD_T_FS_WRITE_BEGIN) == PEND_QUEUED, "L4d: bulk is accepted again after the bound, no cmd_init");
+    drop(1);
+    px.radio.hold_verdict = 0;
+    drain_off();
+    /* a verdict that lands one tick before the bound is journalled as that verdict, not as UNKNOWN */
+    world(1);
+    px.radio.hold_verdict = 1;
+    n = send_off(3, 30u, id, &closed);
+    run_post();
+    for (k = 0; k < 57u; k++) {
+        pass(1000u);
+    }
+    px.radio.done = RADIO_DONE_OK; /* the plat's verdict, one tick (and a half second) before the 58 s bound */
+    pass(500u);
+    expect(accept_ok(n, closed) && g_c.radio.pending_done == 0u, "L4e: the verdict closed the wait");
+    expect(query_fresh(id, &code) == JOP_DONE_OK && code == 0u, "L4e: journalled as that verdict (done ok), not UNKNOWN");
+    px.radio.hold_verdict = 0;
+    drain_off();
+}
+
+/* C12, C24, S1: the glue's boot check and its 60 s watch (WIRELESS-OFF.md 26.2.4), on the fake's BOOT_ON machine. */
+static void boot_note(uint32_t magic, uint32_t nb)
+{
+    memset(px.radio.note, 0, sizeof px.radio.note);
+    wr_u32(px.radio.note, magic);
+    wr_u32(px.radio.note + 4, nb);
+    px.radio.note_present = 1;
+}
+
+static void test_c12_c24_boot_watch(void)
+{
+    unsigned k;
+    /* C12: an older note, the radio off at the first look: reason 5, the on call, the note kept for the watch, deleted at its end */
+    world(1);
+    px.radio.byte = 0u;
+    boot_note(RADIO_NOTE_MAGIC, 1u);
+    expect(px_radio_boot_start(2u) == 1u && px.radio.phase == RADIO_PH_BOOT_ON && px.radio.ncr_set == 1u && px.radio.end == RADIO_END_REBOOT,
+           "C12/C24: an older note: BOOT_ON, the network starts parked (NCR_RADIO), reason 5");
+    expect(px.radio.on_calls == 0u, "C24: no on call before the service look");
+    for (k = 0; k < 6u; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.on_calls >= 1u && px.radio.byte == 1u && px.radio.phase == RADIO_PH_BOOT_ON && px.radio.stage == 2u, "C12: the radio turned on, the watch is under way");
+    expect(px.radio.ncr_set == 0u && px.radio.note_present == 1, "C24: the link resumed after ASSOC; the note is kept for the watch");
+    for (k = 0; k < 30u; k++) {
+        pass(1000u);
+    }
+    px.radio.byte = 0u; /* a late off, 30 s on: something applied a saved off */
+    pass(1000u);
+    expect(px.radio.late_off_calls == 1u && px.radio.on_calls >= 2u, "C12: the late off is turned on again by the watch");
+    expect(px.radio.ncr_set == 1u || px.radio.phase != RADIO_PH_BOOT_ON, "C24: a fall in the watch re-parks before the on call");
+    for (k = 0; k < 90u; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.phase == RADIO_PH_IDLE && px.radio.note_present == 0 && px.radio.byte == 1u && px.radio.ncr_set == 0u, "C12: the watch ends: the note deleted, the radio on, the link resumed");
+    /* C12: a bad magic is deleted and the radio left alone; a note of this boot likewise */
+    world(1);
+    px.radio.byte = 0u;
+    boot_note(0x12345678u, 1u);
+    expect(px_radio_boot_start(2u) == 0u && px.radio.note_present == 0 && px.radio.phase == RADIO_PH_IDLE && px.radio.byte == 0u && px.radio.on_calls == 0u, "C12: a bad magic: deleted, the radio untouched");
+    boot_note(RADIO_NOTE_MAGIC, 2u);
+    expect(px_radio_boot_start(2u) == 0u && px.radio.note_present == 0 && px.radio.on_calls == 0u, "C12: a note of this boot: deleted, nothing recovered");
+}
+
+/* S1: a link that restarts inside the watch starts parked (the boot check holds it); the watch's end must leave it resumed. */
+static void test_s1_watch_end_resumes(void)
+{
+    unsigned k;
+    world(1);
+    boot_note(RADIO_NOTE_MAGIC, 1u);
+    (void)px_radio_boot_start(2u);
+    for (k = 0; k < 8u; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.phase == RADIO_PH_BOOT_ON && px.radio.stage == 2u && px.radio.ncr_set == 0u, "S1: stage 2, the link is up");
+    px_radio_link_restart(); /* the page's stop and start, inside the watch */
+    expect(px.radio.ncr_set == 1u, "S1: the restarted link starts parked: the radio phase is not IDLE");
+    for (k = 0; k < 70u; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.phase == RADIO_PH_IDLE && px.radio.boot_watch_end == 1u, "S1: the watch ended");
+    expect(px.radio.ncr_set == 0u, "S1: the link is not left parked after the watch (fails without McpNet_Resume at the watch's end)");
+}
+
+/* C10: a hand-on during the off ends it with reason 2, no on call, no SETTLE. */
+static void test_c10_hand_on(void)
+{
+    uint8_t id[16];
+    int closed;
+    int n;
+    unsigned k;
+    world(1);
+    n = send_off(4, 60u, id, &closed);
+    run_post();
+    for (k = 0; k < 8u && px.radio.phase != RADIO_PH_OFF; k++) {
+        pass(1000u);
+    }
+    expect(accept_ok(n, closed) && px.radio.phase == RADIO_PH_OFF, "C10: the off is in force");
+    px_radio_hand_on();
+    pass(1000u);
+    expect(px.radio.phase != RADIO_PH_OFF && px.radio.on_calls == 0u, "C10: the hand ends the off with no on call");
+    drain_off();
+    expect(px.radio.on_calls == 0u, "C10: no on call at the end either");
+    expect(status() && g_st[130] == 2u, "C10: reason 2 (hand)");
+}
+
+/* C11: the on call fails: it is retried. */
+static void test_c11_on_fail(void)
+{
+    uint8_t id[16];
+    int closed;
+    unsigned k;
+    world(1);
+    px.radio.on_fail_calls = 2u;
+    (void)send_off(5, 10u, id, &closed);
+    run_post();
+    for (k = 0; k < 80u && px.radio.on_calls < 3u; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.on_calls >= 3u, "C11: the on call is retried after failures");
+    drain_off();
+    clean_end("C11");
+}
+
+/* C21: the settle counts menu-closed time only; a fall in it makes one on call (late off). */
+static void test_c21_late_off(void)
+{
+    uint8_t id[16];
+    int closed;
+    unsigned k;
+    world(1);
+    px.radio.land_mode = PX_LAND_NEVER;
+    (void)send_off(6, 10u, id, &closed);
+    run_post();
+    for (k = 0; k < 80u && px.radio.phase != RADIO_PH_SETTLE; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.phase == RADIO_PH_SETTLE, "C21: SETTLE reached");
+    px.menu_open = 1;
+    for (k = 0; k < 30u; k++) {
+        pass(1000u);
+    }
+    expect(px.radio.phase == RADIO_PH_SETTLE, "C21: 30 s with the menu open: the settle window does not run");
+    px.menu_open = 0;
+    px.radio.byte = 0u;
+    pass(1000u);
+    expect(px.radio.late_off_calls == 1u && px.radio.on_calls >= 2u, "C21: the fall in the settle makes one on call");
+    drain_off();
+    clean_end("C21");
 }
 
 static void test_c25_nosys(void)
@@ -926,6 +1171,15 @@ int main(void)
     test_c25_nosys();
     test_c26_between_accept_and_exec();
     test_c27_note_failure_byte();
+    test_l2_window();
+    test_l4_backstop();
+    test_l4_never_ran();
+    test_l4_after_and_before();
+    test_c12_c24_boot_watch();
+    test_s1_watch_end_resumes();
+    test_c10_hand_on();
+    test_c11_on_fail();
+    test_c21_late_off();
 #else
     test_off_build();
 #endif

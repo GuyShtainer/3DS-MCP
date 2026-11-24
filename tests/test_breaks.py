@@ -36,7 +36,7 @@ async def refused(call, reason: Reason) -> None:
 
 
 async def _stopped(rig, address: int) -> None:
-    await rig.g.stub.push_break(address)
+    await rig.g.stub.push_break(address, after_resume=rig.g.client.catch_session.state == "running")
     with anyio.fail_after(3):
         while rig.g.client.catch_session.state != "stopped":
             await anyio.sleep(0.02)
@@ -89,6 +89,30 @@ async def test_break_set_hit_and_clear(isolated_env, tmp_path) -> None:
         assert "main+0x4" in regs.text
         await specs["n3ds_break"](None, "main+4", False)
         assert rig.g.stub.breakpoints == {} and z_sent(rig)[-1] == f"z0,{MAIN + 4:x},4"
+
+
+async def test_break_stop_waits_for_the_continue_that_ran_the_app(isolated_env, tmp_path) -> None:
+    """The K6 flake, forced: the stub has acked the tool's ``c`` but not run it. A stop pushed now must wait for it; pushed at once it
+    would note the PC first, and the late ``c`` would re-hit the break (Luma has no step over it): a second stop, a lost catch."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        stub = rig.g.stub
+        with anyio.fail_after(3):
+            while not stub.resumed:  # the c of the catch itself is handled first
+                await anyio.sleep(0)
+        stub.hold_c = anyio.Event()
+        await specs["n3ds_break"](None, "main+4")
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(_stopped, rig, MAIN + 4)
+            for _ in range(20):
+                await anyio.sleep(0)
+            assert stub.pc is None and not stub.resumed  # nothing was pushed ahead of the c
+            stub.hold_c.set()
+        assert stub.pc == MAIN + 4
+        assert "main+0x4" in (await specs["n3ds_regs"](None)).text
+        await specs["n3ds_break"](None, "main+4", False)
+        assert rig.g.client.catch_session.ended is None and rig.latches == []
 
 
 async def test_break_thumb_function_uses_size_two(isolated_env, tmp_path) -> None:
@@ -254,9 +278,8 @@ async def _at_break(rig, specs, place: str = "main+4", address: int = MAIN + 4, 
 
 async def _stopped_with(rig, address: int, **kw) -> None:
     live = rig.g.client.catch_session
-    await anyio.sleep(0.1)  # the stub gets the tool's last ``c`` a moment after the tool returns; it must not see this stop's PC first
     serial = live._stop_serial  # noqa: SLF001
-    await rig.g.stub.push_break(address, **kw)
+    await rig.g.stub.push_break(address, after_resume=live.state == "running", **kw)
     with anyio.fail_after(3):
         while live.state != "stopped" or live._stop_serial == serial:  # noqa: SLF001
             await anyio.sleep(0.02)
