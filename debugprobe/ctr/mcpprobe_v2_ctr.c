@@ -2,7 +2,8 @@
 /* debugprobe ctr layer: the libctru side of the ABI 1.1 counters (KIT-PLAN 2.K9a): the idle threads, the memory reads, the
    opt-in ndsp and GPU wrappers. The pure part is ../core/mcpprobe_v2.c. Compiled only with devkitARM and only in
    MCPPROBE=1 builds (the Makefile reaches this directory only there). Rules this file keeps:
-   - nothing here starts a GPU call of its own: mcpprobe_c3d_frame_end calls the app's C3D_FrameEnd and times it;
+   - nothing here starts a GPU call of its own: mcpprobe_c3d_frame_begin calls the app's C3D_FrameBegin under the hang watch
+     (where citro3d waits), mcpprobe_c3d_frame_end calls C3D_FrameEnd (it never waits) and reads the frame's GPU time;
    - the idle threads run at the lowest user priority (0x3F) and never on core 3;
    - citro3d is referenced weakly, so an app that does not link it still links (the GPU group then stays absent). */
 #include <3ds.h>
@@ -22,8 +23,9 @@
 #endif
 
 /* citro3d, weak: libctru's own prototypes (c3d/renderqueue.h) without its header */
+extern bool C3D_FrameBegin(u8 flags) __attribute__((weak));
 extern void C3D_FrameEnd(u8 flags) __attribute__((weak));
-extern float C3D_GetProcessingTime(void) __attribute__((weak));
+extern float C3D_GetDrawingTime(void) __attribute__((weak));
 
 #define IDLE_CORES 3 /* 0, 1, 2; never 3 */
 
@@ -221,16 +223,32 @@ void mcpprobe_gpu_guard_end(void)
 	mcpprobe_v2_gpu_end(core());
 }
 
+static int call_frame_begin(void *ctx)
+{
+	return C3D_FrameBegin(*(const u8 *)ctx) ? 1 : 0;
+}
+
+static uint64_t now_ticks(void)
+{
+	return svcGetSystemTick();
+}
+
+bool mcpprobe_c3d_frame_begin(uint8_t flags)
+{
+	if (C3D_FrameBegin == NULL) {
+		return false; /* citro3d is not linked: nothing to begin */
+	}
+	return mcpprobe_v2_guarded(core(), call_frame_begin, &flags, now_ticks) != 0;
+}
+
 void mcpprobe_c3d_frame_end(uint8_t flags)
 {
 	if (C3D_FrameEnd == NULL) {
 		return; /* citro3d is not linked: nothing to end */
 	}
-	mcpprobe_gpu_guard_begin();
 	C3D_FrameEnd(flags);
-	mcpprobe_gpu_guard_end();
-	if (C3D_GetProcessingTime != NULL) {
-		float ms = C3D_GetProcessingTime();
+	if (C3D_GetDrawingTime != NULL) {
+		float ms = C3D_GetDrawingTime(); /* the GPU's time (C3D_GetProcessingTime is the CPU's) */
 		mcpprobe_v2_gpu_time(core(), ms > 0.0f ? (uint32_t)(ms * 1000.0f) : 0u);
 	}
 }

@@ -193,6 +193,39 @@ static void test_v2_gpu_hang_once(void)
 	rig_free(&r);
 }
 
+/* review B2: the watch wraps the call that waits (C3D_FrameBegin); a begin that stalls is counted while it has not returned */
+static uint64_t g_fake_now;
+static mcpprobe_core *g_guard_core;
+static int g_guard_seen_in, g_guard_watch;
+static uint64_t fake_now(void)
+{
+	return g_fake_now;
+}
+static int stalled_call(void *ctx)
+{
+	uint64_t hz = *(const uint64_t *)ctx;
+	g_fake_now += 2 * hz;                                     /* the call stalls for two seconds ... */
+	g_guard_watch = mcpprobe_v2_gpu_watch(g_guard_core, g_fake_now, 500); /* ... and the probe thread's watch looks in */
+	g_guard_seen_in = (int)g_guard_core->v2.gpu_in;
+	return 7;
+}
+static void test_v2_guarded_begin_counts_a_stall(void)
+{
+	rig r;
+	uint64_t hz;
+	ready(&r);
+	hz = r.p.tick_hz;
+	g_fake_now = 1000;
+	g_guard_core = &r.core;
+	CHECK_EQ(mcpprobe_v2_guarded(&r.core, stalled_call, &hz, fake_now), 7); /* the result passes through */
+	CHECK_EQ(g_guard_watch, 1);
+	CHECK_EQ(g_guard_seen_in, 1);
+	CHECK_EQ(r.core.v2.gpu_in, 0); /* ended on return */
+	CHECK_EQ(rig_ctr(&r)->v2.gpu_hang_count, 1);
+	CHECK(rig_ctr(&r)->v2.v2_present & (1u << 3));
+	rig_free(&r);
+}
+
 static void test_v2_step_selftest_mem_reset(void)
 {
 	rig r;
@@ -293,6 +326,7 @@ void run_v2(void)
 	RUN(test_v2_cmd_idle);
 	RUN(test_v2_ndsp_and_peak);
 	RUN(test_v2_gpu_hang_once);
+	RUN(test_v2_guarded_begin_counts_a_stall);
 	RUN(test_v2_step_selftest_mem_reset);
 	RUN(test_v2_failed_init_is_safe);
 	RUN(test_v2_mem_due);

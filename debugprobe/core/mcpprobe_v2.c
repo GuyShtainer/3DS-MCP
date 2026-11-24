@@ -176,6 +176,15 @@ void mcpprobe_v2_gpu_end(mcpprobe_core *c)
 	MP_ST(&c->v2.gpu_in, 0u);
 }
 
+int mcpprobe_v2_guarded(mcpprobe_core *c, int (*call)(void *ctx), void *ctx, uint64_t (*now)(void))
+{
+	int r;
+	mcpprobe_v2_gpu_begin(c, now());
+	r = call(ctx);
+	mcpprobe_v2_gpu_end(c);
+	return r;
+}
+
 int mcpprobe_v2_gpu_watch(mcpprobe_core *c, uint64_t now_ticks, uint32_t hang_ms)
 {
 	uint64_t t0, limit;

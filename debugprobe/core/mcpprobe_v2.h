@@ -41,6 +41,9 @@ void mcpprobe_v2_ndsp_peak(mcpprobe_core *c, uint32_t level); /* clamps to 0xFFF
 void mcpprobe_v2_gpu_time(mcpprobe_core *c, uint32_t us);
 void mcpprobe_v2_gpu_begin(mcpprobe_core *c, uint64_t now_ticks);
 void mcpprobe_v2_gpu_end(mcpprobe_core *c);
+/* Runs call(ctx) between gpu_begin and gpu_end and returns its result. The ctr layer wraps C3D_FrameBegin with it (review B2:
+   citro3d waits for the previous frame in C3D_FrameBegin, never in C3D_FrameEnd). now() reads the system tick. */
+int mcpprobe_v2_guarded(mcpprobe_core *c, int (*call)(void *ctx), void *ctx, uint64_t (*now)(void));
 /* Any thread, repeatedly: counts the guarded call as a hang once it has run hang_ms. Returns 1 when it counted one now. */
 int mcpprobe_v2_gpu_watch(mcpprobe_core *c, uint64_t now_ticks, uint32_t hang_ms);
 

@@ -126,10 +126,12 @@ something fills it.
 - **Sound** (opt in): call `mcpprobe_ndsp_queue(chn, &wavebuf)` in place of `ndspChnWaveBufAdd`; `mcpprobe_ndsp_peak(samples,
   n)` with a block of PCM16 gives the peak level. A buffer is "late" when it is queued onto a channel that had run dry,
   and "dry" is counted once per gap, from the buffers' status at each frame end.
-- **GPU** (opt in): call `mcpprobe_c3d_frame_end(flags)` in place of `C3D_FrameEnd(flags)`; it records
-  `C3D_GetProcessingTime` and counts a hang when the call does not return in `MCPPROBE_GPU_HANG_MS` (500). citro3d is
-  referenced weakly, so an app without it still links (and the GPU group stays absent). For other waits wrap them in
-  `mcpprobe_gpu_guard_begin()` / `mcpprobe_gpu_guard_end()`.
+- **GPU** (opt in): call `mcpprobe_c3d_frame_begin(flags)` in place of `C3D_FrameBegin(flags)` and `mcpprobe_c3d_frame_end(flags)`
+  in place of `C3D_FrameEnd(flags)`. Begin returns citro3d's result and carries the hang watch: citro3d waits for the previous
+  frame inside `C3D_FrameBegin` (never in `C3D_FrameEnd`), so a call that did not return in `MCPPROBE_GPU_HANG_MS` (500)
+  counts as a hang. End only reads `C3D_GetDrawingTime` (the GPU's time of the last frame, in microseconds; not
+  `C3D_GetProcessingTime`, which is the CPU's). citro3d is referenced weakly, so an app without it still links (and the GPU
+  group stays absent). For other waits wrap them in `mcpprobe_gpu_guard_begin()` / `mcpprobe_gpu_guard_end()`; never nest.
 
 ## 6. Things to know
 

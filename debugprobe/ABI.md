@@ -312,9 +312,9 @@ reader reports them absent.
 | 0x480 | u32 | heap_high_water (most `mallinfo().uordblks` seen) |
 | 0x484 | u32 u32 u32 | ndsp_queued, ndsp_late, ndsp_dry |
 | 0x490 | u16 u16 | ndsp_peak_last, ndsp_peak_max (since a reset) |
-| 0x494 | u32 u32 | gpu_us_last, gpu_us_max |
+| 0x494 | u32 u32 | gpu_us_last, gpu_us_max (the GPU's drawing time of a frame, `C3D_GetDrawingTime`; set by `mcpprobe_c3d_frame_end`) |
 | 0x49C | u32 | vram_free |
-| 0x4A0 | u32 u32 | gpu_hang_count, gpu_hang_frame |
+| 0x4A0 | u32 u32 | gpu_hang_count, gpu_hang_frame (a wrapped `C3D_FrameBegin`, or a guarded fence wait, that did not return in `MCPPROBE_GPU_HANG_MS`) |
 | 0x4A8 | u8 u8 u8 u8 | clock_mode (0 = 268 MHz, 1 = 804 MHz), l2_on, core2_claimed, pad |
 | 0x4AC | u32 | step_seq (bumped after the name is written) |
 | 0x4B0 | char[32] | step_name (at most 31 printable characters) |

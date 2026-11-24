@@ -11,6 +11,7 @@
 #ifndef MCPPROBE_H
 #define MCPPROBE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "mcpprobe_types.h"
 
@@ -68,9 +69,12 @@ void mcpprobe_idle_stop(void);
    end. mcpprobe_ndsp_peak: the largest |sample| of n signed 16-bit samples the app is about to play (PCM16 only). */
 void mcpprobe_ndsp_queue(int chn, struct tag_ndspWaveBuf *buf);
 void mcpprobe_ndsp_peak(const int16_t *pcm, uint32_t n);
-/* In place of C3D_FrameEnd(flags) (an app that links citro3d): times the call, reads C3D_GetProcessingTime, and counts a call
-   that did not return in MCPPROBE_GPU_HANG_MS as a hang. mcpprobe_gpu_guard_begin/end wrap any other wait that may hang
+/* An app that links citro3d: call mcpprobe_c3d_frame_begin(flags) in place of C3D_FrameBegin(flags) (it returns citro3d's result)
+   and mcpprobe_c3d_frame_end(flags) in place of C3D_FrameEnd(flags). Begin is where citro3d waits for the previous frame, so
+   begin carries the hang watch: a call that did not return in MCPPROBE_GPU_HANG_MS counts as a hang. End never waits; it only
+   reads C3D_GetDrawingTime (the GPU time of the last frame). mcpprobe_gpu_guard_begin/end wrap any other wait that may hang
    (a fence); never nest them. */
+bool mcpprobe_c3d_frame_begin(uint8_t flags);
 void mcpprobe_c3d_frame_end(uint8_t flags);
 void mcpprobe_gpu_guard_begin(void);
 void mcpprobe_gpu_guard_end(void);
