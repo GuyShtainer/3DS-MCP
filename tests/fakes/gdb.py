@@ -85,6 +85,8 @@ class FakeRspStub:
         self.crash_reply: bytes | None = None
         self.interrupt_reply: bytes | None = None  # the stop reply to a bare \x03 (None: T02 with the held thread; KIT-PLAN K1 fakes)
         self.thread_ids = ["p%x.%x"]  # qfThreadInfo answers these ("%x" filled with the held pid); a catch run collects them
+        self.thread_pages: list[bytes] = []  # extra "m<ids>" pages qsThreadInfo answers, in order, then "l" (N4)
+        self._pages_left: list[bytes] = []
         self.regs_hex = (b"00000000" * 13) + (0x200000).to_bytes(4, "little").hex().encode() + b"00000000" * 2 + b"10000060"  # g reply
         self.inject_before: dict[str, list[bytes]] = {}  # payload head -> raw frames sent BEFORE its answer (an O or F in between)
         self.received: list[str] = []  # the same packets, less cut (60 characters)
@@ -337,9 +339,10 @@ class FakeRspStub:
             return b"OK", None
         if payload == b"qfThreadInfo":
             pid = held.pid if held is not None else 1
+            self._pages_left = list(self.thread_pages)
             return b"m" + ",".join(t % (pid, pid) if "%" in t else t for t in self.thread_ids).encode(), held
         if payload == b"qsThreadInfo":
-            return b"l", held
+            return (self._pages_left.pop(0) if self._pages_left else b"l"), held
         if payload.startswith((b"Hg", b"Hc")):
             return self.hg_reply or b"OK", held
         if payload == b"g":

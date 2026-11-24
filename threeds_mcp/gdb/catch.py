@@ -23,6 +23,7 @@ from typing import Any, Final
 
 import anyio
 import anyio.abc
+import anyio.from_thread
 
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.gdb.rsp import (
@@ -69,6 +70,8 @@ LOG_TAIL: Final = 2000
 LOG_LINE_MAX: Final = 512
 LOG_FILE_MAX: Final = 8 * 1024 * 1024
 KEEPALIVE: Final = (10, 5, 3)  # TCP_KEEPALIVE idle s, interval s, count: a silent Wi-Fi drop is seen in about 25 s (R1.4 (c))
+G_HEX_CHARS = 17 * 8  # r0-r12, sp, lr, pc, cpsr: 17 words (N4)
+THREAD_LIST_MAX_PACKETS = 16
 _THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
 _THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
 
@@ -225,7 +228,7 @@ class CatchSession:
         self._lost_started = False
         self._unhooks: list[Callable[[], None]] = []
         self._scope: anyio.CancelScope | None = None
-        self._map_cache: dict[int, list[Any]] = {}
+        self._reader_gone = False  # N2: set when the reader task has ended (its group was cancelled at shutdown); requests then read inline
 
     # -- start and hooks --------------------------------------------------------------------------------------------------
     def start(self, spawn: Callable[..., Any]) -> None:
@@ -244,6 +247,15 @@ class CatchSession:
         """The ``Link.add_status_observer`` callback: a new boot count ends the session (a reboot, a sleep, the radio off)."""
         if self.boot_count is not None and boot_count != self.boot_count:
             self._lost_from_hook("the console rebooted (new boot count)", link_only=True)
+
+    def status_observer(self, token: Any = None) -> Callable[[Any], None]:
+        """N8: the callback for ``Link.add_status_observer``. The link calls it from a worker thread with a ``frames.Status``;
+        ``on_status`` wants the boot count and the event loop, so the call hops to the loop (``token`` is that loop's anyio token)."""
+
+        def observe(status: Any) -> None:
+            anyio.from_thread.run_sync(self.on_status, status.boot_count, token=token)
+
+        return observe
 
     def _lost_from_hook(self, why: str, *, link_only: bool) -> None:
         if self.ended is None and not self._lost_started and self._spawn is not None:
@@ -273,6 +285,8 @@ class CatchSession:
         async with self._send_lock:
             if self.ended is not None:
                 raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
+            if self._reader_gone:
+                return await self._request_without_reader(packet, timeout)
             waiter = self._waiter = _Waiter(expect)
             try:
                 await self._send(packet)
@@ -293,16 +307,29 @@ class CatchSession:
             assert waiter.reply is not None  # noqa: S101
             return waiter.reply
 
+    async def _request_without_reader(self, packet: str, timeout: float | None) -> bytes:
+        """N2: the reader is gone (the server is shutting down), so nothing would wake a waiter: send and read the reply here."""
+        try:
+            with anyio.fail_after(timeout or self._timeout):
+                return await self._inline(packet)
+        except TimeoutError:
+            await self.lose(f"no reply to {packet_head(packet)!r}")
+            raise Unknown(Reason.CATCH_LOST, "a request to the caught app timed out") from None
+        except RspError as exc:
+            await self.lose(f"transport: {exc}")
+            raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
+
     async def lose(self, why: str, *, force_latch: bool = False) -> None:
         """``lost`` for a caller that may hold the client's lock (a tool waiting in ``request``): ``lost`` takes that lock to latch, so
         with it held the loss runs on its own task (``bind_spawn``) after the caller lets go, and the caller returns UNKNOWN first."""
         if self._spawn is not None and self._lock.locked():
+            marked = self._mark_lost(why)  # N5: ended is set here, before the task exists, so no gap and no sleep(0)
+            if marked is not None:
 
-            async def later() -> None:
-                await self.lost(why, force_latch=force_latch)
+                async def later() -> None:
+                    await self._lost_body(why, marked, False, force_latch)
 
-            self._spawn(later)
-            await anyio.sleep(0)  # the loss marks the session ended before its first wait
+                self._spawn(later)
             return
         await self.lost(why, force_latch=force_latch)
 
@@ -328,6 +355,8 @@ class CatchSession:
             await self.lost(f"transport: {exc}")
         except Exception as exc:  # noqa: BLE001 - the whole point: no exception from the reader reaches the task group
             await self.lost(f"reader error: {type(exc).__name__}")
+        finally:
+            self._reader_gone = True
 
     async def _sort(self, packet: bytes) -> None:
         head = packet[:1]
@@ -385,7 +414,7 @@ class CatchSession:
         if kind == "exit":
             await self.end_exited(reply)
             return kind
-        if kind in STAYS_STOPPED or kind == "entry":
+        if kind in STAYS_STOPPED or kind in ("entry", "other"):  # N3: an "other" stop stays stopped (never auto-resumed)
             self.state = "stopped"
             self._record("stopped")
         self.log.add("stop", f"{kind}: signal {stop.signal if stop else '?'}")
@@ -513,9 +542,18 @@ class CatchSession:
                 return [t.id for t in parse_threads_xml(unescape(reply[1:]).decode("ascii", "replace"))]
         except RspError:
             pass
-        reply = await self.request("qfThreadInfo", "any")
-        found = _THREAD_LIST.match(reply.decode("ascii", "replace"))
-        return found.group(1).rstrip(",").split(",")[:64] if found else []
+        ids: list[str] = []
+        packet = "qfThreadInfo"
+        for _ in range(THREAD_LIST_MAX_PACKETS):  # N4: qsThreadInfo continues the list until the stub answers "l"
+            reply = (await self.request(packet, "any")).decode("ascii", "replace")
+            found = _THREAD_LIST.match(reply)
+            if not found:
+                break
+            ids += found.group(1).rstrip(",").split(",")
+            packet = "qsThreadInfo"
+            if len(ids) >= 64:
+                break
+        return ids[:64]
 
     async def _mapping_end(self, sp: int) -> int | None:
         try:
@@ -545,7 +583,7 @@ class CatchSession:
                 if tid != stop.thread:
                     await self.request(f"Hg{tid}", "ok")
                     regs_text = (await self.request("g", "hex")).decode("ascii", "replace")
-                    words = [int.from_bytes(bytes.fromhex(regs_text[i : i + 8]), "little") for i in range(0, min(len(regs_text), 128), 8)]
+                    words = [int.from_bytes(bytes.fromhex(regs_text[i : i + 8]), "little") for i in range(0, min(len(regs_text), G_HEX_CHARS), 8)]
                     regs = dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
                 else:
                     regs = dict(stop.registers)
@@ -557,6 +595,9 @@ class CatchSession:
             except (Unknown, Refused, RspError, ValueError) as exc:
                 entry["error"] = f"{type(exc).__name__}"
             threads.append(entry)
+        if len(ids) > 1 and _THREAD_ID.fullmatch(stop.thread):
+            with contextlib.suppress(Unknown, Refused, RspError):
+                await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
         frames = self._symbolize(stop, threads) if self._symbolize else []
         self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
         if self._run_dir is not None:
@@ -638,8 +679,14 @@ class CatchSession:
         """R1.4 (c), idempotent and in S3's order: (1) mark ended, (2) fail the waiting request, (3) under the client's lock latch
         or run the resume proof, (4) record the end and remove the record once the latch is written or the app proved moved. The
         DISARM is marked owed, never sent (N4)."""
+        marked = self._mark_lost(why)
+        if marked is not None:
+            await self._lost_body(why, marked, link_only, force_latch)
+
+    def _mark_lost(self, why: str) -> tuple[bool, str] | None:
+        """Steps (1) and (2), synchronous: no await between the check and the mark, so two callers cannot both start a loss."""
         if self._lost_started or self.ended is not None:  # an end that finished cleanly is not a loss, whatever the reader sees after it
-            return
+            return None
         self._lost_started = True
         was_stopped = self.state == "stopped" or self.any_z
         kind = self.kind or ""
@@ -649,6 +696,10 @@ class CatchSession:
             self._waiter.error = Unknown(Reason.CATCH_LOST, why)
             self._waiter.event.set()
         self.disarm_owed = True
+        return was_stopped, kind
+
+    async def _lost_body(self, why: str, marked: tuple[bool, str], link_only: bool, force_latch: bool) -> None:
+        was_stopped, kind = marked
         with anyio.CancelScope(shield=True):
             try:
                 await self.stream.aclose()  # S7: the old socket goes first, so the proof's fresh connection does not compete with it
@@ -746,7 +797,8 @@ class CatchSession:
             await self._finish(Ended("shutdown", self.kind or "", True, "unknown"), remove_record=True)
             return
         try:
-            await self.end(why="shutdown")
+            with anyio.CancelScope(shield=True):  # N2: the checked D finishes even when the server's group is being cancelled
+                await self.end(why="shutdown")
         except (Unknown, Refused):
             if self.ended is None or not self.ended.latched:
                 await self._latch(Reason.CATCH_LOST, "the server shut down and the detach was not confirmed")
