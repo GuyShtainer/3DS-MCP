@@ -30,6 +30,7 @@ PASS_MS = 20.0
 BASELINE_SHIFT_MS = 5.0
 BASELINE_SPREAD_MS = 30.0
 DRIFT_LIMIT_PPM = 500.0
+DRIFT_FLOOR_PPM = -50.0  # the lowest true drift the step guard assumes (a New 3DS tick measured +43 ppm; the Mac's crystal adds a few tens)
 PAIRING_RESIDUAL_MS = 150.0  # gaps are 250 to 550 ms, so a press paired with its neighbour's edge is always far off
 
 OK, REFUSED, FAILED, UNKNOWN = "OK", "REFUSED", "FAILED", "UNKNOWN"
@@ -106,6 +107,7 @@ class EchoVerdict:
     added_ms: float | None = None
     drift_ppm: float | None = None
     stats: dict[str, dict[str, float]] = field(default_factory=dict)
+    step_ms: float = 0.0
 
 
 def judge(phases: dict[str, list[Sample]]) -> EchoVerdict:
@@ -122,7 +124,13 @@ def judge(phases: dict[str, list[Sample]]) -> EchoVerdict:
     drift = b * 1e6
     loaded = phases.get("L", [])
     added = (statistics.median(s.resid_ms for s in loaded) - statistics.median(s.resid_ms for s in base)) if loaded and base else None
-    verdict = EchoVerdict(FAILED, added_ms=added, drift_ppm=drift, stats=stats)
+    # Two baseline clusters cannot tell a drift from a whole-phase step in B: the fit absorbs the step as slope. The most a step
+    # could have hidden at L, if the true drift is at least DRIFT_FLOOR_PPM, is the slope above the floor times the A-to-L distance.
+    step_ms = 0.0
+    if phases.get("A") and loaded:
+        gap_ms = statistics.fmean(s.sent_ms for s in loaded) - statistics.fmean(s.sent_ms for s in phases["A"])
+        step_ms = max(0.0, drift - DRIFT_FLOOR_PPM) * 1e-6 * gap_ms
+    verdict = EchoVerdict(FAILED, added_ms=added, drift_ppm=drift, stats=stats, step_ms=step_ms)
     ra, rb = [s.resid_ms for s in phases.get("A", [])], [s.resid_ms for s in phases.get("B", [])]
     allres = ra + rb
     if any(abs(s.resid_ms) > PAIRING_RESIDUAL_MS for rows in phases.values() for s in rows):
@@ -136,8 +144,12 @@ def judge(phases: dict[str, list[Sample]]) -> EchoVerdict:
         verdict.code, verdict.message = "too_few_load_presses", f"only {len(loaded)} presses landed inside the load window (need {MIN_LOAD_PRESSES})"
     elif added > PASS_MS:
         verdict.code, verdict.message = "over_bound", f"the load added {added:.1f} ms, over the {PASS_MS:g} ms line"
+    elif added + step_ms > PASS_MS:
+        verdict.code = "over_bound"
+        verdict.message = (f"the load added {added:.1f} ms; up to {added + step_ms:.1f} ms if the baseline slope is a step in B "
+                           f"(step_ms {step_ms:.1f}; line {PASS_MS:g} ms)")
     else:
-        verdict.kind, verdict.message = OK, f"the load added {added:.1f} ms (line {PASS_MS:g} ms)"
+        verdict.kind, verdict.message = OK, f"the load added {added:.1f} ms (step_ms {step_ms:.1f}; line {PASS_MS:g} ms)"
     return verdict
 
 
@@ -213,6 +225,7 @@ class EchoReport:
     stats: dict[str, dict[str, float]] = field(default_factory=dict)
     load: dict[str, Any] = field(default_factory=dict)
     dropped: list[Sample] = field(default_factory=list)
+    step_ms: float = 0.0
 
     @property
     def exit_code(self) -> int:
@@ -345,4 +358,4 @@ async def run_echo(
 
     verdict = judge({k: v for k, v in phases.items() if k != "W"})
     return EchoReport(verdict.kind, verdict.code, verdict.message, [s for k, v in phases.items() if k != "W" for s in v],
-                      verdict.added_ms, verdict.drift_ppm, verdict.stats, load_info, dropped)  # fmt: skip
+                      verdict.added_ms, verdict.drift_ppm, verdict.stats, load_info, dropped, verdict.step_ms)  # fmt: skip

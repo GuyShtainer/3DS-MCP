@@ -128,6 +128,7 @@ def test_run_with_the_shots_load_against_the_fake_console(fake, monkeypatch, tmp
     assert "127.0.0.1" not in text and str(console.port) not in text and KEY.hex() not in text  # 12: the host never shows
     summary = json.loads((out_dir / "echo-summary.json").read_text())
     assert summary["kind"] == "OK" and summary["seed"] == 5
+    assert "step_ms" in summary and "step_ms=" in text
     assert summary["load"]["shots_per_round"] == 16 and summary["load"]["bytes_per_round"] == 16 * 518_400 == 8_294_400
     header = (out_dir / "echo.csv").read_text().splitlines()[0]
     assert header == "phase,i,sent_ms,edge_ms,d_ms,resid_ms"

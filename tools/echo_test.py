@@ -160,7 +160,7 @@ def write_outputs(report: echo.EchoReport, out_dir: Path, seed: int, load_name: 
         for row in [*report.rows, *report.dropped]:
             phase = row.phase if row not in report.dropped else "Lx"
             writer.writerow((phase, row.i, f"{row.sent_ms:.1f}", f"{row.edge_ms:.0f}", f"{row.d_ms:.1f}", "" if row.resid_ms != row.resid_ms else f"{row.resid_ms:.2f}"))
-    summary = {"kind": report.kind, "code": report.code, "message": report.message, "added_ms": report.added_ms, "drift_ppm": report.drift_ppm,
+    summary = {"kind": report.kind, "code": report.code, "message": report.message, "added_ms": report.added_ms, "drift_ppm": report.drift_ppm, "step_ms": report.step_ms,
                "phases": report.stats, "seed": seed, "load": {"form": load_name, **report.load, "shots_per_round": SHOTS_PER_ROUND if load_name == "shots" else None,
                "bytes_per_round": (report.load["bytes"] // report.load["rounds"]) if report.load.get("rounds") else 0}, "dropped_from_L": len(report.dropped)}  # fmt: skip
     (out_dir / "echo-summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8")
@@ -171,7 +171,7 @@ def _print_report(report: echo.EchoReport, out: TextIO) -> None:
     for name, st in report.stats.items():
         print(f"  {name}: n={st['n']:.0f} median={st['median_ms']:.1f} ms p90={st['p90_ms']:.1f} ms (residual from the baseline)", file=out)
     if report.added_ms is not None:
-        print(f"  added_ms={report.added_ms:.1f} drift_ppm={report.drift_ppm:.0f} load rounds={report.load.get('rounds')} "
+        print(f"  added_ms={report.added_ms:.1f} step_ms={report.step_ms:.1f} drift_ppm={report.drift_ppm:.0f} load rounds={report.load.get('rounds')} "
               f"bytes={report.load.get('bytes')} bytes/round={report.load.get('bytes', 0) // max(report.load.get('rounds') or 1, 1)} seconds={report.load.get('seconds', 0.0):.1f}", file=out)  # fmt: skip
 
 

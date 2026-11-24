@@ -84,10 +84,25 @@ def test_a_baseline_whose_a_and_b_medians_differ_is_unstable():
     assert echo.judge(_phases_with_a_shifted_part(0)).kind == "OK"  # the same data without the shift passes
 
 
-async def test_a_slower_b_phase_never_reads_ok(tmp_path):
-    # a whole-phase step is fitted as drift, so it ends clock_drift (or baseline_unstable), never an OK against a false baseline
+async def test_a_much_slower_b_phase_ends_clock_drift(tmp_path):
+    # a step over DRIFT_LIMIT_PPM x (B - A) reads as a drift above the limit, so it ends clock_drift (or baseline_unstable)
     report, _, _ = await scenario(tmp_path, edges={"phase_extra": {"B": 40.0}})
     assert report.kind == "FAILED" and report.code in ("clock_drift", "baseline_unstable"), report
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+async def test_a_small_b_step_cannot_hide_a_real_load_penalty(tmp_path, seed):
+    # B is 15 ms late: the A-B line absorbs it as slope, so L reads about 18 ms and the plain line would pass a true 25 ms penalty
+    report, _, _ = await scenario(tmp_path, seed=seed, edges={"phase_extra": {"B": 15.0}, "load_extra_ms": 25.0})
+    assert report.kind != "OK", report
+    assert (report.kind, report.code) == ("FAILED", "over_bound") and report.step_ms > 0.0, report
+
+
+async def test_a_clean_43_ppm_run_with_a_12_ms_load_stays_ok(tmp_path):
+    for seed in (1, 2, 3):
+        report, _, _ = await scenario(tmp_path, seed=seed, edges={"drift_ppm": 43.0, "load_extra_ms": 12.0})
+        assert report.kind == "OK", report
+        assert 0.0 <= report.step_ms < 8.0 and "step_ms" in report.message
 
 
 async def test_a_scattered_baseline_is_unstable(tmp_path):
