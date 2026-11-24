@@ -322,6 +322,22 @@ static void test_v2_gpu_hang_not_while_suspended(void)
 	rig_free(&r);
 }
 
+/* O4: a guarded call that spans a sleep is not a hang just after the wake (the suspended watch re-bases gpu_t0) */
+static void test_v2_gpu_hang_not_after_sleep_wake(void)
+{
+	rig r;
+	uint64_t hz;
+	ready(&r);
+	hz = r.p.tick_hz;
+	mcpprobe_v2_gpu_begin(&r.core, 1000);
+	mcpprobe_core_apt_event(&r.core, MCPPROBE_APT_SLEEP);
+	CHECK_EQ(mcpprobe_v2_gpu_watch(&r.core, 1000 + 5 * hz, 500), 0); /* the probe thread looks in at the end of the sleep */
+	mcpprobe_core_apt_event(&r.core, MCPPROBE_APT_WAKE);
+	CHECK_EQ(mcpprobe_v2_gpu_watch(&r.core, 1000 + 5 * hz + hz / 10, 500), 0); /* awake 100 ms after a 5 s sleep */
+	CHECK_EQ(rig_ctr(&r)->v2.gpu_hang_count, 0);
+	rig_free(&r);
+}
+
 static void test_v2_step_selftest_mem_reset(void)
 {
 	rig r;
@@ -427,6 +443,7 @@ void run_v2(void)
 	RUN(test_v2_ndsp_one_shot_channel_counts_nothing);
 	RUN(test_v2_gpu_hang_once);
 	RUN(test_v2_gpu_hang_not_while_suspended);
+	RUN(test_v2_gpu_hang_not_after_sleep_wake);
 	RUN(test_v2_guarded_begin_counts_a_stall);
 	RUN(test_v2_step_selftest_mem_reset);
 	RUN(test_v2_failed_init_is_safe);

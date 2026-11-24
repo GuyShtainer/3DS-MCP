@@ -101,7 +101,7 @@ typedef struct {
 	uint32_t idle_run;       /* the idle threads count only while this is 1 (cmd 5, or mcpprobe_idle_start) */
 	uint32_t idle_gen;       /* bumped by each idle start: a thread that sees a new value drops what it had gathered (N2) */
 	uint32_t idle_threads;   /* how many idle threads exist (cmd 5 reports it) */
-	uint32_t gpu_in;         /* 1 while a guarded GPU call (C3D_FrameEnd, a fence wait) has not returned */
+	uint32_t gpu_in;         /* 1 while a guarded GPU call (C3D_FrameBegin, a fence wait) has not returned */
 	uint32_t gpu_reported;   /* the current guarded call was already counted as a hang */
 	uint64_t gpu_t0;         /* system tick the guarded call began */
 	uint32_t last_mem_frame; /* the frames value of the last memory sample */

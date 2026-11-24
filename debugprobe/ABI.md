@@ -306,7 +306,7 @@ reader reports them absent.
 |---|---|---|
 | 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests |
 | 0x448 | u64[4] | idle_ticks per core (the idle thread's run time; 0 for a core with none) |
-| 0x468 | u64 | idle_since_ticks (system ticks from the probe's start to the moment counting started; a reader's window is `pub_uptime_ms` in ticks minus this) |
+| 0x468 | u64 | idle_since_ticks (system ticks from the probe's start to the moment counting started; a reader's window is `pub_uptime_ms` in ticks minus this; `idle_permille` is the share up to the snapshot: after a stop or across a suspend it reads low) |
 | 0x470 | u32[3] | mem_free: application, system, base regions |
 | 0x47C | u32 | linear_free |
 | 0x480 | u32 | heap_high_water (most `mallinfo().uordblks` seen) |
@@ -316,7 +316,7 @@ reader reports them absent.
 | 0x49C | u32 | vram_free |
 | 0x4A0 | u32 u32 | gpu_hang_count, gpu_hang_frame (a wrapped `C3D_FrameBegin`, or a guarded fence wait, that did not return in `MCPPROBE_GPU_HANG_MS`) |
 | 0x4A8 | u8 u8 u8 u8 | clock_mode (0 = 268 MHz, 1 = 804 MHz), l2_on, core2_claimed, pad |
-| 0x4AC | u32 | step_seq (bumped after the name is written) |
+| 0x4AC | u32 | step_seq (odd while the name is being written; a reader retries) |
 | 0x4B0 | char[32] | step_name (at most 31 printable characters) |
 | 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
 | 0x4F0 | | reserved to 0x800 |
