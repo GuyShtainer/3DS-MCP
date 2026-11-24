@@ -104,6 +104,38 @@ class Wiring:
         self._gates[:] = [gate]
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
+        if self.client is not None:
+            self._configure_catch(gate)
+
+    def _configure_catch(self, gate: Any) -> None:
+        """Give the client what a catch run needs (KIT-PLAN R1.4): the durable latch, the lock's touch and the link-loss hook."""
+        from threeds_mcp.gdb.client import CatchDeps  # noqa: PLC0415 - gdb imports nothing of the gate; the wiring joins them
+
+        client, watch = self.client, self.link
+
+        def hooks(session: Any) -> list[Callable[[], None]]:
+            return [watch.subscribe(session.on_link_lost)]
+
+        client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(gate.console_id, reason, text),
+                                         console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks,
+                                         record_dir=gate.directory))  # fmt: skip
+
+    def start_catch(self, spawn: Callable[..., object]) -> None:
+        """The server's task group is open: catch runs may start (before this a catch is REFUSED ``catch_unready``)."""
+        if self.client is not None:
+            self.client.set_spawn(spawn)
+
+    async def shutdown_catch(self) -> None:
+        """Server exit, first of all (R1.10): a stopped session latches ``catch_lost_stopped``, a running one is detached. Then
+        no new catch can start."""
+        if self.client is None:
+            return
+        session = self.client.catch_session
+        try:
+            if session is not None:
+                await session.shutdown()
+        finally:
+            self.client.set_spawn(None)
 
     def job_latched(self) -> str | None:
         """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""

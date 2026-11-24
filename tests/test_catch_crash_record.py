@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 
+import anyio
 import pytest
 
 from tests.server_helpers import build
@@ -85,3 +86,32 @@ async def test_unreadable_record_latches(isolated_env):
 def test_other_console_id_refused(isolated_env):
     with pytest.raises(ValueError):
         catchrecord.write("n2", 7, "running")
+
+
+async def test_record_written_before_handover(isolated_env, tmp_path, monkeypatch) -> None:
+    """The record is written (stopped, the held pid) before the first ``c`` goes out."""
+    from tests.catch_support import catch_client
+
+    async with catch_client(tmp_path) as rig:
+        stub, seen = rig.g.stub, []
+        real = catchrecord.write
+
+        def spy(console_id, pid, state, **kwargs):
+            seen.append((state, pid, len(stub.sent("c"))))
+            return real(console_id, pid, state, **kwargs)
+
+        monkeypatch.setattr(catchrecord, "write", spy)
+        await rig.g.client.launch(catch=True)
+        assert seen and seen[0][0] == "stopped" and seen[0][2] == 0 and seen[0][1] == rig.g.client.catch_session.pid
+        await anyio.sleep(0.05)
+        assert stub.sent("c")
+
+
+async def test_record_removed_on_clean_end(isolated_env, tmp_path) -> None:
+    from tests.catch_support import catch_client
+
+    async with catch_client(tmp_path) as rig:
+        await rig.g.client.launch(catch=True)
+        assert catchrecord.read("n1", tmp_path) is not None
+        await rig.g.client.catch_session.end()
+        assert catchrecord.read("n1", tmp_path) is None
