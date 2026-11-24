@@ -30,6 +30,7 @@ PASS_MS = 20.0
 BASELINE_SHIFT_MS = 5.0
 BASELINE_SPREAD_MS = 30.0
 DRIFT_LIMIT_PPM = 500.0
+PAIRING_RESIDUAL_MS = 150.0  # gaps are 250 to 550 ms, so a press paired with its neighbour's edge is always far off
 
 OK, REFUSED, FAILED, UNKNOWN = "OK", "REFUSED", "FAILED", "UNKNOWN"
 EXIT_CODES = {OK: 0, FAILED: 1, REFUSED: 2, UNKNOWN: 3}
@@ -123,7 +124,9 @@ def judge(phases: dict[str, list[Sample]]) -> EchoVerdict:
     verdict = EchoVerdict(FAILED, added_ms=added, drift_ppm=drift, stats=stats)
     ra, rb = [s.resid_ms for s in phases.get("A", [])], [s.resid_ms for s in phases.get("B", [])]
     allres = ra + rb
-    if not ra or not rb or abs(statistics.median(ra) - statistics.median(rb)) > BASELINE_SHIFT_MS \
+    if any(abs(s.resid_ms) > PAIRING_RESIDUAL_MS for rows in phases.values() for s in rows):
+        verdict.code, verdict.message = "pairing", "a press and its edge are far apart (a lost press hidden by a stray edge?): run the row again"
+    elif not ra or not rb or abs(statistics.median(ra) - statistics.median(rb)) > BASELINE_SHIFT_MS \
             or _pct(allres, 0.9) - _pct(allres, 0.1) > BASELINE_SPREAD_MS:  # fmt: skip
         verdict.code, verdict.message = "baseline_unstable", "the two baselines disagree or are too scattered: run the row again"
     elif abs(drift) > DRIFT_LIMIT_PPM:

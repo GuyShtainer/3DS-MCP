@@ -95,6 +95,13 @@ async def test_a_scattered_baseline_is_unstable(tmp_path):
     assert (report.kind, report.code) == ("FAILED", "baseline_unstable"), report
 
 
+def test_a_press_paired_with_a_far_edge_is_a_pairing_failure():
+    phases = _phases_with_a_shifted_part(0)
+    phases["L"][3].edge_ms += 300.0  # a stray edge shifted the pairing
+    verdict = echo.judge(phases)
+    assert (verdict.kind, verdict.code) == ("FAILED", "pairing"), verdict
+
+
 # 4
 async def test_a_dropped_press_an_extra_edge_and_a_replaced_log(tmp_path):
     lost, _, _ = await scenario(tmp_path, edges={"drop_press": 5})

@@ -124,6 +124,7 @@ def test_run_with_the_shots_load_against_the_fake_console(fake, monkeypatch, tmp
                      clock=clock.now, sleep=clock.sleep, latch_dir=tmp_path, out=out)  # fmt: skip
     text = out.getvalue()
     assert code == 0, text
+    assert "bytes/round=8294400" in text  # the sheet checks the line against the row's 8 MB
     assert "127.0.0.1" not in text and str(console.port) not in text and KEY.hex() not in text  # 12: the host never shows
     summary = json.loads((out_dir / "echo-summary.json").read_text())
     assert summary["kind"] == "OK" and summary["seed"] == 5

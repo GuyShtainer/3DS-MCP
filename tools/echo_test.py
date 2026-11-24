@@ -172,7 +172,7 @@ def _print_report(report: echo.EchoReport, out: TextIO) -> None:
         print(f"  {name}: n={st['n']:.0f} median={st['median_ms']:.1f} ms p90={st['p90_ms']:.1f} ms (residual from the baseline)", file=out)
     if report.added_ms is not None:
         print(f"  added_ms={report.added_ms:.1f} drift_ppm={report.drift_ppm:.0f} load rounds={report.load.get('rounds')} "
-              f"bytes={report.load.get('bytes')} seconds={report.load.get('seconds', 0.0):.1f}", file=out)  # fmt: skip
+              f"bytes={report.load.get('bytes')} bytes/round={report.load.get('bytes', 0) // max(report.load.get('rounds') or 1, 1)} seconds={report.load.get('seconds', 0.0):.1f}", file=out)  # fmt: skip
 
 
 async def _run(args: argparse.Namespace, guard: Any | None, read_edges: Callable[[], Any] | None, clock: Callable[[], float],
