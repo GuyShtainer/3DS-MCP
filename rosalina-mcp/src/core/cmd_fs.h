@@ -178,6 +178,7 @@ typedef struct CmdFs {
     uint8_t *arena;     /* the job arena (PLAN 2.4); NULL = FS_WRITE_BEGIN and FS_READ answer LOW_MEMORY */
     size_t arena_cap;   /* even; the halves are arena_cap / 2 (256 KB for 512 KB) */
     int arena_job;      /* the glue's mode: take the job arena per job (plat_job_arena_take) and give it back when the transfer goes idle */
+    int bulk_mine;      /* this layer set link.bulk_running, so only it clears it (an install's flag is never touched) */
     int arena_held;     /* arena is a per-job one that cmd_fs must give back */
     int allow_write;    /* mcp.ini allow_write; off: every state change is PERM_OFF */
     /* Named levers H1a-12 may keep (PLAN 12.1 M6a): unused by the core, the glue sets and reads them. */

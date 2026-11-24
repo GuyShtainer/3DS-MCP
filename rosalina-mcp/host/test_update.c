@@ -619,6 +619,11 @@ static void test_per_job_arena(void)
     expect(upd_feed(BLK, 0, IMG) == 0 && rc_of(go(BLK, CMD_T_FS_WRITE_END, 0, NULL, 0u)) == 0u, "the stage ends OK");
     expect(g_c.link.bulk_running == 0, "S1: the end clears it");
     expect(am.arena_live == 0 && g_fs.arena == NULL && cmd_update_info(&g_c, &b, s4) && b == 90u, "the arena is given back at the end and the file is offered");
+    /* another holder (an install) has bulk_running: the file job is refused and the holder's flag is left alone */
+    g_c.link.bulk_running = 1;
+    expect(upd_begin(BLK, IMG, g_sha) == MCP_E_LOW_MEMORY, "another bulk holder: LOW_MEMORY");
+    expect(g_c.link.bulk_running == 1 && am.arena_live == 0 && g_fs.x.state == XS_IDLE, "the other holder's flag survives a refused file job");
+    g_c.link.bulk_running = 0;
     am.arena_fail = 1;
     expect(upd_begin(BLK, IMG, g_sha) == MCP_E_LOW_MEMORY, "no job arena: LOW_MEMORY, not a stage");
     expect(am.arena_live == 0 && g_fs.arena_held == 0 && g_c.link.bulk_running == 0 && g_fs.x.state == XS_IDLE && am.bulk_bad == 0,

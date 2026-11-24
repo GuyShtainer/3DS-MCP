@@ -2042,6 +2042,11 @@ static void test_per_job_files(void)
     work();
     idle_check("a dropped read");
     expect(open_role(BLK, MCP_ROLE_BULK) == 0, "reopen after the dropped read");
+    /* another holder (an install) has bulk_running: a file read ends LOW_MEMORY and the holder's flag survives */
+    g_c.link.bulk_running = 1;
+    expect(rbegin(BLK, "/3ds/pj.bin", 0, (uint32_t)size) == MCP_E_LOW_MEMORY, "another bulk holder: the read is LOW_MEMORY");
+    expect(g_c.link.bulk_running == 1 && job_live() == 0 && g_fs.x.state == XS_IDLE, "the other holder's flag survives a refused read");
+    g_c.link.bulk_running = 0;
     /* a read refused after the take: a missing file, a folder */
     expect(rbegin(BLK, "/3ds/none.bin", 0, 10u) != 0u, "read of a missing file refused");
     idle_check("a refused read");

@@ -295,10 +295,29 @@ void cmd_fs_attach(CmdCtx *c, CmdFs *fs, uint8_t perm_bits)
     (void)cmd_fs_grants_load(c);
 }
 
+/* The file layer clears link.bulk_running only when it set it (bulk_mine): an install's flag is never cleared from here. Caller holds the lock. */
+static void bulk_set_locked(CmdCtx *c)
+{
+    c->link.bulk_running = 1;
+    c->fs->bulk_mine = 1;
+}
+
+static void bulk_clear_locked(CmdCtx *c)
+{
+    if (c->fs->bulk_mine) {
+        c->fs->bulk_mine = 0;
+        c->link.bulk_running = 0;
+    }
+}
+
 static void bulk_flag(CmdCtx *c, int on)
 {
     plat_lock();
-    c->link.bulk_running = on ? 1 : 0;
+    if (on) {
+        bulk_set_locked(c);
+    } else {
+        bulk_clear_locked(c);
+    }
     plat_unlock();
 }
 
@@ -316,7 +335,7 @@ static int arena_hold(CmdCtx *c)
     plat_lock();
     busy = (c->link.bulk_running != 0);
     if (!busy) {
-        c->link.bulk_running = 1;
+        bulk_set_locked(c);
     }
     plat_unlock();
     if (busy) {
@@ -1246,7 +1265,7 @@ static void x_idle(CmdCtx *c)
 {
     plat_lock();
     c->fs->x.state = XS_IDLE;
-    c->link.bulk_running = 0;
+    bulk_clear_locked(c);
     plat_unlock();
     arena_put(c->fs);
 }
@@ -1678,7 +1697,7 @@ static int exec_write_begin_in(CmdCtx *c, CmdPend *p)
     c->job.start_ms = plat_now_ms();
     c->job.call_start_ms = c->job.start_ms;
     c->job.total = n0;
-    c->link.bulk_running = 1;
+    bulk_set_locked(c);
     plat_unlock();
     return 1;
 }
@@ -2149,7 +2168,7 @@ static int exec_hash(CmdCtx *c, CmdPend *p)
     c->job.start_ms = plat_now_ms();
     c->job.call_start_ms = c->job.start_ms;
     c->job.total = st.size;
-    c->link.bulk_running = 1;
+    bulk_set_locked(c);
     plat_unlock();
     return 1;
 }
@@ -2462,7 +2481,7 @@ void cmd_fs_delivered(CmdCtx *c, const CmdPend *p)
     plat_lock();
     if (x->state == XS_OPENING && x->order == p->order) {
         x->state = XS_OPEN;
-        c->link.bulk_running = 1;
+        bulk_set_locked(c);
     }
     plat_unlock();
 }
@@ -2485,7 +2504,7 @@ void cmd_post_fs(CmdCtx *c, CmdPend *p)
             x->drop = 1; /* the connection ended between the OK and now */
         }
         x->state = XS_OPEN;
-        c->link.bulk_running = 1;
+        bulk_set_locked(c);
     }
     plat_unlock();
 }
@@ -2698,7 +2717,7 @@ void cmd_fs_job_tick(CmdCtx *c, CmdPend *p, int *finished)
         }
         plat_lock();
         c->job.active = 0;
-        c->link.bulk_running = 0;
+        bulk_clear_locked(c);
         plat_unlock();
         cmd_pend_err(p, MCP_E_IO, (uint32_t)(-rc));
         *finished = 1;
