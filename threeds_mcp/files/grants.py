@@ -252,13 +252,13 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
             if not written:
                 return unknown(Reason.LINK_UNSETTLED, f"{action}: done on the console, but the log line in the config folder could not "
                                "be written, so the record of who asked is missing. A person must check the console's list.",
-                               outcomes=outcomes)
+                               outcomes=outcomes, route="link")
             return ok(f"{action}: {', '.join(sent)}; the console now lists {len(settled.value)} folders", outcomes=outcomes,  # type: ignore[arg-type]
-                      folders=settled.value, logged=True)
+                      folders=settled.value, logged=True, route="link")
         if not written and any(o["result"] == ResultKind.OK.value for o in outcomes):
             return unknown(Reason.LINK_UNSETTLED, f"{action}: an earlier folder of this call is {'granted' if add else 'revoked'} on the console, but a log line "
                            "could not be written, so the record of who asked is incomplete. A person must check the console's list.",
-                           outcomes=outcomes)
+                           outcomes=outcomes, route="link")
         return _classed(settled, action, outcomes)
 
     def _classed(settled: Settled, action: str, outcomes: list[dict[str, Any]]) -> ToolResult:
@@ -266,6 +266,7 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
 
         out = render(settled, action)
         out.data.setdefault("outcomes", outcomes)
+        out.data.setdefault("route", "link")
         return out
 
     async def n3ds_grants(session: GateSession) -> ToolResult:
@@ -280,7 +281,7 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
                 from threeds_mcp.server.linkrun import render as base  # noqa: PLC0415
 
                 return base(settled, "grants")
-            return ok(f"{len(view.folders)} granted folders", folders=view.folders, always=["/3ds-mcp", "/3ds"])
+            return ok(f"{len(view.folders)} granted folders", folders=view.folders, always=["/3ds-mcp", "/3ds"], route="link")
 
         return await runner.run(session, "n3ds_grants", "grants", call, decision=decision, render_with=render)
 

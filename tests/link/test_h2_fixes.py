@@ -38,7 +38,7 @@ class Rig:
         self.link_files = LinkFiles(self.runner, Policy(lambda: [], lambda: [], lambda: []))
         stub = SimpleNamespace(run=SimpleNamespace(current=lambda: None, record=lambda event: None))
         specs = [*build_file_tools(stub, SimpleNamespace(cap_bytes=1000), put_sources=lambda: [str(tmp_path)], link_files=self.link_files),  # type: ignore[arg-type]
-                 *build_link_file_tools(self.link_files, stub), *build_grant_tools(self.runner, self.view, GrantLog(tmp_path / "grants.log"))]
+                 *build_link_file_tools(self.link_files, stub), *build_grant_tools(self.runner, self.view, GrantLog(lambda: tmp_path))]
         self.rig = make_screen_rig(directory, extra_specs=specs)
 
     def put(self, path: str, data: bytes) -> None:
@@ -110,3 +110,15 @@ async def test_the_stock_road_refuses_a_range_with_a_clear_reason(isolated_env):
         assert s.stub.log == []
     finally:
         s.stub.close()
+
+
+# ---- F4: the grant tools say their route ----------------------------------------------------------------------------------
+async def test_the_grant_tools_carry_the_route_on_the_real_hello(rig):
+    head, got = await rig.call("n3ds_grant_folder", folders=["/h2stuff"], user_words="yes, let it write to h2stuff")
+    assert head.startswith("OK") and got["route"] == "link" and "/h2stuff" in got["folders"], (head, got)
+    head, got = await rig.call("n3ds_grants")
+    assert head.startswith("OK") and got["route"] == "link"
+    head, got = await rig.call("n3ds_grant_revoke", folder="/h2stuff", user_words="yes, take h2stuff back")
+    assert head.startswith("OK") and got["route"] == "link" and got["folders"] == [], (head, got)
+    head, got = await rig.call("n3ds_grant_folder", folders=["/luma"], user_words="try luma")
+    assert head.startswith("REFUSED grant_never")  # refused before anything is sent: no route to report
