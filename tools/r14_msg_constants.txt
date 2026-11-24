@@ -1,0 +1,18 @@
+# R14b (h): the 0x tokens (6 or more hex digits) that our own commit messages and word files (README, STATUS, ...) may name.
+# One token per line, case-blind, the whole token (a longer run of digits is a different token). Anything else is an address
+# in a title we did not build and fails tools/public_check.sh. Never list an address of a title we did not build.
+# The first column is the token; the rest of a line is a comment naming the file it comes from.
+0xFFFFFFFF   # "no value" sentinel; rosalina-mcp/GLUE-CHECKLIST.md (commit 9321090 message)
+0x303B46303B46303B   # the ASCII text "F0;" read as a size; docs/phase1/STAT-SIZE-ERRATUM.md (commit message of the vFile stat fix)
+# R10.2's NAND archive ids (threeds_mcp/install/scan.py NAND_IDS)
+0x1234567D   # NAND RW
+0x1234567E   # NAND RO
+0x1234567F   # NAND RO write
+# R10.2a's seven secure-value header words (threeds_mcp/install/scan.py SECURE_VALUE_HEADERS); the last four computed from Azahar, to verify
+0x08650140
+0x086600C0
+0x086700C4
+0x086E00C0
+0x086F0040
+0x08750180
+0x087600C0

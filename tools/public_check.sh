@@ -95,6 +95,12 @@ scan() {
   local flags=$1 pat=$2 scope=$3 respect=$4 skip=${5:-} skipf=${6:-}
   [ -n "$skipf" ] || skipf=/dev/null
   grep -an $flags -e "$pat" "$T/text" 2>/dev/null | cut -d: -f1 >"$T/nums"
+  scan_nums "$scope" "$respect" "$skip" "$skipf"
+}
+# scan_nums SCOPE RESPECT SKIP SKIPF: the line numbers in $T/nums -> loc of each that the scope and the excuses keep
+scan_nums() {
+  local scope=$1 respect=$2 skip=${3:-} skipf=${4:-}
+  [ -n "$skipf" ] || skipf=/dev/null
   [ -s "$T/nums" ] || return 0
   # respect=1 (content patterns) also skips blobs allowed "<path> <sha> content"; respect=0 (denylist) never.
   # Column 4 is the row's blob (history); in staged/tree it comes from $T/curblob (path TAB blob).
@@ -109,6 +115,15 @@ scan() {
                     if (scope != "" && $1 !~ scope) next
                     if (($1 in sp) || (skip != "" && $1 ~ skip)) next
                     print $2 }' "$T/nums" "$T/meta"
+}
+# scan_tok PATTERN SCOPE RESPECT KNOWN-FILE STRIP0X -> loc of each line holding a match whose token (the match without its left-edge
+# character, upper-cased, a leading 0x dropped when STRIP0X is 1) is not a line of KNOWN-FILE. Hits are never printed, only their loc.
+scan_tok() {
+  local pat=$1 scope=$2 respect=$3 known=$4 strip=$5
+  grep -anoiE -e "$pat" "$T/text" 2>/dev/null | sed -E 's/^([0-9]+):[^0-9A-Za-z_]?/\1:/' | tr 'a-z' 'A-Z' \
+    | awk -F: -v kf="$known" -v strip="$strip" 'BEGIN { while ((getline l < kf) > 0) k[l] = 1 }
+        { t = substr($0, length($1) + 2); if (strip && t ~ /^0X/) t = substr(t, 3); if (!(t in k)) print $1 }' | sort -un >"$T/nums"
+  scan_nums "$scope" "$respect"
 }
 check_pattern() {   # LABEL FLAGS PATTERN SCOPE RESPECT
   local out
@@ -256,6 +271,8 @@ check_pattern ".gitattributes hides content (binary / -diff / -text)" -E '(^|[[:
 
 # ---- 4. banned words in user-facing text ----
 words='backups?|roms?|dump(s|ed|ing)?|play your games|install any cia|cheats?|trainers?|bot for'
+# R14b: what the IP consult says our words must not promise (IP-b), inflected
+words="$words|save editors?|mod your games|unlock(s|ed|ing)?|infinite(ly)?|god modes?|max(es|ed|ing)? out|hacks?|hacked|hacking"
 check_pattern "banned word (PLAN.md section 6, Legal)" -Ei "(^|[^A-Za-z0-9_])($words)([^A-Za-z0-9_]|\$)" "$WORD_FILES" 1
 
 # ---- 5. every *.rsf says Logo: Homebrew or None ----
@@ -431,6 +448,52 @@ if [ -s "$kinds" ] && grep -qv '^[[:space:]]*\(#.*\)\{0,1\}$' "$kinds"; then   #
     [ "$rrc" -eq 0 ] || report "game data (R14 f): ${out:-r14_recipes.py failed (exit $rrc)}"
   fi
 fi
+
+# ---- 9. IP (R14b): the consult's lines. Hits are listed as file:line, never content. The marker excuses only (l); an allow line
+# ("<path> <blob sha1>") excuses (g) per blob; (h) and (j) are excused only by their listed tokens, (k) only by a "content" line. ----
+modefile() { case "$mode" in staged) git show ":$1" 2>/dev/null ;; tree) cat -- "$1" 2>/dev/null ;; history) git show "HEAD:$1" 2>/dev/null ;; esac; }
+WORD_OR_MSG="($WORD_FILES)|^[(]message[)]\$"
+# (g) save and extdata container magics (DISA, DIFF) at byte 0 or 0x100, the kit manifest's first line, the copy folder's path
+awk -F'\t' -v m="$mode" '{ print $3 "\t" (m == "tree" || $2 == "-" || $2 == "" ? $3 : $2) }' "$T/files" >"$T/magic_in"
+if [ -s "$T/magic_in" ]; then
+  python3 -I "$here/r14_magics.py" "$mode" "$T/magic_in" 2>/dev/null >"$T/magic_out" || report "IP (R14b g): tools/r14_magics.py failed"
+  while IFS=$'\t' read -r path sha kind; do
+    [ -n "$path" ] || continue
+    [ "$mode" = tree ] && sha=$(git hash-object -- "$path" 2>/dev/null)
+    grep -qxF -e "$path $sha" "$T/allow" && continue
+    report "IP (R14b g): a save or extdata container magic ($kind) outside an allow line: $path"
+  done <"$T/magic_out"
+fi
+while IFS=$'\t' read -r _ sha path; do
+  [ -n "$path" ] || continue
+  if printf '%s\n' "$path" | grep -Eq -e '(^|/)saves/[0-9A-Fa-f]{16}/[0-9]+/'; then
+    [ -z "$sha" ] || [ "$sha" = - ] && sha=$(git hash-object -- "$path" 2>/dev/null)
+    grep -qxF -e "$path $sha" "$T/allow" || report "IP (R14b g): a path shaped like the kit's pulled save copy (saves/<16 hex>/<digits>/): $path"
+  fi
+  # (l) a funding file
+  printf '%s\n' "$path" | grep -Eiq -e '(^|/)FUNDING[.]ya?ml$' && report "IP (R14b l): a FUNDING file (no commerce): $path"
+done <"$T/files"
+# (h) a 0x token of 6 or more hex digits in a commit message or a word file, unless listed in tools/r14_msg_constants.txt
+modefile tools/r14_msg_constants.txt | sed -n 's/^[[:space:]]*\(0[xX][0-9A-Fa-f][0-9A-Fa-f]*\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p' | tr 'a-z' 'A-Z' >"$T/msgconst"
+out=$(scan_tok '(^|[^A-Za-z0-9_])0x[0-9a-f]{6,}' "$WORD_OR_MSG" 2 "$T/msgconst" 0 | sort -u)
+[ -n "$out" ] && report "IP (R14b h): an 0x address token (6+ digits) not listed in tools/r14_msg_constants.txt at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+# (j) a title-id token (0x optional) of a title class we did not build, unless it is own, `fake` or `public`
+modefile tools/r14_fake_ids.txt | awk -v E="$T/fakeerr" '
+  { sub(/[[:space:]]*#.*$/, "") }
+  /^[[:space:]]*$/ { next }
+  ($1 == "fake" && NF == 2) || ($1 == "public" && NF >= 3) { t = toupper($2); sub(/^0X/, "", t)
+    if (t ~ /^[0-9A-F]{16}$/) { print t; next } }
+  { printf "%d\n", NR >> E }' >"$T/fakeids"
+[ -s "$T/fakeerr" ] && report "IP (R14b j): tools/r14_fake_ids.txt has a line that is not 'fake <id>', 'public <id> <source>' or a comment (line $(head -n 1 "$T/fakeerr"))"
+cat "$T/own" >>"$T/fakeids"
+out=$(scan_tok '(^|[^A-Za-z0-9_])(0x)?0004(0000|0002|000e|008c)[0-9a-f]{8}' '' 2 "$T/fakeids" 1 | sort -u)
+[ -n "$out" ] && report "IP (R14b j): a title-id token not in tools/own_title_ids.txt or tools/r14_fake_ids.txt at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+# (k) a code-list or patch URL (the marker does not excuse)
+out=$(scan -iE '(https?|ftp)://[^[:space:]]*(cheat|codes?list|gateshark|actionreplay|patch(es)?db|romhack)' '' 2 | sort -u)
+[ -n "$out" ] && report "IP (R14b k): a code-list or patch URL at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+# (l) commerce words, (m) kana or CJK ideographs (UTF-8 lead bytes under LC_ALL=C), both in the word files
+check_pattern "IP (R14b l): commerce word" -Ei '(^|[^A-Za-z0-9_])(donat(e|es|ed|ing|ion|ions)|sponsor(s|ed|ing|ship)?|patreon|ko-fi|paypal|buy me a coffee)([^A-Za-z0-9_]|$)' "$WORD_FILES" 1
+check_pattern "IP (R14b m): kana or CJK text (no Japan-facing promotion)" -E "$(printf '\343[\201-\203]|[\344-\351]')" "$WORD_FILES" 1
 
 [ "$fail" -eq 0 ] && echo "public_check: OK ($mode)"
 exit "$fail"

@@ -1,0 +1,42 @@
+# R14b (j): title-id tokens (16 hex digits, 0x optional) that are NOT ours and may still appear in tracked files and commit
+# messages. Ours go in tools/own_title_ids.txt. Three line kinds, nothing else:
+#   fake <id>              # made up for a test or a fixture (the comment names a file that uses it)
+#   public <id> <source>   # the id of a public third-party homebrew app, with where it is published
+#   # comment
+# A real game's id never goes here, and neither does the local-only app's id: keep those out of every tracked file.
+# An id that cannot be settled offline as fake or public is not listed: ask the main loop.
+fake 000400000F3DE7E0   # docs/m5/PLAN.md
+fake 00040000000AAA01   # docs/phase0/ERRATA-PREREVIEW.md
+fake 000400000F3DE701   # docs/phase1/reviews/W1-PREREVIEW.md
+public 000400000FB1A000 NSA 0.6.0 (homebrew FTP server): its Makefile:42-43 and ftpserver.c:35; cited at docs/research/NSA.md (G1) and docs/phase2/AMENDMENT-1.md:300
+fake 0004000000123400   # docs/research/console-side.md
+public 000400000F800100 FBI (homebrew file manager): Makefile UNIQUE_ID 0xF8001, category Application; cited at rosalina-mcp/src/core/cmd_title.h:60
+public 000400000D921E00 Luma3DS hbldr default 3dsx title id: sysmodules/rosalina/Makefile:13 HBLDR_DEFAULT_3DSX_TID; cited at docs/rosalina-mcp/reviews/SN-REVIEW-2.md:184
+fake 0004000000F00000   # rosalina-mcp/host/fakeconsole.c
+fake 0004000000AABBCC   # rosalina-mcp/host/test_ini.c
+fake 0004000000112233   # rosalina-mcp/host/test_ini.c
+fake 0004000000AABBCD   # rosalina-mcp/host/test_ini.c
+fake 0004000000123500   # rosalina-mcp/host/test_ini.c
+fake 00040000001A2B00   # rosalina-mcp/host/test_lists.c
+fake 00040000001A2B01   # rosalina-mcp/host/test_lists.c
+fake 000400000001A2B0   # rosalina-mcp/host/test_lists.c
+fake 00040000AA000000   # rosalina-mcp/host/test_title.c
+fake 0004000000FF3500   # tests/fakes/crashfiles.py
+fake 0004000000ABCDEF   # tests/link/test_frames.py
+fake 000400000F3DE7AA   # tests/link/test_m6b.py
+fake 00040000000AAA02   # tests/probe/test_p2_errata.py
+fake 00040000000BBB01   # tests/probe/test_p2_errata.py
+fake 0004000000000001   # tests/probe/test_probe_prereview.py
+fake 0004000000000002   # tests/test_files_fixes.py
+fake 000400000F3DE799   # tests/test_files_savecopy.py
+fake 0004000E0F3DE700   # tests/test_install_cia.py
+fake 0004008C00000001   # tests/test_manifests_fixes.py
+fake 0004000200000001   # tests/test_manifests_fixes.py
+fake 000400000F3DE702   # tests/test_manifests_schema.py
+fake 000400000F3DE703   # tests/test_manifests_schema.py
+fake 000400000F3DE704   # tests/test_manifests_schema.py
+fake 000400000F3DE705   # tests/test_manifests_schema.py
+fake 0004000000000000   # tests/probe/test_fake_luma_conformance.py (an all-zero id)
+fake 0004000000ABCD00   # tests/nsa_support.py
+fake 000400000ABCDE00   # tests/test_recipe_plan.py
+fake 0004000000FB1A00   # tests/test_nsapin.py (a wrong-id variant of the pinned id)
