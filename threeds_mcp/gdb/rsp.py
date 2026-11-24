@@ -264,6 +264,16 @@ class RspStream:
         except TimeoutError as exc:
             raise RspTimeout(f"no ack for {data[:24]!r} within {timeout:.2f} s") from exc
 
+    async def send_frame(self, payload: bytes | str) -> None:
+        """Send one framed packet and read nothing (a catch session's reader reads every reply and ack)."""
+        data = payload.encode() if isinstance(payload, str) else payload
+        await self._send_raw(frame(data))
+        self.requests += 1
+
+    async def send_interrupt(self) -> None:
+        """Send the bare ``\\x03`` break byte (no frame, no ack)."""
+        await self._send_raw(b"\x03")
+
     async def poll_packet(self, wait: float) -> bytes | None:
         """Return a packet that is already on its way (a stop reply after ``c``), or None after ``wait`` s.
 

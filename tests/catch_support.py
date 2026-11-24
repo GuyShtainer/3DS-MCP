@@ -1,0 +1,77 @@
+"""Helpers for the catch-session tests: a ``CatchSession`` on a loopback ``FakeRspStub`` (KIT-PLAN K1 fakes)."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import anyio
+
+from tests.fakes.gdb import FakeRspStub
+from threeds_mcp.config import state_dir  # noqa: F401 - imported so a test can monkeypatch the state dir
+from threeds_mcp.gdb import catchrecord
+from threeds_mcp.gdb.catch import CatchSession
+from threeds_mcp.gdb.rsp import RspStream
+from threeds_mcp.server.results import Reason
+
+STACK_BASE = 0x200000
+
+
+@dataclass
+class Rig:
+    stub: FakeRspStub
+    session: CatchSession
+    latches: list[tuple[Reason, str]] = field(default_factory=list)
+    proof_text: str = ""  # what the fake resume proof answers ("" = the frame counter moved)
+    proofs: int = 0
+    directory: Path | None = None
+
+
+@asynccontextmanager
+async def catch_rig(tmp_path: Path, *, proof_text: str = "", **session_kw: object) -> AsyncIterator[Rig]:
+    """A stub with a launched app held by the session (entry stop taken, ``c`` not yet sent) and the reader running."""
+    stub = FakeRspStub()
+    stub.processes = [p for p in stub.processes if p.name != stub.app_name]  # vRun starts it
+    stub.memory[STACK_BASE] = bytes(range(256)) * 64  # 16 KiB of stack above sp
+    stub.memory[0x100000] = (7).to_bytes(4, "little") + (1234).to_bytes(4, "little")
+    async with stub.serving():
+        raw = await anyio.connect_tcp("127.0.0.1", stub.port)
+        stream = RspStream(raw)
+        await stream.transact("?", 2.0)
+        await stream.transact("qSupported:multiprocess+;swbreak+;vContSupported+", 2.0)
+        await stream.transact("!", 2.0)
+        entry = await stream.transact("vRun;3030;31", 2.0)
+        pid = stub.attached.pid  # type: ignore[union-attr]
+        rig = Rig(stub, None, directory=tmp_path)  # type: ignore[arg-type]
+        rig.proof_text = proof_text
+
+        async def latch(reason: Reason, text: str) -> None:
+            rig.latches.append((reason, text))
+
+        async def proof() -> str:
+            rig.proofs += 1
+            return rig.proof_text
+
+        catchrecord.write("n1", pid, "stopped", directory=tmp_path)
+        session = CatchSession(stream, pid=pid, name="0MCPTEST", console_id="n1", latch=latch, proof=proof,
+                               run_dir=tmp_path / "run", record_dir=tmp_path, timeout=1.0, halt_budget=1.0, **session_kw)  # type: ignore[arg-type]
+        rig.session = session
+        async with anyio.create_task_group() as tasks:
+            session.bind_spawn(tasks.start_soon)
+            session.start(tasks.start_soon)
+            await session.on_stop(entry, entry=True)
+            try:
+                yield rig
+            finally:
+                with anyio.CancelScope(shield=True):
+                    if session.ended is None:
+                        await session.stream.aclose()
+                tasks.cancel_scope.cancel()
+
+
+async def run_session(rig: Rig) -> None:
+    """Send ``c`` as the launch handover does: the app runs."""
+    await rig.session.continue_()
+    await anyio.sleep(0.02)
