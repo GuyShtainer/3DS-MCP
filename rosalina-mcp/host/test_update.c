@@ -611,19 +611,24 @@ static void test_per_job_arena(void)
     open_basic();
     put_module();
     mkimg(IMG, 90u);
-    expect(am.arena_live == 0, "attached: no arena is held while idle");
+    am.bulk_watch = &g_c.link.bulk_running; /* S1: the fake take counts a take made before the flag was set */
+    expect(am.arena_live == 0 && g_c.link.bulk_running == 0, "attached: no arena is held while idle");
     expect(upd_begin(BLK, IMG, g_sha) == 0u, "a stage begins on a per-job arena");
+    expect(am.bulk_bad == 0 && g_c.link.bulk_running == 1, "S1: bulk_running was set before the take, and stays set during the transfer");
     expect(am.arena_live == 1 && g_fs.arena_held == 1, "the job arena is taken at the begin");
     expect(upd_feed(BLK, 0, IMG) == 0 && rc_of(go(BLK, CMD_T_FS_WRITE_END, 0, NULL, 0u)) == 0u, "the stage ends OK");
+    expect(g_c.link.bulk_running == 0, "S1: the end clears it");
     expect(am.arena_live == 0 && g_fs.arena == NULL && cmd_update_info(&g_c, &b, s4) && b == 90u, "the arena is given back at the end and the file is offered");
     am.arena_fail = 1;
     expect(upd_begin(BLK, IMG, g_sha) == MCP_E_LOW_MEMORY, "no job arena: LOW_MEMORY, not a stage");
-    expect(am.arena_live == 0 && g_fs.arena_held == 0, "a refused take holds nothing");
+    expect(am.arena_live == 0 && g_fs.arena_held == 0 && g_c.link.bulk_running == 0 && g_fs.x.state == XS_IDLE && am.bulk_bad == 0,
+           "a refused take holds nothing: arena, flag and state are all back");
     am.arena_fail = 0;
     expect(upd_begin(BLK, IMG, g_sha) == 0u && am.arena_live == 1, "the next stage takes it again");
     drop(BLK);
     work();
-    expect(am.arena_live == 0 && g_fs.arena == NULL, "a dropped link gives the arena back");
+    expect(am.arena_live == 0 && g_fs.arena == NULL && g_c.link.bulk_running == 0, "a dropped link gives the arena back and clears the flag");
+    expect(am.bulk_bad == 0, "S1: every take came after the flag");
     am_reset();
 }
 

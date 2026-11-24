@@ -295,13 +295,32 @@ void cmd_fs_attach(CmdCtx *c, CmdFs *fs, uint8_t perm_bits)
     (void)cmd_fs_grants_load(c);
 }
 
-/* 0 = the job has an arena (a fixed one from cmd_fs_init, or the one taken now); -1 = LOW_MEMORY. */
-static int arena_hold(CmdFs *fs)
+static void bulk_flag(CmdCtx *c, int on)
 {
+    plat_lock();
+    c->link.bulk_running = on ? 1 : 0;
+    plat_unlock();
+}
+
+/* 0 = the job has an arena (a fixed one from cmd_fs_init, or the one taken now); -1 = LOW_MEMORY. bulk_running is set first, under the
+ * lock, then the arena is asked for (plat.h: the take's contract); a refused take clears it again. */
+static int arena_hold(CmdCtx *c)
+{
+    CmdFs *fs = c->fs;
     size_t cap = 0u;
     uint8_t *a;
+    int busy;
     if (fs->arena != NULL) {
         return 0;
+    }
+    plat_lock();
+    busy = (c->link.bulk_running != 0);
+    if (!busy) {
+        c->link.bulk_running = 1;
+    }
+    plat_unlock();
+    if (busy) {
+        return -1;
     }
     a = fs->arena_job ? plat_job_arena_take(&cap) : NULL;
     cap &= ~(size_t)1u;
@@ -309,6 +328,7 @@ static int arena_hold(CmdFs *fs)
         if (a != NULL) {
             plat_job_arena_give(a);
         }
+        bulk_flag(c, 0);
         return -1;
     }
     fs->arena = a;
@@ -1222,13 +1242,6 @@ void cmd_fs_line(const CmdCtx *c, const CmdPend *p, JournalLine *l)
 
 /* ---- the worker: writing ---------------------------------------------------------------------------------------------- */
 
-static void bulk_flag(CmdCtx *c, int on)
-{
-    plat_lock();
-    c->link.bulk_running = on ? 1 : 0;
-    plat_unlock();
-}
-
 static void x_idle(CmdCtx *c)
 {
     plat_lock();
@@ -1544,7 +1557,7 @@ static int exec_write_begin_in(CmdCtx *c, CmdPend *p)
     int slot_hit = 0;
     int rc;
     char part[PLAT_PATH_MAX + 1u];
-    if (r == NULL || arena_hold(fs) != 0) {
+    if (r == NULL || arena_hold(c) != 0) {
         cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_LOW_MEMORY, 0u);
         return 0;
     }
@@ -1724,6 +1737,7 @@ static int exec_write_begin(CmdCtx *c, CmdPend *p)
     int rc = exec_write_begin_in(c, p);
     if (rc == 0 && p->code != 0u) {
         arena_put(c->fs);
+        bulk_flag(c, 0);
     }
     return rc;
 }
@@ -2023,7 +2037,7 @@ static int exec_read_in(CmdCtx *c, CmdPend *p)
     uint64_t actual = 0u;
     uint8_t reply[4];
     int rc;
-    if (r == NULL || arena_hold(fs) != 0) {
+    if (r == NULL || arena_hold(c) != 0) {
         cmd_pend_err(p, (r == NULL) ? MCP_E_IO : MCP_E_LOW_MEMORY, 0u);
         return 0;
     }
@@ -2086,6 +2100,7 @@ static int exec_read(CmdCtx *c, CmdPend *p)
     int rc = exec_read_in(c, p);
     if (rc == 0 && p->code != 0u) {
         arena_put(c->fs);
+        bulk_flag(c, 0);
     }
     return rc;
 }
