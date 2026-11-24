@@ -429,6 +429,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if verdict.alive:
                 extra = {} if verdict.stalls is None else {"gpu_stalls": verdict.stalls}
                 return ok(safe_lines([verdict.text, *verdict.notes]), tags=[Tag.CATCH_ON.value], hung=False, source=verdict.source, **extra)
+            # N-4: like the B2 branch below, this may latch a second time (conservative, accepted); report_loss knows those cases
             if live.ended is not None and live.ended.why.startswith("lost"):  # N-c: a loss during the watch is UNKNOWN as one after the snapshot
                 raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the check ran ({live.ended.why})")
             if live.ended is not None or live.state == "stopped":  # the app crashed or ended while we watched: that stop is the news
@@ -438,6 +439,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if left is not None and left() < SNAPSHOT_RESERVE_S:  # B1: nothing is sent unless the reads and the continue fit in what is left
                 return failed(Reason.DEADLINE, f"the watch used the budget: under {SNAPSHOT_RESERVE_S:.0f} s are left to read the threads, so the app was not interrupted; ask again")
             taken = await live.snapshot_interrupted()
+            # N-4: may latch a second time or after the resume proof showed the app moved (conservative, accepted)
             if live.ended is not None:  # B2: a session lost (or ended) mid-snapshot is never an OK "hung"
                 if live.ended.why.startswith("lost"):
                     raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the threads were read ({live.ended.why})")

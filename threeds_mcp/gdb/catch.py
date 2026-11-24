@@ -509,7 +509,7 @@ class CatchSession:
         return kind, waiter.reply
 
     async def _wait_shielded(self, waiter: _Waiter) -> None:
-        """After a cancel that came behind our ``\x03``: wait for the stop reply, shielded and bounded by ``halt_budget``; a missed
+        """After a cancel that came behind our ``\\x03``: wait for the stop reply, shielded and bounded by ``halt_budget``; a missed
         bound is the loss of the session (the app may be halted with the state saying "running")."""
         with anyio.CancelScope(shield=True):
             with anyio.move_on_after(self._halt_budget) as bound:
@@ -523,7 +523,7 @@ class CatchSession:
         with anyio.CancelScope(shield=True):
             if waiter.reply is None:
                 return
-            kind = await self.on_stop(waiter.reply)
+            kind = await self.on_stop(waiter.reply, from_reader=True)  # S-1: a fault's collect is spawned, not run inside the shield
             if kind == "interrupt":
                 with contextlib.suppress(Unknown):  # the session is lost (latched) when the c cannot be sent
                     await self._resume_after_interrupt()

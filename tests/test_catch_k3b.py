@@ -52,6 +52,30 @@ async def test_a_cancel_and_a_stop_reply_that_never_comes_loses_the_session(isol
         assert session.ended is not None and session.ended.why.startswith("lost")
 
 
+async def test_a_fault_reply_after_a_cancel_is_collected_outside_the_shield(isolated_env, tmp_path) -> None:
+    """S-1: reverting ``from_reader=True`` in the settle runs the fault's collect inline in the shield, past the halt budget."""
+    async with catch_client(tmp_path) as rig:
+        _specs, session = await frozen_rig(rig)
+        rig.g.stub.interrupt_delay_s = 0.4
+        rig.g.stub.interrupt_reply = b"T0bthread:p1.1;"  # a fault, not our interrupt
+        collected: list[str] = []
+
+        async def slow_collect(kind: str, _stop: Any) -> None:
+            collected.append(kind)
+            await anyio.sleep(3.0)
+
+        session.collect = slow_collect  # type: ignore[method-assign]
+        started = anyio.current_time()
+        with anyio.move_on_after(0.1) as scope:
+            await session.interrupt_and_wait()
+        assert scope.cancelled_caught
+        assert anyio.current_time() - started < 1.5  # the collect is spawned, not awaited
+        assert session.state == "stopped" and session.ended is None
+        with anyio.fail_after(2):
+            while not collected:
+                await anyio.sleep(0.02)
+
+
 # ---- N-a ----------------------------------------------------------------------------------------------------------------------------
 async def test_a_stop_during_the_thread_list_is_raised_under_halt_on_stop(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path) as rig:
@@ -83,17 +107,22 @@ async def test_the_tool_refuses_when_the_session_sits_stopped_after_the_snapshot
 
 # ---- N-b ----------------------------------------------------------------------------------------------------------------------------
 async def test_a_continue_that_blocks_is_bounded_by_the_request_timeout(isolated_env, tmp_path) -> None:
-    """Reverting ``move_on_after`` in ``_resume_after_interrupt`` hangs here (the ``fail_after`` ends it as a failure)."""
+    """Reverting ``move_on_after`` in ``_resume_after_interrupt`` fails here by assertion (S-2): the ``c`` comes late, not never."""
     async with catch_client(tmp_path) as rig:
         _specs, session = await frozen_rig(rig)
+        real = session.continue_
+        late = 4 * session._timeout
 
-        async def blocked() -> None:
-            await anyio.sleep_forever()
+        async def slow_continue() -> None:
+            await anyio.sleep(late)
+            await real()
 
-        session.continue_ = blocked  # type: ignore[method-assign]
-        with anyio.fail_after(4), pytest.raises(Unknown) as why:
+        session.continue_ = slow_continue  # type: ignore[method-assign]
+        started = anyio.current_time()
+        with pytest.raises(Unknown) as why:
             await session.read(STACK_BASE, 16)
         assert why.value.reason is Reason.CATCH_LOST and session.ended is not None
+        assert anyio.current_time() - started < 3 * session._timeout
 
 
 async def test_osdata_cancelled_mid_read_still_sends_the_continue(isolated_env, tmp_path) -> None:

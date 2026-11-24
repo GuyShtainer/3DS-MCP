@@ -473,6 +473,17 @@ async def test_the_probe_hush_refusal_is_not_a_fall_through_to_shots(isolated_en
         await _hang_deps(Service(Reason.PROBE_ABSENT), None).counters(SimpleNamespace(), "a")  # type: ignore[arg-type]
 
 
+async def test_the_shot_deadline_is_wired_from_the_screen_budget() -> None:
+    """N-2: ``_hang_deps`` hands the hang check the screen tool's own shot deadline."""
+    from threeds_mcp.server.wiring import _hang_deps
+
+    class Screens:
+        def shot_budget(self) -> SimpleNamespace:
+            return SimpleNamespace(deadline_s=17.5)
+
+    assert _hang_deps(None, Screens()).shot_deadline_s() == 17.5  # type: ignore[arg-type]
+
+
 async def test_a_failed_screenshot_keeps_the_screen_tools_reason() -> None:
     """N2: a screenshot that missed is PLAY_FAILED as n3ds_screen says it, not a debugger fault."""
     from threeds_mcp.server.facade import ShotResult
