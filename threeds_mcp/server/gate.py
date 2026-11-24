@@ -334,6 +334,7 @@ class Gate:
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
+        self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
@@ -373,9 +374,13 @@ class Gate:
 
     @property
     def busy(self) -> bool:
-        """True while a console tool holds the mutex or a background job (a folder copy) runs: the machine lock is never
-        released under a job (``release_if_idle``, ``n3ds_release``)."""
-        return self._mutex.locked() or self._job_probe() is not None
+        """True while a console tool holds the mutex or a background job (a folder copy) runs or a catch session is live: the machine lock is never
+        released under one (``release_if_idle``, ``n3ds_release``)."""
+        return self._mutex.locked() or self._job_probe() is not None or self._catch_probe()
+
+    def set_catch_probe(self, probe: Callable[[], bool]) -> None:
+        """Tell the gate how to see a live catch session: ``probe()`` is True while one holds the console (R1.5)."""
+        self._catch_probe = probe
 
     def set_job_probe(self, probe: Callable[[], str | None]) -> None:
         """Tell the gate how to see a background job: ``probe()`` is the running job's id, or None."""

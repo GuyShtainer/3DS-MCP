@@ -119,6 +119,7 @@ class Wiring:
         client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(gate.console_id, reason, text),
                                          console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks,
                                          record_dir=gate.directory))  # fmt: skip
+        gate.set_catch_probe(lambda: (live := client.catch_session) is not None and live.ended is None)  # R1.5: the lock is kept while a session is live
 
     def start_catch(self, spawn: Callable[..., object]) -> None:
         """The server's task group is open: catch runs may start (before this a catch is REFUSED ``catch_unready``)."""
