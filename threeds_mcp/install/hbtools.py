@@ -185,10 +185,14 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         if not await scan.approve(vetted.hits, path.name, getattr(session.console, "guard", None), tool="n3ds_3dsx_run", log=approvals):
             return refused(Reason.C10_SCAN_HIT, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
         screen = await menu.state(session)
+        pressed = False
         if screen == "hbmenu":
+            pressed = True
             if await menu.press_y(session):
                 screen = await menu.state(session)
         if screen != "netloader":
+            if pressed:  # a Y press went out: not "nothing was sent"
+                return failed(Reason.CONTEXT_UNKNOWN, "pressed Y; the network loader did not appear")
             return refused(Reason.CONTEXT_UNKNOWN, "the Homebrew Menu's network loader is not on screen")
         sent_name = kit_name(vetted.record.build_id)  # never the user's own file name: a same-named file on the SD card stays
         lines: list[str] = []

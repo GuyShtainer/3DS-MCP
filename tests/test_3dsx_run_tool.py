@@ -93,6 +93,15 @@ async def test_the_menu_screen_gets_a_y_press_then_goes_on(tmp_path):
     assert (await spec.fn(session, str(binary), route="3dslink")).cls is ResultClass.OK and probe.pressed == 1
 
 
+async def test_a_menu_that_stays_a_menu_after_the_y_press_is_failed_not_refused(tmp_path):
+    fake = FakeNetloader()
+    probe = Probe("hbmenu", "other")
+    spec, session, binary, _ = rig(tmp_path, probe=probe, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert probe.pressed == 1 and result.cls is ResultClass.FAILED and result.reason is Reason.CONTEXT_UNKNOWN
+    assert "pressed Y" in result.text and untouched(fake)
+
+
 async def test_another_screen_is_refused_and_nothing_is_sent(tmp_path):
     fake = FakeNetloader()
     spec, session, binary, _ = rig(tmp_path, probe=Probe("other"), port=fake.port)
