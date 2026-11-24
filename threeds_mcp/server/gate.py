@@ -350,7 +350,9 @@ class Gate:
         is written before the first gate check. A record whose server is alive is left alone."""
         from threeds_mcp.gdb import catchrecord  # noqa: PLC0415 - deferred: the gdb package imports this module through the input tools
 
-        holder = self._lock.holder()  # S10: a live server pid counts only while it holds the machine lock
+        # S10 / S-K1-1: a live server pid counts only while it holds the machine lock. The file's pid is trusted only when the
+        # flock is really held; after a kill -9 the file still names the dead server and its pid may have been reused.
+        holder = None if self._lock.unheld() else self._lock.holder()
         for record in catchrecord.stale_at_start(self.directory, holder.pid if holder is not None else None):
             reason = Reason.CATCH_LOST_STOPPED if record.stopped_like else Reason.CATCH_LOST
             fix = with_fix_line(reason, "", ResultClass.UNKNOWN)

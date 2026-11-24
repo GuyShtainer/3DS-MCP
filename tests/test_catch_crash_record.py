@@ -70,12 +70,46 @@ async def test_stale_record_keeps_disarm_owed(isolated_env):
     assert h.gate.owed_arm_bits == {"n1": 2}
 
 
+_HOLD = (
+    "import fcntl, json, os, sys, time\n"
+    "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+    "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "os.write(fd, json.dumps({'pid': os.getpid(), 'session_dir': 'x', 'since_wall': 1.0}).encode())\n"
+    "print('held', flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
 async def test_live_pid_record_left_alone(isolated_env):
-    catchrecord.write("n1", 7, "stopped", server_pid=os.getppid())  # alive, and it holds the machine lock: another server
-    (state_dir() / "console.lock").write_text(json.dumps({"pid": os.getppid(), "session_dir": "x", "since_wall": 1.0}))
+    """Another server really holds the flock (a child process) and the record names it: left alone."""
+    lock_path = state_dir() / "console.lock"
+    child = subprocess.Popen([sys.executable, "-c", _HOLD, str(lock_path)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        catchrecord.write("n1", 7, "stopped", server_pid=child.pid)
+        h = build()
+        assert h.rig.guard.pending == [] and h.gate.owed_arm_bits == {}
+        assert catchrecord.read("n1") is not None
+    finally:
+        child.kill()
+        child.wait()
+
+
+async def test_kill9_leaves_lock_file_naming_a_reused_pid(isolated_env):
+    """S-K1-1: the lock file still names a live pid (reused after a kill -9) but nobody holds the flock: the latch fires."""
+    pid = os.getppid()  # alive, and not a server
+    (state_dir() / "console.lock").write_text(json.dumps({"pid": pid, "session_dir": "x", "since_wall": 1.0}))
+    catchrecord.write("n1", 7, "stopped", server_pid=pid)
     h = build()
-    assert h.rig.guard.pending == [] and h.gate.owed_arm_bits == {}
-    assert catchrecord.read("n1") is not None
+    assert h.rig.guard.pending and h.rig.guard.pending[0].startswith("catch_lost_stopped:")
+    assert catchrecord.read("n1") is None
+
+
+async def test_record_naming_our_own_pid_is_stale_at_start(isolated_env):
+    """S-K1-1: a record that names this very process was written by an earlier server with the same pid: stale."""
+    catchrecord.write("n1", 7, "stopped", server_pid=os.getpid())
+    h = build()
+    assert h.rig.guard.pending and h.rig.guard.pending[0].startswith("catch_lost_stopped:")
 
 
 async def test_reused_pid_that_holds_no_lock_is_stale(isolated_env):

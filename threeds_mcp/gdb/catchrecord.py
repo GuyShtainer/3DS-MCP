@@ -167,6 +167,6 @@ def stale_at_start(directory: Path | None = None, lock_holder_pid: int | None = 
             except ValueError:
                 continue
             continue
-        if not pid_alive(record.server_pid) or record.server_pid != lock_holder_pid:
+        if record.server_pid == os.getpid() or not pid_alive(record.server_pid) or record.server_pid != lock_holder_pid:
             found.append(record)
     return found
