@@ -88,7 +88,7 @@ class LinkProbeFiles:
     # ---- the road ------------------------------------------------------------------------------------
     async def _on_link(self) -> bool:
         decision = await self.runner.decide("probe", link_only=False)
-        up = decision.refusal is None and decision.route == "link" and self.runner.open_link is not None
+        up = decision.refusal is None and decision.route == "link"
         self.last_route = "link" if up else "stock"
         return up
 

@@ -136,7 +136,10 @@ async def test_two_writers_racing_on_one_request_name_give_one_ok_and_one_write_
     assert r.peek(REQ[5:]).value == b"rival" and r.peek(REQ[5:] + ".tmp").code == "not_found"
     assert r.records[-1]["outcome"] == "failed"
     monkeypatch.undo()
-    await r.files.put_new(f"{FOLDER}/req-{SESSION:08x}-{SEQ:08x}.bin".replace("22", "23"), b"x", **{**KW, "seq": 0x23})  # the winner's side: OK
+    other = f"{FOLDER}/req-{SESSION:08x}-{0x23:08x}.bin"
+    done = await r.files.put_new(other, b"x", **{**KW, "seq": 0x23})  # a free name afterwards: OK on the link, not the old route
+    assert done.size == 1 and r.files.last_route == "link" and not r.stock.puts
+    assert r.peek(other[5:]).value == b"x"
 
 
 async def test_a_marker_that_loses_the_race_is_name_taken(rig, monkeypatch):
