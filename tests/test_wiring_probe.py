@@ -172,8 +172,11 @@ async def test_run_end_through_the_real_wiring_names_the_overridden_app_and_send
     service = wiring.service
     wiring.console.fence = FakeFence(allow_all=True)  # the real gate, the real wiring; only the hook's record is faked
 
+    touched: list[str] = []
+
     class NoSend:
         def __getattr__(self, name):  # noqa: ANN001, ANN204
+            touched.append(name)  # kept even when a caller swallows the error (a best-effort send)
             raise AssertionError(f"n3ds_run_end touched the probe transport: {name}")
 
     service.transport, service.files = NoSend(), NoSend()
@@ -183,3 +186,4 @@ async def test_run_end_through_the_real_wiring_names_the_overridden_app_and_send
     text = (await mcp.call_tool("n3ds_run_end", {"verdict": "FAIL"})).content[0].text
     assert "testapp: overrides set in this run are still on" in text and "n3ds_probe_override_clear" in text
     assert '"overrides_left"' in text
+    assert touched == []

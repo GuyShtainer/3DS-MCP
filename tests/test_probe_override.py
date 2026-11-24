@@ -321,6 +321,17 @@ async def test_overrides_left_names_what_this_server_set_and_what_the_app_publis
     assert rig.service.overrides_left() == []
 
 
+async def test_an_answered_clear_drops_the_app_from_the_published_set_too() -> None:
+    """N-L2: override, status (the app says it is on), clear answered OK: nothing is left, with no new status read."""
+    rig = Rig(minor=2)
+    await rig.service.override("testapp", rig.effect(), {"volume": 9})
+    rig.service._apps["testapp"].link.fit.reset()
+    await rig.service.status("testapp", rig.effect())
+    assert "testapp" in rig.service._pub_active
+    await rig.service.override_clear("testapp", rig.effect())
+    assert rig.service.overrides_left() == []
+
+
 def _run_tools(tmp_path, left):
     from types import SimpleNamespace
 

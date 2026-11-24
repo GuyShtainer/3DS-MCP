@@ -573,6 +573,10 @@ static void test_ovr_late_apply_after_stop_is_ignored_and_finish_publishes_none(
 	mcpprobe_ovr_scan(&r.core.ovr, 0x55, 1, 1, 1, 1);
 	CHECK(!mcpprobe_ovr_get_held(&r.core.ovr, &h));
 	CHECK_EQ(MP_LD(&r.core.ovr.rec_on), 0);
+	/* N-L1: an arm that passed its check before the stop and stores armed = 1 after the exit's clear: the scan skips it, no getter shows it */
+	MP_ST_REL(&r.core.ovr.armed, 1u);
+	mcpprobe_ovr_scan(&r.core.ovr, 0x55, 1, 1, 1, 1);
+	CHECK(!mcpprobe_ovr_get_held(&r.core.ovr, &h));
 	/* an apply that had passed its check before the stop: the values are on, but no getter reads them */
 	MP_ST(&r.core.ovr.v.mask, MCPPROBE_OVR_M_SLIDER);
 	r.core.ovr.v.slider = 99;

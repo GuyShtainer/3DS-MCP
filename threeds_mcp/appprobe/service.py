@@ -797,7 +797,9 @@ class ProbeService:
         """cmd 7: drop every override and stop a running script; the real values come back."""
         _ctx, answer = await self._send(app, effect, CMD_OVERRIDE_CLEAR)
         _status, was = self._override_result(answer, "override_clear")
-        self._ovr_set.discard(self.manifest_of(app).name)
+        name = self.manifest_of(app).name
+        self._ovr_set.discard(name)
+        self._pub_active.discard(name)  # N-L2: an answered OK clear; the next status read says again
         return {"cleared_mask": was, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
 
     def overrides_left(self) -> list[str]:
