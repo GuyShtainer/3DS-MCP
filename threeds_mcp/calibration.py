@@ -142,6 +142,7 @@ FLAG_NAMES: tuple[str, ...] = (
     "probe_memory",  # Phase 3: n3ds_probe_mem (needs gdb_attach)
     "vfile_nodelay",  # Amendment 1: TCP_NODELAY on the vFile socket (P0.5n); the throughput's source must agree
     "gdb_break",  # K6 (R3): the break and watch tools (n3ds_break, n3ds_watchpoint, n3ds_continue, n3ds_step_over_break); off by default
+    "gdb_break_any",  # K18 (R3.2): the break tools also in a title with no clean build record, by address and the process map; needs gdb_break
 )
 
 

@@ -14,6 +14,7 @@ from the bytes kept at ``n3ds_break``), ``c``, the temporary stop, the temporary
 from __future__ import annotations
 
 import re
+import struct
 import weakref
 from collections.abc import Awaitable, Mapping
 from typing import Any
@@ -24,8 +25,10 @@ from threeds_mcp.gdb.armnext import Next, next_after
 from threeds_mcp.gdb.catch import CatchSession, PointRefused
 from threeds_mcp.gdb.debugview import DebugSource, DebugView
 from threeds_mcp.gdb.inspect import describe, is_global, live_session
-from threeds_mcp.gdb.rsp import RspError
+from threeds_mcp.gdb.rsp import MapRegion, RspError
 from threeds_mcp.gdb.stops import WATCH_KEYS
+from threeds_mcp.run.effects import BREAK_ANY, EffectLedger
+from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
@@ -41,6 +44,51 @@ STEP_LABEL = "<step>"  # the label of the temporary point a step-over sets (SO4)
 STEP_FIX = "use n3ds_step_over_break, or clear it with n3ds_break(on=false) and continue"
 BREAK_REASONS = frozenset({Reason.NOT_CAUGHT, Reason.C10_UNTRACKED, Reason.ELF_MISMATCH, Reason.BAD_ARGUMENT, Reason.CATCH_STOPPED, Reason.CATCH_LOST,
                            Reason.GDB_UNAVAILABLE})  # fmt: skip
+
+
+WRITABLE_STATES = ("Private", "Continuous")  # R3.2 (S1): a watchpoint only in an rw- mapping in one of these states
+ANY_ARM_BREAK, ANY_THUMB_BREAK = struct.pack("<I", 0xEF0000FF), struct.pack("<H", 0xDFFF)  # what Luma writes (breakpoints.h:13-14)
+NO_SYMBOLS = "no symbols: a title we did not build; give a 0x address (an odd one means Thumb)"
+
+
+def _check_fence(regions: list[MapRegion], partial: bool, addr: int, kind: str, size: int) -> None:
+    """R3.2: ``addr`` (``size`` bytes) against the process map. A break (``kind`` "break") goes only in an ``x`` mapping in state
+    ``Code``; a watchpoint ("watch") only in exactly ``rw-`` and Private or Continuous. An address past the last row of a partial map
+    is REFUSED ``mem_map_partial``, never guessed."""
+    holder = next((r for r in regions if r.start <= addr < r.start + r.length), None)
+    if holder is None:
+        if partial and addr >= max((r.start + r.length for r in regions), default=0):
+            raise Refused(Reason.MEM_MAP_PARTIAL, f"{addr:#x} is past the last row of Luma's cut process map")
+        outside = Reason.BREAK_OUTSIDE_TEXT if kind == "break" else Reason.MEM_NOT_WRITABLE
+        raise Refused(outside, f"{addr:#x} is in no mapping of the caught process")
+    if addr + size > holder.start + holder.length:
+        raise Refused(Reason.BREAK_OUTSIDE_TEXT if kind == "break" else Reason.MEM_NOT_WRITABLE, f"{addr:#x}+{size} leaves its mapping")
+    if kind == "break" and not ("x" in holder.perms and holder.state == "Code"):
+        raise Refused(Reason.BREAK_OUTSIDE_TEXT, f"{addr:#x} is in a {holder.perms or '---'} {holder.state or '?'} mapping, not code")
+    if kind == "watch" and not (holder.perms == "rw-" and holder.state in WRITABLE_STATES):
+        raise Refused(Reason.MEM_NOT_WRITABLE, f"{addr:#x} is in a {holder.perms or '---'} {holder.state or '?'} mapping")
+
+
+async def _fence_any(live: CatchSession, addr: int, kind: str, size: int = 4) -> None:
+    """The fence of a title with no ELF (R3.2), beside the ELF fence (``DebugView.in_text``): Luma's process map, asked while the
+    app is halted (cached to the next stop). A stub that answers no map is FAILED ``gdb_unavailable``."""
+    found = await live.while_halted(live.memory_regions)
+    if found is None:
+        raise Refused(Reason.GDB_UNAVAILABLE, "the stub answered no memory map, so no address can be fenced")
+    _check_fence(found[0], found[1], addr, kind, size)
+
+
+def parse_any(at: str) -> tuple[int, int]:
+    """``(address, size)`` of a break place in a title with no ELF: a ``0x`` address only. An odd address is Thumb (the ARM
+    convention; size 2, address minus one), an even one ARM and 4-aligned (Luma refuses another, ``breakpoints.c:52``)."""
+    text = at.strip()
+    if not _HEX_ADDRESS.fullmatch(text):
+        raise Refused(Reason.BAD_ARGUMENT, f"{at!r}: {NO_SYMBOLS}")
+    value = int(text, 16)
+    address, size = value & ~1, 2 if value & 1 else 4
+    if address % size:
+        raise Refused(Reason.BAD_ARGUMENT, f"{address:#x} is not aligned to {size} bytes")
+    return address, size
 
 
 class WatchBook:
@@ -93,9 +141,12 @@ def _unusable(exc: PointRefused, *, watch: bool = False) -> Refused:
     return Refused(Reason.BAD_ARGUMENT, f"the stub refused it: {exc}")
 
 
-def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, book: WatchBook | None = None) -> list[ToolSpec]:
-    """The four break tools, all behind ``gdb_break``. ``book`` counts watchpoints across the console's sessions."""
+def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, book: WatchBook | None = None,
+                     ledger: EffectLedger | None = None) -> list[ToolSpec]:
+    """The four break tools, all behind ``gdb_break``. ``book`` counts watchpoints across the console's sessions; ``ledger`` is R15's
+    (clash list, tag, audit line). With ``gdb_break_any`` on, a title with no clean build record is fenced by its process map (R3.2)."""
     watches = book if book is not None else WatchBook()
+    effects = ledger if ledger is not None else EffectLedger()
 
     def budget(_args: Mapping[str, Any]) -> ToolBudget:
         return ToolBudget.of(5 * calibration.param("rsp_timeout_s") + calibration.param("halt_budget_s"))
@@ -113,11 +164,111 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         watches.note(live)
         return view
 
+    async def target(live: CatchSession) -> DebugView | None:
+        """The build-record view, or None for R3.2's title we did not build (``gdb_break_any`` on, and the process an owned or listed
+        manifest app, never a denylisted one; the clash list is checked)."""
+        try:
+            return await vetted(live)
+        except Refused as exc:
+            if exc.reason not in (Reason.C10_UNTRACKED, Reason.ELF_MISMATCH) or not (calibration.flag("gdb_break") and calibration.flag("gdb_break_any")):
+                raise
+        client.resolve_target(live.name)  # BAD_ARGUMENT for a denylisted or non-manifest process
+        effects.check_clash(live.console_id, live.name, BREAK_ANY)
+        watches.note(live)
+        return None
+
+    def noted_any(live: CatchSession, address: int, size: int, original: bytes, new: bytes, what: str) -> list[str]:
+        """R15 after a point is set in a title we did not build: the effect is live while the catch lasts, tagged, one audit line."""
+        effects.begin(live.console_id, live.name, BREAK_ANY, alive=lambda: live.ended is None)
+        effects.tag(live.console_id, Tag.NOT_OUR_BUILD)
+        pid = getattr(live, "pid", 0) or 0
+        effects.audit(live.run_dir, live.console_id, pid, live.name, what, f"{address:#x}", size, original, new, "ok")
+        return [Tag.NOT_OUR_BUILD.value]
+
+    async def in_code(live: CatchSession, view: DebugView | None, address: int) -> bool:
+        if view is not None:
+            return view.in_text(address)
+        try:
+            await _fence_any(live, address, "break", 2)
+        except Refused:
+            return False
+        return True
+
+    async def break_any(live: CatchSession, at: str, on: bool) -> ToolResult:
+        address, size = parse_any(at)
+        if not on:
+            if (0, address, size) not in live.points:
+                raise Refused(Reason.BAD_ARGUMENT, f"no breakpoint is set at {address:#x}")
+
+            async def clear() -> ToolResult:
+                await live.while_halted(lambda: live.clear_point(0, address, size))
+                return ok(f"breakpoint cleared at {address:#010x}", address=address)
+
+            return await guarded(clear())
+        await _fence_any(live, address, "break", size)
+        if (0, address, size) in live.points:
+            raise Refused(Reason.BAD_ARGUMENT, f"a breakpoint is already set at {address:#x}")
+        if sum(1 for kind, _a, _s in live.points if kind in (0, 1)) >= BREAK_MAX:
+            raise Refused(Reason.BAD_ARGUMENT, f"{BREAK_MAX} breakpoints are set; clear one first")
+
+        async def put() -> ToolResult:
+            live.allow_breaks = True  # every check has passed: only now may a Z leave
+            kept: list[bytes] = []
+
+            async def work() -> None:
+                original = await live.read_halted(address, 4 if size == 4 else 2)
+                kept.append(original)
+                await live.set_point(0, address, size, at, original)
+
+            try:
+                await live.while_halted(work)
+            except PointRefused as exc:
+                raise _unusable(exc) from exc
+            tags = noted_any(live, address, size, kept[0], ANY_ARM_BREAK if size == 4 else ANY_THUMB_BREAK, "break")
+            return ok(f"breakpoint set at {address:#010x}", address=address, size=size, tags=tags)
+
+        return await guarded(put())
+
+    async def watch_any(live: CatchSession, var: str, kind: str, on: bool, size: int) -> ToolResult:
+        if kind not in WATCH_KINDS:
+            raise Refused(Reason.BAD_ARGUMENT, "kind is write, read or access")
+        if not _HEX_ADDRESS.fullmatch(var.strip()):
+            raise Refused(Reason.BAD_ARGUMENT, f"{var!r}: {NO_SYMBOLS}")
+        code, address = WATCH_KINDS[kind], int(var.strip(), 16)
+        if size not in (1, 2, 4) or (address & 3) + size > 4:
+            raise Refused(Reason.BAD_ARGUMENT, f"{size} bytes at {address:#x} is not 1, 2 or 4 bytes inside one aligned word")
+        if not on:
+            if (code, address, size) not in live.points:
+                raise Refused(Reason.BAD_ARGUMENT, f"no {kind} watchpoint is set at {address:#x}")
+
+            async def clear() -> ToolResult:
+                await live.while_halted(lambda: live.clear_point(code, address, size))
+                return ok(f"watchpoint cleared at {address:#010x}", address=address)
+
+            return await guarded(clear())
+        await _fence_any(live, address, "watch", size)
+        if watches.armed(live.console_id) >= WATCH_MAX:
+            raise Refused(Reason.WATCH_LIMIT, "a watchpoint is already set on this console")
+
+        async def put() -> ToolResult:
+            live.allow_breaks = True
+            try:
+                await live.while_halted(lambda: live.set_point(code, address, size, var))
+            except PointRefused as exc:
+                raise _unusable(exc, watch=True) from exc
+            tags = noted_any(live, address, size, b"", b"", f"watch_{kind}")
+            return ok(f"{kind} watchpoint set at {address:#010x} ({size} bytes)", address=address, size=size, tags=tags)
+
+        return await guarded(put())
+
     async def n3ds_break(session: GateSession, at: str, on: bool = True) -> ToolResult:
         """Set (on=true) or clear (on=false) a breakpoint of the caught app at a function, symbol+offset or 0x address inside its
-        own code. Only for a build with a clean build record; at most 8 per session. The app stops there (see n3ds_catch_log)."""
+        own code. Only for a build with a clean build record, or, with the gdb_break_any flag on, a 0x address (odd: Thumb) inside a
+        code mapping of a title we did not build; at most 8 per session. The app stops there (see n3ds_catch_log)."""
         live = live_session(client)
-        view = await vetted(live)
+        view = await target(live)
+        if view is None:
+            return await break_any(live, at, on)
         address, size = parse_at(view, at)
         where = describe(view, address)
         if not on:
@@ -155,12 +306,15 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
 
         return await guarded(put())
 
-    async def n3ds_watchpoint(session: GateSession, var: str, kind: str = "write", on: bool = True) -> ToolResult:
+    async def n3ds_watchpoint(session: GateSession, var: str, kind: str = "write", on: bool = True, size: int = 4) -> ToolResult:
         """Set (on=true) or clear (on=false) a watchpoint on a global (.data or .bss variable of the caught app) that holds 1, 2 or 4
         bytes inside one aligned word; kind write, read or access. One watchpoint per console. Only for a build with a clean
-        build record."""
+        build record. With the gdb_break_any flag on, a title we did not build takes a 0x address in var and a size (1, 2 or 4) inside an
+        rw- Private or Continuous mapping."""
         live = live_session(client)
-        view = await vetted(live)
+        view = await target(live)
+        if view is None:
+            return await watch_any(live, var, kind, on, size)
         if kind not in WATCH_KINDS:
             raise Refused(Reason.BAD_ARGUMENT, "kind is write, read or access")
         symbol = view.symbols.symbols.get(var)
@@ -229,7 +383,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         immediate are refused with nothing sent; then clear the breakpoint and continue. Refused when it is not stopped on one of
         our breakpoints."""
         live = live_session(client)
-        view = await vetted(live)
+        view = await target(live)
         stopped(live)
         spot = our_breakpoint(live)
         stop = live.last_stop
@@ -247,7 +401,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
             raise Refused(Reason.BAD_ARGUMENT, f"step-over cannot follow this instruction: {step.why}; clear the breakpoint with n3ds_break(on=false) and continue")
         if step.address == address:
             raise Refused(Reason.BAD_ARGUMENT, "the next instruction is the breakpoint's own address; clear the breakpoint with n3ds_break(on=false) and continue")
-        if not view.in_text(step.address):
+        if not await in_code(live, view, step.address):
             raise Refused(Reason.BAD_ARGUMENT, f"the next instruction ({step.address:#x}) is outside the caught app's own code; clear the breakpoint and continue")
         label, thread = live.points[spot], stop.thread
         own = any(k[0] in (0, 1) and k[1] == step.address for k in live.points)  # SO3: our own point is there already
@@ -313,9 +467,11 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
     flag = "gdb_break"
     return [
         ToolSpec("n3ds_break", n3ds_break, kind, n3ds_break.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
-                 reasons=BREAK_REASONS | {Reason.BREAK_OUTSIDE_TEXT}),
+                 reasons=BREAK_REASONS | {Reason.BREAK_OUTSIDE_TEXT, Reason.MEM_MAP_PARTIAL, Reason.EFFECTS_CLASH,
+                                  Reason.MEM_NO_SAVE_COPY}),  # the last is the ledger's gate for every write effect (K19's tools join it)
         ToolSpec("n3ds_watchpoint", n3ds_watchpoint, kind, n3ds_watchpoint.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
-                 reasons=BREAK_REASONS | {Reason.NOT_A_GLOBAL, Reason.WATCH_LIMIT}),
+                 reasons=BREAK_REASONS | {Reason.NOT_A_GLOBAL, Reason.WATCH_LIMIT, Reason.MEM_NOT_WRITABLE, Reason.MEM_MAP_PARTIAL,
+                                  Reason.EFFECTS_CLASH}),
         ToolSpec("n3ds_continue", n3ds_continue, kind, n3ds_continue.__doc__ or "", budget, needs_gdb=True, requires_flag=flag, reasons=BREAK_REASONS),
         ToolSpec("n3ds_step_over_break", n3ds_step_over_break, kind, n3ds_step_over_break.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
                  reasons=BREAK_REASONS),
