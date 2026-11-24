@@ -29,6 +29,11 @@ void testapp_probe_init(void) {
 	(void)mcpprobe_init(&cfg);   // never fatal: on an error the probe records it and the app runs on
 	g_span_draw = mcpprobe_span("draw");
 	g_live = 1;
+	// ABI 1.1 setters (KIT-PLAN 2.K9a): the app's own clock record (it asks for neither the 804 MHz mode nor core 2),
+	// a step name and one self-test result, so a K8 sitting sees every v2 group a plain app can fill.
+	mcpprobe_set_clock(0, 0, 0);
+	mcpprobe_step("init");
+	mcpprobe_selftest(0, 1);
 }
 
 // The lines go BEFORE the app's own fprintf, inside the same block (no blank line between): boot.txt's parser takes
@@ -55,6 +60,7 @@ void testapp_probe_boot_fields(FILE *boot_fp) {
 void testapp_probe_start(void) {
 	if (g_live) {
 		mcpprobe_start();
+		mcpprobe_step("running");
 	}
 }
 
