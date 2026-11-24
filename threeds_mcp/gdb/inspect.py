@@ -135,13 +135,16 @@ def build_inspect_tools(client: Any, debug: DebugSource | None, calibration: Any
         async def run() -> ToolResult:
             tid = await pick_thread(live, thread)
             regs = await live.thread_registers(tid)
+            view = await optional_view(debug, live.name)
+            if view is None:  # R3.2: no ELF, so no symbols and no walk past frame 0
+                pc = regs.get("pc", 0)
+                lines = [f"thread {_tid(tid)}: 1 frame (no symbols: a title we did not build)", f"#0 0x{pc:08x}", f"lr = 0x{regs.get('lr', 0):08x}"]
+                return ok(safe_lines(lines), frames=1)
             sp = regs.get("sp", 0)
             end = await live.mapping_end(sp) if sp else None
             size = STACK_READ_MAX if end is None else min(STACK_READ_MAX, end - sp)
             stack = await live.read_stack(sp, sp, size, end) if size > 0 else b""
-            view = await optional_view(debug, live.name)
-            frames = unwind(regs, stack, cfi=view.cfi if view else None,
-                            is_code=(lambda a: view.in_text(a)) if view else None)  # fmt: skip
+            frames = unwind(regs, stack, cfi=view.cfi, is_code=lambda a: view.in_text(a))
             lines = [f"thread {_tid(tid)}: {len(frames)} frame(s)"]
             for index, frame in enumerate(frames):
                 mark = f" [{frame.how}]" if frame.how in ("guessed", "fp", "lr") else ""

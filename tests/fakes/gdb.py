@@ -424,6 +424,10 @@ class FakeRspStub:
         self.event("Z" if add else "z")
         if kind in (0, 1):
             if add:
+                if size not in (2, 4):
+                    return b""  # stop_point.c: a size other than 2 or 4 is answered empty
+                if size == 4 and address & 3:
+                    return b"E16"  # breakpoints.c:52: an unaligned ARM breakpoint is -EINVAL
                 if len(self.breakpoints) >= 64:
                     return b"E0c"
                 self.breakpoints[address] = size
@@ -445,6 +449,10 @@ class FakeRspStub:
             return b"E16"
         self._remove_first_watch()
         return b"OK"
+
+    def set_map(self, *rows: tuple[int, int, str, str]) -> None:
+        """The ``getmemregions`` answer of a title with no ELF: ``(start, end, perms, state)`` rows in Luma's ``%08lx - %08lx %s %s``."""
+        self.regions_text = "".join(f"{start:08x} - {end:08x} {perms} {state}\n" for start, end, perms, state in rows)
 
     def _remove_first_watch(self) -> None:
         """Remove this handle's FIRST slot from hardware and shift its array down (the ``&&`` search and the shift of Luma)."""

@@ -174,6 +174,11 @@ class Reason(str, Enum):
     BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
     NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF
     WATCH_LIMIT = "watch_limit"  # REFUSED: one watchpoint per console (Luma's detach leaves a second one armed)
+    # K18 (R15, R3.2): effects in a title we did not build; K19 reuses the memory ones.
+    MEM_MAP_PARTIAL = "mem_map_partial"  # REFUSED: Luma cut its process map short past this address
+    MEM_NOT_WRITABLE = "mem_not_writable"  # REFUSED: writes and watchpoints go only in rw- Private or Continuous mappings
+    MEM_NO_SAVE_COPY = "mem_no_save_copy"  # REFUSED: a write effect needs the save and extdata copies of this run first (R15, B3)
+    EFFECTS_CLASH = "effects_clash"  # REFUSED: another effect is live on this title (R15's clash list)
 
 
 @dataclass(frozen=True)

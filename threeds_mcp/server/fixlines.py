@@ -76,6 +76,17 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         "one watchpoint per console (Luma's detach leaves a second one armed); clear the one that is set, then ask again.",
         frozenset({R}),
     ),
+    # K18 (R15, R3.2)
+    Reason.MEM_MAP_PARTIAL: ("Luma's process map was cut short past this address; use an address inside a listed mapping (n3ds_memmap).", frozenset({R})),
+    Reason.MEM_NOT_WRITABLE: (
+        "writes and watchpoints go only in rw- Private or Continuous mappings (n3ds_memmap shows each state); never code, IO, shared or unknown memory.",
+        frozenset({R}),
+    ),
+    Reason.MEM_NO_SAVE_COPY: (
+        'copy this title\'s save and extdata first (n3ds_kit_save op="out", then op="ext_out"; each also answers when there is none), then ask again.',
+        frozenset({R}),
+    ),
+    Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
 }
 
 
