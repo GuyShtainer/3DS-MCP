@@ -48,14 +48,19 @@ from threeds_mcp.gdb.stops import STAYS_STOPPED, WIDENING_KINDS, StopKind, class
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
 CATCH_DEFAULT: Final = False  # R1.1: opt in until the H3 sitting; the flip is its own commit
-#: R2.5: the heads of every packet the catch connection may send (see ``packet_head``); anything else is REFUSED ``catch_packet``.
-CATCH_PACKETS: Final[frozenset[str]] = frozenset(
-    {
-        "?", "qSupported", "!", "qXfer:osdata", "qXfer:threads", "qXfer:memory-map", "qfThreadInfo", "qsThreadInfo",
-        "vRun", "vAttach", "vKill", "vCont;c", "vCont;s", "Hg", "Hc", "g", "p", "m", "c", "D", "\x03", "F",
-        "Z0", "Z1", "Z2", "Z3", "Z4", "z0", "z1", "z2", "z3", "z4",
-    }
+_H = r"[0-9a-fA-F]+"
+_TID = rf"p{_H}\.{_H}"
+#: R2.5: the WHOLE packets the catch connection may send, one pattern each (``packet_allowed``); anything else is REFUSED
+#: ``catch_packet``. Whole, not heads: ``c<addr>`` sets the PC (Luma debug.c:224-264), so only a bare ``c`` is on the list.
+#: Z/z are not on it until K6 (``gdb_break``).
+CATCH_PACKET_PATTERNS: Final[tuple[str, ...]] = (
+    r"\?", r"!", r"\x03", r"c", r"g", r"D", rf"D;{_H}", rf"vKill;{_H}", rf"vAttach;{_H}", rf"vRun(?:;{_H})*",
+    r"vCont;c", r"vCont;s", rf"Hg(?:{_TID}|-?{_H})", rf"Hc(?:{_TID}|-?{_H})", rf"p{_H}", rf"m{_H},{_H}",
+    r"qSupported(?::[A-Za-z0-9_+.;=-]*)?", r"qfThreadInfo", r"qsThreadInfo",
+    rf"qXfer:(?:osdata|threads|memory-map):read:[A-Za-z0-9_.-]*:{_H},{_H}",
+    rf"F-?{_H}(?:,{_H})?(?:,C)?",
 )  # fmt: skip
+_ALLOWED_RE: Final = re.compile("|".join(f"(?:{p})" for p in CATCH_PACKET_PATTERNS))
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
 HIO_WRITE_MAX: Final = 4096  # R2.3
 HIO_EUNKNOWN: Final = "F-1,270f"  # errno 9999 (EUNKNOWN) in GDB's File-I/O errno table; it has no ENOSYS (S2). Luma maps it (hio.c)
@@ -66,6 +71,12 @@ LOG_FILE_MAX: Final = 8 * 1024 * 1024
 KEEPALIVE: Final = (10, 5, 3)  # TCP_KEEPALIVE idle s, interval s, count: a silent Wi-Fi drop is seen in about 25 s (R1.4 (c))
 _THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
 _THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
+
+
+def packet_allowed(packet: bytes | str) -> bool:
+    """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``."""
+    text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
+    return _ALLOWED_RE.fullmatch(text) is not None
 
 
 def packet_head(packet: bytes | str) -> str:
@@ -206,7 +217,7 @@ class CatchSession:
         self.disarm_owed = False
         self.stops_collected = 0
         self.started = self.last_used = clock()
-        self.sent: list[str] = []  # every packet head sent (R2.5's test reads it)
+        self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
         self._send_lock = anyio.Lock()
         self._waiter: _Waiter | None = None
         self._interrupt_sent = False
@@ -247,11 +258,9 @@ class CatchSession:
     async def _send(self, packet: bytes | str) -> None:
         """R2.5's one check, then the bytes. ``Refused(catch_packet)`` before any byte goes out."""
         head = packet_head(packet)
-        if head not in CATCH_PACKETS:
+        if not packet_allowed(packet):
             raise Refused(Reason.CATCH_PACKET, f"the catch connection never sends {head!r}")
-        if head.startswith("qXfer:") and ":write:" in (packet.decode("latin-1") if isinstance(packet, bytes) else packet):
-            raise Refused(Reason.CATCH_PACKET, "the catch connection never writes a qXfer object")
-        self.sent.append(head)
+        self.sent.append(packet.decode("latin-1") if isinstance(packet, bytes) else packet)
         if head == "\x03":
             await self.stream.send_interrupt()
         else:
