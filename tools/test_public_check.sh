@@ -87,7 +87,7 @@ for ext in png bin zip bmp mp4 pcap wav; do
 done
 new_repo allow; printf 'x' >"$R/art.png"; printf 'art.png %s\n' "$(git -C "$R" hash-object "$R/art.png")" >"$R/tools/public_allow.txt"; git -C "$R" add -A
 run_gate; [ "$rc" -eq 0 ] && ok || bad "allowlisted file still failed: $out"
-new_repo big; head -c 600000 /dev/zero | tr '\0' 'a' >"$R/big.txt"; git -C "$R" add -A
+new_repo big; head -c 600000 /dev/zero | tr '\0' 'z' >"$R/big.txt"; git -C "$R" add -A
 run_gate; [ "$rc" -ne 0 ] && ok || bad "512 KB size gate not caught"
 new_repo rsf; printf 'Logo: Nintendo\n' >"$R/a.rsf"; git -C "$R" add -A
 run_gate; [ "$rc" -ne 0 ] && ok || bad "bad rsf logo not caught"
@@ -248,6 +248,14 @@ new_repo m5; printf '%s\n' "x" >"$R/$PRIV.txt"; git -C "$R" add -A
 run_gate; case "$out" in *"$PRIV"*) bad "private value echoed via file name" ;; *) [ "$rc" -ne 0 ] && ok || bad "file name with private value not caught" ;; esac
 new_repo m6; mkdir -p "$R/threeds_mcp"; printf '%s\n' "$APPN" >"$R/threeds_mcp/a.py"; git -C "$R" add -A
 run_gate; case "$out" in *"$APPN"*) bad "app value echoed" ;; *) ok ;; esac
+
+# B2 (R14 review): --tree used to skip section 2 (banned types, size, screenshot names) and section 6's file-name check
+new_repo t1; printf 'x' >"$R/game.gba"; must_fail T-tree-banned-type --tree
+new_repo t2; head -c 600000 /dev/zero | tr '\0' 'z' >"$R/big.txt"; must_fail T-tree-over-512KB --tree
+new_repo t3; printf 'x' >"$R/shot_${SHOT}.txt"; must_fail T-tree-screenshot-name --tree
+new_repo t4; printf 'x' >"$R/$PRIV.txt"; must_fail T-tree-denylisted-file-name --tree
+new_repo t5; printf 'x' >"$R/game.gba"; commit_all c
+printf '%s %s\n' "game.gba" "$(git -C "$R" hash-object game.gba)" >"$R/tools/public_allow.txt"; must_pass T-tree-allowlisted-binary --tree
 
 echo "test_public_check: $pass passed, $failed failed"
 [ "$failed" -eq 0 ]

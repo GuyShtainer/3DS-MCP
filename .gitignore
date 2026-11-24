@@ -45,3 +45,6 @@ rosalina-mcp/out/
 rosalina-mcp/host/build/
 rosalina-mcp/host/build-san/
 rosalina-mcp/tools-win/
+
+# R14: recipes with game steps stay local (tools/r14_recipes.py)
+recipes/local/
