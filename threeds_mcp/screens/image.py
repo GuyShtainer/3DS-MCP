@@ -211,7 +211,7 @@ def decode_png(data: bytes) -> Pixels:
     """Decode a PNG written by :func:`encode_png` (8-bit RGB, filter 0 only); raise ``ImageError`` otherwise."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ImageError("not a PNG")
-    pos, ihdr, idat = 8, None, b""
+    pos, ihdr, idat = 8, None, []
     while pos + 8 <= len(data):
         (length,) = struct.unpack_from(">I", data, pos)
         tag = data[pos + 4 : pos + 8]
@@ -221,18 +221,24 @@ def decode_png(data: bytes) -> Pixels:
         if tag == b"IHDR":
             ihdr = struct.unpack(">IIBBBBB", body)
         elif tag == b"IDAT":
-            idat += body
+            idat.append(body)
         pos += 12 + length
     if ihdr is None or ihdr[2:] != (8, 2, 0, 0, 0):
         raise ImageError("only 8-bit RGB non-interlaced PNGs are supported")
     width, height = ihdr[0], ihdr[1]
     if not 1 <= width <= MAX_WIDTH or not 1 <= height <= MAX_HEIGHT:
         raise ImageError("PNG geometry is outside the 3DS screens")
-    try:
-        raw = zlib.decompress(idat)
+    stride = width * 3
+    expected = height * (stride + 1)
+    inflater = zlib.decompressobj()
+    try:  # at most one byte over what the geometry allows, so a decompression bomb never inflates
+        raw = inflater.decompress(b"".join(idat), expected + 1)
     except zlib.error as exc:
         raise ImageError(f"bad PNG data: {exc}") from exc
-    stride = width * 3
+    if len(raw) > expected or inflater.unconsumed_tail:
+        raise ImageError("PNG data is larger than its geometry")
+    if not inflater.eof:
+        raise ImageError("bad PNG data: incomplete stream")
     if len(raw) != height * (stride + 1):
         raise ImageError("PNG data does not match its geometry")
     rows = []
