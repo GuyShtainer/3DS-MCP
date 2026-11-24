@@ -9,6 +9,7 @@ the gate turns those into REFUSED and UNKNOWN (and latches).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
 import shutil
@@ -470,6 +471,39 @@ def build_file_tools(
 
         return await _link_run(session, "n3ds_exists", f"exists {path}", _read_call(lambda o, t, b: o.stat(t, b), target, "stat"), decision, done)
 
+    async def _link_get_range(session: GateSession, path: str, offset: int, length: int, decision: Any) -> ToolResult:
+        target = link_files.path(path)  # type: ignore[union-attr]
+
+        def call(lk: link.Link, budget_s: float) -> link.Settled:
+            if (refusal := link_files.read_refusal("read", target)) is not None:  # type: ignore[union-attr]
+                return refusal
+            ops = FsOps(lk)
+            found = ops.stat(target, budget_s)
+            if found.kind is not link.ResultKind.OK:
+                return found
+            entry = found.value
+            if entry.is_dir:  # type: ignore[union-attr]
+                return link._failed("is_dir", "console_reply", f"{target} is a folder")
+            size = int(entry.size)  # type: ignore[union-attr]
+            if offset + length > size:
+                return link._refused("bad_request", f"the range {offset}..{offset + length} is past the end: {target} is {size} bytes")
+            got = ops.read_range(target, offset, length)
+            if got.kind is link.ResultKind.OK:
+                return dataclasses.replace(got, value=(got.value, size))
+            return got
+
+        def done(settled: link.Settled) -> ToolResult:
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, f"get {path} {offset}+{length}")
+            data, size = settled.value  # type: ignore[misc]
+            sha256 = hashlib.sha256(data).hexdigest()
+            console.run.record({"event": "get", "path": path, "offset": offset, "size": len(data), "file_size": size, "route": "link"})
+            return ok(f"read bytes {offset}..{offset + len(data)} ({len(data)} bytes) of {size} from {path}, SHA-256 of the bytes read {sha256} "
+                      "(each read verified against the console's SHA-256)", offset=offset, length=len(data), file_size=size, sha256=sha256,
+                      route="link", cap_bytes=LINK_CAP_BYTES, **_preview(data))
+
+        return await _link_run(session, "n3ds_get", f"get {path} {offset}+{length}", call, decision, done)
+
     async def _link_get(session: GateSession, path: str, decision: Any) -> ToolResult:
         target = link_files.path(path)  # type: ignore[union-attr]
 
@@ -557,13 +591,26 @@ def build_file_tools(
         found = await files.exists(path)
         return ok(f"{path} {'exists' if found else 'does not exist'}", exists=found)
 
-    async def n3ds_get(session: GateSession, path: str) -> ToolResult:
+    async def n3ds_get(session: GateSession, path: str, offset: int | None = None, length: int | None = None) -> ToolResult:
         """Read a file from the SD card (manifest logs/saves/writable, sdmc:/3ds-mcp/, own shots, read_paths).
         Capped at 30 s x the calibrated vFile throughput; the file is kept in the run folder when a run is open. On the link
         route (whole file, SHA-256 checked, at most 4 MiB) the scope is that read list plus /luma/dumps; a granted folder is
-        write-only and /luma/mcp (grants, config, key) is never readable."""
+        write-only and /luma/mcp (grants, config, key) is never readable.
+        Link route only: `offset` and `length` together (both or neither; offset >= 0, length 1 to 4 MiB) read that range of the
+        file (an 8 MB file is two 4 MiB reads); a range past the end is REFUSED. The reply says the range, the file's size and
+        the SHA-256 of the bytes read. The stock route refuses a range."""
+        if (offset is None) != (length is None):
+            return refused(Reason.BAD_ARGUMENT, "give offset and length together, or neither")
+        ranged = offset is not None
+        if ranged and (not isinstance(offset, int) or not isinstance(length, int) or isinstance(offset, bool) or isinstance(length, bool)
+                       or offset < 0 or not 1 <= length <= LINK_CAP_BYTES):
+            return refused(Reason.BAD_ARGUMENT, f"offset must be 0 or more and length 1 to {LINK_CAP_BYTES} (one read)")
         if link_files is not None and (road := await link_files.runner.decide("n3ds_get")).route == "link" and road.refusal is None:
+            if ranged:
+                return await _link_get_range(session, path, offset, length, road)  # type: ignore[arg-type]
             return await _link_get(session, path, road)
+        if ranged:
+            return refused(Reason.BAD_ARGUMENT, "a range read needs the Rosalina link; the stock route reads the whole file")
         await session.require_gdb()
         try:
             data = await files.get(path)
