@@ -52,19 +52,56 @@ class MenuProbe(Protocol):
 
 
 class ScreenMenuProbe:
-    """The real probe: one bottom-screen shot compared with the saved templates, and one Y press through the session."""
+    """The real probe: one bottom-screen picture (over the link when it is up, else the stock shot) compared with the saved
+    templates, and one Y press through the session."""
 
-    def __init__(self, console: Console, templates_dir: Callable[[], Path] | None = None) -> None:
+    def __init__(self, console: Console, templates_dir: Callable[[], Path] | None = None, link_target: Callable[[], Any] | None = None,
+                 link_shot: Callable[[], Any] | None = None) -> None:
+        """``link_target`` () -> LinkTarget or None (None: the config folder's). ``link_shot`` () -> the bottom screen's ``Pixels``
+        or None, run in a thread (tests give it; the default takes one exact shot over the link)."""
         self._console = console
         self._store = lambda: TemplateStore(templates_dir() if templates_dir else state_dir() / "templates")
+        self._link_target = link_target
+        self._link_shot = link_shot
 
-    async def state(self, session: GateSession) -> str:
-        shot = await self._console.screens.shot(session, "bottom")
+    def _over_link(self) -> Callable[[], Any] | None:
+        """The link shot, when the link is up (the fork is paired): it needs no verified context, which the menu never has."""
+        if self._link_shot is not None:
+            return self._link_shot
+        from threeds_mcp.link import client as link_client  # here: link.convert imports screens.image (import cycle)
+        from threeds_mcp.link.frames import SCREEN_BOTTOM
+
+        target = (self._link_target or link_client.default_link_target)()
+        if target is None:
+            return None
+
+        def shot() -> Any:
+            try:
+                with link_client.LinkClient(target.host, target.port, target.key) as link:
+                    return link.shot_exact(SCREEN_BOTTOM).pixels.get("bottom")
+            except link_client.LinkError:
+                return None  # no picture: the check fails closed
+
+        return shot
+
+    async def _bottom(self, session: GateSession) -> Any:
+        link = self._over_link()
+        if link is not None:
+            return await anyio.to_thread.run_sync(link)
+        shot = await self._console.screens.shot(session, "bottom")  # the stock route: refuses without a verified context
         png = shot.images.get("bottom")
         if shot.status != "ok" or png is None:
+            return None
+        try:
+            return decode_png(png)
+        except ImageError:
+            return None
+
+    async def state(self, session: GateSession) -> str:
+        pixels = await self._bottom(session)
+        if pixels is None:
             return "other"
         try:
-            pixels = decode_png(png)
             for name, label in ((TEMPLATE_NETLOADER, "netloader"), (TEMPLATE_MENU, "hbmenu")):
                 template = self._store().load(name)
                 if matches(pixels.crop(template.region), template.pixels, DEFAULT_TOLERANCE):

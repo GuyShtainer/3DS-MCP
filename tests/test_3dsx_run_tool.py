@@ -126,3 +126,24 @@ async def test_a_gate_cut_during_the_file_phase_ends_unknown_and_latches(isolate
     text = await h.text("n3ds_3dsx_run", local_file=str(binary), route="3dslink")
     assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
     assert h.rig.guard.latch_reason
+
+
+async def test_the_menu_check_takes_its_picture_over_the_link_when_the_stock_shot_refuses(tmp_path):
+    from threeds_mcp.install.hbtools import ScreenMenuProbe
+    from threeds_mcp.screens.image import Pixels, Region
+    from threeds_mcp.screens.templates import TemplateStore
+    from threeds_mcp.server.results import Refused
+
+    shown = Pixels(8, 8, bytes(range(192)))
+    TemplateStore(tmp_path / "t").save("hbmenu-netloader", "bottom", Region(0, 0, 8, 8), shown)
+
+    class Screens:
+        async def shot(self, session, which):
+            raise Refused(Reason.CONTEXT_UNKNOWN, "the Homebrew Menu is not a verified context")
+
+    console = SimpleNamespace(screens=Screens())
+    stock = ScreenMenuProbe(console, lambda: tmp_path / "t", link_target=lambda: None)
+    with pytest.raises(Refused):
+        await stock.state(SimpleNamespace())
+    linked = ScreenMenuProbe(console, lambda: tmp_path / "t", link_shot=lambda: shown)
+    assert await linked.state(SimpleNamespace()) == "netloader"
