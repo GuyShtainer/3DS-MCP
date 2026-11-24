@@ -194,7 +194,7 @@ void mcpprobe_v2_gpu_begin(mcpprobe_core *c, uint64_t now_ticks)
 {
 	MP_ST(&c->v2.gpu_t0, now_ticks);
 	MP_ST(&c->v2.gpu_reported, 0u);
-	MP_ST(&c->v2.gpu_in, 1u);
+	MP_ST_REL(&c->v2.gpu_in, 1u); /* gpu_t0 and gpu_reported are visible before the flag (O3) */
 	mark(c, MCPPROBE_V2_G_GPU);
 }
 
@@ -216,8 +216,13 @@ int mcpprobe_v2_gpu_watch(mcpprobe_core *c, uint64_t now_ticks, uint32_t hang_ms
 {
 	uint64_t t0, limit;
 	uint32_t zero = 0u;
-	if (!c->ok || MP_LD(&c->v2.gpu_in) != 1u || mcpprobe_i_suspended(c)) {
-		return 0; /* a console asleep inside the call is not a hang (N7) */
+	if (!c->ok || MP_LD_ACQ(&c->v2.gpu_in) != 1u) {
+		return 0;
+	}
+	if (mcpprobe_i_suspended(c)) {
+		/* a console asleep inside the call is not a hang (N7); re-base so the sleep is not counted after the wake (O4) */
+		MP_ST(&c->v2.gpu_t0, now_ticks);
+		return 0;
 	}
 	t0 = MP_LD(&c->v2.gpu_t0);
 	limit = (uint64_t)hang_ms * c->p.tick_hz / 1000u;
@@ -281,6 +286,8 @@ void mcpprobe_v2_selftest(mcpprobe_core *c, int i, int ok)
 
 void mcpprobe_v2_reset(mcpprobe_core *c)
 {
+	/* O8: these flags are cleared without the wave-buffer lock (it lives in the port layer). A queue or check that races
+	 * this clear can lose a flag, which costs at most one count. */
 	if (c->ok) {
 		__atomic_store_n(&v2(c)->ndsp_peak_max, (uint16_t)0, __ATOMIC_RELAXED);
 		memset(c->v2.ndsp_seen, 0, sizeof c->v2.ndsp_seen); /* "since the last reset" */
