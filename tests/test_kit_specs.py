@@ -28,6 +28,8 @@ MERGED_STEPS: frozenset[str] = frozenset(
         "K2",
         "K3",
         "K4a",
+        "K6-1",
+        "K6-2",
         "K8",
     ]
 )

@@ -39,6 +39,7 @@ from threeds_mcp.gdb.rsp import (
     is_stop_reply,
     parse_file_io,
     parse_memory_map_xml,
+    parse_memregions,
     parse_output,
     parse_stop,
     parse_threads_xml,
@@ -53,15 +54,19 @@ _H = r"[0-9a-fA-F]+"
 _TID = rf"p{_H}\.{_H}"
 #: R2.5: the WHOLE packets the catch connection may send, one pattern each (``packet_allowed``); anything else is REFUSED
 #: ``catch_packet``. Whole, not heads: ``c<addr>`` sets the PC (Luma debug.c:224-264), so only a bare ``c`` is on the list.
-#: Z/z are not on it until K6 (``gdb_break``).
+#: Z/z are not on it: ``packet_allowed(..., breaks=True)`` adds them for a session the K6 break tools opened.
 CATCH_PACKET_PATTERNS: Final[tuple[str, ...]] = (
     r"\?", r"!", r"\x03", r"c", r"g", r"D", rf"D;{_H}", rf"vKill;{_H}", rf"vAttach;{_H}", rf"vRun(?:;{_H})*",
-    r"vCont;c", r"vCont;s", rf"Hg(?:{_TID}|-?{_H})", rf"Hc(?:{_TID}|-?{_H})", rf"p{_H}", rf"m{_H},{_H}",
+    r"vCont;c", rf"Hg(?:{_TID}|-?{_H})", rf"Hc(?:{_TID}|-?{_H})", rf"p{_H}", rf"m{_H},{_H}",
     r"qSupported(?::[A-Za-z0-9_+.;=-]*)?", r"qfThreadInfo", r"qsThreadInfo",
     rf"qXfer:(?:osdata|threads|memory-map):read:[A-Za-z0-9_.-]*:{_H},{_H}",
     rf"F-?{_H}(?:,{_H})?(?:,C)?",
+    r"qRcmd,6765746d656d726567696f6e73",  # R2.5a: ``getmemregions`` and nothing else (never ``toggleextmemaccess``)
 )  # fmt: skip
 _ALLOWED_RE: Final = re.compile("|".join(f"(?:{p})" for p in CATCH_PACKET_PATTERNS))
+#: K6 (R3): the break and watch packets, allowed only on a session whose break tools passed the build-record check
+_POINT_RE: Final = re.compile(rf"[Zz][0234],{_H},{_H}")  # N3: Luma answers Z1/z1 empty, so they never go
+GETMEMREGIONS: Final = "qRcmd,6765746d656d726567696f6e73"
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
 HIO_WRITE_MAX: Final = 4096  # R2.3
 HIO_EUNKNOWN: Final = "F-1,270f"  # errno 9999 (EUNKNOWN) in GDB's File-I/O errno table; it has no ENOSYS (S2). Luma maps it (hio.c)
@@ -76,14 +81,16 @@ _THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
 _THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
 
 
-def packet_allowed(packet: bytes | str) -> bool:
-    """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``."""
+def packet_allowed(packet: bytes | str, breaks: bool = False) -> bool:
+    """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``; ``Z``/``z`` also when ``breaks`` (K6)."""
     text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
+    if breaks and _POINT_RE.fullmatch(text) is not None:
+        return True
     return _ALLOWED_RE.fullmatch(text) is not None
 
 
 def packet_head(packet: bytes | str) -> str:
-    """The head ``CATCH_PACKETS`` is checked against: ``qXfer:<object>``, ``vCont;<c|s>``, ``Z``/``z`` plus the kind digit, the
+    """The head ``CATCH_PACKETS`` is checked against: ``qXfer:<object>``, ``vCont;c``, ``Z``/``z`` plus the kind digit, the
     ``v``/``q`` command name, ``Hg``/``Hc``, or the first character."""
     text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
     if text.startswith("qXfer:"):
@@ -188,6 +195,14 @@ def reply_fits(expect: str, packet: bytes) -> bool:
     return True
 
 
+class PointRefused(RspError):
+    """The stub answered a ``Z`` or ``z`` with something but ``OK``; ``reply`` is its answer (``E10`` is Luma's -EBUSY)."""
+
+    def __init__(self, text: str, reply: str) -> None:
+        super().__init__(text)
+        self.reply = reply
+
+
 @dataclass
 class _Waiter:
     expect: str  # "ok", "hex", "stop", "xfer", "any"
@@ -237,6 +252,11 @@ class CatchSession:
         self.last_summary: dict[str, Any] = {}
         self.ended: Ended | None = None
         self.any_z = False
+        self.allow_breaks = False  # K6: set by the break tools after the build-record, text and limit checks; ``Z``/``z`` go only then
+        self.points: dict[tuple[int, int, int], str] = {}  # (kind, address, size) -> label, for each Z that is set
+        self.point_bytes: dict[tuple[int, int, int], bytes] = {}  # SO1: the original bytes read at a breakpoint before its Z
+        self._stop_serial = 0
+        self._regions: tuple[int, list[Any], bool] | None = None
         self.disarm_owed = False
         self.loss_reported = False  # the loss's one UNKNOWN is its written latch (B1); set when the write failed and a tool raised it
         self.stops_collected = 0
@@ -304,7 +324,7 @@ class CatchSession:
     async def _send(self, packet: bytes | str) -> None:
         """R2.5's one check, then the bytes. ``Refused(catch_packet)`` before any byte goes out."""
         head = packet_head(packet)
-        if not packet_allowed(packet):
+        if not packet_allowed(packet, self.allow_breaks):
             raise Refused(Reason.CATCH_PACKET, f"the catch connection never sends {head!r}")
         self.sent.append(packet.decode("latin-1") if isinstance(packet, bytes) else packet)
         if head == "\x03":
@@ -451,6 +471,7 @@ class CatchSession:
         kind, stop = classify(reply, entry=entry, interrupt_sent=interrupt)
         self._interrupt_sent = False  # S4: every stop answers the \x03 (Luma's S02 too), so a later svcBreak is not read as ours
         self.kind, self.last_stop = kind, stop
+        self._stop_serial += 1
         if kind == "exit":
             await self.end_exited(reply)
             return kind
@@ -616,6 +637,38 @@ class CatchSession:
             self.log.add("note", f"{what}: {type(exc).__name__}")
             return []
 
+    async def while_halted(self, work: Callable[[], Awaitable[Any]]) -> Any:
+        """Run ``work`` with the app halted: a stopped app as it is (and left stopped); a running one is interrupted first and
+        continued after (``read``'s way, R1.4 (a)). A fault or break that raced the interrupt is handled, ``work`` runs stopped and
+        nothing is continued."""
+        if self.state == "stopped":
+            return await work()
+        self._hold_deferred = True
+        try:
+            kind, _ = await self.interrupt_and_wait()
+            if kind != "interrupt":
+                return await work()
+            try:
+                return await work()
+            finally:
+                await self._resume_after_interrupt()  # K3 B1: the shielded c, never a bare continue_
+        finally:
+            self._hold_deferred = False
+
+    async def read_running(self, address: int, length: int) -> bytes:
+        """``gdb_read_running``: ``m`` on the running app with no interrupt. A stop that answers instead is handled and raises
+        ``Refused(catch_stopped)``. The caller has fenced the range."""
+        return await self._m(address, length)
+
+    @property
+    def run_dir(self) -> Path | None:
+        """The run folder the session writes under (None: no files)."""
+        return self._run_dir
+
+    async def mapping_end(self, sp: int) -> int | None:
+        """The end of the mapping that holds ``sp`` (None when the stub gives no map)."""
+        return await self._mapping_end(sp)
+
     def _still_our_interrupt(self) -> bool:
         """True while the session is alive, still running, and the last stop is the interrupt this read made (S5)."""
         return self.ended is None and self.state == "running" and self.kind == "interrupt"
@@ -688,7 +741,124 @@ class CatchSession:
                         return region.start + region.length
         except RspError:
             pass
+        found = await self.memory_regions()
+        if found is not None:
+            for region in found[0]:
+                if region.start <= sp < region.start + region.length:
+                    return region.start + region.length
         return None
+
+    async def memory_regions(self) -> tuple[list[Any], bool] | None:
+        """R2.5a: the mappings, from ``qXfer:memory-map`` when the stub has it, else Luma's ``getmemregions``; ``(regions, partial)``
+        or None when the stub answers neither. Cached until the next stop, so a collect asks once."""
+        if self._regions is not None and self._regions[0] == self._stop_serial:
+            return self._regions[1], self._regions[2]
+        found: tuple[list[Any], bool] | None = None
+        try:
+            reply = await self.request("qXfer:memory-map:read::0,fff", "xfer")
+            if reply[:1] in (b"m", b"l"):
+                found = (parse_memory_map_xml(unescape(reply[1:]).decode("ascii", "replace")), reply[:1] == b"m")
+        except RspError:
+            found = None
+        if found is None:
+            try:
+                reply = await self.request(GETMEMREGIONS, "hex")
+                if reply and reply[:1] != b"E":
+                    found = parse_memregions(bytes.fromhex(reply.decode("ascii")).decode("ascii", "replace"))
+            except (RspError, ValueError):
+                found = None
+        if found is not None:
+            self._regions = (self._stop_serial, found[0], found[1])
+        return found
+
+    async def list_threads(self) -> list[str]:
+        """The stub's thread ids (``p<pid>.<tid>``), the stopped thread alone when the stub lists none."""
+        ids = [t for t in await self._threads() if _THREAD_ID.fullmatch(t)]
+        if not ids and self.last_stop is not None and _THREAD_ID.fullmatch(self.last_stop.thread):
+            ids = [self.last_stop.thread]
+        return ids
+
+    async def thread_registers(self, thread: str) -> dict[str, int]:
+        """The 17 registers of ``thread`` (``Hg``, ``g``, then ``Hg`` back to the thread that stopped). The stopped thread's
+        come from the stop reply with no packet."""
+        stop = self.last_stop
+        if stop is not None and thread == stop.thread and stop.registers:
+            return dict(stop.registers)
+        if not _THREAD_ID.fullmatch(thread):
+            raise Refused(Reason.BAD_ARGUMENT, "that is not a thread id")
+        await self.request(f"Hg{thread}", "ok")
+        try:
+            text = (await self.request("g", "hex")).decode("ascii", "replace")
+        finally:
+            if stop is not None and _THREAD_ID.fullmatch(stop.thread):
+                with contextlib.suppress(Unknown, Refused, RspError):
+                    await self.request(f"Hg{stop.thread}", "ok")
+        words = [int.from_bytes(bytes.fromhex(text[i : i + 8]), "little") for i in range(0, min(len(text), G_HEX_CHARS), 8)]
+        if len(words) < 17:
+            raise RspError("the register reply is short")
+        return dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
+
+    async def continue_and_wait(self) -> tuple[StopKind | None, bytes]:
+        """``c`` and the reply within the halt budget (SO5). A stop reply is handled as that stop and ``(kind, reply)`` returned. Any
+        other reply (``E01``, empty, ``OK``) is never fed to ``on_stop``: ``kind`` and ``last_stop`` stay, the state goes back to what
+        it was (the app did not run) and ``(None, reply)`` comes back. No reply in time is the session's loss (UNKNOWN)."""
+        self._mark_used()
+        async with self._send_lock:
+            if self.ended is not None:
+                raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
+            previous = self.state
+            waiter = self._waiter = _Waiter("stop")
+            self._interrupt_sent = False
+            self.state = "running"
+            self._record("running")
+            try:
+                await self._send("c")
+                with anyio.fail_after(self._halt_budget):
+                    await waiter.event.wait()
+            except TimeoutError:
+                await self.lose("no stop reply to the continue")
+                raise Unknown(Reason.CATCH_LOST, "the caught app did not stop where the step expected") from None
+            except RspError as exc:
+                await self.lose(f"transport: {exc}")
+                raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
+            finally:
+                self._waiter = None
+            if waiter.error is not None:
+                raise waiter.error
+        assert waiter.reply is not None  # noqa: S101
+        if not is_stop_reply(waiter.reply):
+            self.state = previous
+            self._record(previous)
+            return None, waiter.reply
+        return await self.on_stop(waiter.reply), waiter.reply
+
+    async def read_halted(self, address: int, length: int) -> bytes:
+        """``m`` for a caller inside ``while_halted`` (the app is stopped); a short reply is what the mapping held."""
+        return await self._m(address, length, short_ok=True)
+
+    async def set_point(self, kind: int, address: int, size: int, label: str = "", original: bytes = b"") -> None:
+        """``Z<kind>,<address>,<size>`` (K6; the break tools set ``allow_breaks`` first). The stub's reply must be ``OK``; an
+        ``E`` reply raises ``RspError`` carrying it, which the tool maps. The record learns ``any_z`` before the packet goes."""
+        self.any_z = True
+        self._record(self.state)
+        reply = await self.request(f"Z{kind},{address:x},{size:x}", "ok")
+        if reply != b"OK":
+            raise PointRefused(f"the stub refused Z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}", reply.decode("ascii", "replace"))
+        self.points[(kind, address, size)] = label
+        if original:
+            self.point_bytes[(kind, address, size)] = original
+
+    async def clear_point(self, kind: int, address: int, size: int) -> None:
+        """``z`` with the exact kind, address and size that were set (R3); a point never set is refused with nothing sent."""
+        if (kind, address, size) not in self.points:
+            raise Refused(Reason.BAD_ARGUMENT, "that break or watch is not set on this session")
+        reply = await self.request(f"z{kind},{address:x},{size:x}", "ok")
+        if reply != b"OK":
+            raise RspError(f"the stub refused z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}")
+        del self.points[(kind, address, size)]
+        self.point_bytes.pop((kind, address, size), None)
+        self.any_z = bool(self.points)
+        self._record(self.state)
 
     async def collect(self, kind: str, stop: Stop) -> None:
         """R2.2 after a fault, ``svcBreak`` or breakpoint: the registers, the thread list, each thread's stack, then the file
@@ -789,6 +959,9 @@ class CatchSession:
         if self.ended is not None:
             return
         self.ended, self.state = ended, "ended"
+        self.points.clear()
+        self.point_bytes.clear()
+        self.allow_breaks = False
         for remove in self._unhooks:
             with contextlib.suppress(Exception):
                 remove()
@@ -907,6 +1080,12 @@ class CatchSession:
             return "killed"
         if self.state == "running":
             self._interrupt_sent = False
+        for kind, address, size in list(self.points):  # R3: each Z is cleared with its own exact z before the detach (Luma's D leaves a second watchpoint armed)
+            try:
+                await self.clear_point(kind, address, size)
+            except RspError as exc:
+                await self.lose(f"clearing a break before the detach failed: {exc}", force_latch=True)
+                raise Unknown(Reason.CATCH_LOST, "a break could not be cleared before the detach") from exc
         reply = await self.request(f"D;{self.pid:x}", "any")
         if reply != b"OK":
             await self.lose(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)

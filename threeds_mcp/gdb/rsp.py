@@ -446,6 +446,8 @@ class MapRegion:
     kind: str
     start: int
     length: int
+    perms: str = ""
+    state: str = ""
 
 
 _TAG_RE = re.compile(r"<(/?)([a-z-]+)((?:\s+[a-z-]+=\"[^\"<>]*\")*)\s*(/?)>")
@@ -497,3 +499,33 @@ def parse_memory_map_xml(text: str) -> list[MapRegion]:
         except (KeyError, ValueError) as exc:
             raise RspError(f"a memory row has no usable start and length: {attrs!r}") from exc
     return out
+
+
+MEMREGIONS_CUT = 477  # Luma stops its getmemregions reply here, so a reply this long may have lost rows
+_MEMREGION_LINE = re.compile(r"^([0-9a-fA-F]{8}) - ([0-9a-fA-F]{8}) ([r-][w-][x-]|\?\?\?) (\S{1,32})$")
+
+
+def parse_memregions(text: str) -> tuple[list[MapRegion], bool]:
+    """Parse Luma's ``getmemregions`` text, one ``%08lx - %08lx <perms> <state>`` line per mapping (end exclusive).
+
+    Returns ``(regions, partial)``; ``partial`` is true when the text is ``MEMREGIONS_CUT`` bytes or longer, because Luma
+    cuts its reply there. Raises ``RspError`` on text too long, too many rows or any line of another shape.
+    """
+    if len(text) > PARSE_MAX_BYTES:
+        raise RspError(f"memory regions text longer than {PARSE_MAX_BYTES} bytes")
+    out: list[MapRegion] = []
+    for line in text.replace("\r", "").split("\n"):
+        if not line.strip():
+            continue
+        match = _MEMREGION_LINE.match(line)
+        if match is None:
+            if len(text) >= MEMREGIONS_CUT:  # the cut may land inside the last row; keep what parsed
+                break
+            raise RspError(f"a memory region line has an unexpected shape: {line[:40]!r}")
+        if len(out) >= PARSE_MAX_ITEMS:
+            raise RspError(f"memory regions has more than {PARSE_MAX_ITEMS} rows")
+        start, end = int(match.group(1), 16), int(match.group(2), 16)
+        if end < start:
+            raise RspError("a memory region ends before it starts")
+        out.append(MapRegion("region", start, end - start, match.group(3), match.group(4)))
+    return out, len(text) >= MEMREGIONS_CUT

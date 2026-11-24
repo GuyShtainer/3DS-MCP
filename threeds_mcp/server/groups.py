@@ -74,7 +74,9 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "grants",
                 "errf_check",  # K2
                 "catch_attach",  # K1
-                "audio_capture"),  # K14
+                "audio_capture",  # K14
+                "regs", "threads", "backtrace", "memmap", "var",  # K6-1
+                "break", "watchpoint", "continue", "step_over_break"),  # K6-2
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

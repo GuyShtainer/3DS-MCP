@@ -310,16 +310,19 @@ $(BUILD)/banner.bnr: $(BANNER_IMAGE) $(BANNER_AUDIO) | $(BUILD)
 	@$(BANNERTOOL) makebanner -i $(BANNER_IMAGE) -a $(BANNER_AUDIO) -o $@
 
 # KIT-PLAN R10.1: write build-record.json at the repo root (git-ignored): the commit, whether tracked files were dirty, the ELF's
-# build id (the g_build_id text in build/build_id.c), the SHA-256 of the .3dsx and the ELF's path. n3ds_3dsx_run reads it.
+# build id (the g_build_id text in build/build_id.c), the SHA-256 of the .3dsx, the ELF's path and the ELF's own
+# SHA-256 (elf_sha256, which the debugger's vetted view requires). Untracked files and a BUILD_ID override count as dirty.
+# n3ds_3dsx_run reads it.
 # Run it right after `make`.
 build-record: 3dsx
 	@root=$$(git -C $(CURDIR) rev-parse --show-toplevel) && \
 	commit=$$(git -C $(CURDIR) rev-parse HEAD) && \
-	if [ -n "$$(git -C $(CURDIR) status --porcelain --untracked-files=no)" ]; then dirty=true; else dirty=false; fi && \
+	if [ -n "$$(git -C $(CURDIR) status --porcelain --untracked-files=all -- .)" ] || [ -n "$(BUILD_ID)" ]; then dirty=true; else dirty=false; fi && \
 	id=$$(sed -n 's/.*g_build_id\[\] = "\([^"]*\)".*/\1/p' $(BUILD)/build_id.c) && \
 	sha=$$(shasum -a 256 $(OUTPUT).3dsx | cut -d' ' -f1) && \
 	elf=$$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' $(OUTPUT).elf "$$root") && \
-	printf '{"commit": "%s", "dirty": %s, "build_id": "%s", "sha256": "%s", "elf": "%s"}\n' "$$commit" "$$dirty" "$$id" "$$sha" "$$elf" > "$$root/build-record.json" && \
+	elfsha=$$(shasum -a 256 $(OUTPUT).elf | cut -d' ' -f1) && \
+	printf '{"commit": "%s", "dirty": %s, "build_id": "%s", "sha256": "%s", "elf": "%s", "elf_sha256": "%s"}\n' "$$commit" "$$dirty" "$$id" "$$sha" "$$elf" "$$elfsha" > "$$root/build-record.json" && \
 	echo wrote ... build-record.json
 
 clean:
