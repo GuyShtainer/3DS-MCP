@@ -469,3 +469,58 @@ def test_s_k8_2_a_linked_picture_file_in_run_b_is_refused_and_the_victim_is_unch
     entry = res.data["shots_past_noise"][0]
     assert entry["picture"] is None and "not saved" in entry["note"] and res.data["pictures"] == []
     assert victim.read_text() == "keep"
+
+
+def test_n_k8_1_a_fifo_png_or_results_file_does_not_block_the_run_end_or_the_diff(tmp_path):
+    import threading
+
+    folder = tmp_path / "a"
+    folder.mkdir()
+    os.mkfifo(folder / "x.png")
+    out: list = []
+    worker = threading.Thread(target=lambda: out.append(shots_block(folder)), daemon=True)
+    worker.start()
+    worker.join(3)
+    assert not worker.is_alive() and out == [[]]
+    (tmp_path / "c").mkdir()
+    os.mkfifo(tmp_path / "c" / "results.json")
+    reader = threading.Thread(target=lambda: out.append(_try_read(tmp_path / "c")), daemon=True)
+    reader.start()
+    reader.join(3)
+    assert not reader.is_alive() and out[1] == "refused"
+
+
+def _try_read(folder: Path) -> str:
+    from threeds_mcp.run.results import ResultsError
+
+    try:
+        read_results(folder)
+    except ResultsError:
+        return "refused"
+    return "read"
+
+
+def test_n_k8_2_a_hard_linked_shot_or_results_file_is_refused(tmp_path):
+    folder = tmp_path / "a"
+    folder.mkdir()
+    (tmp_path / "orig.png").write_bytes(png(still))
+    os.link(tmp_path / "orig.png", folder / "boot.png")
+    assert shots_block(folder) == []
+    write_doc = tmp_path / "doc.json"
+    write_doc.write_text(json.dumps(base_doc()))
+    os.link(write_doc, folder / "results.json")
+    assert _try_read(folder) == "refused"
+
+
+def test_n_k8_3_a_run_never_writes_a_results_file_the_diff_would_refuse(tmp_path):
+    from threeds_mcp.run.results import ResultsError, write_results
+
+    folder = tmp_path / "a"
+    folder.mkdir()
+    ctx = ResultsContext(tags=tuple(f"t{i}" for i in range(200)))
+    try:
+        write_results(folder, ctx)
+        raise AssertionError("expected ResultsError")
+    except ResultsError:
+        pass
+    assert sorted(p.name for p in folder.iterdir()) == []

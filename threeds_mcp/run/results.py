@@ -113,12 +113,14 @@ def counters_block(ctx: ResultsContext) -> dict[str, Any]:
 
 
 def read_regular(path: Path, cap: int) -> bytes:
-    """Read ``path`` only when it is a regular file of at most ``cap`` bytes, never through a link (``OSError`` otherwise)."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    """Read ``path`` only when it is a regular file of at most ``cap`` bytes, never through a symbolic or hard link and never blocking on a FIFO (``OSError`` otherwise)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f"{path.name} is not a regular file")
+        if info.st_nlink > 1:
+            raise OSError(f"{path.name} has more than one hard link")
         if info.st_size > cap:
             raise OSError(f"{path.name} is larger than {cap} bytes")
         with os.fdopen(fd, "rb", closefd=False) as handle:
@@ -194,10 +196,12 @@ def build_results(folder: Path, ctx: ResultsContext, verdict: str | None = None)
 
 
 def write_results(folder: Path, ctx: ResultsContext, verdict: str | None = None) -> Path:
-    """Write ``results.json`` into ``folder`` (temp file, then rename). Raises ``OSError`` when the disk refuses."""
+    """Write ``results.json`` into ``folder`` (temp file, then rename). Raises ``OSError`` when the disk refuses, ``ResultsError`` when the document is out of bounds."""
     target = folder / RESULTS_NAME
     tmp = folder / (RESULTS_NAME + ".tmp")
-    data = json.dumps(build_results(folder, ctx, verdict), indent=2, sort_keys=True, allow_nan=False) + "\n"
+    doc = build_results(folder, ctx, verdict)
+    check_shape(folder, doc)  # a run never writes a file the diff then refuses
+    data = json.dumps(doc, indent=2, sort_keys=True, allow_nan=False) + "\n"
     try:
         tmp.unlink(missing_ok=True)  # a stale one from a crashed run end; O_EXCL below refuses to follow or reuse one
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
