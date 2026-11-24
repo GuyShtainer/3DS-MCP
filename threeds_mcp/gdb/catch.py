@@ -432,11 +432,18 @@ class CatchSession:
         return kind, waiter.reply
 
     # -- reads ------------------------------------------------------------------------------------------------------------
-    async def _m(self, address: int, length: int) -> bytes:
+    async def _m(self, address: int, length: int, *, short_ok: bool = False) -> bytes:
+        """``m`` in chunks. ``short_ok``: a short reply (or an error after some bytes) is the end of the mapping (S6, Luma mem.c:166-187
+        answers what it could read), so the bytes that came are kept; with nothing read it is still the error."""
         out = b""
         while length > 0:
             count = min(length, MEM_READ_MAX)
             reply = await self.request(f"m{address:x},{count:x}", "hex")
+            if short_ok and out and reply[:1] == b"E":
+                break
+            if short_ok and reply[:1] != b"E" and 0 < len(reply) < count * 2 and len(reply) % 2 == 0:
+                out += decode_memory(reply, len(reply) // 2)
+                break
             out += decode_memory(reply, count)
             address += count
             length -= count
@@ -469,9 +476,10 @@ class CatchSession:
             raise Refused(Reason.CATCH_FENCE, f"{address:#x}+{length} is outside the 16 KiB above sp {sp:#x} and its mapping")
 
     async def read_stack(self, sp: int, address: int, length: int, mapping_end: int | None = None) -> bytes:
-        """R2.2's stack read: from ``sp`` upward, at most 16 KiB, never past the mapping that holds ``sp``."""
+        """R2.2's stack read: from ``sp`` upward, at most 16 KiB, never past the mapping that holds ``sp``. With no known mapping end
+        (the pinned Luma has no ``qXfer:memory-map``) a short reply is the end (S6)."""
         self._fence_stack(sp, address, length, mapping_end)
-        return await self._m(address, length)
+        return await self._m(address, length, short_ok=mapping_end is None)
 
     async def osdata(self, annex: str = "processes") -> str:
         """R1.4 (e): the console's osdata through the session. Stopped: as is. Running: interrupt, ask, continue (until HK1-1

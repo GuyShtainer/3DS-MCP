@@ -78,6 +78,7 @@ class FakeRspStub:
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
         self.memory: dict[int, bytes] = {}
         self.stall_m = False
+        self.short_reads = False  # a read that runs past the end of its memory block answers the bytes that exist (Luma mem.c:166-187)
         self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
         self.frame_ticks = False  # every read of the g_frame word (0x100000) advances it by one
         self.crash_reply: bytes | None = None
@@ -389,6 +390,8 @@ class FakeRspStub:
         for start, blob in self.memory.items():
             if start <= address and address + length <= start + len(blob):
                 return blob[address - start : address - start + length].hex().encode()
+            if self.short_reads and start <= address < start + len(blob):
+                return blob[address - start :].hex().encode()
         return b"E14"
 
 
