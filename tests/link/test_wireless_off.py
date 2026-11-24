@@ -727,3 +727,51 @@ async def test_s_b_an_error_in_the_settle_is_unknown_and_latches(rig, monkeypatc
     text = await r.text("n3ds_preflight")
     assert text.startswith("LATCH SET") and "settle" in text, text
     assert r.screen.guard.latch_reason is not None and r.record() is None
+
+
+# ---- the deadline path (recheck, "The deadline path"): the gate's deadline passes while the worker thread runs -------------------
+def _deadline_rig(rig, monkeypatch, *, after):
+    """A 1 s tool budget; the Link calls run with no budget (so the frames go out) and ``radio_wait`` sleeps 2 s past the deadline, then
+    ``after`` is called with the real result (it returns it or raises)."""
+    from threeds_mcp.server.deadlines import ToolBudget  # noqa: PLC0415
+
+    monkeypatch.setattr(linktools, "_wireless_off_budget", lambda arguments: ToolBudget.of(1.0))
+    real_off, real_wait = link.Link.radio_off, link.Link.radio_wait
+    monkeypatch.setattr(link.Link, "radio_off", lambda self, seconds, budget_s=None: real_off(self, seconds, None))
+
+    def slow_wait(self, sent, seconds, *, budget_s=None, one_try=False):
+        got = real_wait(self, sent, seconds, budget_s=None, one_try=one_try)
+        time.sleep(2.0)
+        return after(got)
+
+    monkeypatch.setattr(link.Link, "radio_wait", slow_wait)
+    return rig(FakeRadio(off_real=0.0))
+
+
+async def test_deadline_a_late_ok_stands(rig, monkeypatch):
+    r = _deadline_rig(rig, monkeypatch, after=lambda got: got)
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert text.startswith("OK") and "DEADLINE" not in text, text
+    assert read_latch(r.directory) is None and r.screen.guard.latch_reason is None
+
+
+def _late_raise(got):
+    raise RuntimeError("after the deadline")
+
+
+async def test_deadline_a_late_raise_is_unknown_and_latched(rig, monkeypatch):
+    r = _deadline_rig(rig, monkeypatch, after=_late_raise)
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert text.startswith("LATCH SET") and "probe_marker_unsure" in text, text
+    assert r.screen.guard.latch_reason is not None
+
+
+async def test_deadline_with_the_mark_removed_a_late_raise_is_failed_internal_and_unlatched(rig, monkeypatch):
+    """The hazard the pending mark prevents: without it the same raise is FAILED INTERNAL and nothing latches."""
+    from threeds_mcp.server.gate import GateSession  # noqa: PLC0415
+
+    monkeypatch.setattr(GateSession, "mark_effect_pending", lambda self, text: None)
+    r = _deadline_rig(rig, monkeypatch, after=_late_raise)
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert text.startswith("FAILED") and "internal" in text.lower(), text
+    assert r.screen.guard.latch_reason is None
