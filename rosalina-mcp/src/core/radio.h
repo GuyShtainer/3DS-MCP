@@ -55,6 +55,13 @@ enum {
     RADIO_END_NOTE = 9
 };
 
+/* L4 (plan review B2): the core's wait for the plat's verdict is bounded. The backstop is the op's own seconds plus the plat's longest
+ * legal path after them: the 3 s park, the 5 s confirm window, a 15 s tick gap and a 5 s margin. Past it the `done` line carries
+ * RADIO_RESULT_UNKNOWN (not an MCP_E_ code: the verdict never came; the tool answers UNKNOWN, which latches), unless the plat never
+ * ran the off at all (phase IDLE): then MCP_E_IO. */
+#define RADIO_BACKSTOP_EXTRA_MS (3000u + 5000u + 15000u + 5000u)
+#define RADIO_RESULT_UNKNOWN 0xFEu
+
 /* PlatRadioState.done */
 enum { RADIO_DONE_PENDING = 0, RADIO_DONE_OK = 1, RADIO_DONE_FAILED = 2 };
 

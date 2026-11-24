@@ -350,6 +350,8 @@ int cmd_post_radio(CmdCtx *c, CmdPend *p)
     plat_lock();
     c->radio.pending_done = 1u;
     c->radio.type = CMD_T_RADIO_OFF;
+    c->radio.secs = p->arg32;
+    c->radio.t0_ms = plat_now_ms();
     memcpy(c->radio.op_id, p->op_id, sizeof c->radio.op_id);
     plat_unlock();
     made = plat_radio_off(p->arg32, &disarm);
@@ -365,6 +367,7 @@ void cmd_radio_tick(CmdCtx *c)
 {
     PlatRadioState st;
     CmdPend q;
+    unsigned code;
     int owed;
     if (c == NULL) {
         return;
@@ -376,13 +379,22 @@ void cmd_radio_tick(CmdCtx *c)
         return;
     }
     memset(&st, 0, sizeof st);
-    if (plat_radio_state(&st) != PLAT_OK || st.done == RADIO_DONE_PENDING) {
+    if (plat_radio_state(&st) != PLAT_OK) {
         return;
+    }
+    if (st.done == RADIO_DONE_PENDING) {
+        /* L4: no verdict yet. Inside the backstop keep waiting; past it the result is not known, unless the plat never ran the off. */
+        if ((uint64_t)(uint32_t)(plat_now_ms() - c->radio.t0_ms) < (uint64_t)c->radio.secs * 1000u + RADIO_BACKSTOP_EXTRA_MS) {
+            return;
+        }
+        code = (st.phase == RADIO_PH_IDLE) ? (unsigned)MCP_E_IO : (unsigned)RADIO_RESULT_UNKNOWN;
+    } else {
+        code = (st.done == RADIO_DONE_OK) ? 0u : (unsigned)MCP_E_IO;
     }
     memset(&q, 0, sizeof q);
     q.type = c->radio.type;
     memcpy(q.op_id, c->radio.op_id, sizeof q.op_id);
-    cmd_journal_done(c, &q, (st.done == RADIO_DONE_OK) ? 0u : (unsigned)MCP_E_IO);
+    cmd_journal_done(c, &q, code);
     plat_lock();
     c->radio.pending_done = 0u;
     plat_unlock();

@@ -771,6 +771,37 @@ int McpPlat_KeyForget(void)
     return rc;
 }
 
+#if defined(MCP_RADIO) || defined(MCP_SELFTEST_RADIO)
+/* The two radio calls both the wireless off (MCP_RADIO) and the debug SELFTEST 4 make. The call is the one the stock menu item
+ * uses (NWMEXT_ControlWirelessEnabled); the byte is read the way sysconfig.c does it, from the hardware config page. */
+#define RADIO_NOSVC ((Result)-1)
+#ifdef MCP_SELFTEST_RADIO
+static uint32_t g_radio_call_ms; /* plat_now_ms() of the last off call: the 0x206 log line's clock (WIRELESS-OFF.md 26.2.6) */
+#endif
+static Result McpPlat_RadioSet(int on)
+{
+    Result r;
+    if (!isServiceUsable("nwm::EXT"))
+        return RADIO_NOSVC;
+#ifdef MCP_SELFTEST_RADIO
+    if (on == 0)
+        __atomic_store_n(&g_radio_call_ms, plat_now_ms(), __ATOMIC_SEQ_CST);
+#endif
+    r = nwmExtInit();
+    if (R_SUCCEEDED(r))
+    {
+        r = NWMEXT_ControlWirelessEnabled(on != 0);
+        nwmExtExit();
+    }
+    return r;
+}
+
+static uint8_t McpPlat_RadioByte(void)
+{
+    return *(vu8 *)((0x10140000 | (1u << 31)) + 0x180);
+}
+#endif
+
 #ifdef MCP_SELFTEST_RADIO
 const char mcp_tag_selftest_radio[] = "T5c"; /* read by McpPlat_RunSelftestGlue, selector 4: in the ELF exactly when T5c is linked */
 
@@ -787,17 +818,11 @@ static uint32_t g_radio_secs;
 
 void McpPlat_Radio(int on)
 {
-    Result r = 0;
-    if (!isServiceUsable("nwm::EXT"))
+    Result r = McpPlat_RadioSet(on);
+    if (r == RADIO_NOSVC)
     {
         McpBoot_Log("radio_no_service", (u32)on, false);
         return;
-    }
-    r = nwmExtInit();
-    if (R_SUCCEEDED(r))
-    {
-        r = NWMEXT_ControlWirelessEnabled(on != 0);
-        nwmExtExit();
     }
     McpBoot_Log(on ? "radio_on" : "radio_off", (u32)r, true);
 }
@@ -819,8 +844,26 @@ static int radio_request(uint32_t arg)
     return PLAT_OK;
 }
 
+/* NWM's notification 0x206 (the wireless switch), subscribed by patch P12 in this build only. It runs on the service manager's
+ * thread, which may run with no plat lock set up (an inert boot): atomics only, no SD; radio_tick (mcp_work) writes the line. */
+#define N206_MAX 4u
+static uint32_t g_n206[N206_MAX];
+static uint32_t g_n206_n;
+static uint32_t g_n206_done;
+
+void McpPlat_Note206(u32 notificationId)
+{
+    uint32_t i = __atomic_fetch_add(&g_n206_n, 1u, __ATOMIC_SEQ_CST);
+    (void)notificationId;
+    if (i < N206_MAX)
+        __atomic_store_n(&g_n206[i], plat_now_ms() - __atomic_load_n(&g_radio_call_ms, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+}
+
 static void radio_tick(void)
 {
+    uint32_t n = __atomic_load_n(&g_n206_n, __ATOMIC_SEQ_CST);
+    while (g_n206_done < n && g_n206_done < N206_MAX)
+        McpBoot_Log("radio_note_206", __atomic_load_n(&g_n206[g_n206_done++], __ATOMIC_SEQ_CST), false); /* ms since the off call */
     uint32_t now = plat_now_ms();
     RadioPhase ph;
     uint32_t at;
@@ -848,6 +891,504 @@ static void radio_tick(void)
 void McpPlat_Radio(int on)
 {
     (void)on;
+}
+#endif
+
+#ifdef MCP_RADIO
+/* ---- WO-2: wireless off on request (WIRELESS-OFF.md 26.2.1; plat.h). The state machine mirrors the fake in host/plat_posix.c.
+ * Threads: everything that changes g_rad runs on mcp_work (the post, the tick, the boot check); mcp_net and the page only read
+ * it (plat_radio_state) or set page_req, so the tick works on a copy and writes it back under plat_lock. No radio plat call
+ * holds plat_lock (the lock is not recursive, and McpNet_Suspend/Resume take it). ---- */
+#include "minisoc.h"
+#include "input_redirection.h"
+#include "gdb/server.h"
+#include "menus/sysconfig.h"
+
+extern GDBServer gdbServer; /* menus/debugger.c */
+
+#define RADIO_NOTE_PATH "/3ds-mcp/link/radio-note"
+#define RAD_CONFIRM_MS 5000u  /* menu-closed time the off call has to show in the byte */
+#define RAD_ON_MS 10000u      /* ... the on call */
+#define RAD_RETRY_MS 5000u
+#define RAD_ASSOC_MS 20000u   /* the association wait is capped */
+#define RAD_SETTLE_MS 10000u
+#define RAD_WATCH_MS 60000u   /* the boot's watch for a late off */
+#define RAD_PARK_MS 3000u
+
+typedef struct {
+    uint8_t phase, stage, end, pend_end, done, seen_off, latched, late, page_req, boot_line, usable, usable_known, off_pub, boot;
+    uint32_t done_detail, off_len, count, t_tick, win_ms, t_phase, t_retry, t_seen, t_watch;
+    uint64_t until_tick, until_rtc;
+} Rad;
+static Rad g_rad; /* guarded by plat_lock */
+
+static int rad_usable_now(void)
+{
+    return isServiceUsable("nwm::EXT") ? 1 : 0;
+}
+
+static void rad_set_usable(int u)
+{
+    plat_lock();
+    g_rad.usable = (uint8_t)u;
+    g_rad.usable_known = 1u;
+    plat_unlock();
+}
+
+int plat_radio_hand_on(void)
+{
+    uint8_t st[2] = { 0u, 0u };
+    int on0 = inputRedirectionEnabled ? 1 : 0;
+    int on1 = gdbServer.super.running ? 1 : 0;
+    if (!on0 && !on1)
+        return 0;
+    if (plat_arm_state(st) != PLAT_OK)
+        return 1; /* NOSYS: the link cannot have armed it */
+    return ((on0 && st[0] != 2u) || (on1 && st[1] != 2u)) ? 1 : 0;
+}
+
+int plat_radio_forced(void)
+{
+    return isConnectionForced ? 1 : 0;
+}
+
+int plat_radio_note_write(const uint8_t note[RADIO_NOTE_LEN])
+{
+    PlatFile f;
+    PlatStat st;
+    int rc;
+    int c;
+    if (note == NULL)
+        return PLAT_E_INVAL;
+    rc = plat_fs_open(RADIO_NOTE_PATH, PLAT_O_RDWR | PLAT_O_CREATE, &f);
+    if (rc != PLAT_OK)
+        return rc;
+    rc = plat_fs_write(f, 0, note, RADIO_NOTE_LEN);
+    if (rc == PLAT_OK)
+        rc = plat_fs_set_size(f, RADIO_NOTE_LEN);
+    c = plat_fs_close(f);
+    if (rc == PLAT_OK)
+        rc = c;
+    if (rc == PLAT_OK)
+    {
+        rc = plat_fs_stat(RADIO_NOTE_PATH, &st);
+        if (rc == PLAT_OK && st.size != RADIO_NOTE_LEN)
+            rc = PLAT_E_IO;
+    }
+    return rc;
+}
+
+int plat_radio_note_delete(void)
+{
+    int rc = plat_fs_delete(RADIO_NOTE_PATH);
+    if (rc == PLAT_E_NOENT)
+        return PLAT_OK;
+    if (rc != PLAT_OK)
+        McpBoot_Log("radio_note_del_failed", (u32)rc, true);
+    return rc;
+}
+
+/* A post failure: nothing was turned off, so the end is now. */
+static void rad_fail(uint8_t end, uint32_t detail)
+{
+    plat_lock();
+    g_rad.phase = RADIO_PH_IDLE;
+    g_rad.end = end;
+    g_rad.done = RADIO_DONE_FAILED;
+    g_rad.done_detail = detail;
+    plat_unlock();
+}
+
+/* Steps 3a to 3d (plat.h). */
+int plat_radio_off(uint32_t seconds, unsigned *disarm)
+{
+    uint8_t st[2] = { 0u, 0u };
+    PlatArmResult ar;
+    unsigned bits = 0u;
+    Result r;
+    plat_lock();
+    g_rad.phase = RADIO_PH_OFF_PENDING; /* from the first step on, a second off is BUSY */
+    g_rad.done = RADIO_DONE_PENDING;
+    g_rad.done_detail = 0u;
+    g_rad.page_req = 0u;
+    g_rad.seen_off = g_rad.latched = g_rad.late = g_rad.boot = g_rad.stage = g_rad.boot_line = 0u;
+    plat_unlock();
+    if (plat_arm_state(st) == PLAT_OK)
+        bits = (st[0] == 2u ? PLAT_ARM_INPUT : 0u) | (st[1] == 2u ? PLAT_ARM_DEBUGGER : 0u);
+    if (disarm != NULL)
+        *disarm = bits;
+    if (bits != 0u) /* 3a */
+    {
+        memset(&ar, 0, sizeof ar);
+        (void)plat_disarm(bits, &ar);
+        if (plat_arm_state(st) != PLAT_OK || st[0] == 2u || st[1] == 2u)
+        {
+            rad_fail(RADIO_END_HELD, RADIO_IO_HELD);
+            return 0;
+        }
+    }
+    McpNet_Suspend(NCR_RADIO, 0u); /* 3b */
+    if (!McpNet_WaitParked(RAD_PARK_MS))
+    {
+        McpNet_Resume(NCR_RADIO);
+        rad_fail(RADIO_END_PARK, RADIO_IO_PARK);
+        return 0;
+    }
+#ifndef MCP_RADIO_UNDER_LOCK
+    if (miniSocEnabled) /* 3c */
+    {
+        McpNet_Resume(NCR_RADIO);
+        rad_fail(RADIO_END_HELD, RADIO_IO_HELD);
+        return 0;
+    }
+#endif
+    r = McpPlat_RadioSet(0); /* 3d: from here OFF_PENDING whatever the call returned */
+    McpBoot_Log("radio_off_req", (u32)r, true);
+    plat_lock();
+    g_rad.t_tick = plat_now_ms();
+    g_rad.win_ms = 0u;
+    g_rad.until_tick = svcGetSystemTick() + (u64)seconds * SYSCLOCK_ARM11;
+    g_rad.until_rtc = osGetTime() + (u64)seconds * 1000ull;
+    plat_unlock();
+    return 1;
+}
+
+static int rad_due(const Rad *r)
+{
+    return svcGetSystemTick() >= r->until_tick || osGetTime() >= r->until_rtc;
+}
+
+static void rad_to_on_confirm(Rad *r, uint8_t end)
+{
+    if (end != 0u)
+        r->pend_end = end;
+    (void)McpPlat_RadioSet(1);
+    r->phase = RADIO_PH_ON_CONFIRM;
+    r->win_ms = 0u;
+}
+
+/* The first on reading: the off's own length (STATUS 132) is latched here, once; the association time after it is not part of it. */
+static void rad_to_assoc(Rad *r, uint32_t now)
+{
+    if (!r->latched)
+    {
+        r->latched = 1u;
+        r->off_len = r->seen_off ? (uint32_t)(now - r->t_seen) : 0u;
+        McpBoot_Log("radio_off_ms", r->off_len, false);
+    }
+    r->phase = RADIO_PH_ASSOC;
+    r->t_phase = now;
+}
+
+/* Bytes 130 and 132 go out together here (R7). A boot's watch keeps the note until it is over. */
+static void rad_end(Rad *r)
+{
+    r->end = r->pend_end;
+    r->off_pub = 1u;
+    r->boot_line = 0u;
+    McpNet_Resume(NCR_RADIO);
+    McpBoot_Log("radio_end", r->end, false);
+    if (r->boot)
+    {
+        r->phase = RADIO_PH_BOOT_ON;
+        r->stage = 2u;
+        return;
+    }
+    (void)plat_radio_note_delete();
+    r->phase = RADIO_PH_IDLE;
+}
+
+static int rad_wifi_up(void)
+{
+    u32 st = 0u;
+    u32 ws = 0u;
+    int up;
+    if (R_FAILED(acInit()))
+        return 0;
+    up = R_SUCCEEDED(ACU_GetWifiStatus(&ws)) && ws > 0u && R_SUCCEEDED(ACU_GetStatus(&st)) && st != 1u;
+    acExit();
+    return up;
+}
+
+static void rad_not_seen(Rad *r, uint8_t end)
+{
+    r->done = RADIO_DONE_FAILED;
+    r->done_detail = RADIO_IO_NOT_SEEN;
+    rad_to_on_confirm(r, end);
+}
+
+/* One pass of the machine on a copy. `used` = the page's request was acted on. */
+static void rad_step(Rad *r, uint32_t now, uint32_t dt, uint8_t b, int *used)
+{
+    int open = plat_menu_is_open();
+    switch (r->phase)
+    {
+    case RADIO_PH_OFF_PENDING:
+        if (r->page_req)
+        {
+            *used = 1;
+            rad_not_seen(r, RADIO_END_PAGE);
+        }
+        else if (b == 0u)
+        {
+            r->seen_off = 1u;
+            r->phase = RADIO_PH_OFF;
+            r->count++;
+            r->t_seen = now;
+            r->done = RADIO_DONE_OK;
+        }
+        else if (rad_due(r))
+            rad_not_seen(r, RADIO_END_NOT_CONFIRMED);
+        else
+        {
+            if (!open)
+                r->win_ms += dt;
+            if (r->win_ms >= RAD_CONFIRM_MS)
+                rad_not_seen(r, RADIO_END_NOT_CONFIRMED);
+        }
+        break;
+    case RADIO_PH_OFF:
+        if (r->page_req)
+        {
+            *used = 1;
+            rad_to_on_confirm(r, RADIO_END_PAGE);
+        }
+        else if (rad_due(r))
+            rad_to_on_confirm(r, RADIO_END_TIMER);
+        else if (b != 0u) /* the edge: on by hand, no on call, straight to ASSOC */
+        {
+            r->pend_end = RADIO_END_HAND;
+            rad_to_assoc(r, now);
+        }
+        break;
+    case RADIO_PH_ON_CONFIRM:
+        if (b != 0u)
+            rad_to_assoc(r, now);
+        else
+        {
+            if (!open)
+                r->win_ms += dt;
+            if (r->win_ms >= RAD_ON_MS)
+            {
+                r->phase = RADIO_PH_ON_RETRY;
+                r->t_retry = now;
+                McpBoot_Log("radio_on_failed", 0u, false);
+            }
+        }
+        break;
+    case RADIO_PH_ON_RETRY:
+        if (b != 0u)
+            rad_to_assoc(r, now);
+        else if ((uint32_t)(now - r->t_retry) >= RAD_RETRY_MS)
+        {
+            r->t_retry = now;
+            (void)McpPlat_RadioSet(1);
+        }
+        break;
+    case RADIO_PH_ASSOC:
+        if ((uint32_t)(now - r->t_phase) < RAD_ASSOC_MS && !rad_wifi_up())
+            break;
+        McpBoot_Log("radio_assoc", (uint32_t)(now - r->t_phase), false);
+        if (r->seen_off || r->boot)
+            rad_end(r);
+        else
+        {
+            r->phase = RADIO_PH_SETTLE;
+            r->win_ms = 0u;
+        }
+        break;
+    case RADIO_PH_SETTLE:
+        if (b == 0u) /* our own off landing late: one more on call, on every fall (the line is once) */
+        {
+            if (!r->late)
+                McpBoot_Log("radio_late_off", 0u, false);
+            r->late = 1u;
+            rad_to_on_confirm(r, 0u);
+            break;
+        }
+        if (!open)
+            r->win_ms += dt;
+        if (r->win_ms >= RAD_SETTLE_MS)
+            rad_end(r);
+        break;
+    default:
+        break;
+    }
+}
+
+/* A boot that found the note (stage 0: wait for the service and read the byte; stage 2: the watch for an off that lands late). */
+static void rad_boot_step(Rad *r, uint32_t now, uint8_t b)
+{
+    if (r->stage == 0u)
+    {
+        if ((uint32_t)(now - r->t_phase) < 1000u && r->t_phase != 0u)
+            return;
+        r->t_phase = now ? now : 1u;
+        if (!rad_usable_now())
+        {
+            if ((uint32_t)(now - r->t_watch) >= RAD_WATCH_MS) /* the service never came: give the network back */
+            {
+                McpBoot_Log("radio_boot_byte", 0xFFu, true);
+                McpNet_Resume(NCR_RADIO);
+                (void)plat_radio_note_delete();
+                r->phase = RADIO_PH_IDLE;
+                r->boot = 0u;
+                r->boot_line = 0u;
+            }
+            return;
+        }
+        r->usable = 1u;
+        r->usable_known = 1u;
+        McpBoot_Log("radio_boot_byte", b, true);
+        r->t_watch = now;
+        r->stage = 1u;
+        r->pend_end = RADIO_END_REBOOT;
+        if (b != 0u)
+            rad_to_assoc(r, now);
+        else
+            rad_to_on_confirm(r, RADIO_END_REBOOT);
+        return;
+    }
+    if (b == 0u) /* stage 2: the byte fell: park first, then turn it on again */
+    {
+        McpBoot_Log("radio_late_off", 1u, false);
+        McpNet_Suspend(NCR_RADIO, 0u);
+        (void)McpNet_WaitParked(RAD_PARK_MS);
+        r->stage = 1u;
+        rad_to_on_confirm(r, 0u);
+    }
+    else if ((uint32_t)(now - r->t_watch) >= RAD_WATCH_MS)
+    {
+        McpBoot_Log("radio_boot_byte", (u32)b | 0x100u, true);
+        (void)plat_radio_note_delete();
+        r->phase = RADIO_PH_IDLE;
+        r->boot = 0u;
+    }
+}
+
+void plat_radio_tick(void)
+{
+    Rad r;
+    uint32_t now;
+    uint32_t dt;
+    uint8_t b;
+    int used = 0;
+    plat_lock();
+    r = g_rad;
+    plat_unlock();
+    now = plat_now_ms();
+    if (r.phase == RADIO_PH_IDLE)
+    {
+        if (!r.usable && (uint32_t)(now - r.t_tick) >= 5000u) /* the service may come up late (the capability is read at link start) */
+        {
+            int u = rad_usable_now();
+            plat_lock();
+            g_rad.t_tick = now;
+            g_rad.usable = (uint8_t)u;
+            g_rad.usable_known = 1u;
+            plat_unlock();
+        }
+        return;
+    }
+    dt = now - r.t_tick;
+    r.t_tick = now;
+    b = McpPlat_RadioByte();
+    if (r.phase == RADIO_PH_BOOT_ON)
+        rad_boot_step(&r, now, b);
+    else
+        rad_step(&r, now, dt, b, &used);
+    plat_lock();
+    {
+        uint8_t keep = (used || r.phase == RADIO_PH_IDLE) ? 0u : g_rad.page_req;
+        g_rad = r;
+        g_rad.page_req = keep;
+    }
+    plat_unlock();
+}
+
+int plat_radio_state(PlatRadioState *st)
+{
+    if (st == NULL)
+        return PLAT_E_INVAL;
+    if (!g_rad.usable_known)
+        rad_set_usable(rad_usable_now());
+    memset(st, 0, sizeof *st);
+    plat_lock();
+    st->usable = g_rad.usable;
+    st->phase = g_rad.phase;
+    st->end = g_rad.end;
+    st->done = g_rad.done;
+    st->settle = (g_rad.phase == RADIO_PH_ASSOC || g_rad.phase == RADIO_PH_SETTLE) ? 1u : 0u;
+    st->boot_line = g_rad.boot_line;
+    st->done_detail = g_rad.done_detail;
+    st->off_ms = g_rad.off_pub ? g_rad.off_len : 0xFFFFFFFFu;
+    st->count = g_rad.count;
+    if (g_rad.phase == RADIO_PH_OFF_PENDING || g_rad.phase == RADIO_PH_OFF)
+    {
+        u64 t = svcGetSystemTick();
+        if (g_rad.until_tick > t)
+            st->left_s = (uint32_t)((g_rad.until_tick - t + SYSCLOCK_ARM11 - 1ull) / SYSCLOCK_ARM11);
+    }
+    plat_unlock();
+#ifdef MCP_SELFTEST_RADIO
+    if (st->phase == RADIO_PH_IDLE && g_radio_phase != RADIO_IDLE)
+        st->phase = RADIO_PH_SELFTEST4;
+#endif
+    return PLAT_OK;
+}
+
+void plat_radio_page_on(void)
+{
+    plat_lock();
+    g_rad.page_req = 1u;
+    plat_unlock();
+}
+
+/* start_link, after the boot count is known and before the network starts: what the radio needs the network held for. A note from
+ * an earlier boot means the console went down in an off: the radio comes back on (stage 0 of the tick), the network waits for it.
+ * Returns the netctl reasons McpNet_Start applies (netctl_init clears them all). */
+uint32_t McpPlat_RadioBoot(uint32_t boot)
+{
+    uint8_t buf[RADIO_NOTE_LEN];
+    PlatFile f;
+    size_t got = 0;
+    uint32_t nb;
+    int rc;
+    uint32_t held = 0u;
+    plat_lock();
+    held = (g_rad.phase != RADIO_PH_IDLE) ? 1u : 0u;
+    plat_unlock();
+    if (held)
+        return NCR_RADIO; /* a link restart inside an off (or a boot's recovery): the radio is still ours */
+    rc = plat_fs_open(RADIO_NOTE_PATH, PLAT_O_READ, &f);
+    if (rc != PLAT_OK)
+        return 0u;
+    rc = plat_fs_read(f, 0, buf, sizeof buf, &got);
+    (void)plat_fs_close(f);
+    nb = rd_u32(buf + 4);
+    if (rc != PLAT_OK || got != RADIO_NOTE_LEN || rd_u32(buf) != RADIO_NOTE_MAGIC)
+    {
+        McpBoot_Log("radio_note_bad", (u32)got, false);
+        (void)plat_radio_note_delete();
+        return 0u;
+    }
+    if (nb >= boot) /* not from an earlier boot: nothing to recover */
+    {
+        (void)plat_radio_note_delete();
+        return 0u;
+    }
+    McpBoot_Log("radio_reboot_cut", nb, false);
+    plat_lock();
+    g_rad.phase = RADIO_PH_BOOT_ON;
+    g_rad.boot = 1u;
+    g_rad.stage = 0u;
+    g_rad.end = RADIO_END_REBOOT;
+    g_rad.boot_line = 1u;
+    g_rad.t_watch = plat_now_ms();
+    g_rad.t_phase = 0u;
+    g_rad.t_tick = g_rad.t_watch;
+    plat_unlock();
+    return NCR_RADIO;
 }
 #endif
 
@@ -963,6 +1504,9 @@ int McpPlat_RunSelftestGlue(unsigned selector, uint32_t arg)
 /* mcp_work, every pass: the radio timer (MCP_SELFTEST_RADIO) and the boot selectors' SD work (MCP_SELFTEST_BOOT). */
 void McpPlat_WorkTick(void)
 {
+#ifdef MCP_RADIO
+    plat_radio_tick(); /* every pass, the link started or not: the radio must come back whatever happens to the service (W8) */
+#endif
 #ifdef MCP_SELFTEST_RADIO
     radio_tick();
 #endif

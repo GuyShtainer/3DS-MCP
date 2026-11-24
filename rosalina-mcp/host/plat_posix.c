@@ -1379,7 +1379,7 @@ void plat_radio_tick(void)
     uint32_t dt;
     plat_mem_nolock("plat_radio_tick");
     r->tick_calls++;
-    if (r->phase == RADIO_PH_IDLE) {
+    if (r->phase == RADIO_PH_IDLE || r->hold_verdict) {
         return;
     }
     now = plat_now_ms();

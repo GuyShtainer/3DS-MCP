@@ -223,6 +223,10 @@ static bool start_link(bool from_page)
     }
     McpBoot_SetBoot(boot);
     McpBoot_Log("boot_count", boot, false);
+#ifdef MCP_RADIO
+    u32 radio_first = McpPlat_RadioBoot(boot); /* a radio note of an earlier boot, or an off still in force: the network starts held (WO-2) */
+    CmdRadio radio_keep = g_cmd.radio;          /* R2b: a `done` line the last link still owes survives this start's wipe of g_cmd */
+#endif
     memset(&g_journal, 0, sizeof g_journal);
     (void)journal_load(&g_journal, boot);
     memset(&rep, 0, sizeof rep);
@@ -237,6 +241,10 @@ static bool start_link(bool from_page)
     }
     memset(&g_cmd, 0, sizeof g_cmd);
     cmd_init(&g_cmd, boot, journal_current_line(&g_journal), McpMem_Floor(), plat_now_ms());
+#ifdef MCP_RADIO
+    g_cmd.radio = radio_keep;
+    cmd_radio_init(&g_cmd);
+#endif
     g_cmd.journal = &g_journal;
     cmd_fs_attach(&g_cmd, &g_fs, cfg->perm_bits); /* B0: every link start; job arena taken per job, allow_write = mcp.ini perm bit 0 */
 #ifdef MCP_TITLES
@@ -278,7 +286,11 @@ static bool start_link(bool from_page)
 #endif
     McpMain_SetState(MCP_LINK_WAIT_WIFI, 0); /* mcp_net takes the word from here */
     {
-        Result r = McpNet_Start(cfg->port);
+        #ifdef MCP_RADIO
+        Result r = McpNet_Start(cfg->port, radio_first);
+#else
+        Result r = McpNet_Start(cfg->port, 0u);
+#endif
         McpBoot_Log("net_start", (u32)r, true);
         if (R_FAILED(r))
         {

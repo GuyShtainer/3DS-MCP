@@ -59,6 +59,7 @@ typedef struct {
     int fail_disarm;         /* 3a: a service the link armed stays on */
     int park_timeout;        /* 3b: the network does not park in 3 s */
     int net_held;            /* 3c: minisoc still held after the park */
+    int hold_verdict;        /* L4: the plat never gives a verdict: the tick does not move the machine (phase and done stay as they are) */
     int selftest4;           /* a debug SELFTEST 4 holds the radio: phase SELFTEST4 while idle */
     uint8_t note[RADIO_NOTE_LEN];
     int note_present;

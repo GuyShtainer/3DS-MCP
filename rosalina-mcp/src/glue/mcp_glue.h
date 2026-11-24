@@ -40,7 +40,8 @@ typedef enum {
     MCP_LINK_INERT,          /* the self-check failed (another Luma, or an Old 3DS): no MCP services at all (PLAN 3.4) */
     MCP_LINK_SKIPPED,        /* L+Y was held in the start delay: skipped this boot (PLAN 3.3 E3); A starts it */
     MCP_LINK_PAUSED,         /* the boot marker was there: "paused after a failed start", A = try again (PLAN 3.3 E2) */
-    MCP_LINK_RELEASED        /* NET_RELEASE: mcp_net is parked until the time is up (PLAN 4.7); McpNet_ReleaseLeftMin has the minutes */
+    MCP_LINK_RELEASED,       /* NET_RELEASE: mcp_net is parked until the time is up (PLAN 4.7); McpNet_ReleaseLeftMin has the minutes */
+    MCP_LINK_RADIO_OFF      /* WO-2: the radio is off on request (NCR_RADIO); the page says when it is back */
 } McpLinkState;
 
 /* ---- mcp_main.c ---- */
@@ -138,7 +139,7 @@ int McpStream_Core(void);              /* the core mcp_enc runs on (-1 = not run
 Result McpStream_Join(s64 timeout_ns); /* pre-term: wait for mcp_enc to end */
 void McpStream_Resume(void);           /* mcp_net, when the network is back after a park or a Wi-Fi loss: the encoder may run again */
 void McpNet_ThreadMain(void);
-Result McpNet_Start(u32 port);
+Result McpNet_Start(u32 port, u32 first_reasons); /* first_reasons: netctl reasons set from the start (the radio, WO-2) */
 void McpNet_Wake(void);
 Result McpNet_Join(s64 timeout_ns);
 /* Why the network is down on purpose (netctl.h): the reason is added under plat_lock and mcp_net is woken; it closes
@@ -190,6 +191,9 @@ int McpPlat_RandomPrime(const uint8_t pool[32], int *jitter_ok); /* mcp_work, on
 void McpPlat_RandomFeed(uint32_t keys); /* the page: a button event, mixed into the fallback seed */
 bool McpPlat_Paired(void);    /* a key is stored (key.bin was read or written); the key itself never leaves mcp_plat.c */
 int McpPlat_KeyForget(void);  /* mcp_work: key.bin and its .tmp deleted, the RAM key cleared, the key generation bumped; 0 or a PLAT_E_* */
+#ifdef MCP_RADIO
+uint32_t McpPlat_RadioBoot(uint32_t boot); /* start_link: the radio note of an earlier boot; returns the netctl reasons for McpNet_Start */
+#endif
 void McpPlat_Radio(int on);   /* the SELFTEST wireless_off: nwm::EXT wireless on or off (real under MCP_SELFTEST_RADIO, else a no-op stub) */
 #ifdef MCP_SELFTEST_BOOT
 extern const char mcp_tag_selftest_boot[]; /* the boot selectors' tag (PLAN 3.5): read by McpPlat_RunSelftestGlue, selectors 1, 3 and 5 */
