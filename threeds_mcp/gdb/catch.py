@@ -620,6 +620,11 @@ class CatchSession:
         if remove_record:
             catchrecord.remove(self.console_id, self._record_dir)
         self.log.add("note", f"catch ended: {ended.why}")
+        with anyio.CancelScope(shield=True):  # S12: the stream goes with the session (an exited end used to leak it)
+            try:
+                await self.stream.aclose()
+            except Exception as exc:  # noqa: BLE001 - a failed close never turns an end into an error
+                self.log.add("note", f"closing the stream failed: {type(exc).__name__}")
         if self._scope is not None:
             self._scope.cancel()
 
@@ -633,7 +638,7 @@ class CatchSession:
         """R1.4 (c), idempotent and in S3's order: (1) mark ended, (2) fail the waiting request, (3) under the client's lock latch
         or run the resume proof, (4) record the end and remove the record once the latch is written or the app proved moved. The
         DISARM is marked owed, never sent (N4)."""
-        if self._lost_started:
+        if self._lost_started or self.ended is not None:  # an end that finished cleanly is not a loss, whatever the reader sees after it
             return
         self._lost_started = True
         was_stopped = self.state == "stopped" or self.any_z

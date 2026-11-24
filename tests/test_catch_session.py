@@ -198,3 +198,26 @@ async def test_client_kill_of_another_process_refused_without_event(isolated_env
                 await g.client.kill("other")
             assert caught.value.reason.value == "catch_live" and events == [] and rig.session.ended is None
             assert g.stub.sent("vKill") == []
+
+
+async def test_exited_end_closes_the_stream(tmp_path) -> None:
+    """S12: a process exit (W/X) ends the session and closes its stream, shielded; it used to be left open."""
+    import anyio
+
+    from tests.catch_support import catch_rig, run_session
+
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        closed: list[int] = []
+        real = rig.session.stream.aclose
+
+        async def close() -> None:
+            closed.append(1)
+            await real()
+
+        rig.session.stream.aclose = close  # type: ignore[method-assign]
+        await rig.stub.push_stop(b"W00")
+        with anyio.fail_after(3):
+            while rig.session.ended is None or not closed:
+                await anyio.sleep(0.02)
+        assert closed == [1] and rig.session.ended.why == "exited"
