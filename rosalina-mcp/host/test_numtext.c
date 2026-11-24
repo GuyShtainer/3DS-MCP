@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * numtext (WO-2 bytes C2): the shared decimal and hex writers and scanners against FROZEN copies of the per-file
- * code they replace (ini, lists, journal, page, autostart, cmd_title as of main 884da92). The oracles live only in
- * this host test: they cost no console bytes. Compared over a fixed table, every width and pad a caller uses, bad
- * input, and 20,000 random inputs.
+ * code they replace (ini, lists, journal, page, autostart, cmd_title as of main 884da92). ini, lists and cmd_title
+ * are switched; journal, page and autostart measured larger and kept inline, their oracles kept for a later switch.
+ * The oracles live only in this host test: they cost no console bytes. Compared over a fixed table, every width and
+ * pad a caller uses, bad input, and 20,000 random inputs.
  */
 #include <stdio.h>
 #include <string.h>

@@ -95,6 +95,8 @@ static void refusals(void)
     damaged("port 65536", "port = 65536\nend = 1\n");
     damaged("port 4294967297 (wraps a 32-bit parse)", "port = 4294967297\nend = 1\n");
     damaged("port with a letter", "port = 49x0\nend = 1\n");
+    damaged("port, a letter after an in-range number", "port = 4960x\nend = 1\n");
+    damaged("fps, a letter after an in-range number", "stream_fps = 3x\nend = 1\n");
     damaged("port leading zero", "port = 04960\nend = 1\n");
     damaged("port 11 digits", "port = 00000004960\nend = 1\n");
     damaged("allow_delete = Own", "allow_delete = Own\nend = 1\n");

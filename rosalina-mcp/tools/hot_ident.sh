@@ -8,6 +8,7 @@
 #   * the lane objects that carry `.gnu.lto_` sections are exactly COLD_OBJS;
 #   * every other object exists in both dirs and its `.text*`, `.rodata*` and `.data*` sections have the same bytes and the
 #     same relocations (offset, type, symbol name), and no such section appears or goes.
+# Base and lane must be built with the same STAMP_BUILD (session.o holds the build number).
 # Pure standard library (python3 reads the ELF32 files itself).
 set -eu
 [ $# -ge 2 ] || { echo "usage: hot_ident.sh BASE_OBJ_DIR LANE_OBJ_DIR [MAKEFILE_OR_LIST]" >&2; exit 2; }
@@ -22,6 +23,8 @@ base_dir, lane_dir, cold_src = sys.argv[1:4]
 def cold_list(path):
     text = open(path, encoding="utf-8").read()
     match = re.search(r"^COLD_OBJS\s*:?=\s*((?:.*\\\n)*.*)$", text, re.M)
+    if not match and path.endswith("Makefile"):
+        raise SystemExit(f"hot_ident: FAIL: {path} ends in Makefile but has no COLD_OBJS := line")
     body = match.group(1).replace("\\\n", " ") if match else text
     return {w for w in body.split() if w.endswith(".o")}
 

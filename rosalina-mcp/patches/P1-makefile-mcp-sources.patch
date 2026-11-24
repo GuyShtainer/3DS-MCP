@@ -35,7 +35,7 @@ index e923bca..41940e0 100644
  
 +# Rosalina-MCP (WO-2 bytes, C1b): the link carries the compile's flags (warnings and -Werror, so an LTO type mismatch fails the
 +# link; the code flags) plus LTO in one partition, so stack_sum reads one ltrans .ci. Not the section flags: with them the
-+# release .code is 236 B larger (measured: -ffunction-sections 36 B, -fdata-sections 260 B), and LTO already drops what nothing uses.
++# release .code is 236 B larger (measured: -ffunction-sections 36 B, -fdata-sections 260 B). Without them the ltrans object is one .text/.rodata/.data/.bss input section, so --gc-sections does not look inside the cold code; LTO's own symbol resolution drops what no object uses.
 +LDFLAGS	+=	$(filter-out -ffunction-sections -fdata-sections,$(CFLAGS)) -flto -flto-partition=one
 +
  LIBS	:=	-lctru -lm
