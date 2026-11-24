@@ -51,6 +51,17 @@ def plan_reasons(text: str | None = None) -> set[str]:
     return found
 
 
+def plan_kinds(text: str | None = None) -> dict[str, set[str]]:
+    """Reason value -> the result kinds (REFUSED, FAILED, UNKNOWN) its Kind cell in §2.0's table names."""
+    text = PLAN.read_text(encoding="utf-8") if text is None else text
+    found: dict[str, set[str]] = {}
+    for cells in table_rows(section(text, "### 2.0 ")):
+        match = re.fullmatch(r"`([a-z][a-z0-9_]*)`", cells[0])
+        if match and len(cells) >= 4:
+            found[match.group(1)] = set(re.findall(r"REFUSED|FAILED|UNKNOWN", cells[1]))
+    return found
+
+
 @dataclass(frozen=True)
 class Row:
     """One row of §5.4's tool table."""

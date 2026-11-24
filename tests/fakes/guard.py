@@ -33,6 +33,8 @@ class FakeGuard:
         self.hello_binds = True             # does a hello bind this client?
         self.latch_calls: list[str] = []
         self.pending: list[str] = []
+        self.latch_ids: list[str] = []
+        self.pending_ids: list[str] = []
         self.confirm_answer = True
         self.confirms: list[tuple[str, str]] = []
         self.fail_next = 0                  # probe_fakes: `fail_next`
@@ -108,14 +110,16 @@ class FakeGuard:
         self.confirms.append((question, tool))
         return ConfirmResult(self.confirm_answer, "" if self.confirm_answer else "no")
 
-    async def latch(self, reason: str) -> bool:
+    async def latch(self, console_id: str, reason: str) -> bool:
         self.log.append("latch")
         self.latch_calls.append(reason)
+        self.latch_ids.append(console_id)
         if not self.reachable:
             return False
         self.latch_reason = reason
         return True
 
-    def latch_pending(self, reason: str) -> None:
+    def latch_pending(self, console_id: str, reason: str) -> None:
         self.log.append("latch_pending")
         self.pending.append(reason)
+        self.pending_ids.append(console_id)

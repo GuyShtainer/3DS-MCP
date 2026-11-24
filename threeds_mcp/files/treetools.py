@@ -33,6 +33,7 @@ from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, render
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -81,7 +82,10 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         return link_files.wall(op, path, None, grants)
 
     def latch(reason: str) -> None:
-        (on_unknown or console.guard.latch_pending)(reason)
+        if on_unknown is not None:
+            on_unknown(reason)
+        else:
+            console.guard.latch_pending(ONE_CONSOLE_ID, reason)
 
     async def n3ds_tree_put(session: GateSession, local: str, path: str, hash_list: str = "") -> ToolResult:
         """Copy a host folder to a folder on the SD card as a background job, over the link (needs the pairing and a granted

@@ -25,7 +25,7 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", 
               "n3ds_hash", "n3ds_crash_list", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
               "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete",
               "n3ds_3dsx_run"}  # n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
-LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect"}  # not gated: no transcript line
+LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff"}  # not gated: no transcript line
 
 
 async def accept_testapp(rig, name: str = "testapp") -> None:
@@ -149,6 +149,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         text = await rig.call("n3ds_run_end", verdict="UNPROVEN", note="e2e")
         assert text.startswith("OK"), text
         assert (await rig.call("n3ds_release")).startswith("OK")
+        text = await rig.call("n3ds_run_diff", run_a="nosuch-a", run_b="nosuch-b")  # the float | None signature over stdio
+        assert text.startswith("REFUSED bad_argument"), text
         listed = {tool.name for tool in (await rig.session.list_tools()).tools}
         await rig.ir.quiet(0.6)
         packets = rig.ir.snapshot()

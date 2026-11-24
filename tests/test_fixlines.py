@@ -9,7 +9,7 @@ a fixture, since S0 itself adds no reason).
 
 from __future__ import annotations
 
-from tests.kitplan import plan_reasons
+from tests.kitplan import plan_kinds, plan_reasons
 from threeds_mcp.server import fixlines
 from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS
 from threeds_mcp.server.results import Reason, ResultClass, failed, refused, unknown
@@ -51,7 +51,9 @@ def declared_reasons() -> set[str]:
     declared: set[str] = set()
     for spec in wired(selection_for("all"))._specs.values():  # noqa: SLF001
         declared |= {r.value for r in spec.reasons}
-    return declared
+    from threeds_mcp.server.fixlines import UNDECLARED_UNTIL_K1B  # K1-A: the session raises these; K1-B's tools declare them
+
+    return declared | {r.value for r in UNDECLARED_UNTIL_K1B}
 
 
 def test_pre_kit_set_is_todays_enum_and_frozen():
@@ -76,8 +78,25 @@ def test_kit_reasons_match_plan():
 def test_every_kit_reason_has_fix_line():
     missing = kit_reasons() - {r.value for r in FIX_LINES}
     assert not missing, sorted(missing)
-    for reason, line in FIX_LINES.items():
+    for reason, (line, _kinds) in FIX_LINES.items():
         assert "\n" not in line and len(line) <= MAX_LINE_CHARS and line.endswith("."), (reason, line)
+
+
+def test_every_line_is_for_the_kinds_the_plan_table_names():
+    """S5: a line is appended only for the kinds §2.0's Kind column gives the reason (UNKNOWN rows included)."""
+    kinds = plan_kinds()
+    for reason, (_line, carried) in FIX_LINES.items():
+        assert {k.value for k in carried} == kinds[reason.value], reason
+
+
+def test_an_unknown_reason_shows_its_fix_line():
+    text = unknown(Reason.CATCH_LOST_STOPPED, "the debugger connection was lost").text
+    assert text.endswith("press A to save the crash file, then clear the latch.")
+    assert unknown(Reason.CATCH_LOST_STOPPED, text).text == text  # not twice
+    assert refused(Reason.CATCH_LOST_STOPPED, "x").text == "x"  # not a REFUSED line
+    assert failed(Reason.CATCH_LIVE, "x").text == "x"  # not a FAILED line
+    assert failed(Reason.CATCH_LOST, "x").text.endswith("start a new catch run.")
+    assert unknown(Reason.CATCH_LOST, "x").text.endswith("start a new catch run.")
 
 
 def test_kit_reasons_declared():
@@ -88,7 +107,7 @@ def test_the_checks_fail_on_a_reason_added_without_its_parts():
     """S0 adds no reason itself, so a fixture shows what the checks find the day a lane adds a member and nothing else."""
     found = problems({"mac_busy"}, set(), {}, set())
     assert len(found) == 3 and "mac_busy: no row" in found[0] and "no fix line" in found[1] and "no tool" in found[2]
-    assert problems({"mac_busy"}, {"mac_busy"}, {Reason.BUSY: "x."}, {"mac_busy"}) == ["mac_busy: no fix line"]
+    assert problems({"mac_busy"}, {"mac_busy"}, {Reason.BUSY: ("x.", frozenset())}, {"mac_busy"}) == ["mac_busy: no fix line"]
     assert problems(set(), set(), {}, set()) == []
 
 
@@ -142,12 +161,25 @@ def test_the_plan_table_lists_every_planned_reason():
 
 def test_refused_and_failed_append_the_fix_line(monkeypatch):
     lines = dict(FIX_LINES)
-    lines[Reason.NOT_BUILT] = "Build it first."
+    lines[Reason.NOT_BUILT] = ("Build it first.", frozenset({ResultClass.REFUSED, ResultClass.FAILED}))
     monkeypatch.setattr(fixlines, "FIX_LINES", lines)
     assert refused(Reason.NOT_BUILT, "no tool").text == "no tool Build it first."
     assert refused(Reason.NOT_BUILT).text == "Build it first."
     assert failed(Reason.NOT_BUILT, "bad").text == "bad Build it first."
     assert refused(Reason.NOT_BUILT, "x Build it first.").text == "x Build it first."  # not appended twice
     assert refused(Reason.BUSY, "x").text == "x"  # a reason with no line is unchanged
-    assert unknown(Reason.NOT_BUILT, "u").text == "u"  # only refused() and failed() append
+    assert unknown(Reason.NOT_BUILT, "u").text == "u"  # a kind the line is not for gets none
     assert refused(Reason.NOT_BUILT, "t").cls is ResultClass.REFUSED
+
+
+def test_undeclared_until_k1b_is_the_ten_k1_reasons_by_name():
+    """S11: the exemption lists the K1 reasons, not every FIX_LINES key; a reason another lane adds must still be declared by a tool."""
+    import inspect
+
+    from threeds_mcp.server import fixlines
+
+    assert {r.value for r in fixlines.UNDECLARED_UNTIL_K1B} == {
+        "catch_live", "catch_stopped", "catch_lost_stopped", "catch_lost", "catch_unready", "catch_fence", "catch_packet",
+        "catch_attach_old", "catch_wireless_off", "not_caught",
+    }  # fmt: skip
+    assert "frozenset(FIX_LINES)" not in inspect.getsource(fixlines)

@@ -18,6 +18,7 @@ from typing import Any
 import anyio
 
 from threeds_mcp.gdb.client import GdbClient, GdbError, HaltExpired
+from threeds_mcp.gdb.proof import G_FRAME_GAP_S, RESUME_PROOF_LIMIT_S, frame_frozen_reason
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
 from threeds_mcp.server.facade import ClockSample, Console, Manifest
 from threeds_mcp.server.gate import GateSession
@@ -33,8 +34,6 @@ PEEK_BYTES_CAP = 256  # an untyped / `bytes` symbol shows its first 256 bytes on
 _PEEK_FMT = {"u8": "<B", "u16": "<H", "u32": "<I", "u64": "<Q", "i8": "<b", "i16": "<h", "i32": "<i", "i64": "<q", "f32": "<f"}
 PEEK_CHAR_MAX = 4096  # one name stays one read chunk (MAX_READ_BYTES): the budget counts one read a name
 _PEEK_CHAR = re.compile(r"char\[([1-9][0-9]{0,3})\]")
-G_FRAME_GAP_S = 0.1  # the resume proof: two frame-counter reads this far apart (PLAN 3.7's g_frame rule)
-RESUME_PROOF_LIMIT_S = 10.0  # the proof runs shielded (it may outlive the tool's deadline) but never longer than this
 
 
 LINK_STEP_S = 40.0  # the time the link's ARM or DISARM and the title-list read add to a launch or a kill
@@ -91,26 +90,10 @@ def decode_typed(kind: str, raw: bytes) -> Any:
     return raw.hex()
 
 
-async def _frame_frozen_reason(client: GdbClient, target: str) -> str:
-    """Empty when ``target``'s frame counter advances across two reads; else why it is not proven running."""
-    try:
-        symbol = client.resolve_target(target).frame_symbol
-        if not symbol:
-            return f"{target} has no frame counter in its manifest"
-        first = await client.read(target, symbol, 4)
-        await anyio.sleep(G_FRAME_GAP_S)
-        second = await client.read(target, symbol, 4)
-    except (Refused, Unknown, GdbError, OSError, TimeoutError) as exc:
-        return f"its frame counter could not be read ({type(exc).__name__}: {exc})"
-    if first == second:
-        return f"{symbol} did not advance"
-    return ""
-
-
 async def _after_halt_expiry(session: GateSession, client: GdbClient, target: str, exc: HaltExpired) -> ToolResult:
     """FAILED deadline when the frame counter proves ``target`` runs again, else raise ``Unknown`` (the gate latches)."""
     async with session.shielded(RESUME_PROOF_LIMIT_S) as bound:
-        why = await _frame_frozen_reason(client, target)
+        why = await frame_frozen_reason(client, target, G_FRAME_GAP_S)
     if bound.cancelled_caught:
         why = f"the resume proof took longer than {RESUME_PROOF_LIMIT_S:.0f} s"
     if why:

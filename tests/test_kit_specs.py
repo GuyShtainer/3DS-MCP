@@ -26,6 +26,7 @@ MERGED_STEPS: frozenset[str] = frozenset(
     [
         "K2",
         "K4a",
+        "K8",
     ]
 )
 

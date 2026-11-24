@@ -66,6 +66,7 @@ from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
@@ -108,6 +109,39 @@ class Wiring:
         gate.radio = self.radio  # WO-3: a console tool meets the record of a Wi-Fi off the Mac asked for
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
+        if self.client is not None:
+            self._configure_catch(gate)
+
+    def _configure_catch(self, gate: Any) -> None:
+        """Give the client what a catch run needs (KIT-PLAN R1.4): the durable latch, the lock's touch and the link-loss hook."""
+        from threeds_mcp.gdb.client import CatchDeps  # noqa: PLC0415 - gdb imports nothing of the gate; the wiring joins them
+
+        client, watch = self.client, self.link
+
+        def hooks(session: Any) -> list[Callable[[], None]]:
+            return [watch.subscribe(session.on_link_lost)]
+
+        client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(_cid, reason, text),
+                                         console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks,
+                                         record_dir=gate.directory))  # fmt: skip
+        gate.set_catch_probe(lambda: (live := client.catch_session) is not None and live.ended is None)  # R1.5: the lock is kept while a session is live
+
+    def start_catch(self, spawn: Callable[..., object]) -> None:
+        """The server's task group is open: catch runs may start (before this a catch is REFUSED ``catch_unready``)."""
+        if self.client is not None:
+            self.client.set_spawn(spawn)
+
+    async def shutdown_catch(self) -> None:
+        """Server exit, first of all (R1.10): a stopped session latches ``catch_lost_stopped``, a running one is detached. Then
+        no new catch can start."""
+        if self.client is None:
+            return
+        session = self.client.catch_session
+        try:
+            if session is not None:
+                await session.shutdown()
+        finally:
+            self.client.set_spawn(None)
 
     def job_latched(self) -> str | None:
         """The latch reason as the folder-copy job reads it before each change; with no gate bound it fails closed."""
@@ -116,7 +150,7 @@ class Wiring:
     def job_latch(self, reason: str) -> None:
         """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
         if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
-            self.console.guard.latch_pending(reason)
+            self.console.guard.latch_pending(ONE_CONSOLE_ID, reason)
             return
         self._gates[0].latch_from_thread(reason)
 

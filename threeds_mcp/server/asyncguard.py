@@ -20,7 +20,7 @@ from threeds_mcp.config import guard_socket_path
 from threeds_mcp.guardclient import CONNECT_TIMEOUT_S, REPLY_SLACK_S
 from threeds_mcp.script import SCRIPT_MAX_MS, Step, script_to_json
 from threeds_mcp.server.facade import ConfirmResult, GuardStatus, PlayOutcome
-from threeds_mcp.server.latchfiles import write_pending
+from threeds_mcp.server.latchfiles import check_console_id, write_pending
 
 STATUS_TIMEOUT_S = CONNECT_TIMEOUT_S * 3
 MAX_REPLY_BYTES = 1 << 20
@@ -192,21 +192,22 @@ class AsyncGuard:
             return ConfirmResult(True)
         return ConfirmResult(False, str(reply.get("error") or "no"))
 
-    async def latch(self, reason: str) -> bool:
-        """Ask the guard to latch; True only when it also wrote ``latch.json`` (``persisted``).
+    async def latch(self, console_id: str, reason: str) -> bool:
+        """Ask the guard to latch ``console_id``; True only when it also wrote ``latch.json`` (``persisted``).
 
         ``ok`` with ``persisted: false`` is False: the latch lives in the guard's memory only, so
         the caller must write ``latch-pending`` too (the gate does, on any False).
         """
+        check_console_id(console_id)  # with one slot the wire is unchanged: no id goes to the guard
         try:
             reply = await self._exchange({"op": "latch", "reason": reason}, STATUS_TIMEOUT_S)
             return reply.get("ok") is True and reply.get("persisted") is True
         except OSError:
             return False
 
-    def latch_pending(self, reason: str) -> None:
-        """Write the server-side ``latch-pending`` record."""
-        write_pending(reason)
+    def latch_pending(self, console_id: str, reason: str) -> None:
+        """Write the server-side ``latch-pending`` record for ``console_id``."""
+        write_pending(reason, console_id=check_console_id(console_id))
 
     async def aclose(self) -> None:
         """Close the hello connection (unbinds this server at the guard)."""

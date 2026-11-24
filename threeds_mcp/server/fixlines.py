@@ -1,8 +1,11 @@
 """One fix line per kit reason (KIT-PLAN R11).
 
-``FIX_LINES`` maps a ``Reason`` to one line saying what to do. ``results.refused()`` and ``failed()`` append the line
-when the reason has one and the text does not already end with it. A lane that adds a kit reason adds its member to
-``Reason`` and its line here, in the same commit, and a row to the reason table of KIT-PLAN §2.0 (append-only).
+``FIX_LINES`` maps a ``Reason`` to ``(line, kinds)``: one line saying what to do, and the result kinds that carry it (the
+Kind column of KIT-PLAN section 2.0's table). ``results.refused()``, ``failed()`` and ``unknown()`` append the line when
+their own kind is in ``kinds`` and the text does not already end with it. The UNKNOWN rows need it most (review S5 of
+``reviews/KIT-S0-ASBUILT.md``: "press A to save the crash file, then clear the latch"), but a kind not in ``kinds`` never
+gets the line, since "nothing was sent" would be false on an UNKNOWN. A lane that adds a kit reason adds its member to
+``Reason`` and its line here, in the same commit, and a row to the reason table of section 2.0 (append-only).
 K16 later fills the lines for every reason that predates the kit.
 """
 
@@ -10,26 +13,76 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from threeds_mcp.server.results import Reason
+from threeds_mcp.server.results import Reason, ResultClass
 
 MAX_LINE_CHARS = 160
 
-FIX_LINES: Mapping[Reason, str] = {
+R, F, U = ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN
+
+FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
+    # K1 (catch runs)
+    Reason.CATCH_LIVE: ("End the catch with n3ds_catch_end, then ask again.", frozenset({R})),
+    Reason.CATCH_STOPPED: (
+        "The caught app is stopped on a fault; read it (n3ds_catch_log), then end it with n3ds_catch_end(kill_if_stopped=true).",
+        frozenset({R}),
+    ),
+    Reason.CATCH_LOST_STOPPED: (
+        "The console may be at Luma's crash screen; press A to save the crash file, then clear the latch.",
+        frozenset({U}),
+    ),
+    Reason.CATCH_LOST: (
+        "The debugger connection dropped; if UNKNOWN, look at the console (n3ds_shot), clear the latch, then start a new catch run.",
+        frozenset({F, U}),
+    ),
+    Reason.CATCH_UNREADY: ("The server is still starting; ask again in a moment.", frozenset({R})),
+    Reason.CATCH_FENCE: (
+        "That read is outside what a catch run may read (KIT-PLAN R2); read a stopped thread's stack or a named global.",
+        frozenset({R}),
+    ),
+    Reason.CATCH_PACKET: ("The catch connection never sends memory or register writes; nothing was sent.", frozenset({R})),
+    Reason.CATCH_ATTACH_OLD: (
+        "That process was running before our own start action; start it again with n3ds_catch_attach.",
+        frozenset({R}),
+    ),
+    Reason.CATCH_WIRELESS_OFF: (
+        "Crash catch is off while wireless is off; launch without catch, or wait for the radio.",
+        frozenset({R}),
+    ),
+    Reason.NOT_CAUGHT: ("No catch run is live; start one with n3ds_launch(catch=true).", frozenset({R})),
     # K4a
-    Reason.C10_UNTRACKED: "Build it from a clean, committed tree of a manifest project (build-record.json), then send.",
-    Reason.C10_SCAN_HIT: "Guy must say yes at the guard window to send it.",
-    Reason.NETLOADER_ABSENT: "Open the Homebrew Menu's network loader (press Y) and use route=\"3dslink\".",
-    Reason.PROBE_WRITE_RACE: "another request took this id; send the request again.",
+    Reason.C10_UNTRACKED: ("Build it from a clean, committed tree of a manifest project (build-record.json), then send.", frozenset({R})),
+    Reason.C10_SCAN_HIT: ("Guy must say yes at the guard window to send it.", frozenset({R})),
+    Reason.NETLOADER_ABSENT: ("Open the Homebrew Menu's network loader (press Y) and use route=\"3dslink\".", frozenset({F})),
+    Reason.PROBE_WRITE_RACE: ("another request took this id; send the request again.", frozenset({F})),
     # K2
-    Reason.CRASH_UNDECODABLE: "the crash file is not one this decoder knows; it is kept raw in the run folder when a run is open.",
-    Reason.ELF_MISMATCH: "no ELF with this build id; build the app again and accept its manifest.",
-    Reason.ELF_TOO_BIG: "that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.",
+    Reason.CRASH_UNDECODABLE: (
+        "the crash file is not one this decoder knows; it is kept raw in the run folder when a run is open.",
+        frozenset({F}),
+    ),
+    Reason.ELF_MISMATCH: ("no ELF with this build id; build the app again and accept its manifest.", frozenset({R})),
+    Reason.ELF_TOO_BIG: ("that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.", frozenset({R})),
+    # K8
+    Reason.RUN_INCOMPARABLE: ("Run both again with this server (it writes results.json when a run ends), then diff.", frozenset({R})),
 }
 
 
-def with_fix_line(reason: Reason, text: str) -> str:
-    """Return ``text`` with the reason's fix line appended (unchanged when there is none or it already ends so)."""
-    line = FIX_LINES.get(reason)
-    if not line or text.endswith(line):
+# The ten K1 reasons the catch session (K1-A) raises before any tool declares them: K1-B's tools put each in a ``ToolSpec.reasons`` and this
+# set is then deleted (``test_fixlines.declared_reasons`` reads it only until then).
+UNDECLARED_UNTIL_K1B: frozenset[Reason] = frozenset(
+    {
+        Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.CATCH_LOST_STOPPED, Reason.CATCH_LOST, Reason.CATCH_UNREADY,
+        Reason.CATCH_FENCE, Reason.CATCH_PACKET, Reason.CATCH_ATTACH_OLD, Reason.CATCH_WIRELESS_OFF, Reason.NOT_CAUGHT,
+    }
+)  # the ten K1 reasons by name (S11): never every FIX_LINES key, or a later lane's reason would be exempt too  # fmt: skip
+
+
+def with_fix_line(reason: Reason, text: str, kind: ResultClass) -> str:
+    """Return ``text`` with the reason's fix line appended (unchanged when there is none, it is not for ``kind``, or the text
+    already ends with it)."""
+    entry = FIX_LINES.get(reason)
+    if entry is None or kind not in entry[1]:
+        return text
+    line = entry[0]
+    if text.endswith(line):
         return text
     return f"{text} {line}" if text else line

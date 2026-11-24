@@ -261,7 +261,7 @@ async def test_P8_a_latch_the_guard_could_not_persist_makes_the_gate_write_latch
     guard = h.rig.guard
     guard.hang = anyio.Event()
 
-    async def not_persisted(reason: str) -> bool:
+    async def not_persisted(console_id: str, reason: str) -> bool:
         guard.latch_calls.append(reason)
         return False
 
@@ -277,4 +277,4 @@ async def test_P8_asyncguard_latch_is_true_only_for_ok_and_persisted(udp_receive
     from threeds_mcp.server.asyncguard import AsyncGuard
 
     with LiveGuard(udp_receiver, guard_socket_path()):
-        assert await AsyncGuard().latch("durable") is True
+        assert await AsyncGuard().latch("n1", "durable") is True

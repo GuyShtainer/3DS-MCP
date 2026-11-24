@@ -812,3 +812,62 @@ async def test_n5_the_lost_reply_one_try_unknown_says_what_to_arm_again(rig):
     r = rig(FakeRadio(lose=True, never_back=True, pre={"input_arm": 2}))
     text = await r.text("n3ds_wireless_off", seconds=10, wait=False)
     assert "no_return" in text and "n3ds_arm" in text, text
+
+
+# ---- R7 (K1-A's no-raw-bytes rule): no reply of this tool holds a long hex run or the op id ---------------------------------------------
+async def _r7_ok_wait(rig, monkeypatch):
+    radio = FakeRadio()
+    r = rig(radio)
+    return radio, await r.text("n3ds_wireless_off", seconds=10)
+
+
+async def _r7_ok_no_wait(rig, monkeypatch):
+    radio = FakeRadio()
+    r = rig(radio)
+    return radio, await r.text("n3ds_wireless_off", seconds=10, wait=False)
+
+
+async def _r7_cut_by_reboot(rig, monkeypatch):
+    radio = FakeRadio(boot_after=6, end=5, stops=6, op_state=0)
+    r = rig(radio)
+    return radio, await r.text("n3ds_wireless_off", seconds=10)
+
+
+async def _r7_no_record(rig, monkeypatch):
+    monkeypatch.setattr(radiorecord, "write_record", failing_write)
+    radio = FakeRadio(lose=True, never_back=True)
+    r = rig(radio)
+    return radio, await r.text("n3ds_wireless_off", seconds=100, wait=False)
+
+
+async def _r7_latch_set(rig, monkeypatch):
+    radio = FakeRadio(op_state=5, off_real=0.0)
+    r = rig(radio, wall=lambda: time.time() + 30)
+    await r.text("n3ds_wireless_off", seconds=10, wait=False)
+    return radio, await r.text("n3ds_preflight")
+
+
+async def _r7_status_section(rig, monkeypatch):
+    radio = FakeRadio(off_real=0.0)
+    r = rig(radio, wall=lambda: time.time() + 30)
+    await r.text("n3ds_wireless_off", seconds=10, wait=False)
+    return radio, json.dumps(await r.gate.radio.status_section())  # the radio part of n3ds_status (the rest holds an unrelated digest)
+
+
+@pytest.mark.parametrize("scenario", [_r7_ok_wait, _r7_ok_no_wait, _r7_cut_by_reboot, _r7_no_record, _r7_latch_set, _r7_status_section])
+async def test_r7_no_reply_of_the_tool_carries_raw_bytes_or_the_op_id(rig, monkeypatch, scenario):
+    from threeds_mcp.gdb.rawbytes import check_no_raw_bytes  # noqa: PLC0415
+
+    radio, text = await scenario(rig, monkeypatch)
+    assert radio.seen_op is not None  # a frame went out, so there was an op id to leak
+    check_no_raw_bytes(text)  # the reply's text carries its data as JSON, so this covers both
+    assert radio.seen_op.hex() not in text.lower() and radio.seen_op.hex(" ") not in text.lower(), text
+
+
+async def test_n6_the_settle_read_reaches_the_status_observers(rig):
+    r = rig(FakeRadio(off_real=0.0))
+    seen = []
+    with r.factory(link.LinkTarget("127.0.0.1", KEY, r.console.port)) as lk:
+        lk.add_status_observer(seen.append)
+        got = lk.radio_ask(bytes(16), 5, 10.0)
+    assert got.kind is link.ResultKind.OK and len(seen) == 1

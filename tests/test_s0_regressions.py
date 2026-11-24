@@ -52,7 +52,7 @@ async def test_f02_latch_survives_a_failed_pending_write(isolated_env):
     h = build()
     guard = h.rig.guard
 
-    def cannot_write(reason):
+    def cannot_write(console_id, reason):
         raise OSError(28, "No space left on device")
 
     guard.latch_pending = cannot_write  # type: ignore[method-assign]

@@ -78,9 +78,19 @@ class FakeRspStub:
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
         self.memory: dict[int, bytes] = {}
         self.stall_m = False
+        self.hg_reply: bytes | None = None  # the answer to Hg/Hc (None: OK)
+        self.short_reads = False  # a read that runs past the end of its memory block answers the bytes that exist (Luma mem.c:166-187)
         self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
         self.frame_ticks = False  # every read of the g_frame word (0x100000) advances it by one
         self.crash_reply: bytes | None = None
+        self.interrupt_reply: bytes | None = None  # the stop reply to a bare \x03 (None: T02 with the held thread; KIT-PLAN K1 fakes)
+        self.thread_ids = ["p%x.%x"]  # qfThreadInfo answers these ("%x" filled with the held pid); a catch run collects them
+        self.thread_pages: list[bytes] = []  # extra "m<ids>" pages qsThreadInfo answers, in order, then "l" (N4)
+        self._pages_left: list[bytes] = []
+        self.regs_hex = (b"00000000" * 13) + (0x200000).to_bytes(4, "little").hex().encode() + b"00000000" * 2 + b"10000060"  # g reply
+        self.inject_before: dict[str, list[bytes]] = {}  # payload head -> raw frames sent BEFORE its answer (an O or F in between)
+        self.received: list[str] = []  # the same packets, less cut (60 characters)
+        self.received_heads: list[str] = []  # every packet head the stub got (R2.5's "all sent packets are allowed" test)
         self.vrun_reply: bytes | None = None  # None: a T05 naming the new process (debug.c:335, thread.c:105)
         self.log: list[str] = []
         self.events: list[tuple[str, float]] = []
@@ -123,6 +133,25 @@ class FakeRspStub:
         """Send an unsolicited stop reply to the newest connection (a continued process that crashed)."""
         await self._streams[-1].send(frame(reply))
 
+    async def push_output(self, text: str) -> None:
+        """Send an ``O<hex>`` console-output packet to the newest connection (Luma's debug-string sender, net.c:370)."""
+        await self._streams[-1].send(frame(b"O" + text.encode().hex().encode()))
+
+    async def push_hio(self, func: str, *args: str) -> None:
+        """Send an ``F<func>,<arg>,...`` file-I/O request (Luma hio.c:37-62); the client's reply lands in ``log`` as ``F...``."""
+        await self._streams[-1].send(frame(("F" + ",".join([func, *args])).encode()))
+
+    async def push_fault(self, signal: int = 0x0B, *, pc: int = 0x100010, sp: int = 0x200000, pid: int = 0) -> None:
+        """Send a fault stop reply in Luma's shape (debug.c:335-359): ``T<sig>thread:p<pid>.<tid>;core:0;`` and the registers."""
+        pid = pid or (self.attached.pid if self.attached else 1)
+        word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731 - Luma prints the byte-swapped word
+        regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(pc)};19:{word(0x60000010)};"
+        await self._streams[-1].send(frame(f"T{signal:02x}thread:p{pid:x}.{pid:x};core:0;{regs}".encode()))
+
+    async def drop_socket(self) -> None:
+        """Close every client connection now (a Wi-Fi drop looks like this)."""
+        await self.drop_connections()
+
     def event(self, what: str) -> None:
         self.events.append((what, anyio.current_time()))
 
@@ -161,7 +190,10 @@ class FakeRspStub:
                         tasks.cancel_scope.cancel()
 
                 tasks.start_soon(reader)
-                await self._serve(stream, queue_out)
+                try:
+                    await self._serve(stream, queue_out)
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    pass  # the client closed while the stub was answering (a session's teardown races the last ack)
         finally:
             if self.attached is not None and self._attached_by is stream:
                 self.attached = None
@@ -192,6 +224,13 @@ class FakeRspStub:
                 if not has_loop:
                     await self._acquire()
                     has_loop = True
+                if buf[:1] == b"\x03":  # a break byte: Luma answers with the stop reply of the debugger break (debug.c:582-619)
+                    buf = buf[1:]
+                    self.received_heads.append("\x03")
+                    self.event("interrupt")
+                    held_pid = held.pid if held is not None else 1
+                    await stream.send(frame(self.interrupt_reply or b"T02thread:p%x.%x;" % (held_pid, held_pid)))
+                    continue
                 if buf[:1] == b"+":  # net.c:194-213
                     if noack:
                         return  # net.c:197-198
@@ -213,6 +252,10 @@ class FakeRspStub:
                 self.loop.release()
                 has_loop = False
                 self.log.append(payload.decode(errors="replace")[:60])
+                self.received_heads.append(payload.decode(errors="replace")[:6])
+                self.received.append(payload.decode(errors="replace")[:60])
+                for raw in self.inject_before.pop(payload.decode(errors="replace")[:1], []):
+                    await stream.send(raw)
                 if payload == b"QStartNoAckMode":
                     self.loop.noack_sent[ctx] = True
                     await stream.send(frame(b"OK"))
@@ -294,6 +337,16 @@ class FakeRspStub:
             self.attached = None
             self.event("kill")
             return b"OK", None
+        if payload == b"qfThreadInfo":
+            pid = held.pid if held is not None else 1
+            self._pages_left = list(self.thread_pages)
+            return b"m" + ",".join(t % (pid, pid) if "%" in t else t for t in self.thread_ids).encode(), held
+        if payload == b"qsThreadInfo":
+            return (self._pages_left.pop(0) if self._pages_left else b"l"), held
+        if payload.startswith((b"Hg", b"Hc")):
+            return self.hg_reply or b"OK", held
+        if payload == b"g":
+            return self.regs_hex, held
         if payload.startswith((b"m", b"M", b"X")) and self.attached is None:
             return b"E0e", held  # gdb.c:156-157 a detach clears ctx->debug; mem.c:179-181 no handle -> E0e (EFAULT) (R4-B1)
         if payload.startswith(b"m"):
@@ -341,6 +394,8 @@ class FakeRspStub:
         for start, blob in self.memory.items():
             if start <= address and address + length <= start + len(blob):
                 return blob[address - start : address - start + length].hex().encode()
+            if self.short_reads and start <= address < start + len(blob):
+                return blob[address - start :].hex().encode()
         return b"E14"
 
 
