@@ -437,5 +437,8 @@ def test_testapp_prints_getters_and_uses_tick_timers():  # S4 (source pin: no de
                  "CFGU_SecureInfoGetRegion", "osGet3DSliderState", "time(NULL)"):
         assert call in kit, call
     assert "kit_getters_line(now)" in kit and "g_getters_line" in kit and "+ 1000u" in kit
+    # the slider is static inline in libctru: only mcpprobe_get_3d_slider sees the override (found by the PC build review)
+    line = kit.split("static void kit_getters_line", 1)[1].split("\n}\n", 1)[0]
+    assert "mcpprobe_get_3d_slider()" in line and "(double)osGet3DSliderState()" not in line
     writer = main.split("static void writer_main", 1)[1].split("\n}\n", 1)[0]
     assert "osGetTime" not in writer and "writer_now_ms" in writer

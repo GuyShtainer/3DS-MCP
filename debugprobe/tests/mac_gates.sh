@@ -70,6 +70,14 @@ n=$(count_in mcpprobe_ring_snapshot "$OUT/mcpprobe_ring.o")
 say "mcpprobe_ring_snapshot: $n barrier(s)"
 [ "$n" -ge 3 ] || bad "mcpprobe_ring_snapshot should hold at least 3 barriers (h1 acquire, the fence, h2 acquire)"
 
+say "== the override seqlock fences (S2): a barrier after the odd write and before the even one, one per acquire on the reader"
+for pair in "mcpprobe_ovr_apply:2" "mcpprobe_ovr_clear:3" "snap:2"; do
+	fn=${pair%%:*}; want=${pair##*:}
+	n=$(count_in "$fn" "$OUT/mcpprobe_override.o")
+	say "$fn: $n barrier(s)"
+	[ "$n" -ge "$want" ] || bad "$fn should hold at least $want barriers (the S2 fences)"
+done
+
 say "== the mailbox symbol: an object in .bss, 8-byte aligned"
 "$CC" -std=gnu17 $ARCH -O2 -D__3DS__ -DTHREEDS_MCP_PROBE -I"$LIBCTRU_INC" -I"$DP/include" -I"$DP/core" -I"$DP/ctr" -c "$DP/ctr/mcpprobe_ctr.c" -o "$OUT/ctr.o"
 addr=$("$NM" -S "$OUT/ctr.o" | grep -E ' [bB] mcpprobe_mailbox$' | awk '{print $1}')

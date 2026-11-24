@@ -344,6 +344,7 @@ static void kit_getters_line(uint64_t now) {
 	accelVector a = {0, 0, 0};
 	angularRate g = {0, 0, 0};
 	u8 vol = 0, lang = 0, reg = 0;
+	float s3d;
 	FILE *fp;
 	if (now < g_getters_next_ms) {
 		return;
@@ -354,8 +355,13 @@ static void kit_getters_line(uint64_t now) {
 	(void)HIDUSER_GetSoundVolume(&vol);
 	(void)CFGU_GetSystemLanguage(&lang);
 	(void)CFGU_SecureInfoGetRegion(&reg);
+#ifdef THREEDS_MCP_PROBE
+	s3d = mcpprobe_get_3d_slider();   // osGet3DSliderState is static inline: only this accessor sees the override
+#else
+	s3d = osGet3DSliderState();
+#endif
 	snprintf(g_getters_line, sizeof(g_getters_line), "get a=%d,%d,%d g=%d,%d,%d s3d=%.2f v=%u l=%u r=%u t=%lu",
-	         a.x, a.y, a.z, g.x, g.y, g.z, (double)osGet3DSliderState(), (unsigned)vol, (unsigned)lang,
+	         a.x, a.y, a.z, g.x, g.y, g.z, (double)s3d, (unsigned)vol, (unsigned)lang,
 	         (unsigned)reg, (unsigned long)time(NULL));
 	fp = fopen(KIT_LOG, "ab");
 	if (fp != NULL) {
