@@ -58,12 +58,12 @@ async def test_thirty_ms_added_fails_and_fifteen_passes(tmp_path):
 async def test_a_drift_of_400_ppm_is_fitted_not_averaged_in(tmp_path):
     report, _, _ = await scenario(tmp_path, edges={"drift_ppm": 400.0})
     assert report.kind == "OK" and abs(report.added_ms) <= 3.0, report
-    assert abs(report.drift_ppm - 400.0) <= 60.0, report.drift_ppm  # the 200 ppm clamp of run.clock would read about 200
+    assert abs(report.drift_ppm - 400.0) <= 60.0, report.drift_ppm  # a missing fit (a slope of 0) would read 0 here
     over, _, _ = await scenario(tmp_path, edges={"drift_ppm": 900.0})
     assert (over.kind, over.code) == ("FAILED", "clock_drift")
 
 
-def test_the_fit_alone_reads_a_slope_the_clock_module_would_clamp():
+def test_the_fit_reads_a_400_ppm_slope():
     points = [(float(s), 7.0 + 400e-6 * s) for s in range(0, 90_000, 1500)]
     a, b = echo.fit_baseline(points)
     assert abs(b - 400e-6) < 1e-9 and abs(a - 7.0) < 1e-6

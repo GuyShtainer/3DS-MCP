@@ -52,8 +52,9 @@ def parse_down_edges(data: bytes, key: str = IR_HEALTH_KEY) -> list[int]:
 
 
 def _theil_sen(points: Sequence[tuple[float, float]]) -> tuple[float, float]:
-    """(slope, intercept) of the Theil-Sen line. The same algorithm as ``run.clock._theil_sen`` but with no clamp: that one limits
-    the slope to its 200 ppm drift bound, and this driver must see a larger drift to report it (``clock_drift`` at 500 ppm)."""
+    """(slope, intercept) of the Theil-Sen line, with no clamp. ``run.clock._theil_sen`` is the same algorithm but fits ms against
+    seconds and limits the slope to 0.2 ms per s; on this module's ms-against-ms points that limit would read 200,000 ppm, so
+    importing it would mislead. Kept as a copy so the driver can report any drift (``clock_drift`` above 500 ppm)."""
     slopes = [(y2 - y1) / (x2 - x1) for i, (x1, y1) in enumerate(points) for (x2, y2) in points[i + 1 :] if x2 - x1 > 1e-6]
     slope = statistics.median(slopes) if slopes else 0.0
     return slope, statistics.median(y - slope * x for x, y in points)
