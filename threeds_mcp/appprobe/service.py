@@ -161,6 +161,10 @@ def _scoped(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
                     "FAILED, not REFUSED: the state is known)"
                 ) from exc  # fmt: skip
             raise
+        finally:
+            end_call = getattr(self.files, "end_call", None)  # the link route keeps its connection only within one call
+            if end_call is not None:
+                end_call()
 
     return wrapper
 

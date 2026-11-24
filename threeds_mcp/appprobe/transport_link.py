@@ -57,6 +57,17 @@ class LinkProbeFiles:
         self._lock = anyio.Lock()
         self._link: link.Link | None = None
         self.last_route = ""  # "link" or "stock": the road the latest call took (tests, status)
+        runner.routes.add_lost_hook(self._close_link)  # a lost link or a reboot leaves the kept connection stale (review S1b)
+
+    def _close_link(self) -> None:
+        link_, self._link = self._link, None
+        if link_ is not None:
+            link_.close()
+
+    def end_call(self) -> None:
+        """A probe tool call ended: close the link. It is kept only within one call (the poll loop); every other link tool opens
+        its own and the console's AUTH replaces the role, so a connection kept longer would be dead (PROTOCOL 1, review S1c)."""
+        self._close_link()
 
     def __getattr__(self, name: str) -> Any:  # everything the probe service reads off ``files`` besides the four methods
         return getattr(self.fallback, name)
@@ -67,9 +78,7 @@ class LinkProbeFiles:
         return LINK_CAP_BYTES if self.last_route == "link" else int(self.fallback.cap_bytes)
 
     def close(self) -> None:
-        if self._link is not None:
-            self._link.close()
-            self._link = None
+        self._close_link()
         close = getattr(self.fallback, "close", None)
         if close is not None:
             close()
@@ -83,9 +92,7 @@ class LinkProbeFiles:
 
     def _drop(self, why: str) -> None:
         """The link was lost or is unusable: close it, and have the route table detect again before the next call."""
-        if self._link is not None:
-            self._link.close()
-            self._link = None
+        self._close_link()
         self.runner.routes.mark_lost(f"probe files: {why}")
 
     def _open(self, budget_s: float) -> link.Link:
@@ -99,9 +106,12 @@ class LinkProbeFiles:
         return self._link
 
     def _retrying(self, lk: link.Link, call: Callable[[], link.Settled]) -> link.Settled:
-        """``call`` again (up to 3 times, the bulk connection renewed, a second apart) while the console answers BUSY: a bulk
-        connection that has just finished a transfer may still be held for a moment."""
+        """``call`` (a read-only command) again: once after a lost link (``read_only`` has closed the role, so the retry
+        reconnects; the call changes nothing), then up to 3 times, the bulk connection renewed, a second apart, while the console
+        answers BUSY because a role is still held."""
         settled = call()
+        if settled.code == "link_lost":
+            settled = call()
         for _ in range(3):
             if settled.code != "busy":
                 break

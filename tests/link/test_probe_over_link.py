@@ -192,3 +192,45 @@ async def test_the_same_answers_on_both_routes(rig, route):
         await r.files.get_probe_answer(f"{FOLDER}/rsp-{SESSION:08x}-{SEQ + 1:08x}.bin", proc8=PROC, session=SESSION, seq=SEQ + 1)
     with pytest.raises(Refused):
         await r.files.get_probe_answer(REQ, proc8=PROC, session=SESSION, seq=SEQ)  # a request is never read back
+
+
+# ---- S1 (review KIT-K4A-K5-ASBUILT): the kept link is only for one probe tool call -----------------------------------
+async def test_a_connection_closed_between_two_writes_is_retried_on_the_link(rig):
+    r = rig()
+    await r.files.put_new(REQ, b"R" * 8, **KW)
+    r.files._link._clients[link.frames.ROLE_BULK]._sock.close()  # noqa: SLF001 - the console closed it (another tool's AUTH replaced the role)
+    await r.files.put_new(GO, b"\0\0\0\0", **KW)
+    assert r.files.last_route == "link" and not r.stock.puts and r.runner.routes._stale is False  # noqa: SLF001
+    assert r.peek(GO[5:]).value == b"\0\0\0\0"
+
+
+async def test_the_link_is_closed_when_the_call_ends_and_when_the_route_is_lost(rig):
+    r = rig()
+    await r.files.put_new(REQ, b"R" * 8, **KW)
+    assert r.files._link is not None  # noqa: SLF001
+    r.files.end_call()
+    assert r.files._link is None  # noqa: SLF001
+    await r.files.put_new(GO, b"\0\0\0\0", **KW)  # reopens by itself
+    assert r.files._link is not None  # noqa: SLF001
+    r.runner.routes.mark_lost("test")  # a reboot or a wireless off: the route table's lost hook
+    assert r.files._link is None  # noqa: SLF001
+
+
+async def test_the_probe_service_scope_ends_the_link_when_a_tool_call_ends(rig):
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from threeds_mcp.appprobe.service import _scoped  # noqa: PLC0415
+
+    r = rig()
+
+    class Svc:
+        transport = SimpleNamespace(writes=0)
+        files = r.files
+
+        @_scoped
+        async def op(self):  # noqa: ANN202
+            await self.files.put_new(REQ, b"R" * 8, **KW)
+            assert self.files._link is not None  # noqa: SLF001
+
+    await Svc().op()
+    assert r.files._link is None  # noqa: SLF001
