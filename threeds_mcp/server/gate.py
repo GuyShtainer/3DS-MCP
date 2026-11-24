@@ -337,6 +337,7 @@ class Gate:
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
+        self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
@@ -534,6 +535,15 @@ class Gate:
                     await session.recheck()
                     if spec.precheck is not None:
                         spec.precheck(args)  # everything decidable without the console: Refused, zero packets (PLAN 5)
+                    if self.radio is not None:  # WIRELESS-OFF.md 26.4, after checks 5 and 6 and before any packet (recheck N S-A)
+                        gone = await self.radio.check(session.time_left_s())
+                        if self.radio.settled is not None:  # the settle sent frames to the console: they get their own transcript line (B1)
+                            await self._record_radio_settle(session.call, self.radio.settled)
+                        if gone is not None:
+                            if self.radio.latch_text:  # an UNKNOWN settle latches like an UNKNOWN console tool (every UNKNOWN latches)
+                                await self._ensure_latched(session, self.radio.latch_text)
+                                self.radio.end_record()  # the record ends only after the latch is down (N-2)
+                            return self._finish(gone, session)
                     if spec.needs_gdb:
                         await self.check_gdb(session)
                 session.call.body_started = True
@@ -933,6 +943,26 @@ class Gate:
         except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
             LOG.error("transcript record failed: %r", exc)
         return result
+
+    async def _record_radio_settle(self, call: CallInfo, settle: Any) -> None:
+        """The transcript line of the frames a settle of an earlier ``wait=false`` Wi-Fi off sent (its own line, before the call's)."""
+        from threeds_mcp.run import RecordError  # noqa: PLC0415 - deferred: the run package imports this module
+
+        entry: dict[str, Any] = {
+            "tool": "radio_settle", "args": {}, "class": settle.cls, "reason": settle.code, "latch": "",
+            "call_id": f"{call.call_id}-radio", "anchor_wall": call.anchor_wall, "anchor_mono": call.anchor_mono, "sent_ms": [],
+            "lease_left_s": call.lease_left_s, "luma": "",
+        }
+        try:
+            self.console.run.record(entry)
+        except NotImplementedError:
+            return  # the transcript lane is not wired (tests with UnbuiltRun)
+        except RecordError as exc:
+            reason = f"transcript write failed: {exc}"
+            LOG.error("%s (radio settle)", reason)
+            await self._latch_outside_session(reason)
+        except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception
+            LOG.error("transcript record failed: %r", exc)
 
     async def _latch_outside_session(self, reason: str) -> None:
         """Latch when no tool session is left (the transcript path): the guard, else latch-pending, else memory."""

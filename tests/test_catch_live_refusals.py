@@ -67,8 +67,14 @@ async def test_title_install_refused_catch_live() -> None:
     assert result.is_error and result.reason is Reason.CATCH_LIVE
 
 
-# WO-3 (n3ds_wireless_off refused catch_live): the radio-off tool is not on main at this base, so there is nothing to guard yet;
-# Reason.CATCH_WIRELESS_OFF stays declared in ToolSpec.reasons and the test lands with the tool.
+async def test_wireless_off_refused_catch_live() -> None:
+    """R1.7: a Wi-Fi off drops the debugger link, so a live catch refuses it (the range check still comes first)."""
+    result = await _link("n3ds_wireless_off")(None, 60)
+    assert result.is_error and result.reason is Reason.CATCH_LIVE
+    from threeds_mcp.server.linktools import build_link_tools
+
+    stopped = {s.name: s.fn for s in build_link_tools(MagicMock(), catch_client=lambda: holder("stopped"))}
+    assert (await stopped["n3ds_wireless_off"](None, 60)).reason is Reason.CATCH_STOPPED
 
 
 async def test_quiet_zero_is_never_refused_by_a_live_catch() -> None:

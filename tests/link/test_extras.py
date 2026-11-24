@@ -39,7 +39,7 @@ def test_status_tail_decodes_and_the_short_form_has_no_readings():
     assert short.carried == frozenset() and short.unread == frozenset()
 
 
-@pytest.mark.parametrize("length", [72, 73, 74, 82, 119, 130])
+@pytest.mark.parametrize("length", [72, 73, 74, 82, 119, 120])  # 121 to 135 is malformed (WO-3 N10)
 def test_status_lengths_that_decode(length):
     payload = status_payload(tail={"stream": 1}, length=length) if length > 72 else status_payload()
     assert len(payload) == length

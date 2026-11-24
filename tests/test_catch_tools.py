@@ -41,10 +41,10 @@ class Hooks:
         return LinkHooks(self.owned, self.arm, self.disarm)
 
 
-def tools(rig, hooks: Hooks | None = None, play=None):
+def tools(rig, hooks: Hooks | None = None, play=None, radio_off=None):
     link = hooks.hooks() if hooks else None
     arming = LaunchArming(rig.g.client, link)
-    specs = {s.name: s.fn for s in build_gdb_tools(rig.g.rig.console, rig.g.client, link_hooks=link, arming=arming, play=play)}
+    specs = {s.name: s.fn for s in build_gdb_tools(rig.g.rig.console, rig.g.client, link_hooks=link, arming=arming, play=play, radio_off=radio_off)}
     deps = rig.g.client._catch_deps  # what the wiring does: the session marks, never sends, the DISARM
     rig.g.client.configure_catch(dataclasses.replace(deps, mark_owed=arming.mark_owed, armed_bits=arming.bits))
     return specs, arming
@@ -278,6 +278,29 @@ async def test_attach_other_run_refused(isolated_env, tmp_path) -> None:
         with pytest.raises(Refused) as caught:
             await tools(rig, None, _play(rig))[0]["n3ds_catch_attach"](None, "0MCPTEST", [])
         assert caught.value.reason is Reason.BAD_ARGUMENT
+
+
+async def test_catch_refused_under_radio_off(isolated_env, tmp_path) -> None:
+    """R1.8: while the off-until record is in force, launch(catch=True) and attach are REFUSED catch_wireless_off; a plain launch is not."""
+    import time
+
+    from threeds_mcp.server.radiorecord import Record, off_in_force, write_record
+
+    directory = tmp_path / "state"
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig, None, _play(rig), radio_off=lambda: off_in_force(directory))
+        await specs["n3ds_launch"](None, "0MCPTEST", True)  # no record: caught as always
+        assert rig.g.client.catch_session is not None
+    async with catch_client(tmp_path) as rig:
+        now = time.time()
+        write_record(directory, Record(now + 600, 600, now, "ab" * 16, 1, (None, None)))
+        specs, _ = tools(rig, None, _play(rig), radio_off=lambda: off_in_force(directory))
+        for call in (specs["n3ds_launch"](None, "0MCPTEST", True), specs["n3ds_catch_attach"](None, "0MCPTEST", [{"tap": 1}])):
+            with pytest.raises(Refused) as caught:
+                await call
+            assert caught.value.reason is Reason.CATCH_WIRELESS_OFF and "wireless off" in str(caught.value)
+        assert rig.g.client.catch_session is None
+        assert not (await specs["n3ds_launch"](None, "0MCPTEST", False)).is_error  # without catch the launch is the route gate's business
 
 
 # ---- the status line ------------------------------------------------------------------------------------------------------------

@@ -7,8 +7,10 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -16,13 +18,16 @@ import anyio
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
-from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_REBOOT
+from threeds_mcp.link.detect import CAP_HELLO, CAP_PAIRING_OPS, CAP_RADIO_OFF, CAP_REBOOT
 from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server import radiorecord, radioreport
 from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.linkarm import ARM_STEP_S
 from threeds_mcp.server.linkrun import default_link_factory
-from threeds_mcp.server.results import Reason, ResultClass, ToolResult, ok, refused
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.routing import RouteTable, settled_result
 from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.config import state_dir
 
 # Kept back from the gate's time when it is handed to the link as ``budget_s``: one slow connect (connect timeout plus two
 # handshake reads), one reply read after the last deadline check, and one poll (review M9 re-check R-S5).
@@ -32,6 +37,14 @@ TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0 + SETTLE_
 # the command, up to 120 s for the link to return, STATUS reads, and the settle margin (a slow first connect must not cut the window)
 REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0 + SETTLE_MARGIN_S)
 NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; the link stops settling at the budget (UNKNOWN no_reconnect_in_budget), because the gate cannot cut a worker thread
+# RADIO_OFF (WIRELESS-OFF.md 26.4). The re-arm is one ``Link.arm`` per bit, each given at most ``ARM_STEP_S`` (the time the gate's own
+# arming step gives one link call, and ``Link.arm`` never runs past the ``budget_s`` it is handed), so two bits need up to twice that
+# (one ``Link.arm`` can take ``LOST_S`` plus the settle, so a re-arm may report ``no_budget`` sooner than these words suggest, N8).
+RETURN_WINDOW_S = link.RADIO_RETURN_WINDOW_S
+REARM_ALLOWANCE_S = 2 * ARM_STEP_S
+WIRELESS_OFF_BUDGET_CAP_S = NET_RELEASE_BUDGET_CAP_S
+WAIT_MAX_S = 1500  # the longest wait=true off the description promises; the cap allows more (1,560), so this is the one in force
+WAIT_LONGEST_S = min(WAIT_MAX_S, int((WIRELESS_OFF_BUDGET_CAP_S - RETURN_WINDOW_S - REARM_ALLOWANCE_S - SETTLE_MARGIN_S) // 10 * 10))
 PREFLIGHT_BUDGET = ToolBudget.of(30.0)
 PREFLIGHT_MIN_BATTERY_PCT = 30
 PREFLIGHT_MIN_SD_FREE = 256 * 1024 * 1024
@@ -50,6 +63,17 @@ def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:
     except (TypeError, ValueError):
         minutes = 0
     return ToolBudget.of(min(minutes * 60.0 + 60.0 + 45.0, NET_RELEASE_BUDGET_CAP_S))
+
+
+def _wireless_off_budget(arguments: Mapping[str, Any]) -> ToolBudget:
+    """wait=true: the off, the return window, the re-arm and the settle margin, at most 30 minutes; wait=false: a timer command's."""
+    try:
+        seconds = min(max(int(arguments.get("seconds", 60)), 0), frames.RADIO_OFF_MAX_S)
+    except (TypeError, ValueError):
+        seconds = 0
+    if arguments.get("wait", True) is False:
+        return TIMER_BUDGET
+    return ToolBudget.of(min(seconds + RETURN_WINDOW_S + REARM_ALLOWANCE_S + SETTLE_MARGIN_S, WIRELESS_OFF_BUDGET_CAP_S))
 
 
 def preflight_problems(status: frames.Status) -> list[str]:
@@ -92,6 +116,7 @@ def build_link_tools(
     link_target: Callable[[], Any] | None = None,
     link_factory: LinkFactory | None = None,
     catch_client: Callable[[], Any] = lambda: None,
+    radio_directory: Callable[[], Path] | None = None,
 ) -> list[ToolSpec]:
     """The link-only tool specs. ``link_target`` returns a ``LinkTarget`` or None (default: the config folder's);
     ``link_factory`` builds the ``Link`` (a test passes one with a fast clock)."""
@@ -231,10 +256,179 @@ def build_link_tools(
         return await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
                                    lambda lk, b: lk.net_release(minutes, b), lost_after=True)
 
+    async def n3ds_wireless_off(session: GateSession, seconds: int = 60, wait: bool = True, rearm: bool = True) -> ToolResult:
+        """Turn the console's Wi-Fi (and NFC) off for `seconds` (10 to 1209600, that is 14 days; pick what your test needs) and on
+        again by itself. The AI cannot reach the console meanwhile. With wait=true (at most 1500 s) the call returns when the
+        console is back: OK with the measured off time, or UNKNOWN (latched) if it does not come back. With wait=false it returns
+        at once; a lost reply then almost always ends UNKNOWN, because the radio goes off seconds after the console answers, so
+        prefer wait=true for short offs. Refused while a file or install job runs, while input or the debugger was started by hand
+        at the console, or while a forced wireless connection is set; the refusal says how to clear each. The stream and anything
+        the link armed are stopped; with rearm=true the tool re-arms input and the debugger on return. Anyone at the console can
+        turn Wi-Fi on early (HOME Menu settings, or the Rosalina menu's System configuration, Toggle Wireless), and then the AI can
+        reach it again at once; if they then turn it off, it stays off until they turn it on. An app that uses the network or NFC
+        loses it as if the user had flipped HOME's switch (what each app does then is the app's)."""
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or not frames.RADIO_OFF_MIN_S <= seconds <= frames.RADIO_OFF_MAX_S:
+            return refused(Reason.BAD_ARGUMENT, f"seconds are {frames.RADIO_OFF_MIN_S} to {frames.RADIO_OFF_MAX_S}")
+        if wait and seconds > WAIT_LONGEST_S:
+            return refused(Reason.BAD_ARGUMENT, f"use wait=false above {WAIT_LONGEST_S} s (the call can wait for the console at most that long)")
+        if (held := catch_guard(catch_client())) is not None:  # R1.7: a Wi-Fi off drops the debugger link a live catch holds
+            return held
+        decision = await routes.resolve("auto", bit=CAP_RADIO_OFF, link_only=True, tool="n3ds_wireless_off")
+        if decision.refusal is not None:
+            return decision.refusal
+        target = (link_target or link.default_link_target)()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+        directory = (radio_directory or state_dir)()
+
+        t0 = time.monotonic()
+        budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
+
+        def left() -> float:
+            return max(budget_s - (time.monotonic() - t0), 0.0)
+
+        notes: list[str] = []  # words about what could not be saved (the off-until record)
+
+        def run() -> ToolResult:
+            with factory(target) as lk:
+                session.mark_effect_pending("a Wi-Fi off may be under way: the console may be off the air")  # before the frame, as linkrun does
+                sent = lk.radio_off(seconds, left())
+                routes.note_status(lk.last_status)
+                if not isinstance(sent, link.RadioOffSent):
+                    return _radio_refusal(sent)
+                asked = radioreport.Asked(seconds, sent.op_id, sent.pre.boot_count, sent.pre.radio_end, sent.pre.radio_count,
+                                          None if sent.reply is None else sent.reply[1], sent.pre.input_arm == 2,
+                                          sent.pre.debugger_arm == 2, bool(sent.pre.stream))
+                wall = time.time()
+                until = wall + seconds + RETURN_WINDOW_S
+                try:
+                    radiorecord.write_record(directory, radiorecord.Record(until, seconds, wall, sent.op_id.hex(), sent.pre.boot_count,
+                                                                           (sent.pre.radio_end, sent.pre.radio_count)))
+                except OSError as exc:  # a full disk must not turn a sent off into FAILED (review B2)
+                    notes.append(f"the off-until record could not be saved ({exc.strerror or type(exc).__name__}); other tools will not "
+                                 "know the console is off")
+                if not wait:
+                    return _no_wait(lk, sent, asked, until, left, directory, saved=not notes)
+                got = lk.radio_wait(sent, seconds, budget_s=left())
+                if got.kind is not link.ResultKind.OK or not isinstance(got.value, link.RadioFacts):
+                    verdict = radioreport.no_return_verdict(asked, radiorecord.local_time_text(until))
+                    result = _verdict_result(verdict, [])
+                else:
+                    routes.note_status(got.value.status)  # what n3ds_status shows as radio_last
+                    verdict = radioreport.classify(asked, got.value)
+                    result = _finish(lk, verdict, asked, rearm, left)
+                radiorecord.delete_record(directory)  # wait=true: gone whatever the result (an UNKNOWN latches anyway)
+                return result
+
+        result = await anyio.to_thread.run_sync(run)  # an exception or the gate's deadline leaves the mark: the gate ends it UNKNOWN
+        session.clear_effect_pending()  # the thread returned a verdict; an UNKNOWN verdict is latched by the gate itself
+        if notes:
+            result = dataclasses.replace(result, text=f"{result.text}; {'; '.join(notes)}" if result.text else "; ".join(notes))
+        routes.mark_lost("the console's Wi-Fi was turned off: it may be unreachable")  # the next call detects again
+        return result
+
+    def _radio_refusal(settled: link.Settled) -> ToolResult:
+        """The console did not act: nothing was sent, or it answered ERR."""
+        if settled.code == "busy_job":
+            return refused(Reason.BUSY, "a bulk job (a file or install job) is running on the console; wait for it or cancel it, then ask again")
+        if settled.code == "busy":
+            words = radioreport.BUSY_REPLY_WORDS.get(settled.detail, "the console refused: a file job, another off, input or the debugger "
+                                                     "started by hand, or a forced wireless connection")
+            return refused(Reason.BUSY, words)
+        if settled.code == "io":
+            return failed(Reason.LINK_ERROR, "radio_off_failed: the console could not write its radio note; nothing was turned off", code="radio_off_failed")
+        return settled_result(settled, "wireless off", route="link")
+
+    def _no_wait(lk: link.Link, sent: link.RadioOffSent, asked: radioreport.Asked, until: float, left: Callable[[], float],
+                 directory: Path, *, saved: bool) -> ToolResult:
+        """wait=false: OK at the reply; a lost reply gets one try at t0 + 10 s. With no record saved nothing can settle the off later,
+        so a result that leaves it open is UNKNOWN ``no_record`` (latched)."""
+        when = radiorecord.local_time_text(until)
+        names = radioreport.stopped_names(asked)
+        advice = radioreport.stop_advice(names, lost=False)
+        if sent.reply is not None:
+            if not saved:
+                return unknown(Reason.LINK_UNSETTLED, f"no_record: the console agreed to the off and cannot be reached until about {when}, but the "
+                               f"off-until record could not be saved, so nothing will settle it later; {radioreport.CLEAR_LATCH}",
+                               code="no_record", asked_s=asked.seconds, until=when, stopped=names)
+            text = (f"the console agreed; it cannot be reached until about {when}; before about {when} the next console tool (for example n3ds_preflight) "
+                    f"settles the off; after that, n3ds_status shows how it ended (radio_last)" + (f"; {advice}" if advice else "")
+                    + _rearm_advice(sent))
+            return ok(text, asked_s=asked.seconds, until=when, stopped=names)
+        got = lk.radio_wait(sent, asked.seconds, budget_s=left(), one_try=True)
+        if got.kind is link.ResultKind.OK and isinstance(got.value, link.RadioFacts):
+            verdict = radioreport.classify(asked, got.value)
+            radiorecord.delete_record(directory)
+            return _verdict_result(verdict, [])
+        if not saved:
+            return unknown(Reason.LINK_UNSETTLED, f"no_record: the console may be off the air until about {when}, and the off-until record could "
+                           f"not be saved; {radioreport.CLEAR_LATCH}", code="no_record", asked_s=asked.seconds)
+        return unknown(Reason.LINK_UNSETTLED, f"no_return: the console may be off the air until about {when}; if it answers after that, "
+                       f"{radioreport.CLEAR_LATCH}{_rearm_advice(sent)}", code="no_return", asked_s=asked.seconds)
+
+    def _rearm_advice(sent: link.RadioOffSent) -> str:
+        """wait=false never re-arms: say what to arm again after the return (N9)."""
+        pre = sent.pre
+        armed = [name for name, on in (("input", pre.input_arm == 2), ("the debugger", pre.debugger_arm == 2)) if on]
+        return f"; after the return, arm {' and '.join(armed)} again with n3ds_arm" if armed else ""
+
+    def _finish(lk: link.Link, verdict: radioreport.Verdict, asked: radioreport.Asked, rearm: bool, left: Callable[[], float]) -> ToolResult:
+        """The re-arm for each bit that was disarmed, then the result."""
+        lines: list[str] = []
+        unknown_arm = False
+        if rearm and verdict.rearm:
+            for bit, name in ((1, "input"), (2, "the debugger")):
+                if not verdict.rearm & bit:
+                    continue
+                if left() <= 0:
+                    lines.append(f"re-arm not done: {name}; arm it with `n3ds_arm`")
+                    continue
+                got = lk.arm(bit, budget_s=left())
+                if got.kind is link.ResultKind.OK:
+                    lines.append(f"{name} re-armed")
+                elif got.kind is link.ResultKind.UNKNOWN:
+                    unknown_arm = True
+                    lines.append(f"{name} re-arm is UNKNOWN: {got.message or got.code}")
+                elif got.code == "no_budget":
+                    lines.append(f"re-arm not done: {name}; arm it with `n3ds_arm`")
+                else:
+                    lines.append(f"{name} was not re-armed ({got.message or got.code}); arm it with `n3ds_arm`")
+        elif verdict.rearm:
+            lines.append("not re-armed (rearm=false): " + " and ".join(n for b, n in ((1, "input"), (2, "the debugger")) if verdict.rearm & b))
+        return _verdict_result(verdict, lines, unknown_arm=unknown_arm, asked=asked)
+
+    def _verdict_result(verdict: radioreport.Verdict, lines: list[str], *, unknown_arm: bool = False,
+                        asked: radioreport.Asked | None = None) -> ToolResult:
+        data = dict(verdict.data)
+        if verdict.cls == radioreport.OK and verdict.code == "ok":
+            data["rearmed"] = lines
+            ended = data.get("ended_by")
+            off_s = None if data.get("off_ms") is None else round(int(data["off_ms"]) / 1000.0, 1)  # type: ignore[call-overload]
+            text = f"Wi-Fi was off for {off_s if off_s is not None else '?'} s of the {data['asked_s']} s asked, ended by {ended}; back after {data['back_after_s']} s"
+            if ended == "hand":
+                text += " (someone at the console turned Wi-Fi on by hand)"
+            advice = radioreport.stop_advice(list(data.get("stopped", [])), lost=asked is not None and asked.stops is None)  # type: ignore[arg-type]
+            if advice:
+                text += f"; {advice}"
+            if lines:
+                text += "; " + "; ".join(lines)
+            if unknown_arm:
+                return unknown(Reason.LINK_UNSETTLED, text, code="rearm_unknown", **data)
+            return ok(text, **data)
+        data["rearmed"] = lines
+        text = verdict.text + ("; " + "; ".join(lines) if lines else "")
+        if verdict.cls == radioreport.UNKNOWN or unknown_arm:
+            return unknown(Reason.LINK_UNSETTLED, text, code=verdict.code, **{k: v for k, v in data.items() if k != "code"})
+        if verdict.cls == radioreport.OK:
+            return ok(text, code=verdict.code, **data)
+        return failed(Reason.LINK_ERROR, text, code=verdict.code, **{k: v for k, v in data.items() if k != "code"})
+
+
     return [
         ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", REBOOT_BUDGET),
         ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),
         ToolSpec("n3ds_keep_awake", n3ds_keep_awake, Kind.CONSOLE, n3ds_keep_awake.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_quiet", n3ds_quiet, Kind.CONSOLE, n3ds_quiet.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_net_release", n3ds_net_release, Kind.CONSOLE, n3ds_net_release.__doc__ or "", _net_release_budget),
+        ToolSpec("n3ds_wireless_off", n3ds_wireless_off, Kind.CONSOLE, n3ds_wireless_off.__doc__ or "", _wireless_off_budget),
     ]

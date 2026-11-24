@@ -105,6 +105,9 @@ def build_small_tools(
             data["tools"] = dict(tools_status())
         if status_extras is not None:
             data.update(status_extras())
+        radio = None if gate.radio is None else await gate.radio.status_section()  # WO-3: a connect-only try, no frame at all; the gate settles the record under the lock
+        if radio:
+            data["radio"] = radio
         return ToolResult(ResultClass.OK, None, "server status", data, latch)
 
     async def n3ds_now() -> ToolResult:

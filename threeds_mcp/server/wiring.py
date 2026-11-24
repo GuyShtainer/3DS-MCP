@@ -74,6 +74,7 @@ from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
+from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import ToolSpec
@@ -106,11 +107,13 @@ class Wiring:
     arming: Any = None  # the one LaunchArming (KIT-PLAN R1.11): every launch and every DISARM goes through it
     runner: LinkRunner | None = None  # its links carry the catch session's STATUS observer (S5, N8)
     symbolize: Any = None  # the catch's frame-hook provider (S4): process name -> hook
+    radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
         job counts as busy, and keeps foreground console tools out)."""
         self._gates[:] = [gate]
+        gate.radio = self.radio  # WO-3: a console tool meets the record of a Wi-Fi off the Mac asked for
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
@@ -267,6 +270,7 @@ def build_wiring(
     wiring = Wiring(console=None, link=link)  # type: ignore[arg-type]  # set below
     routes = RouteTable(_detector(host), time.monotonic)
     wiring.routes = routes
+    wiring.radio = build_radio_gate(routes, lambda: where)
     wiring.extras.append(lambda: {"route": routes.describe()})
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
@@ -348,7 +352,8 @@ def build_wiring(
     wiring.extras.append(lambda: _catch_status(client, arming))
     wiring.specs = [
         *inputs,
-        *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play),
+        *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
+                        radio_off=lambda: off_in_force(where)),
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
@@ -359,7 +364,7 @@ def build_wiring(
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
         *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
-        *build_link_tools(routes, catch_client=lambda: console.gdb),
+        *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]

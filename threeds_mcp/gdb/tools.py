@@ -147,7 +147,8 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
 
 def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
                     link_hooks: LinkHooks | None = None, arming: LaunchArming | None = None,
-                    play: Callable[[GateSession, list[dict[str, Any]]], Awaitable[ToolResult]] | None = None) -> list[ToolSpec]:
+                    play: Callable[[GateSession, list[dict[str, Any]]], Awaitable[ToolResult]] | None = None,
+                    radio_off: Callable[[], bool] | None = None) -> list[ToolSpec]:
     """The tool specs, bound to ``client`` (which must also be ``console.gdb`` for gate step 7). ``hush_check`` is
     ``ProbeService.check_hush``: ``n3ds_peek`` of a manifest with a ``probe`` is refused PROBE_HUSHED in a hush window (a GDB
     halt is forbidden in a timed window, PLAN P3); the wiring passes it, and without it a probe manifest is refused."""
@@ -239,6 +240,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         catch=true keeps the debugger attached: a crash is caught instead of Luma's crash screen; opt-in until the H3 sitting.
         """
         async def run() -> ToolResult:
+            if catch and radio_off is not None and radio_off():  # R1.8: wireless off cannot be caught
+                raise Refused(Reason.CATCH_WIRELESS_OFF, "crash catch off: wireless off; launch without catch, or wait for the radio")
             manifest = client.resolve_target(app)
             if manifest.process_name != TEST_APP_NAME:
                 if link_hooks is None:
@@ -397,6 +400,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             raise Refused(Reason.BAD_ARGUMENT, "start: the steps that start the app (the same list n3ds_sequence takes)")
 
         async def run() -> ToolResult:
+            if radio_off is not None and radio_off():  # R1.8
+                raise Refused(Reason.CATCH_WIRELESS_OFF, "crash catch off: wireless off; wait for the radio")
             before = frozenset(p.pid for p in await client.processes())
             played = await play(session, start)
             if played.is_error:
