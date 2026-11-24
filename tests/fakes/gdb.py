@@ -78,6 +78,7 @@ class FakeRspStub:
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
         self.memory: dict[int, bytes] = {}
         self.stall_m = False
+        self.hg_reply: bytes | None = None  # the answer to Hg/Hc (None: OK)
         self.short_reads = False  # a read that runs past the end of its memory block answers the bytes that exist (Luma mem.c:166-187)
         self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
         self.frame_ticks = False  # every read of the g_frame word (0x100000) advances it by one
@@ -340,7 +341,7 @@ class FakeRspStub:
         if payload == b"qsThreadInfo":
             return b"l", held
         if payload.startswith((b"Hg", b"Hc")):
-            return b"OK", held
+            return self.hg_reply or b"OK", held
         if payload == b"g":
             return self.regs_hex, held
         if payload.startswith((b"m", b"M", b"X")) and self.attached is None:

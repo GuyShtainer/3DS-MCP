@@ -1131,14 +1131,15 @@ class GdbClient:
                 raise GdbError(f"vRun succeeded but {name} is not in the process list: the catch was ended")
             thread = session.last_stop.thread if session.last_stop else ""
             if re.fullmatch(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+", thread):
-                await session.request(f"Hg{thread}", "ok")
+                selected = await session.request(f"Hg{thread}", "ok")
+                if selected != b"OK":
+                    raise GdbError(f"the thread select was refused: {selected[:24]!r}")
             await session.continue_()
             return proc
-        except (Unknown, Refused, GdbError):
-            raise
-        except BaseException as exc:  # a cancel too: the app is stopped under the debugger, so this is the session's loss
-            with anyio.CancelScope(shield=True):
-                await session.lose(f"launch handover error: {type(exc).__name__}")
+        except BaseException as exc:  # S9: every exception once the session exists (a cancel too) is its loss: the app is stopped under it
+            if session.ended is None:  # an ``end`` (not listed) or a loss the session already made is not made twice
+                with anyio.CancelScope(shield=True):
+                    await session.lose(f"launch handover error: {type(exc).__name__}")
             raise
 
     async def _await_listed(self, timeout: float, name: str = TEST_APP_NAME) -> ProcessInfo:

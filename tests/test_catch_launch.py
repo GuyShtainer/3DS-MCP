@@ -143,3 +143,19 @@ async def test_attached_refused_while_session(isolated_env, tmp_path) -> None:
         await rig.g.client.launch(catch=True)
         with pytest.raises(AssertionError):
             rig.g.client._set_attached(Attached(5, "x"))
+
+
+async def test_refused_thread_select_ends_the_session(isolated_env, tmp_path) -> None:
+    """S9: a bad ``Hg`` reply after the session exists is an exception; it goes through ``lose()`` (the app is stopped at its entry),
+    not out of ``launch`` with a live reader and a stopped app nothing ends."""
+    async with catch_client(tmp_path) as rig:
+        rig.g.stub.hg_reply = b"E01"
+        with pytest.raises(Exception, match="thread select"):
+            await rig.g.client.launch(catch=True)
+        session = rig.g.client.catch_session
+        with anyio.fail_after(3):
+            while not rig.latches:
+                await anyio.sleep(0.02)
+        assert session is not None and session.ended is not None and session.ended.latched
+        assert [r for r, _ in rig.latches] == [Reason.CATCH_LOST_STOPPED]
+        assert catchrecord.read("n1", tmp_path) is None
