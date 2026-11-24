@@ -9,12 +9,16 @@ Three methods, in this order for each frame:
 
 1. **CFI** from the ELF's ``.debug_frame`` through pyelftools' ``CallFrameInfo`` (``CfiIndex``): the CFA rule and the saved-register
    rules of the row that holds the frame's pc give the caller's sp, lr and fp exactly.
-2. **Frame-pointer walk** when no FDE covers the pc. devkitARM (GCC, EABI) lays a frame out as
-   ``push {fp, lr}; add fp, sp, #4`` in ARM state, so ``fp`` points at the saved lr: the return address is ``[fp]`` and the caller's fp
-   is ``[fp-4]``. In Thumb state (``push {r7, lr}; add r7, sp, #0``) ``r7`` points at the saved r7: caller's fp ``[r7]``, return
-   address ``[r7+4]``. (The plan's "``[fp-4]`` = LR" is the older APCS layout; devkitARM r67 output for the test-app flags with
-   ``-fno-omit-frame-pointer`` was read on 2026-11-24 and matches the EABI layout above.) ``r11`` in ARM state, ``r7`` in
-   Thumb, chosen by the frame's mode (CPSR bit 5 for the first frame, bit 0 of the return address after it).
+2. **Frame-pointer walk** (ARM state only) when no FDE covers the pc. Read on 2026-11-24 from ``arm-none-eabi-gcc -S`` output of the
+   devkitARM compiler (armv6k, ``-O2 -fno-omit-frame-pointer``; the ``.s`` files are in the lane notes): a non-leaf frame is
+   ``push {r4, fp, lr}; add fp, sp, #8``, so ``fp`` points at the saved lr: the return address is ``[fp]``, the caller's fp is
+   ``[fp-4]`` and the caller's sp is ``fp+4``. A leaf frame is only ``str fp, [sp, #-4]!; add fp, sp, #0``: ``[fp]`` is the caller's fp
+   and there is no saved lr. **Thumb has no walk**: GCC's Thumb code is ``push {r4, r7, lr}; sub sp, #N; add r7, sp, #0``, so ``r7``
+   points at the locals, not at a chain; a Thumb frame without CFI gives its lr and nothing deeper. (The plan's "``[fp-4]`` = LR" is
+   the older APCS layout.) Frames from this walk are marked ``[fp]``. ``sp`` must strictly increase on every step or the walk stops.
+   When the stop frame itself has no CFI row, the frame above it is taken from the ``lr`` register (right for a leaf, whose lr still
+   holds its return address; it is marked ``[lr]``), then the walk goes on; a stale fp from a leaf's own frame makes the next ``[fp]``
+   a stack address, which ``is_code`` rejects, so the chain ends instead of lying.
 3. **Guessed**: words of the stack that look like return addresses (``is_code`` says they fall in the app's text), the K2 candidate
    list, each frame marked ``guessed``.
 
@@ -30,7 +34,7 @@ from dataclasses import dataclass
 
 MAX_FRAMES = 32
 GUESS_MAX = 8
-_SP, _LR, _PC, _FP_ARM, _FP_THUMB = 13, 14, 15, 11, 7
+_SP, _LR, _PC, _FP_ARM = 13, 14, 15, 11
 _REG_NAMES = [*(f"r{i}" for i in range(13)), "sp", "lr", "pc"]
 
 
@@ -136,18 +140,17 @@ def _step_cfi(row: CfiRow, regs: list[int], stack: StackView) -> list[int] | Non
 
 
 def _step_fp(regs: list[int], thumb: bool, stack: StackView) -> list[int] | None:
-    fp = regs[_FP_THUMB if thumb else _FP_ARM]
+    if thumb:
+        return None  # GCC's Thumb r7 points at the locals, not at a frame record
+    fp = regs[_FP_ARM]
     if fp == 0 or fp % 4:
         return None
-    if thumb:
-        previous, ret = stack.word(fp), stack.word(fp + 4)
-    else:
-        previous, ret = stack.word(fp - 4), stack.word(fp)
+    previous, ret = stack.word(fp - 4), stack.word(fp)
     if previous is None or ret is None:
         return None
     out = list(regs)
-    out[_FP_THUMB if thumb else _FP_ARM] = previous
-    out[_SP] = fp + 4 if not thumb else fp + 8
+    out[_FP_ARM] = previous
+    out[_SP] = fp + 4
     out[_LR] = out[_PC] = ret
     return out
 
@@ -184,15 +187,21 @@ def unwind(
         row = cfi.row(lookup_pc) if cfi is not None else None
         nxt = _step_cfi(row, regs, view) if row is not None else None
         how = "cfi"
-        if nxt is None:
+        if nxt is None and first and row is None and regs[_LR] & ~1 and (is_code is None or is_code(regs[_LR] & ~1)):
+            nxt = list(regs)  # a stop frame with no CFI: the caller is wherever lr points (a leaf), sp and fp stay
+            nxt[_PC] = regs[_LR]
+            how = "lr"
+        elif nxt is None:
             nxt = _step_fp(regs, thumb, view)
             how = "fp"
         if nxt is None:
             break
         if not (nxt[_PC] & ~1) or (is_code is not None and not is_code(nxt[_PC] & ~1)):
             break  # a return address outside the app's text ends the chain (a clean end, or garbage)
+        if how != "lr" and nxt[_SP] <= regs[_SP]:
+            break  # sp must grow on every step: a frame never unwinds downward or onto itself
         key = (nxt[_PC], nxt[_SP])
-        if key in seen or (nxt[_SP] < regs[_SP] and nxt[_PC] == regs[_PC]):
+        if key in seen:
             break  # a loop in the frame chain
         seen.add(key)
         frames.append(UFrame(nxt[_PC], how))
@@ -208,8 +217,8 @@ def frame_hook(
     cfi: CfiIndex | None = None,
     is_code: Callable[[int], bool] | None = None,
 ) -> Callable[[object, list[dict[str, object]]], list[str]]:
-    """The ``CatchSession`` ``symbolize`` hook: the stop thread's frames as text lines ``<describe(pc)>`` (``[guessed]`` suffix for K2's
-    candidate frames). ``describe`` is ``lambda a: Symbolizer.lookup(a).describe()``. Threads without a stack contribute their pc."""
+    """The ``CatchSession`` ``symbolize`` hook: the stop thread's frames as text lines ``<describe(pc)>`` (a ``[guessed]``, ``[fp]`` or ``[lr]`` suffix
+    marks a frame that CFI did not give). ``describe`` is ``lambda a: Symbolizer.lookup(a).describe()``. Threads without a stack contribute their pc."""
 
     def hook(stop: object, threads: list[dict[str, object]]) -> list[str]:
         wanted = getattr(stop, "thread", "")
@@ -225,7 +234,7 @@ def frame_hook(
             except ValueError:
                 raw = b""
             for frame in unwind(regs, raw, cfi=cfi, is_code=is_code):
-                out.append(describe(frame.pc) + (" [guessed]" if frame.how == "guessed" else ""))
+                out.append(describe(frame.pc) + (f" [{frame.how}]" if frame.how in ("guessed", "fp", "lr") else ""))
             break
         return out
 

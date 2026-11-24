@@ -40,10 +40,33 @@ def test_fp_layout_is_eabi_return_at_fp_and_saved_fp_below():
     assert frames[1].pc == F1 + 4
 
 
-def test_thumb_fp_walk_uses_r7():
+def test_thumb_has_no_fp_walk():
+    # GCC Thumb: push {r7, lr}; sub sp, #N; add r7, sp, #0 -> r7 points at the locals, so reading it as a frame record is wrong
     regs = {"pc": F0 | 1, "sp": SP, "r7": SP, "cpsr": 0x30}
     frames = unwind(regs, words(0, F1 + 5), is_code=CODE)
-    assert [f.how for f in frames] == ["pc", "fp"] and frames[1].pc == F1 + 5
+    assert [f.how for f in frames] == ["pc", "guessed"]  # nothing but the stack scan
+
+
+def test_a_leaf_without_cfi_takes_its_caller_from_lr_then_walks_on():
+    # leaf_plain: no frame at all. lr holds the return address; r11 is the CALLER's fp, whose frame is [saved fp, saved lr]
+    regs = {"pc": F0, "sp": SP, "lr": F1 + 4, "r11": SP + 4, "cpsr": 0x10}
+    frames = unwind(regs, words(0, F2 + 4), is_code=CODE)
+    assert [(f.how, f.pc) for f in frames] == [("pc", F0), ("lr", F1 + 4), ("fp", F2 + 4)]
+
+
+def test_a_leafs_own_fp_does_not_invent_a_caller():
+    # leaf_locals under -fno-omit-frame-pointer: fp points at ITS frame, [fp] = the caller's fp (a stack address, not code)
+    regs = {"pc": F0, "sp": SP, "lr": F1 + 4, "r11": SP + 4, "cpsr": 0x10}
+    frames = unwind(regs, words(0, SP + 0x100), is_code=CODE)
+    assert [f.how for f in frames] == ["pc", "lr"]
+
+
+def test_sp_must_increase_on_every_step():
+    # frame 0's saved fp points BELOW its own frame (SP+4): that step would move sp down to SP+8, so the walk stops after frame 1
+    regs = {"pc": F0, "sp": SP, "r11": SP + 0x14, "cpsr": 0x10}
+    stack = words(0, F2 + 4, 0, 0, SP + 4, F1 + 4)
+    frames = unwind(regs, stack, is_code=CODE)
+    assert [(f.how, f.pc) for f in frames] == [("pc", F0), ("fp", F1 + 4)]
 
 
 def test_the_walk_is_capped_at_32_frames():
@@ -120,3 +143,4 @@ def test_frame_hook_describes_the_stop_thread():
     hook = frame_hook(lambda a: f"{a:#x}", is_code=CODE)
     lines = hook(Stop(), [{"id": "p1.2", "registers": regs, "stack": stack.hex()}])
     assert lines[0] == f"{regs['pc']:#x}" and len(lines) == 3
+    assert lines[1].endswith(" [fp]") and not lines[0].endswith("]")
