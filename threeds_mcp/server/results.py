@@ -146,6 +146,8 @@ class Reason(str, Enum):
     C10_SCAN_HIT = "c10_scan_hit"  # REFUSED: the scan found names, SVCs or NAND ids and the human did not say yes (R10.2)
     NETLOADER_ABSENT = "netloader_absent"  # FAILED: nothing answered on the netloader port; nothing was sent
     PROBE_WRITE_RACE = "probe_write_race"  # FAILED (K5): another writer took the request's name between the stat and the rename
+    # K8: the run diff.
+    RUN_INCOMPARABLE = "run_incomparable"  # REFUSED: a run has no results.json, or one of another schema
 
 
 @dataclass(frozen=True)

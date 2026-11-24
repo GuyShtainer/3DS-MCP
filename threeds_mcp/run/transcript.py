@@ -266,6 +266,11 @@ class RunStore:
         self.write_failures = 0
 
     # ---- facade ---------------------------------------------------------------------------
+    @property
+    def runs_root(self) -> Path:
+        """The folder holding the run folders (``<state dir>/runs``)."""
+        return self._root
+
     def current(self) -> RunInfo | None:
         """The open run, or None."""
         with self._lock:

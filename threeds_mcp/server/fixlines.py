@@ -20,6 +20,8 @@ FIX_LINES: Mapping[Reason, str] = {
     Reason.C10_SCAN_HIT: "Guy must say yes at the guard window to send it.",
     Reason.NETLOADER_ABSENT: "Open the Homebrew Menu's network loader (press Y) and use route=\"3dslink\".",
     Reason.PROBE_WRITE_RACE: "another request took this id; send the request again.",
+    # K8
+    Reason.RUN_INCOMPARABLE: "Run both again with this server (it writes results.json when a run ends), then diff.",
 }
 
 

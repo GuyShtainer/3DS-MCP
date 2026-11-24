@@ -18,6 +18,7 @@ from pathlib import Path
 import anyio
 
 from threeds_mcp.config import ir_port, resolve_host, state_dir
+from threeds_mcp.run.diff import build_diff_tools
 from threeds_mcp.run.tools import build_run_tools
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
@@ -97,6 +98,8 @@ def assemble(
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
     registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch()))
+    registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
+                                   lambda: console.calibration.param("shot_noise")))
     registry.add(*extra_specs)
     return registry, gate
 

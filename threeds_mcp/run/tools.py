@@ -10,9 +10,12 @@ the fence; ``Kind.CONSOLE`` would refuse them at the very moment they are needed
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Literal
 
+from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.run.transcript import RecordError, RunRefused
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
@@ -20,6 +23,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
+LOG = logging.getLogger(__name__)
 RUN_BUDGET = ToolBudget(10.0, 0.0)  # local disk work only; no lease needed
 
 _REASONS = {
@@ -58,13 +62,31 @@ async def _latch_state(console: Console, local_latch: Callable[[], str | None]) 
     return latch or local, unreachable
 
 
-def build_run_tools(console: Console, local_latch: Callable[[], str | None]) -> list[ToolSpec]:
+def _write_results(folder: str, provider: Callable[[], ResultsContext] | None) -> bool:
+    """Write ``results.json`` into the finished run's folder; False (logged) on any failure, never an error to the caller."""
+    try:
+        ctx = provider() if provider is not None else ResultsContext()
+        write_results(Path(folder), ctx)
+    except Exception as exc:  # noqa: BLE001 - a summary file must never undo a run end
+        LOG.warning("results.json not written for %s: %r", folder, exc)
+        return False
+    return True
+
+
+def build_run_tools(
+    console: Console,
+    local_latch: Callable[[], str | None],
+    results_context: Callable[[], ResultsContext] | None = None,
+) -> list[ToolSpec]:
     """Return the two run tools bound to ``console``.
 
     ``local_latch`` is REQUIRED (no fail-open default): it reports the server-side latch (the gate's
     ``memory_latch`` or its on-disk records, e.g. ``lambda: gate.memory_latch or gate.peek_latch()``); the guard's
     own latch is read from ``guard.status``. PASS needs a reachable guard and a readable local latch.
     ``console.run`` must be the real ``RunStore`` (``end`` takes the ``latched`` keyword).
+    ``results_context`` (optional) supplies what ``results.json`` needs beyond the run folder (K8): build id, route,
+    tags, steps and the probe's counters. A run end writes ``results.json`` either way; without a context it carries
+    the folder's shots and empty counters.
     """
 
     async def n3ds_run_start(session: GateSession, label: str = "run") -> ToolResult:
@@ -92,7 +114,9 @@ def build_run_tools(console: Console, local_latch: Callable[[], str | None]) -> 
             return refused(_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
-        return ok(f"run ended {verdict}", **dataclasses.asdict(info))
+        wrote = _write_results(info.folder, results_context)
+        return ok(f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)"),
+                  **dataclasses.asdict(info))
 
     return [
         ToolSpec("n3ds_run_start", n3ds_run_start, Kind.SAFETY, n3ds_run_start.__doc__ or "", RUN_BUDGET, inert_ok=True),

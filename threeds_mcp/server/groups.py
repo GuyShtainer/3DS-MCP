@@ -66,7 +66,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
              "processes", "launch", "kill", "read", "put", "rm", "ls", "cia_inspect", "save_copy", "manifest_accept",
              "install_cia", "close", "return_to", "screen", "stream_start", "stream_stop", "watch", "mkdir", "rename", "hash",
              "crash_list", "crash_get", "tree_put", "job_status", "job_cancel", "title_list", "title_install", "title_delete",
-             "3dsx_run"),
+             "3dsx_run", "run_diff"),
     everything=("camera_frame", "peek", "probe_status", "probe_counters", "probe_log", "probe_hush", "probe_frame",
                 "probe_mem", "reboot", "preflight", "keep_awake", "quiet", "net_release", "record", "grant_folder", "grant_revoke", "grants"),
 )  # fmt: skip
