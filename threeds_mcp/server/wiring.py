@@ -70,6 +70,7 @@ from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.linktools import build_link_tools
+from threeds_mcp.server.radiorecord import build_radio_gate
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import RouteTable
 from threeds_mcp.server.spec import ToolSpec
@@ -99,11 +100,13 @@ class Wiring:
     client: GdbClient | None = None
     memory: MemoryTransport | None = None
     arm_link: ArmLink | None = None  # the link's ARM for the gate (M5-1); None for an inert console
+    radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
         job counts as busy, and keeps foreground console tools out)."""
         self._gates[:] = [gate]
+        gate.radio = self.radio  # WO-3: a console tool meets the record of a Wi-Fi off the Mac asked for
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
         if self.client is not None:
@@ -234,6 +237,7 @@ def build_wiring(
     wiring = Wiring(console=None, link=link)  # type: ignore[arg-type]  # set below
     routes = RouteTable(_detector(host), time.monotonic)
     wiring.routes = routes
+    wiring.radio = build_radio_gate(routes, lambda: where)
     wiring.extras.append(lambda: {"route": routes.describe()})
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
@@ -315,7 +319,7 @@ def build_wiring(
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
         *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
-        *build_link_tools(routes),
+        *build_link_tools(routes, radio_directory=lambda: where),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]

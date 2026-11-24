@@ -36,7 +36,7 @@ DETECT_IO_S = 3.0  # then HELLO (and AUTH, STATUS): the console answers these in
 CAP_NAMES: dict[int, str] = {  # PROTOCOL.md section 7
     0: "hello_auth_status", 1: "raw_shot", 2: "pairing_ops_progress", 3: "arm", 4: "files", 5: "self_update",
     6: "title_list", 7: "install", 8: "delete", 9: "jpeg_shot", 10: "stream", 11: "reboot_self_remove", 12: "grants",
-    13: "lossless_shot",
+    13: "lossless_shot", 14: "radio_off",
 }  # fmt: skip
 CAP_HELLO = 0
 CAP_RAW_SHOT = 1
@@ -49,6 +49,7 @@ CAP_DELETE = 8
 CAP_REBOOT = 11
 CAP_GRANTS = 12
 CAP_LOSSLESS = 13  # SHOT format 2
+CAP_RADIO_OFF = 14  # RADIO_OFF and STATUS bytes 130 to 135 (WIRELESS-OFF.md 26.2)
 STATE_FLAG_NAMES: dict[int, str] = {0: "paired", 1: "inert", 2: "paused_after_failed_start", 3: "pairing_code_shown",
                                     4: "autostart_skipped"}  # fmt: skip
 
