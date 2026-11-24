@@ -23,3 +23,12 @@ def test_start_link_attaches_the_file_layer_after_cmd_init():
 def test_the_file_state_is_static_not_a_stack_copy():
     text = SRC.read_text()
     assert "\nstatic CmdFs g_fs;" in text
+
+
+def test_apply_live_pushes_allow_write_to_the_file_layer():
+    """B1 (M6d fix look): a page preset with allow_write off must reach the running file layer, not wait for the next link start."""
+    text = (SRC.parent / "mcp_main.c").read_text()
+    a = text.index("static void apply_live(")
+    body = text[a:text.index("static void req_reset(")]
+    assert "cmd_fs_set_allow_write(c, (g_cfg.perm_bits & 1u) != 0u)" in body
+    assert body.index("plat_unlock()") < body.index("cmd_fs_set_allow_write(")
