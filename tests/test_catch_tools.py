@@ -58,7 +58,8 @@ async def _until_ended(rig) -> None:
     with anyio.fail_after(4):
         while rig.g.client.catch_session.ended is None:
             await anyio.sleep(0.02)
-        await anyio.sleep(0.1)
+        while rig.g.client.catch_session.ended.result == "":  # the loss is marked at once; its resume proof answers later (result "" until then)
+            await anyio.sleep(0.02)
 
 
 # ---- n3ds_catch_log -------------------------------------------------------------------------------------------------------------
