@@ -357,7 +357,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         if live is None and not arming.left_on and not arming.armed:
             raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
         if live is not None and live.ended is None and kill_if_stopped and not calibration.flag("gdb_kill"):
-            raise Refused(Reason.FLAG_OFF, "kill_if_stopped needs the gdb_kill flag; reboot the console to end a stopped catch without it")
+            raise Refused(Reason.FLAG_OFF, "kill_if_stopped needs the gdb_kill flag; set it in the calibration, or end a stopped catch with the console's power button (n3ds_reboot is refused while the catch lives)")
 
         async def run() -> ToolResult:
             lost: ToolResult | None = None

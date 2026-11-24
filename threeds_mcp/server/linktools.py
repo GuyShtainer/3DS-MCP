@@ -212,10 +212,10 @@ def build_link_tools(
         """Put the link in quiet mode for ``seconds`` (0 ends it, at most 3600): the stream stops and bulk jobs pause, so a
         timing-sensitive test is not disturbed (link only). A lost reply is answered once more; if that is lost too the
         result is UNKNOWN and latches."""
-        if (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger
-            return held
         if not 0 <= seconds <= frames.QUIET_MAX_MS // 1000:
             return refused(Reason.BAD_ARGUMENT, "seconds are 0 to 3600 (0 ends quiet mode)")
+        if seconds > 0 and (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger; ending quiet is always allowed
+            return held
         what = "quiet off" if seconds == 0 else f"quiet {seconds} s"
         return await _link_command(session, "n3ds_quiet", CAP_PAIRING_OPS, what, lambda lk, b: lk.quiet(seconds * 1000, b))
 

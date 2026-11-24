@@ -1049,9 +1049,9 @@ class GdbClient:
             raise Refused(Reason.NOT_CAUGHT, "no catch run is live")
         name = session.name
         async with self._lock:
-            if kill:
+            if kill and session.state == "stopped":
                 self._event("process_changing", name)
-            how = await session.end(kill_if_stopped=kill, kill=kill, why="asked")
+            how = await session.end(kill_if_stopped=kill, kill=False, why="asked")  # S1: a running app is detached, never killed here
             await self._release_session(session)
             if how != "killed":
                 return how

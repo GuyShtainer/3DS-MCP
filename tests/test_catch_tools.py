@@ -199,6 +199,16 @@ async def test_end_stopped_with_kill(isolated_env, tmp_path) -> None:
         assert not result.is_error and "killed" in result.text and link.disarms == 1
 
 
+async def test_end_running_with_kill_if_stopped_is_detached_not_killed(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        link = Hooks()
+        specs, _ = tools(rig, link)
+        await _caught(rig, specs)  # running
+        result = await specs["n3ds_catch_end"](None, True)  # S1
+        assert not result.is_error and "killed" not in result.text and link.disarms == 1
+        assert rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("D;") != []
+
+
 async def test_end_kill_needs_the_flag(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path, flags=("gdb_attach", "gdb_launch_vrun")) as rig:
         specs, _ = tools(rig)
@@ -206,6 +216,7 @@ async def test_end_kill_needs_the_flag(isolated_env, tmp_path) -> None:
         with pytest.raises(Refused) as caught:
             await specs["n3ds_catch_end"](None, True)
         assert caught.value.reason is Reason.FLAG_OFF
+        assert "power button" in caught.value.text  # S3: the text names a way that works
 
 
 async def test_end_after_loss_still_owes_the_disarm(isolated_env, tmp_path) -> None:

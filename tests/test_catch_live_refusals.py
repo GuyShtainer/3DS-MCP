@@ -69,3 +69,20 @@ async def test_title_install_refused_catch_live() -> None:
 
 # WO-3 (n3ds_wireless_off refused catch_live): the radio-off tool is not on main at this base, so there is nothing to guard yet;
 # Reason.CATCH_WIRELESS_OFF stays declared in ToolSpec.reasons and the test lands with the tool.
+
+
+async def test_quiet_zero_is_never_refused_by_a_live_catch() -> None:
+    """S2 (R1.7): ending quiet mode (seconds=0) is always allowed; only starting it is refused. A bad range is BAD_ARGUMENT first."""
+    from unittest.mock import AsyncMock
+
+    from threeds_mcp.server.linktools import build_link_tools
+    from threeds_mcp.server.results import refused
+
+    routes = MagicMock()
+    routes.resolve = AsyncMock(return_value=SimpleNamespace(refusal=refused(Reason.LINK_NOT_PAIRED, "no route in this test")))
+    quiet = {s.name: s.fn for s in build_link_tools(routes, catch_client=lambda: holder())}["n3ds_quiet"]
+    result = await quiet(None, 0)
+    assert result.reason is Reason.LINK_NOT_PAIRED  # it got past the guard, to the route
+    assert (await quiet(None, 60)).reason is Reason.CATCH_LIVE
+    bad = await quiet(None, 4000)
+    assert bad.is_error and bad.reason is Reason.BAD_ARGUMENT
