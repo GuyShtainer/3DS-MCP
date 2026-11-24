@@ -14,3 +14,4 @@ class Tag(str, Enum):
     INPUTS_OVERRIDDEN = "inputs overridden"
     HUMAN_STEP = "human step"
     EMULATOR = "emulator"
+    NOT_OUR_BUILD = "debugged a title we did not build"
