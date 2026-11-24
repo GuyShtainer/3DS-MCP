@@ -2537,19 +2537,14 @@ int cmd_update_info(const CmdCtx *c, uint32_t *build, uint8_t sha4[4])
     return ready;
 }
 
-/* Forget the staged update and delete its file (X, or a file that no longer passes). */
-static void upd_drop(CmdFs *fs)
-{
-    plat_lock();
-    fs->upd_ready = 0;
-    plat_unlock();
-    (void)plat_fs_delete(UPD_NEW);
-}
-
+/* Forget the staged update and delete its file (X, or a file that no longer passes: cmd_update_use calls this too). */
 void cmd_update_discard(CmdCtx *c, const uint8_t sha4[4])
 {
     if (c != NULL && c->fs != NULL && c->fs->upd_ready && memcmp(c->fs->upd_sha, sha4, 4u) == 0) {
-        upd_drop(c->fs);
+        plat_lock();
+        c->fs->upd_ready = 0;
+        plat_unlock();
+        (void)plat_fs_delete(UPD_NEW);
     }
 }
 
@@ -2578,7 +2573,7 @@ void cmd_update_use(CmdCtx *c, const uint8_t sha4[4])
         return;
     }
     if (upd_verify(fs, UPD_NEW, size, sha) != 0u) {
-        upd_drop(fs); /* it no longer passes: never swapped, and gone */
+        cmd_update_discard(c, sha4); /* it no longer passes: never swapped, and gone */
         return;
     }
     memset(&t, 0, sizeof t);
