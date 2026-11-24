@@ -29,6 +29,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 
+WRITE_RACE = frozenset({Reason.PROBE_WRITE_RACE})  # K5: a request name taken by another writer
 MEM_FLAGS = ("probe_memory", "gdb_attach")
 INLINE_PNG_MAX = 1_000_000
 
@@ -171,11 +172,11 @@ def build_probe_tools(
         return ok(f"{app} hushed for {seconds} s", **data)
 
     specs = [
-        ToolSpec("n3ds_probe_status", n3ds_probe_status, Kind.CONSOLE, n3ds_probe_status.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_status),
-        ToolSpec("n3ds_probe_counters", n3ds_probe_counters, Kind.CONSOLE, n3ds_probe_counters.__doc__ or "", counters_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_counters),
-        ToolSpec("n3ds_probe_log", n3ds_probe_log, Kind.CONSOLE, n3ds_probe_log.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_log),
-        ToolSpec("n3ds_probe_frame", n3ds_probe_frame, Kind.CONSOLE, n3ds_probe_frame.__doc__ or "", frame_budget, needs_gdb=True, requires_flag=("probe_files", "probe_frame"), precheck=pre_frame),
-        ToolSpec("n3ds_probe_hush", n3ds_probe_hush, Kind.CONSOLE, n3ds_probe_hush.__doc__ or "", hush_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_hush),
+        ToolSpec("n3ds_probe_status", n3ds_probe_status, Kind.CONSOLE, n3ds_probe_status.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_status, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_counters", n3ds_probe_counters, Kind.CONSOLE, n3ds_probe_counters.__doc__ or "", counters_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_counters, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_log", n3ds_probe_log, Kind.CONSOLE, n3ds_probe_log.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_log, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_frame", n3ds_probe_frame, Kind.CONSOLE, n3ds_probe_frame.__doc__ or "", frame_budget, needs_gdb=True, requires_flag=("probe_files", "probe_frame"), precheck=pre_frame, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_hush", n3ds_probe_hush, Kind.CONSOLE, n3ds_probe_hush.__doc__ or "", hush_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_hush, reasons=WRITE_RACE),
     ]  # fmt: skip
     prechecks: dict[str, Callable[[Mapping[str, Any]], None]] = {
         "n3ds_probe_status": pre_status, "n3ds_probe_counters": pre_counters, "n3ds_probe_log": pre_log,
