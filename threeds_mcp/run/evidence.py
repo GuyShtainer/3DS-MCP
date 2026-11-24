@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -37,7 +38,39 @@ def evidence_path(run: object, kind: str, name: str) -> Path:
             raise EvidenceRefused(f"{part!r} is not a plain file or folder name")
     if _inside_git_tree(folder):
         raise EvidenceRefused("the run folder is inside a git work tree")
-    for directory in (folder, folder / kind):
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(directory, 0o700)
-    return folder / kind / name
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private_dir(folder)
+    sub = folder / kind
+    if sub.is_symlink():
+        raise EvidenceRefused(f"{kind!r} in the run folder is a link")
+    sub.mkdir(mode=0o700, exist_ok=True)
+    _private_dir(sub)
+    target = sub / name
+    if target.is_symlink():
+        raise EvidenceRefused(f"{name!r} in the {kind!r} folder is a link")
+    return target
+
+
+def _private_dir(directory: Path) -> None:
+    """chmod 0700 a folder without following a link at its name (a link is refused)."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise EvidenceRefused(f"{directory.name!r} is not a plain folder: {exc.strerror}") from exc
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def write_evidence(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` (from ``evidence_path``) 0600, never through a link at the name (``OSError`` otherwise)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path.name} is not a regular file")
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)

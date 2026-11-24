@@ -37,7 +37,9 @@ import anyio.abc
 from anyio.abc import SocketAttribute
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.gdb import catchrecord
 from threeds_mcp.gdb.bootinfo import BootBlock, parse_last_block
+from threeds_mcp.gdb.catch import CatchSession, set_keepalive
 from threeds_mcp.gdb.policy import is_denied, normalise
 from threeds_mcp.gdb.rsp import (
     MEM_READ_MAX,
@@ -187,6 +189,36 @@ SELECTED_TEXT = (
 )
 
 
+@dataclass
+class CatchDeps:
+    """What the wiring gives the client for catch runs (``gdb/`` imports nothing from ``server/``'s gate): ``latch(console_id,
+    reason, text)`` is ``Gate.latch_from_task``; ``touch`` is ``MachineLock.touch``; ``hooks(session)`` registers the
+    ``LinkWatch`` and link STATUS hooks and returns their removers; ``run_dir`` is where ``<run>/catch/`` lives (None: no files)."""
+
+    latch: Callable[[str, Reason, str], Awaitable[None]]
+    console_id: str = "n1"
+    touch: Callable[[], None] | None = None
+    hooks: Callable[[CatchSession], list[Callable[[], None]]] | None = None
+    run_dir: Callable[[], Path | None] | None = None
+    record_dir: Path | None = None
+    boot_count: Callable[[], int | None] | None = None
+    armed_bits: Callable[[], int] | None = None
+
+
+class _UnlockedReader:
+    """The resume proof's view of the client: ``lost()`` holds the client's ``_lock`` while it runs the proof, so its reads must not
+    take it again (anyio's lock is not re-entrant)."""
+
+    def __init__(self, client: GdbClient) -> None:
+        self._client = client
+
+    def resolve_target(self, target: str) -> Manifest:
+        return self._client.resolve_target(target)
+
+    async def read(self, target: str, symbol: str, count: int) -> bytes:
+        return await self._client.read(target, symbol, count, _locked=False)
+
+
 class GdbClient:
     """Implements ``GdbFacade`` (``processes``, ``read``, ``last_luma``, ``check``) plus ``kill`` / ``launch`` / ``clock_refresh`` helpers."""
 
@@ -226,6 +258,10 @@ class GdbClient:
         self._luma: LumaInfo | None = None
         self._attached: Attached | None = None
         self._owned: set[str] = set()
+        self._catch: CatchSession | None = None  # the last (or live) catch session; ``_live_catch`` says whether it still holds the target
+        self._spawn: Callable[..., object] | None = None  # late-bound: the task group does not exist when the wiring is built (N4)
+        self._catch_deps: CatchDeps | None = None
+        self.catch_note = ""  # why the last catch=true launch ran uncaught ("" when it was caught or not asked)
         self._closed_at: float | None = None
         self.connections = 0
         self.last_read: ReadStamp | None = None
@@ -269,9 +305,41 @@ class GdbClient:
         if self._on_event is not None:
             self._on_event(event, name)
 
+    # ---- catch sessions (KIT-PLAN R1.4) ---------------------------------------------------------------
+    def configure_catch(self, deps: CatchDeps) -> None:
+        self._catch_deps = deps
+
+    def set_spawn(self, spawn: Callable[..., object] | None) -> None:
+        """``task_group.start_soon`` once the server's task group is open; None at shutdown. A catch asked before it is REFUSED."""
+        self._spawn = spawn
+
+    @property
+    def catch_session(self) -> CatchSession | None:
+        """The last catch session of this run (live or ended), or None."""
+        return self._catch
+
+    def _live_catch(self) -> CatchSession | None:
+        session = self._catch
+        return session if session is not None and session.ended is None else None
+
+    def _conn_for(self, purpose: str) -> None:
+        """R1.4 (e): called inside ``_drop``, ``_open`` and ``_ensure`` so a site added later cannot skip it. With no session it does
+        nothing; with one live, a site that would drop, open or hand out a socket is REFUSED and the session's socket stays open."""
+        session = self._live_catch()
+        if session is None:
+            return
+        reason = Reason.CATCH_STOPPED if session.state == "stopped" else Reason.CATCH_LIVE
+        raise Refused(reason, f"a catch run holds {session.name}: {purpose} would detach it")
+
+    def _set_attached(self, attached: Attached | None) -> None:
+        """The one place ``_attached`` is set (R1.4 (g)): never beside a live session."""
+        assert attached is None or self._live_catch() is None  # noqa: S101
+        self._attached = attached
+
     # ---- connection -------------------------------------------------------------------------------
     async def _drop(self) -> None:
         """Close the control connection (Luma detaches and resumes whatever it held) and forget its state."""
+        self._conn_for("dropping the connection")
         conn, self._conn = self._conn, None
         self._check = None
         self._attached = None
@@ -286,8 +354,15 @@ class GdbClient:
         handshake handler classifies it as it always did."""
         return await conn.transact("?", timeout) == b"W00"
 
+    def _raw_conn(self, purpose: str) -> RspStream | None:
+        """The control connection for a site that talks to it directly (R1.4 (e)): the guard first, so under a live catch session
+        the site is REFUSED and never sees a socket the reader owns."""
+        self._conn_for(purpose)
+        return self._conn
+
     async def _open(self) -> LumaCheck:
         """Connect, negotiate, and read the Luma version: a NEW connection is a NEW Luma check."""
+        self._conn_for("opening a new connection")
         await self._drop()
         if self._closed_at is not None:
             wait = self._pause - (anyio.current_time() - self._closed_at)
@@ -341,6 +416,7 @@ class GdbClient:
 
     async def _ensure(self) -> RspStream:
         """The checked control connection, opening one (and checking Luma) when there is none."""
+        self._conn_for("handing out the control connection")
         check = self._check if self._conn is not None and self._check is not None else await self._open()
         self._require(check)
         assert self._conn is not None  # a passing check always has a connection  # noqa: S101
@@ -349,6 +425,11 @@ class GdbClient:
     async def _list(self) -> tuple[RspStream, list[ProcessInfo]]:
         """``osdata`` processes; a reused connection that fails is replaced once (a reboot looks like this)."""
         for attempt in (1, 2):
+            session = self._live_catch()
+            if session is not None:  # R1.4 (e): the osdata goes through the session; a failure there is the session's loss
+                found = [ProcessInfo(pid, name) for pid, name in parse_processes(await session.osdata())]
+                self._note_processes(found)
+                return session.stream, found
             reused = self._conn is not None
             conn = await self._ensure()
             try:
@@ -381,6 +462,8 @@ class GdbClient:
     async def check(self) -> LumaCheck:
         """Luma version and debugger state, once per connection (gate step 7). Connects when needed."""
         async with self._lock:
+            if self._live_catch() is not None and self._check is not None:
+                return self._check  # the reader owns the socket: a session's check is its cached one (a loss is the session's)
             if self._conn is not None and self._check is not None:
                 if not await self._conn.peer_closed(EDGE_PROBE_S):
                     return self._check
@@ -391,23 +474,23 @@ class GdbClient:
     async def processes(self) -> list[ProcessInfo]:
         """List processes (``osdata``); no attach."""
         async with self._lock:
-            if self._attached is not None:
+            if self._attached is not None and self._live_catch() is None:
                 await self._drop()
             _, found = await self._list()
             return found
 
     # ---- boot.txt, symbols ---------------------------------------------------------------------------
-    async def _boot(self, manifest: Manifest) -> BootBlock:
-        return (await self._boot_text(manifest))[0]
+    async def _boot(self, manifest: Manifest, *, _locked: bool = True) -> BootBlock:
+        return (await self._boot_text(manifest, _locked=_locked))[0]
 
-    async def _boot_text(self, manifest: Manifest) -> tuple[BootBlock, str]:
+    async def _boot_text(self, manifest: Manifest, *, _locked: bool = True) -> tuple[BootBlock, str]:
         """(the last boot block, the boot file text it came from): no shared attribute is read between awaits."""
         path = boot_path(manifest)
         if path is None:
             raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} lists no boot.txt")
         in_probe = _in_probe_tree(path)
         if in_probe:  # path-based, whatever the flags (review M2): a boot file the app owns keeps Phase 1's rules
-            await self._require_hello(manifest)
+            await self._require_hello(manifest, _locked=_locked)
         try:
             raw = await (self._files.get_probe_answer(path, proc8=manifest.process_name[:8]) if in_probe else self._files.get(path))  # type: ignore[attr-defined]
             text = raw.decode(errors="replace")
@@ -419,13 +502,13 @@ class GdbClient:
             self._on_boot(manifest.name, text)  # the manifest registry re-resolves the regions from this boot.txt
         return parse_last_block(text), text
 
-    async def _require_hello(self, manifest: Manifest) -> None:
+    async def _require_hello(self, manifest: Manifest, *, _locked: bool = True) -> None:
         """A boot file inside the probe tree (``sdmc:/3ds-mcp/probe/``: the probe's own append at ``mcpprobe_start``) is read
         only after a ``hello`` was answered in the running pid (that proves ``mcpprobe_start`` ran, i.e. the app closed its
         boot block; PLAN 3.8). The rule depends on the PATH, never on the flags: with the probe flags off no hello can have
         been answered, so such a read is REFUSED PROBE_ABSENT (fail closed). A boot file the app owns, outside the probe
         tree (the test app's ``sdmc:/3ds-mcp/testapp/boot.txt``), is read as in Phase 1."""
-        found = await self.processes()
+        found = await self.processes() if _locked else (await self._list())[1]  # unlocked: the caller (the resume proof) holds ``_lock``
         pids = [p.pid for p in found if process_key(p.name) == process_key(manifest.process_name)]
         if self._hello_seen is None or len(pids) != 1 or not self._hello_seen(manifest, pids[0]):
             raise Refused(Reason.PROBE_ABSENT, "no `hello` answered in this pid yet: the boot block may still be open")
@@ -487,7 +570,7 @@ class GdbClient:
         return budget
 
     # ---- read ---------------------------------------------------------------------------------------
-    async def read(self, target: str, where: str | int, length: int) -> bytes:
+    async def read(self, target: str, where: str | int, length: int, *, _locked: bool = True) -> bytes:
         """Read ``length`` bytes of manifest process ``target`` at a symbol (from ``boot.txt``) or an address.
 
         Raises ``Refused`` (nothing attached), ``Unknown`` (a crash, a vanished process or a detach that was not
@@ -498,10 +581,10 @@ class GdbClient:
         self._require_flag("gdb_attach")
         build_wanted = bool(manifest.build_id_symbol)
         budget = self._halt_budget(length, build_read=build_wanted)
-        boot = await self._boot(manifest)
+        boot = await self._boot(manifest, _locked=_locked)
         manifest = self.resolve_target(target)  # again: reading boot.txt refreshed the readable regions (wiring)
         address = self._address(manifest, boot, where, length)
-        return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget)
+        return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget, _locked=_locked)
 
     async def read_symbol_span(
         self, target: str, symbol: str, offset: int, length: int, *, boot: BootBlock | None = None
@@ -531,22 +614,44 @@ class GdbClient:
         return out
 
     async def _read_checked(
+        self, manifest: Manifest, address: int, length: int, build: tuple[int, bytes] | None, budget: float, *, _locked: bool = True
+    ) -> bytes:
+        if not _locked:  # the resume proof runs under the client lock already (a session's ``lost``)
+            return await self._read_checked_body(manifest, address, length, build, budget)
+        async with self._lock:
+            return await self._read_checked_body(manifest, address, length, build, budget)
+
+    async def _catch_read(self, session: CatchSession, manifest: Manifest, address: int, length: int, build: tuple[int, bytes] | None) -> bytes:
+        """R1.4 (a): a read of the caught process goes through the session (interrupt, read, continue)."""
+        if normalise(manifest.process_name) != normalise(session.name):
+            raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {manifest.process_name} cannot be read until it ends")
+        started = anyio.current_time()
+        if build is not None:
+            self._verify_build(await session.read(build[0], len(build[1]) + 1), build[1])
+        before = self._clock.wall()
+        data = await session.read(address, length)
+        self.last_read = ReadStamp(before, self._clock.wall(), True, anyio.current_time() - started)
+        return data
+
+    async def _read_checked_body(
         self, manifest: Manifest, address: int, length: int, build: tuple[int, bytes] | None, budget: float
     ) -> bytes:
-        async with self._lock:
-            running_mode = self._calibration.flag("gdb_read_running")
-            name = manifest.process_name
-            if self._attached is not None and not (running_mode and normalise(self._attached.name) == normalise(name)):
-                await self._drop()
-            if self._attached is not None:
-                return await self._read_running(name, address, length, build)
-            _, found = await self._list()
-            match = self._unique(found, name)
-            if match is None:
-                raise Refused(Reason.BAD_ARGUMENT, f"{name} is not running")
-            if is_denied(match.name):
-                raise Refused(Reason.BAD_ARGUMENT, f"{match.name!r} is on the never-attach list")
-            return await self._read_halted(match, address, length, build, budget, leave_running=running_mode)
+        session = self._live_catch()
+        if session is not None:
+            return await self._catch_read(session, manifest, address, length, build)
+        running_mode = self._calibration.flag("gdb_read_running")
+        name = manifest.process_name
+        if self._attached is not None and not (running_mode and normalise(self._attached.name) == normalise(name)):
+            await self._drop()
+        if self._attached is not None:
+            return await self._read_running(name, address, length, build)
+        _, found = await self._list()
+        match = self._unique(found, name)
+        if match is None:
+            raise Refused(Reason.BAD_ARGUMENT, f"{name} is not running")
+        if is_denied(match.name):
+            raise Refused(Reason.BAD_ARGUMENT, f"{match.name!r} is on the never-attach list")
+        return await self._read_halted(match, address, length, build, budget, leave_running=running_mode)
 
     async def _timed(self, conn: RspStream, payload: str, halt: _Halt, budget: float, floor: float = 0.0) -> bytes:
         """One request under ``budget - elapsed`` (at least ``floor``); expiry is ``_Expired``, a stray stop reply ``_Crash``."""
@@ -588,7 +693,7 @@ class GdbClient:
         True when a ``D`` reply confirmed the detach. Bounded by ``CLEANUP_BOUND_S``.
         """
         confirmed = False
-        conn = self._conn
+        conn = self._raw_conn("cleaning up the control connection")
         if conn is not None and not conn.pending:
             with anyio.move_on_after(CLEANUP_BOUND_S):
                 try:
@@ -638,7 +743,7 @@ class GdbClient:
     async def _read_halted(
         self, proc: ProcessInfo, address: int, length: int, build: tuple[int, bytes] | None, budget: float, *, leave_running: bool
     ) -> bytes:
-        conn = self._conn
+        conn = self._raw_conn("a halted read")
         assert conn is not None  # _list just ensured it  # noqa: S101
         halt = _Halt(anyio.current_time())
         stamps: dict[str, float] = {}
@@ -668,7 +773,7 @@ class GdbClient:
                 problem = exc
             if problem is None and leave_running:
                 await self._continue(conn, halt, budget)
-                self._attached = Attached(proc.pid, proc.name)
+                self._set_attached(Attached(proc.pid, proc.name))
             else:
                 await self._detach(conn, halt, budget)  # a failed read detaches too: the process must not stay halted
             if problem is not None:
@@ -700,7 +805,7 @@ class GdbClient:
 
     async def _read_running(self, name: str, address: int, length: int, build: tuple[int, bytes] | None) -> bytes:
         """A read of the process this connection left attached and continued; the build id is checked on every call."""
-        conn = self._conn
+        conn = self._raw_conn("a running read")
         assert conn is not None  # noqa: S101
         halt = _Halt(anyio.current_time())
         chunks = math.ceil(length / MEM_READ_MAX) + (1 if build is not None else 0)
@@ -785,6 +890,11 @@ class GdbClient:
         name = manifest.process_name
         if normalise(name) not in self._owned:
             raise Refused(Reason.BAD_ARGUMENT, f"{name} was not attached or launched by this server")
+        session = self._live_catch()  # R1.4 (e): at method entry, before ``process_changing``, so a refused call has no side effect
+        if session is not None:
+            if normalise(session.name) != normalise(name):
+                raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {name} cannot be attached to kill it until that ends")
+            return await self._kill_caught(session, manifest)
         async with self._lock:
             self._event("process_changing", manifest.name)
             await self._drop()
@@ -831,13 +941,41 @@ class GdbClient:
                 await self._halting(name, again, lambda: self._detach(conn, again, budget))
             return False
 
-    async def launch(self, app: str = TEST_APP_NAME) -> ProcessInfo:
+    async def _release_session(self, session: CatchSession) -> None:
+        """Close the stream of an ended session (Luma frees its debug context) so the next ``_open`` starts clean."""
+        with anyio.CancelScope(shield=True):
+            await session.stream.aclose()
+        self._conn, self._check = None, None
+        self._closed_at = anyio.current_time()
+
+    async def _kill_caught(self, session: CatchSession, manifest: Manifest) -> bool:
+        """``kill`` of the caught process: through the session (``vKill`` on its own connection, never a second attach), then a
+        fresh ``osdata`` read proves it gone. Stopped or running, an explicit kill is the caller's word (``kill=True``)."""
+        name = manifest.process_name
+        async with self._lock:
+            self._event("process_changing", manifest.name)
+            await session.end(kill_if_stopped=True, kill=True, why="killed")
+            await self._release_session(session)
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"vKill of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return True
+            return False
+
+    async def launch(self, app: str = TEST_APP_NAME, catch: bool = False) -> ProcessInfo:
         """Start manifest app ``app`` (``vRun`` of its title id from the SD card), let it run and wait until it is listed.
 
         The test app by default; any other app with an accepted manifest (request X7: a title the link installed; the caller
         proves that, ``gdb/`` does not know the link). The never-attach list is checked first, as for every target. Needs
         ``gdb_launch_vrun`` (``vRun`` is not an attach, so not ``gdb_attach``). OK only when the app appears within
         ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
+
+        ``catch=True`` (KIT-PLAN 2.K1): the debugger stays attached and the app runs under a ``CatchSession``. A live session is
+        checked at method entry, before ``process_changing`` (R1.4 (d), (b)): a stopped one REFUSES the launch, a running one
+        is ended with a checked ``D`` first. A catch asked before the server's task group exists is REFUSED ``catch_unready``.
         """
         self._require_flag("gdb_launch_vrun")
         is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
@@ -847,8 +985,20 @@ class GdbClient:
         if is_denied(manifest.process_name):
             raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
         name, title_id = manifest.process_name, manifest.title_id.upper()
+        if catch and (self._spawn is None or self._catch_deps is None):
+            raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
+        self.catch_note = ""
+        held = self._live_catch()
+        if held is not None and held.state == "stopped":
+            raise Refused(Reason.CATCH_STOPPED, f"a catch run holds {held.name} stopped on a fault: collect it and end it (n3ds_catch_end) before a launch")
         async with self._lock:
+            held = self._live_catch()
+            if held is not None:  # running: end it cleanly first (R1.4 (d)); an unconfirmed D is UNKNOWN and latched by the session
+                await held.end(why="another launch")
+                await self._release_session(held)
             self._event("process_changing", manifest.name)
+            if catch:
+                await self._end_attached_checked()
             await self._drop()
             conn, found = await self._list()
             if self._unique(found, name) is not None:
@@ -857,7 +1007,7 @@ class GdbClient:
             args = ";".join(a.encode().hex() for a in (title_id, SD_MEDIA))
             halt = _Halt(anyio.current_time())
 
-            async def body() -> None:
+            async def body() -> bytes:
                 halt.possibly = True  # BEFORE the first byte of vRun: the new process starts halted at its entry
                 reply = await self._timed(conn, f"vRun;{args}", halt, timeout)
                 if reply[:1] == b"E":
@@ -866,10 +1016,131 @@ class GdbClient:
                     raise GdbError(f"vRun refused: {reply[:40]!r}")
                 conn.attached_pid = stop_pid(reply)
                 self._owned.add(normalise(name))
-                await self._detach(conn, halt, timeout)
+                if not catch:
+                    await self._detach(conn, halt, timeout)
+                return reply  # a caught launch returns the open stream and the entry stop instead of detaching (S2)
 
-            await self._halting(name, halt, body)
+            entry = await self._halting(name, halt, body)
+            if catch:
+                return await self._handover(conn, entry, name, frozenset(p.pid for p in found), timeout)
             return await self._await_listed(timeout, name)
+
+    async def attach(self, name: str, before: frozenset[int] | None) -> ProcessInfo:
+        """R1.9: catch a process that appeared after the AI's own start action. ``before`` is the pid set recorded before that
+        action; a pid in it is REFUSED ``catch_attach_old``, and no ``before`` (no start action in this run) is too. ``vAttach``
+        runs inside ``_halting`` and the same handover as a caught launch follows."""
+        self._require_flag("gdb_attach")
+        manifest = self.resolve_target(name)
+        pname = manifest.process_name
+        if self._spawn is None or self._catch_deps is None:
+            raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
+        if before is None:
+            raise Refused(Reason.CATCH_ATTACH_OLD, "no start action was recorded in this run: only a process that appeared after it may be attached")
+        held = self._live_catch()
+        if held is not None:
+            reason = Reason.CATCH_STOPPED if held.state == "stopped" else Reason.CATCH_LIVE
+            raise Refused(reason, f"a catch run holds {held.name}: end it before attaching another process")
+        self.catch_note = ""
+        async with self._lock:
+            await self._end_attached_checked()
+            await self._drop()
+            conn, found = await self._list()
+            match = self._unique(found, pname)
+            if match is None:
+                raise Refused(Reason.BAD_ARGUMENT, f"{pname} is not running")
+            if is_denied(match.name):
+                raise Refused(Reason.BAD_ARGUMENT, f"{match.name!r} is on the never-attach list")
+            if match.pid in before:
+                raise Refused(Reason.CATCH_ATTACH_OLD, f"{pname} (pid {match.pid}) ran before the start action of this run: it is not attached")
+            timeout = self._rsp_timeout
+            halt = _Halt(anyio.current_time())
+
+            async def body() -> bytes:
+                halt.possibly = True  # BEFORE the first byte of vAttach: Luma halts the process before it replies
+                conn.attached_pid = match.pid
+                reply = await self._timed(conn, f"vAttach;{match.pid:x}", halt, timeout)
+                if reply[:1] == b"E":
+                    halt.possibly = False
+                if not is_stop_reply(reply):
+                    raise GdbError(f"vAttach of {pname} refused: {reply[:40]!r}")
+                self._owned.add(normalise(pname))
+                return reply
+
+            entry = await self._halting(pname, halt, body)
+            return await self._handover(conn, entry, pname, before, timeout)
+
+    async def _end_attached_checked(self) -> None:
+        """R1.4 (g): a session never starts beside ``_attached``; that attachment is ended with a checked ``D`` first (an
+        unconfirmed one is UNKNOWN and no session starts)."""
+        conn = self._raw_conn("ending the attachment")
+        if self._attached is None or conn is None:
+            return
+        halt = _Halt(anyio.current_time(), possibly=True)
+        await self._halting(self._attached.name, halt, lambda: self._detach(conn, halt, self._rsp_timeout))
+        self._set_attached(None)
+
+    async def _handover(self, conn: RspStream, entry: bytes, name: str, before: frozenset[int], timeout: float) -> ProcessInfo:
+        """S2: one step after ``_halting`` returns. B1's record first (a failed write: a checked ``D`` and an uncaught launch), then
+        the session takes the stream and the entry stop; while the app is still stopped at its entry it is confirmed listed (the
+        session's stopped ``osdata``), its thread selected, and ``c`` sent through the session. A failure after the session exists
+        is the session's own loss (R1.4 (c))."""
+        deps = self._catch_deps
+        assert deps is not None and self._spawn is not None  # noqa: S101 - launch checked both before any packet
+        pid = conn.attached_pid or 0
+        try:
+            catchrecord.write(deps.console_id, pid, "stopped", directory=deps.record_dir)
+        except catchrecord.CatchRecordError:
+            halt = _Halt(anyio.current_time(), possibly=True)
+            await self._halting(name, halt, lambda: self._detach(conn, halt, timeout))
+            self.catch_note = "catch off: the catch record could not be written"
+            return await self._await_listed(timeout, name)
+        raw = conn.raw_socket()
+        if raw is not None:
+            set_keepalive(raw)
+        latch, console_id = deps.latch, deps.console_id
+
+        async def session_latch(reason: Reason, text: str) -> None:
+            await latch(console_id, reason, text)
+
+        async def proof() -> str:
+            from threeds_mcp.gdb.proof import resume_proof  # noqa: PLC0415 - proof.py imports this module
+
+            return await resume_proof(_UnlockedReader(self), name)
+
+        session = CatchSession(
+            conn, pid=pid, name=name, console_id=console_id, latch=session_latch, proof=proof, lock=self._lock,
+            run_dir=deps.run_dir() if deps.run_dir else None, record_dir=deps.record_dir, timeout=timeout,
+            halt_budget=self._calibration.param("halt_budget_s"), touch=deps.touch, before=before,
+            boot_count=deps.boot_count() if deps.boot_count else None,
+        )  # fmt: skip
+        self._conn = None  # the session owns the stream; ``_check`` stays so ``check`` answers from it while the session lives
+        self._catch = session
+        session.bind_spawn(self._spawn)
+        session.start(self._spawn)
+        if deps.hooks is not None:
+            for remove in deps.hooks(session):
+                session.add_unhook(remove)
+        try:
+            await session.on_stop(entry, entry=True)
+            found = [ProcessInfo(p, n) for p, n in parse_processes(await session.osdata())]
+            self._note_processes(found)
+            proc = self._unique(found, name)
+            if proc is None or proc.pid != pid:
+                await session.end(kill_if_stopped=True, why="not listed")
+                await self._release_session(session)
+                raise GdbError(f"vRun succeeded but {name} is not in the process list: the catch was ended")
+            thread = session.last_stop.thread if session.last_stop else ""
+            if re.fullmatch(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+", thread):
+                selected = await session.request(f"Hg{thread}", "ok")
+                if selected != b"OK":
+                    raise GdbError(f"the thread select was refused: {selected[:24]!r}")
+            await session.continue_()
+            return proc
+        except BaseException as exc:  # S9: every exception once the session exists (a cancel too) is its loss: the app is stopped under it
+            if session.ended is None:  # an ``end`` (not listed) or a loss the session already made is not made twice
+                with anyio.CancelScope(shield=True):
+                    await session.lose(f"launch handover error: {type(exc).__name__}")
+            raise
 
     async def _await_listed(self, timeout: float, name: str = TEST_APP_NAME) -> ProcessInfo:
         """Poll ``osdata`` until the launched app is listed (exactly once), else ``Unknown`` + latch."""

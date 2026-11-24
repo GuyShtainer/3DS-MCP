@@ -11,7 +11,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from threeds_mcp.manifests.schema import (
     valid_name,
 )
 from threeds_mcp.server.facade import Manifest
+from threeds_mcp.server.results import Reason, Refused
 
 MAX_FILES_PER_DIR = 64
 ACCEPT_TOOL = "n3ds_manifest_accept"
@@ -56,6 +57,10 @@ def default_recipes_dir() -> Path:
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
+class FileTooLarge(ManifestError):
+    """A file is over the read limit (a typed error, so callers never match its message)."""
+
+
 def _read_regular(path: Path, limit: int, what: str, *, owned: bool = False) -> bytes:
     """Read a plain file at most ``limit`` bytes: opened without following links and checked on the descriptor.
 
@@ -72,7 +77,7 @@ def _read_regular(path: Path, limit: int, what: str, *, owned: bool = False) -> 
         if not stat.S_ISREG(info.st_mode):
             raise ManifestError(f"{what} is not a plain file")
         if info.st_size > limit:
-            raise ManifestError(f"{what} is larger than {limit} bytes")
+            raise FileTooLarge(f"{what} is larger than {limit} bytes")
         if owned and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
             raise ManifestError(f"{what} is not owned by you, or is writable by others")
         with os.fdopen(fd, "rb", closefd=False) as handle:
@@ -83,6 +88,22 @@ def _read_regular(path: Path, limit: int, what: str, *, owned: bool = False) -> 
 
 def _read_small(path: Path) -> bytes:
     return _read_regular(path, MAX_MANIFEST_BYTES, "manifest")
+
+
+@dataclass(frozen=True)
+class CrashSymbols:
+    """The crash decoder's view of one accepted manifest."""
+
+    name: str
+    build_id_symbol: str
+    expected_build_id: str | None
+    read_elf: Callable[[], bytes]
+
+
+def _symbolize_cap() -> int:
+    from threeds_mcp.gdb.symbolize import MAX_SYMBOLIZE_ELF_BYTES  # local: symbolize imports the manifest ELF reader
+
+    return MAX_SYMBOLIZE_ELF_BYTES + 1
 
 
 class ManifestRegistry:
@@ -270,6 +291,39 @@ class ManifestRegistry:
             except (OSError, ElfError, ManifestError):
                 unusable = True
         return None, unusable
+
+    def crash_symbols(self, title_id: str) -> CrashSymbols | None:
+        """What the crash decoder needs for the accepted manifest whose title id is ``title_id`` (16 hex digits), or None.
+
+        ``expected_build_id`` is the last resolution's build id (from boot.txt), None when none was read yet; the symbolizer
+        then refuses ``elf_mismatch`` rather than trust an ELF of unknown age. ``read_elf`` opens the ELF as ``_load_elf`` does
+        (no links, regular file, owned by this user, inside an ELF folder) and reads at most the symbolizer cap plus one byte.
+        """
+        wanted = title_id.upper()
+        model = next((e.model for e in self._entries if e.status == "accepted" and e.model and e.model.title_id.upper() == wanted), None)
+        if model is None:
+            return None
+        resolution = self._resolutions.get(model.name)
+        return CrashSymbols(model.name, model.build_id_symbol, (resolution.build_id or None) if resolution else None,
+                            lambda: self._read_symbolize_elf(model))
+
+    def _read_symbolize_elf(self, model: ManifestModel) -> bytes:
+        if ELF_STEM.fullmatch(model.title) is None:
+            raise Refused(Reason.ELF_MISMATCH, "the manifest's title is not a plain name, so no ELF can be looked up for it")
+        for folder in self._elf_dirs:
+            try:
+                root = Path(os.path.realpath(folder))
+                path = root / f"{model.title}.elf"
+                if Path(os.path.realpath(path)).parent != root:
+                    continue
+                return _read_regular(path, _symbolize_cap(), "ELF", owned=True)
+            except FileNotFoundError:
+                continue
+            except FileTooLarge as exc:
+                raise Refused(Reason.ELF_TOO_BIG, "the ELF is over the 64 MiB symbolizer cap") from exc
+            except (OSError, ManifestError):
+                continue
+        raise Refused(Reason.ELF_MISMATCH, f"no ELF for {model.title} was found in the ELF folders")
 
     # ------------------------------------------------------------ the facade
     def _model(self, name: str) -> ManifestModel | None:

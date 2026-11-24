@@ -24,7 +24,7 @@ async def test_unreachable_guard_never_raises(isolated_env):
     assert not status.reachable and "unreachable" in status.error
     outcome = await guard.play(PRESS)
     assert not outcome.ok and not outcome.reached and not outcome.lost
-    assert await guard.abort() is False and await guard.latch("x") is False
+    assert await guard.abort() is False and await guard.latch("n1", "x") is False
     assert (await guard.confirm("q?", "t")).yes is False
     assert await guard.hello(pid=1, name="n", code="ABCD") is False
 
@@ -85,7 +85,7 @@ async def test_against_the_real_guard_before_any_hello(udp_receiver, isolated_en
         assert await guard.abort() is True
         assert (await guard.confirm("q?", "t")).yes is False  # not the bound client: a plain no
         assert await guard.hello(pid=1, name="n", code="ABCD") is False  # claimed pid is not the peer pid
-        assert await guard.latch("x") is True
+        assert await guard.latch("n1", "x") is True
 
 
 async def test_hello_bind_play_confirm_latch_against_the_real_guard(udp_receiver, isolated_env):
@@ -112,7 +112,7 @@ async def test_hello_bind_play_confirm_latch_against_the_real_guard(udp_receiver
             tg.start_soon(user_answers)
             with anyio.fail_after(10):
                 assert (await guard.confirm("menu closed?", "n3ds_shot")).yes is True
-        assert await guard.latch("macro died") is True
+        assert await guard.latch("n1", "macro died") is True
         status = await guard.status()
         assert status.latch == "macro died"
         refused = await guard.play(PRESS)
@@ -137,7 +137,7 @@ async def test_the_gate_refuses_the_real_guard_until_it_is_bound(udp_receiver, i
 def test_latch_pending_writes_the_record_once(isolated_env):
     guard = AsyncGuard()
     assert read_latch() is None
-    guard.latch_pending("first")
-    guard.latch_pending("second")  # the first reason stands
+    guard.latch_pending("n1", "first")
+    guard.latch_pending("n1", "second")  # the first reason stands
     record = isolated_env / "st" / PENDING_LATCH_FILE
     assert json.loads(record.read_text())["reason"] == "first" and read_latch() == "first"

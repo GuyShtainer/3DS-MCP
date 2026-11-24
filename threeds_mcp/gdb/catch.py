@@ -1,0 +1,804 @@
+"""A catch run: one RSP connection kept attached to a launched app so a crash is caught, not shown (KIT-PLAN 2.K1, R1, R2).
+
+``CatchSession`` owns the stream from the handover on. Its ONE reader task is the only reader of the socket (R1.4 (f)): it
+sorts each packet (``O`` to the log, ``F`` to the narrow HIO handler, stop replies to the stop handling, ``W``/``X`` to the end,
+anything else to the one request waiting). Requests go out through ``request`` only, under the send lock, after ``_send``'s
+packet check (R2.5). Every loss latches unless the resume proof shows the app moved (R1.4 (c)). The session imports nothing from
+``client.py``; the client hands it callables (``latch``, ``proof``, ``lock``) so the two stay testable apart. The symbolizer is
+K1-B's: ``symbolize`` is an optional hook until then.
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import json
+import re
+import socket
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
+
+import anyio
+import anyio.abc
+import anyio.from_thread
+
+from threeds_mcp.gdb import catchrecord
+from threeds_mcp.gdb.rsp import (
+    MEM_READ_MAX,
+    OSDATA_CHUNK,
+    OSDATA_MAX_BYTES,
+    OSDATA_MAX_CHUNKS,
+    FileIo,
+    RspError,
+    RspStream,
+    Stop,
+    decode_memory,
+    is_stop_reply,
+    parse_file_io,
+    parse_memory_map_xml,
+    parse_output,
+    parse_stop,
+    parse_threads_xml,
+    unescape,
+)
+from threeds_mcp.gdb.rsp import _FUNC_RE  # noqa: PLC2701 - the one name pattern of an F request
+from threeds_mcp.gdb.stops import STAYS_STOPPED, WIDENING_KINDS, StopKind, classify
+from threeds_mcp.server.results import Reason, Refused, Unknown
+
+CATCH_DEFAULT: Final = False  # R1.1: opt in until the H3 sitting; the flip is its own commit
+_H = r"[0-9a-fA-F]+"
+_TID = rf"p{_H}\.{_H}"
+#: R2.5: the WHOLE packets the catch connection may send, one pattern each (``packet_allowed``); anything else is REFUSED
+#: ``catch_packet``. Whole, not heads: ``c<addr>`` sets the PC (Luma debug.c:224-264), so only a bare ``c`` is on the list.
+#: Z/z are not on it until K6 (``gdb_break``).
+CATCH_PACKET_PATTERNS: Final[tuple[str, ...]] = (
+    r"\?", r"!", r"\x03", r"c", r"g", r"D", rf"D;{_H}", rf"vKill;{_H}", rf"vAttach;{_H}", rf"vRun(?:;{_H})*",
+    r"vCont;c", r"vCont;s", rf"Hg(?:{_TID}|-?{_H})", rf"Hc(?:{_TID}|-?{_H})", rf"p{_H}", rf"m{_H},{_H}",
+    r"qSupported(?::[A-Za-z0-9_+.;=-]*)?", r"qfThreadInfo", r"qsThreadInfo",
+    rf"qXfer:(?:osdata|threads|memory-map):read:[A-Za-z0-9_.-]*:{_H},{_H}",
+    rf"F-?{_H}(?:,{_H})?(?:,C)?",
+)  # fmt: skip
+_ALLOWED_RE: Final = re.compile("|".join(f"(?:{p})" for p in CATCH_PACKET_PATTERNS))
+STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
+HIO_WRITE_MAX: Final = 4096  # R2.3
+HIO_EUNKNOWN: Final = "F-1,270f"  # errno 9999 (EUNKNOWN) in GDB's File-I/O errno table; it has no ENOSYS (S2). Luma maps it (hio.c)
+READER_POLL_S: Final = 1.0
+LOG_TAIL: Final = 2000
+LOG_LINE_MAX: Final = 512
+LOG_FILE_MAX: Final = 8 * 1024 * 1024
+KEEPALIVE: Final = (10, 5, 3)  # TCP_KEEPALIVE idle s, interval s, count: a silent Wi-Fi drop is seen in about 25 s (R1.4 (c))
+G_HEX_CHARS = 17 * 8  # r0-r12, sp, lr, pc, cpsr: 17 words (N4)
+THREAD_LIST_MAX_PACKETS = 16
+_THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
+_THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
+
+
+def packet_allowed(packet: bytes | str) -> bool:
+    """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``."""
+    text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
+    return _ALLOWED_RE.fullmatch(text) is not None
+
+
+def packet_head(packet: bytes | str) -> str:
+    """The head ``CATCH_PACKETS`` is checked against: ``qXfer:<object>``, ``vCont;<c|s>``, ``Z``/``z`` plus the kind digit, the
+    ``v``/``q`` command name, ``Hg``/``Hc``, or the first character."""
+    text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
+    if text.startswith("qXfer:"):
+        return ":".join(text.split(":", 2)[:2])
+    if text.startswith("vCont;"):
+        return text[:7]
+    if text[:1] in ("Z", "z"):
+        return text[:2]
+    if text[:2] in ("Hg", "Hc"):
+        return text[:2]
+    if text[:1] in ("v", "q"):
+        return re.split(r"[;:]", text, maxsplit=1)[0]
+    return text[:1]
+
+
+def _is_hio_request(packet: bytes) -> bool:
+    """A stop-time ``F`` packet is a request when its name (up to the first comma) is a ``parse_file_io`` function name, so
+    ``Fclose`` and ``Ffstat`` are requests and ``F5`` or ``F-1,9`` are not."""
+    return _FUNC_RE.fullmatch(packet[1:].split(b",", 1)[0].decode("latin-1")) is not None
+
+
+def set_keepalive(sock: socket.socket) -> None:
+    """The keepalive options of R1.4 (c) on a catch socket; an option the platform lacks is skipped (the others still apply)."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    idle, interval, count = KEEPALIVE
+    for name, value in (("TCP_KEEPALIVE", idle), ("TCP_KEEPIDLE", idle), ("TCP_KEEPINTVL", interval), ("TCP_KEEPCNT", count)):
+        option = getattr(socket, name, None)
+        if option is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
+# ---- the log ----------------------------------------------------------------------------------------------------------
+class CatchLog:
+    """``<run>/catch/log.jsonl``, append-only, with an in-memory tail; lines capped, the file capped (R1, K1's CatchLog)."""
+
+    KINDS: Final = ("debug", "stdout", "stderr", "stop", "note")
+
+    def __init__(self, path: Path | None, *, wall: Callable[[], float] = time.time) -> None:
+        self._path = path
+        self._wall = wall
+        self.tail: collections.deque[dict[str, Any]] = collections.deque(maxlen=LOG_TAIL)
+        self.number = 0  # lines added, kept or not
+        self.bytes = 0
+        self.dropped = 0
+        self._full_noted = False
+
+    def add(self, kind: str, text: str) -> None:
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown log kind {kind!r}")
+        self.number += 1
+        row = {"n": self.number, "kind": kind, "t": round(self._wall(), 3), "text": text[:LOG_LINE_MAX]}
+        self.tail.append(row)
+        if self._path is None:
+            return
+        line = json.dumps(row) + "\n"
+        if self.bytes + len(line) > LOG_FILE_MAX:
+            self.dropped += 1
+            if not self._full_noted:
+                self._full_noted = True
+                line = json.dumps({"n": self.number, "kind": "note", "t": row["t"], "text": "log full: new output is counted, not kept"}) + "\n"
+            else:
+                return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._path, "a", encoding="utf-8") as handle:
+                handle.write(line)
+            self.bytes += len(line)
+        except OSError:
+            self.dropped += 1
+
+    def lines(self, kind: str = "all", tail: int = 200, since: int = 0) -> list[dict[str, Any]]:
+        wanted = {"all": None, "stdout": {"stdout", "stderr"}, "debug": {"debug"}, "stops": {"stop"}}[kind]
+        rows = [r for r in self.tail if r["n"] > since and (wanted is None or r["kind"] in wanted)]
+        return rows[-max(1, min(tail, LOG_TAIL)) :]
+
+
+# ---- the session ------------------------------------------------------------------------------------------------------
+@dataclass
+class Ended:
+    why: str  # "asked", "exited", "lost: <text>", "another launch", "idle"
+    kind: str = ""  # the stop kind at the end, "" when none
+    latched: bool = False
+    result: str = ""  # "failed" when a loss was proven harmless, "unknown" when latched
+
+
+@dataclass
+class _Waiter:
+    expect: str  # "ok", "hex", "stop", "xfer", "any"
+    event: anyio.Event = field(default_factory=anyio.Event)
+    reply: bytes | None = None
+    stopped: bytes | None = None  # a stop reply arrived while a non-stop reply was expected
+    error: BaseException | None = None
+
+
+class CatchSession:
+    """See the module docstring. ``latch(reason, text)`` writes the durable latch (``Gate.latch_from_task`` bound to the console
+    id); ``proof()`` is the resume proof (empty string when the app is proven running); ``lock`` is the client's ``_lock``."""
+
+    def __init__(
+        self,
+        stream: RspStream,
+        *,
+        pid: int,
+        name: str,
+        console_id: str,
+        latch: Callable[[Reason, str], Awaitable[None]],
+        proof: Callable[[], Awaitable[str]],
+        lock: anyio.Lock | None = None,
+        run_dir: Path | None = None,
+        record_dir: Path | None = None,
+        timeout: float = 5.0,
+        halt_budget: float = 2.0,
+        touch: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        symbolize: Callable[[Stop, list[dict[str, Any]]], list[str]] | None = None,
+        before: frozenset[int] = frozenset(),
+        boot_count: int | None = None,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        self.stream, self.pid, self.name, self.console_id = stream, pid, name, console_id
+        self._latch, self._proof, self._lock = latch, proof, lock or anyio.Lock()
+        self._run_dir, self._record_dir = run_dir, record_dir
+        self._timeout, self._halt_budget, self._touch, self._clock = timeout, halt_budget, touch, clock
+        self._symbolize = symbolize
+        self.before, self.boot_count = before, boot_count
+        self.log = CatchLog(run_dir / "catch" / "log.jsonl" if run_dir else None, wall=wall)
+        self.state = "running"  # running / stopped / ended
+        self.kind: StopKind | None = None
+        self.last_stop: Stop | None = None
+        self.last_summary: dict[str, Any] = {}
+        self.ended: Ended | None = None
+        self.any_z = False
+        self.disarm_owed = False
+        self.stops_collected = 0
+        self.started = self.last_used = clock()
+        self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
+        self._send_lock = anyio.Lock()
+        self._waiter: _Waiter | None = None
+        self._interrupt_sent = False
+        self._deferred: list[bytes] = []
+        self._lost_started = False
+        self._unhooks: list[Callable[[], None]] = []
+        self._scope: anyio.CancelScope | None = None
+        self._reader_gone = False  # N2: set when the reader task has ended (its group was cancelled at shutdown); requests then read inline
+
+    # -- start and hooks --------------------------------------------------------------------------------------------------
+    def start(self, spawn: Callable[..., Any]) -> None:
+        """Start the reader on the server's task group (``spawn`` is ``task_group.start_soon``)."""
+        spawn(self._reader)
+
+    def add_unhook(self, remove: Callable[[], None]) -> None:
+        """Register a hook remover (LinkWatch.subscribe, Link.add_status_observer); all run at the end (S5)."""
+        self._unhooks.append(remove)
+
+    def on_link_lost(self, why: str) -> None:
+        """The ``LinkWatch.subscribe`` callback (sync): the loss is handled where it is found, on the session's own task."""
+        self._lost_from_hook(f"link lost: {why}", link_only=True)
+
+    def on_status(self, boot_count: int) -> None:
+        """The ``Link.add_status_observer`` callback: a new boot count ends the session (a reboot, a sleep, the radio off)."""
+        if self.boot_count is not None and boot_count != self.boot_count:
+            self._lost_from_hook("the console rebooted (new boot count)", link_only=True)
+
+    def status_observer(self, token: Any = None) -> Callable[[Any], None]:
+        """N8: the callback for ``Link.add_status_observer``. The link calls it from a worker thread with a ``frames.Status``;
+        ``on_status`` wants the boot count and the event loop, so the call hops to the loop (``token`` is that loop's anyio token)."""
+
+        def observe(status: Any) -> None:
+            anyio.from_thread.run_sync(self.on_status, status.boot_count, token=token)
+
+        return observe
+
+    def _lost_from_hook(self, why: str, *, link_only: bool) -> None:
+        if self.ended is None and not self._lost_started and self._spawn is not None:
+            self._spawn(self.lost, why, link_only)
+
+    _spawn: Callable[..., Any] | None = None
+
+    def bind_spawn(self, spawn: Callable[..., Any]) -> None:
+        self._spawn = spawn
+
+    # -- the one way to send ---------------------------------------------------------------------------------------------
+    async def _send(self, packet: bytes | str) -> None:
+        """R2.5's one check, then the bytes. ``Refused(catch_packet)`` before any byte goes out."""
+        head = packet_head(packet)
+        if not packet_allowed(packet):
+            raise Refused(Reason.CATCH_PACKET, f"the catch connection never sends {head!r}")
+        self.sent.append(packet.decode("latin-1") if isinstance(packet, bytes) else packet)
+        if head == "\x03":
+            await self.stream.send_interrupt()
+        else:
+            await self.stream.send_frame(packet)
+
+    async def request(self, packet: str, expect: str = "any", timeout: float | None = None) -> bytes:
+        """Send ``packet`` and return the reply of kind ``expect``; a stop reply that comes first is handled as that stop and the
+        request raises ``Refused(catch_stopped)``. A timeout is the session's loss."""
+        self._mark_used()
+        async with self._send_lock:
+            if self.ended is not None:
+                raise Unknown(Reason.CATCH_LOST, f"the catch session ended: {self.ended.why}")
+            if self._reader_gone:
+                return await self._request_without_reader(packet, timeout)
+            waiter = self._waiter = _Waiter(expect)
+            try:
+                await self._send(packet)
+                with anyio.fail_after(timeout or self._timeout):
+                    await waiter.event.wait()
+            except TimeoutError:
+                await self.lose(f"no reply to {packet_head(packet)!r}")
+                raise Unknown(Reason.CATCH_LOST, "a request to the caught app timed out") from None
+            except RspError as exc:
+                await self.lose(f"transport: {exc}")
+                raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
+            finally:
+                self._waiter = None
+            if waiter.error is not None:
+                raise waiter.error
+            if waiter.stopped is not None:
+                raise Refused(Reason.CATCH_STOPPED, "the app stopped while the request waited")
+            assert waiter.reply is not None  # noqa: S101
+            return waiter.reply
+
+    async def _request_without_reader(self, packet: str, timeout: float | None) -> bytes:
+        """N2: the reader is gone (the server is shutting down), so nothing would wake a waiter: send and read the reply here."""
+        try:
+            with anyio.fail_after(timeout or self._timeout):
+                return await self._inline(packet)
+        except TimeoutError:
+            await self.lose(f"no reply to {packet_head(packet)!r}")
+            raise Unknown(Reason.CATCH_LOST, "a request to the caught app timed out") from None
+        except RspError as exc:
+            await self.lose(f"transport: {exc}")
+            raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
+
+    async def lose(self, why: str, *, force_latch: bool = False) -> None:
+        """``lost`` for a caller that may hold the client's lock (a tool waiting in ``request``): ``lost`` takes that lock to latch, so
+        with it held the loss runs on its own task (``bind_spawn``) after the caller lets go, and the caller returns UNKNOWN first."""
+        if self._spawn is not None and self._lock.locked():
+            marked = self._mark_lost(why)  # N5: ended is set here, before the task exists, so no gap and no sleep(0)
+            if marked is not None:
+
+                async def later() -> None:
+                    await self._lost_body(why, marked, False, force_latch)
+
+                self._spawn(later)
+            return
+        await self.lost(why, force_latch=force_latch)
+
+    def _mark_used(self) -> None:
+        self.last_used = self._clock()
+        if self._touch is not None:
+            self._touch()
+
+    # -- the reader -------------------------------------------------------------------------------------------------------
+    async def _reader(self) -> None:
+        """The only reader of the socket. Cancellation passes; every other error is the session's loss, never the server's."""
+        try:
+            with anyio.CancelScope() as scope:
+                self._scope = scope
+                while self.ended is None:
+                    packet = await self.stream.poll_packet(READER_POLL_S)
+                    if packet is None:
+                        continue
+                    if self._touch is not None:
+                        self._touch()
+                    await self._sort(packet)
+        except RspError as exc:
+            await self.lost(f"transport: {exc}")
+        except Exception as exc:  # noqa: BLE001 - the whole point: no exception from the reader reaches the task group
+            await self.lost(f"reader error: {type(exc).__name__}")
+        finally:
+            self._reader_gone = True
+
+    async def _sort(self, packet: bytes) -> None:
+        head = packet[:1]
+        if head == b"O" and len(packet) % 2 == 1:
+            with contextlib.suppress(RspError):
+                self.log.add("debug", parse_output(packet))
+            return
+        if head == b"F" and _is_hio_request(packet):
+            if self._waiter is not None:
+                self._deferred.append(packet)
+            else:
+                await self._serve_hio(packet)
+            return
+        if is_stop_reply(packet):
+            await self._route_stop(packet)
+            return
+        waiter = self._waiter
+        if waiter is not None and waiter.reply is None and waiter.stopped is None:
+            waiter.reply = packet
+            self._interrupt_sent = False  # S4: a waiter's reply ends the question the \x03 asked
+            await self._release(waiter)
+        else:
+            self.log.add("note", f"unexpected packet {packet[:24]!r} dropped")
+
+    async def _release(self, waiter: _Waiter) -> None:
+        """Serve the F requests that arrived while a request waited, BEFORE the requester can send again, then wake it."""
+        await self._serve_deferred()
+        waiter.event.set()
+
+    async def _route_stop(self, reply: bytes) -> None:
+        waiter = self._waiter
+        if reply[:1] in (b"W", b"X"):
+            await self.end_exited(reply)
+            if waiter is not None:
+                waiter.error = Refused(Reason.CATCH_STOPPED, "the process exited")
+                waiter.event.set()
+            return
+        if waiter is not None and waiter.expect == "stop" and waiter.reply is None:
+            waiter.reply = reply  # the request that wanted a stop takes it and handles it
+            await self._release(waiter)
+            return
+        await self.on_stop(reply, from_reader=True)
+        if waiter is not None and waiter.reply is None:
+            waiter.stopped = reply
+            await self._release(waiter)
+
+    # -- stops ------------------------------------------------------------------------------------------------------------
+    async def on_stop(self, reply: bytes, *, entry: bool = False, from_reader: bool = False) -> StopKind:
+        """Handle one stop reply: classify (R2.1), record, and collect on a fault, ``svcBreak`` or breakpoint. The reader cannot
+        wait on itself, so ``from_reader`` hands the collect to its own task (``bind_spawn``)."""
+        interrupt = self._interrupt_sent
+        kind, stop = classify(reply, entry=entry, interrupt_sent=interrupt)
+        self._interrupt_sent = False  # S4: every stop answers the \x03 (Luma's S02 too), so a later svcBreak is not read as ours
+        self.kind, self.last_stop = kind, stop
+        if kind == "exit":
+            await self.end_exited(reply)
+            return kind
+        if kind in STAYS_STOPPED or kind in ("entry", "other"):  # N3: an "other" stop stays stopped (never auto-resumed)
+            self.state = "stopped"
+            self._record("stopped")
+        self.log.add("stop", f"{kind}: signal {stop.signal if stop else '?'}")
+        if kind in STAYS_STOPPED and stop is not None:
+            if from_reader and self._spawn is not None:
+                self._spawn(self.collect, kind, stop)
+            else:
+                await self.collect(kind, stop)
+        return kind
+
+    async def end_exited(self, reply: bytes) -> None:
+        self.log.add("note", f"process ended ({reply[:3].decode('ascii', 'replace')})")
+        await self._finish(Ended("exited", self.kind or "", False, "ok"), remove_record=True)
+
+    async def continue_(self) -> None:
+        """``c`` on the session's channel (the caller is the launch handover, a read, or a tool); records the running state."""
+        self._interrupt_sent = False
+        self.state = "running"
+        self._record("running")
+        async with self._send_lock:
+            self._waiter = None
+            await self._send("c")  # Luma answers `c` with a stop reply only when the app stops; the ack is read by the reader
+
+    async def interrupt_and_wait(self) -> tuple[StopKind, bytes]:
+        """``\\x03``, then the stop reply within the halt budget (R1.4 (a)); the reply is classified and, when it is not our
+        interrupt, handled as that stop."""
+        self._mark_used()
+        async with self._send_lock:
+            waiter = self._waiter = _Waiter("stop")
+            self._interrupt_sent = True
+            try:
+                await self._send("\x03")
+                with anyio.fail_after(self._halt_budget):
+                    await waiter.event.wait()
+            except TimeoutError:
+                await self.lose("no stop reply to the interrupt")
+                raise Unknown(Reason.CATCH_LOST, "the caught app did not answer the interrupt") from None
+            finally:
+                self._waiter = None
+            if waiter.error is not None:
+                raise waiter.error
+        assert waiter.reply is not None  # noqa: S101
+        kind = await self.on_stop(waiter.reply)
+        return kind, waiter.reply
+
+    # -- reads ------------------------------------------------------------------------------------------------------------
+    async def _m(self, address: int, length: int, *, short_ok: bool = False) -> bytes:
+        """``m`` in chunks. ``short_ok``: a short reply (or an error after some bytes) is the end of the mapping (S6, Luma mem.c:166-187
+        answers what it could read), so the bytes that came are kept; with nothing read it is still the error."""
+        out = b""
+        while length > 0:
+            count = min(length, MEM_READ_MAX)
+            reply = await self.request(f"m{address:x},{count:x}", "hex")
+            if short_ok and out and reply[:1] == b"E":
+                break
+            if short_ok and reply[:1] != b"E" and 0 < len(reply) < count * 2 and len(reply) % 2 == 0:
+                out += decode_memory(reply, len(reply) // 2)
+                break
+            out += decode_memory(reply, count)
+            address += count
+            length -= count
+        return out
+
+    async def read(self, address: int, length: int) -> bytes:
+        """R1.4 (a): a running app is interrupted, read, continued; a stopped one is read as it is and left stopped. The caller
+        has already fenced the range to the manifest's regions (``GdbClient._in_regions``)."""
+        if self.state == "stopped":
+            return await self._m(address, length)
+        kind, _ = await self.interrupt_and_wait()
+        if kind != "interrupt":  # a fault or breakpoint raced the interrupt: that stop is handled, the read goes stopped, no c
+            return await self._m(address, length)
+        try:
+            return await self._m(address, length)
+        finally:
+            if self._still_our_interrupt():  # S5: a fault that arrived mid-read stays stopped, never resumed
+                await self.continue_()
+
+    def _still_our_interrupt(self) -> bool:
+        """True while the session is alive, still running, and the last stop is the interrupt this read made (S5)."""
+        return self.ended is None and self.state == "running" and self.kind == "interrupt"
+
+    def _fence_stack(self, sp: int, address: int, length: int, mapping_end: int | None) -> None:
+        if self.kind not in WIDENING_KINDS or self.state != "stopped":
+            raise Refused(Reason.CATCH_FENCE, "stack reads are open only while the caught app is stopped on a fault, break or interrupt")
+        end = address + length
+        limit = min(sp + STACK_READ_MAX, mapping_end if mapping_end is not None else sp + STACK_READ_MAX)
+        if length < 1 or address < sp or end > limit:
+            raise Refused(Reason.CATCH_FENCE, f"{address:#x}+{length} is outside the 16 KiB above sp {sp:#x} and its mapping")
+
+    async def read_stack(self, sp: int, address: int, length: int, mapping_end: int | None = None) -> bytes:
+        """R2.2's stack read: from ``sp`` upward, at most 16 KiB, never past the mapping that holds ``sp``. With no known mapping end
+        (the pinned Luma has no ``qXfer:memory-map``) a short reply is the end (S6)."""
+        self._fence_stack(sp, address, length, mapping_end)
+        return await self._m(address, length, short_ok=mapping_end is None)
+
+    async def osdata(self, annex: str = "processes") -> str:
+        """R1.4 (e): the console's osdata through the session. Stopped: as is. Running: interrupt, ask, continue (until HK1-1
+        settles whether Luma answers while running). Bounded in chunks and bytes like ``RspStream.osdata``."""
+        running = self.state == "running"
+        if running:
+            kind, _ = await self.interrupt_and_wait()
+            running = kind == "interrupt"
+        out = b""
+        try:
+            for _ in range(OSDATA_MAX_CHUNKS):
+                reply = await self.request(f"qXfer:osdata:read:{annex}:{len(out):x},{OSDATA_CHUNK:x}", "xfer")
+                if reply[:1] not in (b"m", b"l"):
+                    raise RspError(f"osdata read failed: {reply[:40]!r}")
+                out += unescape(reply[1:])
+                if len(out) > OSDATA_MAX_BYTES:
+                    raise RspError("osdata is too long")
+                if reply[:1] == b"l":
+                    return out.decode(errors="replace")
+            raise RspError("osdata needs too many chunks")
+        finally:
+            if running and self._still_our_interrupt():
+                await self.continue_()
+
+    # -- collect ----------------------------------------------------------------------------------------------------------
+    async def _threads(self) -> list[str]:
+        """Thread ids: ``qXfer:threads`` when the stub has it, else ``qfThreadInfo`` (the pinned Luma has only the latter)."""
+        try:
+            reply = await self.request("qXfer:threads:read::0,fff", "xfer")
+            if reply[:1] in (b"m", b"l"):
+                return [t.id for t in parse_threads_xml(unescape(reply[1:]).decode("ascii", "replace"))]
+        except RspError:
+            pass
+        ids: list[str] = []
+        packet = "qfThreadInfo"
+        for _ in range(THREAD_LIST_MAX_PACKETS):  # N4: qsThreadInfo continues the list until the stub answers "l"
+            reply = (await self.request(packet, "any")).decode("ascii", "replace")
+            found = _THREAD_LIST.match(reply)
+            if not found:
+                break
+            ids += found.group(1).rstrip(",").split(",")
+            packet = "qsThreadInfo"
+            if len(ids) >= 64:
+                break
+        return ids[:64]
+
+    async def _mapping_end(self, sp: int) -> int | None:
+        try:
+            reply = await self.request("qXfer:memory-map:read::0,fff", "xfer")
+            if reply[:1] in (b"m", b"l"):
+                for region in parse_memory_map_xml(unescape(reply[1:]).decode("ascii", "replace")):
+                    if region.start <= sp < region.start + region.length:
+                        return region.start + region.length
+        except RspError:
+            pass
+        return None
+
+    async def collect(self, kind: str, stop: Stop) -> None:
+        """R2.2 after a fault, ``svcBreak`` or breakpoint: the registers, the thread list, each thread's stack, then the file
+        ``<run>/catch/stop-<n>.json`` (raw bytes stay in that local file, R7) and a summary in the log."""
+        number = self.stops_collected + 1
+        threads: list[dict[str, Any]] = []
+        try:
+            ids = await self._threads()
+        except (Unknown, Refused):
+            ids = []
+        for tid in ids or [stop.thread]:
+            entry: dict[str, Any] = {"id": tid}
+            if not _THREAD_ID.fullmatch(tid):
+                continue
+            try:
+                if tid != stop.thread:
+                    await self.request(f"Hg{tid}", "ok")
+                    regs_text = (await self.request("g", "hex")).decode("ascii", "replace")
+                    words = [int.from_bytes(bytes.fromhex(regs_text[i : i + 8]), "little") for i in range(0, min(len(regs_text), G_HEX_CHARS), 8)]
+                    regs = dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
+                else:
+                    regs = dict(stop.registers)
+                entry["registers"] = regs
+                sp = regs.get("sp", 0)
+                end = await self._mapping_end(sp) if sp else None
+                size = STACK_READ_MAX if end is None else min(STACK_READ_MAX, end - sp)
+                entry["stack"] = (await self.read_stack(sp, sp, size, end)).hex() if size > 0 else ""
+            except (Unknown, Refused, RspError, ValueError) as exc:
+                entry["error"] = f"{type(exc).__name__}"
+            threads.append(entry)
+        if len(ids) > 1 and _THREAD_ID.fullmatch(stop.thread):
+            with contextlib.suppress(Unknown, Refused, RspError):
+                await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
+        frames = self._symbolize(stop, threads) if self._symbolize else []
+        self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
+        if self._run_dir is not None:
+            path = self._run_dir / "catch" / f"stop-{number}.json"
+            with contextlib.suppress(OSError):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"kind": kind, "signal": stop.signal, "registers": stop.registers, "threads": threads}), encoding="utf-8")
+        self.stops_collected = number
+        self.log.add("stop", f"{kind} collected: {len(threads)} thread(s), pc {stop.registers.get('pc', 0):#x}")
+
+    # -- HIO (R2.3) -------------------------------------------------------------------------------------------------------
+    async def _serve_deferred(self) -> None:
+        while self._deferred and self.ended is None:
+            await self._serve_hio(self._deferred.pop(0))
+
+    async def _inline(self, packet: str) -> bytes:
+        """A request made by the reader itself (it cannot wait on itself): send, then poll for the reply, logging any ``O``."""
+        await self._send(packet)
+        with anyio.fail_after(self._timeout):
+            while True:
+                reply = await self.stream.poll_packet(self._timeout)
+                if reply is None:
+                    continue
+                if reply[:1] == b"O" and len(reply) % 2 == 1:
+                    with contextlib.suppress(RspError):
+                        self.log.add("debug", parse_output(reply))
+                    continue
+                return reply
+
+    async def _serve_hio(self, packet: bytes) -> None:
+        try:
+            io: FileIo = parse_file_io(packet)
+        except RspError:
+            await self._send(HIO_EUNKNOWN)  # S1: never a bare F (Luma reads it as EILSEQ and keeps the HIO open): always F-1,<errno>
+            return
+        taken = None
+        if io.func == "write" and len(io.args) == 3 and io.args[0] in ("1", "2"):
+            address, count = int(io.args[1], 16), min(int(io.args[2], 16), HIO_WRITE_MAX)
+            data = b""
+            while len(data) < count:
+                chunk = min(count - len(data), MEM_READ_MAX)
+                data += decode_memory(await self._inline(f"m{address + len(data):x},{chunk:x}"), chunk)
+            text = data.decode("utf-8", "replace")
+            self.log.add("stdout" if io.args[0] == "1" else "stderr", text)
+            taken = len(data)
+        await self._send(f"F{taken:x}" if taken is not None else HIO_EUNKNOWN)
+
+    # -- ending -----------------------------------------------------------------------------------------------------------
+    def _record(self, state: str) -> None:
+        with contextlib.suppress(catchrecord.CatchRecordError, ValueError):
+            catchrecord.update(self.console_id, state=state, any_z=self.any_z, directory=self._record_dir)  # type: ignore[arg-type]
+
+    async def _finish(self, ended: Ended, *, remove_record: bool) -> None:
+        if self.ended is not None:
+            return
+        self.ended, self.state = ended, "ended"
+        for remove in self._unhooks:
+            with contextlib.suppress(Exception):
+                remove()
+        self._unhooks.clear()
+        if remove_record:
+            catchrecord.remove(self.console_id, self._record_dir)
+        self.log.add("note", f"catch ended: {ended.why}")
+        with anyio.CancelScope(shield=True):  # S12: the stream goes with the session (an exited end used to leak it)
+            try:
+                await self.stream.aclose()
+            except Exception as exc:  # noqa: BLE001 - a failed close never turns an end into an error
+                self.log.add("note", f"closing the stream failed: {type(exc).__name__}")
+        if self._scope is not None:
+            self._scope.cancel()
+
+    def _unhook_all(self) -> None:
+        for remove in self._unhooks:
+            with contextlib.suppress(Exception):
+                remove()
+        self._unhooks.clear()
+
+    async def lost(self, why: str, link_only: bool = False, *, force_latch: bool = False) -> None:
+        """R1.4 (c), idempotent and in S3's order: (1) mark ended, (2) fail the waiting request, (3) under the client's lock latch
+        or run the resume proof, (4) record the end and remove the record once the latch is written or the app proved moved. The
+        DISARM is marked owed, never sent (N4)."""
+        marked = self._mark_lost(why)
+        if marked is not None:
+            await self._lost_body(why, marked, link_only, force_latch)
+
+    def _mark_lost(self, why: str) -> tuple[bool, str] | None:
+        """Steps (1) and (2), synchronous: no await between the check and the mark, so two callers cannot both start a loss."""
+        if self._lost_started or self.ended is not None:  # an end that finished cleanly is not a loss, whatever the reader sees after it
+            return None
+        self._lost_started = True
+        was_stopped = self.state == "stopped" or self.any_z
+        kind = self.kind or ""
+        self.state = "ended"
+        self.ended = Ended(f"lost: {why}", kind, False, "")  # (1): no new request is sent
+        if self._waiter is not None:  # (2)
+            self._waiter.error = Unknown(Reason.CATCH_LOST, why)
+            self._waiter.event.set()
+        self.disarm_owed = True
+        return was_stopped, kind
+
+    async def _lost_body(self, why: str, marked: tuple[bool, str], link_only: bool, force_latch: bool) -> None:
+        was_stopped, kind = marked
+        with anyio.CancelScope(shield=True):
+            try:
+                await self.stream.aclose()  # S7: the old socket goes first, so the proof's fresh connection does not compete with it
+            except Exception as exc:  # noqa: BLE001 - S8: nothing from the close may escape into the server's task group
+                self.log.add("note", f"closing the old stream failed: {type(exc).__name__}")
+            async with self._lock:  # (3)
+                moved = False
+                if not was_stopped and not force_latch:
+                    try:
+                        moved = await self._proof() == ""  # "" is the proof's word for "the frame counter advanced"
+                    except Exception as exc:  # noqa: BLE001 - a proof that cannot run proves nothing: latch
+                        self.log.add("note", f"the resume proof failed: {type(exc).__name__}")
+                if moved:
+                    self.ended = Ended(f"lost: {why}", kind, False, "failed")
+                else:
+                    reason = Reason.CATCH_LOST_STOPPED if was_stopped else Reason.CATCH_LOST
+                    text = (
+                        "the console may be at Luma's crash screen; press A to save the crash file, then clear the latch" if was_stopped
+                        else "the app may not be running; check it, then clear the latch"
+                    )  # fmt: skip
+                    if self.any_z:
+                        text += "; breakpoints may still be in the app's code: reboot the console before trusting it"
+                    if link_only:
+                        text += "; the debugger connection may still be fine: check, then clear"
+                    written = True
+                    try:
+                        await self._latch(reason, f"{why}: {text}")
+                    except Exception as exc:  # noqa: BLE001 - S8: a failed latch write must not cancel the server; the record stays
+                        written = False
+                        self.log.add("note", f"the latch write failed: {type(exc).__name__}")
+                    self.ended = Ended(f"lost: {why}", kind, written, "unknown")
+                    if not written:
+                        self._unhook_all()
+                        if self._scope is not None:
+                            self._scope.cancel()
+                        return
+                catchrecord.remove(self.console_id, self._record_dir)  # (4): only now
+        self._unhook_all()
+        self.log.add("note", f"catch lost: {why}")
+        if self._scope is not None:
+            self._scope.cancel()
+
+    async def end(self, *, kill_if_stopped: bool = False, why: str = "asked", kill: bool = False) -> str:
+        """R1.4: a running session ends with ``D;pid`` (reply checked); a stopped one only with ``kill_if_stopped`` (``vKill``, the
+        caller proves the process gone with ``osdata``). Returns "detached" or "killed"."""
+        if self.ended is not None:
+            raise Refused(Reason.CATCH_STOPPED if self.ended.why.startswith("lost") else Reason.BAD_ARGUMENT, f"the catch already ended: {self.ended.why}")
+        if kill and self.state == "running":
+            try:
+                await self.interrupt_and_wait()  # a running app is killed after a halt; vKill is a stopped-state command
+            except Refused:
+                if self.ended is None:
+                    raise
+            if self.ended is not None:  # the app exited as the interrupt arrived: it is gone, nothing to kill
+                return "killed"
+            self.state = "stopped"
+        if self.state == "stopped":
+            if not kill_if_stopped and not kill:
+                raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped on a fault: collect it, then end with kill_if_stopped")
+            try:
+                reply = await self.request(f"vKill;{self.pid:x}", "any")
+            except Refused:
+                reply = b""
+            if not (reply == b"OK" or reply[:1] in (b"W", b"X")) and self.ended is None:
+                raise Unknown(Reason.CATCH_LOST, f"vKill answered {reply[:40]!r}")
+            await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
+            return "killed"
+        if self.state == "running":
+            self._interrupt_sent = False
+        reply = await self.request(f"D;{self.pid:x}", "any")
+        if reply != b"OK":
+            await self.lose(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)
+            raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
+        await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
+        return "detached"
+
+    async def idle_check(self, now: float, idle_s: float) -> bool:
+        """R1.6: a RUNNING session idle for ``idle_s`` ends itself with a checked ``D``; a stopped one never does. True when it
+        ended. The caller runs this under the gate's mutex, skipping the tick when a tool holds it."""
+        if self.ended is not None or self.state != "running" or now - self.last_used < idle_s:
+            return False
+        try:
+            await self.end(why="idle 30 min")
+        except (Unknown, Refused):
+            return self.ended is not None
+        return True
+
+    async def shutdown(self) -> None:
+        """R1.10: stopped, latch ``catch_lost_stopped`` through the durable latch; running, a checked ``D`` (else latch)."""
+        if self.ended is not None:
+            return
+        if self.state == "stopped" or self.any_z:
+            await self._latch(Reason.CATCH_LOST_STOPPED, "the server shut down with the caught app stopped: the console may be at Luma's crash screen; press A to save the crash file, then clear the latch")
+            self._lost_started = True
+            await self._finish(Ended("shutdown", self.kind or "", True, "unknown"), remove_record=True)
+            return
+        try:
+            with anyio.CancelScope(shield=True):  # N2: the checked D finishes even when the server's group is being cancelled
+                await self.end(why="shutdown")
+        except (Unknown, Refused):
+            if self.ended is None or not self.ended.latched:
+                await self._latch(Reason.CATCH_LOST, "the server shut down and the detach was not confirmed")

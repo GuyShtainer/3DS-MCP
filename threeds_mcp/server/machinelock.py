@@ -127,6 +127,27 @@ class MachineLock:
             return None
         return info
 
+    def unheld(self) -> bool:
+        """True when no process holds the flock now (probed with a non-blocking ``LOCK_EX``, released at once).
+
+        Only the recovery at server start uses it (S-K1-1): a lock file left by a ``kill -9`` still names the dead server,
+        and a reused pid would make ``holder()`` report a live holder. The flock itself cannot lie. A probe that lands
+        while another server starts makes that server see ``console_busy`` once; it retries.
+        """
+        if self._fd is not None:
+            return False
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+        except OSError:
+            return True  # no lock file: nobody has ever held it
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)  # closing drops the probe's flock too
+        return True
+
     @staticmethod
     def _read_info(fd: int) -> LockHolder | None:
         try:

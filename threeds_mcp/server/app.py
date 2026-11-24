@@ -12,12 +12,14 @@ import os
 import secrets
 import string
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
 import anyio
 
 from threeds_mcp.config import ir_port, resolve_host, state_dir
+from threeds_mcp.run.diff import build_diff_tools
 from threeds_mcp.run.tools import build_run_tools
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
@@ -97,13 +99,33 @@ def assemble(
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
     registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch()))
+    registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
+                                   lambda: console.calibration.param("shot_noise")))
     registry.add(*extra_specs)
     return registry, gate
 
 
-async def _idle_releaser(gate: Gate) -> None:
+async def catch_idle_tick(gate: Gate, wiring: Wiring, now: float | None = None) -> bool:
+    """R1.6: end a RUNNING catch idle for ``LOCK_IDLE_RELEASE_S`` with a checked detach. Skipped while a tool holds the gate's
+    mutex; a stopped session never ends here. True when a session ended."""
+    client = wiring.client
+    session = client.catch_session if client is not None else None
+    if session is None or session.ended is not None:
+        return False
+    async with gate.idle_catch_guard() as free:
+        if not free:
+            return False
+        return await session.idle_check(time.monotonic() if now is None else now, LOCK_IDLE_RELEASE_S)
+
+
+async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
     while True:
         await anyio.sleep(IDLE_CHECK_S)
+        if wiring is not None:
+            try:
+                await catch_idle_tick(gate, wiring)
+            except Exception:  # noqa: BLE001 - the idle end never stops the releaser
+                LOG.exception("catch idle end failed")
         if gate.lock.release_if_idle(gate.busy):
             LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
 
@@ -135,12 +157,17 @@ async def _serve_async() -> None:
     server = registry.build_mcp()
     ident = gate.identity
     async with anyio.create_task_group() as tasks:
-        tasks.start_soon(_idle_releaser, gate)
+        wiring.start_catch(tasks.start_soon)
+        tasks.start_soon(_idle_releaser, gate, wiring)
         try:
             await guard.hello(pid=ident.pid, name=ident.name, code=ident.code)
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
+                try:  # R1.10: the catch session first (stopped: latch; running: checked D), before the guard and the files close
+                    await wiring.shutdown_catch()
+                except Exception:  # noqa: BLE001 - the exit must go on
+                    LOG.exception("catch shutdown failed")
                 try:  # a folder copy still writing when the server exits: cancel it, wait a few seconds, latch if a change is out
                     await anyio.to_thread.run_sync(wiring.shutdown_jobs)
                 except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed

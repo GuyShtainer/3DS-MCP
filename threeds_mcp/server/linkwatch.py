@@ -8,6 +8,11 @@ health tools until one of them returns OK (PLAN 3.4: ir_health "after every reco
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
+
+LOG = logging.getLogger(__name__)
+
 HEALTH_TOOLS = frozenset({"n3ds_ir_health", "n3ds_screenshot"})  # an OK of either proves input arrives again
 
 
@@ -17,11 +22,28 @@ class LinkWatch:
     def __init__(self) -> None:
         self.due = ""
         self.events = 0
+        self._subscribers: list[Callable[[str], None]] = []
+
+    def subscribe(self, callback: Callable[[str], None]) -> Callable[[], None]:
+        """Run ``callback(why)`` at the end of every ``lost()`` (a catch session ends itself there; KIT-PLAN S5). Returns the
+        function that removes it (safe to call twice)."""
+        self._subscribers.append(callback)
+
+        def unsubscribe() -> None:
+            if callback in self._subscribers:
+                self._subscribers.remove(callback)
+
+        return unsubscribe
 
     def lost(self, why: str) -> None:
         """The link was found dead: a health check is owed before any other input."""
         self.due = why or "the console link was lost"
         self.events += 1
+        for callback in list(self._subscribers):
+            try:
+                callback(self.due)
+            except Exception:  # noqa: BLE001 - one subscriber's fault must not hide the loss from the others or the caller
+                LOG.exception("a link-loss subscriber failed")
 
     def owe(self, why: str) -> None:
         """A health check is owed for a reason that is not a loss (the link just armed input: nothing shows yet that packets land)."""

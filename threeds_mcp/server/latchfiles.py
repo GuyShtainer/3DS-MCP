@@ -19,8 +19,16 @@ from pathlib import Path
 
 from threeds_mcp.config import state_dir
 
+ONE_CONSOLE_ID = "n1"  # the one console's id until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)
 GUARD_LATCH_FILE = "latch.json"
 PENDING_LATCH_FILE = "latch-pending.json"
+
+
+def check_console_id(console_id: str) -> str:
+    """Return ``console_id`` when it is the one slot's id (``n1``); any other id is a coding error until MC-1b1's slots."""
+    if console_id != ONE_CONSOLE_ID:
+        raise ValueError(f"unknown console id {console_id!r}: only {ONE_CONSOLE_ID!r} exists with one slot")
+    return console_id
 
 
 def _reason_of(path: Path) -> str | None:
@@ -57,8 +65,10 @@ def read_latch(directory: Path | None = None) -> str | None:
     return None
 
 
-def write_pending(reason: str, directory: Path | None = None) -> Path:
-    """Write ``latch-pending.json`` atomically (never overwrites a reason with a later one)."""
+def write_pending(reason: str, directory: Path | None = None, *, console_id: str = ONE_CONSOLE_ID) -> Path:
+    """Write ``latch-pending.json`` atomically (never overwrites a reason with a later one). With one slot the file is
+    today's whatever the console id (``n1`` only; KIT-PLAN R1.14)."""
+    check_console_id(console_id)
     base = directory or state_dir()
     base.mkdir(parents=True, exist_ok=True)
     target = base / PENDING_LATCH_FILE
