@@ -38,6 +38,7 @@ def repo(tmp_path):
         (r / f).write_text("ok\n")
     (r / "tools").mkdir()
     (r / "tools" / "own_title_ids.txt").write_text(f"# ours\n{OWN}  # the test app\n")
+    (r / "tools" / "r14_fake_ids.txt").write_text(f"# R14b (j) is its own check (tests/test_public_check_ip.py); this id is made up\nfake {FOREIGN}\n")
     (r / "deny.txt").write_text("literal:zz-no-such-private-value-zz\n")
     (r / ".git" / "info" / "exclude").write_text("deny.txt\n")
     return r
@@ -367,6 +368,7 @@ def test_a_relative_script_path_from_a_subfolder(repo, mode, tmp_path):
     (repo / "tools").mkdir(exist_ok=True)
     shutil.copy(SCRIPT, repo / "tools" / "public_check.sh")
     shutil.copy(HELPER, repo / "tools" / "r14_recipes.py")
+    shutil.copy(HELPER.with_name("r14_magics.py"), repo / "tools" / "r14_magics.py")
     put(repo, "recipes/demo/app.toml", f'title_id = "{OWN}"\n')
     commit(repo)
     env = {"PATH": os.environ["PATH"], "THREEDS_MCP_DENYLIST": str(repo / "deny.txt"), "HOME": str(repo)}
