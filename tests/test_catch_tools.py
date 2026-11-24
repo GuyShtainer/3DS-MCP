@@ -12,6 +12,7 @@ from tests.catch_support import catch_client
 from tests.fakes.gdb import StubProcess
 from threeds_mcp.gdb import build_gdb_tools
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.catch import Ended
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.server.results import Reason, Refused, Unknown, ok
@@ -95,7 +96,7 @@ async def test_log_hides_long_hex(isolated_env, tmp_path) -> None:
         assert "ab" * 40 not in result.text
 
 
-async def test_log_after_loss_is_unknown_once_then_ok(isolated_env, tmp_path) -> None:
+async def test_log_after_a_latched_loss_is_ok_with_the_loss_line(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path) as rig:
         specs, _ = tools(rig)
         await _caught(rig, specs)
@@ -103,11 +104,42 @@ async def test_log_after_loss_is_unknown_once_then_ok(isolated_env, tmp_path) ->
         await anyio.sleep(0.2)
         await rig.g.stub.drop_socket()
         await _until_ended(rig)
+        assert rig.g.client.catch_session.ended.latched  # B1: the latch is the loss's one UNKNOWN; the tool never raises a second
+        for _ in range(2):
+            result = await specs["n3ds_catch_log"](None)
+            assert not result.is_error and result.text.startswith("the catch was lost: lost:")
+
+
+async def test_log_after_a_failed_latch_write_raises_unknown_once(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        await rig.g.stub.push_fault()
+        await anyio.sleep(0.2)
+        live = rig.g.client.catch_session
+
+        async def broken(_cid: Any, _reason: Any, _text: Any) -> None:
+            raise OSError("no disk")
+
+        live._latch = lambda reason, text: broken(None, reason, text)  # noqa: SLF001
+        await rig.g.stub.drop_socket()
+        await _until_ended(rig)
+        assert not live.ended.latched
         with pytest.raises(Unknown) as caught:
             await specs["n3ds_catch_log"](None)
         assert caught.value.reason is Reason.CATCH_LOST_STOPPED
-        again = await specs["n3ds_catch_log"](None)
-        assert not again.is_error  # one UNKNOWN per loss: reading the log cannot re-latch a cleared latch
+        assert not (await specs["n3ds_catch_log"](None)).is_error  # once
+
+
+async def test_log_while_the_resume_proof_is_pending_is_busy(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        live = rig.g.client.catch_session
+        live.ended = Ended("lost: x")  # N3: the loss is marked, the proof has not answered
+        with pytest.raises(Refused) as caught:
+            await specs["n3ds_catch_log"](None)
+        assert caught.value.reason is Reason.BUSY
 
 
 async def test_log_after_loss_failed_when_the_app_runs_on(isolated_env, tmp_path) -> None:
@@ -121,8 +153,7 @@ async def test_log_after_loss_failed_when_the_app_runs_on(isolated_env, tmp_path
             result = await specs["n3ds_catch_log"](None)
             assert result.is_error and result.reason is Reason.CATCH_LOST
         else:
-            with pytest.raises(Unknown):
-                await specs["n3ds_catch_log"](None)
+            assert live.ended.latched and not (await specs["n3ds_catch_log"](None)).is_error  # B1: the latch was the UNKNOWN
 
 
 # ---- n3ds_catch_end -------------------------------------------------------------------------------------------------------------
@@ -185,20 +216,13 @@ async def test_end_after_loss_still_owes_the_disarm(isolated_env, tmp_path) -> N
         await rig.g.stub.drop_socket()
         await _until_ended(rig)
         assert link.disarms == 0 and arming.left_on  # N4: the loss marked the DISARM, never sent it
-        try:
-            await specs["n3ds_catch_end"](None)
-        except Unknown:
-            pass
-        result = None
-        try:
-            result = await specs["n3ds_catch_end"](None)
-        except Unknown:
-            pass
-        assert link.disarms == 1  # sent exactly once, however many ends were called
-        assert result is None or True
+        result = await specs["n3ds_catch_end"](None)  # B1: the latch was the UNKNOWN; this is the first call after the clear
+        assert not result.is_error and "had already ended" in result.text and "lost" in result.text
+        assert link.disarms == 1  # sent exactly once
+        again = await specs["n3ds_catch_end"](None)
+        assert link.disarms == 1 and again is not None
 
 
-# ---- n3ds_catch_attach (R1.9) ---------------------------------------------------------------------------------------------------
 def _play(rig, *, spawn: bool = True):
     async def play(session: Any, steps: list[dict[str, Any]]):
         if spawn:

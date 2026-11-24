@@ -23,6 +23,7 @@ from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, GdbClien
 from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
 from threeds_mcp.gdb.proof import G_FRAME_GAP_S, RESUME_PROOF_LIMIT_S, frame_frozen_reason
+from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
 from threeds_mcp.server.facade import ClockSample, Console, Manifest
 from threeds_mcp.server.gate import GateSession
@@ -316,14 +317,18 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         return safe_lines(head + body), body
 
     def report_loss(live: Any, text: str) -> ToolResult | None:
-        """R1.4 (c): a lost session answers with that loss, never "no reports". FAILED (the app was proven to run) each time; UNKNOWN
-        (latched) once: a cleared latch must not be set again by reading the log. Returns None when the session is not lost."""
+        """R1.4 (c): a lost session answers with that loss, never "no reports". FAILED (the app was proven to run) each time. A loss
+        that latched has already given its one UNKNOWN (the latch itself: the gate holds every console tool until a human clears it),
+        so after the clear the tools answer OK and the caller shows the loss line (B1). Only a latch write that failed is raised
+        here, once. A resume proof still pending is REFUSED busy. Returns None when the session is not lost, or its loss was answered."""
         ended = live.ended
         if ended is None or not ended.why.startswith("lost"):
             return None
         if ended.result == "failed":
             return failed(Reason.CATCH_LOST, f"{ended.why}\n{text}")
-        if live.loss_reported:
+        if ended.result == "":
+            raise Refused(Reason.BUSY, "the loss is still being checked (the resume proof is pending); ask again")
+        if ended.latched or live.loss_reported:
             return None
         live.loss_reported = True
         raise Unknown(ended.reason or Reason.CATCH_LOST, f"{ended.why}\n{text}")
@@ -341,7 +346,9 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         lost = report_loss(live, text)
         if lost is not None:
             return lost
-        return ok(text, state=live.state, ended=None if live.ended is None else live.ended.why, lines=live.log.number, dropped=live.log.dropped)
+        if live.ended is not None and live.ended.why.startswith("lost"):
+            text = safe_lines([f"the catch was lost: {live.ended.why}"]) + "\n" + text  # B1: after the clear the loss line comes first
+        return ok(text, tags=[Tag.CATCH_ON.value], state=live.state, ended=None if live.ended is None else live.ended.why, lines=live.log.number, dropped=live.log.dropped)
 
     async def n3ds_catch_end(session: GateSession, kill_if_stopped: bool = False) -> ToolResult:
         """End the caught run: a running app is detached (checked), a stopped one only with kill_if_stopped=true (vKill, needs gdb_kill;

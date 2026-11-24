@@ -238,7 +238,7 @@ class CatchSession:
         self.ended: Ended | None = None
         self.any_z = False
         self.disarm_owed = False
-        self.loss_reported = False  # the first tool that sees the loss answers UNKNOWN; later ones show the log (a cleared latch must not re-latch)
+        self.loss_reported = False  # the loss's one UNKNOWN is its written latch (B1); set when the write failed and a tool raised it
         self.stops_collected = 0
         self.started = self.last_used = clock()
         self.sent: list[str] = []  # every whole packet sent (R2.5's test reads it)
@@ -775,6 +775,7 @@ class CatchSession:
                         written = False
                         self.log.add("note", f"the latch write failed: {type(exc).__name__}")
                     self.ended = Ended(f"lost: {why}", kind, written, "unknown", reason)
+                    self.loss_reported = written  # B1: the written latch is the one UNKNOWN of this loss; a failed write is raised by the first tool
                     if not written:
                         self._unhook_all()
                         if self._scope is not None:
