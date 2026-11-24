@@ -13,6 +13,15 @@ frames along every path from a thread's entry function and fails when:
   * a call is indirect (shown as `__indirect_call`) and the caller is not in ALLOW_INDIRECT;
   * an entry named in the entries file is not in the graph.
 
+LTO (WO-2 bytes lane, review S1): the cold files are built with `-flto -flto-partition=one`, so their frames are in one
+`rosalina.elf.ltrans0.ltrans.ci` instead of per-object files. Its local functions are titled `<tmp>\\ccX.ltrans0.o:name.suffix`.
+The tool maps that to `lto:name.suffix` (every suffix kept, so two `put_dec` copies stay two nodes), treats a
+`shape : triangle` node (an ICF alias) with exactly one edge as a frame-0 hop to its target, resolves an entry or an
+allow-list name from the exact name, else `lto:`+name, else a unique `lto:`+name+`.suffix`, and matches ALLOW_INDIRECT
+and ALLOW_EXTERNAL on an LTO node's base name only when that base is unique in the graph. It fails on two ltrans `.ci`
+files or any `ltrans1`..`ltransN` (the link must use `-flto-partition=one`), on an LTO node with no frame that is not
+an alias, and on a dynamic frame, as for any node.
+
 Entries file: one line per thread, `entry_function stack_bytes [debug [optional | MCP_SWITCH]]`; `#` starts a comment.
 A line with `debug` is checked only with `--mode debug`. `debug optional` is skipped when its function is not built.
 `debug MCP_SWITCH` (SZ-1) belongs to one build switch of a debug set: with `--switches` it is required when the set
@@ -161,6 +170,7 @@ class Node:
     frame: int | None = None
     dynamic_objects: int = 0
     dynamic_frame: bool = False
+    alias: bool = False  # an LTO ICF alias (`shape : triangle`): no frame, one edge to the function it was folded into
     callees: set[str] = field(default_factory=set)
 
 
@@ -173,6 +183,20 @@ _SRC = re.compile(r'\bsourcename\s*:\s*"([^"]*)"')
 _DST = re.compile(r'\btargetname\s*:\s*"([^"]*)"')
 _FRAME = re.compile(r"(\d+) bytes \((static|dynamic|dynamic,bounded)\)")
 _DYNOBJ = re.compile(r"(\d+) dynamic objects")
+_SHAPE = re.compile(r"\bshape\s*:\s*(\w+)")
+# `<tmp>\ccX.ltrans0.o:Foo`: anchored on `.ltrans<N>.o:`, never on the first colon (the path has a drive colon)
+_LTRANS = re.compile(r"^.*?\.ltrans(\d+)\.o:(.+)$", re.S)
+LTO = "lto:"
+
+
+def lto_title(title: str) -> str:
+    """The graph key of a title: `lto:<rest>` for an ltrans-local function (suffix kept), else the title unchanged."""
+    match = _LTRANS.match(title)
+    if match is None:
+        return title
+    if match.group(1) != "0":
+        raise StackError(f"ltrans{match.group(1)} node {title[:60]!r}: the link must use -flto-partition=one")
+    return LTO + match.group(2)
 
 
 def parse_ci(text: str, graph: Graph | None = None) -> Graph:
@@ -186,8 +210,9 @@ def parse_ci(text: str, graph: Graph | None = None) -> Graph:
             src, dst = _SRC.search(body), _DST.search(body)
             if src is None or dst is None:
                 raise StackError(f"edge without source or target: {body.strip()[:60]!r}")
-            graph.setdefault(src.group(1), Node(src.group(1))).callees.add(dst.group(1))
-            graph.setdefault(dst.group(1), Node(dst.group(1)))
+            src_name, dst_name = lto_title(src.group(1)), lto_title(dst.group(1))
+            graph.setdefault(src_name, Node(src_name)).callees.add(dst_name)
+            graph.setdefault(dst_name, Node(dst_name))
     return graph
 
 
@@ -195,7 +220,11 @@ def _add_node(graph: Graph, body: str) -> None:
     title = _TITLE.search(body)
     if title is None:
         raise StackError(f"node without a title: {body.strip()[:60]!r}")
-    node = graph.setdefault(title.group(1), Node(title.group(1)))
+    name = lto_title(title.group(1))
+    node = graph.setdefault(name, Node(name))
+    shape = _SHAPE.search(body)
+    if shape is not None and shape.group(1) == "triangle":
+        node.alias = True
     label = _LABEL.search(body)
     text = label.group(1).replace("\\n", "\n") if label else ""
     frame = _FRAME.search(text)
@@ -213,47 +242,91 @@ def load_dir(ci_dir: Path) -> Graph:
     files = sorted(ci_dir.rglob("*.ci"))
     if not files:
         raise StackError(f"no .ci files under {ci_dir}: was the build made with -fcallgraph-info=su?")
+    ltrans = [f for f in files if ".ltrans" in f.name]
+    if len(ltrans) > 1 or any(re.search(r"\.ltrans[1-9]", f.name) for f in ltrans):
+        raise StackError(f"{len(ltrans)} ltrans .ci files ({', '.join(f.name for f in ltrans)}): the link must use -flto-partition=one")
     graph: Graph = {}
     for path in files:
         parse_ci(path.read_text(encoding="utf-8", errors="replace"), graph)
     return graph
 
 
+def _has_figure(node: Node) -> bool:
+    return node.frame is not None or node.alias
+
+
+def find_node(graph: Graph, name: str) -> str | None:
+    """The graph key for an entry name: the exact name, else `lto:`+name, else a unique `lto:`+name+`.suffix`. None when
+    none of them has a frame figure; StackError when more than one LTO node matches."""
+    if name in graph and _has_figure(graph[name]):
+        return name
+    prefix = LTO + name
+    found = [t for t, node in graph.items() if _has_figure(node) and (t == prefix or t.startswith(prefix + "."))]
+    if len(found) > 1:
+        raise StackError(f"entry {name} matches {len(found)} LTO nodes ({', '.join(sorted(found))}): ambiguous")
+    return found[0] if found else None
+
+
+def _base(title: str) -> str:
+    """The source name of a node: the `lto:` prefix and the `.lto_priv.N` / `.constprop.N` / `.isra.N` suffix removed."""
+    return title[len(LTO):].split(".", 1)[0] if title.startswith(LTO) else title
+
+
 def worst_path(graph: Graph, entry: str) -> tuple[int, list[str]]:
     """The largest sum of frames on any path from `entry`, and that path. Raises StackError on a cycle, a
     non-static frame, dynamic objects, an unknown callee or a bad indirect call."""
-    if entry not in graph or graph[entry].frame is None:
+    resolved = find_node(graph, entry)
+    if resolved is None:
         raise StackError(f"entry {entry} is not in the call graph (or has no frame figure)")
+    bases: dict[str, int] = {}
+    for title in graph:
+        bases[_base(title)] = bases.get(_base(title), 0) + 1
     memo: dict[str, tuple[int, list[str]]] = {}
-    return _walk(graph, entry, memo, [])
+    return _walk(graph, resolved, memo, [], bases)
 
 
-def _walk(graph: Graph, name: str, memo: dict[str, tuple[int, list[str]]], active: list[str]) -> tuple[int, list[str]]:
+def _allowed(table: dict, name: str, bases: dict[str, int]):  # noqa: ANN202 (the table's value type differs)
+    """The table's value for `name`: an exact name, or an LTO node whose base name is in the table and unique in the graph."""
+    if name in table:
+        return table[name]
+    if name.startswith(LTO) and _base(name) in table and bases.get(_base(name)) == 1:
+        return table[_base(name)]
+    return None
+
+
+def _walk(graph: Graph, name: str, memo: dict[str, tuple[int, list[str]]], active: list[str], bases: dict[str, int]) -> tuple[int, list[str]]:
     if name in active:
         raise StackError("cycle (recursion): " + " -> ".join([*active[active.index(name):], name]))
     if name in memo:
         return memo[name]
-    own, kind = _own_cost(graph, name, active)
+    own, kind = _own_cost(graph, name, active, bases)
     best: tuple[int, list[str]] = (0, [])
     if kind == "defined":
         for callee in sorted(graph[name].callees):
             if callee == INDIRECT:
-                if name not in ALLOW_INDIRECT:
+                if _allowed(ALLOW_INDIRECT, name, bases) is None:
                     raise StackError(f"indirect call in {name}, which is not on the allow list")
                 continue
-            sub = _walk(graph, callee, memo, [*active, name])
+            sub = _walk(graph, callee, memo, [*active, name], bases)
             if sub[0] > best[0]:
                 best = sub
     memo[name] = (own + best[0], [name, *best[1]])
     return memo[name]
 
 
-def _own_cost(graph: Graph, name: str, active: list[str]) -> tuple[int, str]:
+def _own_cost(graph: Graph, name: str, active: list[str], bases: dict[str, int]) -> tuple[int, str]:
     node = graph[name]
     if node.frame is None:
-        if name not in ALLOW_EXTERNAL:
+        if node.alias:
+            if len(node.callees) != 1:
+                raise StackError(f"{name} is an LTO alias with {len(node.callees)} edges, not one")
+            return 0, "defined"
+        if name.startswith(LTO):
+            raise StackError(f"{name} is an LTO node with no frame figure and is not an alias (via {' -> '.join(active) or 'entry'})")
+        allowed = _allowed(ALLOW_EXTERNAL, name, bases)
+        if allowed is None:
             raise StackError(f"callee {name} has no frame figure and is not on the allow list (via {' -> '.join(active) or 'entry'})")
-        return ALLOW_EXTERNAL[name][0], "external"
+        return allowed[0], "external"
     if node.dynamic_frame or node.dynamic_objects:
         raise StackError(f"{name} has a dynamic frame or dynamic objects (alloca/VLA)")
     return node.frame, "defined"
@@ -291,7 +364,7 @@ def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
 
 def _switch_line(graph: Graph, name: str, switch: str, switches: set[str]) -> str | None:
     """The report line for an entry tied to `switch` when the answer needs no walk, else None (walk it)."""
-    built = name in graph and graph[name].frame is not None
+    built = find_node(graph, name) is not None
     if switch in switches:
         return None  # required: the walk fails when it is not in the graph
     if built:
@@ -305,11 +378,19 @@ def check(graph: Graph, entries: list[tuple[str, int]], percent: int, switches: 
     for name, stack in entries:
         limit = stack * percent // 100
         if switches is not None and name in REQUIRES:
-            early = _switch_line(graph, name, REQUIRES[name], switches)
+            try:
+                early = _switch_line(graph, name, REQUIRES[name], switches)
+            except StackError as err:
+                early = f"FAIL {name}: {err}"
             if early is not None:
                 lines.append(early)
                 continue
-        if name in OPTIONAL and (name not in graph or graph[name].frame is None):
+        try:
+            optional_absent = name in OPTIONAL and find_node(graph, name) is None
+        except StackError as err:
+            lines.append(f"FAIL {name}: {err}")
+            continue
+        if optional_absent:
             lines.append(f"skip {name}: not built (its MCP_PROBE_ switch is off)")
             continue
         try:

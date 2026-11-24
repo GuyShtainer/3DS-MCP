@@ -1,5 +1,5 @@
 diff --git a/sysmodules/rosalina/Makefile b/sysmodules/rosalina/Makefile
-index e923bca..a1ed0ec 100644
+index e923bca..41940e0 100644
 --- a/sysmodules/rosalina/Makefile
 +++ b/sysmodules/rosalina/Makefile
 @@ -24,15 +24,15 @@ export HBLDR_DEFAULT_3DSX_TITLE_NAME ?= "hblauncher_loader"
@@ -21,7 +21,7 @@ index e923bca..a1ed0ec 100644
  
  FALSEPOSITIVES := -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread
  CFLAGS	:=	-g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-value -Os -mword-relocations \
-@@ -41,6 +41,9 @@ CFLAGS	:=	-g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-value -Os -mword-reloc
+@@ -41,11 +41,19 @@ CFLAGS	:=	-g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-value -Os -mword-reloc
  
  CFLAGS	+=	$(INCLUDE)
  
@@ -31,3 +31,26 @@ index e923bca..a1ed0ec 100644
  CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
  
  ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map),-wrap,exit,--section-start,.text=0x14000000
+ 
++# Rosalina-MCP (WO-2 bytes, C1b): the link carries the compile's flags (warnings and -Werror, so an LTO type mismatch fails the
++# link; the code flags) plus LTO in one partition, so stack_sum reads one ltrans .ci. Not the section flags: with them the
++# release .code is 236 B larger (measured: -ffunction-sections 36 B, -fdata-sections 260 B). Without them the ltrans object is one .text/.rodata/.data/.bss input section, so --gc-sections does not look inside the cold code; LTO's own symbol resolution drops what no object uses.
++LDFLAGS	+=	$(filter-out -ffunction-sections -fdata-sections,$(CFLAGS)) -flto -flto-partition=one
++
+ LIBS	:=	-lctru -lm
+ 
+ #---------------------------------------------------------------------------------
+@@ -139,6 +147,12 @@ $(OUTPUT).elf	:	$(OFILES)
+ 
+ draw.o: CFLAGS += -O3
+ 
++# Rosalina-MCP (WO-2 bytes, C1b): the cold objects are built with -flto (SZ-3 section A3, briefs/SZ-3.md:141-151: I/O-bound or
++# one-off code; a new file joins the list only under that rule). Hot objects and upstream code keep today's flags.
++COLD_OBJS :=	cmd_title.o cia.o cmd_link.o page.o cmd_fs.o fsseq.o journal.o ini.o lists.o policy.o autostart.o b32.o rngfb.o \
++		cmd_sys.o mcp_am.o mcp_page.o mcp_main.o mcp_work.o mcp_mem.o mcp_boot.o numtext.o
++$(COLD_OBJS): CFLAGS += -flto
++
+ $(OFILES_SRC)	: $(HFILES_BIN)
+ 
+ #---------------------------------------------------------------------------------

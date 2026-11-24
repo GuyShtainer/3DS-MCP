@@ -16,7 +16,7 @@ CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 endif
 
 TESTS := test_smoke test_sha256
-TESTS += test_hmac test_b32 test_crc32 test_proto test_ini test_lists
+TESTS += test_hmac test_b32 test_numtext test_crc32 test_proto test_ini test_lists
 # SAN=1 builds into its own folder: a leftover ASan binary run without the ASan DLL on PATH dies silently (2026-11-23)
 BUILD := build$(if $(filter 1,$(SAN)),-san,)
 
@@ -77,24 +77,26 @@ $(BUILD)/test_hmac: test_hmac.c ../src/core/hmac.c ../src/core/sha256.c $(M1A1_H
 	$(CC) $(CFLAGS) -o $@ test_hmac.c ../src/core/hmac.c ../src/core/sha256.c
 $(BUILD)/test_b32: test_b32.c ../src/core/b32.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_b32.c ../src/core/b32.c
+$(BUILD)/test_numtext: test_numtext.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_numtext.c ../src/core/numtext.c
 $(BUILD)/test_crc32: test_crc32.c ../src/core/crc32.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_crc32.c ../src/core/crc32.c
 $(BUILD)/test_proto: test_proto.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_proto.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
-$(BUILD)/test_ini: test_ini.c ../src/core/ini.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_ini.c ../src/core/ini.c
-$(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/lists.c
+$(BUILD)/test_ini: test_ini.c ../src/core/ini.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_ini.c ../src/core/ini.c ../src/core/numtext.c
+$(BUILD)/test_page: test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/numtext.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_page.c ../src/core/page.c ../src/core/netctl.c ../src/core/ini.c ../src/core/numtext.c ../src/core/lists.c
 
-$(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c
+$(BUILD)/test_autostart: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
 # the same test with the Old consoles switch on (MULTI-CONSOLE 5.1 item 1): family 0 goes on to the version tests
-$(BUILD)/test_autostart_old: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/sha256.c
+$(BUILD)/test_autostart_old: test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
 $(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
-$(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c
+$(BUILD)/test_lists: test_lists.c ../src/core/lists.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c ../src/core/numtext.c
 
 $(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ../src/core/plat.h policy_vectors.txt | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_policy.c ../src/core/policy.c
@@ -102,11 +104,11 @@ $(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ..
 $(BUILD)/test_journal: test_journal.c ../src/core/journal.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_journal.c ../src/core/journal.c plat_mem.c
 
-$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c plat_mem.c
+$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c plat_mem.c
 
 # M1s-1
-M1S1_CORE := ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
+M1S1_CORE := ../src/core/numtext.c ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c
 M1S1_CORE += ../src/core/cmd_title.c ../src/core/cia.c plat_am.c
 # M5-1: the peer filter of ARM (its body is behind MCP_ARM, the build without it links none of it)
 M1S1_CORE += ../src/core/arm_filter.c

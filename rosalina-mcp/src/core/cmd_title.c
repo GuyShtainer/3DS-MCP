@@ -19,6 +19,7 @@
 #include "cia.h"
 #include "cmd.h"
 #include "fsseq.h"
+#include "numtext.h"
 #include "plat.h"
 
 
@@ -34,11 +35,7 @@ static CmdTitle *T(const CmdCtx *c)
 
 static void hex16(uint64_t v, char out[17])
 {
-    static const char d[] = "0123456789abcdef";
-    int i;
-    for (i = 0; i < 16; i++) {
-        out[i] = d[(unsigned)((v >> (60 - 4 * i)) & 0xFu)];
-    }
+    nt_hex_fixed(out, v, 16u);
     out[16] = '\0';
 }
 
@@ -1484,22 +1481,7 @@ void cmd_title_abandon(CmdCtx *c)
 
 static int parse_hex(const char *s, uint64_t *out)
 {
-    uint64_t v = 0u;
-    int i;
-    for (i = 0; i < 16; i++) {
-        char ch = s[i];
-        unsigned d;
-        if (ch >= '0' && ch <= '9') {
-            d = (unsigned)(ch - '0');
-        } else if (ch >= 'a' && ch <= 'f') {
-            d = (unsigned)(ch - 'a') + 10u;
-        } else {
-            return -1;
-        }
-        v = (v << 4) | d;
-    }
-    *out = v;
-    return 0;
+    return nt_scan_hex16((const uint8_t *)s, out);
 }
 
 static TitleBootOp *boot_find(CmdTitle *t, const uint8_t id[16])

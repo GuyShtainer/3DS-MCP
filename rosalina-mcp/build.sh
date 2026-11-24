@@ -209,7 +209,7 @@ check_tags() {
     for sw in $TAGGED; do
         tag=mcp_tag_$(printf '%s' "${sw#MCP_}" | tr '[:upper:]' '[:lower:]')
         case " $MEMBERS " in *" $sw "*) want=1 ;; *) want=0 ;; esac
-        if grep -q " $tag\$" "$1"; then have=1; else have=0; fi
+        if grep -q -E " $tag(\.lto_priv\.[0-9]+)?\$" "$1"; then have=1; else have=0; fi
         [ "$have" = "$want" ] || die "tag proof: $tag is $([ "$have" = 1 ] && echo present || echo absent) but $sw is $([ "$want" = 1 ] && echo in || echo not in) set $SET"
     done
     echo "tag proof ok: set $SET"
@@ -249,11 +249,14 @@ do_build() {
     # legacy names of the old script: the persistent PC staging tree must never hand them back to the Mac
     rm -f "$OUT/rosalina.cxi" "$OUT/MANIFEST.json" "$OUT/stack-report.txt"
     BASE="$SM/rosalina/rosalina.cxi"
+    # WO-2 bytes S3: the LTO link writes rosalina.elf.ltrans0.ltrans.{ci,su} next to the ELF; `make clean` does not remove them and
+    # the PC tree persists, so a failed LTO link must not leave the last good file to pass the gate
+    rm -f "$SM"/rosalina/rosalina.elf.ltrans*
     make -C "$SM/rosalina" clean
     make -j2 -C "$SM/rosalina" all
-    if [ "$STOCK" = 0 ]; then # SZ-3: the encoder's two objects, for the identity check of the hot code
+    if [ "$STOCK" = 0 ]; then # SZ-3, WO-2 bytes S2: every object, for tools/hot_ident.sh (the hot code is the same with and without LTO)
         mkdir -p "$OUT/obj-$NAME"
-        cp "$SM/rosalina/build/jpeg.o" "$SM/rosalina/build/pixfmt.o" "$OUT/obj-$NAME/"
+        cp "$SM"/rosalina/build/*.o "$OUT/obj-$NAME/"
     fi
     if [ "$STOCK" = 0 ]; then
         # Not piped: the nm status must show. A symbol list that cannot be read fails the build too.
@@ -268,6 +271,12 @@ do_build() {
         mode=release; SWITCHES_ARG=""; [ "$DEBUG" = 0 ] || { mode=debug; SWITCHES_ARG=1; }
         rm -rf "$OUT/ci"; mkdir -p "$OUT/ci"
         cp "$SM"/rosalina/build/*.ci "$OUT/ci/"
+        # WO-2 bytes S3: the cold files are LTO-built (patch P1, COLD_OBJS); their frames are in the one ltrans .ci next to the ELF.
+        # It must exist and be newer than every object (it is written during the link, so a stale one cannot pass).
+        ltci="$SM/rosalina/rosalina.elf.ltrans0.ltrans.ci"
+        [ -f "$ltci" ] || die "no $ltci: the LTO link did not write its call graph (-flto -flto-partition=one -fcallgraph-info=su)"
+        [ -z "$(find "$SM/rosalina/build" -name '*.o' -newer "$ltci")" ] || die "$ltci is older than an object: a stale LTO call graph"
+        cp "$ltci" "$OUT/ci/"
         # not piped to tee: a pipe would hide the check's exit status
         if python3 "$RM/tools/stack_sum.py" --ci-dir "$OUT/ci" --entries "$RM/stack-entries.txt" --mode "$mode" ${SWITCHES_ARG:+--switches "$MEMBERS"} > "$OUT/stack-$NAME.txt"; then
             cat "$OUT/stack-$NAME.txt"
