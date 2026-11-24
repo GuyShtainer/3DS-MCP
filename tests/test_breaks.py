@@ -60,6 +60,16 @@ async def test_break_refused_without_clean_record(isolated_env, tmp_path, kwargs
         assert z_sent(rig) == []  # nothing left the Mac
 
 
+async def test_break_record_without_elf_sha256_is_refused_for_that_reason(isolated_env, tmp_path) -> None:
+    """B1/D1: the hash mismatch would refuse a missing field anyway, so the reason text is what proves the field is required."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path, elf_sha=None))
+        await caught(rig, specs)
+        with pytest.raises(Refused) as exc:
+            await specs["n3ds_break"](None, "main")
+        assert exc.value.reason is Reason.C10_UNTRACKED and "no elf_sha256" in str(exc.value)
+
+
 async def test_break_not_caught_refused(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path, flags=FLAGS) as rig:
         specs = kit_tools(rig, make_source(tmp_path))
@@ -365,6 +375,31 @@ async def test_step_over_other_stop_restores(isolated_env, tmp_path) -> None:
         result = await specs["n3ds_step_over_break"](None)
         assert "before the step ended" in result.text and result.cls is ResultClass.OK
         assert rig.g.stub.breakpoints == {MAIN + 4: 4} and rig.g.client.catch_session.state == "stopped"
+
+
+async def test_step_over_same_thread_stop_elsewhere_is_not_the_step(isolated_env, tmp_path) -> None:
+    """B9: a swbreak on the stepping thread at another PC (a hard-coded bkpt) is not the temporary stop."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        rig.g.stub.c_replies = [rig.g.stub.break_reply(MAIN + 12)]
+        result = await specs["n3ds_step_over_break"](None)
+        assert "before the step ended" in result.text and "continued" not in result.text
+        assert rig.g.stub.breakpoints == {MAIN + 4: 4} and rig.g.client.catch_session.state == "stopped"
+
+
+async def test_step_over_watch_stop_at_next_pc_is_not_the_step(isolated_env, tmp_path) -> None:
+    """S1: a watchpoint hit is reported after the access, so its PC can equal the step's next address; it is not the temporary stop."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        stub = rig.g.stub
+        stub.c_replies = [stub.break_reply(MAIN + 8).replace(b"swbreak:;", b"watch:00123400;")]
+        result = await specs["n3ds_step_over_break"](None)
+        assert "before the step ended" in result.text and "continued" not in result.text and result.cls is ResultClass.OK
+        assert stub.breakpoints == {MAIN + 4: 4} and rig.g.client.catch_session.state == "stopped"
 
 
 async def test_step_over_fault_restores(isolated_env, tmp_path) -> None:

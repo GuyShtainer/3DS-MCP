@@ -25,6 +25,7 @@ from threeds_mcp.gdb.catch import CatchSession, PointRefused
 from threeds_mcp.gdb.debugview import DebugSource, DebugView
 from threeds_mcp.gdb.inspect import describe, is_global, live_session
 from threeds_mcp.gdb.rsp import RspError
+from threeds_mcp.gdb.stops import WATCH_KEYS
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
@@ -294,7 +295,8 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
             where = describe(view, pc) if pc is not None else "an unknown place"
             if kind in ("fault", "svcbreak"):
                 raise Refused(Reason.CATCH_STOPPED, f"the step stopped on a {kind} at {where}; the breakpoint is set again, the app stays stopped")
-            if kind == "breakpoint" and now is not None and now.thread == thread and pc is not None and (pc & ~1) == step.address:
+            if (kind == "breakpoint" and now is not None and now.thread == thread and pc is not None and (pc & ~1) == step.address
+                    and "swbreak" in now.extra and not any(key in now.extra for key in WATCH_KEYS)):  # S1: the temporary point's own trap, not a watch hit after the access
                 if own:
                     return ok(f"stepped onto the breakpoint at {where}; the app is stopped there")
                 await live.continue_()
