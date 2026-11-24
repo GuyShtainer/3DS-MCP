@@ -105,7 +105,7 @@ size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *ou
             w_ch(&w, "0123456789abcdef"[(sha4[i >> 1] >> ((i & 1u) ? 0 : 4)) & 15u]);
         }
     } else if (row == 1) {
-        w_s(&w, "A = use it from the next boot, X = discard");
+        w_s(&w, "A: use at next boot  X: discard");
     } else if (row == 2) {
         w_s(&w, "B: back");
     }

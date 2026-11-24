@@ -337,7 +337,7 @@ static void page_update_lines(void)
     n = page_line_update(0u, sha, 0, b, sizeof b);
     line_is(b, n, "Update ready: mcp-?, sha 1a2b3c4d", "M6d row 0: no build number (0)");
     n = page_line_update(1u, sha, 1, b, sizeof b);
-    line_is(b, n, "A = use it from the next boot, X = discard", "M6d row 1");
+    line_is(b, n, "A: use at next boot  X: discard", "M6d row 1");
     n = page_line_update(1u, sha, 2, b, sizeof b);
     line_is(b, n, "B: back", "M6d row 2");
     expect(page_line_update(1u, NULL, 0, b, sizeof b) == 0u, "M6d: no hash, no line");
