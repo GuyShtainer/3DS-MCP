@@ -320,7 +320,7 @@ build-record: 3dsx
 	if [ -n "$$(git -C $(CURDIR) status --porcelain --untracked-files=all -- .)" ] || [ -n "$(BUILD_ID)" ]; then dirty=true; else dirty=false; fi && \
 	id=$$(sed -n 's/.*g_build_id\[\] = "\([^"]*\)".*/\1/p' $(BUILD)/build_id.c) && \
 	sha=$$(shasum -a 256 $(OUTPUT).3dsx | cut -d' ' -f1) && \
-	elf=$$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' $(OUTPUT).elf "$$root") && \
+	elf=$$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, chr(47)))' $(OUTPUT).elf "$$root") && \
 	elfsha=$$(shasum -a 256 $(OUTPUT).elf | cut -d' ' -f1) && \
 	printf '{"commit": "%s", "dirty": %s, "build_id": "%s", "sha256": "%s", "elf": "%s", "elf_sha256": "%s"}\n' "$$commit" "$$dirty" "$$id" "$$sha" "$$elf" "$$elfsha" > "$$root/build-record.json" && \
 	echo wrote ... build-record.json
