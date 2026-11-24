@@ -775,3 +775,40 @@ async def test_deadline_with_the_mark_removed_a_late_raise_is_failed_internal_an
     text = await r.text("n3ds_wireless_off", seconds=10)
     assert text.startswith("FAILED") and "internal" in text.lower(), text
     assert r.screen.guard.latch_reason is None
+
+
+# ---- the recheck's N-1 to N-5 ---------------------------------------------------------------------------------------------------------------
+async def test_n1_a_clock_set_back_after_the_write_tries_at_once(rig, monkeypatch):
+    now = time.time()
+    r = rig(FakeRadio(), gate_port=closed_port(), wall=lambda: now)
+    tries = []
+    monkeypatch.setattr(r.gate.radio, "_connect", lambda h, p: tries.append(1) or False)
+    written = now + 3600  # the clock was set back an hour after the write
+    radiorecord.write_record(r.directory, Record(written + 220, 100, written, "00" * 16, 5, (0, 7)))
+    assert await r.gate.radio.check() is not None
+    assert tries == [1]
+
+
+async def test_n3_the_wait_false_words_say_when_the_next_tool_settles_and_what_comes_after(rig):
+    r = rig(FakeRadio())
+    text = await r.text("n3ds_wireless_off", seconds=10, wait=False)
+    assert text.startswith("OK") and "before about" in text and "radio_last" in text, text
+
+
+async def test_n4_a_bad_key_at_the_settle_is_unknown_with_its_own_words_and_latches(rig, monkeypatch):
+    r = rig(FakeRadio(off_real=0.0), wall=lambda: time.time() + 30)
+    write(r, time.time() + 600)
+
+    def refuse(self, role=frames.ROLE_CONTROL):
+        raise link.LinkBadKey("the console refused our proof")
+
+    monkeypatch.setattr(link.Link, "client", refuse)
+    text = await r.text("n3ds_preflight")
+    assert text.startswith("LATCH SET") and "would not let the server in" in text and "radio_off" in text, text
+    assert r.record() is None and "until about" not in text
+
+
+async def test_n5_the_lost_reply_one_try_unknown_says_what_to_arm_again(rig):
+    r = rig(FakeRadio(lose=True, never_back=True, pre={"input_arm": 2}))
+    text = await r.text("n3ds_wireless_off", seconds=10, wait=False)
+    assert "no_return" in text and "n3ds_arm" in text, text

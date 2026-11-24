@@ -1649,8 +1649,11 @@ class Link:
             self.set_limit(budget_end)
             try:
                 client = self.client(frames.ROLE_CONTROL)
-            except LinkError as exc:
-                return _unknown("no_connect", f"the console did not answer: {exc}")  # nothing was asked: the caller keeps its record
+            except (LinkUnreachable, LinkLost) as exc:  # only a connect or read timeout: nothing was asked, the caller keeps its record
+                return _unknown("no_connect", f"the console did not answer: {exc}")
+            except LinkError as exc:  # not paired, a bad key, inert, unsupported or an ERR at AUTH: waiting will not change it (N-4)
+                return _unknown("no_auth", f"the console answered the connection but would not let the server in ({type(exc).__name__}: {exc}); "
+                                "the off could not be settled")
             return self._radio_facts(client, op_id, boot_count, 0.0, budget_end)
         finally:
             self.close()

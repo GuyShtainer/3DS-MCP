@@ -191,7 +191,7 @@ class RadioGate:
 
     def _too_soon(self, record: Record) -> bool:
         """The console still drains its sessions for a while after its OK: a connect that passes then is not a return (S1)."""
-        return self._wall() < record.written + link.RADIO_FIRST_TRY_S
+        return record.written <= self._wall() < record.written + link.RADIO_FIRST_TRY_S  # a clock set back means try at once (N-1)
 
     def end_record(self) -> None:
         """End the record of an UNKNOWN settle: the gate calls it after the latch is down (a crash between the two keeps the record, N-2)."""
@@ -251,7 +251,7 @@ class RadioGate:
         if self._too_soon(record) or not await self._back(target):
             return {**out, "wifi_off_by_mcp": f"Wi-Fi off by MCP until about {local_time_text(record.until)}", "unreachable": True,
                     "until": local_time_text(record.until)}
-        return {**out, "wifi_off_by_mcp": "the console answers again; the next console tool settles the off (n3ds_preflight does)",
+        return {**out, "wifi_off_by_mcp": "the console answers again; before about " + local_time_text(record.until) + " the next console tool settles the off (n3ds_preflight does); after that, radio_last here shows how it ended",
                 "unreachable": False}
 
 

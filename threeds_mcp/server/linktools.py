@@ -341,8 +341,8 @@ def build_link_tools(
                 return unknown(Reason.LINK_UNSETTLED, f"no_record: the console agreed to the off and cannot be reached until about {when}, but the "
                                f"off-until record could not be saved, so nothing will settle it later; {radioreport.CLEAR_LATCH}",
                                code="no_record", asked_s=asked.seconds, until=when, stopped=names)
-            text = (f"the console agreed; it cannot be reached until about {when}; the next console tool (for example n3ds_preflight) settles "
-                    f"the off and n3ds_status then shows off_ms and how it ended" + (f"; {advice}" if advice else "")
+            text = (f"the console agreed; it cannot be reached until about {when}; before about {when} the next console tool (for example n3ds_preflight) "
+                    f"settles the off; after that, n3ds_status shows how it ended (radio_last)" + (f"; {advice}" if advice else "")
                     + _rearm_advice(sent))
             return ok(text, asked_s=asked.seconds, until=when, stopped=names)
         got = lk.radio_wait(sent, asked.seconds, budget_s=left(), one_try=True)
@@ -354,7 +354,7 @@ def build_link_tools(
             return unknown(Reason.LINK_UNSETTLED, f"no_record: the console may be off the air until about {when}, and the off-until record could "
                            f"not be saved; {radioreport.CLEAR_LATCH}", code="no_record", asked_s=asked.seconds)
         return unknown(Reason.LINK_UNSETTLED, f"no_return: the console may be off the air until about {when}; if it answers after that, "
-                       f"{radioreport.CLEAR_LATCH}", code="no_return", asked_s=asked.seconds)
+                       f"{radioreport.CLEAR_LATCH}{_rearm_advice(sent)}", code="no_return", asked_s=asked.seconds)
 
     def _rearm_advice(sent: link.RadioOffSent) -> str:
         """wait=false never re-arms: say what to arm again after the return (N9)."""
