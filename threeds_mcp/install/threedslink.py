@@ -44,7 +44,7 @@ MAX_ARG_CHARS: Final = 128
 CONNECT_TIMEOUT_S: Final = 5.0
 ANSWER_TIMEOUT_S: Final = 30.0
 STDIO_FIRST_S: Final = 10.0
-ANSWER_TEXT: Final = {-1: "the console could not create the file", -2: "the console has no space for the file", -3: "the console has no memory for the file"}
+ANSWER_TEXT: Final = {-1: "the loader could not create the file on the SD card", -2: "the console has no space for the file", -3: "the console has no memory for the file"}
 
 
 class SendError(Exception):

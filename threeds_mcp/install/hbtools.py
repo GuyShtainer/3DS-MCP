@@ -1,6 +1,7 @@
 """``n3ds_3dsx_run`` (KIT-PLAN 2.K4a): send a ``.3dsx`` of a manifest project to the Homebrew Menu's network loader and start it.
 
-Order, so that nothing reaches the console before it is reviewed (R10): arguments, the route, the build record and its commit
+Order, so that nothing reaches the console before it is reviewed (R10): arguments, the route, the console's address (a send
+that cannot happen is never put to the human), the build record and its commit
 (``c10_untracked``), the scan and the human's yes (``c10_scan_hit``), the screen check, and only then the first socket. The tool
 does not open the Homebrew Menu: the AI does (HOME and taps, by template). The tool checks the screen matches the template
 ``hbmenu-netloader``; if it matches ``hbmenu`` it presses Y and checks again. Two-core apps stay ``.cia`` (a ``.3dsx`` cannot
@@ -36,6 +37,7 @@ TEMPLATE_MENU = "hbmenu"
 UPLOAD_BYTES_PER_S = 100 * 1024  # a slow Wi-Fi floor for the budget, not a promise
 STDIO_EXTRA_S = 30.0
 FIRST_LINES = 8
+LEFT_ON_LOADER = "; the Homebrew Menu is still on its network loader (press B)"
 FILE_PENDING = "3dsx send: the file may be on the SD card and started"
 
 
@@ -117,6 +119,11 @@ class ScreenMenuProbe:
         return bool((await session.play(script)).ok)
 
 
+def kit_name(build_id: str) -> str:
+    """The name a sent file gets on the SD card: ``mcp-`` and the first 8 letters or digits of the build id."""
+    return f"mcp-{''.join(c for c in build_id.lower() if c.isalnum())[:8] or 'app'}.3dsx"
+
+
 def run_budget(args: dict[str, Any]) -> ToolBudget:
     """Three shots and a press for the screen check, the transfer at a floor rate, and the app's output wait."""
     try:
@@ -152,7 +159,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
                             stdio: bool = False) -> ToolResult:
         """Send a .3dsx of a manifest project to the Homebrew Menu's network loader (route "3dslink") and start it with args
         (at most 16, each at most 128 characters). stdio=true also returns the app's first output lines. The file must come from
-        a clean, committed build of a manifest project (its build-record.json); a scan lists any reach beyond an ordinary app
+        a clean, committed build of a manifest project (its build-record.json; a manifest's repo path may be relative: it is read from the config folder, `..` is refused); a scan lists any reach beyond an ordinary app
         (system services, kernel calls, NAND ids) and then needs the human's yes at the guard window. Open the Homebrew Menu and
         its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet."""
         arguments = list(args or [])
@@ -165,6 +172,9 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return refused(Reason.BAD_ARGUMENT, "local_file must be a .3dsx (a two-core app stays .cia: n3ds_title_install)")
         if route == "hbldr":
             return refused(Reason.NOT_BUILT, "route hbldr (K4b) is not built yet; use route=\"3dslink\"")
+        host = host_of() if host_of else None
+        if not host:
+            return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
         repo = repo_of(console, path, config_base())
         if repo is None:
             return refused(Reason.C10_UNTRACKED, "no manifest project names a repo that holds this file")
@@ -174,19 +184,17 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return refused(Reason.C10_UNTRACKED, str(exc))
         if not await scan.approve(vetted.hits, path.name, getattr(session.console, "guard", None), tool="n3ds_3dsx_run", log=approvals):
             return refused(Reason.C10_SCAN_HIT, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
-        host = host_of() if host_of else None
-        if not host:
-            return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
         screen = await menu.state(session)
         if screen == "hbmenu":
             if await menu.press_y(session):
                 screen = await menu.state(session)
         if screen != "netloader":
             return refused(Reason.CONTEXT_UNKNOWN, "the Homebrew Menu's network loader is not on screen")
+        sent_name = kit_name(vetted.record.build_id)  # never the user's own file name: a same-named file on the SD card stays
         lines: list[str] = []
 
         def send() -> tl.SendResult:
-            return tl.send_file(host, path.name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append,
+            return tl.send_file(host, sent_name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append,
                                 on_file_start=lambda: session.mark_effect_pending(FILE_PENDING))  # a plain attribute write: safe from the worker
 
         try:
@@ -196,16 +204,17 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         except tl.NetloaderAbsent as exc:
             return failed(Reason.NETLOADER_ABSENT, str(exc))
         except tl.SendRefused as exc:
-            return failed(Reason.LINK_ERROR, str(exc), code=exc.code)
+            return failed(Reason.LINK_ERROR, f"{exc}{LEFT_ON_LOADER}", code=exc.code)
         except tl.SendLost as exc:
-            return failed(Reason.LINK_LOST, str(exc))
+            return failed(Reason.LINK_LOST, f"{exc}{LEFT_ON_LOADER}")
         except tl.SendUnsettled as exc:
             return unknown(Reason.LINK_UNSETTLED, str(exc), latch="3dsx send cut after the file began")
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
-                                "hits": [h.text() for h in vetted.hits]}
+                                "hits": [h.text() for h in vetted.hits],
+                                "sd_path": f"sdmc:/3ds/{sent_name}"}
         if stdio:
             data["stdout"] = sent.stdio[:FIRST_LINES]
-        return ok(f"{path.name} sent and started", **data)
+        return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)
 
     return [ToolSpec("n3ds_3dsx_run", n3ds_3dsx_run, Kind.CONSOLE, n3ds_3dsx_run.__doc__ or "", run_budget,
                      reasons=frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.NETLOADER_ABSENT}))]

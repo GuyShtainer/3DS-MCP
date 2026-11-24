@@ -48,25 +48,35 @@ async def test_a_clean_build_is_sent_and_started(tmp_path):
     assert result.cls is ResultClass.OK and fake.file == b"3dsx-bytes" and fake.args[-1] == "x"
 
 
+def untouched(fake: FakeNetloader) -> bool:
+    """True when nothing ever connected to the fake loader (it counts a connection when it accepts one)."""
+    fake.thread.join(0.3)
+    fake.close()
+    fake.thread.join(2)
+    return fake.connections == 0
+
+
 async def test_hbldr_is_not_built_and_opens_no_socket(tmp_path):
-    spec, session, binary, _ = rig(tmp_path)
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
     result = await spec.fn(session, str(binary))
-    assert result.cls is ResultClass.REFUSED and result.reason is Reason.NOT_BUILT
+    assert result.cls is ResultClass.REFUSED and result.reason is Reason.NOT_BUILT and untouched(fake)
 
 
 async def test_a_file_outside_any_manifest_repo_is_untracked(tmp_path):
-    spec, session, binary, _ = rig(tmp_path)
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
     stray = tmp_path.parent / "stray.3dsx"
     stray.write_bytes(b"x")
     result = await spec.fn(session, str(stray), route="3dslink")
-    assert result.reason is Reason.C10_UNTRACKED
+    assert result.reason is Reason.C10_UNTRACKED and untouched(fake)
 
 
 async def test_a_scan_hit_without_a_yes_is_refused_before_the_screen_is_looked_at(tmp_path):
-    probe = Probe("netloader")
-    spec, session, binary, log = rig(tmp_path, services=("am:u",), probe=probe, guard=Guard(yes=False))
+    probe, fake = Probe("netloader"), FakeNetloader()
+    spec, session, binary, log = rig(tmp_path, services=("am:u",), probe=probe, guard=Guard(yes=False), port=fake.port)
     result = await spec.fn(session, str(binary), route="3dslink")
-    assert result.reason is Reason.C10_SCAN_HIT and "not a proof" in result.text and probe.pressed == 0
+    assert result.reason is Reason.C10_SCAN_HIT and "not a proof" in result.text and probe.pressed == 0 and untouched(fake)
 
 
 async def test_a_yes_lets_it_go_on_and_is_logged(tmp_path):
@@ -84,8 +94,33 @@ async def test_the_menu_screen_gets_a_y_press_then_goes_on(tmp_path):
 
 
 async def test_another_screen_is_refused_and_nothing_is_sent(tmp_path):
-    spec, session, binary, _ = rig(tmp_path, probe=Probe("other"))
-    assert (await spec.fn(session, str(binary), route="3dslink")).reason is Reason.CONTEXT_UNKNOWN
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, probe=Probe("other"), port=fake.port)
+    assert (await spec.fn(session, str(binary), route="3dslink")).reason is Reason.CONTEXT_UNKNOWN and untouched(fake)
+
+
+async def test_a_missing_host_is_refused_first_before_the_human_is_asked_and_nothing_is_sent(tmp_path):
+    fake, guard = FakeNetloader(), Guard(yes=True)
+    spec, session, binary, _ = rig(tmp_path, services=("am:u",), guard=guard, port=fake.port, host=None)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.reason is Reason.LINK_UNREACHABLE and guard.asked == [] and untouched(fake)
+
+
+async def test_the_file_goes_by_a_kit_name_not_the_users_own(tmp_path):
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    fake.thread.join(5)
+    kit = "mcp-k4atestb.3dsx"  # the test build id "k4a-test-build": its first 8 letters and digits
+    assert result.cls is ResultClass.OK and fake.name == kit.encode() and fake.args[0] == "sdmc:/3ds/" + kit
+    assert "app.3dsx" not in kit and result.data["sd_path"] == "sdmc:/3ds/" + kit
+
+
+async def test_a_refused_send_says_the_console_is_still_on_its_loader(tmp_path):
+    fake = FakeNetloader(answer=-1)
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.FAILED and result.reason is Reason.LINK_ERROR and "still on its network loader" in result.text
 
 
 async def test_a_closed_netloader_is_failed_netloader_absent(tmp_path):
