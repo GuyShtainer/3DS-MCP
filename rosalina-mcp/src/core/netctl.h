@@ -6,6 +6,7 @@
  *   NCR_RELEASE  NET_RELEASE <minutes>: down until the deadline, then up again by itself (PLAN 4.7)
  *   NCR_SLEEP    the sleep handshake tore the link down (PLAN 4.5 step 3); the glue clears it at step 4a / 5
  *   NCR_STOP     the stop path of a REBOOT (PLAN 4.8); cleared when the reset call fails
+ *   NCR_RADIO    RADIO_OFF: parked from the post until the radio is on again and associated (WIRELESS-OFF.md 26.2.1)
  */
 #ifndef MCP_NETCTL_H
 #define MCP_NETCTL_H
@@ -15,6 +16,7 @@
 #define NCR_RELEASE 1u
 #define NCR_SLEEP 2u
 #define NCR_STOP 4u
+#define NCR_RADIO 8u /* WO-1: the radio is off (or coming back on) on request; mcp_net has nothing to listen on */
 #define NETCTL_RELEASE_MIN_MIN 1u
 #define NETCTL_RELEASE_MAX_MIN 60u /* the same cap as NET_RELEASE_MAX_MIN of session.h */
 
