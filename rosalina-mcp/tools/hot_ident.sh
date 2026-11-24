@@ -88,9 +88,16 @@ base, lane = objs(base_dir), objs(lane_dir)
 bad = []
 if not cold:
     bad.append(f"no COLD_OBJS found in {cold_src}")
-if base != lane:
-    bad.append(f"object sets differ: only in base {sorted(base - lane)}, only in lane {sorted(lane - base)}")
+# a new cold file (WO-2 C2: numtext.o) is in the lane only; any other difference in the object sets is a failure
+new_cold = (lane - base) & cold
+if base - lane or (lane - base) - cold:
+    bad.append(f"object sets differ: only in base {sorted(base - lane)}, only in lane {sorted(lane - base - cold)}")
 lto_objs, hot_checked = set(), 0
+for name in sorted(new_cold):
+    if digest(os.path.join(lane_dir, name))[1]:
+        lto_objs.add(name)
+    else:
+        bad.append(f"{name}: a new cold object holds no .gnu.lto_ section")
 for name in sorted(lane & base):
     lane_secs, is_lto = digest(os.path.join(lane_dir, name))
     if is_lto:
