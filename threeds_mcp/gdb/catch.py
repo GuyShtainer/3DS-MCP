@@ -347,6 +347,7 @@ class CatchSession:
         waiter = self._waiter
         if waiter is not None and waiter.reply is None and waiter.stopped is None:
             waiter.reply = packet
+            self._interrupt_sent = False  # S4: a waiter's reply ends the question the \x03 asked
             await self._release(waiter)
         else:
             self.log.add("note", f"unexpected packet {packet[:24]!r} dropped")
@@ -379,8 +380,7 @@ class CatchSession:
         wait on itself, so ``from_reader`` hands the collect to its own task (``bind_spawn``)."""
         interrupt = self._interrupt_sent
         kind, stop = classify(reply, entry=entry, interrupt_sent=interrupt)
-        if kind == "interrupt":
-            self._interrupt_sent = False
+        self._interrupt_sent = False  # S4: every stop answers the \x03 (Luma's S02 too), so a later svcBreak is not read as ours
         self.kind, self.last_stop = kind, stop
         if kind == "exit":
             await self.end_exited(reply)
