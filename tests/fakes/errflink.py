@@ -58,12 +58,17 @@ class World:
         self.presses: list[tuple[str, ...]] = []
         self.reboots: list[bool] = []
         self.shots = 0
+        self.boot_count = 7
+        self.press_reboots = False  # errdisp.c reboots the console by itself on the key
         self.ranges: list[tuple[int, int]] = []
 
 
 class FakeClient:
     def __init__(self, world: World) -> None:
         self.world = world
+
+    def status_info(self) -> Any:
+        return SimpleNamespace(boot_count=self.world.boot_count)
 
     def shot_exact(self, screens: int, *, deadline_s: float = 20.0) -> Any:
         self.world.shots += 1
@@ -92,6 +97,7 @@ class FakeLink:
 
     def reboot(self, force: bool = False, budget_s: float | None = None) -> link.Settled:
         self.world.reboots.append(force)
+        self.world.boot_count += 1
         if self.world.reboot_result.kind is link.ResultKind.OK and self.world.file_on_reboot is not None:
             self.world.files[ERRDISP] = self.world.file_on_reboot
         return self.world.reboot_result
@@ -143,6 +149,8 @@ class Rig:
 
         async def play(script: Any) -> Any:
             self.world.presses.extend(tuple(step.buttons) for step in script if step.buttons)
+            if self.world.press_reboots:
+                self.world.boot_count += 1
             if self.world.file_on_press is not None:
                 self.world.files[ERRDISP] = self.world.file_on_press
             return PlayOutcome(ok=True)

@@ -308,8 +308,10 @@ def build_link_file_tools(
         frames_found: list[Any] = []
         note: str | None = None
         symbols = crash_symbols(report.title_id) if crash_symbols is not None and report.title_id else None
-        if report.processor == 9 or report.title_id is None:
+        if report.processor == 9:
             note = "an ARM9 dump names no process"
+        elif report.title_id is None:
+            note = "the dump names no process"
         elif symbols is None:
             note = "no accepted manifest for this title"
         elif symbols.expected_build_id is None:
@@ -357,7 +359,10 @@ def build_link_file_tools(
                 matched, score = errfcheck.screen_matches(pixels, template)
             except (TemplateError, ImageError) as exc:
                 return link._failed("bad_picture", "read_only", f"the picture cannot be compared with the template: {exc}")
-            seen.update(matched=matched, score=score, pixels=pixels, armed=errfcheck.input_armed(lk.last_status))
+            seen.update(matched=matched, score=score, pixels=pixels, armed=errfcheck.input_armed(lk.last_status),
+                        boot=errfcheck.read_boot_count(lk) if matched else None)  # the count before the press: a higher one after is the reboot
+            if not matched and link_files.errdisp_size is None and link_files.read_refusal("stat", errfcheck.ERRDISP_PATH) is None:
+                seen["size"] = errfcheck.file_size(FsOps(lk), 2.0)  # no screen: the log's length now is the baseline for the first hit
             return shot
 
         looked = await runner.run(session, "n3ds_errf_check", "errf check", look, decision=decision,
@@ -365,6 +370,8 @@ def build_link_file_tools(
         if looked.is_error:
             return looked
         if not seen.get("matched"):
+            if seen.get("size") is not None and link_files.errdisp_size is None:
+                link_files.errdisp_size = seen["size"]
             return ok("no error screen", score=round(seen["score"], 2), route="link")
         pressed, press_note = False, ""
         if seen["armed"]:
@@ -377,7 +384,7 @@ def build_link_file_tools(
 
         def recover_call(lk: link.Link, budget_s: float) -> link.Settled:
             rec = errfcheck.recover(lk, FsOps(lk), pressed=pressed, baseline=link_files.errdisp_size, budget_s=budget_s,
-                                    read_allowed=lambda p: link_files.read_refusal("read", p))
+                                    read_allowed=lambda p: link_files.read_refusal("read", p), boot_before=seen.get("boot"))
             held["rec"] = rec
             return rec.settled if rec.settled is not None else link.Settled(link.ResultKind.OK, "ok", "console_reply")
 
@@ -399,20 +406,21 @@ def build_link_file_tools(
                     kept = str(path)
                 except EvidenceRefused:
                     pass
-            if fresh:
-                entry = parse_errdisp(rec.text.decode("utf-8", "replace"))  # type: ignore[union-attr]
-                tail = "" if baseline is not None else " (no earlier check, so this entry may be an old one)"
-                return ok(f"error screen: {errfcheck.describe(entry)}; recovered by reboot{press_note}{tail}", route="link", saved_to=kept,
-                          error_type=entry.error_type, process=entry.process, title_id=entry.title_id, pc=entry.pc, pressed_a=pressed)
-            if folder is not None:
+            shot_kept: str | None = None
+            if folder is not None:  # the picture of the error screen is kept on every match, not only when the log gave nothing new
                 try:
                     path = evidence_path(folder, "shot", f"errf-{stamp}-top.png")
                     path.write_bytes(encode_png(seen["pixels"]))
-                    kept = str(path)
+                    shot_kept = str(path)
                 except (EvidenceRefused, ImageError):
                     pass
+            if fresh:
+                entry = parse_errdisp(rec.text.decode("utf-8", "replace"))  # type: ignore[union-attr]
+                tail = "" if baseline is not None else " (no earlier check, so this entry may be an old one)"
+                return ok(f"error screen: {errfcheck.describe(entry)}; recovered by reboot{press_note}{tail}", route="link", saved_to=kept, shot_saved_to=shot_kept,
+                          error_type=entry.error_type, process=entry.process, title_id=entry.title_id, pc=entry.pc, pressed_a=pressed)
             what = "no errdisp file" if rec.text is None else "no new errdisp entry"  # the file did not grow past the last check's length
-            return ok(f"error screen: {what}; recovered by reboot{press_note}", route="link", saved_to=kept, pressed_a=pressed)
+            return ok(f"error screen: {what}; recovered by reboot{press_note}", route="link", saved_to=shot_kept, shot_saved_to=shot_kept, pressed_a=pressed)
 
         return await runner.run(session, "n3ds_errf_check", "errf check", recover_call, decision=decision, render_with=finish,
                                 margin_s=FILE_MARGIN_S, effect="errf check may be restarting the console")

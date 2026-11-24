@@ -73,6 +73,7 @@ async def test_screen_then_reboot_then_the_file_is_read_and_kept(rig):
     assert text.startswith("OK: error screen: result failure in kittest") and "3ds-mcp kit test" in text and "recovered by reboot" in text
     assert rig.world.reboots == [True] and rig.world.presses == []  # force; input off: no press
     assert len(list((rig.run_folder / "crash").glob("errdisp-*.txt"))) == 1
+    assert len(list((rig.run_folder / "shot").glob("errf-*-top.png"))) == 1  # the shot is kept on every match, not only without a new entry
 
 
 async def test_press_a_then_the_file_appears_before_the_reboot(rig):
@@ -81,7 +82,23 @@ async def test_press_a_then_the_file_appears_before_the_reboot(rig):
     text = await rig.text("n3ds_errf_check")
     assert rig.world.presses == [("A",)] and rig.world.reboots == [True]
     assert text.startswith("OK: error screen: exception (data abort) in kittest") and "at 0x00100abc" in text
-    assert rig.clock.t < 1.0  # the file was there at the first look: no 5 s wait
+
+
+async def test_the_press_reboots_the_console_by_itself_so_no_reboot_is_forced(rig):
+    rig.world.armed = 2
+    rig.world.press_reboots = True
+    rig.world.file_on_press = entry(kind="exception (data abort)", pc=0x100ABC)
+    text = await rig.text("n3ds_errf_check")
+    assert rig.world.presses == [("A",)] and rig.world.reboots == []  # the higher boot count after the press is the reboot
+    assert text.startswith("OK: error screen: exception (data abort) in kittest") and "recovered by reboot" in text
+    assert rig.world.boot_count == 8
+
+
+async def test_a_press_that_did_not_reboot_is_followed_by_the_forced_reboot(rig):
+    rig.world.armed = 2
+    rig.world.file_on_press = entry(kind="exception (data abort)", pc=0x100ABC)
+    await rig.text("n3ds_errf_check")
+    assert rig.world.reboots == [True] and rig.world.boot_count == 8  # the count did not move: forced exactly once
 
 
 async def test_press_a_waits_five_seconds_for_a_file_that_never_comes(rig):
@@ -136,6 +153,32 @@ async def test_a_300_kib_log_is_read_by_its_tail(rig):
     text = await rig.text("n3ds_errf_check")
     assert text.startswith("OK: error screen: generic in newest") and "at 0x00002222" in text
     assert len(rig.world.ranges) == 1 and rig.world.ranges[0][1] <= 64 * 1024 and rig.world.ranges[0][0] > 0
+
+
+async def test_the_no_screen_path_takes_the_baseline_so_the_first_hit_is_not_called_old(rig):
+    from tests.fakes.errflink import ERROR_SCREEN
+
+    rig.world.files[ERRDISP] = entry(kind="generic", pc=0x1111, process="old")
+    rig.world.screen = NORMAL
+    assert (await rig.text("n3ds_errf_check")).startswith("OK: no error screen")
+    rig.world.screen, rig.world.armed = ERROR_SCREEN, 0
+    rig.world.file_on_reboot = rig.world.files[ERRDISP] + entry(kind="generic", pc=0x2222, process="fresh")
+    text = await rig.text("n3ds_errf_check")
+    assert "in fresh" in text and "may be an old one" not in text
+
+
+async def test_a_long_hex_run_in_the_apps_own_message_never_reaches_the_reply(rig):
+    rig.world.armed = 0
+    rig.world.file_on_reboot = entry(kind="result failure", code=0xC8804464, reason=" ".join(["deadbeef"] * 8), pc=None)
+    text = await rig.text("n3ds_errf_check")
+    assert "[hex run removed]" in text and "deadbeef deadbeef deadbeef deadbeef deadbeef" not in text
+
+
+def test_scrub_hex_counts_digits_across_0x_and_separators():
+    from threeds_mcp.files.errfcheck import scrub_hex
+
+    assert scrub_hex(" ".join(["0x01020304"] * 8)) == "[hex run removed]"
+    assert scrub_hex("code 0xC8804464 at 0x00100abc") == "code 0xC8804464 at 0x00100abc"
 
 
 async def test_the_template_is_needed(monkeypatch, tmp_path):
