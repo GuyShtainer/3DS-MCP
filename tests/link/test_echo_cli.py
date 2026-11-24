@@ -101,7 +101,7 @@ def test_a_refused_reread_after_a_good_disarm_is_failed_not_refused(fake, monkey
     out = io.StringIO()
     code = tool.main(["disarm"], link_factory=lambda t: _RefusingReread(bare_link(t), 3), latch_dir=tmp_path, out=out)
     text = out.getvalue()
-    assert code == 1 and text.count("REFUSED") == 0 and "FAILED unreachable" in text and "was stopped" in text, (code, text)
+    assert code == 1 and text.count("REFUSED") == 0 and "FAILED unreachable" in text and text.count("unreachable") == 1 and "was stopped" in text, (code, text)
 
 
 # 11

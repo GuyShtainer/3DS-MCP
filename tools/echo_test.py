@@ -264,7 +264,7 @@ def run_disarm(link_factory: Callable[[link_client.LinkTarget], Link] | None, la
         if settled.kind is ResultKind.REFUSED:
             print(f"REFUSED {text}", file=out)
             return echo.EXIT_CODES[echo.REFUSED]
-        print(f"FAILED {settled.code} ({text})", file=out)
+        print(f"FAILED {text}", file=out)
         return echo.EXIT_CODES[echo.FAILED]
     finally:
         lk.close()
