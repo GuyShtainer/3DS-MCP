@@ -81,6 +81,8 @@ typedef struct {
     int menu_open;
     int arena_fail; /* the next this-many plat_arena_take calls return NULL */
     int arena_live;
+    size_t job_cap; /* 0 = 512 KiB: the size the stub's take hands out (fakeconsole --fs-arena) */
+    int job_live;  /* S2: per-job file arenas taken and not yet given (the stub below; plat_am.c counts its own in am.arena_live) */
     unsigned long arena_takes;
     size_t arena_last;
     unsigned long flush_calls;

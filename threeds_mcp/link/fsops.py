@@ -383,11 +383,11 @@ class FsOps:
 
     def _upload_once(self, client, op: Op, body: bytes, source: BytesSource | FileSource, resume: bool,  # noqa: ANN001
                      budget_end: float | None, stop: Callable[[], bool] | None = None,
-                     progress: Callable[[int], None] | None = None) -> str:
+                     progress: Callable[[int], None] | None = None, begin_type: int = frames.T_FS_WRITE_BEGIN) -> str:
         clock = self.link.clock
         silence = self._silence(budget_end)
         size = source.size
-        reply = client.call_s(frames.T_FS_WRITE_BEGIN, body, silence_s=silence, deadline=budget_end,
+        reply = client.call_s(begin_type, body, silence_s=silence, deadline=budget_end,
                               flags=frames.FLAG_RESUME if resume else 0)
         try:
             offset, prefix = frames.decode_write_begin_reply(reply)
@@ -420,6 +420,49 @@ class FsOps:
         client.poll_console_error()
         client.call_s(frames.T_FS_WRITE_END, b"", silence_s=self._silence(budget_end), deadline=budget_end)
         return "done"
+
+    def self_update(self, data: bytes, build_number: int = 0, budget_s: float | None = None) -> Settled:
+        """SELF_UPDATE (PROTOCOL 0x50): stage ``data`` as the console's next module. One attempt, never resumed: a staged
+        update that is cut is deleted by the console, so a drop settles FAILED (or OK when OP_QUERY proves it finished). OK
+        means the console read the file back from its card and every check passed (SHA-256, NCCH magic, exheader title,
+        size = contentSize x 0x200, size <= cap); nothing is renamed until a human presses A on the console's page. A
+        ``bad_module`` answer means the console deleted the file."""
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", "SELF_UPDATE was not sent: the time is used up")
+        clock = self.link.clock
+        budget_end = None if budget_s is None else clock.now() + budget_s
+        source = BytesSource(data)
+        try:
+            op_id = self.link.new_op_id(fresh=True)
+            body = frames.encode_self_update(op_id, source.size, source.sha, build_number)
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        op = Op(op_id, "SELF_UPDATE", frames.T_SELF_UPDATE, role=frames.ROLE_BULK, budget_end=budget_end)
+        try:
+            client = self._bulk_client(clock.now() + 30.0 if budget_end is None else min(clock.now() + 30.0, budget_end))
+        except LinkError as exc:
+            return settle_connect_error(exc)
+        if client is None:
+            return _failed("link_lost", "nothing_sent", "no bulk connection")
+        try:
+            self._upload_once(client, op, body, source, False, budget_end, begin_type=frames.T_SELF_UPDATE)
+        except ConsoleError as exc:
+            self.link.close_role(frames.ROLE_BULK)
+            return settle_console_error(exc)
+        except (LinkLost, LinkProtocolError):
+            lost_at = clock.now()
+            self.link.close_role(frames.ROLE_BULK)
+            try:
+                return self.link.settle(op, since=lost_at)
+            except Exception as exc:  # noqa: BLE001 - the frame went out: never FAILED
+                return _unknown("internal_after_send", f"SELF_UPDATE may have run; unexpected {type(exc).__name__} while settling")
+        except Exception as exc:  # noqa: BLE001
+            self.link.close_role(frames.ROLE_BULK)
+            return _unknown("internal_after_send", f"SELF_UPDATE may have run; unexpected {type(exc).__name__} after the send")
+        return replace(_ok("console_reply", "the module is staged and read back by the console"),
+                       value={"size": source.size, "sha256": source.sha.hex()})
 
     def status(self) -> Settled:
         """``value`` is the console's ``Status`` (read-only; a lost reply is FAILED ``link_lost``)."""

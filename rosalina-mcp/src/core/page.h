@@ -78,7 +78,10 @@ size_t page_line_pair(int paired, int row, uint32_t ip, const char *code, int ha
 #define PAGE_A_RESET 3
 #define PAGE_A_RADIO 4      /* PG_RADIO_OFF / PG_RADIO_RETRY: A turns the radio on now */
 #define PAGE_A_RADIO_WAIT 5 /* PG_RADIO_OFF while ASSOC / SETTLE: A does nothing */
+#define PAGE_A_UPDATE 6 /* a staged update is waiting: A uses it (page_key: PA_UPDATE_USE) */
 size_t page_line_keys(int a_mode, int row, char *out, size_t cap);
+/* M6d: the rows 0 to 2 that replace the key legend while an update is staged ("Update ready: mcp-N, sha 1a2b3c4d" and the keys). */
+size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *out, size_t cap);
 
 /* ---- presets (SELECT) ---- */
 #define PAGE_PRESETS 4u

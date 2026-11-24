@@ -1043,6 +1043,28 @@ int plat_has_arm(void)
     return px.arm_enabled;
 }
 
+#ifndef MCP_TITLES
+/* A set without the title commands has no host/plat_am.c: the file layer's per-job arena comes from here (plat_am.c has the counted one). */
+uint8_t *plat_job_arena_take(size_t *cap)
+{
+    size_t n = px.job_cap != 0u ? px.job_cap : 512u * 1024u;
+    uint8_t *p = (uint8_t *)malloc(n);
+    if (p != NULL) {
+        *cap = n;
+        px.job_live++;
+    }
+    return p;
+}
+
+void plat_job_arena_give(uint8_t *p)
+{
+    if (p != NULL) {
+        px.job_live--;
+    }
+    free(p);
+}
+#endif
+
 #ifdef MCP_RADIO
 /* ---- WO-1: the fake radio (see PxRadio in plat_posix.h; WIRELESS-OFF.md 26.2.1 step 4 in fake time) ---- */
 void px_radio_hand_on(void)

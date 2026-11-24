@@ -160,7 +160,7 @@ typedef struct {
     long stream_stall;     /* the stream peer stops reading after this many frames (-1 = never) */
     unsigned stream_stall_for; /* ms the stall lasts (0 = for good) */
     unsigned stream_load;  /* ms added to every measured encode time (an overloaded encoder) */
-    size_t fs_arena;   /* M6a: the file commands' block arena (0 = default 512 KiB) */
+    size_t fs_arena;   /* M6a: the per-job arena's size (0 = 512 KiB); the fake's take hands out this much */
     int no_write;      /* M6a: allow_write off */
     long long fs_fail_write_at; /* M6a: the SD write that crosses this byte fails with IO (-1 = never) */
     long long fs_drop_at;       /* M6a: close the uploading connection after this many DATA bytes (-1 = never), once */
@@ -186,7 +186,6 @@ typedef struct {
 
 static CmdCtx g_cmd;
 static CmdFs g_fs;
-static uint8_t g_fs_arena[1024u * 1024u];
 static Session g_sess[PX_CONNS];
 static PxSock g_sock[PX_CONNS];
 static int g_used[PX_CONNS];
@@ -663,9 +662,14 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
     g_cmd.burst_give = px_burst_give;
     g_cmd.held_total = px_held_total;
 #endif
-    cmd_fs_init(&g_cmd, &g_fs, g_fs_arena, (o->fs_arena != 0u && o->fs_arena <= sizeof g_fs_arena) ? o->fs_arena : 512u * 1024u,
-                !o->no_write);
-    (void)cmd_fs_grants_load(&g_cmd);
+    if (g_fs.arena_held) {
+        plat_job_arena_give(g_fs.arena); /* a reboot ended the transfer: the console's memory is simply gone */
+    }
+    px.job_cap = o->fs_arena;
+#ifdef MCP_TITLES
+    am.job_cap = o->fs_arena;
+#endif
+    cmd_fs_attach(&g_cmd, &g_fs, o->no_write ? 0u : 1u); /* S2: as the console does at every link start: the per-job arena, grants.txt loaded */
     plat_mem_fail_write_at(o->fs_fail_write_at);
     g_stalling = 0;
     if (o->stream || o->jpeg) {
@@ -685,7 +689,7 @@ static void fresh_cmd(const Opts *o, uint32_t boot)
             g_cmd.sjpeg.abort = 1u; /* an abandoned JPEG SHOT "not yet freed": BUSY 2 */
         }
         g_cmd.stream = &g_stream;
-        g_cmd.caps_extra = (o->stream ? (1u << 10) : 0u) | (1u << 9);
+        g_cmd.caps_extra |= (o->stream ? (1u << 10) : 0u) | (1u << 9);
     }
 #ifdef MCP_LOSSLESS
     if (o->lossless) {
@@ -849,6 +853,15 @@ static int admit(PxSock c)
     g_sock[i] = c;
     g_used[i] = 1;
     return 1;
+}
+
+static int job_arenas_live(void)
+{
+#ifdef MCP_TITLES
+    return am.arena_live;
+#else
+    return px.job_live;
+#endif
 }
 
 /* The loop of the glue's mcp_net and the fake's worker: accept, pump every session, run the worker, deliver. */
@@ -1037,6 +1050,10 @@ static int serve_all(PxSock *lp, const Opts *o, unsigned port)
             idle_ms = 0; /* S4: the off closed every connection; idle time counts from the end of the off, never during it */
         } else {
             idle_ms += wait_ms;
+            if (g_fs.x.state == XS_IDLE && !cmd_work_busy(&g_cmd) && job_arenas_live() != 0) {
+                fprintf(stderr, "fakeconsole: ARENA LEAK, a per-job arena was taken and never given back\n"); /* S2: the take/give pairing check */
+                exit(3);
+            }
             if (o->max_conns != 0u && accepted >= o->max_conns) {
                 return 0;
             }

@@ -71,6 +71,10 @@ static void status_tail(const CmdCtx *c, uint8_t *t)
     t[108 - 94] = c->perm_bits;
     t[109 - 94] = c->delete_setting;
     memset(t + (114 - 94), 0, 4u); /* the staged SHA-256: all zero unless 113 is 1 */
+    if (c->fs != NULL) { /* M6d: 0 none, 1 a verified staged update waits, with the first 4 bytes of its SHA-256 (no file layer: 0xFF) */
+        uint32_t build;
+        t[113 - 94] = (uint8_t)cmd_update_info(c, &build, t + (114 - 94));
+    }
     t[119 - 94] = (core == 1 || core == 3) ? (uint8_t)core : 0xFFu;
 #ifdef MCP_RADIO
     status_radio(c, t + (130 - 94)); /* 120..129 stay 0xFF: the sensors plan's bytes, sent as filler until that plan builds */

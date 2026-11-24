@@ -38,13 +38,14 @@ static void w_u(W *w, uint64_t v)
     }
 }
 
+static const char hexd[] = "0123456789abcdef"; /* lowercase: the SHA row and the hex codes share it */
+
 static void w_hex(W *w, uint32_t v)
 {
-    static const char d[] = "0123456789ABCDEF";
     char t[8];
     size_t k = 0;
     do {
-        t[k++] = d[v & 15u];
+        t[k++] = hexd[v & 15u];
         v >>= 4;
     } while (v != 0u && k < sizeof t);
     while (k != 0u) {
@@ -85,6 +86,33 @@ static size_t finish(W *w)
 }
 
 /* ---- lines ---- */
+/* M6d (PLAN 6.4, 8.1): the three rows that replace the key legend while an update is staged. Row 0 names the build and the first
+ * four bytes of the SHA-256 in lowercase hex (the Mac CLI prints the same eight digits); build 0 = the marker was not found. */
+size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *out, size_t cap)
+{
+    W w;
+    if (!begin(&w, out, cap) || sha4 == NULL) {
+        return 0;
+    }
+    if (row == 0) {
+        w_s(&w, "Update ready: mcp-");
+        if (build != 0u) {
+            w_u(&w, build);
+        } else {
+            w_ch(&w, '?');
+        }
+        w_s(&w, ", sha ");
+        for (unsigned i = 0; i < 8u; i++) {
+            w_ch(&w, hexd[(sha4[i >> 1] >> ((i & 1u) ? 0 : 4)) & 15u]);
+        }
+    } else if (row == 1) {
+        w_s(&w, "A: use at next boot  X: discard");
+    } else if (row == 2) {
+        w_s(&w, "B: back");
+    }
+    return finish(&w);
+}
+
 size_t page_line_link(const PageLinkIn *in, char *out, size_t cap)
 {
     W w;
@@ -515,14 +543,17 @@ int page_a_mode(const PageKeyIn *in)
     if (in == NULL) {
         return PAGE_A_ON;
     }
-    if (in->link == PG_INI_DAMAGED) {
-        return PAGE_A_RESET;
-    }
 #ifdef MCP_RADIO
-    if (in->link == PG_RADIO_OFF || in->link == PG_RADIO_RETRY) { /* before link_running: the link is parked on purpose */
+    if (in->link == PG_RADIO_OFF || in->link == PG_RADIO_RETRY) { /* before link_running: the link is parked on purpose; wins over an update (WO-1) */
         return in->radio_settle ? PAGE_A_RADIO_WAIT : PAGE_A_RADIO;
     }
 #endif
+    if (in->update_ready) {
+        return PAGE_A_UPDATE;
+    }
+    if (in->link == PG_INI_DAMAGED) {
+        return PAGE_A_RESET;
+    }
     if (in->link_running) {
         return PAGE_A_OFF; /* before enabled: a link started from the debug page with enabled 0 is running, and A stops it */
     }
@@ -532,6 +563,7 @@ int page_a_mode(const PageKeyIn *in)
 PageAct page_key(const PageKeyIn *in, uint32_t pressed)
 {
     uint32_t k;
+    int m;
     if (in == NULL) {
         return PA_NONE;
     }
@@ -542,16 +574,17 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         return (pressed & (PAGE_K_B | PAGE_K_R)) ? PA_FOLDERS : PA_NONE; /* the same action closes the list */
     }
     k = pressed & (PAGE_K_A | PAGE_K_X | PAGE_K_Y | PAGE_K_SELECT | PAGE_K_R | PAGE_K_B);
+    m = page_a_mode(in);
     if (k & PAGE_K_A) {
+        switch (m) {
 #ifdef MCP_RADIO
-        if (in->link == PG_RADIO_OFF || in->link == PG_RADIO_RETRY) { /* wins over the mode toggle and over an update (WO-1) */
-            return in->radio_settle ? PA_NONE : PA_RADIO_ON;
-        }
+        case PAGE_A_RADIO:
+            return PA_RADIO_ON;
+        case PAGE_A_RADIO_WAIT:
+            return PA_NONE;
 #endif
-        if (in->update_ready) {
+        case PAGE_A_UPDATE:
             return PA_UPDATE_USE;
-        }
-        switch (page_a_mode(in)) {
         case PAGE_A_RESET:
             return PA_RESET;
         case PAGE_A_OFF:
@@ -563,12 +596,12 @@ PageAct page_key(const PageKeyIn *in, uint32_t pressed)
         }
     }
     if (k & PAGE_K_X) {
-        if (in->update_ready) {
+        if (m == PAGE_A_UPDATE) {
             return PA_UPDATE_DISCARD;
         }
         return in->link == PG_INI_DAMAGED ? PA_NONE : PA_NEWCODE;
     }
-    if (in->update_ready) {
+    if (m == PAGE_A_UPDATE) {
         return (k & PAGE_K_B) ? PA_BACK : PA_NONE;
     }
     if (in->link == PG_INI_DAMAGED) {

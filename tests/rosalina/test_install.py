@@ -100,12 +100,14 @@ class FlipFolder(install.FolderTarget):
         super().write(path, data)
 
 
-def write_build(directory, data=None, manifest_from=None):
+def write_build(directory, data=None, manifest_from=None, build_number=None):
     directory.mkdir(parents=True, exist_ok=True)
     data = make_file() if data is None else data
     (directory / "rosalina.cxi").write_bytes(data)
     reference = data if manifest_from is None else manifest_from
     manifest = {"sha256": hashlib.sha256(reference).hexdigest(), "size": len(reference), "size_cap": CAP}
+    if build_number is not None:
+        manifest["build_number"] = build_number
     (directory / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
     return directory
 
