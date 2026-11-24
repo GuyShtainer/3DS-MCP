@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -215,21 +217,36 @@ async def test_real_recipe_and_real_elf_load_and_resolve_together(tmp_path: Path
     elf = fresh_real_elf_path()
     if elf is None:
         pytest.skip("testapp/0MCPTEST.elf not built here")
-    reg = ManifestRegistry(tmp_path / "state", recipes_dir=RECIPES, elf_dirs=[elf.parent])
+    from threeds_mcp.manifests import parse_elf
+
+    syms = parse_elf(elf.read_bytes()).symbols
+    addr = {n: syms[n].value for n in ("g_frame", "g_ms", "g_shot", "g_loss", "g_build_id")}
+    # the recipe's addresses are a cross-check that moves with every build: rewrite them from this ELF's symbol table
+    # into a copy of the real recipe, so the test proves the recipe's shape and the ELF resolve together on any build
+    recipes = tmp_path / "recipes"
+    shutil.copytree(RECIPES, recipes)
+    toml = recipes / "testapp" / "app.toml"
+    text_toml = toml.read_text()
+    for name, value in addr.items():
+        text_toml, n = re.subn(rf"(\[symbol\.{name}\](?:(?!\n\[).)*?address = )\"0x[0-9a-fA-F]+\"", rf'\g<1>"0x{value:08x}"', text_toml, count=1, flags=re.S)
+        assert n == 1, name
+    toml.write_text(text_toml)
+    reg = ManifestRegistry(tmp_path / "state", recipes_dir=recipes, elf_dirs=[elf.parent])
     assert [(e.name, e.status) for e in reg.report()] == [("testapp", "pending")]
     assert (await reg.accept("testapp", FakeGuard())).accepted
     assert reg.for_process("0MCPTEST") is not None
     build_id = _elf_build_id(elf)
     # runtime addresses as the app prints them (all equal to the manifest's cross-check addresses here)
-    text = boot_text(build_id, g_frame=0x121000, g_ms=0x121004, g_shot=0x122DB0, g_loss=0x122DDC)
+    text = boot_text(build_id, g_frame=addr["g_frame"], g_ms=addr["g_ms"], g_shot=addr["g_shot"], g_loss=addr["g_loss"])
     res = reg.refresh_boot("testapp", text)
     assert res.ok and res.elf_status == "matches boot.txt" and res.mismatches == ()
-    assert set(res.regions) == {(0x121000, 4), (0x121004, 4), (0x122DB0, 44), (0x122DDC, 20), (0x11F1A8, 31)}
-    assert res.symbols["g_build_id"] == (0x11F1A8, 31, "elf")
+    sizes = {"g_frame": 4, "g_ms": 4, "g_shot": 44, "g_loss": 20, "g_build_id": syms["g_build_id"].size}
+    assert set(res.regions) == {(addr[n], sizes[n]) for n in sizes}
+    assert res.symbols["g_build_id"] == (addr["g_build_id"], syms["g_build_id"].size, "elf")
     facade = reg.get("testapp")
     assert facade is not None and facade.frame_symbol == "g_frame" and facade.build_id_symbol == "g_build_id"
-    stale = reg.refresh_boot("testapp", boot_text("some-other-build", g_frame=0x121000))
-    assert stale.elf_status.endswith("not used") and stale.regions == ((0x121000, 4),)
+    stale = reg.refresh_boot("testapp", boot_text("some-other-build", g_frame=addr["g_frame"]))
+    assert stale.elf_status.endswith("not used") and stale.regions == ((addr["g_frame"], 4),)
 
 
 def _elf_build_id(elf: Path) -> str:
