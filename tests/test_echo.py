@@ -150,12 +150,24 @@ async def test_each_precondition_refuses_and_sends_nothing(tmp_path, kw, code):
     assert guard.plays == [] and unknown == []
 
 
-# 6
-async def test_a_lost_play_is_unknown_latches_and_nothing_follows(tmp_path):
-    report, guard, unknown = await scenario(tmp_path, guard={"lost": True})
-    assert (report.kind, report.exit_code) == ("UNKNOWN", 3) and len(unknown) == 1
-    assert latchfiles.read_latch(tmp_path) == "echo-test: play_lost"
-    assert guard.plays == []
+# 6: a play is lost in A (the 5th good press, after the warm-up) and in L (the load thread is running)
+@pytest.mark.parametrize("lost_at", [5, 1 + echo.PRESSES + 3])
+async def test_a_lost_play_is_unknown_latches_and_nothing_follows(tmp_path, lost_at):
+    clock = FakeClock()
+    guard, load = FakeGuard(clock, lost_at=lost_at), FakeLoad(clock)
+    edges = FakeEdges(clock, guard, load, random.Random(12))
+    unknown: list[str] = []
+
+    def on_unknown(reason: str) -> None:
+        unknown.append(reason)
+        latchfiles.write_pending(reason, tmp_path)
+
+    report = await echo.run_echo(guard, edges.read, load, rng=random.Random(11), input_state=lambda: 2, latched=lambda: None,
+                                 on_unknown=on_unknown, clock=clock.now, sleep=clock.sleep)  # fmt: skip
+    assert (report.kind, report.code, report.exit_code) == ("UNKNOWN", "play_lost", 3)
+    assert len(guard.plays) == lost_at and edges.reads <= 3  # no press follows the lost one, and no phase read after it
+    assert unknown == ["echo-test: play_lost"] and latchfiles.read_latch(tmp_path) == "echo-test: play_lost"
+    assert (lost_at < 1 + echo.PRESSES) == (not load.rounds)  # in A no load had started; in L one was running
     failed, _, none = await scenario(tmp_path / "x", guard={"not_ok": True})
     assert (failed.kind, failed.code) == ("FAILED", "play_failed") and none == []
 

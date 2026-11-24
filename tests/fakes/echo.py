@@ -45,15 +45,17 @@ class FakeOutcome:
 class FakeGuard:
     """``play`` stamps the fake clock, then advances it by the script's length (the real guard blocks that long)."""
 
-    def __init__(self, clock: FakeClock, *, reachable: bool = True, bound: bool = True, lost: bool = False, not_ok: bool = False) -> None:
+    def __init__(self, clock: FakeClock, *, reachable: bool = True, bound: bool = True, lost: bool = False, not_ok: bool = False,
+                 lost_at: int | None = None) -> None:
         self.clock, self.reachable, self.bound, self.lost, self.not_ok = clock, reachable, bound, lost, not_ok
+        self.lost_at = lost_at  # the play made after this many good ones loses its reply
         self.plays: list[float] = []  # the send time of every play, in order
 
     async def status(self) -> FakeStatus:
         return FakeStatus(self.reachable, self.bound)
 
     async def play(self, steps) -> FakeOutcome:  # noqa: ANN001
-        if self.lost:
+        if self.lost or self.lost_at == len(self.plays):
             return FakeOutcome(ok=False, lost=True, error="reply lost")
         if self.not_ok:
             return FakeOutcome(ok=False, error="guard said no")
