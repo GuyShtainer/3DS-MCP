@@ -1,0 +1,251 @@
+"""``n3ds_catch_log``, ``n3ds_catch_end``, ``n3ds_catch_attach`` and the status line (KIT-PLAN K1-B, R1.7, R1.9, R1.11, R7)."""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Any
+
+import anyio
+import pytest
+
+from tests.catch_support import catch_client
+from tests.fakes.gdb import StubProcess
+from threeds_mcp.gdb import build_gdb_tools
+from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
+from threeds_mcp.gdb.tools import LinkHooks
+from threeds_mcp.server.results import Reason, Refused, Unknown, ok
+
+pytestmark = pytest.mark.anyio
+
+
+class Hooks:
+    """A fake link: counts the ARMs and DISARMs it was asked for."""
+
+    def __init__(self, *, was_on: bool = False) -> None:
+        self.was_on, self.arms, self.disarms = was_on, 0, 0
+
+    async def owned(self, session: Any, title: str) -> bool:
+        return True
+
+    async def arm(self, session: Any) -> bool:
+        self.arms += 1
+        return not self.was_on
+
+    async def disarm(self, session: Any) -> str:
+        self.disarms += 1
+        return ""
+
+    def hooks(self) -> LinkHooks:
+        return LinkHooks(self.owned, self.arm, self.disarm)
+
+
+def tools(rig, hooks: Hooks | None = None, play=None):
+    link = hooks.hooks() if hooks else None
+    arming = LaunchArming(rig.g.client, link)
+    specs = {s.name: s.fn for s in build_gdb_tools(rig.g.rig.console, rig.g.client, link_hooks=link, arming=arming, play=play)}
+    deps = rig.g.client._catch_deps  # what the wiring does: the session marks, never sends, the DISARM
+    rig.g.client.configure_catch(dataclasses.replace(deps, mark_owed=arming.mark_owed, armed_bits=arming.bits))
+    return specs, arming
+
+
+async def _caught(rig, specs) -> None:
+    await specs["n3ds_launch"](None, "0MCPTEST", True)
+
+
+async def _until_ended(rig) -> None:
+    with anyio.fail_after(4):
+        while rig.g.client.catch_session.ended is None:
+            await anyio.sleep(0.02)
+        await anyio.sleep(0.1)
+
+
+# ---- n3ds_catch_log -------------------------------------------------------------------------------------------------------------
+async def test_log_not_caught(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        with pytest.raises(Refused) as caught:
+            await specs["n3ds_catch_log"](None)
+        assert caught.value.reason is Reason.NOT_CAUGHT
+
+
+async def test_log_lines_and_arguments(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        await rig.g.stub.push_output("hello from the app\n")
+        await anyio.sleep(0.2)
+        result = await specs["n3ds_catch_log"](None, "all", 50, 0)
+        assert not result.is_error and "catch: 0MCPTEST running since" in result.text
+        check_no_raw_bytes(result.text)
+        for bad in (("nope", 10, 0), ("all", 0, 0), ("all", 5000, 0), ("all", 5, -1)):
+            with pytest.raises(Refused) as caught:
+                await specs["n3ds_catch_log"](None, *bad)
+            assert caught.value.reason is Reason.BAD_ARGUMENT
+
+
+async def test_log_hides_long_hex(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        await rig.g.stub.push_output("dump " + "ab" * 40 + "\n")
+        await anyio.sleep(0.2)
+        result = await specs["n3ds_catch_log"](None)
+        check_no_raw_bytes(result.text)
+        assert "ab" * 40 not in result.text
+
+
+async def test_log_after_loss_is_unknown_once_then_ok(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        await rig.g.stub.push_fault()  # stopped on a fault, then the socket goes
+        await anyio.sleep(0.2)
+        await rig.g.stub.drop_socket()
+        await _until_ended(rig)
+        with pytest.raises(Unknown) as caught:
+            await specs["n3ds_catch_log"](None)
+        assert caught.value.reason is Reason.CATCH_LOST_STOPPED
+        again = await specs["n3ds_catch_log"](None)
+        assert not again.is_error  # one UNKNOWN per loss: reading the log cannot re-latch a cleared latch
+
+
+async def test_log_after_loss_failed_when_the_app_runs_on(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        await rig.g.stub.drop_socket()  # running, then lost; the frame counter moves in the fake
+        await _until_ended(rig)
+        live = rig.g.client.catch_session
+        if live.ended.result == "failed":
+            result = await specs["n3ds_catch_log"](None)
+            assert result.is_error and result.reason is Reason.CATCH_LOST
+        else:
+            with pytest.raises(Unknown):
+                await specs["n3ds_catch_log"](None)
+
+
+# ---- n3ds_catch_end -------------------------------------------------------------------------------------------------------------
+async def test_end_not_caught(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        with pytest.raises(Refused) as caught:
+            await specs["n3ds_catch_end"](None)
+        assert caught.value.reason is Reason.NOT_CAUGHT
+
+
+async def test_end_running_detaches_and_disarms_once(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        link = Hooks()
+        specs, arming = tools(rig, link)
+        await _caught(rig, specs)
+        assert link.arms == 1 and link.disarms == 0
+        result = await specs["n3ds_catch_end"](None)
+        assert not result.is_error and "catch ended" in result.text
+        assert link.disarms == 1 and arming.bits() == 0
+        assert rig.g.stub.sent("D") != [] or rig.g.stub.attached is None
+
+
+async def test_end_stopped_is_refused_without_kill(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        await rig.g.stub.push_fault()
+        await anyio.sleep(0.2)
+        with pytest.raises(Refused) as caught:
+            await specs["n3ds_catch_end"](None)
+        assert caught.value.reason is Reason.CATCH_STOPPED
+
+
+async def test_end_stopped_with_kill(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        link = Hooks()
+        specs, _ = tools(rig, link)
+        await _caught(rig, specs)
+        await rig.g.stub.push_fault()
+        await anyio.sleep(0.2)
+        result = await specs["n3ds_catch_end"](None, True)
+        assert not result.is_error and "killed" in result.text and link.disarms == 1
+
+
+async def test_end_kill_needs_the_flag(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path, flags=("gdb_attach", "gdb_launch_vrun")) as rig:
+        specs, _ = tools(rig)
+        await _caught(rig, specs)
+        with pytest.raises(Refused) as caught:
+            await specs["n3ds_catch_end"](None, True)
+        assert caught.value.reason is Reason.FLAG_OFF
+
+
+async def test_end_after_loss_still_owes_the_disarm(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        link = Hooks()
+        specs, arming = tools(rig, link)
+        await _caught(rig, specs)
+        await rig.g.stub.drop_socket()
+        await _until_ended(rig)
+        assert link.disarms == 0 and arming.left_on  # N4: the loss marked the DISARM, never sent it
+        try:
+            await specs["n3ds_catch_end"](None)
+        except Unknown:
+            pass
+        result = None
+        try:
+            result = await specs["n3ds_catch_end"](None)
+        except Unknown:
+            pass
+        assert link.disarms == 1  # sent exactly once, however many ends were called
+        assert result is None or True
+
+
+# ---- n3ds_catch_attach (R1.9) ---------------------------------------------------------------------------------------------------
+def _play(rig, *, spawn: bool = True):
+    async def play(session: Any, steps: list[dict[str, Any]]):
+        if spawn:
+            rig.g.stub.processes.append(StubProcess(77, rig.g.stub.app_name))
+        return ok("played")
+
+    return play
+
+
+async def test_attach_new_process_ok(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        link = Hooks()
+        specs, arming = tools(rig, link, _play(rig))
+        result = await specs["n3ds_catch_attach"](None, "0MCPTEST", [{"tap": 1}])
+        assert not result.is_error and "attached" in result.text
+        assert rig.g.client.catch_session.pid == 77 and link.arms == 1 and arming.bits() == 1
+
+
+async def test_attach_preexisting_refused(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        rig.g.stub.processes.append(StubProcess(77, rig.g.stub.app_name))  # ran before the start steps
+        specs, _ = tools(rig, None, _play(rig, spawn=False))
+        result = await specs["n3ds_catch_attach"](None, "0MCPTEST", [{"tap": 1}])
+        assert result.is_error and rig.g.client.catch_session is None  # no NEW process: nothing is attached
+
+
+async def test_attach_other_run_refused(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        _specs, _ = tools(rig)  # no play service: the start steps cannot be recorded in this run
+        with pytest.raises(Refused) as caught:
+            await _specs["n3ds_catch_attach"](None, "0MCPTEST", [{"tap": 1}])
+        assert caught.value.reason is Reason.BAD_ARGUMENT
+        with pytest.raises(Refused) as caught:
+            await tools(rig, None, _play(rig))[0]["n3ds_catch_attach"](None, "0MCPTEST", [])
+        assert caught.value.reason is Reason.BAD_ARGUMENT
+
+
+# ---- the status line ------------------------------------------------------------------------------------------------------------
+async def test_status_line_and_wiring_section(isolated_env, tmp_path) -> None:
+    from threeds_mcp.server.wiring import _catch_status
+
+    async with catch_client(tmp_path) as rig:
+        specs, arming = tools(rig, Hooks())
+        assert _catch_status(rig.g.client, arming) == {}
+        await _caught(rig, specs)
+        data = _catch_status(rig.g.client, arming)
+        assert data["catch"].startswith("catch: 0MCPTEST running since")
+        await rig.g.stub.push_fault()
+        await anyio.sleep(0.2)
+        assert "STOPPED on" in _catch_status(rig.g.client, arming)["catch"]

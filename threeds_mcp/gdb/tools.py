@@ -17,7 +17,11 @@ from typing import Any
 
 import anyio
 
-from threeds_mcp.gdb.client import GdbClient, GdbError, HaltExpired
+from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.catch import CATCH_DEFAULT
+from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, GdbClient, GdbError, HaltExpired
+from threeds_mcp.gdb.policy import normalise
+from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
 from threeds_mcp.gdb.proof import G_FRAME_GAP_S, RESUME_PROOF_LIMIT_S, frame_frozen_reason
 from threeds_mcp.server.deadlines import ToolBudget, read_budget
 from threeds_mcp.server.facade import ClockSample, Console, Manifest
@@ -34,6 +38,33 @@ PEEK_BYTES_CAP = 256  # an untyped / `bytes` symbol shows its first 256 bytes on
 _PEEK_FMT = {"u8": "<B", "u16": "<H", "u32": "<I", "u64": "<Q", "i8": "<b", "i16": "<h", "i32": "<i", "i64": "<q", "f32": "<f"}
 PEEK_CHAR_MAX = 4096  # one name stays one read chunk (MAX_READ_BYTES): the budget counts one read a name
 _PEEK_CHAR = re.compile(r"char\[([1-9][0-9]{0,3})\]")
+
+
+CATCH_LOG_KINDS = ("all", "stdout", "debug", "stops")
+CATCH_LOG_TAIL_MAX = 2000
+CATCH_ATTACH_START_S = 10.0  # n3ds_sequence's own limit: the start action is at most this long
+LOST = frozenset({Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED})
+CATCH_READ_REASONS = frozenset({Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.CATCH_FENCE, Reason.CATCH_PACKET, *LOST})
+WITHHELD = "[line withheld: a long hex run stays in the local log]"
+_WINDOW = 20  # a run across lines needs more than 16 consecutive hex-only lines: the last 20 lines are the context
+
+
+def safe_lines(lines: list[str]) -> str:
+    """R7 (N7): join ``lines`` so the whole reply passes ``check_no_raw_bytes``. A line that would make a run over 16 bytes (alone or
+    with the lines before it) is replaced by ``WITHHELD``; the raw text stays in the local ``<run>/catch/log.jsonl``."""
+    out: list[str] = []
+    for line in lines:
+        try:
+            check_no_raw_bytes("\n".join([*out[-_WINDOW:], line]))
+        except RawBytesInReply:
+            line = WITHHELD
+        out.append(line)
+    text = "\n".join(out)
+    try:
+        check_no_raw_bytes(text)
+    except RawBytesInReply:  # a run the window missed: the reply keeps no log lines at all
+        return WITHHELD
+    return text
 
 
 LINK_STEP_S = 40.0  # the time the link's ARM or DISARM and the title-list read add to a launch or a kill
@@ -114,13 +145,14 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
 
 
 def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
-                    link_hooks: LinkHooks | None = None) -> list[ToolSpec]:
+                    link_hooks: LinkHooks | None = None, arming: LaunchArming | None = None,
+                    play: Callable[[GateSession, list[dict[str, Any]]], Awaitable[ToolResult]] | None = None) -> list[ToolSpec]:
     """The tool specs, bound to ``client`` (which must also be ``console.gdb`` for gate step 7). ``hush_check`` is
     ``ProbeService.check_hush``: ``n3ds_peek`` of a manifest with a ``probe`` is refused PROBE_HUSHED in a hush window (a GDB
     halt is forbidden in a timed window, PLAN P3); the wiring passes it, and without it a probe manifest is refused."""
     calibration = console.calibration
 
-    armed_by_link: set[str] = set()  # manifest names whose debugger the LINK started (state 1): the one DISARM after their kill
+    arming = arming or LaunchArming(client, link_hooks)  # R1.11: the one owner of the arm and the DISARM it owes
 
     def halt_read_budget(_args: Mapping[str, Any]) -> ToolBudget:
         return read_budget(calibration.param("halt_budget_s"))
@@ -189,20 +221,21 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if not gone:
                 return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after k")
             name = client.resolve_target(target).name
-            if link_hooks is not None and name in armed_by_link:
-                armed_by_link.discard(name)  # one DISARM per arm, whatever it answers
-                note = await link_hooks.disarm(session)
+            note = await arming.owe_disarm(session, name)  # one DISARM per arm, whatever it answers; None when none is owed
+            if note is not None:
                 return ok(f"{target} terminated" + (f"; {note}" if note else "; the debugger the link started is off"))
             return ok(f"{target} terminated")
 
         return await _mapped(run(), session, client, target)
 
-    async def n3ds_launch(session: GateSession, app: str = TEST_APP_NAME) -> ToolResult:
+    async def n3ds_launch(session: GateSession, app: str = TEST_APP_NAME, catch: bool = CATCH_DEFAULT) -> ToolResult:
         """Start an app by its manifest: the 3DS-MCP test app by default, or any app with an accepted manifest that the console
         lists as installed by the link (n3ds_title_install). The link starts the debugger when it is off.
 
         Needs gdb_launch_vrun (vRun is a launch, not an attach, so gdb_attach is not required). OK only when
         the app shows up in the process list; a launch that never shows up is UNKNOWN and latches.
+
+        catch=true keeps the debugger attached: a crash is caught instead of Luma's crash screen; opt-in until the H3 sitting.
         """
         async def run() -> ToolResult:
             manifest = client.resolve_target(app)
@@ -211,23 +244,10 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
                     raise Refused(Reason.BAD_ARGUMENT, f"{app}: only the test app can be launched without the link")
                 if not await link_hooks.owned(session, manifest.title_id.upper()):
                     raise Refused(Reason.BAD_ARGUMENT, f"{app}: the console does not list {manifest.title_id.upper()} as installed by the link")
-            started = False
-            if link_hooks is not None:
-                started = await link_hooks.arm(session)
-            try:
-                proc = await client.launch(manifest.name if manifest.process_name != TEST_APP_NAME else TEST_APP_NAME)
-            except Unknown:
-                if started:
-                    armed_by_link.add(manifest.name)  # the app may be running: the kill still owes the DISARM
-                raise
-            except BaseException:
-                if started:
-                    with anyio.CancelScope(shield=True):
-                        await link_hooks.disarm(session)  # type: ignore[union-attr]
-                raise
-            if started:
-                armed_by_link.add(manifest.name)
-            return ok(f"{manifest.process_name} running", pid=proc.pid)
+            proc = await arming.launch(session, manifest, catch=catch)
+            note = client.catch_note
+            where = " (caught)" if catch and not note and client.catch_session is not None else ""
+            return ok(f"{manifest.process_name} running{where}" + (f"; {note}" if note else ""), pid=proc.pid)
 
         return await _mapped(run(), session, client, app)
 
@@ -283,11 +303,123 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
         return await _mapped(run(), session, client, app)
 
+
+    # ---- the catch tools (KIT-PLAN K1-B) ----------------------------------------------------------------------------
+    def log_body(live: Any, kind: str, tail: int, since: int) -> tuple[str, list[str]]:
+        rows = live.log.lines(kind, tail, since)
+        head = [live.status_line()]
+        summary = live.last_summary
+        if summary:
+            head.append(f"last stop: {summary.get('kind')} signal {summary.get('signal')} thread {summary.get('thread')} pc {summary.get('pc', 0):#x}")
+            head += [f"  frame {i}: {frame}" for i, frame in enumerate(summary.get("frames", []))]
+        body = [f"{r['n']} {r['kind']}: {r['text']}" for r in rows]
+        return safe_lines(head + body), body
+
+    def report_loss(live: Any, text: str) -> ToolResult | None:
+        """R1.4 (c): a lost session answers with that loss, never "no reports". FAILED (the app was proven to run) each time; UNKNOWN
+        (latched) once: a cleared latch must not be set again by reading the log. Returns None when the session is not lost."""
+        ended = live.ended
+        if ended is None or not ended.why.startswith("lost"):
+            return None
+        if ended.result == "failed":
+            return failed(Reason.CATCH_LOST, f"{ended.why}\n{text}")
+        if live.loss_reported:
+            return None
+        live.loss_reported = True
+        raise Unknown(ended.reason or Reason.CATCH_LOST, f"{ended.why}\n{text}")
+
+    async def n3ds_catch_log(session: GateSession, kind: str = "all", tail: int = 200, since: int = 0) -> ToolResult:
+        """Read the caught app's log without sending a packet: the session state, the last stop (kind, function and line, up to 8
+        frames) and the lines (kind: all, stdout, debug, stops; tail 1 to 2,000; since a line number). After a loss it answers that loss
+        once as UNKNOWN (with the log), then shows the log. Long hex runs are never shown; the local log file keeps the raw text."""
+        if kind not in CATCH_LOG_KINDS or not 1 <= tail <= CATCH_LOG_TAIL_MAX or since < 0:
+            raise Refused(Reason.BAD_ARGUMENT, f"kind is one of {', '.join(CATCH_LOG_KINDS)}; tail 1 to {CATCH_LOG_TAIL_MAX}; since 0 or more")
+        live = client.catch_session
+        if live is None:
+            raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
+        text, _body = log_body(live, kind, tail, since)
+        lost = report_loss(live, text)
+        if lost is not None:
+            return lost
+        return ok(text, state=live.state, ended=None if live.ended is None else live.ended.why, lines=live.log.number, dropped=live.log.dropped)
+
+    async def n3ds_catch_end(session: GateSession, kill_if_stopped: bool = False) -> ToolResult:
+        """End the caught run: a running app is detached (checked), a stopped one only with kill_if_stopped=true (vKill, needs gdb_kill;
+        the process must then be gone from the list). The DISARM the link owes for the debugger it started is sent once, here."""
+        live = client.catch_session
+        if live is None and not arming.left_on and not arming.armed:
+            raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
+        if live is not None and live.ended is None and kill_if_stopped and not calibration.flag("gdb_kill"):
+            raise Refused(Reason.FLAG_OFF, "kill_if_stopped needs the gdb_kill flag; reboot the console to end a stopped catch without it")
+
+        async def run() -> ToolResult:
+            lost: ToolResult | None = None
+            what = "catch ended"
+            if live is not None and live.ended is None:
+                how = await client.end_catch(kill=kill_if_stopped)
+                if how == "still listed":
+                    return failed(Reason.GDB_UNAVAILABLE, f"{live.name} is still listed after vKill")
+                what += " (process killed)" if how == "killed" else ""
+            elif live is not None:
+                lost = report_loss(live, safe_lines([live.status_line()]))
+                what = f"the catch had already ended ({live.ended.why if live.ended else ''})"
+            name = client.resolve_target(live.name).name if live is not None else ""
+            note = await arming.owe_disarm(session, name)
+            if note is None and live is None:
+                raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
+            tail = "" if note is None else ("; " + note if note else "; the debugger the link started is off")
+            if lost is not None:
+                return failed(Reason.CATCH_LOST, lost.text + tail)
+            return ok(what + tail)
+
+        return await _mapped(run(), session, client, live.name if live is not None else TEST_APP_NAME)
+
+    def attach_budget(_args: Mapping[str, Any]) -> ToolBudget:
+        rsp = calibration.param("rsp_timeout_s")
+        return ToolBudget.of(CATCH_ATTACH_START_S + (LAUNCH_APPEAR_FACTOR + 4) * rsp + (LINK_STEP_S if link_hooks is not None else 0.0))
+
+    async def n3ds_catch_attach(session: GateSession, app: str, start: list[dict[str, Any]]) -> ToolResult:
+        """Catch an app the AI starts itself (a HOME tap, a sequence): lists the processes, plays the start steps (the same list
+        n3ds_sequence takes, 10 s at most), waits for a NEW process of the app's manifest, and attaches to it with the catch kept.
+        An app that ran before the start steps is never attached."""
+        manifest = client.attach_precheck(app)
+        if play is None:
+            raise Refused(Reason.BAD_ARGUMENT, "this server has no input service to play the start steps")
+        if not start:
+            raise Refused(Reason.BAD_ARGUMENT, "start: the steps that start the app (the same list n3ds_sequence takes)")
+
+        async def run() -> ToolResult:
+            before = frozenset(p.pid for p in await client.processes())
+            played = await play(session, start)
+            if played.is_error:
+                return played
+            deadline = anyio.current_time() + LAUNCH_APPEAR_FACTOR * calibration.param("rsp_timeout_s")
+            while True:
+                fresh = [p for p in await client.processes() if normalise(p.name) == normalise(manifest.process_name) and p.pid not in before]
+                if fresh:
+                    break
+                if anyio.current_time() >= deadline:
+                    return failed(Reason.GDB_UNAVAILABLE, f"no new {manifest.process_name} process appeared after the start steps")
+                await anyio.sleep(LAUNCH_POLL_S)
+            proc = await arming.attach(session, manifest, before)
+            return ok(f"{manifest.process_name} attached and continued (caught)", pid=proc.pid)
+
+        return await _mapped(run(), session, client, app)
+
+    def reasons(*items: Reason) -> frozenset[Reason]:
+        return frozenset(items)
+
     return [
         ToolSpec("n3ds_processes", n3ds_processes, Kind.CONSOLE, n3ds_processes.__doc__ or "", op_budget(3), needs_gdb=True),
-        ToolSpec("n3ds_read", n3ds_read, Kind.CONSOLE, n3ds_read.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
+        ToolSpec("n3ds_read", n3ds_read, Kind.CONSOLE, n3ds_read.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach", reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_clock_refresh", n3ds_clock_refresh, Kind.CONSOLE, n3ds_clock_refresh.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
-        ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill")),
-        ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="gdb_launch_vrun"),
-        ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck),
+        ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill"), reasons=reasons(Reason.CATCH_LIVE)),
+        ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="gdb_launch_vrun",
+                 reasons=reasons(Reason.CATCH_STOPPED, Reason.CATCH_UNREADY, Reason.CATCH_WIRELESS_OFF, *LOST)),
+        ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck, reasons=CATCH_READ_REASONS),
+        ToolSpec("n3ds_catch_log", n3ds_catch_log, Kind.CONSOLE, n3ds_catch_log.__doc__ or "", op_budget(1), needs_gdb=True, reasons=reasons(Reason.NOT_CAUGHT, *LOST)),
+        ToolSpec("n3ds_catch_end", n3ds_catch_end, Kind.CONSOLE, n3ds_catch_end.__doc__ or "", op_budget(4), needs_gdb=True,
+                 reasons=reasons(Reason.NOT_CAUGHT, Reason.CATCH_STOPPED, *LOST)),
+        ToolSpec("n3ds_catch_attach", n3ds_catch_attach, Kind.CONSOLE, n3ds_catch_attach.__doc__ or "", attach_budget, needs_gdb=True, requires_flag="gdb_attach",
+                 reasons=reasons(Reason.CATCH_ATTACH_OLD, Reason.CATCH_LIVE, Reason.CATCH_STOPPED, Reason.CATCH_WIRELESS_OFF, Reason.CATCH_UNREADY, *LOST)),
     ]  # fmt: skip
