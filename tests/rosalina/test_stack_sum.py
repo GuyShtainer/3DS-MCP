@@ -20,7 +20,10 @@ def ci(nodes: dict[str, str], edges: list[tuple[str, str]]) -> str:
     """A .ci file in GCC's VCG layout. `nodes` maps a function to the part of its label after the name."""
     parts = ['graph: { title: "fixture.c"']
     for name, tail in nodes.items():
-        parts.append(f'node: {{ title: "{name}" label: "{name}\\nfixture.c:1:1\\n{tail}" }}')
+        if tail == "triangle":  # an LTO ICF alias: no frame line, shape triangle
+            parts.append(f'node: {{ title: "{name}" label: "{name}\\nfixture.c:1:1" shape : triangle }}')
+        else:
+            parts.append(f'node: {{ title: "{name}" label: "{name}\\nfixture.c:1:1\\n{tail}" }}')
     for src, dst in edges:
         parts.append(f'edge: {{ sourcename: "{src}" targetname: "{dst}" label: "fixture.c:2:3" }}')
     parts.append("}")
@@ -163,3 +166,97 @@ def test_old_debug_forms_are_unchanged(tmp_path: Path) -> None:
     bad.write_text("a 0x100 debug lowercase\n", encoding="utf-8")
     with pytest.raises(stack_sum.StackError):
         stack_sum.read_entries(bad, "debug")
+
+
+# --- LTO (WO-2 bytes, C1a): the ltrans graph of the cold files, review S1 (a) to (g) and N5 ---
+
+TMP = "D:\\lazpy\\build\\x\\tmp\\ccX.ltrans0.o:"  # the title prefix GCC gives an ltrans-local function (drive colon, backslashes)
+
+
+def lt(name: str) -> str:
+    return TMP + name
+
+
+def test_lto_local_entry_resolves_and_a_drive_colon_parses() -> None:
+    """(a) An entry LTO localised resolves from its bare name; the path's drive colon does not break the title."""
+    graph = stack_sum.parse_ci(ci({lt("Foo"): frame(40), lt("leaf"): frame(8)}, [(lt("Foo"), lt("leaf"))]))
+    assert set(graph) == {"lto:Foo", "lto:leaf"}
+    assert stack_sum.worst_path(graph, "Foo") == (48, ["lto:Foo", "lto:leaf"])
+
+
+def test_lto_alias_with_one_edge_costs_its_target_and_two_edges_fail() -> None:
+    """(b) A triangle alias has frame 0 and one edge; any other edge count fails."""
+    one = stack_sum.parse_ci(ci({"entry": frame(8), lt("a.lto_priv.1"): "triangle", lt("a.lto_priv.0"): frame(32)},
+                                [("entry", lt("a.lto_priv.1")), (lt("a.lto_priv.1"), lt("a.lto_priv.0"))]))
+    assert stack_sum.worst_path(one, "entry")[0] == 40
+    two = stack_sum.parse_ci(ci({"entry": frame(8), lt("a.lto_priv.1"): "triangle", lt("a.lto_priv.0"): frame(32), lt("b"): frame(4)},
+                                [("entry", lt("a.lto_priv.1")), (lt("a.lto_priv.1"), lt("a.lto_priv.0")), (lt("a.lto_priv.1"), lt("b"))]))
+    with pytest.raises(stack_sum.StackError, match="alias"):
+        stack_sum.worst_path(two, "entry")
+
+
+def test_lto_suffixes_stay_separate_nodes_and_an_ambiguous_entry_fails() -> None:
+    """(c) put_dec.lto_priv.0 and .1 are two nodes; an entry that matches both is a FAIL."""
+    graph = stack_sum.parse_ci(ci({lt("put_dec.lto_priv.0"): frame(16), lt("put_dec.lto_priv.1"): frame(24)}, []))
+    assert set(graph) == {"lto:put_dec.lto_priv.0", "lto:put_dec.lto_priv.1"}
+    assert graph["lto:put_dec.lto_priv.1"].frame == 24
+    with pytest.raises(stack_sum.StackError, match="ambiguous"):
+        stack_sum.worst_path(graph, "put_dec")
+    one = stack_sum.parse_ci(ci({lt("put_dec.lto_priv.0"): frame(16)}, []))
+    assert stack_sum.worst_path(one, "put_dec")[0] == 16  # a unique suffixed match resolves
+
+
+def _recover(extra: dict[str, str]) -> stack_sum.Graph:
+    nodes = {"entry": frame(8), lt("fsseq_list_recover.constprop.0"): frame(8), **extra}
+    edges = [("entry", lt("fsseq_list_recover.constprop.0")), (lt("fsseq_list_recover.constprop.0"), stack_sum.INDIRECT)]
+    return stack_sum.parse_ci(ci({**nodes, stack_sum.INDIRECT: "x"}, edges))
+
+
+def test_lto_allow_indirect_matches_the_base_name_only_when_it_is_unique() -> None:
+    """(d) fsseq_list_recover is allowed as lto:fsseq_list_recover.constprop.0; a second node with that base breaks it."""
+    assert stack_sum.worst_path(_recover({}), "entry")[0] == 16
+    with pytest.raises(stack_sum.StackError, match="indirect"):
+        stack_sum.worst_path(_recover({lt("fsseq_list_recover.isra.0"): frame(4)}), "entry")
+
+
+def test_two_ltrans_files_or_a_later_partition_fail(tmp_path: Path) -> None:
+    """(e) -flto-partition=one: one ltrans .ci, and only ltrans0."""
+    entries = tmp_path / "entries.txt"
+    entries.write_text("entry 0x1000\n", encoding="utf-8")
+    text = ci({"entry": frame(8)}, [])
+    one = tmp_path / "one"
+    one.mkdir()
+    (one / "rosalina.elf.ltrans0.ltrans.ci").write_text(text, encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(one), "--entries", str(entries)]) == 0
+    (one / "rosalina.elf.ltrans1.ltrans.ci").write_text(text, encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(one), "--entries", str(entries)]) == 1
+    two = tmp_path / "two"
+    (two / "a").mkdir(parents=True)
+    (two / "b").mkdir()
+    for sub in ("a", "b"):
+        (two / sub / "rosalina.elf.ltrans0.ltrans.ci").write_text(text, encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(two), "--entries", str(entries)]) == 1
+    with pytest.raises(stack_sum.StackError, match="ltrans1"):
+        stack_sum.parse_ci(ci({"D:\\t\\ccX.ltrans1.o:Foo": frame(8)}, []))
+
+
+def test_an_lto_node_with_no_frame_that_is_not_an_alias_fails() -> None:
+    """(f) A defined ltrans node must have a frame or be an alias; the bare external allow list does not cover it."""
+    graph = stack_sum.parse_ci(ci({"entry": frame(8), lt("svcSleepThread"): "x"}, [("entry", lt("svcSleepThread"))]))
+    with pytest.raises(stack_sum.StackError, match="no frame figure"):
+        stack_sum.worst_path(graph, "entry")
+
+
+def test_a_dynamic_frame_in_an_lto_node_fails() -> None:
+    """N5: the ltrans label is read like any other, and a dynamic frame fails."""
+    graph = stack_sum.parse_ci(ci({"entry": frame(8), lt("f"): "32 bytes (dynamic)\\n0 dynamic objects"}, [("entry", lt("f"))]))
+    with pytest.raises(stack_sum.StackError, match="dynamic"):
+        stack_sum.worst_path(graph, "entry")
+    ok = stack_sum.parse_ci(ci({"entry": frame(8), lt("f"): frame(32)}, [("entry", lt("f"))]))
+    assert stack_sum.worst_path(ok, "entry")[0] == 40
+
+
+def test_lto_reports_print_the_name_with_its_suffix() -> None:
+    """(g) The report names the lto: node with its suffix, so two runs diff cleanly."""
+    graph = stack_sum.parse_ci(ci({"entry": frame(8), lt("f.isra.0"): frame(8)}, [("entry", lt("f.isra.0"))]))
+    assert "via entry -> lto:f.isra.0" in stack_sum.check(graph, [("entry", 1000)], 60)[0]
