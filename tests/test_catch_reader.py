@@ -48,3 +48,20 @@ async def test_stop_while_waiting_for_hex_is_handled_and_raised(tmp_path) -> Non
             await rig.session._m(0x100000, 8)
         assert caught.value.reason.value == "catch_stopped"
         assert rig.session.kind == "fault" and rig.session.state == "stopped"
+
+
+async def test_s02_answer_clears_the_interrupt_mark(tmp_path) -> None:
+    """S4: a \\x03 answered S02 (Luma debug.c:206-215, not continuing) is still its answer: the next svcBreak is not ours."""
+    import anyio
+
+    from threeds_mcp.gdb.rsp import frame
+
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        rig.stub.interrupt_reply = b"S02"
+        kind, _ = await rig.session.interrupt_and_wait()
+        assert kind == "other" and rig.session._interrupt_sent is False
+        pid = rig.stub.attached.pid
+        await rig.stub._streams[-1].send(frame(b"T02thread:p%x.%x;" % (pid, pid)))
+        await anyio.sleep(0.2)
+        assert rig.session.kind == "svcbreak"
