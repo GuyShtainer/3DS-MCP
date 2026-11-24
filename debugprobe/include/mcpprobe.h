@@ -17,6 +17,8 @@
 #define MCPPROBE(...)      __VA_ARGS__
 #define MCPPROBE_DECL(...) __VA_ARGS__
 
+struct tag_ndspWaveBuf; /* libctru's ndspWaveBuf: the wrapper below takes a pointer, so no libctru header is pulled in here */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,6 +51,29 @@ void mcpprobe_capture_source(int screen, int eye, mcpprobe_getter g, void *ctx);
 /* Wrap the app's SD saves: busy(1) sets a flag and returns at once (it never waits); the probe makes no new FS call
    while it is set. The app's next FS request may queue behind at most one probe FS request. busy(0) clears it. */
 void mcpprobe_busy(int on);
+
+/* ---- ABI 1.1, helper v2 counters (INTEGRATION.md section 9). All opt-in: a call you do not make leaves its group absent. ---- */
+/* Record what the app is running on: mode 0 = 268 MHz, 1 = 804 MHz (libctru has no getter, so this is the app's own record),
+   the L2 cache and whether core 2 is claimed (a claimed core 2 gets its own idle thread). */
+void mcpprobe_set_clock(int mode, int l2_on, int core2_claimed);
+/* A named step of a scripted run (31 characters), and a self-test result i in 0..31 (ok != 0 pass, 0 fail). */
+void mcpprobe_step(const char *name);
+void mcpprobe_selftest(int i, int ok);
+/* The idle threads: mcpprobe_start() starts them (cores 0 and 1, lowest priority; core 2 too once set_clock claimed it) when
+   MCPPROBE_IDLE is 1. idle_start zeroes the counts and starts a window, idle_stop ends it (the counts stay readable); the
+   server's `idle` request (cmd 5) does the same. */
+void mcpprobe_idle_start(void);
+void mcpprobe_idle_stop(void);
+/* In place of ndspChnWaveBufAdd(chn, buf): queues it, and counts queued / late / dry from the buffers' status at each frame
+   end. mcpprobe_ndsp_peak: the largest |sample| of n signed 16-bit samples the app is about to play (PCM16 only). */
+void mcpprobe_ndsp_queue(int chn, struct tag_ndspWaveBuf *buf);
+void mcpprobe_ndsp_peak(const int16_t *pcm, uint32_t n);
+/* In place of C3D_FrameEnd(flags) (an app that links citro3d): times the call, reads C3D_GetProcessingTime, and counts a call
+   that did not return in MCPPROBE_GPU_HANG_MS as a hang. mcpprobe_gpu_guard_begin/end wrap any other wait that may hang
+   (a fence); never nest them. */
+void mcpprobe_c3d_frame_end(uint8_t flags);
+void mcpprobe_gpu_guard_begin(void);
+void mcpprobe_gpu_guard_end(void);
 
 #ifdef __cplusplus
 }

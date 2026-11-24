@@ -75,8 +75,9 @@ static void test_fuzz_request_parser(void)
 					CHECK(0 && "accepted request does not round-trip");
 				}
 			}
-			CHECK(parsed.session != 0 && parsed.seq != 0 && parsed.cmd <= MCPPROBE_CMD_RESET);
-			CHECK(parsed.cmd == MCPPROBE_CMD_HUSH ? (parsed.arg >= 1 && parsed.arg <= 600) : parsed.arg == 0);
+			CHECK(parsed.session != 0 && parsed.seq != 0 && parsed.cmd <= MCPPROBE_CMD_IDLE);
+			CHECK(parsed.cmd == MCPPROBE_CMD_HUSH ? (parsed.arg >= 1 && parsed.arg <= 600)
+			: parsed.cmd == MCPPROBE_CMD_IDLE ? parsed.arg <= 1 : parsed.arg == 0);
 			CHECK(parsed.cmd == MCPPROBE_CMD_FRAME || (parsed.screen == 0 && parsed.eye == 0));
 			CHECK(parsed.cmd != MCPPROBE_CMD_HELLO || parsed.nonce == 0);
 		} else {
@@ -254,7 +255,7 @@ static void test_names_and_paths_edges(void)
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_MAGIC);
 		b[0] = 'M'; b[4] = 2;
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_VERSION);
-		b[4] = 1; b[5] = 5;
+		b[4] = 1; b[5] = 6;
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_CMD);
 		b[5] = 1; b[0x3B] = 1;
 		CHECK_EQ(mcpprobe_req_parse(b, 64, &got), MCPPROBE_REQ_E_PAD);

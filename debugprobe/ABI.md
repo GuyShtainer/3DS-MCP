@@ -1,4 +1,4 @@
-# debugprobe ABI 1.0
+# debugprobe ABI 1.1
 
 This is the contract between the C probe (this directory) and the Python side (`threeds_mcp/appprobe/`). It is the
 plan's section 4 (v3) written out, plus the choices the plan left open (marked **Choice**). The golden files in
@@ -34,7 +34,7 @@ with `__atomic` loads (`ldrexd`/`strexd` on the ARM11).
 | Off | Type | Field | Meaning |
 |---|---|---|---|
 | 0x000 | char[4] | magic | `MCPB` |
-| 0x004 | u16 u16 | abi_major abi_minor | 1, 0 |
+| 0x004 | u16 u16 | abi_major abi_minor | 1, 1 (1.0 apps wrote 1, 0) |
 | 0x008 | u32 | header_bytes | 0x100 |
 | 0x00C | u32 | total_bytes | the whole mailbox |
 | 0x010 | u32 | boot_nonce | nonzero, per `mcpprobe_init` (tick mixed with the build id) |
@@ -83,7 +83,7 @@ with `__atomic` loads (`ldrexd`/`strexd` on the ARM11).
 | 0x038 | | pad to 0x040 |
 | 0x040 | {char[16] name; u64 value}[32] | counters; a name is at most 15 characters (longer ones are cut) |
 | 0x340 | {char[16] name; u64 busy_ticks; u32 count; u32 max_us}[8] | spans |
-| 0x440 | | reserved to 0x800 |
+| 0x440 | | the **v2 block** (ABI 1.1, below) to 0x4F0; reserved to 0x800 (a 1.0 reader never looked here) |
 
 **Choice** (units): `busy_ticks` is the sum of the span durations in **system ticks** (268 111 856 Hz on a 3DS; the
 tick rate is a constant of the platform clock, not published in the mailbox), `max_us` is in microseconds. A server
@@ -173,12 +173,12 @@ lower-case hex digits.
 |---|---|---|
 | 0x00 | char[4] | magic `MCPQ` |
 | 0x04 | u8 | version 1 |
-| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset |
+| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset, 5 idle (1.1 only: an app that reports minor 0 rejects it) |
 | 0x06 | u8 u8 | screen, eye (frame only; else 0) |
 | 0x08 | u32 | boot_nonce expected (**0 for `hello`**: the server does not know it yet; a nonzero match for the others) |
 | 0x0C | u32 | session (random per server start, nonzero) |
 | 0x10 | u32 | seq (per session, strictly increasing from 1) |
-| 0x14 | u32 | arg: hush seconds (1-600); else 0 |
+| 0x14 | u32 | arg: hush seconds (1-600); for idle 0 (stop) or 1 (start); else 0 |
 | 0x18 | | zero to 0x3B |
 | 0x3C | u32 | CRC-32 (IEEE, zlib) of bytes 0x00-0x3B |
 
@@ -218,6 +218,7 @@ Payloads:
 | frame | NO_FRAME, NO_EYE, BAD_SCREEN | empty |
 | hush | HUSH_SET | `{u32 hush_until_ms; u32 clock_epoch}` |
 | reset | OK | `{u32 max_epoch}` after the reset |
+| idle | OK | `{u32 arg; u32 0}`: the idle counting is started (arg 1, counts zeroed, `idle_since_ticks` set) or stopped (arg 0, the counts stay readable) |
 
 NO_FRAME is also the answer when no `mcpprobe_frame_end` ran within **half of the remaining window** after the request
 was taken (**Choice**: the plan fixes no number), when the getter returns no buffer, when the format is unknown, or when
@@ -294,6 +295,36 @@ At most 8 deletions per accepted request; the rest is done at the next one. A `h
 (nothing may follow the hush); every other command after its answer. `.tmp` files are removed at the first listing after
 start and before every answer. It deletes nothing else, and creates nothing outside the folder.
 
+## v2 counters block (ABI 1.1, 0x440 to 0x4F0)
+
+Inside the counters' old reserved space, so the section stays 0x800 bytes and the pub snapshot (which copies it) and the
+file route carry it. A 1.0 reader never reads it; a 1.1 reader reads it only when the header's `abi_minor` is 1 or more.
+`v2_present` has one bit per group; a group's fields are valid only when its bit is set, otherwise they are zero and a
+reader reports them absent.
+
+| Off | Type | Field |
+|---|---|---|
+| 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests |
+| 0x448 | u64[4] | idle_ticks per core (the idle thread's run time; 0 for a core with none) |
+| 0x468 | u64 | idle_since_ticks (the `svcGetSystemTick` value when counting started) |
+| 0x470 | u32[3] | mem_free: application, system, base regions |
+| 0x47C | u32 | linear_free |
+| 0x480 | u32 | heap_high_water (most `mallinfo().uordblks` seen) |
+| 0x484 | u32 u32 u32 | ndsp_queued, ndsp_late, ndsp_dry |
+| 0x490 | u16 u16 | ndsp_peak_last, ndsp_peak_max (since a reset) |
+| 0x494 | u32 u32 | gpu_us_last, gpu_us_max |
+| 0x49C | u32 | vram_free |
+| 0x4A0 | u32 u32 | gpu_hang_count, gpu_hang_frame |
+| 0x4A8 | u8 u8 u8 u8 | clock_mode (0 = 268 MHz, 1 = 804 MHz), l2_on, core2_claimed, pad |
+| 0x4AC | u32 | step_seq (bumped after the name is written) |
+| 0x4B0 | char[32] | step_name (at most 31 printable characters) |
+| 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
+| 0x4F0 | | reserved to 0x800 |
+
+The idle threads (lowest priority, cores 0 and 1, plus core 2 when claimed) add the time they ran; a gap longer than
+`MCPPROBE_IDLE_GAP_TICKS` means the thread was preempted and is not counted. A `reset` request also zeroes `ndsp_peak_max`
+(not `gpu_us_max` or `heap_high_water`).
+
 ## Boot fields
 
 `mcpprobe_boot_fields()` returns these `key=value` lines (no `build_id`, no blank line) for an app's own boot block:
@@ -301,7 +332,7 @@ start and before every answer. It deletes nothing else, and creates nothing outs
 ```
 mcpprobe_build_id_addr=0x<8 hex>
 mcpprobe_mailbox_addr=0x<8 hex>
-mcpprobe_abi=1.0
+mcpprobe_abi=1.1
 mcpprobe_nonce=<8 hex>
 mcpprobe_poll_ms=<decimal>
 ```

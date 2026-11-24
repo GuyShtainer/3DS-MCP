@@ -162,7 +162,7 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	if (buf[4] != 1) {
 		return MCPPROBE_REQ_E_VERSION;
 	}
-	if (buf[5] > MCPPROBE_CMD_RESET) {
+	if (buf[5] > MCPPROBE_CMD_IDLE) { /* cmd 5 is ABI 1.1; a 1.0 app (and a server that checks the hello's minor) never sees it */
 		return MCPPROBE_REQ_E_CMD;
 	}
 	for (i = 0x18; i < 0x3C; i++) {
@@ -192,6 +192,10 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	}
 	if (r.cmd == MCPPROBE_CMD_HUSH) {
 		if (r.arg < 1 || r.arg > MCPPROBE_HUSH_MAX_S) {
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_IDLE) {
+		if (r.arg > 1) {
 			return MCPPROBE_REQ_E_FIELD;
 		}
 	} else if (r.arg != 0) {

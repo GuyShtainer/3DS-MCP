@@ -7,6 +7,7 @@
 
 #include "mcpprobe_core_int.h"
 #include "mcpprobe_crc.h"
+#include "mcpprobe_v2.h"
 
 enum { ANS_OK = 0, ANS_EXPIRED, ANS_ABORT, ANS_SKIPPED, ANS_FSERR };
 enum { H_REJECT = 0, H_DONE = 1 };
@@ -585,6 +586,34 @@ static void cmd_reset(mcpprobe_core *c)
 		PT(c, MCPPROBE_PT_RESET_APPLY);
 		MP_ST(&c->ctr->frame_us_max, 0u);
 		MP_ADD(&c->ctr->max_epoch, 1u);
+		mcpprobe_v2_reset(c);
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+/* ABI 1.1: cmd 5 idle. arg 1 starts the idle counting (idle_ticks zeroed, idle_since_ticks = now), arg 0 stops it; the answer
+   is OK {u32 running_after, u32 0}. Applied right after the rename, like reset: late execution only moves the idle window. */
+static void cmd_idle(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	uint8_t pl[8];
+	uint32_t t;
+	int ck, st;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	mcpprobe_put_u32(pl, rq->arg);
+	mcpprobe_put_u32(pl + 4, 0u);
+	st = answer(c, MCPPROBE_RES_OK, pl, sizeof pl);
+	if (st == ANS_OK) {
+		if (rq->arg != 0u) {
+			mcpprobe_v2_idle_begin(c, mcpprobe_i_ticks(c));
+		} else {
+			mcpprobe_v2_idle_end(c);
+		}
 		cleanup(c);
 	} else {
 		account(c, st);
@@ -868,6 +897,9 @@ static int handle(mcpprobe_core *c, const mcpprobe_scan_ent *e)
 		break;
 	case MCPPROBE_CMD_HUSH:
 		cmd_hush(c, &rq);
+		break;
+	case MCPPROBE_CMD_IDLE:
+		cmd_idle(c, &rq);
 		break;
 	default:
 		cmd_reset(c);

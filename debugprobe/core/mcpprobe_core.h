@@ -94,6 +94,19 @@ typedef struct {
 	uint32_t session, seq, exp, crc;
 } mcpprobe_scan_ent;
 
+/* ABI 1.1 state that lives beside the mailbox (core/mcpprobe_v2.c): the idle run flag, the GPU hang watch and the ndsp
+   channels' history. Zeroed by init. */
+#define MCPPROBE_V2_NDSP_CHN 24
+typedef struct {
+	uint32_t idle_run;       /* the idle threads count only while this is 1 (cmd 5, or mcpprobe_idle_start) */
+	uint32_t gpu_in;         /* 1 while a guarded GPU call (C3D_FrameEnd, a fence wait) has not returned */
+	uint32_t gpu_reported;   /* the current guarded call was already counted as a hang */
+	uint64_t gpu_t0;         /* system tick the guarded call began */
+	uint32_t last_mem_frame; /* the frames value of the last memory sample */
+	uint8_t ndsp_seen[MCPPROBE_V2_NDSP_CHN]; /* a buffer was queued on the channel since the last reset */
+	uint8_t ndsp_dry[MCPPROBE_V2_NDSP_CHN];  /* the channel was found empty and not yet refilled */
+} mcpprobe_v2_state;
+
 typedef struct mcpprobe_core {
 	mcpprobe_params p;
 	mcpprobe_layout lay;
@@ -165,6 +178,7 @@ typedef struct mcpprobe_core {
 	void *getter_ctx[4];
 
 	uint64_t span_t0[MCPPROBE_MAX_SPANS];
+	mcpprobe_v2_state v2;
 } mcpprobe_core;
 
 /* 0 ok; <0 error (the header, if the mailbox fits at all, has init_error set and the core stays inert) */

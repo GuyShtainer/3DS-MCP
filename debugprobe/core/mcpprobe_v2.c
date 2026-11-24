@@ -1,0 +1,236 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* debugprobe core: the ABI 1.1 counters. See mcpprobe_v2.h. Compiled only into MCPPROBE=1 builds (the Makefile reaches this
+   directory only there) and into the host tests. */
+#include <string.h>
+
+#include "mcpprobe_core_int.h"
+#include "mcpprobe_v2.h"
+
+static mcpprobe_counters_v2 *v2(mcpprobe_core *c)
+{
+	return &c->ctr->v2;
+}
+
+static void mark(mcpprobe_core *c, uint32_t groups)
+{
+	if (c->ok) {
+		MP_OR(&v2(c)->v2_present, groups);
+	}
+}
+
+/* ---- idle ---- */
+
+uint64_t mcpprobe_v2_idle_note(mcpprobe_core *c, int core, uint64_t last, uint64_t now, uint64_t gap_max)
+{
+	if (c->ok && core >= 0 && core < 4 && MP_LD(&c->v2.idle_run) == 1u && now >= last && now - last <= gap_max) {
+		MP_ADD(&v2(c)->idle_ticks[core], now - last);
+	}
+	return now;
+}
+
+void mcpprobe_v2_idle_begin(mcpprobe_core *c, uint64_t now_ticks)
+{
+	int i;
+	if (!c->ok) {
+		return;
+	}
+	MP_ST(&c->v2.idle_run, 0u); /* the threads stop adding before the counts are cleared */
+	for (i = 0; i < 4; i++) {
+		MP_ST(&v2(c)->idle_ticks[i], 0u);
+	}
+	MP_ST(&v2(c)->idle_since_ticks, now_ticks);
+	MP_ST(&c->v2.idle_run, 1u);
+}
+
+void mcpprobe_v2_idle_end(mcpprobe_core *c)
+{
+	MP_ST(&c->v2.idle_run, 0u);
+}
+
+int mcpprobe_v2_idle_running(const mcpprobe_core *c)
+{
+	return MP_LD(&c->v2.idle_run) == 1u;
+}
+
+void mcpprobe_v2_idle_present(mcpprobe_core *c)
+{
+	mark(c, MCPPROBE_V2_G_IDLE);
+}
+
+uint32_t mcpprobe_v2_idle_permille(uint64_t idle_ticks, uint64_t since_ticks, uint64_t now_ticks)
+{
+	uint64_t win, share;
+	if (now_ticks <= since_ticks) {
+		return 0;
+	}
+	win = now_ticks - since_ticks;
+	if (idle_ticks >= win) {
+		return 1000u;
+	}
+	/* idle_ticks < win < 2^64: scale in two steps so the product cannot overflow */
+	share = (idle_ticks / win) * 1000u + ((idle_ticks % win) * 1000u) / win;
+	return (uint32_t)share;
+}
+
+/* ---- memory ---- */
+
+void mcpprobe_v2_mem(mcpprobe_core *c, uint32_t app_free, uint32_t sys_free, uint32_t base_free, uint32_t linear_free,
+                     uint32_t vram_free, uint32_t heap_used)
+{
+	mcpprobe_counters_v2 *v;
+	if (!c->ok) {
+		return;
+	}
+	v = v2(c);
+	MP_ST(&v->mem_free[0], app_free);
+	MP_ST(&v->mem_free[1], sys_free);
+	MP_ST(&v->mem_free[2], base_free);
+	MP_ST(&v->linear_free, linear_free);
+	MP_ST(&v->vram_free, vram_free);
+	mcpprobe_i_max32(&v->heap_high_water, heap_used);
+	mark(c, MCPPROBE_V2_G_MEM);
+}
+
+/* ---- sound ---- */
+
+void mcpprobe_v2_ndsp_queue(mcpprobe_core *c, int chn, uint32_t pending_before)
+{
+	if (!c->ok || chn < 0 || chn >= MCPPROBE_V2_NDSP_CHN) {
+		return;
+	}
+	MP_ADD(&v2(c)->ndsp_queued, 1u);
+	if (pending_before == 0u && c->v2.ndsp_seen[chn] != 0u) {
+		MP_ADD(&v2(c)->ndsp_late, 1u); /* it arrives after the channel had run out */
+	}
+	c->v2.ndsp_seen[chn] = 1u;
+	c->v2.ndsp_dry[chn] = 0u; /* refilled: a new gap counts again */
+	mark(c, MCPPROBE_V2_G_SOUND);
+}
+
+void mcpprobe_v2_ndsp_check(mcpprobe_core *c, int chn, uint32_t pending)
+{
+	if (!c->ok || chn < 0 || chn >= MCPPROBE_V2_NDSP_CHN) {
+		return;
+	}
+	if (pending == 0u && c->v2.ndsp_seen[chn] != 0u && c->v2.ndsp_dry[chn] == 0u) {
+		c->v2.ndsp_dry[chn] = 1u;
+		MP_ADD(&v2(c)->ndsp_dry, 1u);
+		mark(c, MCPPROBE_V2_G_SOUND);
+	}
+}
+
+void mcpprobe_v2_ndsp_peak(mcpprobe_core *c, uint32_t level)
+{
+	mcpprobe_counters_v2 *v;
+	uint16_t cur;
+	if (!c->ok) {
+		return;
+	}
+	v = v2(c);
+	if (level > 0xFFFFu) {
+		level = 0xFFFFu;
+	}
+	__atomic_store_n(&v->ndsp_peak_last, (uint16_t)level, __ATOMIC_RELAXED);
+	cur = __atomic_load_n(&v->ndsp_peak_max, __ATOMIC_RELAXED);
+	while ((uint16_t)level > cur && !__atomic_compare_exchange_n(&v->ndsp_peak_max, &cur, (uint16_t)level, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+	mark(c, MCPPROBE_V2_G_SOUND);
+}
+
+/* ---- GPU ---- */
+
+void mcpprobe_v2_gpu_time(mcpprobe_core *c, uint32_t us)
+{
+	if (!c->ok) {
+		return;
+	}
+	MP_ST(&v2(c)->gpu_us_last, us);
+	mcpprobe_i_max32(&v2(c)->gpu_us_max, us);
+	mark(c, MCPPROBE_V2_G_GPU);
+}
+
+void mcpprobe_v2_gpu_begin(mcpprobe_core *c, uint64_t now_ticks)
+{
+	MP_ST(&c->v2.gpu_t0, now_ticks);
+	MP_ST(&c->v2.gpu_reported, 0u);
+	MP_ST(&c->v2.gpu_in, 1u);
+	mark(c, MCPPROBE_V2_G_GPU);
+}
+
+void mcpprobe_v2_gpu_end(mcpprobe_core *c)
+{
+	MP_ST(&c->v2.gpu_in, 0u);
+}
+
+int mcpprobe_v2_gpu_watch(mcpprobe_core *c, uint64_t now_ticks, uint32_t hang_ms)
+{
+	uint64_t t0, limit;
+	uint32_t zero = 0u;
+	if (!c->ok || MP_LD(&c->v2.gpu_in) != 1u) {
+		return 0;
+	}
+	t0 = MP_LD(&c->v2.gpu_t0);
+	limit = (uint64_t)hang_ms * c->p.tick_hz / 1000u;
+	if (now_ticks < t0 || now_ticks - t0 < limit) {
+		return 0;
+	}
+	/* once per call, even when two threads watch */
+	if (!__atomic_compare_exchange_n(&c->v2.gpu_reported, &zero, 1u, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		return 0;
+	}
+	MP_ST(&v2(c)->gpu_hang_frame, (uint32_t)MP_LD(&c->ctr->frames));
+	MP_ADD(&v2(c)->gpu_hang_count, 1u);
+	mark(c, MCPPROBE_V2_G_GPU);
+	return 1;
+}
+
+/* ---- clock, steps, self-tests ---- */
+
+void mcpprobe_v2_clock(mcpprobe_core *c, int mode, int l2_on, int core2_claimed)
+{
+	mcpprobe_counters_v2 *v;
+	if (!c->ok) {
+		return;
+	}
+	v = v2(c);
+	__atomic_store_n(&v->clock_mode, (uint8_t)(mode != 0), __ATOMIC_RELAXED);
+	__atomic_store_n(&v->l2_on, (uint8_t)(l2_on != 0), __ATOMIC_RELAXED);
+	__atomic_store_n(&v->core2_claimed, (uint8_t)(core2_claimed != 0), __ATOMIC_RELAXED);
+	mark(c, MCPPROBE_V2_G_CLOCK);
+}
+
+void mcpprobe_v2_step(mcpprobe_core *c, const char *name)
+{
+	mcpprobe_counters_v2 *v;
+	char buf[MCPPROBE_V2_STEP_NAME];
+	size_t i;
+	if (!c->ok || name == NULL) {
+		return;
+	}
+	v = v2(c);
+	memset(buf, 0, sizeof buf);
+	for (i = 0; i < MCPPROBE_V2_STEP_NAME - 1u && name[i] != '\0'; i++) {
+		buf[i] = (name[i] >= 0x20 && name[i] < 0x7F) ? name[i] : '?';
+	}
+	for (i = 0; i < MCPPROBE_V2_STEP_NAME; i++) {
+		__atomic_store_n((uint8_t *)&v->step_name[i], (uint8_t)buf[i], __ATOMIC_RELAXED);
+	}
+	__atomic_fetch_add(&v->step_seq, 1u, __ATOMIC_RELEASE);
+	mark(c, MCPPROBE_V2_G_STEPS);
+}
+
+void mcpprobe_v2_selftest(mcpprobe_core *c, int i, int ok)
+{
+	if (!c->ok || i < 0 || i >= (int)MCPPROBE_V2_SELFTESTS) {
+		return;
+	}
+	__atomic_store_n(&v2(c)->selftest[i], (uint8_t)(ok ? 1 : 2), __ATOMIC_RELAXED);
+	mark(c, MCPPROBE_V2_G_SELFTEST);
+}
+
+void mcpprobe_v2_reset(mcpprobe_core *c)
+{
+	if (c->ok) {
+		__atomic_store_n(&v2(c)->ndsp_peak_max, (uint16_t)0, __ATOMIC_RELAXED);
+	}
+}

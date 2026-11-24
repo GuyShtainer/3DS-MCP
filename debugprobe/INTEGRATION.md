@@ -111,6 +111,26 @@ and about 2 KB of state: about 340 KB with the default frame, about 60 KB with `
 compile-time macros, see `include/mcpprobe_cfg.h` (poll 250 ms, chunk 16 KiB, priority +4, pub 2 s, jump 1 s...). The
 values you built with are in the mailbox header, so the server never assumes them.
 
+## 5a. The v2 counters (ABI 1.1)
+
+All of this is MCPPROBE-only (the macros and wrappers vanish from a release build) and each group stays absent until
+something fills it.
+
+- **Idle**: `mcpprobe_init` starts one lowest-priority idle thread per core (0, 1, and 2 when claimed; never 3), on by
+  default (`MCPPROBE_IDLE 0` removes them). `mcpprobe_idle_start()` / `mcpprobe_idle_stop()` or the server's `idle` request
+  zero and run the counting. The threads cost a little CPU on cores that have none to spare, so a timed step stops them.
+- **Clock, steps, self-tests**: `mcpprobe_set_clock(mode, l2_on, core2_claimed)` after the app sets its speed (libctru has no
+  getter, so this is the app's own record), `mcpprobe_step("name")` at a stage change, `mcpprobe_selftest(i, ok)`.
+- **Memory**: read automatically every `MCPPROBE_MEM_EVERY` (30) frames from `mcpprobe_frame_end` (region free, linear,
+  VRAM, heap high water). Not every frame: `mallinfo` takes the malloc lock.
+- **Sound** (opt in): call `mcpprobe_ndsp_queue(chn, &wavebuf)` in place of `ndspChnWaveBufAdd`; `mcpprobe_ndsp_peak(samples,
+  n)` with a block of PCM16 gives the peak level. A buffer is "late" when it is queued onto a channel that had run dry,
+  and "dry" is counted once per gap, from the buffers' status at each frame end.
+- **GPU** (opt in): call `mcpprobe_c3d_frame_end(flags)` in place of `C3D_FrameEnd(flags)`; it records
+  `C3D_GetProcessingTime` and counts a hang when the call does not return in `MCPPROBE_GPU_HANG_MS` (500). citro3d is
+  referenced weakly, so an app without it still links (and the GPU group stays absent). For other waits wrap them in
+  `mcpprobe_gpu_guard_begin()` / `mcpprobe_gpu_guard_end()`.
+
 ## 6. Things to know
 
 - **The probe writes only inside** `sdmc:/3ds-mcp/probe/<proc8>/` (creating `/3ds-mcp`, `/3ds-mcp/probe` and the folder

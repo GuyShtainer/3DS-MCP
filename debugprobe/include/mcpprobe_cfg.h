@@ -32,10 +32,35 @@
 #ifndef MCPPROBE_CHUNK_MS_MAX
 #define MCPPROBE_CHUNK_MS_MAX 1000 /* join timeout of mcpprobe_exit = this + poll_ms */
 #endif
+/* ABI 1.1 (helper v2 counters). */
+#ifndef MCPPROBE_IDLE
+#define MCPPROBE_IDLE 1 /* 1 = mcpprobe_start() starts the idle threads (cores 0 and 1; core 2 when claimed); 0 = none */
+#endif
+#ifndef MCPPROBE_IDLE_STACK_BYTES
+#define MCPPROBE_IDLE_STACK_BYTES 2048
+#endif
+#ifndef MCPPROBE_IDLE_GAP_TICKS
+#define MCPPROBE_IDLE_GAP_TICKS 13400 /* a longer gap between two tick reads (about 50 us) means the thread was preempted */
+#endif
+#ifndef MCPPROBE_GPU_HANG_MS
+#define MCPPROBE_GPU_HANG_MS 500 /* a guarded GPU call that has not returned in this long counts as a hang */
+#endif
+#ifndef MCPPROBE_MEM_EVERY
+#define MCPPROBE_MEM_EVERY 30 /* the memory reads (three svcGetSystemInfo and one mallinfo) run every this many frame ends */
+#endif
 #ifndef MCPPROBE_STACK_BYTES
 #define MCPPROBE_STACK_BYTES 16384
 #endif
 
+#if MCPPROBE_IDLE != 0 && MCPPROBE_IDLE != 1
+#error "MCPPROBE_IDLE must be 0 or 1"
+#endif
+#if MCPPROBE_GPU_HANG_MS < 50 || MCPPROBE_GPU_HANG_MS > 60000
+#error "MCPPROBE_GPU_HANG_MS must be 50-60000"
+#endif
+#if MCPPROBE_MEM_EVERY < 1 || MCPPROBE_MEM_EVERY > 3600
+#error "MCPPROBE_MEM_EVERY must be 1-3600"
+#endif
 #if MCPPROBE_POLL_MS < 100 || MCPPROBE_POLL_MS > 2000
 #error "MCPPROBE_POLL_MS must be 100-2000"
 #endif

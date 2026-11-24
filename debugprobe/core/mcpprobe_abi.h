@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define MCPPROBE_ABI_MAJOR 1
-#define MCPPROBE_ABI_MINOR 0
+#define MCPPROBE_ABI_MINOR 1 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a) in the counters' reserved space */
 
 /* 4.2 header state bits */
 #define MCPPROBE_ST_READY         (1u << 0)
@@ -21,7 +21,8 @@
 #define MCPPROBE_ST_SUSPENDED     (1u << 6)
 
 /* 4.7 commands */
-enum { MCPPROBE_CMD_HELLO = 0, MCPPROBE_CMD_STATE = 1, MCPPROBE_CMD_FRAME = 2, MCPPROBE_CMD_HUSH = 3, MCPPROBE_CMD_RESET = 4 };
+enum { MCPPROBE_CMD_HELLO = 0, MCPPROBE_CMD_STATE = 1, MCPPROBE_CMD_FRAME = 2, MCPPROBE_CMD_HUSH = 3, MCPPROBE_CMD_RESET = 4,
+       MCPPROBE_CMD_IDLE = 5 /* ABI 1.1: arg 0 stop, 1 start the idle threads' counting */ };
 /* 4.8 results */
 enum {
 	MCPPROBE_RES_OK = 0,
@@ -91,6 +92,37 @@ typedef struct {
 	uint32_t count;
 	uint32_t max_us;
 } mcpprobe_span_slot;
+/* ABI 1.1 (minor 1): the v2 block, at 0x440 of the counters, inside what 1.0 reserved (zero there). A group's fields are
+   meaningful only when its bit of v2_present is set. */
+#define MCPPROBE_V2_G_IDLE     (1u << 0)
+#define MCPPROBE_V2_G_MEM      (1u << 1)
+#define MCPPROBE_V2_G_SOUND    (1u << 2)
+#define MCPPROBE_V2_G_GPU      (1u << 3)
+#define MCPPROBE_V2_G_CLOCK    (1u << 4)
+#define MCPPROBE_V2_G_STEPS    (1u << 5)
+#define MCPPROBE_V2_G_SELFTEST (1u << 6)
+#define MCPPROBE_V2_STEP_NAME  32u
+#define MCPPROBE_V2_SELFTESTS  32u
+typedef struct {
+	uint32_t v2_present;            /* 0x440 one bit per group above */
+	uint32_t pad0;                  /* 0x444 */
+	uint64_t idle_ticks[4];         /* 0x448 per core: the idle thread's run time in system ticks; 0 when that core has none */
+	uint64_t idle_since_ticks;      /* 0x468 system tick when the idle counting started (a start resets idle_ticks) */
+	uint32_t mem_free[3];           /* 0x470 application, system, base regions (osGetMemRegionFree) */
+	uint32_t linear_free;           /* 0x47C linearSpaceFree */
+	uint32_t heap_high_water;       /* 0x480 the most mallinfo().uordblks seen at a frame end */
+	uint32_t ndsp_queued, ndsp_late, ndsp_dry; /* 0x484 */
+	uint16_t ndsp_peak_last, ndsp_peak_max;    /* 0x490 */
+	uint32_t gpu_us_last, gpu_us_max;          /* 0x494 */
+	uint32_t vram_free;             /* 0x49C vramSpaceFree (group memory) */
+	uint32_t gpu_hang_count, gpu_hang_frame;   /* 0x4A0 */
+	uint8_t clock_mode, l2_on, core2_claimed, pad1; /* 0x4A8 clock_mode 0 = 268 MHz, 1 = 804 MHz */
+	uint32_t step_seq;              /* 0x4AC bumped by each mcpprobe_step */
+	char step_name[MCPPROBE_V2_STEP_NAME];       /* 0x4B0 */
+	uint8_t selftest[MCPPROBE_V2_SELFTESTS];     /* 0x4D0 0 none, 1 pass, 2 fail */
+	uint8_t reserved[0x800 - 0x4F0]; /* 0x4F0 */
+} mcpprobe_counters_v2;
+
 typedef struct {
 	uint32_t n_counters, n_spans;   /* 0x000 */
 	uint64_t frames;                /* 0x008 */
@@ -101,7 +133,7 @@ typedef struct {
 	uint8_t pad0[0x40 - 0x38];
 	mcpprobe_counter_slot counters[MCPPROBE_MAX_COUNTERS]; /* 0x040 */
 	mcpprobe_span_slot spans[MCPPROBE_MAX_SPANS];          /* 0x340 */
-	uint8_t reserved[0x800 - 0x440];
+	mcpprobe_counters_v2 v2;                               /* 0x440 (ABI 1.1; reserved, zero, in 1.0) */
 } mcpprobe_counters;
 
 /* 4.4 the pub snapshot, 0x920 bytes */
@@ -178,6 +210,8 @@ _Static_assert(offsetof(mcpprobe_counters, max_epoch) == 0x018, "counters off");
 _Static_assert(offsetof(mcpprobe_counters, hist) == 0x01C, "counters off");
 _Static_assert(offsetof(mcpprobe_counters, counters) == 0x040, "counters off");
 _Static_assert(offsetof(mcpprobe_counters, spans) == 0x340, "counters off");
+_Static_assert(offsetof(mcpprobe_counters, v2) == 0x440, "counters off");
+_Static_assert(sizeof(mcpprobe_counters_v2) == 0x800 - 0x440, "v2 block fills the reserved space");
 /* every u64 offset is 0 mod 8 (review 2 m8) */
 _Static_assert(offsetof(mcpprobe_counters, frames) % 8 == 0, "u64 alignment");
 _Static_assert((offsetof(mcpprobe_counters, counters) + offsetof(mcpprobe_counter_slot, value)) % 8 == 0, "u64 alignment");

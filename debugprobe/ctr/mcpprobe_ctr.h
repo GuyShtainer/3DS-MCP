@@ -15,4 +15,14 @@ int mcpprobe_ctr_fs_open(void);   /* 0 ok */
 void mcpprobe_ctr_fs_close(void);
 void mcpprobe_ctr_fs_fill(mcpprobe_plat *p);
 
+/* mcpprobe_ctr.c: the core, for the v2 layer */
+mcpprobe_core *mcpprobe_ctr_core(void);
+
+/* mcpprobe_v2_ctr.c (ABI 1.1): called from mcpprobe_ctr.c at init, start, frame end, exit, and once per probe-thread loop */
+void mcpprobe_v2_ctr_init(void);
+void mcpprobe_v2_ctr_start(void);
+void mcpprobe_v2_ctr_frame_end(void);
+void mcpprobe_v2_ctr_exit(void);
+void mcpprobe_v2_ctr_watch(void);
+
 #endif

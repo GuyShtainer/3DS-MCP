@@ -8,6 +8,7 @@ void run_ring(void);
 void run_frame(void);
 void run_freeze(void);
 void run_fuzz(void);
+void run_v2(void);
 
 int main(void)
 {
@@ -18,6 +19,7 @@ int main(void)
 	run_frame();
 	run_freeze();
 	run_fuzz();
+	run_v2();
 	printf("\n%d checks, %d failures\n", g_checks, g_fails);
 	return g_fails == 0 ? 0 : 1;
 }
