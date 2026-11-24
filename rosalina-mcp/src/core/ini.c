@@ -5,6 +5,8 @@
 
 #include <string.h>
 
+#include "numtext.h"
+
 void ini_defaults(McpIni *c)
 {
     if (c == NULL) {
@@ -39,39 +41,11 @@ void ini_deny_all(McpIni *c)
 
 static int parse_dec(const uint8_t *s, size_t n, uint32_t lo, uint32_t hi, uint32_t *out)
 {
-    uint64_t v = 0;
-    if (n == 0u || n > 10u || (n > 1u && s[0] == (uint8_t)'0')) {
-        return -1;
-    }
-    for (size_t i = 0; i < n; i++) { /* bounded by n <= 10 */
-        if (s[i] < (uint8_t)'0' || s[i] > (uint8_t)'9') {
-            return -1;
-        }
-        v = v * 10u + (uint64_t)(s[i] - (uint8_t)'0');
-    }
-    if (v < lo || v > hi) {
+    uint64_t v;
+    if (nt_scan_dec(s, n, 10u, hi, &v) != (int)n || v < lo) { /* the whole field is the number */
         return -1;
     }
     *out = (uint32_t)v;
-    return 0;
-}
-
-static int parse_hex16(const uint8_t *s, uint64_t *out)
-{
-    uint64_t v = 0;
-    for (unsigned i = 0; i < 16u; i++) {
-        uint8_t c = s[i];
-        unsigned d;
-        if (c >= (uint8_t)'0' && c <= (uint8_t)'9') {
-            d = (unsigned)(c - (uint8_t)'0');
-        } else if (c >= (uint8_t)'a' && c <= (uint8_t)'f') {
-            d = 10u + (unsigned)(c - (uint8_t)'a');
-        } else {
-            return -1;
-        }
-        v = (v << 4) | d;
-    }
-    *out = v;
     return 0;
 }
 
@@ -84,7 +58,7 @@ static int parse_protect(const uint8_t *s, size_t n, McpIni *c)
     }
     for (;;) { /* bounded: at advances by 17 each pass and the count is capped */
         uint64_t id;
-        if (c->protect_count >= INI_MAX_PROTECT || n - at < 16u || parse_hex16(s + at, &id) != 0) {
+        if (c->protect_count >= INI_MAX_PROTECT || n - at < 16u || nt_scan_hex16(s + at, &id) != 0) {
             return -1;
         }
         for (unsigned i = 0; i < c->protect_count; i++) {
@@ -320,9 +294,8 @@ typedef struct {
     int bad;
 } Out;
 
-static void put_str(Out *o, const char *s)
+static void put_mem(Out *o, const char *s, size_t n)
 {
-    size_t n = strlen(s);
     if (o->bad || n > o->cap - o->at) {
         o->bad = 1;
         return;
@@ -331,33 +304,22 @@ static void put_str(Out *o, const char *s)
     o->at += n;
 }
 
+static void put_str(Out *o, const char *s)
+{
+    put_mem(o, s, strlen(s));
+}
+
 static void put_dec(Out *o, uint32_t v)
 {
-    char tmp[11];
-    size_t n = 0;
-    do { /* bounded: at most 10 digits */
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v != 0u);
-    if (o->bad || n > o->cap - o->at) {
-        o->bad = 1;
-        return;
-    }
-    while (n > 0u) {
-        o->buf[o->at++] = tmp[--n];
-    }
+    char t[20];
+    put_mem(o, t, nt_dec(t, v));
 }
 
 static void put_hex16(Out *o, uint64_t v)
 {
-    static const char digits[] = "0123456789abcdef";
-    if (o->bad || 16u > o->cap - o->at) {
-        o->bad = 1;
-        return;
-    }
-    for (unsigned i = 0; i < 16u; i++) {
-        o->buf[o->at++] = digits[(v >> (60u - 4u * i)) & 15u];
-    }
+    char t[16];
+    nt_hex_fixed(t, v, 16u);
+    put_mem(o, t, 16u);
 }
 
 int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
