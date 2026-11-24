@@ -112,6 +112,8 @@ class FakeRspStub:
         self.foreign_watch = False  # a developer's own debugger holds the slots: every Z2-Z4 answers -EBUSY
         self.text_blocks: dict[int, bytes] = {}  # the app's code, served by ``m`` before ``memory`` (K6: n3ds_break reads the original bytes)
         self.pc: int | None = None  # where the app is stopped (set by push_break / push_fault); ``c`` re-hits a set Z0 there, as Luma does
+        self.resumed = False  # a ``c`` was handled since the last pushed stop (what a stop pushed on the app's own timeline needs first)
+        self.hold_c: anyio.Event | None = None  # when set, a ``c`` is handled only after this event (a slow Luma: the ack is out, the run is not)
         self.run_path: list[int | str] | None = None  # scripted run: addresses the PC walks on ``c``; "fault" ends it with a fault stop
         self.refuse_z_at: set[int] = set()  # a ``z0`` at these addresses answers E01 and keeps the point (a cleanup that fails)
         self.c_replies: list[bytes] = []  # answers to the next ``c`` packets, in order (an E01, another thread's stop ...); then the model
@@ -257,6 +259,7 @@ class FakeRspStub:
                     buf = buf[1:]
                     self.received_heads.append("\x03")
                     self.event("interrupt")
+                    self.resumed = False  # the app is halted until the client's next c
                     held_pid = held.pid if held is not None else 1
                     if self.interrupt_delay_s:
                         await anyio.sleep(self.interrupt_delay_s)
@@ -344,7 +347,10 @@ class FakeRspStub:
             self.event("attach")
             return (self.vrun_reply if self.vrun_reply is not None else b"T05thread:p%x.%x;" % (target.pid, target.pid)), target
         if payload == b"c":
+            if self.hold_c is not None:
+                await self.hold_c.wait()
             self.event("continue")
+            self.resumed = True
             return self._continue(held), held
         if payload == b"D" or payload.startswith(b"D;"):
             if id(stream) in self._multiprocess:  # debug.c:155-165
@@ -463,8 +469,15 @@ class FakeRspStub:
         regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(address)};19:{word(cpsr)};"
         return f"T05thread:p{pid:x}.{tid or pid:x};core:0;swbreak:;{regs}".encode()
 
-    async def push_break(self, address: int, *, pid: int = 0, sp: int = 0x200000, cpsr: int = 0x60000010) -> None:
-        """Send a breakpoint stop at ``address`` and note it as the app's PC."""
+    async def push_break(self, address: int, *, pid: int = 0, sp: int = 0x200000, cpsr: int = 0x60000010, after_resume: bool = False) -> None:
+        """Send a breakpoint stop at ``address`` and note it as the app's PC. ``after_resume``: first wait until the stub has handled a ``c``
+        since the last pushed stop, as the real app can only stop after the ``c`` that ran it (a ``c`` handled after this stop's PC was
+        noted would re-hit it and send a second stop: the K6 flake)."""
+        if after_resume:
+            with anyio.fail_after(3):
+                while not self.resumed:
+                    await anyio.sleep(0)
+        self.resumed = False
         self.pc = address
         await self._streams[-1].send(frame(self.break_reply(address, pid=pid, sp=sp, cpsr=cpsr)))
 
