@@ -69,6 +69,7 @@ from threeds_mcp.link.client import default_link_target
 from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.screens.audio import build_audio_tools
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
@@ -366,6 +367,7 @@ def build_wiring(
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
         *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
+        *build_audio_tools(console),  # K14: no production ndsp reader yet (dry_reader=None)
         *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
@@ -404,7 +406,7 @@ def _hang_deps(service: ProbeService, screens: Screens, shot_noise: Callable[[],
             raise SourceFailed(reason, f"the screenshot for the hang check failed: {got.status} {got.note}".strip())  # N2: n3ds_screen's own mapping
         return got.images["top"]
 
-    return HangDeps(counters=counters, shot=shot, noise=shot_noise)
+    return HangDeps(counters=counters, shot=shot, noise=shot_noise, shot_deadline_s=lambda: screens.shot_budget().deadline_s)
 
 
 def _console_host() -> str | None:

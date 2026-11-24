@@ -53,6 +53,11 @@ class StockFiles:
         return data if count is None else data[offset:offset + count]
 
 
+# The rig's clock runs 200x fast (SCALE), so a budget of 10 clock-seconds is 50 ms of real time: a loaded machine
+# lost the write's connect or its proof inside that (flaked 1 in ~6). 600 clock-seconds is 3 s real.
+OPEN_BUDGET_S = 600.0
+
+
 class Rig:
     def __init__(self, fake, *, detection=True):
         self.fake = fake()
@@ -77,7 +82,7 @@ class Rig:
 
     def peek(self, console_path: str):
         # the fake serves one connection at a time: look through the link the files object keeps
-        lk = self.files._open(10.0)  # noqa: SLF001
+        lk = self.files._open(OPEN_BUDGET_S)  # noqa: SLF001
         return self.files._retrying(lk, lambda: FsOps(lk).get(console_path, 1 << 20))  # noqa: SLF001
 
     def close(self):
@@ -183,7 +188,7 @@ async def test_the_same_answers_on_both_routes(rig, route):
     r = rig(detection=route == "link")
     path_in_console = RSP[5:]
     if route == "link":
-        assert FsOps(r.files._open(10.0)).write(path_in_console, bytes(range(200))).kind is link.ResultKind.OK  # noqa: SLF001
+        assert FsOps(r.files._open(OPEN_BUDGET_S)).write(path_in_console, bytes(range(200))).kind is link.ResultKind.OK  # noqa: SLF001
     else:
         r.stock.files[RSP] = bytes(range(200))
     assert await r.files.exists(FOLDER) is True
@@ -323,7 +328,7 @@ def _transport_rig(r: Rig, route: str):  # noqa: ANN001, ANN202
     def names() -> list[str]:
         if route == "stock":
             return [p.rsplit("/", 1)[1] for p in r.stock.files if p.startswith(FOLDER + "/")]
-        lk = r.files._open(10.0)  # noqa: SLF001
+        lk = r.files._open(OPEN_BUDGET_S)  # noqa: SLF001
         return [e.name for e in FsOps(lk).list(f"/3ds-mcp/probe/{PROC}").value]
 
     def app() -> None:  # the app: a marker for seq 1 is there and no answer yet: write the hello answer
@@ -334,7 +339,7 @@ def _transport_rig(r: Rig, route: str):  # noqa: ANN001, ANN202
         if route == "stock":
             r.stock.files[f"{FOLDER}/{rsp}"] = data
         else:
-            assert FsOps(r.files._open(10.0)).write(f"/3ds-mcp/probe/{PROC}/{rsp}", data).kind is link.ResultKind.OK  # noqa: SLF001
+            assert FsOps(r.files._open(OPEN_BUDGET_S)).write(f"/3ds-mcp/probe/{PROC}/{rsp}", data).kind is link.ResultKind.OK  # noqa: SLF001
         answered.append(rsp)
 
     transport = FilesTransport(r.files, PCal({"probe_put_s": 30.0}), AppTime(app), session=session)

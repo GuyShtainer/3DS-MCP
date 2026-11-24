@@ -19,7 +19,7 @@ import anyio
 
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.catch import CATCH_DEFAULT
-from threeds_mcp.gdb.hang import BUDGET_EXTRA_S, SECONDS_MAX, SECONDS_MIN, SNAPSHOT_RESERVE_S, SOURCES, HangDeps, SourceFailed, SourceUnavailable, format_report, save_report, thread_report, watch
+from threeds_mcp.gdb.hang import BUDGET_EXTRA_S, SECONDS_MAX, SECONDS_MIN, SHOT_SOURCES, SNAPSHOT_RESERVE_S, SOURCES, HangDeps, SourceFailed, SourceUnavailable, format_report, save_report, thread_report, watch
 from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, GdbClient, GdbError, HaltExpired
 from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
@@ -388,7 +388,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
     def hang_budget(args: Mapping[str, Any]) -> ToolBudget:
         seconds = args.get("seconds", 10)
-        return ToolBudget.of((seconds if isinstance(seconds, int) and SECONDS_MIN <= seconds <= SECONDS_MAX else SECONDS_MAX) + BUDGET_EXTRA_S)
+        shots = 2 * hang.shot_deadline_s() if hang is not None and args.get("source", "auto") in SHOT_SOURCES else 0.0  # two shots may be taken
+        return ToolBudget.of((seconds if isinstance(seconds, int) and SECONDS_MIN <= seconds <= SECONDS_MAX else SECONDS_MAX) + BUDGET_EXTRA_S + shots)
 
     async def n3ds_hang_check(session: GateSession, seconds: int = 10, source: str = "auto") -> ToolResult:
         """Is the caught app hung? Watches it for `seconds` (2 to 120): the probe's frame counter (and the helper's GPU-hang marker) when the app
@@ -428,6 +429,9 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if verdict.alive:
                 extra = {} if verdict.stalls is None else {"gpu_stalls": verdict.stalls}
                 return ok(safe_lines([verdict.text, *verdict.notes]), tags=[Tag.CATCH_ON.value], hung=False, source=verdict.source, **extra)
+            # N-4: like the B2 branch below, this may latch a second time (conservative, accepted); report_loss knows those cases
+            if live.ended is not None and live.ended.why.startswith("lost"):  # N-c: a loss during the watch is UNKNOWN as one after the snapshot
+                raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the check ran ({live.ended.why})")
             if live.ended is not None or live.state == "stopped":  # the app crashed or ended while we watched: that stop is the news
                 raise Refused(Reason.CATCH_STOPPED, f"{live.name} {'ended' if live.ended is not None else 'stopped'} while the check ran ({live.ended.why if live.ended is not None else live.kind or 'a stop'}): read it with n3ds_catch_log")  # N4
             hushed()
@@ -435,11 +439,12 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if left is not None and left() < SNAPSHOT_RESERVE_S:  # B1: nothing is sent unless the reads and the continue fit in what is left
                 return failed(Reason.DEADLINE, f"the watch used the budget: under {SNAPSHOT_RESERVE_S:.0f} s are left to read the threads, so the app was not interrupted; ask again")
             taken = await live.snapshot_interrupted()
+            # N-4: may latch a second time or after the resume proof showed the app moved (conservative, accepted)
             if live.ended is not None:  # B2: a session lost (or ended) mid-snapshot is never an OK "hung"
                 if live.ended.why.startswith("lost"):
                     raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the threads were read ({live.ended.why})")
                 raise Refused(Reason.CATCH_STOPPED, f"{live.name} ended while the threads were read ({live.ended.why})")
-            if taken is None:
+            if taken is None or live.state == "stopped":  # N-a: a stop seen while the threads were read is never an OK "hung"
                 raise Refused(Reason.CATCH_STOPPED, f"{live.name} stopped on {live.kind} while the check ran: read it with n3ds_catch_log")
             stop, threads = taken
             rows = thread_report(stop, threads, live.hook_frames)

@@ -78,6 +78,7 @@ class FakeRspStub:
         self.processes = [StubProcess(11, "menu"), StubProcess(42, app_name)]
         self.memory: dict[int, bytes] = {}
         self.stall_m = False
+        self.interrupt_delay_s = 0.0  # seconds before the stop reply to a bare \x03 (a slow Luma)
         self.hg_reply: bytes | None = None  # the answer to Hg/Hc (None: OK)
         self.short_reads = False  # a read that runs past the end of its memory block answers the bytes that exist (Luma mem.c:166-187)
         self.stall_m_times = 0  # stall only the next N ``m`` requests (then answer normally)
@@ -244,6 +245,8 @@ class FakeRspStub:
                     self.received_heads.append("\x03")
                     self.event("interrupt")
                     held_pid = held.pid if held is not None else 1
+                    if self.interrupt_delay_s:
+                        await anyio.sleep(self.interrupt_delay_s)
                     await stream.send(frame(self.interrupt_reply or b"T02thread:p%x.%x;" % (held_pid, held_pid)))
                     continue
                 if buf[:1] == b"+":  # net.c:194-213
