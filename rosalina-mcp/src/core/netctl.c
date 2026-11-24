@@ -5,7 +5,7 @@
 
 #include <stddef.h>
 
-#define KNOWN (NCR_RELEASE | NCR_SLEEP | NCR_STOP)
+#define KNOWN (NCR_RELEASE | NCR_SLEEP | NCR_STOP | NCR_RADIO)
 
 static int due(uint32_t now_ms, uint32_t at_ms)
 {
