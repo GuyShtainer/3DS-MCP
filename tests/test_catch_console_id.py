@@ -71,3 +71,21 @@ async def test_any_guard_exception_falls_back_to_pending_then_memory(isolated_en
     h.rig.guard.latch_pending = pending_boom  # type: ignore[method-assign]
     await h.gate.latch_from_task("n1", "catch_lost", "y")
     assert h.gate.memory_latch == "catch_lost: y"
+
+
+async def test_wiring_latch_passes_the_sessions_console_id(isolated_env, tmp_path):
+    """N1: the catch deps' latch hands the session's own console id on (the one-slot gate refuses ``n2``); it used to substitute the gate's."""
+    from tests.catch_support import catch_client
+    from threeds_mcp.server.linkwatch import LinkWatch
+    from threeds_mcp.server.wiring import Wiring
+
+    h = build()
+    async with catch_client(tmp_path) as rig:
+        wiring = Wiring(console=None, link=LinkWatch())  # type: ignore[arg-type]
+        wiring.client = rig.g.client
+        wiring._configure_catch(h.gate)  # noqa: SLF001
+        deps = rig.g.client._catch_deps  # noqa: SLF001
+        await deps.latch("n1", Reason.CATCH_LOST, "x")
+        assert h.rig.guard.latch_ids == ["n1"]
+        with pytest.raises(ValueError):
+            await deps.latch("n2", Reason.CATCH_LOST, "x")

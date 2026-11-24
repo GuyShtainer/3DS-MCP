@@ -116,7 +116,7 @@ class Wiring:
         def hooks(session: Any) -> list[Callable[[], None]]:
             return [watch.subscribe(session.on_link_lost)]
 
-        client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(gate.console_id, reason, text),
+        client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(_cid, reason, text),
                                          console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks,
                                          record_dir=gate.directory))  # fmt: skip
         gate.set_catch_probe(lambda: (live := client.catch_session) is not None and live.ended is None)  # R1.5: the lock is kept while a session is live
