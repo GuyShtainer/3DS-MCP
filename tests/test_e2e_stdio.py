@@ -22,7 +22,7 @@ OWN = "sdmc:/3ds-mcp/testapp/e2e.txt"
 SCREEN_TOOLS = {"n3ds_screenshot", "n3ds_template_save", "n3ds_wait_for", "n3ds_wait_for_change"}
 LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", "n3ds_net_release",
               "n3ds_screen", "n3ds_stream_start", "n3ds_stream_stop", "n3ds_watch", "n3ds_record", "n3ds_mkdir", "n3ds_rename",
-              "n3ds_hash", "n3ds_crash_list", "n3ds_crash_get", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
+              "n3ds_hash", "n3ds_crash_list", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
               "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete",
               "n3ds_3dsx_run"}  # n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py
 LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff"}  # not gated: no transcript line

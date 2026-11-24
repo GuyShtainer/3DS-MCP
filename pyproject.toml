@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [{ name = "Guy Shtainer", email = "293649481+GuyShtainer@users.noreply.github.com" }]
-dependencies = ["mcp==2.3.*"]
+dependencies = ["mcp==2.3.*", "pyelftools==0.32"]
 
 [project.scripts]
 3ds-mcp = "threeds_mcp.cli:main"

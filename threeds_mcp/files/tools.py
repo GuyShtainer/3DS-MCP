@@ -8,8 +8,11 @@ the gate turns those into REFUSED and UNKNOWN (and latches).
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import re
 import shutil
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
@@ -17,6 +20,11 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.config import state_dir
+from threeds_mcp.files import errfcheck
+from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
+from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
+from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.files.paths import basename, is_under, key
@@ -24,9 +32,16 @@ from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_al
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
 from threeds_mcp.files.vfile import tail_status
+from threeds_mcp.gdb.symbolize import Symbolizer
+from threeds_mcp.input._rules import hold_cap_ms
+from threeds_mcp.input.tools import MAX_GAP_MS, press_steps
 from threeds_mcp.server.deadlines import SAVE_COPY_MAX_DEADLINE_S, ToolBudget, transfer_budget
 from threeds_mcp.link import client as link
+from threeds_mcp.link import frames
 from threeds_mcp.link.fsops import FsOps
+from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
+from threeds_mcp.screens.image import ImageError, encode_png
+from threeds_mcp.screens.templates import TemplateError, TemplateStore
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner, render
@@ -117,6 +132,7 @@ class LinkFiles:
         self.runner = runner
         # The Mac's first wall (PLAN 6.3): the same Policy the stock route uses, built WITHOUT grants (they widen the link wall only).
         self.policy = policy or Policy(lambda: [], lambda: [], lambda: [])
+        self.errdisp_size: int | None = None  # the file's length at the last errf check (its mtime is always 0, so growth is the "newer")
 
     @staticmethod
     def path(text: str) -> str:
@@ -128,8 +144,8 @@ class LinkFiles:
         canon = f"sdmc:{path}"
         policy_ok = {"stat": self.policy.can_stat, "read": self.policy.can_read, "list": self.policy.can_list}[kind](canon)
         dumps = is_under(key(canon), key(DUMPS_DIR))
-        if wall_allows("read", path) and (policy_ok or dumps):
-            return None
+        if wall_allows("read", path) and (policy_ok or dumps or (kind in ("stat", "read") and path.casefold() == errfcheck.ERRDISP_PATH)):
+            return None  # the one extra file (KIT-PLAN K2): Rosalina's error log, exactly this name, never the folder or /luma/errdisp2.txt
         return link._refused("path_policy", f"the link reads only the policy read list and /luma/dumps; {path} is outside it")
 
     def mac_refusal(self, op: str, path: str, path2: str | None) -> link.Settled | None:
@@ -180,8 +196,21 @@ class LinkFiles:
                                      margin_s=FILE_MARGIN_S, effect=f"{what} may be under way on the console")
 
 
-def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolSpec]:
-    """The link-only file tools: mkdir, rename, hash, crash_list, crash_get."""
+ERRF_BUDGET = ToolBudget.of(180.0)  # a shot, the press and its 5 s wait, then a forced reboot (up to 120 s) and a read
+
+
+def _stamp(console: Console) -> str:
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(console.clock.wall()))
+
+
+def build_link_file_tools(
+    link_files: LinkFiles, console: Console, *, crash_symbols: Callable[[str], Any] | None = None,
+    cache_dir: Callable[[], Path] | None = None, templates_dir: Callable[[], Path] | None = None,
+) -> list[ToolSpec]:
+    """The link-only file tools: mkdir, rename, hash, crash_list, crash_get (with ``decode``) and errf_check.
+
+    ``crash_symbols(title_id)`` is ``ManifestRegistry.crash_symbols`` (None: no symbols, every decode says so). ``cache_dir``
+    is the symbolizer cache folder and ``templates_dir`` the template folder (default: the state dir's)."""
     runner = link_files.runner
 
     def folder_of() -> Path | None:
@@ -241,13 +270,16 @@ def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolS
 
         return await runner.run(session, "n3ds_crash_list", "crash list", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
 
-    async def n3ds_crash_get(session: GateSession, name: str, dir: str = "arm11") -> ToolResult:  # noqa: A002
+    async def n3ds_crash_get(session: GateSession, name: str, dir: str = "arm11", decode: bool = False) -> ToolResult:  # noqa: A002
         """Read one crash dump (a file name from n3ds_crash_list; dir is arm11 or arm9). Link only, read-only. The text is
-        kept in the run folder when a run is open."""
+        kept in the run folder when a run is open. decode=true reads the Luma dump into registers, the fault, the process and
+        up to 8 candidate frames (PC, LR and stack words that fall in the app's functions), with file and line when the app's
+        ELF is known; without a manifest or ELF it still gives the registers and says why there are no symbols."""
         if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name:
             return refused(Reason.BAD_ARGUMENT, "dir is arm11 or arm9 and name is a plain file name from n3ds_crash_list")
         target = f"/luma/dumps/{dir}/{name}"
         decision = await runner.decide("n3ds_crash_get", link_only=True)
+        got: dict[str, Any] = {}
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             return FsOps(lk).get(target, LINK_CAP_BYTES, budget_s)
@@ -262,14 +294,142 @@ def build_link_file_tools(link_files: LinkFiles, console: Console) -> list[ToolS
                 (folder / "files").mkdir(exist_ok=True)
                 saved = str(folder / "files" / f"crash-{dir}-{name}")
                 Path(saved).write_bytes(data)
+            got.update(data=data, saved=saved)
             return ok(f"read {len(data)} bytes from {target}", path=target, size=len(data), saved_to=saved or None, route="link", **_preview(data))
 
-        return await runner.run(session, "n3ds_crash_get", f"crash get {name}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+        result = await runner.run(session, "n3ds_crash_get", f"crash get {name}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+        if not decode or result.is_error or "data" not in got:
+            return result
+        try:
+            report = parse_luma_crash(got["data"])
+        except CrashUndecodable as exc:
+            where = f" The raw file is at {got['saved']}." if got["saved"] else ""
+            return failed(Reason.CRASH_UNDECODABLE, f"{target}: {exc}.{where}", path=target, saved_to=got["saved"] or None)
+        frames_found: list[Any] = []
+        note: str | None = None
+        symbols = crash_symbols(report.title_id) if crash_symbols is not None and report.title_id else None
+        if report.processor == 9:
+            note = "an ARM9 dump names no process"
+        elif report.title_id is None:
+            note = "the dump names no process"
+        elif symbols is None:
+            note = "no accepted manifest for this title"
+        elif symbols.expected_build_id is None:
+            note = "the manifest's build id is not known yet (no boot.txt was read for it)"
+        else:
+            where = cache_dir() if cache_dir is not None else state_dir() / "symcache"
+            try:
+                sym = await Symbolizer.load_async(symbols.read_elf, build_id_symbol=symbols.build_id_symbol,
+                                                  expected_build_id=symbols.expected_build_id, cache_dir=where)
+                frames_found = candidate_frames(report, sym)
+            except Refused as exc:
+                note = f"{exc.reason.value}: {exc.text}"  # the file was read: OK with the registers, never REFUSED
+        text = summary(report, frames_found, note)
+        body = report_data(report, frames_found, note)
+        if (folder := folder_of()) is not None:
+            try:
+                path = evidence_path(folder, "files", f"crash-{dir}-{name}.json")
+                path.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+                body["decoded_to"] = str(path)
+            except EvidenceRefused:
+                pass  # the run folder is in a git tree: nothing is saved there (R7)
+        kept = {k: v for k, v in result.data.items() if k not in ("preview", "preview_hex")}  # the decode replaces the raw preview
+        return dataclasses.replace(result, text=f"{text}\n{result.text}", data={**kept, **body})
+
+    async def n3ds_errf_check(session: GateSession) -> ToolResult:
+        """Look at the top screen for Rosalina's error screen (an "An error occurred" fatal err:f that the debugger never sees)
+        and recover. No screen: OK "no error screen". With the screen: press A when input is armed (up to 5 s for the log
+        to grow), force a reboot, then read /luma/errdisp.txt and say what it holds; the shot or the file is kept in the run
+        folder. Needs the saved template errdisp-top (saved once at the first hardware sitting)."""
+        try:
+            template = TemplateStore(templates_dir() if templates_dir else state_dir() / "templates").load(errfcheck.TEMPLATE_NAME)
+        except TemplateError as exc:
+            return refused(Reason.BAD_ARGUMENT, f"{exc}; save the errdisp-top template of the error screen first (n3ds_template_save)")
+        decision = await runner.decide("n3ds_errf_check", link_only=True)
+        seen: dict[str, Any] = {}
+
+        def look(lk: link.Link, budget_s: float) -> link.Settled:
+            shot = lk.read_only(frames.ROLE_CONTROL, lambda c: c.shot_exact(frames.SCREEN_TOP, deadline_s=max(min(budget_s, link.SHOT_DEADLINE_S), 0.5)))
+            if shot.kind is not link.ResultKind.OK:
+                return shot
+            pixels = shot.value.pixels.get("top")  # type: ignore[union-attr]
+            if pixels is None:
+                return link._failed("no_picture", "read_only", "the console sent no top picture")
+            try:
+                matched, score = errfcheck.screen_matches(pixels, template)
+            except (TemplateError, ImageError) as exc:
+                return link._failed("bad_picture", "read_only", f"the picture cannot be compared with the template: {exc}")
+            seen.update(matched=matched, score=score, pixels=pixels, armed=errfcheck.input_armed(lk.last_status),
+                        boot=errfcheck.read_boot_count(lk) if matched else None)  # the count before the press: a higher one after is the reboot
+            if not matched and link_files.errdisp_size is None and link_files.read_refusal("stat", errfcheck.ERRDISP_PATH) is None:
+                seen["size"] = errfcheck.file_size(FsOps(lk), 2.0)  # no screen: the log's length now is the baseline for the first hit
+            return shot
+
+        looked = await runner.run(session, "n3ds_errf_check", "errf check", look, decision=decision,
+                                  render_with=lambda s: render(s, "errf check") if s.kind is not link.ResultKind.OK else ok("looked"), margin_s=FILE_MARGIN_S)
+        if looked.is_error:
+            return looked
+        if not seen.get("matched"):
+            if seen.get("size") is not None and link_files.errdisp_size is None:
+                link_files.errdisp_size = seen["size"]
+            return ok("no error screen", score=round(seen["score"], 2), route="link")
+        pressed, press_note = False, ""
+        if seen["armed"]:
+            hold = min(hold_cap_ms(session.console.calibration), MAX_GAP_MS)
+            gap = min(int(session.console.calibration.param("press_gap_ms")), MAX_GAP_MS)
+            outcome = await session.play(press_steps(("A",), hold, gap))
+            pressed = bool(outcome.ok)
+            press_note = "" if pressed else f"; the A press failed ({outcome.error})"
+        held: dict[str, Any] = {}
+
+        def recover_call(lk: link.Link, budget_s: float) -> link.Settled:
+            rec = errfcheck.recover(lk, FsOps(lk), pressed=pressed, baseline=link_files.errdisp_size, budget_s=budget_s,
+                                    read_allowed=lambda p: link_files.read_refusal("read", p), boot_before=seen.get("boot"))
+            held["rec"] = rec
+            return rec.settled if rec.settled is not None else link.Settled(link.ResultKind.OK, "ok", "console_reply")
+
+        def finish(settled: link.Settled) -> ToolResult:
+            if settled.kind is not link.ResultKind.OK:
+                return render(settled, "errf check")
+            rec = held["rec"]
+            stamp = _stamp(console)
+            baseline = link_files.errdisp_size
+            fresh = rec.text is not None and (baseline is None or (rec.file_size or 0) > baseline)
+            folder = folder_of()
+            kept: str | None = None
+            if rec.file_size is not None:
+                link_files.errdisp_size = rec.file_size
+            if fresh and folder is not None:
+                try:
+                    path = evidence_path(folder, "crash", f"errdisp-{stamp}.txt")
+                    path.write_bytes(rec.text)  # type: ignore[arg-type]
+                    kept = str(path)
+                except EvidenceRefused:
+                    pass
+            shot_kept: str | None = None
+            if folder is not None:  # the picture of the error screen is kept on every match, not only when the log gave nothing new
+                try:
+                    path = evidence_path(folder, "shot", f"errf-{stamp}-top.png")
+                    path.write_bytes(encode_png(seen["pixels"]))
+                    shot_kept = str(path)
+                except (EvidenceRefused, ImageError):
+                    pass
+            if fresh:
+                entry = parse_errdisp(rec.text.decode("utf-8", "replace"))  # type: ignore[union-attr]
+                tail = "" if baseline is not None else " (no earlier check, so this entry may be an old one)"
+                return ok(f"error screen: {errfcheck.describe(entry)}; recovered by reboot{press_note}{tail}", route="link", saved_to=kept, shot_saved_to=shot_kept,
+                          error_type=entry.error_type, process=entry.process, title_id=entry.title_id, pc=entry.pc, pressed_a=pressed)
+            what = "no errdisp file" if rec.text is None else "no new errdisp entry"  # the file did not grow past the last check's length
+            return ok(f"error screen: {what}; recovered by reboot{press_note}", route="link", saved_to=shot_kept, shot_saved_to=shot_kept, pressed_a=pressed)
+
+        return await runner.run(session, "n3ds_errf_check", "errf check", recover_call, decision=decision, render_with=finish,
+                                margin_s=FILE_MARGIN_S, effect="errf check may be restarting the console")
 
     budgets = {"n3ds_mkdir": LINK_BUDGET, "n3ds_rename": LINK_BUDGET, "n3ds_hash": LINK_BUDGET,
-               "n3ds_crash_list": LINK_BUDGET, "n3ds_crash_get": transfer_budget()}
-    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__])
-            for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_crash_get)]
+               "n3ds_crash_list": LINK_BUDGET, "n3ds_crash_get": transfer_budget(), "n3ds_errf_check": ERRF_BUDGET}
+    kit_reasons = {"n3ds_crash_get": frozenset({Reason.CRASH_UNDECODABLE, Reason.ELF_MISMATCH, Reason.ELF_TOO_BIG})}
+    return [ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", budgets[fn.__name__], reasons=kit_reasons.get(fn.__name__, frozenset()))
+            for fn in (n3ds_mkdir, n3ds_rename, n3ds_hash, n3ds_crash_list, n3ds_crash_get, n3ds_errf_check)]
 
 
 def build_file_tools(
