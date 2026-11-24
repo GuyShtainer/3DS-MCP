@@ -814,3 +814,48 @@ def test_v2_idle_request_allows_only_0_and_1() -> None:
     rq.validate_request(rq.Request(cmd=rq.CMD_IDLE, arg=0, **base))
     with pytest.raises(ValueError):
         rq.validate_request(rq.Request(cmd=rq.CMD_IDLE, arg=2, **base))
+
+
+# --------------------------------------------------------------------------- K9a fix pass: S6 (production decode paths) and S2 (idle share)
+
+
+def _pub_at_minor(minor: int, block: bytes, uptime_ms: int = 1000) -> bytes:
+    hdr = bytearray(golden("header.hex"))
+    struct.pack_into("<H", hdr, 6, minor)
+    return abi.encode_pub(bytes(hdr), block, pub_done=2, pub_uptime_ms=uptime_ms)
+
+
+def test_parse_pub_passes_the_header_minor_to_the_counters_decode_s6() -> None:
+    """parse_pub must hand header.abi_minor on: a minor-1 pub shows the v2 block, a minor-0 pub of the same bytes does not."""
+    p1 = abi.parse_pub(_pub_at_minor(1, _v2_block()))
+    assert p1.counters.clock_mode == 1 and p1.counters.idle_ticks == (11, 22, 33, 0)
+    p0 = abi.parse_pub(_pub_at_minor(0, _v2_block()))
+    assert p0.counters.clock_mode is None and p0.counters.v2_present is None
+
+
+def test_summary_has_v2_keys_and_none_on_minor_0_s6() -> None:
+    from threeds_mcp.appprobe.service import summarise_counters
+
+    p1 = abi.parse_pub(_pub_at_minor(1, _v2_block()))
+    s1 = summarise_counters(p1.counters, p1.header, p1.pub_uptime_ms)
+    assert s1["clock_mode"] == 1 and s1["step_name"] == "hello" and s1["mem_free"] == (1, 2, 3)
+    p0 = abi.parse_pub(_pub_at_minor(0, _v2_block()))
+    s0 = summarise_counters(p0.counters, p0.header, p0.pub_uptime_ms)
+    for key in ("clock_mode", "step_name", "mem_free", "idle_ticks", "idle_permille", "gpu_hang_count"):
+        assert key in s0 and s0[key] is None
+
+
+def test_summary_idle_permille_is_per_core_over_the_window_since_probe_start_s2() -> None:
+    from threeds_mcp.appprobe.service import TICKS_PER_MS, summarise_counters
+
+    blk = bytearray(_v2_block())
+    since = 200 * TICKS_PER_MS  # counting started 200 ms into the run
+    struct.pack_into("<Q", blk, 0x468, int(since))
+    struct.pack_into("<4Q", blk, 0x448, int(400 * TICKS_PER_MS), int(100 * TICKS_PER_MS), 0, int(900 * TICKS_PER_MS))
+    p = abi.parse_pub(_pub_at_minor(1, bytes(blk), uptime_ms=1000))  # window = 800 ms
+    out = summarise_counters(p.counters, p.header, p.pub_uptime_ms)
+    assert out["idle_permille"] == (500, 125, 0, 1000)  # core 3's 900 ms is clamped to the window
+    # an empty window (the counting started at the snapshot) has no share
+    struct.pack_into("<Q", blk, 0x468, int(1000 * TICKS_PER_MS))
+    p = abi.parse_pub(_pub_at_minor(1, bytes(blk), uptime_ms=1000))
+    assert summarise_counters(p.counters, p.header, p.pub_uptime_ms)["idle_permille"] is None

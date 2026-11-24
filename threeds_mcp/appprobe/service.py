@@ -442,7 +442,7 @@ class ProbeService:
         payload, hello = await self._state(ctx, effect)
         pub = payload.pub if payload is not None else hello
         assert pub is not None
-        data = summarise_counters(pub.counters, pub.header)
+        data = summarise_counters(pub.counters, pub.header, pub.pub_uptime_ms)
         data.update(self._clock_note(ctx))
         if not reset_max:
             return data
@@ -772,13 +772,25 @@ _V2_KEYS = ("idle_ticks", "idle_since_ticks", "mem_free", "linear_free", "vram_f
             "gpu_hang_frame", "clock_mode", "l2_on", "core2_claimed", "step_seq", "step_name", "selftest")  # fmt: skip
 
 
-def _v2_summary(counters: Counters) -> dict[str, Any]:
+def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...] | None:
+    """Each core's idle share of the counting window, in permille. ``idle_since_ticks`` is ticks since the probe started, so
+    the window is the uptime of the snapshot (in ticks) minus it; ``None`` when idle is not reported or the window is empty."""
+    if counters.idle_ticks is None or counters.idle_since_ticks is None:
+        return None
+    window = int(uptime_ms * TICKS_PER_MS) - counters.idle_since_ticks
+    if window <= 0:
+        return None
+    return tuple(min(1000, round(1000 * t / window)) for t in counters.idle_ticks)
+
+
+def _v2_summary(counters: Counters, uptime_ms: int) -> dict[str, Any]:
     """The ABI 1.1 fields: every key is present, ``None`` when the app is older or the group is not reported."""
-    return {k: getattr(counters, k) for k in _V2_KEYS}
+    return {**{k: getattr(counters, k) for k in _V2_KEYS}, "idle_permille": _idle_permille(counters, uptime_ms)}
 
 
-def summarise_counters(counters: Counters, header: Header) -> dict[str, Any]:
-    """The counters fields (the max is always reported with its epoch)."""
+def summarise_counters(counters: Counters, header: Header, pub_uptime_ms: int | None = None) -> dict[str, Any]:
+    """The counters fields (the max is always reported with its epoch). ``pub_uptime_ms`` is the snapshot's own clock, the
+    end of the idle window; the header's uptime is the fallback."""
     ticks = max(header.uptime_ms, 1) * TICKS_PER_MS
     return {
         "frames": counters.frames,
@@ -792,5 +804,5 @@ def summarise_counters(counters: Counters, header: Header) -> dict[str, Any]:
             for s in counters.spans
         ],
         "uptime_ms": header.uptime_ms,
-        **_v2_summary(counters),
+        **_v2_summary(counters, pub_uptime_ms if pub_uptime_ms is not None else header.uptime_ms),
     }  # fmt: skip

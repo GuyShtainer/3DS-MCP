@@ -109,7 +109,7 @@ class MemoryTransport:
     async def counters(self, target: str) -> dict[str, Any]:
         """The counters from the snapshot."""
         pub = await self.read_pub(target)
-        return {**summarise_counters(pub.counters, pub.header), "source": "memory", "pub_uptime_ms": pub.pub_uptime_ms}
+        return {**summarise_counters(pub.counters, pub.header, pub.pub_uptime_ms), "source": "memory", "pub_uptime_ms": pub.pub_uptime_ms}
 
     async def log(self, target: str, max_lines: int = 200) -> dict[str, Any]:
         """The log ring by the ring rule (head, data, head again), from this source's own cursor. One retry on TORN; a retry
