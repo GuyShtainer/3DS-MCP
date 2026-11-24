@@ -65,3 +65,21 @@ async def test_s02_answer_clears_the_interrupt_mark(tmp_path) -> None:
         await rig.stub._streams[-1].send(frame(b"T02thread:p%x.%x;" % (pid, pid)))
         await anyio.sleep(0.2)
         assert rig.session.kind == "svcbreak"
+
+
+async def test_fault_during_a_read_is_not_resumed(tmp_path) -> None:
+    """S5: a fault that answers the read's ``m`` leaves the app stopped; the read's ``finally`` must not send ``c``."""
+    import anyio
+
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        pid = rig.stub.attached.pid
+        word = (0).to_bytes(4, "little").hex()
+        regs = "".join(f"{i:x}:{word};" for i in range(13)) + f"d:{(0x200000).to_bytes(4, 'little').hex()};f:{word};"
+        rig.stub.crash_reply = f"T0bthread:p{pid:x}.{pid:x};core:0;{regs}".encode()
+        before = rig.stub.log.count("c")
+        with pytest.raises(Refused):
+            await rig.session.read(0x100000, 8)
+        await anyio.sleep(0.2)
+        assert rig.session.state == "stopped" and rig.session.kind == "fault"
+        assert rig.stub.log.count("c") == before

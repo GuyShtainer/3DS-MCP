@@ -453,8 +453,12 @@ class CatchSession:
         try:
             return await self._m(address, length)
         finally:
-            if self.ended is None and self.state != "ended":
+            if self._still_our_interrupt():  # S5: a fault that arrived mid-read stays stopped, never resumed
                 await self.continue_()
+
+    def _still_our_interrupt(self) -> bool:
+        """True while the session is alive, still running, and the last stop is the interrupt this read made (S5)."""
+        return self.ended is None and self.state == "running" and self.kind == "interrupt"
 
     def _fence_stack(self, sp: int, address: int, length: int, mapping_end: int | None) -> None:
         if self.kind not in WIDENING_KINDS or self.state != "stopped":
@@ -489,7 +493,7 @@ class CatchSession:
                     return out.decode(errors="replace")
             raise RspError("osdata needs too many chunks")
         finally:
-            if running and self.ended is None:
+            if running and self._still_our_interrupt():
                 await self.continue_()
 
     # -- collect ----------------------------------------------------------------------------------------------------------
