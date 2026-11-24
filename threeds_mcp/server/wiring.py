@@ -58,6 +58,7 @@ from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.gdb.hang import HangDeps, SourceFailed, SourceUnavailable
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
+from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.gdb.debugview import DebugSource
 from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
@@ -357,13 +358,16 @@ def build_wiring(
     wiring.arming, wiring.runner = arming, runner
     wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
     wiring.extras.append(lambda: _catch_status(client, arming))
+    effects = EffectLedger()  # R15: the one ledger of this server; a dead server's open effects are read before any tool is served
+    effects.recover_at_start()
+    wiring.extras.append(effects.status_section)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir)  # K6: the caught app's ELF and its build-record check
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
                         radio_off=lambda: off_in_force(where), hang=_hang_deps(service, screens, lambda: _shot_noise(console))),
         *build_inspect_tools(client, debug, console.calibration),
-        *build_break_tools(client, debug, console.calibration, WatchBook()),  # N8: one book per wiring (one client, so one per console)
+        *build_break_tools(client, debug, console.calibration, WatchBook(), effects),  # N8: one book per wiring (one client, so one per console)
         *probe_specs,
         *build_file_tools(console, files, link_files=link_files),
         *build_link_file_tools(link_files, console, crash_symbols=manifests.crash_symbols),
