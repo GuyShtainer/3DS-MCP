@@ -40,10 +40,11 @@ SET_h1c_nonet="MCP_TOOL_PROBE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING"  #
 SET_h1c_net="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS"                               # fallback: H1c-12 after step 20
 SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_PROBE_SENSE MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM"
 SET_release="MCP_LOSSLESS MCP_TITLES MCP_ARM"                        # S2-1 (R1 takes it out if the size needs the room)
+SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM"             # the only switches a release build may hold
-TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT"
-KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full"
-SETS="h1c h1b full"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
+TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
+KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old"
+SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
 NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST"
 
 die() { printf 'build.sh: FAIL: %s\n' "$*" >&2; exit 1; }
@@ -160,6 +161,8 @@ do_fetch() {
         if [ -d "$RM/src" ]; then
             grep -q "\"Rosalina-MCP $BUILD_NAME (modified Luma3DS $LUMA_TAG)\"" "$RM/src/glue/mcp_page.c" ||
                 die "menu title in src/glue/mcp_page.c does not match BUILD_NAME $BUILD_NAME and $LUMA_TAG"
+            grep -q "\"Rosalina-MCP $BUILD_NAME (Old 3DS test" "$RM/src/glue/mcp_main.c" ||
+                die "Old 3DS title in src/glue/mcp_main.c does not match BUILD_NAME $BUILD_NAME"
             mkdir -p "$UP/sysmodules/rosalina/source/mcp"
             cp -R "$RM/src/." "$UP/sysmodules/rosalina/source/mcp/"
         fi

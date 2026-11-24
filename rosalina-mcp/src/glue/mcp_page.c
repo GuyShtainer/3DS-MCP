@@ -233,8 +233,8 @@ static void draw_page(PageLink link, bool paired)
     ka.enabled = g_ini.enabled;
     ka.link_running = McpMain_LinkRunning() ? 1 : 0;
     ka.update_ready = cmd_update_info(c, &upd_build, g_shown_sha); /* M6d: only a file that passed the read-back is offered */
-    g_shown_ready = ka.update_ready;
     a_mode = page_a_mode(&ka);
+    g_shown_ready = (a_mode == PAGE_A_UPDATE); /* a radio state wins over an offer: the page then draws the radio legend */
     Draw_Lock();
     Draw_DrawString(10, ROW_Y(0), COLOR_TITLE, McpPage_MenuTitle);
     n = page_line_mode(g_ini.enabled, g_line, sizeof g_line);
@@ -276,7 +276,7 @@ static void draw_page(PageLink link, bool paired)
     }
     for (u32 row = 0; row < 3u; row++)
     {
-        n = ka.update_ready ? page_line_update(upd_build, g_shown_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
+        n = (a_mode == PAGE_A_UPDATE) ? page_line_update(upd_build, g_shown_sha, (int)row, g_line, sizeof g_line) /* A and X answer it, B leaves */
                             : page_line_keys(a_mode, (int)row, g_line, sizeof g_line);
         put(17u + row, COLOR_TITLE, n);
     }

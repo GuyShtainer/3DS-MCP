@@ -172,19 +172,26 @@ class ToolResult:
         return head
 
 
+def _fixed(reason: Reason, text: str) -> str:
+    """``text`` with ``reason``'s fix line appended (imported late: ``fixlines`` imports ``Reason`` from here)."""
+    from threeds_mcp.server.fixlines import with_fix_line
+
+    return with_fix_line(reason, text)
+
+
 def ok(text: str = "", **data: Any) -> ToolResult:
     """Build an OK result."""
     return ToolResult(ResultClass.OK, None, text, dict(data))
 
 
 def refused(reason: Reason, text: str = "", latch: str | None = None) -> ToolResult:
-    """Build a REFUSED result (nothing was sent)."""
-    return ToolResult(ResultClass.REFUSED, reason, text, {}, latch)
+    """Build a REFUSED result (nothing was sent); the reason's fix line, if any, ends the text (KIT-PLAN R11)."""
+    return ToolResult(ResultClass.REFUSED, reason, _fixed(reason, text), {}, latch)
 
 
 def failed(reason: Reason, text: str = "", latch: str | None = None, **data: Any) -> ToolResult:
-    """Build a FAILED result (sent, ended neutral, state known)."""
-    return ToolResult(ResultClass.FAILED, reason, text, dict(data), latch)
+    """Build a FAILED result (sent, ended neutral, state known); the reason's fix line, if any, ends the text."""
+    return ToolResult(ResultClass.FAILED, reason, _fixed(reason, text), dict(data), latch)
 
 
 def unknown(reason: Reason, text: str = "", latch: str | None = None, **data: Any) -> ToolResult:

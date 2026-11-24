@@ -87,6 +87,21 @@ ifneq ($(FSMATRIX),1)
 $(error FSMATRIX must be unset or exactly 1)
 endif
 endif
+ifneq ($(KITCMDS),)
+ifneq ($(KITCMDS),1)
+$(error KITCMDS must be unset or exactly 1)
+endif
+endif
+ifeq ($(KITCMDS)$(FSMATRIX),11)
+$(error KITCMDS=1 and FSMATRIX=1 exclude each other)
+endif
+# KIT-PLAN section 2.0: the kit's test commands (source/kitrun.c, core/kitcmd.c). MCPPROBE=1 implies KITCMDS=1. The
+# release test app (neither switch) stays unchanged: main.c's KITCMD(...) hooks expand to nothing and both files are
+# left out of the build. The kit build's id ends in +kit, so it never shares an id with a release build.
+ifeq ($(MCPPROBE),1)
+KITCMDS := 1
+endif
+
 ifeq ($(MCPPROBE)$(FSMATRIX),11)
 $(error FSMATRIX=1 and MCPPROBE=1 exclude each other: MCPPROBE=1 already contains the matrix)
 endif
@@ -138,6 +153,16 @@ BID_EXTRA	:=
 CFLAGS		+=	-D'MCPPROBE(...)=' -D'MCPPROBE_DECL(...)='
 endif
 
+ifeq ($(KITCMDS),1)
+CFLAGS		+=	-DTHREEDS_KITCMDS -include $(TOPDIR)/source/kitrun.h
+ifeq ($(MCPPROBE)$(FSMATRIX),)
+PROBE_MODE	:=	kit
+BID_SUFFIX	:=	+kit
+endif
+else
+CFLAGS		+=	-D'KITCMD(...)='
+endif
+
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
@@ -164,6 +189,9 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
 CFILES		:=	$(filter-out test_%.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))) build_id.c
+ifneq ($(KITCMDS),1)
+CFILES		:=	$(filter-out kitrun.c kitcmd.c,$(CFILES))
+endif
 ifneq ($(words $(CFILES)),$(words $(sort $(CFILES))))
 $(error duplicate C source basename in SOURCES: objects are flattened into $(BUILD)/)
 endif
@@ -207,9 +235,12 @@ ifeq ($(strip $(NO_SMDH)),)
 	export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 endif
 
-.PHONY: $(BUILD) clean all cia
+.PHONY: $(BUILD) clean all cia 3dsx
 
 all: $(BUILD)
+
+# the .3dsx of the test app (KIT-PLAN section 2.0: `make 3dsx KITCMDS=1`)
+3dsx: $(BUILD)
 
 # build_id.c carries the build id into the ELF as g_build_id; boot.txt prints it so a probe can match it
 # against `nm` of the ELF that built the installed .cia. Clean tree: <git short hash>-<commit time, UTC>,

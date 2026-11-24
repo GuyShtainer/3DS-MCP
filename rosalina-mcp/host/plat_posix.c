@@ -527,6 +527,9 @@ void px_fake_reset(void)
     px.now_ms = 1000u;
     px.ticks = 1000000u;
     px.rnd_state = 0x9E3779B97F4A7C15ull;
+#ifdef MCP_RADIO
+    px.radio.byte = 1u;
+#endif
     /* top: RGB565, 400 lines (3D bit 5 clear, normal-2D bit 6 set), buffer 1 at VRAM+0; bottom: RGB565, 320 lines */
     r = &px.regs[0];
     r->sel = 0; r->addr1 = SHOT_VRAM_PA; r->addr2 = SHOT_VRAM_PA + 0x100000u; r->fmt = 2u | 0x40u; r->stride = 480u;
@@ -1059,5 +1062,369 @@ void plat_job_arena_give(uint8_t *p)
         px.job_live--;
     }
     free(p);
+}
+#endif
+
+#ifdef MCP_RADIO
+/* ---- WO-1: the fake radio (see PxRadio in plat_posix.h; WIRELESS-OFF.md 26.2.1 step 4 in fake time) ---- */
+void px_radio_hand_on(void)
+{
+    px.radio.byte = 1u;
+}
+
+/* A fake reboot (N2): bytes 130 to 132 are "this boot", so the machine and its counters start over. The knobs (what the fake
+ * answers) stay; the byte reads on again; an off that was under way ends as reason 5, and the boot's own recovery has turned the
+ * radio on and deleted the note. */
+void px_radio_reboot(void)
+{
+    PxRadio keep = px.radio;
+    int had = (keep.phase != RADIO_PH_IDLE) || keep.note_present;
+    PxRadio *r = &px.radio;
+    memset(r, 0, sizeof *r);
+    r->not_usable = keep.not_usable;
+    r->land_mode = keep.land_mode;
+    r->land_passes = keep.land_passes;
+    r->land_ms = keep.land_ms;
+    r->on_fail_calls = keep.on_fail_calls;
+    r->assoc_ms = keep.assoc_ms;
+    r->svc_on[0] = keep.svc_on[0];
+    r->svc_on[1] = keep.svc_on[1];
+    r->forced = keep.forced;
+    r->note_fail = keep.note_fail;
+    r->fail_disarm = keep.fail_disarm;
+    r->park_timeout = keep.park_timeout;
+    r->net_held = keep.net_held;
+    r->byte = 1u;
+    if (had) {
+        r->end = RADIO_END_REBOOT;
+    }
+}
+
+void px_radio_boot_with_note(void)
+{
+    px.radio.end = RADIO_END_REBOOT;
+    px.radio.boot_line = 1u;
+    px.radio.note_present = 1;
+}
+
+int plat_radio_hand_on(void)
+{
+    uint8_t st[2] = { 0u, 0u };
+    unsigned i;
+    plat_mem_nolock("plat_radio_hand_on");
+    for (i = 0; i < 2u; i++) {
+        if (!px.radio.svc_on[i]) {
+            continue;
+        }
+        if (plat_arm_state(st) != PLAT_OK) {
+            return 1; /* NOSYS: the link cannot have armed it */
+        }
+        if (st[i] != 2u) {
+            return 1; /* by hand (1), or off by our flag while the global says on: not ours either way */
+        }
+    }
+    return 0;
+}
+
+int plat_radio_forced(void)
+{
+    plat_mem_nolock("plat_radio_forced");
+    return px.radio.forced;
+}
+
+int plat_radio_note_write(const uint8_t note[RADIO_NOTE_LEN])
+{
+    plat_mem_nolock("plat_radio_note_write");
+    if (note == NULL) {
+        return PLAT_E_INVAL;
+    }
+    px.radio.note_writes++;
+    if (px.radio.note_fail != 0) {
+        return px.radio.note_fail;
+    }
+    memcpy(px.radio.note, note, RADIO_NOTE_LEN);
+    px.radio.note_present = 1;
+    return PLAT_OK;
+}
+
+int plat_radio_note_delete(void)
+{
+    plat_mem_nolock("plat_radio_note_delete");
+    px.radio.note_deletes++;
+    px.radio.note_present = 0;
+    return PLAT_OK;
+}
+
+static void radio_fail(uint8_t end, uint32_t detail)
+{
+    px.radio.end = end; /* a post failure: nothing was turned off, so the end is now */
+    px.radio.done = RADIO_DONE_FAILED;
+    px.radio.done_detail = detail;
+}
+
+static void radio_done_fail(PxRadio *r, uint32_t detail)
+{
+    r->done = RADIO_DONE_FAILED; /* the off was not confirmed: byte 130 is set when the off ends */
+    r->done_detail = detail;
+}
+
+/* Steps 3a to 3d. */
+int plat_radio_off(uint32_t seconds, unsigned *disarm)
+{
+    unsigned bits = 0u;
+    unsigned i;
+    PxRadio *r = &px.radio;
+    plat_mem_nolock("plat_radio_off");
+    for (i = 0; i < 2u; i++) {
+        if (px.arm_cur[i] == 2u) {
+            bits |= 1u << i;
+        }
+    }
+    if (disarm != NULL) {
+        *disarm = bits;
+    }
+    if (r->fail_disarm && bits != 0u) { /* 3a: still on after the disarm */
+        radio_fail(RADIO_END_HELD, RADIO_IO_HELD);
+        return 0;
+    }
+    for (i = 0; i < 2u; i++) {
+        if ((bits >> i) & 1u) {
+            px.arm_cur[i] = 0u;
+            r->svc_on[i] = 0;
+        }
+    }
+    r->ncr_set = 1u; /* McpNet_Suspend(NCR_RADIO) */
+    if (r->park_timeout) { /* 3b */
+        r->ncr_set = 0u;
+        r->resume_calls++;
+        radio_fail(RADIO_END_PARK, RADIO_IO_PARK);
+        return 0;
+    }
+#ifndef MCP_RADIO_UNDER_LOCK
+    if (r->net_held) { /* 3c (skipped when the lock is held across the call) */
+        r->ncr_set = 0u;
+        r->resume_calls++;
+        radio_fail(RADIO_END_HELD, RADIO_IO_HELD);
+        return 0;
+    }
+#endif
+    r->off_calls++; /* 3d: from here OFF_PENDING whatever the call returned */
+    r->last_seconds = seconds;
+    r->call_ms = plat_now_ms();
+    r->last_tick_ms = r->call_ms;
+    r->deadline_ms = (uint64_t)r->call_ms + (uint64_t)seconds * 1000u;
+    r->phase = RADIO_PH_OFF_PENDING;
+    r->done = RADIO_DONE_PENDING;
+    r->done_detail = 0u;
+    r->seen_off = 0u;
+    r->late_logged = 0u;
+    r->on_failed_logged = 0u;
+    r->window_ms = 0u;
+    r->passes_since_call = 0u;
+    r->page_req = 0u;
+    if (r->land_mode == PX_LAND_PASSES && r->land_passes == 0u) {
+        r->byte = 0u;
+    }
+    return 1;
+}
+
+static void radio_on_call(PxRadio *r)
+{
+    r->on_calls++;
+    if (r->on_fail_calls != 0u) {
+        if (r->on_fail_calls != 0xFFFFFFFFu) {
+            r->on_fail_calls--;
+        }
+        return; /* the call did nothing: the byte stays off */
+    }
+    r->byte = 1u;
+}
+
+static void radio_to_on_confirm(PxRadio *r, uint8_t end)
+{
+    if (end != 0u) {
+        r->pend_end = end;
+    }
+    radio_on_call(r);
+    r->phase = RADIO_PH_ON_CONFIRM;
+    r->window_ms = 0u;
+}
+
+static void radio_end(PxRadio *r, uint32_t now)
+{
+    (void)now;
+    r->off_ms_set = 1; /* the length itself was latched at the first on reading (radio_enter_assoc) */
+    r->end = r->pend_end;
+    r->note_present = 0; /* the end deletes the note */
+    r->ncr_set = 0u; /* McpNet_Resume(NCR_RADIO) */
+    r->resume_calls++;
+    r->phase = RADIO_PH_IDLE;
+    r->boot_line = 0u;
+}
+
+static void radio_enter_assoc(PxRadio *r, uint32_t now)
+{
+    /* STATUS byte 132 (S3, WIRELESS-OFF.md 26.6, W9): the off's own length, from the first off reading to the first on reading. Every
+     * way into ASSOC (the on after the confirm, the retry, the hand-on edge) is a first on reading; the association time after it
+     * is not part of it. 0 when the off was never seen. */
+    r->off_ms_last = r->seen_off ? (uint32_t)(now - r->off_seen_ms) : 0u;
+    r->phase = RADIO_PH_ASSOC;
+    r->phase_ms = now;
+}
+
+static void radio_pending(PxRadio *r, uint32_t now, uint32_t dt)
+{
+    if (r->land_mode == PX_LAND_PASSES && r->passes_since_call >= r->land_passes) {
+        r->byte = 0u;
+    } else if (r->land_mode == PX_LAND_AT_MENU_CLOSE && !px.menu_open) {
+        r->byte = 0u;
+    } else if (r->land_mode == PX_LAND_MS && (uint32_t)(now - r->call_ms) >= r->land_ms) {
+        r->byte = 0u;
+    }
+    if (r->page_req) {
+        r->page_req = 0u;
+        radio_done_fail(r, RADIO_IO_NOT_SEEN);
+        radio_to_on_confirm(r, RADIO_END_PAGE);
+    } else if (r->byte == 0u) {
+        r->seen_off = 1u;
+        r->phase = RADIO_PH_OFF;
+        r->count++;
+        r->off_seen_ms = now;
+        r->confirm_ms = now - r->call_ms;
+        r->done = RADIO_DONE_OK;
+    } else if ((uint64_t)now >= r->deadline_ms) {
+        radio_done_fail(r, RADIO_IO_NOT_SEEN);
+        radio_to_on_confirm(r, RADIO_END_NOT_CONFIRMED);
+    } else {
+        if (!px.menu_open) {
+            r->window_ms += dt;
+        }
+        if (r->window_ms >= 5000u) {
+            radio_done_fail(r, RADIO_IO_NOT_SEEN);
+            radio_to_on_confirm(r, RADIO_END_NOT_CONFIRMED);
+        }
+    }
+}
+
+static void radio_off_phase(PxRadio *r, uint32_t now)
+{
+    if (r->page_req) {
+        r->page_req = 0u;
+        radio_to_on_confirm(r, RADIO_END_PAGE);
+    } else if ((uint64_t)now >= r->deadline_ms) {
+        radio_to_on_confirm(r, RADIO_END_TIMER);
+    } else if (r->byte == 1u) { /* the edge: a hand-on, no on call, straight to ASSOC */
+        r->pend_end = RADIO_END_HAND;
+        radio_enter_assoc(r, now);
+    }
+}
+
+static void radio_confirm_retry(PxRadio *r, uint32_t now, uint32_t dt)
+{
+    if (r->phase == RADIO_PH_ON_CONFIRM) {
+        if (r->byte == 1u) {
+            radio_enter_assoc(r, now);
+            return;
+        }
+        if (!px.menu_open) {
+            r->window_ms += dt;
+        }
+        if (r->window_ms >= 10000u) {
+            r->phase = RADIO_PH_ON_RETRY;
+            r->retry_ms = now;
+            r->on_failed_logged = 1u; /* radio_on_failed, once per off */
+        }
+    } else {
+        if (r->byte == 1u) {
+            radio_enter_assoc(r, now);
+        } else if ((uint32_t)(now - r->retry_ms) >= 5000u) {
+            r->retry_ms = now;
+            radio_on_call(r);
+        }
+    }
+}
+
+static void radio_assoc_settle(PxRadio *r, uint32_t now, uint32_t dt)
+{
+    if (r->phase == RADIO_PH_ASSOC) {
+        if ((uint32_t)(now - r->phase_ms) < r->assoc_ms) {
+            return;
+        }
+        if (r->seen_off) {
+            radio_end(r, now);
+        } else {
+            r->phase = RADIO_PH_SETTLE;
+            r->window_ms = 0u;
+        }
+        return;
+    }
+    if (r->byte == 0u) { /* our own off landing late: one more on call, on every fall (the log line is once: late_logged) */
+        r->late_logged = 1u;
+        r->late_off_calls++;
+        radio_to_on_confirm(r, 0u);
+        return;
+    }
+    if (!px.menu_open) {
+        r->window_ms += dt;
+    }
+    if (r->window_ms >= 10000u) {
+        radio_end(r, now);
+    }
+}
+
+void plat_radio_tick(void)
+{
+    PxRadio *r = &px.radio;
+    uint32_t now;
+    uint32_t dt;
+    plat_mem_nolock("plat_radio_tick");
+    r->tick_calls++;
+    if (r->phase == RADIO_PH_IDLE) {
+        return;
+    }
+    now = plat_now_ms();
+    dt = now - r->last_tick_ms;
+    r->last_tick_ms = now;
+    if (r->phase == RADIO_PH_OFF_PENDING) {
+        r->passes_since_call++;
+        radio_pending(r, now, dt);
+    } else if (r->phase == RADIO_PH_OFF) {
+        radio_off_phase(r, now);
+    } else if (r->phase == RADIO_PH_ON_CONFIRM || r->phase == RADIO_PH_ON_RETRY) {
+        radio_confirm_retry(r, now, dt);
+    } else {
+        radio_assoc_settle(r, now, dt);
+    }
+}
+
+int plat_radio_state(PlatRadioState *st)
+{
+    const PxRadio *r = &px.radio;
+    uint32_t now;
+    plat_mem_nolock("plat_radio_state");
+    if (st == NULL) {
+        return PLAT_E_INVAL;
+    }
+    memset(st, 0, sizeof *st);
+    st->usable = r->not_usable ? 0u : 1u;
+    st->phase = (r->phase == RADIO_PH_IDLE && r->selftest4) ? (uint8_t)RADIO_PH_SELFTEST4 : r->phase;
+    st->end = r->end;
+    st->done = r->done;
+    st->settle = (r->phase == RADIO_PH_ASSOC || r->phase == RADIO_PH_SETTLE) ? 1u : 0u;
+    st->boot_line = r->boot_line;
+    st->done_detail = r->done_detail;
+    st->off_ms = r->off_ms_set ? r->off_ms_last : 0xFFFFFFFFu;
+    st->count = r->count;
+    now = plat_now_ms();
+    if ((r->phase == RADIO_PH_OFF_PENDING || r->phase == RADIO_PH_OFF) && r->deadline_ms > now) {
+        st->left_s = (uint32_t)((r->deadline_ms - now + 999u) / 1000u);
+    }
+    return PLAT_OK;
+}
+
+void plat_radio_page_on(void)
+{
+    plat_mem_nolock("plat_radio_page_on");
+    px.radio.page_req = 1u;
 }
 #endif

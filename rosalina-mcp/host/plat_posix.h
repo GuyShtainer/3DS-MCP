@@ -40,6 +40,40 @@ void px_loop_close(int conn);                         /* the peer closed: recv s
 /* ---- the fake console's world ---- */
 typedef void (*PxCopyHook)(unsigned long copy_index); /* called after each plat_scr_copy; may change px.regs */
 
+#ifdef MCP_RADIO
+/* WO-1: the fake radio (plat.h plat_radio_*). One struct so px_fake_reset clears it with the rest; default after reset: the
+ * byte reads on, the service is usable, the off lands at the call (land_mode 0, land_passes 0), the on call works, no forced
+ * connection, nothing on by hand. The tick machine is WIRELESS-OFF.md 26.2.1 step 4, in fake time (plat_now_ms). */
+enum { PX_LAND_PASSES = 0, PX_LAND_AT_MENU_CLOSE = 1, PX_LAND_NEVER = 2, PX_LAND_MS = 3 };
+typedef struct {
+    int not_usable;          /* 1: plat_radio_state.usable = 0 (nwm::EXT unusable) */
+    uint8_t byte;            /* the wireless byte (the wireless-enabled byte stand-in): 1 on, 0 off */
+    int land_mode;           /* PX_LAND_*: when the off call's effect shows in the byte */
+    uint32_t land_ms;        /* PX_LAND_MS: the byte reads off from the first tick this many ms after the call */
+    uint32_t land_passes;    /* PX_LAND_PASSES: the byte reads off from the tick that is this many passes after the call (0 = at the call) */
+    unsigned on_fail_calls;  /* the next N on calls leave the byte off (ON_RETRY); 0xFFFFFFFF forever */
+    uint32_t assoc_ms;       /* how long ASSOC lasts in fake time */
+    int svc_on[2];           /* input, debugger running (the two upstream globals plat_radio_hand_on reads) */
+    int forced;              /* a forced wireless connection is set */
+    int note_fail;           /* plat_radio_note_write returns this PLAT_E_* (0 = works) */
+    int fail_disarm;         /* 3a: a service the link armed stays on */
+    int park_timeout;        /* 3b: the network does not park in 3 s */
+    int net_held;            /* 3c: minisoc still held after the park */
+    int selftest4;           /* a debug SELFTEST 4 holds the radio: phase SELFTEST4 while idle */
+    uint8_t note[RADIO_NOTE_LEN];
+    int note_present;
+    /* the machine */
+    uint8_t phase, end, pend_end, done, seen_off, page_req, late_logged, on_failed_logged, boot_line, ncr_set;
+    uint32_t done_detail, count, passes_since_call;
+    uint64_t deadline_ms;    /* u64, as the glue's deadlines are */
+    uint32_t call_ms, off_seen_ms, confirm_ms, last_tick_ms, window_ms, phase_ms, retry_ms, off_ms_last;
+    int off_ms_set;
+    /* counters the tests read */
+    unsigned long off_calls, on_calls, late_off_calls, resume_calls, tick_calls, note_writes, note_deletes;
+    uint32_t last_seconds;
+} PxRadio;
+#endif
+
 typedef struct {
     PlatFbRegs regs[3];
     uint8_t *vram; /* SHOT_VRAM_SIZE bytes at SHOT_VRAM_PA */
@@ -132,9 +166,20 @@ typedef struct {
     int burst_held;
     void *burst_p;
     unsigned long arena_refused; /* takes the ledger refused */
+#ifdef MCP_RADIO
+    PxRadio radio;
+#endif
 } PxFake;
 
 extern PxFake px;
+#ifdef MCP_RADIO
+/* The user turns wireless on (the byte reads on): a hand-on, or the system doing it. */
+void px_radio_hand_on(void);
+/* A boot that found the radio note: byte 130 = 5 and the page's boot line (the glue's boot check is WO-2's). */
+void px_radio_boot_with_note(void);
+/* A fake reboot: the radio state starts over (counters and bytes 130 to 132 are this boot's), the knobs and nothing else stay. */
+void px_radio_reboot(void);
+#endif
 
 void px_fake_reset(void);                 /* frees and re-creates everything; default screens (565, 400/320 lines) */
 void px_random_seed(uint64_t seed);

@@ -18,6 +18,7 @@
 #ifndef MCP_PLAT_H
 #define MCP_PLAT_H
 
+#include "radio.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -246,5 +247,46 @@ int plat_am_delete_pending(uint64_t tid); /* AM_DeletePendingTitle (SD) of this 
  * link.bulk_running (alone: the job arena is held by it, job.active is not used) in one plat_lock section BEFORE it asks. plat_job_arena_give returns it. */
 uint8_t *plat_job_arena_take(size_t *cap);
 void plat_job_arena_give(uint8_t *p);
+
+
+/* ---- WO-1: wireless off on request (radio.h; WIRELESS-OFF.md 26.2). The state machine of 26.2.1 step 4 is the plat's (the glue's
+ * tick, the host's fake); the core decides what to accept, writes the note, calls plat_radio_off and journals the end. ---- */
+#ifdef MCP_RADIO
+/* What the radio is doing and how the last off ended. Filled by plat_radio_state; reads never block. */
+typedef struct {
+    uint8_t usable;      /* 0 when the service is unusable (nwm::EXT): the capability bit is then clear and bytes 130..135 read 0xFF */
+    uint8_t phase;       /* RADIO_PH_* */
+    uint8_t end;         /* STATUS byte 130 as the plat knows it (0 none ... 8); the core adds 9 itself */
+    uint8_t done;        /* RADIO_DONE_*: the verdict of the latest off call for the journal: ok = the byte first read off */
+    uint8_t settle;      /* 1 in ASSOC and SETTLE (the radio is on, the link is not back yet) */
+    uint8_t boot_line;   /* 1 from a boot that found the note until the link is ready (the page's boot line) */
+    uint32_t done_detail; /* RADIO_IO_* when done is FAILED */
+    uint32_t off_ms;     /* STATUS 132: 0xFFFFFFFF none this boot, 0 never seen off */
+    uint32_t count;      /* STATUS 131: offs confirmed this boot */
+    uint32_t left_s;     /* seconds left of the off, for the page (0 outside OFF_PENDING and OFF) */
+} PlatRadioState;
+/* Contract notes (N6): the radio plat calls are made with no plat_lock held (the lock is a LightLock and is not recursive);
+ * plat_radio_state is read from mcp_net too, so it never blocks; plat_radio_off resets `done` to PENDING; plat_radio_note_delete
+ * logs its own failure (the core ignores the result). */
+/* 1 when input or the debugger is on BY HAND (plat_arm_state word 1; word 2 does not count; PLAT_E_NOSYS counts as by hand). */
+int plat_radio_hand_on(void);
+/* 1 when a forced wireless connection is set (isConnectionForced). */
+int plat_radio_forced(void);
+/* Writes the RADIO_NOTE_LEN bytes to /3ds-mcp/link/radio-note and reads them back by length. PLAT_OK, or a PLAT_E_*. */
+int plat_radio_note_write(const uint8_t note[RADIO_NOTE_LEN]);
+int plat_radio_note_delete(void); /* PLAT_OK also when there was none */
+/* Steps 3a to 3d: disarm what the link armed, park the network, require minisoc released, make the off call; from a made
+ * call the phase is OFF_PENDING and the deadlines run. *disarm = the services the link armed that were on before (bit 0 input,
+ * bit 1 debugger). Returns 1 when the off call was made; 0 when a post failure ended it (3a held, 3b park timeout, 3c network
+ * held): the plat then has resumed the network and set `end`, `done` FAILED and `done_detail`, and the core deletes the note. */
+int plat_radio_off(uint32_t seconds, unsigned *disarm);
+/* One pass of the tick: reads the byte and moves the phase. Called by the plat's own work tick on every pass, started or not (the
+ * core does not call it: the radio must come back on whatever happens to the service, WIRELESS-OFF.md W8). The host tests' pass()
+ * and the fake console's loop call it the same way. */
+void plat_radio_tick(void);
+int plat_radio_state(PlatRadioState *st); /* PLAT_OK */
+/* The page's A in PG_RADIO_OFF / PG_RADIO_RETRY: a request bit under plat_lock that the tick acts on. */
+void plat_radio_page_on(void);
+#endif
 
 #endif

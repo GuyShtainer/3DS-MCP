@@ -13,6 +13,7 @@
 
 #include "ini.h"
 #include "lists.h"
+#include "radio.h"
 
 #define PAGE_COLS 50u /* the 6x10 font on the 320 px bottom screen: about 50 columns (PLAN 8.1) */
 
@@ -31,6 +32,8 @@ typedef enum {
     PG_SKIPPED,
     PG_PAUSED,         /* the boot marker was there */
     PG_RELEASED,       /* NET_RELEASE: "released for N min" */
+    PG_RADIO_OFF,      /* WO-1: RADIO_OFF, NCR_RADIO set: wireless is off by MCP, or just on again and the link not back yet */
+    PG_RADIO_RETRY,    /* WO-1: the on call keeps failing */
     PG_LINK_KINDS
 } PageLink;
 
@@ -40,7 +43,17 @@ typedef struct {
     uint32_t minutes;  /* PG_RELEASED: minutes left, rounded up */
     uint32_t clients;  /* PG_READY */
     int paired;        /* PG_READY */
+    uint32_t radio_s;      /* PG_RADIO_OFF: seconds left of the off */
+    uint8_t radio_settle;  /* PG_RADIO_OFF: ASSOC or SETTLE, the radio is on and the link waits for the menu to close */
+    uint8_t radio_boot;    /* PG_RADIO_OFF / _RETRY: a boot found the radio note, for that boot until the link is ready */
 } PageLinkIn;
+
+/* WO-1 (WIRELESS-OFF.md 26.6): the radio text, wrapped to PAGE_COLS. Row 0 up to PAGE_RADIO_ROWS - 1; a row past the text is blank
+ * (returns 0). The time left is written as N seconds under 2 min, minutes under 2 h, hours under 2 days, else days, rounded up. */
+#define PAGE_RADIO_ROWS 6
+#ifdef MCP_RADIO
+size_t page_line_radio(const PageLinkIn *in, int row, char *out, size_t cap);
+#endif
 
 size_t page_line_link(const PageLinkIn *in, char *out, size_t cap);
 size_t page_line_mode(int enabled, char *out, size_t cap);
@@ -63,7 +76,9 @@ size_t page_line_pair(int paired, int row, uint32_t ip, const char *code, int ha
 #define PAGE_A_OFF 1
 #define PAGE_A_START 2
 #define PAGE_A_RESET 3
-#define PAGE_A_UPDATE 4 /* a staged update is waiting: A uses it (page_key: PA_UPDATE_USE) */
+#define PAGE_A_RADIO 4      /* PG_RADIO_OFF / PG_RADIO_RETRY: A turns the radio on now */
+#define PAGE_A_RADIO_WAIT 5 /* PG_RADIO_OFF while ASSOC / SETTLE: A does nothing */
+#define PAGE_A_UPDATE 6 /* a staged update is waiting: A uses it (page_key: PA_UPDATE_USE) */
 size_t page_line_keys(int a_mode, int row, char *out, size_t cap);
 /* M6d: the rows 0 to 2 that replace the key legend while an update is staged ("Update ready: mcp-N, sha 1a2b3c4d" and the keys). */
 size_t page_line_update(uint32_t build, const uint8_t sha4[4], int row, char *out, size_t cap);
@@ -102,7 +117,8 @@ typedef enum {
     PA_FOLDERS,        /* R: open the folder list */
     PA_BACK,           /* B: leave the page (in the folder list: back to the page) */
     PA_UPDATE_USE,     /* A while an update is ready (PLAN 6.4) */
-    PA_UPDATE_DISCARD  /* X while an update is ready */
+    PA_UPDATE_DISCARD, /* X while an update is ready */
+    PA_RADIO_ON        /* A in PG_RADIO_OFF / PG_RADIO_RETRY: turn the radio on now (the glue sets the plat request bit) */
 } PageAct;
 
 typedef struct {
@@ -111,6 +127,7 @@ typedef struct {
     int link_running;  /* the link is up or on its way (ready, waiting for Wi-Fi, listen failed, starting, settling, released) */
     int update_ready;
     int folder_view;
+    uint8_t radio_settle; /* PG_RADIO_OFF in ASSOC or SETTLE: A does nothing */
 } PageKeyIn;
 
 /* One key press (one bit; if several are set, A wins, then X, Y, SELECT, R, B). Inert: only B. Folder list: only B and R,

@@ -13,6 +13,7 @@
 #include "buttons.h"
 #include "cards.h"
 #include "edges.h"
+#include "peerctr.h"
 
 #define LOG_DIR_ROOT "sdmc:/3ds-mcp"
 #define LOG_DIR "sdmc:/3ds-mcp/testapp"
@@ -680,7 +681,7 @@ static int frame_step(app_t *a) {
 
 	hidScanInput();   // also scans the C-stick / ZL / ZR (libctru merges irst)
 	held = hidKeysHeld();
-	down = hidKeysDown();
+	down = hidKeysDown(); KITCMD(kit_frame(held, down);)
 	now = osGetTime();
 	g_ms = (uint32_t)now;
 	if (a->mode == MODE_STILL) {
@@ -721,7 +722,7 @@ static int frame_step(app_t *a) {
 		}
 		draw_top(g_frame, mask, a->log_ok);
 		consoleSelect(&a->bot);
-		draw_bottom(&a->st, mask, tp.px, tp.py); MCPPROBE(testapp_probe_draw_end();)
+		draw_bottom(&a->st, mask, tp.px, tp.py); MCPPROBE(testapp_probe_draw_end();) KITCMD(kit_draw_bottom();)
 	} else if (a->mode == MODE_SELFCHECK) {
 		selfcheck_draw(a, g_frame);
 	} else {
@@ -766,12 +767,17 @@ static void shutdown_app(app_t *a) {
 			(void)fclose(g_frames_fp);
 		}
 	}
-	irrstExit(); MCPPROBE(testapp_probe_exit();)
+	irrstExit(); MCPPROBE(testapp_probe_exit();) KITCMD(kit_exit();)
 	gfxExit();
 }
 
-int main(void) {
-	init_app(&g_app);
+int main(int argc, char **argv) {
+	(void)argc;
+	(void)argv;
+	if (peerctr_pending()) {   // MC-4: a run file waits, so this launch is a peer-mode session
+		return peerctr_main();
+	}
+	init_app(&g_app); KITCMD(kit_init(argc, argv);)
 	while (aptMainLoop()) {
 		if (frame_step(&g_app)) {
 			break;

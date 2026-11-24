@@ -308,6 +308,9 @@ void Mcp_Init(void)
         McpPage_SetInert(McpMain_InertWord());
         return;
     }
+#ifdef MCP_OLD3DS_OK
+    McpPage_SetInert("Rosalina-MCP mcp-0 (Old 3DS test build)"); /* MULTI-CONSOLE 5.1 item 4: the old set tells itself apart */
+#endif
     McpMain_SetState(MCP_LINK_STARTING, 0); /* until McpMain_Boot has decided */
     McpPlat_Init();
     if (R_FAILED(svcCreateEvent(&g_work_event, RESET_ONESHOT)))
