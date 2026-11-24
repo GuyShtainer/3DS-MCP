@@ -53,3 +53,15 @@ async def test_deferred_f_reply_goes_out_after_the_reads_continue(tmp_path) -> N
         mark = max(i for i, p in enumerate(log) if p.startswith("m2"))
         after = log[mark + 1 :]
         assert "c" in after and after.index("c") < after.index("F5"), after
+
+
+async def test_f_request_between_a_reads_last_reply_and_its_finally_is_deferred(tmp_path) -> None:
+    """N1: with the app held halted (``_hold_deferred``) and no waiter, an F request is queued, not served."""
+    async with catch_rig(tmp_path) as rig:
+        rig.stub.memory[0x300000] = b"hello"
+        await run_session(rig)
+        session = rig.session
+        session._hold_deferred = True  # noqa: SLF001 - what a read sets while the app is halted
+        await session._sort(b"Fwrite,1,300000,5")  # noqa: SLF001
+        assert session._deferred == [b"Fwrite,1,300000,5"]  # noqa: SLF001
+        assert "F5" not in rig.stub.log

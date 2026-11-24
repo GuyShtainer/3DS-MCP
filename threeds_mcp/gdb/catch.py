@@ -400,7 +400,7 @@ class CatchSession:
                 self.log.add("debug", parse_output(packet))
             return
         if head == b"F" and _is_hio_request(packet):
-            if self._waiter is not None:
+            if self._waiter is not None or self._hold_deferred:  # N1: also between a read's last reply and its ``finally``
                 self._deferred.append(packet)
             else:
                 await self._serve_hio(packet)
@@ -640,7 +640,13 @@ class CatchSession:
         if len(ids) > 1 and _THREAD_ID.fullmatch(stop.thread):
             with contextlib.suppress(Unknown, Refused, RspError):
                 await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
-        frames = self._symbolize(stop, threads) if self._symbolize else []
+        frames: list[str] = []
+        if self._symbolize is not None:
+            try:
+                frames = self._symbolize(stop, threads)
+            except Exception as exc:  # noqa: BLE001 - S4b: a raising hook must not cancel the server's task group; the stop stays recorded
+                self.log.add("note", f"symbolizing the stop failed: {type(exc).__name__}")
+                frames = []
         self.last_summary = {"kind": kind, "signal": stop.signal, "thread": stop.thread, "pc": stop.registers.get("pc"), "frames": frames[:8]}
         if self._run_dir is not None:
             path = self._run_dir / "catch" / f"stop-{number}.json"

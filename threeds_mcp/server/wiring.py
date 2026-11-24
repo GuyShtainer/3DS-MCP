@@ -55,6 +55,7 @@ from threeds_mcp.files import vfile
 from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.hbtools import build_hb_tools
@@ -104,6 +105,7 @@ class Wiring:
     arm_link: ArmLink | None = None  # the link's ARM for the gate (M5-1); None for an inert console
     arming: Any = None  # the one LaunchArming (KIT-PLAN R1.11): every launch and every DISARM goes through it
     runner: LinkRunner | None = None  # its links carry the catch session's STATUS observer (S5, N8)
+    symbolize: Any = None  # the catch's frame-hook provider (S4): process name -> hook
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
@@ -137,6 +139,7 @@ class Wiring:
         client.configure_catch(CatchDeps(latch=lambda _cid, reason, text: gate.latch_from_task(_cid, reason, text),
                                          console_id=gate.console_id, touch=gate.lock.touch, hooks=hooks, run_dir=run_dir,
                                          record_dir=gate.directory,
+                                         symbolize=self.symbolize,
                                          mark_owed=arming.mark_owed if arming is not None else None,
                                          armed_bits=arming.bits if arming is not None else None))  # fmt: skip
         gate.set_catch_probe(lambda: (live := client.catch_session) is not None and live.ended is None)  # R1.5: the lock is kept while a session is live
@@ -341,6 +344,7 @@ def build_wiring(
     link_hooks = build_link_hooks(runner)
     arming = LaunchArming(client, link_hooks)  # R1.11: built once; every launcher and every DISARM goes through it
     wiring.arming, wiring.runner = arming, runner
+    wiring.symbolize = make_symbolize_provider(client.resolve_target, manifests.crash_symbols, state_dir() / "symcache")
     wiring.extras.append(lambda: _catch_status(client, arming))
     wiring.specs = [
         *inputs,
