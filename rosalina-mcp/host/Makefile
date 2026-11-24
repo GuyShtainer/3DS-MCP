@@ -95,8 +95,8 @@ $(BUILD)/test_autostart_old: test_autostart.c ../src/core/autostart.c ../src/cor
 	$(CC) $(CFLAGS) -DMCP_OLD3DS_OK -o $@ test_autostart.c ../src/core/autostart.c ../src/core/rngfb.c ../src/core/ini.c ../src/core/numtext.c ../src/core/sha256.c
 $(BUILD)/test_sense_probe: test_sense_probe.c ../src/core/sense_probe.c ../src/core/sense_probe.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_sense_probe.c ../src/core/sense_probe.c
-$(BUILD)/test_lists: test_lists.c ../src/core/lists.c $(M1A1_H) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c
+$(BUILD)/test_lists: test_lists.c ../src/core/lists.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_lists.c ../src/core/lists.c ../src/core/numtext.c
 
 $(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ../src/core/plat.h policy_vectors.txt | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_policy.c ../src/core/policy.c
@@ -104,8 +104,8 @@ $(BUILD)/test_policy: test_policy.c ../src/core/policy.c ../src/core/policy.h ..
 $(BUILD)/test_journal: test_journal.c ../src/core/journal.c ../src/core/journal.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_journal.c ../src/core/journal.c plat_mem.c
 
-$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c plat_mem.c
+$(BUILD)/test_fsseq: test_fsseq.c ../src/core/fsseq.c ../src/core/fsseq.h ../src/core/journal.c ../src/core/journal.h ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c ../src/core/lists.h ../src/core/plat.h plat_mem.c plat_mem.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_fsseq.c ../src/core/fsseq.c ../src/core/journal.c ../src/core/sha256.c ../src/core/lists.c ../src/core/numtext.c plat_mem.c
 
 # M1s-1
 M1S1_CORE := ../src/core/numtext.c ../src/core/journal.c ../src/core/session.c ../src/core/cmd.c ../src/core/cmd_sys.c ../src/core/cmd_link.c ../src/core/cmd_shot.c ../src/core/shot_timing.c ../src/core/cmd_fs.c ../src/core/fsseq.c ../src/core/policy.c ../src/core/lists.c ../src/core/ini.c ../src/core/crc32.c ../src/core/b32.c ../src/core/pixfmt.c ../src/core/proto.c ../src/core/hmac.c ../src/core/sha256.c

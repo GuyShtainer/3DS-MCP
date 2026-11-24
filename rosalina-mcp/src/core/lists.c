@@ -5,6 +5,8 @@
 
 #include <string.h>
 
+#include "numtext.h"
+
 /* ---- shared helpers ---- */
 
 /* The next line of data from *pos: start and length (no newline). Returns 0, or -1 when there is no newline
@@ -38,53 +40,6 @@ static int strip_end(const uint8_t *data, size_t len, size_t *body)
     return 0;
 }
 
-/* decimal without sign or leading zero, at most max_digits digits, value <= hi. Returns bytes used or -1. */
-static int scan_dec(const uint8_t *s, size_t n, size_t max_digits, uint64_t hi, uint64_t *out)
-{
-    uint64_t v = 0;
-    size_t i = 0;
-    while (i < n && s[i] >= (uint8_t)'0' && s[i] <= (uint8_t)'9') {
-        unsigned d = (unsigned)(s[i] - (uint8_t)'0');
-        if (i >= max_digits || v > (UINT64_MAX - d) / 10u) {
-            return -1;
-        }
-        v = v * 10u + d;
-        i++;
-    }
-    if (i == 0u || (i > 1u && s[0] == (uint8_t)'0') || v > hi) {
-        return -1;
-    }
-    *out = v;
-    return (int)i;
-}
-
-static int hex_digit(uint8_t c)
-{
-    if (c >= (uint8_t)'0' && c <= (uint8_t)'9') {
-        return (int)(c - (uint8_t)'0');
-    }
-    if (c >= (uint8_t)'a' && c <= (uint8_t)'f') {
-        return 10 + (int)(c - (uint8_t)'a');
-    }
-    return -1;
-}
-
-static int scan_hex(const uint8_t *s, size_t n, size_t digits, uint8_t *bytes_out)
-{
-    if (n < digits || digits % 2u != 0u) {
-        return -1;
-    }
-    for (size_t i = 0; i < digits; i += 2u) {
-        int hi = hex_digit(s[i]);
-        int lo = hex_digit(s[i + 1u]);
-        if (hi < 0 || lo < 0) {
-            return -1;
-        }
-        bytes_out[i / 2u] = (uint8_t)((hi << 4) | lo);
-    }
-    return 0;
-}
-
 /* ---- owned.txt ---- */
 
 static int owned_line(const uint8_t *s, size_t n, OwnedEntry *e)
@@ -94,7 +49,7 @@ static int owned_line(const uint8_t *s, size_t n, OwnedEntry *e)
     uint64_t size;
     int used;
     size_t at = 16u;
-    if (n < 16u + 1u + 1u + 1u + 1u || scan_hex(s, n, 16u, idb) != 0 || s[16] != (uint8_t)' ') {
+    if (n < 16u + 1u + 1u + 1u + 1u || nt_scan_hex(s, n, 16u, idb) != 0 || s[16] != (uint8_t)' ') {
         return -1;
     }
     e->id = 0;
@@ -102,7 +57,7 @@ static int owned_line(const uint8_t *s, size_t n, OwnedEntry *e)
         e->id = (e->id << 8) | idb[i];
     }
     at++;
-    used = scan_dec(s + at, n - at, 5u, 0xFFFFu, &ver);
+    used = nt_scan_dec(s + at, n - at, 5u, 0xFFFFu, &ver);
     if (used < 0) {
         return -1;
     }
@@ -111,7 +66,7 @@ static int owned_line(const uint8_t *s, size_t n, OwnedEntry *e)
         return -1;
     }
     at++;
-    used = scan_dec(s + at, n - at, 20u, UINT64_MAX, &size);
+    used = nt_scan_dec(s + at, n - at, 20u, UINT64_MAX, &size);
     if (used < 0 || at + (size_t)used != n) {
         return -1;
     }
@@ -171,27 +126,19 @@ static void put_bytes(Out *o, const char *s, size_t n)
 
 static void put_dec(Out *o, uint64_t v)
 {
-    char tmp[20];
-    size_t n = 0;
-    do { /* bounded: at most 20 digits */
-        tmp[n++] = (char)('0' + (unsigned)(v % 10u));
-        v /= 10u;
-    } while (v != 0u);
-    while (n > 0u) {
-        n--;
-        put_bytes(o, &tmp[n], 1u);
-    }
+    char t[20];
+    put_bytes(o, t, nt_dec(t, v));
 }
 
 static void put_hex(Out *o, const uint8_t *b, size_t n)
 {
-    static const char digits[] = "0123456789abcdef";
-    for (size_t i = 0; i < n; i++) {
-        char two[2];
-        two[0] = digits[b[i] >> 4];
-        two[1] = digits[b[i] & 15u];
-        put_bytes(o, two, 2u);
+    char t[2u * LISTS_EPOCH_POOL_LEN];
+    if (n > LISTS_EPOCH_POOL_LEN) { /* the callers pass 8 (an id) or the pool */
+        o->bad = 1;
+        return;
     }
+    nt_hex_bytes(t, b, n);
+    put_bytes(o, t, 2u * n);
 }
 
 int owned_format(const OwnedList *l, char *out, size_t cap, size_t *written)
@@ -340,9 +287,9 @@ int epoch_parse(const uint8_t *data, size_t len, EpochRec *out)
     if (data == NULL || len < 2u + 64u + 1u || len > LISTS_EPOCH_FILE_MAX) {
         return -1;
     }
-    used = scan_dec(data, len, 10u, 0xFFFFFFFEu, &boot); /* 0xFFFFFFFF would wrap on the caller's increment */
+    used = nt_scan_dec(data, len, 10u, 0xFFFFFFFEu, &boot); /* 0xFFFFFFFF would wrap on the caller's increment */
     if (used < 0 || (size_t)used + 1u + 64u + 1u != len || data[used] != (uint8_t)' ' ||
-        data[len - 1u] != (uint8_t)'\n' || scan_hex(data + used + 1, 64u, 64u, out->pool) != 0) {
+        data[len - 1u] != (uint8_t)'\n' || nt_scan_hex(data + used + 1, 64u, 64u, out->pool) != 0) {
         memset(out, 0, sizeof *out);
         return -1;
     }
