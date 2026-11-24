@@ -369,7 +369,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
                 what += " (process killed)" if how == "killed" else ""
             elif live is not None:
                 lost = report_loss(live, safe_lines([live.status_line()]))
-                what = f"the catch had already ended ({live.ended.why if live.ended else ''})"
+                why = live.ended.why if live.ended else ""
+                what = "the catch had already ended: the app exited" if why == "exited" else f"the catch had already ended ({why})"  # N4
             name = client.resolve_target(live.name).name if live is not None else ""
             note = await arming.owe_disarm(session, name)
             if note is None and live is None:

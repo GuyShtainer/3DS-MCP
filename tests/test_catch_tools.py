@@ -177,6 +177,15 @@ async def test_end_running_detaches_and_disarms_once(isolated_env, tmp_path) -> 
         assert rig.g.stub.sent("D") != [] or rig.g.stub.attached is None
 
 
+async def test_end_after_a_clean_exit_says_exited(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, _ = tools(rig, Hooks())
+        await _caught(rig, specs)
+        await rig.g.client.catch_session.end_exited(b"W00")
+        result = await specs["n3ds_catch_end"](None)
+        assert not result.is_error and "the app exited" in result.text  # N4
+
+
 async def test_end_stopped_is_refused_without_kill(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path) as rig:
         specs, _ = tools(rig)
