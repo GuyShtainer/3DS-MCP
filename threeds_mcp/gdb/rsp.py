@@ -125,6 +125,10 @@ class RspStream:
             except OSError:
                 pass
 
+    def raw_socket(self):  # noqa: ANN201 - the platform socket, or None when the stream has none (a test pipe)
+        """The underlying socket, for options a catch session sets (keepalive, R1.4 (c))."""
+        return self._stream.extra(anyio.abc.SocketAttribute.raw_socket, None)
+
     async def peer_closed(self, wait: float) -> bool:
         """True when the stub has closed the connection (a reboot looks like this); waits at most ``wait`` s."""
         try:

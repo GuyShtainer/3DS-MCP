@@ -205,6 +205,20 @@ class CatchDeps:
     armed_bits: Callable[[], int] | None = None
 
 
+class _UnlockedReader:
+    """The resume proof's view of the client: ``lost()`` holds the client's ``_lock`` while it runs the proof, so its reads must not
+    take it again (anyio's lock is not re-entrant)."""
+
+    def __init__(self, client: GdbClient) -> None:
+        self._client = client
+
+    def resolve_target(self, target: str) -> Manifest:
+        return self._client.resolve_target(target)
+
+    async def read(self, target: str, symbol: str, count: int) -> bytes:
+        return await self._client.read(target, symbol, count, _locked=False)
+
+
 class GdbClient:
     """Implements ``GdbFacade`` (``processes``, ``read``, ``last_luma``, ``check``) plus ``kill`` / ``launch`` / ``clock_refresh`` helpers."""
 
@@ -460,17 +474,17 @@ class GdbClient:
             return found
 
     # ---- boot.txt, symbols ---------------------------------------------------------------------------
-    async def _boot(self, manifest: Manifest) -> BootBlock:
-        return (await self._boot_text(manifest))[0]
+    async def _boot(self, manifest: Manifest, *, _locked: bool = True) -> BootBlock:
+        return (await self._boot_text(manifest, _locked=_locked))[0]
 
-    async def _boot_text(self, manifest: Manifest) -> tuple[BootBlock, str]:
+    async def _boot_text(self, manifest: Manifest, *, _locked: bool = True) -> tuple[BootBlock, str]:
         """(the last boot block, the boot file text it came from): no shared attribute is read between awaits."""
         path = boot_path(manifest)
         if path is None:
             raise Refused(Reason.BAD_ARGUMENT, f"manifest {manifest.name} lists no boot.txt")
         in_probe = _in_probe_tree(path)
         if in_probe:  # path-based, whatever the flags (review M2): a boot file the app owns keeps Phase 1's rules
-            await self._require_hello(manifest)
+            await self._require_hello(manifest, _locked=_locked)
         try:
             raw = await (self._files.get_probe_answer(path, proc8=manifest.process_name[:8]) if in_probe else self._files.get(path))  # type: ignore[attr-defined]
             text = raw.decode(errors="replace")
@@ -482,13 +496,13 @@ class GdbClient:
             self._on_boot(manifest.name, text)  # the manifest registry re-resolves the regions from this boot.txt
         return parse_last_block(text), text
 
-    async def _require_hello(self, manifest: Manifest) -> None:
+    async def _require_hello(self, manifest: Manifest, *, _locked: bool = True) -> None:
         """A boot file inside the probe tree (``sdmc:/3ds-mcp/probe/``: the probe's own append at ``mcpprobe_start``) is read
         only after a ``hello`` was answered in the running pid (that proves ``mcpprobe_start`` ran, i.e. the app closed its
         boot block; PLAN 3.8). The rule depends on the PATH, never on the flags: with the probe flags off no hello can have
         been answered, so such a read is REFUSED PROBE_ABSENT (fail closed). A boot file the app owns, outside the probe
         tree (the test app's ``sdmc:/3ds-mcp/testapp/boot.txt``), is read as in Phase 1."""
-        found = await self.processes()
+        found = await self.processes() if _locked else (await self._list())[1]  # unlocked: the caller (the resume proof) holds ``_lock``
         pids = [p.pid for p in found if process_key(p.name) == process_key(manifest.process_name)]
         if self._hello_seen is None or len(pids) != 1 or not self._hello_seen(manifest, pids[0]):
             raise Refused(Reason.PROBE_ABSENT, "no `hello` answered in this pid yet: the boot block may still be open")
@@ -550,7 +564,7 @@ class GdbClient:
         return budget
 
     # ---- read ---------------------------------------------------------------------------------------
-    async def read(self, target: str, where: str | int, length: int) -> bytes:
+    async def read(self, target: str, where: str | int, length: int, *, _locked: bool = True) -> bytes:
         """Read ``length`` bytes of manifest process ``target`` at a symbol (from ``boot.txt``) or an address.
 
         Raises ``Refused`` (nothing attached), ``Unknown`` (a crash, a vanished process or a detach that was not
@@ -561,10 +575,10 @@ class GdbClient:
         self._require_flag("gdb_attach")
         build_wanted = bool(manifest.build_id_symbol)
         budget = self._halt_budget(length, build_read=build_wanted)
-        boot = await self._boot(manifest)
+        boot = await self._boot(manifest, _locked=_locked)
         manifest = self.resolve_target(target)  # again: reading boot.txt refreshed the readable regions (wiring)
         address = self._address(manifest, boot, where, length)
-        return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget)
+        return await self._read_checked(manifest, address, length, self._build_check(manifest, boot), budget, _locked=_locked)
 
     async def read_symbol_span(
         self, target: str, symbol: str, offset: int, length: int, *, boot: BootBlock | None = None
@@ -945,13 +959,17 @@ class GdbClient:
                 return True
             return False
 
-    async def launch(self, app: str = TEST_APP_NAME) -> ProcessInfo:
+    async def launch(self, app: str = TEST_APP_NAME, catch: bool = False) -> ProcessInfo:
         """Start manifest app ``app`` (``vRun`` of its title id from the SD card), let it run and wait until it is listed.
 
         The test app by default; any other app with an accepted manifest (request X7: a title the link installed; the caller
         proves that, ``gdb/`` does not know the link). The never-attach list is checked first, as for every target. Needs
         ``gdb_launch_vrun`` (``vRun`` is not an attach, so not ``gdb_attach``). OK only when the app appears within
         ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
+
+        ``catch=True`` (KIT-PLAN 2.K1): the debugger stays attached and the app runs under a ``CatchSession``. A live session is
+        checked at method entry, before ``process_changing`` (R1.4 (d), (b)): a stopped one REFUSES the launch, a running one
+        is ended with a checked ``D`` first. A catch asked before the server's task group exists is REFUSED ``catch_unready``.
         """
         self._require_flag("gdb_launch_vrun")
         is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
@@ -961,8 +979,20 @@ class GdbClient:
         if is_denied(manifest.process_name):
             raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
         name, title_id = manifest.process_name, manifest.title_id.upper()
+        if catch and (self._spawn is None or self._catch_deps is None):
+            raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
+        self.catch_note = ""
+        held = self._live_catch()
+        if held is not None and held.state == "stopped":
+            raise Refused(Reason.CATCH_STOPPED, f"a catch run holds {held.name} stopped on a fault: collect it and end it (n3ds_catch_end) before a launch")
         async with self._lock:
+            held = self._live_catch()
+            if held is not None:  # running: end it cleanly first (R1.4 (d)); an unconfirmed D is UNKNOWN and latched by the session
+                await held.end(why="another launch")
+                await self._release_session(held)
             self._event("process_changing", manifest.name)
+            if catch:
+                await self._end_attached_checked()
             await self._drop()
             conn, found = await self._list()
             if self._unique(found, name) is not None:
@@ -971,7 +1001,7 @@ class GdbClient:
             args = ";".join(a.encode().hex() for a in (title_id, SD_MEDIA))
             halt = _Halt(anyio.current_time())
 
-            async def body() -> None:
+            async def body() -> bytes:
                 halt.possibly = True  # BEFORE the first byte of vRun: the new process starts halted at its entry
                 reply = await self._timed(conn, f"vRun;{args}", halt, timeout)
                 if reply[:1] == b"E":
@@ -980,10 +1010,86 @@ class GdbClient:
                     raise GdbError(f"vRun refused: {reply[:40]!r}")
                 conn.attached_pid = stop_pid(reply)
                 self._owned.add(normalise(name))
-                await self._detach(conn, halt, timeout)
+                if not catch:
+                    await self._detach(conn, halt, timeout)
+                return reply  # a caught launch returns the open stream and the entry stop instead of detaching (S2)
 
-            await self._halting(name, halt, body)
+            entry = await self._halting(name, halt, body)
+            if catch:
+                return await self._handover(conn, entry, name, frozenset(p.pid for p in found), timeout)
             return await self._await_listed(timeout, name)
+
+    async def _end_attached_checked(self) -> None:
+        """R1.4 (g): a session never starts beside ``_attached``; that attachment is ended with a checked ``D`` first (an
+        unconfirmed one is UNKNOWN and no session starts)."""
+        conn = self._conn
+        if self._attached is None or conn is None:
+            return
+        halt = _Halt(anyio.current_time(), possibly=True)
+        await self._halting(self._attached.name, halt, lambda: self._detach(conn, halt, self._rsp_timeout))
+        self._set_attached(None)
+
+    async def _handover(self, conn: RspStream, entry: bytes, name: str, before: frozenset[int], timeout: float) -> ProcessInfo:
+        """S2: one step after ``_halting`` returns. B1's record first (a failed write: a checked ``D`` and an uncaught launch), then
+        the session takes the stream and the entry stop; while the app is still stopped at its entry it is confirmed listed (the
+        session's stopped ``osdata``), its thread selected, and ``c`` sent through the session. A failure after the session exists
+        is the session's own loss (R1.4 (c))."""
+        deps = self._catch_deps
+        assert deps is not None and self._spawn is not None  # noqa: S101 - launch checked both before any packet
+        pid = conn.attached_pid or 0
+        try:
+            catchrecord.write(deps.console_id, pid, "stopped", directory=deps.record_dir)
+        except catchrecord.CatchRecordError:
+            halt = _Halt(anyio.current_time(), possibly=True)
+            await self._halting(name, halt, lambda: self._detach(conn, halt, timeout))
+            self.catch_note = "catch off: the catch record could not be written"
+            return await self._await_listed(timeout, name)
+        raw = conn.raw_socket()
+        if raw is not None:
+            set_keepalive(raw)
+        latch, console_id = deps.latch, deps.console_id
+
+        async def session_latch(reason: Reason, text: str) -> None:
+            await latch(console_id, reason, text)
+
+        async def proof() -> str:
+            from threeds_mcp.gdb.proof import resume_proof  # noqa: PLC0415 - proof.py imports this module
+
+            return await resume_proof(_UnlockedReader(self), name)
+
+        session = CatchSession(
+            conn, pid=pid, name=name, console_id=console_id, latch=session_latch, proof=proof, lock=self._lock,
+            run_dir=deps.run_dir() if deps.run_dir else None, record_dir=deps.record_dir, timeout=timeout,
+            halt_budget=self._calibration.param("halt_budget_s"), touch=deps.touch, before=before,
+            boot_count=deps.boot_count() if deps.boot_count else None,
+        )  # fmt: skip
+        self._conn = None  # the session owns the stream; ``_check`` stays so ``check`` answers from it while the session lives
+        self._catch = session
+        session.bind_spawn(self._spawn)
+        session.start(self._spawn)
+        if deps.hooks is not None:
+            for remove in deps.hooks(session):
+                session.add_unhook(remove)
+        try:
+            await session.on_stop(entry, entry=True)
+            found = [ProcessInfo(p, n) for p, n in parse_processes(await session.osdata())]
+            self._note_processes(found)
+            proc = self._unique(found, name)
+            if proc is None or proc.pid != pid:
+                await session.end(kill_if_stopped=True, why="not listed")
+                await self._release_session(session)
+                raise GdbError(f"vRun succeeded but {name} is not in the process list: the catch was ended")
+            thread = session.last_stop.thread if session.last_stop else ""
+            if re.fullmatch(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+", thread):
+                await session.request(f"Hg{thread}", "ok")
+            await session.continue_()
+            return proc
+        except (Unknown, Refused, GdbError):
+            raise
+        except BaseException as exc:  # a cancel too: the app is stopped under the debugger, so this is the session's loss
+            with anyio.CancelScope(shield=True):
+                await session.lose(f"launch handover error: {type(exc).__name__}")
+            raise
 
     async def _await_listed(self, timeout: float, name: str = TEST_APP_NAME) -> ProcessInfo:
         """Poll ``osdata`` until the launched app is listed (exactly once), else ``Unknown`` + latch."""

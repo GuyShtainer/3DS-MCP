@@ -126,3 +126,33 @@ async def client_with_session(g: object, tmp_path: Path, *, proof_text: str = ""
                 if session.ended is None:
                     await session.stream.aclose()
             tasks.cancel_scope.cancel()
+
+
+@asynccontextmanager
+async def catch_client(tmp_path: Path, *, spawn: bool = True, flags: tuple[str, ...] = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")) -> AsyncIterator[ClientRig]:
+    """A real ``GdbClient`` on a stub with catch wired: deps (latch list, run dir, record dir) and a task group for the reader."""
+    from tests.fakes.gdb import gdb_calibration, gdb_rig
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.gdb.client import CatchDeps
+
+    events: list[str] = []
+    async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=flags), on_event=lambda e, n: events.append(e)) as g:
+        g.stub.processes = [p for p in g.stub.processes if p.name != g.stub.app_name]  # vRun starts it
+        out = ClientRig(g, None)  # type: ignore[arg-type]
+        out.events = events  # type: ignore[attr-defined]
+
+        async def latch(console_id: str, reason: Reason, text: str) -> None:
+            out.latches.append((reason, text))
+
+        g.client.configure_catch(CatchDeps(latch=latch, run_dir=lambda: tmp_path / "run", record_dir=tmp_path))
+        async with anyio.create_task_group() as tasks:
+            if spawn:
+                g.client.set_spawn(tasks.start_soon)
+            try:
+                yield out
+            finally:
+                session = g.client.catch_session
+                with anyio.CancelScope(shield=True):
+                    if session is not None and session.ended is None:
+                        await session.stream.aclose()
+                tasks.cancel_scope.cancel()
