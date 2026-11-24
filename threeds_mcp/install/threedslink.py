@@ -165,20 +165,38 @@ def send_file(host: str, name: str, data: bytes, args: Sequence[str] = (), *, po
                     raise SendLost("the connection broke before the file began") from exc
                 raise SendUnsettled("the connection broke after the file began; the app may be running") from exc
         if listener is not None:
-            _collect(listener, result, sink, stdio_first_s, stdio_total_s)
+            _collect(listener, result, sink, stdio_first_s, stdio_total_s, _addresses(host))
         return result
     finally:
         if listener is not None:
             listener.close()
 
 
-def _collect(listener: socket.socket, result: SendResult, sink: Callable[[str], None] | None, first_s: float, total_s: float) -> None:
-    """Accept the app's stdio connection (waiting ``first_s`` for it) and copy its lines until it closes or ``total_s`` passes."""
-    listener.settimeout(first_s)
+def _addresses(host: str) -> frozenset[str]:
+    """The addresses ``host`` stands for: the only peer the app's output may come from."""
     try:
-        conn, _peer = listener.accept()
+        return frozenset(str(info[4][0]) for info in socket.getaddrinfo(host, None, socket.AF_INET)) | {host}
     except OSError:
-        return  # the app never connected back: not an error, the run started
+        return frozenset({host})
+
+
+def _collect(listener: socket.socket, result: SendResult, sink: Callable[[str], None] | None, first_s: float, total_s: float,
+             console: frozenset[str]) -> None:
+    """Accept the app's stdio connection (waiting ``first_s`` for it) and copy its lines until it closes or ``total_s`` passes.
+    Only a peer at the console's address counts: any other connection is closed and the wait goes on."""
+    first_end = time.monotonic() + first_s
+    while True:
+        left = first_end - time.monotonic()
+        if left <= 0:
+            return  # the app never connected back: not an error, the run started
+        listener.settimeout(left)
+        try:
+            conn, peer = listener.accept()
+        except OSError:
+            return
+        if peer[0] in console:
+            break
+        conn.close()
     end = time.monotonic() + total_s
     pending = b""
     with conn:

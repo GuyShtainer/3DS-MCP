@@ -94,3 +94,25 @@ def test_random_bytes_never_make_a_chunk_over_16_kib():
     result = tl.send_file("127.0.0.1", "a.3dsx", data, port=fake.port)
     fake.thread.join(5)
     assert fake.oversize == 0 and fake.file == data and result.chunks >= 4
+
+
+def test_a_stranger_cannot_put_lines_into_stdout():
+    """Only the console's address counts: a connection from another address is closed and its lines never reach the result."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def stranger() -> None:  # this machine is not the console (203.0.113.9 is): its connection is the stranger's
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+            c.sendall(b"evil\n")
+            threading.Event().wait(0.3)
+
+    t = threading.Thread(target=stranger)
+    t.start()
+    result = tl.SendResult()
+    got: list[str] = []
+    tl._collect(listener, result, got.append, 1.0, 2.0, frozenset({"203.0.113.9"}))
+    t.join(5)
+    listener.close()
+    assert result.stdio == [] and got == []
