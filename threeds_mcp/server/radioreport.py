@@ -38,7 +38,7 @@ NO_RETURN_WORDS = (
     "says low memory, close the open applet and press A."
 )
 CLEAR_LATCH = "clear the latch in the guard window once the console answers"
-CUT_BY_REBOOT_WORDS = ("the console restarted during the off time (by hand, or a crash); the radio is on again (end reason 5); what "
+CUT_BY_REBOOT_WORDS = ("the console restarted during the off time (by hand, or a crash); the radio is on again; what "
                        "was armed is off; the stream stopped")
 NOT_RECEIVED_WORDS = "the console did not act"
 BUSY_REPLY_WORDS = {  # a direct BUSY reply carries the detail (WIRELESS-OFF.md 26.3)
@@ -113,14 +113,17 @@ def stop_advice(names: list[str], *, lost: bool) -> str:
     return f"{' and '.join(names)} {lead}{advice}"
 
 
-def classify(asked: Asked, facts: RadioFacts, *, agreed: bool = False) -> Verdict:
-    """Class what the console said after the off. ``agreed``: a ``wait=false`` call whose reply was lost and whose one try passed:
-    ``started`` and ``done ok`` both read as the console's agreement."""
+def classify(asked: Asked, facts: RadioFacts) -> Verdict:
+    """Class what the console said after the off. ``done ok`` gets the full check (end reason 1 to 3 and the count one higher) and
+    ``started`` or ``pending`` after the re-ask is UNKNOWN, on every path (rev2 amendment of 26.4, review S2): with the link up the
+    radio cannot really be off."""
     status = facts.status
     stopped = stopped_names(asked)
     base: dict[str, object] = {"asked_s": asked.seconds, "back_after_s": round(facts.back_after_s, 1), "stopped": stopped}
     if facts.op_state is None:  # the boot count moved: the op id says nothing, every part of the state is read back
-        return Verdict(FAILED, "cut_by_reboot", f"cut_by_reboot: {CUT_BY_REBOOT_WORDS}", base, rearm_bits(asked, status))
+        seen_end = "not read" if status.radio_end is None else str(status.radio_end)
+        return Verdict(FAILED, "cut_by_reboot", f"cut_by_reboot: {CUT_BY_REBOOT_WORDS} (end reason read: {seen_end})", base,
+                       rearm_bits(asked, status))
     state, end, count = facts.op_state, status.radio_end, status.radio_count
     seen = f"end reason {end}, off count {count} (before the call: {asked.pre_end}, {asked.pre_count})"
     if state in (frames.OpState.NOT_SEEN, frames.OpState.CANCELLED):
@@ -129,11 +132,9 @@ def classify(asked: Asked, facts: RadioFacts, *, agreed: bool = False) -> Verdic
         return Verdict(UNKNOWN, "op_unknown", f"the console cannot say what became of the off; {seen}", base)
     if state is frames.OpState.DONE_ERROR:
         return _failed_after_ok(asked, facts, base, seen)
-    if state in (frames.OpState.STARTED, frames.OpState.PENDING) and not agreed:
+    if state in (frames.OpState.STARTED, frames.OpState.PENDING):
         return Verdict(UNKNOWN, "still_started", f"the off still reads {state.name.lower()} on the console after 60 s; {seen}", base)
-    if agreed:
-        return Verdict(OK, "agreed", "the console agreed to the off and was back before it could be read as ended", base)
-    plus_one = asked.pre_count is None or count == (asked.pre_count + 1) & 0xFF
+    plus_one = asked.pre_count is not None and count == (asked.pre_count + 1) & 0xFF  # no pre-read: nothing to compare (N2)
     if end in ENDED_BY and plus_one:
         data = {**base, "off_ms": status.radio_ms, "ended_by": ENDED_BY[end]}
         return Verdict(OK, "ok", "", data, rearm_bits(asked, status))

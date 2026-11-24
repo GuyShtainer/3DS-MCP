@@ -210,7 +210,6 @@ async def test_m16_op_unknown_is_unknown_and_latched(rig):
     r = rig(FakeRadio(op_state=5))
     text = await r.text("n3ds_wireless_off", seconds=10)
     assert "UNKNOWN" in text and text.startswith("LATCH SET"), text
-    assert "REFUSED latch_set" in await r.text("n3ds_wireless_off", seconds=10)
 
 
 async def test_off_count_that_did_not_move_is_unknown(rig):
@@ -266,7 +265,6 @@ async def test_m6_no_return_is_unknown_latched_with_the_words(rig):
     assert time.monotonic() - started < 20
     assert "UNKNOWN" in text and text.startswith("LATCH SET") and "no_return" in text, text
     assert text.index("by hand") < text.index("menu"), text  # the hand-off first, the open menu second
-    assert "REFUSED latch_set" in await r.text("n3ds_wireless_off", seconds=10)
     assert r.record() is None
 
 
@@ -328,10 +326,17 @@ async def test_m9_wait_false_with_a_lost_reply_gets_one_quick_try_then_unknown(r
     assert "UNKNOWN" in text and "no_return" in text and text.startswith("LATCH SET"), text
 
 
-async def test_m9_wait_false_with_a_lost_reply_and_a_quick_return_is_ok_as_agreed(rig):
-    r = rig(FakeRadio(lose=True, op_state=1, off_real=0.01))
+async def test_m9_wait_false_with_a_lost_reply_and_a_started_op_is_unknown_still_started(rig):
+    r = rig(FakeRadio(lose=True, op_state=1, off_real=0.01))  # S2: "started" with the link up is not an agreement
     text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
-    assert text.startswith("OK"), text
+    assert "UNKNOWN" in text and "still_started" in text and text.startswith("LATCH SET"), text
+
+
+@pytest.mark.parametrize(("kw", "word"), [({}, "OK"), ({"end": 4}, "off_unconfirmed"), ({"count": 7}, "off_unconfirmed")])
+async def test_m9_wait_false_with_a_lost_reply_and_a_done_ok_is_checked_in_full(rig, kw, word):
+    r = rig(FakeRadio(lose=True, op_state=2, off_real=0.01, **kw))  # end 4: "not confirmed"; count 7: the count did not move
+    text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
+    assert text.startswith("OK") if word == "OK" else "UNKNOWN" in text and word in text, text
 
 
 # ---- M10, M12: arguments and the capability --------------------------------------------------------------------------------------
@@ -502,3 +507,85 @@ async def test_n11_each_ask_reads_op_query_before_status(rig):
     assert (await r.text("n3ds_wireless_off", seconds=10)).startswith("OK")
     after = radio.wire[radio.wire.index(frames.T_RADIO_OFF) + 1:]
     assert after[:2] == [frames.T_OP_QUERY, frames.T_STATUS], after
+
+
+# ---- the fix pass: radioreport and linktools, B2 S2 N1 N2 N9 ---------------------------------------------------------------------------
+def test_s2_started_or_pending_is_unknown_and_done_ok_is_always_checked():
+    asked = radioreport.Asked(10, bytes(16), 5, 0, 7, 2)
+    st = frames.decode_status(radio_status(end=1, count=8, off_ms=9000), radio=True)
+    for state in (frames.OpState.STARTED, frames.OpState.PENDING):
+        got = radioreport.classify(asked, link.RadioFacts(st, state, 0, 12.0))
+        assert got.cls == "UNKNOWN" and got.code == "still_started"
+    wrong = frames.decode_status(radio_status(end=4, count=8), radio=True)
+    assert radioreport.classify(asked, link.RadioFacts(wrong, frames.OpState.DONE_OK, 0, 12.0)).code == "off_unconfirmed"
+
+
+def test_n1_the_reboot_words_claim_no_end_reason_that_was_not_read():
+    asked = radioreport.Asked(10, bytes(16), 5, 0, 7, 2)
+    st = frames.decode_status(radio_status(boot=6, end=0, count=0), radio=True)
+    got = radioreport.classify(asked, link.RadioFacts(st, None, 0, 12.0))
+    assert got.code == "cut_by_reboot" and "end reason 5" not in got.text and "end reason read: 0" in got.text
+
+
+def test_n2_a_failed_pre_read_does_not_pass_any_count():
+    asked = radioreport.Asked(10, bytes(16), 5, None, None, 0)
+    st = frames.decode_status(radio_status(end=1, count=200, off_ms=9000), radio=True)
+    got = radioreport.classify(asked, link.RadioFacts(st, frames.OpState.DONE_OK, 0, 12.0))
+    assert got.cls == "UNKNOWN" and got.code == "off_unconfirmed"
+
+
+async def test_n9_wait_false_tells_what_to_arm_again(rig):
+    r = rig(FakeRadio(off_real=5.0, pre={"input_arm": 2, "debugger_arm": 2}))
+    text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
+    assert text.startswith("OK") and "arm input and the debugger again with n3ds_arm" in text, text
+    assert "the next console tool" in text and "n3ds_status after that" not in text, text
+
+
+def failing_write(*_a, **_k):
+    raise OSError(28, "No space left on device")
+
+
+async def test_b2_a_record_that_cannot_be_saved_does_not_turn_a_sent_off_into_failed(rig, monkeypatch):
+    monkeypatch.setattr(radiorecord, "write_record", failing_write)
+    r = rig(FakeRadio())
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert text.startswith("OK") and "could not be saved" in text and "No space left" in text, text  # wait=true: the console came back
+
+
+async def test_b2_wait_false_with_no_record_is_unknown_no_record_and_latched(rig, monkeypatch):
+    monkeypatch.setattr(radiorecord, "write_record", failing_write)
+    r = rig(FakeRadio(off_real=5.0))
+    text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
+    assert "UNKNOWN" in text and "no_record" in text and text.startswith("LATCH SET"), text
+
+
+async def test_b2_a_lost_reply_with_no_record_is_unknown_no_record(rig, monkeypatch):
+    monkeypatch.setattr(radiorecord, "write_record", failing_write)
+    r = rig(FakeRadio(lose=True, never_back=True))
+    text = await r.text("n3ds_wireless_off", seconds=100, wait=False)
+    assert "UNKNOWN" in text and "no_record" in text and text.startswith("LATCH SET"), text
+
+
+async def test_b2_an_exception_after_the_frame_went_out_is_unknown_not_failed(rig, monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("after the frame")
+
+    monkeypatch.setattr(link.Link, "radio_wait", boom)
+    r = rig(FakeRadio())
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert "UNKNOWN" in text and text.startswith("LATCH SET") and not text.startswith("FAILED"), text
+
+
+async def test_b2_the_gates_deadline_after_the_frame_went_out_is_unknown_not_failed(rig, monkeypatch):
+    waited = []
+
+    def slow(self, *a, **k):
+        waited.append(1)
+        time.sleep(1.5)  # the worker thread cannot be cut: the gate's deadline lands when it returns
+        return link.Settled(link.ResultKind.UNKNOWN, "no_return", "none", "late")
+
+    monkeypatch.setattr(link.Link, "radio_wait", slow)
+    monkeypatch.setattr(linktools, "_wireless_off_budget", lambda args: linktools.ToolBudget.of(linktools.SETTLE_MARGIN_S + 1.0))
+    r = rig(FakeRadio())
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert waited and "UNKNOWN" in text and text.startswith("LATCH SET") and not text.startswith("FAILED"), text

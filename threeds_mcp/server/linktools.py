@@ -7,6 +7,7 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -36,7 +37,8 @@ TIMER_BUDGET = ToolBudget.of(2 * link.LOST_S + link.RECONNECT_S + 15.0 + SETTLE_
 REBOOT_BUDGET = ToolBudget.of(link.RECONNECT_REBOOT_S + 45.0 + SETTLE_MARGIN_S)
 NET_RELEASE_BUDGET_CAP_S = 1800.0  # the guard lease must cover the budget; the link stops settling at the budget (UNKNOWN no_reconnect_in_budget), because the gate cannot cut a worker thread
 # RADIO_OFF (WIRELESS-OFF.md 26.4). The re-arm is one ``Link.arm`` per bit, each given at most ``ARM_STEP_S`` (the time the gate's own
-# arming step gives one link call, and ``Link.arm`` never runs past the ``budget_s`` it is handed), so two bits need twice that.
+# arming step gives one link call, and ``Link.arm`` never runs past the ``budget_s`` it is handed), so two bits need up to twice that
+# (one ``Link.arm`` can take ``LOST_S`` plus the settle, so a re-arm may report ``no_budget`` sooner than these words suggest, N8).
 RETURN_WINDOW_S = link.RADIO_RETURN_WINDOW_S
 REARM_ALLOWANCE_S = 2 * ARM_STEP_S
 WIRELESS_OFF_BUDGET_CAP_S = NET_RELEASE_BUDGET_CAP_S
@@ -275,8 +277,11 @@ def build_link_tools(
         def left() -> float:
             return max(budget_s - (time.monotonic() - t0), 0.0)
 
+        notes: list[str] = []  # words about what could not be saved (the off-until record)
+
         def run() -> ToolResult:
             with factory(target) as lk:
+                session.mark_effect_pending("a Wi-Fi off may be under way: the console may be off the air")  # before the frame, as linkrun does
                 sent = lk.radio_off(seconds, left())
                 routes.note_status(lk.last_status)
                 if not isinstance(sent, link.RadioOffSent):
@@ -286,10 +291,14 @@ def build_link_tools(
                                           sent.pre.debugger_arm == 2, bool(sent.pre.stream))
                 wall = time.time()
                 until = wall + seconds + RETURN_WINDOW_S
-                radiorecord.write_record(directory, radiorecord.Record(until, seconds, wall, sent.op_id.hex(), sent.pre.boot_count,
-                                                                       (sent.pre.radio_end, sent.pre.radio_count)))
+                try:
+                    radiorecord.write_record(directory, radiorecord.Record(until, seconds, wall, sent.op_id.hex(), sent.pre.boot_count,
+                                                                           (sent.pre.radio_end, sent.pre.radio_count)))
+                except OSError as exc:  # a full disk must not turn a sent off into FAILED (review B2)
+                    notes.append(f"the off-until record could not be saved ({exc.strerror or type(exc).__name__}); other tools will not "
+                                 "know the console is off")
                 if not wait:
-                    return _no_wait(lk, sent, asked, until, left, directory)
+                    return _no_wait(lk, sent, asked, until, left, directory, saved=not notes)
                 got = lk.radio_wait(sent, seconds, budget_s=left())
                 if got.kind is not link.ResultKind.OK or not isinstance(got.value, link.RadioFacts):
                     verdict = radioreport.no_return_verdict(asked, radiorecord.local_time_text(until))
@@ -301,7 +310,10 @@ def build_link_tools(
                 radiorecord.delete_record(directory)  # wait=true: gone whatever the result (an UNKNOWN latches anyway)
                 return result
 
-        result = await anyio.to_thread.run_sync(run)
+        result = await anyio.to_thread.run_sync(run)  # an exception or the gate's deadline leaves the mark: the gate ends it UNKNOWN
+        session.clear_effect_pending()  # the thread returned a verdict; an UNKNOWN verdict is latched by the gate itself
+        if notes:
+            result = dataclasses.replace(result, text=f"{result.text}; {'; '.join(notes)}" if result.text else "; ".join(notes))
         routes.mark_lost("the console's Wi-Fi was turned off: it may be unreachable")  # the next call detects again
         return result
 
@@ -318,22 +330,37 @@ def build_link_tools(
         return settled_result(settled, "wireless off", route="link")
 
     def _no_wait(lk: link.Link, sent: link.RadioOffSent, asked: radioreport.Asked, until: float, left: Callable[[], float],
-                 directory: Path) -> ToolResult:
-        """wait=false: OK at the reply; a lost reply gets one try at t0 + 10 s."""
+                 directory: Path, *, saved: bool) -> ToolResult:
+        """wait=false: OK at the reply; a lost reply gets one try at t0 + 10 s. With no record saved nothing can settle the off later,
+        so a result that leaves it open is UNKNOWN ``no_record`` (latched)."""
         when = radiorecord.local_time_text(until)
         names = radioreport.stopped_names(asked)
         advice = radioreport.stop_advice(names, lost=False)
         if sent.reply is not None:
-            text = (f"the console agreed; it cannot be reached until about {when}; call n3ds_status after that to read off_ms and how it "
-                    f"ended" + (f"; {advice}" if advice else ""))
+            if not saved:
+                return unknown(Reason.LINK_UNSETTLED, f"no_record: the console agreed to the off and cannot be reached until about {when}, but the "
+                               f"off-until record could not be saved, so nothing will settle it later; {radioreport.CLEAR_LATCH}",
+                               code="no_record", asked_s=asked.seconds, until=when, stopped=names)
+            text = (f"the console agreed; it cannot be reached until about {when}; the next console tool (for example n3ds_preflight) settles "
+                    f"the off and n3ds_status then shows off_ms and how it ended" + (f"; {advice}" if advice else "")
+                    + _rearm_advice(sent))
             return ok(text, asked_s=asked.seconds, until=when, stopped=names)
         got = lk.radio_wait(sent, asked.seconds, budget_s=left(), one_try=True)
         if got.kind is link.ResultKind.OK and isinstance(got.value, link.RadioFacts):
-            verdict = radioreport.classify(asked, got.value, agreed=True)
+            verdict = radioreport.classify(asked, got.value)
             radiorecord.delete_record(directory)
             return _verdict_result(verdict, [])
+        if not saved:
+            return unknown(Reason.LINK_UNSETTLED, f"no_record: the console may be off the air until about {when}, and the off-until record could "
+                           f"not be saved; {radioreport.CLEAR_LATCH}", code="no_record", asked_s=asked.seconds)
         return unknown(Reason.LINK_UNSETTLED, f"no_return: the console may be off the air until about {when}; if it answers after that, "
                        f"{radioreport.CLEAR_LATCH}", code="no_return", asked_s=asked.seconds)
+
+    def _rearm_advice(sent: link.RadioOffSent) -> str:
+        """wait=false never re-arms: say what to arm again after the return (N9)."""
+        pre = sent.pre
+        armed = [name for name, on in (("input", pre.input_arm == 2), ("the debugger", pre.debugger_arm == 2)) if on]
+        return f"; after the return, arm {' and '.join(armed)} again with n3ds_arm" if armed else ""
 
     def _finish(lk: link.Link, verdict: radioreport.Verdict, asked: radioreport.Asked, rearm: bool, left: Callable[[], float]) -> ToolResult:
         """The re-arm for each bit that was disarmed, then the result."""
