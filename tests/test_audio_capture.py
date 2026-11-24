@@ -7,6 +7,7 @@ Fails on today's main: ``screens/audio.py`` does not exist. No real ffmpeg (S13)
 from __future__ import annotations
 
 import math
+import random
 import struct
 import wave
 from pathlib import Path
@@ -556,16 +557,32 @@ def test_drops_to_the_other_rail_at_a_crest_are_clicks():
 
 @pytest.mark.parametrize("gain", [1.02, 1.5, 3.0, 5.0])
 def test_a_hard_clipped_tone_reads_at_most_one_click(gain):
-    clipped = [max(-32768, min(32767, int(v * gain))) for v in sine(seconds=2.0, hz=440, amp=0.5)]
+    clipped = [max(-32768, min(32767, int(gain * 32767 * math.sin(2 * math.pi * 440 * i / RATE))))
+               for i in range(2 * RATE)]
     a = analyse(clipped, RATE)
     assert a.clicks <= 1
 
 
-def test_a_quiet_tone_over_noise_reads_no_clicks():
-    import random
+def test_a_hard_clipped_tone_at_a_drifting_phase_reads_at_most_one_click():
+    """The old rail rule alone read 159 here (the sample grid drifts under the flat tops); only the sine-predicted rail rule passes."""
+    clipped = [max(-32768, min(32767, int(3.0 * 32767 * math.sin(2 * math.pi * 440 * i / RATE + 1.0))))
+               for i in range(2 * RATE)]
+    assert analyse(clipped, RATE).clicks <= 1
 
+
+def test_six_short_drops_at_crests_of_a_loud_one_khz_tone_are_six_clicks():
+    """With the tone refinement reverted (REFINE_STEPS = 0) the drops read 1 click."""
+    clip = sine(seconds=2.0, hz=1000, amp=0.95)
+    for k in range(6):
+        start = int((k * 0.3 + 0.1) * RATE)
+        crest = max(range(start, start + 16), key=lambda i: clip[i])  # 1 kHz is 16 samples a period
+        clip[crest : crest + 2] = [-32768, -32768]
+    assert analyse(clip, RATE).clicks == 6
+
+
+def test_a_quiet_tone_over_noise_reads_no_clicks():
     rng = random.Random(3)
-    clip = [int(0.03 * 32767 * math.sin(2 * math.pi * 1000 * i / RATE) + rng.gauss(0, 0.003 * 32767 / 1.0))
+    clip = [int(0.03 * 32767 * math.sin(2 * math.pi * 1000 * i / RATE) + rng.gauss(0, 0.003 * 32767))
             for i in range(2 * RATE)]
     assert analyse(clip, RATE).clicks == 0
 
