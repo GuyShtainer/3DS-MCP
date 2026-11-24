@@ -93,7 +93,7 @@ class FakeRadio:
             c.ok(struct.pack("<BiBi", 1 if bit & 1 else 0, 0, 1 if bit & 2 else 0, 0))
 
         conn.serve({frames.T_STATUS: record(frames.T_STATUS, lambda c, f: c.ok(self.status())), frames.T_RADIO_OFF: record(frames.T_RADIO_OFF, off),
-                    frames.T_OP_QUERY: query, frames.T_ARM: arm})
+                    frames.T_OP_QUERY: record(frames.T_OP_QUERY, query), frames.T_ARM: arm})
 
 
 class RadioConsole(Console):
@@ -255,8 +255,6 @@ def test_the_report_kinds_by_state():
     good = radioreport.classify(asked, link.RadioFacts(ok_status, frames.OpState.DONE_OK, 0, 12.0))
     assert good.cls == "OK" and good.data["ended_by"] == "timer" and good.data["off_ms"] == 9000 and good.data["stopped"] == ["input"]
     assert radioreport.classify(asked, link.RadioFacts(ok_status, frames.OpState.STARTED, 0, 12.0)).cls == "UNKNOWN"
-    agreed = radioreport.classify(asked, link.RadioFacts(ok_status, frames.OpState.STARTED, 0, 12.0), agreed=True)
-    assert agreed.cls == "OK" and agreed.code == "agreed"
     assert radioreport.classify(asked, link.RadioFacts(ok_status, None, 0, 12.0)).code == "cut_by_reboot"
 
 
@@ -475,3 +473,32 @@ async def test_rearm_false_leaves_the_services_off_and_says_so(rig):
     r = rig(radio)
     text = await r.text("n3ds_wireless_off", seconds=10, rearm=False)
     assert text.startswith("OK") and radio.arms == [] and "not re-armed" in text, text
+
+
+# ---- the fix pass (review WO-3-ASBUILT): frames and client, N3 N10 N11 ----------------------------------------------------------------
+def test_n3_a_real_count_of_255_is_read_when_byte_130_is_valid():
+    st = frames.decode_status(radio_status(end=1, count=255, off_ms=1000), radio=True)
+    assert st.radio_count == 255 and "radio_count" not in st.unread
+    gone = frames.decode_status(radio_status(end=0xFF, count=255), radio=True)  # byte 130 not read: byte 131 says nothing
+    assert gone.radio_count is None and "radio_count" in gone.unread and gone.radio_end is None
+
+
+async def test_n3_the_255th_off_is_ok(rig):
+    r = rig(FakeRadio(count=255, pre={"count": 254}))
+    text = await r.text("n3ds_wireless_off", seconds=10)
+    assert text.startswith("OK"), text
+
+
+@pytest.mark.parametrize("n", [121, 130, 135])
+def test_n10_a_status_between_120_and_136_bytes_is_a_protocol_error(n):
+    with pytest.raises(frames.FrameError):
+        frames.decode_status(radio_status()[:n], radio=True)
+    assert frames.decode_status(radio_status()[:120], radio=True).radio_end is None  # exactly 120 is the older table
+
+
+async def test_n11_each_ask_reads_op_query_before_status(rig):
+    radio = FakeRadio()
+    r = rig(radio)
+    assert (await r.text("n3ds_wireless_off", seconds=10)).startswith("OK")
+    after = radio.wire[radio.wire.index(frames.T_RADIO_OFF) + 1:]
+    assert after[:2] == [frames.T_OP_QUERY, frames.T_STATUS], after

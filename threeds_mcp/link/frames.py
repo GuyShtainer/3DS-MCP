@@ -151,7 +151,7 @@ STATUS_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ..
 # Bytes 130 to 135, read only when the console's ``radio_off`` capability bit is set (WIRELESS-OFF.md 26.5).
 RADIO_FIELDS: tuple[tuple[str, int, str, int | None, Callable[[int], bool]], ...] = (
     ("radio_end", 130, "B", _U8, _upto(RADIO_END_MAX)),
-    ("radio_count", 131, "B", _U8, lambda v: True),
+    ("radio_count", 131, "B", None, lambda v: True),  # 255 is a real count; it is "not read" only when byte 130 is (see decode_status)
     ("radio_ms", 132, "I", _U32, lambda v: True),
 )  # fmt: skip
 STATUS_FIELD_ENDS = frozenset(off + struct.calcsize("<" + code) for _, off, code, _, _ in STATUS_FIELDS)
@@ -670,6 +670,8 @@ def decode_status(payload: bytes, radio: bool = False) -> Status:
         raise FrameError(f"STATUS is at least {STATUS_MIN_LEN} bytes, got {n}")
     if n < STATUS_BASE_LEN and n != STATUS_MIN_LEN and n not in STATUS_FIELD_ENDS:
         raise FrameError(f"STATUS of {n} bytes ends inside a field")
+    if STATUS_BASE_LEN < n < STATUS_TABLE_LEN:
+        raise FrameError(f"STATUS of {n} bytes: the table is {STATUS_BASE_LEN} or {STATUS_TABLE_LEN} bytes")
     build, major, minor = struct.unpack_from("<HBB", payload, 0)
     uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor = struct.unpack_from("<IIQHIIIIII", payload, 8)
     job, done, total, call = struct.unpack_from("<BQQH", payload, 50)
@@ -699,6 +701,9 @@ def decode_status(payload: bytes, radio: bool = False) -> Status:
             values[name] = DELETE_SETTINGS[raw]
         else:
             values[name] = raw
+    if "radio_count" in carried and "radio_end" not in values:  # byte 131 is valid whenever byte 130 is, and only then (N3)
+        values.pop("radio_count", None)
+        unread.add("radio_count")
     return Status(build, major, minor, uptime, clock, ticks, flags, boot, line, fsys, fbase, fapp, floor, job, done,
                   total, call, source, last_error, **values, carried=frozenset(carried), unread=frozenset(unread),
                   anomalies=tuple(anomalies))  # fmt: skip

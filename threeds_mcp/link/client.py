@@ -1650,7 +1650,7 @@ class Link:
             try:
                 client = self.client(frames.ROLE_CONTROL)
             except LinkError as exc:
-                return _unknown("no_return", f"the console did not answer: {exc}")
+                return _unknown("no_connect", f"the console did not answer: {exc}")  # nothing was asked: the caller keeps its record
             return self._radio_facts(client, op_id, boot_count, 0.0, budget_end)
         finally:
             self.close()
@@ -1662,11 +1662,11 @@ class Link:
         status: frames.Status
         try:
             while True:
+                state, code = client.op_query(op_id)  # OP_QUERY first, then STATUS: a done op is never paired with bytes from before it (N11)
                 status = client.status_info()
                 self._last_status = status
                 if status.boot_count != boot_count:
                     return Settled(ResultKind.OK, "ok", "boot_count", value=RadioFacts(status, None, 0, back_s))
-                state, code = client.op_query(op_id)
                 if state not in (frames.OpState.STARTED, frames.OpState.PENDING):
                     break
                 if self.clock.now() - started >= RADIO_STARTED_WAIT_S or (budget_end is not None and self.clock.now() + POLL_S > budget_end):
