@@ -147,3 +147,21 @@ async def test_old_stream_closes_before_the_resume_proof(tmp_path) -> None:
         await rig.stub.drop_socket()
         await _until_ended(rig)
         assert order == ["close", "proof"]
+
+
+async def test_latch_and_close_failures_do_not_escape_lost(tmp_path) -> None:
+    """S8: an exception from the latch write or the stream close inside lost() must not reach the server's task group; a failed
+    latch write keeps the catch record (the next start latches from it)."""
+    async with catch_rig(tmp_path) as rig:  # stopped at entry: the loss latches
+        async def bad_latch(reason, text) -> None:
+            raise RuntimeError("guard blew up")
+
+        async def bad_close() -> None:
+            raise ValueError("close blew up")
+
+        rig.session._latch = bad_latch
+        rig.session.stream.aclose = bad_close  # type: ignore[method-assign]
+        await rig.session.lost("test loss")  # must return, not raise
+        assert rig.session.ended is not None and rig.session.ended.latched is False and rig.session.ended.result == "unknown"
+        assert catchrecord.read("n1", tmp_path) is not None
+        assert any("latch write failed" in r["text"] for r in rig.session.log.tail)

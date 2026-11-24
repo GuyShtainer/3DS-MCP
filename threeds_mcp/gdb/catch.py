@@ -623,6 +623,12 @@ class CatchSession:
         if self._scope is not None:
             self._scope.cancel()
 
+    def _unhook_all(self) -> None:
+        for remove in self._unhooks:
+            with contextlib.suppress(Exception):
+                remove()
+        self._unhooks.clear()
+
     async def lost(self, why: str, link_only: bool = False, *, force_latch: bool = False) -> None:
         """R1.4 (c), idempotent and in S3's order: (1) mark ended, (2) fail the waiting request, (3) under the client's lock latch
         or run the resume proof, (4) record the end and remove the record once the latch is written or the app proved moved. The
@@ -639,11 +645,17 @@ class CatchSession:
             self._waiter.event.set()
         self.disarm_owed = True
         with anyio.CancelScope(shield=True):
-            await self.stream.aclose()  # S7: the old socket goes first, so the proof's fresh connection does not compete with it
+            try:
+                await self.stream.aclose()  # S7: the old socket goes first, so the proof's fresh connection does not compete with it
+            except Exception as exc:  # noqa: BLE001 - S8: nothing from the close may escape into the server's task group
+                self.log.add("note", f"closing the old stream failed: {type(exc).__name__}")
             async with self._lock:  # (3)
                 moved = False
                 if not was_stopped and not force_latch:
-                    moved = await self._proof() == ""  # "" is the proof's word for "the frame counter advanced"
+                    try:
+                        moved = await self._proof() == ""  # "" is the proof's word for "the frame counter advanced"
+                    except Exception as exc:  # noqa: BLE001 - a proof that cannot run proves nothing: latch
+                        self.log.add("note", f"the resume proof failed: {type(exc).__name__}")
                 if moved:
                     self.ended = Ended(f"lost: {why}", kind, False, "failed")
                 else:
@@ -656,13 +668,20 @@ class CatchSession:
                         text += "; breakpoints may still be in the app's code: reboot the console before trusting it"
                     if link_only:
                         text += "; the debugger connection may still be fine: check, then clear"
-                    await self._latch(reason, f"{why}: {text}")
-                    self.ended = Ended(f"lost: {why}", kind, True, "unknown")
+                    written = True
+                    try:
+                        await self._latch(reason, f"{why}: {text}")
+                    except Exception as exc:  # noqa: BLE001 - S8: a failed latch write must not cancel the server; the record stays
+                        written = False
+                        self.log.add("note", f"the latch write failed: {type(exc).__name__}")
+                    self.ended = Ended(f"lost: {why}", kind, written, "unknown")
+                    if not written:
+                        self._unhook_all()
+                        if self._scope is not None:
+                            self._scope.cancel()
+                        return
                 catchrecord.remove(self.console_id, self._record_dir)  # (4): only now
-        for remove in self._unhooks:
-            with contextlib.suppress(Exception):
-                remove()
-        self._unhooks.clear()
+        self._unhook_all()
         self.log.add("note", f"catch lost: {why}")
         if self._scope is not None:
             self._scope.cancel()

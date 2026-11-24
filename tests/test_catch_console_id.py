@@ -51,3 +51,23 @@ async def test_n1_writes_todays_file(isolated_env):
 @pytest.mark.skip(reason="needs MC-1b1's slots")
 async def test_catch_loss_latches_its_own_slot(isolated_env):
     """Two fake consoles; a loss on the second latches only its slot (until MC-1b1 merges, nothing to run on)."""
+
+
+async def test_any_guard_exception_falls_back_to_pending_then_memory(isolated_env):
+    """S8: a guard that raises something other than OSError/TimeoutError still gets the pending record; when that fails too, the gate
+    keeps the latch in memory."""
+    h = build()
+
+    async def boom(console_id, reason):
+        raise RuntimeError("guard blew up")
+
+    h.rig.guard.latch = boom  # type: ignore[method-assign]
+    await h.gate.latch_from_task("n1", "catch_lost", "x")
+    assert h.rig.guard.pending == ["catch_lost: x"] and h.gate.memory_latch is None
+
+    def pending_boom(console_id, reason):
+        raise OSError("disk full")
+
+    h.rig.guard.latch_pending = pending_boom  # type: ignore[method-assign]
+    await h.gate.latch_from_task("n1", "catch_lost", "y")
+    assert h.gate.memory_latch == "catch_lost: y"

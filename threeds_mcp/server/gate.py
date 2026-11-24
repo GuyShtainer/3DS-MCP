@@ -719,7 +719,8 @@ class Gate:
             try:
                 with anyio.fail_after(JOB_LATCH_TIMEOUT_S):
                     done = await self.console.guard.latch(self.console_id, reason)
-            except (OSError, TimeoutError):
+            except Exception as exc:  # noqa: BLE001 - S8: any failure of the durable write falls back to the pending record, then memory
+                LOG.error("latch write failed: %r", exc)
                 done = False
             if not done:
                 self._write_pending(None, reason)
