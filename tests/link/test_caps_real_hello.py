@@ -3,7 +3,7 @@ never a made-up CAPS_ALL, so a bit the core forgets to set shows up here as a to
 
 import pytest
 
-from tests.link.conftest import KEY
+from tests.link._shared import KEY
 from tests.link.test_routing import SCALE, anyio_backend  # noqa: F401 - fixture
 from threeds_mcp.link import client as link
 from threeds_mcp.link.detect import CAP_FILES, CAP_GRANTS, CAP_PAIRING_OPS, CAP_REBOOT, detect

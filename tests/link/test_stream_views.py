@@ -10,7 +10,7 @@ import anyio
 import pytest
 
 from tests.fakes.screens import make_screen_rig
-from tests.link.conftest import KEY
+from tests.link._shared import KEY
 from tests.link.test_routing import det
 from tests.link.test_stream import wait_until
 from threeds_mcp.link import frames, jpegdec, streamview

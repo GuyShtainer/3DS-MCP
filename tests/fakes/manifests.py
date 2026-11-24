@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from threeds_mcp.server.facade import Manifest
 
 TESTAPP = Manifest(
@@ -41,11 +43,23 @@ _REPO = Path(__file__).resolve().parents[2]
 RECIPES = _REPO / "recipes"
 
 
+_ELF_INPUTS = (("source", ("*.c", "*.h", "*.s")), ("core", ("*.c", "*.h", "*.s")), ("include", ("*.h",)), (".", ("Makefile",)))
+
+
+def _newest_input_mtime(testapp: Path) -> float:
+    """Newest mtime among the files that build the ELF (testapp/Makefile: SOURCES ``source core``, INCLUDES ``include core``)."""
+    times = [f.stat().st_mtime for sub, pats in _ELF_INPUTS for pat in pats for f in (testapp / sub).glob(pat) if f.is_file()]
+    return max(times, default=0.0)
+
+
 def real_elf_path() -> Path | None:
-    """``testapp/0MCPTEST.elf`` (git-ignored): this checkout's, else the main checkout's next to it; None if absent."""
+    """``testapp/0MCPTEST.elf`` (git-ignored): this checkout's, else the main checkout's next to it; None if absent.
+    Skips the calling test when the ELF is older than the newest file that builds it (a stale ELF; never rebuilt here)."""
     for root in (_REPO, _REPO.parent / "3DS-MCP"):
         candidate = root / "testapp" / "0MCPTEST.elf"
         if candidate.is_file():
+            if candidate.stat().st_mtime < _newest_input_mtime(_REPO / "testapp"):
+                pytest.skip("testapp/0MCPTEST.elf is older than the testapp sources that build it (stale; rebuild on the PC)")
             return candidate
     return None
 

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.screens import make_screen_rig
-from tests.link.conftest import KEY
+from tests.link._shared import KEY
 from tests.link.test_routing import SCALE, anyio_backend  # noqa: F401 - fixture
 from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.files.policy import Policy
