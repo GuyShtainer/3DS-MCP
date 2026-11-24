@@ -50,11 +50,13 @@ class FakeGuard:
         self.clock, self.reachable, self.bound, self.lost, self.not_ok = clock, reachable, bound, lost, not_ok
         self.lost_at = lost_at  # the play made after this many good ones loses its reply
         self.plays: list[float] = []  # the send time of every play, in order
+        self.calls = 0  # every play call, lost or not
 
     async def status(self) -> FakeStatus:
         return FakeStatus(self.reachable, self.bound)
 
     async def play(self, steps) -> FakeOutcome:  # noqa: ANN001
+        self.calls += 1
         if self.lost or self.lost_at == len(self.plays):
             return FakeOutcome(ok=False, lost=True, error="reply lost")
         if self.not_ok:

@@ -192,7 +192,8 @@ async def test_a_lost_play_is_unknown_latches_and_nothing_follows(tmp_path, lost
     report = await echo.run_echo(guard, edges.read, load, rng=random.Random(11), input_state=lambda: 2, latched=lambda: None,
                                  on_unknown=on_unknown, clock=clock.now, sleep=clock.sleep)  # fmt: skip
     assert (report.kind, report.code, report.exit_code) == ("UNKNOWN", "play_lost", 3)
-    assert len(guard.plays) == lost_at and edges.reads <= 3  # no press follows the lost one, and no phase read after it
+    assert len(guard.plays) == lost_at and guard.calls == lost_at + 1  # the lost play is the last call: nothing is played after it
+    assert edges.reads <= 3  # and no phase read after it
     assert unknown == ["echo-test: play_lost"] and latchfiles.read_latch(tmp_path) == "echo-test: play_lost"
     assert (lost_at < 1 + echo.PRESSES) == (not load.rounds)  # in A no load had started; in L one was running
     failed, _, none = await scenario(tmp_path / "x", guard={"not_ok": True})
