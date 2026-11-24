@@ -404,7 +404,7 @@ def _hang_deps(service: ProbeService, screens: Screens, shot_noise: Callable[[],
             raise SourceFailed(reason, f"the screenshot for the hang check failed: {got.status} {got.note}".strip())  # N2: n3ds_screen's own mapping
         return got.images["top"]
 
-    return HangDeps(counters=counters, shot=shot, noise=shot_noise)
+    return HangDeps(counters=counters, shot=shot, noise=shot_noise, shot_deadline_s=lambda: screens.shot_budget().deadline_s)
 
 
 def _console_host() -> str | None:

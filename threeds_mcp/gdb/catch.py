@@ -482,23 +482,51 @@ class CatchSession:
         """``\\x03``, then the stop reply within the halt budget (R1.4 (a)); the reply is classified and, when it is not our
         interrupt, handled as that stop."""
         self._mark_used()
+        cancelled: BaseException | None = None
         async with self._send_lock:
             waiter = self._waiter = _Waiter("stop")
             self._interrupt_sent = True
             try:
                 await self._send("\x03")
-                with anyio.fail_after(self._halt_budget):
-                    await waiter.event.wait()
+                try:
+                    with anyio.fail_after(self._halt_budget):
+                        await waiter.event.wait()
+                except anyio.get_cancelled_exc_class() as exc:  # S-new: the \x03 is out, so the stop reply is waited for, shielded
+                    cancelled = exc
+                    await self._wait_shielded(waiter)
             except TimeoutError:
                 await self.lose("no stop reply to the interrupt")
                 raise Unknown(Reason.CATCH_LOST, "the caught app did not answer the interrupt") from None
             finally:
                 self._waiter = None
-            if waiter.error is not None:
+            if waiter.error is not None and cancelled is None:
                 raise waiter.error
+        if cancelled is not None:
+            await self._settle_cancelled_interrupt(waiter)
+            raise cancelled
         assert waiter.reply is not None  # noqa: S101
         kind = await self.on_stop(waiter.reply)
         return kind, waiter.reply
+
+    async def _wait_shielded(self, waiter: _Waiter) -> None:
+        """After a cancel that came behind our ``\x03``: wait for the stop reply, shielded and bounded by ``halt_budget``; a missed
+        bound is the loss of the session (the app may be halted with the state saying "running")."""
+        with anyio.CancelScope(shield=True):
+            with anyio.move_on_after(self._halt_budget) as bound:
+                await waiter.event.wait()
+            if bound.cancelled_caught:
+                await self.lose("no stop reply to the interrupt (the call was cancelled)")
+
+    async def _settle_cancelled_interrupt(self, waiter: _Waiter) -> None:
+        """The stop reply that came after the cancel is handled as any stop; when it is our interrupt the app is let go (a ``c``),
+        so a cancelled call never leaves the app halted under a "running" state. A reply that never came already lost the session."""
+        with anyio.CancelScope(shield=True):
+            if waiter.reply is None:
+                return
+            kind = await self.on_stop(waiter.reply)
+            if kind == "interrupt":
+                with contextlib.suppress(Unknown):  # the session is lost (latched) when the c cannot be sent
+                    await self._resume_after_interrupt()
 
     # -- reads ------------------------------------------------------------------------------------------------------------
     async def _m(self, address: int, length: int, *, short_ok: bool = False) -> bytes:
@@ -684,7 +712,9 @@ class CatchSession:
         threads: list[dict[str, Any]] = []
         try:
             ids = await self._threads()
-        except (Unknown, Refused):
+        except (Unknown, Refused) as exc:
+            if halt_on_stop and isinstance(exc, Refused) and exc.reason is Reason.CATCH_STOPPED:
+                raise  # N-a: a fault while the list was read is the news, not an empty list
             ids = []
         for tid in ids or [stop.thread]:
             entry: dict[str, Any] = {"id": tid}
