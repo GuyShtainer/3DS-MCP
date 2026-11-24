@@ -16,7 +16,7 @@ MAX_LINE_CHARS = 160
 
 FIX_LINES: Mapping[Reason, str] = {
     # K2
-    Reason.CRASH_UNDECODABLE: "the crash file is not one this decoder knows; it was saved raw in the run folder.",
+    Reason.CRASH_UNDECODABLE: "the crash file is not one this decoder knows; it is kept raw in the run folder when a run is open.",
     Reason.ELF_MISMATCH: "no ELF with this build id; build the app again and accept its manifest.",
     Reason.ELF_TOO_BIG: "that ELF is over the 64 MiB symbolizer cap; strip it or symbolize it on the PC worker.",
 }

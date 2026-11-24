@@ -73,6 +73,7 @@ class CrashReport:
     stack_base: int  # the address the first stack byte came from (``sp``)
     process: str | None
     title_id: str | None  # 16 upper-case hex digits
+    incomplete_dump: bool  # a data abort in abort or undefined mode: Luma failed to dump code and/or stack (exceptions.c "Incorrect dump")
     extra_size: int  # ARM9: the size of the memory dump that follows (not kept)
 
 
@@ -142,4 +143,5 @@ def parse_luma_crash(data: bytes) -> CrashReport:
         title = f"{struct.unpack('<Q', extra[8:16])[0]:016X}"
     name = EXCEPTION_NAMES[etype] + (_marker(code, thumb) if etype == 2 else "")
     return CrashReport(processor, core, (v_major, v_minor), name, etype, registers, thumb, far, fsr, status, write, fpexc, code,
-                       stack, registers["sp"], process, title, extra_size if processor == 9 else 0)
+                       stack, registers["sp"], process, title,
+                       etype == 3 and (registers["cpsr"] & 0xF) in (7, 11), extra_size if processor == 9 else 0)

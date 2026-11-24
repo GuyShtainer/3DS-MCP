@@ -49,7 +49,7 @@ def report_data(report: CrashReport, frames: list[Frame], symbols_note: str | No
     return {
         "processor": f"ARM{report.processor}", "core": report.core, "exception": report.exception, "process": report.process,
         "title_id": report.title_id, "thumb": report.thumb, "fault_status": report.fault_status,
-        "far": None if report.far is None else f"0x{report.far:08x}", "write_access": report.write_access,
+        "far": None if report.far is None else f"0x{report.far:08x}", "write_access": report.write_access, "incomplete_dump": report.incomplete_dump,
         "registers": {name: f"0x{value:08x}" for name, value in report.registers.items()},
         "candidate_frames": [_frame_dict(f) for f in frames], "symbols": symbols_note or "resolved",
     }
@@ -66,6 +66,8 @@ def summary(report: CrashReport, frames: list[Frame], symbols_note: str | None) 
         head += f", address 0x{report.far:08x}" + (" (write)" if report.write_access else " (read)")
     if report.fault_status:
         head += f", {report.fault_status}"
+    if report.incomplete_dump:
+        head += " (incorrect dump: Luma failed to dump code and/or stack)"
     if symbols_note:
         return f"{head}; no symbols: {symbols_note}"
     if not frames:

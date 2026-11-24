@@ -105,7 +105,7 @@ async def test_decode_of_a_truncated_file_is_failed_with_the_raw_file_kept(monke
     rig = crash_rig(monkeypatch, tmp_path, ELF)
     rig.world.files[f"/luma/dumps/arm11/{NAME}"] = DUMP[:-5]
     text = await rig.text("n3ds_crash_get", name=NAME, decode=True)
-    assert text.startswith("FAILED crash_undecodable") and "saved raw in the run folder" in text
+    assert text.startswith("FAILED crash_undecodable") and "The raw file is at" in text
     assert (rig.run_folder / "files" / f"crash-arm11-{NAME}").read_bytes() == DUMP[:-5]
 
 
@@ -138,3 +138,33 @@ async def test_decode_reply_holds_no_long_hex_run(monkeypatch, tmp_path):
     rig.world.files[f"/luma/dumps/arm11/{NAME}"] = DUMP
     text = await rig.text("n3ds_crash_get", name=NAME, decode=True)
     assert not re.search(r"[0-9a-fA-F]{33,}", text)
+
+
+# ---- review nits (N3, N8) -----------------------------------------------------------------------------------------------
+async def test_an_arm11_dump_without_process_data_does_not_say_arm9(monkeypatch, tmp_path):
+    rig = crash_rig(monkeypatch, tmp_path, ELF)
+    rig.world.files[f"/luma/dumps/arm11/{NAME}"] = luma_crash(process=None, regs={15: FN + 4})
+    text = await rig.text("n3ds_crash_get", name=NAME, decode=True)
+    assert text.startswith("OK:") and "the dump names no process" in text and "ARM9" not in text
+
+
+def test_data_abort_in_abort_or_undefined_mode_is_flagged_incomplete():
+    for mode in (7, 11):
+        assert parse_luma_crash(luma_crash(etype=3, regs={15: FN, 16: 0x10 | mode})).incomplete_dump is True
+    assert parse_luma_crash(luma_crash(etype=3, regs={15: FN, 16: 0x10})).incomplete_dump is False  # user mode
+    assert parse_luma_crash(luma_crash(etype=2, regs={15: FN, 16: 0x17})).incomplete_dump is False  # not a data abort
+
+
+async def test_incomplete_dump_is_said_in_the_reply(monkeypatch, tmp_path):
+    rig = crash_rig(monkeypatch, tmp_path, ELF)
+    rig.world.files[f"/luma/dumps/arm11/{NAME}"] = luma_crash(etype=3, regs={15: FN + 4, 16: 0x17})
+    text = await rig.text("n3ds_crash_get", name=NAME, decode=True)
+    assert "incorrect dump" in text and '"incomplete_dump": true' in text
+
+
+def test_the_crash_undecodable_fix_line_does_not_claim_a_save_without_a_run():
+    from threeds_mcp.server.fixlines import FIX_LINES
+    from threeds_mcp.server.results import Reason
+
+    entry = FIX_LINES[Reason.CRASH_UNDECODABLE]
+    assert "when a run is open" in str(entry) and "was saved" not in str(entry)
