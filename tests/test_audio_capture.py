@@ -24,7 +24,16 @@ pytestmark = pytest.mark.anyio
 RATE = audio.SAMPLE_RATE
 CABLE = "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n[AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n[AVFoundation indev @ 0x1] [1] USB Audio Device\n"
 ROOM_ONLY = "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n[AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n"
-NONE = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n[AVFoundation indev @ 0x1] [0] Camera\n"
+NONE = "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n"
+NO_AUDIO_HEADER = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n[AVFoundation indev @ 0x1] [0] Camera\n"
+
+
+def listing_of(*names):
+    return "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n" + "".join(
+        f"[AVFoundation indev @ 0x1] [{i}] {n}\n" for i, n in enumerate(names))
+
+
+RUN = SimpleNamespace(folder="runs/r1")
 
 
 @pytest.fixture
@@ -73,9 +82,9 @@ class Runner:
         return AudioRun(self.code, "")
 
 
-def rig(tmp_path, samples=None, **kw):
+def rig(tmp_path, samples=None, current=None, **kw):
     runner = Runner(sine() if samples is None else samples, **{k: kw.pop(k) for k in ("listing", "code") if k in kw})
-    console = SimpleNamespace(run=SimpleNamespace(current=lambda: None))
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: current))
     spec = build_audio_tools(console, runner=runner, platform="darwin", directory=lambda: tmp_path, **kw)[0]
     return spec, runner
 
@@ -114,14 +123,16 @@ def test_a_click_is_a_step_above_the_threshold():
 async def test_the_cable_capture_runs_the_exact_commands_and_reports_numbers(tmp_path):
     spec, runner = rig(tmp_path, sine(seconds=3))
     res = await call(spec, seconds=3)
-    assert res.cls is ResultClass.OK and "1 click" not in res.text and "0 gap(s)" in res.text
+    assert res.cls is ResultClass.OK and res.data["clicks"] == 0 and "0 gap(s)" in res.text
     assert "room sound" not in res.text and "ndsp ran-dry counter not read" in res.text
     check_no_raw_bytes(res.text)
     listing, capture = runner.commands
     assert listing[0] == audio.list_command()
     out = Path(capture[0][-1])
-    assert capture[0] == audio.capture_command(1, 3.0, out) and capture[0][capture[0].index("-i") + 1] == ":1"
-    assert out.parent == tmp_path / "audio" and out.is_file()  # the clip stays in a state folder; the reply has its name only
+    assert capture[0] == audio.capture_command("USB Audio Device", 3.0, out)
+    assert capture[0][capture[0].index("-i") + 1] == ":USB Audio Device"  # by name: an index shifts when a device joins
+    assert res.data["input_index"] == 1 and "USB Audio" not in res.text
+    assert out.parent == tmp_path / "audio" / "audio" and out.is_file()  # the clip stays in a state folder; the reply has its name only
     assert str(tmp_path) not in res.text and res.data["file"] == out.name
 
 
@@ -140,7 +151,7 @@ async def test_ndsp_counter_before_and_after_sits_beside_the_gaps(tmp_path):
 
     spec, _ = rig(tmp_path, sine(silent_every=4), dry_reader=reader)
     res = await call(spec)
-    assert "ran dry 5 time(s)" in res.text and res.data["ndsp_dry_before"] == 3 and res.data["ndsp_dry_after"] == 8
+    assert "3 to 8 (+5)" in res.text and res.data["ndsp_dry_before"] == 3 and res.data["ndsp_dry_after"] == 8
 
 
 async def test_a_counter_that_cannot_be_read_is_not_read_not_a_failure(tmp_path):
@@ -159,12 +170,12 @@ async def test_room_is_refused_without_the_yes_and_nothing_is_started(tmp_path):
 
 
 async def test_room_with_the_yes_says_room_sound_and_uses_the_room_mic(tmp_path):
-    (tmp_path / audio.ROOM_MIC_FLAG).write_text("yes")
-    spec, runner = rig(tmp_path)
+    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r1")
+    spec, runner = rig(tmp_path, current=RUN)
     res = await call(spec, input="room")
     assert res.cls is ResultClass.OK and res.text.startswith("room sound:") and res.data["room_sound"] is True
-    assert runner.commands[1][0][runner.commands[1][0].index("-i") + 1] == ":0"
-    assert audio.clear_room_mic_yes(tmp_path) and not audio.room_mic_yes(tmp_path)
+    assert runner.commands[1][0][runner.commands[1][0].index("-i") + 1] == ":MacBook Pro Microphone"
+    assert audio.clear_room_mic_yes(tmp_path) and not audio.room_mic_yes(tmp_path, "r1")
 
 
 async def test_the_cable_never_falls_back_to_the_room_mic(tmp_path):
@@ -174,7 +185,7 @@ async def test_the_cable_never_falls_back_to_the_room_mic(tmp_path):
 
 
 async def test_no_audio_device_at_all_is_input_absent(tmp_path):
-    spec, _ = rig(tmp_path, listing=NONE)
+    spec, _ = rig(tmp_path, listing=NONE)  # a header and no device
     assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT
 
 
@@ -240,3 +251,138 @@ def test_the_capture_locks_raise_refused_directly(tmp_path):
     with capture_locks(tmp_path), pytest.raises(Refused):
         with capture_locks(tmp_path):
             pass
+
+
+# ---- review fixes ----------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("names", [
+    ("MacBook Pro Microphone", "Guy's iPhone Microphone"),  # Continuity phone listed beside the Mac's
+    ("iMac Microphone",), ("Studio Display Microphone",), ("Logitech Webcam C920",), ("AirPods Pro",),
+    ("BlackHole 2ch",), ("Zoom Audio Device",),  # virtual inputs carry other apps' sound
+    ("USB Audio Device", "Scarlett 2i2 USB"),  # two real cables: never the first by luck
+])
+async def test_cable_takes_only_a_certain_cable_and_starts_no_capture_otherwise(tmp_path, names):
+    spec, runner = rig(tmp_path, listing=listing_of(*names))
+    res = await call(spec)
+    assert res.reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1
+
+
+async def test_a_phone_mic_beside_one_cable_does_not_confuse_the_pick(tmp_path):
+    spec, runner = rig(tmp_path, listing=listing_of("Guy's iPhone Microphone", "USB Audio Device"))
+    res = await call(spec)
+    assert res.cls is ResultClass.OK and runner.commands[1][0][-1].endswith(".wav") and ":USB Audio Device" in runner.commands[1][0]
+
+
+async def test_the_override_names_the_cable_and_a_stale_one_is_refused(tmp_path, monkeypatch):
+    both = listing_of("USB Audio Device", "Scarlett 2i2 USB")
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "scarlett 2i2 usb")
+    spec, runner = rig(tmp_path, listing=both)
+    assert (await call(spec)).cls is ResultClass.OK and ":Scarlett 2i2 USB" in runner.commands[1][0]
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "Gone Device")
+    spec, runner = rig(tmp_path / "b", listing=both)
+    assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1
+    monkeypatch.setenv(audio.ENV_AUDIO_DEVICE, "MacBook Pro Microphone")  # an override can never name a room device
+    spec, runner = rig(tmp_path / "c", listing=CABLE)
+    assert (await call(spec)).reason is Reason.AUDIO_INPUT_ABSENT and len(runner.commands) == 1
+
+
+def test_a_bracketed_name_keeps_its_own_index():
+    text = "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n[AVFoundation indev @ 0x1] [2] USB Audio [Line] [7] x\n"
+    assert audio.parse_audio_devices(text) == [(2, "USB Audio [Line] [7] x")]
+
+
+async def test_the_clip_goes_through_evidence_path_into_the_run_folder_private(tmp_path):
+    spec, _ = rig(tmp_path, current=RUN)
+    res = await call(spec)
+    clip = tmp_path / "runs" / "r1" / "audio" / res.data["file"]
+    assert res.cls is ResultClass.OK and clip.is_file()
+    assert (clip.stat().st_mode & 0o777) == 0o600 and (clip.parent.stat().st_mode & 0o777) == 0o700
+
+
+async def test_a_link_at_the_audio_folder_is_refused_before_any_command(tmp_path):
+    (tmp_path / "runs" / "r1").mkdir(parents=True)
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "runs" / "r1" / "audio").symlink_to(tmp_path / "elsewhere")
+    spec, runner = rig(tmp_path, current=RUN)
+    res = await call(spec)
+    assert res.reason is Reason.PATH_POLICY and runner.commands == [] and not list((tmp_path / "elsewhere").iterdir())
+
+
+async def test_the_room_yes_must_name_the_open_run(tmp_path):
+    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r0-older")
+    spec, runner = rig(tmp_path, current=RUN)
+    assert (await call(spec, input="room")).reason is Reason.ROOM_MIC_NOT_ALLOWED  # another run's yes
+    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r1")
+    spec, runner2 = rig(tmp_path / "x", current=None)
+    (tmp_path / "x").mkdir(exist_ok=True)
+    (tmp_path / "x" / audio.ROOM_MIC_FLAG).write_text("r1")
+    assert (await call(spec, input="room")).reason is Reason.ROOM_MIC_NOT_ALLOWED  # no run open
+    assert runner.commands == [] and runner2.commands == []
+
+
+@pytest.mark.parametrize(("hz", "amp"), [(1000, 0.95), (2000, 0.5)])
+def test_a_clean_loud_tone_has_no_clicks(hz, amp):
+    a = analyse(sine(seconds=1.0, hz=hz, amp=amp), RATE)
+    assert a.clicks == 0 and a.frequency_hz is not None and abs(a.frequency_hz - hz) < hz * 0.02
+
+
+def test_a_clipped_tone_reports_clipping_not_clicks():
+    clipped = [max(-32768, min(32767, int(x * 3))) for x in sine(seconds=1.0, hz=440, amp=0.5)]
+    a = analyse(clipped, RATE)
+    assert a.clipped > 100 and a.clicks == 0
+
+
+def test_digital_zero_names_the_permission():
+    assert "microphone permission" in audio.describe(analyse([0] * RATE, RATE), room=False)
+
+
+def test_a_dc_offset_does_not_hide_the_tone():
+    a = analyse([x + 12000 for x in sine(seconds=1.0, amp=0.3)], RATE)
+    assert a.frequency_hz is not None and abs(a.frequency_hz - 440) < 9
+
+
+async def test_a_listing_timeout_and_a_missing_avfoundation_are_failed_not_absent(tmp_path):
+    class Slow(Runner):
+        def __call__(self, command, timeout):
+            self.commands.append((list(command), timeout))
+            return AudioRun(-1, "ffmpeg timed out after 8 s")
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: None))
+    timed = build_audio_tools(console, runner=Slow([0]), platform="darwin", directory=lambda: tmp_path / "t")[0]
+    res = await call(timed)
+    assert res.cls is ResultClass.FAILED and "timed out" in res.text
+    spec, runner = rig(tmp_path / "n", listing=NO_AUDIO_HEADER)
+    res = await call(spec)
+    assert res.cls is ResultClass.FAILED and "no avfoundation listing" in res.text and len(runner.commands) == 1
+
+
+async def test_the_locks_are_freed_after_a_failed_capture_and_after_a_bad_wav(tmp_path, monkeypatch):
+    spec, _ = rig(tmp_path, code=1)
+    assert (await call(spec)).cls is ResultClass.FAILED
+    spec, _ = rig(tmp_path / "b")
+    monkeypatch.setattr(audio, "read_wav", lambda _p: (_ for _ in ()).throw(audio.AudioError("bad")))
+    assert (await call(spec)).cls is ResultClass.FAILED
+    monkeypatch.undo()
+    with capture_locks(tmp_path / "b"):  # both would raise if a lock were still held
+        pass
+    with capture_locks(tmp_path):
+        pass
+
+
+async def test_a_refused_after_read_is_not_read_not_a_refused_capture(tmp_path):
+    reads = iter([1])
+
+    async def reader(_s):
+        try:
+            return next(reads)
+        except StopIteration:
+            raise Refused(Reason.BUSY, "x") from None
+
+    spec, _ = rig(tmp_path, dry_reader=reader)
+    res = await call(spec)
+    assert res.cls is ResultClass.OK and res.data["ndsp_dry_after"] is None
+
+
+def test_an_oversize_wav_is_not_read(tmp_path):
+    big = tmp_path / "big.wav"
+    write_wav(big, [0] * (RATE * 40))
+    with pytest.raises(audio.AudioError):
+        audio.read_wav(big)
