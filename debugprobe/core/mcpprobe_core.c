@@ -756,6 +756,7 @@ void mcpprobe_core_finish(mcpprobe_core *c)
 {
 	if (c->ok) {
 		mcpprobe_ovr_exit(&c->ovr); /* the probe thread is gone: a request it was applying when stop came is undone too */
+		mcpprobe_i_publish(c);      /* S-R1: single-threaded here, so the mailbox now reads no override (the tick no longer publishes) */
 	}
 	if (c->ok && c->wh_open) {
 		(void)c->p.plat.fs_close(c->p.plat.ctx, c->wh); /* the probe thread is gone: no other FS call can overlap */

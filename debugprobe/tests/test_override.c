@@ -542,6 +542,53 @@ static void test_ovr_exit_clears_values_and_script(void)
 	rig_free(&r);
 }
 
+/* ---- S-R1: a request still inside the probe thread when stop came applies nothing, and the exit publishes "none" ---- */
+static void test_ovr_late_apply_after_stop_is_ignored_and_finish_publishes_none(void)
+{
+	rig r;
+	uint8_t *b = malloc(16 + 16 * 6);
+	uint32_t st, val, h;
+	mcpprobe_ovr_vals v;
+	uint8_t sl;
+	int16_t acc[3];
+	ready(&r, 8, 8);
+	vals0(&v, MCPPROBE_OVR_M_SLIDER);
+	v.slider = 40;
+	CHECK_EQ(ask(&r, 2, MCPPROBE_CMD_OVERRIDE, 0, &v, &st, &val), 0);
+	CHECK_EQ(pubbed(&r)->ovr_mask, MCPPROBE_OVR_M_SLIDER);
+	mcpprobe_core_stop(&r.core); /* the app thread */
+	/* the probe thread was inside answer(): its apply, arm and record start land after the stop's clear */
+	vals0(&v, MCPPROBE_OVR_M_SLIDER | MCPPROBE_OVR_M_ACCEL);
+	v.slider = 77;
+	mcpprobe_ovr_apply(&r.core.ovr, &v);
+	put_scr(&r, 3, b, make_script(b, 6));
+	mcpprobe_ovr_script_load_begin(&r.core.ovr);
+	mcpprobe_ovr_script_load_end(&r.core.ovr, 6);
+	CHECK_EQ(mcpprobe_ovr_script_arm(&r.core.ovr), 0);
+	CHECK(mcpprobe_ovr_rec_start(&r.core.ovr, 1, 1, 4) != MCPPROBE_OVR_OK);
+	CHECK_EQ(mcpprobe_ovr_mask(&r.core.ovr), 0);
+	CHECK(!mcpprobe_ovr_get_slider(&r.core.ovr, &sl)); /* the real values show */
+	CHECK(!mcpprobe_ovr_get_accel(&r.core.ovr, acc));
+	CHECK_EQ(mcpprobe_ovr_time_offset(&r.core.ovr), 0);
+	mcpprobe_ovr_scan(&r.core.ovr, 0x55, 1, 1, 1, 1);
+	CHECK(!mcpprobe_ovr_get_held(&r.core.ovr, &h));
+	CHECK_EQ(MP_LD(&r.core.ovr.rec_on), 0);
+	/* an apply that had passed its check before the stop: the values are on, but no getter reads them */
+	MP_ST(&r.core.ovr.v.mask, MCPPROBE_OVR_M_SLIDER);
+	r.core.ovr.v.slider = 99;
+	CHECK(!mcpprobe_ovr_get_slider(&r.core.ovr, &sl));
+	/* the thread is joined: finish clears again and republishes, because the tick does not publish after the stop */
+	CHECK_EQ(pubbed(&r)->ovr_mask, MCPPROBE_OVR_M_SLIDER);
+	mcpprobe_core_finish(&r.core);
+	{ /* what a reader of the mailbox sees: read as it is, with no new copy made for it */
+		const mcpprobe_counters_v2 *now = &((const mcpprobe_counters *)r.core.pub->counters_copy)->v2;
+		CHECK_EQ(now->ovr_mask, 0);
+		CHECK_EQ(now->ovr_state & 14u, 0); /* not playing, finished or recording (a loaded script stays loaded) */
+	}
+	free(b);
+	rig_free(&r);
+}
+
 /* ---- S3: a script command stops the script before it ---- */
 static void test_ovr_bad_script_after_good_leaves_none_playing(void)
 {
@@ -591,6 +638,7 @@ void run_override(void)
 	RUN(test_ovr_idle_until);
 	RUN(test_ovr_state_is_published);
 	RUN(test_ovr_exit_clears_values_and_script);
+	RUN(test_ovr_late_apply_after_stop_is_ignored_and_finish_publishes_none);
 	RUN(test_ovr_bad_script_after_good_leaves_none_playing);
 	RUN(test_ovr_script_range_value_is_capacity);
 }

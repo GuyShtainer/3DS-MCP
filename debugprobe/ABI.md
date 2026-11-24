@@ -305,7 +305,7 @@ At most 8 deletions per accepted request; the rest is done at the next one. A `h
 (nothing may follow the hush); every other command after its answer. `.tmp` files are removed at the first listing after
 start and before every answer. It deletes nothing else, and creates nothing outside the folder.
 
-## v2 counters block (ABI 1.1, 0x440 to 0x4F0)
+## v2 counters block (ABI 1.1, 0x440 to 0x4F0; the 1.2 fields run to 0x510)
 
 Inside the counters' old reserved space, so the section stays 0x800 bytes and the pub snapshot (which copies it) and the
 file route carry it. A 1.0 reader never reads it; a 1.1 reader reads it only when the header's `abi_minor` is 1 or more.
@@ -314,7 +314,7 @@ reader reports them absent.
 
 | Off | Type | Field |
 |---|---|---|
-| 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests |
+| 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests, 7 overrides (1.2) |
 | 0x448 | u64[4] | idle_ticks per core (the idle thread's run time; 0 for a core with none) |
 | 0x468 | u64 | idle_since_ticks (system ticks from the probe's start to the moment counting started; a reader's window is `pub_uptime_ms` in ticks minus this; `idle_permille` is the share up to the snapshot: after a stop or across a suspend it reads low) |
 | 0x470 | u32[3] | mem_free: application, system, base regions |
@@ -364,7 +364,7 @@ parsed back, and (the two answers) produced by the core itself from the golden r
 
 ## Input and value overrides (ABI 1.2, cmds 6 to 9)
 
-The app's `-Wl,--wrap` getters (INTEGRATION.md section 5b) answer from here when an override is set, and fall through to the real call when it is not. Every override and record command refused or failed leaves the earlier state unchanged; a script command is the exception: it always stops the script before it (see the `script` answer). `override_clear` does not stop a running recording. The probe's exit clears every override, disarms the script and stops a recording (B1); the state in force is published in the counters (0x4F8, group bit 7) at every publish, so a later reader sees an override that is still on.
+The app's `-Wl,--wrap` getters (INTEGRATION.md section 5b) answer from here when an override is set, and fall through to the real call when it is not. Every override and record command refused or failed leaves the earlier state unchanged; a script command is the exception: it always stops the script before it (see the `script` answer). `override_clear` does not stop a running recording. The probe's exit clears every override, disarms the script and stops a recording (B1). It sets an `off` flag first: a request the probe thread is still answering then applies, arms and records nothing, and every getter answers "not overridden" (S-R1). The final exit publishes once more, so the mailbox reads no override; the state in force is published in the counters (0x4F8, group bit 7) at every publish, so a later reader sees an override that is still on.
 
 **Override fields (cmd 6, request 0x18 to 0x33).** A bit in `mask` says the field is set; fields of bits that are not set must be zero and are ignored. A mask of 0 or with a bit above 0x40 is RANGE.
 

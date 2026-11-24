@@ -63,6 +63,7 @@ typedef struct {
 } mcpprobe_ovr_frame;
 
 typedef struct mcpprobe_ovr {
+	uint32_t off; /* S-R1: set first by mcpprobe_ovr_exit; apply, arm and rec_start then do nothing and every getter answers "not overridden" */
 	/* values (probe thread writes, app thread reads) behind a seqlock */
 	uint32_t vgen;
 	mcpprobe_ovr_vals v;
@@ -99,7 +100,8 @@ void mcpprobe_ovr_fields_put(uint8_t f[MCPPROBE_OVR_FIELD_BYTES], const mcpprobe
 void mcpprobe_ovr_apply(mcpprobe_ovr *o, const mcpprobe_ovr_vals *v); /* the fields of the set bits replace theirs */
 /* every override off and the script stopped; returns the mask that was active */
 uint32_t mcpprobe_ovr_clear(mcpprobe_ovr *o);
-/* the probe is going: every override off, the script disarmed, a running recording stopped (B1) */
+/* the probe is going: `off` is set first (a late apply from the probe thread is then ignored), then every override off, the script
+   disarmed, a running recording stopped (B1, S-R1). Final: only mcpprobe_ovr_init undoes it. */
 void mcpprobe_ovr_exit(mcpprobe_ovr *o);
 uint32_t mcpprobe_ovr_mask(const mcpprobe_ovr *o);
 

@@ -88,7 +88,11 @@ void mcpprobe_ovr_fields_put(uint8_t f[MCPPROBE_OVR_FIELD_BYTES], const mcpprobe
 
 void mcpprobe_ovr_apply(mcpprobe_ovr *o, const mcpprobe_ovr_vals *v)
 {
-	uint32_t g = MP_LD(&o->vgen);
+	uint32_t g;
+	if (MP_LD_ACQ(&o->off) == 1u) {
+		return; /* S-R1: the probe is going; a late request must not leave an override on */
+	}
+	g = MP_LD(&o->vgen);
 	MP_ST(&o->vgen, g + 1u); /* odd: a reader retries */
 	__atomic_thread_fence(__ATOMIC_RELEASE); /* S2: the odd value is visible before any field write that follows */
 	if ((v->mask & MCPPROBE_OVR_M_ACCEL) != 0u) {
@@ -132,6 +136,7 @@ uint32_t mcpprobe_ovr_clear(mcpprobe_ovr *o)
 
 void mcpprobe_ovr_exit(mcpprobe_ovr *o)
 {
+	MP_ST_REL(&o->off, 1u); /* S-R1: first, so a probe thread still inside a request applies nothing after the clear */
 	(void)mcpprobe_ovr_clear(o);
 	MP_ST(&o->rec_on, 0u); /* a recording stops with the probe; its buffer is never written */
 }
@@ -145,6 +150,9 @@ uint32_t mcpprobe_ovr_mask(const mcpprobe_ovr *o)
 static int snap(const mcpprobe_ovr *o, mcpprobe_ovr_vals *v)
 {
 	int i;
+	if (MP_LD_ACQ(&o->off) == 1u) {
+		return 0; /* S-R1: not overridden, whatever a late writer left */
+	}
 	for (i = 0; i < 8; i++) {
 		uint32_t g1 = MP_LD_ACQ(&o->vgen), g2;
 		if ((g1 & 1u) != 0u) {
@@ -235,7 +243,7 @@ void mcpprobe_ovr_script_load_end(mcpprobe_ovr *o, uint32_t frames_or_0)
 
 int mcpprobe_ovr_script_arm(mcpprobe_ovr *o)
 {
-	if (o->script == NULL || MP_LD(&o->nframes) == 0u || (MP_LD(&o->sgen) & 1u) != 0u) {
+	if (MP_LD_ACQ(&o->off) == 1u || o->script == NULL || MP_LD(&o->nframes) == 0u || (MP_LD(&o->sgen) & 1u) != 0u) {
 		return 0;
 	}
 	MP_ST(&o->idx, 0u);
@@ -268,7 +276,8 @@ void mcpprobe_ovr_scan(mcpprobe_ovr *o, uint32_t real_held, uint16_t real_tx, ui
 	uint16_t tx = real_tx, ty = real_ty;
 	int16_t cx = real_cx, cy = real_cy;
 	int scripted = 0;
-	if (MP_LD_ACQ(&o->armed) == 1u) {
+	int off = MP_LD_ACQ(&o->off) == 1u; /* S-R1 */
+	if (!off && MP_LD_ACQ(&o->armed) == 1u) {
 		uint32_t g1 = MP_LD_ACQ(&o->sgen), idx = MP_LD(&o->idx), n = MP_LD(&o->nframes);
 		if ((g1 & 1u) == 0u && idx < n) {
 			const uint8_t *p = o->script + MCPPROBE_SCR_HDR_BYTES + (size_t)idx * MCPPROBE_SCR_FRAME_BYTES;
@@ -302,7 +311,7 @@ void mcpprobe_ovr_scan(mcpprobe_ovr *o, uint32_t real_held, uint16_t real_tx, ui
 	o->cur_cx = cx;
 	o->cur_cy = cy;
 	MP_ST(&o->cur_valid, scripted ? 1u : 0u);
-	if (MP_LD_ACQ(&o->rec_on) == 1u && o->rec != NULL) {
+	if (!off && MP_LD_ACQ(&o->rec_on) == 1u && o->rec != NULL) {
 		uint32_t n = o->rec_n;
 		if (n < o->rec_want && n < o->rec_cap) {
 			put_frame(o->rec + (size_t)n * MCPPROBE_SCR_FRAME_BYTES, held, tx, ty, cx, cy);
@@ -317,7 +326,7 @@ void mcpprobe_ovr_scan(mcpprobe_ovr *o, uint32_t real_held, uint16_t real_tx, ui
 
 int mcpprobe_ovr_get_held(const mcpprobe_ovr *o, uint32_t *v)
 {
-	if (MP_LD(&o->cur_valid) != 1u) {
+	if (MP_LD_ACQ(&o->off) == 1u || MP_LD(&o->cur_valid) != 1u) {
 		return 0;
 	}
 	*v = o->cur_held;
@@ -325,7 +334,7 @@ int mcpprobe_ovr_get_held(const mcpprobe_ovr *o, uint32_t *v)
 }
 int mcpprobe_ovr_get_down(const mcpprobe_ovr *o, uint32_t *v)
 {
-	if (MP_LD(&o->cur_valid) != 1u) {
+	if (MP_LD_ACQ(&o->off) == 1u || MP_LD(&o->cur_valid) != 1u) {
 		return 0;
 	}
 	*v = o->cur_down;
@@ -333,7 +342,7 @@ int mcpprobe_ovr_get_down(const mcpprobe_ovr *o, uint32_t *v)
 }
 int mcpprobe_ovr_get_up(const mcpprobe_ovr *o, uint32_t *v)
 {
-	if (MP_LD(&o->cur_valid) != 1u) {
+	if (MP_LD_ACQ(&o->off) == 1u || MP_LD(&o->cur_valid) != 1u) {
 		return 0;
 	}
 	*v = o->cur_up;
@@ -341,7 +350,7 @@ int mcpprobe_ovr_get_up(const mcpprobe_ovr *o, uint32_t *v)
 }
 int mcpprobe_ovr_get_touch(const mcpprobe_ovr *o, uint16_t *x, uint16_t *y)
 {
-	if (MP_LD(&o->cur_valid) != 1u) {
+	if (MP_LD_ACQ(&o->off) == 1u || MP_LD(&o->cur_valid) != 1u) {
 		return 0;
 	}
 	*x = o->cur_tx;
@@ -350,7 +359,7 @@ int mcpprobe_ovr_get_touch(const mcpprobe_ovr *o, uint16_t *x, uint16_t *y)
 }
 int mcpprobe_ovr_get_circle(const mcpprobe_ovr *o, int16_t *x, int16_t *y)
 {
-	if (MP_LD(&o->cur_valid) != 1u) {
+	if (MP_LD_ACQ(&o->off) == 1u || MP_LD(&o->cur_valid) != 1u) {
 		return 0;
 	}
 	*x = o->cur_cx;
@@ -362,8 +371,8 @@ int mcpprobe_ovr_get_circle(const mcpprobe_ovr *o, int16_t *x, int16_t *y)
 
 int mcpprobe_ovr_rec_start(mcpprobe_ovr *o, uint32_t session, uint32_t seq, uint32_t frames)
 {
-	if (o->rec == NULL) {
-		return MCPPROBE_OVR_E_UNSUPPORTED;
+	if (o->rec == NULL || MP_LD_ACQ(&o->off) == 1u) {
+		return MCPPROBE_OVR_E_UNSUPPORTED; /* no buffer, or the probe is going (S-R1) */
 	}
 	if (frames == 0u || frames > o->rec_cap) {
 		return MCPPROBE_OVR_E_RANGE;
