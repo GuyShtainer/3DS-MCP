@@ -1019,6 +1019,50 @@ class GdbClient:
                 return await self._handover(conn, entry, name, frozenset(p.pid for p in found), timeout)
             return await self._await_listed(timeout, name)
 
+    async def attach(self, name: str, before: frozenset[int] | None) -> ProcessInfo:
+        """R1.9: catch a process that appeared after the AI's own start action. ``before`` is the pid set recorded before that
+        action; a pid in it is REFUSED ``catch_attach_old``, and no ``before`` (no start action in this run) is too. ``vAttach``
+        runs inside ``_halting`` and the same handover as a caught launch follows."""
+        self._require_flag("gdb_attach")
+        manifest = self.resolve_target(name)
+        pname = manifest.process_name
+        if self._spawn is None or self._catch_deps is None:
+            raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
+        if before is None:
+            raise Refused(Reason.CATCH_ATTACH_OLD, "no start action was recorded in this run: only a process that appeared after it may be attached")
+        held = self._live_catch()
+        if held is not None:
+            reason = Reason.CATCH_STOPPED if held.state == "stopped" else Reason.CATCH_LIVE
+            raise Refused(reason, f"a catch run holds {held.name}: end it before attaching another process")
+        self.catch_note = ""
+        async with self._lock:
+            await self._end_attached_checked()
+            await self._drop()
+            conn, found = await self._list()
+            match = self._unique(found, pname)
+            if match is None:
+                raise Refused(Reason.BAD_ARGUMENT, f"{pname} is not running")
+            if is_denied(match.name):
+                raise Refused(Reason.BAD_ARGUMENT, f"{match.name!r} is on the never-attach list")
+            if match.pid in before:
+                raise Refused(Reason.CATCH_ATTACH_OLD, f"{pname} (pid {match.pid}) ran before the start action of this run: it is not attached")
+            timeout = self._rsp_timeout
+            halt = _Halt(anyio.current_time())
+
+            async def body() -> bytes:
+                halt.possibly = True  # BEFORE the first byte of vAttach: Luma halts the process before it replies
+                conn.attached_pid = match.pid
+                reply = await self._timed(conn, f"vAttach;{match.pid:x}", halt, timeout)
+                if reply[:1] == b"E":
+                    halt.possibly = False
+                if not is_stop_reply(reply):
+                    raise GdbError(f"vAttach of {pname} refused: {reply[:40]!r}")
+                self._owned.add(normalise(pname))
+                return reply
+
+            entry = await self._halting(pname, halt, body)
+            return await self._handover(conn, entry, pname, before, timeout)
+
     async def _end_attached_checked(self) -> None:
         """R1.4 (g): a session never starts beside ``_attached``; that attachment is ended with a checked ``D`` first (an
         unconfirmed one is UNKNOWN and no session starts)."""
