@@ -12,6 +12,7 @@ import pytest
 
 from tests.fakes.elfgen import ARM_SVC_BACKDOOR, BUILD_ID, THUMB_SVC_BACKDOOR, elf
 from threeds_mcp.install import scan
+from threeds_mcp.manifests.elf import ElfError, parse_elf
 
 COMMIT = "a" * 40
 
@@ -203,6 +204,17 @@ def test_each_secure_value_symtab_name_is_a_hard_hit(name):
     hits = scan.scan_elf(elf(symbols=(name,)))
     assert [h.name for h in secure_hits(hits)] == [name]
     assert scan.refusal(hits) == "c10_secure_value"
+
+
+@pytest.mark.parametrize("name", ["a" * 300 + "SecureValue", "caf\u00e9_SecureSave", "x" * 300])
+def test_n6_a_symtab_the_parser_rejects_is_searched_as_raw_bytes(name):
+    image = elf(symbols=(name,))
+    with pytest.raises(ElfError):
+        parse_elf(image)  # the premise: the structured read fails on this table
+    hits = secure_hits(scan.scan_elf(image))
+    assert bool(hits) == ("Secure" in name)
+    if hits:
+        assert scan.refusal(scan.scan_elf(image)) == "c10_secure_value"
 
 
 def test_an_ordinary_symbol_is_no_secure_hit_and_the_clean_app_passes():

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Versioned commit-msg hook: the message's 0x tokens, title-id tokens and code-list URLs are checked before the commit exists
+# (public_check.sh --message). Enabled with the pre-commit hook: git config core.hooksPath tools/hooks
+root=$(git rev-parse --show-toplevel) || exit 1
+exec "$root/tools/public_check.sh" --message "$1"

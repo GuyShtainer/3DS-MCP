@@ -174,6 +174,8 @@ class Reason(str, Enum):
     BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
     NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF
     WATCH_LIMIT = "watch_limit"  # REFUSED: one watchpoint per console (Luma's detach leaves a second one armed)
+    # K4a / kit-r14b (R10.2a): the secure-value refusal.
+    C10_SECURE_VALUE = "c10_secure_value"  # REFUSED: the build can reach the save-data secure value; no yes window opens
 
 
 @dataclass(frozen=True)

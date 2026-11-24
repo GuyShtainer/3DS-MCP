@@ -81,6 +81,15 @@ def passes(repo, mode):
     assert rc == 0, (mode, out)
 
 
+def run_message(repo, text, name="MSG"):
+    """The commit-msg hook's mode: the same script, one message file (relative path, run from the repo root)."""
+    put(repo, name, text)
+    git(repo, "add", "-A")  # the lists (tools/...) are read from the index
+    env = {"PATH": os.environ["PATH"], "HOME": str(repo)}
+    p = subprocess.run(["bash", str(SCRIPT), "--message", name], cwd=repo, capture_output=True, text=True, env=env)
+    return p.returncode, p.stdout + p.stderr
+
+
 def container(at):
     data = bytearray(b"\x00" * (at + 16))
     data[at:at + 4] = b"DISA"
@@ -290,5 +299,132 @@ def test_words_inside_other_words_pass(repo, mode):
 
 @pytest.mark.parametrize("mode", FILE_MODES)
 def test_a_clean_repo_passes(repo, mode):
+    commit(repo)
+    passes(repo, mode)
+
+
+# ---- S1: R14 (a) and line 3 of R14b: an AI-shaped code list in a .md, a heading then three code lines ----
+CODE_LINES = ("12345678 0000270F", "9ABCDEF0 00000001", "0FEDCBA9 7654321A")
+FORMS = {
+    "bare": lambda c: c,
+    "bullet": lambda c: "- " + c,
+    "star": lambda c: "* " + c,
+    "quote": lambda c: "> " + c,
+    "backtick": lambda c: "`" + c + "`",
+    "table": lambda c: "| " + c + " |",
+}
+
+
+@pytest.mark.parametrize("mode", FILE_MODES)
+@pytest.mark.parametrize("form", sorted(FORMS))
+def test_s1_a_heading_then_three_code_lines_in_a_md_fails(repo, mode, form):
+    put(repo, "docs/list.md", "# Codes\n" + "".join(FORMS[form](c) + "\n" for c in CODE_LINES))
+    commit(repo)
+    rc, out = run(repo, mode)
+    assert rc == 1 and "R14 a" in out and "docs/list.md:2" in out, (mode, form, out)
+
+
+@pytest.mark.parametrize("mode", FILE_MODES)
+def test_s1_a_sentence_with_two_words_passes(repo, mode):
+    put(repo, "docs/list.md", "# Notes\n- the 12345678 value and 0000270F value are two words\n`12345678` alone\n")
+    commit(repo)
+    passes(repo, mode)
+
+
+# ---- S2: the commit-msg mode checks (h), (j) and (k) before the commit exists ----
+def test_s2_a_message_with_an_address_fails(repo):
+    rc, out = run_message(repo, f"fix: the table starts at {ADDR8}\n")
+    assert rc == 1 and "R14b h" in out and ADDR8 not in out, out
+
+
+def test_s2_a_message_with_a_foreign_title_id_fails(repo):
+    rc, out = run_message(repo, f"a recipe for {FOREIGN}\n")
+    assert rc == 1 and "R14b j" in out and FOREIGN not in out, out
+
+
+def test_s2_a_message_with_a_code_list_url_fails(repo):
+    rc, out = run_message(repo, f"see {CODE_LIST_HOST}\n")
+    assert rc == 1 and "R14b k" in out, out
+
+
+def test_s2_a_clean_message_a_listed_constant_and_an_own_id_pass(repo):
+    rc, out = run_message(repo, f"fix: returns {LISTED} for none\n\nthe test app {OWN} is ours\n")
+    assert rc == 0 and "OK (message)" in out, out
+
+
+def test_s2_git_comment_lines_are_not_the_message(repo):
+    rc, out = run_message(repo, f"fix: x\n# Please enter the commit message. {ADDR8}\n")
+    assert rc == 0, out
+
+
+def test_s2_the_hook_file_runs_the_message_mode(repo):
+    hook = SCRIPT.parent / "hooks" / "commit-msg"
+    assert os.access(hook, os.X_OK)
+    put(repo, "tools/public_check.sh", SCRIPT.read_bytes())
+    put(repo, "tools/hooks/commit-msg", hook.read_bytes())
+    (repo / "tools" / "hooks" / "commit-msg").chmod(0o755)
+    (repo / "tools" / "public_check.sh").chmod(0o755)
+    git(repo, "add", "-A")
+    put(repo, "MSG", f"bad {ADDR8}\n")
+    p = subprocess.run([str(repo / "tools" / "hooks" / "commit-msg"), "MSG"], cwd=repo, capture_output=True, text=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(repo)})
+    assert p.returncode == 1 and "R14b h" in p.stdout + p.stderr
+
+
+# ---- S3: the funding file and the save-copy path are still found, case-blind, by the one awk pass ----
+@pytest.mark.parametrize("mode", FILE_MODES)
+def test_s3_a_funding_file_in_any_case_fails_and_a_lookalike_passes(repo, mode):
+    put(repo, ".github/Funding.YML", "github: someone\n")
+    commit(repo)
+    assert ".github/Funding.YML" in fails(repo, mode, "l")
+
+
+@pytest.mark.parametrize("mode", FILE_MODES)
+def test_s3_a_lookalike_name_passes(repo, mode):
+    put(repo, "docs/FUNDING.yml.md", "x\n")
+    put(repo, "docs/NOFUNDINGyml", "x\n")
+    commit(repo)
+    passes(repo, mode)
+
+
+# ---- N1: a "content" allow line excuses none of (h), (j), (k) ----
+@pytest.mark.parametrize("mode", FILE_MODES)
+@pytest.mark.parametrize("tag, text", [("h", f"at {ADDR8}\n"), ("j", f"the title {FOREIGN}\n"), ("k", f"see {CODE_LIST_HOST}\n")])
+def test_n1_a_content_allow_line_does_not_excuse(repo, mode, tag, text):
+    put(repo, "README.md", text)
+    sha = git(repo, "hash-object", "README.md").strip()
+    put(repo, "tools/public_allow.txt", f"README.md {sha} content\n")
+    commit(repo)
+    fails(repo, mode, tag)
+
+
+# ---- N2: a snake-case or letter-glued title id is still a title id ----
+@pytest.mark.parametrize("mode", FILE_MODES)
+@pytest.mark.parametrize("glue", ["TID_", "tid", "my_", "x"])
+def test_n2_glued_forms_of_a_foreign_id_fail(repo, mode, glue):
+    put(repo, "docs/notes.md", f"const {glue}{FOREIGN} = 1\n")
+    commit(repo)
+    fails(repo, mode, "j", FOREIGN)
+
+
+@pytest.mark.parametrize("mode", FILE_MODES)
+def test_n2_an_id_inside_a_longer_hex_run_still_passes(repo, mode):
+    put(repo, "docs/notes.md", f"a hash e{FOREIGN}f and 0123{FOREIGN}\n")
+    commit(repo)
+    passes(repo, mode)
+
+
+# ---- N3: half-width katakana and CJK Extension A ----
+@pytest.mark.parametrize("mode", FILE_MODES)
+@pytest.mark.parametrize("text", ["ｱｲｳ", "ｦ", "ﾟ", "\u3400", "\u3fff"])
+def test_n3_halfwidth_kana_and_extension_a_fail(repo, mode, text):
+    put(repo, "README.md", f"A line with {text} in it\n")
+    commit(repo)
+    assert "README.md:1" in fails(repo, mode, "m")
+
+
+@pytest.mark.parametrize("mode", FILE_MODES)
+def test_n3_neighbours_of_the_ranges_pass(repo, mode):
+    put(repo, "README.md", "a \u00e9 and \u2192 and \uff61 (half-width stop) and \uffa0 and \u3300 (squared words)\n")
     commit(repo)
     passes(repo, mode)

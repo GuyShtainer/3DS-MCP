@@ -64,6 +64,8 @@ SECURE_VALUE_KIND: Final = "secure_value"
 REASON_SECURE_VALUE: Final = "c10_secure_value"
 REASON_SCAN_HIT: Final = "c10_scan_hit"
 
+SHT_SYMTAB: Final = 2
+SHT_STRTAB: Final = 3
 SHT_NOTE: Final = 7
 SHT_NOBITS: Final = 8
 SHF_EXEC: Final = 4
@@ -200,6 +202,27 @@ def _bounded(elf: bytes, sec: _Section) -> bytes:
     return elf[sec.offset : sec.offset + sec.size]
 
 
+def _raw_symtab_names(elf: bytes, shoff: int, shnum: int) -> list[str]:
+    """The secure-value words found in the raw bytes of each ``.symtab``'s linked string table (N6; also covers NOTYPE labels)."""
+    found: list[str] = []
+    for index in range(shnum):
+        entry = elf[shoff + index * 40 : shoff + index * 40 + 40]
+        if len(entry) < 40 or struct.unpack_from("<I", entry, 4)[0] != SHT_SYMTAB:
+            continue
+        link = struct.unpack_from("<I", entry, 24)[0]
+        strtab = elf[shoff + link * 40 : shoff + link * 40 + 40] if link < shnum else b""
+        if len(strtab) < 40:
+            continue
+        offset, size = struct.unpack_from("<II", strtab, 16)
+        if struct.unpack_from("<I", strtab, 4)[0] != SHT_STRTAB or offset > len(elf) or size > len(elf) - offset:
+            continue
+        body = elf[offset : offset + size]
+        for part in SECURE_VALUE_SYMBOLS:
+            if part.encode() in body:
+                found.append(part)
+    return found
+
+
 def scan_elf(elf: bytes) -> list[Hit]:
     """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one."""
     if len(elf) > MAX_ELF_BYTES:
@@ -258,8 +281,9 @@ def scan_elf(elf: bytes) -> list[Hit]:
         for name in sorted(set(syms.symbols) | set(syms.ambiguous)):
             if any(part in name for part in SECURE_VALUE_SYMBOLS):
                 found.setdefault((SECURE_VALUE_KIND, name), ["symtab", 1])
-    except ElfError:
-        pass
+    except ElfError:  # the parse failed (a long or non-ASCII name, too many symbols): search the raw string table bytes instead
+        for part in _raw_symtab_names(elf, shoff, shnum):
+            found.setdefault((SECURE_VALUE_KIND, part), ["symtab", 1])
     hits = [Hit(kind, name, str(info[0]), int(info[1])) for (kind, name), info in found.items()]
     return sorted(hits, key=lambda h: h.kind != SECURE_VALUE_KIND)  # the hard hits first (stable for the rest)
 
