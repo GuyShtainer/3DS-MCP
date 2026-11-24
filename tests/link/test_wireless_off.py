@@ -689,3 +689,17 @@ async def test_n5_a_clock_that_jumped_back_keeps_the_record_until_its_end(rig):
     assert await r.gate.radio.check() is not None and r.record() is not None  # kept, not dropped as unreadable
     now[0] = written + 221
     assert await r.gate.radio.check() is None and r.record() is None  # gone at its end
+
+
+# ---- WO-3 fix pass 2: the recheck's S-A and S-B ----------------------------------------------------------------------------------------
+async def test_s_a_a_set_latch_refuses_before_the_settle_sends_any_frame(rig):
+    radio = FakeRadio(off_real=0.0)
+    r = rig(radio, wall=lambda: time.time() + 30)
+    assert (await r.text("n3ds_wireless_off", seconds=10, wait=False)).startswith("OK")
+    assert r.record() is not None
+    r.screen.guard.latch_reason = "an earlier UNKNOWN"
+    roles_before, wire_before = len(r.console.roles), len(radio.wire)
+    text = await r.text("n3ds_preflight")
+    assert text.startswith("LATCH SET") and "latch_set" in text, text
+    assert len(r.console.roles) == roles_before and len(radio.wire) == wire_before  # no AUTH, no STATUS, no OP_QUERY
+    assert r.record() is not None  # the settle did not run: the record stays

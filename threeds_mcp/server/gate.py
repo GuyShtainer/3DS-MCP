@@ -443,16 +443,6 @@ class Gate:
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))
-            if self.radio is not None:  # WIRELESS-OFF.md 26.4: a console tool never meets an off that MCP asked for without a word
-                gone = await self.radio.check()
-                if self.radio.settled is not None:  # the settle sent frames to the console: they get their own transcript line (review B1)
-                    await self._record_radio_settle(call, self.radio.settled)
-                if gone is not None:
-                    if self.radio.latch_text:  # an UNKNOWN settle latches like an UNKNOWN console tool (every UNKNOWN latches)
-                        call.session = GateSession(self, spec, budget, call)
-                        await self._ensure_latched(call.session, self.radio.latch_text)
-                        return self._finish(gone, call.session)
-                    return self._finish(gone)
             try:
                 try:
                     budget = spec.budget_for(args)  # SR-3: the budget of the console as it is NOW, not as it was queued
@@ -499,6 +489,15 @@ class Gate:
                     await session.recheck()
                     if spec.precheck is not None:
                         spec.precheck(args)  # everything decidable without the console: Refused, zero packets (PLAN 5)
+                    if self.radio is not None:  # WIRELESS-OFF.md 26.4, after checks 5 and 6 and before any packet (recheck N S-A)
+                        gone = await self.radio.check(session.time_left_s())
+                        if self.radio.settled is not None:  # the settle sent frames to the console: they get their own transcript line (B1)
+                            await self._record_radio_settle(session.call, self.radio.settled)
+                        if gone is not None:
+                            if self.radio.latch_text:  # an UNKNOWN settle latches like an UNKNOWN console tool (every UNKNOWN latches)
+                                await self._ensure_latched(session, self.radio.latch_text)
+                                self.radio.end_record()  # the record ends only after the latch is down (N-2)
+                            return self._finish(gone, session)
                     if spec.needs_gdb:
                         await self.check_gdb(session)
                 session.call.body_started = True

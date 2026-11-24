@@ -31,7 +31,7 @@ LOG = logging.getLogger(__name__)
 RECORD_FILE = "radio-off.json"
 BAD_SUFFIX = ".bad"
 LONGEST_OFF_S = 1_209_600 + 120 + 60  # the plan's longest off, its return window, and a margin: no record lasts longer (N5)
-CLOCK_BACK_S = 60.0  # a record written this far ahead of the clock means the clock jumped back
+SETTLE_S = 20.0  # the settle's longest time; the gate passes the call's time left when that is less
 
 
 @dataclass(frozen=True)
@@ -154,7 +154,7 @@ class RadioGate:
 
     def __init__(self, directory: Callable[[], Path], target: Callable[[], Any], on_back: Callable[[str], None],
                  *, wall: Callable[[], float] = time.time, connect: Callable[[str, int], bool] = connect_only,
-                 settle: Callable[[Record, Any], Settle | None] | None = None,
+                 settle: Callable[[Record, Any, float], Settle | None] | None = None,
                  note_status: Callable[[Any], None] | None = None) -> None:
         self._directory = directory
         self._target = target
@@ -189,7 +189,11 @@ class RadioGate:
         """The console still drains its sessions for a while after its OK: a connect that passes then is not a return (S1)."""
         return self._wall() < record.written + link.RADIO_FIRST_TRY_S
 
-    async def check(self) -> ToolResult | None:
+    def end_record(self) -> None:
+        """End the record of an UNKNOWN settle: the gate calls it after the latch is down (a crash between the two keeps the record, N-2)."""
+        delete_record(self._directory())
+
+    async def check(self, budget_s: float = SETTLE_S) -> ToolResult | None:
         """For a console tool, before it runs, under the machine lock: None to go on, or the REFUSED result. A pass settles the off by its
         op id, ends the record and detects again; an UNKNOWN settle sets ``latch_text`` and refuses ``latch_set`` with its words."""
         self.settled = None
@@ -203,10 +207,11 @@ class RadioGate:
         record, target = live
         if self._too_soon(record) or not await self._back(target):
             return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
-        settle = None if self._settle is None else await anyio.to_thread.run_sync(self._settle, record, target)
+        settle = None if self._settle is None else await anyio.to_thread.run_sync(self._settle, record, target, max(min(budget_s, SETTLE_S), 0.0))
         if settle is not None and settle.cls == "no_connect":  # the console answered the connect and not the settle: the off stays known
             return refused(Reason.LINK_UNREACHABLE, f"radio_off: {off_words(record.until)}")
-        delete_record(self._directory())
+        if settle is None or settle.cls != "UNKNOWN":  # an UNKNOWN settle's record ends in ``end_record``, after the gate latched (N-2)
+            delete_record(self._directory())
         self._on_back("the console answered again before the end of its Wi-Fi off")
         if settle is None:
             return None
@@ -240,14 +245,14 @@ class RadioGate:
                 "unreachable": False}
 
 
-def settle_record(record: Record, target: Any, factory: Callable[[Any], Any]) -> Settle:
+def settle_record(record: Record, target: Any, factory: Callable[[Any], Any], budget_s: float = SETTLE_S) -> Settle:
     """Ask the console how the off of ``record`` ended (a ``wait=false`` off: nobody waited for it) and class it as the tool would.
     Blocking: run it in a worker thread, under the machine lock."""
     from threeds_mcp.server import radioreport  # noqa: PLC0415
 
     asked = radioreport.Asked(record.asked_s, bytes.fromhex(record.op_id), record.boot, record.pre[0], record.pre[1], None)
     with factory(target) as lk:
-        got = lk.radio_ask(asked.op_id, record.boot, 20.0)
+        got = lk.radio_ask(asked.op_id, record.boot, budget_s)
     if got.kind is not link.ResultKind.OK or not isinstance(got.value, link.RadioFacts):
         if got.code == "no_connect":
             return Settle("no_connect", got.code, got.message or got.code, {})
@@ -270,5 +275,5 @@ def build_radio_gate(routes: Any, directory: Callable[[], Path], *, target: Call
         except Exception:  # noqa: BLE001 - an unreadable config means no record can be tried
             return None
 
-    return RadioGate(directory, safe_target, routes.mark_lost, wall=wall, settle=lambda record, tgt: settle_record(record, tgt, make),
+    return RadioGate(directory, safe_target, routes.mark_lost, wall=wall, settle=lambda record, tgt, budget: settle_record(record, tgt, make, budget),
                      note_status=routes.note_status)
