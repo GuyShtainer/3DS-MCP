@@ -9,6 +9,7 @@ import json
 import pytest
 
 from tests.appprobe_support import PCal
+from tests.fakes.fence import FakeFence
 from tests.fakes.gdb import gdb_calibration, gdb_rig
 from tests.test_appprobe_memory import HELLO, harness, setup
 from tests.test_wiring_app import CLEARED, wire, write_calibration
@@ -162,3 +163,23 @@ def test_a_sub_agent_cannot_call_any_probe_tool_and_the_main_agent_can(isolated_
     assert run({}) == 0
     assert run({"agent_id": "sub-1"}) == 2
     assert tool not in hook.SUB_AGENT_OK
+
+
+# ---------------------------------------------------------------- B-R1: n3ds_run_end through the real wiring and gate
+async def test_run_end_through_the_real_wiring_names_the_overridden_app_and_sends_nothing(isolated_env):
+    """The budget of n3ds_run_end is 10 s; a probe exchange needs more. So it sends nothing: it reports local state."""
+    wiring, registry, _ = with_flags("probe_files")
+    service = wiring.service
+    wiring.console.fence = FakeFence(allow_all=True)  # the real gate, the real wiring; only the hook's record is faked
+
+    class NoSend:
+        def __getattr__(self, name):  # noqa: ANN001, ANN204
+            raise AssertionError(f"n3ds_run_end touched the probe transport: {name}")
+
+    service.transport, service.files = NoSend(), NoSend()
+    service._ovr_set.add("testapp")  # noqa: SLF001 - an override this server sent
+    mcp = registry.build_mcp()
+    await mcp.call_tool("n3ds_run_start", {"label": "br1"})
+    text = (await mcp.call_tool("n3ds_run_end", {"verdict": "FAIL"})).content[0].text
+    assert "testapp: overrides set in this run are still on" in text and "n3ds_probe_override_clear" in text
+    assert '"overrides_left"' in text

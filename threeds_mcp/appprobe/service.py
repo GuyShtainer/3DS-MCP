@@ -236,6 +236,7 @@ class ProbeService:
         self._hello_pids: dict[str, int] = {}
         self._tagged_run: str | None = None  # the run the published-state tag was last recorded in
         self._ovr_set: set[str] = set()  # apps this server sent an override or a script to and has not cleared since (B1)
+        self._pub_active: set[str] = set()  # apps whose last published read showed overrides_active nonzero
         self._hello_floor: int | None = None  # set by ``_after_hello``: the M1 scope then measures from there (a hello changes nothing)
 
     # ---- hooks for the wiring -------------------------------------------------------------------------
@@ -457,14 +458,18 @@ class ProbeService:
         if proof is not None:
             data["hush_proof"] = proof
         data.update(self._clock_note(ctx), fit=self._fit_info(ctx), pid=ctx.link.pid)
-        self._published_overrides(data, pub.counters)
+        self._published_overrides(self.manifest_of(app).name, data, pub.counters)
         return data
 
-    def _published_overrides(self, data: dict[str, Any], counters: Counters) -> None:
+    def _published_overrides(self, name: str, data: dict[str, Any], counters: Counters) -> None:
         """B1: what the app says is in force. When it is nonzero the result says so, and the run is tagged (once per run), even
         when this server never sent cmd 6 (an earlier run, another session, a restarted server)."""
         active = overrides_active(counters)
         data["overrides_active"] = active
+        if active:
+            self._pub_active.add(name)
+        else:
+            self._pub_active.discard(name)
         if not active:
             return
         data["tags"] = [Tag.INPUTS_OVERRIDDEN.value]
@@ -488,7 +493,7 @@ class ProbeService:
         assert pub is not None
         data = summarise_counters(pub.counters, pub.header, pub.pub_uptime_ms)
         data.update(self._clock_note(ctx))
-        self._published_overrides(data, pub.counters)
+        self._published_overrides(self.manifest_of(app).name, data, pub.counters)
         if not reset_max:
             return data
         if ctx.state.clock_fault:  # the fit crossed with this call's answer: no expiry is safe, send nothing more
@@ -710,7 +715,7 @@ class ProbeService:
             raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no {CMD_NAME[cmd]} was requested")
         if cmd in INPUT_CMDS:
             if cmd in (CMD_OVERRIDE, CMD_SCRIPT):
-                self._ovr_set.add(manifest.name)  # B1: run_end clears it, whether or not the answer comes
+                self._ovr_set.add(manifest.name)  # B1: n3ds_run_end names it while it is on, whether or not the answer comes
             self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": CMD_NAME[cmd]})  # before the send: a lost answer may still have applied it
         try:
             answer = await self._exchange(ctx, effect, cmd, answer_bytes=HUSH_FILE_BYTES, **kwargs)
@@ -795,26 +800,10 @@ class ProbeService:
         self._ovr_set.discard(self.manifest_of(app).name)
         return {"cleared_mask": was, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
 
-    async def clear_at_run_end(self, effect: Effect) -> dict[str, str]:
-        """B1: before a run ends, ``override_clear`` once for every app this server set an override or a script on, best effort.
-        {app: "cleared" or the reason it was not}; an app is kept in the set when its clear did not land."""
-        out: dict[str, str] = {}
-        for name in sorted(self._ovr_set):
-            try:
-                await self.override_clear(name, effect)
-                out[name] = "cleared"
-            except (Refused, ProbeFailed, Unknown) as exc:
-                out[name] = f"NOT cleared: {exc.text}"
-            except Exception as exc:  # noqa: BLE001 - run end never fails on a clear
-                out[name] = f"NOT cleared: {type(exc).__name__}"
-        return out
-
-    async def run_end_line(self, effect: Effect) -> str:
-        """The run-end hook's line ("" when no override was set): what ``clear_at_run_end`` did, for the run_end result."""
-        if not self._ovr_set:
-            return ""
-        done = await self.clear_at_run_end(effect)
-        return "; ".join(f"{app}: overrides {what}" for app, what in done.items())
+    def overrides_left(self) -> list[str]:
+        """B-R1: the apps with an override or a script possibly still on, from local state only (nothing is sent): the ones this
+        server set and has not cleared, and the ones whose last published read showed ``overrides_active`` nonzero."""
+        return sorted(self._ovr_set | self._pub_active)
 
     @staticmethod
     def script_bytes(file: str) -> bytes:

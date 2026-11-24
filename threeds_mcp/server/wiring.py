@@ -114,7 +114,7 @@ class Wiring:
     arming: Any = None  # the one LaunchArming (KIT-PLAN R1.11): every launch and every DISARM goes through it
     runner: LinkRunner | None = None  # its links carry the catch session's STATUS observer (S5, N8)
     symbolize: Any = None  # the catch's frame-hook provider (S4): process name -> hook
-    run_end_hooks: list[Any] = field(default_factory=list)  # async (session) -> str, run before n3ds_run_end closes a run (K9b B1)
+    overrides_left: Any = None  # () -> list[str], local state only: what n3ds_run_end reports as still overridden (K9b B-R1)
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
@@ -346,7 +346,7 @@ def build_wiring(
     memory = MemoryTransport(client)
     probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
     wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
-    wiring.run_end_hooks.append(lambda session: service.run_end_line(effect_of(session)))  # B1: an override never outlives its run
+    wiring.overrides_left = service.overrides_left  # B-R1: n3ds_run_end names the apps still overridden; it sends nothing
     stream_hub = StreamHub(default_link_target)
     inputs = input_specs()
     sequence = next(spec for spec in inputs if spec.name == "n3ds_sequence")

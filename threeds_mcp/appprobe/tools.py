@@ -220,7 +220,7 @@ def build_probe_tools(
         and time moves by that many ms, within 10 years). Keys not named keep their value. The run is tagged "inputs overridden".
         The slider takes effect only in an app that reads it through mcpprobe_get_3d_slider(); accel, gyro, volume, language, region
         and the clock only where the app was linked with the wrap flags (INTEGRATION.md). An app below ABI 1.2 is refused (probe_abi);
-        a value out of range is refused (bad_argument). n3ds_probe_override_clear undoes it; n3ds_run_end sends that clear too.
+        a value out of range is refused (bad_argument). n3ds_probe_override_clear undoes it; n3ds_run_end says when one is still on; it does not clear it.
         The app publishes what is in force (n3ds_probe_status and _counters show overrides_active)."""
         pre_override({"app": app, "values": values})
         try:

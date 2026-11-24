@@ -269,11 +269,15 @@ async def test_a_status_after_an_override_shows_the_mask_and_tags_the_run() -> N
 async def test_an_override_this_server_never_sent_still_tags_the_run() -> None:
     """Another session, a restarted server or an earlier run left it on: the app's own mask is the evidence."""
     rig = Rig(minor=2)
+    rig.service.run.start("a")  # the tag is once per RUN: with no run open there is no key to remember it by
     rig.app.ovr_seen, rig.app.ovr_mask = True, 0x40
     data = await rig.service.status("testapp", rig.effect())
     assert data["overrides_active"] == 0x40 and data["tags"] == [TAG]
     assert run_tags(rig) == [TAG]
     assert [e for e in rig.service.run.entries if e.get("event") == "run_tag"][0]["cmd"] == "published state"
+    rig.service._apps["testapp"].link.fit.reset()
+    await rig.service.status("testapp", rig.effect())  # N-R2: a second read in the same run tags nothing more
+    assert run_tags(rig) == [TAG]
     rig.app.ovr_mask, rig.app.ovr_seen = 0, False
     clean = await rig.service.status("testapp", rig.effect())
     assert clean["overrides_active"] is None  # a 1.2 app that never ran cmds 6 to 9 publishes nothing
@@ -299,28 +303,25 @@ async def test_a_failed_override_leaves_a_run_the_next_status_tags() -> None:
     assert data["overrides_active"] == 0x01 and data["tags"] == [TAG]
 
 
-async def test_run_end_sends_the_clear_once_and_says_so() -> None:
+async def test_overrides_left_names_what_this_server_set_and_what_the_app_published() -> None:
     rig = Rig(minor=2)
-    assert await rig.service.run_end_line(rig.effect()) == ""  # nothing was set: nothing is sent
+    assert rig.service.overrides_left() == []
     await rig.service.override("testapp", rig.effect(), {"volume": 9})
-    line = await rig.service.run_end_line(rig.effect())
-    assert "testapp: overrides cleared" in line
-    assert [c for c, _, _ in rig.app.commands] == [6, 7]
-    assert await rig.service.run_end_line(rig.effect()) == ""
-    assert [c for c, _, _ in rig.app.commands] == [6, 7]
+    n = len(rig.app.commands)
+    assert rig.service.overrides_left() == ["testapp"] and len(rig.app.commands) == n  # local state: nothing sent
+    await rig.service.override_clear("testapp", rig.effect())
+    assert rig.service.overrides_left() == []
+    rig.app.ovr_seen, rig.app.ovr_mask = True, 0x01  # an override this server never sent
+    rig.service._apps["testapp"].link.fit.reset()
+    await rig.service.status("testapp", rig.effect())
+    assert rig.service.overrides_left() == ["testapp"]
+    rig.app.ovr_mask = 0
+    rig.service._apps["testapp"].link.fit.reset()
+    await rig.service.status("testapp", rig.effect())
+    assert rig.service.overrides_left() == []
 
 
-async def test_a_clear_that_does_not_land_at_run_end_is_said_and_kept() -> None:
-    rig = Rig(minor=2)
-    await rig.service.override("testapp", rig.effect(), {"volume": 9})
-    rig.app.override_status = 5  # the app refuses the clear
-    line = await rig.service.run_end_line(rig.effect())
-    assert "NOT cleared" in line
-    rig.app.override_status = 0
-    assert "overrides cleared" in await rig.service.run_end_line(rig.effect())  # tried again at the next run end
-
-
-def _run_tools(tmp_path, hooks):
+def _run_tools(tmp_path, left):
     from types import SimpleNamespace
 
     from tests.fakes.clock import FakeClock
@@ -329,28 +330,26 @@ def _run_tools(tmp_path, hooks):
     from threeds_mcp.run.tools import build_run_tools
 
     run = RunStore(tmp_path, FakeClock(), inflight=lambda: 0)
-    specs = {s.name: s for s in build_run_tools(SimpleNamespace(run=run, guard=Guard()), lambda: None, run_end_hooks=hooks)}
+    specs = {s.name: s for s in build_run_tools(SimpleNamespace(run=run, guard=Guard()), lambda: None, overrides_left=left)}
     return run, specs
 
 
-async def test_n3ds_run_end_runs_the_hook_first_and_reports_it(tmp_path) -> None:
-    async def hook(session) -> str:
-        return "testapp: overrides cleared"
-
-    run, specs = _run_tools(tmp_path, [hook])
+async def test_n3ds_run_end_names_the_apps_still_overridden_and_still_ends_a_pass(tmp_path) -> None:
+    run, specs = _run_tools(tmp_path, lambda: ["testapp"])
     await specs["n3ds_run_start"].fn(None, label="a")
     res = await specs["n3ds_run_end"].fn(None, verdict="FAIL")
-    assert res.data["run_end_notes"] == ["testapp: overrides cleared"] and "overrides cleared" in res.text and run.current() is None
+    assert res.data["overrides_left"] == ["testapp"] and "testapp: overrides set in this run are still on" in res.text
+    assert "n3ds_probe_override_clear" in res.text and run.current() is None
 
 
-async def test_a_run_end_hook_that_raises_never_stops_the_run_ending(tmp_path) -> None:
-    async def hook(session) -> str:
+async def test_a_failing_overrides_left_never_stops_the_run_ending(tmp_path) -> None:
+    def boom() -> list[str]:
         raise RuntimeError("boom")
 
-    run, specs = _run_tools(tmp_path, [hook])
+    run, specs = _run_tools(tmp_path, boom)
     await specs["n3ds_run_start"].fn(None, label="a")
     res = await specs["n3ds_run_end"].fn(None, verdict="FAIL")
-    assert run.current() is None and "may still have overrides on" in res.text
+    assert run.current() is None and "overrides_left" not in res.data
 
 
 # ---- S1: a refusal sends no byte, not even a hello --------------------------------------------------------------
