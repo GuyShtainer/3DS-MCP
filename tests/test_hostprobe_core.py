@@ -203,7 +203,7 @@ def rig(host_cli: Path, tmp_path: Path, isolated_env) -> Iterator[CRig]:
 # ------------------------------------------------------------------------------------------------ the tests
 async def test_status_hello_and_state_over_the_real_core(rig: CRig) -> None:
     data = await rig.service.status("testapp", rig.effect())
-    assert data["abi"] == "1.0" and data["build_id"] == "0123456789ab+probe" and data["proc8"] == PROC8
+    assert data["abi"] == "1.1" and data["build_id"] == "0123456789ab+probe" and data["proc8"] == PROC8
     assert "ready" in data["state"] and "files_ok" in data["state"] and data["fit"]["valid"]
     assert data["poll_ms"] == 250 and data["answers_skipped"] == 0
     again = await rig.service.status("testapp", rig.effect())  # a fit exists: a state request this time
@@ -305,7 +305,7 @@ async def test_a_new_server_session_takes_over_and_the_cleanup_rule_holds(rig: C
     second = rig.new_service()  # a server restart: a new random session, no fit
     assert second.transport.session != old_session
     data = await second.status("testapp", rig.effect())
-    assert data["abi"] == "1.0"
+    assert data["abi"] == "1.1"
     counters = await second.counters("testapp", rig.effect())  # a non-hello of the new session is accepted too
     assert counters["frames"] > 0
     rig.world.advance(5.0)
@@ -392,7 +392,7 @@ async def test_the_whole_exchange_with_fs_calls_that_take_time_meets_the_real_ve
     r = CRig(host_cli, tmp_path, params={"probe_frame_max_s": 120.0}, fs_delay_ms=50)
     try:
         data = await r.service.status("testapp", r.effect())
-        assert data["abi"] == "1.0" and data["fit"]["valid"]
+        assert data["abi"] == "1.1" and data["fit"]["valid"]
         await r.service.status("testapp", r.effect())
         counters = await r.service.counters("testapp", r.effect(), reset_max=True)
         assert counters["max_epoch_after_reset"] == 1
