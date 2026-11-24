@@ -83,7 +83,7 @@ with `__atomic` loads (`ldrexd`/`strexd` on the ARM11).
 | 0x038 | | pad to 0x040 |
 | 0x040 | {char[16] name; u64 value}[32] | counters; a name is at most 15 characters (longer ones are cut) |
 | 0x340 | {char[16] name; u64 busy_ticks; u32 count; u32 max_us}[8] | spans |
-| 0x440 | | the **v2 block** (ABI 1.1, below) to 0x4F0; reserved to 0x800 (a 1.0 reader never looked here) |
+| 0x440 | | the **v2 block** (ABI 1.1, below; the 1.2 fields run to 0x510); reserved to 0x800 (a 1.0 reader never looked here) |
 
 **Choice** (units): `busy_ticks` is the sum of the span durations in **system ticks** (268 111 856 Hz on a 3DS; the
 tick rate is a constant of the platform clock, not published in the mailbox), `max_us` is in microseconds. A server
@@ -166,7 +166,7 @@ lower-case hex digits.
 | `go-<s>-<q>-<exp>-<crc>` | server | the commit marker (never opened by the app); `<exp>` is the expiry on the app's probe clock (0 only for `hello`), `<crc>` is the request's CRC |
 | `rsp-<s>-<q>.tmp` / `.bin` | app | the answer, written as `.tmp` and renamed |
 | `scr-<s>-<q>.bin` | server | (1.2) an input script for a cmd 8 request: the script file format below. Written before the `req-` file of the same `<s>-<q>`; the app reads it, then deletes it with the request |
-| `rec-<s>-<q>.bin` | app | (1.2) a finished input recording (cmd 9): the script file format below with magic `MCPT`. Written as `.tmp` and renamed, after the recording's frames are all taken; `<s>-<q>` is the cmd 9 request's own; read it with `get_probe_answer` |
+| `rec-<s>-<q>.bin` | app | (1.2) a finished input recording (cmd 9): the script file format below with magic `MCPT`. Written in place (not renamed): a zero header, the frames, then the real header, so a reader that sees the magic has the whole file; written after the recording's frames are all taken; `<s>-<q>` is the cmd 9 request's own; read it with `get_probe_answer` |
 | `boot.txt` | app | the probe's own boot block, appended once per launch, when the app has none |
 
 ### Request record (64 bytes)
@@ -225,7 +225,7 @@ Payloads:
 
 | override | OK | `{u32 status; u32 value}`: status 0 and `value` the new mask of active overrides, or a status below (nothing was changed) |
 | override_clear | OK | `{u32 status; u32 value}`: `value` is the mask that was active; the script is stopped too |
-| script | OK | `{u32 status; u32 value}`: status 0 and `value` the frames now armed (playing starts at the next input scan after the answer), or a status below (the previous script, if any, is kept) |
+| script | OK | `{u32 status; u32 value}`: status 0 and `value` the frames now armed (playing starts at the next input scan after the answer), or a status below. A script command always stops the script before it, so a refused or failed file leaves none armed (one buffer cannot keep the old script while it checks the new one); status 2 (RANGE) carries the buffer's capacity in `value` |
 | record | OK | `{u32 status; u32 value}`: status 0 and `value` the frames that will be recorded (`arg`), or status 2 (RANGE) with the buffer's capacity in `value`, or 1, or 7 |
 
 The status of cmds 6 to 9: 0 OK, 1 UNSUPPORTED (no script or record buffer in this build, or `MCPPROBE_OVERRIDE` is 0), 2 RANGE (an empty or unknown mask, a field out of range, a frame count above the buffer), 3 SIZE (the script file is not 16 + 16 x frames bytes), 4 MAGIC (not `MCPS`, version not 1, or the header's count differs from the request's), 5 CRC (the frames' CRC-32 differs from the header's), 6 READ (the script file could not be read), 7 BUSY (a recording is running, or has finished and is not yet written). A refusal is still an answer with result OK; the server turns the status into a refusal or a failure.
@@ -330,7 +330,11 @@ reader reports them absent.
 | 0x4B0 | char[32] | step_name (at most 31 printable characters) |
 | 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
 | 0x4F0 | u64 | idle_until_ticks (ABI 1.2; ticks since the probe's start at the moment the idle counting was stopped; 0 while it counts, and 0 when it never ran; a reader uses it as the window end in place of the snapshot time, so a stopped window reads right) |
-| 0x4F8 | | reserved to 0x800 |
+| 0x4F8 | u32 | ovr_mask (ABI 1.2, group bit 7, present once any of cmds 6 to 9 was handled: the overrides in force, bits as in cmd 6; 0 when none) |
+| 0x4FC | u32 | ovr_state (bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, bits 4-5 the recording's done state: 1 buffer full, 2 written, 3 write failed) |
+| 0x500 | u32 u32 | ovr_script_frames, ovr_script_played |
+| 0x508 | u32 u32 | ovr_rec_want, ovr_rec_n |
+| 0x510 | | reserved to 0x800 |
 
 The idle threads (lowest priority, cores 0, 1 and 2, created at `mcpprobe_init`; core 2 only where the exheader lets the app use it) add the time they ran (each keeps a local total and stores it about every millisecond; a thread yields every loop and counts nothing while the app is suspended); a gap longer than
 `MCPPROBE_IDLE_GAP_TICKS` means the thread was preempted and is not counted. A `reset` request also zeroes `ndsp_peak_max`
@@ -360,7 +364,7 @@ parsed back, and (the two answers) produced by the core itself from the golden r
 
 ## Input and value overrides (ABI 1.2, cmds 6 to 9)
 
-The app's `-Wl,--wrap` getters (INTEGRATION.md section 5b) answer from here when an override is set, and fall through to the real call when it is not. Every command refused or failed leaves the earlier state unchanged.
+The app's `-Wl,--wrap` getters (INTEGRATION.md section 5b) answer from here when an override is set, and fall through to the real call when it is not. Every override and record command refused or failed leaves the earlier state unchanged; a script command is the exception: it always stops the script before it (see the `script` answer). `override_clear` does not stop a running recording. The probe's exit clears every override, disarms the script and stops a recording (B1); the state in force is published in the counters (0x4F8, group bit 7) at every publish, so a later reader sees an override that is still on.
 
 **Override fields (cmd 6, request 0x18 to 0x33).** A bit in `mask` says the field is set; fields of bits that are not set must be zero and are ignored. A mask of 0 or with a bit above 0x40 is RANGE.
 

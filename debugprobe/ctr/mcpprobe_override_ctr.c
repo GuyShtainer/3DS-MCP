@@ -18,10 +18,10 @@
 #include "../include/mcpprobe_cfg.h"
 #include "mcpprobe_ctr.h"
 
-#if MCPPROBE_SCRIPT_FRAMES > 0
+#if MCPPROBE_OVERRIDE && MCPPROBE_SCRIPT_FRAMES > 0
 static uint8_t g_script[MCPPROBE_SCR_HDR_BYTES + MCPPROBE_SCR_FRAME_BYTES * MCPPROBE_SCRIPT_FRAMES + 1u] __attribute__((aligned(8)));
 #endif
-#if MCPPROBE_REC_FRAMES > 0
+#if MCPPROBE_OVERRIDE && MCPPROBE_REC_FRAMES > 0
 static uint8_t g_rec[MCPPROBE_SCR_FRAME_BYTES * MCPPROBE_REC_FRAMES] __attribute__((aligned(8)));
 #endif
 

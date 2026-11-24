@@ -3,6 +3,7 @@ idle window's end, the odd step_seq retry), against the fake app on virtual time
 
 from __future__ import annotations
 
+import random
 import struct
 
 import pytest
@@ -250,3 +251,191 @@ async def test_memory_read_retries_once_on_an_odd_step_seq() -> None:
     seqs[:] = [3, 5]
     got = await transport.read_pub("testapp")
     assert len(reads) == 2 and got.counters.step_seq == 5  # still odd: returned (the summary says step_name None), no third read
+
+
+# ---- B1: what the app publishes, and the clear at run end --------------------------------------------------------
+async def test_a_status_after_an_override_shows_the_mask_and_tags_the_run() -> None:
+    rig = Rig(minor=2)
+    await rig.service.override("testapp", rig.effect(), {"accel": [1, 2, 3], "slider": 50})
+    data = await rig.service.status("testapp", rig.effect())
+    assert data["overrides_active"] == 0x05 and data["tags"] == [TAG]
+    counters = await rig.service.counters("testapp", rig.effect())
+    assert counters["overrides_active"] == 0x05 and counters["tags"] == [TAG]
+    await rig.service.override_clear("testapp", rig.effect())
+    again = await rig.service.status("testapp", rig.effect())
+    assert again["overrides_active"] == 0 and "tags" not in again
+
+
+async def test_an_override_this_server_never_sent_still_tags_the_run() -> None:
+    """Another session, a restarted server or an earlier run left it on: the app's own mask is the evidence."""
+    rig = Rig(minor=2)
+    rig.app.ovr_seen, rig.app.ovr_mask = True, 0x40
+    data = await rig.service.status("testapp", rig.effect())
+    assert data["overrides_active"] == 0x40 and data["tags"] == [TAG]
+    assert run_tags(rig) == [TAG]
+    assert [e for e in rig.service.run.entries if e.get("event") == "run_tag"][0]["cmd"] == "published state"
+    rig.app.ovr_mask, rig.app.ovr_seen = 0, False
+    clean = await rig.service.status("testapp", rig.effect())
+    assert clean["overrides_active"] is None  # a 1.2 app that never ran cmds 6 to 9 publishes nothing
+
+
+async def test_a_playing_script_counts_as_active_even_without_a_mask() -> None:
+    rig = Rig(minor=2)
+    rig.app.ovr_seen, rig.app.ovr_playing = True, True
+    data = await rig.service.status("testapp", rig.effect())
+    assert data["overrides_active"] == 0x80 and data["tags"] == [TAG]
+
+
+async def test_a_failed_override_leaves_a_run_the_next_status_tags() -> None:
+    rig = Rig(minor=2)
+    await rig.service.status("testapp", rig.effect())  # the hello
+    rig.app.ovr_seen, rig.app.ovr_mask = True, 0x01  # the app applied it ...
+    rig.app.starve, rig.app.rng = 1.0, random.Random(1)  # ... and its answer never came
+    kind, reason, _ = await classify(rig, rig.service.override("testapp", rig.effect(), {"accel": [1, 2, 3]}))
+    assert (kind, reason) == ("FAILED", Reason.PROBE_NO_ANSWER)
+    rig.app.starve = 0.0
+    rig.service._apps["testapp"].link.fit.reset()
+    data = await rig.service.status("testapp", rig.effect())
+    assert data["overrides_active"] == 0x01 and data["tags"] == [TAG]
+
+
+async def test_run_end_sends_the_clear_once_and_says_so() -> None:
+    rig = Rig(minor=2)
+    assert await rig.service.run_end_line(rig.effect()) == ""  # nothing was set: nothing is sent
+    await rig.service.override("testapp", rig.effect(), {"volume": 9})
+    line = await rig.service.run_end_line(rig.effect())
+    assert "testapp: overrides cleared" in line
+    assert [c for c, _, _ in rig.app.commands] == [6, 7]
+    assert await rig.service.run_end_line(rig.effect()) == ""
+    assert [c for c, _, _ in rig.app.commands] == [6, 7]
+
+
+async def test_a_clear_that_does_not_land_at_run_end_is_said_and_kept() -> None:
+    rig = Rig(minor=2)
+    await rig.service.override("testapp", rig.effect(), {"volume": 9})
+    rig.app.override_status = 5  # the app refuses the clear
+    line = await rig.service.run_end_line(rig.effect())
+    assert "NOT cleared" in line
+    rig.app.override_status = 0
+    assert "overrides cleared" in await rig.service.run_end_line(rig.effect())  # tried again at the next run end
+
+
+def _run_tools(tmp_path, hooks):
+    from types import SimpleNamespace
+
+    from tests.fakes.clock import FakeClock
+    from tests.test_run_tools import Guard
+    from threeds_mcp.run import RunStore
+    from threeds_mcp.run.tools import build_run_tools
+
+    run = RunStore(tmp_path, FakeClock(), inflight=lambda: 0)
+    specs = {s.name: s for s in build_run_tools(SimpleNamespace(run=run, guard=Guard()), lambda: None, run_end_hooks=hooks)}
+    return run, specs
+
+
+async def test_n3ds_run_end_runs_the_hook_first_and_reports_it(tmp_path) -> None:
+    async def hook(session) -> str:
+        return "testapp: overrides cleared"
+
+    run, specs = _run_tools(tmp_path, [hook])
+    await specs["n3ds_run_start"].fn(None, label="a")
+    res = await specs["n3ds_run_end"].fn(None, verdict="FAIL")
+    assert res.data["run_end_notes"] == ["testapp: overrides cleared"] and "overrides cleared" in res.text and run.current() is None
+
+
+async def test_a_run_end_hook_that_raises_never_stops_the_run_ending(tmp_path) -> None:
+    async def hook(session) -> str:
+        raise RuntimeError("boom")
+
+    run, specs = _run_tools(tmp_path, [hook])
+    await specs["n3ds_run_start"].fn(None, label="a")
+    res = await specs["n3ds_run_end"].fn(None, verdict="FAIL")
+    assert run.current() is None and "may still have overrides on" in res.text
+
+
+# ---- S1: a refusal sends no byte, not even a hello --------------------------------------------------------------
+async def test_a_refusal_with_a_cached_header_and_a_stale_fit_writes_nothing() -> None:
+    rig = Rig(minor=1)
+    await rig.service.status("testapp", rig.effect())  # the hello that settles the minor
+    for state in rig.service._apps.values():
+        state.link.fit.reset()  # a fit looser than W/2: _ensure_ready would send a hello
+    before, accepted = len(rig.writes()), list(rig.app.accepted)
+    kind, reason, exc = await classify(rig, rig.service.override("testapp", rig.effect(), {"slider": 5}))
+    assert (kind, reason) == ("REFUSED", Reason.PROBE_ABI) and "nothing was sent" in exc.text
+    assert len(rig.writes()) == before and rig.app.accepted == accepted
+    old = Rig(minor=0)  # idle needs minor 1 (carry 1)
+    await old.service.status("testapp", old.effect())
+    for state in old.service._apps.values():
+        state.link.fit.reset()
+    before = len(old.writes())
+    kind, reason, _ = await classify(old, old.service.idle("testapp", old.effect(), start=True))
+    assert (kind, reason) == ("REFUSED", Reason.PROBE_ABI) and len(old.writes()) == before
+
+
+# ---- the counters decode of group 7 ------------------------------------------------------------------------------
+def test_the_override_group_decodes_and_is_absent_below_minor_2() -> None:
+    buf = bytearray(_v2_block())
+    struct.pack_into("<I", buf, 0x440, 0x7F | 0x80)
+    struct.pack_into("<6I", buf, 0x4F8, 0x45, 0x0A, 300, 12, 100, 7)
+    c = abi.parse_counters(bytes(buf), 2)
+    assert (c.ovr_mask, c.ovr_state, c.ovr_script_frames, c.ovr_script_played, c.ovr_rec_want, c.ovr_rec_n) == (0x45, 0x0A, 300, 12, 100, 7)
+    assert abi.parse_counters(bytes(buf), 1).ovr_mask is None
+    assert abi.parse_counters(_v2_block(), 2).ovr_mask is None  # the group's bit is off
+    assert abi.parse_counters(abi.encode_counters(c), 2).ovr_rec_n == 7
+
+
+# ---- text and source pins (S2, S3, N1, N3, N5, N8) ---------------------------------------------------------------
+def _read(rel: str) -> str:
+    from pathlib import Path
+
+    return (Path(__file__).resolve().parents[1] / rel).read_text()
+
+
+def test_the_values_seqlock_has_its_fences() -> None:
+    """S2: a release fence after the odd store (writer) and an acquire fence before the second read (reader), in apply, clear,
+    snap and the script load. A host run on x86 cannot show a missing fence, so the source is pinned."""
+    import re
+
+    src = _read("debugprobe/core/mcpprobe_override.c")
+    for name in ("mcpprobe_ovr_apply", "mcpprobe_ovr_clear", "mcpprobe_ovr_script_load_begin"):
+        body = re.search(rf"\n(?:void|uint32_t) {name}\(.*?\n}}\n", src, re.S)
+        assert body and "__atomic_thread_fence(__ATOMIC_RELEASE)" in body.group(0), name
+    snap = re.search(r"static int snap\(.*?\n}\n", src, re.S)
+    assert snap and snap.group(0).index("__ATOMIC_ACQUIRE);") < snap.group(0).index("g2 = ")
+    assert "MP_ST(&o->v.mask" in src
+
+
+def test_the_unused_statics_are_guarded_by_the_override_switch() -> None:
+    """N3: MCPPROBE_OVERRIDE 0 with the default frame counts must not leave g_script / g_rec unused (-Werror)."""
+    src = _read("debugprobe/ctr/mcpprobe_override_ctr.c")
+    assert "#if MCPPROBE_OVERRIDE && MCPPROBE_SCRIPT_FRAMES > 0\nstatic" in src
+    assert "#if MCPPROBE_OVERRIDE && MCPPROBE_REC_FRAMES > 0\nstatic" in src
+
+
+def test_abi_md_says_what_the_code_does() -> None:
+    abi_md = _read("debugprobe/ABI.md")
+    assert "Written in place" in abi_md and "written as `.tmp` and renamed, after the recording" not in abi_md  # N1
+    assert "the previous script, if any, is kept" not in abi_md and "always stops the script before it" in abi_md  # S3
+    assert "ovr_mask" in abi_md and "0x4F8" in abi_md  # B1
+
+
+def test_the_tool_texts_say_what_the_app_does() -> None:
+    rig = Rig(minor=2)
+    specs, _ = build_probe_tools(_Console(rig.cal), rig.service)
+    text = {s.name: s.description for s in specs}
+    assert "1 up to" in text["n3ds_probe_record"] and "3600" in text["n3ds_probe_record"] and "1 to 36000" not in text["n3ds_probe_record"]  # N8
+    assert "not stopped" in text["n3ds_probe_override_clear"]  # N5
+    assert "mcpprobe_get_3d_slider" in text["n3ds_probe_override"] and "n3ds_run_end" in text["n3ds_probe_override"]  # carry 3, B1
+    assert "stops" in text["n3ds_probe_script"] and "neutral" in text["n3ds_probe_script"]  # S3, N6
+
+
+def test_testapp_prints_getters_and_uses_tick_timers():  # S4 (source pin: no devkitARM on the host)
+    kit = _read("testapp/source/kitrun.c")
+    main = _read("testapp/source/main.c")
+    assert "osGetTime" not in kit and "svcGetSystemTick" in kit
+    for call in ("hidAccelRead", "hidGyroRead", "HIDUSER_GetSoundVolume", "CFGU_GetSystemLanguage",
+                 "CFGU_SecureInfoGetRegion", "osGet3DSliderState", "time(NULL)"):
+        assert call in kit, call
+    assert "kit_getters_line(now)" in kit and "g_getters_line" in kit and "+ 1000u" in kit
+    writer = main.split("static void writer_main", 1)[1].split("\n}\n", 1)[0]
+    assert "osGetTime" not in writer and "writer_now_ms" in writer

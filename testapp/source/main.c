@@ -341,15 +341,20 @@ static void report_missed(void) {
 	write_all(g_frames_fp, line, mcp_fmt_hist(line, sizeof(line), osGetTime(), &empty, &loss, ev));
 }
 
+// The writer's flush timer uses the system tick, not the wall clock a time override could move (S4).
+static uint64_t writer_now_ms(void) {
+	return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000u);
+}
+
 static void writer_main(void *arg) {
-	uint64_t next_flush = osGetTime() + 1000u;
+	uint64_t next_flush = writer_now_ms() + 1000u;
 	(void)arg;
 	for (;;) {
 		int quitting = g_quit;   // read first: everything pushed before g_quit is drained below
 		uint64_t now;
 		drain_edges();
 		drain_hist();
-		now = osGetTime();
+		now = writer_now_ms();
 		if (quitting) {
 			flush_all();   // the final flush; no shot scan on the way out
 			break;

@@ -303,9 +303,17 @@ class Counters:
     step_seq: int | None = None
     step_name: str | None = None
     selftest: tuple[int, ...] | None = None  # 32 results: 0 none, 1 pass, 2 fail
+    # ABI 1.2 (K9b, review B1): the override state the app publishes at every snapshot (group bit 7, present once cmds 6 to 9 ran)
+    ovr_mask: int | None = None  # the overrides in force (bits as in cmd 6)
+    ovr_state: int | None = None  # bit 0 script loaded, 1 playing, 2 finished, 3 recording, bits 4-5 the recording's done state
+    ovr_script_frames: int | None = None
+    ovr_script_played: int | None = None
+    ovr_rec_want: int | None = None
+    ovr_rec_n: int | None = None
 
 
 V2_IDLE, V2_MEMORY, V2_SOUND, V2_GPU, V2_CLOCK, V2_STEPS, V2_SELFTEST = (1 << i for i in range(7))
+V2_OVERRIDE = 1 << 7  # ABI 1.2
 _V2_OFF = 0x440
 
 # group -> (field names, struct format at an offset); one table drives decode and encode
@@ -323,10 +331,12 @@ _V2_FIELDS = (
                 ("core2_claimed", 0x4AA, "<B", False))),
     (V2_STEPS, (("step_seq", 0x4AC, "<I", False),)),
     (V2_SELFTEST, (("selftest", 0x4D0, "<32B", True),)),
+    (V2_OVERRIDE, (("ovr_mask", 0x4F8, "<I", False), ("ovr_state", 0x4FC, "<I", False), ("ovr_script_frames", 0x500, "<I", False),
+                   ("ovr_script_played", 0x504, "<I", False), ("ovr_rec_want", 0x508, "<I", False), ("ovr_rec_n", 0x50C, "<I", False))),
 )  # fmt: skip
 
 
-_MINOR2_FIELDS = frozenset({"idle_until_ticks"})
+_MINOR2_FIELDS = frozenset({"idle_until_ticks", "ovr_mask", "ovr_state", "ovr_script_frames", "ovr_script_played", "ovr_rec_want", "ovr_rec_n"})
 MAX_COUNTERS = 32
 MAX_SPANS = 8
 _CTR_OFF = 0x40

@@ -694,7 +694,7 @@ static void cmd_script(mcpprobe_core *c, const mcpprobe_req *rq)
 		status = rc != MCPPROBE_FS_OK ? (uint32_t)MCPPROBE_OVR_E_READ : (uint32_t)mcpprobe_ovr_script_check(o->script, got, rq->arg);
 		mcpprobe_ovr_script_load_end(o, status == MCPPROBE_OVR_OK ? rq->arg : 0u);
 	}
-	ovr_answer(c, status, status == MCPPROBE_OVR_OK ? rq->arg : 0u, &st);
+	ovr_answer(c, status, status == MCPPROBE_OVR_OK ? rq->arg : (status == MCPPROBE_OVR_E_RANGE ? o->script_cap : 0u), &st);
 	if (st == ANS_OK) {
 		if (status == MCPPROBE_OVR_OK) {
 			(void)mcpprobe_ovr_script_arm(o); /* right after the rename: the next hidScanInput plays frame 0 */
@@ -743,6 +743,30 @@ static void cmd_record(mcpprobe_core *c, const mcpprobe_req *rq)
    header, the frames, then the real header, so a reader that sees the magic has the whole file. A skipped FS call is retried
    by the next tick; any other failure gives the recording up (the header then never appears: the server reads that as
    "not ready" until it gives up). */
+void mcpprobe_i_ovr_publish(mcpprobe_core *c)
+{
+	mcpprobe_ovr *o = &c->ovr;
+	mcpprobe_counters_v2 *v;
+	uint32_t state, done;
+	if (!c->ok || c->ctr == NULL) {
+		return;
+	}
+	v = &c->ctr->v2;
+	done = MP_LD_ACQ(&o->rec_done) & 3u;
+	state = (MP_LD(&o->nframes) > 0u ? 1u : 0u) | (mcpprobe_ovr_script_playing(o) ? 2u : 0u) | (MP_LD(&o->finished) == 1u ? 4u : 0u) |
+	        (MP_LD(&o->rec_on) == 1u ? 8u : 0u) | (done << 4);
+	if (state == 0u && mcpprobe_ovr_mask(o) == 0u && (MP_LD(&v->v2_present) & MCPPROBE_V2_G_OVR) == 0u) {
+		return; /* nothing was ever set: the group stays absent, as in a 1.1 mailbox (and the frozen golden) */
+	}
+	MP_ST(&v->ovr_mask, mcpprobe_ovr_mask(o));
+	MP_ST(&v->ovr_state, state);
+	MP_ST(&v->ovr_script_frames, MP_LD(&o->nframes));
+	MP_ST(&v->ovr_script_played, MP_LD(&o->played));
+	MP_ST(&v->ovr_rec_want, MP_LD(&o->rec_want));
+	MP_ST(&v->ovr_rec_n, MP_LD(&o->rec_n));
+	MP_OR(&v->v2_present, MCPPROBE_V2_G_OVR);
+}
+
 void mcpprobe_i_ovr_tick(mcpprobe_core *c)
 {
 	mcpprobe_ovr *o = &c->ovr;

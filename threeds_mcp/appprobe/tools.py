@@ -218,7 +218,10 @@ def build_probe_tools(
         accel [x, y, z] and gyro [x, y, z] (each -32768 to 32767), slider 0 to 100 (the 3D slider, percent; read through
         mcpprobe_get_3d_slider), volume 0 to 63, language 0 to 11, region 0 to 6, time_offset_ms (the clock the app reads through osGetTime
         and time moves by that many ms, within 10 years). Keys not named keep their value. The run is tagged "inputs overridden".
-        An app below ABI 1.2 is refused (probe_abi); a value out of range is refused (bad_argument). n3ds_probe_override_clear undoes it."""
+        The slider takes effect only in an app that reads it through mcpprobe_get_3d_slider(); accel, gyro, volume, language, region
+        and the clock only where the app was linked with the wrap flags (INTEGRATION.md). An app below ABI 1.2 is refused (probe_abi);
+        a value out of range is refused (bad_argument). n3ds_probe_override_clear undoes it; n3ds_run_end sends that clear too.
+        The app publishes what is in force (n3ds_probe_status and _counters show overrides_active)."""
         pre_override({"app": app, "values": values})
         try:
             data = await service.override(app, effect_of(session), values)
@@ -228,7 +231,7 @@ def build_probe_tools(
 
     async def n3ds_probe_override_clear(session: GateSession, app: str) -> ToolResult:
         """Drop every override of n3ds_probe_override and stop a running script: the app reads the console's own values again.
-        The run stays tagged "inputs overridden"."""
+        A running recording is not stopped. The run stays tagged "inputs overridden"."""
         pre_clear({"app": app})
         try:
             data = await service.override_clear(app, effect_of(session))
@@ -239,7 +242,9 @@ def build_probe_tools(
     async def n3ds_probe_script(session: GateSession, app: str, file: str) -> ToolResult:
         """Replay an input script (a local file: header MCPS, version 1, frame count, CRC-32, then 16 bytes a frame: held keys u32,
         touch x u16, touch y u16, circle x i16, circle y i16, reserved u32; 1 to 36000 frames) in the app: from its next
-        hidScanInput, frame n of the script is what the app's n-th scan reads (keys, touch, circle pad). A wrong file is
+        hidScanInput, frame n of the script is what the app's n-th scan reads (keys, touch, circle pad). Any script command stops
+        the script that was playing first: a file the app then refuses (size, magic, CRC) leaves none armed. End a script on a
+        neutral frame (no keys held): keys held on its last frame are not released as hidKeysUp. A wrong file is
         refused before it is sent; an app below ABI 1.2 is refused (probe_abi). The run is tagged "inputs overridden"."""
         pre_script({"app": app, "file": file})
         try:
@@ -249,8 +254,8 @@ def build_probe_tools(
         return ok(f"{app} replays a {data['frames']}-frame script", **data)
 
     async def n3ds_probe_record(session: GateSession, app: str, frames: int) -> ToolResult:
-        """Record the app's input (keys, touch, circle pad as the app read them, after any override) for frames frames (1 to
-        36000, within the app's recording buffer) from its next scan; the app writes the recording, in the script format with
+        """Record the app's input (keys, touch, circle pad as the app read them, after any override) for frames frames (1 up to
+        the app's recording buffer, 3600 by default; a larger request is answered range) from its next scan; the app writes the recording, in the script format with
         magic MCPT, to the file this returns once it is done. A second record while one is pending answers busy.
         The run is tagged "inputs overridden"."""
         pre_record({"app": app, "frames": frames})

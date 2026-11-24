@@ -234,6 +234,8 @@ class ProbeService:
         self.transport = transport or FilesTransport(files, calibration, self.time)
         self._apps: dict[str, AppState] = {}
         self._hello_pids: dict[str, int] = {}
+        self._tagged_run: str | None = None  # the run the published-state tag was last recorded in
+        self._ovr_set: set[str] = set()  # apps this server sent an override or a script to and has not cleared since (B1)
         self._hello_floor: int | None = None  # set by ``_after_hello``: the M1 scope then measures from there (a hello changes nothing)
 
     # ---- hooks for the wiring -------------------------------------------------------------------------
@@ -455,7 +457,27 @@ class ProbeService:
         if proof is not None:
             data["hush_proof"] = proof
         data.update(self._clock_note(ctx), fit=self._fit_info(ctx), pid=ctx.link.pid)
+        self._published_overrides(data, pub.counters)
         return data
+
+    def _published_overrides(self, data: dict[str, Any], counters: Counters) -> None:
+        """B1: what the app says is in force. When it is nonzero the result says so, and the run is tagged (once per run), even
+        when this server never sent cmd 6 (an earlier run, another session, a restarted server)."""
+        active = overrides_active(counters)
+        data["overrides_active"] = active
+        if not active:
+            return
+        data["tags"] = [Tag.INPUTS_OVERRIDDEN.value]
+        data["overrides_note"] = (
+            "the app reports overrides or a script still in force (overrides_active); the run is tagged "
+            f"\"{Tag.INPUTS_OVERRIDDEN.value}\"; n3ds_probe_override_clear drops them"
+        )
+        info = self.run.current()
+        key = getattr(info, "folder", None)
+        if key is not None and key == self._tagged_run:
+            return
+        self._tagged_run = key
+        self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": "published state", "overrides_active": active})
 
     @_scoped
     async def counters(self, app: str, effect: Effect, *, reset_max: bool = False) -> dict[str, Any]:
@@ -466,6 +488,7 @@ class ProbeService:
         assert pub is not None
         data = summarise_counters(pub.counters, pub.header, pub.pub_uptime_ms)
         data.update(self._clock_note(ctx))
+        self._published_overrides(data, pub.counters)
         if not reset_max:
             return data
         if ctx.state.clock_fault:  # the fit crossed with this call's answer: no expiry is safe, send nothing more
@@ -676,16 +699,18 @@ class ProbeService:
         manifest = self.manifest_of(app)
         self.check_hush(manifest)
         ctx = await self._context(manifest)
+        known = ctx.state.header
+        if known is not None and known.boot_nonce == ctx.link.nonce:
+            self._require_minor(app, cmd, known)  # S1: the cached header of this boot settles it, so no hello is written first
         await self._ensure_ready(ctx, effect, cmd)
         self._after_hello()
         header = ctx.state.header
-        need = MIN_MINOR[cmd]
-        if header is None or header.abi_minor < need or header.abi_major != 1:
-            have = "unknown" if header is None else f"{header.abi_major}.{header.abi_minor}"
-            raise Refused(Reason.PROBE_ABI, f"{CMD_NAME[cmd]} needs ABI 1.{need} and {app} reports {have}; nothing was sent")
+        self._require_minor(app, cmd, header)
         if ctx.state.clock_fault:
             raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no {CMD_NAME[cmd]} was requested")
         if cmd in INPUT_CMDS:
+            if cmd in (CMD_OVERRIDE, CMD_SCRIPT):
+                self._ovr_set.add(manifest.name)  # B1: run_end clears it, whether or not the answer comes
             self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": CMD_NAME[cmd]})  # before the send: a lost answer may still have applied it
         try:
             answer = await self._exchange(ctx, effect, cmd, answer_bytes=HUSH_FILE_BYTES, **kwargs)
@@ -695,6 +720,13 @@ class ProbeService:
             raise
         self._observe(ctx, answer)
         return ctx, answer
+
+    @staticmethod
+    def _require_minor(app: str, cmd: int, header: Header | None) -> None:
+        need = MIN_MINOR[cmd]
+        if header is None or header.abi_minor < need or header.abi_major != 1:
+            have = "unknown" if header is None else f"{header.abi_major}.{header.abi_minor}"
+            raise Refused(Reason.PROBE_ABI, f"{CMD_NAME[cmd]} needs ABI 1.{need} and {app} reports {have}; nothing was sent")
 
     @_scoped
     async def idle(self, app: str, effect: Effect, *, start: bool) -> dict[str, Any]:
@@ -760,7 +792,29 @@ class ProbeService:
         """cmd 7: drop every override and stop a running script; the real values come back."""
         _ctx, answer = await self._send(app, effect, CMD_OVERRIDE_CLEAR)
         _status, was = self._override_result(answer, "override_clear")
+        self._ovr_set.discard(self.manifest_of(app).name)
         return {"cleared_mask": was, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
+    async def clear_at_run_end(self, effect: Effect) -> dict[str, str]:
+        """B1: before a run ends, ``override_clear`` once for every app this server set an override or a script on, best effort.
+        {app: "cleared" or the reason it was not}; an app is kept in the set when its clear did not land."""
+        out: dict[str, str] = {}
+        for name in sorted(self._ovr_set):
+            try:
+                await self.override_clear(name, effect)
+                out[name] = "cleared"
+            except (Refused, ProbeFailed, Unknown) as exc:
+                out[name] = f"NOT cleared: {exc.text}"
+            except Exception as exc:  # noqa: BLE001 - run end never fails on a clear
+                out[name] = f"NOT cleared: {type(exc).__name__}"
+        return out
+
+    async def run_end_line(self, effect: Effect) -> str:
+        """The run-end hook's line ("" when no override was set): what ``clear_at_run_end`` did, for the run_end result."""
+        if not self._ovr_set:
+            return ""
+        done = await self.clear_at_run_end(effect)
+        return "; ".join(f"{app}: overrides {what}" for app, what in done.items())
 
     @staticmethod
     def script_bytes(file: str) -> bytes:
@@ -936,6 +990,17 @@ def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...]
     if window <= 0:
         return None
     return tuple(min(1000, round(1000 * t / window)) for t in counters.idle_ticks)
+
+
+SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6)
+
+
+def overrides_active(counters: Counters) -> int | None:
+    """The app's published override mask, plus ``SCRIPT_PLAYING`` while a script plays; None when the app publishes none
+    (a minor below 2, or no cmd 6 to 9 ever ran in it)."""
+    if counters.ovr_mask is None or counters.ovr_state is None:
+        return None
+    return counters.ovr_mask | (SCRIPT_PLAYING if counters.ovr_state & 2 else 0)
 
 
 def _v2_summary(counters: Counters, uptime_ms: int) -> dict[str, Any]:

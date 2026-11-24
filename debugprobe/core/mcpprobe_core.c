@@ -389,6 +389,7 @@ void mcpprobe_core_pub_copy(mcpprobe_core *c, uint32_t pub_uptime_ms)
 	mcpprobe_pub *pub = c->pub;
 	const mp_u64 *src;
 	uint32_t n = MP_LD(&pub->pub_done) + 1u, i;
+	mcpprobe_i_ovr_publish(c);
 	MP_ST(&pub->pub_begin, n);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	MP_ST(&pub->pub_uptime_ms, pub_uptime_ms);
@@ -747,11 +748,15 @@ void mcpprobe_core_stop(mcpprobe_core *c)
 {
 	if (c->ok) {
 		MP_ST_REL(&c->stop, 1u);
+		mcpprobe_ovr_exit(&c->ovr); /* B1: an override or a script never outlives the probe */
 	}
 }
 
 void mcpprobe_core_finish(mcpprobe_core *c)
 {
+	if (c->ok) {
+		mcpprobe_ovr_exit(&c->ovr); /* the probe thread is gone: a request it was applying when stop came is undone too */
+	}
 	if (c->ok && c->wh_open) {
 		(void)c->p.plat.fs_close(c->p.plat.ctx, c->wh); /* the probe thread is gone: no other FS call can overlap */
 		c->wh_open = 0;

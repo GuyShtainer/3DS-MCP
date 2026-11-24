@@ -89,7 +89,8 @@ void mcpprobe_ovr_fields_put(uint8_t f[MCPPROBE_OVR_FIELD_BYTES], const mcpprobe
 void mcpprobe_ovr_apply(mcpprobe_ovr *o, const mcpprobe_ovr_vals *v)
 {
 	uint32_t g = MP_LD(&o->vgen);
-	MP_ST_REL(&o->vgen, g + 1u); /* odd: a reader retries */
+	MP_ST(&o->vgen, g + 1u); /* odd: a reader retries */
+	__atomic_thread_fence(__ATOMIC_RELEASE); /* S2: the odd value is visible before any field write that follows */
 	if ((v->mask & MCPPROBE_OVR_M_ACCEL) != 0u) {
 		memcpy(o->v.accel, v->accel, sizeof o->v.accel);
 	}
@@ -111,20 +112,28 @@ void mcpprobe_ovr_apply(mcpprobe_ovr *o, const mcpprobe_ovr_vals *v)
 	if ((v->mask & MCPPROBE_OVR_M_TIME) != 0u) {
 		o->v.time_ms = v->time_ms;
 	}
-	o->v.mask |= v->mask & MCPPROBE_OVR_M_ALL;
+	MP_ST(&o->v.mask, MP_LD(&o->v.mask) | (v->mask & MCPPROBE_OVR_M_ALL));
 	MP_ST_REL(&o->vgen, g + 2u);
 }
 
 uint32_t mcpprobe_ovr_clear(mcpprobe_ovr *o)
 {
-	uint32_t was = o->v.mask, g = MP_LD(&o->vgen);
-	MP_ST_REL(&o->vgen, g + 1u);
+	uint32_t was = MP_LD(&o->v.mask), g = MP_LD(&o->vgen);
+	MP_ST(&o->vgen, g + 1u);
+	__atomic_thread_fence(__ATOMIC_RELEASE); /* S2 */
 	memset(&o->v, 0, sizeof o->v);
+	MP_ST(&o->v.mask, 0u);
 	MP_ST_REL(&o->vgen, g + 2u);
 	MP_ST_REL(&o->armed, 0u);
 	MP_ST(&o->finished, 0u);
 	MP_ST(&o->cur_valid, 0u);
 	return was;
+}
+
+void mcpprobe_ovr_exit(mcpprobe_ovr *o)
+{
+	(void)mcpprobe_ovr_clear(o);
+	MP_ST(&o->rec_on, 0u); /* a recording stops with the probe; its buffer is never written */
 }
 
 uint32_t mcpprobe_ovr_mask(const mcpprobe_ovr *o)
@@ -142,7 +151,8 @@ static int snap(const mcpprobe_ovr *o, mcpprobe_ovr_vals *v)
 			continue;
 		}
 		*v = o->v;
-		g2 = MP_LD_ACQ(&o->vgen);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE); /* S2: the copy is read before the second sequence read */
+		g2 = MP_LD(&o->vgen);
 		if (g1 == g2) {
 			return 1;
 		}
@@ -211,9 +221,10 @@ int mcpprobe_ovr_script_check(const uint8_t *file, uint32_t len, uint32_t frames
 void mcpprobe_ovr_script_load_begin(mcpprobe_ovr *o)
 {
 	MP_ST_REL(&o->armed, 0u);
-	MP_ST_REL(&o->sgen, MP_LD(&o->sgen) | 1u); /* odd */
+	MP_ST(&o->sgen, MP_LD(&o->sgen) | 1u); /* odd */
 	MP_ST(&o->finished, 0u);
 	MP_ST(&o->nframes, 0u);
+	__atomic_thread_fence(__ATOMIC_RELEASE); /* S2: the odd generation is visible before the buffer is overwritten */
 }
 
 void mcpprobe_ovr_script_load_end(mcpprobe_ovr *o, uint32_t frames_or_0)

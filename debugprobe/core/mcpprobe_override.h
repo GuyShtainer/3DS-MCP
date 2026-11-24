@@ -99,6 +99,8 @@ void mcpprobe_ovr_fields_put(uint8_t f[MCPPROBE_OVR_FIELD_BYTES], const mcpprobe
 void mcpprobe_ovr_apply(mcpprobe_ovr *o, const mcpprobe_ovr_vals *v); /* the fields of the set bits replace theirs */
 /* every override off and the script stopped; returns the mask that was active */
 uint32_t mcpprobe_ovr_clear(mcpprobe_ovr *o);
+/* the probe is going: every override off, the script disarmed, a running recording stopped (B1) */
+void mcpprobe_ovr_exit(mcpprobe_ovr *o);
 uint32_t mcpprobe_ovr_mask(const mcpprobe_ovr *o);
 
 /* ---- values (app thread): 1 and the value when overridden, else 0 and out untouched ---- */

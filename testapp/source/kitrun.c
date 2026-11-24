@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -54,6 +55,7 @@ static int g_plant;
 static int g_soc_ok;
 static void *g_soc_buf;
 static char g_last_line[LAST_LINE_MAX];
+static uint64_t kit_now_ms(void);
 static int g_listen_fd = -1;
 static uint64_t g_next_target_ms;
 static LightLock g_lock_a, g_lock_b;
@@ -291,8 +293,8 @@ static void kit_tone(int starve) {
 	g_gap_count = 0;
 	g_gap_start = 0;
 	g_tone_on = 1;
-	g_tone_end_ms = osGetTime() + (starve ? STARVE_END_MS : TONE_END_MS);
-	tone_feed(osGetTime());
+	g_tone_end_ms = kit_now_ms() + (starve ? STARVE_END_MS : TONE_END_MS);
+	tone_feed(kit_now_ms());
 	kit_log(starve ? "starve started" : "tone started");
 }
 
@@ -330,12 +332,44 @@ __attribute__((noinline)) void kit_target_fn(void) {
 	g_kit_target_calls++;
 }
 
+// Own timers run on the system tick: the override wraps change hid and cfg getters, never the tick (S4).
+static uint64_t kit_now_ms(void) {
+	return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000u);
+}
+
+// S4: once a second, one line with each overridden getter, on the bottom screen and in kit.log.
+static uint64_t g_getters_next_ms;
+static char g_getters_line[96];
+static void kit_getters_line(uint64_t now) {
+	accelVector a = {0, 0, 0};
+	angularRate g = {0, 0, 0};
+	u8 vol = 0, lang = 0, reg = 0;
+	FILE *fp;
+	if (now < g_getters_next_ms) {
+		return;
+	}
+	g_getters_next_ms = now + 1000u;
+	hidAccelRead(&a);
+	hidGyroRead(&g);
+	(void)HIDUSER_GetSoundVolume(&vol);
+	(void)CFGU_GetSystemLanguage(&lang);
+	(void)CFGU_SecureInfoGetRegion(&reg);
+	snprintf(g_getters_line, sizeof(g_getters_line), "get a=%d,%d,%d g=%d,%d,%d s3d=%.2f v=%u l=%u r=%u t=%lu",
+	         a.x, a.y, a.z, g.x, g.y, g.z, (double)osGet3DSliderState(), (unsigned)vol, (unsigned)lang,
+	         (unsigned)reg, (unsigned long)time(NULL));
+	fp = fopen(KIT_LOG, "ab");
+	if (fp != NULL) {
+		fprintf(fp, "%s\n", g_getters_line);
+		fclose(fp);
+	}
+}
+
 void kit_init(int argc, char **argv) {
 	int i;
 	mcp_kit_cmd cmd, first = MCP_KIT_NONE;
 	g_argc = argc;
 	g_argv = argv;
-	g_next_target_ms = osGetTime() + 1000u;
+	g_next_target_ms = kit_now_ms() + 1000u;
 	for (i = 1; i < argc; i++) {
 		cmd = mcp_kit_from_arg(argv[i]);
 		if (cmd == MCP_KIT_PLANT) {
@@ -348,7 +382,7 @@ void kit_init(int argc, char **argv) {
 }
 
 void kit_frame(uint32_t held, uint32_t down) {
-	uint64_t now = osGetTime();
+	uint64_t now = kit_now_ms();
 	g_kit_counter++;
 	if (now >= g_next_target_ms) {
 		g_next_target_ms = now + 1000u;
@@ -360,6 +394,7 @@ void kit_frame(uint32_t held, uint32_t down) {
 			tone_stop();
 		}
 	}
+	kit_getters_line(now);
 	kit_run(mcp_kit_from_chord(held, down));
 }
 
@@ -367,6 +402,10 @@ void kit_draw_bottom(void) {
 	u16 fw, fh;
 	uint32_t bpp, x, y;
 	uint8_t *fb;
+	if (g_getters_line[0] != '\0') {   // S4: the overridden getters, two rows above the last line
+		printf("\x1b[%d;1H%.39s\x1b[K\x1b[%d;1H%.39s\x1b[K", LAST_LINE_ROW - 2, g_getters_line,
+		       LAST_LINE_ROW - 1, g_getters_line + (strlen(g_getters_line) > 39u ? 39 : strlen(g_getters_line)));
+	}
 	if (g_last_line[0] != '\0') {   // HK1-7: the app's last kit log line, one row at the bottom (the bottom console is selected)
 		printf("\x1b[%d;1Hkit: %.35s\x1b[K", LAST_LINE_ROW, g_last_line);
 	}

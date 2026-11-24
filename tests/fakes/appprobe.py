@@ -112,9 +112,15 @@ def _counters(app: FakeApp, t: float) -> bytes:
     for i, (name, value) in enumerate((("frames", app.frames_at(t)), ("edges", 1234))):
         c[0x40 + 24 * i : 0x40 + 24 * i + len(name)] = name.encode()
         struct.pack_into("<Q", c, 0x50 + 24 * i, value)
+    present = 0
     if app.gpu_hang is not None:  # K9a's ABI 1.1 GPU group: the helper's hang marker (count and the frame of the last hang)
-        struct.pack_into("<I", c, 0x440, 1 << 3)
+        present |= 1 << 3
         struct.pack_into("<II", c, 0x4A0, *app.gpu_hang)
+    if app.minor >= 2 and app.ovr_seen:  # K9b's ABI 1.2 group 7: the override state the helper publishes once cmds 6 to 9 ran
+        present |= 1 << 7
+        struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, 2 if app.ovr_playing else 0, 0, 0, 0, 0)
+    if present:
+        struct.pack_into("<I", c, 0x440, present)
     c[0x340:0x346] = b"render"
     struct.pack_into("<QII", c, 0x350, 0x123456789, 7380, 16000)
     return bytes(c)
@@ -180,6 +186,7 @@ class FakeApp:
         self.too_big = too_big  # a frame request is answered TOO_BIG: a bare 32-byte header (RGBA8, more than the capacity)
         self.minor, self.idle_threads, self.override_status = minor, idle_threads, override_status  # ABI minor, cmd 5's thread count, cmd 6-9's status
         self.commands: list[tuple[int, int, bytes]] = []  # (cmd, arg, field bytes) of every cmd 5 to 9 the app acted on
+        self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
         self.build_id = "0123456789ab+probe"
         self.poll_ms = int(poll_s * 1000)
@@ -377,6 +384,14 @@ class FakeApp:
                 self.scripts.append(self.sd.names.get(f"scr-{cand.session:08x}-{cand.seq:08x}.bin", b""))
             payload = struct.pack("<II", self.override_status, arg if cmd in (8, 9) else 0)
             self.commands.append((cmd, arg, raw_fields))
+            self.ovr_seen = True
+            if self.override_status == 0:  # the app's own state, as the helper publishes it
+                if cmd == 6:
+                    self.ovr_mask |= struct.unpack_from("<I", raw_fields, 0)[0]
+                elif cmd == 7:
+                    self.ovr_mask, self.ovr_playing = 0, False
+                elif cmd == 8:
+                    self.ovr_playing = True
         data = response(cmd, result, self.nonce, cand.session, cand.seq, payload, self.app_ms(sample_t))
         # the answer file in chunks, the expiry checked before each
         self.sd.names[tmp] = b""

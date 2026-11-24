@@ -478,6 +478,104 @@ static void test_ovr_idle_until(void)
 	rig_free(&r);
 }
 
+
+/* ---- B1: the state is published, and the probe's exit clears it ---- */
+static const mcpprobe_counters_v2 *pubbed(rig *r)
+{
+	mcpprobe_core_pub_copy(&r->core, 5000);
+	return &((const mcpprobe_counters *)r->core.pub->counters_copy)->v2;
+}
+
+static void test_ovr_state_is_published(void)
+{
+	rig r;
+	uint8_t *b = malloc(16 + 16 * 6);
+	uint32_t st, val;
+	mcpprobe_ovr_vals v;
+	const mcpprobe_counters_v2 *p;
+	ready(&r, 8, 8);
+	CHECK_EQ(offsetof(mcpprobe_counters, v2.ovr_mask), 0x4F8);
+	CHECK_EQ(offsetof(mcpprobe_counters, v2.ovr_rec_n), 0x50C);
+	p = pubbed(&r);
+	CHECK_EQ(p->v2_present & MCPPROBE_V2_G_OVR, 0); /* absent until something was set */
+	vals0(&v, MCPPROBE_OVR_M_ACCEL | MCPPROBE_OVR_M_TIME);
+	CHECK_EQ(ask(&r, 2, MCPPROBE_CMD_OVERRIDE, 0, &v, &st, &val), 0);
+	put_scr(&r, 3, b, make_script(b, 6));
+	CHECK_EQ(ask(&r, 3, MCPPROBE_CMD_SCRIPT, 6, NULL, &st, &val), 0);
+	CHECK_EQ(ask(&r, 4, MCPPROBE_CMD_RECORD, 4, NULL, &st, &val), 0);
+	mcpprobe_ovr_scan(&r.core.ovr, 0, 0, 0, 0, 0);
+	p = pubbed(&r);
+	CHECK((p->v2_present & MCPPROBE_V2_G_OVR) != 0);
+	CHECK_EQ(p->ovr_mask, MCPPROBE_OVR_M_ACCEL | MCPPROBE_OVR_M_TIME);
+	CHECK_EQ(p->ovr_state & 15u, 1u | 2u | 8u); /* loaded, playing, recording */
+	CHECK_EQ(p->ovr_script_frames, 6);
+	CHECK_EQ(p->ovr_script_played, 1);
+	CHECK_EQ(p->ovr_rec_want, 4);
+	CHECK_EQ(p->ovr_rec_n, 1);
+	free(b);
+	rig_free(&r);
+}
+
+static void test_ovr_exit_clears_values_and_script(void)
+{
+	rig r;
+	uint8_t *b = malloc(16 + 16 * 6);
+	uint32_t st, val, h;
+	mcpprobe_ovr_vals v;
+	uint8_t sl;
+	ready(&r, 8, 8);
+	vals0(&v, MCPPROBE_OVR_M_SLIDER);
+	v.slider = 40;
+	CHECK_EQ(ask(&r, 2, MCPPROBE_CMD_OVERRIDE, 0, &v, &st, &val), 0);
+	put_scr(&r, 3, b, make_script(b, 6));
+	CHECK_EQ(ask(&r, 3, MCPPROBE_CMD_SCRIPT, 6, NULL, &st, &val), 0);
+	CHECK_EQ(ask(&r, 4, MCPPROBE_CMD_RECORD, 4, NULL, &st, &val), 0);
+	CHECK(mcpprobe_ovr_get_slider(&r.core.ovr, &sl) && mcpprobe_ovr_script_playing(&r.core.ovr));
+	mcpprobe_core_stop(&r.core); /* what mcpprobe_exit calls first */
+	CHECK(!mcpprobe_ovr_get_slider(&r.core.ovr, &sl));
+	CHECK(!mcpprobe_ovr_script_playing(&r.core.ovr));
+	CHECK_EQ(mcpprobe_ovr_mask(&r.core.ovr), 0);
+	CHECK_EQ(MP_LD(&r.core.ovr.rec_on), 0);
+	mcpprobe_ovr_scan(&r.core.ovr, 0x55, 1, 1, 1, 1);
+	CHECK(!mcpprobe_ovr_get_held(&r.core.ovr, &h)); /* the real input shows */
+	free(b);
+	rig_free(&r);
+}
+
+/* ---- S3: a script command stops the script before it ---- */
+static void test_ovr_bad_script_after_good_leaves_none_playing(void)
+{
+	rig r;
+	uint8_t *b = malloc(16 + 16 * 6);
+	uint32_t st, val, len;
+	ready(&r, 8, 0);
+	len = make_script(b, 6);
+	put_scr(&r, 2, b, len);
+	CHECK_EQ(ask(&r, 2, MCPPROBE_CMD_SCRIPT, 6, NULL, &st, &val), 0);
+	CHECK_EQ(st, MCPPROBE_OVR_OK);
+	CHECK(mcpprobe_ovr_script_playing(&r.core.ovr));
+	b[20] ^= 0xFFu; /* a bad CRC */
+	put_scr(&r, 3, b, len);
+	CHECK_EQ(ask(&r, 3, MCPPROBE_CMD_SCRIPT, 6, NULL, &st, &val), 0);
+	CHECK_EQ(st, MCPPROBE_OVR_E_CRC);
+	CHECK(!mcpprobe_ovr_script_playing(&r.core.ovr));
+	CHECK_EQ(mcpprobe_ovr_script_arm(&r.core.ovr), 0); /* nothing loaded to arm */
+	free(b);
+	rig_free(&r);
+}
+
+/* ---- N7: a script RANGE answer carries the buffer's capacity ---- */
+static void test_ovr_script_range_value_is_capacity(void)
+{
+	rig r;
+	uint32_t st, val;
+	ready(&r, 8, 0);
+	CHECK_EQ(ask(&r, 2, MCPPROBE_CMD_SCRIPT, 9, NULL, &st, &val), 0);
+	CHECK_EQ(st, MCPPROBE_OVR_E_RANGE);
+	CHECK_EQ(val, 8);
+	rig_free(&r);
+}
+
 void run_override(void)
 {
 	RUN(test_ovr_fields_bounds);
@@ -491,4 +589,8 @@ void run_override(void)
 	RUN(test_ovr_record);
 	RUN(test_ovr_record_sees_script);
 	RUN(test_ovr_idle_until);
+	RUN(test_ovr_state_is_published);
+	RUN(test_ovr_exit_clears_values_and_script);
+	RUN(test_ovr_bad_script_after_good_leaves_none_playing);
+	RUN(test_ovr_script_range_value_is_capacity);
 }
