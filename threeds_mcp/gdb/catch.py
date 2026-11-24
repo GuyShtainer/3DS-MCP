@@ -263,10 +263,10 @@ class CatchSession:
                 with anyio.fail_after(timeout or self._timeout):
                     await waiter.event.wait()
             except TimeoutError:
-                await self.lost(f"no reply to {packet_head(packet)!r}")
+                await self._lose(f"no reply to {packet_head(packet)!r}")
                 raise Unknown(Reason.CATCH_LOST, "a request to the caught app timed out") from None
             except RspError as exc:
-                await self.lost(f"transport: {exc}")
+                await self._lose(f"transport: {exc}")
                 raise Unknown(Reason.CATCH_LOST, str(exc)) from exc
             finally:
                 self._waiter = None
@@ -276,6 +276,19 @@ class CatchSession:
                 raise Refused(Reason.CATCH_STOPPED, "the app stopped while the request waited")
             assert waiter.reply is not None  # noqa: S101
             return waiter.reply
+
+    async def _lose(self, why: str, *, force_latch: bool = False) -> None:
+        """``lost`` for a caller that may hold the client's lock (a tool waiting in ``request``): ``lost`` takes that lock to latch, so
+        with it held the loss runs on its own task (``bind_spawn``) after the caller lets go, and the caller returns UNKNOWN first."""
+        if self._spawn is not None and self._lock.locked():
+
+            async def later() -> None:
+                await self.lost(why, force_latch=force_latch)
+
+            self._spawn(later)
+            await anyio.sleep(0)  # the loss marks the session ended before its first wait
+            return
+        await self.lost(why, force_latch=force_latch)
 
     def _mark_used(self) -> None:
         self.last_used = self._clock()
@@ -392,7 +405,7 @@ class CatchSession:
                 with anyio.fail_after(self._halt_budget):
                     await waiter.event.wait()
             except TimeoutError:
-                await self.lost("no stop reply to the interrupt")
+                await self._lose("no stop reply to the interrupt")
                 raise Unknown(Reason.CATCH_LOST, "the caught app did not answer the interrupt") from None
             finally:
                 self._waiter = None
@@ -633,8 +646,14 @@ class CatchSession:
         if self.ended is not None:
             raise Refused(Reason.CATCH_STOPPED if self.ended.why.startswith("lost") else Reason.BAD_ARGUMENT, f"the catch already ended: {self.ended.why}")
         if kill and self.state == "running":
-            await self.interrupt_and_wait()  # a running app is killed after a halt; vKill is a stopped-state command
-            self.state = "stopped" if self.ended is None else self.state
+            try:
+                await self.interrupt_and_wait()  # a running app is killed after a halt; vKill is a stopped-state command
+            except Refused:
+                if self.ended is None:
+                    raise
+            if self.ended is not None:  # the app exited as the interrupt arrived: it is gone, nothing to kill
+                return "killed"
+            self.state = "stopped"
         if self.state == "stopped":
             if not kill_if_stopped and not kill:
                 raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped on a fault: collect it, then end with kill_if_stopped")
@@ -650,7 +669,7 @@ class CatchSession:
             self._interrupt_sent = False
         reply = await self.request(f"D;{self.pid:x}", "any")
         if reply != b"OK":
-            await self.lost(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)
+            await self._lose(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)
             raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
         await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
         return "detached"

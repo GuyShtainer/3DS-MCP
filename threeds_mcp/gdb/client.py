@@ -870,6 +870,11 @@ class GdbClient:
         name = manifest.process_name
         if normalise(name) not in self._owned:
             raise Refused(Reason.BAD_ARGUMENT, f"{name} was not attached or launched by this server")
+        session = self._live_catch()  # R1.4 (e): at method entry, before ``process_changing``, so a refused call has no side effect
+        if session is not None:
+            if normalise(session.name) != normalise(name):
+                raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {name} cannot be attached to kill it until that ends")
+            return await self._kill_caught(session, manifest)
         async with self._lock:
             self._event("process_changing", manifest.name)
             await self._drop()
@@ -914,6 +919,30 @@ class GdbClient:
             if self._conn is conn:  # still the attached connection: release it, reply checked
                 again = _Halt(anyio.current_time(), possibly=True)
                 await self._halting(name, again, lambda: self._detach(conn, again, budget))
+            return False
+
+    async def _release_session(self, session: CatchSession) -> None:
+        """Close the stream of an ended session (Luma frees its debug context) so the next ``_open`` starts clean."""
+        with anyio.CancelScope(shield=True):
+            await session.stream.aclose()
+        self._conn, self._check = None, None
+        self._closed_at = anyio.current_time()
+
+    async def _kill_caught(self, session: CatchSession, manifest: Manifest) -> bool:
+        """``kill`` of the caught process: through the session (``vKill`` on its own connection, never a second attach), then a
+        fresh ``osdata`` read proves it gone. Stopped or running, an explicit kill is the caller's word (``kill=True``)."""
+        name = manifest.process_name
+        async with self._lock:
+            self._event("process_changing", manifest.name)
+            await session.end(kill_if_stopped=True, kill=True, why="killed")
+            await self._release_session(session)
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"vKill of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return True
             return False
 
     async def launch(self, app: str = TEST_APP_NAME) -> ProcessInfo:

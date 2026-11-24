@@ -75,3 +75,54 @@ async def run_session(rig: Rig) -> None:
     """Send ``c`` as the launch handover does: the app runs."""
     await rig.session.continue_()
     await anyio.sleep(0.02)
+
+
+@dataclass
+class ClientRig:
+    """A real ``GdbClient`` (``g``) with a session over a second connection to the same stub, set as the client's live catch."""
+
+    g: object
+    session: CatchSession
+    latches: list[tuple[Reason, str]] = field(default_factory=list)
+
+
+@asynccontextmanager
+async def client_with_session(g: object, tmp_path: Path, *, proof_text: str = "") -> AsyncIterator[ClientRig]:
+    """Hand-built handover for client-level tests that do not go through ``launch``: vRun on a raw stream, a session on it,
+    ``client._catch`` set, the session continued. ``g`` is the ``gdb_rig`` of the test."""
+    stub, client = g.stub, g.client  # type: ignore[attr-defined]
+    stub.processes = [p for p in stub.processes if p.name != stub.app_name]
+    raw = await anyio.connect_tcp("127.0.0.1", stub.port)
+    stream = RspStream(raw)
+    await stream.transact("?", 2.0)
+    await stream.transact("qSupported:multiprocess+;swbreak+;vContSupported+", 2.0)
+    await stream.transact("!", 2.0)
+    entry = await stream.transact("vRun;3030;31", 2.0)
+    pid = stub.attached.pid
+    out = ClientRig(g, None)  # type: ignore[arg-type]
+
+    async def latch(reason: Reason, text: str) -> None:
+        out.latches.append((reason, text))
+
+    async def proof() -> str:
+        return proof_text
+
+    catchrecord.write("n1", pid, "stopped", directory=tmp_path)
+    session = CatchSession(stream, pid=pid, name="0MCPTEST", console_id="n1", latch=latch, proof=proof, lock=client._lock,
+                           run_dir=tmp_path / "run", record_dir=tmp_path, timeout=1.0, halt_budget=1.0)  # fmt: skip
+    out.session = session
+    async with anyio.create_task_group() as tasks:
+        session.bind_spawn(tasks.start_soon)
+        session.start(tasks.start_soon)
+        await session.on_stop(entry, entry=True)
+        client._catch = session
+        client._owned.add("0mcptest")
+        await session.continue_()
+        await anyio.sleep(0.02)
+        try:
+            yield out
+        finally:
+            with anyio.CancelScope(shield=True):
+                if session.ended is None:
+                    await session.stream.aclose()
+            tasks.cancel_scope.cancel()
