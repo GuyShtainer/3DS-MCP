@@ -59,10 +59,10 @@ class FakeNetloader:
                 if self.answer != 0:
                     return
                 dec = zlib.decompressobj()
-                while len(self.file) < self.length:
+                while not dec.eof:  # the real loader reads until Z_STREAM_END
                     (c,) = struct.unpack("<I", self._read(conn, 4))
-                    if c > CHUNK_CAP:  # the real loader reads into a 16 KiB buffer: more is a memory overwrite
-                        self.oversize = c
+                    if c == 0 or c > CHUNK_CAP:  # a 0-byte chunk reads as "closed"; more than the buffer is a memory overwrite  # the real loader reads into a 16 KiB buffer: more is a memory overwrite
+                        self.oversize = c or -1
                         return
                     self.file += dec.decompress(self._read(conn, c))
                 if self.cut_after == "file":

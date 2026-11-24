@@ -64,7 +64,12 @@ class SendRefused(SendError):
 
 
 class SendLost(SendError):
-    """The connection broke before any byte of the file was sent. Nothing started."""
+    """The connection broke before any byte of the file was sent. Nothing started. ``loader_waiting`` is True when no
+    connection to the console was made (the stdout listener could not bind), so the loader is still waiting."""
+
+    def __init__(self, text: str, loader_waiting: bool = False) -> None:
+        super().__init__(text)
+        self.loader_waiting = loader_waiting
 
 
 class SendUnsettled(SendError):
@@ -127,7 +132,7 @@ def send_file(host: str, name: str, data: bytes, args: Sequence[str] = (), *, po
             listener.listen(1)
         except OSError as exc:
             listener.close()
-            raise SendLost(f"the Mac could not listen on port {stdio_port} for the app's output ({exc.strerror or exc})") from exc
+            raise SendLost(f"the Mac could not listen on port {stdio_port} for the app's output ({exc.strerror or exc})", loader_waiting=True) from exc
     try:
         try:
             sock = socket.create_connection((host, port), timeout=connect_timeout_s)

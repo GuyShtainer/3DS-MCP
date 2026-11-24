@@ -129,7 +129,7 @@ async def test_a_refused_send_says_the_console_is_still_on_its_loader(tmp_path):
     fake = FakeNetloader(answer=-1)
     spec, session, binary, _ = rig(tmp_path, port=fake.port)
     result = await spec.fn(session, str(binary), route="3dslink")
-    assert result.cls is ResultClass.FAILED and result.reason is Reason.LINK_ERROR and "still on its network loader" in result.text
+    assert result.cls is ResultClass.FAILED and result.reason is Reason.LINK_ERROR and "error screen" in result.text and "press B" not in result.text
 
 
 async def test_a_closed_netloader_is_failed_netloader_absent(tmp_path):
@@ -203,3 +203,16 @@ async def test_the_menu_check_takes_its_picture_over_the_link_when_the_stock_sho
         await stock.state(SimpleNamespace())
     linked = ScreenMenuProbe(console, lambda: tmp_path / "t", link_shot=lambda: shown)
     assert await linked.state(SimpleNamespace()) == "netloader"
+
+
+async def test_the_default_link_shot_on_a_closed_port_fails_closed(tmp_path):
+    import socket
+
+    from threeds_mcp.install.hbtools import ScreenMenuProbe
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed = sock.getsockname()[1]  # freed on exit: nothing listens
+    target = SimpleNamespace(host="127.0.0.1", port=closed, key=b"\0" * 32)
+    probe = ScreenMenuProbe(SimpleNamespace(), lambda: tmp_path / "t", link_target=lambda: target)
+    assert await probe.state(SimpleNamespace()) == "other"

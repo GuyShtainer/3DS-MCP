@@ -37,7 +37,8 @@ TEMPLATE_MENU = "hbmenu"
 UPLOAD_BYTES_PER_S = 100 * 1024  # a slow Wi-Fi floor for the budget, not a promise
 STDIO_EXTRA_S = 30.0
 FIRST_LINES = 8
-LEFT_ON_LOADER = "; the Homebrew Menu is still on its network loader (press B)"
+LOADER_ERROR_SCREEN = "; the Homebrew Menu shows a network loader error screen; close it before the next send"
+LOADER_WAITING = "; the Homebrew Menu is still waiting on its network loader (press B)"
 FILE_PENDING = "3dsx send: the file may be on the SD card and started"
 
 
@@ -208,9 +209,10 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         except tl.NetloaderAbsent as exc:
             return failed(Reason.NETLOADER_ABSENT, str(exc))
         except tl.SendRefused as exc:
-            return failed(Reason.LINK_ERROR, f"{exc}{LEFT_ON_LOADER}", code=exc.code)
+            return failed(Reason.LINK_ERROR, f"{exc}{LOADER_ERROR_SCREEN}", code=exc.code)
         except tl.SendLost as exc:
-            return failed(Reason.LINK_LOST, f"{exc}{LEFT_ON_LOADER}")
+            tail = LOADER_WAITING if exc.loader_waiting else f"{LOADER_ERROR_SCREEN} (an empty file may be left on the SD card)"
+            return failed(Reason.LINK_LOST, f"{exc}{tail}")
         except tl.SendUnsettled as exc:
             raise Unknown(Reason.LINK_UNSETTLED, str(exc)) from exc  # the gate latches it and keeps this reason and text
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
