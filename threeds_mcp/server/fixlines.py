@@ -83,7 +83,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         frozenset({R}),
     ),
     Reason.MEM_NO_SAVE_COPY: (
-        'copy this title\'s save and extdata first (n3ds_kit_save op="out", then op="ext_out"; each also answers when there is none), then ask again.',
+        'copy the save and extdata first, before launching it: n3ds_kit_save op="out", then op="ext_out" (each answers if there is none); then ask again.',
         frozenset({R}),
     ),
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),

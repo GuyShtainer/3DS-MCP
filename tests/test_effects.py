@@ -5,29 +5,19 @@ from __future__ import annotations
 import itertools
 import json
 import os
-import re
 import subprocess
 import sys
 
 import pytest
 
+from tests.effects_support import assert_reply_minimal
 from threeds_mcp.run import effects
 from threeds_mcp.run.effects import ALLOWED, EffectLedger, local_file_arg, sha256_of
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.results import Reason, Refused
 
 EFFECT_NAMES = (effects.BREAK_ANY, effects.MEM_WRITE, effects.MEM_FREEZE, effects.MEM_SEARCH, effects.CODE_IPS, effects.ROMFS_MOD, effects.PLUGIN)
-HEX_RUN = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{33,}(?![0-9a-fA-F])")
-LABELLED_HASH = re.compile(r"sha256:[0-9a-fA-F]{64}")
 T = "0MCPTEST"
-
-
-def assert_reply_minimal(text: str) -> None:
-    """IP8's helper (N5): a reply of an effect tool has no hex run over 32 hex digits, except a labelled ``sha256:`` and 64 digits.
-    K19 and K11-L call it on their tools' replies at the largest arguments."""
-    stripped = LABELLED_HASH.sub("", text)
-    found = HEX_RUN.search(stripped.replace(" ", "").replace("0x", "").replace(":", ""))
-    assert found is None, f"a hex run of {len(found.group(0))} digits in a reply"
 
 
 def refuse_reason(call) -> Reason:
@@ -132,27 +122,23 @@ def test_a_tag_is_set_once() -> None:
     assert ledger.tags("n1") == ["debugged a title we did not build"] and ledger.tags("n2") == []
 
 
-# ---- the end ----------------------------------------------------------------------------------------
-@pytest.mark.anyio
-async def test_run_end_stops_freezes_clears_breaks_then_undoes_in_that_order() -> None:
-    ledger, order = EffectLedger(), []
+# ---- what is still on (K9b B-R1) ---------------------------------------------------------------------
+def test_left_on_names_each_live_effect_with_its_title_and_sends_nothing() -> None:
+    ledger = EffectLedger()
+    assert ledger.left_on("n1") == []
+    ledger.begin("n1", T, effects.BREAK_ANY)
+    ledger.begin("n1", "OTHER", effects.MEM_FREEZE)
+    ledger.begin("n2", T, effects.BREAK_ANY)
+    assert ledger.left_on("n1") == [f"break_any in {T}", "mem_freeze in OTHER"] and ledger.left_on("n3") == []
+    assert not hasattr(ledger, "end_all") and not hasattr(ledger, "on_end") and not hasattr(effects, "END_PHASES")  # no async console hook to copy
 
-    def ender(name, fail=False):
-        async def run() -> None:
-            order.append(name)
-            if fail:
-                raise OSError("x")
 
-        return run
-
-    for phase in ("undo_all", "kill_mod_title", "breaks", "freeze"):  # registered in the wrong order on purpose
-        ledger.on_end(phase, ender(phase, fail=phase == "breaks"))
-    ledger.begin("n1", T, effects.MEM_FREEZE)
-    notes = await ledger.end_all()
-    assert order == ["freeze", "breaks", "kill_mod_title", "undo_all"] and notes == ["breaks failed: OSError"]
-    assert ledger.live_effects("n1", T) == []
-    with pytest.raises(ValueError):
-        ledger.on_end("sometime", ender("x"))
+def test_left_on_drops_an_effect_that_ended_by_itself() -> None:
+    ledger, up = EffectLedger(), [True]
+    ledger.begin("n1", T, effects.BREAK_ANY, alive=lambda: up[0])
+    assert ledger.left_on("n1") == [f"break_any in {T}"]
+    up[0] = False  # the catch ended
+    assert ledger.left_on("n1") == []
 
 
 # ---- the live record (S3) ---------------------------------------------------------------------------

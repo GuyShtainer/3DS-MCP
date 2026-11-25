@@ -5,7 +5,7 @@ write, freeze or search (K19), a ``code.ips``, romfs mod or plugin (K11). The le
 
 * the effects live now and the clash list (S8): a pair not in ``ALLOWED`` is REFUSED ``effects_clash``;
 * the save copies of this run (B3, S4): a write effect needs both ``save`` and ``ext`` recorded, each a copy or ``none``;
-* the tags the verdict carries, the audit line of each write (``<run>/effects.jsonl``) and the ordered end of every effect;
+* the tags the verdict carries and the audit line of each write (``<run>/effects.jsonl``); an effect ends with its catch;
 * the durable live record ``effects-live-<console id>.json`` (S3), so a killed server's open effects show at the next start.
 
 The IP rules built here (IP2, IP8): ``local_file_arg`` refuses a URL-shaped path before anything is read, and nothing in this
@@ -21,7 +21,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,8 +46,6 @@ ALLOWED: frozenset[frozenset[str]] = frozenset(frozenset(pair) for pair in (
     (CODE_IPS, ROMFS_MOD), (CODE_IPS, PLUGIN), (ROMFS_MOD, PLUGIN),  # one K11 launch
 ))  # fmt: skip
 
-#: ``run_end``'s order (R15 "The end"): freezes, breakpoints, a title with a mod killed, then the kit app's ``undo all``.
-END_PHASES = ("freeze", "breaks", "kill_mod_title", "undo_all")
 SAVE_KINDS = ("save", "ext")
 COPY_RESULTS = ("copy", "none")  # what ``n3ds_kit_save`` reports for an archive it copied, or one the title has not got (S2)
 LIVE_PREFIX, LIVE_SUFFIX = "effects-live-", ".json"
@@ -90,7 +88,6 @@ class EffectLedger:
     _live: dict[tuple[str, str], list[_Live]] = field(default_factory=dict)
     _copies: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     _tags: dict[str, list[str]] = field(default_factory=dict)
-    _enders: dict[str, list[Callable[[], Awaitable[None]]]] = field(default_factory=dict)
     stale: list[StaleEntry] = field(default_factory=list)
 
     # ---- the clash list -------------------------------------------------------------------------
@@ -161,25 +158,15 @@ class EffectLedger:
             os.fsync(handle.fileno())
         return line
 
-    # ---- the end (R15 "The end") ---------------------------------------------------------------
-    def on_end(self, phase: str, ender: Callable[[], Awaitable[None]]) -> None:
-        if phase not in END_PHASES:
-            raise ValueError(f"unknown end phase {phase!r}")
-        self._enders.setdefault(phase, []).append(ender)
-
-    async def end_all(self) -> list[str]:
-        """Run every ender in ``END_PHASES`` order; a failing one is noted and the rest still run. Returns the notes."""
-        notes: list[str] = []
-        for phase in END_PHASES:
-            for ender in self._enders.pop(phase, []):
-                try:
-                    await ender()
-                except Exception as exc:  # noqa: BLE001 - the end must reach every phase
-                    notes.append(f"{phase} failed: {type(exc).__name__}")
-        self._live.clear()
-        self._copies.clear()
-        self._tags.clear()
-        return notes
+    # ---- what is still on (R15 "The end", K9b B-R1) --------------------------------------------
+    def left_on(self, console_id: str) -> list[str]:
+        """The effects live on this console now, each with its title (``"break_any in <title>"``). Local state only: it sends
+        nothing, so ``n3ds_run_end`` (a SAFETY tool) can report it. A catch's end, not the run's, is what ends a breakpoint."""
+        found: list[str] = []
+        for (console, title), _rows in sorted(self._live.items()):
+            if console == console_id:
+                found += [f"{effect} in {title}" for effect in self.live_effects(console, title)]
+        return found
 
     # ---- the live record (S3) --------------------------------------------------------------------
     def _path(self, console_id: str) -> Path:

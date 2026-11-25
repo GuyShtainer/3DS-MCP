@@ -116,6 +116,8 @@ class Wiring:
     runner: LinkRunner | None = None  # its links carry the catch session's STATUS observer (S5, N8)
     symbolize: Any = None  # the catch's frame-hook provider (S4): process name -> hook
     overrides_left: Any = None  # () -> list[str], local state only: what n3ds_run_end reports as still overridden (K9b B-R1)
+    effects: EffectLedger | None = None  # R15: the server's one ledger (K18)
+    effects_left: Callable[[], list[str]] | None = None  # K18: the ledger's local view for n3ds_run_end (it sends nothing)
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
@@ -362,7 +364,9 @@ def build_wiring(
     wiring.extras.append(lambda: _catch_status(client, arming))
     effects = EffectLedger()  # R15: the one ledger of this server; a dead server's open effects are read before any tool is served
     effects.recover_at_start()
+    wiring.effects = effects
     wiring.extras.append(effects.status_section)
+    wiring.effects_left = lambda: effects.left_on(ONE_CONSOLE_ID)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir)  # K6: the caught app's ELF and its build-record check
     wiring.specs = [
         *inputs,

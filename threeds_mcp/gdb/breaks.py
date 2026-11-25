@@ -164,16 +164,17 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         watches.note(live)
         return view
 
-    async def target(live: CatchSession) -> DebugView | None:
+    async def target(live: CatchSession, clash: bool = True) -> DebugView | None:
         """The build-record view, or None for R3.2's title we did not build (``gdb_break_any`` on, and the process an owned or listed
-        manifest app, never a denylisted one; the clash list is checked)."""
+        manifest app, never a denylisted one; the clash list is checked when ``clash``: a set, never a clear or a step-over, N3)."""
         try:
             return await vetted(live)
         except Refused as exc:
             if exc.reason not in (Reason.C10_UNTRACKED, Reason.ELF_MISMATCH) or not (calibration.flag("gdb_break") and calibration.flag("gdb_break_any")):
                 raise
         client.resolve_target(live.name)  # BAD_ARGUMENT for a denylisted or non-manifest process
-        effects.check_clash(live.console_id, live.name, BREAK_ANY)
+        if clash:
+            effects.check_clash(live.console_id, live.name, BREAK_ANY)
         watches.note(live)
         return None
 
@@ -266,7 +267,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         own code. Only for a build with a clean build record, or, with the gdb_break_any flag on, a 0x address (odd: Thumb) inside a
         code mapping of a title we did not build; at most 8 per session. The app stops there (see n3ds_catch_log)."""
         live = live_session(client)
-        view = await target(live)
+        view = await target(live, on)
         if view is None:
             return await break_any(live, at, on)
         address, size = parse_at(view, at)
@@ -310,11 +311,13 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         """Set (on=true) or clear (on=false) a watchpoint on a global (.data or .bss variable of the caught app) that holds 1, 2 or 4
         bytes inside one aligned word; kind write, read or access. One watchpoint per console. Only for a build with a clean
         build record. With the gdb_break_any flag on, a title we did not build takes a 0x address in var and a size (1, 2 or 4) inside an
-        rw- Private or Continuous mapping."""
+        rw- Private or Continuous mapping. A build with a record uses its symbol's size; a size other than 4 is refused there."""
         live = live_session(client)
-        view = await target(live)
+        view = await target(live, on)
         if view is None:
             return await watch_any(live, var, kind, on, size)
+        if size != 4:
+            raise Refused(Reason.BAD_ARGUMENT, "size applies only to a title we did not build; a symbol's own size is used here")
         if kind not in WATCH_KINDS:
             raise Refused(Reason.BAD_ARGUMENT, "kind is write, read or access")
         symbol = view.symbols.symbols.get(var)
@@ -383,7 +386,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         immediate are refused with nothing sent; then clear the breakpoint and continue. Refused when it is not stopped on one of
         our breakpoints."""
         live = live_session(client)
-        view = await target(live)
+        view = await target(live, clash=False)
         stopped(live)
         spot = our_breakpoint(live)
         stop = live.last_stop
@@ -467,8 +470,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
     flag = "gdb_break"
     return [
         ToolSpec("n3ds_break", n3ds_break, kind, n3ds_break.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
-                 reasons=BREAK_REASONS | {Reason.BREAK_OUTSIDE_TEXT, Reason.MEM_MAP_PARTIAL, Reason.EFFECTS_CLASH,
-                                  Reason.MEM_NO_SAVE_COPY}),  # the last is the ledger's gate for every write effect (K19's tools join it)
+                 reasons=BREAK_REASONS | {Reason.BREAK_OUTSIDE_TEXT, Reason.MEM_MAP_PARTIAL, Reason.EFFECTS_CLASH}),
         ToolSpec("n3ds_watchpoint", n3ds_watchpoint, kind, n3ds_watchpoint.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
                  reasons=BREAK_REASONS | {Reason.NOT_A_GLOBAL, Reason.WATCH_LIMIT, Reason.MEM_NOT_WRITABLE, Reason.MEM_MAP_PARTIAL,
                                   Reason.EFFECTS_CLASH}),
