@@ -9,6 +9,7 @@ import anyio
 import pytest
 
 from tests.catch_support import catch_client
+from tests.effects_support import assert_reply_minimal
 from tests.kit6_support import KIT_TEXT, caught, kit_tools, make_source
 from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
 from threeds_mcp.gdb.debugview import DebugSource
@@ -53,13 +54,11 @@ async def refused(call, reason: Reason) -> Refused:
 
 async def _stopped(rig, address: int) -> None:
     live = rig.g.client.catch_session
-    await anyio.sleep(0.1)  # the stub gets the tool's last ``c`` a moment after the tool returns; a stop pushed earlier races a request
     serial = live._stop_serial  # noqa: SLF001
-    await rig.g.stub.push_break(address)
+    await rig.g.stub.push_break(address, after_resume=live.state == "running")  # the stop waits for the ``c`` that ran the app (K6's flake)
     with anyio.fail_after(3):
         while live.state != "stopped" or live._stop_serial == serial:  # noqa: SLF001
             await anyio.sleep(0.02)
-    await anyio.sleep(0.1)  # the stop's own collect finishes before the next request
 
 
 async def test_any_flag_off_keeps_c10_untracked(isolated_env, tmp_path) -> None:
@@ -211,6 +210,83 @@ async def test_any_backtrace_has_no_symbols_and_step_over_works(isolated_env, tm
         assert f"pc = 0x{CODE + 4:08x}" in regs.text
         rig.g.stub.run_path = [CODE + 8, CODE + 12]
         step = await specs["n3ds_step_over_break"](None)
-        await anyio.sleep(0.1)
         assert "stepped over the breakpoint and continued" in step.text
         assert rig.g.stub.breakpoints == {CODE + 4: 4}
+
+
+TOP_CODE, TOP_DATA = 0xFFFFE000, 0xFFFFD000  # the highest pages: the largest addresses an argument can name
+TOP_MAP = (*MAP, (TOP_CODE, 0xFFFFFFFF, "r-x", "Code"), (TOP_DATA, TOP_CODE, "rw-", "Private"))
+
+
+async def test_any_replies_hold_no_dump_at_the_largest_arguments(isolated_env, tmp_path) -> None:
+    """IP8 on K18's own replies: break, watchpoint (set and clear) and backtrace."""
+    async with catch_client(tmp_path, flags=ANY) as rig:
+        specs = any_tools(rig)
+        await caught(rig, specs)
+        rig.g.stub.set_map(*TOP_MAP)
+        rig.g.stub.text_blocks[0xFFFFFF00] = KIT_TEXT * 2
+        rig.g.stub.memory[TOP_DATA] = bytes(0x1000)
+        replies = [await specs["n3ds_break"](None, "0xfffffff8"), await specs["n3ds_break"](None, "0xfffffffb"),
+                   await specs["n3ds_watchpoint"](None, "0xffffdffc", "access", True, 4),
+                   await specs["n3ds_watchpoint"](None, "0xffffdffc", "access", False, 4),
+                   await specs["n3ds_break"](None, "0xfffffff8", False)]  # fmt: skip
+        await specs["n3ds_break"](None, "0xfffffff8")
+        await _stopped(rig, 0xFFFFFFF8)
+        replies.append(await specs["n3ds_backtrace"](None))
+        for reply in replies:
+            assert_reply_minimal(reply.text)
+            assert_reply_minimal(json.dumps(reply.data, default=str))
+        assert "ffffff" in replies[-1].text.lower()
+
+
+async def test_any_clear_and_step_over_are_never_refused_by_the_clash_list(isolated_env, tmp_path) -> None:
+    """N3: a clear (and a step-over) never meets ``effects_clash``; a set does."""
+    ledger = EffectLedger(tmp_path)
+    async with catch_client(tmp_path, flags=ANY) as rig:
+        specs = any_tools(rig, ledger=ledger)
+        await caught(rig, specs)
+        await specs["n3ds_break"](None, f"{CODE + 4:#x}")
+        await _stopped(rig, CODE + 4)
+
+        def clash(*_a):
+            raise Refused(Reason.EFFECTS_CLASH, "an unlisted effect is live")
+
+        ledger.check_clash = clash  # type: ignore[method-assign]
+        await refused(specs["n3ds_break"](None, f"{CODE + 8:#x}"), Reason.EFFECTS_CLASH)
+        rig.g.stub.run_path = [CODE + 8, CODE + 12]
+        await specs["n3ds_step_over_break"](None)  # a step-over is not a set
+        await specs["n3ds_break"](None, f"{CODE + 4:#x}", False)  # the clear goes through
+        assert CODE + 4 not in rig.g.stub.breakpoints
+
+
+async def test_any_a_symbol_titles_watchpoint_refuses_a_size_it_would_ignore(isolated_env, tmp_path) -> None:
+    """N6: the ELF path uses the symbol's own size, so a ``size`` other than the default is refused, not silently ignored."""
+    async with catch_client(tmp_path, flags=ANY) as rig:
+        specs = any_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        error = await refused(specs["n3ds_watchpoint"](None, "g_counter", "write", True, 2), Reason.BAD_ARGUMENT)
+        assert "size" in error.text and rig.g.stub.hw_watch == []
+        await specs["n3ds_watchpoint"](None, "g_counter", "write", True, 4)
+        assert len(rig.g.stub.hw_watch) == 1
+
+
+async def test_run_end_names_what_is_still_set_and_sends_nothing(isolated_env, tmp_path) -> None:
+    """S1: ``n3ds_run_end`` (a SAFETY tool) reports from the ledger and adds no packet; the catch's end clears the break."""
+    from tests.fakes.clock import FakeClock
+    from tests.test_run_tools import Guard
+    from threeds_mcp.run import RunStore
+    from threeds_mcp.run.tools import build_run_tools
+
+    ledger = EffectLedger(tmp_path)
+    async with catch_client(tmp_path, flags=ANY) as rig:
+        specs = any_tools(rig, ledger=ledger)
+        await caught(rig, specs)
+        await specs["n3ds_break"](None, f"{CODE + 4:#x}")
+        run = RunStore(tmp_path / "runs", FakeClock(), inflight=lambda: 0)
+        run_tools = {t.name: t.fn for t in build_run_tools(SimpleNamespace(run=run, guard=Guard()), lambda: None,
+                                                          effects_left=lambda: ledger.left_on("n1"))}
+        await run_tools["n3ds_run_start"](None, "r")
+        before = list(rig.g.stub.log)
+        ended = await run_tools["n3ds_run_end"](None, "FAIL")
+        assert list(rig.g.stub.log) == before and rig.g.stub.breakpoints == {CODE + 4: 4}
+        assert "n3ds_catch_end clears them" in ended.text and ended.data["effects_left"] == ["break_any in 0MCPTEST"]

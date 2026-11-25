@@ -19,7 +19,12 @@ REQ_MAGIC = b"MCPQ"
 RSP_MAGIC = b"MCPR"
 
 CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET, CMD_IDLE = range(6)  # idle: ABI 1.1 only
-CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle"}
+CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD = range(6, 10)  # ABI 1.2 only (K9b)
+CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle", 6: "override", 7: "override_clear",
+             8: "script", 9: "record"}
+MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2}  # the ABI minor a command needs
+FIELD_OFF, FIELD_BYTES = 0x18, 28  # cmd 6's field block: bytes 0x18-0x33 (0x34-0x3B stay zero)
+SCRIPT_MAX_FRAMES, RECORD_MAX_FRAMES = 36000, 36000  # the wire's bound on ``arg`` of cmd 8 and 9
 
 RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN, RESULT_HUSH_SET = range(6)
 RESULT_NAMES = {0: "OK", 1: "NO_FRAME", 2: "NO_EYE", 3: "TOO_BIG", 4: "BAD_SCREEN", 5: "HUSH_SET"}
@@ -34,6 +39,10 @@ ALLOWED_RESULTS = {
     CMD_HUSH: frozenset({RESULT_HUSH_SET}),
     CMD_RESET: frozenset({RESULT_OK}),
     CMD_IDLE: frozenset({RESULT_OK}),
+    CMD_OVERRIDE: frozenset({RESULT_OK}),
+    CMD_OVERRIDE_CLEAR: frozenset({RESULT_OK}),
+    CMD_SCRIPT: frozenset({RESULT_OK}),
+    CMD_RECORD: frozenset({RESULT_OK}),
 }
 
 
@@ -53,6 +62,7 @@ class Request:
     arg: int = 0
     screen: int = 0
     eye: int = 0
+    fields: bytes = b""  # cmd 6 only: the 28-byte block at 0x18 (mask u32, then the values)
 
 
 def validate_request(r: Request) -> None:
@@ -73,8 +83,16 @@ def validate_request(r: Request) -> None:
     elif r.cmd == CMD_IDLE:
         if r.arg not in (0, 1):
             raise ValueError("idle arg is 0 (stop) or 1 (start)")
+    elif r.cmd in (CMD_SCRIPT, CMD_RECORD):
+        if not 1 <= r.arg <= SCRIPT_MAX_FRAMES:
+            raise ValueError(f"{CMD_NAMES[r.cmd]} frames must be 1..{SCRIPT_MAX_FRAMES}")
     elif r.arg:
-        raise ValueError("arg is 0 except for hush and idle")
+        raise ValueError("arg is 0 except for hush, idle, script and record")
+    if r.cmd == CMD_OVERRIDE:
+        if len(r.fields) != FIELD_BYTES:
+            raise ValueError(f"override carries {FIELD_BYTES} field bytes")
+    elif r.fields:
+        raise ValueError("field bytes are for override only")
     if r.cmd != CMD_FRAME and (r.screen or r.eye):
         raise ValueError("screen and eye are for frame only")
     if not (0 <= r.screen <= 255 and 0 <= r.eye <= 255):
@@ -86,15 +104,16 @@ def _pack_request(r: Request) -> bytes:
     buf[0:4] = REQ_MAGIC
     struct.pack_into("<BBBB", buf, 4, VERSION, r.cmd, r.screen, r.eye)
     struct.pack_into("<IIII", buf, 8, r.nonce, r.session, r.seq, r.arg)
+    buf[FIELD_OFF : FIELD_OFF + len(r.fields)] = r.fields
     struct.pack_into("<I", buf, 0x3C, crc32(bytes(buf[:0x3C])))
     return bytes(buf)
 
 
 def encode_request(
-    cmd: int, *, nonce: int, session: int, seq: int, arg: int = 0, screen: int = 0, eye: int = 0
+    cmd: int, *, nonce: int, session: int, seq: int, arg: int = 0, screen: int = 0, eye: int = 0, fields: bytes = b""
 ) -> bytes:
     """The 64-byte request record. Raises ``ValueError`` for arguments the protocol forbids."""
-    r = Request(cmd, nonce, session, seq, arg, screen, eye)
+    r = Request(cmd, nonce, session, seq, arg, screen, eye, bytes(fields))
     validate_request(r)
     return _pack_request(r)
 
@@ -115,13 +134,18 @@ def decode_request(data: bytes) -> Request:
         raise _bad_request(f"unknown request version {version}")
     if cmd not in CMD_NAMES:
         raise _bad_request(f"unknown cmd {cmd}")
-    if any(data[0x18:0x3C]):
+    fields = b""
+    if cmd == CMD_OVERRIDE:
+        fields = data[FIELD_OFF : FIELD_OFF + FIELD_BYTES]
+        if any(data[FIELD_OFF + FIELD_BYTES : 0x3C]):
+            raise _bad_request("nonzero padding")
+    elif any(data[0x18:0x3C]):
         raise _bad_request("nonzero padding")
     (crc,) = struct.unpack_from("<I", data, 0x3C)
     if crc != crc32(data[:0x3C]):
         raise _bad_request("request CRC mismatch")
     nonce, session, seq, arg = struct.unpack_from("<IIII", data, 8)
-    return Request(cmd, nonce, session, seq, arg, screen, eye)
+    return Request(cmd, nonce, session, seq, arg, screen, eye, fields)
 
 
 def request_crc(data: bytes) -> int:
@@ -288,3 +312,134 @@ def parse_reset_payload(payload: bytes) -> int:
     if len(payload) != 4:
         raise _bad_answer(f"reset payload is {len(payload)} bytes, expected 4")
     return struct.unpack("<I", payload)[0]
+
+
+@dataclass(frozen=True)
+class IdlePayload:
+    arg: int  # 1 started, 0 stopped (the request's own arg, echoed)
+    idle_threads: int  # the idle threads the app has (0: "started, nothing to count")
+
+
+def parse_idle_payload(payload: bytes) -> IdlePayload:
+    """The 8-byte answer of cmd 5: ``{u32 arg; u32 idle_threads}``."""
+    if len(payload) != 8:
+        raise _bad_answer(f"idle payload is {len(payload)} bytes, expected 8")
+    return IdlePayload(*struct.unpack("<II", payload))
+
+
+# --------------------------------------------------------------------------- the override fields and answers (ABI 1.2)
+
+OVERRIDE_KEYS = ("accel", "gyro", "slider", "volume", "language", "region", "time_offset_ms")
+_MASK_BITS = {"accel": 1, "gyro": 2, "slider": 4, "volume": 8, "language": 0x10, "region": 0x20, "time_offset_ms": 0x40}
+TIME_MAX_MS = 315_360_000_000  # +- 10 years
+STATUS_NAMES = {0: "OK", 1: "UNSUPPORTED", 2: "RANGE", 3: "SIZE", 4: "MAGIC", 5: "CRC", 6: "READ", 7: "BUSY"}
+
+
+def _int_in(name: str, value: object, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if not lo <= value <= hi:
+        raise ValueError(f"{name} {value} is outside {lo}..{hi}")
+    return value
+
+
+def _triple(name: str, value: object) -> tuple[int, int, int]:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{name} must be three integers [x, y, z]")
+    x, y, z = (_int_in(f"{name}[{i}]", v, -32768, 32767) for i, v in enumerate(value))
+    return x, y, z
+
+
+def encode_override_fields(values: dict[str, object]) -> bytes:
+    """The 28-byte field block of cmd 6 from ``values`` (keys of :data:`OVERRIDE_KEYS`; at least one). Raises ``ValueError``
+    for an unknown key, a value out of range or an empty dict: the tool turns that into REFUSED ``bad_argument``."""
+    if not isinstance(values, dict) or not values:
+        raise ValueError("values must be a non-empty object")
+    unknown = sorted(set(values) - set(OVERRIDE_KEYS))
+    if unknown:
+        raise ValueError(f"unknown override {', '.join(map(str, unknown))}; the keys are {', '.join(OVERRIDE_KEYS)}")
+    buf = bytearray(FIELD_BYTES)
+    mask = 0
+    for key, value in values.items():
+        mask |= _MASK_BITS[key]
+        if key == "accel":
+            struct.pack_into("<3h", buf, 4, *_triple(key, value))
+        elif key == "gyro":
+            struct.pack_into("<3h", buf, 10, *_triple(key, value))
+        elif key == "slider":
+            buf[16] = _int_in(key, value, 0, 100)
+        elif key == "volume":
+            buf[17] = _int_in(key, value, 0, 63)
+        elif key == "language":
+            buf[18] = _int_in(key, value, 0, 11)
+        elif key == "region":
+            buf[19] = _int_in(key, value, 0, 6)
+        else:
+            struct.pack_into("<q", buf, 20, _int_in(key, value, -TIME_MAX_MS, TIME_MAX_MS))
+    struct.pack_into("<I", buf, 0, mask)
+    return bytes(buf)
+
+
+@dataclass(frozen=True)
+class OverridePayload:
+    status: int
+    value: int  # cmd 6: the new mask; 7: the mask that was active; 8: the frames; 9: the frames (the buffer's size when refused)
+
+    @property
+    def status_name(self) -> str:
+        return STATUS_NAMES.get(self.status, f"STATUS_{self.status}")
+
+
+def parse_override_payload(payload: bytes) -> OverridePayload:
+    """The 8-byte answer of cmds 6 to 9: ``{u32 status; u32 value}``."""
+    if len(payload) != 8:
+        raise _bad_answer(f"override payload is {len(payload)} bytes, expected 8")
+    return OverridePayload(*struct.unpack("<II", payload))
+
+
+# --------------------------------------------------------------------------- the script and record files (ABI 1.2)
+
+SCRIPT_MAGIC, RECORD_MAGIC = b"MCPS", b"MCPT"
+SCRIPT_HEADER_BYTES, SCRIPT_FRAME_BYTES = 16, 16
+SCRIPT_MAX_BYTES = SCRIPT_HEADER_BYTES + SCRIPT_FRAME_BYTES * SCRIPT_MAX_FRAMES  # 576016
+_FRAME = struct.Struct("<IHHhhI")  # held, touch x, touch y, circle x, circle y, reserved
+
+
+def encode_script(frames: list[tuple[int, int, int, int, int]], *, magic: bytes = SCRIPT_MAGIC) -> bytes:
+    """A script file from ``(held, touch_x, touch_y, circle_x, circle_y)`` per frame (the format of ABI.md)."""
+    if not 1 <= len(frames) <= SCRIPT_MAX_FRAMES:
+        raise ValueError(f"a script has 1..{SCRIPT_MAX_FRAMES} frames")
+    body = b"".join(_FRAME.pack(h, tx, ty, cx, cy, 0) for h, tx, ty, cx, cy in frames)
+    return magic + struct.pack("<III", 1, len(frames), crc32(body)) + body
+
+
+def check_script(data: bytes) -> int:
+    """The frame count of a good script file; ``ValueError`` (the words say why) for a short, long, wrong-magic, wrong-version
+    or bad-CRC file. The same rules the app applies (``mcpprobe_ovr_script_check``), so a bad file never goes to the card."""
+    data = bytes(data)
+    if len(data) < SCRIPT_HEADER_BYTES:
+        raise ValueError(f"the script file is {len(data)} bytes, shorter than its 16-byte header")
+    if data[0:4] != SCRIPT_MAGIC:
+        raise ValueError("the script file does not start with MCPS")
+    version, frames, crc = struct.unpack_from("<III", data, 4)
+    if version != 1:
+        raise ValueError(f"script version {version}, expected 1")
+    if not 1 <= frames <= SCRIPT_MAX_FRAMES:
+        raise ValueError(f"the script has {frames} frames, the limit is 1..{SCRIPT_MAX_FRAMES}")
+    if len(data) != SCRIPT_HEADER_BYTES + SCRIPT_FRAME_BYTES * frames:
+        raise ValueError(f"the script file is {len(data)} bytes, {SCRIPT_HEADER_BYTES + SCRIPT_FRAME_BYTES * frames} for {frames} frames")
+    if crc32(data[SCRIPT_HEADER_BYTES:]) != crc:
+        raise ValueError("the script's CRC-32 does not match its frames")
+    return frames
+
+
+def script_name(session: int, seq: int) -> str:
+    """``scr-<s>-<q>.bin``."""
+    _check_u32_pair(session, seq)
+    return f"scr-{session:08x}-{seq:08x}.bin"
+
+
+def record_name(session: int, seq: int) -> str:
+    """``rec-<s>-<q>.bin``."""
+    _check_u32_pair(session, seq)
+    return f"rec-{session:08x}-{seq:08x}.bin"

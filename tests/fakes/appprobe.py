@@ -84,7 +84,7 @@ class Sd:
 def _hdr(app: FakeApp, t: float) -> bytes:
     h = bytearray(0x100)
     h[0:4] = b"MCPB"
-    struct.pack_into("<HH", h, 4, 1, 1 if app.gpu_hang is not None else 0)
+    struct.pack_into("<HH", h, 4, 1, max(app.minor, 1 if app.gpu_hang is not None else 0))
     struct.pack_into("<II", h, 8, 0x100, MAILBOX_TOTAL)
     struct.pack_into("<II", h, 0x10, app.nonce, app.state_bits())
     struct.pack_into("<IIIIII", h, 0x18, app.poll_ms, app.app_ms(t), app.polls, app.poll_errors, app.poll_wall_ms, app.poll_us_max)
@@ -112,9 +112,15 @@ def _counters(app: FakeApp, t: float) -> bytes:
     for i, (name, value) in enumerate((("frames", app.frames_at(t)), ("edges", 1234))):
         c[0x40 + 24 * i : 0x40 + 24 * i + len(name)] = name.encode()
         struct.pack_into("<Q", c, 0x50 + 24 * i, value)
+    present = 0
     if app.gpu_hang is not None:  # K9a's ABI 1.1 GPU group: the helper's hang marker (count and the frame of the last hang)
-        struct.pack_into("<I", c, 0x440, 1 << 3)
+        present |= 1 << 3
         struct.pack_into("<II", c, 0x4A0, *app.gpu_hang)
+    if app.minor >= 2 and app.ovr_seen:  # K9b's ABI 1.2 group 7: the override state the helper publishes once cmds 6 to 9 ran
+        present |= 1 << 7
+        struct.pack_into("<IIIIII", c, 0x4F8, app.ovr_mask, 2 if app.ovr_playing else 0, 0, 0, 0, 0)
+    if present:
+        struct.pack_into("<I", c, 0x440, present)
     c[0x340:0x346] = b"render"
     struct.pack_into("<QII", c, 0x350, 0x123456789, 7380, 16000)
     return bytes(c)
@@ -171,12 +177,17 @@ class FakeApp:
         self, world: World, sd: Sd, *, proc8: str = "0MCPTEST", poll_s: float = 0.25, rate: float = 1.0, boot_t: float | None = None,
         nonce: int = 0x5EED1234, freeze: Callable[[str], float] | None = None, starve: float = 0.0, rng=None, ring_size: int = 16384,
         window_cap: int = 16000, is3d: bool = False, frames_enabled: bool = True, too_big: bool = False,
+        minor: int = 0, idle_threads: int = 4, override_status: int = 0,
     ) -> None:  # fmt: skip
         self.world, self.sd, self.proc8, self.poll_s, self.rate = world, sd, proc8, poll_s, rate
         self.boot_t = world.t - 5.0 if boot_t is None else boot_t
         self.nonce, self.freeze, self.starve, self.rng = nonce, freeze or (lambda step: 0.0), starve, rng
         self.ring_size, self.window_cap, self.is3d, self.frames_enabled = ring_size, window_cap, is3d, frames_enabled
         self.too_big = too_big  # a frame request is answered TOO_BIG: a bare 32-byte header (RGBA8, more than the capacity)
+        self.minor, self.idle_threads, self.override_status = minor, idle_threads, override_status  # ABI minor, cmd 5's thread count, cmd 6-9's status
+        self.commands: list[tuple[int, int, bytes]] = []  # (cmd, arg, field bytes) of every cmd 5 to 9 the app acted on
+        self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False  # K9b: what the app would publish about cmds 6 to 9
+        self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
         self.build_id = "0123456789ab+probe"
         self.poll_ms = int(poll_s * 1000)
         self.session: int | None = None
@@ -307,6 +318,7 @@ class FakeApp:
             self.rejected += 1
             return
         cmd, screen, eye, arg, nonce = req
+        raw_fields = raw[0x18:0x34] if cmd == 6 else b""
         if cmd != 0 and (nonce != self.nonce or cand.session != self.session or self.needs_hello):
             self.rejected += 1
             return
@@ -364,6 +376,22 @@ class FakeApp:
             result = 5
         elif cmd == 4:
             payload = struct.pack("<I", self.max_epoch + 1)
+        elif cmd == 5:
+            payload = struct.pack("<II", arg, self.idle_threads)
+            self.commands.append((cmd, arg, b""))
+        elif 6 <= cmd <= 9:
+            if cmd == 8:
+                self.scripts.append(self.sd.names.get(f"scr-{cand.session:08x}-{cand.seq:08x}.bin", b""))
+            payload = struct.pack("<II", self.override_status, arg if cmd in (8, 9) else 0)
+            self.commands.append((cmd, arg, raw_fields))
+            self.ovr_seen = True
+            if self.override_status == 0:  # the app's own state, as the helper publishes it
+                if cmd == 6:
+                    self.ovr_mask |= struct.unpack_from("<I", raw_fields, 0)[0]
+                elif cmd == 7:
+                    self.ovr_mask, self.ovr_playing = 0, False
+                elif cmd == 8:
+                    self.ovr_playing = True
         data = response(cmd, result, self.nonce, cand.session, cand.seq, payload, self.app_ms(sample_t))
         # the answer file in chunks, the expiry checked before each
         self.sd.names[tmp] = b""
@@ -409,9 +437,9 @@ class FakeApp:
         return self.log_head - total, self.log_head, len(self.log), b"".join(lines)
 
     def _parse(self, raw: bytes, cand: Candidate) -> tuple[int, int, int, int, int] | None:
-        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > 4:
+        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
             return None
-        if any(raw[0x18:0x3C]) or zlib.crc32(raw[:0x3C]) & 0xFFFFFFFF != struct.unpack_from("<I", raw, 0x3C)[0]:
+        if any(raw[0x34:0x3C] if raw[5] == 6 else raw[0x18:0x3C]) or zlib.crc32(raw[:0x3C]) & 0xFFFFFFFF != struct.unpack_from("<I", raw, 0x3C)[0]:
             return None
         if struct.unpack_from("<I", raw, 0x3C)[0] != cand.crc:
             return None
@@ -485,13 +513,13 @@ class FakeProbeFiles:
 
     async def put_new(self, path, data, *, time_cap_s, session, seq, proc8, on_sent=None):  # type: ignore[no-untyped-def]
         name = path.rsplit("/", 1)[-1]
-        kind = "go" if name.startswith("go-") else "req"
+        kind = "go" if name.startswith("go-") else "scr" if name.startswith("scr-") else "req"
         if kind == "go":
             self.marker_calls.append(self.world.t)
         self._step(f"{kind}_stat", 0.02, name)
         if name in self.sd.names:
             raise ProbeNameTaken(path)
-        if kind == "req":
+        if kind in ("req", "scr"):
             self.sd.server_open(name)  # the create-write open and the read-back open
         self._step(f"{kind}_prepare", 0.01, name)
         if on_sent is not None:

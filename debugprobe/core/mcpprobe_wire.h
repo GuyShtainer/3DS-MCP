@@ -18,7 +18,8 @@ void mcpprobe_put_u16(uint8_t *p, uint16_t v);
 
 /* ---- file names (3.2): req-<s>-<q>.bin, go-<s>-<q>-<exp>-<crc>, rsp-<s>-<q>.bin / .tmp, boot.txt ----
    Every number is 8 lower-case hex digits. */
-enum { MCPPROBE_NAME_FOREIGN = 0, MCPPROBE_NAME_REQ, MCPPROBE_NAME_GO, MCPPROBE_NAME_RSP, MCPPROBE_NAME_TMP, MCPPROBE_NAME_BOOT };
+enum { MCPPROBE_NAME_FOREIGN = 0, MCPPROBE_NAME_REQ, MCPPROBE_NAME_GO, MCPPROBE_NAME_RSP, MCPPROBE_NAME_TMP, MCPPROBE_NAME_BOOT,
+       MCPPROBE_NAME_SCR, MCPPROBE_NAME_REC /* ABI 1.2: scr-<s>-<q>.bin (an input script), rec-<s>-<q>.bin (a recording) */ };
 typedef struct {
 	int kind;
 	uint32_t session, seq, exp, crc; /* exp and crc only for GO */
@@ -33,6 +34,7 @@ int mcpprobe_name_format(char *out, size_t cap, int kind, uint32_t session, uint
 typedef struct {
 	uint8_t cmd, screen, eye;
 	uint32_t nonce, session, seq, arg, crc;
+	uint8_t fields[28]; /* ABI 1.2: bytes 0x18..0x33, only cmd 6 (override) may set them; 0x34..0x3B are always zero */
 } mcpprobe_req;
 
 enum {
@@ -46,8 +48,9 @@ enum {
 	MCPPROBE_REQ_E_FIELD = -7
 };
 
-/* Parse exactly MCPPROBE_REQ_BYTES bytes. Accepts only: magic, version 1, cmd 0..4, bytes 0x18..0x3B zero, a good
-   CRC, session != 0, seq != 0, nonce 0 for a hello, screen and eye 0 unless cmd is frame, arg 0 unless cmd is hush, arg 1..600 for hush.
+/* Parse exactly MCPPROBE_REQ_BYTES bytes. Accepts only: magic, version 1, cmd 0..9, bytes 0x34..0x3B zero (0x18..0x33 zero
+   unless cmd 6), a good
+   CRC, session != 0, seq != 0, nonce 0 for a hello, screen and eye 0 unless cmd is frame, arg 0 unless cmd is hush, idle (0 or 1), script or record (1..36000), arg 1..600 for hush.
    (screen/eye of a frame request may be any byte: BAD_SCREEN is an answer, not a parse error.) */
 int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out);
 /* Build the 64 bytes (the CRC is computed) and store the CRC in r->crc. */

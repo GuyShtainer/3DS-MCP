@@ -9,16 +9,19 @@ into anything else. ``n3ds_peek`` lives in ``gdb/tools.py``.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from threeds_mcp.appprobe.frame import FORMAT_NAMES
+from threeds_mcp.appprobe.request import CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_RECORD, CMD_SCRIPT, RECORD_MAX_FRAMES, SCRIPT_MAX_BYTES
 from threeds_mcp.appprobe.service import DEFAULT_LOG_BYTES, ProbeService
 from threeds_mcp.appprobe.transport_files import Effect, ProbeFailed
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.server.deadlines import (
     ToolBudget,
+    probe_command_budget,
     probe_frame_budget,
     probe_hush_budget,
     probe_memory_budget,
@@ -91,6 +94,22 @@ def build_probe_tools(
     def mem_budget(args: Mapping[str, Any]) -> ToolBudget:
         return probe_memory_budget(cal, service, str(args.get("what", "status")), args.get("app"))
 
+    def override_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_command_budget(cal, CMD_OVERRIDE)
+
+    def clear_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_command_budget(cal, CMD_OVERRIDE_CLEAR)
+
+    def script_budget(args: Mapping[str, Any]) -> ToolBudget:
+        try:
+            size = os.stat(str(args.get("file", ""))).st_size  # noqa: PTH116 - a missing file gets the largest script's price; the body REFUSES
+        except OSError:
+            size = SCRIPT_MAX_BYTES
+        return probe_command_budget(cal, CMD_SCRIPT, upload_bytes=min(size, SCRIPT_MAX_BYTES))
+
+    def record_budget(args: Mapping[str, Any]) -> ToolBudget:
+        return probe_command_budget(cal, CMD_RECORD)
+
     # ---- prechecks: zero packets -----------------------------------------------------------------------------
     def pre_status(args: Mapping[str, Any]) -> None:
         service.precheck("status", str(args.get("app", "")))
@@ -106,6 +125,23 @@ def build_probe_tools(
 
     def pre_hush(args: Mapping[str, Any]) -> None:
         service.precheck("hush", str(args.get("app", "")), seconds=int(args.get("seconds", 0)))
+
+    def pre_override(args: Mapping[str, Any]) -> None:
+        service.check_hush(service.manifest_of(str(args.get("app", ""))))
+        service.override_fields(args.get("values"))  # type: ignore[arg-type]  # REFUSED bad_argument for a value out of range
+
+    def pre_clear(args: Mapping[str, Any]) -> None:
+        service.check_hush(service.manifest_of(str(args.get("app", ""))))
+
+    def pre_script(args: Mapping[str, Any]) -> None:
+        service.check_hush(service.manifest_of(str(args.get("app", ""))))
+        service.script_bytes(str(args.get("file", "")))
+
+    def pre_record(args: Mapping[str, Any]) -> None:
+        service.check_hush(service.manifest_of(str(args.get("app", ""))))
+        frames = args.get("frames")
+        if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= RECORD_MAX_FRAMES:
+            raise Refused(Reason.BAD_ARGUMENT, f"frames must be 1 to {RECORD_MAX_FRAMES}")
 
     def pre_mem(args: Mapping[str, Any]) -> None:
         service.check_hush(service.manifest_of(str(args.get("app", ""))))
@@ -176,16 +212,74 @@ def build_probe_tools(
             return _failed(exc)
         return ok(f"{app} hushed for {seconds} s", **data)
 
+    # ---- ABI 1.2: the overrides, the input script, the recording. Every one sets the run tag INPUTS_OVERRIDDEN (in the service). ----
+    async def n3ds_probe_override(session: GateSession, app: str, values: dict[str, Any]) -> ToolResult:
+        """Make the app see other values than the console has (ABI 1.2 app, MCPPROBE build): values is an object with any of
+        accel [x, y, z] and gyro [x, y, z] (each -32768 to 32767), slider 0 to 100 (the 3D slider, percent; read through
+        mcpprobe_get_3d_slider), volume 0 to 63, language 0 to 11, region 0 to 6, time_offset_ms (the clock the app reads through osGetTime
+        and time moves by that many ms, within 10 years). Keys not named keep their value. The run is tagged "inputs overridden".
+        The slider takes effect only in an app that reads it through mcpprobe_get_3d_slider(); accel, gyro, volume, language, region
+        and the clock only where the app was linked with the wrap flags (INTEGRATION.md). An app below ABI 1.2 is refused (probe_abi);
+        a value out of range is refused (bad_argument). n3ds_probe_override_clear undoes it; n3ds_run_end says when one is still on; it does not clear it.
+        The app publishes what is in force (n3ds_probe_status and _counters show overrides_active)."""
+        pre_override({"app": app, "values": values})
+        try:
+            data = await service.override(app, effect_of(session), values)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app} overridden: {', '.join(data['overrides'])}", **data)
+
+    async def n3ds_probe_override_clear(session: GateSession, app: str) -> ToolResult:
+        """Drop every override of n3ds_probe_override and stop a running script: the app reads the console's own values again.
+        A running recording is not stopped. The run stays tagged "inputs overridden"."""
+        pre_clear({"app": app})
+        try:
+            data = await service.override_clear(app, effect_of(session))
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app} overrides cleared", **data)
+
+    async def n3ds_probe_script(session: GateSession, app: str, file: str) -> ToolResult:
+        """Replay an input script (a local file: header MCPS, version 1, frame count, CRC-32, then 16 bytes a frame: held keys u32,
+        touch x u16, touch y u16, circle x i16, circle y i16, reserved u32; 1 to 36000 frames) in the app: from its next
+        hidScanInput, frame n of the script is what the app's n-th scan reads (keys, touch, circle pad). Any script command stops
+        the script that was playing first: a file the app then refuses (size, magic, CRC) leaves none armed. End a script on a
+        neutral frame (no keys held): keys held on its last frame are not released as hidKeysUp. A wrong file is
+        refused before it is sent; an app below ABI 1.2 is refused (probe_abi). The run is tagged "inputs overridden"."""
+        pre_script({"app": app, "file": file})
+        try:
+            data = await service.script(app, effect_of(session), file)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app} replays a {data['frames']}-frame script", **data)
+
+    async def n3ds_probe_record(session: GateSession, app: str, frames: int) -> ToolResult:
+        """Record the app's input (keys, touch, circle pad as the app read them, after any override) for frames frames (1 up to
+        the app's recording buffer, 3600 by default; a larger request is answered range) from its next scan; the app writes the recording, in the script format with
+        magic MCPT, to the file this returns once it is done. A second record while one is pending answers busy.
+        The run is tagged "inputs overridden"."""
+        pre_record({"app": app, "frames": frames})
+        try:
+            data = await service.record(app, effect_of(session), frames)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app} records {data['frames']} frames", **data)
+
     specs = [
         ToolSpec("n3ds_probe_status", n3ds_probe_status, Kind.CONSOLE, n3ds_probe_status.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_status, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_counters", n3ds_probe_counters, Kind.CONSOLE, n3ds_probe_counters.__doc__ or "", counters_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_counters, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_log", n3ds_probe_log, Kind.CONSOLE, n3ds_probe_log.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_log, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_frame", n3ds_probe_frame, Kind.CONSOLE, n3ds_probe_frame.__doc__ or "", frame_budget, needs_gdb=True, requires_flag=("probe_files", "probe_frame"), precheck=pre_frame, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_hush", n3ds_probe_hush, Kind.CONSOLE, n3ds_probe_hush.__doc__ or "", hush_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_hush, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_override", n3ds_probe_override, Kind.CONSOLE, n3ds_probe_override.__doc__ or "", override_budget, needs_gdb=False, precheck=pre_override, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_override_clear", n3ds_probe_override_clear, Kind.CONSOLE, n3ds_probe_override_clear.__doc__ or "", clear_budget, needs_gdb=False, precheck=pre_clear, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_script", n3ds_probe_script, Kind.CONSOLE, n3ds_probe_script.__doc__ or "", script_budget, needs_gdb=False, precheck=pre_script, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_record", n3ds_probe_record, Kind.CONSOLE, n3ds_probe_record.__doc__ or "", record_budget, needs_gdb=False, precheck=pre_record, reasons=WRITE_RACE),
     ]  # fmt: skip
     prechecks: dict[str, Callable[[Mapping[str, Any]], None]] = {
         "n3ds_probe_status": pre_status, "n3ds_probe_counters": pre_counters, "n3ds_probe_log": pre_log,
-        "n3ds_probe_frame": pre_frame, "n3ds_probe_hush": pre_hush,
+        "n3ds_probe_frame": pre_frame, "n3ds_probe_hush": pre_hush, "n3ds_probe_override": pre_override,
+        "n3ds_probe_override_clear": pre_clear, "n3ds_probe_script": pre_script, "n3ds_probe_record": pre_record,
     }  # fmt: skip
 
     if memory is not None:

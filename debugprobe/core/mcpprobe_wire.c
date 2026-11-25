@@ -5,6 +5,7 @@
 
 #include "mcpprobe_abi.h"
 #include "mcpprobe_crc.h"
+#include "mcpprobe_override.h"
 
 uint32_t mcpprobe_get_u32(const uint8_t *p)
 {
@@ -80,6 +81,9 @@ int mcpprobe_name_parse(const char *name, mcpprobe_name *out)
 		} else if (name[1] == 's' && memcmp(name + 21, ".tmp", 4) == 0) {
 			n.kind = MCPPROBE_NAME_TMP;
 		}
+	} else if (len == 25 && (has_prefix(name, "scr-") || has_prefix(name, "rec-")) && name[12] == '-' &&
+	           hex8(name + 4, &n.session) && hex8(name + 13, &n.seq) && memcmp(name + 21, ".bin", 4) == 0) {
+		n.kind = name[0] == 's' ? MCPPROBE_NAME_SCR : MCPPROBE_NAME_REC;
 	} else if (len == 38 && has_prefix(name, "go-") && name[11] == '-' && name[20] == '-' && name[29] == '-' &&
 	           hex8(name + 3, &n.session) && hex8(name + 12, &n.seq) && hex8(name + 21, &n.exp) &&
 	           hex8(name + 30, &n.crc)) {
@@ -118,6 +122,18 @@ int mcpprobe_name_format(char *out, size_t cap, int kind, uint32_t session, uint
 		out[12] = '-';
 		put_hex8(out + 13, seq);
 		memcpy(out + 21, kind == MCPPROBE_NAME_TMP ? ".tmp" : ".bin", 4);
+		break;
+	case MCPPROBE_NAME_SCR:
+	case MCPPROBE_NAME_REC:
+		len = 25;
+		if (cap < len + 1) {
+			return -1;
+		}
+		memcpy(out, kind == MCPPROBE_NAME_SCR ? "scr-" : "rec-", 4);
+		put_hex8(out + 4, session);
+		out[12] = '-';
+		put_hex8(out + 13, seq);
+		memcpy(out + 21, ".bin", 4);
 		break;
 	case MCPPROBE_NAME_GO:
 		len = 38;
@@ -162,11 +178,11 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	if (buf[4] != 1) {
 		return MCPPROBE_REQ_E_VERSION;
 	}
-	if (buf[5] > MCPPROBE_CMD_IDLE) { /* cmd 5 is ABI 1.1; a 1.0 app (and a server that checks the hello's minor) never sees it */
+	if (buf[5] > MCPPROBE_CMD_RECORD) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2; an older app (and a server that checks the hello's minor) never sees them */
 		return MCPPROBE_REQ_E_CMD;
 	}
 	for (i = 0x18; i < 0x3C; i++) {
-		if (buf[i] != 0) {
+		if (buf[i] != 0 && (buf[5] != MCPPROBE_CMD_OVERRIDE || i >= 0x34)) { /* only an override carries field bytes */
 			return MCPPROBE_REQ_E_PAD;
 		}
 	}
@@ -181,6 +197,7 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	r.session = mcpprobe_get_u32(buf + 0x0C);
 	r.seq = mcpprobe_get_u32(buf + 0x10);
 	r.arg = mcpprobe_get_u32(buf + 0x14);
+	memcpy(r.fields, buf + 0x18, sizeof r.fields);
 	if (r.session == 0 || r.seq == 0) {
 		return MCPPROBE_REQ_E_FIELD;
 	}
@@ -196,6 +213,10 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 		}
 	} else if (r.cmd == MCPPROBE_CMD_IDLE) {
 		if (r.arg > 1) {
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_SCRIPT || r.cmd == MCPPROBE_CMD_RECORD) {
+		if (r.arg < 1 || r.arg > MCPPROBE_SCR_MAX_FRAMES) {
 			return MCPPROBE_REQ_E_FIELD;
 		}
 	} else if (r.arg != 0) {
@@ -217,6 +238,9 @@ void mcpprobe_req_build(uint8_t out[64], mcpprobe_req *r)
 	mcpprobe_put_u32(out + 0x0C, r->session);
 	mcpprobe_put_u32(out + 0x10, r->seq);
 	mcpprobe_put_u32(out + 0x14, r->arg);
+	if (r->cmd == MCPPROBE_CMD_OVERRIDE) { /* the only command with field bytes */
+		memcpy(out + 0x18, r->fields, sizeof r->fields);
+	}
 	r->crc = mcpprobe_crc32(0, out, 0x3C);
 	mcpprobe_put_u32(out + 0x3C, r->crc);
 }

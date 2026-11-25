@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define MCPPROBE_ABI_MAJOR 1
-#define MCPPROBE_ABI_MINOR 1 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a) in the counters' reserved space */
+#define MCPPROBE_ABI_MINOR 2 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b) */
 
 /* 4.2 header state bits */
 #define MCPPROBE_ST_READY         (1u << 0)
@@ -22,7 +22,11 @@
 
 /* 4.7 commands */
 enum { MCPPROBE_CMD_HELLO = 0, MCPPROBE_CMD_STATE = 1, MCPPROBE_CMD_FRAME = 2, MCPPROBE_CMD_HUSH = 3, MCPPROBE_CMD_RESET = 4,
-       MCPPROBE_CMD_IDLE = 5 /* ABI 1.1: arg 0 stop, 1 start the idle threads' counting */ };
+       MCPPROBE_CMD_IDLE = 5, /* ABI 1.1: arg 0 stop, 1 start the idle threads' counting */
+       MCPPROBE_CMD_OVERRIDE = 6,       /* ABI 1.2: the request's fields (0x18..0x33) set the overrides in the set mask */
+       MCPPROBE_CMD_OVERRIDE_CLEAR = 7, /* ABI 1.2: every override off, the script stopped */
+       MCPPROBE_CMD_SCRIPT = 8,         /* ABI 1.2: arg = frame count; scr-<s>-<q>.bin holds the script */
+       MCPPROBE_CMD_RECORD = 9 };       /* ABI 1.2: arg = frames to record into rec-<s>-<q>.bin */
 /* 4.8 results */
 enum {
 	MCPPROBE_RES_OK = 0,
@@ -101,6 +105,7 @@ typedef struct {
 #define MCPPROBE_V2_G_CLOCK    (1u << 4)
 #define MCPPROBE_V2_G_STEPS    (1u << 5)
 #define MCPPROBE_V2_G_SELFTEST (1u << 6)
+#define MCPPROBE_V2_G_OVR      (1u << 7) /* ABI 1.2: the override / script / recording state (0x4F8..) */
 #define MCPPROBE_V2_STEP_NAME  32u
 #define MCPPROBE_V2_SELFTESTS  32u
 typedef struct {
@@ -120,7 +125,15 @@ typedef struct {
 	uint32_t step_seq;              /* 0x4AC odd while the name is being written */
 	char step_name[MCPPROBE_V2_STEP_NAME];       /* 0x4B0 */
 	uint8_t selftest[MCPPROBE_V2_SELFTESTS];     /* 0x4D0 0 none, 1 pass, 2 fail */
-	uint8_t reserved[0x800 - 0x4F0]; /* 0x4F0 */
+	uint64_t idle_until_ticks;      /* 0x4F0 ABI 1.2: 0 while counting; the stop writes the tick (since probe start) it happened at */
+	/* ABI 1.2, group G_OVR: the state of cmds 6 to 9, written at every publish, so a reader sees an override that is still on */
+	uint32_t ovr_mask;              /* 0x4F8 the overrides in force (MCPPROBE_OVR_M_*), 0 when none */
+	uint32_t ovr_state;             /* 0x4FC bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, 4..5 rec_done (1 buffer full, 2 written, 3 failed) */
+	uint32_t ovr_script_frames;     /* 0x500 frames of the loaded script */
+	uint32_t ovr_script_played;     /* 0x504 frames played since the last arm */
+	uint32_t ovr_rec_want;          /* 0x508 frames the recording asked for */
+	uint32_t ovr_rec_n;             /* 0x50C frames recorded so far */
+	uint8_t reserved[0x800 - 0x510]; /* 0x510 */
 } mcpprobe_counters_v2;
 
 typedef struct {

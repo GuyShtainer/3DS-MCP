@@ -140,6 +140,29 @@ something fills it.
   `C3D_GetProcessingTime`, which is the CPU's). citro3d is referenced weakly, so an app without it still links (and the GPU
   group stays absent). For other waits wrap them in `mcpprobe_gpu_guard_begin()` / `mcpprobe_gpu_guard_end()`; never nest.
 
+## 5b. Input and value overrides, scripted input, recording (ABI 1.2)
+
+Lets the server hold the app's accelerometer, gyro, 3D slider, volume, language, region and clock at chosen values, play a
+file of per-frame buttons, touch and circle pad, and record what the app saw. It works by the linker's `--wrap`: the app's
+call to a libctru function goes to the probe's `__wrap_<name>`, which answers from the override or calls `__real_<name>`.
+
+- **Link flags, all 13, only in the `MCPPROBE=1` build** (a release build adds none, so it is byte for byte unchanged; a build
+  with `MCPPROBE_OVERRIDE 1` and a missing flag fails to link with an undefined `__real_*`, a build with a flag and
+  `MCPPROBE_OVERRIDE 0` fails with an undefined `__wrap_*`):
+  `hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRead hidCircleRead hidAccelRead hidGyroRead
+  HIDUSER_GetSoundVolume CFGU_GetSystemLanguage CFGU_SecureInfoGetRegion osGetTime time`, each as `-Wl,--wrap=<name>` in
+  `LDFLAGS` (the test app's Makefile shows it). `hidScanInput` is wrapped too: the script and the recording advance by one
+  frame at each call.
+- **3D slider** (`osGet3DSliderState`) is `static inline` in libctru and cannot be wrapped. An app that wants it overridden
+  calls `mcpprobe_get_3d_slider()` instead (it returns the real value when none is set).
+- **Not overridden**: values the app reads straight from the HID shared memory or from a service the list above does not
+  name; a script cannot press the HOME or POWER button.
+- **Settings** (`mcpprobe_cfg.h`): `MCPPROBE_OVERRIDE` (1 compiles all this; 0 leaves no wrap and cmds 8 and 9 answer
+  "unsupported"), `MCPPROBE_SCRIPT_FRAMES` (default 36000, 576 000 bytes of `.bss`; 0 = no script), `MCPPROBE_REC_FRAMES`
+  (default 3600, 57 600 bytes; 0 = no recording). Lower them to save `.bss`.
+- **Timing.** A script frame is taken at each `hidScanInput`, whatever the app's frame rate; an app that scans twice a frame
+  plays the script at twice the speed.
+
 ## 6. Things to know
 
 - **The probe writes only inside** `sdmc:/3ds-mcp/probe/<proc8>/` (creating `/3ds-mcp`, `/3ds-mcp/probe` and the folder

@@ -108,6 +108,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "FSUSER_GetSdmcArchiveResource": _IPC,
     "APT_HardwareResetAsync": _IPC,
     "nwmExtInit": _INIT, "nwmExtExit": _INIT, "NWMEXT_ControlWirelessEnabled": _IPC,
+    "acInit": _INIT, "acExit": _INIT, "ACU_GetWifiStatus": _IPC, "ACU_GetStatus": _IPC, # WO-2: the association check of the wireless off
     "PMDBG_GetCurrentAppInfo": _IPC, "pmDbgGetSessionHandle": _IPC,
     # SN-1 sensor probes (review S6). Each wrapper below is one command-buffer body plus one svcSendSyncRequest, as read in the
     # pinned libctru 2.7.1 sources (services/cam.c, hid.c, ir.c, ptmu.c; no array local), so the _IPC bound covers it. camInit,

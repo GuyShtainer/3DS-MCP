@@ -1261,6 +1261,16 @@ static void radio_to_on_confirm(PxRadio *r, uint8_t end)
 static void radio_end(PxRadio *r, uint32_t now)
 {
     (void)now;
+    if (r->boot) { /* a boot's end: the radio is on, the link resumed, the note stays for the 60 s watch (stage 2) */
+        r->end = r->pend_end;
+        r->off_ms_set = 1;
+        r->boot_line = 0u;
+        r->ncr_set = 0u; /* McpNet_Resume(NCR_RADIO) */
+        r->resume_calls++;
+        r->phase = RADIO_PH_BOOT_ON;
+        r->stage = 2u;
+        return;
+    }
     r->off_ms_set = 1; /* the length itself was latched at the first on reading (radio_enter_assoc) */
     r->end = r->pend_end;
     r->note_present = 0; /* the end deletes the note */
@@ -1358,7 +1368,7 @@ static void radio_assoc_settle(PxRadio *r, uint32_t now, uint32_t dt)
         if ((uint32_t)(now - r->phase_ms) < r->assoc_ms) {
             return;
         }
-        if (r->seen_off) {
+        if (r->seen_off || r->boot) {
             radio_end(r, now);
         } else {
             r->phase = RADIO_PH_SETTLE;
@@ -1380,6 +1390,86 @@ static void radio_assoc_settle(PxRadio *r, uint32_t now, uint32_t dt)
     }
 }
 
+/* The glue's rad_boot_step: stage 0 waits for the service and looks at the byte; stage 2 watches 60 s for an off that lands late. */
+static void radio_boot_step(PxRadio *r, uint32_t now)
+{
+    if (r->stage == 0u) {
+        if ((uint32_t)(now - r->phase_ms) < 1000u && r->phase_ms != 0u) {
+            return;
+        }
+        r->phase_ms = now ? now : 1u;
+        if (r->not_usable) {
+            if ((uint32_t)(now - r->t_watch) >= 60000u) { /* the service never came: the network goes back */
+                r->ncr_set = 0u;
+                r->resume_calls++;
+                r->note_present = 0;
+                r->phase = RADIO_PH_IDLE;
+                r->boot = 0u;
+                r->boot_line = 0u;
+            }
+            return;
+        }
+        r->t_watch = now;
+        r->stage = 1u;
+        r->pend_end = RADIO_END_REBOOT;
+        if (r->byte != 0u) {
+            radio_enter_assoc(r, now);
+        } else {
+            radio_to_on_confirm(r, RADIO_END_REBOOT);
+        }
+        return;
+    }
+    if (r->byte == 0u) { /* stage 2: the byte fell: park first, then turn it on again */
+        r->late_off_calls++;
+        r->ncr_set = 1u; /* McpNet_Suspend(NCR_RADIO) */
+        r->stage = 1u;
+        radio_to_on_confirm(r, 0u);
+    } else if ((uint32_t)(now - r->t_watch) >= 60000u) {
+        r->ncr_set = 0u; /* S1: McpNet_Resume(NCR_RADIO): a link that restarted inside the watch started parked */
+        r->resume_calls++;
+        r->boot_watch_end++;
+        r->note_present = 0;
+        r->phase = RADIO_PH_IDLE;
+        r->boot = 0u;
+    }
+}
+
+unsigned px_radio_boot_start(uint32_t boot)
+{
+    PxRadio *r = &px.radio;
+    uint32_t magic, nb;
+    if (r->phase != RADIO_PH_IDLE) {
+        r->ncr_set = 1u;
+        return 1u;
+    }
+    r->ncr_set = 0u;
+    if (!r->note_present) {
+        return 0u;
+    }
+    magic = (uint32_t)r->note[0] | ((uint32_t)r->note[1] << 8) | ((uint32_t)r->note[2] << 16) | ((uint32_t)r->note[3] << 24);
+    nb = (uint32_t)r->note[4] | ((uint32_t)r->note[5] << 8) | ((uint32_t)r->note[6] << 16) | ((uint32_t)r->note[7] << 24);
+    if (magic != RADIO_NOTE_MAGIC || nb >= boot) {
+        r->note_present = 0; /* a bad note, or one of this boot: deleted, the radio untouched */
+        r->note_deletes++;
+        return 0u;
+    }
+    r->phase = RADIO_PH_BOOT_ON;
+    r->boot = 1u;
+    r->stage = 0u;
+    r->end = RADIO_END_REBOOT;
+    r->boot_line = 1u;
+    r->t_watch = plat_now_ms();
+    r->phase_ms = 0u;
+    r->last_tick_ms = r->t_watch;
+    r->ncr_set = 1u;
+    return 1u;
+}
+
+void px_radio_link_restart(void)
+{
+    px.radio.ncr_set = (px.radio.phase != RADIO_PH_IDLE) ? 1u : 0u; /* McpPlat_RadioBoot: held */
+}
+
 void plat_radio_tick(void)
 {
     PxRadio *r = &px.radio;
@@ -1387,13 +1477,15 @@ void plat_radio_tick(void)
     uint32_t dt;
     plat_mem_nolock("plat_radio_tick");
     r->tick_calls++;
-    if (r->phase == RADIO_PH_IDLE) {
+    if (r->phase == RADIO_PH_IDLE || r->hold_verdict) {
         return;
     }
     now = plat_now_ms();
     dt = now - r->last_tick_ms;
     r->last_tick_ms = now;
-    if (r->phase == RADIO_PH_OFF_PENDING) {
+    if (r->phase == RADIO_PH_BOOT_ON) {
+        radio_boot_step(r, now);
+    } else if (r->phase == RADIO_PH_OFF_PENDING) {
         r->passes_since_call++;
         radio_pending(r, now, dt);
     } else if (r->phase == RADIO_PH_OFF) {

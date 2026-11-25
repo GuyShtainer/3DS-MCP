@@ -531,6 +531,11 @@ static void park(void)
         if (ctl_reasons() == 0u)
             break;
         left = McpNet_ReleaseLeftMin();
+#ifdef MCP_RADIO
+        if ((ctl_reasons() & NCR_RADIO) != 0u)
+            McpMain_SetState(MCP_LINK_RADIO_OFF, 0); /* the page's radio lines (WO-2) */
+        else
+#endif
         McpMain_SetState(left != 0u ? MCP_LINK_RELEASED : MCP_LINK_WAIT_WIFI, 0);
         if (g_wake != 0)
             (void)svcWaitSynchronization(g_wake, (s64)PARK_WAIT_MS * 1000000ll);
@@ -609,7 +614,8 @@ void McpNet_ThreadMain(void)
             if (!McpMem_SocFloorOk())
             {
                 McpMain_SetState(MCP_LINK_LOW_MEMORY, 0);
-                break; /* link off; the page's A may ask again */
+                break; /* link off; the page's A may ask again. An off in force is not lost: the loop parks first while any reason is set, so this is
+                        * reached only after NCR_RADIO ended, and the radio's timer is the plat tick's, not this thread's (WO-2) */
             }
             r = miniSocInit();
             if (R_FAILED(r))
@@ -684,7 +690,7 @@ static Result join_handle(s64 timeout_ns)
     return 0;
 }
 
-Result McpNet_Start(u32 port)
+Result McpNet_Start(u32 port, u32 first_reasons)
 {
     Result r;
     if (g_created)
@@ -714,7 +720,9 @@ Result McpNet_Start(u32 port)
         }
     }
     plat_lock();
-    netctl_init(&g_ctl); /* a start begins with no reason to be down */
+    netctl_init(&g_ctl); /* a start begins with no reason to be down, but the radio's (WO-2: an off in force, or a boot's recovery) */
+    if (first_reasons != 0u)
+        (void)netctl_suspend(&g_ctl, first_reasons, plat_now_ms(), 0u);
     plat_unlock();
     g_parked = 0u;
     g_resume_pending = 0;

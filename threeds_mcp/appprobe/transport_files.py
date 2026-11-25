@@ -34,6 +34,7 @@ from threeds_mcp.appprobe.request import (
     marker_name,
     request_name,
     response_name,
+    script_name,
 )
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
 from threeds_mcp.run import RecordError
@@ -205,6 +206,11 @@ NO_ANSWER_TEXT = {
     "probe folder, the app's next clean-up removes them; no app state changes",
     "hush": "no answer; no hush is known; probe tools stay refused until {until} in case it starts late",
     "reset": "no answer; a reset may still happen late; the next counters show it by max_epoch",
+    "idle": "no answer; the idle counting may or may not have started or stopped: the next counters show it by idle_since_ticks",
+    "override": "no answer; the override may still be applied late: read the app's behaviour, or send override_clear",
+    "override_clear": "no answer; the overrides may still be cleared late; send override_clear again to be sure",
+    "script": "no answer; the script may still start late; send override_clear to stop it",
+    "record": "no answer; a recording may still start late and write a rec- file",
 }
 
 
@@ -243,6 +249,7 @@ class FilesTransport:
         self, link: AppLink, cmd: int, *, effect: Effect, answer_bytes: int, window_ms: float | None = None,
         screen: int = 0, eye: int = 0, arg: int = 0, no_answer_extra: str = "",
         before_marker: Callable[[float], None] | None = None, force_nonce: int | None = None, force_exp_past: bool = False,
+        fields: bytes = b"", script: bytes | None = None,
     ) -> Answer:  # fmt: skip
         """One request and its answer, or an exception: ``Refused`` (a taken ``req-`` name), ``ProbeFailed``,
         ``Unknown`` (a hello without an answer; a verdict that could not be finished; a files-layer UNKNOWN).
@@ -255,7 +262,10 @@ class FilesTransport:
         nonce, or the marker carries an expiry that is already past on the app's clock. They are restricted to the
         ``state`` command (never a hush, reset or frame: even a probe bug that acts on one changes no state) and change
         nothing else: the same ``put_new`` for both names, the same marker marking, the same ``E + S`` verdict. The
-        expected end is FAILED ``PROBE_NO_ANSWER``; an answer would be a defect of the app (H10, H12)."""
+        expected end is FAILED ``PROBE_NO_ANSWER``; an answer would be a defect of the app (H10, H12).
+
+        ``fields`` is cmd 6's 28-byte block. ``script`` is a ``script`` request's file: it is put as ``scr-<s>-<q>.bin``
+        BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there."""
         timing = self.timing()
         window = timing.window_ms(cmd) if window_ms is None else window_ms
         name = CMD_NAMES[cmd]
@@ -273,7 +283,9 @@ class FilesTransport:
             raise NeedHello  # the masked expiry is 0 (checked before anything is written; the real one is checked again below)
         record_nonce = force_nonce if force_nonce is not None else link.nonce
         request = encode_request(cmd, nonce=0 if cmd == CMD_HELLO else record_nonce, session=session, seq=seq,
-                                 arg=arg, screen=screen, eye=eye)  # fmt: skip
+                                 arg=arg, screen=screen, eye=eye, fields=fields)  # fmt: skip
+        if script is not None:
+            await self._put_script(link, script, session, seq, timing)
         await self._put_request(link, request, session, seq, timing)
         bracket = timing.bracket_s(window, answer_bytes)
         left = effect.time_left_s()
@@ -315,6 +327,17 @@ class FilesTransport:
         except ProbeDecodeError as exc:
             raise decode_failure(exc, f"the {name} answer is unusable", abi_settled=cmd != CMD_HELLO) from exc
         return Answer(response, t_go, t_seen if t_seen is not None else self.now_ms(), seq, len(data), exp)
+
+    async def _put_script(self, link: AppLink, script: bytes, session: int, seq: int, timing: Timing) -> None:
+        path = f"{link.folder}/{script_name(session, seq)}"
+        try:
+            await self.files.put_new(path, script, time_cap_s=timing.transfer_s(2 * len(script)), session=session, seq=seq, proc8=_proc8(link))
+            self.writes += 1
+        except ProbeNameTaken:
+            self.renew_session()
+            raise Refused(Reason.PROBE_NAME_TAKEN, f"{path} already exists; the session was renewed, call again") from None
+        except FilesFailed as exc:
+            raise ProbeFailed(exc.reason, f"{exc.text}; at most an inert scr- exists (the name is never reused)") from exc
 
     async def _put_request(self, link: AppLink, request: bytes, session: int, seq: int, timing: Timing) -> None:
         path = f"{link.folder}/{request_name(session, seq)}"

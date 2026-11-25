@@ -41,6 +41,8 @@ void mcpprobe_i_poll(mcpprobe_core *c);
 void mcpprobe_i_frame_wait_step(mcpprobe_core *c);
 void mcpprobe_i_frame_cancel(mcpprobe_core *c);
 int mcpprobe_i_setup(mcpprobe_core *c);
+void mcpprobe_i_ovr_publish(mcpprobe_core *c); /* ABI 1.2: copies the override state into the counters (before every pub copy) */
+void mcpprobe_i_ovr_tick(mcpprobe_core *c); /* ABI 1.2: writes a finished recording to its file */
 void mcpprobe_i_end_hush(mcpprobe_core *c, uint32_t now, int early);
 
 #endif

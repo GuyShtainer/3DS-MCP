@@ -12,6 +12,7 @@ import pytest
 
 from tests.fakes.e2e import EDGES, FLAGS, PROBE_FLAGS, calibration_toml, data_of, e2e_server, write_state
 from tests.test_install_cia import TEST_TITLE, build_cia
+from threeds_mcp.appprobe.request import encode_script
 from threeds_mcp.config import state_dir
 from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
 
@@ -149,6 +150,14 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_home")
         assert text.startswith("OK"), text
+        script = Path(folder) / "e2e.scr"  # K9b: the e2e app reports ABI 1.0, so each of the four is REFUSED probe_abi with no request byte
+        script.write_bytes(encode_script([(0, 0, 0, 0, 0)] * 3))
+        for tool, args in (("n3ds_probe_override", {"app": "testapp", "values": {"volume": 9}}),
+                           ("n3ds_probe_override_clear", {"app": "testapp"}),
+                           ("n3ds_probe_script", {"app": "testapp", "file": str(script)}),
+                           ("n3ds_probe_record", {"app": "testapp", "frames": 30})):  # fmt: skip
+            text = await rig.call(tool, **args)
+            assert text.startswith("REFUSED probe_abi") and "nothing was sent" in text, (tool, text)
         text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us
         assert text.startswith("OK") and data_of(text)["seconds"] == 1, text
         for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]})):
