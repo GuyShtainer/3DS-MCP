@@ -32,8 +32,14 @@ R14_CELLS = ("rev3", "—")  # the only two values an R14 cell may hold
 # r14_recipes.py also reads every "kind" and "op" value, so a listed kind must not equal a value a step key takes
 # (n3ds_watchpoint's kinds) or an input kind; either would make an ordinary recipe rev3 by accident.
 KEY_VALUES = {"write", "read", "access", "cia", "build_id", "run", "text"}
-# Tools that act on or read a title we may not own (R14's rev3 cases). A row whose Tool(s) cell names one is rev3.
-REV3_TOOLS = re.compile(r"`n3ds_(kit_save|break|watchpoint|plugin_run|mod_run|mem_[a-z_]+)`")
+# A tool name in a Tool(s) cell: a backtick, then n3ds_ and the name (a call's arguments may follow).
+TOOL_NAME = re.compile(r"`(n3ds_[a-z0-9_]+)")
+
+
+def rev3_tools(rows: dict[str, dict[str, str]]) -> set[str]:
+    """The tools that act on or read a title we may not own (R14's rev3 cases): every tool a rev3 row's Tool(s) cell
+    names (plan v6, review 4 N8). A non-rev3 row that names one of them is an error."""
+    return {name for row in rows.values() if row["R14"] == "rev3" for name in TOOL_NAME.findall(row["Tool(s)"])}
 
 
 def _helper():
@@ -80,8 +86,12 @@ def problems(plan_text: str, kinds_text: str) -> list[str]:
     found = [f"kind {kind!r} has R14 cell {row['R14']!r}; it must be one of {R14_CELLS}"
              for kind, row in rows.items() if row["R14"] not in R14_CELLS]
     rev3 = {kind for kind, row in rows.items() if row["R14"] == "rev3"}
-    found += [f"kind {kind!r} calls a rev3 tool ({REV3_TOOLS.search(row['Tool(s)']).group(0)}) but is not rev3"
-              for kind, row in rows.items() if kind not in rev3 and REV3_TOOLS.search(row["Tool(s)"])]
+    tools = rev3_tools(rows)
+    found += [f"kind {kind!r} calls a rev3 tool ({', '.join(sorted(hits))}) but is not rev3"
+              for kind, row in rows.items() if kind not in rev3
+              for hits in [set(TOOL_NAME.findall(row["Tool(s)"])) & tools] if hits]
+    if rev3 and not tools:
+        found.append("no rev3 row of the step table names a tool, so no plain kind can be checked against them")
     listed = listed_kinds(kinds_text)
     if not rev3:
         found.append("the step table marks no kind rev3")
@@ -157,6 +167,16 @@ def test_a_rev3_tool_behind_a_plain_kind_fails():
     bad = plan_text.replace(line, line.replace("`n3ds_save_copy(app)`", "`n3ds_save_copy(app)` or `n3ds_kit_save`", 1), 1)
     assert bad != plan_text
     assert any("'save_copy' calls a rev3 tool" in found for found in problems(bad, _kinds()))
+
+
+def test_the_rev3_tools_come_from_the_rev3_rows():
+    """N8: the set is derived, not hard-coded; it is not empty and every name in it is a rev3 row's tool."""
+    rows = table_rows(_plan())
+    tools = rev3_tools(rows)
+    assert {"n3ds_kit_save", "n3ds_break", "n3ds_watchpoint"} <= tools
+    assert all(name.startswith("n3ds_") for name in tools)
+    plain = {name for row in rows.values() if row["R14"] != "rev3" for name in TOOL_NAME.findall(row["Tool(s)"])}
+    assert not tools & plain
 
 
 def test_a_prefix_that_catches_a_plain_kind_fails():
