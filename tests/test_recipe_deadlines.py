@@ -13,7 +13,7 @@ def test_the_gate_bounds_moved_with_equal_values_and_gate_imports_them_back():
 
 
 def test_the_recipe_constants_are_the_plans_and_the_overhead_is_built_from_the_gate_bounds():
-    assert deadlines.RECIPE_STEP_OVERHEAD_S == 9.5  # 0.5 + 2 * 3 + 1 + 1 + 1
+    assert deadlines.RECIPE_STEP_OVERHEAD_S == 9.5
     assert deadlines.RECIPE_STEP_OVERHEAD_S == (
         deadlines.ABORT_ACK_S + 2 * deadlines.CLEANUP_TIMEOUT_S + deadlines.RECORD_BOUND_S + deadlines.RECIPE_HOST_S + 1.0
     )
@@ -22,3 +22,21 @@ def test_the_recipe_constants_are_the_plans_and_the_overhead_is_built_from_the_g
     assert (deadlines.ASK_HUMAN_TIMEOUT_MAX_S, deadlines.ASK_HUMAN_TIMEOUT_DEFAULT_S, deadlines.ASK_HUMAN_REPLY_MARGIN_S) == (120.0, 120.0, 10.0)
     assert (deadlines.DROPS_LINK_WAIT_S, deadlines.DROPS_LINK_TRY_EVERY_S) == (120.0, 5.0)
     assert not hasattr(deadlines, "RECIPE_SEGMENT_MAX_S")  # v5 removed it
+
+
+def test_n1_the_overhead_follows_the_gate_bounds_when_they_are_retuned():
+    """The overhead is built from the names, not their values: load deadlines.py again with a retuned ack and record bound."""
+    import importlib.util
+    import pathlib
+    import sys
+
+    source = pathlib.Path(deadlines.__file__).read_text(encoding="utf-8")
+    source = source.replace("ABORT_ACK_S = 0.5", "ABORT_ACK_S = 0.75", 1).replace("RECORD_BOUND_S = 1.0  #", "RECORD_BOUND_S = 2.0  #", 1)
+    spec = importlib.util.spec_from_loader("deadlines_retuned", loader=None)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["deadlines_retuned"] = module  # dataclasses look the module up by name
+    try:
+        exec(compile(source, "deadlines_retuned", "exec"), module.__dict__)  # noqa: S102 - our own file, patched in memory
+    finally:
+        del sys.modules["deadlines_retuned"]
+    assert module.RECIPE_STEP_OVERHEAD_S == 0.75 + 2 * 3.0 + 2.0 + module.RECIPE_HOST_S + 1.0

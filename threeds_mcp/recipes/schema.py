@@ -482,6 +482,8 @@ def catch_rules(main: Sequence[Step], final: Sequence[Step], header_catch: bool)
     for step in main:
         kind = step.type
         where = f"step {step.id!r} ({step.do})"
+        if step.do == "launch" and step.timed is not None and step.params.get("catch") is True:
+            raise _bad(f"{where}: a launch in a timed window is never caught (R1.3); leave catch = true out")
         if kind.needs_catch and not live:
             raise _bad(f"{where}: no live catch (open one with a catch step or launch with catch = true first)")
         if kind.no_catch and live:

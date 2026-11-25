@@ -12,6 +12,7 @@ windows).
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from threeds_mcp.recipes.steps import (
 )
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_REPLY_MARGIN_S,
+    ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_WAIT_S,
     LEASE_MARGIN_S,
     RECIPE_BOUNDARY_MARGIN_S,
@@ -53,6 +55,8 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 
 QUIET_TOOL = "n3ds_quiet"
+QUIET_WINDOW_MARGIN_S = 2  # PLAN 4.8 v5: the open is n3ds_quiet(seconds = ceil(the window's worst case) + 2)
+QUIET_MAX_S = 3600  # n3ds_quiet's own range (0 to 3600)
 PREFLIGHT_TOOL = "n3ds_preflight"
 CATCH_END_TOOL = "n3ds_catch_end"
 # A step whose tools are alternatives chosen at run time (crash_check: the catch leg or the errf leg, S8): both are
@@ -442,6 +446,8 @@ def plan(
             continue
         if step.timed is not None:  # a timed window opens with n3ds_quiet (R1.3): under default or core it is hidden
             ctx.spec(step, QUIET_TOOL)
+        if step.do == "ask_human" and step.params.get("drops_link"):  # N2: name the missing preflight before the catch_end
+            ctx.spec(step, PREFLIGHT_TOOL)
         pairs, extra = _calls(ctx, step)
         calls: list[PlannedCall] = []
         overrun = STEP_TYPES[step.do].overrun_s
@@ -468,22 +474,76 @@ def plan(
             group = max(group, Group.ALL if step.params.get("drops_link") else Group.CORE, key=lambda g: g.rank)
         _stop_flag(ctx, step)
         budget = _price(step, calls, extra)
-        if budget > RECIPE_STEP_MAX_S:
-            raise RecipeError("invalid", f"{ctx.where(step)}: worst case {budget:.0f} s is above the {RECIPE_STEP_MAX_S:.0f} s a step may take")
         planned.append(PlannedStep(step, tuple(calls), budget, segment, _guard_question(ctx, step)))
 
     _build_notes(recipe, notes)
+    planned = _quiet_windows(ctx, planned, tools)
+    group = max([group] + [TOOL_GROUP.get(t, Group.ALL) for t in tools], key=lambda g: g.rank)
     finally_budget = sum(p.budget_s for p in planned if p.step.final)
+    for item in planned:  # S2: a step's cap counts the finally reserve (the finally runs in the same call)
+        reserve = 0.0 if item.step.final else finally_budget
+        if item.budget_s + reserve > RECIPE_STEP_MAX_S:
+            raise RecipeError(
+                "invalid",
+                f"{ctx.where(item.step)}: worst case {item.budget_s:.0f} s"
+                + (f" plus the {finally_budget:.0f} s finally reserve" if reserve else "")
+                + f" is above the {RECIPE_STEP_MAX_S:.0f} s a step may take",
+            )
     if finally_budget > RECIPE_FINALLY_MAX_S:
         raise RecipeError("invalid", f"the [[finally]] list's worst case is {finally_budget:.0f} s; the cap is {RECIPE_FINALLY_MAX_S:.0f} s")
 
-    planned, segments = _segment(planned)
+    planned, segments = _segment(planned, finally_budget)
     total = sum(p.budget_s for p in planned)
     lease = total + RECIPE_BOUNDARY_MARGIN_S * (segments - 1) + LEASE_MARGIN_S
     if lease > LEASE_MAX_MINUTES * 60:
         raise RecipeError("invalid", f"needs a lease of {lease / 60:.0f} min; the guard grants at most {LEASE_MAX_MINUTES}")
     return Plan(recipe, manifest.name, full, wide, tuple(planned), finally_budget, total, lease, segments,
                 group.value, tuple(sorted(tools)), tuple(notes), checked, "reported" if flag_on else "enforced")  # type: ignore[arg-type]  # fmt: skip
+
+
+def _quiet_windows(ctx: _Context, planned: list[PlannedStep], tools: set[str]) -> list[PlannedStep]:
+    """S1 (review): a timed window opens with ``n3ds_quiet(seconds = ceil(the window's worst case) + 2)`` on its first step
+    and closes with ``n3ds_quiet(0)`` on its last (PLAN 4.8, 5.4 v5: the segment is its open, its steps and its close).
+    Both are planned calls, so ``tools_called``, the group and the step and segment budgets pick them up."""
+    out = list(planned)
+    index = 0
+    while index < len(out):
+        label = out[index].step.timed
+        if label is None or out[index].step.final:
+            index += 1
+            continue
+        end = index
+        while end + 1 < len(out) and not out[end + 1].step.final and out[end + 1].step.timed == label:
+            end += 1
+        worst = sum(p.budget_s for p in out[index : end + 1])
+        seconds = min(math.ceil(worst) + QUIET_WINDOW_MARGIN_S, QUIET_MAX_S)
+        first, last = out[index], out[end]
+        opened = _quiet_call(ctx, first.step, seconds)
+        closed = _quiet_call(ctx, last.step, 0)
+        if end == index:
+            out[index] = _with_calls(first, (opened, *first.calls, closed))
+        else:
+            out[index] = _with_calls(first, (opened, *first.calls))
+            out[end] = _with_calls(last, (*last.calls, closed))
+        tools.add(QUIET_TOOL)
+        index = end + 1
+    return out
+
+
+def _quiet_call(ctx: _Context, step: Step, seconds: int) -> PlannedCall:
+    spec = ctx.spec(step, QUIET_TOOL)
+    assert spec is not None
+    try:
+        good = dict(ctx.validate(spec, {"seconds": seconds}))
+        deadline = spec.budget_for(good).deadline_s
+    except ValueError as exc:
+        raise RecipeError("bad_argument", f"{ctx.where(step)}: {QUIET_TOOL}: {exc}") from None
+    return PlannedCall(QUIET_TOOL, good, deadline + RECIPE_STEP_OVERHEAD_S)
+
+
+def _with_calls(item: PlannedStep, calls: tuple[PlannedCall, ...]) -> PlannedStep:
+    added = sum(c.budget_s for c in calls) - sum(c.budget_s for c in item.calls)
+    return PlannedStep(item.step, calls, item.budget_s + added, item.segment, item.guard_question, item.skipped)
 
 
 def _stop_flag(ctx: _Context, step: Step) -> None:
@@ -502,7 +562,7 @@ def _price(step: Step, calls: list[PlannedCall], extra: float) -> float:
         return max(c.budget_s for c in calls)
     budget = sum(c.budget_s for c in calls) + extra
     if step.do == "ask_human":
-        budget += float(step.params.get("timeout_s", 120)) + ASK_HUMAN_REPLY_MARGIN_S
+        budget += float(step.params.get("timeout_s", ASK_HUMAN_TIMEOUT_DEFAULT_S)) + ASK_HUMAN_REPLY_MARGIN_S
         if step.params.get("drops_link"):
             budget += DROPS_LINK_WAIT_S
     return budget
@@ -519,7 +579,7 @@ def _build_notes(recipe: Recipe, notes: list[str]) -> None:
         notes.append("no step in the keyed span can observe a build id: the run can only end UNPROVEN (build not observed)")
 
 
-def _segment(planned: list[PlannedStep]) -> tuple[list[PlannedStep], int]:
+def _segment(planned: list[PlannedStep], finally_budget: float = 0.0) -> tuple[list[PlannedStep], int]:
     """One segment per step, or per whole timed window (PLAN 5.4 v5): the finally runs in the call that stops. A window
     above ``RECIPE_STEP_MAX_S`` is ``invalid`` (a window never spans a call)."""
     units: list[list[PlannedStep]] = []
@@ -532,8 +592,8 @@ def _segment(planned: list[PlannedStep]) -> tuple[list[PlannedStep], int]:
     out: dict[str, int] = {}
     for number, unit in enumerate(units):
         cost = sum(p.budget_s for p in unit)
-        if len(unit) > 1 and cost > RECIPE_STEP_MAX_S:
-            raise RecipeError("invalid", f"timed window {unit[0].step.timed!r} needs {cost:.0f} s; a call holds {RECIPE_STEP_MAX_S:.0f} s")
+        if len(unit) > 1 and cost + finally_budget > RECIPE_STEP_MAX_S:  # S2: with the finally reserve
+            raise RecipeError("invalid", f"timed window {unit[0].step.timed!r} needs {cost:.0f} s plus the {finally_budget:.0f} s finally reserve; a call holds {RECIPE_STEP_MAX_S:.0f} s")
         for item in unit:
             out[item.step.id] = number
     result = [PlannedStep(p.step, p.calls, p.budget_s, -1 if p.step.final else out[p.step.id], p.guard_question, p.skipped)

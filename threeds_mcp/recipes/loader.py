@@ -52,7 +52,7 @@ class LoadedRecipe:
 class LoadEntry:
     """What happened to one recipe file (or one skipped directory, with ``app`` and ``name`` empty).
 
-    ``status`` is ``ok``, ``invalid``, ``unreadable``, ``ambiguous`` or ``skipped``."""
+    ``status`` is ``ok``, ``invalid``, ``hidden``, ``unreadable``, ``ambiguous`` or ``skipped``."""
 
     app: str
     name: str

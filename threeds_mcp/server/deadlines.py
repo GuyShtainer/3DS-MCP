@@ -31,7 +31,7 @@ RECORD_BOUND_S = 1.0  # the transcript line of an interrupted call must be writt
 # Recipe pricing (PLAN 10 v4-v6): a step's worst case is its calls' deadlines + the step's overrun + this overhead.
 RECIPE_RECORD_BOUND_S = 1.0
 RECIPE_HOST_S = 1.0
-RECIPE_STEP_OVERHEAD_S = 0.5 + 2 * CLEANUP_TIMEOUT_S + RECIPE_RECORD_BOUND_S + RECIPE_HOST_S + 1.0  # 9.5
+RECIPE_STEP_OVERHEAD_S = ABORT_ACK_S + 2 * CLEANUP_TIMEOUT_S + RECORD_BOUND_S + RECIPE_HOST_S + 1.0  # 9.5
 RECIPE_STEP_MAX_S = 1800.0
 RECIPE_FINALLY_MAX_S = 180.0
 RECIPE_BOUNDARY_MARGIN_S = 10.0  # v5: one segment is one step (or one timed window); the margin is per boundary

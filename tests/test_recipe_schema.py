@@ -195,6 +195,12 @@ def test_launch_in_a_timed_window_never_opens_a_catch():
     assert parse(text + '[[step]]\ndo = "launch"\ntimed = true\n')
 
 
+def test_n3_an_explicit_catch_true_on_a_timed_launch_is_invalid_an_absent_key_is_not():
+    refused(with_steps('do = "launch"\ntimed = true\ncatch = true'), "timed window")
+    assert parse(with_steps('do = "launch"\ntimed = true\ncatch = false'))
+    assert parse(with_steps('do = "launch"\ntimed = true'))
+
+
 # ---------------------------------------------------------------- catch rules (S1, S8)
 def test_a_catch_needs_catch_end_or_close_in_the_finally():
     refused(with_steps('do = "catch"'), "catch_end or close")

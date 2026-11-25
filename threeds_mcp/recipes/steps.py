@@ -25,6 +25,7 @@ from threeds_mcp.buttons import is_button
 from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
 from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
+from threeds_mcp.screens import audio as _audio
 from threeds_mcp.screens.timing import CLEANUP_LIMIT_S, SHIELD_MARGIN_S
 from threeds_mcp.script import SCRIPT_MAX_MS, STEP_MAX_MS, STEP_MIN_MS, ScriptError, step_from_dict
 
@@ -39,7 +40,6 @@ WHERE_MAX = 8
 SAY_MAX = 200  # ask_human's say (PLAN 4.6)
 ASK_TIMEOUT_RANGE = (10, 120)  # ask_human's timeout_s: the guard's confirm cap (PLAN 4.6, G1)
 HANG_SECONDS = (2, 120)
-AUDIO_SECONDS = (1, 30)
 
 # The shield constants of PLAN 5.3 rule 5 (``StepType.overrun_s``), taken from the tool modules, not guessed.
 GDB_OVERRUN_S = RESUME_PROOF_LIMIT_S + CLEANUP_BOUND_S  # _after_halt_expiry's resume proof + the halted target's checked detach: 11 s
@@ -86,6 +86,11 @@ def _int(low: int, high: int) -> Callable[[Any], int]:
         return value
 
     return check
+
+
+def _audio_seconds(value: Any) -> float:
+    """``n3ds_audio_capture``'s own range, read at check time (S3): a retuned cap reaches recipes with no edit here."""
+    return _number(_audio.MIN_SECONDS, _audio.MAX_SECONDS)(value)
 
 
 def _number(low: float, high: float) -> Callable[[Any], float]:
@@ -474,7 +479,7 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _unbuilt("plugin", "n3ds_plugin_run", "irreversible", rev3=True),
     _unbuilt("mod", "n3ds_mod_run", "irreversible", rev3=True),
     _t("audio", ("n3ds_audio_capture",), "observe",
-       params=(Param("seconds", _number(*AUDIO_SECONDS)), Param("input", _enum("cable", "room")))),
+       params=(Param("seconds", _audio_seconds), Param("input", _enum("cable", "room")))),
     _unbuilt("picture", "n3ds_show_picture", "host", local=True),
     _unbuilt("sound", "n3ds_play_sound", "host", local=True),
     _unbuilt("mem_read", "n3ds_mem_read", "observe", rev3=True),

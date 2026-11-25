@@ -258,7 +258,7 @@ def test_a_timed_window_under_default_or_core_is_hidden_naming_quiet():
 
 def test_a_timed_launch_passes_catch_false_whatever_is_written():
     text = MINI.split("[[step]]")[0].replace("revision = 1", "revision = 1\ncatch = true") + '[[step]]\ndo = "launch"\ntimed = true\n'
-    assert dict(run_plan(text, "mini").main_steps[0].calls[0].args) == {"app": "testapp", "catch": False}
+    assert dict(run_plan(text, "mini").main_steps[0].calls[1].args) == {"app": "testapp", "catch": False}
 
 
 def test_a_long_step_is_a_segment_alone_and_each_boundary_adds_the_10_s_margin():
@@ -689,3 +689,74 @@ def test_d21_a_built_kind_whose_tool_is_not_registered_is_hidden_naming_it(do):
     tool = STEP_TYPES[do].tools[0]
     error = refused("hidden", tool, text=text, name="mini", inputs={"c": "/x/a.cia"}, registered={n for n in specs if n != tool})
     assert "step" in error.text
+
+
+# ---------------------------------------------------------------- K7-1 fix round (Opus review S1, S2, S3, N5)
+WINDOW = MINI + '[[step]]\ndo = "press"\nbuttons = ["A"]\ntimed = "w"\n[[step]]\ndo = "sleep"\nseconds = 2\ntimed = "w"\n'
+
+
+def test_s1_a_timed_window_plans_its_quiet_open_and_close():
+    import math
+
+    got = run_plan(WINDOW, "mini")
+    first, last = got.main_steps[-2], got.main_steps[-1]
+    quiet = make_specs()["n3ds_quiet"]
+    one = quiet.budget_for({"seconds": 0}).deadline_s + deadlines.RECIPE_STEP_OVERHEAD_S
+    inner = sum(c.budget_s for c in first.calls[1:]) + last.budget_s - one  # the press and the sleep alone
+    assert [c.tool for c in first.calls][:2] == ["n3ds_quiet", "n3ds_press"] and first.calls[0].args == {"seconds": math.ceil(inner) + 2}
+    assert last.calls[-1].tool == "n3ds_quiet" and last.calls[-1].args == {"seconds": 0}
+    assert "n3ds_quiet" in got.tools_called and got.groups_needed == "all"
+    assert got.segment_steps(first.segment) == (first, last)
+    assert got.segment_budget_s(first.segment) == first.budget_s + last.budget_s + got.finally_budget_s
+    assert first.budget_s + last.budget_s == pytest.approx(inner + 2 * one)  # both quiet calls are priced
+
+
+def test_s1_a_one_step_window_gets_both_quiet_calls_on_that_step():
+    got = run_plan(MINI + '[[step]]\ndo = "press"\nbuttons = ["A"]\ntimed = true\n', "mini")
+    assert [c.tool for c in got.main_steps[-1].calls] == ["n3ds_quiet", "n3ds_press", "n3ds_quiet"]
+
+
+
+def test_s2_the_step_cap_counts_the_finally_reserve_at_its_edge(monkeypatch):
+    text = MINI + '[[step]]\ndo = "sleep"\nseconds = 60\n[[finally]]\ndo = "close"\n'
+    base = run_plan(text, "mini")
+    biggest = max(p.budget_s for p in base.main_steps)
+    edge = biggest + base.finally_budget_s
+    monkeypatch.setattr(plan_module, "RECIPE_STEP_MAX_S", edge)
+    assert run_plan(text, "mini")  # exactly the cap: allowed
+    monkeypatch.setattr(plan_module, "RECIPE_STEP_MAX_S", edge - 0.5)
+    refused("invalid", "finally reserve", text=text, name="mini")
+
+
+def test_s2_the_window_cap_counts_the_finally_reserve_at_its_edge(monkeypatch):
+    text = WINDOW + '[[finally]]\ndo = "close"\n'
+    base = run_plan(text, "mini")
+    window = sum(p.budget_s for p in base.segment_steps(base.main_steps[-1].segment))
+    edge = window + base.finally_budget_s
+    monkeypatch.setattr(plan_module, "RECIPE_STEP_MAX_S", edge)
+    assert run_plan(text, "mini")
+    monkeypatch.setattr(plan_module, "RECIPE_STEP_MAX_S", edge - 0.5)
+    refused("invalid", "finally reserve", text=text, name="mini")
+
+
+def test_s3_the_audio_seconds_bound_is_the_tools_own_cap(monkeypatch):
+    from threeds_mcp.screens import audio
+
+    text = MINI + '[[step]]\ndo = "audio"\nseconds = 100\n'
+    with pytest.raises(RecipeError, match="seconds"):
+        parse_recipe("mini", text.encode())
+    monkeypatch.setattr(audio, "MAX_SECONDS", 300.0)
+    assert parse_recipe("mini", text.encode())
+
+
+def test_n5_the_ask_human_default_timeout_is_the_named_constant(monkeypatch):
+    text = MINI + '[[step]]\ndo = "ask_human"\nsay = "Press the button"\n'
+    assert run_plan(text, "mini").main_steps[-1].budget_s == 130.0
+    monkeypatch.setattr(plan_module, "ASK_HUMAN_TIMEOUT_DEFAULT_S", 40.0)
+    assert run_plan(text, "mini").main_steps[-1].budget_s == 50.0
+
+
+def test_n6_the_loader_listing_names_the_hidden_status():
+    from threeds_mcp.recipes.loader import LoadEntry
+
+    assert "hidden" in LoadEntry.__doc__
