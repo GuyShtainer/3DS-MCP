@@ -89,6 +89,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         frozenset({R}),
     ),
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
+    # K22
+    Reason.WAIT_TIMEOUT: ("the value never came; read last_value, then raise timeout_s or check the symbol.", frozenset({F})),
 }
 
 
