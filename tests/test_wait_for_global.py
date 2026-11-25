@@ -134,6 +134,37 @@ async def test_interrupt_gaps_follow_the_measured_halt(isolated_env, tmp_path) -
         assert 0 < result.data["halted_share"] < 0.2
 
 
+@pytest.mark.parametrize(("halt", "first", "later"), [(0.08, 0.8, 0.8), (0.1, 1.0, 1.0)])
+async def test_the_gap_is_ten_times_the_longest_halt(isolated_env, tmp_path, halt, first, later) -> None:
+    async with catch_client(tmp_path) as rig:
+        fake = FakeTime()
+        _, specs = await wait_tool(rig, tmp_path, fake)
+        live = rig.g.client.catch_session
+        real = live.read
+
+        async def slow_read(address: int, length: int) -> bytes:
+            data = await real(address, length)
+            fake.t += halt
+            return data
+
+        live.read = slow_read  # type: ignore[method-assign]
+        put(rig, 1)
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", 2, 6, "eq", 250)
+        assert result.reason is Reason.WAIT_TIMEOUT
+        assert fake.sleeps[0] == pytest.approx(first)  # above the 600 ms floor: 10 x the halt
+        assert all(sl == pytest.approx(later) for sl in fake.sleeps[1:-1])
+        assert result.data["halted_ms_max"] == pytest.approx(halt * 1000)
+
+
+async def test_a_negative_value_is_its_twos_complement(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path, flags=RUN_FLAGS) as rig:
+        fake = FakeTime()
+        _, specs = await wait_tool(rig, tmp_path, fake)
+        put(rig, 0xFFFFFFFF)
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", -1, 1, "eq")
+        assert result.cls is ResultClass.OK and result.data["value"] == 4294967295
+
+
 async def test_a_dropped_socket_latches_unknown_through_the_catch(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path) as rig:
         fake = FakeTime()
@@ -183,9 +214,65 @@ async def test_a_stop_during_the_wait_is_catch_stopped(isolated_env, tmp_path) -
                     await anyio.sleep(0.02)
 
         fake.on_sleep = fault
-        with pytest.raises(Refused) as caught_exc:
-            await specs["n3ds_wait_for_global"](None, "g_counter", 7, 30)
-        assert caught_exc.value.reason is Reason.CATCH_STOPPED
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", 7, 30)
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED  # S4: bytes went out, so not REFUSED
+        assert result.data["last_value"] == 0 and result.data["polls"] == 1
+        assert "stop" in result.text.lower() and "n3ds_catch_end" in result.text  # the fix line now covers FAILED
+
+
+async def test_an_e_reply_is_gdb_unavailable_and_keeps_the_catch(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        fake = FakeTime()
+        _, specs = await wait_tool(rig, tmp_path, fake)
+        put(rig, 0)
+
+        async def gone(n: int) -> None:
+            del rig.g.stub.memory[G_COUNTER]  # the next m answers E..
+
+        fake.on_sleep = gone
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", 7, 30)  # S1
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.GDB_UNAVAILABLE
+        assert rig.g.client.catch_session.ended is None and rig.latches == []
+
+
+async def _lose_during_sleep(rig: Any, tmp_path: Any, proof: str) -> tuple[Any, int]:
+    fake = FakeTime()
+    _, specs = await wait_tool(rig, tmp_path, fake)
+    live = rig.g.client.catch_session
+
+    async def proven(*_a: Any) -> str:
+        return proof
+
+    live._proof = proven  # noqa: SLF001 - the resume proof: "" is "the app moved" (a harmless loss), text is "not proven"
+    put(rig, 0)
+    before = 0
+
+    async def lose(n: int) -> None:
+        nonlocal before
+        await live.lost("test loss")
+        before = rig.g.stub.count("interrupt")
+
+    fake.on_sleep = lose
+    try:
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", 7, 30)
+    except Unknown as exc:
+        result = exc
+    return result, rig.g.stub.count("interrupt") - before
+
+
+async def test_a_harmless_loss_is_failed_catch_lost_without_a_latch(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        result, extra = await _lose_during_sleep(rig, tmp_path, "")  # S2
+        assert not isinstance(result, Unknown), result
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_LOST and result.data["polls"] == 1
+        assert rig.latches == [] and extra == 0  # no fresh latch and no \x03 after the loss
+
+
+async def test_a_latched_loss_is_unknown_through_the_catchs_own_latch(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        result, extra = await _lose_during_sleep(rig, tmp_path, "g_frame did not advance")  # S2
+        assert isinstance(result, Unknown) and result.reason is Reason.CATCH_LOST
+        assert len(rig.latches) == 1 and extra == 0
 
 
 async def test_refusals_not_caught_struct_and_arguments(isolated_env, tmp_path) -> None:

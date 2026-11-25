@@ -24,7 +24,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.CATCH_LIVE: ("End the catch with n3ds_catch_end, then ask again.", frozenset({R})),
     Reason.CATCH_STOPPED: (
         "The caught app is stopped on a fault; read it (n3ds_catch_log), then end it with n3ds_catch_end(kill_if_stopped=true).",
-        frozenset({R}),
+        frozenset({R, F}),
     ),
     Reason.CATCH_LOST_STOPPED: (
         "The console may be at Luma's crash screen; press A to save the crash file, then clear the latch.",
