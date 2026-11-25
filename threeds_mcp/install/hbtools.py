@@ -183,7 +183,10 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             vetted = await anyio.to_thread.run_sync(lambda: scan.vet(path, repo, **({"git": git} if git else {})))
         except scan.Untracked as exc:
             return refused(Reason.C10_UNTRACKED, str(exc))
-        if not await scan.approve(vetted.hits, path.name, getattr(session.console, "guard", None), tool="n3ds_3dsx_run", log=approvals):
+        approved = await scan.approve(vetted.hits, path.name, getattr(session.console, "guard", None), tool="n3ds_3dsx_run", log=approvals)
+        if not approved and scan.refusal(vetted.hits) == scan.REASON_SECURE_VALUE:  # R10.2a: no yes window was opened
+            return refused(Reason.C10_SECURE_VALUE, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
+        if not approved:
             return refused(Reason.C10_SCAN_HIT, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
         screen = await menu.state(session)
         pressed = False
@@ -223,7 +226,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)
 
     return [ToolSpec("n3ds_3dsx_run", n3ds_3dsx_run, Kind.CONSOLE, n3ds_3dsx_run.__doc__ or "", run_budget,
-                     reasons=frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.NETLOADER_ABSENT}))]
+                     reasons=frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.C10_SECURE_VALUE, Reason.NETLOADER_ABSENT}))]
 
 
 __all__ = ["MenuProbe", "ScreenMenuProbe", "build_hb_tools", "repo_of", "run_budget"]

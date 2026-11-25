@@ -171,13 +171,14 @@ def index_of_name(sections: list[tuple[str, int, int, int, bytes]], name: str) -
 BUILD_ID = "k4a-test-build"
 
 
-def elf(*, services: tuple[str, ...] = (), code: bytes = b"\x01\x02\x03\x04\x05\x06\x07\x08", words: tuple[int, ...] = (), build_id: str = BUILD_ID) -> bytes:
-    """A small ARM ELF with ``g_build_id`` in .rodata. ``services`` are NUL-separated names in .rodata; ``words`` literal words in .data."""
+def elf(*, services: tuple[str, ...] = (), code: bytes = b"\x01\x02\x03\x04\x05\x06\x07\x08", words: tuple[int, ...] = (), build_id: str = BUILD_ID,
+        symbols: tuple[str, ...] = ()) -> bytes:
+    """A small ARM ELF with ``g_build_id`` in .rodata. ``services`` are NUL-separated names in .rodata; ``words`` literal words in .data; ``symbols`` extra OBJECT names in ``.symtab`` (R10.2a)."""
     text_bytes = build_id.encode() + b"\0"
     names = b"".join(s.encode() + b"\0" for s in services)
     ro = rodata((text_bytes + b"\0" * (-len(text_bytes) % 4) + names + b"\0" * 4), 0x200000)
     data = data_sec(b"".join(struct.pack("<I", w) for w in words) or b"\0" * 8)
-    return make_elf([text(code), ro, data], [Sym("g_build_id", ".rodata", 0x200000, len(text_bytes))])
+    return make_elf([text(code), ro, data], [Sym("g_build_id", ".rodata", 0x200000, len(text_bytes)), *(Sym(n, ".rodata", 0x200000, 4) for n in symbols)])
 
 
 ARM_SVC_BACKDOOR = struct.pack("<I", 0xEF00007B)

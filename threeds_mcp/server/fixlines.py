@@ -76,6 +76,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         "one watchpoint per console (Luma's detach leaves a second one armed); clear the one that is set, then ask again.",
         frozenset({R}),
     ),
+    # kit-r14b
+    Reason.C10_SECURE_VALUE: ("Remove the call and build again.", frozenset({R})),
     # K18 (R15, R3.2)
     Reason.MEM_MAP_PARTIAL: ("Luma's process map was cut short past this address; use an address inside a listed mapping (n3ds_memmap).", frozenset({R})),
     Reason.MEM_NOT_WRITABLE: (

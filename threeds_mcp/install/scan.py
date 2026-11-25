@@ -44,6 +44,28 @@ MAX_PREFIXED_NAME: Final = 32  # a ``pxi:`` string longer than this is shown cut
 SVC_NAMES: Final[dict[int, str]] = {0x7B: "svcBackdoor", 0x7C: "svcKernelSetState", 0x71: "svcMapProcessMemory", 0x70: "svcControlProcessMemory"}
 NAND_IDS: Final[dict[int, str]] = {0x1234567D: "NAND RW archive id", 0x1234567E: "NAND RO archive id", 0x1234567F: "NAND RO write archive id"}
 
+# R10.2a: the FS commands for a title's save rollback-protection value (secure value) and secure saves. A separate, HARD list: a hit is
+# REFUSED ``c10_secure_value`` with no yes path (Guy's guard-window yes is never offered), checked before every other hit. Header words
+# are literal-pool/data words in an allocated section. The first three are libctru's (``source/services/fs.c`` / ``fs.h``, reference
+# clone 9b55eda); the other four are "computed from Azahar, to verify": ``(command << 16) | (normal words << 6) | translate words`` from the
+# argument pops of the local ``fs_user.cpp`` (projects/libazahar-py/dl/azahar-src/.../service/fs/fs_user.cpp, table :1897-1906; handlers'
+# pops :1524-1527 set-this, :1559-1561 get-this, :1612-1617 set, :1655-1658 get). Azahar's handlers pop but do not check counts.
+SECURE_VALUE_HEADERS: Final[dict[int, str]] = {
+    0x08650140: "FSUSER_SetSaveDataSecureValue",  # libctru fs.c:1549-1553, fs.h:921 (obsoleted pair in Azahar's table)
+    0x086600C0: "FSUSER_GetSaveDataSecureValue",  # libctru fs.c:1566-1570, fs.h:931 (obsoleted pair)
+    0x086700C4: "FSUSER_ControlSecureSave",  # libctru fs.c:1584-1588, fs.h:941 (actions DELETE and FORMAT, fs.h:144-145)
+    0x086E00C0: "SetThisSaveDataSecureValue",  # computed from Azahar, to verify (fs_user.cpp:1524-1527: slot, u64 value)
+    0x086F0040: "GetThisSaveDataSecureValue",  # computed from Azahar, to verify (fs_user.cpp:1559-1561: slot)
+    0x08750180: "SetSaveDataSecureValue",  # computed from Azahar, to verify (fs_user.cpp:1612-1617: u64 handle, slot, u64 value, bool flush)
+    0x087600C0: "GetSaveDataSecureValue",  # computed from Azahar, to verify (fs_user.cpp:1655-1658: u64 handle, slot)
+}
+SECURE_VALUE_SYMBOLS: Final[tuple[str, ...]] = ("SecureValue", "SecureSave")  # any ``.symtab`` name holding one of these
+SECURE_VALUE_KIND: Final = "secure_value"
+REASON_SECURE_VALUE: Final = "c10_secure_value"
+REASON_SCAN_HIT: Final = "c10_scan_hit"
+
+SHT_SYMTAB: Final = 2
+SHT_STRTAB: Final = 3
 SHT_NOTE: Final = 7
 SHT_NOBITS: Final = 8
 SHF_EXEC: Final = 4
@@ -70,7 +92,7 @@ class BuildRecord:
 
 @dataclass(frozen=True)
 class Hit:
-    """One thing the scan found: ``kind`` is ``service``, ``svc`` or ``nand``; ``where`` is the first place; ``count`` how many."""
+    """One thing the scan found: ``kind`` is ``service``, ``svc``, ``nand`` or ``secure_value`` (R10.2a); ``where`` is the first place; ``count`` how many."""
 
     kind: str
     name: str
@@ -180,6 +202,27 @@ def _bounded(elf: bytes, sec: _Section) -> bytes:
     return elf[sec.offset : sec.offset + sec.size]
 
 
+def _raw_symtab_names(elf: bytes, shoff: int, shnum: int) -> list[str]:
+    """The secure-value words found in the raw bytes of each ``.symtab``'s linked string table (N6; also covers NOTYPE labels)."""
+    found: list[str] = []
+    for index in range(shnum):
+        entry = elf[shoff + index * 40 : shoff + index * 40 + 40]
+        if len(entry) < 40 or struct.unpack_from("<I", entry, 4)[0] != SHT_SYMTAB:
+            continue
+        link = struct.unpack_from("<I", entry, 24)[0]
+        strtab = elf[shoff + link * 40 : shoff + link * 40 + 40] if link < shnum else b""
+        if len(strtab) < 40:
+            continue
+        offset, size = struct.unpack_from("<II", strtab, 16)
+        if struct.unpack_from("<I", strtab, 4)[0] != SHT_STRTAB or offset > len(elf) or size > len(elf) - offset:
+            continue
+        body = elf[offset : offset + size]
+        for part in SECURE_VALUE_SYMBOLS:
+            if part.encode() in body:
+                found.append(part)
+    return found
+
+
 def scan_elf(elf: bytes) -> list[Hit]:
     """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one."""
     if len(elf) > MAX_ELF_BYTES:
@@ -226,7 +269,35 @@ def scan_elf(elf: bytes) -> list[Hit]:
                 if at % 4 == 0:
                     add("nand", f"{word_id:#010x} ({label})", sec, at)
                 at = body.find(needle, at + 1)
-    return [Hit(kind, name, str(info[0]), int(info[1])) for (kind, name), info in found.items()]
+        for word_id, label in SECURE_VALUE_HEADERS.items():  # R10.2a: the hard list, same literal-word search
+            needle = struct.pack("<I", word_id)
+            at = body.find(needle)
+            while at >= 0:
+                if at % 4 == 0:
+                    add(SECURE_VALUE_KIND, f"{label} ({word_id:#010x})", sec, at)
+                at = body.find(needle, at + 1)
+    try:  # R10.2a: ``.symtab`` names (a stripped ELF has none and falls back to the header words above)
+        syms = parse_elf(elf)
+        for name in sorted(set(syms.symbols) | set(syms.ambiguous)):
+            if any(part in name for part in SECURE_VALUE_SYMBOLS):
+                found.setdefault((SECURE_VALUE_KIND, name), ["symtab", 1])
+    except ElfError:  # the parse failed (a long or non-ASCII name, too many symbols): search the raw string table bytes instead
+        for part in _raw_symtab_names(elf, shoff, shnum):
+            found.setdefault((SECURE_VALUE_KIND, part), ["symtab", 1])
+    hits = [Hit(kind, name, str(info[0]), int(info[1])) for (kind, name), info in found.items()]
+    return sorted(hits, key=lambda h: h.kind != SECURE_VALUE_KIND)  # the hard hits first (stable for the rest)
+
+
+def refusal(hits: Sequence[Hit]) -> str | None:
+    """R10.2a: the REFUSED reason the hits give, ``c10_secure_value`` first (no yes path), else ``c10_scan_hit`` (a yes may follow), else None."""
+    if any(h.kind == SECURE_VALUE_KIND for h in hits):
+        return REASON_SECURE_VALUE
+    return REASON_SCAN_HIT if hits else None
+
+
+def scan_kit_elf(elf: bytes) -> list[Hit]:
+    """R10.2a on the kit app's ELF (R5.1): the same scan; the caller refuses on ``refusal(hits) == "c10_secure_value"`` before it reviews a hash."""
+    return scan_elf(elf)
 
 
 def scan_cia_services(cia: bytes) -> list[Hit]:
@@ -285,6 +356,13 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
     tracked file); a log line that cannot be written makes a yes a no (the record of what Guy allowed must exist)."""
     if not hits:
         return True
+    if refusal(hits) == REASON_SECURE_VALUE:  # R10.2a: checked first; no question, no yes window, whatever the guard would say
+        if log is not None:
+            try:
+                log.append("c10_scan", binary, f"{len(hits)} hits", f"refused: {REASON_SECURE_VALUE}")
+            except OSError:
+                pass
+        return False
     question = (f"{binary} reaches beyond an ordinary app. The scan found: {describe(hits)}.\n"
                 f"({SCAN_NOTE}.)\nSend it to the console anyway? y/N")
     answer_yes, why = False, "no guard"
@@ -303,5 +381,5 @@ async def approve(hits: Sequence[Hit], binary: str, guard: GuardLike | None, *, 
     return answer_yes
 
 
-__all__ = ["C10_ON_TITLE_INSTALL", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_tracked", "describe", "elf_build_id",
-           "load_record", "record_elf", "scan_cia_services", "scan_elf", "vet"]
+__all__ = ["C10_ON_TITLE_INSTALL", "REASON_SCAN_HIT", "REASON_SECURE_VALUE", "SECURE_VALUE_HEADERS", "SECURE_VALUE_SYMBOLS", "BuildRecord", "Hit", "Untracked", "Vetted", "approve", "check_tracked", "describe", "elf_build_id",
+           "load_record", "record_elf", "refusal", "scan_cia_services", "scan_elf", "scan_kit_elf", "vet"]

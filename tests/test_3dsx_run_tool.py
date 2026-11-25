@@ -79,6 +79,22 @@ async def test_a_scan_hit_without_a_yes_is_refused_before_the_screen_is_looked_a
     assert result.reason is Reason.C10_SCAN_HIT and "not a proof" in result.text and probe.pressed == 0 and untouched(fake)
 
 
+async def test_a_secure_value_build_is_refused_with_its_own_reason_and_no_guard_question(tmp_path):
+    probe, fake, guard = Probe("hbmenu"), FakeNetloader(), Guard(yes=True)  # a yes is ready, and must never be asked for
+    image = elf(code=(0x08650140).to_bytes(4, "little"))  # a header word of the set-secure-value call, in a code pool
+    binary = make_repo(tmp_path, image=image)
+    manifests = SimpleNamespace(names=lambda: ["demo"], get=lambda n: SimpleNamespace(repo=str(tmp_path)))
+    session = SimpleNamespace(console=SimpleNamespace(guard=guard, manifests=manifests), marks=[], mark_effect_pending=lambda t: None,
+                              clear_effect_pending=lambda: None)
+    spec = build_hb_tools(session.console, probe=probe, host_of=lambda: "127.0.0.1", log=Log(), config_base=lambda: tmp_path, port=fake.port,
+                          git=git_ok)[0]
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.REFUSED and result.reason is Reason.C10_SECURE_VALUE
+    assert "Remove the call and build again." in result.text
+    assert guard.asked == [] and probe.pressed == 0 and untouched(fake)
+    assert Reason.C10_SECURE_VALUE in spec.reasons
+
+
 async def test_a_yes_lets_it_go_on_and_is_logged(tmp_path):
     fake = FakeNetloader()
     spec, session, binary, log = rig(tmp_path, services=("am:u",), guard=Guard(yes=True), port=fake.port)

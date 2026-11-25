@@ -12,6 +12,7 @@ import pytest
 
 from tests.fakes.elfgen import ARM_SVC_BACKDOOR, BUILD_ID, THUMB_SVC_BACKDOOR, elf
 from threeds_mcp.install import scan
+from threeds_mcp.manifests.elf import ElfError, parse_elf
 
 COMMIT = "a" * 40
 
@@ -166,3 +167,84 @@ def test_elf_sha256_is_optional_and_checked_when_present(tmp_path):
     (tmp_path / "build-record.json").write_text(json.dumps(doc))
     with pytest.raises(scan.Untracked):
         scan.load_record(tmp_path)
+
+
+# ---- R10.2a: the secure-value ids (a hard list; no yes path). Words and names are written HERE, never read from the module's list. ----
+SECURE_WORDS = {
+    0x08650140: "FSUSER_SetSaveDataSecureValue",
+    0x086600C0: "FSUSER_GetSaveDataSecureValue",
+    0x086700C4: "FSUSER_ControlSecureSave",
+    0x086E00C0: "SetThisSaveDataSecureValue",
+    0x086F0040: "GetThisSaveDataSecureValue",
+    0x08750180: "SetSaveDataSecureValue",
+    0x087600C0: "GetSaveDataSecureValue",
+}
+SECURE_NAMES = ("FSUSER_SetSaveDataSecureValue", "FSUSER_ControlSecureSave", "MySecureValueHelper", "wrap_SecureSave_x")
+
+
+def secure_hits(hits):
+    return [h for h in hits if h.kind == "secure_value"]
+
+
+@pytest.mark.parametrize("word", sorted(SECURE_WORDS))
+def test_each_secure_value_header_word_is_a_hard_hit_in_data_and_in_a_code_pool(word):
+    for image in (elf(words=(word,)), elf(code=b"\x01\x02\x03\x04" + word.to_bytes(4, "little"))):
+        hits = scan.scan_elf(image)
+        found = secure_hits(hits)
+        assert [h.name.split(" ")[0] for h in found] == [SECURE_WORDS[word]]
+        assert scan.refusal(hits) == "c10_secure_value"
+
+
+def test_an_unaligned_secure_word_is_no_hit():
+    assert secure_hits(scan.scan_elf(elf(code=b"\x00" + (0x08650140).to_bytes(4, "little") + b"\x00\x00\x00"))) == []
+
+
+@pytest.mark.parametrize("name", SECURE_NAMES)
+def test_each_secure_value_symtab_name_is_a_hard_hit(name):
+    hits = scan.scan_elf(elf(symbols=(name,)))
+    assert [h.name for h in secure_hits(hits)] == [name]
+    assert scan.refusal(hits) == "c10_secure_value"
+
+
+@pytest.mark.parametrize("name", ["a" * 300 + "SecureValue", "caf\u00e9_SecureSave", "x" * 300])
+def test_n6_a_symtab_the_parser_rejects_is_searched_as_raw_bytes(name):
+    image = elf(symbols=(name,))
+    with pytest.raises(ElfError):
+        parse_elf(image)  # the premise: the structured read fails on this table
+    hits = secure_hits(scan.scan_elf(image))
+    assert bool(hits) == ("Secure" in name)
+    if hits:
+        assert scan.refusal(scan.scan_elf(image)) == "c10_secure_value"
+
+
+def test_an_ordinary_symbol_is_no_secure_hit_and_the_clean_app_passes():
+    assert secure_hits(scan.scan_elf(elf(symbols=("FSUSER_OpenFile", "valueSecureNot")))) == []
+    assert scan.refusal(scan.scan_elf(elf())) is None
+
+
+def test_secure_value_comes_first_and_beats_a_nand_hit():
+    hits = scan.scan_elf(elf(words=(0x1234567D, 0x086E00C0), services=("am:u",)))
+    assert hits[0].kind == "secure_value"
+    assert {h.kind for h in hits} == {"secure_value", "nand", "service"}
+    assert scan.refusal(hits) == "c10_secure_value"
+    assert scan.refusal(scan.scan_elf(elf(words=(0x1234567D,)))) == "c10_scan_hit"
+
+
+@pytest.mark.anyio
+async def test_a_secure_value_hit_opens_no_yes_window_even_with_a_yes_guard():
+    guard, log = Guard(yes=True), Log()
+    hits = scan.scan_elf(elf(words=(0x087600C0,)))
+    assert not await scan.approve(hits, "a.3dsx", guard, log=log)
+    assert guard.asked == [] and log.rows[0][3] == "refused: c10_secure_value"
+    mixed = scan.scan_elf(elf(words=(0x1234567D, 0x087600C0), services=("am:u",)))
+    assert not await scan.approve(mixed, "a.3dsx", guard) and guard.asked == []
+
+
+def test_the_kit_elf_scan_sees_secure_value_too():
+    assert scan.refusal(scan.scan_kit_elf(elf(symbols=("FSUSER_ControlSecureSave",)))) == "c10_secure_value"
+    assert scan.scan_kit_elf(elf()) == []
+
+
+def test_vet_carries_secure_value_hits(tmp_path):
+    binary = make_repo(tmp_path, image=elf(words=(0x08650140,)))
+    assert scan.refusal(scan.vet(binary, tmp_path, git=git_ok).hits) == "c10_secure_value"
