@@ -37,7 +37,7 @@ import anyio.lowlevel
 
 from threeds_mcp.config import state_dir
 from threeds_mcp.script import ScriptError, Step, validate_script
-from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.deadlines import ABORT_ACK_S, CLEANUP_TIMEOUT_S, RECORD_BOUND_S, ToolBudget  # the three bounds moved to deadlines.py (K7-1), same values
 from threeds_mcp.server.fixlines import with_fix_line
 from threeds_mcp.server.facade import GUARD_PROTOCOL, Console, GuardStatus, LumaCheck, Origin, PlayOutcome
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, read_latch
@@ -59,11 +59,8 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 
 LOG = logging.getLogger("threeds_mcp.gate")
 
-CLEANUP_TIMEOUT_S = 3.0
 JOB_LATCH_TIMEOUT_S = 2.0  # a background job's UNKNOWN asks the guard this long before the pending record is written
 JOB_PASSES = frozenset({"n3ds_tree_put"})  # CONSOLE tools that stay allowed while a folder copy runs (it refuses itself, under the mutex)
-ABORT_ACK_S = 0.5  # an abort the guard does not acknowledge within this is treated as not delivered (SR-2)
-RECORD_BOUND_S = 1.0  # the transcript line of an interrupted call must be written within this, else the server latches
 SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must never outlive its purpose
 
 

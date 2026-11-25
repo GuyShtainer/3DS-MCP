@@ -1,0 +1,67 @@
+# Recipe format 1
+
+A recipe is a strict TOML file, `<name>.toml`, addressed as `<app>/<name>`. It is read with `tomllib` only. Every
+string is printable ASCII, the file is at most 64 KiB, an unknown key is refused (named), and no value is an
+expression. The code is `schema.py` (parse), `steps.py` (the step table), `plan.py` (match to a manifest and a server)
+and `loader.py` (find the file). The design is `docs/phase4/PLAN.md` section 4.
+
+## Where recipes live
+
+1. the repo: `<repo_dir>/<app>/recipes/<name>.toml`;
+2. the state dir: `<state dir>/recipes/<app>/<name>.toml`;
+3. each `recipe_dirs` entry of `console.toml`: `<dir>/<app>/<name>.toml` (absolute, owned by you, not group- or
+   world-writable). The same `<app>/<name>` in two places is refused as ambiguous.
+
+## Header
+
+| key | meaning |
+|---|---|
+| `format` | `1` |
+| `name` | equals the file name (1 to 32 of `a-z 0-9 _ -`) |
+| `revision` | 1 or more |
+| `title` | optional, up to 80 characters |
+| `app`, `title_id` | the manifest's name and 16-hex title id; the plan checks both |
+| `manifest_digest` | optional, pins the manifest's widening digest |
+| `max_run_s` | 300 to 10800, default 3600 |
+| `catch` | default of every `launch` step's `catch` key, default false |
+| `[build]` | `expect` = `input`, `any` or `none`; `input` names a `build_id` input; `require_proven` |
+| `[inputs.<name>]` | `kind` = `cia`, `build_id` or `text`; `required`; `note` |
+
+`needs` and `[[repeat]]` are reserved: a recipe using either is `RECIPE_HIDDEN` (they need K23). `console` and `diff`
+as header keys are `RECIPE_INVALID`.
+
+## Steps
+
+`[[step]]` 1 to 64, then `[[finally]]` 0 to 16 (clean-up and observation kinds only; at most 180 s worst case).
+Common keys: `do`, `id`, `note`, `on_fail` (`continue` only on observation kinds), `timed` (a label, or `true` for a
+window of this one step), `console` (checked against the run's pinned console; never passed to a tool),
+`skip_if_hidden` (camera only). A step's worst case is at most 1800 s and the run's lease under 120 minutes.
+
+The step kinds and their keys are the table in `docs/phase4/PLAN.md` section 4.6 and the rows of `steps.py`
+(`STEP_TYPES`); the two are held equal by `tests/test_r14_kinds.py`. A kind whose tool is not built (`reset`, `plugin`,
+`mod`, `kit_save`, `picture`, `sound`, `mem_*`) is `RECIPE_HIDDEN` naming the tool. `return_to`, `cheats` and `replay`
+are `RECIPE_INVALID` with their own words, and no step name matches the online pattern (`online`, `multiplayer`,
+`matchmak`, `trade`, `leaderboard`, `netplay`, `friend`).
+
+## Catch rules (check time, `RECIPE_INVALID`)
+
+- A catch opens at a `catch` step or at a `launch` whose `catch` resolves true (its key, else the header's; false in a
+  timed window). It ends at `catch_end` or `close`.
+- `hang`, `break`, `watchpoint` and `var` need a live catch. `install`, `save_copy` and `kit_save` cannot run under one.
+- A recipe that can open a catch needs `catch_end` or `close` in `[[finally]]`; one with `override` needs
+  `override_clear` there. A finally `catch_end` takes no `kill_if_stopped` key.
+- `break`, `watchpoint` with `on = true`, and a main `catch_end` with `kill_if_stopped = true` need the flag
+  `gdb_kill`: with it off the plan answers `FLAG_OFF`.
+- `crash_check` needs no catch: the runner picks the catch log or the error-screen check by the catch's state.
+
+## Held logs
+
+`mark`, `expect_log`, `pull` and `health` read logs the app may still be writing. A held step needs an earlier proof in
+its list (`close`, `install`, or `processes` with the app absent), and between the proof and the step only `close` and
+`install` may act. `health` needs the flag `log_read_running`; `fsmatrix.csv` is always held.
+
+## Timed windows
+
+Consecutive steps with the same `timed` label are one window: only `press`, `sequence`, `touch`, `swipe`, `home`,
+`sleep` and `launch` may be in one, and it needs `n3ds_quiet` (group `all`). One `n3ds_recipe_next` runs one step or one
+whole window.

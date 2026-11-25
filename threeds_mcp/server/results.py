@@ -181,6 +181,8 @@ class Reason(str, Enum):
     MEM_NOT_WRITABLE = "mem_not_writable"  # REFUSED: writes and watchpoints go only in rw- Private or Continuous mappings
     MEM_NO_SAVE_COPY = "mem_no_save_copy"  # REFUSED: a write effect needs the save and extdata copies of this run first (R15, B3)
     EFFECTS_CLASH = "effects_clash"  # REFUSED: another effect is live on this title (R15's clash list)
+    # K22: the global wait.
+    WAIT_TIMEOUT = "wait_timeout"  # FAILED: the global never met the condition before timeout_s; last_value is the last read
 
 
 @dataclass(frozen=True)
