@@ -31,6 +31,7 @@ from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
 from threeds_mcp.run import RecordError, RunStore
 from threeds_mcp.screens.timing import CLEANUP_LIMIT_S, SHIELD_MARGIN_S
 from threeds_mcp.server import gate as gate_module
+from threeds_mcp.server import deadlines
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import LumaCheck
 from threeds_mcp.server.gate import GateSession, StepOutcome, StepTag, StepToken, step_sent_state
@@ -108,10 +109,18 @@ class Rigged:
         self.specs = {s.name: s for s in steps}
         self.outcomes: list[StepOutcome] = []
         self.sessions: list[GateSession] = []
+        self.body_errors: list[BaseException] = []  # S2: an assert in the body must not be swallowed as FAILED INTERNAL
+        self.body_returned = False
 
         async def n3ds_t_parent(session: GateSession) -> ToolResult:
             self.sessions.append(session)
-            return await body(self, session)
+            try:
+                result = await body(self, session)
+            except (AssertionError, pytest.fail.Exception) as exc:
+                self.body_errors.append(exc)
+                raise
+            self.body_returned = True
+            return result
 
         self.parent_spec = sp("n3ds_t_parent", n3ds_t_parent, budget=parent_budget or ToolBudget.of(30.0))
         self.h = build(specs=[self.parent_spec, *steps], **build_kw)
@@ -130,12 +139,17 @@ class Rigged:
         self.outcomes.append(out)
         return out
 
-    async def run(self) -> dict[str, Any]:
-        """Run the parent through the gate; return its transcript line. Frees the machine lock for the next harness."""
+    async def run(self, *, reaches_end: bool = True) -> dict[str, Any]:
+        """Run the parent through the gate; return its transcript line. Frees the machine lock for the next harness.
+        An assertion that failed inside the body is raised here, and the body must have returned (``reaches_end=False``
+        opts out: a body that is cancelled, hangs or raises on purpose)."""
         try:
             await self.h.text("n3ds_t_parent")
         finally:
             self.gate.lock.release()
+        if self.body_errors:
+            raise self.body_errors[0]
+        assert not reaches_end or self.body_returned, "the parent body did not reach its end (an exception left it early)"
         return self.parent_line()
 
     def parent_line(self) -> dict[str, Any]:
@@ -245,17 +259,42 @@ async def test_each_console_call_gets_a_fresh_token_and_a_safety_call_none(isola
     assert safety == (None, None)  # a SAFETY call holds no mutex, so it has no token
 
 
-async def test_a_local_spec_is_not_a_step(isolated_env: Any) -> None:
-    async def local_tool() -> ToolResult:
-        return ok()
+async def test_a_local_step_runs_with_checks_5_to_7_skipped(isolated_env: Any) -> None:
+    """PLAN 5.2.1 (v4): a LOCAL spec is a step; its body takes no session, no guard status is read, one line is written."""
+    calls: list[int] = []
+
+    async def local_tool(x: int = 0) -> ToolResult:
+        calls.append(x)
+        return ok("shown", x=x)
 
     async def body(r: Rigged, s: GateSession) -> ToolResult:
-        with pytest.raises(TypeError):
-            await r.gate.run_step(s, ToolSpec("n3ds_t_local", local_tool), {}, tag=tag())
+        before = len(r.guard.log)
+        out = await r.step(s, "n3ds_t_local", {"x": 7})
+        assert out.result.cls is ResultClass.OK and calls == [7]
+        assert r.guard.log[before:] == [], "checks 5-7 skipped: the guard was not asked"
+        assert not s.state_sent and s.at_boundary
         return ok()
 
-    r = Rigged([], body)
-    assert line_kind(await r.run()) == ("OK", "") and r.child_lines() == []
+    r = Rigged([ToolSpec("n3ds_t_local", local_tool, Kind.LOCAL, "a local step", budget=ToolBudget.of(5.0))], body)
+    assert line_kind(await r.run()) == ("OK", "")
+    assert [(e["tool"], e["class"]) for e in r.child_lines()] == [("n3ds_t_local", "OK")]
+
+
+async def test_a_failed_local_step_makes_the_parent_failed(isolated_env: Any) -> None:
+    async def local_fail() -> ToolResult:
+        return failed(Reason.PLAY_FAILED, "no picture")
+
+    async def local_ok() -> ToolResult:
+        return ok("shown")
+
+    async def body(r: Rigged, s: GateSession) -> ToolResult:
+        assert (await r.step(s, "n3ds_t_local_ok")).result.cls is ResultClass.OK
+        assert (await r.step(s, "n3ds_t_local_fail")).result.cls is ResultClass.FAILED
+        return ok()
+
+    r = Rigged([ToolSpec("n3ds_t_local_ok", local_ok, Kind.LOCAL, "ok", budget=ToolBudget.of(5.0)),
+                ToolSpec("n3ds_t_local_fail", local_fail, Kind.LOCAL, "fail", budget=ToolBudget.of(5.0))], body)  # fmt: skip
+    assert line_kind(await r.run()) == ("FAILED", "play_failed")
 
 
 # =====================================================================================================================
@@ -374,7 +413,7 @@ async def test_a_parent_the_hook_denies_never_reaches_a_step(isolated_env: Any) 
         return ok()
 
     r = Rigged([sp("n3ds_t_s_ok", s_ok)], body, fence_allow_all=False)
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(line) == ("REFUSED", "fence_no_record") and ran == [] and r.child_lines() == []
     assert r.guard.plays == [] and r.guard.log == []
 
@@ -679,7 +718,7 @@ async def test_a_call_the_fence_refuses_is_not_observed(isolated_env: Any) -> No
     seen: list[str] = []
     r = Rigged([sp("n3ds_t_s_ok", s_ok)], lambda *_: _noop(), fence_allow_all=False)
     r.gate.add_observer(lambda name, kind, call_id: seen.append(name))
-    await r.run()
+    await r.run(reaches_end=False)
     assert seen == [] and r.parent_line()["reason"] == "fence_no_record"
 
 
@@ -692,7 +731,7 @@ async def test_the_observer_sees_a_call_refused_later_at_the_lock(isolated_env: 
     other = MachineLock(r.gate.directory)
     assert other.acquire() is None  # another server holds the console lock
     try:
-        await r.run()
+        await r.run(reaches_end=False)
     finally:
         other.release()
     assert r.parent_line()["reason"] == "lock_held" and seen == ["n3ds_t_parent"]
@@ -1128,7 +1167,7 @@ async def test_an_unknown_step_makes_every_exit_of_the_parent_unknown_and_latche
         return await own_exit(r, s, how)
 
     r = Rigged([sp("n3ds_t_s_unknown", s_unknown)], body, parent_budget=ToolBudget(0.3, 1.0))
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     want = Reason.GUARD_LOST if how == "unknown" else Reason.PLAY_FAILED  # the parent's own UNKNOWN keeps its reason
     assert line_kind(line) == ("UNKNOWN", want.value), (how, line)
     assert len(r.guard.latch_calls) == 1 and line["latch"]  # the child's latch; never a second one
@@ -1145,7 +1184,7 @@ async def test_a_failed_step_makes_an_ok_or_refused_exit_failed_and_never_better
         return await own_exit(r, s, how)
 
     r = Rigged([sp("n3ds_t_s_fail", s_fail)], body, parent_budget=ToolBudget(0.3, 1.0))
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(line) == want, (how, line)
     assert (r.guard.latch_calls != []) is (want[0] == "UNKNOWN")  # FAILED never latches
 
@@ -1198,7 +1237,7 @@ async def test_an_unlatched_unknown_step_latches_on_the_other_exits_too(isolated
         return await own_exit(r, s, how)
 
     r = Rigged([sp("n3ds_t_s_ok", s_ok)], body, parent_budget=ToolBudget(0.2, 1.0))
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(line) == ("UNKNOWN", "play_failed") and line["latch"] and len(r.guard.latch_calls) == 1
 
 
@@ -1494,7 +1533,7 @@ async def test_the_parents_deadline_after_ok_steps_is_failed_deadline_and_stops_
 
     r = Rigged([sp("n3ds_t_s_press", s_press), sp("n3ds_t_s_read", s_read)], body, parent_budget=ToolBudget(0.3, 1.0))
     spy = StopSpy(r.gate)
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(line) == ("FAILED", "deadline") and not line["latch"]
     assert spy.calls == [] and r.guard.aborts == 0 and r.guard.latch_calls == []  # the parent is settled: nothing to stop
 
@@ -1506,7 +1545,7 @@ async def test_the_parents_deadline_after_an_unknown_step_is_unknown_with_one_la
         raise AssertionError
 
     r = Rigged([sp("n3ds_t_s_unknown", s_unknown)], body, parent_budget=ToolBudget(0.3, 1.0))
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(line) == ("UNKNOWN", "play_failed") and len(r.guard.latch_calls) == 1
 
 
@@ -1518,7 +1557,7 @@ async def test_the_parents_deadline_after_a_play_then_unknown_step_stops_input_o
 
     r = Rigged([sp("n3ds_t_s_pu", s_play_then_unknown)], body, parent_budget=ToolBudget(0.3, 1.0))
     spy = StopSpy(r.gate)
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(line)[0] == "UNKNOWN" and len(r.guard.latch_calls) == 1
     assert spy.calls == ["its deadline"]  # the parent is unsettled after an unproven play: its deadline stops the input
 
@@ -1528,7 +1567,7 @@ async def test_the_parents_deadline_inside_a_child_cancels_the_child_and_the_cal
         return (await r.step(s, "n3ds_t_s_hang")).result
 
     r = Rigged([sp("n3ds_t_s_hang", s_hang, budget=ToolBudget(5.0, 7.0))], body, parent_budget=ToolBudget(0.3, 1.0))
-    line = await r.run()
+    line = await r.run(reaches_end=False)
     assert line_kind(r.child_lines()[0]) == ("UNKNOWN", "cancelled")  # cut off mid-body: it may be half done
     assert line_kind(line) == ("UNKNOWN", "cancelled") and len(r.guard.latch_calls) == 1
 
@@ -1571,6 +1610,14 @@ async def test_the_other_steps_are_not_flagged_when_one_line_fails(isolated_env:
 # =====================================================================================================================
 # 14. the derived overhead and the moved constants (PLAN 5.3 rule 5, review 2 m1)
 # =====================================================================================================================
+def test_the_childs_worst_cleanup_is_inside_the_derived_step_overhead() -> None:
+    """Review of K7-2a, ruling 1: the sum a step's overhead must cover, over K7-1's constants."""
+    d = deadlines
+    assert (d.RECIPE_RECORD_BOUND_S, d.RECIPE_HOST_S) == (1.0, 1.0)
+    worst_child_cleanup = d.ABORT_ACK_S + 2 * d.CLEANUP_TIMEOUT_S + d.RECORD_BOUND_S
+    assert worst_child_cleanup == 7.5 and d.RECIPE_STEP_OVERHEAD_S >= worst_child_cleanup + d.RECIPE_RECORD_BOUND_S + d.RECIPE_HOST_S
+
+
 def test_each_overrun_equals_the_constants_it_is_named_for() -> None:
     """Review 2 m1. Lane RF's ``StepType.overrun_s`` must equal these sums; the constants they are built from are pinned here."""
     assert RESUME_PROOF_LIMIT_S + CLEANUP_BOUND_S == 11.0  # the GDB step types: the shielded resume proof + the checked detach

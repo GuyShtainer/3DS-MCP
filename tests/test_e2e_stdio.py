@@ -246,8 +246,8 @@ async def test_cancellation_over_the_protocol_stops_the_script_and_ends_neutral(
     last_a = max(t for t, packet in timed if packet == a)
     first_neutral = min(t for t, packet in timed if t > last_a and packet == NEUTRAL_PACKET)
     assert first_neutral - cancelled_at < 0.5, f"neutral {first_neutral - cancelled_at:.3f} s after the cancel"
-    assert "LATCH" not in status.split("\n", 1)[0], status  # a confirmed abort is not a latch
-    assert after.startswith("OK"), after  # the server keeps working after a cancel
+    assert "LATCH" in status.split("\n", 1)[0], status  # N5 (main-loop ruling): the cancel ends UNKNOWN, and every UNKNOWN latches
+    assert "REFUSED latch_set" in after, after  # so the next console call is refused until a human clears the latch
 
 
 async def test_both_combos_are_refused_before_any_packet(isolated_env):

@@ -633,7 +633,7 @@ class Gate:
         the SDK's argument check (``bind_validator``) and then the same ``_guarded`` -> ``_classified`` path as a top-level
         call: checks 5 and 6 for this step's budget, ``precheck``, ``check_gdb`` when ``needs_gdb``, the body under its own
         deadline, every exit classified as today, the unconfirmed-halt rule. The fence (step 2) is not consumed again and the
-        machine lock and mutex are the parent's. A SAFETY step takes ``checks=False``. Nothing is retried or re-routed.
+        machine lock and mutex are the parent's. A SAFETY or LOCAL step takes ``checks=False`` (a LOCAL body is ``spec.fn(**args)``, PLAN 5.2.1 v4). Nothing is retried or re-routed.
 
         One transcript line per call (``parent_call`` and ``step`` added). A cancel is caught as ``Gate.run`` catches it
         (``_record_cancelled``, shielded and bounded) and re-raised. In every case the parent absorbs the step last, in a
@@ -641,8 +641,6 @@ class Gate:
         ``absorb_try`` instead (PLAN 5.2.2)."""
         if parent.step_token is None or parent.step_token is not self._current_token or not self._mutex.locked():
             raise RuntimeError("run_step: the parent call does not hold the console mutex now")
-        if spec.kind is Kind.LOCAL:
-            raise TypeError(f"{spec.name} is a local tool; it is not a step")
         self._lock.touch()
         call = CallInfo.new(self.console)
         call.parent_call_id = parent.call.call_id
@@ -692,6 +690,8 @@ class Gate:
 
     async def _run_child(self, child: GateSession, spec: ToolSpec, validated: dict[str, Any]) -> ToolResult:
         async def body(session: GateSession) -> ToolResult:
+            if spec.kind is Kind.LOCAL:  # PLAN 5.2.1 (v4): a LOCAL tool takes no session; checks 5-7 are skipped (below)
+                return await spec.fn(**validated)
             return await spec.fn(session, **validated)
 
         return await self._guarded(child, body, validated, checks=spec.kind is Kind.CONSOLE)
@@ -1203,10 +1203,13 @@ class Gate:
         if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
             result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
         elif session.latched or session.unsettled or session.effect_pending is not None:
-            if session.effect_pending is not None and not session.latched:
-                # a mark is out but the latch was not written (``_cancelled`` always writes it; this fails closed): latch now
+            if not session.latched:
+                # every UNKNOWN latches (Guy's rule; N5): a mark with no latch written, or input sent whose abort the guard
+                # acknowledged (``_stop_input`` leaves that to a deadline only): latch now, shielded
+                why = (f"cancelled with an effect pending: {session.effect_pending}" if session.effect_pending is not None
+                       else "cancelled after input was sent (the abort was acknowledged)")  # fmt: skip
                 with anyio.CancelScope(shield=True):
-                    await self._ensure_latched(session, f"{spec.name}: cancelled with an effect pending: {session.effect_pending}")
+                    await self._ensure_latched(session, f"{spec.name}: {why}")
             result = self._unknown_cancel(session)
         elif session.state_sent:
             # review 3 M1: a state change went out, no mark is out, so the last send's verdict (or a proven abort path) is in
