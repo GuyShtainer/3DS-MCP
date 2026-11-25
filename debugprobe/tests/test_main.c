@@ -10,6 +10,7 @@ void run_freeze(void);
 void run_fuzz(void);
 void run_v2(void);
 void run_override(void);
+void run_fring(void);
 
 int main(void)
 {
@@ -22,6 +23,7 @@ int main(void)
 	run_fuzz();
 	run_v2();
 	run_override();
+	run_fring();
 	printf("\n%d checks, %d failures\n", g_checks, g_fails);
 	return g_fails == 0 ? 0 : 1;
 }

@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define MCPPROBE_ABI_MAJOR 1
-#define MCPPROBE_ABI_MINOR 2 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b) */
+#define MCPPROBE_ABI_MINOR 3 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b); 1.3: cmds 10 to 12, the frame ring and the touch log (2.K9c) */
 
 /* 4.2 header state bits */
 #define MCPPROBE_ST_READY         (1u << 0)
@@ -26,7 +26,10 @@ enum { MCPPROBE_CMD_HELLO = 0, MCPPROBE_CMD_STATE = 1, MCPPROBE_CMD_FRAME = 2, M
        MCPPROBE_CMD_OVERRIDE = 6,       /* ABI 1.2: the request's fields (0x18..0x33) set the overrides in the set mask */
        MCPPROBE_CMD_OVERRIDE_CLEAR = 7, /* ABI 1.2: every override off, the script stopped */
        MCPPROBE_CMD_SCRIPT = 8,         /* ABI 1.2: arg = frame count; scr-<s>-<q>.bin holds the script */
-       MCPPROBE_CMD_RECORD = 9 };       /* ABI 1.2: arg = frames to record into rec-<s>-<q>.bin */
+       MCPPROBE_CMD_RECORD = 9,         /* ABI 1.2: arg = frames to record into rec-<s>-<q>.bin */
+       MCPPROBE_CMD_DUMP_FRAMES = 10,   /* ABI 1.3: arg = the last n frame-ring entries (0: the whole ring); the dump is the answer's payload */
+       MCPPROBE_CMD_DUMP_TOUCHES = 11,  /* ABI 1.3: arg = the last n touch-log entries (0: the whole log) */
+       MCPPROBE_CMD_HASH_SCREENS = 12 };/* ABI 1.3: arg 1 the screen slots (4, 5) on, 0 off */
 /* 4.8 results */
 enum {
 	MCPPROBE_RES_OK = 0,
@@ -106,6 +109,7 @@ typedef struct {
 #define MCPPROBE_V2_G_STEPS    (1u << 5)
 #define MCPPROBE_V2_G_SELFTEST (1u << 6)
 #define MCPPROBE_V2_G_OVR      (1u << 7) /* ABI 1.2: the override / script / recording state (0x4F8..) */
+#define MCPPROBE_V2_G_RING     (1u << 8) /* ABI 1.3: the frame ring and the touch log (0x510..) */
 #define MCPPROBE_V2_STEP_NAME  32u
 #define MCPPROBE_V2_SELFTESTS  32u
 typedef struct {
@@ -133,8 +137,26 @@ typedef struct {
 	uint32_t ovr_script_played;     /* 0x504 frames played since the last arm */
 	uint32_t ovr_rec_want;          /* 0x508 frames the recording asked for */
 	uint32_t ovr_rec_n;             /* 0x50C frames recorded so far */
-	uint8_t reserved[0x800 - 0x510]; /* 0x510 */
+	/* ABI 1.3, group G_RING: the frame hash ring and the touch log (KIT-PLAN 2.K9c). head is the slot of the next entry, total the
+	   entries ever written (a reader's index is a total). */
+	uint32_t ring_head;             /* 0x510 */
+	uint32_t ring_total;            /* 0x514 */
+	uint32_t touch_head;            /* 0x518 */
+	uint32_t touch_total;           /* 0x51C */
+	uint32_t ring_cap;              /* 0x520 entries of the frame ring (0: this build has none) */
+	uint32_t touch_cap;             /* 0x524 entries of the touch log */
+	uint32_t hash_flags;            /* 0x528 bit 0 the screen slots on, 1 the ring frozen at a script's end, 2 a screen slot saw a non-linear framebuffer */
+	uint32_t hash_ticks_max;        /* 0x52C the most system ticks the hashing of one frame took */
+	uint64_t hash_ticks_sum;        /* 0x530 all frames' hashing time, in system ticks */
+	uint64_t script_first_tick;     /* 0x538 the system tick of the first script frame served (0: none yet) */
+	uint32_t hash_frames;           /* 0x540 the frames that hashed anything (the mean's divisor) */
+	uint32_t reserved1;             /* 0x544 */
+	uint8_t reserved[0x800 - 0x548]; /* 0x548 */
 } mcpprobe_counters_v2;
+#define MCPPROBE_DUMP_MAX_ARG 4096u /* the largest n of cmd 10 or 11 */
+#define MCPPROBE_HF_SCREENS 1u
+#define MCPPROBE_HF_FROZEN 2u
+#define MCPPROBE_HF_NONLINEAR 4u
 
 typedef struct {
 	uint32_t n_counters, n_spans;   /* 0x000 */
@@ -225,6 +247,12 @@ _Static_assert(offsetof(mcpprobe_counters, counters) == 0x040, "counters off");
 _Static_assert(offsetof(mcpprobe_counters, spans) == 0x340, "counters off");
 _Static_assert(offsetof(mcpprobe_counters, v2) == 0x440, "counters off");
 _Static_assert(sizeof(mcpprobe_counters_v2) == 0x800 - 0x440, "v2 block fills the reserved space");
+_Static_assert(offsetof(mcpprobe_counters_v2, ovr_rec_n) == 0x50C - 0x440, "ovr_rec_n stays at 0x50C");
+_Static_assert(offsetof(mcpprobe_counters_v2, ring_head) == 0x510 - 0x440, "ring group starts at 0x510");
+_Static_assert(offsetof(mcpprobe_counters_v2, hash_flags) == 0x528 - 0x440, "ring group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, hash_ticks_sum) == 0x530 - 0x440, "ring group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, script_first_tick) == 0x538 - 0x440, "ring group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, reserved) == 0x548 - 0x440, "the ring group ends at 0x548");
 /* every u64 offset is 0 mod 8 (review 2 m8) */
 _Static_assert(offsetof(mcpprobe_counters, frames) % 8 == 0, "u64 alignment");
 _Static_assert((offsetof(mcpprobe_counters, counters) + offsetof(mcpprobe_counter_slot, value)) % 8 == 0, "u64 alignment");

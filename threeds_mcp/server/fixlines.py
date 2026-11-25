@@ -88,6 +88,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         'copy the save and extdata first, before launching it: n3ds_kit_save op="out", then op="ext_out" (each answers if there is none); then ask again.',
         frozenset({R}),
     ),
+    # K9c
+    Reason.RING_HASH_MISMATCH: ("the dump's CRC-32 does not match its entries; read the ring again (n3ds_probe_ring).", frozenset({F})),
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
 }
 

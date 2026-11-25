@@ -130,6 +130,7 @@ uint32_t mcpprobe_ovr_clear(mcpprobe_ovr *o)
 	MP_ST_REL(&o->vgen, g + 2u);
 	MP_ST_REL(&o->armed, 0u);
 	MP_ST(&o->finished, 0u);
+	MP_ST(&o->freeze_arm, 0u); /* a stopped script never freezes the ring */
 	MP_ST(&o->cur_valid, 0u);
 	return was;
 }
@@ -214,13 +215,22 @@ int64_t mcpprobe_ovr_time_offset(const mcpprobe_ovr *o)
 
 int mcpprobe_ovr_script_check(const uint8_t *file, uint32_t len, uint32_t frames)
 {
-	if (frames == 0u || frames > MCPPROBE_SCR_MAX_FRAMES || len != MCPPROBE_SCR_HDR_BYTES + MCPPROBE_SCR_FRAME_BYTES * frames) {
+	uint32_t ver, hdr;
+	if (frames == 0u || frames > MCPPROBE_SCR_MAX_FRAMES || len < 8u) {
 		return MCPPROBE_OVR_E_SIZE;
 	}
-	if (memcmp(file, "MCPS", 4) != 0 || mcpprobe_get_u32(file + 4) != 1u || mcpprobe_get_u32(file + 8) != frames) {
+	ver = mcpprobe_get_u32(file + 4);
+	hdr = ver == 2u ? MCPPROBE_SCR_HDR_V2_BYTES : MCPPROBE_SCR_HDR_BYTES;
+	if (len != hdr + MCPPROBE_SCR_FRAME_BYTES * frames) {
+		return MCPPROBE_OVR_E_SIZE;
+	}
+	if (memcmp(file, "MCPS", 4) != 0 || (ver != 1u && ver != 2u) || mcpprobe_get_u32(file + 8) != frames) {
 		return MCPPROBE_OVR_E_MAGIC;
 	}
-	if (mcpprobe_crc32(0, file + MCPPROBE_SCR_HDR_BYTES, len - MCPPROBE_SCR_HDR_BYTES) != mcpprobe_get_u32(file + 12)) {
+	if (ver == 2u && ((mcpprobe_get_u32(file + 24) & ~MCPPROBE_SCR_F_FREEZE) != 0u || mcpprobe_get_u32(file + 28) != 0u)) {
+		return MCPPROBE_OVR_E_MAGIC;
+	}
+	if (mcpprobe_crc32(0, file + hdr, len - hdr) != mcpprobe_get_u32(file + 12)) {
 		return MCPPROBE_OVR_E_CRC;
 	}
 	return MCPPROBE_OVR_OK;
@@ -237,6 +247,16 @@ void mcpprobe_ovr_script_load_begin(mcpprobe_ovr *o)
 
 void mcpprobe_ovr_script_load_end(mcpprobe_ovr *o, uint32_t frames_or_0)
 {
+	if (frames_or_0 != 0u && o->script != NULL) { /* a script that checked out: its header's fields */
+		int v2 = mcpprobe_get_u32(o->script + 4) == 2u;
+		o->hdr_bytes = v2 ? MCPPROBE_SCR_HDR_V2_BYTES : MCPPROBE_SCR_HDR_BYTES;
+		o->start_tick = v2 ? ((uint64_t)mcpprobe_get_u32(o->script + 20) << 32) | mcpprobe_get_u32(o->script + 16) : 0u;
+		MP_ST(&o->freeze_arm, v2 && (mcpprobe_get_u32(o->script + 24) & MCPPROBE_SCR_F_FREEZE) != 0u ? 1u : 0u);
+	} else {
+		o->hdr_bytes = MCPPROBE_SCR_HDR_BYTES;
+		o->start_tick = 0u;
+		MP_ST(&o->freeze_arm, 0u);
+	}
 	MP_ST(&o->nframes, frames_or_0);
 	MP_ST_REL(&o->sgen, (MP_LD(&o->sgen) | 1u) + 1u); /* even, and a new value */
 }
@@ -249,6 +269,7 @@ int mcpprobe_ovr_script_arm(mcpprobe_ovr *o)
 	MP_ST(&o->idx, 0u);
 	MP_ST(&o->played, 0u);
 	MP_ST(&o->finished, 0u);
+	o->first_tick = 0u;
 	MP_ST_REL(&o->armed, 1u);
 	return 1;
 }
@@ -272,15 +293,22 @@ static void put_frame(uint8_t *p, uint32_t held, uint16_t tx, uint16_t ty, int16
 
 void mcpprobe_ovr_scan(mcpprobe_ovr *o, uint32_t real_held, uint16_t real_tx, uint16_t real_ty, int16_t real_cx, int16_t real_cy)
 {
+	mcpprobe_ovr_scan_at(o, ~(uint64_t)0, real_held, real_tx, real_ty, real_cx, real_cy); /* no tick: a start_tick never holds it back */
+}
+
+void mcpprobe_ovr_scan_at(mcpprobe_ovr *o, uint64_t tick, uint32_t real_held, uint16_t real_tx, uint16_t real_ty, int16_t real_cx,
+                          int16_t real_cy)
+{
 	uint32_t held = real_held;
 	uint16_t tx = real_tx, ty = real_ty;
 	int16_t cx = real_cx, cy = real_cy;
 	int scripted = 0;
 	int off = MP_LD_ACQ(&o->off) == 1u; /* S-R1 */
-	if (!off && MP_LD_ACQ(&o->armed) == 1u) {
+	o->cur_script_idx = 0xFFFFFFFFu;
+	if (!off && MP_LD_ACQ(&o->armed) == 1u && (o->start_tick == 0u || tick >= o->start_tick)) {
 		uint32_t g1 = MP_LD_ACQ(&o->sgen), idx = MP_LD(&o->idx), n = MP_LD(&o->nframes);
 		if ((g1 & 1u) == 0u && idx < n) {
-			const uint8_t *p = o->script + MCPPROBE_SCR_HDR_BYTES + (size_t)idx * MCPPROBE_SCR_FRAME_BYTES;
+			const uint8_t *p = o->script + o->hdr_bytes + (size_t)idx * MCPPROBE_SCR_FRAME_BYTES;
 			uint32_t h = mcpprobe_get_u32(p);
 			uint16_t x = mcpprobe_get_u16(p + 4), y = mcpprobe_get_u16(p + 6);
 			int16_t ax = get_i16(p + 8), ay = get_i16(p + 10);
@@ -292,6 +320,10 @@ void mcpprobe_ovr_scan(mcpprobe_ovr *o, uint32_t real_held, uint16_t real_tx, ui
 				cx = ax;
 				cy = ay;
 				scripted = 1;
+				o->cur_script_idx = idx;
+				if (idx == 0u) {
+					o->first_tick = tick == ~(uint64_t)0 ? 0u : tick;
+				}
 				idx++;
 				MP_ST(&o->idx, idx);
 				MP_ST(&o->played, idx);

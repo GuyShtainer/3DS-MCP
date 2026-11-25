@@ -38,8 +38,8 @@ def test_the_specs_carry_the_plans_names_flags_and_the_gdb_requirement():
     rig = Rig()
     specs, prechecks = tools(rig)
     assert set(specs) == {"n3ds_probe_status", "n3ds_probe_counters", "n3ds_probe_log", "n3ds_probe_frame", "n3ds_probe_hush",
-                          "n3ds_probe_override", "n3ds_probe_override_clear", "n3ds_probe_script", "n3ds_probe_record"}
-    new = ("n3ds_probe_override", "n3ds_probe_override_clear", "n3ds_probe_script", "n3ds_probe_record")
+                          "n3ds_probe_override", "n3ds_probe_override_clear", "n3ds_probe_script", "n3ds_probe_record", "n3ds_probe_ring"}
+    new = ("n3ds_probe_override", "n3ds_probe_override_clear", "n3ds_probe_script", "n3ds_probe_record", "n3ds_probe_ring")
     assert all(not specs[n].needs_gdb and specs[n].required_flags == () for n in new)  # the plan's 5.4 rows (needs_gdb no, no flag)
     for name in ("n3ds_probe_status", "n3ds_probe_counters", "n3ds_probe_log", "n3ds_probe_hush"):
         assert specs[name].required_flags == ("probe_files",)

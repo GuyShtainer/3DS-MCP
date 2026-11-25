@@ -20,10 +20,13 @@ RSP_MAGIC = b"MCPR"
 
 CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET, CMD_IDLE = range(6)  # idle: ABI 1.1 only
 CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD = range(6, 10)  # ABI 1.2 only (K9b)
+CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, CMD_HASH_SCREENS = range(10, 13)  # ABI 1.3 only (K9c)
 CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle", 6: "override", 7: "override_clear",
-             8: "script", 9: "record"}
-MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2}  # the ABI minor a command needs
+             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens"}
+MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2,
+             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3}  # the ABI minor a command needs
 FIELD_OFF, FIELD_BYTES = 0x18, 28  # cmd 6's field block: bytes 0x18-0x33 (0x34-0x3B stay zero)
+RING_MAX_LAST = 4096  # the wire's bound on ``arg`` of cmd 10 and 11
 SCRIPT_MAX_FRAMES, RECORD_MAX_FRAMES = 36000, 36000  # the wire's bound on ``arg`` of cmd 8 and 9
 
 RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN, RESULT_HUSH_SET = range(6)
@@ -43,6 +46,9 @@ ALLOWED_RESULTS = {
     CMD_OVERRIDE_CLEAR: frozenset({RESULT_OK}),
     CMD_SCRIPT: frozenset({RESULT_OK}),
     CMD_RECORD: frozenset({RESULT_OK}),
+    CMD_DUMP_FRAMES: frozenset({RESULT_OK}),
+    CMD_DUMP_TOUCHES: frozenset({RESULT_OK}),
+    CMD_HASH_SCREENS: frozenset({RESULT_OK}),
 }
 
 
@@ -86,8 +92,14 @@ def validate_request(r: Request) -> None:
     elif r.cmd in (CMD_SCRIPT, CMD_RECORD):
         if not 1 <= r.arg <= SCRIPT_MAX_FRAMES:
             raise ValueError(f"{CMD_NAMES[r.cmd]} frames must be 1..{SCRIPT_MAX_FRAMES}")
+    elif r.cmd in (CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES):
+        if not 0 <= r.arg <= RING_MAX_LAST:
+            raise ValueError(f"{CMD_NAMES[r.cmd]} count must be 0..{RING_MAX_LAST}")
+    elif r.cmd == CMD_HASH_SCREENS:
+        if r.arg not in (0, 1):
+            raise ValueError("hash_screens arg is 0 (off) or 1 (on)")
     elif r.arg:
-        raise ValueError("arg is 0 except for hush, idle, script and record")
+        raise ValueError("arg is 0 except for hush, idle, script, record, dump and hash_screens")
     if r.cmd == CMD_OVERRIDE:
         if len(r.fields) != FIELD_BYTES:
             raise ValueError(f"override carries {FIELD_BYTES} field bytes")
@@ -274,6 +286,8 @@ def decode_response(
         raise fail(f"payload_bytes {size} disagrees with the file size")
     payload = data[RESPONSE_HEADER_BYTES:]
     if crc32(payload) != crc:
+        if cmd in (CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES):
+            raise ProbeDecodeError("RING_HASH_MISMATCH", "the ring dump's CRC-32 does not match its bytes")
         raise fail("payload CRC mismatch")
     if result not in ALLOWED_RESULTS[cmd]:
         raise fail(f"result {RESULT_NAMES.get(result, result)} is not a {CMD_NAMES[cmd]} result")
@@ -405,30 +419,47 @@ SCRIPT_MAX_BYTES = SCRIPT_HEADER_BYTES + SCRIPT_FRAME_BYTES * SCRIPT_MAX_FRAMES 
 _FRAME = struct.Struct("<IHHhhI")  # held, touch x, touch y, circle x, circle y, reserved
 
 
-def encode_script(frames: list[tuple[int, int, int, int, int]], *, magic: bytes = SCRIPT_MAGIC) -> bytes:
-    """A script file from ``(held, touch_x, touch_y, circle_x, circle_y)`` per frame (the format of ABI.md)."""
+SCRIPT_HEADER_V2_BYTES = 32  # ABI 1.3: + start_tick u64 at 16, flags u32 at 24 (bit 0 freezes the ring), reserved u32 at 28
+SCRIPT_FLAG_FREEZE = 1
+
+
+def encode_script(
+    frames: list[tuple[int, int, int, int, int]], *, magic: bytes = SCRIPT_MAGIC, start_tick: int | None = None, freeze: bool = False,
+) -> bytes:
+    """A script file from ``(held, touch_x, touch_y, circle_x, circle_y)`` per frame (the format of ABI.md). With ``start_tick``
+    or ``freeze`` it is a version-2 file (ABI 1.3: the tick the script starts on, and whether the ring freezes at its end)."""
     if not 1 <= len(frames) <= SCRIPT_MAX_FRAMES:
         raise ValueError(f"a script has 1..{SCRIPT_MAX_FRAMES} frames")
     body = b"".join(_FRAME.pack(h, tx, ty, cx, cy, 0) for h, tx, ty, cx, cy in frames)
-    return magic + struct.pack("<III", 1, len(frames), crc32(body)) + body
+    if start_tick is None and not freeze:
+        return magic + struct.pack("<III", 1, len(frames), crc32(body)) + body
+    if not 0 <= (start_tick or 0) < 1 << 64:
+        raise ValueError("start_tick out of u64 range")
+    return magic + struct.pack("<IIIQII", 2, len(frames), crc32(body), start_tick or 0, SCRIPT_FLAG_FREEZE if freeze else 0, 0) + body
 
 
 def check_script(data: bytes) -> int:
-    """The frame count of a good script file; ``ValueError`` (the words say why) for a short, long, wrong-magic, wrong-version
-    or bad-CRC file. The same rules the app applies (``mcpprobe_ovr_script_check``), so a bad file never goes to the card."""
+    """The frame count of a good script file (version 1, or version 2 from ABI 1.3); ``ValueError`` (the words say why) for a
+    short, long, wrong-magic, wrong-version, bad-flags or bad-CRC file. The same rules the app applies
+    (``mcpprobe_ovr_script_check``), so a bad file never goes to the card."""
     data = bytes(data)
     if len(data) < SCRIPT_HEADER_BYTES:
         raise ValueError(f"the script file is {len(data)} bytes, shorter than its 16-byte header")
     if data[0:4] != SCRIPT_MAGIC:
         raise ValueError("the script file does not start with MCPS")
     version, frames, crc = struct.unpack_from("<III", data, 4)
-    if version != 1:
-        raise ValueError(f"script version {version}, expected 1")
+    if version not in (1, 2):
+        raise ValueError(f"script version {version}, expected 1 or 2")
+    head = SCRIPT_HEADER_BYTES if version == 1 else SCRIPT_HEADER_V2_BYTES
     if not 1 <= frames <= SCRIPT_MAX_FRAMES:
         raise ValueError(f"the script has {frames} frames, the limit is 1..{SCRIPT_MAX_FRAMES}")
-    if len(data) != SCRIPT_HEADER_BYTES + SCRIPT_FRAME_BYTES * frames:
-        raise ValueError(f"the script file is {len(data)} bytes, {SCRIPT_HEADER_BYTES + SCRIPT_FRAME_BYTES * frames} for {frames} frames")
-    if crc32(data[SCRIPT_HEADER_BYTES:]) != crc:
+    if len(data) != head + SCRIPT_FRAME_BYTES * frames:
+        raise ValueError(f"the script file is {len(data)} bytes, {head + SCRIPT_FRAME_BYTES * frames} for {frames} frames")
+    if version == 2:
+        flags, reserved = struct.unpack_from("<II", data, 24)
+        if flags & ~SCRIPT_FLAG_FREEZE or reserved:
+            raise ValueError("the script header has unknown flags or a nonzero reserved word")
+    if crc32(data[head:]) != crc:
         raise ValueError("the script's CRC-32 does not match its frames")
     return frames
 

@@ -401,6 +401,18 @@ void kit_frame(uint32_t held, uint32_t down) {
 		}
 	}
 	kit_getters_line(now);
+#ifdef THREEDS_MCP_PROBE
+	{   // KIT-PLAN 2.K9c: the frame ring's hooks. Slot 0 hashes the frame counter (it changes every frame), slot 1 is marked GPU-rendered;
+		// a touch is reported back as the app's own mapped point (here: the point itself).
+		touchPosition tp;
+		mcpprobe_frame_hash(0, (const void *)&g_kit_counter, sizeof g_kit_counter);
+		mcpprobe_frame_hash_gpu(1);
+		if ((held & KEY_TOUCH) != 0u) {
+			hidTouchRead(&tp);
+			mcpprobe_touch_mapped((int)tp.px, (int)tp.py);
+		}
+	}
+#endif
 	kit_run(mcp_kit_from_chord(held, down));
 }
 
