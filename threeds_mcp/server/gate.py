@@ -68,6 +68,61 @@ SHIELD_LIMIT_S = 5.0  # default bound of ``GateSession.shielded``: a shield must
 
 
 @dataclass(frozen=True)
+class StepTag:
+    """Names one tool call of a recipe step (Phase 4 PLAN 8). The transcript line of the call carries ``parent_call`` and
+    ``step`` built from it."""
+
+    run_id: str
+    index: int  # 0-based over main then finally
+    step_id: str
+    call: int  # 0-based tool call within the step (pull, mark, advances)
+    final: bool
+    acts: bool  # review 2 B1: the step's kind is A or I (passed to ``absorb``)
+    retry: bool = False  # v6 (review 4 B2): a drops_link link-back try; point 9 calls ``absorb_try``, not ``absorb``
+
+
+class StepToken:
+    """Opaque. One per CONSOLE call, made under the mutex (review m21): ``Gate.run_step`` takes a parent only while the
+    parent's token is the gate's current one, i.e. while the parent's call still holds the mutex."""
+
+    __slots__ = ("serial",)
+    _counter = 0
+
+    def __init__(self) -> None:
+        StepToken._counter += 1
+        self.serial = StepToken._counter
+
+    def __repr__(self) -> str:
+        return f"StepToken({self.serial})"
+
+
+@dataclass(frozen=True)
+class StepOutcome:
+    """What ``Gate.run_step`` returns for one tool call of a step."""
+
+    result: ToolResult  # as recorded (its latch named)
+    call_id: str
+    record_failed: bool  # m20: the step's line could not be written (the gate latched)
+    cancelled: bool  # the step ended with the ``CANCELLED`` reason (a cancel that reached the parent is re-raised, not returned)
+
+
+Observer = Callable[[str, Kind, str], None]  # (tool name, kind, call_id), called at fence pass
+
+
+def step_sent_state(cls: ResultClass, *, acts: bool, played: bool, marked: bool) -> bool:
+    """Review 2 B1, pure: did a step's child call send state? ``(cls in {OK, FAILED, UNKNOWN} and (acts or played or marked))
+    or cls is FAILED``. So an OK ``launch`` (``vRun``) or ``close`` (``k``), which play no input, count; a REFUSED child never
+    does; FAILED means "something was sent" whatever the step's kind. Used by ``absorb``, by the runner's call-kind rule and by
+    the tracker's ``launch`` transition."""
+    if cls is ResultClass.FAILED:
+        return True
+    return cls in (ResultClass.OK, ResultClass.UNKNOWN) and (acts or played or marked)
+
+
+_SEVERITY = {ResultClass.OK: 0, ResultClass.REFUSED: 1, ResultClass.FAILED: 2, ResultClass.UNKNOWN: 3}
+
+
+@dataclass(frozen=True)
 class ServerIdentity:
     """What ``hello`` tells the guard: this process and a short code ``n3ds_status`` also prints."""
 
@@ -114,6 +169,9 @@ class CallInfo:
     session: GateSession | None = None  # set once the console mutex is held (the cancel path reads its flags)
     neutral: str = ""  # how a cancel / deadline / lost guard ended the input: "guard" | "direct" | "failed" | ""
     body_started: bool = False  # the tool's own code ran: a cancel from here on may have left something half done
+    parent_call_id: str = ""  # a recipe step's call: the ``n3ds_recipe_next`` call it ran inside (Phase 4)
+    tag: StepTag | None = None  # a recipe step's call: which step (the transcript line carries it)
+    record_failed: bool = False  # the transcript line of this call could not be written (``_record`` latched)
 
     @classmethod
     def new(cls, console: Console, tool_use_id: str | None = None) -> CallInfo:
@@ -132,6 +190,12 @@ class GateSession:
     A multi-play tool calls ``recheck()`` between plays (checks 5 and 6). All input goes through
     ``play()``, which applies the unreachable/lost rules.
     """
+
+    # Phase 4 (PLAN 5.3). Class-level defaults, so a session built by hand (tests) has them too.
+    step_token: StepToken | None = None  # set by ``Gate._run`` under the mutex for a CONSOLE call; ``run_step`` checks it
+    at_boundary: bool = False  # a recipe parent is between steps (the runner clears it before each step, ``absorb`` sets it)
+    worst_child: ResultClass | None = None  # the worst class a step ended with (UNKNOWN > FAILED > REFUSED > OK)
+    worst_reason: Reason | None = None  # ... and its reason
 
     def __init__(self, gate: Gate, spec: ToolSpec, budget: ToolBudget, call: CallInfo | None = None) -> None:
         self._gate = gate
@@ -224,6 +288,70 @@ class GateSession:
         This is the only way a post-play refusal, deadline or cancel is classed as "nothing sent" again
         (``played`` itself stays sticky). The next play clears it."""
         self.settled, self.settled_reason = True, reason
+
+    def _note_worst(self, cls: ResultClass, reason: Reason | None) -> None:
+        if self.worst_child is None or _SEVERITY[cls] > _SEVERITY[self.worst_child]:
+            self.worst_child, self.worst_reason = cls, reason
+
+    def absorb(self, child: GateSession, result: ToolResult, *, acts: bool) -> None:
+        """Take a step's child call into this (the recipe parent's) classification (PLAN 4 section 5.3 rule 1). Pure
+        bookkeeping, no ``await``, so it is safe in a ``finally``. ``acts`` is the step's kind being A or I.
+
+        * B1 first, for every class: when ``step_sent_state`` holds, ``mark_state_sent()`` (so an OK ``vRun`` / ``k`` marks);
+        * OK or FAILED (the end state is proven): ``played |= child.played``, then ``settle`` (between steps the parent is
+          never ``unsettled``, as two direct calls are not);
+        * REFUSED (nothing sent by it): only ``latch_seen`` is copied, and only for ``LATCH_SET``;
+        * UNKNOWN: ``latched``, ``latch_seen``, ``latch_error`` and ``played`` are copied and ``settled`` is cleared
+          (review 2 m3: the previous step's settle must not stand over an unproven step);
+        * always: ``worst_child`` / ``worst_reason`` (a tie keeps the first), ``at_boundary = True``. The child's
+          ``effect_pending`` never leaks."""
+        cls = result.cls
+        if step_sent_state(cls, acts=acts, played=child.played, marked=child.state_sent):
+            self.mark_state_sent()
+        tag = child.call.tag
+        where = f"step {tag.index}" if tag is not None else "a step"
+        if cls is ResultClass.OK or cls is ResultClass.FAILED:
+            self.played = self.played or child.played
+            self.settle(f"{where} ended {cls.value}")
+        elif cls is ResultClass.REFUSED:
+            if result.reason is Reason.LATCH_SET and child.latch_seen is not None:
+                self.latch_seen = child.latch_seen
+        else:
+            self._copy_unknown_latch(child)
+            self.played = self.played or child.played
+        self._note_worst(cls, result.reason)
+        self.at_boundary = True
+
+    def _copy_unknown_latch(self, child: GateSession) -> None:
+        self.latched = self.latched or child.latched
+        self.latch_seen = child.latch_seen or self.latch_seen
+        self.latch_error = child.latch_error or self.latch_error
+        self.settled = False
+
+    def absorb_try(self, child: GateSession, result: ToolResult) -> None:
+        """A link-back try of a ``drops_link`` step (v6, review 4 B2; PLAN 5.2.2): the child is a retry inside the step's
+        window, so only what must never be lost is copied. On UNKNOWN: ``latched``, ``latch_seen`` and ``latch_error``, and
+        ``settled`` is cleared. On a REFUSED ``LATCH_SET``: ``latch_seen``. Never ``mark_state_sent``, never ``worst_child``,
+        never ``settle`` (a try does not make the parent FAILED by itself), and ``played`` is not copied (a try plays no
+        input). No ``await``."""
+        if result.cls is ResultClass.UNKNOWN:
+            self._copy_unknown_latch(child)
+        elif result.cls is ResultClass.REFUSED and result.reason is Reason.LATCH_SET and child.latch_seen is not None:
+            self.latch_seen = child.latch_seen
+        self.at_boundary = True
+
+    def absorb_class(self, cls: ResultClass, reason: Reason, *, acts: bool) -> None:
+        """``absorb``'s class rules (PLAN 5.3 rule 1) for a class the runner derived itself, with no child (v6, review 4 B2):
+        the tries ended and the step has its one class. ``played`` is not copied (the tries played no input). An UNKNOWN
+        raises ``worst_child`` and, by rule 3, is latched in ``_classified`` even when no try returned UNKNOWN. No ``await``."""
+        if step_sent_state(cls, acts=acts, played=False, marked=False):
+            self.mark_state_sent()
+        if cls is ResultClass.OK or cls is ResultClass.FAILED:
+            self.settle(f"a step ended {cls.value}")
+        elif cls is ResultClass.UNKNOWN:
+            self.settled = False
+        self._note_worst(cls, reason)
+        self.at_boundary = True
 
     @property
     def unsettled(self) -> bool:
@@ -358,6 +486,10 @@ class Gate:
         self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
+        self._current_token: StepToken | None = None  # the token of the CONSOLE call that holds the mutex now (run_step)
+        self._observers: list[Observer] = []
+        self.observer_faults = 0  # observers that raised; a taint source for the runner (fail closed)
+        self._validate: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]] | None = None
         self.owed_arm_bits: dict[str, int] = {}  # console id -> link-armed bits a killed server left owing a DISARM (R1.13; LaunchArming loads them)
         self.recovered_catches: list[str] = []  # the latch texts written at start from stale catch records (for the status line)
         self.recover_catch_records()
@@ -466,6 +598,125 @@ class Gate:
             if counted:
                 self.in_flight -= 1
 
+    # ---- observers and the step entry (Phase 4, lane K7-2a) --------------------------------
+    def add_observer(self, fn: Observer) -> Callable[[], None]:
+        """Register ``fn(tool name, kind, call_id)``: ``Gate.run`` calls it right after ``call.fenced = True``, at entry,
+        before the lock and the mutex, for every CONSOLE and SAFETY call (also one refused later at the lock or ``BUSY``).
+        A step of ``run_step`` is not an agent call and is never announced. Returns the remover (idempotent).
+
+        An observer must not raise; one that does is logged, counted in ``observer_faults`` (the runner reads that count as a
+        taint: fail closed) and never turns the call into a crash. The remaining observers still run."""
+        self._observers.append(fn)
+
+        def remove() -> None:
+            try:
+                self._observers.remove(fn)
+            except ValueError:
+                pass
+
+        return remove
+
+    def _notify_observers(self, spec: ToolSpec, call: CallInfo) -> None:
+        for fn in tuple(self._observers):
+            try:
+                fn(spec.name, spec.kind, call.call_id)
+            except Exception:  # noqa: BLE001 - an observer must never break a call; the fault is counted for the runner
+                self.observer_faults += 1
+                LOG.exception("gate observer raised")
+
+    def bind_validator(self, fn: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]]) -> None:
+        """Bind the SDK argument check (``Registry.validate_args``) ``run_step`` uses. Wiring calls it once."""
+        self._validate = fn
+
+    async def run_step(self, parent: GateSession, spec: ToolSpec, args: Mapping[str, Any], *, tag: StepTag) -> StepOutcome:
+        """Run one tool call of a recipe step inside the parent's call (PLAN 4 section 5.2).
+
+        The parent must hold the mutex now (``parent.step_token is`` the gate's current token), else ``RuntimeError`` (a
+        programming error: the runner's own call ends FAILED ``INTERNAL`` or worse). The step passes registration (step 1),
+        the SDK's argument check (``bind_validator``) and then the same ``_guarded`` -> ``_classified`` path as a top-level
+        call: checks 5 and 6 for this step's budget, ``precheck``, ``check_gdb`` when ``needs_gdb``, the body under its own
+        deadline, every exit classified as today, the unconfirmed-halt rule. The fence (step 2) is not consumed again and the
+        machine lock and mutex are the parent's. A SAFETY step takes ``checks=False``. Nothing is retried or re-routed.
+
+        One transcript line per call (``parent_call`` and ``step`` added). A cancel is caught as ``Gate.run`` catches it
+        (``_record_cancelled``, shielded and bounded) and re-raised. In every case the parent absorbs the step last, in a
+        ``finally`` (``absorb`` has no ``await``, so a pending cancel cannot cut it off); a ``tag.retry`` step goes through
+        ``absorb_try`` instead (PLAN 5.2.2)."""
+        if parent.step_token is None or parent.step_token is not self._current_token or not self._mutex.locked():
+            raise RuntimeError("run_step: the parent call does not hold the console mutex now")
+        if spec.kind is Kind.LOCAL:
+            raise TypeError(f"{spec.name} is a local tool; it is not a step")
+        self._lock.touch()
+        call = CallInfo.new(self.console)
+        call.parent_call_id = parent.call.call_id
+        call.tag = tag
+        child = GateSession(self, spec, ToolBudget(0.0, 0.0), call)
+        validated: dict[str, Any] = dict(args)
+        result: ToolResult | None = None
+        try:
+            try:
+                early, validated = self._admit_step(spec, args, child)
+                result = early if early is not None else await self._run_child(child, spec, validated)
+            except anyio.get_cancelled_exc_class():
+                if call.fenced:  # SR-1: a step that was admitted leaves one line, whatever its end
+                    result = await self._record_cancelled(spec, validated, call)
+                raise
+            if result.cls is ResultClass.OK:
+                self.link.healthy(spec.name)
+            result = await self._record(spec, validated, result, call)
+        finally:
+            self._lock.touch()
+            self._absorb_step(parent, child, result, call, tag)
+        return StepOutcome(result, call.call_id, call.record_failed, result.reason is Reason.CANCELLED)
+
+    def _admit_step(
+        self, spec: ToolSpec, args: Mapping[str, Any], child: GateSession
+    ) -> tuple[ToolResult | None, dict[str, Any]]:
+        """Step 1 and the SDK's argument check for a step. ``(REFUSED, args)``: nothing was sent. ``(None, validated)``: the
+        step is admitted (its budget is on ``child``) and from here owes the transcript one line."""
+        plain = dict(args)
+        if spec.name not in self._registered():
+            return self._finish(refused(Reason.NOT_REGISTERED, self._not_registered_text(spec.name))), plain
+        validate = self._validate
+        if validate is None:
+            return self._finish(refused(Reason.INTERNAL, "no argument validator is bound (fail closed)")), plain
+        try:
+            validated = validate(spec, args)
+            budget = spec.budget_for(validated)
+        except ValueError as exc:
+            return self._finish(refused(Reason.BAD_ARGUMENT, str(exc))), plain
+        except Exception as exc:  # noqa: BLE001 - a validator that crashes refuses, it never lets the step through
+            LOG.exception("step argument check raised")
+            return self._finish(refused(Reason.INTERNAL, f"argument check raised {type(exc).__name__}")), plain
+        child.budget = budget
+        child.call.session = child
+        child.call.fenced = True  # the fence was the parent's; from here the step owes the transcript one line
+        return None, validated
+
+    async def _run_child(self, child: GateSession, spec: ToolSpec, validated: dict[str, Any]) -> ToolResult:
+        async def body(session: GateSession) -> ToolResult:
+            return await spec.fn(session, **validated)
+
+        return await self._guarded(child, body, validated, checks=spec.kind is Kind.CONSOLE)
+
+    def _absorb_step(
+        self, parent: GateSession, child: GateSession, result: ToolResult | None, call: CallInfo, tag: StepTag
+    ) -> None:
+        """Point 9: take the step into the parent, whatever its end. A step whose line could not be written, or that ended
+        with no result at all (an unexpected failure of this code), is absorbed as UNKNOWN (fail closed, m20)."""
+        if result is None or call.record_failed:
+            reason = (result.reason if result is not None else None) or Reason.INTERNAL
+            text = "the step's transcript line could not be written" if call.record_failed else "the step ended without a result"
+            if not child.latched:
+                child.latched = call.record_failed  # ``_record`` latched outside the session
+            effective = ToolResult(ResultClass.UNKNOWN, reason, text, {}, result.latch if result is not None else None)
+        else:
+            effective = result
+        if tag.retry:
+            parent.absorb_try(child, effective)
+        else:
+            parent.absorb(child, effective, acts=tag.acts)
+
     def _not_registered_text(self, name: str) -> str:
         """The step 1 refusal text: the tool name, plus the hook's hint when it has one. A hook that raises adds nothing."""
         if self._not_registered_hint is None:
@@ -494,6 +745,7 @@ class Gate:
         if not verdict.allowed:
             return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
         call.fenced = True
+        self._notify_observers(spec, call)
         if spec.kind is Kind.SAFETY:
             call.session = GateSession(self, spec, budget, call)
             return await self._guarded(call.session, body, args, checks=False)
@@ -513,7 +765,12 @@ class Gate:
                 except ValueError as exc:
                     return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
                 call.session = GateSession(self, spec, budget, call)
-                return await self._guarded(call.session, body, args, checks=True)
+                token = call.session.step_token = self._current_token = StepToken()  # PLAN 4 5.2 point 1 (review m21)
+                try:
+                    return await self._guarded(call.session, body, args, checks=True)
+                finally:
+                    if self._current_token is token:
+                        self._current_token = None  # cleared before the mutex is released
             finally:
                 self._lock.touch()
 
@@ -545,6 +802,33 @@ class Gate:
         return f"{session.spec.name}: {detail}"
 
     async def _classified(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
+        """``_classify`` plus PLAN 4 5.3 rule 3, for every exit: a call is never better than its worst step. For a session
+        with no children (every call but a recipe parent's) it is a no-op."""
+        result = await self._classify(session, body, args, checks=checks)
+        if session.worst_child is None:
+            return result
+        raised = self._raise_to_worst(session, result)
+        if raised.cls is ResultClass.UNKNOWN and not session.latched and session.spec.kind is Kind.CONSOLE:
+            await self._ensure_latched(session, f"{session.spec.name}: {raised.reason.value if raised.reason else 'UNKNOWN'} (a step ended UNKNOWN)")
+            raised = self._finish(self._unknown(session, raised.reason or Reason.INTERNAL, raised.text), session)
+        return raised
+
+    def _raise_to_worst(self, session: GateSession, result: ToolResult) -> ToolResult:
+        """An UNKNOWN child makes any exit UNKNOWN with that child's reason; a FAILED child makes an OK or REFUSED exit FAILED
+        (a REFUSED keeps its own reason, an OK takes the child's). A pure function of the two classes: it latches nothing, the
+        caller does (``_classify`` before its returned-UNKNOWN latch check; ``_classified`` for the other exits)."""
+        worst, reason = session.worst_child, session.worst_reason
+        if worst is ResultClass.UNKNOWN and result.cls is not ResultClass.UNKNOWN:
+            text = f"a step of this call ended UNKNOWN; this call's own end was {result.cls.value}"
+            return self._finish(self._unknown(session, reason or result.reason or Reason.INTERNAL, text), session)
+        if worst is ResultClass.FAILED and result.cls in (ResultClass.OK, ResultClass.REFUSED):
+            text = "a step of this call ended FAILED"
+            if result.text:
+                text = f"{result.text}; {text}"
+            return self._finish(ToolResult(ResultClass.FAILED, result.reason or reason, text, result.data, result.latch), session)
+        return result
+
+    async def _classify(self, session: GateSession, body: Body, args: Mapping[str, Any], *, checks: bool) -> ToolResult:
         spec = session.spec
         try:
             with anyio.fail_after(session.budget.deadline_s) as scope:
@@ -601,6 +885,7 @@ class Gate:
             # The body returned while its marker's effect is still unsettled (the transport clears the mark only at a
             # verdict): no result can be believed, not even an OK. UNKNOWN + latch, never weaker.
             return await self._pending_unknown(session, session.effect_reason, f"the tool returned {result.cls.value} while an effect was pending")
+        result = self._raise_to_worst(session, result)  # PLAN 4 5.3 rule 3 (m3): BEFORE the latch check below, so a raised UNKNOWN latches
         if result.cls is ResultClass.UNKNOWN and spec.kind is Kind.CONSOLE:
             await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}")  # UNKNOWN means latched
         if result.cls is ResultClass.REFUSED and session.state_sent:  # "nothing was sent" is false: same reason, FAILED
@@ -880,6 +1165,16 @@ class Gate:
 
     def _finish(self, result: ToolResult, session: GateSession | None = None) -> ToolResult:
         """Name the latch first on every non-OK result when it is set."""
+        if (
+            session is not None
+            and session.worst_child is ResultClass.UNKNOWN
+            and result.cls is ResultClass.UNKNOWN
+            and not session.latched
+            and self.memory_latch is None
+        ):
+            # PLAN 4 5.3 rule 3: a parent whose step ended UNKNOWN never answers UNKNOWN unlatched. ``_classified`` and
+            # ``_record_cancelled`` latch before they get here; reaching this line is a gate bug, so it is logged loudly.
+            LOG.error("%s: an UNKNOWN exit of a call with an UNKNOWN step is not latched", session.spec.name)
         if result.cls is ResultClass.OK or result.latch is not None:
             return result
         latch = (session.latch_seen if session else None) or self.memory_latch or self.peek_latch()
@@ -887,7 +1182,7 @@ class Gate:
             return result
         return ToolResult(result.cls, result.reason, result.text, result.data, latch)
 
-    async def _record_cancelled(self, spec: ToolSpec, args: Mapping[str, Any], call: CallInfo) -> None:
+    async def _record_cancelled(self, spec: ToolSpec, args: Mapping[str, Any], call: CallInfo) -> ToolResult:
         """SR-1: the transcript line of a call that was cancelled after it passed the fence. The write is shielded and
         bounded; one that cannot be written latches. The class says what may have happened:
 
@@ -896,10 +1191,18 @@ class Gate:
         * input that had settled, and nothing else under way: FAILED ``cancelled`` (the console state is known);
         * a state change sent (``mark_state_sent``) and no effect mark out: FAILED ``cancelled`` (the end state was
           proven; a marked call is UNKNOWN with the mark's reason, through ``_cancelled``'s latch);
+        * a recipe parent (``at_boundary``) with nothing latched and no state sent in this call: REFUSED ``cancelled``
+          (PLAN 4 5.3 rule 2: "cancelled between steps; no step of this call changed state"), never "may be half done";
         * any other cancel while the tool's code ran (a transfer or a read cut off midway): UNKNOWN. Strict for a read,
           but a cancelled body cannot prove what it left behind, so it fails closed.
+
+        Returns the result it recorded (``run_step`` hands it to ``absorb``).
         """
         session = call.session
+        if session is not None and session.worst_child is ResultClass.UNKNOWN and not session.latched:
+            # a recipe parent whose step ended UNKNOWN is UNKNOWN and latched, whatever else is true (rule 3)
+            with anyio.CancelScope(shield=True):
+                await self._ensure_latched(session, f"{spec.name}: cancelled after a step ended UNKNOWN")
         if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
             result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
         elif session.latched or session.unsettled or session.effect_pending is not None:
@@ -913,6 +1216,8 @@ class Gate:
             result = self._finish(failed(Reason.CANCELLED, "cancelled after a state change; the end state was proven"), session)
         elif session.played:
             result = self._finish(failed(Reason.CANCELLED, "cancelled; nothing was left half done"), session)
+        elif session.at_boundary:
+            result = self._finish(refused(Reason.CANCELLED, "cancelled between steps; no step of this call changed state"), session)
         elif session.debugger_arm_sent and not call.body_started:  # check 7's ARM was answered OK, then the cancel came
             result = self._finish(failed(Reason.CANCELLED, "cancelled after the link's ARM turned the debugger on; it is on now"), session)
         else:
@@ -921,7 +1226,7 @@ class Gate:
                 await self._ensure_latched(session, f"{spec.name}: {text}")
             result = self._finish(self._unknown(session, Reason.CANCELLED, text), session)
         with anyio.CancelScope(shield=True):
-            await self._record(spec, args, result, call, bounded=True)
+            return await self._record(spec, args, result, call, bounded=True)
 
     def _unknown_cancel(self, session: GateSession) -> ToolResult:
         if session.effect_pending is not None:
@@ -953,6 +1258,12 @@ class Gate:
         }
         if call.neutral:
             entry["neutral"] = call.neutral
+        if call.tag is not None:  # a recipe step's call: which parent call and which step (PLAN 4 5.2 point 7)
+            entry["parent_call"] = call.parent_call_id
+            entry["step"] = {
+                "run": call.tag.run_id, "index": call.tag.index, "id": call.tag.step_id,
+                "call": call.tag.call, "final": call.tag.final,
+            }  # fmt: skip
         artifacts = _artifacts(result)
         if artifacts:
             entry["artifacts"] = artifacts
@@ -970,6 +1281,7 @@ class Gate:
         except RecordError as exc:
             reason = f"transcript write failed: {exc}"
             LOG.error("%s (%s)", reason, spec.name)
+            call.record_failed = True
             await self._latch_outside_session(reason)
             return ToolResult(result.cls, result.reason, result.text, result.data, result.latch or reason)
         except Exception as exc:  # noqa: BLE001 - a transcript fault must never turn a finished call into an exception

@@ -20,7 +20,9 @@ from typing import Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.tools.base import Tool
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from pydantic import ValidationError
 
 from threeds_mcp import __version__
 from threeds_mcp.server.facade import CalibrationFacade
@@ -84,6 +86,7 @@ class Registry:
         self._calibration = calibration
         self._selection = selection if selection is not None else resolve_tools()
         self._specs: dict[str, ToolSpec] = {}
+        self._sdk_tools: dict[str, tuple[ToolSpec, Tool]] = {}  # validate_args / parameters: one SDK tool per spec
 
     @property
     def selection(self) -> ToolSelection:
@@ -167,6 +170,49 @@ class Registry:
         tool.__doc__ = spec.description or spec.fn.__doc__
         tool.__signature__ = signature.replace(parameters=parameters, return_annotation=inspect.Signature.empty)  # type: ignore[attr-defined]
         return tool
+
+    def _sdk_tool(self, spec: ToolSpec) -> Tool:
+        """The SDK's own ``Tool`` for ``spec``, built the way ``build_mcp`` registers it (``MCPServer.add_tool`` ->
+        ``Tool.from_function`` over ``self._callable(spec)``), so its argument model is the very one a stdio call is
+        validated by. Cached per spec (building the model is not free)."""
+        cached = self._sdk_tools.get(spec.name)
+        if cached is not None and cached[0] is spec:
+            return cached[1]
+        tool = Tool.from_function(
+            self._callable(spec),
+            name=spec.name,
+            description=spec.description or spec.fn.__doc__,
+            annotations=ToolAnnotations(read_only_hint=spec.is_read_only),
+            structured_output=False,
+        )
+        self._sdk_tools[spec.name] = (spec, tool)
+        return tool
+
+    def validate_args(self, spec: ToolSpec, args: Mapping[str, Any]) -> dict[str, Any]:
+        """The SDK's argument check for ``spec`` (PLAN 4 5.2 point 3, review 2 m4), without calling the tool.
+
+        Exactly the SDK's path in ``mcp==2.3.0``: ``Tool.from_function(self._callable(spec), ...)`` (which skips the context
+        parameter ``find_context_parameter`` finds), then ``tool.fn_metadata.validate_arguments(args)`` (``pre_parse_json``,
+        ``arg_model.model_validate``, ``model_dump_one_level``). Returns the arguments as the tool's body would receive them
+        (JSON strings parsed, defaults filled, the context parameter absent). Raises ``ValueError`` naming the argument(s)
+        that failed. The SDK's model sets no ``extra``, so a key the signature lacks is **dropped silently**, as it is on a
+        stdio call: ``parameters`` is how a planner finds such a key."""
+        tool = self._sdk_tool(spec)
+        try:
+            return tool.fn_metadata.validate_arguments(dict(args))
+        except ValidationError as exc:
+            problems = "; ".join(
+                f"argument {'.'.join(str(part) for part in err['loc']) or '?'!r}: {err['msg']}" for err in exc.errors(include_url=False)
+            )
+            raise ValueError(f"{spec.name}: {problems}") from exc
+
+    def parameters(self, spec: ToolSpec) -> frozenset[str]:
+        """The names of the wrapped signature's parameters, the context parameter skipped (review 2 m4): the keys a call of
+        ``spec`` may carry. Read from the SDK tool's own view of the callable, so it cannot drift from ``validate_args``."""
+        tool = self._sdk_tool(spec)
+        names = set(inspect.signature(self._callable(spec)).parameters)
+        names.discard(tool.context_kwarg or "")
+        return frozenset(names)
 
     def build_mcp(self) -> MCPServer:
         """Build the SDK server with the active tools."""
