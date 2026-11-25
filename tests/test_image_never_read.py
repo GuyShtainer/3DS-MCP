@@ -31,7 +31,8 @@ def rig(monkeypatch, tmp_path):
 
 def refused_untouched(text: str, rig: Rig) -> None:
     assert text.startswith("REFUSED path_policy"), text
-    assert rig.world.fs_calls == [], rig.world.fs_calls  # no packet reached the console
+    assert rig.world.fs_calls == [], rig.world.fs_calls  # no file op reached the console
+    assert rig.world.links == 0  # and no link was made: no connect, no grant list
 
 
 async def test_get_of_an_image_under_dumps_is_refused(rig):
@@ -51,6 +52,13 @@ async def test_crash_get_of_an_image_name_is_refused(rig):
     refused_untouched(await rig.text("n3ds_crash_get", name="x.nds"), rig)
     assert FIX in await rig.text("n3ds_crash_get", name="x.nds")
     assert rig.world.fs_calls == []
+
+
+async def test_crash_get_refuses_a_trailing_dot_alias(rig):
+    """N2: ``x.nds.`` is an alias of ``x.nds`` on FAT; it is refused before any link or file op."""
+    text = await rig.text("n3ds_crash_get", name="x.nds.")
+    assert text.startswith("REFUSED bad_argument"), text
+    assert rig.world.fs_calls == [] and rig.world.links == 0
 
 
 async def test_a_plain_dump_under_dumps_still_reads(rig):

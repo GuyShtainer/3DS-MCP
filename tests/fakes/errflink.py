@@ -62,6 +62,7 @@ class World:
         self.boot_count = 7
         self.press_reboots = False  # errdisp.c reboots the console by itself on the key
         self.ranges: list[tuple[int, int]] = []
+        self.links = 0  # links the factory made (KP0: an image refusal makes none)
         self.fs_calls: list[str] = []  # every file op that reached the console (KP0: an image is refused with none)
 
 
@@ -154,7 +155,7 @@ class Rig:
         table = RouteTable(lambda: det(caps=0x1FFF & ~(1 << CAP_GRANTS)), lambda: 0.0)
         table.refresh()
         target = link.LinkTarget("127.0.0.1", b"k" * 32, 1)
-        self.runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=lambda t: FakeLink(self.world, self.clock))
+        self.runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=self._make_link)
         self.run_folder = run_folder
         info = RunInfo(str(run_folder), "t", "2026-11-24T00:00:00Z") if run_folder else None
         stub = SimpleNamespace(run=SimpleNamespace(current=lambda: info, record=lambda event: None), clock=self.clock)
@@ -175,6 +176,10 @@ class Rig:
             return PlayOutcome(ok=True)
 
         monkeypatch.setattr(self.rig.guard, "play", play)
+
+    def _make_link(self, target: Any) -> FakeLink:
+        self.world.links += 1
+        return FakeLink(self.world, self.clock)
 
     async def text(self, tool: str, **kw: Any) -> str:
         return await self.rig.text(tool, **kw)

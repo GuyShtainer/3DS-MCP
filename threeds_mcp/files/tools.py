@@ -63,6 +63,14 @@ IMAGE_FIX = "a game image or package never leaves the console"
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
 
 
+def image_refusal(path: str) -> ToolResult | None:
+    """KP0: REFUSED ``path_policy`` for a game image or package name, checked before any route, connect or grant read (the
+    check needs nothing from the console). ``read_refusal`` keeps the same rule as the backstop inside the link call."""
+    if is_image_path(f"sdmc:{console_folder(path)}"):
+        return refused(Reason.PATH_POLICY, IMAGE_FIX)
+    return None
+
+
 def _preview(data: bytes) -> dict[str, str]:
     try:
         return {"preview": data[: PREVIEW_CHARS * 4].decode("utf-8")[:PREVIEW_CHARS]}
@@ -236,6 +244,8 @@ def build_link_file_tools(
 
     async def n3ds_hash(session: GateSession, path: str) -> ToolResult:
         """SHA-256 and size of an SD file, computed by the console (link only; any readable path)."""
+        if (barred := image_refusal(path)) is not None:
+            return barred
         target = link_files.path(path)
         decision = await runner.decide("n3ds_hash", link_only=True)
 
@@ -280,7 +290,7 @@ def build_link_file_tools(
         kept in the run folder when a run is open. decode=true reads the Luma dump into registers, the fault, the process and
         up to 8 candidate frames (PC, LR and stack words that fall in the app's functions), with file and line when the app's
         ELF is known; without a manifest or ELF it still gives the registers and says why there are no symbols."""
-        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name:
+        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name or name.endswith("."):  # N2: x.nds. is an alias of x.nds
             return refused(Reason.BAD_ARGUMENT, "dir is arm11 or arm9 and name is a plain file name from n3ds_crash_list")
         target = f"/luma/dumps/{dir}/{name}"
         if is_image_path(f"sdmc:{target}"):  # KP0: the name pattern takes x.nds; an image is never read, whatever its folder
@@ -593,6 +603,8 @@ def build_file_tools(
     async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
         scope is the same read list plus /luma/dumps (not the console's wider reach)."""
+        if (barred := image_refusal(path)) is not None:
+            return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
             return await _link_exists(session, path, road)
         await session.require_gdb()  # the stock route needs the debugger (vFile); the link route does not
@@ -610,6 +622,8 @@ def build_file_tools(
         if (offset is None) != (length is None):
             return refused(Reason.BAD_ARGUMENT, "give offset and length together, or neither")
         ranged = offset is not None
+        if (barred := image_refusal(path)) is not None:  # KP0: before the route, so no link is made for an image name
+            return barred
         if ranged and (not isinstance(offset, int) or not isinstance(length, int) or isinstance(offset, bool) or isinstance(length, bool)
                        or offset < 0 or not 1 <= length <= LINK_CAP_BYTES):
             return refused(Reason.BAD_ARGUMENT, f"offset must be 0 or more and length 1 to {LINK_CAP_BYTES} (one read)")
@@ -695,6 +709,8 @@ def build_file_tools(
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
         """List an SD directory: over ftpd on the stock route (works only while ftpd is the running app), or through the link
         (read list plus /luma/dumps)."""
+        if (barred := image_refusal(path)) is not None:
+            return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
             return await _link_ls(session, path, road)
         await session.require_gdb()
