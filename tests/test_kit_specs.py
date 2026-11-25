@@ -97,11 +97,12 @@ async def published_arguments(registry: Registry) -> dict[str, set[str]]:
 
 def test_the_parser_reads_the_plans_table():
     rows = plan_rows()
-    # rev3 added six rows (K19's four, K20's two), all in group `all`, each taking console
-    assert len(rows) == 40 and len({r.tool for r in rows}) == 40
+    # rev3 added six rows (K19's four, K20's two), all in group `all`, each taking console;
+    # the port added five (K21, K9c, K22, K23, K24), all in `all`, two taking console
+    assert len(rows) == 45 and len({r.tool for r in rows}) == 45
     counts = {g: sum(r.group == g for r in rows) for g in ("default", "all", "core")}
-    assert counts == {"default": 5, "all": 31, "core": 4}
-    assert sum(r.console for r in rows) == 34
+    assert counts == {"default": 5, "all": 36, "core": 4}
+    assert sum(r.console for r in rows) == 36
     by = {r.tool: r for r in rows}
     assert by["n3ds_break"].requires_flag == "gdb_break" and by["n3ds_break"].needs_gdb
     assert by["n3ds_catch_end"].requires_flag is None and by["n3ds_catch_attach"].requires_flag == "gdb_attach"
