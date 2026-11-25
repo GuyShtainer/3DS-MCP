@@ -181,6 +181,11 @@ class Reason(str, Enum):
     MEM_NOT_WRITABLE = "mem_not_writable"  # REFUSED: writes and watchpoints go only in rw- Private or Continuous mappings
     MEM_NO_SAVE_COPY = "mem_no_save_copy"  # REFUSED: a write effect needs the save and extdata copies of this run first (R15, B3)
     EFFECTS_CLASH = "effects_clash"  # REFUSED: another effect is live on this title (R15's clash list)
+    # K24: the record as a video. MAC_BUSY is shared with K13 and MULTI-CONSOLE (whichever lands first; the other reuses it).
+    MAC_BUSY = "mac_busy"  # REFUSED: another heavy job holds the Mac (heavy.lock); the holder is named
+    DISK_LOW = "disk_low"  # REFUSED: the Mac has too little free space for the video
+    VIDEO_TOO_BIG = "video_too_big"  # FAILED: the encode grew past its size bound and was stopped
+    RECORD_OPEN = "record_open"  # REFUSED: that record is still being written (no manifest.json yet)
 
 
 @dataclass(frozen=True)

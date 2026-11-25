@@ -89,6 +89,11 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         frozenset({R}),
     ),
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
+    # K24
+    Reason.MAC_BUSY: ("Another heavy job holds the Mac (the holder is named); ask again when it ends.", frozenset({R})),
+    Reason.DISK_LOW: ("The Mac has too little free space for the video; free some, then ask again.", frozenset({R})),
+    Reason.VIDEO_TOO_BIG: ("The encode grew past its size bound and was stopped; try a lower fps or one screen.", frozenset({F})),
+    Reason.RECORD_OPEN: ("That record is still being written; wait for n3ds_record to finish, then ask again.", frozenset({R})),
 }
 
 
