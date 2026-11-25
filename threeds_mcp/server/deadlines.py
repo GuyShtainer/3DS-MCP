@@ -23,6 +23,26 @@ SAVE_COPY_MAX_DEADLINE_S = 1800.0  # a copy that would run longer is REFUSED up 
 SAVE_COPY_PER_FILE_S = 10.0  # stat, open and close round trips of one file
 LOCK_IDLE_RELEASE_S = 30 * 60.0  # the machine-wide lock auto-releases after this idle time
 
+# The gate's three bounds live here since K7-1 (gate.py imports them back under the same names).
+CLEANUP_TIMEOUT_S = 3.0
+ABORT_ACK_S = 0.5  # an abort the guard does not acknowledge within this is treated as not delivered (SR-2)
+RECORD_BOUND_S = 1.0  # the transcript line of an interrupted call must be written within this, else the server latches
+
+# Recipe pricing (PLAN 10 v4-v6): a step's worst case is its calls' deadlines + the step's overrun + this overhead.
+RECIPE_RECORD_BOUND_S = 1.0
+RECIPE_HOST_S = 1.0
+RECIPE_STEP_OVERHEAD_S = 0.5 + 2 * CLEANUP_TIMEOUT_S + RECIPE_RECORD_BOUND_S + RECIPE_HOST_S + 1.0  # 9.5
+RECIPE_STEP_MAX_S = 1800.0
+RECIPE_FINALLY_MAX_S = 180.0
+RECIPE_BOUNDARY_MARGIN_S = 10.0  # v5: one segment is one step (or one timed window); the margin is per boundary
+RECIPE_RUN_MAX_S = 3600.0  # the default max_run_s
+RECIPE_RUN_MAX_CAP_S = 10800.0
+ASK_HUMAN_TIMEOUT_MAX_S = 120.0
+ASK_HUMAN_TIMEOUT_DEFAULT_S = 120.0
+ASK_HUMAN_REPLY_MARGIN_S = 10.0
+DROPS_LINK_WAIT_S = 120.0
+DROPS_LINK_TRY_EVERY_S = 5.0
+
 
 @dataclass(frozen=True)
 class ToolBudget:
