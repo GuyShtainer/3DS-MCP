@@ -312,6 +312,8 @@ FORMS = {
     "quote": lambda c: "> " + c,
     "backtick": lambda c: "`" + c + "`",
     "table": lambda c: "| " + c + " |",
+    "bullet_tick": lambda c: "- `" + c + "`",
+    "numbered": lambda c: "1. " + c,
 }
 
 
@@ -352,8 +354,13 @@ def test_s2_a_clean_message_a_listed_constant_and_an_own_id_pass(repo):
     assert rc == 0 and "OK (message)" in out, out
 
 
-def test_s2_git_comment_lines_are_not_the_message(repo):
+def test_n7_a_hash_line_from_dash_m_is_checked(repo):
     rc, out = run_message(repo, f"fix: x\n# Please enter the commit message. {ADDR8}\n")
+    assert rc == 1 and "R14b h" in out, out
+
+
+def test_n7_the_scissors_line_ends_the_message(repo):
+    rc, out = run_message(repo, f"fix: x\n# ------------------------ >8 ------------------------\n{ADDR8}\n")
     assert rc == 0, out
 
 
@@ -400,7 +407,7 @@ def test_n1_a_content_allow_line_does_not_excuse(repo, mode, tag, text):
 
 # ---- N2: a snake-case or letter-glued title id is still a title id ----
 @pytest.mark.parametrize("mode", FILE_MODES)
-@pytest.mark.parametrize("glue", ["TID_", "tid", "my_", "x"])
+@pytest.mark.parametrize("glue", ["TID_", "tid", "my_", "x", "titleid", "appid", "pid"])
 def test_n2_glued_forms_of_a_foreign_id_fail(repo, mode, glue):
     put(repo, "docs/notes.md", f"const {glue}{FOREIGN} = 1\n")
     commit(repo)

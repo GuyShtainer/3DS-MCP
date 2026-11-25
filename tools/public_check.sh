@@ -124,7 +124,7 @@ scan_nums() {
 # character, upper-cased, a leading 0x dropped when STRIP0X is 1) is not a line of KNOWN-FILE. Hits are never printed, only their loc.
 scan_tok() {
   local pat=$1 scope=$2 respect=$3 known=$4 strip=$5
-  grep -anoiE -e "$pat" "$T/text" 2>/dev/null | sed -E 's/^([0-9]+):([^0-9A-Fa-f]|[Tt][Ii][Dd])?/\1:/' | tr 'a-z' 'A-Z' \
+  grep -anoiE -e "$pat" "$T/text" 2>/dev/null | sed -E 's/^([0-9]+):([^0-9A-Fa-f]|[Ii][Dd])?/\1:/' | tr 'a-z' 'A-Z' \
     | awk -F: -v kf="$known" -v strip="$strip" 'BEGIN { while ((getline l < kf) > 0) k[l] = 1 }
         { t = substr($0, length($1) + 2); if (strip && t ~ /^0X/) t = substr(t, 3); if (!(t in k)) print $1 }' | sort -un >"$T/nums"
   scan_nums "$scope" "$respect"
@@ -154,7 +154,7 @@ ip_token_checks() {
     { printf "%d\n", NR >> E }' >"$T/fakeids"
   [ -s "$T/fakeerr" ] && report "IP (R14b j): tools/r14_fake_ids.txt has a line that is not 'fake <id>', 'public <id> <source>' or a comment (line $(head -n 1 "$T/fakeerr"))"
   cat "$T/own" >>"$T/fakeids"
-  out=$(scan_tok '(^|[^0-9A-Fa-f]|tid)(0x)?0004(0000|0002|000e|008c)[0-9a-f]{8}' '' 0 "$T/fakeids" 1 | sort -u)
+  out=$(scan_tok '(^|[^0-9A-Fa-f]|id)(0x)?0004(0000|0002|000e|008c)[0-9a-f]{8}' '' 0 "$T/fakeids" 1 | sort -u)
   [ -n "$out" ] && report "IP (R14b j): a title-id token not in tools/own_title_ids.txt or tools/r14_fake_ids.txt at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
   # (k) a code-list or patch URL (nothing excuses it)
   out=$(scan -iE '(https?|ftp)://[^[:space:]]*(cheat|codes?list|gateshark|actionreplay|patch(es)?db|romhack)' '' 0 | sort -u)
@@ -164,7 +164,7 @@ ip_token_checks() {
 # --message FILE (the commit-msg hook): only the message's (h), (j) and (k) token checks, against the index's lists
 if [ "$mode" = message ]; then
   [ -r "$msgfile" ] || { echo "public_check: cannot read $msgfile" >&2; exit 2; }
-  grep -v '^#' "$msgfile" | sed 's/\r$//' >"$T/text"
+  awk '/^# -+ >8 -+[[:space:]]*$/ { exit } { print }' "$msgfile" | sed 's/\r$//' >"$T/text"
   awk '{ printf "(message)\tmessage:%d\t0\n", NR }' "$T/text" >"$T/meta"
   git show :tools/own_title_ids.txt 2>/dev/null | sed -n 's/^[[:space:]]*\([0-9A-Fa-f]\{16\}\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p' | tr 'a-f' 'A-F' >"$T/own"
   ip_token_checks
@@ -417,7 +417,7 @@ case "$mode" in
 esac | sed -n 's/^[[:space:]]*\([0-9A-Fa-f]\{16\}\)\([^0-9A-Fa-f].*\)\{0,1\}$/\1/p' | tr 'a-f' 'A-F' >"$T/own"
 own_has() { grep -qxF -e "$(printf '%s' "$1" | tr 'a-f' 'A-F')" "$T/own"; }
 # (a) a code line (Luma's cheat format) anywhere outside tests/fixtures/codes/
-out=$(scan -E '^[[:space:]]*([-*+>|]|`)*[[:space:]]*[0-9A-Fa-f]{8} [0-9A-Fa-f]{8}[[:space:]]*(`|[|])*[[:space:]]*$' '' 2 '^tests/fixtures/codes/' | sort -u)
+out=$(scan -E '^([[:space:]]|[-*+>|`]|[0-9]+[.)])*[0-9A-Fa-f]{8} [0-9A-Fa-f]{8}([[:space:]]|[`|])*$' '' 2 '^tests/fixtures/codes/' | sort -u)
 [ -n "$out" ] && report "game data (R14 a): a code line (XXXXXXXX YYYYYYYY shape) outside tests/fixtures/codes/ at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
 # (e) a run of 256+ hex digits on one line (a pasted dump), outside our own vectors (a path excuse; any other blob needs its own "content" line)
 echo 'rosalina-mcp/host/policy_vectors.txt' >"$T/e_paths"
