@@ -1,4 +1,5 @@
-"""The read tools of a catch run (KIT-PLAN 2.K6-1): ``n3ds_regs``, ``n3ds_threads``, ``n3ds_backtrace``, ``n3ds_memmap``, ``n3ds_var``.
+"""The read tools of a catch run (KIT-PLAN 2.K6-1): ``n3ds_regs``, ``n3ds_threads``, ``n3ds_backtrace``, ``n3ds_memmap``, ``n3ds_var``,
+and K22's ``n3ds_wait_for_global`` (port amendment A5), which polls the same global read.
 
 All group ``all``, console tools behind gate step 7, no flag. They reuse K1's session: its stop registers, interrupt-and-read,
 stack read (R2.2) and unwinder. Nothing here writes: the only packets are ``m``, ``g``, ``Hg``, ``qfThreadInfo`` and
@@ -8,23 +9,32 @@ stack read (R2.2) and unwinder. Nothing here writes: the only packets are ``m``,
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+import anyio
+
 from threeds_mcp.gdb.catch import STACK_READ_MAX, CatchSession
 from threeds_mcp.gdb.debugview import DebugSource, DebugView
-from threeds_mcp.gdb.rsp import RspError
+from threeds_mcp.gdb.rsp import RspError, RspReplyError
 from threeds_mcp.gdb.tools import safe_lines
 from threeds_mcp.gdb.unwind import unwind
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok
+from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 VAR_MAX = 4096
 INT_SIZES = (1, 2, 4, 8)
 _REG_ORDER = [*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"]
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
+WAIT_OPS = ("eq", "ne", "ge", "le", "changed")
+WAIT_TIMEOUT_MAX_S = 120.0
+WAIT_POLL_MS_MIN, WAIT_POLL_MS_MAX = 50, 60_000
+HALT_FLOOR_FIRST_S = 0.6  # N4: 10 x the 60 ms bound on one halt, until a halt has been measured
+HALT_FLOOR_NEXT_S = 0.4
+HALT_SHARE = 10  # the gap is at least this many times the largest halt seen: at most about 10 % of the time halted
 READ_REASONS = frozenset({Reason.NOT_CAUGHT, Reason.CATCH_FENCE, Reason.CATCH_STOPPED, Reason.GDB_UNAVAILABLE})
 
 
@@ -77,8 +87,36 @@ def _tid(thread_id: str) -> int:
     return int(thread_id.split(".")[1], 16)
 
 
-def build_inspect_tools(client: Any, debug: DebugSource | None, calibration: Any) -> list[ToolSpec]:
-    """The five read tools, bound to ``client`` (a ``GdbClient``), the ELF source and the calibration (``gdb_read_running``)."""
+async def resolve_global(debug: DebugSource | None, live: CatchSession, name: str) -> Any:
+    """The ELF symbol of the global ``name`` of the caught app, else REFUSED ``elf_mismatch`` / ``not_a_global``."""
+    if debug is None:
+        raise Refused(Reason.ELF_MISMATCH, "this server has no ELF source")
+    view = await debug.view(live.name)
+    if name in view.symbols.ambiguous:
+        raise Refused(Reason.NOT_A_GLOBAL, f"{name!r} is ambiguous in the ELF")
+    symbol = view.symbols.symbols.get(name)
+    if symbol is None:
+        raise Refused(Reason.NOT_A_GLOBAL, f"{name!r} is not a symbol of the ELF")
+    if not is_global(symbol):
+        raise Refused(Reason.NOT_A_GLOBAL, f"{name!r} is not a .data or .bss variable (it is {symbol.kind} in {symbol.section})")
+    return symbol
+
+
+def wait_met(op: str, now: int, want: int, first: int) -> bool:
+    """Whether the read ``now`` meets ``op`` against ``want`` (``changed``: differs from the first read ``first``)."""
+    return {"eq": now == want, "ne": now != want, "ge": now >= want, "le": now <= want, "changed": now != first}[op]
+
+
+def build_inspect_tools(
+    client: Any,
+    debug: DebugSource | None,
+    calibration: Any,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+) -> list[ToolSpec]:
+    """The six read tools, bound to ``client`` (a ``GdbClient``), the ELF source and the calibration (``gdb_read_running``).
+    ``clock`` and ``sleep`` are the wait tool's time (tests give it a fake one)."""
 
     def budget(_args: Mapping[str, Any]) -> ToolBudget:
         return ToolBudget.of(4 * calibration.param("rsp_timeout_s") + calibration.param("halt_budget_s"))
@@ -176,16 +214,7 @@ def build_inspect_tools(client: Any, debug: DebugSource | None, calibration: Any
         live = live_session(client)
         if offset < 0 or length < 0 or length > VAR_MAX:
             raise Refused(Reason.BAD_ARGUMENT, f"offset 0 or more; length 0 to {VAR_MAX}")
-        if debug is None:
-            raise Refused(Reason.ELF_MISMATCH, "this server has no ELF source")
-        view = await debug.view(live.name)
-        if name in view.symbols.ambiguous:
-            raise Refused(Reason.NOT_A_GLOBAL, f"{name!r} is ambiguous in the ELF")
-        symbol = view.symbols.symbols.get(name)
-        if symbol is None:
-            raise Refused(Reason.NOT_A_GLOBAL, f"{name!r} is not a symbol of the ELF")
-        if not is_global(symbol):
-            raise Refused(Reason.NOT_A_GLOBAL, f"{name!r} is not a .data or .bss variable (it is {symbol.kind} in {symbol.section})")
+        symbol = await resolve_global(debug, live, name)
         want = length or min(symbol.size - offset, VAR_MAX)
         if symbol.size < 1 or want < 1 or offset + want > symbol.size:
             raise Refused(Reason.CATCH_FENCE, f"{offset}+{want} is past {name!r} ({symbol.size} bytes)")
@@ -206,6 +235,118 @@ def build_inspect_tools(client: Any, debug: DebugSource | None, calibration: Any
 
         return await guarded(run())
 
+    def wait_budget(args: Mapping[str, Any]) -> ToolBudget:
+        raw = args.get("timeout_s", 30)
+        valid = isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 < raw <= WAIT_TIMEOUT_MAX_S
+        timeout = float(raw) if valid else WAIT_TIMEOUT_MAX_S
+        return ToolBudget.of(timeout + 4 * calibration.param("rsp_timeout_s") + calibration.param("halt_budget_s"))
+
+    async def n3ds_wait_for_global(
+        session: GateSession, symbol: str, value: int, timeout_s: float = 30, op: str = "eq", poll_ms: int = 250
+    ) -> ToolResult:
+        """Wait until a global (a .data or .bss integer of 1, 2, 4 or 8 bytes, by its ELF name) of the caught app meets op against
+        value (op eq, ne, ge, le, or changed from the first read, value then ignored; ge and le compare the raw unsigned value); timeout_s 1 to 120. Reads like n3ds_var and
+        never writes: while running when gdb_read_running is on, else by interrupt (the app halts for each read: the gap between
+        reads is at least 600 ms, then at least 10 times the longest halt seen, and the halted ms are reported). It holds the
+        console for the whole wait, so input must come from a script armed before. FAILED wait_timeout names the last value read."""
+        if op not in WAIT_OPS:
+            raise Refused(Reason.BAD_ARGUMENT, f"op is one of {', '.join(WAIT_OPS)}")
+        if isinstance(timeout_s, bool) or not 1 <= timeout_s <= WAIT_TIMEOUT_MAX_S:
+            raise Refused(Reason.BAD_ARGUMENT, f"timeout_s is 1 to {WAIT_TIMEOUT_MAX_S:g}")
+        if isinstance(poll_ms, bool) or not WAIT_POLL_MS_MIN <= poll_ms <= WAIT_POLL_MS_MAX:
+            raise Refused(Reason.BAD_ARGUMENT, f"poll_ms is {WAIT_POLL_MS_MIN} to {WAIT_POLL_MS_MAX}")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise Refused(Reason.BAD_ARGUMENT, "value is an integer")
+        live = live_session(client)
+        if live.state == "stopped":
+            raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped, so no global can change: continue it first")
+        sym = await resolve_global(debug, live, symbol)
+        if sym.size not in INT_SIZES:
+            raise Refused(Reason.BAD_ARGUMENT, f"{symbol!r} is {sym.size} bytes; a wait reads 1, 2, 4 or 8: use n3ds_var for the rest")
+        bits = sym.size * 8
+        if op in ("ge", "le") and value < 0:
+            raise Refused(Reason.BAD_ARGUMENT, "ge and le compare the raw unsigned value: give a value of 0 or more")
+        if op != "changed" and not -(1 << (bits - 1)) <= value < (1 << bits):
+            raise Refused(Reason.BAD_ARGUMENT, f"value does not fit {sym.size} byte(s)")
+        want = value & ((1 << bits) - 1)  # the read is the raw little-endian integer; a negative value is its two's complement
+
+        def stopped_midwait(last: int, polls: int) -> ToolResult:
+            """S4: a poll has sent bytes and the app then stopped on its own (a fault or break): FAILED, never REFUSED."""
+            if polls == 0:
+                raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped, so no global can change: continue it first")
+            return failed(Reason.CATCH_STOPPED, f"the caught app stopped during the wait (last read {last} after {polls} poll(s))",
+                          last_value=last, polls=polls)
+
+        async def answer_loss(live: CatchSession, last: int, polls: int) -> ToolResult:
+            """S2: R1.4 (c) as ``report_loss`` answers it, never a fresh latch and no byte on the ended session."""
+            ended = live.ended
+            assert ended is not None  # noqa: S101
+            if not ended.why.startswith("lost"):
+                raise Refused(Reason.NOT_CAUGHT, f"the catch ended during the wait ({ended.why})")
+            if ended.result == "":  # the resume proof is still running: give it the RSP timeout, then answer as latched
+                with anyio.move_on_after(calibration.param("rsp_timeout_s")):
+                    while ended.result == "":
+                        await anyio.sleep(0.02)
+            if ended.result == "failed":
+                return failed(Reason.CATCH_LOST, f"{ended.why} (the app was proven to run; last read {last} after {polls} poll(s))",
+                              last_value=last, polls=polls)
+            raise Unknown(ended.reason or Reason.CATCH_LOST, f"the catch was lost during the wait: {ended.why}")
+
+        async def run() -> ToolResult:
+            start = clock()
+            deadline = start + timeout_s
+            polls = 0
+            first = last = 0
+            halted: list[float] = []  # one entry per poll made by interrupt
+            by_interrupt = not calibration.flag("gdb_read_running")
+            while True:
+                if live.ended is not None:  # S2: a lost session is answered as K1's report_loss does, before any byte
+                    return await answer_loss(live, last, polls)
+                if live.state != "running":
+                    return stopped_midwait(last, polls)
+                began = clock()
+                try:
+                    if by_interrupt:
+                        data = await live.read(sym.value, sym.size)
+                        halted.append(clock() - began)
+                    else:
+                        data = await live.read_running(sym.value, sym.size)
+                except RspReplyError:  # S1: an E, short or non-hex reply; the transport is fine, so FAILED gdb_unavailable and the catch stays
+                    raise
+                except (RspError, OSError) as exc:  # the socket dropped under the send: the catch's own loss path, never a fresh latch
+                    await live.lose(f"transport: {exc}")
+                    raise Unknown(Reason.CATCH_LOST, f"the link to the caught app was lost during the wait: {exc}") from exc
+                except Refused as exc:
+                    if exc.reason is Reason.CATCH_STOPPED:  # S4: bytes went out, the app stopped on its own: FAILED, state known
+                        return stopped_midwait(last, polls)
+                    raise
+                last = int.from_bytes(data, "little")
+                polls += 1
+                if polls == 1:
+                    first = last
+                elapsed = clock() - start
+                report = {"polls": polls, "elapsed_s": round(elapsed, 3), "read_mode": "interrupt" if by_interrupt else "running"}
+                if by_interrupt:
+                    total, longest = sum(halted), max(halted)
+                    report |= {
+                        "halted_ms_total": round(total * 1000, 1),
+                        "halted_ms_max": round(longest * 1000, 1),
+                        "halted_share": round(total / elapsed, 3) if elapsed > 0 else 1.0,
+                    }
+                note = "; read by interrupt: frame time disturbed" if by_interrupt else ""
+                if wait_met(op, last, want, first):
+                    return ok(f"{symbol} = {last} ({op} {value}) after {polls} poll(s){note}", value=last, **report)
+                left = deadline - clock()
+                if left <= 0:
+                    return failed(Reason.WAIT_TIMEOUT, f"{symbol} never reached the value ({op} {value}); last read {last} after {polls} poll(s){note}",
+                                  last_value=last, **report)
+                gap = poll_ms / 1000.0
+                if by_interrupt:  # N4: the gap before poll 2 is never under 600 ms; after, 10 times the longest halt, at least 400 ms
+                    gap = max(gap, HALT_SHARE * max(halted), HALT_FLOOR_FIRST_S if polls == 1 else HALT_FLOOR_NEXT_S)
+                await sleep(min(gap, left))
+
+        return await guarded(run())
+
     kind = Kind.CONSOLE
     return [
         ToolSpec("n3ds_regs", n3ds_regs, kind, n3ds_regs.__doc__ or "", budget, needs_gdb=True, reasons=READ_REASONS),
@@ -214,6 +355,8 @@ def build_inspect_tools(client: Any, debug: DebugSource | None, calibration: Any
         ToolSpec("n3ds_memmap", n3ds_memmap, kind, n3ds_memmap.__doc__ or "", budget, needs_gdb=True, reasons=READ_REASONS),
         ToolSpec("n3ds_var", n3ds_var, kind, n3ds_var.__doc__ or "", budget, needs_gdb=True,
                  reasons=READ_REASONS | {Reason.NOT_A_GLOBAL, Reason.ELF_MISMATCH, Reason.BAD_ARGUMENT}),
+        ToolSpec("n3ds_wait_for_global", n3ds_wait_for_global, kind, n3ds_wait_for_global.__doc__ or "", wait_budget, needs_gdb=True,
+                 reasons=READ_REASONS | {Reason.NOT_A_GLOBAL, Reason.ELF_MISMATCH, Reason.BAD_ARGUMENT, Reason.WAIT_TIMEOUT, Reason.CATCH_LOST}),
     ]  # fmt: skip
 
 

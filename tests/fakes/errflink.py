@@ -5,13 +5,14 @@ few files and a REBOOT. Nothing here opens a socket."""
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from tests.fakes.screens import make_screen_rig
 from tests.link.test_routing import SCALE, det  # noqa: F401
-from threeds_mcp.files.tools import LinkFiles, build_link_file_tools
+from threeds_mcp.files.tools import LinkFiles, build_file_tools, build_link_file_tools
 from threeds_mcp.link import client as link
 from threeds_mcp.link.detect import CAP_GRANTS
 from threeds_mcp.screens.image import Pixels, Region
@@ -61,6 +62,8 @@ class World:
         self.boot_count = 7
         self.press_reboots = False  # errdisp.c reboots the console by itself on the key
         self.ranges: list[tuple[int, int]] = []
+        self.links = 0  # links the factory made (KP0: an image refusal makes none)
+        self.fs_calls: list[str] = []  # every file op that reached the console (KP0: an image is refused with none)
 
 
 class FakeClient:
@@ -108,12 +111,25 @@ class FakeFsOps:
         self.world = lk.world
 
     def stat(self, path: str, budget_s: float | None = None) -> link.Settled:
+        self.world.fs_calls.append(f"stat {path}")
         if path in self.world.files:
             return link.Settled(link.ResultKind.OK, "ok", "console_reply",
                                 value=SimpleNamespace(size=len(self.world.files[path]), is_dir=False, mtime=0, name=path))
         return link._failed("not_found", "read_only", path)
 
+    def hash(self, path: str, budget_s: float | None = None) -> link.Settled:
+        self.world.fs_calls.append(f"hash {path}")
+        if path in self.world.files:
+            data = self.world.files[path]
+            return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=(hashlib.sha256(data).hexdigest(), len(data)))
+        return link._failed("not_found", "read_only", path)
+
+    def list(self, path: str, budget_s: float | None = None) -> link.Settled:
+        self.world.fs_calls.append(f"list {path}")
+        return link._failed("not_found", "read_only", path)
+
     def get(self, path: str, cap: int, budget_s: float | None = None) -> link.Settled:
+        self.world.fs_calls.append(f"get {path}")
         if path in self.world.files:
             if len(self.world.files[path]) > cap:  # as FsOps.get does
                 return link._failed("too_big", "console_reply", f"{path} is {len(self.world.files[path])} bytes; one read is at most {cap}")
@@ -121,6 +137,7 @@ class FakeFsOps:
         return link._failed("not_found", "read_only", path)
 
     def read_range(self, path: str, offset: int, length: int) -> link.Settled:
+        self.world.fs_calls.append(f"range {path}")
         if path in self.world.files:
             self.world.ranges.append((offset, length))
             return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=self.world.files[path][offset : offset + length])
@@ -129,7 +146,7 @@ class FakeFsOps:
 
 class Rig:
     def __init__(self, monkeypatch: Any, directory: Path, *, crash_symbols: Any = None, with_template: bool = True,
-                 run_folder: Path | None = None) -> None:
+                 run_folder: Path | None = None, with_file_tools: bool = False) -> None:
         self.world, self.clock = World(), FakeClock()
         self.templates = directory / "templates"
         if with_template:
@@ -138,13 +155,16 @@ class Rig:
         table = RouteTable(lambda: det(caps=0x1FFF & ~(1 << CAP_GRANTS)), lambda: 0.0)
         table.refresh()
         target = link.LinkTarget("127.0.0.1", b"k" * 32, 1)
-        self.runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=lambda t: FakeLink(self.world, self.clock))
+        self.runner = LinkRunner(table, GrantView(), link_target=lambda: target, link_factory=self._make_link)
         self.run_folder = run_folder
         info = RunInfo(str(run_folder), "t", "2026-11-24T00:00:00Z") if run_folder else None
-        stub = SimpleNamespace(run=SimpleNamespace(current=lambda: info), clock=self.clock)
+        stub = SimpleNamespace(run=SimpleNamespace(current=lambda: info, record=lambda event: None), clock=self.clock)
         self.link_files = LinkFiles(self.runner)
         specs = build_link_file_tools(self.link_files, stub, crash_symbols=crash_symbols, cache_dir=lambda: directory / "symcache",
                                       templates_dir=lambda: self.templates)
+        self.console = stub  # a test may set .gdb on it (a live catch)
+        if with_file_tools:  # n3ds_get, n3ds_exists, n3ds_ls: the link route never touches the stock SdFiles
+            specs = specs + build_file_tools(stub, SimpleNamespace(), link_files=self.link_files)  # type: ignore[arg-type]
         self.rig = make_screen_rig(directory, extra_specs=specs)
 
         async def play(script: Any) -> Any:
@@ -156,6 +176,10 @@ class Rig:
             return PlayOutcome(ok=True)
 
         monkeypatch.setattr(self.rig.guard, "play", play)
+
+    def _make_link(self, target: Any) -> FakeLink:
+        self.world.links += 1
+        return FakeLink(self.world, self.clock)
 
     async def text(self, tool: str, **kw: Any) -> str:
         return await self.rig.text(tool, **kw)

@@ -29,7 +29,7 @@ from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
-from threeds_mcp.files.paths import basename, is_under, key
+from threeds_mcp.files.paths import basename, is_image_path, is_under, key
 from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
@@ -59,7 +59,16 @@ LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vF
 LINK_PUT_CAP_BYTES = 1024 * 1024  # one link put, until the H2 rows measure the block-write rate (M6b review S5)
 DUMPS_DIR = "sdmc:/luma/dumps"  # the link route also reads Luma's crash dumps (main loop's ruling on the M6b read scope)
 CRASH_DIRS = ("/luma/dumps/arm11", "/luma/dumps/arm9")
+IMAGE_FIX = "a game image or package never leaves the console"
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
+
+
+def image_refusal(path: str) -> ToolResult | None:
+    """KP0: REFUSED ``path_policy`` for a game image or package name, checked before any route, connect or grant read (the
+    check needs nothing from the console). ``read_refusal`` keeps the same rule as the backstop inside the link call."""
+    if is_image_path(f"sdmc:{console_folder(path)}"):
+        return refused(Reason.PATH_POLICY, IMAGE_FIX)
+    return None
 
 
 def _preview(data: bytes) -> dict[str, str]:
@@ -144,6 +153,8 @@ class LinkFiles:
         """None when the link may read ``path``, else REFUSED ``path_policy`` (nothing is sent). The scope is the Mac's Policy read
         list (``kind``: stat, read or list) plus ``/luma/dumps``, never the console's wider wall (so not ``/luma/mcp/grants.txt``)."""
         canon = f"sdmc:{path}"
+        if is_image_path(canon):  # KP0: first, before the /luma/dumps and errdisp.txt exceptions; no grant or exception reopens it
+            return link._refused("path_policy", IMAGE_FIX)
         policy_ok = {"stat": self.policy.can_stat, "read": self.policy.can_read, "list": self.policy.can_list}[kind](canon)
         dumps = is_under(key(canon), key(DUMPS_DIR))
         if wall_allows("read", path) and (policy_ok or dumps or (kind in ("stat", "read") and path.casefold() == errfcheck.ERRDISP_PATH)):
@@ -233,6 +244,8 @@ def build_link_file_tools(
 
     async def n3ds_hash(session: GateSession, path: str) -> ToolResult:
         """SHA-256 and size of an SD file, computed by the console (link only; any readable path)."""
+        if (barred := image_refusal(path)) is not None:
+            return barred
         target = link_files.path(path)
         decision = await runner.decide("n3ds_hash", link_only=True)
 
@@ -277,9 +290,11 @@ def build_link_file_tools(
         kept in the run folder when a run is open. decode=true reads the Luma dump into registers, the fault, the process and
         up to 8 candidate frames (PC, LR and stack words that fall in the app's functions), with file and line when the app's
         ELF is known; without a manifest or ELF it still gives the registers and says why there are no symbols."""
-        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name:
+        if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name or name.endswith("."):  # N2: x.nds. is an alias of x.nds
             return refused(Reason.BAD_ARGUMENT, "dir is arm11 or arm9 and name is a plain file name from n3ds_crash_list")
         target = f"/luma/dumps/{dir}/{name}"
+        if is_image_path(f"sdmc:{target}"):  # KP0: the name pattern takes x.nds; an image is never read, whatever its folder
+            return refused(Reason.PATH_POLICY, IMAGE_FIX)
         decision = await runner.decide("n3ds_crash_get", link_only=True)
         got: dict[str, Any] = {}
 
@@ -340,9 +355,11 @@ def build_link_file_tools(
 
     async def n3ds_errf_check(session: GateSession) -> ToolResult:
         """Look at the top screen for Rosalina's error screen (an "An error occurred" fatal err:f that the debugger never sees)
-        and recover. No screen: OK "no error screen". With the screen: press A when input is armed (up to 5 s for the log
+        and recover. A live catch refuses it first (REFUSED catch_live or catch_stopped, before any press). No screen: OK "no error screen". With the screen: press A when input is armed (up to 5 s for the log
         to grow), force a reboot, then read /luma/errdisp.txt and say what it holds; the shot or the file is kept in the run
         folder. Needs the saved template errdisp-top (saved once at the first hardware sitting)."""
+        if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7 / X12: the press reboots the console under a live catch
+            return held
         try:
             template = TemplateStore(templates_dir() if templates_dir else state_dir() / "templates").load(errfcheck.TEMPLATE_NAME)
         except TemplateError as exc:
@@ -586,6 +603,8 @@ def build_file_tools(
     async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
         scope is the same read list plus /luma/dumps (not the console's wider reach)."""
+        if (barred := image_refusal(path)) is not None:
+            return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
             return await _link_exists(session, path, road)
         await session.require_gdb()  # the stock route needs the debugger (vFile); the link route does not
@@ -603,6 +622,8 @@ def build_file_tools(
         if (offset is None) != (length is None):
             return refused(Reason.BAD_ARGUMENT, "give offset and length together, or neither")
         ranged = offset is not None
+        if (barred := image_refusal(path)) is not None:  # KP0: before the route, so no link is made for an image name
+            return barred
         if ranged and (not isinstance(offset, int) or not isinstance(length, int) or isinstance(offset, bool) or isinstance(length, bool)
                        or offset < 0 or not 1 <= length <= LINK_CAP_BYTES):
             return refused(Reason.BAD_ARGUMENT, f"offset must be 0 or more and length 1 to {LINK_CAP_BYTES} (one read)")
@@ -688,6 +709,8 @@ def build_file_tools(
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
         """List an SD directory: over ftpd on the stock route (works only while ftpd is the running app), or through the link
         (read list plus /luma/dumps)."""
+        if (barred := image_refusal(path)) is not None:
+            return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
             return await _link_ls(session, path, road)
         await session.require_gdb()
