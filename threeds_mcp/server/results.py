@@ -181,6 +181,9 @@ class Reason(str, Enum):
     MEM_NOT_WRITABLE = "mem_not_writable"  # REFUSED: writes and watchpoints go only in rw- Private or Continuous mappings
     MEM_NO_SAVE_COPY = "mem_no_save_copy"  # REFUSED: a write effect needs the save and extdata copies of this run first (R15, B3)
     EFFECTS_CLASH = "effects_clash"  # REFUSED: another effect is live on this title (R15's clash list)
+    # K12: reset to a known state (kit_absent is K10's word too; whichever lane lands first adds it, the other keeps one).
+    KIT_ABSENT = "kit_absent"  # REFUSED: the kit app is not installed with a reviewed hash (a reset profile's save part before K10)
+    RESET_PART_FAILED = "reset_part_failed"  # FAILED: a part of n3ds_reset_to failed; the others are listed with their results
 
 
 @dataclass(frozen=True)

@@ -81,6 +81,7 @@ from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFa
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
+from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
@@ -389,8 +390,43 @@ def build_wiring(
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]
+    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view)))  # K12
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView) -> ResetDeps:
+    """K12: ``n3ds_reset_to`` calls the tools already built (each keeps its own gate rules); the kit's save part is None until K10."""
+    import anyio  # noqa: PLC0415
+
+    from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
+
+    fn = {spec.name: spec.fn for spec in specs}
+
+    async def is_running(app: str) -> bool:
+        name = client.resolve_target(app).process_name
+        return any(p.name == name for p in await client.processes())
+
+    async def wait_job(job_id: str) -> tuple[str, str]:
+        while (job := jobs.get(job_id or None)) is not None and (snap := job.snapshot())["state"] == "running":
+            await anyio.sleep(JOB_POLL_S)
+        if job is None:
+            return "unknown", "the folder copy is not in this server's list"
+        return snap["state"], str(snap["message"] or "")
+
+    return ResetDeps(
+        catch_held=lambda: catch_guard(client), is_running=is_running,
+        reboot=lambda session, force: fn["n3ds_reboot"](session, force),
+        install=lambda session, path, app: fn["n3ds_title_install"](session, path, app),
+        tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),
+        wait_job=wait_job,
+        ls=lambda session, path: fn["n3ds_ls"](session, path),
+        rm=lambda session, path, recursive: fn["n3ds_rm"](session, path, recursive),
+        launch=lambda session, app, catch: fn["n3ds_launch"](session, app, catch),
+        time_offset=lambda session, app, ms: fn["n3ds_probe_override"](session, app, {"time_offset_ms": ms}),
+        granted=lambda: grants.folders, save=None,  # K10 sets save; until then the save part is REFUSED kit_absent
+        profiles_dir=lambda: config_dir() / "profiles", state_dir=state_dir,
+    )  # fmt: skip
 
 
 def _shot_noise(console: Any) -> float | None:
