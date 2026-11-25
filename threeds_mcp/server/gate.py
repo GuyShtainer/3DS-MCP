@@ -151,19 +151,37 @@ class GateSession:
         self.latch_seen: str | None = None
         self.latch_error = ""  # why the durable latch could not be written (the in-memory latch holds)
         self.effect_pending: str | None = None  # PLAN 3.4/7.1: an effect may be under way that this call cannot undo
+        self.effect_reason: Reason = Reason.PROBE_MARKER_UNSURE  # the reason every marked exit answers with (A1 6.8)
+        self.state_sent = False  # sticky: a state-changing send went out; with no mark, a late REFUSED is FAILED (A1 6.8)
         self._scope: anyio.CancelScope | None = None  # the deadline scope of the body (``time_left_s``)
 
-    def mark_effect_pending(self, text: str) -> None:
+    def mark_effect_pending(self, text: str, reason: Reason = Reason.PROBE_MARKER_UNSURE) -> None:
         """Mark that something was sent whose effect this call can no longer take back (the probe's commit marker, from
         its open packet on). While the mark is set the call can only end UNKNOWN + latch: a deadline, an unexpected error, a
-        GDB failure, a refusal, a cancel, or a body that returns any result. ``text`` says what may be under way. A plain
-        attribute write, so a worker thread may call it (``put_new``'s ``on_sent``). Nothing here sends input, and no exit
-        of a marked call goes through ``_stop_input``."""
+        GDB failure, a refusal, a cancel, or a body that returns any result. ``text`` says what may be under way.
+
+        ``reason`` is the reason every marked exit answers with (AMENDMENT-1 6.8, review 2 B1); the default keeps the
+        probe's ``PROBE_MARKER_UNSURE``. Marking again replaces text and reason (a call may re-mark, never clear, as its
+        step changes). A plain pair of attribute writes, so a worker thread may call it (``put_new``'s ``on_sent``): the
+        reason is written first, because ``effect_pending`` is what the loop thread tests. Nothing here sends input, and
+        no exit of a marked call goes through ``_stop_input``."""
+        self.effect_reason = reason
         self.effect_pending = text or "an effect may be under way"
 
     def clear_effect_pending(self) -> None:
-        """Clear the mark: the transport reached its verdict (what happened is known). A cancel never calls this."""
+        """Clear the mark: the transport reached its verdict (what happened is known). A cancel never calls this.
+        ``state_sent`` stays (it is sticky for the call)."""
         self.effect_pending = None
+
+    def mark_state_sent(self) -> None:
+        """Record that a state-changing send is about to go out (or went out): the console state may differ from the one
+        the call started with. Sticky, never cleared in the call; a plain attribute write, so a worker thread may call it.
+
+        While it is set and no effect mark is out, the gate answers FAILED instead of REFUSED for a ``Refused`` a helper
+        raises or a body returns ("nothing was sent" is no longer true), and a cancel is FAILED ``CANCELLED`` (the caller
+        guarantees the end state was proven: with no mark out, the last send's verdict is in). ``_deadline`` stays FAILED
+        ``DEADLINE``. A mark always wins over this flag (UNKNOWN + latch), and so does a played, unsettled input."""
+        self.state_sent = True
 
     def time_left_s(self) -> float:
         """Seconds left of this call's deadline (``fail_after`` scope's deadline minus now); the tool's whole budget
@@ -550,20 +568,22 @@ class Gate:
                 result = await body(session)
         except Refused as exc:
             if session.effect_pending is not None:  # a marker is out: whatever refused, its effect is not known
-                return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"{exc.reason.value}: {exc.text}")
+                return await self._pending_unknown(session, session.effect_reason, f"{exc.reason.value}: {exc.text}")
             if session.unsettled:  # a packet already went out in this call: the state is not "nothing sent"
                 if exc.reason is Reason.LATCH_SET:
                     self._invalidate_context()  # someone else holds the latch; keep their reason
                 else:
                     await self._ensure_latched(session, f"{spec.name}: {exc.reason.value} after a play")
                 return self._finish(self._unknown(session, exc.reason, f"{exc.text} (after a play was sent)"), session)
+            if session.state_sent:  # a state change went out and nothing is pending: the state is known, it is not "nothing sent"
+                return self._finish(failed(exc.reason, f"{exc.text} (after a state change was sent)"), session)
             return self._finish(refused(exc.reason, exc.text), session)
         except Unknown as exc:
             await self._ensure_latched(session, exc.text or exc.reason.value)
             return self._finish(self._unknown(session, exc.reason, exc.text), session)
         except Failed as exc:
             if session.effect_pending is not None:
-                return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"{exc.reason.value}: {exc.text}")
+                return await self._pending_unknown(session, session.effect_reason, f"{exc.reason.value}: {exc.text}")
             if session.unsettled:
                 await self._ensure_latched(session, f"{spec.name}: {exc.reason.value} after a play")
                 return self._finish(self._unknown(session, exc.reason, f"{exc.text} (after a play was sent)"), session)
@@ -580,9 +600,12 @@ class Gate:
         if session.effect_pending is not None and spec.kind is Kind.CONSOLE:
             # The body returned while its marker's effect is still unsettled (the transport clears the mark only at a
             # verdict): no result can be believed, not even an OK. UNKNOWN + latch, never weaker.
-            return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"the tool returned {result.cls.value} while an effect was pending")
+            return await self._pending_unknown(session, session.effect_reason, f"the tool returned {result.cls.value} while an effect was pending")
         if result.cls is ResultClass.UNKNOWN and spec.kind is Kind.CONSOLE:
             await self._ensure_latched(session, f"{spec.name}: {result.text or 'UNKNOWN'}")  # UNKNOWN means latched
+        if result.cls is ResultClass.REFUSED and session.state_sent:  # "nothing was sent" is false: same reason, FAILED
+            text = f"{result.text} (after a state change was sent)" if result.text else "after a state change was sent"
+            result = ToolResult(ResultClass.FAILED, result.reason, text, result.data, result.latch)
         if session.arm_byte is not None:
             result = dataclasses.replace(result, data={**result.data, "arm_byte": session.arm_byte})
         return self._finish(result, session)
@@ -602,7 +625,7 @@ class Gate:
 
         name = session.spec.name
         if session.effect_pending is not None:
-            return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, str(exc))  # the original reason is in the text
+            return await self._pending_unknown(session, session.effect_reason, str(exc))  # the original reason is in the text
         if isinstance(exc, HaltExpired):
             await self._ensure_latched(session, f"{name}: {exc}")
             return self._finish(self._unknown(session, Reason.DEADLINE, f"{exc}; not proven running again"), session)
@@ -621,7 +644,7 @@ class Gate:
             return await self._gdb_failure(session, exc)
         LOG.error("tool %s raised %r", session.spec.name, exc, exc_info=exc)
         if session.effect_pending is not None:
-            return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"internal: {type(exc).__name__}")
+            return await self._pending_unknown(session, session.effect_reason, f"internal: {type(exc).__name__}")
         if session.unsettled:
             await self._ensure_latched(session, f"{session.spec.name} raised after a play")
             return self._finish(self._unknown(session, Reason.INTERNAL, type(exc).__name__), session)
@@ -636,7 +659,7 @@ class Gate:
         if session.effect_pending is not None:  # a marker is out (m1's rule): the effect is not known, so this is the marked exit
             pending = session.effect_pending
             await self._ensure_latched(session, f"{reason}; with an effect pending: {pending}")
-            return self._finish(self._unknown(session, Reason.PROBE_MARKER_UNSURE, f"{reason}; {pending}"), session)
+            return self._finish(self._unknown(session, session.effect_reason, f"{reason}; {pending}"), session)
         await self._ensure_latched(session, reason)
         if name == "n3ds_put":
             known = "the file was written; its record was not, so the server latched"
@@ -790,7 +813,7 @@ class Gate:
     async def _deadline(self, session: GateSession) -> ToolResult:
         name = session.spec.name
         if session.effect_pending is not None:  # PLAN 3.4: no FAILED DEADLINE after a marker; no input to stop either
-            return await self._pending_unknown(session, Reason.PROBE_MARKER_UNSURE, f"{name} exceeded {session.budget.deadline_s:.1f} s")
+            return await self._pending_unknown(session, session.effect_reason, f"{name} exceeded {session.budget.deadline_s:.1f} s")
         if not session.unsettled:
             return self._finish(failed(Reason.DEADLINE, f"{name} exceeded {session.budget.deadline_s:.1f} s"), session)
         await self._stop_input(session, "its deadline", latch_when_acknowledged=True)
@@ -871,6 +894,8 @@ class Gate:
         * the tool's code never ran: REFUSED ``cancelled`` (nothing was sent);
         * latched, or input sent and not settled: UNKNOWN;
         * input that had settled, and nothing else under way: FAILED ``cancelled`` (the console state is known);
+        * a state change sent (``mark_state_sent``) and no effect mark out: FAILED ``cancelled`` (the end state was
+          proven; a marked call is UNKNOWN with the mark's reason, through ``_cancelled``'s latch);
         * any other cancel while the tool's code ran (a transfer or a read cut off midway): UNKNOWN. Strict for a read,
           but a cancelled body cannot prove what it left behind, so it fails closed.
         """
@@ -878,7 +903,14 @@ class Gate:
         if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
             result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
         elif session.latched or session.unsettled or session.effect_pending is not None:
+            if session.effect_pending is not None and not session.latched:
+                # a mark is out but the latch was not written (``_cancelled`` always writes it; this fails closed): latch now
+                with anyio.CancelScope(shield=True):
+                    await self._ensure_latched(session, f"{spec.name}: cancelled with an effect pending: {session.effect_pending}")
             result = self._unknown_cancel(session)
+        elif session.state_sent:
+            # review 3 M1: a state change went out, no mark is out, so the last send's verdict (or a proven abort path) is in
+            result = self._finish(failed(Reason.CANCELLED, "cancelled after a state change; the end state was proven"), session)
         elif session.played:
             result = self._finish(failed(Reason.CANCELLED, "cancelled; nothing was left half done"), session)
         elif session.debugger_arm_sent and not call.body_started:  # check 7's ARM was answered OK, then the cancel came
@@ -893,7 +925,7 @@ class Gate:
 
     def _unknown_cancel(self, session: GateSession) -> ToolResult:
         if session.effect_pending is not None:
-            return self._finish(self._unknown(session, Reason.PROBE_MARKER_UNSURE, f"cancelled; {session.effect_pending}"), session)
+            return self._finish(self._unknown(session, session.effect_reason, f"cancelled; {session.effect_pending}"), session)
         return self._finish(self._unknown(session, Reason.CANCELLED, "cancelled after input or a halt may have been sent"), session)
 
     async def _record(
