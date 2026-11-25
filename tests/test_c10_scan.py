@@ -217,6 +217,21 @@ def test_n6_a_symtab_the_parser_rejects_is_searched_as_raw_bytes(name):
         assert scan.refusal(scan.scan_elf(image)) == "c10_secure_value"
 
 
+def test_n6b_a_notype_label_in_a_parsable_elf_is_a_secure_hit():
+    from tests.elf_synth import STT_NOTYPE, Sym, base_sections, make_elf
+
+    image = make_elf(base_sections(), [Sym("my_SecureSave_label", ".text", 0x100000, type=STT_NOTYPE)])
+    assert "SecureSave" not in "".join(parse_elf(image).symbols)  # the premise: the parsed read does not keep it
+    hits = secure_hits(scan.scan_elf(image))
+    assert [h.name for h in hits] == ["SecureSave"]
+    assert scan.refusal(scan.scan_elf(image)) == "c10_secure_value"
+
+
+def test_n6b_a_name_found_in_the_symtab_is_not_added_twice():
+    hits = secure_hits(scan.scan_elf(elf(symbols=("FSUSER_ControlSecureSave",))))
+    assert [h.name for h in hits] == ["FSUSER_ControlSecureSave"]
+
+
 def test_an_ordinary_symbol_is_no_secure_hit_and_the_clean_app_passes():
     assert secure_hits(scan.scan_elf(elf(symbols=("FSUSER_OpenFile", "valueSecureNot")))) == []
     assert scan.refusal(scan.scan_elf(elf())) is None

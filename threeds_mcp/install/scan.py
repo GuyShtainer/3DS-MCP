@@ -281,9 +281,11 @@ def scan_elf(elf: bytes) -> list[Hit]:
         for name in sorted(set(syms.symbols) | set(syms.ambiguous)):
             if any(part in name for part in SECURE_VALUE_SYMBOLS):
                 found.setdefault((SECURE_VALUE_KIND, name), ["symtab", 1])
-    except ElfError:  # the parse failed (a long or non-ASCII name, too many symbols): search the raw string table bytes instead
-        for part in _raw_symtab_names(elf, shoff, shnum):
-            found.setdefault((SECURE_VALUE_KIND, part), ["symtab", 1])
+    except ElfError:  # the parse failed (a long or non-ASCII name, too many symbols): the raw search below covers it
+        pass
+    for part in _raw_symtab_names(elf, shoff, shnum):  # N6b: on both paths (the parsed read keeps only OBJECT and FUNC, not NOTYPE labels)
+        if not any(kind == SECURE_VALUE_KIND and part in name for kind, name in found):
+            found[(SECURE_VALUE_KIND, part)] = ["symtab", 1]
     hits = [Hit(kind, name, str(info[0]), int(info[1])) for (kind, name), info in found.items()]
     return sorted(hits, key=lambda h: h.kind != SECURE_VALUE_KIND)  # the hard hits first (stable for the rest)
 
