@@ -1,0 +1,541 @@
+"""Match a parsed recipe to a manifest and to this server, and price it (PLAN 4.11 steps 2-4; frozen contract in PLAN 8).
+
+``plan()`` is pure: no I/O, no console. It turns each step into the tool calls the runner will make (``PlannedCall``),
+checks every call with the SDK's own argument path (``validate``) and against the wrapped signature (every key the
+runner passes is a parameter of the tool, PLAN 4.6.1 / review 2 m4), prices each with the tool's own budget plus its shield
+overrun plus the per-call overhead (PLAN 5.3 rule 5, 5.4), makes one segment of each step or whole timed window (v5 cut
+(a)), and derives the lease the run needs (D6). Errors are ``RecipeError``: ``mismatch`` (manifest), ``hidden`` (server),
+``bad_argument`` (arguments and run inputs), ``flag_off`` (a flag the recipe needs is off) and ``invalid`` (limits and
+windows).
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from threeds_mcp.files.paths import canonical, is_under
+from threeds_mcp.files.paths import key as path_key
+from threeds_mcp.guard import LEASE_MAX_MINUTES
+from threeds_mcp.recipes import schema as _schema
+from threeds_mcp.recipes.schema import (
+    GDB_KILL,
+    LOG_READ_RUNNING,
+    InputRef,
+    Recipe,
+    RecipeError,
+    Step,
+    held_order_issues,
+    may_stop_catch,
+    resolves_catch,
+)
+from threeds_mcp.recipes.steps import (
+    ADVANCES,
+    FSMATRIX_NAME,
+    LITERAL_MAX,
+    STEP_TYPES,
+)
+from threeds_mcp.server.deadlines import (
+    ASK_HUMAN_REPLY_MARGIN_S,
+    DROPS_LINK_WAIT_S,
+    LEASE_MARGIN_S,
+    RECIPE_BOUNDARY_MARGIN_S,
+    RECIPE_FINALLY_MAX_S,
+    RECIPE_STEP_MAX_S,
+    RECIPE_STEP_OVERHEAD_S,
+)
+from threeds_mcp.server.facade import Manifest
+from threeds_mcp.server.groups import TOOL_GROUP, Group
+from threeds_mcp.server.spec import Kind, ToolSpec
+from threeds_mcp.testapp import TEST_APP_TITLE_ID
+
+QUIET_TOOL = "n3ds_quiet"
+PREFLIGHT_TOOL = "n3ds_preflight"
+CATCH_END_TOOL = "n3ds_catch_end"
+# A step whose tools are alternatives chosen at run time (crash_check: the catch leg or the errf leg, S8): both are
+# planned and checked, and the step is priced at the larger.
+ALTERNATIVE_CALLS = frozenset({"crash_check"})
+
+_BUILD_ID = re.compile(r"[0-9A-Za-z._+-]{1,64}")
+_CHAR_TYPE = re.compile(r"char\[[0-9]+\]")
+_INT_TYPES = frozenset({"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"})
+_PLACEHOLDERS = {"cia": "/placeholder/app.cia", "build_id": "placeholder-0", "text": "placeholder"}
+
+
+@dataclass(frozen=True)
+class PlannedCall:
+    tool: str
+    args: Mapping[str, Any]  # validated by Registry.validate_args, inputs substituted; every key a parameter (m4)
+    budget_s: float  # worst case incl. overrun_s and RECIPE_STEP_OVERHEAD_S
+
+
+@dataclass(frozen=True)
+class PlannedStep:
+    step: Step
+    calls: tuple[PlannedCall, ...]
+    budget_s: float
+    segment: int  # 0-based over the main list: one step or one whole timed window per segment; -1 for a [[finally]] step
+    guard_question: str  # "" or what the step may ask (PLAN 4.6.2)
+    skipped: str = ""  # a camera step with skip_if_hidden whose tool is not registered: why, and calls is ()
+
+
+@dataclass(frozen=True)
+class Plan:
+    recipe: Recipe
+    manifest_name: str
+    digest: str  # the full digest (m9)
+    widening_digest: str
+    steps: tuple[PlannedStep, ...]  # main then finally
+    finally_budget_s: float
+    total_budget_s: float
+    lease_required_s: float  # D6
+    segments: int
+    groups_needed: Literal["core", "default", "all"]
+    tools_called: tuple[str, ...]  # D2, m6
+    notes: tuple[str, ...] = ()  # for n3ds_recipe_check: placeholders used, held rule lifted, unused inputs, unobserved build
+    inputs_checked: bool = True  # False: type-correct placeholders stood in for the run inputs
+    held_rule: str = "enforced"  # "enforced" | "reported" (log_read_running on)
+
+    @property
+    def main_steps(self) -> tuple[PlannedStep, ...]:
+        """The main list's planned steps."""
+        return tuple(p for p in self.steps if not p.step.final)
+
+    @property
+    def final_steps(self) -> tuple[PlannedStep, ...]:
+        """The [[finally]] list's planned steps."""
+        return tuple(p for p in self.steps if p.step.final)
+
+    def segment_steps(self, segment: int) -> tuple[PlannedStep, ...]:
+        """The planned steps of one segment."""
+        return tuple(p for p in self.steps if p.segment == segment)
+
+    def segment_budget_s(self, segment: int) -> float:
+        """The segment's worst case plus the finally reserve (PLAN 5.4); ``n3ds_recipe_next``'s deadline."""
+        return sum(p.budget_s for p in self.segment_steps(segment)) + self.finally_budget_s
+
+
+def tool_parameters(spec: ToolSpec) -> frozenset[str]:
+    """The wrapped signature's names, the session parameter skipped (what ``Registry.parameters`` returns)."""
+    try:
+        signature = inspect.signature(spec.fn, eval_str=True)
+    except (NameError, TypeError):
+        signature = inspect.signature(spec.fn)
+    names = list(signature.parameters)
+    return frozenset(names[1:] if spec.kind is not Kind.LOCAL else names)
+
+
+def resolve_inputs(recipe: Recipe, inputs: Mapping[str, str] | None) -> tuple[dict[str, str], bool]:
+    """The run inputs checked against the declared ones (PLAN 4.4), or type-correct placeholders when ``inputs`` is None.
+
+    Returns ``(values, checked)``. ``RecipeError("bad_argument")`` for an undeclared, missing or ill-formed input."""
+    if inputs is None:
+        return {name: _PLACEHOLDERS[spec.kind] for name, spec in recipe.inputs.items()}, False
+    values: dict[str, str] = {}
+    for name in inputs:
+        if name not in recipe.inputs:
+            raise RecipeError("bad_argument", f"input {name!r} is not declared by the recipe")
+    for name, spec in recipe.inputs.items():
+        if name not in inputs:
+            if spec.required:
+                raise RecipeError("bad_argument", f"input {name!r} ({spec.kind}) is required")
+            continue
+        value = inputs[name]
+        if type(value) is not str:
+            raise RecipeError("bad_argument", f"input {name!r} must be text")
+        if spec.kind == "build_id" and _BUILD_ID.fullmatch(value) is None:
+            raise RecipeError("bad_argument", f"input {name!r}: a build id is 1 to 64 of 0-9 A-Z a-z . _ + -")
+        if spec.kind == "text" and (not 1 <= len(value) <= 200 or any(not 0x20 <= ord(c) < 0x7F for c in value)):
+            raise RecipeError("bad_argument", f"input {name!r}: text is 1 to 200 printable ASCII characters")
+        if spec.kind == "cia" and (not value or len(value) > 1024 or "\0" in value or not value.lower().endswith(".cia")):
+            raise RecipeError("bad_argument", f"input {name!r}: a host path to a .cia file")
+        values[name] = value
+    return values, True
+
+
+class _Context:
+    """What ``plan`` needs while it walks the steps."""
+
+    def __init__(self, recipe: Recipe, manifest: Manifest, specs: Mapping[str, ToolSpec], registered: Collection[str],
+                 validate: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]], flags: Callable[[str], bool],
+                 values: Mapping[str, str], parameters: Callable[[ToolSpec], frozenset[str]]) -> None:  # fmt: skip
+        self.recipe, self.manifest, self.specs, self.registered = recipe, manifest, specs, set(registered)
+        self.validate, self.flags, self.values, self.parameters = validate, flags, values, parameters
+        self.symbols = {s.name: s for s in manifest.symbols}
+        self.logs = {path_key(canonical(p)): p for p in manifest.logs}
+        self.test_app = manifest.title_id.upper() == TEST_APP_TITLE_ID
+
+    # -------------------------------------------------------- helpers
+    def where(self, step: Step) -> str:
+        return f"step {step.id!r} ({step.do})"
+
+    def value(self, step: Step, key: str) -> Any:
+        """A step parameter with a run input substituted."""
+        raw = step.params[key]
+        if isinstance(raw, InputRef):
+            if raw.name not in self.values:
+                raise RecipeError("bad_argument", f"{self.where(step)}: input {raw.name!r} was not given")
+            return self.values[raw.name]
+        return raw
+
+    def spec(self, step: Step, tool: str, *, optional: bool = False) -> ToolSpec | None:
+        """The registered spec of ``tool``; ``RecipeError("hidden")`` (D3) naming the tool and why."""
+        spec = self.specs.get(tool)
+        if spec is None:
+            if optional:
+                return None
+            raise RecipeError("hidden", f"{self.where(step)}: {tool} is not built in this server")
+        if tool not in self.registered:
+            if optional:
+                return None
+            off = [flag for flag in spec.required_flags if not self.flags(flag)]
+            if off:
+                why = "needs the flag " + ", ".join(off) + " (off)"
+            else:
+                group = TOOL_GROUP.get(tool, Group.ALL).value
+                why = f"is not registered (the tool group hides it, or the calibration is inert); it is in the {group} group"
+            raise RecipeError("hidden", f"{self.where(step)}: {tool} {why}")
+        return spec
+
+    def log(self, step: Step, path: str) -> str:
+        """``path`` as the manifest spells it, or ``mismatch``."""
+        found = self.logs.get(path_key(path))
+        if found is None:
+            raise RecipeError("mismatch", f"{self.where(step)}: {path} is not in the manifest's logs")
+        return found
+
+    def require_test_app(self, step: Step, what: str) -> None:
+        if not self.test_app:
+            raise RecipeError("hidden", f"{self.where(step)}: {what} exists for the test app only")
+
+
+# ------------------------------------------------------------------ step -> calls
+def _only(p: Mapping[str, Any], *names: str) -> dict[str, Any]:
+    """The named keys that the step carries."""
+    return {k: p[k] for k in names if k in p}
+
+
+def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]], float]:
+    """The tool calls of ``step`` as ``(tool, args)`` in order, and extra host seconds that are not a call."""
+    app, do, p = ctx.manifest.name, step.do, step.params
+    kind = STEP_TYPES[do]
+    if not kind.built:  # D21: a kind whose tool is not built answers HIDDEN naming the tool
+        raise RecipeError("hidden", f"{ctx.where(step)}: {kind.tools[0]} is not built in this server")
+    if do == "sleep":
+        return [], float(p["seconds"]) + 1.0
+    if do == "ask_human":
+        return _ask_calls(ctx, step), 0.0
+    if do == "install":
+        return [("n3ds_title_install", {"path": ctx.value(step, "path"), "app": app, "replace": p.get("replace", "own")})], 0.0
+    if do in ("launch", "catch"):
+        return [("n3ds_launch", {"app": app, "catch": resolves_catch(step, ctx.recipe.catch)})], 0.0
+    if do == "catch_end":
+        return [(CATCH_END_TOOL, {"kill_if_stopped": bool(p.get("kill_if_stopped", False))})], 0.0
+    if do == "close":
+        if not ctx.manifest.process_name:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest declares no process_name to close")
+        return [("n3ds_kill", {"target": ctx.manifest.process_name})], 0.0
+    if do in ("processes", "health", "home", "camera", "preflight"):
+        return [(kind.tools[0], {})], 0.0
+    if do == "clock":
+        ctx.require_test_app(step, "the clock step")
+        return [("n3ds_clock_refresh", {})], 0.0
+    if do == "context":
+        return [("n3ds_context", {"name": p["name"]})], 0.0
+    if do in ("press", "sequence", "touch", "swipe", "screenshot", "wait_change", "expect_screen"):
+        return [(kind.tools[0], dict(p))], 0.0
+    if do == "crash_check":
+        return [("n3ds_catch_log", {"kind": "stops"}), ("n3ds_errf_check", {})], 0.0
+    if do == "hang":
+        return [("n3ds_hang_check", _only(p, "seconds", "source"))], 0.0
+    if do == "break":
+        _known_symbol(ctx, step, p["at"])
+        return [("n3ds_break", _only(p, "at", "on"))], 0.0
+    if do == "watchpoint":
+        _known_symbol(ctx, step, p["var"])
+        return [("n3ds_watchpoint", _only(p, "var", "kind", "on", "size"))], 0.0
+    if do == "var":
+        _known_symbol(ctx, step, p["name"])
+        return [("n3ds_var", _only(p, "name", "offset", "length"))], 0.0
+    if do == "override":
+        return [("n3ds_probe_override", {"app": app, "values": dict(p["values"])})], 0.0
+    if do == "override_clear":
+        return [("n3ds_probe_override_clear", {"app": app})], 0.0
+    if do == "script":
+        return [("n3ds_probe_script", {"app": app, "file": ctx.value(step, "file")})], 0.0
+    if do == "audio":
+        return [("n3ds_audio_capture", _only(p, "seconds", "input"))], 0.0
+    if do == "expect_memory":
+        symbol = _symbol(ctx, step, p["symbol"])
+        check = p["check"]
+        _compatible(ctx, step, symbol, check)
+        peek = ("n3ds_peek", {"app": app, "names": [symbol.name]})
+        if check["op"] == ADVANCES:
+            return [peek, peek], check["gap_ms"] / 1000.0
+        return [peek], 0.0
+    if do == "build":
+        name = ctx.manifest.build_id_symbol
+        if not name:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest declares no build_id_symbol")
+        symbol = _symbol(ctx, step, name)
+        if symbol.size is None or not (symbol.type == "bytes" or _CHAR_TYPE.fullmatch(symbol.type or "")):
+            raise RecipeError("mismatch", f"{ctx.where(step)}: build_id_symbol {name} has no size, or a type other than char[n] or bytes")
+        return [("n3ds_peek", {"app": app, "names": [name]})], 0.0
+    if do == "mark":
+        path = ctx.log(step, p["log"])
+        return [("n3ds_exists", {"path": path}), ("n3ds_get", {"path": path})], 0.0
+    if do == "expect_log":
+        return [("n3ds_get", {"path": ctx.log(step, p["log"])})], 0.0
+    if do == "pull":
+        logs = list(ctx.logs.values()) if p["logs"] == "all" else [ctx.log(step, x) for x in p["logs"]]
+        if not logs:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest lists no logs to pull")
+        return [("n3ds_get", {"path": x}) for x in logs], 0.0
+    if do == "list":
+        return [("n3ds_ls", {"path": _list_path(ctx, step, p["path"])})], 0.0
+    if do == "save_copy":
+        return [("n3ds_save_copy", {"app": app})], 0.0
+    if do == "expect_probe":
+        if not ctx.manifest.probe:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest declares no probe")
+        return [(f"n3ds_probe_{p['what']}", {"app": app})], 0.0
+    raise RecipeError("invalid", f"{ctx.where(step)}: no plan for this step type")  # pragma: no cover
+
+
+def _ask_calls(ctx: _Context, step: Step) -> list[tuple[str, dict[str, Any]]]:
+    """``ask_human`` calls no tool of its own: the guard's confirm (D16). With ``drops_link`` the runner ends the catch
+    first and then tries ``n3ds_preflight`` until the link is back (PLAN 5.7 v6), so both tools must be registered
+    (S3: under ``default`` or ``core`` the step is RECIPE_HIDDEN naming ``n3ds_preflight``)."""
+    if not step.params.get("drops_link", False):
+        return []
+    return [(CATCH_END_TOOL, {"kill_if_stopped": False}), (PREFLIGHT_TOOL, {})]
+
+
+def _known_symbol(ctx: _Context, step: Step, name: str) -> None:
+    if name not in ctx.symbols:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: symbol {name} is not in the manifest")
+
+
+def _symbol(ctx: _Context, step: Step, name: str) -> Any:
+    symbol = ctx.symbols.get(name)
+    if symbol is None:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: symbol {name} is not in the manifest")
+    if symbol.size is None or not symbol.type:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: symbol {name} has no declared size and type")
+    return symbol
+
+
+def _compatible(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any]) -> None:
+    """The check's operator and value fit the symbol's declared type (``n3ds_peek`` decodes with it)."""
+    kind, op = symbol.type, check["op"]
+    numeric = kind in _INT_TYPES or kind == "f32"
+    if op == ADVANCES:
+        if kind not in _INT_TYPES:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: advances needs an integer symbol; {symbol.name} is {kind}")
+        return
+    value = check["value"]
+    if numeric and type(value) not in (int, float):
+        raise RecipeError("mismatch", f"{ctx.where(step)}: {symbol.name} is {kind}; the value must be a number")
+    if kind in _INT_TYPES and type(value) is float and value != int(value):
+        raise RecipeError("mismatch", f"{ctx.where(step)}: {symbol.name} is {kind}; the value must be a whole number")
+    if not numeric:
+        if type(value) is not str:
+            raise RecipeError("mismatch", f"{ctx.where(step)}: {symbol.name} is {kind}; the value must be text")
+        if op not in ("==", "!="):
+            raise RecipeError("mismatch", f"{ctx.where(step)}: {symbol.name} is {kind}; only == and != apply")
+        if len(value) > LITERAL_MAX:  # pragma: no cover - the schema bounds it
+            raise RecipeError("mismatch", f"{ctx.where(step)}: the value is too long")
+
+
+def _list_path(ctx: _Context, step: Step, path: str) -> str:
+    key = path_key(path)
+    roots = [path_key("sdmc:/3ds-mcp")]
+    for log in ctx.logs.values():
+        roots.append(path_key(log.rsplit("/", 1)[0]))
+    if not any(is_under(key, root) for root in roots):
+        raise RecipeError("mismatch", f"{ctx.where(step)}: {path} is not under sdmc:/3ds-mcp/ or a folder of the manifest's logs")
+    return path
+
+
+def _guard_question(ctx: _Context, step: Step) -> str:
+    """What the step may ask at the guard (PLAN 4.6.2)."""
+    if step.do == "context" and (step.params["name"] in ("home", "fbi_main_0") or not ctx.flags("gdb_attach")):
+        return f"n3ds_context {step.params['name']} asks you to confirm in the guard window"
+    if step.do == "home":
+        return "n3ds_home asks you to confirm in the guard window (the home context)"
+    if step.do == "ask_human":
+        return "asks you: " + step.params["say"]
+    return ""
+
+
+# ------------------------------------------------------------------ plan
+def plan(
+    recipe: Recipe,
+    manifest: Manifest,
+    specs: Mapping[str, ToolSpec],
+    registered: Collection[str],
+    validate: Callable[[ToolSpec, Mapping[str, Any]], dict[str, Any]],
+    flags: Callable[[str], bool],
+    inputs: Mapping[str, str] | None,
+    *,
+    digest: str | None = None,
+    widening_digest: str | None = None,
+    parameters: Callable[[ToolSpec], frozenset[str]] | None = None,
+) -> Plan:
+    """PLAN 4.11 steps 2-4.
+
+    ``flags(name)`` is True when the flag is on. ``digest`` and ``widening_digest`` are the accepted manifest's; the
+    facade ``Manifest`` does not carry them, so the wiring passes them. ``parameters`` is ``Registry.parameters``; it
+    defaults to ``tool_parameters``. Raises ``RecipeError``."""
+    notes: list[str] = []
+    wide = widening_digest if widening_digest is not None else getattr(manifest, "widening_digest", "")
+    full = digest if digest is not None else getattr(manifest, "digest", "")
+
+    # 2. match the manifest
+    if recipe.app != manifest.name:
+        raise RecipeError("mismatch", f"recipe app {recipe.app!r} is not manifest {manifest.name!r}")
+    if recipe.title_id.upper() != manifest.title_id.upper():
+        raise RecipeError("mismatch", f"title_id: the recipe says {recipe.title_id}, the accepted manifest says {manifest.title_id}")
+    if recipe.manifest_digest is not None:
+        if not wide:
+            raise RecipeError("mismatch", "manifest_digest is pinned, but this manifest's widening digest is not available to compare")
+        if recipe.manifest_digest.lower() != wide.lower():
+            raise RecipeError("mismatch", "manifest_digest: the accepted manifest's widening digest is not the one the recipe pins")
+
+    values, checked = resolve_inputs(recipe, inputs)
+    if not checked:
+        notes.append("the run inputs were not given: type-correct placeholders stood in for them")
+    used = {ref.name for s in recipe.all_steps for ref in s.params.values() if isinstance(ref, InputRef)}
+    if recipe.build.input:
+        used.add(recipe.build.input)
+    for name in recipe.inputs:
+        if name not in used:
+            notes.append(f"input {name!r} is not used by any step")
+
+    ctx = _Context(recipe, manifest, specs, registered, validate, flags, values, parameters or tool_parameters)
+
+    # the held-step rule, again with the flag as it stands now (a recipe parsed with the flag on is re-checked with it off)
+    flag_on = bool(flags(LOG_READ_RUNNING))
+    all_logs_have_fsmatrix = any(path.rsplit("/", 1)[-1].casefold() == FSMATRIX_NAME for path in manifest.logs)
+
+    def always(step: Step) -> bool:
+        return _schema.explicit_fsmatrix(step) or (step.do == "pull" and step.params["logs"] == "all" and all_logs_have_fsmatrix)
+
+    issues = held_order_issues(recipe.steps, flag_on=flag_on, always_held=always) + held_order_issues(
+        recipe.final, flag_on=flag_on, always_held=always)  # fmt: skip
+    if issues:
+        raise RecipeError("invalid", issues[0])
+    if flag_on:
+        notes.append("log_read_running is on: the held-log order is reported, not enforced (fsmatrix.csv is always enforced)")
+
+    # 3. match the server
+    planned: list[PlannedStep] = []
+    tools: set[str] = set()
+    group = Group.CORE
+    for step in recipe.all_steps:
+        segment = -1 if step.final else 0  # the real segment is set below
+        if step.do == "camera" and step.skip_if_hidden and ctx.spec(step, "n3ds_camera_frame", optional=True) is None:
+            planned.append(PlannedStep(step, (), 0.0, segment, "", "camera tool not registered (skip_if_hidden)"))
+            continue
+        if step.timed is not None:  # a timed window opens with n3ds_quiet (R1.3): under default or core it is hidden
+            ctx.spec(step, QUIET_TOOL)
+        pairs, extra = _calls(ctx, step)
+        calls: list[PlannedCall] = []
+        overrun = STEP_TYPES[step.do].overrun_s
+        for tool, args in pairs:
+            spec = ctx.spec(step, tool)
+            assert spec is not None
+            stray = sorted(set(args) - ctx.parameters(spec))
+            if stray:
+                raise RecipeError("hidden", f"{ctx.where(step)}: {tool} has no parameter {stray[0]!r} in this server")
+            if step.timed is not None and spec.needs_gdb and step.do != "launch":
+                raise RecipeError("invalid", f"{ctx.where(step)}: a timed window allows no tool that uses GDB ({tool})")
+            try:
+                good = dict(validate(spec, args))
+            except ValueError as exc:
+                raise RecipeError("bad_argument", f"{ctx.where(step)}: {tool}: {exc}") from None
+            try:
+                deadline = spec.budget_for(good).deadline_s
+            except ValueError as exc:
+                raise RecipeError("bad_argument", f"{ctx.where(step)}: {tool}: {exc}") from None
+            calls.append(PlannedCall(tool, good, deadline + overrun + RECIPE_STEP_OVERHEAD_S))
+            tools.add(tool)
+            group = max(group, TOOL_GROUP.get(tool, Group.ALL), key=lambda g: g.rank)
+        if step.do == "ask_human":
+            group = max(group, Group.ALL if step.params.get("drops_link") else Group.CORE, key=lambda g: g.rank)
+        _stop_flag(ctx, step)
+        budget = _price(step, calls, extra)
+        if budget > RECIPE_STEP_MAX_S:
+            raise RecipeError("invalid", f"{ctx.where(step)}: worst case {budget:.0f} s is above the {RECIPE_STEP_MAX_S:.0f} s a step may take")
+        planned.append(PlannedStep(step, tuple(calls), budget, segment, _guard_question(ctx, step)))
+
+    _build_notes(recipe, notes)
+    finally_budget = sum(p.budget_s for p in planned if p.step.final)
+    if finally_budget > RECIPE_FINALLY_MAX_S:
+        raise RecipeError("invalid", f"the [[finally]] list's worst case is {finally_budget:.0f} s; the cap is {RECIPE_FINALLY_MAX_S:.0f} s")
+
+    planned, segments = _segment(planned)
+    total = sum(p.budget_s for p in planned)
+    lease = total + RECIPE_BOUNDARY_MARGIN_S * (segments - 1) + LEASE_MARGIN_S
+    if lease > LEASE_MAX_MINUTES * 60:
+        raise RecipeError("invalid", f"needs a lease of {lease / 60:.0f} min; the guard grants at most {LEASE_MAX_MINUTES}")
+    return Plan(recipe, manifest.name, full, wide, tuple(planned), finally_budget, total, lease, segments,
+                group.value, tuple(sorted(tools)), tuple(notes), checked, "reported" if flag_on else "enforced")  # type: ignore[arg-type]  # fmt: skip
+
+
+def _stop_flag(ctx: _Context, step: Step) -> None:
+    """S1: a step that can leave the catch stopped (``break``, ``watchpoint`` with ``on``), and a main ``catch_end`` with
+    ``kill_if_stopped = true``, need ``gdb_kill``, so the finally can end a stopped catch. REFUSED ``FLAG_OFF`` at check
+    and at start, nothing sent."""
+    wants = may_stop_catch(step) or (step.do == "catch_end" and not step.final and bool(step.params.get("kill_if_stopped")))
+    if wants and not ctx.flags(GDB_KILL):
+        raise RecipeError("flag_off", f"{ctx.where(step)}: needs the flag {GDB_KILL} (off): without it nothing can end a stopped catch")
+
+
+def _price(step: Step, calls: list[PlannedCall], extra: float) -> float:
+    """A step's worst case. ``crash_check`` runs one of its two legs (the larger is priced); ``ask_human`` waits for the
+    reply (``timeout_s`` + the reply margin), and with ``drops_link`` for the link to come back as well."""
+    if step.do in ALTERNATIVE_CALLS:
+        return max(c.budget_s for c in calls)
+    budget = sum(c.budget_s for c in calls) + extra
+    if step.do == "ask_human":
+        budget += float(step.params.get("timeout_s", 120)) + ASK_HUMAN_REPLY_MARGIN_S
+        if step.params.get("drops_link"):
+            budget += DROPS_LINK_WAIT_S
+    return budget
+
+
+def _build_notes(recipe: Recipe, notes: list[str]) -> None:
+    """Notes for the check report that need no error: a keyed span that nothing observes."""
+    if recipe.build.expect == "none":
+        notes.append('the build is not identified ([build] expect = "none"): a PASS reads "PASS (build not identified)"')
+        return
+    keyed = recipe.steps[recipe.keyed_from :]
+    sources = [s for s in keyed if s.do in ("launch", "build") or (s.do == "expect_probe" and s.params["what"] == "status")]
+    if recipe.build.require_proven and not sources:
+        notes.append("no step in the keyed span can observe a build id: the run can only end UNPROVEN (build not observed)")
+
+
+def _segment(planned: list[PlannedStep]) -> tuple[list[PlannedStep], int]:
+    """One segment per step, or per whole timed window (PLAN 5.4 v5): the finally runs in the call that stops. A window
+    above ``RECIPE_STEP_MAX_S`` is ``invalid`` (a window never spans a call)."""
+    units: list[list[PlannedStep]] = []
+    for item in (p for p in planned if not p.step.final):
+        label = item.step.timed
+        if label is not None and units and units[-1][0].step.timed == label:
+            units[-1].append(item)
+        else:
+            units.append([item])
+    out: dict[str, int] = {}
+    for number, unit in enumerate(units):
+        cost = sum(p.budget_s for p in unit)
+        if len(unit) > 1 and cost > RECIPE_STEP_MAX_S:
+            raise RecipeError("invalid", f"timed window {unit[0].step.timed!r} needs {cost:.0f} s; a call holds {RECIPE_STEP_MAX_S:.0f} s")
+        for item in unit:
+            out[item.step.id] = number
+    result = [PlannedStep(p.step, p.calls, p.budget_s, -1 if p.step.final else out[p.step.id], p.guard_question, p.skipped)
+              for p in planned]  # fmt: skip
+    return result, max(len(units), 1)
