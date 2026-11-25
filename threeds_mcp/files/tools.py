@@ -261,7 +261,7 @@ def build_link_file_tools(
         return await runner.run(session, "n3ds_hash", f"hash {target}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
 
     async def n3ds_crash_list(session: GateSession) -> ToolResult:
-        """List Luma's crash dumps under /luma/dumps/arm11 and /luma/dumps/arm9 (link only, read-only), newest first."""
+        """List Luma's crash reports under `/luma/dumps/arm11` and `/luma/dumps/arm9` (link only, read-only), newest first."""
         decision = await runner.decide("n3ds_crash_list", link_only=True)
         found: list[dict[str, Any]] = []
 
@@ -286,8 +286,8 @@ def build_link_file_tools(
         return await runner.run(session, "n3ds_crash_list", "crash list", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
 
     async def n3ds_crash_get(session: GateSession, name: str, dir: str = "arm11", decode: bool = False) -> ToolResult:  # noqa: A002
-        """Read one crash dump (a file name from n3ds_crash_list; dir is arm11 or arm9). Link only, read-only. The text is
-        kept in the run folder when a run is open. decode=true reads the Luma dump into registers, the fault, the process and
+        """Read one crash file (a file name from n3ds_crash_list; dir is arm11 or arm9). Link only, read-only. The text is
+        kept in the run folder when a run is open. decode=true reads the Luma crash report into registers, the fault, the process and
         up to 8 candidate frames (PC, LR and stack words that fall in the app's functions), with file and line when the app's
         ELF is known; without a manifest or ELF it still gives the registers and says why there are no symbols."""
         if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name or name.endswith("."):  # N2: x.nds. is an alias of x.nds
@@ -602,7 +602,7 @@ def build_file_tools(
 
     async def n3ds_exists(session: GateSession, path: str) -> ToolResult:
         """Say whether an SD path exists (a stat; never opens a file). Paths: sdmc:/... as policy allows. On the link route the
-        scope is the same read list plus /luma/dumps (not the console's wider reach)."""
+        scope is the same read list plus `/luma/dumps` (not the console's wider reach)."""
         if (barred := image_refusal(path)) is not None:
             return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_exists")).route == "link" and road.refusal is None:
@@ -614,7 +614,7 @@ def build_file_tools(
     async def n3ds_get(session: GateSession, path: str, offset: int | None = None, length: int | None = None) -> ToolResult:
         """Read a file from the SD card (manifest logs/saves/writable, sdmc:/3ds-mcp/, own shots, read_paths).
         Capped at 30 s x the calibrated vFile throughput; the file is kept in the run folder when a run is open. On the link
-        route (whole file, SHA-256 checked, at most 4 MiB) the scope is that read list plus /luma/dumps; a granted folder is
+        route (whole file, SHA-256 checked, at most 4 MiB) the scope is that read list plus `/luma/dumps`; a granted folder is
         write-only and /luma/mcp (grants, config, key) is never readable.
         Link route only: `offset` and `length` together (both or neither; offset >= 0, length 1 to 4 MiB) read that range of the
         file (an 8 MB file is two 4 MiB reads); a range past the end is REFUSED. The reply says the range, the file's size and
@@ -660,7 +660,7 @@ def build_file_tools(
 
     async def n3ds_put(session: GateSession, local: str, path: str) -> ToolResult:
         """Copy a host file to the SD card (below a manifest writable directory or sdmc:/3ds-mcp/ only; never
-        sdmc:/luma/, sdmc:/Nintendo 3DS/, card-root files or boot.firm/boot.3dsx). The host file must be in the
+        sdmc:/luma/, the console's system data folder, card-root files or boot.firm/boot.3dsx). The host file must be in the
         current run folder or a directory listed in put_sources in console.toml. Backs up an existing file into the
         run folder, reads back and compares SHA-1, restores on a mismatch. A save file is refused while its app runs.
         Budget: ONE 30 s / byte meter for the whole put (stat, back-up read, write, read-back, restore), lease 32 s;
@@ -708,7 +708,7 @@ def build_file_tools(
 
     async def n3ds_ls(session: GateSession, path: str) -> ToolResult:
         """List an SD directory: over ftpd on the stock route (works only while ftpd is the running app), or through the link
-        (read list plus /luma/dumps)."""
+        (read list plus `/luma/dumps`)."""
         if (barred := image_refusal(path)) is not None:
             return barred
         if link_files is not None and (road := await link_files.runner.decide("n3ds_ls")).route == "link" and road.refusal is None:
@@ -752,11 +752,11 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         return ToolBudget.of(wanted)
 
     async def n3ds_save_copy(session: GateSession, app: str) -> ToolResult:
-        """Copy an app's save files (the manifest's saves, optional_saves and backup, nothing else) from the SD card
+        """Copy an app's save files (the manifest's save lists, nothing else) from the SD card
         into the run folder with a SHA-1 each. The app must not be running. A missing required file is REFUSED before
         anything is read; the copy must be whole (length = the console's stat size) and within save_copy_kib.
         The process list is read again after the copy: an app that started meanwhile makes the copy FAILED
-        (FILES_CHANGED), not a backup. Lengths are checked against the console's advisory stat size, so a stat that is
+        (FILES_CHANGED), not a usable copy. Lengths are checked against the console's advisory stat size, so a stat that is
         wrong the same way as a cut-short read cannot be caught. A restore is a manual n3ds_put."""
         if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7: a live catch holds the debugger
             return held

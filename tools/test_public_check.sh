@@ -29,7 +29,7 @@ printf '# test\nliteral:%s\n\napp:%s\n' "$PRIV" "$APPN" >"$DENY"
 
 new_repo() {
   R="$W/repo.$1"; rm -rf "$R"; mkdir -p "$R/tools"
-  cp "$here/public_check.sh" "$R/tools/"
+  cp "$here/public_check.sh" "$here"/r14_*.py "$R/tools/"
   git -C "$R" init -q
   git -C "$R" config user.name "$ID_NAME"; git -C "$R" config user.email "$ID_MAIL"
   printf 'readme\n' >"$R/README.md"; printf 'status\n' >"$R/STATUS.md"; printf 'license\n' >"$R/LICENSE"
@@ -256,6 +256,22 @@ new_repo t3; printf 'x' >"$R/shot_${SHOT}.txt"; must_fail T-tree-screenshot-name
 new_repo t4; printf 'x' >"$R/$PRIV.txt"; must_fail T-tree-denylisted-file-name --tree
 new_repo t5; printf 'x' >"$R/game.gba"; commit_all c
 printf '%s %s\n' "game.gba" "$(git -C "$R" hash-object game.gba)" >"$R/tools/public_allow.txt"; must_pass T-tree-allowlisted-binary --tree
+
+# IP (S12): the README rule, --tree only. FLAG_NAMES holding gdb_break_any or gdb_mem + the phrase = fail; either alone = pass
+mk_flags() { mkdir -p "$R/threeds_mcp"; printf 'FLAG_NAMES: tuple[str, ...] = (\n    "camera",\n    "%s",\n)\n' "$1" >"$R/threeds_mcp/calibration.py"; }
+for fl in gdb_break_any gdb_mem; do
+  new_repo "s12a$fl"; mk_flags "$fl"; printf 'The debugger is restricted to your own apps.\n' >"$R/README.md"; git -C "$R" add -A
+  must_fail "S12-flag-$fl-with-phrase" --tree
+  new_repo "s12b$fl"; mk_flags "$fl"; printf 'Your own apps only, said loudly.\n' >"$R/README.md"; git -C "$R" add -A
+  must_fail "S12-flag-$fl-with-phrase-2" --tree
+  must_pass "S12-staged-never-blocked-$fl" --staged
+  new_repo "s12c$fl"; mk_flags "$fl"; printf 'Works on titles you listed and software you own.\n' >"$R/README.md"; git -C "$R" add -A
+  must_pass "S12-flag-$fl-without-phrase" --tree
+done
+new_repo s12d; mk_flags camera; printf 'A debugger for your own apps only.\n' >"$R/README.md"; git -C "$R" add -A
+must_pass S12-phrase-without-flag --tree
+new_repo s12e; printf 'A debugger for your own apps only.\n' >"$R/README.md"; git -C "$R" add -A
+must_pass S12-phrase-without-calibration-file --tree
 
 echo "test_public_check: $pass passed, $failed failed"
 [ "$failed" -eq 0 ]
