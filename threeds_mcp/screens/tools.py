@@ -27,6 +27,7 @@ from threeds_mcp.screens.camera import ROOM_WARNING, CameraError, Runner, grab_f
 from threeds_mcp.screens.image import ImageError, Pixels, Region, downscale, encode_png, mean_abs_diff
 from threeds_mcp.screens.macro import Capture, MacroResult
 from threeds_mcp.screens.service import GFRAME, Screens, captures_for
+from threeds_mcp.screens.stereo import build_stereo_tools
 from threeds_mcp.screens.templates import (
     DEFAULT_TOLERANCE,
     TemplateError,
@@ -689,6 +690,7 @@ def build_screen_specs(
                  change_budget),
         ToolSpec("n3ds_camera_frame", n3ds_camera_frame, Kind.SAFETY, n3ds_camera_frame.__doc__ or "",
                  CAMERA_BUDGET, requires_flag="camera"),
+        *build_stereo_tools(console),  # K21
     ]  # fmt: skip
 
 

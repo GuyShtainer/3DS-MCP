@@ -89,6 +89,12 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         frozenset({R}),
     ),
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
+    # K21
+    Reason.STEREO_SELFCHECK: (
+        "the planted shift did not read back; the images may be too flat or too small for the tile size: try a larger tile, or another pair.",
+        frozenset({F}),
+    ),
+    Reason.STEREO_PAIR_MISSING: ("one eye's file of the pair is absent; take the shot pair again with right_eye=true.", frozenset({R})),
 }
 
 
