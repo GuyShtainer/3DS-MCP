@@ -43,7 +43,7 @@ static void test_v2_offsets(void)
 	OFF(step_name, 0x4B0);
 	OFF(selftest, 0x4D0);
 	CHECK_EQ((long)sizeof(mcpprobe_counters), 0x800);
-	CHECK_EQ(MCPPROBE_ABI_MINOR, 1);
+	CHECK_EQ(MCPPROBE_ABI_MINOR, 2);
 #undef OFF
 }
 
@@ -99,7 +99,7 @@ static void test_v2_idle_math(void)
 	CHECK_EQ(c->v2.idle_ticks[1], 300);
 	CHECK_EQ(c->v2.idle_ticks[3], 0);
 	CHECK_EQ(r.core.v2.idle_threads, 1);
-	mcpprobe_v2_idle_end(&r.core);
+	mcpprobe_v2_idle_end(&r.core, r.core.t0_ticks + 9000);
 	CHECK(!mcpprobe_v2_idle_running(&r.core));
 	mcpprobe_v2_idle_note(&r.core, 1, &a, 9200, 1000, 0);
 	CHECK_EQ(c->v2.idle_ticks[1], 300); /* stopped counts stay readable, unchanged */
@@ -185,9 +185,9 @@ static void test_v2_cmd_idle(void)
 	rig_tick_adv(&r);
 	CHECK(!mcpprobe_v2_idle_running(&r.core));
 	CHECK(rig_hdr(&r)->req_rejected > before);
-	/* an unknown command above 5 is still rejected */
+	/* an unknown command above 9 is still rejected */
 	before = rig_hdr(&r)->req_rejected;
-	rig_put_cmd(&r, 6, S1, 5, 0, 3000);
+	rig_put_cmd(&r, 10, S1, 5, 0, 3000);
 	rig_tick_adv(&r);
 	CHECK(rig_hdr(&r)->req_rejected > before);
 	rig_free(&r);
@@ -427,7 +427,7 @@ static void test_v2_v1_reader_unharmed(void)
 	CHECK_EQ(c->n_counters, before.n_counters);
 	CHECK_EQ(c->n_spans, before.n_spans);
 	CHECK_EQ(rig_hdr(&r)->abi_major, 1);
-	CHECK_EQ(rig_hdr(&r)->abi_minor, 1);
+	CHECK_EQ(rig_hdr(&r)->abi_minor, 2);
 	rig_free(&r);
 }
 

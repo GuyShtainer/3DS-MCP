@@ -62,6 +62,17 @@ async def _latch_state(console: Console, local_latch: Callable[[], str | None]) 
     return latch or local, unreachable
 
 
+def _overrides_left(source: Callable[[], list[str]] | None) -> list[str]:
+    """The apps still overridden, or [] (never raises: a run end never fails on a note)."""
+    if source is None:
+        return []
+    try:
+        return list(source())
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("overrides_left failed: %r", exc)
+        return []
+
+
 def _write_results(folder: str, provider: Callable[[], ResultsContext] | None, verdict: str | None = None) -> bool:
     """Write ``results.json`` into the finished run's folder; False (logged) on any failure, never an error to the caller."""
     try:
@@ -77,6 +88,7 @@ def build_run_tools(
     console: Console,
     local_latch: Callable[[], str | None],
     results_context: Callable[[], ResultsContext] | None = None,
+    overrides_left: Callable[[], list[str]] | None = None,
 ) -> list[ToolSpec]:
     """Return the two run tools bound to ``console``.
 
@@ -87,6 +99,8 @@ def build_run_tools(
     ``results_context`` (optional) supplies what ``results.json`` needs beyond the run folder (K8): build id, route,
     tags, steps and the probe's counters. A run end writes ``results.json`` either way; without a context it carries
     the folder's shots and empty counters.
+    ``overrides_left`` (K9b, B-R1) is a sync callable, local state only, naming the apps with an override still on. It sends
+    nothing. ``n3ds_run_end`` reports them in its text and data; PASS is not refused for them (the run is already tagged).
     """
 
     async def n3ds_run_start(session: GateSession, label: str = "run") -> ToolResult:
@@ -105,6 +119,7 @@ def build_run_tools(
         """Close the run with PASS, FAIL or UNPROVEN. PASS is refused while the latch is set or was set during the
         run, when the guard is unreachable, while any UNKNOWN call is unresolved (this run or an earlier one; a person
         clears them), while a call is still running, and when the run made no console call."""
+        left = _overrides_left(overrides_left)
         try:
             latched, unreachable = await _latch_state(console, local_latch)
             if verdict == "PASS" and unreachable:
@@ -115,8 +130,11 @@ def build_run_tools(
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
         wrote = _write_results(info.folder, results_context, info.verdict)
-        return ok(f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)"),
-                  **dataclasses.asdict(info))
+        text = f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)")
+        notes = [f"{app}: overrides set in this run are still on; n3ds_probe_override_clear clears them" for app in left]
+        if notes:
+            text += "; " + "; ".join(notes)
+        return ok(text, **dataclasses.asdict(info), **({"overrides_left": left} if left else {}))
 
     return [
         ToolSpec("n3ds_run_start", n3ds_run_start, Kind.SAFETY, n3ds_run_start.__doc__ or "", RUN_BUDGET, inert_ok=True),

@@ -260,8 +260,8 @@ static int scan_cb(const char *name, void *ctx)
 		return 0;
 	}
 	kind = mcpprobe_name_parse(name, &n);
-	if (kind == MCPPROBE_NAME_BOOT) {
-		return 0;
+	if (kind == MCPPROBE_NAME_BOOT || kind == MCPPROBE_NAME_SCR || kind == MCPPROBE_NAME_REC) {
+		return 0; /* a script or a recording is the probe's own file, never a request: not listed, not foreign */
 	}
 	if (kind == MCPPROBE_NAME_FOREIGN) {
 		c->scan_foreign++;
@@ -613,12 +613,209 @@ static void cmd_idle(mcpprobe_core *c, const mcpprobe_req *rq)
 		if (rq->arg != 0u) {
 			mcpprobe_v2_idle_begin(c, mcpprobe_i_ticks(c));
 		} else {
-			mcpprobe_v2_idle_end(c);
+			mcpprobe_v2_idle_end(c, mcpprobe_i_ticks(c));
 		}
 		cleanup(c);
 	} else {
 		account(c, st);
 	}
+}
+
+/* ABI 1.2 answers of cmds 6 to 9: OK {u32 status (MCPPROBE_OVR_*), u32 value}. The change is applied right after the rename,
+   like reset: a late application only moves where in the app's run it starts. */
+static void ovr_answer(mcpprobe_core *c, uint32_t status, uint32_t value, int *st)
+{
+	uint8_t pl[8];
+	mcpprobe_put_u32(pl, status);
+	mcpprobe_put_u32(pl + 4, value);
+	*st = answer(c, MCPPROBE_RES_OK, pl, sizeof pl);
+}
+
+static void cmd_override(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	mcpprobe_ovr_vals v;
+	uint32_t t, status;
+	int ck, st;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	if (rq->cmd == MCPPROBE_CMD_OVERRIDE) {
+		status = (uint32_t)mcpprobe_ovr_fields_parse(rq->fields, &v);
+		ovr_answer(c, status, status == 0u ? (mcpprobe_ovr_mask(&c->ovr) | v.mask) : mcpprobe_ovr_mask(&c->ovr), &st);
+		if (st == ANS_OK) {
+			if (status == 0u) {
+				mcpprobe_ovr_apply(&c->ovr, &v);
+			}
+			cleanup(c);
+		} else {
+			account(c, st);
+		}
+		return;
+	}
+	ovr_answer(c, 0u, mcpprobe_ovr_mask(&c->ovr), &st); /* override_clear: the value is the mask that was active */
+	if (st == ANS_OK) {
+		(void)mcpprobe_ovr_clear(&c->ovr);
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+static void cmd_script(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	char path[MCPPROBE_PATH_MAX];
+	uint32_t t, got = 0, status = MCPPROBE_OVR_OK;
+	int ck, st, rc;
+	mcpprobe_ovr *o = &c->ovr;
+	path[0] = '\0';
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	if (o->script == NULL) {
+		status = MCPPROBE_OVR_E_UNSUPPORTED;
+	} else if (rq->arg > o->script_cap) {
+		status = MCPPROBE_OVR_E_RANGE;
+	} else if (seq_path(c, MCPPROBE_NAME_SCR, c->cur.session, c->cur.seq, path, sizeof path) < 0) {
+		status = MCPPROBE_OVR_E_READ;
+	} else {
+		/* one read of the whole file, one byte more than it may hold so that a long file is seen as long; the buffer is
+		   unarmed while it is overwritten, and stays unarmed unless the script checks out */
+		mcpprobe_ovr_script_load_begin(o);
+		rc = mcpprobe_i_fs_read(c, path, o->script, MCPPROBE_SCR_HDR_BYTES + MCPPROBE_SCR_FRAME_BYTES * o->script_cap + 1u, &got);
+		if (rc == MCPPROBE_FS_SKIPPED) {
+			mcpprobe_ovr_script_load_end(o, 0u);
+			account(c, ANS_SKIPPED);
+			return;
+		}
+		status = rc != MCPPROBE_FS_OK ? (uint32_t)MCPPROBE_OVR_E_READ : (uint32_t)mcpprobe_ovr_script_check(o->script, got, rq->arg);
+		mcpprobe_ovr_script_load_end(o, status == MCPPROBE_OVR_OK ? rq->arg : 0u);
+	}
+	ovr_answer(c, status, status == MCPPROBE_OVR_OK ? rq->arg : (status == MCPPROBE_OVR_E_RANGE ? o->script_cap : 0u), &st);
+	if (st == ANS_OK) {
+		if (status == MCPPROBE_OVR_OK) {
+			(void)mcpprobe_ovr_script_arm(o); /* right after the rename: the next hidScanInput plays frame 0 */
+		}
+		if (path[0] != '\0' && o->script != NULL) {
+			(void)mcpprobe_i_fs_delete(c, path); /* the script has served; a skipped delete leaves it for the server */
+		}
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+static void cmd_record(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	uint32_t t, status;
+	int ck, st;
+	mcpprobe_ovr *o = &c->ovr;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	/* the buffer is claimed after the rename; the answer says what will be taken (the frames asked for, or why not) */
+	if (o->rec == NULL) {
+		status = MCPPROBE_OVR_E_UNSUPPORTED;
+	} else if (rq->arg > o->rec_cap) {
+		status = MCPPROBE_OVR_E_RANGE;
+	} else if (MP_LD(&o->rec_on) == 1u || MP_LD(&o->rec_done) == 1u) {
+		status = MCPPROBE_OVR_E_BUSY;
+	} else {
+		status = MCPPROBE_OVR_OK;
+	}
+	ovr_answer(c, status, status == MCPPROBE_OVR_OK ? rq->arg : o->rec_cap, &st);
+	if (st == ANS_OK) {
+		if (status == MCPPROBE_OVR_OK) {
+			(void)mcpprobe_ovr_rec_start(o, c->cur.session, c->cur.seq, rq->arg);
+		}
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+/* The recording's file, written by the probe thread (the app thread only fills the buffer): rec-<s>-<q>.bin gets a zero
+   header, the frames, then the real header, so a reader that sees the magic has the whole file. A skipped FS call is retried
+   by the next tick; any other failure gives the recording up (the header then never appears: the server reads that as
+   "not ready" until it gives up). */
+void mcpprobe_i_ovr_publish(mcpprobe_core *c)
+{
+	mcpprobe_ovr *o = &c->ovr;
+	mcpprobe_counters_v2 *v;
+	uint32_t state, done;
+	if (!c->ok || c->ctr == NULL) {
+		return;
+	}
+	v = &c->ctr->v2;
+	done = MP_LD_ACQ(&o->rec_done) & 3u;
+	state = (MP_LD(&o->nframes) > 0u ? 1u : 0u) | (mcpprobe_ovr_script_playing(o) ? 2u : 0u) | (MP_LD(&o->finished) == 1u ? 4u : 0u) |
+	        (MP_LD(&o->rec_on) == 1u ? 8u : 0u) | (done << 4);
+	if (state == 0u && mcpprobe_ovr_mask(o) == 0u && (MP_LD(&v->v2_present) & MCPPROBE_V2_G_OVR) == 0u) {
+		return; /* nothing was ever set: the group stays absent, as in a 1.1 mailbox (and the frozen golden) */
+	}
+	MP_ST(&v->ovr_mask, mcpprobe_ovr_mask(o));
+	MP_ST(&v->ovr_state, state);
+	MP_ST(&v->ovr_script_frames, MP_LD(&o->nframes));
+	MP_ST(&v->ovr_script_played, MP_LD(&o->played));
+	MP_ST(&v->ovr_rec_want, MP_LD(&o->rec_want));
+	MP_ST(&v->ovr_rec_n, MP_LD(&o->rec_n));
+	MP_OR(&v->v2_present, MCPPROBE_V2_G_OVR);
+}
+
+void mcpprobe_i_ovr_tick(mcpprobe_core *c)
+{
+	mcpprobe_ovr *o = &c->ovr;
+	char path[MCPPROBE_PATH_MAX];
+	uint8_t hdr[MCPPROBE_SCR_HDR_BYTES];
+	uint32_t body, done = 0, n;
+	int h = -1, rc;
+	if (MP_LD_ACQ(&o->rec_done) != 1u) {
+		return;
+	}
+	if (seq_path(c, MCPPROBE_NAME_REC, o->rec_session, o->rec_seq, path, sizeof path) < 0) {
+		MP_ST(&o->rec_done, 3u);
+		return;
+	}
+	body = mcpprobe_ovr_rec_header(o, hdr);
+	rc = mcpprobe_i_fs_open_w(c, path, &h);
+	if (rc == MCPPROBE_FS_SKIPPED) {
+		return;
+	}
+	if (rc != MCPPROBE_FS_OK) {
+		MP_ST(&o->rec_done, 3u);
+		return;
+	}
+	c->wh = h;
+	c->wh_open = 1;
+	{
+		uint8_t zero[MCPPROBE_SCR_HDR_BYTES];
+		memset(zero, 0, sizeof zero);
+		rc = mcpprobe_i_fs_write(c, h, 0, zero, sizeof zero);
+	}
+	while (rc == MCPPROBE_FS_OK && done < body) {
+		n = body - done;
+		if (n > c->p.chunk_bytes) {
+			n = c->p.chunk_bytes;
+		}
+		rc = mcpprobe_i_fs_write(c, h, MCPPROBE_SCR_HDR_BYTES + done, o->rec + done, n);
+		done += n;
+	}
+	if (rc == MCPPROBE_FS_OK) {
+		rc = mcpprobe_i_fs_write(c, h, 0, hdr, sizeof hdr);
+	}
+	if (mcpprobe_i_fs_close(c, h) != MCPPROBE_FS_SKIPPED) {
+		c->wh_open = 0;
+	}
+	if (rc == MCPPROBE_FS_OK) {
+		MP_ST_REL(&o->rec_done, 2u);
+	} else if (rc != MCPPROBE_FS_SKIPPED) {
+		MP_ST(&o->rec_done, 3u);
+	} /* skipped: rec_done stays 1 and the next tick writes it all again (open_w truncates) */
 }
 
 static void cmd_hush(mcpprobe_core *c, const mcpprobe_req *rq)
@@ -901,6 +1098,16 @@ static int handle(mcpprobe_core *c, const mcpprobe_scan_ent *e)
 		break;
 	case MCPPROBE_CMD_IDLE:
 		cmd_idle(c, &rq);
+		break;
+	case MCPPROBE_CMD_OVERRIDE:
+	case MCPPROBE_CMD_OVERRIDE_CLEAR:
+		cmd_override(c, &rq);
+		break;
+	case MCPPROBE_CMD_SCRIPT:
+		cmd_script(c, &rq);
+		break;
+	case MCPPROBE_CMD_RECORD:
+		cmd_record(c, &rq);
 		break;
 	default:
 		cmd_reset(c);

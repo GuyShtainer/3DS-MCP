@@ -115,6 +115,7 @@ typedef struct fake {
 typedef struct {
 	uint32_t log_size, frame_cap, chunk_bytes, poll_ms, pub_ms, jump_ms;
 	int wall; /* give the core a wall clock (the jump detector) */
+	uint32_t script_frames, rec_frames; /* ABI 1.2: buffers for cmds 8 and 9 (0: none, the commands are unsupported) */
 } rig_opts;
 
 /* the frame tests: the product default, room for a 400 x 240 BGR8 frame (288 000 bytes); the rig's default frame is
@@ -125,7 +126,7 @@ typedef struct rig {
 	fake f;
 	mcpprobe_core core;
 	mcpprobe_params p;
-	uint8_t *mb, *staging;
+	uint8_t *mb, *staging, *script_buf, *rec_buf;
 	uint32_t mb_bytes;
 	/* the frame source */
 	uint16_t g_w, g_h, g_fmt;
@@ -144,6 +145,7 @@ typedef struct {
 	int no_req;       /* write only the go- */
 	int bad_marker_crc;
 	uint32_t crc_out; /* filled in */
+	uint8_t fields[28]; /* cmd 6 only */
 } reqspec;
 
 void rig_opts_default(rig_opts *o);

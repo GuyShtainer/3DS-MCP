@@ -68,7 +68,7 @@ static uint64_t p_ticks(void *ctx)
 static uint64_t p_wall(void *ctx)
 {
 	(void)ctx;
-	return osGetTime();
+	return mcpprobe_ctr_wall_ms(); /* the real clock: a time override must not look like a clock jump */
 }
 static int p_active(void *ctx)
 {
@@ -175,7 +175,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	p.tick_hz = MCPPROBE_TICK_HZ;
 	p.proc8 = proc8;
 	p.build_id = mcpprobe_build_id;
-	p.nonce_seed = (uint32_t)svcGetSystemTick() ^ (uint32_t)(osGetTime() >> 3);
+	p.nonce_seed = (uint32_t)svcGetSystemTick() ^ (uint32_t)(mcpprobe_ctr_wall_ms() >> 3);
 	p.build_id_addr = (uint32_t)(uintptr_t)mcpprobe_build_id;
 	p.mailbox_addr = (uint32_t)(uintptr_t)&mcpprobe_mailbox;
 	p.plat.ctx = NULL;
@@ -185,6 +185,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	p.plat.default_getter = default_getter;
 	p.plat.point = NULL;
 	mcpprobe_ctr_fs_fill(&p.plat);
+	mcpprobe_override_ctr_params(&p);
 	p.lock.ctx = NULL;
 	p.lock.try_lock = l_try;
 	p.lock.unlock = l_unlock;

@@ -79,6 +79,11 @@ void mcpprobe_c3d_frame_end(uint8_t flags);
 void mcpprobe_gpu_guard_begin(void);
 void mcpprobe_gpu_guard_end(void);
 
+/* ABI 1.2: the 3D slider cannot be overridden by a linker wrap (osGet3DSliderState is a static inline that reads shared
+   memory), so an app that wants its slider overridable calls this in place of osGet3DSliderState(): the overridden value
+   (0 to 100 percent as 0.0 to 1.0) when the server set one, libctru's value otherwise. */
+float mcpprobe_get_3d_slider(void);
+
 #ifdef __cplusplus
 }
 #endif

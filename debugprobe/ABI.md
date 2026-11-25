@@ -1,4 +1,4 @@
-# debugprobe ABI 1.1
+# debugprobe ABI 1.2
 
 This is the contract between the C probe (this directory) and the Python side (`threeds_mcp/appprobe/`). It is the
 plan's section 4 (v3) written out, plus the choices the plan left open (marked **Choice**). The golden files in
@@ -34,7 +34,7 @@ with `__atomic` loads (`ldrexd`/`strexd` on the ARM11).
 | Off | Type | Field | Meaning |
 |---|---|---|---|
 | 0x000 | char[4] | magic | `MCPB` |
-| 0x004 | u16 u16 | abi_major abi_minor | 1, 1 (1.0 apps wrote 1, 0) |
+| 0x004 | u16 u16 | abi_major abi_minor | 1, 2 (1.0 apps wrote 1, 0; 1.1 apps 1, 1) |
 | 0x008 | u32 | header_bytes | 0x100 |
 | 0x00C | u32 | total_bytes | the whole mailbox |
 | 0x010 | u32 | boot_nonce | nonzero, per `mcpprobe_init` (tick mixed with the build id) |
@@ -83,7 +83,7 @@ with `__atomic` loads (`ldrexd`/`strexd` on the ARM11).
 | 0x038 | | pad to 0x040 |
 | 0x040 | {char[16] name; u64 value}[32] | counters; a name is at most 15 characters (longer ones are cut) |
 | 0x340 | {char[16] name; u64 busy_ticks; u32 count; u32 max_us}[8] | spans |
-| 0x440 | | the **v2 block** (ABI 1.1, below) to 0x4F0; reserved to 0x800 (a 1.0 reader never looked here) |
+| 0x440 | | the **v2 block** (ABI 1.1, below; the 1.2 fields run to 0x510); reserved to 0x800 (a 1.0 reader never looked here) |
 
 **Choice** (units): `busy_ticks` is the sum of the span durations in **system ticks** (268 111 856 Hz on a 3DS; the
 tick rate is a constant of the platform clock, not published in the mailbox), `max_us` is in microseconds. A server
@@ -165,6 +165,8 @@ lower-case hex digits.
 | `req-<s>-<q>.bin` | server | the 64-byte request |
 | `go-<s>-<q>-<exp>-<crc>` | server | the commit marker (never opened by the app); `<exp>` is the expiry on the app's probe clock (0 only for `hello`), `<crc>` is the request's CRC |
 | `rsp-<s>-<q>.tmp` / `.bin` | app | the answer, written as `.tmp` and renamed |
+| `scr-<s>-<q>.bin` | server | (1.2) an input script for a cmd 8 request: the script file format below. Written before the `req-` file of the same `<s>-<q>`; the app reads it, then deletes it with the request |
+| `rec-<s>-<q>.bin` | app | (1.2) a finished input recording (cmd 9): the script file format below with magic `MCPT`. Written in place (not renamed): a zero header, the frames, then the real header, so a reader that sees the magic has the whole file; written after the recording's frames are all taken; `<s>-<q>` is the cmd 9 request's own; read it with `get_probe_answer` |
 | `boot.txt` | app | the probe's own boot block, appended once per launch, when the app has none |
 
 ### Request record (64 bytes)
@@ -173,17 +175,18 @@ lower-case hex digits.
 |---|---|---|
 | 0x00 | char[4] | magic `MCPQ` |
 | 0x04 | u8 | version 1 |
-| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset, 5 idle (1.1 only: an app that reports minor 0 rejects it) |
+| 0x05 | u8 | cmd: 0 hello, 1 state, 2 frame, 3 hush, 4 reset, 5 idle (1.1 or later: an app that reports minor 0 rejects it), 6 override, 7 override_clear, 8 script, 9 record (1.2 or later: an app that reports a lower minor rejects them) |
 | 0x06 | u8 u8 | screen, eye (frame only; else 0) |
 | 0x08 | u32 | boot_nonce expected (**0 for `hello`**: the server does not know it yet; a nonzero match for the others) |
 | 0x0C | u32 | session (random per server start, nonzero) |
 | 0x10 | u32 | seq (per session, strictly increasing from 1) |
-| 0x14 | u32 | arg: hush seconds (1-600); for idle 0 (stop) or 1 (start); else 0 |
-| 0x18 | | zero to 0x3B |
+| 0x14 | u32 | arg: hush seconds (1-600); for idle 0 (stop) or 1 (start); for script and record the frame count (script 1-36000, record 1 to the app's buffer); else 0 |
+| 0x18 | 28 bytes | the override fields, **cmd 6 only** (below); zero for every other command |
+| 0x34 | | zero to 0x3B |
 | 0x3C | u32 | CRC-32 (IEEE, zlib) of bytes 0x00-0x3B |
 
 **Choice** (what the parser rejects, beyond the plan's list): session 0, seq 0, a nonzero screen/eye on a command that
-is not `frame`, a nonzero `arg` on a command that is not `hush`, a `hush` arg outside 1-600. A `frame` with screen or eye
+is not `frame`, a nonzero `arg` on a command that is not `hush`, `idle`, `script` or `record`, a `hush` arg outside 1-600, a nonzero byte at 0x18-0x33 on a command other than 6. A `frame` with screen or eye
 above 1 parses (the answer is BAD_SCREEN). A `hello` with a nonzero nonce is refused (H1's `validate_request` requires 0).
 
 **The app accepts a request only when** the file is exactly 64 bytes; magic, version, cmd, padding, CRC, the marker's CRC
@@ -219,6 +222,13 @@ Payloads:
 | hush | HUSH_SET | `{u32 hush_until_ms; u32 clock_epoch}` |
 | reset | OK | `{u32 max_epoch}` after the reset |
 | idle | OK | `{u32 arg; u32 idle_threads}`: the idle counting is started (arg 1, counts zeroed, `idle_since_ticks` set) or stopped (arg 0, the counts stay readable); `idle_threads` is how many idle threads exist (0 when `MCPPROBE_IDLE` is 0 or none could be made) |
+
+| override | OK | `{u32 status; u32 value}`: status 0 and `value` the new mask of active overrides, or a status below (nothing was changed) |
+| override_clear | OK | `{u32 status; u32 value}`: `value` is the mask that was active; the script is stopped too |
+| script | OK | `{u32 status; u32 value}`: status 0 and `value` the frames now armed (playing starts at the next input scan after the answer), or a status below. A script command always stops the script before it, so a refused or failed file leaves none armed (one buffer cannot keep the old script while it checks the new one); status 2 (RANGE) carries the buffer's capacity in `value` |
+| record | OK | `{u32 status; u32 value}`: status 0 and `value` the frames that will be recorded (`arg`), or status 2 (RANGE) with the buffer's capacity in `value`, or 1, or 7 |
+
+The status of cmds 6 to 9: 0 OK, 1 UNSUPPORTED (no script or record buffer in this build, or `MCPPROBE_OVERRIDE` is 0), 2 RANGE (an empty or unknown mask, a field out of range, a frame count above the buffer), 3 SIZE (the script file is not 16 + 16 x frames bytes), 4 MAGIC (not `MCPS`, version not 1, or the header's count differs from the request's), 5 CRC (the frames' CRC-32 differs from the header's), 6 READ (the script file could not be read), 7 BUSY (a recording is running, or has finished and is not yet written). A refusal is still an answer with result OK; the server turns the status into a refusal or a failure.
 
 NO_FRAME is also the answer when no `mcpprobe_frame_end` ran within **half of the remaining window** after the request
 was taken (**Choice**: the plan fixes no number), when the getter returns no buffer, when the format is unknown, or when
@@ -295,7 +305,7 @@ At most 8 deletions per accepted request; the rest is done at the next one. A `h
 (nothing may follow the hush); every other command after its answer. `.tmp` files are removed at the first listing after
 start and before every answer. It deletes nothing else, and creates nothing outside the folder.
 
-## v2 counters block (ABI 1.1, 0x440 to 0x4F0)
+## v2 counters block (ABI 1.1, 0x440 to 0x4F0; the 1.2 fields run to 0x510)
 
 Inside the counters' old reserved space, so the section stays 0x800 bytes and the pub snapshot (which copies it) and the
 file route carry it. A 1.0 reader never reads it; a 1.1 reader reads it only when the header's `abi_minor` is 1 or more.
@@ -304,7 +314,7 @@ reader reports them absent.
 
 | Off | Type | Field |
 |---|---|---|
-| 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests |
+| 0x440 | u32 | v2_present: bit 0 idle, 1 memory, 2 sound, 3 GPU, 4 clock, 5 steps, 6 self-tests, 7 overrides (1.2) |
 | 0x448 | u64[4] | idle_ticks per core (the idle thread's run time; 0 for a core with none) |
 | 0x468 | u64 | idle_since_ticks (system ticks from the probe's start to the moment counting started; a reader's window is `pub_uptime_ms` in ticks minus this; `idle_permille` is the share up to the snapshot: after a stop or across a suspend it reads low) |
 | 0x470 | u32[3] | mem_free: application, system, base regions |
@@ -319,7 +329,12 @@ reader reports them absent.
 | 0x4AC | u32 | step_seq (odd while the name is being written; a reader retries) |
 | 0x4B0 | char[32] | step_name (at most 31 printable characters) |
 | 0x4D0 | u8[32] | self-test results: 0 none, 1 pass, 2 fail |
-| 0x4F0 | | reserved to 0x800 |
+| 0x4F0 | u64 | idle_until_ticks (ABI 1.2; ticks since the probe's start at the moment the idle counting was stopped; 0 while it counts, and 0 when it never ran; a reader uses it as the window end in place of the snapshot time, so a stopped window reads right) |
+| 0x4F8 | u32 | ovr_mask (ABI 1.2, group bit 7, present once any of cmds 6 to 9 was handled: the overrides in force, bits as in cmd 6; 0 when none) |
+| 0x4FC | u32 | ovr_state (bit 0 script loaded, 1 script playing, 2 script finished, 3 recording on, bits 4-5 the recording's done state: 1 buffer full, 2 written, 3 write failed) |
+| 0x500 | u32 u32 | ovr_script_frames, ovr_script_played |
+| 0x508 | u32 u32 | ovr_rec_want, ovr_rec_n |
+| 0x510 | | reserved to 0x800 |
 
 The idle threads (lowest priority, cores 0, 1 and 2, created at `mcpprobe_init`; core 2 only where the exheader lets the app use it) add the time they ran (each keeps a local total and stores it about every millisecond; a thread yields every loop and counts nothing while the app is suspended); a gap longer than
 `MCPPROBE_IDLE_GAP_TICKS` means the thread was preempted and is not counted. A `reset` request also zeroes `ndsp_peak_max`
@@ -346,3 +361,26 @@ blank line, appended to `<folder>/boot.txt`. `mcpprobe_build_id` lives in `.roda
 `tests/golden/` (frozen): `header`, `counters`, `pub`, `request-hello`, `request-hush`, `marker-names`, `response-hush`,
 `response-reset`, each plain hex. `tests/test_golden.c` checks each: built from field values and compared byte for byte,
 parsed back, and (the two answers) produced by the core itself from the golden requests with the plan's clock.
+
+## Input and value overrides (ABI 1.2, cmds 6 to 9)
+
+The app's `-Wl,--wrap` getters (INTEGRATION.md section 5b) answer from here when an override is set, and fall through to the real call when it is not. Every override and record command refused or failed leaves the earlier state unchanged; a script command is the exception: it always stops the script before it (see the `script` answer). `override_clear` does not stop a running recording. The probe's exit clears every override, disarms the script and stops a recording (B1). It sets an `off` flag first: a request the probe thread is still answering then applies, arms and records nothing, and every getter answers "not overridden" (S-R1). The final exit publishes once more, so the mailbox reads no override; the state in force is published in the counters (0x4F8, group bit 7) at every publish, so a later reader sees an override that is still on.
+
+**Override fields (cmd 6, request 0x18 to 0x33).** A bit in `mask` says the field is set; fields of bits that are not set must be zero and are ignored. A mask of 0 or with a bit above 0x40 is RANGE.
+
+| Off | Type | Field | Mask bit | Range |
+|---|---|---|---|---|
+| 0x18 | u32 | mask | | bits below |
+| 0x1C | i16[3] | accel x y z (what `hidAccelRead` returns) | 0x01 | any |
+| 0x22 | i16[3] | gyro x y z (`hidGyroRead`) | 0x02 | any |
+| 0x28 | u8 | 3D slider percent (see the note) | 0x04 | 0 to 100 |
+| 0x29 | u8 | sound volume (`HIDUSER_GetSoundVolume`) | 0x08 | 0 to 63 |
+| 0x2A | u8 | system language (`CFGU_GetSystemLanguage`) | 0x10 | 0 to 11 |
+| 0x2B | u8 | region (`CFGU_SecureInfoGetRegion`) | 0x20 | 0 to 6 |
+| 0x2C | i64 | time offset in ms added to `osGetTime` and `time` | 0x40 | +-315,360,000,000 (10 years) |
+
+The 3D slider getter is `static inline` in libctru and cannot be wrapped: an app that wants the override calls `mcpprobe_get_3d_slider()` (INTEGRATION.md). Shared-memory reads the app makes itself are not overridden.
+
+**cmd 7 (override_clear)** turns every override off and stops a playing script. **The script and record file** is a 16-byte header `{char[4] magic; u32 version = 1; u32 frames; u32 crc32 of the frame bytes}` and 16 bytes per frame `{u32 held; u16 touch_x; u16 touch_y; i16 circle_x; i16 circle_y; u32 reserved = 0}`, at most 36000 frames (576,016 bytes). The script's magic is `MCPS`, the record's `MCPT`. `held` is the key mask `hidKeysHeld` returns; `hidKeysDown` and `hidKeysUp` are made from the change between two frames. A frame is taken at each `hidScanInput`; a script that has played its last frame stops overriding (the real input shows again) and the app's state keeps the last counts in `played`.
+
+**cmd 8 (script)** reads `scr-<s>-<q>.bin` (the same session and seq as the request), checks size, magic, count and CRC, then arms it. **cmd 9 (record)** starts recording `arg` frames at the next scan; when they are all taken the app writes `rec-<s>-<q>.bin` and the recording buffer is free again. Starting a record while one is running or unwritten is BUSY.

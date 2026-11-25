@@ -11,7 +11,7 @@ CORE := ../core
 WARN := -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter
 CFLAGS ?= -O2 -g
 INC := -I$(CORE) -I../include
-TESTS := test_main.c rig.c test_golden.c test_core.c test_hush.c test_ring.c test_frame.c test_freeze.c test_fuzz.c test_v2.c
+TESTS := test_main.c rig.c test_golden.c test_core.c test_hush.c test_ring.c test_frame.c test_freeze.c test_fuzz.c test_v2.c test_override.c
 SRC := $(TESTS) $(wildcard $(CORE)/mcpprobe_*.c)
 DEPS := $(wildcard *.h) $(wildcard $(CORE)/*.h) $(wildcard ../include/*.h)
 BUILD := build

@@ -37,14 +37,26 @@ from threeds_mcp.appprobe.request import (
     CMD_FRAME,
     CMD_HELLO,
     CMD_HUSH,
+    CMD_IDLE,
+    CMD_OVERRIDE,
+    CMD_OVERRIDE_CLEAR,
+    CMD_RECORD,
     CMD_RESET,
+    CMD_SCRIPT,
     CMD_STATE,
+    MIN_MINOR,
+    RECORD_MAX_FRAMES,
     RESULT_BAD_SCREEN,
     RESULT_NO_EYE,
     RESULT_NO_FRAME,
     RESULT_TOO_BIG,
+    check_script,
+    encode_override_fields,
     parse_hush_payload,
+    parse_idle_payload,
+    parse_override_payload,
     parse_reset_payload,
+    record_name,
 )
 from threeds_mcp.appprobe.transport_files import (
     Answer,
@@ -60,6 +72,7 @@ from threeds_mcp.appprobe.transport_files import (
 )
 from threeds_mcp.files.service import FilesFailed
 from threeds_mcp.manifests.boot import process_key
+from threeds_mcp.run.tags import Tag
 from threeds_mcp.screens.image import ImageError, Pixels, encode_png
 from threeds_mcp.server.facade import CalibrationFacade, Manifest, ManifestsFacade, ProcessInfo, RunFacade
 from threeds_mcp.server.results import Reason, Refused, Unknown
@@ -82,6 +95,8 @@ HIST_LABELS = ("<15", "<17.5", "<20", "<25", "<33.5", "<50", ">=50")  # ms
 MAX_LOG_LINES = 2000
 HUSH_EPS_S = 1.0  # scheduling slack in the precautionary window
 U32 = 1 << 32
+CMD_NAME = {CMD_IDLE: "idle", CMD_OVERRIDE: "override", CMD_OVERRIDE_CLEAR: "override_clear", CMD_SCRIPT: "script", CMD_RECORD: "record"}
+INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD})  # the ones that carry the run tag INPUTS_OVERRIDDEN
 SWEEP_TMPS_MAX = 4  # mirrors ``sweep_tmps(c, 4)`` in the core's ``answer()`` (pinned by tests/test_hostprobe_core.py)
 
 
@@ -152,10 +167,12 @@ def _scoped(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
     @functools.wraps(fn)
     async def wrapper(self: ProbeService, *args: Any, **kwargs: Any) -> Any:
         start = self.transport.writes
+        self._hello_floor = None
         try:
             return await fn(self, *args, **kwargs)
         except Refused as exc:
-            if self.transport.writes > start:
+            floor = start if self._hello_floor is None else self._hello_floor
+            if self.transport.writes > floor:
                 raise ProbeFailed(
                     exc.reason, f"{exc.text} (found after this call had already written to the probe folder, so the call is "
                     "FAILED, not REFUSED: the state is known)"
@@ -170,7 +187,9 @@ def _scoped(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
 
 
 # ---------------------------------------------------------------------------------- deadlines (PLAN 5)
-def files_deadline_s(timing: Timing, cmd: int, *, log_bytes: int = DEFAULT_LOG_BYTES, frame_bytes: int = 0, reset: bool = False) -> float:
+def files_deadline_s(
+    timing: Timing, cmd: int, *, log_bytes: int = DEFAULT_LOG_BYTES, frame_bytes: int = 0, reset: bool = False, upload_bytes: int = 0
+) -> float:  # fmt: skip
     """A files tool's deadline: 10 s + R(probe_answer_ms, 0x940) [the hello, always budgeted] + R(W, b) of its command
     (+ R(probe_answer_ms, 36) for a ``reset``). ``frame_bytes`` is the file size of a frame answer (header + pixels)."""
     total = 10.0 + timing.request_part_s(timing.answer_ms, HELLO_FILE_BYTES)
@@ -184,6 +203,8 @@ def files_deadline_s(timing: Timing, cmd: int, *, log_bytes: int = DEFAULT_LOG_B
         total += timing.request_part_s(timing.answer_ms, RESET_FILE_BYTES)
     if reset:
         total += timing.request_part_s(timing.answer_ms, RESET_FILE_BYTES)
+    if upload_bytes:  # a script's scr- file: put (and read back) before the request, in whole 30 s transfers
+        total += timing.transfer_s(2 * upload_bytes)
     return total
 
 
@@ -213,6 +234,10 @@ class ProbeService:
         self.transport = transport or FilesTransport(files, calibration, self.time)
         self._apps: dict[str, AppState] = {}
         self._hello_pids: dict[str, int] = {}
+        self._tagged_run: str | None = None  # the run the published-state tag was last recorded in
+        self._ovr_set: set[str] = set()  # apps this server sent an override or a script to and has not cleared since (B1)
+        self._pub_active: set[str] = set()  # apps whose last published read showed overrides_active nonzero
+        self._hello_floor: int | None = None  # set by ``_after_hello``: the M1 scope then measures from there (a hello changes nothing)
 
     # ---- hooks for the wiring -------------------------------------------------------------------------
     def hello_seen(self, manifest: Manifest, pid: int) -> bool:
@@ -433,7 +458,31 @@ class ProbeService:
         if proof is not None:
             data["hush_proof"] = proof
         data.update(self._clock_note(ctx), fit=self._fit_info(ctx), pid=ctx.link.pid)
+        self._published_overrides(self.manifest_of(app).name, data, pub.counters)
         return data
+
+    def _published_overrides(self, name: str, data: dict[str, Any], counters: Counters) -> None:
+        """B1: what the app says is in force. When it is nonzero the result says so, and the run is tagged (once per run), even
+        when this server never sent cmd 6 (an earlier run, another session, a restarted server)."""
+        active = overrides_active(counters)
+        data["overrides_active"] = active
+        if active:
+            self._pub_active.add(name)
+        else:
+            self._pub_active.discard(name)
+        if not active:
+            return
+        data["tags"] = [Tag.INPUTS_OVERRIDDEN.value]
+        data["overrides_note"] = (
+            "the app reports overrides or a script still in force (overrides_active); the run is tagged "
+            f"\"{Tag.INPUTS_OVERRIDDEN.value}\"; n3ds_probe_override_clear drops them"
+        )
+        info = self.run.current()
+        key = getattr(info, "folder", None)
+        if key is not None and key == self._tagged_run:
+            return
+        self._tagged_run = key
+        self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": "published state", "overrides_active": active})
 
     @_scoped
     async def counters(self, app: str, effect: Effect, *, reset_max: bool = False) -> dict[str, Any]:
@@ -444,6 +493,7 @@ class ProbeService:
         assert pub is not None
         data = summarise_counters(pub.counters, pub.header, pub.pub_uptime_ms)
         data.update(self._clock_note(ctx))
+        self._published_overrides(self.manifest_of(app).name, data, pub.counters)
         if not reset_max:
             return data
         if ctx.state.clock_fault:  # the fit crossed with this call's answer: no expiry is safe, send nothing more
@@ -642,6 +692,154 @@ class ProbeService:
         data.update(self._clock_note(ctx))
         return data
 
+    # ---- ABI 1.1 / 1.2 commands: idle, override, override_clear, script, record -------------------------------
+    def _after_hello(self) -> None:
+        """A hello only reads: a ``Refused`` found after it (an app too old for the command) stays REFUSED, because the
+        M1 scope then counts writes from here."""
+        self._hello_floor = self.transport.writes
+
+    async def _send(self, app: str, effect: Effect, cmd: int, **kwargs: Any) -> tuple[Ctx, Answer]:
+        """The common path of cmds 5 to 9: the precheck, a hello when the fit is gone, REFUSED ``probe_abi`` BEFORE any
+        request byte for an app below the command's minor, the transcript's run tag, then the exchange."""
+        manifest = self.manifest_of(app)
+        self.check_hush(manifest)
+        ctx = await self._context(manifest)
+        known = ctx.state.header
+        if known is not None and known.boot_nonce == ctx.link.nonce:
+            self._require_minor(app, cmd, known)  # S1: the cached header of this boot settles it, so no hello is written first
+        await self._ensure_ready(ctx, effect, cmd)
+        self._after_hello()
+        header = ctx.state.header
+        self._require_minor(app, cmd, header)
+        if ctx.state.clock_fault:
+            raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no {CMD_NAME[cmd]} was requested")
+        if cmd in INPUT_CMDS:
+            if cmd in (CMD_OVERRIDE, CMD_SCRIPT):
+                self._ovr_set.add(manifest.name)  # B1: n3ds_run_end names it while it is on, whether or not the answer comes
+            self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": CMD_NAME[cmd]})  # before the send: a lost answer may still have applied it
+        try:
+            answer = await self._exchange(ctx, effect, cmd, answer_bytes=HUSH_FILE_BYTES, **kwargs)
+        except ProbeFailed as exc:
+            if cmd in INPUT_CMDS:
+                exc.data.setdefault("tags", [Tag.INPUTS_OVERRIDDEN.value])  # it may have applied: the run is tagged either way
+            raise
+        self._observe(ctx, answer)
+        return ctx, answer
+
+    @staticmethod
+    def _require_minor(app: str, cmd: int, header: Header | None) -> None:
+        need = MIN_MINOR[cmd]
+        if header is None or header.abi_minor < need or header.abi_major != 1:
+            have = "unknown" if header is None else f"{header.abi_major}.{header.abi_minor}"
+            raise Refused(Reason.PROBE_ABI, f"{CMD_NAME[cmd]} needs ABI 1.{need} and {app} reports {have}; nothing was sent")
+
+    @_scoped
+    async def idle(self, app: str, effect: Effect, *, start: bool) -> dict[str, Any]:
+        """cmd 5: start or stop the per-core idle counting. The share is read from ``counters`` (``idle_permille``), never
+        computed here. Answer ``{arg, idle_threads}``: a start with 0 threads is "started, nothing to count"."""
+        _ctx, answer = await self._send(app, effect, CMD_IDLE, arg=1 if start else 0)
+        try:
+            payload = parse_idle_payload(answer.response.payload)
+        except ProbeDecodeError as exc:
+            raise decode_failure(exc, "the idle answer is unusable", abi_settled=True) from exc
+        if payload.arg != (1 if start else 0):
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the idle answer echoes arg {payload.arg}, the request sent {1 if start else 0}")
+        data: dict[str, Any] = {"idle": "started" if start else "stopped", "idle_threads": payload.idle_threads}
+        if start and payload.idle_threads == 0:
+            data["note"] = "started, nothing to count: the app has no idle threads, so idle_permille stays empty"
+        return data
+
+    def _override_result(self, answer: Answer, what: str) -> tuple[int, int]:
+        try:
+            return self._override_status(answer, what)
+        except ProbeFailed as exc:
+            if what != "idle":
+                exc.data.setdefault("tags", [Tag.INPUTS_OVERRIDDEN.value])
+            raise
+
+    def _override_status(self, answer: Answer, what: str) -> tuple[int, int]:
+        """(status, value) of a cmd 6 to 9 answer; a non-OK status is the matching FAILED (the request was sent)."""
+        try:
+            payload = parse_override_payload(answer.response.payload)
+        except ProbeDecodeError as exc:
+            raise decode_failure(exc, f"the {what} answer is unusable", abi_settled=True) from exc
+        status, value = payload.status, payload.value
+        if status == 0:
+            return status, value
+        word = payload.status_name
+        if word == "UNSUPPORTED":
+            raise ProbeFailed(Reason.PROBE_ABI, f"the app answered UNSUPPORTED to {what}: it was built without the override, script or record buffer")
+        if word == "BUSY":
+            raise ProbeFailed(Reason.BUSY, f"the app answered BUSY to {what}: a recording is running or not yet written to its file")
+        if word == "RANGE" and what in ("script", "record"):
+            raise ProbeFailed(Reason.BAD_ARGUMENT, f"the app answered RANGE to {what}: its buffer holds {value} frames", capacity_frames=value)
+        raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the app answered {word} to {what} (value {value})")
+
+    @_scoped
+    async def override(self, app: str, effect: Effect, values: dict[str, Any]) -> dict[str, Any]:
+        """cmd 6: set the overrides named in ``values`` (accel, gyro, slider, volume, language, region, time_offset_ms); the ones
+        not named keep what they had. REFUSED ``bad_argument`` for a value out of range, before anything is sent."""
+        fields = self.override_fields(values)
+        _ctx, answer = await self._send(app, effect, CMD_OVERRIDE, fields=fields)
+        _status, mask = self._override_result(answer, "override")
+        return {"overrides": sorted(values), "active_mask": mask, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
+    @staticmethod
+    def override_fields(values: dict[str, Any]) -> bytes:
+        """The field block of ``values``; REFUSED ``bad_argument`` when a value is out of range. No packet."""
+        try:
+            return encode_override_fields(values)
+        except ValueError as exc:
+            raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
+
+    @_scoped
+    async def override_clear(self, app: str, effect: Effect) -> dict[str, Any]:
+        """cmd 7: drop every override and stop a running script; the real values come back."""
+        _ctx, answer = await self._send(app, effect, CMD_OVERRIDE_CLEAR)
+        _status, was = self._override_result(answer, "override_clear")
+        name = self.manifest_of(app).name
+        self._ovr_set.discard(name)
+        self._pub_active.discard(name)  # N-L2: an answered OK clear; the next status read says again
+        return {"cleared_mask": was, "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
+    def overrides_left(self) -> list[str]:
+        """B-R1: the apps with an override or a script possibly still on, from local state only (nothing is sent): the ones this
+        server set and has not cleared, and the ones whose last published read showed ``overrides_active`` nonzero."""
+        return sorted(self._ovr_set | self._pub_active)
+
+    @staticmethod
+    def script_bytes(file: str) -> bytes:
+        """The script file's bytes, checked as the app will check them; REFUSED ``bad_argument`` for a file that is missing,
+        unreadable or wrong. No packet."""
+        try:
+            data = Path(file).read_bytes()
+            check_script(data)
+        except OSError as exc:
+            raise Refused(Reason.BAD_ARGUMENT, f"the script file {file!r} cannot be read ({type(exc).__name__})") from exc
+        except ValueError as exc:
+            raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
+        return data
+
+    @_scoped
+    async def script(self, app: str, effect: Effect, file: str) -> dict[str, Any]:
+        """cmd 8: upload ``file`` as ``scr-<s>-<q>.bin`` and start it: from the app's next ``hidScanInput`` one frame of the
+        script per call. The app's own answer says how many frames it took."""
+        data = self.script_bytes(file)
+        frames = check_script(data)
+        _ctx, answer = await self._send(app, effect, CMD_SCRIPT, arg=frames, script=data)
+        _status, taken = self._override_result(answer, "script")
+        return {"frames": taken, "bytes": len(data), "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
+    @_scoped
+    async def record(self, app: str, effect: Effect, frames: int) -> dict[str, Any]:
+        """cmd 9: record the app's input for ``frames`` frames from the next one; the app writes ``rec-<s>-<q>.bin`` when done."""
+        if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= RECORD_MAX_FRAMES:
+            raise Refused(Reason.BAD_ARGUMENT, f"frames must be 1 to {RECORD_MAX_FRAMES}")
+        ctx, answer = await self._send(app, effect, CMD_RECORD, arg=frames)
+        _status, taken = self._override_result(answer, "record")
+        name = record_name(self.transport.session, answer.seq)
+        return {"frames": taken, "file": f"{ctx.link.folder}/{name}", "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
     # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
     def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:
         """(lo, hi, crossed) of the clock fit of ``app``'s current pid, ppm-widened to now; None without a fit. No packet."""
@@ -767,28 +965,50 @@ def summarise_header(header: Header) -> dict[str, Any]:
     }
 
 
-_V2_KEYS = ("idle_ticks", "idle_since_ticks", "mem_free", "linear_free", "vram_free", "heap_high_water", "ndsp_queued",
+_V2_KEYS = ("idle_ticks", "idle_since_ticks", "idle_until_ticks", "mem_free", "linear_free", "vram_free", "heap_high_water", "ndsp_queued",
             "ndsp_late", "ndsp_dry", "ndsp_peak_last", "ndsp_peak_max", "gpu_us_last", "gpu_us_max", "gpu_hang_count",
             "gpu_hang_frame", "clock_mode", "l2_on", "core2_claimed", "step_seq", "step_name", "selftest")  # fmt: skip
 
 
 def _idle_permille(counters: Counters, uptime_ms: int) -> tuple[int | None, ...] | None:
     """Each core's idle share of the counting window, in permille. ``idle_since_ticks`` is ticks since the probe started, so
-    the window is the uptime of the snapshot (in ticks) minus it; ``None`` when idle is not reported or the window is empty."""
+    the window is the uptime of the snapshot (in ticks) minus it. After a stop (ABI 1.2: ``idle_until_ticks`` nonzero) the window
+    ends at the stop, not at the snapshot. ``None`` when idle is not reported or the window is empty."""
     if counters.idle_ticks is None or counters.idle_since_ticks is None:
         return None
-    window = int(uptime_ms * TICKS_PER_MS) - counters.idle_since_ticks
+    end = counters.idle_until_ticks or int(uptime_ms * TICKS_PER_MS)
+    window = end - counters.idle_since_ticks
     if window <= 0:
         return None
     return tuple(min(1000, round(1000 * t / window)) for t in counters.idle_ticks)
 
 
+SCRIPT_PLAYING = 0x80  # overrides_active: a script is playing (the override mask uses bits 0 to 6)
+
+
+def overrides_active(counters: Counters) -> int | None:
+    """The app's published override mask, plus ``SCRIPT_PLAYING`` while a script plays; None when the app publishes none
+    (a minor below 2, or no cmd 6 to 9 ever ran in it)."""
+    if counters.ovr_mask is None or counters.ovr_state is None:
+        return None
+    return counters.ovr_mask | (SCRIPT_PLAYING if counters.ovr_state & 2 else 0)
+
+
 def _v2_summary(counters: Counters, uptime_ms: int) -> dict[str, Any]:
     """The ABI 1.1 fields: every key is present, ``None`` when the app is older or the group is not reported."""
-    out = {k: getattr(counters, k) for k in _V2_KEYS}
+    out: dict[str, Any] = {k: getattr(counters, k) for k in _V2_KEYS}
     if counters.step_seq is not None and counters.step_seq % 2 == 1:
         out["step_name"] = None  # the name is being written (O7); a reader retries
-    return {**out, "idle_permille": _idle_permille(counters, uptime_ms)}
+    permille = _idle_permille(counters, uptime_ms)
+    out["idle_permille"] = permille
+    if permille is not None:
+        out["idle_window"] = "stopped" if counters.idle_until_ticks else "running"
+        out["idle_note"] = (
+            "idle_permille is the idle ticks over the window from idle_since_ticks to "
+            + ("the stop" if counters.idle_until_ticks else "this snapshot")
+            + "; a suspend (sleep) inside the window stops the idle counters but not the window, so it reads low"
+        )
+    return out
 
 
 def summarise_counters(counters: Counters, header: Header, pub_uptime_ms: int | None = None) -> dict[str, Any]:

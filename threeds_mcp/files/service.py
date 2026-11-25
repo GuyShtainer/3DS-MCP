@@ -91,10 +91,13 @@ _PROBE_NAMES = {
     "req": re.compile(rf"req-({_HEX8})-({_HEX8})\.bin"),
     "go": re.compile(rf"go-({_HEX8})-({_HEX8})-({_HEX8})-({_HEX8})"),
     "rsp": re.compile(rf"rsp-({_HEX8})-({_HEX8})\.bin"),
+    "scr": re.compile(rf"scr-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.2 (K9b): the input script a ``script`` request names
+    "rec": re.compile(rf"rec-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.2 (K9b): the recording the app writes for a ``record`` request
 }
 _PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")
 PROBE_BOOT_NAME = "boot.txt"
 PUT_NEW_MAX_BYTES = 256  # a request is 64 bytes and a marker 4: anything bigger is a caller bug
+PUT_NEW_SCRIPT_MAX_BYTES = 16 + 16 * 36000  # a ``scr-`` file: the 16-byte header and at most 36,000 frames of 16 bytes
 
 
 def _tag(exc: BaseException, *, sent: bool, confirmed: bool) -> None:
@@ -740,9 +743,10 @@ class SdFiles:
         ``open_confirmed`` (see :func:`_tag`): not confirmed means the file may exist anyway. The whole call is capped
         at ``time_cap_s`` seconds. ``session``, ``seq`` and ``proc8`` are required and must match the name and its folder."""
         canon = self._canon(path)
-        _, kind, _fields = self._probe_name(canon, ("req", "go"), proc8=proc8, session=session, seq=seq)
-        if not data or len(data) > PUT_NEW_MAX_BYTES or 2 * len(data) > self.cap_bytes:
-            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {PUT_NEW_MAX_BYTES} bytes, got {len(data)}")
+        _, kind, _fields = self._probe_name(canon, ("req", "go", "scr"), proc8=proc8, session=session, seq=seq)
+        biggest = PUT_NEW_SCRIPT_MAX_BYTES if kind == "scr" else PUT_NEW_MAX_BYTES
+        if not data or len(data) > biggest or 2 * len(data) > self.cap_bytes:
+            raise Refused(Reason.BAD_ARGUMENT, f"put_new of a {kind} file takes 1 to {biggest} bytes (and at most half the transfer cap), got {len(data)}")
         state = _PutState(created=True)
         try:
             result = await self._thread(self._put_new_sync, canon, data, time_cap_s, on_sent, state)
@@ -851,7 +855,7 @@ class SdFiles:
         (``count`` None: at most the transfer cap, within 30 s) or ``count`` bytes from ``offset`` in one transfer.
         ``FileNotFoundError`` when the file is not there. The generic ``get`` is closed to this tree."""
         canon = self._canon(path)
-        self._probe_name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
+        self._probe_name(canon, ("rsp", "rec", "boot"), proc8=proc8, session=session, seq=seq)
         if offset < 0 or (count is not None and (count < 0 or count > self.cap_bytes)):
             raise Refused(Reason.BAD_ARGUMENT, "get_probe_answer needs a non-negative offset and a count within the transfer cap")
         if count is None:
@@ -861,7 +865,7 @@ class SdFiles:
     async def probe_size(self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None) -> int | None:
         """The size (read probe) of a probe answer or boot file (None when absent)."""
         canon = self._canon(path)
-        self._probe_name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
+        self._probe_name(canon, ("rsp", "rec", "boot"), proc8=proc8, session=session, seq=seq)
         return await self._thread(self._file_size_sync, canon)
 
     # ---- rm and the macro's delete ---------------------------------------------------------
