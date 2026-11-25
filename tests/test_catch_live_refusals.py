@@ -92,3 +92,17 @@ async def test_quiet_zero_is_never_refused_by_a_live_catch() -> None:
     assert (await quiet(None, 60)).reason is Reason.CATCH_LIVE
     bad = await quiet(None, 4000)
     assert bad.is_error and bad.reason is Reason.BAD_ARGUMENT
+
+
+@pytest.mark.parametrize("state, reason", [("running", Reason.CATCH_LIVE), ("stopped", Reason.CATCH_STOPPED)])
+async def test_errf_check_refused_catch_live(monkeypatch, tmp_path, state, reason) -> None:
+    """X12 (KP0): the A press on Rosalina's error screen reboots the console, so a live catch refuses before any shot or press
+    (the error screen is up in the fake, so an unguarded tool would press)."""
+    from tests.fakes.errflink import Rig
+    from tests.link.test_routing import anyio_backend  # noqa: F401, PLC0415
+
+    rig = Rig(monkeypatch, tmp_path)
+    rig.console.gdb = holder(state)
+    text = await rig.text("n3ds_errf_check")
+    assert text.startswith(f"REFUSED {reason.value}"), text
+    assert rig.world.shots == 0 and rig.world.presses == [] and rig.world.reboots == []

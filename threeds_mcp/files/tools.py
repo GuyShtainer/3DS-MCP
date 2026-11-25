@@ -29,7 +29,7 @@ from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
 from threeds_mcp.files.errdisp import parse_errdisp
 from threeds_mcp.files.grants import console_folder
 from threeds_mcp.files.local import default_put_sources, read_local
-from threeds_mcp.files.paths import basename, is_under, key
+from threeds_mcp.files.paths import basename, is_image_path, is_under, key
 from threeds_mcp.files.policy import Policy, in_probe_tree, never_write, wall_allows
 from threeds_mcp.files.savecopy import check_fits_a_lease, deadline_s, manifest_paths, save_copy
 from threeds_mcp.files.service import FilesFailed, SdFiles, sha1
@@ -59,6 +59,7 @@ LINK_CAP_BYTES = 4 * 1024 * 1024  # one link get (the stock cap is 30 s x the vF
 LINK_PUT_CAP_BYTES = 1024 * 1024  # one link put, until the H2 rows measure the block-write rate (M6b review S5)
 DUMPS_DIR = "sdmc:/luma/dumps"  # the link route also reads Luma's crash dumps (main loop's ruling on the M6b read scope)
 CRASH_DIRS = ("/luma/dumps/arm11", "/luma/dumps/arm9")
+IMAGE_FIX = "a game image or package never leaves the console"
 _CRASH_NAME = re.compile(r"[A-Za-z0-9_.\-]{1,100}")
 
 
@@ -144,6 +145,8 @@ class LinkFiles:
         """None when the link may read ``path``, else REFUSED ``path_policy`` (nothing is sent). The scope is the Mac's Policy read
         list (``kind``: stat, read or list) plus ``/luma/dumps``, never the console's wider wall (so not ``/luma/mcp/grants.txt``)."""
         canon = f"sdmc:{path}"
+        if is_image_path(canon):  # KP0: first, before the /luma/dumps and errdisp.txt exceptions; no grant or exception reopens it
+            return link._refused("path_policy", IMAGE_FIX)
         policy_ok = {"stat": self.policy.can_stat, "read": self.policy.can_read, "list": self.policy.can_list}[kind](canon)
         dumps = is_under(key(canon), key(DUMPS_DIR))
         if wall_allows("read", path) and (policy_ok or dumps or (kind in ("stat", "read") and path.casefold() == errfcheck.ERRDISP_PATH)):
@@ -280,6 +283,8 @@ def build_link_file_tools(
         if dir not in ("arm11", "arm9") or not _CRASH_NAME.fullmatch(name or "") or ".." in name:
             return refused(Reason.BAD_ARGUMENT, "dir is arm11 or arm9 and name is a plain file name from n3ds_crash_list")
         target = f"/luma/dumps/{dir}/{name}"
+        if is_image_path(f"sdmc:{target}"):  # KP0: the name pattern takes x.nds; an image is never read, whatever its folder
+            return refused(Reason.PATH_POLICY, IMAGE_FIX)
         decision = await runner.decide("n3ds_crash_get", link_only=True)
         got: dict[str, Any] = {}
 
@@ -340,9 +345,11 @@ def build_link_file_tools(
 
     async def n3ds_errf_check(session: GateSession) -> ToolResult:
         """Look at the top screen for Rosalina's error screen (an "An error occurred" fatal err:f that the debugger never sees)
-        and recover. No screen: OK "no error screen". With the screen: press A when input is armed (up to 5 s for the log
+        and recover. A live catch refuses it first (REFUSED catch_live or catch_stopped, before any press). No screen: OK "no error screen". With the screen: press A when input is armed (up to 5 s for the log
         to grow), force a reboot, then read /luma/errdisp.txt and say what it holds; the shot or the file is kept in the run
         folder. Needs the saved template errdisp-top (saved once at the first hardware sitting)."""
+        if (held := catch_guard(getattr(console, "gdb", None))) is not None:  # R1.7 / X12: the press reboots the console under a live catch
+            return held
         try:
             template = TemplateStore(templates_dir() if templates_dir else state_dir() / "templates").load(errfcheck.TEMPLATE_NAME)
         except TemplateError as exc:
