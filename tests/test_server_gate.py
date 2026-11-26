@@ -219,7 +219,23 @@ async def test_cancel_closes_the_socket_and_aborts_in_a_shielded_cleanup(isolate
             await anyio.sleep(0.005)
         tg.cancel_scope.cancel()
     assert guard.sockets_closed == 1 and guard.aborts == 1
-    assert guard.log[-1] == "abort" and h.gate.busy is False
+    assert "abort" in guard.log and h.gate.busy is False  # N5: the cancel now latches after the abort, so "abort" is not last
+    assert len(guard.latch_calls) == 1, "every UNKNOWN latches, an acknowledged abort included"
+
+
+async def test_a_top_level_cancel_mid_play_with_an_acknowledged_abort_is_unknown_and_latched(isolated_env):
+    """N5 (main-loop ruling): every UNKNOWN latches, an acknowledged abort included."""
+    h = build()
+    guard = h.rig.guard
+    guard.hang = anyio.Event()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(h.call, "n3ds_t_press")
+        while not guard.plays:
+            await anyio.sleep(0.005)
+        tg.cancel_scope.cancel()
+    line = [e for e in h.rig.run.entries if e["tool"] == "n3ds_t_press"][-1]
+    assert (line["class"], line["reason"]) == ("UNKNOWN", "cancelled")
+    assert guard.aborts == 1 and len(guard.latch_calls) == 1 and line["latch"]
 
 
 async def test_cancel_is_shielded_so_abort_survives_the_cancellation(isolated_env):

@@ -469,24 +469,23 @@ if [ -s "$T/dlist" ]; then
   out=$(python3 -I "$here/r14_recipes.py" --symbols "$T/own" "$T/dlist" 2>&1); rrc=$?
   [ "$rrc" -eq 0 ] || report "game data (R14 d): ${out:-r14_recipes.py failed (exit $rrc)}"
 fi
-if [ -s "$kinds" ] && grep -qv '^[[:space:]]*\(#.*\)\{0,1\}$' "$kinds"; then   # (f) only matters once kinds are listed
-  if [ "$mode" = history ]; then
-    : >"$T/seen_trees"
-    for c in $(git log $REFS --full-history --format=%H -- recipes 2>/dev/null); do
-      tr_id=$(git rev-parse -q --verify "$c:recipes" 2>/dev/null) || continue
-      grep -qxF "$tr_id" "$T/seen_trees" && continue
-      printf '%s\n' "$tr_id" >>"$T/seen_trees"
-      git ls-tree -r "$c" -- recipes 2>/dev/null | while IFS=$'\t' read -r meta path; do
-        case "$path" in *.toml) set -- $meta; printf '%s\t%s\n' "$path" "$(blobfile "$3")" ;; esac
-      done >"$T/rlist"
-      [ -s "$T/rlist" ] || continue
-      out=$(python3 -I "$here/r14_recipes.py" --recipes "$kinds" "$T/own" "$T/rlist" 2>&1); rrc=$?
-      [ "$rrc" -eq 0 ] || report "game data (R14 f, history, recipes tree of commit ${c%"${c#???????}"}): ${out:-r14_recipes.py failed (exit $rrc)}"
-    done
-  elif [ -s "$T/dlist" ]; then
-    out=$(python3 -I "$here/r14_recipes.py" --recipes "$kinds" "$T/own" "$T/dlist" 2>&1); rrc=$?
-    [ "$rrc" -eq 0 ] || report "game data (R14 f): ${out:-r14_recipes.py failed (exit $rrc)}"
-  fi
+# (f) always runs: an empty or missing kinds file reaches r14_recipes.py and fails closed ([NO_KINDS], S7), never skips
+if [ "$mode" = history ]; then
+  : >"$T/seen_trees"
+  for c in $(git log $REFS --full-history --format=%H -- recipes 2>/dev/null); do
+    tr_id=$(git rev-parse -q --verify "$c:recipes" 2>/dev/null) || continue
+    grep -qxF "$tr_id" "$T/seen_trees" && continue
+    printf '%s\n' "$tr_id" >>"$T/seen_trees"
+    git ls-tree -r "$c" -- recipes 2>/dev/null | while IFS=$'\t' read -r meta path; do
+      case "$path" in *.toml) set -- $meta; printf '%s\t%s\n' "$path" "$(blobfile "$3")" ;; esac
+    done >"$T/rlist"
+    [ -s "$T/rlist" ] || continue
+    out=$(python3 -I "$here/r14_recipes.py" --recipes "$kinds" "$T/own" "$T/rlist" 2>&1); rrc=$?
+    [ "$rrc" -eq 0 ] || report "game data (R14 f, history, recipes tree of commit ${c%"${c#???????}"}): ${out:-r14_recipes.py failed (exit $rrc)}"
+  done
+elif [ -s "$T/dlist" ]; then
+  out=$(python3 -I "$here/r14_recipes.py" --recipes "$kinds" "$T/own" "$T/dlist" 2>&1); rrc=$?
+  [ "$rrc" -eq 0 ] || report "game data (R14 f): ${out:-r14_recipes.py failed (exit $rrc)}"
 fi
 
 # ---- 9. IP (R14b): the consult's lines. Hits are listed as file:line, never content. The marker excuses only (l); an allow line

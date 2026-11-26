@@ -24,9 +24,11 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 # (A list inside, because an empty ``{}`` would be a dict; a lane writes ``"K1",`` on a line of its own.)
 MERGED_STEPS: frozenset[str] = frozenset(
     [
+        "K12",
         "K14",
         "K21",
         "K2",
+        "K22",
         "K3",
         "K4a",
         "K6-1",

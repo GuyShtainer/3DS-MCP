@@ -39,6 +39,7 @@ def repo(tmp_path):
     (r / "tools").mkdir()
     (r / "tools" / "own_title_ids.txt").write_text(f"# ours\n{OWN}  # the test app\n")
     (r / "tools" / "r14_fake_ids.txt").write_text(f"# R14b (j) is its own check (tests/test_public_check_ip.py); this id is made up\nfake {FOREIGN}\n")
+    (r / "tools" / "r14_kinds.txt").write_text("# throwaway kinds (S7: an empty or missing file fails closed)\nmem_write\n")
     (r / "deny.txt").write_text("literal:zz-no-such-private-value-zz\n")
     (r / ".git" / "info" / "exclude").write_text("deny.txt\n")
     return r
@@ -177,10 +178,21 @@ def test_recipe_with_no_manifest_fails(repo, mode):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_recipe_passes_while_the_kinds_file_is_empty(repo, mode):
+def test_recipe_fails_closed_while_the_kinds_file_is_empty(repo, mode):
+    """S7: an empty kinds file no longer skips R14 (f); r14_recipes.py reports it ([NO_KINDS]) and the check fails."""
     recipe_repo(repo, FOREIGN)
     put(repo, "tools/r14_kinds.txt", "")
-    expect_ok(repo, mode)
+    out = expect_fail(repo, mode, "f")
+    assert "no rev3 kind" in out, (mode, out)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_recipe_fails_closed_while_the_kinds_file_is_missing(repo, mode):
+    """S7: a missing kinds file is the same as an empty one."""
+    recipe_repo(repo, FOREIGN)
+    (repo / "tools" / "r14_kinds.txt").unlink()
+    out = expect_fail(repo, mode, "f")
+    assert "no rev3 kind" in out, (mode, out)
 
 
 def _local_recipe_repo(repo):
