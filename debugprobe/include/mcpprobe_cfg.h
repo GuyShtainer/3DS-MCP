@@ -61,6 +61,13 @@
 #ifndef MCPPROBE_REC_FRAMES
 #define MCPPROBE_REC_FRAMES 3600 /* the recording buffer holds this many frames (16 bytes each, in .bss); 0 = no recording (1-36000) */
 #endif
+/* ABI 1.3 (the frame hash ring and the touch log, KIT-PLAN 2.K9c). */
+#ifndef MCPPROBE_RING_FRAMES
+#define MCPPROBE_RING_FRAMES 4096 /* frame ring entries (40 bytes each, a named .bss array mcpprobe_frame_ring); a power of two, 256-4096; 0 = no ring */
+#endif
+#ifndef MCPPROBE_TOUCH_ENTRIES
+#define MCPPROBE_TOUCH_ENTRIES 1024 /* touch log entries (12 bytes each, mcpprobe_touch_ring); a power of two, 1-4096; 0 = no log */
+#endif
 #ifndef MCPPROBE_STACK_BYTES
 #define MCPPROBE_STACK_BYTES 16384
 #endif
@@ -73,6 +80,12 @@
 #endif
 #if MCPPROBE_SCRIPT_FRAMES < 0 || MCPPROBE_SCRIPT_FRAMES > 36000 || MCPPROBE_REC_FRAMES < 0 || MCPPROBE_REC_FRAMES > 36000
 #error "MCPPROBE_SCRIPT_FRAMES and MCPPROBE_REC_FRAMES must be 0-36000"
+#endif
+#if MCPPROBE_RING_FRAMES != 0 && (MCPPROBE_RING_FRAMES < 256 || MCPPROBE_RING_FRAMES > 4096 || (MCPPROBE_RING_FRAMES & (MCPPROBE_RING_FRAMES - 1)) != 0)
+#error "MCPPROBE_RING_FRAMES must be 0 or a power of two from 256 to 4096"
+#endif
+#if MCPPROBE_TOUCH_ENTRIES != 0 && (MCPPROBE_TOUCH_ENTRIES > 4096 || (MCPPROBE_TOUCH_ENTRIES & (MCPPROBE_TOUCH_ENTRIES - 1)) != 0)
+#error "MCPPROBE_TOUCH_ENTRIES must be 0 or a power of two up to 4096"
 #endif
 #if MCPPROBE_GPU_HANG_MS < 50 || MCPPROBE_GPU_HANG_MS > 60000
 #error "MCPPROBE_GPU_HANG_MS must be 50-60000"

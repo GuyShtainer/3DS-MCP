@@ -163,6 +163,21 @@ call to a libctru function goes to the probe's `__wrap_<name>`, which answers fr
 - **Timing.** A script frame is taken at each `hidScanInput`, whatever the app's frame rate; an app that scans twice a frame
   plays the script at twice the speed.
 
+## 5c. The frame hash ring and the touch log (ABI 1.3)
+
+Lets the server read, per frame, CRC-32s of the app's own frame buffers and (optionally) the two screens, the frame times, and
+every touch the app saw. The probe wraps nothing new; `hidScanInput`'s wrap logs the touch. Two calls are the app's:
+
+- `mcpprobe_frame_hash(slot, buf, len)` once per frame per buffer (slot 0 to 3): the probe CRC-32s it. `mcpprobe_frame_hash_gpu(slot)`
+  for a buffer the GPU renders (no CPU copy to hash): it is marked, not hashed. Neither call exists in a release build (the functions are not compiled in), so the app wraps each call in `#ifdef`.
+- `mcpprobe_touch_mapped(x, y)` after the app maps this frame's raw touch to its own coordinates: the probe stores the pair beside
+  the raw point. `mcpprobe_hash_screens(on)` is the same switch as cmd 12.
+- `mcpprobe_script_from_file(path)` loads, checks and arms a script from a path (the app's own file, no request needed).
+- **Settings** (`mcpprobe_cfg.h`): `MCPPROBE_RING_FRAMES` (default 4096, a power of two 256 to 4096, 163 840 bytes of `.bss`;
+  0 = no ring), `MCPPROBE_TOUCH_ENTRIES` (default 1024, a power of two up to 4096, 12 288 bytes; 0 = no log).
+- The hash costs time on the app thread (the counters show the dearest frame and the mean): measure frame times with the screen
+  slots off.
+
 ## 6. Things to know
 
 - **The probe writes only inside** `sdmc:/3ds-mcp/probe/<proc8>/` (creating `/3ds-mcp`, `/3ds-mcp/probe` and the folder

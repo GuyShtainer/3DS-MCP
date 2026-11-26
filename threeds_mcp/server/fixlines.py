@@ -104,6 +104,14 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # K12
     Reason.KIT_ABSENT: ("the kit app is not installed with a reviewed hash; install it (K16 hand setup page).", frozenset({R})),
     Reason.RESET_PART_FAILED: ("the reset part named failed; the others are listed with their results.", frozenset({F})),
+    # K21
+    Reason.STEREO_SELFCHECK: (
+        "the planted shift did not read back; the images may be too flat or too small for the tile size: try a larger tile, or another pair.",
+        frozenset({F}),
+    ),
+    Reason.STEREO_PAIR_MISSING: ("one eye's file of the pair is absent; take the shot pair again with right_eye=true.", frozenset({R})),
+    # K9c
+    Reason.RING_HASH_MISMATCH: ("a read's CRC-32 does not match its entries; read the ring again (n3ds_probe_ring).", frozenset({F})),
 }
 
 

@@ -12,6 +12,7 @@
 
 #include "../include/mcpprobe_types.h"
 #include "mcpprobe_abi.h"
+#include "mcpprobe_fring.h"
 #include "mcpprobe_override.h"
 #include "mcpprobe_ring.h"
 #include "mcpprobe_wire.h"
@@ -85,6 +86,12 @@ typedef struct {
 	uint32_t script_frames;
 	uint8_t *rec_buf;
 	uint32_t rec_frames;
+	/* ABI 1.3: the frame ring (a power of two, 256 to 4096 entries) and the touch log (a power of two). NULL / 0 leaves the
+	   hooks and cmds 10 and 11 inert (the dump says cap 0). */
+	mcpprobe_fr_entry *ring_buf;
+	uint32_t ring_frames;
+	mcpprobe_tr_entry *touch_buf;
+	uint32_t touch_frames;
 } mcpprobe_params;
 
 #define MCPPROBE_STAGING_BYTES(log_size) (MCPPROBE_PUB_BYTES + MCPPROBE_STATE_EXTRA_BYTES + (log_size))
@@ -190,6 +197,7 @@ typedef struct mcpprobe_core {
 	uint64_t span_t0[MCPPROBE_MAX_SPANS];
 	mcpprobe_v2_state v2;
 	mcpprobe_ovr ovr; /* ABI 1.2: overrides, the input script, the recording */
+	mcpprobe_fring fr; /* ABI 1.3: the frame ring and the touch log */
 } mcpprobe_core;
 
 /* 0 ok; <0 error (the header, if the mailbox fits at all, has init_error set and the core stays inert) */
@@ -208,6 +216,16 @@ void mcpprobe_core_apt_event(mcpprobe_core *c, int ev);
    thread is joined, mcpprobe_core_finish closes an answer handle left open (single-threaded by then). */
 void mcpprobe_core_stop(mcpprobe_core *c);
 void mcpprobe_core_finish(mcpprobe_core *c);
+
+/* ABI 1.3. The app's scan (the hidScanInput wrap calls this instead of mcpprobe_ovr_scan): the script / recording as before, plus the
+   scan count, the script's start tick and the touch log. */
+void mcpprobe_core_scan(mcpprobe_core *c, uint32_t real_held, uint16_t real_tx, uint16_t real_ty, int16_t real_cx, int16_t real_cy);
+/* Hash a buffer the app made on the CPU into slot 0..3 for this frame (CRC-32); the _gpu form marks a slot as GPU-made. */
+void mcpprobe_core_frame_hash(mcpprobe_core *c, int slot, const void *buf, size_t len);
+void mcpprobe_core_frame_hash_gpu(mcpprobe_core *c, int slot);
+/* "Where the app thought the tap landed" for this frame's down entry of the touch log. */
+void mcpprobe_core_touch_mapped(mcpprobe_core *c, int x, int y);
+void mcpprobe_core_hash_screens(mcpprobe_core *c, int on);
 
 int mcpprobe_core_log(mcpprobe_core *c, const char *text);
 int mcpprobe_core_counter(mcpprobe_core *c, const char *name);

@@ -1,4 +1,4 @@
-# debugprobe ABI 1.2
+# debugprobe ABI 1.3
 
 This is the contract between the C probe (this directory) and the Python side (`threeds_mcp/appprobe/`). It is the
 plan's section 4 (v3) written out, plus the choices the plan left open (marked **Choice**). The golden files in
@@ -305,7 +305,7 @@ At most 8 deletions per accepted request; the rest is done at the next one. A `h
 (nothing may follow the hush); every other command after its answer. `.tmp` files are removed at the first listing after
 start and before every answer. It deletes nothing else, and creates nothing outside the folder.
 
-## v2 counters block (ABI 1.1, 0x440 to 0x4F0; the 1.2 fields run to 0x510)
+## v2 counters block (ABI 1.1, 0x440 to 0x4F0; the 1.2 fields run to 0x510, the 1.3 fields to 0x548)
 
 Inside the counters' old reserved space, so the section stays 0x800 bytes and the pub snapshot (which copies it) and the
 file route carry it. A 1.0 reader never reads it; a 1.1 reader reads it only when the header's `abi_minor` is 1 or more.
@@ -384,3 +384,20 @@ The 3D slider getter is `static inline` in libctru and cannot be wrapped: an app
 **cmd 7 (override_clear)** turns every override off and stops a playing script. **The script and record file** is a 16-byte header `{char[4] magic; u32 version = 1; u32 frames; u32 crc32 of the frame bytes}` and 16 bytes per frame `{u32 held; u16 touch_x; u16 touch_y; i16 circle_x; i16 circle_y; u32 reserved = 0}`, at most 36000 frames (576,016 bytes). The script's magic is `MCPS`, the record's `MCPT`. `held` is the key mask `hidKeysHeld` returns; `hidKeysDown` and `hidKeysUp` are made from the change between two frames. A frame is taken at each `hidScanInput`; a script that has played its last frame stops overriding (the real input shows again) and the app's state keeps the last counts in `played`.
 
 **cmd 8 (script)** reads `scr-<s>-<q>.bin` (the same session and seq as the request), checks size, magic, count and CRC, then arms it. **cmd 9 (record)** starts recording `arg` frames at the next scan; when they are all taken the app writes `rec-<s>-<q>.bin` and the recording buffer is free again. Starting a record while one is running or unwritten is BUSY.
+
+## The frame hash ring and the touch log (ABI 1.3, cmds 10 to 12)
+
+Two arrays in the app's own named `.bss`, `mcpprobe_frame_ring` (a power of two from 256 to 4096 entries of 40 bytes, default 4096, `MCPPROBE_RING_FRAMES`) and `mcpprobe_touch_ring` (up to 4096 entries of 12 bytes, default 1024, `MCPPROBE_TOUCH_ENTRIES`), found by an emulator-side reader through their ELF symbols. A build with neither answers the dumps with cap 0 and count 0. The group bit is `v2_present` bit 8; a 1.2 mailbox has it clear and a 1.3 reader treats its fields as absent.
+
+**Counters 0x510 to 0x548.** `ring_head` 0x510 (the next slot, `ring_total` mod cap), `ring_total` 0x514 (entries ever written), `touch_head` 0x518, `touch_total` 0x51C, `ring_cap` 0x520, `touch_cap` 0x524, `hash_flags` 0x528 (bit 0 screen slots on, bit 1 frozen, bit 2 a screen had no linear buffer), `hash_ticks_max` 0x52C (the dearest frame's hashing in ticks), `hash_ticks_sum` 0x530 (u64), `script_first_tick` 0x538 (u64, the system tick of the first script frame served since the arm, 0: none), `hash_frames` 0x540 (the frames that hashed anything), 0x544 reserved. The block still ends at 0x800. **Choice:** `hash_frames` takes 4 of the 8 bytes the 1.2 block left reserved.
+
+**Frame entry (40 bytes).** `u32 frame` (the `hidScanInput` count including this frame's scan, 1-based, written last; 0xFFFFFFFF while the entry is being written), `u32 tick_delta` (system ticks since the previous frame end, 0 for the first, saturating at 0xFFFFFFFF), `u32 script_frame` (the script frame the scan served, 0xFFFFFFFF when none), `u16 slot_mask`, `u16 gpu_mask`, `u32 hash[6]`. Slots 0 to 3 are the app's buffers (`mcpprobe_frame_hash(slot, buf, len)` CRC-32s them; `mcpprobe_frame_hash_gpu(slot)` marks one as GPU-rendered: no hash, its `gpu_mask` bit set), 4 is the top screen (left eye) and 5 the bottom, hashed by the probe at frame end when cmd 12 turned the screen slots on. A screen the probe cannot read linearly (no getter and no linear default) gives `hash_flags` bit 2 and no hash. **Write order** (app thread): `frame` = 0xFFFFFFFF, barrier, `ring_total` + 1, barrier, the fields, barrier, `frame`. Hash time is counted in the counters, not in the entry.
+
+**Touch entry (12 bytes).** `u32 frame` (the scan count, written last), `u16 raw_x, raw_y` (the scan's touch point; 0xFFFF on the up entry), `u16 mapped_x, mapped_y` (what the app called `mcpprobe_touch_mapped(x, y)` with in the same frame; 0xFFFF if it did not). One entry per frame with the touch down, and one for the frame where it goes up. Frames with no touch write nothing.
+
+**Cmds 10 (dump_frames) and 11 (dump_touches)**, `arg` 0 to 4096 = the last N entries (0: all the ring holds). The answer is `rsp-<s>-<q>.bin`: the 32-byte response header (its payload CRC covers the dump header and the entries), then a 64-byte dump header, then `count` entries oldest first (the entry with index `h0 - count` first). Dump header: 0 `MCDF` (frames) or `MCDT` (touches), 4 version = 1, 8 entry_bytes, 0xC count, 0x10 `h0` (the total before the copy), 0x14 `h1` (the total after it), 0x18 cap (0: no ring in this build), 0x1C CRC-32 of the entries, 0x20 hash_flags, 0x24 hash_ticks_max, 0x28 hash_ticks_sum (u64), 0x30 hash_frames, 0x34 tick_hz, 0x38 script_first_tick (u64). **Drop rule (the reader's):** entry number `idx` = `h0 - count + i`. Drop it when its `frame` is 0xFFFFFFFF (it was being written) or when `idx < h1 - cap` (the slot was written again during the copy). The reader reports how many it dropped; it never guesses a dropped entry. A frames dump (cmd 10) that succeeds also ends a freeze.
+
+**Cmd 12 (hash_screens)**, `arg` 0 or 1: the screen slots off or on. Answer OK `{u32 status, u32 hash_flags after}`; status 1 (UNSUPPORTED) in a build with no ring. Frame times taken while the screen slots are on include the hashing and are not timing evidence.
+
+**Script header v2 (32 bytes).** `{char[4] "MCPS"; u32 version = 2; u32 frames; u32 crc32 of the frame bytes; u64 start_tick; u32 flags; u32 reserved = 0}`. No script frame is served before the system tick reaches `start_tick` (0: the next scan). `flags` bit 0 freezes the ring after the last script frame has its entry (`hash_flags` bit 1) until a frames dump; other bits and a nonzero reserved word are E_MAGIC. A v1 file (16-byte header) loads as before; an old v1-only probe given a v2 file answers E_SIZE, or E_MAGIC when the request's count is set to make the size match. The record file stays v1. The one-line check is by version: a bad version gives E_SIZE (the size is read as v1).
+

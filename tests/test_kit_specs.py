@@ -26,6 +26,7 @@ MERGED_STEPS: frozenset[str] = frozenset(
     [
         "K12",
         "K14",
+        "K21",
         "K2",
         "K22",
         "K3",
@@ -34,6 +35,7 @@ MERGED_STEPS: frozenset[str] = frozenset(
         "K6-2",
         "K8",
         "K9b",
+        "K9c",
     ]
 )
 

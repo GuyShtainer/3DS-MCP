@@ -9,7 +9,9 @@ is a FAILED. Nothing here writes app memory, imports the guard, or sends input.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+import json
 import logging
 import re
 import struct
@@ -34,7 +36,10 @@ from threeds_mcp.appprobe.clock import ClockFit
 from threeds_mcp.appprobe.frame import Frame, decode_frame, parse_too_big_payload
 from threeds_mcp.appprobe.hush import HushStateError, HushWindows
 from threeds_mcp.appprobe.request import (
+    CMD_DUMP_FRAMES,
+    CMD_DUMP_TOUCHES,
     CMD_FRAME,
+    CMD_HASH_SCREENS,
     CMD_HELLO,
     CMD_HUSH,
     CMD_IDLE,
@@ -46,6 +51,7 @@ from threeds_mcp.appprobe.request import (
     CMD_STATE,
     MIN_MINOR,
     RECORD_MAX_FRAMES,
+    RING_MAX_LAST,
     RESULT_BAD_SCREEN,
     RESULT_NO_EYE,
     RESULT_NO_FRAME,
@@ -58,6 +64,7 @@ from threeds_mcp.appprobe.request import (
     parse_reset_payload,
     record_name,
 )
+from threeds_mcp.appprobe.ring import TIMING_NOTE, RingMismatch, dump_bytes, parse_ring_dump, row_has_screens, summarize
 from threeds_mcp.appprobe.transport_files import (
     Answer,
     AppLink,
@@ -95,7 +102,8 @@ HIST_LABELS = ("<15", "<17.5", "<20", "<25", "<33.5", "<50", ">=50")  # ms
 MAX_LOG_LINES = 2000
 HUSH_EPS_S = 1.0  # scheduling slack in the precautionary window
 U32 = 1 << 32
-CMD_NAME = {CMD_IDLE: "idle", CMD_OVERRIDE: "override", CMD_OVERRIDE_CLEAR: "override_clear", CMD_SCRIPT: "script", CMD_RECORD: "record"}
+CMD_NAME = {CMD_IDLE: "idle", CMD_OVERRIDE: "override", CMD_OVERRIDE_CLEAR: "override_clear", CMD_SCRIPT: "script", CMD_RECORD: "record",
+            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens"}
 INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD})  # the ones that carry the run tag INPUTS_OVERRIDDEN
 SWEEP_TMPS_MAX = 4  # mirrors ``sweep_tmps(c, 4)`` in the core's ``answer()`` (pinned by tests/test_hostprobe_core.py)
 
@@ -188,7 +196,8 @@ def _scoped(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
 
 # ---------------------------------------------------------------------------------- deadlines (PLAN 5)
 def files_deadline_s(
-    timing: Timing, cmd: int, *, log_bytes: int = DEFAULT_LOG_BYTES, frame_bytes: int = 0, reset: bool = False, upload_bytes: int = 0
+    timing: Timing, cmd: int, *, log_bytes: int = DEFAULT_LOG_BYTES, frame_bytes: int = 0, reset: bool = False, upload_bytes: int = 0,
+    answer_bytes: int = 0,
 ) -> float:  # fmt: skip
     """A files tool's deadline: 10 s + R(probe_answer_ms, 0x940) [the hello, always budgeted] + R(W, b) of its command
     (+ R(probe_answer_ms, 36) for a ``reset``). ``frame_bytes`` is the file size of a frame answer (header + pixels)."""
@@ -199,6 +208,8 @@ def files_deadline_s(
         total += timing.request_part_s(timing.frame_answer_ms, 64 + frame_bytes)
     elif cmd == CMD_HUSH:
         total += timing.request_part_s(timing.answer_ms, HUSH_FILE_BYTES)
+    elif cmd in (CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES):
+        total += timing.request_part_s(timing.answer_ms, answer_bytes or RESET_FILE_BYTES)  # a ring dump: up to 160 KiB of entries
     elif cmd != CMD_HELLO:
         total += timing.request_part_s(timing.answer_ms, RESET_FILE_BYTES)
     if reset:
@@ -698,7 +709,7 @@ class ProbeService:
         M1 scope then counts writes from here."""
         self._hello_floor = self.transport.writes
 
-    async def _send(self, app: str, effect: Effect, cmd: int, **kwargs: Any) -> tuple[Ctx, Answer]:
+    async def _send(self, app: str, effect: Effect, cmd: int, *, need: int | None = None, answer_bytes: int = HUSH_FILE_BYTES, **kwargs: Any) -> tuple[Ctx, Answer]:
         """The common path of cmds 5 to 9: the precheck, a hello when the fit is gone, REFUSED ``probe_abi`` BEFORE any
         request byte for an app below the command's minor, the transcript's run tag, then the exchange."""
         manifest = self.manifest_of(app)
@@ -706,11 +717,11 @@ class ProbeService:
         ctx = await self._context(manifest)
         known = ctx.state.header
         if known is not None and known.boot_nonce == ctx.link.nonce:
-            self._require_minor(app, cmd, known)  # S1: the cached header of this boot settles it, so no hello is written first
+            self._require_minor(app, cmd, known, need)  # S1: the cached header of this boot settles it, so no hello is written first
         await self._ensure_ready(ctx, effect, cmd)
         self._after_hello()
         header = ctx.state.header
-        self._require_minor(app, cmd, header)
+        self._require_minor(app, cmd, header, need)
         if ctx.state.clock_fault:
             raise ProbeFailed(Reason.PROBE_CLOCK, f"{ctx.state.clock_fault}; no {CMD_NAME[cmd]} was requested")
         if cmd in INPUT_CMDS:
@@ -718,7 +729,7 @@ class ProbeService:
                 self._ovr_set.add(manifest.name)  # B1: n3ds_run_end names it while it is on, whether or not the answer comes
             self.run.record({"event": "run_tag", "tag": Tag.INPUTS_OVERRIDDEN.value, "cmd": CMD_NAME[cmd]})  # before the send: a lost answer may still have applied it
         try:
-            answer = await self._exchange(ctx, effect, cmd, answer_bytes=HUSH_FILE_BYTES, **kwargs)
+            answer = await self._exchange(ctx, effect, cmd, answer_bytes=answer_bytes, **kwargs)
         except ProbeFailed as exc:
             if cmd in INPUT_CMDS:
                 exc.data.setdefault("tags", [Tag.INPUTS_OVERRIDDEN.value])  # it may have applied: the run is tagged either way
@@ -727,8 +738,8 @@ class ProbeService:
         return ctx, answer
 
     @staticmethod
-    def _require_minor(app: str, cmd: int, header: Header | None) -> None:
-        need = MIN_MINOR[cmd]
+    def _require_minor(app: str, cmd: int, header: Header | None, need: int | None = None) -> None:
+        need = MIN_MINOR[cmd] if need is None else need
         if header is None or header.abi_minor < need or header.abi_major != 1:
             have = "unknown" if header is None else f"{header.abi_major}.{header.abi_minor}"
             raise Refused(Reason.PROBE_ABI, f"{CMD_NAME[cmd]} needs ABI 1.{need} and {app} reports {have}; nothing was sent")
@@ -826,7 +837,8 @@ class ProbeService:
         script per call. The app's own answer says how many frames it took."""
         data = self.script_bytes(file)
         frames = check_script(data)
-        _ctx, answer = await self._send(app, effect, CMD_SCRIPT, arg=frames, script=data)
+        v2 = struct.unpack_from("<I", data, 4)[0] == 2  # a version-2 header (start tick, freeze) is ABI 1.3: never sent to an older app
+        _ctx, answer = await self._send(app, effect, CMD_SCRIPT, need=3 if v2 else None, arg=frames, script=data)
         _status, taken = self._override_result(answer, "script")
         return {"frames": taken, "bytes": len(data), "tags": [Tag.INPUTS_OVERRIDDEN.value]}
 
@@ -839,6 +851,64 @@ class ProbeService:
         _status, taken = self._override_result(answer, "record")
         name = record_name(self.transport.session, answer.seq)
         return {"frames": taken, "file": f"{ctx.link.folder}/{name}", "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
+    @_scoped
+    async def ring(self, app: str, effect: Effect, kind: str = "frames", last: int = 600) -> dict[str, Any]:
+        """cmd 10 or 11 (ABI 1.3): the last ``last`` entries of the frame hash ring or the touch log. The dump is read from the
+        answer file, its CRC-32 checked, the drop rule applied; the entries go to ``frames.jsonl`` or ``touches.jsonl`` in the run
+        folder. REFUSED ``probe_abi`` below ABI 1.3 (nothing sent); FAILED ``ring_hash_mismatch`` on a bad CRC-32."""
+        if kind not in ("frames", "touches"):
+            raise Refused(Reason.BAD_ARGUMENT, "kind is frames or touches")
+        if isinstance(last, bool) or not isinstance(last, int) or not 1 <= last <= RING_MAX_LAST:
+            raise Refused(Reason.BAD_ARGUMENT, f"last must be 1 to {RING_MAX_LAST}")
+        cmd = CMD_DUMP_FRAMES if kind == "frames" else CMD_DUMP_TOUCHES
+        try:
+            _ctx, answer = await self._send(app, effect, cmd, arg=last, answer_bytes=dump_bytes(last, kind))
+            dump = parse_ring_dump(answer.response.payload, kind)
+        except RingMismatch as exc:
+            raise ProbeFailed(Reason.RING_HASH_MISMATCH, str(exc)) from exc
+        except ProbeDecodeError as exc:
+            raise decode_failure(exc, f"the {kind} dump is unusable", abi_settled=True) from exc
+        data = summarize(dump)
+        data["dropped_in_dump"] = dump.dropped
+        data["requested"] = last
+        if kind == "touches":
+            data["mapping"] = "identity: the distance is between the app's mapped point and the raw point (no manifest formula is read yet)"
+        data["limits"] = "the ring shows the content and pacing of the buffers hashed; it does not see scan-out tearing"
+        saved = self._save_ring(kind, dump)
+        if saved:
+            data["file"] = saved
+        return data
+
+    def _save_ring(self, kind: str, dump: Any) -> str:
+        info = self.run.current()
+        if info is None or not Path(info.folder).is_dir():
+            return ""
+        path = Path(info.folder) / "probe" / f"{kind}.jsonl"
+        try:
+            path.parent.mkdir(exist_ok=True)
+            with path.open("w") as out:
+                for e in dump.entries:
+                    row = dataclasses.asdict(e)
+                    if row_has_screens(e):  # by the row's own slot_mask, not by the flag at read time
+                        row["note"] = TIMING_NOTE
+                    out.write(json.dumps(row) + "\n")
+        except OSError as exc:
+            LOG.warning("cannot save the %s into the run folder: %s", kind, exc)
+            return ""
+        return str(path)
+
+    @_scoped
+    async def hash_screens(self, app: str, effect: Effect, on: bool) -> dict[str, Any]:
+        """cmd 12 (ABI 1.3): the screen slots of the frame ring on or off. Answer ``{status, hash_flags}``."""
+        _ctx, answer = await self._send(app, effect, CMD_HASH_SCREENS, arg=1 if on else 0)
+        p = answer.response.payload
+        if len(p) != 8:
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the hash_screens answer is {len(p)} bytes, expected 8")
+        status, flags = struct.unpack("<II", p)
+        if status:
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, "the app has no frame ring (hash_screens UNSUPPORTED)")
+        return {"screen_slots": "on" if flags & 1 else "off", "hash_flags": flags}
 
     # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
     def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:

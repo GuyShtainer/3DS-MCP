@@ -26,7 +26,7 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", 
               "n3ds_hash", "n3ds_crash_list", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
               "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete",
               "n3ds_3dsx_run", "n3ds_reset_to"}  # n3ds_reset_to is covered with fakes in tests/test_reset_to.py; n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
-LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff"}  # not gated: no transcript line
+LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth"}  # not gated: no transcript line
 
 
 async def accept_testapp(rig, name: str = "testapp") -> None:
@@ -151,12 +151,13 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_home")
         assert text.startswith("OK"), text
-        script = Path(folder) / "e2e.scr"  # K9b: the e2e app reports ABI 1.0, so each of the four is REFUSED probe_abi with no request byte
+        script = Path(folder) / "e2e.scr"  # K9b: the e2e app reports ABI 1.0, so each of the five is REFUSED probe_abi with no request byte
         script.write_bytes(encode_script([(0, 0, 0, 0, 0)] * 3))
         for tool, args in (("n3ds_probe_override", {"app": "testapp", "values": {"volume": 9}}),
                            ("n3ds_probe_override_clear", {"app": "testapp"}),
                            ("n3ds_probe_script", {"app": "testapp", "file": str(script)}),
-                           ("n3ds_probe_record", {"app": "testapp", "frames": 30})):  # fmt: skip
+                           ("n3ds_probe_record", {"app": "testapp", "frames": 30}),
+                           ("n3ds_probe_ring", {"app": "testapp", "kind": "frames", "last": 10})):  # fmt: skip
             text = await rig.call(tool, **args)
             assert text.startswith("REFUSED probe_abi") and "nothing was sent" in text, (tool, text)
         text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us
@@ -173,6 +174,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert (await rig.call("n3ds_release")).startswith("OK")
         text = await rig.call("n3ds_run_diff", run_a="nosuch-a", run_b="nosuch-b")  # the float | None signature over stdio
         assert text.startswith("REFUSED bad_argument"), text
+        text = await rig.call("n3ds_stereo_depth", left="nosuch-left.png", right="nosuch-right.png")  # K21: no file, so no work
+        assert text.startswith("REFUSED stereo_pair_missing"), text
         listed = {tool.name for tool in (await rig.session.list_tools()).tools}
         await rig.ir.quiet(0.6)
         packets = rig.ir.snapshot()

@@ -264,7 +264,7 @@ static void test_ovr_script_checks(void)
 	put_scr(&r, 7, b, len);
 	CHECK_EQ(ask(&r, 7, MCPPROBE_CMD_SCRIPT, 20, NULL, &st, &val), 0);
 	CHECK_EQ(st, MCPPROBE_OVR_E_MAGIC);
-	b[0] = 'M'; b[4] = 2;
+	b[0] = 'M'; b[4] = 3; /* version 3: neither 1 nor 2 (K9c: a version 2 file is a header v2 now) */
 	put_scr(&r, 8, b, len);
 	CHECK_EQ(ask(&r, 8, MCPPROBE_CMD_SCRIPT, 20, NULL, &st, &val), 0);
 	CHECK_EQ(st, MCPPROBE_OVR_E_MAGIC);

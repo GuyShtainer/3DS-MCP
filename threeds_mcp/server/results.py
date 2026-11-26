@@ -197,6 +197,11 @@ class Reason(str, Enum):
     # K12: reset to a known state (kit_absent is K10's word too; whichever lane lands first adds it, the other keeps one).
     KIT_ABSENT = "kit_absent"  # REFUSED: the kit app is not installed with a reviewed hash (a reset profile's save part before K10)
     RESET_PART_FAILED = "reset_part_failed"  # FAILED: a part of n3ds_reset_to failed; the others are listed with their results
+    # K21: stereo depth.
+    STEREO_SELFCHECK = "stereo_selfcheck"  # FAILED: the planted shift did not read back
+    STEREO_PAIR_MISSING = "stereo_pair_missing"  # REFUSED: one eye's file of the pair is absent
+    # K9c: the frame hash ring and the touch log.
+    RING_HASH_MISMATCH = "ring_hash_mismatch"  # FAILED: a read's CRC-32 does not match its entries
 
 
 @dataclass(frozen=True)

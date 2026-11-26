@@ -43,8 +43,8 @@ enum {
 	MCPPROBE_OVR_OK = 0,
 	MCPPROBE_OVR_E_UNSUPPORTED = 1, /* no script or record buffer in this build */
 	MCPPROBE_OVR_E_RANGE = 2,       /* a field out of range, an empty or unknown mask, or a frame count above the buffer */
-	MCPPROBE_OVR_E_SIZE = 3,        /* the script file is not 16 + 16 x frames bytes */
-	MCPPROBE_OVR_E_MAGIC = 4,       /* not "MCPS", or version not 1, or the header's count differs from the request's */
+	MCPPROBE_OVR_E_SIZE = 3,        /* the script file is not 16 + 16 x frames bytes (v1) or 32 + 16 x frames bytes (v2) */
+	MCPPROBE_OVR_E_MAGIC = 4,       /* not "MCPS", or version not 1 or 2, or the header's count differs from the request's, or a v2 flag above bit 0 / a nonzero reserved word */
 	MCPPROBE_OVR_E_CRC = 5,         /* the frames' CRC-32 differs from the header's */
 	MCPPROBE_OVR_E_READ = 6,        /* the script file could not be read */
 	MCPPROBE_OVR_E_BUSY = 7         /* a recording is running, or finished and not yet written to its file */
@@ -53,6 +53,8 @@ enum {
 /* the script (and record) file: a 16-byte header {magic, u32 version = 1, u32 frames, u32 crc32 of the frame bytes} and 16
    bytes per frame {u32 held, u16 touch x, u16 touch y, i16 circle x, i16 circle y, u32 reserved} */
 #define MCPPROBE_SCR_HDR_BYTES 16u
+#define MCPPROBE_SCR_HDR_V2_BYTES 32u /* ABI 1.3, header v2: {magic, u32 version = 2, u32 frames, u32 crc32, u64 start_tick, u32 flags, u32 reserved} */
+#define MCPPROBE_SCR_F_FREEZE 1u      /* v2 flags bit 0: the frame ring freezes after the script's last frame (until the next dump, cmd 10) */
 #define MCPPROBE_SCR_FRAME_BYTES 16u
 #define MCPPROBE_SCR_MAX_FRAMES 36000u
 
@@ -74,6 +76,11 @@ typedef struct mcpprobe_ovr {
 	uint32_t armed;      /* 1: the next scan plays frame idx */
 	uint32_t nframes, idx;
 	uint32_t played;     /* frames played since the last arm */
+	uint32_t hdr_bytes;  /* 16 (v1) or 32 (v2): where the frames start in the loaded script */
+	uint64_t start_tick; /* v2: no frame is served before the system tick reaches it (0: the next scan) */
+	uint32_t freeze_arm; /* v2 flags bit 0 of the loaded script: the ring freezes after its last frame (the core clears it when it does) */
+	uint64_t first_tick; /* the system tick of the first frame served since the last arm (0: none yet) */
+	uint32_t cur_script_idx; /* the script frame the last scan served, or 0xFFFFFFFF when it served none (app thread) */
 	uint32_t finished;   /* 1 after the last frame was played, until the next arm or clear */
 	/* the frame the app saw at its last scan (app thread only) */
 	uint32_t cur_valid, cur_held, cur_down, cur_up, last_held;
@@ -116,7 +123,8 @@ int mcpprobe_ovr_get_region(const mcpprobe_ovr *o, uint8_t *v);
 int64_t mcpprobe_ovr_time_offset(const mcpprobe_ovr *o);
 
 /* ---- the script ---- */
-/* Check a whole script file of `len` bytes against the request's frame count: MCPPROBE_OVR_OK or the E_* code. */
+/* Check a whole script file of `len` bytes against the request's frame count: MCPPROBE_OVR_OK or the E_* code. Takes header v1
+   and v2, each with its own size rule (the version word, when the file has 8 bytes, picks the header size). */
 int mcpprobe_ovr_script_check(const uint8_t *file, uint32_t len, uint32_t frames);
 /* A load begins: the script is unarmed and readers keep out until script_load_end (probe thread). */
 void mcpprobe_ovr_script_load_begin(mcpprobe_ovr *o);
@@ -129,6 +137,10 @@ int mcpprobe_ovr_script_playing(const mcpprobe_ovr *o);
 /* Called once per hidScanInput, after the real scan, with the real held mask, touch and circle. A playing script replaces
    them with its next frame (and a recording appends the frame the app will see). */
 void mcpprobe_ovr_scan(mcpprobe_ovr *o, uint32_t real_held, uint16_t real_tx, uint16_t real_ty, int16_t real_cx, int16_t real_cy);
+/* The same with the system tick of the scan: a v2 script with a start_tick serves nothing before it, and the first frame served
+   records its tick in first_tick. */
+void mcpprobe_ovr_scan_at(mcpprobe_ovr *o, uint64_t tick, uint32_t real_held, uint16_t real_tx, uint16_t real_ty, int16_t real_cx,
+                          int16_t real_cy);
 /* 1 and the value when the current frame is scripted. down/up are derived from the held mask of the previous frame. */
 int mcpprobe_ovr_get_held(const mcpprobe_ovr *o, uint32_t *v);
 int mcpprobe_ovr_get_down(const mcpprobe_ovr *o, uint32_t *v);
