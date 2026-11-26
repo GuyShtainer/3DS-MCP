@@ -70,17 +70,18 @@ from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
 from threeds_mcp.run import ClockStore, RecordError, RunStore
-from threeds_mcp.link.client import default_link_target
+from threeds_mcp.link.client import ResultKind, default_link_target
+from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.screens import Screens, build_screen_specs
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
 from threeds_mcp.screens.audio import build_audio_tools
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
-from threeds_mcp.server.linkrun import GrantView, LinkRunner
+from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
@@ -390,12 +391,13 @@ def build_wiring(
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]
-    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view)))  # K12
+    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests)))  # K12
     wiring.extras.append(lambda: _files_status(files))
     return wiring
 
 
-def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView) -> ResetDeps:
+def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView, link_files: LinkFiles,
+                manifests: ManifestRegistry, *, ops_of: Callable[[Any], Any] = FsOps) -> ResetDeps:
     """K12: ``n3ds_reset_to`` calls the tools already built (each keeps its own gate rules); the kit's save part is None until K10."""
     import anyio  # noqa: PLC0415
 
@@ -408,19 +410,43 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         return any(p.name == name for p in await client.processes())
 
     async def wait_job(job_id: str) -> tuple[str, str]:
-        while (job := jobs.get(job_id or None)) is not None and (snap := job.snapshot())["state"] == "running":
+        if not job_id:  # N10: jobs.get(None) answers the newest job, which is not this copy's
+            return "unknown", "the folder copy gave no job id"
+        while (job := jobs.get(job_id)) is not None and (snap := job.snapshot())["state"] == "running":
             await anyio.sleep(JOB_POLL_S)
         if job is None:
             return "unknown", "the folder copy is not in this server's list"
         return snap["state"], str(snap["message"] or "")
 
+    async def ls(session: Any, path: str) -> ToolResult:
+        """S5: list a folder the way ``remove_tree`` does, with the delete wall (a granted folder is write-only for n3ds_ls's read list)."""
+        target = link_files.path(path)
+        decision = await link_files.runner.decide("n3ds_reset_to", link_only=True)
+
+        def call(lk: Any, budget_s: float) -> Any:
+            refusal = link_files.wall("delete", f"{target.rstrip('/')}/x", None, link_files.runner.grants.folders)
+            return refusal if refusal is not None else ops_of(lk).list(target, budget_s)
+
+        def done(settled: Any) -> ToolResult:
+            if settled.kind is not ResultKind.OK:
+                return render(settled, f"ls {path}")
+            rows = [{"name": e.name, "size": e.size, "is_dir": e.is_dir, "mtime": e.mtime} for e in settled.value]
+            return ok(f"{len(rows)} entries in {path}", entries=rows, seen=len(rows), route="link")
+
+        return await link_files.runner.run(session, "n3ds_reset_to", f"ls {path}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+
+    def install_key(app: str) -> str:
+        """S1: the title id (hex, from the manifest) and the console's address; the app's name when there is no title id."""
+        tid = _title_id_of(manifests, app)
+        return f"{app}|{tid:016x}|{_console_host() or ''}" if tid is not None else f"{app}||{_console_host() or ''}"
+
     return ResetDeps(
-        catch_held=lambda: catch_guard(client), is_running=is_running,
+        catch_held=lambda: catch_guard(client), is_running=is_running, install_key=install_key,
         reboot=lambda session, force: fn["n3ds_reboot"](session, force),
         install=lambda session, path, app: fn["n3ds_title_install"](session, path, app),
         tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),
         wait_job=wait_job,
-        ls=lambda session, path: fn["n3ds_ls"](session, path),
+        ls=ls,
         rm=lambda session, path, recursive: fn["n3ds_rm"](session, path, recursive),
         launch=lambda session, app, catch: fn["n3ds_launch"](session, app, catch),
         time_offset=lambda session, app, ms: fn["n3ds_probe_override"](session, app, {"time_offset_ms": ms}),
