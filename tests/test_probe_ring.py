@@ -106,8 +106,31 @@ def test_the_summary_counts_slow_frames_and_the_hash_cost() -> None:
     assert s["frames_of_two_or_more_periods"] == 2 and s["slow_frames"] == [3, 4]
     assert s["hash_us_max"] == pytest.approx(6000, rel=0.01) and s["hash_us_mean"] == pytest.approx(4000, rel=0.01)
     assert s["screen_slots"] == "off" and "timing_note" not in s
-    on = ring.summarize(ring.parse_ring_dump(dump("frames", entries, flags=1), "frames"))
+    screens = [frame_entry(i + 1, slots=0x31) for i in range(3)]
+    on = ring.summarize(ring.parse_ring_dump(dump("frames", screens, flags=1), "frames"))
     assert on["screen_slots"] == "on" and on["timing_note"] == "slots on: not timing evidence"
+
+
+def test_a_frame_of_two_periods_that_ends_a_millisecond_early_is_slow() -> None:
+    short = 2 * PERIOD - HZ // 1000  # about 1 ms short of two 60 Hz periods, still a frame that missed one
+    s = ring.summarize(ring.parse_ring_dump(dump("frames", [frame_entry(1, 0), frame_entry(2, short), frame_entry(3, PERIOD + 50)]), "frames"))
+    assert s["slow_frames"] == [2] and s["frames_of_two_or_more_periods"] == 1
+
+
+def test_the_timing_note_follows_each_entrys_own_slot_mask_not_the_flag_at_read_time() -> None:
+    mixed = [frame_entry(1, slots=0x31), frame_entry(2, slots=0x01)]
+    off_now = ring.parse_ring_dump(dump("frames", mixed, flags=0), "frames")  # the slots were turned off after frame 1
+    assert ring.summarize(off_now)["timing_note"] == "slots on: not timing evidence"
+    plain = ring.parse_ring_dump(dump("frames", [frame_entry(1), frame_entry(2)], flags=1), "frames")  # on now, none of these rows hashed one
+    assert "timing_note" not in ring.summarize(plain)
+
+
+@pytest.mark.parametrize("h0,h1", [(2, 5), (9, 8)])
+def test_a_header_with_a_head_behind_the_count_or_the_end_before_the_head_is_a_bad_answer(h0: int, h1: int) -> None:
+    entries = [frame_entry(i + 1) for i in range(4)]
+    with pytest.raises(ProbeDecodeError) as exc:
+        ring.parse_ring_dump(dump("frames", entries, h0=h0, h1=h1), "frames")
+    assert exc.value.reason == "PROBE_BAD_ANSWER"
 
 
 def test_touch_summary_gives_the_count_and_the_largest_mapped_distance() -> None:
@@ -163,11 +186,11 @@ async def test_the_dump_goes_to_the_run_folder_as_jsonl(tmp_path) -> None:
     folder = tmp_path / "run"
     folder.mkdir()
     rig.service.run.current = lambda: type("I", (), {"folder": str(folder)})()  # type: ignore[method-assign]
-    rig.app.dumps[10] = lambda arg: dump("frames", [frame_entry(i + 1) for i in range(5)], flags=1)
+    rig.app.dumps[10] = lambda arg: dump("frames", [frame_entry(i + 1, slots=0x31 if i < 3 else 1) for i in range(5)], flags=0)
     data = await read_ring(rig, "frames", 5)
     rows = [json.loads(line) for line in Path(data["file"]).read_text().splitlines()]
     assert data["file"].endswith("frames.jsonl") and [r["frame"] for r in rows] == [1, 2, 3, 4, 5]
-    assert all(r["note"] == "slots on: not timing evidence" for r in rows) and data["timing_note"] == "slots on: not timing evidence"
+    assert [("note" in r) for r in rows] == [True, True, True, False, False] and data["timing_note"] == "slots on: not timing evidence"
 
 
 async def test_touches_give_the_count_and_the_largest_mapped_distance() -> None:

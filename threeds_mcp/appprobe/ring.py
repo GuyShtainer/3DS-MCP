@@ -23,6 +23,8 @@ _HEAD = struct.Struct("<4sIIIIIIIIIQIIQ")  # magic version entry_bytes count h0 
 _FRAME = struct.Struct("<IIIHH6I")
 _TOUCH = struct.Struct("<IHHHH")
 FLAG_SLOTS_ON, FLAG_FROZEN, FLAG_NO_LINEAR = 1, 2, 4
+SCREEN_SLOT_BITS = 0x30  # slot_mask bits 4 and 5: the entry hashed a screen (cmd 12 had the slots on for that frame)
+TIMING_NOTE = "slots on: not timing evidence"
 
 
 class RingMismatch(Exception):
@@ -72,6 +74,15 @@ class RingDump:
     def slots_on(self) -> bool:
         return bool(self.hash_flags & FLAG_SLOTS_ON)
 
+    @property
+    def screen_rows(self) -> bool:
+        """Any kept frame entry hashed a screen: its own slot_mask says so, not the flag at read time."""
+        return any(isinstance(e, FrameEntry) and row_has_screens(e) for e in self.entries)
+
+
+def row_has_screens(entry: object) -> bool:
+    return isinstance(entry, FrameEntry) and bool(entry.slot_mask & SCREEN_SLOT_BITS)
+
 
 def _bad(text: str) -> ProbeDecodeError:
     return ProbeDecodeError(REASON_BAD_ANSWER, text)
@@ -90,6 +101,8 @@ def parse_ring_dump(payload: bytes, kind: str) -> RingDump:
         raise _bad(f"the {kind} dump has {len(body)} entry bytes for {count} entries")
     if count > cap or (cap == 0 and count):
         raise _bad(f"the {kind} dump holds {count} entries in a ring of {cap}")
+    if h0 < count or h1 < h0:
+        raise _bad(f"the {kind} dump header is wrong (h0 {h0}, h1 {h1}, count {count})")
     if zlib.crc32(body) & 0xFFFFFFFF != crc:
         raise RingMismatch(f"the {kind} dump's CRC-32 does not match its {count} entries")
     dump = RingDump(kind, count, h0, h1, cap, flags, t_max, t_sum, n_frames, hz, first)
@@ -124,7 +137,7 @@ def summarize(dump: RingDump) -> dict[str, object]:
         "frozen": bool(dump.hash_flags & FLAG_FROZEN), "screen_without_linear_buffer": bool(dump.hash_flags & FLAG_NO_LINEAR),
     }  # fmt: skip
     if dump.kind == "frames":
-        slow = [e for e in dump.entries if e.tick_delta >= 2 * hz // 60 and e.tick_delta != 0]
+        slow = [e for e in dump.entries if e.tick_delta >= 1.5 * hz / 59.83 and e.tick_delta != 0]
         out["frames_of_two_or_more_periods"] = len(slow)
         out["slow_frames"] = [e.frame for e in slow[:20]]
         out["hash_us_max"] = round(dump.hash_ticks_max * 1e6 / hz, 1)
@@ -136,6 +149,6 @@ def summarize(dump: RingDump) -> dict[str, object]:
         out["touches"] = len(dump.entries)
         out["mapped_entries"] = len(pairs)
         out["largest_mapped_distance"] = round(far, 2)
-    if dump.slots_on:
-        out["timing_note"] = "slots on: not timing evidence"
+    if dump.screen_rows:
+        out["timing_note"] = TIMING_NOTE
     return out

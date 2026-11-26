@@ -746,7 +746,7 @@ static void cmd_record(mcpprobe_core *c, const mcpprobe_req *rq)
    that, since its payload CRC covers both (the entries' CRC-32 is combined with the header's). Written like answer(): a tmp
    file, a check before every step, the rename last. `ring_ok` says whether this build has the ring (cap 0 in the header if
    not: an empty dump is still an answer). */
-static int answer_dump(mcpprobe_core *c, int touches, uint32_t want)
+static int answer_dump(mcpprobe_core *c, int touches, uint32_t want, int *was_frozen)
 {
 	mcpprobe_fring *f = &c->fr;
 	char tmp[MCPPROBE_PATH_MAX], bin[MCPPROBE_PATH_MAX];
@@ -766,6 +766,7 @@ static int answer_dump(mcpprobe_core *c, int touches, uint32_t want)
 	if (!sweep_tmps(c, 4)) {
 		return ANS_SKIPPED;
 	}
+	*was_frozen = MP_LD(&f->frozen) == 1u; /* before the head: a freeze that starts during the copy is not in this dump */
 	if (cap != 0u) {
 		h0 = MP_LD_ACQ(touches ? &f->tr_total : &f->fr_total); /* the snapshot of the head */
 		n = want == 0u || want > cap ? cap : want;
@@ -895,15 +896,15 @@ static int answer_dump(mcpprobe_core *c, int touches, uint32_t want)
 static void cmd_dump(mcpprobe_core *c, const mcpprobe_req *rq)
 {
 	uint32_t t;
-	int ck, st, touches = rq->cmd == MCPPROBE_CMD_DUMP_TOUCHES;
+	int ck, st, was_frozen = 0, touches = rq->cmd == MCPPROBE_CMD_DUMP_TOUCHES;
 	ck = check(c, c->cur.exp, &t);
 	if (ck != CK_OK) {
 		account(c, ck_to_ans(ck));
 		return;
 	}
-	st = answer_dump(c, touches, rq->arg);
+	st = answer_dump(c, touches, rq->arg, &was_frozen);
 	if (st == ANS_OK) {
-		if (!touches && MP_LD(&c->fr.frozen) == 1u) { /* N5: the dump has read the frozen ring; the freeze ends with it */
+		if (!touches && was_frozen && MP_LD(&c->fr.frozen) == 1u) { /* N5: the dump read the ring already frozen; the freeze ends with it */
 			MP_ST(&c->fr.frozen, 0u);
 			MP_AND(&c->ctr->v2.hash_flags, ~MCPPROBE_HF_FROZEN);
 		}

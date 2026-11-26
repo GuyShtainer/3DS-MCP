@@ -64,7 +64,7 @@ from threeds_mcp.appprobe.request import (
     parse_reset_payload,
     record_name,
 )
-from threeds_mcp.appprobe.ring import RingMismatch, dump_bytes, parse_ring_dump, summarize
+from threeds_mcp.appprobe.ring import TIMING_NOTE, RingMismatch, dump_bytes, parse_ring_dump, row_has_screens, summarize
 from threeds_mcp.appprobe.transport_files import (
     Answer,
     AppLink,
@@ -875,12 +875,12 @@ class ProbeService:
         if kind == "touches":
             data["mapping"] = "identity: the distance is between the app's mapped point and the raw point (no manifest formula is read yet)"
         data["limits"] = "the ring shows the content and pacing of the buffers hashed; it does not see scan-out tearing"
-        saved = self._save_ring(kind, dump, data.get("timing_note"))
+        saved = self._save_ring(kind, dump)
         if saved:
             data["file"] = saved
         return data
 
-    def _save_ring(self, kind: str, dump: Any, note: object) -> str:
+    def _save_ring(self, kind: str, dump: Any) -> str:
         info = self.run.current()
         if info is None or not Path(info.folder).is_dir():
             return ""
@@ -890,8 +890,8 @@ class ProbeService:
             with path.open("w") as out:
                 for e in dump.entries:
                     row = dataclasses.asdict(e)
-                    if note:
-                        row["note"] = note
+                    if row_has_screens(e):  # by the row's own slot_mask, not by the flag at read time
+                        row["note"] = TIMING_NOTE
                     out.write(json.dumps(row) + "\n")
         except OSError as exc:
             LOG.warning("cannot save the %s into the run folder: %s", kind, exc)

@@ -211,7 +211,7 @@ NO_ANSWER_TEXT = {
     "override_clear": "no answer; the overrides may still be cleared late; send override_clear again to be sure",
     "script": "no answer; the script may still start late; send override_clear to stop it",
     "record": "no answer; a recording may still start late and write a rec- file",
-    "dump_frames": "no answer; the dump only reads: ask again (a late answer file is removed by the app's clean-up); a script's freeze is not ended",
+    "dump_frames": "no answer; ask again (a late answer file is removed by the app's clean-up); a script's freeze may have ended",
     "dump_touches": "no answer; the dump only reads: ask again (a late answer file is removed by the app's clean-up)",
     "hash_screens": "no answer; the screen slots may or may not have changed: the next counters show hash_flags",
 }

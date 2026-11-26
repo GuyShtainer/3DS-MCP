@@ -169,7 +169,7 @@ Lets the server read, per frame, CRC-32s of the app's own frame buffers and (opt
 every touch the app saw. The probe wraps nothing new; `hidScanInput`'s wrap logs the touch. Two calls are the app's:
 
 - `mcpprobe_frame_hash(slot, buf, len)` once per frame per buffer (slot 0 to 3): the probe CRC-32s it. `mcpprobe_frame_hash_gpu(slot)`
-  for a buffer the GPU renders (no CPU copy to hash): it is marked, not hashed. Both are no-ops in a release build.
+  for a buffer the GPU renders (no CPU copy to hash): it is marked, not hashed. Neither call exists in a release build (the functions are not compiled in), so the app wraps each call in `#ifdef`.
 - `mcpprobe_touch_mapped(x, y)` after the app maps this frame's raw touch to its own coordinates: the probe stores the pair beside
   the raw point. `mcpprobe_hash_screens(on)` is the same switch as cmd 12.
 - `mcpprobe_script_from_file(path)` loads, checks and arms a script from a path (the app's own file, no request needed).

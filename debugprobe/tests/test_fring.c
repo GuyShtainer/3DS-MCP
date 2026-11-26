@@ -584,6 +584,50 @@ static void test_fr_freeze_at_script_end(void)
 	rig_free(&r);
 }
 
+static void freeze_during_cb(fake *f, int op)
+{
+	static int done;
+	rig *r = (rig *)f->user;
+	if (op == OP_WRITE && !done && r != NULL) {
+		done = 1;
+		for (uint32_t i = 0; i < 3; i++) {
+			frame_at(r, 1000, 0); /* the script's 5th frame ends here: the freeze starts during the dump */
+		}
+	} else if (op == OP_OPEN_W) {
+		done = 0;
+	}
+}
+
+/* S1: a dump whose head was taken before the freeze does not hold the frozen tail, so it must not end the freeze */
+static void test_fr_freeze_started_during_a_dump_stays(void)
+{
+	rig r;
+	uint8_t b[32 + 16 * 5 + 16];
+	uint32_t len, st;
+	dumpinfo d;
+	ready(&r, 256, 0, 8);
+	len = make_v2(b, 5, 0, MCPPROBE_SCR_F_FREEZE);
+	load_script(&r, ++g_seq, b, len, 5, &st);
+	CHECK_EQ(st, MCPPROBE_OVR_OK);
+	frames(&r, 3);
+	CHECK_EQ(rig_ctr(&r)->v2.hash_flags & MCPPROBE_HF_FROZEN, 0);
+	r.f.user = &r;
+	r.f.on_op = freeze_during_cb;
+	ask_dump(&r, MCPPROBE_CMD_DUMP_FRAMES, 0, &d);
+	r.f.on_op = NULL;
+	CHECK(d.ok);
+	CHECK_EQ(d.h0, 3);
+	CHECK((rig_ctr(&r)->v2.hash_flags & MCPPROBE_HF_FROZEN) != 0); /* the script ended during the copy: still frozen */
+	frames(&r, 50);
+	CHECK_EQ(rig_ctr(&r)->v2.ring_total, 5);
+	ask_dump(&r, MCPPROBE_CMD_DUMP_FRAMES, 0, &d);                 /* a dump that read it frozen ends it */
+	CHECK(d.ok);
+	CHECK_EQ(d.h0, 5);
+	frames(&r, 2);
+	CHECK_EQ(rig_ctr(&r)->v2.ring_total, 7);
+	rig_free(&r);
+}
+
 static void test_fr_no_freeze_without_flag(void)
 {
 	rig r;
@@ -691,6 +735,7 @@ void run_fring(void)
 	RUN(test_fr_v2_start_tick_and_first_tick);
 	RUN(test_fr_v1_script_still_loads);
 	RUN(test_fr_freeze_at_script_end);
+	RUN(test_fr_freeze_started_during_a_dump_stays);
 	RUN(test_fr_no_freeze_without_flag);
 	RUN(test_fr_wire_args);
 	RUN(test_fr_no_ring_build);

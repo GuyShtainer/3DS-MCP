@@ -288,7 +288,7 @@ def build_probe_tools(
         hashing cost per frame (max and mean, in microseconds), the screen slots' state (frame times taken with the slots on are
         marked "slots on: not timing evidence"), and for touches the count and the largest distance between the app's mapped
         point and the raw point. The entries go to frames.jsonl or touches.jsonl in the run folder. It does not see scan-out
-        tearing. A frames read ends a freeze a script left. An app below ABI 1.3 is refused (probe_abi); a dump whose CRC-32
+        tearing. A frames read ends a freeze a script left. An app below ABI 1.3 is refused (probe_abi); a read whose CRC-32
         does not match its entries is failed (ring_hash_mismatch)."""
         pre_ring({"app": app, "kind": kind, "last": last})
         try:
