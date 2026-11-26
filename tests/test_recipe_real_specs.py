@@ -1,0 +1,112 @@
+"""K7-1 fix round (Opus review S1, N2, N8): recipes planned against the REAL wired specs and tool groups, not the fakes."""
+
+from __future__ import annotations
+
+import pytest
+
+import threeds_mcp.recipes.plan as plan_module
+from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator
+from threeds_mcp.config import ConsoleConfig, write_console_config
+from threeds_mcp.recipes.plan import plan, tool_parameters
+from threeds_mcp.recipes.schema import RecipeError, parse_recipe
+from threeds_mcp.recipes.steps import STEP_TYPES
+from threeds_mcp.server import app
+from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.server.groups import Group, ToolSelection
+from threeds_mcp.server.wiring import build_wiring
+
+IDENT = ServerIdentity(4711, "test", "KQZT")
+INPUTS = {"cia": "/work/build/testapp.cia", "build_id": "20261102-abc"}
+HEADER = MINI.split("[[step]]")[0]
+
+
+async def _no_neutral() -> int:
+    raise AssertionError("no test here sends neutral")
+
+
+@pytest.fixture
+def real():
+    """The real wiring (every lane's specs) around a loopback console.toml: the registry's own spec table."""
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y", tools=None))
+    registry, _ = app.assemble_wiring(build_wiring(neutral=_no_neutral), identity=IDENT)
+    return registry._specs  # noqa: SLF001
+
+
+def shown(specs, group: Group) -> set[str]:
+    selection = ToolSelection(group, "test")
+    return {name for name in specs if selection.shows(name)}
+
+
+def run(specs, text, name="mini", group=Group.ALL, inputs=None):
+    flags = flags_of(*ALL_FLAGS, "log_read_running", *{f for spec in specs.values() for f in spec.required_flags})  # every flag the real specs name: on
+    recipe = parse_recipe(name, text.encode(), log_read_running=flags("log_read_running"))
+    return plan(recipe, make_manifest(), specs, shown(specs, group), sdk_validator(), flags, inputs or {}, parameters=tool_parameters)
+
+
+WINDOW = HEADER + '[[step]]\ndo = "press"\nbuttons = ["A"]\ntimed = "w"\n[[step]]\ndo = "sleep"\nseconds = 2\ntimed = "w"\n'
+DROPS = HEADER + '[[step]]\ndo = "ask_human"\nsay = "Pull the cable"\ndrops_link = true\n'
+
+
+def test_s1_a_press_and_sleep_window_lists_quiet_and_needs_all_against_the_real_specs(real):
+    got = run(real, WINDOW)
+    assert "n3ds_quiet" in got.tools_called and got.groups_needed == "all"
+    first, last = got.main_steps[-2], got.main_steps[-1]
+    assert first.calls[0].tool == "n3ds_quiet" and first.calls[0].args["seconds"] > 0
+    assert last.calls[-1].tool == "n3ds_quiet" and last.calls[-1].args == {"seconds": 0}
+    for group in (Group.CORE, Group.DEFAULT):
+        with pytest.raises(RecipeError, match="n3ds_quiet") as info:
+            run(real, WINDOW, group=group)
+        assert info.value.code == "hidden"
+
+
+@pytest.mark.parametrize("group", [Group.CORE, Group.DEFAULT])
+def test_n2_a_drops_link_ask_human_names_preflight_under_the_real_core_and_default_groups(real, group):
+    with pytest.raises(RecipeError, match="n3ds_preflight") as info:
+        run(real, DROPS, group=group)
+    assert info.value.code == "hidden"
+    assert run(real, DROPS).groups_needed == "all"
+
+
+# one step per built kind that SMOKE does not already carry; each planned alone against the real specs
+EXTRA = {
+    "catch": ('do = "catch"', '[[finally]]\ndo = "catch_end"\n'),
+    "catch_end": ('do = "catch"\n[[step]]\ndo = "catch_end"', '[[finally]]\ndo = "catch_end"\n'),
+    "processes": ('do = "processes"', ""),
+    "context": ('do = "context"\nname = "test_app"', ""),
+    "sequence": ('do = "sequence"\nsteps = [{ buttons = ["A"], ms = 100 }]', ""),
+    "touch": ('do = "touch"\nx = 10\ny = 10', ""),
+    "swipe": ('do = "swipe"\nx0 = 10\ny0 = 10\nx1 = 50\ny1 = 50\nms = 300', ""),
+    "expect_screen": ('do = "expect_screen"\ntemplate = "title_screen"', ""),
+    "home": ('do = "home"', ""),
+    "health": ('do = "health"', ""),
+    "sleep": ('do = "sleep"\nseconds = 2', ""),
+    "list": ('do = "list"\npath = "sdmc:/3ds-mcp/testapp/"', ""),
+    "save_copy": ('do = "save_copy"', ""),
+    "camera": ('do = "camera"', ""),
+    "crash_check": ('do = "crash_check"', ""),
+    "preflight": ('do = "preflight"', ""),
+    "ask_human": ('do = "ask_human"\nsay = "Press the button"', ""),
+    "expect_probe": ('do = "expect_probe"\nwhat = "status"', ""),
+    "hang": ('do = "catch"\n[[step]]\ndo = "hang"', '[[finally]]\ndo = "catch_end"\n'),
+    "break": ('do = "catch"\n[[step]]\ndo = "break"\nat = "g_frame"', '[[finally]]\ndo = "catch_end"\n'),
+    "watchpoint": ('do = "catch"\n[[step]]\ndo = "watchpoint"\nvar = "g_frame"', '[[finally]]\ndo = "catch_end"\n'),
+    "var": ('do = "catch"\n[[step]]\ndo = "var"\nname = "g_frame"\ncheck = { op = "==", value = 1 }', '[[finally]]\ndo = "catch_end"\n'),
+    "override": ('do = "override"\nvalues = { slider = 40 }', '[[finally]]\ndo = "override_clear"\n'),
+    "override_clear": ('do = "override_clear"', ""),
+    "audio": ('do = "audio"\nseconds = 5', ""),
+}
+
+
+def test_n8_every_built_kind_plans_against_the_real_wired_specs(real, monkeypatch):
+    """The recipe SMOKE plus one step per remaining built kind. (The look, smoke and fail finally shapes of PLAN 11 are
+    not planned here: the main loop rules on their 238 s first, S4.)"""
+    monkeypatch.setattr(plan_module, "RECIPE_FINALLY_MAX_S", 400.0)  # SMOKE's finally pulls four logs: S4, not this test's subject
+    smoke = run(real, SMOKE, name="smoke", inputs=INPUTS)
+    carried = {p.step.do for p in smoke.steps}
+    built = {d for d, t in STEP_TYPES.items() if t.built and not t.refused}
+    assert not (built - carried - set(EXTRA)) - {"script"}, built - carried - set(EXTRA)
+    for kind, (step, final) in EXTRA.items():
+        got = run(real, MINI + f"[[step]]\n{step}\n{final}")
+        assert got.main_steps[-1].budget_s >= 0 and got.tools_called, kind
+    text = MINI.replace("[build]", '[inputs.f]\nkind = "text"\n[build]') + '[[step]]\ndo = "script"\nfile = { input = "f" }\n'
+    assert run(real, text, inputs={"f": "/work/script.bin"}).tools_called

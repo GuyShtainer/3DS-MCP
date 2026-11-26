@@ -143,7 +143,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
             assert text.startswith("REFUSED not_caught"), (tool, text)
         text = await rig.call("n3ds_hang_check", seconds=2)  # K3: no catch lives either
         assert text.startswith("REFUSED hang_not_caught"), text
-        for tool, args in (("n3ds_regs", {}), ("n3ds_threads", {}), ("n3ds_backtrace", {}), ("n3ds_memmap", {}), ("n3ds_var", {"name": "g_frame"})):
+        for tool, args in (("n3ds_regs", {}), ("n3ds_threads", {}), ("n3ds_backtrace", {}), ("n3ds_memmap", {}), ("n3ds_var", {"name": "g_frame"}),
+                      ("n3ds_wait_for_global", {"symbol": "g_frame", "value": 1})):
             text = await rig.call(tool, **args)  # K6: the read tools refuse the same way with no catch
             assert text.startswith("REFUSED not_caught"), (tool, text)
         text = await rig.call("n3ds_catch_attach", app="testapp", start=[])  # an empty start list is refused before any packet
@@ -245,8 +246,8 @@ async def test_cancellation_over_the_protocol_stops_the_script_and_ends_neutral(
     last_a = max(t for t, packet in timed if packet == a)
     first_neutral = min(t for t, packet in timed if t > last_a and packet == NEUTRAL_PACKET)
     assert first_neutral - cancelled_at < 0.5, f"neutral {first_neutral - cancelled_at:.3f} s after the cancel"
-    assert "LATCH" not in status.split("\n", 1)[0], status  # a confirmed abort is not a latch
-    assert after.startswith("OK"), after  # the server keeps working after a cancel
+    assert "LATCH" in status.split("\n", 1)[0], status  # N5 (main-loop ruling): the cancel ends UNKNOWN, and every UNKNOWN latches
+    assert "REFUSED latch_set" in after, after  # so the next console call is refused until a human clears the latch
 
 
 async def test_both_combos_are_refused_before_any_packet(isolated_env):
