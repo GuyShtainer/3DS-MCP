@@ -26,7 +26,7 @@ def anyio_backend():
     return "asyncio"
 
 
-def texture(seed=1, cell=10):
+def texture(seed=1, cell=4):
     """A random smooth luma field (bilinear over a coarse random grid), rows of ints 0..255."""
     rng = random.Random(seed)
     gw, gh = W // cell + 2, H // cell + 2
@@ -245,3 +245,212 @@ async def test_one_call_at_search_128_ends_within_10_seconds(tmp_path):
     res = await call(tmp_path, lp, rp, search_px=128, limit_px=100)
     assert time.monotonic() - start < 10
     assert res.cls is ResultClass.OK and res.data["shift_median"] == pytest.approx(96, abs=0.6)
+
+
+# ---- the as-built review's fix round (S1 to S5, N3, N5, call 6) ----
+
+
+def _repeat(seed, period=32, sigma=0.0):
+    """A texture that repeats every ``period`` px along x (row noise included), plus noise of ``sigma`` levels."""
+    rng = random.Random(seed)
+    base = texture(seed)
+    noise = random.Random(seed + 1)
+    return [[max(0, min(255, base[y][x % period] + round(noise.gauss(0, sigma)))) for x in range(W)] for y in range(H)]
+
+
+def test_a_32_px_repeating_texture_is_never_ok_with_a_false_shift():  # S1
+    left = _repeat(21, sigma=3)
+    right = [[left[y][(x - 6) % W] for x in range(W)] for y in range(H)]  # right(x + 6) = left(x), to the noise
+    right = [[max(0, min(255, v + round(random.Random(y).gauss(0, 3)))) for v in row] for y, row in enumerate(right)]
+    tiles = readings(left, right, tile=16, search=64)
+    ok = [t for t in tiles if t.status == "ok"]
+    assert all(abs(t.shift - 6) <= 1 for t in ok), sorted({round(t.shift) for t in ok})  # no false shift
+    assert sum(t.status == "ambiguous" for t in tiles) >= 0.5 * len(tiles), sorted({t.status for t in tiles})
+
+
+def test_the_rival_rule_is_best_plus_0_4_of_the_gap_to_the_median():  # S1
+    assert stereo.rival_ambiguous(0, 4, 10) and stereo.rival_ambiguous(100, 140, 200)
+    assert not stereo.rival_ambiguous(0, 5, 10) and not stereo.rival_ambiguous(100, 141, 200)
+    assert stereo.RIVAL_APART == 8 and stereo.RIVAL_SHARE == 0.4
+
+
+@pytest.mark.parametrize("count, within", [(0, False), (1, False), (7, False), (8, True)])
+def test_within_limit_needs_8_measured_tiles(count, within):  # S1
+    tiles = [stereo.Tile(16 * i, 0, "ok", 1.0) for i in range(count)]
+    assert stereo.summarise(tiles, 5.0)["within_limit"] is within
+
+
+def test_one_over_limit_tile_among_many_is_not_within_limit():
+    tiles = [stereo.Tile(16 * i, 0, "ok", 1.0) for i in range(10)] + [stereo.Tile(0, 16, "ok", 9.0)]
+    assert stereo.summarise(tiles, 5.0)["within_limit"] is False
+
+
+async def test_a_pair_with_no_textured_overlap_is_ok_and_not_within_limit(tmp_path):  # S5
+    left = texture(31)
+    lp, rp = pair(tmp_path, left, texture(998))  # nothing in the right eye matches the left
+    res = await call(tmp_path, lp, rp)
+    assert res.cls is ResultClass.OK and res.data["within_limit"] is False and res.data["measured"] < 8
+
+
+@pytest.mark.parametrize("shift, search", [(40, 32), (140, 128)])
+def test_a_pair_beyond_the_cap_never_comes_back_ok(shift, search):  # S2
+    left = texture(32)
+    right = paste(left, [(0, 400 - shift, 0, 240, shift)])
+    tiles = readings(left, right, search=search)
+    assert not [t for t in tiles if t.status == "ok"], sorted({(t.status, t.shift) for t in tiles if t.status == "ok"})
+
+
+def test_an_interior_tile_with_no_clear_valley_is_ambiguous_not_edge_or_ok():  # S2
+    tiles = readings(texture(33), texture(998))
+    middle = [t for t in tiles if 80 <= t.x <= 300]
+    assert middle and all(t.status in ("ambiguous", "capped") for t in middle)
+    assert any(t.status == "ambiguous" for t in middle)
+
+
+def test_the_valley_test_runs_on_the_interior_too(monkeypatch):  # S2
+    monkeypatch.setattr(stereo, "_valley", lambda costs, best: True)
+    tiles = readings(texture(33), texture(998))
+    assert [t for t in tiles if 80 <= t.x <= 300 and t.status == "ok"]  # shallow guesses leak through without the test
+
+
+def test_the_selfcheck_plants_the_cap_and_one_less(monkeypatch):  # S3
+    seen = []
+    real = stereo.shifted
+    monkeypatch.setattr(stereo, "shifted", lambda rows, plant: (seen.append(plant), real(rows, plant))[1])
+    passed, _ = stereo.self_check(texture(34), 16, 32)
+    assert passed and seen == [16, 15]
+
+
+def test_the_selfcheck_fails_when_the_fine_pass_is_removed(monkeypatch):  # S3
+    real = stereo.match_tiles
+    coarse_only = lambda a, b, tile, search: [  # noqa: E731
+        stereo.Tile(t.x, t.y, t.status, None if t.shift is None else round(t.shift / 4) * 4) for t in real(a, b, tile, search)]
+    monkeypatch.setattr(stereo, "match_tiles", coarse_only)
+    passed, reading = stereo.self_check(texture(34), 16, 32)
+    assert not passed and reading["plant_px"] == 15
+
+
+def test_a_half_pixel_shift_needs_the_parabola(monkeypatch):
+    left = texture(35, cell=14)
+    a, b = paste(left, [(0, 400, 0, 240, 4)]), paste(left, [(0, 400, 0, 240, 5)])
+    half = [[(p + q + 1) // 2 for p, q in zip(ra, rb)] for ra, rb in zip(a, b)]  # 4.5 px
+
+    def error():
+        got = [t.shift for t in inside(readings(left, half), 40, 340, 0, 240) if t.status == "ok"]
+        assert len(got) >= 20
+        return sum(abs(v - 4.5) for v in got) / len(got)
+
+    assert error() <= 0.3
+    monkeypatch.setattr(stereo, "_parabola", lambda costs, best: 0.0)
+    assert error() >= 0.49  # whole pixels only: half a pixel off every time
+
+
+@pytest.mark.parametrize("search", [4, 8, 12])
+def test_a_shift_within_2_px_of_a_small_cap_is_read(search):  # S4
+    left = texture(36)
+    for shift in (search - 2, search - 1):
+        tiles = readings(left, paste(left, [(0, 400 - shift, 0, 240, shift)]), search=search)
+        got = inside(tiles, 24, 360 - shift, 0, 240)
+        reads = [t for t in got if t.status == "ok"]
+        assert reads and len(reads) >= 0.8 * len(got), (search, shift, sorted({t.status for t in got}))
+        assert all(abs(t.shift - shift) <= 0.5 for t in reads), (search, shift)
+
+
+def test_the_coarse_cap_rules():  # S5
+    assert stereo.coarse_status(9, -9, 9, 9) == "capped" and stereo.coarse_status(-9, -9, 9, 9) == "capped"
+    assert stereo.coarse_status(9, -9, 10, 10) is None  # inside the cap
+    assert stereo.coarse_status(5, -9, 5, 9) == "edge" and stereo.coarse_status(-4, -4, 9, 9) == "edge"  # the image's cut
+    assert stereo.coarse_status(0, -9, 9, 9) is None
+
+
+def test_the_fine_cap_rules():  # S5
+    window = list(range(10, 19))
+    assert stereo.fine_status(32, window, -40, 32, 32) == "capped"
+    assert stereo.fine_status(18, window, -40, 18, 32) == "edge" and stereo.fine_status(10, window, 10, 40, 32) == "edge"
+    assert stereo.fine_status(14, window, -40, 40, 32) is None
+
+
+def test_a_tile_cut_to_under_half_its_shifts_is_edge():  # S5
+    assert stereo.window_cut(5, 4, 8) and stereo.window_cut(-2, 5, 8) and not stereo.window_cut(-8, 8, 8)
+
+
+def test_a_tile_near_the_image_cut_with_a_shallow_best_is_edge_and_not_a_value():  # S5
+    tiles = readings(texture(37), texture(998), search=128)
+    right_edge = [t for t in tiles if t.x >= 400 - 16 - 8]
+    assert right_edge and all(t.status in ("edge", "capped", "ambiguous") and t.shift is None for t in right_edge)
+    assert any(t.status == "edge" for t in tiles)
+
+
+def test_shift_p95_is_not_the_max():  # S5
+    tiles = [stereo.Tile(16 * i, 0, "ok", float(i % 10)) for i in range(99)] + [stereo.Tile(0, 16, "ok", 100.0)]
+    got = stereo.summarise(tiles, 50.0)
+    assert got["shift_max"] == 100.0 and got["shift_p95"] == 9.0
+
+
+def test_a_plant_read_back_on_85_percent_of_tiles_fails(monkeypatch):  # S5
+    left = texture(38)
+    real = stereo.match_tiles
+
+    def wrong(share):
+        def run(a, b, tile, search):
+            tiles = real(a, b, tile, search)
+            bad = int(len(tiles) * share)
+            return [stereo.Tile(t.x, t.y, t.status, None if i < bad or t.shift is None else t.shift) for i, t in enumerate(tiles)]
+        return run
+
+    monkeypatch.setattr(stereo, "match_tiles", wrong(0.15))
+    passed, reading = stereo.self_check(left, 16, 32)
+    assert not passed and 0.8 <= reading["read_back"] / reading["textured_tiles"] <= 0.9
+    monkeypatch.setattr(stereo, "match_tiles", wrong(0.05))
+    assert stereo.self_check(left, 16, 32)[0]
+
+
+async def test_two_files_5_seconds_apart_are_not_one_instant(tmp_path):  # S5
+    import os
+
+    left = texture(39)
+    lp, rp = pair(tmp_path, left, paste(left, [(0, 400, 0, 240, 4)]))
+    near = await call(tmp_path, lp, rp)
+    assert near.data["same_instant"] is True
+    stamp = Path(rp).stat().st_mtime
+    os.utime(rp, (stamp - 5, stamp - 5))
+    far = await call(tmp_path, lp, rp)
+    assert far.data["same_instant"] is False and far.data["instant_gap_s"] == pytest.approx(5, abs=0.2)
+    assert "not one instant" in far.text
+
+
+async def test_a_run_folder_in_a_git_tree_still_gives_the_numbers(tmp_path):  # S5, coder's call 6
+    left = texture(40)
+    lp, rp = pair(tmp_path, left, paste(left, [(0, 400, 0, 240, 4)]))
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: SimpleNamespace(folder=tmp_path / "repo" / "run")))
+    res = await stereo.build_stereo_tools(console, directory=lambda: tmp_path)[0].fn(left=lp, right=rp)
+    assert res.cls is ResultClass.OK and res.data["saved"] is False and res.data["measured"] > 0
+    assert "not saved" in res.text and not (tmp_path / "repo" / "run" / "stereo").exists()
+
+
+async def test_a_write_error_does_not_fail_the_measurement(tmp_path, monkeypatch):  # coder's call 6
+    left = texture(41)
+    lp, rp = pair(tmp_path, left, paste(left, [(0, 400, 0, 240, 4)]))
+
+    def broken(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(stereo, "write_evidence", broken)
+    res = await call(tmp_path, lp, rp)
+    assert res.cls is ResultClass.OK and res.data["saved"] is False and "disk full" in res.text
+
+
+async def test_the_reply_says_run_folder_only_when_a_run_is_open(tmp_path):  # N3
+    left = texture(42)
+    lp, rp = pair(tmp_path, left, paste(left, [(0, 400, 0, 240, 4)]))
+    none = await call(tmp_path, lp, rp)
+    assert "saved stereo-1.png" in none.text and "run folder" not in none.text
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: SimpleNamespace(folder=tmp_path / "run")))
+    some = await stereo.build_stereo_tools(console, directory=lambda: tmp_path)[0].fn(left=lp, right=rp)
+    assert "in the run folder" in some.text
+
+
+def test_the_description_says_the_instants_are_the_macs_file_times():  # N5
+    spec = stereo.build_stereo_tools(SimpleNamespace(run=None))[0]
+    assert "Mac's file times" in spec.description and "not the console's" in spec.description
