@@ -335,6 +335,11 @@ class ManifestRegistry:
         known = {f.name for f in dataclasses.fields(Manifest)}
         return Manifest(**{k: v for k, v in fields.items() if k in known})
 
+    def digest(self, name: str) -> str | None:
+        """The accepted manifest's full digest (what a recipe's plan pins and the runner re-reads between steps), or None."""
+        model = self._model(name)
+        return model.digest if model else None
+
     def widening_digest(self, name: str) -> str | None:
         """The accepted manifest's widening digest (what the install confirm is recorded against), or None."""
         model = self._model(name)

@@ -980,6 +980,11 @@ class Runner:
         left.extend(self._left_cb())
         return left
 
+    @property
+    def catch_sent(self) -> bool:
+        """True while a catch or catch launch sent state and no OK catch_end or close followed (the wiring's ``catch_state`` reads it)."""
+        return self._catch_sent
+
     def overrides_left(self) -> list[str]:
         """The run-end report ``overrides_left`` (K9b), beside the catch report. It changes no verdict."""
         return list(self._overrides_cb())
