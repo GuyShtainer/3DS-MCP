@@ -168,6 +168,14 @@ class EffectLedger:
                 found += [f"{effect} in {title}" for effect in self.live_effects(console, title)]
         return found
 
+    def clear_run(self, console_id: str) -> None:
+        """A new run starts on this console (X11 b): drop its tags and its save copies, so nothing earlier in the server's life
+        counts toward the new run. Its live effects stay: they are on the console, not in a run's bookkeeping. Local state
+        only, sends nothing."""
+        self._tags.pop(console_id, None)
+        for key in [k for k in self._copies if k[0] == console_id]:
+            del self._copies[key]
+
     # ---- the live record (S3) --------------------------------------------------------------------
     def _path(self, console_id: str) -> Path:
         return (self.directory or state_dir()) / f"{LIVE_PREFIX}{check_console_id(console_id)}{LIVE_SUFFIX}"

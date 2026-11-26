@@ -140,3 +140,14 @@ def test_error_path_names_no_secret():
         config.write_console_config(config.ConsoleConfig("127.0.0.2"))
     assert "s3cret-pw" not in str(info.value) and "guy" not in str(info.value)
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_recipe_dirs_round_trip_type_check_and_dumps():
+    cfg = config.ConsoleConfig("127.0.0.1", recipe_dirs=("/srv/a b", 'q"x'))
+    assert "recipe_dirs = [" in config.dumps(cfg)
+    path = config.write_console_config(cfg)
+    assert config.read_console_config(path).recipe_dirs == ("/srv/a b", 'q"x')
+    assert "recipe_dirs" not in config.dumps(config.ConsoleConfig("127.0.0.1"))
+    path.write_text('host = "127.0.0.1"\nrecipe_dirs = "x"\n', encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        config.read_console_config(path)

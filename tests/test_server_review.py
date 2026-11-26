@@ -202,13 +202,13 @@ async def test_sr7_step5_the_server_logs_the_request_meta_keys(isolated_env, cap
 
 # ---------------------------------------------------------------- fix-round extras (not in the review)
 async def test_a_cancel_whose_abort_is_acknowledged_sends_no_direct_neutral_and_says_so(isolated_env):
-    """SR-2 keeps today's behaviour when the guard acknowledges: no extra neutral, no latch; the line records it."""
+    """SR-2 keeps today's behaviour when the guard acknowledges: no extra neutral; the line records it. N5 (main-loop ruling): the UNKNOWN now latches, through the guard (acknowledged, so no pending file)."""
     h = build()
     h.rig.guard.hang = anyio.Event()
     with anyio.move_on_after(0.3):
         await h.call("n3ds_t_press")
     lines = _entries_for(h, "n3ds_t_press")
-    assert not h.rig.neutral_calls and not h.rig.guard.pending and not h.rig.guard.latch_calls
+    assert not h.rig.neutral_calls and not h.rig.guard.pending and len(h.rig.guard.latch_calls) == 1
     assert lines and lines[-1]["neutral"] == "guard" and lines[-1]["class"] == "UNKNOWN"
 
 
