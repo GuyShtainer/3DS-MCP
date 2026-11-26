@@ -289,7 +289,7 @@ def build_grant_tools(runner: LinkRunner, view: GrantView, log: GrantLog | None 
         "Let the AI write to SD folders the user names (1 to 8 per call; one GRANT_ADD each, read back with GRANT_LIST, and a "
         "line in the private grant log). `user_words` is the user's own sentence, quoted as typed; empty is REFUSED. "
         + GRANT_DESCRIPTION + " A grant covers the folder and everything under it until revoked. Never grantable: /, /luma, "
-        "/Nintendo 3DS, /gm9, /boot9strap, /3ds-mcp/link, root files, alias forms, a path that is a file."
+        "the console's system data folder, /gm9, /boot9strap, /3ds-mcp/link, root files, alias forms, a path that is a file."
     )
     n3ds_grant_revoke.__doc__ = (
         "Take back a folder grant (or all=true for every one), only when the user asks in chat. `user_words` is the user's "

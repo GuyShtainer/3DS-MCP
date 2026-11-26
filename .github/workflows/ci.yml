@@ -32,6 +32,8 @@ jobs:
           else echo "no pyproject.toml yet, skipping"; fi
       - name: Public gate (whole history)
         run: tools/public_check.sh --history
+      - name: Public gate (working tree)
+        run: tools/public_check.sh --tree
       - name: Public gate self-test
         run: tools/test_public_check.sh
 

@@ -518,5 +518,14 @@ ip_token_checks
 check_pattern "IP (R14b l): commerce word" -Ei '(^|[^A-Za-z0-9_])(donat(e|es|ed|ing|ion|ions)|sponsor(s|ed|ing|ship)?|patreon|ko-fi|paypal|buy me a coffee)([^A-Za-z0-9_]|$)' "$WORD_FILES" 1
 check_pattern "IP (R14b m): kana or CJK text (no Japan-facing promotion)" -E "$(printf '\343[\201-\203]|[\344-\351]|\343[\220-\277]|\357\275[\246-\277]|\357\276[\200-\237]')" "$WORD_FILES" 1
 
+# ---- 10. IP (S12), --tree only: once the break-any or memory flag exists, the README must not say "your own apps only" ----
+# Not in --staged (the pre-commit hook and a merge are not blocked by it); the push gate and CI run --tree. Hits are file:line.
+if [ "$mode" = tree ] && [ -f threeds_mcp/calibration.py ] && [ -f README.md ]; then
+  if sed -n '/^FLAG_NAMES/,/^)/p' threeds_mcp/calibration.py | grep -Eq '"(gdb_break_any|gdb_mem)"'; then
+    out=$(grep -nEi -e 'your own apps only|restricted to your own apps' README.md | cut -d: -f1 | sed 's/^/README.md:/' | sort -u)
+    [ -n "$out" ] && report "IP (S12): a break or memory flag is in FLAG_NAMES but the README still says the tools are for your own apps only, at:"$'\n'"$(printf '%s\n' "$out" | sed 's/^/  /')"
+  fi
+fi
+
 [ "$fail" -eq 0 ] && echo "public_check: OK ($mode)"
 exit "$fail"

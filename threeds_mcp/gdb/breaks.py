@@ -265,7 +265,8 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
     async def n3ds_break(session: GateSession, at: str, on: bool = True) -> ToolResult:
         """Set (on=true) or clear (on=false) a breakpoint of the caught app at a function, symbol+offset or 0x address inside its
         own code. Only for a build with a clean build record, or, with the gdb_break_any flag on, a 0x address (odd: Thumb) inside a
-        code mapping of a title we did not build; at most 8 per session. The app stops there (see n3ds_catch_log)."""
+        code mapping of a title we did not build; at most 8 per session. The app stops there (see n3ds_catch_log).
+        For offline use on your own console, with software you own."""
         live = live_session(client)
         view = await target(live, on)
         if view is None:
@@ -311,7 +312,8 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         """Set (on=true) or clear (on=false) a watchpoint on a global (.data or .bss variable of the caught app) that holds 1, 2 or 4
         bytes inside one aligned word; kind write, read or access. One watchpoint per console. Only for a build with a clean
         build record. With the gdb_break_any flag on, a title we did not build takes a 0x address in var and a size (1, 2 or 4) inside an
-        rw- Private or Continuous mapping. A build with a record uses its symbol's size; a size other than 4 is refused there."""
+        rw- Private or Continuous mapping. A build with a record uses its symbol's size; a size other than 4 is refused there.
+        For offline use on your own console, with software you own."""
         live = live_session(client)
         view = await target(live, on)
         if view is None:
