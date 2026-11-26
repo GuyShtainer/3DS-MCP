@@ -415,6 +415,7 @@ class RunInfo:
     label: str
     started_utc: str
     verdict: str = ""
+    owner: str = ""  # "" a plain run (n3ds_run_start), "recipe" a recipe's run (only n3ds_recipe_end may close it)
 
 
 class RunFacade(Protocol):
@@ -424,12 +425,13 @@ class RunFacade(Protocol):
         """The open run, or None."""
         ...
 
-    def start(self, label: str) -> RunInfo:
-        """Open a run folder and its transcript."""
+    def start(self, label: str, *, owner: str = "") -> RunInfo:
+        """Open a run folder and its transcript (``owner``: ``"recipe"`` tags a recipe's run)."""
         ...
 
-    def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None) -> RunInfo:
-        """Close the run with PASS / FAIL / UNPROVEN (``latched``: the live latch reason, which refuses PASS)."""
+    def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None, owner: str = "") -> RunInfo:
+        """Close the run with PASS / FAIL / UNPROVEN (``latched``: the live latch reason, which refuses PASS;
+        ``owner`` must equal the run's owner tag)."""
         ...
 
     def record(self, entry: Mapping[str, Any]) -> None:

@@ -290,8 +290,12 @@ class RunStore:
             if self._info is not None and not self._first_latch:
                 self._first_latch = str(reason)[:200] or "latch"
 
-    def start(self, label: str) -> RunInfo:
+    def start(self, label: str, *, owner: str = "") -> RunInfo:
         """Open ``runs/<UTC stamp>-<label>/`` and write the header line.
+
+        ``owner`` tags the run (PLAN phase 4 5.8): ``""`` is a plain run (``n3ds_run_start``), ``"recipe"`` a recipe's
+        run. Only an ``end`` with the same owner may close it. The tag lives in memory with the open run and is
+        reported by ``current().owner``; it is not written into the (signed) transcript.
 
         Refused (``RunRefused``) when a run is open in this store (no implicit end), when another live store
         (another process, or another store in this one) owns an open run, or when the label is empty after cleaning.
@@ -316,7 +320,7 @@ class RunStore:
                 sink.open()
                 _fsync_dir(folder)
                 self._write_marker(folder, now)
-                self._info = RunInfo(str(folder), clean, _utc(now))
+                self._info = RunInfo(str(folder), clean, _utc(now), owner=str(owner))
                 self._calls, self._console_calls, self._classes, self._unknown = 0, 0, {}, 0
                 self._latch_history, self._last_latch, self._first_latch = [], "", ""
                 self._emit(sink, {
@@ -332,8 +336,11 @@ class RunStore:
                 raise
             return self._info
 
-    def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None) -> RunInfo:
+    def end(self, verdict: Verdict, note: str = "", *, latched: str | None = None, owner: str = "") -> RunInfo:
         """Write the end line (with its summary) and close the run.
+
+        ``owner`` must equal the open run's owner tag (``""`` for a plain run); otherwise ``RunRefused("recipe_owned")``
+        and nothing changes (a plain caller cannot close a recipe's run, and a recipe cannot close a plain one).
 
         PASS is refused when ``latched`` is a reason (the caller passes the live latch), when any latch was seen
         during the run (``note_latch`` or a recorded ``latch``), when a call in this run or any earlier one is an
@@ -345,6 +352,8 @@ class RunStore:
                 raise RunRefused("bad_verdict", f"verdict must be one of {', '.join(VERDICTS)}")
             if self._info is None or self._sink is None:
                 raise RunRefused("no_run", "no run is open")
+            if owner != self._info.owner:
+                raise RunRefused("recipe_owned", self._owner_text(owner))
             if verdict == "PASS":
                 self._check_pass(latched)
             summary = {
@@ -357,7 +366,7 @@ class RunStore:
             except RecordError:
                 self._release(keep_marker=True)  # the next start closes this run (UNPROVEN) once the disk works
                 raise
-            finished = RunInfo(self._info.folder, self._info.label, self._info.started_utc, verdict)
+            finished = RunInfo(self._info.folder, self._info.label, self._info.started_utc, verdict, self._info.owner)
             self._abandon()
             return finished
 
@@ -420,6 +429,32 @@ class RunStore:
         }  # fmt: skip
 
     # ---- PASS rules -----------------------------------------------------------------------
+    @staticmethod
+    def _owner_text(owner: str) -> str:
+        if owner:
+            return "this run is not a recipe's run (it has another owner); end it with n3ds_run_end"
+        return "this run belongs to a recipe; use n3ds_recipe_end"
+
+    def pass_refusal(self, latched: str | None) -> str | None:
+        """Why ``end("PASS", latched=latched)`` would be refused right now, or None (PLAN 5.9 point 3d, review 2 M5).
+
+        The same rules as ``end``'s, in the same order, under the same lock, with no side effect: nothing is written,
+        counted or closed. The text equals the ``RunRefused`` text ``end`` would raise. The owner is not judged (the
+        caller is the run's owner). With no run open it says so."""
+        refusal = self.pass_refusal_error(latched)
+        return refusal.text if refusal is not None else None
+
+    def pass_refusal_error(self, latched: str | None) -> RunRefused | None:
+        """Like ``pass_refusal`` but returns the ``RunRefused`` (its ``code`` and ``text``), or None."""
+        with self._lock:
+            if self._info is None or self._sink is None:
+                return RunRefused("no_run", "no run is open")
+            try:
+                self._check_pass(latched)
+            except RunRefused as exc:
+                return exc
+            return None
+
     def _check_pass(self, latched: str | None) -> None:
         if latched:
             raise RunRefused("latched", f"PASS refused while the latch is set ({latched})")

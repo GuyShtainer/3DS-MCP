@@ -31,6 +31,7 @@ _REASONS = {
     "bad_verdict": Reason.BAD_ARGUMENT,
     "run_open": Reason.BUSY,
     "run_owned": Reason.LOCK_HELD,
+    "recipe_owned": Reason.BUSY,  # n3ds_run_end on a recipe's run: "use n3ds_recipe_end" (PLAN 5.8, review 2 m6)
     "no_run": Reason.BAD_ARGUMENT,
     "latched": Reason.LATCH_SET,
     "latched_earlier": Reason.LATCH_SET,
@@ -130,7 +131,8 @@ def build_run_tools(
     ) -> ToolResult:
         """Close the run with PASS, FAIL or UNPROVEN. PASS is refused while the latch is set or was set during the
         run, when the guard is unreachable, while any UNKNOWN call is unresolved (this run or an earlier one; a person
-        clears them), while a call is still running, and when the run made no console call."""
+        clears them), while a call is still running, and when the run made no console call. A recipe's run is refused
+        (BUSY): only n3ds_recipe_end may close it."""
         left = _overrides_left(overrides_left)
         try:
             latched, unreachable = await _latch_state(console, local_latch)
