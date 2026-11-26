@@ -337,12 +337,14 @@ async def run_emulator(
     run_id: str,
     build_id: str = "",
     max_run_s: float | None = None,
+    before_close: Callable[[Harness | None], None] | None = None,
 ) -> EmuRun:
     """Run ``plan`` on the emulator back end and write its ``results.json`` (route ``emulator``, tag ``EMULATOR``) into ``folder``.
 
     Steps the emulator cannot do are skipped, and a PASS is never returned while one is: the run ends UNPROVEN naming them.
     The instance is closed on every path. Raises nothing for a failed step (that is the verdict); an ``EmulatorUnavailable`` from
-    the factory becomes a REFUSED step, so the run ends UNPROVEN there."""
+    the factory becomes a REFUSED step, so the run ends UNPROVEN there. ``before_close`` is called once with the open harness (None
+    when the recipe already closed it) before the instance is closed, in a worker thread: the ring compare reads memory there."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     skipped_plan, skipped = skip_unsupported(plan)
     executor = EmuExecutor(open_harness, folder)
@@ -371,6 +373,8 @@ async def run_emulator(
             ended = await runner.end(in_flight=0, end_run=lambda verdict, note: None, pass_refusal=lambda: None)
     finally:
         with anyio.CancelScope(shield=True):
+            if before_close is not None:
+                await anyio.to_thread.run_sync(before_close, executor.harness)
             await anyio.to_thread.run_sync(executor.close)
     return EmuRun(folder, ended.verdict, ended.reason, skipped, tuple(runner.records))
 

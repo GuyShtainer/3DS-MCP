@@ -405,7 +405,8 @@ void kit_frame(uint32_t held, uint32_t down) {
 	{   // KIT-PLAN 2.K9c: the frame ring's hooks. Slot 0 hashes the frame counter (it changes every frame), slot 1 is marked GPU-rendered;
 		// a touch is reported back as the app's own mapped point (here: the point itself).
 		touchPosition tp;
-		mcpprobe_frame_hash(0, (const void *)&g_kit_counter, sizeof g_kit_counter);
+		uint32_t slot0 = g_kit_counter ^ (g_plant ? 0xA5A5A5A5u : 0u);   // K13 part B: the plant changes slot 0 from its frame on
+		mcpprobe_frame_hash(0, &slot0, sizeof slot0);
 		mcpprobe_frame_hash_gpu(1);
 		if ((held & KEY_TOUCH) != 0u) {
 			hidTouchRead(&tp);

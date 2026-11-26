@@ -33,7 +33,15 @@ from threeds_mcp.recipes.backend_emu import (
     run_emulator,
     unavailable_factory,
 )
+from threeds_mcp.appprobe.ring import RingDump
 from threeds_mcp.recipes.plan import Plan
+from threeds_mcp.recipes.ring_compare import (
+    RingReadError,
+    RingWhere,
+    compare_rings,
+    read_emulator_ring,
+    ring_differences,
+)
 from threeds_mcp.run.diff import diff_runs
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.screens.video import heavy_lock
@@ -138,6 +146,16 @@ def sort_diff(data: Mapping[str, Any], emu_skipped: tuple[str, ...]) -> dict[str
     }
 
 
+def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run: str, emu: Any) -> dict[str, Any]:
+    """The ring compare's part of the reply: the per-slot counts, or why there is none (never a pass without it)."""
+    if isinstance(emu, str):
+        return {"state": "not compared", "why": emu}
+    hw = hardware_ring(hw_run) if hardware_ring is not None else None
+    if hw is None:
+        return {"state": "not compared", "why": "the console run left no frame ring"}
+    return {"state": "compared", **compare_rings(hw, emu)}
+
+
 def _count(differences: Mapping[str, Any]) -> int:
     return sum(len(v) for v in differences.values())
 
@@ -152,6 +170,8 @@ def build_emu_tools(
     also_busy: Callable[[], str | None] | None = process_busy,
     clock: Callable[[], float] = time.time,
     calibrated_noise: Callable[[], float | None] = lambda: None,
+    ring_where: Callable[[], RingWhere | None] | None = None,
+    hardware_ring: Callable[[str], RingDump | None] | None = None,
 ) -> list[ToolSpec]:
     """The ``n3ds_emu_vs_hw`` spec. Everything outside this module is a seam: the recipe tools (``seams``), the emulator harness
     (``harness_factory``, told the host), the run folders' home (``runs_root``), the lock's home (``directory``)."""
@@ -207,8 +227,23 @@ def build_emu_tools(
         def open_harness() -> Harness:
             return used.pop() if used else harness_factory(host, recipe, args)
 
+        emu_ring: list[Any] = []  # the emulator's ring or the text of why it was not read, filled before the instance closes
+
+        def read_ring(harness: Harness | None) -> None:
+            where = ring_where() if ring_where is not None else None
+            if where is None or hardware_ring is None:
+                emu_ring.append("no ring locator is bound for this build")
+            elif harness is None:
+                emu_ring.append("the recipe closed the emulator before the ring could be read")
+            else:
+                try:
+                    emu_ring.append(read_emulator_ring(harness.read_memory, where))
+                except (RingReadError, OSError, RuntimeError, ValueError) as exc:
+                    emu_ring.append(f"the emulator's ring was not read: {str(exc)[:120]}")
+
         try:
-            result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(RECIPE_RUN_MAX_S))
+            result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(RECIPE_RUN_MAX_S),
+                                        before_close=read_ring)
         finally:
             for left in used:  # the instance was never launched by the recipe
                 await anyio.to_thread.run_sync(left.close)
@@ -216,13 +251,16 @@ def build_emu_tools(
         if diff.cls is not ResultClass.OK:
             return diff
         sorted_ = sort_diff(diff.data, result.skipped)
+        ring = _ring_report(hardware_ring, hw_run, emu_ring[0] if emu_ring else "the emulator run did not reach its end")
+        if ring.get("state") == "compared":
+            sorted_["differences"]["ring"] = ring_differences(ring)
         found = _count(sorted_["differences"])
         text = (
             f"{found} difference(s) between the console run {hw_run} and the emulator run {name}; "
             f"{len(sorted_['timing_not_judged'])} timing counter(s) not judged on the emulator; "
             f"{len(result.skipped)} step(s) skipped on the emulator (the emulator run is {result.verdict})"
         )
-        return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, tag=EMULATOR_TAG, **sorted_)
+        return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, tag=EMULATOR_TAG, ring_compare=ring, **sorted_)
 
     return [ToolSpec("n3ds_emu_vs_hw", n3ds_emu_vs_hw, Kind.CONSOLE, n3ds_emu_vs_hw.__doc__ or "", ToolBudget(2 * RECIPE_RUN_MAX_S + 120.0, 0.0),  # two runs; lease 0: the console half checks its own lease at each step (K7-3)
                      read_only=False, reasons=frozenset({Reason.EMULATOR_UNAVAILABLE, Reason.MAC_BUSY, Reason.RECIPE_HIDDEN}))]
