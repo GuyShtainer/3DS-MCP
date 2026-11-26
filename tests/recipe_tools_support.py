@@ -47,11 +47,13 @@ class FakeLock:
 class FakeSession:
     """What a SAFETY or CONSOLE body is handed: a budget and ``recheck``."""
 
-    def __init__(self, lease_s: float | None = 3600.0, budget: ToolBudget = ToolBudget(60.0, 0.0)) -> None:
-        self.lease_s, self.budget, self.rechecks = lease_s, budget, []
+    def __init__(self, lease_s: float | None = 3600.0, budget: ToolBudget = ToolBudget(60.0, 0.0), during: Any = None) -> None:
+        self.lease_s, self.budget, self.rechecks, self.during = lease_s, budget, [], during
 
     async def recheck(self, lease_required_s: float | None = None):
         self.rechecks.append(lease_required_s)
+        if self.during is not None:
+            self.during()  # something happens while the lease is being read (a foreign call)
         if self.lease_s is None:
             raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
         if lease_required_s is not None and self.lease_s < lease_required_s:
