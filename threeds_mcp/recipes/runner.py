@@ -6,7 +6,7 @@ The runner owns no console code. Every tool call goes through an ``Executor`` (t
 
 Hooks left for later parts (each is one method or callable, named ``TODO(part X)``):
 
-* Part B: ``Runner._ask_human`` (table A1, A2, D1 to D8) and the try table with ``absorb_class(UNKNOWN, LINK_UNSETTLED)``.
+* Part B (built): ``Runner._ask_human`` (table A1, A2, D1 to D8), the try table, the check evaluation and ``process_listed``.
 * Part C: ``Runner._crash_leg`` (both legs), ``Runner._run_window`` (the timed windows' quiet calls), ``Runner._left_on`` (CATCH_LEFT).
 * Part D: ``Runner._write_results`` (results.json and the summary) and the real ``RunStore.end`` wiring.
 """
@@ -21,15 +21,24 @@ from typing import Any, Literal
 
 import anyio
 
+from threeds_mcp.recipes import predicates
 from threeds_mcp.recipes.plan import Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
-from threeds_mcp.server.deadlines import RECIPE_BOUNDARY_MARGIN_S, RECIPE_RUN_MAX_S
+from threeds_mcp.server.deadlines import (
+    ASK_HUMAN_TIMEOUT_DEFAULT_S,
+    DROPS_LINK_TRY_EVERY_S,
+    DROPS_LINK_WAIT_S,
+    RECIPE_BOUNDARY_MARGIN_S,
+    RECIPE_RUN_MAX_S,
+)
 from threeds_mcp.server.gate import GateSession, StepOutcome, StepTag, step_sent_state
 from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.spec import Kind
 
 Executor = Callable[[GateSession, PlannedCall, StepTag], Awaitable[StepOutcome]]
+Asker = Callable[[str, float], Awaitable[tuple[bool, str]]]  # (question, timeout_s) -> (yes, why not); the guard's confirm
+Sleeper = Callable[[float], Awaitable[None]]
 CatchState = Literal["none", "running", "stopped"]
 Verdict = Literal["PASS", "FAIL", "UNPROVEN"]
 
@@ -175,6 +184,14 @@ def gate_executor(gate: Any, specs: Mapping[str, Any]) -> Executor:
     return run
 
 
+async def _no_ask(question: str, timeout_s: float) -> tuple[bool, str]:
+    return False, "no guard question is wired"  # the wiring (K7-3) passes asyncguard's confirm
+
+
+# PLAN 5.7 v6 try table: a try that ends this way means "not back yet, try again".
+_TRY_AGAIN = frozenset({(ResultClass.REFUSED, Reason.LINK_UNREACHABLE), (ResultClass.REFUSED, Reason.NO_GO), (ResultClass.FAILED, Reason.LINK_LOST)})
+
+
 async def _no_catch() -> CatchState:
     return "none"  # TODO(part C): the wiring passes tracker + catch_check()
 
@@ -193,7 +210,12 @@ class Runner:
         digest_now: Callable[[], str] | None = None,
         catch_state: Callable[[], Awaitable[CatchState]] = _no_catch,
         record_sink: Callable[[StepRecord], None] | None = None,
+        ask: Asker = _no_ask,
+        sleep: Sleeper = anyio.sleep,
+        console_id: str = "console",
+        process_name: str | None = None,
     ) -> None:
+        self._ask, self._sleep, self.console_id, self.process_name = ask, sleep, console_id, process_name
         self.plan = plan
         self.run_id = run_id
         self._exec = executor
@@ -331,6 +353,7 @@ class Runner:
         todo = item.calls if calls is None else calls
         ids: list[str] = []
         cls, reason, text, data = ResultClass.OK, None, "", {}
+        results: list[Mapping[str, Any]] = []
         for number, call in enumerate(todo):
             parent.at_boundary = False
             tag = StepTag(self.run_id, step.index, step.id, number, step.final, acts(step.do))
@@ -348,15 +371,138 @@ class Runner:
                 cls, reason, text = res.cls, res.reason, res.text
                 break
             text = res.text
+            results.append(dict(res.data))
+        listed = self._process_listed(step.do, cls, data)
+        if cls is ResultClass.OK:
+            cls, reason, text, data = self._evaluate(step, results, text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
-        self.tracker.after(step.do, cls.name, sent, killed=bool(data.get("killed")))
+        self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
 
+    def _process_listed(self, do: str, cls: ResultClass, data: Mapping[str, Any]) -> bool | None:
+        """For an OK ``processes``: whether the manifest's process name is in the list (Luma shortens names to 8 characters)."""
+        if do != "processes" or cls is not ResultClass.OK or not self.process_name or not isinstance(data.get("processes"), list):
+            return None
+        want = self.process_name[:8]
+        return any(isinstance(p, Mapping) and str(p.get("name", ""))[:8] == want for p in data["processes"])
+
+    @staticmethod
+    def _evaluate(step: Any, results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """The check of an OK ``expect_memory`` or ``expect_probe`` (predicates.py). A false check is FAILED ``EXPECT_FAILED``;
+        a result the check cannot read is FAILED with the reason in the text (never a pass by default)."""
+        check = step.params.get("check")
+        if step.do not in ("expect_memory", "expect_probe") or not check:
+            return ResultClass.OK, None, text, data
+        try:
+            if step.do == "expect_probe":
+                res = predicates.check_probe(check, results[0])
+            else:
+                symbol = step.params["symbol"]
+                first = predicates.peek_value(results[0], symbol)
+                second = predicates.peek_value(results[1], symbol) if len(results) > 1 else None
+                res = predicates.check_memory(check, first, second)
+        except (KeyError, IndexError, TypeError) as exc:
+            return ResultClass.FAILED, Reason.EXPECT_FAILED, f"the check could not read the result ({type(exc).__name__})", data
+        data = {**data, "check": res.as_dict()}
+        if res.ok:
+            return ResultClass.OK, None, text, data
+        return ResultClass.FAILED, Reason.EXPECT_FAILED, res.text, data
+
     async def _ask_human(self, parent: GateSession, item: PlannedStep) -> StepRecord:
-        """TODO(part B): the A1, A2 and D1 to D8 table and the try table. Part A refuses the step so a run never asks by accident."""
+        """PLAN 5.7 v6: the step table (A1, A2, D1 to D8) and the try table. Every outcome sets the tracker to ``unknown`` (S4)
+        and is absorbed once into the parent with ``absorb_class`` (the guard's confirm is no child)."""
         step = item.step
-        self.tracker.after(step.do, "REFUSED", False)
-        return StepRecord(step.index, step.id, step.do, step.final, ResultClass.REFUSED, Reason.INTERNAL, "ask_human is not built yet (K7-2b part B)")
+        record = await self._ask_class(parent, item)
+        parent.absorb_class(record.cls, record.reason or Reason.INTERNAL, acts=acts(step.do))
+        self.tracker.after(step.do, record.cls.name, record.sent_state)
+        return record
+
+    def _ask_record(self, item: PlannedStep, cls: ResultClass, reason: Reason | None, text: str, *, sent: bool = False,
+                    ids: tuple[str, ...] = (), **data: Any) -> StepRecord:
+        s = item.step
+        return StepRecord(s.index, s.id, s.do, s.final, cls, reason, text, sent, call_ids=ids, data=data)
+
+    async def _question(self, item: PlannedStep) -> tuple[bool, str]:
+        params = item.step.params
+        timeout = float(params.get("timeout_s", ASK_HUMAN_TIMEOUT_DEFAULT_S))
+        try:
+            return await self._ask(f"[{self.console_id}] {params.get('say', '')}", timeout)
+        except Exception as exc:  # noqa: BLE001 - the guard failing is "unreachable", which is a no
+            return False, f"the guard did not answer ({type(exc).__name__})"
+
+    async def _child(self, parent: GateSession, item: PlannedStep, number: int, call: PlannedCall, *, retry: bool = False) -> tuple[ResultClass, Reason | None, str, dict[str, Any], str]:
+        """One planned call of the step through the executor: ``(class, reason, text, data, call id)``."""
+        step = item.step
+        parent.at_boundary = False
+        tag = StepTag(self.run_id, step.index, step.id, number, step.final, acts(step.do), retry=retry)
+        outcome = await self._exec(parent, call, tag)
+        res = outcome.result
+        if outcome.record_failed:
+            return ResultClass.UNKNOWN, res.reason or Reason.INTERNAL, "the step's transcript line could not be written", dict(res.data), outcome.call_id
+        if outcome.cancelled:
+            return res.cls, Reason.CANCELLED, res.text, dict(res.data), outcome.call_id
+        return res.cls, res.reason, res.text, dict(res.data), outcome.call_id
+
+    async def _ask_class(self, parent: GateSession, item: PlannedStep) -> StepRecord:
+        step = item.step
+        if not step.params.get("drops_link", False):
+            yes, why = await self._question(item)
+            if yes:
+                return self._ask_record(item, ResultClass.OK, None, "Guy answered yes")  # A1
+            return self._ask_record(item, ResultClass.REFUSED, Reason.HUMAN_NO, f"no answer of yes: {why}")  # A2
+        state = await self._catch_state()
+        if state == "stopped":  # D1: nothing sent, no question
+            return self._ask_record(item, ResultClass.REFUSED, Reason.CATCH_STOPPED, "a stopped catch is collected first; nothing was asked")
+        ids: list[str] = []
+        sent_before = False
+        number = 0
+        if state == "running":  # the pre-question catch_end (calls[0]); a catch that is not live has none to end
+            cls, reason, text, _data, cid = await self._child(parent, item, 0, item.calls[0])
+            ids.append(cid)
+            number = 1
+            if cls is not ResultClass.OK:  # D2: the child's class
+                return self._ask_record(item, cls, reason, text, sent=cls is not ResultClass.REFUSED, ids=tuple(ids))
+            sent_before = True
+        cls, reason, text, data, cid = await self._child(parent, item, number, item.calls[-1])  # the boot read (the last call, n3ds_preflight)
+        ids.append(cid)
+        number += 1
+        if cls is not ResultClass.OK or not isinstance(data.get("boot_count"), int):
+            if cls is ResultClass.OK:
+                cls, reason, text = ResultClass.REFUSED, Reason.INTERNAL, "no boot count"
+            if cls is ResultClass.REFUSED and sent_before:
+                cls = ResultClass.FAILED  # state was sent by the catch_end
+            return self._ask_record(item, cls, reason, text, sent=sent_before or cls is ResultClass.FAILED, ids=tuple(ids))
+        boot = data["boot_count"]
+        yes, why = await self._question(item)
+        return await self._tries(parent, item, boot, yes, why, sent_before, number, ids)
+
+    async def _tries(self, parent: GateSession, item: PlannedStep, boot: int, yes: bool, why: str, sent_before: bool, number: int, ids: list[str]) -> StepRecord:
+        """PLAN 5.7 v6's try table: one ``n3ds_preflight`` every ``DROPS_LINK_TRY_EVERY_S`` while ``DROPS_LINK_WAIT_S`` is open."""
+        began = self._clock()
+        last = "no try ran"
+        while True:
+            cls, reason, text, data, cid = await self._child(parent, item, number, item.calls[-1], retry=True)
+            number += 1
+            ids.append(cid)
+            last = f"try {number}: {cls.name} {reason.value if reason else ''} {text}".strip()
+            if cls is ResultClass.OK and isinstance(data.get("boot_count"), int):
+                return self._after_link_back(item, boot, data["boot_count"], yes, why, sent_before, ids, last)
+            if (cls, reason) not in _TRY_AGAIN:  # D4: OK without a boot count, FAILED link_error, any other REFUSED, UNKNOWN
+                return self._ask_record(item, ResultClass.UNKNOWN, Reason.LINK_UNSETTLED, f"the link-back try ended {last}", sent=True, ids=tuple(ids))
+            if self._clock() - began + DROPS_LINK_TRY_EVERY_S >= DROPS_LINK_WAIT_S:  # D3: only "try again" results until the window closes
+                return self._ask_record(item, ResultClass.FAILED, Reason.LINK_LOST, f"the link did not come back within {DROPS_LINK_WAIT_S:.0f} s ({last})",
+                                        sent=True, ids=tuple(ids), h_only=True)
+            await self._sleep(DROPS_LINK_TRY_EVERY_S)
+
+    def _after_link_back(self, item: PlannedStep, before: int, after: int, yes: bool, why: str, sent_before: bool, ids: list[str], last: str) -> StepRecord:
+        tup = tuple(ids)
+        if after != before:  # D5: rebooted, the app is gone
+            return self._ask_record(item, ResultClass.FAILED, Reason.LINK_DROPPED, f"boot count {before} became {after}; {last}", sent=True, ids=tup, h_only=True)
+        if yes:  # D6
+            return self._ask_record(item, ResultClass.OK, None, "Guy answered yes; the link is back", sent=sent_before, ids=tup)
+        if sent_before:  # D8: the pre-question catch_end sent state, so the no is FAILED (B1)
+            return self._ask_record(item, ResultClass.FAILED, Reason.HUMAN_NO, f"no answer of yes: {why}", sent=True, ids=tup)
+        return self._ask_record(item, ResultClass.REFUSED, Reason.HUMAN_NO, f"no answer of yes: {why}", ids=tup)  # D7
 
     def _after_main(self, item: PlannedStep, record: StepRecord) -> None:
         """PLAN 5.7 rules 1 to 4 for a main step."""
@@ -366,6 +512,9 @@ class Runner:
         if record.cls is ResultClass.UNKNOWN or (record.reason is Reason.CANCELLED):
             rule = 7 if record.reason is Reason.CANCELLED else 1
             self.stop = Stop(rule, f"{step.id} ended UNKNOWN: {record.text}", "UNPROVEN", record.reason, run_finally=False)
+        elif record.cls is ResultClass.FAILED and step.do == "ask_human":
+            # no check was false: the run is UNPROVEN, never FAIL (PLAN 5.7 v6); D3 and D5 run the finally's H steps only
+            self.stop = Stop(2, f"{step.id} failed: {record.text}", "UNPROVEN", record.reason, h_only=bool(record.data.get("h_only")))
         elif record.cls is ResultClass.FAILED:
             if step.on_fail == "continue" and step.type.observation:
                 self.soft_failed.append(step.id)
