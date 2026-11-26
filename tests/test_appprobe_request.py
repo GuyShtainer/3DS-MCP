@@ -79,7 +79,7 @@ def test_decode_request_rejects_like_the_app():
     bad = [
         good[:63], good + b"\0", b"MCPX" + good[4:],
         fix_crc(good[:4] + b"\x02" + good[5:]),  # version 2
-        fix_crc(good[:5] + b"\x0a" + good[6:]),  # cmd 10
+        fix_crc(good[:5] + b"\x0d" + good[6:]),  # cmd 13
         fix_crc(good[:0x20] + b"\x01" + good[0x21:]),  # nonzero padding
         good[:0x10] + b"\x09" + good[0x11:],  # CRC no longer matches
         good[:0x3C] + b"\0\0\0\0",
@@ -258,6 +258,7 @@ def test_the_allowed_result_sets_are_exactly_the_plan_4_8_ones():
     assert rq.ALLOWED_RESULTS == {
         rq.CMD_HELLO: {0}, rq.CMD_STATE: {0}, rq.CMD_RESET: {0}, rq.CMD_HUSH: {5}, rq.CMD_FRAME: {0, 1, 2, 3, 4}, rq.CMD_IDLE: {0},
         rq.CMD_OVERRIDE: {0}, rq.CMD_OVERRIDE_CLEAR: {0}, rq.CMD_SCRIPT: {0}, rq.CMD_RECORD: {0},
+        rq.CMD_DUMP_FRAMES: {0}, rq.CMD_DUMP_TOUCHES: {0}, rq.CMD_HASH_SCREENS: {0},
     }
     for cmd, allowed in rq.ALLOWED_RESULTS.items():
         for result in allowed:

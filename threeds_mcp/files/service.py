@@ -97,7 +97,7 @@ _PROBE_NAMES = {
 _PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")
 PROBE_BOOT_NAME = "boot.txt"
 PUT_NEW_MAX_BYTES = 256  # a request is 64 bytes and a marker 4: anything bigger is a caller bug
-PUT_NEW_SCRIPT_MAX_BYTES = 16 + 16 * 36000  # a ``scr-`` file: the 16-byte header and at most 36,000 frames of 16 bytes
+PUT_NEW_SCRIPT_MAX_BYTES = 32 + 16 * 36000  # a ``scr-`` file: the 32-byte (v2) header and at most 36,000 frames of 16 bytes
 
 
 def _tag(exc: BaseException, *, sent: bool, confirmed: bool) -> None:

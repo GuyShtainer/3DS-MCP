@@ -541,7 +541,7 @@ int rig_init(rig *r, const rig_opts *o)
 	r->p.proc8 = r->proc8_src;
 	r->p.build_id = r->bid_src;
 	if (o->script_frames != 0u) {
-		r->script_buf = calloc(MCPPROBE_SCR_HDR_BYTES + (size_t)MCPPROBE_SCR_FRAME_BYTES * o->script_frames + 1u, 1);
+		r->script_buf = calloc(MCPPROBE_SCR_HDR_V2_BYTES + (size_t)MCPPROBE_SCR_FRAME_BYTES * o->script_frames + 1u, 1);
 		r->p.script_buf = r->script_buf;
 		r->p.script_frames = o->script_frames;
 	}
@@ -549,6 +549,16 @@ int rig_init(rig *r, const rig_opts *o)
 		r->rec_buf = calloc((size_t)MCPPROBE_SCR_FRAME_BYTES * o->rec_frames, 1);
 		r->p.rec_buf = r->rec_buf;
 		r->p.rec_frames = o->rec_frames;
+	}
+	if (o->ring_frames != 0u) {
+		r->ring_buf = calloc(o->ring_frames, sizeof *r->ring_buf);
+		r->p.ring_buf = r->ring_buf;
+		r->p.ring_frames = o->ring_frames;
+	}
+	if (o->touch_frames != 0u) {
+		r->touch_buf = calloc(o->touch_frames, sizeof *r->touch_buf);
+		r->p.touch_buf = r->touch_buf;
+		r->p.touch_frames = o->touch_frames;
 	}
 	r->p.nonce_seed = 0x1234u;
 	r->p.build_id_addr = 0x00300000u;
@@ -591,6 +601,8 @@ void rig_free(rig *r)
 	free(r->staging);
 	free(r->script_buf);
 	free(r->rec_buf);
+	free(r->ring_buf);
+	free(r->touch_buf);
 	free(r->g_pix);
 }
 

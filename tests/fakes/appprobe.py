@@ -186,6 +186,8 @@ class FakeApp:
         self.too_big = too_big  # a frame request is answered TOO_BIG: a bare 32-byte header (RGBA8, more than the capacity)
         self.minor, self.idle_threads, self.override_status = minor, idle_threads, override_status  # ABI minor, cmd 5's thread count, cmd 6-9's status
         self.commands: list[tuple[int, int, bytes]] = []  # (cmd, arg, field bytes) of every cmd 5 to 9 the app acted on
+        self.dumps: dict[int, Callable[[int], bytes]] = {}  # K9c: cmd 10 / 11 -> the dump payload for arg
+        self.screen_slots = False
         self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
         self.build_id = "0123456789ab+probe"
@@ -379,6 +381,13 @@ class FakeApp:
         elif cmd == 5:
             payload = struct.pack("<II", arg, self.idle_threads)
             self.commands.append((cmd, arg, b""))
+        elif cmd in (10, 11):  # ABI 1.3: the ring dumps; a test sets ``dumps[cmd](arg)`` to the payload it wants
+            self.commands.append((cmd, arg, b""))
+            payload = self.dumps[cmd](arg)
+        elif cmd == 12:
+            self.commands.append((cmd, arg, b""))
+            self.screen_slots = bool(arg)
+            payload = struct.pack("<II", 0, 1 if self.screen_slots else 0)
         elif 6 <= cmd <= 9:
             if cmd == 8:
                 self.scripts.append(self.sd.names.get(f"scr-{cand.session:08x}-{cand.seq:08x}.bin", b""))
@@ -437,7 +446,7 @@ class FakeApp:
         return self.log_head - total, self.log_head, len(self.log), b"".join(lines)
 
     def _parse(self, raw: bytes, cand: Candidate) -> tuple[int, int, int, int, int] | None:
-        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
+        if len(raw) != 64 or raw[:4] != b"MCPQ" or raw[4] != 1 or raw[5] > (12 if self.minor >= 3 else 9 if self.minor >= 2 else 5 if self.minor >= 1 else 4):
             return None
         if any(raw[0x34:0x3C] if raw[5] == 6 else raw[0x18:0x3C]) or zlib.crc32(raw[:0x3C]) & 0xFFFFFFFF != struct.unpack_from("<I", raw, 0x3C)[0]:
             return None

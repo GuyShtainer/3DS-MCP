@@ -218,7 +218,7 @@ def build_link_tools(
         # "latched" is a constant False: the gate refuses every console tool while a latch is set (gate.py _check_status), so
         # this body never runs under one.
         readings = {"battery_pct": status.battery_pct, "charging": status.charging, "sd_free": status.sd_free,
-                    "latched": False, "route": "link"}  # fmt: skip
+                    "latched": False, "route": "link", "boot_count": status.boot_count}  # fmt: skip  # X9: read-only, from STATUS; a recipe's drops_link compares it
         if problems:
             return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems), readings)
         return ok("preflight: go", **readings)

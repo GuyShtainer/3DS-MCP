@@ -56,3 +56,58 @@ uint32_t mcpprobe_crc32(uint32_t crc, const void *data, size_t len)
 	}
 	return ~crc;
 }
+
+/* ---- crc32_combine: the zlib algorithm (GF(2) matrix squaring), 32 x 32 bit matrices ---- */
+static uint32_t gf2_times(const uint32_t *mat, uint32_t vec)
+{
+	uint32_t sum = 0;
+	while (vec != 0u) {
+		if ((vec & 1u) != 0u) {
+			sum ^= *mat;
+		}
+		vec >>= 1;
+		mat++;
+	}
+	return sum;
+}
+
+static void gf2_square(uint32_t *square, const uint32_t *mat)
+{
+	int n;
+	for (n = 0; n < 32; n++) {
+		square[n] = gf2_times(mat, mat[n]);
+	}
+}
+
+uint32_t mcpprobe_crc32_combine(uint32_t crc_a, uint32_t crc_b, uint64_t len_b)
+{
+	uint32_t even[32], odd[32], row;
+	int n;
+	if (len_b == 0u) {
+		return crc_a;
+	}
+	odd[0] = 0xEDB88320u; /* the operator for one zero bit */
+	row = 1u;
+	for (n = 1; n < 32; n++) {
+		odd[n] = row;
+		row <<= 1;
+	}
+	gf2_square(even, odd); /* two zero bits */
+	gf2_square(odd, even); /* four zero bits */
+	do {
+		gf2_square(even, odd); /* the first pass: one zero byte */
+		if ((len_b & 1u) != 0u) {
+			crc_a = gf2_times(even, crc_a);
+		}
+		len_b >>= 1;
+		if (len_b == 0u) {
+			break;
+		}
+		gf2_square(odd, even);
+		if ((len_b & 1u) != 0u) {
+			crc_a = gf2_times(odd, crc_a);
+		}
+		len_b >>= 1;
+	} while (len_b != 0u);
+	return crc_a ^ crc_b;
+}

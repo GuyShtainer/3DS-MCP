@@ -1,6 +1,7 @@
 """M9 "Extras" (PLAN 9.4): n3ds_preflight, n3ds_keep_awake, n3ds_quiet and n3ds_net_release over the scripted console, with a
 fast clock. Every tool ends OK, REFUSED, FAILED or UNKNOWN, and an UNKNOWN latches. Throwaway keys, loopback addresses."""
 
+import json
 import struct
 import time
 
@@ -135,6 +136,19 @@ async def test_preflight_no_go_names_the_failed_check(make, isolated_env, payloa
     rig = rig_for(make(status_scenario(payload)), isolated_env)
     text = await rig.text("n3ds_preflight")
     assert text.startswith("REFUSED no_go") and word in text, text
+
+
+@pytest.mark.parametrize(
+    ("payload", "head"), [(ext_status(boot=7), "OK"), (ext_status(battery=29, boot=9), "REFUSED no_go")]
+)
+async def test_preflight_data_carries_the_boot_count_for_ok_and_no_go(make, isolated_env, payload, head):
+    """X9 (K7-1): ``boot_count`` is read from STATUS and rides in the data of a go and of a no-go (a recipe's drops_link
+    compares it before and after the human's step)."""
+    rig = rig_for(make(status_scenario(payload)), isolated_env)
+    text = await rig.text("n3ds_preflight")
+    assert text.startswith(head), text
+    data = json.loads(text[text.index("{") :])
+    assert data["boot_count"] == frames.decode_status(payload).boot_count
 
 
 async def test_preflight_94_byte_status_battery_no_go_wording(make, isolated_env):

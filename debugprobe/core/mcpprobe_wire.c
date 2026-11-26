@@ -178,7 +178,7 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	if (buf[4] != 1) {
 		return MCPPROBE_REQ_E_VERSION;
 	}
-	if (buf[5] > MCPPROBE_CMD_RECORD) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2; an older app (and a server that checks the hello's minor) never sees them */
+	if (buf[5] > MCPPROBE_CMD_HASH_SCREENS) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3; an older app (and a server that checks the hello's minor) never sees them */
 		return MCPPROBE_REQ_E_CMD;
 	}
 	for (i = 0x18; i < 0x3C; i++) {
@@ -217,6 +217,14 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 		}
 	} else if (r.cmd == MCPPROBE_CMD_SCRIPT || r.cmd == MCPPROBE_CMD_RECORD) {
 		if (r.arg < 1 || r.arg > MCPPROBE_SCR_MAX_FRAMES) {
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_DUMP_FRAMES || r.cmd == MCPPROBE_CMD_DUMP_TOUCHES) {
+		if (r.arg > MCPPROBE_DUMP_MAX_ARG) { /* 0 is the whole ring; a bigger n than the ring holds is clamped by the helper */
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_HASH_SCREENS) {
+		if (r.arg > 1) {
 			return MCPPROBE_REQ_E_FIELD;
 		}
 	} else if (r.arg != 0) {

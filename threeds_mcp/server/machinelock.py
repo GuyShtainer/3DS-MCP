@@ -52,6 +52,7 @@ class MachineLock:
         self._clock = clock
         self._fd: int | None = None
         self._last_used = 0.0
+        self.generation = 0  # +1 on every release this process makes (``release``, hence ``release_if_idle``): Phase 4's taint source
 
     @property
     def path(self) -> Path:
@@ -97,6 +98,7 @@ class MachineLock:
         finally:
             os.close(self._fd)
             self._fd = None
+            self.generation += 1  # counted even if the unlock raised: the lock is no longer held either way
         return True
 
     def release_if_idle(self, busy: bool) -> bool:

@@ -96,7 +96,7 @@ def test_the_concat_durations_are_the_real_gaps_so_a_stall_shows(tmp_path):
     text = concat_text(folder, frames)
     assert text.splitlines()[0] == "ffconcat version 1.0"
     assert text.count("duration 2.500") == 1 and text.count("file '") == 4  # the last file is named again, with no duration
-    assert text.rstrip().splitlines()[-1].endswith("00002-s5-top.jpg'")
+    assert text.rstrip().splitlines()[-2].endswith("00002-s5-top.jpg'")
     bottom, _ = read_frames(folder, "bottom")
     assert [(f.file, f.duration_s) for f in bottom] == [("00000-s1-bottom.jpg", 3.5)]
 
@@ -202,3 +202,112 @@ def test_the_spec_is_local_and_declares_its_reasons(tmp_path):
     spec, _runner, _root = rig(tmp_path)
     assert spec.name == "n3ds_record_video" and spec.kind.value == "local" and not spec.read_only
     assert spec.reasons == {Reason.MAC_BUSY, Reason.DISK_LOW, Reason.VIDEO_TOO_BIG, Reason.RECORD_OPEN}
+
+
+# ---- the fix round (Opus review of the first build) ---------------------------------------------------------------------
+def frame_log(times, still_until=None, step=0.5):
+    """Real top frames at ``times``; with ``still_until`` a "same" record every ``step`` s after the last frame."""
+    log = [{"n": i, "seq": i + 1, "kind": "real", "t_s": t, "images": [{"file": f"{i:05d}-top.jpg", "screen": "top"}]} for i, t in enumerate(times)]
+    t = times[-1]
+    while still_until is not None and t + step <= still_until + 1e-9:
+        t = round(t + step, 3)
+        log.append({"n": len(log), "seq": len(log) + 1, "kind": "same", "t_s": t})
+    return log
+
+
+def test_every_file_line_carries_the_framerate_option_and_30_frames_keep_the_stall(tmp_path):
+    """S1: without ``option framerate`` the image demuxer's 1/25 s grid drops fast frames and moves the stall."""
+    times = [round(i / 30, 3) for i in range(15)] + [round(14 / 30 + 1.0 + i / 30, 3) for i in range(1, 16)]
+    folder = make_record(tmp_path, lines=frame_log(times))
+    frames, _ = read_frames(folder, "top")
+    text = concat_text(folder, frames).splitlines()
+    files = [i for i, line in enumerate(text) if line.startswith("file '")]
+    assert len(frames) == 30 and len(files) == 31  # the last file is named again
+    assert all(text[i + 1] == "option framerate 1000" for i in files)
+    stall = next(f for f in frames if f.duration_s > 1.0)
+    assert stall.duration_s == pytest.approx(1.033, abs=0.0006) and sum(f.duration_s > 0.5 for f in frames) == 1
+    assert sum(f.duration_s for f in frames) == pytest.approx(times[-1] + video.TAIL_S, abs=0.03)
+
+
+async def test_a_still_screen_is_not_a_stall_and_a_one_second_gap_is(tmp_path):
+    """S2: "same" records every 0.5 s over a 3 s still picture are no stall; a silence of exactly 1.0 s is one."""
+    spec, _runner, root = rig(tmp_path)
+    still = make_record(root, name="record-still", lines=frame_log([0.0, 0.5], still_until=3.5))
+    result = await call(spec, record=str(still))
+    assert result.cls is ResultClass.OK and result.data["stalls"] == 0 and result.data["longest_hold_s"] == 3.5 - 0.5 + 0.0
+    one = make_record(root, name="record-one", lines=frame_log([0.0, 0.5, 1.5, 2.0]))
+    assert (await call(spec, record=str(one))).data["stalls"] == 1  # 0.5 to 1.5 is exactly 1.0 s
+    near = make_record(root, name="record-near", lines=frame_log([0.0, 0.5, 1.499, 2.0]))
+    assert (await call(spec, record=str(near))).data["stalls"] == 0
+
+
+async def test_the_reply_carries_the_manifest_missed_records(tmp_path):
+    spec, _runner, root = rig(tmp_path)
+    folder = make_record(root)
+    (folder / "manifest.json").write_text(json.dumps({"status": "complete", "missed_records": 7}), encoding="utf-8")
+    result = await call(spec, record=str(folder))
+    assert result.data["missed_records"] == 7 and "7 records missed" in result.text
+
+
+async def test_a_failed_re_encode_keeps_the_old_video(tmp_path):
+    """N1: the old video is not deleted before the encode."""
+    spec, _runner, root = rig(tmp_path, Runner(code=1))
+    folder = make_record(root)
+    (folder / "video-top.mp4").write_bytes(b"old")
+    assert (await call(spec, record=str(folder))).cls is ResultClass.FAILED
+    assert (folder / "video-top.mp4").read_bytes() == b"old" and not list(folder.glob("*.part"))
+
+
+async def test_the_part_file_is_removed_on_a_cancel_and_on_an_unexpected_raise(tmp_path):
+    """N2."""
+    import anyio
+
+    class Boom(Runner):
+        def __call__(self, command, timeout):
+            Path(command[-1]).write_bytes(b"half")
+            raise RuntimeError("runner broke")
+
+    spec, _r, root = rig(tmp_path, Boom())
+    folder = make_record(root)
+    with pytest.raises(RuntimeError):
+        await call(spec, record=str(folder))
+    assert not list(folder.glob("video-*")) and not list(folder.glob("*.ffconcat"))
+
+    class Slow(Runner):
+        def __call__(self, command, timeout):
+            Path(command[-1]).write_bytes(b"half")
+            import time
+
+            time.sleep(0.3)
+            return VideoRun(0, "")
+
+    spec2, _r2, root2 = rig(tmp_path / "c", Slow())
+    folder2 = make_record(root2)
+    with anyio.move_on_after(0.1) as scope:
+        await call(spec2, record=str(folder2))
+    assert scope.cancelled_caught
+    assert not list(folder2.glob("*.part")) and not (folder2 / "video-top.mp4").exists()
+    again = await call(spec2, record=str(folder2))  # the lock was freed by the cancel
+    assert again.reason is not Reason.MAC_BUSY
+
+
+def test_heavy_lock_takes_an_also_busy_check_and_frees_the_lock(tmp_path):
+    """N4: K13 adds the pytest / merged-gate check through ``also_busy``; the default adds none."""
+    from threeds_mcp.server.results import Refused
+
+    with heavy_lock(tmp_path, "t"):
+        pass
+    with pytest.raises(Refused) as caught, heavy_lock(tmp_path, "t", also_busy=lambda: "a merged gate is running"):
+        pass
+    assert caught.value.reason is Reason.MAC_BUSY and "merged gate" in caught.value.text
+    with heavy_lock(tmp_path, "t", also_busy=lambda: None):  # the failed check released the lock
+        pass
+
+
+async def test_the_disk_and_size_fix_lines_and_the_text_say_what_to_do(tmp_path):
+    """N6."""
+    from threeds_mcp.server.fixlines import FIX_LINES
+
+    assert "fps=0" in FIX_LINES[Reason.VIDEO_TOO_BIG][0]
+    spec, _runner, _root = rig(tmp_path)
+    assert "Apple Silicon" in spec.description and "path_policy" in spec.description and "still screen" in spec.description

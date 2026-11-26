@@ -24,7 +24,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.CATCH_LIVE: ("End the catch with n3ds_catch_end, then ask again.", frozenset({R})),
     Reason.CATCH_STOPPED: (
         "The caught app is stopped on a fault; read it (n3ds_catch_log), then end it with n3ds_catch_end(kill_if_stopped=true).",
-        frozenset({R}),
+        frozenset({R, F}),
     ),
     Reason.CATCH_LOST_STOPPED: (
         "The console may be at Luma's crash screen; press A to save the crash file, then clear the latch.",
@@ -89,10 +89,23 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
         frozenset({R}),
     ),
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
+    # K22
+    Reason.WAIT_TIMEOUT: ("the value never came; read last_value, then raise timeout_s or check the symbol.", frozenset({F})),
+    # K12
+    Reason.KIT_ABSENT: ("the kit app is not installed with a reviewed hash; install it (K16 hand setup page).", frozenset({R})),
+    Reason.RESET_PART_FAILED: ("the reset part named failed; the others are listed with their results.", frozenset({F})),
+    # K21
+    Reason.STEREO_SELFCHECK: (
+        "the planted shift did not read back; the images may be too flat or too small for the tile size: try a larger tile, or another pair.",
+        frozenset({F}),
+    ),
+    Reason.STEREO_PAIR_MISSING: ("one eye's file of the pair is absent; take the shot pair again with right_eye=true.", frozenset({R})),
+    # K9c
+    Reason.RING_HASH_MISMATCH: ("a read's CRC-32 does not match its entries; read the ring again (n3ds_probe_ring).", frozenset({F})),
     # K24
     Reason.MAC_BUSY: ("Another heavy job holds the Mac (the holder is named); ask again when it ends.", frozenset({R})),
     Reason.DISK_LOW: ("The Mac has too little free space for the video; free some, then ask again.", frozenset({R})),
-    Reason.VIDEO_TOO_BIG: ("The encode grew past its size bound and was stopped; try a lower fps or one screen.", frozenset({F})),
+    Reason.VIDEO_TOO_BIG: ("The encode grew past its size bound and was stopped; try fps=0.", frozenset({F})),
     Reason.RECORD_OPEN: ("That record is still being written; wait for n3ds_record to finish, then ask again.", frozenset({R})),
 }
 

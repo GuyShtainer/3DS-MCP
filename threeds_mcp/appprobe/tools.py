@@ -14,7 +14,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from threeds_mcp.appprobe.frame import FORMAT_NAMES
-from threeds_mcp.appprobe.request import CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_RECORD, CMD_SCRIPT, RECORD_MAX_FRAMES, SCRIPT_MAX_BYTES
+from threeds_mcp.appprobe.ring import dump_bytes
+from threeds_mcp.appprobe.request import CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, RING_MAX_LAST, CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_RECORD, CMD_SCRIPT, RECORD_MAX_FRAMES, SCRIPT_MAX_BYTES
 from threeds_mcp.appprobe.service import DEFAULT_LOG_BYTES, ProbeService
 from threeds_mcp.appprobe.transport_files import Effect, ProbeFailed
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
@@ -110,6 +111,12 @@ def build_probe_tools(
     def record_budget(args: Mapping[str, Any]) -> ToolBudget:
         return probe_command_budget(cal, CMD_RECORD)
 
+    def ring_budget(args: Mapping[str, Any]) -> ToolBudget:
+        kind = "touches" if args.get("kind") == "touches" else "frames"
+        last = args.get("last", 600)
+        last = last if isinstance(last, int) and not isinstance(last, bool) and 1 <= last <= RING_MAX_LAST else RING_MAX_LAST
+        return probe_command_budget(cal, CMD_DUMP_TOUCHES if kind == "touches" else CMD_DUMP_FRAMES, answer_bytes=dump_bytes(last, kind))
+
     # ---- prechecks: zero packets -----------------------------------------------------------------------------
     def pre_status(args: Mapping[str, Any]) -> None:
         service.precheck("status", str(args.get("app", "")))
@@ -142,6 +149,14 @@ def build_probe_tools(
         frames = args.get("frames")
         if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= RECORD_MAX_FRAMES:
             raise Refused(Reason.BAD_ARGUMENT, f"frames must be 1 to {RECORD_MAX_FRAMES}")
+
+    def pre_ring(args: Mapping[str, Any]) -> None:
+        service.check_hush(service.manifest_of(str(args.get("app", ""))))
+        if args.get("kind", "frames") not in ("frames", "touches"):
+            raise Refused(Reason.BAD_ARGUMENT, "kind is frames or touches")
+        last = args.get("last", 600)
+        if isinstance(last, bool) or not isinstance(last, int) or not 1 <= last <= RING_MAX_LAST:
+            raise Refused(Reason.BAD_ARGUMENT, f"last must be 1 to {RING_MAX_LAST}")
 
     def pre_mem(args: Mapping[str, Any]) -> None:
         service.check_hush(service.manifest_of(str(args.get("app", ""))))
@@ -240,7 +255,7 @@ def build_probe_tools(
         return ok(f"{app} overrides cleared", **data)
 
     async def n3ds_probe_script(session: GateSession, app: str, file: str) -> ToolResult:
-        """Replay an input script (a local file: header MCPS, version 1, frame count, CRC-32, then 16 bytes a frame: held keys u32,
+        """Replay an input script (a local file: header MCPS, version 1 (16 bytes) or, for an app at ABI 1.3, version 2 (32 bytes: a start tick and a flag that freezes the frame ring at the last frame), frame count, CRC-32, then 16 bytes a frame: held keys u32,
         touch x u16, touch y u16, circle x i16, circle y i16, reserved u32; 1 to 36000 frames) in the app: from its next
         hidScanInput, frame n of the script is what the app's n-th scan reads (keys, touch, circle pad). Any script command stops
         the script that was playing first: a file the app then refuses (size, magic, CRC) leaves none armed. End a script on a
@@ -265,6 +280,23 @@ def build_probe_tools(
             return _failed(exc)
         return ok(f"{app} records {data['frames']} frames", **data)
 
+    async def n3ds_probe_ring(session: GateSession, app: str, kind: str = "frames", last: int = 600) -> ToolResult:
+        """Read the app's frame hash ring (kind frames: per frame its CRC-32 of each buffer the app hashed, the ticks since the
+        last frame end, the script frame served) or its touch log (kind touches: the raw touch point and the point the app
+        mapped it to, per frame the touch was down, and the up edge with raw point 0xFFFF): the last last entries (1 to 4096,
+        600 by default), oldest first. The reply says the entries read and dropped, the frames that took two or more periods, the
+        hashing cost per frame (max and mean, in microseconds), the screen slots' state (frame times taken with the slots on are
+        marked "slots on: not timing evidence"), and for touches the count and the largest distance between the app's mapped
+        point and the raw point. The entries go to frames.jsonl or touches.jsonl in the run folder. It does not see scan-out
+        tearing. A frames read ends a freeze a script left. An app below ABI 1.3 is refused (probe_abi); a read whose CRC-32
+        does not match its entries is failed (ring_hash_mismatch)."""
+        pre_ring({"app": app, "kind": kind, "last": last})
+        try:
+            data = await service.ring(app, effect_of(session), kind, last)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app}: {data['entries_read']} {kind} read, {data['entries_dropped']} dropped", **data)
+
     specs = [
         ToolSpec("n3ds_probe_status", n3ds_probe_status, Kind.CONSOLE, n3ds_probe_status.__doc__ or "", status_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_status, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_counters", n3ds_probe_counters, Kind.CONSOLE, n3ds_probe_counters.__doc__ or "", counters_budget, needs_gdb=True, requires_flag="probe_files", precheck=pre_counters, reasons=WRITE_RACE),
@@ -275,11 +307,13 @@ def build_probe_tools(
         ToolSpec("n3ds_probe_override_clear", n3ds_probe_override_clear, Kind.CONSOLE, n3ds_probe_override_clear.__doc__ or "", clear_budget, needs_gdb=False, precheck=pre_clear, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_script", n3ds_probe_script, Kind.CONSOLE, n3ds_probe_script.__doc__ or "", script_budget, needs_gdb=False, precheck=pre_script, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_record", n3ds_probe_record, Kind.CONSOLE, n3ds_probe_record.__doc__ or "", record_budget, needs_gdb=False, precheck=pre_record, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_ring", n3ds_probe_ring, Kind.CONSOLE, n3ds_probe_ring.__doc__ or "", ring_budget, needs_gdb=False, precheck=pre_ring, reasons=WRITE_RACE | {Reason.RING_HASH_MISMATCH}),
     ]  # fmt: skip
     prechecks: dict[str, Callable[[Mapping[str, Any]], None]] = {
         "n3ds_probe_status": pre_status, "n3ds_probe_counters": pre_counters, "n3ds_probe_log": pre_log,
         "n3ds_probe_frame": pre_frame, "n3ds_probe_hush": pre_hush, "n3ds_probe_override": pre_override,
         "n3ds_probe_override_clear": pre_clear, "n3ds_probe_script": pre_script, "n3ds_probe_record": pre_record,
+        "n3ds_probe_ring": pre_ring,
     }  # fmt: skip
 
     if memory is not None:

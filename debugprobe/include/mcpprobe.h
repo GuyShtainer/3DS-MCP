@@ -12,6 +12,7 @@
 #define MCPPROBE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "mcpprobe_types.h"
 
@@ -83,6 +84,19 @@ void mcpprobe_gpu_guard_end(void);
    memory), so an app that wants its slider overridable calls this in place of osGet3DSliderState(): the overridden value
    (0 to 100 percent as 0.0 to 1.0) when the server set one, libctru's value otherwise. */
 float mcpprobe_get_3d_slider(void);
+
+/* ---- ABI 1.3, the frame hash ring and the touch log (KIT-PLAN 2.K9c). Opt-in: a call you do not make leaves its slot empty. ---- */
+/* Hash (CRC-32) a buffer the app made on the CPU into slot 0 to 3 for this frame, before mcpprobe_frame_end: a screen the app draws
+   in software, or the state it draws from. The _gpu form marks a slot as made by the GPU (not compared by K13). */
+void mcpprobe_frame_hash(int slot, const void *buf, size_t len);
+void mcpprobe_frame_hash_gpu(int slot);
+/* After the app mapped this frame's touch point to its own pixels: "where the app thought the tap landed". */
+void mcpprobe_touch_mapped(int x, int y);
+/* The screen slots (4 top left eye, 5 bottom) on or off (default off; a whole screen costs 4 to 8 ms a frame). The server's cmd 12 does the same. */
+void mcpprobe_hash_screens(int on);
+/* Load and arm an input script (header v1 or v2) from a file the Mac put in the app's granted folder, for a run where the link is
+   away. 0, or minus the status of cmd 8 (MCPPROBE_OVR_E_*). */
+int mcpprobe_script_from_file(const char *path);
 
 #ifdef __cplusplus
 }

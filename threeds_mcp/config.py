@@ -3,7 +3,7 @@
 Every program reads its locations from ``THREEDS_MCP_CONFIG_DIR``, ``THREEDS_MCP_STATE_DIR``
 and ``THREEDS_MCP_GUARD_SOCK`` when set (defaults ``~/.config/3ds-mcp``,
 ``~/.local/state/3ds-mcp``, ``<state>/guard.sock``). ``console.toml`` holds ``host``,
-``combo``, ``denylist``, ``read_paths``, ``put_sources`` and (optional) ``tools``; it is read with ``tomllib`` and
+``combo``, ``denylist``, ``read_paths``, ``put_sources``, (optional) ``tools`` and (optional) ``recipe_dirs``; it is read with ``tomllib`` and
 written by a tiny stdlib-only writer. The combo is data the tool reads, never something it sets.
 """
 
@@ -105,6 +105,10 @@ class ConsoleConfig:
     tools: str | None = None
     """The tool group key, kept as written (``None``: the key is absent). It is NOT validated here: a typo must not
     make the host unreadable, it must start the server narrow and loud (``server.groups.resolve_tools``)."""
+    recipe_dirs: tuple[str, ...] = ()
+    """Extra folders of recipes (Phase 4), e.g. ``recipe_dirs = ["/srv/app/3ds-mcp/recipes"]``: a user-written list of
+    absolute host directories, each holding ``<app>/<name>.toml``. Only the type is checked here; a relative or unsafe
+    entry is skipped, with a reason, by ``threeds_mcp.recipes.loader`` (never a crash)."""
 
 
 def validate_host(host: str) -> str:
@@ -143,10 +147,12 @@ def dumps(config: ConsoleConfig) -> str:
         text += "put_sources = [" + ", ".join(_quote(item) for item in config.put_sources) + "]\n"
     if config.tools is not None:
         text += f"tools = {_quote(config.tools)}\n"
+    if config.recipe_dirs:
+        text += "recipe_dirs = [" + ", ".join(_quote(item) for item in config.recipe_dirs) + "]\n"
     return text
 
 
-MANAGED_KEYS = ("host", "combo", "denylist", "read_paths", "put_sources", "tools")
+MANAGED_KEYS = ("host", "combo", "denylist", "read_paths", "put_sources", "tools", "recipe_dirs")
 _TABLE_HEADER = re.compile(r"\s*\[")
 
 
@@ -263,7 +269,11 @@ def read_console_config(path: Path | None = None) -> ConsoleConfig:
     put_sources = data.get("put_sources", [])
     if not isinstance(put_sources, list) or not all(isinstance(item, str) for item in put_sources):
         raise ConfigError(f"{target}: put_sources must be a list of strings")
-    return ConsoleConfig(validate_host(host), combo, denylist, tuple(read_paths), tuple(put_sources), _tools_text(data))
+    recipe_dirs = data.get("recipe_dirs", [])
+    if not isinstance(recipe_dirs, list) or not all(isinstance(item, str) for item in recipe_dirs):
+        raise ConfigError(f"{target}: recipe_dirs must be a list of strings")
+    return ConsoleConfig(validate_host(host), combo, denylist, tuple(read_paths), tuple(put_sources), _tools_text(data),
+                         tuple(recipe_dirs))
 
 
 def _tools_text(data: dict[str, object]) -> str | None:

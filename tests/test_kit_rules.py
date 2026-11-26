@@ -14,7 +14,7 @@ PRE_KIT = frozenset({
     "core/mcpprobe_core.c", "core/mcpprobe_crc.c", "core/mcpprobe_req.c", "core/mcpprobe_ring.c", "core/mcpprobe_wire.c",
     "ctr/mcpprobe_ctr.c", "ctr/mcpprobe_ctr_fs.c",
 })  # fmt: skip
-KIT = frozenset({"core/mcpprobe_v2.c", "ctr/mcpprobe_v2_ctr.c", "ctr/mcpprobe_stdout.c", "core/mcpprobe_override.c", "ctr/mcpprobe_override_ctr.c"})
+KIT = frozenset({"core/mcpprobe_v2.c", "ctr/mcpprobe_v2_ctr.c", "ctr/mcpprobe_stdout.c", "core/mcpprobe_override.c", "ctr/mcpprobe_override_ctr.c", "core/mcpprobe_fring.c"})
 GUARD = "ifeq($(MCPPROBE),1)"
 ASSIGN = re.compile(r"^\s*(SOURCES|INCLUDES|CFLAGS)\s*(\+|:|\?)?=")
 BUILD_FILE_NAMES = ("Makefile", "GNUmakefile", "build.sh", "CMakeLists.txt")

@@ -36,6 +36,7 @@ GROWTH = 1.10  # the video may be the folder's size plus 10 percent
 STALL_S = 1.0  # a frame held longer than this (the next frame of the screen came later) counts as a stall
 MAX_FPS = 60
 SCREENS = ("top", "bottom")
+FRAMERATE_OPTION = 1000  # the image demuxer's own grid is 1/25 s; at 1000 the frames keep their times to the ms
 TAIL_S = 1.0 / 30.0  # the last frame is shown at least this long
 
 
@@ -69,14 +70,20 @@ def run_ffmpeg(command: list[str], timeout_s: float) -> VideoRun:
 
 
 @contextlib.contextmanager
-def heavy_lock(directory: Path, tool: str, console_id: str = "-") -> Iterator[None]:
+def heavy_lock(
+    directory: Path, tool: str, console_id: str = "-", also_busy: Callable[[], str | None] | None = None
+) -> Iterator[None]:
     """Hold the Mac's ``heavy.lock`` (a ``flock`` file under ``<directory>/budget/``) without waiting; raise ``Refused``
-    ``mac_busy`` naming the holder. K13 and the stress runner reuse this."""
+    ``mac_busy`` naming the holder. K13 and the stress runner reuse this. ``also_busy`` (default none) is a check K13 adds,
+    for a pytest or a merged gate seen by exact process name: it returns the holder's description, or None when free."""
     record = {"pid": os.getpid(), "console": console_id, "tool": tool, "since": time.time()}
     held = _try_lock(directory / BUDGET_FOLDER, HEAVY_LOCK, record)
     if isinstance(held, str):
         raise Refused(Reason.MAC_BUSY, f"another heavy job holds the Mac ({held})")
     try:
+        other = also_busy() if also_busy is not None else None
+        if other:
+            raise Refused(Reason.MAC_BUSY, f"another heavy job holds the Mac ({other})")
         yield
     finally:
         _release(held)
@@ -119,15 +126,24 @@ def read_frames(folder: Path, screen: str) -> tuple[list[Frame], float]:
     return frames, end
 
 
+def log_gaps(folder: Path) -> list[float]:
+    """The gaps in seconds between consecutive ``records.jsonl`` lines that carry a time (real, same or stopped records)."""
+    times: list[float] = []
+    for text in (folder / "records.jsonl").read_text(encoding="utf-8").splitlines():
+        if text and "t_s" in (line := json.loads(text)):
+            times.append(float(line["t_s"]))
+    return [round(b - a, 3) for a, b in zip(times, times[1:], strict=False)]
+
+
 def concat_text(folder: Path, frames: list[Frame]) -> str:
     """The concat demuxer's list: each file with its duration; the last file is named again with no duration, so ffmpeg keeps
     the last duration (a documented quirk of the demuxer)."""
     out = ["ffconcat version 1.0"]
     for frame in frames:
         path = str(folder / frame.file).replace("'", "'\\''")
-        out += [f"file '{path}'", f"duration {frame.duration_s:.3f}"]
+        out += [f"file '{path}'", f"option framerate {FRAMERATE_OPTION}", f"duration {frame.duration_s:.3f}"]
     last = str(folder / frames[-1].file).replace("'", "'\\''")
-    out.append(f"file '{last}'")
+    out += [f"file '{last}'", f"option framerate {FRAMERATE_OPTION}"]
     return "\n".join(out) + "\n"
 
 
@@ -173,9 +189,9 @@ def build_video_tools(
         return path
 
     async def n3ds_record_video(record: str, screen: str = "top", fps: int = 0) -> ToolResult:
-        """Make video-<screen>.mp4 in a finished n3ds_record folder (`record`: the folder's path from n3ds_record's reply),
-        for the top or bottom screen, with ffmpeg on the Mac. Each frame is shown for its real time, so a stall shows as a
-        stall (fps=0); fps above 0 (to 60) resamples. It holds the Mac's heavy lock for the encode (REFUSED mac_busy while
+        """Make video-<screen>.mp4 in a finished n3ds_record folder (`record`: the folder's path from n3ds_record's reply; a record of a run that has closed is REFUSED path_policy),
+        for the top or bottom screen, with ffmpeg on the Mac (the encoder's -q:v needs Apple Silicon). Each frame is shown for its real time, so a stall shows as a
+        stall (fps=0); fps above 0 (to 60) resamples. A stall is a gap of 1 s or more between records, so a still screen is not one. It holds the Mac's heavy lock for the encode (REFUSED mac_busy while
         another heavy job holds it), is REFUSED record_open while the record is still being written, REFUSED disk_low under
         max(5 GB, 3 times the record's size) free, and FAILED video_too_big if the file grows past the record's size plus
         10 percent. The reply carries length, size, frame count and stalls; the file stays in the run folder."""
@@ -192,8 +208,9 @@ def build_video_tools(
         if not manifest_file.is_file():
             return refused(Reason.RECORD_OPEN, "that record has no manifest.json yet: n3ds_record is still writing it")
         try:
-            status = str(json.loads(manifest_file.read_text(encoding="utf-8")).get("status", ""))
-            frames, last_t = read_frames(folder, screen)
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            status = str(manifest.get("status", ""))
+            frames, _end = read_frames(folder, screen)
             size = folder_bytes(folder)
         except (OSError, ValueError, AttributeError) as exc:
             return failed(Reason.INTERNAL, f"the record cannot be read: {exc}")
@@ -210,13 +227,14 @@ def build_video_tools(
         try:
             with heavy_lock(directory(), "n3ds_record_video"):
                 try:
-                    for stale in (part, out):
-                        if stale.is_symlink() or stale.is_file():
-                            stale.unlink()
                     listing.write_text(concat_text(folder, frames), encoding="utf-8")
                     done = await anyio.to_thread.run_sync(lambda: runner(video_command(listing, part, fps, bound), ENCODE_TIMEOUT_S))
+                    await anyio.lowlevel.checkpoint()  # a cancel that came during the encode lands here, not after the rename
                 except VideoError as exc:
                     return failed(Reason.INTERNAL, str(exc))
+                except BaseException:  # a cancel or an unexpected raise: no half video is left behind
+                    part.unlink(missing_ok=True)
+                    raise
                 except OSError as exc:
                     return failed(Reason.INTERNAL, f"the video could not be prepared: {exc.strerror or type(exc).__name__}")
                 finally:
@@ -234,12 +252,14 @@ def build_video_tools(
                 os.replace(part, out)
         except Refused as exc:
             return refused(exc.reason, exc.text)
-        stalls = [f for f in frames if f.duration_s > STALL_S]
+        stalls = [g for g in log_gaps(folder) if g >= STALL_S]
+        length = round(sum(f.duration_s for f in frames), 2)
+        missed = int(manifest.get("missed_records", 0) or 0)
         data: dict[str, Any] = {
-            "file": out.name, "screen": screen, "fps": fps, "frames": len(frames), "seconds": round(last_t, 2),
-            "bytes": got, "stalls": len(stalls), "longest_hold_s": max(f.duration_s for f in frames), "record_status": status,
+            "file": out.name, "screen": screen, "fps": fps, "frames": len(frames), "seconds": length,
+            "bytes": got, "stalls": len(stalls), "missed_records": missed, "longest_hold_s": max(f.duration_s for f in frames), "record_status": status,
         }  # fmt: skip
-        return ok(f"{out.name}: {len(frames)} frames, {last_t:.1f} s, {got} bytes, {len(stalls)} stalls over {STALL_S:g} s", **data)
+        return ok(f"{out.name}: {len(frames)} frames, {length:.1f} s, {got} bytes, {len(stalls)} stalls of {STALL_S:g} s or more, {missed} records missed", **data)
 
     return [ToolSpec("n3ds_record_video", n3ds_record_video, Kind.LOCAL, n3ds_record_video.__doc__ or "", _budget, read_only=False,
                      reasons=frozenset({Reason.MAC_BUSY, Reason.DISK_LOW, Reason.VIDEO_TOO_BIG, Reason.RECORD_OPEN}))]

@@ -364,6 +364,7 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	h->frame_bytes = lay.frame_bytes;
 	h->pub_ms = p->pub_ms;
 	mcpprobe_ring_init(c->ring, lay.log_size);
+	mcpprobe_i_fring_init(c);
 	if (mcpprobe_path_dir(c->dir, sizeof c->dir, p->proc8) < 0) {
 		MP_OR(&h->state, MCPPROBE_ST_INIT_ERROR);
 		return -1;
@@ -390,6 +391,7 @@ void mcpprobe_core_pub_copy(mcpprobe_core *c, uint32_t pub_uptime_ms)
 	const mp_u64 *src;
 	uint32_t n = MP_LD(&pub->pub_done) + 1u, i;
 	mcpprobe_i_ovr_publish(c);
+	mcpprobe_i_fring_publish(c);
 	MP_ST(&pub->pub_begin, n);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	MP_ST(&pub->pub_uptime_ms, pub_uptime_ms);
@@ -659,6 +661,7 @@ void mcpprobe_core_frame_end(mcpprobe_core *c)
 		return;
 	}
 	t = mcpprobe_i_ticks(c);
+	mcpprobe_i_fring_frame_end(c, t); /* before last_frame_ticks moves: the entry's tick_delta is this frame's end minus the last one's */
 	if (c->have_last_frame) {
 		uint32_t us = mcpprobe_ticks_to_us(t - c->last_frame_ticks, c->p.tick_hz), b = 0;
 		MP_ST(&c->ctr->frame_us_last, us);

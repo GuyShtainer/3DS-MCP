@@ -685,7 +685,7 @@ static void cmd_script(mcpprobe_core *c, const mcpprobe_req *rq)
 		/* one read of the whole file, one byte more than it may hold so that a long file is seen as long; the buffer is
 		   unarmed while it is overwritten, and stays unarmed unless the script checks out */
 		mcpprobe_ovr_script_load_begin(o);
-		rc = mcpprobe_i_fs_read(c, path, o->script, MCPPROBE_SCR_HDR_BYTES + MCPPROBE_SCR_FRAME_BYTES * o->script_cap + 1u, &got);
+		rc = mcpprobe_i_fs_read(c, path, o->script, MCPPROBE_SCR_HDR_V2_BYTES + MCPPROBE_SCR_FRAME_BYTES * o->script_cap + 1u, &got);
 		if (rc == MCPPROBE_FS_SKIPPED) {
 			mcpprobe_ovr_script_load_end(o, 0u);
 			account(c, ANS_SKIPPED);
@@ -733,6 +733,201 @@ static void cmd_record(mcpprobe_core *c, const mcpprobe_req *rq)
 		if (status == MCPPROBE_OVR_OK) {
 			(void)mcpprobe_ovr_rec_start(o, c->cur.session, c->cur.seq, rq->arg);
 		}
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+/* ---------------------------------------------------------------- ABI 1.3: the dumps (cmds 10, 11) and the screen slots (cmd 12) */
+
+/* The answer of a dump: rsp-<s>-<q>.bin, payload = the 64-byte dump header, then the entries oldest first. The head is read
+   (h0) before the copy and again (h1) after it, so the header is written last, at offset 32; the response header (offset 0) after
+   that, since its payload CRC covers both (the entries' CRC-32 is combined with the header's). Written like answer(): a tmp
+   file, a check before every step, the rename last. `ring_ok` says whether this build has the ring (cap 0 in the header if
+   not: an empty dump is still an answer). */
+static int answer_dump(mcpprobe_core *c, int touches, uint32_t want, int *was_frozen)
+{
+	mcpprobe_fring *f = &c->fr;
+	char tmp[MCPPROBE_PATH_MAX], bin[MCPPROBE_PATH_MAX];
+	uint8_t head[MCPPROBE_RESP_HDR_BYTES], dh[MCPPROBE_DUMP_HDR_BYTES];
+	mcpprobe_resp_hdr rh;
+	const uint8_t *base = touches ? (const uint8_t *)f->tr : (const uint8_t *)f->fr;
+	uint32_t eb = touches ? MCPPROBE_TR_ENTRY_BYTES : MCPPROBE_FR_ENTRY_BYTES;
+	uint32_t cap = touches ? f->tr_cap : f->fr_cap;
+	uint32_t h0 = 0, h1 = 0, n = 0, first, done = 0, per, ecrc = 0, k;
+	const mcpprobe_counters_v2 *v = &c->ctr->v2;
+	int ck, rc, h = -1;
+
+	if (seq_path(c, MCPPROBE_NAME_TMP, c->cur.session, c->cur.seq, tmp, sizeof tmp) < 0 ||
+	    seq_path(c, MCPPROBE_NAME_RSP, c->cur.session, c->cur.seq, bin, sizeof bin) < 0) {
+		return ANS_FSERR;
+	}
+	if (!sweep_tmps(c, 4)) {
+		return ANS_SKIPPED;
+	}
+	*was_frozen = MP_LD(&f->frozen) == 1u; /* before the head: a freeze that starts during the copy is not in this dump */
+	if (cap != 0u) {
+		h0 = MP_LD_ACQ(touches ? &f->tr_total : &f->fr_total); /* the snapshot of the head */
+		n = want == 0u || want > cap ? cap : want;
+		if (n > h0) {
+			n = h0;
+		}
+	}
+	first = h0 - n;
+	per = c->p.chunk_bytes < c->p.staging_bytes ? c->p.chunk_bytes : c->p.staging_bytes;
+	per = (per / eb) * eb;
+	if (per == 0u) {
+		return ANS_FSERR;
+	}
+	ck = check(c, c->cur.exp, NULL);
+	if (ck != CK_OK) {
+		return ck_to_ans(ck);
+	}
+	PT(c, MCPPROBE_PT_OPEN);
+	rc = mcpprobe_i_fs_open_w(c, tmp, &h);
+	if (rc == MCPPROBE_FS_SKIPPED) {
+		return ANS_SKIPPED;
+	}
+	if (rc != MCPPROBE_FS_OK) {
+		return ANS_FSERR;
+	}
+	c->wh = h;
+	c->wh_open = 1;
+	while (done < n) { /* the entries, at 32 + 64 + done x eb: the two headers are filled in below */
+		uint32_t m = n - done, i;
+		if (m * eb > per) {
+			m = per / eb;
+		}
+		for (i = 0; i < m; i++) {
+			memcpy(c->p.staging + (size_t)i * eb, base + (size_t)((first + done + i) & (cap - 1u)) * eb, eb);
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		ecrc = mcpprobe_crc32(ecrc, c->p.staging, m * eb);
+		ck = check(c, c->cur.exp, NULL);
+		if (ck != CK_OK) {
+			abort_handle(c);
+			return ck_to_ans(ck);
+		}
+		PT(c, MCPPROBE_PT_CHUNK);
+		rc = mcpprobe_i_fs_write(c, h, MCPPROBE_RESP_HDR_BYTES + MCPPROBE_DUMP_HDR_BYTES + done * eb, c->p.staging, m * eb);
+		if (rc != MCPPROBE_FS_OK) {
+			abort_handle(c);
+			return rc == MCPPROBE_FS_SKIPPED ? ANS_SKIPPED : ANS_FSERR;
+		}
+		done += m;
+	}
+	if (cap != 0u) {
+		h1 = MP_LD_ACQ(touches ? &f->tr_total : &f->fr_total); /* the head again, after the copy */
+	}
+	memset(dh, 0, sizeof dh);
+	memcpy(dh, touches ? "MCDT" : "MCDF", 4);
+	mcpprobe_put_u32(dh + 4, MCPPROBE_DUMP_VERSION);
+	mcpprobe_put_u32(dh + 8, eb);
+	mcpprobe_put_u32(dh + 12, n);
+	mcpprobe_put_u32(dh + 16, h0);
+	mcpprobe_put_u32(dh + 20, h1);
+	mcpprobe_put_u32(dh + 24, cap);
+	mcpprobe_put_u32(dh + 28, ecrc);
+	mcpprobe_put_u32(dh + 32, MP_LD(&v->hash_flags));
+	mcpprobe_put_u32(dh + 36, MP_LD(&v->hash_ticks_max));
+	for (k = 0; k < 8; k++) {
+		dh[40 + k] = (uint8_t)(__atomic_load_n(&v->hash_ticks_sum, __ATOMIC_RELAXED) >> (8 * k));
+		dh[56 + k] = (uint8_t)(c->ovr.first_tick >> (8 * k));
+	}
+	mcpprobe_put_u32(dh + 48, MP_LD(&v->hash_frames));
+	mcpprobe_put_u32(dh + 52, c->p.tick_hz);
+	rh.version = 1;
+	rh.cmd = c->cur.cmd;
+	rh.result = MCPPROBE_RES_OK;
+	rh.nonce = c->hdr->boot_nonce;
+	rh.session = c->cur.session;
+	rh.seq = c->cur.seq;
+	rh.payload_bytes = MCPPROBE_DUMP_HDR_BYTES + n * eb;
+	rh.payload_crc = mcpprobe_crc32_combine(mcpprobe_crc32(0, dh, sizeof dh), ecrc, (uint64_t)n * eb);
+	ck = check(c, c->cur.exp, NULL);
+	if (ck != CK_OK) {
+		abort_handle(c);
+		return ck_to_ans(ck);
+	}
+	PT(c, MCPPROBE_PT_CHUNK); /* the dump header sits after the response header: a write at an offset above 0 */
+	rc = mcpprobe_i_fs_write(c, h, MCPPROBE_RESP_HDR_BYTES, dh, sizeof dh);
+	if (rc != MCPPROBE_FS_OK) {
+		abort_handle(c);
+		return rc == MCPPROBE_FS_SKIPPED ? ANS_SKIPPED : ANS_FSERR;
+	}
+	ck = check(c, c->cur.exp, NULL);
+	if (ck != CK_OK) {
+		abort_handle(c);
+		return ck_to_ans(ck);
+	}
+	PT(c, MCPPROBE_PT_HEADER); /* the response header last: only now are the payload's length and CRC known */
+	rh.app_ms = mcpprobe_core_now_ms(c);
+	mcpprobe_resp_hdr_put(head, &rh);
+	rc = mcpprobe_i_fs_write(c, h, 0, head, sizeof head);
+	if (rc != MCPPROBE_FS_OK) {
+		abort_handle(c);
+		return rc == MCPPROBE_FS_SKIPPED ? ANS_SKIPPED : ANS_FSERR;
+	}
+	rc = mcpprobe_i_fs_close(c, h);
+	if (rc == MCPPROBE_FS_SKIPPED) {
+		return ANS_SKIPPED;
+	}
+	c->wh_open = 0;
+	if (rc != MCPPROBE_FS_OK) {
+		return ANS_FSERR;
+	}
+	ck = check(c, c->cur.exp, NULL);
+	if (ck != CK_OK) {
+		return ck_to_ans(ck);
+	}
+	PT(c, MCPPROBE_PT_RENAME);
+	rc = mcpprobe_i_fs_rename(c, tmp, bin);
+	if (rc == MCPPROBE_FS_SKIPPED) {
+		return ANS_SKIPPED;
+	}
+	if (rc != MCPPROBE_FS_OK) {
+		return ANS_FSERR;
+	}
+	MP_ST(&c->hdr->req_result, MCPPROBE_RES_OK);
+	return ANS_OK;
+}
+
+static void cmd_dump(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	uint32_t t;
+	int ck, st, was_frozen = 0, touches = rq->cmd == MCPPROBE_CMD_DUMP_TOUCHES;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	st = answer_dump(c, touches, rq->arg, &was_frozen);
+	if (st == ANS_OK) {
+		if (!touches && was_frozen && MP_LD(&c->fr.frozen) == 1u) { /* N5: the dump read the ring already frozen; the freeze ends with it */
+			MP_ST(&c->fr.frozen, 0u);
+			MP_AND(&c->ctr->v2.hash_flags, ~MCPPROBE_HF_FROZEN);
+		}
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+/* cmd 12: arg 1 the screen slots on, 0 off. Answer OK {u32 status, u32 hash_flags after}; applied right after the rename */
+static void cmd_hash_screens(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	uint32_t t, status;
+	int ck, st;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	status = c->fr.fr_cap == 0u ? (uint32_t)MCPPROBE_OVR_E_UNSUPPORTED : (uint32_t)MCPPROBE_OVR_OK;
+	ovr_answer(c, status, status == 0u ? (MP_LD(&c->ctr->v2.hash_flags) & ~MCPPROBE_HF_SCREENS) | (rq->arg != 0u ? MCPPROBE_HF_SCREENS : 0u) : 0u, &st);
+	if (st == ANS_OK) {
+		mcpprobe_core_hash_screens(c, rq->arg != 0u ? 1 : 0);
 		cleanup(c);
 	} else {
 		account(c, st);
@@ -1108,6 +1303,13 @@ static int handle(mcpprobe_core *c, const mcpprobe_scan_ent *e)
 		break;
 	case MCPPROBE_CMD_RECORD:
 		cmd_record(c, &rq);
+		break;
+	case MCPPROBE_CMD_DUMP_FRAMES:
+	case MCPPROBE_CMD_DUMP_TOUCHES:
+		cmd_dump(c, &rq);
+		break;
+	case MCPPROBE_CMD_HASH_SCREENS:
+		cmd_hash_screens(c, &rq);
 		break;
 	default:
 		cmd_reset(c);
