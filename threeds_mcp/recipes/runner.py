@@ -283,7 +283,14 @@ class Runner:
         state_check: StateCheck = lambda: None,
         log_cap: int = LOG_CAP_BYTES,
         finally_check: Callable[[PlannedStep], str | None] | None = None,
+        build_input: str | None = None,
     ) -> None:
+        self.build_input = build_input  # PLAN 4.3: the run input named by [build] input (the build the run must see); None when the recipe names none
+        self.build_seen: list[dict[str, str]] = []  # every in-span build observation: {step, source, id}
+        self.build_before: list[dict[str, str]] = []  # observations before the keyed span ("before the install"): recorded, never compared
+        self.build_bad = False  # an in-span observation disagreed or was unreadable (BUILD_MISMATCH)
+        keyed = plan.recipe.steps[plan.recipe.keyed_from :]
+        self._span_from = keyed[0].index if keyed else 0  # the keyed span starts at the last install step (else the whole run)
         self.folder = Path(folder) if folder is not None else None  # the run folder: evidence is written only when it is given
         self.meta = dict(meta or {})  # recipe, revision, recipe_sha256, build_id, proven_by, not_checked, weak, flag_changes, observations
         self._integrity, self._results_ctx = integrity, results_context
@@ -550,10 +557,59 @@ class Runner:
             cls, reason, text, data = self._log_check(step, todo[-1], results, text, data)
         if cls is ResultClass.OK and step.do == "install":
             cls, reason, text, data = self._delivered(todo[-1], text, data)
+        if cls is ResultClass.OK and (step.do in ("launch", "build") or (step.do == "expect_probe" and step.params.get("what") == "status")):
+            cls, reason, text, data = self._observe_build(step, todo, results, text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         self._note_sent(step, cls, sent)
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
+
+    # ---- the build rule (PLAN 4.3, 5.5 point 8) ------------------------------------------------------------------------------
+    def _observe_build(self, step: Any, todo: Sequence[PlannedCall], results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """One build observation from an OK ``launch``, ``build`` or ``expect_probe`` (status) result. An unreadable id of a ``build``
+        step is FAILED ``BUILD_MISMATCH``. In the keyed span the id must equal the run input (``expect = "input"``) or the first one seen
+        (``"any"``), else the step is FAILED ``BUILD_MISMATCH`` (read-only: the state is known). Before the span it is only recorded."""
+        rule = self.plan.recipe.build
+        outside = step.final or step.index < self._span_from
+        source, value = step.do, None
+        if step.do == "build":
+            name = str(todo[0].args["names"][0]) if todo and todo[0].args.get("names") else ""
+            try:
+                value, why = predicates.build_id_from_peek(results[0]["values"][name])
+            except (KeyError, IndexError, TypeError):
+                value, why = None, "unreadable build id"
+            if value is None:
+                self.build_bad = True
+                return ResultClass.FAILED, Reason.BUILD_MISMATCH, f"{step.id}: {why}", data
+        else:
+            for r in reversed(results):
+                if r.get("build_id") not in (None, ""):
+                    value = r["build_id"]
+                    source = str(r.get("build_id_source") or step.do) if step.do == "launch" else "probe"
+                    break
+            if value is None:
+                return ResultClass.OK, None, text, data  # this call did not report a build: nothing observed
+            if not isinstance(value, str) or not predicates.BUILD_ID_RE.fullmatch(value):
+                if rule.expect == "none" or outside:
+                    return ResultClass.OK, None, text, data
+                self.build_bad = True
+                return ResultClass.FAILED, Reason.BUILD_MISMATCH, f"{step.id}: unreadable build id", data
+        obs = {"step": step.id, "source": source, "id": value}
+        if outside:
+            self.build_before.append(obs)
+            return ResultClass.OK, None, text, data
+        expected = self.build_input if rule.expect == "input" else (self.build_seen[0]["id"] if self.build_seen else value)
+        self.build_seen.append(obs)
+        if rule.expect != "none" and value != expected:
+            self.build_bad = True
+            want = "no build input was given" if expected is None else (f"the run input {expected}" if rule.expect == "input" else f"the first observation {expected}")
+            return ResultClass.FAILED, Reason.BUILD_MISMATCH, f"{step.id}: build {value} observed ({source}); expected {want}", {**data, "build_observed": obs}
+        return ResultClass.OK, None, text, {**data, "build_observed": obs}
+
+    @property
+    def build_proven(self) -> bool:
+        """PLAN 4.3, Q5: true only when the recipe names a build, every in-span observation agreed and there was at least one."""
+        return self.plan.recipe.build.expect != "none" and bool(self.build_seen) and not self.build_bad
 
     def _note_sent(self, step: Any, cls: ResultClass, sent: bool) -> None:
         """The tracker's two finally facts (PLAN 4.7.1 v4): whether a catch may be live and whether an override sent state."""
@@ -903,6 +959,9 @@ class Runner:
             return "UNPROVEN", "the main list did not complete"
         if self.soft_failed:
             return "FAIL", "observation(s) failed: " + ", ".join(self.soft_failed)
+        rule = self.plan.recipe.build
+        if rule.expect != "none" and rule.require_proven and not self.build_seen:
+            return "UNPROVEN", "build not observed"  # PLAN 4.3: PASS needs one observation in the keyed span
         return "PASS", ""
 
     async def _left_on(self) -> list[str]:
@@ -925,12 +984,13 @@ class Runner:
         taint = self.watch.taint()
         m = self.meta
         doc: dict[str, Any] = {
-            "first_line": evidence.first_line(verdict, reason, m.get("build_id"), m.get("proven_by")),
+            "first_line": evidence.first_line(verdict, reason, self._build_id(), self._proven_by()),
             "recipe": m.get("recipe", self.plan.recipe.name), "revision": m.get("revision", ""), "recipe_sha256": m.get("recipe_sha256", ""),
             "verdict": verdict, "why": reason, "counts": dict(counts), "windows": self.windows,
             "taint": taint.text if taint is not None else "", "lost_records": list(self.lost),
             "skipped": [{"id": r.id, "why": r.skipped} for r in self.records if r.skipped],
         }
+        doc["build"] = {"expect": self.plan.recipe.build.expect, "proven": self.build_proven, "observed": self.build_seen, "before_install": self.build_before}
         for key in ("not_checked", "weak", "flag_changes", "observations"):
             if m.get(key):
                 doc[key] = m[key]
@@ -940,6 +1000,13 @@ class Runner:
             except Exception as exc:  # noqa: BLE001 - an unreadable integrity is said, not hidden
                 doc["integrity"] = {"error": type(exc).__name__}
         return doc
+
+    def _build_id(self) -> str | None:
+        """The build the summary names: the proven one, else the wiring's ``meta["build_id"]``."""
+        return self.build_seen[0]["id"] if self.build_proven else (self.meta.get("build_id") or None)
+
+    def _proven_by(self) -> str | None:
+        return self.build_seen[0]["source"] if self.build_proven else (self.meta.get("proven_by") or None)
 
     def _write_results(self, verdict: Verdict, reason: str) -> dict[str, str]:
         """PLAN 5.10, 5.9 v4: ``recipe/steps.jsonl``, ``recipe/summary.json``, ``recipe/summary.md`` and ``results.json`` in the run folder,
@@ -961,7 +1028,7 @@ class Runner:
         ctx = self._results_ctx() if self._results_ctx is not None else ResultsContext()
         steps = tuple({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []} for r in self.records)
         ctx = dataclasses.replace(
-            ctx, build_id=ctx.build_id or str(self.meta.get("build_id") or ""), route=ctx.route or "recipe",
+            ctx, build_id=ctx.build_id or str(self._build_id() or ""), route=ctx.route or "recipe",
             tags=tuple(sorted({*ctx.tags, *self.tags})), steps=ctx.steps or steps[:256],
         )
         path = write_results(self.folder, ctx, verdict)
@@ -1007,7 +1074,7 @@ class Runner:
                     hashes = self._write_results(verdict, reason)
                 except Exception:  # noqa: BLE001 - the end line still goes out; the missing file makes the run UNPROVEN anyway
                     hashes = {}
-            note = reason + (" [evidence sha256: " + ", ".join(f"{n} {h}" for n, h in sorted(hashes.items())) + "]" if hashes else "")
+            note = reason + f" [build_proven: {str(self.build_proven).lower()}]" + (" [evidence sha256: " + ", ".join(f"{n} {h}" for n, h in sorted(hashes.items())) + "]" if hashes else "")
             end_run(verdict, note)
             return EndOutcome(verdict, reason, tuple(notes))
         finally:

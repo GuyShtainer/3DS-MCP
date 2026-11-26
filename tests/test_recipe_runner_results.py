@@ -102,7 +102,7 @@ async def test_no_folder_writes_nothing_and_the_end_note_is_the_reason() -> None
     await drain(run)
     ends: list[Any] = []
     await finish(run, ends)
-    assert ends == [("PASS", "")]
+    assert ends == [("PASS", " [build_proven: false]")]
 
 
 # ---- the real RunStore end with owner "recipe" ----------------------------------------------------------------------
