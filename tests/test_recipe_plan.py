@@ -88,7 +88,7 @@ def test_each_overrun_equals_its_named_constants():
     }
     for do, value in expected.items():
         assert STEP_TYPES[do].overrun_s == value, do
-    assert steps_module.INSTALL_OVERRUN_S == gdb
+    assert steps_module.INSTALL_OVERRUN_S == gdb  # numerically equal today; its own derivation is pinned below
 
 
 def test_every_step_type_names_its_tools_and_kind_as_the_table_does():
@@ -760,3 +760,32 @@ def test_n6_the_loader_listing_names_the_hidden_status():
     from threeds_mcp.recipes.loader import LoadEntry
 
     assert "hidden" in LoadEntry.__doc__
+
+
+# ---------------------------------------------------------------- K7-1 N4 and ruling 4, built by K7-2b
+def test_n4_crash_check_records_its_check_time_leg():
+    """PLAN 4.6.1 v6: a live catch (opened, not yet ended) gives the catch leg; none gives the errf leg."""
+    errf = run_plan(MINI + '[[step]]\ndo = "crash_check"\n', "mini").main_steps[-1]
+    assert errf.crash_leg == "errf"
+    live = catching('do = "crash_check"').main_steps[-1]
+    assert live.crash_leg == "catch"
+    ended = catching('do = "catch_end"', 'do = "crash_check"', final='[[finally]]\ndo = "close"\n').main_steps[-1]
+    assert ended.crash_leg == "errf"
+    assert run_plan(MINI, "mini").main_steps[0].crash_leg == ""  # other steps carry none
+
+
+def test_n4_the_plan_records_both_finally_orders():
+    """PLAN 4.7.1 v6: override_clear, catch_end, close, the rest (running or none); catch_end first for a stopped catch."""
+    fin = '[[finally]]\ndo = "processes"\n[[finally]]\ndo = "close"\n[[finally]]\ndo = "override_clear"\n[[finally]]\ndo = "catch_end"\n'
+    planned = run_plan(MINI + '[[step]]\ndo = "catch"\n' + fin, "mini")
+    ids = {p.step.do: p.step.id for p in planned.final_steps}
+    assert planned.finally_order == tuple(ids[d] for d in ("override_clear", "catch_end", "close", "processes"))
+    assert planned.finally_order_stopped == tuple(ids[d] for d in ("catch_end", "override_clear", "close", "processes"))
+
+
+def test_install_overrun_comes_from_the_link_tools_own_bounds():
+    """K7-1 ruling 4: the install runs in an uncuttable link worker, so its overrun is one read wait plus one poll."""
+    from threeds_mcp.link import client as link
+
+    assert steps_module.INSTALL_OVERRUN_S == link.IO_TIMEOUT_S + link.POLL_S == 11.0
+    assert STEP_TYPES["install"].overrun_s == steps_module.INSTALL_OVERRUN_S

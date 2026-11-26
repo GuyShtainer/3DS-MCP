@@ -25,6 +25,7 @@ from threeds_mcp.buttons import is_button
 from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
 from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
+from threeds_mcp.link import client as _link
 from threeds_mcp.screens import audio as _audio
 from threeds_mcp.screens.timing import CLEANUP_LIMIT_S, SHIELD_MARGIN_S
 from threeds_mcp.script import SCRIPT_MAX_MS, STEP_MAX_MS, STEP_MIN_MS, ScriptError, step_from_dict
@@ -44,7 +45,9 @@ HANG_SECONDS = (2, 120)
 # The shield constants of PLAN 5.3 rule 5 (``StepType.overrun_s``), taken from the tool modules, not guessed.
 GDB_OVERRUN_S = RESUME_PROOF_LIMIT_S + CLEANUP_BOUND_S  # _after_halt_expiry's resume proof + the halted target's checked detach: 11 s
 SCREEN_OVERRUN_S = SHIELD_MARGIN_S + CLEANUP_LIMIT_S  # the macro's critical section + the delete of the run's shot: 4 s
-INSTALL_OVERRUN_S = GDB_OVERRUN_S  # the install shield bound is still the stub's value (PLAN 5.3); see the lane notes
+# The install runs on the link in a worker thread that cannot be cut (``LinkRunner.run``); its own limit ends it before the tool's
+# deadline, so what is left past the deadline is the one frame wait it may be inside (the link's read timeout) plus one poll.
+INSTALL_OVERRUN_S = _link.IO_TIMEOUT_S + _link.POLL_S  # 11 s
 
 OPS = ("==", "!=", "<", "<=", ">", ">=")
 ADVANCES = "advances"

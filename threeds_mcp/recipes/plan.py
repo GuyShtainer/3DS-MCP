@@ -84,6 +84,7 @@ class PlannedStep:
     segment: int  # 0-based over the main list: one step or one whole timed window per segment; -1 for a [[finally]] step
     guard_question: str  # "" or what the step may ask (PLAN 4.6.2)
     skipped: str = ""  # a camera step with skip_if_hidden whose tool is not registered: why, and calls is ()
+    crash_leg: str = ""  # crash_check only (PLAN 4.6.1 v6): "catch" when a catch is live at this point of the main list, else "errf"
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,8 @@ class Plan:
     notes: tuple[str, ...] = ()  # for n3ds_recipe_check: placeholders used, held rule lifted, unused inputs, unobserved build
     inputs_checked: bool = True  # False: type-correct placeholders stood in for the run inputs
     held_rule: str = "enforced"  # "enforced" | "reported" (log_read_running on)
+    finally_order: tuple[str, ...] = ()  # PLAN 4.7.1 v6, a running catch or none: finally step ids, override_clear, catch_end, close, the rest as written
+    finally_order_stopped: tuple[str, ...] = ()  # ... a stopped catch: catch_end first, then override_clear, close, the rest as written
 
     @property
     def main_steps(self) -> tuple[PlannedStep, ...]:
@@ -439,6 +442,7 @@ def plan(
     planned: list[PlannedStep] = []
     tools: set[str] = set()
     group = Group.CORE
+    crash_legs = _crash_legs(recipe)
     for step in recipe.all_steps:
         segment = -1 if step.final else 0  # the real segment is set below
         if step.do == "camera" and step.skip_if_hidden and ctx.spec(step, "n3ds_camera_frame", optional=True) is None:
@@ -474,7 +478,7 @@ def plan(
             group = max(group, Group.ALL if step.params.get("drops_link") else Group.CORE, key=lambda g: g.rank)
         _stop_flag(ctx, step)
         budget = _price(step, calls, extra)
-        planned.append(PlannedStep(step, tuple(calls), budget, segment, _guard_question(ctx, step)))
+        planned.append(PlannedStep(step, tuple(calls), budget, segment, _guard_question(ctx, step), "", crash_legs.get(step.id, "")))
 
     _build_notes(recipe, notes)
     planned = _quiet_windows(ctx, planned, tools)
@@ -498,7 +502,40 @@ def plan(
     if lease > LEASE_MAX_MINUTES * 60:
         raise RecipeError("invalid", f"needs a lease of {lease / 60:.0f} min; the guard grants at most {LEASE_MAX_MINUTES}")
     return Plan(recipe, manifest.name, full, wide, tuple(planned), finally_budget, total, lease, segments,
-                group.value, tuple(sorted(tools)), tuple(notes), checked, "reported" if flag_on else "enforced")  # type: ignore[arg-type]  # fmt: skip
+                group.value, tuple(sorted(tools)), tuple(notes), checked, "reported" if flag_on else "enforced",  # type: ignore[arg-type]
+                *finally_orders(recipe.final))  # fmt: skip
+
+
+def _crash_legs(recipe: Recipe) -> dict[str, str]:
+    """PLAN 4.6.1 v6: the leg each main ``crash_check`` gets at check time. A catch is live from a step that opens it until a
+    ``catch_end`` or ``close``; the runner reads the tracker and ``catch_check()`` again at run time and may choose differently."""
+    legs: dict[str, str] = {}
+    live = False
+    for step in recipe.steps:
+        if step.do == "crash_check":
+            legs[step.id] = "catch" if live else "errf"
+        elif _schema.opens_catch(step, recipe.catch):
+            live = True
+        elif step.do in ("catch_end", "close"):
+            live = False
+    for step in recipe.final:
+        if step.do == "crash_check":
+            legs[step.id] = "errf"
+    return legs
+
+
+def finally_orders(final: tuple[Step, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """PLAN 4.7.1 v6: both orders of the finally list, as step ids. A running catch or none: ``override_clear``, ``catch_end``,
+    ``close``, the rest as written. A stopped catch: ``catch_end`` first, then ``override_clear``, ``close``, the rest."""
+
+    def order(ranks: Mapping[str, int]) -> tuple[str, ...]:
+        keyed = [(ranks.get(s.do, len(ranks)), i, s.id) for i, s in enumerate(final)]
+        return tuple(sid for _rank, _i, sid in sorted(keyed))
+
+    return (
+        order({"override_clear": 0, "catch_end": 1, "close": 2}),
+        order({"catch_end": 0, "override_clear": 1, "close": 2}),
+    )
 
 
 def _quiet_windows(ctx: _Context, planned: list[PlannedStep], tools: set[str]) -> list[PlannedStep]:
@@ -543,7 +580,7 @@ def _quiet_call(ctx: _Context, step: Step, seconds: int) -> PlannedCall:
 
 def _with_calls(item: PlannedStep, calls: tuple[PlannedCall, ...]) -> PlannedStep:
     added = sum(c.budget_s for c in calls) - sum(c.budget_s for c in item.calls)
-    return PlannedStep(item.step, calls, item.budget_s + added, item.segment, item.guard_question, item.skipped)
+    return PlannedStep(item.step, calls, item.budget_s + added, item.segment, item.guard_question, item.skipped, item.crash_leg)
 
 
 def _stop_flag(ctx: _Context, step: Step) -> None:
@@ -596,6 +633,6 @@ def _segment(planned: list[PlannedStep], finally_budget: float = 0.0) -> tuple[l
             raise RecipeError("invalid", f"timed window {unit[0].step.timed!r} needs {cost:.0f} s plus the {finally_budget:.0f} s finally reserve; a call holds {RECIPE_STEP_MAX_S:.0f} s")
         for item in unit:
             out[item.step.id] = number
-    result = [PlannedStep(p.step, p.calls, p.budget_s, -1 if p.step.final else out[p.step.id], p.guard_question, p.skipped)
+    result = [PlannedStep(p.step, p.calls, p.budget_s, -1 if p.step.final else out[p.step.id], p.guard_question, p.skipped, p.crash_leg)
               for p in planned]  # fmt: skip
     return result, max(len(units), 1)
