@@ -85,8 +85,8 @@ class GuardFacade(Protocol):
         """Return the guard's state (latch, protocol, binding, lease); never raises."""
         ...
 
-    async def confirm(self, question: str, tool: str) -> ConfirmResult:
-        """Ask the human in the guard window; no answer within the confirm bound = no."""
+    async def confirm(self, question: str, tool: str, timeout_s: float | None = None) -> ConfirmResult:
+        """Ask the human in the guard window; no answer within the confirm bound = no. ``timeout_s`` (X7) is how long the human has."""
         ...
 
     async def latch(self, console_id: str, reason: str) -> bool:

@@ -24,6 +24,8 @@ from threeds_mcp.server.latchfiles import check_console_id, write_pending
 
 STATUS_TIMEOUT_S = CONNECT_TIMEOUT_S * 3
 MAX_REPLY_BYTES = 1 << 20
+CONFIRM_EXCHANGE_S = 130.0  # a confirm without ``timeout_s``: the guard's default wait plus its slack (unchanged since lane K)
+CONFIRM_EXCHANGE_MARGIN_S = 10.0  # PLAN 19 X7 v5: with ``timeout_s`` the exchange waits ``timeout_s`` + 10
 
 
 class GuardUnreachable(OSError):
@@ -180,12 +182,23 @@ class AsyncGuard:
         self._token = token
         return True
 
-    async def confirm(self, question: str, tool: str) -> ConfirmResult:
-        """Ask the guard window a yes/no question; anything but an explicit yes is no."""
+    async def confirm(self, question: str, tool: str, timeout_s: float | None = None) -> ConfirmResult:
+        """Ask the guard window a yes/no question; anything but an explicit yes is no.
+
+        ``timeout_s`` (PLAN 19 X7 v5) is how long the human has; it goes to the guard (which caps it at its own ``CONFIRM_MAX_S``) and
+        the exchange waits ``timeout_s`` + ``CONFIRM_EXCHANGE_MARGIN_S``. With none the request carries no ``timeout_s`` and the
+        exchange keeps its fixed ``CONFIRM_EXCHANGE_S``. A value that is not a finite number of at least 0 is no question: a plain no."""
         try:
             request: dict[str, Any] = {"op": "confirm", "question": question, "tool": tool}
+            bound = CONFIRM_EXCHANGE_S
+            if timeout_s is not None:
+                wait = _finite_seconds(timeout_s)
+                if wait is None or wait < 0:
+                    return ConfirmResult(False, "the confirm timeout is not a number of seconds")
+                request["timeout_s"] = wait
+                bound = wait + CONFIRM_EXCHANGE_MARGIN_S
             self._add_token(request)
-            reply = await self._exchange(request, 130.0)
+            reply = await self._exchange(request, bound)
         except OSError as exc:
             return ConfirmResult(False, str(exc))
         if reply.get("ok") is True and reply.get("answer") is True:
