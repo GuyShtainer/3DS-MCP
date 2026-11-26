@@ -22,6 +22,7 @@ from threeds_mcp.link import frames, jpegdec, streamview
 from threeds_mcp.link.streamhub import StreamHub
 from threeds_mcp.screens.image import ImageError, Pixels, downscale, encode_png
 from threeds_mcp.screens.tools import ImageResult
+from threeds_mcp.screens.video import build_video_tools
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused
@@ -335,6 +336,7 @@ def build_stream_specs(
         ToolSpec("n3ds_screen", n3ds_screen, Kind.CONSOLE, n3ds_screen.__doc__ or "", ToolBudget.of(30.0)),
         ToolSpec("n3ds_watch", n3ds_watch, Kind.CONSOLE, n3ds_watch.__doc__ or "", _watch_budget),
         ToolSpec("n3ds_record", n3ds_record, Kind.CONSOLE, n3ds_record.__doc__ or "", _record_budget),
+        *build_video_tools(record_root=record_root),  # K24
     ]  # fmt: skip
 
 

@@ -79,7 +79,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "break", "watchpoint", "continue", "step_over_break",  # K6-2
                 "wait_for_global",  # K22
                 "reset_to",  # K12
-                "stereo_depth"),  # K21
+                "stereo_depth",  # K21
+                "record_video"),  # K24
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

@@ -112,6 +112,11 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.STEREO_PAIR_MISSING: ("one eye's file of the pair is absent; take the shot pair again with right_eye=true.", frozenset({R})),
     # K9c
     Reason.RING_HASH_MISMATCH: ("a read's CRC-32 does not match its entries; read the ring again (n3ds_probe_ring).", frozenset({F})),
+    # K24
+    Reason.MAC_BUSY: ("Another heavy job holds the Mac (the holder is named); ask again when it ends.", frozenset({R})),
+    Reason.DISK_LOW: ("The Mac has too little free space for the video; free some, then ask again.", frozenset({R})),
+    Reason.VIDEO_TOO_BIG: ("The encode grew past its size bound and was stopped; try fps=0.", frozenset({F})),
+    Reason.RECORD_OPEN: ("That record is still being written; wait for n3ds_record to finish, then ask again.", frozenset({R})),
 }
 
 
