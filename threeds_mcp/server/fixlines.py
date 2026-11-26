@@ -117,6 +117,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.DISK_LOW: ("The Mac has too little free space for the video; free some, then ask again.", frozenset({R})),
     Reason.VIDEO_TOO_BIG: ("The encode grew past its size bound and was stopped; try fps=0.", frozenset({F})),
     Reason.RECORD_OPEN: ("That record is still being written; wait for n3ds_record to finish, then ask again.", frozenset({R})),
+    # K13
+    Reason.EMULATOR_UNAVAILABLE: ("The emulator harness is not installed here; install libazahar-py (or run the emulator half on the PC worker), then ask again.", frozenset({R})),
 }
 
 

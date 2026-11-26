@@ -169,6 +169,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED room_mic_not_allowed"), text
         assert (await rig.call("n3ds_neutral")).startswith("OK")
         assert (await rig.call("n3ds_stop")).startswith("OK")
+        text = await rig.call("n3ds_emu_vs_hw", recipe="smoke")  # K13: the recipe tools are not bound, so nothing runs (mac_busy if another heavy job holds the Mac)
+        assert text.startswith("REFUSED") and ("recipe_hidden" in text or "mac_busy" in text), text
         text = await rig.call("n3ds_run_end", verdict="UNPROVEN", note="e2e")
         assert text.startswith("OK"), text
         assert (await rig.call("n3ds_release")).startswith("OK")
