@@ -7,22 +7,23 @@ The runner owns no console code. Every tool call goes through an ``Executor`` (t
 Hooks left for later parts (each is one method or callable, named ``TODO(part X)``):
 
 * Part B (built): ``Runner._ask_human`` (table A1, A2, D1 to D8), the try table, the check evaluation and ``process_listed``.
-* Part C: ``Runner._crash_leg`` (both legs), ``Runner._run_window`` (the timed windows' quiet calls), ``Runner._left_on`` (CATCH_LEFT).
+* Part C (built): ``Runner._crash_check`` (both legs), ``Runner._run_window`` (the timed windows' quiet calls), ``Runner._left_on`` (CATCH_LEFT), rule 15.
 * Part D: ``Runner._write_results`` (results.json and the summary) and the real ``RunStore.end`` wiring.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import anyio
 
 from threeds_mcp.recipes import predicates
-from threeds_mcp.recipes.plan import Plan, PlannedCall, PlannedStep
+from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
 from threeds_mcp.server.deadlines import (
@@ -188,12 +189,14 @@ async def _no_ask(question: str, timeout_s: float) -> tuple[bool, str]:
     return False, "no guard question is wired"  # the wiring (K7-3) passes asyncguard's confirm
 
 
+_STOP_ROW = re.compile(r"^\d+ stop:")  # a row of kind stop in n3ds_catch_log's body
+
 # PLAN 5.7 v6 try table: a try that ends this way means "not back yet, try again".
 _TRY_AGAIN = frozenset({(ResultClass.REFUSED, Reason.LINK_UNREACHABLE), (ResultClass.REFUSED, Reason.NO_GO), (ResultClass.FAILED, Reason.LINK_LOST)})
 
 
 async def _no_catch() -> CatchState:
-    return "none"  # TODO(part C): the wiring passes tracker + catch_check()
+    return "none"  # the wiring passes a callable over the tracker and catch_check()
 
 
 # ---------------------------------------------------------------------------------------------- the runner
@@ -214,7 +217,13 @@ class Runner:
         sleep: Sleeper = anyio.sleep,
         console_id: str = "console",
         process_name: str | None = None,
+        left_on: Callable[[], Sequence[str]] = lambda: (),
+        overrides_left: Callable[[], Sequence[str]] = lambda: (),
+        wall: Callable[[], float] = time.time,
     ) -> None:
+        self._left_cb, self._overrides_cb, self._wall = left_on, overrides_left, wall
+        self.windows: list[dict[str, Any]] = []  # PLAN 4.8: each window's label, monotonic and wall start and end, quiet seconds
+        self.tags: set[str] = set()  # CATCH_OFF_TIMING once a window opened
         self._ask, self._sleep, self.console_id, self.process_name = ask, sleep, console_id, process_name
         self.plan = plan
         self.run_id = run_id
@@ -302,17 +311,83 @@ class Runner:
         await self._run_window(parent, items, new)
 
     async def _run_window(self, parent: GateSession, items: tuple[PlannedStep, ...], new: list[StepRecord]) -> None:
-        """TODO(part C): a timed window sends its planned quiet open first and the planned close last, and checks the window's
-        own time. Part A runs the segment's steps in order, each once."""
+        """One segment: a single step, or a whole timed window (PLAN 4.8 v5, v6). A window checks for a live catch (nothing sent),
+        sends the planned ``n3ds_quiet(seconds)`` before its first step and ``n3ds_quiet(0)`` after its last, and times itself. A step
+        failure stops the run by the usual rules, and the close is still sent unless the run is latched or tainted into no finally."""
+        first, last = items[0], items[-1]
+        windowed = first.step.timed is not None and bool(first.calls) and first.calls[0].tool == QUIET_TOOL and last.calls[-1].tool == QUIET_TOOL
+        if not windowed:
+            for item in items:
+                if self.stop is not None:
+                    return
+                if self.watch.taint() is not None and item is not items[0]:
+                    self._taint_stop()  # taint inside a window stops at the next step
+                    return
+                await self._run_main_step(parent, item, new)
+            return
+        state = await self._catch_state()  # check 1 of the open: the tracker and catch_check() (nothing sent)
+        if state != "none":
+            reason = Reason.CATCH_STOPPED if state == "stopped" else Reason.CATCH_LIVE
+            text = "a catch is live: end it before a timed window (n3ds_quiet is refused under a catch)" if state == "running" else "a stopped catch is live: collect it with n3ds_catch_log, then end it"
+            step = first.step
+            record = StepRecord(step.index, f"{step.id}:open", step.do, False, ResultClass.REFUSED, reason, text)
+            self._record(new, record)
+            self.stop = Stop(4, f"{step.id} was refused: {text}", "UNPROVEN", reason)
+            return
+        opening, closing = first.calls[0], last.calls[-1]
+        label = str(first.step.timed)
+        began, wall_began = self._clock(), self._wall()
+        quiet_s = int(opening.args.get("seconds", 0))
+        cls, reason, text, _data, cid = await self._child(parent, first, 0, opening)
+        open_record = StepRecord(first.step.index, f"{first.step.id}:open", first.step.do, False, cls, reason, text, sent_state=cls is not ResultClass.REFUSED, call_ids=(cid,))
+        self._record(new, open_record)
+        self.tags.add("CATCH_OFF_TIMING")
+        if cls is not ResultClass.OK:
+            self._after_main(first, open_record)  # REFUSED rule 4, FAILED rule 2, UNKNOWN rule 1
+            if cls is ResultClass.FAILED and self.stop is not None and self.stop.run_finally:
+                await self._close_window(parent, last, closing, new, label, began, wall_began, quiet_s, opened=True)
+            return
         for item in items:
             if self.stop is not None:
-                return
-            if self.watch.taint() is not None and item is not items[0]:
-                self._taint_stop()  # taint inside a window stops at the next step
-                return
-            await self._run_main_step(parent, item, new)
+                break
+            if self.watch.taint() is not None and item is not first:
+                self._taint_stop()
+                break
+            calls = item.calls
+            if item is first:
+                calls = calls[1:]
+            if item is last:
+                calls = calls[:-1]
+            await self._run_main_step(parent, item, new, calls)
+        if self.stop is not None and not self.stop.run_finally:
+            self._note_window(label, began, wall_began, quiet_s, closed=False)
+            return
+        await self._close_window(parent, last, closing, new, label, began, wall_began, quiet_s, opened=True)
 
-    async def _run_main_step(self, parent: GateSession, item: PlannedStep, new: list[StepRecord]) -> None:
+    async def _close_window(self, parent: GateSession, last: PlannedStep, closing: PlannedCall, new: list[StepRecord], label: str, began: float,
+                            wall_began: float, quiet_s: int, *, opened: bool) -> None:
+        """``n3ds_quiet(0)``. UNKNOWN is rule 1 (latched, no finally); REFUSED or FAILED is UNPROVEN "window not closed" and the
+        finally still runs; a REFUSED close (nothing sent) is tried once more."""
+        step = last.step
+        number = len(last.calls) - 1
+        cls, reason, text, _data, cid = await self._child(parent, last, number, closing)
+        if cls is ResultClass.REFUSED:
+            cls, reason, text, _data, cid = await self._child(parent, last, number, closing, retry=True)
+        self._record(new, StepRecord(step.index, f"{step.id}:close", step.do, False, cls, reason, text, sent_state=cls is not ResultClass.REFUSED, call_ids=(cid,)))
+        elapsed = self._clock() - began
+        self._note_window(label, began, wall_began, quiet_s, closed=cls is ResultClass.OK)
+        if cls is ResultClass.UNKNOWN or reason is Reason.CANCELLED:
+            rule = 7 if reason is Reason.CANCELLED else 1
+            self.stop = Stop(rule, f"{step.id}: the window's close ended UNKNOWN: {text}", "UNPROVEN", reason, run_finally=False)
+        elif cls is not ResultClass.OK:
+            self.unproven.append(f"window {label!r} not closed: {cls.name} {text}")
+        elif elapsed > quiet_s:  # the window's own time: the quiet lapsed before the close, so the window was not quiet throughout
+            self.unproven.append(f"window {label!r} ran {elapsed:.0f} s, longer than its {quiet_s} s of quiet")
+
+    def _note_window(self, label: str, began: float, wall_began: float, quiet_s: int, *, closed: bool) -> None:
+        self.windows.append({"label": label, "start": began, "end": self._clock(), "wall_start": wall_began, "wall_end": self._wall(), "quiet_s": quiet_s, "closed": closed})
+
+    async def _run_main_step(self, parent: GateSession, item: PlannedStep, new: list[StepRecord], calls: tuple[PlannedCall, ...] | None = None) -> None:
         step = item.step
         if item.skipped:
             self._record(new, StepRecord(step.index, step.id, step.do, False, ResultClass.OK, skipped=item.skipped))
@@ -328,7 +403,7 @@ class Runner:
             self._record(new, StepRecord(step.index, step.id, step.do, False, ResultClass.REFUSED, Reason.DEADLINE, text))
             self.stop = Stop(4, text, "UNPROVEN", Reason.DEADLINE)
             return
-        record = await self._execute(parent, item)
+        record = await self._execute(parent, item, calls=calls)
         self._record(new, record)
         self._after_main(item, record)
 
@@ -350,6 +425,8 @@ class Runner:
         step = item.step
         if step.do == "ask_human":
             return await self._ask_human(parent, item)
+        if step.do == "crash_check" and calls is None:
+            return await self._crash_check(parent, item)
         todo = item.calls if calls is None else calls
         ids: list[str] = []
         cls, reason, text, data = ResultClass.OK, None, "", {}
@@ -378,6 +455,33 @@ class Runner:
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
+
+    # ---- crash_check (PLAN 4.6.1 v6, S8) ---------------------------------------------------------------------------------
+    async def _crash_check(self, parent: GateSession, item: PlannedStep) -> StepRecord:
+        """One of two legs, chosen at run time from ``catch_state`` (the tracker and ``catch_check()``): with a live catch only the
+        catch's own stop log (no packet); with none only ``n3ds_errf_check``. ``PlannedStep.crash_leg`` is the check-time guess and
+        only a note here: the run-time state wins."""
+        step = item.step
+        state = await self._catch_state()
+        leg = "catch" if state != "none" else "errf"
+        call = item.calls[0] if leg == "catch" else item.calls[1]
+        cls, reason, text, data, cid = await self._child(parent, item, 0, call)
+        data = dict(data)
+        if cls is ResultClass.OK and leg == "catch":
+            stops = [ln for ln in text.splitlines() if _STOP_ROW.match(ln)]
+            if stops:
+                cls, reason, text = ResultClass.FAILED, Reason.EXPECT_FAILED, f"the app stopped: {stops[-1]}"
+            else:
+                text = f"{text}\nerrf not checked: a catch is live".strip()
+        elif cls is ResultClass.OK and text.startswith("error screen"):
+            cls, reason = ResultClass.FAILED, Reason.EXPECT_FAILED  # errf rebooted the console: no later console step runs
+            data["h_only"] = True
+        if item.crash_leg and item.crash_leg != leg:
+            text += f" (leg chosen at run time: {leg}; the check-time guess was {item.crash_leg})"
+        data["leg"] = leg
+        sent = step_sent_state(cls, acts=leg == "errf", played=False, marked=False)
+        self.tracker.after(step.do, cls.name, sent, errf_leg=leg == "errf")
+        return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=(cid,), data=data)
 
     def _process_listed(self, do: str, cls: ResultClass, data: Mapping[str, Any]) -> bool | None:
         """For an OK ``processes``: whether the manifest's process name is in the list (Luma shortens names to 8 characters)."""
@@ -515,6 +619,8 @@ class Runner:
         elif record.cls is ResultClass.FAILED and step.do == "ask_human":
             # no check was false: the run is UNPROVEN, never FAIL (PLAN 5.7 v6); D3 and D5 run the finally's H steps only
             self.stop = Stop(2, f"{step.id} failed: {record.text}", "UNPROVEN", record.reason, h_only=bool(record.data.get("h_only")))
+        elif record.cls is ResultClass.FAILED and record.data.get("h_only"):  # an error screen rebooted the console
+            self.stop = Stop(2, f"{step.id} failed: {record.text}", "FAIL", record.reason, h_only=True)
         elif record.cls is ResultClass.FAILED:
             if step.on_fail == "continue" and step.type.observation:
                 self.soft_failed.append(step.id)
@@ -610,9 +716,19 @@ class Runner:
             return "FAIL", "observation(s) failed: " + ", ".join(self.soft_failed)
         return "PASS", ""
 
-    def _left_on(self) -> list[str]:
-        """TODO(part C): ``catch_check()``, the ledger's breakpoints and ``arming.left_on`` (rule 14, ``CATCH_LEFT``)."""
-        return []
+    async def _left_on(self) -> list[str]:
+        """Rule 14 v6: what is still on, from local state only (nothing is sent): a live catch (``catch_state``), and what the wiring's
+        ``left_on`` lists (the ledger's breakpoints, the launch arming's owed DISARM)."""
+        left: list[str] = []
+        state = await self._catch_state()
+        if state != "none":
+            left.append("a stopped catch" if state == "stopped" else "a live catch")
+        left.extend(self._left_cb())
+        return left
+
+    def overrides_left(self) -> list[str]:
+        """The run-end report ``overrides_left`` (K9b), beside the catch report. It changes no verdict."""
+        return list(self._overrides_cb())
 
     def _write_results(self, verdict: Verdict, reason: str) -> None:
         """TODO(part D): results.json, the summary and the evidence files."""
@@ -635,12 +751,14 @@ class Runner:
         try:
             self._taint_stop()
             verdict, reason = self.verdict()
-            left = self._left_on()
+            left = await self._left_on()
             notes: list[str] = []
             if left:
-                notes.append("CATCH_LEFT: " + ", ".join(left))
-                if verdict == "PASS":
-                    verdict, reason = "UNPROVEN", "CATCH_LEFT"
+                notes.append("CATCH_LEFT: " + ", ".join(left) + "; a catch and its breakpoints are still on; n3ds_catch_end clears them")
+            if overrides := self.overrides_left():
+                notes.append("overrides_left: " + ", ".join(overrides))
+            if left and verdict == "PASS":  # N5: CATCH_LEFT blocks a PASS; a FAIL stays a FAIL
+                verdict, reason = "UNPROVEN", "CATCH_LEFT"
             if verdict == "PASS":
                 why = pass_refusal()
                 if why:
@@ -662,16 +780,22 @@ def start_run(
     taint: TaintWatch,
     in_flight: int,
     open_run: Callable[[], object],
+    catch_live: Callable[[], CatchState] | None = None,
     **kw: Any,
 ) -> Runner:
     """PLAN 5.6 point 3. The caller armed ``taint`` at the top of its body and holds the machine lock. Refuses BUSY when a call is
     in flight or a foreign call arrived during the start; opens the run (``open_run`` is ``RunStore.start(label, owner="recipe")``)
     with no ``await`` before it, then baselines the watch. Any refusal disarms the watch.
 
-    TODO(part C): rule 15, the live-catch refusal (``CATCH_LIVE`` or ``CATCH_STOPPED``)."""
+    Rule 15: ``catch_live`` (local, sync) reports a live catch on the pinned console: REFUSED ``CATCH_LIVE`` or ``CATCH_STOPPED``, nothing opened."""
     try:
         if in_flight > 0 or taint.seen_during_start():
             raise RunnerRefused(Reason.BUSY, "another call was running or drove the console during the start")
+        live = catch_live() if catch_live is not None else "none"  # rule 15: local and sync, so no await comes before open_run
+        if live == "running":
+            raise RunnerRefused(Reason.CATCH_LIVE, "end the catch first (n3ds_catch_end)")
+        if live == "stopped":
+            raise RunnerRefused(Reason.CATCH_STOPPED, "a stopped catch is live: collect it with n3ds_catch_log, then end it (n3ds_catch_end)")
         open_run()
         taint.open_run()
     except BaseException:
