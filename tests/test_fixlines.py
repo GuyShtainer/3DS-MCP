@@ -100,9 +100,16 @@ def test_an_unknown_reason_shows_its_fix_line():
 #: Ledger reasons no tool returns yet (K19 declares them with its tools); the enum member and the ledger's own test keep them real.
 LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_no_save_copy"})
 
+#: K7-2b's recipe reasons: the runner returns them, and K7-3's four recipe tools declare them (delete this set there).
+RECIPE_REASONS_NO_TOOL_YET = frozenset({
+    "recipe_invalid", "recipe_mismatch", "recipe_hidden", "recipe_tainted", "expect_failed", "log_held", "human_no",
+    "catch_left", "link_dropped",
+})  # fmt: skip
+
 
 def test_kit_reasons_declared():
-    assert kit_reasons() <= declared_reasons() | LEDGER_REASONS_NO_TOOL_YET, sorted(kit_reasons() - declared_reasons() - LEDGER_REASONS_NO_TOOL_YET)
+    allowed = declared_reasons() | LEDGER_REASONS_NO_TOOL_YET | RECIPE_REASONS_NO_TOOL_YET
+    assert kit_reasons() <= allowed, sorted(kit_reasons() - allowed)
 
 
 def test_no_tool_declares_a_reason_it_cannot_return():

@@ -183,6 +183,17 @@ class Reason(str, Enum):
     EFFECTS_CLASH = "effects_clash"  # REFUSED: another effect is live on this title (R15's clash list)
     # K22: the global wait.
     WAIT_TIMEOUT = "wait_timeout"  # FAILED: the global never met the condition before timeout_s; last_value is the last read
+    # K7-2b: the recipe runner (K7-3 declares them on its tools).
+    RECIPE_INVALID = "recipe_invalid"  # REFUSED: the recipe file is not a valid recipe
+    RECIPE_MISMATCH = "recipe_mismatch"  # REFUSED: the recipe does not match the accepted manifest, the build, or a pinned file
+    RECIPE_HIDDEN = "recipe_hidden"  # REFUSED: a tool the recipe needs is not registered on this server
+    RECIPE_TAINTED = "recipe_tainted"  # REFUSED or FAILED: another call drove the console while the run was open
+    EXPECT_FAILED = "expect_failed"  # FAILED: a recipe check was false
+    LOG_HELD = "log_held"  # REFUSED: a held log is not read while the app may be running
+    HUMAN_NO = "human_no"  # REFUSED or FAILED: Guy said no, or did not answer, to an ask_human step
+    CATCH_LEFT = "catch_left"  # a catch, a breakpoint or the launch arming was still on at the end of a run
+    LINK_DROPPED = "link_dropped"  # FAILED: the link came back with a new boot count after a drops_link step
+    RECIPE_CONSOLE = "recipe_console"  # REFUSED: a step names another console than the run's pin (MULTI-CONSOLE shares the value)
 
 
 @dataclass(frozen=True)

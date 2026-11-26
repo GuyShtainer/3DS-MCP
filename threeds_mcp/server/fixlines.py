@@ -91,6 +91,16 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.EFFECTS_CLASH: ("another effect is live on this title; end it first (n3ds_run_end or its clear tool).", frozenset({R})),
     # K22
     Reason.WAIT_TIMEOUT: ("the value never came; read last_value, then raise timeout_s or check the symbol.", frozenset({F})),
+    # K7-2b
+    Reason.RECIPE_INVALID: ("the recipe is not valid; n3ds_recipe_check names the first fault.", frozenset({R})),
+    Reason.RECIPE_MISMATCH: ("the recipe does not match the accepted manifest or the build; n3ds_recipe_check says what differs.", frozenset({R})),
+    Reason.RECIPE_HIDDEN: ("a tool this recipe needs is not on this server; n3ds_recipe_check names it.", frozenset({R})),
+    Reason.RECIPE_TAINTED: ("another call drove the console during the run; end it with n3ds_recipe_end and start a new run.", frozenset({R, F})),
+    Reason.EXPECT_FAILED: ("a check of the recipe was false; the step's record in the run folder has the value it saw.", frozenset({F})),
+    Reason.LOG_HELD: ("the app may be running, so that log is not read; close the app first, then read it.", frozenset({R})),
+    Reason.HUMAN_NO: ("the person said no or did not answer; the step is UNPROVEN.", frozenset({R, F})),
+    Reason.CATCH_LEFT: ("a catch and its breakpoints are still on; n3ds_catch_end clears them.", frozenset({R, F})),
+    Reason.LINK_DROPPED: ("the console restarted and the app is gone; start the run again.", frozenset({F})),
 }
 
 
