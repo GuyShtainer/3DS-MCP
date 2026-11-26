@@ -24,6 +24,8 @@ import pytest
 from threeds_mcp.config import ConsoleConfig, write_console_config
 from threeds_mcp.server import app
 from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.server.groups import TOOL_GROUP
+from threeds_mcp.server.groups import TOOL_GROUP
 from threeds_mcp.server.wiring import build_wiring
 
 pytestmark = pytest.mark.anyio
@@ -41,19 +43,23 @@ HOLDER_NAMES = ("nintendo", "game freak", "creatures inc", "the pokemon company"
                 "bandai namco", "square enix", "sony", "playstation", "microsoft", "xbox")  # fmt: skip
 
 # The reviewed allow list: tool name -> the banned words its text may still hold. It starts empty; an entry is a review item.
+# TOOL_GROUP's entries for tools Phase 2 will add: listed, not built (the same set tests/test_tool_groups.py pins).
+PHASE_2_NOT_BUILT = frozenset({"n3ds_install_cia", "n3ds_close", "n3ds_return_to", "n3ds_nsa_cleanup"})
+
 ALLOWED: dict[str, frozenset[str]] = {}
 
 ONLINE_WORDS = re.compile(r"online|multiplayer|matchmak|trade|leaderboard|netplay|friend", re.IGNORECASE)
 # R14b (k)'s words: a code-list or patch URL, and the bare names of such sites
 SITE_URL = re.compile(r"(https?|ftp)://\S*(cheat|codes?list|gateshark|actionreplay|patch(es)?db|romhack)", re.IGNORECASE)
 SITE_WORDS = re.compile(r"(^|[^A-Za-z0-9_])(gateshark|actionreplay|patchesdb|romhack|codes?list)([^A-Za-z0-9_]|$)", re.IGNORECASE)
-LUMA_PATH = re.compile(r"`/luma/[^`]*`")
+LUMA_PATH = re.compile(r"`/luma/[^`\s]*`")  # a path has no spaces: a spaced span is prose and stays checked
 
 
 def banned_pattern() -> re.Pattern[str]:
     """Section 4's word list, parsed out of ``tools/public_check.sh`` (its ``words=`` lines), as the script matches it."""
     parts: list[str] = []
-    for line in (ROOT / "tools" / "public_check.sh").read_text(encoding="utf-8").splitlines():
+    lines = (ROOT / "tools" / "public_check.sh").read_text(encoding="utf-8").splitlines()
+    for line in lines:
         first = re.fullmatch(r"words='([^']+)'", line)
         more = re.fullmatch(r'words="\$words\|([^"]+)"', line)
         if first:
@@ -61,6 +67,8 @@ def banned_pattern() -> re.Pattern[str]:
         elif more:
             parts.append(more.group(1))
     assert len(parts) >= 2, "the words= lines of tools/public_check.sh were not found"
+    seen = sum(1 for ln in lines if ln.strip().startswith("words="))
+    assert seen == len(parts), f"{seen} words= lines in tools/public_check.sh, but only {len(parts)} parsed (a changed form?)"
     return re.compile(r"(^|[^A-Za-z0-9_])(" + "|".join(parts) + r")([^A-Za-z0-9_]|$)", re.IGNORECASE)
 
 
@@ -120,7 +128,8 @@ async def served_tools() -> list[Served]:
         arguments: dict[str, str] = {}
         _walk(tool.input_schema, arguments)
         out.append(Served(tool.name, tool.description or "", arguments))
-    assert len(out) >= 80, f"only {len(out)} tools were built"
+    served = {t.name for t in out}
+    assert served == set(TOOL_GROUP) - PHASE_2_NOT_BUILT, f"served tools differ from TOOL_GROUP: {sorted(served ^ set(TOOL_GROUP))}"
     _CACHE.extend(out)
     return out
 
@@ -173,12 +182,13 @@ def test_a_fixture_with_only_the_backquoted_path_passes():
     assert banned_words_in("List the crash files in `/luma/dumps/arm11` and `/luma/dumps/arm9`, newest first.") == []
     assert banned_words_in("`/luma/dumps/arm11`") == []
     assert banned_words_in("`/other/dumps/arm11`") == ["dumps"]  # only a /luma/ path is stripped
+    assert banned_words_in("`/luma/ keeps the dumps and backups`") == ["dumps", "backups"]  # a span with spaces is prose
 
 
 # ------------------------------------------------------------------------------------------------ the names half
 def test_the_holder_names_list_holds_no_game():
-    assert all(" " not in n or n in {"game freak", "creatures inc", "the pokemon company", "bandai namco", "square enix"}
-               for n in HOLDER_NAMES)
+    assert HOLDER_NAMES == ("nintendo", "game freak", "creatures inc", "the pokemon company", "sega", "capcom", "konami",
+                            "bandai namco", "square enix", "sony", "playstation", "microsoft", "xbox")  # a change is a review item
     assert "pokemon" not in HOLDER_NAMES  # a franchise and its games are not on this list
 
 
