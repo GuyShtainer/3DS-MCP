@@ -142,7 +142,7 @@ async def test_d1_a_stopped_catch_is_refused_catch_stopped_nothing_asked_and_the
     await rig.drive()
     r = rig.rec()
     assert (r.cls, r.reason) == (ResultClass.REFUSED, Reason.CATCH_STOPPED) and not rig.asked
-    assert "n3ds_preflight" not in rig.ex.tools and rig.ex.calls[-2][1].get("kill_if_stopped") is True
+    assert "n3ds_preflight" not in rig.ex.tools and rig.ex.calls[-1][1].get("kill_if_stopped") is True
     assert rig.run.verdict()[0] == "UNPROVEN"
 
 

@@ -10,7 +10,7 @@ import anyio
 import pytest
 
 from tests.recipe_rf_support import MINI
-from tests.test_recipe_plan import run_plan
+from tests.test_recipe_plan import roomy, run_plan  # noqa: F401 - roomy is a fixture
 from threeds_mcp.recipes import runner as runner_module
 from threeds_mcp.recipes.runner import Runner, RunnerRefused, TaintWatch, start_run
 from threeds_mcp.server.gate import StepOutcome
@@ -295,6 +295,7 @@ async def drive(text: str, catch: str, **results: Any) -> FakeExec:
     run, ex, _ = make(text, ex=FakeExec(**results), catch=catch)
     run.tracker.state = "running"
     run.tracker.launch_or_input = True
+    run._override_sent = True  # the main list's override sent state (PLAN 4.7.1 v4)
     run.cursor = run.plan.segments  # go straight to the finally
     await run.next(FakeParent()) if False else await run._finally(FakeParent(), [])
     return ex
@@ -308,7 +309,7 @@ async def test_a_running_catch_runs_override_clear_then_catch_end_then_close_wit
 
 async def test_a_stopped_catch_runs_catch_end_first_with_kill_if_stopped_and_skips_override_clear():
     ex = await drive(MINI + FIN_CATCH, "stopped")
-    assert ex.tools == ["n3ds_catch_end", "n3ds_kill"]
+    assert ex.tools == ["n3ds_catch_end"]  # the kill proved the app gone: the close is skipped too (PLAN 4.7.1 v6)
     assert ex.calls[0][1]["kill_if_stopped"] is True
 
 
@@ -372,3 +373,85 @@ async def test_end_before_the_list_finished_is_unproven_and_drops_state_even_if_
     with pytest.raises(OSError):
         await run.end(in_flight=0, end_run=boom)
     assert run.state == "ended"
+
+
+# ---- B2 and S3: the finally's skip rules (PLAN 4.6.4, 4.7, 4.7.1 v4 to v6) -------------------------------------------------
+HELD_FIN = '[[finally]]\ndo = "close"\n[[finally]]\ndo = "pull"\nlogs = "all"\n'
+
+
+async def test_b2_a_failed_close_leaves_the_app_maybe_running_so_the_finally_pull_is_skipped(roomy):
+    ex = await drive(MINI + HELD_FIN, "none", n3ds_kill=lambda: failed(Reason.PLAY_FAILED, "x"))
+    assert ex.tools == ["n3ds_kill"]  # no n3ds_get: fsmatrix.csv and the logs are never read while the app may run
+
+
+async def test_b2_the_skip_is_recorded_and_the_run_is_not_a_pass(roomy):
+    run, ex, _ = make(MINI + HELD_FIN, ex=FakeExec(n3ds_kill=lambda: failed(Reason.PLAY_FAILED, "x")), catch="none")
+    run.tracker.state, run.tracker.launch_or_input = "running", True
+    run.cursor = run.plan.segments
+    new: list[Any] = []
+    await run._finally(FakeParent(), new)
+    pull = next(r for r in new if r.do == "pull")
+    assert "app may be running" in pull.skipped and run.verdict()[0] == "UNPROVEN"
+
+
+async def test_b2_after_an_ok_close_the_finally_pull_still_reads(roomy):
+    ex = await drive(MINI + HELD_FIN, "none")
+    assert ex.tools[0] == "n3ds_kill" and "n3ds_get" in ex.tools
+
+
+async def test_s3a_catch_end_is_skipped_when_the_tracker_and_catch_check_both_say_no_catch():
+    ex = await drive(MINI + FIN_CATCH, "none")
+    assert "n3ds_catch_end" not in ex.tools
+
+
+async def test_s3a_catch_end_runs_when_the_run_opened_a_catch_though_catch_check_says_none():
+    run, ex, _ = make(MINI + FIN_CATCH, catch="none")
+    run.tracker.state, run.tracker.launch_or_input, run._override_sent, run._catch_sent = "running", True, True, True
+    run.cursor = run.plan.segments
+    await run._finally(FakeParent(), [])
+    assert "n3ds_catch_end" in ex.tools
+
+
+async def test_s3a_catch_end_runs_when_only_catch_check_says_a_catch_is_live():
+    ex = await drive(MINI + FIN_CATCH, "running")  # drive() does not set the tracker's catch flag
+    assert "n3ds_catch_end" in ex.tools
+
+
+async def test_s3b_override_clear_is_skipped_when_no_override_sent_state():
+    run, ex, _ = make(MINI + FIN_CATCH, catch="running")
+    run.tracker.state, run.tracker.launch_or_input = "running", True
+    run.cursor = run.plan.segments
+    await run._finally(FakeParent(), [])
+    assert "n3ds_probe_override_clear" not in ex.tools and "n3ds_catch_end" in ex.tools
+
+
+async def test_s3c_a_failed_kill_leaves_the_app_halted_override_not_cleared_and_unproven():
+    run, ex, _ = make(MINI + FIN_CATCH, ex=FakeExec(n3ds_catch_end=lambda: failed(Reason.PLAY_FAILED, "x")), catch="stopped")
+    run.tracker.state, run.tracker.launch_or_input, run._override_sent = "running", True, True
+    run.cursor = run.plan.segments
+    new: list[Any] = []
+    await run._finally(FakeParent(), new)
+    clear = next(r for r in new if r.do == "override_clear")
+    assert clear.skipped == "the app is halted" and "n3ds_probe_override_clear" not in ex.tools
+    assert run.verdict()[0] == "UNPROVEN" and "override not cleared" in " ".join(run.unproven)
+
+
+async def test_s3c_an_ok_kill_keeps_the_killed_text_and_skips_close_as_proven_gone():
+    run, ex, _ = make(MINI + FIN_CATCH, catch="stopped")
+    run.tracker.state, run.tracker.launch_or_input, run._override_sent = "running", True, True
+    run.cursor = run.plan.segments
+    new: list[Any] = []
+    await run._finally(FakeParent(), new)
+    skips = {r.do: r.skipped for r in new if r.skipped}
+    assert skips == {"override_clear": "the app was killed; its override died with it", "close": "the kill already proved the app gone"}
+    assert run.tracker.state == "not_running"
+
+
+async def test_s3e_a_finally_step_that_no_longer_validates_after_a_manifest_change_is_skipped():
+    run, ex, _ = make(MINI + FIN_CATCH, catch="running", digest_now=lambda: "changed", finally_check=lambda item: "the tool is gone" if item.step.do == "close" else None)
+    run.tracker.state, run.tracker.launch_or_input, run._override_sent = "running", True, True
+    run.cursor = run.plan.segments
+    new: list[Any] = []
+    await run._finally(FakeParent(), new)
+    assert "n3ds_kill" not in ex.tools and "n3ds_catch_end" in ex.tools
+    assert next(r for r in new if r.do == "close").skipped.startswith("manifest changed")

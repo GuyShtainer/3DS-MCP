@@ -16,7 +16,7 @@ pytestmark = pytest.mark.anyio
 CRASH = MINI + '[[step]]\ndo = "crash_check"\n[[finally]]\ndo = "close"\n'
 WINDOW = MINI + '[[step]]\ndo = "press"\nbuttons = ["A"]\ntimed = "w"\n[[step]]\ndo = "sleep"\nseconds = 1\ntimed = "w"\n[[finally]]\ndo = "close"\n'
 ONE = MINI + '[[step]]\ndo = "press"\nbuttons = ["A"]\ntimed = true\n[[finally]]\ndo = "close"\n'
-STOP_LOG = "state: stopped\n3 stop: data abort at 0x100"
+STOP_LOG = "state: stopped\n3 stop: fault: signal 11"  # the real row text: gdb/tools.py log_body, "{n} {kind}: {text}" with text "{kind}: signal {s}"
 
 
 @pytest.fixture
@@ -58,6 +58,39 @@ async def test_a_stop_in_the_catch_log_is_failed_expect_failed():
     rec = crash_record(run)
     assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and "the app stopped" in rec.text
     assert run.verdict()[0] == "FAIL"
+
+
+ENTRY_LOG = "state: running\n1 stop: entry: signal 5"  # the real rows: every caught launch logs its entry stop (gdb/catch.py add("stop", ...))
+
+
+async def test_b1_the_entry_stop_of_a_caught_launch_is_not_a_crash():
+    run, ex, _ = make(CRASH, ex=FakeExec(n3ds_catch_log=ok(ENTRY_LOG)), catch="running")
+    await drain(run)
+    rec = crash_record(run)
+    assert rec.cls is ResultClass.OK and run.verdict()[0] == "PASS"
+
+
+@pytest.mark.parametrize("row", ["2 stop: interrupt: signal 2", "2 stop: breakpoint: signal 5"])
+async def test_b1_an_interrupt_or_a_breakpoint_stop_is_not_a_crash(row):
+    run, ex, _ = make(CRASH, ex=FakeExec(n3ds_catch_log=ok(f"state: stopped\n1 stop: entry: signal 5\n{row}")), catch="running")
+    await drain(run)
+    assert crash_record(run).cls is ResultClass.OK
+
+
+@pytest.mark.parametrize("row", ["3 stop: fault: signal 11", "3 stop: svcbreak: signal 2", "3 stop: other: signal 5"])
+async def test_b1_a_fault_after_the_entry_stop_is_failed(row):
+    run, ex, _ = make(CRASH, ex=FakeExec(n3ds_catch_log=ok(f"state: stopped\n1 stop: entry: signal 5\n{row}")), catch="running")
+    await drain(run)
+    rec = crash_record(run)
+    assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and row in rec.text
+
+
+async def test_b1_the_catch_leg_reads_from_the_baseline_and_advances_it():
+    two = MINI + '[[step]]\ndo = "crash_check"\n[[step]]\ndo = "crash_check"\n[[finally]]\ndo = "close"\n'
+    run, ex, _ = make(two, ex=FakeExec(n3ds_catch_log=ok(ENTRY_LOG)), catch="running")
+    await drain(run)
+    logs = [c[1] for c in ex.calls if c[0] == "n3ds_catch_log"]
+    assert [c["since"] for c in logs] == [0, 1]
 
 
 async def test_an_error_screen_fails_the_step_and_the_finally_runs_h_steps_only():

@@ -27,6 +27,7 @@ from typing import Any, Literal
 import anyio
 
 from threeds_mcp.recipes import evidence, predicates
+from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
@@ -196,7 +197,12 @@ async def _no_ask(question: str, timeout_s: float) -> tuple[bool, str]:
     return False, "no guard question is wired"  # the wiring (K7-3) passes asyncguard's confirm
 
 
-_STOP_ROW = re.compile(r"^\d+ stop:")  # a row of kind stop in n3ds_catch_log's body
+# A row of kind stop in n3ds_catch_log's body is "{n} stop: {kind}: signal {s}" (gdb/tools.py log_body, gdb/catch.py add("stop", ...)). Every
+# caught launch logs its own entry stop, and an interrupt or a breakpoint hit logs one too: only these kinds are a crash (FAULT_SIGNALS,
+# an svcBreak, or a stop the catch cannot name).
+_HALTED_OVERRIDE = "the app is halted"  # the stopped order's override_clear when the kill did not end OK (PLAN 4.7.1 v6)
+_CRASH_ROW = re.compile(r"^(\d+) stop: (?:fault|svcbreak|other):")
+_STOP_ROW = re.compile(r"^(\d+) stop:")
 
 # PLAN 5.7 v6 try table: a try that ends this way means "not back yet, try again".
 _TRY_AGAIN = frozenset({(ResultClass.REFUSED, Reason.LINK_UNREACHABLE), (ResultClass.REFUSED, Reason.NO_GO), (ResultClass.FAILED, Reason.LINK_LOST)})
@@ -276,11 +282,16 @@ class Runner:
         pins: Pins | None = None,
         state_check: StateCheck = lambda: None,
         log_cap: int = LOG_CAP_BYTES,
+        finally_check: Callable[[PlannedStep], str | None] | None = None,
     ) -> None:
         self.folder = Path(folder) if folder is not None else None  # the run folder: evidence is written only when it is given
         self.meta = dict(meta or {})  # recipe, revision, recipe_sha256, build_id, proven_by, not_checked, weak, flag_changes, observations
         self._integrity, self._results_ctx = integrity, results_context
         self.pins, self._state_check, self.log_cap = pins, state_check, log_cap
+        self._finally_check = finally_check  # PLAN 4.7: after a manifest change, why a finally step no longer validates (None: it does)
+        self._crash_since = 0  # the highest stop row the catch leg has read in this catch session (rows at or below it are not read again)
+        self._catch_sent = False  # PLAN 4.7.1 v4: a catch or catch launch sent state and no OK catch_end or close followed
+        self._override_sent = False  # PLAN 4.7.1 v4: an override step sent state
         self.marks: dict[str, predicates.Mark] = {}  # the log marks of this run (PLAN 4.9)
         self.lost: list[str] = []  # step records that could not be written (the summary names them)
         self._left_cb, self._overrides_cb, self._wall = left_on, overrides_left, wall
@@ -541,7 +552,19 @@ class Runner:
             cls, reason, text, data = self._delivered(todo[-1], text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
+        self._note_sent(step, cls, sent)
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
+
+    def _note_sent(self, step: Any, cls: ResultClass, sent: bool) -> None:
+        """The tracker's two finally facts (PLAN 4.7.1 v4): whether a catch may be live and whether an override sent state."""
+        if sent and _schema.opens_catch(step, self.plan.recipe.catch):
+            self._catch_sent = True
+            self._crash_since = 0  # a new catch session numbers its rows from 1
+        elif cls is ResultClass.OK and step.do in ("catch_end", "close"):
+            self._catch_sent = False
+            self._crash_since = 0
+        if sent and step.do == "override":
+            self._override_sent = True
 
     # ---- crash_check (PLAN 4.6.1 v6, S8) ---------------------------------------------------------------------------------
     async def _crash_check(self, parent: GateSession, item: PlannedStep) -> StepRecord:
@@ -552,10 +575,16 @@ class Runner:
         state = await self._catch_state()
         leg = "catch" if state != "none" else "errf"
         call = item.calls[0] if leg == "catch" else item.calls[1]
+        if leg == "catch":
+            call = dataclasses.replace(call, args={**call.args, "since": self._crash_since})
         cls, reason, text, data, cid = await self._child(parent, item, 0, call)
         data = dict(data)
         if cls is ResultClass.OK and leg == "catch":
-            stops = [ln for ln in text.splitlines() if _STOP_ROW.match(ln)]
+            lines = text.splitlines()
+            stops = [ln for ln in lines if _CRASH_ROW.match(ln)]
+            seen = [int(m.group(1)) for ln in lines if (m := _STOP_ROW.match(ln))]
+            if seen:
+                self._crash_since = max(self._crash_since, *seen)
             if stops:
                 cls, reason, text = ResultClass.FAILED, Reason.EXPECT_FAILED, f"the app stopped: {stops[-1]}"
             else:
@@ -791,10 +820,16 @@ class Runner:
         by_id = {p.step.id: p for p in self.plan.final_steps}
         h_only = self.stop.h_only if self.stop is not None else False
         halted = ""
+        kill: ResultClass | None = None  # the stopped order's catch_end (the kill): its class once it ran
+        changed = self._digest_now is not None and self._finally_check is not None and self._digest_now() != self.plan.digest
         for sid in ids:
             item = by_id[sid]
             step = item.step
-            why = halted or self._finally_skip(item, stopped=stopped, h_only=h_only)
+            why = halted or self._finally_skip(item, stopped=stopped, h_only=h_only, catch_live=state != "none", kill=kill)
+            if not why and changed and (gone := self._finally_check(item)) is not None:  # type: ignore[misc]
+                why = f"manifest changed: {gone}"
+            if why == _HALTED_OVERRIDE:
+                self.unproven.append("override not cleared")
             if not why and parent.time_left_s() < item.budget_s:  # PLAN 5.4: before each finally step, its own budget must fit
                 why = f"no time: {parent.time_left_s():.0f} s left, the step needs {item.budget_s:.0f} s"
             if why:
@@ -807,22 +842,37 @@ class Runner:
                 calls = tuple(dataclasses.replace(c, args={**c.args, "kill_if_stopped": True}) for c in calls)
             record = await self._execute(parent, item, calls=calls)
             self._record(new, record)
+            if step.do == "catch_end" and stopped:
+                kill = record.cls
+                if record.cls is ResultClass.OK:
+                    self.tracker.after("catch_end", "OK", False, killed=True)  # the kill proves the app gone (PLAN 4.7.1 v6)
             if record.cls is ResultClass.UNKNOWN:
                 halted = "an earlier finally step ended UNKNOWN"
                 self.stop = Stop(1, f"finally step {step.id} ended UNKNOWN", "UNPROVEN", record.reason, run_finally=False)
             elif record.cls is not ResultClass.OK:
                 self.unproven.append(f"finally step {step.id} ended {record.cls.name}: {record.text}")
 
-    def _finally_skip(self, item: PlannedStep, *, stopped: bool, h_only: bool) -> str:
-        """Why a finally step does not run, or ``""``. Never sends."""
+    def _finally_skip(self, item: PlannedStep, *, stopped: bool, h_only: bool, catch_live: bool = False, kill: ResultClass | None = None) -> str:
+        """Why a finally step does not run, or ``""``. Never sends. ``catch_live`` is the wiring's ``catch_check()`` (the second source)."""
         step = item.step
         if item.skipped:
             return item.skipped
         if h_only and step.type.kind != "host" and not getattr(step.type, _LOCAL_FIELD):
             return "skipped (the link did not come back)"
-        if stopped and step.do == "override_clear":
-            return "the app was killed; its override died with it"
+        if step.type.held:
+            path = step.params.get("log")
+            if self.tracker.held_refusal(path if isinstance(path, str) else None, flag_on=self.plan.held_rule == "reported"):
+                return "skipped: the app may be running"  # PLAN 4.6.4, 4.7: a held log is never read while the app may run
+        if step.do == "catch_end" and not (self._catch_sent or catch_live):
+            return "skipped: no catch is live"  # PLAN 4.7.1 v5: skipped only when the tracker and catch_check() both say no
+        if step.do == "override_clear":
+            if not self._override_sent:
+                return "skipped: no override sent state"
+            if stopped:
+                return "the app was killed; its override died with it" if kill is ResultClass.OK else _HALTED_OVERRIDE
         if step.do == "close":
+            if stopped and kill is ResultClass.OK:
+                return "the kill already proved the app gone"
             why = self.tracker.close_skip_reason()
             if why:
                 return why
