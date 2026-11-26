@@ -8,24 +8,30 @@ Hooks left for later parts (each is one method or callable, named ``TODO(part X)
 
 * Part B (built): ``Runner._ask_human`` (table A1, A2, D1 to D8), the try table, the check evaluation and ``process_listed``.
 * Part C (built): ``Runner._crash_check`` (both legs), ``Runner._run_window`` (the timed windows' quiet calls), ``Runner._left_on`` (CATCH_LEFT), rule 15.
-* Part D: ``Runner._write_results`` (results.json and the summary) and the real ``RunStore.end`` wiring.
+* Part D (built): ``Runner._write_results`` (results.json, the summary, steps.jsonl), ``store_hooks`` (``RunStore`` start and end with
+  ``owner="recipe"``), the ``expect_log`` and ``mark`` checks, the state preflight and the CIA and template pins.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 import time
+from collections import Counter
+from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import anyio
 
-from threeds_mcp.recipes import predicates
+from threeds_mcp.recipes import evidence, predicates
 from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
+from threeds_mcp.run import evidence as run_evidence
+from threeds_mcp.run.results import ResultsContext, read_regular, write_results
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_TRY_EVERY_S,
@@ -45,6 +51,7 @@ Verdict = Literal["PASS", "FAIL", "UNPROVEN"]
 
 _LOCAL_FIELD = "local"  # the StepType field for an H step on a LOCAL tool, read by name
 NEXT_TOOL = "n3ds_recipe_next"
+LOG_CAP_BYTES = 4 * 1024 * 1024  # the pull's cap (files.tools.LINK_CAP_BYTES; tests/test_recipe_runner_results.py holds the two equal)
 FINALLY_LEASE_MARGIN_S = 2.0  # gate check 6 and each child's recheck() want the budget + 2 s (PLAN 5.4)
 # PLAN 5.6 point 1: SAFETY calls that send nothing and so never taint.
 EXEMPT_SAFETY = frozenset({"n3ds_camera_frame", "n3ds_run_start", "n3ds_run_end", "n3ds_recipe_start", "n3ds_recipe_end"})
@@ -199,6 +206,48 @@ async def _no_catch() -> CatchState:
     return "none"  # the wiring passes a callable over the tracker and catch_check()
 
 
+StateCheck = Callable[[], "tuple[Reason, str] | None"]  # local state only: (reason, text) when an input step must not go ahead
+
+
+@dataclass(frozen=True)
+class Pins:
+    """PLAN 4.4: the files pinned at ``n3ds_recipe_start``. ``cia`` maps the resolved ``.cia`` path to its ``(sha256, sha1)``,
+    ``templates`` maps a template name to its sha256. ``cia_now`` and ``template_now`` re-hash the file right now and return the
+    sha256, or ``None`` when it is missing or unreadable (the wiring passes real hashers; a test passes fakes)."""
+
+    cia: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    templates: Mapping[str, str] = field(default_factory=dict)
+    cia_now: Callable[[str], str | None] = lambda path: None
+    template_now: Callable[[str], str | None] = lambda name: None
+
+
+def hash_file(path: str, cap: int = 1 << 30) -> tuple[str, str] | None:
+    """``(sha256, sha1)`` of a regular file, or ``None`` when it cannot be read as one (never through a link)."""
+    try:
+        data = read_regular(Path(path), cap)
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()  # noqa: S324 - the install's identity checksum
+
+
+@dataclass(frozen=True)
+class StoreHooks:
+    """``RunStore`` bound for a recipe run: ``open_run`` for ``start_run``, ``end_run`` and ``pass_refusal`` for ``Runner.end``."""
+
+    open_run: Callable[[], object]
+    end_run: Callable[[Verdict, str], object]
+    pass_refusal: Callable[[], str | None]
+
+
+def store_hooks(store: Any, label: str, latched: Callable[[], str | None]) -> StoreHooks:
+    """Bind a ``RunStore`` with ``owner="recipe"`` (a plain ``n3ds_run_end`` cannot close it; PLAN 5.8). ``latched`` is the live latch."""
+    return StoreHooks(
+        lambda: store.start(label, owner="recipe"),
+        lambda verdict, note: store.end(verdict, note, latched=latched(), owner="recipe"),
+        lambda: store.pass_refusal(latched()),
+    )
+
+
 # ---------------------------------------------------------------------------------------------- the runner
 class Runner:
     def __init__(
@@ -220,7 +269,20 @@ class Runner:
         left_on: Callable[[], Sequence[str]] = lambda: (),
         overrides_left: Callable[[], Sequence[str]] = lambda: (),
         wall: Callable[[], float] = time.time,
+        folder: Path | str | None = None,
+        meta: Mapping[str, Any] | None = None,
+        integrity: Callable[[], Mapping[str, Any]] | None = None,
+        results_context: Callable[[], ResultsContext] | None = None,
+        pins: Pins | None = None,
+        state_check: StateCheck = lambda: None,
+        log_cap: int = LOG_CAP_BYTES,
     ) -> None:
+        self.folder = Path(folder) if folder is not None else None  # the run folder: evidence is written only when it is given
+        self.meta = dict(meta or {})  # recipe, revision, recipe_sha256, build_id, proven_by, not_checked, weak, flag_changes, observations
+        self._integrity, self._results_ctx = integrity, results_context
+        self.pins, self._state_check, self.log_cap = pins, state_check, log_cap
+        self.marks: dict[str, predicates.Mark] = {}  # the log marks of this run (PLAN 4.9)
+        self.lost: list[str] = []  # step records that could not be written (the summary names them)
         self._left_cb, self._overrides_cb, self._wall = left_on, overrides_left, wall
         self.windows: list[dict[str, Any]] = []  # PLAN 4.8: each window's label, monotonic and wall start and end, quiet seconds
         self.tags: set[str] = set()  # CATCH_OFF_TIMING once a window opened
@@ -408,15 +470,34 @@ class Runner:
         self._after_main(item, record)
 
     def _precondition(self, item: PlannedStep) -> StepRecord | None:
-        """PLAN 5.5 points 3 to 5. The held-log rule is here; ``None`` means the step may go ahead.
+        """PLAN 5.5 points 3 to 5; ``None`` means the step may go ahead. Nothing here sends.
 
-        TODO(part D or K7-3 wiring): the state preflight (point 3) and the CIA and template pins (point 4)."""
+        Point 3: before an ``act`` or ``irreversible`` step the wiring's ``state_check`` (local state: the latch, the guard) may refuse.
+        Point 4: before an ``install`` the CIA is hashed again, before an ``expect_screen`` its template; a change or a missing file is
+        REFUSED ``RECIPE_MISMATCH``. Point 5: the held-log rule."""
         step = item.step
+
+        def refuse(reason: Reason, text: str) -> StepRecord:
+            return StepRecord(step.index, step.id, step.do, False, ResultClass.REFUSED, reason, text)
+
+        if step.type.kind in ("act", "irreversible") and (state := self._state_check()) is not None:
+            return refuse(state[0], state[1])
+        if self.pins is not None:
+            pins = self.pins
+            if step.do == "install":
+                for call in item.calls:
+                    path = str(call.args.get("path", ""))
+                    if path not in pins.cia or pins.cia_now(path) != pins.cia[path][0]:  # an unpinned path fails closed too
+                        return refuse(Reason.RECIPE_MISMATCH, "the CIA changed since recipe_start")
+            elif step.do == "expect_screen":
+                name = str(step.params.get("template", ""))
+                if name not in pins.templates or pins.template_now(name) != pins.templates[name]:
+                    return refuse(Reason.RECIPE_MISMATCH, "the template changed since recipe_start")
         if step.type.held:
             path = step.params.get("log")
             why = self.tracker.held_refusal(path if isinstance(path, str) else None, flag_on=self.plan.held_rule == "reported")
             if why:
-                return StepRecord(step.index, step.id, step.do, False, ResultClass.REFUSED, Reason.LOG_HELD, why)
+                return refuse(Reason.LOG_HELD, why)
         return None
 
     async def _execute(self, parent: GateSession, item: PlannedStep, *, calls: tuple[PlannedCall, ...] | None = None) -> StepRecord:
@@ -449,9 +530,15 @@ class Runner:
                 break
             text = res.text
             results.append(dict(res.data))
+            if step.do == "mark" and number == 0 and res.data.get("exists") is False:
+                break  # a missing log: the mark is size 0, and there is nothing to get
         listed = self._process_listed(step.do, cls, data)
         if cls is ResultClass.OK:
             cls, reason, text, data = self._evaluate(step, results, text, data)
+        if cls is ResultClass.OK and step.do in ("mark", "expect_log"):
+            cls, reason, text, data = self._log_check(step, todo[-1], results, text, data)
+        if cls is ResultClass.OK and step.do == "install":
+            cls, reason, text, data = self._delivered(todo[-1], text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
@@ -489,6 +576,57 @@ class Runner:
             return None
         want = self.process_name[:8]
         return any(isinstance(p, Mapping) and str(p.get("name", ""))[:8] == want for p in data["processes"])
+
+    def _delivered(self, call: PlannedCall, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """PLAN 4.4: after an OK install, a delivered SHA-1 the result names must equal the pinned one, else FAILED ``RECIPE_MISMATCH``
+        (FBI ended the action, so the state is known). A result that names none is not judged here."""
+        pinned = self.pins.cia.get(str(call.args.get("path", ""))) if self.pins is not None else None
+        delivered = data.get("cia_sha1")
+        if pinned is not None and isinstance(delivered, str) and delivered != pinned[1]:
+            return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "a different CIA was delivered", data
+        return ResultClass.OK, None, text, data
+
+    def _saved_bytes(self, data: Mapping[str, Any]) -> tuple[bytes | None, str]:
+        """The bytes of the file ``n3ds_get`` saved in the run folder (``saved_to``): ``(bytes, "")`` or ``(None, why)``. The preview in
+        the result is never read. Missing, unreadable, not a plain file, outside the run folder or over the pull's cap: no bytes."""
+        saved = data.get("saved_to")
+        if not isinstance(saved, str) or not saved:
+            return None, "the pull saved no file to read the log from"
+        path = Path(saved)
+        if self.folder is not None:
+            try:
+                path.resolve().relative_to(self.folder.resolve())
+            except (ValueError, OSError):
+                return None, "the saved log is outside the run folder"
+        try:
+            return read_regular(path, self.log_cap), ""
+        except OSError as exc:
+            return None, f"the saved log could not be read ({exc.strerror or type(exc).__name__})"
+
+    def _log_check(self, step: Any, call: PlannedCall, results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """``mark`` and ``expect_log`` (PLAN 4.9): the saved file's bytes, never the preview. Anything that cannot be read is FAILED
+        ``EXPECT_FAILED``, never a pass."""
+        path = str(call.args.get("path", ""))
+
+        def bad(why: str) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+            return ResultClass.FAILED, Reason.EXPECT_FAILED, f"{step.id}: {why}", data
+
+        if step.do == "mark" and results and results[0].get("exists") is False:
+            self.marks[path] = predicates.Mark(path, 0, predicates.sha1_hex(b""))
+            return ResultClass.OK, None, f"{text} (the log does not exist yet; marked at 0 bytes)".strip(), data
+        raw, why = self._saved_bytes(data)
+        if raw is None:
+            return bad(why)
+        if step.do == "mark":
+            self.marks[path] = predicates.Mark(path, len(raw), predicates.sha1_hex(raw), str(data.get("saved_to")))
+            return ResultClass.OK, None, text, {**data, "mark": {"size": len(raw), "sha1": self.marks[path].sha1}}
+        check = step.params.get("check")
+        region = predicates.log_region(raw, str(step.params.get("since", "")), self.marks.get(path))
+        res = predicates.check_log(check, region)
+        data = {**data, "check": res.as_dict()}
+        if res.ok:
+            return ResultClass.OK, None, text, data
+        return ResultClass.FAILED, Reason.EXPECT_FAILED, res.text or "the log check was false", data
 
     @staticmethod
     def _evaluate(step: Any, results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
@@ -637,6 +775,7 @@ class Runner:
             try:
                 self._sink(record)
             except Exception as exc:  # noqa: BLE001 - any write failure is rule 1
+                self.lost.append(record.id)
                 self.stop = Stop(1, f"the record of {record.id} could not be written ({type(exc).__name__})", "UNPROVEN", Reason.INTERNAL, run_finally=False)
 
     # ---- the finally ---------------------------------------------------------------------------------------------------
@@ -730,8 +869,54 @@ class Runner:
         """The run-end report ``overrides_left`` (K9b), beside the catch report. It changes no verdict."""
         return list(self._overrides_cb())
 
-    def _write_results(self, verdict: Verdict, reason: str) -> None:
-        """TODO(part D): results.json, the summary and the evidence files."""
+    def summary(self, verdict: Verdict, reason: str) -> dict[str, Any]:
+        """The summary dict (PLAN 5.10): ``evidence.first_line`` first, then why, counts, windows, the taint record, lost records."""
+        counts = Counter("skipped" if r.skipped else r.cls.name for r in self.records)
+        taint = self.watch.taint()
+        m = self.meta
+        doc: dict[str, Any] = {
+            "first_line": evidence.first_line(verdict, reason, m.get("build_id"), m.get("proven_by")),
+            "recipe": m.get("recipe", self.plan.recipe.name), "revision": m.get("revision", ""), "recipe_sha256": m.get("recipe_sha256", ""),
+            "verdict": verdict, "why": reason, "counts": dict(counts), "windows": self.windows,
+            "taint": taint.text if taint is not None else "", "lost_records": list(self.lost),
+            "skipped": [{"id": r.id, "why": r.skipped} for r in self.records if r.skipped],
+        }
+        for key in ("not_checked", "weak", "flag_changes", "observations"):
+            if m.get(key):
+                doc[key] = m[key]
+        if self._integrity is not None:
+            try:
+                doc["integrity"] = dict(self._integrity())
+            except Exception as exc:  # noqa: BLE001 - an unreadable integrity is said, not hidden
+                doc["integrity"] = {"error": type(exc).__name__}
+        return doc
+
+    def _write_results(self, verdict: Verdict, reason: str) -> dict[str, str]:
+        """PLAN 5.10, 5.9 v4: ``recipe/steps.jsonl``, ``recipe/summary.json``, ``recipe/summary.md`` and ``results.json`` in the run folder,
+        each through the run folder's private-write path. Returns each file's SHA-256 (the end line carries them). With no folder: nothing,
+        ``{}``. Raises when a file cannot be written (``end`` then ends the run UNPROVEN)."""
+        if self.folder is None:
+            return {}
+        summary = self.summary(verdict, reason)
+        lines = b"".join(evidence.jsonl_line(_record_dict(r)) for r in self.records)
+        files = {
+            evidence.STEPS: lines,
+            evidence.SUMMARY_JSON: evidence.json_bytes(evidence.clean(summary)),
+            evidence.SUMMARY_MD: evidence.clean(evidence.render_markdown(summary)).encode("utf-8", "replace") + b"\n",
+        }
+        hashes: dict[str, str] = {}
+        for name, data in files.items():
+            run_evidence.write_evidence(run_evidence.evidence_path(self.folder, evidence.FOLDER, name), data)
+            hashes[name] = evidence.sha256_hex(data)
+        ctx = self._results_ctx() if self._results_ctx is not None else ResultsContext()
+        steps = tuple({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []} for r in self.records)
+        ctx = dataclasses.replace(
+            ctx, build_id=ctx.build_id or str(self.meta.get("build_id") or ""), route=ctx.route or "recipe",
+            tags=tuple(sorted({*ctx.tags, *self.tags})), steps=ctx.steps or steps[:256],
+        )
+        path = write_results(self.folder, ctx, verdict)
+        hashes["results.json"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return hashes
 
     async def end(
         self,
@@ -763,12 +948,32 @@ class Runner:
                 why = pass_refusal()
                 if why:
                     verdict, reason = "UNPROVEN", why
-            self._write_results(verdict, reason)
-            end_run(verdict, reason)
+            try:
+                hashes = self._write_results(verdict, reason)
+            except Exception as exc:  # noqa: BLE001 - a run folder without its summary is UNPROVEN by definition (PLAN 5.10)
+                if verdict == "PASS":
+                    verdict, reason = "UNPROVEN", f"the evidence could not be written ({type(exc).__name__})"
+                try:
+                    hashes = self._write_results(verdict, reason)
+                except Exception:  # noqa: BLE001 - the end line still goes out; the missing file makes the run UNPROVEN anyway
+                    hashes = {}
+            note = reason + (" [evidence sha256: " + ", ".join(f"{n} {h}" for n, h in sorted(hashes.items())) + "]" if hashes else "")
+            end_run(verdict, note)
             return EndOutcome(verdict, reason, tuple(notes))
         finally:
             self.watch.disarm()
             self.state = "ended"
+
+
+def _record_dict(r: StepRecord) -> dict[str, Any]:
+    """One ``steps.jsonl`` line's content: the step's record (the call ids name each call's own transcript line)."""
+    out: dict[str, Any] = {
+        "index": r.index, "id": r.id, "do": r.do, "final": r.final, "class": r.cls.name, "reason": r.reason.value if r.reason else None,
+        "text": r.text, "sent_state": r.sent_state, "call_ids": list(r.call_ids), "data": dict(r.data),
+    }
+    if r.skipped:
+        out["skipped"] = r.skipped
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- start
