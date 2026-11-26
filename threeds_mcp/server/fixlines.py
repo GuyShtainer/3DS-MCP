@@ -101,6 +101,9 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.HUMAN_NO: ("the person said no or did not answer; the step is UNPROVEN.", frozenset({R, F})),
     Reason.CATCH_LEFT: ("a catch and its breakpoints are still on; n3ds_catch_end clears them.", frozenset({R, F})),
     Reason.LINK_DROPPED: ("the console restarted and the app is gone; start the run again.", frozenset({F})),
+    # K12
+    Reason.KIT_ABSENT: ("the kit app is not installed with a reviewed hash; install it (K16 hand setup page).", frozenset({R})),
+    Reason.RESET_PART_FAILED: ("the reset part named failed; the others are listed with their results.", frozenset({F})),
 }
 
 

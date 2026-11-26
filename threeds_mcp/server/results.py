@@ -194,6 +194,9 @@ class Reason(str, Enum):
     CATCH_LEFT = "catch_left"  # a catch, a breakpoint or the launch arming was still on at the end of a run
     LINK_DROPPED = "link_dropped"  # FAILED: the link came back with a new boot count after a drops_link step
     RECIPE_CONSOLE = "recipe_console"  # REFUSED: a step names another console than the run's pin (MULTI-CONSOLE shares the value)
+    # K12: reset to a known state (kit_absent is K10's word too; whichever lane lands first adds it, the other keeps one).
+    KIT_ABSENT = "kit_absent"  # REFUSED: the kit app is not installed with a reviewed hash (a reset profile's save part before K10)
+    RESET_PART_FAILED = "reset_part_failed"  # FAILED: a part of n3ds_reset_to failed; the others are listed with their results
 
 
 @dataclass(frozen=True)

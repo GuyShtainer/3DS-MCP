@@ -77,7 +77,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "audio_capture",  # K14
                 "regs", "threads", "backtrace", "memmap", "var",  # K6-1
                 "break", "watchpoint", "continue", "step_over_break",  # K6-2
-                "wait_for_global"),  # K22
+                "wait_for_global",  # K22
+                "reset_to"),  # K12
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")
