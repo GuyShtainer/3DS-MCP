@@ -11,7 +11,10 @@ The recipe tools that resolve a recipe into a plan and run it on the console (K7
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import shutil
 import subprocess
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -33,7 +36,8 @@ from threeds_mcp.recipes.backend_emu import (
     run_emulator,
     unavailable_factory,
 )
-from threeds_mcp.appprobe.ring import RingDump
+from threeds_mcp.appprobe.abi import ProbeDecodeError
+from threeds_mcp.appprobe.ring import RingDump, RingMismatch
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.recipes.ring_compare import (
     RingReadError,
@@ -43,6 +47,7 @@ from threeds_mcp.recipes.ring_compare import (
     ring_differences,
 )
 from threeds_mcp.run.diff import diff_runs
+from threeds_mcp.run.results import _SHOT_FILE, ResultsError, read_results
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.screens.video import heavy_lock
 from threeds_mcp.server.deadlines import RECIPE_RUN_MAX_S, ToolBudget
@@ -53,7 +58,9 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 MAX_ARGS = 16
 MAX_TEXT = 200
 TIMING_PREFIXES = ("frame_", "span", "mem_")  # counters the emulator's clock cannot judge
-BUSY_PROCESS_NAMES = ("pytest",)  # exact process names that also hold the Mac (a test run or a merged gate)
+BUSY_SCRIPTS = ("public_check.sh",)  # a merged gate's script, seen in the arguments of a shell
+_SHELLS = frozenset({"zsh", "bash", "sh", "dash"})
+_PYTHON = re.compile(r"python[0-9.]*(\.exe)?\Z", re.IGNORECASE)
 
 Resolve = Callable[[str, Mapping[str, str]], Plan | ToolResult]
 """``(recipe, inputs)`` to the plan, or the refusal that says why it cannot be made."""
@@ -80,25 +87,46 @@ def _hidden_resolve(recipe: str, inputs: Mapping[str, str]) -> ToolResult:  # no
 HIDDEN = Seams(_hidden_resolve, _hidden_hardware)
 
 
-def process_busy(names: tuple[str, ...] = BUSY_PROCESS_NAMES) -> str | None:
-    """The first running process whose command name is exactly one of ``names`` (not one of ours), as text; None when none."""
+def _ps_rows() -> str:
+    """``ps`` rows of ``pid ppid args`` (the whole command line: ``comm`` alone shows the framework's Python for a pytest)."""
+    return subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=5, check=False).stdout  # noqa: S603, S607
+
+
+def _holder(args: str) -> str | None:
+    """What a command line is, when it is a test run or a gate script (``None`` for anything else, shells and their pytest text included)."""
+    words = args.split()
+    if not words:
+        return None
+    first = Path(words[0]).name
+    if first in _SHELLS:
+        return next((f"{name} is running" for name in BUSY_SCRIPTS if any(Path(w).name == name for w in words[1:3])), None)
+    if _PYTHON.match(first) and any(a == "-m" and b == "pytest" for a, b in zip(words[1:], words[2:])):
+        return "pytest is running"
+    if (_PYTHON.match(first) and len(words) > 1 and Path(words[1]).name == "pytest") or first == "pytest":
+        return "pytest is running"
+    return None
+
+
+def process_busy(ps: Callable[[], str] = _ps_rows) -> str | None:
+    """The first running pytest or merged-gate script (by command line, not one of our own ancestors), as text; None when none.
+    ``ps`` returns the rows ``pid ppid args`` (a test passes its own)."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=5, check=False).stdout  # noqa: S603, S607
+        out = ps()
     except (OSError, subprocess.SubprocessError):
         return None
     rows: dict[int, tuple[int, str]] = {}
     for line in out.splitlines():
         parts = line.split(None, 2)
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            rows[int(parts[0])] = (int(parts[1]), Path(parts[2]).name)
+            rows[int(parts[0])] = (int(parts[1]), parts[2])
     ours: set[int] = set()
     pid = os.getpid()
     while pid in rows and pid not in ours:
         ours.add(pid)
         pid = rows[pid][0]
-    for pid, (_parent, name) in sorted(rows.items()):
-        if name in names and pid not in ours:
-            return f"{name} is running"
+    for pid, (_parent, args) in sorted(rows.items()):
+        if pid not in ours and (what := _holder(args)):
+            return what
     return None
 
 
@@ -119,6 +147,10 @@ def _clean_map(value: Any, what: str) -> dict[str, str] | str:
     return out
 
 
+TIMING_NOTE = "timing, not judged on the emulator"
+NOT_MEASURED_NOTE = "not measured on the emulator"  # a counter that is not a clock (the emulator writes no counters at all)
+
+
 def _is_timing(counter: str) -> bool:
     return counter.startswith(TIMING_PREFIXES) or counter.startswith("span:")
 
@@ -126,7 +158,7 @@ def _is_timing(counter: str) -> bool:
 def sort_diff(data: Mapping[str, Any], emu_skipped: tuple[str, ...]) -> dict[str, Any]:
     """K8's diff data filed under the three heads. A timing counter is never a difference. A step the emulator skipped is listed apart
     (its console verdict against SKIPPED is not a difference and not a pass). The emulator's own tag is expected."""
-    timing = [c for c in data.get("counters_past", [])]
+    timing = [{**c, "note": TIMING_NOTE if _is_timing(str(c.get("counter", ""))) else NOT_MEASURED_NOTE} for c in data.get("counters_past", [])]
     timing += [{"counter": name, "note": "in one run only"} for name in data.get("counters_missing_in_one_run", [])]
     skipped_ids = set(emu_skipped)
     verdicts = [v for v in data.get("verdicts_changed", []) if v.get("step") not in skipped_ids and v.get("step") != "(run)"]
@@ -146,14 +178,46 @@ def sort_diff(data: Mapping[str, Any], emu_skipped: tuple[str, ...]) -> dict[str
     }
 
 
+def align_console_run(root: Path, hw_run: str, shot_steps: Mapping[str, str], skipped: tuple[str, ...], name: str) -> tuple[str, list[dict[str, str]]]:
+    """K8 pairs shots by their order (``<key>-<n>``), so a console shot taken in a step the emulator skipped would shift every later
+    pair (S4). When ``shot_steps`` (the console run's shot file to step id, from K7-3's seam) puts shots in skipped steps, copy the
+    console run's results to a folder ``name`` without them and with the rest numbered again; return ``(folder to diff, dropped
+    shots)``. Without such shots the console run itself is returned. Raises ``ResultsError`` or ``OSError``."""
+    src = root / hw_run
+    doc = read_results(src)
+    gone = set(skipped)
+    keep = [s for s in doc.get("shots", []) if shot_steps.get(s["path"]) not in gone]
+    dropped = [{"shot": s["name"], "step": shot_steps[s["path"]], "why": SKIP_WHY} for s in doc.get("shots", []) if s not in keep]
+    if not dropped:
+        return hw_run, []
+    counts: dict[str, int] = {}
+    shots = []
+    for shot in sorted(keep, key=lambda x: (x["name"].rsplit("-", 1)[0], int((m := _SHOT_FILE.fullmatch(Path(x["path"]).stem)) and m.group(1) or 0))):
+        match = _SHOT_FILE.fullmatch(Path(shot["path"]).stem)
+        if match:
+            key = shot["name"].rsplit("-", 1)[0]
+            counts[key] = counts.get(key, 0) + 1
+            shot = {**shot, "name": f"{key}-{counts[key]}"}
+        shots.append(shot)
+    dest = root / name
+    dest.mkdir(mode=0o700)
+    for shot in shots:
+        shutil.copyfile(src / shot["path"], dest / shot["path"])
+    (dest / "results.json").write_text(json.dumps({**doc, "shots": shots}), encoding="utf-8")
+    return name, dropped
+
+
 def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run: str, emu: Any) -> dict[str, Any]:
     """The ring compare's part of the reply: the per-slot counts, or why there is none (never a pass without it)."""
     if isinstance(emu, str):
         return {"state": "not compared", "why": emu}
-    hw = hardware_ring(hw_run) if hardware_ring is not None else None
+    try:
+        hw = hardware_ring(hw_run) if hardware_ring is not None else None
+    except (RingMismatch, ProbeDecodeError) as exc:  # N6
+        return {"state": "not compared", "why": f"the console ring was not read: {str(exc)[:120]}"}
     if hw is None:
         return {"state": "not compared", "why": "the console run left no frame ring"}
-    return {"state": "compared", **compare_rings(hw, emu)}
+    return compare_rings(hw, emu)
 
 
 def _count(differences: Mapping[str, Any]) -> int:
@@ -201,7 +265,8 @@ def build_emu_tools(
         except ValueError as exc:
             return refused(Reason.BAD_ARGUMENT, str(exc))
         try:
-            with heavy_lock(directory(), "n3ds_emu_vs_hw", also_busy=also_busy):
+            other = await anyio.to_thread.run_sync(also_busy) if also_busy is not None else None  # S1: ps off the event loop
+            with heavy_lock(directory(), "n3ds_emu_vs_hw", also_busy=lambda: other):
                 return await _both(session, recipe, both, emu, host)
         except Refused as exc:
             return refused(exc.reason, exc.text)
@@ -210,19 +275,30 @@ def build_emu_tools(
         planned = seams.resolve(recipe, both)
         if isinstance(planned, ToolResult):
             return planned
+        if planned.recipe.max_run_s > RECIPE_RUN_MAX_S:  # S3: the tool's deadline holds two runs of at most RECIPE_RUN_MAX_S
+            return refused(Reason.BAD_ARGUMENT, f"the recipe's max_run_s {planned.recipe.max_run_s:g} is over the {RECIPE_RUN_MAX_S:g} s this tool can run twice")
         # The emulator half is checked first: a missing harness is known before the console is touched.
         args = {**both, **emu}
         try:
-            probe = harness_factory(host, recipe, args)
+            probe = await anyio.to_thread.run_sync(harness_factory, host, recipe, args)  # a real boot takes minutes: not on the event loop
         except EmulatorUnavailable as exc:
             return refused(Reason.EMULATOR_UNAVAILABLE, str(exc))
-        hardware = await seams.hardware(session, recipe, both)
-        if hardware.cls is not ResultClass.OK:
-            return hardware  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
+        used: list[Harness] = [probe]
+        try:  # B1: from here to the end, whatever instance is left is closed
+            hardware = await seams.hardware(session, recipe, both)
+            if hardware.cls is not ResultClass.OK:
+                return hardware  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
+            return await _emulator_half(planned, hardware, host, recipe, args, used)
+        finally:
+            with anyio.CancelScope(shield=True):
+                for left in used:  # the instance was never launched by the recipe, or the console half did not end OK
+                    await anyio.to_thread.run_sync(left.close)
+
+    async def _emulator_half(planned: Plan, hardware: ToolResult, host: str, recipe: str, args: dict[str, str], used: list[Harness]) -> ToolResult:
         hw_run = str(hardware.data.get("run", ""))
         root = runs_root()
-        name = f"emu-{int(clock() * 1000)}"
-        used: list[Harness] = [probe]
+        stamp = int(clock() * 1000)
+        name = f"emu-{stamp}"
 
         def open_harness() -> Harness:
             return used.pop() if used else harness_factory(host, recipe, args)
@@ -238,27 +314,36 @@ def build_emu_tools(
             else:
                 try:
                     emu_ring.append(read_emulator_ring(harness.read_memory, where))
-                except (RingReadError, OSError, RuntimeError, ValueError) as exc:
-                    emu_ring.append(f"the emulator's ring was not read: {str(exc)[:120]}")
+                except Exception as exc:  # noqa: BLE001 - any read error is "not read" (S2): the library's errors are not RuntimeErrors
+                    emu_ring.append(f"the emulator's ring was not read: {type(exc).__name__}: {str(exc)[:120]}")
 
+        result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
+                                    before_close=read_ring)
+        shot_steps = hardware.data.get("shot_steps")
+        shown_run, dropped_shots = hw_run, []
+        align = f"align-{stamp}"
+        if isinstance(shot_steps, Mapping) and result.skipped:
+            try:
+                shown_run, dropped_shots = await anyio.to_thread.run_sync(align_console_run, root, hw_run, shot_steps, result.skipped, align)
+            except (ResultsError, OSError, KeyError, TypeError) as exc:
+                return failed(Reason.INTERNAL, f"the console run's shots could not be lined up: {str(exc)[:100]}")
         try:
-            result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(RECIPE_RUN_MAX_S),
-                                        before_close=read_ring)
+            diff = await anyio.to_thread.run_sync(diff_runs, root, shown_run, name, 10.0, None, calibrated_noise())
         finally:
-            for left in used:  # the instance was never launched by the recipe
-                await anyio.to_thread.run_sync(left.close)
-        diff = await anyio.to_thread.run_sync(diff_runs, root, hw_run, name, 10.0, None, calibrated_noise())
+            if shown_run == align:
+                shutil.rmtree(root / align, ignore_errors=True)
         if diff.cls is not ResultClass.OK:
             return diff
         sorted_ = sort_diff(diff.data, result.skipped)
+        sorted_["skipped_on_emulator"] += [{"step": d["step"], "shot": d["shot"], "why": d["why"]} for d in dropped_shots]
         ring = _ring_report(hardware_ring, hw_run, emu_ring[0] if emu_ring else "the emulator run did not reach its end")
         if ring.get("state") == "compared":
             sorted_["differences"]["ring"] = ring_differences(ring)
         found = _count(sorted_["differences"])
         text = (
             f"{found} difference(s) between the console run {hw_run} and the emulator run {name}; "
-            f"{len(sorted_['timing_not_judged'])} timing counter(s) not judged on the emulator; "
-            f"{len(result.skipped)} step(s) skipped on the emulator (the emulator run is {result.verdict})"
+            f"{len(sorted_['timing_not_judged'])} counter(s) not judged on the emulator; "
+            f"{len(result.skipped)} step(s) skipped on the emulator (the emulator run is {result.verdict}); ring compare {ring['state']}"
         )
         return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, tag=EMULATOR_TAG, ring_compare=ring, **sorted_)
 

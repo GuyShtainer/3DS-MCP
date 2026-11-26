@@ -45,11 +45,17 @@ DEFAULT_HOLD_MS = 100
 SETTLE_FRAMES = 2  # frames run after an input so the screen shows its effect
 MAX_QUIET_S = 600  # a quiet window longer than this is refused (it would run 36000 frames)
 
-# The step kinds this back end runs. Everything else is skipped. ``sleep`` has no tool call; ``context`` only names the screen
-# context for the shots that follow. ``home`` is left out on purpose (no HOME button on the harness).
-SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "context", "screenshot", "sleep"})
+# The step kinds this back end runs. Everything else is skipped. ``sleep`` has no tool call in the plan: ``skip_unsupported`` gives
+# it one (``emu_sleep``, guest frames). ``context`` is skipped: on the console it verifies the app runs, and the emulator would
+# only note a name and report OK for a check it never made (B4). ``home`` is left out on purpose (no HOME button on the harness).
+SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep"})
+SLEEP_TOOL = "emu_sleep"
 PAD_BUTTONS = frozenset({"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT"})
 _PLAIN_KEY = re.compile(r"[a-z][a-z0-9_]{0,19}")
+
+
+class HarnessError(RuntimeError):
+    """A libazahar-py error after the instance started, as a RuntimeError (the library's errors derive from Exception alone)."""
 
 
 class EmulatorUnavailable(RuntimeError):
@@ -58,7 +64,8 @@ class EmulatorUnavailable(RuntimeError):
 
 def emu_host(env: Mapping[str, str]) -> str:
     """Where the emulator runs: ``pc`` for an unset value, ``auto`` and ``pc``, ``mac`` only when ``EMU_HOST=mac`` is set by hand.
-    Raises ``ValueError`` for any other value (a typo never means the Mac)."""
+    ``pcn`` is the toolkit's native-route name (``tools/pc/lazpy-py``) and also means the PC. Raises ``ValueError`` for any other value
+    (a typo never means the Mac)."""
     value = (env.get(EMU_HOST_ENV) or "auto").strip().lower()
     if value in ("auto", "pc", "pcn"):
         return HOST_PC
@@ -112,8 +119,14 @@ class LazpyHarness:
         except libazahar.LibAzaharError as exc:
             raise EmulatorUnavailable(f"the emulator did not start: {str(exc)[:120]}") from exc
 
+    def _guard(self, fn: Callable[..., Any], *args: Any, **kw: Any) -> Any:
+        try:
+            return fn(*args, **kw)
+        except self._lib.LibAzaharError as exc:
+            raise HarnessError(f"{type(exc).__name__}: {str(exc)[:100]}") from exc
+
     def advance(self, frames: int) -> None:
-        self._emu.run(frames)
+        self._guard(self._emu.run, frames)
 
     def _mask(self, buttons: Sequence[str]) -> Any:
         mask = self._lib.Buttons(0)
@@ -123,24 +136,24 @@ class LazpyHarness:
 
     def hold(self, buttons: Sequence[str], frames: int) -> None:
         mask = self._mask(buttons)
-        self._emu.run(frames + SETTLE_FRAMES, inputs=[(1, mask), (1 + frames, self._lib.Buttons(0))])
+        self._guard(self._emu.run, frames + SETTLE_FRAMES, inputs=[(1, mask), (1 + frames, self._lib.Buttons(0))])
 
     def touch(self, points: Sequence[tuple[int, int]], frames_each: int) -> None:
         inputs: list[tuple[int, Any]] = [(1 + i * frames_each, self._lib.Touch(x, y)) for i, (x, y) in enumerate(points)]
         end = 1 + len(points) * frames_each
         inputs.append((end, self._lib.Touch.up))
-        self._emu.run(len(points) * frames_each + SETTLE_FRAMES, inputs=inputs)
+        self._guard(self._emu.run, len(points) * frames_each + SETTLE_FRAMES, inputs=inputs)
 
     def screens(self) -> Mapping[str, bytes]:
         prefix = self._workdir / "shots" / "backend"
-        top, bottom = self._emu.shot(prefix)
+        top, bottom = self._guard(self._emu.shot, prefix)
         return {"top": Path(top).read_bytes(), "bottom": Path(bottom).read_bytes()}
 
     def read_memory(self, address: int, length: int) -> bytes:
-        return bytes(self._emu.memory.read(address, length))
+        return bytes(self._guard(self._emu.memory.read, address, length))
 
     def close(self) -> None:
-        self._emu.close()
+        self._guard(self._emu.close)
 
 
 def unavailable_factory(host: str, recipe: str, args: Mapping[str, str]) -> Harness:  # noqa: ARG001
@@ -158,6 +171,8 @@ def skip_unsupported(plan: Plan) -> tuple[Plan, tuple[str, ...]]:
         do = item.step.do
         wants_catch = do == "launch" and any(bool(c.args.get("catch")) for c in item.calls)
         if item.skipped or (do in SUPPORTED_DO and not wants_catch):
+            if do == "sleep" and not item.calls and not item.skipped:  # N2: the emulator's app runs on during a sleep, as the console's does
+                item = dataclasses.replace(item, calls=(PlannedCall(SLEEP_TOOL, {"seconds": float(item.step.params["seconds"])}, 0.0),))
             steps.append(item)
             continue
         skipped.append(item.step.id)
@@ -185,11 +200,10 @@ class EmuExecutor:
         self._harness: Harness | None = None
         self._calls = 0
         self._shots = 0
-        self.context = ""
         self.tools_called: list[str] = []
         self._table: dict[str, Callable[[Mapping[str, Any]], Awaitable[ToolResult]]] = {
             "n3ds_launch": self._launch, "n3ds_kill": self._kill, "n3ds_press": self._press, "n3ds_sequence": self._sequence,
-            "n3ds_touch": self._touch, "n3ds_swipe": self._swipe, "n3ds_context": self._set_context,
+            "n3ds_touch": self._touch, "n3ds_swipe": self._swipe, SLEEP_TOOL: self._sleep,
             "n3ds_screenshot": self._screenshot, "n3ds_quiet": self._quiet,
         }
 
@@ -275,9 +289,10 @@ class EmuExecutor:
         await self._run(self._need().touch, points, max(1, frames // n))
         return _tagged(f"swiped over {n} points", frames=frames)
 
-    async def _set_context(self, args: Mapping[str, Any]) -> ToolResult:
-        self.context = str(args.get("name", ""))
-        return _tagged(f"screen context {self.context or 'none'} noted (nothing to verify on the emulator)")
+    async def _sleep(self, args: Mapping[str, Any]) -> ToolResult:
+        frames = max(1, round(float(args["seconds"]) * FPS))
+        await self._run(self._need().advance, frames)
+        return _tagged(f"ran {frames} frames of guest time", frames=frames)
 
     async def _screenshot(self, args: Mapping[str, Any]) -> ToolResult:
         which = args.get("which", "top")
@@ -373,13 +388,15 @@ async def run_emulator(
             ended = await runner.end(in_flight=0, end_run=lambda verdict, note: None, pass_refusal=lambda: None)
     finally:
         with anyio.CancelScope(shield=True):
-            if before_close is not None:
-                await anyio.to_thread.run_sync(before_close, executor.harness)
-            await anyio.to_thread.run_sync(executor.close)
+            try:
+                if before_close is not None:
+                    await anyio.to_thread.run_sync(before_close, executor.harness)
+            finally:  # a raising before_close never leaves the instance open (S2)
+                await anyio.to_thread.run_sync(executor.close)
     return EmuRun(folder, ended.verdict, ended.reason, skipped, tuple(runner.records))
 
 
 __all__ = [
-    "EMULATOR_TAG", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessFactory", "LazpyHarness",
-    "SKIP_WHY", "SUPPORTED_DO", "emu_host", "run_emulator", "skip_unsupported", "unavailable_factory",
+    "EMULATOR_TAG", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness",
+    "SKIP_WHY", "SLEEP_TOOL", "SUPPORTED_DO", "emu_host", "run_emulator", "skip_unsupported", "unavailable_factory",
 ]

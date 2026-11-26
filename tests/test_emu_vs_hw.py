@@ -5,7 +5,10 @@ Fails on today's main: ``recipes/backend_emu.py`` and ``recipes/emu_tool.py`` do
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,8 +17,8 @@ import pytest
 from tests.recipe_rf_support import MINI
 from tests.test_recipe_plan import run_plan
 from threeds_mcp.recipes import backend_emu
-from threeds_mcp.recipes.backend_emu import EmulatorUnavailable, emu_host, run_emulator, skip_unsupported
-from threeds_mcp.recipes.emu_tool import Seams, build_emu_tools, process_busy, sort_diff
+from threeds_mcp.recipes.backend_emu import EmulatorUnavailable, HarnessError, LazpyHarness, emu_host, run_emulator, skip_unsupported
+from threeds_mcp.recipes.emu_tool import Seams, align_console_run, build_emu_tools, process_busy, sort_diff
 from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.screens.image import Pixels, encode_png
 from threeds_mcp.screens.video import heavy_lock
@@ -69,15 +72,17 @@ def hardware_folder(root: Path, name: str, shade: int, *, counters: bool = True)
     return name
 
 
-def tool(tmp_path: Path, harness: FakeHarness | None, *, hw_shade: int = 10, seen: list | None = None, **kw):
+def tool(tmp_path: Path, harness: FakeHarness | None, *, hw_shade: int = 10, seen: list | None = None, hardware=None, plan=None, **kw):
     root = tmp_path / "runs"
     root.mkdir(exist_ok=True)
-    plan = plan_of()
+    plan = plan or plan_of()
 
-    async def hardware(session, recipe, inputs):
+    async def default_hardware(session, recipe, inputs):
         if seen is not None:
             seen.append(("hardware", dict(inputs)))
         return ok("ran on the console", run=hardware_folder(root, "hw-1", hw_shade))
+
+    hardware = hardware or default_hardware
 
     def factory(host, recipe, args):
         if seen is not None:
@@ -211,6 +216,224 @@ def test_sort_diff_files_timing_apart():
     assert out["skipped_on_emulator"][0]["step"] == "s" and out["run_verdicts"]
 
 
-def test_process_busy_ignores_our_own_ancestors():
-    assert process_busy(("no-such-process-name",)) is None
-    assert process_busy(("pytest",)) is None or "pytest" in process_busy(("pytest",))  # never raises
+PS_ROWS = """  10     1 /sbin/launchd
+  20    10 -zsh
+  30    20 /Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python -m pytest -q tests/x.py
+"""
+
+
+def test_process_busy_sees_a_sibling_pytest_by_its_command_line():  # S1: comm alone shows the framework's Python
+    assert process_busy(lambda: PS_ROWS) == "pytest is running"
+    assert process_busy(lambda: PS_ROWS.replace("-m pytest -q", "-m http.server")) is None
+    shebang = "  40    20 /opt/venv/bin/python /opt/venv/bin/pytest -q\n"
+    assert process_busy(lambda: shebang) == "pytest is running"
+    gate = "  50    20 bash tools/public_check.sh --staged\n"
+    assert process_busy(lambda: gate) == "public_check.sh is running"
+    shell_only = "  60    20 zsh -c echo python -m pytest\n"  # a shell whose text mentions pytest is not a pytest
+    assert process_busy(lambda: shell_only) is None
+
+
+def test_process_busy_skips_our_own_ancestors():
+    import os
+
+    ours = f"  {os.getpid()}    77 /x/python -m pytest -q\n  77     1 bash tools/public_check.sh\n"
+    assert process_busy(lambda: ours) is None
+    assert process_busy(lambda: (_ for _ in ()).throw(OSError("no ps"))) is None
+
+
+# ---- review fix round (B1, B4, S2, S3, S4, S5, N1, N2, N6) -----------------------------------------------------
+async def test_the_probe_is_closed_when_the_console_half_is_not_ok(tmp_path):  # B1
+    for make in (
+        lambda: ToolResult(ResultClass.REFUSED, Reason.LEASE_SHORT, "no lease"),
+        lambda: ToolResult(ResultClass.UNKNOWN, Reason.INTERNAL, "no answer", latch="unknown"),
+    ):
+        harness = FakeHarness()
+
+        async def hardware(session, recipe, inputs, make=make):
+            return make()
+
+        res = await tool(tmp_path, harness, hardware=hardware)(None, "mini")
+        assert res.cls in (ResultClass.REFUSED, ResultClass.UNKNOWN) and harness.closed, res
+    harness = FakeHarness()
+
+    async def boom(session, recipe, inputs):
+        raise RuntimeError("the console half raised")
+
+    with pytest.raises(RuntimeError):
+        await tool(tmp_path, harness, hardware=boom)(None, "mini")
+    assert harness.closed
+
+
+async def test_the_factory_runs_off_the_event_loop(tmp_path):  # B1
+    threads: list = []
+    root = tmp_path / "runs"
+    root.mkdir()
+
+    async def hardware(session, recipe, inputs):
+        return ok("x", run=hardware_folder(root, "hw-1", 10))
+
+    def factory(host, recipe, args):
+        threads.append(threading.current_thread())
+        return FakeHarness()
+
+    spec, = build_emu_tools(runs_root=lambda: root, seams=Seams(lambda r, i: plan_of(), hardware), harness_factory=factory,
+                            directory=lambda: tmp_path / "state", also_busy=None, environ={})
+    assert (await spec.fn(None, "mini")).cls is ResultClass.OK
+    assert threads and all(t is not threading.main_thread() for t in threads)
+
+
+async def test_a_context_step_is_skipped_on_the_emulator_never_ok(tmp_path):  # B4
+    fn = tool(tmp_path, FakeHarness(), plan=run_plan(MINI, "mini", inputs={}))  # launch, context, press: only the context is out
+    res = await fn(None, "mini")
+    plan, ids = skip_unsupported(run_plan(MINI, "mini", inputs={}))
+    assert [row["step"] for row in res.data["skipped_on_emulator"]] == list(ids) and len(ids) == 1
+    assert res.data["emulator_verdict"] == "UNPROVEN"
+    assert [i.step.do for i in plan.steps if i.step.id in ids] == ["context"]
+
+
+def _fake_lib(monkeypatch):
+    class LibAzaharError(Exception):
+        pass
+
+    class Emu:
+        closed = False
+
+        def __init__(self, *a, **kw): pass
+        def run(self, *a, **kw): raise LibAzaharError("GuestMemoryError: bad address")
+        def close(self): Emu.closed = True
+
+        class memory:  # noqa: N801
+            @staticmethod
+            def read(address, length): raise LibAzaharError("HostCrashed")
+
+    lib = SimpleNamespace(LibAzaharError=LibAzaharError, Emulator=Emu, Buttons=int)
+    monkeypatch.setitem(sys.modules, "libazahar", lib)
+    return Emu
+
+
+def test_library_errors_become_harness_errors(tmp_path, monkeypatch):  # S2
+    _fake_lib(monkeypatch)
+    harness = LazpyHarness(tmp_path / "a.3dsx", tmp_path)
+    with pytest.raises(HarnessError):
+        harness.advance(3)
+    with pytest.raises(HarnessError):
+        harness.read_memory(0x1000, 4)
+    assert issubclass(HarnessError, RuntimeError)
+
+
+async def test_a_raising_before_close_still_closes_the_instance(tmp_path):  # S2
+    harness = FakeHarness()
+
+    def boom(_harness):
+        raise OSError("ring read blew up")
+
+    with pytest.raises(OSError):
+        await run_emulator(plan_of(), tmp_path / "run", lambda: harness, run_id="emu-x", before_close=boom)
+    assert harness.closed
+
+
+async def test_a_ring_read_error_of_any_kind_is_not_read(tmp_path):  # S2
+    class Odd(Exception):
+        pass
+
+    class Bad(FakeHarness):
+        def read_memory(self, address, length): raise Odd("not a RuntimeError")
+
+    from tests.test_emu_ring_compare import WHERE, frames, hw_dump
+
+    harness = Bad()
+    res = await tool(tmp_path, harness, ring_where=lambda: WHERE, hardware_ring=lambda run: hw_dump(frames(5)))(None, "mini")
+    assert res.cls is ResultClass.OK and "not read" in res.data["ring_compare"]["why"] and harness.closed
+
+
+async def test_a_recipe_over_the_run_limit_is_refused_and_a_shorter_one_sets_the_budget(tmp_path, monkeypatch):  # S3
+    from threeds_mcp.recipes import emu_tool
+
+    def with_max(seconds):
+        base = plan_of()
+        return dataclasses.replace(base, recipe=dataclasses.replace(base.recipe, max_run_s=seconds))
+
+    seen: list = []
+    res = await tool(tmp_path, FakeHarness(), seen=seen, plan=with_max(7200))(None, "mini")
+    assert res.cls is ResultClass.REFUSED and res.reason is Reason.BAD_ARGUMENT and "max_run_s" in res.text
+    assert seen == []  # no console byte, no instance
+    budgets: list = []
+    real = emu_tool.run_emulator
+
+    async def spy(*a, **kw):
+        budgets.append(kw["max_run_s"])
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(emu_tool, "run_emulator", spy)
+    assert (await tool(tmp_path, FakeHarness(), plan=with_max(1800))(None, "mini")).cls is ResultClass.OK
+    assert budgets == [1800.0]
+
+
+async def test_a_launch_with_a_catch_is_skipped_and_the_run_is_unproven(tmp_path):  # S5
+    base = plan_of()
+    steps = tuple(
+        dataclasses.replace(i, calls=tuple(dataclasses.replace(c, args={**c.args, "catch": True}) for c in i.calls))
+        if i.step.do == "launch" else i for i in base.steps
+    )
+    plan = dataclasses.replace(base, steps=steps)
+    skipped_plan, ids = skip_unsupported(plan)
+    assert any(i.step.do == "launch" for i in skipped_plan.steps if i.step.id in ids)
+    harness = FakeHarness()
+    got = await run_emulator(plan, tmp_path / "run", lambda: harness, run_id="emu-c")
+    launch_id = next(i.step.id for i in plan.steps if i.step.do == "launch")
+    assert got.verdict == "UNPROVEN" and launch_id in got.skipped
+    assert not harness.log  # nothing was launched, so nothing was driven
+
+
+def test_a_non_timing_counter_is_labelled_not_measured():  # N1
+    out = sort_diff({"counters_past": [{"counter": "frame_p50_us", "a": 1, "b": 2}, {"counter": "log_errors", "a": 0, "b": 1}]}, ())
+    notes = {r["counter"]: r["note"] for r in out["timing_not_judged"]}
+    assert notes == {"frame_p50_us": "timing, not judged on the emulator", "log_errors": "not measured on the emulator"}
+
+
+async def test_a_sleep_step_advances_the_emulator(tmp_path):  # N2
+    text = MINI + '\n[[step]]\ndo = "sleep"\nseconds = 2\n'
+    harness = FakeHarness()
+    got = await run_emulator(run_plan(text, "mini", inputs={}), tmp_path / "run", lambda: harness, run_id="emu-s")
+    assert ("advance", 120) in harness.log, harness.log
+    assert "sleep" not in " ".join(got.skipped)
+
+
+def test_console_shots_of_skipped_steps_do_not_shift_the_pairs(tmp_path):  # S4
+    root = tmp_path
+    folder = root / "hw"
+    folder.mkdir()
+    shots = []
+    for n, step in enumerate(("expect-1", "shot-a", "shot-b"), start=1):
+        file = f"shot-1700-{n:03d}_top.png"
+        (folder / file).write_bytes(png(n))
+        shots.append({"name": f"top-{n}", "path": file, "sha256": "x"})
+    steps = ({"name": "s", "verdict": "OK", "tags": []},)
+    write_results(folder, ResultsContext(build_id="b", route="console", steps=steps), "PASS")
+    doc = json.loads((folder / "results.json").read_text())
+    doc["shots"] = shots
+    (folder / "results.json").write_text(json.dumps(doc))
+    steps_of = {s["path"]: sid for s, sid in zip(shots, ("expect-1", "shot-a", "shot-b"), strict=True)}
+    name, dropped = align_console_run(root, "hw", steps_of, ("expect-1",), "align-1")
+    got = json.loads((root / name / "results.json").read_text())
+    assert [s["name"] for s in got["shots"]] == ["top-1", "top-2"]  # the emulator's first shot pairs with shot-a, not expect-1
+    assert dropped == [{"shot": "top-1", "step": "expect-1", "why": "not on the emulator"}]
+    assert align_console_run(root, "hw", steps_of, ("nothing",), "align-2") == ("hw", [])
+
+
+async def test_the_reply_lists_the_dropped_console_shots(tmp_path):  # S4, through the tool
+    root = tmp_path / "runs"
+    root.mkdir()
+    plan = plan_of()
+    skipped_id = skip_unsupported(plan)[1][0]
+
+    async def hardware(session, recipe, inputs):
+        run = hardware_folder(root, "hw-1", 10)
+        doc = json.loads((root / run / "results.json").read_text())
+        files = {s["path"]: skipped_id for s in doc["shots"][1:]}
+        return ok("ran", run=run, shot_steps=files)
+
+    res = await tool(tmp_path, FakeHarness(), hardware=hardware)(None, "mini")
+    assert res.cls is ResultClass.OK, res.text
+    assert any("shot" in row for row in res.data["skipped_on_emulator"])
+    assert not list((root).glob("align-*"))  # the aligned copy is removed

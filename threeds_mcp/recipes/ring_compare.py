@@ -10,7 +10,6 @@ A GPU-made slot (``gpu_mask``) and the screen slots 4 and 5 are "GPU output, not
 from __future__ import annotations
 
 import struct
-import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -18,9 +17,9 @@ from typing import Any
 from threeds_mcp.appprobe.ring import (
     DUMP_HEADER_BYTES,
     FRAME_ENTRY_BYTES,
-    KINDS,
     FrameEntry,
     RingDump,
+    frame_dump_header,
     parse_ring_dump,
 )
 
@@ -28,7 +27,7 @@ NO_SCRIPT_FRAME = 0xFFFFFFFF
 APP_SLOTS = 4
 NAMED_DIFFS = 5
 COUNTERS_RING_HEAD, COUNTERS_RING_TOTAL, COUNTERS_RING_CAP = 0x510, 0x514, 0x520
-_HEAD = struct.Struct("<4sIIIIIIIIIQIIQ")  # the layout of ring.py's dump header
+CAP_MIN, CAP_MAX = 256, 4096  # ABI.md:390: the ring's capacity is a power of two in this range
 GPU_NOTE = "GPU output, not compared"
 TIMING_NOTE = "timing, not judged on the emulator"
 
@@ -54,6 +53,8 @@ def read_emulator_ring(read: ReadMemory, where: RingWhere) -> RingDump:
                                      + read(where.counters + COUNTERS_RING_CAP, 4))
     if cap == 0:
         raise RingReadError("the emulator build has no frame ring")
+    if not CAP_MIN <= cap <= CAP_MAX or cap & (cap - 1):
+        raise RingReadError(f"the emulator's ring capacity {cap} is not a power of two from {CAP_MIN} to {CAP_MAX}")
     if head != total % cap:
         raise RingReadError(f"the emulator's ring_head {head} does not match its ring_total {total} in a ring of {cap}")
     raw = read(where.ring, cap * FRAME_ENTRY_BYTES)
@@ -63,24 +64,43 @@ def read_emulator_ring(read: ReadMemory, where: RingWhere) -> RingDump:
     body = b"".join(
         raw[(idx % cap) * FRAME_ENTRY_BYTES : (idx % cap + 1) * FRAME_ENTRY_BYTES] for idx in range(total - count, total)
     )
-    head_bytes = _HEAD.pack(KINDS["frames"][0], 1, FRAME_ENTRY_BYTES, count, total, total, cap, zlib.crc32(body) & 0xFFFFFFFF, 0, 0, 0, 0, 0, 0)
+    head_bytes = frame_dump_header(count, total, total, cap, body)
     assert len(head_bytes) == DUMP_HEADER_BYTES  # noqa: S101 - layout guard
     return parse_ring_dump(head_bytes + body, "frames")
 
 
-def _by_script(dump: RingDump) -> dict[int, FrameEntry]:
-    return {e.script_frame: e for e in dump.entries if isinstance(e, FrameEntry) and e.script_frame != NO_SCRIPT_FRAME}
+def _by_script(dump: RingDump) -> tuple[dict[int, FrameEntry], int]:
+    """The dump's entries by script frame index (the last wins) and how many entries repeated an index (N7: two scripts in one ring)."""
+    found: dict[int, FrameEntry] = {}
+    repeated = 0
+    for e in dump.entries:
+        if isinstance(e, FrameEntry) and e.script_frame != NO_SCRIPT_FRAME:
+            repeated += e.script_frame in found
+            found[e.script_frame] = e
+    return found, repeated
 
 
 def compare_rings(hw: RingDump, emu: RingDump) -> dict[str, Any]:
-    """Line the two rings up by script frame index and count per app slot. Never reads a tick."""
-    a, b = _by_script(hw), _by_script(emu)
+    """Line the two rings up by script frame index and count per app slot. Never reads a tick.
+
+    Both sides must hold script frames and share at least one index, else the state is ``not compared`` with the reason (a pass
+    needs frames that were compared). Per slot: a frame where neither side wrote the slot is "not written", never equal; a slot
+    nobody wrote is ``compared: False``; one side writing it and the other not is a difference."""
+    (a, rep_a), (b, rep_b) = _by_script(hw), _by_script(emu)
+    base: dict[str, Any] = {
+        "frames_console": len(a), "frames_emulator": len(b), "dropped_console": hw.dropped, "dropped_emulator": emu.dropped,
+        "repeated_script_index_console": rep_a, "repeated_script_index_emulator": rep_b,
+    }
+    if not a.keys() & b.keys():
+        why = f"no script frames in common (console {len(a)}, emulator {len(b)})"
+        if not b:
+            why += "; the emulator half does not run the K9b script"
+        return {"state": "not compared", "why": why, **base}
     slots: list[dict[str, Any]] = []
     for slot in range(APP_SLOTS):
         bit = 1 << slot
-        equal, differing, one_side = 0, [], 0
-        gpu = any(e.gpu_mask & bit for e in (*a.values(), *b.values()))
-        if gpu:
+        equal, differing, one_side, unwritten = 0, [], 0, 0
+        if any(e.gpu_mask & bit for e in (*a.values(), *b.values())):
             slots.append({"slot": slot, "compared": False, "note": GPU_NOTE})
             continue
         for index in sorted(a.keys() | b.keys()):
@@ -88,20 +108,21 @@ def compare_rings(hw: RingDump, emu: RingDump) -> dict[str, Any]:
             if ea is None or eb is None:
                 one_side += 1
                 continue
-            ha = ea.hashes[slot] if ea.slot_mask & bit else None
-            hb = eb.hashes[slot] if eb.slot_mask & bit else None
-            if ha == hb:
+            wa, wb = bool(ea.slot_mask & bit), bool(eb.slot_mask & bit)
+            if not wa and not wb:
+                unwritten += 1
+            elif wa and wb and ea.hashes[slot] == eb.hashes[slot]:
                 equal += 1
             else:
                 differing.append(index)
+        if not equal and not differing:
+            slots.append({"slot": slot, "compared": False, "note": "not written by the app", "frames_not_written": unwritten})
+            continue
         slots.append({
             "slot": slot, "compared": True, "frames_equal": equal, "frames_differing": len(differing),
-            "first_differing": differing[:NAMED_DIFFS], "frames_one_side_only": one_side,
+            "first_differing": differing[:NAMED_DIFFS], "frames_one_side_only": one_side, "frames_not_written": unwritten,
         })
-    return {
-        "slots": slots, "screen_slots": {"slots": [4, 5], "note": GPU_NOTE}, "timing": TIMING_NOTE,
-        "frames_console": len(a), "frames_emulator": len(b),
-    }
+    return {"state": "compared", "slots": slots, "screen_slots": {"slots": [4, 5], "note": GPU_NOTE}, "timing": TIMING_NOTE, **base}
 
 
 def ring_differences(report: dict[str, Any]) -> list[dict[str, Any]]:

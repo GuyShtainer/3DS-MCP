@@ -88,6 +88,13 @@ def _bad(text: str) -> ProbeDecodeError:
     return ProbeDecodeError(REASON_BAD_ANSWER, text)
 
 
+def frame_dump_header(count: int, h0: int, h1: int, cap: int, body: bytes) -> bytes:
+    """A frames-dump header (version 1) for ``body`` (``count`` entries, ``h0``/``h1`` as the dump header says them), CRC included.
+    For a ring read out of guest memory that must go through :func:`parse_ring_dump` like a console's dump."""
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    return _HEAD.pack(KINDS["frames"][0], 1, FRAME_ENTRY_BYTES, count, h0, h1, cap, crc, 0, 0, 0, 0, 0, 0)
+
+
 def parse_ring_dump(payload: bytes, kind: str) -> RingDump:
     """Decode a dump payload. ``ProbeDecodeError`` for a malformed one; :class:`RingMismatch` for a CRC that does not match."""
     magic, entry_bytes = KINDS[kind]

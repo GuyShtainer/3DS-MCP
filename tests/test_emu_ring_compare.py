@@ -106,7 +106,6 @@ async def test_no_locator_is_not_compared_not_passed(tmp_path):
 
 async def test_a_disagreeing_ring_head_is_reported_not_guessed(tmp_path):
     harness = RingHarness(frames(5))
-    struct.pack_into("<I", bytearray(harness.mem[COUNTERS_AT]), 0x510, 3)
     bad = bytearray(harness.mem[COUNTERS_AT])
     struct.pack_into("<I", bad, 0x510, 3)
     harness.mem[COUNTERS_AT] = bytes(bad)
@@ -123,3 +122,60 @@ def test_the_wrapped_ring_reads_oldest_first():
     dump = read_emulator_ring(h.read_memory, WHERE)
     assert dump.count == CAP and dump.entries[0].script_frame == 10 and dump.entries[-1].script_frame == CAP + 9
     assert compare_rings(dump, dump)["frames_emulator"] == CAP
+
+
+def test_an_unwritten_slot_is_not_written_never_equal():  # B2
+    only0 = [entry(i + 1, i, (i + 3, 0, 0, 0, 0, 0), slot_mask=0x01) for i in range(10)]
+    out = compare_rings(hw_dump(only0), hw_dump(only0))
+    assert out["slots"][0]["frames_equal"] == 10
+    for slot in (1, 2, 3):
+        assert out["slots"][slot]["compared"] is False and out["slots"][slot]["note"] == "not written by the app", out["slots"][slot]
+
+
+def test_a_slot_written_on_one_side_only_is_a_difference():  # B2
+    a = [entry(i + 1, i, (4, 0, 0, 0, 0, 0), slot_mask=0x01) for i in range(5)]
+    b = [entry(i + 1, i, (4, 9, 0, 0, 0, 0), slot_mask=0x03) for i in range(5)]
+    row = compare_rings(hw_dump(a), hw_dump(b))["slots"][1]
+    assert row["compared"] is True and row["frames_differing"] == 5 and row["frames_equal"] == 0
+
+
+async def test_no_script_frames_in_common_is_not_compared(tmp_path):  # B2, B3
+    no_script = [entry(i + 1, 0xFFFFFFFF, (i, 5, 6, 7, 0, 0)) for i in range(10)]
+    fn, _ = ring_tool(tmp_path, no_script, frames(10))
+    res = await fn(None, "mini")
+    ring = res.data["ring_compare"]
+    assert ring["state"] == "not compared" and "no script frames in common (console 10, emulator 0)" in ring["why"]
+    assert "does not run the K9b script" in ring["why"]
+    assert "ring" not in res.data["differences"] and "ring compare not compared" in res.text
+
+
+def test_dropped_and_repeated_entries_are_reported():  # N3, N7
+    body = frames(6) + [entry(99, 2, (1, 1, 1, 1, 0, 0))]  # script index 2 again
+    out = compare_rings(hw_dump(body), hw_dump(frames(6)))
+    assert out["repeated_script_index_console"] == 1 and out["repeated_script_index_emulator"] == 0
+    assert out["dropped_console"] == 0 and out["dropped_emulator"] == 0
+    busy = frames(6) + [entry(0xFFFFFFFF, 7)]  # an entry the app was writing when it was read: dropped, counted
+    out = compare_rings(hw_dump(busy), hw_dump(frames(6) + [entry(0xFFFFFFFF, 7)] * 2))
+    assert out["dropped_console"] == 1 and out["dropped_emulator"] == 2
+
+
+def test_a_corrupt_ring_capacity_is_not_read():  # N4
+    for cap in (100, 8192, 300):
+        h = RingHarness(frames(5))
+        bad = bytearray(h.mem[COUNTERS_AT])
+        struct.pack_into("<I", bad, 0x520, cap)
+        h.mem[COUNTERS_AT] = bytes(bad)
+        with pytest.raises(RingReadError, match="power of two"):
+            read_emulator_ring(h.read_memory, WHERE)
+        assert h.reads == 3  # the three counter reads, never the ring
+
+
+async def test_a_console_ring_that_does_not_decode_is_not_compared(tmp_path):  # N6
+    from threeds_mcp.appprobe.ring import RingMismatch
+
+    def bad(run):
+        raise RingMismatch("the frames dump's CRC-32 does not match")
+
+    res = await tool(tmp_path, RingHarness(frames(5)), ring_where=lambda: WHERE, hardware_ring=bad)(None, "mini")
+    assert res.cls is ResultClass.OK and res.data["ring_compare"]["state"] == "not compared"
+    assert "console ring was not read" in res.data["ring_compare"]["why"]
