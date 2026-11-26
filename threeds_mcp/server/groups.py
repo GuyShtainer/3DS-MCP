@@ -80,7 +80,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "wait_for_global",  # K22
                 "reset_to",  # K12
                 "stereo_depth",  # K21
-                "record_video"),  # K24
+                "record_video",  # K24
+                "emu_vs_hw"),  # K13
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

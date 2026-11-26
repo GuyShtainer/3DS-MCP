@@ -207,6 +207,8 @@ class Reason(str, Enum):
     DISK_LOW = "disk_low"  # REFUSED: the Mac has too little free space for the video
     VIDEO_TOO_BIG = "video_too_big"  # FAILED: the encode grew past its size bound and was stopped
     RECORD_OPEN = "record_open"  # REFUSED: that record is still being written (no manifest.json yet)
+    # K13: the emulator against the console.
+    EMULATOR_UNAVAILABLE = "emulator_unavailable"  # REFUSED: the headless emulator harness is not installed or not reachable
 
 
 @dataclass(frozen=True)
