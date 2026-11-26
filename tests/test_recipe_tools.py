@@ -167,3 +167,162 @@ async def test_a_header_write_failure_is_failed_internal_and_the_run_ends_unprov
 async def test_start_names_a_recipe_as_app_slash_name(rig):
     out = await rig.tool("n3ds_recipe_start")(FakeSession(), "mini")
     assert out.reason is Reason.BAD_ARGUMENT and rig.observers == []
+
+
+# ---- n3ds_recipe_next ----------------------------------------------------------------------------------------------
+from tests.recipe_tools_support import NextSession, patch_runner  # noqa: E402
+from threeds_mcp.recipes.tools import IDLE_NEXT_BUDGET, NEXT_SLACK_S  # noqa: E402
+from threeds_mcp.server.results import Refused, failed, unknown  # noqa: E402
+
+
+@pytest.fixture
+def live(rig, monkeypatch):
+    patch_runner(rig, monkeypatch)
+    rig.effects.live, rig.overrides = [], []  # nothing left on: a clean run can PASS
+    return rig
+
+
+async def started(rig):
+    out = await start(rig)
+    assert out.cls is ResultClass.OK, out.text
+    return out
+
+
+async def test_next_with_no_run_is_console_required_before_anything_is_sent(rig):
+    spec = rig.specs_by_name["n3ds_recipe_next"]
+    assert spec.budget_for({}) == IDLE_NEXT_BUDGET
+    with pytest.raises(Refused) as info:
+        spec.precheck({})
+    assert info.value.reason is Reason.CONSOLE_REQUIRED
+    out = await spec.fn(NextSession(rig))
+    assert out.cls is ResultClass.REFUSED and out.reason is Reason.CONSOLE_REQUIRED
+
+
+async def test_next_budget_is_the_segment_worst_case_and_the_finally_lease(live):
+    await started(live)
+    plan, spec = live.runner.plan, live.specs_by_name["n3ds_recipe_next"]
+    budget = spec.budget_for({})
+    assert budget.deadline_s == plan.segment_budget_s(0) + NEXT_SLACK_S and budget.lease_required_s == plan.finally_budget_s + 2.0
+    spec.precheck({})  # a live run: no refusal
+
+
+async def test_next_runs_one_segment_per_call_until_done(live):
+    await started(live)
+    nxt, seen = live.tool("n3ds_recipe_next"), []
+    for _ in range(10):
+        out = await nxt(NextSession(live))
+        assert out.cls is ResultClass.OK, out.text
+        seen += [r["id"] for r in out.data["records"]]
+        if out.data["done"]:
+            break
+    assert out.data["verdict_pending"] is True and len(seen) == len(live.plan.steps) and live.exec.tools
+    assert out.data["run_id"] == live.runner.run_id
+
+
+async def test_next_refuses_internal_when_the_segment_moved_under_it(live):
+    await started(live)
+    session = NextSession(live)
+    live.runner.cursor += 1  # another call finished a segment while this one waited its turn
+    out = await live.tool("n3ds_recipe_next")(session)
+    assert out.cls is ResultClass.REFUSED and out.reason is Reason.INTERNAL and live.exec.calls == []
+
+
+async def test_next_maps_a_failed_step_to_failed_and_names_the_stop(live):
+    await started(live)
+    live.exec.results["n3ds_context"] = lambda: failed(Reason.EXPECT_FAILED, "the context was wrong")
+    nxt = live.tool("n3ds_recipe_next")
+    outs = [await nxt(NextSession(live)) for _ in range(2)]
+    assert outs[-1].cls is ResultClass.FAILED and outs[-1].reason is Reason.EXPECT_FAILED
+    assert outs[-1].data["stopped"] and "n3ds_recipe_end" in outs[-1].text
+
+
+async def test_next_maps_an_unknown_step_to_unknown(live):
+    await started(live)
+    live.exec.results["n3ds_launch"] = lambda: unknown(Reason.INTERNAL, "no answer")
+    out = await live.tool("n3ds_recipe_next")(NextSession(live))
+    assert out.cls is ResultClass.UNKNOWN and out.data["stopped"]
+
+
+async def test_next_after_the_end_is_console_required_again(live):
+    await started(live)
+    await live.tool("n3ds_recipe_end")(FakeSession())
+    out = await live.tool("n3ds_recipe_next")(NextSession(live))
+    assert out.reason is Reason.CONSOLE_REQUIRED
+
+
+# ---- n3ds_recipe_end -----------------------------------------------------------------------------------------------
+async def run_all(rig):
+    nxt = rig.tool("n3ds_recipe_next")
+    for _ in range(10):
+        out = await nxt(NextSession(rig))
+        if out.data.get("done"):
+            return out
+    raise AssertionError("the run never finished")
+
+
+async def test_end_with_no_run_is_console_required(rig):
+    out = await rig.tool("n3ds_recipe_end")(FakeSession())
+    assert out.cls is ResultClass.REFUSED and out.reason is Reason.CONSOLE_REQUIRED
+
+
+async def test_end_after_a_finished_run_says_the_verdict_and_closes_the_run(live):
+    await started(live)
+    await run_all(live)
+    out = await live.tool("n3ds_recipe_end")(FakeSession())
+    assert out.cls is ResultClass.OK and out.data["verdict"] == "PASS", out.text
+    assert live.store.ended[-1][0] == "PASS" and live.store.ended[-1][3] == "recipe"
+    assert out.data["folder"] == str(live.store.folder) and out.data["first_line"].startswith("PASS")
+    assert live.observers == []  # the watch is off
+    assert (await live.tool("n3ds_recipe_end")(FakeSession())).reason is Reason.CONSOLE_REQUIRED  # the run is dropped
+    assert (await start(live)).cls is ResultClass.OK  # and a new one may open
+
+
+async def test_end_puts_the_callers_note_on_the_end_line_as_one_capped_line(live):
+    await started(live)
+    await run_all(live)
+    await live.tool("n3ds_recipe_end")(FakeSession(), note="line one\nline two " + "x" * 500)
+    line = live.store.ended[-1][1]
+    assert "[note: line one line two " in line and "\n" not in line and "x" * 300 not in line
+
+
+async def test_end_while_a_call_runs_is_busy_and_the_run_stays_open(live):
+    await started(live)
+    live.gate.in_flight = 1
+    out = await live.tool("n3ds_recipe_end")(FakeSession())
+    assert out.cls is ResultClass.REFUSED and out.reason is Reason.BUSY and live.store.ended == []
+    live.gate.in_flight = 0
+    assert (await live.tool("n3ds_recipe_end")(FakeSession())).cls is ResultClass.OK
+
+
+async def test_end_names_a_catch_left_on_and_an_override_and_never_passes(tmp_path, monkeypatch):
+    rig = ToolRig(tmp_path)
+    patch_runner(rig, monkeypatch)  # the fake ledger still lists a catch and the fake wiring an override
+    await started(rig)
+    await run_all(rig)
+    out = await rig.tool("n3ds_recipe_end")(FakeSession())
+    assert out.data["verdict"] == "UNPROVEN" and any("CATCH_LEFT" in n for n in out.data["notes"])
+    assert out.data["overrides_left"] == ["pause"]
+
+
+async def test_end_works_while_the_latch_is_set_and_the_verdict_is_not_pass(live):
+    await started(live)
+    await run_all(live)
+    live.latch = "unknown-x"
+    out = await live.tool("n3ds_recipe_end")(FakeSession())
+    assert out.cls is ResultClass.OK and out.data["verdict"] == "UNPROVEN"
+
+
+async def test_end_with_a_store_that_cannot_write_is_failed_internal_and_drops_the_run(live):
+    from threeds_mcp.run.transcript import RecordError
+
+    await started(live)
+    await run_all(live)
+
+    def boom(*_a, **_k):
+        raise RecordError("transcript gone")
+
+    live.store.end = boom
+    out = await live.tool("n3ds_recipe_end")(FakeSession())
+    assert out.cls is ResultClass.FAILED and out.reason is Reason.INTERNAL
+    assert (await live.tool("n3ds_recipe_end")(FakeSession())).reason is Reason.CONSOLE_REQUIRED
+

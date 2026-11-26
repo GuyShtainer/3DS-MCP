@@ -33,6 +33,10 @@ LOG = logging.getLogger(__name__)
 RECIPE_TOOL_BUDGET = ToolBudget(60.0, 0.0)  # start and end: local work (the lease is read by start itself, against the plan)
 IDLE_NEXT_BUDGET = ToolBudget(5.0, 0.0)  # next with no live run, or a run that cannot go on: refused before it sends
 NOTE_CAP = 200
+# PLAN 5.4 sets the call's deadline to the segment's worst case + the finally reserve, and the runner's time check wants
+# ``time_left_s() >= step budget + finally reserve``: with no slack the first step is always short by the time the gate's checks took.
+# The deadline therefore carries this slack (a gap between plan and code, named in the hand-back).
+NEXT_SLACK_S = 5.0
 
 # The store's own refusals, as ``run/tools.py`` maps them.
 _STORE_REASONS = {"run_open": Reason.BUSY, "run_owned": Reason.LOCK_HELD, "recipe_owned": Reason.BUSY, "latched": Reason.LATCH_SET,
@@ -209,7 +213,7 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
         if runner is None or runner.stop is not None or runner.cursor >= runner.plan.segments:
             return IDLE_NEXT_BUDGET
         plan = runner.plan
-        return ToolBudget(plan.segment_budget_s(runner.cursor), plan.finally_budget_s + 2.0)
+        return ToolBudget(plan.segment_budget_s(runner.cursor) + NEXT_SLACK_S, plan.finally_budget_s + 2.0)
 
     def next_precheck(_args: Mapping[str, Any]) -> None:
         if runner_now() is None:
@@ -222,7 +226,7 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
         if runner is None:
             return refused(Reason.CONSOLE_REQUIRED, "no recipe run is open; start one with n3ds_recipe_start")
         if runner.stop is None and runner.cursor < runner.plan.segments:
-            want = runner.plan.segment_budget_s(runner.cursor)
+            want = runner.plan.segment_budget_s(runner.cursor) + NEXT_SLACK_S
             if abs(want - session.budget.deadline_s) > 1e-6:
                 return refused(Reason.INTERNAL, "the run moved to another segment while this call waited; call n3ds_recipe_next again")
         outcome = await runner.next(session)

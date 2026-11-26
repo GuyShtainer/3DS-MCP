@@ -6,7 +6,9 @@ import types
 from pathlib import Path
 from typing import Any
 
+from tests.test_recipe_runner import FakeExec, FakeParent
 from tests.test_recipe_session import Rig
+from threeds_mcp.recipes import tools as tools_mod
 from threeds_mcp.recipes.loader import LoadEntry
 from threeds_mcp.recipes.schema import RecipeError
 from threeds_mcp.recipes.tools import build_recipe_tools
@@ -76,3 +78,31 @@ class ToolRig(Rig):
 
     def tool(self, name: str):
         return self.specs_by_name[name].fn
+
+
+class NextSession(FakeParent):
+    """The session of an ``n3ds_recipe_next`` call: the runner's fake parent, with the budget the real spec computes now."""
+
+    def __init__(self, rig: "ToolRig", **kw: Any) -> None:
+        super().__init__(**kw)
+        self.budget = rig.specs_by_name["n3ds_recipe_next"].budget_for({})
+        self.absorbed: list[Any] = []
+
+    def absorb_class(self, cls: Any, reason: Any, *, acts: Any = None) -> None:
+        self.absorbed.append((cls, reason))
+
+
+def patch_runner(rig: ToolRig, monkeypatch: Any) -> FakeExec:
+    """Make ``start_recipe`` hand the runner a fake executor (the real one needs a gate) and remember the runner in ``rig.runner``."""
+    rig.exec = FakeExec()
+    rig.runner = None
+    real = tools_mod.start_recipe
+
+    def wrapped(*a: Any, **k: Any):
+        runner = real(*a, **k)
+        runner._exec = rig.exec  # noqa: SLF001
+        rig.runner = runner
+        return runner
+
+    monkeypatch.setattr(tools_mod, "start_recipe", wrapped)
+    return rig.exec
