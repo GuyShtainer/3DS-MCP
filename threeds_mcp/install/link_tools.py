@@ -7,6 +7,7 @@ or an answer that is not an explicit ``y``, is REFUSED). Every state-changing ca
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -226,7 +227,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             if settled.kind is link.ResultKind.OK:
                 shown = settled.value
                 return ok(f"{what}: installed{note}", title=entry_dict(shown) if isinstance(shown, TitleEntry) else None,
-                          proof=settled.proof, install_proof=manifest.install_proof, replaced=replace_old and entry is not None, route="link")
+                          proof=settled.proof, install_proof=manifest.install_proof, replaced=replace_old and entry is not None, route="link",
+                          cia_sha1=hashlib.sha1(data).hexdigest())  # the recipe runner compares it with the pinned CIA (K7-3)
             if settled.kind is link.ResultKind.FAILED and settled.value in ("old_copy_removed", "old_copy_kept"):
                 return failed(Reason.LINK_ERROR, f"{what}: {settled.message}", code=settled.code, proof=settled.proof,
                               old_copy=settled.value)

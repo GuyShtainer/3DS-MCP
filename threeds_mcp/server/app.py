@@ -140,6 +140,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
                               status_extras=wiring.status_extras, link=wiring.link, overrides_left=wiring.overrides_left,
                               effects_left=wiring.effects_left)  # fmt: skip
     wiring.bind_gate(gate)
+    gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
     return registry, gate
 
 
