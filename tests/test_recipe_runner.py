@@ -9,6 +9,7 @@ from typing import Any
 import anyio
 import pytest
 
+from tests.recipe_runner_kw import bound
 from tests.recipe_rf_support import MINI
 from tests.test_recipe_plan import roomy, run_plan  # noqa: F401 - roomy is a fixture
 from threeds_mcp.recipes import runner as runner_module
@@ -74,7 +75,7 @@ def make(text: str = MINI, *, ex: FakeExec | None = None, catch: str = "none", *
     async def state() -> str:
         return catch
 
-    run = Runner(plan, run_id="run-1", executor=ex, taint=watch, catch_state=state, **kw)
+    run = Runner(plan, run_id="run-1", executor=ex, taint=watch, **bound(plan, **{"catch_state": state, **kw}))
     return run, ex, count
 
 
@@ -118,12 +119,12 @@ def test_start_refuses_busy_on_in_flight_or_a_foreign_call_and_disarms():
     watch.arm(lambda fn: (lambda: removed.append(1)))
     opened: list[int] = []
     with pytest.raises(RunnerRefused) as exc:
-        start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=1, open_run=lambda: opened.append(1))
+        start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=1, open_run=lambda: opened.append(1), catch_live=lambda: "none")
     assert exc.value.reason is Reason.BUSY and not opened and removed == [1]
     watch = TaintWatch(generation=lambda: 0, faults=lambda: 0)
     watch.see("n3ds_press", Kind.CONSOLE, "c")
     with pytest.raises(RunnerRefused):
-        start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=0, open_run=lambda: opened.append(1))
+        start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=0, open_run=lambda: opened.append(1), catch_live=lambda: "none")
     assert not opened
 
 
@@ -131,7 +132,7 @@ def test_start_opens_the_run_and_forgets_the_start_buffer():
     plan = run_plan(RECIPE, "mini")
     watch = TaintWatch(generation=lambda: 0, faults=lambda: 0)
     opened: list[int] = []
-    run = start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=0, open_run=lambda: opened.append(1))
+    run = start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=0, open_run=lambda: opened.append(1), catch_live=lambda: "none", **bound(plan))
     assert opened == [1] and isinstance(run, Runner) and watch.taint() is None
 
 
@@ -341,8 +342,8 @@ async def test_end_refuses_busy_while_a_call_is_in_flight_and_otherwise_ends_wit
         pass
     ended: list[Any] = []
     with pytest.raises(RunnerRefused):
-        await run.end(in_flight=1, end_run=lambda v, r: ended.append(v))
-    out = await run.end(in_flight=0, end_run=lambda v, r: ended.append(v))
+        await run.end(in_flight=1, end_run=lambda v, r: ended.append(v), pass_refusal=lambda: None)
+    out = await run.end(in_flight=0, end_run=lambda v, r: ended.append(v), pass_refusal=lambda: None)
     assert out.verdict == "PASS" and ended == ["PASS"] and run.state == "ended"
     assert (await run.next(FakeParent())).cls is ResultClass.REFUSED
 
@@ -360,7 +361,7 @@ async def test_end_reads_the_taint_once_more_so_a_late_taint_blocks_pass():
     while not (await run.next(FakeParent())).done:
         pass
     run.watch.see("n3ds_press", Kind.CONSOLE, "late")
-    assert (await run.end(in_flight=0, end_run=lambda v, r: None)).verdict == "UNPROVEN"
+    assert (await run.end(in_flight=0, end_run=lambda v, r: None, pass_refusal=lambda: None)).verdict == "UNPROVEN"
 
 
 async def test_end_before_the_list_finished_is_unproven_and_drops_state_even_if_the_store_raises():
@@ -371,7 +372,7 @@ async def test_end_before_the_list_finished_is_unproven_and_drops_state_even_if_
         raise OSError("record")
 
     with pytest.raises(OSError):
-        await run.end(in_flight=0, end_run=boom)
+        await run.end(in_flight=0, end_run=boom, pass_refusal=lambda: None)
     assert run.state == "ended"
 
 

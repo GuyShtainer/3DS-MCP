@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from tests.recipe_runner_kw import bound
 from tests.fakes.clock import FakeClock
 from tests.recipe_rf_support import EDGES, MINI
 from tests.test_recipe_plan import SMOKE, roomy, run_plan  # noqa: F401
@@ -209,7 +210,7 @@ def smoke(roomy: None) -> Any:
 
 def smoke_runner(plan: Any, **kw: Any) -> runner_module.Runner:
     watch = runner_module.TaintWatch(generation=lambda: 0, faults=lambda: 0)
-    return runner_module.Runner(plan, run_id="r", executor=FakeExec(), taint=watch, **kw)
+    return runner_module.Runner(plan, run_id="r", executor=FakeExec(), taint=watch, **bound(plan, **kw))
 
 
 def smoke_items(plan: Any) -> dict[str, Any]:
@@ -299,7 +300,7 @@ async def _wired_run(isolated_env: Any, *, bind: bool) -> tuple[Any, Any]:
     outcome: dict[str, Any] = {}
 
     async def body(r: Any, session: Any) -> Any:
-        run = runner_module.Runner(plan, run_id="run-1", executor=gate_executor(r.gate, specs), taint=TaintWatch(generation=lambda: 0, faults=lambda: 0))
+        run = runner_module.Runner(plan, run_id="run-1", executor=gate_executor(r.gate, specs), taint=TaintWatch(generation=lambda: 0, faults=lambda: 0), **bound(plan))
         outcome["next"] = await run.next(session)
         outcome["run"] = run
         return ok("done")

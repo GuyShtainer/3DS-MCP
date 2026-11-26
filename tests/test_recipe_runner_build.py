@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from tests.recipe_rf_support import TESTAPP_TITLE_ID
+from tests.recipe_runner_kw import bound
 from tests.test_recipe_plan import run_plan
 from tests.test_recipe_runner import Counters, FakeExec, FakeParent
 from threeds_mcp.recipes.runner import Runner, TaintWatch
@@ -40,11 +41,7 @@ def runner(text: str, ex: FakeExec, build_input: str | None = "B1") -> Runner:
     count = Counters()
     plan = run_plan(text, "mini", inputs={"build_id": "B1", **({"cia": "/x.cia"} if "[inputs.cia]" in text else {})})
     return Runner(plan, run_id="r", executor=ex, taint=TaintWatch(generation=lambda: count.generation, faults=lambda: count.faults),
-                  catch_state=lambda: _none(), left_on=lambda: (), overrides_left=lambda: (), build_input=build_input)
-
-
-async def _none() -> str:
-    return "none"
+                  build_input=build_input, **bound(plan))
 
 
 async def go(run: Runner) -> list[Any]:
@@ -143,7 +140,7 @@ async def test_the_summary_names_the_proven_build_and_the_observations(tmp_path:
     count = Counters()
     plan = run_plan(recipe("input", LAUNCH + BUILD), "mini", inputs={"build_id": "B1"})
     run = Runner(plan, run_id="r", executor=FakeExec(n3ds_peek=PEEK("B1")), taint=TaintWatch(generation=lambda: 0, faults=lambda: count.faults),
-                 catch_state=lambda: _none(), left_on=lambda: (), overrides_left=lambda: (), build_input="B1", folder=tmp_path)
+                 build_input="B1", folder=tmp_path, **bound(plan))
     await go(run)
     await end(run)
     summary = json.loads((tmp_path / "recipe" / "summary.json").read_text())

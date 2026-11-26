@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.recipe_runner_kw import bound
+from threeds_mcp.run.tags import Tag
 from tests.recipe_rf_support import MINI
 from tests.test_recipe_runner import FakeExec, FakeParent, make
 from threeds_mcp.recipes import runner as runner_module
@@ -118,7 +120,7 @@ async def test_a_window_opens_with_quiet_first_and_closes_with_quiet_zero_last()
     names = ex.tools
     first, last = names.index("n3ds_quiet"), len(names) - 1 - names[::-1].index("n3ds_quiet")
     assert names[first + 1] == "n3ds_press" and names[last + 1] == "n3ds_kill"  # the finally follows the close
-    assert "CATCH_OFF_TIMING" in run.tags
+    assert Tag.CATCH_OFF_TIMING in run.tags
     w = run.windows[0]
     assert w["label"] == "w" and w["closed"] and w["end"] >= w["start"]
 
@@ -202,7 +204,7 @@ async def test_a_window_longer_than_its_quiet_is_unproven():
 
 # ---- CATCH_LEFT and overrides_left ---------------------------------------------------------------------------------
 async def end(run, **kw):
-    return await run.end(in_flight=0, end_run=lambda v, r: None, **kw)
+    return await run.end(in_flight=0, end_run=lambda v, r: None, **{"pass_refusal": lambda: None, **kw})
 
 
 async def test_a_live_catch_at_the_end_turns_a_pass_into_unproven_catch_left():
@@ -243,7 +245,7 @@ def starts(live):
     watch = TaintWatch(generation=lambda: 0, faults=lambda: 0)
     opened: list[int] = []
     try:
-        start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=0, open_run=lambda: opened.append(1), catch_live=lambda: live)
+        start_run(plan, run_id="r", executor=FakeExec(), taint=watch, in_flight=0, open_run=lambda: opened.append(1), catch_live=lambda: live, **bound(plan))
     except RunnerRefused as exc:
         return exc.reason, opened
     return None, opened

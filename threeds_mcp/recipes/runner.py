@@ -1,4 +1,4 @@
-"""The recipe runner, Part A (PLAN 4.7.1 v6, 5.4 v6, 5.5, 5.6, 5.7): start, next and end; the taint watch; the step loop over
+"""The recipe runner (PLAN 4.3, 4.7.1 v6, 5.4 v6, 5.5 to 5.10): start, next and end; the taint watch; the step loop over
 the plan; the stop rules; LEASE_SHORT running the finally alone; both finally orders; the run-time ``kill_if_stopped``.
 
 The runner owns no console code. Every tool call goes through an ``Executor`` (the wiring passes ``gate_executor``, which is
@@ -32,7 +32,9 @@ from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
 from threeds_mcp.run import evidence as run_evidence
+from threeds_mcp.run import RunRefused
 from threeds_mcp.run.results import ResultsContext, read_regular, write_results
+from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_TRY_EVERY_S,
@@ -208,10 +210,6 @@ _STOP_ROW = re.compile(r"^(\d+) stop:")
 _TRY_AGAIN = frozenset({(ResultClass.REFUSED, Reason.LINK_UNREACHABLE), (ResultClass.REFUSED, Reason.NO_GO), (ResultClass.FAILED, Reason.LINK_LOST)})
 
 
-async def _no_catch() -> CatchState:
-    return "none"  # the wiring passes a callable over the tracker and catch_check()
-
-
 StateCheck = Callable[[], "tuple[Reason, str] | None"]  # local state only: (reason, text) when an input step must not go ahead
 
 
@@ -263,24 +261,26 @@ class Runner:
         run_id: str,
         executor: Executor,
         taint: TaintWatch,
+        digest_now: Callable[[], str],
+        catch_state: Callable[[], Awaitable[CatchState]],
+        left_on: Callable[[], Sequence[str]],
+        overrides_left: Callable[[], Sequence[str]],
+        state_check: StateCheck,
+        ledger_tags: Callable[[], Sequence[str]],
+        emulator: bool,
         clock: Callable[[], float] = time.monotonic,
         max_run_s: float = RECIPE_RUN_MAX_S,
-        digest_now: Callable[[], str] | None = None,
-        catch_state: Callable[[], Awaitable[CatchState]] = _no_catch,
         record_sink: Callable[[StepRecord], None] | None = None,
         ask: Asker = _no_ask,
         sleep: Sleeper = anyio.sleep,
         console_id: str = "console",
         process_name: str | None = None,
-        left_on: Callable[[], Sequence[str]] = lambda: (),
-        overrides_left: Callable[[], Sequence[str]] = lambda: (),
         wall: Callable[[], float] = time.time,
         folder: Path | str | None = None,
         meta: Mapping[str, Any] | None = None,
         integrity: Callable[[], Mapping[str, Any]] | None = None,
         results_context: Callable[[], ResultsContext] | None = None,
         pins: Pins | None = None,
-        state_check: StateCheck = lambda: None,
         log_cap: int = LOG_CAP_BYTES,
         finally_check: Callable[[PlannedStep], str | None] | None = None,
         build_input: str | None = None,
@@ -303,7 +303,6 @@ class Runner:
         self.lost: list[str] = []  # step records that could not be written (the summary names them)
         self._left_cb, self._overrides_cb, self._wall = left_on, overrides_left, wall
         self.windows: list[dict[str, Any]] = []  # PLAN 4.8: each window's label, monotonic and wall start and end, quiet seconds
-        self.tags: set[str] = set()  # CATCH_OFF_TIMING once a window opened
         self._ask, self._sleep, self.console_id, self.process_name = ask, sleep, console_id, process_name
         self.plan = plan
         self.run_id = run_id
@@ -313,6 +312,9 @@ class Runner:
         self._started = clock()
         self.max_run_s = max_run_s
         self._digest_now = digest_now
+        self._ledger_tags = ledger_tags  # the effects ledger's tags for this console (NOT_OUR_BUILD): read at the end
+        self.tags: set[Tag] = {Tag.EMULATOR} if emulator else set()
+        self._ledger: list[str] = []
         self._catch_state = catch_state
         self._sink = record_sink
         self.tracker = AppTracker()
@@ -362,7 +364,7 @@ class Runner:
     # ---- boundary checks (PLAN 5.5 points 1, 2 and the run deadline) ---------------------------------------------
     async def _boundary(self, parent: GateSession, new: list[StepRecord]) -> None:
         self._taint_stop()
-        if self.stop is None and self._digest_now is not None and self._digest_now() != self.plan.digest:
+        if self.stop is None and self._digest_now() != self.plan.digest:
             self.stop = Stop(5, "the manifest changed during the run", "UNPROVEN", Reason.RECIPE_MISMATCH)
         if self.stop is None and self._clock() - self._started > self.max_run_s:
             self.stop = Stop(6, f"the run is older than max_run_s ({self.max_run_s:.0f} s)", "UNPROVEN", Reason.DEADLINE)
@@ -421,7 +423,7 @@ class Runner:
         cls, reason, text, _data, cid = await self._child(parent, first, 0, opening)
         open_record = StepRecord(first.step.index, f"{first.step.id}:open", first.step.do, False, cls, reason, text, sent_state=cls is not ResultClass.REFUSED, call_ids=(cid,))
         self._record(new, open_record)
-        self.tags.add("CATCH_OFF_TIMING")
+        self.tags.add(Tag.CATCH_OFF_TIMING)
         if cls is not ResultClass.OK:
             self._after_main(first, open_record)  # REFUSED rule 4, FAILED rule 2, UNKNOWN rule 1
             if cls is ResultClass.FAILED and self.stop is not None and self.stop.run_finally:
@@ -615,12 +617,14 @@ class Runner:
         """The tracker's two finally facts (PLAN 4.7.1 v4): whether a catch may be live and whether an override sent state."""
         if sent and _schema.opens_catch(step, self.plan.recipe.catch):
             self._catch_sent = True
+            self.tags.add(Tag.CATCH_ON)
             self._crash_since = 0  # a new catch session numbers its rows from 1
         elif cls is ResultClass.OK and step.do in ("catch_end", "close"):
             self._catch_sent = False
             self._crash_since = 0
         if sent and step.do == "override":
             self._override_sent = True
+            self.tags.add(Tag.INPUTS_OVERRIDDEN)
 
     # ---- crash_check (PLAN 4.6.1 v6, S8) ---------------------------------------------------------------------------------
     async def _crash_check(self, parent: GateSession, item: PlannedStep) -> StepRecord:
@@ -686,7 +690,7 @@ class Runner:
         try:
             return read_regular(path, self.log_cap), ""
         except OSError as exc:
-            return None, f"the saved log could not be read ({exc.strerror or type(exc).__name__})"
+            return None, f"the saved log could not be read ({exc.strerror or str(exc) or type(exc).__name__})"
 
     def _log_check(self, step: Any, call: PlannedCall, results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
         """``mark`` and ``expect_log`` (PLAN 4.9): the saved file's bytes, never the preview. Anything that cannot be read is FAILED
@@ -739,6 +743,7 @@ class Runner:
         """PLAN 5.7 v6: the step table (A1, A2, D1 to D8) and the try table. Every outcome sets the tracker to ``unknown`` (S4)
         and is absorbed once into the parent with ``absorb_class`` (the guard's confirm is no child)."""
         step = item.step
+        self.tags.add(Tag.HUMAN_STEP)
         record = await self._ask_class(parent, item)
         parent.absorb_class(record.cls, record.reason or Reason.INTERNAL, acts=acts(step.do))
         self.tracker.after(step.do, record.cls.name, record.sent_state)
@@ -790,6 +795,7 @@ class Runner:
             if cls is not ResultClass.OK:  # D2: the child's class
                 return self._ask_record(item, cls, reason, text, sent=cls is not ResultClass.REFUSED, ids=tuple(ids))
             sent_before = True
+            self.tags.add(Tag.CATCH_OFF_RADIO)  # a drops_link step ended the catch
         cls, reason, text, data, cid = await self._child(parent, item, number, item.calls[-1])  # the boot read (the last call, n3ds_preflight)
         ids.append(cid)
         number += 1
@@ -942,8 +948,8 @@ class Runner:
         for r in new:
             if order.index(r.cls) > order.index(worst):
                 worst, reason = r.cls, r.reason
-        if worst is ResultClass.REFUSED and any(r.final and r.sent_state for r in new):
-            worst = ResultClass.FAILED  # the stop was a refusal, but a finally step sent state: the call is FAILED (PLAN 5.3)
+        if worst is ResultClass.REFUSED and any(r.sent_state for r in new):
+            worst = ResultClass.FAILED  # the stop was a refusal, but a step of this call sent state (a finally step or an earlier main step): FAILED (PLAN 5.3)
         done = self.finally_done or (self.stop is not None and not self.stop.run_finally)
         text = self.stop.text if self.stop is not None else f"{len(new)} step(s) ran"
         return NextOutcome(worst, reason, text, tuple(new), self.stop, done)
@@ -1029,7 +1035,7 @@ class Runner:
         steps = tuple({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []} for r in self.records)
         ctx = dataclasses.replace(
             ctx, build_id=ctx.build_id or str(self._build_id() or ""), route=ctx.route or "recipe",
-            tags=tuple(sorted({*ctx.tags, *self.tags})), steps=ctx.steps or steps[:256],
+            tags=tuple(sorted({*ctx.tags, *(t.value for t in self.tags), *self._ledger})), steps=ctx.steps or steps[:256],
         )
         path = write_results(self.folder, ctx, verdict)
         hashes["results.json"] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -1038,48 +1044,95 @@ class Runner:
     async def end(
         self,
         *,
-        in_flight: int,
+        in_flight: int | Callable[[], int],
         end_run: Callable[[Verdict, str], object],
-        pass_refusal: Callable[[], str | None] = lambda: None,
+        pass_refusal: Callable[[], str | None],
     ) -> EndOutcome:
-        """PLAN 5.8, 5.9. Refuses BUSY while a call is in flight; sets ``closing`` in the same synchronous block; reads the taint once
-        more; PASS the store refuses ends UNPROVEN with the store's reason. ``end_run(verdict, note)`` is ``RunStore.end`` (Part D
-        binds ``owner="recipe"``). The runner drops its state even when ``end_run`` raises."""
-        if in_flight > 0:
+        """PLAN 5.8, 5.9. Refuses BUSY while a call is in flight; sets ``closing`` in the same synchronous block. Every reader is awaited
+        or called first, each on its own try (a reader that raises is named in "<list> not read" and the run ends UNPROVEN). Then, in one
+        synchronous block with no ``await``: ``in_flight`` once more (a call that entered during the readers refuses BUSY and the run
+        stays open), the taint, the verdict, the summary and results, and ``end_run`` (``RunStore.end`` with ``owner="recipe"``). PASS
+        the store refuses ends UNPROVEN with the store's reason; an ``end_run`` that refuses is retried once as UNPROVEN (point 3f).
+        ``in_flight`` is a count or a callable returning the live count. The runner drops its state even when ``end_run`` raises."""
+
+        def flying() -> int:
+            return in_flight() if callable(in_flight) else in_flight
+
+        if flying() > 0:
             raise RunnerRefused(Reason.BUSY, "a call is still in flight")
         if self.state != "open":
             raise RunnerRefused(Reason.BUSY, "the run is already ending")
         self.state = "closing"
         try:
+            unread: list[str] = []
+            try:
+                left = await self._left_on()
+            except Exception:  # noqa: BLE001 - a reader that raises is "not read", never a pass
+                left = []
+                unread.append("what is left on")
+            try:
+                overrides = self.overrides_left()
+            except Exception:  # noqa: BLE001
+                overrides = []
+                unread.append("overrides_left")
+            try:
+                self._ledger = [str(t) for t in self._ledger_tags()]
+            except Exception:  # noqa: BLE001
+                self._ledger = []
+                unread.append("the effects ledger's tags")
+            # ---- the synchronous block: nothing below awaits ----
+            if flying() > 0:  # PLAN 5.9 3b: a call entered while the readers ran
+                self.state = "open"
+                raise RunnerRefused(Reason.BUSY, "a call entered while the run was ending")
             self._taint_stop()
             verdict, reason = self.verdict()
-            left = await self._left_on()
             notes: list[str] = []
             if left:
                 notes.append("CATCH_LEFT: " + ", ".join(left) + "; a catch and its breakpoints are still on; n3ds_catch_end clears them")
-            if overrides := self.overrides_left():
+            if overrides:
                 notes.append("overrides_left: " + ", ".join(overrides))
-            if left and verdict == "PASS":  # N5: CATCH_LEFT blocks a PASS; a FAIL stays a FAIL
-                verdict, reason = "UNPROVEN", "CATCH_LEFT"
+            if left and verdict == "PASS":  # CATCH_LEFT blocks a PASS; a FAIL stays a FAIL
+                verdict, reason = "UNPROVEN", Reason.CATCH_LEFT.name
+            if unread and verdict != "FAIL":
+                said = ", ".join(unread) + " not read"
+                verdict, reason = "UNPROVEN", said if verdict == "PASS" else f"{reason}; {said}"
             if verdict == "PASS":
-                why = pass_refusal()
+                try:
+                    why = pass_refusal()
+                except Exception:  # noqa: BLE001 - the store's rules were not read
+                    why = "the store's PASS rules were not read"
                 if why:
                     verdict, reason = "UNPROVEN", why
+            verdict, reason, hashes = self._write_end_files(verdict, reason)
             try:
-                hashes = self._write_results(verdict, reason)
-            except Exception as exc:  # noqa: BLE001 - a run folder without its summary is UNPROVEN by definition (PLAN 5.10)
-                if verdict == "PASS":
-                    verdict, reason = "UNPROVEN", f"the evidence could not be written ({type(exc).__name__})"
-                try:
-                    hashes = self._write_results(verdict, reason)
-                except Exception:  # noqa: BLE001 - the end line still goes out; the missing file makes the run UNPROVEN anyway
-                    hashes = {}
-            note = reason + f" [build_proven: {str(self.build_proven).lower()}]" + (" [evidence sha256: " + ", ".join(f"{n} {h}" for n, h in sorted(hashes.items())) + "]" if hashes else "")
-            end_run(verdict, note)
+                end_run(verdict, self._end_note(reason, hashes))
+            except RunRefused as exc:  # PLAN 5.9 3f: a rule pass_refusal did not foresee: UNPROVEN with the store's reason
+                if verdict == "UNPROVEN":
+                    raise
+                verdict, reason, hashes = self._write_end_files("UNPROVEN", f"the store refused the end: {exc}")
+                end_run(verdict, self._end_note(reason, hashes))
             return EndOutcome(verdict, reason, tuple(notes))
         finally:
-            self.watch.disarm()
-            self.state = "ended"
+            if self.state == "closing":
+                self.watch.disarm()
+                self.state = "ended"
+
+    def _write_end_files(self, verdict: Verdict, reason: str) -> tuple[Verdict, str, dict[str, str]]:
+        """The summary and ``results.json`` for this verdict. A write that fails ends the run UNPROVEN "summary not written" (a PASS or a
+        FAIL alike, PLAN 5.9 3e); the files are written once more with that verdict, and if that fails too the end line still goes out."""
+        try:
+            return verdict, reason, self._write_results(verdict, reason)
+        except Exception as exc:  # noqa: BLE001 - a run folder without its summary is UNPROVEN by definition (PLAN 5.10)
+            if verdict != "UNPROVEN":
+                verdict, reason = "UNPROVEN", f"summary not written: the evidence could not be written ({type(exc).__name__})"
+            try:
+                return verdict, reason, self._write_results(verdict, reason)
+            except Exception:  # noqa: BLE001 - the missing file makes the run UNPROVEN anyway
+                return verdict, reason, {}
+
+    def _end_note(self, reason: str, hashes: Mapping[str, str]) -> str:
+        """The end line's note: the reason, ``build_proven`` (inside the HMAC chain, Q5) and the evidence hashes."""
+        return reason + f" [build_proven: {str(self.build_proven).lower()}]" + (" [evidence sha256: " + ", ".join(f"{n} {h}" for n, h in sorted(hashes.items())) + "]" if hashes else "")
 
 
 def _record_dict(r: StepRecord) -> dict[str, Any]:
@@ -1102,7 +1155,7 @@ def start_run(
     taint: TaintWatch,
     in_flight: int,
     open_run: Callable[[], object],
-    catch_live: Callable[[], CatchState] | None = None,
+    catch_live: Callable[[], CatchState],
     **kw: Any,
 ) -> Runner:
     """PLAN 5.6 point 3. The caller armed ``taint`` at the top of its body and holds the machine lock. Refuses BUSY when a call is
@@ -1113,7 +1166,7 @@ def start_run(
     try:
         if in_flight > 0 or taint.seen_during_start():
             raise RunnerRefused(Reason.BUSY, "another call was running or drove the console during the start")
-        live = catch_live() if catch_live is not None else "none"  # rule 15: local and sync, so no await comes before open_run
+        live = catch_live()  # rule 15: local and sync, so no await comes before open_run
         if live == "running":
             raise RunnerRefused(Reason.CATCH_LIVE, "end the catch first (n3ds_catch_end)")
         if live == "stopped":

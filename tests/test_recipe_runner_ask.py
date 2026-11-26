@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from tests.recipe_runner_kw import bound
 from tests.recipe_rf_support import MINI
 from tests.test_recipe_plan import run_plan
 from tests.test_recipe_runner import FakeExec, FakeParent
@@ -74,8 +75,9 @@ class Rig:
         async def state() -> str:
             return self.catch
 
-        self.run = Runner(run_plan(MINI + text, "mini"), run_id="r", executor=self.ex, taint=TaintWatch(generation=lambda: 0, faults=lambda: 0),
-                          catch_state=state, ask=ask, sleep=sleep, clock=lambda: self.now, console_id="c1")
+        plan = run_plan(MINI + text, "mini")
+        self.run = Runner(plan, run_id="r", executor=self.ex, taint=TaintWatch(generation=lambda: 0, faults=lambda: 0),
+                          ask=ask, sleep=sleep, clock=lambda: self.now, console_id="c1", **bound(plan, catch_state=state))
 
     async def drive(self) -> Any:
         while not (out := await self.run.next(self.parent)).done:
