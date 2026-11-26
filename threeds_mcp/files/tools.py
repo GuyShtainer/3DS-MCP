@@ -752,9 +752,10 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         return ToolBudget.of(wanted)
 
     async def n3ds_save_copy(session: GateSession, app: str) -> ToolResult:
-        """Copy an app's save files (the manifest's save lists, nothing else) from the SD card
-        into the run folder with a SHA-1 each. The app must not be running. A missing required file is REFUSED before
-        anything is read; the copy must be whole (length = the console's stat size) and within save_copy_kib.
+        """Copy an app's save files (the manifest's three save lists, nothing else) from the SD card
+        into the run folder with a SHA-1 each. The app must not be running. A missing file in the saves list, or in
+        the other required list, is REFUSED before anything is read; files in the optional_saves list may be
+        missing; the copy must be whole (length = the console's stat size) and within save_copy_kib.
         The process list is read again after the copy: an app that started meanwhile makes the copy FAILED
         (FILES_CHANGED), not a usable copy. Lengths are checked against the console's advisory stat size, so a stat that is
         wrong the same way as a cut-short read cannot be caught. A restore is a manual n3ds_put."""
