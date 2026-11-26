@@ -207,6 +207,8 @@ class Reason(str, Enum):
     DISK_LOW = "disk_low"  # REFUSED: the Mac has too little free space for the video
     VIDEO_TOO_BIG = "video_too_big"  # FAILED: the encode grew past its size bound and was stopped
     RECORD_OPEN = "record_open"  # REFUSED: that record is still being written (no manifest.json yet)
+    # MULTI-CONSOLE 2.3 (K7-3): a recipe tool with no live run to take its console from.
+    CONSOLE_REQUIRED = "console_required"  # REFUSED: no recipe run is open (n3ds_recipe_next, n3ds_recipe_end); nothing sent
 
 
 @dataclass(frozen=True)

@@ -50,6 +50,7 @@ from threeds_mcp.server.facade import Console, GuardFacade
 from threeds_mcp.server.results import Reason
 
 HEADER_FORMAT = 1
+NOTE_CAP = 200
 CATCH_LEFT_DISARM = "a DISARM is owed (the link-armed debugger is still on)"
 
 # RecipeError.code -> the reason the tool answers with. ``ambiguous`` and ``unreadable`` have no member of their own in PLAN section 8:
@@ -320,12 +321,17 @@ def start_recipe(
     return runner
 
 
-async def end_recipe(services: RecipeServices, runner: Runner) -> EndOutcome:
+async def end_recipe(services: RecipeServices, runner: Runner, note: str = "") -> EndOutcome:
     """``Runner.end`` with the store's ``end_run`` and ``pass_refusal`` and the gate's live in-flight count (a callable: the runner reads it
     again after its last ``await``)."""
     gate = services.gate
     hooks = store_hooks(services.console.run, runner.plan.recipe.name, gate.latch_reason)
-    return await runner.end(in_flight=lambda: gate.in_flight, end_run=hooks.end_run, pass_refusal=hooks.pass_refusal)
+    said = " ".join(note.split())[:NOTE_CAP]  # the agent's own words: one line, capped
+
+    def end_run(verdict: Verdict, text: str) -> object:
+        return hooks.end_run(verdict, f"{text} [note: {said}]" if said else text)
+
+    return await runner.end(in_flight=lambda: gate.in_flight, end_run=end_run, pass_refusal=hooks.pass_refusal)
 
 
 __all__ = ["RecipeServices", "Verdict", "end_recipe", "left_on_of", "local_state_check", "make_asker", "make_pins", "new_watch", "reason_for",

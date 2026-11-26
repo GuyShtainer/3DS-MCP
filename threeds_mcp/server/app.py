@@ -20,6 +20,8 @@ from typing import Any
 import anyio
 
 from threeds_mcp.config import ir_port, resolve_host, state_dir
+from threeds_mcp.recipes.session import RecipeServices
+from threeds_mcp.recipes.tools import build_recipe_tools
 from threeds_mcp.run.diff import build_diff_tools
 from threeds_mcp.run.tools import build_run_tools
 from threeds_mcp.server.asyncguard import AsyncGuard
@@ -141,6 +143,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
                               effects_left=wiring.effects_left)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
+    registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry)))  # K7-3: needs the registry, so after assemble
     return registry, gate
 
 

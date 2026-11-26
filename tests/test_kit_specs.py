@@ -34,6 +34,7 @@ MERGED_STEPS: frozenset[str] = frozenset(
         "K4a",
         "K6-1",
         "K6-2",
+        "K7",
         "K8",
         "K9b",
         "K9c",
@@ -42,7 +43,7 @@ MERGED_STEPS: frozenset[str] = frozenset(
 
 pytestmark = pytest.mark.anyio
 
-KIND = {"C": Kind.CONSOLE, "L": Kind.LOCAL}
+KIND = {"C": Kind.CONSOLE, "L": Kind.LOCAL, "S": Kind.SAFETY}
 
 
 def steps_of(row: Row) -> set[str]:

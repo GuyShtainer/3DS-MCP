@@ -26,6 +26,8 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", 
               "n3ds_hash", "n3ds_crash_list", "n3ds_crash_get", "n3ds_errf_check", "n3ds_tree_put", "n3ds_job_status", "n3ds_job_cancel", "n3ds_grant_folder", "n3ds_grant_revoke", "n3ds_grants",
               "n3ds_title_list", "n3ds_title_install", "n3ds_title_delete",
               "n3ds_3dsx_run", "n3ds_reset_to"}  # n3ds_reset_to is covered with fakes in tests/test_reset_to.py; n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
+# the four recipe tools are called end to end over stdio in tests/test_recipe_tools_stdio.py (they need a recipe file and a manifest)
+RECIPE_TOOLS = {"n3ds_recipe_check", "n3ds_recipe_start", "n3ds_recipe_next", "n3ds_recipe_end"}
 LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video"}  # not gated: no transcript line
 
 
@@ -183,7 +185,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         packets = rig.ir.snapshot()
     assert packets and packets[-1] == NEUTRAL_PACKET
     assert build_packet(["A"]) in packets
-    missing = listed - set(rig.calls) - SCREEN_TOOLS - LINK_TOOLS
+    missing = listed - set(rig.calls) - SCREEN_TOOLS - LINK_TOOLS - RECIPE_TOOLS
     assert not missing, f"tools never called end to end: {sorted(missing)}"
     lines = [json.loads(line) for line in (Path(folder) / "transcript.jsonl").read_text().splitlines()]
     recorded = [line.get("tool") for line in lines if line.get("tool")]
