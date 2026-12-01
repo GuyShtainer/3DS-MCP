@@ -30,4 +30,15 @@ mcp_kit_cmd mcp_kit_from_arg(const char *arg);
 /* The argv[1] name of a command ("" for NONE and out of range). */
 const char *mcp_kit_name(mcp_kit_cmd cmd);
 
+/* K13 follow-up F2 (review B3): the emulator half plays the same K9b script from a seed file. Slot 0 of the frame ring hashes
+ * the frame's scripted `held` (never the app's frame counter: the load time differs between console and emulator), XOR the
+ * plant. */
+uint32_t mcp_kit_slot0(uint32_t held, int plant);
+
+/* When the seed script loads: on the first frame a plant was seen (the plant chord is held right after the launch and must be
+ * read before the script's input replaces it), or at KIT_SCRIPT_WAIT_FRAMES when no plant came. Never twice, never without
+ * the flag file. Returns 1 on the frame to load. */
+#define KIT_SCRIPT_WAIT_FRAMES 600u
+int mcp_kit_script_due(int have_flag, int loaded, int plant, uint32_t frame);
+
 #endif

@@ -26,6 +26,10 @@
 #endif
 
 #define KIT_LOG "sdmc:/3ds-mcp/testapp/kit.log"
+// K13 follow-up F2: the emulator half's seed. A flag file next to the script means "play it"; the script is a v2 file with the
+// ring freeze flag (threeds_mcp/recipes/emu_seed.py writes both).
+#define KIT_SEED_FLAG "sdmc:/3ds-mcp/testapp/kit-script.flag"
+#define KIT_SEED_SCRIPT "sdmc:/3ds-mcp/testapp/kit-script.bin"
 #define KIT_LISTEN_PORT 7655
 #define SOC_BUF_SIZE 0x20000
 #define KIT_ERRF_RESULT MAKERESULT(RL_PERMANENT, RS_INVALIDSTATE, RM_APPLICATION, 1000)
@@ -52,6 +56,10 @@ static volatile uint32_t g_kit_target_calls;
 static int g_argc;
 static char **g_argv;
 static int g_plant;
+#ifdef THREEDS_MCP_PROBE
+static int g_seed_flag;     // the seed flag file was there at start
+static int g_seed_loaded;   // the script was handed to the probe (once, whatever came back)
+#endif
 static int g_soc_ok;
 static void *g_soc_buf;
 static char g_last_line[LAST_LINE_MAX];
@@ -384,6 +392,15 @@ void kit_init(int argc, char **argv) {
 			first = cmd;
 		}
 	}
+#ifdef THREEDS_MCP_PROBE
+	{
+		FILE *ff = fopen(KIT_SEED_FLAG, "rb");
+		if (ff != NULL) {
+			fclose(ff);
+			g_seed_flag = 1;
+		}
+	}
+#endif
 	kit_run(first);
 }
 
@@ -402,10 +419,22 @@ void kit_frame(uint32_t held, uint32_t down) {
 	}
 	kit_getters_line(now);
 #ifdef THREEDS_MCP_PROBE
-	{   // KIT-PLAN 2.K9c: the frame ring's hooks. Slot 0 hashes the frame counter (it changes every frame), slot 1 is marked GPU-rendered;
+	{   // KIT-PLAN 2.K9c: the frame ring's hooks. Slot 0 hashes the scripted input of the frame (F2), slot 1 is marked GPU-rendered;
 		// a touch is reported back as the app's own mapped point (here: the point itself).
 		touchPosition tp;
-		uint32_t slot0 = g_kit_counter ^ (g_plant ? 0xA5A5A5A5u : 0u);   // K13 part B: the plant changes slot 0 from its frame on
+		uint32_t slot0;
+		if (mcp_kit_script_due(g_seed_flag, g_seed_loaded, g_plant, g_kit_counter)) {   // F2: the emulator plays the seeded script
+			int rc = mcpprobe_script_from_file(KIT_SEED_SCRIPT);
+			g_seed_loaded = 1;
+			if (rc != 0) {
+				FILE *lf = fopen(KIT_LOG, "ab");
+				if (lf != NULL) {
+					fprintf(lf, "seed script refused %d\n", rc);
+					fclose(lf);
+				}
+			}
+		}
+		slot0 = mcp_kit_slot0(held, g_plant);   // F2: the scripted input only (B3 a), the plant changes it from its frame on
 		mcpprobe_frame_hash(0, &slot0, sizeof slot0);
 		mcpprobe_frame_hash_gpu(1);
 		if ((held & KEY_TOUCH) != 0u) {

@@ -64,3 +64,14 @@ mcp_kit_cmd mcp_kit_from_arg(const char *arg) {
 const char *mcp_kit_name(mcp_kit_cmd cmd) {
 	return ((int)cmd > 0 && (int)cmd < (int)MCP_KIT_COUNT) ? names[cmd] : "";
 }
+
+uint32_t mcp_kit_slot0(uint32_t held, int plant) {
+	return held ^ (plant ? 0xA5A5A5A5u : 0u);
+}
+
+int mcp_kit_script_due(int have_flag, int loaded, int plant, uint32_t frame) {
+	if (!have_flag || loaded) {
+		return 0;
+	}
+	return plant != 0 || frame >= KIT_SCRIPT_WAIT_FRAMES;
+}
