@@ -40,6 +40,7 @@ from threeds_mcp.appprobe.abi import ProbeDecodeError
 from threeds_mcp.appprobe.ring import RingDump, RingMismatch
 from threeds_mcp.recipes.backend_emu_batch import BatchHarness, run_emulator_batch
 from threeds_mcp.recipes.plan import Plan
+from threeds_mcp.recipes.tools import END_REASONS, NEXT_REASONS, START_REASONS
 from threeds_mcp.recipes.ring_compare import (
     RingReadError,
     RingWhere,
@@ -364,7 +365,8 @@ def build_emu_tools(
                   emulator_host=(job.ran_host if job is not None and job.ran_host else host), tag=EMULATOR_TAG, ring_compare=ring, **sorted_)
 
     return [ToolSpec("n3ds_emu_vs_hw", n3ds_emu_vs_hw, Kind.CONSOLE, n3ds_emu_vs_hw.__doc__ or "", ToolBudget(2 * RECIPE_RUN_MAX_S + 120.0, 0.0),  # two runs; lease 0: the console half checks its own lease at each step (K7-3)
-                     read_only=False, reasons=frozenset({Reason.EMULATOR_UNAVAILABLE, Reason.MAC_BUSY, Reason.RECIPE_HIDDEN}))]
+                     read_only=False,
+                     reasons=frozenset({Reason.EMULATOR_UNAVAILABLE, Reason.MAC_BUSY, Reason.RECIPE_HIDDEN, Reason.BAD_ARGUMENT, Reason.INTERNAL}) | START_REASONS | NEXT_REASONS | END_REASONS)]  # the console half is a recipe run (K7-3)
 
 
 __all__ = ["HIDDEN", "Seams", "build_emu_tools", "process_busy", "sort_diff"]

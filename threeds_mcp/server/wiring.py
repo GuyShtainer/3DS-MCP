@@ -18,6 +18,7 @@ Fail-closed choices (WIRING-NOTES, "Wiring decisions"):
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import time
 from collections.abc import Callable, Mapping
@@ -73,6 +74,7 @@ from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link.streamhub import StreamHub
+from threeds_mcp.recipes.emu_bind import EmuBinding
 from threeds_mcp.recipes.emu_tool import build_emu_tools
 from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
@@ -121,6 +123,7 @@ class Wiring:
     overrides_left: Any = None  # () -> list[str], local state only: what n3ds_run_end reports as still overridden (K9b B-R1)
     effects: EffectLedger | None = None  # R15: the server's one ledger (K18)
     effects_left: Callable[[], list[str]] | None = None  # K18: the ledger's local view for n3ds_run_end (it sends nothing)
+    emu_binding: Any = None  # K13-BIND: the emulator tool's seams; ``assemble_wiring`` binds its recipe services
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
@@ -393,7 +396,12 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests)))  # K12
-    wiring.specs.extend(build_emu_tools(runs_root=lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"))  # K13: recipe tools (K7-3) not bound yet
+    runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
+    binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
+    wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
+    wiring.specs.extend(build_emu_tools(runs_root=runs_root, seams=binding.seams(), harness_factory=binding.harness_factory(),
+                                        ring_where=binding.ring_where, hardware_ring=binding.hardware_ring,
+                                        calibrated_noise=binding.calibrated_noise))  # K13-BIND: the seams are bound
     wiring.extras.append(lambda: _files_status(files))
     return wiring
 

@@ -143,6 +143,8 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
                               effects_left=wiring.effects_left)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
+    if wiring.emu_binding is not None:
+        wiring.emu_binding.bind(lambda: RecipeServices.from_wiring(wiring, gate, registry))  # K13-BIND: the emulator tool's resolve and hardware seams
     registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry)))  # K7-3: needs the registry, so after assemble
     return registry, gate
 
