@@ -1,0 +1,24 @@
+format = 1
+name = "human"
+revision = 1
+title = "Ask the human: press HOME once, answer yes"
+app = "testapp"
+title_id = "000400000F3DE700"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "launch"
+[[step]]
+do = "ask_human"
+say = "Press the HOME button once, then answer yes."
+[[step]]
+do = "processes"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "close"

@@ -1,0 +1,55 @@
+format = 1
+name = "look"
+revision = 1
+title = "Launch, look, press, check, close"
+app = "testapp"
+title_id = "000400000F3DE700"
+# The evidence key is X (main-loop ruling, K7-4): no shot macro, menu path, recovery path or menu
+# combo rule presses it (Y can be part of the Rosalina combo, START is the app's exit chord). See FORMAT.md, "Evidence key".
+
+[build]
+expect = "any"
+
+[[step]]
+do = "preflight"
+[[step]]
+do = "processes"
+[[step]]
+do = "mark"
+log = "sdmc:/3ds-mcp/testapp/edges.csv"
+[[step]]
+do = "launch"
+[[step]]
+do = "context"
+name = "test_app"
+[[step]]
+do = "screenshot"
+which = "both"
+[[step]]
+do = "expect_memory"
+symbol = "g_frame"
+check = { op = "advances", gap_ms = 500 }
+[[step]]
+do = "press"
+buttons = ["X"]
+[[step]]
+do = "wait_change"
+region = [0, 0, 400, 40]
+settle = true
+image = "region"
+scale = 2
+[[step]]
+do = "build"
+[[step]]
+do = "close"
+[[step]]
+do = "expect_log"
+log = "sdmc:/3ds-mcp/testapp/edges.csv"
+since = "mark"
+check = { csv_count = { where = { input = "X", edge = "down" }, op = "==", value = 1 } }
+
+[[finally]]
+do = "close"
+[[finally]]
+do = "pull"
+logs = "all"

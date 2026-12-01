@@ -1,0 +1,41 @@
+format = 1
+name = "catch"
+revision = 1
+title = "A caught run: variable, break, hang and crash checks"
+app = "testapp"
+title_id = "000400000F3DE700"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "catch"
+[[step]]
+do = "context"
+name = "test_app"
+[[step]]
+do = "var"
+name = "g_frame"
+check = { op = ">", value = 0 }
+[[step]]
+do = "break"
+at = "g_frame"
+[[step]]
+do = "break"
+at = "g_frame"
+on = false
+[[step]]
+do = "hang"
+[[step]]
+do = "crash_check"
+[[step]]
+do = "catch_end"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "catch_end"
+[[finally]]
+do = "close"

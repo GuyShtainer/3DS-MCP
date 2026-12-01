@@ -54,6 +54,15 @@ are `RECIPE_INVALID` with their own words, and no step name matches the online p
   `gdb_kill`: with it off the plan answers `FLAG_OFF`.
 - `crash_check` needs no catch: the runner picks the catch log or the error-screen check by the catch's state.
 
+## Evidence key
+
+The test app's `look`, `smoke` and `fail` recipes press **X** and count its `down` rows in `edges.csv`. The key is
+chosen so no tooling presses it: the screenshot macro holds the Rosalina combo, which outside an inert app must include
+Y (`config.py`), so Y is out; A and B open and close menus and tails; START is the app's exit chord and leaves the peer
+screen; ZL and ZR are not on the base pad path. X is pressed only by `n3ds_ir_health`, which no shipped recipe uses, and
+the test app acts on it only under the L+R mode chord. A new shipped recipe that counts a key must pick one of the same
+kind and keep this paragraph true.
+
 ## Held logs
 
 `mark`, `expect_log`, `pull` and `health` read logs the app may still be writing. A held step needs an earlier proof in

@@ -2,15 +2,9 @@
 
 from __future__ import annotations
 
-import dataclasses
-
 import pytest
 
-from tests.fakes.manifests import RECIPES
-from threeds_mcp.manifests.schema import parse_manifest, to_facade
-from threeds_mcp.server.facade import Manifest
-
-from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator
+from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator, shipped_manifest
 from threeds_mcp.config import ConsoleConfig, write_console_config
 from threeds_mcp.recipes.plan import plan, tool_parameters
 from threeds_mcp.recipes.schema import RecipeError, parse_recipe
@@ -135,10 +129,7 @@ def test_a_finally_just_over_300_s_is_refused(real):
 # ---------------------------------------------------------------- K7-4 A3: the shipped app.toml sizes g_build_id
 def test_a_build_step_plans_against_the_shipped_app_toml(real):
     """Without ``size`` on ``[symbol.g_build_id]`` a ``build`` step is RECIPE_MISMATCH "has no size" (plan.py)."""
-    text = (RECIPES / "testapp" / "app.toml").read_text()
-    model = parse_manifest("testapp", text, may_claim_test_app=True)
-    known = {f.name for f in dataclasses.fields(Manifest)}
-    manifest = Manifest(**{k: v for k, v in to_facade(model).items() if k in known})
+    manifest = shipped_manifest()
     symbol = next(s for s in manifest.symbols if s.name == "g_build_id")
     assert (symbol.size, symbol.type) == (64, "char[64]")
     flags = flags_of(*ALL_FLAGS, "log_read_running", *{f for spec in real.values() for f in spec.required_flags})

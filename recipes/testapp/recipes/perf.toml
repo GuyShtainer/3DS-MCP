@@ -1,0 +1,82 @@
+format = 1
+name = "perf"
+revision = 1
+title = "Timed window of 60 A presses, counted in edges.csv"
+app = "testapp"
+title_id = "000400000F3DE700"
+
+[build]
+expect = "any"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "mark"
+log = "sdmc:/3ds-mcp/testapp/edges.csv"
+[[step]]
+do = "launch"
+[[step]]
+do = "context"
+name = "test_app"
+[[step]]
+do = "build"
+[[step]]
+do = "sequence"
+timed = "w"
+steps = [{ buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }]
+[[step]]
+do = "sleep"
+timed = "w"
+seconds = 1
+[[step]]
+do = "sequence"
+timed = "w"
+steps = [{ buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }]
+[[step]]
+do = "sleep"
+timed = "w"
+seconds = 1
+[[step]]
+do = "sequence"
+timed = "w"
+steps = [{ buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }]
+[[step]]
+do = "sleep"
+timed = "w"
+seconds = 1
+[[step]]
+do = "sequence"
+timed = "w"
+steps = [{ buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }]
+[[step]]
+do = "sleep"
+timed = "w"
+seconds = 1
+[[step]]
+do = "sequence"
+timed = "w"
+steps = [{ buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }]
+[[step]]
+do = "sleep"
+timed = "w"
+seconds = 1
+[[step]]
+do = "sequence"
+timed = "w"
+steps = [{ buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }, { buttons = ["A"], ms = 100 }, { buttons = [], ms = 400 }]
+[[step]]
+do = "close"
+[[step]]
+do = "expect_log"
+log = "sdmc:/3ds-mcp/testapp/edges.csv"
+since = "mark"
+check = { csv_count = { where = { input = "A", edge = "down" }, op = "==", value = 60 } }
+[[step]]
+do = "pull"
+logs = ["sdmc:/3ds-mcp/testapp/frames.csv"]
+
+[[finally]]
+do = "close"
+[[finally]]
+do = "pull"
+logs = "all"
