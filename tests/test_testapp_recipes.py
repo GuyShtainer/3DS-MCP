@@ -192,7 +192,7 @@ def test_r14_f_refuses_the_catch_recipe_under_a_title_id_that_is_not_own(tmp_pat
     text = (FOLDER / "catch.toml").read_text()
     assert 'title_id = "000400000F3DE700"' in text and 'do = "break"' in text
     copy = tmp_path / "catch.toml"
-    made_up = "00040000" + "ABCDEF01"  # built in two parts so the public check sees no id token; not a real title's
+    made_up = "000400000ABCDE00"  # a listed fake id (tools/r14_fake_ids.txt), not a real title's
     copy.write_text(text.replace("000400000F3DE700", made_up))
     done = _r14(tmp_path, [("recipes/testapp/app.toml", RECIPES / "testapp" / "app.toml"),
                            ("recipes/testapp/recipes/catch.toml", copy)])
