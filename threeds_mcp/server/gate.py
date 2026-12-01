@@ -203,6 +203,7 @@ class GateSession:
         self.played = False  # sticky: some play of this tool reached the guard
         self.settled = False  # proven settled since the last play (menu closed / app proven running): see settle()
         self.settled_reason = ""
+        self.abort_acked = False  # the guard acknowledged the abort of this call's last play (set only by ``_stop_input``)
         self._gdb_checked = False
         self.input_arm_checked = False  # the link's input ARM step ran once in this call
         self.arm_byte: str | None = None  # "unreadable": STATUS byte 110 could not be read on a console with ARM; the play went the old way (N4)
@@ -426,6 +427,7 @@ class GateSession:
         was_played, was_settled = self.played, self.settled
         self.played = True
         self.settled = False
+        self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
         outcome = await self._gate.console.guard.play(steps)
         if not outcome.reached:
             self.played, self.settled = was_played, was_settled  # never left the process; an earlier play still counts
@@ -1122,6 +1124,7 @@ class Gate:
         name = session.spec.name
         if await self._abort_shielded():
             session.call.neutral = "guard"
+            session.abort_acked = True
             if latch_when_acknowledged:
                 await self._ensure_latched(session, f"{name} exceeded its deadline after a play")
             return
@@ -1184,7 +1187,10 @@ class Gate:
         bounded; one that cannot be written latches. The class says what may have happened:
 
         * the tool's code never ran: REFUSED ``cancelled`` (nothing was sent);
-        * latched, or input sent and not settled: UNKNOWN;
+        * latched, an effect mark out, or input sent and not settled whose abort the guard did not acknowledge: UNKNOWN;
+        * input sent and not settled, the guard acknowledged the abort (``abort_acked``), nothing latched, no mark out:
+          FAILED ``cancelled``, NO latch (Guy 2026-11-26, "no lock on cancel", item mcp-307; undoes N5 of 5422e615 and
+          changes PLAN-REVIEW-1 B3's pinned UNKNOWN unlatched into FAILED unlatched);
         * input that had settled, and nothing else under way: FAILED ``cancelled`` (the console state is known);
         * a state change sent (``mark_state_sent``) and no effect mark out: FAILED ``cancelled`` (the end state was
           proven; a marked call is UNKNOWN with the mark's reason, through ``_cancelled``'s latch);
@@ -1202,15 +1208,18 @@ class Gate:
                 await self._ensure_latched(session, f"{spec.name}: cancelled after a step ended UNKNOWN")
         if session is None or not (call.body_started or session.latched or session.effect_pending is not None or session.debugger_arm_sent):
             result = self._finish(refused(Reason.CANCELLED, "cancelled before anything was sent"), session)  # check 7's ARM sets a mark before body_started
-        elif session.latched or session.unsettled or session.effect_pending is not None:
+        elif session.latched or session.effect_pending is not None or (session.unsettled and not session.abort_acked):
             if not session.latched:
-                # every UNKNOWN latches (Guy's rule; N5): a mark with no latch written, or input sent whose abort the guard
-                # acknowledged (``_stop_input`` leaves that to a deadline only): latch now, shielded
+                # every UNKNOWN latches (Guy's rule): a mark with no latch written, or input whose abort was not acknowledged
+                # and never reached ``_stop_input``'s own latch: latch now, shielded
                 why = (f"cancelled with an effect pending: {session.effect_pending}" if session.effect_pending is not None
-                       else "cancelled after input was sent (the abort was acknowledged)")  # fmt: skip
+                       else "cancelled after input was sent (the abort was not acknowledged)")  # fmt: skip
                 with anyio.CancelScope(shield=True):
                     await self._ensure_latched(session, f"{spec.name}: {why}")
             result = self._unknown_cancel(session)
+        elif session.unsettled:
+            # input sent, the guard acknowledged the abort, nothing latched, no mark out: no lock on cancel (Guy 2026-11-26)
+            result = self._finish(failed(Reason.CANCELLED, "cancelled after input was sent; the guard acknowledged the abort"), session)
         elif session.state_sent:
             # review 3 M1: a state change went out, no mark is out, so the last send's verdict (or a proven abort path) is in
             result = self._finish(failed(Reason.CANCELLED, "cancelled after a state change; the end state was proven"), session)

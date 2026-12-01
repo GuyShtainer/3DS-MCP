@@ -73,6 +73,7 @@ from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link.streamhub import StreamHub
+from threeds_mcp.recipes.emu_tool import build_emu_tools
 from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
 from threeds_mcp.screens.audio import build_audio_tools
@@ -392,6 +393,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests)))  # K12
+    wiring.specs.extend(build_emu_tools(runs_root=lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"))  # K13: recipe tools (K7-3) not bound yet
     wiring.extras.append(lambda: _files_status(files))
     return wiring
 

@@ -1489,7 +1489,7 @@ async def test_a_cancel_inside_a_child_leaves_both_lines_and_the_parent_unknown(
     assert len(r.guard.latch_calls) == 1  # one latch for both
 
 
-async def test_a_cancel_inside_a_playing_child_stops_the_input_and_the_parent_latches(isolated_env: Any) -> None:
+async def test_a_cancel_inside_a_playing_child_stops_the_input_and_nothing_latches_when_the_abort_is_acknowledged(isolated_env: Any) -> None:
     reached = anyio.Event()
 
     async def s_press_wait(session: GateSession) -> ToolResult:
@@ -1504,9 +1504,9 @@ async def test_a_cancel_inside_a_playing_child_stops_the_input_and_the_parent_la
     r.guard.hang = anyio.Event()
     await run_cancelled(r, reached, until=lambda: r.guard.playing)
     child, parent = r.child_lines()[0], r.parent_line()
-    assert line_kind(child) == ("UNKNOWN", "cancelled") and line_kind(parent) == ("UNKNOWN", "cancelled")
-    assert r.guard.aborts >= 1  # the child's own stop; a second one by the unsettled parent is harmless
-    assert parent["latch"] and len(r.guard.latch_calls) == 1  # a recipe parent with an UNKNOWN step is always latched
+    assert line_kind(child) == ("FAILED", "cancelled") and line_kind(parent) == ("FAILED", "cancelled")
+    assert r.guard.aborts >= 1  # the child's own stop; a second one by the parent is harmless
+    assert not parent["latch"] and r.guard.latch_calls == []  # no lock on cancel (mcp-307): the abort was acknowledged
 
 
 # =====================================================================================================================

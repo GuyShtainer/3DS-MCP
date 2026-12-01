@@ -209,6 +209,8 @@ class Reason(str, Enum):
     RECORD_OPEN = "record_open"  # REFUSED: that record is still being written (no manifest.json yet)
     # MULTI-CONSOLE 2.3 (K7-3): a recipe tool with no live run to take its console from.
     CONSOLE_REQUIRED = "console_required"  # REFUSED: no recipe run is open (n3ds_recipe_next, n3ds_recipe_end); nothing sent
+    # K13: the emulator against the console.
+    EMULATOR_UNAVAILABLE = "emulator_unavailable"  # REFUSED: the headless emulator harness is not installed or not reachable
 
 
 @dataclass(frozen=True)

@@ -365,9 +365,10 @@ async def test_a_cancel_after_a_play_still_stops_input_whatever_state_sent_says(
             tg.cancel_scope.cancel()
         h.gate.lock.release()
         assert spy.calls == [("a cancel", False)] and h.rig.guard.aborts == 1
-        # unsettled input: UNKNOWN, never FAILED. (An abort the guard acknowledged does not latch at a cancel: today's rule.)
+        # unsettled input whose abort the guard acknowledged: FAILED cancelled, no latch (no lock on cancel, mcp-307)
         entry = h.rig.run.entries[-1]
-        assert entry["class"] == "UNKNOWN" and entry["reason"] == "cancelled", entry
+        assert entry["class"] == "FAILED" and entry["reason"] == "cancelled" and not entry["latch"], entry
+        assert h.rig.guard.latch_calls == []
 
 
 async def test_a_cancel_with_a_mark_and_a_played_input_stops_no_input(isolated_env: Any) -> None:
