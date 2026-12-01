@@ -1,0 +1,435 @@
+"""The batch emulator runner (KIT-K13-FOLLOW F1): the emulator half as ONE job through the toolkit's ``tools/pc/lazpy-py`` wrapper.
+
+Every step in ``SUPPORTED_DO`` is open-loop (an input goes in, nothing is read back to decide the next step), so the whole plan
+runs in two passes and the wrapper is called once:
+
+1. **Record.** ``run_emulator`` runs the plan against a ``RecordingHarness``. Each ``advance`` / ``hold`` / ``touch`` becomes frames
+   on one input timeline, each ``screens()`` a shot frame (it returns a placeholder PNG), and the calls are logged.
+2. **The job.** One wrapper call runs the timeline (``emu_batch_boot.py``), takes the shots and reads the ring and counters.
+3. **Replay.** ``run_emulator`` runs the plan again, into the real folder, against a ``ReplayHarness`` that hands back the job's
+   shots in order and answers ``read_memory`` from the job's reads. A call that differs from the recorded sequence raises
+   ``HarnessError`` and the step ends FAILED ``internal`` (never OK); a recording the replay did not use up ends the run FAIL.
+
+``harness_factory`` binding: ``batch_factory`` returns a ``BatchHarness`` (the job's configuration, no boot yet) for the hosts pc, pcn
+and auto, and a ``LazpyHarness`` for ``EMU_HOST=mac``. Whatever the wrapper reports as busy, down or an error JSON is an
+``EmulatorUnavailable`` (the launch step ends REFUSED ``emulator_unavailable``, the run UNPROVEN). ``plant=1`` in the args holds
+ZL+ZR+SELECT right after the launch, before any step.
+"""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import anyio.to_thread
+
+from threeds_mcp.recipes.backend_emu import (
+    EmuRun,
+    EmulatorUnavailable,
+    HarnessError,
+    HarnessFactory,
+    Harness,
+    LazpyHarness,
+    HOST_MAC,
+    SETTLE_FRAMES,
+    run_emulator,
+)
+from threeds_mcp.recipes.plan import Plan
+from threeds_mcp.screens.image import Pixels, encode_png
+
+EMU_HOST_ENV = "EMU_HOST"
+BOOT_SCRIPT = Path(__file__).with_name("emu_batch_boot.py")
+PLANT_CHORD = ("ZL", "ZR", "SELECT")
+PLANT_HOLD_FRAMES = 60  # how long the plant chord is held after the launch
+MAX_SHOT_FRAMES = 64  # libazahar-py's AZH_MAX_SHOTS
+MAX_FRAMES = 1_000_000
+MAX_SEED_FILES, MAX_SEED_BYTES = 16, 1 << 20
+DEFAULT_WALL_S = 900.0
+DEFAULT_BOOT_TIMEOUT_S = 600.0
+JOB_GRACE_S = 300.0
+DEFAULT_PC_WAIT_S = "600"  # LAZPY_PC_WAIT_S when the caller set none: a busy PC is REFUSED in minutes, not an hour
+TIMELINE_VERSION = 1
+_MASK = re.compile(r"[A-Z]{1,6}")
+_SECRETS = re.compile(r"(\b\d{1,3}(?:\.\d{1,3}){3}\b|\S+@\S+|\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b)")
+
+
+def _scrub(text: object, limit: int = 120) -> str:
+    """Wrapper text for a reply: an address, a user@host or a MAC never goes into a message."""
+    return _SECRETS.sub("[x]", str(text)).replace("\n", " ")[:limit]
+
+
+def _placeholder_png() -> bytes:
+    return encode_png(Pixels(1, 1, b"\x00\x00\x00"))
+
+
+# ---------------------------------------------------------------------------------------------------- the timeline
+@dataclass(frozen=True)
+class Timeline:
+    """What pass 1 recorded: the frames to run, the input rows, the shot frames and the memory ranges to read at the end."""
+
+    frames: int
+    inputs: tuple[tuple[Any, ...], ...]
+    shots: tuple[int, ...]
+    reads: tuple[tuple[int, int], ...]
+
+    def document(self) -> dict[str, Any]:
+        return {"v": TIMELINE_VERSION, "frames": self.frames, "inputs": [list(r) for r in self.inputs], "shots": list(self.shots)}
+
+
+def _covers(ranges: Sequence[tuple[int, int]], address: int, length: int) -> bool:
+    return any(a <= address and address + length <= a + n for a, n in ranges)
+
+
+class RecordingHarness:
+    """Pass 1: a ``Harness`` that runs nothing. It turns each call into frames on one timeline and logs the call."""
+
+    def __init__(self, *, plant: bool = False) -> None:
+        self.frame = 0
+        self.inputs: list[tuple[Any, ...]] = []
+        self.shot_frames: list[int] = []  # one per screens() call, in order
+        self.calls: list[tuple[Any, ...]] = []
+        self.read_ranges: list[tuple[int, int]] = []
+        self.closed = False
+        if plant:  # ruling 5: right after the launch, before the script
+            self._hold(PLANT_CHORD, PLANT_HOLD_FRAMES)
+
+    def _hold(self, buttons: Sequence[str], frames: int) -> None:
+        self.inputs.append((self.frame + 1, "b", list(buttons)))
+        self.inputs.append((self.frame + 1 + frames, "b", []))
+        self.frame += frames + SETTLE_FRAMES
+
+    def advance(self, frames: int) -> None:
+        self.calls.append(("advance", int(frames)))
+        self.frame += int(frames)
+
+    def hold(self, buttons: Sequence[str], frames: int) -> None:
+        self.calls.append(("hold", tuple(buttons), int(frames)))
+        self._hold(buttons, int(frames))
+
+    def touch(self, points: Sequence[tuple[int, int]], frames_each: int) -> None:
+        pts = tuple((int(x), int(y)) for x, y in points)
+        self.calls.append(("touch", pts, int(frames_each)))
+        for i, (x, y) in enumerate(pts):
+            self.inputs.append((self.frame + 1 + i * int(frames_each), "t", x, y))
+        self.inputs.append((self.frame + 1 + len(pts) * int(frames_each), "u"))
+        self.frame += len(pts) * int(frames_each) + SETTLE_FRAMES
+
+    def screens(self) -> Mapping[str, bytes]:
+        self.calls.append(("screens",))
+        self.shot_frames.append(max(self.frame, 1))
+        return {"top": _placeholder_png(), "bottom": _placeholder_png()}
+
+    def read_memory(self, address: int, length: int) -> bytes:
+        self.read_ranges.append((int(address), int(length)))
+        return bytes(length)  # pass 1's reads only tell the job what to read
+
+    def close(self) -> None:
+        self.closed = True
+
+    def timeline(self, prefetch: Sequence[tuple[int, int]] = ()) -> Timeline:
+        distinct = sorted(set(self.shot_frames))
+        if len(distinct) > MAX_SHOT_FRAMES:
+            raise HarnessError(f"the plan takes shots at {len(distinct)} frames; one batch holds {MAX_SHOT_FRAMES}")
+        frames = max(self.frame, 1, *distinct) if distinct else max(self.frame, 1)
+        if frames > MAX_FRAMES:
+            raise HarnessError(f"the plan runs {frames} frames; the batch limit is {MAX_FRAMES}")
+        reads = list(prefetch)
+        reads += [r for r in dict.fromkeys(self.read_ranges) if not _covers(reads, *r)]
+        return Timeline(frames, tuple(self.inputs), tuple(distinct), tuple(reads))
+
+
+class ReplayHarness:
+    """Pass 2: hands back the job's results. Every call must equal the recorded one, in order, else ``HarnessError``
+    (the step then ends FAILED ``internal``: the two passes disagreed, so nothing here can be called a pass)."""
+
+    def __init__(self, calls: Sequence[tuple[Any, ...]], shot_frames: Sequence[int], shots: Mapping[int, Mapping[str, bytes]],
+                 reads: Sequence[tuple[int, bytes | None]]) -> None:
+        self._calls, self._shot_frames, self._shots, self._reads = list(calls), list(shot_frames), shots, list(reads)
+        self.at = 0
+        self._shot_at = 0
+        self.closed = False
+
+    def _expect(self, call: tuple[Any, ...]) -> None:
+        if self.at >= len(self._calls) or self._calls[self.at] != call:
+            want = self._calls[self.at] if self.at < len(self._calls) else "no more calls"
+            raise HarnessError(f"replay differs from the recording at call {self.at}: got {call[0]}, recorded {want if isinstance(want, str) else want[0]}")
+        self.at += 1
+
+    def advance(self, frames: int) -> None:
+        self._expect(("advance", int(frames)))
+
+    def hold(self, buttons: Sequence[str], frames: int) -> None:
+        self._expect(("hold", tuple(buttons), int(frames)))
+
+    def touch(self, points: Sequence[tuple[int, int]], frames_each: int) -> None:
+        self._expect(("touch", tuple((int(x), int(y)) for x, y in points), int(frames_each)))
+
+    def screens(self) -> Mapping[str, bytes]:
+        self._expect(("screens",))
+        frame = self._shot_frames[self._shot_at]
+        self._shot_at += 1
+        if frame not in self._shots:
+            raise HarnessError(f"the job returned no shot for frame {frame}")
+        return self._shots[frame]
+
+    def read_memory(self, address: int, length: int) -> bytes:
+        for start, data in self._reads:
+            if data is not None and start <= address and address + length <= start + len(data):
+                return data[address - start : address - start + length]
+        raise HarnessError(f"the job did not read {length} bytes at {address:#x}")
+
+    def close(self) -> None:
+        self.closed = True
+
+    @property
+    def leftover(self) -> int:
+        """Recorded calls the replay never made."""
+        return len(self._calls) - self.at
+
+
+# ---------------------------------------------------------------------------------------------------- the job
+@dataclass(frozen=True)
+class JobResult:
+    shots: Mapping[int, Mapping[str, bytes]]
+    reads: tuple[tuple[int, bytes | None], ...]
+    note: str = ""
+
+
+WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
+"""``(argv, env, timeout_s)`` to ``(returncode, stdout, stderr)``; a test passes a fake wrapper process."""
+
+
+def subprocess_wrapper(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str]:
+    try:
+        done = subprocess.run(list(argv), env=dict(env), capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)  # noqa: S603
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EmulatorUnavailable(f"the wrapper did not run: {type(exc).__name__}") from exc
+    return done.returncode, done.stdout, done.stderr
+
+
+def boot_sha(boot: Path = BOOT_SCRIPT) -> str:
+    """The sha256 the wrapper's native route compares with ``STAMP.native.boot_sha`` (see ``native_problem`` in lazpy-py)."""
+    return hashlib.sha256(Path(boot).read_bytes()).hexdigest()
+
+
+def clean_seed(files: Mapping[str, bytes]) -> dict[str, bytes]:
+    """The seed's file map checked: relative POSIX names, no ``..``, bytes only, a few small files."""
+    if len(files) > MAX_SEED_FILES:
+        raise EmulatorUnavailable(f"the SD seed holds {len(files)} files; the limit is {MAX_SEED_FILES}")
+    out: dict[str, bytes] = {}
+    for name, data in files.items():
+        path = PurePosixPath(name)
+        if not isinstance(name, str) or not name or "\\" in name or path.is_absolute() or ".." in path.parts or "\0" in name:
+            raise EmulatorUnavailable(f"the SD seed name {_scrub(name, 40)!r} is not a plain relative path")
+        if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_SEED_BYTES:
+            raise EmulatorUnavailable(f"the SD seed file {_scrub(name, 40)!r} is not bytes of at most {MAX_SEED_BYTES}")
+        out[str(path)] = bytes(data)
+    return out
+
+
+def write_seed(sdmc: Path, files: Mapping[str, bytes]) -> None:
+    for name, data in clean_seed(files).items():
+        target = sdmc / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]]) -> JobResult:
+    """The wrapper's last JSON line as a ``JobResult``; anything that is not a clean run is ``EmulatorUnavailable``."""
+    line = next((ln for ln in reversed(stdout.splitlines()) if ln.lstrip().startswith("{")), None)
+    if line is None:
+        raise EmulatorUnavailable(f"the wrapper printed no result (rc {rc})")
+    try:
+        doc = json.loads(line)
+    except ValueError as exc:
+        raise EmulatorUnavailable(f"the wrapper's result is not JSON (rc {rc})") from exc
+    if not isinstance(doc, dict):
+        raise EmulatorUnavailable(f"the wrapper's result is not an object (rc {rc})")
+    if doc.get("busy"):
+        raise EmulatorUnavailable(f"the emulator host is busy: {_scrub(doc['busy'])}")
+    if rc != 0 or doc.get("stopped_by") == "error" or doc.get("error"):
+        raise EmulatorUnavailable(f"the emulator job failed (rc {rc}): {_scrub(doc.get('error') or doc.get('stopped_by') or 'no reason')}")
+    try:
+        shots = {int(f): {k: base64.b64decode(v[k], validate=True) for k in ("top", "bottom")} for f, v in (doc.get("shots") or {}).items()}
+        got = doc.get("reads")
+        data = [(a, bytes.fromhex(h) if isinstance(h, str) else None) for (a, _n), h in zip(reads, got or [None] * len(reads), strict=True)]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise EmulatorUnavailable(f"the wrapper's result is malformed: {type(exc).__name__}") from exc
+    return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""))
+
+
+@dataclass
+class BatchHarness:
+    """What ``batch_factory`` returns for the PC hosts: the job's configuration. Nothing is booted here. ``run_emulator_batch`` takes
+    it, records the plan, runs ``run_job`` once and replays. Used as a plain ``Harness`` it refuses, so a caller that does not know
+    the batch path can never get a silent no-op."""
+
+    app: Path
+    workdir: Path
+    wrapper: Path
+    host: str  # the EMU_HOST value the wrapper gets: auto, pc or pcn
+    plant: bool = False
+    seed: Mapping[str, bytes] = field(default_factory=dict)
+    environ: Mapping[str, str] = field(default_factory=dict)
+    boot: Path = BOOT_SCRIPT
+    wall_s: float = DEFAULT_WALL_S
+    boot_timeout_s: float = DEFAULT_BOOT_TIMEOUT_S
+    run_wrapper: WrapperRun = subprocess_wrapper
+
+    def argv(self, timeline: Timeline) -> list[str]:
+        args = [str(self.wrapper), "-I", str(self.boot), "--app", str(self.app), "--workdir", str(self.workdir), "--wall", repr(self.wall_s),
+                "--cap", str(timeline.frames), "--boot-timeout", repr(self.boot_timeout_s), "--options", str(self.workdir / "timeline.json")]
+        for address, length in timeline.reads:
+            args += ["--read", f"{address:#x}:{length}"]
+        return args
+
+    def env(self) -> dict[str, str]:
+        env = dict(self.environ)
+        env[EMU_HOST_ENV] = self.host
+        if self.host == "auto":
+            env.setdefault("EMU_HOST_OK", "1")
+        env.setdefault("LAZPY_PC_WAIT_S", DEFAULT_PC_WAIT_S)
+        return env
+
+    def run_job(self, timeline: Timeline) -> JobResult:
+        self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_seed(self.workdir / "sys" / "Azahar" / "sdmc", self.seed)
+        (self.workdir / "timeline.json").write_text(json.dumps(timeline.document()), encoding="utf-8")
+        rc, out, _err = self.run_wrapper(self.argv(timeline), self.env(), self.wall_s + self.boot_timeout_s + JOB_GRACE_S)
+        return parse_job(out, rc, timeline.reads)
+
+    def _refuse(self, *_a: Any) -> Any:
+        raise HarnessError("a BatchHarness runs through run_emulator_batch, not step by step")
+
+    advance = hold = touch = screens = read_memory = _refuse
+
+    def close(self) -> None:
+        """Nothing is open: the job ended when the wrapper returned."""
+
+
+# ---------------------------------------------------------------------------------------------------- the factory
+def _find_wrapper(environ: Mapping[str, str]) -> Path | None:
+    named = environ.get("LAZPY_PY")
+    if named:
+        return Path(named)
+    for parent in Path(__file__).resolve().parents:  # the toolkit root holds tools/pc/lazpy-py
+        if (parent / "tools" / "pc" / "lazpy-py").is_file():
+            return parent / "tools" / "pc" / "lazpy-py"
+    return None
+
+
+SeedSource = Mapping[str, bytes] | Callable[[str, Mapping[str, str]], Mapping[str, bytes]] | None
+
+
+def batch_factory(
+    *,
+    app: Callable[[str], Path | None],
+    workdir: Callable[[], Path],
+    environ: Mapping[str, str] | None = None,
+    seed_files: SeedSource = None,
+    wrapper: Path | None = None,
+    run_wrapper: WrapperRun = subprocess_wrapper,
+    wall_s: float = DEFAULT_WALL_S,
+) -> HarnessFactory:
+    """The ``harness_factory`` of ``build_emu_tools``. ``app(recipe)`` names the test app's build for the emulator (None = none),
+    ``workdir()`` the folder jobs get their own sub-folders in. ``seed_files`` is a map (or a function of recipe and args) of files put
+    into the job's SD seed before the boot (F2 fills it). Raises ``EmulatorUnavailable``, never a library error."""
+    import os  # noqa: PLC0415
+
+    env_in = os.environ if environ is None else environ
+
+    def factory(host: str, recipe: str, args: Mapping[str, str]) -> Harness:
+        build = app(recipe)
+        if build is None or not Path(build).is_file():
+            raise EmulatorUnavailable("no test app build is known for the emulator")
+        seed = seed_files(recipe, args) if callable(seed_files) else dict(seed_files or {})
+        folder = Path(workdir()) / f"job-{time.time_ns()}"
+        plant = str(args.get("plant", "")).strip() == "1"
+        if host == HOST_MAC:  # EMU_HOST=mac, by hand: libazahar-py in this process, step by step
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            seed_dir = folder / "seed"
+            write_seed(seed_dir, seed)
+            return LazpyHarness(Path(build), folder, sd_seed=seed_dir if seed else None)
+        wrap = wrapper or _find_wrapper(env_in)
+        if wrap is None or not Path(wrap).is_file():
+            raise EmulatorUnavailable("the toolkit's lazpy-py wrapper was not found")
+        value = (env_in.get(EMU_HOST_ENV) or "auto").strip().lower()
+        return BatchHarness(Path(build), folder, Path(wrap), value if value in ("auto", "pc", "pcn") else "auto", plant, clean_seed(seed),
+                            {k: v for k, v in env_in.items() if isinstance(v, str)}, wall_s=wall_s, run_wrapper=run_wrapper)
+
+    return factory
+
+
+# ---------------------------------------------------------------------------------------------------- the run
+async def run_emulator_batch(
+    plan: Plan,
+    folder: Path,
+    open_harness: Callable[[], Harness],
+    *,
+    run_id: str,
+    build_id: str = "",
+    max_run_s: float | None = None,
+    before_close: Callable[[Harness | None], None] | None = None,
+    prefetch: Sequence[tuple[int, int]] = (),
+) -> EmuRun:
+    """``run_emulator``'s two-pass twin for a ``BatchHarness`` (see the module doc). ``prefetch`` lists guest ranges the job reads at
+    the end besides those pass 1 asked for (the ring and counters: their size depends on a value read first). ``before_close`` is
+    called in BOTH passes (the first only finds what to read), so it must be safe to call twice."""
+    state: dict[str, Any] = {"config": None, "rec": None}
+
+    def record_open() -> Harness:
+        if state["rec"] is not None:
+            raise EmulatorUnavailable("a second launch is not supported by the batch runner")
+        config = open_harness()
+        if not isinstance(config, BatchHarness):
+            raise EmulatorUnavailable("the batch runner was given a harness that is not a BatchHarness")
+        state["config"], state["rec"] = config, RecordingHarness(plant=config.plant)
+        return state["rec"]
+
+    scratch = Path(tempfile.mkdtemp(prefix="emu-pass1-"))
+    try:
+        await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    config: BatchHarness | None = state["config"]
+    rec: RecordingHarness | None = state["rec"]
+    replay: ReplayHarness | None = None
+    why = ""
+    if config is not None and rec is not None:
+        try:
+            timeline = rec.timeline(prefetch)
+            job = await anyio.to_thread.run_sync(config.run_job, timeline)
+            replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads)
+        except (EmulatorUnavailable, HarnessError) as exc:
+            why = str(exc)
+        except OSError as exc:
+            why = f"the job could not be set up: {type(exc).__name__}"
+    elif config is None:
+        why = "the app was never launched"
+
+    def replay_open() -> Harness:
+        if replay is None:
+            raise EmulatorUnavailable(why or "the emulator job did not run")
+        return replay
+
+    done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close)
+    if replay is not None and replay.leftover:
+        return dataclasses.replace(done, verdict="FAIL", reason=f"internal: the replay made {replay.leftover} fewer call(s) than the recording")
+    return done
+
+
+__all__ = [
+    "BOOT_SCRIPT", "BatchHarness", "JobResult", "PLANT_CHORD", "PLANT_HOLD_FRAMES", "RecordingHarness", "ReplayHarness", "Timeline",
+    "batch_factory", "boot_sha", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
+]

@@ -46,6 +46,12 @@ class RingReadError(Exception):
     """The emulator's ring could not be read as a ring (the text says why)."""
 
 
+def ring_prefetch(where: RingWhere) -> tuple[tuple[int, int], ...]:
+    """The guest ranges ``read_emulator_ring`` may read, as ``(address, length)``: the counters up to the capacity word and the ring at
+    its largest capacity (the real one is read first, so a batch job must fetch the largest and serve the smaller read from it)."""
+    return ((where.counters, COUNTERS_RING_CAP + 4), (where.ring, CAP_MAX * FRAME_ENTRY_BYTES))
+
+
 def read_emulator_ring(read: ReadMemory, where: RingWhere) -> RingDump:
     """Read the emulator's ring through ``read`` and decode it with K9c's ``parse_ring_dump``. ``ring_head`` comes from the counters
     block and must equal ``ring_total`` mod the capacity (else the counters and the ring disagree)."""

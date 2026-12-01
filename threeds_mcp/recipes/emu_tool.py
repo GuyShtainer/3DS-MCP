@@ -38,6 +38,7 @@ from threeds_mcp.recipes.backend_emu import (
 )
 from threeds_mcp.appprobe.abi import ProbeDecodeError
 from threeds_mcp.appprobe.ring import RingDump, RingMismatch
+from threeds_mcp.recipes.backend_emu_batch import BatchHarness, run_emulator_batch
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.recipes.ring_compare import (
     RingReadError,
@@ -45,6 +46,7 @@ from threeds_mcp.recipes.ring_compare import (
     compare_rings,
     read_emulator_ring,
     ring_differences,
+    ring_prefetch,
 )
 from threeds_mcp.run.diff import diff_runs
 from threeds_mcp.run.results import _SHOT_FILE, ResultsError, read_results
@@ -306,6 +308,7 @@ def build_emu_tools(
         emu_ring: list[Any] = []  # the emulator's ring or the text of why it was not read, filled before the instance closes
 
         def read_ring(harness: Harness | None) -> None:
+            emu_ring.clear()  # the batch runner calls this in both of its passes: the last call is the answer
             where = ring_where() if ring_where is not None else None
             if where is None or hardware_ring is None:
                 emu_ring.append("no ring locator is bound for this build")
@@ -317,8 +320,14 @@ def build_emu_tools(
                 except Exception as exc:  # noqa: BLE001 - any read error is "not read" (S2): the library's errors are not RuntimeErrors
                     emu_ring.append(f"the emulator's ring was not read: {type(exc).__name__}: {str(exc)[:120]}")
 
-        result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
-                                    before_close=read_ring)
+        batch = bool(used) and isinstance(used[0], BatchHarness)  # the factory's PC job: two passes and one wrapper call
+        if batch:
+            where = ring_where() if ring_where is not None else None
+            result = await run_emulator_batch(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
+                                              before_close=read_ring, prefetch=ring_prefetch(where) if where is not None else ())
+        else:
+            result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
+                                        before_close=read_ring)
         shot_steps = hardware.data.get("shot_steps")
         shown_run, dropped_shots = hw_run, []
         align = f"align-{stamp}"
