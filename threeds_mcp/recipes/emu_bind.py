@@ -18,15 +18,17 @@ build has no ring).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import anyio
 
+from threeds_mcp.appprobe.request import RING_MAX_LAST
 from threeds_mcp.appprobe.ring import FrameEntry, RingDump
 from threeds_mcp.recipes import emu_seed
 from threeds_mcp.recipes.backend_emu import HarnessFactory
@@ -36,13 +38,14 @@ from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.recipes.ring_compare import RingWhere
 from threeds_mcp.recipes.runner import RunnerRefused
 from threeds_mcp.recipes.session import RecipeServices, end_recipe, new_watch, start_recipe
-from threeds_mcp.recipes.tools import _load, _plan_of
+from threeds_mcp.recipes.tools import STORE_REASONS, load_recipe, plan_of
 from threeds_mcp.run.transcript import RecordError, RunRefused
-from threeds_mcp.server.gate import GateSession
+from threeds_mcp.server.gate import GateSession, StepTag
 from threeds_mcp.server.results import Reason, Refused, ResultClass, ToolResult, failed, ok, refused
 
 BUILD_ENV = "MCP_EMU_BUILD"
-SHOT_SCREENSHOT_DO = "screenshot"
+SHOT_DO = frozenset({"screenshot", "wait_change", "expect_screen", "hang"})  # the steps that can write a shot into the run folder
+RING_TOOL = "n3ds_probe_ring"
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,14 @@ class EmuBuild:
 
     app: Path
     where: RingWhere | None
+    sha: str = ""  # N-4: the app's content when the build was read ("" when the file is not readable)
+
+
+def app_sha(app: Path) -> str:
+    try:
+        return hashlib.sha256(app.read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 def read_build(environ: Mapping[str, str]) -> EmuBuild | None:
@@ -64,7 +75,7 @@ def read_build(environ: Mapping[str, str]) -> EmuBuild | None:
         where = RingWhere(int(str(doc["ring"]), 0), int(str(doc["counters"]), 0)) if "ring" in doc and "counters" in doc else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return EmuBuild(app, where)
+    return EmuBuild(app, where, app_sha(app))
 
 
 def read_console_ring(folder: Path) -> RingDump | None:
@@ -77,6 +88,22 @@ def read_console_ring(folder: Path) -> RingDump | None:
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return RingDump("frames", len(entries), 0, 0, max(len(entries), 1), 0, 0, 0, 0, 0, 0, entries)
+
+
+def shots_of(records: Sequence[Any], new_files: set[str]) -> dict[str, str]:
+    """Shot file name to the id of the step that wrote it (S4). A step names its own files in ``data["paths"]``; a new file no step
+    named is the last shot-writing step's (a ``hang`` or a ``wait_change`` that saved without saying so)."""
+    out: dict[str, str] = {}
+    for rec in records:
+        paths = rec.data.get("paths") if isinstance(rec.data, Mapping) else None
+        if isinstance(paths, Mapping):
+            for value in paths.values():
+                out[Path(str(value)).name] = rec.id
+    writers = [r.id for r in records if r.do in SHOT_DO]
+    for name in sorted(new_files - out.keys()):
+        if writers:
+            out[name] = writers[-1]
+    return {name: out[name] for name in sorted(out)}
 
 
 class EmuBinding:
@@ -101,7 +128,7 @@ class EmuBinding:
             return HIDDEN.resolve(recipe, inputs)
         svc = self._services()
         try:
-            return _plan_of(svc, _load(svc, recipe), inputs)
+            return plan_of(svc, load_recipe(svc, recipe), inputs)
         except Refused as exc:
             return refused(exc.reason, exc.text)
 
@@ -112,8 +139,8 @@ class EmuBinding:
         watch = new_watch(svc.gate)
         opened = False
         try:
-            loaded = _load(svc, recipe)
-            plan = _plan_of(svc, loaded, inputs)
+            loaded = load_recipe(svc, recipe)
+            plan = plan_of(svc, loaded, inputs)
             pin = svc.gate.console_id
             for item in plan.recipe.all_steps:
                 if item.console is not None and item.console != pin:
@@ -129,7 +156,7 @@ class EmuBinding:
         except RunnerRefused as exc:
             return failed(Reason.INTERNAL, exc.text) if exc.reason is Reason.INTERNAL else refused(exc.reason, exc.text)
         except RunRefused as exc:
-            return refused(Reason.BUSY, exc.text)
+            return refused(STORE_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
         finally:
@@ -137,19 +164,19 @@ class EmuBinding:
                 watch.disarm()
         shot_steps: dict[str, str] = {}
         stopped: ToolResult | None = None
+        ring_note = ""
         try:
             while runner.stop is None and runner.cursor < runner.plan.segments:
                 before = {p.name for p in runner.folder.glob("shot-*.png")}
                 outcome = await runner.next(session)
-                shots_step = [r.id for r in outcome.records if r.do == SHOT_SCREENSHOT_DO]
-                for name in sorted({p.name for p in runner.folder.glob("shot-*.png")} - before):
-                    if shots_step:
-                        shot_steps[name] = shots_step[-1]
+                shot_steps.update(shots_of(outcome.records, {p.name for p in runner.folder.glob("shot-*.png")} - before))
                 if outcome.cls is not ResultClass.OK:  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
                     stopped = ToolResult(outcome.cls, outcome.reason or Reason.INTERNAL, outcome.text, {})
                     break
                 if outcome.done:
                     break
+            if stopped is None:
+                stopped, ring_note = await self._capture_ring(svc, session, runner, plan)
         finally:
             with anyio.CancelScope(shield=True):
                 end = await end_recipe(svc, runner, in_flight=lambda: 0)
@@ -158,7 +185,27 @@ class EmuBinding:
         folder = Path(runner.folder)
         if folder.parent != Path(self._runs_root()):
             return failed(Reason.INTERNAL, "the console run's folder is not under the runs folder the comparison reads")
-        return ok(f"the recipe ran on the console: {end.verdict}", run=folder.name, shot_steps=shot_steps, console_verdict=str(end.verdict))
+        return ok(f"the recipe ran on the console: {end.verdict}", run=folder.name, shot_steps=shot_steps, console_verdict=str(end.verdict),
+                  ring_note=ring_note)
+
+    async def _capture_ring(self, svc: RecipeServices, session: GateSession, runner: Any, plan: Plan) -> tuple[ToolResult | None, str]:
+        """F1: the console's frame ring, read through ``n3ds_probe_ring`` (the gate's own step path) while the run is still open, so the
+        probe service saves it as ``probe/frames.jsonl`` in the run folder. A REFUSED or FAILED read only leaves the ring out (the reply
+        says why); an UNKNOWN or a transcript failure is the run's own end and keeps its latch."""
+        spec = {s.name: s for s in svc.registry.active()}.get(RING_TOOL)
+        if spec is None:
+            return None, f"{RING_TOOL} is not registered: the console's ring was not read"
+        tag = StepTag(runner.run_id, len(plan.steps), "emu-ring", 0, False, False)
+        try:
+            got = await svc.gate.run_step(session, spec, {"app": plan.manifest_name, "kind": "frames", "last": RING_MAX_LAST}, tag=tag)
+        except RuntimeError as exc:
+            return None, f"the console's ring was not read: {exc}"
+        res = got.result
+        if got.record_failed or res.cls is ResultClass.UNKNOWN:
+            return ToolResult(ResultClass.UNKNOWN, res.reason or Reason.INTERNAL, res.text or "the ring read's transcript line could not be written", {}), ""
+        if res.cls is not ResultClass.OK:
+            return None, f"the console's ring was not read: {res.cls.name} {res.reason.value if res.reason else ''} {res.text[:120]}".strip()
+        return None, ""
 
     # ---- the emulator build
     def _app(self, recipe: str) -> Path | None:  # noqa: ARG002 - one build for every recipe
@@ -166,7 +213,10 @@ class EmuBinding:
         return None if self._pinned is None else self._pinned.app
 
     def ring_where(self) -> RingWhere | None:
-        return None if self._pinned is None else self._pinned.where
+        pinned = self._pinned
+        if pinned is None or (pinned.sha and app_sha(pinned.app) != pinned.sha):  # N-4: the app was rebuilt since: its ring address is stale
+            return None
+        return pinned.where
 
     def harness_factory(self, environ: Mapping[str, str] | None = None, **kw: Any) -> HarnessFactory:
         def seed(recipe: str, args: Mapping[str, str]) -> Mapping[str, bytes]:

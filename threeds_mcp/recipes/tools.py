@@ -39,7 +39,7 @@ NOTE_CAP = 200
 NEXT_SLACK_S = 5.0
 
 # The store's own refusals, as ``run/tools.py`` maps them.
-_STORE_REASONS = {"run_open": Reason.BUSY, "run_owned": Reason.LOCK_HELD, "recipe_owned": Reason.BUSY, "latched": Reason.LATCH_SET,
+STORE_REASONS = {"run_open": Reason.BUSY, "run_owned": Reason.LOCK_HELD, "recipe_owned": Reason.BUSY, "latched": Reason.LATCH_SET,
                   "latched_earlier": Reason.LATCH_SET, "in_flight": Reason.BUSY, "broken": Reason.INTERNAL}  # fmt: skip
 
 CHECK_REASONS = frozenset({Reason.RECIPE_INVALID, Reason.RECIPE_MISMATCH, Reason.RECIPE_HIDDEN, Reason.FLAG_OFF, Reason.BAD_ARGUMENT})
@@ -62,7 +62,7 @@ def _recipe_refusal(error: RecipeError) -> Refused:
     return Refused(reason_for(error), error.text)
 
 
-def _plan_of(services: RecipeServices, loaded: LoadedRecipe, inputs: Mapping[str, str] | None) -> Plan:
+def plan_of(services: RecipeServices, loaded: LoadedRecipe, inputs: Mapping[str, str] | None) -> Plan:
     """PLAN 4.11 steps 2-4 against the accepted manifest and the tools registered now. Raises ``Refused``."""
     console, registry = services.console, services.registry
     manifest = console.manifests.get(loaded.recipe.app)
@@ -77,7 +77,7 @@ def _plan_of(services: RecipeServices, loaded: LoadedRecipe, inputs: Mapping[str
         raise _recipe_refusal(exc) from exc
 
 
-def _load(services: RecipeServices, recipe: str) -> LoadedRecipe:
+def load_recipe(services: RecipeServices, recipe: str) -> LoadedRecipe:
     app, name = _split(recipe)
     try:
         return services.loader().find(app, name)
@@ -152,8 +152,8 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
                      "title": e.title, "revision": e.revision} for e in entries]  # fmt: skip
             return ok(f"{len(rows)} recipe file(s) seen", recipes=rows)
         try:
-            loaded = _load(svc, recipe)
-            plan = _plan_of(svc, loaded, inputs)
+            loaded = load_recipe(svc, recipe)
+            plan = plan_of(svc, loaded, inputs)
         except Refused as exc:
             return refused(exc.reason, exc.text)
         return ok(f"{loaded.app}/{loaded.name} plans: {len(plan.steps)} step(s), lease {_minutes(plan.lease_required_s)} min", **_plan_data(plan, loaded))
@@ -168,8 +168,8 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
         try:
             if runner_now() is not None:
                 return refused(Reason.BUSY, "a recipe run is open; n3ds_recipe_end closes it")
-            loaded = _load(svc, recipe)
-            plan = _plan_of(svc, loaded, inputs)
+            loaded = load_recipe(svc, recipe)
+            plan = plan_of(svc, loaded, inputs)
             pin = svc.gate.console_id
             if console is not None and console != pin:
                 return refused(Reason.BAD_ARGUMENT, f"console {console!r} is not a console this server drives")
@@ -195,7 +195,7 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
                     return failed(Reason.INTERNAL, exc.text)
                 return refused(exc.reason, exc.text)
             except RunRefused as exc:
-                return refused(_STORE_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
+                return refused(STORE_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
             except RecordError as exc:
                 return failed(Reason.INTERNAL, str(exc))
             live[:] = [runner]
