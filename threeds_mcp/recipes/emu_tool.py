@@ -209,7 +209,7 @@ def align_console_run(root: Path, hw_run: str, shot_steps: Mapping[str, str], sk
     return name, dropped
 
 
-def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run: str, emu: Any) -> dict[str, Any]:
+def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run: str, emu: Any, plant: bool = False) -> dict[str, Any]:
     """The ring compare's part of the reply: the per-slot counts, or why there is none (never a pass without it)."""
     if isinstance(emu, str):
         return {"state": "not compared", "why": emu}
@@ -219,7 +219,7 @@ def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run:
         return {"state": "not compared", "why": f"the console ring was not read: {str(exc)[:120]}"}
     if hw is None:
         return {"state": "not compared", "why": "the console run left no frame ring"}
-    return compare_rings(hw, emu)
+    return compare_rings(hw, emu, plant=plant)
 
 
 def _count(differences: Mapping[str, Any]) -> int:
@@ -320,8 +320,8 @@ def build_emu_tools(
                 except Exception as exc:  # noqa: BLE001 - any read error is "not read" (S2): the library's errors are not RuntimeErrors
                     emu_ring.append(f"the emulator's ring was not read: {type(exc).__name__}: {str(exc)[:120]}")
 
-        batch = bool(used) and isinstance(used[0], BatchHarness)  # the factory's PC job: two passes and one wrapper call
-        if batch:
+        job = used[0] if used and isinstance(used[0], BatchHarness) else None  # the factory's PC job: two passes and one wrapper call
+        if job is not None:
             where = ring_where() if ring_where is not None else None
             result = await run_emulator_batch(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
                                               before_close=read_ring, prefetch=ring_prefetch(where) if where is not None else ())
@@ -345,7 +345,13 @@ def build_emu_tools(
             return diff
         sorted_ = sort_diff(diff.data, result.skipped)
         sorted_["skipped_on_emulator"] += [{"step": d["step"], "shot": d["shot"], "why": d["why"]} for d in dropped_shots]
-        ring = _ring_report(hardware_ring, hw_run, emu_ring[0] if emu_ring else "the emulator run did not reach its end")
+        plant = args.get("plant", "").strip() == "1"
+        ring = _ring_report(hardware_ring, hw_run, emu_ring[0] if emu_ring else "the emulator run did not reach its end", plant)
+        if plant and ring_where is not None and hardware_ring is not None:  # S4 + S5: the plant is proven by its constant slot 0 delta
+            if not ring.get("plant_frames_seen"):
+                return refused(Reason.EMULATOR_UNAVAILABLE, "the plant was not seen: no ring frame differs in slot 0 by the plant's constant")
+            if next((s for s in ring["slots"] if s["slot"] == 0), {}).get("frames_differing"):
+                return failed(Reason.INTERNAL, "slot 0 differs on frames other than by the plant's constant: a real held-input mismatch", ring_compare=ring)
         if ring.get("state") == "compared":
             sorted_["differences"]["ring"] = ring_differences(ring)
         found = _count(sorted_["differences"])
@@ -354,7 +360,8 @@ def build_emu_tools(
             f"{len(sorted_['timing_not_judged'])} counter(s) not judged on the emulator; "
             f"{len(result.skipped)} step(s) skipped on the emulator (the emulator run is {result.verdict}); ring compare {ring['state']}"
         )
-        return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, tag=EMULATOR_TAG, ring_compare=ring, **sorted_)
+        return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, emulator_reason=result.reason,
+                  emulator_host=(job.ran_host if job is not None and job.ran_host else host), tag=EMULATOR_TAG, ring_compare=ring, **sorted_)
 
     return [ToolSpec("n3ds_emu_vs_hw", n3ds_emu_vs_hw, Kind.CONSOLE, n3ds_emu_vs_hw.__doc__ or "", ToolBudget(2 * RECIPE_RUN_MAX_S + 120.0, 0.0),  # two runs; lease 0: the console half checks its own lease at each step (K7-3)
                      read_only=False, reasons=frozenset({Reason.EMULATOR_UNAVAILABLE, Reason.MAC_BUSY, Reason.RECIPE_HIDDEN}))]

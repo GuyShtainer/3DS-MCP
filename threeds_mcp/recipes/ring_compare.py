@@ -10,6 +10,7 @@ A GPU-made slot (``gpu_mask``) and the screen slots 4 and 5 are "GPU output, not
 from __future__ import annotations
 
 import struct
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +29,10 @@ APP_SLOTS = 4
 NAMED_DIFFS = 5
 COUNTERS_RING_HEAD, COUNTERS_RING_TOTAL, COUNTERS_RING_CAP = 0x510, 0x514, 0x520
 CAP_MIN, CAP_MAX = 256, 4096  # ABI.md:390: the ring's capacity is a power of two in this range
+PLANT_MASK = 0xA5A5A5A5  # testapp ``mcp_kit_slot0``: the plant XORs slot 0's scripted input with this
+PLANT_DELTA = zlib.crc32(struct.pack("<I", PLANT_MASK)) ^ zlib.crc32(struct.pack("<I", 0))
+"""Slot 0 holds ``crc32`` of the 4 input bytes. CRC-32 is affine, so whatever the input, ``crc(x) ^ crc(x ^ PLANT_MASK)`` is this constant:
+a frame where console and emulator differ by exactly it shows the plant, and any other slot 0 difference is a real mismatch."""
 GPU_NOTE = "GPU output, not compared"
 TIMING_NOTE = "timing, not judged on the emulator"
 
@@ -86,12 +91,13 @@ def _by_script(dump: RingDump) -> tuple[dict[int, FrameEntry], int]:
     return found, repeated
 
 
-def compare_rings(hw: RingDump, emu: RingDump) -> dict[str, Any]:
+def compare_rings(hw: RingDump, emu: RingDump, *, plant: bool = False) -> dict[str, Any]:
     """Line the two rings up by script frame index and count per app slot. Never reads a tick.
 
     Both sides must hold script frames and share at least one index, else the state is ``not compared`` with the reason (a pass
     needs frames that were compared). Per slot: a frame where neither side wrote the slot is "not written", never equal; a slot
-    nobody wrote is ``compared: False``; one side writing it and the other not is a difference."""
+    nobody wrote is ``compared: False``; one side writing it and the other not is a difference. With ``plant`` slot 0 frames that differ
+    by exactly ``PLANT_DELTA`` are counted as ``plant_frames_seen`` (the plant, found) and are not differences."""
     (a, rep_a), (b, rep_b) = _by_script(hw), _by_script(emu)
     base: dict[str, Any] = {
         "frames_console": len(a), "frames_emulator": len(b), "dropped_console": hw.dropped, "dropped_emulator": emu.dropped,
@@ -105,7 +111,7 @@ def compare_rings(hw: RingDump, emu: RingDump) -> dict[str, Any]:
     slots: list[dict[str, Any]] = []
     for slot in range(APP_SLOTS):
         bit = 1 << slot
-        equal, differing, one_side, unwritten = 0, [], 0, 0
+        equal, differing, one_side, unwritten, planted = 0, [], 0, 0, 0
         if any(e.gpu_mask & bit for e in (*a.values(), *b.values())):
             slots.append({"slot": slot, "compared": False, "note": GPU_NOTE})
             continue
@@ -119,15 +125,20 @@ def compare_rings(hw: RingDump, emu: RingDump) -> dict[str, Any]:
                 unwritten += 1
             elif wa and wb and ea.hashes[slot] == eb.hashes[slot]:
                 equal += 1
+            elif plant and slot == 0 and wa and wb and ea.hashes[0] ^ eb.hashes[0] == PLANT_DELTA:
+                planted += 1
             else:
                 differing.append(index)
-        if not equal and not differing:
+        if not equal and not differing and not planted:
             slots.append({"slot": slot, "compared": False, "note": "not written by the app", "frames_not_written": unwritten})
             continue
         slots.append({
             "slot": slot, "compared": True, "frames_equal": equal, "frames_differing": len(differing),
             "first_differing": differing[:NAMED_DIFFS], "frames_one_side_only": one_side, "frames_not_written": unwritten,
+            **({"plant_frames_seen": planted} if plant and slot == 0 else {}),
         })
+    if plant:
+        base["plant_frames_seen"] = next((s.get("plant_frames_seen", 0) for s in slots if s["slot"] == 0), 0)
     return {"state": "compared", "slots": slots, "screen_slots": {"slots": [4, 5], "note": GPU_NOTE}, "timing": TIMING_NOTE, **base}
 
 

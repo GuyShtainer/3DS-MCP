@@ -27,10 +27,15 @@ def hw_dump(entries: list[bytes]) -> RingDump:
     return parse_ring_dump(head + body, "frames")
 
 
-def frames(n: int, *, offset: int = 0, plant_from: int | None = None, gpu: int = 0) -> list[bytes]:
+def slot0_hash(held: int, planted: bool = False) -> int:
+    """What the test app hashes into slot 0: crc32 of its 4 input bytes, the plant XORed with 0xA5A5A5A5 (``mcp_kit_slot0``)."""
+    return zlib.crc32(struct.pack("<I", held ^ (0xA5A5A5A5 if planted else 0)))
+
+
+def frames(n: int, *, offset: int = 0, plant_from: int | None = None, gpu: int = 0, bad_held_at: int | None = None) -> list[bytes]:
     out = []
     for i in range(n):
-        slot0 = (i * 7 + 1) ^ (0xA5A5 if plant_from is not None and i >= plant_from else 0)
+        slot0 = slot0_hash(i * 7 + 1 + (1 if i == bad_held_at else 0), plant_from is not None and i >= plant_from)
         out.append(entry(i + 1 + offset, i, (slot0, 5, 6, 7, 0, 0), gpu_mask=gpu))
     return out
 
@@ -71,12 +76,34 @@ async def test_the_plant_is_found_at_the_right_script_frame(tmp_path):
     fn, harness = ring_tool(tmp_path, frames(40, plant_from=25), frames(40))
     res = await fn(None, "mini", emu_only={"plant": "1"})
     assert res.cls is ResultClass.OK, res.text
-    slot0, slot1 = res.data["ring_compare"]["slots"][0], res.data["ring_compare"]["slots"][1]
-    assert slot0["frames_differing"] == 15 and slot0["first_differing"] == [25, 26, 27, 28, 29] and slot0["frames_equal"] == 25
+    ring = res.data["ring_compare"]
+    slot0, slot1 = ring["slots"][0], ring["slots"][1]
+    assert slot0["plant_frames_seen"] == 15 and ring["plant_frames_seen"] == 15  # S5 b: the constant delta, on the 15 planted frames
+    assert slot0["frames_differing"] == 0 and slot0["frames_equal"] == 25  # the plant is not a held mismatch
     assert slot1["frames_differing"] == 0 and slot1["frames_equal"] == 40
-    assert res.data["differences"]["ring"] == [{"slot": 0, "frames_differing": 15, "first_differing": [25, 26, 27, 28, 29], "frames_one_side_only": 0}]
-    assert res.data["ring_compare"]["state"] == "compared" and "not judged" in res.data["ring_compare"]["timing"]
+    assert res.data["differences"]["ring"] == []
+    assert ring["state"] == "compared" and "not judged" in ring["timing"]
     assert harness.closed and harness.reads  # read before the instance closed
+
+
+async def test_a_plant_no_ring_frame_shows_is_not_ok(tmp_path):  # S4: the chord may have missed the latch
+    fn, _ = ring_tool(tmp_path, frames(40), frames(40))
+    res = await fn(None, "mini", emu_only={"plant": "1"})
+    assert res.cls is ResultClass.REFUSED and res.reason.name == "EMULATOR_UNAVAILABLE" and "plant was not seen" in res.text
+
+
+async def test_any_other_slot_0_difference_under_a_plant_is_a_real_held_mismatch(tmp_path):
+    fn, _ = ring_tool(tmp_path, frames(40, plant_from=0, bad_held_at=12), frames(40))
+    res = await fn(None, "mini", emu_only={"plant": "1"})
+    assert res.cls is ResultClass.FAILED and "held-input mismatch" in res.text
+    assert res.data["ring_compare"]["slots"][0]["first_differing"] == [12]
+
+
+def test_the_plant_delta_is_the_crc_constant_for_any_held_value():
+    from threeds_mcp.recipes.ring_compare import PLANT_DELTA  # noqa: PLC0415
+
+    assert all(slot0_hash(h) ^ slot0_hash(h, True) == PLANT_DELTA for h in (0, 1, 0x8000, 0xFFFFFFFF, 123456789))
+    assert PLANT_DELTA == zlib.crc32(b"\xa5" * 4) ^ zlib.crc32(b"\0" * 4)
 
 
 async def test_a_ring_shifted_one_frame_reads_as_aligned(tmp_path):

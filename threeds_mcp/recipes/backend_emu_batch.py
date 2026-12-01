@@ -13,7 +13,10 @@ runs in two passes and the wrapper is called once:
 ``harness_factory`` binding: ``batch_factory`` returns a ``BatchHarness`` (the job's configuration, no boot yet) for the hosts pc, pcn
 and auto, and a ``LazpyHarness`` for ``EMU_HOST=mac``. Whatever the wrapper reports as busy, down or an error JSON is an
 ``EmulatorUnavailable`` (the launch step ends REFUSED ``emulator_unavailable``, the run UNPROVEN). ``plant=1`` in the args holds
-ZL+ZR+SELECT right after the launch, before any step.
+ZL+ZR+SELECT right after the launch, before any step (on ``EMU_HOST=mac`` it is REFUSED: only the batch path can hold it).
+
+The runner refuses a result whose ``host`` does not start with ``pc``. The folder is removed when the job ends. A job that did not run all of its frames
+(wall limit, guest exit, guest break) fails every step that needed a frame past the stop; it is never replayed as OK.
 """
 
 from __future__ import annotations
@@ -45,13 +48,14 @@ from threeds_mcp.recipes.backend_emu import (
     SETTLE_FRAMES,
     run_emulator,
 )
+from threeds_mcp.recipes import emu_seed
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.screens.image import Pixels, encode_png
 
 EMU_HOST_ENV = "EMU_HOST"
 BOOT_SCRIPT = Path(__file__).with_name("emu_batch_boot.py")
 PLANT_CHORD = ("ZL", "ZR", "SELECT")
-PLANT_HOLD_FRAMES = 60  # how long the plant chord is held after the launch
+PLANT_HOLD_FRAMES = 300  # how long the plant chord is held after the launch (S4: the app's start-up may run past frame 60; the script's held override replaces it once loaded)
 MAX_SHOT_FRAMES = 64  # libazahar-py's AZH_MAX_SHOTS
 MAX_FRAMES = 1_000_000
 MAX_SEED_FILES, MAX_SEED_BYTES = 16, 1 << 20
@@ -99,6 +103,7 @@ class RecordingHarness:
         self.inputs: list[tuple[Any, ...]] = []
         self.shot_frames: list[int] = []  # one per screens() call, in order
         self.calls: list[tuple[Any, ...]] = []
+        self.call_end: list[int] = []  # the frame each call in ``calls`` ends at (B1: a job that stopped earlier cannot have run it)
         self.read_ranges: list[tuple[int, int]] = []
         self.closed = False
         if plant:  # ruling 5: right after the launch, before the script
@@ -112,10 +117,12 @@ class RecordingHarness:
     def advance(self, frames: int) -> None:
         self.calls.append(("advance", int(frames)))
         self.frame += int(frames)
+        self.call_end.append(self.frame)
 
     def hold(self, buttons: Sequence[str], frames: int) -> None:
         self.calls.append(("hold", tuple(buttons), int(frames)))
         self._hold(buttons, int(frames))
+        self.call_end.append(self.frame)
 
     def touch(self, points: Sequence[tuple[int, int]], frames_each: int) -> None:
         pts = tuple((int(x), int(y)) for x, y in points)
@@ -124,10 +131,12 @@ class RecordingHarness:
             self.inputs.append((self.frame + 1 + i * int(frames_each), "t", x, y))
         self.inputs.append((self.frame + 1 + len(pts) * int(frames_each), "u"))
         self.frame += len(pts) * int(frames_each) + SETTLE_FRAMES
+        self.call_end.append(self.frame)
 
     def screens(self) -> Mapping[str, bytes]:
         self.calls.append(("screens",))
         self.shot_frames.append(max(self.frame, 1))
+        self.call_end.append(max(self.frame, 1))
         return {"top": _placeholder_png(), "bottom": _placeholder_png()}
 
     def read_memory(self, address: int, length: int) -> bytes:
@@ -137,11 +146,13 @@ class RecordingHarness:
     def close(self) -> None:
         self.closed = True
 
-    def timeline(self, prefetch: Sequence[tuple[int, int]] = ()) -> Timeline:
+    def timeline(self, prefetch: Sequence[tuple[int, int]] = (), min_frames: int = 0) -> Timeline:
+        """``min_frames`` is the floor the job must run (S5 a: the emulator plays the seeded script on its own clock, and no step of
+        the plan accounts for its frames)."""
         distinct = sorted(set(self.shot_frames))
         if len(distinct) > MAX_SHOT_FRAMES:
             raise HarnessError(f"the plan takes shots at {len(distinct)} frames; one batch holds {MAX_SHOT_FRAMES}")
-        frames = max(self.frame, 1, *distinct) if distinct else max(self.frame, 1)
+        frames = max(self.frame, 1, int(min_frames), *distinct)
         if frames > MAX_FRAMES:
             raise HarnessError(f"the plan runs {frames} frames; the batch limit is {MAX_FRAMES}")
         reads = list(prefetch)
@@ -154,8 +165,9 @@ class ReplayHarness:
     (the step then ends FAILED ``internal``: the two passes disagreed, so nothing here can be called a pass)."""
 
     def __init__(self, calls: Sequence[tuple[Any, ...]], shot_frames: Sequence[int], shots: Mapping[int, Mapping[str, bytes]],
-                 reads: Sequence[tuple[int, bytes | None]]) -> None:
+                 reads: Sequence[tuple[int, bytes | None]], *, call_end: Sequence[int] = (), reached: int | None = None, stop: str = "") -> None:
         self._calls, self._shot_frames, self._shots, self._reads = list(calls), list(shot_frames), shots, list(reads)
+        self._call_end, self._reached, self._stop = list(call_end), reached, stop  # ``reached`` None: the job ran every frame
         self.at = 0
         self._shot_at = 0
         self.closed = False
@@ -164,6 +176,8 @@ class ReplayHarness:
         if self.at >= len(self._calls) or self._calls[self.at] != call:
             want = self._calls[self.at] if self.at < len(self._calls) else "no more calls"
             raise HarnessError(f"replay differs from the recording at call {self.at}: got {call[0]}, recorded {want if isinstance(want, str) else want[0]}")
+        if self._reached is not None and self.at < len(self._call_end) and self._call_end[self.at] > self._reached:
+            raise HarnessError(f"the job stopped ({self._stop or 'unknown'}) at frame {self._reached}; this step needed frame {self._call_end[self.at]}")
         self.at += 1
 
     def advance(self, frames: int) -> None:
@@ -184,6 +198,8 @@ class ReplayHarness:
         return self._shots[frame]
 
     def read_memory(self, address: int, length: int) -> bytes:
+        if self._reached is not None:
+            raise HarnessError(f"the job stopped ({self._stop or 'unknown'}) at frame {self._reached}: memory was not read at the end of the plan")
         for start, data in self._reads:
             if data is not None and start <= address and address + length <= start + len(data):
                 return data[address - start : address - start + length]
@@ -203,7 +219,9 @@ class ReplayHarness:
 class JobResult:
     shots: Mapping[int, Mapping[str, bytes]]
     reads: tuple[tuple[int, bytes | None], ...]
-    note: str = ""
+    stopped_by: str = ""
+    frames: int = 0
+    host: str = ""
 
 
 WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
@@ -266,7 +284,11 @@ def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]]) -> JobResu
         data = [(a, bytes.fromhex(h) if isinstance(h, str) else None) for (a, _n), h in zip(reads, got or [None] * len(reads), strict=True)]
     except (ValueError, KeyError, TypeError) as exc:
         raise EmulatorUnavailable(f"the wrapper's result is malformed: {type(exc).__name__}") from exc
-    return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""))
+    host = str(doc.get("host") or "")
+    if not host.startswith("pc"):  # S1 c: the Mac must never run this (and a result that names no host is not trusted)
+        raise EmulatorUnavailable(f"the emulator job ran on host {_scrub(host or 'unknown', 20)!r}, not on the PC")
+    frames = doc.get("frames")
+    return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""), frames if isinstance(frames, int) and not isinstance(frames, bool) else 0, host)
 
 
 @dataclass
@@ -286,6 +308,8 @@ class BatchHarness:
     wall_s: float = DEFAULT_WALL_S
     boot_timeout_s: float = DEFAULT_BOOT_TIMEOUT_S
     run_wrapper: WrapperRun = subprocess_wrapper
+    min_frames: int = 0  # the floor of the timeline (the seeded script's own frames, S5 a)
+    ran_host: str = ""  # the ``host`` the last job reported (put in the reply, S1 c)
 
     def argv(self, timeline: Timeline) -> list[str]:
         args = [str(self.wrapper), "-I", str(self.boot), "--app", str(self.app), "--workdir", str(self.workdir), "--wall", repr(self.wall_s),
@@ -303,11 +327,16 @@ class BatchHarness:
         return env
 
     def run_job(self, timeline: Timeline) -> JobResult:
-        self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_seed(self.workdir / "sys" / "Azahar" / "sdmc", self.seed)
-        (self.workdir / "timeline.json").write_text(json.dumps(timeline.document()), encoding="utf-8")
-        rc, out, _err = self.run_wrapper(self.argv(timeline), self.env(), self.wall_s + self.boot_timeout_s + JOB_GRACE_S)
-        return parse_job(out, rc, timeline.reads)
+        try:  # N1: the folder (its SD, its flags) is the job's alone and goes with it
+            self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_seed(self.workdir / "sys" / "Azahar" / "sdmc", self.seed)
+            (self.workdir / "timeline.json").write_text(json.dumps(timeline.document()), encoding="utf-8")
+            rc, out, _err = self.run_wrapper(self.argv(timeline), self.env(), self.wall_s + self.boot_timeout_s + JOB_GRACE_S)
+            job = parse_job(out, rc, timeline.reads)
+        finally:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+        self.ran_host = job.host
+        return job
 
     def _refuse(self, *_a: Any) -> Any:
         raise HarnessError("a BatchHarness runs through run_emulator_batch, not step by step")
@@ -353,9 +382,14 @@ def batch_factory(
         build = app(recipe)
         if build is None or not Path(build).is_file():
             raise EmulatorUnavailable("no test app build is known for the emulator")
-        seed = seed_files(recipe, args) if callable(seed_files) else dict(seed_files or {})
-        folder = Path(workdir()) / f"job-{time.time_ns()}"
         plant = str(args.get("plant", "")).strip() == "1"
+        if plant and host == HOST_MAC:  # S3: only the batch path holds the chord
+            raise EmulatorUnavailable("plant=1 needs the PC batch runner: EMU_HOST=mac cannot hold the plant chord")
+        try:
+            seed = seed_files(recipe, args) if callable(seed_files) else dict(seed_files or {})
+        except (ValueError, OSError) as exc:  # N8: a bad, oversize or unreadable script is a refusal here, not a late failure in kit.log
+            raise EmulatorUnavailable(f"the script for the emulator's SD seed is not usable: {_scrub(exc, 100)}") from exc
+        folder = Path(workdir()) / f"job-{time.time_ns()}"
         if host == HOST_MAC:  # EMU_HOST=mac, by hand: libazahar-py in this process, step by step
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             seed_dir = folder / "seed"
@@ -365,8 +399,15 @@ def batch_factory(
         if wrap is None or not Path(wrap).is_file():
             raise EmulatorUnavailable("the toolkit's lazpy-py wrapper was not found")
         value = (env_in.get(EMU_HOST_ENV) or "auto").strip().lower()
-        return BatchHarness(Path(build), folder, Path(wrap), value if value in ("auto", "pc", "pcn") else "auto", plant, clean_seed(seed),
-                            {k: v for k, v in env_in.items() if isinstance(v, str)}, wall_s=wall_s, run_wrapper=run_wrapper)
+        if value not in ("auto", "pc", "pcn"):
+            value = "auto"
+        clean = clean_seed(seed)
+        try:
+            floor = emu_seed.run_frames(clean, PLANT_HOLD_FRAMES + SETTLE_FRAMES if plant else 0)
+        except ValueError as exc:
+            raise EmulatorUnavailable(f"the seeded script is not usable: {_scrub(exc, 100)}") from exc
+        return BatchHarness(Path(build), folder, Path(wrap), value, plant, clean, {k: v for k, v in env_in.items() if isinstance(v, str)},
+                            wall_s=wall_s, run_wrapper=run_wrapper, min_frames=floor)
 
     return factory
 
@@ -408,9 +449,11 @@ async def run_emulator_batch(
     why = ""
     if config is not None and rec is not None:
         try:
-            timeline = rec.timeline(prefetch)
+            timeline = rec.timeline(prefetch, config.min_frames)
             job = await anyio.to_thread.run_sync(config.run_job, timeline)
-            replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads)
+            whole = job.stopped_by == "frames" and job.frames == timeline.frames  # B1: the library's own finish value, and every frame
+            replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads, call_end=rec.call_end,
+                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by)
         except (EmulatorUnavailable, HarnessError) as exc:
             why = str(exc)
         except OSError as exc:

@@ -66,7 +66,7 @@ class FakeWrapper:
                 addr, _, n = argv[i + 1].partition(":")
                 start, count = int(addr, 0) - self.base, int(n)
                 reads.append(self.memory[start:start + count].hex() if 0 <= start and start + count <= len(self.memory) else None)
-        out = {"stopped_by": "frame_cap", "frames": doc["frames"], "error": None, "reads": reads or None, "shots": shots}
+        out = {"stopped_by": "frames", "frames": doc["frames"], "host": "pcn", "error": None, "reads": reads or None, "shots": shots}
         out.update(self.reply or {})
         return self.rc, "boot noise\n" + json.dumps(out) + "\n", ""
 
@@ -126,6 +126,7 @@ async def test_one_job_runs_the_whole_plan_and_the_shots_come_back_in_order(tmp_
     assert len(wrapper.calls) == 1  # one wrapper call for the whole plan
     tl = wrapper.timelines[0]
     assert tl["v"] == 1 and len(tl["shots"]) == 2 and tl["frames"] >= max(tl["shots"])
+    assert got.verdict == "UNPROVEN"
     names = sorted(p.name for p in (tmp_path / "run").glob("shot-emu-*"))
     assert names == ["shot-emu-001_top.png", "shot-emu-002_top.png", "shot-emu-003_bottom.png"]
     first, second = sorted(tl["shots"])
@@ -191,9 +192,9 @@ async def test_a_different_sequence_ends_failed_internal_never_ok(tmp_path):
 
 async def test_a_recording_the_replay_did_not_use_up_fails_the_run(tmp_path, monkeypatch):
     class Greedy(RecordingHarness):
-        def timeline(self, prefetch=()):
+        def timeline(self, prefetch=(), min_frames=0):
             self.calls.append(("advance", 1))  # a call the second pass will never make
-            return super().timeline(prefetch)
+            return super().timeline(prefetch, min_frames)
 
     monkeypatch.setattr(batch, "RecordingHarness", Greedy)
     got = await go(tmp_path, FakeWrapper())
@@ -336,7 +337,7 @@ def test_the_boot_script_turns_the_timeline_into_one_run_call(tmp_path):
 
         def run(self, frames, **kw):
             run_args.update(frames=frames, **kw)
-            return SimpleNamespace(stopped_by="frame_cap", frames=frames, frame_total=frames, vblanks=frames, wall_s=1.0,
+            return SimpleNamespace(stopped_by="frames", frames=frames, frame_total=frames, vblanks=frames, wall_s=1.0,
                                    shots={7: SimpleNamespace(top=shot_top, bottom=shot_bottom)})
 
     out = boot.run_timeline(lib, Emu(), {"frames": 12, "inputs": [[1, "u"]], "shots": [7]}, 30.0, [(0x10, 2), (0xBAD, 1)])
@@ -358,3 +359,118 @@ def test_the_boot_script_refuses_a_bad_timeline(tmp_path, capsys):
 def test_boot_sha_is_the_sha256_of_the_script_the_wrapper_is_given():
     assert boot_sha() == hashlib.sha256(BOOT_SCRIPT.read_bytes()).hexdigest()
     assert "threeds_mcp" not in BOOT_SCRIPT.read_text().split('"""', 2)[2]  # it runs where only libazahar-py is installed
+
+
+# ---- B1: a job that stopped short is never OK ----------------------------------------------------------------
+@pytest.mark.parametrize("stop", ["wall_limit", "guest_exited", "guest_break", "sd_text", "debug_text", "guest_error"])
+async def test_a_job_that_stopped_short_fails_the_steps_it_never_ran(tmp_path, stop):
+    wrapper = FakeWrapper(reply={"stopped_by": stop, "frames": 3})
+    got = await go(tmp_path, wrapper)
+    assert got.verdict == "FAIL"
+    ok_after = [r for r in got.records if r.cls.name == "OK" and r.do in {"press", "touch", "swipe", "sleep"}]
+    assert not ok_after, [r.step for r in ok_after]
+    failed = [r for r in got.records if r.cls.name == "FAILED"]
+    assert failed and all(r.reason is not None and r.reason.name == "INTERNAL" for r in failed)
+    assert any(stop in r.text for r in failed)  # the stop is named
+
+
+async def test_a_job_with_fewer_frames_than_the_timeline_fails_even_when_it_says_frames(tmp_path):
+    got = await go(tmp_path, FakeWrapper(reply={"stopped_by": "frames", "frames": 3}))
+    assert got.verdict == "FAIL" and any(r.cls.name == "FAILED" for r in got.records)
+
+
+async def test_steps_that_ran_before_the_stop_stay_ok(tmp_path):
+    rec = RecordingHarness()
+    rec.hold(["Y"], 6)
+    rec.advance(500)
+    rep = ReplayHarness(rec.calls, rec.shot_frames, {}, [], call_end=rec.call_end, reached=20, stop="wall_limit")
+    rep.hold(["Y"], 6)  # ended at frame 8, before the stop at 20
+    with pytest.raises(HarnessError, match="wall_limit"):
+        rep.advance(500)
+    with pytest.raises(HarnessError, match="wall_limit"):
+        rep.read_memory(0, 4)
+
+
+# ---- S1 (host check only: the PC-only flag, wall bound and pc-to-pcn are dropped, the pyjob lane replaces them) ---------------------------------------------------------
+@pytest.mark.parametrize("host", ["mac", "", "local"])
+async def test_a_result_from_another_host_is_refused_and_names_the_host(tmp_path, host):
+    got = await go(tmp_path, FakeWrapper(reply={"host": host}))
+    first = got.records[0]
+    assert first.cls.name == "REFUSED" and first.reason.name == "EMULATOR_UNAVAILABLE" and got.verdict == "UNPROVEN"
+    assert (host or "unknown") in first.text and not list((tmp_path / "run").glob("shot-emu-*"))
+
+
+async def test_the_host_the_job_ran_on_is_kept_for_the_reply(tmp_path):
+    cfg = config(tmp_path, FakeWrapper(reply={"host": "pcn"}))
+    await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b")
+    assert cfg.ran_host == "pcn"
+
+
+# ---- S3: the plant on the Mac route --------------------------------------------------------------------------
+def test_plant_on_the_mac_route_is_refused_never_dropped(tmp_path):
+    with pytest.raises(EmulatorUnavailable, match="plant"):
+        make_factory(tmp_path, environ={"EMU_HOST": "mac"})("mac", "mini", {"plant": "1"})
+
+
+# ---- N1: the job folder goes with the job ---------------------------------------------------------------------
+async def test_the_job_folder_is_removed_after_a_run_and_after_a_refusal(tmp_path):
+    cfg = config(tmp_path, FakeWrapper(), seed={"a/flag": b"1"})
+    await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b")
+    assert not cfg.workdir.exists()
+    bad = config(tmp_path / "x", FakeWrapper(raw="no json"), seed={"a/flag": b"1"})
+    await run_emulator_batch(plan_of(), tmp_path / "run2", lambda: bad, run_id="emu-b")
+    assert not bad.workdir.exists()
+
+
+# ---- mutations the review found alive --------------------------------------------------------------------------
+def test_the_busy_wait_default_is_set_and_a_callers_value_wins(tmp_path):  # M5
+    assert config(tmp_path, FakeWrapper()).env()["LAZPY_PC_WAIT_S"] == batch.DEFAULT_PC_WAIT_S == "600"
+    cfg = config(tmp_path, FakeWrapper())
+    cfg.environ = {"LAZPY_PC_WAIT_S": "5"}
+    assert cfg.env()["LAZPY_PC_WAIT_S"] == "5"
+
+
+def test_the_plant_chord_is_released_after_its_hold():  # M6
+    rec = RecordingHarness(plant=True)
+    assert rec.inputs[:2] == [(1, "b", list(PLANT_CHORD)), (1 + batch.PLANT_HOLD_FRAMES, "b", [])] and batch.PLANT_HOLD_FRAMES == 300
+
+
+@pytest.mark.parametrize("wrapper", [FakeWrapper(rc=3, reply={"error": None}), FakeWrapper(rc=1, reply={"error": ""})])
+async def test_a_nonzero_exit_is_a_refusal_even_without_an_error_key(tmp_path, wrapper):  # M4
+    got = await go(tmp_path, wrapper)
+    assert got.records[0].cls.name == "REFUSED" and "rc" in got.records[0].text
+
+
+async def test_a_second_launch_is_refused_in_pass_1(tmp_path):  # M3
+    text = MINI.replace('[[step]]\ndo = "press"', '[[step]]\ndo = "close"\n[[step]]\ndo = "launch"\n[[step]]\ndo = "press"')
+    opened = []
+    cfg = config(tmp_path, FakeWrapper())
+
+    def open_once():
+        opened.append(1)
+        return cfg
+
+    await run_emulator_batch(plan_of(text), tmp_path / "run", open_once, run_id="emu-b")
+    assert len(opened) == 1  # the second launch never reached the factory in pass 1
+
+
+async def test_the_seeded_script_sets_the_timeline_floor(tmp_path):  # S5 a
+    wrapper = FakeWrapper()
+    cfg = config(tmp_path, wrapper)
+    cfg.min_frames = 5000
+    await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b")
+    assert wrapper.timelines[0]["frames"] == 5000
+    assert "5000" in wrapper.calls[0][0]  # --cap
+
+
+def test_the_factory_sets_the_floor_from_the_seed_and_the_plant(tmp_path):
+    from threeds_mcp.recipes import emu_seed  # noqa: PLC0415
+    from threeds_mcp.appprobe.request import encode_script  # noqa: PLC0415
+
+    seed = emu_seed.seed_files(encode_script([(0, 0, 0, 0, 0)] * 10))
+    free = make_factory(tmp_path, seed_files=seed)("pc", "mini", {})
+    planted = make_factory(tmp_path, seed_files=seed)("pc", "mini", {"plant": "1"})
+    assert free.min_frames == 600 + 120 + 10 and planted.min_frames == 302 + 120 + 10
+    assert make_factory(tmp_path)("pc", "mini", {}).min_frames == 0
+    with pytest.raises(EmulatorUnavailable, match="script"):
+        make_factory(tmp_path, seed_files=lambda recipe, args: (_ for _ in ()).throw(ValueError("bad")))("pc", "mini", {})
