@@ -32,7 +32,7 @@ as header keys are `RECIPE_INVALID`.
 
 ## Steps
 
-`[[step]]` 1 to 64, then `[[finally]]` 0 to 16 (clean-up and observation kinds only; at most 180 s worst case).
+`[[step]]` 1 to 64, then `[[finally]]` 0 to 16 (clean-up and observation kinds only; at most 300 s worst case).
 Common keys: `do`, `id`, `note`, `on_fail` (`continue` only on observation kinds), `timed` (a label, or `true` for a
 window of this one step), `console` (checked against the run's pinned console; never passed to a tool),
 `skip_if_hidden` (camera only). A step's worst case is at most 1800 s and the run's lease under 120 minutes.

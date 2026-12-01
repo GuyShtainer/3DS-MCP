@@ -11,7 +11,7 @@ import pytest
 
 from tests.recipe_runner_kw import bound
 from tests.recipe_rf_support import MINI
-from tests.test_recipe_plan import roomy, run_plan  # noqa: F401 - roomy is a fixture
+from tests.test_recipe_plan import run_plan
 from threeds_mcp.recipes import runner as runner_module
 from threeds_mcp.recipes.runner import Runner, RunnerRefused, TaintWatch, start_run
 from threeds_mcp.server.gate import StepOutcome
@@ -380,12 +380,12 @@ async def test_end_before_the_list_finished_is_unproven_and_drops_state_even_if_
 HELD_FIN = '[[finally]]\ndo = "close"\n[[finally]]\ndo = "pull"\nlogs = "all"\n'
 
 
-async def test_b2_a_failed_close_leaves_the_app_maybe_running_so_the_finally_pull_is_skipped(roomy):
+async def test_b2_a_failed_close_leaves_the_app_maybe_running_so_the_finally_pull_is_skipped():
     ex = await drive(MINI + HELD_FIN, "none", n3ds_kill=lambda: failed(Reason.PLAY_FAILED, "x"))
     assert ex.tools == ["n3ds_kill"]  # no n3ds_get: fsmatrix.csv and the logs are never read while the app may run
 
 
-async def test_b2_the_skip_is_recorded_and_the_run_is_not_a_pass(roomy):
+async def test_b2_the_skip_is_recorded_and_the_run_is_not_a_pass():
     run, ex, _ = make(MINI + HELD_FIN, ex=FakeExec(n3ds_kill=lambda: failed(Reason.PLAY_FAILED, "x")), catch="none")
     run.tracker.state, run.tracker.launch_or_input = "running", True
     run.cursor = run.plan.segments
@@ -395,7 +395,7 @@ async def test_b2_the_skip_is_recorded_and_the_run_is_not_a_pass(roomy):
     assert "app may be running" in pull.skipped and run.verdict()[0] == "UNPROVEN"
 
 
-async def test_b2_after_an_ok_close_the_finally_pull_still_reads(roomy):
+async def test_b2_after_an_ok_close_the_finally_pull_still_reads():
     ex = await drive(MINI + HELD_FIN, "none")
     assert ex.tools[0] == "n3ds_kill" and "n3ds_get" in ex.tools
 

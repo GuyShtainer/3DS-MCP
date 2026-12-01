@@ -611,7 +611,8 @@ def _build_notes(recipe: Recipe, notes: list[str]) -> None:
         notes.append('the build is not identified ([build] expect = "none"): a PASS reads "PASS (build not identified)"')
         return
     keyed = recipe.steps[recipe.keyed_from :]
-    sources = [s for s in keyed if s.do in ("launch", "build") or (s.do == "expect_probe" and s.params["what"] == "status")]
+    # launch reports no build id until X2 (K7-3 review N2): only a build step or an expect_probe status can observe one
+    sources = [s for s in keyed if s.do == "build" or (s.do == "expect_probe" and s.params["what"] == "status")]
     if recipe.build.require_proven and not sources:
         notes.append("no step in the keyed span can observe a build id: the run can only end UNPROVEN (build not observed)")
 

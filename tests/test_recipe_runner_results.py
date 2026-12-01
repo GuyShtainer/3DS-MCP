@@ -13,7 +13,7 @@ import pytest
 from tests.recipe_runner_kw import bound
 from tests.fakes.clock import FakeClock
 from tests.recipe_rf_support import EDGES, MINI
-from tests.test_recipe_plan import SMOKE, roomy, run_plan  # noqa: F401
+from tests.test_recipe_plan import SMOKE, run_plan
 from tests.test_recipe_runner import FakeExec, FakeParent, make
 from threeds_mcp.files import tools as files_tools
 from threeds_mcp.recipes import runner as runner_module
@@ -203,7 +203,7 @@ def test_the_log_cap_equals_the_pulls_cap() -> None:
 
 # ---- the state preflight and the pins ---------------------------------------------------------------------------------
 @pytest.fixture
-def smoke(roomy: None) -> Any:
+def smoke() -> Any:
     plan = run_plan(SMOKE, "smoke")
     return plan
 
