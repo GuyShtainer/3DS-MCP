@@ -64,8 +64,10 @@ size = 20
 address = "0x00122ddc"
 type = "bytes"
 
-[symbol.g_build_id]
+[symbol.g_build_id]          # char[64]: the build id text, NUL-padded (K7-4 A3)
+size = 64
 address = "0x0011f1a8"
+type = "char[64]"
 
 # The probe's mailbox (MCPPROBE=1 builds only; absent from a release or FSMATRIX=1 ELF). size = total_bytes of the default
 # layout: 0x1220 (header, counters, pub) + 16 (ring header) + 16384 (log) + 32 (frame header) + 288000 (frame) = 309072.

@@ -292,7 +292,7 @@ $(BUILD):
 	  else id="$$h+dirty-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; \
 	else id="nogit-$$(date -u +%Y%m%dT%H%M%SZ)"; fi; fi; \
 	id="$$id$(BID_SUFFIX)"; \
-	printf 'const char g_build_id[] = "%s";\n' "$$id" > $@/build_id.c.new; \
+	printf 'const char g_build_id[64] = "%s";\n' "$$id" > $@/build_id.c.new; \
 	$(BID_EXTRA) \
 	if cmp -s $@/build_id.c.new $@/build_id.c; then rm -f $@/build_id.c.new; else mv $@/build_id.c.new $@/build_id.c; fi
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
@@ -323,7 +323,7 @@ build-record: 3dsx
 	@root=$$(git -C $(CURDIR) rev-parse --show-toplevel) && \
 	commit=$$(git -C $(CURDIR) rev-parse HEAD) && \
 	if [ -n "$$(git -C $(CURDIR) status --porcelain --untracked-files=all -- .)" ] || [ -n "$(BUILD_ID)" ]; then dirty=true; else dirty=false; fi && \
-	id=$$(sed -n 's/.*g_build_id\[\] = "\([^"]*\)".*/\1/p' $(BUILD)/build_id.c) && \
+	id=$$(sed -n 's/.*g_build_id\[64\] = "\([^"]*\)".*/\1/p' $(BUILD)/build_id.c) && \
 	sha=$$(shasum -a 256 $(OUTPUT).3dsx | cut -d' ' -f1) && \
 	elf=$$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, chr(47)))' $(OUTPUT).elf "$$root") && \
 	elfsha=$$(shasum -a 256 $(OUTPUT).elf | cut -d' ' -f1) && \

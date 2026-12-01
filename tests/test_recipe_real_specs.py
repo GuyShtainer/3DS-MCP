@@ -131,3 +131,17 @@ def test_a_finally_just_over_300_s_is_refused(real):
         run(real, MINI + FINALLY_CLOSE_PULL + pulls)
     assert info.value.code == "invalid"
 
+
+# ---------------------------------------------------------------- K7-4 A3: the shipped app.toml sizes g_build_id
+def test_a_build_step_plans_against_the_shipped_app_toml(real):
+    """Without ``size`` on ``[symbol.g_build_id]`` a ``build`` step is RECIPE_MISMATCH "has no size" (plan.py)."""
+    text = (RECIPES / "testapp" / "app.toml").read_text()
+    model = parse_manifest("testapp", text, may_claim_test_app=True)
+    known = {f.name for f in dataclasses.fields(Manifest)}
+    manifest = Manifest(**{k: v for k, v in to_facade(model).items() if k in known})
+    symbol = next(s for s in manifest.symbols if s.name == "g_build_id")
+    assert (symbol.size, symbol.type) == (64, "char[64]")
+    flags = flags_of(*ALL_FLAGS, "log_read_running", *{f for spec in real.values() for f in spec.required_flags})
+    recipe = parse_recipe("mini", (MINI + '[[step]]\ndo = "build"\n').encode(), log_read_running=flags("log_read_running"))
+    got = plan(recipe, manifest, real, shown(real, Group.ALL), sdk_validator(), flags, {}, parameters=tool_parameters)
+    assert "n3ds_peek" in got.tools_called
