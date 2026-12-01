@@ -39,6 +39,14 @@ int main(void) {
 	CHECK(mcp_kit_from_arg(NULL) == MCP_KIT_NONE && mcp_kit_from_arg("") == MCP_KIT_NONE);
 	CHECK(mcp_kit_from_arg("Crash") == MCP_KIT_NONE && mcp_kit_from_arg("crashx") == MCP_KIT_NONE);
 	CHECK(strcmp(mcp_kit_name(MCP_KIT_NONE), "") == 0 && strcmp(mcp_kit_name(MCP_KIT_COUNT), "") == 0);
+	/* F2: slot 0 follows the scripted input only, and the plant flips it */
+	CHECK(mcp_kit_slot0(0x123u, 0) == 0x123u && mcp_kit_slot0(0x123u, 1) == (0x123u ^ 0xA5A5A5A5u));
+	CHECK(mcp_kit_slot0(0u, 0) != mcp_kit_slot0(0u, 1) && mcp_kit_slot0(7u, 1) != mcp_kit_slot0(8u, 1));
+	CHECK(mcp_kit_script_due(0, 0, 1, 5u) == 0 && mcp_kit_script_due(0, 0, 0, 9999u) == 0);   /* no flag file: never */
+	CHECK(mcp_kit_script_due(1, 0, 1, 3u) == 1);                                              /* plant seen: load now */
+	CHECK(mcp_kit_script_due(1, 0, 0, KIT_SCRIPT_WAIT_FRAMES - 1u) == 0);                      /* still waiting */
+	CHECK(mcp_kit_script_due(1, 0, 0, KIT_SCRIPT_WAIT_FRAMES) == 1);                           /* no plant: after the wait */
+	CHECK(mcp_kit_script_due(1, 1, 1, 9999u) == 0);                                            /* once */
 	if (fails == 0) {
 		printf("kitcmd: all checks passed\n");
 	}
