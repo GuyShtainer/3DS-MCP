@@ -169,6 +169,20 @@ def template_sha256(directory: Path, name: str) -> str | None:
     return evidence.sha256_hex(f"{first[0]}:{second[0]}".encode())
 
 
+PIN_CAP = 1 << 30  # ``hash_file``'s own default cap
+
+
+def _unpinnable(what: str, path: str) -> str:
+    """The refusal text for a file ``hash_file`` returned nothing for: over the cap, or really unreadable."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = 0
+    if size > PIN_CAP:
+        return f"{what} is over the cap ({PIN_CAP >> 20} MiB) for pinning"
+    return f"{what} cannot be read to pin it"
+
+
 def make_pins(plan: Plan, templates: Callable[[], Path]) -> Pins:
     """PLAN 4.4: pin every ``.cia`` an install step names (sha256 and sha1) and every template an expect_screen step names, now.
     A file that cannot be read is RECIPE_MISMATCH (nothing opened). ``cia_now`` and ``template_now`` re-hash it at the step."""
@@ -180,7 +194,7 @@ def make_pins(plan: Plan, templates: Callable[[], Path]) -> Pins:
                 path = str(call.args.get("path", ""))
                 hashed = hash_file(path)
                 if hashed is None:
-                    raise RunnerRefused(Reason.RECIPE_MISMATCH, f"the CIA of step {planned.step.id!r} cannot be read to pin it")
+                    raise RunnerRefused(Reason.RECIPE_MISMATCH, _unpinnable(f"the CIA of step {planned.step.id!r}", path))
                 cia[path] = hashed
         elif planned.step.do == "expect_screen":
             names.add(str(planned.step.params.get("template", "")))
@@ -277,9 +291,9 @@ def start_recipe(
     opened: list[Any] = []
 
     def open_run() -> object:
+        opened.append(hooks.open_run())  # first: a refused open (BUSY) must not have wiped the live run's ledger
         if services.effects is not None:
             services.effects.clear_run(gate.console_id)  # X11 b: nothing earlier in the server's life counts toward this run
-        opened.append(hooks.open_run())
         return opened[0]
 
     holder: list[Runner] = []
@@ -303,7 +317,7 @@ def start_recipe(
         emulator=services.emulator, ask=make_asker(console.guard), console_id=gate.console_id,
         process_name=manifest.process_name if manifest is not None else None, wall=wall, clock=clock, pins=pins,
         meta={"recipe": f"{loaded.app}/{loaded.name}", "revision": loaded.recipe.revision, "recipe_sha256": loaded.sha256},
-        integrity=getattr(console.run, "integrity", None), results_context=lambda: ResultsContext(route="recipe", elapsed_s=round(clock() - began, 3)),
+        integrity=console.run.integrity, results_context=lambda: ResultsContext(route="recipe", elapsed_s=round(clock() - began, 3)),
         finally_check=finally_check_of(services, plan, loaded, inputs), build_input=inputs.get(build.input) if build.input else None,
     )  # fmt: skip
     holder.append(runner)
@@ -321,9 +335,10 @@ def start_recipe(
     return runner
 
 
-async def end_recipe(services: RecipeServices, runner: Runner, note: str = "") -> EndOutcome:
+async def end_recipe(services: RecipeServices, runner: Runner, note: str = "", *, in_flight: Callable[[], int] | None = None) -> EndOutcome:
     """``Runner.end`` with the store's ``end_run`` and ``pass_refusal`` and the gate's live in-flight count (a callable: the runner reads it
-    again after its last ``await``)."""
+    again after its last ``await``). ``in_flight`` overrides it, as ``start_recipe``'s does: a caller that runs the end inside its own
+    counted console call passes ``lambda: 0``."""
     gate = services.gate
     hooks = store_hooks(services.console.run, runner.plan.recipe.name, gate.latch_reason)
     said = " ".join(note.split())[:NOTE_CAP]  # the agent's own words: one line, capped
@@ -331,7 +346,7 @@ async def end_recipe(services: RecipeServices, runner: Runner, note: str = "") -
     def end_run(verdict: Verdict, text: str) -> object:
         return hooks.end_run(verdict, f"{text} [note: {said}]" if said else text)
 
-    return await runner.end(in_flight=lambda: gate.in_flight, end_run=end_run, pass_refusal=hooks.pass_refusal)
+    return await runner.end(in_flight=in_flight if in_flight is not None else (lambda: gate.in_flight), end_run=end_run, pass_refusal=hooks.pass_refusal)
 
 
 __all__ = ["RecipeServices", "Verdict", "end_recipe", "left_on_of", "local_state_check", "make_asker", "make_pins", "new_watch", "reason_for",

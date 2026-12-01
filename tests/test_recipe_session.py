@@ -170,10 +170,10 @@ def test_a_failed_header_write_ends_the_run_unproven_and_refuses(rig, monkeypatc
 
 
 # ---- the store -------------------------------------------------------------------------------------------------------
-def test_the_run_opens_with_the_recipe_owner_after_the_ledger_is_cleared(rig):
+def test_the_run_opens_with_the_recipe_owner_and_the_ledger_is_cleared_once_the_open_succeeded(rig):
     rig.start()
     assert rig.store.started == [("recipe-testapp-mini", "recipe")]
-    assert rig.log == ["effects.clear_run", "store.start"] and rig.effects.cleared == ["c1"]
+    assert rig.log == ["store.start", "effects.clear_run"] and rig.effects.cleared == ["c1"]
 
 
 async def test_end_passes_the_stores_pass_refusal_so_a_latched_pass_ends_unproven(tmp_path):

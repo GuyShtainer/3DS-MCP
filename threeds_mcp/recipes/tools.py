@@ -180,6 +180,8 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
             if latched:
                 return refused(Reason.LATCH_SET, f"the latch is set ({latched}); clear it with c in the guard window")
             await session.recheck(plan.lease_required_s)  # the lease against the whole plan (D6); raises Refused, nothing sent
+            if runner_now() is not None:  # another start opened a run while this one waited
+                return refused(Reason.BUSY, "a recipe run is open; n3ds_recipe_end closes it")
             try:
                 holder = svc.gate.lock.acquire()  # no await from here to the run's open
             except OSError as exc:
