@@ -219,12 +219,12 @@ async def test_cancel_closes_the_socket_and_aborts_in_a_shielded_cleanup(isolate
             await anyio.sleep(0.005)
         tg.cancel_scope.cancel()
     assert guard.sockets_closed == 1 and guard.aborts == 1
-    assert "abort" in guard.log and h.gate.busy is False  # N5: the cancel now latches after the abort, so "abort" is not last
-    assert len(guard.latch_calls) == 1, "every UNKNOWN latches, an acknowledged abort included"
+    assert guard.log[-1] == "abort" and h.gate.busy is False  # no lock on cancel (mcp-307): nothing follows the abort
+    assert guard.latch_calls == [], "an acknowledged abort at a cancel does not latch"
 
 
-async def test_a_top_level_cancel_mid_play_with_an_acknowledged_abort_is_unknown_and_latched(isolated_env):
-    """N5 (main-loop ruling): every UNKNOWN latches, an acknowledged abort included."""
+async def test_a_top_level_cancel_mid_play_with_an_acknowledged_abort_is_failed_cancelled_and_not_latched(isolated_env):
+    """No lock on cancel (Guy 2026-11-26, mcp-307): an acknowledged abort answers FAILED cancelled and does not latch."""
     h = build()
     guard = h.rig.guard
     guard.hang = anyio.Event()
@@ -234,8 +234,69 @@ async def test_a_top_level_cancel_mid_play_with_an_acknowledged_abort_is_unknown
             await anyio.sleep(0.005)
         tg.cancel_scope.cancel()
     line = [e for e in h.rig.run.entries if e["tool"] == "n3ds_t_press"][-1]
-    assert (line["class"], line["reason"]) == ("UNKNOWN", "cancelled")
-    assert guard.aborts == 1 and len(guard.latch_calls) == 1 and line["latch"]
+    assert (line["class"], line["reason"]) == ("FAILED", "cancelled")
+    assert guard.aborts == 1 and guard.latch_calls == [] and not line["latch"]
+    assert h.gate.peek_latch() is None
+
+
+async def test_a_cancel_whose_abort_is_not_acknowledged_is_unknown_and_latched(isolated_env):
+    """mcp-307 (2): only the guard's acknowledgement lifts the latch. The guard dies mid-play: UNKNOWN, direct neutral, latch."""
+    h = build()
+    h.rig.guard.hang = anyio.Event()
+
+    async def drop_guard():
+        await anyio.sleep(0.1)
+        h.rig.guard.reachable = False
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(drop_guard)
+        with anyio.move_on_after(0.3):
+            await h.call("n3ds_t_press")
+    line = [e for e in h.rig.run.entries if e["tool"] == "n3ds_t_press"][-1]
+    assert (line["class"], line["reason"]) == ("UNKNOWN", "cancelled") and line["latch"]
+    assert h.rig.neutral_calls and (h.rig.guard.pending or h.gate.memory_latch)
+
+
+async def test_a_cancel_that_never_reached_the_abort_is_unknown_and_latched_not_failed(isolated_env):
+    """mcp-307 (2b): the new FAILED branch is keyed on the guard's acknowledgement (``abort_acked``), not on "unsettled and
+    unlatched". With ``_stop_input`` made a no-op (no ack, no latch) the answer stays UNKNOWN and latches."""
+    h = build()
+    guard = h.rig.guard
+    guard.hang = anyio.Event()
+
+    async def no_stop(session, why, *, latch_when_acknowledged):
+        return None
+
+    h.gate._stop_input = no_stop
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(h.call, "n3ds_t_press")
+        while not guard.plays:
+            await anyio.sleep(0.005)
+        tg.cancel_scope.cancel()
+    line = [e for e in h.rig.run.entries if e["tool"] == "n3ds_t_press"][-1]
+    assert (line["class"], line["reason"]) == ("UNKNOWN", "cancelled") and line["latch"]
+    assert len(guard.latch_calls) == 1
+
+
+async def test_a_cancel_with_an_effect_mark_out_is_unknown_and_latched(isolated_env):
+    """mcp-307 (3): a mark out beats everything: UNKNOWN with the mark's reason, latched, no input stopped."""
+    from threeds_mcp.server.spec import Kind, ToolSpec
+
+    started = anyio.Event()
+
+    async def n3ds_t_marked(session):
+        session.mark_effect_pending("the marker may exist")
+        started.set()
+        await anyio.sleep_forever()
+
+    h = build(specs=[ToolSpec("n3ds_t_marked", n3ds_t_marked, Kind.CONSOLE, "", ToolBudget.of(5.0))])
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(h.call, "n3ds_t_marked")
+        await started.wait()
+        tg.cancel_scope.cancel()
+    line = [e for e in h.rig.run.entries if e["tool"] == "n3ds_t_marked"][-1]
+    assert line["class"] == "UNKNOWN" and line["reason"] == "probe_marker_unsure" and line["latch"]
+    assert len(h.rig.guard.latch_calls) == 1 and h.rig.guard.aborts == 0
 
 
 async def test_cancel_is_shielded_so_abort_survives_the_cancellation(isolated_env):
