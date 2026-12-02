@@ -23,6 +23,7 @@ from tests.test_testapp_recipes import GROUP, _flags, _loaded
 from threeds_mcp.recipes.loader import RecipeLoader
 from threeds_mcp.recipes.plan import plan, tool_parameters
 from threeds_mcp.recipes.runner import Runner, TaintWatch
+from threeds_mcp.recipes.schema import RecipeError
 from threeds_mcp.run.results import read_results
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.gate import StepOutcome
@@ -37,7 +38,7 @@ HEAD = "frame,input,edge\n"
 BUILD = "20261102-abc"
 CIA = "/work/build/testapp.cia"
 PROCESS = "0MCPTEST"
-TEXT_SYMBOLS = {"main"}  # the functions the fake ELF knows; every app.toml symbol is data (a variable)
+TEXT_SYMBOLS = {"main", "mcp_break_target"}  # the functions the fake ELF knows; every app.toml symbol is data (a variable)
 
 
 @pytest.fixture
@@ -142,6 +143,18 @@ class FakeConsole(FakeExec):
         return [a.get("path", "") for t, a, _ in self.calls if t == tool]
 
 
+def _manifest_of(root: Path):
+    """The Manifest facade of the ``app.toml`` in a copied recipes folder (what ``shipped_manifest`` does for the shipped one)."""
+    import dataclasses
+
+    from threeds_mcp.manifests import parse_manifest, to_facade
+    from threeds_mcp.server.facade import Manifest
+
+    model = parse_manifest("testapp", (root / "testapp" / "app.toml").read_text(), may_claim_test_app=True)
+    known = {f.name for f in dataclasses.fields(Manifest)}
+    return Manifest(**{k: v for k, v in to_facade(model).items() if k in known})
+
+
 def _planned(name: str, specs: Any, tmp_path: Path, inputs: dict[str, str], root: Path | None = None):
     if root is None:
         found = _loaded(name, tmp_path, specs)
@@ -149,7 +162,8 @@ def _planned(name: str, specs: Any, tmp_path: Path, inputs: dict[str, str], root
         found = RecipeLoader(root, tmp_path / "state", log_read_running=_flags(specs)("log_read_running")).find("testapp", name)
     flags = _flags(specs)
     given = {k: v for k, v in inputs.items() if k in found.recipe.inputs}
-    return plan(found.recipe, shipped_manifest(), specs, shown(specs, GROUP.get(name, Group.ALL)), sdk_validator(), flags, given,
+    manifest = shipped_manifest() if root is None else _manifest_of(root)
+    return plan(found.recipe, manifest, specs, shown(specs, GROUP.get(name, Group.ALL)), sdk_validator(), flags, given,
                 parameters=tool_parameters), found
 
 
@@ -318,6 +332,8 @@ async def test_catch_passes_with_catch_on_and_skips_the_finally_the_main_list_al
     assert finals[0].skipped == "skipped: no catch is live"
     assert ex.tools.count("n3ds_catch_end") == 1 and ex.tools.count("n3ds_kill") == 1  # main list only
     assert "n3ds_catch_log" in ex.tools and "n3ds_errf_check" not in ex.tools  # the live catch chose the catch leg
+    breaks = [dict(args) for tool, args, _ in ex.calls if tool == "n3ds_break"]  # K7-4 break: on, then off, at the never-called function
+    assert breaks == [{"at": "mcp_break_target", "on": True}, {"at": "mcp_break_target", "on": False}], breaks
 
 
 async def test_catch_fails_when_the_crash_check_finds_a_stop(tmp_path, real):
@@ -342,20 +358,30 @@ async def test_catch_fails_when_the_caught_g_frame_is_zero(tmp_path, real):
     assert ex.tools.index("n3ds_catch_end") < ex.tools.index("n3ds_kill") and ex.tools.count("n3ds_catch_end") == 1
 
 
-def _catch_with_a_break_on(tmp_path: Path, at: str) -> Path:
-    """A copy of the shipped test-app folder whose catch recipe also breaks at ``at`` (what the old catch.toml did on ``g_frame``)."""
+def _catch_with_a_break_on(tmp_path: Path, at: str, declare: bool = False) -> Path:
+    """A copy of the shipped test-app folder whose catch recipe breaks at ``at`` (not at ``mcp_break_target``); ``declare`` adds
+    ``at`` to the copy's ``[break_at] names`` so the plan accepts it and only the fake console can refuse it."""
     root = tmp_path / "recipes_copy"
     shutil.copytree(RECIPES / "testapp", root / "testapp")
     path = root / "testapp" / "recipes" / "catch.toml"
     text = path.read_text()
-    marker = '[[step]]\ndo = "hang"\n'
-    assert marker in text
-    path.write_text(text.replace(marker, f'[[step]]\ndo = "break"\nat = "{at}"\n{marker}', 1))
+    assert text.count('at = "mcp_break_target"') == 2
+    path.write_text(text.replace('at = "mcp_break_target"', f'at = "{at}"'))
+    if declare:
+        app = root / "testapp" / "app.toml"
+        app.write_text(app.read_text().replace('names = ["mcp_break_target"]', f'names = ["mcp_break_target", "{at}"]'))
     return root
 
 
-async def test_the_fake_console_refuses_a_break_on_a_data_symbol_so_a_run_that_breaks_there_cannot_pass(tmp_path, real):
+def test_a_catch_that_breaks_on_a_data_symbol_is_refused_at_the_plan_and_so_never_runs(tmp_path, real):
     root = _catch_with_a_break_on(tmp_path, "g_frame")
+    with pytest.raises(RecipeError, match="g_frame is a data symbol") as info:
+        _runner("catch", real, tmp_path, FakeConsole(tmp_path), root=root)
+    assert info.value.code == "mismatch"
+
+
+async def test_the_fake_console_refuses_a_break_on_a_name_that_is_not_a_function_it_knows(tmp_path, real):
+    root = _catch_with_a_break_on(tmp_path, "mcp_not_in_the_elf", declare=True)  # the plan accepts the declared name
     ex = FakeConsole(tmp_path)
     run = _runner("catch", real, tmp_path, ex, root=root)
     assert await _drive(run) != "PASS"

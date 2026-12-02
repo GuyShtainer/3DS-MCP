@@ -101,16 +101,21 @@ def test_each_finally_fits_the_300_s_cap_and_look_smoke_fail_are_above_180(name,
         assert got.finally_budget_s > 180.0, "a finally this long needs the 300 s cap (K7-4 A1)"
 
 
-def test_catch_needs_no_gdb_kill_now_that_it_has_no_break(tmp_path, real):
-    """K7-4 C3 B1: the break pair was what made catch need gdb_kill (a break needs it); without it catch plans with the flag off."""
-    assert _plan("catch", real, tmp_path, without="gdb_kill")
+def test_catch_is_refused_flag_off_naming_gdb_kill(tmp_path, real):
+    """K7-4 break: the break pair on the never-called function is what makes catch need gdb_kill (a break needs it)."""
+    with pytest.raises(RecipeError, match="gdb_kill") as info:
+        _plan("catch", real, tmp_path, without="gdb_kill")
+    assert info.value.code == "flag_off"
 
 
-def test_no_shipped_recipe_breaks_on_a_data_symbol_of_app_toml():
-    data_symbols = set(tomllib.loads((RECIPES / "testapp" / "app.toml").read_text())["symbol"])
-    for name in NAMES:
-        for step in _data(name)["step"]:
-            assert not (step["do"] == "break" and step["at"] in data_symbols), (name, step)  # n3ds_break takes a function only
+def test_every_shipped_break_at_is_a_declared_function_and_never_a_data_symbol_of_app_toml():
+    app = tomllib.loads((RECIPES / "testapp" / "app.toml").read_text())
+    data_symbols, functions = set(app["symbol"]), set(app["break_at"]["names"])
+    assert functions and not functions & data_symbols  # n3ds_break takes a function only
+    breaks = [step for name in NAMES for step in _data(name)["step"] if step["do"] == "break"]
+    assert breaks, "the catch recipe breaks on the never-called function"
+    for step in breaks:
+        assert step["at"] in functions and step["at"] not in data_symbols, step
 
 
 def test_the_makefile_build_record_sed_reads_back_what_the_build_id_printf_writes():
@@ -214,11 +219,10 @@ def test_r14_f_passes_on_the_shipped_files(tmp_path):
 
 def test_r14_f_refuses_the_catch_recipe_under_a_title_id_that_is_not_own(tmp_path):
     text = (FOLDER / "catch.toml").read_text()
-    assert 'title_id = "000400000F3DE700"' in text and 'do = "break"' not in text  # K7-4 C3 B1: catch has no break
+    assert 'title_id = "000400000F3DE700"' in text and 'do = "break"' in text
     copy = tmp_path / "catch.toml"
     made_up = "000400000ABCDE00"  # a listed fake id (tools/r14_fake_ids.txt), not a real title's
-    # the rev3 kind that R14 (f) looks for is added to the copy, since the shipped catch no longer has one
-    copy.write_text(text.replace("000400000F3DE700", made_up) + '[[step]]\ndo = "break"\nat = "g_frame"\n')
+    copy.write_text(text.replace("000400000F3DE700", made_up))
     done = _r14(tmp_path, [("recipes/testapp/app.toml", RECIPES / "testapp" / "app.toml"),
                            ("recipes/testapp/recipes/catch.toml", copy)])
     assert done.returncode == 1 and "recipes/testapp/recipes/catch.toml" in done.stdout, done.stdout + done.stderr
