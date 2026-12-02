@@ -154,12 +154,14 @@ def test_k15_picture_and_sound_plan_their_tools_against_the_real_specs(real):
 
 @pytest.mark.parametrize("step, match", [
     ('do = "picture"', "exactly one of file or qr_text"),
-    ('do = "picture"\nfile = "a.png"\nqr_text = "x"', "exactly one of file or qr_text"),
+    ('do = "picture"\nfile = "/a/a.png"\nqr_text = "x"', "exactly one of file or qr_text"),
     ('do = "sound"', "exactly one of file or tone_hz"),
-    ('do = "sound"\nfile = "a.wav"\ntone_hz = 440', "exactly one of file or tone_hz"),
+    ('do = "sound"\nfile = "/a/a.wav"\ntone_hz = 440', "exactly one of file or tone_hz"),
     ('do = "sound"\ntone_hz = 10', "tone_hz"),
     ('do = "sound"\ntone_hz = 440\nseconds = 61', "seconds"),
     ('do = "picture"\nqr_text = "x"\nseconds = 0', "seconds"),
+    ('do = "picture"\nfile = "shot.png"', "absolute path"),
+    ('do = "sound"\nfile = "beep.wav"', "absolute path"),
 ])
 def test_k15_picture_and_sound_refuse_a_bad_step(real, step, match):
     with pytest.raises(RecipeError, match=match):

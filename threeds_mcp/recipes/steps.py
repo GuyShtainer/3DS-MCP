@@ -14,6 +14,7 @@ constants only (``overrun_s``), so a changed constant changes the budget with it
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -150,6 +151,19 @@ def _pattern(regex: re.Pattern[str], what: str) -> Callable[[Any], str]:
     def check(value: Any) -> str:
         if type(value) is not str or regex.fullmatch(value) is None:
             raise ParamError(f"must be {what}")
+        return value
+
+    return check
+
+
+def _absolute_file(what: str) -> Callable[[Any], str]:
+    """A picture or sound ``file``: text that is an absolute path (the stimulus tools refuse a relative one mid-run)."""
+
+    def check(value: Any) -> str:
+        if type(value) is not str or not value:
+            raise ParamError(f"must be {what}")
+        if not os.path.isabs(value):
+            raise ParamError(f"must be an absolute path to {what}")
         return value
 
     return check
@@ -526,9 +540,9 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("audio", ("n3ds_audio_capture",), "observe",
        params=(Param("seconds", _audio_seconds), Param("input", _enum("cable", "room")))),
     _t("picture", ("n3ds_show_picture",), "host", local=True,
-       params=(Param("file", _pattern(re.compile(r".+"), "a picture file path")), Param("qr_text", _qr_text), Param("seconds", _stimulus_seconds))),
+       params=(Param("file", _absolute_file("a picture file")), Param("qr_text", _qr_text), Param("seconds", _stimulus_seconds))),
     _t("sound", ("n3ds_play_sound",), "host", local=True,
-       params=(Param("file", _pattern(re.compile(r".+"), "a sound file path")), Param("tone_hz", _int(_stimuli.TONE_HZ_MIN, _stimuli.TONE_HZ_MAX)),
+       params=(Param("file", _absolute_file("a sound file")), Param("tone_hz", _int(_stimuli.TONE_HZ_MIN, _stimuli.TONE_HZ_MAX)),
                Param("seconds", _stimulus_seconds))),
     _unbuilt("mem_read", "n3ds_mem_read", "observe", rev3=True),
     _unbuilt("mem_search", "n3ds_mem_search", "observe", rev3=True),
