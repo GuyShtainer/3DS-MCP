@@ -304,6 +304,7 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         args = {"symbol": p["name"], "value": p.get("value", 0), **_only(p, "op", "timeout_s", "poll_ms")}
         if p.get("op", "eq") != "changed" and "value" not in p:
             raise RecipeError("invalid", f"{ctx.where(step)}: wait_global needs a value unless op is changed")
+        _wait_checks(ctx, step, ctx.symbols[p["name"]], p.get("op", "eq"), p.get("value", 0))
         return [("n3ds_wait_for_global", args)], 0.0
     if do == "override":
         return [("n3ds_probe_override", {"app": app, "values": dict(p["values"])})], 0.0
@@ -384,6 +385,18 @@ def _var_check(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any],
     size = length or (symbol.size - offset if symbol.size is not None else None)
     if size is not None and size not in (1, 2, 4, 8):
         raise RecipeError("mismatch", f"{ctx.where(step)}: a var check needs a 1, 2, 4 or 8 byte read; {symbol.name} reads {size}")
+
+
+def _wait_checks(ctx: _Context, step: Step, symbol: Any, op: str, value: int) -> None:
+    """``wait_global`` refuses at plan time what ``n3ds_wait_for_global`` would refuse after the launch (as ``var`` does): a symbol that is
+    not 1, 2, 4 or 8 bytes, a negative ``ge``/``le`` value, and a value that does not fit the symbol's size."""
+    size = symbol.size
+    if size is not None and size not in (1, 2, 4, 8):
+        raise RecipeError("mismatch", f"{ctx.where(step)}: wait_global reads 1, 2, 4 or 8 bytes; {symbol.name} is {size}")
+    if op in ("ge", "le") and value < 0:
+        raise RecipeError("invalid", f"{ctx.where(step)}: wait_global compares the raw unsigned value; ge and le need a value of 0 or more")
+    if op != "changed" and size is not None and not -(1 << (size * 8 - 1)) <= value < (1 << (size * 8)):
+        raise RecipeError("mismatch", f"{ctx.where(step)}: the value does not fit {symbol.name}'s {size} byte(s)")
 
 
 def _compatible(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any]) -> None:

@@ -852,3 +852,39 @@ def test_a_wait_global_step_needs_a_manifest_symbol_and_a_value_unless_changed()
 
     refused("mismatch", "g_nope is not in the manifest", text=wait('name = "g_nope"\nvalue = 1\n'), name="mini")
     refused("invalid", "needs a value unless op is changed", text=wait('name = "g_frame"\n'), name="mini")
+
+
+@pytest.mark.parametrize("extra, code, words", [
+    ('name = "g_shot"\nvalue = 1\n', "mismatch", "reads 1, 2, 4 or 8 bytes; g_shot is 44"),
+    ('name = "g_frame"\nvalue = -1\nop = "ge"\n', "invalid", "ge and le need a value of 0 or more"),
+    ('name = "g_frame"\nvalue = -1\nop = "le"\n', "invalid", "ge and le need a value of 0 or more"),
+    ('name = "g_frame"\nvalue = 4294967296\n', "mismatch", "does not fit g_frame's 4 byte"),
+    ('name = "g_frame"\nvalue = -2147483649\n', "mismatch", "does not fit g_frame's 4 byte"),
+])
+def test_a_wait_global_step_the_tool_would_refuse_is_refused_at_plan_time(extra, code, words):
+    """K22-STEP S2: as strict as ``var``: the symbol size, the sign for ge/le and the value's fit are checked before the launch."""
+    text = MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "wait_global"\n{extra}' + TAIL_END
+    refused(code, words, text=text, name="mini")
+
+
+def test_a_wait_global_step_at_the_edges_of_the_symbol_size_still_plans():
+    def wait(extra: str) -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "wait_global"\nname = "g_frame"\n{extra}' + TAIL_END
+
+    for extra in ("value = 4294967295\n", "value = -2147483648\n", 'value = 0\nop = "ge"\n', 'value = 99\nop = "changed"\n'):
+        run_plan(wait(extra), "mini")
+
+
+def test_the_test_doubles_wait_price_equals_the_real_wait_budget():
+    """K22-STEP N2: the fake ``_wait_budget`` in the support module follows the real tool's budget at default calibration."""
+    from pathlib import Path
+
+    from tests.recipe_rf_support import _wait_budget
+    from threeds_mcp.calibration import default_flags, default_params, Calibration
+    from threeds_mcp.gdb.inspect import build_inspect_tools
+
+    calibration = Calibration(path=Path("unused"), inert=True, reason="defaults", digest="", params=default_params(), flags=default_flags())
+    real = next(spec for spec in build_inspect_tools(None, None, calibration) if spec.name == "n3ds_wait_for_global")
+    for timeout in (1, 30, 120):
+        args = {"timeout_s": timeout}
+        assert _wait_budget(args).deadline_s == real.budget_for(args).deadline_s == timeout + 22
