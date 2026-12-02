@@ -56,8 +56,8 @@ are `RECIPE_INVALID` with their own words, and no step name matches the online p
   `n3ds_var` returns for a 1, 2, 4 or 8 byte read. A false check is FAILED `EXPECT_FAILED`; a read with no integer
   `value` (a longer variable) is FAILED too, never a pass.
   The value is the raw unsigned integer (an `i32` holding -1 reads 4294967295, so `< 0` is never true). At check time
-  a `var` check whose `value` is not a whole number, or whose read is not 1, 2, 4 or 8 bytes, is refused
-  (`RECIPE_MISMATCH`).
+  a `var` check whose `value` is not a whole number or is negative, or whose read is not 1, 2, 4 or 8 bytes (the read is
+  `length`, or the symbol's size minus `offset` when `length` is 0 or absent), is refused (`RECIPE_MISMATCH`).
 - `crash_check` needs no catch: the runner picks the catch log or the error-screen check by the catch's state.
 
 ## Evidence key

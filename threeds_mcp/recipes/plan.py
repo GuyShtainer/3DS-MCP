@@ -267,7 +267,7 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
     if do == "var":
         _known_symbol(ctx, step, p["name"])
         if "check" in p:
-            _var_check(ctx, step, ctx.symbols[p["name"]], p["check"], p.get("length"))
+            _var_check(ctx, step, ctx.symbols[p["name"]], p["check"], p.get("length"), p.get("offset", 0))
         return [("n3ds_var", _only(p, "name", "offset", "length"))], 0.0
     if do == "override":
         return [("n3ds_probe_override", {"app": app, "values": dict(p["values"])})], 0.0
@@ -337,12 +337,15 @@ def _symbol(ctx: _Context, step: Step, name: str) -> Any:
     return symbol
 
 
-def _var_check(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any], length: int | None) -> None:
+def _var_check(ctx: _Context, step: Step, symbol: Any, check: Mapping[str, Any], length: int | None, offset: int = 0) -> None:
     """A ``var`` check compares the raw unsigned integer ``n3ds_var`` returns for a 1, 2, 4 or 8 byte read (K7-4 C3 S3)."""
     value = check["value"]
     if type(value) is not int:
         raise RecipeError("mismatch", f"{ctx.where(step)}: a var check compares the raw unsigned integer; the value must be a whole number")
-    size = length if length is not None else symbol.size
+    if value < 0:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: a var check compares an unsigned integer; the value must be 0 or more")
+    # The size n3ds_var reads (gdb/inspect.py: ``length or symbol.size - offset``; length 0 means the whole rest).
+    size = length or (symbol.size - offset if symbol.size is not None else None)
     if size is not None and size not in (1, 2, 4, 8):
         raise RecipeError("mismatch", f"{ctx.where(step)}: a var check needs a 1, 2, 4 or 8 byte read; {symbol.name} reads {size}")
 

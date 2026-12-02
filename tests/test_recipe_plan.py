@@ -665,6 +665,18 @@ def test_a_var_check_must_be_a_whole_number_on_a_1_2_4_or_8_byte_read():
     assert run_plan(var("g_shot", '{ op = ">", value = 0 }', "length = 4\n"), "mini")  # a 4-byte slice of the 44-byte variable is fine
 
 
+def test_a_var_check_sizes_the_read_as_n3ds_var_does_and_refuses_a_negative_value():
+    """K7-4 tail S-A and N-B: the size is ``length or symbol.size - offset``; the compare is unsigned, so a negative value is refused."""
+    def var(name: str, check: str, extra: str = "") -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "var"\nname = "{name}"\n{extra}check = {check}\n' + TAIL_END
+
+    refused("mismatch", "1, 2, 4 or 8 byte", text=var("g_frame", '{ op = ">", value = 0 }', "offset = 1\n"), name="mini")  # reads 3 bytes
+    assert run_plan(var("g_shot", '{ op = ">", value = 0 }', "offset = 40\n"), "mini")  # reads the last 4 of 44
+    assert run_plan(var("g_frame", '{ op = ">", value = 0 }', "length = 0\n"), "mini")  # 0 is the whole symbol
+    refused("mismatch", "0 or more", text=var("g_frame", '{ op = ">", value = -1 }'), name="mini")
+    refused("mismatch", "0 or more", text=var("g_frame", '{ op = "!=", value = -1 }'), name="mini")
+
+
 # ---------------------------------------------------------------- D21: the kinds that are not built or not registered
 UNBUILT = sorted(d for d, t in STEP_TYPES.items() if not t.built)
 REFUSED = sorted((d, t.refused) for d, t in STEP_TYPES.items() if t.refused)
