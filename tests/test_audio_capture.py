@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
-from threeds_mcp.screens import audio
+from threeds_mcp.screens import audio, consent
 from threeds_mcp.screens.audio import AudioRun, analyse, build_audio_tools, capture_locks
 from threeds_mcp.server.results import Reason, ResultClass, Refused
 
@@ -177,7 +177,7 @@ async def test_room_is_refused_without_the_yes_and_nothing_is_started(tmp_path):
 
 
 async def test_room_with_the_yes_says_room_sound_and_uses_the_room_mic(tmp_path):
-    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r1")
+    consent.write_flag(tmp_path, audio.ROOM_MIC_FLAG, "r1")
     spec, runner = rig(tmp_path, current=RUN)
     res = await call(spec, input="room")
     assert res.cls is ResultClass.OK and res.text.startswith("room sound:") and res.data["room_sound"] is True
@@ -351,13 +351,13 @@ async def test_a_link_at_the_audio_folder_is_refused_before_any_command(tmp_path
 
 
 async def test_the_room_yes_must_name_the_open_run(tmp_path):
-    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r0-older")
+    consent.write_flag(tmp_path, audio.ROOM_MIC_FLAG, "r0-older")
     spec, runner = rig(tmp_path, current=RUN)
     assert (await call(spec, input="room")).reason is Reason.ROOM_MIC_NOT_ALLOWED  # another run's yes
-    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r1")
+    consent.write_flag(tmp_path, audio.ROOM_MIC_FLAG, "r1")
     spec, runner2 = rig(tmp_path / "x", current=None)
     (tmp_path / "x").mkdir(exist_ok=True)
-    (tmp_path / "x" / audio.ROOM_MIC_FLAG).write_text("r1")
+    consent.write_flag(tmp_path / "x", audio.ROOM_MIC_FLAG, "r1")
     assert (await call(spec, input="room")).reason is Reason.ROOM_MIC_NOT_ALLOWED  # no run open
     assert runner.commands == [] and runner2.commands == []
 
@@ -607,7 +607,7 @@ async def test_the_cable_takes_300_s_and_refuses_300_5(tmp_path):
 
 
 async def test_the_room_stays_at_30_s_even_with_the_yes(tmp_path):
-    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r1")
+    consent.write_flag(tmp_path, audio.ROOM_MIC_FLAG, "r1")
     spec, runner = rig(tmp_path, current=RUN)
     res = await call(spec, seconds=31, input="room")
     assert res.reason is Reason.BAD_ARGUMENT and runner.commands == []
