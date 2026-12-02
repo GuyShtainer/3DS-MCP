@@ -105,8 +105,8 @@ do = "soak_summary"
 ```
 
 - The block runs after the `[[step]]` list and before `[[finally]]`. One block; 1 to 8 body steps from `screenshot`,
-  `expect_probe`, `hang`, `health`, `preflight` and `var`. No input step, no nested block, no `ask_human`; anything else is
-  `RECIPE_INVALID`. `wait_global` is not allowed yet (it needs K22).
+  `expect_probe`, `hang`, `health`, `preflight`, `var` and `wait_global`. No input step, no nested block, no `ask_human`; anything else is
+  `RECIPE_INVALID`.
 - **One pass is one `n3ds_recipe_next`.** The call for pass k sleeps to its mark (start of pass 0 plus k times `every_s`,
   never more than `every_s`), then runs the pass. A pass that starts after its mark is `late` (counted, never moved: the
   marks are absolute). One call (the sleep, the pass, the finally reserve) must fit 600 s, or the recipe is `RECIPE_INVALID`.

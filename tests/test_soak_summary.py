@@ -210,3 +210,16 @@ def test_a_refused_or_unknown_hang_is_named_and_not_counted_as_a_check(tmp_path)
 def test_the_entry_records_the_class_of_the_hang_step():
     refused_hang = types.SimpleNamespace(id="h", do="hang", cls=ResultClass.REFUSED, data={})
     assert soak_pass_entry(2, False, 0.0, [refused_hang])["hang"] == {"hung": None, "source": "", "class": "REFUSED"}
+
+
+def test_a_pass_that_waited_by_interrupt_is_marked_and_a_running_read_is_not():
+    """K22-STEP (A6): the pass records ``interrupt_wait`` from its wait_global reply's ``read_mode``; the summary lists those passes."""
+    recs = [
+        [types.SimpleNamespace(id="w", do="wait_global", cls=ResultClass.OK, data={"read_mode": "interrupt", "polls": 3})],
+        [types.SimpleNamespace(id="w", do="wait_global", cls=ResultClass.OK, data={"read_mode": "running", "polls": 3})],
+        [types.SimpleNamespace(id="w", do="wait_global", cls=ResultClass.FAILED, data={"polls": 2})],
+        [types.SimpleNamespace(id="w", do="wait_global", cls=ResultClass.FAILED, data={"read_mode": "interrupt", "polls": 9})],
+    ]
+    rows = [soak_pass_entry(k, False, 90.0 * k, r, 4) for k, r in enumerate(recs)]
+    assert [bool(e.get("interrupt_wait")) for e in rows] == [True, False, False, True]
+    assert summarise(rows, "r")["interrupt_waits"] == [0, 3]

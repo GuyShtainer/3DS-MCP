@@ -220,7 +220,8 @@ def test_the_header_catch_is_the_default_of_launch():
 
 
 @pytest.mark.parametrize("step", ['do = "hang"', 'do = "break"\nat = "g_frame"', 'do = "watchpoint"\nvar = "g_frame"',
-                                  'do = "var"\nname = "g_frame"\ncheck = { op = "==", value = 1 }'])
+                                  'do = "var"\nname = "g_frame"\ncheck = { op = "==", value = 1 }',
+                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1'])
 def test_catch_kinds_need_a_live_catch(step):
     refused(with_steps(step, final=CATCH_FINALLY), "no live catch")
     assert parse(with_steps('do = "catch"', step, final=CATCH_FINALLY))
@@ -291,3 +292,18 @@ def test_the_console_key_is_a_console_id_and_stays_on_the_step():
     step = parse(with_steps('do = "sleep"\nseconds = 1\nconsole = "c1"')).steps[0]
     assert step.console == "c1"
     refused(with_steps('do = "sleep"\nseconds = 1\nconsole = "A B"'), "console id")
+
+
+@pytest.mark.parametrize("step", ['do = "wait_global"\nvalue = 1', 'do = "wait_global"\nname = "g_frame"\nvalue = 1\nop = "lt"',
+                                  'do = "wait_global"\nname = "0x121000"\nvalue = 1', 'do = "wait_global"\nname = "g_frame"\nvalue = 1.5',
+                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 0',
+                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 121',
+                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1\nmode = "interrupt"'])
+def test_a_bad_wait_global_step_is_invalid(step):
+    refused(with_steps('do = "catch"', step, final=CATCH_FINALLY), "wait_global|name|op|value|timeout_s|mode|symbol")
+
+
+def test_a_valid_wait_global_step_parses_with_every_op():
+    for op in ("eq", "ne", "ge", "le", "changed"):
+        assert parse(with_steps('do = "catch"', f'do = "wait_global"\nname = "g_frame"\nvalue = 2\nop = "{op}"\ntimeout_s = 5\npoll_ms = 100',
+                                final=CATCH_FINALLY))

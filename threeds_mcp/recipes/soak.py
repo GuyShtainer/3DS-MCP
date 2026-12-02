@@ -94,6 +94,9 @@ def soak_pass_entry(k: int, late: bool, t_s: float, records: Sequence[Any], time
         elif r.do == "hang":
             entry["hang"] = {"hung": data.get("hung") if isinstance(data.get("hung"), bool) else None, "source": str(data.get("source", ""))[:40],
                              "class": r.cls.name}
+        elif r.do == "wait_global":  # A6: a wait read by interrupt halts the app, so that pass's frame p99 is disturbed
+            if data.get("read_mode") == "interrupt":
+                entry["interrupt_wait"] = True
         elif r.do == "preflight":
             entry["battery"] = {"pct": _int(data.get("battery_pct")), "charging": data.get("charging") if isinstance(data.get("charging"), bool) else None}
         elif r.do == "screenshot":
@@ -155,7 +158,7 @@ def summarise(entries: Sequence[Mapping[str, Any]], run: str) -> dict[str, Any]:
         "battery": {"first_pct": battery[0] if battery else None, "last_pct": battery[-1] if battery else None,
                     "drop_pct": battery[0] - battery[-1] if battery else None},  # fmt: skip
         "hang": {"checks": hang_checks, "hung_passes": hangs, "not_checked": unchecked},
-        "interrupt_waits": [],  # wait_global is not in this server yet (K22): nothing to mark
+        "interrupt_waits": [e.get("pass") for e in entries if e.get("interrupt_wait") is True],  # the passes a wait_global by interrupt disturbed
     }  # fmt: skip
 
 

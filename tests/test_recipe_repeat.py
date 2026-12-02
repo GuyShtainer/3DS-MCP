@@ -48,6 +48,12 @@ def invalid(text: str, match: str, code: str = "invalid") -> None:
     assert info.value.code == code
 
 
+def test_a_wait_global_step_is_allowed_in_a_repeat_body():
+    body = BODY + '[[repeat.step]]\ndo = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 5\n'
+    assert run_plan(recipe(body=body), "mini").repeat is not None
+    invalid(recipe(body=body.replace('name = "g_frame"', 'name = "0x1"')), "symbol|name")
+
+
 def test_a_valid_block_plans_one_segment_per_pass_with_the_lease_note():
     plan = run_plan(recipe(), "mini")
     assert plan.repeat is not None and plan.repeat.times == 40 and plan.segments == plan.repeat.first_segment + 40

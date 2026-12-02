@@ -24,6 +24,7 @@ from threeds_mcp.appprobe.request import encode_override_fields
 from threeds_mcp.buttons import is_button
 from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
+from threeds_mcp.gdb.inspect import WAIT_OPS, WAIT_POLL_MS_MAX, WAIT_POLL_MS_MIN, WAIT_TIMEOUT_MAX_S
 from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
 from threeds_mcp.link import client as _link
 from threeds_mcp.screens import audio as _audio
@@ -105,6 +106,13 @@ def _number(low: float, high: float) -> Callable[[Any], float]:
         return value
 
     return check
+
+
+def _wait_value(value: Any) -> int:
+    """``wait_global``'s ``value``: a whole number the largest global (8 bytes) can hold, signed or not; the tool's own size check follows."""
+    if not _is_int(value) or not -(1 << 63) <= value < (1 << 64):
+        raise ParamError("must be a whole number that fits 8 bytes")
+    return value
 
 
 def _bool(value: Any) -> bool:
@@ -476,6 +484,9 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("var", ("n3ds_var",), "observe", overrun_s=GDB_OVERRUN_S, needs_catch=True,
        params=(Param("name", _symbol("var.name"), True), Param("offset", _int(0, 1 << 20)), Param("length", _int(0, 4096)),
                Param("check", check_var, True))),
+    _t("wait_global", ("n3ds_wait_for_global",), "observe", overrun_s=GDB_OVERRUN_S, needs_catch=True,
+       params=(Param("name", _symbol("wait_global.name"), True), Param("op", _enum(*WAIT_OPS)), Param("value", _wait_value),
+               Param("timeout_s", _int(1, int(WAIT_TIMEOUT_MAX_S))), Param("poll_ms", _int(WAIT_POLL_MS_MIN, WAIT_POLL_MS_MAX)))),
     _t("override", ("n3ds_probe_override",), "act", params=(Param("values", _override_values, True),)),
     _t("override_clear", ("n3ds_probe_override_clear",), "act", final_ok=True),
     _t("script", ("n3ds_probe_script",), "act",
@@ -510,8 +521,8 @@ PROOF_SAFE_STEPS = frozenset({"close", "install"})
 # A screen step needs a context set first by one of these (PLAN 4.6.1).
 CONTEXT_SETTERS = frozenset({"context", "launch", "catch"})
 SCREEN_STEPS = frozenset({"screenshot", "wait_change", "expect_screen"})
-# The steps a ``[[repeat]]`` body may hold (A6): observe and probe kinds only (``wait_global`` joins once K22's row lands).
-REPEAT_KINDS = frozenset({"screenshot", "expect_probe", "hang", "health", "preflight", "var"})
+# The steps a ``[[repeat]]`` body may hold (A6): observe and probe kinds only, ``wait_global`` among them (A6:412).
+REPEAT_KINDS = frozenset({"screenshot", "expect_probe", "hang", "health", "preflight", "var", "wait_global"})
 REPEAT_EVERY_RANGE = (1, 60)
 FSMATRIX_NAME = "fsmatrix.csv"  # always held, whatever log_read_running says (PLAN 4.6.4, review 2 m8)
 

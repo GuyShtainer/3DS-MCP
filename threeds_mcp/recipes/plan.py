@@ -299,6 +299,12 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         if "check" in p:
             _var_check(ctx, step, ctx.symbols[p["name"]], p["check"], p.get("length"), p.get("offset", 0))
         return [("n3ds_var", _only(p, "name", "offset", "length"))], 0.0
+    if do == "wait_global":
+        _known_symbol(ctx, step, p["name"])
+        args = {"symbol": p["name"], "value": p.get("value", 0), **_only(p, "op", "timeout_s", "poll_ms")}
+        if p.get("op", "eq") != "changed" and "value" not in p:
+            raise RecipeError("invalid", f"{ctx.where(step)}: wait_global needs a value unless op is changed")
+        return [("n3ds_wait_for_global", args)], 0.0
     if do == "override":
         return [("n3ds_probe_override", {"app": app, "values": dict(p["values"])})], 0.0
     if do == "override_clear":

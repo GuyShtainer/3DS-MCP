@@ -162,6 +162,7 @@ async def n3ds_hang_check(session: Any, seconds: int = 10, source: str = "auto")
 async def n3ds_break(session: Any, at: str, on: bool = True) -> None: ...
 async def n3ds_watchpoint(session: Any, var: str, kind: str = "write", on: bool = True, size: int = 4) -> None: ...
 async def n3ds_var(session: Any, name: str, offset: int = 0, length: int = 0) -> None: ...
+async def n3ds_wait_for_global(session: Any, symbol: str, value: int, timeout_s: float = 30, op: str = "eq", poll_ms: int = 250) -> None: ...
 async def n3ds_probe_override(session: Any, app: str, values: dict[str, Any]) -> None: ...
 async def n3ds_probe_override_clear(session: Any, app: str) -> None: ...
 async def n3ds_probe_script(session: Any, app: str, file: str) -> None: ...
@@ -196,6 +197,11 @@ def _input_budget(args: Mapping[str, Any]) -> ToolBudget:
     return input_budget(500)
 
 
+def _wait_budget(args: Mapping[str, Any]) -> ToolBudget:
+    """The real tool's shape (gdb/inspect.py): the timeout plus 4 RSP timeouts (5 s each) plus the halt budget (2 s)."""
+    return ToolBudget.of(float(args.get("timeout_s", 30)) + 4 * 5 + 2)
+
+
 def make_specs(*, without: tuple[str, ...] = ()) -> dict[str, ToolSpec]:
     """Specs shaped like the real ones (names, parameters, kinds, GDB use, flags). ``without`` leaves tools out (not built)."""
     short = ToolBudget.of(4.0)
@@ -218,6 +224,7 @@ def make_specs(*, without: tuple[str, ...] = ()) -> dict[str, ToolSpec]:
         (n3ds_break, Kind.CONSOLE, ToolBudget.of(10.0), {"needs_gdb": True}),
         (n3ds_watchpoint, Kind.CONSOLE, ToolBudget.of(10.0), {"needs_gdb": True}),
         (n3ds_var, Kind.CONSOLE, ToolBudget.of(10.0), {"needs_gdb": True}),
+        (n3ds_wait_for_global, Kind.CONSOLE, _wait_budget, {"needs_gdb": True}),
         (n3ds_probe_override, Kind.CONSOLE, ToolBudget.of(10.0), {"needs_gdb": True}),
         (n3ds_probe_override_clear, Kind.CONSOLE, ToolBudget.of(10.0), {"needs_gdb": True}),
         (n3ds_probe_script, Kind.CONSOLE, ToolBudget.of(10.0), {"needs_gdb": True}),

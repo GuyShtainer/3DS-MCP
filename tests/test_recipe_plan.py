@@ -95,7 +95,7 @@ def test_every_step_type_names_its_tools_and_kind_as_the_table_does():
     assert {d for d, t in STEP_TYPES.items() if t.proves_closed} == {"install", "close", "processes"}
     assert {d for d, t in STEP_TYPES.items() if t.timed_ok} == {"press", "sequence", "touch", "swipe", "home", "sleep", "launch"}
     assert {d for d, t in STEP_TYPES.items() if t.test_app_only} == {"clock"}
-    assert {d for d, t in STEP_TYPES.items() if t.needs_catch} == {"hang", "break", "watchpoint", "var"}
+    assert {d for d, t in STEP_TYPES.items() if t.needs_catch} == {"hang", "break", "watchpoint", "var", "wait_global"}
     assert {d for d, t in STEP_TYPES.items() if t.no_catch} == {"install", "save_copy", "kit_save"}
     assert {d for d, t in STEP_TYPES.items() if t.may_stop_catch} == {"break", "watchpoint"}
 
@@ -828,3 +828,27 @@ def test_install_overrun_comes_from_the_link_tools_own_bounds():
 
     assert steps_module.INSTALL_OVERRUN_S == link.IO_TIMEOUT_S + link.POLL_S == 11.0
     assert STEP_TYPES["install"].overrun_s == steps_module.INSTALL_OVERRUN_S
+
+
+def test_a_wait_global_step_plans_the_tool_call_and_prices_the_tools_bound_plus_the_shield():
+    """K22-STEP: ``wait_global`` calls ``n3ds_wait_for_global`` with its fields; the price is the tool's bound (timeout + 4 RSP + halt, 22 s
+    in the fake as in the server) plus the GDB shield and the step overhead, so it grows one for one with ``timeout_s``."""
+    def wait(extra: str) -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "wait_global"\nname = "g_frame"\n{extra}' + TAIL_END
+
+    short = run_plan(wait("value = 3\ntimeout_s = 20\nop = \"ge\"\npoll_ms = 500\n"), "mini")
+    step = short.main_steps[-1]
+    assert step.calls[0].tool == "n3ds_wait_for_global"
+    assert dict(step.calls[0].args) == {"symbol": "g_frame", "value": 3, "timeout_s": 20, "op": "ge", "poll_ms": 500}
+    assert step.budget_s == 20 + 22 + steps_module.GDB_OVERRUN_S + deadlines.RECIPE_STEP_OVERHEAD_S
+    long = run_plan(wait("value = 3\ntimeout_s = 50\n"), "mini").main_steps[-1].budget_s
+    assert long - step.budget_s == 30
+    assert run_plan(wait('op = "changed"\n'), "mini").main_steps[-1].calls[0].args["value"] == 0  # changed ignores the value
+
+
+def test_a_wait_global_step_needs_a_manifest_symbol_and_a_value_unless_changed():
+    def wait(extra: str) -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "wait_global"\n{extra}' + TAIL_END
+
+    refused("mismatch", "g_nope is not in the manifest", text=wait('name = "g_nope"\nvalue = 1\n'), name="mini")
+    refused("invalid", "needs a value unless op is changed", text=wait('name = "g_frame"\n'), name="mini")
