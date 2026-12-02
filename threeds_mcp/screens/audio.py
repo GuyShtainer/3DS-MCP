@@ -33,6 +33,7 @@ from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
 from threeds_mcp.screens.consent import ROOM_MIC_FLAG, clear_flag, flag_yes
 from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.fixlines import STIMULUS_BUSY_PREFIX
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -268,7 +269,7 @@ def stimulus_lock(directory: Path, tool: str, console_id: str = "n1") -> Iterato
     record = {"pid": os.getpid(), "console": console_id, "tool": tool, "since": time.time()}
     held = _try_lock(directory / BUDGET_FOLDER, STIMULI_LOCK, record)
     if isinstance(held, str):
-        raise Refused(Reason.AUDIO_BUSY, f"another picture or sound holds the Mac's screen and speakers ({held})")
+        raise Refused(Reason.AUDIO_BUSY, f"{STIMULUS_BUSY_PREFIX} the Mac's screen and speakers ({held})")
     try:
         yield
     finally:
