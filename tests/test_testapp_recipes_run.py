@@ -70,6 +70,7 @@ class FakeConsole(FakeExec):
         self.catch = "none"
         self.saved = 0
         self.peeked: list[str] = []
+        self.breaks: set[str] = set()  # the breaks set and not yet cleared (the real tool refuses to clear one never set)
 
     async def catch_state(self) -> str:
         return self.catch
@@ -89,10 +90,17 @@ class FakeConsole(FakeExec):
             return ok("launched", pid=21)
         if tool == "n3ds_kill":
             self.running, self.catch = False, "none"
+            self.breaks.clear()
             return ok("killed", killed=True)
         if tool == "n3ds_break":  # the real tool's refusals (breaks.py parse_at / in_text): only a function of the ELF, in the app's own code
             at = str(args["at"])
+            if not args.get("on", True):  # the real tool refuses to clear a break that is not set
+                if at not in self.breaks:
+                    return refused(Reason.BAD_ARGUMENT, f"no break is set at {at}")
+                self.breaks.discard(at)
+                return ok("breakpoint cleared")
             if at in TEXT_SYMBOLS:
+                self.breaks.add(at)
                 return ok("breakpoint set", address=0x100000)
             if at.lower().startswith("0x") and 0x100000 <= int(at, 16) < 0x110000:
                 return ok("breakpoint set", address=int(at, 16))
@@ -101,6 +109,7 @@ class FakeConsole(FakeExec):
             return refused(Reason.BAD_ARGUMENT, f"{at!r} is not a function of the caught app's ELF; give a function name, name+offset or a 0x address")
         if tool == "n3ds_catch_end":
             self.catch = "none"
+            self.breaks.clear()
             return ok("catch ended")
         if tool == "n3ds_peek":
             name = args["names"][0]
@@ -143,18 +152,6 @@ class FakeConsole(FakeExec):
         return [a.get("path", "") for t, a, _ in self.calls if t == tool]
 
 
-def _manifest_of(root: Path):
-    """The Manifest facade of the ``app.toml`` in a copied recipes folder (what ``shipped_manifest`` does for the shipped one)."""
-    import dataclasses
-
-    from threeds_mcp.manifests import parse_manifest, to_facade
-    from threeds_mcp.server.facade import Manifest
-
-    model = parse_manifest("testapp", (root / "testapp" / "app.toml").read_text(), may_claim_test_app=True)
-    known = {f.name for f in dataclasses.fields(Manifest)}
-    return Manifest(**{k: v for k, v in to_facade(model).items() if k in known})
-
-
 def _planned(name: str, specs: Any, tmp_path: Path, inputs: dict[str, str], root: Path | None = None):
     if root is None:
         found = _loaded(name, tmp_path, specs)
@@ -162,7 +159,7 @@ def _planned(name: str, specs: Any, tmp_path: Path, inputs: dict[str, str], root
         found = RecipeLoader(root, tmp_path / "state", log_read_running=_flags(specs)("log_read_running")).find("testapp", name)
     flags = _flags(specs)
     given = {k: v for k, v in inputs.items() if k in found.recipe.inputs}
-    manifest = shipped_manifest() if root is None else _manifest_of(root)
+    manifest = shipped_manifest() if root is None else shipped_manifest(root)
     return plan(found.recipe, manifest, specs, shown(specs, GROUP.get(name, Group.ALL)), sdk_validator(), flags, given,
                 parameters=tool_parameters), found
 
@@ -427,3 +424,15 @@ async def test_human_with_no_guard_is_a_no(tmp_path, real):
     ex = FakeConsole(tmp_path)
     run = _runner("human", real, tmp_path, ex)  # the runner's default asker answers no
     assert await _drive(run) == "UNPROVEN"
+
+
+async def test_the_fake_console_refuses_to_clear_a_break_that_was_never_set(tmp_path: Path) -> None:
+    """N3: like the real n3ds_break, ``on=false`` for a break never set is refused, so a recipe that clears first fails here too."""
+    ex = FakeConsole(tmp_path)
+    parent, call = Parent(), type("Call", (), {"tool": "n3ds_break", "args": {"at": "mcp_break_target", "on": False}})()
+    assert (await ex(parent, call, None)).result.cls is not ResultClass.OK
+    call.args = {"at": "mcp_break_target", "on": True}
+    assert (await ex(parent, call, None)).result.cls is ResultClass.OK
+    call.args = {"at": "mcp_break_target", "on": False}
+    assert (await ex(parent, call, None)).result.cls is ResultClass.OK
+    assert (await ex(parent, call, None)).result.cls is not ResultClass.OK  # already cleared
