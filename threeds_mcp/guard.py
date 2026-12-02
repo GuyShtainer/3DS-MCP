@@ -51,6 +51,7 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -789,6 +790,13 @@ class GuardEngine:
             }
 
 
+@dataclass
+class KeyAsk:
+    """A bind or clear-latch question: like a confirm, its y counts only after it was on screen."""
+
+    drawn_at: float | None = None
+
+
 class KeyHandler:
     """Maps keys to engine calls: g/b/c prompts, y/n on a confirm, and e/n/q, abort first.
 
@@ -805,6 +813,7 @@ class KeyHandler:
         self.prompt_text = ""
         self.message = ""
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
+        self._key_ask: KeyAsk | None = None  # the open bind or clear prompt's drawn mark
         self._target: Client | None = None  # the client a grant or bind prompt names
 
     # -- what the window shows -----------------------------------------------------
@@ -812,17 +821,29 @@ class KeyHandler:
         """Return the confirm being asked now (None while a key prompt is open)."""
         return None if self.prompting else self.engine.active_confirm()
 
-    def mark_drawn(self, request: ConfirmRequest | None = None) -> None:
-        """Called when the window was drawn: the asked confirm is now on screen.
+    def asked(self) -> ConfirmRequest | KeyAsk | None:
+        """Return what the window asks a y of now: the asked confirm, or the open bind/clear prompt."""
+        return self._key_ask if self.prompting else self.engine.active_confirm()
 
-        ``request`` is the confirm that was asked when the frame was composed; it is marked only
+    def mark_drawn(self, request: ConfirmRequest | KeyAsk | None = None) -> None:
+        """Called when the window was drawn: the asked question is now wholly on screen.
+
+        ``request`` is what was asked when the frame was composed (see ``asked``); it is marked only
         if it is still the asked one (None: whichever is asked now).
         """
-        current = self.active_confirm()
+        current = self.asked()
         if request is None:
             request = current
         if request is not None and request is current and request.drawn_at is None:
             request.drawn_at = self._clock()
+
+    def _may_answer(self, ask: ConfirmRequest | KeyAsk | None) -> bool:
+        """The one check every y passes (grant confirm, bind, clear): on screen, for 300 ms, whole."""
+        drawn = None if ask is None else ask.drawn_at
+        if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
+            self.discarded += 1  # typed before the question was on screen: never an answer
+            return False
+        return True
 
     def prompt_line(self) -> str:
         """Return the prompt text for the window (key prompt, else the asked confirm)."""
@@ -883,16 +904,16 @@ class KeyHandler:
         self.prompting = True
         self.mode = mode
         self.prompt_text = ""
+        self._key_ask = KeyAsk() if mode in ("bind", "clear") else None
 
     def _close_prompt(self) -> None:
         self.prompting = False
         self.mode = ""
         self._target = None
+        self._key_ask = None
 
     def _confirm_key(self, request: ConfirmRequest, key: str) -> None:
-        drawn = request.drawn_at
-        if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
-            self.discarded += 1  # typed before the question was on screen: never an answer
+        if not self._may_answer(request):
             return
         if key in ("y", "Y"):
             self.engine.answer_confirm(request, True, "key y")
@@ -905,6 +926,8 @@ class KeyHandler:
             self.message = "cancelled"
             self._close_prompt()
         elif key in ("y", "Y"):
+            if not self._may_answer(self._key_ask):
+                return
             if self.mode == "bind":
                 target = self._target
                 bound = target is not None and self.engine.is_connected(target) and self.engine.bind(target)
@@ -1005,6 +1028,11 @@ class NonBlockingOut:
         fcntl.fcntl(fd, fcntl.F_SETFL, self._flags | os.O_NONBLOCK)
         self.dropped = 0
         self._pending = b""
+
+    @property
+    def fd(self) -> int:
+        """The terminal descriptor."""
+        return self._fd
 
     @property
     def pending(self) -> bool:
@@ -1469,9 +1497,40 @@ ERASE_LINE = "\x1b[K"
 ERASE_BELOW = "\x1b[J"
 
 
+TOO_SMALL_LINE = "window too small: enlarge it to answer"
+REPAINT_S = 2.0  # an unchanged frame is written again this often (the screen may have been cleared)
+MIN_PROMPT_COLS = 10
+
+
+def _cells(char: str) -> int:
+    """Return the terminal cells ``char`` takes: 0 for a combining mark, 2 for a wide or full-width one."""
+    if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def _width(text: str) -> int:
+    """Return the cells ``text`` takes on a terminal row."""
+    return sum(_cells(char) for char in text)
+
+
 def _wrap(text: str, width: int) -> list[str]:
-    """Split ``text`` into rows of at most ``width`` characters (an empty text is one empty row)."""
-    return [text[i : i + width] for i in range(0, len(text), width)] or [""]
+    """Split ``text`` into rows of at most ``width`` terminal cells (an empty text is one empty row)."""
+    rows: list[str] = []
+    row, used = "", 0
+    for char in text:
+        cells = _cells(char)
+        if used + cells > width and row:
+            rows.append(row)
+            row, used = "", 0
+        row += char
+        used += cells
+    return [*rows, row] if row or not rows else rows
+
+
+def _clip(text: str, width: int) -> str:
+    """Return ``text`` cut to at most ``width`` terminal cells."""
+    return _wrap(text, width)[0] if text else ""
 
 
 def _fit_rows(
@@ -1481,56 +1540,59 @@ def _fit_rows(
     keys: str,
     prompt: str,
     size: tuple[int, int],
-) -> list[str]:
-    """Fit the window into ``size`` (columns, rows).
+) -> tuple[list[str], bool]:
+    """Fit the window into ``size`` (columns, rows); return the rows and whether the prompt fits whole.
 
-    Always shown: the prompt (wrapped, never cut), the keys line and the status lines (the least useful
-    status lines go first when even they do not fit). Then, while rows are left: the newest last actions,
-    the banner, and the blank separators. Every row but the prompt's is clipped to the width.
+    Always shown when it fits: the prompt (wrapped by cells, never cut), the keys line and the status lines
+    (the least useful status lines go first when even they do not fit). Then, while rows are left: the
+    newest last actions, the banner, and the blank separators. Every row but the prompt's is clipped to the
+    width. A prompt that does not fit (prompt rows plus one keys row above the window's height, or fewer than
+    ``MIN_PROMPT_COLS`` columns) is replaced by one "too small" row (plus the keys line if room): False.
     """
-    width, height = max(10, size[0] - 1), max(4, size[1])
+    width, height = max(1, size[0] - 1), max(1, size[1])
     prompt_rows = _wrap(prompt, width)
+    if width < MIN_PROMPT_COLS or len(prompt_rows) + 1 > height:
+        rows = [_clip(TOO_SMALL_LINE, width)]
+        if height >= 2:
+            rows.append(_clip(keys, width))
+        return rows, False
     keys_rows = _wrap(keys, width)
     if len(prompt_rows) + len(keys_rows) >= height:
-        keys_rows = [keys[:width]]
+        keys_rows = [_clip(keys, width)]
     room = max(0, height - len(prompt_rows) - len(keys_rows))
     ranked = sorted(range(len(status)), key=lambda i: status[i][0])
     shown = sorted(ranked[:room])
     room -= len(shown)
     kept_actions: list[str] = []
     if room >= 2 and actions:
-        kept_actions = [a[:width] for a in actions[-(room - 1) :]]
+        kept_actions = [_clip(a, width) for a in actions[-(room - 1) :]]
         room -= 1 + len(kept_actions)
-    banner_rows = [banner[:width]] if room >= 1 else []
+    banner_rows = [_clip(banner, width)] if room >= 1 else []
     room -= len(banner_rows)
     gaps = 0
     if banner_rows and kept_actions and len(kept_actions) == len(actions):
         gaps = min(room, 3)  # blank rows after the banner, before the actions, before the keys
     rows: list[str] = [*banner_rows]
     rows += [""] * (1 if gaps >= 1 and banner_rows else 0)
-    rows += [status[i][1][:width] for i in shown]
+    rows += [_clip(status[i][1], width) for i in shown]
     if kept_actions:
         rows += [""] * (1 if gaps >= 2 else 0)
         rows += ["last actions:", *kept_actions]
     rows += [""] * (1 if gaps >= 3 else 0)
-    return [*rows, *keys_rows, *prompt_rows]
+    return [*rows, *keys_rows, *prompt_rows], True
 
 
-def format_screen(
+def compose_frame(
     engine: GuardEngine,
     handler: KeyHandler,
-    mark: bool = True,
     size: tuple[int, int] | None = None,
-) -> str:
-    """Return the guard window text (host, lease, playing, last actions, keys).
+) -> tuple[str, bool]:
+    """Return the guard window text and whether the asked prompt is wholly in it (always True without ``size``).
 
     The text starts with cursor-home and ends every line with erase-to-end-of-line, then erases below,
     so a redraw overwrites in place and never scrolls. ``size`` is (columns, rows): the text is then
-    fitted to it (see ``_fit_rows``); None leaves it whole. ``mark`` starts the asked confirm's 300 ms;
-    the real window passes False and calls ``handler.mark_drawn`` only after the frame was written.
+    fitted to it (see ``_fit_rows``); None leaves it whole.
     """
-    if mark:
-        handler.mark_drawn()
     status = engine.status()
     lease = status["lease_s"]
     lease_text = "none" if lease is None else f"{int(lease // 60)} min {int(lease % 60)} s left"
@@ -1548,15 +1610,50 @@ def format_screen(
     ]  # fmt: skip
     actions = [f"  {a}" for a in status["last_actions"]]
     prompt = handler.prompt_line()
+    fits = True
     if size is None:
         rows = [BANNER, "", *[t for _, t in lines], "", "last actions:", *actions, "", KEYS_LINE, prompt]
     else:
-        rows = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size)
-    return FRAME_HOME + "".join(row + ERASE_LINE + "\r\n" for row in rows[:-1]) + rows[-1] + ERASE_LINE + ERASE_BELOW
+        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size)
+    frame = FRAME_HOME + "".join(row + ERASE_LINE + "\r\n" for row in rows[:-1]) + rows[-1] + ERASE_LINE + ERASE_BELOW
+    return frame, fits
+
+
+def format_screen(
+    engine: GuardEngine,
+    handler: KeyHandler,
+    mark: bool = True,
+    size: tuple[int, int] | None = None,
+) -> str:
+    """Return the guard window text (host, lease, playing, last actions, keys), see ``compose_frame``.
+
+    ``mark`` starts the asked prompt's 300 ms, but only when the prompt fits ``size`` whole; the real
+    window passes False and calls ``handler.mark_drawn`` only after the frame was written.
+    """
+    asked = handler.asked()
+    frame, fits = compose_frame(engine, handler, size)
+    if mark and fits:
+        handler.mark_drawn(asked)
+    return frame
+
+
+def terminal_size(fd: int) -> tuple[int, int]:
+    """Return (columns, rows) of the terminal on ``fd``; (80, 24) from ``shutil`` only when ``fd`` has none.
+
+    ``shutil`` reads the COLUMNS and LINES variables first, and they go stale when the window is resized.
+    """
+    try:
+        size = os.get_terminal_size(fd)
+    except OSError:
+        size = shutil.get_terminal_size((80, 24))
+    return size.columns, size.lines
+
+
+
 
 
 class ScreenPainter:
-    """Draw the guard window: re-read the terminal size each frame, rewrite only a changed frame."""
+    """Draw the guard window: re-read the terminal size each frame, rewrite a changed frame, repaint every 2 s."""
 
     def __init__(
         self,
@@ -1564,24 +1661,40 @@ class ScreenPainter:
         engine: GuardEngine,
         handler: KeyHandler,
         size: Callable[[], tuple[int, int]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._out = out
         self._engine = engine
         self._handler = handler
-        self._size = size or (lambda: tuple(shutil.get_terminal_size((80, 24))))  # type: ignore[arg-type,return-value]
+        self._size = size or (lambda: terminal_size(out.fd))
+        self._clock = clock
         self._on_screen: str | None = None
+        self._on_screen_size: tuple[int, int] | None = None
+        self._written_at = 0.0
 
     def __call__(self) -> None:
-        """Draw once: flush any waiting tail, skip an unchanged frame, start the 300 ms only for a whole frame."""
+        """Draw once.
+
+        The asked prompt's 300 ms starts only after a whole frame that shows the whole prompt was written.
+        A window that cannot show it resets the mark, so no key answers a prompt that is not on screen.
+        An unchanged frame is skipped, except every ``REPAINT_S`` and after a size change (cursor-home
+        rewrite, no clear); that never restarts a running 300 ms.
+        """
+        size = self._size()
+        asked = self._handler.asked()
+        frame, fits = compose_frame(self._engine, self._handler, size)
+        if asked is not None and not fits:
+            asked.drawn_at = None
         if not self._out.flush():
             return
-        asked = self._handler.active_confirm()
-        frame = format_screen(self._engine, self._handler, mark=False, size=self._size())
-        if frame == self._on_screen and (asked is None or asked.drawn_at is not None):
+        now = self._clock()
+        unchanged = frame == self._on_screen and size == self._on_screen_size and now - self._written_at < REPAINT_S
+        if unchanged and (asked is None or not fits or asked.drawn_at is not None):
             return
         if self._out.write(frame):
-            self._on_screen = frame
-            self._handler.mark_drawn(asked)
+            self._on_screen, self._on_screen_size, self._written_at = frame, size, now
+            if fits:
+                self._handler.mark_drawn(asked)
 
 
 def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False) -> int:

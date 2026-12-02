@@ -53,6 +53,8 @@ def test_FINDING_P1_c_can_clear_a_pending_record_that_appeared_while_running():
     handler = KeyHandler(rig.engine)
     handler.handle("c")
     assert handler.prompting and handler.mode == "clear"
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert latchfiles.read_latch() is None
 
@@ -236,8 +238,9 @@ def test_held_terminal_escapes_in_name_question_tool_and_reasons_never_reach_the
     request = rig.engine.request_confirm(4711, EVIL, EVIL, 60.0)
     assert request is not None
     screen = format_screen(rig.engine, KeyHandler(rig.engine))
-    own = screen.replace("\x1b[H", "").replace("\x1b[K", "").replace("\x1b[J", "")
-    assert "\x1b" not in own  # only the frame's own home, erase-line and erase-below
+    # exactly the frame's own sequences: one home, one erase-line per row, one erase-below
+    assert screen.count("\x1b") == 2 + len(screen.split("\r\n"))
+    assert "?[2J" in screen  # the injected escape was turned into a plain "?"
     assert "\x9b" not in screen and "\x07" not in screen and "\u202e" not in screen
 
 

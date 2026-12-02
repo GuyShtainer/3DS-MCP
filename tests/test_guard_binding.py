@@ -236,6 +236,8 @@ def test_unbound_pid_refusal_then_bind_prompt_binds():
     handler = KeyHandler(rig.engine)
     handler.handle("b")
     assert "bind srv pid 10, code AAAA" in handler.prompt_line()
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert rig.engine.bound_client() == client and rig.engine.check_play_caller(10, client.secret) == ""
 
@@ -308,6 +310,8 @@ def test_only_c_then_y_clears_and_removes_both_files():
     handler.handle("y")  # a lone y does nothing
     assert rig.engine.latch_state()[0] is True
     handler.handle("c")
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert rig.engine.latch_state() == (False, "")
     assert not (state_dir() / LATCH_FILE).exists() and not (state_dir() / PENDING_FILE).exists()

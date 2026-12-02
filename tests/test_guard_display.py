@@ -7,7 +7,15 @@ import re
 import pytest
 
 from threeds_mcp import guard as guard_module
-from threeds_mcp.guard import KeyHandler, NonBlockingOut, ScreenPainter, format_screen
+from threeds_mcp.guard import (
+    PROMPT_GRACE_S,
+    TOO_SMALL_LINE,
+    KeyHandler,
+    NonBlockingOut,
+    ScreenPainter,
+    format_screen,
+    terminal_size,
+)
 from tests.test_guard_fixes import Rig
 
 SIZES = [(40, 10), (80, 24), (200, 50)]
@@ -20,11 +28,11 @@ def rows_of(frame: str) -> list[str]:
     return ESC.sub("", frame).split("\r\n")
 
 
-def confirm_rig():
+def confirm_rig(question: str = LONG_Q):
     rig = Rig()
     client = rig.engine.register_hello(4711, "srv", "AAAA")
     rig.engine.bind(client)
-    request = rig.engine.request_confirm(4711, LONG_Q, "tool", 60.0)
+    request = rig.engine.request_confirm(4711, question, "tool", 60.0)
     assert request is not None
     for i in range(30):
         rig.engine.actions.append(f"action number {i}")
@@ -149,3 +157,144 @@ def test_the_size_is_read_again_each_frame(monkeypatch):
     sizes[0] = sizes[1]
     paint()
     assert fake.data.count(b"\x1b[H") == 2
+
+
+# --- GDISP-FIX1: B1 too-small window, M1 cells, M2 repaint, minors, the shared drawn check -----------
+
+HUGE_Q = " ".join(f"word{i}" for i in range(200))[:1000]
+WIDE_Q = "ファイルを削除してもよろしいですか？" * 6
+
+
+def painter_rig(monkeypatch, question: str, size_box: list):
+    rig, request = confirm_rig(question)
+    handler = KeyHandler(rig.engine)
+    out, fake = make_out(monkeypatch, chunk=10**6, budget=10**9)
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: size_box[0], clock=rig.clock)
+    return rig, request, handler, paint, fake
+
+
+def test_B1_a_question_that_does_not_fit_is_never_marked_and_y_does_not_count(monkeypatch):
+    size = [(40, 10)]
+    rig, request, handler, paint, fake = painter_rig(monkeypatch, HUGE_Q, size)
+    paint()
+    assert request.drawn_at is None
+    assert TOO_SMALL_LINE.encode() in fake.data
+    rig.clock.advance(PROMPT_GRACE_S + 1)
+    paint()
+    handler.handle("y")
+    assert not request.done and handler.discarded == 1
+
+
+def test_B1_shrinking_after_a_mark_resets_it_and_enlarging_marks_again(monkeypatch):
+    size = [(200, 50)]
+    rig, request, handler, paint, fake = painter_rig(monkeypatch, HUGE_Q, size)
+    paint()
+    assert request.drawn_at is not None
+    rig.clock.advance(1)
+    size[0] = (40, 10)
+    paint()
+    assert request.drawn_at is None
+    handler.handle("y")
+    assert not request.done and handler.discarded == 1
+    size[0] = (200, 50)
+    paint()
+    assert request.drawn_at is not None
+    handler.handle("y")  # marked just now: the 300 ms are not over
+    assert not request.done
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("y")
+    assert request.done and request.answer is True
+
+
+@pytest.mark.parametrize("size", [(40, 10), (80, 12), (200, 50), (25, 6)])
+def test_a_long_question_fits_by_rows_or_shows_the_too_small_line(size):
+    rig, _ = confirm_rig(HUGE_Q)
+    handler = KeyHandler(rig.engine)
+    rows = rows_of(format_screen(rig.engine, handler, mark=False, size=size))
+    assert len(rows) <= size[1]
+    assert all(guard_module._width(r) <= size[0] - 1 for r in rows)
+    if size[1] < 29 and size[0] < 100:
+        assert rows[0] == TOO_SMALL_LINE[: size[0] - 1]
+
+
+@pytest.mark.parametrize("size", [(40, 10), (80, 24)])
+def test_M1_wide_characters_are_counted_in_cells(size):
+    rig, _ = confirm_rig(WIDE_Q)
+    handler = KeyHandler(rig.engine)
+    frame = format_screen(rig.engine, handler, mark=False, size=size)
+    rows = rows_of(frame)
+    assert len(rows) <= size[1]
+    assert all(guard_module._width(r) <= size[0] - 1 for r in rows)
+    assert "ファイル" in "".join(rows)
+    assert guard_module._width("ab\u0301日") == 4  # a combining mark takes no cell, a wide one two
+
+
+def test_M2_an_unchanged_frame_is_rewritten_every_2_s_without_restarting_the_300_ms(monkeypatch):
+    size = [(80, 24)]
+    rig, request, handler, paint, fake = painter_rig(monkeypatch, LONG_Q, size)
+    paint()
+    first_mark, first_len = request.drawn_at, len(fake.data)
+    rig.clock.advance(1.5)
+    paint()
+    assert len(fake.data) == first_len
+    rig.clock.advance(0.6)
+    paint()
+    assert len(fake.data) > first_len and request.drawn_at == first_mark
+    assert b"\x1b[2J" not in fake.data
+
+
+def test_M2_a_size_change_with_the_same_frame_text_repaints(monkeypatch):
+    size = [(300, 60)]
+    rig = Rig()
+    handler = KeyHandler(rig.engine)
+    out, fake = make_out(monkeypatch, chunk=10**6, budget=10**9)
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: size[0], clock=rig.clock)
+    paint()
+    size[0] = (301, 60)  # nothing new fits in the bigger window: the text stays the same
+    paint()
+    assert fake.data.count(b"\x1b[H") == 2
+
+
+def test_terminal_size_reads_the_fd_not_the_environment(monkeypatch):
+    monkeypatch.setenv("COLUMNS", "999")
+    monkeypatch.setenv("LINES", "999")
+    monkeypatch.setattr(guard_module.os, "get_terminal_size", lambda fd: guard_module.os.terminal_size((70, 20)))
+    assert terminal_size(1) == (70, 20)
+
+    def no_terminal(fd):
+        raise OSError
+
+    monkeypatch.setattr(guard_module.os, "get_terminal_size", no_terminal)
+    monkeypatch.delenv("COLUMNS")
+    monkeypatch.delenv("LINES")
+    assert terminal_size(1) == (80, 24)
+
+
+@pytest.mark.parametrize("kind", ["confirm", "bind", "clear"])
+def test_every_confirm_kind_refuses_y_before_it_is_drawn_and_accepts_it_after(kind):
+    rig = Rig()
+    client = rig.engine.register_hello(4711, "srv", "AAAA")
+    handler = KeyHandler(rig.engine)
+    if kind == "confirm":
+        rig.engine.bind(client)
+        request = rig.engine.request_confirm(4711, "go?", "tool", 60.0)
+    elif kind == "bind":
+        handler.handle("b")
+    else:
+        rig.engine.set_latch("why")
+        handler.handle("c")
+        assert rig.engine.latch_state()[0]
+    handler.handle("y")
+    assert handler.discarded == 1
+    assert (not request.done) if kind == "confirm" else handler.prompting
+    format_screen(rig.engine, handler)  # drawn now
+    handler.handle("y")
+    assert handler.discarded == 2  # the 300 ms are not over
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("y")
+    if kind == "confirm":
+        assert request.done and request.answer is True
+    elif kind == "bind":
+        assert rig.engine.bound_client() == client
+    else:
+        assert rig.engine.latch_state()[0] is False
