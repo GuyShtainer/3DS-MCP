@@ -1,21 +1,24 @@
-"""The batch emulator runner (KIT-K13-FOLLOW F1): the emulator half as ONE job through the toolkit's ``tools/pc/lazpy-py`` wrapper.
+"""The batch emulator runner (KIT-K13-FOLLOW F1, KIT-K13-PYJOB): the emulator half as ONE pyjob through the toolkit's ``tools/pc/lazpy-py`` wrapper.
 
 Every step in ``SUPPORTED_DO`` is open-loop (an input goes in, nothing is read back to decide the next step), so the whole plan
 runs in two passes and the wrapper is called once:
 
 1. **Record.** ``run_emulator`` runs the plan against a ``RecordingHarness``. Each ``advance`` / ``hold`` / ``touch`` becomes frames
    on one input timeline, each ``screens()`` a shot frame (it returns a placeholder PNG), and the calls are logged.
-2. **The job.** One wrapper call runs the timeline (``emu_batch_boot.py``), takes the shots and reads the ring and counters.
+2. **The job.** One ``lazpy-py --pyjob spec.json`` call runs ``emu_batch_boot.py`` on the PC under the deployed libazahar-py (owner
+   ``3dsmcp``; the script, the app, the timeline and the SD seed go up as content-addressed inputs). It takes the shots and reads the
+   ring and counters; the script's stdout comes back as ``stdout.txt`` and the wrapper's own result line carries the exit code and host.
 3. **Replay.** ``run_emulator`` runs the plan again, into the real folder, against a ``ReplayHarness`` that hands back the job's
    shots in order and answers ``read_memory`` from the job's reads. A call that differs from the recorded sequence raises
    ``HarnessError`` and the step ends FAILED ``internal`` (never OK); a recording the replay did not use up ends the run FAIL.
 
-``harness_factory`` binding: ``batch_factory`` returns a ``BatchHarness`` (the job's configuration, no boot yet) for the hosts pc, pcn
-and auto, and a ``LazpyHarness`` for ``EMU_HOST=mac``. Whatever the wrapper reports as busy, down or an error JSON is an
-``EmulatorUnavailable`` (the launch step ends REFUSED ``emulator_unavailable``, the run UNPROVEN). ``plant=1`` in the args holds
+``harness_factory`` binding: ``batch_factory`` returns a ``BatchHarness`` (the job's configuration, no boot yet) for every host but
+``EMU_HOST=mac``, which gets a ``LazpyHarness``. ``--pyjob`` never runs on the Mac: when the PC cannot take the job the wrapper exits 75
+with a ``{"fallback": reason}`` line, and that, like a busy PC or an error result, is an ``EmulatorUnavailable`` (the launch step ends
+REFUSED ``emulator_unavailable``, the run UNPROVEN), never a Mac run. ``plant=1`` in the args holds
 ZL+ZR+SELECT right after the launch, before any step (on ``EMU_HOST=mac`` it is REFUSED: only the batch path can hold it).
 
-The runner refuses a result whose ``host`` does not start with ``pc``. The folder is removed when the job ends. A job that did not run all of its frames
+The runner refuses a result whose ``host`` (read from the wrapper's result, not from the script's output) does not start with ``pc``. The folder is removed when the job ends. A job that did not run all of its frames
 (wall limit, guest exit, guest break) fails every step that needed a frame past the stop; it is never replayed as OK.
 """
 
@@ -23,7 +26,6 @@ from __future__ import annotations
 
 import base64
 import dataclasses
-import hashlib
 import json
 import re
 import shutil
@@ -52,7 +54,6 @@ from threeds_mcp.recipes import emu_seed
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.screens.image import Pixels, encode_png
 
-EMU_HOST_ENV = "EMU_HOST"
 BOOT_SCRIPT = Path(__file__).with_name("emu_batch_boot.py")
 PLANT_CHORD = ("ZL", "ZR", "SELECT")
 PLANT_HOLD_FRAMES = 300  # how long the plant chord is held after the launch (S4: the app's start-up may run past frame 60; the script's held override replaces it once loaded)
@@ -62,7 +63,9 @@ MAX_SEED_FILES, MAX_SEED_BYTES = 16, 1 << 20
 DEFAULT_WALL_S = 900.0
 DEFAULT_BOOT_TIMEOUT_S = 600.0
 JOB_GRACE_S = 300.0
-DEFAULT_PC_WAIT_S = "600"  # LAZPY_PC_WAIT_S when the caller set none: a busy PC is REFUSED in minutes, not an hour
+STAGE_SLACK_S = 900.0  # on top of the job's deadline: the upload of the inputs and the pull of the results
+OWNER = "3dsmcp"  # the pyjob owner: its inputs stage apart from every other owner's on the PC
+EXIT_FALLBACK = 75  # lazpy-py --pyjob: the PC cannot take the job (down, paused, busy, stamp mismatch)
 TIMELINE_VERSION = 1
 _MASK = re.compile(r"[A-Z]{1,6}")
 _SECRETS = re.compile(r"(\b\d{1,3}(?:\.\d{1,3}){3}\b|\S+@\S+|\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b)")
@@ -225,7 +228,8 @@ class JobResult:
 
 
 WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
-"""``(argv, env, timeout_s)`` to ``(returncode, stdout, stderr)``; a test passes a fake wrapper process."""
+"""``(argv, env, timeout_s)`` to ``(returncode, stdout, stderr)``; a test passes a fake wrapper process. ``argv`` is
+``[lazpy-py, "--pyjob", spec.json]``."""
 
 
 def subprocess_wrapper(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str]:
@@ -234,11 +238,6 @@ def subprocess_wrapper(argv: Sequence[str], env: Mapping[str, str], timeout: flo
     except (OSError, subprocess.SubprocessError) as exc:
         raise EmulatorUnavailable(f"the wrapper did not run: {type(exc).__name__}") from exc
     return done.returncode, done.stdout, done.stderr
-
-
-def boot_sha(boot: Path = BOOT_SCRIPT) -> str:
-    """The sha256 the wrapper's native route compares with ``STAMP.native.boot_sha`` (see ``native_problem`` in lazpy-py)."""
-    return hashlib.sha256(Path(boot).read_bytes()).hexdigest()
 
 
 def clean_seed(files: Mapping[str, bytes]) -> dict[str, bytes]:
@@ -263,17 +262,20 @@ def write_seed(sdmc: Path, files: Mapping[str, bytes]) -> None:
         target.write_bytes(data)
 
 
-def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]]) -> JobResult:
-    """The wrapper's last JSON line as a ``JobResult``; anything that is not a clean run is ``EmulatorUnavailable``."""
+def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]], host: str) -> JobResult:
+    """The script's last JSON line (its ``stdout.txt``) as a ``JobResult``. ``rc`` is the script's exit code and ``host`` the one the
+    wrapper's result named (neither is in the script's output). Anything that is not a clean run on a PC is ``EmulatorUnavailable``."""
+    if not host.startswith("pc"):  # S1 c: the Mac must never run this (and a result that names no host is not trusted)
+        raise EmulatorUnavailable(f"the emulator job ran on host {_scrub(host or 'unknown', 20)!r}, not on the PC")
     line = next((ln for ln in reversed(stdout.splitlines()) if ln.lstrip().startswith("{")), None)
     if line is None:
-        raise EmulatorUnavailable(f"the wrapper printed no result (rc {rc})")
+        raise EmulatorUnavailable(f"the job printed no result (rc {rc})")
     try:
         doc = json.loads(line)
     except ValueError as exc:
-        raise EmulatorUnavailable(f"the wrapper's result is not JSON (rc {rc})") from exc
+        raise EmulatorUnavailable(f"the job's result is not JSON (rc {rc})") from exc
     if not isinstance(doc, dict):
-        raise EmulatorUnavailable(f"the wrapper's result is not an object (rc {rc})")
+        raise EmulatorUnavailable(f"the job's result is not an object (rc {rc})")
     if doc.get("busy"):
         raise EmulatorUnavailable(f"the emulator host is busy: {_scrub(doc['busy'])}")
     if rc != 0 or doc.get("stopped_by") == "error" or doc.get("error"):
@@ -283,12 +285,29 @@ def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]]) -> JobResu
         got = doc.get("reads")
         data = [(a, bytes.fromhex(h) if isinstance(h, str) else None) for (a, _n), h in zip(reads, got or [None] * len(reads), strict=True)]
     except (ValueError, KeyError, TypeError) as exc:
-        raise EmulatorUnavailable(f"the wrapper's result is malformed: {type(exc).__name__}") from exc
-    host = str(doc.get("host") or "")
-    if not host.startswith("pc"):  # S1 c: the Mac must never run this (and a result that names no host is not trusted)
-        raise EmulatorUnavailable(f"the emulator job ran on host {_scrub(host or 'unknown', 20)!r}, not on the PC")
+        raise EmulatorUnavailable(f"the job's result is malformed: {type(exc).__name__}") from exc
     frames = doc.get("frames")
     return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""), frames if isinstance(frames, int) and not isinstance(frames, bool) else 0, host)
+
+
+def wrapper_result(out: str, rc: int) -> dict[str, Any]:
+    """The wrapper's one JSON line. Exit 75 (or a ``fallback`` key) and an error result are ``EmulatorUnavailable``: ``--pyjob`` has no
+    Mac run, so a PC that cannot take the job means no emulator run at all."""
+    line = next((ln for ln in reversed(out.splitlines()) if ln.lstrip().startswith("{")), None)
+    try:
+        doc = json.loads(line) if line is not None else None
+    except ValueError:
+        doc = None
+    if rc == EXIT_FALLBACK or (isinstance(doc, dict) and "fallback" in doc):
+        why = doc.get("fallback") if isinstance(doc, dict) else None
+        raise EmulatorUnavailable(f"the PC cannot take the emulator job: {_scrub(why or f'wrapper exit {rc}')}")
+    if not isinstance(doc, dict):
+        raise EmulatorUnavailable(f"the wrapper printed no result (rc {rc})")
+    if doc.get("busy"):
+        raise EmulatorUnavailable(f"the emulator host is busy: {_scrub(doc['busy'])}")
+    if rc != 0 or doc.get("stopped_by") == "error" or doc.get("error"):
+        raise EmulatorUnavailable(f"the emulator job failed (rc {rc}): {_scrub(doc.get('error') or doc.get('stopped_by') or 'no reason')}")
+    return doc
 
 
 @dataclass
@@ -300,7 +319,6 @@ class BatchHarness:
     app: Path
     workdir: Path
     wrapper: Path
-    host: str  # the EMU_HOST value the wrapper gets: auto, pc or pcn
     plant: bool = False
     seed: Mapping[str, bytes] = field(default_factory=dict)
     environ: Mapping[str, str] = field(default_factory=dict)
@@ -311,28 +329,40 @@ class BatchHarness:
     min_frames: int = 0  # the floor of the timeline (the seeded script's own frames, S5 a)
     ran_host: str = ""  # the ``host`` the last job reported (put in the reply, S1 c)
 
-    def argv(self, timeline: Timeline) -> list[str]:
-        args = [str(self.wrapper), "-I", str(self.boot), "--app", str(self.app), "--workdir", str(self.workdir), "--wall", repr(self.wall_s),
-                "--cap", str(timeline.frames), "--boot-timeout", repr(self.boot_timeout_s), "--options", str(self.workdir / "timeline.json")]
-        for address, length in timeline.reads:
-            args += ["--read", f"{address:#x}:{length}"]
-        return args
+    @property
+    def deadline_s(self) -> int:
+        return int(self.wall_s + self.boot_timeout_s + JOB_GRACE_S)
 
-    def env(self) -> dict[str, str]:
-        env = dict(self.environ)
-        env[EMU_HOST_ENV] = self.host
-        if self.host == "auto":
-            env.setdefault("EMU_HOST_OK", "1")
-        env.setdefault("LAZPY_PC_WAIT_S", DEFAULT_PC_WAIT_S)
-        return env
+    def spec(self, timeline: Timeline, seed_paths: Mapping[str, Path]) -> dict[str, Any]:
+        """The ``lazpy-py --pyjob`` spec: our script and its inputs as content-addressed files (``cas``: name under ``{I}`` to a local
+        file), the script's argv with ``{I}`` placeholders, and the folder the script's stdout comes back into."""
+        cas = {"emu_batch_boot.py": str(self.boot), "app.3dsx": str(self.app), "timeline.json": str(self.workdir / "timeline.json")}
+        cas.update({f"wd/sys/Azahar/sdmc/{name}": str(path) for name, path in seed_paths.items()})
+        argv = ["{I}/emu_batch_boot.py", "--app", "{I}/app.3dsx", "--workdir", "{I}/wd", "--options", "{I}/timeline.json",
+                "--wall", repr(self.wall_s), "--cap", str(timeline.frames), "--boot-timeout", repr(self.boot_timeout_s)]
+        for address, length in timeline.reads:
+            argv += ["--read", f"{address:#x}:{length}"]
+        return {"id": self.workdir.name, "owner": OWNER, "cas": cas, "argv": argv, "cwd": "{W}", "env": {}, "pull": [], "copies": 1,
+                "deadline": self.deadline_s, "into": str(self.workdir / "pc")}
 
     def run_job(self, timeline: Timeline) -> JobResult:
-        try:  # N1: the folder (its SD, its flags) is the job's alone and goes with it
+        try:  # N1: the folder (its seed, its spec, the pulled results) is the job's alone and goes with it
             self.workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_seed(self.workdir / "sys" / "Azahar" / "sdmc", self.seed)
+            seed_paths = {}
+            for name in clean_seed(self.seed):
+                seed_paths[name] = self.workdir / "seed" / name
+            write_seed(self.workdir / "seed", self.seed)
             (self.workdir / "timeline.json").write_text(json.dumps(timeline.document()), encoding="utf-8")
-            rc, out, _err = self.run_wrapper(self.argv(timeline), self.env(), self.wall_s + self.boot_timeout_s + JOB_GRACE_S)
-            job = parse_job(out, rc, timeline.reads)
+            spec_path = self.workdir / "spec.json"
+            spec_path.write_text(json.dumps(self.spec(timeline, seed_paths)), encoding="utf-8")
+            rc, out, _err = self.run_wrapper([str(self.wrapper), "--pyjob", str(spec_path)], dict(self.environ), self.deadline_s + STAGE_SLACK_S)
+            res = wrapper_result(out, rc)
+            try:
+                text = (self.workdir / "pc" / "stdout.txt").read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise EmulatorUnavailable(f"the job's output did not come back: {type(exc).__name__}") from exc
+            script_rc = res.get("rc")
+            job = parse_job(text, script_rc if isinstance(script_rc, int) and not isinstance(script_rc, bool) else -1, timeline.reads, str(res.get("host") or ""))
         finally:
             shutil.rmtree(self.workdir, ignore_errors=True)
         self.ran_host = job.host
@@ -398,15 +428,12 @@ def batch_factory(
         wrap = wrapper or _find_wrapper(env_in)
         if wrap is None or not Path(wrap).is_file():
             raise EmulatorUnavailable("the toolkit's lazpy-py wrapper was not found")
-        value = (env_in.get(EMU_HOST_ENV) or "auto").strip().lower()
-        if value not in ("auto", "pc", "pcn"):
-            value = "auto"
         clean = clean_seed(seed)
         try:
             floor = emu_seed.run_frames(clean, PLANT_HOLD_FRAMES + SETTLE_FRAMES if plant else 0)
         except ValueError as exc:
             raise EmulatorUnavailable(f"the seeded script is not usable: {_scrub(exc, 100)}") from exc
-        return BatchHarness(Path(build), folder, Path(wrap), value, plant, clean, {k: v for k, v in env_in.items() if isinstance(v, str)},
+        return BatchHarness(Path(build), folder, Path(wrap), plant, clean, {k: v for k, v in env_in.items() if isinstance(v, str)},
                             wall_s=wall_s, run_wrapper=run_wrapper, min_frames=floor)
 
     return factory
@@ -474,5 +501,5 @@ async def run_emulator_batch(
 
 __all__ = [
     "BOOT_SCRIPT", "BatchHarness", "JobResult", "PLANT_CHORD", "PLANT_HOLD_FRAMES", "RecordingHarness", "ReplayHarness", "Timeline",
-    "batch_factory", "boot_sha", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
+    "batch_factory", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
 ]

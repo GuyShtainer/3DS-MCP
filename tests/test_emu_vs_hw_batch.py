@@ -5,15 +5,13 @@ Kills the review's M1 (``emu_ring.clear()`` removed), M2 (the batch branch never
 
 from __future__ import annotations
 
-import base64
-import json
 from pathlib import Path
 
 import pytest
 
-from tests.test_emu_batch import FakeWrapper
+from tests.test_emu_batch import PC_HOST, FakeWrapper
 from tests.test_emu_ring_compare import COUNTERS_AT, RING_AT, WHERE, RingHarness, frames, hw_dump
-from tests.test_emu_vs_hw import hardware_folder, plan_of, png
+from tests.test_emu_vs_hw import hardware_folder, plan_of
 from threeds_mcp.recipes.backend_emu_batch import batch_factory
 from threeds_mcp.recipes.emu_tool import Seams, build_emu_tools
 from threeds_mcp.server.results import ResultClass, ok
@@ -28,20 +26,10 @@ class RingWrapper(FakeWrapper):
         super().__init__(**kw)
         self.mem = RingHarness(emu_entries).mem
 
-    def __call__(self, argv, env, timeout):
-        self.calls.append((list(argv), dict(env)))
-        doc = json.loads(Path(argv[argv.index("--options") + 1]).read_text())
-        self.timelines.append(doc)
-        reads = []
-        for i, arg in enumerate(argv):
-            if arg == "--read":
-                addr, _, n = argv[i + 1].partition(":")
-                base = next((b for b, d in self.mem.items() if b <= int(addr, 0) < b + len(d)), None)
-                chunk = b"" if base is None else self.mem[base][int(addr, 0) - base : int(addr, 0) - base + int(n)]
-                reads.append(chunk.ljust(int(n), b"\0").hex())
-        shots = {str(f): {k: base64.b64encode(png(f % 250)).decode() for k in ("top", "bottom")} for f in doc["shots"]}
-        out = {"stopped_by": "frames", "frames": doc["frames"], "host": "pcn", "error": None, "reads": reads, "shots": shots}
-        return 0, json.dumps(out) + "\n", ""
+    def read(self, address: int, count: int) -> str:
+        base = next((b for b, d in self.mem.items() if b <= address < b + len(d)), None)
+        chunk = b"" if base is None else self.mem[base][address - base : address - base + count]
+        return chunk.ljust(count, b"\0").hex()
 
 
 def batch_tool(tmp_path: Path, wrapper: RingWrapper, hw_entries, *, ring: bool = True):
@@ -68,12 +56,12 @@ async def test_the_batch_path_makes_one_wrapper_call_and_compares_the_ring_from_
     res = await batch_tool(tmp_path, wrapper, frames(40))(None, "mini")
     assert res.cls is ResultClass.OK, res.text
     assert len(wrapper.calls) == 1  # M2: the batch branch was taken, once
-    argv = wrapper.calls[0][0]
+    argv = wrapper.specs[0]["argv"]
     assert f"{COUNTERS_AT:#x}:{0x524}" in argv and f"{RING_AT:#x}:{4096 * 40}" in argv  # M10: the prefetch reached the job
     ring = res.data["ring_compare"]
     assert ring["state"] == "compared", ring  # M1: pass 1's "not read" text was cleared, the job's bytes were compared
     assert ring["slots"][0]["frames_equal"] == 40 and ring["frames_emulator"] == 40
-    assert res.data["emulator_host"] == "pcn" and "emulator_reason" in res.data and res.data["host"] == "pc"
+    assert res.data["emulator_host"] == PC_HOST and "emulator_reason" in res.data and res.data["host"] == "pc"
 
 
 async def test_a_plant_on_the_batch_path_is_proven_by_the_constant_delta(tmp_path):

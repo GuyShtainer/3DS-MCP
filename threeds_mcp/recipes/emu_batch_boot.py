@@ -1,5 +1,5 @@
-"""The boot script of the batch emulator runner (KIT-K13-FOLLOW F1). It runs on the emulator host under ``python -I`` through the
-toolkit's ``tools/pc/lazpy-py`` wrapper, and imports nothing of ``threeds_mcp`` (the PC has only libazahar-py).
+"""The boot script of the batch emulator runner (KIT-K13-FOLLOW F1). It runs on the PC as a pyjob (``tools/pc/lazpy-py --pyjob``,
+owner ``3dsmcp``), and imports nothing of ``threeds_mcp`` (the PC has only libazahar-py).
 
     emu_batch_boot.py --app APP --workdir DIR --options TIMELINE.json [--wall S] [--cap N] [--boot-timeout T] [--read ADDR:N]...
 
@@ -14,8 +14,8 @@ frame number to ``{"top": base64 PNG, "bottom": base64 PNG}``; ``reads`` is a li
 reason in ``read_errors`` at the same index). Exit 0 = it ran, 3 = a library error (``error`` has it), 2 = bad arguments.
 The SD seed is not this script's business: the caller put the files into ``DIR/sys/Azahar/sdmc`` before the job.
 
-The wrapper's native route checks ``STAMP.native.boot_sha`` against the sha256 of THIS file (see ``native_problem`` in lazpy-py):
-the PC must mirror it before a real run, or the job is refused there.
+As a pyjob it runs under the PC's base Python (3.10, so keep it 3.10-safe) with the deployed libazahar-py on ``sys.path`` (``$LAZ_ROOT/python``).
+No STAMP mirror or boot-script sha is involved: the wrapper uploads this file with the job and the PC runs that copy.
 """
 import argparse
 import base64

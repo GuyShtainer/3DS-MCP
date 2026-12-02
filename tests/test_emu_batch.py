@@ -1,12 +1,12 @@
-"""KIT-K13-FOLLOW F1: the batch emulator runner, on a fake wrapper process (no emulator, no PC, no console).
+"""KIT-K13-FOLLOW F1, KIT-K13-PYJOB: the batch emulator runner, on a fake ``lazpy-py --pyjob`` wrapper (no emulator, no PC, no console).
 
-Fails on today's main: ``recipes/backend_emu_batch.py`` and ``recipes/emu_batch_boot.py`` do not exist.
+The fake reads the spec the runner wrote, checks it, plays the script (answers like ``emu_batch_boot.py``) and returns the wrapper's
+result dict, with the script's stdout in ``<into>/stdout.txt`` as the real wrapper does.
 """
 
 from __future__ import annotations
 
 import base64
-import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -26,7 +26,6 @@ from threeds_mcp.recipes.backend_emu_batch import (
     RecordingHarness,
     ReplayHarness,
     batch_factory,
-    boot_sha,
     clean_seed,
     run_emulator_batch,
 )
@@ -45,38 +44,74 @@ def plan_of(text: str = FULL):
     return run_plan(text, "mini", inputs={})
 
 
-class FakeWrapper:
-    """A stand-in for ``tools/pc/lazpy-py``: reads the timeline the job was given and answers like ``emu_batch_boot.py``."""
+PC_HOST = "pcn:0123456789"  # what the real wrapper's result names (``pcn:<stamp>``)
+CAS_NAMES = {"emu_batch_boot.py", "app.3dsx", "timeline.json"}
 
-    def __init__(self, memory: bytes = b"", base: int = 0x1000, reply: dict | None = None, rc: int = 0, raw: str | None = None) -> None:
+
+class FakeWrapper:
+    """A stand-in for ``tools/pc/lazpy-py --pyjob spec.json``. It checks the spec, reads the timeline from the spec's own cas, writes the
+    script's stdout to ``<into>/stdout.txt`` and prints the wrapper's result dict. ``reply`` overrides the script's output document,
+    ``res`` the wrapper's result dict, ``rc`` is the wrapper's exit code, ``fallback`` makes it exit 75 with a fallback line, ``raw`` is
+    printed as the wrapper's whole output (nothing else is written)."""
+
+    def __init__(self, memory: bytes = b"", base: int = 0x1000, reply: dict | None = None, rc: int = 0, raw: str | None = None,
+                 res: dict | None = None, fallback: str | None = None, script_out: str | None = None) -> None:
         self.calls: list[tuple[list[str], dict]] = []
+        self.specs: list[dict] = []
         self.timelines: list[dict] = []
-        self.memory, self.base, self.reply, self.rc, self.raw = memory, base, reply, rc, raw
+        self.memory, self.base, self.reply, self.rc, self.raw, self.res, self.fallback, self.script_out = memory, base, reply, rc, raw, res, fallback, script_out
+
+    def read(self, address: int, count: int) -> str | None:
+        start = address - self.base
+        return self.memory[start:start + count].hex() if 0 <= start and start + count <= len(self.memory) else None
+
+    def check_spec(self, argv: list[str], spec: dict) -> None:
+        """What the toolkit's ``run_pyjob`` needs: the owner, the cas names, ``{I}`` placeholders (never a local path), an int deadline."""
+        assert argv[1] == "--pyjob" and len(argv) == 3, argv
+        assert spec["owner"] == "3dsmcp" and spec["id"] and spec["cwd"] == "{W}" and spec["copies"] == 1 and spec["env"] == {} and spec["pull"] == []
+        assert CAS_NAMES <= set(spec["cas"]) and all(Path(p).is_file() for p in spec["cas"].values()), spec["cas"]
+        assert all(name.startswith("wd/sys/Azahar/sdmc/") for name in set(spec["cas"]) - CAS_NAMES)
+        assert spec["cas"]["emu_batch_boot.py"] == str(BOOT_SCRIPT)
+        want = {"--app": "{I}/app.3dsx", "--workdir": "{I}/wd", "--options": "{I}/timeline.json"}
+        assert spec["argv"][0] == "{I}/emu_batch_boot.py" and all(spec["argv"][spec["argv"].index(k) + 1] == v for k, v in want.items())
+        assert all(a.startswith("{I}") or not a.startswith("/") for a in spec["argv"])  # no local path reaches the PC
+        assert isinstance(spec["deadline"], int) and spec["deadline"] > 0 and Path(spec["into"]).name == "pc"
 
     def __call__(self, argv, env, timeout):
         self.calls.append((list(argv), dict(env)))
-        doc = json.loads(Path(argv[argv.index("--options") + 1]).read_text())
+        spec = json.loads(Path(argv[2]).read_text())
+        self.specs.append(spec)
+        self.check_spec(argv, spec)
+        doc = json.loads(Path(spec["cas"]["timeline.json"]).read_text())
         self.timelines.append(doc)
+        if self.fallback is not None:
+            return 75, json.dumps({"fallback": self.fallback}) + "\n", ""
         if self.raw is not None:
             return self.rc, self.raw, ""
         shots = {str(f): {k: base64.b64encode(png(f % 250)).decode() for k in ("top", "bottom")} for f in doc["shots"]}
         reads = []
-        for i, arg in enumerate(argv):
+        for i, arg in enumerate(spec["argv"]):
             if arg == "--read":
-                addr, _, n = argv[i + 1].partition(":")
-                start, count = int(addr, 0) - self.base, int(n)
-                reads.append(self.memory[start:start + count].hex() if 0 <= start and start + count <= len(self.memory) else None)
-        out = {"stopped_by": "frames", "frames": doc["frames"], "host": "pcn", "error": None, "reads": reads or None, "shots": shots}
+                addr, _, n = spec["argv"][i + 1].partition(":")
+                reads.append(self.read(int(addr, 0), int(n)))
+        out = {"stopped_by": "frames", "frames": doc["frames"], "error": None, "reads": reads or None, "shots": shots}
         out.update(self.reply or {})
-        return self.rc, "boot noise\n" + json.dumps(out) + "\n", ""
+        into = Path(spec["into"])
+        into.mkdir(parents=True, exist_ok=True)
+        (into / "stdout.txt").write_text("boot noise\n" + (self.script_out if self.script_out is not None else json.dumps(out)) + "\n")
+        result = {"stopped_by": "exit", "rc": 0, "host": PC_HOST, "kind": "pyjob"}
+        result.update(self.res or {})
+        return self.rc, json.dumps(result) + "\n", ""
 
 
-def config(tmp_path, wrapper, *, plant=False, seed=None, host="pc") -> BatchHarness:
-    return BatchHarness(tmp_path / "a.3dsx", tmp_path / "job", tmp_path / "lazpy-py", host, plant, seed or {}, {}, run_wrapper=wrapper)
+def config(tmp_path, wrapper, *, plant=False, seed=None) -> BatchHarness:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "a.3dsx").write_bytes(b"x")
+    return BatchHarness(tmp_path / "a.3dsx", tmp_path / "job", tmp_path / "lazpy-py", plant, seed or {}, {}, run_wrapper=wrapper)
 
 
 async def go(tmp_path, wrapper, text=FULL, **kw):
-    cfg = config(tmp_path, wrapper, **{k: kw.pop(k) for k in ("plant", "seed", "host") if k in kw})
+    cfg = config(tmp_path, wrapper, **{k: kw.pop(k) for k in ("plant", "seed") if k in kw})
     return await run_emulator_batch(plan_of(text), tmp_path / "run", lambda: cfg, run_id="emu-b", **kw)
 
 
@@ -133,8 +168,9 @@ async def test_one_job_runs_the_whole_plan_and_the_shots_come_back_in_order(tmp_
     assert (tmp_path / "run" / names[0]).read_bytes() == png(first % 250)
     assert (tmp_path / "run" / names[1]).read_bytes() == png(second % 250)
     assert got.verdict == "UNPROVEN" and got.skipped  # the context step of MINI is not on the emulator
-    argv, env = wrapper.calls[0]
-    assert argv[1] == "-I" and argv[2].endswith("emu_batch_boot.py") and "--cap" in argv and env["EMU_HOST"] == "pc"
+    argv, _env = wrapper.calls[0]
+    spec = wrapper.specs[0]
+    assert argv[1] == "--pyjob" and spec["argv"][0] == "{I}/emu_batch_boot.py" and "--cap" in spec["argv"]
     assert not (tmp_path / "run" / "timeline.json").exists()
 
 
@@ -167,7 +203,7 @@ async def test_the_ring_reads_come_from_the_job_not_from_pass_1(tmp_path):
     await go(tmp_path, wrapper, prefetch=ring_prefetch(where), before_close=before_close)
     assert len(seen) == 2 and seen[0] == bytes(8)  # pass 1 only finds what to read
     assert seen[1] == memory[0x10:0x18]  # pass 2 gets the job's bytes (a sub-range of the counters read)
-    argv = wrapper.calls[0][0]
+    argv = wrapper.specs[0]["argv"]  # the reads are the script's arguments, not the wrapper's
     assert "0x1000:1316" in argv and any(a.startswith("0x2000:") for a in argv)
 
 
@@ -206,6 +242,7 @@ async def test_a_recording_the_replay_did_not_use_up_fails_the_run(tmp_path, mon
     FakeWrapper(raw="no json at all\n"),
     FakeWrapper(raw=json.dumps({"busy": "the PC is busy"})),
     FakeWrapper(reply={"stopped_by": "error", "error": f"pc: ssh failed for guy@{ADDR}"}),
+    FakeWrapper(rc=3, res={"stopped_by": "error", "error": f"pc: ssh failed for guy@{ADDR}"}),
     FakeWrapper(rc=3, reply={"error": "pc down"}),
     FakeWrapper(raw="{not json"),
 ])
@@ -218,6 +255,45 @@ async def test_a_busy_down_or_failing_wrapper_refuses_the_launch_and_the_run_is_
     assert not list((tmp_path / "run").glob("shot-emu-*"))
 
 
+@pytest.mark.parametrize("wrapper", [
+    FakeWrapper(fallback="busy: the PC is busy"),
+    FakeWrapper(rc=75, raw="no json at all\n"),
+    FakeWrapper(rc=75),  # exit 75 with a result that looks like a clean run: the exit code alone refuses it
+    FakeWrapper(res={"fallback": "pc paused"}),  # a fallback line under exit 0
+])
+async def test_exit_75_or_a_fallback_line_is_refused_and_never_a_mac_run(tmp_path, wrapper):
+    got = await go(tmp_path, wrapper)
+    assert got.verdict == "UNPROVEN"
+    first = got.records[0]
+    assert first.cls.name == "REFUSED" and first.reason is not None and first.reason.name == "EMULATOR_UNAVAILABLE"
+    assert not list((tmp_path / "run").glob("shot-emu-*"))
+    assert len(wrapper.calls) <= 1  # one try, no retry on the Mac or anywhere else
+
+
+async def test_the_fallback_reason_is_named_and_scrubbed(tmp_path):
+    got = await go(tmp_path, FakeWrapper(fallback=f"stamp mismatch for guy@{ADDR}"))
+    text = got.records[0].text
+    assert "stamp mismatch" in text and "PC cannot take" in text and ADDR not in text and "guy@" not in text
+
+
+async def test_a_script_that_exits_nonzero_is_refused_even_with_a_clean_looking_output(tmp_path):
+    got = await go(tmp_path, FakeWrapper(res={"rc": 3}))  # the wrapper's rc is the script's exit code (3: a library error)
+    assert got.records[0].cls.name == "REFUSED" and "rc 3" in got.records[0].text
+    got = await go(tmp_path / "x", FakeWrapper(res={"rc": None}))
+    assert got.records[0].cls.name == "REFUSED"
+
+
+async def test_a_job_whose_output_never_came_back_is_refused(tmp_path):
+    class NoOut(FakeWrapper):
+        def __call__(self, argv, env, timeout):
+            rc, out, err = super().__call__(argv, env, timeout)
+            (Path(self.specs[-1]["into"]) / "stdout.txt").unlink()
+            return rc, out, err
+
+    got = await go(tmp_path, NoOut())
+    assert got.records[0].cls.name == "REFUSED" and "did not come back" in got.records[0].text
+
+
 async def test_a_wrapper_that_cannot_run_is_unavailable(tmp_path):
     def broken(argv, env, timeout):
         raise EmulatorUnavailable("the wrapper did not run: FileNotFoundError")
@@ -226,8 +302,8 @@ async def test_a_wrapper_that_cannot_run_is_unavailable(tmp_path):
     assert got.records[0].cls.name == "REFUSED"
 
 
-async def test_a_plain_batch_harness_refuses_step_calls():
-    cfg = config(Path("/nonexistent"), FakeWrapper())
+async def test_a_plain_batch_harness_refuses_step_calls(tmp_path):
+    cfg = config(tmp_path, FakeWrapper())
     with pytest.raises(HarnessError):
         cfg.advance(1)
 
@@ -246,11 +322,10 @@ def make_factory(tmp_path, **kw):
 
 
 def test_the_factory_binds_the_batch_harness_for_the_pc_hosts(tmp_path):
-    for value, want in (("", "auto"), ("auto", "auto"), ("pc", "pc"), ("pcn", "pcn")):
+    for value in ("", "auto", "pc", "pcn"):
         env = {"EMU_HOST": value} if value else {}
         h = make_factory(tmp_path, environ=env)("pc", "mini", {"plant": "1"})
-        assert isinstance(h, BatchHarness) and h.host == want and h.plant
-        assert h.env()["EMU_HOST"] == want and (h.env().get("EMU_HOST_OK") == "1") == (want == "auto")
+        assert isinstance(h, BatchHarness) and h.plant
     assert not make_factory(tmp_path)("pc", "mini", {"plant": "0"}).plant
 
 
@@ -278,17 +353,39 @@ def test_the_factory_refuses_with_emulator_unavailable_never_a_library_error(tmp
 
 
 # ---- the SD seed ---------------------------------------------------------------------------------------------
-async def test_seed_files_are_written_into_the_jobs_sd_before_the_wrapper_runs(tmp_path):
+async def test_seed_files_go_up_as_inputs_under_the_jobs_sd_before_the_wrapper_runs(tmp_path):
     seen = {}
 
     class Spy(FakeWrapper):
         def __call__(self, argv, env, timeout):
-            sd = Path(argv[argv.index("--workdir") + 1]) / "sys" / "Azahar" / "sdmc"
-            seen.update({str(p.relative_to(sd)): p.read_bytes() for p in sd.rglob("*") if p.is_file()})
+            spec = json.loads(Path(argv[2]).read_text())
+            prefix = "wd/sys/Azahar/sdmc/"
+            seen.update({name[len(prefix):]: Path(path).read_bytes() for name, path in spec["cas"].items() if name.startswith(prefix)})
             return super().__call__(argv, env, timeout)
 
     await go(tmp_path, Spy(), seed={"mcp/script.bin": b"\x01\x02", "mcp/flag": b"1"})
     assert seen == {"mcp/script.bin": b"\x01\x02", "mcp/flag": b"1"}
+
+
+async def test_the_spec_names_the_owner_the_inputs_and_the_script_arguments(tmp_path):
+    wrapper = FakeWrapper(memory=bytes(64), base=0x1000)
+    cfg = config(tmp_path, wrapper, seed={"mcp/flag": b"1"})
+    cfg.wall_s, cfg.boot_timeout_s = 50.0, 20.0
+    await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b", prefetch=[(0x1000, 16)])
+    spec = wrapper.specs[0]
+    assert spec["owner"] == "3dsmcp" and spec["copies"] == 1 and spec["cwd"] == "{W}" and spec["id"] == "job"
+    assert set(spec["cas"]) == CAS_NAMES | {"wd/sys/Azahar/sdmc/mcp/flag"}
+    argv = spec["argv"]
+    assert argv[argv.index("--wall") + 1] == "50.0" and argv[argv.index("--boot-timeout") + 1] == "20.0"
+    assert argv[argv.index("--cap") + 1] == str(wrapper.timelines[0]["frames"]) and "0x1000:16" in argv
+    assert spec["deadline"] == 50 + 20 + int(batch.JOB_GRACE_S)  # the PC kills the job after its own deadline
+    assert wrapper.calls[0][0][0] == str(cfg.wrapper) and wrapper.calls[0][0][1] == "--pyjob"
+
+
+async def test_no_seed_means_only_the_three_inputs(tmp_path):
+    wrapper = FakeWrapper()
+    await go(tmp_path, wrapper)
+    assert set(wrapper.specs[0]["cas"]) == CAS_NAMES
 
 
 def test_seed_names_are_checked():
@@ -356,9 +453,9 @@ def test_the_boot_script_refuses_a_bad_timeline(tmp_path, capsys):
     assert boot.main(["--app", "a", "--workdir", "w", "--options", str(ok), "--cap", "10"]) == 2
 
 
-def test_boot_sha_is_the_sha256_of_the_script_the_wrapper_is_given():
-    assert boot_sha() == hashlib.sha256(BOOT_SCRIPT.read_bytes()).hexdigest()
+def test_the_boot_script_imports_nothing_of_the_server():
     assert "threeds_mcp" not in BOOT_SCRIPT.read_text().split('"""', 2)[2]  # it runs where only libazahar-py is installed
+    assert not hasattr(batch, "boot_sha") and not hasattr(batch, "DEFAULT_PC_WAIT_S") and not hasattr(BatchHarness, "env")  # no STAMP mirror under pyjob
 
 
 # ---- B1: a job that stopped short is never OK ----------------------------------------------------------------
@@ -391,19 +488,26 @@ async def test_steps_that_ran_before_the_stop_stay_ok(tmp_path):
         rep.read_memory(0, 4)
 
 
-# ---- S1 (host check only: the PC-only flag, wall bound and pc-to-pcn are dropped, the pyjob lane replaces them) ---------------------------------------------------------
-@pytest.mark.parametrize("host", ["mac", "", "local"])
+# ---- S1: the host comes from the wrapper's result, and only a PC passes ----------------------------------------------------------
+@pytest.mark.parametrize("host", ["mac", "", "local", "mac:abc"])
 async def test_a_result_from_another_host_is_refused_and_names_the_host(tmp_path, host):
-    got = await go(tmp_path, FakeWrapper(reply={"host": host}))
+    got = await go(tmp_path, FakeWrapper(res={"host": host}))
     first = got.records[0]
     assert first.cls.name == "REFUSED" and first.reason.name == "EMULATOR_UNAVAILABLE" and got.verdict == "UNPROVEN"
     assert (host or "unknown") in first.text and not list((tmp_path / "run").glob("shot-emu-*"))
 
 
+async def test_a_host_in_the_scripts_output_is_not_the_host(tmp_path):
+    bad = await go(tmp_path, FakeWrapper(reply={"host": "pcn"}, res={"host": "mac"}))  # the script says PC, the wrapper says Mac
+    assert bad.records[0].cls.name == "REFUSED" and "mac" in bad.records[0].text
+    good = await go(tmp_path / "x", FakeWrapper(reply={"host": "mac"}))  # the script's claim is ignored
+    assert good.records[0].cls.name != "REFUSED" and good.verdict == "UNPROVEN" and list((tmp_path / "x" / "run").glob("shot-emu-*"))
+
+
 async def test_the_host_the_job_ran_on_is_kept_for_the_reply(tmp_path):
-    cfg = config(tmp_path, FakeWrapper(reply={"host": "pcn"}))
+    cfg = config(tmp_path, FakeWrapper(res={"host": "pcn:feedc0ffee"}))
     await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b")
-    assert cfg.ran_host == "pcn"
+    assert cfg.ran_host == "pcn:feedc0ffee"
 
 
 # ---- S3: the plant on the Mac route --------------------------------------------------------------------------
@@ -423,19 +527,12 @@ async def test_the_job_folder_is_removed_after_a_run_and_after_a_refusal(tmp_pat
 
 
 # ---- mutations the review found alive --------------------------------------------------------------------------
-def test_the_busy_wait_default_is_set_and_a_callers_value_wins(tmp_path):  # M5
-    assert config(tmp_path, FakeWrapper()).env()["LAZPY_PC_WAIT_S"] == batch.DEFAULT_PC_WAIT_S == "600"
-    cfg = config(tmp_path, FakeWrapper())
-    cfg.environ = {"LAZPY_PC_WAIT_S": "5"}
-    assert cfg.env()["LAZPY_PC_WAIT_S"] == "5"
-
-
 def test_the_plant_chord_is_released_after_its_hold():  # M6
     rec = RecordingHarness(plant=True)
     assert rec.inputs[:2] == [(1, "b", list(PLANT_CHORD)), (1 + batch.PLANT_HOLD_FRAMES, "b", [])] and batch.PLANT_HOLD_FRAMES == 300
 
 
-@pytest.mark.parametrize("wrapper", [FakeWrapper(rc=3, reply={"error": None}), FakeWrapper(rc=1, reply={"error": ""})])
+@pytest.mark.parametrize("wrapper", [FakeWrapper(rc=3, res={"error": None}), FakeWrapper(rc=1, res={"error": ""})])
 async def test_a_nonzero_exit_is_a_refusal_even_without_an_error_key(tmp_path, wrapper):  # M4
     got = await go(tmp_path, wrapper)
     assert got.records[0].cls.name == "REFUSED" and "rc" in got.records[0].text
@@ -460,7 +557,7 @@ async def test_the_seeded_script_sets_the_timeline_floor(tmp_path):  # S5 a
     cfg.min_frames = 5000
     await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b")
     assert wrapper.timelines[0]["frames"] == 5000
-    assert "5000" in wrapper.calls[0][0]  # --cap
+    assert "5000" in wrapper.specs[0]["argv"]  # --cap
 
 
 def test_the_factory_sets_the_floor_from_the_seed_and_the_plant(tmp_path):
