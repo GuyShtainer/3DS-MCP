@@ -118,6 +118,29 @@ def test_every_shipped_break_at_is_a_declared_function_and_never_a_data_symbol_o
         assert step["at"] in functions and step["at"] not in data_symbols, step
 
 
+def _break_source_check(names: list[str], source: str) -> None:
+    """Each declared break name is defined as a function in ``source`` and its only call sits behind the ``g_mode`` guard."""
+    lines = source.splitlines()
+    for name in names:
+        assert re.search(rf"\b(?:void|int)\s+{re.escape(name)}\s*\(\s*void\s*\)\s*\{{", source), f"{name} is not defined"
+        calls = [i for i, line in enumerate(lines) if re.search(rf"\b{re.escape(name)}\s*\(", line) and not re.search(rf"\b(?:void|int)\s+{re.escape(name)}\s*\(", line)]
+        assert len(calls) == 1, f"{name}: {len(calls)} call sites"
+        assert "g_mode" in lines[calls[0] - 1], f"{name} is called outside the g_mode guard"
+
+
+def test_every_break_at_name_is_defined_in_the_test_app_and_called_only_behind_the_g_mode_guard():
+    """N1: a rename in main.c or app.toml leaves the other stale; the hardware run would be REFUSED at the break step."""
+    names = tomllib.loads((RECIPES / "testapp" / "app.toml").read_text())["break_at"]["names"]
+    source = (ROOT / "testapp" / "source" / "main.c").read_text()
+    assert names
+    _break_source_check(names, source)
+    renamed = [n + "_x" for n in names]  # fail-without: a name that main.c does not define is refused
+    with pytest.raises(AssertionError, match="is not defined"):
+        _break_source_check(renamed, source)
+    with pytest.raises(AssertionError, match="outside the g_mode guard"):  # a second guard-free call is refused too
+        _break_source_check(names, source.replace("if (g_mode > MODE_3D) {", "if (1) {"))
+
+
 def test_the_makefile_build_record_sed_reads_back_what_the_build_id_printf_writes():
     """K7-4 C3 S2: build-record's sed must match the printf that writes build_id.c (a drift makes every build id empty)."""
     lines = (ROOT / "testapp" / "Makefile").read_text().splitlines()
