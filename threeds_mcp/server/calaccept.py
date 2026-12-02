@@ -141,7 +141,7 @@ async def confirm_and_record(
         with anyio.CancelScope(shield=True):
             await client.aclose()
     if not answer.yes:
-        print("not accepted", file=out)
+        print(f"not accepted ({answer.reason})" if answer.reason else "not accepted", file=out)
         return 1
     path = record_acceptance(calibration, directory)
     print(f"accepted; recorded in {path}. Restart the MCP server to use it.", file=out)

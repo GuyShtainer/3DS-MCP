@@ -1299,10 +1299,20 @@ class GuardServer:
         return self._reply(conn, {"ok": True, "answer": pending.answer, "error": pending.reason if not pending.answer else ""})
 
     @staticmethod
+    def _waiting_now(conn: socket.socket) -> bool:
+        """True when ``conn`` has data, EOF or an error waiting now (it never blocks).
+
+        poll(), not select(): select() raises ValueError for a descriptor at or above FD_SETSIZE (1024), which a
+        long-lived guard can reach (tests/test_guard_high_fd.py).
+        """
+        poller = select.poll()
+        poller.register(conn, select.POLLIN)
+        return bool(poller.poll(0))
+
+    @staticmethod
     def _client_gone(conn: socket.socket) -> bool:
         """True when the peer has closed (EOF is already waiting on the socket)."""
-        readable, _, _ = select.select([conn], [], [], 0)
-        if not readable:
+        if not GuardServer._waiting_now(conn):
             return False
         try:
             return not conn.recv(1, socket.MSG_PEEK)
@@ -1322,8 +1332,7 @@ class GuardServer:
         if play is None:
             return self._reply(conn, {"ok": False, "error": error})
         while not play.finished.wait(0.005):
-            readable, _, _ = select.select([conn], [], [], 0)
-            if readable:
+            if self._waiting_now(conn):
                 try:
                     data = conn.recv(4096, socket.MSG_PEEK)
                 except OSError:

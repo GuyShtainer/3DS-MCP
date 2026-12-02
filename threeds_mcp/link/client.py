@@ -537,7 +537,9 @@ class LinkClient:
         sock = self._sock
         if sock is None:
             raise LinkLost("not connected")
-        if not select.select([sock], [], [], 0)[0]:
+        waiting = select.poll()  # poll(), not select(): select() raises ValueError for a descriptor at or above 1024
+        waiting.register(sock, select.POLLIN)
+        if not waiting.poll(0):
             return
         frame = self._recv(allow_data=True, silence_s=self._io_timeout)
         if frame.type == frames.T_ERR:
