@@ -17,7 +17,7 @@ from typing import Any
 
 from threeds_mcp.gdb.policy import is_denied
 from threeds_mcp.files.paths import IMAGE_EXTENSIONS, MAX_PATH_CHARS, SCHEME, PathError, canonical, is_under, key as path_key
-from threeds_mcp.recipes.steps import MAX_IDENT_CHARS
+from threeds_mcp.idents import MAX_IDENT_CHARS
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 MAX_MANIFEST_BYTES = 64 * 1024

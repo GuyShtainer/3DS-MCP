@@ -26,6 +26,7 @@ from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
 from threeds_mcp.gdb.inspect import WAIT_OPS, WAIT_POLL_MS_MAX, WAIT_POLL_MS_MIN, WAIT_TIMEOUT_MAX_S
 from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
+from threeds_mcp.idents import MAX_IDENT_CHARS
 from threeds_mcp.link import client as _link
 from threeds_mcp.screens import audio as _audio
 from threeds_mcp.screens.timing import CLEANUP_LIMIT_S, SHIELD_MARGIN_S
@@ -55,7 +56,6 @@ ADVANCES = "advances"
 GAP_MS_RANGE = (100, 5000)
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-MAX_IDENT_CHARS = 32  # a recipe's C identifier (symbol, break.at, column); the manifest's [break_at] names share the cap
 _IDENT = re.compile(rf"[A-Za-z_][A-Za-z0-9_]{{0,{MAX_IDENT_CHARS - 1}}}")
 _CONTEXT = re.compile(r"[a-z0-9_]{1,40}")
 _TEMPLATE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")  # screens.templates.NAME_RE
