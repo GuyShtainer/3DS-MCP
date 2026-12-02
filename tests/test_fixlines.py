@@ -89,7 +89,7 @@ def test_every_line_is_for_the_kinds_the_plan_table_names():
 
 def test_an_unknown_reason_shows_its_fix_line():
     text = unknown(Reason.CATCH_LOST_STOPPED, "the debugger connection was lost").text
-    assert text.endswith("press A to save the crash file, then clear the latch.")
+    assert text.endswith("hold power (never Rosalina Reboot); then clear the latch.")
     assert unknown(Reason.CATCH_LOST_STOPPED, text).text == text  # not twice
     assert refused(Reason.CATCH_LOST_STOPPED, "x").text == "x"  # not a REFUSED line
     assert failed(Reason.CATCH_LIVE, "x").text == "x"  # not a FAILED line

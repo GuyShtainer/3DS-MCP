@@ -19,7 +19,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 import anyio
 import anyio.abc
@@ -47,7 +47,7 @@ from threeds_mcp.gdb.rsp import (
 )
 from threeds_mcp.gdb.rsp import _FUNC_RE  # noqa: PLC2701 - the one name pattern of an F request
 from threeds_mcp.gdb.stops import STAYS_STOPPED, WIDENING_KINDS, StopKind, classify
-from threeds_mcp.server.results import Reason, Refused, Unknown
+from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
 
 CATCH_DEFAULT: Final = False  # R1.1: opt in until the H3 sitting; the flip is its own commit
 _H = r"[0-9a-fA-F]+"
@@ -66,6 +66,14 @@ CATCH_PACKET_PATTERNS: Final[tuple[str, ...]] = (
 _ALLOWED_RE: Final = re.compile("|".join(f"(?:{p})" for p in CATCH_PACKET_PATTERNS))
 #: K6 (R3): the break and watch packets, allowed only on a session whose break tools passed the build-record check
 _POINT_RE: Final = re.compile(rf"[Zz][0234],{_H},{_H}")  # N3: Luma answers Z1/z1 empty, so they never go
+#: C1-B (bug 4): the one register write the catch connection may send, the pc (register ``f``) as 4 little-endian bytes (Luma regs.c:121-129).
+#: Not in ``CATCH_PACKET_PATTERNS``: only ``packet_allowed(..., pc_write=True)``, which the session sets inside ``step_past_svcbreak``.
+_PC_WRITE_RE: Final = re.compile(r"Pf=[0-9a-f]{8}")
+SVC_ARM: Final = 0xEF00003C  # ``svc 0x3c`` (svcBreak), ARM
+SVC_THUMB: Final = 0xDF3C  # the same, Thumb
+USER_BREAK: Final = 2  # USERBREAK_USER: r0 of svcBreak when the app means to continue (0 is a panic, 1 an assert)
+STOPPED_EXITS: Final = "svcBreak: n3ds_continue or n3ds_catch_end; our breakpoint: n3ds_step_over_break; fault: n3ds_catch_end(kill_if_stopped=true) or hold power"
+SVC_WATCH_S: Final = 0.3  # how long a continue past a svcBreak watches for a new stop
 GETMEMREGIONS: Final = "qRcmd,6765746d656d726567696f6e73"
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
 HIO_WRITE_MAX: Final = 4096  # R2.3
@@ -81,9 +89,12 @@ _THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
 _THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
 
 
-def packet_allowed(packet: bytes | str, breaks: bool = False) -> bool:
-    """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``; ``Z``/``z`` also when ``breaks`` (K6)."""
+def packet_allowed(packet: bytes | str, breaks: bool = False, pc_write: bool = False) -> bool:
+    """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``; ``Z``/``z`` also when ``breaks`` (K6); the
+    one ``Pf=<8 hex>`` pc write also when ``pc_write`` (C1-B, only inside ``step_past_svcbreak``)."""
     text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
+    if pc_write and _PC_WRITE_RE.fullmatch(text) is not None:
+        return True
     if breaks and _POINT_RE.fullmatch(text) is not None:
         return True
     return _ALLOWED_RE.fullmatch(text) is not None
@@ -195,6 +206,18 @@ def reply_fits(expect: str, packet: bytes) -> bool:
     return True
 
 
+class Restop(NamedTuple):
+    """A stop that came inside the watch after a continue past a svcBreak: its kind, its pc, and whether it is the same svcBreak."""
+
+    kind: str
+    pc: int | None
+    same: bool
+
+    def text(self) -> str:
+        where = "?" if self.pc is None else f"{self.pc:#x}"
+        return "the app re-stopped at the same svcBreak" if self.same else f"the app stopped again: {self.kind} at {where}"
+
+
 class PointRefused(RspError):
     """The stub answered a ``Z`` or ``z`` with something but ``OK``; ``reply`` is its answer (``E10`` is Luma's -EBUSY)."""
 
@@ -252,6 +275,7 @@ class CatchSession:
         self.last_summary: dict[str, Any] = {}
         self.ended: Ended | None = None
         self.any_z = False
+        self._pc_write = False  # C1-B: set only inside ``step_past_svcbreak``; the one ``Pf=`` packet goes only then
         self.allow_breaks = False  # K6: set by the break tools after the build-record, text and limit checks; ``Z``/``z`` go only then
         self.points: dict[tuple[int, int, int], str] = {}  # (kind, address, size) -> label, for each Z that is set
         self.break_history: set[int] = set()  # N3: addresses a user breakpoint was set at in this session (cleared ones stay)
@@ -286,6 +310,11 @@ class CatchSession:
         return f"catch: {self.name} running since {since}"
 
     # -- start and hooks --------------------------------------------------------------------------------------------------
+    @property
+    def stop_serial(self) -> int:
+        """How many stops this session has handled; a continue's watch compares it to see a new one."""
+        return self._stop_serial
+
     def start(self, spawn: Callable[..., Any]) -> None:
         """Start the reader on the server's task group (``spawn`` is ``task_group.start_soon``)."""
         spawn(self._reader)
@@ -325,7 +354,7 @@ class CatchSession:
     async def _send(self, packet: bytes | str) -> None:
         """R2.5's one check, then the bytes. ``Refused(catch_packet)`` before any byte goes out."""
         head = packet_head(packet)
-        if not packet_allowed(packet, self.allow_breaks):
+        if not packet_allowed(packet, self.allow_breaks, self._pc_write):
             raise Refused(Reason.CATCH_PACKET, f"the catch connection never sends {head!r}")
         self.sent.append(packet.decode("latin-1") if isinstance(packet, bytes) else packet)
         if head == "\x03":
@@ -805,15 +834,86 @@ class CatchSession:
             raise Refused(Reason.BAD_ARGUMENT, "that is not a thread id")
         await self.request(f"Hg{thread}", "ok")
         try:
-            text = (await self.request("g", "hex")).decode("ascii", "replace")
+            return await self.g_registers()
         finally:
             if stop is not None and _THREAD_ID.fullmatch(stop.thread):
                 with contextlib.suppress(Unknown, Refused, RspError):
                     await self.request(f"Hg{stop.thread}", "ok")
-        words = [int.from_bytes(bytes.fromhex(text[i : i + 8]), "little") for i in range(0, min(len(text), G_HEX_CHARS), 8)]
+
+    async def g_registers(self) -> dict[str, int]:
+        """``g`` for the selected thread, decoded little-endian (the same rule as the stop reply's registers); never the stop-reply
+        shortcut. ``RspError`` when the reply is short or not hex."""
+        text = (await self.request("g", "hex")).decode("ascii", "replace")
+        try:
+            words = [int.from_bytes(bytes.fromhex(text[i : i + 8]), "little") for i in range(0, min(len(text), G_HEX_CHARS), 8)]
+        except ValueError as exc:
+            raise RspError("the register reply is not hex") from exc
         if len(words) < 17:
             raise RspError("the register reply is short")
         return dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
+
+    # -- continue past the app's own svcBreak (C1-B, bug 4) ---------------------------------------------------------------
+    async def step_past_svcbreak(self) -> int:
+        """Move the pc of a thread stopped on a user ``svcBreak`` past the ``svc``; returns the new pc. Luma stops with the pc AT the
+        ``svc`` (debug.c:575-579), so a bare ``c`` re-executes it. Gates, all before any write: r0 == 2 (a panic or assert stays
+        stopped like a fault, REFUSED), the pc aligned for its state, the word at the pc a ``svc 0x3c``. Then ``Hg<thread>``,
+        ``Pf=<pc+4 or +2, little-endian>``, and a read-back (``Hg``, ``g``) that must show the new pc.
+        ``P`` answered ``E..`` changed nothing: ``Failed(catch_stopped)``, still stopped, no latch. A read-back that differs leaves the
+        pc unknown: latched (``catch_lost_stopped``). A transport break is the request's own loss."""
+        stop = self.last_stop
+        if self.state != "stopped" or self.kind != "svcbreak" or stop is None or "pc" not in stop.registers:
+            raise Refused(Reason.CATCH_STOPPED, "the app is not stopped on a svcBreak")
+        regs = stop.registers
+        pc, thumb = regs["pc"], bool(regs.get("cpsr", 0) & 0x20)
+        width = 2 if thumb else 4
+        if regs.get("r0") != USER_BREAK:
+            what = {0: "panic", 1: "assert"}.get(regs.get("r0", -1), "unknown")
+            raise Refused(Reason.CATCH_STOPPED, f"a {what} break: the app asked to stop; it stays stopped")
+        if pc % width != 0 or not _THREAD_ID.fullmatch(stop.thread):
+            raise Refused(Reason.CATCH_STOPPED, "an unknown break (the pc is not aligned): the app stays stopped")
+        try:
+            code = int.from_bytes(await self._m(pc, width), "little")
+        except RspError as exc:
+            raise Refused(Reason.CATCH_STOPPED, f"an unknown break (the instruction could not be read: {exc}): the app stays stopped") from exc
+        if code != (SVC_THUMB if thumb else SVC_ARM):
+            raise Refused(Reason.CATCH_STOPPED, "an unknown break (the instruction at the pc is not a svc 0x3c): the app stays stopped")
+        new_pc = pc + width
+        if await self.request(f"Hg{stop.thread}", "ok") != b"OK":
+            raise Failed(Reason.CATCH_STOPPED, "the stub did not select the stopped thread; nothing was changed, the app stays stopped")
+        self._pc_write = True
+        try:
+            written = await self.request(f"Pf={new_pc.to_bytes(4, 'little').hex()}", "ok")
+        finally:
+            self._pc_write = False
+        if written != b"OK":
+            raise Failed(Reason.CATCH_STOPPED, f"the stub refused the pc write ({written[:8]!r}); nothing was changed, the app stays stopped")
+        await self.request(f"Hg{stop.thread}", "ok")
+        try:
+            seen = (await self.g_registers()).get("pc")
+        except RspError as exc:
+            seen, why = None, f"the read-back failed ({exc})"
+        else:
+            why = f"the read-back showed pc {seen:#x}, not {new_pc:#x}"
+        if seen != new_pc:
+            await self.lose(f"the pc write to step past a svcBreak is unconfirmed: {why}", force_latch=True)
+            raise Unknown(Reason.CATCH_LOST_STOPPED, f"the pc of the stopped app is unknown ({why})")
+        return new_pc
+
+    async def continue_past_svcbreak(self) -> Restop | None:
+        """``step_past_svcbreak``, then ``c``, then a watch of ``SVC_WATCH_S`` on the stop serial. None: no new stop (the app runs or
+        ended). A ``Restop``: a new stop came (``same`` when it is a svcBreak at the pc we left)."""
+        before = (self.last_stop.registers.get("pc") if self.last_stop is not None else None)
+        await self.step_past_svcbreak()
+        serial = self._stop_serial
+        await self.continue_()
+        with anyio.move_on_after(SVC_WATCH_S):
+            while self._stop_serial == serial and self.ended is None:
+                await anyio.sleep(0.02)
+        if self._stop_serial == serial or self.ended is not None:
+            return None
+        stop = self.last_stop
+        pc = stop.registers.get("pc") if stop is not None else None
+        return Restop(self.kind or "other", pc, self.kind == "svcbreak" and pc == before)
 
     async def continue_and_wait(self) -> tuple[StopKind | None, bytes]:
         """``c`` and the reply within the halt budget (SO5). A stop reply is handled as that stop and ``(kind, reply)`` returned. Any
@@ -1073,7 +1173,7 @@ class CatchSession:
                 else:
                     reason = Reason.CATCH_LOST_STOPPED if was_stopped else Reason.CATCH_LOST
                     text = (
-                        "the console may be at Luma's crash screen; press A to save the crash file, then clear the latch" if was_stopped
+                        "the app was stopped under the debugger: if Luma's crash screen shows, press A; if the console is frozen, hold the power button to turn it off (not Rosalina's Reboot); then clear the latch" if was_stopped
                         else "the app may not be running; check it, then clear the latch"
                     )  # fmt: skip
                     if self.any_z:
@@ -1113,9 +1213,15 @@ class CatchSession:
             if self.ended is not None:  # the app exited as the interrupt arrived: it is gone, nothing to kill
                 return "killed"
             self.state = "stopped"
+        if self.state == "stopped" and self.kind == "svcbreak" and not kill_if_stopped and not kill:
+            again = await self.continue_past_svcbreak()  # the app's own break: step past it, run, then the running-app path below
+            if again is not None:
+                raise Refused(Reason.CATCH_STOPPED, f"{again.text()}; it stays stopped: {STOPPED_EXITS}")
+            if self.ended is not None:
+                return "detached"
         if self.state == "stopped":
             if not kill_if_stopped and not kill:
-                raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped on a fault: collect it, then end with kill_if_stopped")
+                raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped ({self.kind or 'unknown'}): {STOPPED_EXITS}")
             try:
                 reply = await self.request(f"vKill;{self.pid:x}", "any")
             except Refused:
@@ -1155,7 +1261,7 @@ class CatchSession:
         if self.ended is not None:
             return
         if self.state == "stopped" or self.any_z:
-            await self._latch(Reason.CATCH_LOST_STOPPED, "the server shut down with the caught app stopped: the console may be at Luma's crash screen; press A to save the crash file, then clear the latch")
+            await self._latch(Reason.CATCH_LOST_STOPPED, "the server shut down with the caught app stopped; the app was stopped under the debugger: if Luma's crash screen shows, press A; if the console is frozen, hold the power button to turn it off (not Rosalina's Reboot); then clear the latch")
             self._lost_started = True
             await self._finish(Ended("shutdown", self.kind or "", True, "unknown", Reason.CATCH_LOST_STOPPED), remove_record=True)
             return

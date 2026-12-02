@@ -31,7 +31,7 @@ from threeds_mcp.run.effects import BREAK_ANY, EffectLedger
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
+from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unknown, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 BREAK_MAX = 8  # per session (Luma's own cap is 64)
@@ -361,13 +361,24 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
             return None
         return next((k for k in live.points if k[0] in (0, 1) and k[1] == (pc & ~1)), None)
 
+    async def continue_past_svcbreak(live: CatchSession) -> ToolResult:
+        """C1-B: the app's own ``svcBreak`` stops with the pc at the ``svc``; step the pc past it, continue, watch for a new stop."""
+        again = await live.continue_past_svcbreak()
+        if again is None:
+            return ok("continued past the svcBreak" if live.ended is None else f"continued past the svcBreak; the catch ended ({live.ended.why})")
+        if again.same:
+            raise Failed(Reason.CATCH_STOPPED, "re-stopped at the same svcBreak; the app stays stopped")
+        return ok(f"continued, then stopped: {again.kind} at {'?' if again.pc is None else format(again.pc, '#x')}")
+
     async def n3ds_continue(session: GateSession) -> ToolResult:
-        """Continue the caught app after a watchpoint or interrupt stop. A fault is refused: the thread would fault again; read it
+        """Continue the caught app after a watchpoint or interrupt stop. A user svcBreak (the app's own) is stepped past first (its pc moves past the svc), then continued; a panic or assert break stays stopped. A fault is refused: the thread would fault again; read it
         with n3ds_catch_log and end the run. Stopped on one of our breakpoints it is refused too: the trap is still there."""
         live = live_session(client)
         stopped(live)
         if live.kind == "fault":
             raise Refused(Reason.CATCH_STOPPED, "the app stopped on a fault; continuing would fault again")
+        if live.kind == "svcbreak":
+            return await guarded(continue_past_svcbreak(live))
         if live.kind == "breakpoint" and live.last_stop is not None and not any(key in live.last_stop.extra for key in WATCH_KEYS):
             pc = live.last_stop.registers.get("pc")
             if pc is None or (pc & ~1) not in live.break_history:  # N3, SO8: a breakpoint-class stop at a PC that was never ours (a hard-coded bkpt)
@@ -476,7 +487,8 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
         ToolSpec("n3ds_watchpoint", n3ds_watchpoint, kind, n3ds_watchpoint.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
                  reasons=BREAK_REASONS | {Reason.NOT_A_GLOBAL, Reason.WATCH_LIMIT, Reason.MEM_NOT_WRITABLE, Reason.MEM_MAP_PARTIAL,
                                   Reason.EFFECTS_CLASH}),
-        ToolSpec("n3ds_continue", n3ds_continue, kind, n3ds_continue.__doc__ or "", budget, needs_gdb=True, requires_flag=flag, reasons=BREAK_REASONS),
+        ToolSpec("n3ds_continue", n3ds_continue, kind, n3ds_continue.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
+                 reasons=BREAK_REASONS | {Reason.CATCH_LOST_STOPPED}),
         ToolSpec("n3ds_step_over_break", n3ds_step_over_break, kind, n3ds_step_over_break.__doc__ or "", budget, needs_gdb=True, requires_flag=flag,
                  reasons=BREAK_REASONS),
     ]  # fmt: skip
