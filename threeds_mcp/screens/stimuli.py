@@ -1,8 +1,10 @@
 """``n3ds_show_picture`` and ``n3ds_play_sound``: stimuli for the console's camera and microphone (KIT-PLAN section 2.K15).
 
 Both are LOCAL tools: they act on the Mac only and never send a console packet. A picture goes full screen through
-``ffplay -fs`` on the display named by the calibration's ``stimuli_display``; a sound plays through ``ffplay -nodisp
--autoexit``, a tone being written first by our own code (standard library ``wave``) to the run folder. A text for a QR
+``ffplay -fs`` on the display named by the calibration's ``stimuli_display`` (ffplay's ``-left``/``-top`` take SDL's "centred on
+display N" position; which index is the second screen is checked at HK3-2). A picture runs with no ``-autoexit`` and no ``-t``
+(a one-frame file would end at once): the runner's timeout is the end, and the player is killed and reaped then. A sound plays
+through ``ffplay -nodisp -autoexit``, a tone being written first by our own code (standard library ``wave``) to the run folder. A text for a QR
 picture goes through ``qrencode`` when it is on ``PATH``. Every command runs through an injected ``runner`` under the
 subprocess rule (a list argv, stdin DEVNULL, stdout and stderr PIPE, a timeout); the tests never start a player.
 
@@ -14,13 +16,14 @@ in the run folder, so the file cannot change between the check and the player.
 
 from __future__ import annotations
 
+import array
 import datetime as dt
 import math
 import os
 import re
 import shutil
-import struct
 import subprocess
+import sys
 import time
 import wave
 from collections.abc import Callable, Mapping, Sequence
@@ -33,6 +36,8 @@ import anyio
 from threeds_mcp.config import state_dir
 from threeds_mcp.files.local import default_put_sources, read_local
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
+from threeds_mcp.run.transcript import RecordError
+from threeds_mcp.screens.audio import stimulus_lock
 from threeds_mcp.screens.consent import STIMULI_FLAG, STIMULI_MAX_SECONDS, flag_yes, run_name_of
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
@@ -49,7 +54,8 @@ TONE_FADE_S = 0.01  # a linear fade at each end, so a tone does not click
 SLACK_S = 15.0  # the budget past the stimulus: the file copy, qrencode, the player's start
 QR_TIMEOUT_S = 10.0
 DISPLAY_PARAM = "stimuli_display"
-SDL_DISPLAY_ENV = "SDL_VIDEO_FULLSCREEN_DISPLAY"  # 0-based; stimuli_display is 1-based (0 = none). See the report: only SDL 1.2 reads it
+SDL_WINDOWPOS_CENTERED_MASK = 0x2FFF0000  # SDL_WINDOWPOS_CENTERED_DISPLAY(i) = this | i, i counted from 0; stimuli_display counts from 1
+EARLY_S = 0.5  # a picture that ends this much before its time was closed early (q or Esc)
 _SUFFIX = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 
 
@@ -84,9 +90,11 @@ def run_command(command: Sequence[str], env: Mapping[str, str], timeout_s: float
 
 
 # ---- commands --------------------------------------------------------------------------------------------------------
-def picture_command(path: Path, seconds: float) -> list[str]:
-    """The argv that shows ``path`` full screen for ``seconds`` and exits."""
-    return ["ffplay", "-hide_banner", "-loglevel", "error", "-fs", "-autoexit", "-t", f"{seconds:g}", str(path)]
+def picture_command(path: Path, display: int) -> list[str]:
+    """The argv that shows ``path`` full screen on the 1-based ``display`` and stays up until the runner's timeout kills it
+    (no ``-autoexit``, no ``-t``: ffplay keeps the last frame of a still picture on screen)."""
+    pos = str(SDL_WINDOWPOS_CENTERED_MASK | (display - 1))
+    return ["ffplay", "-hide_banner", "-loglevel", "error", "-left", pos, "-top", pos, "-fs", str(path)]
 
 
 def sound_command(path: Path, seconds: float) -> list[str]:
@@ -99,11 +107,6 @@ def qr_command(qrencode: str, text: str, out: Path) -> list[str]:
     return [qrencode, "-t", "PNG", "-s", "12", "-m", "4", "-o", str(out), "--", text]
 
 
-def display_env(display: int) -> dict[str, str]:
-    """The player's SDL environment for the 1-based ``stimuli_display`` (SDL counts displays from 0)."""
-    return {SDL_DISPLAY_ENV: str(display - 1)}
-
-
 # ---- the tone --------------------------------------------------------------------------------------------------------
 def tone_samples(hz: int, seconds: float) -> bytes:
     """Little-endian 16-bit mono PCM of a ``hz`` sine for ``seconds`` at ``TONE_RATE``, with a short fade at each end."""
@@ -111,11 +114,13 @@ def tone_samples(hz: int, seconds: float) -> bytes:
     fade = max(1, int(TONE_FADE_S * TONE_RATE))
     peak = TONE_AMPLITUDE * 32767
     step = 2 * math.pi * hz / TONE_RATE
-    values = []
+    values = array.array("h")  # two bytes a sample (a 60 s tone is 5 MB, not a list of millions of ints)
     for i in range(count):
         edge = min(1.0, (i + 1) / fade, (count - i) / fade)
         values.append(int(peak * edge * math.sin(step * i)))
-    return struct.pack(f"<{count}h", *values)
+    if sys.byteorder == "big":
+        values.byteswap()
+    return values.tobytes()
 
 
 def write_tone(path: Path, hz: int, seconds: float) -> None:
@@ -154,6 +159,7 @@ def build_stimuli_tools(
     directory: Callable[[], Path] = state_dir,
     sources: Callable[[], Sequence[str]] = default_put_sources,
     clock: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> list[ToolSpec]:
     """The ``n3ds_show_picture`` and ``n3ds_play_sound`` specs bound to ``console`` (its ``run`` and ``calibration``).
 
@@ -167,12 +173,31 @@ def build_stimuli_tools(
                        'for this run (n3ds_sitting_consent what="stimuli")')  # fmt: skip
 
     def run_folder() -> Path:
-        return directory() / console.run.current().folder
+        current = console.run.current()
+        if current is None:
+            raise Refused(Reason.BAD_ARGUMENT, "the run ended during the call; start a run first (n3ds_run_start)")
+        return directory() / current.folder
+
+    def record(entry: dict[str, Any]) -> None:
+        """Sign the stimulus into the run record (numbers and kinds only) before the player starts; raises StimulusError."""
+        try:
+            console.run.record({"event": "stimulus", **entry})
+        except (RecordError, OSError) as exc:
+            raise StimulusError(f"the stimulus could not be recorded in the run, so it was not played: {exc}") from exc
+
+    def need_player() -> ToolResult | None:
+        if which("ffplay") is None:
+            return refused(Reason.BAD_ARGUMENT, "ffplay is not installed: install ffmpeg (it ships ffplay)")
+        return None
 
     def copy_in(local: str, kind: str) -> Path:
         """Read host file ``local`` under the path policy and keep a private copy in the run folder; raises Refused."""
+        if not os.path.isabs(local):
+            raise Refused(Reason.BAD_ARGUMENT, "file must be an absolute path (a picture or sound in the run folder or a put_sources folder)")
         try:
             data = read_local(local, 2 * FILE_MAX_BYTES, run_folder=run_folder(), sources=sources())
+        except Refused as exc:
+            raise Refused(exc.reason, _stimulus_text(exc.text)) from exc
         except OSError as exc:
             raise Refused(Reason.PATH_POLICY, f"the file cannot be read: {exc.strerror}") from exc
         suffix = match.group(0) if (match := _SUFFIX.search(local)) else ".bin"
@@ -192,7 +217,7 @@ def build_stimuli_tools(
 
     async def n3ds_show_picture(file: str = "", qr_text: str = "", seconds: float = 10.0) -> ToolResult:
         """Show a picture full screen on the Mac display the console's outer camera faces, for 0 to 60 s (default 10), with ffplay
-        -fs. Pass exactly one of file (a picture in the run folder or a put_sources folder) or qr_text (1 to 256 characters,
+        -fs. Pass exactly one of file (an absolute path to a picture in the run folder or a put_sources folder) or qr_text (1 to 256 characters,
         made into a QR picture with qrencode when it is installed). REFUSED display_absent until the calibration's stimuli_display
         (1 to 8, the display to use; 0 = none) is set. The Mac's screen is taken over for that time, so it is REFUSED unless Guy
         said yes for this run (n3ds_sitting_consent with what="stimuli"). Nothing is sent to the console."""
@@ -210,38 +235,55 @@ def build_stimuli_tools(
         display = _display_of(console)
         if display < 1:
             return refused(Reason.DISPLAY_ABSENT, "stimuli_display is 0 in the calibration")
+        if (no := need_player()) is not None:
+            return no
         qrencode = None
         if qr_text:
             qrencode = which("qrencode")
             if qrencode is None:
                 return refused(Reason.BAD_ARGUMENT, "install qrencode, or pass a picture")
+        length = float(seconds)
+
+        def show() -> tuple[Path, CommandRun, float]:
+            with stimulus_lock(directory(), "n3ds_show_picture", getattr(console, "console_id", "n1")):
+                if qr_text:
+                    assert qrencode is not None
+                    shown = _make_qr(qrencode, qr_text)
+                else:
+                    shown = copy_in(file, "picture")
+                record({"tool": "n3ds_show_picture", "source": "qr" if qr_text else "file", "seconds": length, "display": display})
+                began = monotonic()
+                done = runner(picture_command(shown, display), {}, length)  # the timeout is the end: the runner kills and reaps it
+                return shown, done, monotonic() - began
+
         try:
-            if qr_text:
-                assert qrencode is not None
-                shown = await anyio.to_thread.run_sync(lambda: _make_qr(qrencode, qr_text))
-            else:
-                shown = await anyio.to_thread.run_sync(lambda: copy_in(file, "picture"))
-            done = await anyio.to_thread.run_sync(
-                lambda: runner(picture_command(shown, float(seconds)), display_env(display), float(seconds) + 2.0))
+            shown, done, elapsed = await anyio.to_thread.run_sync(show)
         except Refused as exc:
             return refused(exc.reason, exc.text)
         except StimulusError as exc:
             return failed(Reason.INTERNAL, str(exc))
-        if done.returncode not in (0, -1):  # -1: a still picture can outlast -t; the runner stopped it at the time
+        if done.returncode == -1:  # the time ran out: the normal end of a picture
+            return ok(f"showed {shown.name} full screen on display {display} for {length:g} s", file=shown.name, seconds=length,
+                      display=display, qr=bool(qr_text))  # fmt: skip
+        if done.returncode != 0:
             return failed(Reason.INTERNAL, f"ffplay failed (exit {done.returncode}): {done.stderr.strip()[-200:] or 'no message'}")
-        return ok(f"showed {shown.name} full screen on display {display} for {seconds:g} s", file=shown.name, seconds=float(seconds),
-                  display=display, qr=bool(qr_text))  # fmt: skip
+        return ok(f"the picture {shown.name} was closed after {elapsed:.1f} s (asked for {length:g} s)", file=shown.name,
+                  seconds=round(elapsed, 3), display=display, qr=bool(qr_text), closed_early=elapsed < length - EARLY_S)  # fmt: skip
 
     def _make_qr(qrencode: str, text: str) -> Path:
         out = _write_copy(b"", "qr", ".png")
         done = runner(qr_command(qrencode, text, out), {}, QR_TIMEOUT_S)
-        if done.returncode != 0 or out.stat().st_size == 0:
+        try:
+            size = out.stat().st_size
+        except OSError:
+            size = 0
+        if done.returncode != 0 or size == 0:
             raise StimulusError(f"qrencode failed (exit {done.returncode}): {done.stderr.strip()[-200:] or 'no picture written'}")
         return out
 
     async def n3ds_play_sound(file: str = "", tone_hz: int = 0, seconds: float = 3.0) -> ToolResult:
         """Play a sound through the Mac's speakers for 0 to 60 s (default 3) with ffplay -nodisp -autoexit. Pass exactly one of file
-        (a sound in the run folder or a put_sources folder; at most the first seconds of it play) or tone_hz (a sine tone of 20 to
+        (an absolute path to a sound in the run folder or a put_sources folder; at most the first seconds of it play) or tone_hz (a sine tone of 20 to
         20000 Hz, written to the run folder first). REFUSED unless Guy said yes for this run (n3ds_sitting_consent with
         what="stimuli"). Nothing is sent to the console."""
         if not isinstance(file, str):
@@ -256,12 +298,18 @@ def build_stimuli_tools(
             return refused(Reason.BAD_ARGUMENT, f"seconds is above 0 and at most {STIMULI_MAX_SECONDS:g}")
         if (no := need_yes(float(seconds))) is not None:
             return no
+        if (no := need_player()) is not None:
+            return no
+        length = float(seconds)
+
+        def play() -> tuple[Path, CommandRun]:
+            with stimulus_lock(directory(), "n3ds_play_sound", getattr(console, "console_id", "n1")):
+                heard = _make_tone(tone_hz, length) if tone_hz else copy_in(file, "sound")
+                record({"tool": "n3ds_play_sound", "source": "tone" if tone_hz else "file", "seconds": length, "tone_hz": tone_hz})
+                return heard, runner(sound_command(heard, length), {}, length + 5.0)
+
         try:
-            if tone_hz:
-                heard = await anyio.to_thread.run_sync(lambda: _make_tone(tone_hz, float(seconds)))
-            else:
-                heard = await anyio.to_thread.run_sync(lambda: copy_in(file, "sound"))
-            done = await anyio.to_thread.run_sync(lambda: runner(sound_command(heard, float(seconds)), {}, float(seconds) + 5.0))
+            heard, done = await anyio.to_thread.run_sync(play)
         except Refused as exc:
             return refused(exc.reason, exc.text)
         except StimulusError as exc:
@@ -282,9 +330,27 @@ def build_stimuli_tools(
 
     return [
         ToolSpec("n3ds_show_picture", n3ds_show_picture, Kind.LOCAL, n3ds_show_picture.__doc__ or "", stimulus_budget, read_only=False,
-                 reasons=frozenset({Reason.DISPLAY_ABSENT})),
-        ToolSpec("n3ds_play_sound", n3ds_play_sound, Kind.LOCAL, n3ds_play_sound.__doc__ or "", stimulus_budget, read_only=False),
+                 reasons=frozenset({Reason.DISPLAY_ABSENT, Reason.AUDIO_BUSY})),
+        ToolSpec("n3ds_play_sound", n3ds_play_sound, Kind.LOCAL, n3ds_play_sound.__doc__ or "", stimulus_budget, read_only=False,
+                 reasons=frozenset({Reason.AUDIO_BUSY})),
     ]  # fmt: skip
+
+
+_PUT_WORDS = (  # files/local.py words its refusals for n3ds_put; a stimulus is not a put
+    ("a put reads host files", "a stimulus reads host files"),
+    ("put does not read from", "a stimulus does not read from"),
+    ("a put refuses a multiply linked file", "a stimulus refuses a multiply linked file"),
+    ("the largest put is", "the largest stimulus file is"),
+    (" (a put moves its bytes twice in 30 s); bulk files go over ftpd", ""),
+    ("-byte put limit", "-byte limit"),
+)
+
+
+def _stimulus_text(text: str) -> str:
+    """``read_local``'s refusal text with the put wording made a stimulus's."""
+    for old, new in _PUT_WORDS:
+        text = text.replace(old, new)
+    return text
 
 
 def _display_of(console: Any) -> int:
@@ -293,5 +359,5 @@ def _display_of(console: Any) -> int:
     return int(calibration.param(DISPLAY_PARAM)) if calibration is not None else 0
 
 
-__all__ = ["CommandRun", "StimulusError", "build_stimuli_tools", "display_env", "picture_command", "qr_command", "sound_command",
+__all__ = ["CommandRun", "StimulusError", "build_stimuli_tools", "picture_command", "qr_command", "sound_command",
            "tone_samples", "write_tone"]
