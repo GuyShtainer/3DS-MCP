@@ -615,10 +615,21 @@ async def test_the_room_stays_at_30_s_even_with_the_yes(tmp_path):
 
 
 def test_the_budget_follows_the_inputs_own_cap():
-    assert audio.audio_budget({"seconds": 300, "input": "cable"}).deadline_s == 300 + 8 + 10 + 10
-    assert audio.audio_budget({"seconds": 300}).deadline_s == 328  # the default input is the cable
-    assert audio.audio_budget({"seconds": 300, "input": "room"}).deadline_s == 30 + 8 + 10 + 10
-    assert audio.audio_budget({"seconds": 5, "input": "cable"}).deadline_s == 5 + 28
+    assert audio.audio_budget({"seconds": 300, "input": "cable"}).deadline_s == 300 + 8 + 10 + 10 + 30  # S3: the analysis allowance, 0.1 s per second
+    assert audio.audio_budget({"seconds": 300}).deadline_s == 358  # the default input is the cable
+    assert audio.audio_budget({"seconds": 300, "input": "room"}).deadline_s == 30 + 8 + 10 + 10  # the room's analysis is short: no allowance
+    assert audio.audio_budget({"seconds": 5, "input": "cable"}).deadline_s == 5 + 28 + 0.5
+
+
+def test_s3_the_300_s_analysis_fits_the_budget_with_room_to_spare():
+    """S3: ``analyse`` of 300 s took 21.2 s at load 25 (11.5 s at load 20): what the budget leaves after the capture, the listing and ffmpeg's
+    slack (the fixed 10 s plus the allowance) must be at least that, and the whole step must fit a recipe step."""
+    from threeds_mcp.server.deadlines import RECIPE_STEP_MAX_S
+
+    deadline = audio.audio_budget({"seconds": 300, "input": "cable"}).deadline_s
+    left_for_analysis = deadline - (300 + audio.LIST_TIMEOUT_S + audio.CAPTURE_SLACK_S)
+    assert left_for_analysis >= 2 * 11.5 and deadline < RECIPE_STEP_MAX_S
+
 
 
 def test_the_size_guard_follows_the_cable_cap(tmp_path):

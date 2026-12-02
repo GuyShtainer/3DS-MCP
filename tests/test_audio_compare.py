@@ -159,34 +159,63 @@ def write_mono_wav(path: Path, samples, rate: int = RATE) -> None:
         handle.writeframes(array.array("h", samples).tobytes())
 
 
-def stereo_clip(events, seconds: float) -> AudioClip:
+def stereo_clip(events, seconds: float, lead_s: float = 0.0, frames: int | None = None) -> AudioClip:
+    """The emulator's clip: ``lead_s`` of a steady tone (the boot, before the audio step) then the events; ``frames`` is the run's frames."""
     import array
 
     mono = render(events, seconds, rate=EMU_RATE)
-    return AudioClip(array.array("h", [v for s in mono for v in (s, s)]), 2, EMU_RATE)
+    if lead_s:
+        mono = [int(8000 * math.sin(i * 0.31)) for i in range(int(lead_s * EMU_RATE))] + mono
+    return AudioClip(array.array("h", [v for s in mono for v in (s, s)]), 2, EMU_RATE, round((seconds + lead_s) * 60) if frames is None else frames)
 
 
 class AudioHarness(FakeHarness):
+    """A fake that counts the frames it runs (``position``) and hands back ``clip`` (its ``frames`` set to what was run)."""
+
     def __init__(self, clip: AudioClip | None) -> None:
         super().__init__()
-        self.clip = clip
+        self.clip, self.at = clip, 0
+
+    def advance(self, frames):
+        super().advance(frames)
+        self.at += frames
+
+    def position(self):
+        return self.at
 
     def audio_clip(self):
         return self.clip
 
 
-def hardware_with_clip(root: Path, events, seconds: float, delay_s: float):
+AUDIO_PLAN = lambda seconds, sleep=0: plan_of_audio(seconds, sleep)  # noqa: E731
+
+
+def plan_of_audio(seconds: float, sleep: int = 0):
+    from tests.test_emu_vs_hw import SHOTS, plan_of  # noqa: PLC0415
+
+    text = SHOTS + (f'\n[[step]]\ndo = "sleep"\nseconds = {sleep}\n' if sleep else "") + f'\n[[step]]\ndo = "audio"\nseconds = {seconds}\n'
+    return plan_of(text)
+
+
+def hardware_with_clip(root: Path, events, seconds: float, delay_s: float, step: str | None = None):
     async def hardware(session, recipe, inputs):
         run = hardware_folder(root, "hw-1", 10)
-        write_mono_wav(root / run / "audio" / "audio-20260101T000000000.wav", render(events, seconds, delay_s=delay_s))
-        return ok("ran on the console", run=run)
+        name = "audio-20260101T000000000.wav"
+        write_mono_wav(root / run / "audio" / name, render(events, seconds, delay_s=delay_s))
+        return ok("ran on the console", run=run, audio_steps={step or plan_of_audio(seconds).steps[-1].step.id: name})
 
     return hardware
 
 
+def audio_tool(tmp_path, clip, seconds, *, sleep=0, seen=None, hardware=None, events=None, delay_s=0.0):
+    plan = plan_of_audio(seconds, sleep)
+    hw = hardware or hardware_with_clip(tmp_path / "runs", events, seconds, delay_s, plan.steps[-1].step.id)
+    return tool(tmp_path, AudioHarness(clip), seen=seen, hardware=hw, plan=plan)
+
+
 async def test_the_tool_with_audio_reports_the_offset_and_asks_the_factory_for_audio(tmp_path):
     events, seen = train(30.0), []
-    fn = tool(tmp_path, AudioHarness(stereo_clip(events, 30.0)), seen=seen, hardware=hardware_with_clip(tmp_path / "runs", events, 30.0, 0.080))
+    fn = audio_tool(tmp_path, stereo_clip(events, 30.0), 30, seen=seen, events=events, delay_s=0.080)
     res = await fn(None, "mini", audio=True)
     assert res.cls is ResultClass.OK, res.text
     assert res.data["audio_state"] == "compared" and res.data["audio_offset_ms"] == pytest.approx(80.0, abs=10.0)
@@ -194,6 +223,41 @@ async def test_the_tool_with_audio_reports_the_offset_and_asks_the_factory_for_a
     assert ("factory", "pc", {"audio": "1"}) in seen and "audio offset" in res.text
     saved = tmp_path / "runs" / res.data["emulator_run"] / "audio" / res.data["audio_emulator_clip"]
     assert saved.is_file() and (saved.stat().st_mode & 0o077) == 0  # the clip stays in the run folder, private
+    assert plan_of_audio(30).steps[-1].step.id not in {row["step"] for row in res.data["skipped_on_emulator"]}  # ruling 2: the audio step ran on the emulator, so the run is no longer UNPROVEN for it
+
+
+async def test_b1_the_compare_cuts_the_emulator_clip_to_the_audio_steps_frames(tmp_path):
+    """B1: the emulator clip starts at boot (10 s of other sound, then the 30 s step); the console clip is the step's 30 s. Without the
+    cut the whole emulator clip is searched against the console clip and no offset near 80 ms is found."""
+    events = train(30.0)
+    fn = audio_tool(tmp_path, stereo_clip(events, 30.0, lead_s=10.0), 30, sleep=10, events=events, delay_s=0.080)
+    res = await fn(None, "mini", audio=True)
+    assert res.data["audio_state"] == "compared", res.data
+    assert res.data["audio_offset_ms"] == pytest.approx(80.0, abs=10.0) and res.data["audio_differs"] is False
+    assert res.data["audio_seconds"] == pytest.approx(30.0, abs=0.2)  # only the step's span was compared
+
+
+async def test_b1_no_span_to_match_is_not_compared_never_a_measured_offset(tmp_path):
+    events = train(30.0)
+    plan = plan_of_audio(30, 0)
+    hw = hardware_with_clip(tmp_path / "runs", events, 30.0, 0.0, step="some_other_step")  # the console's clip belongs to a step the emulator never ran
+    res = await tool(tmp_path, AudioHarness(stereo_clip(events, 30.0)), hardware=hw, plan=plan)(None, "mini", audio=True)
+    assert res.data["audio_state"].startswith("not compared") and "audio_offset_ms" not in res.data
+    (tmp_path / "b").mkdir()
+    short = tool(tmp_path / "b", AudioHarness(stereo_clip(events, 5.0, frames=300)), plan=plan, hardware=hardware_with_clip(tmp_path / "b" / "runs", events, 30.0, 0.0, plan.steps[-1].step.id))
+    res = await short(None, "mini", audio=True)  # the clip's run is 5 s long and the step ran 30 s: the span is not covered
+    assert res.data["audio_state"].startswith("not compared") and "cover" in res.data["audio_state"] and "audio_offset_ms" not in res.data
+
+
+async def test_a_drift_is_filed_under_timing_and_a_weak_match_under_differences(tmp_path):
+    events = train(150.0)
+    res = await audio_tool(tmp_path, stereo_clip(events, 150.0), 150, events=events)(None, "mini", audio=True)
+    assert res.data["audio_drift_ppm"] == pytest.approx(0.0, abs=50.0)
+    assert any(row["counter"] == "audio_drift_ppm" for row in res.data["timing_not_judged"])
+    (tmp_path / "b").mkdir()
+    other = audio_tool(tmp_path / "b", stereo_clip(train(30.0, seed=9), 30.0), 30, events=train(30.0, seed=4))
+    res = await other(None, "mini", audio=True)
+    assert res.data["audio_differs"] is True and res.data["differences"]["audio"] and "audio differs" in res.text
 
 
 async def test_without_the_flag_nothing_asks_for_audio_and_no_audio_key_is_replied(tmp_path):
@@ -202,28 +266,14 @@ async def test_without_the_flag_nothing_asks_for_audio_and_no_audio_key_is_repli
     assert ("factory", "pc", {}) in seen and not [k for k in res.data if k.startswith("audio")]
 
 
-async def test_a_drift_is_filed_under_timing_and_a_weak_match_under_differences(tmp_path):
-    events = train(150.0)
-    clip = stereo_clip(events, 150.0)
-    fn = tool(tmp_path, AudioHarness(clip), hardware=hardware_with_clip(tmp_path / "runs", events, 150.0, 0.0))
-    res = await fn(None, "mini", audio=True)
-    assert res.data["audio_drift_ppm"] == pytest.approx(0.0, abs=50.0)
-    assert any(row["counter"] == "audio_drift_ppm" for row in res.data["timing_not_judged"])
-    (tmp_path / "b").mkdir()
-    other = tool(tmp_path / "b", AudioHarness(stereo_clip(train(30.0, seed=9), 30.0)),
-                 hardware=hardware_with_clip(tmp_path / "b" / "runs", train(30.0, seed=4), 30.0, 0.0))
-    res = await other(None, "mini", audio=True)
-    assert res.data["audio_differs"] is True and res.data["differences"]["audio"] and "audio differs" in res.text
-
-
 async def test_missing_audio_is_not_compared_with_its_reason_never_a_pass(tmp_path):
     events = train(30.0)
-    res = await tool(tmp_path, AudioHarness(None), hardware=hardware_with_clip(tmp_path / "runs", events, 30.0, 0.0))(None, "mini", audio=True)
+    res = await audio_tool(tmp_path, None, 30, events=events)(None, "mini", audio=True)
     assert res.data["audio_state"].startswith("not compared") and "no audio" in res.data["audio_state"]
     (tmp_path / "c").mkdir()
     (tmp_path / "d").mkdir()
     res = await tool(tmp_path / "c", FakeHarness())(None, "mini", audio=True)  # a console run with no clip, and a harness with no audio_clip
-    assert res.data["audio_state"].startswith("not compared") and "no audio clip" in res.data["audio_state"]
+    assert res.data["audio_state"].startswith("not compared") and "no audio step clip" in res.data["audio_state"]
     assert (await tool(tmp_path / "d", FakeHarness())(None, "mini", audio="yes")).reason.name == "BAD_ARGUMENT"
 
 

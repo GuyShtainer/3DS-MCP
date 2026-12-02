@@ -16,6 +16,7 @@ differs", with the weakest windows named.
 
 from __future__ import annotations
 
+import array
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -32,6 +33,8 @@ WINDOW_MIN_CORR = 0.5  # a window with a weaker peak is not used for the drift
 QUIET_DB = -80.0  # a window quieter than this (either side) gives no level difference
 FULL_SCALE = 32768.0
 MAX_LISTED = 10
+PEAK_TIE = 0.05  # a second peak this close to the best (outside the window reach) makes the offset ambiguous
+SILENT_DB = -80.0  # a clip whose RMS is under this is silent (a cable not plugged in, a denied input)
 CLOCKS_NOTE = ("the drift mixes the console's DAC clock, the Mac's audio input clock and the emulator's audio clock; "
                "timing, not judged on the emulator")
 
@@ -64,17 +67,27 @@ class AudioCompare:
     differs: bool
     weak_windows_s: tuple[float, ...] = field(default_factory=tuple)
     windows: tuple[WindowRead, ...] = field(default_factory=tuple)
+    unmeasured: str = ""  # S1: why no offset was measured although the clips are not flat (edge peak, periodic audio)
 
 
-def to_mono(samples: Sequence[int], channels: int = 1) -> list[float]:
-    """``samples`` (interleaved when ``channels`` > 1) averaged to one channel."""
+def to_mono(samples: Sequence[int], channels: int = 1) -> Sequence[float]:
+    """``samples`` (interleaved when ``channels`` > 1) averaged to one channel, as a compact array of doubles (a 300 s stereo
+    clip at 32 kHz would be 600 MB as a list of floats)."""
     if channels < 1:
         raise AudioCompareError("channels must be 1 or more")
     if channels == 1:
-        return [float(v) for v in samples]
+        return array.array("d", samples)
     frames = len(samples) // channels
     lanes = [samples[c : frames * channels : channels] for c in range(channels)]
-    return [sum(frame) / channels for frame in zip(*lanes)]
+    return array.array("d", (sum(frame) / channels for frame in zip(*lanes)))
+
+
+def is_silent(samples: Sequence[float]) -> bool:
+    """True when the clip's RMS is under ``SILENT_DB`` of full scale (N1: a silent console clip is not a compare)."""
+    if not len(samples):
+        return True
+    rms = math.sqrt(sum(map(mul, samples, samples)) / len(samples)) / FULL_SCALE
+    return rms < 10 ** (SILENT_DB / 20.0)
 
 
 def envelope(samples: Sequence[float], rate: float, step_ms: float = ENVELOPE_MS) -> list[float]:
@@ -119,14 +132,16 @@ def _parabola(left: float, mid: float, right: float) -> float:
     return 0.0 if denominator == 0.0 else max(-0.5, min(0.5, 0.5 * (left - right) / denominator))
 
 
-def offset_and_corr(reference: Sequence[float], other: Sequence[float], max_steps: int,
-                    step_ms: float = ENVELOPE_MS) -> tuple[float | None, float]:
-    """``(offset_ms, coefficient)``: the lag of ``other`` against ``reference`` (positive when ``other`` comes later) at the
-    peak of their normalised cross-correlation, refined below one step by a parabola; ``(None, 0.0)`` when either envelope is
-    flat. The coefficient is the Pearson coefficient of the overlap at the best whole-step lag."""
+def offset_search(reference: Sequence[float], other: Sequence[float], max_steps: int, step_ms: float = ENVELOPE_MS,
+                  ) -> tuple[float | None, float, str]:
+    """``(offset_ms, coefficient, why)``: the lag of ``other`` against ``reference`` (positive when ``other`` comes later) at the
+    peak of their normalised cross-correlation, refined below one step by a parabola. The coefficient is the Pearson coefficient
+    of the overlap at the best whole-step lag. ``offset_ms`` is None, with ``why``, when either envelope is flat, when the best lag
+    is at the edge of the search (S1: the true lag may lie beyond it) or when a second peak outside ``WINDOW_REACH_STEPS`` is
+    within ``PEAK_TIE`` of the best (periodic audio: one loop away looks as good)."""
     a, b = _centred(reference), _centred(other)
     if not any(abs(v) > 1e-9 for v in a) or not any(abs(v) > 1e-9 for v in b):
-        return None, 0.0
+        return None, 0.0, "a clip's envelope is flat (silence or one steady tone)"
     pre_a = [0.0]
     pre_b = [0.0]
     for v in a:
@@ -145,10 +160,31 @@ def offset_and_corr(reference: Sequence[float], other: Sequence[float], max_step
 
     scores = {lag: score(lag) for lag in range(-max_steps, max_steps + 1)}
     best = max(scores, key=lambda lag: scores[lag])
-    fine = best + (_parabola(scores[best - 1], scores[best], scores[best + 1]) if best - 1 in scores and best + 1 in scores else 0.0)
     lo, hi = max(0, -best), min(len(reference), len(other) - best)
     coefficient = _pearson(reference[lo:hi], other[lo + best : hi + best]) if hi > lo else 0.0
-    return fine * step_ms, coefficient
+    if coefficient < MIN_CORR:  # no good match anywhere: that is "audio differs", not an offset to doubt
+        return _fine(best, scores, step_ms), coefficient, ""
+    if abs(best) >= max_steps:
+        return None, coefficient, f"the best lag is at the edge of the {max_steps * step_ms / 1000:g} s search: the clips do not cover the same span"
+    rivals = [lag for lag, value in scores.items()
+              if abs(lag - best) > WINDOW_REACH_STEPS and value >= scores[best] - PEAK_TIE
+              and value >= scores.get(lag - 1, -2.0) and value >= scores.get(lag + 1, -2.0)]
+    if rivals:
+        other_lag = min(rivals, key=lambda lag: abs(lag - best))
+        return None, coefficient, f"ambiguous (periodic audio): lags {best * step_ms:g} ms and {other_lag * step_ms:g} ms fit alike"
+    return _fine(best, scores, step_ms), coefficient, ""
+
+
+def _fine(best: int, scores: dict[int, float], step_ms: float) -> float:
+    fine = best + (_parabola(scores[best - 1], scores[best], scores[best + 1]) if best - 1 in scores and best + 1 in scores else 0.0)
+    return fine * step_ms
+
+
+def offset_and_corr(reference: Sequence[float], other: Sequence[float], max_steps: int,
+                    step_ms: float = ENVELOPE_MS) -> tuple[float | None, float]:
+    """``offset_search`` without the reason: ``(offset_ms or None, coefficient)``."""
+    offset, coefficient, _why = offset_search(reference, other, max_steps, step_ms)
+    return offset, coefficient
 
 
 def _window_lag(reference: Sequence[float], other: Sequence[float], start: int, centre: int, reach: int,
@@ -213,10 +249,11 @@ def compare_audio(console: Sequence[float], console_rate: float, emulator: Seque
     env_emu = envelope(emulator, emulator_rate)
     env_con = envelope(console, console_rate)
     seconds = min(len(env_emu), len(env_con)) * ENVELOPE_MS / 1000.0
-    offset, corr = offset_and_corr(env_emu, env_con, int(max_offset_ms / ENVELOPE_MS))
-    if offset is None:
-        return AudioCompare(seconds, None, 0.0, None, "not measured: a clip's envelope is flat (silence or one steady tone)",
-                            None, True)
+    offset, corr, why = offset_search(env_emu, env_con, int(max_offset_ms / ENVELOPE_MS))
+    if offset is None and why.startswith("a clip's envelope is flat"):
+        return AudioCompare(seconds, None, 0.0, None, f"not measured: {why}", None, True)
+    if offset is None:  # S1: never a number, never "differs False" as if it were measured
+        return AudioCompare(seconds, None, corr, None, f"not measured: {why}", None, False, unmeasured=why)
     centre = round(offset / ENVELOPE_MS)
     reads: list[WindowRead] = []
     points: list[tuple[float, float]] = []
@@ -257,6 +294,8 @@ def as_data(result: AudioCompare) -> dict[str, object]:
         "audio_level_diff_db": None if result.level_diff_db is None else round(result.level_diff_db, 1),
         "audio_differs": result.differs,
     }
+    if result.unmeasured:
+        data["audio_unmeasured"] = result.unmeasured
     if result.differs:
         data["audio_weak_windows_s"] = ";".join(f"{s:g}" for s in result.weak_windows_s)
     return data
@@ -264,6 +303,8 @@ def as_data(result: AudioCompare) -> dict[str, object]:
 
 def describe(result: AudioCompare) -> str:
     """One line for the reply text."""
+    if result.unmeasured:
+        return f"audio offset not measured: {result.unmeasured}"
     if result.differs:
         where = f" (weakest windows at s {';'.join(f'{s:g}' for s in result.weak_windows_s)})" if result.weak_windows_s else ""
         return f"audio differs: envelope coefficient {result.corr:.2f} is under {MIN_CORR:g}{where}"
@@ -273,4 +314,4 @@ def describe(result: AudioCompare) -> str:
 
 
 __all__ = ["AudioCompare", "AudioCompareError", "WindowRead", "as_data", "compare_audio", "describe", "envelope", "fit_drift",
-           "offset_and_corr", "to_mono"]
+           "is_silent", "offset_and_corr", "offset_search", "to_mono"]

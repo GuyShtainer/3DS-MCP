@@ -5,6 +5,8 @@ guard questions."""
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 import threeds_mcp.recipes.plan as plan_module
@@ -759,14 +761,31 @@ def test_s2_the_window_cap_counts_the_finally_reserve_at_its_edge(monkeypatch):
     refused("invalid", "finally reserve", text=text, name="mini")
 
 
-def test_s3_the_audio_seconds_bound_is_the_tools_own_cap(monkeypatch):
+def test_s3_the_audio_seconds_bound_is_the_tools_own_cable_cap(monkeypatch):
+    """K13b ruling 1: a recipe's audio step is the cable's (the room is K14's), so its bound is ``MAX_CABLE_SECONDS``, read at check time."""
     from threeds_mcp.screens import audio
 
-    text = MINI + '[[step]]\ndo = "audio"\nseconds = 100\n'
+    def text(seconds, extra=""):
+        return MINI + f'[[step]]\ndo = "audio"\nseconds = {seconds}\n{extra}'
+
+    assert parse_recipe("mini", text(300).encode())  # the cable's cap
     with pytest.raises(RecipeError, match="seconds"):
-        parse_recipe("mini", text.encode())
-    monkeypatch.setattr(audio, "MAX_SECONDS", 300.0)
-    assert parse_recipe("mini", text.encode())
+        parse_recipe("mini", text(300.5).encode())
+    with pytest.raises(RecipeError):  # the room stays refused (K14's), and its own cap (30 s) is never the recipe's
+        parse_recipe("mini", text(31, 'input = "room"\n').encode())
+    monkeypatch.setattr(audio, "MAX_CABLE_SECONDS", 120.0)  # a retuned cap reaches recipes with no edit here
+    with pytest.raises(RecipeError, match="seconds"):
+        parse_recipe("mini", text(200).encode())
+
+
+def test_s3_a_300_s_cable_step_fits_the_step_budget_with_the_real_audio_budget():
+    from threeds_mcp.screens import audio
+    from threeds_mcp.server.deadlines import RECIPE_STEP_MAX_S
+
+    specs = make_specs()
+    specs["n3ds_audio_capture"] = dataclasses.replace(specs["n3ds_audio_capture"], budget=audio.audio_budget)
+    got = run_plan(MINI + '[[step]]\ndo = "audio"\nseconds = 300\n', "mini", specs=specs)
+    assert got.main_steps[-1].budget_s >= 358.0 and got.main_steps[-1].budget_s < RECIPE_STEP_MAX_S
 
 
 def test_n5_the_ask_human_default_timeout_is_the_named_constant(monkeypatch):

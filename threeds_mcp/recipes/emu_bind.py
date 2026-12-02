@@ -106,6 +106,16 @@ def shots_of(records: Sequence[Any], new_files: set[str]) -> dict[str, str]:
     return {name: out[name] for name in sorted(out)}
 
 
+def audio_files_of(records: Sequence[Any]) -> dict[str, str]:
+    """Step id to the clip file name an ``audio`` step left (its reply's ``file``), so the audio compare pairs a clip with its step."""
+    out: dict[str, str] = {}
+    for rec in records:
+        name = rec.data.get("file") if isinstance(rec.data, Mapping) and rec.do == "audio" else None
+        if isinstance(name, str) and name:
+            out[rec.id] = name
+    return out
+
+
 HARNESS_ONLY_ARGS = frozenset({"audio", "plant"})  # emulator-side switches in the factory args: not recipe inputs
 
 
@@ -166,6 +176,7 @@ class EmuBinding:
             if not opened:
                 watch.disarm()
         shot_steps: dict[str, str] = {}
+        audio_steps: dict[str, str] = {}  # K13b N2: the id of each audio step to the clip file it left
         stopped: ToolResult | None = None
         ring_note = ""
         try:
@@ -173,6 +184,7 @@ class EmuBinding:
                 before = {p.name for p in runner.folder.glob("shot-*.png")}
                 outcome = await runner.next(session)
                 shot_steps.update(shots_of(outcome.records, {p.name for p in runner.folder.glob("shot-*.png")} - before))
+                audio_steps.update(audio_files_of(outcome.records))
                 if outcome.cls is not ResultClass.OK:  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
                     stopped = ToolResult(outcome.cls, outcome.reason or Reason.INTERNAL, outcome.text, {})
                     break
@@ -188,7 +200,7 @@ class EmuBinding:
         folder = Path(runner.folder)
         if folder.parent != Path(self._runs_root()):
             return failed(Reason.INTERNAL, "the console run's folder is not under the runs folder the comparison reads")
-        return ok(f"the recipe ran on the console: {end.verdict}", run=folder.name, shot_steps=shot_steps, console_verdict=str(end.verdict),
+        return ok(f"the recipe ran on the console: {end.verdict}", run=folder.name, shot_steps=shot_steps, audio_steps=audio_steps, console_verdict=str(end.verdict),
                   ring_note=ring_note)
 
     async def _capture_ring(self, svc: RecipeServices, session: GateSession, runner: Any, plan: Plan) -> tuple[ToolResult | None, str]:

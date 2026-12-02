@@ -11,6 +11,7 @@ The recipe tools that resolve a recipe into a plan and run it on the console (K7
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -229,11 +230,11 @@ def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run:
 
 
 EMU_CLIP_NAME = "emu-audio.wav"
-CONSOLE_CLIP_GLOB = "audio-*.wav"
+CONSOLE_CLIP_GLOB = "audio-*.wav"  # the name ``n3ds_audio_capture`` gives a clip
 
 
-def _save_emulator_clip(folder: Path, clip: AudioClip) -> str:
-    """The emulator's clip as a WAV in its run folder (private, never through a link); the file's name, or "" when it could not be saved."""
+def _save_emulator_clip(folder: Path, clip: AudioClip) -> tuple[str, str]:
+    """The emulator's clip as a WAV in its run folder (private, never through a link): ``(file name, "")``, or ``("", why)`` (N4)."""
     try:
         target = evidence_path(folder, "audio", EMU_CLIP_NAME)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)  # private, never through a link
@@ -242,9 +243,9 @@ def _save_emulator_clip(folder: Path, clip: AudioClip) -> str:
             handle.setsampwidth(2)
             handle.setframerate(clip.rate)
             handle.writeframes(array_bytes(clip.samples))
-    except (EvidenceRefused, OSError, wave.Error):
-        return ""
-    return target.name
+    except (EvidenceRefused, OSError, wave.Error) as exc:
+        return "", f"{type(exc).__name__}: {str(exc)[:80]}"
+    return target.name, ""
 
 
 def array_bytes(samples: Any) -> bytes:
@@ -253,27 +254,50 @@ def array_bytes(samples: Any) -> bytes:
     return samples.tobytes() if hasattr(samples, "tobytes") else _array.array("h", samples).tobytes()
 
 
-def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any) -> dict[str, Any]:
-    """The audio compare of a console run against an emulator run (K13b): ``{"audio_state": ..., ...}``. The console clip is the
-    longest ``audio/audio-*.wav`` that run's ``n3ds_audio_capture`` left in its folder; the emulator's is the harness's audio out,
-    kept in the emulator run's folder. Both stay there (R7). Anything missing is "not compared" with the reason, never a pass."""
+def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_steps: Any = None, spans: Mapping[str, tuple[int, int]] | None = None
+                 ) -> dict[str, Any]:
+    """The audio compare of a console run against an emulator run (K13b): ``{"audio_state": ..., ...}``. Only matching spans are
+    compared (B1): the console's clip of an ``audio`` step (``audio_steps``: step id to the clip's file, from the console run) against the
+    emulator's clip cut to the frames that same step ran (``spans``). With several such steps the longest console clip is compared (N2: by
+    step, never by file size alone). The compared emulator window stays in the emulator's run folder (R7). Anything missing is "not
+    compared" with the reason, never a pass."""
     def skip(why: str) -> dict[str, Any]:
         return {"audio_state": f"not compared: {why}"}
 
     folder = root / hw_run / "audio"
-    clips = sorted((p for p in folder.glob(CONSOLE_CLIP_GLOB) if p.is_file() and not p.is_symlink()), key=lambda p: (p.stat().st_size, p.name)) if folder.is_dir() else []
-    if not clips:
-        return skip('the console run holds no audio clip (the recipe needs a step do = "audio" with input = "cable")')
+    files = audio_steps if isinstance(audio_steps, Mapping) else {}
+    pairs = []
+    for step, name in files.items():
+        path = folder / str(name)
+        if step in (spans or {}) and path.parent == folder and fnmatch.fnmatch(path.name, CONSOLE_CLIP_GLOB) and path.is_file() and not path.is_symlink():
+            pairs.append((path.stat().st_size, str(step), path))
+    if not pairs:
+        if not files:
+            return skip('the console run holds no audio step clip (the recipe needs a step do = "audio" with input = "cable")')
+        return skip("no audio step of the console run has a frame span on the emulator (the emulator skipped it or could not mark it)")
     if not isinstance(emu_clip, AudioClip):
         return skip("the emulator captured no audio" if emu_clip is None else str(emu_clip)[:120])
+    _size, step, clip_path = max(pairs)
+    window = emu_clip.window(*(spans or {})[step])
+    if window is None:
+        return skip(f"the emulator's clip does not cover step {step}'s frames")
     try:
-        samples, rate = console_audio.read_wav(clips[-1], console_audio.MAX_CABLE_SECONDS)
-        compared = audiocmp.compare_audio(audiocmp.to_mono(samples), rate, audiocmp.to_mono(emu_clip.samples, emu_clip.channels), emu_clip.rate)
+        samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
+        console_mono = audiocmp.to_mono(samples)
+        if audiocmp.is_silent(console_mono):  # N1: nothing was heard (cable not plugged, a denied input): not a difference of the emulator
+            return skip(f"the console clip of step {step} is silent")
+        compared = audiocmp.compare_audio(console_mono, rate, audiocmp.to_mono(window.samples, window.channels), window.rate)
     except (console_audio.AudioError, audiocmp.AudioCompareError, OSError) as exc:
         return skip(f"{type(exc).__name__}: {str(exc)[:100]}")
-    saved = _save_emulator_clip(root / emu_run, emu_clip)
-    return {"audio_state": "compared", "audio_text": audiocmp.describe(compared), "audio_console_clip": clips[-1].name,
-            "audio_emulator_clip": saved, "audio_seconds": round(compared.seconds, 1), **audiocmp.as_data(compared)}
+    if compared.unmeasured:
+        return skip(f"offset {compared.unmeasured} (step {step})")
+    saved, why = _save_emulator_clip(root / emu_run, window)
+    out = {"audio_state": "compared", "audio_text": audiocmp.describe(compared), "audio_step": step, "audio_console_clip": clip_path.name,
+           "audio_emulator_clip": saved, "audio_seconds": round(compared.seconds, 1), **audiocmp.as_data(compared)}
+    if why:
+        out["audio_emulator_clip_note"] = f"emulator clip not saved: {why}"
+        out["audio_text"] += f"; emulator clip not saved: {why}"
+    return out
 
 
 def _count(differences: Mapping[str, Any]) -> int:
@@ -437,7 +461,8 @@ def build_emu_tools(
             sorted_["differences"]["ring"] = ring_differences(ring)
         audio_part: dict[str, Any] = {}
         if audio:
-            audio_part = await anyio.to_thread.run_sync(audio_report, root, hw_run, name, emu_audio[0] if emu_audio else "the emulator run did not reach its end")
+            audio_part = await anyio.to_thread.run_sync(audio_report, root, hw_run, name, emu_audio[0] if emu_audio else "the emulator run did not reach its end",
+                                                       hardware.data.get("audio_steps"), result.audio_spans)
             if audio_part.get("audio_differs"):
                 sorted_["differences"]["audio"] = [{"audio_corr": audio_part["audio_corr"], "weak_windows_s": audio_part.get("audio_weak_windows_s", "")}]
             if audio_part.get("audio_drift_ppm") is not None:  # R9: a drift is timing, not judged on the emulator

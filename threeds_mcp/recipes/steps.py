@@ -92,8 +92,10 @@ def _int(low: int, high: int) -> Callable[[Any], int]:
 
 
 def _audio_seconds(value: Any) -> float:
-    """``n3ds_audio_capture``'s own range, read at check time (S3): a retuned cap reaches recipes with no edit here."""
-    return _number(_audio.MIN_SECONDS, _audio.MAX_SECONDS)(value)
+    """``n3ds_audio_capture``'s own range for the cable, read at check time (S3): a retuned cap reaches recipes with no edit here. A
+    recipe's audio step is cable only (the room microphone is K14's: the schema refuses it), so the bound is the cable's cap
+    (K13b ruling 1: a 120 s drift clip needs it); a room step is refused whatever its length."""
+    return _number(_audio.MIN_SECONDS, _audio.MAX_CABLE_SECONDS)(value)
 
 
 def _number(low: float, high: float) -> Callable[[Any], float]:

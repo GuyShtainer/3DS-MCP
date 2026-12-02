@@ -42,7 +42,9 @@ from typing import Any
 import anyio.to_thread
 
 from threeds_mcp.recipes.backend_emu import (
+    EMU_CLIP_MAX_S,
     AudioClip,
+    ClipTooLong,
     EmuRun,
     EmulatorUnavailable,
     HarnessError,
@@ -119,6 +121,11 @@ class RecordingHarness:
         self.closed = False
         if plant:  # ruling 5: right after the launch, before the script
             self._hold(PLANT_CHORD, PLANT_HOLD_FRAMES)
+        self.initial = self.frame  # where the first recorded call starts (the plant's chord comes before it)
+
+    def position(self) -> int:
+        """The frame the recording stands at."""
+        return self.frame
 
     def _hold(self, buttons: Sequence[str], frames: int) -> None:
         self.inputs.append((self.frame + 1, "b", list(buttons)))
@@ -180,8 +187,8 @@ class ReplayHarness:
 
     def __init__(self, calls: Sequence[tuple[Any, ...]], shot_frames: Sequence[int], shots: Mapping[int, Mapping[str, bytes]],
                  reads: Sequence[tuple[int, bytes | None]], *, call_end: Sequence[int] = (), reached: int | None = None, stop: str = "",
-                 audio: AudioClip | None = None) -> None:
-        self._audio = audio
+                 audio: AudioClip | None = None, audio_error: str = "", initial: int = 0) -> None:
+        self._audio, self._audio_error, self._initial = audio, audio_error, initial
         self._calls, self._shot_frames, self._shots, self._reads = list(calls), list(shot_frames), shots, list(reads)
         self._call_end, self._reached, self._stop = list(call_end), reached, stop  # ``reached`` None: the job ran every frame
         self.at = 0
@@ -221,8 +228,14 @@ class ReplayHarness:
                 return data[address - start : address - start + length]
         raise HarnessError(f"the job did not read {length} bytes at {address:#x}")
 
+    def position(self) -> int:
+        """The frame the replay stands at: the end of the last call it made, as the recording had it."""
+        return self._call_end[self.at - 1] if 0 < self.at <= len(self._call_end) else self._initial
+
     def audio_clip(self) -> AudioClip | None:
-        """The job's audio out (None when it was not asked for or the job brought none back)."""
+        """The job's audio out (None when it was not asked for or the job brought none back); a clip that was too long was not kept."""
+        if self._audio_error:
+            raise ClipTooLong(self._audio_error)
         return self._audio
 
     def close(self) -> None:
@@ -243,6 +256,7 @@ class JobResult:
     frames: int = 0
     host: str = ""
     audio: AudioClip | None = None
+    audio_error: str = ""  # S2: why the job's audio was not kept (too long)
 
 
 WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
@@ -308,7 +322,7 @@ def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]], host: str)
     return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""), frames if isinstance(frames, int) and not isinstance(frames, bool) else 0, host)
 
 
-def read_job_audio(path: Path) -> AudioClip | None:
+def read_job_audio(path: Path, frames: int = 0) -> AudioClip | None:
     """The job's ``audio.wav`` (16-bit PCM) as a clip; None when the file is not there (the job captured nothing). A file that
     is there but unreadable is ``EmulatorUnavailable``: the compare must not read as "no audio" when the job's output is bad."""
     if not path.is_file():
@@ -318,12 +332,14 @@ def read_job_audio(path: Path) -> AudioClip | None:
             if handle.getsampwidth() != 2 or handle.getnchannels() not in (1, 2) or handle.getframerate() <= 0:
                 raise EmulatorUnavailable("the job's audio is not 16-bit mono or stereo")
             channels, rate = handle.getnchannels(), handle.getframerate()
+            if handle.getnframes() > EMU_CLIP_MAX_S * rate:  # S2: from the header, before any sample is read
+                raise ClipTooLong(f"the emulator's audio is longer than {EMU_CLIP_MAX_S:g} s: it is not kept")
             raw = handle.readframes(handle.getnframes())
     except (wave.Error, EOFError, OSError) as exc:
         raise EmulatorUnavailable(f"the job's audio is not a readable WAV ({type(exc).__name__})") from exc
     samples = array.array("h")
     samples.frombytes(raw[: len(raw) // 2 * 2])
-    return AudioClip(samples, channels, rate) if len(samples) else None
+    return AudioClip(samples, channels, rate, frames) if len(samples) else None
 
 
 def wrapper_result(out: str, rc: int) -> dict[str, Any]:
@@ -400,7 +416,10 @@ class BatchHarness:
             script_rc = res.get("rc")
             job = parse_job(text, script_rc if isinstance(script_rc, int) and not isinstance(script_rc, bool) else -1, timeline.reads, str(res.get("host") or ""))
             if timeline.audio:
-                job = dataclasses.replace(job, audio=read_job_audio(self.workdir / "pc" / "audio.wav"))
+                try:
+                    job = dataclasses.replace(job, audio=read_job_audio(self.workdir / "pc" / "audio.wav", job.frames or timeline.frames))
+                except ClipTooLong as exc:
+                    job = dataclasses.replace(job, audio_error=str(exc))
         finally:
             shutil.rmtree(self.workdir, ignore_errors=True)
         self.ran_host = job.host
@@ -521,7 +540,7 @@ async def run_emulator_batch(
             job = await anyio.to_thread.run_sync(config.run_job, timeline)
             whole = job.stopped_by == "frames" and job.frames == timeline.frames  # B1: the library's own finish value, and every frame
             replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads, call_end=rec.call_end,
-                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio)
+                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio, audio_error=job.audio_error, initial=rec.initial)
         except (EmulatorUnavailable, HarnessError) as exc:
             why = str(exc)
         except OSError as exc:

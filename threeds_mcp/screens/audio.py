@@ -47,6 +47,7 @@ AUDIO_LOCK = "audio.lock"
 STREAM_LOCKS = ("stream-1.lock", "stream-2.lock")
 LIST_TIMEOUT_S = 8.0
 CAPTURE_SLACK_S = 10.0
+ANALYSIS_PER_CAPTURE_S = 0.1  # S3: the analysis of a cable clip grows with it (300 s took 11.5 s at load 20); the budget adds this per second
 ROOM_SOUND = "room sound"
 FULL_SCALE = 32768.0
 FLOOR_DB = -120.0
@@ -521,10 +522,14 @@ def _stamp(now: float) -> str:
 
 def audio_budget(args: Any) -> ToolBudget:
     """Capture length plus the device listing and the analysis; no input is sent to the console (lease 0). The length is
-    clamped at the input's own cap (300 s for the cable, 30 s for the room), so a 300 s cable capture gets 328 s."""
+    clamped at the input's own cap (300 s for the cable, 30 s for the room). The cable's analysis is a long one, so it gets
+    ``ANALYSIS_PER_CAPTURE_S`` more per second (S3): a 300 s capture gets 358 s, a 30 s room capture 58 s."""
     raw = args.get("seconds", 5.0)
     seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 5.0
-    return ToolBudget(min(max(seconds, MIN_SECONDS), max_seconds(args.get("input", "cable"))) + LIST_TIMEOUT_S + CAPTURE_SLACK_S + 10.0, 0.0)
+    input_name = args.get("input", "cable")
+    length = min(max(seconds, MIN_SECONDS), max_seconds(input_name))
+    allowance = length * ANALYSIS_PER_CAPTURE_S if input_name == "cable" else 0.0
+    return ToolBudget(length + LIST_TIMEOUT_S + CAPTURE_SLACK_S + 10.0 + allowance, 0.0)
 
 
 def build_audio_tools(

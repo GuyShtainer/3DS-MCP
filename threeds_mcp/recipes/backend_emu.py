@@ -49,8 +49,10 @@ MAX_QUIET_S = 600  # a quiet window longer than this is refused (it would run 36
 # The step kinds this back end runs. Everything else is skipped. ``sleep`` has no tool call in the plan: ``skip_unsupported`` gives
 # it one (``emu_sleep``, guest frames). ``context`` is skipped: on the console it verifies the app runs, and the emulator would
 # only note a name and report OK for a check it never made (B4). ``home`` is left out on purpose (no HOME button on the harness).
-SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep"})
+SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep", "audio"})
 SLEEP_TOOL = "emu_sleep"
+AUDIO_TOOL = "emu_audio"  # K13b ruling 2: an ``audio`` step with input "cable" runs ``seconds`` x 60 frames with the audio kept
+EMU_CLIP_MAX_S = 600.0  # S2: a run's audio past this is not kept (the cable capture is 300 s; the rest is boot and slack)
 PAD_BUTTONS = frozenset({"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT"})
 _PLAIN_KEY = re.compile(r"[a-z][a-z0-9_]{0,19}")
 
@@ -99,7 +101,8 @@ class Harness(Protocol):
         """End the instance."""
 
     # Optional, K13b: ``audio_clip() -> AudioClip | None`` is the whole run's audio out when the harness was asked to capture it
-    # (``args["audio"] == "1"``); a harness without it, or one that captured nothing, gives no audio compare.
+    # (``args["audio"] == "1"``); a harness without it, or one that captured nothing, gives no audio compare. ``position() -> int``
+    # is the number of guest frames run so far (the span of an ``audio`` step is read from it).
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,23 @@ class AudioClip:
     samples: Sequence[int]
     channels: int
     rate: int
+    frames: int = 0  # guest frames the run took (0 = not known): the clip's samples per frame is ``len / channels / frames``
+
+    def window(self, start_frame: int, end_frame: int) -> AudioClip | None:
+        """The part of the clip that the guest frames ``start_frame`` to ``end_frame`` made (B1), cut by the clip's own samples per
+        frame, not by 60 fps; None when the frames of the run are not known or the span is empty."""
+        if self.frames <= 0 or end_frame <= start_frame or end_frame > self.frames + 1:  # a span past the run's frames is not covered
+            return None
+        per_frame = len(self.samples) / self.channels / self.frames
+        first = max(0, round(start_frame * per_frame)) * self.channels
+        last = min(len(self.samples), round(end_frame * per_frame) * self.channels)
+        if last - first < self.channels:
+            return None
+        return AudioClip(self.samples[first:last], self.channels, self.rate, end_frame - start_frame)
+
+
+class ClipTooLong(ValueError):
+    """The emulator's audio is longer than ``EMU_CLIP_MAX_S`` (S2): it is not kept, and the audio compare says so."""
 
 
 def _chunk_bytes(chunk: Any) -> bytes:
@@ -129,6 +149,8 @@ class LazpyHarness:
         self._audio_on = audio
         self._audio_bytes = bytearray()
         self._audio_rate = 0
+        self._audio_over = False
+        self._frames = 0
         try:
             import libazahar  # noqa: PLC0415 - optional dependency: its absence is REFUSED emulator_unavailable
         except ImportError as exc:
@@ -148,22 +170,32 @@ class LazpyHarness:
 
     def _run(self, frames: int, **kw: Any) -> None:
         """Every ``run`` of this harness: with ``audio=True`` the batch's audio is kept, in order, for ``audio_clip``."""
+        self._frames += int(frames)
         if not self._audio_on:
             self._guard(self._emu.run, frames, **kw)
             return
         result = self._guard(self._emu.run, frames, audio=True, **kw)
         chunk = getattr(result, "audio", None)
-        if chunk is not None and len(chunk):
+        if chunk is not None and len(chunk) and not self._audio_over:
             self._audio_bytes += _chunk_bytes(chunk)
             self._audio_rate = int(getattr(result, "audio_rate", 0) or self._audio_rate)
+            if len(self._audio_bytes) > EMU_CLIP_MAX_S * max(self._audio_rate, 1) * 4:  # S2: stop keeping a clip nobody can compare
+                self._audio_over = True
+                self._audio_bytes = bytearray()
+
+    def position(self) -> int:
+        """Guest frames run so far."""
+        return self._frames
 
     def audio_clip(self) -> AudioClip | None:
         """The audio of every frame run so far (stereo), or None when it was not asked for or nothing came out."""
+        if self._audio_over:
+            raise ClipTooLong(f"the emulator's audio is longer than {EMU_CLIP_MAX_S:g} s: it is not kept")
         if not self._audio_on or not self._audio_bytes or self._audio_rate <= 0:
             return None
         samples = array.array("h")
         samples.frombytes(bytes(self._audio_bytes[: len(self._audio_bytes) // 4 * 4]))
-        return AudioClip(samples, 2, self._audio_rate)
+        return AudioClip(samples, 2, self._audio_rate, self._frames)
 
     def advance(self, frames: int) -> None:
         self._run(frames)
@@ -210,9 +242,12 @@ def skip_unsupported(plan: Plan) -> tuple[Plan, tuple[str, ...]]:
     for item in plan.steps:
         do = item.step.do
         wants_catch = do == "launch" and any(bool(c.args.get("catch")) for c in item.calls)
-        if item.skipped or (do in SUPPORTED_DO and not wants_catch):
+        room = do == "audio" and item.step.params.get("input", "cable") != "cable"  # no room on the emulator
+        if item.skipped or (do in SUPPORTED_DO and not wants_catch and not room):
             if do == "sleep" and not item.calls and not item.skipped:  # N2: the emulator's app runs on during a sleep, as the console's does
                 item = dataclasses.replace(item, calls=(PlannedCall(SLEEP_TOOL, {"seconds": float(item.step.params["seconds"])}, 0.0),))
+            if do == "audio" and not item.skipped:  # ruling 2: the frames run with the audio kept; the span is the clip that is compared
+                item = dataclasses.replace(item, calls=(PlannedCall(AUDIO_TOOL, {"seconds": float(item.step.params["seconds"]), "step": item.step.id}, 0.0),))
             steps.append(item)
             continue
         skipped.append(item.step.id)
@@ -223,6 +258,26 @@ def skip_unsupported(plan: Plan) -> tuple[Plan, tuple[str, ...]]:
 # ---------------------------------------------------------------------------------------------------- the executor
 def _frames(ms: float) -> int:
     return max(1, round(ms * FPS / 1000.0))
+
+
+def _window_numbers(harness: Harness, start: int, end: int) -> dict[str, Any]:
+    """``analyse`` of the emulator's own audio over frames ``start`` to ``end`` (mono), as reply keys; {} when the harness has no audio
+    yet (the batch's first pass) or the window is empty."""
+    from threeds_mcp.recipes import audiocmp  # noqa: PLC0415
+    from threeds_mcp.screens import audio as console_audio  # noqa: PLC0415
+
+    clip_of = getattr(harness, "audio_clip", None)
+    try:
+        clip = clip_of() if callable(clip_of) else None
+        window = clip.window(start, end) if isinstance(clip, AudioClip) else None
+        if window is None:
+            return {}
+        mono = array.array("h", (int(v) for v in audiocmp.to_mono(window.samples, window.channels)))
+        found = console_audio.analyse(mono, window.rate)
+    except (ClipTooLong, HarnessError, console_audio.AudioError, audiocmp.AudioCompareError, ValueError):
+        return {}
+    return {"window_seconds": round(found.seconds, 2), "peak_dbfs": round(found.peak_db, 1), "rms_dbfs": round(found.rms_db, 1),
+            "silent": found.silent, "frequency_hz": found.frequency_hz}
 
 
 def _tagged(text: str, **data: Any) -> ToolResult:
@@ -241,9 +296,10 @@ class EmuExecutor:
         self._calls = 0
         self._shots = 0
         self.tools_called: list[str] = []
+        self.audio_spans: dict[str, tuple[int, int]] = {}  # step id to the guest frames its audio window ran
         self._table: dict[str, Callable[[Mapping[str, Any]], Awaitable[ToolResult]]] = {
             "n3ds_launch": self._launch, "n3ds_kill": self._kill, "n3ds_press": self._press, "n3ds_sequence": self._sequence,
-            "n3ds_touch": self._touch, "n3ds_swipe": self._swipe, SLEEP_TOOL: self._sleep,
+            "n3ds_touch": self._touch, "n3ds_swipe": self._swipe, SLEEP_TOOL: self._sleep, AUDIO_TOOL: self._audio,
             "n3ds_screenshot": self._screenshot, "n3ds_quiet": self._quiet,
         }
 
@@ -334,6 +390,22 @@ class EmuExecutor:
         await self._run(self._need().advance, frames)
         return _tagged(f"ran {frames} frames of guest time", frames=frames)
 
+    async def _audio(self, args: Mapping[str, Any]) -> ToolResult:
+        """An ``audio`` step on the emulator: ``seconds`` x 60 frames run with the audio kept, and the frame span is marked so only that
+        span is compared with the console's clip of the same step. The reply carries the window's own numbers when the harness has the audio."""
+        frames = max(1, round(float(args["seconds"]) * FPS))
+        harness = self._need()
+        where = getattr(harness, "position", None)
+        start = int(where()) if callable(where) else None
+        await self._run(harness.advance, frames)
+        data: dict[str, Any] = {"frames": frames}
+        if start is not None:
+            end = int(where())
+            self.audio_spans[str(args.get("step", ""))] = (start, end)
+            data.update(start_frame=start, end_frame=end)
+            data.update(await self._run(_window_numbers, harness, start, end))
+        return _tagged(f"ran {frames} frames of guest time with the audio kept", **data)
+
     async def _screenshot(self, args: Mapping[str, Any]) -> ToolResult:
         which = args.get("which", "top")
         keys = ("top", "bottom") if which == "both" else (which,)
@@ -378,6 +450,7 @@ class EmuRun:
     reason: str
     skipped: tuple[str, ...]
     records: tuple[StepRecord, ...]
+    audio_spans: Mapping[str, tuple[int, int]] = dataclasses.field(default_factory=dict)  # K13b: step id to the frames its audio window ran
 
 
 async def _no_catch() -> str:
@@ -433,10 +506,10 @@ async def run_emulator(
                     await anyio.to_thread.run_sync(before_close, executor.harness)
             finally:  # a raising before_close never leaves the instance open (S2)
                 await anyio.to_thread.run_sync(executor.close)
-    return EmuRun(folder, ended.verdict, ended.reason, skipped, tuple(runner.records))
+    return EmuRun(folder, ended.verdict, ended.reason, skipped, tuple(runner.records), dict(executor.audio_spans))
 
 
 __all__ = [
-    "EMULATOR_TAG", "AudioClip", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness",
+    "AUDIO_TOOL", "EMULATOR_TAG", "EMU_CLIP_MAX_S", "AudioClip", "ClipTooLong", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness",
     "SKIP_WHY", "SLEEP_TOOL", "SUPPORTED_DO", "emu_host", "run_emulator", "skip_unsupported", "unavailable_factory",
 ]
