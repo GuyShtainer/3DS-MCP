@@ -171,8 +171,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED room_mic_not_allowed"), text
         assert (await rig.call("n3ds_neutral")).startswith("OK")
         assert (await rig.call("n3ds_stop")).startswith("OK")
-        text = await rig.call("n3ds_emu_vs_hw", recipe="smoke")  # K13: the recipe tools are not bound, so nothing runs (mac_busy if another heavy job holds the Mac)
-        assert text.startswith("REFUSED") and ("recipe_hidden" in text or "another heavy job holds the Mac (" in text), text
+        text = await rig.call("n3ds_emu_vs_hw", recipe="smoke")  # K13-BIND bound it to the recipe tools: a name without <app>/ is refused before either run (mac_busy if another heavy job holds the Mac)
+        assert text.startswith("REFUSED bad_argument: name a recipe as <app>/<name>") or text.startswith("REFUSED mac_busy"), text
         text = await rig.call("n3ds_run_end", verdict="UNPROVEN", note="e2e")
         assert text.startswith("OK"), text
         assert (await rig.call("n3ds_release")).startswith("OK")
@@ -181,7 +181,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         text = await rig.call("n3ds_stereo_depth", left="nosuch-left.png", right="nosuch-right.png")  # K21: no file, so no work
         assert text.startswith("REFUSED stereo_pair_missing"), text
         text = await rig.call("n3ds_soak_summary", run="nosuch-run")  # K23: a LOCAL tool; no such run folder, so nothing is written
-        assert text.startswith("REFUSED") or text.startswith("FAILED"), text
+        assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_record_video", record="record-none")  # K24: no such record, so no ffmpeg
         assert text.startswith("REFUSED path_policy"), text
         listed = {tool.name for tool in (await rig.session.list_tools()).tools}
