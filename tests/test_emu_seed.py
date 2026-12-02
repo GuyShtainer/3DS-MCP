@@ -75,6 +75,7 @@ def test_the_seed_adapter_reads_the_recipes_script_step():  # N8
     seed = emu_seed.script_seed(lambda recipe, args: plan, read)("mini", {})
     assert asked == ["s.bin"] and set(seed) == {SEED_SCRIPT_PATH, SEED_FLAG_PATH}
     assert emu_seed.script_seed(lambda recipe, args: NS(steps=()), read)("mini", {}) == {}
-    assert emu_seed.script_seed(lambda recipe, args: "refused", read)("mini", {}) == {}
+    with pytest.raises(ValueError, match="could not be resolved"):  # B2: a refusal is a named failure, never an empty seed
+        emu_seed.script_seed(lambda recipe, args: "refused", read)("mini", {})
     with pytest.raises(ValueError):
         emu_seed.script_seed(lambda recipe, args: plan, lambda path: b"junk")("mini", {})
