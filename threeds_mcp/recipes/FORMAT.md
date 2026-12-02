@@ -54,7 +54,9 @@ are `RECIPE_INVALID` with their own words, and no step name matches the online p
   `gdb_kill`: with it off the plan answers `FLAG_OFF`.
 - A `wait_global` step polls a global of the caught app (`n3ds_wait_for_global`). Keys: `name` (a manifest symbol, 1, 2, 4
   or 8 bytes), `op` (`eq` | `ne` | `ge` | `le` | `changed`, default `eq`), `value` (a whole number; needed unless `op` is
-  `changed`, where it defaults to 0 and is ignored; `ge` and `le` take 0 or more; it must fit the symbol's size),
+  `changed`, where it defaults to 0 and is ignored; `ge` and `le` take 0 or more; it must fit the symbol's size; TOML
+  integers are signed 64-bit, so an 8-byte unsigned value above 2^63 - 1 cannot be written: wait on it with `eq`/`ne`
+  as its negative two's complement, never with `ge`/`le`),
   `timeout_s` (1 to 120) and `poll_ms` (50 to 60000). The console gate is held for the whole wait, so any input the wait
   needs must come from a K9b script armed before it. The plan prices it `timeout_s` + 42.5 s at the default calibration.
   In a `[[repeat]]` body at `every_s = 90` it wants `every` of 5 or more to keep the lease under 120 minutes.
