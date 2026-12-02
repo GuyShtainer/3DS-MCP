@@ -228,6 +228,8 @@ def test_break_at_names_are_function_identifiers_never_a_data_symbol() -> None:
     refused(BASE + '[break_at]\nnames = ["0x1000"]\n', "C identifiers")
     refused(BASE + '[break_at]\nnames = ["f", "f"]\n', "listed twice")
     refused(BASE + '[break_at]\nnames = ["f"]\nextra = 1\n', "unknown key")
+    assert ok(BASE + '[break_at]\nnames = ["' + "f" * 32 + '"]\n').break_names == ("f" * 32,)
+    refused(BASE + '[break_at]\nnames = ["' + "f" * 33 + '"]\n', "over 32 characters")  # N5: the recipe limit
 
 
 def test_break_names_change_the_full_digest_only_when_named_and_never_the_widening_digest() -> None:

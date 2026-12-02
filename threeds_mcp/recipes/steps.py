@@ -55,7 +55,8 @@ ADVANCES = "advances"
 GAP_MS_RANGE = (100, 5000)
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}")
+MAX_IDENT_CHARS = 32  # a recipe's C identifier (symbol, break.at, column); the manifest's [break_at] names share the cap
+_IDENT = re.compile(rf"[A-Za-z_][A-Za-z0-9_]{{0,{MAX_IDENT_CHARS - 1}}}")
 _CONTEXT = re.compile(r"[a-z0-9_]{1,40}")
 _TEMPLATE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")  # screens.templates.NAME_RE
 INPUT_KINDS = ("cia", "build_id", "text")

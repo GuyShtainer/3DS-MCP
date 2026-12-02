@@ -17,6 +17,7 @@ from typing import Any
 
 from threeds_mcp.gdb.policy import is_denied
 from threeds_mcp.files.paths import IMAGE_EXTENSIONS, MAX_PATH_CHARS, SCHEME, PathError, canonical, is_under, key as path_key
+from threeds_mcp.recipes.steps import MAX_IDENT_CHARS
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -355,6 +356,8 @@ def _break_names(table: dict[str, Any], symbols: tuple[SymbolSpec, ...]) -> tupl
     for name in names:
         if type(name) is not str or not _IDENT.fullmatch(name):
             raise ManifestError("[break_at] names must be C identifiers")
+        if len(name) > MAX_IDENT_CHARS:  # a recipe's break.at cannot name a longer one, so it would be dead
+            raise ManifestError(f"[break_at] name {name[:12]!r}... is over {MAX_IDENT_CHARS} characters")
         if name in data:
             raise ManifestError(f"[break_at] name {name!r} is a data symbol; a break names a function")
         if name in seen:
