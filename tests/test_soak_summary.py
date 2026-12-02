@@ -221,5 +221,16 @@ def test_a_pass_that_waited_by_interrupt_is_marked_and_a_running_read_is_not():
         [types.SimpleNamespace(id="w", do="wait_global", cls=ResultClass.FAILED, data={"read_mode": "interrupt", "polls": 9})],
     ]
     rows = [soak_pass_entry(k, False, 90.0 * k, r, 4) for k, r in enumerate(recs)]
-    assert [bool(e.get("interrupt_wait")) for e in rows] == [True, False, False, True]
-    assert summarise(rows, "r")["interrupt_waits"] == [0, 3]
+    assert [bool(e.get("interrupt_wait")) for e in rows] == [True, False, True, True]
+    assert summarise(rows, "r")["interrupt_waits"] == [0, 2, 3]
+
+
+def test_a_failed_wait_without_a_read_mode_still_marks_the_pass_and_a_refused_one_does_not():
+    """K22-STEP N1: catch_stopped, catch_lost and gdb_unavailable replies carry no ``read_mode`` but came after halting polls."""
+    def one(cls: ResultClass, data: dict) -> dict:
+        return soak_pass_entry(0, False, 0.0, [types.SimpleNamespace(id="w", do="wait_global", cls=cls, data=data)], 1)
+
+    for reason in ("catch_stopped", "catch_lost", "gdb_unavailable"):
+        assert one(ResultClass.FAILED, {"reason": reason}).get("interrupt_wait") is True, reason
+    assert "interrupt_wait" not in one(ResultClass.REFUSED, {"reason": "bad_argument"})
+    assert "interrupt_wait" not in one(ResultClass.FAILED, {"read_mode": "running", "reason": "wait_timeout"})
