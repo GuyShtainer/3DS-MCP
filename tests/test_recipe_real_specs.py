@@ -87,7 +87,7 @@ EXTRA = {
     "ask_human": ('do = "ask_human"\nsay = "Press the button"', ""),
     "expect_probe": ('do = "expect_probe"\nwhat = "status"', ""),
     "hang": ('do = "catch"\n[[step]]\ndo = "hang"', '[[finally]]\ndo = "catch_end"\n'),
-    "break": ('do = "catch"\n[[step]]\ndo = "break"\nat = "g_frame"', '[[finally]]\ndo = "catch_end"\n'),
+    "break": ('do = "catch"\n[[step]]\ndo = "break"\nat = "mcp_break_target"', '[[finally]]\ndo = "catch_end"\n'),
     "watchpoint": ('do = "catch"\n[[step]]\ndo = "watchpoint"\nvar = "g_frame"', '[[finally]]\ndo = "catch_end"\n'),
     "var": ('do = "catch"\n[[step]]\ndo = "var"\nname = "g_frame"\ncheck = { op = "==", value = 1 }', '[[finally]]\ndo = "catch_end"\n'),
     "override": ('do = "override"\nvalues = { slider = 40 }', '[[finally]]\ndo = "override_clear"\n'),

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.mcpserver.tools.base import Tool
@@ -129,14 +130,15 @@ def make_manifest(**changes: Any) -> Manifest:
     base: dict[str, Any] = {
         "name": "testapp", "title_id": TESTAPP_TITLE_ID, "process_name": "0MCPTEST", "logs": LOGS,
         "build_id_symbol": "g_build_id", "frame_symbol": "g_frame", "probe": True, "symbols": symbols,
+        "break_names": ("mcp_break_target",),
     }  # fmt: skip
     base.update(changes)
     return Manifest(**base)
 
 
-def shipped_manifest() -> Manifest:
-    """The Manifest facade of the shipped ``recipes/testapp/app.toml`` (the registry keeps only the facade's own fields)."""
-    text = (RECIPES / "testapp" / "app.toml").read_text()
+def shipped_manifest(root: Path = RECIPES) -> Manifest:
+    """The Manifest facade of ``testapp/app.toml`` under ``root`` (the shipped ``recipes/`` by default; the registry keeps only the facade's own fields)."""
+    text = (root / "testapp" / "app.toml").read_text()
     model = parse_manifest("testapp", text, may_claim_test_app=True)
     known = {f.name for f in dataclasses.fields(Manifest)}
     return Manifest(**{k: v for k, v in to_facade(model).items() if k in known})

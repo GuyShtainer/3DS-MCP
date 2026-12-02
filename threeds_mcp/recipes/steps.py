@@ -26,6 +26,7 @@ from threeds_mcp.files.paths import PathError, canonical
 from threeds_mcp.gdb.client import CLEANUP_BOUND_S
 from threeds_mcp.gdb.inspect import WAIT_OPS, WAIT_POLL_MS_MAX, WAIT_POLL_MS_MIN, WAIT_TIMEOUT_MAX_S
 from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
+from threeds_mcp.idents import MAX_IDENT_CHARS
 from threeds_mcp.link import client as _link
 from threeds_mcp.screens import audio as _audio
 from threeds_mcp.screens.timing import CLEANUP_LIMIT_S, SHIELD_MARGIN_S
@@ -55,7 +56,7 @@ ADVANCES = "advances"
 GAP_MS_RANGE = (100, 5000)
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}")
+_IDENT = re.compile(rf"[A-Za-z_][A-Za-z0-9_]{{0,{MAX_IDENT_CHARS - 1}}}")
 _CONTEXT = re.compile(r"[a-z0-9_]{1,40}")
 _TEMPLATE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")  # screens.templates.NAME_RE
 INPUT_KINDS = ("cia", "build_id", "text")
@@ -271,6 +272,19 @@ def _symbol(what: str) -> Callable[[Any], str]:
     return check
 
 
+def _function(what: str) -> Callable[[Any], str]:
+    """A function name declared in the manifest's ``[break_at] names`` (a C identifier); the plan checks the declaration."""
+
+    def check(value: Any) -> str:
+        if type(value) is str and re.fullmatch(r"(0[xX][0-9A-Fa-f]+|[0-9]+)", value):
+            raise ParamError(f"must be a declared function name, not an address ({what})")
+        if type(value) is not str or _IDENT.fullmatch(value) is None:
+            raise ParamError(f"must be a declared function name (a C identifier, {what})")
+        return value
+
+    return check
+
+
 def _say(value: Any) -> str:
     """``ask_human``'s ``say``: one sentence, printable ASCII (no newline can pass that), 1 to 200 characters."""
     return printable(value, 1, SAY_MAX, "say")
@@ -477,7 +491,7 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("hang", ("n3ds_hang_check",), "act", overrun_s=GDB_OVERRUN_S, needs_catch=True,
        params=(Param("seconds", _int(*HANG_SECONDS)), Param("source", _enum("auto", "shots", "stream", "probe")))),
     _t("break", ("n3ds_break",), "act", rev3=True, overrun_s=GDB_OVERRUN_S, needs_catch=True, may_stop_catch=True,
-       params=(Param("at", _symbol("break.at"), True), Param("on", _bool))),
+       params=(Param("at", _function("break.at"), True), Param("on", _bool))),
     _t("watchpoint", ("n3ds_watchpoint",), "act", rev3=True, overrun_s=GDB_OVERRUN_S, needs_catch=True, may_stop_catch=True,
        params=(Param("var", _symbol("watchpoint.var"), True), Param("kind", _enum("write", "read", "access")),
                Param("on", _bool), Param("size", _enum(1, 2, 4)))),

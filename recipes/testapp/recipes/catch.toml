@@ -1,7 +1,7 @@
 format = 1
 name = "catch"
 revision = 1
-title = "A caught run: variable, hang and crash checks"
+title = "A caught run: variable, break, hang and crash checks"
 app = "testapp"
 title_id = "000400000F3DE700"
 
@@ -19,6 +19,13 @@ name = "test_app"
 do = "var"
 name = "g_frame"
 check = { op = ">", value = 0 }
+[[step]]
+do = "break"
+at = "mcp_break_target"
+[[step]]
+do = "break"
+at = "mcp_break_target"
+on = false
 [[step]]
 do = "hang"
 [[step]]

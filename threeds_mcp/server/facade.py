@@ -389,6 +389,7 @@ class Manifest:
     probe_boot: str = ""
     symbols: tuple = ()
     repo: str = ""  # K4a: the project's repo folder for the C10 scan ("" = none; relative: to the config folder)
+    break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (never a data symbol)
 
 
 class ManifestsFacade(Protocol):

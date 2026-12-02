@@ -604,7 +604,7 @@ def catching(*steps: str, final: str = TAIL_END, **kw):
     return run_plan(MINI + '[[step]]\ndo = "catch"\n' + body + final, "mini", **kw)
 
 
-@pytest.mark.parametrize("step", ['do = "break"\nat = "g_frame"', 'do = "watchpoint"\nvar = "g_frame"', 'do = "catch_end"\nkill_if_stopped = true'])
+@pytest.mark.parametrize("step", ['do = "break"\nat = "mcp_break_target"', 'do = "watchpoint"\nvar = "g_frame"', 'do = "catch_end"\nkill_if_stopped = true'])
 def test_s1_a_step_that_can_stop_the_catch_needs_gdb_kill(step):
     refused("flag_off", "gdb_kill", text=MINI + '[[step]]\ndo = "catch"\n[[step]]\n' + step + "\n" + TAIL_END, name="mini", flags=NO_KILL)
     assert catching(step).recipe.name == "mini"  # the same recipe plans with the flag on
@@ -650,8 +650,19 @@ def test_audio_is_priced_by_the_tools_own_budget_not_a_constant():
     assert long - short == 18.0
 
 
-def test_break_watchpoint_var_names_must_be_manifest_symbols():
-    for step in ('do = "break"\nat = "g_nope"', 'do = "watchpoint"\nvar = "g_nope"', 'do = "var"\nname = "g_nope"\ncheck = { op = "==", value = 1 }'):
+def test_break_at_names_a_declared_function_never_a_data_symbol_or_an_undeclared_name():
+    """K7-4 break: ``break.at`` is checked against the manifest's ``[break_at] names``, not against the data ``[symbol.*]`` table."""
+    def brk(at: str) -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "break"\nat = "{at}"\n' + TAIL_END
+
+    assert run_plan(brk("mcp_break_target"), "mini")  # a declared function plans
+    refused("mismatch", "g_frame is a data symbol", text=brk("g_frame"), name="mini")  # a data symbol is refused with a clear message
+    refused("mismatch", "mcp_other is not declared", text=brk("mcp_other"), name="mini")  # an undeclared name is refused
+    refused("mismatch", "is not declared", text=brk("mcp_break_target"), name="mini", manifest=make_manifest(break_names=()))
+
+
+def test_watchpoint_var_names_must_be_manifest_symbols():
+    for step in ('do = "watchpoint"\nvar = "g_nope"', 'do = "var"\nname = "g_nope"\ncheck = { op = "==", value = 1 }'):
         refused("mismatch", "g_nope is not in the manifest", text=MINI + '[[step]]\ndo = "catch"\n[[step]]\n' + step + "\n" + TAIL_END, name="mini")
 
 
