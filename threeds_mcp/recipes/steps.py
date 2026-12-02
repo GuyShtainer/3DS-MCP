@@ -29,6 +29,8 @@ from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
 from threeds_mcp.idents import MAX_IDENT_CHARS
 from threeds_mcp.link import client as _link
 from threeds_mcp.screens import audio as _audio
+from threeds_mcp.screens import consent as _consent
+from threeds_mcp.screens import stimuli as _stimuli
 from threeds_mcp.screens.timing import CLEANUP_LIMIT_S, SHIELD_MARGIN_S
 from threeds_mcp.script import SCRIPT_MAX_MS, STEP_MAX_MS, STEP_MIN_MS, ScriptError, step_from_dict
 
@@ -98,6 +100,19 @@ def _audio_seconds(value: Any) -> float:
     recipe's audio step is cable only (the room microphone is K14's: the schema refuses it), so the bound is the cable's cap
     (K13b ruling 1: a 120 s drift clip needs it); a room step is refused whatever its length."""
     return _number(_audio.MIN_SECONDS, _audio.MAX_CABLE_SECONDS)(value)
+
+
+def _stimulus_seconds(value: Any) -> float:
+    """``n3ds_show_picture`` / ``n3ds_play_sound``'s own range (above 0, at most the sitting's cap), read at check time."""
+    if not _is_number(value) or not 0 < value <= _consent.STIMULI_MAX_SECONDS:
+        raise ParamError(f"must be a number above 0 and at most {_consent.STIMULI_MAX_SECONDS:g}")
+    return value
+
+
+def _qr_text(value: Any) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= _stimuli.QR_MAX_CHARS:
+        raise ParamError(f"must be text of 1 to {_stimuli.QR_MAX_CHARS} characters")
+    return value
 
 
 def _number(low: float, high: float) -> Callable[[Any], float]:
@@ -510,8 +525,11 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _unbuilt("mod", "n3ds_mod_run", "irreversible", rev3=True),
     _t("audio", ("n3ds_audio_capture",), "observe",
        params=(Param("seconds", _audio_seconds), Param("input", _enum("cable", "room")))),
-    _unbuilt("picture", "n3ds_show_picture", "host", local=True),
-    _unbuilt("sound", "n3ds_play_sound", "host", local=True),
+    _t("picture", ("n3ds_show_picture",), "host", local=True,
+       params=(Param("file", _pattern(re.compile(r".+"), "a picture file path")), Param("qr_text", _qr_text), Param("seconds", _stimulus_seconds))),
+    _t("sound", ("n3ds_play_sound",), "host", local=True,
+       params=(Param("file", _pattern(re.compile(r".+"), "a sound file path")), Param("tone_hz", _int(_stimuli.TONE_HZ_MIN, _stimuli.TONE_HZ_MAX)),
+               Param("seconds", _stimulus_seconds))),
     _unbuilt("mem_read", "n3ds_mem_read", "observe", rev3=True),
     _unbuilt("mem_search", "n3ds_mem_search", "observe", rev3=True),
     _unbuilt("mem_write", "n3ds_mem_write", "irreversible", rev3=True),

@@ -156,7 +156,7 @@ def test_step_refusals(step, match):
 
 
 def test_unbuilt_kinds_keep_their_keys_for_the_plan_to_refuse():
-    for do in ("reset", "plugin", "mod", "kit_save", "picture", "sound", "mem_read", "mem_search", "mem_write", "mem_freeze"):
+    for do in ("reset", "plugin", "mod", "kit_save", "mem_read", "mem_search", "mem_write", "mem_freeze"):
         step = parse(with_steps(f'do = "{do}"\nanything = 1')).steps[0]
         assert step.do == do and step.params["anything"] == 1
 

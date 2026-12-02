@@ -39,7 +39,9 @@ window of this one step), `console` (checked against the run's pinned console; n
 
 The step kinds and their keys are the table in `docs/phase4/PLAN.md` section 4.6 and the rows of `steps.py`
 (`STEP_TYPES`); the two are held equal by `tests/test_r14_kinds.py`. A kind whose tool is not built (`reset`, `plugin`,
-`mod`, `kit_save`, `picture`, `sound`, `mem_*`) is `RECIPE_HIDDEN` naming the tool. `return_to`, `cheats` and `replay`
+`mod`, `kit_save`, `mem_*`) is `RECIPE_HIDDEN` naming the tool. `picture` (`n3ds_show_picture`: `file` or `qr_text`, `seconds`) and `sound`
+(`n3ds_play_sound`: `file` or `tone_hz`, `seconds`) are host steps on LOCAL tools (group `all`; checks 5 to 7 are skipped), exactly one of the two sources each,
+`seconds` above 0 and at most 60, `tone_hz` 20 to 20000, `qr_text` 1 to 256 characters; the run needs Guy's `n3ds_sitting_consent(what="stimuli")` yes first. `return_to`, `cheats` and `replay`
 are `RECIPE_INVALID` with their own words, and no step name matches the online pattern (`online`, `multiplayer`,
 `matchmak`, `trade`, `leaderboard`, `netplay`, `friend`).
 
