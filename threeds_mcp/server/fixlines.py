@@ -69,6 +69,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.AUDIO_INPUT_ABSENT: ("Plug the console's headphone socket into a Mac audio input, set THREEDS_MCP_AUDIO_DEVICE to that input's name, then ask again.", frozenset({R})),
     Reason.ROOM_MIC_NOT_ALLOWED: ("The room microphone needs Guy's yes for this run.", frozenset({R})),
     Reason.AUDIO_BUSY: ("Another audio capture holds the Mac's audio input; ask again when it ends.", frozenset({R})),
+    # K15
+    Reason.DISPLAY_ABSENT: ("No second display for the camera picture; set it up, then ask again.", frozenset({R})),
     # K6
     Reason.BREAK_OUTSIDE_TEXT: ("breakpoints go only in the caught app's own code; name a function of it.", frozenset({R})),
     Reason.NOT_A_GLOBAL: ("name a .data or .bss variable of the caught app's own ELF.", frozenset({R})),

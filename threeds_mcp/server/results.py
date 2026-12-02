@@ -170,6 +170,8 @@ class Reason(str, Enum):
     ROOM_MIC_NOT_ALLOWED = "room_mic_not_allowed"  # REFUSED: the room microphone needs Guy's yes for this run
     AUDIO_BUSY = "audio_busy"  # REFUSED: another capture holds the Mac's audio input (audio.lock)
     STREAM_BUSY = "stream_busy"  # REFUSED: both of the Mac's stream slots are held
+    # K15: camera and microphone stimuli.
+    DISPLAY_ABSENT = "display_absent"  # REFUSED: no second display is set up for the camera picture
     # K6: breakpoints, watchpoints and globals.
     BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
     NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF
