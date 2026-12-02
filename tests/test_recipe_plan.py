@@ -653,6 +653,18 @@ def test_break_watchpoint_var_names_must_be_manifest_symbols():
         refused("mismatch", "g_nope is not in the manifest", text=MINI + '[[step]]\ndo = "catch"\n[[step]]\n' + step + "\n" + TAIL_END, name="mini")
 
 
+def test_a_var_check_must_be_a_whole_number_on_a_1_2_4_or_8_byte_read():
+    """K7-4 C3 S3: n3ds_var returns the raw unsigned integer, so a text or fractional value, or a read of another size, is a check-time error."""
+    def var(name: str, check: str, extra: str = "") -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "var"\nname = "{name}"\n{extra}check = {check}\n' + TAIL_END
+
+    assert run_plan(var("g_frame", '{ op = ">", value = 0 }'), "mini")
+    refused("mismatch", "whole number", text=var("g_frame", '{ op = "==", value = "ready" }'), name="mini")
+    refused("mismatch", "whole number", text=var("g_frame", '{ op = "==", value = 1.5 }'), name="mini")
+    refused("mismatch", "1, 2, 4 or 8 byte", text=var("g_shot", '{ op = ">", value = 0 }'), name="mini")
+    assert run_plan(var("g_shot", '{ op = ">", value = 0 }', "length = 4\n"), "mini")  # a 4-byte slice of the 44-byte variable is fine
+
+
 # ---------------------------------------------------------------- D21: the kinds that are not built or not registered
 UNBUILT = sorted(d for d, t in STEP_TYPES.items() if not t.built)
 REFUSED = sorted((d, t.refused) for d, t in STEP_TYPES.items() if t.refused)
