@@ -137,6 +137,8 @@ def build_consent_tools(console: Any, *, directory: Any = state_dir) -> list[Too
             return refused(Reason.NEEDS_CONFIRM, f"this needs a human at the guard window, and the guard did not answer ({answer.reason})")
         if answer.yes is not True:
             return refused(Reason.ANSWERED_NO, f"the human did not say yes ({answer.reason or 'no answer'}); nothing was written")
+        if run_name_of(console) != run_name:  # the question stayed open while the run changed or ended: that yes was for another run
+            return refused(Reason.BAD_ARGUMENT, "the run changed or ended while the question was open; nothing was written, start again")
         try:
             write_flag(directory(), KINDS[what], run_name)
         except OSError as exc:

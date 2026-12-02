@@ -175,11 +175,16 @@ def test_a_fifo_flag_is_no_yes_and_does_not_block(tmp_path):
 
     state = _flag_dir(tmp_path)
     os.mkfifo(state / consent.STIMULI_FLAG, 0o600)
-    signal.alarm(5)  # a blocking read would hang here
+    def hung(_signum, _frame):
+        raise TimeoutError("flag_yes blocked on a fifo")
+
+    old = signal.signal(signal.SIGALRM, hung)  # a blocking read fails this test, it does not hang the run
+    signal.alarm(5)
     try:
         assert not consent.flag_yes(state, consent.STIMULI_FLAG, "r1")
     finally:
         signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def test_a_group_or_world_writable_flag_is_no_yes(tmp_path):
@@ -252,3 +257,19 @@ def test_a_recipe_run_end_clears_both_flags(tmp_path):
     consent.write_flag(state, consent.ROOM_MIC_FLAG, name)
     hooks.end_run("UNPROVEN", "n")
     assert not (state / consent.STIMULI_FLAG).exists() and not (state / consent.ROOM_MIC_FLAG).exists()
+
+
+@pytest.mark.parametrize("after", ["ended", "another run"])
+def test_a_yes_that_arrives_after_the_run_changed_or_ended_writes_no_flag(tmp_path, after):
+    spec, console, guard, state = rig(tmp_path)
+    real = console.run
+
+    async def answer_late(question, tool, timeout_s=None):  # Guy's yes comes while the run is gone or replaced
+        console.run = SimpleNamespace(
+            current=(lambda: None) if after == "ended" else (lambda: SimpleNamespace(folder="runs/other-run")), record=real.record)
+        return ConfirmResult(True)
+
+    guard.confirm = answer_late
+    res = call(spec, what="stimuli")
+    assert res.cls is ResultClass.REFUSED and "nothing was written" in res.text
+    assert not (state / consent.STIMULI_FLAG).exists()
