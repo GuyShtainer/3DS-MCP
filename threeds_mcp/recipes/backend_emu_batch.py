@@ -282,7 +282,7 @@ WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str
 
 def subprocess_wrapper(argv: Sequence[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str]:
     try:
-        done = subprocess.run(list(argv), env=dict(env), capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)  # noqa: S603
+        done = subprocess.run(list(argv), env=dict(env), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL)  # noqa: S603
     except (OSError, subprocess.SubprocessError) as exc:
         raise EmulatorUnavailable(f"the wrapper did not run: {type(exc).__name__}") from exc
     return done.returncode, done.stdout, done.stderr
