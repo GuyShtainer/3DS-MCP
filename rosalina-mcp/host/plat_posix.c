@@ -1022,6 +1022,147 @@ int plat_running_title(uint64_t *tid)
     return PLAT_OK;
 }
 
+#ifdef MCP_LAUNCH
+/* ---- LF-1: the fake launcher (plat.h plat_app_*; PxApp in plat_posix.h) ---- */
+
+int plat_app_available(void)
+{
+    plat_mem_nolock("plat_app_available");
+    return px.app.unavailable ? 0 : 1;
+}
+
+int plat_app_debugger_on(void)
+{
+    plat_mem_nolock("plat_app_debugger_on");
+    return px.app.dbg_off ? 0 : 1;
+}
+
+int plat_app_arm(void)
+{
+    plat_mem_nolock("plat_app_arm");
+    px.app.arm_calls++;
+    if (px.app.arm_err != 0) {
+        return px.app.arm_err;
+    }
+    if (px.app.dbg_off) {
+        return PLAT_E_APP_NODBG;
+    }
+    if (px.app.armed || px.app.caught) {
+        return PLAT_E_APP_ARMED;
+    }
+    px.app.armed = 1;
+    return PLAT_OK;
+}
+
+int plat_app_launch_ns(uint64_t tid, uint8_t media, uint32_t flags, int32_t *ns)
+{
+    plat_mem_nolock("plat_app_launch_ns");
+    px.app.launch_calls++;
+    px.app.launch_tid = tid;
+    px.app.launch_media = media;
+    px.app.launch_flags = flags;
+    *ns = 0;
+    if (px.app.ns_busy) {
+        return PLAT_E_BUSY;
+    }
+    if (px.app.ns_err != 0) {
+        *ns = px.app.ns_err;
+        return px.app.ns_err;
+    }
+    return PLAT_OK;
+}
+
+int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out)
+{
+    uint64_t ran = (px.app.other_title != 0u) ? px.app.other_title : tid;
+    plat_mem_nolock("plat_app_wait");
+    px.app.wait_calls++;
+    px.app.wait_catch = (unsigned)catch_it;
+    px.app.wait_ms = wait_ms;
+    memset(out, 0, sizeof *out);
+    if (px.app.no_launch || (!catch_it && ran != tid)) {
+        out->outcome = PLAT_APP_NOLAUNCH;
+        out->waited_ms = (uint16_t)wait_ms;
+        if (px.manual_time) {
+            px.now_ms += wait_ms;
+        }
+        return PLAT_OK;
+    }
+    px.running_title = ran;
+    out->waited_ms = 300u;
+    out->pid = (px.app.pid != 0u) ? px.app.pid : 0x42u;
+    out->pm_flags = 0xA5u;
+    if (px.manual_time) {
+        px.now_ms += 300u;
+    }
+    if (catch_it && px.app.uncaught) {
+        out->outcome = PLAT_APP_UNCAUGHT;
+        return PLAT_OK;
+    }
+    out->outcome = PLAT_APP_SEEN;
+    out->title_id = ran;
+    if (catch_it) {
+        out->caught = 1u;
+        px.app.armed = 0;
+        px.app.caught = 1;
+        px.app.caught_title = ran;
+    }
+    return PLAT_OK;
+}
+
+void plat_app_release(void)
+{
+    plat_mem_nolock("plat_app_release");
+    px.app.release_calls++;
+    px.app.caught = 0;
+    px.app.taken = 0;
+}
+
+void plat_app_disarm(void)
+{
+    plat_mem_nolock("plat_app_disarm");
+    px.app.disarm_calls++;
+    px.app.armed = 0;
+}
+
+int plat_app_taken(void)
+{
+    plat_mem_nolock("plat_app_taken");
+    return px.app.taken ? 1 : 0;
+}
+
+int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
+{
+    plat_mem_nolock("plat_app_close");
+    px.app.close_calls++;
+    px.app.launch_tid = tid;
+    *ns = 0;
+    *pm = 0;
+    *gone_ms = 0u;
+    if (px.app.ns_busy) {
+        return PLAT_E_BUSY;
+    }
+    if (px.app.close_ns_err != 0) {
+        *ns = px.app.close_ns_err; /* NS refused: PM ends it */
+    }
+    if (px.app.close_stuck) {
+        *gone_ms = 5000u;
+        if (px.manual_time) {
+            px.now_ms += 5000u;
+        }
+        return PLAT_E_IO;
+    }
+    px.running_title = 0u;
+    px.app.armed = 0;
+    px.app.caught = 0;
+    *gone_ms = 120u;
+    if (px.manual_time) {
+        px.now_ms += 120u;
+    }
+    return PLAT_OK;
+}
+#endif
+
 int plat_stop_link(void)
 {
     plat_mem_nolock("plat_stop_link");
