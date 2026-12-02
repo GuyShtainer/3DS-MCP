@@ -90,16 +90,16 @@ def run_command(command: Sequence[str], env: Mapping[str, str], timeout_s: float
 
 
 # ---- commands --------------------------------------------------------------------------------------------------------
-def picture_command(path: Path, display: int) -> list[str]:
+def picture_command(path: Path, display: int, player: str = "ffplay") -> list[str]:
     """The argv that shows ``path`` full screen on the 1-based ``display`` and stays up until the runner's timeout kills it
     (no ``-autoexit``, no ``-t``: ffplay keeps the last frame of a still picture on screen)."""
     pos = str(SDL_WINDOWPOS_CENTERED_MASK | (display - 1))
-    return ["ffplay", "-hide_banner", "-loglevel", "error", "-left", pos, "-top", pos, "-fs", str(path)]
+    return [player, "-hide_banner", "-loglevel", "error", "-left", pos, "-top", pos, "-fs", str(path)]
 
 
-def sound_command(path: Path, seconds: float) -> list[str]:
+def sound_command(path: Path, seconds: float, player: str = "ffplay") -> list[str]:
     """The argv that plays ``path`` (at most ``seconds`` of it) with no window and exits."""
-    return ["ffplay", "-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit", "-t", f"{seconds:g}", str(path)]
+    return [player, "-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit", "-t", f"{seconds:g}", str(path)]
 
 
 def qr_command(qrencode: str, text: str, out: Path) -> list[str]:
@@ -179,16 +179,20 @@ def build_stimuli_tools(
         return directory() / current.folder
 
     def record(entry: dict[str, Any]) -> None:
-        """Sign the stimulus into the run record (numbers and kinds only) before the player starts; raises StimulusError."""
+        """Sign the stimulus into the run record (numbers and kinds only) before the player starts; raises StimulusError,
+        or Refused when the run is gone (a line would go to the no-run log, which is not evidence)."""
+        run_folder()
         try:
             console.run.record({"event": "stimulus", **entry})
         except (RecordError, OSError) as exc:
             raise StimulusError(f"the stimulus could not be recorded in the run, so it was not played: {exc}") from exc
 
-    def need_player() -> ToolResult | None:
-        if which("ffplay") is None:
+    def need_player() -> str | ToolResult:
+        """The path ``which`` found for ffplay, or the REFUSED result when it is not installed."""
+        found = which("ffplay")
+        if found is None:
             return refused(Reason.BAD_ARGUMENT, "ffplay is not installed: install ffmpeg (it ships ffplay)")
-        return None
+        return found
 
     def copy_in(local: str, kind: str) -> Path:
         """Read host file ``local`` under the path policy and keep a private copy in the run folder; raises Refused."""
@@ -235,8 +239,9 @@ def build_stimuli_tools(
         display = _display_of(console)
         if display < 1:
             return refused(Reason.DISPLAY_ABSENT, "stimuli_display is 0 in the calibration")
-        if (no := need_player()) is not None:
-            return no
+        player = need_player()
+        if not isinstance(player, str):
+            return player
         qrencode = None
         if qr_text:
             qrencode = which("qrencode")
@@ -253,7 +258,7 @@ def build_stimuli_tools(
                     shown = copy_in(file, "picture")
                 record({"tool": "n3ds_show_picture", "source": "qr" if qr_text else "file", "seconds": length, "display": display})
                 began = monotonic()
-                done = runner(picture_command(shown, display), {}, length)  # the timeout is the end: the runner kills and reaps it
+                done = runner(picture_command(shown, display, player), {}, length)  # the timeout is the end: the runner kills and reaps it
                 return shown, done, monotonic() - began
 
         try:
@@ -267,6 +272,8 @@ def build_stimuli_tools(
                       display=display, qr=bool(qr_text))  # fmt: skip
         if done.returncode != 0:
             return failed(Reason.INTERNAL, f"ffplay failed (exit {done.returncode}): {done.stderr.strip()[-200:] or 'no message'}")
+        if (message := _player_message(done)) is not None:  # ffplay exits 0 when it cannot open or decode the file
+            return failed(Reason.INTERNAL, f"ffplay could not show the picture: {message}")
         return ok(f"the picture {shown.name} was closed after {elapsed:.1f} s (asked for {length:g} s)", file=shown.name,
                   seconds=round(elapsed, 3), display=display, qr=bool(qr_text), closed_early=elapsed < length - EARLY_S)  # fmt: skip
 
@@ -298,15 +305,16 @@ def build_stimuli_tools(
             return refused(Reason.BAD_ARGUMENT, f"seconds is above 0 and at most {STIMULI_MAX_SECONDS:g}")
         if (no := need_yes(float(seconds))) is not None:
             return no
-        if (no := need_player()) is not None:
-            return no
+        player = need_player()
+        if not isinstance(player, str):
+            return player
         length = float(seconds)
 
         def play() -> tuple[Path, CommandRun]:
             with stimulus_lock(directory(), "n3ds_play_sound", getattr(console, "console_id", "n1")):
                 heard = _make_tone(tone_hz, length) if tone_hz else copy_in(file, "sound")
                 record({"tool": "n3ds_play_sound", "source": "tone" if tone_hz else "file", "seconds": length, "tone_hz": tone_hz})
-                return heard, runner(sound_command(heard, length), {}, length + 5.0)
+                return heard, runner(sound_command(heard, length, player), {}, length + 5.0)
 
         try:
             heard, done = await anyio.to_thread.run_sync(play)
@@ -316,6 +324,8 @@ def build_stimuli_tools(
             return failed(Reason.INTERNAL, str(exc))
         if done.returncode != 0:
             return failed(Reason.INTERNAL, f"ffplay failed (exit {done.returncode}): {done.stderr.strip()[-200:] or 'no message'}")
+        if (message := _player_message(done)) is not None:
+            return failed(Reason.INTERNAL, f"ffplay could not play the sound: {message}")
         return ok(f"played {heard.name} for up to {seconds:g} s", file=heard.name, seconds=float(seconds), tone_hz=tone_hz)
 
     def _make_tone(hz: int, seconds: float) -> Path:
@@ -351,6 +361,16 @@ def _stimulus_text(text: str) -> str:
     for old, new in _PUT_WORDS:
         text = text.replace(old, new)
     return text
+
+
+def _player_message(done: CommandRun) -> str | None:
+    """The first non-blank stderr line (at most 200 characters) of a player that exited 0, or None when it said nothing.
+    ffplay's ``do_exit`` calls ``exit(0)`` even when it cannot open or decode the file, and ``-loglevel error`` keeps its
+    stderr empty on a good run."""
+    for line in done.stderr.splitlines():
+        if line.strip():
+            return line.strip()[:200]
+    return None
 
 
 def _display_of(console: Any) -> int:

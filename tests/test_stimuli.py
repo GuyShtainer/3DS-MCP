@@ -38,9 +38,10 @@ class Console:
 
 
 class Runner:
-    def __init__(self, code=0, qr_writes=True, qr_code=0):
+    def __init__(self, code=0, qr_writes=True, qr_code=0, stderr=None):
         self.calls: list[tuple[list[str], dict[str, str], float]] = []
         self.code, self.qr_writes, self.qr_code = code, qr_writes, qr_code
+        self.stderr = stderr if stderr is not None else ("boom" if code else "")  # a good ffplay run says nothing
 
     def __call__(self, argv, env, timeout_s):
         self.calls.append((list(argv), dict(env), timeout_s))
@@ -48,7 +49,7 @@ class Runner:
             if self.qr_writes:
                 Path(argv[argv.index("-o") + 1]).write_bytes(b"\x89PNG")
             return CommandRun(self.qr_code, "boom")
-        return CommandRun(self.code, "boom")
+        return CommandRun(self.code, self.stderr)
 
 
 @pytest.fixture(autouse=True)
@@ -102,7 +103,7 @@ def test_a_picture_file_runs_ffplay_full_screen_on_the_configured_display(tmp_pa
     assert res.cls is ResultClass.OK, res.text
     (argv, env, timeout), = runner.calls
     centred_on_display_2 = str(0x2FFF0000 | 1)  # SDL_WINDOWPOS_CENTERED_DISPLAY(1): stimuli_display 2 is SDL index 1
-    assert argv[:-1] == ["ffplay", "-hide_banner", "-loglevel", "error", "-left", centred_on_display_2, "-top", centred_on_display_2, "-fs"]
+    assert argv[:-1] == ["/bin/ffplay", "-hide_banner", "-loglevel", "error", "-left", centred_on_display_2, "-top", centred_on_display_2, "-fs"]
     assert "-autoexit" not in argv and "-t" not in argv and env == {} and timeout == 7.0  # B2: the timeout is the end
     played = Path(argv[-1])
     assert played.read_bytes() == b"\x89PNG-bytes" and played.parent.name == "stimuli" and played != pic
@@ -165,7 +166,7 @@ def test_a_tone_file_is_written_to_the_run_folder_and_played_without_a_window(tm
     res = call(specs["n3ds_play_sound"], tone_hz=1000, seconds=1.5)
     assert res.cls is ResultClass.OK, res.text
     (argv, env, timeout), = runner.calls
-    assert argv[0] == "ffplay" and "-nodisp" in argv and "-autoexit" in argv and "-fs" not in argv and env == {}
+    assert argv[0] == "/bin/ffplay" and "-nodisp" in argv and "-autoexit" in argv and "-fs" not in argv and env == {}
     path = Path(argv[-1])
     assert path.parent == (state / console.run.current().folder).resolve() / "stimuli" and path.name.startswith("tone-1000hz-")
     with wave.open(str(path), "rb") as w:
@@ -398,10 +399,79 @@ def test_stimulus_refusal_texts_name_an_absolute_path_and_never_a_put(tmp_path):
 def test_a_tone_is_built_in_two_bytes_a_sample_little_endian():
     raw = stimuli.tone_samples(1000, 0.5)
     assert len(raw) == 2 * int(0.5 * stimuli.TONE_RATE)
-    assert struct.unpack("<h", raw[2:4])[0] == struct.unpack("<h", struct.pack("<h", struct.unpack("<h", raw[2:4])[0]))[0]
+    step = 2 * math.pi * 1000 / stimuli.TONE_RATE
+    for i in (1000, 1001, 5000):  # past the fade: a known sample, its two bytes low then high
+        expected = struct.pack("<h", int(stimuli.TONE_AMPLITUDE * 32767 * math.sin(step * i)))
+        assert raw[2 * i:2 * i + 2] == expected and expected[0] != expected[1]
     assert max(struct.unpack(f"<{len(raw) // 2}h", raw)) > 0.45 * 32767
 
 
 def test_the_stimuli_tools_list_audio_busy_among_their_reasons(tmp_path):
     specs, _r, _s, _c = rig(tmp_path)
     assert all(Reason.AUDIO_BUSY in spec.reasons for spec in specs.values())
+
+
+# ---- the re-check round (KIT-K15-FIX2) -------------------------------------------------------------------------------
+def test_a_picture_that_ffplay_could_not_open_is_failed_though_it_exits_zero(tmp_path):
+    specs, _r, _s, _c = rig(tmp_path, runner=Runner(code=0, stderr="\n  bad.png: Invalid data found when processing input\nmore"))
+    res = call(specs["n3ds_show_picture"], qr_text="x")
+    assert res.cls is ResultClass.FAILED and "Invalid data found" in res.text and "more" not in res.text
+    specs, _r, _s, _c = rig(tmp_path / "ok", runner=Runner(code=0, stderr="  \n"))
+    assert call(specs["n3ds_show_picture"], qr_text="x").cls is ResultClass.OK
+
+
+def test_a_sound_that_ffplay_could_not_decode_is_failed_though_it_exits_zero(tmp_path):
+    specs, _r, _s, _c = rig(tmp_path, runner=Runner(code=0, stderr="a.wav: Invalid data found when processing input"))
+    res = call(specs["n3ds_play_sound"], tone_hz=440)
+    assert res.cls is ResultClass.FAILED and "Invalid data found" in res.text
+    specs, _r, _s, _c = rig(tmp_path / "ok", runner=Runner(code=0, stderr=""))
+    assert call(specs["n3ds_play_sound"], tone_hz=440).cls is ResultClass.OK
+
+
+def test_the_picture_record_line_exists_before_the_runner_is_called(tmp_path):
+    seen: list[int] = []
+
+    class Watching(Runner):
+        def __call__(self, argv, env, timeout_s):
+            if not argv[0].endswith("qrencode"):
+                seen.append(len(console.run.records("stimulus")))
+            return super().__call__(argv, env, timeout_s)
+
+    specs, runner, _s, console = rig(tmp_path, runner=Watching())
+    assert call(specs["n3ds_show_picture"], qr_text="x").cls is ResultClass.OK and seen == [1]
+
+
+def test_a_picture_whose_record_fails_is_not_played(tmp_path):
+    from threeds_mcp.run.transcript import RecordError
+
+    specs, runner, _s, console = rig(tmp_path)
+
+    def boom(_entry):
+        raise RecordError("disk full")
+
+    console.run = SimpleNamespace(current=console.run.current, record=boom)
+    res = call(specs["n3ds_show_picture"], qr_text="x")
+    assert res.cls is ResultClass.FAILED and "not played" in res.text
+    assert [c[0][0] for c in runner.calls] == ["/bin/qrencode"]  # only the QR maker ran, never the player
+
+
+def test_the_player_that_which_found_is_the_one_that_runs(tmp_path):
+    specs, runner, _s, _c = rig(tmp_path, ffplay="/opt/av/bin/ffplay")
+    assert call(specs["n3ds_play_sound"], tone_hz=440).cls is ResultClass.OK
+    assert call(specs["n3ds_show_picture"], qr_text="x").cls is ResultClass.OK
+    assert runner.calls[0][0][0] == "/opt/av/bin/ffplay" and runner.calls[2][0][0] == "/opt/av/bin/ffplay"
+
+
+@pytest.mark.parametrize("tool, args", [("n3ds_play_sound", {"tone_hz": 440}), ("n3ds_show_picture", {"qr_text": "x"})])
+def test_a_run_gone_at_record_time_is_refused_and_nothing_plays(tmp_path, tool, args):
+    specs, runner, state, console = rig(tmp_path)
+    real, calls = console.run, {"n": 0}
+
+    def current():  # the yes check and the file copy see the run; the record step finds it gone
+        calls["n"] += 1
+        return real.current() if calls["n"] <= 2 else None
+
+    console.run = SimpleNamespace(current=current, record=real.record)
+    res = call(specs[tool], **args)
+    assert res.cls is ResultClass.REFUSED and "run ended" in res.text
+    assert [c[0][0] for c in runner.calls if not c[0][0].endswith("qrencode")] == [] and not (state / "runs" / "_norun.jsonl").exists()
