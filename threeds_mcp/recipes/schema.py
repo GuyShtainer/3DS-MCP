@@ -544,8 +544,8 @@ def may_stop_catch(step: Step) -> bool:
 def catch_rules(main: Sequence[Step], final: Sequence[Step], header_catch: bool) -> None:
     """The check-time rules of PLAN 4.6.1 that follow a catch through the main list, and the two forced finally steps.
 
-    A catch is live from a step that opens it until a ``catch_end`` or ``close``. ``break``, ``watchpoint``, ``var`` and
-    ``hang`` need one; ``install``, ``save_copy`` and ``kit_save`` need none live. A recipe that can open a catch has a
+    A catch is live from a step that opens it until a ``catch_end`` or ``close``. ``break``, ``watchpoint``, ``var``,
+    ``wait_global`` and ``hang`` need one; ``install``, ``save_copy`` and ``kit_save`` need none live. A recipe that can open a catch has a
     ``catch_end`` or ``close`` in its finally, and one with ``override`` has ``override_clear`` there. Every refusal is
     ``RECIPE_INVALID``."""
     live = False
