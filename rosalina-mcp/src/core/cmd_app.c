@@ -227,7 +227,7 @@ static int is_protected_id(const CmdCtx *c, uint64_t tid)
     return cmd_title_is_protected(c, tid);
 #else
     (void)c;
-    return tid == TITLE_BUILTIN_PROTECT_FBI; /* the built-in floor holds in every build */
+    return tid == 0x000400000F800100ull; /* the built-in floor (FBI, as TITLE_BUILTIN_PROTECT_FBI) holds in every build */
 #endif
 }
 
