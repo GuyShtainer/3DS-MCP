@@ -294,13 +294,17 @@ def test_the_console_key_is_a_console_id_and_stays_on_the_step():
     refused(with_steps('do = "sleep"\nseconds = 1\nconsole = "A B"'), "console id")
 
 
-@pytest.mark.parametrize("step", ['do = "wait_global"\nvalue = 1', 'do = "wait_global"\nname = "g_frame"\nvalue = 1\nop = "lt"',
-                                  'do = "wait_global"\nname = "0x121000"\nvalue = 1', 'do = "wait_global"\nname = "g_frame"\nvalue = 1.5',
-                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 0',
-                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 121',
-                                  'do = "wait_global"\nname = "g_frame"\nvalue = 1\nmode = "interrupt"'])
-def test_a_bad_wait_global_step_is_invalid(step):
-    refused(with_steps('do = "catch"', step, final=CATCH_FINALLY), "wait_global|name|op|value|timeout_s|mode|symbol")
+@pytest.mark.parametrize("step, words", [
+    ('do = "wait_global"\nvalue = 1', "missing required key 'name'"),
+    ('do = "wait_global"\nname = "g_frame"\nvalue = 1\nop = "lt"', "op must be one of"),
+    ('do = "wait_global"\nname = "0x121000"\nvalue = 1', "not an address"),
+    ('do = "wait_global"\nname = "g_frame"\nvalue = 1.5', "value must be a whole number that fits 8 bytes"),
+    ('do = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 0', "timeout_s must be a whole number from 1 to 120"),
+    ('do = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 121', "timeout_s must be a whole number from 1 to 120"),
+    ('do = "wait_global"\nname = "g_frame"\nvalue = 1\nmode = "interrupt"', "unknown key 'mode'"),
+])
+def test_a_bad_wait_global_step_is_invalid(step, words):
+    refused(with_steps('do = "catch"', step, final=CATCH_FINALLY), words)
 
 
 def test_a_valid_wait_global_step_parses_with_every_op():
