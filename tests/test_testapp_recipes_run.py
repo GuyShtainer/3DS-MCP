@@ -8,22 +8,25 @@ launch and its end). Verdicts and reasons are read from the runner's own outputs
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tests.fakes.manifests import RECIPES
 from tests.recipe_rf_support import shipped_manifest
 from tests.recipe_runner_kw import bound
 from tests.test_recipe_real_specs import real, shown  # noqa: F401  (``real`` is a fixture)
 from tests.test_recipe_runner import FakeExec, FakeParent
 from tests.test_testapp_recipes import GROUP, _flags, _loaded
+from threeds_mcp.recipes.loader import RecipeLoader
 from threeds_mcp.recipes.plan import plan, tool_parameters
 from threeds_mcp.recipes.runner import Runner, TaintWatch
 from threeds_mcp.run.results import read_results
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.gate import StepOutcome
-from threeds_mcp.server.results import Reason, ResultClass, ok
+from threeds_mcp.server.results import Reason, ResultClass, ok, refused
 from tests.recipe_rf_support import sdk_validator
 from threeds_mcp.server.groups import Group
 
@@ -34,6 +37,7 @@ HEAD = "frame,input,edge\n"
 BUILD = "20261102-abc"
 CIA = "/work/build/testapp.cia"
 PROCESS = "0MCPTEST"
+TEXT_SYMBOLS = {"main"}  # the functions the fake ELF knows; every app.toml symbol is data (a variable)
 
 
 @pytest.fixture
@@ -85,6 +89,15 @@ class FakeConsole(FakeExec):
         if tool == "n3ds_kill":
             self.running, self.catch = False, "none"
             return ok("killed", killed=True)
+        if tool == "n3ds_break":  # the real tool's refusals (breaks.py parse_at / in_text): only a function of the ELF, in the app's own code
+            at = str(args["at"])
+            if at in TEXT_SYMBOLS:
+                return ok("breakpoint set", address=0x100000)
+            if at.lower().startswith("0x") and 0x100000 <= int(at, 16) < 0x110000:
+                return ok("breakpoint set", address=int(at, 16))
+            if at.lower().startswith("0x"):
+                return refused(Reason.BREAK_OUTSIDE_TEXT, f"{at} is not inside the caught app's own code")
+            return refused(Reason.BAD_ARGUMENT, f"{at!r} is not a function of the caught app's ELF; give a function name, name+offset or a 0x address")
         if tool == "n3ds_catch_end":
             self.catch = "none"
             return ok("catch ended")
@@ -129,16 +142,20 @@ class FakeConsole(FakeExec):
         return [a.get("path", "") for t, a, _ in self.calls if t == tool]
 
 
-def _planned(name: str, specs: Any, tmp_path: Path, inputs: dict[str, str]):
-    found = _loaded(name, tmp_path, specs)
+def _planned(name: str, specs: Any, tmp_path: Path, inputs: dict[str, str], root: Path | None = None):
+    if root is None:
+        found = _loaded(name, tmp_path, specs)
+    else:
+        found = RecipeLoader(root, tmp_path / "state", log_read_running=_flags(specs)("log_read_running")).find("testapp", name)
     flags = _flags(specs)
     given = {k: v for k, v in inputs.items() if k in found.recipe.inputs}
     return plan(found.recipe, shipped_manifest(), specs, shown(specs, GROUP.get(name, Group.ALL)), sdk_validator(), flags, given,
                 parameters=tool_parameters), found
 
 
-def _runner(name: str, specs: Any, tmp_path: Path, ex: FakeConsole, *, build_input: str | None = None, ask: Any = None, **kw: Any) -> Runner:
-    got, found = _planned(name, specs, tmp_path, {"cia": CIA, "build_id": build_input or BUILD})
+def _runner(name: str, specs: Any, tmp_path: Path, ex: FakeConsole, *, build_input: str | None = None, ask: Any = None,
+            root: Path | None = None, **kw: Any) -> Runner:
+    got, found = _planned(name, specs, tmp_path, {"cia": CIA, "build_id": build_input or BUILD}, root)
     extra = {"ask": ask} if ask is not None else {}
     return Runner(got, run_id="r1", executor=ex, taint=TaintWatch(generation=lambda: 0, faults=lambda: 0), folder=tmp_path, process_name=PROCESS,
                   meta={"recipe": name, "revision": 1, "recipe_sha256": found.recipe.sha256}, build_input=build_input,
@@ -190,7 +207,7 @@ async def test_look_fails_when_the_evidence_key_is_never_seen_down(tmp_path, rea
     ex = FakeConsole(tmp_path, edges=_edges(("A", "down")))
     run = _runner("look", real, tmp_path, ex)
     assert await _drive(run) == "FAIL"
-    rec = _record(run, "s11")
+    rec = _record(run, "s10")
     assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED)
 
 
@@ -217,7 +234,7 @@ async def test_smoke_is_failed_build_mismatch_when_the_peeked_build_is_not_the_i
     ex = FakeConsole(tmp_path, build="20261101-old", edges=_edges(("X", "down")))
     run = _runner("smoke", real, tmp_path, ex, build_input=BUILD)
     assert await _drive(run) == "FAIL"
-    rec = _record(run, "s10")
+    rec = _record(run, "s9")
     assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.BUILD_MISMATCH)
     assert not run.build_proven and "20261101-old" in rec.text and BUILD in rec.text
 
@@ -308,7 +325,7 @@ async def test_catch_fails_when_the_crash_check_finds_a_stop(tmp_path, real):
     ex.results["n3ds_catch_log"] = ok("1 stop: fault: data abort at 0x00100000", lines=1)
     run = _runner("catch", real, tmp_path, ex)
     assert await _drive(run) == "FAIL"
-    rec = _record(run, "s7")
+    rec = _by_do(run, "crash_check")[0]
     assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and "the app stopped" in rec.text
 
 
@@ -319,6 +336,32 @@ async def test_catch_fails_when_the_caught_g_frame_is_zero(tmp_path, real):
     assert await _drive(run) == "FAIL"
     rec = next(r for r in run.records if r.do == "var")
     assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and rec.data["check"]["ok"] is False
+    # K7-4 C3 N2: the stop left the catch live, so the finally runs for real, the catch's end before the close (never skipped)
+    finals = [r for r in run.records if r.final]
+    assert [(r.do, bool(r.skipped)) for r in finals] == [("catch_end", False), ("close", False)]
+    assert ex.tools.index("n3ds_catch_end") < ex.tools.index("n3ds_kill") and ex.tools.count("n3ds_catch_end") == 1
+
+
+def _catch_with_a_break_on(tmp_path: Path, at: str) -> Path:
+    """A copy of the shipped test-app folder whose catch recipe also breaks at ``at`` (what the old catch.toml did on ``g_frame``)."""
+    root = tmp_path / "recipes_copy"
+    shutil.copytree(RECIPES / "testapp", root / "testapp")
+    path = root / "testapp" / "recipes" / "catch.toml"
+    text = path.read_text()
+    marker = '[[step]]\ndo = "hang"\n'
+    assert marker in text
+    path.write_text(text.replace(marker, f'[[step]]\ndo = "break"\nat = "{at}"\n{marker}', 1))
+    return root
+
+
+async def test_the_fake_console_refuses_a_break_on_a_data_symbol_so_a_run_that_breaks_there_cannot_pass(tmp_path, real):
+    root = _catch_with_a_break_on(tmp_path, "g_frame")
+    ex = FakeConsole(tmp_path)
+    run = _runner("catch", real, tmp_path, ex, root=root)
+    assert await _drive(run) != "PASS"
+    rec = _by_do(run, "break")[0]
+    assert (rec.cls, rec.reason) == (ResultClass.REFUSED, Reason.BAD_ARGUMENT) and "not a function" in rec.text
+    assert "n3ds_catch_log" not in ex.tools  # the run stopped at the break and never reached the crash check
 
 
 # ---- human ---------------------------------------------------------------------------------------------------------------
