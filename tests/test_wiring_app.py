@@ -174,7 +174,8 @@ async def test_accept_calibration_asks_the_guard_and_records_only_a_yes(udp_rece
         async with anyio.create_task_group() as tg:
             tg.start_soon(_answer, live, key)
             with anyio.fail_after(15):
-                assert await confirm_and_record(load_calibration(), state_dir(), out) == code
+                got = await confirm_and_record(load_calibration(), state_dir(), out)
+            assert got == code, out.getvalue()
     assert (accepted_digest(state_dir()) == load_calibration().digest) is recorded, out.getvalue()
     assert "bind code" in out.getvalue()
 
