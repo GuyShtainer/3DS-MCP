@@ -29,8 +29,23 @@ async def test_var_reads_by_interrupt_flag_off(isolated_env, tmp_path) -> None:
         await caught(rig, specs)
         result = await specs["n3ds_var"](None, "g_counter")
         assert "1234" in result.text and "read by interrupt" in result.text
+        assert result.data["value"] == 1234  # the recipe runner's var check reads this
         assert rig.g.stub.count("interrupt") == 1
         check_no_raw_bytes(result.text)
+
+
+async def test_var_carries_an_integer_value_for_1_2_and_8_byte_reads_and_none_for_other_sizes(isolated_env, tmp_path) -> None:
+    """K7-4 C3 N1: the recipe runner's var check reads ``value``; it is there for every size in INT_SIZES, not only 4 bytes."""
+    async with catch_client(tmp_path) as rig:
+        rig.g.stub.memory[G_BIG] = bytes(range(0xF0, 0x100))  # 16 bytes: f0 f1 f2 ... ff
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        want = {1: 0xF0, 2: 0xF1F0, 8: 0xF7F6F5F4F3F2F1F0}
+        for length, value in want.items():
+            result = await specs["n3ds_var"](None, "g_big", 0, length)
+            assert result.data["size"] == length and result.data["value"] == value, length
+        assert "value" not in (await specs["n3ds_var"](None, "g_big", 0, 3)).data  # 3 bytes: saved, no integer
+        assert "value" not in (await specs["n3ds_var"](None, "g_big")).data  # the whole 16 bytes: saved, no integer
 
 
 async def test_var_reads_while_running_flag_on(isolated_env, tmp_path) -> None:
@@ -51,7 +66,7 @@ async def test_var_size_comes_from_symbol_and_saves_hex(isolated_env, tmp_path) 
         specs = kit_tools(rig, make_source(tmp_path))
         await caught(rig, specs)
         result = await specs["n3ds_var"](None, "g_big")
-        assert "16 bytes saved" in result.text
+        assert "16 bytes saved" in result.text and "value" not in result.data  # no number for a 16-byte read
         saved = list((tmp_path / "run" / "catch").glob("var-g_big.hex"))
         assert saved and saved[0].read_text().strip() == bytes(range(16)).hex()
         rig.g.stub.memory[G_BSS] = (5).to_bytes(4, "little")

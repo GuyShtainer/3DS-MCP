@@ -311,11 +311,11 @@ def test_a_bad_build_id_is_still_refused_under_mcpprobe(tmp_path: Path, bad: str
 def test_the_probe_build_id_is_written_with_plus_probe_for_both_symbols(tmp_path: Path) -> None:
     probe = _make(_GOOD_ID, "MCPPROBE=1", root=_tree(tmp_path)).stdout
     assert 'id="$id+probe"' in probe
-    assert "const char g_build_id[]" in probe and "const char mcpprobe_build_id[]" in probe
+    assert "const char g_build_id[64]" in probe and "const char mcpprobe_build_id[]" in probe
     assert "echo \"probe\" > build/.mode" in probe
     release = _make(_GOOD_ID).stdout
     assert "+probe" not in release and "mcpprobe_build_id" not in release  # the release recipe is the base's
-    assert 'printf \'const char g_build_id[] = "%s";\\n\' "$id" > build/build_id.c.new' in release
+    assert 'printf \'const char g_build_id[64] = "%s";\\n\' "$id" > build/build_id.c.new' in release
     assert 'id="$id"; ' in release
 
 
@@ -458,7 +458,7 @@ def test_a_bad_build_id_is_still_refused_under_fsmatrix(bad: str) -> None:
 def test_the_fsmatrix_id_is_written_with_plus_fsmatrix_like_plus_probe() -> None:
     out = _make(_GOOD_ID, "FSMATRIX=1").stdout
     assert 'id="$id+fsmatrix"' in out and "+probe" not in out
-    assert "const char g_build_id[]" in out and "mcpprobe_build_id" not in out  # one symbol: no probe in this build
+    assert "const char g_build_id[64]" in out and "mcpprobe_build_id" not in out  # one symbol: no probe in this build
     assert 'echo "fsmatrix" > build/.mode' in out
     git = _make("", "FSMATRIX=1").stdout  # BUILD_ID empty: the git-derived branches print; the suffix follows all of them
     assert "nogit-" in git and "+dirty-" in git and git.index("nogit-") < git.index('id="$id+fsmatrix"')
@@ -580,9 +580,9 @@ def test_the_probe_lines_of_the_testapp_recipe_parse() -> None:
     """`probe = {}` and the five symbol `type`s are plain lines of the recipe (lane H2's schema is in the tree)."""
     text = _testapp_toml()
     assert not any(ln.startswith("# H2:") for ln in text.splitlines())
-    assert "\nprobe = {}\n" in text and sum(ln.startswith("type = ") for ln in text.splitlines()) == 5
+    assert "\nprobe = {}\n" in text and sum(ln.startswith("type = ") for ln in text.splitlines()) == 6
     m = parse_manifest("testapp", text, may_claim_test_app=True)
     assert m.probe is True and m.probe_boot == ""  # the boot file is the logs entry ending in /boot.txt
     kinds = {s.name: s.type for s in m.symbols}
     assert kinds["g_frame"] == "u32" and kinds["g_ms"] == "u32" and kinds["mcpprobe_mailbox"] == "bytes"
-    assert kinds["g_shot"] == "bytes" and kinds["g_loss"] == "bytes" and kinds["g_build_id"] == ""
+    assert kinds["g_shot"] == "bytes" and kinds["g_loss"] == "bytes" and kinds["g_build_id"] == "char[64]"

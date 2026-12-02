@@ -37,7 +37,7 @@ def test_real_recipe_loads_as_is() -> None:
     assert model.title_id == "000400000F3DE700" and model.process_name == "0MCPTEST" and model.combo_inert
     assert [s.name for s in model.symbols] == ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id", "mcpprobe_mailbox"]  # Phase 3 lane T (M7)
     assert model.build_id_symbol == "g_build_id" and model.frame_symbol == "g_frame"
-    assert model.symbol("g_build_id").size is None  # type: ignore[union-attr]
+    assert model.symbol("g_build_id").size == 64 and model.symbol("g_build_id").type == "char[64]"  # type: ignore[union-attr]
 
 
 def test_unknown_keys_are_refused_and_named() -> None:

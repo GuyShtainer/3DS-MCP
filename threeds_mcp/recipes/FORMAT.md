@@ -32,7 +32,7 @@ as header keys are `RECIPE_INVALID`.
 
 ## Steps
 
-`[[step]]` 1 to 64, then `[[finally]]` 0 to 16 (clean-up and observation kinds only; at most 180 s worst case).
+`[[step]]` 1 to 64, then `[[finally]]` 0 to 16 (clean-up and observation kinds only; at most 300 s worst case).
 Common keys: `do`, `id`, `note`, `on_fail` (`continue` only on observation kinds), `timed` (a label, or `true` for a
 window of this one step), `console` (checked against the run's pinned console; never passed to a tool),
 `skip_if_hidden` (camera only). A step's worst case is at most 1800 s and the run's lease under 120 minutes.
@@ -52,7 +52,22 @@ are `RECIPE_INVALID` with their own words, and no step name matches the online p
   `override_clear` there. A finally `catch_end` takes no `kill_if_stopped` key.
 - `break`, `watchpoint` with `on = true`, and a main `catch_end` with `kill_if_stopped = true` need the flag
   `gdb_kill`: with it off the plan answers `FLAG_OFF`.
+- A `var` step's `check` (`{op, value}`, no `advances`) is evaluated like `expect_memory`'s, on the integer `value` that
+  `n3ds_var` returns for a 1, 2, 4 or 8 byte read. A false check is FAILED `EXPECT_FAILED`; a read with no integer
+  `value` (a longer variable) is FAILED too, never a pass.
+  The value is the raw unsigned integer (an `i32` holding -1 reads 4294967295, so `< 0` is never true). At check time
+  a `var` check whose `value` is not a whole number, or whose read is not 1, 2, 4 or 8 bytes, is refused
+  (`RECIPE_MISMATCH`).
 - `crash_check` needs no catch: the runner picks the catch log or the error-screen check by the catch's state.
+
+## Evidence key
+
+The test app's `look`, `smoke` and `fail` recipes press **X** and count its `down` rows in `edges.csv`. The key is
+chosen so no tooling presses it: the screenshot macro holds the Rosalina combo, which outside an inert app must include
+Y (`config.py`), so Y is out; A and B open and close menus and tails; START is the app's exit chord and leaves the peer
+screen; ZL and ZR are not on the base pad path. X is pressed only by `n3ds_ir_health`, which no shipped recipe uses, and
+the test app acts on it only under the L+R mode chord. A new shipped recipe that counts a key must pick one of the same
+kind and keep this paragraph true.
 
 ## Held logs
 

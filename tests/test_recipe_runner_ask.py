@@ -270,6 +270,33 @@ async def test_a_result_the_check_cannot_read_is_failed_never_a_pass():
     assert (rig.rec("expect_memory").cls, rig.rec("expect_memory").reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED)
 
 
+VAR = ('[[step]]\ndo = "catch"\n[[step]]\ndo = "var"\nname = "g_frame"\ncheck = { op = ">", value = 0 }\n'
+       '[[finally]]\ndo = "catch_end"\n[[finally]]\ndo = "close"\n')
+
+
+def var_read(value: Any) -> Any:
+    return lambda: ok("g_frame = x", size=4, how="read by interrupt", **({} if value is None else {"value": value}))
+
+
+async def test_a_var_check_is_evaluated_true_passes_false_fails():
+    good = Rig(VAR, catch="running", ex=FakeExec(n3ds_var=var_read(5)))
+    await good.drive()
+    assert good.rec("var").cls is ResultClass.OK and good.rec("var").data["check"]["ok"] is True and good.run.verdict()[0] == "PASS"
+    bad = Rig(VAR, catch="running", ex=FakeExec(n3ds_var=var_read(0)))
+    await bad.drive()
+    r = bad.rec("var")
+    assert (r.cls, r.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and r.data["check"]["ok"] is False and bad.run.verdict()[0] == "FAIL"
+
+
+async def test_a_var_with_no_value_is_failed_never_a_pass():
+    for value in (None, "12", True):
+        rig = Rig(VAR, catch="running", ex=FakeExec(n3ds_var=var_read(value)))
+        await rig.drive()
+        r = rig.rec("var")
+        assert (r.cls, r.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED), value
+        assert rig.run.verdict()[0] == "FAIL"
+
+
 async def test_a_probe_check_reads_the_dotted_field():
     text = '[[step]]\ndo = "expect_probe"\nwhat = "counters"\ncheck = { field = "a.b", op = "==", value = 2 }\n'
     rig = Rig(text + FIN_CLOSE, ex=FakeExec(n3ds_probe_counters=lambda: ok("c", a={"b": 2})))

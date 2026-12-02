@@ -17,7 +17,7 @@ def test_the_recipe_constants_are_the_plans_and_the_overhead_is_built_from_the_g
     assert deadlines.RECIPE_STEP_OVERHEAD_S == (
         deadlines.ABORT_ACK_S + 2 * deadlines.CLEANUP_TIMEOUT_S + deadlines.RECORD_BOUND_S + deadlines.RECIPE_HOST_S + 1.0
     )
-    assert (deadlines.RECIPE_STEP_MAX_S, deadlines.RECIPE_FINALLY_MAX_S, deadlines.RECIPE_BOUNDARY_MARGIN_S) == (1800.0, 180.0, 10.0)
+    assert (deadlines.RECIPE_STEP_MAX_S, deadlines.RECIPE_FINALLY_MAX_S, deadlines.RECIPE_BOUNDARY_MARGIN_S) == (1800.0, 300.0, 10.0)
     assert (deadlines.RECIPE_RUN_MAX_S, deadlines.RECIPE_RUN_MAX_CAP_S) == (3600.0, 10800.0)
     assert (deadlines.ASK_HUMAN_TIMEOUT_MAX_S, deadlines.ASK_HUMAN_TIMEOUT_DEFAULT_S, deadlines.ASK_HUMAN_REPLY_MARGIN_S) == (120.0, 120.0, 10.0)
     assert (deadlines.DROPS_LINK_WAIT_S, deadlines.DROPS_LINK_TRY_EVERY_S) == (120.0, 5.0)

@@ -231,7 +231,8 @@ def build_inspect_tools(
                 text = f"{name} = {value} (0x{value:x}), {how}"
             else:
                 text = f"{len(data)} bytes saved, {how}"
-            return ok(safe_lines([text + (f"; hex in {saved}" if saved else "")]), size=len(data), how=how)
+            extra = {"value": value} if len(data) in INT_SIZES else {}
+            return ok(safe_lines([text + (f"; hex in {saved}" if saved else "")]), size=len(data), how=how, **extra)
 
         return await guarded(run())
 

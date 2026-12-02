@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-import threeds_mcp.recipes.plan as plan_module
-from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator
+from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator, shipped_manifest
 from threeds_mcp.config import ConsoleConfig, write_console_config
 from threeds_mcp.recipes.plan import plan, tool_parameters
 from threeds_mcp.recipes.schema import RecipeError, parse_recipe
@@ -97,10 +96,8 @@ EXTRA = {
 }
 
 
-def test_n8_every_built_kind_plans_against_the_real_wired_specs(real, monkeypatch):
-    """The recipe SMOKE plus one step per remaining built kind. (The look, smoke and fail finally shapes of PLAN 11 are
-    not planned here: the main loop rules on their 238 s first, S4.)"""
-    monkeypatch.setattr(plan_module, "RECIPE_FINALLY_MAX_S", 400.0)  # SMOKE's finally pulls four logs: S4, not this test's subject
+def test_n8_every_built_kind_plans_against_the_real_wired_specs(real):
+    """The recipe SMOKE plus one step per remaining built kind."""
     smoke = run(real, SMOKE, name="smoke", inputs=INPUTS)
     carried = {p.step.do for p in smoke.steps}
     built = {d for d, t in STEP_TYPES.items() if t.built and not t.refused}
@@ -110,3 +107,32 @@ def test_n8_every_built_kind_plans_against_the_real_wired_specs(real, monkeypatc
         assert got.main_steps[-1].budget_s >= 0 and got.tools_called, kind
     text = MINI.replace("[build]", '[inputs.f]\nkind = "text"\n[build]') + '[[step]]\ndo = "script"\nfile = { input = "f" }\n'
     assert run(real, text, inputs={"f": "/work/script.bin"}).tools_called
+
+
+# ---------------------------------------------------------------- K7-4 A1: the finally cap is 300 s
+FINALLY_CLOSE_PULL = '[[finally]]\ndo = "close"\n[[finally]]\ndo = "pull"\nlogs = "all"\n'
+
+
+def test_s4_the_look_finally_close_and_pull_all_plans_at_the_300_s_cap(real):
+    """close + pull of the four test-app logs is above the old 180 s and under the 300 s cap (Guy, mcp-307)."""
+    got = run(real, MINI + FINALLY_CLOSE_PULL)
+    assert 180.0 < got.finally_budget_s <= 300.0
+
+
+def test_a_finally_just_over_300_s_is_refused(real):
+    pulls = '[[finally]]\ndo = "pull"\nlogs = "all"\n' * 6
+    with pytest.raises(RecipeError, match="cap is 300 s") as info:
+        run(real, MINI + FINALLY_CLOSE_PULL + pulls)
+    assert info.value.code == "invalid"
+
+
+# ---------------------------------------------------------------- K7-4 A3: the shipped app.toml sizes g_build_id
+def test_a_build_step_plans_against_the_shipped_app_toml(real):
+    """Without ``size`` on ``[symbol.g_build_id]`` a ``build`` step is RECIPE_MISMATCH "has no size" (plan.py)."""
+    manifest = shipped_manifest()
+    symbol = next(s for s in manifest.symbols if s.name == "g_build_id")
+    assert (symbol.size, symbol.type) == (64, "char[64]")
+    flags = flags_of(*ALL_FLAGS, "log_read_running", *{f for spec in real.values() for f in spec.required_flags})
+    recipe = parse_recipe("mini", (MINI + '[[step]]\ndo = "build"\n').encode(), log_read_running=flags("log_read_running"))
+    got = plan(recipe, manifest, real, shown(real, Group.ALL), sdk_validator(), flags, {}, parameters=tool_parameters)
+    assert "n3ds_peek" in got.tools_called

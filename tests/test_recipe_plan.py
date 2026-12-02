@@ -51,13 +51,6 @@ def run_plan(text=SMOKE, name="smoke", manifest=None, specs=None, flags=None, in
                 kw.pop("validate", sdk_validator()), flags, inputs, **kw)  # fmt: skip
 
 
-@pytest.fixture
-def roomy(monkeypatch):
-    """The smoke recipe's finally list (two closes and a pull of four logs, 30 s each) is above the 180 s cap with the
-    tools' own budgets; raise the cap for the tests that are about something else."""
-    monkeypatch.setattr(plan_module, "RECIPE_FINALLY_MAX_S", 400.0)
-
-
 def refused(code, match, **kw):
     with pytest.raises(RecipeError, match=match) as info:
         run_plan(**kw)
@@ -68,7 +61,7 @@ def refused(code, match, **kw):
 # ---------------------------------------------------------------- the constants
 def test_the_recipe_constants_are_plan_8s():
     assert deadlines.RECIPE_STEP_OVERHEAD_S == 9.5  # 0.5 + 2 * 3 + 1 + 1 + 1
-    assert (deadlines.RECIPE_STEP_MAX_S, deadlines.RECIPE_FINALLY_MAX_S, deadlines.RECIPE_BOUNDARY_MARGIN_S) == (1800.0, 180.0, 10.0)
+    assert (deadlines.RECIPE_STEP_MAX_S, deadlines.RECIPE_FINALLY_MAX_S, deadlines.RECIPE_BOUNDARY_MARGIN_S) == (1800.0, 300.0, 10.0)
     assert not hasattr(plan_module, "RECIPE_SEGMENT_MAX_S")  # v5 cut (a): one step per call, no segment cap
     assert plan_module.RECIPE_STEP_OVERHEAD_S is deadlines.RECIPE_STEP_OVERHEAD_S  # imported by name, not copied
 
@@ -106,7 +99,7 @@ def test_every_step_type_names_its_tools_and_kind_as_the_table_does():
 
 
 # ---------------------------------------------------------------- the smoke recipe, planned
-def test_smoke_plans_against_the_make_manifest(roomy):
+def test_smoke_plans_against_the_make_manifest():
     result = run_plan(widening_digest="ab" * 32, digest="cd" * 32)
     assert result.manifest_name == "testapp" and result.widening_digest == "ab" * 32 and result.digest == "cd" * 32
     assert len(result.main_steps) == 14 and len(result.final_steps) == 2
@@ -120,7 +113,7 @@ def test_smoke_plans_against_the_make_manifest(roomy):
     assert [p.step.do for p in result.final_steps] == ["close", "pull"]
 
 
-def test_tools_called_is_sorted_unique_and_lists_every_tool_d2(roomy):
+def test_tools_called_is_sorted_unique_and_lists_every_tool_d2():
     result = run_plan()
     assert result.tools_called == tuple(sorted(set(result.tools_called)))
     assert set(result.tools_called) == {
@@ -128,14 +121,14 @@ def test_tools_called_is_sorted_unique_and_lists_every_tool_d2(roomy):
         "n3ds_title_install", "n3ds_peek", "n3ds_press", "n3ds_wait_for_change"}  # fmt: skip
 
 
-def test_close_plans_n3ds_kill_of_the_manifests_process_name(roomy):
+def test_close_plans_n3ds_kill_of_the_manifests_process_name():
     result = run_plan()
     closes = [dict(c.args) for p in result.steps if p.step.do == "close" for c in p.calls]
     assert closes and all(a == {"target": "0MCPTEST"} for a in closes)
     refused("mismatch", "no process_name", text=MINI + '[[step]]\ndo = "close"\n', name="mini", manifest=make_manifest(process_name=""))
 
 
-def test_each_step_is_one_segment_and_a_window_is_one_whole_segment(roomy):
+def test_each_step_is_one_segment_and_a_window_is_one_whole_segment():
     result = run_plan()
     assert [p.segment for p in result.main_steps] == list(range(result.segments))
     assert all(p.segment == -1 for p in result.final_steps)
@@ -143,7 +136,7 @@ def test_each_step_is_one_segment_and_a_window_is_one_whole_segment(roomy):
         assert result.segment_budget_s(index) == sum(p.budget_s for p in result.segment_steps(index)) + result.finally_budget_s
 
 
-def test_the_lease_is_the_whole_worst_case_plus_a_margin_per_boundary(roomy):
+def test_the_lease_is_the_whole_worst_case_plus_a_margin_per_boundary():
     result = run_plan()
     whole = sum(p.budget_s for p in result.steps)
     assert result.total_budget_s == whole
@@ -151,9 +144,10 @@ def test_the_lease_is_the_whole_worst_case_plus_a_margin_per_boundary(roomy):
     assert result.finally_budget_s == sum(p.budget_s for p in result.final_steps)
 
 
-def test_the_strict_cap_refuses_smokes_finally_with_the_tools_own_budgets():
-    error = refused("invalid", r"\[\[finally\]\] list's worst case")
-    assert "cap is 180 s" in error.text
+def test_the_strict_cap_refuses_a_finally_over_300_s_with_the_tools_own_budgets():
+    pulls = '[[finally]]\ndo = "pull"\nlogs = "all"\n' * 6
+    error = refused("invalid", r"\[\[finally\]\] list's worst case", text=SMOKE + pulls)
+    assert "cap is 300 s" in error.text
 
 
 # ---------------------------------------------------------------- budgets
@@ -506,7 +500,7 @@ def test_the_real_sdk_path_refuses_an_ill_typed_argument_and_the_plan_stores_wha
     assert info.value.code == "bad_argument" and "n3ds_press" in info.value.text
 
 
-def test_inputs_given_are_substituted_and_checked(roomy):
+def test_inputs_given_are_substituted_and_checked():
     result = run_plan()
     assert result.inputs_checked
     for bad, match in (
@@ -534,7 +528,7 @@ def test_text_inputs_and_optional_inputs():
         resolve_inputs(recipe, {})
 
 
-def test_without_inputs_placeholders_stand_in_and_the_plan_says_so(roomy):
+def test_without_inputs_placeholders_stand_in_and_the_plan_says_so():
     result = run_plan(inputs=None)
     assert not result.inputs_checked
     assert any("placeholders" in note for note in result.notes)
@@ -548,7 +542,9 @@ def test_unused_inputs_and_an_unobserved_build_are_noted_not_refused():
     assert any("input 't' is not used" in n for n in notes)
     assert any("PASS (build not identified)" in n for n in notes)
     any_build = MINI.replace('expect = "none"', 'expect = "any"')
-    assert not any("can only end UNPROVEN" in n for n in run_plan(any_build, "mini").notes)  # a launch can observe the build
+    assert any("can only end UNPROVEN" in n for n in run_plan(any_build, "mini").notes)  # N2: a launch reports no build id yet
+    with_build = any_build + '[[step]]\ndo = "build"\n'
+    assert not any("can only end UNPROVEN" in n for n in run_plan(with_build, "mini").notes)
     no_obs = any_build.replace('do = "launch"', 'do = "context"\nname = "test_app"', 1)
     assert any("can only end UNPROVEN" in n for n in run_plan(no_obs, "mini").notes)
 
@@ -592,7 +588,7 @@ def test_pull_all_is_always_held_when_the_manifest_lists_fsmatrix_csv():
 
 
 # ---------------------------------------------------------------- a loaded plan is deterministic
-def test_planning_twice_gives_the_same_plan(roomy):
+def test_planning_twice_gives_the_same_plan():
     assert run_plan() == run_plan()
 
 
@@ -655,6 +651,18 @@ def test_audio_is_priced_by_the_tools_own_budget_not_a_constant():
 def test_break_watchpoint_var_names_must_be_manifest_symbols():
     for step in ('do = "break"\nat = "g_nope"', 'do = "watchpoint"\nvar = "g_nope"', 'do = "var"\nname = "g_nope"\ncheck = { op = "==", value = 1 }'):
         refused("mismatch", "g_nope is not in the manifest", text=MINI + '[[step]]\ndo = "catch"\n[[step]]\n' + step + "\n" + TAIL_END, name="mini")
+
+
+def test_a_var_check_must_be_a_whole_number_on_a_1_2_4_or_8_byte_read():
+    """K7-4 C3 S3: n3ds_var returns the raw unsigned integer, so a text or fractional value, or a read of another size, is a check-time error."""
+    def var(name: str, check: str, extra: str = "") -> str:
+        return MINI + f'[[step]]\ndo = "catch"\n[[step]]\ndo = "var"\nname = "{name}"\n{extra}check = {check}\n' + TAIL_END
+
+    assert run_plan(var("g_frame", '{ op = ">", value = 0 }'), "mini")
+    refused("mismatch", "whole number", text=var("g_frame", '{ op = "==", value = "ready" }'), name="mini")
+    refused("mismatch", "whole number", text=var("g_frame", '{ op = "==", value = 1.5 }'), name="mini")
+    refused("mismatch", "1, 2, 4 or 8 byte", text=var("g_shot", '{ op = ">", value = 0 }'), name="mini")
+    assert run_plan(var("g_shot", '{ op = ">", value = 0 }', "length = 4\n"), "mini")  # a 4-byte slice of the 44-byte variable is fine
 
 
 # ---------------------------------------------------------------- D21: the kinds that are not built or not registered

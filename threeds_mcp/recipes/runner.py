@@ -719,14 +719,20 @@ class Runner:
 
     @staticmethod
     def _evaluate(step: Any, results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
-        """The check of an OK ``expect_memory`` or ``expect_probe`` (predicates.py). A false check is FAILED ``EXPECT_FAILED``;
-        a result the check cannot read is FAILED with the reason in the text (never a pass by default)."""
+        """The check of an OK ``expect_memory``, ``expect_probe`` or ``var`` (predicates.py). A false check is FAILED
+        ``EXPECT_FAILED``; a result the check cannot read (a ``var`` with no integer ``value``) is FAILED with the reason in the
+        text (never a pass by default)."""
         check = step.params.get("check")
-        if step.do not in ("expect_memory", "expect_probe") or not check:
+        if step.do not in ("expect_memory", "expect_probe", "var") or not check:
             return ResultClass.OK, None, text, data
         try:
             if step.do == "expect_probe":
                 res = predicates.check_probe(check, results[0])
+            elif step.do == "var":
+                value = results[0].get("value")
+                if isinstance(value, bool) or not isinstance(value, int):
+                    return ResultClass.FAILED, Reason.EXPECT_FAILED, f"{step.id}: the variable read gave no number to check", data
+                res = predicates.check_memory(check, value)
             else:
                 symbol = step.params["symbol"]
                 first = predicates.peek_value(results[0], symbol)
