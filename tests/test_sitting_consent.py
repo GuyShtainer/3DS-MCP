@@ -6,6 +6,7 @@ starts a player, a display or a microphone.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -154,3 +155,100 @@ def test_the_spec_is_a_local_tool_in_group_all():
 
     spec = build_consent_tools(SimpleNamespace(run=None, guard=None))[0]
     assert spec.name == "n3ds_sitting_consent" and spec.kind.name == "LOCAL" and TOOL_GROUP["n3ds_sitting_consent"] is Group.ALL
+
+
+def _flag_dir(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    return state
+
+
+def test_a_symlinked_flag_is_no_yes(tmp_path):
+    state = _flag_dir(tmp_path)
+    (tmp_path / "real").write_text("r1")
+    os.symlink(tmp_path / "real", state / consent.STIMULI_FLAG)
+    assert not consent.flag_yes(state, consent.STIMULI_FLAG, "r1")
+
+
+def test_a_fifo_flag_is_no_yes_and_does_not_block(tmp_path):
+    import signal
+
+    state = _flag_dir(tmp_path)
+    os.mkfifo(state / consent.STIMULI_FLAG, 0o600)
+    signal.alarm(5)  # a blocking read would hang here
+    try:
+        assert not consent.flag_yes(state, consent.STIMULI_FLAG, "r1")
+    finally:
+        signal.alarm(0)
+
+
+def test_a_group_or_world_writable_flag_is_no_yes(tmp_path):
+    state = _flag_dir(tmp_path)
+    consent.write_flag(state, consent.STIMULI_FLAG, "r1")
+    assert consent.flag_yes(state, consent.STIMULI_FLAG, "r1")
+    os.chmod(state / consent.STIMULI_FLAG, 0o666)
+    assert not consent.flag_yes(state, consent.STIMULI_FLAG, "r1")
+
+
+def test_a_big_flag_is_no_yes(tmp_path):
+    state = _flag_dir(tmp_path)
+    (state / consent.STIMULI_FLAG).write_text("r1" + " " * 1000)
+    os.chmod(state / consent.STIMULI_FLAG, 0o600)
+    assert not consent.flag_yes(state, consent.STIMULI_FLAG, "r1")
+
+
+def test_write_flag_is_atomic_0600_and_replaces_a_wider_file(tmp_path):
+    state = _flag_dir(tmp_path)
+    old = state / consent.STIMULI_FLAG
+    old.write_text("old")
+    os.chmod(old, 0o666)
+    consent.write_flag(state, consent.STIMULI_FLAG, "r2")
+    assert (old.stat().st_mode & 0o777) == 0o600 and old.read_text() == "r2"
+    assert [p.name for p in state.iterdir()] == [consent.STIMULI_FLAG]  # no temp file left
+
+
+def test_a_guard_error_with_no_answer_is_needs_confirm_but_a_no_is_a_no(tmp_path):
+    spec, _, _, state = rig(tmp_path, Guard(ConfirmResult(False, "guard gave no usable reply: OSError()")))
+    res = call(spec, what="stimuli")
+    assert res.reason is Reason.NEEDS_CONFIRM and not list(state.glob("*"))
+    for why in ("key n", "timeout", "no"):
+        spec, _, _, _ = rig(tmp_path / why.replace(" ", ""), Guard(ConfirmResult(False, why)))
+        assert call(spec, what="stimuli").reason is Reason.ANSWERED_NO
+
+
+def test_the_question_names_no_total_cap(tmp_path):
+    spec, _, guard, _ = rig(tmp_path)
+    call(spec, what="stimuli")
+    assert "no total cap per run" in guard.asked[0][0]
+
+
+def test_the_yes_is_signed_into_the_run_record_and_a_failed_record_voids_it(tmp_path):
+    from threeds_mcp.run.transcript import RecordError
+
+    spec, console, _, state = rig(tmp_path)
+    assert call(spec, what="stimuli").cls is ResultClass.OK
+    (line,) = console.run.records("consent")
+    assert line["what"] == "stimuli"
+    real = console.run
+
+    def boom(_entry):
+        raise RecordError("full")
+
+    console.run = SimpleNamespace(current=real.current, record=boom)
+    consent.clear_flags(state)
+    res = call(spec, what="stimuli")
+    assert res.cls is ResultClass.FAILED and not consent.flag_yes(state, consent.STIMULI_FLAG, run_name(console))
+
+
+def test_a_recipe_run_end_clears_both_flags(tmp_path):
+    from threeds_mcp.recipes.runner import store_hooks
+
+    store = RunStore(tmp_path / "runs", FakeClock(), inflight=lambda: 0)
+    hooks = store_hooks(store, "recipe-x", lambda: None)
+    hooks.open_run()
+    state = state_dir()
+    name = Path(str(store.current().folder)).name
+    consent.write_flag(state, consent.STIMULI_FLAG, name)
+    consent.write_flag(state, consent.ROOM_MIC_FLAG, name)
+    hooks.end_run("UNPROVEN", "n")
+    assert not (state / consent.STIMULI_FLAG).exists() and not (state / consent.ROOM_MIC_FLAG).exists()
