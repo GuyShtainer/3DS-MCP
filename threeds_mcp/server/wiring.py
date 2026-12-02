@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio.lowlevel
+import anyio.to_thread
 
 from threeds_mcp.appprobe.hush import HushWindows
 from threeds_mcp.appprobe.service import ProbeService
@@ -473,9 +474,20 @@ def _shot_noise(console: Any) -> float | None:
         return None
 
 
-def _hang_deps(service: ProbeService, screens: Screens, shot_noise: Callable[[], float | None] = lambda: None) -> HangDeps:
+def _hang_deps(
+    service: ProbeService,
+    screens: Screens,
+    shot_noise: Callable[[], float | None] = lambda: None,
+    link_target: Callable[[], Any] | None = None,
+) -> HangDeps:
     """The hang check's sources (K3): the probe's counters and the top screen's shot. The probe's own refusals mean "no probe here"
-    (nothing was sent); a probe failure after a send is the tool's FAILED. No stream is wired: ``source="stream"`` is refused."""
+    (nothing was sent); a probe failure after a send is the tool's FAILED. No stream is wired: ``source="stream"`` is refused.
+    The shot goes over the link when a link target exists (no verified context, no clock); the stock Rosalina-menu macro only
+    when no frame was sent over the link."""
+    from threeds_mcp.link import client as link_client  # noqa: PLC0415 - here: link.convert imports screens.image (import cycle)
+    from threeds_mcp.link.frames import SCREEN_TOP  # noqa: PLC0415
+
+    unsent = (link_client.LinkNotPaired, link_client.LinkUnreachable, link_client.LinkInert, link_client.LinkBadKey, link_client.LinkUnsupported)
 
     async def counters(session: Any, name: str) -> dict[str, Any]:
         try:
@@ -488,14 +500,41 @@ def _hang_deps(service: ProbeService, screens: Screens, shot_noise: Callable[[],
         except ProbeFailed as exc:
             raise SourceFailed(exc.reason, exc.text) from None
 
+    def link_top() -> bytes | None:
+        """One exact top-screen PNG over the link, or None when no frame was sent (the stock route may then be tried)."""
+        from threeds_mcp.screens.image import encode_png  # noqa: PLC0415
+
+        try:
+            target = (link_target or link_client.default_link_target)()
+        except Exception:  # noqa: BLE001 - an unreadable config means "no link target here": nothing was sent
+            return None
+        if target is None:
+            return None
+        try:
+            with link_client.LinkClient(target.host, target.port, target.key) as link:
+                pixels = link.shot_exact(SCREEN_TOP).pixels.get("top")
+        except unsent:
+            return None
+        except link_client.LinkError as exc:
+            raise SourceFailed(Reason.INTERNAL, f"the link screenshot for the hang check failed: {exc}") from None
+        if pixels is None:
+            raise SourceFailed(Reason.INTERNAL, "the link screenshot for the hang check had no top picture")
+        return encode_png(pixels)
+
     async def shot(session: Any) -> bytes:
+        png = await anyio.to_thread.run_sync(link_top)
+        if png is not None:
+            return png
         got = await screens.shot(session, "top")
         if got.status != "ok" or "top" not in got.images:
             reason = Reason.CANCELLED if got.status == "cancelled" else Reason.INTERNAL if got.status in {"pull_failed", "png_failed"} else Reason.PLAY_FAILED
             raise SourceFailed(reason, f"the screenshot for the hang check failed: {got.status} {got.note}".strip())  # N2: n3ds_screen's own mapping
         return got.images["top"]
 
-    return HangDeps(counters=counters, shot=shot, noise=shot_noise, shot_deadline_s=lambda: screens.shot_budget().deadline_s)
+    def shot_deadline_s() -> float:
+        return max(link_client.SHOT_DEADLINE_S, screens.shot_budget().deadline_s)
+
+    return HangDeps(counters=counters, shot=shot, noise=shot_noise, shot_deadline_s=shot_deadline_s)
 
 
 def _console_host() -> str | None:
