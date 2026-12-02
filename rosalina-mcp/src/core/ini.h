@@ -37,6 +37,7 @@ typedef struct {
     uint8_t allow_write;
     uint8_t allow_install;
     uint8_t allow_delete; /* IniDelete */
+    uint8_t allow_launch; /* IniDelete (LF-1): who may be launched and closed by APP_LAUNCH / APP_CLOSE; default own */
     uint8_t protect_count;
     uint64_t protect[INI_MAX_PROTECT]; /* title ids */
     uint8_t stream_quality;            /* 0..3 */
@@ -49,7 +50,7 @@ typedef struct {
  * built-in protect floor, TITLE_BUILTIN_PROTECT_FBI in cmd_title.h, applies in addition to the ini's ids), quality 2, 10 fps, floor 1,024 KB. */
 void ini_defaults(McpIni *c);
 
-/* The damaged state: link off, allow_write 0, allow_install 0, delete off, no protect ids, other fields default. */
+/* The damaged state: link off, allow_write 0, allow_install 0, delete off, launch off, no protect ids, other fields default. */
 void ini_deny_all(McpIni *c);
 
 /* Parse. present = 0 means the file does not exist (data may then be NULL). Always fills *out (defaults for

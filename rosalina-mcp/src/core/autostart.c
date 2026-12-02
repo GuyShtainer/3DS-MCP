@@ -86,6 +86,7 @@ void auto_cfg(const McpIni *cfg, uint32_t floor_min_bytes, AutoCfg *out)
     out->port = cfg->port;
     out->perm_bits = (uint8_t)((cfg->allow_write ? 1u : 0u) | (cfg->allow_install ? 2u : 0u));
     out->delete_setting = cfg->allow_delete == INI_DELETE_ANY ? 2u : (cfg->allow_delete == INI_DELETE_OWN ? 1u : 0u);
+    out->launch_setting = cfg->allow_launch == INI_DELETE_ANY ? 2u : (cfg->allow_launch == INI_DELETE_OWN ? 1u : 0u);
     floor = (uint64_t)cfg->sys_floor_kb * 1024u;
     out->floor_bytes = floor < floor_min_bytes ? floor_min_bytes : (uint32_t)floor;
     out->held_cap_bytes = cfg->held_cap_kb * 1024u; /* held_cap_kb <= 65536 by the parser: no overflow */
