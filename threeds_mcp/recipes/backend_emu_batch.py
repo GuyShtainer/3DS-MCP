@@ -544,7 +544,7 @@ async def run_emulator_batch(
 
     scratch = Path(tempfile.mkdtemp(prefix="emu-pass1-"))
     try:
-        await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close)
+        await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     config: BatchHarness | None = state["config"]
@@ -570,7 +570,7 @@ async def run_emulator_batch(
             raise EmulatorUnavailable(why or "the emulator job did not run")
         return replay
 
-    done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close)
+    done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
     if replay is not None and replay.leftover:
         return dataclasses.replace(done, verdict="FAIL", reason=f"internal: the replay made {replay.leftover} fewer call(s) than the recording")
     return done

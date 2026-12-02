@@ -262,9 +262,10 @@ def unavailable_factory(host: str, recipe: str, args: Mapping[str, str]) -> Harn
 
 
 # ---------------------------------------------------------------------------------------------------- the plan
-def skip_unsupported(plan: Plan) -> tuple[Plan, tuple[str, ...]]:
+def skip_unsupported(plan: Plan, audio: bool = True) -> tuple[Plan, tuple[str, ...]]:
     """The plan with every step the emulator cannot do marked ``skipped`` (no call is made), and the ids of those steps.
-    A ``launch`` that asks for a catch is skipped too: nothing on the emulator is a catch."""
+    A ``launch`` that asks for a catch is skipped too: nothing on the emulator is a catch. With ``audio`` False (the tool was not asked for
+    audio) an ``audio`` step runs as a plain sleep of the same frames, so the later steps stay in lockstep, and is listed as skipped."""
     skipped: list[str] = []
     steps = []
     for item in plan.steps:
@@ -274,7 +275,10 @@ def skip_unsupported(plan: Plan) -> tuple[Plan, tuple[str, ...]]:
         if item.skipped or (do in SUPPORTED_DO and not wants_catch and not room):
             if do == "sleep" and not item.calls and not item.skipped:  # N2: the emulator's app runs on during a sleep, as the console's does
                 item = dataclasses.replace(item, calls=(PlannedCall(SLEEP_TOOL, {"seconds": float(item.step.params["seconds"])}, 0.0),))
-            if do == "audio" and not item.skipped:  # ruling 2: the frames run with the audio kept; the span is the clip that is compared
+            if do == "audio" and not item.skipped and not audio:  # not asked for audio: the same frames as a sleep, listed as skipped (the run ends UNPROVEN)
+                item = dataclasses.replace(item, calls=(PlannedCall(SLEEP_TOOL, {"seconds": float(item.step.params["seconds"])}, 0.0),))
+                skipped.append(item.step.id)
+            elif do == "audio" and not item.skipped:  # ruling 2: the frames run with the audio kept; the span is the clip that is compared
                 item = dataclasses.replace(item, calls=(PlannedCall(AUDIO_TOOL, {"seconds": float(item.step.params["seconds"]), "step": item.step.id}, 0.0),))
             steps.append(item)
             continue
@@ -502,6 +506,7 @@ async def run_emulator(
     build_id: str = "",
     max_run_s: float | None = None,
     before_close: Callable[[Harness | None], None] | None = None,
+    audio: bool = True,
 ) -> EmuRun:
     """Run ``plan`` on the emulator back end and write its ``results.json`` (route ``emulator``, tag ``EMULATOR``) into ``folder``.
 
@@ -510,7 +515,7 @@ async def run_emulator(
     the factory becomes a REFUSED step, so the run ends UNPROVEN there. ``before_close`` is called once with the open harness (None
     when the recipe already closed it) before the instance is closed, in a worker thread: the ring compare reads memory there."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    skipped_plan, skipped = skip_unsupported(plan)
+    skipped_plan, skipped = skip_unsupported(plan, audio)
     executor = EmuExecutor(open_harness, folder)
     kw: dict[str, Any] = {
         "digest_now": lambda: skipped_plan.digest, "catch_state": _no_catch, "left_on": lambda: (), "overrides_left": lambda: (),

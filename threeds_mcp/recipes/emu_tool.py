@@ -336,7 +336,7 @@ def build_emu_tools(
         Mac's heavy lock for the whole tool (REFUSED mac_busy while another heavy job holds it) and is REFUSED
         emulator_unavailable where no harness is installed. Every emulator result is tagged EMULATOR.
         With audio=True the emulator keeps its audio out and the reply adds audio_offset_ms (positive: the console's sound is
-        later), audio_corr, audio_drift_ppm (not measured under 120 s; it mixes the console's DAC, the Mac's audio input and the
+        later; a console clip that starts late reads negative), audio_corr, audio_drift_ppm (not measured under 120 s; it mixes the console's DAC, the Mac's audio input and the
         emulator's clocks, so it is timing, not judged on the emulator) and audio_level_diff_db (console minus emulator). The
         console clip is the recipe's own audio step (input cable, up to 300 s); a coefficient under 0.5 is "audio differs"."""
         if not isinstance(audio, bool):
@@ -435,7 +435,7 @@ def build_emu_tools(
                                               before_close=before_close, prefetch=ring_prefetch(where) if where is not None else (), audio=audio)
         else:
             result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
-                                        before_close=before_close)
+                                        before_close=before_close, audio=audio)
         shot_steps = hardware.data.get("shot_steps")
         shown_run, dropped_shots = hw_run, []
         align = f"align-{stamp}"

@@ -371,3 +371,68 @@ def test_n2_rest_the_clip_of_a_step_is_read_from_real_step_records():
         StepRecord(4, "skipped", "audio", False, ResultClass.OK, skipped="not on the emulator"),
     ]
     assert audio_files_of(records) == {"listen": "audio-2026.wav"}
+
+
+# ---- fix round 3 ---------------------------------------------------------------------------------------------------------
+def _looped(loop_s, total_s, rate=2000):
+    from tests.test_audio_compare import render  # noqa: PLC0415
+
+    loop = render(_train(loop_s, seed=11), loop_s, rate=rate)
+    return (loop * (int(total_s / loop_s) + 2))[: int(total_s * rate)]
+
+
+@pytest.mark.parametrize("loop_s", [60, 90, 120, 180])
+def test_b1_round3_looped_music_with_a_late_console_clip_reads_the_lag(loop_s):
+    """B1: the coarse search covers only a console clip starting 10 s before to 60 s after the step, so a copy one loop away is out of range."""
+    from threeds_mcp.recipes.audiocmp import compare_audio  # noqa: PLC0415
+
+    rate, whole = 2000, _looped(loop_s, 300.0)
+    emu = whole[: 210 * rate]  # 60 s lead, a 90 s step, 60 s tail
+    console = whole[(60 + 15) * rate : (60 + 15 + 90) * rate]  # starts 15 s after the step does
+    got = compare_audio(console, rate, emu, rate, origin_s=60.0)
+    assert not got.unmeasured and got.offset_ms == pytest.approx(-15000.0, abs=30.0) and got.corr > 0.9, got
+
+
+def test_b1_round3_a_30_s_loop_stays_ambiguous_and_names_lags_from_the_steps_start():
+    from threeds_mcp.recipes.audiocmp import compare_audio  # noqa: PLC0415
+
+    rate, whole = 2000, _looped(30, 300.0)
+    got = compare_audio(whole[75 * rate : 165 * rate], rate, whole[: 210 * rate], rate, origin_s=60.0)
+    assert got.offset_ms is None and "ambiguous" in got.unmeasured
+    assert "-15000" in got.unmeasured and "-45000" in got.unmeasured  # the step's frame, not the wide window's raw lags
+
+
+def test_round3_when_the_audio_differs_there_is_no_offset_and_no_drift():
+    from threeds_mcp.recipes.audiocmp import as_data, compare_audio  # noqa: PLC0415
+
+    rate = 2000
+    a, b = _looped(300, 150.0), _render(_train(150.0, seed=99), 150.0, rate=rate)
+    got = compare_audio(b, rate, a, rate, origin_s=20.0)
+    assert got.differs and got.offset_ms is None and got.drift_ppm is None
+    data = as_data(got)
+    assert data["audio_offset_ms"] is None and data["audio_drift_ppm"] is None and data["audio_differs"] is True
+
+
+def test_round3_weak_windows_count_from_the_steps_start():
+    """A wide window with 20 s of lead lists the same weak seconds as the same clips with the lead cut off."""
+    from threeds_mcp.recipes.audiocmp import compare_audio  # noqa: PLC0415
+
+    rate = 2000
+    good, other = _render(_train(150.0, seed=5), 150.0, rate=rate), _render(_train(150.0, seed=99), 150.0, rate=rate)
+    console = good[20 * rate : 50 * rate] + other[50 * rate : 110 * rate]  # 30 s alike, then different music
+    wide = compare_audio(console, rate, good, rate, origin_s=20.0)
+    cut = compare_audio(console, rate, good[20 * rate :], rate, origin_s=0.0)
+    assert wide.differs and wide.weak_windows_s and wide.weak_windows_s == cut.weak_windows_s
+
+
+async def test_round3_without_audio_true_the_audio_step_is_a_sleep_listed_as_skipped(tmp_path):
+    from tests.test_audio_compare import AudioHarness, plan_of_audio  # noqa: PLC0415
+    from threeds_mcp.recipes.backend_emu import run_emulator  # noqa: PLC0415
+
+    plan = plan_of_audio(2, 0)
+    audio_id = plan.steps[-1].step.id
+    harness = AudioHarness(None)
+    done = await run_emulator(plan, tmp_path / "run", lambda: harness, run_id="emu-r3", audio=False)
+    record = next(r for r in done.records if r.id == audio_id)
+    assert record.cls.name == "OK" and audio_id in done.skipped and done.verdict != "PASS"
+    assert harness.log[-1] == ("advance", 120) and ("advance", 3600) not in harness.log and done.audio_spans == {}
