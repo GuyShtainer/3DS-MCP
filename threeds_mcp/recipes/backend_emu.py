@@ -16,6 +16,7 @@ It uses libazahar-py's public API only (buttons, touch, shots, memory reads; see
 
 from __future__ import annotations
 
+import array
 import dataclasses
 import re
 import types
@@ -97,6 +98,23 @@ class Harness(Protocol):
     def close(self) -> None:
         """End the instance."""
 
+    # Optional, K13b: ``audio_clip() -> AudioClip | None`` is the whole run's audio out when the harness was asked to capture it
+    # (``args["audio"] == "1"``); a harness without it, or one that captured nothing, gives no audio compare.
+
+
+@dataclass(frozen=True)
+class AudioClip:
+    """The emulator's audio out for a whole run: 16-bit samples, interleaved by channel, at ``rate`` Hz (K13b)."""
+
+    samples: Sequence[int]
+    channels: int
+    rate: int
+
+
+def _chunk_bytes(chunk: Any) -> bytes:
+    """Little-endian 16-bit bytes of one ``run(..., audio=True)`` chunk: a numpy array or an ``array('h')``."""
+    return bytes(chunk.tobytes())
+
 
 HarnessFactory = Callable[[str, str, Mapping[str, str]], Harness]
 """``(host, recipe name, args)`` to a started harness; raises ``EmulatorUnavailable``. ``args`` are the emulator-side recipe
@@ -107,7 +125,10 @@ class LazpyHarness:
     """``Harness`` over libazahar-py's public API: ``Emulator``, ``Buttons``, ``Touch``, ``run`` and ``shot``, ``memory.read``.
     The package is imported when the object is made, never at import of this module."""
 
-    def __init__(self, app: Path, workdir: Path, *, sd_seed: Path | None = None) -> None:
+    def __init__(self, app: Path, workdir: Path, *, sd_seed: Path | None = None, audio: bool = False) -> None:
+        self._audio_on = audio
+        self._audio_bytes = bytearray()
+        self._audio_rate = 0
         try:
             import libazahar  # noqa: PLC0415 - optional dependency: its absence is REFUSED emulator_unavailable
         except ImportError as exc:
@@ -125,8 +146,27 @@ class LazpyHarness:
         except self._lib.LibAzaharError as exc:
             raise HarnessError(f"{type(exc).__name__}: {str(exc)[:100]}") from exc
 
+    def _run(self, frames: int, **kw: Any) -> None:
+        """Every ``run`` of this harness: with ``audio=True`` the batch's audio is kept, in order, for ``audio_clip``."""
+        if not self._audio_on:
+            self._guard(self._emu.run, frames, **kw)
+            return
+        result = self._guard(self._emu.run, frames, audio=True, **kw)
+        chunk = getattr(result, "audio", None)
+        if chunk is not None and len(chunk):
+            self._audio_bytes += _chunk_bytes(chunk)
+            self._audio_rate = int(getattr(result, "audio_rate", 0) or self._audio_rate)
+
+    def audio_clip(self) -> AudioClip | None:
+        """The audio of every frame run so far (stereo), or None when it was not asked for or nothing came out."""
+        if not self._audio_on or not self._audio_bytes or self._audio_rate <= 0:
+            return None
+        samples = array.array("h")
+        samples.frombytes(bytes(self._audio_bytes[: len(self._audio_bytes) // 4 * 4]))
+        return AudioClip(samples, 2, self._audio_rate)
+
     def advance(self, frames: int) -> None:
-        self._guard(self._emu.run, frames)
+        self._run(frames)
 
     def _mask(self, buttons: Sequence[str]) -> Any:
         mask = self._lib.Buttons(0)
@@ -136,13 +176,13 @@ class LazpyHarness:
 
     def hold(self, buttons: Sequence[str], frames: int) -> None:
         mask = self._mask(buttons)
-        self._guard(self._emu.run, frames + SETTLE_FRAMES, inputs=[(1, mask), (1 + frames, self._lib.Buttons(0))])
+        self._run(frames + SETTLE_FRAMES, inputs=[(1, mask), (1 + frames, self._lib.Buttons(0))])
 
     def touch(self, points: Sequence[tuple[int, int]], frames_each: int) -> None:
         inputs: list[tuple[int, Any]] = [(1 + i * frames_each, self._lib.Touch(x, y)) for i, (x, y) in enumerate(points)]
         end = 1 + len(points) * frames_each
         inputs.append((end, self._lib.Touch.up))
-        self._guard(self._emu.run, len(points) * frames_each + SETTLE_FRAMES, inputs=inputs)
+        self._run(len(points) * frames_each + SETTLE_FRAMES, inputs=inputs)
 
     def screens(self) -> Mapping[str, bytes]:
         prefix = self._workdir / "shots" / "backend"
@@ -397,6 +437,6 @@ async def run_emulator(
 
 
 __all__ = [
-    "EMULATOR_TAG", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness",
+    "EMULATOR_TAG", "AudioClip", "EmuExecutor", "EmuParent", "EmuRun", "EmulatorUnavailable", "Harness", "HarnessError", "HarnessFactory", "LazpyHarness",
     "SKIP_WHY", "SLEEP_TOOL", "SUPPORTED_DO", "emu_host", "run_emulator", "skip_unsupported", "unavailable_factory",
 ]

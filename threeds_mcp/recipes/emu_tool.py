@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import time
+import wave
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +27,10 @@ import anyio
 import anyio.to_thread
 
 from threeds_mcp.config import state_dir
+from threeds_mcp.recipes import audiocmp
 from threeds_mcp.recipes.backend_emu import (
     EMULATOR_TAG,
+    AudioClip,
     SKIP_WHY,
     EmulatorUnavailable,
     Harness,
@@ -50,8 +53,10 @@ from threeds_mcp.recipes.ring_compare import (
     ring_prefetch,
 )
 from threeds_mcp.run.diff import diff_runs
+from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
 from threeds_mcp.run.results import _SHOT_FILE, ResultsError, read_results
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens import audio as console_audio
 from threeds_mcp.screens.video import heavy_lock
 from threeds_mcp.server.deadlines import RECIPE_RUN_MAX_S, ToolBudget
 from threeds_mcp.server.gate import GateSession
@@ -223,6 +228,54 @@ def _ring_report(hardware_ring: Callable[[str], RingDump | None] | None, hw_run:
     return compare_rings(hw, emu, plant=plant)
 
 
+EMU_CLIP_NAME = "emu-audio.wav"
+CONSOLE_CLIP_GLOB = "audio-*.wav"
+
+
+def _save_emulator_clip(folder: Path, clip: AudioClip) -> str:
+    """The emulator's clip as a WAV in its run folder (private, never through a link); the file's name, or "" when it could not be saved."""
+    try:
+        target = evidence_path(folder, "audio", EMU_CLIP_NAME)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)  # private, never through a link
+        with os.fdopen(fd, "wb") as raw, wave.open(raw, "wb") as handle:
+            handle.setnchannels(clip.channels)
+            handle.setsampwidth(2)
+            handle.setframerate(clip.rate)
+            handle.writeframes(array_bytes(clip.samples))
+    except (EvidenceRefused, OSError, wave.Error):
+        return ""
+    return target.name
+
+
+def array_bytes(samples: Any) -> bytes:
+    import array as _array  # noqa: PLC0415
+
+    return samples.tobytes() if hasattr(samples, "tobytes") else _array.array("h", samples).tobytes()
+
+
+def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any) -> dict[str, Any]:
+    """The audio compare of a console run against an emulator run (K13b): ``{"audio_state": ..., ...}``. The console clip is the
+    longest ``audio/audio-*.wav`` that run's ``n3ds_audio_capture`` left in its folder; the emulator's is the harness's audio out,
+    kept in the emulator run's folder. Both stay there (R7). Anything missing is "not compared" with the reason, never a pass."""
+    def skip(why: str) -> dict[str, Any]:
+        return {"audio_state": f"not compared: {why}"}
+
+    folder = root / hw_run / "audio"
+    clips = sorted((p for p in folder.glob(CONSOLE_CLIP_GLOB) if p.is_file() and not p.is_symlink()), key=lambda p: (p.stat().st_size, p.name)) if folder.is_dir() else []
+    if not clips:
+        return skip('the console run holds no audio clip (the recipe needs a step do = "audio" with input = "cable")')
+    if not isinstance(emu_clip, AudioClip):
+        return skip("the emulator captured no audio" if emu_clip is None else str(emu_clip)[:120])
+    try:
+        samples, rate = console_audio.read_wav(clips[-1], console_audio.MAX_CABLE_SECONDS)
+        compared = audiocmp.compare_audio(audiocmp.to_mono(samples), rate, audiocmp.to_mono(emu_clip.samples, emu_clip.channels), emu_clip.rate)
+    except (console_audio.AudioError, audiocmp.AudioCompareError, OSError) as exc:
+        return skip(f"{type(exc).__name__}: {str(exc)[:100]}")
+    saved = _save_emulator_clip(root / emu_run, emu_clip)
+    return {"audio_state": "compared", "audio_text": audiocmp.describe(compared), "audio_console_clip": clips[-1].name,
+            "audio_emulator_clip": saved, "audio_seconds": round(compared.seconds, 1), **audiocmp.as_data(compared)}
+
+
 def _count(differences: Mapping[str, Any]) -> int:
     return sum(len(v) for v in differences.values())
 
@@ -247,14 +300,20 @@ def build_emu_tools(
         return emu_host(os.environ if environ is None else environ)
 
     async def n3ds_emu_vs_hw(session: GateSession, recipe: str, inputs: dict[str, str] | None = None,
-                             emu_only: dict[str, str] | None = None) -> ToolResult:
+                             emu_only: dict[str, str] | None = None, audio: bool = False) -> ToolResult:
         """Run one recipe on the console and on the headless emulator, then compare the two runs. `inputs` go to both sides;
         `emu_only` (for example a plant: a deliberate change only the emulator side has) goes to the emulator side alone.
         The reply files K8's diff under three heads: differences (shots past the noise, step verdicts, tags), timing counters
         (listed, never judged: the emulator has no real clock), and steps the emulator cannot do (skipped, never passed;
         the emulator run then ends UNPROVEN). The emulator runs on the PC worker unless EMU_HOST=mac is set. It holds the
         Mac's heavy lock for the whole tool (REFUSED mac_busy while another heavy job holds it) and is REFUSED
-        emulator_unavailable where no harness is installed. Every emulator result is tagged EMULATOR."""
+        emulator_unavailable where no harness is installed. Every emulator result is tagged EMULATOR.
+        With audio=True the emulator keeps its audio out and the reply adds audio_offset_ms (positive: the console's sound is
+        later), audio_corr, audio_drift_ppm (not measured under 120 s; it mixes the console's DAC, the Mac's audio input and the
+        emulator's clocks, so it is timing, not judged on the emulator) and audio_level_diff_db (console minus emulator). The
+        console clip is the recipe's own audio step (input cable, up to 300 s); a coefficient under 0.5 is "audio differs"."""
+        if not isinstance(audio, bool):
+            return refused(Reason.BAD_ARGUMENT, "audio is true or false")
         if not isinstance(recipe, str) or not recipe or len(recipe) > MAX_TEXT:
             return refused(Reason.BAD_ARGUMENT, "recipe is the recipe's name")
         both = _clean_map(inputs, "inputs")
@@ -270,18 +329,18 @@ def build_emu_tools(
         try:
             other = await anyio.to_thread.run_sync(also_busy) if also_busy is not None else None  # S1: ps off the event loop
             with heavy_lock(directory(), "n3ds_emu_vs_hw", also_busy=lambda: other):
-                return await _both(session, recipe, both, emu, host)
+                return await _both(session, recipe, both, emu, host, audio)
         except Refused as exc:
             return refused(exc.reason, exc.text)
 
-    async def _both(session: GateSession, recipe: str, both: dict[str, str], emu: dict[str, str], host: str) -> ToolResult:
+    async def _both(session: GateSession, recipe: str, both: dict[str, str], emu: dict[str, str], host: str, audio: bool) -> ToolResult:
         planned = seams.resolve(recipe, both)
         if isinstance(planned, ToolResult):
             return planned
         if planned.recipe.max_run_s > RECIPE_RUN_MAX_S:  # S3: the tool's deadline holds two runs of at most RECIPE_RUN_MAX_S
             return refused(Reason.BAD_ARGUMENT, f"the recipe's max_run_s {planned.recipe.max_run_s:g} is over the {RECIPE_RUN_MAX_S:g} s this tool can run twice")
         # The emulator half is checked first: a missing harness is known before the console is touched.
-        args = {**both, **emu}
+        args = {**both, **emu, **({"audio": "1"} if audio else {})}
         try:
             probe = await anyio.to_thread.run_sync(harness_factory, host, recipe, args)  # a real boot takes minutes: not on the event loop
         except EmulatorUnavailable as exc:
@@ -291,13 +350,14 @@ def build_emu_tools(
             hardware = await seams.hardware(session, recipe, both)
             if hardware.cls is not ResultClass.OK:
                 return hardware  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
-            return await _emulator_half(planned, hardware, host, recipe, args, used)
+            return await _emulator_half(planned, hardware, host, recipe, args, used, audio)
         finally:
             with anyio.CancelScope(shield=True):
                 for left in used:  # the instance was never launched by the recipe, or the console half did not end OK
                     await anyio.to_thread.run_sync(left.close)
 
-    async def _emulator_half(planned: Plan, hardware: ToolResult, host: str, recipe: str, args: dict[str, str], used: list[Harness]) -> ToolResult:
+    async def _emulator_half(planned: Plan, hardware: ToolResult, host: str, recipe: str, args: dict[str, str], used: list[Harness],
+                             audio: bool = False) -> ToolResult:
         hw_run = str(hardware.data.get("run", ""))
         root = runs_root()
         stamp = int(clock() * 1000)
@@ -321,14 +381,34 @@ def build_emu_tools(
                 except Exception as exc:  # noqa: BLE001 - any read error is "not read" (S2): the library's errors are not RuntimeErrors
                     emu_ring.append(f"the emulator's ring was not read: {type(exc).__name__}: {str(exc)[:120]}")
 
+        emu_audio: list[Any] = []  # the emulator's clip or the text of why there is none, filled before the instance closes
+
+        def read_audio(harness: Harness | None) -> None:
+            emu_audio.clear()  # as the ring: the last call (the batch's second pass) is the answer
+            clip = getattr(harness, "audio_clip", None)
+            if harness is None:
+                emu_audio.append("the recipe closed the emulator before its audio could be read")
+            elif not callable(clip):
+                emu_audio.append("this emulator harness cannot capture audio")
+            else:
+                try:
+                    emu_audio.append(clip())
+                except Exception as exc:  # noqa: BLE001 - any error is "not read": the library's errors are not RuntimeErrors
+                    emu_audio.append(f"the emulator's audio was not read: {type(exc).__name__}: {str(exc)[:120]}")
+
+        def before_close(harness: Harness | None) -> None:
+            read_ring(harness)
+            if audio:
+                read_audio(harness)
+
         job = used[0] if used and isinstance(used[0], BatchHarness) else None  # the factory's PC job: two passes and one wrapper call
         if job is not None:
             where = ring_where() if ring_where is not None else None
             result = await run_emulator_batch(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
-                                              before_close=read_ring, prefetch=ring_prefetch(where) if where is not None else ())
+                                              before_close=before_close, prefetch=ring_prefetch(where) if where is not None else (), audio=audio)
         else:
             result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
-                                        before_close=read_ring)
+                                        before_close=before_close)
         shot_steps = hardware.data.get("shot_steps")
         shown_run, dropped_shots = hw_run, []
         align = f"align-{stamp}"
@@ -355,14 +435,21 @@ def build_emu_tools(
                 return failed(Reason.INTERNAL, "slot 0 differs on frames other than by the plant's constant: a real held-input mismatch", ring_compare=ring)
         if ring.get("state") == "compared":
             sorted_["differences"]["ring"] = ring_differences(ring)
+        audio_part: dict[str, Any] = {}
+        if audio:
+            audio_part = await anyio.to_thread.run_sync(audio_report, root, hw_run, name, emu_audio[0] if emu_audio else "the emulator run did not reach its end")
+            if audio_part.get("audio_differs"):
+                sorted_["differences"]["audio"] = [{"audio_corr": audio_part["audio_corr"], "weak_windows_s": audio_part.get("audio_weak_windows_s", "")}]
+            if audio_part.get("audio_drift_ppm") is not None:  # R9: a drift is timing, not judged on the emulator
+                sorted_["timing_not_judged"].append({"counter": "audio_drift_ppm", "value": audio_part["audio_drift_ppm"], "note": TIMING_NOTE})
         found = _count(sorted_["differences"])
         text = (
             f"{found} difference(s) between the console run {hw_run} and the emulator run {name}; "
             f"{len(sorted_['timing_not_judged'])} counter(s) not judged on the emulator; "
             f"{len(result.skipped)} step(s) skipped on the emulator (the emulator run is {result.verdict}); ring compare {ring['state']}"
-        )
+        ) + (f"; {audio_part.get('audio_text') or audio_part['audio_state']}" if audio else "")
         return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, emulator_reason=result.reason,
-                  emulator_host=(job.ran_host if job is not None and job.ran_host else host), tag=EMULATOR_TAG, ring_compare=ring, **sorted_)
+                  emulator_host=(job.ran_host if job is not None and job.ran_host else host), tag=EMULATOR_TAG, ring_compare=ring, **audio_part, **sorted_)
 
     return [ToolSpec("n3ds_emu_vs_hw", n3ds_emu_vs_hw, Kind.CONSOLE, n3ds_emu_vs_hw.__doc__ or "", ToolBudget(2 * RECIPE_RUN_MAX_S + 120.0, 0.0),  # two runs; lease 0: the console half checks its own lease at each step (K7-3)
                      read_only=False,

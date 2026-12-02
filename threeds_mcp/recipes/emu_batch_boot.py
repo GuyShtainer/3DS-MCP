@@ -7,6 +7,9 @@ owner ``3dsmcp``), and imports nothing of ``threeds_mcp`` (the PC has only libaz
 
     {"v": 1, "frames": N, "inputs": [[frame, "b", ["ZL", "ZR"]], [frame, "t", x, y], [frame, "u"]], "shots": [frame, ...]}
 
+With ``"audio": true`` the batch keeps its audio out and writes it as ``audio.wav`` (stereo 16-bit, in the job's folder; the caller pulls
+it); ``audio_rate`` and ``audio_frames`` join the result line (0 and 0 when nothing was captured).
+
 ``b`` sets the held pad buttons (the whole mask: an empty list releases), ``t`` touches, ``u`` lifts the stylus. One batch runs
 the whole timeline, the shots are taken at their frames, and the ``--read`` ranges are read once after the last frame. ONE JSON
 line comes out on stdout: ``{stopped_by, frames, frame_total, vblanks, wall_s, error, reads, read_errors, shots}``. ``shots`` maps a
@@ -64,14 +67,34 @@ def build_inputs(lib, rows):
     return out
 
 
+def write_audio(result, path="audio.wav"):
+    """The run's audio (stereo int16) as ``path`` (a pyjob's ``pull`` brings it back); returns ``(rate, stereo frames)``, ``(0, 0)`` and
+    no file when nothing was captured (after a guest exit the audio may be empty)."""
+    import array
+    import wave
+    data, rate = result.audio, int(result.audio_rate or 0)
+    if data is None or len(data) == 0 or rate <= 0:
+        return 0, 0
+    raw = bytes(data.tobytes()) if hasattr(data, "tobytes") else array.array("h", data).tobytes()
+    with wave.open(path, "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(raw)
+    return rate, len(raw) // 4
+
+
 def run_timeline(lib, emu, doc, wall, reads):
     """Run the batch on ``emu`` and return the result dict (without ``error``)."""
-    result = emu.run(doc["frames"], inputs=build_inputs(lib, doc.get("inputs", [])), shots=list(doc.get("shots", [])), wall_limit=wall)
+    extra = {"audio": True} if doc.get("audio") else {}  # only an audio timeline passes the keyword
+    result = emu.run(doc["frames"], inputs=build_inputs(lib, doc.get("inputs", [])), shots=list(doc.get("shots", [])), wall_limit=wall, **extra)
     out = {"stopped_by": result.stopped_by, "frames": result.frames, "frame_total": result.frame_total, "vblanks": result.vblanks,
            "wall_s": round(result.wall_s, 3), "reads": None, "read_errors": None, "shots": {}}
     for frame, shot in result.shots.items():
         with open(shot.top, "rb") as top, open(shot.bottom, "rb") as bottom:
             out["shots"][str(frame)] = {"top": base64.b64encode(top.read()).decode(), "bottom": base64.b64encode(bottom.read()).decode()}
+    if extra:
+        out["audio_rate"], out["audio_frames"] = write_audio(result)
     if reads:
         out["reads"], out["read_errors"] = [], []
         for addr, count in reads:
