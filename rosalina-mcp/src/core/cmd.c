@@ -6,12 +6,13 @@
 
 #include <string.h>
 
+#include "cmd_app.h"
 #include "cmd_fs.h"
 #include "cmd_title.h"
 #include "plat.h"
 
 /* M7-1: only a build with titles has a command that writes its own journal lines; the other builds keep their code as it was */
-#ifdef MCP_TITLES
+#if defined(MCP_TITLES) || defined(MCP_LAUNCH)
 #define NOT_DEFER(p) (!(p)->defer)
 #else
 #define NOT_DEFER(p) 1
@@ -31,6 +32,7 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->link_start_ms = link_start_ms;
     c->perm_bits = 0xFFu; /* not read until the glue has read mcp.ini (STATUS byte 108) */
     c->delete_setting = 0xFFu;
+    c->launch_setting = 0xFFu;
     c->auto_worker = 1;
     c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT; /* PROTOCOL 7: bits 2 and 11, code that is always here */
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
@@ -58,6 +60,9 @@ const char *cmd_name(uint8_t type)
     default:
         if (cmd_title_is_type(type)) {
             return cmd_title_name(type);
+        }
+        if (cmd_app_is_type(type)) {
+            return cmd_app_name(type);
         }
         return cmd_fs_name(type);
     }
@@ -110,6 +115,9 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload)
         }
         if (cmd_title_is_type((uint8_t)h->type)) {
             return cmd_title_dispatch(s, h, payload); /* M7-1: titles (cmd_title.c) */
+        }
+        if (cmd_app_is_type((uint8_t)h->type)) {
+            return cmd_app_dispatch(s, h, payload); /* LF-1: APP_LAUNCH, APP_CLOSE (cmd_app.c) */
         }
         return (session_err(s, MCP_E_UNSUPPORTED, h->type) != 0) ? 1 : 0;
     }
@@ -235,6 +243,11 @@ static int accept_common(Session *s, const ProtoHeader *h, const uint8_t *payloa
 #ifdef MCP_TITLES
             p->defer = cmd_title_defer_type((uint8_t)h->type) ? 1u : 0u;
 #endif
+#ifdef MCP_LAUNCH
+            if (cmd_app_is_type((uint8_t)h->type)) {
+                p->defer = 1u; /* LF-1: cmd_app.c writes begin, arm, launch, terminate and done itself */
+            }
+#endif
             if (has_op) {
                 memcpy(p->op_id, payload, 16u);
             }
@@ -292,6 +305,7 @@ void cmd_session_gone(Session *s)
         }
     }
     plat_unlock();
+    cmd_app_session_gone(s->cmd, s->serial); /* LF-1: a staged app request of this connection is freed */
     cmd_title_session_gone(s->cmd, s->serial); /* M7-1: an install of this connection is dropped, the result buffer freed */
     cmd_fs_session_gone(s->cmd, s->serial); /* M6a: a transfer of this connection is dropped, a staged request freed */
     s->serial = 0u;
@@ -479,6 +493,7 @@ static void release_c(CmdCtx *c, CmdPend *p)
 {
     cmd_fs_req_free(c, p); /* M6a: the staged request of a file command, if this entry had one */
     cmd_title_req_free(c, p);
+    cmd_app_req_free(c, p);
     plat_lock();
     memset(p, 0, sizeof *p);
     plat_unlock();
@@ -546,6 +561,7 @@ static void finish(CmdCtx *c, CmdPend *p)
     }
     cmd_fs_req_free(c, p);
     cmd_title_req_free(c, p);
+    cmd_app_req_free(c, p);
     to_reply(c, p);
     mark_card(c);
 }
@@ -568,6 +584,9 @@ static int exec(CmdCtx *c, CmdPend *p)
         if (cmd_title_is_type(p->type)) {
             return cmd_exec_title(c, p);
         }
+        if (cmd_app_is_type(p->type)) {
+            return cmd_exec_app(c, p);
+        }
         return cmd_exec_sys(c, p);
     }
 }
@@ -586,6 +605,7 @@ static void start(CmdCtx *c, CmdPend *p)
     if (rc != JOURNAL_OK) {
         cmd_fs_req_free(c, p); /* M6a: while the entry still carries its order (the early error path may clear it) */
         cmd_title_req_free(c, p);
+        cmd_app_req_free(c, p);
     }
     plat_lock();
     orphan = (p->owner == 0u);
@@ -674,6 +694,7 @@ int cmd_worker_step(CmdCtx *c)
 #ifdef MCP_RADIO
     cmd_radio_tick(c);
 #endif
+    cmd_app_tick(c); /* LF-1: the deadline of a caught context nobody took */
     p = pick(c, PEND_POST, PEND_POST);
     if (p != NULL) {
         run_post(c, p);

@@ -289,4 +289,44 @@ int plat_radio_state(PlatRadioState *st); /* PLAT_OK */
 void plat_radio_page_on(void);
 #endif
 
+/* ---- LF-1: launching and closing an SD application (LAUNCH-FIX-PLAN 4.1 to 4.3; MCP_LAUNCH) ------------------------------
+ * Only the worker (mcp_work) calls any of it, never mcp_net, and never while holding plat_lock: a wait runs for seconds.
+ * Return convention as for plat_am_*: 0 = done, a small PLAT_E_* (below) or PLAT_E_BUSY, or a raw result code of the service
+ * (always below -0x10000000), which the core reports as NS with the code as its detail. */
+#ifdef MCP_LAUNCH
+#define PLAT_E_APP_ARMED (-20)  /* a next-application context is already armed or caught (the menu's, or an earlier frame's) */
+#define PLAT_E_APP_NOCTX (-21)  /* no free debugger context, or one already holds the port BASE+3 */
+#define PLAT_E_APP_NODBG (-22)  /* the debugger is off */
+
+typedef struct {
+    uint8_t outcome;   /* PLAT_APP_SEEN, PLAT_APP_NOLAUNCH or PLAT_APP_UNCAUGHT */
+    uint8_t caught;    /* 1: the new process stopped in the armed context (a catch) */
+    uint32_t pid;
+    uint32_t pm_flags; /* the launch flags PM reports for it (PMDBG_GetCurrentAppInfo): diagnostic */
+    uint64_t title_id; /* the title of the process that was seen; 0 when none */
+    uint16_t waited_ms;
+} PlatAppSeen;
+#define PLAT_APP_SEEN 1u     /* catch: a process attached to the context. no catch: the running title became the one asked for */
+#define PLAT_APP_NOLAUNCH 2u /* nothing launched within wait_ms */
+#define PLAT_APP_UNCAUGHT 3u /* catch only: the asked-for title runs but never attached to the context */
+
+int plat_app_available(void);     /* 1 when ns:s can be opened at link start (capability bit 15), else 0; never blocks */
+int plat_app_debugger_on(void);   /* 1 when the debugger is on (gdbServer.referenceCount != 0) */
+/* Arms the next-application context exactly as the menu does, with the extra pre-check for a live BASE+3 context.
+ * PLAT_OK, PLAT_E_APP_ARMED, PLAT_E_APP_NOCTX, PLAT_E_APP_NODBG. */
+int plat_app_arm(void);
+/* NS LaunchApplication of an SD title with the given launch flags word. Without waiting for the port: PLAT_E_BUSY when ns:s is
+ * full (0xD0401834). *ns gets the NS result code (0 on success). */
+int plat_app_launch_ns(uint64_t tid, uint8_t media, uint32_t flags, int32_t *ns);
+/* Waits up to wait_ms (no plat_lock held) for the launch. PLAT_OK with *out filled, or a negative PLAT_E_*. */
+int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out);
+void plat_app_release(void); /* lets the caught application run uncaught (detach, continue) and frees its context */
+void plat_app_disarm(void);  /* drops an armed, not yet attached context; no-op when none is armed */
+int plat_app_taken(void);    /* 1 when a client took the caught context (a debugger connection is on BASE+3) */
+/* Ends the running application tid by NS TerminateProcess, then PM as the fallback, then polls up to 5 s for it to be gone.
+ * *ns and *pm are the two results (0 when not called), *gone_ms the time until it was gone. PLAT_OK = gone, PLAT_E_IO = still
+ * there at the end of the poll, PLAT_E_BUSY = ns:s port full. */
+int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms);
+#endif
+
 #endif

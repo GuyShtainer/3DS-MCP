@@ -152,6 +152,9 @@ int cmd_title_is_type(uint8_t type);
 int cmd_title_defer_type(uint8_t type); /* the S commands whose journal lines this file writes */
 const char *cmd_title_name(uint8_t type);
 int cmd_title_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
+/* LF-1 (cmd_app.c): the protect list and the owned list by id alone, no AM call and no version or size (the launch is no install). */
+int cmd_title_is_protected(const struct CmdCtx *c, uint64_t tid);
+int cmd_title_owned_id(const struct CmdCtx *c, uint64_t tid);
 int cmd_title_busy(const struct CmdCtx *c); /* a title transfer is in flight (cmd_fs refuses its own begin then) */
 
 /* mcp_net: DATA. Same contract as cmd_fs_data; CMD_FS_E_* codes. */
