@@ -31,6 +31,7 @@ import anyio
 from threeds_mcp.config import state_dir
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
+from threeds_mcp.screens.consent import ROOM_MIC_FLAG, flag_yes
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unknown, failed, ok, refused
@@ -41,7 +42,6 @@ MAX_SECONDS = 30.0  # the room microphone's cap
 MAX_CABLE_SECONDS = 300.0  # the cable input's cap (K13b: a drift clip needs 120 s or more; about 9.6 MB at 16 kHz mono)
 SAMPLE_RATE = 16000  # mono, 16-bit: enough for tone, level, click and gap checks, and cheap to read in pure Python
 ENV_AUDIO_DEVICE = "THREEDS_MCP_AUDIO_DEVICE"
-ROOM_MIC_FLAG = "room-mic-yes"
 BUDGET_FOLDER = "budget"
 AUDIO_LOCK = "audio.lock"
 STREAM_LOCKS = ("stream-1.lock", "stream-2.lock")
@@ -187,12 +187,7 @@ def capture_command(name: str, seconds: float, out: Path) -> list[str]:
 def room_mic_yes(directory: Path | None = None, run_name: str | None = None) -> bool:
     """True while the flag file the guard's confirm writes names the open run (its folder's base name): a flag left from
     another run, or with no run open, is no yes."""
-    path = (directory or state_dir()) / ROOM_MIC_FLAG
-    try:
-        body = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    return run_name is not None and body == run_name
+    return flag_yes(directory, ROOM_MIC_FLAG, run_name)
 
 
 def clear_room_mic_yes(directory: Path | None = None) -> bool:

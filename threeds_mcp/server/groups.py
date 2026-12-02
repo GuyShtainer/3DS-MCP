@@ -76,6 +76,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "errf_check",  # K2
                 "catch_attach",  # K1
                 "audio_capture",  # K14
+                "sitting_consent",  # K15
                 "regs", "threads", "backtrace", "memmap", "var",  # K6-1
                 "break", "watchpoint", "continue", "step_over_break",  # K6-2
                 "wait_for_global",  # K22
