@@ -105,6 +105,9 @@ class FakeConsole(FakeExec):
             else:
                 body = b""
             return ok("read", saved_to=self._save(body))
+        if tool == "n3ds_var":
+            self.peeked.append(args["name"])
+            return ok(f"{args['name']} = {self.frame}", size=4, how="read by interrupt", value=self.frame)
         if tool == "n3ds_catch_log":
             return ok("no stops", lines=3)
         if tool == "n3ds_errf_check":
@@ -307,6 +310,15 @@ async def test_catch_fails_when_the_crash_check_finds_a_stop(tmp_path, real):
     assert await _drive(run) == "FAIL"
     rec = _record(run, "s7")
     assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and "the app stopped" in rec.text
+
+
+async def test_catch_fails_when_the_caught_g_frame_is_zero(tmp_path, real):
+    ex = FakeConsole(tmp_path)
+    ex.results["n3ds_var"] = ok("g_frame = 0", size=4, how="read by interrupt", value=0)
+    run = _runner("catch", real, tmp_path, ex)
+    assert await _drive(run) == "FAIL"
+    rec = next(r for r in run.records if r.do == "var")
+    assert (rec.cls, rec.reason) == (ResultClass.FAILED, Reason.EXPECT_FAILED) and rec.data["check"]["ok"] is False
 
 
 # ---- human ---------------------------------------------------------------------------------------------------------------

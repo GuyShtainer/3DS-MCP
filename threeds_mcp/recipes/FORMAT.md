@@ -52,6 +52,9 @@ are `RECIPE_INVALID` with their own words, and no step name matches the online p
   `override_clear` there. A finally `catch_end` takes no `kill_if_stopped` key.
 - `break`, `watchpoint` with `on = true`, and a main `catch_end` with `kill_if_stopped = true` need the flag
   `gdb_kill`: with it off the plan answers `FLAG_OFF`.
+- A `var` step's `check` (`{op, value}`, no `advances`) is evaluated like `expect_memory`'s, on the integer `value` that
+  `n3ds_var` returns for a 1, 2, 4 or 8 byte read. A false check is FAILED `EXPECT_FAILED`; a read with no integer
+  `value` (a longer variable) is FAILED too, never a pass.
 - `crash_check` needs no catch: the runner picks the catch log or the error-screen check by the catch's state.
 
 ## Evidence key

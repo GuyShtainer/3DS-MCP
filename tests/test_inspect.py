@@ -29,6 +29,7 @@ async def test_var_reads_by_interrupt_flag_off(isolated_env, tmp_path) -> None:
         await caught(rig, specs)
         result = await specs["n3ds_var"](None, "g_counter")
         assert "1234" in result.text and "read by interrupt" in result.text
+        assert result.data["value"] == 1234  # the recipe runner's var check reads this
         assert rig.g.stub.count("interrupt") == 1
         check_no_raw_bytes(result.text)
 
@@ -51,7 +52,7 @@ async def test_var_size_comes_from_symbol_and_saves_hex(isolated_env, tmp_path) 
         specs = kit_tools(rig, make_source(tmp_path))
         await caught(rig, specs)
         result = await specs["n3ds_var"](None, "g_big")
-        assert "16 bytes saved" in result.text
+        assert "16 bytes saved" in result.text and "value" not in result.data  # no number for a 16-byte read
         saved = list((tmp_path / "run" / "catch").glob("var-g_big.hex"))
         assert saved and saved[0].read_text().strip() == bytes(range(16)).hex()
         rig.g.stub.memory[G_BSS] = (5).to_bytes(4, "little")
