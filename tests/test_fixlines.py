@@ -185,3 +185,11 @@ def test_refused_and_failed_append_the_fix_line(monkeypatch):
     assert refused(Reason.NOT_BUILT, "t").cls is ResultClass.REFUSED
 
 
+
+
+def test_the_display_absent_fix_line_names_the_calibration_file_the_guard_and_a_restart():
+    from threeds_mcp.server.fixlines import FIX_LINES
+    from threeds_mcp.server.results import Reason
+
+    text = FIX_LINES[Reason.DISPLAY_ABSENT][0]
+    assert "set stimuli_display in the calibration file, accept it at the guard, then restart" in text

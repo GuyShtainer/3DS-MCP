@@ -101,6 +101,9 @@ def _windows(plan: Plan) -> list[dict[str, Any]]:
             for p in plan.steps if any(c.tool == "n3ds_quiet" for c in p.calls)]  # fmt: skip
 
 
+STIMULI_NOTE = "call n3ds_sitting_consent what=stimuli after n3ds_recipe_start"  # a picture or sound step is refused without Guy's yes
+
+
 def _plan_data(plan: Plan, loaded: LoadedRecipe) -> dict[str, Any]:
     return {
         "recipe": f"{loaded.app}/{loaded.name}", "title": loaded.recipe.title, "revision": loaded.recipe.revision, "source": loaded.source,
@@ -156,7 +159,12 @@ def build_recipe_tools(services: Callable[[], RecipeServices]) -> list[ToolSpec]
             plan = plan_of(svc, loaded, inputs)
         except Refused as exc:
             return refused(exc.reason, exc.text)
-        return ok(f"{loaded.app}/{loaded.name} plans: {len(plan.steps)} step(s), lease {_minutes(plan.lease_required_s)} min", **_plan_data(plan, loaded))
+        data = _plan_data(plan, loaded)
+        text = f"{loaded.app}/{loaded.name} plans: {len(plan.steps)} step(s), lease {_minutes(plan.lease_required_s)} min"
+        if {"n3ds_show_picture", "n3ds_play_sound"} & set(plan.tools_called):
+            text += "\n" + STIMULI_NOTE
+            data["notes"] = [*data["notes"], STIMULI_NOTE]
+        return ok(text, **data)
 
     # ---------------------------------------------------------------------------------------------- start
     async def n3ds_recipe_start(session: GateSession, recipe: str, inputs: dict[str, str] | None = None, console: str | None = None) -> ToolResult:

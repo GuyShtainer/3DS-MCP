@@ -36,6 +36,21 @@ async def test_check_reports_the_plan_the_tools_and_the_lease(rig):
     assert out.data["groups_needed"] == plan.groups_needed and out.data["revision"] == rig.loaded.recipe.revision
 
 
+@pytest.mark.parametrize("tool", ["n3ds_show_picture", "n3ds_play_sound"])
+async def test_check_says_to_ask_for_the_stimuli_yes_when_a_picture_or_sound_step_is_planned(rig, monkeypatch, tool):
+    import dataclasses
+
+    from threeds_mcp.recipes import tools as tools_mod
+
+    plain = await rig.tool("n3ds_recipe_check")("testapp/mini")
+    assert "n3ds_sitting_consent" not in plain.text
+    real = tools_mod.plan_of
+    monkeypatch.setattr(tools_mod, "plan_of", lambda *a, **k: dataclasses.replace(real(*a, **k), tools_called=(tool,)))
+    out = await rig.tool("n3ds_recipe_check")("testapp/mini")
+    line = "call n3ds_sitting_consent what=stimuli after n3ds_recipe_start"
+    assert out.cls is ResultClass.OK and line in out.text and line in out.data["notes"]
+
+
 async def test_check_sends_nothing_and_opens_no_run(rig):
     await rig.tool("n3ds_recipe_check")("testapp/mini")
     assert rig.store.started == [] and rig.lock.taken == 0 and rig.observers == [] and rig.guard.asked == []
