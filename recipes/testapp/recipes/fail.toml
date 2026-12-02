@@ -7,6 +7,9 @@ title_id = "000400000F3DE700"
 # The evidence key is X (main-loop ruling, K7-4): no shot macro, menu path, recovery path or menu
 # combo rule presses it (Y can be part of the Rosalina combo, START is the app's exit chord). See FORMAT.md, "Evidence key".
 
+# No wait_change after the press (K7-4 C3 S1): the only drawn change is the bottom-screen count for X (0/0 to 1/1), and the
+# press has landed before the step takes its first look, so it would see no change. The probe-free evidence is the X count below.
+
 [build]
 expect = "any"
 
@@ -36,12 +39,6 @@ check = { op = "advances", gap_ms = 500 }
 [[step]]
 do = "press"
 buttons = ["X"]
-[[step]]
-do = "wait_change"
-region = [0, 0, 400, 40]
-settle = true
-image = "region"
-scale = 2
 [[step]]
 do = "build"
 [[step]]
