@@ -94,6 +94,7 @@ EXTRA = {
     "override_clear": ('do = "override_clear"', ""),
     "audio": ('do = "audio"\nseconds = 5', ""),
     "soak_summary": ('do = "soak_summary"', ""),
+    "wait_global": ('do = "catch"\n[[step]]\ndo = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 10', '[[finally]]\ndo = "catch_end"\n'),
 }
 
 

@@ -10,7 +10,7 @@ from threeds_mcp.server.spec import Kind, ToolSpec
 pytestmark = pytest.mark.anyio
 
 INERT_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_run_start", "n3ds_run_end", "n3ds_neutral", "n3ds_stop"}
-CALIBRATED_TOOLS = INERT_TOOLS | {"n3ds_release", "n3ds_run_diff"}
+CALIBRATED_TOOLS = INERT_TOOLS | {"n3ds_release", "n3ds_run_diff", "n3ds_soak_summary"}
 
 
 async def listed(h):
