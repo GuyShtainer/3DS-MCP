@@ -393,6 +393,15 @@ class CatchSession:
         if self._touch is not None:
             self._touch()
 
+    def touch(self) -> bool:
+        """Mark the session used without sending a packet (K23, rev2 B1): a soak recipe's pass calls it, so the idle end
+        (``idle_check``) does not take a catch that is live but quiet. Also feeds the machine lock's touch. An ended session
+        is left as it is and a session that is not running never revives: True only when the session was live and running."""
+        if self.ended is not None or self.state != "running":
+            return False
+        self._mark_used()
+        return True
+
     # -- the reader -------------------------------------------------------------------------------------------------------
     async def _reader(self) -> None:
         """The only reader of the socket. Cancellation passes; every other error is the session's loss, never the server's."""
