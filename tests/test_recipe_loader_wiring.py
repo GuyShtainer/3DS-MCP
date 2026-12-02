@@ -34,12 +34,17 @@ def test_the_flag_off_loader_refuses_a_log_read_the_flag_on_loader_loads(isolate
     assert recipe_loader(calibration(True)).find("testapp", "held").recipe.name == "held"
 
 
+def _status(loader, name: str) -> str:
+    """The listing status of the state-folder recipe ``name`` (the repo's shipped recipes sit in the same listing)."""
+    return next(entry.status for entry in loader.listing() if entry.name == name and entry.source == "state")
+
+
 def test_a_calibration_that_changed_after_the_wiring_is_read_as_it_is_now(isolated_env):
     put(HELD)
     live = types.SimpleNamespace(on=False, flag=lambda name: live.on)
-    assert recipe_loader(live).listing()[0].status == "invalid"
+    assert _status(recipe_loader(live), "held") == "invalid"
     live.on = True
-    assert recipe_loader(live).listing()[0].status == "ok"
+    assert _status(recipe_loader(live), "held") == "ok"
 
 
 def test_log_read_running_is_a_calibration_flag_and_turns_on_with_a_cleared_stamp(isolated_env):
