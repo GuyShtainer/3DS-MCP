@@ -236,7 +236,8 @@ def test_held_terminal_escapes_in_name_question_tool_and_reasons_never_reach_the
     request = rig.engine.request_confirm(4711, EVIL, EVIL, 60.0)
     assert request is not None
     screen = format_screen(rig.engine, KeyHandler(rig.engine))
-    assert screen.count("\x1b") == 2  # only the frame's own clear + home
+    own = screen.replace("\x1b[H", "").replace("\x1b[K", "").replace("\x1b[J", "")
+    assert "\x1b" not in own  # only the frame's own home, erase-line and erase-below
     assert "\x9b" not in screen and "\x07" not in screen and "\u202e" not in screen
 
 
