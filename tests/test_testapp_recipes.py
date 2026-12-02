@@ -1,4 +1,4 @@
-"""K7-4 Part B: the test app's seven shipped recipes (``recipes/testapp/recipes/*.toml``).
+"""K7-4 Part B: the test app's shipped recipes (seven there, the soak recipe added by K23) (``recipes/testapp/recipes/*.toml``).
 
 Each one loads through the real ``RecipeLoader``, plans against the real wired specs and the shipped ``app.toml`` facade,
 and passes R14 (f) of the public check. The rules the brief names each have their own test below."""
@@ -22,7 +22,7 @@ from threeds_mcp.server.groups import Group
 
 ROOT = Path(__file__).resolve().parent.parent
 FOLDER = RECIPES / "testapp" / "recipes"
-NAMES = ("look", "smoke", "perf", "fail", "probe", "catch", "human")
+NAMES = ("look", "smoke", "perf", "fail", "probe", "catch", "human", "soak")
 GROUP = {"human": Group.DEFAULT}  # every other recipe plans under ``all`` (PLAN section 11)
 EVIDENCE = "X"
 FORMAT_MD = ROOT / "threeds_mcp" / "recipes" / "FORMAT.md"
@@ -61,7 +61,7 @@ def _data(name):
     return tomllib.loads((FOLDER / f"{name}.toml").read_text())
 
 
-def test_the_folder_holds_exactly_the_seven_recipes():
+def test_the_folder_holds_exactly_the_shipped_recipes():
     assert sorted(p.stem for p in FOLDER.glob("*.toml")) == sorted(NAMES)
 
 
@@ -147,7 +147,7 @@ FORBIDDEN_KEYS = {"drops_link", "diff", "console"}
 @pytest.mark.parametrize("name", NAMES)
 def test_no_recipe_uses_a_forbidden_kind_or_key(name):
     data = _data(name)
-    steps = [*data.get("step", []), *data.get("finally", [])]
+    steps = [*data.get("step", []), *data.get("finally", []), *[s for block in data.get("repeat", []) for s in block.get("step", [])]]  # N8: the repeat body too
     assert not FORBIDDEN_DO & {s["do"] for s in steps}
     assert not FORBIDDEN_KEYS & {k for k, _ in _walk(data)}
     assert data["title_id"] == TESTAPP_TITLE_ID
@@ -161,7 +161,7 @@ def test_a_recipe_with_a_build_rule_never_notes_it_can_only_end_unproven(name, t
     notes = " ".join(got.notes)
     if expect != "none":
         assert "can only end UNPROVEN" not in notes, (name, notes)
-    assert (expect == "none") == (name in ("catch", "human")), (name, expect)
+    assert (expect == "none") == (name in ("catch", "human", "soak")), (name, expect)
 
 
 def test_the_evidence_key_is_x_everywhere_and_never_y():
@@ -222,3 +222,34 @@ def test_r14_f_refuses_the_catch_recipe_under_a_title_id_that_is_not_own(tmp_pat
     done = _r14(tmp_path, [("recipes/testapp/app.toml", RECIPES / "testapp" / "app.toml"),
                            ("recipes/testapp/recipes/catch.toml", copy)])
     assert done.returncode == 1 and "recipes/testapp/recipes/catch.toml" in done.stdout, done.stdout + done.stderr
+
+
+# ---- K23: the soak recipe, priced with the REAL tools (review S1, ruling 4) -------------------------------------------
+def _plan_text(text, specs):
+    from threeds_mcp.recipes.schema import parse_recipe  # noqa: PLC0415
+
+    flags = _flags(specs)
+    recipe = parse_recipe("soak", text.encode(), log_read_running=flags("log_read_running"))
+    return plan(recipe, shipped_manifest(), specs, shown(specs, Group.ALL), sdk_validator(), flags, {}, parameters=tool_parameters)
+
+
+def test_the_soak_recipe_is_priced_by_the_real_probe_hang_and_preflight_budgets(tmp_path, real):
+    """No fake budgets: pass 0 (probe, hang and preflight) costs 202.5 s and the others (probe and hang) 163 s, both over every_s = 60, so
+    each pass "may be late"; every call fits the 600 s cap and the lease fits ``LEASE_MAX_MINUTES``. These figures move with the real tools."""
+    got = _plan("soak", real, tmp_path)
+    rep = got.repeat
+    assert rep is not None and (rep.times, rep.every_s) == (5, 60)
+    assert rep.pass_worst_s == pytest.approx((202.5, 163.0, 163.0, 163.0, 163.0))
+    assert rep.late_risk == (0, 1, 2, 3, 4) and any("may be late" in n for n in got.notes)
+    assert all(rep.every_s + w + got.finally_budget_s <= 600 for w in rep.pass_worst_s)
+    assert got.lease_required_s == pytest.approx(1363.5) and got.lease_required_s <= 120 * 60
+    assert {"n3ds_probe_counters", "n3ds_hang_check", "n3ds_preflight", "n3ds_soak_summary"} <= set(got.tools_called)
+
+
+def test_the_hp2_1_shape_at_default_calibration_is_not_plannable_with_the_real_tools(tmp_path, real):
+    """Review S1: 40 passes of 90 s with a shot and the battery every fifth is RECIPE_INVALID before calibration (a pass call over 600 s)."""
+    text = (FOLDER / "soak.toml").read_text().replace("times = 5", "times = 40").replace("every_s = 60", "every_s = 90")
+    text = text.replace('[[repeat.step]]\ndo = "preflight"', '[[repeat.step]]\ndo = "screenshot"\nevery = 5\n[[repeat.step]]\ndo = "preflight"')
+    with pytest.raises(RecipeError) as info:
+        _plan_text(text, real)
+    assert info.value.code == "invalid" and "a call holds 600 s" in str(info.value)

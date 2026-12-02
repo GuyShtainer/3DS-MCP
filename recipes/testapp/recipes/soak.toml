@@ -1,0 +1,42 @@
+format = 1
+needs = ["repeat"]
+name = "soak"
+revision = 1
+title = "A short soak: probe and hang check every pass, the battery every fifth"
+app = "testapp"
+title_id = "000400000F3DE700"
+# max_run_s is above the 3600 default: a soak is one long run (rule 6 stops an older one).
+max_run_s = 3600
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "catch"
+[[step]]
+do = "context"
+name = "test_app"
+
+[[repeat]]
+times = 5
+every_s = 60
+
+[[repeat.step]]
+do = "expect_probe"
+what = "counters"
+[[repeat.step]]
+do = "hang"
+seconds = 5
+source = "probe"
+[[repeat.step]]
+do = "preflight"
+every = 5
+
+[[finally]]
+do = "soak_summary"
+[[finally]]
+do = "catch_end"
+[[finally]]
+do = "close"
