@@ -119,6 +119,7 @@ PARAM_SPECS: dict[str, ParamSpec] = {
         # That is the plan's intended cautious default (PLAN 5), not a bug.
         _p("probe_frame_max_s", 60, 10, 120, "PM5"),
         _p("probe_hush_max_s", 600, 1, 600, "none (a bound)", integer=True),  # a forgotten hush ends by itself in 10 min
+        _p("stimuli_display", 0, 0, 8, "none (the Mac display for n3ds_show_picture: 1 to 8, 0 = none configured)", integer=True),  # K15
     )
 }
 

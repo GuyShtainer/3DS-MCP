@@ -28,7 +28,7 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", 
               "n3ds_3dsx_run", "n3ds_reset_to"}  # n3ds_reset_to is covered with fakes in tests/test_reset_to.py; n3ds_3dsx_run is covered end to end with fakes in tests/test_3dsx_run_tool.py; need a paired fork; n3ds_reboot is covered in tests/link/test_routing.py, the four M9 tools in tests/link/test_extras.py, n3ds_wireless_off in tests/link/test_wireless_off.py
 # the four recipe tools are called end to end over stdio in tests/test_recipe_tools_stdio.py (they need a recipe file and a manifest)
 RECIPE_TOOLS = {"n3ds_recipe_check", "n3ds_recipe_start", "n3ds_recipe_next", "n3ds_recipe_end"}
-LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent"}  # not gated: no transcript line
+LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound"}  # not gated: no transcript line
 
 
 async def accept_testapp(rig, name: str = "testapp") -> None:
@@ -184,6 +184,10 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED bad_argument"), text
         text = await rig.call("n3ds_sitting_consent", what="stimuli")  # K15: a LOCAL tool; no run is open, so it refuses before any guard confirm
         assert text.startswith("REFUSED bad_argument") and "n3ds_run_start" in text, text
+        text = await rig.call("n3ds_show_picture", qr_text="hello")  # K15: no run is open, so no mark: refused before any player
+        assert text.startswith("REFUSED bad_argument") and "second screen" in text, text
+        text = await rig.call("n3ds_play_sound", tone_hz=440)  # K15: the same refusal, before any tone is written or played
+        assert text.startswith("REFUSED bad_argument") and "second screen" in text, text
         text = await rig.call("n3ds_record_video", record="record-none")  # K24: no such record, so no ffmpeg
         assert text.startswith("REFUSED path_policy"), text
         listed = {tool.name for tool in (await rig.session.list_tools()).tools}

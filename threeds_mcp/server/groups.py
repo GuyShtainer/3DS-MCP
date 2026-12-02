@@ -77,6 +77,7 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "catch_attach",  # K1
                 "audio_capture",  # K14
                 "sitting_consent",  # K15
+                "show_picture", "play_sound",  # K15
                 "regs", "threads", "backtrace", "memmap", "var",  # K6-1
                 "break", "watchpoint", "continue", "step_over_break",  # K6-2
                 "wait_for_global",  # K22

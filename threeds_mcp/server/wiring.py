@@ -80,6 +80,7 @@ from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
 from threeds_mcp.screens.audio import build_audio_tools
 from threeds_mcp.screens.consent import build_consent_tools
+from threeds_mcp.screens.stimuli import build_stimuli_tools
 from threeds_mcp.screens.streamtools import build_stream_specs
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFacade
@@ -393,6 +394,7 @@ def build_wiring(
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console),  # K14: no production ndsp reader yet (dry_reader=None)
         *build_consent_tools(console),  # K15
+        *build_stimuli_tools(console),  # K15
         *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
