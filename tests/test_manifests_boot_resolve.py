@@ -141,3 +141,15 @@ def test_a_declared_break_function_must_be_a_func_in_text_of_the_trusted_elf() -
     for bad in (dataclasses.replace(func, kind="object"), dataclasses.replace(func, section=".data")):  # data, or a function outside .text
         elf = dataclasses.replace(ELF, symbols={**ELF.symbols, "mcp_break_target": bad})
         assert resolve(model, boot, elf).mismatches, bad
+
+
+def test_an_ambiguous_break_function_is_a_mismatch_line() -> None:  # N2: the ``name in trusted.ambiguous`` branch
+    import dataclasses
+
+    from threeds_mcp.manifests.elf import ElfSymbol
+
+    model = parse_manifest("myapp", MANIFEST + '[break_at]\nnames = ["mcp_break_target"]\n')
+    func = ElfSymbol("mcp_break_target", 0x100100, 8, "func", ".text", 3)
+    elf = dataclasses.replace(ELF, symbols={**ELF.symbols, "mcp_break_target": func}, ambiguous=ELF.ambiguous | {"mcp_break_target"})
+    result = resolve(model, boot_text("bid-A", g_frame=0x121000), elf)
+    assert result.mismatches == ("break function mcp_break_target: not a FUNC symbol in .text of the ELF",)
