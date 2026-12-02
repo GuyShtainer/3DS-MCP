@@ -387,37 +387,47 @@ class Runner:
     async def _main_segment(self, parent: GateSession, new: list[StepRecord]) -> None:
         rep = self.plan.repeat
         k = rep.pass_of(self.cursor) if rep is not None else None
-        late = False
-        if rep is not None and k is not None:
-            late = await self._pass_wait(rep, k)  # K23: the call for pass k sleeps to its mark first
+        wait, late = self._pass_timing(rep, k) if rep is not None and k is not None else (0.0, False)
         items = self.plan.segment_steps(self.cursor)
         reserve = self.plan.finally_budget_s
         need = sum(p.budget_s for p in items) + reserve + RECIPE_BOUNDARY_MARGIN_S
         status = await parent.recheck(reserve + FINALLY_LEASE_MARGIN_S)  # raises Refused when not even the finally fits
         lease = status.lease_s if status.lease_s is not None else 0.0
-        if lease < need:
-            first = items[0]
-            text = f"the lease has {lease:.0f} s, the step needs {need:.0f} s; the finally ran alone"
-            self._record(new, StepRecord(first.step.index, first.step.id, first.step.do, False, ResultClass.REFUSED, Reason.LEASE_SHORT, text))
-            self.stop = Stop(4, text, "UNPROVEN", Reason.LEASE_SHORT)
+        if lease < need + wait:  # K23 S4: the lease is read before the sleep, so a short one stops here and the finally runs in this call
+            self._lease_short(new, items, lease, need + wait, k)
             return
+        if wait > 0:
+            await self._sleep(wait)  # K23: the call for pass k sleeps to its mark first
+            await self._boundary(parent, new)  # the taint, the digest and max_run_s are read again after the sleep
+            if self.stop is not None:
+                return
+            status = await parent.recheck(reserve + FINALLY_LEASE_MARGIN_S)
+            lease = status.lease_s if status.lease_s is not None else 0.0
+            if lease < need:
+                self._lease_short(new, items, lease, need, k)
+                return
         self.cursor += 1
         if k is not None:
             await self._run_pass(parent, items, new, k, late)
             return
         await self._run_window(parent, items, new)
 
-    async def _pass_wait(self, rep: Any, k: int) -> bool:
-        """K23 (A6): sleep to pass ``k``'s mark (``start + k * every_s``, at most ``every_s``); True when the pass starts after its mark.
-        The marks are absolute, so a late pass never moves the next one."""
+    def _lease_short(self, new: list[StepRecord], items: tuple[PlannedStep, ...], lease: float, need: float, k: int | None) -> None:
+        first = items[0]
+        text = f"the lease has {lease:.0f} s, the step needs {need:.0f} s; the finally ran alone"
+        if k is not None:
+            self._pass_ids.add(first.step.id)  # the refused pass step belongs to the repeat entry, as its passes do
+        self._record(new, StepRecord(first.step.index, first.step.id, first.step.do, False, ResultClass.REFUSED, Reason.LEASE_SHORT, text))
+        self.stop = Stop(4, text, "UNPROVEN", Reason.LEASE_SHORT)
+
+    def _pass_timing(self, rep: Any, k: int) -> tuple[float, bool]:
+        """K23 (A6): the seconds to sleep to pass ``k``'s mark (``start + k * every_s``, at most ``every_s``, never negative) and whether the
+        pass starts after its mark (late). The marks are absolute, so a late pass never moves the next one."""
         now = self._clock()
         if self._repeat_t0 is None:
             self._repeat_t0 = now
         mark = self._repeat_t0 + k * rep.every_s
-        wait = min(float(rep.every_s), mark - now)
-        if wait > 0:
-            await self._sleep(wait)
-        return k > 0 and now > mark
+        return max(min(float(rep.every_s), mark - now), 0.0), k > 0 and now > mark
 
     async def _run_pass(self, parent: GateSession, items: tuple[PlannedStep, ...], new: list[StepRecord], k: int, late: bool) -> None:
         """One pass of the repeat block: its steps through the usual main-step path (so every stop rule holds), then its line in
@@ -428,10 +438,10 @@ class Runner:
                 break
             self._pass_ids.add(item.step.id)
             await self._run_main_step(parent, item, new)
-        entry = soak_pass_entry(k, late, self._clock() - (self._repeat_t0 or 0.0), new[first:], self.plan.repeat.times if self.plan.repeat else 0)
+        entry = soak_pass_entry(k, late, self._clock() - (self._repeat_t0 or 0.0), new[first:], self.plan.repeat.times if self.plan.repeat else 0, self.folder)
         self._pass_log.append(entry)
         self._write_passes()
-        if self._touch_catch is not None:
+        if self._touch_catch is not None and self.stop is None:  # a run that stopped holds no catch worth keeping (N7)
             try:
                 self._touch_catch()
             except Exception:  # noqa: BLE001 - a touch that fails must not end the run; the catch's own state decides later
@@ -1128,8 +1138,14 @@ class Runner:
             run_evidence.write_evidence(run_evidence.evidence_path(self.folder, evidence.FOLDER, name), data)
             hashes[name] = evidence.sha256_hex(data)
         ctx = self._results_ctx() if self._results_ctx is not None else ResultsContext()
-        steps = tuple({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []} for r in self.records if r.id not in self._pass_ids)
-        if self._pass_ids:  # K23: one repeat entry (counts only) instead of one per occurrence, so 40 passes stay inside the step cap
+        steps: tuple[dict[str, Any], ...] = ()
+        for r in self.records:
+            if r.id in self._pass_ids:
+                continue
+            if r.final and self.plan.repeat is not None and not any(s["name"] == "repeat" for s in steps):
+                steps += ({"name": "repeat", "verdict": self._repeat_verdict(), "tags": []},)  # K23: before the finally's entries
+            steps += ({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []},)
+        if self.plan.repeat is not None and not any(s["name"] == "repeat" for s in steps):  # one entry instead of one per occurrence
             steps += ({"name": "repeat", "verdict": self._repeat_verdict(), "tags": []},)
         ctx = dataclasses.replace(
             ctx, build_id=ctx.build_id or str(self._build_id() or ""), route=ctx.route or "recipe",

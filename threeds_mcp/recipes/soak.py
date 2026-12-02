@@ -48,19 +48,36 @@ def _hist(raw: Any) -> list[int] | None:
     return None if any(c is None or c < 0 for c in counts) else [int(c) for c in counts if c is not None]
 
 
-def _shots(data: Mapping[str, Any]) -> list[dict[str, str]]:
+def _ints(raw: Any, most: int = 3) -> list[int] | None:
+    """Up to ``most`` non-negative ints from a list or tuple (``mem_free`` is application, system, base); None when it is anything else."""
+    if not isinstance(raw, (list, tuple)) or not 0 < len(raw) <= most:
+        return None
+    nums = [_int(v) for v in raw]
+    return None if any(n is None or n < 0 for n in nums) else [int(n) for n in nums if n is not None]
+
+
+def _shots(data: Mapping[str, Any], folder: Path | None) -> list[dict[str, str]]:
+    """The reply's ``paths`` is ``{screen: path}`` (a list of paths is read the same way). A file is read only when its path is
+    absolute and inside the run ``folder``; anything else keeps its name and an empty hash, and is never opened."""
+    raw = data.get("paths")
+    items = raw.values() if isinstance(raw, Mapping) else (raw if isinstance(raw, (list, tuple)) else ())
+    root = folder.resolve() if folder is not None else None
     out: list[dict[str, str]] = []
-    for item in data.get("paths") or ():
+    for item in items:
         path = Path(str(item))
-        try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            digest = ""
+        digest = ""
+        if root is not None and path.is_absolute():
+            try:
+                real = path.resolve()
+                if real.is_relative_to(root) and real.is_file():
+                    digest = hashlib.sha256(real.read_bytes()).hexdigest()
+            except OSError:
+                digest = ""
         out.append({"name": path.name, "sha256": digest})
     return out
 
 
-def soak_pass_entry(k: int, late: bool, t_s: float, records: Sequence[Any], times: int = 0) -> dict[str, Any]:
+def soak_pass_entry(k: int, late: bool, t_s: float, records: Sequence[Any], times: int = 0, folder: Path | None = None) -> dict[str, Any]:
     """One pass's line: its number, whether it started late, seconds since pass 0 began, each step's class, and the numbers its
     observe steps returned (probe counters, hang verdict, battery, screenshot names with their SHA-256)."""
     entry: dict[str, Any] = {"pass": k, "of": times, "late": late, "t_s": round(float(t_s), 1),
@@ -70,16 +87,17 @@ def soak_pass_entry(k: int, late: bool, t_s: float, records: Sequence[Any], time
         if r.do == "expect_probe":
             hist = _hist(data.get("hist_ms"))
             probe = {"frames": _int(data.get("frames")), "frame_us_max": _int(data.get("frame_us_max")), "hist": hist,
-                     "heap_high_water": _int(_find(data, "heap_high_water")), "mem_free": _int(_find(data, "mem_free")),
+                     "heap_high_water": _int(_find(data, "heap_high_water")), "mem_free": _ints(_find(data, "mem_free")),
                      "ndsp_dry": _int(_find(data, "ndsp_dry"))}  # fmt: skip
             if any(v is not None for v in probe.values()):
                 entry["probe"] = probe
         elif r.do == "hang":
-            entry["hang"] = {"hung": data.get("hung") if isinstance(data.get("hung"), bool) else None, "source": str(data.get("source", ""))[:40]}
+            entry["hang"] = {"hung": data.get("hung") if isinstance(data.get("hung"), bool) else None, "source": str(data.get("source", ""))[:40],
+                             "class": r.cls.name}
         elif r.do == "preflight":
             entry["battery"] = {"pct": _int(data.get("battery_pct")), "charging": data.get("charging") if isinstance(data.get("charging"), bool) else None}
         elif r.do == "screenshot":
-            entry["shots"] = _shots(data)
+            entry["shots"] = _shots(data, folder)
     return entry
 
 
@@ -104,6 +122,7 @@ def summarise(entries: Sequence[Mapping[str, Any]], run: str) -> dict[str, Any]:
     battery: list[int] = []
     hang_checks = 0
     hangs: list[int] = []
+    unchecked: list[dict[str, Any]] = []
     for e in entries:
         k = e.get("pass")
         probe = e.get("probe") or {}
@@ -119,9 +138,13 @@ def summarise(entries: Sequence[Mapping[str, Any]], run: str) -> dict[str, Any]:
             battery.append(pct)
         hang = e.get("hang")
         if hang is not None:
-            hang_checks += 1
-            if hang.get("hung") is True:
-                hangs.append(k)
+            cls = str(hang.get("class", "OK"))
+            if cls == "OK" and isinstance(hang.get("hung"), bool):
+                hang_checks += 1
+                if hang["hung"]:
+                    hangs.append(k)
+            else:  # a REFUSED or UNKNOWN hang check (or one with no verdict) is not a clean check: the summary names it
+                unchecked.append({"pass": k, "class": cls})
     p99s = [f["p99_us"] for f in frames if f["p99_us"] is not None]
     times = max((int(e.get("of") or 0) for e in entries), default=0)
     late = [e.get("pass") for e in entries if e.get("late")]
@@ -131,7 +154,7 @@ def summarise(entries: Sequence[Mapping[str, Any]], run: str) -> dict[str, Any]:
         "heap": {"first": heap[0][1] if heap else None, "last": heap[-1][1] if heap else None, "slope_per_10min": _slope_per_10min(heap)},
         "battery": {"first_pct": battery[0] if battery else None, "last_pct": battery[-1] if battery else None,
                     "drop_pct": battery[0] - battery[-1] if battery else None},  # fmt: skip
-        "hang": {"checks": hang_checks, "hung_passes": hangs},
+        "hang": {"checks": hang_checks, "hung_passes": hangs, "not_checked": unchecked},
         "interrupt_waits": [],  # wait_global is not in this server yet (K22): nothing to mark
     }  # fmt: skip
 
@@ -171,10 +194,11 @@ def soak_summary(root: Path, run: str) -> ToolResult:
         return failed(Reason.INTERNAL, f"{evidence.SOAK_SUMMARY} could not be written ({type(exc).__name__})")
     frames, heap, battery = doc["frames"], doc["heap"], doc["battery"]
     text = (f"soak summary: {doc['passes']} passes, {len(doc['late'])} late, {doc['missed']} missed; worst frame p99 {frames['worst_p99_us']} us; "
-            f"heap slope {heap['slope_per_10min']} bytes per 10 min; battery drop {battery['drop_pct']}; hung passes {doc['hang']['hung_passes']}")
+            f"heap slope {heap['slope_per_10min']} bytes per 10 min; battery drop {battery['drop_pct']}; hung passes {doc['hang']['hung_passes']}; "
+            f"hang not checked {doc['hang']['not_checked']}")
     return ok(text, file=evidence.SOAK_SUMMARY, sha256=evidence.sha256_hex(data), passes=doc["passes"], late=len(doc["late"]),
               missed=doc["missed"], worst_p99_us=frames["worst_p99_us"], heap_slope_per_10min=heap["slope_per_10min"],
-              battery_drop_pct=battery["drop_pct"], hung_passes=doc["hang"]["hung_passes"])  # fmt: skip
+              battery_drop_pct=battery["drop_pct"], hung_passes=doc["hang"]["hung_passes"], hang_not_checked=doc["hang"]["not_checked"])  # fmt: skip
 
 
 def build_soak_tools(runs_root: Callable[[], Path]) -> list[ToolSpec]:

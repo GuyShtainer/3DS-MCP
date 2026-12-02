@@ -279,6 +279,10 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
 
     flow = main + body  # the body runs after the main list: the catch, context, since and held-order rules follow that order
     _unique_ids(flow + final)
+    if repeat is not None:  # N2: a written id that looks like a pass occurrence's (<id>-p<k>) could collide with one after the unroll
+        clash = next((st.id for st in flow + final if re.search(r"-p\d+$", st.id)), None)
+        if clash is not None:
+            raise _bad(f"step id {clash!r} ends in -p<number>: with [[repeat]] that form names a pass occurrence")
     _windows(main)
     catch_rules(flow, final, catch)
     _since_marks(flow, final)

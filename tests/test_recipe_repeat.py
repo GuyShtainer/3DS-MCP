@@ -96,8 +96,9 @@ def test_a_pass_call_over_600_s_is_invalid():
     invalid(recipe(every_s=560, body=big), "a call holds 600 s")
 
 
-def test_the_real_pass_cost_includes_the_shield_overrun_so_a_light_pass_may_be_late():
-    plan = run_plan(recipe(times=3, every_s=90), "mini")  # derived from the real pricing, not the amendment's round figures
+def test_with_the_FAKE_test_budgets_the_shield_overrun_still_makes_a_light_pass_late():
+    """These are tests/recipe_rf_support's fake budgets, not the real tools': the real figures are pinned in test_testapp_recipes."""
+    plan = run_plan(recipe(times=3, every_s=90), "mini")
     assert plan.repeat.pass_worst_s[0] > 90 and plan.repeat.late_risk == (0, 1, 2)
     assert "may be late" in plan.notes[-1]
     first = plan.repeat.first_segment
@@ -136,18 +137,20 @@ class Soak(FakeExec):
 
 
 def build_runner(text: str, tmp_path: Path, *, nogo_at: int | None = None, slow: dict[int, float] | None = None, session: Any = None,
-                 touch: Any = None, idle_tick: bool = False) -> tuple[Runner, Soak, list[float], list[float]]:
+                 touch: Any = None, idle_tick: bool = False, on_sleep: Any = None, count: Any = None) -> tuple[Runner, Soak, list[float], list[float]]:
     t = [1000.0]
     waits: list[float] = []
     ex = Soak(t, tmp_path, slow=slow, nogo_at=nogo_at, session=session)
     folder = tmp_path / "run-1"
     folder.mkdir()
     plan = run_plan(text, "mini")
-    count = Counters()
+    count = count or Counters()
 
     async def sleep(seconds: float) -> None:
         waits.append(seconds)
         t[0] += seconds
+        if on_sleep is not None:
+            on_sleep()
         if idle_tick and session is not None:  # the server's idle tick (R1.6) runs while the call sleeps
             await session.idle_check(t[0], LOCK_IDLE_RELEASE_S)
 
@@ -159,8 +162,8 @@ def build_runner(text: str, tmp_path: Path, *, nogo_at: int | None = None, slow:
     return run, ex, t, waits
 
 
-async def drive(run: Runner, limit: int = 400) -> int:
-    parent = FakeParent(lease=20000.0, left=20000.0)
+async def drive(run: Runner, limit: int = 400, lease: float = 20000.0) -> int:
+    parent = FakeParent(lease=lease, left=20000.0)
     calls = 0
     while calls < limit:
         calls += 1
@@ -295,3 +298,68 @@ async def test_the_touch_is_called_once_per_pass_and_a_raising_touch_does_not_en
     run, _, _, _ = build_runner(recipe(times=6), tmp_path, touch=touch)
     await drive(run)
     assert len(seen) == 6 and run.stop is None
+
+
+# ---- the as-built fix round (review S4, N2, N3, N7) ---------------------------------------------------------------------
+async def test_a_lease_that_covers_the_finally_but_not_the_sleep_stops_before_sleeping_and_the_finally_runs(tmp_path):
+    """S4: 100 s of lease is left and the call would sleep 90 s: Stop 4 in this call, no sleep, the soak summary and catch_end run."""
+    run, ex, _, waits = build_runner(recipe(times=10), tmp_path)
+    await drive(run, limit=run.plan.repeat.first_segment + 1)  # the main steps and pass 0 (pass 0 has nothing to sleep for)
+    assert len(run._pass_log) == 1 and not waits
+    reserve = run.plan.finally_budget_s
+    parent = FakeParent(lease=reserve + 100.0, left=20000.0)
+    out = await run.next(parent)  # pass 1: it would sleep to its mark first
+    assert run.stop is not None and run.stop.rule == 4 and run.stop.reason is Reason.LEASE_SHORT
+    assert waits == [] and out.done  # no sleep, and the finally ran in this very call
+    finals = [r.do for r in run.records if r.final]
+    assert sorted(finals) == ["catch_end", "soak_summary"] and "n3ds_soak_summary" in ex.tools
+    assert len(run._pass_log) == 1
+
+
+async def test_a_taint_that_arrives_during_the_sleep_stops_the_run_before_the_pass_runs(tmp_path):
+    """S4: the taint, digest and max_run_s checks run again after the sleep."""
+    count = Counters()
+    run, ex, _, waits = build_runner(recipe(times=6), tmp_path, count=count, on_sleep=lambda: setattr(count, "faults", count.faults + 1))
+    await drive(run)
+    assert waits and run.stop is not None and run.stop.rule == 5
+    assert len(run._pass_log) == 1 and ex.tools.count("n3ds_probe_counters") == 1  # pass 1 never ran
+
+
+async def test_max_run_s_is_checked_again_after_the_sleep(tmp_path):
+    run, ex, t, waits = build_runner(recipe(times=6), tmp_path)
+    await drive(run, limit=run.plan.repeat.first_segment + 1)  # the main steps and pass 0
+    run.max_run_s = (t[0] - run._started) + 5.0  # still inside max_run_s at the call's start, past it once the sleep to pass 1's mark is done
+    await run.next(FakeParent(lease=20000.0, left=20000.0))
+    assert waits and run.stop is not None and run.stop.rule == 6 and len(run._pass_log) == 1
+
+
+def test_a_written_id_that_looks_like_a_pass_occurrence_is_invalid_with_a_block():
+    main = '[[step]]\nid = "x-p3"\ndo = "catch"\n'
+    body = '[[repeat.step]]\nid = "x"\ndo = "preflight"\n'
+    invalid(recipe(main=main, body=body), "-p<number>")
+
+
+async def test_results_json_has_the_repeat_entry_when_no_pass_ran_and_it_comes_before_the_finally(tmp_path):
+    """N3: a lease stop at pass 0 (that refused record is the pass's own) still leaves one repeat entry, SKIPPED, ahead of the finally's."""
+    run, _, _, _ = build_runner(recipe(times=4), tmp_path)
+    parent = FakeParent(lease=20000.0, left=20000.0)
+    for _ in range(3):  # the main steps
+        await run.next(parent)
+    parent.lease = run.plan.finally_budget_s + 1.0  # not enough for pass 0
+    await run.next(parent)
+    assert run.stop is not None and run.stop.rule == 4 and not run._pass_log
+    run._write_results("UNPROVEN", "stopped")
+    names = [s["name"] for s in read_results(tmp_path / "run-1")["steps"]]
+    assert names.count("repeat") == 1
+    steps = read_results(tmp_path / "run-1")["steps"]
+    assert [s["verdict"] for s in steps if s["name"] == "repeat"] == ["SKIPPED"]
+    final_ids = [r.id for r in run.records if r.final]
+    assert final_ids and all(names.index("repeat") < names.index(i) for i in final_ids)
+
+
+async def test_the_touch_is_not_called_after_a_pass_that_ended_in_a_stop(tmp_path):
+    """N7: the pass that stops the run (a preflight no-go) does not touch the catch; the passes before it do."""
+    seen: list[int] = []
+    run, _, _, _ = build_runner(recipe(times=10), tmp_path, nogo_at=3, touch=lambda: seen.append(1) or True)
+    await drive(run)
+    assert run.stop is not None and len(run._pass_log) == 4 and len(seen) == 3

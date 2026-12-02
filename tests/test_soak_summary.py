@@ -79,7 +79,7 @@ def test_per_pass_percentiles_come_from_the_change_in_the_bins_and_a_restart_res
 def test_hangs_and_missed_passes_are_counted():
     rows = [entry(0, 0.0, 5, [1] * 7, 80), entry(1, 90.0, 5, [2] * 7, 79, hung=True), entry(2, 180.0, 5, [3] * 7, 78)]
     doc = summarise(rows, "r")
-    assert doc["hang"] == {"checks": 3, "hung_passes": [1]} and doc["missed"] == 2 and doc["of"] == 5
+    assert doc["hang"] == {"checks": 3, "hung_passes": [1], "not_checked": []} and doc["missed"] == 2 and doc["of"] == 5
     assert doc["interrupt_waits"] == []
 
 
@@ -93,11 +93,11 @@ def test_the_entry_reads_probe_hang_battery_and_screenshot_data(tmp_path):
     shot.write_bytes(b"png")
     records = [
         rec("preflight", {"battery_pct": 71, "charging": False}),
-        rec("expect_probe", {"frames": 600, "frame_us_max": 20_000, "hist_ms": {"<15": 590, "<17.5": 10}, "counters": {"heap_high_water": 123, "ndsp_dry": 2}, "mem_free": 99}),
+        rec("expect_probe", {"frames": 600, "frame_us_max": 20_000, "hist_ms": {"<15": 590, "<17.5": 10}, "counters": {"heap_high_water": 123, "ndsp_dry": 2}, "mem_free": [99, 98, 97]}),
         rec("hang", {"hung": False, "source": "catch"}),
-        rec("screenshot", {"paths": [str(shot)]}),
+        rec("screenshot", {"paths": {"top": str(shot)}}),
     ]
-    e = soak_pass_entry(3, True, 271.04, records, 40)
+    e = soak_pass_entry(3, True, 271.04, records, 40, tmp_path)
     assert (e["pass"], e["of"], e["late"], e["t_s"]) == (3, 40, True, 271.0)
     assert e["battery"] == {"pct": 71, "charging": False} and e["hang"]["hung"] is False
     assert e["probe"]["hist"] == [590, 10, 0, 0, 0, 0, 0] and e["probe"]["heap_high_water"] == 123 and e["probe"]["ndsp_dry"] == 2
@@ -165,3 +165,48 @@ async def test_a_runs_root_that_raises_is_failed_internal():
 def test_the_module_names_no_console_or_app():
     text = Path(soak.__file__).read_text().lower()
     assert "title_id" not in text and "ssid" not in text
+
+
+def test_the_real_reply_shapes_mem_free_is_three_numbers_and_paths_is_a_dict(tmp_path):
+    """Review S2, S3: the probe's ``mem_free`` is (application, system, base) and the screenshot's ``paths`` is ``{screen: path}``."""
+    folder = tmp_path / "run-1"
+    shots = folder / "screens"
+    shots.mkdir(parents=True)
+    top = shots / "shot-1_top.png"
+    top.write_bytes(b"top")
+    (shots / "shot-1_bottom.png").write_bytes(b"bottom")
+    bare = tmp_path / "top"  # a bare key must never be opened as a file, even when one of that name exists
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"secret")
+    records = [
+        rec("expect_probe", {"frames": 60, "hist_ms": {"<15": 60}, "mem_free": [1_000_000, 2_000_000, 3_000_000], "heap_high_water": 5}),
+        rec("screenshot", {"paths": {"top": str(top), "bottom": str(shots / "shot-1_bottom.png")}}),
+    ]
+    e = soak_pass_entry(0, False, 0.0, records, 5, folder)
+    assert e["probe"]["mem_free"] == [1_000_000, 2_000_000, 3_000_000]
+    assert e["shots"] == [{"name": "shot-1_top.png", "sha256": hashlib.sha256(b"top").hexdigest()},
+                          {"name": "shot-1_bottom.png", "sha256": hashlib.sha256(b"bottom").hexdigest()}]  # fmt: skip
+    bare.write_bytes(b"x")
+    other = soak_pass_entry(0, False, 0.0, [rec("screenshot", {"paths": {"top": "top", "x": str(outside), "y": "../outside.png"}})], 5, folder)
+    assert [s["sha256"] for s in other["shots"]] == ["", "", ""]  # relative, outside the run folder and traversing paths are never read
+    assert soak_pass_entry(0, False, 0.0, [rec("screenshot", {"paths": {"top": str(top)}})], 5)["shots"][0]["sha256"] == ""  # no folder: no read
+    json.dumps(e)
+
+
+def test_a_refused_or_unknown_hang_is_named_and_not_counted_as_a_check(tmp_path):
+    """Review S5: a hang step that is not OK with a bool verdict is not a clean check; the summary and its reply name the pass."""
+    rows = []
+    for k, (hung, cls) in enumerate([(False, "OK"), (None, "REFUSED"), (None, "UNKNOWN"), (True, "OK")]):
+        row = entry(k, 90.0 * k, 1_000_000, [10 * (k + 1)] + [0] * 6, 90)
+        row["hang"] = {"hung": hung, "source": "catch", "class": cls}
+        rows.append(row)
+    put(tmp_path, rows)
+    res = soak_summary(tmp_path, "run-1")
+    doc = json.loads((tmp_path / "run-1" / "recipe" / "soak-summary.json").read_text())
+    assert doc["hang"] == {"checks": 2, "hung_passes": [3], "not_checked": [{"pass": 1, "class": "REFUSED"}, {"pass": 2, "class": "UNKNOWN"}]}
+    assert "REFUSED" in res.text and "UNKNOWN" in res.text and res.data["hang_not_checked"] == doc["hang"]["not_checked"]
+
+
+def test_the_entry_records_the_class_of_the_hang_step():
+    refused_hang = types.SimpleNamespace(id="h", do="hang", cls=ResultClass.REFUSED, data={})
+    assert soak_pass_entry(2, False, 0.0, [refused_hang])["hang"] == {"hung": None, "source": "", "class": "REFUSED"}

@@ -262,6 +262,19 @@ async def test_catch_state_reads_the_session_then_the_runners_own_tracker(rig):
     assert await runner._catch_state() == "running"  # noqa: SLF001
 
 
+def test_start_recipe_binds_the_touch_to_the_clients_live_catch_session(rig):
+    """K23 review S6: a refactor that drops ``touch_catch`` (or points it elsewhere) loses rev2 B1's fix: the catch ends idle mid-soak."""
+    touched: list[str] = []
+    runner = rig.start()  # no catch yet (a live one refuses the start)
+    rig.session_state = "running"
+    rig._session = lambda: types.SimpleNamespace(ended=None, state="running", name="testapp", touch=lambda: touched.append("t") or True)  # type: ignore[method-assign]
+    assert runner._touch_catch is not None and runner._touch_catch() is True  # noqa: SLF001
+    assert touched == ["t"]
+    rig.session_state = None
+    rig._session = lambda: None  # type: ignore[method-assign]
+    assert runner._touch_catch() is False  # noqa: SLF001  # no session: nothing to touch, nothing started
+
+
 @pytest.mark.parametrize(("state", "reason"), [("running", Reason.CATCH_LIVE), ("stopped", Reason.CATCH_STOPPED)])
 def test_a_live_catch_refuses_the_start_and_opens_nothing(rig, state, reason):
     rig.session_state = state
