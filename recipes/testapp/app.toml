@@ -44,6 +44,11 @@ logs = [
 # current build and move with every code change; they are a cross-check, not the source of truth.
 symbols = ["g_frame", "g_ms", "g_shot", "g_loss", "g_build_id", "mcpprobe_mailbox"]
 
+# Code functions a recipe's `break` step may name (K7-4 break, Guy 2026-12-02). They are not data symbols: n3ds_break takes a
+# function in the app's .text only. The ELF check is resolve (FUNC in .text); the function is never called in a normal run.
+[break_at]
+names = ["mcp_break_target"]
+
 [symbol.g_frame]
 size = 4
 address = "0x00121000"

@@ -271,6 +271,19 @@ def _symbol(what: str) -> Callable[[Any], str]:
     return check
 
 
+def _function(what: str) -> Callable[[Any], str]:
+    """A function name declared in the manifest's ``[break_at] names`` (a C identifier); the plan checks the declaration."""
+
+    def check(value: Any) -> str:
+        if type(value) is str and re.fullmatch(r"(0[xX][0-9A-Fa-f]+|[0-9]+)", value):
+            raise ParamError(f"must be a declared function name, not an address ({what})")
+        if type(value) is not str or _IDENT.fullmatch(value) is None:
+            raise ParamError(f"must be a declared function name (a C identifier, {what})")
+        return value
+
+    return check
+
+
 def _say(value: Any) -> str:
     """``ask_human``'s ``say``: one sentence, printable ASCII (no newline can pass that), 1 to 200 characters."""
     return printable(value, 1, SAY_MAX, "say")
@@ -477,7 +490,7 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("hang", ("n3ds_hang_check",), "act", overrun_s=GDB_OVERRUN_S, needs_catch=True,
        params=(Param("seconds", _int(*HANG_SECONDS)), Param("source", _enum("auto", "shots", "stream", "probe")))),
     _t("break", ("n3ds_break",), "act", rev3=True, overrun_s=GDB_OVERRUN_S, needs_catch=True, may_stop_catch=True,
-       params=(Param("at", _symbol("break.at"), True), Param("on", _bool))),
+       params=(Param("at", _function("break.at"), True), Param("on", _bool))),
     _t("watchpoint", ("n3ds_watchpoint",), "act", rev3=True, overrun_s=GDB_OVERRUN_S, needs_catch=True, may_stop_catch=True,
        params=(Param("var", _symbol("watchpoint.var"), True), Param("kind", _enum("write", "read", "access")),
                Param("on", _bool), Param("size", _enum(1, 2, 4)))),

@@ -22,6 +22,7 @@ from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_PATHS = 32
 MAX_SYMBOLS = 64
+MAX_BREAK_NAMES = 16
 MAX_SYMBOL_SIZE = 16 * 1024 * 1024
 MAX_SAVE_SIZE = 128 * 1024 * 1024
 PROCESS_NAME_KERNEL_CHARS = 8  # osdata reports the first 8 characters
@@ -67,7 +68,7 @@ WIDENING_FIELDS = (
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
@@ -135,6 +136,7 @@ class ManifestModel:
     probe: bool = False  # Phase 3: the app links the debug probe; its folder is sdmc:/3ds-mcp/probe/<process8>/
     probe_boot: str = ""  # ``probe.boot``: the boot file when it is not the logs entry ending in /boot.txt
     repo: str = ""  # K4a: the project's repo folder on this computer (absolute, or relative to the config folder); "" = none
+    break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (``[break_at] names``); never a data symbol
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -336,6 +338,31 @@ def _probe(table: dict[str, Any], process_name: str, logs: tuple[str, ...]) -> t
 MAX_REPO_CHARS = 256
 
 
+def _break_names(table: dict[str, Any], symbols: tuple[SymbolSpec, ...]) -> tuple[str, ...]:
+    """``[break_at] names``: code functions of the app a recipe may break on (K7-4 break). The ``[symbol.*]`` entries are data
+    (n3ds_break refuses a data address), so a name here may not also be a symbol; the ELF check is ``resolve`` (FUNC in .text)."""
+    entry = _expect(table, "break_at", dict, default={})
+    for key in entry:
+        if key != "names":
+            raise ManifestError(f"unknown key {_shown(key)} in [break_at]")
+    names = entry.get("names", [])
+    if type(names) is not list:
+        raise ManifestError("[break_at] names must be a list")
+    if len(names) > MAX_BREAK_NAMES:
+        raise ManifestError(f"more than {MAX_BREAK_NAMES} break names")
+    data = {s.name for s in symbols}
+    seen: list[str] = []
+    for name in names:
+        if type(name) is not str or not _IDENT.fullmatch(name):
+            raise ManifestError("[break_at] names must be C identifiers")
+        if name in data:
+            raise ManifestError(f"[break_at] name {name!r} is a data symbol; a break names a function")
+        if name in seen:
+            raise ManifestError(f"[break_at] name {name!r} is listed twice")
+        seen.append(name)
+    return tuple(seen)
+
+
 def _repo(table: dict[str, Any]) -> str:
     """``repo``: where the project's ``build-record.json`` lives (K4a, R10.1). Printable ASCII, no ``..`` segment; a relative
     path is read against the config folder, where the manifests live. Never written into a tracked file of this repo."""
@@ -440,6 +467,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "probe": probe,
         "probe_boot": probe_boot,
         "repo": _repo(table),
+        "break_names": _break_names(table, symbols),
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -457,6 +485,8 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
     types = {s.name: s.type for s in symbols if s.type}
     if types:  # a symbol's type is shown, not allowed: it is in ``digest`` only, never in the widening snapshot
         full["symbol_types"] = types
+    if fields["break_names"]:  # in ``digest`` only (not widening: n3ds_break itself checks the ELF), and only when named, so old digests stay
+        full["break_names"] = sorted(fields["break_names"])
     return ManifestModel(
         name=name, title=title,
         install_proof=install_proof, boot_ms=boot_ms, quiet_ms=quiet_ms, digest=_digest(full),
@@ -491,5 +521,6 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "probe": model.probe,
         "probe_boot": model.probe_boot,
         "repo": model.repo,
+        "break_names": model.break_names,
         "symbols": model.symbols,  # SymbolSpec: name, address, size, type (the probe and n3ds_peek read name, size, type)
     }

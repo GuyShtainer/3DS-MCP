@@ -218,3 +218,19 @@ def test_oversize_unreadable_and_many_files_do_not_crash(tmp_path: Path) -> None
         write(folder, f"m{i:03d}.toml", "x = 1")
     reg = ManifestRegistry(tmp_path / "state")
     assert len(reg.report()) <= 64
+
+
+# ---------------------------------------------------------------- K7-4 break: [break_at] names
+def test_break_at_names_are_function_identifiers_never_a_data_symbol() -> None:
+    assert ok(BASE).break_names == ()
+    assert ok(BASE + '[break_at]\nnames = ["mcp_break_target"]\n').break_names == ("mcp_break_target",)
+    refused(BASE + '[break_at]\nnames = ["g_frame"]\n', "data symbol")
+    refused(BASE + '[break_at]\nnames = ["0x1000"]\n', "C identifiers")
+    refused(BASE + '[break_at]\nnames = ["f", "f"]\n', "listed twice")
+    refused(BASE + '[break_at]\nnames = ["f"]\nextra = 1\n', "unknown key")
+
+
+def test_break_names_change_the_full_digest_only_when_named_and_never_the_widening_digest() -> None:
+    plain, named = ok(BASE), ok(BASE + '[break_at]\nnames = ["mcp_break_target"]\n')
+    assert plain.digest != named.digest and plain.widening_digest == named.widening_digest
+    assert to_facade(named)["break_names"] == ("mcp_break_target",)

@@ -123,4 +123,9 @@ def resolve(model: ManifestModel, boot_text: str | None, elf: ElfSymbols | None)
         symbols[spec.name] = (address, size, source)
         if size and address + size <= APP_DATA_RANGE[1]:
             regions.append((address, size))
+    if trusted is not None:  # K7-4 break: a declared break function must be a FUNC in .text of the trusted ELF
+        for name in model.break_names:
+            found = trusted.symbols.get(name)
+            if name in trusted.ambiguous or found is None or found.kind != "func" or found.section != ".text":
+                mismatches.append(f"break function {name}: not a FUNC symbol in .text of the ELF")
     return Resolution(True, "", block.build_id, elf_status, symbols, unresolved, tuple(regions), tuple(mismatches))

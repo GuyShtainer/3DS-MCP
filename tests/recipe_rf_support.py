@@ -129,6 +129,7 @@ def make_manifest(**changes: Any) -> Manifest:
     base: dict[str, Any] = {
         "name": "testapp", "title_id": TESTAPP_TITLE_ID, "process_name": "0MCPTEST", "logs": LOGS,
         "build_id_symbol": "g_build_id", "frame_symbol": "g_frame", "probe": True, "symbols": symbols,
+        "break_names": ("mcp_break_target",),
     }  # fmt: skip
     base.update(changes)
     return Manifest(**base)

@@ -200,6 +200,7 @@ class _Context:
         self.recipe, self.manifest, self.specs, self.registered = recipe, manifest, specs, set(registered)
         self.validate, self.flags, self.values, self.parameters = validate, flags, values, parameters
         self.symbols = {s.name: s for s in manifest.symbols}
+        self.break_names = frozenset(manifest.break_names)
         self.logs = {path_key(canonical(p)): p for p in manifest.logs}
         self.test_app = manifest.title_id.upper() == TEST_APP_TITLE_ID
 
@@ -289,7 +290,7 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
     if do == "hang":
         return [("n3ds_hang_check", _only(p, "seconds", "source"))], 0.0
     if do == "break":
-        _known_symbol(ctx, step, p["at"])
+        _known_function(ctx, step, p["at"])
         return [("n3ds_break", _only(p, "at", "on"))], 0.0
     if do == "watchpoint":
         _known_symbol(ctx, step, p["var"])
@@ -363,6 +364,15 @@ def _ask_calls(ctx: _Context, step: Step) -> list[tuple[str, dict[str, Any]]]:
 def _known_symbol(ctx: _Context, step: Step, name: str) -> None:
     if name not in ctx.symbols:
         raise RecipeError("mismatch", f"{ctx.where(step)}: symbol {name} is not in the manifest")
+
+
+def _known_function(ctx: _Context, step: Step, name: str) -> None:
+    """``break.at`` names a code function the manifest declares in ``[break_at] names``; n3ds_break refuses a data symbol."""
+    if name in ctx.break_names:
+        return
+    if name in ctx.symbols:
+        raise RecipeError("mismatch", f"{ctx.where(step)}: {name} is a data symbol; a break names a function declared in [break_at] names")
+    raise RecipeError("mismatch", f"{ctx.where(step)}: function {name} is not declared in the manifest's [break_at] names")
 
 
 def _symbol(ctx: _Context, step: Step, name: str) -> Any:

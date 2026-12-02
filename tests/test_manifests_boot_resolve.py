@@ -124,3 +124,20 @@ def test_ambiguous_elf_symbol_is_unresolved() -> None:
     elf = parse_elf(make_elf({"g_frame": (0x121000, 4)}, "bid-A", extra=(("g_frame", 0x1, 4, 2),)))
     result = resolve(MODEL, boot_text("bid-A"), elf)
     assert "g_frame" in result.unresolved and "more than once" in result.unresolved["g_frame"]
+
+
+# ---------------------------------------------------------------- K7-4 break: [break_at] names are FUNC symbols in .text
+def test_a_declared_break_function_must_be_a_func_in_text_of_the_trusted_elf() -> None:
+    import dataclasses
+
+    from threeds_mcp.manifests.elf import ElfSymbol
+
+    model = parse_manifest("myapp", MANIFEST + '[break_at]\nnames = ["mcp_break_target"]\n')
+    boot = boot_text("bid-A", g_frame=0x121000)
+    assert resolve(model, boot, ELF).mismatches == ("break function mcp_break_target: not a FUNC symbol in .text of the ELF",)  # absent
+    func = ElfSymbol("mcp_break_target", 0x100100, 8, "func", ".text", 3)
+    good = dataclasses.replace(ELF, symbols={**ELF.symbols, "mcp_break_target": func})
+    assert resolve(model, boot, good).mismatches == ()
+    for bad in (dataclasses.replace(func, kind="object"), dataclasses.replace(func, section=".data")):  # data, or a function outside .text
+        elf = dataclasses.replace(ELF, symbols={**ELF.symbols, "mcp_break_target": bad})
+        assert resolve(model, boot, elf).mismatches, bad
