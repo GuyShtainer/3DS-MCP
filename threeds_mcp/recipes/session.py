@@ -122,6 +122,16 @@ def catch_live_of(client: Any) -> Callable[[], CatchState]:
     return live
 
 
+def touch_catch_of(client: Any) -> Callable[[], bool]:
+    """``touch_catch`` (K23, rev2 B1): the client's catch session ``touch()`` (a live, running catch only; an ended or lost one is never revived)."""
+
+    def touch() -> bool:
+        held = getattr(client, "catch_session", None) if client is not None else None
+        return bool(held.touch()) if held is not None else False
+
+    return touch
+
+
 def left_on_of(effects: EffectLedger | None, arming: Any, console_id: str) -> Callable[[], list[str]]:
     """``left_on``: the ledger's live effects (breakpoints) and, while the launch arming owes a DISARM, a line saying so."""
 
@@ -312,7 +322,7 @@ def start_recipe(
         in_flight=gate.in_flight if in_flight is None else in_flight, open_run=open_run, catch_live=catch_live_of(services.client),
         digest_now=lambda: console.manifests.digest(plan.manifest_name) or "",
         catch_state=catch_state, left_on=left_on_of(services.effects, services.arming, gate.console_id),
-        overrides_left=services.overrides_left, state_check=local_state_check(gate),
+        overrides_left=services.overrides_left, state_check=local_state_check(gate), touch_catch=touch_catch_of(services.client),
         ledger_tags=lambda: services.effects.tags(gate.console_id) if services.effects is not None else [],
         emulator=services.emulator, ask=make_asker(console.guard), console_id=gate.console_id,
         process_name=manifest.process_name if manifest is not None else None, wall=wall, clock=clock, pins=pins,

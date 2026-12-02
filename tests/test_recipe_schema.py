@@ -89,13 +89,16 @@ def test_header_refusals(old, new, match):
     refused(MINI.replace(old, new, 1), match)
 
 
-@pytest.mark.parametrize("line", ['needs = ["a"]', "needs = 1"])
-def test_the_reserved_header_key_needs_is_hidden_not_invalid(line):
-    refused(MINI.replace("revision = 1", f"revision = 1\n{line}", 1), "K23", code="hidden")
+def test_an_unknown_needs_name_is_hidden_not_invalid():
+    refused(MINI.replace("revision = 1", 'revision = 1\nneeds = ["a"]', 1), "does not have", code="hidden")
 
 
-def test_the_reserved_repeat_table_is_hidden_not_invalid():
-    refused(MINI + "\n[[repeat]]\ntimes = 2\n", "K23", code="hidden")
+def test_needs_must_be_a_list_of_names():
+    refused(MINI.replace("revision = 1", "revision = 1\nneeds = 1", 1), "needs")
+
+
+def test_a_repeat_table_without_needs_is_invalid():
+    refused(MINI + "\n[[repeat]]\ntimes = 2\nevery_s = 30\n[[repeat.step]]\ndo = \"preflight\"\n", "declares needs")
 
 
 def test_the_file_is_utf8_toml_ascii_and_bounded():

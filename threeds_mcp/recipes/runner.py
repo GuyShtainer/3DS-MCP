@@ -29,6 +29,7 @@ import anyio
 from threeds_mcp.recipes import evidence, predicates
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
+from threeds_mcp.recipes.soak import soak_pass_entry
 from threeds_mcp.recipes.steps import INPUT_STEPS, acts
 from threeds_mcp.recipes.tracker import AppTracker
 from threeds_mcp.run import evidence as run_evidence
@@ -284,6 +285,7 @@ class Runner:
         log_cap: int = LOG_CAP_BYTES,
         finally_check: Callable[[PlannedStep], str | None] | None = None,
         build_input: str | None = None,
+        touch_catch: Callable[[], bool] | None = None,
     ) -> None:
         self.build_input = build_input  # PLAN 4.3: the run input named by [build] input (the build the run must see); None when the recipe names none
         self.build_seen: list[dict[str, str]] = []  # every in-span build observation: {step, source, id}
@@ -326,6 +328,11 @@ class Runner:
         self.unproven: list[str] = []  # why the run cannot PASS although no stop rule fired (a finally step skipped or failed)
         self.soft_failed: list[str] = []  # rule 3: observations that failed with on_fail = "continue"
         self.latched: str | None = None
+        self._touch_catch = touch_catch  # K23 (rev2 B1): the run's own live catch is touched at the end of each repeat pass
+        self._repeat_t0: float | None = None  # monotonic start of pass 0; pass k's mark is this + k * every_s
+        self._pass_log: list[dict[str, Any]] = []  # one entry per pass that ran (written to recipe/soak-passes.jsonl)
+        self._pass_bytes = b""
+        self._pass_ids: set[str] = set()  # ids of the body occurrences: results.json carries one repeat entry for them
 
     # ---- the call ------------------------------------------------------------------------------------------
     async def next(self, parent: GateSession) -> NextOutcome:
@@ -378,6 +385,11 @@ class Runner:
 
     # ---- the main segment ------------------------------------------------------------------------------------------
     async def _main_segment(self, parent: GateSession, new: list[StepRecord]) -> None:
+        rep = self.plan.repeat
+        k = rep.pass_of(self.cursor) if rep is not None else None
+        late = False
+        if rep is not None and k is not None:
+            late = await self._pass_wait(rep, k)  # K23: the call for pass k sleeps to its mark first
         items = self.plan.segment_steps(self.cursor)
         reserve = self.plan.finally_budget_s
         need = sum(p.budget_s for p in items) + reserve + RECIPE_BOUNDARY_MARGIN_S
@@ -390,7 +402,65 @@ class Runner:
             self.stop = Stop(4, text, "UNPROVEN", Reason.LEASE_SHORT)
             return
         self.cursor += 1
+        if k is not None:
+            await self._run_pass(parent, items, new, k, late)
+            return
         await self._run_window(parent, items, new)
+
+    async def _pass_wait(self, rep: Any, k: int) -> bool:
+        """K23 (A6): sleep to pass ``k``'s mark (``start + k * every_s``, at most ``every_s``); True when the pass starts after its mark.
+        The marks are absolute, so a late pass never moves the next one."""
+        now = self._clock()
+        if self._repeat_t0 is None:
+            self._repeat_t0 = now
+        mark = self._repeat_t0 + k * rep.every_s
+        wait = min(float(rep.every_s), mark - now)
+        if wait > 0:
+            await self._sleep(wait)
+        return k > 0 and now > mark
+
+    async def _run_pass(self, parent: GateSession, items: tuple[PlannedStep, ...], new: list[StepRecord], k: int, late: bool) -> None:
+        """One pass of the repeat block: its steps through the usual main-step path (so every stop rule holds), then its line in
+        ``soak-passes.jsonl`` and a touch of the run's own live catch (rev2 B1)."""
+        first = len(new)
+        for item in items:
+            if self.stop is not None:
+                break
+            self._pass_ids.add(item.step.id)
+            await self._run_main_step(parent, item, new)
+        entry = soak_pass_entry(k, late, self._clock() - (self._repeat_t0 or 0.0), new[first:], self.plan.repeat.times if self.plan.repeat else 0)
+        self._pass_log.append(entry)
+        self._write_passes()
+        if self._touch_catch is not None:
+            try:
+                self._touch_catch()
+            except Exception:  # noqa: BLE001 - a touch that fails must not end the run; the catch's own state decides later
+                pass
+
+    def _write_passes(self) -> None:
+        """Rewrite ``recipe/soak-passes.jsonl`` (whole, 0600) after each pass; a write that fails is named in the summary."""
+        if self.folder is None:
+            return
+        self._pass_bytes += evidence.jsonl_line(self._pass_log[-1])
+        try:
+            run_evidence.write_evidence(run_evidence.evidence_path(self.folder, evidence.FOLDER, evidence.SOAK_PASSES), self._pass_bytes)
+        except Exception as exc:  # noqa: BLE001
+            self.lost.append(f"{evidence.SOAK_PASSES} ({type(exc).__name__})")
+
+    def repeat_summary(self) -> dict[str, Any] | None:
+        """The ``repeat`` block of the summary: counts only, and the two soak files' hashes when they exist."""
+        rep = self.plan.repeat
+        if rep is None:
+            return None
+        ran = len(self._pass_log)
+        doc: dict[str, Any] = {"times": rep.times, "every_s": rep.every_s, "passes": ran, "late": sum(1 for e in self._pass_log if e["late"]),
+                               "missed": rep.times - ran, "files": {}}  # fmt: skip
+        if self.folder is not None:
+            for name in (evidence.SOAK_PASSES, evidence.SOAK_SUMMARY):
+                path = self.folder / evidence.FOLDER / name
+                if path.is_file():
+                    doc["files"][name] = evidence.sha256_hex(path.read_bytes())
+        return doc
 
     async def _run_window(self, parent: GateSession, items: tuple[PlannedStep, ...], new: list[StepRecord]) -> None:
         """One segment: a single step, or a whole timed window (PLAN 4.8 v5, v6). A window checks for a live catch (nothing sent),
@@ -529,6 +599,8 @@ class Runner:
         if step.do == "crash_check" and calls is None:
             return await self._crash_check(parent, item)
         todo = item.calls if calls is None else calls
+        if step.do == "soak_summary" and self.folder is not None:  # K23: the tool reads this run's own folder
+            todo = tuple(dataclasses.replace(c, args={**c.args, "run": self.folder.name}) for c in todo)
         ids: list[str] = []
         cls, reason, text, data = ResultClass.OK, None, "", {}
         results: list[Mapping[str, Any]] = []
@@ -1011,6 +1083,9 @@ class Runner:
         for key in ("not_checked", "weak", "flag_changes", "observations"):
             if m.get(key):
                 doc[key] = m[key]
+        repeat = self.repeat_summary()
+        if repeat is not None:
+            doc["repeat"] = repeat
         if self._integrity is not None:
             try:
                 doc["integrity"] = dict(self._integrity())
@@ -1024,6 +1099,16 @@ class Runner:
 
     def _proven_by(self) -> str | None:
         return self.build_seen[0]["source"] if self.build_proven else (self.meta.get("proven_by") or None)
+
+    def _repeat_verdict(self) -> str:
+        """The repeat entry's verdict: the worst class among the occurrences (UNKNOWN, FAILED, REFUSED), SKIPPED when a stop left passes
+        unrun, else OK."""
+        classes = {r.cls.name for r in self.records if r.id in self._pass_ids and not r.skipped}
+        for name in ("UNKNOWN", "FAILED", "REFUSED"):
+            if name in classes:
+                return name
+        rep = self.plan.repeat
+        return "SKIPPED" if rep is not None and len(self._pass_log) < rep.times else "OK"
 
     def _write_results(self, verdict: Verdict, reason: str) -> dict[str, str]:
         """PLAN 5.10, 5.9 v4: ``recipe/steps.jsonl``, ``recipe/summary.json``, ``recipe/summary.md`` and ``results.json`` in the run folder,
@@ -1043,7 +1128,9 @@ class Runner:
             run_evidence.write_evidence(run_evidence.evidence_path(self.folder, evidence.FOLDER, name), data)
             hashes[name] = evidence.sha256_hex(data)
         ctx = self._results_ctx() if self._results_ctx is not None else ResultsContext()
-        steps = tuple({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []} for r in self.records)
+        steps = tuple({"name": r.id, "verdict": "SKIPPED" if r.skipped else r.cls.name, "tags": []} for r in self.records if r.id not in self._pass_ids)
+        if self._pass_ids:  # K23: one repeat entry (counts only) instead of one per occurrence, so 40 passes stay inside the step cap
+            steps += ({"name": "repeat", "verdict": self._repeat_verdict(), "tags": []},)
         ctx = dataclasses.replace(
             ctx, build_id=ctx.build_id or str(self._build_id() or ""), route=ctx.route or "recipe",
             tags=tuple(sorted({*ctx.tags, *(t.value for t in self.tags), *self._ledger})), steps=ctx.steps or steps[:256],

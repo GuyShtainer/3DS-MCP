@@ -11,6 +11,7 @@ windows).
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import math
 import re
@@ -54,6 +55,7 @@ from threeds_mcp.server.groups import TOOL_GROUP, Group
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 
+REPEAT_CALL_MAX_S = 600.0  # K23 (A6): one pass's call (the sleep to its mark, the pass, the finally reserve) must fit. Not the removed v5 segment cap
 QUIET_TOOL = "n3ds_quiet"
 QUIET_WINDOW_MARGIN_S = 2  # PLAN 4.8 v5: the open is n3ds_quiet(seconds = ceil(the window's worst case) + 2)
 QUIET_MAX_S = 3600  # n3ds_quiet's own range (0 to 3600)
@@ -85,6 +87,27 @@ class PlannedStep:
     guard_question: str  # "" or what the step may ask (PLAN 4.6.2)
     skipped: str = ""  # a camera step with skip_if_hidden whose tool is not registered: why, and calls is ()
     crash_leg: str = ""  # crash_check only (PLAN 4.6.1 v6): "catch" when a catch is live at this point of the main list, else "errf"
+    repeat_pass: int = -1  # K23: the pass of a [[repeat]] body step (its id is "<id>-p<pass>"); -1 for every other step
+
+
+@dataclass(frozen=True)
+class RepeatPlan:
+    """The unrolled ``[[repeat]]`` block (K23, A6). Pass ``k`` is segment ``first_segment + k``."""
+
+    times: int
+    every_s: int
+    first_segment: int
+    pass_worst_s: tuple[float, ...]  # per pass: its steps' budgets + RECIPE_BOUNDARY_MARGIN_S + the segment's lease check (LEASE_MARGIN_S)
+
+    @property
+    def late_risk(self) -> tuple[int, ...]:
+        """The passes whose worst case is over ``every_s``: they "may be late"."""
+        return tuple(k for k, worst in enumerate(self.pass_worst_s) if worst > self.every_s)
+
+    def pass_of(self, segment: int) -> int | None:
+        """The pass number of a segment, or ``None`` when the segment is not a pass."""
+        k = segment - self.first_segment
+        return k if 0 <= k < self.times else None
 
 
 @dataclass(frozen=True)
@@ -105,6 +128,7 @@ class Plan:
     held_rule: str = "enforced"  # "enforced" | "reported" (log_read_running on)
     finally_order: tuple[str, ...] = ()  # PLAN 4.7.1 v6, a running catch or none: finally step ids, override_clear, catch_end, close, the rest as written
     finally_order_stopped: tuple[str, ...] = ()  # ... a stopped catch: catch_end first, then override_clear, close, the rest as written
+    repeat: RepeatPlan | None = None  # K23: the unrolled block, when the recipe has one
 
     @property
     def main_steps(self) -> tuple[PlannedStep, ...]:
@@ -121,8 +145,12 @@ class Plan:
         return tuple(p for p in self.steps if p.segment == segment)
 
     def segment_budget_s(self, segment: int) -> float:
-        """The segment's worst case plus the finally reserve (PLAN 5.4); ``n3ds_recipe_next``'s deadline."""
-        return sum(p.budget_s for p in self.segment_steps(segment)) + self.finally_budget_s
+        """The segment's worst case plus the finally reserve (PLAN 5.4); ``n3ds_recipe_next``'s deadline. A repeat pass adds the
+        sleep to its mark (at most ``every_s``) and its boundary margin and lease check."""
+        extra = 0.0
+        if self.repeat is not None and self.repeat.pass_of(segment) is not None:
+            extra = self.repeat.every_s + RECIPE_BOUNDARY_MARGIN_S + LEASE_MARGIN_S
+        return sum(p.budget_s for p in self.segment_steps(segment)) + self.finally_budget_s + extra
 
 
 def tool_parameters(spec: ToolSpec) -> frozenset[str]:
@@ -245,6 +273,8 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         if not ctx.manifest.process_name:
             raise RecipeError("mismatch", f"{ctx.where(step)}: the manifest declares no process_name to close")
         return [("n3ds_kill", {"target": ctx.manifest.process_name})], 0.0
+    if do == "soak_summary":  # the runner passes the run's own folder name; the check-time value only has to be a valid run name
+        return [("n3ds_soak_summary", {"run": "run"})], 0.0
     if do in ("processes", "health", "home", "camera", "preflight"):
         return [(kind.tools[0], {})], 0.0
     if do == "clock":
@@ -511,14 +541,59 @@ def plan(
     if finally_budget > RECIPE_FINALLY_MAX_S:
         raise RecipeError("invalid", f"the [[finally]] list's worst case is {finally_budget:.0f} s; the cap is {RECIPE_FINALLY_MAX_S:.0f} s")
 
-    planned, segments = _segment(planned, finally_budget)
+    body_ids = {s.id for s in recipe.repeat.body} if recipe.repeat is not None else set()
+    templates = [p for p in planned if p.step.id in body_ids]
+    planned, segments = _segment([p for p in planned if p.step.id not in body_ids], finally_budget)
+    repeat_plan: RepeatPlan | None = None
     total = sum(p.budget_s for p in planned)
     lease = total + RECIPE_BOUNDARY_MARGIN_S * (segments - 1) + LEASE_MARGIN_S
+    if recipe.repeat is not None:
+        planned, repeat_plan, passes_total, passes_lease = _unroll(recipe.repeat, templates, planned, segments, finally_budget)
+        total += passes_total
+        lease += RECIPE_BOUNDARY_MARGIN_S + passes_lease  # the boundary into the block, then the passes
+        segments += recipe.repeat.times
+        notes.append(_repeat_note(repeat_plan, lease))
     if lease > LEASE_MAX_MINUTES * 60:
         raise RecipeError("invalid", f"needs a lease of {lease / 60:.0f} min; the guard grants at most {LEASE_MAX_MINUTES}")
     return Plan(recipe, manifest.name, full, wide, tuple(planned), finally_budget, total, lease, segments,
                 group.value, tuple(sorted(tools)), tuple(notes), checked, "reported" if flag_on else "enforced",  # type: ignore[arg-type]
-                *finally_orders(recipe.final))  # fmt: skip
+                *finally_orders(recipe.final), repeat=repeat_plan)  # fmt: skip
+
+
+def _unroll(block: Any, templates: list[PlannedStep], planned: list[PlannedStep], first_segment: int,
+            finally_budget: float) -> tuple[list[PlannedStep], RepeatPlan, float, float]:
+    """K23 (A6): unroll the ``[[repeat]]`` block at plan time. Pass ``k`` is one segment holding each body step whose ``every`` divides
+    ``k`` (an occurrence is the written step with the id ``<id>-p<k>``). The block sits after the main list and before the finally.
+
+    Returns the steps (main, the occurrences, finally), the ``RepeatPlan``, the occurrences' total budget and the passes' lease: the
+    sum over the passes of max(``every_s``, the pass's worst case), because the marks are absolute and a late pass never moves the
+    next mark. A pass whose call (the sleep, the pass, the finally reserve) is over ``REPEAT_CALL_MAX_S`` is ``invalid``."""
+    occurrences: list[PlannedStep] = []
+    worst: list[float] = []
+    for k in range(block.times):
+        cost = 0.0
+        for item in templates:
+            if k % item.step.every:
+                continue
+            step = dataclasses.replace(item.step, id=f"{item.step.id}-p{k}")
+            occurrences.append(dataclasses.replace(item, step=step, segment=first_segment + k, repeat_pass=k))
+            cost += item.budget_s
+        if len(occurrences) > _schema.REPEAT_UNROLLED_MAX:
+            raise RecipeError("invalid", f"[[repeat]] unrolls to more than {_schema.REPEAT_UNROLLED_MAX} steps")
+        worst.append(cost + RECIPE_BOUNDARY_MARGIN_S + LEASE_MARGIN_S)
+        call = block.every_s + worst[-1] + finally_budget
+        if call > REPEAT_CALL_MAX_S:
+            raise RecipeError("invalid", f"[[repeat]] pass {k}: its call needs {call:.0f} s (the sleep, the pass and the finally reserve); a call holds {REPEAT_CALL_MAX_S:.0f} s. Split the soak into two recipes")
+    main = [p for p in planned if not p.step.final]
+    final = [p for p in planned if p.step.final]
+    repeat = RepeatPlan(block.times, block.every_s, first_segment, tuple(worst))
+    return main + occurrences + final, repeat, sum(p.budget_s for p in occurrences), sum(max(float(block.every_s), w) for w in worst)
+
+
+def _repeat_note(repeat: RepeatPlan, lease_s: float) -> str:
+    risky = repeat.late_risk
+    late = f"; {len(risky)} pass(es) may be late (worst case over {repeat.every_s} s): {', '.join(map(str, risky[:12]))}{'...' if len(risky) > 12 else ''}" if risky else ""
+    return f"repeat: {repeat.times} passes, one every {repeat.every_s} s; lease about {lease_s / 60:.0f} min{late}"
 
 
 def _crash_legs(recipe: Recipe) -> dict[str, str]:

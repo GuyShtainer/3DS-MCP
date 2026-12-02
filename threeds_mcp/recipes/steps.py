@@ -491,6 +491,7 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _unbuilt("mem_freeze", "n3ds_mem_freeze", "irreversible", rev3=True),
     _t("cheats", (), None, rev3=True, refused="cheats is reserved and always refused"),
     _t("preflight", ("n3ds_preflight",), "observe"),
+    _t("soak_summary", ("n3ds_soak_summary",), "observe", final_ok=True, local=True),
     _t("ask_human", (), "act", final_ok=False,
        params=(Param("say", _say, True), Param("timeout_s", _int(*ASK_TIMEOUT_RANGE)), Param("drops_link", _bool))),
 ]))
@@ -507,6 +508,9 @@ PROOF_SAFE_STEPS = frozenset({"close", "install"})
 # A screen step needs a context set first by one of these (PLAN 4.6.1).
 CONTEXT_SETTERS = frozenset({"context", "launch", "catch"})
 SCREEN_STEPS = frozenset({"screenshot", "wait_change", "expect_screen"})
+# The steps a ``[[repeat]]`` body may hold (A6): observe and probe kinds only (``wait_global`` joins once K22's row lands).
+REPEAT_KINDS = frozenset({"screenshot", "expect_probe", "hang", "health", "preflight", "var"})
+REPEAT_EVERY_RANGE = (1, 60)
 FSMATRIX_NAME = "fsmatrix.csv"  # always held, whatever log_read_running says (PLAN 4.6.4, review 2 m8)
 
 

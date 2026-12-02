@@ -93,6 +93,7 @@ EXTRA = {
     "override": ('do = "override"\nvalues = { slider = 40 }', '[[finally]]\ndo = "override_clear"\n'),
     "override_clear": ('do = "override_clear"', ""),
     "audio": ('do = "audio"\nseconds = 5', ""),
+    "soak_summary": ('do = "soak_summary"', ""),
 }
 
 

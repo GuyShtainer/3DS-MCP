@@ -2,7 +2,7 @@
 
 A recipe is a safety input like a manifest: ``tomllib`` only, unknown keys refused (named), every value type- and
 range-checked, no expressions. ``parse_recipe`` is PLAN 4.11 step 1 and raises ``RecipeError("invalid", ...)`` (or
-``"hidden"`` for the two reserved shapes, the header key ``needs`` and the table ``[[repeat]]``); the later steps (match
+``"hidden"`` for a ``needs`` name this runner does not have); the later steps (match
 the manifest, match the server, inputs) are ``recipes.plan``. Nothing here reads a file, a socket or the console.
 """
 
@@ -22,6 +22,8 @@ from threeds_mcp.recipes.steps import (
     NOTE_MAX,
     ONLINE_DO,
     PROOF_SAFE_STEPS,
+    REPEAT_EVERY_RANGE,
+    REPEAT_KINDS,
     RETIRED_DO,
     SCREEN_STEPS,
     STEP_TYPES,
@@ -40,6 +42,11 @@ MAX_INPUTS = 16
 TITLE_MAX = 80
 RUN_S_RANGE = (300, 10_800)
 RUN_S_DEFAULT = 3600
+REPEAT_TIMES = (1, 120)  # [[repeat]] times (K23, A6)
+REPEAT_EVERY_S = (10, 600)  # [[repeat]] every_s
+REPEAT_BODY_MAX = 8  # steps in a [[repeat.step]] body
+REPEAT_UNROLLED_MAX = 1024  # steps the plan unrolls a block into
+NEEDS_KNOWN = frozenset({"repeat"})  # the features this runner has; any other name in ``needs`` is RECIPE_HIDDEN (D21)
 LOG_READ_RUNNING = "log_read_running"
 GDB_KILL = "gdb_kill"
 
@@ -49,14 +56,14 @@ CONSOLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _DIGEST = re.compile(r"[0-9A-Fa-f]{64}")
 _BUILD_ID = re.compile(r"[0-9A-Za-z._+-]{1,64}")
 _HEADER_KEYS = frozenset({"format", "name", "revision", "title", "app", "title_id", "manifest_digest", "max_run_s", "catch",
-                          "build", "inputs", "step", "finally"})  # fmt: skip
+                          "build", "inputs", "step", "finally", "needs", "repeat"})  # fmt: skip
 # Header keys the format reserves or retired: each answers in its own words instead of "unknown key".
-_RESERVED_HEADER = {"needs": "K23's", "repeat": "K23's"}  # RECIPE_HIDDEN (A16 H2)
 _RETIRED_HEADER = {
     "console": "the console is chosen at n3ds_recipe_start, not in the recipe",
     "diff": "diff the finished run: call n3ds_run_diff after n3ds_recipe_end",
 }  # RECIPE_INVALID (PLAN 4.2)
 _COMMON_KEYS = frozenset({"do", "id", "note", "on_fail", "timed", "console", "skip_if_hidden"})
+_REPEAT_KEYS = frozenset({"times", "every_s", "step"})
 _BUILD_KEYS = frozenset({"expect", "input", "require_proven"})
 _INPUT_KEYS = frozenset({"kind", "required", "note"})
 
@@ -110,11 +117,21 @@ class Step:
     console: str | None = None  # the step's console key, checked against the run's pin at start; never passed to a tool
     skip_if_hidden: bool = False
     note: str = ""
+    every: int = 1  # a [[repeat.step]] step runs on passes 0, every, 2 * every, ... (A6); 1 for every other step
 
     @property
     def type(self) -> StepType:
         """The step's row in ``STEP_TYPES``."""
         return STEP_TYPES[self.do]
+
+
+@dataclass(frozen=True)
+class RepeatBlock:
+    """``[[repeat]]`` (K23, A6): ``times`` passes ``every_s`` apart over ``body`` (at most 8 observe and probe steps)."""
+
+    times: int
+    every_s: int
+    body: tuple[Step, ...]
 
 
 @dataclass(frozen=True)
@@ -144,11 +161,12 @@ class Recipe:
     final: tuple[Step, ...]
     sha256: str
     catch: bool = False  # the header's catch: the default of every launch step's catch key (PLAN 4.2)
+    repeat: RepeatBlock | None = None  # K23: runs after the main list, before the finally
 
     @property
     def all_steps(self) -> tuple[Step, ...]:
-        """Main then finally."""
-        return self.steps + self.final
+        """Main, then the repeat body (as written), then finally."""
+        return self.steps + (self.repeat.body if self.repeat is not None else ()) + self.final
 
     @property
     def keyed_from(self) -> int:
@@ -219,9 +237,6 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
     except tomllib.TOMLDecodeError as exc:
         raise _bad(f"recipe is not valid TOML: {exc}") from None
     _walk_strings(table)
-    for key, owner in _RESERVED_HEADER.items():
-        if key in table:
-            raise RecipeError("hidden", f"recipe: {key!r} is reserved in format 1 (it needs K23, which is not built)")
     for key, why in _RETIRED_HEADER.items():
         if key in table:
             raise _bad(f"recipe: {key!r} is not a format 1 key ({why})")
@@ -251,22 +266,69 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
     if not RUN_S_RANGE[0] <= max_run <= RUN_S_RANGE[1]:
         raise _bad(f"max_run_s must be {RUN_S_RANGE[0]} to {RUN_S_RANGE[1]}")
     catch = _expect(table, "catch", bool, "recipe", default=False)
+    needs = _needs(table.get("needs"))
 
     inputs = _inputs(table.get("inputs", {}))
     build = _build(table.get("build"), inputs)
     main = _steps(table.get("step"), inputs, final=False, start=0)
-    final = _steps(table.get("finally", []), inputs, final=True, start=len(main), allow_empty=True)
+    repeat = _repeat(table.get("repeat"), inputs, len(main)) if "repeat" in table else None
+    if repeat is not None and "repeat" not in needs:
+        raise _bad('a recipe with [[repeat]] declares needs = ["repeat"]')
+    body = list(repeat.body) if repeat is not None else []
+    final = _steps(table.get("finally", []), inputs, final=True, start=len(main) + len(body), allow_empty=True)
 
-    _unique_ids(main + final)
+    flow = main + body  # the body runs after the main list: the catch, context, since and held-order rules follow that order
+    _unique_ids(flow + final)
     _windows(main)
-    catch_rules(main, final, catch)
-    _since_marks(main, final)
-    _context_before_screen(main)
-    held = held_order_issues(main, flag_on=log_read_running) + held_order_issues(final, flag_on=log_read_running)
+    catch_rules(flow, final, catch)
+    _since_marks(flow, final)
+    _context_before_screen(flow)
+    held = held_order_issues(flow, flag_on=log_read_running) + held_order_issues(final, flag_on=log_read_running)
     if held:
         raise _bad(held[0])
     return Recipe(version, name, revision, title, app, title_id.upper(), digest.lower() if digest else None,
-                  float(max_run), build, inputs, tuple(main), tuple(final), hashlib.sha256(data).hexdigest(), catch)  # fmt: skip
+                  float(max_run), build, inputs, tuple(main), tuple(final), hashlib.sha256(data).hexdigest(), catch, repeat)  # fmt: skip
+
+
+def _needs(raw: Any) -> frozenset[str]:
+    """The header's ``needs``: a list of feature names. A name this runner lacks is RECIPE_HIDDEN (D21): a runner without K23
+    answers the same for ``repeat``."""
+    if raw is None:
+        return frozenset()
+    if type(raw) is not list or not all(type(item) is str for item in raw):
+        raise _bad("recipe: needs must be a list of feature names")
+    for name in raw:
+        if name not in NEEDS_KNOWN:
+            raise RecipeError("hidden", f"recipe: needs {_shown(name)}, which this server does not have")
+    return frozenset(raw)
+
+
+def _int_range(table: Mapping[str, Any], key: str, bounds: tuple[int, int], where: str) -> int:
+    value = _expect(table, key, int, where, required=True)
+    if not bounds[0] <= value <= bounds[1]:
+        raise _bad(f"{where}: {key} must be {bounds[0]} to {bounds[1]}")
+    return value
+
+
+def _repeat(raw: Any, inputs: Mapping[str, InputSpec], start: int) -> RepeatBlock:
+    """``[[repeat]]``: one block (K23, A6) with ``times``, ``every_s`` and ``[[repeat.step]]`` body steps of the observe and probe
+    kinds. No nested repeat (``repeat`` is not a step key), no input kind, no ``ask_human``: each is refused as an unknown or
+    disallowed step."""
+    if type(raw) is not list or len(raw) != 1 or type(raw[0]) is not dict:
+        raise _bad("[[repeat]]: one block, a single [[repeat]] table")
+    table = raw[0]
+    _no_unknown(table, _REPEAT_KEYS, "[[repeat]]")
+    times = _int_range(table, "times", REPEAT_TIMES, "[[repeat]]")
+    every_s = _int_range(table, "every_s", REPEAT_EVERY_S, "[[repeat]]")
+    body_raw = table.get("step")
+    if type(body_raw) is not list or any(type(item) is not dict for item in body_raw):
+        raise _bad("[[repeat]]: missing required array [[repeat.step]] of tables")
+    if not 1 <= len(body_raw) <= REPEAT_BODY_MAX:
+        raise _bad(f"[[repeat.step]]: 1 to {REPEAT_BODY_MAX} steps")
+    body = tuple(_step(item, start + i, inputs, False, body=True) for i, item in enumerate(body_raw))
+    if all(step.every != 1 for step in body):
+        raise _bad("[[repeat.step]]: at least one step runs every pass (every = 1), or some passes would have no step")
+    return RepeatBlock(times, every_s, body)
 
 
 def _inputs(raw: Any) -> dict[str, InputSpec]:
@@ -328,7 +390,7 @@ def _steps(raw: Any, inputs: Mapping[str, InputSpec], *, final: bool, start: int
     return [_step(item, start + i, inputs, final) for i, item in enumerate(raw)]
 
 
-def _step(raw: dict[str, Any], index: int, inputs: Mapping[str, InputSpec], final: bool) -> Step:
+def _step(raw: dict[str, Any], index: int, inputs: Mapping[str, InputSpec], final: bool, *, body: bool = False) -> Step:
     do = _expect(raw, "do", str, f"step {index}", required=True)
     where = f"step {index} ({_shown(do)[1:-1]})"
     if do in RETIRED_DO:
@@ -342,13 +404,15 @@ def _step(raw: dict[str, Any], index: int, inputs: Mapping[str, InputSpec], fina
         raise _bad(f"{where}: {kind.refused}")
     if final and not kind.final_ok:
         raise _bad(f"{where}: not allowed in [[finally]] (clean-up and observation steps only)")
+    if body and do not in REPEAT_KINDS:
+        raise _bad(f"{where}: not allowed in [[repeat.step]] (observe and probe steps only: {', '.join(sorted(REPEAT_KINDS))})")
     for key, why in kind.retired_keys:
         if key in raw:
             raise _bad(f"{where}: {why}")
-    allowed = _COMMON_KEYS | kind.keys
+    allowed = _COMMON_KEYS | kind.keys | ({"every"} if body else frozenset())
     if not kind.open_keys:
         _no_unknown(raw, allowed, where)
-    step_id = _expect(raw, "id", str, where, default=f"{'f' if final else 's'}{index}")
+    step_id = _expect(raw, "id", str, where, default=f"{'f' if final else 'r' if body else 's'}{index}")
     if _SLUG.fullmatch(step_id) is None:
         raise _bad(f"{where}: id must be 1 to 32 characters of a-z 0-9 _ -")
     where = f"step {step_id!r} ({do})"
@@ -359,6 +423,9 @@ def _step(raw: dict[str, Any], index: int, inputs: Mapping[str, InputSpec], fina
     if on_fail == "continue" and not kind.observation:
         raise _bad(f'{where}: on_fail = "continue" is for observation steps only')
     timed = _timed(raw, where, index, kind, final)
+    every = _expect(raw, "every", int, where, default=1) if body else 1
+    if not REPEAT_EVERY_RANGE[0] <= every <= REPEAT_EVERY_RANGE[1]:
+        raise _bad(f"{where}: every must be {REPEAT_EVERY_RANGE[0]} to {REPEAT_EVERY_RANGE[1]}")
     console = _expect(raw, "console", str, where)
     if console is not None and CONSOLE_ID.fullmatch(console) is None:
         raise _bad(f"{where}: console is a console id (1 to 32 characters of a-z 0-9 _ -)")
@@ -385,7 +452,7 @@ def _step(raw: dict[str, Any], index: int, inputs: Mapping[str, InputSpec], fina
         except ParamError as exc:
             raise _bad(f"{where}: {param.name} {exc}") from None
     _cross_keys(do, params, where, final)
-    return Step(index, step_id, do, params, on_fail, timed, final, console, skip, note)  # type: ignore[arg-type]
+    return Step(index, step_id, do, params, on_fail, timed, final, console, skip, note, every)  # type: ignore[arg-type]
 
 
 def _timed(raw: Mapping[str, Any], where: str, index: int, kind: StepType, final: bool) -> str | None:

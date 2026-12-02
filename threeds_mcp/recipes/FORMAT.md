@@ -27,8 +27,8 @@ and `loader.py` (find the file). The design is `docs/phase4/PLAN.md` section 4.
 | `[build]` | `expect` = `input`, `any` or `none`; `input` names a `build_id` input; `require_proven` |
 | `[inputs.<name>]` | `kind` = `cia`, `build_id` or `text`; `required`; `note` |
 
-`needs` and `[[repeat]]` are reserved: a recipe using either is `RECIPE_HIDDEN` (they need K23). `console` and `diff`
-as header keys are `RECIPE_INVALID`.
+`needs` lists the features the recipe uses; this server has `repeat`, any other name is `RECIPE_HIDDEN`. A recipe with
+`[[repeat]]` must say `needs = ["repeat"]`. `console` and `diff` as header keys are `RECIPE_INVALID`.
 
 ## Steps
 
@@ -80,3 +80,43 @@ its list (`close`, `install`, or `processes` with the app absent), and between t
 Consecutive steps with the same `timed` label are one window: only `press`, `sequence`, `touch`, `swipe`, `home`,
 `sleep` and `launch` may be in one, and it needs `n3ds_quiet` (group `all`). One `n3ds_recipe_next` runs one step or one
 whole window.
+
+## Repeat (the soak run)
+
+```toml
+needs = ["repeat"]
+max_run_s = 10800          # a soak outlives the 3600 s default
+
+[[repeat]]
+times = 40                 # 1 to 120 passes
+every_s = 90               # 10 to 600 seconds between pass starts
+
+[[repeat.step]]
+do = "preflight"
+[[repeat.step]]
+do = "expect_probe"
+what = "counters"
+[[repeat.step]]
+do = "screenshot"
+every = 5                  # runs on passes 0, 5, 10 ...; at least one step must have every = 1
+
+[[finally]]
+do = "soak_summary"
+```
+
+- The block runs after the `[[step]]` list and before `[[finally]]`. One block; 1 to 8 body steps from `screenshot`,
+  `expect_probe`, `hang`, `health`, `preflight` and `var`. No input step, no nested block, no `ask_human`; anything else is
+  `RECIPE_INVALID`. `wait_global` is not allowed yet (it needs K22).
+- **One pass is one `n3ds_recipe_next`.** The call for pass k sleeps to its mark (start of pass 0 plus k times `every_s`,
+  never more than `every_s`), then runs the pass. A pass that starts after its mark is `late` (counted, never moved: the
+  marks are absolute). One call (the sleep, the pass, the finally reserve) must fit 600 s, or the recipe is `RECIPE_INVALID`.
+- The plan unrolls the block (at most 1,024 steps; the step ids read `<id>-p<pass>`). The lease is the sum over the passes of
+  the larger of `every_s` and the pass's worst case, plus the other steps and the finally. `n3ds_recipe_check` notes the
+  passes that may be late. Stop rules are unchanged: a refused or failed step ends the run and the finally runs.
+- Each pass appends a line to `recipe/soak-passes.jsonl` (probe counters, hang verdict, battery, screenshot names and
+  SHA-256) and touches the run's own live catch (`CatchSession.touch()`), so the 30-minute idle release never ends a
+  catch that a long soak keeps open. An ended or lost catch is never revived.
+- `soak_summary` (a `[[finally]]` step, tool `n3ds_soak_summary`, group `all`) writes `recipe/soak-summary.json`: frame p50 and
+  p99 per pass, the heap high-water mark and its slope per 10 minutes, the battery drop, hang verdicts, late and missed
+  passes. `results.json` carries one `repeat` entry (its worst class), `summary.json` a `repeat` block of counts and the SHA-256
+  of the two files.

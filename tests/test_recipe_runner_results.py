@@ -295,7 +295,7 @@ async def _wired_run(isolated_env: Any, *, bind: bool) -> tuple[Any, Any]:
 
         return dataclasses.replace(spec, fn=body)
 
-    specs = {name: stub(spec) for name, spec in make_specs().items()}
+    specs = {name: stub(spec) for name, spec in make_specs(without=("n3ds_soak_summary",)).items()}  # the real wiring registers the real one
     plan = run_plan(PRESS, "mini", specs=specs)
     outcome: dict[str, Any] = {}
 
