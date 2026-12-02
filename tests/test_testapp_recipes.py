@@ -171,6 +171,8 @@ def test_the_evidence_key_is_x_everywhere_and_never_y():
         counts = [s["check"]["csv_count"]["where"]["input"] for s in data["step"]
                   if s["do"] == "expect_log" and "csv_count" in s["check"]]
         assert presses == [[EVIDENCE]] and counts == [EVIDENCE], name
+        checks = [s["check"] for s in data["step"] if s["do"] == "expect_log" and "csv_count" in s["check"]]
+        assert checks == [{"csv_count": {"where": {"input": EVIDENCE, "edge": "down"}, "op": "==", "value": 1}}], name
         assert "evidence key is X" in (FOLDER / f"{name}.toml").read_text()
     assert "## Evidence key" in FORMAT_MD.read_text()
 
