@@ -22,6 +22,7 @@ import anyio
 from threeds_mcp.config import ir_port, resolve_host, state_dir
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.tools import build_recipe_tools
+from threeds_mcp.recipes.soak import build_soak_tools
 from threeds_mcp.run.diff import build_diff_tools
 from threeds_mcp.run.tools import build_run_tools
 from threeds_mcp.server.asyncguard import AsyncGuard
@@ -107,6 +108,7 @@ def assemble(
                                   effects_left=effects_left))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
                                    lambda: console.calibration.param("shot_noise")))
+    registry.add(*build_soak_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs"))
     registry.add(*extra_specs)
     return registry, gate
 
