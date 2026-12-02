@@ -37,7 +37,8 @@ from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unkn
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 MIN_SECONDS = 1.0
-MAX_SECONDS = 30.0
+MAX_SECONDS = 30.0  # the room microphone's cap
+MAX_CABLE_SECONDS = 300.0  # the cable input's cap (K13b: a drift clip needs 120 s or more; about 9.6 MB at 16 kHz mono)
 SAMPLE_RATE = 16000  # mono, 16-bit: enough for tone, level, click and gap checks, and cheap to read in pure Python
 ENV_AUDIO_DEVICE = "THREEDS_MCP_AUDIO_DEVICE"
 ROOM_MIC_FLAG = "room-mic-yes"
@@ -449,10 +450,15 @@ def analyse(samples: Sequence[int], rate: int) -> Analysis:
                     tuple(round(i * 1000 / rate) for i in found), listed)
 
 
-def read_wav(path: Path) -> tuple[list[int], int]:
-    """The samples and rate of a 16-bit mono WAV; raise ``AudioError`` for anything else."""
+def max_seconds(input_name: object) -> float:
+    """The longest capture for ``input_name``: ``MAX_CABLE_SECONDS`` for "cable", ``MAX_SECONDS`` for anything else."""
+    return MAX_CABLE_SECONDS if input_name == "cable" else MAX_SECONDS
+
+
+def read_wav(path: Path, longest: float = MAX_SECONDS) -> tuple[list[int], int]:
+    """The samples and rate of a 16-bit mono WAV of at most about ``longest`` seconds; raise ``AudioError`` for anything else."""
     try:
-        if path.stat().st_size > (MAX_SECONDS + 1) * SAMPLE_RATE * 2 + 4096:
+        if path.stat().st_size > (longest + 1) * SAMPLE_RATE * 2 + 4096:
             raise AudioError("the clip is larger than a capture of the longest length can be")
         with wave.open(str(path), "rb") as handle:
             if handle.getsampwidth() != 2 or handle.getnchannels() != 1:
@@ -514,10 +520,11 @@ def _stamp(now: float) -> str:
 
 
 def audio_budget(args: Any) -> ToolBudget:
-    """Capture length plus the device listing and the analysis; no input is sent to the console (lease 0)."""
+    """Capture length plus the device listing and the analysis; no input is sent to the console (lease 0). The length is
+    clamped at the input's own cap (300 s for the cable, 30 s for the room), so a 300 s cable capture gets 328 s."""
     raw = args.get("seconds", 5.0)
     seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 5.0
-    return ToolBudget(min(max(seconds, MIN_SECONDS), MAX_SECONDS) + LIST_TIMEOUT_S + CAPTURE_SLACK_S + 10.0, 0.0)
+    return ToolBudget(min(max(seconds, MIN_SECONDS), max_seconds(args.get("input", "cable"))) + LIST_TIMEOUT_S + CAPTURE_SLACK_S + 10.0, 0.0)
 
 
 def build_audio_tools(
@@ -533,16 +540,17 @@ def build_audio_tools(
     dry" counter of the running helper v2 app (None where nothing can); ``directory`` is the state folder."""
 
     async def n3ds_audio_capture(session: GateSession, seconds: float = 5.0, input: str = "cable") -> ToolResult:  # noqa: A002
-        """Record 1 to 30 s from the Mac's audio input (input="cable": the console's headphone socket plugged into a Mac audio input named in THREEDS_MCP_AUDIO_DEVICE)
+        """Record 1 to 300 s (input="room": 1 to 30 s) from the Mac's audio input (input="cable": the console's headphone socket plugged into a Mac audio input named in THREEDS_MCP_AUDIO_DEVICE)
         with ffmpeg and report numbers: peak and RMS in dBFS, a loudness figure per 100 ms, the strongest frequency, clicks and
         gaps (near-silent stretches inside a tone). With a helper v2 build running the ndsp "ran dry" counter is read before
         and after and put beside the gaps. input="room" uses the Mac's own microphone and is REFUSED unless Guy said yes for
         this run; the reply then says "room sound". The clip stays in the run folder; the reply carries numbers only.
         One capture at a time on the Mac (audio_busy), and it uses one of the two stream slots (stream_busy)."""
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not MIN_SECONDS <= seconds <= MAX_SECONDS:
-            return refused(Reason.BAD_ARGUMENT, f"seconds is {MIN_SECONDS:g} to {MAX_SECONDS:g}")
         if input not in ("cable", "room"):
             return refused(Reason.BAD_ARGUMENT, 'input is "cable" or "room"')
+        longest = max_seconds(input)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not MIN_SECONDS <= seconds <= longest:
+            return refused(Reason.BAD_ARGUMENT, f"seconds is {MIN_SECONDS:g} to {longest:g} for input={input}")
         state = directory()
         room = input == "room"
         run = getattr(console, "run", None)
@@ -588,7 +596,7 @@ def build_audio_tools(
         after = await _read_dry(session)
         if done.returncode != 0:
             return failed(Reason.INTERNAL, f"ffmpeg failed (exit {done.returncode}): {done.stderr.strip()[-200:] or 'no message'}")
-        samples, rate = await anyio.to_thread.run_sync(lambda: read_wav(out))
+        samples, rate = await anyio.to_thread.run_sync(lambda: read_wav(out, max_seconds("room" if room else "cable")))
         result = await anyio.to_thread.run_sync(lambda: analyse(samples, rate))
         text = describe(result, room=room) + "; " + dry_note(before, after, len(result.gaps))
         check_no_raw_bytes(text)

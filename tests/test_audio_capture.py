@@ -198,7 +198,7 @@ async def test_no_audio_device_at_all_is_input_absent(tmp_path):
 
 async def test_bad_arguments_are_refused(tmp_path):
     spec, runner = rig(tmp_path)
-    for kw in ({"seconds": 0.5}, {"seconds": 31}, {"input": "usb"}):
+    for kw in ({"seconds": 0.5}, {"seconds": 300.5}, {"input": "usb"}):
         res = await call(spec, **kw)
         assert res.reason is Reason.BAD_ARGUMENT
     assert runner.commands == []
@@ -401,7 +401,7 @@ async def test_the_locks_are_freed_after_a_failed_capture_and_after_a_bad_wav(tm
     spec, _ = rig(tmp_path, code=1)
     assert (await call(spec)).cls is ResultClass.FAILED
     spec, _ = rig(tmp_path / "b")
-    monkeypatch.setattr(audio, "read_wav", lambda _p: (_ for _ in ()).throw(audio.AudioError("bad")))
+    monkeypatch.setattr(audio, "read_wav", lambda _p, _longest=0: (_ for _ in ()).throw(audio.AudioError("bad")))
     assert (await call(spec)).cls is ResultClass.FAILED
     monkeypatch.undo()
     with capture_locks(tmp_path / "b"):  # both would raise if a lock were still held
@@ -594,3 +594,40 @@ def test_a_dropout_is_a_gap_not_two_clicks(hz):
         clip[int(start * RATE) : int((start + 0.02) * RATE)] = [0] * int(0.02 * RATE)
     a = analyse(clip, RATE)
     assert len(a.gaps) == 3 and a.clicks == 0
+
+
+# ---- the cable cap (K13b): 300 s for the cable, 30 s for the room -----------------------------------------------------
+async def test_the_cable_takes_300_s_and_refuses_300_5(tmp_path):
+    spec, runner = rig(tmp_path)
+    assert (await call(spec, seconds=300, input="cable")).cls is ResultClass.OK
+    assert runner.commands[-1][0][runner.commands[-1][0].index("-t") + 1] == "300"
+    runner.commands.clear()
+    res = await call(spec, seconds=300.5, input="cable")
+    assert res.reason is Reason.BAD_ARGUMENT and runner.commands == []
+
+
+async def test_the_room_stays_at_30_s_even_with_the_yes(tmp_path):
+    (tmp_path / audio.ROOM_MIC_FLAG).write_text("r1")
+    spec, runner = rig(tmp_path, current=RUN)
+    res = await call(spec, seconds=31, input="room")
+    assert res.reason is Reason.BAD_ARGUMENT and runner.commands == []
+    assert (await call(spec, seconds=30, input="room")).cls is ResultClass.OK
+
+
+def test_the_budget_follows_the_inputs_own_cap():
+    assert audio.audio_budget({"seconds": 300, "input": "cable"}).deadline_s == 300 + 8 + 10 + 10
+    assert audio.audio_budget({"seconds": 300}).deadline_s == 328  # the default input is the cable
+    assert audio.audio_budget({"seconds": 300, "input": "room"}).deadline_s == 30 + 8 + 10 + 10
+    assert audio.audio_budget({"seconds": 5, "input": "cable"}).deadline_s == 5 + 28
+
+
+def test_the_size_guard_follows_the_cable_cap(tmp_path):
+    cable_cap = audio.MAX_CABLE_SECONDS
+    ok_clip, big_clip = tmp_path / "ok.wav", tmp_path / "big.wav"
+    write_wav(ok_clip, [0] * int(RATE * cable_cap))
+    write_wav(big_clip, [0] * int(RATE * 301.5))
+    assert len(audio.read_wav(ok_clip, cable_cap)[0]) == RATE * 300
+    with pytest.raises(audio.AudioError):
+        audio.read_wav(big_clip, cable_cap)
+    with pytest.raises(audio.AudioError):  # the room's own cap still refuses the 300 s clip
+        audio.read_wav(ok_clip, audio.MAX_SECONDS)
