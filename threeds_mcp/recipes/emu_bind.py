@@ -106,6 +106,9 @@ def shots_of(records: Sequence[Any], new_files: set[str]) -> dict[str, str]:
     return {name: out[name] for name in sorted(out)}
 
 
+HARNESS_ONLY_ARGS = frozenset({"audio", "plant"})  # emulator-side switches in the factory args: not recipe inputs
+
+
 class EmuBinding:
     """The bound seams. ``bind(services)`` is called once ``RecipeServices`` can be made; until then ``seams()`` answers REFUSED
     ``recipe_hidden`` through the tool's own default."""
@@ -220,7 +223,8 @@ class EmuBinding:
 
     def harness_factory(self, environ: Mapping[str, str] | None = None, **kw: Any) -> HarnessFactory:
         def seed(recipe: str, args: Mapping[str, str]) -> Mapping[str, bytes]:
-            return emu_seed.script_seed(self.resolve)(recipe, args)
+            recipe_args = {k: v for k, v in args.items() if k not in HARNESS_ONLY_ARGS}  # B2: the recipe never declared these
+            return emu_seed.script_seed(self.resolve)(recipe, recipe_args)
 
         return batch_factory(app=self._app, workdir=self._workdir, environ=environ, seed_files=seed, **kw)
 

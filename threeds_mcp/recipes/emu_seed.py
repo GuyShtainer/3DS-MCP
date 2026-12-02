@@ -53,12 +53,15 @@ def run_frames(seed: Mapping[str, bytes], plant_hold: int) -> int:
 def script_seed(resolve: Callable[[str, Mapping[str, str]], Any], read: Callable[[str], bytes] = lambda path: Path(path).read_bytes()
                 ) -> Callable[[str, Mapping[str, str]], dict[str, bytes]]:
     """The adapter ``batch_factory(seed_files=...)`` wants (N8): ``(recipe, args)`` to the seed files of the recipe's ``script`` step.
-    ``resolve`` is the K7-3 seam (a ``Plan``, or anything else when the recipe cannot be made: no seed then). ``read`` gets the same
+    ``resolve`` is the K7-3 seam (a ``Plan``; anything else, a refusal, raises ``ValueError`` naming why: never a silent empty seed). ``read`` gets the same
     file path the console's ``n3ds_probe_script`` is sent. No script step gives ``{}``; a bad or oversize script raises ``ValueError``,
     an unreadable file ``OSError``."""
 
     def seed(recipe: str, args: Mapping[str, str]) -> dict[str, bytes]:
         plan = resolve(recipe, args)
+        if not hasattr(plan, "steps"):  # B2: a recipe that could not be resolved is a named failure, never "no script"
+            why = str(getattr(plan, "text", "") or "the recipe could not be resolved")
+            raise ValueError(f"the recipe could not be resolved for the seed: {why[:100]}")
         for planned in getattr(plan, "steps", ()):
             for call in planned.calls:
                 if call.tool == "n3ds_probe_script":
