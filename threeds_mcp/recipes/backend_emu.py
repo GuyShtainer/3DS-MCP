@@ -52,6 +52,7 @@ MAX_QUIET_S = 600  # a quiet window longer than this is refused (it would run 36
 SUPPORTED_DO = frozenset({"launch", "close", "press", "sequence", "touch", "swipe", "screenshot", "sleep", "audio"})
 SLEEP_TOOL = "emu_sleep"
 AUDIO_TOOL = "emu_audio"  # K13b ruling 2: an ``audio`` step with input "cable" runs ``seconds`` x 60 frames with the audio kept
+AUDIO_MARGIN_S = 60.0  # B1: the emulator keeps about this much audio each side of an audio step (the console's clip starts later than the step)
 EMU_CLIP_MAX_S = 600.0  # S2: a run's audio past this is not kept (the cable capture is 300 s; the rest is boot and slack)
 PAD_BUTTONS = frozenset({"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT"})
 _PLAIN_KEY = re.compile(r"[a-z][a-z0-9_]{0,19}")
@@ -62,7 +63,12 @@ class HarnessError(RuntimeError):
 
 
 class EmulatorUnavailable(RuntimeError):
-    """The harness is not installed, or the host it was asked for cannot run it. The tool answers REFUSED ``emulator_unavailable``."""
+    """The harness is not installed, or the host it was asked for cannot run it. The tool answers REFUSED ``emulator_unavailable``
+    (or the ``reason`` given: a recipe that cannot be resolved for the seed is ``bad_argument``)."""
+
+    def __init__(self, message: str = "", reason: Reason = Reason.EMULATOR_UNAVAILABLE) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def emu_host(env: Mapping[str, str]) -> str:
@@ -127,6 +133,20 @@ class AudioClip:
         return AudioClip(self.samples[first:last], self.channels, self.rate, end_frame - start_frame)
 
 
+    def window_around(self, start_frame: int, end_frame: int, margin_s: float = AUDIO_MARGIN_S) -> tuple[AudioClip, float] | None:
+        """B1: ``(clip, lead_s)``: the step's frames with up to ``margin_s`` of the run's audio either side (as far as the run has any), and
+        the seconds of that clip before the step starts. None when the step's own span is not covered (see ``window``)."""
+        if self.window(start_frame, end_frame) is None:
+            return None
+        margin = round(margin_s * FPS)
+        first, last = max(0, start_frame - margin), min(self.frames, end_frame + margin)
+        wide = self.window(first, last)
+        if wide is None:
+            return None
+        per_frame = len(self.samples) / self.channels / self.frames
+        return wide, (start_frame - first) * per_frame / self.rate
+
+
 class ClipTooLong(ValueError):
     """The emulator's audio is longer than ``EMU_CLIP_MAX_S`` (S2): it is not kept, and the audio compare says so."""
 
@@ -186,6 +206,14 @@ class LazpyHarness:
     def position(self) -> int:
         """Guest frames run so far."""
         return self._frames
+
+    def audio_status(self) -> str:
+        """"" when the run's audio is being kept, else why not (New 1)."""
+        if self._audio_over:
+            return f"the emulator's audio is longer than {EMU_CLIP_MAX_S:g} s: it is not kept"
+        if not self._audio_on:
+            return "the run was not asked to keep audio (audio=true)"
+        return "" if self._audio_bytes else "the emulator produced no audio"
 
     def audio_clip(self) -> AudioClip | None:
         """The audio of every frame run so far (stereo), or None when it was not asked for or nothing came out."""
@@ -272,8 +300,8 @@ def _window_numbers(harness: Harness, start: int, end: int) -> dict[str, Any]:
         window = clip.window(start, end) if isinstance(clip, AudioClip) else None
         if window is None:
             return {}
-        mono = array.array("h", (int(v) for v in audiocmp.to_mono(window.samples, window.channels)))
-        found = console_audio.analyse(mono, window.rate)
+        light, rate = audiocmp.decimate(audiocmp.to_mono(window.samples, window.channels), window.rate)  # New 2: 16 kHz, not 32 kHz, into analyse
+        found = console_audio.analyse(array.array("h", (int(v) for v in light)), round(rate))
     except (ClipTooLong, HarnessError, console_audio.AudioError, audiocmp.AudioCompareError, ValueError):
         return {}
     return {"window_seconds": round(found.seconds, 2), "peak_dbfs": round(found.peak_db, 1), "rms_dbfs": round(found.rms_db, 1),
@@ -396,14 +424,22 @@ class EmuExecutor:
         frames = max(1, round(float(args["seconds"]) * FPS))
         harness = self._need()
         where = getattr(harness, "position", None)
+        status_of = getattr(harness, "audio_status", None)
         start = int(where()) if callable(where) else None
         await self._run(harness.advance, frames)
         data: dict[str, Any] = {"frames": frames}
+        numbers: dict[str, Any] = {}
         if start is not None:
             end = int(where())
             self.audio_spans[str(args.get("step", ""))] = (start, end)
             data.update(start_frame=start, end_frame=end)
-            data.update(await self._run(_window_numbers, harness, start, end))
+            numbers = await self._run(_window_numbers, harness, start, end)
+            data.update(numbers)
+        why = str(await self._run(status_of)) if callable(status_of) else ("" if numbers else "the emulator harness has no audio for this step")
+        if why:  # New 1: the step is OK only when audio was kept; otherwise the run ends UNPROVEN here, with the reason
+            return refused(Reason.EMULATOR_UNAVAILABLE, f"{EMULATOR_TAG}: ran {frames} frames but the audio was not kept: {why}")
+        if callable(status_of) and start is not None:  # B1: run on, so the audio after the step is kept for the compare's search
+            await self._run(harness.advance, round(AUDIO_MARGIN_S * FPS))
         return _tagged(f"ran {frames} frames of guest time with the audio kept", **data)
 
     async def _screenshot(self, args: Mapping[str, Any]) -> ToolResult:

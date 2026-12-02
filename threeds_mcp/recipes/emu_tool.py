@@ -278,15 +278,18 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
     if not isinstance(emu_clip, AudioClip):
         return skip("the emulator captured no audio" if emu_clip is None else str(emu_clip)[:120])
     _size, step, clip_path = max(pairs)
-    window = emu_clip.window(*(spans or {})[step])
-    if window is None:
+    around = emu_clip.window_around(*(spans or {})[step])  # B1: the step's frames and the run's audio about 60 s either side
+    if around is None:
         return skip(f"the emulator's clip does not cover step {step}'s frames")
+    window, lead_s = around
     try:
         samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
         console_mono = audiocmp.to_mono(samples)
         if audiocmp.is_silent(console_mono):  # N1: nothing was heard (cable not plugged, a denied input): not a difference of the emulator
             return skip(f"the console clip of step {step} is silent")
-        compared = audiocmp.compare_audio(console_mono, rate, audiocmp.to_mono(window.samples, window.channels), window.rate)
+        light_console, console_rate = audiocmp.decimate(console_mono, rate)
+        light_emu, emu_rate = audiocmp.decimate(audiocmp.to_mono(window.samples, window.channels), window.rate)
+        compared = audiocmp.compare_audio(light_console, console_rate, light_emu, emu_rate, origin_s=lead_s)
     except (console_audio.AudioError, audiocmp.AudioCompareError, OSError) as exc:
         return skip(f"{type(exc).__name__}: {str(exc)[:100]}")
     if compared.unmeasured:
@@ -368,7 +371,7 @@ def build_emu_tools(
         try:
             probe = await anyio.to_thread.run_sync(harness_factory, host, recipe, args)  # a real boot takes minutes: not on the event loop
         except EmulatorUnavailable as exc:
-            return refused(Reason.EMULATOR_UNAVAILABLE, str(exc))
+            return refused(exc.reason, str(exc))
         used: list[Harness] = [probe]
         try:  # B1: from here to the end, whatever instance is left is closed
             hardware = await seams.hardware(session, recipe, both)

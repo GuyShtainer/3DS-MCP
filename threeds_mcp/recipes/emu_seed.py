@@ -50,6 +50,10 @@ def run_frames(seed: Mapping[str, bytes], plant_hold: int) -> int:
     return lead + BOOT_SLACK_FRAMES + script_frames(script)
 
 
+class UnresolvedRecipe(ValueError):
+    """The recipe could not be resolved for the seed (an undeclared input, say): the caller's argument is wrong, not the emulator."""
+
+
 def script_seed(resolve: Callable[[str, Mapping[str, str]], Any], read: Callable[[str], bytes] = lambda path: Path(path).read_bytes()
                 ) -> Callable[[str, Mapping[str, str]], dict[str, bytes]]:
     """The adapter ``batch_factory(seed_files=...)`` wants (N8): ``(recipe, args)`` to the seed files of the recipe's ``script`` step.
@@ -61,7 +65,7 @@ def script_seed(resolve: Callable[[str, Mapping[str, str]], Any], read: Callable
         plan = resolve(recipe, args)
         if not hasattr(plan, "steps"):  # B2: a recipe that could not be resolved is a named failure, never "no script"
             why = str(getattr(plan, "text", "") or "the recipe could not be resolved")
-            raise ValueError(f"the recipe could not be resolved for the seed: {why[:100]}")
+            raise UnresolvedRecipe(f"the recipe could not be resolved for the seed: {why[:100]}")
         for planned in getattr(plan, "steps", ()):
             for call in planned.calls:
                 if call.tool == "n3ds_probe_script":

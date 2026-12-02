@@ -62,16 +62,27 @@ def _render(events, seconds, delay_s=0.0, rate=4000):
     return render(events, seconds, rate=rate, delay_s=delay_s)
 
 
-def test_s1_a_best_lag_at_the_search_edge_is_not_measured():
-    import math  # noqa: PLC0415
-
+def test_s1_a_lag_past_half_the_clip_is_not_a_number():
+    """With the coarse pass a lag is searched wherever half of the shorter clip still overlaps; one beyond that is never a number."""
     from threeds_mcp.recipes.audiocmp import compare_audio  # noqa: PLC0415
 
-    def swell(delay_s):  # a slow 20 s swell: the overlap at 5 s still correlates well, and the true lag (6 s) lies past the search
-        return [int(12000 * (1 + math.sin(2 * math.pi * (i / 4000 - delay_s) / 20)) / 2 * math.sin(i * 0.4)) for i in range(4000 * 40)]
+    events = _train(40.0)
+    got = compare_audio(_render(events, 40.0, delay_s=30.0), 4000, _render(events, 40.0), 4000)  # the console's copy starts 30 s late: most of it is lost
+    assert got.differs or got.offset_ms is None  # never a clean measured offset
 
-    got = compare_audio(swell(6.0), 4000, swell(0.0), 4000)
-    assert got.offset_ms is None and "edge" in got.unmeasured and got.differs is False
+
+def test_s1_rest_a_weak_best_lag_at_the_search_edge_is_never_a_number():
+    """S1 rest: a best lag at the edge of the search with a coefficient under 0.5 used to come back as +-5000 ms next to "audio differs"."""
+    import random  # noqa: PLC0415
+
+    from threeds_mcp.recipes.audiocmp import offset_search  # noqa: PLC0415
+
+    rng = random.Random(5)
+    ref = [abs(rng.gauss(0, 1)) for _ in range(3000)]
+    edge = 100
+    other = [0.0] * edge + [0.38 * v + abs(rng.gauss(0, 1)) for v in ref]  # a weak copy exactly at the edge lag
+    offset, corr, _why = offset_search(ref, other, edge)
+    assert corr < 0.5 and offset is None
 
 
 def test_s1_a_periodic_clip_one_loop_away_is_ambiguous():
@@ -199,3 +210,164 @@ async def test_ruling_2_the_audio_step_advances_the_frames_and_marks_its_span():
         done = await run_emulator(plan, Path(tmp) / "run", lambda: harness, run_id="emu-t")
     assert harness.log[-1] == ("advance", 120) and done.audio_spans == {audio_id: (180, 300)}  # 3 s of sleep, then 2 s of audio
     assert audio_id not in done.skipped
+
+
+# ---- fix round 2 ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("late_s", [8, 15, 25])
+async def test_b1_c_a_console_clip_that_starts_late_reads_the_right_offset(tmp_path, late_s):
+    """B1 (review test c): the same audio on both sides; the console's clip starts ``late_s`` after the emulator's step does (the launch, the
+    script's probe, the device listing). It reads that lag, never "audio differs"."""
+    from tests.test_audio_compare import RATE, AudioHarness, plan_of_audio, stereo_clip, train, write_mono_wav, render  # noqa: PLC0415
+    from tests.test_emu_vs_hw import hardware_folder, tool  # noqa: PLC0415
+    from threeds_mcp.server.results import ok  # noqa: PLC0415
+
+    events, plan = train(90.0), plan_of_audio(30, 10)  # the step starts at frame 600 (10 s) and runs 30 s
+
+    async def hardware(session, recipe, inputs):
+        run = hardware_folder(tmp_path / "runs", "hw-1", 10)
+        whole = render(events, 90.0)
+        write_mono_wav(tmp_path / "runs" / run / "audio" / "audio-1.wav", whole[(10 + late_s) * RATE : (40 + late_s) * RATE])
+        return ok("ran", run=run, audio_steps={plan.steps[-1].step.id: "audio-1.wav"})
+
+    res = await tool(tmp_path, AudioHarness(stereo_clip(events, 90.0)), hardware=hardware, plan=plan)(None, "mini", audio=True)
+    assert res.data["audio_state"] == "compared", res.data
+    assert res.data["audio_differs"] is False and res.data["audio_offset_ms"] == pytest.approx(-late_s * 1000.0, abs=20.0)
+
+
+async def test_b1_c_a_lag_beyond_the_kept_audio_is_not_compared(tmp_path):
+    from tests.test_audio_compare import RATE, AudioHarness, plan_of_audio, stereo_clip, train, write_mono_wav, render  # noqa: PLC0415
+    from tests.test_emu_vs_hw import hardware_folder, tool  # noqa: PLC0415
+    from threeds_mcp.server.results import ok  # noqa: PLC0415
+
+    events, plan = train(200.0), plan_of_audio(30, 10)
+
+    async def hardware(session, recipe, inputs):
+        run = hardware_folder(tmp_path / "runs", "hw-1", 10)
+        write_mono_wav(tmp_path / "runs" / run / "audio" / "audio-1.wav", render(events, 200.0)[150 * RATE : 180 * RATE])  # 140 s after the step: past the emulator's audio
+        return ok("ran", run=run, audio_steps={plan.steps[-1].step.id: "audio-1.wav"})
+
+    res = await tool(tmp_path, AudioHarness(stereo_clip(events, 90.0)), hardware=hardware, plan=plan)(None, "mini", audio=True)
+    assert res.data["audio_state"].startswith("not compared") or res.data.get("audio_differs") is True  # never a clean measured offset
+
+
+def test_b1_the_window_around_a_span_keeps_about_60_s_each_side():
+    import array  # noqa: PLC0415
+
+    from threeds_mcp.recipes.backend_emu import AudioClip  # noqa: PLC0415
+
+    clip = AudioClip(array.array("h", [1] * (100 * 2 * 300)), 2, 100, 300 * 60)  # 300 s at 100 Hz stereo
+    wide, lead = clip.window_around(100 * 60, 130 * 60)
+    assert lead == pytest.approx(60.0) and len(wide.samples) / 2 / 100 == pytest.approx(150.0)
+    near, lead = clip.window_around(10 * 60, 40 * 60)  # the run's own start limits the margin before
+    assert lead == pytest.approx(10.0) and len(near.samples) / 2 / 100 == pytest.approx(100.0)
+    assert clip.window_around(290 * 60, 400 * 60) is None
+
+
+def test_s2_rest_a_run_over_the_keep_cap_does_not_ask_the_job_for_audio(tmp_path):
+    from threeds_mcp.recipes.backend_emu import EMU_CLIP_MAX_S, FPS  # noqa: PLC0415
+    from threeds_mcp.recipes.backend_emu_batch import BatchHarness, RecordingHarness  # noqa: PLC0415
+
+    rec = RecordingHarness(audio=True)
+    rec.advance(int(EMU_CLIP_MAX_S * FPS) + 60)
+    timeline = rec.timeline()
+    assert timeline.audio is False and "not kept" in timeline.audio_off and "audio" not in timeline.document()
+    batch = BatchHarness(tmp_path / "a.3dsx", tmp_path / "w", tmp_path / "wrap", False, {}, {})
+    assert batch.spec(timeline, {})["pull"] == []  # nothing is written or pulled
+    short = RecordingHarness(audio=True)
+    short.advance(600)
+    assert short.timeline().audio is True and batch.spec(short.timeline(), {})["pull"] == ["audio.wav"]
+
+
+async def test_new1_the_emulator_audio_step_is_ok_only_when_audio_was_kept(tmp_path):
+    from tests.test_audio_compare import AudioHarness, plan_of_audio  # noqa: PLC0415
+    from threeds_mcp.recipes.backend_emu import run_emulator  # noqa: PLC0415
+
+    plan = plan_of_audio(2, 0)
+    audio_id = plan.steps[-1].step.id
+    done = await run_emulator(plan, tmp_path / "run", lambda: AudioHarness(None), run_id="emu-n1")  # the harness has no audio
+    record = next(r for r in done.records if r.id == audio_id)
+    assert record.cls.name == "REFUSED" and "audio was not kept" in record.text and done.verdict != "PASS"
+
+
+async def test_new1_a_harness_that_says_why_not_gives_that_reason(tmp_path):
+    from tests.test_audio_compare import AudioHarness, plan_of_audio  # noqa: PLC0415
+    from threeds_mcp.recipes.backend_emu import run_emulator  # noqa: PLC0415
+
+    class Off(AudioHarness):
+        def audio_status(self):
+            return "the emulator's audio is longer than 600 s: it is not kept"
+
+    plan = plan_of_audio(2, 0)
+    done = await run_emulator(plan, tmp_path / "run", lambda: Off(None), run_id="emu-n1b")
+    record = next(r for r in done.records if r.id == plan.steps[-1].step.id)
+    assert record.cls.name == "REFUSED" and "longer than 600 s" in record.text
+
+
+async def test_new1_with_audio_kept_the_step_is_ok_and_runs_on_for_the_margin(tmp_path):
+    from tests.test_audio_compare import AudioHarness, plan_of_audio, stereo_clip, train  # noqa: PLC0415
+    from threeds_mcp.recipes.backend_emu import run_emulator  # noqa: PLC0415
+
+    class On(AudioHarness):
+        def audio_status(self):
+            return ""
+
+    plan = plan_of_audio(2, 0)
+    harness = On(stereo_clip(train(5.0), 5.0))
+    done = await run_emulator(plan, tmp_path / "run", lambda: harness, run_id="emu-n1c")
+    record = next(r for r in done.records if r.id == plan.steps[-1].step.id)
+    assert record.cls.name == "OK" and harness.log[-1] == ("advance", 3600) and harness.log[-2] == ("advance", 120)
+
+
+def test_new2_the_window_is_decimated_to_16_khz_before_the_analysis():
+    import array  # noqa: PLC0415
+
+    from threeds_mcp.recipes.audiocmp import decimate  # noqa: PLC0415
+
+    light, rate = decimate(array.array("d", range(32728)), 32728.0)
+    assert rate == pytest.approx(16364.0) and len(light) == 16364 and light[0] == pytest.approx(0.5)
+    same, rate = decimate(array.array("d", range(10)), 16000.0)
+    assert rate == 16000.0 and len(same) == 10
+
+
+async def test_new2_the_step_numbers_are_taken_from_the_decimated_window(tmp_path, monkeypatch):
+    from tests.test_audio_compare import AudioHarness, plan_of_audio, stereo_clip, train  # noqa: PLC0415
+    from threeds_mcp.recipes.backend_emu import run_emulator  # noqa: PLC0415
+    from threeds_mcp.screens import audio as console_audio  # noqa: PLC0415
+
+    rates: list[float] = []
+    real = console_audio.analyse
+    monkeypatch.setattr(console_audio, "analyse", lambda samples, rate, *a, **k: (rates.append(rate), real(samples, rate, *a, **k))[1])
+    plan = plan_of_audio(2, 0)
+    await run_emulator(plan, tmp_path / "run", lambda: AudioHarness(stereo_clip(train(5.0), 5.0)), run_id="emu-n2")
+    from tests.test_audio_compare import EMU_RATE  # noqa: PLC0415
+
+    assert rates and rates[0] == pytest.approx(EMU_RATE / (EMU_RATE // 16000)) and rates[0] <= 16500
+
+
+def test_b2_rest_the_seed_lookup_refusal_is_bad_argument(tmp_path):
+    from threeds_mcp.recipes.backend_emu_batch import batch_factory  # noqa: PLC0415
+    from threeds_mcp.recipes import emu_seed  # noqa: PLC0415
+
+    bad = emu_seed.script_seed(lambda r, a: refused(Reason.BAD_ARGUMENT, "input 'zz' is not declared"))
+    app = tmp_path / "a.3dsx"
+    app.write_bytes(b"x")
+    factory = batch_factory(app=lambda recipe: app, seed_files=bad, workdir=lambda: tmp_path, environ={})
+    from threeds_mcp.recipes.backend_emu import EmulatorUnavailable  # noqa: PLC0415
+
+    with pytest.raises(EmulatorUnavailable) as raised:
+        factory("pc", "rec", {"zz": "1"})
+    assert raised.value.reason is Reason.BAD_ARGUMENT
+
+
+def test_n2_rest_the_clip_of_a_step_is_read_from_real_step_records():
+    from threeds_mcp.recipes.emu_bind import audio_files_of  # noqa: PLC0415
+    from threeds_mcp.recipes.runner import StepRecord  # noqa: PLC0415
+    from threeds_mcp.server.results import ResultClass  # noqa: PLC0415
+
+    records = [
+        StepRecord(1, "shot", "screenshot", False, ResultClass.OK, data={"file": "shot.png"}),
+        StepRecord(2, "listen", "audio", False, ResultClass.OK, data={"file": "audio-2026.wav"}),
+        StepRecord(3, "later", "audio", False, ResultClass.OK, data={}),
+        StepRecord(4, "skipped", "audio", False, ResultClass.OK, skipped="not on the emulator"),
+    ]
+    assert audio_files_of(records) == {"listen": "audio-2026.wav"}

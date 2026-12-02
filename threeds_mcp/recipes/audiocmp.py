@@ -24,7 +24,11 @@ from operator import mul
 
 ENVELOPE_MS = 10.0
 WINDOW_STEPS = 100  # one drift window: 1 s of 10 ms envelope steps
-MAX_OFFSET_MS = 5000.0  # the whole-clip offset is searched this far each way
+MAX_OFFSET_MS = 5000.0  # a periodic rival of the best offset farther than this is "ambiguous" (the tie rule's reach)
+COARSE_MS = 100.0  # B1: the first offset pass runs on 100 ms envelopes over every lag that overlaps at least half of the shorter clip
+COARSE_MIN_OVERLAP = 0.5
+FINE_REACH_STEPS = 30  # B1: the 10 ms pass looks this many steps (300 ms) each way of the coarse lag
+TARGET_RATE = 16000  # a clip is decimated to about this rate before the analysis (the envelope needs no more)
 WINDOW_REACH_STEPS = 40  # a window looks this many steps (400 ms) each way of the whole-clip offset
 MIN_DRIFT_SECONDS = 120.0  # below this the drift is "not measured" (6 ms over 30 s is under one envelope step)
 MIN_DRIFT_WINDOWS = 20  # a line is fitted only from this many windows with a usable lag
@@ -133,12 +137,12 @@ def _parabola(left: float, mid: float, right: float) -> float:
 
 
 def offset_search(reference: Sequence[float], other: Sequence[float], max_steps: int, step_ms: float = ENVELOPE_MS,
-                  ) -> tuple[float | None, float, str]:
+                  centre: int = 0) -> tuple[float | None, float, str]:
     """``(offset_ms, coefficient, why)``: the lag of ``other`` against ``reference`` (positive when ``other`` comes later) at the
     peak of their normalised cross-correlation, refined below one step by a parabola. The coefficient is the Pearson coefficient
     of the overlap at the best whole-step lag. ``offset_ms`` is None, with ``why``, when either envelope is flat, when the best lag
     is at the edge of the search (S1: the true lag may lie beyond it) or when a second peak outside ``WINDOW_REACH_STEPS`` is
-    within ``PEAK_TIE`` of the best (periodic audio: one loop away looks as good)."""
+    within ``PEAK_TIE`` of the best (periodic audio: one loop away looks as good). Lags run ``centre`` +- ``max_steps`` (steps)."""
     a, b = _centred(reference), _centred(other)
     if not any(abs(v) > 1e-9 for v in a) or not any(abs(v) > 1e-9 for v in b):
         return None, 0.0, "a clip's envelope is flat (silence or one steady tone)"
@@ -158,13 +162,14 @@ def offset_search(reference: Sequence[float], other: Sequence[float], max_steps:
             return 0.0
         return sum(map(mul, a[lo:hi], b[lo + lag : hi + lag])) / math.sqrt(energy)
 
-    scores = {lag: score(lag) for lag in range(-max_steps, max_steps + 1)}
+    scores = {lag: score(lag) for lag in range(centre - max_steps, centre + max_steps + 1)}
     best = max(scores, key=lambda lag: scores[lag])
     lo, hi = max(0, -best), min(len(reference), len(other) - best)
     coefficient = _pearson(reference[lo:hi], other[lo + best : hi + best]) if hi > lo else 0.0
-    if coefficient < MIN_CORR:  # no good match anywhere: that is "audio differs", not an offset to doubt
-        return _fine(best, scores, step_ms), coefficient, ""
-    if abs(best) >= max_steps:
+    at_edge = abs(best - centre) >= max_steps
+    if coefficient < MIN_CORR:  # no good match anywhere: that is "audio differs", never a number at the edge of the search (S1)
+        return (None if at_edge else _fine(best, scores, step_ms)), coefficient, ""
+    if at_edge:
         return None, coefficient, f"the best lag is at the edge of the {max_steps * step_ms / 1000:g} s search: the clips do not cover the same span"
     rivals = [lag for lag, value in scores.items()
               if abs(lag - best) > WINDOW_REACH_STEPS and value >= scores[best] - PEAK_TIE
@@ -173,6 +178,55 @@ def offset_search(reference: Sequence[float], other: Sequence[float], max_steps:
         other_lag = min(rivals, key=lambda lag: abs(lag - best))
         return None, coefficient, f"ambiguous (periodic audio): lags {best * step_ms:g} ms and {other_lag * step_ms:g} ms fit alike"
     return _fine(best, scores, step_ms), coefficient, ""
+
+
+def coarse_search(reference: Sequence[float], other: Sequence[float], step_ms: float = COARSE_MS,
+                  ) -> tuple[int | None, float, str]:
+    """B1: ``(lag_steps, score, why)`` of ``other`` against ``reference`` over every lag whose overlap is at least half of the shorter
+    envelope (so a clip that starts tens of seconds later than the emulator's window is found). ``lag_steps`` is None, with ``why``, when
+    an envelope is flat, when the best lag is the last one that overlaps enough (the true lag may lie beyond) or when a second peak
+    farther than ``MAX_OFFSET_MS`` is within ``PEAK_TIE`` of the best (periodic audio)."""
+    a, b = _centred(reference), _centred(other)
+    if not any(abs(v) > 1e-9 for v in a) or not any(abs(v) > 1e-9 for v in b):
+        return None, 0.0, "a clip's envelope is flat (silence or one steady tone)"
+    pre_a, pre_b = [0.0], [0.0]
+    for v in a:
+        pre_a.append(pre_a[-1] + v * v)
+    for v in b:
+        pre_b.append(pre_b[-1] + v * v)
+    least = max(10, math.ceil(COARSE_MIN_OVERLAP * min(len(a), len(b))))
+
+    def score(lag: int) -> float | None:
+        lo, hi = max(0, -lag), min(len(a), len(b) - lag)
+        if hi - lo < least:
+            return None
+        energy = (pre_a[hi] - pre_a[lo]) * (pre_b[hi + lag] - pre_b[lo + lag])
+        return 0.0 if energy <= 1e-12 else sum(map(mul, a[lo:hi], b[lo + lag : hi + lag])) / math.sqrt(energy)
+
+    scores = {lag: v for lag in range(-(len(a) - least), len(b) - least + 1) if (v := score(lag)) is not None}
+    if not scores:
+        return None, 0.0, "the clips are too short to compare"
+    best = max(scores, key=lambda lag: (round(scores[lag], 9), -abs(lag)))  # equal scores (a looped clip): the smallest lag
+    if best - 1 not in scores or best + 1 not in scores:
+        return None, scores[best], "the best lag is at the edge of the span where the clips overlap by half: the clips do not cover the same span"
+    reach = int(MAX_OFFSET_MS / step_ms)
+    rivals = [lag for lag, value in scores.items()
+              if abs(lag - best) > reach and value >= scores[best] - PEAK_TIE
+              and value >= scores.get(lag - 1, -2.0) and value >= scores.get(lag + 1, -2.0)]
+    if rivals and scores[best] >= MIN_CORR:
+        other_lag = min(rivals, key=lambda lag: abs(lag - best))
+        return None, scores[best], f"ambiguous (periodic audio): lags {best * step_ms:g} ms and {other_lag * step_ms:g} ms fit alike"
+    return best, scores[best], ""
+
+
+def decimate(samples: Sequence[float], rate: float, target: float = TARGET_RATE) -> tuple[Sequence[float], float]:
+    """New 2: ``samples`` averaged in blocks of ``rate // target`` (1 = untouched), as a compact array, and the new rate."""
+    k = int(rate // target)
+    if k < 2:
+        return samples, rate
+    blocks = len(samples) // k
+    lanes = [samples[c : blocks * k : k] for c in range(k)]
+    return array.array("d", (sum(vals) / k for vals in zip(*lanes))), rate / k
 
 
 def _fine(best: int, scores: dict[int, float], step_ms: float) -> float:
@@ -241,17 +295,28 @@ def _level_db(env: Sequence[float]) -> float:
 
 
 def compare_audio(console: Sequence[float], console_rate: float, emulator: Sequence[float], emulator_rate: float,
-                  *, max_offset_ms: float = MAX_OFFSET_MS) -> AudioCompare:
+                  *, origin_s: float = 0.0) -> AudioCompare:
     """Compare a console clip with an emulator clip (both mono: see ``to_mono``; rates may differ). The offset is the console's
     against the emulator's (positive: the console is later; with a drift fitted, its lag at the start of the clip); the drift is the slope of the windows' lags (positive: the console's
     sound is stretched); the level difference is the console's loudness minus the emulator's, in dB, averaged over the windows
-    that are loud on both sides. Raises ``AudioCompareError`` for an empty clip."""
+    that are loud on both sides. Raises ``AudioCompareError`` for an empty clip.
+
+    B1: the offset is found in two passes: a coarse one (100 ms envelopes, every lag that overlaps at least half of the shorter clip) and
+    then the 10 ms pass within ``FINE_REACH_STEPS`` of it. The emulator clip may therefore hold margin audio either side of the step's span;
+    ``origin_s`` is where in the emulator clip the step starts, and the offset is reported against that moment."""
     env_emu = envelope(emulator, emulator_rate)
     env_con = envelope(console, console_rate)
     seconds = min(len(env_emu), len(env_con)) * ENVELOPE_MS / 1000.0
-    offset, corr, why = offset_search(env_emu, env_con, int(max_offset_ms / ENVELOPE_MS))
-    if offset is None and why.startswith("a clip's envelope is flat"):
+    coarse, coarse_score, why = coarse_search(envelope(emulator, emulator_rate, COARSE_MS), envelope(console, console_rate, COARSE_MS))
+    if coarse is None and why.startswith("a clip's envelope is flat"):
         return AudioCompare(seconds, None, 0.0, None, f"not measured: {why}", None, True)
+    if coarse is None:
+        if coarse_score < MIN_CORR:  # no good match anywhere: "audio differs", never an offset
+            return AudioCompare(seconds, None, coarse_score, None, "not measured: the audio differs", None, True)
+        return AudioCompare(seconds, None, coarse_score, None, f"not measured: {why}", None, False, unmeasured=why)  # S1: never a number
+    offset, corr, why = offset_search(env_emu, env_con, FINE_REACH_STEPS, ENVELOPE_MS, round(coarse * COARSE_MS / ENVELOPE_MS))
+    if offset is None and not why:  # a weak match at the edge of the fine pass: differs, no number (S1)
+        return AudioCompare(seconds, None, corr, None, "not measured: the audio differs", None, True)
     if offset is None:  # S1: never a number, never "differs False" as if it were measured
         return AudioCompare(seconds, None, corr, None, f"not measured: {why}", None, False, unmeasured=why)
     centre = round(offset / ENVELOPE_MS)
@@ -260,11 +325,12 @@ def compare_audio(console: Sequence[float], console_rate: float, emulator: Seque
     for start in range(0, len(env_emu) - WINDOW_STEPS + 1, WINDOW_STEPS):
         lag_ms, window_corr = _window_lag(env_emu, env_con, start, centre, WINDOW_REACH_STEPS, ENVELOPE_MS)
         lo = start + centre
+        if lo < 0 or lo + WINDOW_STEPS > len(env_con):  # B1: margin audio the console clip does not reach is not a window of the compare
+            continue
         diff: float | None = None
-        if 0 <= lo and lo + WINDOW_STEPS <= len(env_con):
-            loud_emu, loud_con = _level_db(env_emu[start : start + WINDOW_STEPS]), _level_db(env_con[lo : lo + WINDOW_STEPS])
-            if loud_emu > QUIET_DB and loud_con > QUIET_DB:
-                diff = loud_con - loud_emu
+        loud_emu, loud_con = _level_db(env_emu[start : start + WINDOW_STEPS]), _level_db(env_con[lo : lo + WINDOW_STEPS])
+        if loud_emu > QUIET_DB and loud_con > QUIET_DB:
+            diff = loud_con - loud_emu
         reads.append(WindowRead(start * ENVELOPE_MS / 1000.0, lag_ms, window_corr, diff))
         if lag_ms is not None and window_corr >= WINDOW_MIN_CORR:
             points.append((start * ENVELOPE_MS / 1000.0 + WINDOW_STEPS * ENVELOPE_MS / 2000.0, lag_ms))
@@ -275,10 +341,11 @@ def compare_audio(console: Sequence[float], console_rate: float, emulator: Seque
     else:
         fitted = fit_drift(points)
         if fitted is not None:
-            drift, offset = fitted[0], fitted[1]  # the offset is then the lag at the start of the clip, not its average
+            drift, offset = fitted[0], fitted[1] + fitted[0] / 1000.0 * origin_s  # the offset is then the lag at the step's start, not its average
         else:
             drift = None
         note = CLOCKS_NOTE if drift is not None else f"not measured: only {len(points)} windows had a usable lag"
+    offset += origin_s * 1000.0  # the lag against the emulator's window, moved to the step's own start
     differs = corr < MIN_CORR
     weak = tuple(r.start_s for r in reads if r.corr < MIN_CORR)[:MAX_LISTED] if differs else ()
     return AudioCompare(seconds, offset, corr, drift, note, level, differs, weak, tuple(reads))
@@ -313,5 +380,5 @@ def describe(result: AudioCompare) -> str:
     return f"audio offset {result.offset_ms:+.1f} ms (console later when positive), coefficient {result.corr:.2f}, {drift}{level}"
 
 
-__all__ = ["AudioCompare", "AudioCompareError", "WindowRead", "as_data", "compare_audio", "describe", "envelope", "fit_drift",
+__all__ = ["AudioCompare", "AudioCompareError", "WindowRead", "as_data", "coarse_search", "compare_audio", "decimate", "describe", "envelope", "fit_drift",
            "is_silent", "offset_and_corr", "offset_search", "to_mono"]

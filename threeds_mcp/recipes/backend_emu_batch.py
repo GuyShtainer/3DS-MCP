@@ -43,6 +43,7 @@ import anyio.to_thread
 
 from threeds_mcp.recipes.backend_emu import (
     EMU_CLIP_MAX_S,
+    FPS,
     AudioClip,
     ClipTooLong,
     EmuRun,
@@ -56,6 +57,7 @@ from threeds_mcp.recipes.backend_emu import (
     run_emulator,
 )
 from threeds_mcp.recipes import emu_seed
+from threeds_mcp.server.results import Reason
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.screens.image import Pixels, encode_png
 
@@ -95,6 +97,7 @@ class Timeline:
     shots: tuple[int, ...]
     reads: tuple[tuple[int, int], ...]
     audio: bool = False  # K13b: the job keeps the run's audio out and brings it back as ``audio.wav``
+    audio_off: str = ""  # S2: why audio was asked for but is not requested from the job (the run is over the keep-cap)
 
     def document(self) -> dict[str, Any]:
         doc: dict[str, Any] = {"v": TIMELINE_VERSION, "frames": self.frames, "inputs": [list(r) for r in self.inputs], "shots": list(self.shots)}
@@ -164,6 +167,10 @@ class RecordingHarness:
     def audio_clip(self) -> AudioClip | None:
         return None  # pass 1 runs nothing: the clip comes from the job
 
+    def audio_status(self) -> str:
+        """Pass 1 expects the audio when it was asked for (the job decides later; pass 2 then reports what came back)."""
+        return "" if self.audio else "the run was not asked to keep audio (audio=true)"
+
     def close(self) -> None:
         self.closed = True
 
@@ -178,6 +185,9 @@ class RecordingHarness:
             raise HarnessError(f"the plan runs {frames} frames; the batch limit is {MAX_FRAMES}")
         reads = list(prefetch)
         reads += [r for r in dict.fromkeys(self.read_ranges) if not _covers(reads, *r)]
+        if self.audio and frames > EMU_CLIP_MAX_S * FPS:  # S2: a run over the keep-cap is not asked for audio: no write, no pull of a file nobody can use
+            return Timeline(frames, tuple(self.inputs), tuple(distinct), tuple(reads), False,
+                            f"the emulator's audio is longer than {EMU_CLIP_MAX_S:g} s ({frames} frames): it is not kept")
         return Timeline(frames, tuple(self.inputs), tuple(distinct), tuple(reads), self.audio)
 
 
@@ -237,6 +247,12 @@ class ReplayHarness:
         if self._audio_error:
             raise ClipTooLong(self._audio_error)
         return self._audio
+
+    def audio_status(self) -> str:
+        """"" when the job brought the run's audio back, else why not (New 1)."""
+        if self._audio_error:
+            return self._audio_error
+        return "" if self._audio is not None else "the job brought back no audio (audio off, or the job kept none)"
 
     def close(self) -> None:
         self.closed = True
@@ -475,7 +491,8 @@ def batch_factory(
         try:
             seed = seed_files(recipe, args) if callable(seed_files) else dict(seed_files or {})
         except (ValueError, OSError) as exc:  # N8: a bad, oversize or unreadable script is a refusal here, not a late failure in kit.log
-            raise EmulatorUnavailable(f"the script for the emulator's SD seed is not usable: {_scrub(exc, 100)}") from exc
+            reason = Reason.BAD_ARGUMENT if isinstance(exc, emu_seed.UnresolvedRecipe) else Reason.EMULATOR_UNAVAILABLE
+            raise EmulatorUnavailable(f"the script for the emulator's SD seed is not usable: {_scrub(exc, 100)}", reason) from exc
         folder = Path(workdir()) / f"job-{time.time_ns()}"
         if host == HOST_MAC:  # EMU_HOST=mac, by hand: libazahar-py in this process, step by step
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -540,7 +557,7 @@ async def run_emulator_batch(
             job = await anyio.to_thread.run_sync(config.run_job, timeline)
             whole = job.stopped_by == "frames" and job.frames == timeline.frames  # B1: the library's own finish value, and every frame
             replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads, call_end=rec.call_end,
-                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio, audio_error=job.audio_error, initial=rec.initial)
+                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio, audio_error=job.audio_error or timeline.audio_off, initial=rec.initial)
         except (EmulatorUnavailable, HarnessError) as exc:
             why = str(exc)
         except OSError as exc:
