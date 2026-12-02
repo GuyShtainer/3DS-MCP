@@ -779,9 +779,18 @@ static void shutdown_app(app_t *a) {
 	gfxExit();
 }
 
+// The place a recipe's `break` step stops at (K7-4 break). A breakpoint needs code, and no normal run reaches this: it sits
+// behind a g_mode value the app never sets. noinline + used + the reference in main keep it through --gc-sections.
+__attribute__((noinline, used)) void mcp_break_target(void) {
+	__asm__ volatile("");
+}
+
 int main(int argc, char **argv) {
 	(void)argc;
 	(void)argv;
+	if (g_mode > MODE_3D) {   // never true in a normal run; makes the linker keep mcp_break_target
+		mcp_break_target();
+	}
 	if (peerctr_pending()) {   // MC-4: a run file waits, so this launch is a peer-mode session
 		return peerctr_main();
 	}
