@@ -53,6 +53,7 @@ static Thread g_thread;
 static aptHookCookie g_cookie;
 static volatile int g_stop;
 static int g_inited, g_hooked, g_fs_ref;
+static int g_core_id, g_tprio; /* the probe thread's core and priority: the sound drain thread takes the same */
 
 mcpprobe_core *mcpprobe_ctr_core(void)
 {
@@ -186,6 +187,7 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 	p.plat.point = NULL;
 	mcpprobe_ctr_fs_fill(&p.plat);
 	mcpprobe_override_ctr_params(&p);
+	mcpprobe_snd_ctr_params(&p);
 	p.lock.ctx = NULL;
 	p.lock.try_lock = l_try;
 	p.lock.unlock = l_unlock;
@@ -223,6 +225,8 @@ int mcpprobe_init(const mcpprobe_config *cfg)
 		g_core.ok = 0;
 		return -1;
 	}
+	g_core_id = core;
+	g_tprio = tprio;
 	aptHook(&g_cookie, apt_cb, NULL); /* registered from the main thread, before mcpprobe_start */
 	g_hooked = 1;
 	g_inited = 1;
@@ -242,6 +246,7 @@ void mcpprobe_start(void)
 		mcpprobe_core_start(&g_core);
 		LightEvent_Signal(&g_wake);
 		mcpprobe_v2_ctr_start();
+		(void)mcpprobe_snd_ctr_start(g_core_id, g_tprio); /* ABI 1.4: the sound drain thread (a no-op when the tap is compiled out) */
 	}
 }
 
@@ -252,6 +257,15 @@ int mcpprobe_exit(void)
 		return 0;
 	}
 	mcpprobe_stdout_flush();
+	mcpprobe_snd_ctr_exit(); /* ABI 1.4: end a running capture (bits 0 and 5), clear the pointer, wait 10 ms ... */
+	{
+		/* ... then give the probe thread its tick to write the end chunk: after mcpprobe_core_stop no FS call starts */
+		int waited;
+		for (waited = 0; waited < 40 && mcpprobe_snd_ctr_pending(); waited++) {
+			LightEvent_Signal(&g_wake);
+			svcSleepThread(25000000LL); /* 25 ms x 40 = 1 s at most */
+		}
+	}
 	mcpprobe_core_stop(&g_core); /* no FS call starts from here on; the tick ends at its next check */
 	mcpprobe_v2_ctr_exit();
 	__atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);

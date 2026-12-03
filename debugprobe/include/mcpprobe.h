@@ -70,6 +70,11 @@ void mcpprobe_idle_stop(void);
    end. mcpprobe_ndsp_peak: the largest |sample| of n signed 16-bit samples the app is about to play (PCM16 only). */
 void mcpprobe_ndsp_queue(int chn, struct tag_ndspWaveBuf *buf);
 void mcpprobe_ndsp_peak(const int16_t *pcm, uint32_t n);
+
+/* ---- ABI 1.4, the sound tap (INTEGRATION.md section 5d). ---- */
+/* Store the capture pointer at once while a sound capture runs (the drain thread stores it every 20 ms anyway). For an app that queues
+   through ndspChnWaveBufAdd and wants its first 20 ms after an ndspInit too: call it right after ndspInit. A no-op outside a capture. */
+void mcpprobe_snd_attach(void);
 /* An app that links citro3d: call mcpprobe_c3d_frame_begin(flags) in place of C3D_FrameBegin(flags) (it returns citro3d's result)
    and mcpprobe_c3d_frame_end(flags) in place of C3D_FrameEnd(flags). Begin is where citro3d waits for the previous frame, so
    begin carries the hang watch: a call that did not return in MCPPROBE_GPU_HANG_MS counts as a hang. End never waits; it only

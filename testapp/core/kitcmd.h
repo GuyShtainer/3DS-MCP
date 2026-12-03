@@ -24,6 +24,11 @@ typedef enum {
  * chord button newly pressed this frame (`down`). Anything else is MCP_KIT_NONE. */
 mcp_kit_cmd mcp_kit_from_chord(uint32_t held, uint32_t down);
 
+/* SW-1b: "tone_s=<1..300>" is the looping tone (the sound tap's sitting source). The seconds, or 0 for anything else (0, 301,
+ * a sign, a leading zero, junk, NULL). mcp_kit_from_arg maps a valid one to MCP_KIT_TONE. */
+#define MCP_KIT_TONE_S_MAX 300
+int mcp_kit_tone_seconds(const char *arg);
+
 /* The command an argv[1] names ("crash", ..., "plant", "plant=1"); anything else is MCP_KIT_NONE. */
 mcp_kit_cmd mcp_kit_from_arg(const char *arg);
 
