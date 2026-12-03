@@ -64,6 +64,8 @@ T_TITLE_LIST = 0x40
 T_INSTALL_BEGIN = 0x41
 T_INSTALL_END = 0x42
 T_TITLE_DELETE = 0x43
+T_APP_LAUNCH = 0x44  # PROTOCOL.md v3.8: run a title in the foreground, optionally caught before its first instruction
+T_APP_CLOSE = 0x45  # v3.8: end the running application through NS (PM as the fallback)
 T_STREAM_START = 0x28
 T_STREAM_SET = 0x29
 T_STREAM_STOP = 0x2A
@@ -189,6 +191,8 @@ class ErrorCode(IntEnum):
     NOT_EMPTY = 27
     NO_SPACE = 28
     BAD_FB = 29
+    NO_CATCH = 30  # APP_LAUNCH with catch did not catch the title (detail 1 no launch, 2 not caught, 3 other title, 4 debugger off)
+    NS = 31  # the NS launch or close failed; detail = the NS result code
 
 
 def error_name(code: int) -> str:
@@ -912,3 +916,87 @@ def decode_install_phase(payload: bytes) -> tuple[int, int]:
 def encode_title_delete(op_id: bytes, title_id: int, also_ticket: bool) -> bytes:
     """TITLE_DELETE (bulk): op id, ``u64`` title id, ``u8`` also-ticket."""
     return _op_id(op_id) + struct.pack("<QB", title_id, 1 if also_ticket else 0)
+
+
+# ---- APP_LAUNCH / APP_CLOSE (PROTOCOL.md v3.8, section 4 rows 0x44 and 0x45) ---------------------------------------------
+APP_LAUNCH_LEN = 36
+APP_CLOSE_LEN = 24
+APP_LAUNCH_REPLY_LEN = 15
+APP_CLOSE_REPLY_LEN = 10
+APP_MEDIA_SD = 1
+APP_MODE_LAUNCH = 0  # launch through NS
+APP_MODE_WAIT = 1  # wait for a launch by someone else
+APP_FLAG_CATCH = 1
+APP_WAIT_MIN_MS = 1000
+APP_WAIT_MAX_MS = 30000
+APP_TITLE_HIGH = 0x00040000  # an application: the high word of its title id (PLAN 5, "Application test")
+
+
+def is_application_title(title_id: int) -> bool:
+    """True when the title id's high word is 00040000 (an SD application), the only kind APP_LAUNCH accepts."""
+    return 0 <= title_id < 2**64 and title_id >> 32 == APP_TITLE_HIGH
+
+
+def encode_app_launch(op_id: bytes, title_id: int, *, mode: int, catch: bool, wait_ms: int, ns_flags: int = 0, media: int = APP_MEDIA_SD) -> bytes:
+    """APP_LAUNCH (control, 36 bytes): op id, ``u64`` title id, ``u8`` media (1 = SD), ``u8`` mode (0 NS launch, 1 wait for a
+    launch by someone else), ``u8`` flags (bit 0 catch), ``u8`` 0, ``u32`` NS launch flags (mode 0 only), ``u16`` wait_ms, ``u16`` 0.
+    A value the console would refuse as ``TOO_BIG`` or ``BAD_FRAME`` is a ``FrameError`` here, so nothing is sent."""
+    if not is_application_title(title_id):
+        raise FrameError("APP_LAUNCH takes the id of an SD application (high word 00040000)")
+    if mode not in (APP_MODE_LAUNCH, APP_MODE_WAIT):
+        raise FrameError("APP_LAUNCH mode is 0 (launch) or 1 (wait for a launch)")
+    if not APP_WAIT_MIN_MS <= wait_ms <= APP_WAIT_MAX_MS:
+        raise FrameError(f"APP_LAUNCH wait_ms is {APP_WAIT_MIN_MS} to {APP_WAIT_MAX_MS}")
+    if not 0 <= ns_flags <= _U32:
+        raise FrameError("APP_LAUNCH NS launch flags are a u32")
+    if mode == APP_MODE_WAIT and ns_flags != 0:
+        raise FrameError("APP_LAUNCH NS launch flags are for mode 0 only")
+    if not 0 <= media <= _U8:
+        raise FrameError("APP_LAUNCH media is a u8")
+    flags = APP_FLAG_CATCH if catch else 0
+    return _op_id(op_id) + struct.pack("<QBBBBIHH", title_id, media, mode, flags, 0, ns_flags, wait_ms, 0)
+
+
+@dataclass(frozen=True)
+class AppLaunchReply:
+    """The OK of APP_LAUNCH: ``caught`` (the process stopped before its first instruction, held for a client), its process id,
+    the PM launch flags read back, the NS result and the ms waited."""
+
+    caught: bool
+    pid: int
+    pm_flags: int
+    ns_result: int
+    waited_ms: int
+
+
+def decode_app_launch_reply(payload: bytes) -> AppLaunchReply:
+    """APP_LAUNCH OK: 15 bytes, ``u8`` caught (0 or 1), ``u32`` pid, ``u32`` PM flags, ``u32`` NS result, ``u16`` waited ms."""
+    if len(payload) != APP_LAUNCH_REPLY_LEN:
+        raise FrameError("an APP_LAUNCH reply is 15 bytes")
+    caught, pid, pm_flags, ns_result, waited = struct.unpack("<BIIIH", payload)
+    if caught > 1:
+        raise FrameError("an APP_LAUNCH reply's caught byte is 0 or 1")
+    return AppLaunchReply(bool(caught), pid, pm_flags, ns_result, waited)
+
+
+def encode_app_close(op_id: bytes, title_id: int) -> bytes:
+    """APP_CLOSE (control, 24 bytes): op id, ``u64`` title id."""
+    if not is_application_title(title_id):
+        raise FrameError("APP_CLOSE takes the id of an SD application (high word 00040000)")
+    return _op_id(op_id) + struct.pack("<Q", title_id)
+
+
+@dataclass(frozen=True)
+class AppCloseReply:
+    """The OK of APP_CLOSE: the NS result, the PM result and the ms until the title was gone."""
+
+    ns_result: int
+    pm_result: int
+    gone_ms: int
+
+
+def decode_app_close_reply(payload: bytes) -> AppCloseReply:
+    """APP_CLOSE OK: 10 bytes, ``u32`` NS result, ``u32`` PM result, ``u16`` ms until gone."""
+    if len(payload) != APP_CLOSE_REPLY_LEN:
+        raise FrameError("an APP_CLOSE reply is 10 bytes")
+    return AppCloseReply(*struct.unpack("<IIH", payload))

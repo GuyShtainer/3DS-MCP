@@ -63,6 +63,9 @@ CAP_RAW_SHOT = 1 << 1  # PROTOCOL.md 7 capability bit 1
 CAP_JPEG_SHOT = 1 << 9  # capability bit 9: SHOT format 1 (JPEG); a console without it answers UNSUPPORTED
 CAP_LOSSLESS_SHOT = 1 << 13  # capability bit 13: SHOT format 2 (lossless); a console without it answers UNSUPPORTED
 CAP_RADIO_OFF = 1 << 14  # capability bit 14: RADIO_OFF and STATUS bytes 130 to 135 (WIRELESS-OFF.md 26.2)
+CAP_APP_LAUNCH = 1 << 15  # capability bit 15: APP_LAUNCH and APP_CLOSE (PROTOCOL.md v3.8)
+APP_LAUNCH_ASK_EXTRA_S = 10.0  # PROTOCOL.md 11: a started APP_LAUNCH is asked again until wait_ms plus this, then UNKNOWN
+APP_CLOSE_ASK_S = 15.0  # PROTOCOL.md 11: a started APP_CLOSE is asked again for this long, then UNKNOWN
 RADIO_FIRST_TRY_S = 10.0  # the first try after a RADIO_OFF reply: not earlier, the console is still draining its connections (S10)
 RADIO_TRY_EVERY_S = 10.0  # one try this often until the asked time is over (an early end by hand)
 RADIO_RETURN_WINDOW_S = 120.0  # then a try every POLL_S for this long: the on, the association, DHCP and the listen (W-H1 may shorten it)
@@ -1023,6 +1026,10 @@ class Op:
     # runs a moment after the Mac reconnects, so a `started` answer with no job running is asked again for this long before
     # it is called unproven. A power cut never writes the line, so the wait ends in the same UNKNOWN (M7-2 review S6).
     started_wait_s: float = 0.0
+    # ``started`` with ``ask_again``: how long the same boot count is asked again before UNKNOWN (PENDING_S unless the op's own row says more).
+    ask_again_s: float = PENDING_S
+    # ``started`` with ``ask_again`` and a newer boot count: the op's own answer (APP_LAUNCH FAILED ``rebooted``, APP_CLOSE OK). Wins over ``new_boot_failed``.
+    on_new_boot: Callable[[], Settled] | None = None
 
     def __post_init__(self) -> None:
         if len(self.op_id) != frames.OP_ID_LEN:
@@ -1374,12 +1381,14 @@ class Link:
             status = self._status(op, self._window_end(op, started))
             if op.ask_again:
                 if status.boot_count != op.boot_count:
+                    if op.on_new_boot is not None:
+                        return op.on_new_boot()
                     if op.new_boot_failed:
                         return _failed("cancelled", "boot_count:newer", f"{op.name} started, the console restarted and the start-up recovery undid it")
                     return _unknown("started_new_boot", f"{op.name} started and the console restarted since: not provably done")
                 again_since = self.clock.now() if again_since is None else again_since
-                if self.clock.now() - again_since >= PENDING_S:
-                    return _unknown("started_timeout", f"{op.name} stayed started for {PENDING_S:g} s")
+                if self.clock.now() - again_since >= op.ask_again_s:
+                    return _unknown("started_timeout", f"{op.name} stayed started for {op.ask_again_s:g} s")
                 self._check_budget(op)
                 self.clock.sleep(POLL_S)
                 continue
@@ -1714,6 +1723,91 @@ class Link:
     def keep_awake(self, minutes: int, budget_s: float | None = None) -> Settled:
         """KEEP_AWAKE: the console does not sleep for ``minutes`` (0 ends it, at most 30 per call)."""
         return self._set_timer("KEEP_AWAKE", frames.T_KEEP_AWAKE, frames.encode_keep_awake, minutes, budget_s)
+
+    # ---- APP_LAUNCH / APP_CLOSE (PROTOCOL.md v3.8, PLAN LAUNCH-FIX 4, 7) ---------------------------------------------
+    def _app_op_id(self, name: str, budget_s: float | None) -> bytes | Settled:
+        """The op id for an app command, or the REFUSED / FAILED to hand back: no budget, no connection, or a console without
+        capability bit 15 (nothing is sent in any of those cases)."""
+        if budget_s is not None and budget_s <= 0:
+            return _refused("no_budget", f"{name} was not sent: the tool's time is used up")
+        try:
+            client = self.client()
+            if client.hello is not None and not client.hello.caps & CAP_APP_LAUNCH:
+                return _refused("unsupported", f"this console build has no application launcher (capability bit 15); {name} was not sent")
+            return self.new_op_id()
+        except LinkError as exc:
+            return settle_connect_error(exc)
+
+    def app_launch(self, title_id: int, *, mode: int, catch: bool, wait_ms: int, ns_flags: int = 0, budget_s: float | None = None) -> Settled:
+        """APP_LAUNCH: ``mode`` 0 starts the title through NS, 1 waits for someone else to start it; ``catch`` holds the process
+        before its first instruction for a client of the debugger's next-application port. OK carries a ``frames.AppLaunchReply``
+        in ``value``. A lost reply is settled by OP_QUERY (PROTOCOL.md 11): not seen FAILED ``not_received``; started, same boot,
+        asked again until ``wait_ms`` plus 10 s then UNKNOWN; started, newer boot, FAILED ``rebooted``; done with error FAILED
+        with the journal's code; done ok with catch OK with ``value`` None (the pid check on the held context is the caller's
+        proof), without catch OK only when STATUS names this title as running. Nothing is retried."""
+        try:
+            body_tail = frames.encode_app_launch(bytes(frames.OP_ID_LEN), title_id, mode=mode, catch=catch, wait_ms=wait_ms, ns_flags=ns_flags)[frames.OP_ID_LEN :]
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        op_id = self._app_op_id("APP_LAUNCH", budget_s)
+        if isinstance(op_id, Settled):
+            return op_id
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+
+        def verify(_link: Link, ok: Settled) -> Settled:
+            try:
+                reply = frames.decode_app_launch_reply(ok.reply)
+            except FrameError as exc:
+                return _unknown("bad_reply", f"APP_LAUNCH was answered OK; the reply could not be read: {exc}")
+            if reply.caught != catch:
+                return _unknown("caught_mismatch", f"APP_LAUNCH was answered OK with caught {int(reply.caught)} for a request with catch {int(catch)}")
+            return Settled(ResultKind.OK, "ok", "console_reply", "APP_LAUNCH done", ok.reply, value=reply)
+
+        def on_done_ok(status: frames.Status) -> Settled:
+            if catch:
+                return Settled(ResultKind.OK, "ok", "op_query:done_ok", "APP_LAUNCH finished on the console with the title held; its pid check on the held context is the proof")
+            if status.running_title is None:
+                return _unknown("running_title_unreadable", "APP_LAUNCH finished on the console and STATUS does not say which title runs")
+            if status.running_title == title_id:
+                return Settled(ResultKind.OK, "ok", "op_query:done_ok+status", "APP_LAUNCH finished and STATUS names the title as running")
+            return _failed("not_running", "op_query:done_ok+status", "APP_LAUNCH finished on the console but the title is not the running one")
+
+        op = Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH, verify=verify, on_done_ok=on_done_ok, ask_again=True,
+                ask_again_s=wait_ms / 1000.0 + APP_LAUNCH_ASK_EXTRA_S, budget_end=budget_end,
+                on_new_boot=lambda: _failed("rebooted", "boot_count:newer", "APP_LAUNCH started and the console restarted since"))
+        return self.run(op, op_id + body_tail)
+
+    def app_close(self, title_id: int, budget_s: float | None = None) -> Settled:
+        """APP_CLOSE of the running title. OK carries a ``frames.AppCloseReply`` in ``value``. A lost reply: done ok is OK only
+        when STATUS no longer names the title as running (still running: FAILED ``still_running``); started is asked again for 15 s
+        then UNKNOWN; started and a newer boot count is OK, the console restarted (``code`` ``ok``, ``proof`` ``boot_count:newer``)."""
+        try:
+            body_tail = frames.encode_app_close(bytes(frames.OP_ID_LEN), title_id)[frames.OP_ID_LEN :]
+        except FrameError as exc:
+            return _refused("bad_request", str(exc))
+        op_id = self._app_op_id("APP_CLOSE", budget_s)
+        if isinstance(op_id, Settled):
+            return op_id
+        budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
+
+        def verify(_link: Link, ok: Settled) -> Settled:
+            try:
+                reply = frames.decode_app_close_reply(ok.reply)
+            except FrameError as exc:
+                return _unknown("bad_reply", f"APP_CLOSE was answered OK; the reply could not be read: {exc}")
+            return Settled(ResultKind.OK, "ok", "console_reply", "APP_CLOSE done", ok.reply, value=reply)
+
+        def on_done_ok(status: frames.Status) -> Settled:
+            if status.running_title is None:
+                return _unknown("running_title_unreadable", "APP_CLOSE finished on the console and STATUS does not say which title runs")
+            if status.running_title != title_id:
+                return Settled(ResultKind.OK, "ok", "op_query:done_ok+status", "APP_CLOSE finished and STATUS no longer names the title")
+            return _failed("still_running", "op_query:done_ok+status", "APP_CLOSE finished on the console but STATUS still names the title as running")
+
+        op = Op(op_id, "APP_CLOSE", frames.T_APP_CLOSE, verify=verify, on_done_ok=on_done_ok, ask_again=True,
+                ask_again_s=APP_CLOSE_ASK_S, budget_end=budget_end,
+                on_new_boot=lambda: Settled(ResultKind.OK, "ok", "boot_count:newer", "APP_CLOSE started and the console restarted since: nothing runs (rebooted)"))
+        return self.run(op, op_id + body_tail)
 
     def _set_timer(self, name: str, frame_type: int, encode: Callable[[int], bytes], value: int, budget_s: float | None = None) -> Settled:
         """A timer command has no op id, so OP_QUERY cannot settle a lost reply. Setting the same timer again is safe: it
