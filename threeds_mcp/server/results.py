@@ -170,6 +170,11 @@ class Reason(str, Enum):
     ROOM_MIC_NOT_ALLOWED = "room_mic_not_allowed"  # REFUSED: the room microphone needs Guy's yes for this run
     AUDIO_BUSY = "audio_busy"  # REFUSED: another capture holds the Mac's audio input (audio.lock)
     STREAM_BUSY = "stream_busy"  # REFUSED: both of the Mac's stream slots are held
+    # mcp-336: sound over the link.
+    SOUND_TAP_ABSENT = "sound_tap_absent"  # REFUSED: the running app has no sound tap (answer status 1, or ABI minor under 4)
+    SOUND_RATE_TOO_HIGH = "sound_rate_too_high"  # REFUSED: stereo and full are refused while the debugger is on; use mono
+    SOUND_NONE_RECEIVED = "sound_none_received"  # FAILED: no chunk arrived over the link
+    SOUND_PARTIAL = "sound_partial"  # FAILED: some chunks arrived, some never did; the clip names the link gaps
     # K6: breakpoints, watchpoints and globals.
     BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
     NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF
