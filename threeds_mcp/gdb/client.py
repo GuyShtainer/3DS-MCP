@@ -67,7 +67,7 @@ from threeds_mcp.server.facade import (
     ProcessInfo,
     RunFacade,
 )
-from threeds_mcp.server.results import Reason, Refused, Unknown
+from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
 from threeds_mcp.testapp import TEST_APP_NAME, TEST_APP_TITLE_ID
 
 GDB_PORT = 4000  # Rosalina's first debug port; extended mode attaches any process by pid
@@ -81,6 +81,16 @@ STOP_DRAIN_S = 0.02
 CLEANUP_BOUND_S = 1.0  # the shielded cleanup of a halted target (a checked ``D``) gets this long, then the socket is closed
 LAUNCH_POLL_S = 0.25  # pause between osdata polls while waiting for a launched app to appear
 LAUNCH_APPEAR_FACTOR = 1.5  # ... for at most this many rsp timeouts
+NEXT_APP_PORT_OFFSET = 3  # Luma's debug-next application port is the GDB base port + 3 (include/gdb.h)
+LINK_LAUNCH_FLAG = "link_launch_app"  # LF-5 adds it to ``calibration.FLAG_NAMES``; set only from a passed S-LF ledger
+
+
+@dataclass(frozen=True)
+class AppStart:
+    """What APP_LAUNCH answered OK (LF-4, from ``install/link_launch.py``): ``caught`` (the next-app context holds the process) and its pid."""
+
+    caught: bool
+    pid: int
 
 T = TypeVar("T")
 
@@ -1027,6 +1037,134 @@ class GdbClient:
                 return await self._handover(conn, entry, name, frozenset(p.pid for p in found), timeout)
             return await self._await_listed(timeout, name)
 
+    # ---- LF-4: the launch through the link (APP_LAUNCH / APP_CLOSE; Luma's next-application port BASE+3) ------------------
+    @property
+    def link_launch_enabled(self) -> bool:
+        """The calibration flag ``link_launch_app`` is cleared on (LF-5 adds it to the flag list: until then it is off)."""
+        try:
+            return self._calibration.flag(LINK_LAUNCH_FLAG)
+        except KeyError:
+            return False
+
+    def _require_link_launch(self) -> None:
+        if not self.link_launch_enabled:
+            raise Refused(Reason.FLAG_OFF, f"flag {LINK_LAUNCH_FLAG} is off")
+
+    @property
+    def next_app_port(self) -> int:
+        """Luma's next-application port: the GDB base port + 3 (``gdb.h``)."""
+        return self._port + NEXT_APP_PORT_OFFSET
+
+    async def launch_app(
+        self, app: str, *, catch: bool, frame: Callable[[], Awaitable[AppStart]], close_app: Callable[[], Awaitable[None]] | None = None,
+    ) -> ProcessInfo:
+        """Start manifest app ``app`` through the link's APP_LAUNCH (``frame``, supplied by ``gdb/arming.py``: ``gdb/`` stays link-free).
+
+        The checks of ``launch`` run first (denylist, catch ready, a stopped catch refuses, a running one ends, the already-running osdata
+        check). ``frame`` runs under the client lock. OK for a catch: connect to BASE+3 **only after** the frame answered OK with
+        ``caught`` = 1 (never on "listed"), no ``!``, then ``?``: the stop pid must equal the module's pid, else the socket closes and the
+        result is UNKNOWN. A FAILED frame with the app listed afterwards is UNKNOWN (m4). Needs ``link_launch_app``."""
+        self._require_link_launch()
+        is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
+        manifest = self._manifests.for_process(TEST_APP_NAME) if is_test else self.resolve_target(app)
+        if manifest is None or (is_test and manifest.title_id.upper() != TEST_APP_TITLE_ID):
+            raise Refused(Reason.BAD_ARGUMENT, "the test app has no manifest with the expected title id")
+        if is_denied(manifest.process_name):
+            raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
+        name = manifest.process_name
+        if catch and (self._spawn is None or self._catch_deps is None):
+            raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
+        self.catch_note = ""
+        held = self._live_catch()
+        if held is not None and held.state == "stopped":
+            raise Refused(Reason.CATCH_STOPPED, f"a catch run holds {held.name} stopped on a fault: collect it and end it (n3ds_catch_end) before a launch")
+        async with self._lock:
+            held = self._live_catch()
+            if held is not None:
+                await held.end(why="another launch")
+                await self._release_session(held)
+            self._event("process_changing", manifest.name)
+            if catch:
+                await self._end_attached_checked()
+            await self._drop()
+            conn, found = await self._list()
+            if self._unique(found, name) is not None:
+                raise Refused(Reason.BAD_ARGUMENT, f"{name} is already running")
+            before = frozenset(p.pid for p in found)
+            timeout = self._rsp_timeout
+            try:
+                started = await frame()
+            except Failed:
+                await self._unknown_if_listed(name)  # m4: FAILED, but the app is on the list: the outcome is not known
+                raise
+            self._owned.add(normalise(name))
+            if not (catch and started.caught):
+                if catch:
+                    self.catch_note = "catch off: the module launched the app but did not catch it"
+                return await self._await_listed(timeout, name)
+            stream, entry = await self._connect_next_app(started.pid, timeout)
+            return await self._handover(stream, entry, name, before, timeout, mode="next_app", close_app=close_app)
+
+    async def _unknown_if_listed(self, name: str) -> None:
+        try:
+            _, after = await self._list()
+        except (GdbError, Refused):
+            return  # the list cannot be read: the frame's own FAILED stands
+        if self._unique(after, name) is not None:
+            raise Unknown(Reason.INTERNAL, f"APP_LAUNCH reported a failure but {name} is listed as running: the outcome is not known")
+
+    async def _connect_next_app(self, pid: int, timeout: float) -> tuple[RspStream, bytes]:
+        """BASE+3: connect, ``qSupported`` (no ``!``: Luma answers it empty outside BASE..BASE+2), then ``?``. The stop's pid must be
+        ``pid`` (the module's), else the socket is closed (Luma then lets the process run) and the result is UNKNOWN."""
+        host = self._host() if callable(self._host) else self._host
+        try:
+            with anyio.fail_after(timeout):
+                raw = await self._connector(host, self.next_app_port)
+        except (OSError, TimeoutError) as exc:
+            raise Unknown(Reason.INTERNAL, f"APP_LAUNCH caught the app but the next-app port did not accept a connection: {type(exc).__name__}") from exc
+        self.connections += 1
+        conn = RspStream(raw)
+        try:
+            await conn.transact("qSupported:multiprocess+;swbreak+;vContSupported+", timeout)
+            entry = await conn.transact("?", timeout)
+        except BaseException as exc:
+            await conn.aclose()
+            if isinstance(exc, RspError | OSError | TimeoutError):
+                raise Unknown(Reason.INTERNAL, f"APP_LAUNCH caught the app but the next-app port gave no stop: {type(exc).__name__}") from exc
+            raise
+        if not is_stop_reply(entry) or stop_pid(entry) != pid:
+            await conn.aclose()
+            raise Unknown(Reason.INTERNAL, f"the next-app port stopped pid {stop_pid(entry) if is_stop_reply(entry) else '?'}, not the module's pid {pid}: connection closed")
+        conn.attached_pid = pid
+        return conn, entry
+
+    async def kill_app(self, target: str, close_app: Callable[[], Awaitable[None]]) -> bool:
+        """Close manifest process ``target`` through APP_CLOSE (``close_app``; never ``k``/``vKill`` of an application). A live catch of
+        it ends through its session (stopped: APP_CLOSE then ``W``/``X``; running: ``D;pid`` then APP_CLOSE); then the process list
+        proves it gone. True when gone; False when still listed. Needs ``link_launch_app``; only a process this server launched."""
+        self._require_link_launch()
+        manifest = self.resolve_target(target)
+        name = manifest.process_name
+        if normalise(name) not in self._owned:
+            raise Refused(Reason.BAD_ARGUMENT, f"{name} was not attached or launched by this server")
+        session = self._live_catch()
+        if session is not None:
+            if normalise(session.name) != normalise(name):
+                raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {name} cannot be closed until that ends")
+            return await self._kill_caught(session, manifest)
+        async with self._lock:
+            self._event("process_changing", manifest.name)
+            await self._drop()
+            await close_app()
+            try:
+                _, after = await self._list()
+            except (GdbError, Refused) as exc:
+                raise Unknown(Reason.INTERNAL, f"APP_CLOSE of {name} was accepted but the process list could not be read: {exc}") from exc
+            if self._unique(after, name) is None:
+                self._owned.discard(normalise(name))
+                return True
+            return False
+
     def attach_precheck(self, name: str) -> Manifest:
         """Everything about an attach decidable without a packet (``n3ds_catch_attach`` runs it before the start action): the flag,
         the manifest and the denylist, the server's task group, and a live catch. Returns the manifest."""
@@ -1111,7 +1249,10 @@ class GdbClient:
         await self._halting(self._attached.name, halt, lambda: self._detach(conn, halt, self._rsp_timeout))
         self._set_attached(None)
 
-    async def _handover(self, conn: RspStream, entry: bytes, name: str, before: frozenset[int], timeout: float) -> ProcessInfo:
+    async def _handover(
+        self, conn: RspStream, entry: bytes, name: str, before: frozenset[int], timeout: float,
+        *, mode: str = "vrun", close_app: Callable[[], Awaitable[None]] | None = None,
+    ) -> ProcessInfo:
         """S2: one step after ``_halting`` returns. B1's record first (a failed write: a checked ``D`` and an uncaught launch), then
         the session takes the stream and the entry stop; while the app is still stopped at its entry it is confirmed listed (the
         session's stopped ``osdata``), its thread selected, and ``c`` sent through the session. A failure after the session exists
@@ -1146,6 +1287,7 @@ class GdbClient:
             boot_count=deps.boot_count() if deps.boot_count else None,
             symbolize=deps.symbolize(name) if deps.symbolize else None,
             on_lost=(lambda: deps.mark_owed(name)) if deps.mark_owed else None,
+            mode=mode, close_app=close_app,
         )  # fmt: skip
         self._conn = None  # the session owns the stream; ``_check`` stays so ``check`` answers from it while the session lives
         self._catch = session
@@ -1156,9 +1298,12 @@ class GdbClient:
                 session.add_unhook(remove)
         try:
             await session.on_stop(entry, entry=True)
-            found = [ProcessInfo(p, n) for p, n in parse_processes(await session.osdata())]
-            self._note_processes(found)
-            proc = self._unique(found, name)
+            if mode == "next_app":  # LF-4: the module proved the title and the pid (APP_LAUNCH caught = 1) and ``?`` named the same pid
+                proc = ProcessInfo(pid, name)  # osdata on BASE+3 is not relied on (row R2 records whether Luma serves it there)
+            else:
+                found = [ProcessInfo(p, n) for p, n in parse_processes(await session.osdata())]
+                self._note_processes(found)
+                proc = self._unique(found, name)
             if proc is None or proc.pid != pid:
                 await session.end(kill_if_stopped=True, why="not listed")
                 await self._release_session(session)

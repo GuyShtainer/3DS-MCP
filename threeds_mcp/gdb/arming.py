@@ -24,11 +24,12 @@ import anyio
 from threeds_mcp.testapp import TEST_APP_NAME
 
 if TYPE_CHECKING:
-    from threeds_mcp.gdb.client import GdbClient
+    from threeds_mcp.gdb.client import AppStart, GdbClient
     from threeds_mcp.gdb.tools import LinkHooks
     from threeds_mcp.server.facade import Manifest, ProcessInfo
     from threeds_mcp.server.gate import GateSession
 
+APPLICATION_HIGH = 0x00040000  # a title id whose high word is this is an application (LF-4's launch route)
 ARMED_BIT = 1  # the one bit the catch record keeps: "the link armed the debugger and owes a DISARM"
 
 
@@ -83,13 +84,13 @@ class LaunchArming:
         return "debugger left on by the link: n3ds_catch_end or n3ds_kill sends the DISARM"
 
     # -- the arm -----------------------------------------------------------------------------------------------------------
-    async def _armed_call(self, session: GateSession, name: str, call: Callable[[], Awaitable[ProcessInfo]]) -> ProcessInfo:
+    async def _armed_call(self, session: GateSession, name: str, call: Callable[[], Awaitable[ProcessInfo]], *, arm: bool = True) -> ProcessInfo:
         """Arm when off, record it (before the call, so the catch record's bits already hold it), run ``call``. An error that proves
         the app did not start disarms again; an UNKNOWN keeps the arm owed (the app may be running)."""
         from threeds_mcp.server.results import Unknown  # noqa: PLC0415 - gdb/ imports server/results lazily here only
 
         started = False
-        if self._hooks is not None:
+        if self._hooks is not None and arm:
             started = await self._hooks.arm(session)
             if started:
                 async with self._lock:
@@ -107,10 +108,51 @@ class LaunchArming:
                     await self._hooks.disarm(session)
             raise
 
+    def link_route(self, manifest: Manifest) -> bool:
+        """LF-4: True when the launch and the close of ``manifest`` go through the link's APP_LAUNCH / APP_CLOSE: both hooks are wired,
+        the calibration flag ``link_launch_app`` is cleared (off until a passed S-LF ledger), and the manifest's title id is an application."""
+        hooks = self._hooks
+        if hooks is None or hooks.launch_app is None or hooks.close_app is None or not self._client.link_launch_enabled:
+            return False
+        try:
+            return int(manifest.title_id, 16) >> 32 == APPLICATION_HIGH
+        except (TypeError, ValueError):
+            return False
+
     async def launch(self, session: GateSession, manifest: Manifest, *, catch: bool = False) -> ProcessInfo:
-        """Arm if needed, then ``GdbClient.launch`` (R1.11's ``arming.launch``)."""
+        """Arm if needed, then ``GdbClient.launch`` (R1.11's ``arming.launch``). On the link route: APP_LAUNCH, then (catch) BASE+3."""
         app = TEST_APP_NAME if manifest.process_name == TEST_APP_NAME else manifest.name
+        if self.link_route(manifest):
+            hooks = self._hooks
+            assert hooks is not None and hooks.launch_app is not None  # noqa: S101 - link_route checked it
+            title, launch_app = manifest.title_id.upper(), hooks.launch_app
+
+            async def frame() -> AppStart:
+                return await launch_app(session, title, catch)
+
+            # the debugger is armed only for a catch (BASE+3 needs it); an uncaught launch never touches the debugger
+            return await self._armed_call(
+                session, manifest.name,
+                lambda: self._client.launch_app(app, catch=catch, frame=frame, close_app=self.close_hook(session, manifest)),
+                arm=catch,
+            )  # fmt: skip
         return await self._armed_call(session, manifest.name, lambda: self._client.launch(app, catch=catch))
+
+    def close_hook(self, session: GateSession, manifest: Manifest) -> Callable[[], Awaitable[None]]:
+        """APP_CLOSE of ``manifest`` as a no-argument coroutine (the catch session and ``GdbClient.kill_app`` call it). Its OK means the
+        module's gone-poll proved the app gone; Refused, Failed or Unknown propagate."""
+        hooks = self._hooks
+        assert hooks is not None and hooks.close_app is not None  # noqa: S101 - callers check link_route first
+        close_app, title = hooks.close_app, manifest.title_id.upper()
+
+        async def close() -> None:
+            await close_app(session, title)
+
+        return close
+
+    async def kill(self, session: GateSession, manifest: Manifest) -> bool:
+        """LF-4: close an application through APP_CLOSE (``n3ds_kill`` on the link route). True when the process list proves it gone."""
+        return await self._client.kill_app(manifest.process_name, self.close_hook(session, manifest))
 
     async def attach(self, session: GateSession, manifest: Manifest, before: frozenset[int]) -> ProcessInfo:
         """Arm if needed, then ``GdbClient.attach`` (R1.9): the debugger the attach needs is the link's."""

@@ -1,0 +1,204 @@
+"""LF-4: the host launch route through the link: ``LaunchArming.launch`` on APP_LAUNCH, the hooks ``install/link_launch.py`` builds, the
+rule that the route is off without the ``link_launch_app`` flag and for a title that is not an application."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from tests.fakes.gdb import StubProcess
+from tests.next_app_support import TITLE, next_app_rig
+from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.client import AppStart, GdbClient
+from threeds_mcp.gdb.tools import LinkHooks
+from threeds_mcp.install.link_launch import build_link_hooks
+from threeds_mcp.link import client as link
+from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
+
+pytestmark = pytest.mark.anyio
+
+
+class Man:
+    name, process_name, title_id = "testapp", "0MCPTEST", TITLE
+
+
+def hooks(rig, counts, *, frame_error=None, caught=True, pid=77):
+    async def owned(s, t):
+        return True
+
+    async def arm(s):
+        counts["arm"] += 1
+        return True
+
+    async def disarm(s):
+        counts["disarm"] += 1
+        return ""
+
+    async def launch_app(s, title, catch):
+        counts["launch"].append((title, catch))
+        return await rig.frame(caught=caught, pid=pid, error=frame_error)()
+
+    async def close_app(s, title):
+        counts["close"].append(title)
+        await rig.close_app()()
+
+    return LinkHooks(owned, arm, disarm, launch_app, close_app)
+
+
+def counts():
+    return {"arm": 0, "disarm": 0, "launch": [], "close": []}
+
+
+async def test_link_route_catch_arms_once_launches_and_catches(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c))
+        assert arming.link_route(Man()) is True
+        proc = await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        assert proc.pid == 77 and c["arm"] == 1 and c["launch"] == [(TITLE, True)] and arming.bits() == 1
+        assert rig.client.catch_session is not None and rig.client.catch_session.mode == "next_app"
+        assert rig.g.stub.sent("vRun") == [] and rig.g.stub.sent("vAttach") == []  # never the vRun route
+        assert await arming.owe_disarm(None, "testapp") == ""  # type: ignore[arg-type]
+        assert c["disarm"] == 1
+
+
+async def test_uncaught_launch_does_not_arm_the_debugger(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, caught=False))
+        proc = await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        assert proc.pid == 77 and c["arm"] == 0 and c["launch"] == [(TITLE, False)] and arming.bits() == 0
+        assert rig.next.connections == 0
+
+
+async def test_route_is_off_without_the_flag(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        monkeypatch.setattr(GdbClient, "link_launch_enabled", property(lambda self: False))
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c))
+        assert arming.link_route(Man()) is False
+        with pytest.raises(Refused) as caught:  # the old vRun route's own flag is off in this rig: nothing was sent to the link
+            await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.FLAG_OFF and c["launch"] == [] and c["close"] == []
+
+
+async def test_route_is_off_for_a_non_application_and_without_hooks(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        system = SimpleNamespace(name="x", process_name="x", title_id="0004013000001002")  # a system module, not an application
+        assert LaunchArming(rig.client, hooks(rig, c)).link_route(system) is False  # type: ignore[arg-type]
+        old = LinkHooks(hooks(rig, c).owned, hooks(rig, c).arm, hooks(rig, c).disarm)  # the three old hooks only
+        assert LaunchArming(rig.client, old).link_route(Man()) is False  # type: ignore[arg-type]
+        assert LaunchArming(rig.client, None).link_route(Man()) is False  # type: ignore[arg-type]
+
+
+async def test_failed_frame_with_the_app_listed_is_unknown(isolated_env, tmp_path, monkeypatch) -> None:  # m4
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        h = hooks(rig, c)
+
+        async def launch_listed(s, title, catch):  # the frame fails, yet the app is on the console's list afterwards
+            rig.g.stub.processes.append(StubProcess(77, "0MCPTEST"))
+            raise Failed(Reason.LINK_ERROR, "APP_LAUNCH: ns")
+
+        arming = LaunchArming(rig.client, LinkHooks(h.owned, h.arm, h.disarm, launch_listed, h.close_app))
+        with pytest.raises(Unknown):
+            await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        assert c["disarm"] == 0 and arming.bits() == 1  # UNKNOWN keeps the arm owed
+
+
+async def test_failed_frame_with_the_app_not_listed_stays_failed_and_disarms(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, frame_error=Failed(Reason.LINK_ERROR, "APP_LAUNCH: ns")))
+        with pytest.raises(Failed):
+            await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        assert c["arm"] == 1 and c["disarm"] == 1 and arming.bits() == 0 and rig.next.connections == 0
+
+
+async def test_refused_frame_disarms(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, frame_error=Refused(Reason.BAD_ARGUMENT, "busy")))
+        with pytest.raises(Refused):
+            await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        assert c["disarm"] == 1 and arming.bits() == 0
+
+
+async def test_unknown_frame_keeps_the_arm_owed(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, frame_error=Unknown(Reason.LINK_UNSETTLED, "lost")))
+        with pytest.raises(Unknown):
+            await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        assert c["disarm"] == 0 and arming.bits() == 1
+
+
+async def test_already_running_is_refused_before_any_frame(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        rig.g.stub.processes.append(StubProcess(55, "0MCPTEST"))
+        arming = LaunchArming(rig.client, hooks(rig, c))
+        with pytest.raises(Refused):
+            await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        assert c["launch"] == []
+
+
+# ---- the hooks ``install/link_launch.py`` builds: Settled kinds -> tool outcomes -------------------------------------------
+class FakeLink:
+    last_status = None
+
+    def __init__(self, got: link.Settled) -> None:
+        self.got, self.calls = got, []
+
+    def app_launch(self, title, **kw):
+        self.calls.append(("launch", title, kw))
+        return self.got
+
+    def app_close(self, title, **kw):
+        self.calls.append(("close", title, kw))
+        return self.got
+
+
+class FakeRunner:
+    def __init__(self, got: link.Settled | None, route: str = "link") -> None:
+        self.lk = FakeLink(got) if got is not None else None
+        self.route, self.decided = route, []
+
+    async def decide(self, tool, *, bit, link_only):
+        self.decided.append((tool, bit))
+        return SimpleNamespace(refusal=None, route=self.route)
+
+    async def run(self, session, tool, name, with_box, **kw):
+        with_box(self.lk, 5.0)
+
+
+def settled(kind, code="x", value=None):
+    return link.Settled(kind, code, "test", "", b"", value)
+
+
+async def test_hook_launch_ok_returns_caught_and_pid() -> None:
+    runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(caught=True, pid=77)))
+    got = await build_link_hooks(runner).launch_app(None, TITLE, True)  # type: ignore[arg-type,misc]
+    assert got == AppStart(True, 77)
+    kind, title, kw = runner.lk.calls[0]
+    assert title == int(TITLE, 16) and kw["catch"] is True and kw["budget_s"] == 5.0 and runner.decided[0][0] == "n3ds_launch"
+
+
+@pytest.mark.parametrize(("kind", "exc"), [(link.ResultKind.REFUSED, Refused), (link.ResultKind.FAILED, Failed), (link.ResultKind.UNKNOWN, Unknown)])
+async def test_hook_maps_each_kind(kind, exc) -> None:
+    runner = FakeRunner(settled(kind, "no_catch"))
+    with pytest.raises(exc):
+        await build_link_hooks(runner).launch_app(None, TITLE, True)  # type: ignore[arg-type,misc]
+    with pytest.raises(exc):
+        await build_link_hooks(runner).close_app(None, TITLE)  # type: ignore[arg-type,misc]
+
+
+async def test_hook_close_ok_and_no_link_route() -> None:
+    runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900)))
+    await build_link_hooks(runner).close_app(None, TITLE)  # type: ignore[arg-type,misc]
+    assert runner.lk.calls[0][0] == "close" and runner.decided[0][0] == "n3ds_kill"
+    with pytest.raises(Refused) as caught:
+        await build_link_hooks(FakeRunner(None, route="gdb")).launch_app(None, TITLE, False)  # type: ignore[arg-type,misc]
+    assert caught.value.reason is Reason.LINK_UNSUPPORTED
