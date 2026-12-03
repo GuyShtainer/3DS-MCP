@@ -1,0 +1,321 @@
+/*
+*   This file is part of Rosalina-MCP, a modified version of Luma3DS v13.4.
+*   Copyright (C) 2026 Guy Shtainer
+*
+*   SPDX-License-Identifier: GPL-3.0-or-later
+*
+*   Additional Terms 7.b and 7.c of GPLv3 apply to the Luma3DS files this file is built with: this is a
+*   modified version, marked as different from the original in the menu title.
+*/
+
+/* LF-2 (LAUNCH-FIX-PLAN 4.3, 4.4): the console side of APP_LAUNCH and APP_CLOSE, the plat_app_* calls of plat.h. Only the worker
+ * (mcp_work) calls them, and none of them holds plat_lock: the wait runs for seconds and the NS call is a service round trip
+ * (the lock is not recursive, and mcp_net takes it for every frame). The debugger's next-application context is touched only
+ * under GDB_LockAllContexts, as the menu does (menus/debugger.c, DebuggerMenu_DebugNextApplicationByForce). */
+
+#ifdef MCP_LAUNCH
+
+#include <3ds.h>
+#include <string.h>
+#include "MyThread.h"
+#include "gdb/server.h"
+#include "task_runner.h"
+#include "pmdbgext.h"
+#include "mcp_glue.h"
+#include "plat.h"
+
+#define APP_PORT (GDB_PORT_BASE + 3)
+#define NS_PORT_FULL 0xD0401834u /* srv: the service's port has no free session (src/core/sense_probe.h) */
+#define WAIT_STEP_NS 10000000ll  /* 10 ms */
+#define CLOSE_POLL_MS 5000u
+#define TERM_TIMEOUT_NS 3000000000ll
+#define DISARM_WAIT_NS 5000000000ll
+
+extern GDBServer gdbServer;               /* menus/debugger.c */
+extern GDBContext *nextApplicationGdbCtx; /* menus/debugger.c; not in a header */
+
+static GDBContext *g_ctx; /* the context this module armed; valid while g_live */
+static bool g_live;       /* armed or caught by this module and not yet taken by a client, released or disarmed */
+static volatile bool g_disarm_done; /* the disarm task's end (polled: no timed-wait callee) */
+
+/* the allocated context on BASE+3, or NULL. The caller holds GDB_LockAllContexts. */
+static GDBContext *find_port(void)
+{
+    for (u32 i = 0; i < MAX_DEBUG; i++)
+    {
+        GDBContext *c = &gdbServer.ctxs[i];
+        if ((c->flags & GDB_FLAG_ALLOCATED_MASK) && c->localPort == APP_PORT)
+            return c;
+    }
+    return NULL;
+}
+
+/* Lets a caught, not taken context's process run on, as debuggerDisable does (menus/debugger.c: the handle is closed, no client).
+ * The caller holds the lock. */
+static void drop_caught(GDBContext *c)
+{
+    if (c != NULL && !(c->flags & GDB_FLAG_USED))
+    {
+        if (c->debug != 0)
+            svcCloseHandle(c->debug);
+        c->debug = 0;
+        c->flags = 0;
+        c->localPort = 0;
+    }
+}
+
+static Result ns_open(Handle *h)
+{
+    srvSetBlockingPolicy(true); /* a full port is an error, not a wait; Rosalina's default is true, so it stays true */
+    return srvGetServiceHandle(h, "ns:s");
+}
+
+/* The result of an NS call or its open failure, as plat.h says: PLAT_E_BUSY for a full port, else the raw code (always below
+ * -0x10000000). *ns is the raw code too. */
+static int ns_rc(Result r, int32_t *ns)
+{
+    *ns = (int32_t)r;
+    return (u32)r == NS_PORT_FULL ? PLAT_E_BUSY : (int)r;
+}
+
+int plat_app_available(void)
+{
+    Handle h = 0;
+    if (R_FAILED(ns_open(&h)))
+        return 0;
+    svcCloseHandle(h);
+    return 1;
+}
+
+int plat_app_debugger_on(void)
+{
+    return gdbServer.referenceCount != 0;
+}
+
+int plat_app_arm(void)
+{
+    GDBContext *c;
+    int rc = PLAT_OK;
+    if (gdbServer.referenceCount == 0)
+        return PLAT_E_APP_NODBG;
+    GDB_LockAllContexts(&gdbServer);
+    if (nextApplicationGdbCtx != NULL)
+        rc = PLAT_E_APP_ARMED;
+    else if (find_port() != NULL) /* GDB_SelectAvailableContext poisons its last candidate when the port is taken (server.c) */
+        rc = PLAT_E_APP_NOCTX;
+    else
+    {
+        c = GDB_SelectAvailableContext(&gdbServer, GDB_PORT_BASE + 3, GDB_PORT_BASE + 4);
+        if (c == NULL)
+            rc = PLAT_E_APP_NOCTX;
+        else
+        {
+            c->debug = 0;
+            c->pid = 0xFFFFFFFF;
+            nextApplicationGdbCtx = c;
+            if (R_FAILED(PMDBG_DebugNextApplicationByForce(true)))
+            {
+                c->flags = 0;
+                c->localPort = 0;
+                nextApplicationGdbCtx = NULL;
+                rc = PLAT_E_IO;
+            }
+            else
+            {
+                g_ctx = c;
+                g_live = true;
+            }
+        }
+    }
+    GDB_UnlockAllContexts(&gdbServer);
+    return rc;
+}
+
+int plat_app_launch_ns(uint64_t tid, uint8_t media, uint32_t flags, int32_t *ns)
+{
+    Handle h = 0;
+    u32 *cb;
+    Result r = ns_open(&h);
+    *ns = 0;
+    if (R_FAILED(r))
+        return ns_rc(r, ns);
+    cb = getThreadCommandBuffer();
+    cb[0] = IPC_MakeHeader(0x15, 5, 0); /* NSS LaunchApplication 0x00150140 (3dbrew) */
+    cb[1] = (u32)tid;
+    cb[2] = (u32)(tid >> 32);
+    cb[3] = media;
+    cb[4] = 0;
+    cb[5] = flags;
+    r = svcSendSyncRequest(h);
+    if (R_SUCCEEDED(r))
+        r = (Result)cb[1];
+    svcCloseHandle(h); /* ns:s allows two sessions: none is kept */
+    if (R_SUCCEEDED(r))
+        return PLAT_OK;
+    return ns_rc(r, ns);
+}
+
+int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out)
+{
+    uint32_t t0 = plat_now_ms();
+    uint32_t el;
+    uint64_t run = 0;
+    memset(out, 0, sizeof *out);
+    for (;;)
+    {
+        bool seen = false;
+        el = (uint32_t)(plat_now_ms() - t0);
+        if (catch_it)
+        {
+            /* the fetch task ran (the pointer is NULL again) and got the handle: the process stopped in our context */
+            bool fetched, got = false;
+            GDB_LockAllContexts(&gdbServer);
+            fetched = nextApplicationGdbCtx == NULL;
+            got = g_ctx != NULL && g_ctx->debug != 0;
+            if (fetched && !got && g_ctx != NULL)
+                g_ctx->localPort = 0; /* RunQueuedProcess failed: the task left localPort on BASE+3, so no connect may find it */
+            GDB_UnlockAllContexts(&gdbServer);
+            if (fetched && !got)
+            {
+                g_live = false;
+                out->outcome = PLAT_APP_UNCAUGHT;
+                out->waited_ms = (uint16_t)el;
+                return PLAT_OK;
+            }
+            seen = got;
+        }
+        else
+            seen = plat_running_title(&run) == PLAT_OK && run == tid;
+        if (seen)
+        {
+            FS_ProgramInfo pi;
+            u32 pid = 0, fl = 0;
+            memset(&pi, 0, sizeof pi);
+            if (R_SUCCEEDED(PMDBG_GetCurrentAppInfo(&pi, &pid, &fl)))
+            {
+                out->title_id = pi.programId; /* the core compares it with tid: another title is released uncaught (M3) */
+                out->pid = pid;
+                out->pm_flags = fl;
+            }
+            out->outcome = PLAT_APP_SEEN;
+            out->caught = catch_it ? 1u : 0u;
+            out->waited_ms = (uint16_t)el;
+            return PLAT_OK;
+        }
+        if (el >= wait_ms)
+            break;
+        svcSleepThread(WAIT_STEP_NS);
+    }
+    out->waited_ms = (uint16_t)el;
+    out->outcome = (catch_it && plat_running_title(&run) == PLAT_OK && run == tid) ? PLAT_APP_UNCAUGHT : PLAT_APP_NOLAUNCH;
+    return PLAT_OK;
+}
+
+void plat_app_release(void)
+{
+    GDB_LockAllContexts(&gdbServer);
+    drop_caught(find_port());
+    GDB_UnlockAllContexts(&gdbServer);
+    g_live = false;
+}
+
+/* A TaskRunner task, so it runs one at a time with the 0x1000 fetch task (task_runner.c): the fetch task checks the pointer
+ * without the lock and dereferences it after, so no other thread may clear it meanwhile (M5). Stops the force-debug, runs the
+ * process PM queued (and drops its handle) when the context is still armed, and frees the context. */
+static void disarm_task(void *arg)
+{
+    GDBContext *c;
+    Handle h = 0;
+    (void)arg;
+    GDB_LockAllContexts(&gdbServer);
+    c = (nextApplicationGdbCtx == g_ctx) ? nextApplicationGdbCtx : NULL; /* still armed, and ours */
+    GDB_UnlockAllContexts(&gdbServer);
+    PMDBG_DebugNextApplicationByForce(false);
+    if (c != NULL)
+    {
+        PMDBG_RunQueuedProcess(&h);
+        if (h != 0)
+            svcCloseHandle(h);
+    }
+    GDB_LockAllContexts(&gdbServer);
+    if (c != NULL)
+    {
+        c->flags = 0;
+        c->localPort = 0;
+        nextApplicationGdbCtx = NULL;
+    }
+    else
+    {
+        GDBContext *f = find_port();
+        if (f == g_ctx) /* caught and not taken: the process runs on, uncaught */
+            drop_caught(f);
+    }
+    GDB_UnlockAllContexts(&gdbServer);
+    g_live = false;
+    g_disarm_done = true;
+}
+
+void plat_app_disarm(void)
+{
+    if (!g_live)
+        return;
+    g_disarm_done = false;
+    TaskRunner_RunTask(disarm_task, NULL, 0);
+    for (s64 left = DISARM_WAIT_NS; !g_disarm_done && left > 0; left -= WAIT_STEP_NS)
+        svcSleepThread(WAIT_STEP_NS);
+}
+
+int plat_app_taken(void)
+{
+    GDBContext *c;
+    int taken;
+    GDB_LockAllContexts(&gdbServer);
+    c = find_port();
+    taken = c != NULL && (c->flags & GDB_FLAG_USED) != 0;
+    GDB_UnlockAllContexts(&gdbServer);
+    if (taken)
+        g_live = false; /* a client owns it now: a later disarm must not touch it */
+    return taken;
+}
+
+int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
+{
+    Handle h = 0;
+    Result r = ns_open(&h);
+    uint32_t t0;
+    *ns = 0;
+    *pm = 0;
+    *gone_ms = 0;
+    if (R_SUCCEEDED(r))
+    {
+        u32 *cb = getThreadCommandBuffer();
+        cb[0] = IPC_MakeHeader(0x3, 0, 0); /* NSS TerminateApplication 0x00030000 */
+        r = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(r))
+            r = (Result)cb[1];
+        svcCloseHandle(h);
+    }
+    else if ((u32)r == NS_PORT_FULL)
+        return ns_rc(r, ns);
+    *ns = (int32_t)r;
+    if (R_FAILED(r)) /* PM TerminateTitle: its 0 only means queued, the poll below is the proof (4.4) */
+        *pm = (int32_t)PMAPP_TerminateTitle(tid, TERM_TIMEOUT_NS);
+    t0 = plat_now_ms();
+    for (;;)
+    {
+        uint64_t run = 0;
+        uint32_t el = (uint32_t)(plat_now_ms() - t0);
+        if (plat_running_title(&run) == PLAT_OK && run != tid)
+        {
+            *gone_ms = (uint16_t)el;
+            return PLAT_OK;
+        }
+        if (el >= CLOSE_POLL_MS)
+            break;
+        svcSleepThread(50000000ll);
+    }
+    *gone_ms = (uint16_t)CLOSE_POLL_MS;
+    return (R_FAILED(r) && *pm != 0) ? (int)r : PLAT_E_IO;
+}
+
+#endif /* MCP_LAUNCH */

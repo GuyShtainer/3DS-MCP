@@ -371,6 +371,10 @@ static void disarm_input(PlatArmResult *out, s64 wait_ns, bool user)
 static void disarm_debugger(PlatArmResult *out, s64 wait_ns)
 {
     Result res;
+#ifdef MCP_LAUNCH
+    if (wait_ns != FINAL_WAIT_NS) /* 4.3 step 8: unconditional, but not in PreTerm (its debuggerDisable disarms, and the task runner may be gone) */
+        plat_app_disarm();
+#endif
     if (!gdbServer.super.running || dbg_filter() == 0u)
     {
         out->state[1] = 2u;

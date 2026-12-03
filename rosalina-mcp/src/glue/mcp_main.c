@@ -719,6 +719,9 @@ static void apply_live(void)
     plat_lock();
     c->perm_bits = g_cfg.perm_bits;
     c->delete_setting = g_cfg.delete_setting;
+#ifdef MCP_LAUNCH
+    c->launch_setting = g_cfg.launch_setting;
+#endif
     plat_unlock();
     cmd_fs_set_allow_write(c, (g_cfg.perm_bits & 1u) != 0u); /* B1: the setter takes the lock itself; a preset with writes off stops a running link's writes */
 }

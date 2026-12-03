@@ -152,6 +152,15 @@ static void cfg(void)
     ini_defaults(&c);
     auto_cfg(&c, 0x800000u, &a);
     expect(a.port == 4960 && a.perm_bits == 3 && a.delete_setting == 1, "defaults: port, write and install, delete own");
+    expect(a.launch_setting == 2, "LF-2 G2: allow_launch defaults to any (2)");
+    c.allow_launch = INI_DELETE_OWN;
+    auto_cfg(&c, 0x800000u, &a);
+    expect(a.launch_setting == 1, "allow_launch own is 1");
+    ini_deny_all(&c);
+    auto_cfg(&c, 0x800000u, &a);
+    expect(a.launch_setting == 0, "a damaged file's allow_launch is off (0)");
+    ini_defaults(&c);
+    auto_cfg(&c, 0x800000u, &a);
     expect(a.floor_bytes == 0x800000u, "a 1 MB floor setting is ignored: the 8 MB floor stays");
     expect(a.held_cap_bytes == 0u, "no held cap by default");
     c.sys_floor_kb = 12288u;

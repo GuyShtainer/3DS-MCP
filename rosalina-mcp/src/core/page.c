@@ -385,9 +385,9 @@ size_t page_line_allowed(const McpIni *ini, char *out, size_t cap)
             w_s(&w, ini->allow_delete == INI_DELETE_ANY ? "any" : "own");
         }
     }
-    if (ini->allow_launch != INI_DELETE_OWN) { /* LF-1: the default (own) stays unsaid, as the presets do not name it */
+    if (ini->allow_launch != INI_DELETE_ANY) { /* LF-1: the default (any, G2) stays unsaid, as the presets do not name it */
         w_s(&w, ", launch ");
-        w_s(&w, ini->allow_launch == INI_DELETE_ANY ? "any" : "off");
+        w_s(&w, ini->allow_launch == INI_DELETE_OWN ? "own" : "off");
     }
     return finish(&w);
 }

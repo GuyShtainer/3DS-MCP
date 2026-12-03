@@ -18,7 +18,7 @@ void ini_defaults(McpIni *c)
     c->allow_write = 1;
     c->allow_install = 1;
     c->allow_delete = INI_DELETE_OWN;
-    c->allow_launch = INI_DELETE_OWN; /* LF-1: APP_LAUNCH and APP_CLOSE; the same off / own / any */
+    c->allow_launch = INI_DELETE_ANY; /* LF-1: APP_LAUNCH and APP_CLOSE; off / own / any; default any (G2, Guy 2026-12-03) */
     c->protect_count = 0;
     c->stream_quality = 2;
     c->stream_fps = 10;

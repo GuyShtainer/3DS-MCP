@@ -13,6 +13,7 @@
 # Flags: --stock (no patches, no src/)   --debug[=SET] (a debug set of the table below; bare --debug is --debug=full; exports
 #        MCP_DEFINES=-DMCP_DEBUG plus one -D per switch of the set; read by patch P1)
 #        --drill S (implies --stock: the file is out/rosalina-drill.cxi, S bytes rounded up to 0x200, magic NCCX)
+#        --measure-launch (size only: release + MCP_LAUNCH, named release-launch, never the install pair)
 #        --no-host-tests (skip the host tests; the manifest says host_tests=skipped)
 # Mode = drill (--drill), else stock (--stock), else debug (--debug), else release. Outputs in out/, named by mode (a debug
 # set is named debug-<set>):
@@ -40,10 +41,13 @@ SET_h1c_nonet="MCP_TOOL_PROBE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING"  #
 SET_h1c_net="MCP_TOOL_PROBE MCP_PROBE_NETLEVERS"                               # fallback: H1c-12 after step 20
 SET_full="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_PROBE_SENSE MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"
 SET_release="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_RADIO"                        # S2-1 (R1 takes it out if the size needs the room)
+SET_launch="MCP_LOSSLESS MCP_TITLES MCP_ARM MCP_LAUNCH"                      # LF-2 (LAUNCH-FIX-PLAN 6, 10): the launch sitting's debug set = release - MCP_RADIO + MCP_LAUNCH
 SET_old="$SET_release MCP_OLD3DS_OK"                                   # the Old consoles set (MULTI-CONSOLE 5.1): never a release, never in RELEASE_OK
 RELEASE_OK="MCP_LOSSLESS MCP_SENSORS MCP_TITLES MCP_ARM MCP_RADIO"             # the only switches a release build may hold
+# MCP_LAUNCH is in no release: RELEASE_OK stays as it is until Guy picks G1 (LAUNCH-FIX-PLAN 10). `--measure-launch` builds release + MCP_LAUNCH
+# only to record its size (out/*-release-launch.*; never copied to the install pair).
 TAGGED="MCP_TOOL_PROBE MCP_PROBE_NETCMDS MCP_PROBE_NETLEVERS MCP_PROBE_SENSE MCP_TOOL_HOLD MCP_SELFTEST MCP_SELFTEST_TIMING MCP_SELFTEST_RADIO MCP_SELFTEST_BOOT MCP_OLD3DS_OK"
-KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old"
+KNOWN_SETS="h1c h1b h1b-sense h1c-nonet h1c-net full old launch"
 SETS="h1c h1b full old"                                # what the merged gate builds; SN-1 adds h1b-sense (review 2 N8)
 NEEDS="MCP_PROBE_NETCMDS:MCP_TOOL_PROBE MCP_PROBE_NETLEVERS:MCP_TOOL_PROBE MCP_TOOL_HOLD:MCP_TOOL_PROBE MCP_PROBE_SENSE:MCP_TOOL_PROBE MCP_SELFTEST_TIMING:MCP_SELFTEST MCP_SELFTEST_RADIO:MCP_SELFTEST MCP_SELFTEST_BOOT:MCP_SELFTEST"
 
@@ -73,13 +77,14 @@ check_release_members() {
     done
 }
 
-STEP=all; STOCK=0; DEBUG=0; DRILL=0; SETNAME=""; HOST_TESTS=1
+STEP=all; STOCK=0; DEBUG=0; MEASURE=0; DRILL=0; SETNAME=""; HOST_TESTS=1
 case "${1:-}" in fetch|build|number|lib|sets) STEP=$1; shift ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --stock) STOCK=1 ;;
         --debug) DEBUG=1; SETNAME=full ;;
         --debug=*) DEBUG=1; SETNAME=${1#--debug=}; check_set "$SETNAME" ;;
+        --measure-launch) MEASURE=1 ;;
         --no-host-tests) HOST_TESTS=0 ;;
         --drill) [ $# -ge 2 ] || die "--drill needs a size"; DRILL=$2; STOCK=1; shift ;;
         *) die "unknown flag $1" ;;
@@ -93,6 +98,7 @@ MEMBERS=""
 if [ "$DRILL" != 0 ]; then NAME=drill; SET=drill
 elif [ "$STOCK" = 1 ]; then NAME=stock; SET=stock
 elif [ "$DEBUG" = 1 ]; then NAME="debug-$SETNAME"; SET=$SETNAME; MEMBERS=$(set_members "$SETNAME")
+elif [ "$MEASURE" = 1 ]; then NAME=release-launch; SET=release-launch; MEMBERS="$SET_release MCP_LAUNCH"
 else NAME=release; SET=release; MEMBERS=$SET_release; [ "$STEP" = lib ] || [ "$STEP" = sets ] || check_release_members; fi
 # shellcheck disable=SC2086 # $MEMBERS is a word list on purpose
 SWITCHES_JSON=$(printf '%s\n' $MEMBERS | sort | python3 -I -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
@@ -327,7 +333,7 @@ do_pc() {
         rosalina-mcp/out/fetch-stamp.env rosalina-mcp/tools rosalina-mcp/stack-entries.txt tests/link/vectors rosalina-mcp/.upstream threeds_mcp/__init__.py threeds_mcp/rosalina \
         '!*__pycache__*' '!*/.upstream/**/build/*' > "$LIST"
     [ ! -d "$RM/src" ] || echo rosalina-mcp/src >> "$LIST"
-    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"
+    flags=""; [ "$STOCK" = 0 ] || flags="$flags --stock"; [ "$DEBUG" = 0 ] || flags="$flags --debug=$SETNAME"; [ "$MEASURE" = 0 ] || flags="$flags --measure-launch"
     [ "$HOST_TESTS" = 1 ] || flags="$flags --no-host-tests"
     [ "$DRILL" = 0 ] || flags="$flags --drill $DRILL"
     # S2-1: the lossless host fixture is generated (git-ignored, 895 KB), here on the Mac, before the tree goes to the PC; the list
@@ -349,8 +355,10 @@ do_pc() {
     [ -f "$OUT/rosalina-$NAME.cxi" ] && [ -f "$OUT/MANIFEST-$NAME.json" ] || die "the PC run did not give rosalina-$NAME.cxi and MANIFEST-$NAME.json"
     if [ "$DRILL" = 0 ]; then
         PYTHONPATH="$ROOT" python3 -m threeds_mcp.rosalina.cxi check "$OUT/rosalina-$NAME.cxi" --cap "$SIZE_CAP"
-        cp "$OUT/rosalina-$NAME.cxi" "$OUT/rosalina.cxi"
-        cp "$OUT/MANIFEST-$NAME.json" "$OUT/MANIFEST.json"
+        if [ "$MEASURE" = 0 ]; then
+            cp "$OUT/rosalina-$NAME.cxi" "$OUT/rosalina.cxi"
+            cp "$OUT/MANIFEST-$NAME.json" "$OUT/MANIFEST.json"
+        fi
     else
         # the drill file fails the loader's magic check on purpose; compare it with the size and hash its manifest records
         python3 -I -c 'import hashlib,json,sys; m=json.load(open(sys.argv[2])); d=open(sys.argv[1],"rb").read(); sys.exit(0 if (len(d),hashlib.sha256(d).hexdigest())==(m["drill_size"],m["drill_sha256"]) else 1)' \

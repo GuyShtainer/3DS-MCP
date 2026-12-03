@@ -37,7 +37,7 @@ typedef struct {
     uint8_t allow_write;
     uint8_t allow_install;
     uint8_t allow_delete; /* IniDelete */
-    uint8_t allow_launch; /* IniDelete (LF-1): who may be launched and closed by APP_LAUNCH / APP_CLOSE; default own */
+    uint8_t allow_launch; /* IniDelete (LF-1): who may be launched and closed by APP_LAUNCH / APP_CLOSE; default any (G2) */
     uint8_t protect_count;
     uint64_t protect[INI_MAX_PROTECT]; /* title ids */
     uint8_t stream_quality;            /* 0..3 */
