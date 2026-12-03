@@ -358,7 +358,19 @@ def test_launch_done_ok_with_catch_is_ok_and_leaves_the_pid_check_to_the_caller(
 def test_launch_started_on_a_newer_boot_is_failed_rebooted(lossy):
     console, _, _ = lossy([STARTED], boot_later=6)
     result = launch(console, catch=True)
-    assert (result.kind, result.code, result.proof) == (ResultKind.FAILED, "rebooted", "boot_count:newer"), result
+    assert (result.kind, result.code, result.proof) == (ResultKind.FAILED, "rebooted", "boot_count:newer+status"), result
+
+
+def test_launch_started_on_a_newer_boot_needs_status_byte_94(lossy):
+    """LF-6a step 4: a newer boot count is a link restart too; the title running (or unreadable) is never FAILED rebooted."""
+    console, _, _ = lossy([STARTED], boot_later=6, running=None)
+    unread = launch(console, catch=False)
+    assert (unread.kind, unread.code) == (ResultKind.UNKNOWN, "running_title_unreadable") and unread.latches, unread
+    console, _, _ = lossy([STARTED], boot_later=6, running=TEST_APP)
+    held = launch(console, catch=True)
+    assert (held.kind, held.code) == (ResultKind.UNKNOWN, "started_new_boot"), held
+    console, _, _ = lossy([STARTED], boot_later=6, running=TEST_APP)
+    assert launch(console, catch=False).kind is ResultKind.OK  # STATUS names the title: the launch happened
 
 
 @pytest.mark.parametrize(("code", "name"), [(30, "no_catch"), (31, "ns"), (7, "not_found"), (6, "perm_off")])
@@ -403,7 +415,17 @@ def test_close_started_is_asked_again_for_15_s_then_unknown(lossy):
 def test_close_started_on_a_newer_boot_is_ok_rebooted(lossy):
     console, _, _ = lossy([STARTED], boot_later=6)
     result = close(console)
-    assert (result.kind, result.proof) == (ResultKind.OK, "boot_count:newer") and "rebooted" in result.message, result
+    assert (result.kind, result.proof) == (ResultKind.OK, "boot_count:newer+status") and "no longer" in result.message, result
+
+
+def test_close_started_on_a_newer_boot_needs_status_byte_94(lossy):
+    """LF-6a step 4: a link restart bumps the boot count with the app still running: that is not "nothing runs"."""
+    console, _, _ = lossy([STARTED], boot_later=6, running=TEST_APP)
+    still = close(console)
+    assert (still.kind, still.code) == (ResultKind.UNKNOWN, "started_new_boot") and still.latches, still
+    console, _, _ = lossy([STARTED], boot_later=6, running=None)
+    unread = close(console)
+    assert (unread.kind, unread.code) == (ResultKind.UNKNOWN, "running_title_unreadable"), unread
 
 
 def test_close_not_seen_and_done_error(lossy):

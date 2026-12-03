@@ -273,6 +273,7 @@ class CatchSession:
         mode: str = "vrun",
         close_app: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        self.application = False  # set by the client: the process is an SD application (title high word 00040000); see ``kill_allowed``
         self.mode = mode  # "vrun" (BASE: vRun / vAttach) or "next_app" (BASE+3: Luma's debug-next port, LF-4)
         self._close_app = close_app  # next_app only: APP_CLOSE through the link (raises Refused/Failed/Unknown); the end of an app
         self._eof_expected = False  # next_app: a non-extended ``D`` is answered ``OK`` and then Luma closes the socket
@@ -1281,16 +1282,18 @@ class CatchSession:
 
     async def _close_stopped(self, why: str) -> str:
         """next_app, stopped (break or fault): APP_CLOSE while attached, then up to 8 s for ``W``/``X`` on BASE+3, then the socket closes.
-        A fault is never detached (``D`` would resume the faulting thread). APP_CLOSE failing leaves the session stopped."""
+        A fault is never detached (``D`` would resume the faulting thread). APP_CLOSE failing leaves the session stopped.
+        Returns "killed" with W/X seen, else "unverified" (the caller proves the app gone with ``osdata``)."""
         if self._close_app is None:
             raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped and this run has no APP_CLOSE: {STOPPED_EXITS}")
         await self._close_app()
         with anyio.move_on_after(NEXT_APP_EXIT_WAIT_S):
             while self.ended is None:
                 await anyio.sleep(0.02)
-        if self.ended is None:  # the module proved the app gone; no W/X reached us
+        if self.ended is None:  # APP_CLOSE answered, but no W/X reached us: the plan's proof is W/X plus a gone-poll, so claim nothing here
             self.log.add("note", "APP_CLOSE done; no W/X seen on the next-app port")
-            await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
+            await self._finish(Ended(why, self.kind or "", False, ""), remove_record=True)
+            return "unverified"  # the caller's osdata gone-poll decides (LF-6a minor 10)
         return "killed"
 
     async def idle_check(self, now: float, idle_s: float) -> bool:

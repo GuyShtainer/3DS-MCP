@@ -92,9 +92,11 @@ class LaunchArming:
         started = False
         if self._hooks is not None and arm:
             started = await self._hooks.arm(session)
-            if started:
-                async with self._lock:
-                    self._armed.add(name)
+        elif self._hooks is not None and getattr(session, "debugger_started_by_link", False):
+            started = True  # an uncaught launch arms nothing itself, but this call's check 7 did (LF-6a, review finding 6): the DISARM is owed
+        if started:
+            async with self._lock:
+                self._armed.add(name)
         try:
             return await call()
         except Unknown:

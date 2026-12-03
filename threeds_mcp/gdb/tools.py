@@ -152,8 +152,11 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
 
 
 def kill_allowed(live: Any, calibration: Any) -> bool:
-    """May ``n3ds_catch_end`` kill the stopped app ``live`` (vKill)? Today only the ``gdb_kill`` flag decides. Q1 (a kill for the test
-    app's own faults without the flag) is one more clause here, e.g. ``or live.name == TEST_APP_NAME``, and one test."""
+    """May ``n3ds_catch_end`` kill the stopped app ``live`` (vKill)? The ``gdb_kill`` flag decides, and never for an application on a
+    vAttach/vRun session (LF-6a: ``k`` and ``vKill`` of an application are refused; a next-app session ends through APP_CLOSE, not vKill).
+    Q1 (a kill for the test app's own faults without the flag) is one more clause here, e.g. ``or live.name == TEST_APP_NAME``, and one test."""
+    if getattr(live, "application", False) and getattr(live, "mode", "vrun") != "next_app":
+        return False
     return bool(calibration.flag("gdb_kill"))
 
 

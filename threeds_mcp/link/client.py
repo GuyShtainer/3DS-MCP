@@ -113,10 +113,13 @@ class LinkTarget:
 def default_link_target() -> LinkTarget | None:
     """The target from the server's config folder (host in console.toml, the stored link key), or None when there is no
     key. Reads the user's config: tests pass their own target instead of calling this."""
-    from threeds_mcp.config import read_console_config, read_rosalina_key  # local: keeps the client importable alone
+    from threeds_mcp.config import ENV_LINK_PORT, loopback_port, read_console_config, read_rosalina_key  # local: keeps the client importable alone
 
     key = read_rosalina_key()
-    return None if key is None else LinkTarget(read_console_config().host, key)
+    if key is None:
+        return None
+    host = read_console_config().host
+    return LinkTarget(host, key, loopback_port(ENV_LINK_PORT, host, DEFAULT_PORT))
 
 
 class LinkError(Exception):
@@ -1029,7 +1032,7 @@ class Op:
     # ``started`` with ``ask_again``: how long the same boot count is asked again before UNKNOWN (PENDING_S unless the op's own row says more).
     ask_again_s: float = PENDING_S
     # ``started`` with ``ask_again`` and a newer boot count: the op's own answer (APP_LAUNCH FAILED ``rebooted``, APP_CLOSE OK). Wins over ``new_boot_failed``.
-    on_new_boot: Callable[[], Settled] | None = None
+    on_new_boot: Callable[[frames.Status], Settled] | None = None
 
     def __post_init__(self) -> None:
         if len(self.op_id) != frames.OP_ID_LEN:
@@ -1382,7 +1385,7 @@ class Link:
             if op.ask_again:
                 if status.boot_count != op.boot_count:
                     if op.on_new_boot is not None:
-                        return op.on_new_boot()
+                        return op.on_new_boot(status)
                     if op.new_boot_failed:
                         return _failed("cancelled", "boot_count:newer", f"{op.name} started, the console restarted and the start-up recovery undid it")
                     return _unknown("started_new_boot", f"{op.name} started and the console restarted since: not provably done")
@@ -1772,9 +1775,20 @@ class Link:
                 return Settled(ResultKind.OK, "ok", "op_query:done_ok+status", "APP_LAUNCH finished and STATUS names the title as running")
             return _failed("not_running", "op_query:done_ok+status", "APP_LAUNCH finished on the console but the title is not the running one")
 
+        def on_new_boot(status: frames.Status) -> Settled:
+            # boot_count rises at every link start (a page Link off/on, the low-memory restart), so a newer boot is not a console reboot
+            # (review lf-asbuilt finding 4): STATUS byte 94 decides, and where it cannot be read the answer is UNKNOWN.
+            if status.running_title is None:
+                return _unknown("running_title_unreadable", "APP_LAUNCH started, the link restarted since, and STATUS does not say which title runs")
+            if status.running_title != title_id:
+                return _failed("rebooted", "boot_count:newer+status", "APP_LAUNCH started, the link restarted since and STATUS does not name the title as running")
+            if catch:
+                return _unknown("started_new_boot", "APP_LAUNCH started, the link restarted since, the title runs and nothing proves it was caught")
+            return Settled(ResultKind.OK, "ok", "boot_count:newer+status", "APP_LAUNCH started, the link restarted since and STATUS names the title as running")
+
         op = Op(op_id, "APP_LAUNCH", frames.T_APP_LAUNCH, verify=verify, on_done_ok=on_done_ok, ask_again=True,
                 ask_again_s=wait_ms / 1000.0 + APP_LAUNCH_ASK_EXTRA_S, budget_end=budget_end,
-                on_new_boot=lambda: _failed("rebooted", "boot_count:newer", "APP_LAUNCH started and the console restarted since"))
+                on_new_boot=on_new_boot)
         return self.run(op, op_id + body_tail)
 
     def app_close(self, title_id: int, budget_s: float | None = None) -> Settled:
@@ -1804,9 +1818,17 @@ class Link:
                 return Settled(ResultKind.OK, "ok", "op_query:done_ok+status", "APP_CLOSE finished and STATUS no longer names the title")
             return _failed("still_running", "op_query:done_ok+status", "APP_CLOSE finished on the console but STATUS still names the title as running")
 
+        def on_new_boot(status: frames.Status) -> Settled:
+            # a newer boot count is a link restart as well as a reboot (review lf-asbuilt finding 4): OK only when STATUS byte 94 is readable and not the title
+            if status.running_title is None:
+                return _unknown("running_title_unreadable", "APP_CLOSE started, the link restarted since, and STATUS does not say which title runs")
+            if status.running_title == title_id:
+                return _unknown("started_new_boot", "APP_CLOSE started, the link restarted since and STATUS still names the title as running")
+            return Settled(ResultKind.OK, "ok", "boot_count:newer+status", "APP_CLOSE started, the link restarted since and STATUS no longer names the title as running")
+
         op = Op(op_id, "APP_CLOSE", frames.T_APP_CLOSE, verify=verify, on_done_ok=on_done_ok, ask_again=True,
                 ask_again_s=APP_CLOSE_ASK_S, budget_end=budget_end,
-                on_new_boot=lambda: Settled(ResultKind.OK, "ok", "boot_count:newer", "APP_CLOSE started and the console restarted since: nothing runs (rebooted)"))
+                on_new_boot=on_new_boot)
         return self.run(op, op_id + body_tail)
 
     def _set_timer(self, name: str, frame_type: int, encode: Callable[[int], bytes], value: int, budget_s: float | None = None) -> Settled:

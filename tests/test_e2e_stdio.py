@@ -10,6 +10,7 @@ from pathlib import Path
 import anyio
 import pytest
 
+from threeds_mcp.link import frames
 from tests.fakes.e2e import EDGES, FLAGS, PROBE_FLAGS, calibration_toml, data_of, e2e_server, write_state
 from tests.test_install_cia import TEST_TITLE, build_cia
 from threeds_mcp.appprobe.request import encode_script
@@ -61,7 +62,7 @@ PROBE_CALIBRATION = dict(flags=FLAGS + PROBE_FLAGS, extra_params="probe_frame_ma
 async def test_every_console_tool_once_over_stdio(isolated_env):
     write_state(calibration=calibration_toml(**PROBE_CALIBRATION))
     write_save_app()
-    async with e2e_server() as rig:
+    async with e2e_server(launch_link=True) as rig:
         rig.vfile.files[SAVE_PATH] = SAVE_BYTES
         rig.vfile.dirs.add("sdmc:/3ds-mcp/saveapp")
         status = await rig.call("n3ds_status")
@@ -123,6 +124,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("OK") and OWN not in rig.vfile.files, text
         text = await rig.call("n3ds_kill", target="testapp")
         assert text.startswith("OK"), text
+        assert rig.link is not None and frames.T_APP_CLOSE in rig.link.frames_seen, "the kill did not go through APP_CLOSE"
         text = await rig.call("n3ds_save_copy", app="testapp")  # the app is gone after the kill (the test app has no saves)
         assert text.startswith("OK") and "0 of 0" in text, text
         text = await rig.call("n3ds_save_copy", app="saveapp")  # a real save through the wired tool, facade and gate

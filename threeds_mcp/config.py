@@ -26,6 +26,7 @@ ENV_ALLOW_LOOPBACK = "THREEDS_MCP_ALLOW_LOOPBACK"  # test hook: accept 127.x as 
 ENV_GDB_PORT = "THREEDS_MCP_GDB_PORT"  # test hook: TCP port instead of 4000, loopback hosts only
 ENV_VFILE_PORT = "THREEDS_MCP_VFILE_PORT"  # test hook: TCP port instead of 4002, loopback hosts only
 ENV_FTP_PORT = "THREEDS_MCP_FTP_PORT"  # test hook: TCP port instead of 5000, loopback hosts only
+ENV_LINK_PORT = "THREEDS_MCP_LINK_PORT"  # test hook: the Rosalina-MCP link's TCP port instead of 4960, loopback hosts only
 ENV_FTP_USER = "THREEDS_MCP_FTP_USER"  # the console ftpd login; both variables or neither
 ENV_FTP_PASS = "THREEDS_MCP_FTP_PASS"
 ENV_TOOLS = "THREEDS_MCP_TOOLS"  # tool group (core | default | all); overrides console.toml's `tools`; empty = unset

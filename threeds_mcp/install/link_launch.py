@@ -35,6 +35,9 @@ APP_MODE_NS = 0  # route A: NS LaunchApplication
 APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)
 
 
+_KEPT_REFUSALS = {"perm_off": Reason.FLAG_OFF, "not_owned": Reason.NOT_OWNED}  # the console refused before it changed anything
+
+
 def build_link_hooks(runner: LinkRunner) -> LinkHooks:
     async def one(session: GateSession, tool: str, bit: int, call, effect: str | None) -> link.Settled | None:  # noqa: ANN001
         """One link call, or None when the link route is not there for it (a stock console, no capability)."""
@@ -88,6 +91,9 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
         text = f"{what}: {got.message or got.code}"
         if got.kind is link.ResultKind.OK:
             return got
+        kept = _KEPT_REFUSALS.get(got.code)  # the module's own refusal keeps its reason (LF-6a minor 9), whichever kind carried it
+        if kept is not None:
+            raise Refused(kept, text)
         if got.kind is link.ResultKind.REFUSED:
             raise Refused(Reason.BAD_ARGUMENT, text)
         if got.kind is link.ResultKind.FAILED:
@@ -103,6 +109,8 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             "APP_LAUNCH",
         )  # fmt: skip
         value = got.value
+        if value is None and catch:  # OP_QUERY done-ok settled a lost reply: the title is held, its pid unknown (LF-6a, review finding 1)
+            return AppStart(caught=True, pid=0)  # the caller matches the BASE+3 stop pid against osdata, else UNKNOWN
         return AppStart(caught=bool(getattr(value, "caught", False)), pid=int(getattr(value, "pid", 0)))
 
     async def close_app(session: GateSession, title_id_hex: str) -> None:

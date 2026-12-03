@@ -28,7 +28,7 @@ class NextAppRig:
     def client(self) -> GdbClient:
         return self.g.client  # type: ignore[attr-defined]
 
-    def frame(self, *, caught: bool = True, pid: int = 77, add_process: bool = True, error: BaseException | None = None):
+    def frame(self, *, caught: bool = True, pid: int = 77, add_process: bool = True, listed: int | None = None, error: BaseException | None = None):
         """An APP_LAUNCH stand-in: the module starts the app (it appears in the BASE stub's process list) and answers."""
 
         async def run() -> AppStart:
@@ -37,6 +37,8 @@ class NextAppRig:
                 raise error
             if add_process:
                 self.g.stub.processes.append(StubProcess(pid, "0MCPTEST"))  # type: ignore[attr-defined]
+            if listed is not None:  # the process the module started, listed under a pid the frame did not report (pid unknown)
+                self.g.stub.processes.append(StubProcess(listed, "0MCPTEST"))  # type: ignore[attr-defined]
             return AppStart(caught=caught, pid=pid)
 
         return run

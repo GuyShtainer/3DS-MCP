@@ -43,10 +43,34 @@ async def test_uncaught_frame_never_touches_the_next_app_port(isolated_env, tmp_
         assert rig.order == ["frame"] and rig.next.connections == 0
 
 
-async def test_catch_asked_but_module_did_not_catch_runs_uncaught_with_a_note(isolated_env, tmp_path, monkeypatch) -> None:
+async def test_catch_asked_but_the_frame_says_not_caught_is_unknown_never_catch_off(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-6a step 1 (review lf-asbuilt finding 1): a catch launch never settles as "running, catch off" with no pid check."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
-        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(caught=False), close_app=None)
-        assert rig.client.catch_session is None and "did not catch" in rig.client.catch_note and rig.next.connections == 0
+        with pytest.raises(Unknown):
+            await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(caught=False), close_app=None)
+        assert rig.client.catch_session is None and "catch off" not in rig.client.catch_note and rig.next.connections == 0
+
+
+async def test_done_ok_catch_with_the_pid_unknown_matches_the_stop_pid_against_osdata(isolated_env, tmp_path, monkeypatch) -> None:
+    """OP_QUERY done-ok settles a catch with no reply: the hook answers caught with pid 0; the BASE+3 stop pid must be the title's osdata pid."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        proc = await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(pid=0, add_process=False, listed=77), close_app=rig.close_app())
+        session = rig.client.catch_session
+        assert proc.pid == 77 and session is not None and session.mode == "next_app" and rig.order == ["frame", "connect"]
+
+
+async def test_done_ok_catch_whose_stop_pid_is_not_the_titles_osdata_pid_is_unknown(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        with pytest.raises(Unknown) as caught:
+            await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(pid=0, add_process=False, listed=99), close_app=None)  # the stub stops pid 77
+        assert "osdata" in str(caught.value) and rig.client.catch_session is None
+
+
+async def test_done_ok_catch_with_the_title_not_listed_is_unknown(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        with pytest.raises(Unknown):
+            await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(pid=0, add_process=False), close_app=None)
+        assert rig.client.catch_session is None
 
 
 async def test_stop_pid_mismatch_closes_the_socket_and_is_unknown(isolated_env, tmp_path, monkeypatch) -> None:
@@ -110,6 +134,34 @@ async def test_stopped_close_without_w_still_ends_after_the_wait(isolated_env, t
                 await anyio.sleep(0.02)
         assert await rig.client.end_catch(kill=True) == "killed"
         assert session.ended is not None and rig.closed == 1
+
+
+async def test_stopped_close_without_w_x_is_unverified_and_the_gone_poll_decides(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-6a minor 10: no W/X within the wait is "unverified", never an "ok" end; end_catch's osdata poll says killed or still listed."""
+    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
+    for remove, want in ((True, "killed"), (False, "still listed")):
+        async with next_app_rig(tmp_path, monkeypatch) as rig:
+            close = rig.close_app(remove=remove)
+            await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=close)
+            await rig.next.push_fault(pid=77)
+            session = rig.client.catch_session
+            with anyio.fail_after(5):
+                while session.state != "stopped":
+                    await anyio.sleep(0.02)
+            assert await rig.client.end_catch(kill=True) == want
+            assert session.ended is not None and session.ended.result != "ok"
+
+
+async def test_stopped_close_no_w_x_returns_unverified_from_the_session(isolated_env, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        with anyio.fail_after(5):
+            while session.state != "stopped":
+                await anyio.sleep(0.02)
+        assert await session.end(kill_if_stopped=True, kill=True, why="t") == "unverified"
 
 
 async def test_stopped_close_failure_leaves_the_session_stopped(isolated_env, tmp_path, monkeypatch) -> None:

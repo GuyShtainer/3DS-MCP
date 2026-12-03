@@ -560,7 +560,7 @@ def _detector(host: str | None) -> Callable[[], Any] | None:
         return None
 
     def detect_now() -> Any:
-        from threeds_mcp.config import read_rosalina_key  # noqa: PLC0415
+        from threeds_mcp.config import ENV_LINK_PORT, loopback_port, read_rosalina_key  # noqa: PLC0415
         from threeds_mcp.link import client as link  # noqa: PLC0415
         from threeds_mcp.link.detect import detect  # noqa: PLC0415
 
@@ -568,7 +568,7 @@ def _detector(host: str | None) -> Callable[[], Any] | None:
             key = read_rosalina_key()
         except (OSError, ConfigError, ValueError):
             key = None  # an unreadable key is "no key" here; pairing and the tools say more
-        return detect(host, link.DEFAULT_PORT, key)
+        return detect(host, loopback_port(ENV_LINK_PORT, host, link.DEFAULT_PORT), key)
 
     return detect_now
 
