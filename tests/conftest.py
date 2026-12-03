@@ -162,3 +162,15 @@ def _probe_tests_use_phase0_guards(request: pytest.FixtureRequest, monkeypatch: 
 
     monkeypatch.setattr(guard.GuardEngine, "__init__", init)
 
+
+
+@pytest.fixture(autouse=True)
+def _vrun_mechanics_tests_see_no_application(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LF-6a: the vRun launch, the ``k`` kill and the vKill of a caught app are refused for an SD application (title high word 00040000), and
+    the test app is one. The ~60 older tests drive those mechanics (the stub, the catch session, the process list) with the test app, so
+    ``GdbClient._is_application`` answers False for them. A test that pins the refusal is marked ``@pytest.mark.application_rules``."""
+    if request.node.get_closest_marker("application_rules") is not None:
+        return
+    from threeds_mcp.gdb.client import GdbClient
+
+    monkeypatch.setattr(GdbClient, "_is_application", staticmethod(lambda manifest: False))

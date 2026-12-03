@@ -606,6 +606,8 @@ CLEARED = 'cleared = "RESULTS.md 2026-10-25"'
 def gdb_calibration(*, flags: tuple[str, ...] = ("gdb_attach",), halt_s: float = 0.5, rtt_s: float = 0.05, rsp_s: float = 1.0) -> str:
     """Calibration TOML: the named flags cleared, a short halt budget so a stalled-read test is quick."""
     out = f"[params]\nhalt_budget_s = {halt_s}\nrsp_rtt_p99_s = {rtt_s}\nrsp_timeout_s = {rsp_s}\n"
+    if "link_launch_app" in flags and "gdb_launch_vrun" not in flags:
+        flags = (*flags, "gdb_launch_vrun")  # LF-6a: the vRun mechanics tests ride on the retired flag, which ``link_launch_app`` no longer implies
     for flag in flags:
         out += f"[flags.{flag}]\non = true\n{CLEARED}\n"
     return out

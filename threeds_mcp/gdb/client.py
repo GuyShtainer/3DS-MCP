@@ -82,6 +82,8 @@ CLEANUP_BOUND_S = 1.0  # the shielded cleanup of a halted target (a checked ``D`
 LAUNCH_POLL_S = 0.25  # pause between osdata polls while waiting for a launched app to appear
 LAUNCH_APPEAR_FACTOR = 1.5  # ... for at most this many rsp timeouts
 NEXT_APP_PORT_OFFSET = 3  # Luma's debug-next application port is the GDB base port + 3 (include/gdb.h)
+VRUN_FLAG = "gdb_launch_vrun"  # retired by LF-5, revived by LF-6a as the only door to the vRun route (no S-LF ledger will clear it again)
+APPLICATION_HIGH = 0x00040000  # a title id with this high word is an SD application
 LINK_LAUNCH_FLAG = "link_launch_app"  # in ``calibration.FLAG_NAMES``; set only from a passed S-LF ledger
 
 
@@ -290,6 +292,16 @@ class GdbClient:
     def _require_flag(self, flag: str) -> None:
         if not self._calibration.flag(flag):
             raise Refused(Reason.FLAG_OFF, f"flag {flag} is off")
+
+    @staticmethod
+    def _is_application(manifest: Manifest) -> bool:
+        """True for an SD application (title high word 00040000): the only titles the link's APP_LAUNCH / APP_CLOSE route owns. vRun,
+        ``k`` and ``vKill`` are never used on one: COMBO-1 measured vRun as broken (the app is created but frozen) and ``k`` as leaving
+        the app listed (LF-6a, review lf-asbuilt findings 2 and 3)."""
+        try:
+            return int(manifest.title_id, 16) >> 32 == APPLICATION_HIGH
+        except (TypeError, ValueError):
+            return False
 
     def resolve_target(self, target: str) -> Manifest:
         """The manifest process ``target`` names (process name or manifest name); ``Refused`` for a denylisted or unknown one.
@@ -907,6 +919,8 @@ class GdbClient:
         success. False when the process is still listed after ``k`` (the client detached, reply checked).
         """
         manifest = self.resolve_target(target)
+        if self._is_application(manifest):
+            raise Refused(Reason.FLAG_OFF, f"{manifest.process_name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with k or vKill")
         self._require_flag("gdb_attach")
         self._require_flag("gdb_kill")
         name = manifest.process_name
@@ -970,10 +984,28 @@ class GdbClient:
         self._conn, self._check = None, None
         self._closed_at = anyio.current_time()
 
-    async def _kill_caught(self, session: CatchSession, manifest: Manifest) -> bool:
+    async def _kill_caught(self, session: CatchSession, manifest: Manifest, close_app: Callable[[], Awaitable[None]] | None = None) -> bool:
         """``kill`` of the caught process: through the session (``vKill`` on its own connection, never a second attach), then a
         fresh ``osdata`` read proves it gone. Stopped or running, an explicit kill is the caller's word (``kill=True``)."""
         name = manifest.process_name
+        if self._is_application(manifest) and session.mode != "next_app":  # never vKill an application (LF-6a): detach, then APP_CLOSE
+            if close_app is None:
+                raise Refused(Reason.FLAG_OFF, f"{name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with vKill")
+            if session.state == "stopped":
+                raise Refused(Reason.CATCH_STOPPED, f"{name} is stopped under a vAttach session: vKill is never sent to an application; hold the power button")
+            async with self._lock:
+                self._event("process_changing", manifest.name)
+                await session.end(why="killed")  # a running session: the checked D
+                await self._release_session(session)
+                await close_app()
+                try:
+                    _, after = await self._list()
+                except (GdbError, Refused) as exc:
+                    raise Unknown(Reason.INTERNAL, f"APP_CLOSE of {name} was accepted but the process list could not be read: {exc}") from exc
+                if self._unique(after, name) is None:
+                    self._owned.discard(normalise(name))
+                    return True
+                return False
         async with self._lock:
             self._event("process_changing", manifest.name)
             await session.end(kill_if_stopped=True, kill=True, why="killed")
@@ -992,20 +1024,22 @@ class GdbClient:
 
         The test app by default; any other app with an accepted manifest (request X7: a title the link installed; the caller
         proves that, ``gdb/`` does not know the link). The never-attach list is checked first, as for every target. Needs
-        ``link_launch_app`` (a launch is not an attach, so not ``gdb_attach``). OK only when the app appears within
+        ``gdb_launch_vrun`` (a launch is not an attach, so not ``gdb_attach``) and a title that is not an application. OK only when the app appears within
         ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
 
         ``catch=True`` (KIT-PLAN 2.K1): the debugger stays attached and the app runs under a ``CatchSession``. A live session is
         checked at method entry, before ``process_changing`` (R1.4 (d), (b)): a stopped one REFUSES the launch, a running one
         is ended with a checked ``D`` first. A catch asked before the server's task group exists is REFUSED ``catch_unready``.
         """
-        self._require_flag(LINK_LAUNCH_FLAG)
+        self._require_flag(VRUN_FLAG)  # the vRun route only behind its own retired flag: ``link_launch_app`` never opens it (LF-6a)
         is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
         manifest = self._manifests.for_process(TEST_APP_NAME) if is_test else self.resolve_target(app)
         if manifest is None or (is_test and manifest.title_id.upper() != TEST_APP_TITLE_ID):
             raise Refused(Reason.BAD_ARGUMENT, "the test app has no manifest with the expected title id")
         if is_denied(manifest.process_name):
             raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
+        if self._is_application(manifest):
+            raise Refused(Reason.LINK_UNSUPPORTED, f"{manifest.process_name} is an application: vRun of one was measured broken (the app is created but frozen); launch it through the link (flag {LINK_LAUNCH_FLAG})")
         name, title_id = manifest.process_name, manifest.title_id.upper()
         if catch and (self._spawn is None or self._catch_deps is None):
             raise Refused(Reason.CATCH_UNREADY, "crash catch is not ready: the server is still starting or is shutting down")
@@ -1173,7 +1207,7 @@ class GdbClient:
         if session is not None:
             if normalise(session.name) != normalise(name):
                 raise Refused(Reason.CATCH_LIVE, f"a catch run holds {session.name}: {name} cannot be closed until that ends")
-            return await self._kill_caught(session, manifest)
+            return await self._kill_caught(session, manifest, close_app)
         async with self._lock:
             self._event("process_changing", manifest.name)
             await self._drop()
@@ -1207,13 +1241,15 @@ class GdbClient:
         session = self._live_catch()
         if session is None:
             raise Refused(Reason.NOT_CAUGHT, "no catch run is live")
+        if kill and session.application and session.mode != "next_app":
+            raise Refused(Reason.FLAG_OFF, f"{session.name} is an application under a vAttach session: vKill is never sent to one; end the catch without kill_if_stopped, or hold power if it is stopped")
         name = session.name
         async with self._lock:
             if kill and session.state == "stopped":
                 self._event("process_changing", name)
             how = await session.end(kill_if_stopped=kill, kill=False, why="asked")  # S1: a running app is detached, never killed here
             await self._release_session(session)
-            if how != "killed":
+            if how not in ("killed", "unverified"):
                 return how
             try:
                 _, after = await self._list()
@@ -1311,6 +1347,8 @@ class GdbClient:
             on_lost=(lambda: deps.mark_owed(name)) if deps.mark_owed else None,
             mode=mode, close_app=close_app,
         )  # fmt: skip
+        known = self._manifests.for_process(name)
+        session.application = known is not None and self._is_application(known)  # kill_allowed: a vAttach session of an application is never vKilled
         self._conn = None  # the session owns the stream; ``_check`` stays so ``check`` answers from it while the session lives
         self._catch = session
         session.bind_spawn(self._spawn)

@@ -136,6 +136,34 @@ async def test_stopped_close_without_w_still_ends_after_the_wait(isolated_env, t
         assert session.ended is not None and rig.closed == 1
 
 
+async def test_stopped_close_without_w_x_is_unverified_and_the_gone_poll_decides(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-6a minor 10: no W/X within the wait is "unverified", never an "ok" end; end_catch's osdata poll says killed or still listed."""
+    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
+    for remove, want in ((True, "killed"), (False, "still listed")):
+        async with next_app_rig(tmp_path, monkeypatch) as rig:
+            close = rig.close_app(remove=remove)
+            await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=close)
+            await rig.next.push_fault(pid=77)
+            session = rig.client.catch_session
+            with anyio.fail_after(5):
+                while session.state != "stopped":
+                    await anyio.sleep(0.02)
+            assert await rig.client.end_catch(kill=True) == want
+            assert session.ended is not None and session.ended.result != "ok"
+
+
+async def test_stopped_close_no_w_x_returns_unverified_from_the_session(isolated_env, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        with anyio.fail_after(5):
+            while session.state != "stopped":
+                await anyio.sleep(0.02)
+        assert await session.end(kill_if_stopped=True, kill=True, why="t") == "unverified"
+
+
 async def test_stopped_close_failure_leaves_the_session_stopped(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         err = Failed(Reason.LINK_ERROR, "APP_CLOSE: ns error")
