@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -85,8 +86,37 @@ def run_dir(explicit: str | None = None, *, reuse: bool = True, now: datetime | 
     return path
 
 
+TITLE_ID_TEXT = re.compile(r"(?<![0-9A-Fa-f])0004[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")  # a 3DS title id: high word 0004xxxx
+TITLE_KEYS = frozenset({"running_title", "title_id", "title"})
+A_TITLE_ID = "[a title id]"
+TITLE_ID_LOW, TITLE_ID_HIGH = 0x0004000000000000, 0x0005000000000000
+
+
+def scrub_titles(value: object) -> object:
+    """A copy of a run-file record with every title id replaced by "[a title id]" (LF-2B: STATUS byte 94 now carries the running title
+    of any application, the local-only one included, and the repo's rule is that no title id is written to a file). A key named like a
+    title (``running_title``, ``title_id``, ``title``) loses its value unless it is None or a bool; any text with a 16-digit hex title
+    id loses the id; so does a number with a title id's high word. Keys and structure stay, so a row can still say the title was read."""
+    if isinstance(value, dict):
+        out: dict = {}
+        for key, item in value.items():
+            if key in TITLE_KEYS and item is not None and not isinstance(item, bool):
+                out[key] = A_TITLE_ID
+            else:
+                out[key] = scrub_titles(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [scrub_titles(item) for item in value]
+    if isinstance(value, str):
+        return TITLE_ID_TEXT.sub(A_TITLE_ID, value)
+    if isinstance(value, int) and not isinstance(value, bool) and TITLE_ID_LOW <= value < TITLE_ID_HIGH:
+        return A_TITLE_ID  # a number with a title id's high word 0004, whatever its key
+    return value
+
+
 def write_json(path: Path, data: object) -> None:
-    path.write_text(json.dumps(data, indent=2, sort_keys=True, default=str) + "\n")
+    """The one writer of every run file; no title id reaches it (scrub_titles)."""
+    path.write_text(json.dumps(scrub_titles(data), indent=2, sort_keys=True, default=str) + "\n")
 
 
 # ---- title IDs and local manifests (Phase 2 errata): never a literal in a script ----------------------------------
