@@ -259,7 +259,7 @@ def test_helpers(tmp_path: Path) -> None:
 
 def test_the_spec_row() -> None:
     spec = build_reset_tool(ResetDeps(*([None] * 10), granted=lambda: []))  # type: ignore[arg-type]
-    assert spec.name == "n3ds_reset_to" and spec.needs_gdb and spec.requires_flag == "gdb_launch_vrun"
+    assert spec.name == "n3ds_reset_to" and spec.needs_gdb and spec.requires_flag == "link_launch_app"
 
 
 # ---------------------------------------------------------------- the fix round (as-built review)
@@ -357,7 +357,7 @@ async def test_s4_through_the_real_gate_a_bad_profile_name_sends_nothing(tmp_pat
     from tests.test_wiring_app import CLEARED  # noqa: PLC0415
 
     rig = Rig(tmp_path, 'app = "demo"\n')
-    harness = build(calibration_body=f"[flags.gdb_launch_vrun]\non = true\n{CLEARED}\n", specs=[rig.spec])
+    harness = build(calibration_body=f"[flags.link_launch_app]\non = true\n{CLEARED}\n", specs=[rig.spec])
     text = await harness.text("n3ds_reset_to", profile="../x")
     assert "REFUSED" in text and "bad_argument" in text, text
     assert harness.rig.gdb.checks == 0 and harness.rig.gdb.reads == [] and rig.calls == []  # check 7 never ran: no packet at all

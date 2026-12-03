@@ -19,7 +19,7 @@ from threeds_mcp.server.results import Reason, Refused
 
 pytestmark = pytest.mark.anyio
 
-BASE = ("gdb_attach", "gdb_kill", "gdb_launch_vrun", "gdb_break")
+BASE = ("gdb_attach", "gdb_kill", "link_launch_app", "gdb_break")
 ANY = (*BASE, "gdb_break_any")
 CODE, DATA, RODATA, IO = 0x300000, 0x340000, 0x320000, 0x1EC00000
 MAP = ((CODE, CODE + 0x1000, "r-x", "Code"), (RODATA, RODATA + 0x1000, "r--", "Static"), (DATA, DATA + 0x1000, "rw-", "Private"),
@@ -72,7 +72,7 @@ async def test_any_flag_off_keeps_c10_untracked(isolated_env, tmp_path) -> None:
 
 
 async def test_any_needs_gdb_break(isolated_env, tmp_path) -> None:
-    async with catch_client(tmp_path, flags=("gdb_attach", "gdb_kill", "gdb_launch_vrun", "gdb_break_any")) as rig:
+    async with catch_client(tmp_path, flags=("gdb_attach", "gdb_kill", "link_launch_app", "gdb_break_any")) as rig:
         specs = any_tools(rig)
         await caught(rig, specs)
         await refused(specs["n3ds_break"](None, f"{CODE:#x}"), Reason.ELF_MISMATCH)

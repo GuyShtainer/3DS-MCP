@@ -397,7 +397,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
 
     return ToolSpec(
         "n3ds_reset_to", n3ds_reset_to, Kind.CONSOLE, n3ds_reset_to.__doc__ or "", budget, needs_gdb=True,
-        requires_flag="gdb_launch_vrun", precheck=precheck,
+        requires_flag="link_launch_app", precheck=precheck,
         reasons=frozenset({Reason.KIT_ABSENT, Reason.RESET_PART_FAILED, Reason.CATCH_LIVE, Reason.APP_RUNNING}),
     )
 

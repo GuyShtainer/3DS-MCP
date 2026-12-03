@@ -16,7 +16,7 @@ from threeds_mcp.server.results import Reason, Refused, Unknown
 pytestmark = pytest.mark.anyio
 
 DENYLIST = "fs pm sm am loader pxi nwm hid rosalina ns socket gsp dsp ptm cfg menu ErrDisp ac http ssl".split()
-FLAGS_ALL = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+FLAGS_ALL = ("gdb_attach", "gdb_kill", "link_launch_app")
 
 
 def dead_port() -> int:

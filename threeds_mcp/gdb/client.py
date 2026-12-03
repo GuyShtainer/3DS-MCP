@@ -82,7 +82,7 @@ CLEANUP_BOUND_S = 1.0  # the shielded cleanup of a halted target (a checked ``D`
 LAUNCH_POLL_S = 0.25  # pause between osdata polls while waiting for a launched app to appear
 LAUNCH_APPEAR_FACTOR = 1.5  # ... for at most this many rsp timeouts
 NEXT_APP_PORT_OFFSET = 3  # Luma's debug-next application port is the GDB base port + 3 (include/gdb.h)
-LINK_LAUNCH_FLAG = "link_launch_app"  # LF-5 adds it to ``calibration.FLAG_NAMES``; set only from a passed S-LF ledger
+LINK_LAUNCH_FLAG = "link_launch_app"  # in ``calibration.FLAG_NAMES``; set only from a passed S-LF ledger
 
 
 @dataclass(frozen=True)
@@ -992,14 +992,14 @@ class GdbClient:
 
         The test app by default; any other app with an accepted manifest (request X7: a title the link installed; the caller
         proves that, ``gdb/`` does not know the link). The never-attach list is checked first, as for every target. Needs
-        ``gdb_launch_vrun`` (``vRun`` is not an attach, so not ``gdb_attach``). OK only when the app appears within
+        ``link_launch_app`` (a launch is not an attach, so not ``gdb_attach``). OK only when the app appears within
         ``LAUNCH_APPEAR_FACTOR`` rsp timeouts; a ``vRun`` that succeeded but never listed the app is ``Unknown``.
 
         ``catch=True`` (KIT-PLAN 2.K1): the debugger stays attached and the app runs under a ``CatchSession``. A live session is
         checked at method entry, before ``process_changing`` (R1.4 (d), (b)): a stopped one REFUSES the launch, a running one
         is ended with a checked ``D`` first. A catch asked before the server's task group exists is REFUSED ``catch_unready``.
         """
-        self._require_flag("gdb_launch_vrun")
+        self._require_flag(LINK_LAUNCH_FLAG)
         is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
         manifest = self._manifests.for_process(TEST_APP_NAME) if is_test else self.resolve_target(app)
         if manifest is None or (is_test and manifest.title_id.upper() != TEST_APP_TITLE_ID):
@@ -1050,7 +1050,7 @@ class GdbClient:
     # ---- LF-4: the launch through the link (APP_LAUNCH / APP_CLOSE; Luma's next-application port BASE+3) ------------------
     @property
     def link_launch_enabled(self) -> bool:
-        """The calibration flag ``link_launch_app`` is cleared on (LF-5 adds it to the flag list: until then it is off)."""
+        """The calibration flag ``link_launch_app`` is cleared on (off by default; set only from a passed R2-R5 ledger)."""
         try:
             return self._calibration.flag(LINK_LAUNCH_FLAG)
         except KeyError:

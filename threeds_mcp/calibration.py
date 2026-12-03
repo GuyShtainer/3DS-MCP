@@ -129,7 +129,8 @@ FLAG_NAMES: tuple[str, ...] = (
     "gdb_attach",
     "gdb_read_running",
     "gdb_kill",
-    "gdb_launch_vrun",
+    "gdb_launch_vrun",  # retired by LAUNCH-FIX LF-5: kept for old ledgers, no tool requires it
+    "link_launch_app",  # LF-5: APP_LAUNCH runs the app in the foreground, catch stops it before main, APP_CLOSE ends it; set only from a passed R2-R5 ledger
     "home_navigation",
     "camera",
     "camera_closed_check",

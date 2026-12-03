@@ -17,7 +17,7 @@ from threeds_mcp.server.results import Reason, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
-FLAGS_ALL = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+FLAGS_ALL = ("gdb_attach", "gdb_kill", "link_launch_app")
 RUNNING = ("gdb_attach", "gdb_read_running")
 
 
@@ -309,7 +309,7 @@ async def test_g18_a_build_mismatch_after_a_halt_is_not_classed_refused_nothing_
 
 # ---- G19 ------------------------------------------------------------------------------------------------------
 async def test_g19_kill_attaches_so_it_needs_gdb_attach_too(isolated_env):
-    async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=("gdb_kill", "gdb_launch_vrun"))) as g:
+    async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=("gdb_kill", "link_launch_app"))) as g:
         g.stub.processes = [p for p in g.stub.processes if p.name != "0MCPTEST"]
         await g.client.launch()
         with pytest.raises(Refused):

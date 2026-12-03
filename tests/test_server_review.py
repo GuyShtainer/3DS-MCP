@@ -139,7 +139,7 @@ class _Regions:
 
 async def test_sr4_a_kill_or_launch_drops_the_context(isolated_env):
     """``n3ds_kill`` / ``n3ds_launch`` emit ``process_changing``; the wiring forgets that app's regions but keeps the
-    context. After a launch (``gdb_launch_vrun`` needs no ``gdb_attach``, so the screenshot provider is a human
+    context. After a launch (``link_launch_app`` needs no ``gdb_attach``, so the screenshot provider is a human
     confirm trusted for 120 s) the context still says ``test_app`` with another app in front."""
     h = build()
     h.rig.context.set("test_app", "confirm")

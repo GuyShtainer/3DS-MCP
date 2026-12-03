@@ -10,7 +10,7 @@ import pytest
 from tests.fakes.gdb import StubProcess
 from tests.next_app_support import TITLE, next_app_rig
 from threeds_mcp.gdb.arming import LaunchArming
-from threeds_mcp.gdb.client import AppStart, GdbClient
+from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.link import client as link
@@ -73,8 +73,7 @@ async def test_uncaught_launch_does_not_arm_the_debugger(isolated_env, tmp_path,
 
 
 async def test_route_is_off_without_the_flag(isolated_env, tmp_path, monkeypatch) -> None:
-    async with next_app_rig(tmp_path, monkeypatch) as rig:
-        monkeypatch.setattr(GdbClient, "link_launch_enabled", property(lambda self: False))
+    async with next_app_rig(tmp_path, monkeypatch, flag=False) as rig:
         c = counts()
         arming = LaunchArming(rig.client, hooks(rig, c))
         assert arming.link_route(Man()) is False
@@ -202,3 +201,25 @@ async def test_hook_close_ok_and_no_link_route() -> None:
     with pytest.raises(Refused) as caught:
         await build_link_hooks(FakeRunner(None, route="gdb")).launch_app(None, TITLE, False)  # type: ignore[arg-type,misc]
     assert caught.value.reason is Reason.LINK_UNSUPPORTED
+
+
+async def test_flag_is_off_by_default_and_no_default_turns_it_on(isolated_env) -> None:
+    """LF-5: the flag exists, is off in the defaults and in a calibration without it; only a cleared ledger entry sets it."""
+    from threeds_mcp.calibration import FLAG_NAMES, default_flags
+
+    assert "link_launch_app" in FLAG_NAMES and default_flags()["link_launch_app"].on is False
+    assert "gdb_launch_vrun" in FLAG_NAMES  # kept for old ledgers
+
+
+async def test_route_stays_off_with_every_other_flag_but_not_the_ledger_flag(isolated_env, tmp_path) -> None:
+    from tests.catch_support import catch_client
+
+    async with catch_client(tmp_path, flags=("gdb_attach", "gdb_kill", "gdb_launch_vrun")) as rig:
+        client = rig.g.client
+        assert client.link_launch_enabled is False
+        c = counts()
+        arming = LaunchArming(client, hooks(SimpleNamespace(), c))
+        assert arming.link_route(Man()) is False
+        with pytest.raises(Refused) as err:
+            await client.launch("0MCPTEST")  # the old route needs the new flag too: the retired one opens nothing
+        assert err.value.reason is Reason.FLAG_OFF

@@ -256,7 +256,7 @@ async def test_the_gdb_client_reports_a_reboot_and_every_boot_read(isolated_env)
 
 async def test_kill_and_launch_tell_the_wiring_before_the_process_changes(isolated_env):
     events: list[tuple[str, str]] = []
-    calibration = gdb_calibration(flags=("gdb_attach", "gdb_kill", "gdb_launch_vrun"))
+    calibration = gdb_calibration(flags=("gdb_attach", "gdb_kill", "link_launch_app"))
     async with gdb_rig(state_dir(), calibration=calibration, on_event=lambda e, n: events.append((e, n))) as g:
         g.stub.processes = [p for p in g.stub.processes if p.name != "0MCPTEST"]
         await g.client.launch()

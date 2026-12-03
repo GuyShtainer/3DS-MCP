@@ -175,7 +175,7 @@ async def test_osdata_bad_reply_is_an_error(tmp_path) -> None:
 
 
 async def test_client_kill_goes_through_session_and_osdata_proves_gone(isolated_env, tmp_path) -> None:
-    flags = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+    flags = ("gdb_attach", "gdb_kill", "link_launch_app")
     events: list[str] = []
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=flags), on_event=lambda e, n: events.append(e)) as g:
         async with client_with_session(g, tmp_path) as rig:
@@ -186,7 +186,7 @@ async def test_client_kill_goes_through_session_and_osdata_proves_gone(isolated_
 
 
 async def test_client_kill_of_another_process_refused_without_event(isolated_env, tmp_path) -> None:
-    flags = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+    flags = ("gdb_attach", "gdb_kill", "link_launch_app")
     events: list[str] = []
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=flags), on_event=lambda e, n: events.append(e)) as g:
         async with client_with_session(g, tmp_path) as rig:

@@ -428,7 +428,7 @@ class Hooks:
 
 
 async def x7_rig(directory, hooks: Hooks):
-    flags = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+    flags = ("gdb_attach", "gdb_kill", "link_launch_app")
     ctx = gdb_rig(directory, calibration=gdb_calibration(flags=flags))
     g = await ctx.__aenter__()
     g.rig.manifests._by_name["linkapp"] = x7_manifest()  # noqa: SLF001
@@ -653,13 +653,15 @@ def arm_runner(fake_console):
 
 
 class RealHooks:
-    """x7_rig's hooks argument, but the real hooks: their ARM and DISARM go over the link to the fake console."""
+    """x7_rig's hooks argument, but the real hooks: their ARM and DISARM go over the link to the fake console. Only the three old
+    hooks: this test is about the arm and the disarm, not about APP_LAUNCH (LF-5: with ``link_launch_app`` on, the five hooks take the link route)."""
 
     def __init__(self, runner):
         self.runner = runner
 
     def hooks(self) -> LinkHooks:
-        return build_link_hooks(self.runner)
+        real = build_link_hooks(self.runner)
+        return LinkHooks(real.owned, real.arm, real.disarm)
 
 
 @pytest.mark.parametrize(("state", "disarms"), [(1, 1), (2, 0)])
@@ -703,3 +705,38 @@ def test_n4_an_old_routeless_confirm_record_reads_as_no_yes(tmp_path):
     os.chmod(p, 0o600)
     c = InstallConfirms(d)
     assert not c.has("link", "digest-app1", TID) and not c.has("fbi", "digest-app1", TID)
+
+
+async def test_lf5_link_route_does_not_ask_the_installed_by_the_link_list_so_allow_launch_any_decides(isolated_env):
+    """LF-5: on the link route a title the link did not install is launched (the module's ``allow_launch`` answers PERM_OFF or NOT_OWNED);
+    the ``owned`` hook is asked only on the retired route."""
+    from tests.fakes.gdb import StubProcess
+    from threeds_mcp.gdb.client import AppStart
+
+    hooks = Hooks(owned=False)
+    ctx, g, h = None, None, None
+    flags = ("gdb_attach", "gdb_kill", "link_launch_app")
+    ctx = gdb_rig(state_dir(), calibration=gdb_calibration(flags=flags))
+    g = await ctx.__aenter__()
+    try:
+        g.rig.manifests._by_name["linkapp"] = x7_manifest()  # noqa: SLF001
+        g.stub.processes = [p for p in g.stub.processes if p.name not in ("0MCPTEST", "0LINKAPP")]
+        launched: list[str] = []
+
+        async def launch_app(_s, title, catch):
+            launched.append(title)
+            g.stub.processes.append(StubProcess(91, "0LINKAPP"))
+            return AppStart(caught=False, pid=91)
+
+        async def close_app(_s, title):
+            g.stub.processes[:] = [p for p in g.stub.processes if p.name != "0LINKAPP"]
+
+        base = hooks.hooks()
+        wired = LinkHooks(base.owned, base.arm, base.disarm, launch_app, close_app)
+        registry, gate = assemble(g.rig.console, identity=ServerIdentity(4711, "test", "KQZT"),
+                                  extra_specs=build_gdb_tools(g.rig.console, g.client, link_hooks=wired), directory=state_dir())
+        h = Harness(g.rig, registry, gate, registry.build_mcp())
+        assert (await h.text("n3ds_launch", app="linkapp")).startswith("OK")
+        assert launched == [f"{TID:016X}"] and hooks.log == [] and g.stub.sent("vRun") == []
+    finally:
+        await ctx.__aexit__(None, None, None)
