@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,16 @@ def preflight_problems(status: frames.Status) -> list[str]:
     return problems
 
 
+def caught_refusal(held: ToolResult, ending: str) -> ToolResult:
+    """The refusal a tool that would reboot gives while a catch run is open (``held`` is ``catch_guard``'s answer, never None).
+    A stopped app only ever gets the exits (the fix line of its reason) and the power-button warning: a reboot or HOME close under a stopped debugger froze the
+    console (sitting 8u). A running one is told how to end the catch first (``ending``: what the caller can do)."""
+    if held.reason is Reason.CATCH_STOPPED:
+        return refused(Reason.CATCH_STOPPED, "the caught app is stopped. Never use Rosalina's Reboot or HOME close while the app is stopped; "
+                       "if all else fails, hold the power button, then clear the latch.")  # the fix line adds the per-kind exits
+    return refused(held.reason or Reason.CATCH_LIVE, f"{held.text}, or {ending}")
+
+
 def build_link_tools(
     routes: RouteTable,
     *,
@@ -117,22 +127,37 @@ def build_link_tools(
     link_factory: LinkFactory | None = None,
     catch_client: Callable[[], Any] = lambda: None,
     radio_directory: Callable[[], Path] | None = None,
+    end_catch: Callable[[GateSession], Awaitable[ToolResult]] | None = None,
+    end_catch_budget_s: Callable[[], float] = lambda: 0.0,
 ) -> list[ToolSpec]:
     """The link-only tool specs. ``link_target`` returns a ``LinkTarget`` or None (default: the config folder's);
-    ``link_factory`` builds the ``Link`` (a test passes one with a fast clock)."""
+    ``link_factory`` builds the ``Link`` (a test passes one with a fast clock). ``end_catch`` is the checked catch end
+    (``gdb.tools.end_catch_forced``) that ``n3ds_reboot force=true`` runs on a running catch before the reboot, and
+    ``end_catch_budget_s`` the time it needs; without ``end_catch`` a live catch always refuses."""
     factory = link_factory or _default_factory
 
     async def n3ds_reboot(session: GateSession, force: bool = False) -> ToolResult:
         """Restart the console through the Rosalina-MCP link (link only). OK only after the console is back and its boot
         count is one higher; no return within 120 s is UNKNOWN and latches. While an application runs the console refuses
         (FAILED, code running_title) because the application loses its unsaved state: set force=true only when the user
-        has said that is fine. Refused with BUSY during a file or install job, always.
+        has said that is fine. force=true is two consents: the running application may lose its unsaved state, and a running catch
+        run is ended first (a checked detach; the reboot is sent only when it is confirmed, else UNKNOWN and no reboot). A catch
+        whose app is stopped is always refused: use its exits, never the reboot. Refused with BUSY during a file or install job, always.
         The link's budget is the gate's time left in REAL seconds (less the margin and the thread-start delay), but the link
         counts it in its own clock's seconds; the two agree at scale 1. Tests run a fast clock (budget 165 clock seconds is
         about 0.83 s real, the gate allows 199 s), so no test makes the gate cut a link tool.
         """
         if (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger
-            return held
+            if not force or held.reason is not Reason.CATCH_LIVE or end_catch is None:
+                return caught_refusal(held, "pass force=true to end the running catch first")
+            ended = await end_catch(session)  # Q2: force covers the catch end; an unconfirmed D raises Unknown (latched), no reboot follows
+            if ended.cls is not ResultClass.OK:
+                return ended
+            if (still := catch_guard(catch_client())) is not None:  # the end state is checked, never assumed
+                return caught_refusal(still, "end it with n3ds_catch_end")
+            caught_note = f"{ended.text}; "
+        else:
+            caught_note = ""
         decision = await routes.resolve("auto", bit=CAP_REBOOT, link_only=True, tool="n3ds_reboot")
         if decision.refusal is not None:
             return decision.refusal
@@ -157,7 +182,16 @@ def build_link_tools(
             result = ToolResult(result.cls, result.reason,
                                 f"{result.text}; an application is running and would lose its unsaved state. Call again with "
                                 "force=true only if the user agrees.", result.data, result.latch)
+        if caught_note and result.cls is ResultClass.OK:
+            result = ToolResult(result.cls, result.reason, caught_note + result.text, result.data, result.latch)
         return result
+
+    def reboot_budget(args: Mapping[str, Any]) -> ToolBudget:
+        """The reboot's time, plus the checked catch end when force=true meets a running catch."""
+        held = catch_guard(catch_client())
+        if args.get("force") and end_catch is not None and held is not None and held.reason is Reason.CATCH_LIVE:
+            return ToolBudget.of(REBOOT_BUDGET.deadline_s + end_catch_budget_s())
+        return REBOOT_BUDGET
 
     _LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}  # FAILED codes of a connection that never opened, went silent, or was closed by the console (N1)
 
@@ -425,7 +459,7 @@ def build_link_tools(
 
 
     return [
-        ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", REBOOT_BUDGET),
+        ToolSpec("n3ds_reboot", n3ds_reboot, Kind.CONSOLE, n3ds_reboot.__doc__ or "", reboot_budget),
         ToolSpec("n3ds_preflight", n3ds_preflight, Kind.CONSOLE, n3ds_preflight.__doc__ or "", PREFLIGHT_BUDGET),
         ToolSpec("n3ds_keep_awake", n3ds_keep_awake, Kind.CONSOLE, n3ds_keep_awake.__doc__ or "", TIMER_BUDGET),
         ToolSpec("n3ds_quiet", n3ds_quiet, Kind.CONSOLE, n3ds_quiet.__doc__ or "", TIMER_BUDGET),

@@ -59,6 +59,7 @@ from threeds_mcp.files.vfile import VFILE_PORT
 from threeds_mcp.gdb import GDB_PORT, GdbClient, build_gdb_tools
 from threeds_mcp.gdb.hang import HangDeps, SourceFailed, SourceUnavailable
 from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.tools import catch_end_budget_s, end_catch_forced
 from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.gdb.debugview import DebugSource
@@ -87,7 +88,7 @@ from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
-from threeds_mcp.server.linktools import build_link_tools
+from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import RouteTable
@@ -392,11 +393,13 @@ def build_wiring(
         *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console),  # K14: no production ndsp reader yet (dry_reader=None)
-        *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where),
+        *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where,
+                          end_catch=lambda session: end_catch_forced(client, arming, session),
+                          end_catch_budget_s=lambda: catch_end_budget_s(console.calibration, link_hooks)),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),
         *build_manifest_tools(manifests),
     ]
-    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests)))  # K12
+    wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -408,7 +411,8 @@ def build_wiring(
 
 
 def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView, link_files: LinkFiles,
-                manifests: ManifestRegistry, *, ops_of: Callable[[Any], Any] = FsOps) -> ResetDeps:
+                manifests: ManifestRegistry, *, ops_of: Callable[[Any], Any] = FsOps, arming: Any = None, link_hooks: Any = None,
+                calibration: Any = None) -> ResetDeps:
     """K12: ``n3ds_reset_to`` calls the tools already built (each keeps its own gate rules); the kit's save part is None until K10."""
     import anyio  # noqa: PLC0415
 
@@ -452,7 +456,10 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         return f"{app}|{tid:016x}|{_console_host() or ''}" if tid is not None else f"{app}||{_console_host() or ''}"
 
     return ResetDeps(
-        catch_held=lambda: catch_guard(client), is_running=is_running, install_key=install_key,
+        catch_held=lambda: None if (held := catch_guard(client)) is None else caught_refusal(held, "set reboot_first in the profile to end it first"),
+        end_catch=None if arming is None else (lambda session: end_catch_forced(client, arming, session)),
+        catch_end_budget_s=lambda: 0.0 if calibration is None else catch_end_budget_s(calibration, link_hooks),
+        is_running=is_running, install_key=install_key,
         reboot=lambda session, force: fn["n3ds_reboot"](session, force),
         install=lambda session, path, app: fn["n3ds_title_install"](session, path, app),
         tree_put=lambda session, local, path: fn["n3ds_tree_put"](session, local, path),

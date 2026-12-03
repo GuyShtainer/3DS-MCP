@@ -8,7 +8,7 @@ copy, then the extras deleted inside the granted folder only), ``launch`` (alway
 
 The call is OK only if every part is; otherwise it is the worst kind (UNKNOWN over FAILED over REFUSED). A part that fails does not
 stop the others (their results are listed), except that after an UNKNOWN nothing more is sent (the gate latches). The tool is
-REFUSED ``catch_live`` before anything, and REFUSED ``app_running`` when the profile's app runs and ``reboot_first`` is false, since
+REFUSED ``catch_live`` before anything (``catch_stopped`` for a stopped app, always; a running catch with ``reboot_first`` is ended first, checked), and REFUSED ``app_running`` when the profile's app runs and ``reboot_first`` is false, since
 the install and the sd copy must not replace files a running app holds open (rev2, S3).
 
 Every console action goes through ``ResetDeps``: the wiring hands it the existing tools (``n3ds_reboot``, ``n3ds_title_install``,
@@ -66,7 +66,7 @@ class Profile:
 class ResetDeps:
     """What the tool needs of the rest of the server. Each ``Call`` takes the session first and answers a ``ToolResult``."""
 
-    catch_held: Callable[[], ToolResult | None]  # catch_guard of the client: REFUSED catch_live while a catch run is live
+    catch_held: Callable[[], ToolResult | None]  # catch_guard of the client: REFUSED catch_live (running) or catch_stopped while a catch run is live
     is_running: Callable[[str], Awaitable[bool]]  # is the app's process in the process list
     reboot: Call  # (session, force)
     install: Call  # (session, path, app)
@@ -81,6 +81,8 @@ class ResetDeps:
     install_key: Callable[[str], str] = field(default=lambda app: app)  # S1: app -> "title id + console"; the install record is keyed by it
     profiles_dir: Callable[[], Path] = field(default=lambda: Path())
     state_dir: Callable[[], Path] = field(default=lambda: Path())
+    end_catch: Callable[[GateSession], Awaitable[ToolResult]] | None = None  # the checked catch end (gdb.tools.end_catch_forced); None: a live catch always refuses
+    catch_end_budget_s: Callable[[], float] = field(default=lambda: 0.0)  # the seconds that catch end needs, added to the budget when it will run
 
 
 class ProfileError(ValueError):
@@ -304,18 +306,27 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
 
     def precheck(args: Mapping[str, Any]) -> None:
         """S4: before any packet (the gate runs it before check 7): a live catch run, a bad profile name or a bad profile file."""
-        if (held := deps.catch_held()) is not None:
-            raise Refused(held.reason or Reason.CATCH_LIVE, held.text)
+        held = deps.catch_held()
         try:
-            load_profile(str(args.get("profile", "")), deps.profiles_dir())
+            prof = load_profile(str(args.get("profile", "")), deps.profiles_dir())
         except ProfileError as exc:
+            if held is not None:
+                raise Refused(held.reason or Reason.CATCH_LIVE, held.text) from None
             raise Refused(Reason.BAD_ARGUMENT, str(exc)) from None
+        if held is not None and not ends_running_catch(prof, held):
+            raise Refused(held.reason or Reason.CATCH_LIVE, held.text)
+
+    def ends_running_catch(prof: Profile, held: ToolResult | None) -> bool:
+        """Q2: reboot_first is the consent that forces the reboot, so it also covers ending a RUNNING catch first; a stopped one never."""
+        return held is not None and prof.reboot_first and held.reason is Reason.CATCH_LIVE and deps.end_catch is not None
 
     def budget(args: Mapping[str, Any]) -> ToolBudget:
         try:
-            return ToolBudget.of(planned_budget_s(load_profile(str(args.get("profile", "")), deps.profiles_dir())))
+            prof = load_profile(str(args.get("profile", "")), deps.profiles_dir())
         except ProfileError:
             return ToolBudget.of(SMALL_BUDGET_S)
+        extra = deps.catch_end_budget_s() if ends_running_catch(prof, deps.catch_held()) else 0.0
+        return ToolBudget.of(planned_budget_s(prof) + extra)
 
     async def n3ds_reset_to(session: GateSession, profile: str) -> ToolResult:
         """Put the console and an app into a known state from a profile (a local file in the config folder's profiles folder,
@@ -324,7 +335,8 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         save (a kit copy; REFUSED kit_absent until the kit app exists), sd (the folders copied, then the extras deleted inside the
         granted folder only), launch (uncaught, always) and time (time_offset_ms, never the system clock). OK only when every
         part is OK; else the worst kind of the parts. Once any part has run, a refused part makes the call FAILED as reset_part_failed
-        naming it; REFUSED comes back only when no part ran. REFUSED catch_live while a catch run is live (end it first), and REFUSED
+        naming it; REFUSED comes back only when no part ran. REFUSED catch_live while a catch run is live (end it first, or set reboot_first: the
+        running catch is then ended, checked, before any part), REFUSED catch_stopped while its app is stopped, and REFUSED
         app_running when the profile's app runs and reboot_first is false: kill it first, or set reboot_first. With reboot_first and
         the app running the reboot is forced, which ends the app without saving: its unsaved state is lost."""
         try:
@@ -334,6 +346,13 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
             return refused(exc.reason, exc.text)
         except ProfileError as exc:
             return refused(Reason.BAD_ARGUMENT, str(exc))
+        if ends_running_catch(prof, deps.catch_held()):  # nothing else is sent before the catch is proved ended
+            assert deps.end_catch is not None
+            ended = await deps.end_catch(session)
+            if ended.cls is not ResultClass.OK:
+                return ended
+            if (still := deps.catch_held()) is not None:
+                return refused(still.reason or Reason.CATCH_LIVE, still.text)
         try:
             running = await deps.is_running(prof.app)
         except Refused as exc:
