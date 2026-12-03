@@ -39,6 +39,7 @@ from tests.fakes.files import FakeVFileStub
 from tests.fakes.ftpd import FakeFtpd
 from tests.fakes.gdb import CLEARED, FakeRspStub, StubProcess
 from tests.fakes.manifests import boot_text, make_elf
+from tests.test_guard_engine import type_keys
 from threeds_mcp.calibration import load_calibration
 from threeds_mcp.config import ConsoleConfig, config_dir, guard_socket_path, state_dir, write_console_config
 from threeds_mcp.fence import hook
@@ -248,8 +249,7 @@ class E2E:
         with anyio.fail_after(timeout):
             while self.guard.engine.latest_unbound() is None:
                 await anyio.sleep(0.02)
-        for key in "g5\r":
-            self.handler.handle(key)
+        type_keys(self.handler, "g5\r")
 
     def kill_guard(self) -> None:
         """What a killed guard process looks like from outside: no more ticks (no packets), the socket file gone
