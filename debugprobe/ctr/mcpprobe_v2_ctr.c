@@ -199,6 +199,7 @@ void mcpprobe_ndsp_queue(int chn, struct tag_ndspWaveBuf *buf)
 	}
 	if (g_wblock_init && c->ok) {
 		LightLock_Lock(&g_wblock);
+		mcpprobe_snd_attach(); /* ABI 1.4: the capture pointer first, while a capture runs, so no tone start is lost */
 		mcpprobe_v2_ndsp_queue(c, chn, pending_on(chn));
 		ndspChnWaveBufAdd(chn, buf);
 		if (g_nwb < WB_MAX) { /* a full table is not tracked: that channel may then read "dry" at the next check */

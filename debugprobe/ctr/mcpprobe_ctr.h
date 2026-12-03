@@ -25,6 +25,14 @@ void mcpprobe_v2_ctr_frame_end(void);
 void mcpprobe_v2_ctr_exit(void);
 void mcpprobe_v2_ctr_watch(void);
 
+/* mcpprobe_snd_ctr.c (ABI 1.4): the sound tap's static ring, chunk buffers and drain thread. params: the ring and buffers into the core's
+   params (NULL fields when MCPPROBE_SND is 0); start: the drain thread (0, or -1 when it could not be made); exit: ends a running
+   capture (bits 0 and 5), clears the capture pointer and waits 10 ms; pending: 1 while a chunk is waiting for the probe thread's write */
+void mcpprobe_snd_ctr_params(mcpprobe_params *p);
+int mcpprobe_snd_ctr_start(int core, int prio);
+void mcpprobe_snd_ctr_exit(void);
+int mcpprobe_snd_ctr_pending(void);
+
 /* mcpprobe_override_ctr.c (ABI 1.2): the script and recording buffers into the core's params, and the clock the probe itself reads
    (the time override must not move the probe's own jump detector) */
 void mcpprobe_override_ctr_params(mcpprobe_params *p);
