@@ -90,7 +90,7 @@ class AppStart:
     """What APP_LAUNCH answered OK (LF-4, from ``install/link_launch.py``): ``caught`` (the next-app context holds the process) and its pid."""
 
     caught: bool
-    pid: int
+    pid: int  # 0: unknown (a lost reply settled by OP_QUERY done-ok); the BASE+3 stop pid is then matched against osdata
 
 T = TypeVar("T")
 
@@ -1108,11 +1108,11 @@ class GdbClient:
                 await self._unknown_if_listed(name)  # m4: FAILED, but the app is on the list: the outcome is not known
                 raise
             self._owned.add(normalise(name))
-            if not (catch and started.caught):
-                if catch:
-                    self.catch_note = "catch off: the module launched the app but did not catch it"
+            if catch and not started.caught:  # the link client turns a caught mismatch into UNKNOWN; never "running, catch off" (LF-6a)
+                raise Unknown(Reason.INTERNAL, f"APP_LAUNCH asked for a catch and did not report {name} caught: the app may sit stopped at its entry")
+            if not catch:
                 return await self._await_listed(timeout, name)
-            stream, entry = await self._connect_next_app(started.pid, timeout)
+            stream, entry = await self._connect_next_app(started.pid, timeout, name)
             return await self._handover(stream, entry, name, before, timeout, mode="next_app", close_app=close_app)
 
     async def _unknown_if_listed(self, name: str) -> None:
@@ -1123,9 +1123,10 @@ class GdbClient:
         if self._unique(after, name) is not None:
             raise Unknown(Reason.INTERNAL, f"APP_LAUNCH reported a failure but {name} is listed as running: the outcome is not known")
 
-    async def _connect_next_app(self, pid: int, timeout: float) -> tuple[RspStream, bytes]:
+    async def _connect_next_app(self, pid: int, timeout: float, name: str) -> tuple[RspStream, bytes]:
         """BASE+3: connect, ``qSupported`` (no ``!``: Luma answers it empty outside BASE..BASE+2), then ``?``. The stop's pid must be
-        ``pid`` (the module's), else the socket is closed (Luma then lets the process run) and the result is UNKNOWN."""
+        ``pid`` (the module's), else the socket is closed (Luma then lets the process run) and the result is UNKNOWN. ``pid`` 0 (unknown: a
+        lost reply settled by OP_QUERY) is replaced by the stop's pid only when osdata lists ``name`` under that very pid (LF-6a)."""
         host = self._host() if callable(self._host) else self._host
         try:
             with anyio.fail_after(timeout):
@@ -1142,6 +1143,17 @@ class GdbClient:
             if isinstance(exc, RspError | OSError | TimeoutError):
                 raise Unknown(Reason.INTERNAL, f"APP_LAUNCH caught the app but the next-app port gave no stop: {type(exc).__name__}") from exc
             raise
+        if pid == 0 and is_stop_reply(entry) and stop_pid(entry) is not None:
+            try:
+                _, listed = await self._list()
+            except (GdbError, Refused) as exc:
+                await conn.aclose()
+                raise Unknown(Reason.INTERNAL, f"APP_LAUNCH caught {name} with its pid unknown and osdata could not be read to match the stop pid: {exc}") from exc
+            stopped = stop_pid(entry)
+            if sum(1 for p in listed if normalise(p.name) == normalise(name) and p.pid == stopped) != 1:
+                await conn.aclose()
+                raise Unknown(Reason.INTERNAL, f"the next-app port stopped pid {stopped}, which osdata does not list as {name}: connection closed")
+            pid = stopped
         if not is_stop_reply(entry) or stop_pid(entry) != pid:
             await conn.aclose()
             raise Unknown(Reason.INTERNAL, f"the next-app port stopped pid {stop_pid(entry) if is_stop_reply(entry) else '?'}, not the module's pid {pid}: connection closed")

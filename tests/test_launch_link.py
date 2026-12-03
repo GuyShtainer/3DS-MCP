@@ -185,6 +185,13 @@ async def test_hook_launch_ok_returns_caught_and_pid() -> None:
     assert title == int(TITLE, 16) and kw["catch"] is True and kw["budget_s"] == 5.0 and runner.decided[0][0] == "n3ds_launch"
 
 
+async def test_hook_done_ok_catch_is_caught_with_the_pid_unknown_never_catch_off() -> None:
+    """LF-6a step 1: OP_QUERY done-ok returns OK with value None; for a catch that is "held, pid unknown", not "not caught"."""
+    runner = FakeRunner(settled(link.ResultKind.OK, "ok", value=None))
+    assert await build_link_hooks(runner).launch_app(None, TITLE, True) == AppStart(True, 0)  # type: ignore[arg-type,misc]
+    assert await build_link_hooks(runner).launch_app(None, TITLE, False) == AppStart(False, 0)  # type: ignore[arg-type,misc]
+
+
 @pytest.mark.parametrize(("kind", "exc"), [(link.ResultKind.REFUSED, Refused), (link.ResultKind.FAILED, Failed), (link.ResultKind.UNKNOWN, Unknown)])
 async def test_hook_maps_each_kind(kind, exc) -> None:
     runner = FakeRunner(settled(kind, "no_catch"))

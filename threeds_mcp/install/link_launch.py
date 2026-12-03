@@ -103,6 +103,8 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             "APP_LAUNCH",
         )  # fmt: skip
         value = got.value
+        if value is None and catch:  # OP_QUERY done-ok settled a lost reply: the title is held, its pid unknown (LF-6a, review finding 1)
+            return AppStart(caught=True, pid=0)  # the caller matches the BASE+3 stop pid against osdata, else UNKNOWN
         return AppStart(caught=bool(getattr(value, "caught", False)), pid=int(getattr(value, "pid", 0)))
 
     async def close_app(session: GateSession, title_id_hex: str) -> None:
