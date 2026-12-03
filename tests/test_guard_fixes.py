@@ -8,7 +8,7 @@ import pytest
 
 from tests.server_helpers import build, console_specs
 from tests.test_guard_binding import A, grant_and_bind, hello
-from tests.test_guard_engine import Rig, leased
+from tests.test_guard_engine import Rig, leased, type_keys
 from tests.test_guard_server import LiveGuard, raw_request
 from threeds_mcp import guardclient
 from threeds_mcp.cli import _build_parser
@@ -166,6 +166,8 @@ def test_c_then_y_clears_a_pending_record_found_while_running():
     handler = KeyHandler(rig.engine)
     handler.handle("c")
     assert "late record" in handler.prompt_line()
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert rig.engine.latch_state()[0] is False
     assert not (state_dir() / "latch.json").exists() and not (state_dir() / "latch-pending.json").exists()
@@ -198,6 +200,8 @@ def test_the_bind_prompt_grants_nothing_if_the_client_left_while_the_prompt_was_
     client = rig.engine.register_hello(1, "one", "AAAA")
     handler = KeyHandler(rig.engine)
     handler.handle("b")
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     rig.engine.drop_client(client)
     handler.handle("y")
     assert rig.engine.bound_client() is None and "gone" in handler.message
@@ -210,7 +214,7 @@ def test_a_grant_message_says_so_when_the_client_vanished():
     for key in "g5":
         handler.handle(key)
     rig.engine.drop_client(client)
-    handler.handle("\r")
+    type_keys(handler, "\r")
     assert "NOT granted" in handler.message and rig.engine.lease_remaining() is None
 
 

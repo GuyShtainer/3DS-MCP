@@ -14,7 +14,7 @@ import time
 import pytest
 
 from tests.test_guard_binding import A, grant_and_bind, hello
-from tests.test_guard_engine import Rig, leased
+from tests.test_guard_engine import Rig, leased, type_keys
 from tests.test_guard_server import LiveGuard, wait_until
 from threeds_mcp import guard as guard_module
 from threeds_mcp.config import guard_socket_path, state_dir
@@ -53,6 +53,8 @@ def test_FINDING_P1_c_can_clear_a_pending_record_that_appeared_while_running():
     handler = KeyHandler(rig.engine)
     handler.handle("c")
     assert handler.prompting and handler.mode == "clear"
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert latchfiles.read_latch() is None
 
@@ -99,8 +101,7 @@ def test_FINDING_P3_binding_does_not_outlive_the_bound_process(udp_receiver):
             parent, child = int(parent), int(child)
             assert wait_until(lambda: live.engine.latest_hello() is not None)
             handler = KeyHandler(live.engine)
-            for key in "g5\r":
-                handler.handle(key)
+            type_keys(handler, "g5\r")
             assert live.engine.is_bound_pid(parent)
             assert live.engine.check_play_caller(parent, token) == ""
             proc.stdin.write("\n")
@@ -196,7 +197,7 @@ def test_FINDING_P7_a_grant_naming_a_client_that_vanished_while_typing_is_not_gr
     handler.handle("g")  # names `new`
     handler.handle("5")
     rig.engine.drop_client(new)  # it exits while Guy types
-    handler.handle("\r")
+    type_keys(handler, "\r")
     assert rig.engine.lease_remaining() is None, "the lease went to the still-bound OLD client"
 
 
@@ -236,7 +237,9 @@ def test_held_terminal_escapes_in_name_question_tool_and_reasons_never_reach_the
     request = rig.engine.request_confirm(4711, EVIL, EVIL, 60.0)
     assert request is not None
     screen = format_screen(rig.engine, KeyHandler(rig.engine))
-    assert screen.count("\x1b") == 2  # only the frame's own clear + home
+    # exactly the frame's own sequences: one home, one erase-line per row, one erase-below
+    assert screen.count("\x1b") == 2 + len(screen.split("\r\n"))
+    assert "?[2J" in screen  # the injected escape was turned into a plain "?"
     assert "\x9b" not in screen and "\x07" not in screen and "\u202e" not in screen
 
 

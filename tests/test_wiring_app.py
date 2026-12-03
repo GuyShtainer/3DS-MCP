@@ -19,6 +19,7 @@ import pytest
 
 from tests.fakes.gdb import gdb_calibration, gdb_rig
 from tests.server_helpers import build
+from tests.test_guard_engine import type_keys
 from tests.test_guard_server import LiveGuard
 from threeds_mcp.calibration import load_calibration
 from threeds_mcp.config import ConsoleConfig, guard_socket_path, state_dir, write_console_config
@@ -152,8 +153,7 @@ async def bind_when_hello(live: LiveGuard, handler: KeyHandler) -> None:
     """The user's side of a bind: once a hello is waiting, grant 5 minutes and bind it (g, 5, Enter)."""
     while live.engine.latest_unbound() is None:
         await anyio.sleep(0.02)
-    for k in "g5\r":
-        handler.handle(k)
+    type_keys(handler, "g5\r")
 
 
 async def _answer(live: LiveGuard, key: str) -> None:

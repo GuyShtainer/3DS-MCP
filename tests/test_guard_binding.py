@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from tests.test_guard_engine import Rig, leased
+from tests.test_guard_engine import Rig, leased, type_keys
 from tests.test_guard_server import LiveGuard, raw_request, wait_until
 from threeds_mcp import guardclient
 from threeds_mcp.config import guard_socket_path, state_dir
@@ -84,8 +84,7 @@ def hello(path, code="KQZT", name="3ds-mcp serve", pid=...) -> Hello:
 def grant_and_bind(live) -> KeyHandler:
     """The user presses g, 5, Enter in the guard window: grants and binds the hello'd client."""
     handler = KeyHandler(live.engine)
-    for key in "g5\r":
-        handler.handle(key)
+    type_keys(handler, "g5\r")
     return handler
 
 
@@ -202,8 +201,7 @@ def test_a_grant_with_no_hello_binds_nothing_and_phase0_clients_still_play(udp_r
     """Decision 1 reversed: this is the ``--phase0`` behaviour; the default refuses (see test_guard_prereview P2)."""
     with LiveGuard(udp_receiver, guard_socket_path(), phase0=True) as live:
         handler = KeyHandler(live.engine)
-        for key in "g5\r":
-            handler.handle(key)
+        type_keys(handler, "g5\r")
         assert live.engine.bound_client() is None and "binds no client" not in handler.message
         assert guardclient.play([Step(("A",), 100)], live.server.path).ok  # the Phase 0 probes' way
         assert other_pid_request(live.server.path, {"op": "confirm", "question": "q", "tool": "t"})["ok"] is False
@@ -215,8 +213,7 @@ def test_the_grant_prompt_names_the_client_it_binds():
     handler = KeyHandler(rig.engine)
     handler.handle("g")
     assert "3ds-mcp serve pid 4711, code KQZT" in handler.prompt_line()
-    for key in "60\r":
-        handler.handle(key)
+    type_keys(handler, "60\r")
     assert rig.engine.bound_client() == client
     assert rig.engine.lease_remaining() is not None
 
@@ -236,6 +233,8 @@ def test_unbound_pid_refusal_then_bind_prompt_binds():
     handler = KeyHandler(rig.engine)
     handler.handle("b")
     assert "bind srv pid 10, code AAAA" in handler.prompt_line()
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert rig.engine.bound_client() == client and rig.engine.check_play_caller(10, client.secret) == ""
 
@@ -308,6 +307,8 @@ def test_only_c_then_y_clears_and_removes_both_files():
     handler.handle("y")  # a lone y does nothing
     assert rig.engine.latch_state()[0] is True
     handler.handle("c")
+    handler.mark_drawn()
+    rig.clock.advance(0.4)  # drawn, and the 300 ms are over
     handler.handle("y")
     assert rig.engine.latch_state() == (False, "")
     assert not (state_dir() / LATCH_FILE).exists() and not (state_dir() / PENDING_FILE).exists()
