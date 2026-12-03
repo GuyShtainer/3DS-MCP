@@ -349,7 +349,7 @@ def build_wiring(
         port=loopback_port(ENV_GDB_PORT, host, GDB_PORT),
         on_event=lambda event, name: _on_gdb_event(console, manifests, link, event, name),
         on_boot=lambda name, text: manifests.refresh_boot(name, text),
-        hello_seen=service.hello_seen, on_processes=service.note_processes,
+        hello_seen=service.hello_seen, on_processes=service.note_processes, boot_get=probe_files.get_own,
     )  # fmt: skip
     gdb_ref.client = client
     console.gdb, console.files = client, files
@@ -374,7 +374,7 @@ def build_wiring(
     wiring.effects = effects
     wiring.extras.append(effects.status_section)
     wiring.effects_left = lambda: effects.left_on(ONE_CONSOLE_ID)
-    debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir)  # K6: the caught app's ELF and its build-record check
+    debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir, load_boot=client.read_boot)  # K6: the caught app's ELF and its build-record check
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,

@@ -38,6 +38,7 @@ TMP_SUFFIX = ".tmp"
 BUSY_WIRELESS_OFF = 0x1D02  # the console's BUSY detail while a wireless off is in progress (PROTOCOL, RADIO_OFF)
 BUSY_TEXT = "a wireless off is in progress; ask again after it"
 _SCHEME = "sdmc:"
+OWN_ROOT = "sdmc:/3ds-mcp"  # the app-owned files ``get_own`` may read (outside the probe tree)
 _NOT_STARTED = frozenset({"not_paired", "inert", "bad_key", "unsupported", "unreachable"})  # nothing went out: the old route may be used
 
 
@@ -248,6 +249,33 @@ class LinkProbeFiles:
         if want == 0:
             return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=b"")
         return self._retrying(lk, lambda: ops.read_range(target, offset, want))
+
+    # ---- get_own ---------------------------------------------------------------------------------------
+    async def get_own(self, path: str) -> bytes:
+        """Read a file the app itself keeps under ``sdmc:/3ds-mcp/`` (its boot file) over the link: no debug context is used.
+        Paths in the probe tree (those have their own checks) and paths outside ``sdmc:/3ds-mcp/`` are REFUSED; with the link
+        down, or a call the link could not start, the vFile ``get`` answers."""
+        canon = self._canon(path)
+        if not canon.lower().startswith(OWN_ROOT.lower() + "/") or in_probe_tree(canon) or not wall_allows("read", _console_path(canon)):
+            raise Refused(Reason.PATH_POLICY, f"get_own reads only files under {OWN_ROOT}/ outside the probe folders, not {canon}")
+        if not await self._on_link():
+            return bytes(await self.fallback.get(path))
+        try:
+            async with self._lock:
+                settled = await anyio.to_thread.run_sync(self._get_sync, _console_path(canon), 0, None)
+        except _NotSent:
+            self.last_route = "stock"
+            return bytes(await self.fallback.get(path))
+        if settled.kind is link.ResultKind.OK:
+            return bytes(settled.value)  # type: ignore[arg-type]
+        if settled.code == "not_found":
+            raise FileNotFoundError(canon)
+        try:
+            self._settle_read(settled, f"read {canon}")
+        except _NotSent:
+            self.last_route = "stock"
+            return bytes(await self.fallback.get(path))
+        raise AssertionError("unreachable")  # noqa: EM101
 
     # ---- put_new ---------------------------------------------------------------------------------------
     async def put_new(
