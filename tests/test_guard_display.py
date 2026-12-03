@@ -129,7 +129,7 @@ def test_mark_drawn_not_called_before_the_tail_is_out(monkeypatch):
     fake.budget = 10**6
     paint()  # the tail first, then a whole frame
     assert request.drawn_at is not None
-    assert fake.data.count(b"\x1b[H") >= 2  # the cut frame, then a whole one
+    assert fake.data.count(b"\x1b[H") == 1  # the cut frame is finished, not repeated
 
 
 def test_an_unchanged_frame_is_not_rewritten(monkeypatch):
@@ -226,7 +226,7 @@ def test_M1_wide_characters_are_counted_in_cells(size):
     assert len(rows) <= size[1]
     assert all(guard_module._width(r) <= size[0] - 1 for r in rows)
     assert "ファイル" in "".join(rows)
-    assert guard_module._width("ab\u0301日") == 4  # a combining mark takes no cell, a wide one two
+    assert guard_module._width("ab\u0301日") == 6  # every non-ASCII code point counts two (NM2: over-count is safe)
 
 
 def test_M2_an_unchanged_frame_is_rewritten_every_2_s_without_restarting_the_300_ms(monkeypatch):
@@ -298,3 +298,100 @@ def test_every_confirm_kind_refuses_y_before_it_is_drawn_and_accepts_it_after(ki
         assert rig.engine.bound_client() == client
     else:
         assert rig.engine.latch_state()[0] is False
+
+
+# --- GDISP-FIX2: NB1 drained frame, NM1 unearned mark, NM2 width, m2 m3 m4 ----------------------------
+
+
+def test_NB1_a_frame_drained_over_several_passes_is_marked_and_y_counts(monkeypatch):
+    rig, request = confirm_rig(HUGE_Q)
+    handler = KeyHandler(rig.engine)
+    out, fake = make_out(monkeypatch, chunk=10**6, budget=1024)  # a pty with no reader takes 1024 bytes
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: (200, 50), clock=rig.clock)
+    paint()
+    assert out.pending and request.drawn_at is None  # 1024 bytes out, the tail waits
+    assert len(guard_module.compose_frame(rig.engine, handler, (200, 50))[0]) > 1500
+    fake.budget = 1024  # the reader took the rest: one more pass of 1024 bytes
+    paint()
+    assert not out.pending and request.drawn_at is not None  # promoted once the tail was out
+    assert fake.data.count(b"\x1b[H") == 1  # the same frame was finished, not written again
+    handler.handle("y")
+    assert not request.done and handler.discarded == 1  # inside the 300 ms
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("y")
+    assert request.done
+
+
+def test_NB1_a_size_change_while_the_tail_drains_does_not_mark(monkeypatch):
+    rig, request = confirm_rig()
+    handler = KeyHandler(rig.engine)
+    out, fake = make_out(monkeypatch, chunk=10**6, budget=100)
+    size = [(80, 24)]
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: size[0], clock=rig.clock)
+    paint()
+    size[0] = (120, 40)
+    fake.budget = 10**6
+    paint()  # the old tail leaves, but it was drawn for another size: not marked by it
+    assert fake.data.count(b"\x1b[H") >= 2
+    assert request.drawn_at is not None  # marked only by the whole frame written for the new size
+
+
+def test_NM1_a_confirm_queued_during_the_write_is_not_marked(monkeypatch):
+    rig = Rig()
+    client = rig.engine.register_hello(4711, "srv", "AAAA")
+    rig.engine.bind(client)
+    handler = KeyHandler(rig.engine)
+    queued: list = []
+
+    def write_then_queue(fd, data):
+        if not queued:  # a socket thread queues a confirm after the frame was composed, before it is marked
+            queued.append(rig.engine.request_confirm(4711, "late question", "tool", 60.0))
+        return len(data)
+
+    monkeypatch.setattr(guard_module.os, "write", write_then_queue)
+    out = NonBlockingOut.__new__(NonBlockingOut)
+    out._fd, out.dropped, out._pending = -1, 0, b""
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: (80, 24), clock=rig.clock)
+    paint()
+    assert queued[0] is not None and queued[0].drawn_at is None  # the written frame did not show it
+
+
+def test_NM2_vs16_pairs_and_ambiguous_letters_are_over_counted():
+    heart = "❤️" * 408
+    assert guard_module._width(heart) >= 408 * 2
+    for question, size in ((heart, (40, 20)), ("α" * 940, (80, 24))):
+        rig, _ = confirm_rig(question)
+        handler = KeyHandler(rig.engine)
+        frame, fits = guard_module.compose_frame(rig.engine, handler, size)
+        if fits:  # a frame that claims to fit must hold the prompt in rows counted at 2 cells per glyph
+            assert all(guard_module._width(r) <= size[0] - 1 for r in rows_of(frame))
+            assert len(rows_of(frame)) <= size[1]
+        else:
+            assert TOO_SMALL_LINE in frame
+
+
+def test_m2_a_long_message_with_no_question_is_clipped_not_too_small():
+    rig = Rig()
+    handler = KeyHandler(rig.engine)
+    handler.message = "confirmed: " + "long " * 200
+    frame, fits = guard_module.compose_frame(rig.engine, handler, (40, 10))
+    assert fits and TOO_SMALL_LINE not in frame
+    assert any(r.startswith("lease") for r in rows_of(frame))
+
+
+def test_m3_a_terminal_with_no_size_says_so_whole():
+    rig, request = confirm_rig()
+    handler = KeyHandler(rig.engine)
+    frame, fits = guard_module.compose_frame(rig.engine, handler, (0, 0))
+    assert not fits and guard_module.NO_SIZE_LINE in frame
+
+
+def test_m4_y_after_a_shrink_is_refused_before_the_next_draw(monkeypatch):
+    size = [(200, 50)]
+    rig, request, handler, paint, fake = painter_rig(monkeypatch, HUGE_Q, size)
+    paint()
+    assert request.drawn_at is not None
+    rig.clock.advance(PROMPT_GRACE_S + 1)
+    size[0] = (40, 10)  # shrunk; the painter has not drawn again yet
+    handler.handle("y")
+    assert not request.done and handler.discarded == 1 and request.drawn_at is None

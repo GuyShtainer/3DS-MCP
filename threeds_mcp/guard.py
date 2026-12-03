@@ -815,6 +815,7 @@ class KeyHandler:
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
         self._key_ask: KeyAsk | None = None  # the open bind or clear prompt's drawn mark
         self._target: Client | None = None  # the client a grant or bind prompt names
+        self.fit_check: Callable[[], bool] | None = None  # set by the window painter: does the prompt fit now
 
     # -- what the window shows -----------------------------------------------------
     def active_confirm(self) -> ConfirmRequest | None:
@@ -829,7 +830,7 @@ class KeyHandler:
         """Called when the window was drawn: the asked question is now wholly on screen.
 
         ``request`` is what was asked when the frame was composed (see ``asked``); it is marked only
-        if it is still the asked one (None: whichever is asked now).
+        if it is still the asked one (None: whichever is asked now; the window painter never passes None).
         """
         current = self.asked()
         if request is None:
@@ -839,6 +840,8 @@ class KeyHandler:
 
     def _may_answer(self, ask: ConfirmRequest | KeyAsk | None) -> bool:
         """The one check every y passes (grant confirm, bind, clear): on screen, for 300 ms, whole."""
+        if ask is not None and self.fit_check is not None and not self.fit_check():
+            ask.drawn_at = None  # the window shrank since the last draw: the question is not wholly on screen
         drawn = None if ask is None else ask.drawn_at
         if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
             self.discarded += 1  # typed before the question was on screen: never an answer
@@ -1498,15 +1501,18 @@ ERASE_BELOW = "\x1b[J"
 
 
 TOO_SMALL_LINE = "window too small: enlarge it to answer"
+NO_SIZE_LINE = "terminal reports no size: nothing can be answered here"
 REPAINT_S = 2.0  # an unchanged frame is written again this often (the screen may have been cleared)
 MIN_PROMPT_COLS = 10
 
 
 def _cells(char: str) -> int:
-    """Return the terminal cells ``char`` takes: 0 for a combining mark, 2 for a wide or full-width one."""
-    if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    """Return the terminal cells ``char`` takes: 1 for ASCII, 2 for any other code point.
+
+    Terminals disagree on emoji presentation (VS16), ambiguous-width letters and combining marks, so every
+    non-ASCII code point counts 2: an over-count only wastes room, an under-count scrolls the prompt off.
+    """
+    return 1 if ord(char) < 0x80 else 2
 
 
 def _width(text: str) -> int:
@@ -1540,6 +1546,7 @@ def _fit_rows(
     keys: str,
     prompt: str,
     size: tuple[int, int],
+    asked: bool = True,
 ) -> tuple[list[str], bool]:
     """Fit the window into ``size`` (columns, rows); return the rows and whether the prompt fits whole.
 
@@ -1549,9 +1556,11 @@ def _fit_rows(
     width. A prompt that does not fit (prompt rows plus one keys row above the window's height, or fewer than
     ``MIN_PROMPT_COLS`` columns) is replaced by one "too small" row (plus the keys line if room): False.
     """
+    if size[0] <= 0 or size[1] <= 0:
+        return [NO_SIZE_LINE], False  # the terminal reports no size: say so whole, nothing can be answered
     width, height = max(1, size[0] - 1), max(1, size[1])
-    prompt_rows = _wrap(prompt, width)
-    if width < MIN_PROMPT_COLS or len(prompt_rows) + 1 > height:
+    prompt_rows = _wrap(prompt, width) if asked else [_clip(prompt, width)]
+    if asked and (width < MIN_PROMPT_COLS or len(prompt_rows) + 1 > height):
         rows = [_clip(TOO_SMALL_LINE, width)]
         if height >= 2:
             rows.append(_clip(keys, width))
@@ -1614,7 +1623,7 @@ def compose_frame(
     if size is None:
         rows = [BANNER, "", *[t for _, t in lines], "", "last actions:", *actions, "", KEYS_LINE, prompt]
     else:
-        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size)
+        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size, handler.asked() is not None)
     frame = FRAME_HOME + "".join(row + ERASE_LINE + "\r\n" for row in rows[:-1]) + rows[-1] + ERASE_LINE + ERASE_BELOW
     return frame, fits
 
@@ -1667,18 +1676,20 @@ class ScreenPainter:
         self._engine = engine
         self._handler = handler
         self._size = size or (lambda: terminal_size(out.fd))
+        handler.fit_check = self._fits_now
         self._clock = clock
         self._on_screen: str | None = None
         self._on_screen_size: tuple[int, int] | None = None
         self._written_at = 0.0
+        self._in_flight: tuple[str, tuple[int, int], ConfirmRequest | KeyAsk | None, bool] | None = None
 
     def __call__(self) -> None:
         """Draw once.
 
-        The asked prompt's 300 ms starts only after a whole frame that shows the whole prompt was written.
-        A window that cannot show it resets the mark, so no key answers a prompt that is not on screen.
-        An unchanged frame is skipped, except every ``REPAINT_S`` and after a size change (cursor-home
-        rewrite, no clear); that never restarts a running 300 ms.
+        The asked prompt's 300 ms starts only after a whole frame that shows the whole prompt was written,
+        in one pass or drained over several. A window that cannot show it resets the mark, so no key
+        answers a prompt that is not on screen. An unchanged frame is skipped, except every ``REPAINT_S``
+        and after a size change (cursor-home rewrite, no clear); that never restarts a running 300 ms.
         """
         size = self._size()
         asked = self._handler.asked()
@@ -1688,13 +1699,30 @@ class ScreenPainter:
         if not self._out.flush():
             return
         now = self._clock()
+        self._promote_in_flight(size, now)
         unchanged = frame == self._on_screen and size == self._on_screen_size and now - self._written_at < REPAINT_S
         if unchanged and (asked is None or not fits or asked.drawn_at is not None):
             return
         if self._out.write(frame):
             self._on_screen, self._on_screen_size, self._written_at = frame, size, now
-            if fits:
+            if fits and asked is not None:
                 self._handler.mark_drawn(asked)
+        elif self._out.pending:
+            self._in_flight = (frame, size, asked, fits)
+
+    def _fits_now(self) -> bool:
+        """Return whether the asked prompt fits the window as it is now (read for every answering key)."""
+        return compose_frame(self._engine, self._handler, self._size())[1]
+
+    def _promote_in_flight(self, size: tuple[int, int], now: float) -> None:
+        """A frame whose tail has now left the terminal is on screen: record it and mark what it showed."""
+        if self._in_flight is None:
+            return
+        frame, frame_size, asked, fits = self._in_flight
+        self._in_flight = None
+        self._on_screen, self._on_screen_size, self._written_at = frame, frame_size, now
+        if fits and asked is not None and frame_size == size:
+            self._handler.mark_drawn(asked)  # only if still the asked one: mark_drawn checks that
 
 
 def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False) -> int:
