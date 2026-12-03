@@ -20,6 +20,7 @@ from __future__ import annotations
 import io
 import json
 import socket
+import struct
 import sys
 import threading
 import time
@@ -39,12 +40,15 @@ from tests.fakes.files import FakeVFileStub
 from tests.fakes.ftpd import FakeFtpd
 from tests.fakes.gdb import CLEARED, FakeRspStub, StubProcess
 from tests.fakes.manifests import boot_text, make_elf
+from tests.link import scripted as scripted_link
 from tests.test_guard_engine import type_keys
 from threeds_mcp.calibration import load_calibration
-from threeds_mcp.config import ConsoleConfig, config_dir, guard_socket_path, state_dir, write_console_config
+from threeds_mcp.config import ConsoleConfig, config_dir, guard_socket_path, state_dir, store_rosalina_key, write_console_config
 from threeds_mcp.fence import hook
 from threeds_mcp.guard import KeyHandler, format_screen
 from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
+from threeds_mcp.link import frames
+from threeds_mcp.link.detect import CAP_APP_LAUNCH
 from threeds_mcp.server.calaccept import record_acceptance
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -163,6 +167,50 @@ class TickingStub(FakeRspStub):
         return answer
 
 
+TEST_TITLE_ID = 0x000400000F3DE700  # the test app (tools/own_title_ids.txt)
+LINK_KEY = bytes(range(32))  # a throwaway pairing key, loopback only
+LAUNCH_PID = 77
+
+
+class LaunchLinkConsole(scripted_link.ScriptedConsole):
+    """LF-6a: the e2e rig's Rosalina-MCP link: a console with capability bit 15 and a small PM model over the GDB stub's process list.
+
+    APP_LAUNCH puts the application in the stub's list (pid ``LAUNCH_PID``) and answers uncaught; APP_CLOSE takes it out of the list;
+    STATUS names the running title (byte 94) from that list; OP_QUERY says NOT_SEEN (no frame here is ever lost). Nothing else is served:
+    the other tools see no capability bit and stay on the stock route."""
+
+    def __init__(self, stub: FakeRspStub, title_id: int) -> None:
+        self.stub, self.title_id = stub, title_id
+        self.frames_seen: list[int] = []
+        super().__init__(LINK_KEY, self._scenario)
+
+    def _hello(self, conn: scripted_link.Conn) -> None:
+        flags = (1 if self.key else 0) | (8 if self.code else 0)
+        hello = frames.HelloR(3, 1, 13, 4, b"\0\0\0\0", flags, 3 | (1 << CAP_APP_LAUNCH), scripted_link.NC)
+        conn.send(frames.T_HELLO_R, frames.encode_hello_r(hello))
+
+    def running(self) -> bool:
+        return any(p.name == "0MCPTEST" for p in self.stub.processes)
+
+    def _scenario(self, conn: scripted_link.Conn) -> None:
+        def status(c: scripted_link.Conn, _f: frames.Frame) -> None:
+            c.ok(scripted_link.status_payload(tail={"running_title": self.title_id if self.running() else 0}))
+
+        def launch(c: scripted_link.Conn, f: frames.Frame) -> None:
+            self.frames_seen.append(f.type)
+            if not self.running():
+                self.stub.processes.append(StubProcess(LAUNCH_PID, "0MCPTEST"))
+            c.ok(struct.pack("<BIIIH", 0, LAUNCH_PID, 0, 0, 100))  # not caught, pid, PM flags, NS result, waited ms
+
+        def close(c: scripted_link.Conn, f: frames.Frame) -> None:
+            self.frames_seen.append(f.type)
+            self.stub.processes[:] = [p for p in self.stub.processes if p.name != "0MCPTEST"]
+            c.ok(struct.pack("<IIH", 0, 0, 120))  # NS result, PM result, ms until gone
+
+        conn.serve({frames.T_STATUS: status, frames.T_APP_LAUNCH: launch, frames.T_APP_CLOSE: close,
+                    frames.T_OP_QUERY: lambda c, _f: c.ok(bytes([int(frames.OpState.NOT_SEEN)]))})  # fmt: skip
+
+
 def write_state(*, calibration: str | None, accept: bool = True, host: bool = True) -> None:
     """console.toml (loopback host, combo L+Y), the calibration (accepted unless told not to) and the test-app ELF."""
     if host:
@@ -228,6 +276,7 @@ class E2E:
     ftpd: FakeFtpd
     errlog: Path
     probe: Any = None  # the probe app's thread (tests/fakes/e2e_probe.py)
+    link: LaunchLinkConsole | None = None  # the launch-capable link console, when asked for
     calls: list[str] = field(default_factory=list)
 
     async def call(self, tool: str, **arguments: Any) -> str:
@@ -305,18 +354,22 @@ class StrayWatch:
         return getattr(self.inner, name)
 
 
-def server_env(stub_port: int, vfile_port: int, ftp_port: int, ir_port: int) -> dict[str, str]:
-    return {
+def server_env(stub_port: int, vfile_port: int, ftp_port: int, ir_port: int, link_port: int | None = None) -> dict[str, str]:
+    env = {
         "THREEDS_MCP_STATE_DIR": str(state_dir()), "THREEDS_MCP_CONFIG_DIR": str(config_dir()),
         "THREEDS_MCP_GUARD_SOCK": str(guard_socket_path()), "HOME": str(Path.home()),
         "THREEDS_MCP_ALLOW_LOOPBACK": "1", "THREEDS_MCP_IR_PORT": str(ir_port), "THREEDS_MCP_GDB_PORT": str(stub_port),
         "THREEDS_MCP_VFILE_PORT": str(vfile_port), "THREEDS_MCP_FTP_PORT": str(ftp_port),
     }  # fmt: skip
+    if link_port is not None:
+        env["THREEDS_MCP_LINK_PORT"] = str(link_port)
+    return env
 
 
 @asynccontextmanager
-async def e2e_server(*, bind: bool = True) -> AsyncIterator[E2E]:
-    """Start every fake, then the server over stdio; bind it in the guard unless told not to."""
+async def e2e_server(*, bind: bool = True, launch_link: bool = False) -> AsyncIterator[E2E]:
+    """Start every fake, then the server over stdio; bind it in the guard unless told not to. ``launch_link``: also a launch-capable
+    Rosalina-MCP link (``LaunchLinkConsole``) with the pairing key stored, so ``n3ds_launch`` and ``n3ds_kill`` take the link route."""
     from tests.test_guard_server import LiveGuard  # late: a test module
 
     vfile = FakeVFileStub({BOOT: boot_txt(), EDGES: b"1,1,A,down\n"})
@@ -327,24 +380,30 @@ async def e2e_server(*, bind: bool = True) -> AsyncIterator[E2E]:
     ir = IrWatcher(vfile)
     stub = TickingStub()
     stub.memory[MAILBOX_ADDR] = mailbox_memory()
+    link_console = None
+    if launch_link:
+        store_rosalina_key(LINK_KEY)
+        link_console = LaunchLinkConsole(stub, TEST_TITLE_ID)
     errlog = state_dir().parent / "server.err"
     try:
         async with stub.serving():
             with LiveGuard(ir, guard_socket_path()) as guard:
                 params = StdioServerParameters(command=sys.executable, args=["-m", "threeds_mcp", "serve"],
-                                               env=server_env(stub.port, vfile.port, ftpd.port, ir.port), cwd=ROOT)  # fmt: skip
+                                               env=server_env(stub.port, vfile.port, ftpd.port, ir.port, None if link_console is None else link_console.port), cwd=ROOT)  # fmt: skip
                 with open(errlog, "w", encoding="utf-8") as err:
                     async with stdio_client(params, errlog=err) as (read, write):
                         watched = StrayWatch(read)
                         async with ClientSession(watched, write) as session:
                             await session.initialize()
-                            rig = E2E(session, guard, KeyHandler(guard.engine), ir, stub, vfile, ftpd, errlog, probe)
+                            rig = E2E(session, guard, KeyHandler(guard.engine), ir, stub, vfile, ftpd, errlog, probe, link_console)
                             if bind:
                                 await rig.bind()
                             yield rig
                             # stdout carries only protocol frames: the SDK passes any other line on as an exception
                             assert not watched.stray, f"non-protocol output on the server's stdout: {watched.stray!r}"
     finally:
+        if link_console is not None:
+            link_console.stop()
         probe.close()
         ir.close()
         vfile.close()

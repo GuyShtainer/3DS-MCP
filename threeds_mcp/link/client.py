@@ -113,10 +113,13 @@ class LinkTarget:
 def default_link_target() -> LinkTarget | None:
     """The target from the server's config folder (host in console.toml, the stored link key), or None when there is no
     key. Reads the user's config: tests pass their own target instead of calling this."""
-    from threeds_mcp.config import read_console_config, read_rosalina_key  # local: keeps the client importable alone
+    from threeds_mcp.config import ENV_LINK_PORT, loopback_port, read_console_config, read_rosalina_key  # local: keeps the client importable alone
 
     key = read_rosalina_key()
-    return None if key is None else LinkTarget(read_console_config().host, key)
+    if key is None:
+        return None
+    host = read_console_config().host
+    return LinkTarget(host, key, loopback_port(ENV_LINK_PORT, host, DEFAULT_PORT))
 
 
 class LinkError(Exception):
