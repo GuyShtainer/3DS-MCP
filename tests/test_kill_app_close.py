@@ -1,0 +1,89 @@
+"""LF-4: ``n3ds_kill`` on an application goes through APP_CLOSE, never ``k``/``vKill`` (LAUNCH-FIX-PLAN section 5, close state table)."""
+
+from __future__ import annotations
+
+import anyio
+import pytest
+
+from tests.fakes.gdb import StubProcess
+from tests.next_app_support import TITLE, next_app_rig
+from tests.test_launch_link import Man, counts, hooks
+from threeds_mcp.gdb.arming import LaunchArming
+from threeds_mcp.gdb.client import GdbClient
+from threeds_mcp.server.results import Failed, Reason, Refused
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_uncaught_close_is_app_close_then_a_list_proof(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        assert await arming.kill(None, Man()) is True  # type: ignore[arg-type]
+        assert c["close"] == [TITLE] and rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == [] and rig.g.stub.sent("vAttach") == []
+        assert "0mcptest" not in rig.client._owned
+
+
+async def test_app_close_ok_but_still_listed_is_false(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        stale = rig.close_app(remove=False)
+
+        async def close_app(s, title):
+            c["close"].append(title)
+            await stale()
+
+        h = hooks(rig, c)
+        arming = LaunchArming(rig.client, type(h)(h.owned, h.arm, h.disarm, h.launch_app, close_app))
+        assert await arming.kill(None, Man()) is False  # type: ignore[arg-type]  # a stale process the module cannot reach stays listed
+
+
+async def test_close_error_propagates_and_keeps_ownership(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, caught=False))
+        await arming.launch(None, Man(), catch=False)  # type: ignore[arg-type]
+        h = hooks(rig, c)
+
+        async def close_app(s, title):
+            raise Failed(Reason.LINK_ERROR, "APP_CLOSE: not found")
+
+        arming = LaunchArming(rig.client, type(h)(h.owned, h.arm, h.disarm, h.launch_app, close_app))
+        with pytest.raises(Failed):
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert "0mcptest" in rig.client._owned
+
+
+async def test_close_of_a_process_this_server_did_not_launch_is_refused(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c))
+        rig.g.stub.processes.append(StubProcess(55, "0MCPTEST"))
+        with pytest.raises(Refused):
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert c["close"] == []
+
+
+async def test_kill_of_a_caught_app_goes_through_its_session(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        with anyio.fail_after(5):
+            while session.state != "stopped":
+                await anyio.sleep(0.02)
+        assert await arming.kill(None, Man()) is True  # type: ignore[arg-type]
+        assert c["close"] == [TITLE] and session.ended is not None and rig.next.forbidden == []
+
+
+async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        monkeypatch.setattr(GdbClient, "link_launch_enabled", property(lambda self: False))
+        with pytest.raises(Refused) as caught:
+            await rig.client.kill_app("0MCPTEST", rig.close_app())
+        assert caught.value.reason is Reason.FLAG_OFF

@@ -556,6 +556,47 @@ class FakeRspStub:
         return b"E14"
 
 
+class FakeNextAppStub(FakeRspStub):
+    """Luma's next-application port (BASE+3) as LF-4 uses it (LAUNCH-FIX-PLAN section 5; P0.4b [measured]).
+
+    ``!`` is answered EMPTY (Luma answers it empty outside BASE..BASE+2, ``gdb.c#L196-L205``); ``vKill``, ``vAttach`` and ``vRun`` are
+    empty too and recorded in ``forbidden`` (the client must never send them here). ``?`` blocks until ``debug_ready`` is set (a connect
+    before the next-app context holds a debug handle blocks), then answers a ``T02`` stop of ``app_pid``. ``D;pid`` is answered ``OK``
+    and the socket is closed (a non-extended ``D`` closes it, ``server.c#L355-L367``). ``app_exits`` pushes ``W``/``X`` as Luma does when
+    the process ends."""
+
+    def __init__(self, *, app_pid: int = 77, app_name: str = "0MCPTEST") -> None:
+        super().__init__(app_name=app_name)
+        self.app_pid = app_pid
+        self.debug_ready = anyio.Event()
+        self.debug_ready.set()
+        self.forbidden: list[str] = []
+        self.processes = [StubProcess(app_pid, app_name)]
+
+    async def app_exits(self, reply: bytes = b"W00") -> None:
+        await self.push_stop(reply)
+
+    async def _answer(self, stream, payload, held):  # noqa: ANN001
+        if payload == b"!" or payload.startswith((b"vKill", b"vAttach", b"vRun")):
+            self.forbidden.append(payload.decode(errors="replace")[:20])
+            return b"", held
+        if payload == b"?":
+            await self.debug_ready.wait()
+            held = self.processes[0]
+            self.attached, self._attached_by = held, stream
+            return b"T02thread:p%x.%x;core:0;" % (held.pid, held.pid), held
+        if payload == b"qXfer:osdata:read::0,fff" or payload.startswith(b"qXfer:osdata:read:"):
+            return b"", held  # not served on this port
+        if payload.startswith(b"D;"):
+            reply, held = await super()._answer(stream, payload, held)
+            if reply == b"OK":
+                await stream.send(frame(b"OK"))
+                await stream.aclose()  # server.c#L355-L367: a non-extended D ends the connection
+                return None, None
+            return reply, held
+        return await super()._answer(stream, payload, held)
+
+
 # ---------------------------------------------------------------------------------------------------
 # A rig: the real GdbClient pointed at the socket stub, with the other areas faked
 # ---------------------------------------------------------------------------------------------------

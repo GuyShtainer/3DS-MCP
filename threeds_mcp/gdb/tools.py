@@ -20,7 +20,7 @@ import anyio
 from threeds_mcp.gdb.arming import LaunchArming
 from threeds_mcp.gdb.catch import CATCH_DEFAULT
 from threeds_mcp.gdb.hang import BUDGET_EXTRA_S, SECONDS_MAX, SECONDS_MIN, SHOT_SOURCES, SNAPSHOT_RESERVE_S, SOURCES, HangDeps, SourceFailed, SourceUnavailable, format_report, save_report, thread_report, watch
-from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, GdbClient, GdbError, HaltExpired
+from threeds_mcp.gdb.client import LAUNCH_APPEAR_FACTOR, LAUNCH_POLL_S, AppStart, GdbClient, GdbError, HaltExpired
 from threeds_mcp.gdb.policy import normalise
 from threeds_mcp.gdb.rawbytes import RawBytesInReply, check_no_raw_bytes
 from threeds_mcp.gdb.proof import G_FRAME_GAP_S, RESUME_PROOF_LIMIT_S, frame_frozen_reason
@@ -84,6 +84,11 @@ class LinkHooks:
     owned: Callable[[GateSession, str], Awaitable[bool]]
     arm: Callable[[GateSession], Awaitable[bool]]
     disarm: Callable[[GateSession], Awaitable[str]]
+    #: LF-4 (LAUNCH-FIX-PLAN M6). ``launch_app(session, title_id_hex, catch)``: APP_LAUNCH, settled; returns the ``AppStart``
+    #: (caught, pid) on OK; raises ``Refused`` / ``Failed`` / ``Unknown`` for the other kinds. ``close_app(session, title_id_hex)``:
+    #: APP_CLOSE, settled; returns when the module proved the app gone; raises as above. None: no such route (a stock console).
+    launch_app: Callable[[GateSession, str, bool], Awaitable[AppStart]] | None = None
+    close_app: Callable[[GateSession, str], Awaitable[None]] | None = None
 
 
 def clock_offset_ms(g_ms: int, host_unix_s: float) -> float:
@@ -220,6 +225,13 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         debugger for that process's launch, the link stops it again (one DISARM, never for a debugger started by hand).
         """
         async def run() -> ToolResult:
+            manifest = client.resolve_target(target)
+            if arming.link_route(manifest):  # LF-4: an application is closed by APP_CLOSE, never ``k``/``vKill``
+                gone = await arming.kill(session, manifest)
+                if not gone:
+                    return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after APP_CLOSE")
+                note = await arming.owe_disarm(session, manifest.name)
+                return ok(f"{target} closed" + ("" if note is None else f"; {note}" if note else "; the debugger the link started is off"))
             gone = await client.kill(target)
             if not gone:
                 return failed(Reason.GDB_UNAVAILABLE, f"{target} still appears in the process list after k")

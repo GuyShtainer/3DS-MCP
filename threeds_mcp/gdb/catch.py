@@ -89,10 +89,20 @@ _THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
 _THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
 
 
-def packet_allowed(packet: bytes | str, breaks: bool = False, pc_write: bool = False) -> bool:
+#: LF-4: a session on Luma's next-application port (BASE+3, ``mode="next_app"``) never sends these: ``!`` (Luma answers it empty
+#: outside BASE..BASE+2), ``vKill`` (an application is ended by APP_CLOSE, never ``k``/``vKill``), ``vAttach`` and ``vRun``.
+_NEXT_APP_BLOCKED: Final = re.compile(rf"!|vKill;{_H}|vAttach;{_H}|vRun(?:;{_H})*")
+NEXT_APP: Final = "next_app"
+NEXT_APP_EXIT_WAIT_S: Final = 8.0  # APP_CLOSE of a stopped app: how long ``W``/``X`` may take on BASE+3 (PLAN 5, close state table)
+
+
+def packet_allowed(packet: bytes | str, breaks: bool = False, pc_write: bool = False, mode: str = "vrun") -> bool:
     """R2.5: True when the whole packet matches one of ``CATCH_PACKET_PATTERNS``; ``Z``/``z`` also when ``breaks`` (K6); the
-    one ``Pf=<8 hex>`` pc write also when ``pc_write`` (C1-B, only inside ``step_past_svcbreak``)."""
+    one ``Pf=<8 hex>`` pc write also when ``pc_write`` (C1-B, only inside ``step_past_svcbreak``). ``mode="next_app"`` (LF-4) drops
+    ``!``, ``vKill``, ``vAttach`` and ``vRun``."""
     text = packet.decode("latin-1") if isinstance(packet, bytes) else packet
+    if mode == NEXT_APP and _NEXT_APP_BLOCKED.fullmatch(text) is not None:
+        return False
     if pc_write and _PC_WRITE_RE.fullmatch(text) is not None:
         return True
     if breaks and _POINT_RE.fullmatch(text) is not None:
@@ -260,7 +270,12 @@ class CatchSession:
         boot_count: int | None = None,
         wall: Callable[[], float] = time.time,
         on_lost: Callable[[], None] | None = None,
+        mode: str = "vrun",
+        close_app: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        self.mode = mode  # "vrun" (BASE: vRun / vAttach) or "next_app" (BASE+3: Luma's debug-next port, LF-4)
+        self._close_app = close_app  # next_app only: APP_CLOSE through the link (raises Refused/Failed/Unknown); the end of an app
+        self._eof_expected = False  # next_app: a non-extended ``D`` is answered ``OK`` and then Luma closes the socket
         self.stream, self.pid, self.name, self.console_id = stream, pid, name, console_id
         self._latch, self._proof, self._lock = latch, proof, lock or anyio.Lock()
         self._run_dir, self._record_dir = run_dir, record_dir
@@ -354,7 +369,7 @@ class CatchSession:
     async def _send(self, packet: bytes | str) -> None:
         """R2.5's one check, then the bytes. ``Refused(catch_packet)`` before any byte goes out."""
         head = packet_head(packet)
-        if not packet_allowed(packet, self.allow_breaks, self._pc_write):
+        if not packet_allowed(packet, self.allow_breaks, self._pc_write, self.mode):
             raise Refused(Reason.CATCH_PACKET, f"the catch connection never sends {head!r}")
         self.sent.append(packet.decode("latin-1") if isinstance(packet, bytes) else packet)
         if head == "\x03":
@@ -448,7 +463,8 @@ class CatchSession:
                         self._touch()
                     await self._sort(packet)
         except RspError as exc:
-            await self.lost(f"transport: {exc}")
+            if not self._eof_expected:  # LF-4: the EOF after the ``OK`` of a next_app ``D`` is the detach, not a loss
+                await self.lost(f"transport: {exc}")
         except Exception as exc:  # noqa: BLE001 - the whole point: no exception from the reader reaches the task group
             await self.lost(f"reader error: {type(exc).__name__}")
         finally:
@@ -1204,6 +1220,10 @@ class CatchSession:
         caller proves the process gone with ``osdata``). Returns "detached" or "killed"."""
         if self.ended is not None:
             raise Refused(Reason.CATCH_STOPPED if self.ended.why.startswith("lost") else Reason.BAD_ARGUMENT, f"the catch already ended: {self.ended.why}")
+        if self.mode == NEXT_APP and kill and self.state == "running":
+            await self._detach_checked(why)  # state table: ``D;pid`` -> ``OK`` + EOF, then APP_CLOSE
+            await self._close_after_detach()
+            return "killed"
         if kill and self.state == "running":
             try:
                 await self.interrupt_and_wait()  # a running app is killed after a halt; vKill is a stopped-state command
@@ -1222,6 +1242,8 @@ class CatchSession:
         if self.state == "stopped":
             if not kill_if_stopped and not kill:
                 raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped ({self.kind or 'unknown'}): {STOPPED_EXITS}")
+            if self.mode == NEXT_APP:
+                return await self._close_stopped(why)
             try:
                 reply = await self.request(f"vKill;{self.pid:x}", "any")
             except Refused:
@@ -1230,6 +1252,11 @@ class CatchSession:
                 raise Unknown(Reason.CATCH_LOST, f"vKill answered {reply[:40]!r}")
             await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
             return "killed"
+        await self._detach_checked(why)
+        return "detached"
+
+    async def _detach_checked(self, why: str) -> None:
+        """The checked ``D;pid`` of a running session (clears every Z first); finishes the session. On BASE+3 the ``OK`` is followed by EOF."""
         if self.state == "running":
             self._interrupt_sent = False
         for kind, address, size in list(self.points):  # R3: each Z is cleared with its own exact z before the detach (Luma's D leaves a second watchpoint armed)
@@ -1238,12 +1265,33 @@ class CatchSession:
             except RspError as exc:
                 await self.lose(f"clearing a break before the detach failed: {exc}", force_latch=True)
                 raise Unknown(Reason.CATCH_LOST, "a break could not be cleared before the detach") from exc
+        if self.mode == NEXT_APP:
+            self._eof_expected = True
         reply = await self.request(f"D;{self.pid:x}", "any")
         if reply != b"OK":
             await self.lose(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)
             raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
         await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
-        return "detached"
+
+    async def _close_after_detach(self) -> None:
+        """next_app, after the detach: APP_CLOSE ends the application (its gone-poll is the proof). A failure propagates."""
+        if self._close_app is None:
+            raise Refused(Reason.BAD_ARGUMENT, "this catch run has no APP_CLOSE (the link route is not wired); the app stays running")
+        await self._close_app()
+
+    async def _close_stopped(self, why: str) -> str:
+        """next_app, stopped (break or fault): APP_CLOSE while attached, then up to 8 s for ``W``/``X`` on BASE+3, then the socket closes.
+        A fault is never detached (``D`` would resume the faulting thread). APP_CLOSE failing leaves the session stopped."""
+        if self._close_app is None:
+            raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped and this run has no APP_CLOSE: {STOPPED_EXITS}")
+        await self._close_app()
+        with anyio.move_on_after(NEXT_APP_EXIT_WAIT_S):
+            while self.ended is None:
+                await anyio.sleep(0.02)
+        if self.ended is None:  # the module proved the app gone; no W/X reached us
+            self.log.add("note", "APP_CLOSE done; no W/X seen on the next-app port")
+            await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
+        return "killed"
 
     async def idle_check(self, now: float, idle_s: float) -> bool:
         """R1.6: a RUNNING session idle for ``idle_s`` ends itself with a checked ``D``; a stopped one never does. True when it

@@ -8,22 +8,33 @@
 - ``disarm``: DISARM the debugger. A lost-reply settle reads STATUS byte 111 instead (2 = by the link): ``_started_by_link``
   knows both forms.
 
+LF-4 adds two more, ``launch_app`` and ``close_app`` (LAUNCH-FIX-PLAN M6): APP_LAUNCH and APP_CLOSE through ``Link.app_launch`` and
+``Link.app_close`` (LF-3). Their Settled results map to the four kinds: OK returns, REFUSED raises ``Refused``, FAILED raises ``Failed``,
+UNKNOWN raises ``Unknown`` (latches). The orchestration (the BASE+3 connect, the settle by OP_QUERY) is not here: the Link settles its own
+frames, and ``gdb/arming.py`` connects only after an OK with ``caught`` = 1.
+
 The clock lever (a boosted-job launch refusal) is NOT here: H1a-12 did not keep it (PLAN 5.4).
 """
 
 from __future__ import annotations
 
+from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
+from threeds_mcp.link import detect
 from threeds_mcp.link.armstate import started_by_link as _started_by_link
 from threeds_mcp.link.armstate import with_low_memory
 from threeds_mcp.link.detect import CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
-from threeds_mcp.server.results import Reason, Unknown, ok
+from threeds_mcp.server.results import Failed, Reason, Refused, Unknown, ok
 
 DEBUGGER_BIT = 2
+CAP_APP_LAUNCH = getattr(detect, "CAP_APP_LAUNCH", 15)  # PROTOCOL v3.8 bit 15 (LF-3 names it in link/detect.py)
+APP_WAIT_MS = 15000  # the frame's wait (1000..30000): the host deadline is this plus 10 s (plan 4.3)
+APP_MODE_NS = 0  # route A: NS LaunchApplication
+APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)
 
 
 def build_link_hooks(runner: LinkRunner) -> LinkHooks:
@@ -72,7 +83,38 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
             return f"DISARM of the debugger did not complete ({got.message or got.code}); it may still be on"
         return ""
 
-    return LinkHooks(owned=owned, arm=arm, disarm=disarm)
+    def raise_for(got: link.Settled | None, what: str) -> link.Settled:
+        """The four kinds of a settled app frame as the tool-side outcomes; the returned Settled is OK."""
+        if got is None:
+            raise Refused(Reason.LINK_UNSUPPORTED, f"{what}: the link route is not there (a stock console, or no app-launch capability)")
+        text = f"{what}: {got.message or got.code}"
+        if got.kind is link.ResultKind.OK:
+            return got
+        if got.kind is link.ResultKind.REFUSED:
+            raise Refused(Reason.BAD_ARGUMENT, text)
+        if got.kind is link.ResultKind.FAILED:
+            raise Failed(Reason.LINK_ERROR, text)
+        raise Unknown(Reason.LINK_UNSETTLED, f"{text} (the outcome could not be proven)")
+
+    async def launch_app(session: GateSession, title_id_hex: str, catch: bool) -> AppStart:
+        title = int(title_id_hex, 16)
+        got = raise_for(
+            await one(session, "n3ds_launch", CAP_APP_LAUNCH,
+                      lambda lk, b: lk.app_launch(title, catch=catch, mode=APP_MODE_NS, wait_ms=APP_WAIT_MS, ns_flags=APP_NS_FLAGS, budget_s=b),
+                      "launch the application"),
+            "APP_LAUNCH",
+        )  # fmt: skip
+        value = got.value
+        return AppStart(caught=bool(getattr(value, "caught", False)), pid=int(getattr(value, "pid", 0)))
+
+    async def close_app(session: GateSession, title_id_hex: str) -> None:
+        title = int(title_id_hex, 16)
+        raise_for(
+            await one(session, "n3ds_kill", CAP_APP_LAUNCH, lambda lk, b: lk.app_close(title, budget_s=b), "close the application"),
+            "APP_CLOSE",
+        )  # fmt: skip
+
+    return LinkHooks(owned=owned, arm=arm, disarm=disarm, launch_app=launch_app, close_app=close_app)
 
 
 __all__ = ["build_link_hooks"]
