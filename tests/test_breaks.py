@@ -14,7 +14,7 @@ from threeds_mcp.server.results import Reason, Refused, ResultClass, Unknown
 
 pytestmark = pytest.mark.anyio
 
-FLAGS = ("gdb_attach", "gdb_kill", "gdb_launch_vrun", "gdb_break")
+FLAGS = ("gdb_attach", "gdb_kill", "link_launch_app", "gdb_break")
 BREAK_TOOLS = ("n3ds_break", "n3ds_watchpoint", "n3ds_continue", "n3ds_step_over_break")
 
 

@@ -13,7 +13,7 @@ from threeds_mcp.server.gate import ServerIdentity
 
 pytestmark = pytest.mark.anyio
 
-ALL = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+ALL = ("gdb_attach", "gdb_kill", "link_launch_app")
 
 
 def harness(g: GdbRig) -> Harness:

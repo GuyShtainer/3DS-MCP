@@ -15,7 +15,7 @@ from threeds_mcp.server.results import Reason, ResultClass, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
-RUN_FLAGS = ("gdb_attach", "gdb_kill", "gdb_launch_vrun", "gdb_read_running")
+RUN_FLAGS = ("gdb_attach", "gdb_kill", "link_launch_app", "gdb_read_running")
 
 
 class FakeTime:

@@ -49,7 +49,7 @@ async def test_var_carries_an_integer_value_for_1_2_and_8_byte_reads_and_none_fo
 
 
 async def test_var_reads_while_running_flag_on(isolated_env, tmp_path) -> None:
-    flags = ("gdb_attach", "gdb_kill", "gdb_launch_vrun", "gdb_read_running")
+    flags = ("gdb_attach", "gdb_kill", "link_launch_app", "gdb_read_running")
     async with catch_client(tmp_path, flags=flags) as rig:
         rig.g.stub.memory[G_COUNTER] = (77).to_bytes(4, "little")
         specs = kit_tools(rig, make_source(tmp_path))

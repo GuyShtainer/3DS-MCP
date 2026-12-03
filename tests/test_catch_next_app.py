@@ -137,3 +137,20 @@ async def test_stopped_end_without_kill_is_refused_as_before(isolated_env, tmp_p
         with pytest.raises(Refused):
             await rig.client.end_catch()
         assert rig.closed == 0
+
+
+async def test_eof_right_after_d_ok_is_not_a_loss_even_when_the_finish_is_slow(isolated_env, tmp_path, monkeypatch) -> None:
+    """Fails when the ``_eof_expected`` guard in the reader is removed: the session finishes late, so the reader sees the EOF first."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
+        session = rig.client.catch_session
+        real_finish = type(session)._finish
+
+        async def slow_finish(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+            await anyio.sleep(0.4)  # the reader polls again and meets the closed socket before ``ended`` is set
+            return await real_finish(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(session), "_finish", slow_finish)
+        assert await rig.client.end_catch() == "detached"
+        await anyio.sleep(0.2)
+        assert rig.latches == [] and session.ended is not None and session.ended.why == "asked"

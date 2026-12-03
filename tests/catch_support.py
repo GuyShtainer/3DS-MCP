@@ -129,7 +129,7 @@ async def client_with_session(g: object, tmp_path: Path, *, proof_text: str = ""
 
 
 @asynccontextmanager
-async def catch_client(tmp_path: Path, *, spawn: bool = True, flags: tuple[str, ...] = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")) -> AsyncIterator[ClientRig]:
+async def catch_client(tmp_path: Path, *, spawn: bool = True, flags: tuple[str, ...] = ("gdb_attach", "gdb_kill", "link_launch_app")) -> AsyncIterator[ClientRig]:
     """A real ``GdbClient`` on a stub with catch wired: deps (latch list, run dir, record dir) and a task group for the reader."""
     from tests.fakes.gdb import gdb_calibration, gdb_rig
     from threeds_mcp.config import state_dir

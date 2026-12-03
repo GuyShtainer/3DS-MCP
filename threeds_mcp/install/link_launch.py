@@ -22,16 +22,14 @@ from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
-from threeds_mcp.link import detect
 from threeds_mcp.link.armstate import started_by_link as _started_by_link
 from threeds_mcp.link.armstate import with_low_memory
-from threeds_mcp.link.detect import CAP_ARM, CAP_TITLE_LIST
+from threeds_mcp.link.detect import CAP_APP_LAUNCH, CAP_ARM, CAP_TITLE_LIST
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, LinkRunner
 from threeds_mcp.server.results import Failed, Reason, Refused, Unknown, ok
 
 DEBUGGER_BIT = 2
-CAP_APP_LAUNCH = getattr(detect, "CAP_APP_LAUNCH", 15)  # PROTOCOL v3.8 bit 15 (LF-3 names it in link/detect.py)
 APP_WAIT_MS = 15000  # the frame's wait (1000..30000): the host deadline is this plus 10 s (plan 4.3)
 APP_MODE_NS = 0  # route A: NS LaunchApplication
 APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)

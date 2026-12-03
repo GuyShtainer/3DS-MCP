@@ -56,7 +56,7 @@ SYMBOLS = {"g_frame": (0x110000, 4), "g_ms": (0x110004, 4), "g_shot": (0x110010,
 APP_DIR = "sdmc:/3ds-mcp/testapp"
 BOOT = f"{APP_DIR}/boot.txt"
 EDGES = f"{APP_DIR}/edges.csv"
-FLAGS = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+FLAGS = ("gdb_attach", "gdb_kill", "link_launch_app")
 
 
 PROBE_FLAGS = ("probe_files", "probe_frame", "probe_memory")

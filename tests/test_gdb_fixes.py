@@ -31,7 +31,7 @@ from threeds_mcp.server.results import Reason, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
-FLAGS_ALL = ("gdb_attach", "gdb_kill", "gdb_launch_vrun")
+FLAGS_ALL = ("gdb_attach", "gdb_kill", "link_launch_app")
 RUNNING = ("gdb_attach", "gdb_read_running")
 STEPS = {"attach": b"vAttach", "build": b"m110000", "read": b"m100000", "detach": b"D"}
 
@@ -215,7 +215,7 @@ async def test_kill_and_launch_docstrings_record_the_flag_rules(isolated_env):
     async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=FLAGS_ALL)) as g:
         specs = {s.name: s for s in build_gdb_tools(g.rig.console, g.client)}
         assert "gdb_attach" in specs["n3ds_kill"].description and "gdb_kill" in specs["n3ds_kill"].description
-        assert "gdb_launch_vrun" in specs["n3ds_launch"].description
+        assert "link_launch_app" in specs["n3ds_launch"].description
 
 
 # ---- G20: regions ---------------------------------------------------------------------------------------------------------

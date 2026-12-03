@@ -57,11 +57,10 @@ class NextAppRig:
 
 
 @asynccontextmanager
-async def next_app_rig(tmp_path: Path, monkeypatch) -> AsyncIterator[NextAppRig]:
-    """``link_launch_app`` is on (patched: LF-5 adds the flag); the BASE+3 connection goes to the second stub."""
-    monkeypatch.setattr(GdbClient, "link_launch_enabled", property(lambda self: True))
+async def next_app_rig(tmp_path: Path, monkeypatch, *, flag: bool = True) -> AsyncIterator[NextAppRig]:
+    """``link_launch_app`` is on (a cleared flag in the calibration); the BASE+3 connection goes to the second stub."""
     nxt = FakeNextAppStub()
-    async with nxt.serving(), catch_client(tmp_path, flags=("gdb_attach",)) as rig:
+    async with nxt.serving(), catch_client(tmp_path, flags=("gdb_attach", "link_launch_app") if flag else ("gdb_attach",)) as rig:
         out = NextAppRig(rig.g, nxt, rig.latches)
         client = rig.g.client
         real = client._connector

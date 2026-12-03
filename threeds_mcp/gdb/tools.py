@@ -247,7 +247,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         """Start an app by its manifest: the 3DS-MCP test app by default, or any app with an accepted manifest that the console
         lists as installed by the link (n3ds_title_install). The link starts the debugger when it is off.
 
-        Needs gdb_launch_vrun (vRun is a launch, not an attach, so gdb_attach is not required). OK only when
+        Needs link_launch_app (a launch is not an attach, so gdb_attach is not required). OK only when
         the app shows up in the process list; a launch that never shows up is UNKNOWN and latches.
 
         catch=true keeps the debugger attached: a crash is caught instead of Luma's crash screen; opt-in until the H3 sitting.
@@ -259,7 +259,10 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if manifest.process_name != TEST_APP_NAME:
                 if link_hooks is None:
                     raise Refused(Reason.BAD_ARGUMENT, f"{app}: only the test app can be launched without the link")
-                if not await link_hooks.owned(session, manifest.title_id.upper()):
+                # LF-5: on the link route the module's allow_launch (off / own / any, default any) decides, so a title the link did not
+                # install is launched when the console allows it (the module answers PERM_OFF or NOT_OWNED otherwise); the old
+                # installed-by-the-link proof stays for the retired route only
+                if not arming.link_route(manifest) and not await link_hooks.owned(session, manifest.title_id.upper()):
                     raise Refused(Reason.BAD_ARGUMENT, f"{app}: the console does not list {manifest.title_id.upper()} as installed by the link")
             proc = await arming.launch(session, manifest, catch=catch)
             note = client.catch_note
@@ -511,8 +514,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         ToolSpec("n3ds_processes", n3ds_processes, Kind.CONSOLE, n3ds_processes.__doc__ or "", op_budget(3), needs_gdb=True),
         ToolSpec("n3ds_read", n3ds_read, Kind.CONSOLE, n3ds_read.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach", reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_clock_refresh", n3ds_clock_refresh, Kind.CONSOLE, n3ds_clock_refresh.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
-        ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill"), reasons=reasons(Reason.CATCH_LIVE)),
-        ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="gdb_launch_vrun",
+        ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill", "link_launch_app"), reasons=reasons(Reason.CATCH_LIVE)),
+        ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="link_launch_app",
                  reasons=reasons(Reason.CATCH_STOPPED, Reason.CATCH_UNREADY, Reason.CATCH_WIRELESS_OFF, *LOST)),
         ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck, reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_catch_log", n3ds_catch_log, Kind.CONSOLE, n3ds_catch_log.__doc__ or "", op_budget(1), needs_gdb=True, reasons=reasons(Reason.NOT_CAUGHT, *LOST)),

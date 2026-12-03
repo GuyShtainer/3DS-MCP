@@ -220,7 +220,7 @@ async def test_end_running_with_kill_if_stopped_is_detached_not_killed(isolated_
 
 
 async def test_end_kill_needs_the_flag(isolated_env, tmp_path) -> None:
-    async with catch_client(tmp_path, flags=("gdb_attach", "gdb_launch_vrun")) as rig:
+    async with catch_client(tmp_path, flags=("gdb_attach", "link_launch_app")) as rig:
         specs, _ = tools(rig)
         await _caught(rig, specs)
         with pytest.raises(Refused) as caught:

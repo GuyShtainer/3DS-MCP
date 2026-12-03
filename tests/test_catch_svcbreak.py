@@ -23,7 +23,7 @@ from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
 
 pytestmark = pytest.mark.anyio
 
-FLAGS = ("gdb_attach", "gdb_kill", "gdb_launch_vrun", "gdb_break")
+FLAGS = ("gdb_attach", "gdb_kill", "link_launch_app", "gdb_break")
 SVC_PC = 0x00117D04
 ARM_SVC = (0xEF00003C).to_bytes(4, "little")
 THUMB_SVC = (0xDF3C).to_bytes(2, "little")

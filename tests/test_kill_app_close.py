@@ -9,7 +9,6 @@ from tests.fakes.gdb import StubProcess
 from tests.next_app_support import TITLE, next_app_rig
 from tests.test_launch_link import Man, counts, hooks
 from threeds_mcp.gdb.arming import LaunchArming
-from threeds_mcp.gdb.client import GdbClient
 from threeds_mcp.server.results import Failed, Reason, Refused
 
 pytestmark = pytest.mark.anyio
@@ -82,8 +81,7 @@ async def test_kill_of_a_caught_app_goes_through_its_session(isolated_env, tmp_p
 
 
 async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_path, monkeypatch) -> None:
-    async with next_app_rig(tmp_path, monkeypatch) as rig:
-        monkeypatch.setattr(GdbClient, "link_launch_enabled", property(lambda self: False))
+    async with next_app_rig(tmp_path, monkeypatch, flag=False) as rig:
         with pytest.raises(Refused) as caught:
             await rig.client.kill_app("0MCPTEST", rig.close_app())
         assert caught.value.reason is Reason.FLAG_OFF
