@@ -87,6 +87,9 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     const CmdCtx *c;
     CmdJob job;
     uint64_t sd_free;
+#ifdef MCP_LAUNCH
+    uint64_t run_title;
+#endif
     uint32_t now;
     uint32_t jline;
     uint32_t tm[3] = { 0, 0, 0 };
@@ -113,6 +116,9 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     plat_lock(); /* B1: the job is the worker's; copy it out, format after the unlock */
     job = c->job;
     sd_free = c->sd_free;
+#ifdef MCP_LAUNCH
+    run_title = c->running_title;
+#endif
     jline = (c->journal != NULL) ? journal_current_line(c->journal) : c->journal_line; /* the worker advances next_line under the lock */
     now = plat_now_ms();
     tm[0] = timer_left(c->link.quiet_on, c->link.quiet_until_ms, now, CMD_STATUS_QUIET_MAX_MS);
@@ -153,6 +159,9 @@ int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload)
     wr_u32(out + 86, tm[1]);
     wr_u32(out + 90, tm[2]);
     status_tail(c, out + 94);
+#ifdef MCP_LAUNCH
+    wr_u64(out + 94, run_title); /* LF-2B F1: a launch build only; the release build keeps 0xFF here */
+#endif
     olen = sizeof out;
 #ifdef MCP_HOST_TEST
     if (c->test_status_len >= 72u && c->test_status_len < olen) {
@@ -233,7 +242,7 @@ static unsigned reboot_refusal(const CmdCtx *c, unsigned flags, uint32_t *detail
         return MCP_E_IO; /* never guess what runs */
     }
     if (tid != 0u && (flags & REBOOT_FORCE) == 0u) {
-        *detail = 0u; /* S8: the code alone says an application runs; its title id never leaves the console */
+        *detail = 0u; /* S8: the code alone says an application runs; its title id is not in this reply (STATUS byte 94 carries it in launch builds, LF-2B) */
         return MCP_E_RUNNING_TITLE;
     }
     return 0u;

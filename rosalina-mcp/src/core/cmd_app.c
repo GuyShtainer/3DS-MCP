@@ -290,6 +290,7 @@ static unsigned refusal(CmdCtx *c, const CmdPend *p, uint64_t tid, int launch, i
 /* The ERR of a call that failed after `begin`: the closing line carries the code. */
 static int fail(CmdCtx *c, CmdPend *p, uint64_t tid, unsigned code, uint32_t detail)
 {
+    (void)cmd_title_poll(c, 1); /* LF-2B F1: a settle never reads an old title */
     wdone(c, p->type, p->op_id, tid, code);
     cmd_pend_err(p, code, detail);
     return 0;
@@ -385,6 +386,7 @@ static int exec_launch(CmdCtx *c, CmdPend *p, const CmdApp *r)
         c->app.caught_ms = plat_now_ms();
         c->app.caught_live = 1u; /* the worker alone writes these two */
     }
+    (void)cmd_title_poll(c, 1); /* LF-2B F1: before the reply, so STATUS after it shows the new title */
     wdone(c, p->type, p->op_id, tid, 0u);
     cmd_pend_ok(p, out, APP_LAUNCH_REPLY);
     return 0;
@@ -427,6 +429,7 @@ static int exec_close(CmdCtx *c, CmdPend *p, const CmdApp *r)
     wr_u32(out + 4, (uint32_t)pm);
     out[8] = (uint8_t)gone;
     out[9] = (uint8_t)(gone >> 8);
+    (void)cmd_title_poll(c, 1);
     wdone(c, p->type, p->op_id, tid, 0u);
     cmd_pend_ok(p, out, APP_CLOSE_REPLY);
     return 0;
@@ -451,7 +454,11 @@ int cmd_exec_app(CmdCtx *c, CmdPend *p)
  * application is not left stopped for ever. Worker thread, one call per step. */
 void cmd_app_tick(CmdCtx *c)
 {
-    if (c == NULL || c->app.caught_live == 0u) {
+    if (c == NULL) {
+        return;
+    }
+    plat_app_late();
+    if (c->app.caught_live == 0u) {
         return;
     }
     if (plat_app_taken() != 0) {

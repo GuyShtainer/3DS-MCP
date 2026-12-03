@@ -91,6 +91,16 @@ int main(void)
     expect(CMD_CAP_APP == (1u << 15), "bit 15 is the launcher's");
     expect(journal_current_line(&g_j) == line0, "no journal line was written");
     expect(cmd_app_is_type(CMD_T_APP_LAUNCH) == 0 && cmd_app_is_type(CMD_T_APP_CLOSE) == 0, "the stub knows no app type");
+    /* LF-2B F1: a build without MCP_LAUNCH never fills STATUS byte 94: it stays 0xFF whatever runs (the release build is unchanged) */
+    {
+        unsigned i, ff = 0;
+        px.running_title = 0x0004000000F00099ull; /* a made-up id */
+        expect(go(1, PT_STATUS, NULL, 0u) == 1 && g_f[0].h.type == PT_OK && g_f[0].h.len >= 102u, "STATUS answers");
+        for (i = 94; i < 102u && g_f[0].h.len >= 102u; i++) {
+            ff += (g_f[0].p[i] == 0xFFu);
+        }
+        expect(ff == 8u, "no MCP_LAUNCH: STATUS bytes 94..101 stay 0xFF");
+    }
     printf("test_app_off: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

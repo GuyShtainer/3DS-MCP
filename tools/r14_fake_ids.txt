@@ -42,3 +42,6 @@ fake 0004000000000000   # tests/probe/test_fake_luma_conformance.py (an all-zero
 fake 0004000000ABCD00   # tests/nsa_support.py
 fake 000400000ABCDE00   # tests/test_recipe_plan.py, tests/test_testapp_recipes.py
 fake 0004000000FB1A00   # tests/test_nsapin.py (a wrong-id variant of the pinned id)
+fake 0004000000F00042   # rosalina-mcp/host/test_app_glue.c
+fake 0004000000F00099   # rosalina-mcp/host/test_app_off.c
+fake 0004000000F3DE77   # tests/link/test_p04c_launch.py

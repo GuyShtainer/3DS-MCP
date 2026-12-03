@@ -37,6 +37,10 @@ extern GDBContext *nextApplicationGdbCtx; /* menus/debugger.c; not in a header *
 static GDBContext *g_ctx; /* the context this module armed; valid while g_live */
 static bool g_live;       /* armed or caught by this module and not yet taken by a client, released or disarmed */
 static volatile bool g_disarm_done; /* the disarm task's end (polled: no timed-wait callee) */
+static volatile bool g_late;        /* a disarm found nothing queued: look once more (LF-2B F5) */
+static volatile uint32_t g_late_at; /* plat_now_ms() when to look */
+#define NOTHING_QUEUED 0xD8A05804u  /* PM: no process is queued for the debugger */
+#define LATE_MS 1000u
 
 /* the allocated context on BASE+3, or NULL. The caller holds GDB_LockAllContexts. */
 static GDBContext *find_port(void)
@@ -172,8 +176,10 @@ int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out
             GDB_LockAllContexts(&gdbServer);
             fetched = nextApplicationGdbCtx == NULL;
             got = g_ctx != NULL && g_ctx->debug != 0;
-            if (fetched && !got && g_ctx != NULL)
-                g_ctx->localPort = 0; /* RunQueuedProcess failed: the task left localPort on BASE+3, so no connect may find it */
+            /* RunQueuedProcess failed: the task left localPort on BASE+3, so no connect may find it. Only while the slot is still
+             * free and still ours on BASE+3: a BASE..BASE+2 client may have taken it since (LF-2B F4) */
+            if (fetched && !got && g_ctx != NULL && !(g_ctx->flags & GDB_FLAG_ALLOCATED_MASK) && g_ctx->localPort == APP_PORT)
+                g_ctx->localPort = 0;
             GDB_UnlockAllContexts(&gdbServer);
             if (fetched && !got)
             {
@@ -214,7 +220,12 @@ int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out
 void plat_app_release(void)
 {
     GDB_LockAllContexts(&gdbServer);
-    drop_caught(find_port());
+    if (g_live)
+    {
+        GDBContext *f = find_port();
+        if (f != NULL && f == g_ctx) /* only ours (LF-2B F3): a context the menu armed on BASE+3 is not ours to free */
+            drop_caught(f);
+    }
     GDB_UnlockAllContexts(&gdbServer);
     g_live = false;
 }
@@ -233,9 +244,14 @@ static void disarm_task(void *arg)
     PMDBG_DebugNextApplicationByForce(false);
     if (c != NULL)
     {
-        PMDBG_RunQueuedProcess(&h);
+        Result q = PMDBG_RunQueuedProcess(&h);
         if (h != 0)
             svcCloseHandle(h);
+        if ((u32)q == NOTHING_QUEUED) /* PM may have read the force flag just before DebugNext(false) and queue after this call (F5) */
+        {
+            g_late_at = plat_now_ms() + LATE_MS;
+            g_late = true;
+        }
     }
     GDB_LockAllContexts(&gdbServer);
     if (c != NULL)
@@ -265,10 +281,31 @@ void plat_app_disarm(void)
         svcSleepThread(WAIT_STEP_NS);
 }
 
+/* LF-2B F5: about 1 s after a disarm whose RunQueuedProcess found nothing, one more look, so a hand launch that PM queued after it is
+ * run (upstream leaves such a process stopped for ever). Worker only. Skipped when a context is armed again (the menu's). */
+void plat_app_late(void)
+{
+    Handle h = 0;
+    bool armed;
+    if (!g_late || (s32)(plat_now_ms() - g_late_at) < 0)
+        return;
+    g_late = false;
+    GDB_LockAllContexts(&gdbServer);
+    armed = nextApplicationGdbCtx != NULL;
+    GDB_UnlockAllContexts(&gdbServer);
+    if (armed)
+        return;
+    PMDBG_RunQueuedProcess(&h);
+    if (h != 0)
+        svcCloseHandle(h);
+}
+
 int plat_app_taken(void)
 {
     GDBContext *c;
     int taken;
+    if (!g_live)
+        return 1; /* gone: taken, disarmed or released (LF-2B F3): the tick drops its deadline */
     GDB_LockAllContexts(&gdbServer);
     c = find_port();
     taken = c != NULL && (c->flags & GDB_FLAG_USED) != 0;
@@ -281,11 +318,23 @@ int plat_app_taken(void)
 int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
 {
     Handle h = 0;
-    Result r = ns_open(&h);
+    Result r;
     uint32_t t0;
     *ns = 0;
     *pm = 0;
     *gone_ms = 0;
+    /* LF-2B F2: a caught context no client took is released first, so the app runs on and ends normally and BASE+3 is free for
+     * the next catch (it stayed BUSY 0x4402 until the link dropped). A context still armed (not yet fetched) is left to disarm. */
+    GDB_LockAllContexts(&gdbServer);
+    if (g_live && g_ctx != NULL && nextApplicationGdbCtx != g_ctx)
+    {
+        GDBContext *f = find_port();
+        if (f != NULL && f == g_ctx)
+            drop_caught(f); /* not when a client is on it: drop_caught checks USED */
+        g_live = false;
+    }
+    GDB_UnlockAllContexts(&gdbServer);
+    r = ns_open(&h);
     if (R_SUCCEEDED(r))
     {
         u32 *cb = getThreadCommandBuffer();

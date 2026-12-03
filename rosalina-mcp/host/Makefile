@@ -60,7 +60,7 @@ TESTS += test_title test_title_off
 TESTS += test_arm test_arm_off
 
 # LF-1: launching and closing an SD application (the fake launcher is in plat_posix.c) and the build without MCP_LAUNCH
-TESTS += test_app test_app_off
+TESTS += test_app test_app_off test_app_glue
 
 .PHONY: test clean tsan bench
 test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/fakeconsole
@@ -193,6 +193,9 @@ $(BUILD)/test_app_off: test_app_off.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app_off.c $(M1S1_CORE_NOAPP) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_app: test_app.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_app.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
+# LF-2B: the console glue mcp_app.c compiled on the host against a model of the debugger contexts and PM (glue_stub/)
+$(BUILD)/test_app_glue: test_app_glue.c ../src/glue/mcp_app.c glue_stub/3ds.h glue_stub/gdb/server.h glue_stub/pmdbgext.h glue_stub/task_runner.h ../src/core/plat.h | $(BUILD)
+	$(CC) $(CFLAGS) -Iglue_stub -I../src/glue -I../src/core -o $@ test_app_glue.c
 $(BUILD)/test_title: test_title.c $(M1S1_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_title.c $(M1S1_CORE) plat_posix.c plat_mem.c $(M1S1_LIBS)
 $(BUILD)/test_fakeconsole: test_fakeconsole.c $(M1S1_DEPS) | $(BUILD)

@@ -741,8 +741,53 @@ static void t_staged(void)
     expect(rc_of(launch(&l)) == 0u, "the next app command runs (not BUSY)");
 }
 
+/* LF-2B F1: STATUS bytes 94..101 hold the running title id (little-endian), all ones until read or when the read fails. */
+static int status_title(uint64_t *v)
+{
+    int n = go(CTL, PT_STATUS, NULL, 0u);
+    if (n != 1 || g_f[0].h.type != PT_OK || g_f[0].h.len < 102u) {
+        return -1;
+    }
+    *v = rd_u64(g_f[0].p + 94);
+    return 0;
+}
+
+static void t_status_title(void)
+{
+    uint64_t v = 0;
+    const uint64_t ALL = ~(uint64_t)0;
+    L l = dl(TID(5), 0u);
+    world(2u);
+    expect(status_title(&v) == 0 && v == ALL, "STATUS 94: all ones before the first poll");
+    px.running_title = TID(3);
+    expect(cmd_title_poll(&g_c, 0) == 1, "the first poll reads");
+    expect(status_title(&v) == 0 && v == TID(3), "STATUS 94: the running title, little-endian");
+    expect(g_f[0].p[94] == (uint8_t)TID(3) && g_f[0].p[96] == 0xF0u && g_f[0].p[100] == 0x04u, "the byte order is little-endian");
+    px.running_title = TID(4);
+    expect(cmd_title_poll(&g_c, 0) == 0 && status_title(&v) == 0 && v == TID(3), "no second read inside 5 s");
+    px.now_ms += 5000u;
+    g_c.job.active = 1;
+    expect(cmd_title_poll(&g_c, 0) == 0, "no read while a job runs");
+    g_c.job.active = 0;
+    expect(cmd_title_poll(&g_c, 0) == 1 && status_title(&v) == 0 && v == TID(4), "read again after 5 s with no job");
+    px.running_title = 0u;
+    expect(cmd_title_poll(&g_c, 1) == 1 && status_title(&v) == 0 && v == 0u, "forced read: no application shows 0");
+    px.running_title_fail = 1;
+    expect(cmd_title_poll(&g_c, 1) == 1 && status_title(&v) == 0 && v == ALL, "a failed read stores all ones, never a guess");
+    px.running_title_fail = 0;
+    /* APP_LAUNCH and APP_CLOSE read it again at their end: a settle never reads an old value */
+    world(2u);
+    (void)cmd_title_poll(&g_c, 1);
+    expect(status_title(&v) == 0 && v == 0u, "before the launch: 0");
+    expect(rc_of(launch(&l)) == 0u, "launch ok");
+    expect(status_title(&v) == 0 && v == TID(5), "right after APP_LAUNCH: STATUS names it, no 5 s wait");
+    expect(rc_of(close_app(TID(5))) == 0u, "close ok");
+    expect(status_title(&v) == 0 && v == 0u, "right after APP_CLOSE: 0");
+}
+
 int main(void)
 {
+    t_status_title();
     t_caps();
     t_frames();
     t_policy();

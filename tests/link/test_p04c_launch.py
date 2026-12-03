@@ -49,19 +49,18 @@ def run_row(fake, tmp_path, row: str, *more: str, fake_opts=OPTS, answers=None):
     return code, result, asked
 
 
-def test_r0_says_unread_while_the_console_leaves_the_running_title_unread(fake, tmp_path):
-    # Finding: cmd_sys.c status_tail fills byte 94 with 0xFF ("not read") in this build, so STATUS cannot name the running title
-    # yet (the fake console is the real core). R0 must then record pass null, never a guessed true, and keep the title out of the file.
+def test_r0_reads_the_running_title_zero_now_that_the_console_fills_byte_94(fake, tmp_path):
+    # LF-2B F1: a launch build fills STATUS byte 94 (before, 0xFF "not read" and R0 could only say None). HOME idle reads 0.
     code, result, _ = run_row(fake, tmp_path, "R0")
-    assert code == 0 and result["pass"] is None and result["running_title_is_zero"] is None, result
+    assert code == 0 and result["pass"] is True and result["running_title_is_zero"] is True, result
     assert result["status_read"] == "OK ok"
     assert "running_title" not in result and TEST_APP not in json.dumps(result)
 
 
 def test_r5_launches_without_catch_then_closes(fake, tmp_path):
     code, result, _ = run_row(fake, tmp_path, "R5", "--ns-flags", "0x4")
-    # STATUS cannot show the app (title unread), so the row cannot pass on the fake: it must say False, not True
-    assert code == 0 and result["pass"] is False, result
+    # LF-2B F1: STATUS names the running title right after APP_LAUNCH (no 5 s wait), so the launch proof holds
+    assert code == 0 and result["pass"] is True, result
     assert result["launch"]["kind"] == "OK" and result["launch"]["value"]["caught"] is False
     assert result["close"]["kind"] == "OK" and result["close"]["value"]["gone_ms"] == 120
 
@@ -109,3 +108,41 @@ def test_pc_of_reads_register_15_little_endian():
     regs = "00000000" * 15 + "00001000"
     assert p04c_launch.pc_of(regs.encode()) == 0x00100000
     assert p04c_launch.pc_of(b"E01") is None and p04c_launch.pc_of(b"00") is None
+
+
+# ---- LF-2B: STATUS byte 94 now carries the running title; no run file may show it ----
+
+def test_no_run_file_shows_a_title_id(tmp_path):
+    from probe import runenv  # noqa: PLC0415
+
+    known = "0004000000F3DE77"  # made up
+    record = {
+        "running_title": int(known, 16), "title_id": known, "title": known.lower(), "unread": None, "flag": True,
+        "steps": [{"question": f"is {known} on screen?", "answer": f"yes {known.lower()}"}],
+        "nested": {"x": [f"id={known};", "0000000000000000", 7]},
+    }
+    path = tmp_path / "r.json"
+    runenv.write_json(path, record)
+    text = path.read_text()
+    assert known not in text and known.lower() not in text and str(int(known, 16)) not in text
+    data = json.loads(text)
+    assert data["running_title"] == "[a title id]" and data["title_id"] == "[a title id]" and data["unread"] is None and data["flag"] is True
+    assert data["nested"]["x"] == ["id=[a title id];", "0000000000000000", 7]  # a zero register is not a title id
+
+
+def test_a_probe_run_file_never_holds_the_status_title(fake, tmp_path, monkeypatch):
+    seen = {}
+
+    def leaky(r):  # a row that records what STATUS says the way a careless probe would
+        status = r.lk.read_only(p04c_launch.frames.ROLE_CONTROL, lambda client: client.status_info())
+        seen["title"] = status.value.running_title
+        r.probe.note("status_title", status.value.running_title)
+        r.probe.note("status_text", f"title {status.value.running_title:016X}")
+        p04c_launch.finish(r.probe, True, "leaky")
+
+    monkeypatch.setitem(p04c_launch.ROW_FUNCS, "R0", leaky)
+    code, result, _ = run_row(fake, tmp_path, "R0", fake_opts=("--app", "--status-len", "119", "--running-title", TEST_APP, "--launch-setting", "2"))
+    assert code == 0 and seen["title"] == APP_INT, "the console's STATUS did carry the title (byte 94 is filled in a launch build)"
+    text = (tmp_path / "p04c_r0.json").read_text()
+    assert TEST_APP not in text and TEST_APP.lower() not in text and str(APP_INT) not in text
+    assert result["status_title"] == "[a title id]" and "[a title id]" in result["status_text"]

@@ -1125,6 +1125,12 @@ void plat_app_disarm(void)
     px.app.armed = 0;
 }
 
+void plat_app_late(void)
+{
+    plat_mem_nolock("plat_app_late");
+    px.app.late_calls++;
+}
+
 int plat_app_taken(void)
 {
     plat_mem_nolock("plat_app_taken");
