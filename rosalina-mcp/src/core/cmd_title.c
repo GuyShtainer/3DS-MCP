@@ -856,6 +856,25 @@ static int is_protected(const CmdTitle *t, uint64_t tid)
     return 0;
 }
 
+int cmd_title_is_protected(const CmdCtx *c, uint64_t tid)
+{
+    const CmdTitle *t = T(c);
+    return (t != NULL) ? is_protected(t, tid) : (tid == TITLE_BUILTIN_PROTECT_FBI);
+}
+
+int cmd_title_owned_id(const CmdCtx *c, uint64_t tid)
+{
+    const CmdTitle *t = T(c);
+    int r;
+    if (t == NULL) {
+        return 0;
+    }
+    plat_lock();
+    r = (owned_find(t, tid) >= 0);
+    plat_unlock();
+    return r;
+}
+
 /* The shared refusals of INSTALL_BEGIN and TITLE_DELETE that need no AM. 0 = none. */
 static unsigned common_refusal(const CmdTitle *t, uint64_t tid)
 {

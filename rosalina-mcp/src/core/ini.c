@@ -18,6 +18,7 @@ void ini_defaults(McpIni *c)
     c->allow_write = 1;
     c->allow_install = 1;
     c->allow_delete = INI_DELETE_OWN;
+    c->allow_launch = INI_DELETE_OWN; /* LF-1: APP_LAUNCH and APP_CLOSE; the same off / own / any */
     c->protect_count = 0;
     c->stream_quality = 2;
     c->stream_fps = 10;
@@ -35,6 +36,7 @@ void ini_deny_all(McpIni *c)
     c->allow_write = 0;
     c->allow_install = 0;
     c->allow_delete = INI_DELETE_OFF;
+    c->allow_launch = INI_DELETE_OFF;
 }
 
 /* ---- value parsers: exact forms, no sign, no leading zero, no spaces ---- */
@@ -90,7 +92,7 @@ typedef struct {
     int end_seen;
 } Parse;
 
-enum { K_ENABLED, K_PORT, K_WRITE, K_INSTALL, K_DELETE, K_PROTECT, K_QUALITY, K_FPS, K_FLOOR, K_HELD, K_COUNT };
+enum { K_ENABLED, K_PORT, K_WRITE, K_INSTALL, K_DELETE, K_LAUNCH, K_PROTECT, K_QUALITY, K_FPS, K_FLOOR, K_HELD, K_COUNT };
 
 static int apply_flag(const uint8_t *v, size_t vn, uint8_t *dst)
 {
@@ -199,6 +201,8 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
         which = K_INSTALL;
     } else if (key_is(line, kn, "allow_delete")) {
         which = K_DELETE;
+    } else if (key_is(line, kn, "allow_launch")) {
+        which = K_LAUNCH;
     } else if (key_is(line, kn, "protect")) {
         which = K_PROTECT;
     } else if (key_is(line, kn, "stream_quality")) {
@@ -222,6 +226,7 @@ static int apply_line(Parse *p, const uint8_t *line, size_t n)
     case K_WRITE: rc = apply_flag(val, vn, &p->cfg.allow_write); break;
     case K_INSTALL: rc = apply_flag(val, vn, &p->cfg.allow_install); break;
     case K_DELETE: rc = apply_delete(val, vn, &p->cfg.allow_delete); break;
+    case K_LAUNCH: rc = apply_delete(val, vn, &p->cfg.allow_launch); break;
     case K_PROTECT: rc = parse_protect(val, vn, &p->cfg); break;
     default: rc = apply_num(val, vn, which, &p->cfg); break;
     }
@@ -329,7 +334,7 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
     if (c == NULL || out == NULL || written == NULL) {
         return -1;
     }
-    if (c->enabled > 1u || c->allow_write > 1u || c->allow_install > 1u || c->allow_delete > 2u ||
+    if (c->enabled > 1u || c->allow_write > 1u || c->allow_install > 1u || c->allow_delete > 2u || c->allow_launch > 2u ||
         c->protect_count > INI_MAX_PROTECT || c->port < INI_PORT_MIN || c->stream_quality > 3u ||
         c->stream_fps < 1u || c->stream_fps > INI_FPS_MAX || c->sys_floor_kb < INI_FLOOR_KB_MIN ||
         c->sys_floor_kb > INI_FLOOR_KB_MAX || c->held_cap_kb > INI_HELD_KB_MAX) {
@@ -356,6 +361,8 @@ int ini_format(const McpIni *c, char *out, size_t cap, size_t *written)
     put_dec(&o, c->allow_install);
     put_str(&o, "\nallow_delete = ");
     put_str(&o, k_del[c->allow_delete]);
+    put_str(&o, "\nallow_launch = ");
+    put_str(&o, k_del[c->allow_launch]);
     put_str(&o, "\nprotect = ");
     for (unsigned i = 0; i < c->protect_count; i++) {
         if (i > 0u) {

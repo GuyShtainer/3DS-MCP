@@ -42,6 +42,9 @@ typedef enum {
     JSTEP_DONE,
     JSTEP_CANCEL,
     JSTEP_CANCEL_AT_BOOT,
+    JSTEP_ARM,       /* LF-1 (PROTOCOL 10 v3.8): APP_LAUNCH, the debug-next context is armed */
+    JSTEP_LAUNCH,    /* LF-1: APP_LAUNCH mode 0, the NS call is about to run */
+    JSTEP_TERMINATE, /* LF-1: APP_CLOSE, the NS terminate is about to run */
     JSTEP_COUNT
 } JournalStep;
 

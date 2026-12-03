@@ -84,7 +84,7 @@ typedef struct CmdPend {
     uint8_t reply_len;
     uint8_t reply_close;
     uint8_t arg8;
-#ifdef MCP_TITLES
+#if defined(MCP_TITLES) || defined(MCP_LAUNCH)
     uint8_t defer;      /* M7-1: the command writes its own `begin` / `done` / `cancel` lines (cmd_title.c): the worker writes none */
 #endif
     uint8_t nolog;      /* M6a: a command without an op id: no `begin` / `done` / `cancel` line of its own */
@@ -144,6 +144,24 @@ typedef struct {
 } CmdRadio;
 #endif
 
+#ifdef MCP_LAUNCH
+/* LF-1 (LAUNCH-FIX-PLAN 4.1): the staged request of an APP_LAUNCH / APP_CLOSE (the pending entry has no room for 36 bytes) and the
+ * deadline of a caught context. Written on mcp_net at accept and read by the worker, always under plat_lock. */
+typedef struct {
+    uint8_t req_state;   /* 0 free, 1 staged */
+    uint8_t media;
+    uint8_t mode;        /* 0 NS launch, 1 wait for a launch by someone else */
+    uint8_t flags;       /* bit 0 catch */
+    uint32_t order;      /* the pending entry this request belongs to */
+    uint32_t owner;      /* the session serial that sent it */
+    uint32_t ns_flags;
+    uint16_t wait_ms;
+    uint8_t caught_live; /* 1 from an OK with caught = 1 until a client took the context, or the deadline released it */
+    uint32_t caught_ms;  /* plat_now_ms() of that OK */
+    uint64_t tid;
+} CmdApp;
+#endif
+
 typedef struct CmdCtx {
     uint32_t boot_count;   /* STATUS: from /3ds-mcp/link/epoch */
     uint32_t journal_line; /* STATUS: the journal's current line (journal_current_line) */
@@ -152,6 +170,7 @@ typedef struct CmdCtx {
     uint32_t link_start_ms; /* plat_now_ms() when the link started: STATUS uptime */
     uint8_t perm_bits;      /* STATUS byte 108 (M2-1, from mcp.ini; sent when STATUS grows past 94 bytes): bit 0 allow_write, bit 1 allow_install; 0xFF = not read */
     uint8_t delete_setting; /* STATUS byte 109 (M2-1): 0 off, 1 own, 2 any; 0xFF = not read */
+    uint8_t launch_setting; /* LF-1: allow_launch of mcp.ini, 0 off, 1 own, 2 any; 0xFF = not read (APP_LAUNCH / APP_CLOSE refuse it) */
     uint16_t state_flags;  /* HELLO_R / STATUS flags except bit 0 (paired), which the session sets */
     uint16_t last_error;   /* the last ERR code sent on any session; STATUS reports it */
     LinkState link;        /* roles, the pairing code and the QUIET / KEEP_AWAKE / NET_RELEASE timers (session.h) */
@@ -201,6 +220,9 @@ typedef struct CmdCtx {
     int (*selftest_glue)(unsigned selector, uint32_t arg);
 #ifdef MCP_RADIO
     CmdRadio radio;
+#endif
+#ifdef MCP_LAUNCH
+    CmdApp app;
 #endif
     BulkSend bsend;
     ShotJpeg sjpeg;          /* M8b-2: the JPEG SHOT pending on mcp_enc (cmd_shot.h) */
@@ -281,6 +303,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_STATUS_LEN 120u
 #endif
 #define CMD_CAP_RADIO (1u << 14) /* capability bit 14: RADIO_OFF exists (WO-1); set at run time from plat_radio_state.usable */
+#define CMD_CAP_APP (1u << 15)    /* capability bit 15: APP_LAUNCH and APP_CLOSE exist (LF-1); cmd_app_init sets it from plat_app_available */
 #define CMD_CAP_PAIROPS (1u << 2)  /* capability bit 2: OP_QUERY, QUIET, KEEP_AWAKE, NET_RELEASE; cmd_init sets it (cmd.c is always in the build) */
 #define CMD_CAP_FILES (1u << 4)    /* capability bit 4: the file commands; cmd_fs_init sets it */
 #define CMD_CAP_UPDATE (1u << 5)   /* capability bit 5: SELF_UPDATE; cmd_fs_init sets it (the staged update rides the file layer) */
@@ -309,6 +332,8 @@ int cmd_shot(Session *s, const ProtoHeader *h, const uint8_t *payload);
 #define CMD_T_QUIET 0x14u
 #define CMD_T_KEEP_AWAKE 0x15u
 #define CMD_T_NET_RELEASE 0x18u
+#define CMD_T_APP_LAUNCH 0x44u /* LF-1: launch an SD application, optionally caught before main (MCP_LAUNCH; PROTOCOL.md 4) */
+#define CMD_T_APP_CLOSE 0x45u  /* LF-1: end the running SD application */
 #define CMD_T_RADIO_OFF 0x1Du /* WO-1: wireless off on request (MCP_RADIO; PROTOCOL.md 4) */
 /* ARM / DISARM / NET_RELEASE are S commands: the payload starts with the 16-byte op_id (PROTOCOL.md 4.1). Since M1b-2
  * they go through cmd_s_accept: op id check, pending list, journal lines, deferred reply (see the block at the top).

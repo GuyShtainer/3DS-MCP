@@ -62,6 +62,7 @@ typedef struct {
     uint16_t port;
     uint8_t perm_bits;       /* STATUS byte 108: bit 0 allow_write, bit 1 allow_install */
     uint8_t delete_setting;  /* STATUS byte 109: 0 off, 1 own, 2 any (note: not IniDelete's order) */
+    uint8_t launch_setting;  /* LF-1: allow_launch in the same order: 0 off, 1 own, 2 any */
     uint32_t floor_bytes;    /* sys_floor_kb in bytes, never under floor_min (the 8 MB build constant: a value under it is ignored) */
     uint32_t held_cap_bytes; /* held_cap_kb in bytes; 0 = no cap beyond the floor */
 } AutoCfg;

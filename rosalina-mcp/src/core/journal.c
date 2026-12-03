@@ -7,7 +7,7 @@
 #define MAX_FIELDS 10u
 
 static const char *const k_step_names[JSTEP_COUNT] = {
-    "begin", "delete-old", "replace", "swap", "commit", "done", "cancel", "cancel-at-boot"};
+    "begin", "delete-old", "replace", "swap", "commit", "done", "cancel", "cancel-at-boot", "arm", "launch", "terminate"};
 
 /* ---- field helpers ---- */
 
