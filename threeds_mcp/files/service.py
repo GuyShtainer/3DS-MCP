@@ -92,6 +92,7 @@ _PROBE_NAMES = {
     "go": re.compile(rf"go-({_HEX8})-({_HEX8})-({_HEX8})-({_HEX8})"),
     "rsp": re.compile(rf"rsp-({_HEX8})-({_HEX8})\.bin"),
     "scr": re.compile(rf"scr-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.2 (K9b): the input script a ``script`` request names
+    "snd": re.compile(rf"snd-({_HEX8})-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.4 (mcp-336): a sound chunk the app writes
     "rec": re.compile(rf"rec-({_HEX8})-({_HEX8})\.bin"),  # ABI 1.2 (K9b): the recording the app writes for a ``record`` request
 }
 _PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")

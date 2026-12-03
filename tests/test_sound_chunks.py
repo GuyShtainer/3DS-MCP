@@ -1,0 +1,285 @@
+"""SW-2a (mcp-336): host decode of the sound-over-Wi-Fi chunks, against the golden bytes of the plan (3.5)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+import struct
+import wave
+import zlib
+from pathlib import Path
+
+import pytest
+
+from threeds_mcp.appprobe import request as rq
+from threeds_mcp.appprobe import sound
+from threeds_mcp.files.service import _PROBE_NAMES
+
+GOLDEN = Path(__file__).resolve().parent.parent / "debugprobe" / "tests" / "golden"
+CHUNK_HEX = (
+    "4d435041010040000300000045000000ec3f000001001000080000004001"
+    "00001000000001000000efcdab8967452301ffffffff070000002b655241"
+    "bdeab9c50000e80318fcff7f00800100ffff3412"
+)
+ANSWER_HEX = "00000000ec3f000001000000d87f0000100000005544332211000000"
+RATE = 16364
+TPS = sound.TICKS_PER_SECOND
+
+
+def build(n: int, samples: list[int], *, flags: int = 0, tick: int = 0, gap: int = 0, rate: int = RATE,
+          channels: int = 1, dry: int = 0xFFFFFFFF) -> bytes:
+    """A chunk file built from the table of 3.3, independent of sound.py."""
+    payload = struct.pack(f"<{len(samples)}h", *samples)
+    head = bytearray(64)
+    head[0:4] = b"MCPA"
+    struct.pack_into("<HHII", head, 4, 1, 64, n, flags)
+    struct.pack_into("<IHH", head, 0x10, rate, channels, 16)
+    struct.pack_into("<II", head, 0x18, len(samples) // channels, gap)
+    struct.pack_into("<QQ", head, 0x20, 0, tick)
+    struct.pack_into("<II", head, 0x30, dry, 0)
+    struct.pack_into("<I", head, 0x38, zlib.crc32(payload))
+    struct.pack_into("<I", head, 0x3C, zlib.crc32(bytes(head[:0x3C])))
+    return bytes(head) + payload
+
+
+def ticks(ms: float) -> int:
+    return int(ms * TPS / 1000)
+
+
+# ---- S1 ----------------------------------------------------------------------------------------------
+def test_s1_golden_chunk_parses():
+    c = sound.parse_chunk(bytes.fromhex(CHUNK_HEX))
+    assert (c.n, c.flags, c.rate, c.channels, c.frames, c.gap_frames_before) == (3, 0x45, 16364, 1, 8, 320)
+    assert c.first_frame == 0x0000000100000010 and c.first_tick == 0x0123456789ABCDEF
+    assert (c.dry, c.dropped) == (0xFFFFFFFF, 7) and (c.payload_crc, c.header_crc) == (0x4152652B, 0xC5B9EABD)
+    assert c.samples == (0, 1000, -1000, 32767, -32768, 1, -1, 4660)
+    assert c.last and not c.tap_overrun and c.stopped and not c.suspended and c.closed_early
+
+
+def test_s1_golden_answer_parses():
+    a = sound.parse_start_answer(bytes.fromhex(ANSWER_HEX))
+    assert (a.status, a.rate, a.channels, a.chunk_frames, a.keep, a.start_tick) == (0, 16364, 1, 32728, 16, 0x1122334455)
+
+
+@pytest.mark.parametrize("name,text", [("snd-chunk-v1.hex", CHUNK_HEX), ("snd-answer-v1.hex", ANSWER_HEX)])
+def test_s1_golden_files_equal_the_constants(name, text):
+    path = GOLDEN / name
+    if not path.exists():
+        pytest.skip("SW-1a has not merged its golden files yet")
+    assert "".join(path.read_text().split()) == text
+
+
+# ---- S2, S3 ------------------------------------------------------------------------------------------
+def _clip(chunks, lost=None, seconds=1.0, **kw):
+    return sound.stitch({c.n: c for c in map(sound.parse_chunk, chunks)}, lost or {}, rate=RATE, channels=1,
+                        seconds=seconds, start_tick=0, **kw)
+
+
+def test_s2_missing_n_is_a_link_gap_not_an_audio_gap():
+    a = build(0, [100] * (RATE // 2), tick=0)
+    c = build(2, [200] * (RATE // 4), tick=ticks(750))
+    clip = _clip([a, c], {1: "lost"})
+    assert len(clip.link_gaps) == 1 and clip.link_gaps[0]["cause"] == "lost"
+    assert abs(clip.link_gaps[0]["start_ms"] - 500) <= 1 and abs(clip.link_gaps[0]["end_ms"] - 750) <= 1
+    assert not clip.tap_gaps and not clip.sd_drops
+    assert clip.samples[RATE * 6 // 10] == 0 and clip.samples[RATE * 8 // 10] == 200
+
+
+def test_s3_bad_payload_crc_is_cause_crc_and_wrong_size_too():
+    good = build(0, [1, 2, 3, 4])
+    bad = bytearray(good)
+    bad[-1] ^= 0xFF
+    with pytest.raises(sound.ChunkError) as e:
+        sound.parse_chunk(bytes(bad))
+    assert e.value.cause == "crc"
+    with pytest.raises(sound.ChunkError) as e:
+        sound.parse_chunk(good + b"\0\0")
+    assert e.value.cause == "crc"
+    hc = bytearray(good)
+    hc[8] ^= 1
+    with pytest.raises(sound.ChunkError) as e:
+        sound.parse_chunk(bytes(hc))
+    assert e.value.cause == "crc"
+
+
+# ---- S4 ----------------------------------------------------------------------------------------------
+def test_s4_rate_or_channels_change_is_an_error():
+    a = sound.parse_chunk(build(0, [1] * 16))
+    b = sound.parse_chunk(build(1, [1] * 16, rate=32728, tick=ticks(10)))
+    with pytest.raises(sound.ChunkError):
+        sound.stitch({0: a, 1: b}, {}, rate=RATE, channels=1, seconds=1, start_tick=0)
+    c = sound.parse_chunk(build(1, [1] * 16, channels=2, tick=ticks(10)))
+    with pytest.raises(sound.ChunkError):
+        sound.stitch({0: a, 1: c}, {}, rate=RATE, channels=1, seconds=1, start_tick=0)
+
+
+# ---- S5 ----------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("bit,attr", [(1, "tap_gaps"), (2, "stopped"), (3, "suspended"), (4, "sd_drops")])
+def test_s5_flag_bits_start_segments_and_name_the_span(bit, attr):
+    a = build(0, [100] * (RATE // 4), tick=0)
+    b = build(1, [200] * (RATE // 4), flags=1 << bit, tick=ticks(500))
+    clip = _clip([a, b])
+    spans = getattr(clip, attr)
+    inner = [s for s in spans if 200 <= s["start_ms"] < 600]
+    assert len(inner) == 1 and abs(inner[0]["start_ms"] - 250) <= 1 and abs(inner[0]["end_ms"] - 500) <= 1
+    for other in ("tap_gaps", "stopped", "suspended", "sd_drops", "link_gaps"):
+        if other != attr:
+            assert not [s for s in getattr(clip, other) if 200 <= s["start_ms"] < 500]
+
+
+def test_s5_inside_a_segment_chunks_lie_back_to_back_despite_tick_jitter():
+    q = RATE // 4
+    a = build(0, [100] * q, tick=0)
+    b = build(1, [200] * q, tick=ticks(250 + 5))  # 5 ms late
+    c = build(2, [300] * q, tick=ticks(500 - 5))  # 5 ms early
+    clip = _clip([a, b, c], seconds=0.75)
+    assert not (clip.tap_gaps or clip.sd_drops or clip.suspended or clip.link_gaps)
+    assert clip.samples[q - 1] == 100 and clip.samples[q] == 200 and clip.samples[2 * q] == 300
+
+
+# ---- S6 ----------------------------------------------------------------------------------------------
+def test_s6_end_chunk_ends_clip_and_wav_has_seconds_times_rate_frames(tmp_path):
+    a = build(0, [500] * (RATE // 2), tick=0)
+    end = build(1, [], flags=1, tick=ticks(500))
+    clip = _clip([a, end], seconds=2.0)
+    assert clip.frames == 2 * RATE and len(clip.samples) == 2 * RATE
+    assert clip.stopped and abs(clip.stopped[-1]["start_ms"] - 500) <= 1 and abs(clip.stopped[-1]["end_ms"] - 2000) <= 1
+    wav, js = tmp_path / "a.wav", tmp_path / "a.json"
+    sound.write_clip(clip, wav, js)
+    with wave.open(str(wav)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()) == (RATE, 1, 2, 2 * RATE)
+    assert stat.S_IMODE(os.stat(wav).st_mode) == 0o600 and stat.S_IMODE(os.stat(js).st_mode) == 0o600
+    side = json.loads(js.read_text())
+    assert side["input"] == "link" and side["rate"] == RATE and "chunks" in side and "link_gaps" in side
+    with pytest.raises(FileExistsError):
+        sound.write_clip(clip, wav, js)
+    link = tmp_path / "l.wav"
+    link.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(OSError):
+        sound.write_clip(clip, link, tmp_path / "l.json")
+
+
+# ---- S7 ----------------------------------------------------------------------------------------------
+def test_s7_snd_name_passes_the_probe_pattern():
+    pat = _PROBE_NAMES["snd"]
+    assert pat.fullmatch("snd-00000001-00000002-0000000a.bin")
+    for bad in ("snd-00000001-00000002-0000000A.bin", "snd-1-2-3.bin", "snd-00000001-00000002-0000000a.tmp",
+                "snd-00000001-00000002.bin", "snd-00000001-00000002-0000000a.bin.x"):
+        assert not pat.fullmatch(bad)
+
+
+# ---- S8 ----------------------------------------------------------------------------------------------
+def test_s8_pack_sound_arg_and_request_encoding():
+    assert rq.pack_sound_arg(5, "mono") == 0x00000005
+    assert rq.pack_sound_arg(30, "stereo") == 0x0001001E
+    assert rq.pack_sound_arg(0, "mono") == 0
+    assert rq.pack_sound_arg(600, "full") == 0x00020258
+    for secs, mode in ((601, "mono"), (-1, "mono"), (5, "bogus"), (5, 3)):
+        with pytest.raises(ValueError):
+            rq.pack_sound_arg(secs, mode)
+    assert rq.CMD_SOUND == 13 and rq.CMD_NAMES[13] == "sound" and rq.MIN_MINOR[rq.CMD_SOUND] == 4
+    raw = rq.encode_request(rq.CMD_SOUND, nonce=7, session=1, seq=1, arg=0x0001001E)
+    assert rq.decode_request(raw).cmd == 13
+    for arg in (0x00030005, 0x00000259, 0x00040005):
+        with pytest.raises(ValueError):
+            rq.encode_request(rq.CMD_SOUND, nonce=7, session=1, seq=1, arg=arg)
+
+
+# ---- S9 ----------------------------------------------------------------------------------------------
+class Card:
+    """A fake probe folder: ``files`` by n, a scripted busy list, a clock the sleeps advance."""
+
+    def __init__(self, files, busy=()):
+        self.files, self.busy, self.t, self.exists_calls, self.gets = dict(files), list(busy), 0.0, 0, []
+
+    def name(self, n):
+        return f"snd-00000001-00000002-{n:08x}.bin"
+
+    async def exists(self, name):
+        self.exists_calls += 1
+        return int(name[-12:-4], 16) in self.files
+
+    async def get(self, name):
+        n = int(name[-12:-4], 16)
+        self.gets.append(n)
+        if self.busy and self.busy[0] == n:
+            self.busy.pop(0)
+            raise sound.SoundBusy(name)
+        return self.files[n]
+
+    async def sleep(self, s):
+        self.t += s
+
+    def clock(self):
+        return self.t
+
+
+def _pull(card, seconds=3.0):
+    return asyncio.run(sound.pull_chunks(card.exists, card.get, 1, 2, seconds=seconds, chunk_seconds=2.0,
+                                         sleep=card.sleep, clock=card.clock))
+
+
+def test_s9_pull_in_order_until_the_end_chunk():
+    card = Card({0: build(0, [1] * 8), 1: build(1, [], flags=1, tick=100)})
+    r = _pull(card)
+    assert sorted(r.chunks) == [0, 1] and not r.lost and r.ended == "end"
+
+
+def test_s9_lost_only_when_a_later_one_exists():
+    card = Card({0: build(0, [1] * 8), 2: build(2, [], flags=1, tick=100)})
+    r = _pull(card)
+    assert r.lost == {1: "lost"} and sorted(r.chunks) == [0, 2]
+
+
+def test_s9_a_gap_with_no_later_chunk_waits_and_no_chunk_timeout_in_silence():
+    card = Card({0: build(0, [1] * 8)})
+    r = _pull(card, seconds=3.0)
+    # waited the whole budget (3 s + chunk 2 s + 10 s), not one timeout per chunk; the tail is lost at the end
+    assert r.ended == "deadline" and 14.9 <= card.t <= 15.6 and r.tail_lost == "lost" and not r.lost
+
+
+def test_s9_busy_is_retried():
+    card = Card({0: build(0, [1] * 8), 1: build(1, [], flags=1, tick=1)}, busy=[0])
+    r = _pull(card)
+    assert sorted(r.chunks) == [0, 1] and card.gets.count(0) == 2 and not r.lost
+
+
+def test_s9_a_chunk_that_stayed_busy_until_it_left_the_keep_window_is_cause_busy():
+    card = Card({0: build(0, [1] * 8), 1: build(1, [2] * 8), 2: build(2, [], flags=1, tick=1)})
+    busy_once = {"hit": False}
+
+    async def exists(name):
+        if name.endswith("00000001.bin") and busy_once["hit"]:
+            return False  # the helper's keep window deleted it
+        return await card.exists(name)
+
+    async def get(name):
+        if name.endswith("00000001.bin"):
+            busy_once["hit"] = True
+            raise sound.SoundBusy(name)
+        return await card.get(name)
+
+    r = asyncio.run(sound.pull_chunks(exists, get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock))
+    assert r.lost == {1: "busy"} and sorted(r.chunks) == [0, 2]
+
+
+def test_s9_link_trouble_before_the_first_chunk_propagates_after_it_is_a_link_gap():
+    async def dead(name):
+        raise sound.SoundLinkError("down")
+
+    card = Card({})
+    with pytest.raises(sound.SoundLinkError):
+        asyncio.run(sound.pull_chunks(dead, card.get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock))
+    card2 = Card({0: build(0, [1] * 8)})
+    state = {"n": 0}
+
+    async def flaky(name):
+        state["n"] += 1
+        if state["n"] > 2:
+            raise sound.SoundLinkError("down")
+        return await card2.exists(name)
+
+    r = asyncio.run(sound.pull_chunks(flaky, card2.get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card2.sleep, clock=card2.clock))
+    assert r.ended == "deadline" and r.tail_lost == "link"

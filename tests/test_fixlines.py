@@ -98,7 +98,7 @@ def test_an_unknown_reason_shows_its_fix_line():
 
 
 #: Ledger reasons no tool returns yet (K19 declares them with its tools); the enum member and the ledger's own test keep them real.
-LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_no_save_copy"})
+LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_no_save_copy", "sound_tap_absent", "sound_rate_too_high", "sound_none_received", "sound_partial"})  # the sound four: SW-2b's tool declares them
 
 
 def test_kit_reasons_declared():

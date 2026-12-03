@@ -869,3 +869,29 @@ def test_summary_step_name_is_none_while_step_seq_is_odd_o7() -> None:
         struct.pack_into("<I", blk, 0x4AC, seq)
         p = abi.parse_pub(_pub_at_minor(1, bytes(blk)))
         assert summarise_counters(p.counters, p.header, p.pub_uptime_ms)["step_name"] == expect
+
+
+# --------------------------------------------------------------------------- SW-2a (mcp-336): ABI 1.4 sound-tap fields at 0x548
+
+
+def _snd_block(group_bit: bool = True) -> bytes:
+    buf = bytearray(abi.COUNTERS_BYTES)
+    struct.pack_into("<I", buf, 0x440, (1 << 9) if group_bit else 0)
+    struct.pack_into("<I", buf, 0x548, 0b101)
+    struct.pack_into("<II", buf, 0x54C, 12, 3)
+    struct.pack_into("<II", buf, 0x554, 1, 2)
+    struct.pack_into("<I", buf, 0x55C, 13)
+    struct.pack_into("<Q", buf, 0x560, 0x100000002)
+    return bytes(buf)
+
+
+def test_abi14_sound_tap_fields_decode_at_minor_4_and_encode_back():
+    c = abi.parse_counters(_snd_block(), 4)
+    assert (c.snd_state, c.snd_chunks_written, c.snd_chunks_dropped) == (5, 12, 3)
+    assert (c.snd_ring_overruns, c.snd_stops, c.snd_seq_next, c.snd_frames) == (1, 2, 13, 0x100000002)
+    assert abi.encode_counters(c) == _snd_block()
+
+
+def test_abi13_and_clear_group_bit_give_none_for_the_sound_tap():
+    for c in (abi.parse_counters(_snd_block(), 3), abi.parse_counters(_snd_block(False), 4)):
+        assert c.snd_state is None and c.snd_chunks_written is None and c.snd_frames is None
