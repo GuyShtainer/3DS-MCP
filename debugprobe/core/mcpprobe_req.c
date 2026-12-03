@@ -263,6 +263,9 @@ static int scan_cb(const char *name, void *ctx)
 	if (kind == MCPPROBE_NAME_BOOT || kind == MCPPROBE_NAME_SCR || kind == MCPPROBE_NAME_REC) {
 		return 0; /* a script or a recording is the probe's own file, never a request: not listed, not foreign */
 	}
+	if (kind == MCPPROBE_NAME_FOREIGN && mcpprobe_snd_name_parse(name, NULL, NULL, NULL, NULL)) {
+		return 0; /* ABI 1.4: a sound chunk (snd-<s>-<q>-<n>.bin or .tmp) is the probe's own file too */
+	}
 	if (kind == MCPPROBE_NAME_FOREIGN) {
 		c->scan_foreign++;
 		return 0;
@@ -732,6 +735,33 @@ static void cmd_record(mcpprobe_core *c, const mcpprobe_req *rq)
 	if (st == ANS_OK) {
 		if (status == MCPPROBE_OVR_OK) {
 			(void)mcpprobe_ovr_rec_start(o, c->cur.session, c->cur.seq, rq->arg);
+		}
+		cleanup(c);
+	} else {
+		account(c, st);
+	}
+}
+
+/* ABI 1.4: cmd 13 sound. The answer says what will happen; the request goes to the drain only after the answer file is renamed. */
+static void cmd_sound(mcpprobe_core *c, const mcpprobe_req *rq)
+{
+	uint32_t t;
+	uint8_t pl[MCPPROBE_SND_ANSWER_BYTES];
+	mcpprobe_snd_answer a;
+	uint64_t tick;
+	int ck, st;
+	ck = check(c, c->cur.exp, &t);
+	if (ck != CK_OK) {
+		account(c, ck_to_ans(ck));
+		return;
+	}
+	tick = mcpprobe_i_ticks(c);
+	mcpprobe_snd_plan(&c->snd, rq->arg, tick, &a);
+	mcpprobe_snd_answer_pack(pl, &a);
+	st = answer(c, MCPPROBE_RES_OK, pl, sizeof pl);
+	if (st == ANS_OK) {
+		if (a.status == MCPPROBE_SND_ST_STARTED || a.status == MCPPROBE_SND_ST_REPLACED || (a.status == MCPPROBE_SND_ST_STOPPED && (rq->arg & 0xFFFFu) == 0u)) {
+			mcpprobe_snd_submit(&c->snd, c->cur.session, c->cur.seq, rq->arg, tick);
 		}
 		cleanup(c);
 	} else {
@@ -1310,6 +1340,9 @@ static int handle(mcpprobe_core *c, const mcpprobe_scan_ent *e)
 		break;
 	case MCPPROBE_CMD_HASH_SCREENS:
 		cmd_hash_screens(c, &rq);
+		break;
+	case MCPPROBE_CMD_SOUND:
+		cmd_sound(c, &rq);
 		break;
 	default:
 		cmd_reset(c);

@@ -43,6 +43,10 @@ void mcpprobe_i_frame_cancel(mcpprobe_core *c);
 int mcpprobe_i_setup(mcpprobe_core *c);
 void mcpprobe_i_ovr_publish(mcpprobe_core *c); /* ABI 1.2: copies the override state into the counters (before every pub copy) */
 void mcpprobe_i_ovr_tick(mcpprobe_core *c); /* ABI 1.2: writes a finished recording to its file */
+/* mcpprobe_snd.c (ABI 1.4) */
+void mcpprobe_i_snd_init(mcpprobe_core *c);
+void mcpprobe_i_snd_publish(mcpprobe_core *c);
+void mcpprobe_i_snd_pump(mcpprobe_core *c); /* the probe thread: write the READY chunk, free its buffer, apply the keep window */
 /* mcpprobe_fring.c */
 void mcpprobe_i_fring_init(mcpprobe_core *c);
 void mcpprobe_i_fring_frame_end(mcpprobe_core *c, uint64_t t);

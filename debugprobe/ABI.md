@@ -1,4 +1,4 @@
-# debugprobe ABI 1.3
+# debugprobe ABI 1.4
 
 This is the contract between the C probe (this directory) and the Python side (`threeds_mcp/appprobe/`). It is the
 plan's section 4 (v3) written out, plus the choices the plan left open (marked **Choice**). The golden files in
@@ -167,6 +167,7 @@ lower-case hex digits.
 | `rsp-<s>-<q>.tmp` / `.bin` | app | the answer, written as `.tmp` and renamed |
 | `scr-<s>-<q>.bin` | server | (1.2) an input script for a cmd 8 request: the script file format below. Written before the `req-` file of the same `<s>-<q>`; the app reads it, then deletes it with the request |
 | `rec-<s>-<q>.bin` | app | (1.2) a finished input recording (cmd 9): the script file format below with magic `MCPT`. Written in place (not renamed): a zero header, the frames, then the real header, so a reader that sees the magic has the whole file; written after the recording's frames are all taken; `<s>-<q>` is the cmd 9 request's own; read it with `get_probe_answer` |
+| `snd-<s>-<q>-<n>.tmp` / `.bin` | app | (1.4) one chunk of a sound capture (cmd 13), written as `.tmp` and renamed; `<s>-<q>` is the cmd 13 request's own, `<n>` the chunk number (all three 8 lower-case hex digits, 34 characters with `.bin`). The probe keeps the newest `MCPPROBE_SND_KEEP` (default 16, 4 to 64) of the current capture, and deletes `.tmp` files and chunks of older captures at each chunk. The scan ignores exact `snd-` names (they are not counted foreign) |
 | `boot.txt` | app | the probe's own boot block, appended once per launch, when the app has none |
 
 ### Request record (64 bytes)
@@ -305,7 +306,7 @@ At most 8 deletions per accepted request; the rest is done at the next one. A `h
 (nothing may follow the hush); every other command after its answer. `.tmp` files are removed at the first listing after
 start and before every answer. It deletes nothing else, and creates nothing outside the folder.
 
-## v2 counters block (ABI 1.1, 0x440 to 0x4F0; the 1.2 fields run to 0x510, the 1.3 fields to 0x548)
+## v2 counters block (ABI 1.1, 0x440 to 0x4F0; the 1.2 fields run to 0x510, the 1.3 fields to 0x548, the 1.4 sound fields to 0x568)
 
 Inside the counters' old reserved space, so the section stays 0x800 bytes and the pub snapshot (which copies it) and the
 file route carry it. A 1.0 reader never reads it; a 1.1 reader reads it only when the header's `abi_minor` is 1 or more.
@@ -401,3 +402,18 @@ Two arrays in the app's own named `.bss`, `mcpprobe_frame_ring` (a power of two 
 
 **Script header v2 (32 bytes).** `{char[4] "MCPS"; u32 version = 2; u32 frames; u32 crc32 of the frame bytes; u64 start_tick; u32 flags; u32 reserved = 0}`. No script frame is served before the system tick reaches `start_tick` (0: the next scan). `flags` bit 0 freezes the ring after the last script frame has its entry (`hash_flags` bit 1) until a frames dump; other bits and a nonzero reserved word are E_MAGIC. A v1 file (16-byte header) loads as before; an old v1-only probe given a v2 file answers E_SIZE, or E_MAGIC when the request's count is set to make the size match. The record file stays v1. The one-line check is by version: a bad version gives E_SIZE (the size is read as v1).
 
+## The sound tap (ABI 1.4, cmd 13)
+
+Only in a build with `MCPPROBE_SND` (the ctr layer owns libctru's `ndspSetCapture` ring and the drain thread; the pure core in `core/mcpprobe_snd.c` does the rest). A build without it answers cmd 13 with status 1 and leaves the group bit (`v2_present` bit 9) clear.
+
+**Cmd 13 (sound)**, `arg` = `(mode << 16) | seconds`: seconds 0 stops, 1 to 600 starts; mode 0 mono 16,364 Hz, 1 stereo 16,364 Hz, 2 full 32,728 Hz stereo (modes above 2 and seconds above 600 are rejected, E_FIELD). Answer OK, 28-byte payload `{u32 status, u32 rate, u16 channels, u16 pad, u32 chunk_frames, u32 keep, u64 start_tick}`; status 0 started, 1 unsupported, 2 stopped, 3 replaced (a capture was running; its end chunk is written first). `start_tick` is the probe's system tick when the capture is taken up. The answer is planned first and the request goes to the drain thread only after the answer file is renamed. The wire parser accepts commands 1 to 13 (14 and up: E_CMD).
+
+**Counters (v2 group bit 9, 0x548 to 0x567)**: `u32 snd_state` (bit 0 compiled in, bit 1 sound seen in the last 50 ms, bit 2 a capture is running), `u32 snd_chunks_written`, `u32 snd_chunks_dropped` (SD-stall drops and failed card writes), `u32 snd_ring_overruns`, `u32 snd_stops`, `u32 snd_seq_next` (the next chunk number), `u64 snd_frames` (DSP frames taken since the capture started). The block still ends at 0x800; a 1.3 reader reads every older field at its old offset.
+
+**Chunk file** = 64-byte header + payload (at most 65,456 bytes: 2 s mono, 1 s stereo, 0.5 s full). Header (little-endian): `0x00 "MCPA"`, `0x04 u16 version = 1`, `0x06 u16 header_bytes = 64`, `0x08 u32 n`, `0x0C u32 flags`, `0x10 u32 rate`, `0x14 u16 channels`, `0x16 u16 bits = 16`, `0x18 u32 frames`, `0x1C u32 gap_frames_before`, `0x20 u64 first_frame` (absolute DSP frame index), `0x28 u64 first_tick`, `0x30 u32 dry`, `0x34 u32 dropped` (the ctr layer's fault counters at the close), `0x38 u32 CRC32 of the payload`, `0x3C u32 CRC32 of bytes 0 to 0x3B`. Payload: PCM16 LE, interleaved when stereo. Flags: bit 0 last chunk, 1 ring overrun before it, 2 ndsp stopped, 3 suspended or asleep, 4 SD-stall drop, 5 app exiting, 6 closed early (no frame for 250 ms). Bits 1 to 4 start a new segment; a chunk with bit 0 and no frames is empty (header only). Chunk numbers are assigned at close, so a chunk dropped for want of a free buffer takes no number (the next one says bit 4 and its gap). Mono and 16,364 Hz are made by a 7-tap half-band FIR `{-4512, 0, 12704, 16384, 12704, 0, -4512}` (Q15) and 2:1 decimation (1 kHz within 0.5 dB, 10 kHz down at least 25 dB).
+
+**Threads.** Two chunk buffers with an atomic state word each (FREE, FILLING, READY, WRITING): the drain thread owns FREE to FILLING to READY, the probe thread owns READY to WRITING to FREE. No lock is taken on either side; with no FREE buffer the drain drops the frames and counts them. The drain never reads `ndspGetFrameCount()`: it works from the ring `offset`, the system tick and the APT-suspended state. `offset` and `nsamples` are reset only in the NULL state, two DSP frames after the capture pointer was cleared.
+
+**Config** (`include/mcpprobe_cfg.h`): `MCPPROBE_SND` (0/1), `MCPPROBE_SND_RING_FRAMES` 16320 (a multiple of 160, 1600 to 65440, checked at compile time), `MCPPROBE_SND_KEEP` 16, `MCPPROBE_SND_DRAIN_MS` 20.
+
+**Golden bytes**: `snd-chunk-v1.hex` (a 64-byte header plus 8 frames: n 3, flags 0x45, 16,364 Hz mono, gap 320, first_frame 0x100000010) and `snd-answer-v1.hex` (28 bytes: started, 16,364 Hz, 1 channel, 32,728 frames, keep 16, start_tick 0x1122334455). `test_snd.c` rebuilds both byte for byte and checks both CRCs.

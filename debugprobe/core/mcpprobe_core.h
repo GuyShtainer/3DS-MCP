@@ -15,6 +15,7 @@
 #include "mcpprobe_fring.h"
 #include "mcpprobe_override.h"
 #include "mcpprobe_ring.h"
+#include "mcpprobe_snd.h"
 #include "mcpprobe_wire.h"
 
 /* ---- the platform ---- */
@@ -92,6 +93,12 @@ typedef struct {
 	uint32_t ring_frames;
 	mcpprobe_tr_entry *touch_buf;
 	uint32_t touch_frames;
+	/* ABI 1.4: the sound tap. snd_ring is the stereo ring the DSP's capture fills (snd_ring_frames frames, a multiple of 160), snd_buf0 and
+	   snd_buf1 two chunk buffers of MCPPROBE_SND_CHUNK_MAX bytes. NULL leaves cmd 13 answering "unsupported". */
+	const int16_t *snd_ring;
+	uint32_t snd_ring_frames;
+	uint8_t *snd_buf0, *snd_buf1;
+	uint32_t snd_keep;
 } mcpprobe_params;
 
 #define MCPPROBE_STAGING_BYTES(log_size) (MCPPROBE_PUB_BYTES + MCPPROBE_STATE_EXTRA_BYTES + (log_size))
@@ -198,6 +205,7 @@ typedef struct mcpprobe_core {
 	mcpprobe_v2_state v2;
 	mcpprobe_ovr ovr; /* ABI 1.2: overrides, the input script, the recording */
 	mcpprobe_fring fr; /* ABI 1.3: the frame ring and the touch log */
+	mcpprobe_snd snd;  /* ABI 1.4: the sound tap */
 } mcpprobe_core;
 
 /* 0 ok; <0 error (the header, if the mailbox fits at all, has init_error set and the core stays inert) */

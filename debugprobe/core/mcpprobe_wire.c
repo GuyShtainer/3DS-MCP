@@ -178,7 +178,7 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 	if (buf[4] != 1) {
 		return MCPPROBE_REQ_E_VERSION;
 	}
-	if (buf[5] > MCPPROBE_CMD_HASH_SCREENS) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3; an older app (and a server that checks the hello's minor) never sees them */
+	if (buf[5] > MCPPROBE_CMD_SOUND) { /* cmd 5 is ABI 1.1, cmds 6 to 9 ABI 1.2, 10 to 12 ABI 1.3, 13 ABI 1.4; an older app (and a server that checks the hello's minor) never sees them */
 		return MCPPROBE_REQ_E_CMD;
 	}
 	for (i = 0x18; i < 0x3C; i++) {
@@ -225,6 +225,10 @@ int mcpprobe_req_parse(const uint8_t *buf, size_t len, mcpprobe_req *out)
 		}
 	} else if (r.cmd == MCPPROBE_CMD_HASH_SCREENS) {
 		if (r.arg > 1) {
+			return MCPPROBE_REQ_E_FIELD;
+		}
+	} else if (r.cmd == MCPPROBE_CMD_SOUND) {
+		if ((r.arg & 0xFFFFu) > MCPPROBE_SND_SECONDS_MAX || (r.arg >> 16) > 2u) { /* seconds 0..600, mode 0..2, no other bit */
 			return MCPPROBE_REQ_E_FIELD;
 		}
 	} else if (r.arg != 0) {

@@ -365,6 +365,7 @@ int mcpprobe_core_init(mcpprobe_core *c, const mcpprobe_params *p)
 	h->pub_ms = p->pub_ms;
 	mcpprobe_ring_init(c->ring, lay.log_size);
 	mcpprobe_i_fring_init(c);
+	mcpprobe_i_snd_init(c);
 	if (mcpprobe_path_dir(c->dir, sizeof c->dir, p->proc8) < 0) {
 		MP_OR(&h->state, MCPPROBE_ST_INIT_ERROR);
 		return -1;
@@ -392,6 +393,7 @@ void mcpprobe_core_pub_copy(mcpprobe_core *c, uint32_t pub_uptime_ms)
 	uint32_t n = MP_LD(&pub->pub_done) + 1u, i;
 	mcpprobe_i_ovr_publish(c);
 	mcpprobe_i_fring_publish(c);
+	mcpprobe_i_snd_publish(c);
 	MP_ST(&pub->pub_begin, n);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	MP_ST(&pub->pub_uptime_ms, pub_uptime_ms);
@@ -891,6 +893,7 @@ uint32_t mcpprobe_core_tick(mcpprobe_core *c)
 		}
 	}
 	mcpprobe_i_ovr_tick(c);
+	mcpprobe_i_snd_pump(c); /* ABI 1.4: a finished sound chunk goes to the card before the next request is looked at */
 	mcpprobe_i_poll(c);
 	if (c->wait.active) {
 		return c->p.poll_ms < 20u ? c->p.poll_ms : 20u;

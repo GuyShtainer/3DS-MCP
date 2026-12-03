@@ -68,6 +68,19 @@
 #ifndef MCPPROBE_TOUCH_ENTRIES
 #define MCPPROBE_TOUCH_ENTRIES 1024 /* touch log entries (12 bytes each, mcpprobe_touch_ring); a power of two, 1-4096; 0 = no log */
 #endif
+/* ABI 1.4 (the sound tap, SOUND-WIFI-PLAN 3.4). */
+#ifndef MCPPROBE_SND
+#define MCPPROBE_SND 1 /* 1 = the sound tap is compiled in (an MCPPROBE build only); 0 = compiled out, cmd 13 answers "unsupported" (an app that calls ndspSetCapture itself) */
+#endif
+#ifndef MCPPROBE_SND_RING_FRAMES
+#define MCPPROBE_SND_RING_FRAMES 16320 /* the capture ring, in stereo frames (4 bytes each, static .bss); a multiple of 160 (one DSP frame), 1600-65440 */
+#endif
+#ifndef MCPPROBE_SND_KEEP
+#define MCPPROBE_SND_KEEP 16 /* the newest chunk files kept on the card, 4-64 */
+#endif
+#ifndef MCPPROBE_SND_DRAIN_MS
+#define MCPPROBE_SND_DRAIN_MS 20 /* the drain thread's wake, 10-100 */
+#endif
 #ifndef MCPPROBE_STACK_BYTES
 #define MCPPROBE_STACK_BYTES 16384
 #endif
@@ -86,6 +99,18 @@
 #endif
 #if MCPPROBE_TOUCH_ENTRIES != 0 && (MCPPROBE_TOUCH_ENTRIES > 4096 || (MCPPROBE_TOUCH_ENTRIES & (MCPPROBE_TOUCH_ENTRIES - 1)) != 0)
 #error "MCPPROBE_TOUCH_ENTRIES must be 0 or a power of two up to 4096"
+#endif
+#if MCPPROBE_SND != 0 && MCPPROBE_SND != 1
+#error "MCPPROBE_SND must be 0 or 1"
+#endif
+#if MCPPROBE_SND_RING_FRAMES < 1600 || MCPPROBE_SND_RING_FRAMES > 65440 || (MCPPROBE_SND_RING_FRAMES % 160) != 0
+#error "MCPPROBE_SND_RING_FRAMES must be a multiple of 160 (one DSP frame), 1600-65440"
+#endif
+#if MCPPROBE_SND_KEEP < 4 || MCPPROBE_SND_KEEP > 64
+#error "MCPPROBE_SND_KEEP must be 4-64"
+#endif
+#if MCPPROBE_SND_DRAIN_MS < 10 || MCPPROBE_SND_DRAIN_MS > 100
+#error "MCPPROBE_SND_DRAIN_MS must be 10-100"
 #endif
 #if MCPPROBE_GPU_HANG_MS < 50 || MCPPROBE_GPU_HANG_MS > 60000
 #error "MCPPROBE_GPU_HANG_MS must be 50-60000"

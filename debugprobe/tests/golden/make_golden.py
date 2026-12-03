@@ -86,7 +86,18 @@ FRAME_ROW = frame_header(4, SESS, 5, 1, 0, 0, 320, 240, 1, 320 * 240 * 4, 9000) 
 # TOO_BIG for a top 400 x 240 RGB565 frame (192 000 bytes) in a 153 600-byte section: the answer file is the response header and the
 # 32-byte frame header built outside the section (even seq, here 0 because no frame was ever copied); pixel_bytes is the size needed
 TOO_BIG_HDR = frame_header(0, SESS, 2, 0, 0, 2, 400, 240, 0, 400 * 240 * 2, 2)
+# ABI 1.4 sound tap (SOUND-WIFI-PLAN 3.3-3.5): one chunk (a 64-byte header, 8 mono frames) and the start answer's 28-byte payload
+def snd_chunk():
+    payload = struct.pack("<8h", 0, 1000, -1000, 32767, -32768, 1, -1, 4660)
+    h = bytearray(64); h[0:4] = b"MCPA"; put(h, 4, "HH", 1, 64); put(h, 8, "II", 3, 0x45)
+    put(h, 0x10, "IHH", 16364, 1, 16); put(h, 0x18, "II", 8, 320); put(h, 0x20, "QQ", 0x0000000100000010, 0x0123456789ABCDEF)
+    put(h, 0x30, "II", 0xFFFFFFFF, 7); put(h, 0x38, "I", zlib.crc32(payload) & 0xFFFFFFFF)
+    put(h, 0x3C, "I", zlib.crc32(bytes(h[:0x3C])) & 0xFFFFFFFF)
+    return bytes(h) + payload
+def snd_answer():
+    return struct.pack("<IIHHIIQ", 0, 16364, 1, 0, 32728, 16, 0x0000001122334455)
 files = {
+    "snd-chunk-v1.hex": snd_chunk(), "snd-answer-v1.hex": snd_answer(),
     "header.hex": hd, "counters.hex": ct, "pub.hex": pub(hd, ct),
     "request-hello.hex": hello, "request-hush.hex": hush,
     "marker-names.hex": marker(hello, SESS, 1, 0) + marker(hush, SESS, 2, 0x0001E3A0),

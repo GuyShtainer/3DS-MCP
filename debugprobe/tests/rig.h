@@ -97,6 +97,7 @@ typedef struct fake {
 	int viol_hushed;            /* FS calls made while the hushed bit was set */
 	/* lock */
 	int locked, lock_fail;
+	int lock_calls;             /* every try_lock, for the sound drain's no-lock test (T7) */
 	int fs_after_busy;          /* FS calls that started after busy(1) returned */
 	int busy_called;
 	/* B1: the names the live server may still open. Its newest group (req-, go-, rsp- of live_seq) and any name put
@@ -117,6 +118,7 @@ typedef struct {
 	int wall; /* give the core a wall clock (the jump detector) */
 	uint32_t script_frames, rec_frames; /* ABI 1.2: buffers for cmds 8 and 9 (0: none, the commands are unsupported) */
 	uint32_t ring_frames, touch_frames; /* ABI 1.3: the frame ring and the touch log (0: none; the dump then says cap 0) */
+	uint32_t snd_ring_frames, snd_keep; /* ABI 1.4: the sound tap's ring (0: none, cmd 13 answers unsupported) and the keep window */
 } rig_opts;
 
 /* the frame tests: the product default, room for a 400 x 240 BGR8 frame (288 000 bytes); the rig's default frame is
@@ -130,6 +132,8 @@ typedef struct rig {
 	uint8_t *mb, *staging, *script_buf, *rec_buf;
 	mcpprobe_fr_entry *ring_buf;
 	mcpprobe_tr_entry *touch_buf;
+	int16_t *snd_ring;
+	uint8_t *snd_b0, *snd_b1;
 	uint32_t mb_bytes;
 	/* the frame source */
 	uint16_t g_w, g_h, g_fmt;

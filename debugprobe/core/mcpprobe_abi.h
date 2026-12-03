@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define MCPPROBE_ABI_MAJOR 1
-#define MCPPROBE_ABI_MINOR 3 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b); 1.3: cmds 10 to 12, the frame ring and the touch log (2.K9c) */
+#define MCPPROBE_ABI_MINOR 4 /* 1.1: the v2 counters block (KIT-PLAN 2.K9a); 1.2: cmds 6 to 9 and idle_until_ticks (2.K9b); 1.3: cmds 10 to 12, the frame ring and the touch log (2.K9c); 1.4: cmd 13 and the sound tap counters (SOUND-WIFI-PLAN 3.4) */
 
 /* 4.2 header state bits */
 #define MCPPROBE_ST_READY         (1u << 0)
@@ -29,7 +29,8 @@ enum { MCPPROBE_CMD_HELLO = 0, MCPPROBE_CMD_STATE = 1, MCPPROBE_CMD_FRAME = 2, M
        MCPPROBE_CMD_RECORD = 9,         /* ABI 1.2: arg = frames to record into rec-<s>-<q>.bin */
        MCPPROBE_CMD_DUMP_FRAMES = 10,   /* ABI 1.3: arg = the last n frame-ring entries (0: the whole ring); the dump is the answer's payload */
        MCPPROBE_CMD_DUMP_TOUCHES = 11,  /* ABI 1.3: arg = the last n touch-log entries (0: the whole log) */
-       MCPPROBE_CMD_HASH_SCREENS = 12 };/* ABI 1.3: arg 1 the screen slots (4, 5) on, 0 off */
+       MCPPROBE_CMD_HASH_SCREENS = 12,  /* ABI 1.3: arg 1 the screen slots (4, 5) on, 0 off */
+       MCPPROBE_CMD_SOUND = 13 };       /* ABI 1.4: arg bits 0-15 seconds (0 stops), bits 16-17 mode (0 mono, 1 stereo, 2 full); chunks snd-<s>-<q>-<n>.bin follow */
 /* 4.8 results */
 enum {
 	MCPPROBE_RES_OK = 0,
@@ -45,6 +46,7 @@ enum { MCPPROBE_FMT_RGBA8 = 0, MCPPROBE_FMT_BGR8 = 1, MCPPROBE_FMT_RGB565 = 2, M
 #define MCPPROBE_LAYOUT_ROW 1u
 
 #define MCPPROBE_HUSH_MAX_S 600u
+#define MCPPROBE_SND_SECONDS_MAX 600u /* cmd 13: the longest capture, in seconds */
 #define MCPPROBE_MAX_LINE   160u /* log line incl. the newline */
 #define MCPPROBE_NAME_LEN   15u  /* counter and span names: 15 characters + NUL */
 #define MCPPROBE_MAX_COUNTERS 32u
@@ -110,6 +112,7 @@ typedef struct {
 #define MCPPROBE_V2_G_SELFTEST (1u << 6)
 #define MCPPROBE_V2_G_OVR      (1u << 7) /* ABI 1.2: the override / script / recording state (0x4F8..) */
 #define MCPPROBE_V2_G_RING     (1u << 8) /* ABI 1.3: the frame ring and the touch log (0x510..) */
+#define MCPPROBE_V2_G_SNDTAP   (1u << 9) /* ABI 1.4: the sound tap's counters (0x548..); bit 2 stays K9a's ndsp counters */
 #define MCPPROBE_V2_STEP_NAME  32u
 #define MCPPROBE_V2_SELFTESTS  32u
 typedef struct {
@@ -151,7 +154,15 @@ typedef struct {
 	uint64_t script_first_tick;     /* 0x538 the system tick of the first script frame served (0: none yet) */
 	uint32_t hash_frames;           /* 0x540 the frames that hashed anything (the mean's divisor) */
 	uint32_t reserved1;             /* 0x544 */
-	uint8_t reserved[0x800 - 0x548]; /* 0x548 */
+	/* ABI 1.4, group G_SNDTAP (SOUND-WIFI-PLAN 3.4) */
+	uint32_t snd_state;             /* 0x548 bit 0 compiled, 1 sound seen (offset moved in the last 50 ms of a capture), 2 capture running */
+	uint32_t snd_chunks_written;    /* 0x54C */
+	uint32_t snd_chunks_dropped;    /* 0x550 drop 2: no FREE chunk buffer */
+	uint32_t snd_ring_overruns;     /* 0x554 drop 1 */
+	uint32_t snd_stops;             /* 0x558 segments that began after "ndsp stopped" (flag bit 2) */
+	uint32_t snd_seq_next;          /* 0x55C the next chunk number n */
+	uint64_t snd_frames;            /* 0x560 DSP frames captured at 32,728 Hz */
+	uint8_t reserved[0x800 - 0x568]; /* 0x568 */
 } mcpprobe_counters_v2;
 #define MCPPROBE_DUMP_MAX_ARG 4096u /* the largest n of cmd 10 or 11 */
 #define MCPPROBE_HF_SCREENS 1u
@@ -252,7 +263,14 @@ _Static_assert(offsetof(mcpprobe_counters_v2, ring_head) == 0x510 - 0x440, "ring
 _Static_assert(offsetof(mcpprobe_counters_v2, hash_flags) == 0x528 - 0x440, "ring group off");
 _Static_assert(offsetof(mcpprobe_counters_v2, hash_ticks_sum) == 0x530 - 0x440, "ring group off");
 _Static_assert(offsetof(mcpprobe_counters_v2, script_first_tick) == 0x538 - 0x440, "ring group off");
-_Static_assert(offsetof(mcpprobe_counters_v2, reserved) == 0x548 - 0x440, "the ring group ends at 0x548");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_state) == 0x548 - 0x440, "the ring group ends at 0x548");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_chunks_written) == 0x54C - 0x440, "sound group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_chunks_dropped) == 0x550 - 0x440, "sound group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_ring_overruns) == 0x554 - 0x440, "sound group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_stops) == 0x558 - 0x440, "sound group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_seq_next) == 0x55C - 0x440, "sound group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, snd_frames) == 0x560 - 0x440, "sound group off");
+_Static_assert(offsetof(mcpprobe_counters_v2, reserved) == 0x568 - 0x440, "the sound group ends at 0x568");
 /* every u64 offset is 0 mod 8 (review 2 m8) */
 _Static_assert(offsetof(mcpprobe_counters, frames) % 8 == 0, "u64 alignment");
 _Static_assert((offsetof(mcpprobe_counters, counters) + offsetof(mcpprobe_counter_slot, value)) % 8 == 0, "u64 alignment");

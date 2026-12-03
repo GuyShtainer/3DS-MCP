@@ -466,6 +466,7 @@ static void p_point(void *ctx, int pt)
 static int l_try(void *ctx)
 {
 	fake *f = (fake *)ctx;
+	f->lock_calls++;
 	if (f->locked || f->lock_fail) {
 		return 0;
 	}
@@ -560,6 +561,16 @@ int rig_init(rig *r, const rig_opts *o)
 		r->p.touch_buf = r->touch_buf;
 		r->p.touch_frames = o->touch_frames;
 	}
+	if (o->snd_ring_frames != 0u) {
+		r->snd_ring = calloc((size_t)o->snd_ring_frames * 2u, sizeof(int16_t));
+		r->snd_b0 = calloc(MCPPROBE_SND_CHUNK_MAX, 1);
+		r->snd_b1 = calloc(MCPPROBE_SND_CHUNK_MAX, 1);
+		r->p.snd_ring = r->snd_ring;
+		r->p.snd_ring_frames = o->snd_ring_frames;
+		r->p.snd_buf0 = r->snd_b0;
+		r->p.snd_buf1 = r->snd_b1;
+		r->p.snd_keep = o->snd_keep != 0u ? o->snd_keep : 16u;
+	}
 	r->p.nonce_seed = 0x1234u;
 	r->p.build_id_addr = 0x00300000u;
 	r->p.mailbox_addr = 0x00310000u;
@@ -603,6 +614,9 @@ void rig_free(rig *r)
 	free(r->rec_buf);
 	free(r->ring_buf);
 	free(r->touch_buf);
+	free(r->snd_ring);
+	free(r->snd_b0);
+	free(r->snd_b1);
 	free(r->g_pix);
 }
 

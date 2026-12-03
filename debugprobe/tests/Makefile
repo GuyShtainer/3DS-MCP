@@ -11,12 +11,12 @@ CORE := ../core
 WARN := -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter
 CFLAGS ?= -O2 -g
 INC := -I$(CORE) -I../include
-TESTS := test_main.c rig.c test_golden.c test_core.c test_hush.c test_ring.c test_frame.c test_freeze.c test_fuzz.c test_v2.c test_override.c test_fring.c
+TESTS := test_main.c rig.c test_golden.c test_core.c test_hush.c test_ring.c test_frame.c test_freeze.c test_fuzz.c test_v2.c test_override.c test_fring.c test_snd.c
 SRC := $(TESTS) $(wildcard $(CORE)/mcpprobe_*.c)
 DEPS := $(wildcard *.h) $(wildcard $(CORE)/*.h) $(wildcard ../include/*.h)
 BUILD := build
 
-all: $(BUILD)/test_plain
+all: negative $(BUILD)/test_plain
 	$(BUILD)/test_plain
 	@if command -v python3 >/dev/null 2>&1; then python3 check_boot_block.py || exit 1; else echo "    (python3 not found: boot block parser check skipped)"; fi
 
@@ -24,14 +24,20 @@ asan: $(BUILD)/test_asan
 	$(BUILD)/test_asan
 
 fuzz: $(SRC) $(DEPS) | $(BUILD)
-	$(CC) $(WARN) -O2 -DFUZZ_ITERS=10000000 $(INC) -o $(BUILD)/test_fuzz_big $(SRC)
+	$(CC) $(WARN) -O2 -DFUZZ_ITERS=10000000 $(INC) -o $(BUILD)/test_fuzz_big $(SRC) -lm
 	$(BUILD)/test_fuzz_big
 
 $(BUILD)/test_plain: $(SRC) $(DEPS) | $(BUILD)
-	$(CC) $(WARN) $(CFLAGS) $(INC) -o $@ $(SRC)
+	$(CC) $(WARN) $(CFLAGS) $(INC) -o $@ $(SRC) -lm
 
 $(BUILD)/test_asan: $(SRC) $(DEPS) | $(BUILD)
-	$(CC) $(WARN) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(INC) -o $@ $(SRC)
+	$(CC) $(WARN) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(INC) -o $@ $(SRC) -lm
+
+# T2: a sound ring that is not a multiple of 160 frames must not compile; the default must
+negative: | $(BUILD)
+	@echo '#include "mcpprobe_cfg.h"' > $(BUILD)/neg.c
+	@$(CC) $(WARN) $(INC) -c -o $(BUILD)/neg.o $(BUILD)/neg.c
+	@if $(CC) $(WARN) $(INC) -DMCPPROBE_SND_RING_FRAMES=16321 -c -o $(BUILD)/neg.o $(BUILD)/neg.c 2>/dev/null; then echo "T2 FAIL: ring 16321 compiled"; exit 1; else echo "T2 ok: ring 16321 does not compile"; fi
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -39,4 +45,4 @@ $(BUILD):
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all asan fuzz clean
+.PHONY: all asan fuzz clean negative
