@@ -102,6 +102,9 @@ async def resolve_global(debug: DebugSource | None, live: CatchSession, name: st
     return symbol
 
 
+BOOT_READ_S = 30.0  # one boot-file read when the build id is not known yet (the link get's own cap, appprobe/transport_link.py)
+
+
 def wait_met(op: str, now: int, want: int, first: int) -> bool:
     """Whether the read ``now`` meets ``op`` against ``want`` (``changed``: differs from the first read ``first``)."""
     return {"eq": now == want, "ne": now != want, "ge": now >= want, "le": now <= want, "changed": now != first}[op]
@@ -119,7 +122,7 @@ def build_inspect_tools(
     ``clock`` and ``sleep`` are the wait tool's time (tests give it a fake one)."""
 
     def budget(_args: Mapping[str, Any]) -> ToolBudget:
-        return ToolBudget.of(4 * calibration.param("rsp_timeout_s") + calibration.param("halt_budget_s"))
+        return ToolBudget.of(4 * calibration.param("rsp_timeout_s") + calibration.param("halt_budget_s") + BOOT_READ_S)
 
     async def guarded(call: Awaitable[ToolResult]) -> ToolResult:
         try:

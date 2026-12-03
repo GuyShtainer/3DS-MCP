@@ -31,20 +31,22 @@ def stop_threads(pc: int) -> tuple[object, list[dict[str, object]]]:
 
 def test_hook_names_the_function_and_line() -> None:
     hook = provider(symbols())("0MCPTEST")
+    assert hook(*stop_threads(TEXT_ADDR)) == []  # the first call starts the load (lazy hook)
     assert hook.loaded.done.wait(10)  # type: ignore[union-attr]
     lines = hook(*stop_threads(TEXT_ADDR + 0x48))
     assert lines and "kit_crash_here+0x8" in lines[0] and "kitmain.c:42" in lines[0]
 
 
-def test_no_symbols_or_no_build_id_gives_no_hook() -> None:
-    assert provider(None)("0MCPTEST") is None
-    assert provider(symbols(build_id=None))("0MCPTEST") is None
+def test_no_manifest_gives_no_hook_and_no_symbols_or_build_id_gives_no_frames() -> None:
+    assert provider(None)("0MCPTEST")(*stop_threads(TEXT_ADDR)) == []  # lazy hook: asked at each call, nothing to load
+    assert provider(symbols(build_id=None))("0MCPTEST")(*stop_threads(TEXT_ADDR)) == []
     assert make_symbolize_provider(lambda name: (_ for _ in ()).throw(ValueError("no manifest")), lambda t: None)("x") is None
 
 
 def test_a_bad_elf_or_a_wrong_build_id_means_no_frames_never_a_raise() -> None:
     for sym in (symbols(b"not an elf"), symbols(build_id="another-build")):
         hook = provider(sym)("0MCPTEST")
+        hook(*stop_threads(TEXT_ADDR))
         assert hook.loaded.done.wait(10) and hook(*stop_threads(TEXT_ADDR)) == []  # type: ignore[union-attr]
         assert hook.loaded.error  # type: ignore[union-attr]
 

@@ -250,8 +250,10 @@ class GdbClient:
         on_boot: BootHook | None = None,
         hello_seen: HelloSeen | None = None,
         on_processes: ProcessesHook | None = None,
+        boot_get: Callable[[str], Awaitable[bytes]] | None = None,
     ) -> None:
         self._host = host
+        self._boot_get = boot_get  # reads an app's own boot file (the wiring passes the link read; None = the vFile ``files.get``)
         self._hello_seen = hello_seen  # wired by the main loop from appprobe (gdb/ imports nothing from appprobe/)
         self._on_processes = on_processes  # same: ``ProbeService.note_processes`` drops hush entries of pids that are gone
         self._on_event = on_event
@@ -503,9 +505,17 @@ class GdbClient:
         in_probe = _in_probe_tree(path)
         if in_probe:  # path-based, whatever the flags (review M2): a boot file the app owns keeps Phase 1's rules
             await self._require_hello(manifest, _locked=_locked)
+        from threeds_mcp.files.service import FilesFailed  # noqa: PLC0415 - files/ imports gdb/, so not at module level
+
         try:
-            raw = await (self._files.get_probe_answer(path, proc8=manifest.process_name[:8]) if in_probe else self._files.get(path))  # type: ignore[attr-defined]
+            if in_probe:
+                raw = await self._files.get_probe_answer(path, proc8=manifest.process_name[:8])  # type: ignore[attr-defined]
+            else:
+                raw = await (self._boot_get or self._files.get)(path)
             text = raw.decode(errors="replace")
+        except FilesFailed as exc:  # a transport error: say what it was (it used to escape as "internal: FilesFailed")
+            LOG.warning("reading %s failed: %s", path, exc.text)
+            raise GdbError(f"cannot read {path}: {exc.text}", Reason.GDB_UNAVAILABLE) from exc
         except (OSError, KeyError, ValueError) as exc:
             raise Refused(Reason.BAD_ARGUMENT, f"cannot read {path}: {type(exc).__name__}") from exc
         if "\n" not in text:

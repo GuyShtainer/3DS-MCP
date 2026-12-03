@@ -41,23 +41,35 @@ class _Loaded:
 
 
 def make_symbolize_provider(resolve: Callable[[str], Any], crash_symbols: Callable[[str], Any], cache_dir: Path | None = None) -> Callable[[str], Hook | None]:
-    """``resolve(name)`` is ``GdbClient.resolve_target`` (a manifest with ``title_id``); ``crash_symbols`` is ``ManifestRegistry.crash_symbols``."""
+    """``resolve(name)`` is ``GdbClient.resolve_target`` (a manifest with ``title_id``); ``crash_symbols`` is ``ManifestRegistry.crash_symbols``.
+    The hook is lazy (bug 3): it asks ``crash_symbols`` (in memory, no I/O) at every call, so a build id learnt after the attach
+    (a boot read) starts the load then; a changed build id starts a new one. Until the load is done it answers no frames."""
 
     def provider(name: str) -> Hook | None:
         try:
-            symbols = crash_symbols(resolve(name).title_id)
+            title_id = resolve(name).title_id
         except Exception:  # noqa: BLE001 - a name with no manifest has no symbols
             return None
-        if symbols is None or symbols.expected_build_id is None:
-            return None  # the manifest's build id is not known yet (no boot.txt was read): never trust an ELF of unknown age
-        loaded = _Loaded(symbols, cache_dir)
+        lock = threading.Lock()
+        current: list[Any] = [None, None]  # [build id, _Loaded]
 
         def hook(stop: Any, threads: list[dict[str, Any]]) -> list[str]:
+            try:
+                symbols = crash_symbols(title_id)
+            except Exception:  # noqa: BLE001
+                return []
+            build_id = None if symbols is None else symbols.expected_build_id
+            if build_id is None:
+                return []  # the build id is not known yet (no boot.txt was read): never trust an ELF of unknown age
+            with lock:
+                if current[0] != build_id:
+                    current[0], current[1] = build_id, _Loaded(symbols, cache_dir)
+                    hook.loaded = current[1]  # type: ignore[attr-defined] - a test waits on loaded.done
+                loaded = current[1]
             if not loaded.done.is_set() or loaded.hook is None:
                 return []
             return loaded.hook(stop, threads)
 
-        hook.loaded = loaded  # type: ignore[attr-defined] - a test waits on loaded.done
         return hook
 
     return provider
