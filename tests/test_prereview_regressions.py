@@ -8,6 +8,9 @@ import socket
 import subprocess
 import sys
 import threading
+import fcntl
+import struct
+import termios
 import time
 from pathlib import Path
 
@@ -437,6 +440,7 @@ class PtyGuard:
 
     def __init__(self, receiver, isolated_env, drain=True):
         self.master, slave = os.openpty()
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))  # a window with a size
         env = dict(os.environ, THREEDS_MCP_IR_PORT=str(receiver.port), PYTHONPATH=str(REPO))
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "threeds_mcp", "--host", "127.0.0.1", "guard", "--phase0"],
@@ -444,13 +448,20 @@ class PtyGuard:
         )  # fmt: skip
         os.close(slave)
         self.sock_path = Path(os.environ["THREEDS_MCP_GUARD_SOCK"])
+        self._draining = threading.Event()
         if drain:
-            threading.Thread(target=self._drain, daemon=True).start()
+            self._draining.set()
+        threading.Thread(target=self._drain, daemon=True).start()
         assert wait_until(self.sock_path.exists, 10.0), "guard did not start"
         time.sleep(0.2)
 
     def _drain(self):
         while True:
+            if not self._draining.is_set():
+                time.sleep(0.02)  # an undrained terminal: nobody reads the window
+                if self.proc.poll() is not None:
+                    return
+                continue
             try:
                 if not os.read(self.master, 65536):
                     return
@@ -463,8 +474,14 @@ class PtyGuard:
             time.sleep(0.05)
 
     def grant(self, minutes="5"):
-        self.type("g" + minutes + "\r")
+        was = self._draining.is_set()
+        self._draining.set()  # a prompt is answerable only once it was drawn: someone must read the window
+        self.type("g" + minutes)
+        time.sleep(0.6)  # the number must be drawn and on screen 300 ms before Enter counts
+        self.type("\r")
         assert wait_until(lambda: (guardclient.status().get("lease_s") or 0) > 0, 3.0)
+        if not was:
+            self._draining.clear()  # now the terminal stops being read
 
     def close(self):
         if self.proc.poll() is None:

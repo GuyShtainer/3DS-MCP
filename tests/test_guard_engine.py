@@ -28,6 +28,16 @@ class FakeClock:
         self.now += seconds
 
 
+def type_keys(handler, keys: str) -> None:
+    """Type keys at a KeyHandler as a user who saw each prompt for over 300 ms before pressing Enter."""
+    for key in keys:
+        if key in "\r\n" and handler.prompting:
+            ask = handler.asked()
+            if ask is not None:
+                ask.drawn_at = handler._clock() - 1.0  # drawn a second ago
+        handler.handle(key)
+
+
 class Rig:
     """An engine whose sends are recorded with the clock time of each."""
 
@@ -188,8 +198,7 @@ def test_g_prompts_and_grants_only_inside_the_range(rig):
     for keys, minutes in (("g15\r", 15), ("g0\r", None), ("g121\r", None), ("g\r", None),
                           ("g9\x7f\x7f2\n", 2), ("g5\x1b", None)):  # fmt: skip
         rig.engine.end_lease()
-        for key in keys:
-            handler.handle(key)
+        type_keys(handler, keys)
         remaining = rig.engine.lease_remaining()
         assert (remaining is None) if minutes is None else abs(remaining - minutes * 60) < 1, keys
     handler.handle("x")  # nothing else grants

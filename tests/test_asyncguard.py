@@ -6,6 +6,7 @@ import os
 import anyio
 import pytest
 
+from tests.test_guard_engine import type_keys
 from tests.test_guard_server import LiveGuard
 from threeds_mcp.config import guard_socket_path
 from threeds_mcp.guard import KeyHandler, format_screen
@@ -94,8 +95,7 @@ async def test_hello_bind_play_confirm_latch_against_the_real_guard(udp_receiver
         assert await guard.hello(pid=os.getpid(), name="3ds-mcp serve", code="KQZT") is True
         assert (await guard.status()).bound is False  # said hello, but the user has not bound it
         handler = KeyHandler(live.engine)
-        for key in "g5\r":  # the grant prompt names the client and binds it
-            handler.handle(key)
+        type_keys(handler, "g5\r")  # the grant prompt names the client and binds it
         status = await guard.status()
         assert status.bound and status.protocol == 2 and status.lease_s and status.lease_s > 0
         outcome = await guard.play(PRESS)

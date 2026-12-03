@@ -813,7 +813,7 @@ class KeyHandler:
         self.prompt_text = ""
         self.message = ""
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
-        self._key_ask: KeyAsk | None = None  # the open bind or clear prompt's drawn mark
+        self._key_ask: KeyAsk | None = None  # the open key prompt's drawn mark (a grant's is renewed by every digit)
         self._target: Client | None = None  # the client a grant or bind prompt names
         self.fit_check: Callable[[], bool] | None = None  # set by the window painter: does the prompt fit now
 
@@ -823,7 +823,7 @@ class KeyHandler:
         return None if self.prompting else self.engine.active_confirm()
 
     def asked(self) -> ConfirmRequest | KeyAsk | None:
-        """Return what the window asks a y of now: the asked confirm, or the open bind/clear prompt."""
+        """Return what the window asks a y of now: the asked confirm, or the open key prompt."""
         return self._key_ask if self.prompting else self.engine.active_confirm()
 
     def mark_drawn(self, request: ConfirmRequest | KeyAsk | None = None) -> None:
@@ -907,7 +907,7 @@ class KeyHandler:
         self.prompting = True
         self.mode = mode
         self.prompt_text = ""
-        self._key_ask = KeyAsk() if mode in ("bind", "clear") else None
+        self._key_ask = KeyAsk()
 
     def _close_prompt(self) -> None:
         self.prompting = False
@@ -942,12 +942,16 @@ class KeyHandler:
     def _grant_key(self, key: str) -> None:
         if key.isdigit() and len(self.prompt_text) < 3:
             self.prompt_text += key
+            self._key_ask = KeyAsk()  # a number not yet drawn cannot be granted
         elif key in ("\x7f", "\b"):
             self.prompt_text = self.prompt_text[:-1]
+            self._key_ask = KeyAsk()
         elif key == "\x1b":
             self.message = "grant cancelled"
             self._close_prompt()
         elif key in ("\r", "\n"):
+            if not self._may_answer(self._key_ask):
+                return
             target, text = self._target, self.prompt_text
             self._close_prompt()
             try:
@@ -1698,6 +1702,7 @@ class ScreenPainter:
         if asked is not None and not fits:
             asked.drawn_at = None
         if not self._out.flush():
+            self._unfit_in_flight(size)  # a pass at another size while it drains: that frame is never marked
             return
         now = self._clock()
         self._promote_in_flight(size, now)
@@ -1710,6 +1715,12 @@ class ScreenPainter:
                 self._handler.mark_drawn(asked)
         elif self._out.pending:
             self._in_flight = (frame, size, asked, fits)
+
+    def _unfit_in_flight(self, size: tuple[int, int]) -> None:
+        """The window size differs from the one the draining frame was composed for: it must never be marked."""
+        if self._in_flight is not None and self._in_flight[1] != size:
+            frame, frame_size, asked, _ = self._in_flight
+            self._in_flight = (frame, frame_size, asked, False)
 
     def _fits_now(self) -> bool:
         """Return whether the asked prompt fits the window as it is now (read for every answering key)."""

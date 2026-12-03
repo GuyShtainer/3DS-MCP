@@ -413,3 +413,68 @@ def test_R1_the_grant_prompt_is_whole_or_too_small_never_clipped(size):
             assert "".join(part.split()) in squeezed
     else:
         assert guard_module.TOO_SMALL_LINE.split()[0] in text
+
+
+def test_R2_a_frame_drained_across_a_resize_away_and_back_is_never_marked(monkeypatch):
+    rig, request = confirm_rig(HUGE_Q)
+    handler = KeyHandler(rig.engine)
+    out, fake = make_out(monkeypatch, chunk=10**6, budget=1024)
+    size = [(120, 40)]
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: size[0], clock=rig.clock)
+    paint()  # written at 120x40, the tail waits
+    assert out.pending and request.drawn_at is None
+    size[0] = (40, 10)
+    rig.clock.advance(0.25)
+    paint()  # still blocked at the other size
+    size[0] = (120, 40)
+    rig.clock.advance(0.25)
+    fake.budget = len(out._pending)  # exactly the old tail: it drains, nothing is left for a new frame
+    paint()
+    assert request.drawn_at is None  # the old frame is never marked
+    fake.budget = 10**6
+    rig.clock.advance(0.25)
+    paint()  # the next whole frame marks
+    assert request.drawn_at is not None
+
+
+def grant_rig(monkeypatch, size=(120, 40)):
+    rig = Rig()
+    rig.engine.register_hello(4711, "srv", "AAAA")
+    handler = KeyHandler(rig.engine)
+    out, _ = make_out(monkeypatch, chunk=10**6, budget=10**9)
+    paint = ScreenPainter(out, rig.engine, handler, size=lambda: size, clock=rig.clock)
+    return rig, handler, paint
+
+
+def test_m1_grant_enter_is_refused_until_drawn_and_300_ms_then_grants(monkeypatch):
+    rig, handler, paint = grant_rig(monkeypatch)
+    handler.handle("g")
+    handler.handle("5")
+    handler.handle("\r")  # nothing drawn yet
+    assert rig.engine.lease_remaining() is None and handler.discarded == 1 and handler.prompting
+    paint()
+    handler.handle("\r")  # drawn, but inside the 300 ms
+    assert rig.engine.lease_remaining() is None and handler.discarded == 2
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("\r")
+    assert rig.engine.lease_remaining() is not None and not handler.prompting
+
+
+def test_m1_a_digit_typed_after_the_mark_needs_a_new_mark(monkeypatch):
+    rig, handler, paint = grant_rig(monkeypatch)
+    handler.handle("g")
+    handler.handle("5")
+    paint()
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("0")  # "50" is not on screen yet
+    handler.handle("\r")
+    assert rig.engine.lease_remaining() is None and handler.prompting
+    paint()
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("\x7f")  # Backspace renews it too
+    handler.handle("\r")
+    assert rig.engine.lease_remaining() is None
+    paint()
+    rig.clock.advance(PROMPT_GRACE_S + 0.01)
+    handler.handle("\r")
+    assert abs(rig.engine.lease_remaining() - 300) < 1

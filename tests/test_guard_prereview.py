@@ -14,7 +14,7 @@ import time
 import pytest
 
 from tests.test_guard_binding import A, grant_and_bind, hello
-from tests.test_guard_engine import Rig, leased
+from tests.test_guard_engine import Rig, leased, type_keys
 from tests.test_guard_server import LiveGuard, wait_until
 from threeds_mcp import guard as guard_module
 from threeds_mcp.config import guard_socket_path, state_dir
@@ -101,8 +101,7 @@ def test_FINDING_P3_binding_does_not_outlive_the_bound_process(udp_receiver):
             parent, child = int(parent), int(child)
             assert wait_until(lambda: live.engine.latest_hello() is not None)
             handler = KeyHandler(live.engine)
-            for key in "g5\r":
-                handler.handle(key)
+            type_keys(handler, "g5\r")
             assert live.engine.is_bound_pid(parent)
             assert live.engine.check_play_caller(parent, token) == ""
             proc.stdin.write("\n")
@@ -198,7 +197,7 @@ def test_FINDING_P7_a_grant_naming_a_client_that_vanished_while_typing_is_not_gr
     handler.handle("g")  # names `new`
     handler.handle("5")
     rig.engine.drop_client(new)  # it exits while Guy types
-    handler.handle("\r")
+    type_keys(handler, "\r")
     assert rig.engine.lease_remaining() is None, "the lease went to the still-bound OLD client"
 
 
