@@ -38,7 +38,7 @@ static IniOutcome load(const char *text, McpIni *c)
 static int is_deny(const McpIni *c)
 {
     return c->enabled == 0 && c->allow_write == 0 && c->allow_install == 0 && c->allow_delete == INI_DELETE_OFF &&
-           c->protect_count == 0;
+           c->allow_launch == INI_DELETE_OFF && c->protect_count == 0;
 }
 
 static const char k_full[] =
@@ -61,6 +61,9 @@ static void outcomes(void)
                c.stream_quality == 3 && c.stream_fps == 30 && c.sys_floor_kb == 2048 && c.held_cap_kb == 960,
            "whole: every key read");
     expect(d.held_cap_kb == 0, "M2-1: the default held cap is 0 (none)");
+    expect(d.allow_launch == INI_DELETE_ANY, "LF-2 G2: the default allow_launch is any");
+    expect(load("allow_launch = own\nend = 1\n", &c) == INI_WHOLE && c.allow_launch == INI_DELETE_OWN, "allow_launch = own is read");
+    expect(load("allow_launch = off\nend = 1\n", &c) == INI_WHOLE && c.allow_launch == INI_DELETE_OFF, "allow_launch = off is read");
     expect(load("held_cap_kb = 0\nend = 1\n", &c) == INI_WHOLE && c.held_cap_kb == 0, "held_cap_kb = 0 is no cap");
     expect(load("held_cap_kb = 65536\nend = 1\n", &c) == INI_WHOLE && c.held_cap_kb == 65536u, "held_cap_kb at its top");
     expect(load("end = 1\n", &c) == INI_WHOLE && memcmp(&c, &d, sizeof c) == 0, "whole, no keys: the defaults");
@@ -101,6 +104,7 @@ static void refusals(void)
     damaged("port 11 digits", "port = 00000004960\nend = 1\n");
     damaged("allow_delete = Own", "allow_delete = Own\nend = 1\n");
     damaged("allow_delete = all", "allow_delete = all\nend = 1\n");
+    damaged("LF-2 G2: allow_launch = all (a damaged file reads off, not any)", "allow_launch = all\nend = 1\n");
     damaged("quality 4", "stream_quality = 4\nend = 1\n");
     damaged("fps 0", "stream_fps = 0\nend = 1\n");
     damaged("fps 61", "stream_fps = 61\nend = 1\n");

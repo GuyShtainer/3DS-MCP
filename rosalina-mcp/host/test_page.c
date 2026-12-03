@@ -153,6 +153,13 @@ static void page_lines(void)
     ini_defaults(&ini);
     n = page_line_allowed(&ini, b, sizeof b);
     line_is(b, n, "Allowed:    files, install, delete own", "allowed: default");
+    ini.allow_launch = INI_DELETE_OWN;
+    n = page_line_allowed(&ini, b, sizeof b);
+    line_is(b, n, "Allowed:    files, install, delete own, launch own", "LF-2 G2: launch own is named (any is the unsaid default)");
+    ini.allow_launch = INI_DELETE_OFF;
+    n = page_line_allowed(&ini, b, sizeof b);
+    line_is(b, n, "Allowed:    files, install, delete own, launch off", "LF-2 G2: launch off is named");
+    ini.allow_launch = INI_DELETE_ANY;
     ini.allow_install = 0;
     n = page_line_allowed(&ini, b, sizeof b);
     line_is(b, n, "Allowed:    files, delete own", "allowed: custom is spelled out");
