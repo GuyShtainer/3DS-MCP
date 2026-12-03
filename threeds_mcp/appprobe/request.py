@@ -21,10 +21,11 @@ RSP_MAGIC = b"MCPR"
 CMD_HELLO, CMD_STATE, CMD_FRAME, CMD_HUSH, CMD_RESET, CMD_IDLE = range(6)  # idle: ABI 1.1 only
 CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD = range(6, 10)  # ABI 1.2 only (K9b)
 CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, CMD_HASH_SCREENS = range(10, 13)  # ABI 1.3 only (K9c)
+CMD_SOUND = 13  # ABI 1.4 only (mcp-336): the sound tap
 CMD_NAMES = {0: "hello", 1: "state", 2: "frame", 3: "hush", 4: "reset", 5: "idle", 6: "override", 7: "override_clear",
-             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens"}
+             8: "script", 9: "record", 10: "dump_frames", 11: "dump_touches", 12: "hash_screens", 13: "sound"}
 MIN_MINOR = {CMD_IDLE: 1, CMD_OVERRIDE: 2, CMD_OVERRIDE_CLEAR: 2, CMD_SCRIPT: 2, CMD_RECORD: 2,
-             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3}  # the ABI minor a command needs
+             CMD_DUMP_FRAMES: 3, CMD_DUMP_TOUCHES: 3, CMD_HASH_SCREENS: 3, CMD_SOUND: 4}  # the ABI minor a command needs
 FIELD_OFF, FIELD_BYTES = 0x18, 28  # cmd 6's field block: bytes 0x18-0x33 (0x34-0x3B stay zero)
 RING_MAX_LAST = 4096  # the wire's bound on ``arg`` of cmd 10 and 11
 SCRIPT_MAX_FRAMES, RECORD_MAX_FRAMES = 36000, 36000  # the wire's bound on ``arg`` of cmd 8 and 9
@@ -33,6 +34,18 @@ RESULT_OK, RESULT_NO_FRAME, RESULT_NO_EYE, RESULT_TOO_BIG, RESULT_BAD_SCREEN, RE
 RESULT_NAMES = {0: "OK", 1: "NO_FRAME", 2: "NO_EYE", 3: "TOO_BIG", 4: "BAD_SCREEN", 5: "HUSH_SET"}
 
 HUSH_MIN_S, HUSH_MAX_S = 1, 600
+SOUND_MAX_S = 600
+SOUND_MODES = {"mono": 0, "stereo": 1, "full": 2}
+
+
+def pack_sound_arg(seconds: int, mode: str | int = "mono") -> int:
+    """The ``arg`` of cmd 13 (plan 3.4): bits 0-15 the seconds (0 stops, else 1..600), bits 16-17 the mode."""
+    code = SOUND_MODES.get(mode) if isinstance(mode, str) else mode
+    if isinstance(code, bool) or code not in (0, 1, 2):
+        raise ValueError("sound mode is mono, stereo or full")
+    if isinstance(seconds, bool) or not isinstance(seconds, int) or not 0 <= seconds <= SOUND_MAX_S:
+        raise ValueError("sound seconds is 0 (stop) or 1..600")
+    return (code << 16) | seconds
 
 # The result codes a good answer may carry, per command (4.8). Anything else is a bad answer.
 ALLOWED_RESULTS = {
@@ -49,6 +62,7 @@ ALLOWED_RESULTS = {
     CMD_DUMP_FRAMES: frozenset({RESULT_OK}),
     CMD_DUMP_TOUCHES: frozenset({RESULT_OK}),
     CMD_HASH_SCREENS: frozenset({RESULT_OK}),
+    CMD_SOUND: frozenset({RESULT_OK}),
 }
 
 
@@ -98,8 +112,11 @@ def validate_request(r: Request) -> None:
     elif r.cmd == CMD_HASH_SCREENS:
         if r.arg not in (0, 1):
             raise ValueError("hash_screens arg is 0 (off) or 1 (on)")
+    elif r.cmd == CMD_SOUND:
+        if r.arg & 0xFFFC0000 or (r.arg >> 16) == 3 or (r.arg & 0xFFFF) > SOUND_MAX_S:
+            raise ValueError("sound arg is seconds 0..600 in bits 0-15 and a mode 0..2 in bits 16-17")
     elif r.arg:
-        raise ValueError("arg is 0 except for hush, idle, script, record, dump and hash_screens")
+        raise ValueError("arg is 0 except for hush, idle, script, record, dump, hash_screens and sound")
     if r.cmd == CMD_OVERRIDE:
         if len(r.fields) != FIELD_BYTES:
             raise ValueError(f"override carries {FIELD_BYTES} field bytes")

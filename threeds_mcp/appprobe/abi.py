@@ -310,10 +310,19 @@ class Counters:
     ovr_script_played: int | None = None
     ovr_rec_want: int | None = None
     ovr_rec_n: int | None = None
+    # ABI 1.4 (mcp-336): the sound tap's counters (group bit 9). ``None`` when the group bit is clear or the minor is under 4.
+    snd_state: int | None = None  # bit 0 compiled, 1 sound seen, 2 capture running
+    snd_chunks_written: int | None = None
+    snd_chunks_dropped: int | None = None
+    snd_ring_overruns: int | None = None
+    snd_stops: int | None = None
+    snd_seq_next: int | None = None
+    snd_frames: int | None = None
 
 
 V2_IDLE, V2_MEMORY, V2_SOUND, V2_GPU, V2_CLOCK, V2_STEPS, V2_SELFTEST = (1 << i for i in range(7))
 V2_OVERRIDE = 1 << 7  # ABI 1.2
+V2_SNDTAP = 1 << 9  # ABI 1.4 (bit 8 is not ours here)
 _V2_OFF = 0x440
 
 # group -> (field names, struct format at an offset); one table drives decode and encode
@@ -333,9 +342,13 @@ _V2_FIELDS = (
     (V2_SELFTEST, (("selftest", 0x4D0, "<32B", True),)),
     (V2_OVERRIDE, (("ovr_mask", 0x4F8, "<I", False), ("ovr_state", 0x4FC, "<I", False), ("ovr_script_frames", 0x500, "<I", False),
                    ("ovr_script_played", 0x504, "<I", False), ("ovr_rec_want", 0x508, "<I", False), ("ovr_rec_n", 0x50C, "<I", False))),
+    (V2_SNDTAP, (("snd_state", 0x548, "<I", False), ("snd_chunks_written", 0x54C, "<I", False), ("snd_chunks_dropped", 0x550, "<I", False),
+                 ("snd_ring_overruns", 0x554, "<I", False), ("snd_stops", 0x558, "<I", False), ("snd_seq_next", 0x55C, "<I", False),
+                 ("snd_frames", 0x560, "<Q", False))),
 )  # fmt: skip
 
 
+_MINOR4_FIELDS = frozenset({"snd_state", "snd_chunks_written", "snd_chunks_dropped", "snd_ring_overruns", "snd_stops", "snd_seq_next", "snd_frames"})
 _MINOR2_FIELDS = frozenset({"idle_until_ticks", "ovr_mask", "ovr_state", "ovr_script_frames", "ovr_script_played", "ovr_rec_want", "ovr_rec_n"})
 MAX_COUNTERS = 32
 MAX_SPANS = 8
@@ -373,6 +386,8 @@ def parse_counters(data: bytes, minor: int = 0) -> Counters:
             for name, off, fmt, many in fields:
                 if name in _MINOR2_FIELDS and minor < 2:
                     continue  # the bytes are reserved zero in a minor-1 mailbox: absent, not "0 = still counting"
+                if name in _MINOR4_FIELDS and minor < 4:
+                    continue  # a minor-3 mailbox: those bytes are reserved
                 vals = struct.unpack_from(fmt, data, off)
                 v2[name] = tuple(vals) if many else vals[0]
         if present & V2_STEPS:
