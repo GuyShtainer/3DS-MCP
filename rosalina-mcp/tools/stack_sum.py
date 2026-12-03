@@ -22,12 +22,14 @@ and ALLOW_EXTERNAL on an LTO node's base name only when that base is unique in t
 files or any `ltrans1`..`ltransN` (the link must use `-flto-partition=one`), on an LTO node with no frame that is not
 an alias, and on a dynamic frame, as for any node.
 
-Entries file: one line per thread, `entry_function stack_bytes [debug [optional | MCP_SWITCH]]` or `entry_function stack_bytes optional`
+Entries file: one line per thread, `entry_function stack_bytes [debug [optional | MCP_SWITCH]]`, `entry_function stack_bytes optional` or `entry_function stack_bytes MCP_SWITCH`
 (every mode, skipped when its function is not built: a thread of a switch the release build may or may not hold); `#` starts a comment.
 A line with `debug` is checked only with `--mode debug`. `debug optional` is skipped when its function is not built.
 `debug MCP_SWITCH` (SZ-1) belongs to one build switch of a debug set: with `--switches` it is required when the set
 holds the switch, skipped when the function is absent and the set lacks it, and an error when the function is built
 although the set lacks the switch. Without `--switches` every such line is required.
+`entry_function stack_bytes MCP_SWITCH` (LF-6b) is the same tie in every mode: a release build that holds the switch (release +
+MCP_LAUNCH) must carry and check the function too, a build without the switch must not carry it.
 
 Usage: stack_sum.py --ci-dir DIR --entries FILE [--mode release|debug] [--switches "MCP_A MCP_B"] [--percent 60]
 Pure Python, standard library only (the build host runs it under Python 3.10).
@@ -353,14 +355,20 @@ def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
     """Entries to check in `mode`: lines `name bytes [debug]`; `debug` lines are skipped in release mode."""
     entries: list[tuple[str, int]] = []
     REQUIRES.clear()
+    OPTIONAL.clear()
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.split("#", 1)[0].split()
         if not line:
             continue
         is_switch = len(line) == 4 and re.fullmatch(r"MCP_[A-Z0-9_]+", line[3]) is not None
         both_optional = len(line) == 3 and line[2] == "optional"  # LF-2B: checked in every mode, skipped when not built
-        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug" and not both_optional) or (len(line) == 4 and line[3] != "optional" and not is_switch):
+        tied_all = len(line) == 3 and re.fullmatch(r"MCP_[A-Z0-9_]+", line[2]) is not None
+        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug" and not both_optional and not tied_all) or (len(line) == 4 and line[3] != "optional" and not is_switch):
             raise StackError(f"{path}:{number}: expected 'name bytes [debug [optional | MCP_SWITCH] | optional]'")
+        if tied_all:  # LF-6b: tied to a switch, checked in every mode
+            REQUIRES[line[0]] = line[2]
+            entries.append((line[0], int(line[1], 0)))
+            continue
         if both_optional:
             OPTIONAL.add(line[0])
             entries.append((line[0], int(line[1], 0)))

@@ -9,9 +9,10 @@ McpWork_ThreadMain         0x4000
 McpNet_ThreadMain          0x4000
 McpEnc_ThreadMain          0x4000
 # LF-2B F7: the disarm of an armed launch context runs as a TaskRunner task, on that thread's 0x1000 stack (mcp_app.c, behind
-# MCP_LAUNCH; reached through an indirect call, so no other entry covers it). `optional` = checked in every mode, skipped when
-# the build has no MCP_LAUNCH.
-disarm_task                0x1000  optional
+# MCP_LAUNCH; reached through an indirect call, so no other entry covers it). LF-6b (review minor 8): tied to MCP_LAUNCH, in every
+# mode: required when the build's switches hold MCP_LAUNCH (debug launch, release + MCP_LAUNCH), an error when the function is built
+# without the switch, skipped when both are absent. A plain `optional` skipped it silently when its node was missing.
+disarm_task                0x1000  MCP_LAUNCH
 # Probe threads (mcp_probe.c): the probe thread, the 4961 server, and the sub-threads of services/threads.
 # `optional` = a probe behind its own MCP_PROBE_* switch (default off): skipped when its function is not built.
 # `debug MCP_X` (SZ-1) = tied to one switch of the debug set: required when build.sh's set holds MCP_X, an error when the

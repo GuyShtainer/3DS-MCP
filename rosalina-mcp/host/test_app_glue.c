@@ -62,7 +62,28 @@ Result svcCloseHandle(Handle h)
     }
     return 0;
 }
-void svcSleepThread(s64 ns) { g_now += (uint32_t)(ns / 1000000ll); }
+/* LF-6b: with g_defer set the TaskRunner queues its tasks instead of running them (a busy Rosalina task); g_sleep_run runs the
+ * oldest queued one at the next sleep, as a late task would run in the middle of a later wait. */
+static void (*g_dq_task[4])(void *);
+static void *g_dq_arg[4];
+static unsigned g_dq_n, g_dq_head;
+static int g_defer, g_sleep_run;
+static void dq_run_one(void)
+{
+    if (g_dq_head < g_dq_n) {
+        void (*t)(void *) = g_dq_task[g_dq_head];
+        void *a = g_dq_arg[g_dq_head++];
+        t(a);
+    }
+}
+void svcSleepThread(s64 ns)
+{
+    g_now += (uint32_t)(ns / 1000000ll);
+    if (g_sleep_run) {
+        g_sleep_run--;
+        dq_run_one();
+    }
+}
 void srvSetBlockingPolicy(bool b) { (void)b; }
 Result srvGetServiceHandle(Handle *h, const char *n) { (void)n; *h = 0x77; return 0; }
 Result PMAPP_TerminateTitle(u64 t, s64 to) { (void)t; (void)to; g_pm_term_calls++; return 0; }
@@ -79,7 +100,16 @@ Result PMDBG_RunQueuedProcess(Handle *h)
     *h = 0;
     return (Result)NOTHING;
 }
-void TaskRunner_RunTask(void (*task)(void *), void *arg, size_t n) { (void)n; task(arg); }
+void TaskRunner_RunTask(void (*task)(void *), void *arg, size_t n)
+{
+    (void)n;
+    if (g_defer && g_dq_n < 4u) {
+        g_dq_task[g_dq_n] = task;
+        g_dq_arg[g_dq_n++] = arg;
+        return;
+    }
+    task(arg);
+}
 void GDB_LockAllContexts(GDBServer *s) { (void)s; g_lock++; }
 void GDB_UnlockAllContexts(GDBServer *s) { (void)s; g_lock--; }
 GDBContext *GDB_SelectAvailableContext(GDBServer *s, u16 minp, u16 maxp)
@@ -316,8 +346,40 @@ static void t_f5(void)
     expect(g_rq_calls == 1u && g_queued == 1 && !g_late, "F5: skipped while a context is armed");
 }
 
+/* LF-6b (review minor 7): a disarm whose task does not end within 2 s answers PLAT_E_BUSY, and a late task never satisfies the
+ * next disarm (a per-call sequence number, not one shared flag). */
+static void t_disarm_timeout(void)
+{
+    uint32_t t0;
+    world();
+    expect(plat_app_arm() == PLAT_OK, "D: arm");
+    expect(plat_app_disarm() == PLAT_OK && !g_live, "D: a disarm that ends in time answers PLAT_OK");
+    expect(plat_app_disarm() == PLAT_OK, "D: nothing armed: PLAT_OK");
+    /* the task is queued behind a busy Rosalina task: the wait ends at 2 s with BUSY */
+    world();
+    expect(plat_app_arm() == PLAT_OK, "D: arm (2)");
+    g_defer = 1;
+    g_dq_n = g_dq_head = 0;
+    t0 = g_now;
+    expect(plat_app_disarm() == PLAT_E_BUSY, "D: a timed-out disarm answers PLAT_E_BUSY");
+    expect(g_now - t0 >= 2000u && g_now - t0 < 2100u, "D: the wait is 2 s");
+    expect(g_live && g_dq_n == 1u, "D: the arm stands until the late task runs");
+    /* the late task of that call must not satisfy the next disarm */
+    g_defer = 1;
+    g_sleep_run = 1; /* the first sleep of the second wait runs the OLD queued task */
+    t0 = g_now;
+    expect(plat_app_disarm() == PLAT_E_BUSY, "D: the late task of the first disarm does not satisfy the second");
+    expect(!g_live && g_dq_n == 2u, "D: the old task did its work; the second task is still queued");
+    g_defer = 0;
+    dq_run_one(); /* the second, now harmless */
+    world();
+    expect(plat_app_arm() == PLAT_OK, "D: arm (3)");
+    expect(plat_app_disarm() == PLAT_OK, "D: the next disarm is clean again");
+}
+
 int main(void)
 {
+    t_disarm_timeout();
     t_f2();
     t_f3();
     t_f4();

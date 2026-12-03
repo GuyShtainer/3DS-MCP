@@ -274,7 +274,7 @@ do_build() {
     fi
     if [ "$STOCK" = 0 ]; then
         # stack check (PLAN 12, glue rule): worst path per thread entry from the call-graph files patch P1 asks GCC for
-        mode=release; SWITCHES_ARG=""; [ "$DEBUG" = 0 ] || { mode=debug; SWITCHES_ARG=1; }
+        mode=release; SWITCHES_ARG=1; [ "$DEBUG" = 0 ] || mode=debug # LF-6b: release passes its switches too (an entry tied to MCP_LAUNCH)
         rm -rf "$OUT/ci"; mkdir -p "$OUT/ci"
         cp "$SM"/rosalina/build/*.ci "$OUT/ci/"
         # WO-2 bytes S3: the cold files are LTO-built (patch P1, COLD_OBJS); their frames are in the one ltrans .ci next to the ELF.

@@ -29,14 +29,15 @@
 #define WAIT_STEP_NS 10000000ll  /* 10 ms */
 #define CLOSE_POLL_MS 5000u
 #define TERM_TIMEOUT_NS 3000000000ll
-#define DISARM_WAIT_NS 5000000000ll
+#define DISARM_WAIT_NS 2000000000ll /* plan section 12: 2 s, then BUSY */
 
 extern GDBServer gdbServer;               /* menus/debugger.c */
 extern GDBContext *nextApplicationGdbCtx; /* menus/debugger.c; not in a header */
 
 static GDBContext *g_ctx; /* the context this module armed; valid while g_live */
 static bool g_live;       /* armed or caught by this module and not yet taken by a client, released or disarmed */
-static volatile bool g_disarm_done; /* the disarm task's end (polled: no timed-wait callee) */
+static volatile uint32_t g_disarm_seq;      /* the number of the last disarm call (worker thread only) */
+static volatile uint32_t g_disarm_done_seq; /* the number of the last disarm task that ended (polled: no timed-wait callee) */
 static volatile bool g_late;        /* a disarm found nothing queued: look once more (LF-2B F5) */
 static volatile uint32_t g_late_at; /* plat_now_ms() when to look */
 #define NOTHING_QUEUED 0xD8A05804u  /* PM: no process is queued for the debugger */
@@ -237,7 +238,7 @@ static void disarm_task(void *arg)
 {
     GDBContext *c;
     Handle h = 0;
-    (void)arg;
+    uint32_t seq = (uint32_t)(uintptr_t)arg;
     GDB_LockAllContexts(&gdbServer);
     c = (nextApplicationGdbCtx == g_ctx) ? nextApplicationGdbCtx : NULL; /* still armed, and ours */
     GDB_UnlockAllContexts(&gdbServer);
@@ -268,17 +269,20 @@ static void disarm_task(void *arg)
     }
     GDB_UnlockAllContexts(&gdbServer);
     g_live = false;
-    g_disarm_done = true;
+    g_disarm_done_seq = seq; /* a late task of an earlier, timed-out call ends with its own, older number */
 }
 
-void plat_app_disarm(void)
+int plat_app_disarm(void)
 {
+    uint32_t seq;
+    s64 left;
     if (!g_live)
-        return;
-    g_disarm_done = false;
-    TaskRunner_RunTask(disarm_task, NULL, 0);
-    for (s64 left = DISARM_WAIT_NS; !g_disarm_done && left > 0; left -= WAIT_STEP_NS)
+        return PLAT_OK;
+    seq = ++g_disarm_seq;
+    TaskRunner_RunTask(disarm_task, (void *)(uintptr_t)seq, 0);
+    for (left = DISARM_WAIT_NS; (int32_t)(g_disarm_done_seq - seq) < 0 && left > 0; left -= WAIT_STEP_NS)
         svcSleepThread(WAIT_STEP_NS);
+    return ((int32_t)(g_disarm_done_seq - seq) >= 0) ? PLAT_OK : PLAT_E_BUSY; /* BUSY: the task has not ended, the arm may still stand */
 }
 
 /* LF-2B F5: about 1 s after a disarm whose RunQueuedProcess found nothing, one more look, so a hand launch that PM queued after it is

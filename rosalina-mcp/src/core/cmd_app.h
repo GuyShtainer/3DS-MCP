@@ -30,6 +30,7 @@
 #define APP_BUSY_NOCTX 0x4402u
 #define APP_BUSY_PORT 0x4403u
 #define APP_BUSY_JOB 0x4404u
+#define APP_BUSY_DISARM 0x4405u /* LF-6b: the disarm task did not end in 2 s; the arm may still stand (the real code is in the journal) */
 #define APP_NOT_FOUND 0x4501u
 #define APP_IO_GONE 0x4502u
 #define APP_LAUNCH_LEN 36u

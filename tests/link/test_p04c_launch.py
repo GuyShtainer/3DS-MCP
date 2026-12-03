@@ -146,3 +146,64 @@ def test_a_probe_run_file_never_holds_the_status_title(fake, tmp_path, monkeypat
     text = (tmp_path / "p04c_r0.json").read_text()
     assert TEST_APP not in text and TEST_APP.lower() not in text and str(APP_INT) not in text
     assert result["status_title"] == "[a title id]" and "[a title id]" in result["status_text"]
+
+
+# ---- LF-6b (review minor 11): the probe gaps ----
+
+def test_stop_pid_is_parsed_not_matched_as_a_substring():
+    assert p04c_launch.stop_pid("T05thread:1a;core:0;") == 0x1A
+    assert p04c_launch.stop_pid("T05thread:p1a.2b;") == 0x1A
+    assert p04c_launch.stop_pid("S05") is None and p04c_launch.stop_pid("") is None
+    # the old substring test said yes for pid 0x1a in another field; the parsed pid says no
+    assert p04c_launch.stop_pid("T05thread:2;core:1a;") != 0x1A
+
+
+def _row_with(monkeypatch, running_answers):
+    sleeps: list[float] = []
+    answers = list(running_answers)
+    probe = types.SimpleNamespace(deps=types.SimpleNamespace(clock=types.SimpleNamespace(sleep=sleeps.append)))
+    row = p04c_launch.Row(probe, None, APP_INT, 0)
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: answers.pop(0) if answers else False)
+    return row, sleeps
+
+
+def test_r1_polls_status_for_up_to_six_seconds(monkeypatch):
+    row, sleeps = _row_with(monkeypatch, [False, False, None, True])  # STATUS names the app on the 4th read: a stale byte at first
+    assert row.wait_running() is True and len(sleeps) == 3
+    row, sleeps = _row_with(monkeypatch, [])  # never named: it stops after the 6 s
+    assert row.wait_running() is False and sum(sleeps) >= 6.0
+
+
+def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monkeypatch, tmp_path):
+    closed: list[str] = []
+    attended: list[str] = []
+
+    class Rsp:
+        def cont(self):
+            pass
+
+        def close(self):
+            closed.append("closed")
+
+    monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: Rsp())
+    monkeypatch.setattr(p04c_launch.Row, "running", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "g_frame_moves", lambda self, client: False)  # no flag wins: all three tries run
+    monkeypatch.setattr(p04c_launch.Row, "close_app", lambda self, name: types.SimpleNamespace(kind=link.ResultKind.OK))
+
+    def fake_launch(self, name, **_kw):
+        return types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", detail=0, latches=False,
+                                     value=types.SimpleNamespace(caught=True, pm_flags=0))
+
+    monkeypatch.setattr(p04c_launch.Row, "launch", fake_launch)
+    deps = c.Deps(clock=types.SimpleNamespace(sleep=lambda s: None), guard=types.SimpleNamespace(),
+                  ask=lambda prompt: (attended.append(prompt) or ("y" if "[y/n]" in prompt else "")), say=lambda text: attended.append(text))
+    class NoLink:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    code = p04c_launch.main(["--row", "R4", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _probe: NoLink())
+    assert code == 0 and closed == ["closed"] * 3
+    assert any("POWER" in text and "wait_ms + 10 s" in text for text in attended)

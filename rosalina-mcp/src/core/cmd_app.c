@@ -296,6 +296,17 @@ static int fail(CmdCtx *c, CmdPend *p, uint64_t tid, unsigned code, uint32_t det
     return 0;
 }
 
+/* A failure after an arm: drop the arm, then fail. A disarm that did not end in time (PLAT_E_BUSY) replaces the code with BUSY
+ * 0x4405: the arm may still stand, so the first error is not the whole truth (LF-6b, review minor 7). */
+static int fail_disarm(CmdCtx *c, CmdPend *p, uint64_t tid, unsigned code, uint32_t detail)
+{
+    if (plat_app_disarm() != PLAT_OK) {
+        code = MCP_E_BUSY;
+        detail = APP_BUSY_DISARM;
+    }
+    return fail(c, p, tid, code, detail);
+}
+
 static uint32_t ns_detail(int rc, int32_t ns)
 {
     return (uint32_t)((ns != 0) ? ns : rc);
@@ -342,39 +353,31 @@ static int exec_launch(CmdCtx *c, CmdPend *p, const CmdApp *r)
     if (r->mode == 0u) {
         if (wline(c, p->type, p->op_id, JSTEP_LAUNCH, tid, 0u) != JOURNAL_OK) {
             if (catch_it) {
-                plat_app_disarm();
+                return fail_disarm(c, p, tid, MCP_E_JOURNAL, 0u);
             }
             return fail(c, p, tid, MCP_E_JOURNAL, 0u);
         }
         rc = plat_app_launch_ns(tid, r->media, r->ns_flags, &ns);
         if (rc != PLAT_OK) {
-            if (catch_it) {
-                plat_app_disarm(); /* every failure path drops the arm: a stale context would catch the next launch by anyone */
-            }
+            /* every failure path drops the arm: a stale context would catch the next launch by anyone */
             if (rc == PLAT_E_BUSY) {
-                return fail(c, p, tid, MCP_E_BUSY, APP_BUSY_PORT);
+                return catch_it ? fail_disarm(c, p, tid, MCP_E_BUSY, APP_BUSY_PORT) : fail(c, p, tid, MCP_E_BUSY, APP_BUSY_PORT);
             }
-            return fail(c, p, tid, MCP_E_NS, ns_detail(rc, ns));
+            return catch_it ? fail_disarm(c, p, tid, MCP_E_NS, ns_detail(rc, ns)) : fail(c, p, tid, MCP_E_NS, ns_detail(rc, ns));
         }
     }
     memset(&seen, 0, sizeof seen);
     rc = plat_app_wait(tid, catch_it, r->wait_ms, &seen);
     if (rc != PLAT_OK) {
-        if (catch_it) {
-            plat_app_disarm();
-        }
-        return fail(c, p, tid, MCP_E_IO, (uint32_t)(-rc));
+        return catch_it ? fail_disarm(c, p, tid, MCP_E_IO, (uint32_t)(-rc)) : fail(c, p, tid, MCP_E_IO, (uint32_t)(-rc));
     }
     if (seen.outcome == PLAT_APP_SEEN && catch_it && seen.title_id != tid) {
         plat_app_release(); /* another title was launched: let it run, uncaught */
-        plat_app_disarm();
-        return fail(c, p, tid, MCP_E_NO_CATCH, 3u);
+        return fail_disarm(c, p, tid, MCP_E_NO_CATCH, 3u);
     }
     if (seen.outcome != PLAT_APP_SEEN) {
-        if (catch_it) {
-            plat_app_disarm();
-        }
-        return fail(c, p, tid, MCP_E_NO_CATCH, (seen.outcome == PLAT_APP_UNCAUGHT) ? 2u : 1u);
+        unsigned nc = (seen.outcome == PLAT_APP_UNCAUGHT) ? 2u : 1u;
+        return catch_it ? fail_disarm(c, p, tid, MCP_E_NO_CATCH, nc) : fail(c, p, tid, MCP_E_NO_CATCH, nc);
     }
     out[0] = (uint8_t)(catch_it ? 1u : 0u);
     wr_u32(out + 1, seen.pid);

@@ -9,6 +9,7 @@ folder; this script never prints it.
 """
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
@@ -25,6 +26,11 @@ FLAG_TRIES = (0x4, 0x7, 0x0)             # R4: the NS launch flags, in order
 HOME_WAIT_S = 3.0
 PC_ENTRY = 0x00100000
 R15_HEX = slice(15 * 8, 16 * 8)          # the pc in a ``g`` reply: sixteen 4-byte little-endian registers, hex
+RUNNING_POLL_S = 6.0                     # R1: STATUS can be up to 5 s old (review minor 11): poll for 6 s after the hand launch
+RUNNING_STEP_S = 0.5
+STOP_RULE = ("STOP RULE (F6): if the console gives no reply within wait_ms + 10 s, or the screen stops moving, do not wait: "
+             "hold the POWER button until it is off, then tell Claude.")
+_STOP_THREAD = re.compile(r"thread:(?:p([0-9a-fA-F]+)\.[0-9a-fA-F]+|([0-9a-fA-F]+))")
 
 
 def settled_dict(result: link.Settled) -> dict:
@@ -39,6 +45,15 @@ def pc_of(reply: bytes) -> int | None:
     if len(text) < 16 * 8 or text.startswith("E"):
         return None
     return int.from_bytes(bytes.fromhex(text[R15_HEX]), "little")
+
+
+def stop_pid(reply: str) -> int | None:
+    """The pid in a stop reply's ``thread:`` field (``thread:<hex>`` or ``thread:p<pid>.<tid>``); None when there is none.
+    The field is parsed and compared as a number: a substring of the whole reply could match another field."""
+    found = _STOP_THREAD.search(reply)
+    if found is None:
+        return None
+    return int(found.group(1) or found.group(2), 16)
 
 
 class Row:
@@ -71,6 +86,16 @@ class Row:
         if status.kind is not link.ResultKind.OK or status.value.running_title is None:
             return None
         return status.value.running_title == self.title
+
+    def wait_running(self) -> bool | None:
+        """R1: poll STATUS for up to RUNNING_POLL_S until it names the title (its byte can be 5 s old). The last answer."""
+        answer: bool | None = None
+        for _ in range(int(RUNNING_POLL_S / RUNNING_STEP_S) + 1):
+            answer = self.running()
+            if answer is True:
+                return True
+            self.probe.deps.clock.sleep(RUNNING_STEP_S)
+        return answer
 
     def home_shows(self) -> bool:
         return self.probe.yes("Is the HOME menu on screen (SHOT or by eye)?")
@@ -118,7 +143,7 @@ def row_r1(r: Row) -> None:
     result = r.launch("wait_nobody", mode=1, catch=True, wait_ms=3000)
     ok = result.code == "no_catch" and result.detail == 1
     r.probe.attended("Now open the test app by hand from HOME. It must start normally (not stopped).")
-    shows = r.running()
+    shows = r.wait_running()
     r.probe.note("status_names_app", shows)
     moves = r.probe.yes("Does the app show and move (not frozen)?")
     r.probe.attended("Close the app with HOME.")
@@ -135,7 +160,8 @@ def row_r2(r: Row) -> None:
     client = r.caught_session()
     stop = client.transact("?").decode(errors="replace")
     r.probe.note("stop_reply", stop)
-    r.probe.note("pid_matches_reply", f"{result.value.pid:x}" in stop.lower())
+    r.probe.note("stop_pid_parsed", stop_pid(stop) is not None)
+    r.probe.note("pid_matches_reply", stop_pid(stop) == result.value.pid)
     client.transact("Hg0")
     pc = pc_of(client.transact("g"))
     r.probe.note("pc", None if pc is None else hex(pc))
@@ -174,6 +200,7 @@ def row_r3(r: Row) -> None:
 
 def row_r4(r: Row) -> None:
     """Mode 0, catch: the NS flags 0x4, then 0x7, then 0x0 (stop at the first that shows the app in the foreground)."""
+    r.probe.attended("R4 launches the test app by flag value. " + STOP_RULE)
     tries = []
     for flags in FLAG_TRIES:
         result = r.launch(f"try_{flags:#x}", mode=0, catch=True, wait_ms=10000, ns_flags=flags)
@@ -184,10 +211,13 @@ def row_r4(r: Row) -> None:
             raise c.StopProbe("a reply that shows a non-app launch stops the sweep: reboot the console")
         foreground = r.probe.yes(f"NS flags {flags:#x}: is the app in the FOREGROUND (SHOT or by eye)?")
         client = r.caught_session()
-        client.cont()
-        moves = r.g_frame_moves(client) if foreground else None
-        r.probe.note("pm_flags_read_back", result.value.pm_flags)
-        r.close_app("close")
+        try:
+            client.cont()
+            moves = r.g_frame_moves(client) if foreground else None
+            r.probe.note("pm_flags_read_back", result.value.pm_flags)
+            r.close_app("close")
+        finally:
+            client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
         tries.append({"flags": flags, "caught": result.value.caught, "foreground": foreground, "moves": moves})
         if foreground and result.value.caught and moves:
             r.probe.note("winning_flags", flags)
