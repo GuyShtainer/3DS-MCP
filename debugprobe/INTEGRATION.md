@@ -178,6 +178,28 @@ every touch the app saw. The probe wraps nothing new; `hidScanInput`'s wrap logs
 - The hash costs time on the app thread (the counters show the dearest frame and the mean): measure frame times with the screen
   slots off.
 
+## 5d. The sound tap (ABI 1.4)
+
+Lets the server hear what an app plays, with no module bytes: while a `sound` request (cmd 13) runs, the helper registers libctru's
+`ndspSetCapture` ring, a drain thread cuts the rate, and the probe thread writes `snd-<s>-<q>-<n>.bin` chunks into the app's probe
+folder (format and drops: `docs/rosalina-mcp/SOUND-WIFI-PLAN.md` 3.2 to 3.5; bytes: `ABI.md`). Nothing to call: it is on in any
+MCPPROBE build that links the helper's `ctr/` files and uses ndsp.
+
+- **What it costs.** Outside a capture the pointer is NULL: no copy, no cost. During one, the only work on the app's audio side is
+  libctru's own 640-byte copy per DSP frame. Memory is static `.bss` in MCPPROBE builds only: the ring 65,280 B, two chunk buffers
+  2 x 65,520 B, plus a 4 KB drain-thread stack (about 196 KB plus the stack). A release build has none of it.
+- **`MCPPROBE_SND 0`** compiles the tap out (cmd 13 then answers "unsupported"). An app that calls `ndspSetCapture` itself must build
+  with it: there is one capture pointer, and the tap would overwrite the app's.
+- **The ring is static and never freed.** libctru's ndsp thread may still hold the pointer after the helper clears it, so the ring is
+  never heap. `offset` is zeroed only while the pointer is NULL and after two DSP frames (10 ms); `mcpprobe_exit` ends a running
+  capture (the end chunk with bits 0 and 5), clears the pointer, waits 10 ms, and gives the probe thread up to 1 s to write a chunk
+  still waiting.
+- **The first 20 ms after a fresh `ndspInit`.** `ndspExit`/`ndspInit` clear the pointer. The drain thread stores it again at every
+  wake (20 ms), so at most 20 ms of sound is lost after each `ndspInit`, unless the app queues through `mcpprobe_ndsp_queue` (which stores
+  the pointer first) or calls `mcpprobe_snd_attach()` right after `ndspInit`. A release build must wrap the call in `MCPPROBE(...)`.
+- **Settings** (`mcpprobe_cfg.h`): `MCPPROBE_SND`, `MCPPROBE_SND_RING_FRAMES` (a multiple of 160), `MCPPROBE_SND_KEEP`, `MCPPROBE_SND_DRAIN_MS`.
+- **Threads.** The drain thread runs at the probe thread's priority and core; it never takes a lock and makes no FS call.
+
 ## 6. Things to know
 
 - **The probe writes only inside** `sdmc:/3ds-mcp/probe/<proc8>/` (creating `/3ds-mcp`, `/3ds-mcp/probe` and the folder
