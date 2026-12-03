@@ -218,7 +218,9 @@ async def test_flag_is_off_by_default_and_no_default_turns_it_on(isolated_env) -
     assert "gdb_launch_vrun" in FLAG_NAMES  # kept for old ledgers
 
 
-async def test_route_stays_off_with_every_other_flag_but_not_the_ledger_flag(isolated_env, tmp_path) -> None:
+async def test_the_link_route_stays_off_with_every_other_flag_and_vrun_has_its_own_flag(isolated_env, tmp_path) -> None:
+    """LF-6a: the retired vRun flag opens the vRun route (a non-application, here by the conftest rule) and nothing of the link route; the
+    link flag alone opens no vRun (tests/test_application_rules.py)."""
     from tests.catch_support import catch_client
 
     async with catch_client(tmp_path, flags=("gdb_attach", "gdb_kill", "gdb_launch_vrun")) as rig:
@@ -227,6 +229,37 @@ async def test_route_stays_off_with_every_other_flag_but_not_the_ledger_flag(iso
         c = counts()
         arming = LaunchArming(client, hooks(SimpleNamespace(), c))
         assert arming.link_route(Man()) is False
-        with pytest.raises(Refused) as err:
-            await client.launch("0MCPTEST")  # the old route needs the new flag too: the retired one opens nothing
-        assert err.value.reason is Reason.FLAG_OFF
+        await client.launch("0MCPTEST")
+        assert c["launch"] == [] and rig.g.stub.sent("vRun") != []
+
+
+async def test_uncaught_link_launch_records_an_arm_that_check_7_made_in_this_call(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-6a step 5 (review finding 6): the gate's check 7 started the debugger in this call; the uncaught launch arms nothing itself,
+    but the DISARM it owes is recorded, so the kill sends it. Without a check-7 arm nothing is recorded."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, caught=False))
+        session = SimpleNamespace(debugger_started_by_link=True)
+        await arming.launch(session, Man(), catch=False)  # type: ignore[arg-type]
+        assert c["arm"] == 0 and arming.armed == frozenset({"testapp"}) and arming.bits() == 1
+        assert await arming.owe_disarm(session, "testapp") == ""  # type: ignore[arg-type]
+        assert c["disarm"] == 1
+
+
+async def test_uncaught_link_launch_that_fails_disarms_what_check_7_armed(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c, frame_error=Refused(Reason.BAD_ARGUMENT, "no")))
+        with pytest.raises(Refused):
+            await arming.launch(SimpleNamespace(debugger_started_by_link=True), Man(), catch=False)  # type: ignore[arg-type]
+        assert c["disarm"] == 1 and arming.bits() == 0
+
+
+@pytest.mark.parametrize(("kind", "code", "reason"), [(link.ResultKind.REFUSED, "perm_off", Reason.FLAG_OFF), (link.ResultKind.FAILED, "perm_off", Reason.FLAG_OFF),
+                                                    (link.ResultKind.REFUSED, "not_owned", Reason.NOT_OWNED), (link.ResultKind.FAILED, "not_owned", Reason.NOT_OWNED)])
+async def test_hook_keeps_the_modules_refusal_code_not_bad_argument(kind, code, reason) -> None:
+    """LF-6a minor 9: PERM_OFF and NOT_OWNED are a refused kind with their own reason, never BAD_ARGUMENT or a bare link error."""
+    runner = FakeRunner(settled(kind, code))
+    with pytest.raises(Refused) as caught:
+        await build_link_hooks(runner).launch_app(None, TITLE, True)  # type: ignore[arg-type,misc]
+    assert caught.value.reason is reason and code in caught.value.text
