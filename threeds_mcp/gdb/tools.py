@@ -151,6 +151,68 @@ async def _mapped(call: Awaitable[ToolResult], session: GateSession, client: Gdb
         return failed(exc.reason, str(exc))
 
 
+def kill_allowed(live: Any, calibration: Any) -> bool:
+    """May ``n3ds_catch_end`` kill the stopped app ``live`` (vKill)? Today only the ``gdb_kill`` flag decides. Q1 (a kill for the test
+    app's own faults without the flag) is one more clause here, e.g. ``or live.name == TEST_APP_NAME``, and one test."""
+    return bool(calibration.flag("gdb_kill"))
+
+
+def report_loss(live: Any, text: str) -> ToolResult | None:
+    """R1.4 (c): a lost session answers with that loss, never "no reports". FAILED (the app was proven to run) each time. A loss
+    that latched has already given its one UNKNOWN (the latch itself: the gate holds every console tool until a human clears it),
+    so after the clear the tools answer OK and the caller shows the loss line (B1). Only a latch write that failed is raised
+    here, once. A resume proof still pending is REFUSED busy. Returns None when the session is not lost, or its loss was answered."""
+    ended = live.ended
+    if ended is None or not ended.why.startswith("lost"):
+        return None
+    if ended.result == "failed":
+        return failed(Reason.CATCH_LOST, f"{ended.why}\n{text}")
+    if ended.result == "":
+        raise Refused(Reason.BUSY, "the loss is still being checked (the resume proof is pending); ask again")
+    if ended.latched or live.loss_reported:
+        return None
+    live.loss_reported = True
+    raise Unknown(ended.reason or Reason.CATCH_LOST, f"{ended.why}\n{text}")
+
+
+async def end_catch_checked(client: GdbClient, arming: LaunchArming, session: GateSession, *, kill_if_stopped: bool = False) -> ToolResult:
+    """The body of ``n3ds_catch_end``, shared with ``n3ds_reboot`` and ``n3ds_reset_to`` (force): a live catch is ended by a checked
+    ``D`` (or vKill, proved by the process list), then the one DISARM the link owes is sent. A detach that is not confirmed raises
+    ``Unknown`` (the gate latches it) before any DISARM. Raises ``Refused(not_caught)`` when there is nothing to end."""
+    live = client.catch_session
+    lost: ToolResult | None = None
+    what = "catch ended"
+    if live is not None and live.ended is None:
+        how = await client.end_catch(kill=kill_if_stopped)
+        if how == "still listed":
+            return failed(Reason.GDB_UNAVAILABLE, f"{live.name} is still listed after vKill")
+        what += " (process killed)" if how == "killed" else ""
+    elif live is not None:
+        lost = report_loss(live, safe_lines([live.status_line()]))
+        why = live.ended.why if live.ended else ""
+        what = "the catch had already ended: the app exited" if why == "exited" else f"the catch had already ended ({why})"  # N4
+    name = client.resolve_target(live.name).name if live is not None else ""
+    note = await arming.owe_disarm(session, name)
+    if note is None and live is None:
+        raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
+    tail = "" if note is None else ("; " + note if note else "; the debugger the link started is off")
+    if lost is not None:
+        return failed(Reason.CATCH_LOST, lost.text + tail)
+    return ok(what + tail)
+
+
+async def end_catch_forced(client: GdbClient, arming: LaunchArming, session: GateSession, *, kill_if_stopped: bool = False) -> ToolResult:
+    """``end_catch_checked`` with the tool wrapper's error mapping (a halt that expired, a GDB error): what ``n3ds_catch_end`` answers."""
+    live = client.catch_session
+    return await _mapped(end_catch_checked(client, arming, session, kill_if_stopped=kill_if_stopped), session, client,
+                         live.name if live is not None else TEST_APP_NAME)
+
+
+def catch_end_budget_s(calibration: Any, link_hooks: Any) -> float:
+    """The time a checked catch end needs: 4 times the RSP timeout, plus the link's DISARM step when a link is wired."""
+    return 4 * calibration.param("rsp_timeout_s") + (LINK_STEP_S if link_hooks is not None else 0.0)
+
+
 def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
                     link_hooks: LinkHooks | None = None, arming: LaunchArming | None = None,
                     play: Callable[[GateSession, list[dict[str, Any]]], Awaitable[ToolResult]] | None = None,
@@ -335,23 +397,6 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         body = [f"{r['n']} {r['kind']}: {r['text']}" for r in rows]
         return safe_lines(head + body), body
 
-    def report_loss(live: Any, text: str) -> ToolResult | None:
-        """R1.4 (c): a lost session answers with that loss, never "no reports". FAILED (the app was proven to run) each time. A loss
-        that latched has already given its one UNKNOWN (the latch itself: the gate holds every console tool until a human clears it),
-        so after the clear the tools answer OK and the caller shows the loss line (B1). Only a latch write that failed is raised
-        here, once. A resume proof still pending is REFUSED busy. Returns None when the session is not lost, or its loss was answered."""
-        ended = live.ended
-        if ended is None or not ended.why.startswith("lost"):
-            return None
-        if ended.result == "failed":
-            return failed(Reason.CATCH_LOST, f"{ended.why}\n{text}")
-        if ended.result == "":
-            raise Refused(Reason.BUSY, "the loss is still being checked (the resume proof is pending); ask again")
-        if ended.latched or live.loss_reported:
-            return None
-        live.loss_reported = True
-        raise Unknown(ended.reason or Reason.CATCH_LOST, f"{ended.why}\n{text}")
-
     async def n3ds_catch_log(session: GateSession, kind: str = "all", tail: int = 200, since: int = 0) -> ToolResult:
         """Read the caught app's log without sending a packet: the session state, the last stop (kind, function and line, up to 8
         frames) and the lines (kind: all, stdout, debug, stops; tail 1 to 2,000; since a line number). After a loss it answers that loss
@@ -375,31 +420,9 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         live = client.catch_session
         if live is None and not arming.left_on and not arming.armed:
             raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
-        if live is not None and live.ended is None and kill_if_stopped and not calibration.flag("gdb_kill"):
+        if live is not None and live.ended is None and kill_if_stopped and not kill_allowed(live, calibration):
             raise Refused(Reason.FLAG_OFF, "kill_if_stopped needs the gdb_kill flag; set it in the calibration, or end a stopped catch with the console's power button (n3ds_reboot is refused while the catch lives)")
-
-        async def run() -> ToolResult:
-            lost: ToolResult | None = None
-            what = "catch ended"
-            if live is not None and live.ended is None:
-                how = await client.end_catch(kill=kill_if_stopped)
-                if how == "still listed":
-                    return failed(Reason.GDB_UNAVAILABLE, f"{live.name} is still listed after vKill")
-                what += " (process killed)" if how == "killed" else ""
-            elif live is not None:
-                lost = report_loss(live, safe_lines([live.status_line()]))
-                why = live.ended.why if live.ended else ""
-                what = "the catch had already ended: the app exited" if why == "exited" else f"the catch had already ended ({why})"  # N4
-            name = client.resolve_target(live.name).name if live is not None else ""
-            note = await arming.owe_disarm(session, name)
-            if note is None and live is None:
-                raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
-            tail = "" if note is None else ("; " + note if note else "; the debugger the link started is off")
-            if lost is not None:
-                return failed(Reason.CATCH_LOST, lost.text + tail)
-            return ok(what + tail)
-
-        return await _mapped(run(), session, client, live.name if live is not None else TEST_APP_NAME)
+        return await end_catch_forced(client, arming, session, kill_if_stopped=kill_if_stopped)
 
     def hang_budget(args: Mapping[str, Any]) -> ToolBudget:
         seconds = args.get("seconds", 10)
