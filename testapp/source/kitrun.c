@@ -39,6 +39,13 @@
 #define TONE_WAVES 30   // 0.1 s each
 #define TONE_WAVE_SAMPLES (TONE_SAMPLES / TONE_WAVES)
 #define TONE_END_MS 3600u
+#ifdef THREEDS_MCP_PROBE
+// SW-1b: tone_s=<n> (MCPPROBE builds only) loops a 1 kHz tone for n seconds through two non-looping 0.5 s wave buffers refilled from kit_frame.
+// 16000 samples at 32 kHz is 500 periods of 32 samples, so each buffer starts at phase 0 and the tone is continuous.
+#define TONE_LOOP_WAVES 2
+#define TONE_LOOP_SAMPLES 16000
+#define TONE_LOOP_TAIL_MS 1100u   // the two buffers still queued when the last refill was made
+#endif
 #define STARVE_GAP_MS 100u
 #define STARVE_END_MS 4500u   // 3 s of tone plus seven 100 ms gaps, with room to spare
 #define LAST_LINE_MAX 40
@@ -76,6 +83,13 @@ static uint64_t g_gap_start;  // starve: when the queue ran dry before the wave 
 static uint64_t g_tone_end_ms;
 static s16 *g_tone_buf;
 static ndspWaveBuf g_tone_waves[TONE_WAVES];
+#ifdef THREEDS_MCP_PROBE
+static int g_tone_loop_s;          // tone_s=<n> from argv (0: the plain 3 s tone)
+static int g_tone_loop;            // this tone is the looping one
+static int g_tone_loop_next;       // loop: the wave to queue next (0 or 1)
+static uint8_t g_tone_loop_q[TONE_LOOP_WAVES];   // loop: that wave has been queued once
+static uint64_t g_tone_queue_end_ms;             // loop: no new buffer after this
+#endif
 
 static void kit_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void kit_log(const char *fmt, ...) {
@@ -231,6 +245,9 @@ static void tone_stop(void) {
 	ndspChnReset(0);
 	ndspExit();
 	g_tone_starve = 0;
+#ifdef THREEDS_MCP_PROBE
+	g_tone_loop = 0;
+#endif
 	if (g_tone_buf != NULL) {
 		linearFree(g_tone_buf);
 		g_tone_buf = NULL;
@@ -238,7 +255,29 @@ static void tone_stop(void) {
 	g_tone_on = 0;
 }
 
+#ifdef THREEDS_MCP_PROBE
+// loop: refill the next buffer in order once it is DONE (or was never queued), until the queue deadline
+static void tone_loop_feed(uint64_t now) {
+	while (g_tone_loop && now < g_tone_queue_end_ms) {
+		int i = g_tone_loop_next;
+		if (g_tone_loop_q[i] && g_tone_waves[i].status != NDSP_WBUF_DONE) {
+			break;
+		}
+		g_tone_loop_q[i] = 1;
+		KIT_NDSP_ADD(0, &g_tone_waves[i]);
+		g_tone_loop_next = 1 - i;
+	}
+}
+
+#endif
+
 static void tone_feed(uint64_t now) {
+#ifdef THREEDS_MCP_PROBE
+	if (g_tone_loop) {
+		tone_loop_feed(now);
+		return;
+	}
+#endif
 	while (g_tone_starve && g_tone_next < TONE_WAVES) {
 		int i = g_tone_next;
 		if ((i % 4) == 3) {
@@ -263,7 +302,7 @@ static void tone_feed(uint64_t now) {
 }
 
 static void kit_tone(int starve) {
-	int i;
+	int i, loop = 0, nsamp = TONE_SAMPLES;
 	Result rc;
 	if (g_tone_on) {
 		return;
@@ -273,27 +312,44 @@ static void kit_tone(int starve) {
 		kit_log("tone failed ndspInit %08lx", (unsigned long)rc);
 		return;
 	}
-	g_tone_buf = (s16 *)linearAlloc(TONE_SAMPLES * sizeof(s16));
+#ifdef THREEDS_MCP_PROBE
+	loop = (!starve && g_tone_loop_s > 0) ? 1 : 0;
+	nsamp = loop ? TONE_LOOP_WAVES * TONE_LOOP_SAMPLES : TONE_SAMPLES;
+#endif
+	g_tone_buf = (s16 *)linearAlloc((size_t)nsamp * sizeof(s16));
 	if (g_tone_buf == NULL) {
 		ndspExit();
 		kit_log("tone failed linearAlloc");
 		return;
 	}
-	for (i = 0; i < TONE_SAMPLES; i++) {   // 32 samples per period at 32 kHz: exactly 1 kHz
+	for (i = 0; i < nsamp; i++) {   // 32 samples per period at 32 kHz: exactly 1 kHz
 		g_tone_buf[i] = (s16)(12000.0f * sinf(6.2831853f * (float)(i % 32) / 32.0f));
 	}
-	DSP_FlushDataCache(g_tone_buf, TONE_SAMPLES * sizeof(s16));
+	DSP_FlushDataCache(g_tone_buf, (size_t)nsamp * sizeof(s16));
 	ndspSetOutputMode(NDSP_OUTPUT_STEREO);
 	ndspChnReset(0);
 	ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
 	ndspChnSetRate(0, (float)TONE_RATE);
 	ndspChnSetFormat(0, NDSP_FORMAT_MONO_PCM16);
 	memset(g_tone_waves, 0, sizeof(g_tone_waves));
-	for (i = 0; i < TONE_WAVES; i++) {
-		g_tone_waves[i].data_pcm16 = g_tone_buf + (size_t)i * TONE_WAVE_SAMPLES;
-		g_tone_waves[i].nsamples = TONE_WAVE_SAMPLES;
-		if (!starve) {
-			KIT_NDSP_ADD(0, &g_tone_waves[i]);
+#ifdef THREEDS_MCP_PROBE
+	g_tone_loop = loop;
+	if (loop) {
+		for (i = 0; i < TONE_LOOP_WAVES; i++) {
+			g_tone_waves[i].data_pcm16 = g_tone_buf + (size_t)i * TONE_LOOP_SAMPLES;
+			g_tone_waves[i].nsamples = TONE_LOOP_SAMPLES;
+			g_tone_loop_q[i] = 0;
+		}
+		g_tone_loop_next = 0;
+	} else
+#endif
+	{
+		for (i = 0; i < TONE_WAVES; i++) {
+			g_tone_waves[i].data_pcm16 = g_tone_buf + (size_t)i * TONE_WAVE_SAMPLES;
+			g_tone_waves[i].nsamples = TONE_WAVE_SAMPLES;
+			if (!starve) {
+				KIT_NDSP_ADD(0, &g_tone_waves[i]);
+			}
 		}
 	}
 	g_tone_starve = starve;
@@ -302,8 +358,18 @@ static void kit_tone(int starve) {
 	g_gap_start = 0;
 	g_tone_on = 1;
 	g_tone_end_ms = kit_now_ms() + (starve ? STARVE_END_MS : TONE_END_MS);
+#ifdef THREEDS_MCP_PROBE
+	if (loop) {
+		g_tone_queue_end_ms = kit_now_ms() + (uint64_t)g_tone_loop_s * 1000u;
+		g_tone_end_ms = g_tone_queue_end_ms + TONE_LOOP_TAIL_MS;
+	}
+#endif
 	tone_feed(kit_now_ms());
-	kit_log(starve ? "starve started" : "tone started");
+	if (loop) {
+		kit_log("tone_s started %d s", g_tone_loop_s);
+	} else {
+		kit_log(starve ? "starve started" : "tone started");
+	}
 }
 
 // ---- svcbreak: a user break in a function the symbolizer can name
@@ -386,6 +452,11 @@ void kit_init(int argc, char **argv) {
 	g_next_target_ms = kit_now_ms() + 1000u;
 	for (i = 1; i < argc; i++) {
 		cmd = mcp_kit_from_arg(argv[i]);
+#ifdef THREEDS_MCP_PROBE
+		if (mcp_kit_tone_seconds(argv[i]) != 0) {
+			g_tone_loop_s = mcp_kit_tone_seconds(argv[i]);
+		}
+#endif
 		if (cmd == MCP_KIT_PLANT) {
 			g_plant = 1;
 		} else if (first == MCP_KIT_NONE) {
