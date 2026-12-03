@@ -22,7 +22,8 @@ and ALLOW_EXTERNAL on an LTO node's base name only when that base is unique in t
 files or any `ltrans1`..`ltransN` (the link must use `-flto-partition=one`), on an LTO node with no frame that is not
 an alias, and on a dynamic frame, as for any node.
 
-Entries file: one line per thread, `entry_function stack_bytes [debug [optional | MCP_SWITCH]]`; `#` starts a comment.
+Entries file: one line per thread, `entry_function stack_bytes [debug [optional | MCP_SWITCH]]` or `entry_function stack_bytes optional`
+(every mode, skipped when its function is not built: a thread of a switch the release build may or may not hold); `#` starts a comment.
 A line with `debug` is checked only with `--mode debug`. `debug optional` is skipped when its function is not built.
 `debug MCP_SWITCH` (SZ-1) belongs to one build switch of a debug set: with `--switches` it is required when the set
 holds the switch, skipped when the function is absent and the set lacks it, and an error when the function is built
@@ -67,9 +68,6 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "FSUSER_CreateDirectory": _IPC, "FSFILE_Close": _IPC, "FSFILE_GetSize": _IPC, "FSFILE_SetSize": _IPC,
     "FSFILE_Read": _IPC, "FSFILE_Write": _IPC, "FSFILE_Flush": _IPC,
     "LightEvent_Wait": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
-    "LightEvent_WaitTimeout": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
-    "LightEvent_Clear": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
-    "LightEvent_Init": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
     "LightEvent_Signal": (64, "libctru synchronization.c: an atomic update plus svcArbitrateAddress, no array local (estimate); reached from Luma's TaskRunner_RunTask"),
     "fsMakePath": (64, "libctru path builder, leaf (estimate)"),
     "psInit": _INIT, "psExit": _INIT, "PS_GenerateRandomBytes": _IPC,
@@ -270,7 +268,13 @@ def find_node(graph: Graph, name: str) -> str | None:
     found = [t for t, node in graph.items() if _has_figure(node) and (t == prefix or t.startswith(prefix + "."))]
     if len(found) > 1:
         raise StackError(f"entry {name} matches {len(found)} LTO nodes ({', '.join(sorted(found))}): ambiguous")
-    return found[0] if found else None
+    if found:
+        return found[0]
+    # LF-2B: a static function of a cold-compiled file is titled `<file>.c:name` (the glue's disarm_task)
+    local = [t for t, node in graph.items() if _has_figure(node) and t.endswith(".c:" + name)]
+    if len(local) > 1:
+        raise StackError(f"entry {name} matches {len(local)} file-local nodes ({', '.join(sorted(local))}): ambiguous")
+    return local[0] if local else None
 
 
 def _base(title: str) -> str:
@@ -354,8 +358,13 @@ def read_entries(path: Path, mode: str) -> list[tuple[str, int]]:
         if not line:
             continue
         is_switch = len(line) == 4 and re.fullmatch(r"MCP_[A-Z0-9_]+", line[3]) is not None
-        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug") or (len(line) == 4 and line[3] != "optional" and not is_switch):
-            raise StackError(f"{path}:{number}: expected 'name bytes [debug [optional | MCP_SWITCH]]'")
+        both_optional = len(line) == 3 and line[2] == "optional"  # LF-2B: checked in every mode, skipped when not built
+        if len(line) not in (2, 3, 4) or (len(line) >= 3 and line[2] != "debug" and not both_optional) or (len(line) == 4 and line[3] != "optional" and not is_switch):
+            raise StackError(f"{path}:{number}: expected 'name bytes [debug [optional | MCP_SWITCH] | optional]'")
+        if both_optional:
+            OPTIONAL.add(line[0])
+            entries.append((line[0], int(line[1], 0)))
+            continue
         if len(line) >= 3 and mode != "debug":
             continue
         if len(line) == 4 and is_switch:

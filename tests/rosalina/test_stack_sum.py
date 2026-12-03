@@ -156,6 +156,29 @@ def test_switch_entry_without_switches_is_required(tmp_path: Path) -> None:
     assert _run(tmp_path, False, None) == 1
 
 
+def test_plain_optional_entry_is_checked_in_every_mode_and_skipped_when_absent(tmp_path: Path) -> None:
+    """LF-2B F7: `name bytes optional` (disarm_task) is read in release and debug mode, and skipped when its function is not built."""
+    entries = tmp_path / "e.txt"
+    entries.write_text("root 0x1000\ntask 0x1000 optional\n", encoding="utf-8")
+    assert [e[0] for e in stack_sum.read_entries(entries, "release")] == ["root", "task"]
+    assert [e[0] for e in stack_sum.read_entries(entries, "debug")] == ["root", "task"]
+    assert "task" in stack_sum.OPTIONAL and stack_sum.REQUIRES == {}
+    (tmp_path / "a.ci").write_text(ci({"root": frame(8)}, []), encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(tmp_path), "--entries", str(entries)]) == 0  # absent: skipped
+    (tmp_path / "a.ci").write_text(ci({"root": frame(8), "task": frame(0x1000)}, []), encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(tmp_path), "--entries", str(entries)]) == 1  # built and over 60 percent: checked
+
+
+def test_a_file_local_static_entry_is_found_by_its_file_prefixed_title(tmp_path: Path) -> None:
+    """LF-2B F7: disarm_task is static, so its node is titled `<path>/mcp_app.c:disarm_task`; it must be checked, not skipped."""
+    entries = tmp_path / "e.txt"
+    entries.write_text("disarm_task 0x1000 optional\n", encoding="utf-8")
+    (tmp_path / "a.ci").write_text(ci({"D:/x/glue/mcp_app.c:disarm_task": frame(0x1000)}, []), encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(tmp_path), "--entries", str(entries)]) == 1  # found and over 60 percent
+    (tmp_path / "a.ci").write_text(ci({"D:/x/glue/mcp_app.c:disarm_task": frame(32)}, []), encoding="utf-8")
+    assert stack_sum.main(["--ci-dir", str(tmp_path), "--entries", str(entries)]) == 0
+
+
 def test_old_debug_forms_are_unchanged(tmp_path: Path) -> None:
     entries = tmp_path / "e.txt"
     entries.write_text("a 0x100\nb 0x100 debug\nc 0x100 debug optional\n", encoding="utf-8")
