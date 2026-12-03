@@ -15,11 +15,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import anyio
 
 from threeds_mcp.config import ConfigError, read_console_config, state_dir, validate_combo_for_outside
+from threeds_mcp.run.clock import MIN_INLIERS
 from threeds_mcp.screens.clockfit import SampleBook
 from threeds_mcp.screens.closedcheck import (
     PROVIDER_ERRORS,
@@ -79,6 +80,16 @@ def captures_for(which: Which, right_eye: bool = False) -> tuple[Capture, ...]:
     if which in ("bottom", "both"):
         keys.append("bottom")
     return tuple(Capture(key) for key in keys)  # type: ignore[arg-type]
+
+
+def clock_need_text(clock: Any) -> str:
+    """The refusal text for a missing clock model: how many samples are held and how many more are needed."""
+    counter = getattr(clock, "sample_count", None)  # ClockStore.sample_count() already exists (pruned): no new property needed
+    have = counter() if callable(counter) else None
+    if not isinstance(have, int):
+        return "no clock model to centre the name search on: refresh the clock first (n3ds_clock_refresh)"
+    more = max(MIN_INLIERS - have, 1)
+    return f"needs {MIN_INLIERS} clock samples (have {have}): call n3ds_clock_refresh {more} more time{'s' if more != 1 else ''}"
 
 
 class Screens:
@@ -348,7 +359,7 @@ class Screens:
         a_to_name = cal.param("shot_a_to_name_ms")
         plan = self.samples.plan(console.clock.mono(), max_age_s, cal.param("shot_window_ms"), self._default_q(a_to_name))
         if plan is None:
-            raise Refused(Reason.CONTEXT_UNKNOWN, "no clock model to centre the name search on: refresh the clock first")
+            raise Refused(Reason.CONTEXT_UNKNOWN, clock_need_text(console.clock))
         if plan.wide and not inert:
             raise Refused(
                 Reason.CONTEXT_UNKNOWN,
@@ -392,7 +403,7 @@ class Screens:
         max_age_s = cal.param("clock_max_age_min") * 60.0
         plan = self.samples.plan(console.clock.mono(), max_age_s, cal.param("shot_window_ms"), self._default_q(a_to_name))
         if plan is None:
-            raise Refused(Reason.CONTEXT_UNKNOWN, "no clock model to centre the name search on: refresh the clock first")
+            raise Refused(Reason.CONTEXT_UNKNOWN, clock_need_text(console.clock))
         if plan.wide:
             raise Refused(Reason.CONTEXT_UNKNOWN, "the A-probe needs a narrow name window: at least 3 fresh counted shots")
         try:

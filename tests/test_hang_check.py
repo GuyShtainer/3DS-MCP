@@ -479,9 +479,9 @@ async def test_the_shot_deadline_is_wired_from_the_screen_budget() -> None:
 
     class Screens:
         def shot_budget(self) -> SimpleNamespace:
-            return SimpleNamespace(deadline_s=17.5)
+            return SimpleNamespace(deadline_s=25.5)
 
-    assert _hang_deps(None, Screens()).shot_deadline_s() == 17.5  # type: ignore[arg-type]
+    assert _hang_deps(None, Screens()).shot_deadline_s() == 25.5  # type: ignore[arg-type]
 
 
 async def test_a_failed_screenshot_keeps_the_screen_tools_reason() -> None:
@@ -494,7 +494,7 @@ async def test_a_failed_screenshot_keeps_the_screen_tools_reason() -> None:
             return ShotResult("missed", note="no bot")
 
     with pytest.raises(SourceFailed) as why:
-        await _hang_deps(None, Screens()).shot(SimpleNamespace())  # type: ignore[arg-type]
+        await _hang_deps(None, Screens(), link_target=lambda: None).shot(SimpleNamespace())  # type: ignore[arg-type]
     assert why.value.reason is Reason.PLAY_FAILED
 
 

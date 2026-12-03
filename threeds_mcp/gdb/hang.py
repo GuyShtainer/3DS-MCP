@@ -25,6 +25,7 @@ import anyio
 
 from threeds_mcp.run.diff import DEFAULT_SHOT_NOISE, NOISE_FACTOR, block_difference
 from threeds_mcp.screens.image import ImageError, decode_png
+from threeds_mcp.server.results import Reason, Refused
 
 SOURCES = ("auto", "shots", "stream", "probe")
 SECONDS_MIN, SECONDS_MAX = 2, 120
@@ -158,6 +159,10 @@ async def watch(deps: HangDeps, session: Any, name: str, seconds: int, source: s
         except SourceUnavailable as exc:
             skipped.append(f"{label}: {exc}")
             continue
+        except Refused as exc:
+            if label == "shots" and skipped and exc.reason is not Reason.PROBE_HUSHED:  # keep why the probe was skipped
+                raise Refused(exc.reason, f"{'; '.join(skipped)}; shots: {exc.text}") from None
+            raise
         verdict.notes += skipped
         return verdict
     raise SourceUnavailable("; ".join(skipped))
