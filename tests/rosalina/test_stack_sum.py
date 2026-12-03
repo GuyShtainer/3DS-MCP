@@ -179,6 +179,32 @@ def test_a_file_local_static_entry_is_found_by_its_file_prefixed_title(tmp_path:
     assert stack_sum.main(["--ci-dir", str(tmp_path), "--entries", str(entries)]) == 0
 
 
+def _launch_entries(tmp_path: Path, built: bool, mode: str, switches: str) -> int:
+    nodes = {"root": frame(8)}
+    if built:
+        nodes["D:/x/glue/mcp_app.c:disarm_task"] = frame(32)
+    (tmp_path / "a.ci").write_text(ci(nodes, []), encoding="utf-8")
+    entries = tmp_path / "e.txt"
+    entries.write_text("root 0x1000\ndisarm_task 0x1000 MCP_LAUNCH\n", encoding="utf-8")
+    return stack_sum.main(["--ci-dir", str(tmp_path), "--entries", str(entries), "--mode", mode, "--switches", switches])
+
+
+def test_disarm_task_is_required_when_the_build_holds_mcp_launch(tmp_path: Path) -> None:
+    """LF-6b (review minor 8): `name bytes MCP_LAUNCH` holds in release and debug mode; a missing node is an error, not a skip."""
+    for mode in ("release", "debug"):
+        assert _launch_entries(tmp_path, True, mode, "MCP_A MCP_LAUNCH") == 0
+        assert _launch_entries(tmp_path, False, mode, "MCP_A MCP_LAUNCH") == 1  # switch on, node missing: not skipped
+        assert _launch_entries(tmp_path, False, mode, "MCP_A") == 0  # switch off, node absent: skipped
+        assert _launch_entries(tmp_path, True, mode, "MCP_A") == 1  # built without the switch: an error
+
+
+def test_the_real_entries_file_ties_disarm_task_to_mcp_launch() -> None:
+    real = Path(__file__).resolve().parents[2] / "rosalina-mcp" / "stack-entries.txt"
+    stack_sum.read_entries(real, "release")
+    assert stack_sum.REQUIRES.get("disarm_task") == "MCP_LAUNCH"
+    assert "disarm_task" not in stack_sum.OPTIONAL
+
+
 def test_old_debug_forms_are_unchanged(tmp_path: Path) -> None:
     entries = tmp_path / "e.txt"
     entries.write_text("a 0x100\nb 0x100 debug\nc 0x100 debug optional\n", encoding="utf-8")
