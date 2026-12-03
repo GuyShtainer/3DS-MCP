@@ -36,8 +36,7 @@ extern GDBContext *nextApplicationGdbCtx; /* menus/debugger.c; not in a header *
 
 static GDBContext *g_ctx; /* the context this module armed; valid while g_live */
 static bool g_live;       /* armed or caught by this module and not yet taken by a client, released or disarmed */
-static bool g_ev_init;
-static LightEvent g_done; /* the disarm task's end */
+static volatile bool g_disarm_done; /* the disarm task's end (polled: no timed-wait callee) */
 
 /* the allocated context on BASE+3, or NULL. The caller holds GDB_LockAllContexts. */
 static GDBContext *find_port(void)
@@ -76,7 +75,7 @@ static Result ns_open(Handle *h)
 static int ns_rc(Result r, int32_t *ns)
 {
     *ns = (int32_t)r;
-    return r == NS_PORT_FULL ? PLAT_E_BUSY : (int)r;
+    return (u32)r == NS_PORT_FULL ? PLAT_E_BUSY : (int)r;
 }
 
 int plat_app_available(void)
@@ -99,11 +98,6 @@ int plat_app_arm(void)
     int rc = PLAT_OK;
     if (gdbServer.referenceCount == 0)
         return PLAT_E_APP_NODBG;
-    if (!g_ev_init)
-    {
-        LightEvent_Init(&g_done, RESET_ONESHOT);
-        g_ev_init = true;
-    }
     GDB_LockAllContexts(&gdbServer);
     if (nextApplicationGdbCtx != NULL)
         rc = PLAT_E_APP_ARMED;
@@ -258,16 +252,17 @@ static void disarm_task(void *arg)
     }
     GDB_UnlockAllContexts(&gdbServer);
     g_live = false;
-    LightEvent_Signal(&g_done);
+    g_disarm_done = true;
 }
 
 void plat_app_disarm(void)
 {
     if (!g_live)
         return;
-    LightEvent_Clear(&g_done);
+    g_disarm_done = false;
     TaskRunner_RunTask(disarm_task, NULL, 0);
-    (void)LightEvent_WaitTimeout(&g_done, DISARM_WAIT_NS);
+    for (s64 left = DISARM_WAIT_NS; !g_disarm_done && left > 0; left -= WAIT_STEP_NS)
+        svcSleepThread(WAIT_STEP_NS);
 }
 
 int plat_app_taken(void)
@@ -300,7 +295,7 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
             r = (Result)cb[1];
         svcCloseHandle(h);
     }
-    else if (r == NS_PORT_FULL)
+    else if ((u32)r == NS_PORT_FULL)
         return ns_rc(r, ns);
     *ns = (int32_t)r;
     if (R_FAILED(r)) /* PM TerminateTitle: its 0 only means queued, the poll below is the proof (4.4) */

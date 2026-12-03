@@ -66,6 +66,11 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "FSUSER_OpenFileDirectly": _IPC, "FSUSER_OpenArchive": _IPC, "FSUSER_CloseArchive": _IPC,
     "FSUSER_CreateDirectory": _IPC, "FSFILE_Close": _IPC, "FSFILE_GetSize": _IPC, "FSFILE_SetSize": _IPC,
     "FSFILE_Read": _IPC, "FSFILE_Write": _IPC, "FSFILE_Flush": _IPC,
+    "LightEvent_Wait": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
+    "LightEvent_WaitTimeout": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
+    "LightEvent_Clear": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
+    "LightEvent_Init": (64, "libctru synchronization.c, atomics plus svcArbitrateAddress, no array local (estimate); reached from Luma TaskRunner"),
+    "LightEvent_Signal": (64, "libctru synchronization.c: an atomic update plus svcArbitrateAddress, no array local (estimate); reached from Luma's TaskRunner_RunTask"),
     "fsMakePath": (64, "libctru path builder, leaf (estimate)"),
     "psInit": _INIT, "psExit": _INIT, "PS_GenerateRandomBytes": _IPC,
     "ptmuInit": _INIT, "ptmuExit": _INIT, "PTMU_GetBatteryLevel": _IPC, "PTMU_GetBatteryChargeState": _IPC,
@@ -123,7 +128,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     # PMDBG_RunQueuedProcess is one libctru pmdbg command buffer plus one svcSendSyncRequest (the _IPC bound).
     "svcConvertVAToPA": _SVC, "svcMapProcessMemoryEx": _SVC, "svcUnmapProcessMemoryEx": _SVC,
     "svcInvalidateEntireInstructionCache": _SVC, "svcWaitSynchronizationN": _SVC,
-    "PMDBG_RunQueuedProcess": _IPC,
+    "PMDBG_RunQueuedProcess": _IPC, "PMAPP_TerminateTitle": _IPC, "PMDBG_DebugNextApplicationByForce": _IPC,
     "RecursiveLock_Init": (64, "libctru, a few stores (estimate, as RecursiveLock_Lock)"),
     "svcControlService": _SVC, "svcInvalidateProcessDataCache": _SVC,
 }
