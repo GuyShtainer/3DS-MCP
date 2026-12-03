@@ -193,6 +193,13 @@ typedef struct CmdCtx {
      * read by cmd_status (mcp_net): both under plat_lock. The rest is the worker's bookkeeping for when to read again. */
     uint64_t sd_free;
     uint32_t sd_read_ms;   /* plat_now_ms() of the last reading */
+#ifdef MCP_LAUNCH
+    /* LF-2B F1: the running application's title id STATUS byte 94 sends (all ones = not read, 0 = none). Written by cmd_title_poll
+     * (the worker), read by cmd_status: both under plat_lock. */
+    uint64_t running_title;
+    uint32_t title_read_ms; /* plat_now_ms() of the last reading */
+    int title_polled;       /* 0 until the first reading (link start) */
+#endif
     int sd_polled;         /* 0 until the first reading (link start) */
     int sd_dirty;          /* a command finished since the last reading: the card may have changed */
     struct StreamCtx *stream; /* M8b: the live screen (cmd_stream.h); NULL = none, STREAM_* answer UNSUPPORTED */
@@ -277,7 +284,7 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  *  82 u32 quiet ms left (0 off)            nr 0xFFFFFFFF          M1c-1 (LinkState)
  *  86 u32 keep-awake ms left (0 off)       nr 0xFFFFFFFF          M1c-1 (LinkState)
  *  90 u32 release ms left (0 none)         nr 0xFFFFFFFF          M1c-1 (LinkState)
- *  94 u64 running title id (0 HOME)        nr all ones            M2 glue (plat_running_title)
+ *  94 u64 running title id (0 HOME)        nr all ones            MCP_LAUNCH builds only (LF-2B F1, cmd_title_poll); the others send 0xFF
  * 102 u16 CPU clock MHz, 268 or 804        nr 0xFFFF              M2 glue (svcGetSystemInfo 0x10001)
  * 104 u32 module headroom: no value, always nr   nr 0xFFFFFFFF   never (the Mac reads MANIFEST.json, PLAN 3.5; any other
  *         value is the anomaly module_headroom_out_of_range, fix round 3 R2-S1)
@@ -319,6 +326,12 @@ int cmd_dispatch(Session *s, const ProtoHeader *h, const uint8_t *payload);
  * the first call (link start), or a command finished since the last reading, or 5 s passed. The call is made outside the
  * lock; the store is under it. A failed read stores all ones. Returns 1 when it took a reading. */
 int cmd_sd_free_poll(CmdCtx *c);
+#ifdef MCP_LAUNCH
+/* LF-2B F1: reads plat_running_title into running_title (all ones when the read fails). force 0: only at link start and every
+ * CMD_SD_POLL_MS with no job (the worker's loop calls it as often as it calls cmd_sd_free_poll); force 1: now (after APP_LAUNCH, APP_CLOSE).
+ * Returns 1 when it read. */
+int cmd_title_poll(CmdCtx *c, int force);
+#endif
 
 int cmd_ping(Session *s, const ProtoHeader *h, const uint8_t *payload);
 int cmd_status(Session *s, const ProtoHeader *h, const uint8_t *payload);

@@ -66,6 +66,7 @@ typedef struct {
     uint32_t launch_flags;
     unsigned wait_catch;   /* the last wait's catch argument */
     uint32_t wait_ms;      /* the last wait's wait_ms */
+    unsigned late_calls;   /* plat_app_late calls (LF-2B F5) */
 } PxApp;
 #endif
 

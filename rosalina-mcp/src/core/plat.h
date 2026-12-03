@@ -322,6 +322,7 @@ int plat_app_launch_ns(uint64_t tid, uint8_t media, uint32_t flags, int32_t *ns)
 int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out);
 void plat_app_release(void); /* lets the caught application run uncaught (detach, continue) and frees its context */
 void plat_app_disarm(void);  /* drops an armed, not yet attached context; no-op when none is armed */
+void plat_app_late(void);    /* LF-2B F5: the worker's one late look after a disarm that found nothing queued; no-op when none is due */
 int plat_app_taken(void);    /* 1 when a client took the caught context (a debugger connection is on BASE+3) */
 /* Ends the running application tid by NS TerminateProcess, then PM as the fallback, then polls up to 5 s for it to be gone.
  * *ns and *pm are the two results (0 when not called), *gone_ms the time until it was gone. PLAT_OK = gone, PLAT_E_IO = still

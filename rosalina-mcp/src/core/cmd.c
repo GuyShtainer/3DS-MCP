@@ -36,6 +36,9 @@ void cmd_init(CmdCtx *c, uint32_t boot_count, uint32_t journal_line, uint32_t sy
     c->auto_worker = 1;
     c->caps_extra = CMD_CAP_PAIROPS | CMD_CAP_REBOOT; /* PROTOCOL 7: bits 2 and 11, code that is always here */
     c->sd_free = ~(uint64_t)0; /* not read until the worker's first poll */
+#ifdef MCP_LAUNCH
+    c->running_title = ~(uint64_t)0; /* not read until the worker's first cmd_title_poll */
+#endif
 }
 
 const char *cmd_name(uint8_t type)
@@ -787,3 +790,33 @@ int cmd_sd_free_poll(CmdCtx *c)
     plat_unlock();
     return 1;
 }
+
+#ifdef MCP_LAUNCH
+/* LF-2B F1: STATUS byte 94, beside cmd_sd_free_poll. The PM is asked outside the lock (plat.h never holds it across a plat_* call);
+ * a failed read stores all ones, never a guess. */
+int cmd_title_poll(CmdCtx *c, int force)
+{
+    uint64_t t = 0;
+    uint32_t now;
+    int due;
+    if (c == NULL) {
+        return 0;
+    }
+    now = plat_now_ms();
+    plat_lock();
+    due = force || (!c->job.active && (!c->title_polled || (uint32_t)(now - c->title_read_ms) >= CMD_SD_POLL_MS));
+    plat_unlock();
+    if (!due) {
+        return 0;
+    }
+    if (plat_running_title(&t) != PLAT_OK) {
+        t = ~(uint64_t)0;
+    }
+    plat_lock();
+    c->running_title = t;
+    c->title_read_ms = now;
+    c->title_polled = 1;
+    plat_unlock();
+    return 1;
+}
+#endif

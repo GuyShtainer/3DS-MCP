@@ -857,6 +857,11 @@ static int work(const Opts *o)
     if (cmd_sd_free_poll(&g_cmd) != 0) { /* link start, every 5 s with no job, after a command (STATUS byte 74) */
         did = 1;
     }
+#ifdef MCP_LAUNCH
+    if (cmd_title_poll(&g_cmd, 0) != 0) { /* LF-2B F1: STATUS byte 94, the same beat as the console's worker loop */
+        did = 1;
+    }
+#endif
     return did;
 }
 
