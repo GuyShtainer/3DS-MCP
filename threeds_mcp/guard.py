@@ -1623,7 +1623,8 @@ def compose_frame(
     if size is None:
         rows = [BANNER, "", *[t for _, t in lines], "", "last actions:", *actions, "", KEYS_LINE, prompt]
     else:
-        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size, handler.asked() is not None)
+        rows, fits = _fit_rows(BANNER, lines, actions, KEYS_LINE, prompt, size,
+                                 handler.asked() is not None or handler.prompting)  # fmt: skip
     frame = FRAME_HOME + "".join(row + ERASE_LINE + "\r\n" for row in rows[:-1]) + rows[-1] + ERASE_LINE + ERASE_BELOW
     return frame, fits
 

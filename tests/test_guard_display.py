@@ -395,3 +395,21 @@ def test_m4_y_after_a_shrink_is_refused_before_the_next_draw(monkeypatch):
     size[0] = (40, 10)  # shrunk; the painter has not drawn again yet
     handler.handle("y")
     assert not request.done and handler.discarded == 1 and request.drawn_at is None
+
+
+@pytest.mark.parametrize("size", [(80, 24), (40, 10)])
+def test_R1_the_grant_prompt_is_whole_or_too_small_never_clipped(size):
+    rig = Rig()
+    rig.engine.register_hello(4711, "claude-code-server", "AAAA")
+    handler = KeyHandler(rig.engine)
+    handler.handle("g")
+    for key in "15":
+        handler.handle(key)
+    frame, fits = guard_module.compose_frame(rig.engine, handler, size)
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", frame).replace("\r\n", "\n")
+    squeezed = "".join(text.split())
+    if fits:
+        for part in ("15", "1 hello'd client", "4711", "AAAA"):
+            assert "".join(part.split()) in squeezed
+    else:
+        assert guard_module.TOO_SMALL_LINE.split()[0] in text
