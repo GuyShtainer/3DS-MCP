@@ -44,11 +44,34 @@ mcp_kit_cmd mcp_kit_from_chord(uint32_t held, uint32_t down) {
 	return found;
 }
 
+int mcp_kit_tone_seconds(const char *arg) {
+	const char *p;
+	int n = 0;
+
+	if (arg == NULL || strncmp(arg, "tone_s=", 7) != 0) {
+		return 0;
+	}
+	p = arg + 7;
+	if (*p < '1' || *p > '9') {
+		return 0;   /* empty, a sign, a space, a leading zero or junk */
+	}
+	for (; *p >= '0' && *p <= '9'; p++) {
+		n = n * 10 + (*p - '0');
+		if (n > MCP_KIT_TONE_S_MAX) {
+			return 0;
+		}
+	}
+	return *p == '\0' ? n : 0;
+}
+
 mcp_kit_cmd mcp_kit_from_arg(const char *arg) {
 	int i;
 
 	if (arg == NULL) {
 		return MCP_KIT_NONE;
+	}
+	if (mcp_kit_tone_seconds(arg) != 0) {
+		return MCP_KIT_TONE;
 	}
 	if (strcmp(arg, "plant=1") == 0) {
 		return MCP_KIT_PLANT;

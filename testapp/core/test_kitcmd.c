@@ -38,6 +38,20 @@ int main(void) {
 	CHECK(mcp_kit_from_arg("plant=1") == MCP_KIT_PLANT && mcp_kit_from_arg("plant=0") == MCP_KIT_NONE);
 	CHECK(mcp_kit_from_arg(NULL) == MCP_KIT_NONE && mcp_kit_from_arg("") == MCP_KIT_NONE);
 	CHECK(mcp_kit_from_arg("Crash") == MCP_KIT_NONE && mcp_kit_from_arg("crashx") == MCP_KIT_NONE);
+	/* SW-1b: tone_s=<1..300> is the looping tone; the chord and the plain "tone" keep the 3 s tone (0 seconds) */
+	{
+		static const struct { const char *arg; int secs; } ts[] = {
+			{"tone_s=1", 1}, {"tone_s=5", 5}, {"tone_s=30", 30}, {"tone_s=299", 299}, {"tone_s=300", 300},
+			{"tone_s=0", 0}, {"tone_s=301", 0}, {"tone_s=", 0}, {"tone_s=x", 0}, {"tone_s=5x", 0}, {"tone_s=-1", 0},
+			{"tone_s=+5", 0}, {"tone_s= 5", 0}, {"tone_s=05", 0}, {"tone_s=99999999999", 0}, {"tone_s", 0}, {"tone_x=5", 0},
+			{"Tone_s=5", 0}, {"tone", 0}, {"crash", 0}, {"plant=1", 0},
+		};
+		for (i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) {
+			CHECK(mcp_kit_tone_seconds(ts[i].arg) == ts[i].secs);
+			CHECK(mcp_kit_from_arg(ts[i].arg) == (ts[i].secs != 0 ? MCP_KIT_TONE : (strcmp(ts[i].arg, "tone") == 0 ? MCP_KIT_TONE : strcmp(ts[i].arg, "crash") == 0 ? MCP_KIT_CRASH : strcmp(ts[i].arg, "plant=1") == 0 ? MCP_KIT_PLANT : MCP_KIT_NONE)));
+		}
+		CHECK(mcp_kit_tone_seconds(NULL) == 0);
+	}
 	CHECK(strcmp(mcp_kit_name(MCP_KIT_NONE), "") == 0 && strcmp(mcp_kit_name(MCP_KIT_COUNT), "") == 0);
 	/* F2: slot 0 follows the scripted input only, and the plant flips it */
 	CHECK(mcp_kit_slot0(0x123u, 0) == 0x123u && mcp_kit_slot0(0x123u, 1) == (0x123u ^ 0xA5A5A5A5u));
