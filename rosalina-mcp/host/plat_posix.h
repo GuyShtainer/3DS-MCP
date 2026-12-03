@@ -51,6 +51,7 @@ typedef struct {
     int32_t ns_err;        /* plat_app_launch_ns fails with this NS result (a raw result code) */
     int ns_busy;           /* plat_app_launch_ns and plat_app_close: the ns:s port is full (PLAT_E_BUSY) */
     int no_launch;         /* the launch never happens: the wait times out */
+    int disarm_timeout;    /* LF-6b: plat_app_disarm answers PLAT_E_BUSY and leaves the arm */
     int uncaught;          /* the title runs but never attaches to the context (catch: PLAT_APP_UNCAUGHT) */
     uint64_t other_title;  /* another title launches instead of the asked-for one (and attaches, when armed) */
     int close_stuck;       /* plat_app_close: the title is not gone at the end of the poll (PLAT_E_IO) */

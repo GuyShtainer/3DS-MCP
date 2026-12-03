@@ -1118,11 +1118,15 @@ void plat_app_release(void)
     px.app.taken = 0;
 }
 
-void plat_app_disarm(void)
+int plat_app_disarm(void)
 {
     plat_mem_nolock("plat_app_disarm");
     px.app.disarm_calls++;
+    if (px.app.disarm_timeout) { /* LF-6b: the task did not end in 2 s; the arm stands */
+        return PLAT_E_BUSY;
+    }
     px.app.armed = 0;
+    return PLAT_OK;
 }
 
 void plat_app_late(void)

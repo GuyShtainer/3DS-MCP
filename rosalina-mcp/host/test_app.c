@@ -587,6 +587,16 @@ static void t_fail_paths(void)
     px.app.ns_busy = 1;
     failed(launch(&l), MCP_E_BUSY, APP_BUSY_PORT, B_A_L_D, 4, "APP_LAUNCH", "ns:s port full");
     expect(px.app.disarm_calls == 1u && px.app.armed == 0, "port full: the arm was dropped");
+    /* LF-6b: the disarm did not end in 2 s: the arm may stand, so the answer is BUSY 0x4405, not the first error */
+    world(2u);
+    px.app.disarm_timeout = 1;
+    px.app.ns_err = (int32_t)0xD8E007F7;
+    failed(launch(&l), MCP_E_BUSY, APP_BUSY_DISARM, B_A_L_D, 4, "APP_LAUNCH", "NS error, disarm timed out");
+    expect(px.app.disarm_calls == 1u && px.app.armed == 1, "disarm timeout: the arm stands and is reported, not hidden");
+    world(2u);
+    px.app.disarm_timeout = 1;
+    px.app.no_launch = 1;
+    failed(launch(&l), MCP_E_BUSY, APP_BUSY_DISARM, B_A_L_D, 4, "APP_LAUNCH", "no launch, disarm timed out");
     /* the application never appeared */
     world(2u);
     px.app.no_launch = 1;
