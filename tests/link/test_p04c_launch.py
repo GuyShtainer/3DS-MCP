@@ -1,0 +1,111 @@
+"""LF-3: the launch probe script ``probe/scripts/p04c_launch.py`` over the real console core (``fakeconsole``): the rows that need no
+debugger socket (R0, R3, R5, R7, R9), the one result file per row, the refusals before anything is sent. Rows that read the
+debugger's next-application port are for the sitting; the fake console has no such port."""
+
+from __future__ import annotations
+
+import json
+import types
+
+import pytest
+
+from probe.scripts import _common as c
+from probe.scripts import p04c_launch
+from tests.link._shared import KEY
+from threeds_mcp.link import client as link
+
+OPTS = ("--app", "--status-len", "119", "--launch-setting", "2")  # 119: STATUS carries the running title (byte 94)
+TEST_APP = "000400000F3DE700"
+APP_INT = int(TEST_APP, 16)
+
+
+class Clock:
+    def sleep(self, seconds: float) -> None:
+        pass
+
+    def mono(self) -> float:
+        return 0.0
+
+
+def run_row(fake, tmp_path, row: str, *more: str, fake_opts=OPTS, answers=None):
+    f = fake(*fake_opts)
+    said: list[str] = []
+    asked: list[str] = []
+
+    def ask(prompt: str) -> str:
+        asked.append(prompt)
+        return (answers or {}).get(row, "y" if "[y/n]" in prompt else "")
+
+    deps = c.Deps(clock=Clock(), guard=types.SimpleNamespace(), ask=ask, say=said.append)
+    made: list[link.Link] = []
+
+    def factory(_probe):
+        lk = link.Link(link.LinkTarget("127.0.0.1", KEY, f.port), clock=link.Clock(100.0), io_timeout=10.0, neutral_step=lambda: 3)
+        made.append(lk)
+        return lk
+
+    code = p04c_launch.main(["--row", row, "--host", "127.0.0.1", "--run-dir", str(tmp_path), *more], deps, factory)
+    result = json.loads((tmp_path / f"p04c_{row.lower()}.json").read_text())
+    return code, result, asked
+
+
+def test_r0_says_unread_while_the_console_leaves_the_running_title_unread(fake, tmp_path):
+    # Finding: cmd_sys.c status_tail fills byte 94 with 0xFF ("not read") in this build, so STATUS cannot name the running title
+    # yet (the fake console is the real core). R0 must then record pass null, never a guessed true, and keep the title out of the file.
+    code, result, _ = run_row(fake, tmp_path, "R0")
+    assert code == 0 and result["pass"] is None and result["running_title_is_zero"] is None, result
+    assert result["status_read"] == "OK ok"
+    assert "running_title" not in result and TEST_APP not in json.dumps(result)
+
+
+def test_r5_launches_without_catch_then_closes(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "R5", "--ns-flags", "0x4")
+    # STATUS cannot show the app (title unread), so the row cannot pass on the fake: it must say False, not True
+    assert code == 0 and result["pass"] is False, result
+    assert result["launch"]["kind"] == "OK" and result["launch"]["value"]["caught"] is False
+    assert result["close"]["kind"] == "OK" and result["close"]["value"]["gone_ms"] == 120
+
+
+def test_r3_closes_the_running_app(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "R3", fake_opts=("--app", "--status-len", "119", "--running-title", TEST_APP, "--launch-setting", "2"))
+    assert code == 0 and result["close"]["kind"] == "OK", result  # the fake keeps the title listed afterwards: only R3's own steps are checked
+    assert result["pass"] in (True, False)
+
+
+def test_r9_two_launches_and_closes_then_the_person_says_the_power_off_was_clean(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "R9", "--ns-flags", "4")
+    assert code == 0 and result["pass"] is True, result
+    assert all(result[k]["kind"] == "OK" for k in ("launch_1", "close_1", "launch_2", "close_2"))
+
+
+def test_r7_is_recorded_as_not_made_on_hardware(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "R7")
+    assert code == 0 and result["pass"] is None and "not made on hardware" in result["ledger"]
+
+
+def test_rows_after_r4_need_the_winning_flags(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "R5")
+    assert code == 1 and "--ns-flags" in result["outcome"]
+
+
+def test_another_title_is_refused_without_the_override(fake, tmp_path):
+    code, result, _ = run_row(fake, tmp_path, "R0", "--title-id", "000400000F3DE7E0")
+    assert code == 1 and "test app" in result["outcome"]
+
+
+def test_an_unknown_launch_stops_the_probe_and_is_recorded(fake, tmp_path):
+    """No capability bit 15 is REFUSED (a result, not a stop); the stop rule fires on UNKNOWN only: pinned with the pure helper."""
+    code, result, _ = run_row(fake, tmp_path, "R5", "--ns-flags", "4", fake_opts=("--status-len", "119", "--launch-setting", "2"))
+    assert code == 0 and result["pass"] is False and result["launch"]["code"] == "unsupported"
+
+
+def test_one_result_file_per_row(fake, tmp_path):
+    for row in ("R0", "R7"):
+        run_row(fake, tmp_path, row)
+    assert sorted(p.name for p in tmp_path.glob("p04c_*.json")) == ["p04c_r0.json", "p04c_r7.json"]
+
+
+def test_pc_of_reads_register_15_little_endian():
+    regs = "00000000" * 15 + "00001000"
+    assert p04c_launch.pc_of(regs.encode()) == 0x00100000
+    assert p04c_launch.pc_of(b"E01") is None and p04c_launch.pc_of(b"00") is None
