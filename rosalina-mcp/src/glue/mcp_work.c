@@ -19,6 +19,9 @@
 #include "plat.h"
 #include "cmd.h"
 #include "cmd_title.h"
+#ifdef MCP_LAUNCH
+#include "cmd_app.h"
+#endif
 #include "journal.h"
 #include "fsseq.h"
 #include "cmd_fs.h"
@@ -255,6 +258,9 @@ static bool start_link(bool from_page)
         cmd_title_set_protect(&g_cmd, ini.protect, ini.protect_count);
     }
 #endif
+#ifdef MCP_LAUNCH
+    cmd_app_init(&g_cmd); /* capability bit 15 from plat_app_available: ns:s opens now (LAUNCH-FIX-PLAN 4.1) */
+#endif
 #ifdef MCP_ARM
     g_cmd.caps_extra |= CMD_CAP_ARM; /* ARM and DISARM (M5-1): mcp_arm.c is in this build */
 #endif
@@ -270,6 +276,9 @@ static bool start_link(bool from_page)
     g_cmd.held_cap = cfg->held_cap_bytes; /* PLAN 2.4: 0 = no cap beyond the floor; the ledger in mcp_mem.c applies it */
     g_cmd.perm_bits = cfg->perm_bits;
     g_cmd.delete_setting = cfg->delete_setting;
+#ifdef MCP_LAUNCH
+    g_cmd.launch_setting = cfg->launch_setting;
+#endif
     McpMem_SetHeldCap(g_cmd.held_cap);
     g_cmd.held_total = McpMem_HeldTotal; /* the timing record's held_at_take */
 #ifdef MCP_SELFTEST_TIMING
@@ -349,6 +358,9 @@ void McpWork_ThreadMain(void)
                 (void)plat_arm_state(st);
                 McpBoot_Log("link_lost_low_memory", (u32)st[0] | ((u32)st[1] << 4), false); /* bytes 110 and 111 as they stand */
             }
+#ifdef MCP_LAUNCH
+            plat_app_disarm(); /* 4.3 step 8: no armed or caught context outlives the link */
+#endif
             if (cmd_work_busy(&g_cmd))
             {
                 g_stopping = true; /* S1: a job is still running: its replies go nowhere (cmd_session_gone), it is stepped to its end */
