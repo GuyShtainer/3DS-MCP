@@ -125,3 +125,48 @@ async def test_kill_of_a_fault_stopped_app_is_refused_with_no_detach_and_no_clos
             await arming.kill(None, Man())  # type: ignore[arg-type]
         assert caught.value.reason is Reason.CATCH_STOPPED and "HOME" in str(caught.value)
         assert c["close"] == [] and rig.next.sent("D") == [] and session.ended is None and rig.next.forbidden == []
+
+
+async def test_catch_end_close_runs_on_the_calling_tools_session_not_the_launch_one(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7c1 B2: the close of ``n3ds_catch_end(kill_if_stopped)`` gets the END call's GateSession (its effect mark, HOME press and deadline), never the finished launch one."""
+    from threeds_mcp.gdb.tools import end_catch_checked  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        seen: list[object] = []
+        h = hooks(rig, c)
+
+        async def close_app(s, title):
+            seen.append(s)
+            await h.close_app(s, title)
+
+        arming = LaunchArming(rig.client, type(h)(h.owned, h.arm, h.disarm, h.launch_app, close_app))
+        launch_session, end_session = object(), object()
+        await arming.launch(launch_session, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_break(0x100010, pid=77)
+        session = rig.client.catch_session
+        with anyio.fail_after(5):
+            while session.state != "stopped":
+                await anyio.sleep(0.02)
+        result = await end_catch_checked(rig.client, arming, end_session, kill_if_stopped=True)  # type: ignore[arg-type]
+        assert not result.is_error and seen == [end_session] and c["close"] == [TITLE]
+
+
+async def test_n3ds_kill_budget_covers_two_closes_and_the_home_press(isolated_env, tmp_path) -> None:
+    """LF-7c1 m5: on the link route the deadline is >= detach + two APP_CLOSE calls + a HOME press + the list proof + the DISARM step; stock stays 4 RSP timeouts."""
+    from tests.catch_support import catch_client  # noqa: PLC0415
+    from threeds_mcp.gdb import build_gdb_tools  # noqa: PLC0415
+    from threeds_mcp.gdb import tools as gdb_tools  # noqa: PLC0415
+    from threeds_mcp.install import link_launch  # noqa: PLC0415
+    from threeds_mcp.link import client as link_client  # noqa: PLC0415
+    from threeds_mcp.server.linkrun import FILE_MARGIN_S  # noqa: PLC0415
+
+    assert gdb_tools.APP_CLOSE_STEP_S >= link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S  # the copied numbers keep up with their sources
+    assert gdb_tools.HOME_STEP_S >= link_launch.CLOSE_HOME_SETTLE_S + 3.0
+    async with catch_client(tmp_path) as rig:
+        console, rsp = rig.g.rig.console, rig.g.rig.console.calibration.param("rsp_timeout_s")
+        linked = {s.name: s for s in build_gdb_tools(console, rig.g.client, link_hooks=gdb_tools.LinkHooks(None, None, None))}  # type: ignore[arg-type]
+        stock = {s.name: s for s in build_gdb_tools(console, rig.g.client)}
+        need = 3 * rsp + 2 * (link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S) + link_launch.CLOSE_HOME_SETTLE_S + 3.0 + gdb_tools.LINK_STEP_S
+        assert linked["n3ds_kill"].budget({}).deadline_s >= need
+        assert stock["n3ds_kill"].budget({}).deadline_s == 4 * rsp
