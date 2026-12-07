@@ -169,13 +169,13 @@ class TickingStub(FakeRspStub):
 
 TEST_TITLE_ID = 0x000400000F3DE700  # the test app (tools/own_title_ids.txt)
 LINK_KEY = bytes(range(32))  # a throwaway pairing key, loopback only
-LAUNCH_PID = 77
+LAUNCH_PID = 77  # the module's kernel pid; the GDB stub lists the process one higher (Luma's multiprocess numbering, LF-7 1.1)
 
 
 class LaunchLinkConsole(scripted_link.ScriptedConsole):
     """LF-6a: the e2e rig's Rosalina-MCP link: a console with capability bit 15 and a small PM model over the GDB stub's process list.
 
-    APP_LAUNCH puts the application in the stub's list (pid ``LAUNCH_PID``) and answers uncaught; APP_CLOSE takes it out of the list;
+    APP_LAUNCH puts the application in the stub's list (replies kernel pid ``LAUNCH_PID``, lists GDB pid ``LAUNCH_PID + 1``) and answers uncaught; APP_CLOSE takes it out of the list;
     STATUS names the running title (byte 94) from that list; OP_QUERY says NOT_SEEN (no frame here is ever lost). Nothing else is served:
     the other tools see no capability bit and stay on the stock route."""
 
@@ -199,7 +199,7 @@ class LaunchLinkConsole(scripted_link.ScriptedConsole):
         def launch(c: scripted_link.Conn, f: frames.Frame) -> None:
             self.frames_seen.append(f.type)
             if not self.running():
-                self.stub.processes.append(StubProcess(LAUNCH_PID, "0MCPTEST"))
+                self.stub.processes.append(StubProcess(LAUNCH_PID + 1, "0MCPTEST"))
             c.ok(struct.pack("<BIIIH", 0, LAUNCH_PID, 0, 0, 100))  # not caught, pid, PM flags, NS result, waited ms
 
         def close(c: scripted_link.Conn, f: frames.Frame) -> None:

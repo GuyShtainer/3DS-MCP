@@ -180,7 +180,7 @@ def settled(kind, code="x", value=None):
 async def test_hook_launch_ok_returns_caught_and_pid() -> None:
     runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(caught=True, pid=77)))
     got = await build_link_hooks(runner).launch_app(None, TITLE, True)  # type: ignore[arg-type,misc]
-    assert got == AppStart(True, 77)
+    assert got == AppStart(True, 78)  # the module's kernel pid 77 is GDB pid 78 (LF-7 1.1)
     kind, title, kw = runner.lk.calls[0]
     assert title == int(TITLE, 16) and kw["catch"] is True and kw["budget_s"] == 5.0 and runner.decided[0][0] == "n3ds_launch"
 
@@ -263,3 +263,121 @@ async def test_hook_keeps_the_modules_refusal_code_not_bad_argument(kind, code, 
     with pytest.raises(Refused) as caught:
         await build_link_hooks(runner).launch_app(None, TITLE, True)  # type: ignore[arg-type,misc]
     assert caught.value.reason is reason and code in caught.value.text
+
+
+# ---- LF-7b1: the GDB pid is the kernel pid + 1; close = APP_CLOSE, HOME and one retry on a refusal --------------------------
+async def test_hook_reply_pid_zero_stays_zero_for_the_osdata_match() -> None:
+    runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(caught=True, pid=0)))
+    assert await build_link_hooks(runner).launch_app(None, TITLE, True) == AppStart(True, 0)  # type: ignore[arg-type,misc]
+
+
+async def test_kernel_pid_41_attaches_gdb_pid_42(isolated_env, tmp_path, monkeypatch) -> None:
+    """Fail-first: without GDB_PID_OFFSET the BASE+3 stop (pid 42) is UNKNOWN "not the module's pid 41"."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        rig.next.app_pid = 42
+        rig.next.processes[:] = [StubProcess(42, "0MCPTEST")]
+        runner = FakeRunner(settled(link.ResultKind.OK, value=SimpleNamespace(caught=True, pid=41)))
+        real_hooks = build_link_hooks(runner)
+
+        class real:  # the module starts the app (it is listed under GDB pid 42), then the real hook maps its kernel pid 41
+            @staticmethod
+            async def launch_app(s, title, catch):
+                rig.g.stub.processes.append(StubProcess(42, "0MCPTEST"))
+                return await real_hooks.launch_app(s, title, catch)
+
+        h = hooks(rig, counts())
+        arming = LaunchArming(rig.client, LinkHooks(h.owned, h.arm, h.disarm, real.launch_app, h.close_app))
+        proc = await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        assert proc.pid == 42 and rig.client.catch_session is not None and rig.client.catch_session.pid == 42
+
+
+class SeqLink:
+    """A link whose APP_CLOSE answers come from a list, one per frame."""
+
+    last_status = None
+
+    def __init__(self, answers: list[link.Settled]) -> None:
+        self.answers, self.calls = list(answers), []
+
+    def app_close(self, title, **kw):
+        self.calls.append("close")
+        return self.answers.pop(0)
+
+
+class SeqRunner(FakeRunner):
+    def __init__(self, answers: list[link.Settled]) -> None:
+        super().__init__(None)
+        self.lk = SeqLink(answers)
+
+
+class HomeSession:
+    """A session that records plays; ``fail`` makes the play fail."""
+
+    def __init__(self, calls: list[str], *, fail: bool = False) -> None:
+        self.calls, self.fail = calls, fail
+        self.scripts: list = []
+        self.console = SimpleNamespace(calibration=SimpleNamespace(param=lambda name: {"press_hold_ms": 120, "press_gap_ms": 60}[name]))
+
+    async def play(self, script, *a, **kw):
+        self.calls.append("home")
+        self.scripts.append(script)
+        return SimpleNamespace(ok=not self.fail, error="the guard said no")
+
+
+def failed_close(code: str, detail: int = 0) -> link.Settled:
+    return link.Settled(link.ResultKind.FAILED, code, "test", "the console said no", b"", None, detail)
+
+
+@pytest.fixture
+def home_fast(monkeypatch):
+    from threeds_mcp.input.tools import home_script as real
+    from threeds_mcp.install import link_launch
+
+    monkeypatch.setattr(link_launch, "CLOSE_HOME_SETTLE_S", 0.0)
+    monkeypatch.setattr(link_launch, "home_script", lambda session: real(session, lambda: "L+Y"))
+
+
+async def test_close_refused_once_presses_home_once_then_ok(home_fast) -> None:
+    ok_close = settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900))
+    runner = SeqRunner([failed_close("ns", 0xC8A0), ok_close])
+    order: list[str] = []
+    runner.lk.calls = order
+    session = HomeSession(order)
+    await build_link_hooks(runner).close_app(session, TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close", "home", "close"]
+    assert [step.buttons for step in session.scripts[0]][0] == ("HOME",)
+
+
+async def test_close_refused_twice_is_failed_with_one_home(home_fast) -> None:
+    runner = SeqRunner([failed_close("ns"), failed_close("ns")])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Failed, match="stayed in front after HOME; close it from HOME"):
+        await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close", "home", "close"]
+
+
+async def test_close_first_answer_ok_presses_no_home(home_fast) -> None:
+    runner = SeqRunner([settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900))])
+    order: list[str] = []
+    runner.lk.calls = order
+    await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close"]
+
+
+async def test_close_failed_home_play_is_play_failed_and_no_second_close(home_fast) -> None:
+    runner = SeqRunner([failed_close("ns")])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Failed) as caught:
+        await build_link_hooks(runner).close_app(HomeSession(order, fail=True), TITLE)  # type: ignore[arg-type,misc]
+    assert caught.value.reason is Reason.PLAY_FAILED and order == ["close", "home"]
+
+
+async def test_close_io_0x4503_says_close_it_from_home_or_hold_power(home_fast) -> None:
+    runner = SeqRunner([failed_close("io", 0x4503)])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Failed, match="told to close and is still running: close it from HOME, or hold POWER"):
+        await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close"]  # no HOME for a refusal that is not NS

@@ -18,8 +18,11 @@ The clock lever (a boosted-job launch refusal) is NOT here: H1a-12 did not keep 
 
 from __future__ import annotations
 
+import anyio
+
 from threeds_mcp.gdb.client import AppStart
 from threeds_mcp.gdb.tools import LinkHooks
+from threeds_mcp.input.tools import home_script
 from threeds_mcp.install.link_install import LinkTitles
 from threeds_mcp.link import client as link
 from threeds_mcp.link.armstate import started_by_link as _started_by_link
@@ -32,7 +35,17 @@ from threeds_mcp.server.results import Failed, Reason, Refused, Unknown, ok
 DEBUGGER_BIT = 2
 APP_WAIT_MS = 15000  # the frame's wait (1000..30000): the host deadline is this plus 10 s (plan 4.3)
 APP_MODE_NS = 0  # route A: NS LaunchApplication
+GDB_PID_OFFSET = 1  # Luma's GDB pid is the kernel pid + 1 on a multiprocess session (sysmodules/rosalina/include/gdb/thread.h:12-20); the host always sends qSupported:multiprocess+
+CLOSE_HOME_SETTLE_S = 1.5  # after the HOME press, before the second APP_CLOSE: the app is sent to the background
+APP_IO_ORDERED = 0x4503  # APP_CLOSE FAILED io detail: the order was accepted, the title was not gone in 5 s (PROTOCOL.md, LF-7a)
+CLOSE_STAYED_FRONT_TEXT = "the app stayed in front after HOME; close it from HOME"
+CLOSE_STILL_RUNNING_TEXT = "the app was told to close and is still running: close it from HOME, or hold POWER"
 APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)
+
+
+def _gdb_pid(kernel_pid: int) -> int:
+    """The module's kernel pid as the GDB stub numbers it; 0 (unknown) stays 0 so the caller matches by osdata."""
+    return kernel_pid + GDB_PID_OFFSET if kernel_pid else 0
 
 
 _KEPT_REFUSALS = {"perm_off": Reason.FLAG_OFF, "not_owned": Reason.NOT_OWNED}  # the console refused before it changed anything
@@ -111,14 +124,35 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
         value = got.value
         if value is None and catch:  # OP_QUERY done-ok settled a lost reply: the title is held, its pid unknown (LF-6a, review finding 1)
             return AppStart(caught=True, pid=0)  # the caller matches the BASE+3 stop pid against osdata, else UNKNOWN
-        return AppStart(caught=bool(getattr(value, "caught", False)), pid=int(getattr(value, "pid", 0)))
+        return AppStart(caught=bool(getattr(value, "caught", False)), pid=_gdb_pid(int(getattr(value, "pid", 0))))
+
+    def is_ns_refusal(got: link.Settled | None) -> bool:
+        """APP_CLOSE FAILED ``NS``: the module's APT order was refused because the app is in front (LF-7a)."""
+        return got is not None and got.kind is link.ResultKind.FAILED and got.code == "ns"
+
+    def check_still_running(got: link.Settled | None) -> None:
+        """FAILED ``io`` 0x4503: the order was accepted and the app did not go within 5 s (LF-7a); the host cannot kill it."""
+        if got is not None and got.kind is link.ResultKind.FAILED and got.code == "io" and got.detail == APP_IO_ORDERED:
+            raise Failed(Reason.LINK_ERROR, f"APP_CLOSE: {CLOSE_STILL_RUNNING_TEXT}")
+
+    async def close_once(session: GateSession, title: int) -> link.Settled | None:
+        return await one(session, "n3ds_kill", CAP_APP_LAUNCH, lambda lk, b: lk.app_close(title, budget_s=b), "close the application")
 
     async def close_app(session: GateSession, title_id_hex: str) -> None:
+        """APP_CLOSE; if the module's order is refused (the app is in front), one HOME press and one more APP_CLOSE (ruling Q3). Nothing
+        is OK unless the module said OK; no kill, no second HOME."""
         title = int(title_id_hex, 16)
-        raise_for(
-            await one(session, "n3ds_kill", CAP_APP_LAUNCH, lambda lk, b: lk.app_close(title, budget_s=b), "close the application"),
-            "APP_CLOSE",
-        )  # fmt: skip
+        got = await close_once(session, title)
+        if is_ns_refusal(got):
+            outcome = await session.play(home_script(session))
+            if not outcome.ok:
+                raise Failed(Reason.PLAY_FAILED, f"APP_CLOSE was refused and the HOME press failed: {outcome.error}")
+            await anyio.sleep(CLOSE_HOME_SETTLE_S)
+            got = await close_once(session, title)
+            if is_ns_refusal(got):
+                raise Failed(Reason.LINK_ERROR, f"APP_CLOSE: {CLOSE_STAYED_FRONT_TEXT}")
+        check_still_running(got)
+        raise_for(got, "APP_CLOSE")
 
     return LinkHooks(owned=owned, arm=arm, disarm=disarm, launch_app=launch_app, close_app=close_app)
 
