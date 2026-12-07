@@ -97,13 +97,24 @@ async def test_two_different_link_frames_are_alive_with_no_context_and_no_clock(
     screens = StockScreens()
     verdict = await watch(deps_with(screens), SimpleNamespace(), "app", 5, "auto")
     assert verdict.alive and verdict.source == "shots"
+    assert "top shots over the link" in verdict.notes  # LF-9 (C1 row 8): the reply names the link route
     assert fake_link.asked == [SCREEN_TOP, SCREEN_TOP] and screens.calls == 0
 
 
 async def test_two_identical_link_frames_are_hung(fake_link) -> None:
     fake_link.frames = [picture(), picture()]
     verdict = await watch(deps_with(StockScreens()), SimpleNamespace(), "app", 5, "auto")
-    assert not verdict.alive and verdict.source == "shots"
+    assert not verdict.alive and verdict.source == "shots" and "top shots over the link" in verdict.notes
+
+
+async def test_the_stock_macro_shots_do_not_claim_the_link(fake_link) -> None:
+    class Stock(StockScreens):
+        async def shot(self, session: Any, which: str) -> ShotResult:
+            self.calls += 1
+            return SimpleNamespace(status="ok", images={"top": picture()}, note="")  # type: ignore[return-value]
+
+    verdict = await watch(deps_with(Stock(), target=lambda: None), SimpleNamespace(), "app", 5, "shots")
+    assert verdict.source == "shots" and "top shots over the link" not in verdict.notes
 
 
 async def test_no_link_probe_refused_stock_refused_the_refusal_holds_both_notes(fake_link) -> None:

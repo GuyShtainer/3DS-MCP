@@ -61,6 +61,7 @@ class HangDeps:
     stream_frame: Callable[[Any], Awaitable[bytes]] | None = None
     noise: Callable[[], float | None] = lambda: None
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep
+    shot_route: Callable[[], str] = lambda: ""  # LF-9 (C1 row 8): how the last shot came ("link" or ""); the shot verdict names the link route
     shot_deadline_s: Callable[[], float] = lambda: 0.0  # the screenshot service's deadline now (``Screens.shot_budget``); two of them join the budget of a shot source
 
 
@@ -126,7 +127,8 @@ async def _watch_pictures(deps: HangDeps, session: Any, seconds: int, take: Call
         moved, share = _changed(first, second, noise)
     except ImageError as exc:
         raise SourceUnavailable(f"the two pictures cannot be compared: {exc}") from exc
-    notes = [f"shot noise {DEFAULT_SHOT_NOISE} is a default: HK1 has not measured it yet (noise not calibrated)"] if measured is None else []
+    notes = ["top shots over the link"] if deps.shot_route() == "link" else []  # LF-9: sitting row H1 tells the link from the stock macro by this
+    notes += [f"shot noise {DEFAULT_SHOT_NOISE} is a default: HK1 has not measured it yet (noise not calibrated)"] if measured is None else []
     if moved:
         return Verdict(True, source, f"alive: screen changing ({share * 100:.1f} % of the picture moved in {seconds} s)", notes=notes)
     return Verdict(False, source, f"the screen did not change for {seconds} s ({share * 100:.2f} % of the picture moved)", notes=notes)

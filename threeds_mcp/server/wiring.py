@@ -533,9 +533,13 @@ def _hang_deps(
             raise SourceFailed(Reason.INTERNAL, "the link screenshot for the hang check had no top picture")
         return encode_png(pixels)
 
+    route = {"last": ""}
+
     async def shot(session: Any) -> bytes:
+        route["last"] = ""
         png = await anyio.to_thread.run_sync(link_top)
         if png is not None:
+            route["last"] = "link"
             return png
         got = await screens.shot(session, "top")
         if got.status != "ok" or "top" not in got.images:
@@ -546,7 +550,7 @@ def _hang_deps(
     def shot_deadline_s() -> float:
         return max(link_client.SHOT_DEADLINE_S, screens.shot_budget().deadline_s)
 
-    return HangDeps(counters=counters, shot=shot, noise=shot_noise, shot_deadline_s=shot_deadline_s)
+    return HangDeps(counters=counters, shot=shot, noise=shot_noise, shot_deadline_s=shot_deadline_s, shot_route=lambda: route["last"])
 
 
 def _console_host() -> str | None:
