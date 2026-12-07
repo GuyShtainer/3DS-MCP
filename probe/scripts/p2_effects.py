@@ -505,8 +505,8 @@ def l_app_pass(fx: Fx, manifest: dict, copy: dict, *, close: str) -> dict:
     if out["_name"] != name:                                          # F3: the process is not the manifest's
         if out["_name"] in fx.never or out["_name"].lower() in NEVER_KILL:
             raise c.StopProbe("the started process is not the manifest's and is not killable; tell Guy")
-        fx.kill("lapp")
-        raise c.StopProbe("the started process does not match the manifest's process name; it was closed with k")
+        raise c.StopProbe("the started process does not match the manifest's process name; no k was sent (an application is never sent k, "
+                          "LF-7c2): close it from HOME by hand and tell Guy")
     probe.attended("Watch the local-only app. Press Enter the moment its first screen shows.")
     boot_ms = round((fx.clock.mono() - t0) * 1000)
     t_screen = fx.clock.mono()

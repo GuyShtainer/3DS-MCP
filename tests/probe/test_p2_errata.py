@@ -301,7 +301,7 @@ def test_f3_manifest_name_must_match_the_started_process(fx_env):
     fx_env.rig.stub.title_names[LAPP_ID] = LAPP
     # E17 needs the manifest name too, so it was run first with the right one; E10 now sees a mismatch
     assert effects(fx_env, "e10", extra=("--l-app", "lapp")) == 1
-    assert "does not match the manifest" in res(fx_env, "e10")["outcome"] and fx_env.rig.stub.kill_log == [LAPP]
+    assert "does not match the manifest" in res(fx_env, "e10")["outcome"] and fx_env.rig.stub.kill_log == []  # LF-9: an application is never sent k
 
 
 def test_f4_changed_live_files_stop_e10_before_any_launch(fx_env):
