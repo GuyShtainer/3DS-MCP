@@ -128,3 +128,26 @@ async def test_kill_of_a_next_app_session_still_goes_through_close_app(isolated_
         await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
         assert await rig.client.kill_app("0MCPTEST", rig.close_app()) is True
         assert rig.closed == 1 and rig.next.forbidden == []
+
+
+async def test_a_not_listed_handover_of_a_vrun_application_session_sends_no_vkill(isolated_env, tmp_path, monkeypatch) -> None:
+    """C1-E 6 (the LF-6a residual): ``_handover``'s "not listed" path ended the session with ``kill_if_stopped``, which sent ``vKill``."""
+    from threeds_mcp.gdb.catch import CatchSession
+    from threeds_mcp.server.results import Unknown
+
+    calls = {"n": 0}
+
+    def application_after_the_launch_check(manifest) -> bool:  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        return calls["n"] > 1  # launch()'s own refusal sees False; the handover's ``session.application`` sees True
+
+    async def empty_osdata(self, annex: str = "processes") -> str:  # type: ignore[no-untyped-def]
+        return '<osdata type="processes"></osdata>'  # the app is not in the stopped session's process list
+
+    async with catch_client(tmp_path, flags=("gdb_attach", "gdb_kill", "gdb_launch_vrun")) as rig:
+        monkeypatch.setattr(GdbClient, "_is_application", staticmethod(application_after_the_launch_check))
+        monkeypatch.setattr(CatchSession, "osdata", empty_osdata)
+        rig.g.stub.processes[:] = [p for p in rig.g.stub.processes if p.name != "0MCPTEST"]
+        with pytest.raises(Unknown):  # the app may be stopped under a lost session: UNKNOWN, never a plain error
+            await rig.g.client.launch("0MCPTEST", catch=True)
+        assert rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == [], "an application is never vKilled"
