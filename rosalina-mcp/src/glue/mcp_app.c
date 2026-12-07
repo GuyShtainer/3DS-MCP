@@ -28,7 +28,6 @@
 #define NS_PORT_FULL 0xD0401834u /* srv: the service's port has no free session (src/core/sense_probe.h) */
 #define WAIT_STEP_NS 10000000ll  /* 10 ms */
 #define CLOSE_POLL_MS 5000u
-#define TERM_TIMEOUT_NS 3000000000ll
 #define DISARM_WAIT_NS 2000000000ll /* plan section 12: 2 s, then BUSY */
 
 extern GDBServer gdbServer;               /* menus/debugger.c */
@@ -55,18 +54,44 @@ static GDBContext *find_port(void)
     return NULL;
 }
 
-/* Lets a caught, not taken context's process run on, as debuggerDisable does (menus/debugger.c: the handle is closed, no client).
- * The caller holds the lock. */
-static void drop_caught(GDBContext *c)
+/* Takes the debug handle of a caught, not taken context (a context no client is on) and frees the slot; 0 when a client is on it
+ * or nothing is held. The caller holds the lock and releases the handle with release_debug after it has unlocked. */
+static Handle take_caught(GDBContext *c)
 {
+    Handle h = 0;
     if (c != NULL && !(c->flags & GDB_FLAG_USED))
     {
-        if (c->debug != 0)
-            svcCloseHandle(c->debug);
+        h = c->debug;
         c->debug = 0;
         c->flags = 0;
         c->localPort = 0;
     }
+    return h;
+}
+
+/* LF-7a (plan 1.3, review M7): lets the stopped process run on before the handle is closed, as upstream GDB_DetachFromProcess does
+ * (gdb.c): the pending debug events are fetched and continued, else a process caught at its start stays stopped after the close.
+ * Called outside every GDB lock: the calls wait on the kernel. Each loop is bounded by the 10 rounds and the kernel's event queue. */
+#define RELEASE_ROUNDS 10u
+#define RELEASE_SETTLE_NS 20000000ll /* 20 ms: a new event may follow a continue */
+static void release_debug(Handle h)
+{
+    DebugEventInfo ev;
+    u32 round;
+    if (h == 0)
+        return;
+    for (round = 0; round < RELEASE_ROUNDS; round++)
+    {
+        while (svcGetProcessDebugEvent(&ev, h) == 0)
+        {
+        }
+        while (svcContinueDebugEvent(h, (DebugFlags)0) == 0)
+        {
+        }
+        if (svcWaitSynchronization(h, RELEASE_SETTLE_NS) != 0)
+            break;
+    }
+    svcCloseHandle(h);
 }
 
 static Result ns_open(Handle *h)
@@ -220,14 +245,16 @@ int plat_app_wait(uint64_t tid, int catch_it, uint32_t wait_ms, PlatAppSeen *out
 
 void plat_app_release(void)
 {
+    Handle h = 0;
     GDB_LockAllContexts(&gdbServer);
     if (g_live)
     {
         GDBContext *f = find_port();
         if (f != NULL && f == g_ctx) /* only ours (LF-2B F3): a context the menu armed on BASE+3 is not ours to free */
-            drop_caught(f);
+            h = take_caught(f);
     }
     GDB_UnlockAllContexts(&gdbServer);
+    release_debug(h);
     g_live = false;
 }
 
@@ -246,8 +273,8 @@ static void disarm_task(void *arg)
     if (c != NULL)
     {
         Result q = PMDBG_RunQueuedProcess(&h);
-        if (h != 0)
-            svcCloseHandle(h);
+        release_debug(h);
+        h = 0;
         if ((u32)q == NOTHING_QUEUED) /* PM may have read the force flag just before DebugNext(false) and queue after this call (F5) */
         {
             g_late_at = plat_now_ms() + LATE_MS;
@@ -265,9 +292,10 @@ static void disarm_task(void *arg)
     {
         GDBContext *f = find_port();
         if (f == g_ctx) /* caught and not taken: the process runs on, uncaught */
-            drop_caught(f);
+            h = take_caught(f);
     }
     GDB_UnlockAllContexts(&gdbServer);
+    release_debug(h);
     g_live = false;
     g_disarm_done_seq = seq; /* a late task of an earlier, timed-out call ends with its own, older number */
 }
@@ -300,8 +328,7 @@ void plat_app_late(void)
     if (armed)
         return;
     PMDBG_RunQueuedProcess(&h);
-    if (h != 0)
-        svcCloseHandle(h);
+    release_debug(h);
 }
 
 int plat_app_taken(void)
@@ -319,6 +346,27 @@ int plat_app_taken(void)
     return taken;
 }
 
+/* LF-7a (plan 1.4, review M1/M2): APT OrderToCloseApplication, the order HOME gives (no kill: Guy's ruling Q2). APT:S, else APT:A,
+ * header 0x00210000 (Azahar apt_s.cpp: command 0x0021, no parameter; its reply is the result word). No APT lock is taken, as
+ * APT_HardwareResetAsync does (mcp_plat.c). Without HOME in front the order is refused and nothing is touched. */
+static Result apt_order_close(void)
+{
+    Handle h = 0;
+    Result r = srvGetServiceHandle(&h, "APT:S");
+    if (R_FAILED(r))
+        r = srvGetServiceHandle(&h, "APT:A");
+    if (R_SUCCEEDED(r))
+    {
+        u32 *cb = getThreadCommandBuffer();
+        cb[0] = IPC_MakeHeader(0x21, 0, 0); /* APT OrderToCloseApplication 0x00210000 */
+        r = svcSendSyncRequest(h);
+        if (R_SUCCEEDED(r))
+            r = (Result)cb[1];
+        svcCloseHandle(h);
+    }
+    return r;
+}
+
 int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
 {
     Handle h = 0;
@@ -334,25 +382,15 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
     {
         GDBContext *f = find_port();
         if (f != NULL && f == g_ctx)
-            drop_caught(f); /* not when a client is on it: drop_caught checks USED */
+            h = take_caught(f); /* not when a client is on it: take_caught checks USED */
         g_live = false;
     }
     GDB_UnlockAllContexts(&gdbServer);
-    r = ns_open(&h);
-    if (R_SUCCEEDED(r))
-    {
-        u32 *cb = getThreadCommandBuffer();
-        cb[0] = IPC_MakeHeader(0x3, 0, 0); /* NSS TerminateApplication 0x00030000 */
-        r = svcSendSyncRequest(h);
-        if (R_SUCCEEDED(r))
-            r = (Result)cb[1];
-        svcCloseHandle(h);
-    }
-    else if ((u32)r == NS_PORT_FULL)
-        return ns_rc(r, ns);
+    release_debug(h);
+    r = apt_order_close();
     *ns = (int32_t)r;
-    if (R_FAILED(r)) /* PM TerminateTitle: its 0 only means queued, the poll below is the proof (4.4) */
-        *pm = (int32_t)PMAPP_TerminateTitle(tid, TERM_TIMEOUT_NS);
+    if (R_FAILED(r))
+        return ns_rc(r, ns);
     t0 = plat_now_ms();
     for (;;)
     {
@@ -368,7 +406,7 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
         svcSleepThread(50000000ll);
     }
     *gone_ms = (uint16_t)CLOSE_POLL_MS;
-    return (R_FAILED(r) && *pm != 0) ? (int)r : PLAT_E_IO;
+    return PLAT_E_IO;
 }
 
 #endif /* MCP_LAUNCH */

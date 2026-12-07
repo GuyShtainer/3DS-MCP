@@ -66,6 +66,7 @@ ALLOW_EXTERNAL: dict[str, tuple[int, str]] = {
     "svcGetSystemInfo": _SVC, "svcGetProcessList": _SVC, "svcOpenProcess": _SVC, "svcGetProcessInfo": _SVC, "svcKernelSetState": _SVC, "svcCreateEvent": _SVC, "svcSignalEvent": _SVC, "svcClearEvent": _SVC,
     "svcArbitrateAddress": _SVC, "svcArbitrateAddressNoTimeout": _SVC, "svcGetThreadId": _SVC,
     "svcCreateMutex": _SVC, "svcReleaseMutex": _SVC, "svcOutputDebugString": _SVC,
+    "svcGetProcessDebugEvent": _SVC, "svcContinueDebugEvent": _SVC,  # LF-7a: release_debug
     "FSUSER_OpenFileDirectly": _IPC, "FSUSER_OpenArchive": _IPC, "FSUSER_CloseArchive": _IPC,
     "FSUSER_CreateDirectory": _IPC, "FSFILE_Close": _IPC, "FSFILE_GetSize": _IPC, "FSFILE_SetSize": _IPC,
     "FSFILE_Read": _IPC, "FSFILE_Write": _IPC, "FSFILE_Flush": _IPC,

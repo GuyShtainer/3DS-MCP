@@ -215,7 +215,7 @@ def test_every_console_code_of_app_close(lk_for):
     failed(lk.app_close(OTHER_APP), "protected")
     _, lk = lk_for(*opts("--app-close-stuck"))
     assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
-    failed(lk.app_close(TEST_APP), "io", 0x4502)
+    failed(lk.app_close(TEST_APP), "io", 0x4503)
 
 
 def test_a_failed_launch_leaves_the_next_one_free_after_the_disarm(lk_for):

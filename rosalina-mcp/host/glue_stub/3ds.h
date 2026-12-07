@@ -21,9 +21,16 @@ typedef struct {
     u8 padding[7];
 } FS_ProgramInfo;
 #define IPC_MakeHeader(cmd, norm, trans) (((u32)(cmd) << 16) | (((u32)(norm) & 0x3Fu) << 6) | ((u32)(trans) & 0x3Fu))
+typedef struct {
+    u32 type;
+} DebugEventInfo; /* LF-7a: only what the release loop passes through */
+typedef u32 DebugFlags;
 u32 *getThreadCommandBuffer(void);
 Result svcSendSyncRequest(Handle h);
 Result svcCloseHandle(Handle h);
+Result svcGetProcessDebugEvent(DebugEventInfo *info, Handle debug);
+Result svcContinueDebugEvent(Handle debug, DebugFlags flags);
+Result svcWaitSynchronization(Handle handle, s64 nanoseconds);
 void svcSleepThread(s64 ns);
 void srvSetBlockingPolicy(bool block);
 Result srvGetServiceHandle(Handle *h, const char *name);
