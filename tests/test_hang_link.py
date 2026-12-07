@@ -150,3 +150,10 @@ def test_one_clock_sample_says_it_needs_three_and_how_many_more(tmp_path) -> Non
     assert clock.sample_count() == 1
     text = clock_need_text(clock)
     assert "needs 3 clock samples (have 1)" in text and "n3ds_clock_refresh 2 more times" in text
+
+
+def test_a_hung_report_says_never_to_reboot_it() -> None:
+    from threeds_mcp.gdb.hang import HUNG_NEXT, Verdict, format_report  # noqa: PLC0415
+
+    lines = format_report(Verdict(False, "probe", "the frame counter stood still"), [])
+    assert HUNG_NEXT in lines and "do not n3ds_reboot" in HUNG_NEXT
