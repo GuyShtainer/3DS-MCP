@@ -22,13 +22,13 @@ SYSTEM = 0x0004001000F00001
 SCALE = 200.0
 OP = bytes(range(1, 17))
 FAST = 100
-CATCH_OPTS = ("--app", "--launch-setting", "2")
+CATCH_OPTS = ("--app", "--app-home-route", "--launch-setting", "2")  # --app-home-route: HOME is in front, so APP_CLOSE is accepted (LF-7c1 B6)
 
 
 def opts(*extra: str) -> tuple[str, ...]:
     """The fakeconsole options with the launcher on and allow_launch ``any``; the fake refuses a boolean --app-* switch given as the
     LAST argument (a parse quirk found by LF-3), so ``--launch-setting 2`` always closes the list."""
-    return ("--app", *extra, "--launch-setting", "2")
+    return ("--app", "--app-home-route", *extra, "--launch-setting", "2")
 
 
 # ------------------------------------------------------------------------------------------------ byte layouts
@@ -216,6 +216,17 @@ def test_every_console_code_of_app_close(lk_for):
     _, lk = lk_for(*opts("--app-close-stuck"))
     assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
     failed(lk.app_close(TEST_APP), "io", 0x4503)
+
+
+def test_close_with_the_app_in_front_is_refused_ns_with_an_apt_code_and_the_app_stays(lk_for):
+    """LF-7c1 B6: as the module, the fake refuses the APT order while the app is in front (no HOME press played); only the HOME route closes."""
+    _, lk = lk_for("--app", "--launch-setting", "2")  # no --app-home-route: the app is in front
+    assert lk.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
+    failed(lk.app_close(TEST_APP), "ns", 0xC8A0CFF0)
+    failed(lk.app_close(TEST_APP), "ns", 0xC8A0CFF0)  # nothing changed: the app still runs and still refuses
+    _, home = lk_for(*CATCH_OPTS)
+    assert home.app_launch(TEST_APP, mode=0, catch=False, wait_ms=5000).kind is ResultKind.OK
+    assert home.app_close(TEST_APP).kind is ResultKind.OK
 
 
 def test_a_failed_launch_leaves_the_next_one_free_after_the_disarm(lk_for):
