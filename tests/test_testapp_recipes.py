@@ -262,14 +262,15 @@ def _plan_text(text, specs):
 
 def test_the_soak_recipe_is_priced_by_the_real_probe_hang_and_preflight_budgets(tmp_path, real):
     """No fake budgets: pass 0 (probe, hang and preflight) costs 202.5 s and the others (probe and hang) 163 s, both over every_s = 60, so
-    each pass "may be late"; every call fits the 600 s cap and the lease fits ``LEASE_MAX_MINUTES``. These figures move with the real tools."""
+    each pass "may be late"; every call fits the 600 s cap and the lease fits ``LEASE_MAX_MINUTES``. These figures move with the real tools.
+    The lease is 1405.5 s: it was 1363.5 s until the ``n3ds_kill`` budget took a second close and a HOME press (+42 s, m5, LF-7c1)."""
     got = _plan("soak", real, tmp_path)
     rep = got.repeat
     assert rep is not None and (rep.times, rep.every_s) == (5, 60)
     assert rep.pass_worst_s == pytest.approx((202.5, 163.0, 163.0, 163.0, 163.0))
     assert rep.late_risk == (0, 1, 2, 3, 4) and any("may be late" in n for n in got.notes)
     assert all(rep.every_s + w + got.finally_budget_s <= 600 for w in rep.pass_worst_s)
-    assert got.lease_required_s == pytest.approx(1363.5) and got.lease_required_s <= 120 * 60
+    assert got.lease_required_s == pytest.approx(1405.5) and got.lease_required_s <= 120 * 60
     assert {"n3ds_probe_counters", "n3ds_hang_check", "n3ds_preflight", "n3ds_soak_summary"} <= set(got.tools_called)
 
 
