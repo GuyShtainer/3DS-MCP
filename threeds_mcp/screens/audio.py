@@ -22,12 +22,23 @@ import sys
 import time
 import wave
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 
+from threeds_mcp.appprobe.sound import (
+    POLL_S,
+    ChunkError,
+    Clip,
+    SoundLinkError,
+    StartAnswer,
+    pull_chunks,
+    stitch,
+    write_clip,
+)
+from threeds_mcp.appprobe.transport_files import ProbeFailed
 from threeds_mcp.config import state_dir
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
@@ -50,6 +61,14 @@ STIMULI_LOCK = "stimuli.lock"  # one picture or sound at a time on the Mac (K15)
 LIST_TIMEOUT_S = 8.0
 CAPTURE_SLACK_S = 10.0
 ANALYSIS_PER_CAPTURE_S = 0.1  # S3: the analysis of a cable clip grows with it (300 s took 11.5 s at load 20); the budget adds this per second
+LINK = "link"  # the third input (mcp-336): the app's own sound tap, pulled over the link
+SOUND_MODES = ("mono", "stereo", "full")
+SOUND_CHUNK_S = {"mono": 2.0, "stereo": 1.0, "full": 0.5}  # one chunk's length in seconds (plan 3.1)
+SOUND_START_BUDGET_S = 10.0  # the sound request's own budget when the source does not price it
+SOUND_END_SLACK_S = 10.0
+SOUND_EDGE_MS = 2.0  # a click this close to a removed span's edge is not counted; a gap this close is "touching"
+COVERAGE_PARTIAL = 0.90
+NO_DRY = 0xFFFFFFFF  # a chunk's "ran dry" field when the helper could not read it
 ROOM_SOUND = "room sound"
 FULL_SCALE = 32768.0
 FLOOR_DB = -120.0
@@ -239,14 +258,25 @@ def _release(held: _Held) -> None:
     os.close(held.fd)
 
 
+_SAFE_ID = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def sound_lock_name(console_id: str) -> str:
+    """The per-console lock of a link sound capture (``sound-<console_id>.lock``; an id with odd characters is made safe)."""
+    return f"sound-{_SAFE_ID.sub('_', console_id)[:40] or 'n1'}.lock"
+
+
 @contextlib.contextmanager
-def capture_locks(directory: Path, console_id: str = "n1") -> Iterator[None]:
-    """Hold ``audio.lock`` and one stream slot for the capture; raise ``Refused`` ``audio_busy`` or ``stream_busy``."""
+def capture_locks(directory: Path, console_id: str = "n1", *, link: bool = False) -> Iterator[None]:
+    """Hold ``audio.lock`` and one stream slot for the capture; raise ``Refused`` ``audio_busy`` or ``stream_busy``. With ``link`` the
+    Mac's ``audio.lock`` is not taken (the link capture reads no Mac input): the per-console ``sound-<console_id>.lock`` is, so a
+    second link capture of the same console is ``audio_busy`` and a cable capture beside it is not (SOUND-WIFI-PLAN 4.2)."""
     folder = directory / BUDGET_FOLDER
     record = {"pid": os.getpid(), "console": console_id, "tool": "n3ds_audio_capture", "since": time.time()}
-    audio = _try_lock(folder, AUDIO_LOCK, record)
+    audio = _try_lock(folder, sound_lock_name(console_id) if link else AUDIO_LOCK, record)
     if isinstance(audio, str):
-        raise Refused(Reason.AUDIO_BUSY, f"another capture holds the Mac's audio input ({audio})")
+        what = f"another link sound capture of this console is running ({audio})" if link else f"another capture holds the Mac's audio input ({audio})"
+        raise Refused(Reason.AUDIO_BUSY, what)
     held = [audio]
     try:
         slot: _Held | str = "none"
@@ -457,29 +487,38 @@ def analyse(samples: Sequence[int], rate: int) -> Analysis:
 
 
 def max_seconds(input_name: object) -> float:
-    """The longest capture for ``input_name``: ``MAX_CABLE_SECONDS`` for "cable", ``MAX_SECONDS`` for anything else."""
-    return MAX_CABLE_SECONDS if input_name == "cable" else MAX_SECONDS
+    """The longest capture for ``input_name``: ``MAX_CABLE_SECONDS`` for "cable" and "link", ``MAX_SECONDS`` for anything else."""
+    return MAX_CABLE_SECONDS if input_name in ("cable", LINK) else MAX_SECONDS
 
 
-def read_wav(path: Path, longest: float = MAX_SECONDS) -> tuple[list[int], int]:
-    """The samples and rate of a 16-bit mono WAV of at most about ``longest`` seconds; raise ``AudioError`` for anything else."""
+def read_wav(path: Path, longest: float = MAX_SECONDS, *, header: bool = False) -> tuple[list[int], int]:
+    """The samples and rate of a 16-bit mono WAV of at most about ``longest`` seconds; raise ``AudioError`` for anything else.
+    With ``header`` (a link clip, mcp-336) the rate (16,364 or 32,728 Hz) and the channels (1 or 2) are the file's own: a stereo
+    clip is returned as the mono mix ``(L + R) // 2`` and the size guard counts the file's own rate and channels."""
     try:
-        if path.stat().st_size > (longest + 1) * SAMPLE_RATE * 2 + 4096:
-            raise AudioError("the clip is larger than a capture of the longest length can be")
         with wave.open(str(path), "rb") as handle:
-            if handle.getsampwidth() != 2 or handle.getnchannels() != 1:
+            channels, rate = handle.getnchannels(), handle.getframerate()
+            if handle.getsampwidth() != 2 or channels not in ((1, 2) if header else (1,)):
                 raise AudioError("the clip is not 16-bit mono")
-            rate = handle.getframerate()
-            if rate != SAMPLE_RATE:
+            if rate not in ((16364, 32728) if header else (SAMPLE_RATE,)):
                 raise AudioError("the clip is not at the rate that was asked for")
+            if handle.getnframes() > (longest + 1) * rate or path.stat().st_size > (longest + 1) * rate * channels * 2 + 4096:
+                raise AudioError("the clip is larger than a capture of the longest length can be")
             raw = handle.readframes(handle.getnframes())
     except (wave.Error, EOFError, OSError) as exc:
         raise AudioError(f"the clip is not a readable WAV ({type(exc).__name__})") from exc
     samples = array.array("h")
-    samples.frombytes(raw[: len(raw) // 2 * 2])
+    samples.frombytes(raw[: len(raw) // (2 * channels) * 2 * channels])
     if sys.byteorder == "big":
         samples.byteswap()
-    return samples.tolist(), rate
+    return (mono_mix(samples, channels) if channels == 2 else samples.tolist()), rate
+
+
+def mono_mix(samples: Sequence[int], channels: int) -> list[int]:
+    """``samples`` (interleaved) as one channel: for two channels ``(L + R) // 2``."""
+    if channels == 1:
+        return list(samples)
+    return [(samples[i] + samples[i + 1]) // 2 for i in range(0, len(samples) - 1, 2)]
 
 
 def _text_loudness(values: Sequence[int]) -> str:
@@ -519,22 +558,153 @@ def dry_note(before: int | None, after: int | None, gaps: int) -> str:
             f"gaps heard {gaps}")
 
 
+# ---- the link input (mcp-336, SOUND-WIFI-PLAN 4.1 and 4.2) -------------------------------------------------------------
+@dataclass(frozen=True)
+class SoundStart:
+    """What a sound request returned: the app's 28-byte answer and the session and seq that name the chunk files."""
+
+    answer: StartAnswer
+    session: int
+    seq: int
+    app: str = ""
+
+
+class SoundSource(Protocol):
+    """What the link input needs of the console side (the wiring builds one over the probe service and the link; tests inject a fake).
+
+    No method may take the stock vFile road: a link that is down is ``link_up() -> False`` or a :class:`SoundLinkError` (M2)."""
+
+    def resolve_app(self, requested: str) -> str: ...
+    def start_budget_s(self) -> float: ...
+    async def link_up(self) -> bool: ...
+    async def debugger_on(self) -> bool: ...
+    async def start(self, session: GateSession, app: str, seconds: int, mode: str) -> SoundStart: ...
+    async def stop(self, session: GateSession, app: str) -> None: ...
+    async def exists(self, start: SoundStart, name: str) -> bool: ...
+    async def get(self, start: SoundStart, name: str) -> bytes: ...
+    def close(self) -> None: ...
+
+
+def _inside(gap: tuple[float, float], span: tuple[float, float]) -> bool:
+    return span[0] - SOUND_EDGE_MS <= gap[0] and gap[1] <= span[1] + SOUND_EDGE_MS
+
+
+def _touches(gap: tuple[float, float], span: tuple[float, float]) -> bool:
+    return gap[0] <= span[1] + SOUND_EDGE_MS and span[0] - SOUND_EDGE_MS <= gap[1]
+
+
+def mask_gaps(a: Analysis, clip: Clip) -> tuple[Analysis, int]:
+    """M4: the audio gaps of ``a`` with the capture holes taken out, and how many gaps only touch one.
+
+    A gap wholly inside a ``link_gaps``, ``sd_drops``, ``stopped`` or ``suspended`` span is a hole of the capture, not app sound, and
+    is removed; a gap that only touches one is "inconclusive" and is counted apart (not in the gaps). ``tap_gaps`` (a ring
+    overrun) never remove or touch-mask a gap: the starve a K14 check looks for stays counted. A click within 2 ms of a removed
+    span's edge is not counted."""
+    spans = [(row["start_ms"], row["end_ms"]) for name in ("link_gaps", "sd_drops", "stopped", "suspended") for row in getattr(clip, name)]
+    kept: list[tuple[int, int]] = []
+    inconclusive = 0
+    removed_edges: list[float] = []
+    for start, length in a.gaps:
+        gap = (float(start), float(start + length))
+        inside = next((sp for sp in spans if _inside(gap, sp)), None)
+        if inside is not None:
+            removed_edges.extend(inside)
+        elif any(_touches(gap, sp) for sp in spans):
+            inconclusive += 1
+        else:
+            kept.append((start, length))
+    clicks = tuple(ms for ms in a.click_ms if not any(abs(ms - edge) <= SOUND_EDGE_MS for edge in removed_edges))
+    return replace(a, gaps=tuple(kept), clicks=len(clicks), click_ms=clicks, zero=False), inconclusive
+
+
+def _span_ms(rows: Sequence[dict[str, Any]]) -> float:
+    return round(sum(r["end_ms"] - r["start_ms"] for r in rows), 1)
+
+
+def _span_list(rows: Sequence[dict[str, Any]], *, cause: bool = False) -> str:
+    return ";".join(f"{r['start_ms']:g}+{round(r['end_ms'] - r['start_ms'], 1):g}" + (f":{r.get('cause', 'lost')}" if cause else "")
+                    for r in rows[:MAX_LISTED_GAPS])
+
+
+def link_coverage(clip: Clip) -> float:
+    """Received milliseconds over requested: a link gap, an SD drop or a ring overrun is missing; stopped and suspended spans count as received."""
+    total = clip.frames * 1000.0 / clip.rate
+    missing = _span_ms(clip.link_gaps) + _span_ms(clip.sd_drops) + _span_ms(clip.tap_gaps)
+    return 1.0 if total <= 0 else round(max(0.0, 1.0 - min(missing, total) / total), 3)
+
+
+def link_budget_s(seconds: float, mode: str, start_s: float = SOUND_START_BUDGET_S) -> float:
+    """Seconds, the request's own budget, one chunk length, the end slack and the analysis allowance: 352 s for 300 s of mono."""
+    return seconds + start_s + SOUND_CHUNK_S.get(mode, 2.0) + SOUND_END_SLACK_S + seconds * ANALYSIS_PER_CAPTURE_S
+
+
 # ---- the tool --------------------------------------------------------------------------------------------------------
 def _stamp(now: float) -> str:
     moment = dt.datetime.fromtimestamp(now, dt.UTC)
     return moment.strftime("%Y%m%dT%H%M%S") + f"{moment.microsecond // 1000:03d}"
 
 
-def audio_budget(args: Any) -> ToolBudget:
+def audio_budget(args: Any, link_start_s: float = SOUND_START_BUDGET_S) -> ToolBudget:
     """Capture length plus the device listing and the analysis; no input is sent to the console (lease 0). The length is
-    clamped at the input's own cap (300 s for the cable, 30 s for the room). The cable's analysis is a long one, so it gets
-    ``ANALYSIS_PER_CAPTURE_S`` more per second (S3): a 300 s capture gets 358 s, a 30 s room capture 58 s."""
+    clamped at the input's own cap (300 s for the cable and the link, 30 s for the room). The cable's analysis is a long one, so it
+    gets ``ANALYSIS_PER_CAPTURE_S`` more per second (S3): a 300 s capture gets 358 s, a 30 s room capture 58 s. The link input has
+    no device listing: its budget is :func:`link_budget_s` (352 s for 300 s of mono)."""
     raw = args.get("seconds", 5.0)
     seconds = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 5.0
     input_name = args.get("input", "cable")
     length = min(max(seconds, MIN_SECONDS), max_seconds(input_name))
+    if input_name == LINK:
+        mode = args.get("mode", "mono")
+        return ToolBudget(link_budget_s(float(math.ceil(length)), mode if mode in SOUND_MODES else "mono", link_start_s), 0.0)
     allowance = length * ANALYSIS_PER_CAPTURE_S if input_name == "cable" else 0.0
     return ToolBudget(length + LIST_TIMEOUT_S + CAPTURE_SLACK_S + 10.0 + allowance, 0.0)
+
+
+def _link_result(clip: Clip, pulled: Any, out: Path, mode: str) -> ToolResult:
+    """The OK reply of a link capture: K14's keys plus the link's (plan 4.2). The tool stays OK on drops, stops and suspends: they are
+    counted and named; a coverage under 90 percent says "partial" in the text."""
+    mixed = mono_mix(clip.samples, clip.channels)
+    raw = analyse(mixed, clip.rate)
+    result, inconclusive = mask_gaps(raw, clip)
+    chunks = pulled.chunks
+    drys = [c.dry for _n, c in sorted(chunks.items()) if c.dry != NO_DRY]
+    before, after = (drys[0], drys[-1]) if drys else (None, None)
+    coverage = link_coverage(clip)
+    seen = any(c.frames for c in chunks.values())
+    link_ms, stopped_ms, suspended_ms = _span_ms(clip.link_gaps), _span_ms(clip.stopped), _span_ms(clip.suspended)
+    gap_check = "inconclusive" if inconclusive else "ok"
+    notes = [f"link sound {mode}, {clip.rate} Hz, {clip.channels} channel(s): {len(chunks)} chunk(s), coverage {coverage:.2f}"]
+    if not seen:
+        notes.append("no sound during the capture")
+    if coverage < COVERAGE_PARTIAL:
+        notes.append(f"partial: {coverage * clip.frames / clip.rate:.1f} of {clip.frames / clip.rate:.1f} s received")
+    if clip.link_gaps or pulled.lost:
+        notes.append(f"{len(clip.link_gaps)} link gap(s) ({link_ms:g} ms)")
+    if clip.tap_gaps:
+        notes.append(f"{len(clip.tap_gaps)} ring overrun(s)")
+    if clip.sd_drops:
+        notes.append(f"{len(clip.sd_drops)} SD drop(s)")
+    if clip.bad_chunks:
+        notes.append(f"{len(clip.bad_chunks)} bad chunk(s)")
+    if inconclusive:
+        notes.append(f"gap check inconclusive ({inconclusive} gap(s) touch a capture hole)")
+    text = describe(result, room=False) + "; " + dry_note(before, after, len(result.gaps)) + "; " + ", ".join(notes)
+    check_no_raw_bytes(text)
+    data: dict[str, Any] = {
+        "file": out.name, "seconds": round(result.seconds, 2), "rate": result.rate,
+        "peak_dbfs": round(result.peak_db, 1), "rms_dbfs": round(result.rms_db, 1),
+        "loudness_db_per_100ms": ";".join(map(str, result.loudness_db)),
+        "silent": result.silent, "frequency_hz": result.frequency_hz, "clicks": result.clicks, "clipped": result.clipped,
+        "gaps": len(result.gaps), "gap_list_ms": ";".join(f"{s}+{n}" for s, n in result.gaps[:MAX_LISTED_GAPS]),
+        "ndsp_dry_before": before, "ndsp_dry_after": after, "room_sound": False,
+        "input": LINK, "mode": mode, "channels": clip.channels, "chunks": len(chunks), "chunks_dropped": len(clip.sd_drops),
+        "bad_chunks": len(clip.bad_chunks), "coverage": coverage, "gap_check": gap_check, "gaps_inconclusive": inconclusive,
+        "tap_gap_list_ms": _span_list(clip.tap_gaps), "ring_overruns": len(clip.tap_gaps), "sd_drops": len(clip.sd_drops),
+        "link_gap_ms": link_ms, "link_gap_list_ms": _span_list(clip.link_gaps, cause=True),
+        "stopped_ms": stopped_ms, "stopped_list_ms": _span_list(clip.stopped), "suspended_ms": suspended_ms,
+        "sound_seen": seen, "tap": "dsp mix",
+    }  # fmt: skip
+    return ok(text, **data)
 
 
 def build_audio_tools(
@@ -545,19 +715,32 @@ def build_audio_tools(
     dry_reader: DryReader | None = None,
     clock: Callable[[], float] = time.time,
     directory: Callable[[], Path] = state_dir,
+    sound_source: SoundSource | None = None,
+    sleep: Callable[[float], Awaitable[object]] = anyio.sleep,
+    mono: Callable[[], float] = time.monotonic,
 ) -> list[ToolSpec]:
     """The ``n3ds_audio_capture`` spec. ``runner`` is injected as in ``screens/camera.py``; ``dry_reader`` reads the ndsp "ran
-    dry" counter of the running helper v2 app (None where nothing can); ``directory`` is the state folder."""
+    dry" counter of the running helper v2 app (None where nothing can); ``directory`` is the state folder. ``sound_source`` is the
+    console side of ``input="link"`` (None: that input is refused); ``sleep`` and ``mono`` are the link pull's clock."""
 
-    async def n3ds_audio_capture(session: GateSession, seconds: float = 5.0, input: str = "cable") -> ToolResult:  # noqa: A002
+    def budget(args: Any) -> ToolBudget:
+        return audio_budget(args, SOUND_START_BUDGET_S if sound_source is None else sound_source.start_budget_s())
+
+    async def n3ds_audio_capture(session: GateSession, seconds: float = 5.0, input: str = "cable", mode: str = "mono", app: str = "") -> ToolResult:  # noqa: A002
         """Record 1 to 300 s (input="room": 1 to 30 s) from the Mac's audio input (input="cable": the console's headphone socket plugged into a Mac audio input named in THREEDS_MCP_AUDIO_DEVICE)
         with ffmpeg and report numbers: peak and RMS in dBFS, a loudness figure per 100 ms, the strongest frequency, clicks and
         gaps (near-silent stretches inside a tone). With a helper v2 build running the ndsp "ran dry" counter is read before
         and after and put beside the gaps. input="room" uses the Mac's own microphone and is REFUSED unless Guy said yes for
         this run; the reply then says "room sound". The clip stays in the run folder; the reply carries numbers only.
-        One capture at a time on the Mac (audio_busy), and it uses one of the two stream slots (stream_busy)."""
-        if input not in ("cable", "room"):
-            return refused(Reason.BAD_ARGUMENT, 'input is "cable" or "room"')
+        input="link" (1 to 300 s) takes the sound over the link from an MCPPROBE app built with the sound tap (app: its manifest name,
+        optional when one manifest has a probe): no cable, no ffmpeg. mode is "mono" (16,364 Hz, the default), "stereo" or "full"
+        (32,728 Hz); the last two are REFUSED while the debugger is on. The reply adds the chunks, the coverage, the lists of link,
+        tap, SD, stopped and suspended spans and gap_check ("inconclusive" when an audio gap touches a capture hole).
+        One capture at a time on the Mac (audio_busy; a link capture holds its console's own lock), and it uses one of the two stream slots (stream_busy)."""
+        if input not in ("cable", "room", LINK):
+            return refused(Reason.BAD_ARGUMENT, 'input is "cable", "room" or "link"')
+        if mode not in SOUND_MODES or (mode != "mono" and input != LINK):
+            return refused(Reason.BAD_ARGUMENT, 'mode is "mono", "stereo" or "full", and only input="link" takes more than "mono"')
         longest = max_seconds(input)
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not MIN_SECONDS <= seconds <= longest:
             return refused(Reason.BAD_ARGUMENT, f"seconds is {MIN_SECONDS:g} to {longest:g} for input={input}")
@@ -568,21 +751,87 @@ def build_audio_tools(
         run_name = Path(str(current.folder)).name if current is not None else None
         if room and not room_mic_yes(state, run_name):
             return refused(Reason.ROOM_MIC_NOT_ALLOWED, "the room microphone needs Guy's yes for this run")
-        plat = platform or sys.platform
-        if plat != "darwin":
-            return refused(Reason.AUDIO_INPUT_ABSENT, "audio capture is wired for the Mac's avfoundation input only")
+        if input == LINK:
+            if sound_source is None:
+                return refused(Reason.AUDIO_INPUT_ABSENT, "this server has no link sound source wired")
+        else:
+            plat = platform or sys.platform
+            if plat != "darwin":
+                return refused(Reason.AUDIO_INPUT_ABSENT, "audio capture is wired for the Mac's avfoundation input only")
         try:
-            out = evidence_path(state / current.folder if current is not None else state, "audio",
-                                f"audio-{_stamp(clock())}.wav")
+            folder = state / current.folder if current is not None else state
+            out = evidence_path(folder, "audio", f"audio-{_stamp(clock())}.wav")
+            side = evidence_path(folder, "audio", out.with_suffix(".json").name) if input == LINK else None
         except EvidenceRefused as exc:
             return refused(Reason.PATH_POLICY, f"the clip cannot be saved: {exc}")
         try:
+            if input == LINK:
+                assert sound_source is not None and side is not None  # noqa: S101
+                try:
+                    with capture_locks(state, getattr(console, "console_id", "n1"), link=True):
+                        return await _capture_link(session, sound_source, math.ceil(seconds), mode, app, out, side)
+                finally:
+                    sound_source.close()
             with capture_locks(state, getattr(console, "console_id", "n1")):
                 return await _capture(session, float(seconds), room, out)
         except Refused as exc:
             return refused(exc.reason, exc.text)
-        except AudioError as exc:
+        except (AudioError, ChunkError) as exc:
             return failed(Reason.INTERNAL, str(exc))
+
+    async def _stop_quietly(session: GateSession, src: SoundSource, app: str) -> None:
+        """Best effort, shielded from a cancel: ask the app to stop its tap (cmd 13, arg 0). An error here is not the tool's."""
+        with anyio.CancelScope(shield=True):
+            try:
+                await src.stop(session, app)
+            except Exception:  # noqa: BLE001 - a stop that cannot be sent is not a second failure; the app ends its own capture
+                return
+
+    async def _capture_link(session: GateSession, src: SoundSource, seconds: int, mode: str, requested_app: str, out: Path, side: Path) -> ToolResult:
+        app = src.resolve_app(requested_app)
+        if not await src.link_up():  # M2: no stock vFile road for sound, ever
+            return refused(Reason.LINK_UNREACHABLE, "the link is not up, and a sound capture never takes the stock vFile road")
+        if mode != "mono" and await src.debugger_on():  # byte 111; an unreadable byte counts as on
+            return refused(Reason.SOUND_RATE_TOO_HIGH, f"mode {mode} is refused while the debugger is on (or STATUS byte 111 cannot be read)")
+        try:
+            begun = await src.start(session, app, seconds, mode)
+        except Refused as exc:
+            if exc.reason is Reason.PROBE_ABI:
+                return refused(Reason.SOUND_TAP_ABSENT, exc.text)
+            raise
+        except ProbeFailed as exc:
+            await _stop_quietly(session, src, app)
+            return failed(exc.reason, f"the sound request was not answered ({exc.text}); it may have started; a stop was sent")
+        answer = begun.answer
+        if answer.status == 1:
+            return refused(Reason.SOUND_TAP_ABSENT, "the app answered that it has no sound tap (built with MCPPROBE_SND 0)")
+        if answer.status not in (0, 3) or answer.rate not in (16364, 32728) or answer.channels not in (1, 2):
+            await _stop_quietly(session, src, app)
+            return failed(Reason.INTERNAL, f"the sound request was answered with status {answer.status}, rate {answer.rate}, {answer.channels} channel(s); a stop was sent")
+        finished = False
+        try:
+            try:
+                pulled = await pull_chunks(
+                    lambda name: src.exists(begun, name), lambda name: src.get(begun, name), begun.session, begun.seq,
+                    seconds=float(seconds), chunk_seconds=answer.chunk_frames / answer.rate, sleep=sleep, clock=mono, poll_s=POLL_S,
+                )  # fmt: skip
+            except SoundLinkError as exc:
+                finished = True
+                await _stop_quietly(session, src, app)
+                return refused(Reason.LINK_UNREACHABLE, f"the link was lost before the first sound chunk ({exc}); a stop was sent")
+            finished = True
+        finally:
+            if not finished:  # a cancel or the budget: the app is told to stop its tap
+                await _stop_quietly(session, src, app)
+        if not pulled.chunks and not pulled.lost:
+            raise Unknown(Reason.SOUND_NONE_RECEIVED, "the sound capture was started and no chunk arrived, not even the end chunk: the app, its card or the link vanished")
+        clip = stitch(pulled.chunks, pulled.lost, rate=answer.rate, channels=answer.channels, seconds=float(seconds),
+                      start_tick=answer.start_tick, tail_lost=pulled.tail_lost)
+        try:
+            await anyio.to_thread.run_sync(lambda: write_clip(clip, out, side))
+        except OSError as exc:
+            return failed(Reason.INTERNAL, f"the clip cannot be written: {exc.strerror or type(exc).__name__}")
+        return await anyio.to_thread.run_sync(lambda: _link_result(clip, pulled, out, mode))
 
     async def _capture(session: GateSession, seconds: float, room: bool, out: Path) -> ToolResult:
         try:
@@ -631,8 +880,9 @@ def build_audio_tools(
             return None
 
     # STREAM_BUSY is left out on purpose: it is MULTI-CONSOLE's reason (MC_REASONS), its line is written by MC-1b2.
-    return [ToolSpec("n3ds_audio_capture", n3ds_audio_capture, Kind.CONSOLE, n3ds_audio_capture.__doc__ or "", audio_budget,
-                     reasons=frozenset({Reason.AUDIO_INPUT_ABSENT, Reason.ROOM_MIC_NOT_ALLOWED, Reason.AUDIO_BUSY}))]
+    return [ToolSpec("n3ds_audio_capture", n3ds_audio_capture, Kind.CONSOLE, n3ds_audio_capture.__doc__ or "", budget,
+                     reasons=frozenset({Reason.AUDIO_INPUT_ABSENT, Reason.ROOM_MIC_NOT_ALLOWED, Reason.AUDIO_BUSY, Reason.SOUND_TAP_ABSENT,
+                                        Reason.SOUND_RATE_TOO_HIGH, Reason.SOUND_NONE_RECEIVED}))]
 
 
 __all__ = ["Analysis", "AudioError", "AudioRun", "analyse", "build_audio_tools", "capture_locks", "clear_room_mic_yes", "stimulus_lock"]

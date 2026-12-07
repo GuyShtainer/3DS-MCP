@@ -48,6 +48,7 @@ from threeds_mcp.appprobe.request import (
     CMD_RECORD,
     CMD_RESET,
     CMD_SCRIPT,
+    CMD_SOUND,
     CMD_STATE,
     MIN_MINOR,
     RECORD_MAX_FRAMES,
@@ -58,6 +59,7 @@ from threeds_mcp.appprobe.request import (
     RESULT_TOO_BIG,
     check_script,
     encode_override_fields,
+    pack_sound_arg,
     parse_hush_payload,
     parse_idle_payload,
     parse_override_payload,
@@ -65,6 +67,7 @@ from threeds_mcp.appprobe.request import (
     record_name,
 )
 from threeds_mcp.appprobe.ring import TIMING_NOTE, RingMismatch, dump_bytes, parse_ring_dump, row_has_screens, summarize
+from threeds_mcp.appprobe.sound import StartAnswer, parse_start_answer
 from threeds_mcp.appprobe.transport_files import (
     Answer,
     AppLink,
@@ -91,6 +94,7 @@ HELLO_FILE_BYTES = 32 + 0x920  # the answer file of a hello: header + pub (PLAN 
 STATE_FILE_BYTES = 0x950  # + the log bytes of the window (PLAN 5: "0x950 + log bytes")
 RESET_FILE_BYTES = 36
 HUSH_FILE_BYTES = 40
+SOUND_FILE_BYTES = 64  # a 32-byte answer header and the 28-byte start answer
 DEFAULT_LOG_BYTES = 16 + 16384  # a 16 KiB ring (the default); a hello's header says what the app really has
 DEFAULT_FRAME_CAPACITY = 288_000
 TOP_RGB565_BYTES = 400 * 240 * 2  # the largest real frame of the test app (review m4): a capacity of this size prices a frame at 88 s
@@ -103,7 +107,7 @@ MAX_LOG_LINES = 2000
 HUSH_EPS_S = 1.0  # scheduling slack in the precautionary window
 U32 = 1 << 32
 CMD_NAME = {CMD_IDLE: "idle", CMD_OVERRIDE: "override", CMD_OVERRIDE_CLEAR: "override_clear", CMD_SCRIPT: "script", CMD_RECORD: "record",
-            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens"}
+            CMD_DUMP_FRAMES: "dump_frames", CMD_DUMP_TOUCHES: "dump_touches", CMD_HASH_SCREENS: "hash_screens", CMD_SOUND: "sound"}
 INPUT_CMDS = frozenset({CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_SCRIPT, CMD_RECORD})  # the ones that carry the run tag INPUTS_OVERRIDDEN
 SWEEP_TMPS_MAX = 4  # mirrors ``sweep_tmps(c, 4)`` in the core's ``answer()`` (pinned by tests/test_hostprobe_core.py)
 
@@ -909,6 +913,22 @@ class ProbeService:
         if status:
             raise ProbeFailed(Reason.PROBE_BAD_ANSWER, "the app has no frame ring (hash_screens UNSUPPORTED)")
         return {"screen_slots": "on" if flags & 1 else "off", "hash_flags": flags}
+
+    @_scoped
+    async def sound(self, app: str, effect: Effect, seconds: int, mode: str = "mono") -> tuple[StartAnswer, int, int]:
+        """cmd 13 (ABI 1.4, mcp-336): start the sound tap for ``seconds`` (0 stops) in ``mode``. Returns the 28-byte start answer, the
+        session and the seq, which name the chunk files (``snd-<session>-<seq>-<n>.bin``). REFUSED ``probe_abi`` below ABI 1.4
+        (nothing sent) and ``bad_argument`` for a seconds or mode the wire refuses."""
+        try:
+            arg = pack_sound_arg(seconds, mode)
+        except ValueError as exc:
+            raise Refused(Reason.BAD_ARGUMENT, str(exc)) from exc
+        _ctx, answer = await self._send(app, effect, CMD_SOUND, arg=arg, answer_bytes=SOUND_FILE_BYTES)
+        try:
+            started = parse_start_answer(answer.response.payload)
+        except ValueError as exc:
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the sound answer is unusable: {exc}") from exc
+        return started, self.transport.session, answer.seq
 
     # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
     def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:

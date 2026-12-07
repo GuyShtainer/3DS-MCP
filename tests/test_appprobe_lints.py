@@ -14,7 +14,7 @@ from threeds_mcp.server.results import Reason
 pytestmark = pytest.mark.anyio
 PACKAGE = Path(__file__).resolve().parents[1] / "threeds_mcp" / "appprobe"
 SOURCES = sorted(PACKAGE.glob("*.py"))
-FILES_CALLS = {"put_new", "exists", "probe_size", "get_probe_answer", "cap_bytes"}  # probe_size: allowed, unused since review m15
+FILES_CALLS = {"put_new", "exists", "probe_size", "get_probe_answer", "cap_bytes", "link_up", "end_call"}  # probe_size: allowed, unused since review m15  # link_up, end_call: the sound source (mcp-336)
 GDB_CALLS = {"processes"}
 CLIENT_CALLS = {"read_boot", "read_symbol_span", "resolve_target"}  # the memory source's whole use of GdbClient
 FORBIDDEN_IMPORTS = ("threeds_mcp.ir", "threeds_mcp.guard", "threeds_mcp.guardclient", "threeds_mcp.input", "threeds_mcp.gdb", "socket", "subprocess")

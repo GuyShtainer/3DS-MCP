@@ -80,6 +80,7 @@ from threeds_mcp.recipes.emu_bind import EmuBinding
 from threeds_mcp.recipes.emu_tool import build_emu_tools
 from threeds_mcp.screens import Screens, build_screen_specs
 from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
+from threeds_mcp.appprobe.sound_source import LinkSoundSource
 from threeds_mcp.screens.audio import build_audio_tools
 from threeds_mcp.screens.consent import build_consent_tools
 from threeds_mcp.screens.stimuli import build_stimuli_tools
@@ -394,7 +395,7 @@ def build_wiring(
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
         *build_hb_tools(console, host_of=_console_host),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
-        *build_audio_tools(console),  # K14: no production ndsp reader yet (dry_reader=None)
+        *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
         *build_stimuli_tools(console),  # K15
         *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where,

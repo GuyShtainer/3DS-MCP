@@ -74,7 +74,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # mcp-336: sound over the link
     Reason.SOUND_TAP_ABSENT: ("The running app has no sound tap; build it with the sound tap on, or use the cable input.", frozenset({R})),
     Reason.SOUND_RATE_TOO_HIGH: ("Stereo and full are refused while the debugger is on; use mono.", frozenset({R})),
-    Reason.SOUND_NONE_RECEIVED: ("No sound chunk arrived over the link; check the link, then ask again.", frozenset({F})),
+    Reason.SOUND_NONE_RECEIVED: ("No sound chunk arrived over the link; check the link, then ask again.", frozenset({U})),
     Reason.SOUND_PARTIAL: ("Some sound chunks never arrived; the clip names the link gaps.", frozenset({F})),
     # K15
     Reason.DISPLAY_ABSENT: ("No second display for the camera picture; set stimuli_display in the calibration file, accept it at the guard, then restart.", frozenset({R})),

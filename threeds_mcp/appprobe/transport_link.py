@@ -174,9 +174,20 @@ class LinkProbeFiles:
         raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may use ({', '.join(kinds)})")
 
     # ---- exists ----------------------------------------------------------------------------------------
-    async def exists(self, path: str, *, time_cap_s: float | None = None) -> bool:
+    @staticmethod
+    def _no_stock(what: str) -> Refused:
+        """``stock_ok=False`` (sound over the link, mcp-336 M2): a call that would take the vFile road is REFUSED instead."""
+        return Refused(Reason.LINK_UNREACHABLE, f"{what} needs the link, and the link is not usable; the stock vFile road is never taken for it")
+
+    async def link_up(self) -> bool:
+        """True when the route table says the link is up now (no packet to the console, no stock call)."""
+        return await self._on_link()
+
+    async def exists(self, path: str, *, time_cap_s: float | None = None, stock_ok: bool = True) -> bool:
         canon = self._canon(path)
         if not await self._on_link():
+            if not stock_ok:
+                raise self._no_stock(f"exists {canon}")
             return bool(await self.fallback.exists(path, time_cap_s=time_cap_s))
         if not (in_probe_tree(canon) and wall_allows("read", _console_path(canon))):
             raise Refused(Reason.PATH_POLICY, f"exists of {canon} refused: the link stats only the probe folders here")
@@ -186,6 +197,8 @@ class LinkProbeFiles:
                 settled = await anyio.to_thread.run_sync(self._stat_sync, _console_path(canon), cap)
         except _NotSent:
             self.last_route = "stock"
+            if not stock_ok:
+                raise self._no_stock(f"exists {canon}") from None
             return bool(await self.fallback.exists(path, time_cap_s=time_cap_s))
         if settled.kind is link.ResultKind.OK:
             return True
@@ -195,6 +208,8 @@ class LinkProbeFiles:
             self._settle_read(settled, f"exists {canon}")
         except _NotSent:
             self.last_route = "stock"
+            if not stock_ok:
+                raise self._no_stock(f"exists {canon}") from None
             return bool(await self.fallback.exists(path, time_cap_s=time_cap_s))
         return False  # unreachable: _settle_read always raises
 
@@ -207,13 +222,16 @@ class LinkProbeFiles:
 
     # ---- get_probe_answer ------------------------------------------------------------------------------
     async def get_probe_answer(
-        self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None, offset: int = 0, count: int | None = None
+        self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None, offset: int = 0, count: int | None = None,
+        stock_ok: bool = True,
     ) -> bytes:  # fmt: skip
         canon = self._canon(path)
-        self._name(canon, ("rsp", "boot"), proc8=proc8, session=session, seq=seq)
+        self._name(canon, ("rsp", "boot", "snd"), proc8=proc8, session=session, seq=seq)
         if offset < 0 or (count is not None and (count < 0 or count > LINK_CAP_BYTES)):
             raise Refused(Reason.BAD_ARGUMENT, "get_probe_answer needs a non-negative offset and a count within the transfer cap")
         if not await self._on_link():
+            if not stock_ok:
+                raise self._no_stock(f"read {canon}")
             return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
         target = _console_path(canon)
         try:
@@ -221,6 +239,8 @@ class LinkProbeFiles:
                 settled = await anyio.to_thread.run_sync(self._get_sync, target, offset, count)
         except _NotSent:
             self.last_route = "stock"
+            if not stock_ok:
+                raise self._no_stock(f"read {canon}") from None
             return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
         if settled.kind is link.ResultKind.OK:
             return bytes(settled.value)  # type: ignore[arg-type]
@@ -230,6 +250,8 @@ class LinkProbeFiles:
             self._settle_read(settled, f"read {canon}")
         except _NotSent:
             self.last_route = "stock"
+            if not stock_ok:
+                raise self._no_stock(f"read {canon}") from None
             return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
         raise AssertionError("unreachable")  # noqa: EM101
 
