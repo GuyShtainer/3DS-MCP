@@ -1384,7 +1384,7 @@ class GdbClient:
             if session.ended is None:  # an ``end`` (not listed) or a loss the session already made is not made twice
                 with anyio.CancelScope(shield=True):
                     await session.lose(f"launch handover error: {type(exc).__name__}")
-            if isinstance(exc, GdbError | Refused):  # N-K1-2: the app is stopped under a lost session: UNKNOWN, never a plain error
+            if isinstance(exc, GdbError | Refused | Failed):  # N-K1-2: the app is stopped under a lost session: UNKNOWN, never a plain error
                 raise Unknown(Reason.CATCH_LOST_STOPPED, f"the catch handover failed ({type(exc).__name__}); the app may be stopped") from exc
             raise
 

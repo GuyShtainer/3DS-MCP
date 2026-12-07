@@ -22,7 +22,7 @@ from threeds_mcp.gdb.tools import safe_lines
 from threeds_mcp.gdb.unwind import unwind
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, failed, ok
+from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unknown, failed, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 VAR_MAX = 4096
@@ -320,7 +320,7 @@ def build_inspect_tools(
                 except (RspError, OSError) as exc:  # the socket dropped under the send: the catch's own loss path, never a fresh latch
                     await live.lose(f"transport: {exc}")
                     raise Unknown(Reason.CATCH_LOST, f"the link to the caught app was lost during the wait: {exc}") from exc
-                except Refused as exc:
+                except (Refused, Failed) as exc:
                     if exc.reason is Reason.CATCH_STOPPED:  # S4: bytes went out, the app stopped on its own: FAILED, state known
                         return stopped_midwait(last, polls)
                     raise

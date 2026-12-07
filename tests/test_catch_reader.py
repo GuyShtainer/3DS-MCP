@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.catch_support import catch_rig, run_session
-from threeds_mcp.server.results import Refused
+from threeds_mcp.server.results import Failed
 
 pytestmark = pytest.mark.anyio
 
@@ -44,7 +44,7 @@ async def test_stop_while_waiting_for_hex_is_handled_and_raised(tmp_path) -> Non
     async with catch_rig(tmp_path) as rig:
         await run_session(rig)
         rig.stub.crash_reply = b"T0bthread:p1.1;core:0;d:00002000;f:10000100;"  # a fault answers the next m
-        with pytest.raises(Refused) as caught:
+        with pytest.raises(Failed) as caught:  # K6-F: bytes went out, so FAILED (was REFUSED)
             await rig.session._m(0x100000, 8)
         assert caught.value.reason.value == "catch_stopped"
         assert rig.session.kind == "fault" and rig.session.state == "stopped"
@@ -78,7 +78,7 @@ async def test_fault_during_a_read_is_not_resumed(tmp_path) -> None:
         regs = "".join(f"{i:x}:{word};" for i in range(13)) + f"d:{(0x200000).to_bytes(4, 'little').hex()};f:{word};"
         rig.stub.crash_reply = f"T0bthread:p{pid:x}.{pid:x};core:0;{regs}".encode()
         before = rig.stub.log.count("c")
-        with pytest.raises(Refused):
+        with pytest.raises(Failed):  # K6-F: the fault came after the m went out
             await rig.session.read(0x100000, 8)
         await anyio.sleep(0.2)
         assert rig.session.state == "stopped" and rig.session.kind == "fault"
