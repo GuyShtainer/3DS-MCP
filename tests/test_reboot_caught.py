@@ -19,7 +19,7 @@ from tests.test_catch_tools import Hooks, _caught, tools
 from tests.test_reset_to import Rig as ResetRig
 from threeds_mcp.gdb.tools import catch_end_budget_s, end_catch_forced, kill_allowed
 from threeds_mcp.link import client as link
-from threeds_mcp.link.detect import CAP_GRANTS
+from threeds_mcp.link.detect import CAP_GRANTS, CAP_REBOOT
 from threeds_mcp.server.linktools import REBOOT_BUDGET, build_link_tools, caught_refusal
 from threeds_mcp.server.results import Reason, Refused, ResultClass, Unknown, ok, refused
 from threeds_mcp.server.routing import RouteTable
@@ -153,6 +153,37 @@ async def test_unconfirmed_detach_is_unknown_and_no_reboot_goes_out(isolated_env
         assert caught.value.reason is Reason.CATCH_LOST
 
 
+async def test_a_refused_route_with_a_running_catch_sends_no_detach(isolated_env, tmp_path) -> None:
+    """C1-E 2: the route check sends nothing, so it runs before the catch end; a refusal never follows a D that went out."""
+    async with catch_client(tmp_path) as rig:
+        specs, arming = tools(rig, Hooks())
+        await _caught(rig, specs)
+        world, order = World(), Order(rig)
+        table = RouteTable(lambda: det(caps=0x1FFF & ~(1 << CAP_REBOOT)), lambda: 0.0)
+        table.refresh()
+        target = link.LinkTarget("127.0.0.1", b"k" * 32, 1)
+        end = lambda session: end_catch_forced(rig.g.client, arming, session)  # noqa: E731
+        tool = {s.name: s for s in build_link_tools(table, link_target=lambda: target, catch_client=lambda: rig.g.client,
+                                                    link_factory=lambda t: OrderedLink(world, FakeClock(), order),
+                                                    end_catch=end, end_catch_budget_s=lambda: 77.0)}["n3ds_reboot"]
+        result = await tool.fn(Session(), True)
+        assert result.cls is ResultClass.REFUSED, result.text
+        assert rig.g.stub.sent("D;") == [] and world.reboots == [] and rig.g.client.catch_session.ended is None
+
+
+async def test_no_link_target_with_a_running_catch_sends_no_detach(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        specs, arming = tools(rig, Hooks())
+        await _caught(rig, specs)
+        table = RouteTable(lambda: det(caps=0x1FFF & ~(1 << CAP_GRANTS)), lambda: 0.0)
+        table.refresh()
+        end = lambda session: end_catch_forced(rig.g.client, arming, session)  # noqa: E731
+        tool = {s.name: s for s in build_link_tools(table, link_target=lambda: None, catch_client=lambda: rig.g.client,
+                                                    end_catch=end, end_catch_budget_s=lambda: 77.0)}["n3ds_reboot"]
+        result = await tool.fn(Session(), True)
+        assert result.reason is Reason.LINK_NOT_PAIRED and rig.g.stub.sent("D;") == []
+
+
 async def test_without_an_end_helper_force_never_reboots_a_live_catch(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path) as rig:
         specs, arming = tools(rig, Hooks())
@@ -230,6 +261,31 @@ async def test_reset_to_refuses_when_the_catch_is_still_there_after_the_end(tmp_
     rig = reset_rig(tmp_path, PROFILE, LIVE, ends="claims-ok")  # the helper says OK but the guard still holds
     result = await rig.run()
     assert result.cls is ResultClass.REFUSED and rig.names() == ["end_catch"]
+
+
+async def test_reset_to_running_check_refused_after_the_catch_end_is_failed_not_refused(tmp_path: Path) -> None:
+    """C1-E 2: the catch was ended (a D went out), so a REFUSED would claim nothing ran."""
+    rig = reset_rig(tmp_path, PROFILE, LIVE)
+
+    async def refuses(app: str) -> bool:
+        rig.calls.append(("is_running", app))
+        raise Refused(Reason.BUSY, "the process list is busy")
+
+    rig.deps.is_running = refuses
+    result = await rig.run()
+    assert result.cls is ResultClass.FAILED and result.reason is Reason.RESET_PART_FAILED and "catch ended" in result.text
+    assert rig.names() == ["end_catch", "is_running"]
+
+
+async def test_reset_to_running_check_refused_without_a_catch_stays_refused(tmp_path: Path) -> None:
+    rig = reset_rig(tmp_path, PROFILE, None)
+
+    async def refuses(app: str) -> bool:
+        raise Refused(Reason.BUSY, "the process list is busy")
+
+    rig.deps.is_running = refuses
+    result = await rig.run()
+    assert result.cls is ResultClass.REFUSED and rig.calls == []
 
 
 async def test_reset_to_budget_adds_the_catch_end_only_when_it_will_run(tmp_path: Path) -> None:
