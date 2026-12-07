@@ -38,6 +38,7 @@ APP_MODE_NS = 0  # route A: NS LaunchApplication
 GDB_PID_OFFSET = 1  # Luma's GDB pid is the kernel pid + 1 on a multiprocess session (sysmodules/rosalina/include/gdb/thread.h:12-20); the host always sends qSupported:multiprocess+
 CLOSE_HOME_SETTLE_S = 1.5  # after the HOME press, before the second APP_CLOSE: the app is sent to the background
 APP_IO_ORDERED = 0x4503  # APP_CLOSE FAILED io detail: the order was accepted, the title was not gone in 5 s (PROTOCOL.md, LF-7a)
+RM_APPLET = 51  # the 3DS result-code module of the APT service (libctru result.h RM_APPLET)
 CLOSE_STAYED_FRONT_TEXT = "the app stayed in front after HOME; close it from HOME"
 CLOSE_STILL_RUNNING_TEXT = "the app was told to close and is still running: close it from HOME, or hold POWER"
 APP_NS_FLAGS = 0x4  # the first value of the R4 sweep; the sitting's winner is pinned in link/frames.py (M1)
@@ -127,8 +128,12 @@ def build_link_hooks(runner: LinkRunner) -> LinkHooks:
         return AppStart(caught=bool(getattr(value, "caught", False)), pid=_gdb_pid(int(getattr(value, "pid", 0))))
 
     def is_ns_refusal(got: link.Settled | None) -> bool:
-        """APP_CLOSE FAILED ``NS``: the module's APT order was refused because the app is in front (LF-7a)."""
-        return got is not None and got.kind is link.ResultKind.FAILED and got.code == "ns"
+        """APP_CLOSE FAILED ``NS`` whose detail is an APT result (failure bit set, module RM_APPLET): the module's APT order was refused
+        because the app is in front (LF-7a; LF-7c1 B5). Any other NS failure (a service that would not open, a bad handle) is not this
+        refusal: no HOME press, it is reported as it is. The exact APT code is recorded by sitting row R3a; the module pin is enough until then."""
+        if got is None or got.kind is not link.ResultKind.FAILED or got.code != "ns":
+            return False
+        return bool(got.detail & 0x80000000) and ((got.detail >> 10) & 0xFF) == RM_APPLET
 
     def check_still_running(got: link.Settled | None) -> None:
         """FAILED ``io`` 0x4503: the order was accepted and the app did not go within 5 s (LF-7a); the host cannot kill it."""

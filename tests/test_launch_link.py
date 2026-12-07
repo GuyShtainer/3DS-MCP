@@ -324,6 +324,10 @@ class HomeSession:
         return SimpleNamespace(ok=not self.fail, error="the guard said no")
 
 
+APT_REFUSED = 0xC8A0CFF0  # an APT-module (RM_APPLET 51) failure result: the order refused because the app is in front
+OTHER_NS = 0xD8E007F7  # an NS failure that is not an APT result
+
+
 def failed_close(code: str, detail: int = 0) -> link.Settled:
     return link.Settled(link.ResultKind.FAILED, code, "test", "the console said no", b"", None, detail)
 
@@ -339,7 +343,7 @@ def home_fast(monkeypatch):
 
 async def test_close_refused_once_presses_home_once_then_ok(home_fast) -> None:
     ok_close = settled(link.ResultKind.OK, value=SimpleNamespace(gone_ms=900))
-    runner = SeqRunner([failed_close("ns", 0xC8A0), ok_close])
+    runner = SeqRunner([failed_close("ns", APT_REFUSED), ok_close])
     order: list[str] = []
     runner.lk.calls = order
     session = HomeSession(order)
@@ -349,7 +353,7 @@ async def test_close_refused_once_presses_home_once_then_ok(home_fast) -> None:
 
 
 async def test_close_refused_twice_is_failed_with_one_home(home_fast) -> None:
-    runner = SeqRunner([failed_close("ns"), failed_close("ns")])
+    runner = SeqRunner([failed_close("ns", APT_REFUSED), failed_close("ns", APT_REFUSED)])
     order: list[str] = []
     runner.lk.calls = order
     with pytest.raises(Failed, match="stayed in front after HOME; close it from HOME"):
@@ -366,7 +370,7 @@ async def test_close_first_answer_ok_presses_no_home(home_fast) -> None:
 
 
 async def test_close_failed_home_play_is_play_failed_and_no_second_close(home_fast) -> None:
-    runner = SeqRunner([failed_close("ns")])
+    runner = SeqRunner([failed_close("ns", APT_REFUSED)])
     order: list[str] = []
     runner.lk.calls = order
     with pytest.raises(Failed) as caught:
@@ -381,3 +385,14 @@ async def test_close_io_0x4503_says_close_it_from_home_or_hold_power(home_fast) 
     with pytest.raises(Failed, match="told to close and is still running: close it from HOME, or hold POWER"):
         await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
     assert order == ["close"]  # no HOME for a refusal that is not NS
+
+
+@pytest.mark.parametrize("detail", [0, 0xC8A0, OTHER_NS, 0x00000CC05, 0x4503])
+async def test_close_ns_failure_that_is_not_the_apt_refusal_presses_no_home(home_fast, detail) -> None:
+    """LF-7c1 B5: only an APT-module refusal earns the HOME press and the retry; any other ``ns`` FAILED is reported once, with no HOME."""
+    runner = SeqRunner([failed_close("ns", detail)])
+    order: list[str] = []
+    runner.lk.calls = order
+    with pytest.raises(Failed) as caught:
+        await build_link_hooks(runner).close_app(HomeSession(order), TITLE)  # type: ignore[arg-type,misc]
+    assert order == ["close"] and "stayed in front" not in str(caught.value)
