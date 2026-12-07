@@ -186,7 +186,11 @@ async def end_catch_checked(client: GdbClient, arming: LaunchArming, session: Ga
     lost: ToolResult | None = None
     what = "catch ended"
     if live is not None and live.ended is None:
-        how = await client.end_catch(kill=kill_if_stopped)
+        close_app = None
+        if live.mode == "next_app":  # LF-7c1 B2: the close runs on THIS call's session (effect mark, HOME press, deadline), not the launch call's
+            manifest = client.resolve_target(live.name)
+            close_app = arming.close_hook(session, manifest) if arming.link_route(manifest) else None
+        how = await client.end_catch(kill=kill_if_stopped, close_app=close_app)
         if how == "still listed":
             return failed(Reason.GDB_UNAVAILABLE, f"{live.name} is still listed after vKill")
         what += " (process killed)" if how == "killed" else ""

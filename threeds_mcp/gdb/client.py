@@ -995,8 +995,8 @@ class GdbClient:
                 raise Refused(Reason.CATCH_STOPPED, f"{name} is stopped under a vAttach session: vKill is never sent to an application; hold the power button")
             async with self._lock:
                 self._event("process_changing", manifest.name)
-                if session.state == "stopped":  # LF-7 ruling Q2: a stopped BASE+3 catch is detached first, then closed (no APP_CLOSE while attached)
-                    await session.detach_stopped("killed")
+                if session.state == "stopped":  # LF-7 ruling Q2: a stopped BASE+3 catch is detached first (never a fault), then closed (no APP_CLOSE while attached)
+                    await session.detach_stopped("killed", close_app)
                 else:
                     await session.end(why="killed")  # a running session: the checked D
                 await self._release_session(session)
@@ -1237,7 +1237,7 @@ class GdbClient:
             raise Refused(reason, f"a catch run holds {held.name}: end it before attaching another process")
         return manifest
 
-    async def end_catch(self, *, kill: bool = False) -> str:
+    async def end_catch(self, *, kill: bool = False, close_app: Callable[[], Awaitable[None]] | None = None) -> str:
         """``n3ds_catch_end``: end the live session (a checked ``D``; ``kill`` is ``vKill`` of a stopped app) and close its stream.
         ``Refused(not_caught)`` with none live. Returns "detached", "killed", "exited" or "still listed" (``vKill`` answered but ``osdata``
         still lists the process)."""
@@ -1250,7 +1250,7 @@ class GdbClient:
         async with self._lock:
             if kill and session.state == "stopped":
                 self._event("process_changing", name)
-            how = await session.end(kill_if_stopped=kill, kill=False, why="asked")  # S1: a running app is detached, never killed here
+            how = await session.end(kill_if_stopped=kill, kill=False, why="asked", close_app=close_app)  # S1: a running app is detached, never killed here
             await self._release_session(session)
             if how not in ("killed", "unverified"):
                 return how

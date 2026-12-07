@@ -71,7 +71,7 @@ async def test_kill_of_a_caught_app_goes_through_its_session(isolated_env, tmp_p
         c = counts()
         arming = LaunchArming(rig.client, hooks(rig, c))
         await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
-        await rig.next.push_fault(pid=77)
+        await rig.next.push_break(0x100010, pid=77)
         session = rig.client.catch_session
         with anyio.fail_after(5):
             while session.state != "stopped":
@@ -100,7 +100,7 @@ async def test_stopped_next_app_catch_is_detached_before_any_close_and_never_kil
 
         arming = LaunchArming(rig.client, type(h)(h.owned, h.arm, h.disarm, h.launch_app, close_app))
         await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
-        await rig.next.push_fault(pid=77)
+        await rig.next.push_break(0x100010, pid=77)
         session = rig.client.catch_session
         with anyio.fail_after(5):
             while session.state != "stopped":
@@ -108,3 +108,20 @@ async def test_stopped_next_app_catch_is_detached_before_any_close_and_never_kil
         assert await arming.kill(None, Man()) is True  # type: ignore[arg-type]
         assert seen_before_close == [True] and c["close"] == [TITLE]
         assert rig.next.forbidden == [] and rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == []
+
+
+async def test_kill_of_a_fault_stopped_app_is_refused_with_no_detach_and_no_close(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7c1 A3: a faulted app is never detached (D would resume the faulting thread) and never closed: 'close it from HOME, or hold POWER'."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        arming = LaunchArming(rig.client, hooks(rig, c))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        with anyio.fail_after(5):
+            while session.state != "stopped":
+                await anyio.sleep(0.02)
+        with pytest.raises(Refused) as caught:
+            await arming.kill(None, Man())  # type: ignore[arg-type]
+        assert caught.value.reason is Reason.CATCH_STOPPED and "HOME" in str(caught.value)
+        assert c["close"] == [] and rig.next.sent("D") == [] and session.ended is None and rig.next.forbidden == []

@@ -72,7 +72,9 @@ _PC_WRITE_RE: Final = re.compile(r"Pf=[0-9a-f]{8}")
 SVC_ARM: Final = 0xEF00003C  # ``svc 0x3c`` (svcBreak), ARM
 SVC_THUMB: Final = 0xDF3C  # the same, Thumb
 USER_BREAK: Final = 2  # USERBREAK_USER: r0 of svcBreak when the app means to continue (0 is a panic, 1 an assert)
-STOPPED_EXITS: Final = "svcBreak: n3ds_continue or n3ds_catch_end; our breakpoint: n3ds_step_over_break; fault: n3ds_catch_end(kill_if_stopped=true) or hold power"
+STOPPED_EXITS: Final = "svcBreak: n3ds_continue or n3ds_catch_end; our breakpoint: n3ds_step_over_break; fault: close it from HOME, or hold power (a faulted app is never detached)"
+#: LF-7 ruling Q2: the stops a next_app session may detach before a close. A fault (and any other stop) is never detached: ``D`` would run the faulting instruction again.
+DETACHABLE_STOPS: Final = frozenset({"breakpoint", "svcbreak", "interrupt"})
 SVC_WATCH_S: Final = 0.3  # how long a continue past a svcBreak watches for a new stop
 GETMEMREGIONS: Final = "qRcmd,6765746d656d726567696f6e73"
 STACK_READ_MAX: Final = 0x4000  # R2.2: at most 16 KiB from a thread's sp upward
@@ -1216,7 +1218,9 @@ class CatchSession:
         if self._scope is not None:
             self._scope.cancel()
 
-    async def end(self, *, kill_if_stopped: bool = False, why: str = "asked", kill: bool = False) -> str:
+    async def end(
+        self, *, kill_if_stopped: bool = False, why: str = "asked", kill: bool = False, close_app: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         """R1.4: a running session ends with ``D;pid`` (reply checked); a stopped one only with ``kill_if_stopped`` (``vKill``, the
         caller proves the process gone with ``osdata``). Returns "detached", "killed" or "exited" (the app ended by itself while a
         svcBreak was stepped past; no ``D`` went out). A session lost in that window raises ``Unknown``."""
@@ -1224,7 +1228,7 @@ class CatchSession:
             raise Refused(Reason.CATCH_STOPPED if self.ended.why.startswith("lost") else Reason.BAD_ARGUMENT, f"the catch already ended: {self.ended.why}")
         if self.mode == NEXT_APP and kill and self.state == "running":
             await self._detach_checked(why)  # state table: ``D;pid`` -> ``OK`` + EOF, then APP_CLOSE
-            await self._close_after_detach()
+            await self._close_after_detach(close_app)
             return "killed"
         if kill and self.state == "running":
             try:
@@ -1247,7 +1251,9 @@ class CatchSession:
             if not kill_if_stopped and not kill:
                 raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped ({self.kind or 'unknown'}): {STOPPED_EXITS}")
             if self.mode == NEXT_APP:
-                return await self._close_stopped(why)
+                await self.detach_stopped(why, close_app)  # LF-7 Q2: detach (non-fault stops), then the HOME route; never APP_CLOSE while attached
+                await self._close_after_detach(close_app)
+                return "killed"
             try:
                 reply = await self.request(f"vKill;{self.pid:x}", "any")
             except Refused:
@@ -1277,34 +1283,26 @@ class CatchSession:
             raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
         await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
 
-    async def detach_stopped(self, why: str) -> None:
+    async def detach_stopped(self, why: str, close_app: Callable[[], Awaitable[None]] | None = None) -> None:
         """The checked ``D;pid`` of a STOPPED next_app session, for a close that follows (LF-7 ruling Q2: the host detaches, then closes; APP_CLOSE is
-        never sent while the debugger holds the app). Finishes the session; the caller closes the app."""
+        never sent while the debugger holds the app). Only a breakpoint, svcBreak or interrupt stop is detached: a fault (or any other stop) is
+        REFUSED ``catch_stopped`` and stays stopped. Nothing is sent when there is no close to follow. Finishes the session; the caller closes."""
         if self.ended is not None or self.mode != NEXT_APP or self.state != "stopped":
             raise Refused(Reason.BAD_ARGUMENT, "only a stopped next-app session is detached for a close")
+        if self.kind not in DETACHABLE_STOPS:
+            raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped on a {self.kind or 'stop of unknown kind'} and is never detached: {STOPPED_EXITS}")
+        if (close_app or self._close_app) is None:
+            raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped and this run has no APP_CLOSE: {STOPPED_EXITS}")
         await self._detach_checked(why)
 
-    async def _close_after_detach(self) -> None:
-        """next_app, after the detach: APP_CLOSE ends the application (its gone-poll is the proof). A failure propagates."""
-        if self._close_app is None:
+    async def _close_after_detach(self, close_app: Callable[[], Awaitable[None]] | None = None) -> None:
+        """next_app, after the detach: the close ends the application (its gone-poll is the proof). ``close_app`` is the CALLING tool's own
+        hook (LF-7c1 B2: its effect mark and HOME press land on the live session, so a deadline answers UNKNOWN); the launch-time one is the
+        fallback. A failure propagates."""
+        close = close_app or self._close_app
+        if close is None:
             raise Refused(Reason.BAD_ARGUMENT, "this catch run has no APP_CLOSE (the link route is not wired); the app stays running")
-        await self._close_app()
-
-    async def _close_stopped(self, why: str) -> str:
-        """next_app, stopped (break or fault): APP_CLOSE while attached, then up to 8 s for ``W``/``X`` on BASE+3, then the socket closes.
-        A fault is never detached (``D`` would resume the faulting thread). APP_CLOSE failing leaves the session stopped.
-        Returns "killed" with W/X seen, else "unverified" (the caller proves the app gone with ``osdata``)."""
-        if self._close_app is None:
-            raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped and this run has no APP_CLOSE: {STOPPED_EXITS}")
-        await self._close_app()
-        with anyio.move_on_after(NEXT_APP_EXIT_WAIT_S):
-            while self.ended is None:
-                await anyio.sleep(0.02)
-        if self.ended is None:  # APP_CLOSE answered, but no W/X reached us: the plan's proof is W/X plus a gone-poll, so claim nothing here
-            self.log.add("note", "APP_CLOSE done; no W/X seen on the next-app port")
-            await self._finish(Ended(why, self.kind or "", False, ""), remove_record=True)
-            return "unverified"  # the caller's osdata gone-poll decides (LF-6a minor 10)
-        return "killed"
+        await close()
 
     async def idle_check(self, now: float, idle_s: float) -> bool:
         """R1.6: a RUNNING session idle for ``idle_s`` ends itself with a checked ``D``; a stopped one never does. True when it
