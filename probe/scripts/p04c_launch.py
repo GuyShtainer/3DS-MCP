@@ -1,26 +1,48 @@
-"""P0.4c launch rows R0 to R10 (and R2b) of the launch-fix sitting (APP_LAUNCH / APP_CLOSE over the link; LAUNCH-FIX-PLAN.md section 8).
+"""P0.4c launch rows of the launch-fix sittings (APP_LAUNCH / APP_CLOSE over the link; LAUNCH-FIX-PLAN.md section 8, LF7-PLAN.md section 6).
 
-One row per run: ``--row R0`` .. ``--row R10``; each writes its own ``p04c_r<N>.json`` in the run folder with ``pass`` (True, False
-or None when only a person can say) and the exact pass line.  Rows that can upset the console (the flag tries of R4, R8b) come last
-in their block: run R0 .. R3 first, then R4 (stop at the first flag that shows the app), R5, R6, R8, R9, then R10 only if R4 failed.
-Rows after R4 need ``--ns-flags`` (the winning value).  The test app only: another title id needs ``--allow-other-title``.
-Usage: ``python -m probe.scripts.p04c_launch --row R2 --host IP --sym g_frame=0x...``.  The link key comes from the server's config
-folder; this script never prints it.
+One row per run: ``--row R0`` .. ``--row R10``, the R3 rows (R3a, R3b, R3c, R3route), the tone rows T0 to T4 and ``DBGFAIL``.  Each
+writes its own ``p04c_<row>.json`` in the run folder (``--try N`` writes ``p04c_<row>_try<N>.json``; a second run never overwrites a
+file) with ``pass`` (True, False or None when only a person can say) and the exact pass line.  Rows that can upset the console (the
+flag tries of R4) come late: run the R3 rows and R2 first, then R4 (stop at the first flag that shows the app), R5, R6, R8, R9, then R10
+only if R4 failed.  Rows after R4 need ``--ns-flags`` (the winning value).  T0, T1 and DBGFAIL need no link.  The test app only:
+another title id needs ``--allow-other-title``.
+Usage: ``python -m probe.scripts.p04c_launch --row R2 --host IP --sym g_frame=0x...`` (or ``sh probe/scripts/slf2.sh R2``).  The link
+key comes from the server's config folder; this script never prints it.
 """
 from __future__ import annotations
 
+import argparse
 import re
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 
+from probe import runenv
 from probe.scripts import _common as c
+from probe.scripts import p01_basics
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
 
 TEST_APP_TITLE_ID = "000400000F3DE700"   # unique id 0xF3DE7 of docs/phase0/PLAN.md section 3.2
 FAKE_TITLE_ID = "000400000F3DE7E0"      # made up (tools/r14_fake_ids.txt): R6 launches a title that is not installed
-ROWS = ("R0", "R1", "R2", "R2b", *(f"R{n}" for n in range(3, 11)))
+TONE_ROWS = {   # row: (debugger on, link on, over what, closing words of the prompt)
+    "T0": (False, False, "the test app", ""),
+    "T1": (True, False, "the test app", ""),
+    "T2": (False, True, "the test app", ""),
+    "T3": (True, True, "the test app", " Leave HOME in front for R3c."),
+    "T4": (True, True, "another homebrew app (not the test app)", ""),
+}
+OFFLINE_ROWS = ("T0", "T1", "DBGFAIL")   # no link: the row only asks and records
+ROWS = ("R0", "R1", "R2", "R2b", "R3a", "R3b", "R3c", "R3route", *(f"R{n}" for n in range(4, 11)), *TONE_ROWS, "DBGFAIL")
+# Luma shows every pid in GDB numbering, the kernel pid + 1 (L/sysmodules/rosalina/include/gdb/thread.h:12-20,
+# GDB_ConvertFromRealPid), on a multiprocess session: the probe asks with ``qSupported:multiprocess+``.  APP_LAUNCH's reply pid is the
+# kernel pid.  The probe keeps its own copy of the constant; it does not import the host's.
+GDB_PID_OFFSET = 1
+POLL_STEP_S = 0.25                       # R2: after ``c``, interrupt / read / continue every 250 ms ...
+POLL_MAX_S = 5.0                         # ... for up to 5 s
+ROUTE_SETTLE_S = 1.5                     # the route: wait after the HOME press, then the second APP_CLOSE
+HOLD_S = 20.0                            # T rows: HOME over the app this long
 BASE_PLUS_3 = 3                          # the debugger's next-application port is the base port plus 3
 FLAG_TRIES = (0x4, 0x7, 0x0)             # R4: the NS launch flags, in order
 HOME_WAIT_S = 3.0
@@ -28,7 +50,8 @@ PC_ENTRY = 0x00100000
 R15_HEX = slice(15 * 8, 16 * 8)          # the pc in a ``g`` reply: sixteen 4-byte little-endian registers, hex
 RUNNING_POLL_S = 6.0                     # R1: STATUS can be up to 5 s old (review minor 11): poll for 6 s after the hand launch
 RUNNING_STEP_S = 0.5
-RELEASE_WAIT_S = 20.0                    # R2b: the module frees a catch no client took after about 15 s; wait this long after the OK
+RELEASE_WAIT_S = 16.0                    # R2b: the module frees a catch no client took after about 15 s; by this long after the OK the app moves
+DIAG_AT_S = 30.0                         # R2b: still on the splash screen this long after the OK: run the diagnostic
 STOP_RULE = ("STOP RULE (F6): if the console gives no reply within wait_ms + 10 s, or the screen stops moving, do not wait: "
              "hold the POWER button until it is off, then tell Claude.")
 _STOP_THREAD = re.compile(r"thread:(?:p([0-9a-fA-F]+)\.[0-9a-fA-F]+|([0-9a-fA-F]+))")
@@ -98,6 +121,23 @@ class Row:
             self.probe.deps.clock.sleep(RUNNING_STEP_S)
         return answer
 
+    def press_home(self) -> None:
+        """One HOME press through the probe's own input path (p01_basics: guard.play, 100 ms down, 100 ms neutral); nothing else sends."""
+        p01_basics.play_checked(self.probe, [{"buttons": ["HOME"], "ms": p01_basics.HOLD_MS}, {"buttons": [], "ms": p01_basics.GAP_MS}])
+
+    def close_by_route(self, name: str) -> tuple[link.Settled, int]:
+        """The runner's own route: APP_CLOSE; on FAILED ns one HOME press, wait ROUTE_SETTLE_S, APP_CLOSE once more. (result, presses)."""
+        first = self.close_app(name)
+        presses = 0
+        final = first
+        if first.kind is link.ResultKind.FAILED and first.code == "ns":
+            self.press_home()
+            presses = 1
+            self.probe.deps.clock.sleep(ROUTE_SETTLE_S)
+            final = self.close_app(f"{name}_again")
+        self.probe.note(f"{name}_presses", presses)
+        return final, presses
+
     def home_shows(self) -> bool:
         return self.probe.yes("Is the HOME menu on screen (SHOT or by eye)?")
 
@@ -122,6 +162,85 @@ class Row:
             return self.probe.yes("g_frame unreadable: does the app visibly move?")
         self.probe.deps.clock.sleep(1.0)
         return self.g_frame(client) != first
+
+
+def thread_count(client) -> int | None:
+    """The number of threads ``qfThreadInfo`` / ``qsThreadInfo`` list; None when the stub does not answer."""
+    try:
+        reply = client.transact("qfThreadInfo").decode(errors="replace")
+    except Exception:  # noqa: BLE001 - a count that cannot be read is recorded as None
+        return None
+    count = 0
+    for _ in range(16):
+        if not reply.startswith("m"):
+            break
+        count += len(reply[1:].split(","))
+        try:
+            reply = client.transact("qsThreadInfo").decode(errors="replace")
+        except Exception:  # noqa: BLE001
+            break
+    return count
+
+
+def is_stop_reply(reply: str) -> bool:
+    return reply[:1] in ("T", "S")
+
+
+def diagnose_untaken(r: Row, pid: int) -> dict:
+    """R2b, still on the splash at 30 s (LF7-PLAN 1.3): was the catch released?  BASE+3 first (a stop reply there means the release never
+    ran), else BASE with ``vAttach`` (a stop means the debug object is still alive and the threads were left stopped; ``E..`` means the
+    handle close did detach).  Ends with ``D`` on whichever socket answered.  Never ``k`` or ``vKill``."""
+    probe, gdb_pid = r.probe, pid + GDB_PID_OFFSET
+    out: dict = {}
+
+    def open_port(port: int):
+        client = None
+        try:
+            client = probe.rsp(port)
+            client.q_supported()
+            client.start_no_ack()
+            return client
+        except Exception as error:  # noqa: BLE001 - a refused or closed port is an answer
+            if client is not None:
+                probe.release(client)
+            out[f"port_{port}"] = f"refused or closed: {error!r}"
+            return None
+
+    client = open_port(probe.args.gdb_port + BASE_PLUS_3)
+    if client is not None:
+        try:
+            reply = client.transact("?").decode(errors="replace")
+        except Exception as error:  # noqa: BLE001
+            reply = ""
+            out["base3_question"] = f"closed: {error!r}"
+        out["base3_reply"] = reply
+        if is_stop_reply(reply):
+            out["release_ran"] = False
+            out["base3_detach"] = _detach(client, gdb_pid)
+            probe.release(client)
+            return out
+        probe.release(client)
+    client = open_port(probe.args.gdb_port)
+    if client is not None:
+        try:
+            reply = client.transact(f"vAttach;{gdb_pid:x}").decode(errors="replace")
+            out["vattach_reply"] = reply
+            if is_stop_reply(reply):
+                out["debug_object_gone"] = True
+            elif reply.startswith("E"):
+                out["debug_object_gone"] = False
+            out["base_detach"] = _detach(client, gdb_pid)
+        except Exception as error:  # noqa: BLE001
+            out["vattach_error"] = repr(error)
+        probe.release(client)
+    return out
+
+
+def _detach(client, gdb_pid: int) -> str:
+    try:
+        return client.transact(f"D;{gdb_pid:x}").decode(errors="replace")
+    except Exception as error:  # noqa: BLE001 - the socket may close with the reply
+        return f"none: {error!r}"
 
 
 def finish(probe: c.Probe, passed: bool | None, line: str) -> None:
@@ -152,17 +271,18 @@ def row_r1(r: Row) -> None:
 
 
 def row_r2(r: Row) -> None:
-    """Mode 1, catch, wait 20000: Guy opens the app; BASE+3 holds it at its first instruction."""
-    r.probe.attended("After Enter you have 20 s: open the test app from HOME.")
+    """Mode 1, catch, wait 20000: Guy opens the app; BASE+3 holds it at its first instruction; g_frame is polled for up to 5 s after ``c``."""
+    r.probe.attended("After Enter you have 20 s: open the test app from HOME. After the row ends, leave the app in front.")
     result = r.launch("launch", mode=1, catch=True, wait_ms=20000)
     if result.kind is not link.ResultKind.OK or not result.value.caught:
         finish(r.probe, False, "OK caught = 1")
         return
+    gdb_pid = result.value.pid + GDB_PID_OFFSET
     client = r.caught_session()
     stop = client.transact("?").decode(errors="replace")
     r.probe.note("stop_reply", stop)
     r.probe.note("stop_pid_parsed", stop_pid(stop) is not None)
-    r.probe.note("pid_matches_reply", stop_pid(stop) == result.value.pid)
+    r.probe.note("pid_matches_reply", stop_pid(stop) == gdb_pid)
     client.transact("Hg0")
     pc = pc_of(client.transact("g"))
     r.probe.note("pc", None if pc is None else hex(pc))
@@ -173,23 +293,39 @@ def row_r2(r: Row) -> None:
     except Exception as error:  # noqa: BLE001 - the question is whether it is served at all
         r.probe.note("osdata_via_base3", f"not served: {error!r}")
     client.cont()
-    r.probe.deps.clock.sleep(1.0)
-    client.interrupt()
-    client.recv_stop_reply()
-    after = r.g_frame(client)
+    after: int | None = None
+    first_move_ms: int | None = None
+    last_pc: int | None = None
+    threads: int | None = None
+    for step in range(1, int(POLL_MAX_S / POLL_STEP_S) + 1):
+        r.probe.deps.clock.sleep(POLL_STEP_S)
+        client.interrupt()
+        client.recv_stop_reply()
+        after = r.g_frame(client)
+        last_pc = pc_of(client.transact("g"))
+        threads = thread_count(client)
+        client.cont()
+        if after is not None and after > 0:
+            first_move_ms = round(step * POLL_STEP_S * 1000)
+            break
     r.probe.note("g_frame_after_c", after)
-    client.cont()
-    detach = client.transact(f"D;{result.value.pid:x}").decode(errors="replace")   # a non-extended D answers OK, then the socket closes
+    r.probe.note("g_frame_first_move_ms", first_move_ms)
+    r.probe.note("last_pc", None if last_pc is None else hex(last_pc))
+    r.probe.note("thread_count", threads)
+    detach = client.transact(f"D;{gdb_pid:x}").decode(errors="replace")   # a non-extended D answers OK, then the socket closes
     r.probe.note("detach_reply", detach)
-    moved = first == 0 and after is not None and after > 0
+    moved = first == 0 and first_move_ms is not None
     ok = r.probe.results["bang_reply"] == "" and r.probe.results["pid_matches_reply"] and moved and detach == "OK"
     finish(r.probe, bool(ok) if pc == PC_ENTRY else None,
-           "OK caught = 1, pid = BASE+3 ? pid; ! empty; pc 0x00100000 (else break at the ELF entry); g_frame 0 then moves; D;pid -> OK and the socket closes")
+           "OK caught = 1, BASE+3 ? pid = reply pid + 1; ! empty; pc 0x00100000 (else break at the ELF entry); g_frame 0 then moves within 5 s; "
+           "D;pid+1 -> OK and the socket closes; the app is left in front")
 
 
 def row_r2b(r: Row) -> None:
-    """Mode 1, catch, wait 20000, Guy opens the app, then NOBODY connects to BASE+3: the module frees the catch by itself (F2)."""
-    r.probe.attended("After Enter you have 20 s: open the test app from HOME. Then touch nothing for about 20 s more; the probe connects to nothing.")
+    """Mode 1, catch, wait 20000, Guy opens the app, then NOBODY connects to BASE+3: the module frees the catch by itself (F2).
+    Still on the splash at 30 s: the diagnostic of LF7-PLAN 1.3."""
+    r.probe.attended("After Enter you have 20 s: open the test app from HOME. Then touch nothing for about 30 s more; the probe connects to nothing "
+                     "(unless the app is still frozen after 30 s).")
     result = r.launch("launch", mode=1, catch=True, wait_ms=20000)
     if result.kind is not link.ResultKind.OK or not result.value.caught:
         finish(r.probe, False, "OK caught = 1")
@@ -198,26 +334,90 @@ def row_r2b(r: Row) -> None:
     named = r.wait_running()
     r.probe.note("status_names_app", named)
     moves = r.probe.yes("No debugger client ever connected: does the app show and move (not frozen at its first instruction)?")
+    r.probe.note("moves_by_deadline", moves)
+    if not moves:
+        r.probe.deps.clock.sleep(max(DIAG_AT_S - RELEASE_WAIT_S, 0.0))
+        if r.probe.yes("Now about 30 s after the launch reply: is the app STILL on the splash screen (not moving)?"):
+            r.probe.note("diagnostic", diagnose_untaken(r, result.value.pid))
+            after = r.probe.yes("After the diagnostic: does the app move now?")
+            r.probe.note("moves_after_diagnostic", after)
+            if not after:
+                finish(r.probe, False, "still frozen after the diagnostic: F6 (hold POWER until off)")
+                return
+        finish(r.probe, False, "the app moves by about 16 s (the diagnostic ran if it was still on the splash at 30 s)")
+        return
     again = r.launch("then_wait", mode=1, catch=True, wait_ms=1000)
     not_busy = again.code == "no_catch" and again.detail == 1
     r.probe.note("next_launch_not_busy", not_busy)
-    closed = r.close_app("close")
+    closed, presses = r.close_by_route("close")
     gone = closed.value.gone_ms if closed.value is not None else None
     home = r.home_shows()
     finish(r.probe, bool(named and moves and not_busy and closed.kind is link.ResultKind.OK and gone is not None and gone <= 5000 and home),
-           "OK caught = 1; with no client the catch is freed after about 15 s (STATUS names the app, it moves, the next mode 1 is not BUSY); APP_CLOSE gone <= 5 s, HOME on screen")
+           "OK caught = 1; with no client the catch is freed after about 15 s (STATUS names the app, it moves by ~16 s, the next mode 1 is not BUSY); "
+           "closed by the R3 route, gone <= 5 s, HOME on screen")
 
 
-def row_r3(r: Row) -> None:
-    """APP_CLOSE of the running app."""
+def _order_notes(r: Row, result: link.Settled) -> None:
+    """APP_CLOSE's reply: ns_result is the order result (APT), pm_result must be 0 (reserved)."""
+    if result.value is not None:
+        r.probe.note("order_result", result.value.ns_result)
+        r.probe.note("pm_result_is_zero", result.value.pm_result == 0)
+    else:
+        r.probe.note("order_result", result.detail)
+
+
+def row_r3a(r: Row) -> None:
+    """APP_CLOSE with the app in front: refused (FAILED ns), the app and HOME untouched."""
+    r.probe.attended("The test app must be IN FRONT (HOME not shown), as R2 left it. R3a sends APP_CLOSE; it is expected to be refused. " + STOP_RULE)
     result = r.close_app("close")
+    _order_notes(r, result)
+    refused = result.kind is link.ResultKind.FAILED and result.code == "ns"
+    moves = r.probe.yes("Does the app still move, and is HOME untouched (no HOME menu, no error)?")
+    finish(r.probe, bool(refused and moves), "FAILED ns with the detail recorded; the app still moves and HOME is untouched")
+
+
+def row_r3b(r: Row) -> None:
+    """Fully attended: close the suspended app with HOME's touch Close."""
+    r.probe.attended("HOME must be in front over the suspended test app. Close the app with HOME's own touch Close and confirm. " + STOP_RULE)
+    before = r.running()
+    r.probe.note("running_before", before)
+    r.probe.attended("Now do it (touch Close in HOME, confirm); press Enter when HOME is back.")
+    after = r.running()
+    r.probe.note("running_after", after)
+    intact = r.probe.yes("Is HOME on screen with its theme intact and no error screen?")
+    finish(r.probe, bool(before is True and after is False and intact), "STATUS named the app before and not after; HOME intact")
+
+
+def row_r3c(r: Row) -> None:
+    """HOME in front over the suspended app (from T3): APP_CLOSE, then the app opens again from HOME."""
+    r.probe.attended("HOME must be in front over the suspended test app (from T3). R3c sends APP_CLOSE. " + STOP_RULE)
+    result = r.close_app("close")
+    _order_notes(r, result)
     gone = result.value.gone_ms if result.value is not None else None
     r.probe.deps.clock.sleep(HOME_WAIT_S)
-    home = r.home_shows()
-    listed = r.running()
-    r.probe.note("listed_after", listed)
-    finish(r.probe, bool(result.kind is link.ResultKind.OK and gone is not None and gone <= 5000 and home and listed is False),
-           "OK, gone_ms <= 5000, HOME on screen, not listed")
+    home = r.probe.yes("Is HOME on screen?")
+    theme = r.probe.yes("Is HOME's theme intact?")
+    no_error = r.probe.yes("Is there NO error screen?")
+    card_gone = r.probe.yes("Is the suspended-app card gone?")
+    r.probe.attended("Open the test app again from HOME.")
+    named = r.wait_running()
+    r.probe.note("status_names_app_again", named)
+    moves = r.probe.yes("Does the reopened app show and move?")
+    r.probe.attended("Close the app (HOME, then HOME's Close) so the next row starts at an empty HOME.")
+    ok = result.kind is link.ResultKind.OK and gone is not None and gone <= 5000
+    finish(r.probe, bool(ok and home and theme and no_error and card_gone and moves),
+           "OK, gone_ms <= 5000; HOME on screen, theme intact, no error, the card gone; the app opens again from HOME and moves")
+
+
+def row_r3route(r: Row) -> None:
+    """The runner's own route on the app in front: APP_CLOSE, one HOME press on FAILED ns, 1.5 s, APP_CLOSE."""
+    r.probe.attended("The test app must be IN FRONT (HOME not shown). The probe closes it by its route: APP_CLOSE, one HOME press, APP_CLOSE. " + STOP_RULE)
+    result, presses = r.close_by_route("close")
+    gone = result.value.gone_ms if result.value is not None else None
+    _order_notes(r, result)
+    home = r.probe.yes("Is HOME on screen with its theme intact and no error screen?")
+    finish(r.probe, bool(presses == 1 and result.kind is link.ResultKind.OK and gone is not None and gone <= 5000 and home),
+           "one HOME press, then OK, gone <= 5 s; HOME intact")
 
 
 def row_r4(r: Row) -> None:
@@ -243,6 +443,7 @@ def row_r4(r: Row) -> None:
         tries.append({"flags": flags, "caught": result.value.caught, "foreground": foreground, "moves": moves})
         if foreground and result.value.caught and moves:
             r.probe.note("winning_flags", flags)
+            (r.probe.run_dir / "ns_flags.txt").write_text(f"{flags:#x}\n")   # slf2.sh reads it for R5, R6, R8, R9
             r.probe.note("tries", tries)
             finish(r.probe, True, "app in the foreground, caught = 1, c -> g_frame moves; PM flags recorded; closed by APP_CLOSE")
             return
@@ -277,29 +478,36 @@ def row_r7(r: Row) -> None:
 
 
 def row_r8(r: Row) -> None:
-    """Catch, break in the main loop, APP_CLOSE while stopped."""
+    """Catch, ``c``, a break in the main loop, APP_CLOSE while stopped: refused (ns), the app stays listed and stopped; then ``D``, then the route."""
     result = r.launch("launch", mode=0, catch=True, wait_ms=10000, ns_flags=r.flags)
-    if result.kind is not link.ResultKind.OK:
+    if result.kind is not link.ResultKind.OK or not result.value.caught:
         finish(r.probe, False, "launch for the row")
         return
+    gdb_pid = result.value.pid + GDB_PID_OFFSET
     client = r.caught_session()
     client.cont()
     r.probe.deps.clock.sleep(1.0)
     client.interrupt()
     r.probe.note("stop_before_close", client.recv_stop_reply().decode(errors="replace"))
     closed = r.close_app("close_while_stopped")
+    _order_notes(r, closed)
+    refused = closed.kind is link.ResultKind.FAILED and closed.code == "ns"
+    listed = r.running()
+    r.probe.note("listed_after_refusal", listed)
     try:
-        end = client.recv_stop_reply().decode(errors="replace")
-    except Exception as error:  # noqa: BLE001 - recorded: R8b follows
-        end = f"none: {error!r}"
-    r.probe.note("end_reply", end)
-    gone = closed.value.gone_ms if closed.value is not None else None
+        still = client.transact("?").decode(errors="replace")
+    except Exception as error:  # noqa: BLE001 - recorded: the app may have been closed anyway
+        still = f"none: {error!r}"
+    r.probe.note("stop_after_close", still)
+    detach = _detach(client, gdb_pid)
+    r.probe.note("detach_reply", detach)
+    moves = r.probe.yes("After the detach: does the app show and move?")
+    final, presses = r.close_by_route("route_close")
+    gone = final.value.gone_ms if final.value is not None else None
     home = r.home_shows()
-    if r.probe.args.r8b and not (end[:1] in ("W", "X")):
-        r.probe.note("k_reply", client.kill().decode(errors="replace"))
-        r.probe.note("gone_after_k", r.running() is False)
-    finish(r.probe, bool(end[:1] in ("W", "X") and gone is not None and gone <= 5000 and home),
-           "W or X on BASE+3 within 8 s, gone <= 5 s, HOME on screen")
+    ok = refused and listed is True and is_stop_reply(still) and detach == "OK" and moves
+    finish(r.probe, bool(ok and final.kind is link.ResultKind.OK and gone is not None and gone <= 5000 and home),
+           "the stopped close is FAILED ns; the app is still listed and stopped; D;pid+1 -> OK and the app moves; the R3 route then closes it, HOME on screen")
 
 
 def row_r9(r: Row) -> None:
@@ -333,6 +541,37 @@ def row_r10(r: Row) -> None:
     finish(r.probe, bool(result.kind is link.ResultKind.OK and result.value.caught), "as R2, with no hands on the console")
 
 
+def tone_row(name: str):
+    debugger, linked, over, tail = TONE_ROWS[name]
+
+    def row(r: Row) -> None:
+        r.probe.note("state", {"debugger": debugger, "link": linked, "over": over})
+        r.probe.attended(f"{name}: set the console to debugger {'ON' if debugger else 'OFF'}, link {'ON' if linked else 'OFF'}. Open {over}, press HOME so "
+                         f"HOME is over it, and leave it there for {HOLD_S:.0f} s; listen for a high tone with the HOME music.{tail}")
+        if r.lk is not None:
+            r.probe.note("status_read_before", r.running() is not None)
+        r.probe.deps.clock.sleep(HOLD_S)
+        tone = r.probe.yes("Did you hear the high tone with the HOME music?")
+        r.probe.note("tone", tone)
+        finish(r.probe, None, f"Guy's tone y/n recorded for {name}")
+
+    row.__doc__ = f"{name}: debugger {'on' if debugger else 'off'}, link {'on' if linked else 'off'}, HOME over {over} for {HOLD_S:.0f} s; Guy says whether the tone is there."
+    return row
+
+
+def row_dbgfail(r: Row) -> None:
+    """After an error screen: was 'debugger failed' shown, with which hex code, and was the link up."""
+    seen = r.probe.yes("Did the Rosalina menu say 'debugger failed' when you enabled the debugger?")
+    r.probe.note("debugger_failed_seen", seen)
+    if seen:
+        r.probe.note("hex_code", r.probe.question("The exact hex code on the screen (0x........)?"))
+        r.probe.note("link_was_up", r.probe.yes("Was the link up (Rosalina-MCP page on) at that moment?"))
+    finish(r.probe, None, "debugger failed seen: " + ("yes, code and link state recorded" if seen else "no"))
+
+
+for _name in TONE_ROWS:
+    globals()[f"row_{_name.lower()}"] = tone_row(_name)
+
 ROW_FUNCS: dict[str, Callable[[Row], None]] = {row: globals()[f"row_{row.lower()}"] for row in ROWS}
 NEEDS_FLAGS = ("R5", "R6", "R8", "R9")
 
@@ -342,7 +581,7 @@ def _add_args(parser) -> None:
     parser.add_argument("--title-id", default=TEST_APP_TITLE_ID)
     parser.add_argument("--allow-other-title", action="store_true")
     parser.add_argument("--ns-flags", type=lambda text: int(text, 0), help="the winning NS launch flags of R4 (rows R5, R6, R8, R9)")
-    parser.add_argument("--r8b", action="store_true", help="R8b: send k on BASE+3 if the stopped close left the process")
+    parser.add_argument("--try", dest="try_n", type=int, help="write p04c_<row>_try<N>.json (a second run never overwrites a file)")
 
 
 def make_link(probe: c.Probe) -> link.Link:
@@ -354,9 +593,31 @@ def make_link(probe: c.Probe) -> link.Link:
     return link.Link(link.LinkTarget(probe.host, key))
 
 
+def result_name(row: str | None, try_n: int | None, run_dir: str | None) -> str:
+    """The run file's stem: ``p04c_<row>``, or ``p04c_<row>_try<N>`` (the next free number when the file is there already)."""
+    if row not in ROWS:
+        return "p04c_launch"
+    stem = f"p04c_{row.lower()}"
+    try:
+        folder = runenv.run_dir(run_dir)
+    except Exception:  # noqa: BLE001 - the real parser and Probe report a bad run folder
+        return stem
+    if try_n is None:
+        if not (folder / f"{stem}.json").exists():
+            return stem
+        try_n = 1
+    while (folder / f"{stem}_try{try_n}.json").exists():
+        try_n += 1
+    return f"{stem}_try{try_n}"
+
+
 def main(argv: list[str] | None = None, deps: c.Deps | None = None, link_factory: Callable[[c.Probe], link.Link] | None = None) -> int:
-    row = next((argv[i + 1] for i, a in enumerate(argv or []) if a == "--row" and i + 1 < len(argv)), None)
-    name = f"p04c_{row.lower()}" if row in ROWS else "p04c_launch"
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--row")
+    pre.add_argument("--run-dir")
+    pre.add_argument("--try", dest="try_n", type=int)
+    known, _rest = pre.parse_known_args(sys.argv[1:] if argv is None else argv)   # review M6: the command line, not an empty list
+    name = result_name(known.row, known.try_n, known.run_dir)
 
     def run(probe: c.Probe) -> None:
         args = probe.args
@@ -365,6 +626,9 @@ def main(argv: list[str] | None = None, deps: c.Deps | None = None, link_factory
         if args.row in NEEDS_FLAGS and args.ns_flags is None:
             raise c.StopProbe(f"{args.row} needs --ns-flags (the winning value of R4)")
         probe.note("row", args.row)
+        if args.row in OFFLINE_ROWS:
+            ROW_FUNCS[args.row](Row(probe, None, int(args.title_id, 16), args.ns_flags or 0))
+            return
         with (link_factory or make_link)(probe) as lk:
             ROW_FUNCS[args.row](Row(probe, lk, int(args.title_id, 16), args.ns_flags or 0))
 
