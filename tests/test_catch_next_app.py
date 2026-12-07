@@ -110,72 +110,86 @@ async def test_kill_running_caught_app_detaches_then_closes(isolated_env, tmp_pa
         assert rig.closed == 1 and rig.next.sent("D;4d") == ["D;4d"] and rig.next.forbidden == [] and rig.latches == []
 
 
-async def test_stopped_app_is_closed_by_app_close_then_w(isolated_env, tmp_path, monkeypatch) -> None:
-    async with next_app_rig(tmp_path, monkeypatch) as rig:
-        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app(then=b"W00"))
+async def _stopped(rig, *, fault: bool, close_app=None):  # noqa: ANN001, ANN202
+    """Launch a caught app on the rig and wait until its session is stopped by a fault or by a breakpoint (the app is pid 77)."""
+    await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=close_app or rig.close_app())
+    if fault:
         await rig.next.push_fault(pid=77)
-        session = rig.client.catch_session
-        with anyio.fail_after(5):
-            while session.state != "stopped":
-                await anyio.sleep(0.02)
+    else:
+        await rig.next.push_break(0x100010, pid=77)
+    session = rig.client.catch_session
+    with anyio.fail_after(5):
+        while session.state != "stopped":
+            await anyio.sleep(0.02)
+    return session
+
+
+async def test_stopped_app_is_detached_then_closed_by_kill_app(isolated_env, tmp_path, monkeypatch) -> None:
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = await _stopped(rig, fault=False)
         assert await rig.client.kill_app("0MCPTEST", rig.close_app()) is True
-        assert session.ended is not None and session.ended.why == "exited"
-        assert rig.closed == 1 and rig.next.sent("D") == [] and rig.next.forbidden == []  # a faulted app is never detached
+        assert session.ended is not None and session.ended.why == "killed"
+        assert rig.closed == 1 and rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []  # LF-7 Q2: detach first, then the close
 
 
-async def test_stopped_close_without_w_still_ends_after_the_wait(isolated_env, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
+async def test_faulted_app_is_never_detached_by_kill_app(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7c1 A3 (Q2): a fault-stopped app is never detached (D would run the faulting instruction again) and never closed."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
-        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
-        await rig.next.push_fault(pid=77)
-        session = rig.client.catch_session
-        with anyio.fail_after(5):
-            while session.state != "stopped":
-                await anyio.sleep(0.02)
+        session = await _stopped(rig, fault=True)
+        with pytest.raises(Refused) as caught:
+            await rig.client.kill_app("0MCPTEST", rig.close_app())
+        assert caught.value.reason is Reason.CATCH_STOPPED and "HOME" in str(caught.value) and "POWER" in str(caught.value).upper()
+        assert session.ended is None and session.state == "stopped"
+        assert rig.next.sent("D") == [] and rig.closed == 0 and rig.next.forbidden == []
+
+
+async def test_faulted_app_is_never_detached_by_end_catch_kill(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7c1 A3 + B1: ``end_catch(kill=True)`` of a fault-stopped app is refused the same way: no D, no APP_CLOSE."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        session = await _stopped(rig, fault=True)
+        with pytest.raises(Refused) as caught:
+            await rig.client.end_catch(kill=True)
+        assert caught.value.reason is Reason.CATCH_STOPPED
+        assert session.ended is None and rig.next.sent("D") == [] and rig.closed == 0 and rig.next.forbidden == []
+
+
+async def test_end_catch_kill_of_a_break_stop_detaches_then_closes(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7c1 B1: ``end_catch(kill=True)`` goes the way ``n3ds_kill`` does: D first (the detach is on the wire when the close runs), then the close."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        seen: list[bool] = []
+        inner = rig.close_app()
+
+        async def close() -> None:
+            seen.append(rig.next.sent("D;") != [])
+            await inner()
+
+        session = await _stopped(rig, fault=False, close_app=close)
         assert await rig.client.end_catch(kill=True) == "killed"
-        assert session.ended is not None and rig.closed == 1
+        assert seen == [True] and session.ended is not None and rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []
 
 
-async def test_stopped_close_without_w_x_is_unverified_and_the_gone_poll_decides(isolated_env, tmp_path, monkeypatch) -> None:
-    """LF-6a minor 10: no W/X within the wait is "unverified", never an "ok" end; end_catch's osdata poll says killed or still listed."""
-    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
-    for remove, want in ((True, "killed"), (False, "still listed")):
-        async with next_app_rig(tmp_path, monkeypatch) as rig:
-            close = rig.close_app(remove=remove)
-            await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=close)
-            await rig.next.push_fault(pid=77)
-            session = rig.client.catch_session
-            with anyio.fail_after(5):
-                while session.state != "stopped":
-                    await anyio.sleep(0.02)
-            assert await rig.client.end_catch(kill=True) == want
-            assert session.ended is not None and session.ended.result != "ok"
-
-
-async def test_stopped_close_no_w_x_returns_unverified_from_the_session(isolated_env, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(catch_mod, "NEXT_APP_EXIT_WAIT_S", 0.1)
-    async with next_app_rig(tmp_path, monkeypatch) as rig:
-        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app())
-        await rig.next.push_fault(pid=77)
-        session = rig.client.catch_session
-        with anyio.fail_after(5):
-            while session.state != "stopped":
-                await anyio.sleep(0.02)
-        assert await session.end(kill_if_stopped=True, kill=True, why="t") == "unverified"
-
-
-async def test_stopped_close_failure_leaves_the_session_stopped(isolated_env, tmp_path, monkeypatch) -> None:
+async def test_end_catch_close_failure_after_the_detach_propagates(isolated_env, tmp_path, monkeypatch) -> None:
+    """A close that fails after the detach raises (never a silent "killed"); the app is then loose, which the error says."""
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         err = Failed(Reason.LINK_ERROR, "APP_CLOSE: ns error")
-        await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app(error=err))
-        await rig.next.push_fault(pid=77)
-        session = rig.client.catch_session
-        with anyio.fail_after(5):
-            while session.state != "stopped":
-                await anyio.sleep(0.02)
+        await _stopped(rig, fault=False, close_app=rig.close_app(error=err))
         with pytest.raises(Failed):
             await rig.client.end_catch(kill=True)
-        assert session.ended is None and session.state == "stopped" and rig.next.forbidden == []
+        assert rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []
+
+
+async def test_end_catch_uses_the_callers_close_not_the_launch_one(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7c1 B2: the ``close_app`` handed to ``end_catch`` runs; the launch-time one is only a fallback."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        launch_calls: list[str] = []
+        late = rig.close_app()
+
+        async def launch_close() -> None:
+            launch_calls.append("launch")
+
+        await _stopped(rig, fault=False, close_app=launch_close)
+        assert await rig.client.end_catch(kill=True, close_app=late) == "killed"
+        assert launch_calls == [] and rig.closed == 1
 
 
 async def test_stopped_end_without_kill_is_refused_as_before(isolated_env, tmp_path, monkeypatch) -> None:

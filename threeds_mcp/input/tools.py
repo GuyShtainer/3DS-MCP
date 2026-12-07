@@ -166,6 +166,18 @@ def _sequence_budget(args: Any) -> ToolBudget:
     return _safe_budget(durations)
 
 
+def home_script(session: GateSession, combo_source: ComboSource = configured_combo) -> tuple[Step, ...]:
+    """One HOME press, checked by the same rules as ``n3ds_home`` (no touch; the calibrated hold). The caller plays it with ``session.play``
+    (``install/link_launch.py`` does, for the close of an application: LF-7 ruling Q3)."""
+    return check_script(
+        press_steps(("HOME",), _hold(session, None), _gap(session)),
+        combos=forbidden_combos(combo_source),
+        cap_ms=hold_cap_ms(session.console.calibration),
+        allow_touch=False,
+        touch_drag=False,
+    )
+
+
 # ---------------------------------------------------------------- the tools
 def input_specs(combo_source: ComboSource = configured_combo) -> list[ToolSpec]:
     """Return the input tools' specs. ``combo_source`` gives the configured combo text (``console.toml``)."""

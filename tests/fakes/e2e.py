@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,6 +94,8 @@ class IrWatcher:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._x_down = False
+        self._home_down = False
+        self.on_home: Callable[[], None] | None = None  # called on each HOME press (the special word's bit 0); the link console hangs its model here
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -117,6 +119,10 @@ class IrWatcher:
                 line = f"{int(time.time() * 1000)},{len(self.packets)},X,down\n".encode()
                 self.vfile.files[EDGES] = self.vfile.files.get(EDGES, b"") + line
             self._x_down = down
+            home = len(packet) >= 20 and bool(int.from_bytes(packet[16:20], "little") & 1)
+            if home and not self._home_down and self.on_home is not None:
+                self.on_home()
+            self._home_down = home
 
     def snapshot(self) -> list[bytes]:
         with self._lock:
@@ -169,19 +175,22 @@ class TickingStub(FakeRspStub):
 
 TEST_TITLE_ID = 0x000400000F3DE700  # the test app (tools/own_title_ids.txt)
 LINK_KEY = bytes(range(32))  # a throwaway pairing key, loopback only
-LAUNCH_PID = 77
+APT_REFUSED = 0xC8A0CFF0  # an APT-module (RM_APPLET) failure result, as the module reports a refused close order
+LAUNCH_PID = 77  # the module's kernel pid; the GDB stub lists the process one higher (Luma's multiprocess numbering, LF-7 1.1)
 
 
 class LaunchLinkConsole(scripted_link.ScriptedConsole):
     """LF-6a: the e2e rig's Rosalina-MCP link: a console with capability bit 15 and a small PM model over the GDB stub's process list.
 
-    APP_LAUNCH puts the application in the stub's list (pid ``LAUNCH_PID``) and answers uncaught; APP_CLOSE takes it out of the list;
+    APP_LAUNCH puts the application in the stub's list (replies kernel pid ``LAUNCH_PID``, lists GDB pid ``LAUNCH_PID + 1``) and answers uncaught; APP_CLOSE takes it out of the list;
     STATUS names the running title (byte 94) from that list; OP_QUERY says NOT_SEEN (no frame here is ever lost). Nothing else is served:
     the other tools see no capability bit and stay on the stock route."""
 
     def __init__(self, stub: FakeRspStub, title_id: int) -> None:
         self.stub, self.title_id = stub, title_id
         self.frames_seen: list[int] = []
+        self.home_front = False  # LF-7c1 B6: HOME is in front (a HOME press came since the launch); the APT close order is accepted only then
+        self.close_refusals = 0
         super().__init__(LINK_KEY, self._scenario)
 
     def _hello(self, conn: scripted_link.Conn) -> None:
@@ -198,12 +207,17 @@ class LaunchLinkConsole(scripted_link.ScriptedConsole):
 
         def launch(c: scripted_link.Conn, f: frames.Frame) -> None:
             self.frames_seen.append(f.type)
+            self.home_front = False  # the launched app is in front
             if not self.running():
-                self.stub.processes.append(StubProcess(LAUNCH_PID, "0MCPTEST"))
+                self.stub.processes.append(StubProcess(LAUNCH_PID + 1, "0MCPTEST"))
             c.ok(struct.pack("<BIIIH", 0, LAUNCH_PID, 0, 0, 100))  # not caught, pid, PM flags, NS result, waited ms
 
         def close(c: scripted_link.Conn, f: frames.Frame) -> None:
             self.frames_seen.append(f.type)
+            if not self.home_front:  # as the module: with the app in front APT refuses the order (ERR NS, an APT-module result), nothing is touched
+                self.close_refusals += 1
+                c.err(int(frames.ErrorCode.NS), APT_REFUSED)
+                return
             self.stub.processes[:] = [p for p in self.stub.processes if p.name != "0MCPTEST"]
             c.ok(struct.pack("<IIH", 0, 0, 120))  # NS result, PM result, ms until gone
 
@@ -384,6 +398,7 @@ async def e2e_server(*, bind: bool = True, launch_link: bool = False) -> AsyncIt
     if launch_link:
         store_rosalina_key(LINK_KEY)
         link_console = LaunchLinkConsole(stub, TEST_TITLE_ID)
+        ir.on_home = lambda: setattr(link_console, "home_front", True)  # a HOME press through the guard puts HOME in front
     errlog = state_dir().parent / "server.err"
     try:
         async with stub.serving():

@@ -56,6 +56,7 @@ typedef struct {
     uint64_t other_title;  /* another title launches instead of the asked-for one (and attaches, when armed) */
     int close_stuck;       /* plat_app_close: the title is not gone at the end of the poll (PLAT_E_IO) */
     int32_t close_ns_err;  /* plat_app_close: the APT close order was refused with this (no kill) */
+    int home_route;        /* LF-7c1 B6: 1 = a HOME press was played, HOME is in front: the APT order is accepted. 0 (default) = the app is in front: the order is refused NS 0xC8A0CFF0 */
     int taken;             /* a client took the caught context (plat_app_taken) */
     uint32_t pid;          /* the process id the launch gets (default 0x42 when 0) */
     int armed;             /* state: a context is armed, not yet attached */

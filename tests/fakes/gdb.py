@@ -563,7 +563,8 @@ class FakeNextAppStub(FakeRspStub):
     empty too and recorded in ``forbidden`` (the client must never send them here). ``?`` blocks until ``debug_ready`` is set (a connect
     before the next-app context holds a debug handle blocks), then answers a ``T02`` stop of ``app_pid``. ``D;pid`` is answered ``OK``
     and the socket is closed (a non-extended ``D`` closes it, ``server.c#L355-L367``). ``app_exits`` pushes ``W``/``X`` as Luma does when
-    the process ends."""
+    the process ends. ``app_pid`` is the GDB pid (Luma's kernel pid + 1 on a multiprocess session, LF-7 1.1): the stop reply and the
+    osdata of the process list carry it; the module's APP_LAUNCH reply carries ``app_pid - 1``."""
 
     def __init__(self, *, app_pid: int = 77, app_name: str = "0MCPTEST") -> None:
         super().__init__(app_name=app_name)
