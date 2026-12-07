@@ -185,3 +185,31 @@ def test_refused_and_failed_append_the_fix_line(monkeypatch):
     assert refused(Reason.NOT_BUILT, "t").cls is ResultClass.REFUSED
 
 
+
+
+def test_the_display_absent_fix_line_names_the_calibration_file_the_guard_and_a_restart():
+    from threeds_mcp.server.fixlines import FIX_LINES
+    from threeds_mcp.server.results import Reason
+
+    text = FIX_LINES[Reason.DISPLAY_ABSENT][0]
+    assert "set stimuli_display in the calibration file, accept it at the guard, then restart" in text
+
+
+def test_a_busy_picture_or_sound_gets_its_own_fix_line_not_the_audio_capture_one(tmp_path):
+    import pytest
+
+    from threeds_mcp.screens.audio import capture_locks, stimulus_lock
+    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, STIMULUS_BUSY_LINE
+    from threeds_mcp.server.results import Refused
+
+    audio_line = FIX_LINES[Reason.AUDIO_BUSY][0]
+    with stimulus_lock(tmp_path, "n3ds_show_picture"), pytest.raises(Refused) as stim:
+        with stimulus_lock(tmp_path, "n3ds_play_sound"):
+            pass
+    shown = refused(stim.value.reason, stim.value.text)
+    assert shown.text.endswith(STIMULUS_BUSY_LINE) and audio_line not in shown.text and "n3ds_show_picture" in shown.text
+    assert len(STIMULUS_BUSY_LINE) <= MAX_LINE_CHARS
+    with capture_locks(tmp_path), pytest.raises(Refused) as cap:
+        with capture_locks(tmp_path):
+            pass
+    assert refused(cap.value.reason, cap.value.text).text.endswith(audio_line)  # the capture's own line is unchanged

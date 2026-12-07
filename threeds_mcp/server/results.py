@@ -175,6 +175,8 @@ class Reason(str, Enum):
     SOUND_RATE_TOO_HIGH = "sound_rate_too_high"  # REFUSED: stereo and full are refused while the debugger is on; use mono
     SOUND_NONE_RECEIVED = "sound_none_received"  # FAILED: no chunk arrived over the link
     SOUND_PARTIAL = "sound_partial"  # FAILED: some chunks arrived, some never did; the clip names the link gaps
+    # K15: camera and microphone stimuli.
+    DISPLAY_ABSENT = "display_absent"  # REFUSED: no second display is set up for the camera picture
     # K6: breakpoints, watchpoints and globals.
     BREAK_OUTSIDE_TEXT = "break_outside_text"  # REFUSED: a breakpoint only goes inside the caught app's own code
     NOT_A_GLOBAL = "not_a_global"  # REFUSED: the name is not a .data or .bss variable of the caught app's ELF

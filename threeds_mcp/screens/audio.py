@@ -31,7 +31,9 @@ import anyio
 from threeds_mcp.config import state_dir
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.run.evidence import EvidenceRefused, evidence_path
+from threeds_mcp.screens.consent import ROOM_MIC_FLAG, clear_flag, flag_yes
 from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.fixlines import STIMULUS_BUSY_PREFIX
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Failed, Reason, Refused, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -41,10 +43,10 @@ MAX_SECONDS = 30.0  # the room microphone's cap
 MAX_CABLE_SECONDS = 300.0  # the cable input's cap (K13b: a drift clip needs 120 s or more; about 9.6 MB at 16 kHz mono)
 SAMPLE_RATE = 16000  # mono, 16-bit: enough for tone, level, click and gap checks, and cheap to read in pure Python
 ENV_AUDIO_DEVICE = "THREEDS_MCP_AUDIO_DEVICE"
-ROOM_MIC_FLAG = "room-mic-yes"
 BUDGET_FOLDER = "budget"
 AUDIO_LOCK = "audio.lock"
 STREAM_LOCKS = ("stream-1.lock", "stream-2.lock")
+STIMULI_LOCK = "stimuli.lock"  # one picture or sound at a time on the Mac (K15)
 LIST_TIMEOUT_S = 8.0
 CAPTURE_SLACK_S = 10.0
 ANALYSIS_PER_CAPTURE_S = 0.1  # S3: the analysis of a cable clip grows with it (300 s took 11.5 s at load 20); the budget adds this per second
@@ -187,22 +189,12 @@ def capture_command(name: str, seconds: float, out: Path) -> list[str]:
 def room_mic_yes(directory: Path | None = None, run_name: str | None = None) -> bool:
     """True while the flag file the guard's confirm writes names the open run (its folder's base name): a flag left from
     another run, or with no run open, is no yes."""
-    path = (directory or state_dir()) / ROOM_MIC_FLAG
-    try:
-        body = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    return run_name is not None and body == run_name
+    return flag_yes(directory, ROOM_MIC_FLAG, run_name)
 
 
 def clear_room_mic_yes(directory: Path | None = None) -> bool:
     """Remove the flag file (the run's end); True when it was there."""
-    path = (directory or state_dir()) / ROOM_MIC_FLAG
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
-    return True
+    return clear_flag(directory, ROOM_MIC_FLAG)
 
 
 # ---- the Mac-wide budget locks ---------------------------------------------------------------------------------------
@@ -269,6 +261,19 @@ def capture_locks(directory: Path, console_id: str = "n1") -> Iterator[None]:
     finally:
         for lock in reversed(held):
             _release(lock)
+
+
+@contextlib.contextmanager
+def stimulus_lock(directory: Path, tool: str, console_id: str = "n1") -> Iterator[None]:
+    """Hold ``stimuli.lock`` for one picture or sound; raise ``Refused`` ``audio_busy`` (naming the holder) when another holds it."""
+    record = {"pid": os.getpid(), "console": console_id, "tool": tool, "since": time.time()}
+    held = _try_lock(directory / BUDGET_FOLDER, STIMULI_LOCK, record)
+    if isinstance(held, str):
+        raise Refused(Reason.AUDIO_BUSY, f"{STIMULUS_BUSY_PREFIX} the Mac's screen and speakers ({held})")
+    try:
+        yield
+    finally:
+        _release(held)
 
 
 # ---- the analysis ----------------------------------------------------------------------------------------------------
@@ -630,4 +635,4 @@ def build_audio_tools(
                      reasons=frozenset({Reason.AUDIO_INPUT_ABSENT, Reason.ROOM_MIC_NOT_ALLOWED, Reason.AUDIO_BUSY}))]
 
 
-__all__ = ["Analysis", "AudioError", "AudioRun", "analyse", "build_audio_tools", "capture_locks", "clear_room_mic_yes"]
+__all__ = ["Analysis", "AudioError", "AudioRun", "analyse", "build_audio_tools", "capture_locks", "clear_room_mic_yes", "stimulus_lock"]

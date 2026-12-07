@@ -36,6 +36,7 @@ from threeds_mcp.run import evidence as run_evidence
 from threeds_mcp.run import RunRefused
 from threeds_mcp.run.results import ResultsContext, read_regular, write_results
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens.consent import clear_flags
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
     DROPS_LINK_TRY_EVERY_S,
@@ -244,11 +245,18 @@ class StoreHooks:
     pass_refusal: Callable[[], str | None]
 
 
+def _end_and_clear(store: Any, verdict: Verdict, note: str, latched: str | None) -> object:
+    """``RunStore.end`` for the recipe's run, then the K15 yes flags go too (best effort, as ``n3ds_run_end`` does)."""
+    info = store.end(verdict, note, latched=latched, owner="recipe")
+    clear_flags()
+    return info
+
+
 def store_hooks(store: Any, label: str, latched: Callable[[], str | None]) -> StoreHooks:
     """Bind a ``RunStore`` with ``owner="recipe"`` (a plain ``n3ds_run_end`` cannot close it; PLAN 5.8). ``latched`` is the live latch."""
     return StoreHooks(
         lambda: store.start(label, owner="recipe"),
-        lambda verdict, note: store.end(verdict, note, latched=latched(), owner="recipe"),
+        lambda verdict, note: _end_and_clear(store, verdict, note, latched()),
         lambda: store.pass_refusal(latched()),
     )
 

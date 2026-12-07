@@ -315,6 +315,14 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         return [("n3ds_probe_script", {"app": app, "file": ctx.value(step, "file")})], 0.0
     if do == "audio":
         return [("n3ds_audio_capture", _only(p, "seconds", "input"))], 0.0
+    if do in ("picture", "sound"):
+        other = "qr_text" if do == "picture" else "tone_hz"
+        if ("file" in p) == (other in p):
+            raise RecipeError("invalid", f"{ctx.where(step)}: {do} takes exactly one of file or {other}")
+    if do == "picture":
+        return [("n3ds_show_picture", _only(p, "file", "qr_text", "seconds"))], 0.0
+    if do == "sound":
+        return [("n3ds_play_sound", _only(p, "file", "tone_hz", "seconds"))], 0.0
     if do == "expect_memory":
         symbol = _symbol(ctx, step, p["symbol"])
         check = p["check"]

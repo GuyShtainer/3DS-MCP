@@ -17,6 +17,7 @@ from typing import Literal
 
 from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.run.transcript import RecordError, RunRefused
+from threeds_mcp.screens.consent import clear_flags
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
@@ -143,6 +144,7 @@ def build_run_tools(
             return refused(_REASONS.get(exc.code, Reason.BAD_ARGUMENT), exc.text)
         except RecordError as exc:
             return failed(Reason.INTERNAL, str(exc))
+        clear_flags()  # K15: the run's yes marks end with it (best effort, a flag names its run)
         wrote = _write_results(info.folder, results_context, info.verdict)
         text = f"run ended {verdict}" + ("" if wrote else "; results.json not written (the run cannot be diffed)")
         notes = [f"{app}: overrides set in this run are still on; n3ds_probe_override_clear clears them" for app in left]

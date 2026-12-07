@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from threeds_mcp.server.results import Reason, ResultClass
 
 MAX_LINE_CHARS = 160
+STIMULUS_BUSY_PREFIX = "another picture or sound holds"  # the text of an AUDIO_BUSY refusal from n3ds_show_picture / n3ds_play_sound
+STIMULUS_BUSY_LINE = "Another picture or sound is on the Mac's screen or speakers (the holder is named); ask again when it ends."
 
 R, F, U = ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN
 
@@ -74,6 +76,8 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.SOUND_RATE_TOO_HIGH: ("Stereo and full are refused while the debugger is on; use mono.", frozenset({R})),
     Reason.SOUND_NONE_RECEIVED: ("No sound chunk arrived over the link; check the link, then ask again.", frozenset({F})),
     Reason.SOUND_PARTIAL: ("Some sound chunks never arrived; the clip names the link gaps.", frozenset({F})),
+    # K15
+    Reason.DISPLAY_ABSENT: ("No second display for the camera picture; set stimuli_display in the calibration file, accept it at the guard, then restart.", frozenset({R})),
     # K6
     Reason.BREAK_OUTSIDE_TEXT: ("breakpoints go only in the caught app's own code; name a function of it.", frozenset({R})),
     Reason.NOT_A_GLOBAL: ("name a .data or .bss variable of the caught app's own ELF.", frozenset({R})),
@@ -133,7 +137,7 @@ def with_fix_line(reason: Reason, text: str, kind: ResultClass) -> str:
     entry = FIX_LINES.get(reason)
     if entry is None or kind not in entry[1]:
         return text
-    line = entry[0]
+    line = STIMULUS_BUSY_LINE if reason is Reason.AUDIO_BUSY and text.startswith(STIMULUS_BUSY_PREFIX) else entry[0]
     if text.endswith(line):
         return text
     return f"{text} {line}" if text else line

@@ -94,6 +94,8 @@ EXTRA = {
     "override_clear": ('do = "override_clear"', ""),
     "audio": ('do = "audio"\nseconds = 5', ""),
     "soak_summary": ('do = "soak_summary"', ""),
+    "picture": ('do = "picture"\nqr_text = "hello"\nseconds = 5', ""),
+    "sound": ('do = "sound"\ntone_hz = 440\nseconds = 2', ""),
     "wait_global": ('do = "catch"\n[[step]]\ndo = "wait_global"\nname = "g_frame"\nvalue = 1\ntimeout_s = 10', '[[finally]]\ndo = "catch_end"\n'),
 }
 
@@ -138,3 +140,29 @@ def test_a_build_step_plans_against_the_shipped_app_toml(real):
     recipe = parse_recipe("mini", (MINI + '[[step]]\ndo = "build"\n').encode(), log_read_running=flags("log_read_running"))
     got = plan(recipe, manifest, real, shown(real, Group.ALL), sdk_validator(), flags, {}, parameters=tool_parameters)
     assert "n3ds_peek" in got.tools_called
+
+
+# ---------------------------------------------------------------- K15: the picture and sound steps are real LOCAL H steps
+def test_k15_picture_and_sound_plan_their_tools_against_the_real_specs(real):
+    got = run(real, MINI + '[[step]]\ndo = "picture"\nqr_text = "hi"\nseconds = 5\n[[step]]\ndo = "sound"\ntone_hz = 440\n')
+    assert {"n3ds_show_picture", "n3ds_play_sound"} <= set(got.tools_called)
+    pic, snd = got.main_steps[-2], got.main_steps[-1]
+    assert pic.calls[0].tool == "n3ds_show_picture" and pic.calls[0].args["qr_text"] == "hi" and pic.calls[0].args["seconds"] == 5
+    assert snd.calls[0].tool == "n3ds_play_sound" and snd.calls[0].args["tone_hz"] == 440
+    assert got.groups_needed == "all"
+
+
+@pytest.mark.parametrize("step, match", [
+    ('do = "picture"', "exactly one of file or qr_text"),
+    ('do = "picture"\nfile = "/a/a.png"\nqr_text = "x"', "exactly one of file or qr_text"),
+    ('do = "sound"', "exactly one of file or tone_hz"),
+    ('do = "sound"\nfile = "/a/a.wav"\ntone_hz = 440', "exactly one of file or tone_hz"),
+    ('do = "sound"\ntone_hz = 10', "tone_hz"),
+    ('do = "sound"\ntone_hz = 440\nseconds = 61', "seconds"),
+    ('do = "picture"\nqr_text = "x"\nseconds = 0', "seconds"),
+    ('do = "picture"\nfile = "shot.png"', "absolute path"),
+    ('do = "sound"\nfile = "beep.wav"', "absolute path"),
+])
+def test_k15_picture_and_sound_refuse_a_bad_step(real, step, match):
+    with pytest.raises(RecipeError, match=match):
+        run(real, MINI + f"[[step]]\n{step}\n")
