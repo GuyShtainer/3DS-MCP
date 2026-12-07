@@ -85,3 +85,26 @@ async def test_without_the_flag_the_client_refuses_app_close(isolated_env, tmp_p
         with pytest.raises(Refused) as caught:
             await rig.client.kill_app("0MCPTEST", rig.close_app())
         assert caught.value.reason is Reason.FLAG_OFF
+
+
+async def test_stopped_next_app_catch_is_detached_before_any_close_and_never_killed(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-7 ruling Q2 (review M2): ``D;pid`` goes out before the APP_CLOSE frame, and no ``vKill``/``k`` is sent anywhere."""
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        seen_before_close: list[bool] = []
+        h = hooks(rig, c)
+
+        async def close_app(s, title):
+            seen_before_close.append(rig.next.sent("D;") != [])  # the detach is already on the wire when the close starts
+            await h.close_app(s, title)
+
+        arming = LaunchArming(rig.client, type(h)(h.owned, h.arm, h.disarm, h.launch_app, close_app))
+        await arming.launch(None, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_fault(pid=77)
+        session = rig.client.catch_session
+        with anyio.fail_after(5):
+            while session.state != "stopped":
+                await anyio.sleep(0.02)
+        assert await arming.kill(None, Man()) is True  # type: ignore[arg-type]
+        assert seen_before_close == [True] and c["close"] == [TITLE]
+        assert rig.next.forbidden == [] and rig.g.stub.sent("vKill") == [] and rig.g.stub.sent("k") == []

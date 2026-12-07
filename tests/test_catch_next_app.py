@@ -110,7 +110,7 @@ async def test_kill_running_caught_app_detaches_then_closes(isolated_env, tmp_pa
         assert rig.closed == 1 and rig.next.sent("D;4d") == ["D;4d"] and rig.next.forbidden == [] and rig.latches == []
 
 
-async def test_stopped_app_is_closed_by_app_close_then_w(isolated_env, tmp_path, monkeypatch) -> None:
+async def test_stopped_app_is_detached_then_closed_by_kill_app(isolated_env, tmp_path, monkeypatch) -> None:
     async with next_app_rig(tmp_path, monkeypatch) as rig:
         await rig.client.launch_app("0MCPTEST", catch=True, frame=rig.frame(), close_app=rig.close_app(then=b"W00"))
         await rig.next.push_fault(pid=77)
@@ -119,8 +119,8 @@ async def test_stopped_app_is_closed_by_app_close_then_w(isolated_env, tmp_path,
             while session.state != "stopped":
                 await anyio.sleep(0.02)
         assert await rig.client.kill_app("0MCPTEST", rig.close_app()) is True
-        assert session.ended is not None and session.ended.why == "exited"
-        assert rig.closed == 1 and rig.next.sent("D") == [] and rig.next.forbidden == []  # a faulted app is never detached
+        assert session.ended is not None and session.ended.why == "killed"
+        assert rig.closed == 1 and rig.next.sent("D;") == ["D;4d"] and rig.next.forbidden == []  # LF-7 Q2: detach first, then APP_CLOSE (was: W/X)
 
 
 async def test_stopped_close_without_w_still_ends_after_the_wait(isolated_env, tmp_path, monkeypatch) -> None:

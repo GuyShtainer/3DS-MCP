@@ -1277,6 +1277,13 @@ class CatchSession:
             raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
         await self._finish(Ended(why, self.kind or "", False, "ok"), remove_record=True)
 
+    async def detach_stopped(self, why: str) -> None:
+        """The checked ``D;pid`` of a STOPPED next_app session, for a close that follows (LF-7 ruling Q2: the host detaches, then closes; APP_CLOSE is
+        never sent while the debugger holds the app). Finishes the session; the caller closes the app."""
+        if self.ended is not None or self.mode != NEXT_APP or self.state != "stopped":
+            raise Refused(Reason.BAD_ARGUMENT, "only a stopped next-app session is detached for a close")
+        await self._detach_checked(why)
+
     async def _close_after_detach(self) -> None:
         """next_app, after the detach: APP_CLOSE ends the application (its gone-poll is the proof). A failure propagates."""
         if self._close_app is None:

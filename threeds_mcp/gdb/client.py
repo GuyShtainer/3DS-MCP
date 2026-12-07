@@ -988,14 +988,17 @@ class GdbClient:
         """``kill`` of the caught process: through the session (``vKill`` on its own connection, never a second attach), then a
         fresh ``osdata`` read proves it gone. Stopped or running, an explicit kill is the caller's word (``kill=True``)."""
         name = manifest.process_name
-        if self._is_application(manifest) and session.mode != "next_app":  # never vKill an application (LF-6a): detach, then APP_CLOSE
+        if (self._is_application(manifest) and session.mode != "next_app") or (session.mode == "next_app" and close_app is not None):  # never vKill an application (LF-6a): detach, then APP_CLOSE
             if close_app is None:
                 raise Refused(Reason.FLAG_OFF, f"{name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with vKill")
-            if session.state == "stopped":
+            if session.state == "stopped" and session.mode != "next_app":
                 raise Refused(Reason.CATCH_STOPPED, f"{name} is stopped under a vAttach session: vKill is never sent to an application; hold the power button")
             async with self._lock:
                 self._event("process_changing", manifest.name)
-                await session.end(why="killed")  # a running session: the checked D
+                if session.state == "stopped":  # LF-7 ruling Q2: a stopped BASE+3 catch is detached first, then closed (no APP_CLOSE while attached)
+                    await session.detach_stopped("killed")
+                else:
+                    await session.end(why="killed")  # a running session: the checked D
                 await self._release_session(session)
                 await close_app()
                 try:
@@ -1196,7 +1199,7 @@ class GdbClient:
 
     async def kill_app(self, target: str, close_app: Callable[[], Awaitable[None]]) -> bool:
         """Close manifest process ``target`` through APP_CLOSE (``close_app``; never ``k``/``vKill`` of an application). A live catch of
-        it ends through its session (stopped: APP_CLOSE then ``W``/``X``; running: ``D;pid`` then APP_CLOSE); then the process list
+        it ends through its session: detach, then APP_CLOSE (the checked ``D;pid``, stopped or running); then the process list
         proves it gone. True when gone; False when still listed. Needs ``link_launch_app``; only a process this server launched."""
         self._require_link_launch()
         manifest = self.resolve_target(target)
