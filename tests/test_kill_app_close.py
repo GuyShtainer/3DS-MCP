@@ -170,3 +170,40 @@ async def test_n3ds_kill_budget_covers_two_closes_and_the_home_press(isolated_en
         need = 3 * rsp + 2 * (link_client.APP_CLOSE_ASK_S + FILE_MARGIN_S) + link_launch.CLOSE_HOME_SETTLE_S + 3.0 + gdb_tools.LINK_STEP_S
         assert linked["n3ds_kill"].budget({}).deadline_s >= need
         assert stock["n3ds_kill"].budget({}).deadline_s == 4 * rsp
+
+
+async def test_a_deadline_inside_the_catch_end_close_is_unknown_and_latched_never_failed(isolated_env, tmp_path, monkeypatch) -> None:
+    """LF-9 step 3 (LF-7 B2): the close of ``n3ds_catch_end(kill_if_stopped)`` runs on the calling tool's own GateSession, so its effect
+    mark is on the session the gate is watching: a real deadline in the close answers UNKNOWN (latched), never FAILED deadline. This
+    already held after LF-7c1 B2 (the close hook gets the end call's session); the test pins it."""
+    from tests.server_helpers import build  # noqa: PLC0415
+    from threeds_mcp.gdb.tools import end_catch_forced  # noqa: PLC0415
+    from threeds_mcp.server.deadlines import ToolBudget  # noqa: PLC0415
+    from threeds_mcp.server.spec import Kind, ToolSpec  # noqa: PLC0415
+
+    async with next_app_rig(tmp_path, monkeypatch) as rig:
+        c = counts()
+        h = hooks(rig, c)
+        launch_session = object()
+
+        async def close_app(s, title):
+            c["close"].append(title)
+            s.mark_effect_pending("APP_CLOSE may be under way")  # what the real close hook does on the session it is given
+            await anyio.sleep_forever()  # ... and the console never answers: the call's deadline fires
+
+        arming = LaunchArming(rig.client, type(h)(h.owned, h.arm, h.disarm, h.launch_app, close_app))
+        await arming.launch(launch_session, Man(), catch=True)  # type: ignore[arg-type]
+        await rig.next.push_break(0x100010, pid=77)
+        live = rig.client.catch_session
+        with anyio.fail_after(5):
+            while live.state != "stopped":
+                await anyio.sleep(0.02)
+
+        async def n3ds_t_catch_end(session):
+            return await end_catch_forced(rig.client, arming, session, kill_if_stopped=True)
+
+        gate = build(specs=[ToolSpec("n3ds_t_catch_end", n3ds_t_catch_end, Kind.CONSOLE, "", ToolBudget(0.3, 1.0))])
+        text = await gate.text("n3ds_t_catch_end")
+        assert c["close"] == [TITLE]
+        assert text.startswith("LATCH SET") and "UNKNOWN" in text and "FAILED deadline" not in text, text
+        assert gate.rig.guard.latch_reason, "the latch was not written"
