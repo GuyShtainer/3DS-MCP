@@ -136,6 +136,13 @@ def test_e10_needs_the_manifest_and_the_copy(fx_env):
 
 def test_e10_full_row_after_e17(fx_env):
     assert p2_ranged_copy.main(fx_env.argv("--manifest", "lapp"), fx_env.deps()) == 0
+    original = fx_env.say
+
+    def say(text):
+        original(text)
+        if "Close the local-only app from HOME" in text:
+            fx_env.rig.stub.others.pop(LAPP, None)
+    fx_env.say = say
     assert effects(fx_env, "e10", extra=("--l-app", "lapp")) == 0
     e10 = res(fx_env, "e10")["e10"]
     assert e10["closed"] and e10["files_unchanged"] and e10["process_set_back_to_home_idle"]
@@ -352,7 +359,7 @@ def test_f9_e19_stops_if_the_test_app_stays_open(fx_env):
     assert "still running" in res(fx_env, "e19")["outcome"]
 
 
-def test_f10_second_pass_closes_the_l_app_from_home(fx_env):
+def test_f10_the_l_app_is_closed_from_home_and_never_sent_k(fx_env):
     assert p2_ranged_copy.main(fx_env.argv("--manifest", "lapp"), fx_env.deps()) == 0
     original = fx_env.say
 
@@ -361,9 +368,11 @@ def test_f10_second_pass_closes_the_l_app_from_home(fx_env):
         if "Close the local-only app from HOME" in text:
             fx_env.rig.stub.others.pop(LAPP, None)
     fx_env.say = say
-    assert effects(fx_env, "e10", extra=("--l-app", "lapp", "--l-app-home-close")) == 0
+    assert effects(fx_env, "e10", extra=("--l-app", "lapp")) == 0
     passes = res(fx_env, "e10")["e10"]["passes"]
-    assert [p["close"] for p in passes] == ["k", "home"] and passes[1]["closed"] and passes[1]["files_unchanged"]
+    assert [p["close"] for p in passes] == ["home"] and passes[0]["closed"] and passes[0]["files_unchanged"]
+    assert LAPP not in fx_env.rig.stub.kill_log
+    assert "close != \"home\"" in open(p2_effects.__file__).read()   # the k route is refused in code
 
 
 def test_f11_ranged_copy_caps_the_size_and_needs_a_process_name(fx_env):

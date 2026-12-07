@@ -521,11 +521,10 @@ def l_app_pass(fx: Fx, manifest: dict, copy: dict, *, close: str) -> dict:
         last = now
     if quiet is None:
         raise c.StopProbe("NOT_QUIET: the local-only app's files never settled; close it by hand from HOME")
-    if close == "k":
-        gone = fx.kill("lapp")
-    else:
-        probe.attended("Close the local-only app from HOME > Close yourself (Guy), then press Enter.")
-        gone = _closed_by_guy(fx, "lapp")
+    if close != "home":
+        raise c.StopProbe("an application is never sent k (LF-7c2): close the local-only app from HOME by hand")
+    probe.attended("Close the local-only app from HOME > Close yourself (Guy), then press Enter.")
+    gone = _closed_by_guy(fx, "lapp")
     probe.attended("HOME should be in front. Press Enter.")
     home = probe.yes("HOME shows?")
     set_back = set(fx.home_idle_now()) == fx.baseline
@@ -561,9 +560,7 @@ def e10(fx: Fx) -> None:
     if not str(manifest.get("process_name") or ""):
         probe.note("e10", "skipped: the manifest names no process")
         return
-    passes = [l_app_pass(fx, manifest, copy, close="k")]
-    if probe.args.l_app_home_close:
-        passes.append(l_app_pass(fx, manifest, copy, close="home"))
+    passes = [l_app_pass(fx, manifest, copy, close="home")]   # LF-7c2: the old k pass is gone; the app is closed from HOME by hand
     first = passes[0]
     probe.note("e10", {**first, "passes": passes})
 
@@ -650,8 +647,6 @@ def add_args(parser) -> None:
     parser.add_argument("--banner-wait", type=float, default=BANNER_WAIT_S)
     parser.add_argument("--compare-home-idle", help="a home_idle-*.json from an earlier boot (E9)")
     parser.add_argument("--l-app", help="name of the local-only app's manifest in the state folder (E10)")
-    parser.add_argument("--l-app-home-close", action="store_true",
-                        help="E10: a second pass closing the app from HOME > Close by hand")
     parser.add_argument("--cia", help="install group: the test app CIA to serve")
     parser.add_argument("--lan-addr", help="install group: this machine's LAN address to bind to")
     parser.add_argument("--throttle-s", type=p08_fbi.bounded_throttle, default=12.0,
