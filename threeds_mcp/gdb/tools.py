@@ -70,6 +70,11 @@ def safe_lines(lines: list[str]) -> str:
 
 
 LINK_STEP_S = 40.0  # the time the link's ARM or DISARM and the title-list read add to a launch or a kill
+#: LF-7c1 m5: one APP_CLOSE link call, worst case: the console answers or the host asks again for 15 s (``APP_CLOSE_ASK_S``), plus the
+#: file-call margin of 6 s (``FILE_MARGIN_S``). ``gdb/`` may not import ``link/``, so the two numbers are copied; a test pins them.
+APP_CLOSE_STEP_S = 21.0
+#: One HOME press and its wait: the 1.5 s settle (``CLOSE_HOME_SETTLE_S``) + the press, its gap and the guard's neutral tail (about 3 s).
+HOME_STEP_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -186,7 +191,11 @@ async def end_catch_checked(client: GdbClient, arming: LaunchArming, session: Ga
     lost: ToolResult | None = None
     what = "catch ended"
     if live is not None and live.ended is None:
-        how = await client.end_catch(kill=kill_if_stopped)
+        close_app = None
+        if live.mode == "next_app":  # LF-7c1 B2: the close runs on THIS call's session (effect mark, HOME press, deadline), not the launch call's
+            manifest = client.resolve_target(live.name)
+            close_app = arming.close_hook(session, manifest) if arming.link_route(manifest) else None
+        how = await client.end_catch(kill=kill_if_stopped, close_app=close_app)
         if how == "still listed":
             return failed(Reason.GDB_UNAVAILABLE, f"{live.name} is still listed after vKill")
         what += " (process killed)" if how == "killed" else ""
@@ -234,6 +243,16 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
     def op_budget(multiple: float) -> Callable[[Mapping[str, Any]], ToolBudget]:
         extra = LINK_STEP_S if link_hooks is not None else 0.0
         return lambda _args: ToolBudget.of(multiple * calibration.param("rsp_timeout_s") + extra)
+
+    def kill_budget(_args: Mapping[str, Any]) -> ToolBudget:
+        """``n3ds_kill`` (LF-7c1 m5). Stock route: 4 RSP timeouts. Link route, worst case in order: the detach of a stopped catch (D plus
+        clearing a break: 2 RSP timeouts), two APP_CLOSE calls (the first refused with the app in front, the second after the HOME press;
+        each at most ``APP_CLOSE_STEP_S``), one HOME press (``HOME_STEP_S``), the process-list proof (1 RSP timeout), then the DISARM and
+        the title read (``LINK_STEP_S``). With the defaults: 15 + 42 + 5 + 40 = 102 s, so a slow but good close is not cut into UNKNOWN."""
+        rsp = calibration.param("rsp_timeout_s")
+        if link_hooks is None:
+            return ToolBudget.of(4 * rsp)
+        return ToolBudget.of(3 * rsp + 2 * APP_CLOSE_STEP_S + HOME_STEP_S + LINK_STEP_S)
 
     async def n3ds_processes(session: GateSession) -> ToolResult:
         """List the processes Luma reports (pid and 8-character name). Does not attach to anything."""
@@ -289,6 +308,8 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         Needs BOTH gdb_attach and gdb_kill (kill attaches first, re-checks the pid still has the expected
         name, then sends k). OK only when the process is gone from the process list afterwards. When the link started the
         debugger for that process's launch, the link stops it again (one DISARM, never for a debugger started by hand).
+        An application is closed through the link (a stopped catch is detached first, never a faulted one; the close is the APT order,
+        sent again after one HOME press when the app is in front); its time budget covers both closes and the HOME press (about 102 s).
         """
         async def run() -> ToolResult:
             manifest = client.resolve_target(target)
@@ -541,7 +562,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
         ToolSpec("n3ds_processes", n3ds_processes, Kind.CONSOLE, n3ds_processes.__doc__ or "", op_budget(3), needs_gdb=True),
         ToolSpec("n3ds_read", n3ds_read, Kind.CONSOLE, n3ds_read.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach", reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_clock_refresh", n3ds_clock_refresh, Kind.CONSOLE, n3ds_clock_refresh.__doc__ or "", halt_read_budget, needs_gdb=True, requires_flag="gdb_attach"),
-        ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill"), reasons=reasons(Reason.CATCH_LIVE)),
+        ToolSpec("n3ds_kill", n3ds_kill, Kind.CONSOLE, n3ds_kill.__doc__ or "", kill_budget, needs_gdb=True, requires_flag=("gdb_attach", "gdb_kill"), reasons=reasons(Reason.CATCH_LIVE)),
         ToolSpec("n3ds_launch", n3ds_launch, Kind.CONSOLE, n3ds_launch.__doc__ or "", op_budget(4), needs_gdb=True, requires_flag="link_launch_app",
                  reasons=reasons(Reason.CATCH_STOPPED, Reason.CATCH_UNREADY, Reason.CATCH_WIRELESS_OFF, *LOST)),
         ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck, reasons=CATCH_READ_REASONS),

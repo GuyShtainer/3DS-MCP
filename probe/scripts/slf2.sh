@@ -26,8 +26,18 @@ case "$try" in
 esac
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-PY=${PY:-"$ROOT/../../../.venv/bin/python"}
-[ -x "$PY" ] || PY=python3
+# The venv python: $PY, else the nearest .venv above this checkout (any worktree depth), else python3.
+if [ -z "${PY:-}" ]; then
+    PY=python3
+    dir=$ROOT
+    while [ "$dir" != "/" ]; do
+        if [ -x "$dir/.venv/bin/python" ]; then
+            PY="$dir/.venv/bin/python"
+            break
+        fi
+        dir=$(dirname "$dir")
+    done
+fi
 ELF=${SLF2_ELF:-"$ROOT/../sit-combo1/.lane-saved/combo1/b0/0MCPTEST.elf"}
 STATE=${THREEDS_MCP_STATE_DIR:-"$HOME/.local/state/3ds-mcp"}
 

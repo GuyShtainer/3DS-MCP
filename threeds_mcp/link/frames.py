@@ -988,7 +988,8 @@ def encode_app_close(op_id: bytes, title_id: int) -> bytes:
 
 @dataclass(frozen=True)
 class AppCloseReply:
-    """The OK of APP_CLOSE: the NS result, the PM result and the ms until the title was gone."""
+    """The OK of APP_CLOSE: ``ns_result`` is the APT OrderToCloseApplication result (the name is kept from before LF-7), ``pm_result`` is
+    reserved and always 0 since LF-7 (no kill), and ``gone_ms`` the ms until the title was gone."""
 
     ns_result: int
     pm_result: int

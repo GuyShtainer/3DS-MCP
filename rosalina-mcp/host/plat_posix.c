@@ -1156,6 +1156,10 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
         *ns = px.app.close_ns_err; /* APT refused the order (no HOME in front): nothing is touched, no kill */
         return px.app.close_ns_err;
     }
+    if (!px.app.home_route) { /* LF-7c1 B6, as the module: the order needs HOME in front; with the app in front APT refuses it, nothing is touched */
+        *ns = (int32_t)0xC8A0CFF0;
+        return (int)*ns;
+    }
     if (px.app.close_stuck) {
         *gone_ms = 5000u;
         if (px.manual_time) {

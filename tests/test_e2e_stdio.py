@@ -125,6 +125,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         text = await rig.call("n3ds_kill", target="testapp")
         assert text.startswith("OK"), text
         assert rig.link is not None and frames.T_APP_CLOSE in rig.link.frames_seen, "the kill did not go through APP_CLOSE"
+        assert rig.link.close_refusals == 1 and rig.link.home_front, "LF-7c1 B6: the first close was refused (app in front), a HOME press followed, the second was accepted"
         text = await rig.call("n3ds_save_copy", app="testapp")  # the app is gone after the kill (the test app has no saves)
         assert text.startswith("OK") and "0 of 0" in text, text
         text = await rig.call("n3ds_save_copy", app="saveapp")  # a real save through the wired tool, facade and gate

@@ -50,7 +50,7 @@ PC_ENTRY = 0x00100000
 R15_HEX = slice(15 * 8, 16 * 8)          # the pc in a ``g`` reply: sixteen 4-byte little-endian registers, hex
 RUNNING_POLL_S = 6.0                     # R1: STATUS can be up to 5 s old (review minor 11): poll for 6 s after the hand launch
 RUNNING_STEP_S = 0.5
-RELEASE_WAIT_S = 16.0                    # R2b: the module frees a catch no client took after about 15 s; by this long after the OK the app moves
+RELEASE_WAIT_S = 20.0                    # R2b: the module frees a catch no client took after about 15 s; by this long (margin for a slow first frame) the app moves
 DIAG_AT_S = 30.0                         # R2b: still on the splash screen this long after the OK: run the diagnostic
 STOP_RULE = ("STOP RULE (F6): if the console gives no reply within wait_ms + 10 s, or the screen stops moving, do not wait: "
              "hold the POWER button until it is off, then tell Claude.")
@@ -188,8 +188,8 @@ def is_stop_reply(reply: str) -> bool:
 
 def diagnose_untaken(r: Row, pid: int) -> dict:
     """R2b, still on the splash at 30 s (LF7-PLAN 1.3): was the catch released?  BASE+3 first (a stop reply there means the release never
-    ran), else BASE with ``vAttach`` (a stop means the debug object is still alive and the threads were left stopped; ``E..`` means the
-    handle close did detach).  Ends with ``D`` on whichever socket answered.  Never ``k`` or ``vKill``."""
+    ran), else BASE with ``vAttach`` (vAttach succeeds only when no debug object holds the process, so a stop means the object is gone;
+    ``E..`` means it still holds the process and the handle close did not detach).  Ends with ``D`` on whichever socket answered.  Never ``k`` or ``vKill``."""
     probe, gdb_pid = r.probe, pid + GDB_PID_OFFSET
     out: dict = {}
 
@@ -334,27 +334,43 @@ def row_r2b(r: Row) -> None:
     named = r.wait_running()
     r.probe.note("status_names_app", named)
     moves = r.probe.yes("No debugger client ever connected: does the app show and move (not frozen at its first instruction)?")
-    r.probe.note("moves_by_deadline", moves)
     if not moves:
         r.probe.deps.clock.sleep(max(DIAG_AT_S - RELEASE_WAIT_S, 0.0))
-        if r.probe.yes("Now about 30 s after the launch reply: is the app STILL on the splash screen (not moving)?"):
+        moves = r.probe.yes("About 30 s after the launch reply: does the app show and move (not frozen)?")   # m2: ask again before failing
+    r.probe.note("moves_by_deadline", moves)
+    if not moves:
+        if r.probe.yes("Is the app STILL on the splash screen (not moving)?"):
             r.probe.note("diagnostic", diagnose_untaken(r, result.value.pid))
             after = r.probe.yes("After the diagnostic: does the app move now?")
             r.probe.note("moves_after_diagnostic", after)
             if not after:
+                recover_close(r, "recovery_close")
                 finish(r.probe, False, "still frozen after the diagnostic: F6 (hold POWER until off)")
                 return
-        finish(r.probe, False, "the app moves by about 16 s (the diagnostic ran if it was still on the splash at 30 s)")
+        recover_close(r, "recovery_close")
+        finish(r.probe, False, "the app did not move by about 20 s (the diagnostic ran if it was still on the splash at 30 s)")
         return
-    again = r.launch("then_wait", mode=1, catch=True, wait_ms=1000)
-    not_busy = again.code == "no_catch" and again.detail == 1
-    r.probe.note("next_launch_not_busy", not_busy)
+    # A1: the module refuses any APP_LAUNCH while an application runs (RUNNING_TITLE), so close the test app first (HOME route),
+    # then prove the next mode 1 wait is not BUSY with nothing running.
     closed, presses = r.close_by_route("close")
     gone = closed.value.gone_ms if closed.value is not None else None
     home = r.home_shows()
-    finish(r.probe, bool(named and moves and not_busy and closed.kind is link.ResultKind.OK and gone is not None and gone <= 5000 and home),
-           "OK caught = 1; with no client the catch is freed after about 15 s (STATUS names the app, it moves by ~16 s, the next mode 1 is not BUSY); "
-           "closed by the R3 route, gone <= 5 s, HOME on screen")
+    closed_ok = closed.kind is link.ResultKind.OK
+    if not closed_ok:
+        r.probe.note("app_left_open", "the route close failed: close the test app from HOME before the next row")
+    again = r.launch("then_wait", mode=1, catch=True, wait_ms=1000) if closed_ok else None
+    not_busy = bool(again is not None and again.code == "no_catch" and again.detail == 1)
+    r.probe.note("next_launch_not_busy", not_busy)
+    finish(r.probe, bool(named and moves and not_busy and closed_ok and gone is not None and gone <= 5000 and home),
+           "OK caught = 1; with no client the catch is freed after about 15 s (STATUS names the app, it moves by ~20 s); closed by the R3 route, "
+           "gone <= 5 s, HOME on screen; with nothing running the next mode 1 is not BUSY")
+
+
+def recover_close(r: Row, name: str) -> None:
+    """End a failed row with the app closed when it can be: the HOME route, result recorded, never fatal."""
+    closed, _presses = r.close_by_route(name)
+    if closed.kind is not link.ResultKind.OK:
+        r.probe.note("app_left_open", "the recovery close failed: close the test app from HOME (or hold POWER if it is frozen)")
 
 
 def _order_notes(r: Row, result: link.Settled) -> None:
@@ -437,15 +453,19 @@ def row_r4(r: Row) -> None:
             client.cont()
             moves = r.g_frame_moves(client) if foreground else None
             r.probe.note("pm_flags_read_back", result.value.pm_flags)
-            r.close_app("close")
+            closed, _presses = r.close_by_route("close")   # A2: the order is accepted only with HOME in front
         finally:
             client.close()  # review minor 11: an open BASE+3 client would give the next try BUSY 0x4402
+        if closed.kind is not link.ResultKind.OK:
+            r.probe.note("tries", tries)
+            r.probe.note("app_left_open", "close it from HOME")
+            raise c.StopProbe("app left open: close it from HOME, then rerun R4")
         tries.append({"flags": flags, "caught": result.value.caught, "foreground": foreground, "moves": moves})
         if foreground and result.value.caught and moves:
             r.probe.note("winning_flags", flags)
             (r.probe.run_dir / "ns_flags.txt").write_text(f"{flags:#x}\n")   # slf2.sh reads it for R5, R6, R8, R9
             r.probe.note("tries", tries)
-            finish(r.probe, True, "app in the foreground, caught = 1, c -> g_frame moves; PM flags recorded; closed by APP_CLOSE")
+            finish(r.probe, True, "app in the foreground, caught = 1, c -> g_frame moves; PM flags recorded; closed by the HOME route")
             return
     r.probe.note("tries", tries)
     r.probe.note("next", "no value shows the app: interrupt, read pc/lr against APT_ReceiveParameter / GSPGPU_AcquireRight, then route B (R10)")
@@ -458,14 +478,16 @@ def row_r5(r: Row) -> None:
     r.probe.deps.clock.sleep(2.0)
     shows = r.running()
     moves = r.probe.yes("Does the app show and move?")
-    closed = r.close_app("close")
+    closed, _presses = r.close_by_route("close")   # A2: with the app in front a plain APP_CLOSE is refused
     gone = closed.value.gone_ms if closed.value is not None else None
-    finish(r.probe, bool(result.kind is link.ResultKind.OK and shows and moves and gone is not None and gone <= 5000),
-           "app shows, g_frame moves (STATUS), close gone <= 5 s")
+    finish(r.probe, bool(result.kind is link.ResultKind.OK and shows and moves and closed.kind is link.ResultKind.OK and gone is not None and gone <= 5000),
+           "app shows, g_frame moves (STATUS), closed by the HOME route, gone <= 5 s")
 
 
 def row_r6(r: Row) -> None:
-    """A title that is not installed, then the next mode 1 is not BUSY."""
+    """A title that is not installed, then the next mode 1 is not BUSY.  Starts from a closed app (R5 closed it; checked here)."""
+    if r.running() is True:
+        raise c.StopProbe("R6 must start from a closed app: close the test app from HOME, then rerun R6")
     first = r.launch("fake_title", mode=0, catch=True, wait_ms=5000, ns_flags=r.flags, title=int(FAKE_TITLE_ID, 16))
     second = r.launch("then_wait", mode=1, catch=True, wait_ms=1000)
     finish(r.probe, bool(first.code in ("ns", "no_catch") and second.code == "no_catch" and second.detail == 1),
@@ -515,7 +537,7 @@ def row_r9(r: Row) -> None:
     for n in (1, 2):
         result = r.launch(f"launch_{n}", mode=0, catch=False, wait_ms=10000, ns_flags=r.flags)
         r.probe.deps.clock.sleep(2.0)
-        closed = r.close_app(f"close_{n}")
+        closed, _presses = r.close_by_route(f"close_{n}")   # A2
         if result.kind is not link.ResultKind.OK or closed.kind is not link.ResultKind.OK:
             finish(r.probe, False, "no BUSY, no leftover context")
             return

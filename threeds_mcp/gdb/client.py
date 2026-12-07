@@ -988,14 +988,17 @@ class GdbClient:
         """``kill`` of the caught process: through the session (``vKill`` on its own connection, never a second attach), then a
         fresh ``osdata`` read proves it gone. Stopped or running, an explicit kill is the caller's word (``kill=True``)."""
         name = manifest.process_name
-        if self._is_application(manifest) and session.mode != "next_app":  # never vKill an application (LF-6a): detach, then APP_CLOSE
+        if (self._is_application(manifest) and session.mode != "next_app") or (session.mode == "next_app" and close_app is not None):  # never vKill an application (LF-6a): detach, then APP_CLOSE
             if close_app is None:
                 raise Refused(Reason.FLAG_OFF, f"{name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with vKill")
-            if session.state == "stopped":
+            if session.state == "stopped" and session.mode != "next_app":
                 raise Refused(Reason.CATCH_STOPPED, f"{name} is stopped under a vAttach session: vKill is never sent to an application; hold the power button")
             async with self._lock:
                 self._event("process_changing", manifest.name)
-                await session.end(why="killed")  # a running session: the checked D
+                if session.state == "stopped":  # LF-7 ruling Q2: a stopped BASE+3 catch is detached first (never a fault), then closed (no APP_CLOSE while attached)
+                    await session.detach_stopped("killed", close_app)
+                else:
+                    await session.end(why="killed")  # a running session: the checked D
                 await self._release_session(session)
                 await close_app()
                 try:
@@ -1196,7 +1199,7 @@ class GdbClient:
 
     async def kill_app(self, target: str, close_app: Callable[[], Awaitable[None]]) -> bool:
         """Close manifest process ``target`` through APP_CLOSE (``close_app``; never ``k``/``vKill`` of an application). A live catch of
-        it ends through its session (stopped: APP_CLOSE then ``W``/``X``; running: ``D;pid`` then APP_CLOSE); then the process list
+        it ends through its session: detach, then APP_CLOSE (the checked ``D;pid``, stopped or running); then the process list
         proves it gone. True when gone; False when still listed. Needs ``link_launch_app``; only a process this server launched."""
         self._require_link_launch()
         manifest = self.resolve_target(target)
@@ -1234,7 +1237,7 @@ class GdbClient:
             raise Refused(reason, f"a catch run holds {held.name}: end it before attaching another process")
         return manifest
 
-    async def end_catch(self, *, kill: bool = False) -> str:
+    async def end_catch(self, *, kill: bool = False, close_app: Callable[[], Awaitable[None]] | None = None) -> str:
         """``n3ds_catch_end``: end the live session (a checked ``D``; ``kill`` is ``vKill`` of a stopped app) and close its stream.
         ``Refused(not_caught)`` with none live. Returns "detached", "killed", "exited" or "still listed" (``vKill`` answered but ``osdata``
         still lists the process)."""
@@ -1247,7 +1250,7 @@ class GdbClient:
         async with self._lock:
             if kill and session.state == "stopped":
                 self._event("process_changing", name)
-            how = await session.end(kill_if_stopped=kill, kill=False, why="asked")  # S1: a running app is detached, never killed here
+            how = await session.end(kill_if_stopped=kill, kill=False, why="asked", close_app=close_app)  # S1: a running app is detached, never killed here
             await self._release_session(session)
             if how not in ("killed", "unverified"):
                 return how
