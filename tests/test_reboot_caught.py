@@ -17,7 +17,7 @@ from tests.fakes.errflink import FakeClock, FakeLink, World
 from tests.link.test_routing import det
 from tests.test_catch_tools import Hooks, _caught, tools
 from tests.test_reset_to import Rig as ResetRig
-from threeds_mcp.gdb.tools import catch_end_budget_s, end_catch_forced, kill_allowed
+from threeds_mcp.gdb.tools import APP_CLOSE_STEP_S, build_gdb_tools, HOME_STEP_S, LINK_STEP_S, catch_end_budget_s, end_catch_forced, kill_allowed
 from threeds_mcp.link import client as link
 from threeds_mcp.link.detect import CAP_GRANTS, CAP_REBOOT
 from threeds_mcp.server.linktools import REBOOT_BUDGET, build_link_tools, caught_refusal
@@ -203,10 +203,22 @@ async def test_the_reboot_budget_covers_the_catch_end(isolated_env, tmp_path) ->
         assert spec.budget_for({"force": False}).deadline_s == REBOOT_BUDGET.deadline_s  # nothing to end without force
 
 
-def test_the_catch_end_budget_is_four_rsp_timeouts_plus_the_link_step() -> None:
+def test_the_catch_end_budget_counts_its_real_exchanges() -> None:
+    """LF-9 step 1 (C1 row 6): an svcBreak end sends m, Hg, Pf, Hg, g, c, a 0.3 s watch, a z clear and D (8 exchanges plus 1 s); the link
+    route's close of a stopped app (D and clear, two APP_CLOSE, one HOME, the list proof) and the DISARM step come on top."""
     calibration = SimpleNamespace(param=lambda name: 3.0)
-    assert catch_end_budget_s(calibration, None) == 12.0
-    assert catch_end_budget_s(calibration, object()) == 12.0 + 40.0
+    assert catch_end_budget_s(calibration, None) == 8 * 3.0 + 1.0
+    assert catch_end_budget_s(calibration, object()) == max(8 * 3.0 + 1.0, 3 * 3.0 + 2 * APP_CLOSE_STEP_S + HOME_STEP_S) + LINK_STEP_S
+    default = SimpleNamespace(param=lambda name: 5.0)
+    assert catch_end_budget_s(default, None) == 41.0 and catch_end_budget_s(default, object()) == 102.0  # the stock 5 s timeout
+
+
+async def test_the_catch_end_tool_budget_is_that_budget(isolated_env, tmp_path) -> None:
+    async with catch_client(tmp_path) as rig:
+        console = rig.g.rig.console
+        for hooks in (None, Hooks().hooks()):
+            built = {s.name: s for s in build_gdb_tools(console, rig.g.client, link_hooks=hooks)}
+            assert built["n3ds_catch_end"].budget_for({}).deadline_s == catch_end_budget_s(console.calibration, hooks)
 
 
 # ---- n3ds_reset_to ---------------------------------------------------------------------------------------------------------------

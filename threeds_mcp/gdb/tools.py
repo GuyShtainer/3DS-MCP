@@ -221,9 +221,22 @@ async def end_catch_forced(client: GdbClient, arming: LaunchArming, session: Gat
                          live.name if live is not None else TEST_APP_NAME)
 
 
+#: LF-9 step 1: the RSP exchanges of an svcBreak catch end, worst case: ``m``, ``Hg``, ``Pf``, ``Hg``, ``g``, ``c`` (the step past), one ``z`` clear
+#: and the ``D``; the 0.3 s re-stop watch is rounded up to the 1 s of margin.
+CATCH_END_EXCHANGES = 8
+CATCH_END_WATCH_S = 1.0
+
+
 def catch_end_budget_s(calibration: Any, link_hooks: Any) -> float:
-    """The time a checked catch end needs: 4 times the RSP timeout, plus the link's DISARM step when a link is wired."""
-    return 4 * calibration.param("rsp_timeout_s") + (LINK_STEP_S if link_hooks is not None else 0.0)
+    """The time a checked catch end needs, worst case. Stock route: ``CATCH_END_EXCHANGES`` RSP timeouts plus the watch margin (the svcBreak step
+    past), never less than the vKill and its process-list proof. Link route: the larger of that and a stopped app's detach, its two APP_CLOSE calls
+    and the HOME press (the ``n3ds_kill`` close route), plus the link's DISARM step. With the defaults: 41 s stock, 102 s on the link."""
+    rsp = calibration.param("rsp_timeout_s")
+    step_past = CATCH_END_EXCHANGES * rsp + CATCH_END_WATCH_S
+    if link_hooks is None:
+        return step_past
+    close_route = 3 * rsp + 2 * APP_CLOSE_STEP_S + HOME_STEP_S
+    return max(step_past, close_route) + LINK_STEP_S
 
 
 def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[Manifest], None] | None = None,
@@ -441,7 +454,9 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
 
     async def n3ds_catch_end(session: GateSession, kill_if_stopped: bool = False) -> ToolResult:
         """End the caught run: a running app is detached (checked), a stopped one only with kill_if_stopped=true (vKill, needs gdb_kill;
-        the process must then be gone from the list). The DISARM the link owes for the debugger it started is sent once, here."""
+        the process must then be gone from the list). An app stopped on its own svcBreak is stepped past first (m, Hg, Pf, Hg, g, c, a 0.3 s
+        watch, the z clears, then D), and a stopped next-app one is detached and closed by the HOME route. The budget is ``catch_end_budget_s``
+        (8 RSP timeouts plus 1 s; on the link the close route and the DISARM step too). The DISARM the link owes is sent once, here."""
         live = client.catch_session
         if live is None and not arming.left_on and not arming.armed:
             raise Refused(Reason.NOT_CAUGHT, "no catch run in this run of the server")
@@ -567,7 +582,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
                  reasons=reasons(Reason.CATCH_STOPPED, Reason.CATCH_UNREADY, Reason.CATCH_WIRELESS_OFF, *LOST)),
         ToolSpec("n3ds_peek", n3ds_peek, Kind.CONSOLE, n3ds_peek.__doc__ or "", peek_budget, needs_gdb=True, requires_flag="gdb_attach", precheck=peek_precheck, reasons=CATCH_READ_REASONS),
         ToolSpec("n3ds_catch_log", n3ds_catch_log, Kind.CONSOLE, n3ds_catch_log.__doc__ or "", op_budget(1), needs_gdb=True, reasons=reasons(Reason.NOT_CAUGHT, *LOST)),
-        ToolSpec("n3ds_catch_end", n3ds_catch_end, Kind.CONSOLE, n3ds_catch_end.__doc__ or "", op_budget(4), needs_gdb=True,
+        ToolSpec("n3ds_catch_end", n3ds_catch_end, Kind.CONSOLE, n3ds_catch_end.__doc__ or "", lambda _args: ToolBudget.of(catch_end_budget_s(calibration, link_hooks)), needs_gdb=True,
                  reasons=reasons(Reason.NOT_CAUGHT, Reason.CATCH_STOPPED, *LOST)),
         ToolSpec("n3ds_hang_check", n3ds_hang_check, Kind.CONSOLE, n3ds_hang_check.__doc__ or "", hang_budget, needs_gdb=True,
                  reasons=reasons(Reason.HANG_NOT_CAUGHT, Reason.CATCH_STOPPED, Reason.PROBE_HUSHED, Reason.DEADLINE, *LOST)),
