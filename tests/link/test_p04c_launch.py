@@ -16,6 +16,7 @@ from tests.link._shared import KEY
 from threeds_mcp.link import client as link
 
 OPTS = ("--app", "--status-len", "119", "--launch-setting", "2")  # 119: STATUS carries the running title (byte 94)
+HOME_OPTS = ("--app", "--app-home-route", "--status-len", "119", "--launch-setting", "2")  # (a boolean switch cannot be last) HOME in front: APP_CLOSE is accepted (LF-7c1 B6), as after the route's HOME press on hardware
 TEST_APP = "000400000F3DE700"
 APP_INT = int(TEST_APP, 16)
 
@@ -59,7 +60,7 @@ def test_r0_reads_the_running_title_zero_now_that_the_console_fills_byte_94(fake
 
 
 def test_r5_launches_without_catch_then_closes(fake, tmp_path):
-    code, result, _ = run_row(fake, tmp_path, "R5", "--ns-flags", "0x4")
+    code, result, _ = run_row(fake, tmp_path, "R5", "--ns-flags", "0x4", fake_opts=HOME_OPTS)
     # LF-2B F1: STATUS names the running title right after APP_LAUNCH (no 5 s wait), so the launch proof holds
     assert code == 0 and result["pass"] is True, result
     assert result["launch"]["kind"] == "OK" and result["launch"]["value"]["caught"] is False
@@ -68,12 +69,14 @@ def test_r5_launches_without_catch_then_closes(fake, tmp_path):
 
 def test_r3a_records_the_close_reply_and_the_order_result(fake, tmp_path):
     code, result, _ = run_row(fake, tmp_path, "R3a", fake_opts=("--app", "--status-len", "119", "--running-title", TEST_APP, "--launch-setting", "2"))
-    assert code == 0 and result["close"]["kind"] == "OK", result  # this fake accepts the close: R3a expects a refusal, so it does not pass
-    assert result["pass"] is False and "order_result" in result and result["pm_result_is_zero"] is True
+    # LF-7c1 B6: with the app in front the fake refuses the plain close (NS, APT result 0xC8A0CFF0), as hardware is expected to; R3a records it
+    assert code == 0 and result["close"]["kind"] == "FAILED" and result["close"]["code"] == "ns", result
+    assert result["close"]["detail"] == 0xC8A0CFF0 and result["order_result"] == 0xC8A0CFF0, result
+    assert result["pass"] is True  # the expected refusal, and the app still moves (the fake answers y)
 
 
 def test_r9_two_launches_and_closes_then_the_person_says_the_power_off_was_clean(fake, tmp_path):
-    code, result, _ = run_row(fake, tmp_path, "R9", "--ns-flags", "4")
+    code, result, _ = run_row(fake, tmp_path, "R9", "--ns-flags", "4", fake_opts=HOME_OPTS)
     assert code == 0 and result["pass"] is True, result
     assert all(result[k]["kind"] == "OK" for k in ("launch_1", "close_1", "launch_2", "close_2"))
 
