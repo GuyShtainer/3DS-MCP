@@ -422,7 +422,7 @@ static int exec_close(CmdCtx *c, CmdPend *p, const CmdApp *r)
         return fail(c, p, tid, MCP_E_BUSY, APP_BUSY_PORT);
     }
     if (rc == PLAT_E_IO) {
-        return fail(c, p, tid, MCP_E_IO, APP_IO_GONE); /* not gone in time */
+        return fail(c, p, tid, MCP_E_IO, APP_IO_ORDERED); /* ordered, not gone in time */
     }
     if (rc != PLAT_OK) {
         return fail(c, p, tid, MCP_E_NS, ns_detail(rc, ns));

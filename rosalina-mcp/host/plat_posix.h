@@ -55,7 +55,7 @@ typedef struct {
     int uncaught;          /* the title runs but never attaches to the context (catch: PLAT_APP_UNCAUGHT) */
     uint64_t other_title;  /* another title launches instead of the asked-for one (and attaches, when armed) */
     int close_stuck;       /* plat_app_close: the title is not gone at the end of the poll (PLAT_E_IO) */
-    int32_t close_ns_err;  /* plat_app_close: the NS call failed with this (PM then ends it) */
+    int32_t close_ns_err;  /* plat_app_close: the APT close order was refused with this (no kill) */
     int taken;             /* a client took the caught context (plat_app_taken) */
     uint32_t pid;          /* the process id the launch gets (default 0x42 when 0) */
     int armed;             /* state: a context is armed, not yet attached */

@@ -73,7 +73,7 @@
  *     --app-ns-err <hex>     the NS launch call fails with this result code (ERR NS, detail = the code)
  *     --app-no-launch        no launch is ever seen: the wait times out (ERR NO_CATCH, detail 1)
  *     --app-other-title <hex>  another title launches instead of the asked-for one (caught: released uncaught, NO_CATCH 3)
- *     --app-close-stuck      APP_CLOSE: the title is not gone at the end of the poll (ERR IO 0x4502)
+ *     --app-close-stuck      APP_CLOSE: the title is not gone at the end of the poll (ERR IO 0x4503)
  *     --app-no-debugger      the debugger is off (a catch is refused, NO_CATCH 4)
  *     --delete-setting <0|1|2>  the ini's delete setting: 0 never (also refuses a replace), 1 own, 2 any (STATUS byte 109)
  *     --no-install           allow_install off (STATUS byte 108 bit 1): the install and delete commands answer ERR PERM_OFF

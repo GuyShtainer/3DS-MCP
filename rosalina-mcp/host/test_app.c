@@ -662,16 +662,17 @@ static void t_close(void)
     (void)jis("APP_CLOSE", S_CLOSE, 3, 0u, "journal: begin, terminate, done 0");
     expect(px.app.close_calls == 1u && px.running_title == 0u, "closed, nothing runs now");
     expect(query(g_op, &code) == JOP_DONE_OK, "OP_QUERY: done ok");
-    /* NS refused, PM ended it */
+    /* APT refused the order */
     world(2u);
     px.running_title = NOW_TID;
     px.app.close_ns_err = (int32_t)0xC8A0CFF0;
-    expect(rc_of(close_app(NOW_TID)) == 0u && rd_u32(g_f[0].p) == 0xC8A0CFF0u, "NS refused, PM ended it: OK with the NS result");
+    failed(close_app(NOW_TID), MCP_E_NS, 0xC8A0CFF0u, B_T_D, 3, "APP_CLOSE", "APT refused the order: NS with its code");
+    expect(px.running_title == NOW_TID, "APT refused: the app still runs (no kill)");
     /* stuck */
     world(2u);
     px.running_title = NOW_TID;
     px.app.close_stuck = 1;
-    failed(close_app(NOW_TID), MCP_E_IO, APP_IO_GONE, B_T_D, 3, "APP_CLOSE", "not gone in time");
+    failed(close_app(NOW_TID), MCP_E_IO, APP_IO_ORDERED, B_T_D, 3, "APP_CLOSE", "ordered, not gone in time");
     /* port full */
     world(2u);
     px.running_title = NOW_TID;

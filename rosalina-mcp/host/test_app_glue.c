@@ -44,19 +44,102 @@ static Handle g_closed[32];
 static unsigned g_nclosed;
 static u32 g_cb[64];
 static int g_pm_term_calls;
+/* LF-7a: the debug handles. Each one holds 2 pending events when it is made and gets a third after its first continue (as a
+ * stopped process queues more after it is let go); "runs" is true only when all 3 were continued before the close. */
+#define NDBG 64u
+typedef struct {
+    unsigned pending, fetched, continued, cont_at_close;
+    int closed;
+} DbgModel;
+static DbgModel g_dbg[NDBG];
+static unsigned g_lock_viol;  /* an svc*Debug* call made while a GDB context lock was held */
+static unsigned g_dbg_calls;  /* every svc*Debug* / WaitSynchronization call */
+static int g_apt_refuse;      /* the APT order answers with this result when nonzero */
+static unsigned g_apt_calls, g_ns3_calls;
+static uint32_t g_apt_hdr;
+static char g_apt_name[8];
+static Handle g_last_srv;
+static uint32_t g_close_delay, g_close_at; /* the model app closes g_close_delay ms after the order; 0 delay: never closes */
+#define H_APT_S 0x71u
+#define H_APT_A 0x72u
+#define H_NS 0x77u
 
+static Handle mkdbg(void)
+{
+    Handle h = ++g_next_h;
+    if (h < NDBG) {
+        memset(&g_dbg[h], 0, sizeof g_dbg[h]);
+        g_dbg[h].pending = 2u;
+    }
+    return h;
+}
+static DbgModel *dbg_of(Handle h) { return h < NDBG ? &g_dbg[h] : NULL; }
+static int runs(Handle h) { return h < NDBG && g_dbg[h].closed && g_dbg[h].cont_at_close == 3u; }
+static void dbg_call(void)
+{
+    g_dbg_calls++;
+    if (g_lock != 0) {
+        g_lock_viol++;
+    }
+}
+Result svcGetProcessDebugEvent(DebugEventInfo *info, Handle h)
+{
+    DbgModel *d = dbg_of(h);
+    dbg_call();
+    (void)info;
+    if (d == NULL || d->closed || d->pending == 0u) {
+        return -1;
+    }
+    d->pending--;
+    d->fetched++;
+    return 0;
+}
+Result svcContinueDebugEvent(Handle h, DebugFlags f)
+{
+    DbgModel *d = dbg_of(h);
+    dbg_call();
+    (void)f;
+    if (d == NULL || d->closed || d->fetched <= d->continued) {
+        return -1;
+    }
+    d->continued++;
+    if (d->continued == 1u) {
+        d->pending++; /* the third event */
+    }
+    return 0;
+}
+Result svcWaitSynchronization(Handle h, s64 ns)
+{
+    DbgModel *d = dbg_of(h);
+    dbg_call();
+    g_now += (uint32_t)(ns / 1000000ll);
+    return (d != NULL && !d->closed && d->pending > 0u) ? 0 : (Result)0x09401BFE; /* signaled, or timed out */
+}
 u32 *getThreadCommandBuffer(void) { return g_cb; }
 Result svcSendSyncRequest(Handle h)
 {
-    (void)h;
-    if (g_cb[0] == IPC_MakeHeader(0x3, 0, 0)) {
-        g_run = 0; /* NS TerminateApplication: the process is gone */
-    }
+    g_last_srv = h;
     g_cb[1] = 0;
+    if (g_cb[0] == IPC_MakeHeader(0x3, 0, 0)) {
+        g_ns3_calls++; /* NS TerminateApplication: no longer sent (LF-7a) */
+    } else if (h == H_APT_S || h == H_APT_A) {
+        g_apt_calls++;
+        g_apt_hdr = g_cb[0];
+        if (g_apt_refuse != 0) {
+            g_cb[1] = (u32)g_apt_refuse;
+        } else if (g_close_delay != 0u) {
+            g_close_at = g_now + g_close_delay; /* the app ends by itself some time after the order */
+        }
+    }
     return 0;
 }
 Result svcCloseHandle(Handle h)
 {
+    DbgModel *d = dbg_of(h);
+    if (d != NULL && !d->closed) {
+        d->closed = 1;
+        d->cont_at_close = d->continued;
+    }
     if (g_nclosed < 32u) {
         g_closed[g_nclosed++] = h;
     }
@@ -85,7 +168,22 @@ void svcSleepThread(s64 ns)
     }
 }
 void srvSetBlockingPolicy(bool b) { (void)b; }
-Result srvGetServiceHandle(Handle *h, const char *n) { (void)n; *h = 0x77; return 0; }
+static int g_apt_s_absent; /* APT:S cannot be opened: the code falls back to APT:A */
+Result srvGetServiceHandle(Handle *h, const char *n)
+{
+    if (strcmp(n, "APT:S") == 0) {
+        if (g_apt_s_absent) {
+            return (Result)0xD8E06406;
+        }
+        *h = H_APT_S;
+    } else if (strcmp(n, "APT:A") == 0) {
+        *h = H_APT_A;
+    } else {
+        *h = H_NS;
+    }
+    strncpy(g_apt_name, n, sizeof g_apt_name - 1u);
+    return 0;
+}
 Result PMAPP_TerminateTitle(u64 t, s64 to) { (void)t; (void)to; g_pm_term_calls++; return 0; }
 Result PMDBG_GetCurrentAppInfo(FS_ProgramInfo *p, u32 *pid, u32 *fl) { p->programId = g_run; *pid = 0x42; *fl = 0; return 0; }
 Result PMDBG_DebugNextApplicationByForce(bool d) { g_force = d; return 0; }
@@ -94,7 +192,7 @@ Result PMDBG_RunQueuedProcess(Handle *h)
     g_rq_calls++;
     if (g_queued) {
         g_queued = 0;
-        *h = ++g_next_h;
+        *h = mkdbg();
         return 0;
     }
     *h = 0;
@@ -141,12 +239,20 @@ GDBContext *GDB_SelectAvailableContext(GDBServer *s, u16 minp, u16 maxp)
     return c;
 }
 uint32_t plat_now_ms(void) { return g_now; }
-int plat_running_title(uint64_t *t) { *t = g_run; return PLAT_OK; }
+int plat_running_title(uint64_t *t)
+{
+    if (g_close_at != 0u && g_now >= g_close_at) {
+        g_run = 0;
+        g_close_at = 0u;
+    }
+    *t = g_run;
+    return PLAT_OK;
+}
 
 /* Luma's debuggerFetchAndSetNextApplicationDebugHandleTask: ok = RunQueuedProcess gave a handle */
 static void fetch(int ok)
 {
-    Handle d = ok ? ++g_next_h : 0;
+    Handle d = ok ? mkdbg() : 0;
     GDB_LockAllContexts(&gdbServer);
     nextApplicationGdbCtx->debug = d;
     if (d == 0) {
@@ -185,6 +291,17 @@ static void world(void)
     g_rq_calls = 0;
     g_nclosed = 0;
     g_pm_term_calls = 0;
+    g_next_h = 0;
+    g_lock_viol = 0;
+    g_dbg_calls = 0;
+    g_apt_refuse = 0;
+    g_apt_calls = 0;
+    g_ns3_calls = 0;
+    g_apt_hdr = 0;
+    g_apt_name[0] = 0;
+    g_apt_s_absent = 0;
+    g_close_delay = 120u; /* the model app closes 120 ms after the order */
+    g_close_at = 0;
 }
 
 /* arm, the launch lands, the fetch task gets the handle, the wait sees it: a caught, untaken application */
@@ -226,7 +343,7 @@ static void t_f2(void)
     expect(closed_has(1) || g_nclosed > 0u, "F2: the debug handle was closed (the app runs on)");
     expect(!g_live, "F2: g_live is clear");
     expect(plat_app_arm() == PLAT_OK, "F2: the next catch is not BUSY (NOCTX)");
-    expect(g_lock == 0 && g_pm_term_calls == 0, "F2: lock balanced, NS ended it (no PM fallback)");
+    expect(g_lock == 0 && g_pm_term_calls == 0 && g_ns3_calls == 0u, "F2: lock balanced, no kill (no NS 0x3, no PM fallback)");
     /* a client took it: the close leaves its context alone */
     world();
     catch_app();
@@ -377,13 +494,110 @@ static void t_disarm_timeout(void)
     expect(plat_app_disarm() == PLAT_OK, "D: the next disarm is clean again");
 }
 
+/* LF-7a (plan 1.3, review M7): a handle given up is first fetched and continued to the end, then closed, outside every lock */
+static void t_release_runs(void)
+{
+    GDBContext *c;
+    Handle h;
+    int32_t ns, pm;
+    uint16_t gone;
+    /* the 15 s deadline release */
+    world();
+    catch_app();
+    c = on_port();
+    h = c->debug;
+    plat_app_release();
+    expect(runs(h), "R: the deadline release continues every event before the close");
+    expect(g_lock == 0 && g_lock_viol == 0u, "R: no svc*Debug* call under the context lock (release)");
+    /* a disarm with a process queued (still armed) */
+    world();
+    expect(plat_app_arm() == PLAT_OK, "R: arm");
+    g_queued = 1;
+    plat_app_disarm();
+    h = g_next_h;
+    expect(h != 0u && runs(h), "R: a disarm runs the queued process to the end before its handle is closed");
+    expect(g_lock_viol == 0u && g_lock == 0, "R: no svc*Debug* call under the lock (disarm, queued)");
+    /* a disarm of a caught, untaken context */
+    world();
+    catch_app();
+    h = on_port()->debug;
+    plat_app_disarm();
+    expect(runs(h) && on_port() == NULL, "R: a disarm of a caught context continues it to the end");
+    expect(g_lock_viol == 0u && g_lock == 0, "R: no svc*Debug* call under the lock (disarm, caught)");
+    /* the late look */
+    world();
+    expect(plat_app_arm() == PLAT_OK, "R: arm (late)");
+    plat_app_disarm();
+    g_queued = 1;
+    g_now += 1000u;
+    plat_app_late();
+    h = g_next_h;
+    expect(h != 0u && runs(h), "R: the late run continues the process to the end");
+    /* the close of a caught context */
+    world();
+    catch_app();
+    h = on_port()->debug;
+    g_run = TID;
+    expect(plat_app_close(TID, &ns, &pm, &gone) == PLAT_OK && runs(h), "R: the close continues a caught context to the end");
+    expect(g_lock_viol == 0u && g_lock == 0, "R: no svc*Debug* call under the lock (close)");
+    /* a client's context: no svc*Debug* call at all */
+    world();
+    catch_app();
+    c = on_port();
+    c->flags |= GDB_FLAG_USED;
+    plat_app_release();
+    expect(g_dbg_calls == 0u && c->debug != 0, "R: a context a client is on is not touched");
+}
+
+/* LF-7a (plan 1.4, review M1/M2): the close is APT OrderToCloseApplication; no kill remains */
+static void t_close_apt(void)
+{
+    int32_t ns = -1, pm = -1;
+    uint16_t gone = 0;
+    int rc;
+    /* the app closes 300 ms after the order */
+    world();
+    g_run = TID;
+    g_close_delay = 300u;
+    rc = plat_app_close(TID, &ns, &pm, &gone);
+    expect(rc == PLAT_OK && ns == 0 && pm == 0, "C: the order is accepted and the app goes: OK, NS 0, PM 0");
+    expect(gone >= 300u && gone < 5000u, "C: gone_ms is the time to go, under 5 s");
+    expect(g_apt_calls == 1u && g_apt_hdr == 0x00210000u && strcmp(g_apt_name, "APT:S") == 0, "C: 0x00210000 sent once, on APT:S");
+    expect(g_last_srv == H_APT_S && g_ns3_calls == 0u && g_pm_term_calls == 0, "C: NS 0x3 never sent, PM TerminateTitle never called");
+    /* APT:S absent: APT:A */
+    world();
+    g_run = TID;
+    g_apt_s_absent = 1;
+    rc = plat_app_close(TID, &ns, &pm, &gone);
+    expect(rc == PLAT_OK && g_last_srv == H_APT_A && g_apt_hdr == 0x00210000u, "C: APT:S absent: the order goes to APT:A");
+    /* APT refuses (no HOME in front) */
+    world();
+    g_run = TID;
+    g_apt_refuse = (int)0xC8A0CFF0u;
+    rc = plat_app_close(TID, &ns, &pm, &gone);
+    expect(rc == (int)0xC8A0CFF0u && ns == (int32_t)0xC8A0CFF0u, "C: refused: the APT code comes back as the failure");
+    expect(g_run == TID && g_ns3_calls == 0u && g_pm_term_calls == 0, "C: refused: the app is untouched, no kill");
+    expect(g_now == 1000u, "C: refused: no poll");
+    /* accepted, never gone */
+    world();
+    g_run = TID;
+    g_close_delay = 0u;
+    rc = plat_app_close(TID, &ns, &pm, &gone);
+    expect(rc == PLAT_E_IO && gone == 5000u, "C: accepted, never gone: IO after 5 s");
+    expect(g_now >= 6000u && g_now < 6200u && g_ns3_calls == 0u && g_pm_term_calls == 0, "C: the poll is 5 s and nothing is killed");
+    expect(g_lock == 0, "C: lock balanced");
+}
+
 int main(void)
 {
+    t_release_runs();
+    t_close_apt();
     t_disarm_timeout();
     t_f2();
     t_f3();
     t_f4();
     t_f5();
+    expect(g_lock == 0, "lock balanced at the end");
     printf("test_app_glue: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

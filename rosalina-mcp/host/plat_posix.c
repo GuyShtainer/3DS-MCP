@@ -1153,7 +1153,8 @@ int plat_app_close(uint64_t tid, int32_t *ns, int32_t *pm, uint16_t *gone_ms)
         return PLAT_E_BUSY;
     }
     if (px.app.close_ns_err != 0) {
-        *ns = px.app.close_ns_err; /* NS refused: PM ends it */
+        *ns = px.app.close_ns_err; /* APT refused the order (no HOME in front): nothing is touched, no kill */
+        return px.app.close_ns_err;
     }
     if (px.app.close_stuck) {
         *gone_ms = 5000u;
