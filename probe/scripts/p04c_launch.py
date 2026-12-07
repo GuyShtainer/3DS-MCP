@@ -1,4 +1,4 @@
-"""P0.4c launch rows R0 to R10 of the launch-fix sitting (APP_LAUNCH / APP_CLOSE over the link; LAUNCH-FIX-PLAN.md section 8).
+"""P0.4c launch rows R0 to R10 (and R2b) of the launch-fix sitting (APP_LAUNCH / APP_CLOSE over the link; LAUNCH-FIX-PLAN.md section 8).
 
 One row per run: ``--row R0`` .. ``--row R10``; each writes its own ``p04c_r<N>.json`` in the run folder with ``pass`` (True, False
 or None when only a person can say) and the exact pass line.  Rows that can upset the console (the flag tries of R4, R8b) come last
@@ -20,7 +20,7 @@ from threeds_mcp.link import frames
 
 TEST_APP_TITLE_ID = "000400000F3DE700"   # unique id 0xF3DE7 of docs/phase0/PLAN.md section 3.2
 FAKE_TITLE_ID = "000400000F3DE7E0"      # made up (tools/r14_fake_ids.txt): R6 launches a title that is not installed
-ROWS = tuple(f"R{n}" for n in range(11))
+ROWS = ("R0", "R1", "R2", "R2b", *(f"R{n}" for n in range(3, 11)))
 BASE_PLUS_3 = 3                          # the debugger's next-application port is the base port plus 3
 FLAG_TRIES = (0x4, 0x7, 0x0)             # R4: the NS launch flags, in order
 HOME_WAIT_S = 3.0
@@ -28,6 +28,7 @@ PC_ENTRY = 0x00100000
 R15_HEX = slice(15 * 8, 16 * 8)          # the pc in a ``g`` reply: sixteen 4-byte little-endian registers, hex
 RUNNING_POLL_S = 6.0                     # R1: STATUS can be up to 5 s old (review minor 11): poll for 6 s after the hand launch
 RUNNING_STEP_S = 0.5
+RELEASE_WAIT_S = 20.0                    # R2b: the module frees a catch no client took after about 15 s; wait this long after the OK
 STOP_RULE = ("STOP RULE (F6): if the console gives no reply within wait_ms + 10 s, or the screen stops moving, do not wait: "
              "hold the POWER button until it is off, then tell Claude.")
 _STOP_THREAD = re.compile(r"thread:(?:p([0-9a-fA-F]+)\.[0-9a-fA-F]+|([0-9a-fA-F]+))")
@@ -186,6 +187,27 @@ def row_r2(r: Row) -> None:
            "OK caught = 1, pid = BASE+3 ? pid; ! empty; pc 0x00100000 (else break at the ELF entry); g_frame 0 then moves; D;pid -> OK and the socket closes")
 
 
+def row_r2b(r: Row) -> None:
+    """Mode 1, catch, wait 20000, Guy opens the app, then NOBODY connects to BASE+3: the module frees the catch by itself (F2)."""
+    r.probe.attended("After Enter you have 20 s: open the test app from HOME. Then touch nothing for about 20 s more; the probe connects to nothing.")
+    result = r.launch("launch", mode=1, catch=True, wait_ms=20000)
+    if result.kind is not link.ResultKind.OK or not result.value.caught:
+        finish(r.probe, False, "OK caught = 1")
+        return
+    r.probe.deps.clock.sleep(RELEASE_WAIT_S)
+    named = r.wait_running()
+    r.probe.note("status_names_app", named)
+    moves = r.probe.yes("No debugger client ever connected: does the app show and move (not frozen at its first instruction)?")
+    again = r.launch("then_wait", mode=1, catch=True, wait_ms=1000)
+    not_busy = again.code == "no_catch" and again.detail == 1
+    r.probe.note("next_launch_not_busy", not_busy)
+    closed = r.close_app("close")
+    gone = closed.value.gone_ms if closed.value is not None else None
+    home = r.home_shows()
+    finish(r.probe, bool(named and moves and not_busy and closed.kind is link.ResultKind.OK and gone is not None and gone <= 5000 and home),
+           "OK caught = 1; with no client the catch is freed after about 15 s (STATUS names the app, it moves, the next mode 1 is not BUSY); APP_CLOSE gone <= 5 s, HOME on screen")
+
+
 def row_r3(r: Row) -> None:
     """APP_CLOSE of the running app."""
     result = r.close_app("close")
@@ -311,7 +333,7 @@ def row_r10(r: Row) -> None:
     finish(r.probe, bool(result.kind is link.ResultKind.OK and result.value.caught), "as R2, with no hands on the console")
 
 
-ROW_FUNCS: dict[str, Callable[[Row], None]] = {f"R{n}": globals()[f"row_r{n}"] for n in range(11)}
+ROW_FUNCS: dict[str, Callable[[Row], None]] = {row: globals()[f"row_{row.lower()}"] for row in ROWS}
 NEEDS_FLAGS = ("R5", "R6", "R8", "R9")
 
 

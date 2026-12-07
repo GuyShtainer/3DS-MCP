@@ -207,3 +207,34 @@ def test_r4_closes_the_base3_client_on_every_try_and_carries_the_stop_rule(monke
     code = p04c_launch.main(["--row", "R4", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _probe: NoLink())
     assert code == 0 and closed == ["closed"] * 3
     assert any("POWER" in text and "wait_ms + 10 s" in text for text in attended)
+
+
+def test_r2b_connects_to_nothing_and_waits_for_the_module_to_free_the_catch(monkeypatch, tmp_path):
+    seen: list[str] = []
+    monkeypatch.setattr(p04c_launch.Row, "caught_session", lambda self: pytest.fail("R2b must not connect to BASE+3"))
+    monkeypatch.setattr(p04c_launch.Row, "wait_running", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "home_shows", lambda self: True)
+    monkeypatch.setattr(p04c_launch.Row, "close_app", lambda self, name: types.SimpleNamespace(kind=link.ResultKind.OK, value=types.SimpleNamespace(gone_ms=900)))
+
+    def fake_launch(self, name, **_kw):
+        seen.append(name)
+        if name == "launch":
+            return types.SimpleNamespace(kind=link.ResultKind.OK, code="ok", detail=0, latches=False, value=types.SimpleNamespace(caught=True, pid=7))
+        return types.SimpleNamespace(kind=link.ResultKind.FAILED, code="no_catch", detail=1, latches=False, value=None)
+
+    monkeypatch.setattr(p04c_launch.Row, "launch", fake_launch)
+    slept: list[float] = []
+    deps = c.Deps(clock=types.SimpleNamespace(sleep=slept.append), guard=types.SimpleNamespace(),
+                  ask=lambda prompt: "y" if "[y/n]" in prompt else "", say=lambda text: None)
+
+    class NoLink:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    code = p04c_launch.main(["--row", "R2b", "--host", "127.0.0.1", "--run-dir", str(tmp_path)], deps, lambda _probe: NoLink())
+    result = json.loads((tmp_path / "p04c_r2b.json").read_text())
+    assert code == 0 and result["pass"] is True and seen == ["launch", "then_wait"], result
+    assert sum(slept) >= p04c_launch.RELEASE_WAIT_S
