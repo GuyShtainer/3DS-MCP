@@ -1236,7 +1236,7 @@ class GdbClient:
 
     async def end_catch(self, *, kill: bool = False) -> str:
         """``n3ds_catch_end``: end the live session (a checked ``D``; ``kill`` is ``vKill`` of a stopped app) and close its stream.
-        ``Refused(not_caught)`` with none live. Returns "detached", "killed" or "still listed" (``vKill`` answered but ``osdata``
+        ``Refused(not_caught)`` with none live. Returns "detached", "killed", "exited" or "still listed" (``vKill`` answered but ``osdata``
         still lists the process)."""
         session = self._live_catch()
         if session is None:

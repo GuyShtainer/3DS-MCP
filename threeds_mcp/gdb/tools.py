@@ -190,6 +190,7 @@ async def end_catch_checked(client: GdbClient, arming: LaunchArming, session: Ga
         if how == "still listed":
             return failed(Reason.GDB_UNAVAILABLE, f"{live.name} is still listed after vKill")
         what += " (process killed)" if how == "killed" else ""
+        what = "the catch ended: the app exited by itself, no detach was needed" if how == "exited" else what
     elif live is not None:
         lost = report_loss(live, safe_lines([live.status_line()]))
         why = live.ended.why if live.ended else ""
