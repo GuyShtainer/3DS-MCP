@@ -13,7 +13,7 @@ import pytest
 from tests.kit6_support import BUILD_ID, fake_git, kit_elf
 from threeds_mcp.gdb.debugview import DebugSource
 from threeds_mcp.manifests.registry import CrashSymbols
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Reason, Refused, Unknown
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 
 pytestmark = pytest.mark.anyio
@@ -56,3 +56,14 @@ async def test_no_default_checkout_keeps_the_refusal(tmp_path: Path) -> None:
 def test_the_shipped_test_app_recipe_has_no_repo_key() -> None:
     doc = tomllib.loads((Path(__file__).parents[1] / "recipes" / "testapp" / "app.toml").read_text(encoding="utf-8"))
     assert "repo" not in doc and "repo" not in doc.get("break_at", {})
+
+
+async def test_an_unknown_from_the_boot_read_is_never_turned_into_a_refusal(tmp_path: Path) -> None:
+    """C1-E 7: ``Unknown`` keeps its latch meaning; only the other errors of the boot read become elf_mismatch."""
+
+    async def boom(_name: str) -> None:
+        raise Unknown(Reason.INTERNAL, "the boot read is of unknown outcome")
+
+    view = DebugSource(lambda _n: SimpleNamespace(title_id=TEST_APP_TITLE_ID), lambda _t: None, lambda: tmp_path / "config", load_boot=boom)
+    with pytest.raises(Unknown):
+        await view.vetted("0MCPTEST")

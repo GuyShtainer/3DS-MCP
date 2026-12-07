@@ -1218,7 +1218,8 @@ class CatchSession:
 
     async def end(self, *, kill_if_stopped: bool = False, why: str = "asked", kill: bool = False) -> str:
         """R1.4: a running session ends with ``D;pid`` (reply checked); a stopped one only with ``kill_if_stopped`` (``vKill``, the
-        caller proves the process gone with ``osdata``). Returns "detached" or "killed"."""
+        caller proves the process gone with ``osdata``). Returns "detached", "killed" or "exited" (the app ended by itself while a
+        svcBreak was stepped past; no ``D`` went out). A session lost in that window raises ``Unknown``."""
         if self.ended is not None:
             raise Refused(Reason.CATCH_STOPPED if self.ended.why.startswith("lost") else Reason.BAD_ARGUMENT, f"the catch already ended: {self.ended.why}")
         if self.mode == NEXT_APP and kill and self.state == "running":
@@ -1238,8 +1239,10 @@ class CatchSession:
             again = await self.continue_past_svcbreak()  # the app's own break: step past it, run, then the running-app path below
             if again is not None:
                 raise Refused(Reason.CATCH_STOPPED, f"{again.text()}; it stays stopped: {STOPPED_EXITS}")
-            if self.ended is not None:
-                return "detached"
+            if self.ended is not None:  # the session ended during the watch: no D went out, so it is never "detached" (C1-E 1)
+                if self.ended.why == "exited":
+                    return "exited"
+                raise Unknown(self.ended.reason or Reason.CATCH_LOST, f"the catch ended while the app ran past its svcBreak, and no detach was sent: {self.ended.why}")
         if self.state == "stopped":
             if not kill_if_stopped and not kill:
                 raise Refused(Reason.CATCH_STOPPED, f"the caught app is stopped ({self.kind or 'unknown'}): {STOPPED_EXITS}")

@@ -142,28 +142,29 @@ def build_link_tools(
         (FAILED, code running_title) because the application loses its unsaved state: set force=true only when the user
         has said that is fine. force=true is two consents: the running application may lose its unsaved state, and a running catch
         run is ended first (a checked detach; the reboot is sent only when it is confirmed, else UNKNOWN and no reboot). A catch
-        whose app is stopped is always refused: use its exits, never the reboot. Refused with BUSY during a file or install job, always.
+        whose app is stopped is always refused: use its exits, never the reboot. A hung app is not rebooted: n3ds_catch_end, then hold the power button (force=true reaches a caught app that only looks running). Refused with BUSY during a file or install job, always.
         The link's budget is the gate's time left in REAL seconds (less the margin and the thread-start delay), but the link
         counts it in its own clock's seconds; the two agree at scale 1. Tests run a fast clock (budget 165 clock seconds is
         about 0.83 s real, the gate allows 199 s), so no test makes the gate cut a link tool.
         """
-        if (held := catch_guard(catch_client())) is not None:  # R1.7: a live catch holds the debugger
-            if not force or held.reason is not Reason.CATCH_LIVE or end_catch is None:
-                return caught_refusal(held, "pass force=true to end the running catch first")
+        held = catch_guard(catch_client())
+        if held is not None and (not force or held.reason is not Reason.CATCH_LIVE or end_catch is None):  # R1.7: a live catch holds the debugger
+            return caught_refusal(held, "pass force=true to end the running catch first")
+        decision = await routes.resolve("auto", bit=CAP_REBOOT, link_only=True, tool="n3ds_reboot")  # C1-E 2: the checks that send nothing run
+        if decision.refusal is not None:  # before the catch end, so a refusal never follows a D that went out
+            return decision.refusal
+        target = (link_target or link.default_link_target)()
+        if target is None:
+            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
+        caught_note = ""
+        if held is not None:
+            assert end_catch is not None
             ended = await end_catch(session)  # Q2: force covers the catch end; an unconfirmed D raises Unknown (latched), no reboot follows
             if ended.cls is not ResultClass.OK:
                 return ended
             if (still := catch_guard(catch_client())) is not None:  # the end state is checked, never assumed
                 return caught_refusal(still, "end it with n3ds_catch_end")
             caught_note = f"{ended.text}; "
-        else:
-            caught_note = ""
-        decision = await routes.resolve("auto", bit=CAP_REBOOT, link_only=True, tool="n3ds_reboot")
-        if decision.refusal is not None:
-            return decision.refusal
-        target = (link_target or link.default_link_target)()
-        if target is None:
-            return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
 
         t0 = time.monotonic()
         budget_s = max(session.time_left_s() - SETTLE_MARGIN_S, 0.0)  # read here: the worker thread cannot be cut
@@ -182,7 +183,7 @@ def build_link_tools(
             result = ToolResult(result.cls, result.reason,
                                 f"{result.text}; an application is running and would lose its unsaved state. Call again with "
                                 "force=true only if the user agrees.", result.data, result.latch)
-        if caught_note and result.cls is ResultClass.OK:
+        if caught_note:  # every class of result says the catch was ended first
             result = ToolResult(result.cls, result.reason, caught_note + result.text, result.data, result.latch)
         return result
 

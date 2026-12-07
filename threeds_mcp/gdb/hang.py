@@ -192,8 +192,11 @@ def thread_report(stop: Any, threads: list[dict[str, Any]], frames_of: Callable[
     return rows
 
 
+HUNG_NEXT = "a hung app: n3ds_catch_end, then hold the power button; do not n3ds_reboot"  # C1-E 9: force would reach a caught app
+
+
 def format_report(verdict: Verdict, rows: list[dict[str, Any]]) -> list[str]:
-    lines = [f"hung ({verdict.source}): {verdict.text}"]
+    lines = [f"hung ({verdict.source}): {verdict.text}", HUNG_NEXT]
     if verdict.gpu_hang:
         lines.append(verdict.gpu_hang)
     for row in rows:

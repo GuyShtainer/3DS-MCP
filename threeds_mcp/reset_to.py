@@ -346,16 +346,20 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
             return refused(exc.reason, exc.text)
         except ProfileError as exc:
             return refused(Reason.BAD_ARGUMENT, str(exc))
+        catch_ended = False
         if ends_running_catch(prof, deps.catch_held()):  # nothing else is sent before the catch is proved ended
             assert deps.end_catch is not None
             ended = await deps.end_catch(session)
             if ended.cls is not ResultClass.OK:
                 return ended
+            catch_ended = True
             if (still := deps.catch_held()) is not None:
                 return refused(still.reason or Reason.CATCH_LIVE, still.text)
         try:
             running = await deps.is_running(prof.app)
         except Refused as exc:
+            if catch_ended:  # C1-E 2: a D went out, so REFUSED ("nothing ran") would hide it
+                return failed(Reason.RESET_PART_FAILED, f"the catch ended, then the running check was refused ({exc.text}); no reset part ran")
             return refused(exc.reason, exc.text)
         if running and not prof.reboot_first:
             return refused(Reason.APP_RUNNING, f"{prof.app} is running, and the install and the sd copy must not replace files it holds open; kill it first, or set reboot_first")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import anyio
@@ -30,8 +31,14 @@ def stop_threads(pc: int) -> tuple[object, list[dict[str, object]]]:
 
 
 def test_hook_names_the_function_and_line() -> None:
-    hook = provider(symbols())("0MCPTEST")
-    assert hook(*stop_threads(TEXT_ADDR)) == []  # the first call starts the load (lazy hook)
+    """C1-E 3: the load is gated on an event set after the first call, so the load can never finish before the first call looks
+    (the old test raced: a fast load made the first call already name frames)."""
+    release = threading.Event()
+    sym = symbols()
+    sym.read_elf = lambda: (release.wait(10), ELF)[1]
+    hook = provider(sym)("0MCPTEST")
+    assert hook(*stop_threads(TEXT_ADDR)) == []  # the first call starts the load (lazy hook); the load is held
+    release.set()
     assert hook.loaded.done.wait(10)  # type: ignore[union-attr]
     lines = hook(*stop_threads(TEXT_ADDR + 0x48))
     assert lines and "kit_crash_here+0x8" in lines[0] and "kitmain.c:42" in lines[0]
