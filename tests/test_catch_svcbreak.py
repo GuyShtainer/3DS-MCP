@@ -46,6 +46,7 @@ class SvcStub(FakeRspStub):
         self.readback_pc: int | None = None  # ``g`` lies about the pc (a P that did not stick)
         self.always_restop = False
         self.drop_on_p = False
+        self.drop_on_c = False  # the link breaks right after the c (a loss during the watch)
 
     def svc_reply(self) -> bytes:
         pid = self.attached.pid if self.attached else 1
@@ -70,6 +71,9 @@ class SvcStub(FakeRspStub):
             pc = self.pc if self.readback_pc is None else self.readback_pc
             text = f"0:{_word(self.r0)}"[2:] + _word(0) * 12 + _word(0x200000) + _word(0) + _word(pc or 0) + _word(self.cpsr)
             return text.encode(), held
+        if payload == b"c" and self.drop_on_c:
+            await self.drop_connections()
+            return None, held
         if payload == b"c" and self.svc_pc is not None and not self.c_replies and (self.always_restop or self.pc == self.svc_pc):
             self.event("continue")
             self.resumed = True
@@ -233,3 +237,32 @@ async def test_a_different_stop_in_the_window_is_reported_as_that_stop(isolated_
         stub.c_replies = [b"T0bthread:p%x.%x;core:0;" % (stub.attached.pid, stub.attached.pid)]  # a fault right after the c
         result = await specs["n3ds_continue"](None)
         assert "continued, then stopped: fault" in result.text and live.kind == "fault" and live.state == "stopped"
+
+
+# ---- C1-E finding 1: a catch lost or exited during the 300 ms watch is never "detached" ------------------------------------------------
+async def test_catch_end_when_the_link_drops_after_the_c_is_not_ok(isolated_env, tmp_path) -> None:
+    async with svc_stop(tmp_path) as (_rig, specs, live, stub):
+        stub.drop_on_c = True
+        mark = len(stub.log)
+        with pytest.raises(Unknown) as exc:
+            await specs["n3ds_catch_end"](None)
+        assert exc.value.reason in (Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED) and "lost" in exc.value.text
+        assert not any(p.startswith("D") for p in stub.log[mark:]) and live.ended is not None and live.ended.why.startswith("lost")
+
+
+async def test_continue_when_the_link_drops_after_the_c_goes_through_the_loss_report(isolated_env, tmp_path) -> None:
+    async with svc_stop(tmp_path) as (_rig, specs, live, stub):
+        stub.drop_on_c = True
+        with pytest.raises(Unknown) as exc:
+            await specs["n3ds_continue"](None)
+        assert exc.value.reason in (Reason.CATCH_LOST, Reason.CATCH_LOST_STOPPED) and live.ended is not None
+
+
+async def test_catch_end_when_the_app_exits_after_the_c_says_exited_not_detached(isolated_env, tmp_path) -> None:
+    async with svc_stop(tmp_path) as (_rig, specs, live, stub):
+        stub.c_replies = [b"W00"]
+        mark = len(stub.log)
+        result = await specs["n3ds_catch_end"](None)
+        assert not result.is_error and "exited" in result.text and "detached" not in result.text
+        assert not any(p.startswith("D") for p in stub.log[mark:]) and live.ended is not None and live.ended.why == "exited"
+

@@ -1236,7 +1236,7 @@ class GdbClient:
 
     async def end_catch(self, *, kill: bool = False) -> str:
         """``n3ds_catch_end``: end the live session (a checked ``D``; ``kill`` is ``vKill`` of a stopped app) and close its stream.
-        ``Refused(not_caught)`` with none live. Returns "detached", "killed" or "still listed" (``vKill`` answered but ``osdata``
+        ``Refused(not_caught)`` with none live. Returns "detached", "killed", "exited" or "still listed" (``vKill`` answered but ``osdata``
         still lists the process)."""
         session = self._live_catch()
         if session is None:
@@ -1365,6 +1365,8 @@ class GdbClient:
                 self._note_processes(found)
                 proc = self._unique(found, name)
             if proc is None or proc.pid != pid:
+                if session.application and mode != "next_app":  # LF-6a, C1-E 6: never vKill an application; the handler below loses the session (UNKNOWN)
+                    raise GdbError(f"{name} is not in the process list of its vRun session; an application is never vKilled, so the session is lost and the app may be stopped")
                 await session.end(kill_if_stopped=True, why="not listed")
                 await self._release_session(session)
                 raise GdbError(f"vRun succeeded but {name} is not in the process list: the catch was ended")

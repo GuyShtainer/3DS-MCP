@@ -364,6 +364,11 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
     async def continue_past_svcbreak(live: CatchSession) -> ToolResult:
         """C1-B: the app's own ``svcBreak`` stops with the pc at the ``svc``; step the pc past it, continue, watch for a new stop."""
         again = await live.continue_past_svcbreak()
+        if again is None and live.ended is not None and live.ended.why.startswith("lost"):  # C1-E 1: a loss in the watch is the loss's answer, never OK
+            text = f"the catch was lost while the app ran past its svcBreak: {live.ended.why}"
+            if live.ended.result == "failed":  # the loss was proven harmless (the app runs on); the console did act, so never REFUSED
+                return failed(Reason.CATCH_LOST, text)
+            raise Unknown(live.ended.reason or Reason.CATCH_LOST, text)  # latched, or its resume proof still pending: unknown latches
         if again is None:
             return ok("continued past the svcBreak" if live.ended is None else f"continued past the svcBreak; the catch ended ({live.ended.why})")
         if again.same:

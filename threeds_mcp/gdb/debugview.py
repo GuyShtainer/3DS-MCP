@@ -22,7 +22,7 @@ from threeds_mcp.gdb.symbolize import Symbolizer
 from threeds_mcp.gdb.unwind import CfiIndex
 from threeds_mcp.install import scan
 from threeds_mcp.manifests.elf import ElfError, ElfSymbols, parse_elf
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Reason, Refused, Unknown
 from threeds_mcp.testapp import TEST_APP_TITLE_ID
 
 
@@ -82,6 +82,8 @@ class DebugSource:
         if (symbols is None or symbols.expected_build_id is None) and self._load_boot is not None:
             try:  # once: the boot read makes the registry resolve the build id (bug 3); a failure says why
                 await self._load_boot(name)
+            except Unknown:
+                raise  # C1-E 7: an unknown outcome keeps its latch, never becomes a refusal
             except Exception as exc:  # noqa: BLE001 - Refused, GdbError, OSError: all mean "no build id", with the text
                 text = getattr(exc, "text", "") or str(exc) or type(exc).__name__
                 raise Refused(Reason.ELF_MISMATCH, f"the boot file could not be read: {text}") from exc
