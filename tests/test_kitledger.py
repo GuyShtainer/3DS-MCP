@@ -87,3 +87,28 @@ def test_the_ledger_never_holds_more_than_the_cap(ledger):
 
 def test_marking_an_unknown_name_writes_nothing(ledger):
     assert ledger.mark_ok("mcp-a.3dsx") is False and not ledger.path.exists()
+
+
+def _filled(tmp_path, states):
+    ledger = KitLedger(tmp_path / "kits.jsonl")
+    for letter, state in states:
+        ledger.record_sent(f"mcp-{letter}.3dsx", letter.encode(), "b", "t")
+        if state != "sent":
+            ledger.set_state(f"mcp-{letter}.3dsx", state)
+    return ledger
+
+
+def test_k4t_candidates_are_the_ok_names_beyond_the_newest_three_then_the_unconfirmed_ones(tmp_path):
+    ledger = _filled(tmp_path, [("a", "ok"), ("b", "sent"), ("c", "ok"), ("d", "ok"), ("e", "ok"), ("f", "deleting")])
+    assert [e.name for e in ledger.tidy_candidates("mcp-e.3dsx")] == ["mcp-a.3dsx", "mcp-b.3dsx", "mcp-f.3dsx"]
+    assert [e.name for e in _filled(tmp_path / "x", [("a", "ok"), ("b", "ok"), ("c", "ok")]).tidy_candidates("mcp-c.3dsx")] == []
+
+
+def test_k4t_set_state_and_drop_keep_the_order_and_say_when_there_is_no_line(tmp_path):
+    ledger = _filled(tmp_path, [("a", "ok"), ("b", "ok")])
+    before = ledger.set_state("mcp-a.3dsx", "deleting")
+    assert before is not None and before.state == "ok" and [e.state for e in ledger.entries()] == ["deleting", "ok"]
+    assert ledger.set_state("mcp-z.3dsx", "ok") is None and ledger.drop("mcp-z.3dsx") is False
+    assert ledger.drop("mcp-a.3dsx") is True and [e.name for e in ledger.entries()] == ["mcp-b.3dsx"]
+    with pytest.raises(ValueError):
+        ledger.set_state("mcp-b.3dsx", "gone")

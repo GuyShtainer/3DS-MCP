@@ -393,7 +393,7 @@ def build_wiring(
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
-        *build_hb_tools(console, host_of=_console_host),
+        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15

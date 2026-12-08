@@ -10,7 +10,9 @@ claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
 
 from __future__ import annotations
 
+import logging
 import os
+import time
 from datetime import datetime, timezone
 from collections.abc import Callable
 from pathlib import Path
@@ -18,13 +20,16 @@ from typing import Any, Protocol
 
 import anyio.to_thread
 
+from threeds_mcp.appprobe.transport_files import PRE_MARKER_SLACK_S
 from threeds_mcp.config import config_dir, state_dir
 from threeds_mcp.files.grants import GrantLog
 from threeds_mcp.input._rules import check_script, configured_combo, forbidden_combos, hold_cap_ms
 from threeds_mcp.input.tools import press_steps
 from threeds_mcp.install import scan
-from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
+from threeds_mcp.install.kitledger import FILE_NAME, KitEntry, KitLedger
 from threeds_mcp.install import threedslink as tl
+from threeds_mcp.link import client as link
+from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.screens.image import ImageError, decode_png
 from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, TemplateError, TemplateStore, matches
 from threeds_mcp.server.deadlines import SHOT_GFRAME_DEADLINE_S, ToolBudget
@@ -41,6 +46,12 @@ STDIO_EXTRA_S = 30.0
 FIRST_LINES = 8
 LOADER_ERROR_SCREEN = "; the Homebrew Menu shows a network loader error screen; close it before the next send"
 LOADER_WAITING = "; the Homebrew Menu is still waiting on its network loader (press B)"
+TIDY_OP_S = 5.0  # one hash or one delete (K4-T: at most 3 of each)
+TIDY_MAX = 3
+TIDY_TOTAL_S = 6 * TIDY_OP_S + 6.0  # three hashes, three deletes and the connect; inside ``run_budget``
+KIT_FOLDER = "/3ds"
+TIDY_SLACK_S = PRE_MARKER_SLACK_S  # what stays of the gate's time after the tidy: its ledger writes and notes run outside the link limit
+LOG = logging.getLogger(__name__)
 FILE_PENDING = "3dsx send: the file may be on the SD card and started"
 
 
@@ -128,13 +139,13 @@ def kit_name(build_id: str) -> str:
 
 
 def run_budget(args: dict[str, Any]) -> ToolBudget:
-    """Three shots and a press for the screen check, the transfer at a floor rate, and the app's output wait."""
+    """Three shots and a press for the screen check, the transfer at a floor rate, the app's output wait and the kit tidy's caps."""
     try:
         size = os.path.getsize(str(args.get("local_file", "")))
     except OSError:
         size = 0
     extra = STDIO_EXTRA_S if args.get("stdio") else 0.0
-    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0)
+    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + TIDY_TOTAL_S)
 
 
 def repo_of(console: Console, path: Path, base: Path) -> Path | None:
@@ -151,11 +162,156 @@ def repo_of(console: Console, path: Path, base: Path) -> Path | None:
     return None
 
 
+class _RouteWatch:
+    """True from a ``mark_lost`` of the route table until its next detection: ``decide`` would then run a detection, which the
+    tidy never starts (SDL-A4 A4-1, the same rule as ``LinkProbeFiles._route_is_stale``)."""
+
+    def __init__(self, runner: Any) -> None:
+        self._routes = runner.routes
+        self._lost_at: int | None = None
+        self._routes.add_lost_hook(self._note)
+
+    def _note(self) -> None:
+        self._lost_at = self._routes.refreshes
+
+    def stale(self) -> bool:
+        return self._lost_at is not None and self._lost_at == self._routes.refreshes
+
+
+class _Tidy:
+    """K4-T (SD-LEFTOVERS-PLAN B.3): after an OK send, delete the older kits this tool sent, only when the console's bytes are the
+    bytes the ledger hashed (or the file is empty). A failure is a transcript note and nothing else: the send's result stays what
+    it was (plan section 1; a cancel is never swallowed, the tidy catches ``Exception`` only)."""
+
+    def __init__(self, console: Console, runner: Any, link_files: Any, ops_of: Callable[[Any], Any]) -> None:
+        self._console, self._runner, self._files, self._ops_of = console, runner, link_files, ops_of
+        self._watch = _RouteWatch(runner)
+
+    def _note(self, **fields: Any) -> None:
+        """A best-effort transcript line (never the ``deleting`` one: that one must succeed or no packet goes out)."""
+        try:
+            self._console.run.record({"event": "kit_tidy", **fields})
+        except Exception:  # noqa: BLE001 - a note that cannot be written is lost, never an error of the send
+            LOG.warning("kit tidy note could not be written: %s", fields, exc_info=True)
+
+    async def run(self, session: GateSession, ledger: KitLedger, just_sent: str) -> dict[str, list[str]]:
+        """The report for ``data["tidy"]``: ``deleted`` and ``kept`` names (empty lists are left out)."""
+        report: dict[str, list[str]] = {"deleted": [], "kept": []}
+        try:
+            candidates = ledger.tidy_candidates(just_sent)[:TIDY_MAX]
+            if not candidates or self._watch.stale():
+                return {}
+            if min(TIDY_TOTAL_S, session.time_left_s() - TIDY_SLACK_S) < TIDY_OP_S:
+                return {}  # a tidy starts only with time left (plan section 1 a)
+            decision = await self._runner.decide("n3ds_3dsx_run", link_only=True)
+            if decision.refusal is not None or decision.route != "link":
+                return {}
+            left = session.time_left_s()  # read after ``decide``, which may have taken time
+            total = min(TIDY_TOTAL_S, left - TIDY_SLACK_S)
+            if total < TIDY_OP_S:
+                return {}
+            gate_end = time.monotonic() + left
+            await self._runner.run(
+                session, "n3ds_3dsx_run", "kit tidy", lambda lk, budget_s: self._call(lk, budget_s, gate_end, ledger, candidates, report),
+                decision=decision, render_with=lambda settled: ok("kit tidy"), own_budget_s=total, notices=False)
+        except Exception as exc:  # noqa: BLE001 - section 1 (d): Exception only; a cancel passes through
+            self._note(phase="failed", error=type(exc).__name__)
+        return {key: names for key, names in report.items() if names}
+
+    def _call(self, lk: Any, budget_s: float, gate_end: float, ledger: KitLedger, candidates: list[KitEntry], report: dict[str, list[str]]) -> link.Settled:
+        """In the worker thread: per candidate the wall, the hash, the ``deleting`` line, the delete. A candidate starts only when
+        the gate's time left (``gate_end``) covers its hash, its delete and ``TIDY_SLACK_S`` for the ledger write and the note, so the
+        tidy never moves the gate's deadline. A candidate whose hash fails is noted and skipped; a failed delete ends the tidy."""
+        end = min(time.monotonic() + budget_s, gate_end - TIDY_SLACK_S)
+        ops = self._ops_of(lk)
+        done = link.Settled(link.ResultKind.OK, "ok", "kit_tidy")
+        for entry in candidates:
+            if gate_end - time.monotonic() < 2 * TIDY_OP_S + TIDY_SLACK_S:
+                self._note(phase="no_time", name=entry.name)
+                return done
+            path = f"{KIT_FOLDER}/{entry.name}"
+            refusal = self._files.wall("delete", path, None, self._files.runner.grants.folders)
+            if refusal is not None:
+                self._note(phase="refused", name=entry.name, why=refusal.message)
+                return done
+            hashed = self._op(ops.hash, path, end)
+            if hashed is None:
+                return done  # no time left
+            if hashed.kind is link.ResultKind.FAILED and hashed.code == "not_found":
+                self._forget(ledger, entry.name, "gone")
+                continue
+            if hashed.kind is not link.ResultKind.OK:
+                self._note(phase="hash_failed", name=entry.name, code=hashed.code)
+                if hashed.kind is link.ResultKind.UNKNOWN:
+                    return hashed  # the link may be gone: no further packet on it
+                continue
+            digest, size = hashed.value  # type: ignore[misc]
+            if size != 0 and not (entry.state in ("ok", "deleting") and (digest, size) == (entry.sha256, entry.size)):
+                report["kept"].append(entry.name)  # reported once, then its line is dropped: this file is not ours to delete
+                self._forget(ledger, entry.name, "kept")
+                continue
+            settled = self._delete(ops, ledger, entry, path, end)
+            if settled is None:
+                continue  # the row changed under us: noted, nothing sent
+            if settled.kind is not link.ResultKind.OK:
+                return settled
+            report["deleted"].append(entry.name)
+        return done
+
+    def _op(self, op: Callable[..., link.Settled], path: str, end: float) -> link.Settled | None:
+        """One packet with its own cap (``TIDY_OP_S``), started only with time left in the whole tidy."""
+        budget = min(TIDY_OP_S, end - time.monotonic())
+        return op(path, budget) if budget > 0 else None
+
+    def _delete(self, ops: Any, ledger: KitLedger, entry: KitEntry, path: str, end: float) -> link.Settled | None:
+        """The ``deleting`` line goes into the transcript and the ledger first; if either cannot be written, no packet is sent.
+        None: the row the ledger held was not the candidate (another server process wrote it); it is put back and nothing is sent."""
+        try:
+            self._console.run.record({"event": "kit_tidy", "phase": "deleting", "name": entry.name, "path": path, "route": "link",
+                                      "sha256": entry.sha256, "size": entry.size})
+            prior = ledger.set_state(entry.name, "deleting")
+            if prior is None:
+                raise OSError("no ledger line")
+            if prior != entry:
+                ledger.set_state(prior.name, prior.state)  # not our row: leave it as the other process wrote it
+                self._note(phase="ledger_changed", name=entry.name)
+                return None
+        except Exception as exc:  # noqa: BLE001 - no line, no packet (plan section 1 c)
+            self._note(phase="not_sent", name=entry.name, error=type(exc).__name__)
+            return link.Settled(link.ResultKind.FAILED, "no_line", "nothing_sent")
+        settled = self._op(ops.delete, path, end)
+        if settled is None:
+            self._restore(ledger, entry)
+            return link.Settled(link.ResultKind.FAILED, "deadline", "nothing_sent")
+        if settled.kind is link.ResultKind.OK or (settled.kind is link.ResultKind.FAILED and settled.code == "not_found"):
+            self._forget(ledger, entry.name, "removed")
+            return link.Settled(link.ResultKind.OK, "ok", "kit_tidy")
+        self._restore(ledger, entry)  # it did not settle: the file may be there or not; the line goes back to what it was
+        self._note(phase="delete_failed", name=entry.name, code=settled.code)
+        return settled
+
+    def _forget(self, ledger: KitLedger, name: str, phase: str) -> None:
+        try:
+            ledger.drop(name)
+        except OSError as exc:
+            self._note(phase="ledger_not_written", name=name, error=type(exc).__name__)
+        self._note(phase=phase, name=name)
+
+    def _restore(self, ledger: KitLedger, entry: KitEntry) -> None:
+        try:
+            ledger.set_state(entry.name, entry.state)
+        except OSError as exc:
+            self._note(phase="ledger_not_written", name=entry.name, error=type(exc).__name__)
+
+
 def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of: Callable[[], str | None] | None = None,
                    log: scan.ApprovalLog | None = None, config_base: Callable[[], Path] = config_dir,
-                   port: int = tl.NETLOADER_PORT, stdio_port: int = tl.NETLOADER_PORT, git: Callable[..., Any] | None = None) -> list[ToolSpec]:
-    """``probe`` and ``host_of`` are given by the wiring (tests give fakes). Without a host, every send is REFUSED."""
+                   port: int = tl.NETLOADER_PORT, stdio_port: int = tl.NETLOADER_PORT, git: Callable[..., Any] | None = None, runner: Any = None, link_files: Any = None,
+                   ops_of: Callable[[Any], Any] = FsOps) -> list[ToolSpec]:
+    """``probe`` and ``host_of`` are given by the wiring (tests give fakes). Without a host, every send is REFUSED. ``runner`` (a
+    ``LinkRunner``) and ``link_files`` (a ``LinkFiles``) switch the kit tidy on; without them nothing is ever deleted."""
     menu = probe or ScreenMenuProbe(console)
+    tidy = _Tidy(console, runner, link_files, ops_of) if runner is not None and link_files is not None else None
     approvals = log if log is not None else GrantLog()
 
     async def n3ds_3dsx_run(session: GateSession, local_file: str, args: list[str] | None = None, route: str = "hbldr",
@@ -164,7 +320,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         (at most 16, each at most 128 characters). stdio=true also returns the app's first output lines. The file must come from
         a clean, committed build of a manifest project (its build-record.json; a manifest's repo path may be relative: it is read from the config folder, `..` is refused); a scan lists any reach beyond an ordinary app
         (system services, kernel calls, NAND ids) and then needs the human's yes at the guard window. Open the Homebrew Menu and
-        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet."""
+        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet. It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
         arguments = list(args or [])
         if route not in ROUTES:
             return refused(Reason.BAD_ARGUMENT, f"route is one of {', '.join(ROUTES)}")
@@ -238,6 +394,10 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             data["ledger"] = ledger_note
         if stdio:
             data["stdout"] = sent.stdio[:FIRST_LINES]
+        if tidy is not None and not ledger_note:
+            report = await tidy.run(session, ledger, sent_name)  # after the OK send, never before: a tidy failure changes nothing above
+            if report:
+                data["tidy"] = report
         return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)
 
     return [ToolSpec("n3ds_3dsx_run", n3ds_3dsx_run, Kind.CONSOLE, n3ds_3dsx_run.__doc__ or "", run_budget,

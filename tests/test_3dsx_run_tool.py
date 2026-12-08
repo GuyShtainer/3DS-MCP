@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import anyio
 import pytest
 
 from tests.fakes.elfgen import elf
@@ -29,14 +30,15 @@ class Probe:
         return True
 
 
-def rig(tmp_path: Path, *, services=(), probe=None, guard=None, port=1, host="127.0.0.1"):
+def rig(tmp_path: Path, *, services=(), probe=None, guard=None, port=1, host="127.0.0.1", events=None, time_left=100.0, **extra):
     binary = make_repo(tmp_path, image=elf(services=services))
     manifests = SimpleNamespace(names=lambda: ["demo"], get=lambda n: SimpleNamespace(repo=str(tmp_path)))
-    console = SimpleNamespace(manifests=manifests)
+    console = SimpleNamespace(manifests=manifests, run=SimpleNamespace(record=(events if events is not None else []).append))
     session = SimpleNamespace(console=SimpleNamespace(guard=guard), marks=[], mark_effect_pending=lambda t: session.marks.append(t),
-                              clear_effect_pending=lambda: session.marks.clear())
+                              clear_effect_pending=lambda: session.marks.clear(), time_left_s=time_left if callable(time_left) else (lambda: time_left))
     log = Log()
-    spec = build_hb_tools(console, probe=probe or Probe("netloader"), host_of=lambda: host, log=log, config_base=lambda: tmp_path, port=port, git=git_ok)[0]
+    spec = build_hb_tools(console, probe=probe or Probe("netloader"), host_of=lambda: host, log=log, config_base=lambda: tmp_path, port=port, git=git_ok,
+                          **extra)[0]
     return spec, session, binary, log
 
 
@@ -311,3 +313,456 @@ async def test_k4l_an_unwritable_ledger_never_blocks_the_send_and_says_so(tmp_pa
     result = await spec.fn(session, str(binary), route="3dslink")
     fake.thread.join(5)
     assert result.cls is ResultClass.OK and "ledger" in result.data
+
+
+# ---- K4-T: the tidy (SD-LEFTOVERS-PLAN B.3, B.4) ----
+
+class FakeRoutes:
+    def __init__(self):
+        self.refreshes, self.hooks = 0, []
+
+    def add_lost_hook(self, hook):
+        self.hooks.append(hook)
+
+    def mark_lost(self):
+        for hook in self.hooks:
+            hook()
+
+
+class TidyRunner:
+    """Runs the call at once, as ``LinkRunner.run`` does after its connect; ``route`` is what ``decide`` answers."""
+
+    def __init__(self, route="link", refusal=None):
+        self.routes, self.grants = FakeRoutes(), SimpleNamespace(folders=[], known=True, last=None)
+        self.route, self.refusal, self.decided, self.runs, self.on_run = route, refusal, 0, [], None
+
+    async def decide(self, tool, *, link_only=False, bit=None):
+        self.decided += 1
+        return SimpleNamespace(refusal=self.refusal, route=self.route)
+
+    async def run(self, session, tool, what, call, *, decision, render_with, own_budget_s, **_):
+        self.runs.append(own_budget_s)
+        if self.on_run:
+            self.on_run()
+            await anyio.sleep(0)  # a checkpoint: a cancel that came in lands here
+        return render_with(call(object(), own_budget_s))
+
+
+class CardOps:
+    """The console's card as a dict of name -> bytes; every packet is written into ``log``."""
+
+    def __init__(self, card, log, *, hash_delay_s=0.0, fail_delete=False, on_op=None, delete_result=None, hash_result=None):
+        self.card, self.log, self.hash_delay_s, self.fail_delete = card, log, hash_delay_s, fail_delete
+        self.on_op, self.delete_result, self.hash_result = on_op, delete_result, hash_result  # on_op(kind): a fake clock; *_result: a fixed Settled
+
+    def __call__(self, lk):
+        return self
+
+    def hash(self, path, budget_s=None):
+        import hashlib
+        import time
+
+        from threeds_mcp.link import client as link
+
+        self.log.append(("hash", path, budget_s))
+        if self.on_op:
+            self.on_op("hash")
+        if self.hash_result is not None:
+            return self.hash_result
+        time.sleep(self.hash_delay_s)
+        data = self.card.get(path)
+        if data is None:
+            return link.Settled(link.ResultKind.FAILED, "not_found", "console_reply")
+        return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=(hashlib.sha256(data).hexdigest(), len(data)))
+
+    def delete(self, path, budget_s=None):
+        from threeds_mcp.link import client as link
+
+        self.log.append(("delete", path, budget_s))
+        if self.on_op:
+            self.on_op("delete")
+        if self.delete_result is not None:
+            return self.delete_result
+        if self.fail_delete:
+            return link.Settled(link.ResultKind.FAILED, "io_error", "console_reply", "no")
+        if path not in self.card:
+            return link.Settled(link.ResultKind.FAILED, "not_found", "console_reply")
+        del self.card[path]
+        return link.Settled(link.ResultKind.OK, "ok", "console_reply")
+
+
+def kit(letter):
+    return f"mcp-{letter.lower()}.3dsx"
+
+
+class Events(list):
+    """The transcript: ``append`` raises for the phases in ``fail_phases`` (a line that cannot be written)."""
+
+    fail_phases: tuple = ()
+
+    def append(self, event):
+        if event.get("phase") in self.fail_phases:
+            raise OSError("disk full")
+        super().append(event)
+
+
+class Kits:
+    """Sends of kits named by letter through one tool with the tidy switched on; the fake card holds what each send wrote."""
+
+    def __init__(self, tmp_path, monkeypatch, *, route="link", time_left=100.0, **ops_kw):
+        from threeds_mcp.files.tools import LinkFiles
+        from threeds_mcp.install import hbtools
+
+        self.tmp, self.time_left, self.name, self.lose_route = tmp_path, time_left, "", False
+        self.runner, self.log, self.events, self.card = TidyRunner(route), [], Events(), {}
+        self.ops = CardOps(self.card, self.log, **ops_kw)
+        self.link_files = LinkFiles(self.runner)
+        monkeypatch.setattr(hbtools, "kit_name", lambda build_id: self.name)
+
+    async def send(self, letter, *, fake=None, on_card=True, tidy=True):
+        """One send of ``mcp-<letter>.3dsx``. ``on_card``: the file lands on the card as the loader writes it."""
+        self.name, fake = kit(letter), fake or FakeNetloader()
+        extra = {"runner": self.runner, "link_files": self.link_files, "ops_of": self.ops} if tidy else {}
+        spec, session, binary, _ = rig(self.tmp, events=self.events, time_left=self.time_left, port=fake.port, **extra)
+        if self.lose_route:
+            self.runner.routes.mark_lost()  # the tool is built once in life: a loss after that is seen by its watch
+        result = await spec.fn(session, str(binary), route="3dslink")
+        fake.thread.join(5)
+        if on_card:
+            self.card[f"/3ds/{self.name}"] = fake.file
+        return result
+
+    def packets(self, kind):
+        return [path for op, path, _ in self.log if op == kind]
+
+    def ledger(self):
+        return {l["name"]: l["state"] for l in ledger_lines()}
+
+    def lines(self, phase):
+        return [e for e in self.events if e.get("event") == "kit_tidy" and e.get("phase") == phase]
+
+
+def card_path(letter):
+    return f"/3ds/{kit(letter)}"
+
+
+async def test_k4t_the_fifth_send_deletes_only_the_oldest_kit_it_sent(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    assert k.packets("hash") == [] and k.packets("delete") == []  # three kits: nothing is old enough
+    await k.send("D")
+    assert k.packets("delete") == [card_path("A")]  # the fourth push A out of the newest 3
+    result = await k.send("A")  # a resend of A: it is now the newest again, so B is the one beyond the newest 3 (B, C, D, A)
+    assert k.packets("delete") == [card_path("A"), card_path("B")] and result.data["tidy"] == {"deleted": [kit("B")]}
+    assert sorted(k.card) == [card_path(c) for c in "ACD"] and set(k.ledger()) == {kit(c) for c in "CDA"}
+
+
+async def test_k4t_a_ledger_of_a_b_c_d_a_offers_only_b(tmp_path, monkeypatch):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
+
+    ledger = KitLedger(state_dir() / FILE_NAME)
+    for letter in "ABCDA":
+        ledger.record_sent(kit(letter), letter.encode(), "b", "t")
+        ledger.mark_ok(kit(letter))
+    assert [e.name for e in ledger.tidy_candidates(kit("A"))] == [kit("B")]  # A, B, C, D, A: B is the only name beyond the newest 3
+    assert [e.name for e in ledger.tidy_candidates(kit("E"))] == [kit("B")]
+
+
+async def test_k4t_three_failed_sends_push_nothing_out(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    for letter in "XYZ":
+        result = await k.send(letter, fake=FakeNetloader(cut_after="name"), on_card=False)
+        assert result.cls is ResultClass.FAILED
+    assert k.packets("delete") == [] and sorted(k.card) == [card_path(c) for c in "ABC"]
+    assert {kit(c): "ok" for c in "ABC"}.items() <= k.ledger().items()
+
+
+async def test_k4t_a_mismatch_is_reported_once_then_dropped(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    k.card[card_path("A")] = b"someone else wrote these bytes"
+    result = await k.send("D")
+    assert result.data["tidy"] == {"kept": [kit("A")]} and k.packets("delete") == [] and card_path("A") in k.card
+    assert kit("A") not in k.ledger()
+    again = await k.send("E")  # A is no longer a candidate; B is
+    assert "A" not in str(again.data.get("tidy", "")) and k.packets("hash").count(card_path("A")) == 1
+
+
+async def test_k4t_a_zero_byte_sent_file_is_deleted(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    lost = await k.send("A", fake=FakeNetloader(cut_after="name"), on_card=False)
+    assert lost.cls is ResultClass.FAILED and k.ledger() == {kit("A"): "sent"}
+    k.card[card_path("A")] = b""  # hbmenu opened the file and the stream died: an empty file
+    result = await k.send("B")
+    assert k.packets("delete") == [card_path("A")] and result.data["tidy"] == {"deleted": [kit("A")]} and kit("A") not in k.ledger()
+
+
+async def test_k4t_a_sent_file_with_bytes_is_never_deleted(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    await k.send("A", fake=FakeNetloader(cut_after="name"), on_card=False)
+    k.card[card_path("A")] = b"half a file"
+    result = await k.send("B")
+    assert k.packets("delete") == [] and result.data["tidy"] == {"kept": [kit("A")]}
+
+
+async def test_k4t_a_missing_file_just_drops_its_line(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABCD":
+        await k.send(letter, on_card=letter != "A")  # A never reached the card (or was removed by hand)
+    assert k.packets("delete") == [] and kit("A") not in k.ledger()
+
+
+async def test_k4t_a_failed_send_tidies_nothing(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABCD":
+        await k.send(letter, tidy=False)  # four ok kits, never tidied
+    before = list(k.log)
+    result = await k.send("E", fake=FakeNetloader(answer=-1), on_card=False)
+    assert result.cls is ResultClass.FAILED and k.log == before and k.runner.decided == 0
+
+
+async def test_k4t_a_deleting_line_that_fails_sends_no_delete(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    k.events.fail_phases = ("deleting",)
+    result = await k.send("D")
+    assert result.cls is ResultClass.OK and k.packets("delete") == [] and card_path("A") in k.card
+    assert k.ledger()[kit("A")] == "ok"  # the ledger line was not moved to ``deleting`` either
+
+
+async def test_k4t_the_deleting_line_is_in_the_transcript_and_the_ledger_before_the_packet(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    seen = {}
+    original = k.ops.delete
+
+    def delete(path, budget_s=None):
+        seen["lines"], seen["ledger"] = [dict(e) for e in k.lines("deleting")], k.ledger()
+        return original(path, budget_s)
+
+    k.ops.delete = delete
+    await k.send("D")
+    assert [e["name"] for e in seen["lines"]] == [kit("A")] and seen["ledger"][kit("A")] == "deleting"
+
+
+async def test_k4t_a_delete_that_fails_keeps_the_line_and_the_send_stays_ok(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch, fail_delete=True)
+    for letter in "ABC":
+        await k.send(letter)
+    result = await k.send("D")
+    assert result.cls is ResultClass.OK and "tidy" not in result.data and k.ledger()[kit("A")] == "ok" and card_path("A") in k.card
+    assert k.lines("delete_failed")  # a transcript note, never in the result
+
+
+async def test_k4t_the_name_just_sent_is_never_hashed(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABCDE":
+        await k.send(letter)
+    assert card_path("E") not in k.packets("hash") + k.packets("delete") and card_path("D") not in k.packets("hash")
+
+
+async def test_k4t_a_link_that_is_down_sends_no_packet(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch, route="stock")
+    for letter in "ABCD":
+        await k.send(letter)
+    assert k.log == [] and k.runner.runs == [] and card_path("A") in k.card
+    k = Kits(tmp_path, monkeypatch)
+    k.lose_route = True  # a lost link: the tidy never starts a detection
+    for letter in "ABCD":
+        await k.send(letter)
+    assert k.log == [] and k.runner.decided == 0
+
+
+async def test_k4t_a_cancel_during_the_tidy_propagates(tmp_path, monkeypatch):
+    import anyio
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    reached = []
+    with anyio.CancelScope() as scope:
+        k.runner.on_run = scope.cancel  # the cancel comes while the tidy is awaiting the link
+        await k.send("D")
+        reached.append("after the send")  # a swallowed cancel would get here
+    assert scope.cancelled_caught and reached == [] and k.packets("delete") == []
+
+
+async def test_k4t_a_slow_hash_stays_inside_the_tidy_budget(tmp_path, monkeypatch):
+    from threeds_mcp.install import hbtools
+
+    monkeypatch.setattr(hbtools, "TIDY_OP_S", 0.4)
+    monkeypatch.setattr(hbtools, "TIDY_TOTAL_S", 0.5)
+    k = Kits(tmp_path, monkeypatch, hash_delay_s=0.3)
+    for letter in "ABCDEF":
+        await k.send(letter, tidy=False)
+    await k.send("G")
+    budgets = [b for op, _, b in k.log]
+    assert budgets and all(0 < b <= 0.4 for b in budgets) and len(k.packets("hash")) < 3  # the third candidate got no packet: no time left
+    assert k.runner.runs == [0.5]
+
+
+async def test_k4t_no_time_left_in_the_gate_means_no_tidy(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch, time_left=3.0)
+    for letter in "ABCD":
+        await k.send(letter)
+    assert k.log == [] and k.runner.runs == []
+
+
+async def test_k4t_without_a_runner_nothing_is_ever_deleted(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABCDE":
+        await k.send(letter, tidy=False)
+    assert k.log == []
+
+
+def test_k4t_the_tool_text_says_what_it_keeps_and_deletes(tmp_path):
+    spec = build_hb_tools(SimpleNamespace(manifests=None))[0]
+    assert "keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match" in spec.description
+
+
+# ---- SDL-B2F: review fixes to the tidy ----
+
+class FakeClock:
+    """The clock of ``hbtools`` and the gate's time left, driven by hand: every op and every ledger write costs what is set."""
+
+    def __init__(self, gate_s, *, op_s=4.0, write_s=1.5):
+        self.now, self.gate_s, self.op_s, self.write_s = 0.0, gate_s, op_s, write_s
+
+    def monotonic(self):
+        return self.now
+
+    def left(self):
+        return self.gate_s - self.now
+
+    def on_op(self, kind):
+        self.now += self.op_s
+
+    def install(self, monkeypatch):
+        from threeds_mcp.install import hbtools
+        from threeds_mcp.install.kitledger import KitLedger
+
+        monkeypatch.setattr(hbtools, "time", SimpleNamespace(monotonic=self.monotonic))
+        write = KitLedger._write
+
+        def charged(ledger, entries):
+            self.now += self.write_s
+            write(ledger, entries)
+
+        monkeypatch.setattr(KitLedger, "_write", charged)
+
+
+async def test_b2f_the_tidy_leaves_the_gate_its_slack_even_when_ledger_writes_are_slow(tmp_path, monkeypatch):
+    clock = FakeClock(gate_s=20.0)
+    k = Kits(tmp_path, monkeypatch, time_left=clock.left, on_op=clock.on_op)
+    for letter in "ABCDE":
+        await k.send(letter, tidy=False)
+    clock.install(monkeypatch)
+    clock.now = 0.0
+    result = await k.send("F")
+    assert result.cls is ResultClass.OK
+    assert clock.left() > 0 and len(k.packets("delete")) == 1  # the second candidate (needs 12 s with its slack) was not started
+    assert k.lines("no_time")
+
+
+async def test_b2f_a_leftover_deleting_line_is_deleted_on_the_next_tidy(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
+
+    assert KitLedger(state_dir() / FILE_NAME).set_state(kit("A"), "deleting") is not None  # the server died after this line
+    result = await k.send("D")
+    assert k.packets("delete") == [card_path("A")] and result.data["tidy"] == {"deleted": [kit("A")]} and kit("A") not in k.ledger()
+
+
+async def test_b2f_a_failed_hash_goes_on_to_the_next_candidate(tmp_path, monkeypatch):
+    from threeds_mcp.link import client as link
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABCD":
+        await k.send(letter, tidy=False)
+    original = k.ops.hash
+
+    def hash_(path, budget_s=None):
+        if path == card_path("A"):
+            k.log.append(("hash", path, budget_s))
+            return link.Settled(link.ResultKind.FAILED, "deadline", "console_reply")
+        return original(path, budget_s)
+
+    k.ops.hash = hash_
+    result = await k.send("E")
+    assert k.packets("hash") == [card_path("A"), card_path("B")] and k.packets("delete") == [card_path("B")]
+    assert result.data["tidy"] == {"deleted": [kit("B")]} and k.lines("hash_failed")[0]["name"] == kit("A") and k.ledger()[kit("A")] == "ok"
+
+
+async def test_b2f_a_row_changed_between_decide_and_the_delete_is_skipped(tmp_path, monkeypatch):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    original = k.ops.hash
+
+    def hash_(path, budget_s=None):
+        settled = original(path, budget_s)
+        KitLedger(state_dir() / FILE_NAME).record_sent(kit("A"), b"another server sent this", "b2", "t")  # a second process re-sent A
+        return settled
+
+    k.ops.hash = hash_
+    result = await k.send("D")
+    assert k.packets("delete") == [] and "tidy" not in result.data and k.lines("ledger_changed")
+    assert k.ledger()[kit("A")] == "sent"  # the other process's row is as it wrote it
+
+
+async def test_b2f_same_size_other_bytes_is_not_deleted(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    k.card[card_path("A")] = bytes(len(k.card[card_path("A")]))  # the same size, other bytes
+    result = await k.send("D")
+    assert result.data["tidy"] == {"kept": [kit("A")]} and k.packets("delete") == [] and card_path("A") in k.card
+
+
+async def test_b2f_a_delete_that_ends_unknown_keeps_the_send_ok_and_leaves_a_note(tmp_path, monkeypatch):
+    from threeds_mcp.link import client as link
+
+    unknown = link.Settled(link.ResultKind.UNKNOWN, "lost", "console_reply", "cut")
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    k.ops.delete_result = unknown
+    result = await k.send("D")
+    assert result.cls is ResultClass.OK and "tidy" not in result.data and k.packets("delete") == [card_path("A")]
+    assert k.ledger()[kit("A")] == "ok" and k.lines("delete_failed")[0]["code"] == "lost"
+
+
+async def test_b2f_a_walled_candidate_is_noted_and_nothing_is_hashed(tmp_path, monkeypatch):
+    from threeds_mcp.files.tools import LinkFiles
+    from threeds_mcp.link import client as link
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    monkeypatch.setattr(LinkFiles, "wall", lambda self, *a, **kw: link._refused("path_policy", "walled"))
+    result = await k.send("D")
+    assert result.cls is ResultClass.OK and k.log == [] and k.lines("refused")[0]["why"] == "walled"
+
+
+async def test_b2f_a_gate_deadline_far_off_is_never_reached_by_the_tidy(tmp_path, monkeypatch):
+    clock = FakeClock(gate_s=60.0, op_s=2.0, write_s=0.5)
+    k = Kits(tmp_path, monkeypatch, time_left=clock.left, on_op=clock.on_op)
+    for letter in "ABCDEF":
+        await k.send(letter, tidy=False)
+    clock.install(monkeypatch)
+    clock.now = 0.0
+    await k.send("G")
+    assert len(k.packets("delete")) == 3 and clock.left() >= 2.0  # the full 3-delete tidy, with the gate's slack left

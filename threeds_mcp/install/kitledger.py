@@ -3,7 +3,7 @@
 One JSON line per kit name in ``state_dir()/kits.jsonl`` on the Mac (never tracked): ``name``, ``sha256`` and ``size`` of the
 bytes that were sent, ``build_id``, ``at`` and ``state`` (``sent`` before the first socket, ``ok`` after an OK send). The
 newest line per name wins, so a resend of the same name keeps one line. This module only records; nothing here deletes
-anything on the console (the tidy waits on a human's yes, plan Q2).
+anything on the console; the tidy (``hbtools``) reads the candidates from here and keeps the ledger in step (plan Q2 is answered yes).
 """
 
 from __future__ import annotations
@@ -18,9 +18,10 @@ from pathlib import Path
 
 NAME_RE = re.compile(r"mcp-[0-9a-z]{1,8}\.3dsx")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
-STATES = ("sent", "ok")
+STATES = ("sent", "ok", "deleting")  # "deleting": the tidy wrote its line and has not seen the delete settle
 MAX_NAMES = 64  # hash cap: the ledger never holds more names than this (the oldest fall out)
 FILE_NAME = "kits.jsonl"
+KEEP_KITS = 3  # the newest OK kit names the tidy never touches
 
 
 @dataclass(frozen=True)
@@ -87,13 +88,38 @@ class KitLedger:
 
     def mark_ok(self, name: str) -> bool:
         """Flip ``name``'s newest line to ``ok``. False when there is no valid line for it (nothing is written)."""
+        return self.set_state(name, "ok") is not None
+
+    def set_state(self, name: str, state: str) -> KitEntry | None:
+        """Set ``name``'s newest line to ``state`` (its place in the order stays). Returns the line as it was before, or None when
+        there is no valid line for the name (nothing is written)."""
+        if state not in STATES:
+            raise ValueError(f"not a kit state: {state!r}")
         entries = self.entries()
         for index, entry in enumerate(entries):
             if entry.name == name:
-                entries[index] = KitEntry(entry.name, entry.sha256, entry.size, entry.build_id, entry.at, "ok")
+                entries[index] = KitEntry(entry.name, entry.sha256, entry.size, entry.build_id, entry.at, state)
                 self._write(entries)
-                return True
-        return False
+                return entry
+        return None
+
+    def drop(self, name: str) -> bool:
+        """Remove ``name``'s line. False when it had none (nothing is written)."""
+        entries = self.entries()
+        kept = [e for e in entries if e.name != name]
+        if len(kept) == len(entries):
+            return False
+        self._write(kept)
+        return True
+
+    def tidy_candidates(self, just_sent: str, keep: int = KEEP_KITS) -> list[KitEntry]:
+        """The lines the tidy may look at, in the order it takes them: first the ``ok`` names beyond the newest ``keep`` (oldest
+        first; they may be deleted when their bytes match), then every line that is not ``ok`` (an unconfirmed send or an unfinished
+        delete; they may go only when empty or not found). Never ``just_sent``."""
+        entries = [e for e in self.entries() if e.name != just_sent]
+        newest = set(self.ok_names()[:keep])
+        old_ok = [e for e in entries if e.state == "ok" and e.name not in newest]
+        return old_ok + [e for e in entries if e.state != "ok"]
 
     def _without(self, name: str) -> list[KitEntry]:
         return [e for e in self.entries() if e.name != name]
@@ -114,4 +140,4 @@ class KitLedger:
             raise
 
 
-__all__ = ["FILE_NAME", "KitEntry", "KitLedger", "MAX_NAMES", "NAME_RE"]
+__all__ = ["FILE_NAME", "KEEP_KITS", "KitEntry", "KitLedger", "MAX_NAMES", "NAME_RE"]
