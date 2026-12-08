@@ -247,6 +247,8 @@ class ProbeService:
         self.time = timebase or RealTime()
         self.hush_windows = hush
         self.transport = transport or FilesTransport(files, calibration, self.time)
+        if self.transport.note is None:
+            self.transport.note = run.record  # a tidy's failure note goes to the transcript (SDL-A3)
         self._apps: dict[str, AppState] = {}
         self._hello_pids: dict[str, int] = {}
         self._tagged_run: str | None = None  # the run the published-state tag was last recorded in
@@ -442,14 +444,15 @@ class ProbeService:
         ctx.state.header = payload.pub.header
         return payload
 
-    async def _state(self, ctx: Ctx, effect: Effect) -> tuple[StatePayload | None, Pub | None]:
+    async def _state(self, ctx: Ctx, effect: Effect, *, tidy: bool = False) -> tuple[StatePayload | None, Pub | None]:
         """(a ``state`` answer's payload, the hello's pub when a hello had to come first). When that hello's answer crossed
-        the clock fit nothing more is sent (review m5): the payload is None and the hello's pub is the call's answer."""
+        the clock fit nothing more is sent (review m5): the payload is None and the hello's pub is the call's answer.
+        ``tidy`` lets the transport delete finished ``scr-`` files after the answer (status, log, counters without a reset)."""
         hello = await self._ensure_ready(ctx, effect, CMD_STATE)
         if hello is not None and ctx.state.clock_fault:
             return None, hello
         log_bytes = ctx.state.header.log_bytes if ctx.state.header else DEFAULT_LOG_BYTES
-        answer = await self._exchange(ctx, effect, CMD_STATE, answer_bytes=STATE_FILE_BYTES + log_bytes)
+        answer = await self._exchange(ctx, effect, CMD_STATE, answer_bytes=STATE_FILE_BYTES + log_bytes, tidy=tidy)
         return self._parse_state(ctx, answer), hello
 
     def _clock_note(self, ctx: Ctx) -> dict[str, Any]:
@@ -464,7 +467,7 @@ class ProbeService:
         hello = await self._ensure_ready(ctx, effect, CMD_STATE)
         pub = hello
         if pub is None:
-            payload, pub = await self._state(ctx, effect)
+            payload, pub = await self._state(ctx, effect, tidy=True)
             pub = payload.pub if payload is not None else pub
         header = pub.header
         ctx.state.header = header
@@ -503,7 +506,7 @@ class ProbeService:
     async def counters(self, app: str, effect: Effect, *, reset_max: bool = False) -> dict[str, Any]:
         """``state``'s counters; with ``reset_max`` a ``reset`` after them (a NO_ANSWER then carries the counters in its text)."""
         ctx = await self._context(self.manifest_of(app))
-        payload, hello = await self._state(ctx, effect)
+        payload, hello = await self._state(ctx, effect, tidy=not reset_max)
         pub = payload.pub if payload is not None else hello
         assert pub is not None
         data = summarise_counters(pub.counters, pub.header, pub.pub_uptime_ms)
@@ -529,7 +532,7 @@ class ProbeService:
     async def log(self, app: str, effect: Effect, *, max_lines: int = 200) -> dict[str, Any]:
         """New lines since this (pid, nonce)'s cursor, ``lost_to_wrap`` and ``dropped``."""
         ctx = await self._context(self.manifest_of(app))
-        payload, _ = await self._state(ctx, effect)
+        payload, _ = await self._state(ctx, effect, tidy=True)
         state = ctx.state
         if payload is None:  # the hello's answer crossed the fit: it carries no log, and nothing more is sent
             return {"lines": [], "omitted_older": 0, "lost_to_wrap": 0, "lost_to_wrap_unit": "bytes", "dropped": 0, "cursor": state.log_to,

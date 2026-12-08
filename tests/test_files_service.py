@@ -642,3 +642,41 @@ async def test_a_broken_transcript_means_nothing_is_mine_through_the_fake(env):
 
     with pytest.raises(TranscriptBroken):
         env.rig.run.records("own_file")
+
+
+# ---- SDL-A2 S1/S2: the own_probe fence stays apart from the own-file fence --------------------------------------
+PROBE_SCR = "sdmc:/3ds-mcp/probe/0MCPTEST/scr-a1b2c3d4-00000001.bin"
+
+
+async def test_an_own_probe_put_is_not_an_own_file_and_rm_still_refuses_it(env):
+    env.stub.files[PROBE_SCR] = b"x"
+    env.sd.records.probe_put(PROBE_SCR, "stock")
+    await env.sd.records.refresh()  # the real run_record_reader
+    assert env.sd.records.probe_entry(PROBE_SCR) == {"path": PROBE_SCR, "route": "stock"}
+    assert env.sd.records.spelling(PROBE_SCR) is None and not env.sd.records.is_own_file(PROBE_SCR)
+    with pytest.raises(Refused):
+        await env.sd.rm(PROBE_SCR)
+    assert env.stub.unlinked == []
+
+
+async def test_a_removed_line_ends_the_own_probe_entry_and_a_later_put_starts_it_again(env):
+    env.sd.records.probe_put(PROBE_SCR, "stock")
+    env.sd.records.probe_removed(PROBE_SCR)
+    await env.sd.records.refresh()
+    assert env.sd.records.probe_entry(PROBE_SCR) is None
+    env.sd.records.probe_put(PROBE_SCR, "link")
+    await env.sd.records.refresh()
+    assert env.sd.records.probe_entry(PROBE_SCR) == {"path": PROBE_SCR, "route": "link"}
+
+
+async def test_an_own_probe_line_with_a_path_that_is_not_canonical_is_rejected_and_counted(env):
+    env.rig.run.record({"event": "own_probe", "action": "put", "path": "sdmc:/3ds-mcp/probe/0MCPTEST//scr-a1b2c3d4-00000001.bin", "route": "stock"})
+    await env.sd.records.refresh()
+    assert env.sd.records.probe_entry(PROBE_SCR) is None and env.sd.records.rejected == 1
+
+
+async def test_a_transcript_that_cannot_be_trusted_leaves_no_own_probe_entry(env):
+    env.sd.records.probe_put(PROBE_SCR, "stock")
+    env.rig.run.broken = "gap"
+    await env.sd.records.refresh()
+    assert env.sd.records.probe_entry(PROBE_SCR) is None and env.sd.records.problem

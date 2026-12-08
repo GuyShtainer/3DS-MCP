@@ -24,7 +24,7 @@ import anyio
 import anyio.to_thread
 
 from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
-from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, PutNewResult, ProbeNameTaken, _tag, sha1
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, probe_seq_of, sha1
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link import frames
@@ -319,7 +319,7 @@ class LinkProbeFiles:
         outcome: list[str] = []
         try:
             async with self._lock:
-                result = await anyio.to_thread.run_sync(self._put_sync, final, tmp, data, kind, max(time_cap_s, 0.1), on_sent, outcome)
+                result = await anyio.to_thread.run_sync(self._put_sync, final, tmp, data, kind, max(time_cap_s, 0.1), on_sent, outcome, canon)
             outcome.append("ok")
             return PutNewResult(canon, len(data), result)
         except _NotSent:
@@ -340,8 +340,23 @@ class LinkProbeFiles:
                 self._record({"event": "put_new", "path": canon, "kind": kind, "outcome": outcome[-1] if outcome else "failed",
                               "size": len(data), "sha1": sha1(data), "route": "link"})  # fmt: skip
 
+    def _fence(self, canon: str, action: str) -> None:
+        """The ``own_probe`` line (``put`` with the route ``link``, or ``removed``) on the fallback's records, the one fence both
+        roads share. A fallback without records (a test stand-in) has no fence; a line that cannot be written is logged and the
+        name is then never deleted (safe)."""
+        records = getattr(self.fallback, "records", None)
+        if records is None:
+            return
+        try:
+            if action == "put":
+                records.probe_put(canon, "link")
+            else:
+                records.probe_removed(canon)
+        except Exception:  # noqa: BLE001 - the fence is best effort; a missing line only means "never deleted"
+            LOG.warning("own_probe %s line for %s could not be written", action, canon, exc_info=True)
+
     def _put_sync(self, final: str, tmp: str, data: bytes, kind: str, cap_s: float, on_sent: Callable[[], None] | None,
-                  outcome: list[str]) -> str:  # fmt: skip
+                  outcome: list[str], canon: str) -> str:  # fmt: skip
         """Worker thread. Returns the SHA-1 of ``data``. ``_NotSent`` only before anything was written."""
         start = time.monotonic()
 
@@ -359,6 +374,7 @@ class LinkProbeFiles:
             raise ProbeNameTaken(final)
         if before.code != "not_found":
             self._start_failure(before)
+        self._fence(canon, "put")  # the stat showed the name absent; the first byte goes out next
         written = ops.write(tmp, data, left())
         if written.kind is not link.ResultKind.OK:
             outcome.append("failed")
@@ -373,6 +389,7 @@ class LinkProbeFiles:
             return sha1(data)
         if moved.kind is link.ResultKind.FAILED and moved.code == "exists":
             ops.delete(tmp, 5.0)  # best effort: the loser's temporary file
+            self._fence(canon, "removed")  # the name is the other writer's, never ours
             if kind == "go":
                 raise ProbeNameTaken(final)  # the same marker name is the same request CRC
             failure = FilesFailed(f"{final} was taken by another writer between the stat and the rename; the name was not overwritten",
@@ -408,3 +425,73 @@ class LinkProbeFiles:
         if settled.code == "busy":
             raise self._busy(settled, "the stat before the write")
         raise FilesFailed(f"the stat before the write over the link failed: {settled.code}: {settled.message}", Reason.LINK_ERROR)
+
+    # ---- delete_probe_own -----------------------------------------------------------------------------------
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+        """Delete a ``scr-`` file this run put into its own probe folder (SDL-A2; the stock twin is ``SdFiles.delete_probe_own``).
+
+        The same fence as the stock road (exact ``scr-`` name, own ``proc8`` and current ``session``, an ``own_probe put`` line
+        with no ``removed``), checked before any packet. With the link up: a ``probe_tidy`` ``deleting`` line (no line, no packet),
+        then ``FS_DELETE`` of the final name and of ``<name>.tmp``, together within ``min(cap_s, 5 s)``; ``not_found`` counts as
+        gone. True and a ``removed`` line only when both are gone. A delete that does not settle is FAILED (never UNKNOWN: it is a
+        tidy, plan section 1) and keeps the record. With the link down: an entry of route ``stock`` goes to the vFile road; an
+        entry of route ``link`` (a ``.tmp`` may exist that only the link can reach) sends nothing, keeps its record and returns False."""
+        canon = self._canon(path)
+        seq = probe_seq_of(canon)
+        self._name(canon, ("scr",), proc8=proc8, session=session, seq=seq)
+        records = getattr(self.fallback, "records", None)
+        if records is None:
+            raise Refused(Reason.PATH_POLICY, "there is no own_probe fence to check this name against")
+        await records.refresh()
+        entry = records.probe_entry(canon)
+        if entry is None:
+            raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put line in this run (or its transcript cannot be trusted)")
+        final = _console_path(canon)
+        tmp = final + TMP_SUFFIX
+        if not (wall_allows("delete", final) and wall_allows("delete", tmp)):
+            raise Refused(Reason.PATH_POLICY, f"the console's wall does not allow deleting {canon}")
+        cap = max(0.0, min(cap_s, PROBE_DELETE_CAP_S))
+        if cap <= 0:
+            raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
+        if not await self._on_link():
+            if entry["route"] == "link":
+                return False
+            return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap))
+        try:
+            async with self._lock:
+                gone = await anyio.to_thread.run_sync(self._delete_sync, canon, final, tmp, cap)
+        except _NotSent:
+            self.last_route = "stock"
+            return False  # nothing went out; the record stays and a later call tries again
+        if gone:
+            self._fence(canon, "removed")
+        return gone
+
+    def _delete_sync(self, canon: str, final: str, tmp: str, cap_s: float) -> bool:
+        """Worker thread: the line, then both deletes inside one ``cap_s`` clock. Raises ``FilesFailed`` when a delete does not
+        settle; ``_NotSent`` only before anything went out."""
+        start = time.monotonic()
+        try:
+            self._record({"event": "probe_tidy", "path": canon, "phase": "deleting", "route": "link"})
+        except Exception as exc:  # noqa: BLE001 - no line, no packet (SDL-A2 S7)
+            raise FilesFailed(f"delete_probe_own of {canon}: the transcript line could not be written ({type(exc).__name__}); nothing was sent") from exc
+        try:
+            lk = self._open(cap_s)
+        except link.LinkError as exc:
+            self._start_failure(link.settle_connect_error(exc))
+            raise AssertionError from exc  # unreachable
+        ops = FsOps(lk)
+        for target in (final, tmp):
+            left = cap_s - (time.monotonic() - start)
+            if left <= 0:
+                raise FilesFailed(f"delete_probe_own of {canon} ran out of its {cap_s:g} s cap before {target}", Reason.DEADLINE)
+            settled = ops.delete(target, left)
+            if settled.kind is link.ResultKind.OK or settled.code == "not_found":
+                continue
+            if target == final and settled.code in _NOT_STARTED:
+                self._drop(settled.message or settled.code)
+                raise _NotSent(settled.message or settled.code)  # nothing went out: the record stays, a later call tries again
+            self._lost_check(settled)
+            reason = {"no_budget": Reason.DEADLINE, "busy": Reason.BUSY}.get(settled.code, Reason.LINK_ERROR)
+            raise FilesFailed(f"deleting {target} over the link did not settle ({settled.code}: {settled.message}); the record stays", reason)
+        return True

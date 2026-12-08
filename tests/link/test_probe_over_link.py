@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import pytest
 
+from tests.fakes.run import FakeRun
 from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fixtures
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
+from threeds_mcp.files.records import OwnRecords, run_record_reader
 from threeds_mcp.files.service import PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
@@ -34,6 +36,14 @@ class StockFiles:
     def __init__(self) -> None:
         self.files: dict[str, bytes] = {FOLDER: b""}
         self.puts: list[str] = []
+        self.run = FakeRun()
+        self.run.start("t")
+        self.records = OwnRecords(self.run, run_record_reader(self.run))  # the fence records the link route writes (SDL-A2)
+        self.deleted: list[str] = []
+
+    async def delete_probe_own(self, path, **_kw):  # noqa: ANN001, ANN003
+        self.deleted.append(path)
+        return True
 
     async def exists(self, path: str, *, time_cap_s: float | None = None) -> bool:
         return path in self.files
@@ -398,3 +408,142 @@ async def test_a_link_that_cannot_start_hands_the_call_to_the_old_route_and_lose
     await r.files.put_new(REQ, b"abc", **KW)
     assert r.files.last_route == "stock" and r.stock.puts == [REQ] and r.runner.routes._stale is True  # noqa: SLF001
     assert not r.records  # the stock route writes its own transcript line
+
+
+# ---- SDL-A2: the own_probe fence and delete_probe_own over the link ---------------------------------------------
+def fence(r) -> list[dict]:
+    return [e for e in r.stock.run.entries if e.get("event") == "own_probe"]
+
+
+def tidy_lines(r) -> list[dict]:
+    return [e for e in r.records if e.get("event") == "probe_tidy"]
+
+
+async def test_a_script_put_over_the_link_writes_a_put_line_with_the_link_route_before_the_tmp_is_written(rig, monkeypatch):
+    r = rig()
+    seen: list[int] = []
+    real_write = FsOps.write
+
+    def watch(self, path, data, budget_s=None):  # noqa: ANN001, ANN202
+        seen.append(len(fence(r)))
+        return real_write(self, path, data, budget_s)
+
+    monkeypatch.setattr(FsOps, "write", watch)
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    assert seen == [1]  # the line was already on the transcript when the .tmp went out
+    assert fence(r) == [{"event": "own_probe", "action": "put", "path": SCR, "route": "link"}]
+
+
+async def test_a_taken_name_on_the_link_writes_no_own_probe_line(rig):
+    r = rig()
+    lk = r.files._open(OPEN_BUDGET_S)  # noqa: SLF001
+    assert FsOps(lk).write(REQ[5:], b"someone else", 60.0).kind is link.ResultKind.OK
+    with pytest.raises(ProbeNameTaken):
+        await r.files.put_new(REQ, b"mine", **KW)
+    assert fence(r) == []
+
+
+@pytest.mark.parametrize(("path", "raises"), [(REQ, FilesFailed), (GO, ProbeNameTaken)])
+async def test_a_lost_rename_race_on_the_link_writes_put_then_removed(rig, monkeypatch, path, raises):
+    r = rig()
+    real_write = FsOps.write
+
+    def write_then_rival(self, p, data, budget_s=None):  # noqa: ANN001, ANN202
+        done = real_write(self, p, data, budget_s)
+        if p.endswith(".tmp"):
+            real_write(self, p[: -len(".tmp")], b"rival", budget_s)
+        return done
+
+    monkeypatch.setattr(FsOps, "write", write_then_rival)
+    with pytest.raises(raises):
+        await r.files.put_new(path, b"mine" if path == REQ else b"\0\0\0\0", **KW)
+    assert [e["action"] for e in fence(r)] == ["put", "removed"]
+
+
+async def test_a_rename_sent_but_not_settled_keeps_the_put_line(rig, monkeypatch):
+    r = rig()
+    monkeypatch.setattr(FsOps, "rename", lambda self, a, b, budget_s=None: link.Settled(link.ResultKind.UNKNOWN, "not_received", "none", "cut"))
+    with pytest.raises(FilesFailed):
+        await r.files.put_new(SCR, b"S" * 50, **KW)
+    assert [e["action"] for e in fence(r)] == ["put"]
+
+
+async def test_a_script_put_over_the_link_is_deleted_final_and_tmp_with_the_lines_around_the_packets(rig, monkeypatch):
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    lk = r.files._open(OPEN_BUDGET_S)  # noqa: SLF001
+    assert FsOps(lk).write(SCR[5:] + ".tmp", b"left over", 60.0).kind is link.ResultKind.OK  # a lost put's leftover
+    real_delete = FsOps.delete
+    at_packet: list[tuple[str, int]] = []
+
+    def watch(self, path, budget_s=None, reconnect_s=None):  # noqa: ANN001, ANN202
+        at_packet.append((path, len(tidy_lines(r))))
+        return real_delete(self, path, budget_s, reconnect_s)
+
+    monkeypatch.setattr(FsOps, "delete", watch)
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=60.0) is True
+    assert at_packet == [(SCR[5:], 1), (SCR[5:] + ".tmp", 1)]  # the deleting line came first
+    assert r.peek(SCR[5:]).code == "not_found" and r.peek(SCR[5:] + ".tmp").code == "not_found"
+    assert [e["action"] for e in fence(r)] == ["put", "removed"] and tidy_lines(r)[0]["phase"] == "deleting"
+    assert not r.stock.deleted
+
+
+async def test_a_delete_with_the_link_down_and_a_link_entry_sends_nothing_and_keeps_the_record(rig):
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    r.runner.routes.mark_lost("test")
+    r.fake.stop()
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is False
+    assert not r.stock.deleted and [e["action"] for e in fence(r)] == ["put"]  # no fallback, the record stays
+
+
+async def test_a_delete_with_the_link_down_and_a_stock_entry_goes_to_the_vfile_route(rig):
+    r = rig(detection=False)
+    r.stock.records.probe_put(SCR, "stock")
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is True
+    assert r.stock.deleted == [SCR]
+
+
+@pytest.mark.parametrize("name", [f"req-{SESSION:08x}-{SEQ:08x}.bin", f"go-{SESSION:08x}-{SEQ:08x}-00000001-00000002", f"rsp-{SESSION:08x}-{SEQ:08x}.bin", "boot.txt"])
+async def test_the_link_deletes_only_a_scr_name(rig, monkeypatch, name):
+    r = rig()
+    path = f"{FOLDER}/{name}"
+    r.stock.records.probe_put(path, "link")
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(path, proc8=PROC, session=SESSION, cap_s=5.0)
+
+
+@pytest.mark.parametrize("kwargs", [{"proc8": "other"}, {"session": 0x99}])
+async def test_the_link_refuses_another_process_or_session_and_an_unrecorded_name(rig, monkeypatch, kwargs):
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(SCR, **{"proc8": PROC, "session": SESSION, "cap_s": 5.0, **kwargs})
+    other = f"{FOLDER}/scr-{SESSION:08x}-{0x23:08x}.bin"
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(other, proc8=PROC, session=SESSION, cap_s=5.0)
+
+
+async def test_a_deleting_line_that_cannot_be_written_sends_no_packet_over_the_link(rig, monkeypatch):
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+
+    def refuse(entry):  # noqa: ANN001, ANN202
+        raise OSError("disk full")
+
+    r.files._record = refuse  # noqa: SLF001
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    with pytest.raises(FilesFailed):
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)
+    assert [e["action"] for e in fence(r)] == ["put"]
+
+
+async def test_a_delete_that_is_not_settled_keeps_the_record_and_is_not_a_removed(rig, monkeypatch):
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    monkeypatch.setattr(FsOps, "delete", lambda self, p, b=None, rc=None: link.Settled(link.ResultKind.UNKNOWN, "not_received", "none", "cut"))
+    with pytest.raises(FilesFailed):
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)
+    assert [e["action"] for e in fence(r)] == ["put"]
