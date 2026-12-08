@@ -6,6 +6,7 @@ from __future__ import annotations
 import random
 import struct
 
+import anyio
 import pytest
 
 from tests.appprobe_support import PCal
@@ -16,6 +17,8 @@ from threeds_mcp.appprobe import abi
 from threeds_mcp.appprobe import request as rq
 from threeds_mcp.appprobe.service import TICKS_PER_MS, summarise_counters
 from threeds_mcp.appprobe.tools import build_probe_tools
+from threeds_mcp.appprobe.transport_files import Effect
+from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
 from threeds_mcp.server.results import Reason, Refused
 
 pytestmark = pytest.mark.anyio
@@ -455,3 +458,180 @@ def test_testapp_prints_getters_and_uses_tick_timers():  # S4 (source pin: no de
     # R4: the release test app must keep the plain osGetTime() (the PC release compare showed .text +16 bytes with the tick)
     assert "#ifdef THREEDS_MCP_PROBE\n#define WRITER_NOW_MS() (svcGetSystemTick()" in main
     assert "#else\n#define WRITER_NOW_MS() osGetTime()" in main
+
+
+# ---- SDL-A3 S3: the tidy after a ``state`` answer (plan A.3 S3, A.4; section 1 a to d) --------------------------
+def scr_paths(rig: Rig) -> list[str]:
+    """The ``scr-`` files this transport put, as the fake files saw them (the own_probe put lines), oldest first."""
+    return sorted(rig.files.records.entries)
+
+
+def tidied(rig: Rig) -> list[str]:
+    return [path for path, _ in rig.files.tidy_calls]
+
+
+def tidy_notes(rig: Rig, phase: str) -> list[dict]:
+    return [e for e in rig.service.run.entries if e.get("event") == "probe_tidy" and e.get("phase") == phase]
+
+
+async def run_script(rig: Rig, tmp_path, *, times: int = 1) -> None:
+    path = script_file(tmp_path, 60)
+    for _ in range(times):
+        await rig.service.script("testapp", rig.effect(), path)
+
+
+async def test_a_finished_scripts_scr_goes_after_the_next_state_answer(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    (scr,) = scr_paths(rig)
+    assert tidied(rig) == []  # the script's own exchange is a cmd 8: no tidy there
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [scr] and rig.files.tidy_calls[0][1] <= 5.0
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [scr]  # a deleted name is never asked for twice
+
+
+@pytest.mark.parametrize("which", ["status", "log"])
+async def test_status_and_log_tidy_too(tmp_path, which) -> None:  # [F]
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    (scr,) = scr_paths(rig)
+    await getattr(rig.service, which)("testapp", rig.effect())
+    assert tidied(rig) == [scr]
+
+
+async def test_at_most_two_deletes_per_call_the_rest_wait_for_the_next(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path, times=3)
+    first, second, third = scr_paths(rig)
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [first, second]
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [first, second, third]
+
+
+async def test_a_script_whose_request_put_failed_is_tidied_too(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    await rig.service.hello("testapp", rig.effect())
+    rig.files.fail_next["req_stat"] = FilesFailed("the request put failed", Reason.LINK_ERROR)
+    with pytest.raises(Exception, match="request put failed"):
+        await rig.service.script("testapp", rig.effect(), script_file(tmp_path, 60))
+    (scr,) = scr_paths(rig)
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [scr]
+
+
+async def test_a_failed_delete_leaves_the_answer_ok_with_a_note_and_is_asked_again(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    (scr,) = scr_paths(rig)
+    rig.files.fail_next["tidy_delete"] = FilesFailed("the delete did not settle", Reason.LINK_ERROR)
+    data = await rig.service.counters("testapp", rig.effect())
+    assert "frames" in data and rig.pending == [] and tidied(rig) == [scr]
+    (note,) = tidy_notes(rig, "failed")
+    assert note["path"] == scr and "did not settle" in note["error"]
+    assert rig.service.run.latches == []  # no kind change, no latch (section 1)
+    await rig.service.counters("testapp", rig.effect())  # the retry now works
+    assert tidied(rig) == [scr, scr] and scr not in rig.files.records.entries
+
+
+async def test_a_slow_delete_never_turns_ok_into_failed_deadline(tmp_path) -> None:  # [F] (B2)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    rig.files.stalls["tidy_delete"] = 60.0  # far past any cap: the files layer stops it at the cap
+    deadline = rig.world.t + 400.0
+    effect = Effect(rig.pending.append, rig.pending.clear, lambda: deadline - rig.world.t)
+    before = rig.world.t
+    data = await rig.service.counters("testapp", effect)
+    assert "frames" in data and rig.world.t - before < 400.0 - 7.0  # the delete cost at most its cap
+    assert tidy_notes(rig, "failed")
+
+
+async def test_no_delete_starts_without_the_time_for_its_cap_and_the_slack(tmp_path) -> None:  # [F] (B2)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    def late_read(step: str, name: str) -> None:
+        if step == "get":
+            rig.left = 3.0  # the answer is read; only 3 s of the gate's time remain
+
+    rig.files.on_step = late_read
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == []
+    rig.files.on_step, rig.left = None, 1e9
+    await rig.service.counters("testapp", rig.effect())
+    assert len(tidied(rig)) == 1  # the leftover waits for a call with time
+
+
+async def test_a_cancel_during_the_tidy_propagates(tmp_path) -> None:  # [F] (section 1 d)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    rig.files.fail_next["tidy_delete"] = anyio.get_cancelled_exc_class()()
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await rig.service.counters("testapp", rig.effect())
+    assert tidy_notes(rig, "failed") == []
+
+
+async def test_a_tidy_error_that_is_not_a_files_error_is_a_note_too(tmp_path) -> None:  # [G]
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    rig.files.fail_next["tidy_delete"] = RuntimeError("boom")
+    data = await rig.service.counters("testapp", rig.effect())
+    assert "frames" in data and len(tidy_notes(rig, "failed")) == 1
+
+
+async def test_nothing_is_tidied_after_a_hello_a_frame_a_reset_or_the_hostile_state(tmp_path) -> None:  # [G]
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    await rig.service.hello("testapp", rig.effect())
+    await rig.service.frame("testapp", rig.effect(), screen="top", eye="left")
+    await rig.service.reset("testapp", rig.effect())
+    with pytest.raises(Exception):  # the hostile state ends FAILED PROBE_NO_ANSWER by design
+        await rig.service.submit_raw("testapp", rig.effect(), expired=True)
+    assert tidied(rig) == []
+
+
+async def test_nothing_is_tidied_in_a_call_that_ends_refused(tmp_path) -> None:  # [G] (section 1 b)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    session, seq = rig.service.transport.session, rig.service.transport._seq + 1
+    rig.sd.names[f"req-{session:08x}-{seq:08x}.bin"] = b"x"  # the name this call would use is taken
+    with pytest.raises(Refused):
+        await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == []
+
+
+async def test_a_renewed_session_leaves_the_old_sessions_scr_alone(tmp_path) -> None:  # [G] (S3)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    rig.service.transport.renew_session()
+    await rig.service.hello("testapp", rig.effect())
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == []
+
+
+async def test_a_restarted_server_never_deletes_what_an_earlier_process_wrote(tmp_path) -> None:  # [G] (S3)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    (scr,) = scr_paths(rig)
+    from threeds_mcp.appprobe.service import ProbeService
+    from threeds_mcp.appprobe.transport_files import FilesTransport
+    from tests.fakes.run import FakeRun
+    from tests.test_appprobe_service import FakeManifests, MANIFEST
+
+    fresh = ProbeService(
+        files=rig.files, gdb=rig.gdb, manifests=FakeManifests(MANIFEST), calibration=rig.cal, run=FakeRun(), hush=rig.hush,
+        timebase=rig.world, transport=FilesTransport(rig.files, rig.cal, rig.world),
+    )  # fmt: skip
+    await fresh.hello("testapp", rig.effect())
+    await fresh.counters("testapp", rig.effect())
+    assert tidied(rig) == [] and scr in rig.files.records.entries
+
+
+async def test_fakes_without_the_delete_are_simply_not_tidied(tmp_path, monkeypatch) -> None:  # [G] (N2)
+    from tests.fakes.appprobe import FakeProbeFiles
+
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    monkeypatch.delattr(FakeProbeFiles, "delete_probe_own")
+    data = await rig.service.counters("testapp", rig.effect())
+    assert "frames" in data and tidy_notes(rig, "failed") == []

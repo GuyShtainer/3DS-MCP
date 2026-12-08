@@ -47,6 +47,8 @@ SMALL_B = 4096  # a get of at most this many bytes is one small transfer (T(b) =
 HOSTILE_PAST_MS = 60_000  # a forced-past expiry lies this far behind the app clock's lower bound (PM8, H12)
 U32 = 1 << 32
 PRE_MARKER_SLACK_S = 2.0  # the gate's remaining time must cover the verdict from the marker's send plus this
+TIDY_CAP_S = 5.0  # the most one tidy delete may take (the files layer caps it again, SDL-A2)
+TIDY_MAX_PER_CALL = 2  # deletes one answer may start
 
 
 class Timebase(Protocol):
@@ -225,6 +227,8 @@ class FilesTransport:
         self._session = session or secrets.randbelow(0xFFFFFFFF) + 1
         self._seq = 0
         self.packets_marked = 0  # how many markers had their open packet sent (tests)
+        self.note: Callable[[dict[str, Any]], None] | None = None  # the transcript line writer for a tidy's failure note (the service sets it)
+        self._carried: dict[tuple[str, int, int], None] = {}  # (folder, session, seq) of the scr- files this process carried to a verdict, oldest first
         self.writes = 0  # request and marker files this transport got onto the card, ever; a call that saw it grow has WRITTEN (review M1)
 
     # ---- session, time -----------------------------------------------------------------------------
@@ -252,7 +256,7 @@ class FilesTransport:
         self, link: AppLink, cmd: int, *, effect: Effect, answer_bytes: int, window_ms: float | None = None,
         screen: int = 0, eye: int = 0, arg: int = 0, no_answer_extra: str = "",
         before_marker: Callable[[float], None] | None = None, force_nonce: int | None = None, force_exp_past: bool = False,
-        fields: bytes = b"", script: bytes | None = None,
+        fields: bytes = b"", script: bytes | None = None, tidy: bool = False,
     ) -> Answer:  # fmt: skip
         """One request and its answer, or an exception: ``Refused`` (a taken ``req-`` name), ``ProbeFailed``,
         ``Unknown`` (a hello without an answer; a verdict that could not be finished; a files-layer UNKNOWN).
@@ -268,7 +272,10 @@ class FilesTransport:
         expected end is FAILED ``PROBE_NO_ANSWER``; an answer would be a defect of the app (H10, H12).
 
         ``fields`` is cmd 6's 28-byte block. ``script`` is a ``script`` request's file: it is put as ``scr-<s>-<q>.bin``
-        BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there."""
+        BEFORE the request (inert until the marker, like the request), so a request never names a file that is not there.
+
+        ``tidy`` (a ``state`` answer only: status, log, counters without a reset) deletes up to two finished ``scr-`` files of
+        this process AFTER the answer is built (SDL-A3, plan A.3 S3): see :meth:`_tidy`. It never changes the call's result."""
         timing = self.timing()
         window = timing.window_ms(cmd) if window_ms is None else window_ms
         name = CMD_NAMES[cmd]
@@ -289,10 +296,15 @@ class FilesTransport:
                                  arg=arg, screen=screen, eye=eye, fields=fields)  # fmt: skip
         if script is not None:
             await self._put_script(link, script, session, seq, timing)
-        await self._put_request(link, request, session, seq, timing)
+        try:
+            await self._put_request(link, request, session, seq, timing)
+        except ProbeFailed:
+            self._carry(link, script, session, seq)  # the request put failed: its scr- is inert and finished
+            raise
         bracket = timing.bracket_s(window, answer_bytes)
         left = effect.time_left_s()
         if left < bracket + PRE_MARKER_SLACK_S:
+            self._carry(link, script, session, seq)  # nothing live was sent: the scr- stays inert
             raise ProbeFailed(
                 Reason.DEADLINE,
                 f"nothing live: only an inert req- was written ({name}); the gate has {left:.1f} s left and the verdict "
@@ -307,6 +319,7 @@ class FilesTransport:
             exp = 0 if cmd == CMD_HELLO else link.fit.expiry(expiry_ms, t_go)
         if exp == 0 and cmd != CMD_HELLO:
             link.fit.reset()
+            self._carry(link, script, session, seq)
             raise ProbeFailed(Reason.DEADLINE, f"nothing live: only an inert req- was written ({name}); the probe-clock expiry fell on 0, a fresh hello comes next")
         if before_marker is not None:
             before_marker(expiry_ms)  # synchronous and instant: the server time of t_go stays the one E was computed from
@@ -321,6 +334,7 @@ class FilesTransport:
                 raise marker.record_error from failed  # the missing transcript line wins: the gate latches it (m2, RECHECK Rm2)
             raise
         effect.clear()
+        self._carry(link, script, session, seq)  # a verdict was reached: the app is done with this request
         if marker.record_error is not None:
             raise marker.record_error  # the verdict is reached and the mark is clear; the gate latches the missing transcript line (m2)
         if data is None:
@@ -329,7 +343,63 @@ class FilesTransport:
             response = decode_response(data, cmd=cmd, session=session, seq=seq, nonce=None if cmd == CMD_HELLO else link.nonce)
         except ProbeDecodeError as exc:
             raise decode_failure(exc, f"the {name} answer is unusable", abi_settled=cmd != CMD_HELLO) from exc
-        return Answer(response, t_go, t_seen if t_seen is not None else self.now_ms(), seq, len(data), exp)
+        answer = Answer(response, t_go, t_seen if t_seen is not None else self.now_ms(), seq, len(data), exp)
+        if tidy and cmd == CMD_STATE and not hostile:
+            await self._tidy(link, effect, current_seq=seq)
+        return answer
+
+    # ---- the tidy of finished scr- files (SDL-A3, plan A.3 S3) -----------------------------------------------------
+    def _carry(self, link: AppLink, script: bytes | None, session: int, seq: int) -> None:
+        """Remember a ``scr-`` this process put and carried to a verdict (or to a failure before its marker)."""
+        if script is not None:
+            self._carried[(link.folder, session, seq)] = None
+
+    async def _tidy(self, link: AppLink, effect: Effect, *, current_seq: int) -> None:
+        """Delete at most ``TIDY_MAX_PER_CALL`` finished ``scr-`` files of this folder and the CURRENT session, oldest first.
+
+        Called only after a ``state`` answer was built, so no call that can still end REFUSED gets here. A delete starts only
+        with ``TIDY_CAP_S + PRE_MARKER_SLACK_S`` of the gate's time left, so a slow delete cannot move the deadline. A failure
+        is a transcript note and nothing else: no kind change, no latch. Only ``Exception`` is caught, never a cancel. The
+        files layer writes the ``deleting`` line before its packet and the ``removed`` line after it."""
+        delete = getattr(self.files, "delete_probe_own", None)
+        records = getattr(self.files, "records", None)
+        probe_entry = getattr(records, "probe_entry", None)
+        if delete is None or probe_entry is None:
+            return
+        started = 0
+        for key in list(self._carried):
+            folder, session, seq = key
+            if started >= TIDY_MAX_PER_CALL:
+                break
+            if folder != link.folder or session != self._session or seq == current_seq:
+                continue
+            path = f"{folder}/{script_name(session, seq)}"
+            if probe_entry(path) is None:
+                del self._carried[key]  # no put line (or already removed): there is nothing to delete
+                continue
+            if effect.time_left_s() < TIDY_CAP_S + PRE_MARKER_SLACK_S:
+                break
+            started += 1
+            try:
+                gone = await delete(path, proc8=_proc8(link), session=session, cap_s=TIDY_CAP_S)
+            except Exception as exc:  # noqa: BLE001 - a tidy never changes the call's result (plan section 1); a cancel is not an Exception
+                self._tidy_note({"event": "probe_tidy", "path": path, "phase": "failed", "error": f"{type(exc).__name__}: {exc}"})
+                del self._carried[key]
+                if isinstance(exc, FilesFailed):
+                    self._carried[key] = None  # a failure to settle is asked again later, at the back of the line
+                continue
+            if gone:
+                del self._carried[key]
+
+    def _tidy_note(self, entry: dict[str, Any]) -> None:
+        """The failure note of a tidy: best effort, a transcript that cannot be written is logged and nothing else."""
+        if self.note is None:
+            LOG.warning("probe tidy: %s", entry)
+            return
+        try:
+            self.note(entry)
+        except Exception:  # noqa: BLE001 - the note is the least important line there is
+            LOG.warning("probe tidy note could not be written: %s", entry, exc_info=True)
 
     async def _put_script(self, link: AppLink, script: bytes, session: int, seq: int, timing: Timing) -> None:
         path = f"{link.folder}/{script_name(session, seq)}"

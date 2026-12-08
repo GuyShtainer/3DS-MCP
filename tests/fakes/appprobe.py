@@ -481,6 +481,8 @@ class FakeProbeFiles:
     reads: list[str] = field(default_factory=list)
     stat_caps: list[tuple[str, float | None]] = field(default_factory=list)  # (name, the time cap the caller passed) of every exists
     on_step: Callable[[str, str], None] | None = None  # called at the start of every step (step, name)
+    records: FakeProbeRecords = field(default_factory=lambda: FakeProbeRecords())  # the own_probe fence the transport's tidy reads
+    tidy_calls: list[tuple[str, float]] = field(default_factory=list)  # (path, cap_s) of every delete_probe_own that was called
 
     def _step(self, step: str, cost: float, name: str = "") -> None:
         self.log.append((step, name, self.world.t))
@@ -541,6 +543,8 @@ class FakeProbeFiles:
         self.world.advance(self.stalls.get(f"{kind}_open", 0.0) + 0.03)
         self.sd.names[name] = data
         self.created.add(name)
+        if kind == "scr":
+            self.records.entries[path] = {"path": path, "route": "stock"}  # the own_probe put line
         if kind == "go" and self.drop_marker_reply:
             error = Unknown(Reason.INTERNAL, "the open reply was lost")
             error.open_sent, error.open_confirmed = True, False  # type: ignore[attr-defined]
@@ -557,6 +561,39 @@ class FakeProbeFiles:
             error.open_sent, error.open_confirmed = True, True  # type: ignore[attr-defined]
             raise error
         return PutNewResult(path, len(data), "x")
+
+
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+        """The ``SdFiles`` twin: a fenced delete of one own ``scr-``. Knobs: ``fail_next["tidy_delete"]`` raises, a
+        ``stalls["tidy_delete"]`` longer than the cap is the files layer's DEADLINE (nothing more than the cap passes)."""
+        self.tidy_calls.append((path, cap_s))
+        if self.records.probe_entry(path) is None:
+            raise Refused(Reason.PATH_POLICY, f"{path} has no own_probe put line")
+        stall = self.stalls.get("tidy_delete", 0.0)
+        self.log.append(("tidy_delete", path.rsplit("/", 1)[-1], self.world.t))
+        error = self.fail_next.pop("tidy_delete", None)
+        if stall > cap_s:
+            self.world.advance(cap_s)
+            raise FilesFailed("delete_probe_own passed its cap", Reason.DEADLINE)
+        self.world.advance(0.02 + stall)
+        if error is not None:
+            raise error
+        self.sd.names.pop(path.rsplit("/", 1)[-1], None)
+        self.records.entries.pop(path, None)
+        return True
+
+
+class FakeProbeRecords:
+    """The slice of the run records the tidy reads: ``probe_entry``."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, dict[str, str]] = {}
+
+    def probe_entry(self, path: str) -> dict[str, str] | None:
+        return self.entries.get(path)
+
+    async def refresh(self) -> None:
+        return None
 
 
 class FakeGdbList:
