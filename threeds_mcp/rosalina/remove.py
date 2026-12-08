@@ -8,6 +8,7 @@ before updating Luma (PLAN 3.4). Exit code: 0 done, 1 the console did not do it 
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import TextIO
 
 from threeds_mcp.link import client as link
@@ -26,8 +27,10 @@ def run_remove(
     is_tty: bool = False,
     ask: Callable[[str], str] = input,
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
+    latch_dir: Path | None = None,
 ) -> int:
-    """Send SELF_REMOVE on the bulk connection and report. ``target`` is None when this Mac holds no key."""
+    """Send SELF_REMOVE on the bulk connection and report. ``target`` is None when this Mac holds no key. ``latch_dir`` is the
+    state folder of the console (``--console``); None is today's single state folder."""
     if target is None:
         print("3ds-mcp rosalina remove: no link key is stored; pair first (`3ds-mcp pair`), or remove rosalina.cxi from "
               "the SD card by hand.", file=err)
@@ -43,7 +46,7 @@ def run_remove(
         with link_factory(target) as lk:
             settled = lk.self_remove()
     except KeyboardInterrupt:  # s3: the human cut the settle short; the request may have gone out, so latch (safe side)
-        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.")
+        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir)
     if settled.kind is ResultKind.OK:
         print("done: the module is renamed to rosalina.cxi.off; it takes effect at the next boot. (An older .off file was "
               "replaced.)", file=out)
@@ -58,12 +61,12 @@ def run_remove(
         else:
             print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)
         return 1
-    return _unknown(err, settled.code, settled.message)
+    return _unknown(err, settled.code, settled.message, latch_dir)
 
 
-def _unknown(err: TextIO, code: str, message: str) -> int:
+def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina remove: {code}")
+        latchfiles.write_pending(f"rosalina remove: {code}", latch_dir)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."
