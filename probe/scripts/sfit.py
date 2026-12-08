@@ -219,7 +219,7 @@ def burst_count(frame_bytes: int) -> int:
     return max(1, min(BURST_FRAMES_MAX, ARENA_BYTES // max(frame_bytes, 1)))
 
 
-def burst(env: Env, screen: int, count: int) -> list[timing.RingEntry]:
+def burst(env: Env, screen: int, count: int) -> timing.TimingRecord:
     """One raw SELFTEST 9 burst of ``count`` frames on a bulk connection, then the ring: one entry per frame (encode is 0 by design)."""
     try:
         with env.connect(frames.ROLE_BULK) as lk:
@@ -230,7 +230,7 @@ def burst(env: Env, screen: int, count: int) -> list[timing.RingEntry]:
         raise StopRun(f"burst failed: {type(exc).__name__}: {exc}") from exc
     except link_client.LinkError as exc:
         raise StopRun(f"burst failed: {type(exc).__name__}: {exc}") from exc
-    return list(read_ring(env).ring)
+    return read_ring(env)
 
 
 # ---- rows --------------------------------------------------------------------------------------------------------------
@@ -244,7 +244,14 @@ def row_a(env: Env, out: dict) -> None:
     reported: dict[str, list[int]] = {f"{p}:{s}": [] for p in ("send", "total") for s in SCREENS}
     notes = {"torn_dropped": 0, "shot_failures": 0}
     bursts: list[dict] = []
-    out.update(samples=samples, reported=reported, notes=notes, bursts=bursts,
+    modes: dict[str, list[str]] = {key: [] for key in samples}      # the mode (rung) and lever mask each phase's samples were taken in
+
+    def note_mode(key: str, record: timing.TimingRecord) -> None:
+        tag = f"{record.mode}/{record.lever_mask:#x}"
+        if tag not in modes[key]:
+            modes[key].append(tag)
+
+    out.update(samples=samples, reported=reported, notes=notes, bursts=bursts, modes=modes,
                planned={key: wanted_samples if key.split(":")[0] in BURST_PHASES else n_shots for key in samples})
     for name, screen in SCREENS.items():
         raw = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), 0, SCREEN_BITS[name], None, None)
@@ -255,7 +262,8 @@ def row_a(env: Env, out: dict) -> None:
             if len(samples[f"copy:{name}"]) >= wanted_samples:
                 break
             try:
-                entries = burst(env, screen, count)
+                record = burst(env, screen, count)
+                entries = list(record.ring)
             except BurstRefused as exc:
                 if halved or count < 2:
                     raise StopRun(f"{exc}, after a retry at half" if halved else str(exc)) from exc
@@ -270,6 +278,8 @@ def row_a(env: Env, out: dict) -> None:
                 for phase, ticks in (("copy", entry.capture), ("convert", entry.convert), ("hash", entry.hash)):
                     samples[f"{phase}:{name}"].append(ticks)
                 reported[f"send:{name}"].append(entry.send)
+            for phase in BURST_PHASES:
+                note_mode(f"{phase}:{name}", record)
             env.save()
         for phase, fmt in ENCODE_PHASES.items():
             opts = shots.ShotOptions(fmt="jpeg" if fmt == 1 else "lossless", quality=3, scale=1)
@@ -281,11 +291,14 @@ def row_a(env: Env, out: dict) -> None:
                         record = read_ring(env)
                     except StopRun as exc:                     # a failed SELFTEST 6 read after a good shot costs that sample only
                         why = str(exc)
+                if record is not None and record.mode == 255:
+                    record, why = None, "the record is of no shot yet (mode 255)"
                 if record is None or record.phase_ticks["encode"] == 0:
                     notes["shot_failures"] += 1
                     env.say(f"{phase} {name} shot {index}: {why or 'encode phase reads 0'}")
                     continue
                 samples[f"{phase}:{name}"].append(record.phase_ticks["encode"])
+                note_mode(f"{phase}:{name}", record)
                 reported[f"total:{name}"].append(record.total_ticks)
                 if index % 8 == 7:
                     env.save()
@@ -453,8 +466,8 @@ def row_d(env: Env, out: dict) -> None:
             env.sleep(poll)
         for number in range(1, env.settings.get("restarts", RESTARTS) + 1):
             lk.close()
-            prompt(env, f"Link restart {number}: Rosalina menu, MCP... page, turn the link OFF, then ON again (with HOME open). "
-                        "Press Enter when it is on.")
+            prompt(env, f"Link restart {number}: Rosalina menu, MCP... page, turn the link OFF, then ON again (A: turn on), then close "
+                        "the Rosalina menu (the link may only come back once it is closed; HOME open). Press Enter when it is on and the menu is closed.")
             lk = reconnect(env)
             caps = bool(lk.hello and lk.hello.caps & link_client.CAP_APP_LAUNCH)
             note = status_note(lk.status_info())
@@ -566,8 +579,13 @@ def pooled(run_a: dict, run_b: dict, key: str) -> list[float]:
 def judge_a(base: dict, fit: dict, base2: dict) -> dict:
     """Per phase and screen: inconclusive unless the two base runs agree within 1 % (median and p90); else FIT median <= base +1 % and
     FIT p90 <= base +2 %, the base being both base runs pooled.  The text names every failing phase and its ladder rung."""
-    table, disagree, failing = {}, [], []
+    table, disagree, failing, mixed = {}, [], [], []
     for key in base["samples"]:
+        seen = [tuple(run.get("modes", {}).get(key, ())) for run in (base, fit, base2)]
+        if any(len(tags) > 1 for tags in seen) or len(set(seen)) > 1:
+            mixed.append(key)
+            table[key] = {"modes": [list(tags) for tags in seen]}
+            continue
         one, two, fit_stats = summary(base["samples"][key]), summary(base2["samples"][key]), summary(fit["samples"][key])
         both = summary(pooled(base, base2, key))
         agree = all(abs(one[m] - two[m]) <= BASE_AGREE * max(one[m], two[m], 1e-9) for m in ("median", "p90"))
@@ -577,8 +595,13 @@ def judge_a(base: dict, fit: dict, base2: dict) -> dict:
             disagree.append(key)
         elif not ok:
             failing.append(key)
-    if disagree:
-        verdict, text = "INCONCLUSIVE", "the two base runs disagree by more than 1 % in: " + ", ".join(disagree) + " (never a pass; rerun the base)"
+    if mixed or disagree:
+        why = []
+        if mixed:
+            why.append("the rung (mode) or lever mask differs between the runs or inside one, in: " + ", ".join(mixed))
+        if disagree:
+            why.append("the two base runs disagree by more than 1 % in: " + ", ".join(disagree))
+        verdict, text = "INCONCLUSIVE", "; ".join(why) + " (never a pass; rerun the base)"
     elif failing:
         phases = sorted({k.split(":")[0] for k in failing})
         verdict = "FAIL"

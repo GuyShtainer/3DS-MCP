@@ -56,6 +56,7 @@ class World:
         self.boot_count = next(BOOTS)
         self.lossless_wrong = False
         self.timing_reads = 0
+        self.mode_seq = lambda n: 0        # the record's mode byte (0 whole, 1 split, 2 strip, 255 no shot yet) at the n-th SELFTEST 6 read
         self.fail_timing_read: set[int] = set()    # numbers of the SELFTEST 6 reads that fail
         self.frames_read = 0
         self.stream_flags = lambda n: 0    # FRAME flags of the n-th stream frame: 0 real, STREAM_F_SAME, STREAM_F_STOPPED
@@ -68,7 +69,7 @@ class World:
         return int(BASE_TICKS[phase] * self.scale.get(phase, 1.0) * (1 + 0.001 * (i % 7)))
 
     def record(self) -> bytes:
-        head = bytes([1, 0, 0, 3]) + struct.pack("<I", 9) + struct.pack("<6I", 0, 1, 2, self.last_encode, 4, 5)
+        head = bytes([1, self.mode_seq(self.timing_reads), 0, 3]) + struct.pack("<I", 9) + struct.pack("<6I", 0, 1, 2, self.last_encode, 4, 5)
         head += struct.pack("<6I", 0, 0, 0, 0, 0, 0) + struct.pack("<ii", 0, 0) + struct.pack("<I", 0)
         ring = b"".join(struct.pack("<7I", *e) for e in self.ring)
         return head + struct.pack("<HH", len(self.ring), 0) + ring
@@ -316,6 +317,57 @@ def test_a_judge_refuses_a_run_that_did_not_complete(tmp_path):
     data["outcome"] = "stopped: the user said stop"
     (folder / "sfit_a_fit.json").write_text(json.dumps(data))
     assert sfit.main(["A-judge", *stems, "--run-dir", str(folder)], sfit.Env(lambda r: None, say=lambda _t: None)) == 1
+
+
+# ---- the nits: rung and lever mask (N1), no-shot record (N2), base agreement (N3), restart prompt (N4) ------------------------------
+def test_row_a_stores_the_mode_and_lever_mask_of_every_phase(tmp_path):
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", World(), shots=2, burst_samples=1)
+    modes = stored(folder, "sfit_a_h1b-prefit")["modes"]
+    assert code == 0 and modes["copy:top"] == ["0/0x0"] and modes["encode_jpeg:bottom"] == ["0/0x0"] and len(modes) == 10
+
+
+def test_a_judge_is_inconclusive_when_the_rung_differs_between_runs_or_inside_one(tmp_path):
+    folder = tmp_path / "run"
+    manifest = sets_dir(tmp_path, base=SHA_A, fit=SHA_B)
+    for label, mode in (("base", 0), ("fit", 1), ("base", 0)):               # FIT ran in split mode: its encode ticks are not comparable
+        world = World()
+        world.mode_seq = lambda n, mode=mode: mode
+        env, _ = make_env(world, shots=4, burst_samples=1)
+        assert sfit.main(["A", label, "--run-dir", str(folder), "--manifest-dir", str(manifest)], env) == 0
+    result = judge(folder, "A-judge", "base", "fit")
+    assert result["verdict"] == "INCONCLUSIVE" and "rung (mode) or lever mask differs" in result["pass_line"]
+    folder2 = tmp_path / "two"
+    for label in ("base", "fit", "base"):
+        world = World()
+        world.mode_seq = lambda n: n % 2                                       # the mode changes inside every run
+        env, _ = make_env(world, shots=4, burst_samples=1)
+        assert sfit.main(["A", label, "--run-dir", str(folder2), "--manifest-dir", str(manifest)], env) == 0
+    assert judge(folder2, "A-judge", "base", "fit")["verdict"] == "INCONCLUSIVE"
+
+
+def test_a_record_of_no_shot_yet_is_a_shot_failure_not_a_sample(tmp_path):
+    world = World()
+    world.mode_seq = lambda n: 255
+    code, folder, said = run(tmp_path, "A", "h1b-prefit", world, shots=2, burst_samples=1)
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert data["notes"]["shot_failures"] == 8 and data["pass"] is False and any("no shot yet" in t for t in said)
+
+
+def test_a_judge_base_agreement_does_not_depend_on_the_order_of_the_base_runs(tmp_path):
+    base = {"samples": {"k": [1000] * 20}}
+    other = {"samples": {"k": [1010.1] * 20}}                                 # 1.0 % of 1010.1 but 1.01 % of 1000
+    fit = {"samples": {"k": [1000] * 20}}
+    one = sfit.judge_a(base, fit, other)
+    two = sfit.judge_a(other, fit, base)
+    assert one["verdict"] == two["verdict"] and one["phases"]["k"]["base_agree"] == two["phases"]["k"]["base_agree"]
+
+
+def test_the_link_restart_prompt_says_to_close_the_rosalina_menu(tmp_path):
+    world = World()
+    world.restart_caps = [world.caps, world.caps]
+    _, _, said = d_run(tmp_path, world)
+    restart = [t for t in said if "Link restart" in t]
+    assert len(restart) == 2 and all("close the Rosalina menu" in t and "A: turn on" in t for t in restart)
 
 
 # ---- row B and its judge ----------------------------------------------------------------------------------------------
