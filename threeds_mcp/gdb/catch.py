@@ -509,7 +509,7 @@ class CatchSession:
         if reply[:1] in (b"W", b"X"):
             await self.end_exited(reply)
             if waiter is not None:
-                waiter.error = Refused(Reason.CATCH_STOPPED, "the process exited")
+                waiter.error = Failed(Reason.CATCH_STOPPED, "the process exited while the request waited")  # K6-G: the waiter is set before the send, so bytes may be out: FAILED, state known (exited), no latch
                 waiter.event.set()
             return
         if waiter is not None and waiter.expect == "stop" and waiter.reply is None:
@@ -1233,7 +1233,7 @@ class CatchSession:
         if kill and self.state == "running":
             try:
                 await self.interrupt_and_wait()  # a running app is killed after a halt; vKill is a stopped-state command
-            except Refused:
+            except (Refused, Failed):  # K6-G: an exit while the \x03 waited is Failed(catch_stopped); ``ended`` tells it from a real failure
                 if self.ended is None:
                     raise
             if self.ended is not None:  # the app exited as the interrupt arrived: it is gone, nothing to kill

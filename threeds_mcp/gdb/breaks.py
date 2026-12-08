@@ -459,7 +459,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
                         raise _unusable(exc) from exc
                     placed = True
                 outcome = await live.continue_and_wait()
-            except Refused as exc:
+            except (Refused, Failed) as exc:  # K6-G: an exit mid-step arrives as Failed(catch_stopped)
                 if live.ended is not None and exc.reason is Reason.CATCH_STOPPED:
                     raise Refused(Reason.NOT_CAUGHT, f"the catch ended during the step: {live.ended.why}") from exc
                 raise
