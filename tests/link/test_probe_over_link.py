@@ -730,3 +730,36 @@ async def test_a_scr_with_only_an_asked_line_is_refused(rig, monkeypatch):  # [F
     monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
     with pytest.raises(Refused):
         await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)
+
+
+# ---- SDL-A5F: a skipped tidy leaves a transcript note --------------------------------------------------------------
+def skipped_lines(r) -> list[dict]:
+    return [e for e in tidy_lines(r) if e.get("phase") == "skipped"]
+
+
+async def test_a_stale_route_delete_writes_a_skipped_note(rig, monkeypatch):  # [F]
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    r.runner.routes.mark_lost("test")
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is False
+    (note,) = skipped_lines(r)
+    assert "stale" in note["error"] and note["path"] == SCR
+
+
+async def test_a_link_down_delete_of_a_link_entry_writes_a_skipped_note(rig):  # [F]
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    r.fake.stop()
+    r.runner.routes.mark_lost("test")
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is False
+    assert skipped_lines(r)
+
+
+async def test_a_delete_that_could_not_start_writes_a_skipped_note(rig, monkeypatch):  # [F]
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    monkeypatch.setattr(FsOps, "delete", lambda self, p, b=None, rc=None: link.Settled(link.ResultKind.FAILED, "unreachable", "none", "no route"))
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is False
+    (note,) = skipped_lines(r)
+    assert "could not be started" in note["error"]

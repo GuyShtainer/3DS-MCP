@@ -498,20 +498,30 @@ class LinkProbeFiles:
         if cap <= 0:
             raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
         if self._route_is_stale():
+            self._skipped_note(canon, "the route is stale (a tidy starts no route detection); nothing was sent")
             return False  # a tidy never starts a route detection: nothing is sent, the record stays, a later call tries again
         decision = await self.runner.decide("probe", link_only=False)  # not stale: a cached decision, no I/O
         if decision.refusal is not None or decision.route != "link":
             if entry["route"] == "link":
+                self._skipped_note(canon, "the link is down and the file was put over the link (a .tmp may exist only the link can reach); nothing was sent")
                 return False
             return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap))
         try:
             async with self._lock:
                 gone = await anyio.to_thread.run_sync(self._delete_sync, canon, final, tmp, cap)
         except _NotSent:
+            self._skipped_note(canon, "the link could not be started; nothing was sent")
             return False  # nothing went out: last_route stays as it was (A4-7); the record stays and a later call tries again
         if gone:
             self._fence(canon, "removed")
         return gone
+
+    def _skipped_note(self, canon: str, why: str) -> None:
+        """A transcript note that a tidy delete was skipped and why; a note that cannot be written is only logged (the tidy never changes the result)."""
+        try:
+            self._record({"event": "probe_tidy", "path": canon, "phase": "skipped", "route": "link", "error": why})
+        except Exception:  # noqa: BLE001 - the note is the least important line there is
+            LOG.warning("probe tidy skip note could not be written: %s", canon, exc_info=True)
 
     def _delete_sync(self, canon: str, final: str, tmp: str, cap_s: float) -> bool:
         """Worker thread: the line, then both deletes (only the final name when ``tmp`` is empty) inside one ``cap_s`` clock. Raises ``FilesFailed`` when a delete does not
