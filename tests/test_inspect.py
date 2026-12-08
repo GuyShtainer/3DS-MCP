@@ -8,7 +8,8 @@ import pytest
 from tests.catch_support import catch_client
 from tests.kit6_support import BUILD_ID, G_BIG, G_BSS, G_COUNTER, G_RO, MAIN, caught, kit_tools, make_source
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.gdb.rsp import frame
+from threeds_mcp.server.results import Failed, Reason, Refused
 
 pytestmark = pytest.mark.anyio
 
@@ -150,3 +151,35 @@ async def test_memmap_listed_and_partial(isolated_env, tmp_path) -> None:
 
 def test_fake_elf_sanity() -> None:
     assert BUILD_ID and G_RO and G_BSS
+
+
+@pytest.mark.parametrize(
+    ("tool", "head"),
+    [("n3ds_regs", "q"), ("n3ds_threads", "q"), ("n3ds_backtrace", "q"), ("n3ds_memmap", "q"), ("n3ds_var", "m")],
+)
+async def test_a_stop_that_answers_the_first_read_is_failed_catch_stopped(isolated_env, tmp_path, tool: str, head: str) -> None:
+    """K6-F: the packet went out, then the app stopped: FAILED ``catch_stopped`` (never REFUSED), no latch, the session stopped."""
+    async with catch_client(tmp_path) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        pid = rig.g.stub.attached.pid
+        rig.g.stub.set_threads(pid, [MAIN + 4, MAIN + 8])
+        rig.g.stub.memory[0x1F0000] = bytes(range(256)) * 64
+        rig.g.stub.memory[0x200000] = bytes(0x4000)
+        session = rig.g.client.catch_session
+        for _ in range(2):  # two stops, each fully collected: the second drops the cached memory map and no collect read is left to eat the injected stop
+            done = session.stops_collected
+            await rig.g.stub.push_break(MAIN + 4)
+            with anyio.fail_after(3):
+                while session.stops_collected == done:
+                    await anyio.sleep(0.02)
+            await anyio.sleep(0.15)
+        args = {"n3ds_regs": (pid + 1,), "n3ds_var": ("g_counter",)}.get(tool, ())
+        rig.g.stub.inject_before[head] = [frame(rig.g.stub.break_reply(MAIN + 8))]  # the stop comes before the data
+        rig.g.stub.regions_text = REGIONS  # not before: a stop's collect would cache the map and the memmap tool would send nothing
+        with pytest.raises(Failed) as raised:
+            await specs[tool](None, *args)
+        assert raised.value.reason is Reason.CATCH_STOPPED
+        assert rig.g.client.catch_session.state == "stopped"
+        assert rig.g.client.catch_session.ended is None
+        assert not rig.latches

@@ -382,7 +382,7 @@ class CatchSession:
 
     async def request(self, packet: str, expect: str = "any", timeout: float | None = None) -> bytes:
         """Send ``packet`` and return the reply of kind ``expect``; a stop reply that comes first is handled as that stop and the
-        request raises ``Refused(catch_stopped)``. A timeout is the session's loss."""
+        request raises ``Failed(catch_stopped)`` (the packet went out, the state is known: stopped, no latch). A timeout is the session's loss."""
         self._mark_used()
         async with self._send_lock:
             if self.ended is not None:
@@ -405,7 +405,7 @@ class CatchSession:
             if waiter.error is not None:
                 raise waiter.error
             if waiter.stopped is not None:
-                raise Refused(Reason.CATCH_STOPPED, "the app stopped while the request waited")
+                raise Failed(Reason.CATCH_STOPPED, "the app stopped while the request waited")  # K6-F: bytes went out, so FAILED, never REFUSED
             assert waiter.reply is not None  # noqa: S101
             return waiter.reply
 
@@ -662,7 +662,7 @@ class CatchSession:
             self._interrupt_held = True
             try:
                 return stop, await self.read_threads(stop, halt_on_stop=True)
-            except Refused as exc:
+            except (Refused, Failed) as exc:
                 if exc.reason is Reason.CATCH_STOPPED:  # N8: a fault came in mid-snapshot; its own collect reads the threads now
                     return None
                 raise
@@ -722,7 +722,7 @@ class CatchSession:
 
     async def read_running(self, address: int, length: int) -> bytes:
         """``gdb_read_running``: ``m`` on the running app with no interrupt. A stop that answers instead is handled and raises
-        ``Refused(catch_stopped)``. The caller has fenced the range."""
+        ``Failed(catch_stopped)``. The caller has fenced the range."""
         return await self._m(address, length)
 
     @property
@@ -1042,13 +1042,13 @@ class CatchSession:
 
     async def read_threads(self, stop: Stop, *, halt_on_stop: bool = False) -> list[dict[str, Any]]:
         """The registers and the stack above sp of every thread (R2.2); the caller holds the app stopped. Each entry is
-        ``{"id", "registers", "stack" (hex)}`` or carries ``"error"``. ``halt_on_stop``: a ``Refused(catch_stopped)`` (a fault came in while
+        ``{"id", "registers", "stack" (hex)}`` or carries ``"error"``. ``halt_on_stop``: a ``Failed(catch_stopped)`` (a fault came in while
         reading) ends the read and is raised, not recorded as one thread's error (N8)."""
         threads: list[dict[str, Any]] = []
         try:
             ids = await self._threads()
-        except (Unknown, Refused) as exc:
-            if halt_on_stop and isinstance(exc, Refused) and exc.reason is Reason.CATCH_STOPPED:
+        except (Unknown, Refused, Failed) as exc:
+            if halt_on_stop and isinstance(exc, (Refused, Failed)) and exc.reason is Reason.CATCH_STOPPED:
                 raise  # N-a: a fault while the list was read is the news, not an empty list
             ids = []
         for tid in ids or [stop.thread]:
@@ -1068,8 +1068,8 @@ class CatchSession:
                 end = await self._mapping_end(sp) if sp else None
                 size = STACK_READ_MAX if end is None else min(STACK_READ_MAX, end - sp)
                 entry["stack"] = (await self.read_stack(sp, sp, size, end)).hex() if size > 0 else ""
-            except (Unknown, Refused, RspError, ValueError) as exc:
-                if halt_on_stop and isinstance(exc, Refused) and exc.reason is Reason.CATCH_STOPPED:
+            except (Unknown, Refused, Failed, RspError, ValueError) as exc:
+                if halt_on_stop and isinstance(exc, (Refused, Failed)) and exc.reason is Reason.CATCH_STOPPED:
                     raise
                 entry["error"] = f"{type(exc).__name__}"
             threads.append(entry)
@@ -1256,7 +1256,7 @@ class CatchSession:
                 return "killed"
             try:
                 reply = await self.request(f"vKill;{self.pid:x}", "any")
-            except Refused:
+            except (Refused, Failed):
                 reply = b""
             if not (reply == b"OK" or reply[:1] in (b"W", b"X")) and self.ended is None:
                 raise Unknown(Reason.CATCH_LOST, f"vKill answered {reply[:40]!r}")
@@ -1311,7 +1311,7 @@ class CatchSession:
             return False
         try:
             await self.end(why="idle 30 min")
-        except (Unknown, Refused):
+        except (Unknown, Refused, Failed):
             return self.ended is not None
         return True
 
@@ -1327,7 +1327,7 @@ class CatchSession:
         try:
             with anyio.CancelScope(shield=True):  # N2: the checked D finishes even when the server's group is being cancelled
                 await self.end(why="shutdown")
-        except (Unknown, Refused):
+        except (Unknown, Refused, Failed):
             if self.ended is None or not self.ended.latched:
                 await self._latch(Reason.CATCH_LOST, "the server shut down and the detach was not confirmed")
 

@@ -441,7 +441,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
                 if placed and temp in live.points:
                     await live.clear_point(*temp)
                 await live.set_point(0, address, size, label, original)
-            except (RspError, Refused) as exc:  # S3: a Refused (the app was not halted) leaves the table and the stub apart: lose latched
+            except (RspError, Refused, Failed) as exc:  # S3: a Refused (the app was not halted) or a Failed stop mid-request leaves the table and the stub apart: lose latched
                 raise await lose_latched("restoring the breakpoints after the step", exc) from exc
 
         async def run() -> ToolResult:
