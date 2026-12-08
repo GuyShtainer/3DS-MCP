@@ -274,19 +274,22 @@ def build_inspect_tools(
             raise Refused(Reason.BAD_ARGUMENT, f"value does not fit {sym.size} byte(s)")
         want = value & ((1 << bits) - 1)  # the read is the raw little-endian integer; a negative value is its two's complement
 
-        def stopped_midwait(last: int, polls: int) -> ToolResult:
-            """S4: a poll has sent bytes and the app then stopped on its own (a fault or break): FAILED, never REFUSED."""
-            if polls == 0:
+        def stopped_midwait(last: int, polls: int, sent: bool) -> ToolResult:
+            """S4: a poll has sent bytes (``sent``, even if no reply was read) and the app then stopped on its own: FAILED, never REFUSED."""
+            if not sent:
                 raise Refused(Reason.CATCH_STOPPED, "the caught app is stopped, so no global can change: continue it first")
             return failed(Reason.CATCH_STOPPED, f"the caught app stopped during the wait (last read {last} after {polls} poll(s))",
                           last_value=last, polls=polls)
 
-        async def answer_loss(live: CatchSession, last: int, polls: int) -> ToolResult:
+        async def answer_loss(live: CatchSession, last: int, polls: int, sent: bool) -> ToolResult:
             """S2: R1.4 (c) as ``report_loss`` answers it, never a fresh latch and no byte on the ended session."""
             ended = live.ended
             assert ended is not None  # noqa: S101
             if not ended.why.startswith("lost"):
-                raise Refused(Reason.NOT_CAUGHT, f"the catch ended during the wait ({ended.why})")
+                if not sent:  # no byte went out: nothing changed on the console
+                    raise Refused(Reason.NOT_CAUGHT, f"the catch ended during the wait ({ended.why})")
+                return failed(Reason.NOT_CAUGHT, f"the catch ended during the wait ({ended.why}; last read {last} after {polls} poll(s))",
+                              last_value=last, polls=polls)
             if ended.result == "":  # the resume proof is still running: give it the RSP timeout, then answer as latched
                 with anyio.move_on_after(calibration.param("rsp_timeout_s")):
                     while ended.result == "":
@@ -300,15 +303,17 @@ def build_inspect_tools(
             start = clock()
             deadline = start + timeout_s
             polls = 0
+            sent = False  # set before the first byte goes out: a stop on the first poll is FAILED, not REFUSED
             first = last = 0
             halted: list[float] = []  # one entry per poll made by interrupt
             by_interrupt = not calibration.flag("gdb_read_running")
             while True:
                 if live.ended is not None:  # S2: a lost session is answered as K1's report_loss does, before any byte
-                    return await answer_loss(live, last, polls)
+                    return await answer_loss(live, last, polls, sent)
                 if live.state != "running":
-                    return stopped_midwait(last, polls)
+                    return stopped_midwait(last, polls, sent)
                 began = clock()
+                sent = True
                 try:
                     if by_interrupt:
                         data = await live.read(sym.value, sym.size)
@@ -322,7 +327,7 @@ def build_inspect_tools(
                     raise Unknown(Reason.CATCH_LOST, f"the link to the caught app was lost during the wait: {exc}") from exc
                 except (Refused, Failed) as exc:
                     if exc.reason is Reason.CATCH_STOPPED:  # S4: bytes went out, the app stopped on its own: FAILED, state known
-                        return stopped_midwait(last, polls)
+                        return stopped_midwait(last, polls, sent)
                     raise
                 last = int.from_bytes(data, "little")
                 polls += 1

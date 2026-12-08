@@ -15,7 +15,7 @@ from tests.test_appprobe_service import Rig as ProbeRig
 from tests.test_hang_check import SPIN_PC, caught, record_sends
 from threeds_mcp.gdb import build_gdb_tools
 from threeds_mcp.gdb.hang import HangDeps, watch_probe
-from threeds_mcp.server.results import Reason, Refused, Unknown
+from threeds_mcp.server.results import Reason, Refused, ResultClass, Unknown
 
 pytestmark = pytest.mark.anyio
 
@@ -91,7 +91,7 @@ async def test_a_stop_during_the_thread_list_is_raised_under_halt_on_stop(isolat
         assert isinstance(await session.read_threads(stop, halt_on_stop=False), list)  # type: ignore[arg-type]
 
 
-async def test_the_tool_refuses_when_the_session_sits_stopped_after_the_snapshot(isolated_env, tmp_path) -> None:
+async def test_the_tool_fails_when_the_session_sits_stopped_after_the_snapshot(isolated_env, tmp_path) -> None:
     async with catch_client(tmp_path) as rig:
         specs, session = await frozen_rig(rig)
 
@@ -100,9 +100,8 @@ async def test_the_tool_refuses_when_the_session_sits_stopped_after_the_snapshot
             return SimpleNamespace(thread="p1.1", registers={}), []
 
         session.snapshot_interrupted = snapshot  # type: ignore[method-assign]
-        with pytest.raises(Refused) as why:
-            await specs["n3ds_hang_check"](None, 5, "probe")
-        assert why.value.reason is Reason.CATCH_STOPPED
+        result = await specs["n3ds_hang_check"](None, 5, "probe")  # H2-3: the \x03 went out, so FAILED, never REFUSED
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED
 
 
 # ---- N-b ----------------------------------------------------------------------------------------------------------------------------
