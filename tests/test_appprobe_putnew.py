@@ -520,3 +520,52 @@ async def test_no_time_for_a_delete_sends_nothing(env):
     with pytest.raises(FilesFailed):
         await sd.delete_probe_own(SCR, cap_s=0.0, **DEL)
     assert len(stub.log) == sent and stub.unlinked == []
+
+
+# ---- SDL-A4: the stock delete's time and its failure text ----------------------------------------------------------
+async def test_the_transcript_refresh_is_part_of_the_delete_cap(env):  # A4-2
+    import anyio  # noqa: PLC0415
+
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    real = sd.records.refresh
+
+    async def slow_refresh():
+        await anyio.sleep(0.4)
+        await real()
+
+    sd.records.refresh = slow_refresh
+    sent = len(stub.log)
+    with pytest.raises(FilesFailed, match="no time is left"):
+        await sd.delete_probe_own(SCR, cap_s=0.3, **DEL)  # the refresh alone used the whole ask
+    assert len(stub.log) == sent and stub.unlinked == [] and SCR in stub.files
+
+
+async def test_a_slow_real_delete_ends_at_its_cap_with_a_files_failed(env):  # A4-9 (real FilesService, a stalling console)
+    import time  # noqa: PLC0415
+
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    stub.delays["unlink"] = 6.0  # the console takes far longer than the ask
+    began = time.monotonic()
+    with pytest.raises(FilesFailed) as caught:
+        await sd.delete_probe_own(SCR, cap_s=0.5, **DEL)
+    assert time.monotonic() - began < 3.0  # the cap, not the console's six seconds
+    assert caught.value.reason.name == "DEADLINE"
+    assert [e["action"] for e in probe_lines(rig)] == ["put"]  # the record stays
+    assert [e["phase"] for e in rig.run.entries if e.get("event") == "probe_tidy"] == ["deleting"]  # the line went out before the packet
+
+
+async def test_an_unlink_that_may_have_landed_says_so_and_keeps_the_record(env, monkeypatch):  # A4-6
+    from threeds_mcp.files.vfile import VFileClient  # noqa: PLC0415
+
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+
+    def cut(self, path):  # noqa: ANN001, ANN202
+        raise ConnectionResetError("reset after the packet")
+
+    monkeypatch.setattr(VFileClient, "unlink", cut)
+    with pytest.raises(FilesFailed, match="may have landed"):
+        await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
+    assert [e["action"] for e in probe_lines(rig)] == ["put"]

@@ -300,12 +300,20 @@ class SdFiles:
             return await anyio.to_thread.run_sync(fn, *args)
 
     def _transport_failed(self, what: str, exc: Exception) -> FilesFailed | Refused:
-        """Only called where nothing was changed (post-write catchers make an Unknown instead). A ``?`` that was
-        answered with something other than ``W00`` is a REFUSED (W0): nothing but ``?`` was sent."""
+        """A transport error as a FAILED, for calls that do not change the console (post-write catchers of a put make an Unknown
+        instead; the one tidy delete uses :meth:`_delete_may_have_landed`). A ``?`` that was answered with something other than
+        ``W00`` is a REFUSED (W0): nothing but ``?`` was sent."""
         self.close()
         if isinstance(exc, StatusNotClean):
             return Refused(Reason.GDB_UNAVAILABLE, SELECTED_TEXT)
         return FilesFailed(f"{what}: {type(exc).__name__}: {exc}")
+
+    def _delete_may_have_landed(self, exc: Exception) -> FilesFailed:
+        """A transport or protocol error after the unlink packet may have gone out: FAILED, never UNKNOWN (a tidy, plan section 1),
+        and the record stays. The text says the delete may have landed."""
+        self.close()
+        return FilesFailed(f"delete_probe_own: {type(exc).__name__}: {exc}; the unlink may have been sent, so the delete may have landed (the record stays)",
+                           Reason.DEADLINE if isinstance(exc, TimeoutError) else Reason.INTERNAL)
 
     async def _running_names(self, what: str) -> list[str]:
         """The names of the console's running processes; a process list that cannot be read is a REFUSED."""
@@ -905,6 +913,7 @@ class SdFiles:
         (``FilesFailed``). The whole call is hard-capped by :func:`probe_delete_cap` (no time left: ``FilesFailed``, nothing
         sent). Returns True when the name is gone. The ``removed`` line follows only when the entry's route is ``stock``: a
         ``link`` entry may have a ``.tmp`` this road cannot reach, so its record stays. A failed ``removed`` line is logged."""
+        started = self._mono()
         canon = self._canon(path)
         seq = probe_seq_of(canon)
         self._probe_name(canon, ("scr",), proc8=proc8, session=session, seq=seq)
@@ -912,7 +921,7 @@ class SdFiles:
         entry = self.records.probe_entry(canon)
         if entry is None:
             raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put line in this run (or its transcript cannot be trusted)")
-        cap = probe_delete_cap(cap_s, float(self._cal.param("vfile_timeout_s")))
+        cap = probe_delete_cap(cap_s, float(self._cal.param("vfile_timeout_s"))) - (self._mono() - started)  # the refresh is part of the cap (A4-2)
         if cap <= 0:
             raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
         return await self._thread(self._delete_probe_sync, canon, cap, entry["route"])
@@ -923,18 +932,22 @@ class SdFiles:
         except Exception as exc:  # noqa: BLE001 - no line, no packet (SDL-A2 S7)
             raise FilesFailed(f"delete_probe_own of {canon}: the transcript line could not be written ({type(exc).__name__}); nothing was sent") from exc
         meter = Meter(0, cap_s, self._mono)
+        unlink_started = False
         try:
             with self._metered(meter) as client:
                 try:
+                    unlink_started = True  # from here the packet may be out
                     client.unlink(canon)
                 except VFileError as exc:
                     if exc.errno != ERRNO_ENOENT:
-                        raise self._transport_failed("delete_probe_own", exc) from exc
+                        raise self._delete_may_have_landed(exc) from exc
         except TimedOut:
             self.close()
             raise FilesFailed(f"delete_probe_own of {canon} passed its {cap_s:g} s cap", Reason.DEADLINE) from None
         except _TRANSPORT as exc:
-            raise self._transport_failed("delete_probe_own", exc) from exc
+            if unlink_started:
+                raise self._delete_may_have_landed(exc) from exc
+            raise self._transport_failed("delete_probe_own", exc) from exc  # the connect failed: nothing but ``?`` was sent
         if route == "stock":
             self._probe_fence(canon, "removed")
         return True
