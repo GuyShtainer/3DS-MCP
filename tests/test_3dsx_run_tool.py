@@ -232,3 +232,82 @@ async def test_the_default_link_shot_on_a_closed_port_fails_closed(tmp_path):
     target = SimpleNamespace(host="127.0.0.1", port=closed, key=b"\0" * 32)
     probe = ScreenMenuProbe(SimpleNamespace(), lambda: tmp_path / "t", link_target=lambda: target)
     assert await probe.state(SimpleNamespace()) == "other"
+
+
+def ledger_lines(tmp_path_unused=None) -> list[dict]:
+    """The kit ledger's lines under the isolated state folder (empty when there is none)."""
+    import json
+
+    from threeds_mcp.config import state_dir
+
+    path = state_dir() / "kits.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+async def test_k4l_an_ok_send_leaves_an_ok_line_with_the_hash_of_the_sent_bytes(tmp_path):
+    import hashlib
+
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    fake.thread.join(5)
+    (line,) = ledger_lines()
+    assert result.cls is ResultClass.OK and line["state"] == "ok" and line["name"] == "mcp-k4atestb.3dsx"
+    assert line["sha256"] == hashlib.sha256(fake.file).hexdigest() and line["size"] == len(fake.file)
+
+
+async def test_k4l_a_lost_send_leaves_a_sent_line_not_ok(tmp_path):
+    fake = FakeNetloader(cut_after="name")
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.FAILED
+    assert [(l["name"], l["state"]) for l in ledger_lines()] == [("mcp-k4atestb.3dsx", "sent")]
+
+
+async def test_k4l_a_refused_send_leaves_a_sent_line_and_a_resend_keeps_one_line(tmp_path):
+    bad = FakeNetloader(answer=-1)
+    spec, session, binary, _ = rig(tmp_path, port=bad.port)
+    await spec.fn(session, str(binary), route="3dslink")
+    assert [l["state"] for l in ledger_lines()] == ["sent"]
+    good = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=good.port)
+    await spec.fn(session, str(binary), route="3dslink")
+    good.thread.join(5)
+    assert [l["state"] for l in ledger_lines()] == ["ok"]
+
+
+async def test_k4l_the_line_is_written_before_the_first_socket(tmp_path):
+    seen: list[list[dict]] = []
+
+    class Spy(FakeNetloader):
+        def _read(self, conn, n):  # the first read happens after the Mac connected: the first socket
+            if not seen:
+                seen.append(ledger_lines())
+            return super()._read(conn, n)
+
+    fake = Spy()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    await spec.fn(session, str(binary), route="3dslink")
+    fake.thread.join(5)
+    assert seen and [l["state"] for l in seen[0]] == ["sent"]
+
+
+async def test_k4l_a_refused_call_writes_no_ledger_line(tmp_path):
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, probe=Probe("other"), port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    assert result.cls is ResultClass.REFUSED and ledger_lines() == [] and untouched(fake)
+
+
+async def test_k4l_an_unwritable_ledger_never_blocks_the_send_and_says_so(tmp_path, monkeypatch):
+    from threeds_mcp.install import kitledger
+
+    def boom(self, *a, **k):
+        raise OSError("disk")
+
+    monkeypatch.setattr(kitledger.KitLedger, "record_sent", boom)
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), route="3dslink")
+    fake.thread.join(5)
+    assert result.cls is ResultClass.OK and "ledger" in result.data

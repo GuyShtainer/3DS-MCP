@@ -11,6 +11,7 @@ claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -22,6 +23,7 @@ from threeds_mcp.files.grants import GrantLog
 from threeds_mcp.input._rules import check_script, configured_combo, forbidden_combos, hold_cap_ms
 from threeds_mcp.input.tools import press_steps
 from threeds_mcp.install import scan
+from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
 from threeds_mcp.install import threedslink as tl
 from threeds_mcp.screens.image import ImageError, decode_png
 from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, TemplateError, TemplateStore, matches
@@ -200,6 +202,12 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return refused(Reason.CONTEXT_UNKNOWN, "the Homebrew Menu's network loader is not on screen")
         sent_name = kit_name(vetted.record.build_id)  # never the user's own file name: a same-named file on the SD card stays
         lines: list[str] = []
+        ledger = KitLedger(state_dir() / FILE_NAME)
+        ledger_note = ""
+        try:  # the record goes down before the first socket (K4-L); a ledger that cannot be written never blocks a send
+            ledger.record_sent(sent_name, vetted.data, vetted.record.build_id, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        except OSError as exc:
+            ledger_note = f"the kit ledger could not be written ({exc.__class__.__name__}); nothing on the console is tidied"
 
         def send() -> tl.SendResult:
             return tl.send_file(host, sent_name, vetted.data, arguments, port=port, stdio=stdio, stdio_port=stdio_port, sink=lines.append,
@@ -218,9 +226,16 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return failed(Reason.LINK_LOST, f"{exc}{tail}")
         except tl.SendUnsettled as exc:
             raise Unknown(Reason.LINK_UNSETTLED, str(exc)) from exc  # the gate latches it and keeps this reason and text
+        if not ledger_note:
+            try:
+                ledger.mark_ok(sent_name)
+            except OSError as exc:
+                ledger_note = f"the kit ledger could not be marked ({exc.__class__.__name__})"
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
                                 "hits": [h.text() for h in vetted.hits],
                                 "sd_path": f"sdmc:/3ds/{sent_name}"}
+        if ledger_note:
+            data["ledger"] = ledger_note
         if stdio:
             data["stdout"] = sent.stdio[:FIRST_LINES]
         return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)

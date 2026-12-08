@@ -271,7 +271,8 @@ def build_probe_tools(
     async def n3ds_probe_record(session: GateSession, app: str, frames: int) -> ToolResult:
         """Record the app's input (keys, touch, circle pad as the app read them, after any override) for frames frames (1 up to
         the app's recording buffer, 3600 by default; a larger request is answered range) from its next scan; the app writes the recording, in the script format with
-        magic MCPT, to the file this returns once it is done. A second record while one is pending answers busy.
+        magic MCPT, to the file rec-<session>-<seq>.bin in its probe folder once it is done; the file this returns names it. It stays
+        on the card (no tool reads or deletes it yet). A second record while one is pending answers busy.
         The run is tagged "inputs overridden"."""
         pre_record({"app": app, "frames": frames})
         try:
