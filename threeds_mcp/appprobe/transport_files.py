@@ -49,6 +49,7 @@ U32 = 1 << 32
 PRE_MARKER_SLACK_S = 2.0  # the gate's remaining time must cover the verdict from the marker's send plus this
 TIDY_CAP_S = 5.0  # the most one tidy delete may take (the files layer caps it again, SDL-A2)
 TIDY_MAX_PER_CALL = 2  # deletes one answer may start
+TIDY_MAX_ATTEMPTS = 3  # failed attempts after which a carried scr- is given up (a transcript line says so)
 
 
 class Timebase(Protocol):
@@ -228,6 +229,7 @@ class FilesTransport:
         self._seq = 0
         self.packets_marked = 0  # how many markers had their open packet sent (tests)
         self.note: Callable[[dict[str, Any]], None] | None = None  # the transcript line writer for a tidy's failure note (the service sets it)
+        self._tidy_failures: dict[tuple[str, int, int], int] = {}  # failed delete attempts per carried key (dropped after TIDY_MAX_ATTEMPTS)
         self._carried: dict[tuple[str, int, int], None] = {}  # (folder, session, seq) of the scr- files this process carried to a verdict, oldest first
         self.writes = 0  # request and marker files this transport got onto the card, ever; a call that saw it grow has WRITTEN (review M1)
 
@@ -241,6 +243,8 @@ class FilesTransport:
         """A new session (after PROBE_NAME_TAKEN); the next call must send a hello first."""
         self._session = secrets.randbelow(0xFFFFFFFF) + 1
         self._seq = 0
+        self._carried.clear()  # the old session's scr- files are never tidied (the fence names the current session only): do not keep them (A4-8)
+        self._tidy_failures.clear()
         return self._session
 
     def now_ms(self) -> float:
@@ -386,10 +390,17 @@ class FilesTransport:
                 self._tidy_note({"event": "probe_tidy", "path": path, "phase": "failed", "error": f"{type(exc).__name__}: {exc}"})
                 del self._carried[key]
                 if isinstance(exc, FilesFailed):
-                    self._carried[key] = None  # a failure to settle is asked again later, at the back of the line
-                continue
+                    tries = self._tidy_failures.get(key, 0) + 1
+                    if tries < TIDY_MAX_ATTEMPTS:
+                        self._tidy_failures[key] = tries
+                        self._carried[key] = None  # a failure to settle is asked again later, at the back of the line
+                    else:
+                        self._tidy_failures.pop(key, None)
+                        self._tidy_note({"event": "probe_tidy", "path": path, "phase": "given_up", "attempts": tries})
+                break  # one failure ends this call's tidy: the link may be lost, and a second delete must not start on it (A4-1)
             if gone:
                 del self._carried[key]
+                self._tidy_failures.pop(key, None)
 
     def _tidy_note(self, entry: dict[str, Any]) -> None:
         """The failure note of a tidy: best effort, a transcript that cannot be written is logged and nothing else."""
