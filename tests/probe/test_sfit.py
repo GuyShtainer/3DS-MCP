@@ -1,0 +1,461 @@
+"""probe/scripts/sfit.py (S-FIT rows A-D and the judges, item mcp-337) against a stub link: no console, no sockets, a fake clock."""
+
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from probe.scripts import sfit
+from threeds_mcp.link import client as link_client
+from threeds_mcp.link import frames, timing
+from threeds_mcp.screens.image import Pixels
+
+SHA_A, SHA_B = "a" * 64, "b" * 64
+BASE_TICKS = {"copy": 100_000, "convert": 200_000, "hash": 50_000, "encode_jpeg": 400_000, "encode_lossless": 800_000}
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def sets_dir(tmp_path: Path, **labels: str) -> Path:
+    folder = tmp_path / "sets"
+    for label, sha in labels.items():
+        (folder / label.replace("_", "-")).mkdir(parents=True, exist_ok=True)
+        (folder / label.replace("_", "-") / "MANIFEST-x.json").write_text(json.dumps({"sha256": sha}))
+    return folder
+
+
+class World:
+    """The console as the runner sees it: tick values per phase, the last SHOT's encode ticks, a ring, drops and a clock."""
+
+    def __init__(self, scale: dict[str, float] | None = None) -> None:
+        self.scale = scale or {}
+        self.t = 0.0
+        self.caps = link_client.CAP_APP_LAUNCH | link_client.CAP_RAW_SHOT
+        self.restart_caps: list[int] = []
+        self.ring: list[tuple[int, int, int, int, int, int, int]] = []
+        self.last_encode = 0
+        self.log: list[tuple] = []
+        self.drop_reads: set[int] = set()
+        self.status_reads = 0
+        self.running_title: int | None = 0
+        self.unread = False
+        self.moving = False
+        self.shot_count = 0
+        self.gap_s = 0.02
+        self.build = 5000
+
+    def ticks(self, phase: str, i: int) -> int:
+        return int(BASE_TICKS[phase] * self.scale.get(phase, 1.0) * (1 + 0.001 * (i % 7)))
+
+    def record(self) -> bytes:
+        head = bytes([1, 0, 0, 3]) + struct.pack("<I", 9) + struct.pack("<6I", 0, 1, 2, self.last_encode, 4, 5)
+        head += struct.pack("<6I", 0, 0, 0, 0, 0, 0) + struct.pack("<ii", 0, 0) + struct.pack("<I", 0)
+        ring = b"".join(struct.pack("<7I", *e) for e in self.ring)
+        return head + struct.pack("<HH", len(self.ring), 0) + ring
+
+
+class FakeLink:
+    def __init__(self, world: World, role: int) -> None:
+        self.w, self.role = world, role
+        self.hello = frames.HelloR(3, world.build, 13, 4, b"", 1, world.caps, b"")
+
+    def __enter__(self) -> FakeLink:
+        return self
+
+    def __exit__(self, *_a: object) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def selftest_small(self, selector: int, argument: int, *, read_data: bool = False, **_k: object) -> link_client.SelftestReply:
+        self.w.log.append(("selftest", selector, argument))
+        if selector == frames.SELFTEST_BURST:
+            self.w.ring = [(i, 1000, self.w.ticks("copy", i), self.w.ticks("convert", i), 0, self.w.ticks("hash", i), 7)
+                           for i in range(argument >> 8)]
+            return link_client.SelftestReply(b"", b"", True, 0.0)
+        return link_client.SelftestReply(b"", self.w.record(), True, 0.0)
+
+    def shot(self, wanted: int, *, fmt: int = 0, **_k: object) -> link_client.ShotResult:
+        self.w.log.append(("shot", wanted, fmt))
+        self.w.shot_count += 1
+        phase = {1: "encode_jpeg", 2: "encode_lossless"}.get(fmt)
+        if phase:
+            self.w.last_encode = self.w.ticks(phase, self.w.shot_count)
+        name = "top" if wanted & 1 else "bottom"
+        fill = (self.w.shot_count % 200) if self.w.moving else 7 + fmt
+        head = frames.ImageHeader(0, 1, 240, 400, 720, 0, 288000 + fmt, 5)
+        return link_client.ShotResult({name: Pixels(4, 2, bytes([fill]) * 24)}, {name: head}, True, False, 288000 + fmt)
+
+    def status_info(self) -> frames.Status:
+        self.w.status_reads += 1
+        if self.w.status_reads in self.w.drop_reads:
+            raise link_client.LinkLost("gone")
+        carried = frozenset({"running_title"})
+        return frames.Status(*range(19), running_title=self.w.running_title, carried=carried,
+                             unread=carried if self.w.unread else frozenset())
+
+    def stream_start(self, _request: bytes, _flags: int = 0) -> None:
+        self.w.log.append(("stream_start",))
+
+    def read_stream_frame(self, _silence_s: float) -> object:
+        self.w.t += self.w.gap_s
+        return SimpleNamespace()
+
+    def stream_stop(self, _silence_s: float = 5.0) -> None:
+        return None
+
+
+def make_env(world: World, *, answers: list[str] | None = None, **settings: object) -> tuple[sfit.Env, list[str]]:
+    said: list[str] = []
+
+    def ask(text: str) -> str:
+        if "Link restart" in said[-1] and world.restart_caps:
+            world.caps = world.restart_caps.pop(0)
+        return answers.pop(0) if answers else ""
+
+    def sleep(seconds: float) -> None:
+        world.t += seconds
+
+    return sfit.Env(lambda role: FakeLink(world, role), ask, said.append, lambda: world.t, sleep, dict(settings)), said
+
+
+def run(tmp_path: Path, row: str, label: str, world: World, *more: str, sets: Path | None = None, **settings: object):
+    env, said = make_env(world, **settings)
+    folder = tmp_path / "run"
+    manifest = sets or sets_dir(tmp_path, **{label.replace("-", "_"): SHA_A})
+    code = sfit.main([row, label, "--run-dir", str(folder), "--manifest-dir", str(manifest), *more], env)
+    return code, folder, said
+
+
+def stored(folder: Path, name: str) -> dict:
+    return json.loads((folder / f"{name}.json").read_text())
+
+
+# ---- the statistics ----------------------------------------------------------------------------------------------------
+def test_percentile_interpolates_and_refuses_empty():
+    assert sfit.percentile([1, 2, 3, 4, 5], 50) == 3
+    assert sfit.percentile([10, 20], 50) == 15 and sfit.percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90) == pytest.approx(9.1)
+    with pytest.raises(ValueError):
+        sfit.percentile([], 50)
+
+
+# ---- row A -------------------------------------------------------------------------------------------------------------
+def test_row_a_takes_copy_convert_hash_from_bursts_and_encode_from_shots(tmp_path):
+    world = World()
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=3, bursts=2)
+    assert code == 0
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert data["outcome"] == "completed" and data["build"] == 5000 and data["image_sha256"] == SHA_A
+    s = data["samples"]
+    assert len(s["copy:top"]) == 128 and len(s["hash:bottom"]) == 128            # 2 bursts of 64 per screen
+    assert len(s["encode_jpeg:top"]) == 3 and len(s["encode_lossless:bottom"]) == 3   # N shots per format and screen
+    assert min(s["encode_jpeg:top"]) >= 400_000 and min(s["encode_lossless:top"]) >= 800_000   # from the SELFTEST 6 record, not a burst
+    bursts = [e for e in world.log if e[:2] == ("selftest", frames.SELFTEST_BURST)]
+    assert [b[2] for b in bursts] == [frames.pack_burst_arg(0, False, 64)] * 2 + [frames.pack_burst_arg(1, False, 64)] * 2
+    assert {e[2] for e in world.log if e[0] == "shot"} == {1, 2}                  # JPEG (fmt 1) and lossless (fmt 2) SHOTs
+    reads_after_shot = [i for i, e in enumerate(world.log) if e[0] == "shot"]
+    assert all(world.log[i + 1][:2] == ("selftest", frames.SELFTEST_TIMING) for i in reads_after_shot)   # one SELFTEST 6 per SHOT
+
+
+def test_row_a_drops_torn_burst_entries_and_counts_them(tmp_path):
+    world = World()
+    real = FakeLink.selftest_small
+
+    def torn(self, selector, argument, **kw):
+        reply = real(self, selector, argument, **kw)
+        if selector == frames.SELFTEST_BURST:
+            self.w.ring[0] = (self.w.ring[0][0] | timing.TORN, *self.w.ring[0][1:])
+        return reply
+
+    FakeLink.selftest_small = torn
+    try:
+        code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=1, bursts=1)
+    finally:
+        FakeLink.selftest_small = real
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert code == 0 and data["notes"]["torn_dropped"] == 2 and len(data["samples"]["copy:top"]) == 63
+
+
+def test_row_a_with_no_encode_ticks_is_a_failure_not_a_pass(tmp_path):
+    world = World(scale={"encode_jpeg": 0.0})
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=2, bursts=1)
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert code == 0 and data["pass"] is False and "INCOMPLETE" in data["pass_line"] and data["notes"]["shot_failures"] == 4
+
+
+# ---- the judges: A -----------------------------------------------------------------------------------------------------
+def a_files(tmp_path: Path, **fit_scale: float):
+    """Base, FIT and base again, each stored as its own run file in one folder."""
+    folder = tmp_path / "run"
+    manifest = sets_dir(tmp_path, base=SHA_A, fit=SHA_B)
+    for label, scale, extra in (("base", {}, ()), ("fit", fit_scale, ()), ("base", {}, ())):
+        env, _ = make_env(World(scale=scale), shots=8, bursts=1)
+        assert sfit.main(["A", label, "--run-dir", str(folder), "--manifest-dir", str(manifest), *extra], env) == 0
+    return folder, ("sfit_a_base", "sfit_a_fit", "sfit_a_base_try1")
+
+
+def judge(folder: Path, row: str, *stems: str) -> dict:
+    said: list[str] = []
+    assert sfit.main([row, *stems, "--run-dir", str(folder)], sfit.Env(lambda r: None, say=said.append)) == 0
+    return stored(folder, sorted(p.stem for p in folder.glob(f"sfit_{row.lower().replace('-', '_')}_judge*.json"))[-1])
+
+
+def test_a_judge_passes_when_fit_is_the_same(tmp_path):
+    folder, stems = a_files(tmp_path)
+    result = judge(folder, "A-judge", *stems)
+    assert result["verdict"] == "PASS" and result["pass"] is True
+
+
+def test_a_judge_fails_encode_and_names_the_phase_and_its_rung(tmp_path):
+    folder, stems = a_files(tmp_path, encode_jpeg=1.03)
+    result = judge(folder, "A-judge", *stems)
+    assert result["verdict"] == "FAIL" and result["pass"] is False
+    assert "encode_jpeg:top" in result["pass_line"] and "encode_jpeg -> VMJ" in result["pass_line"]
+    assert "hash" not in result["pass_line"] and "encode_lossless" not in result["pass_line"]
+
+
+@pytest.mark.parametrize(("phase", "rung"), [("hash", "VMH or VMJH"), ("convert", "VMP"), ("encode_lossless", "VMP"), ("copy", "VMP")])
+def test_a_judge_maps_each_failing_phase_to_its_rung(tmp_path, phase, rung):
+    folder, stems = a_files(tmp_path, **{phase: 1.03})
+    result = judge(folder, "A-judge", *stems)
+    assert result["verdict"] == "FAIL" and f"{phase} -> {rung}" in result["pass_line"]
+
+
+def test_a_judge_just_under_the_limits_passes_and_just_over_the_median_limit_fails(tmp_path):
+    folder, stems = a_files(tmp_path, convert=1.005)
+    assert judge(folder, "A-judge", *stems)["verdict"] == "PASS"
+    folder2, stems2 = a_files(tmp_path / "two", convert=1.015)
+    assert judge(folder2, "A-judge", *stems2)["verdict"] == "FAIL"
+
+
+def test_a_judge_is_inconclusive_when_the_base_runs_disagree(tmp_path):
+    folder = tmp_path / "run"
+    manifest = sets_dir(tmp_path, base=SHA_A, fit=SHA_B)
+    for label, scale in (("base", {}), ("fit", {}), ("base", {"hash": 1.02})):
+        env, _ = make_env(World(scale=scale), shots=4, bursts=1)
+        assert sfit.main(["A", label, "--run-dir", str(folder), "--manifest-dir", str(manifest)], env) == 0
+    result = judge(folder, "A-judge", "sfit_a_base", "sfit_a_fit", "sfit_a_base_try1")
+    assert result["verdict"] == "INCONCLUSIVE" and result["pass"] is None and "hash" in result["pass_line"]
+
+
+def test_a_judge_p90_limit_is_its_own_rule(tmp_path):
+    """A FIT whose median is the same but whose slowest 20 % are 3 % slower fails on p90 alone."""
+    folder, stems = a_files(tmp_path)
+    fit = stored(folder, "sfit_a_fit")
+    key = "convert:top"
+    values = sorted(fit["samples"][key])
+    cut = int(len(values) * 0.8)
+    fit["samples"][key] = values[:cut] + [int(v * 1.03) for v in values[cut:]]
+    (folder / "sfit_a_fit.json").write_text(json.dumps(fit))
+    result = judge(folder, "A-judge", *stems)
+    assert result["verdict"] == "FAIL" and result["phases"][key]["fit"]["p90"] > result["phases"][key]["base_pooled"]["p90"] * 1.02
+    assert result["phases"][key]["fit"]["median"] <= result["phases"][key]["base_pooled"]["median"] * 1.01
+
+
+def test_a_judge_refuses_a_run_that_did_not_complete(tmp_path):
+    folder, stems = a_files(tmp_path)
+    data = stored(folder, "sfit_a_fit")
+    data["outcome"] = "stopped: the user said stop"
+    (folder / "sfit_a_fit.json").write_text(json.dumps(data))
+    assert sfit.main(["A-judge", *stems, "--run-dir", str(folder)], sfit.Env(lambda r: None, say=lambda _t: None)) == 1
+
+
+# ---- row B and its judge ----------------------------------------------------------------------------------------------
+def b_run(tmp_path: Path, label: str, sha: str, folder: Path, **world_args: object) -> int:
+    world = World()
+    for key, value in world_args.items():
+        setattr(world, key, value)
+    env, _ = make_env(world)
+    return sfit.main(["B", label, "--run-dir", str(folder), "--manifest-dir", str(sets_dir(tmp_path / label, **{label: sha}))], env)
+
+
+def test_b_judge_passes_on_identical_outputs(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "base", SHA_A, folder) == 0 and b_run(tmp_path, "fit", SHA_B, folder) == 0
+    result = judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")
+    assert result["verdict"] == "PASS" and "4 outputs" in result["pass_line"]
+
+
+def test_b_judge_fails_on_one_changed_hash(tmp_path):
+    folder = tmp_path / "run"
+    b_run(tmp_path, "base", SHA_A, folder)
+    b_run(tmp_path, "fit", SHA_B, folder)
+    data = stored(folder, "sfit_b_fit")
+    data["frames"]["lossless:top"]["pixels_sha256"] = "0" * 64
+    (folder / "sfit_b_fit.json").write_text(json.dumps(data))
+    result = judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")
+    assert result["verdict"] == "FAIL" and result["mismatch"] == ["lossless:top"] and "blocker" in result["pass_line"]
+
+
+def test_b_judge_fails_on_one_changed_wire_length(tmp_path):
+    folder = tmp_path / "run"
+    b_run(tmp_path, "base", SHA_A, folder)
+    b_run(tmp_path, "fit", SHA_B, folder)
+    data = stored(folder, "sfit_b_fit")
+    data["frames"]["jpeg:bottom"]["wire_bytes"] += 1
+    (folder / "sfit_b_fit.json").write_text(json.dumps(data))
+    assert judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")["mismatch"] == ["jpeg:bottom"]
+
+
+def test_b_run_on_a_moving_screen_is_no_evidence(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "base", SHA_A, folder, moving=True) == 0
+    data = stored(folder, "sfit_b_base")
+    assert data["pass"] is False and "not still" in data["pass_line"]
+    b_run(tmp_path, "fit", SHA_B, folder)
+    assert judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")["verdict"] == "INCONCLUSIVE"
+
+
+# ---- row C and its judge ----------------------------------------------------------------------------------------------
+def c_data(rt50: float, rt95: float, fps: float, g50: float, g95: float) -> dict:
+    return {"outcome": "completed", "round_trip_ms": {"p50": rt50, "p95": rt95}, "stream": {"fps": fps, "gap_ms_p50": g50, "gap_ms_p95": g95}}
+
+
+def c_judge(tmp_path: Path, base, fit, base2) -> dict:
+    folder = tmp_path / "run"
+    folder.mkdir(parents=True)
+    for name, data in (("sfit_c_base", base), ("sfit_c_fit", fit), ("sfit_c_base_try1", base2)):
+        (folder / f"{name}.json").write_text(json.dumps(data))
+    return judge(folder, "C-judge", "sfit_c_base", "sfit_c_fit", "sfit_c_base_try1")
+
+
+def test_row_c_measures_round_trips_and_the_stream(tmp_path):
+    world = World()
+    world.gap_s = 0.04
+    code, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=5, stream_s=2.0)
+    data = stored(folder, "sfit_c_release-fit1")
+    assert code == 0 and data["round_trip_ms"]["n"] == 5 and data["stream"]["fps"] == pytest.approx(25.0)
+    assert data["stream"]["gap_ms_p50"] == pytest.approx(40.0) and ("stream_start",) in world.log
+
+
+def test_c_judge_passes_inside_the_base_spread(tmp_path):
+    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(104, 125, 19.5, 52, 64), c_data(106, 128, 19, 53, 66))
+    assert result["verdict"] == "PASS"
+
+
+def test_c_judge_fails_slower_round_trip_and_lower_fps(tmp_path):
+    result = c_judge(tmp_path / "a", c_data(100, 120, 20, 50, 60), c_data(110, 121, 20, 50, 60), c_data(102, 122, 20, 50, 60))
+    assert result["verdict"] == "FAIL" and "round_trip_ms.p50" in result["pass_line"] and "round_trip_ms.p95" not in result["pass_line"]
+    result = c_judge(tmp_path / "b", c_data(100, 120, 20, 50, 60), c_data(100, 120, 17, 50, 60), c_data(100, 120, 19, 50, 60))
+    assert result["verdict"] == "FAIL" and "stream.fps" in result["pass_line"]
+
+
+def test_c_judge_better_than_both_bases_is_not_a_fail(tmp_path):
+    assert c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(90, 100, 25, 40, 50), c_data(102, 122, 21, 52, 62))["verdict"] == "PASS"
+
+
+# ---- row D -------------------------------------------------------------------------------------------------------------
+def d_run(tmp_path: Path, world: World, **more: object):
+    return run(tmp_path, "D", "release-fit1", world, minutes=0.5, poll_s=10.0, **more)
+
+
+def test_d_passes_when_idle_sane_and_bit_15_holds_after_both_restarts(tmp_path):
+    world = World()
+    world.restart_caps = [world.caps, world.caps]
+    code, folder, said = d_run(tmp_path, world)
+    data = stored(folder, "sfit_d_release-fit1")
+    assert code == 0 and data["pass"] is True and data["soak"]["reads"] == 3 and len(data["restarts"]) == 2
+    assert all(r["bit15"] and r["sane"] for r in data["restarts"]) and sum("Link restart" in s for s in said) == 2
+
+
+def test_d_detects_a_link_drop(tmp_path):
+    world = World()
+    world.drop_reads = {2}
+    code, folder, _ = d_run(tmp_path, world)
+    data = stored(folder, "sfit_d_release-fit1")
+    assert data["pass"] is False and len(data["soak"]["drops"]) == 1 and "link dropped" in data["pass_line"]
+
+
+def test_d_fails_when_bit_15_is_missing_after_a_restart(tmp_path):
+    world = World()
+    world.restart_caps = [world.caps, link_client.CAP_RAW_SHOT]
+    _, folder, _ = d_run(tmp_path, world)
+    data = stored(folder, "sfit_d_release-fit1")
+    assert data["pass"] is False and [r["bit15"] for r in data["restarts"]] == [True, False] and "bit 15 missing after a restart" in data["pass_line"]
+
+
+def test_d_fails_when_byte_94_is_not_sane_and_never_stores_a_title(tmp_path):
+    world = World()
+    world.running_title = 0x0004000000ABCDEF
+    _, folder, _ = d_run(tmp_path, world)
+    text = (folder / "sfit_d_release-fit1.json").read_text()
+    assert json.loads(text)["pass"] is False and "byte 94 not sane" in json.loads(text)["pass_line"]
+    assert "ABCDEF" not in text.upper() and str(0x0004000000ABCDEF) not in text
+
+
+def test_status_sane_pins_each_clause():
+    carried = frozenset({"running_title"})
+    ok = frames.Status(*range(19), running_title=0, carried=carried)
+    assert sfit.status_sane(ok)
+    assert not sfit.status_sane(frames.Status(*range(19), running_title=0, carried=carried, unread=carried))      # the "not read" all ones
+    assert not sfit.status_sane(frames.Status(*range(19), running_title=0, carried=carried, anomalies=("running_title",)))
+    assert not sfit.status_sane(frames.Status(*range(19), running_title=None))                                      # field not carried
+    assert not sfit.status_sane(frames.Status(*range(19), running_title=12, carried=carried))                       # a title is open
+
+
+# ---- run files, tries, labels, stop ---------------------------------------------------------------------------------------
+def test_a_run_file_is_never_overwritten_and_try_numbers_advance(tmp_path):
+    folder = tmp_path / "run"
+    for _ in range(2):
+        assert b_run(tmp_path, "base", SHA_A, folder) == 0
+    assert b_run(tmp_path, "base", SHA_A, folder) == 0
+    names = sorted(p.name for p in folder.glob("sfit_b_*.json"))
+    assert names == ["sfit_b_base.json", "sfit_b_base_try1.json", "sfit_b_base_try2.json"]
+    env, _ = make_env(World())
+    sfit.main(["B", "base", "--try", "1", "--run-dir", str(folder), "--manifest-dir", str(sets_dir(tmp_path / "x", base=SHA_A))], env)
+    assert (folder / "sfit_b_base_try3.json").exists()
+
+
+def test_a_label_with_another_sha_is_refused(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "h1b-fit1", SHA_A, folder) == 0
+    code = b_run(tmp_path / "other", "h1b-fit1", SHA_B, folder)
+    data = stored(folder, "sfit_b_h1b-fit1_try1")
+    assert code == 1 and data["outcome"].startswith("stopped: label h1b-fit1 was recorded with another image") and "frames" not in data
+
+
+def test_a_label_with_another_build_number_is_refused(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "h1b-fit1", SHA_A, folder) == 0
+    assert b_run(tmp_path / "o", "h1b-fit1", SHA_A, folder, build=5001) == 1
+
+
+def test_two_labels_with_the_same_sha_mean_no_swap_happened(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "h1b-prefit", SHA_A, folder) == 0
+    assert b_run(tmp_path / "o", "h1b-fit1", SHA_A, folder) == 1
+    assert "swap did not happen" in stored(folder, "sfit_b_h1b-fit1")["outcome"]
+
+
+def test_no_manifest_means_no_run(tmp_path):
+    env, _ = make_env(World())
+    assert sfit.main(["B", "base", "--run-dir", str(tmp_path / "run")], env) == 1
+    assert "no --manifest-dir" in stored(tmp_path / "run", "sfit_b_base")["outcome"]
+
+
+def test_stop_at_the_first_prompt_ends_the_row_before_anything_is_sent(tmp_path):
+    world = World()
+    env, _ = make_env(world, answers=["stop"])
+    code = sfit.main(["A", "base", "--run-dir", str(tmp_path / "run"), "--manifest-dir", str(sets_dir(tmp_path, base=SHA_A))], env)
+    assert code == 1 and stored(tmp_path / "run", "sfit_a_base")["outcome"] == "stopped: the user said stop"
+    assert [e for e in world.log if e[0] in ("shot", "selftest")] == []
+
+
+def test_a_bad_label_is_refused(tmp_path):
+    env, said = make_env(World())
+    assert sfit.main(["A", "Bad Label", "--run-dir", str(tmp_path / "run")], env) == 1 and "image label" in said[-1]
+
+
+# ---- the shell wrapper ------------------------------------------------------------------------------------------------
+def test_the_shell_wrapper_fills_the_long_command_and_refuses_bad_input(tmp_path):
+    env = {"PATH": "/usr/bin:/bin", "SFIT_RUN": str(tmp_path / "r"), "SFIT_SETS": str(tmp_path / "s"), "PY": "py", "HOME": str(tmp_path)}
+    good = subprocess.run(["sh", str(ROOT / "probe/scripts/sfit.sh"), "--dry-run", "A", "h1b-fit1", "2"], env=env, capture_output=True, text=True, check=False)
+    assert good.returncode == 0 and f"-m probe.scripts.sfit A h1b-fit1 --run-dir {tmp_path / 'r'} --manifest-dir {tmp_path / 's'} --try 2" in good.stdout
+    for bad in (["A", "BAD"], ["Z", "x"], ["A", "x", "y"], ["B-judge", "one"], ["A-judge", "a", "b"]):
+        done = subprocess.run(["sh", str(ROOT / "probe/scripts/sfit.sh"), "--dry-run", *bad], env=env, capture_output=True, text=True, check=False)
+        assert done.returncode == 2, bad

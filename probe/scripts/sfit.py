@@ -1,0 +1,500 @@
+"""S-FIT runner: rows A, B, C and the soak D of FIT-PLAN section 4 (item mcp-337), and the three judges.
+
+One row per run, one file per run in the run folder: ``sfit_<row>_<label>.json`` (``--try N`` writes ``..._try<N>.json``; a file is
+never overwritten, the next free try number is used).  Each file carries ``pass`` (True, False or None when only a judge can say) and the
+exact pass line, plus the installed build number from HELLO and the image's sha256 from the label's manifest.  ``stop`` at any prompt
+ends the row.  The image swap is the Mac's install step, not this script's: the script refuses a label whose sha256 or build number
+differs from the one it recorded earlier in the run folder, and refuses a second label that carries the same sha256 (a swap that did
+not happen).
+
+  A <label> [try]       copy, convert, hash from raw SELFTEST 9 bursts (a burst has no encode phase: ``bsend_capture`` stores 0);
+                        encode from JPEG (fmt 1) and lossless (fmt 2) SHOTs, each followed by one SELFTEST 6 read
+  B <label>             one paused frame, JPEG and lossless, both screens: SHA-256 of the decoded pixels and the wire bytes
+  C <label> [try]       screenshot round trip N=50 and a 30 s stream at max_fps 0
+  D <label>             10 min linked and idle (STATUS every 10 s), then two link restarts with capability bit 15 checked after each
+  A-judge BASE FIT BASE2   B-judge BASE FIT   C-judge BASE FIT BASE2     (each argument is a run-file stem, e.g. sfit_a_h1b-prefit_try1)
+
+Usage: ``sh probe/scripts/sfit.sh A h1b-fit1``.  The link key comes from the server's config folder; this script never prints it.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import re
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+from probe import runenv
+from threeds_mcp.link import client as link_client
+from threeds_mcp.link import frames, timing
+
+ROOT = Path(__file__).resolve().parents[2]
+ROWS = ("A", "B", "C", "D")
+JUDGES = ("A-judge", "B-judge", "C-judge")
+LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+REGISTRY = "sfit_labels.json"
+SCREENS = {"top": 0, "bottom": 1}                  # the numbering of the image headers and of the burst argument
+SCREEN_BITS = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
+BURSTS_PER_SCREEN = 2
+BURST_FRAMES = 64
+SHOTS_PER_FORMAT = 32
+ROUND_TRIPS = 50
+STREAM_S = 30.0
+SOAK_MINUTES = 10.0
+POLL_S = 10.0
+RESTARTS = 2
+RECONNECT_TRIES = 12
+RECONNECT_STEP_S = 5.0
+STREAM_SILENCE_S = 5.0
+# Judge limits (FIT-PLAN section 4 row A): base runs agree within 1 % per phase; pass = FIT median <= base +1 %, p90 <= base +2 %.
+BASE_AGREE = 0.01
+MEDIAN_LIMIT = 0.01
+P90_LIMIT = 0.02
+# The phase that fails -> the ladder rung FIT-PLAN "Outcomes" names (encode -> VMJ, hash -> VMH or VMJH, convert/lossless/shot -> VMP).
+RUNG = {"encode_jpeg": "VMJ", "hash": "VMH or VMJH", "encode_lossless": "VMP", "convert": "VMP", "copy": "VMP"}
+BURST_PHASES = ("copy", "convert", "hash")
+ENCODE_PHASES = {"encode_jpeg": 1, "encode_lossless": 2}   # phase name -> SHOT format
+
+
+class StopRun(RuntimeError):
+    """The row ends: the user typed stop, a refusal fired, or the console stopped answering."""
+
+
+@dataclass
+class Env:
+    """Everything the runner touches outside itself; tests replace the pieces."""
+
+    connect: Callable[[int], link_client.LinkClient]            # role -> a connection usable as a context manager
+    ask: Callable[[str], str] = input
+    say: Callable[[str], None] = print
+    now: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    settings: dict = field(default_factory=dict)
+
+
+def shots_tool():
+    """tools/rosalina_shots.py as a module (imported, not copied: its ``one_shot`` and ``fetch_record`` are the screenshot path)."""
+    path = ROOT / "tools" / "rosalina_shots.py"
+    spec = importlib.util.spec_from_file_location("rosalina_shots_tool", path)
+    if spec is None or spec.loader is None:
+        raise StopRun(f"cannot load {path.name}")
+    module = sys.modules.get("rosalina_shots_tool")
+    if module is None:
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["rosalina_shots_tool"] = module
+        spec.loader.exec_module(module)
+    return module
+
+
+# ---- statistics --------------------------------------------------------------------------------------------------------
+def percentile(values: list[float], pct: float) -> float:
+    """Linear-interpolated percentile (0..100) of a non-empty list."""
+    if not values:
+        raise ValueError("no samples")
+    ordered = sorted(values)
+    pos = (len(ordered) - 1) * pct / 100.0
+    low = int(pos)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+
+
+def summary(values: list[float]) -> dict[str, float]:
+    """Median and p90 of the samples (the numbers row A judges)."""
+    return {"n": len(values), "median": percentile(values, 50), "p90": percentile(values, 90)}
+
+
+# ---- run files, labels, images ----------------------------------------------------------------------------------------
+def result_stem(folder: Path, row: str, label: str, try_n: int | None) -> str:
+    """``sfit_<row>_<label>``, or ``..._try<N>``: the next free name, an existing file is never overwritten."""
+    stem = f"sfit_{row.lower()}_{label}"
+    if try_n is None:
+        if not (folder / f"{stem}.json").exists():
+            return stem
+        try_n = 1
+    while (folder / f"{stem}_try{try_n}.json").exists():
+        try_n += 1
+    return f"{stem}_try{try_n}"
+
+
+def image_sha(manifest_dir: Path | None, label: str) -> str:
+    """The sha256 of the label's image from ``<manifest_dir>/<label>/MANIFEST-*.json``; a missing one stops the row (no guess)."""
+    if manifest_dir is None:
+        raise StopRun("no --manifest-dir: the image's sha256 cannot be named, so the label cannot be checked")
+    found = sorted((manifest_dir / label).glob("MANIFEST-*.json"))
+    if len(found) != 1:
+        raise StopRun(f"{len(found)} manifests for label {label} in the sets folder; exactly one is needed")
+    sha = json.loads(found[0].read_text()).get("sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise StopRun(f"the manifest of {label} holds no sha256")
+    return sha
+
+
+def check_label(folder: Path, label: str, sha: str, build: int) -> None:
+    """Refuse to mix: a label seen before keeps its sha256 and build number; another label may not carry the same sha256."""
+    path = folder / REGISTRY
+    book = json.loads(path.read_text()) if path.exists() else {}
+    known = book.get(label)
+    if known is not None and (known["sha256"] != sha or known["build"] != build):
+        raise StopRun(f"label {label} was recorded with another image (sha256 {known['sha256'][:12]}, build {known['build']}); "
+                      f"this one is sha256 {sha[:12]}, build {build}: the labels are mixed")
+    for other, entry in book.items():
+        if other != label and entry["sha256"] == sha:
+            raise StopRun(f"label {label} carries the same image (sha256 {sha[:12]}) as {other}: the swap did not happen")
+    book[label] = {"sha256": sha, "build": build}
+    runenv.write_json(path, book)
+
+
+def prompt(env: Env, text: str) -> None:
+    """Tell the person what to do and wait for Enter; ``stop`` ends the row."""
+    env.say(f"\n>>> {text}")
+    if env.ask("    [Enter when done, 'stop' to stop] ").strip().lower() in {"stop", "s"}:
+        raise StopRun("the user said stop")
+
+
+# ---- one link read ----------------------------------------------------------------------------------------------------
+def read_ring(env: Env) -> timing.TimingRecord:
+    """SELFTEST 6 on a control connection, decoded; a console without it (or a bad record) stops the row."""
+    try:
+        with env.connect(frames.ROLE_CONTROL) as lk:
+            reply = lk.selftest_small(frames.SELFTEST_TIMING, 0, read_data=True)
+        return timing.decode(reply.body)
+    except (link_client.LinkError, timing.TimingError) as exc:
+        raise StopRun(f"no timing record (SELFTEST 6): {type(exc).__name__}: {exc}") from exc
+
+
+def hello_of(env: Env) -> link_client.HelloR | None:
+    with env.connect(frames.ROLE_CONTROL) as lk:
+        return lk.hello
+
+
+def burst(env: Env, screen: int) -> list[timing.RingEntry]:
+    """One raw SELFTEST 9 burst on a bulk connection, then the ring: one entry per frame (encode is 0 by design)."""
+    try:
+        with env.connect(frames.ROLE_BULK) as lk:
+            lk.selftest_small(frames.SELFTEST_BURST, frames.pack_burst_arg(screen, False, BURST_FRAMES), read_data=True)
+    except link_client.LinkError as exc:
+        raise StopRun(f"burst failed: {type(exc).__name__}: {exc}") from exc
+    return list(read_ring(env).ring)
+
+
+# ---- rows --------------------------------------------------------------------------------------------------------------
+def row_a(env: Env, out: dict) -> None:
+    """Copy, convert, hash from bursts; encode from JPEG and lossless SHOTs (per screen); stores the per-phase ticks."""
+    shots = shots_tool()
+    n_shots = env.settings.get("shots", SHOTS_PER_FORMAT)
+    samples: dict[str, list[int]] = {f"{p}:{s}": [] for p in (*BURST_PHASES, *ENCODE_PHASES) for s in SCREENS}
+    reported: dict[str, list[int]] = {f"{p}:{s}": [] for p in ("send", "total") for s in SCREENS}
+    notes = {"torn_dropped": 0, "shot_failures": 0}
+    for name, screen in SCREENS.items():
+        for _ in range(env.settings.get("bursts", BURSTS_PER_SCREEN)):
+            for entry in burst(env, screen):
+                if entry.torn:
+                    notes["torn_dropped"] += 1
+                    continue
+                for phase, ticks in (("copy", entry.capture), ("convert", entry.convert), ("hash", entry.hash)):
+                    samples[f"{phase}:{name}"].append(ticks)
+                reported[f"send:{name}"].append(entry.send)
+        for phase, fmt in ENCODE_PHASES.items():
+            opts = shots.ShotOptions(fmt="jpeg" if fmt == 1 else "lossless", quality=3, scale=1)
+            for index in range(n_shots):
+                row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), index, SCREEN_BITS[name], None, None, opts)
+                record = None if row.error else read_ring(env)
+                if record is None or record.phase_ticks["encode"] == 0:
+                    notes["shot_failures"] += 1
+                    env.say(f"{phase} {name} shot {index}: {row.error or 'encode phase reads 0'}")
+                    continue
+                samples[f"{phase}:{name}"].append(record.phase_ticks["encode"])
+                reported[f"total:{name}"].append(record.total_ticks)
+    empty = [key for key, values in samples.items() if not values]
+    out["samples"], out["reported"], out["notes"] = samples, reported, notes
+    out["pass"] = None
+    out["pass_line"] = ("row A stored; judged by A-judge" if not empty else f"row A INCOMPLETE: no samples for {', '.join(empty)}")
+    if empty:
+        out["pass"] = False
+
+
+def row_b(env: Env, out: dict) -> None:
+    """One paused frame, JPEG and lossless, twice each: the two must agree (a still screen) before the run can serve as evidence."""
+    shots = shots_tool()
+    result: dict[str, dict] = {}
+    for fmt in ("jpeg", "lossless"):
+        for screens in ("top", "bottom"):
+            seen = []
+            for index in range(2):
+                row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), index, SCREEN_BITS[screens], None, None,
+                                     shots.ShotOptions(fmt=fmt, quality=3, scale=1))
+                if row.error:
+                    raise StopRun(f"{fmt} {screens} shot failed: {row.error}")
+                seen.append({"pixels_sha256": row.hashes[screens], "wire_bytes": row.total_bytes, "header_len": row.header_lens[screens]})
+            result[f"{fmt}:{screens}"] = {**seen[0], "still": seen[0] == seen[1]}
+    out["frames"] = result
+    still = all(v["still"] for v in result.values())
+    out["pass"] = None if still else False
+    out["pass_line"] = "row B stored; judged by B-judge" if still else "row B screen not still: two shots of one format differ, no evidence"
+
+
+def row_c(env: Env, out: dict) -> None:
+    """Screenshot round trip (raw, both screens) and a stream at max_fps 0."""
+    shots = shots_tool()
+    trips = []
+    for index in range(env.settings.get("round_trips", ROUND_TRIPS)):
+        row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), index, frames.SCREEN_TOP | frames.SCREEN_BOTTOM, None, None)
+        if row.error:
+            raise StopRun(f"round trip {index} failed: {row.error}")
+        trips.append(row.ms)
+    seconds = env.settings.get("stream_s", STREAM_S)
+    stamps: list[float] = []
+    with env.connect(frames.ROLE_STREAM) as lk:
+        lk.stream_start(frames.encode_stream_request(3, 3, 1, 0))
+        began = env.now()
+        try:
+            while env.now() - began < seconds:
+                lk.read_stream_frame(STREAM_SILENCE_S)
+                stamps.append(env.now())
+        except link_client.LinkError as exc:
+            raise StopRun(f"stream ended early: {type(exc).__name__}: {exc}") from exc
+        lk.stream_stop()
+    if len(stamps) < 3:
+        raise StopRun(f"the stream gave {len(stamps)} frames in {seconds:.0f} s")
+    gaps = [(b - a) * 1000.0 for a, b in zip(stamps, stamps[1:], strict=False)]
+    out["round_trip_ms"] = {"n": len(trips), "p50": percentile(trips, 50), "p95": percentile(trips, 95)}
+    out["stream"] = {"frames": len(stamps), "seconds": stamps[-1] - stamps[0], "fps": (len(stamps) - 1) / (stamps[-1] - stamps[0]),
+                     "gap_ms_p50": percentile(gaps, 50), "gap_ms_p95": percentile(gaps, 95)}
+    out["pass"] = None
+    out["pass_line"] = "row C stored; judged by C-judge"
+
+
+def status_sane(status: frames.Status) -> bool:
+    """STATUS byte 94 (the running title) is sane while idle at HOME: carried, read and zero.  ``cmd_title_poll`` (rosalina-mcp/src/core/cmd.c,
+    LF-2B F1) stores all ones when the PM read fails and ``cmd_init`` starts at all ones (cmd.c:40), so a "not read" value, an out-of-range
+    value (``anomalies``) or any title other than 0 means the idle state is not what the soak assumes (R0's pass line: the title reads 0)."""
+    return ("running_title" in status.carried and "running_title" not in status.unread and "running_title" not in status.anomalies
+            and status.running_title == 0)
+
+
+def status_note(status: frames.Status) -> dict:
+    """What a STATUS read records of byte 94: never the value itself, only its class."""
+    return {"sane": status_sane(status), "unread": "running_title" in status.unread, "anomaly": "running_title" in status.anomalies,
+            "carried": "running_title" in status.carried, "idle_zero": status.running_title == 0}
+
+
+def reconnect(env: Env) -> link_client.LinkClient:
+    """After a link restart: open a control connection, retrying for about a minute."""
+    last: Exception | None = None
+    for _ in range(RECONNECT_TRIES):
+        try:
+            lk = env.connect(frames.ROLE_CONTROL)
+            lk.__enter__()
+            return lk
+        except link_client.LinkError as exc:
+            last = exc
+            env.sleep(RECONNECT_STEP_S)
+    raise StopRun(f"the link did not come back after a restart: {last!r}")
+
+
+def row_d(env: Env, out: dict) -> None:
+    """Soak: STATUS every 10 s for 10 minutes on one held connection, then two link restarts with bit 15 checked after each."""
+    minutes = env.settings.get("minutes", SOAK_MINUTES)
+    poll = env.settings.get("poll_s", POLL_S)
+    reads: list[dict] = []
+    drops: list[dict] = []
+    lk = reconnect(env)
+    start_caps = bool(lk.hello and lk.hello.caps & link_client.CAP_APP_LAUNCH)
+    began = env.now()
+    try:
+        while env.now() - began < minutes * 60.0:
+            try:
+                reads.append({"t_s": round(env.now() - began, 1), **status_note(lk.status_info())})
+            except link_client.LinkError as exc:
+                drops.append({"t_s": round(env.now() - began, 1), "error": type(exc).__name__})
+                lk.close()
+                lk = reconnect(env)
+            env.sleep(poll)
+        restarts = []
+        for number in range(1, env.settings.get("restarts", RESTARTS) + 1):
+            lk.close()
+            prompt(env, f"Link restart {number}: Rosalina menu, MCP... page, turn the link OFF, then ON again (with HOME open). "
+                        "Press Enter when it is on.")
+            lk = reconnect(env)
+            caps = bool(lk.hello and lk.hello.caps & link_client.CAP_APP_LAUNCH)
+            note = status_note(lk.status_info())
+            restarts.append({"number": number, "bit15": caps, **note})
+    finally:
+        lk.close()
+    out.update(soak={"minutes": minutes, "poll_s": poll, "reads": len(reads), "insane": sum(not r["sane"] for r in reads),
+                     "drops": drops, "start_bit15": start_caps}, restarts=restarts, status_reads=reads)
+    problems = [p for p, bad in (("link dropped", bool(drops)), ("byte 94 not sane", any(not r["sane"] for r in reads)),
+                                 ("bit 15 missing at start", not start_caps),
+                                 ("bit 15 missing after a restart", not all(r["bit15"] for r in restarts)),
+                                 ("byte 94 not sane after a restart", not all(r["sane"] for r in restarts))) if bad]
+    out["pass"] = not problems
+    out["pass_line"] = (f"{len(reads)} STATUS reads over {minutes:g} min, byte 94 sane in every one, no drop, bit 15 after "
+                        f"{len(restarts)} restarts" if not problems else "FAIL: " + "; ".join(problems))
+
+
+ROW_FUNCS = {"A": row_a, "B": row_b, "C": row_c, "D": row_d}
+
+
+# ---- judges ------------------------------------------------------------------------------------------------------------
+def load_run(folder: Path, stem: str) -> dict:
+    """A completed run file by stem (``sfit_a_h1b-prefit_try1``); anything else stops the judge."""
+    path = folder / f"{stem}.json"
+    if not path.exists():
+        raise StopRun(f"no run file {path.name}")
+    data = json.loads(path.read_text())
+    if data.get("outcome") != "completed":
+        raise StopRun(f"{path.name} did not complete ({data.get('outcome')})")
+    return data
+
+
+def pooled(run_a: dict, run_b: dict, key: str) -> list[float]:
+    return list(run_a["samples"][key]) + list(run_b["samples"][key])
+
+
+def judge_a(base: dict, fit: dict, base2: dict) -> dict:
+    """Per phase and screen: inconclusive unless the two base runs agree within 1 % (median and p90); else FIT median <= base +1 % and
+    FIT p90 <= base +2 %, the base being both base runs pooled.  The text names every failing phase and its ladder rung."""
+    table, disagree, failing = {}, [], []
+    for key in base["samples"]:
+        one, two, fit_stats = summary(base["samples"][key]), summary(base2["samples"][key]), summary(fit["samples"][key])
+        both = summary(pooled(base, base2, key))
+        agree = all(abs(one[m] - two[m]) <= BASE_AGREE * max(one[m], 1e-9) for m in ("median", "p90"))
+        ok = fit_stats["median"] <= both["median"] * (1 + MEDIAN_LIMIT) and fit_stats["p90"] <= both["p90"] * (1 + P90_LIMIT)
+        table[key] = {"base1": one, "base2": two, "base_pooled": both, "fit": fit_stats, "base_agree": agree, "fit_ok": ok}
+        if not agree:
+            disagree.append(key)
+        elif not ok:
+            failing.append(key)
+    if disagree:
+        verdict, text = "INCONCLUSIVE", "the two base runs disagree by more than 1 % in: " + ", ".join(disagree) + " (never a pass; rerun the base)"
+    elif failing:
+        phases = sorted({k.split(":")[0] for k in failing})
+        verdict = "FAIL"
+        text = "FIT slower in " + ", ".join(failing) + "; ladder: " + "; ".join(f"{p} -> {RUNG[p]}" for p in phases)
+    else:
+        verdict, text = "PASS", "every judged phase: FIT median <= base +1 % and p90 <= base +2 %"
+    return {"verdict": verdict, "pass": {"PASS": True, "FAIL": False}.get(verdict), "pass_line": f"A-judge {verdict}: {text}", "phases": table}
+
+
+def judge_b(base: dict, fit: dict) -> dict:
+    """Byte-identical output across base and FIT: pixel hash, wire bytes and header length equal for each format and screen."""
+    if not (all(v["still"] for v in base["frames"].values()) and all(v["still"] for v in fit["frames"].values())):
+        return {"verdict": "INCONCLUSIVE", "pass": None, "pass_line": "B-judge INCONCLUSIVE: a run's own shots differ (screen not still)"}
+    wrong = [k for k in base["frames"] if base["frames"][k] != fit["frames"].get(k)]
+    if wrong:
+        return {"verdict": "FAIL", "pass": False, "mismatch": wrong,
+                "pass_line": f"B-judge FAIL (blocker: LTO miscompiled the encoder, or the screen was not the same): {', '.join(wrong)}"}
+    return {"verdict": "PASS", "pass": True, "pass_line": f"B-judge PASS: {len(base['frames'])} outputs byte-identical across base and FIT"}
+
+
+C_METRICS = (("round_trip_ms", "p50", "high"), ("round_trip_ms", "p95", "high"), ("stream", "fps", "low"),
+             ("stream", "gap_ms_p50", "high"), ("stream", "gap_ms_p95", "high"))   # (group, metric, the bad direction)
+
+
+def judge_c(base: dict, fit: dict, base2: dict) -> dict:
+    """FIT inside the base-vs-base spread: worse than the worse base run fails (slower round trip or gaps, fewer frames per second);
+    better than the better base run is a pass and is noted."""
+    rows, failing = {}, []
+    for group, metric, bad in C_METRICS:
+        values = (base[group][metric], base2[group][metric])
+        low, high = min(values), max(values)
+        got = fit[group][metric]
+        worse = got > high if bad == "high" else got < low
+        rows[f"{group}.{metric}"] = {"base": values, "fit": got, "within_spread": low <= got <= high, "worse": worse}
+        if worse:
+            failing.append(f"{group}.{metric}")
+    verdict = "FAIL" if failing else "PASS"
+    text = ("outside the base spread, worse: " + ", ".join(failing)) if failing else "every metric inside or better than the base-vs-base spread"
+    return {"verdict": verdict, "pass": not failing, "pass_line": f"C-judge {verdict}: {text}", "metrics": rows}
+
+
+# ---- main --------------------------------------------------------------------------------------------------------------
+def make_env(args: argparse.Namespace) -> Env:
+    target = link_client.default_link_target()
+    if target is None:
+        raise StopRun("no link key: pair the console first")
+    settings = {k: v for k, v in (("shots", args.shots), ("bursts", args.bursts), ("round_trips", args.round_trips),
+                                  ("stream_s", args.stream_s), ("minutes", args.minutes), ("poll_s", args.poll_s)) if v is not None}
+    return Env(lambda role: link_client.LinkClient(target.host, target.port, target.key, role=role), settings=settings)
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("row", choices=(*ROWS, *JUDGES))
+    p.add_argument("names", nargs="*", help="the image label (rows), or the run stems (judges)")
+    p.add_argument("--try", dest="try_n", type=int)
+    p.add_argument("--run-dir")
+    p.add_argument("--manifest-dir", type=Path, help="the sets folder: <dir>/<label>/MANIFEST-*.json names the image's sha256")
+    p.add_argument("--shots", type=int, help="SHOTs per format and screen (default 32)")
+    p.add_argument("--bursts", type=int, help="bursts per screen (default 2)")
+    p.add_argument("--round-trips", type=int, help="C: round trips (default 50)")
+    p.add_argument("--stream-s", type=float, help="C: stream seconds (default 30)")
+    p.add_argument("--minutes", type=float, help="D: soak minutes (default 10)")
+    p.add_argument("--poll-s", type=float, help="D: seconds between STATUS reads (default 10)")
+    return p
+
+
+def run_judge(args: argparse.Namespace, folder: Path, say: Callable[[str], None]) -> int:
+    need = 2 if args.row == "B-judge" else 3
+    if len(args.names) != need:
+        raise StopRun(f"{args.row} takes {need} run stems: base, FIT{', base again' if need == 3 else ''}")
+    runs = [load_run(folder, name) for name in args.names]
+    result = judge_b(*runs) if args.row == "B-judge" else (judge_a if args.row == "A-judge" else judge_c)(*runs)
+    result.update(row=args.row, inputs=list(args.names))
+    stem = result_stem(folder, args.row.replace("-", "_"), "judge", args.try_n)
+    runenv.write_json(folder / f"{stem}.json", {**result, "outcome": "completed"})
+    say(result["pass_line"])
+    return 0
+
+
+def main(argv: list[str] | None = None, env: Env | None = None) -> int:
+    """Run one row or judge; 0 completed, 1 stopped (stop, a refusal, a dead link), 2 error.  The run file is always written."""
+    args = parser().parse_args(argv)
+    say = env.say if env else print
+    try:
+        folder = runenv.run_dir(args.run_dir)
+    except runenv.ConfigError as exc:
+        say(f"sfit: {exc}")
+        return 1
+    if args.row in JUDGES:
+        try:
+            return run_judge(args, folder, say)
+        except StopRun as exc:
+            say(f"sfit: {exc}")
+            return 1
+    if len(args.names) != 1 or not LABEL.fullmatch(args.names[0]):
+        say("sfit: give exactly one image label (lowercase letters, digits, dashes)")
+        return 1
+    label = args.names[0]
+    stem = result_stem(folder, args.row, label, args.try_n)
+    out: dict = {"row": args.row, "label": label, "started_utc": datetime.now(UTC).isoformat(), "pass": None}
+    code = 0
+    try:
+        env = env or make_env(args)
+        sha = image_sha(args.manifest_dir, label)
+        hello = hello_of(env)
+        build = hello.build if hello is not None else -1
+        out.update(build=build, image_sha256=sha, cap_app_launch=bool(hello and hello.caps & link_client.CAP_APP_LAUNCH))
+        check_label(folder, label, sha, build)
+        prompt(env, f"Image {label} (sha256 {sha[:12]}, build {build}) must be the one installed, the link up, the console at HOME"
+                    + ("" if args.row == "D" else " with the same paused game screen as every other run."))
+        ROW_FUNCS[args.row](env, out)
+        out["outcome"] = "completed"
+    except StopRun as exc:
+        out["outcome"], code = f"stopped: {exc}", 1
+    except (link_client.LinkError, OSError, ValueError, KeyError) as exc:
+        out["outcome"], code = f"error: {exc!r}", 2
+    out["finished_utc"] = datetime.now(UTC).isoformat()
+    runenv.write_json(folder / f"{stem}.json", out)
+    say(f"\n{stem}: {out['outcome']}; {out.get('pass_line', '')}  ->  {folder / (stem + '.json')}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
