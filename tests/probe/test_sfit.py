@@ -55,6 +55,8 @@ class World:
         self.build = 5000
         self.boot_count = next(BOOTS)
         self.lossless_wrong = False
+        self.frames_read = 0
+        self.stream_flags = lambda n: 0    # FRAME flags of the n-th stream frame: 0 real, STREAM_F_SAME, STREAM_F_STOPPED
         self.payload_tag = 0               # a byte folded into every payload hash: a "miscompile" that changes bytes but not pixels
         self.arena = 0x800000              # the core's burst cap (cmd.h BURST_MAX_BYTES): a bigger burst is TOO_BIG
         self.frame_len = {0: 288000, 1: 230400}
@@ -123,7 +125,9 @@ class FakeLink:
 
     def read_stream_frame(self, _silence_s: float) -> object:
         self.w.t += self.w.gap_s
-        return SimpleNamespace()
+        self.w.frames_read += 1
+        flags = self.w.stream_flags(self.w.frames_read)
+        return frames.Frame(frames.T_FRAME, self.w.frames_read, flags, b"")
 
     def stream_stop(self, _silence_s: float = 5.0) -> None:
         return None
@@ -406,7 +410,8 @@ def test_b_lossless_pixels_that_differ_from_the_raw_shot_fail_inside_the_run(tmp
 
 # ---- row C and its judge ----------------------------------------------------------------------------------------------
 def c_data(rt50: float, rt95: float, fps: float, g50: float, g95: float) -> dict:
-    return {"outcome": "completed", "round_trip_ms": {"p50": rt50, "p95": rt95}, "stream": {"fps": fps, "gap_ms_p50": g50, "gap_ms_p95": g95}}
+    return {"outcome": "completed", "round_trip_ms": {"p50": rt50, "p95": rt95},
+            "stream": {"fps": fps, "gap_ms_p50": g50, "gap_ms_p95": g95, "n_real": 60, "judged": True}}
 
 
 def c_judge(tmp_path: Path, base, fit, base2) -> dict:
@@ -420,10 +425,41 @@ def c_judge(tmp_path: Path, base, fit, base2) -> dict:
 def test_row_c_measures_round_trips_and_the_stream(tmp_path):
     world = World()
     world.gap_s = 0.04
-    code, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=5, stream_s=2.0)
+    code, folder, said = run(tmp_path, "C", "release-fit1", world, round_trips=5, stream_s=2.0)
     data = stored(folder, "sfit_c_release-fit1")
     assert code == 0 and data["round_trip_ms"]["n"] == 5 and data["stream"]["fps"] == pytest.approx(25.0)
     assert data["stream"]["gap_ms_p50"] == pytest.approx(40.0) and ("stream_start",) in world.log
+    assert data["stream"]["kinds"] == {"real": 50, "same": 0, "stopped": 0} and data["stream"]["judged"] is True
+    assert any("test app" in t and "moves" in t for t in said)           # B4: the stream half asks for the moving test app
+
+
+def test_row_c_counts_frames_by_kind_and_judges_the_real_ones_only(tmp_path):
+    world = World()
+    world.gap_s = 0.04
+    world.stream_flags = lambda n: frames.STREAM_F_SAME if n % 2 else 0       # every second frame is a SAME record
+    _, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=3, stream_s=4.0)
+    stream = stored(folder, "sfit_c_release-fit1")["stream"]
+    assert stream["kinds"] == {"real": 50, "same": 50, "stopped": 0} and stream["judged"] is True
+    assert stream["gap_ms_p50"] == pytest.approx(80.0) and stream["fps"] == pytest.approx(12.5, rel=0.03)   # real frames only
+
+
+def test_row_c_on_a_paused_screen_stores_the_kinds_and_is_not_judged(tmp_path):
+    """B4: a still screen gives SAME records every 500 ms and no JPEG; the row says so and the judge refuses to judge it."""
+    world = World()
+    world.gap_s = 0.5
+    world.stream_flags = lambda n: frames.STREAM_F_SAME
+    code, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=3, stream_s=30.0)
+    data = stored(folder, "sfit_c_release-fit1")
+    assert code == 0 and data["stream"]["judged"] is False and data["stream"]["kinds"]["same"] == 60 and "not judged" in data["pass_line"]
+    result = c_judge(tmp_path / "j", data, data, data)
+    assert result["verdict"] == "INCONCLUSIVE" and "SAME frames only" in result["pass_line"]
+
+
+def test_row_c_stops_counting_at_a_stopped_frame(tmp_path):
+    world = World()
+    world.stream_flags = lambda n: frames.STREAM_F_STOPPED if n == 4 else 0
+    _, folder, _ = run(tmp_path, "C", "release-fit1", world, round_trips=1, stream_s=30.0)
+    assert stored(folder, "sfit_c_release-fit1")["stream"]["kinds"] == {"real": 3, "same": 0, "stopped": 1}
 
 
 def test_c_judge_passes_inside_the_base_spread(tmp_path):

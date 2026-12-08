@@ -12,7 +12,8 @@ release label checks capability bit 15 against the manifest's ``MCP_LAUNCH`` swi
                         encode from JPEG (fmt 1) and lossless (fmt 2) SHOTs, each followed by one SELFTEST 6 read
   B <label>             one still screen, JPEG and lossless, both screens: SHA-256 of the decoded pixels and of the received payload bytes,
                         with a raw shot per screen before and after (a screen that moved is INCONCLUSIVE)
-  C <label> [try]       screenshot round trip N=50 and a 30 s stream at max_fps 0
+  C <label> [try]       screenshot round trip N=50 (still screen) and a 30 s stream at max_fps 0 (test app in front: it moves), counted by
+                        frame kind; only real frames are judged
   D <label>             10 min linked and idle (STATUS every 10 s), then two link restarts with capability bit 15 checked after each
   A-judge BASE FIT BASE2   B-judge BASE FIT   C-judge BASE FIT BASE2     (each argument is a run-file stem, e.g. sfit_a_h1b-prefit_try1)
 
@@ -50,6 +51,7 @@ BURST_SAMPLES = 128                                # untorn entries wanted per s
 MAX_BURSTS = 10                                    # a cap on the bursts per screen (torn entries and a halved count need more)
 REFUSED_BURST = ("TOO_BIG", "LOW_MEMORY")
 SHOTS_PER_FORMAT = 32
+STREAM_MIN_REAL = 30                               # row C: real stream frames needed before the stream is judged
 STILL_TRIES = 3                                    # row B: screens to try before the row ends INCONCLUSIVE
 ROUND_TRIPS = 50
 STREAM_S = 30.0
@@ -324,8 +326,18 @@ def row_b(env: Env, out: dict) -> None:
         out["pass"], out["pass_line"] = None, "row B stored; judged by B-judge"
 
 
+def frame_kind(frame: frames.Frame) -> str:
+    """``real`` (a JPEG record), ``same`` (the core's 500 ms unchanged-screen record) or ``stopped`` (the stream ended itself)."""
+    low = frame.flags & ~0xF0
+    if low & frames.STREAM_F_STOPPED:
+        return "stopped"
+    return "same" if low & frames.STREAM_F_SAME else "real"
+
+
 def row_c(env: Env, out: dict) -> None:
-    """Screenshot round trip (raw, both screens) and a stream at max_fps 0."""
+    """Screenshot round trip (raw, both screens, on the still screen) and, with the moving test app in front, a stream at max_fps 0.
+    On a paused screen the core sends only a SAME record every 500 ms and no JPEG (cmd_stream.c), so the stream half is judged on
+    the real frames alone and is counted by kind (B4)."""
     shots = shots_tool()
     trips = []
     for index in range(env.settings.get("round_trips", ROUND_TRIPS)):
@@ -333,26 +345,37 @@ def row_c(env: Env, out: dict) -> None:
         if row.error:
             raise StopRun(f"round trip {index} failed: {row.error}")
         trips.append(row.ms)
+    out["round_trip_ms"] = {"n": len(trips), "p50": percentile(trips, 50), "p95": percentile(trips, 95)}
+    out["pass"], out["pass_line"] = None, "row C: round trips stored, the stream half not run yet"
+    prompt(env, "Screenshots done. Now close System Settings and bring the test app (the COMBO-1 build, already installed) to the "
+                "front: its screen moves, which the stream half needs (a still screen makes the core send almost nothing).")
     seconds = env.settings.get("stream_s", STREAM_S)
-    stamps: list[float] = []
+    real: list[float] = []
+    kinds = {"real": 0, "same": 0, "stopped": 0}
     with env.connect(frames.ROLE_STREAM) as lk:
         lk.stream_start(frames.encode_stream_request(3, 3, 1, 0))
         began = env.now()
         try:
             while env.now() - began < seconds:
-                lk.read_stream_frame(STREAM_SILENCE_S)
-                stamps.append(env.now())
+                kind = frame_kind(lk.read_stream_frame(STREAM_SILENCE_S))
+                kinds[kind] += 1
+                if kind == "stopped":
+                    break
+                if kind == "real":
+                    real.append(env.now())
         except link_client.LinkError as exc:
+            out["stream"] = {"kinds": kinds, "n_real": len(real), "judged": False}
             raise StopRun(f"stream ended early: {type(exc).__name__}: {exc}") from exc
         lk.stream_stop()
-    if len(stamps) < 3:
-        raise StopRun(f"the stream gave {len(stamps)} frames in {seconds:.0f} s")
-    gaps = [(b - a) * 1000.0 for a, b in zip(stamps, stamps[1:], strict=False)]
-    out["round_trip_ms"] = {"n": len(trips), "p50": percentile(trips, 50), "p95": percentile(trips, 95)}
-    out["stream"] = {"frames": len(stamps), "seconds": stamps[-1] - stamps[0], "fps": (len(stamps) - 1) / (stamps[-1] - stamps[0]),
-                     "gap_ms_p50": percentile(gaps, 50), "gap_ms_p95": percentile(gaps, 95)}
+    stream: dict = {"kinds": kinds, "n_real": kinds["real"], "n_same": kinds["same"], "judged": len(real) >= STREAM_MIN_REAL}
+    if len(real) >= 3:
+        gaps = [(b - a) * 1000.0 for a, b in zip(real, real[1:], strict=False)]
+        stream.update(seconds=real[-1] - real[0], fps=(len(real) - 1) / (real[-1] - real[0]),
+                      gap_ms_p50=percentile(gaps, 50), gap_ms_p95=percentile(gaps, 95))
+    out["stream"] = stream
     out["pass"] = None
-    out["pass_line"] = "row C stored; judged by C-judge"
+    out["pass_line"] = ("row C stored; judged by C-judge" if stream["judged"] else
+                        f"row C stored; stream not judged: {kinds['real']} real frames ({kinds['same']} same), the screen was paused")
 
 
 def status_sane(status: frames.Status) -> bool:
@@ -506,6 +529,11 @@ C_METRICS = (("round_trip_ms", "p50", "high"), ("round_trip_ms", "p95", "high"),
 def judge_c(base: dict, fit: dict, base2: dict) -> dict:
     """FIT inside the base-vs-base spread: worse than the worse base run fails (slower round trip or gaps, fewer frames per second);
     better than the better base run is a pass and is noted."""
+    unjudged = [name for name, run in (("base", base), ("FIT", fit), ("base again", base2)) if not run["stream"].get("judged")]
+    if unjudged:
+        return {"verdict": "INCONCLUSIVE", "pass": None,
+                "pass_line": "C-judge INCONCLUSIVE: stream not judged: fewer than %d real frames (SAME frames only: a paused screen) in %s "
+                             "(never a pass; run the stream half with the test app in front)" % (STREAM_MIN_REAL, ", ".join(unjudged))}
     rows, failing = {}, []
     for group, metric, bad in C_METRICS:
         values = (base[group][metric], base2[group][metric])
