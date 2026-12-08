@@ -35,7 +35,7 @@ def rig(tmp_path: Path, *, services=(), probe=None, guard=None, port=1, host="12
     manifests = SimpleNamespace(names=lambda: ["demo"], get=lambda n: SimpleNamespace(repo=str(tmp_path)))
     console = SimpleNamespace(manifests=manifests, run=SimpleNamespace(record=(events if events is not None else []).append))
     session = SimpleNamespace(console=SimpleNamespace(guard=guard), marks=[], mark_effect_pending=lambda t: session.marks.append(t),
-                              clear_effect_pending=lambda: session.marks.clear(), time_left_s=lambda: time_left)
+                              clear_effect_pending=lambda: session.marks.clear(), time_left_s=time_left if callable(time_left) else (lambda: time_left))
     log = Log()
     spec = build_hb_tools(console, probe=probe or Probe("netloader"), host_of=lambda: host, log=log, config_base=lambda: tmp_path, port=port, git=git_ok,
                           **extra)[0]
@@ -351,8 +351,9 @@ class TidyRunner:
 class CardOps:
     """The console's card as a dict of name -> bytes; every packet is written into ``log``."""
 
-    def __init__(self, card, log, *, hash_delay_s=0.0, fail_delete=False):
+    def __init__(self, card, log, *, hash_delay_s=0.0, fail_delete=False, on_op=None, delete_result=None, hash_result=None):
         self.card, self.log, self.hash_delay_s, self.fail_delete = card, log, hash_delay_s, fail_delete
+        self.on_op, self.delete_result, self.hash_result = on_op, delete_result, hash_result  # on_op(kind): a fake clock; *_result: a fixed Settled
 
     def __call__(self, lk):
         return self
@@ -364,6 +365,10 @@ class CardOps:
         from threeds_mcp.link import client as link
 
         self.log.append(("hash", path, budget_s))
+        if self.on_op:
+            self.on_op("hash")
+        if self.hash_result is not None:
+            return self.hash_result
         time.sleep(self.hash_delay_s)
         data = self.card.get(path)
         if data is None:
@@ -374,6 +379,10 @@ class CardOps:
         from threeds_mcp.link import client as link
 
         self.log.append(("delete", path, budget_s))
+        if self.on_op:
+            self.on_op("delete")
+        if self.delete_result is not None:
+            return self.delete_result
         if self.fail_delete:
             return link.Settled(link.ResultKind.FAILED, "io_error", "console_reply", "no")
         if path not in self.card:
@@ -616,3 +625,144 @@ async def test_k4t_without_a_runner_nothing_is_ever_deleted(tmp_path, monkeypatc
 def test_k4t_the_tool_text_says_what_it_keeps_and_deletes(tmp_path):
     spec = build_hb_tools(SimpleNamespace(manifests=None))[0]
     assert "keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match" in spec.description
+
+
+# ---- SDL-B2F: review fixes to the tidy ----
+
+class FakeClock:
+    """The clock of ``hbtools`` and the gate's time left, driven by hand: every op and every ledger write costs what is set."""
+
+    def __init__(self, gate_s, *, op_s=4.0, write_s=1.5):
+        self.now, self.gate_s, self.op_s, self.write_s = 0.0, gate_s, op_s, write_s
+
+    def monotonic(self):
+        return self.now
+
+    def left(self):
+        return self.gate_s - self.now
+
+    def on_op(self, kind):
+        self.now += self.op_s
+
+    def install(self, monkeypatch):
+        from threeds_mcp.install import hbtools
+        from threeds_mcp.install.kitledger import KitLedger
+
+        monkeypatch.setattr(hbtools, "time", SimpleNamespace(monotonic=self.monotonic))
+        write = KitLedger._write
+
+        def charged(ledger, entries):
+            self.now += self.write_s
+            write(ledger, entries)
+
+        monkeypatch.setattr(KitLedger, "_write", charged)
+
+
+async def test_b2f_the_tidy_leaves_the_gate_its_slack_even_when_ledger_writes_are_slow(tmp_path, monkeypatch):
+    clock = FakeClock(gate_s=20.0)
+    k = Kits(tmp_path, monkeypatch, time_left=clock.left, on_op=clock.on_op)
+    for letter in "ABCDE":
+        await k.send(letter, tidy=False)
+    clock.install(monkeypatch)
+    clock.now = 0.0
+    result = await k.send("F")
+    assert result.cls is ResultClass.OK
+    assert clock.left() > 0 and len(k.packets("delete")) == 1  # the second candidate (needs 12 s with its slack) was not started
+    assert k.lines("no_time")
+
+
+async def test_b2f_a_leftover_deleting_line_is_deleted_on_the_next_tidy(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
+
+    assert KitLedger(state_dir() / FILE_NAME).set_state(kit("A"), "deleting") is not None  # the server died after this line
+    result = await k.send("D")
+    assert k.packets("delete") == [card_path("A")] and result.data["tidy"] == {"deleted": [kit("A")]} and kit("A") not in k.ledger()
+
+
+async def test_b2f_a_failed_hash_goes_on_to_the_next_candidate(tmp_path, monkeypatch):
+    from threeds_mcp.link import client as link
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABCD":
+        await k.send(letter, tidy=False)
+    original = k.ops.hash
+
+    def hash_(path, budget_s=None):
+        if path == card_path("A"):
+            k.log.append(("hash", path, budget_s))
+            return link.Settled(link.ResultKind.FAILED, "deadline", "console_reply")
+        return original(path, budget_s)
+
+    k.ops.hash = hash_
+    result = await k.send("E")
+    assert k.packets("hash") == [card_path("A"), card_path("B")] and k.packets("delete") == [card_path("B")]
+    assert result.data["tidy"] == {"deleted": [kit("B")]} and k.lines("hash_failed")[0]["name"] == kit("A") and k.ledger()[kit("A")] == "ok"
+
+
+async def test_b2f_a_row_changed_between_decide_and_the_delete_is_skipped(tmp_path, monkeypatch):
+    from threeds_mcp.config import state_dir
+    from threeds_mcp.install.kitledger import FILE_NAME, KitLedger
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    original = k.ops.hash
+
+    def hash_(path, budget_s=None):
+        settled = original(path, budget_s)
+        KitLedger(state_dir() / FILE_NAME).record_sent(kit("A"), b"another server sent this", "b2", "t")  # a second process re-sent A
+        return settled
+
+    k.ops.hash = hash_
+    result = await k.send("D")
+    assert k.packets("delete") == [] and "tidy" not in result.data and k.lines("ledger_changed")
+    assert k.ledger()[kit("A")] == "sent"  # the other process's row is as it wrote it
+
+
+async def test_b2f_same_size_other_bytes_is_not_deleted(tmp_path, monkeypatch):
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    k.card[card_path("A")] = bytes(len(k.card[card_path("A")]))  # the same size, other bytes
+    result = await k.send("D")
+    assert result.data["tidy"] == {"kept": [kit("A")]} and k.packets("delete") == [] and card_path("A") in k.card
+
+
+async def test_b2f_a_delete_that_ends_unknown_keeps_the_send_ok_and_leaves_a_note(tmp_path, monkeypatch):
+    from threeds_mcp.link import client as link
+
+    unknown = link.Settled(link.ResultKind.UNKNOWN, "lost", "console_reply", "cut")
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    k.ops.delete_result = unknown
+    result = await k.send("D")
+    assert result.cls is ResultClass.OK and "tidy" not in result.data and k.packets("delete") == [card_path("A")]
+    assert k.ledger()[kit("A")] == "ok" and k.lines("delete_failed")[0]["code"] == "lost"
+
+
+async def test_b2f_a_walled_candidate_is_noted_and_nothing_is_hashed(tmp_path, monkeypatch):
+    from threeds_mcp.files.tools import LinkFiles
+    from threeds_mcp.link import client as link
+
+    k = Kits(tmp_path, monkeypatch)
+    for letter in "ABC":
+        await k.send(letter)
+    monkeypatch.setattr(LinkFiles, "wall", lambda self, *a, **kw: link._refused("path_policy", "walled"))
+    result = await k.send("D")
+    assert result.cls is ResultClass.OK and k.log == [] and k.lines("refused")[0]["why"] == "walled"
+
+
+async def test_b2f_a_gate_deadline_far_off_is_never_reached_by_the_tidy(tmp_path, monkeypatch):
+    clock = FakeClock(gate_s=60.0, op_s=2.0, write_s=0.5)
+    k = Kits(tmp_path, monkeypatch, time_left=clock.left, on_op=clock.on_op)
+    for letter in "ABCDEF":
+        await k.send(letter, tidy=False)
+    clock.install(monkeypatch)
+    clock.now = 0.0
+    await k.send("G")
+    assert len(k.packets("delete")) == 3 and clock.left() >= 2.0  # the full 3-delete tidy, with the gate's slack left

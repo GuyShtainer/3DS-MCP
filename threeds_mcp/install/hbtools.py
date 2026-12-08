@@ -10,6 +10,7 @@ claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from typing import Any, Protocol
 
 import anyio.to_thread
 
+from threeds_mcp.appprobe.transport_files import PRE_MARKER_SLACK_S
 from threeds_mcp.config import config_dir, state_dir
 from threeds_mcp.files.grants import GrantLog
 from threeds_mcp.input._rules import check_script, configured_combo, forbidden_combos, hold_cap_ms
@@ -48,6 +50,8 @@ TIDY_OP_S = 5.0  # one hash or one delete (K4-T: at most 3 of each)
 TIDY_MAX = 3
 TIDY_TOTAL_S = 6 * TIDY_OP_S + 6.0  # three hashes, three deletes and the connect; inside ``run_budget``
 KIT_FOLDER = "/3ds"
+TIDY_SLACK_S = PRE_MARKER_SLACK_S  # what stays of the gate's time after the tidy: its ledger writes and notes run outside the link limit
+LOG = logging.getLogger(__name__)
 FILE_PENDING = "3dsx send: the file may be on the SD card and started"
 
 
@@ -188,7 +192,7 @@ class _Tidy:
         try:
             self._console.run.record({"event": "kit_tidy", **fields})
         except Exception:  # noqa: BLE001 - a note that cannot be written is lost, never an error of the send
-            pass
+            LOG.warning("kit tidy note could not be written: %s", fields, exc_info=True)
 
     async def run(self, session: GateSession, ledger: KitLedger, just_sent: str) -> dict[str, list[str]]:
         """The report for ``data["tidy"]``: ``deleted`` and ``kept`` names (empty lists are left out)."""
@@ -197,25 +201,34 @@ class _Tidy:
             candidates = ledger.tidy_candidates(just_sent)[:TIDY_MAX]
             if not candidates or self._watch.stale():
                 return {}
-            total = min(TIDY_TOTAL_S, session.time_left_s() - 1.0)
-            if total < TIDY_OP_S:
+            if min(TIDY_TOTAL_S, session.time_left_s() - TIDY_SLACK_S) < TIDY_OP_S:
                 return {}  # a tidy starts only with time left (plan section 1 a)
             decision = await self._runner.decide("n3ds_3dsx_run", link_only=True)
             if decision.refusal is not None or decision.route != "link":
                 return {}
+            left = session.time_left_s()  # read after ``decide``, which may have taken time
+            total = min(TIDY_TOTAL_S, left - TIDY_SLACK_S)
+            if total < TIDY_OP_S:
+                return {}
+            gate_end = time.monotonic() + left
             await self._runner.run(
-                session, "n3ds_3dsx_run", "kit tidy", lambda lk, budget_s: self._call(lk, budget_s, ledger, candidates, report),
+                session, "n3ds_3dsx_run", "kit tidy", lambda lk, budget_s: self._call(lk, budget_s, gate_end, ledger, candidates, report),
                 decision=decision, render_with=lambda settled: ok("kit tidy"), own_budget_s=total, notices=False)
         except Exception as exc:  # noqa: BLE001 - section 1 (d): Exception only; a cancel passes through
             self._note(phase="failed", error=type(exc).__name__)
         return {key: names for key, names in report.items() if names}
 
-    def _call(self, lk: Any, budget_s: float, ledger: KitLedger, candidates: list[KitEntry], report: dict[str, list[str]]) -> link.Settled:
-        """In the worker thread: per candidate the wall, the hash, the ``deleting`` line, the delete. Stops at the first failure."""
-        end = time.monotonic() + budget_s
+    def _call(self, lk: Any, budget_s: float, gate_end: float, ledger: KitLedger, candidates: list[KitEntry], report: dict[str, list[str]]) -> link.Settled:
+        """In the worker thread: per candidate the wall, the hash, the ``deleting`` line, the delete. A candidate starts only when
+        the gate's time left (``gate_end``) covers its hash, its delete and ``TIDY_SLACK_S`` for the ledger write and the note, so the
+        tidy never moves the gate's deadline. A candidate whose hash fails is noted and skipped; a failed delete ends the tidy."""
+        end = min(time.monotonic() + budget_s, gate_end - TIDY_SLACK_S)
         ops = self._ops_of(lk)
         done = link.Settled(link.ResultKind.OK, "ok", "kit_tidy")
         for entry in candidates:
+            if gate_end - time.monotonic() < 2 * TIDY_OP_S + TIDY_SLACK_S:
+                self._note(phase="no_time", name=entry.name)
+                return done
             path = f"{KIT_FOLDER}/{entry.name}"
             refusal = self._files.wall("delete", path, None, self._files.runner.grants.folders)
             if refusal is not None:
@@ -229,13 +242,17 @@ class _Tidy:
                 continue
             if hashed.kind is not link.ResultKind.OK:
                 self._note(phase="hash_failed", name=entry.name, code=hashed.code)
-                return hashed
+                if hashed.kind is link.ResultKind.UNKNOWN:
+                    return hashed  # the link may be gone: no further packet on it
+                continue
             digest, size = hashed.value  # type: ignore[misc]
-            if size != 0 and not (entry.state == "ok" and (digest, size) == (entry.sha256, entry.size)):
+            if size != 0 and not (entry.state in ("ok", "deleting") and (digest, size) == (entry.sha256, entry.size)):
                 report["kept"].append(entry.name)  # reported once, then its line is dropped: this file is not ours to delete
                 self._forget(ledger, entry.name, "kept")
                 continue
             settled = self._delete(ops, ledger, entry, path, end)
+            if settled is None:
+                continue  # the row changed under us: noted, nothing sent
             if settled.kind is not link.ResultKind.OK:
                 return settled
             report["deleted"].append(entry.name)
@@ -246,13 +263,19 @@ class _Tidy:
         budget = min(TIDY_OP_S, end - time.monotonic())
         return op(path, budget) if budget > 0 else None
 
-    def _delete(self, ops: Any, ledger: KitLedger, entry: KitEntry, path: str, end: float) -> link.Settled:
-        """The ``deleting`` line goes into the transcript and the ledger first; if either cannot be written, no packet is sent."""
+    def _delete(self, ops: Any, ledger: KitLedger, entry: KitEntry, path: str, end: float) -> link.Settled | None:
+        """The ``deleting`` line goes into the transcript and the ledger first; if either cannot be written, no packet is sent.
+        None: the row the ledger held was not the candidate (another server process wrote it); it is put back and nothing is sent."""
         try:
             self._console.run.record({"event": "kit_tidy", "phase": "deleting", "name": entry.name, "path": path, "route": "link",
                                       "sha256": entry.sha256, "size": entry.size})
-            if ledger.set_state(entry.name, "deleting") is None:
+            prior = ledger.set_state(entry.name, "deleting")
+            if prior is None:
                 raise OSError("no ledger line")
+            if prior != entry:
+                ledger.set_state(prior.name, prior.state)  # not our row: leave it as the other process wrote it
+                self._note(phase="ledger_changed", name=entry.name)
+                return None
         except Exception as exc:  # noqa: BLE001 - no line, no packet (plan section 1 c)
             self._note(phase="not_sent", name=entry.name, error=type(exc).__name__)
             return link.Settled(link.ResultKind.FAILED, "no_line", "nothing_sent")
