@@ -875,7 +875,8 @@ class CatchSession:
     async def step_past_svcbreak(self) -> int:
         """Move the pc of a thread stopped on a user ``svcBreak`` past the ``svc``; returns the new pc. Luma stops with the pc AT the
         ``svc`` (debug.c:575-579), so a bare ``c`` re-executes it. Gates, all before any write: r0 == 2 (a panic or assert stays
-        stopped like a fault, REFUSED), the pc aligned for its state, the word at the pc a ``svc 0x3c``. Then ``Hg<thread>``,
+        stopped like a fault, REFUSED), the pc aligned for its state (REFUSED), the word at the pc a ``svc 0x3c`` (FAILED, since its
+        ``m`` read went out: K6-H1). Then ``Hg<thread>``,
         ``Pf=<pc+4 or +2, little-endian>``, and a read-back (``Hg``, ``g``) that must show the new pc.
         ``P`` answered ``E..`` changed nothing: ``Failed(catch_stopped)``, still stopped, no latch. A read-back that differs leaves the
         pc unknown: latched (``catch_lost_stopped``). A transport break is the request's own loss."""
