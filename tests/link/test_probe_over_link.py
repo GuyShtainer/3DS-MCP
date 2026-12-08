@@ -547,3 +547,116 @@ async def test_a_delete_that_is_not_settled_keeps_the_record_and_is_not_a_remove
     with pytest.raises(FilesFailed):
         await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)
     assert [e["action"] for e in fence(r)] == ["put"]
+
+
+# ---- SDL-A4 A4-1: the tidy never starts a route detection ---------------------------------------------------------
+async def test_a_delete_after_a_lost_link_runs_no_detection_and_sends_nothing(rig, monkeypatch):
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    second = f"{FOLDER}/scr-{SESSION:08x}-{0x23:08x}.bin"
+    await r.files.put_new(second, b"S" * 100, **{**KW, "seq": 0x23})
+    monkeypatch.setattr(FsOps, "delete", lambda self, p, b=None, rc=None: link.Settled(link.ResultKind.FAILED, "link_lost", "none", "gone"))
+    with pytest.raises(FilesFailed):
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)  # the first delete loses the link: the route is stale
+    refreshes = r.runner.routes.refreshes
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    assert await r.files.delete_probe_own(second, proc8=PROC, session=SESSION, cap_s=5.0) is False  # skipped, kept carried
+    assert r.runner.routes.refreshes == refreshes  # no HELLO/AUTH/STATUS detection ran
+    assert [e["action"] for e in fence(r)] == ["put", "put"]  # both records stay
+
+
+# ---- SDL-A4: the rest of the review fixes and the real-cap tests --------------------------------------------------
+async def test_the_ctor_needs_a_record_callback(rig):  # A4-4
+    r = rig()
+    with pytest.raises(TypeError):
+        LinkProbeFiles(r.runner, r.stock)  # type: ignore[call-arg]
+
+
+async def test_the_deleting_line_names_both_paths(rig):  # A4-5
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=60.0) is True
+    assert tidy_lines(r)[0]["paths"] == [SCR, SCR + ".tmp"]
+
+
+async def test_a_delete_that_could_not_start_leaves_last_route_as_it_was(rig, monkeypatch):  # A4-7
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    assert r.files.last_route == "link"
+    monkeypatch.setattr(FsOps, "delete", lambda self, p, b=None, rc=None: link.Settled(link.ResultKind.FAILED, "unreachable", "none", "no route"))
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is False  # _NotSent: nothing went out
+    assert r.files.last_route == "link"  # nothing was sent on stock either
+    assert [e["action"] for e in fence(r)] == ["put"]
+
+
+async def test_the_transcript_refresh_is_part_of_the_cap_over_the_link(rig, monkeypatch):  # A4-2
+    import anyio  # noqa: PLC0415
+
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    real = r.stock.records.refresh
+
+    async def slow_refresh():
+        await anyio.sleep(0.4)
+        await real()
+
+    r.stock.records.refresh = slow_refresh
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    with pytest.raises(FilesFailed, match="no time is left"):
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=0.3)
+    assert tidy_lines(r) == []  # no line, no packet
+
+
+def _slow_delete(monkeypatch, *, takes_s: float, budgets: list[float]):
+    """A console that is slow to answer a delete: it honours the budget it is GIVEN (as the real link does) and no more."""
+    import time  # noqa: PLC0415
+
+    def slow(self, path, budget_s=None, reconnect_s=None):  # noqa: ANN001, ANN202
+        asked = 3600.0 if budget_s is None else budget_s
+        budgets.append(asked)
+        time.sleep(min(takes_s, asked))
+        if takes_s > asked:
+            return link.Settled(link.ResultKind.UNKNOWN, "no_budget", "none", "the budget ended")
+        return link.Settled(link.ResultKind.OK, "ok", "proof", "")
+
+    monkeypatch.setattr(FsOps, "delete", slow)
+
+
+async def test_a_slow_real_link_delete_ends_inside_the_cap_and_the_gate_deadline(rig, monkeypatch):  # A4-9
+    import time  # noqa: PLC0415
+
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    budgets: list[float] = []
+    _slow_delete(monkeypatch, takes_s=30.0, budgets=budgets)
+    gate_left_s = 0.8  # the caller's time (the tidy passes min(its cap, what the gate has)): the real code must end inside it
+    began = time.monotonic()
+    with pytest.raises(FilesFailed) as caught:
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=gate_left_s)
+    assert time.monotonic() - began <= gate_left_s + 0.5
+    assert budgets and max(budgets) <= gate_left_s  # the real code handed the transport a budget inside the cap
+    assert caught.value.reason.name == "DEADLINE"
+    assert [e["action"] for e in fence(r)] == ["put"]  # the record stays
+
+
+async def test_the_two_deletes_of_one_call_share_one_cap(rig, monkeypatch):  # A4-9
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    budgets: list[float] = []
+    _slow_delete(monkeypatch, takes_s=0.3, budgets=budgets)
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=1.0) is True
+    assert len(budgets) == 2 and budgets[0] <= 1.0 and budgets[1] <= 1.0 - 0.3 + 0.05  # the final's time came off the .tmp's
+
+
+async def test_a_cancelled_real_delete_propagates_and_the_deleting_line_is_there(rig, monkeypatch):  # A4-9
+    import anyio  # noqa: PLC0415
+
+    r = rig()
+    await r.files.put_new(SCR, b"S" * 100, **KW)
+    _slow_delete(monkeypatch, takes_s=0.5, budgets=[])
+    with anyio.move_on_after(0.1) as scope:
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)  # the worker thread is not cut: it ends, then...
+        await anyio.sleep(0)  # ...the cancel lands at the next checkpoint
+    assert scope.cancelled_caught  # the delete did not swallow the cancel
+    assert [e["phase"] for e in tidy_lines(r)] == ["deleting"]  # the line went out before the packet
+    assert [e["action"] for e in fence(r)] == ["put", "removed"]  # the packet was sent and settled, so its record is settled too

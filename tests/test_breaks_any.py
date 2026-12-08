@@ -10,12 +10,13 @@ import pytest
 
 from tests.catch_support import catch_client
 from tests.effects_support import assert_reply_minimal
+from tests.h1_support import fault_reply, reply_once
 from tests.kit6_support import KIT_TEXT, caught, kit_tools, make_source
 from threeds_mcp.gdb.breaks import WatchBook, build_break_tools
 from threeds_mcp.gdb.debugview import DebugSource
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.run.tags import Tag
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Failed, Reason, Refused
 
 pytestmark = pytest.mark.anyio
 
@@ -212,6 +213,21 @@ async def test_any_backtrace_has_no_symbols_and_step_over_works(isolated_env, tm
         step = await specs["n3ds_step_over_break"](None)
         assert "stepped over the breakpoint and continued" in step.text
         assert rig.g.stub.breakpoints == {CODE + 4: 4}
+
+
+async def test_any_step_over_stop_mid_map_read_propagates_failed(isolated_env, tmp_path) -> None:
+    """H1-7: ``in_code`` swallows only a Refused fence; a fault that answers the map read (a Failed) reaches the caller, not "outside the code"."""
+    async with catch_client(tmp_path, flags=ANY) as rig:
+        specs = any_tools(rig)
+        await caught(rig, specs)
+        rig.g.stub.memory[0x1F0000] = bytes(0x11000)
+        await specs["n3ds_break"](None, f"{CODE + 4:#x}")
+        await _stopped(rig, CODE + 4)
+        rig.g.client.catch_session._regions = None  # noqa: SLF001 - the cached map would answer without a packet
+        reply_once(rig.g.stub, b"q", fault_reply(rig.g.stub.attached.pid))  # the first q the map read sends
+        with pytest.raises(Failed) as exc:
+            await specs["n3ds_step_over_break"](None)
+        assert exc.value.reason is Reason.CATCH_STOPPED
 
 
 TOP_CODE, TOP_DATA = 0xFFFFE000, 0xFFFFD000  # the highest pages: the largest addresses an argument can name

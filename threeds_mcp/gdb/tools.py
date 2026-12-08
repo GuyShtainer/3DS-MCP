@@ -511,7 +511,7 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if live.ended is not None and live.ended.why.startswith("lost"):  # N-c: a loss during the watch is UNKNOWN as one after the snapshot
                 raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the check ran ({live.ended.why})")
             if live.ended is not None or live.state == "stopped":  # the app crashed or ended while we watched: that stop is the news
-                raise Refused(Reason.CATCH_STOPPED, f"{live.name} {'ended' if live.ended is not None else 'stopped'} while the check ran ({live.ended.why if live.ended is not None else live.kind or 'a stop'}): read it with n3ds_catch_log")  # N4
+                return failed(Reason.CATCH_STOPPED, f"{live.name} {'ended' if live.ended is not None else 'stopped'} while the check ran ({live.ended.why if live.ended is not None else live.kind or 'a stop'}): read it with n3ds_catch_log")  # N4
             hushed()
             left = getattr(session, "time_left_s", None)
             if left is not None and left() < SNAPSHOT_RESERVE_S:  # B1: nothing is sent unless the reads and the continue fit in what is left
@@ -521,9 +521,9 @@ def build_gdb_tools(console: Console, client: GdbClient, hush_check: Callable[[M
             if live.ended is not None:  # B2: a session lost (or ended) mid-snapshot is never an OK "hung"
                 if live.ended.why.startswith("lost"):
                     raise Unknown(Reason.CATCH_LOST, f"the catch was lost while the threads were read ({live.ended.why})")
-                raise Refused(Reason.CATCH_STOPPED, f"{live.name} ended while the threads were read ({live.ended.why})")
+                return failed(Reason.CATCH_STOPPED, f"{live.name} ended while the threads were read ({live.ended.why})")
             if taken is None or live.state == "stopped":  # N-a: a stop seen while the threads were read is never an OK "hung"
-                raise Refused(Reason.CATCH_STOPPED, f"{live.name} stopped on {live.kind} while the check ran: read it with n3ds_catch_log")
+                return failed(Reason.CATCH_STOPPED, f"{live.name} stopped on {live.kind} while the check ran: read it with n3ds_catch_log")
             stop, threads = taken
             rows = thread_report(stop, threads, live.hook_frames)
             live.hangs += 1

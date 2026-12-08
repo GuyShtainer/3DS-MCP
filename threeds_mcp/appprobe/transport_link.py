@@ -54,13 +54,15 @@ class _NotSent(Exception):
 class LinkProbeFiles:
     """``FilesTransport``'s ``files`` over the link, with ``fallback`` (the vFile ``SdFiles``) as the other route."""
 
-    def __init__(self, runner: LinkRunner, fallback: Any, *, record: Callable[[dict[str, Any]], None] | None = None) -> None:
+    def __init__(self, runner: LinkRunner, fallback: Any, *, record: Callable[[dict[str, Any]], None]) -> None:
         self.runner, self.fallback = runner, fallback
-        self._record = record or (lambda _event: None)
+        self._record = record  # required: the ``deleting`` line (S7) must have somewhere to go
         self._lock = anyio.Lock()
         self._link: link.Link | None = None
         self.last_route = ""  # "link" or "stock": the road the latest call took (tests, status)
         runner.routes.add_lost_hook(self._close_link)  # a lost link or a reboot leaves the kept connection stale (review S1b)
+        runner.routes.add_lost_hook(self._note_lost)
+        self._lost_at: int | None = None  # the route table's ``refreshes`` count when the route was last marked lost
 
     def _close_link(self) -> None:
         link_, self._link = self._link, None
@@ -92,6 +94,14 @@ class LinkProbeFiles:
         up = decision.refusal is None and decision.route == "link"
         self.last_route = "link" if up else "stock"
         return up
+
+    def _note_lost(self) -> None:
+        self._lost_at = self.runner.routes.refreshes
+
+    def _route_is_stale(self) -> bool:
+        """True from a ``mark_lost`` until the next detection: ``decide`` would then run a detection (0.3 s + 3 s per op, outside any
+        cap). Only the tidy asks: it never starts a detection (SDL-A4 A4-1)."""
+        return self._lost_at is not None and self._lost_at == self.runner.routes.refreshes
 
     def _drop(self, why: str) -> None:
         """The link was lost or is unusable: close it, and have the route table detect again before the next call."""
@@ -436,6 +446,7 @@ class LinkProbeFiles:
         gone. True and a ``removed`` line only when both are gone. A delete that does not settle is FAILED (never UNKNOWN: it is a
         tidy, plan section 1) and keeps the record. With the link down: an entry of route ``stock`` goes to the vFile road; an
         entry of route ``link`` (a ``.tmp`` may exist that only the link can reach) sends nothing, keeps its record and returns False."""
+        started = time.monotonic()
         canon = self._canon(path)
         seq = probe_seq_of(canon)
         self._name(canon, ("scr",), proc8=proc8, session=session, seq=seq)
@@ -450,10 +461,13 @@ class LinkProbeFiles:
         tmp = final + TMP_SUFFIX
         if not (wall_allows("delete", final) and wall_allows("delete", tmp)):
             raise Refused(Reason.PATH_POLICY, f"the console's wall does not allow deleting {canon}")
-        cap = max(0.0, min(cap_s, PROBE_DELETE_CAP_S))
+        cap = max(0.0, min(cap_s, PROBE_DELETE_CAP_S) - (time.monotonic() - started))  # the transcript refresh above is part of the cap (A4-2)
         if cap <= 0:
             raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
-        if not await self._on_link():
+        if self._route_is_stale():
+            return False  # a tidy never starts a route detection: nothing is sent, the record stays, a later call tries again
+        decision = await self.runner.decide("probe", link_only=False)  # not stale: a cached decision, no I/O
+        if decision.refusal is not None or decision.route != "link":
             if entry["route"] == "link":
                 return False
             return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap))
@@ -461,8 +475,7 @@ class LinkProbeFiles:
             async with self._lock:
                 gone = await anyio.to_thread.run_sync(self._delete_sync, canon, final, tmp, cap)
         except _NotSent:
-            self.last_route = "stock"
-            return False  # nothing went out; the record stays and a later call tries again
+            return False  # nothing went out: last_route stays as it was (A4-7); the record stays and a later call tries again
         if gone:
             self._fence(canon, "removed")
         return gone
@@ -472,7 +485,7 @@ class LinkProbeFiles:
         settle; ``_NotSent`` only before anything went out."""
         start = time.monotonic()
         try:
-            self._record({"event": "probe_tidy", "path": canon, "phase": "deleting", "route": "link"})
+            self._record({"event": "probe_tidy", "path": canon, "phase": "deleting", "route": "link", "paths": [canon, canon + TMP_SUFFIX]})
         except Exception as exc:  # noqa: BLE001 - no line, no packet (SDL-A2 S7)
             raise FilesFailed(f"delete_probe_own of {canon}: the transcript line could not be written ({type(exc).__name__}); nothing was sent") from exc
         try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -218,6 +219,39 @@ async def test_a_stop_during_the_wait_is_catch_stopped(isolated_env, tmp_path) -
         assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED  # S4: bytes went out, so not REFUSED
         assert result.data["last_value"] == 0 and result.data["polls"] == 1
         assert "stop" in result.text.lower() and "n3ds_catch_end" in result.text  # the fix line now covers FAILED
+
+
+async def test_a_stop_on_the_first_poll_is_failed_not_refused(isolated_env, tmp_path) -> None:
+    """H2-1: the first poll's bytes went out (polls is still 0 when the stop answers): FAILED, never REFUSED."""
+    async with catch_client(tmp_path) as rig:
+        fake = FakeTime()
+        _, specs = await wait_tool(rig, tmp_path, fake)
+        live = rig.g.client.catch_session
+
+        async def stops_on_first(*_args: Any, **_kw: Any) -> bytes:
+            live.state, live.kind = "stopped", "fault"
+            raise Refused(Reason.CATCH_STOPPED, "stopped")
+
+        live.read = stops_on_first  # type: ignore[method-assign]
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", 7, 30)
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED
+        assert result.data["polls"] == 0
+
+
+async def test_a_clean_exit_during_the_wait_is_failed_not_refused(isolated_env, tmp_path) -> None:
+    """H2-2: the catch ended (not lost) after polls were sent: FAILED not_caught, never REFUSED."""
+    async with catch_client(tmp_path) as rig:
+        fake = FakeTime()
+        _, specs = await wait_tool(rig, tmp_path, fake)
+        put(rig, 0)
+
+        async def exits(n: int) -> None:
+            rig.g.client.catch_session.ended = SimpleNamespace(why="exited", result="ok", latched=False)
+
+        fake.on_sleep = exits
+        result = await specs["n3ds_wait_for_global"](None, "g_counter", 7, 30)
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.NOT_CAUGHT
+        assert result.data["polls"] == 1 and "exited" in result.text
 
 
 async def test_an_e_reply_is_gdb_unavailable_and_keeps_the_catch(isolated_env, tmp_path) -> None:

@@ -10,7 +10,8 @@ from tests.kit6_support import G_BSS, G_COUNTER, G_RO, G_SPLIT, KIT_TEXT, MAIN, 
 from tests.test_tool_groups import selection_for, wired
 from threeds_mcp.gdb.breaks import WatchBook
 from threeds_mcp.gdb.rsp import RspError, frame
-from threeds_mcp.server.results import Reason, Refused, ResultClass, Unknown
+from tests.h1_support import fault_reply, reply_once
+from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, Unknown
 
 pytestmark = pytest.mark.anyio
 
@@ -433,7 +434,9 @@ async def test_step_over_fault_restores(isolated_env, tmp_path) -> None:
         await _at_break(rig, specs)
         pid = rig.g.stub.attached.pid
         rig.g.stub.c_replies = [b"T0bthread:p%x.%x;core:0;" % (pid, pid)]
-        await refused(specs["n3ds_step_over_break"](None), Reason.CATCH_STOPPED)
+        with pytest.raises(Failed) as exc:  # H1-2: the z, Z and c went out, so FAILED (was REFUSED)
+            await specs["n3ds_step_over_break"](None)
+        assert exc.value.reason is Reason.CATCH_STOPPED
         assert rig.g.stub.breakpoints == {MAIN + 4: 4} and rig.g.client.catch_session.state == "stopped"
 
 
@@ -574,13 +577,16 @@ async def test_continue_after_watch_stop(isolated_env, tmp_path) -> None:
 
 
 async def test_step_over_process_exit_is_not_caught(isolated_env, tmp_path) -> None:
-    """N1, B20: the app exits during the step (a W reply to the c): the catch is over, and the tool says so."""
+    """N1, B20, H1-1: the app exits during the step (a W reply to the c): the catch is over, and the tool says so. The z, Z and c went
+    out, so the answer is FAILED, never REFUSED."""
     async with catch_client(tmp_path, flags=FLAGS) as rig:
         specs = kit_tools(rig, make_source(tmp_path))
         await caught(rig, specs)
         await _at_break(rig, specs)
         rig.g.stub.c_replies = [b"W00"]
-        await refused(specs["n3ds_step_over_break"](None), Reason.NOT_CAUGHT)
+        with pytest.raises(Failed) as exc:
+            await specs["n3ds_step_over_break"](None)
+        assert exc.value.reason is Reason.NOT_CAUGHT
         assert rig.g.client.catch_session is None or rig.g.client.catch_session.ended is not None
 
 
@@ -673,3 +679,17 @@ async def test_continue_send_failure_leaves_the_state_stopped(isolated_env, tmp_
         with pytest.raises(RspError):
             await live.continue_()
         assert live.state == "stopped"
+
+
+async def test_step_over_stop_mid_first_clear_latches(isolated_env, tmp_path) -> None:
+    """H1-5: a fault answers the step-over's first ``z``: the point is half-cleared, so the loss is latched UNKNOWN, never a bare FAILED."""
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        specs = kit_tools(rig, make_source(tmp_path))
+        await caught(rig, specs)
+        await _at_break(rig, specs)
+        live = rig.g.client.catch_session
+        reply_once(rig.g.stub, b"z0,", fault_reply(rig.g.stub.attached.pid))
+        with pytest.raises(Unknown) as exc:
+            await specs["n3ds_step_over_break"](None)
+        assert exc.value.reason is Reason.CATCH_LOST
+        assert live.ended is not None and live.ended.latched

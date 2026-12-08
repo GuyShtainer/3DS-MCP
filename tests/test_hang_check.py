@@ -19,7 +19,7 @@ from threeds_mcp.gdb.hang import HangDeps, SourceFailed, SourceUnavailable
 from threeds_mcp.gdb.rawbytes import check_no_raw_bytes
 from threeds_mcp.gdb.unwind import frame_hook
 from threeds_mcp.screens.image import Pixels, encode_png
-from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.results import Reason, Refused, ResultClass
 
 pytestmark = pytest.mark.anyio
 
@@ -538,10 +538,9 @@ async def test_a_fault_mid_snapshot_ends_the_read_and_is_not_resumed(isolated_en
             raise Refused(Reason.CATCH_STOPPED, "stopped")
 
         session.read_stack = faulting  # type: ignore[method-assign]
-        with pytest.raises(Refused) as why:
-            await specs["n3ds_hang_check"](None, 5, "probe")
+        result = await specs["n3ds_hang_check"](None, 5, "probe")  # H2-3: the \x03 and the reads went out, so FAILED, never REFUSED
         await anyio.sleep(0.1)
-        assert why.value.reason is Reason.CATCH_STOPPED and len(calls) == 1
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED and len(calls) == 1
         assert after_interrupt(rig.g.stub)[-1] != "continue"
 
 
@@ -571,6 +570,23 @@ async def test_a_process_that_ended_during_the_watch_says_ended(isolated_env, tm
             return got
 
         probe.service.counters = counters_then_exit  # type: ignore[method-assign]
-        with pytest.raises(Refused) as why:
-            await specs["n3ds_hang_check"](None, 5, "probe")
-        assert why.value.reason is Reason.CATCH_STOPPED and "ended while the check ran (exited)" in why.value.text
+        result = await specs["n3ds_hang_check"](None, 5, "probe")  # H2-3: the watch sent its reads, so FAILED, never REFUSED
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED
+        assert "ended while the check ran (exited)" in result.text
+
+
+async def test_a_process_that_ended_mid_snapshot_is_failed_not_refused(isolated_env, tmp_path) -> None:
+    """H2-3: the \x03 went out, then the process ended (not lost): FAILED catch_stopped, never REFUSED."""
+    probe = ProbeRig()
+    probe.app.frozen_at = probe.world.t - 1.0
+    async with catch_client(tmp_path) as rig:
+        specs, session = await caught(rig, probe=probe)
+
+        async def ends_mid_snapshot() -> None:
+            session.ended = SimpleNamespace(why="exited", result="ok", latched=False)  # type: ignore[assignment]
+            return None
+
+        session.snapshot_interrupted = ends_mid_snapshot  # type: ignore[method-assign]
+        result = await specs["n3ds_hang_check"](None, 5, "probe")
+        assert result.cls is ResultClass.FAILED and result.reason is Reason.CATCH_STOPPED
+        assert "ended while the threads were read (exited)" in result.text

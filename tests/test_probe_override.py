@@ -535,6 +535,40 @@ async def test_a_failed_delete_leaves_the_answer_ok_with_a_note_and_is_asked_aga
     assert tidied(rig) == [scr, scr] and scr not in rig.files.records.entries
 
 
+async def test_the_tidy_stops_after_the_first_failure_of_a_call(tmp_path) -> None:  # [F] (SDL-A4 A4-1)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path, times=2)
+    first, second = scr_paths(rig)
+    rig.files.fail_next["tidy_delete"] = FilesFailed("the delete did not settle", Reason.LINK_LOST)
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [first]  # the link may be lost: the second candidate waits for the next call
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [first, second, first]  # the failed one went to the back of the line
+
+
+async def test_a_script_whose_delete_keeps_failing_is_given_up_after_three_tries_with_a_line(tmp_path) -> None:  # [F] (SDL-A4 A4-3)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path)
+    (scr,) = scr_paths(rig)
+    for _ in range(3):
+        rig.files.fail_next["tidy_delete"] = FilesFailed("the delete did not settle", Reason.LINK_ERROR)
+        await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [scr] * 3
+    (given_up,) = tidy_notes(rig, "given_up")
+    assert given_up["path"] == scr and given_up["attempts"] == 3
+    await rig.service.counters("testapp", rig.effect())
+    assert tidied(rig) == [scr] * 3  # never asked a fourth time
+    assert not rig.service.transport._carried and not rig.service.transport._tidy_failures  # noqa: SLF001
+
+
+async def test_a_renewed_session_drops_the_old_sessions_carried_keys(tmp_path) -> None:  # [G] (SDL-A4 A4-8)
+    rig = Rig(minor=2)
+    await run_script(rig, tmp_path, times=2)
+    assert len(rig.service.transport._carried) == 2  # noqa: SLF001
+    rig.service.transport.renew_session()
+    assert rig.service.transport._carried == {}  # noqa: SLF001
+
+
 async def test_a_slow_delete_never_turns_ok_into_failed_deadline(tmp_path) -> None:  # [F] (B2)
     rig = Rig(minor=2)
     await run_script(rig, tmp_path)
