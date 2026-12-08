@@ -17,6 +17,7 @@ from tests import catch_support
 from tests.catch_support import catch_client
 from tests.fakes import gdb as fakes_gdb
 from tests.fakes.gdb import FakeRspStub
+from tests.h1_support import reply_once
 from tests.kit6_support import caught, kit_tools, make_source
 from threeds_mcp.gdb.catch import packet_allowed
 from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
@@ -149,11 +150,23 @@ async def test_misaligned_pc_stays_stopped(isolated_env, tmp_path, pc, cpsr) -> 
 
 
 async def test_word_at_pc_not_an_svc_stays_stopped(isolated_env, tmp_path) -> None:
+    """H1-4: the ``m`` went out (and answered), so the answer is FAILED, never REFUSED; no P, c or H follows."""
     async with svc_stop(tmp_path, code=(0xE1A00000).to_bytes(4, "little")) as (_rig, specs, live, stub):
         mark = len(stub.log)
-        with pytest.raises(Refused) as exc:
+        with pytest.raises(Failed) as exc:
             await specs["n3ds_continue"](None)
         assert exc.value.reason is Reason.CATCH_STOPPED
+        assert not any(p[:1] in "PcH" for p in stub.log[mark:]) and live.state == "stopped"
+
+
+async def test_unreadable_word_at_pc_stays_stopped(isolated_env, tmp_path) -> None:
+    """H1-4: the ``m`` answered an error: bytes went out, so FAILED catch_stopped; nothing else is sent."""
+    async with svc_stop(tmp_path) as (_rig, specs, live, stub):
+        reply_once(stub, b"m", b"E01")
+        mark = len(stub.log)
+        with pytest.raises(Failed) as exc:
+            await specs["n3ds_continue"](None)
+        assert exc.value.reason is Reason.CATCH_STOPPED and "could not be read" in exc.value.text
         assert not any(p[:1] in "PcH" for p in stub.log[mark:]) and live.state == "stopped"
 
 
@@ -227,7 +240,7 @@ async def test_restop_blocks_catch_end(isolated_env, tmp_path) -> None:
     async with svc_stop(tmp_path) as (_rig, specs, live, stub):
         stub.always_restop = True
         mark = len(stub.log)
-        with pytest.raises(Refused) as exc:
+        with pytest.raises(Failed) as exc:  # H1-3: the P and c went out, so FAILED, never REFUSED
             await specs["n3ds_catch_end"](None)
         assert exc.value.reason is Reason.CATCH_STOPPED and live.ended is None and not any(p.startswith("D") for p in stub.log[mark:])
 

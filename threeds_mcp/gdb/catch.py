@@ -893,9 +893,9 @@ class CatchSession:
         try:
             code = int.from_bytes(await self._m(pc, width), "little")
         except RspError as exc:
-            raise Refused(Reason.CATCH_STOPPED, f"an unknown break (the instruction could not be read: {exc}): the app stays stopped") from exc
+            raise Failed(Reason.CATCH_STOPPED, f"an unknown break (the instruction could not be read: {exc}): the app stays stopped") from exc  # H1-4: the m went out
         if code != (SVC_THUMB if thumb else SVC_ARM):
-            raise Refused(Reason.CATCH_STOPPED, "an unknown break (the instruction at the pc is not a svc 0x3c): the app stays stopped")
+            raise Failed(Reason.CATCH_STOPPED, "an unknown break (the instruction at the pc is not a svc 0x3c): the app stays stopped")  # H1-4: the m went out
         new_pc = pc + width
         if await self.request(f"Hg{stop.thread}", "ok") != b"OK":
             raise Failed(Reason.CATCH_STOPPED, "the stub did not select the stopped thread; nothing was changed, the app stays stopped")
@@ -1004,7 +1004,7 @@ class CatchSession:
         ``E`` reply raises ``RspError`` carrying it, which the tool maps. The record learns ``any_z`` before the packet goes."""
         self.any_z = True
         self._record(self.state)
-        reply = await self.request(f"Z{kind},{address:x},{size:x}", "ok")
+        reply = await self._point_request(f"Z{kind},{address:x},{size:x}", "the points table and the stub may differ after the Z")
         if reply != b"OK":
             raise PointRefused(f"the stub refused Z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}", reply.decode("ascii", "replace"))
         self.points[(kind, address, size)] = label
@@ -1013,11 +1013,22 @@ class CatchSession:
         if original:
             self.point_bytes[(kind, address, size)] = original
 
+    async def _point_request(self, packet: str, what: str) -> bytes:
+        """H1-6: a ``Z``/``z`` whose answer is a stop leaves the points table and the stub apart (the packet may or may not have acted),
+        so the loss is latched UNKNOWN and never reconciled. A process exit (the catch already ended) stays the request's own FAILED."""
+        try:
+            return await self.request(packet, "ok")
+        except Failed as exc:
+            if self.ended is not None:
+                raise
+            await self.lose(f"a stop answered {packet_head(packet)!r}: {what}", force_latch=True)
+            raise Unknown(Reason.CATCH_LOST, f"a stop answered the {packet_head(packet)} request; {what}: reboot the console") from exc
+
     async def clear_point(self, kind: int, address: int, size: int) -> None:
         """``z`` with the exact kind, address and size that were set (R3); a point never set is refused with nothing sent."""
         if (kind, address, size) not in self.points:
             raise Refused(Reason.BAD_ARGUMENT, "that break or watch is not set on this session")
-        reply = await self.request(f"z{kind},{address:x},{size:x}", "ok")
+        reply = await self._point_request(f"z{kind},{address:x},{size:x}", "the points table and the stub may differ after the z")
         if reply != b"OK":
             raise RspError(f"the stub refused z{kind}: {reply[:8].decode('ascii', 'replace') or 'no support'}")
         del self.points[(kind, address, size)]
@@ -1242,7 +1253,7 @@ class CatchSession:
         if self.state == "stopped" and self.kind == "svcbreak" and not kill_if_stopped and not kill:
             again = await self.continue_past_svcbreak()  # the app's own break: step past it, run, then the running-app path below
             if again is not None:
-                raise Refused(Reason.CATCH_STOPPED, f"{again.text()}; it stays stopped: {STOPPED_EXITS}")
+                raise Failed(Reason.CATCH_STOPPED, f"{again.text()}; it stays stopped: {STOPPED_EXITS}")  # H1-3: the P and c went out
             if self.ended is not None:  # the session ended during the watch: no D went out, so it is never "detached" (C1-E 1)
                 if self.ended.why == "exited":
                     return "exited"
@@ -1277,7 +1288,13 @@ class CatchSession:
                 raise Unknown(Reason.CATCH_LOST, "a break could not be cleared before the detach") from exc
         if self.mode == NEXT_APP:
             self._eof_expected = True
-        reply = await self.request(f"D;{self.pid:x}", "any")
+        try:
+            reply = await self.request(f"D;{self.pid:x}", "any")
+        except Failed as exc:  # H1-6: a stop answered the D: whether the stub detached is unknown
+            if self.ended is not None:
+                raise
+            await self.lose("a stop answered the detach: whether the stub detached is unknown", force_latch=True)
+            raise Unknown(Reason.CATCH_LOST, "a stop answered the detach; the app may or may not be detached") from exc
         if reply != b"OK":
             await self.lose(f"detach not confirmed (answered {reply[:24]!r})", force_latch=True)
             raise Unknown(Reason.CATCH_LOST, "the detach was not confirmed")
