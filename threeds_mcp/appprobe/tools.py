@@ -1,4 +1,5 @@
-"""The probe tools (PLAN 5): ``n3ds_probe_status``, ``_counters``, ``_log``, ``_frame``, ``_hush`` and ``_mem``.
+"""The probe tools (PLAN 5): ``n3ds_probe_status``, ``_counters``, ``_log``, ``_frame``, ``_hush`` and ``_mem`` (and the ABI 1.2 and 1.3
+input tools, ``_record_get`` among them).
 
 All are console tools behind the gate (``needs_gdb``: osdata). Each tool's pre-body checks are its ``ToolSpec.precheck`` (also
 returned by name from :func:`build_probe_tools`; the gate runs it before check 7, so a refusal sends zero console packets) and run again at the top of the body (idempotent).
@@ -17,8 +18,9 @@ from threeds_mcp.appprobe.frame import FORMAT_NAMES
 from threeds_mcp.appprobe.ring import dump_bytes
 from threeds_mcp.appprobe.request import CMD_DUMP_FRAMES, CMD_DUMP_TOUCHES, RING_MAX_LAST, CMD_OVERRIDE, CMD_OVERRIDE_CLEAR, CMD_RECORD, CMD_SCRIPT, RECORD_MAX_FRAMES, SCRIPT_MAX_BYTES
 from threeds_mcp.appprobe.service import DEFAULT_LOG_BYTES, ProbeService
-from threeds_mcp.appprobe.transport_files import Effect, ProbeFailed
+from threeds_mcp.appprobe.transport_files import PRE_MARKER_SLACK_S, Effect, ProbeFailed, Timing
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
+from threeds_mcp.files.service import PROBE_DELETE_CAP_S
 from threeds_mcp.screens.tools import ImageResult
 from threeds_mcp.server.deadlines import (
     ToolBudget,
@@ -111,6 +113,10 @@ def build_probe_tools(
     def record_budget(args: Mapping[str, Any]) -> ToolBudget:
         return probe_command_budget(cal, CMD_RECORD)
 
+    def record_get_budget(args: Mapping[str, Any]) -> ToolBudget:
+        timing = Timing.of(cal)  # the size stat, one whole read, the delete's cap and its slack
+        return ToolBudget.of(10.0 + timing.put_s + timing.transfer_s(SCRIPT_MAX_BYTES) + PROBE_DELETE_CAP_S + PRE_MARKER_SLACK_S)
+
     def ring_budget(args: Mapping[str, Any]) -> ToolBudget:
         kind = "touches" if args.get("kind") == "touches" else "frames"
         last = args.get("last", 600)
@@ -149,6 +155,9 @@ def build_probe_tools(
         frames = args.get("frames")
         if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= RECORD_MAX_FRAMES:
             raise Refused(Reason.BAD_ARGUMENT, f"frames must be 1 to {RECORD_MAX_FRAMES}")
+
+    def pre_record_get(args: Mapping[str, Any]) -> None:
+        service.record_target(str(args.get("app", "")), args.get("file", ""))  # type: ignore[arg-type]
 
     def pre_ring(args: Mapping[str, Any]) -> None:
         service.check_hush(service.manifest_of(str(args.get("app", ""))))
@@ -271,8 +280,9 @@ def build_probe_tools(
     async def n3ds_probe_record(session: GateSession, app: str, frames: int) -> ToolResult:
         """Record the app's input (keys, touch, circle pad as the app read them, after any override) for frames frames (1 up to
         the app's recording buffer, 3600 by default; a larger request is answered range) from its next scan; the app writes the recording, in the script format with
-        magic MCPT, to the file rec-<session>-<seq>.bin in its probe folder once it is done; the file this returns names it. It stays
-        on the card (no tool reads or deletes it yet). A second record while one is pending answers busy.
+        magic MCPT, to the file rec-<session>-<seq>.bin in its probe folder once it is done; the file this returns names it. The app
+        writes it; n3ds_probe_record_get copies it to the run folder and then deletes it from the card. A second record while one is
+        pending answers busy.
         The run is tagged "inputs overridden"."""
         pre_record({"app": app, "frames": frames})
         try:
@@ -280,6 +290,20 @@ def build_probe_tools(
         except ProbeFailed as exc:
             return _failed(exc)
         return ok(f"{app} records {data['frames']} frames", **data)
+
+    async def n3ds_probe_record_get(session: GateSession, app: str, file: str) -> ToolResult:
+        """Copy a recording the app wrote (the file n3ds_probe_record returned: rec-<session>-<seq>.bin in the app's probe folder, of
+        this server session) to probe/ in the run folder, check it (magic MCPT, size, CRC-32), and only then delete it from the SD
+        card. A recording that is missing (the app is not done), too big or bad is FAILED and stays on the card. The reply carries
+        file (the copy), frames, bytes and deleted: false when the delete did not happen (it is a note in the transcript; the copy is
+        safe and a second call tries the delete again). Only a rec- name of this session is read; any other name is refused before
+        a packet."""
+        pre_record_get({"app": app, "file": file})
+        try:
+            data = await service.record_get(app, effect_of(session), file)
+        except ProbeFailed as exc:
+            return _failed(exc)
+        return ok(f"{app}: {data['frames']}-frame recording saved" + ("" if data["deleted"] else " (still on the card)"), **data)
 
     async def n3ds_probe_ring(session: GateSession, app: str, kind: str = "frames", last: int = 600) -> ToolResult:
         """Read the app's frame hash ring (kind frames: per frame its CRC-32 of each buffer the app hashed, the ticks since the
@@ -308,13 +332,14 @@ def build_probe_tools(
         ToolSpec("n3ds_probe_override_clear", n3ds_probe_override_clear, Kind.CONSOLE, n3ds_probe_override_clear.__doc__ or "", clear_budget, needs_gdb=False, precheck=pre_clear, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_script", n3ds_probe_script, Kind.CONSOLE, n3ds_probe_script.__doc__ or "", script_budget, needs_gdb=False, precheck=pre_script, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_record", n3ds_probe_record, Kind.CONSOLE, n3ds_probe_record.__doc__ or "", record_budget, needs_gdb=False, precheck=pre_record, reasons=WRITE_RACE),
+        ToolSpec("n3ds_probe_record_get", n3ds_probe_record_get, Kind.CONSOLE, n3ds_probe_record_get.__doc__ or "", record_get_budget, needs_gdb=False, precheck=pre_record_get, reasons=WRITE_RACE),
         ToolSpec("n3ds_probe_ring", n3ds_probe_ring, Kind.CONSOLE, n3ds_probe_ring.__doc__ or "", ring_budget, needs_gdb=False, precheck=pre_ring, reasons=WRITE_RACE | {Reason.RING_HASH_MISMATCH}),
     ]  # fmt: skip
     prechecks: dict[str, Callable[[Mapping[str, Any]], None]] = {
         "n3ds_probe_status": pre_status, "n3ds_probe_counters": pre_counters, "n3ds_probe_log": pre_log,
         "n3ds_probe_frame": pre_frame, "n3ds_probe_hush": pre_hush, "n3ds_probe_override": pre_override,
         "n3ds_probe_override_clear": pre_clear, "n3ds_probe_script": pre_script, "n3ds_probe_record": pre_record,
-        "n3ds_probe_ring": pre_ring,
+        "n3ds_probe_record_get": pre_record_get, "n3ds_probe_ring": pre_ring,
     }  # fmt: skip
 
     if memory is not None:

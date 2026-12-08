@@ -455,15 +455,16 @@ def encode_script(
     return magic + struct.pack("<IIIQII", 2, len(frames), crc32(body), start_tick or 0, SCRIPT_FLAG_FREEZE if freeze else 0, 0) + body
 
 
-def check_script(data: bytes) -> int:
+def check_script(data: bytes, *, magic: bytes = SCRIPT_MAGIC) -> int:
     """The frame count of a good script file (version 1, or version 2 from ABI 1.3); ``ValueError`` (the words say why) for a
     short, long, wrong-magic, wrong-version, bad-flags or bad-CRC file. The same rules the app applies
-    (``mcpprobe_ovr_script_check``), so a bad file never goes to the card."""
+    (``mcpprobe_ovr_script_check``), so a bad file never goes to the card. ``magic`` is ``MCPT`` for a recording
+    (:func:`check_record`)."""
     data = bytes(data)
     if len(data) < SCRIPT_HEADER_BYTES:
         raise ValueError(f"the script file is {len(data)} bytes, shorter than its 16-byte header")
-    if data[0:4] != SCRIPT_MAGIC:
-        raise ValueError("the script file does not start with MCPS")
+    if data[0:4] != magic:
+        raise ValueError(f"the script file does not start with {magic.decode('ascii')}")
     version, frames, crc = struct.unpack_from("<III", data, 4)
     if version not in (1, 2):
         raise ValueError(f"script version {version}, expected 1 or 2")
@@ -478,6 +479,15 @@ def check_script(data: bytes) -> int:
             raise ValueError("the script header has unknown flags or a nonzero reserved word")
     if crc32(data[head:]) != crc:
         raise ValueError("the script's CRC-32 does not match its frames")
+    return frames
+
+
+def check_record(data: bytes) -> int:
+    """The frame count of a good recording (``rec-`` file: magic ``MCPT``, then the script format's version 1 header, frame count
+    and CRC-32 of the frames); ``ValueError`` for anything else. A recording is never a version 2 file."""
+    frames = check_script(data, magic=RECORD_MAGIC)
+    if struct.unpack_from("<I", data, 4)[0] != 1:
+        raise ValueError("a recording is a version 1 file")
     return frames
 
 

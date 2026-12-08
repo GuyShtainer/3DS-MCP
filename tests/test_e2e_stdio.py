@@ -165,6 +165,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
                            ("n3ds_probe_ring", {"app": "testapp", "kind": "frames", "last": 10})):  # fmt: skip
             text = await rig.call(tool, **args)
             assert text.startswith("REFUSED probe_abi") and "nothing was sent" in text, (tool, text)
+        text = await rig.call("n3ds_probe_record_get", app="testapp", file="rec-00000001-00000001.bin")  # SDL-A5: another session's name is refused before any packet
+        assert text.startswith("REFUSED path_policy") and "this session" in text, text
         text = await rig.call("n3ds_probe_hush", app="testapp", seconds=1)  # last of the probe tools: it closes the app to us
         assert text.startswith("OK") and data_of(text)["seconds"] == 1, text
         for tool, args in (("n3ds_probe_status", {"app": "testapp"}), ("n3ds_peek", {"app": "testapp", "names": ["g_frame"]})):

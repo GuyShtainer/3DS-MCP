@@ -53,10 +53,12 @@ from threeds_mcp.appprobe.request import (
     MIN_MINOR,
     RECORD_MAX_FRAMES,
     RING_MAX_LAST,
+    SCRIPT_MAX_BYTES,
     RESULT_BAD_SCREEN,
     RESULT_NO_EYE,
     RESULT_NO_FRAME,
     RESULT_TOO_BIG,
+    check_record,
     check_script,
     encode_override_fields,
     pack_sound_arg,
@@ -71,6 +73,7 @@ from threeds_mcp.appprobe.sound import StartAnswer, parse_start_answer
 from threeds_mcp.appprobe.transport_files import (
     Answer,
     AppLink,
+    PRE_MARKER_SLACK_S,
     Effect,
     FilesTransport,
     NeedHello,
@@ -80,7 +83,7 @@ from threeds_mcp.appprobe.transport_files import (
     Timing,
     decode_failure,
 )
-from threeds_mcp.files.service import FilesFailed
+from threeds_mcp.files.service import _PROBE_NAMES, PROBE_DELETE_CAP_S, FilesFailed
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.screens.image import ImageError, Pixels, encode_png
@@ -858,6 +861,87 @@ class ProbeService:
         _status, taken = self._override_result(answer, "record")
         name = record_name(self.transport.session, answer.seq)
         return {"frames": taken, "file": f"{ctx.link.folder}/{name}", "tags": [Tag.INPUTS_OVERRIDDEN.value]}
+
+    def record_target(self, app: str, file: str) -> tuple[Manifest, str, str, int, int]:
+        """(manifest, folder, file name, session, seq) of the ``rec-`` file ``file`` names, or ``Refused``; nothing is sent.
+
+        ``file`` is the path ``n3ds_probe_record`` returned (or its bare name): a ``rec-<s>-<q>.bin`` directly in the app's own probe
+        folder, of THIS server session (the delete fence knows no other)."""
+        manifest = self.manifest_of(app)
+        self.check_hush(manifest)
+        folder = f"{PROBE_ROOT}/{mailbox_name(manifest)}"
+        name = file.rpartition("/")[2] if isinstance(file, str) else ""
+        found = _PROBE_NAMES["rec"].fullmatch(name)
+        if found is None or not isinstance(file, str) or file not in (name, f"{folder}/{name}"):
+            raise Refused(Reason.BAD_ARGUMENT, f"file must be a rec-<session>-<seq>.bin of {folder}/ (the path n3ds_probe_record returned)")
+        session, seq = int(found.group(1), 16), int(found.group(2), 16)
+        if session != self.transport.session:
+            raise Refused(Reason.PATH_POLICY, f"{name} was asked for in another server session: only a recording of this session is fetched")
+        return manifest, folder, name, session, seq
+
+    @_scoped
+    async def record_get(self, app: str, effect: Effect, file: str) -> dict[str, Any]:
+        """Copy the recording ``file`` (a ``rec-`` of this session) from the card to ``probe/`` in the run folder, check it (magic
+        ``MCPT``, size, CRC-32), then delete it from the card (SDL-A5). A copy that is missing, too big, bad or not saved deletes
+        nothing. A delete that fails or has no time left is a transcript note only: the answer stays OK with ``deleted`` false."""
+        manifest, folder, name, session, seq = self.record_target(app, file)
+        path, proc8 = f"{folder}/{name}", mailbox_name(manifest)
+        own = {"proc8": proc8, "session": session, "seq": seq}
+        try:
+            size = await self.files.probe_size(path, **own)
+            if size is None:
+                raise ProbeFailed(Reason.PROBE_NO_ANSWER, f"{name} is not on the card (the app has not finished the recording, or it was fetched already)")
+            if size > SCRIPT_MAX_BYTES:
+                raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"{name} is {size} bytes, more than any recording ({SCRIPT_MAX_BYTES}); nothing was deleted")
+            data = bytes(await self.files.get_probe_answer(path, **own))
+        except FileNotFoundError as exc:
+            raise ProbeFailed(Reason.PROBE_NO_ANSWER, f"{name} is not on the card (the app has not finished the recording, or it was fetched already)") from exc
+        except FilesFailed as exc:
+            raise ProbeFailed(exc.reason, f"{name} could not be read: {exc.text}; nothing was deleted") from exc
+        try:
+            frames = check_record(data)
+        except ValueError as exc:
+            raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"{name} is not a good recording ({exc}); it stays on the card") from exc
+        saved = self._save_record(name, data)
+        data_out: dict[str, Any] = {"file": saved, "frames": frames, "bytes": len(data), "source": path}
+        data_out["deleted"] = await self._delete_fetched(path, proc8, session, effect)
+        return data_out
+
+    def _save_record(self, name: str, data: bytes) -> str:
+        """``probe/<name>`` in the run folder, read back to the same length; ``ProbeFailed`` (nothing is deleted) when it cannot be kept."""
+        info = self.run.current()
+        if info is None or not Path(info.folder).is_dir():
+            raise ProbeFailed(Reason.INTERNAL, f"there is no run folder to keep {name} in (n3ds_run_start first); it stays on the card")
+        target = Path(info.folder) / "probe" / name
+        try:
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(data)
+            if target.stat().st_size != len(data):
+                raise OSError("the saved file is not the size written")
+        except OSError as exc:
+            raise ProbeFailed(Reason.INTERNAL, f"{name} could not be saved to the run folder ({type(exc).__name__}); it stays on the card") from exc
+        return str(target)
+
+    async def _delete_fetched(self, path: str, proc8: str, session: int, effect: Effect) -> bool:
+        """The tidy of a fetched ``rec-`` (SDL-A5): only with ``PROBE_DELETE_CAP_S`` and the slack left of the gate's time. Any
+        ``Exception`` is a transcript note and False, never a change of the result; a cancel is not an Exception and propagates."""
+        delete = getattr(self.files, "delete_probe_own", None)
+        if delete is None:
+            return False
+        if effect.time_left_s() < PROBE_DELETE_CAP_S + PRE_MARKER_SLACK_S:
+            self._tidy_note({"event": "probe_tidy", "path": path, "phase": "skipped", "error": "no time was left for the delete"})
+            return False
+        try:
+            return bool(await delete(path, proc8=proc8, session=session, cap_s=PROBE_DELETE_CAP_S))
+        except Exception as exc:  # noqa: BLE001 - a tidy never changes the call's result (plan section 1)
+            self._tidy_note({"event": "probe_tidy", "path": path, "phase": "failed", "error": f"{type(exc).__name__}: {exc}"})
+            return False
+
+    def _tidy_note(self, entry: dict[str, Any]) -> None:
+        try:
+            self.run.record(entry)
+        except Exception:  # noqa: BLE001 - the note is the least important line there is
+            LOG.warning("probe tidy note could not be written: %s", entry, exc_info=True)
 
     @_scoped
     async def ring(self, app: str, effect: Effect, kind: str = "frames", last: int = 600) -> dict[str, Any]:

@@ -15,6 +15,9 @@ import zlib
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 
+from typing import Any
+
+from threeds_mcp.appprobe import request as rq
 from threeds_mcp.files.service import FilesFailed, ProbeNameTaken, PutNewResult
 from threeds_mcp.server.results import Reason, Refused, Unknown
 
@@ -190,6 +193,7 @@ class FakeApp:
         self.screen_slots = False
         self.ovr_mask, self.ovr_playing, self.ovr_seen = 0, False, False  # K9b: what the app would publish about cmds 6 to 9
         self.scripts: list[bytes] = []  # the scr- file each cmd 8 found
+        self.write_rec = True  # a cmd 9 makes the app write its rec- file (a test sets False for an app that never finishes)
         self.build_id = "0123456789ab+probe"
         self.poll_ms = int(poll_s * 1000)
         self.session: int | None = None
@@ -391,6 +395,9 @@ class FakeApp:
         elif 6 <= cmd <= 9:
             if cmd == 8:
                 self.scripts.append(self.sd.names.get(f"scr-{cand.session:08x}-{cand.seq:08x}.bin", b""))
+            if cmd == 9 and self.override_status == 0 and self.write_rec:  # the app writes the recording in place (the file the record tool names)
+                frames = [(i & 0xFFF, 0, 0, 0, 0) for i in range(min(arg, 50) or 1)]
+                self.sd.names[f"rec-{cand.session:08x}-{cand.seq:08x}.bin"] = rq.encode_script(frames, magic=rq.RECORD_MAGIC)
             payload = struct.pack("<II", self.override_status, arg if cmd in (8, 9) else 0)
             self.commands.append((cmd, arg, raw_fields))
             self.ovr_seen = True
@@ -483,6 +490,9 @@ class FakeProbeFiles:
     on_step: Callable[[str, str], None] | None = None  # called at the start of every step (step, name)
     records: FakeProbeRecords = field(default_factory=lambda: FakeProbeRecords())  # the own_probe fence the transport's tidy reads
     tidy_calls: list[tuple[str, float]] = field(default_factory=list)  # (path, cap_s) of every delete_probe_own that was called
+
+    def __post_init__(self) -> None:
+        self.records.owner = self
 
     def _step(self, step: str, cost: float, name: str = "") -> None:
         self.log.append((step, name, self.world.t))
@@ -588,6 +598,16 @@ class FakeProbeRecords:
 
     def __init__(self) -> None:
         self.entries: dict[str, dict[str, str]] = {}
+        self.owner: Any = None
+        self.fail_asked: Exception | None = None
+
+    def probe_asked(self, path: str) -> None:
+        """The ``asked`` line of a ``record`` request (SDL-A5); the owner's log shows when it was written."""
+        if self.fail_asked is not None:
+            raise self.fail_asked
+        if self.owner is not None:
+            self.owner.log.append(("asked", path.rsplit("/", 1)[-1], self.owner.world.t))
+        self.entries[path] = {"path": path, "route": "app"}
 
     def probe_entry(self, path: str) -> dict[str, str] | None:
         return self.entries.get(path)
