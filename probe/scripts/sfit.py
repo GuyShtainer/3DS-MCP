@@ -7,7 +7,7 @@ ends the row.  The image swap is the Mac's install step, not this script's: the 
 differs from the one it recorded earlier in the run folder, and refuses a second label that carries the same sha256 (a swap that did
 not happen).
 
-  A <label> [try]       copy, convert, hash from raw SELFTEST 9 bursts (a burst has no encode phase: ``bsend_capture`` stores 0);
+  A <label> [try]       copy, convert, hash from raw SELFTEST 9 bursts (sized from a raw shot, at most 64 frames and 8 MB; a burst has no encode phase: ``bsend_capture`` stores 0);
                         encode from JPEG (fmt 1) and lossless (fmt 2) SHOTs, each followed by one SELFTEST 6 read
   B <label>             one paused frame, JPEG and lossless, both screens: SHA-256 of the decoded pixels and the wire bytes
   C <label> [try]       screenshot round trip N=50 and a 30 s stream at max_fps 0
@@ -41,8 +41,11 @@ LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 REGISTRY = "sfit_labels.json"
 SCREENS = {"top": 0, "bottom": 1}                  # the numbering of the image headers and of the burst argument
 SCREEN_BITS = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
-BURSTS_PER_SCREEN = 2
-BURST_FRAMES = 64
+ARENA_BYTES = 0x800000                             # BURST_MAX_BYTES (cmd.h:76): the core refuses a burst over it (TOO_BIG)
+BURST_FRAMES_MAX = 64
+BURST_SAMPLES = 128                                # untorn entries wanted per screen
+MAX_BURSTS = 10                                    # a cap on the bursts per screen (torn entries and a halved count need more)
+REFUSED_BURST = ("TOO_BIG", "LOW_MEMORY")
 SHOTS_PER_FORMAT = 32
 ROUND_TRIPS = 50
 STREAM_S = 30.0
@@ -173,11 +176,24 @@ def hello_of(env: Env) -> link_client.HelloR | None:
         return lk.hello
 
 
-def burst(env: Env, screen: int) -> list[timing.RingEntry]:
-    """One raw SELFTEST 9 burst on a bulk connection, then the ring: one entry per frame (encode is 0 by design)."""
+class BurstRefused(StopRun):
+    """The console refused a burst for its size or for free memory (TOO_BIG, LOW_MEMORY): the caller may retry at half."""
+
+
+def burst_count(frame_bytes: int) -> int:
+    """Frames per burst: as many whole raw frames as the 8 MB arena holds, at most 64 (B1)."""
+    return max(1, min(BURST_FRAMES_MAX, ARENA_BYTES // max(frame_bytes, 1)))
+
+
+def burst(env: Env, screen: int, count: int) -> list[timing.RingEntry]:
+    """One raw SELFTEST 9 burst of ``count`` frames on a bulk connection, then the ring: one entry per frame (encode is 0 by design)."""
     try:
         with env.connect(frames.ROLE_BULK) as lk:
-            lk.selftest_small(frames.SELFTEST_BURST, frames.pack_burst_arg(screen, False, BURST_FRAMES), read_data=True)
+            lk.selftest_small(frames.SELFTEST_BURST, frames.pack_burst_arg(screen, False, count), read_data=True)
+    except link_client.ConsoleError as exc:
+        if exc.name in REFUSED_BURST:
+            raise BurstRefused(f"burst of {count} frames refused: {exc.name}") from exc
+        raise StopRun(f"burst failed: {type(exc).__name__}: {exc}") from exc
     except link_client.LinkError as exc:
         raise StopRun(f"burst failed: {type(exc).__name__}: {exc}") from exc
     return list(read_ring(env).ring)
@@ -191,9 +207,26 @@ def row_a(env: Env, out: dict) -> None:
     samples: dict[str, list[int]] = {f"{p}:{s}": [] for p in (*BURST_PHASES, *ENCODE_PHASES) for s in SCREENS}
     reported: dict[str, list[int]] = {f"{p}:{s}": [] for p in ("send", "total") for s in SCREENS}
     notes = {"torn_dropped": 0, "shot_failures": 0}
+    bursts: list[dict] = []
+    wanted_samples = env.settings.get("burst_samples", BURST_SAMPLES)
     for name, screen in SCREENS.items():
-        for _ in range(env.settings.get("bursts", BURSTS_PER_SCREEN)):
-            for entry in burst(env, screen):
+        raw = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), 0, SCREEN_BITS[name], None, None)
+        if raw.error or not raw.header_lens.get(name):
+            raise StopRun(f"raw {name} shot (to size the bursts) failed: {raw.error or 'no header'}")
+        count, halved = burst_count(raw.header_lens[name]), False
+        for _ in range(env.settings.get("max_bursts", MAX_BURSTS)):
+            if len(samples[f"copy:{name}"]) >= wanted_samples:
+                break
+            try:
+                entries = burst(env, screen, count)
+            except BurstRefused as exc:
+                if halved or count < 2:
+                    raise StopRun(f"{exc}, after a retry at half" if halved else str(exc)) from exc
+                bursts.append({"screen": name, "frames": count, "refused": str(exc)})
+                count, halved = count // 2, True
+                continue
+            bursts.append({"screen": name, "frames": count, "entries": len(entries)})
+            for entry in entries:
                 if entry.torn:
                     notes["torn_dropped"] += 1
                     continue
@@ -212,7 +245,7 @@ def row_a(env: Env, out: dict) -> None:
                 samples[f"{phase}:{name}"].append(record.phase_ticks["encode"])
                 reported[f"total:{name}"].append(record.total_ticks)
     empty = [key for key, values in samples.items() if not values]
-    out["samples"], out["reported"], out["notes"] = samples, reported, notes
+    out["samples"], out["reported"], out["notes"], out["bursts"] = samples, reported, notes, bursts
     out["pass"] = None
     out["pass_line"] = ("row A stored; judged by A-judge" if not empty else f"row A INCOMPLETE: no samples for {', '.join(empty)}")
     if empty:
@@ -419,7 +452,7 @@ def make_env(args: argparse.Namespace) -> Env:
     target = link_client.default_link_target()
     if target is None:
         raise StopRun("no link key: pair the console first")
-    settings = {k: v for k, v in (("shots", args.shots), ("bursts", args.bursts), ("round_trips", args.round_trips),
+    settings = {k: v for k, v in (("shots", args.shots), ("burst_samples", args.burst_samples), ("round_trips", args.round_trips),
                                   ("stream_s", args.stream_s), ("minutes", args.minutes), ("poll_s", args.poll_s)) if v is not None}
     return Env(lambda role: link_client.LinkClient(target.host, target.port, target.key, role=role), settings=settings)
 
@@ -432,7 +465,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--run-dir")
     p.add_argument("--manifest-dir", type=Path, help="the sets folder: <dir>/<label>/MANIFEST-*.json names the image's sha256")
     p.add_argument("--shots", type=int, help="SHOTs per format and screen (default 32)")
-    p.add_argument("--bursts", type=int, help="bursts per screen (default 2)")
+    p.add_argument("--burst-samples", type=int, help="A: untorn burst entries wanted per screen (default 128)")
     p.add_argument("--round-trips", type=int, help="C: round trips (default 50)")
     p.add_argument("--stream-s", type=float, help="C: stream seconds (default 30)")
     p.add_argument("--minutes", type=float, help="D: soak minutes (default 10)")

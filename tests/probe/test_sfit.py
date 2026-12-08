@@ -47,6 +47,9 @@ class World:
         self.shot_count = 0
         self.gap_s = 0.02
         self.build = 5000
+        self.arena = 0x800000              # the core's burst cap (cmd.h BURST_MAX_BYTES): a bigger burst is TOO_BIG
+        self.frame_len = {0: 288000, 1: 230400}
+        self.burst_sizes: list[int] = []
 
     def ticks(self, phase: str, i: int) -> int:
         return int(BASE_TICKS[phase] * self.scale.get(phase, 1.0) * (1 + 0.001 * (i % 7)))
@@ -75,6 +78,9 @@ class FakeLink:
     def selftest_small(self, selector: int, argument: int, *, read_data: bool = False, **_k: object) -> link_client.SelftestReply:
         self.w.log.append(("selftest", selector, argument))
         if selector == frames.SELFTEST_BURST:
+            self.w.burst_sizes.append(argument >> 8)
+            if (argument >> 8) * self.w.frame_len[argument & 3] > self.w.arena:
+                raise link_client.ConsoleError(frames.ErrorCode.TOO_BIG, 0)
             self.w.ring = [(i, 1000, self.w.ticks("copy", i), self.w.ticks("convert", i), 0, self.w.ticks("hash", i), 7)
                            for i in range(argument >> 8)]
             return link_client.SelftestReply(b"", b"", True, 0.0)
@@ -88,8 +94,9 @@ class FakeLink:
             self.w.last_encode = self.w.ticks(phase, self.w.shot_count)
         name = "top" if wanted & 1 else "bottom"
         fill = (self.w.shot_count % 200) if self.w.moving else 7 + fmt
-        head = frames.ImageHeader(0, 1, 240, 400, 720, 0, 288000 + fmt, 5)
-        return link_client.ShotResult({name: Pixels(4, 2, bytes([fill]) * 24)}, {name: head}, True, False, 288000 + fmt)
+        length = self.w.frame_len[0 if wanted & 1 else 1] + fmt
+        head = frames.ImageHeader(0 if wanted & 1 else 1, 1, 240, 400, 720, 0, length, 5)
+        return link_client.ShotResult({name: Pixels(4, 2, bytes([fill]) * 24)}, {name: head}, True, False, length)
 
     def status_info(self) -> frames.Status:
         self.w.status_reads += 1
@@ -147,19 +154,43 @@ def test_percentile_interpolates_and_refuses_empty():
 # ---- row A -------------------------------------------------------------------------------------------------------------
 def test_row_a_takes_copy_convert_hash_from_bursts_and_encode_from_shots(tmp_path):
     world = World()
-    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=3, bursts=2)
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=3)
     assert code == 0
     data = stored(folder, "sfit_a_h1b-prefit")
     assert data["outcome"] == "completed" and data["build"] == 5000 and data["image_sha256"] == SHA_A
     s = data["samples"]
-    assert len(s["copy:top"]) == 128 and len(s["hash:bottom"]) == 128            # 2 bursts of 64 per screen
+    assert len(s["copy:top"]) >= 128 and len(s["hash:bottom"]) >= 128            # repeated until 128 samples per screen
     assert len(s["encode_jpeg:top"]) == 3 and len(s["encode_lossless:bottom"]) == 3   # N shots per format and screen
     assert min(s["encode_jpeg:top"]) >= 400_000 and min(s["encode_lossless:top"]) >= 800_000   # from the SELFTEST 6 record, not a burst
     bursts = [e for e in world.log if e[:2] == ("selftest", frames.SELFTEST_BURST)]
-    assert [b[2] for b in bursts] == [frames.pack_burst_arg(0, False, 64)] * 2 + [frames.pack_burst_arg(1, False, 64)] * 2
-    assert {e[2] for e in world.log if e[0] == "shot"} == {1, 2}                  # JPEG (fmt 1) and lossless (fmt 2) SHOTs
-    reads_after_shot = [i for i, e in enumerate(world.log) if e[0] == "shot"]
-    assert all(world.log[i + 1][:2] == ("selftest", frames.SELFTEST_TIMING) for i in reads_after_shot)   # one SELFTEST 6 per SHOT
+    assert {b[2] for b in bursts} == {frames.pack_burst_arg(0, False, 29), frames.pack_burst_arg(1, False, 36)}
+    assert {e[2] for e in world.log if e[0] == "shot"} == {0, 1, 2}               # raw (to size the bursts), JPEG and lossless SHOTs
+    reads_after_shot = [i for i, e in enumerate(world.log) if e[0] == "shot" and e[2] != 0]
+    assert all(world.log[i + 1][:2] == ("selftest", frames.SELFTEST_TIMING) for i in reads_after_shot)   # one SELFTEST 6 per encoded SHOT
+
+
+def test_row_a_sizes_each_burst_from_the_raw_frame_and_never_asks_for_more_than_the_arena(tmp_path):
+    """B1: 64 full frames are 9.8 to 18.4 MB; the arena is 8 MB, so a burst of 64 answers TOO_BIG."""
+    world = World()
+    world.frame_len = {0: 72_000, 1: 57_600}                      # small frames: 64 fit
+    run(tmp_path, "A", "h1b-prefit", world, shots=1)
+    assert {b for b in world.burst_sizes} == {64}
+    world2 = World()
+    code, folder, _ = run(tmp_path / "b", "A", "h1b-prefit", world2, shots=1)
+    assert code == 0 and max(world2.burst_sizes) == 36 and all(n * 288000 <= world2.arena for n in world2.burst_sizes[:5])
+    assert stored(folder, "sfit_a_h1b-prefit")["bursts"][0]["frames"] == 29
+
+
+def test_row_a_halves_once_when_the_console_still_refuses_and_stops_on_a_second_refusal(tmp_path):
+    world = World()
+    world.arena = 4_500_000                                      # smaller than the header's size says: the first burst is TOO_BIG
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=1)
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert code == 0 and "refused" in data["bursts"][0] and data["bursts"][1]["frames"] == 14
+    world2 = World()
+    world2.arena = 1_000_000                                     # half is still too big
+    code, folder, _ = run(tmp_path / "b", "A", "h1b-prefit", world2, shots=1)
+    assert code == 1 and "retry at half" in stored(folder, "sfit_a_h1b-prefit")["outcome"]
 
 
 def test_row_a_drops_torn_burst_entries_and_counts_them(tmp_path):
@@ -174,16 +205,16 @@ def test_row_a_drops_torn_burst_entries_and_counts_them(tmp_path):
 
     FakeLink.selftest_small = torn
     try:
-        code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=1, bursts=1)
+        code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=1, burst_samples=1)
     finally:
         FakeLink.selftest_small = real
     data = stored(folder, "sfit_a_h1b-prefit")
-    assert code == 0 and data["notes"]["torn_dropped"] == 2 and len(data["samples"]["copy:top"]) == 63
+    assert code == 0 and data["notes"]["torn_dropped"] == 2 and len(data["samples"]["copy:top"]) == 28
 
 
 def test_row_a_with_no_encode_ticks_is_a_failure_not_a_pass(tmp_path):
     world = World(scale={"encode_jpeg": 0.0})
-    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=2, bursts=1)
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=2, burst_samples=1)
     data = stored(folder, "sfit_a_h1b-prefit")
     assert code == 0 and data["pass"] is False and "INCOMPLETE" in data["pass_line"] and data["notes"]["shot_failures"] == 4
 
@@ -194,7 +225,7 @@ def a_files(tmp_path: Path, **fit_scale: float):
     folder = tmp_path / "run"
     manifest = sets_dir(tmp_path, base=SHA_A, fit=SHA_B)
     for label, scale, extra in (("base", {}, ()), ("fit", fit_scale, ()), ("base", {}, ())):
-        env, _ = make_env(World(scale=scale), shots=8, bursts=1)
+        env, _ = make_env(World(scale=scale), shots=8, burst_samples=1)
         assert sfit.main(["A", label, "--run-dir", str(folder), "--manifest-dir", str(manifest), *extra], env) == 0
     return folder, ("sfit_a_base", "sfit_a_fit", "sfit_a_base_try1")
 
@@ -237,7 +268,7 @@ def test_a_judge_is_inconclusive_when_the_base_runs_disagree(tmp_path):
     folder = tmp_path / "run"
     manifest = sets_dir(tmp_path, base=SHA_A, fit=SHA_B)
     for label, scale in (("base", {}), ("fit", {}), ("base", {"hash": 1.02})):
-        env, _ = make_env(World(scale=scale), shots=4, bursts=1)
+        env, _ = make_env(World(scale=scale), shots=4, burst_samples=1)
         assert sfit.main(["A", label, "--run-dir", str(folder), "--manifest-dir", str(manifest)], env) == 0
     result = judge(folder, "A-judge", "sfit_a_base", "sfit_a_fit", "sfit_a_base_try1")
     assert result["verdict"] == "INCONCLUSIVE" and result["pass"] is None and "hash" in result["pass_line"]
