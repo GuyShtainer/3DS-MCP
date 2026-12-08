@@ -51,6 +51,7 @@ MODULE_NEW = f"{MODULE}.new"
 MODULE_BAK = f"{MODULE}.bak"
 KEY_DIR = "luma/mcp"
 KEY_FILE = f"{KEY_DIR}/key.bin"
+KEY_TEMP = f"{KEY_FILE}.new"  # `--new-key` writes here first, then renames over KEY_FILE (R2-N7)
 LUMA_DIR = "luma"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUILD_DIR = PROJECT_ROOT / "rosalina-mcp" / "out"
@@ -167,6 +168,14 @@ class FolderTarget:
             os.rename(self._path(source), self._path(destination))
         except OSError as exc:
             raise TargetError(f"cannot rename {source}: {exc.strerror or type(exc).__name__}") from exc
+
+    def replace(self, source: str, destination: str) -> None:
+        """Rename ``source`` over ``destination`` in one step: the one place a card file is replaced (``--new-key``'s last
+        step), so a crash leaves the old file or the new one, never neither. Only a mounted card has it."""
+        try:
+            os.replace(self._path(source), self._path(destination))
+        except OSError as exc:
+            raise TargetError(f"cannot replace {destination}: {exc.strerror or type(exc).__name__}") from exc
 
     def make_dir(self, path: str) -> None:
         try:
@@ -601,15 +610,15 @@ def swap_was_cut(states: Sequence[NameState]) -> bool:
         and by_name[f"{MODULE_NAME}.bak"].size is not None
 
 
-def mac_key_state() -> bytes | None:
+def mac_key_state(console_id: str = config.ONE_CONSOLE_ID) -> bytes | None:
     """The Mac's stored key, or None when there is none. Any problem with it is an `InstallError` (called before the card
     is touched). When there is no key yet, the config folder (or its first existing parent) must be writable."""
     try:
-        key = config.read_rosalina_key()
+        key = config.read_rosalina_key() if console_id == config.ONE_CONSOLE_ID else config.read_rosalina_key(console_id)
     except (config.ConfigError, OSError) as exc:
         raise InstallError(f"the Mac's stored key is unusable: {exc if isinstance(exc, config.ConfigError) else type(exc).__name__}") from exc
     if key is None:
-        folder = config.config_dir()
+        folder = config.console_config_dir(console_id)
         while not folder.exists() and folder != folder.parent:
             folder = folder.parent
         if not os.access(folder, os.W_OK):
@@ -617,7 +626,8 @@ def mac_key_state() -> bytes | None:
     return key
 
 
-def ensure_key(target: Target, out: TextIO, mac_key: bytes | None, key_over_ftp: bool = False) -> None:
+def ensure_key(target: Target, out: TextIO, mac_key: bytes | None, key_over_ftp: bool = False,
+               console_id: str = config.ONE_CONSOLE_ID) -> None:
     """Step 6: if the card has no `/luma/mcp/key.bin`, put a 32-byte key there and store the same key in the config.
 
     The key is `os.urandom(32)`, or the one the Mac already stores when it has one (a new card for a paired Mac must
@@ -647,9 +657,13 @@ def ensure_key(target: Target, out: TextIO, mac_key: bytes | None, key_over_ftp:
         target.delete(KEY_FILE)
         raise InstallError(f"read-back of {KEY_FILE} differs from what was written; the key file was removed")
     try:
-        config.store_rosalina_key(key)
+        # n1 takes today's one-argument call; another id names itself
+        if console_id == config.ONE_CONSOLE_ID:
+            config.store_rosalina_key(key)
+        else:
+            config.store_rosalina_key(key, console_id)
     except (config.ConfigError, OSError) as exc:
-        cause = type(exc).__name__
+        cause = str(exc) if isinstance(exc, config.KeyShared) else type(exc).__name__
         try:
             target.delete(KEY_FILE)
         except TargetError as delete_exc:
@@ -658,6 +672,81 @@ def ensure_key(target: Target, out: TextIO, mac_key: bytes | None, key_over_ftp:
                 f"({delete_exc}); delete {KEY_FILE} by hand") from exc
         raise InstallError(f"cannot store the key on the Mac ({cause}); the key file was removed from the card") from exc
     out.write(f"key: written to {KEY_FILE} and stored on the Mac (not shown)\n")
+
+
+def preflight_rekey(target: Target, console_id: str, replace: bool, ask: Callable[[str], str], is_tty: bool) -> bytes | None:
+    """`--new-key`, before the card is touched (R2-N7): the checks and the typed confirm. Returns the Mac's key for
+    ``console_id`` (None when it holds none), for the rollback. Raises `InstallError` with nothing changed.
+
+    The card's key is read and compared on the Mac only, with every stored id's key. If it equals one, the human types the id
+    to re-key for; without a terminal this refuses. `replace` re-keys a card for an id that already holds a key, after a
+    typed confirm of that id. A leftover temp key file from a cut run is deleted here."""
+    if not isinstance(target, FolderTarget):
+        raise InstallError("--new-key works only over --sd: the new key must not cross the Wi-Fi")
+    mac_key = mac_key_state(console_id)
+    if mac_key is not None and not replace:
+        raise InstallError(f"{console_id} already holds a link key on this Mac; add --replace to re-key it (the old key is lost)")
+    if mac_key is None and replace:
+        raise InstallError(f"{console_id} holds no key on this Mac, so there is nothing to replace; leave out --replace")
+    if target.size(KEY_TEMP) is not None:
+        target.delete(KEY_TEMP)  # left by a run that was cut off; never the live key
+    on_card = target.size(KEY_FILE)
+    owner = None
+    if on_card == config.ROSALINA_KEY_LEN:
+        owner = config.find_key_owner(target.read(KEY_FILE))
+        if owner is None and mac_key is not None and target.read(KEY_FILE) == mac_key:
+            owner = console_id
+    if owner is None and not replace:
+        return mac_key
+    if owner is not None and owner != console_id:
+        prompt = f"this card holds {owner}'s key; type {console_id} to re-key it for {console_id}: "
+    elif owner == console_id:
+        prompt = f"this card holds {console_id}'s key already; type {console_id} to make a new one: "
+    else:
+        prompt = f"type {console_id} to replace {console_id}'s key: "
+    if not is_tty:
+        raise InstallError(f"{prompt.rstrip(': ')}; that needs a terminal to ask, and none is attached. Nothing was changed")
+    if ask(prompt).strip() != console_id:
+        raise InstallError("stopped: the id was not typed exactly; nothing was changed")
+    return mac_key
+
+
+def write_rekey(target: Target, out: TextIO, console_id: str, old_mac_key: bytes | None) -> None:
+    """`--new-key`, step 6: a fresh key, written in the crash-safe order (R2-N7): a temp file on the card, read back, stored
+    on the Mac under the id (temp file and rename), and only then the card's temp file renamed over the key file. A crash
+    leaves the card holding the old key or the new one, never neither. If the Mac store or the last rename fails, the Mac
+    is put back as it was. Nothing here prints or logs the key."""
+    if not isinstance(target, FolderTarget):
+        raise InstallError("--new-key works only over --sd")
+    ensure_dir(target, KEY_DIR)
+    key = os.urandom(config.ROSALINA_KEY_LEN)
+    target.write(KEY_TEMP, key)
+    if target.read(KEY_TEMP) != key:
+        target.delete(KEY_TEMP)
+        raise InstallError(f"read-back of {KEY_TEMP} differs from what was written; the temp file was removed, the card's key is unchanged")
+    try:
+        config.store_rosalina_key(key, console_id, replace=old_mac_key is not None)
+    except (config.ConfigError, OSError) as exc:
+        target.delete(KEY_TEMP)
+        cause = str(exc) if isinstance(exc, config.KeyShared) else type(exc).__name__
+        raise InstallError(f"cannot store the new key on the Mac ({cause}); the card's key is unchanged") from exc
+    try:
+        target.replace(KEY_TEMP, KEY_FILE)
+    except TargetError as exc:
+        _restore_mac_key(console_id, old_mac_key)
+        raise InstallError(f"{exc}; the Mac was put back as it was, the card's key may be the old one: run the install again") from exc
+    out.write(f"key: a new key was written to {KEY_FILE} and stored on the Mac as {console_id} (not shown)\n")
+
+
+def _restore_mac_key(console_id: str, old_key: bytes | None) -> None:
+    """Put the Mac's key for ``console_id`` back after a failed card step (best effort: the caller says what to do if it fails)."""
+    try:
+        if old_key is None:
+            config.rosalina_key_path(console_id).unlink(missing_ok=True)
+        else:
+            config.store_rosalina_key(old_key, console_id, replace=True)
+    except (config.ConfigError, OSError):
+        pass
 
 
 def state_unknown(target: Target, cause: TargetError) -> InstallError:
@@ -672,10 +761,15 @@ def state_unknown(target: Target, cause: TargetError) -> InstallError:
 
 
 def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, out: TextIO, key_over_ftp: bool = False,
-            set_name: str | None = None) -> None:
-    """Run the six steps of PLAN section 3.2. Raises `InstallError` at the first failure."""
+            set_name: str | None = None, *, console_id: str = config.ONE_CONSOLE_ID, new_key: bool = False,
+            replace: bool = False, ask: Callable[[str], str] = input, is_tty: bool = False) -> None:
+    """Run the six steps of PLAN section 3.2. Raises `InstallError` at the first failure. ``console_id`` picks whose key the
+    Mac stores (``n1``: today's files); ``new_key`` makes step 6 the re-key of MULTI-CONSOLE 2.1."""
     build = load_build(build_dir, drill, set_name)
-    mac_key = None if drill else mac_key_state()
+    if new_key and drill:
+        raise InstallError("--new-key and --drill do not go together: the drill file writes no key")
+    old_key = preflight_rekey(target, console_id, replace, ask, is_tty) if new_key else None
+    mac_key = None if drill or new_key else mac_key_state(console_id)
     out.write(f"build ok: {len(build.data)} bytes, sha256 {build.sha256}{' (drill)' if drill else ''}\n")
     leftovers = find_leftovers(target, keep)
     if leftovers:
@@ -689,8 +783,10 @@ def install(target: Target, build_dir: Path, keep: Sequence[str], drill: bool, o
         out.write("\n".join(format_names(three_names(target))) + "\n")
         if drill:
             out.write("drill file installed; no key written\n")
+        elif new_key:
+            write_rekey(target, out, console_id, old_key)
         else:
-            ensure_key(target, out, mac_key, key_over_ftp)
+            ensure_key(target, out, mac_key, key_over_ftp, console_id)
     except TargetError as exc:
         raise state_unknown(target, exc) from exc
 
@@ -702,7 +798,8 @@ def _login_failure(exc: BaseException) -> str:
     return f"cannot reach the console's FTP server: {type(exc).__name__}"
 
 
-def open_target(sd: str | None, ftp: str | None, ftp_factory: Callable[[str, int], ftplib.FTP] | None = None) -> Target:
+def open_target(sd: str | None, ftp: str | None, ftp_factory: Callable[[str, int], ftplib.FTP] | None = None,
+                console_id: str = config.ONE_CONSOLE_ID) -> Target:
     """Build the back end for `--sd <mount>` or `--ftp <host:port>`; raises `InstallError` for a bad argument.
 
     The card must already have a `/luma` folder (Luma makes it on its first boot): a wrong volume stops here."""
@@ -722,7 +819,7 @@ def open_target(sd: str | None, ftp: str | None, ftp_factory: Callable[[str, int
             config.validate_host(host)
         except config.ConfigError as exc:
             raise InstallError(f"--ftp: {exc}") from exc
-        factory = ftp_factory or _connect_ftp
+        factory = ftp_factory or (lambda ftp_host, ftp_port: _connect_ftp(ftp_host, ftp_port, console_id))
         port = int(port_text)
         try:
             ftp_target = FtpTarget(factory(host, port), lambda: factory(host, port))
@@ -737,8 +834,8 @@ def open_target(sd: str | None, ftp: str | None, ftp_factory: Callable[[str, int
     return target
 
 
-def _connect_ftp(host: str, port: int) -> ftplib.FTP:
-    login = config.read_ftp_login()  # env first, then console.toml [ftp]; None: anonymous
+def _connect_ftp(host: str, port: int, console_id: str = config.ONE_CONSOLE_ID) -> ftplib.FTP:
+    login = config.read_ftp_login(console_id=console_id)  # n1: env first; then the console's [ftp]; None: anonymous
     client = ftplib.FTP()
     client.connect(host, port, timeout=FTP_TIMEOUT_S)
     if login is None:
@@ -749,16 +846,31 @@ def _connect_ftp(host: str, port: int) -> ftplib.FTP:
     return client
 
 
-def run_install(args: object, out: TextIO, err: TextIO, ftp_factory: Callable[[str, int], ftplib.FTP] | None = None) -> int:
+def run_install(args: object, out: TextIO, err: TextIO, ftp_factory: Callable[[str, int], ftplib.FTP] | None = None,
+                *, ask: Callable[[str], str] = input, is_tty: bool = False) -> int:
     """Entry for the CLI: returns 0 when installed, 1 with one line on `err` on any failure."""
     try:
         key_over_ftp = bool(getattr(args, "key_over_ftp", False))
         if key_over_ftp and getattr(args, "ftp") is None:
             raise InstallError("--key-over-ftp only makes sense with --ftp")
-        target = open_target(getattr(args, "sd"), getattr(args, "ftp"), ftp_factory)
+        console_id = getattr(args, "console", None)
+        new_key, replace = bool(getattr(args, "new_key", False)), bool(getattr(args, "replace", False))
+        try:
+            if console_id is not None:
+                config.validate_console_id(console_id)
+        except config.ConfigError as exc:
+            raise InstallError(f"--console: {exc}") from exc
+        if (new_key or replace) and console_id is None:
+            raise InstallError("--new-key and --replace need --console <id>: a re-key never goes to a default console")
+        if replace and not new_key:
+            raise InstallError("--replace only goes with --new-key")
+        if new_key and getattr(args, "ftp") is not None:
+            raise InstallError("--new-key works only over --sd: the new key must not cross the Wi-Fi")
+        target = open_target(getattr(args, "sd"), getattr(args, "ftp"), ftp_factory, console_id or config.ONE_CONSOLE_ID)
         build_dir = getattr(args, "build_dir") or DEFAULT_BUILD_DIR
         install(target, Path(build_dir), tuple(getattr(args, "keep") or ()), bool(getattr(args, "drill")), out, key_over_ftp,
-                getattr(args, "set_name", None))
+                getattr(args, "set_name", None), console_id=console_id or config.ONE_CONSOLE_ID, new_key=new_key,
+                replace=replace, ask=ask, is_tty=is_tty)
     except InstallError as exc:
         err.write(f"3ds-mcp: rosalina install: {exc}\n")
         return 1
