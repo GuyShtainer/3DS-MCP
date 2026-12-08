@@ -218,6 +218,9 @@ class Reason(str, Enum):
     CONSOLE_REQUIRED = "console_required"  # REFUSED: no recipe run is open (n3ds_recipe_next, n3ds_recipe_end); nothing sent
     # K13: the emulator against the console.
     EMULATOR_UNAVAILABLE = "emulator_unavailable"  # REFUSED: the headless emulator harness is not installed or not reachable
+    # MULTI-CONSOLE 2.1 (MC-1a, append-only, R11): the console set. The rest of 2.3's members come with MC-1b1.
+    KEY_SHARED = "key_shared"  # FAILED: two console ids hold the same link key; neither gets a slot until one is re-keyed
+    CONSOLE_HOST_DUPLICATE = "console_host_duplicate"  # FAILED: two enabled ids resolve to the same console; neither gets a slot
 
 
 @dataclass(frozen=True)

@@ -130,11 +130,18 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.EMULATOR_UNAVAILABLE: ("The emulator harness is not installed here; install libazahar-py (or run the emulator half on the PC worker), then ask again.", frozenset({R})),
 }
 
+#: MULTI-CONSOLE's own fix lines (not KIT-PLAN's table, so kept apart from ``FIX_LINES``: ``test_fixlines`` checks that
+#: mapping against the kit plan's kinds). MC-1b1 adds the rest of section 2.3's reasons here.
+MC_FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
+    Reason.KEY_SHARED: ("Two consoles hold one link key; re-key one: rosalina install --sd MOUNT --console <id> --new-key.", frozenset({F})),
+    Reason.CONSOLE_HOST_DUPLICATE: ("Two consoles use one address; give each its own in its console.toml (a DHCP reservation helps).", frozenset({F})),
+}
+
 
 def with_fix_line(reason: Reason, text: str, kind: ResultClass) -> str:
     """Return ``text`` with the reason's fix line appended (unchanged when there is none, it is not for ``kind``, or the text
     already ends with it)."""
-    entry = FIX_LINES.get(reason)
+    entry = FIX_LINES.get(reason) or MC_FIX_LINES.get(reason)
     if entry is None or kind not in entry[1]:
         return text
     line = STIMULUS_BUSY_LINE if reason is Reason.AUDIO_BUSY and text.startswith(STIMULUS_BUSY_PREFIX) else entry[0]
