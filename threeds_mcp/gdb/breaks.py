@@ -448,7 +448,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
             nonlocal placed
             try:
                 await live.clear_point(0, address, size)  # the breakpoint's z goes first, so the set never passes BREAK_MAX
-            except RspError as exc:
+            except (RspError, Refused, Failed) as exc:  # H1-5: a Failed stop mid-z leaves the point half-cleared: latch, as restore() does
                 raise await lose_latched("clearing the breakpoint before the step", exc) from exc
             outcome: tuple[Any, bytes] | None = None
             try:
@@ -461,7 +461,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
                 outcome = await live.continue_and_wait()
             except (Refused, Failed) as exc:  # K6-G: an exit mid-step arrives as Failed(catch_stopped)
                 if live.ended is not None and exc.reason is Reason.CATCH_STOPPED:
-                    raise Refused(Reason.NOT_CAUGHT, f"the catch ended during the step: {live.ended.why}") from exc
+                    raise Failed(Reason.NOT_CAUGHT, f"the catch ended during the step: {live.ended.why}") from exc  # H1-1: the z and c went out, so never REFUSED
                 raise
             finally:
                 with anyio.CancelScope(shield=True):
@@ -473,7 +473,7 @@ def build_break_tools(client: Any, debug: DebugSource | None, calibration: Any, 
             pc = now.registers.get("pc") if now is not None else None
             where = describe(view, pc) if pc is not None else "an unknown place"
             if kind in ("fault", "svcbreak"):
-                raise Refused(Reason.CATCH_STOPPED, f"the step stopped on a {kind} at {where}; the breakpoint is set again, the app stays stopped")
+                raise Failed(Reason.CATCH_STOPPED, f"the step stopped on a {kind} at {where}; the breakpoint is set again, the app stays stopped")  # H1-2: the z, Z and c went out
             if (kind == "breakpoint" and now is not None and now.thread == thread and pc is not None and (pc & ~1) == step.address
                     and "swbreak" in now.extra and not any(key in now.extra for key in WATCH_KEYS)):  # S1: the temporary point's own trap, not a watch hit after the access
                 if own:
