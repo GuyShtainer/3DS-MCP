@@ -55,6 +55,8 @@ class World:
         self.build = 5000
         self.boot_count = next(BOOTS)
         self.lossless_wrong = False
+        self.timing_reads = 0
+        self.fail_timing_read: set[int] = set()    # numbers of the SELFTEST 6 reads that fail
         self.frames_read = 0
         self.stream_flags = lambda n: 0    # FRAME flags of the n-th stream frame: 0 real, STREAM_F_SAME, STREAM_F_STOPPED
         self.payload_tag = 0               # a byte folded into every payload hash: a "miscompile" that changes bytes but not pixels
@@ -95,6 +97,9 @@ class FakeLink:
             self.w.ring = [(i, 1000, self.w.ticks("copy", i), self.w.ticks("convert", i), 0, self.w.ticks("hash", i), 7)
                            for i in range(argument >> 8)]
             return link_client.SelftestReply(b"", b"", True, 0.0)
+        self.w.timing_reads += 1
+        if self.w.timing_reads in self.w.fail_timing_read:
+            raise link_client.LinkLost("gone")
         return link_client.SelftestReply(b"", self.w.record(), True, 0.0)
 
     def shot(self, wanted: int, *, fmt: int = 0, **_k: object) -> link_client.ShotResult:
@@ -525,6 +530,84 @@ def test_status_sane_pins_each_clause():
     assert not sfit.status_sane(frames.Status(*range(19), running_title=0, carried=carried, anomalies=("running_title",)))
     assert not sfit.status_sane(frames.Status(*range(19), running_title=None))                                      # field not carried
     assert not sfit.status_sane(frames.Status(*range(19), running_title=12, carried=carried))                       # a title is open
+
+
+# ---- S3: a stop, a crash or Ctrl-C keeps what was collected --------------------------------------------------------------
+def test_a_failed_timing_read_after_a_good_shot_costs_one_sample_not_the_row(tmp_path):
+    world = World()
+    world.fail_timing_read = {5}
+    code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=3, burst_samples=1)
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert code == 0 and data["outcome"] == "completed" and data["notes"]["shot_failures"] == 1
+    assert sum(len(v) for k, v in data["samples"].items() if k.startswith("encode")) == 11      # 4 x 3 shots, one lost
+
+
+def test_a_stop_mid_row_keeps_the_samples_collected_and_marks_the_run_partial(tmp_path):
+    world = World()
+    real = FakeLink.selftest_small
+
+    def dies(self, selector, argument, **kw):
+        if selector == frames.SELFTEST_BURST and len(self.w.burst_sizes) >= 3:
+            raise link_client.ConsoleError(frames.ErrorCode.BUSY, 0)
+        return real(self, selector, argument, **kw)
+
+    FakeLink.selftest_small = dies
+    try:
+        code, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=2)
+    finally:
+        FakeLink.selftest_small = real
+    data = stored(folder, "sfit_a_h1b-prefit")
+    assert code == 1 and data["outcome"].startswith("stopped: burst failed") and data["partial"] is True
+    assert len(data["samples"]["copy:top"]) == 3 * 29 and data["finished_utc"]
+
+
+def test_a_refused_restart_after_the_soak_keeps_the_soak(tmp_path):
+    world = World()
+    env, _ = make_env(world, answers=["", "stop"], minutes=0.5, poll_s=10.0)
+    code = sfit.main(["D", "release-fit1", "--run-dir", str(tmp_path / "run"),
+                      "--manifest-dir", str(sets_dir(tmp_path, switches=("MCP_LAUNCH",), release_fit1=SHA_A))], env)
+    data = stored(tmp_path / "run", "sfit_d_release-fit1")
+    assert code == 1 and data["partial"] is True and len(data["status_reads"]) == 3 and data["soak"]["reads"] == 3
+
+
+@pytest.mark.parametrize(("error", "outcome"), [(KeyboardInterrupt(), "stopped: interrupted"), (EOFError(), "stopped: input closed")])
+def test_ctrl_c_and_end_of_input_still_write_the_run_file(tmp_path, error, outcome):
+    world = World()
+    env, _ = make_env(world, minutes=0.5, poll_s=10.0)
+    asked = []
+
+    def ask(_text):
+        asked.append(1)
+        if len(asked) == 2:
+            raise error
+        return ""
+
+    env.ask = ask
+    code = sfit.main(["D", "release-fit1", "--run-dir", str(tmp_path / "run"),
+                      "--manifest-dir", str(sets_dir(tmp_path, switches=("MCP_LAUNCH",), release_fit1=SHA_A))], env)
+    data = stored(tmp_path / "run", "sfit_d_release-fit1")
+    assert code == 1 and data["outcome"].startswith(outcome) and data["partial"] is True and len(data["status_reads"]) == 3
+
+
+def test_the_run_file_is_saved_while_a_row_runs(tmp_path):
+    world = World()
+    env, _ = make_env(world, shots=9, burst_samples=1)
+    saved = []
+
+    folder = tmp_path / "run"
+    manifest = sets_dir(tmp_path, h1b_prefit=SHA_A)
+    real = sfit.runenv.write_json
+
+    def spy(path, data):
+        saved.append(json.loads(json.dumps(data)).get("outcome"))
+        return real(path, data)
+
+    sfit.runenv.write_json = spy
+    try:
+        sfit.main(["A", "h1b-prefit", "--run-dir", str(folder), "--manifest-dir", str(manifest)], env)
+    finally:
+        sfit.runenv.write_json = real
+    assert saved.count("running") >= 4 and saved[-1] == "completed"
 
 
 # ---- run files, tries, labels, stop ---------------------------------------------------------------------------------------

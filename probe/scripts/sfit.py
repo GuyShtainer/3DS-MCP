@@ -85,6 +85,7 @@ class Env:
     now: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     settings: dict = field(default_factory=dict)
+    save: Callable[[], None] = field(default=lambda: None)   # main sets it: write the run file as it stands (a stop or a crash keeps the samples)
 
 
 def shots_tool():
@@ -228,14 +229,17 @@ def burst(env: Env, screen: int, count: int) -> list[timing.RingEntry]:
 
 # ---- rows --------------------------------------------------------------------------------------------------------------
 def row_a(env: Env, out: dict) -> None:
-    """Copy, convert, hash from bursts; encode from JPEG and lossless SHOTs (per screen); stores the per-phase ticks."""
+    """Copy, convert, hash from bursts; encode from JPEG and lossless SHOTs (per screen); stores the per-phase ticks.  Everything is
+    written into ``out`` as it arrives and the run file is saved after each burst and every 8 shots (S3)."""
     shots = shots_tool()
     n_shots = env.settings.get("shots", SHOTS_PER_FORMAT)
+    wanted_samples = env.settings.get("burst_samples", BURST_SAMPLES)
     samples: dict[str, list[int]] = {f"{p}:{s}": [] for p in (*BURST_PHASES, *ENCODE_PHASES) for s in SCREENS}
     reported: dict[str, list[int]] = {f"{p}:{s}": [] for p in ("send", "total") for s in SCREENS}
     notes = {"torn_dropped": 0, "shot_failures": 0}
     bursts: list[dict] = []
-    wanted_samples = env.settings.get("burst_samples", BURST_SAMPLES)
+    out.update(samples=samples, reported=reported, notes=notes, bursts=bursts,
+               planned={key: wanted_samples if key.split(":")[0] in BURST_PHASES else n_shots for key in samples})
     for name, screen in SCREENS.items():
         raw = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), 0, SCREEN_BITS[name], None, None)
         if raw.error or not raw.header_lens.get(name):
@@ -260,19 +264,26 @@ def row_a(env: Env, out: dict) -> None:
                 for phase, ticks in (("copy", entry.capture), ("convert", entry.convert), ("hash", entry.hash)):
                     samples[f"{phase}:{name}"].append(ticks)
                 reported[f"send:{name}"].append(entry.send)
+            env.save()
         for phase, fmt in ENCODE_PHASES.items():
             opts = shots.ShotOptions(fmt="jpeg" if fmt == 1 else "lossless", quality=3, scale=1)
             for index in range(n_shots):
                 row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), index, SCREEN_BITS[name], None, None, opts)
-                record = None if row.error else read_ring(env)
+                record, why = None, row.error
+                if not row.error:
+                    try:
+                        record = read_ring(env)
+                    except StopRun as exc:                     # a failed SELFTEST 6 read after a good shot costs that sample only
+                        why = str(exc)
                 if record is None or record.phase_ticks["encode"] == 0:
                     notes["shot_failures"] += 1
-                    env.say(f"{phase} {name} shot {index}: {row.error or 'encode phase reads 0'}")
+                    env.say(f"{phase} {name} shot {index}: {why or 'encode phase reads 0'}")
                     continue
                 samples[f"{phase}:{name}"].append(record.phase_ticks["encode"])
                 reported[f"total:{name}"].append(record.total_ticks)
+                if index % 8 == 7:
+                    env.save()
     empty = [key for key, values in samples.items() if not values]
-    out["samples"], out["reported"], out["notes"], out["bursts"] = samples, reported, notes, bursts
     out["pass"] = None
     out["pass_line"] = ("row A stored; judged by A-judge" if not empty else f"row A INCOMPLETE: no samples for {', '.join(empty)}")
     if empty:
@@ -298,6 +309,7 @@ def row_b(env: Env, out: dict) -> None:
     for attempt in range(1, STILL_TRIES + 1):
         raw_start = raw_hashes()
         result: dict[str, dict] = {}
+        out.update(frames=result, raw_start=raw_start)
         for fmt in ("jpeg", "lossless"):
             for screens in SCREENS:
                 seen = []
@@ -345,6 +357,7 @@ def row_c(env: Env, out: dict) -> None:
         if row.error:
             raise StopRun(f"round trip {index} failed: {row.error}")
         trips.append(row.ms)
+        out["round_trip_samples_ms"] = trips
     out["round_trip_ms"] = {"n": len(trips), "p50": percentile(trips, 50), "p95": percentile(trips, 95)}
     out["pass"], out["pass_line"] = None, "row C: round trips stored, the stream half not run yet"
     prompt(env, "Screenshots done. Now close System Settings and bring the test app (the COMBO-1 build, already installed) to the "
@@ -352,6 +365,7 @@ def row_c(env: Env, out: dict) -> None:
     seconds = env.settings.get("stream_s", STREAM_S)
     real: list[float] = []
     kinds = {"real": 0, "same": 0, "stopped": 0}
+    out["stream"] = {"kinds": kinds, "n_real": 0, "judged": False}
     with env.connect(frames.ROLE_STREAM) as lk:
         lk.stream_start(frames.encode_stream_request(3, 3, 1, 0))
         began = env.now()
@@ -407,13 +421,17 @@ def reconnect(env: Env) -> link_client.LinkClient:
 
 
 def row_d(env: Env, out: dict) -> None:
-    """Soak: STATUS every 10 s for 10 minutes on one held connection, then two link restarts with bit 15 checked after each."""
+    """Soak: STATUS every 10 s for 10 minutes on one held connection, then two link restarts with bit 15 checked after each.
+    The reads, drops and restarts are in ``out`` as they happen, so a stop after the soak keeps the soak (S3)."""
     minutes = env.settings.get("minutes", SOAK_MINUTES)
     poll = env.settings.get("poll_s", POLL_S)
     reads: list[dict] = []
     drops: list[dict] = []
+    restarts: list[dict] = []
     lk = reconnect(env)
     start_caps = bool(lk.hello and lk.hello.caps & link_client.CAP_APP_LAUNCH)
+    soak = {"minutes": minutes, "poll_s": poll, "reads": 0, "insane": 0, "drops": drops, "start_bit15": start_caps}
+    out.update(soak=soak, restarts=restarts, status_reads=reads)
     began = env.now()
     try:
         while env.now() - began < minutes * 60.0:
@@ -423,8 +441,10 @@ def row_d(env: Env, out: dict) -> None:
                 drops.append({"t_s": round(env.now() - began, 1), "error": type(exc).__name__})
                 lk.close()
                 lk = reconnect(env)
+            soak.update(reads=len(reads), insane=sum(not r["sane"] for r in reads))
+            if len(reads) % 6 == 0:
+                env.save()
             env.sleep(poll)
-        restarts = []
         for number in range(1, env.settings.get("restarts", RESTARTS) + 1):
             lk.close()
             prompt(env, f"Link restart {number}: Rosalina menu, MCP... page, turn the link OFF, then ON again (with HOME open). "
@@ -433,10 +453,9 @@ def row_d(env: Env, out: dict) -> None:
             caps = bool(lk.hello and lk.hello.caps & link_client.CAP_APP_LAUNCH)
             note = status_note(lk.status_info())
             restarts.append({"number": number, "bit15": caps, **note})
+            env.save()
     finally:
         lk.close()
-    out.update(soak={"minutes": minutes, "poll_s": poll, "reads": len(reads), "insane": sum(not r["sane"] for r in reads),
-                     "drops": drops, "start_bit15": start_caps}, restarts=restarts, status_reads=reads)
     problems = [p for p, bad in (("link dropped", bool(drops)), ("byte 94 not sane", any(not r["sane"] for r in reads)),
                                  ("bit 15 missing at start", not start_caps),
                                  ("bit 15 missing after a restart", not all(r["bit15"] for r in restarts)),
@@ -588,7 +607,8 @@ def run_judge(args: argparse.Namespace, folder: Path, say: Callable[[str], None]
 
 
 def main(argv: list[str] | None = None, env: Env | None = None) -> int:
-    """Run one row or judge; 0 completed, 1 stopped (stop, a refusal, a dead link), 2 error.  The run file is always written."""
+    """Run one row or judge; 0 completed, 1 stopped (stop, a refusal, a dead link, Ctrl-C, no input), 2 error.  The run file is written
+    after each burst, soak read and restart, and again at the end whatever ended the row (``partial`` marks a row that did not finish)."""
     args = parser().parse_args(argv)
     say = env.say if env else print
     try:
@@ -607,10 +627,13 @@ def main(argv: list[str] | None = None, env: Env | None = None) -> int:
         return 1
     label = args.names[0]
     stem = result_stem(folder, args.row, label, args.try_n)
-    out: dict = {"row": args.row, "label": label, "started_utc": datetime.now(UTC).isoformat(), "pass": None}
+    path = folder / f"{stem}.json"
+    out: dict = {"row": args.row, "label": label, "started_utc": datetime.now(UTC).isoformat(), "pass": None, "outcome": "running"}
     code = 0
     try:
         env = env or make_env(args)
+        env.save = lambda: runenv.write_json(path, out)
+        out["settings"] = dict(env.settings)
         image = image_manifest(args.manifest_dir, label)
         sha = image["sha256"]
         hello, status = hello_of(env)
@@ -624,11 +647,20 @@ def main(argv: list[str] | None = None, env: Env | None = None) -> int:
         out["outcome"] = "completed"
     except StopRun as exc:
         out["outcome"], code = f"stopped: {exc}", 1
+    except KeyboardInterrupt:
+        out["outcome"], code = "stopped: interrupted", 1
+    except EOFError:
+        out["outcome"], code = "stopped: input closed (a prompt got no answer)", 1
     except (link_client.LinkError, OSError, ValueError, KeyError) as exc:
         out["outcome"], code = f"error: {exc!r}", 2
-    out["finished_utc"] = datetime.now(UTC).isoformat()
-    runenv.write_json(folder / f"{stem}.json", out)
-    say(f"\n{stem}: {out['outcome']}; {out.get('pass_line', '')}  ->  {folder / (stem + '.json')}")
+    except Exception as exc:  # noqa: BLE001 - the runner's top level: the run file is written whatever happened
+        out["outcome"], code = f"error: {exc!r}", 2
+    finally:
+        out["finished_utc"] = datetime.now(UTC).isoformat()
+        if out["outcome"] != "completed":
+            out["partial"] = True
+        runenv.write_json(path, out)
+    say(f"\n{stem}: {out['outcome']}; {out.get('pass_line', '')}  ->  {path}")
     return code
 
 
