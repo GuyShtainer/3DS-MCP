@@ -83,3 +83,14 @@ async def test_fault_during_a_read_is_not_resumed(tmp_path) -> None:
         await anyio.sleep(0.2)
         assert rig.session.state == "stopped" and rig.session.kind == "fault"
         assert rig.stub.log.count("c") == before
+
+
+async def test_process_exit_while_a_read_waits_is_failed_catch_stopped(tmp_path) -> None:
+    """K6-G: a W reply to a sent m is FAILED catch_stopped (bytes went out), the catch ended as exited, never a latch."""
+    async with catch_rig(tmp_path) as rig:
+        await run_session(rig)
+        rig.stub.crash_reply = b"W00"  # the process exits where the next m was answered
+        with pytest.raises(Failed) as caught:
+            await rig.session._m(0x100000, 8)
+        assert caught.value.reason.value == "catch_stopped" and "while the request waited" in caught.value.text
+        assert rig.session.ended is not None and rig.session.ended.why == "exited" and not rig.session.ended.latched
