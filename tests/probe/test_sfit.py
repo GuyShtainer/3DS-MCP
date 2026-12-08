@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import struct
 import subprocess
@@ -20,11 +21,15 @@ BASE_TICKS = {"copy": 100_000, "convert": 200_000, "hash": 50_000, "encode_jpeg"
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def sets_dir(tmp_path: Path, **labels: str) -> Path:
+BOOTS = itertools.count(100)          # every World is a freshly booted console: its own boot count
+
+
+def sets_dir(tmp_path: Path, *, build: int = 5000, switches: tuple[str, ...] = (), **labels: str) -> Path:
     folder = tmp_path / "sets"
     for label, sha in labels.items():
         (folder / label.replace("_", "-")).mkdir(parents=True, exist_ok=True)
-        (folder / label.replace("_", "-") / "MANIFEST-x.json").write_text(json.dumps({"sha256": sha}))
+        (folder / label.replace("_", "-") / "MANIFEST-x.json").write_text(
+            json.dumps({"sha256": sha, "build_number": build, "debug_switches": list(switches)}))
     return folder
 
 
@@ -47,6 +52,7 @@ class World:
         self.shot_count = 0
         self.gap_s = 0.02
         self.build = 5000
+        self.boot_count = next(BOOTS)
         self.arena = 0x800000              # the core's burst cap (cmd.h BURST_MAX_BYTES): a bigger burst is TOO_BIG
         self.frame_len = {0: 288000, 1: 230400}
         self.burst_sizes: list[int] = []
@@ -103,7 +109,9 @@ class FakeLink:
         if self.w.status_reads in self.w.drop_reads:
             raise link_client.LinkLost("gone")
         carried = frozenset({"running_title"})
-        return frames.Status(*range(19), running_title=self.w.running_title, carried=carried,
+        base = list(range(19))
+        base[7] = self.w.boot_count
+        return frames.Status(*base, running_title=self.w.running_title, carried=carried,
                              unread=carried if self.w.unread else frozenset())
 
     def stream_start(self, _request: bytes, _flags: int = 0) -> None:
@@ -134,7 +142,8 @@ def make_env(world: World, *, answers: list[str] | None = None, **settings: obje
 def run(tmp_path: Path, row: str, label: str, world: World, *more: str, sets: Path | None = None, **settings: object):
     env, said = make_env(world, **settings)
     folder = tmp_path / "run"
-    manifest = sets or sets_dir(tmp_path, **{label.replace("-", "_"): SHA_A})
+    switches = ("MCP_LAUNCH",) if label == "release-fit1" else ()
+    manifest = sets or sets_dir(tmp_path, switches=switches, **{label.replace("-", "_"): SHA_A})
     code = sfit.main([row, label, "--run-dir", str(folder), "--manifest-dir", str(manifest), *more], env)
     return code, folder, said
 
@@ -297,12 +306,14 @@ def test_a_judge_refuses_a_run_that_did_not_complete(tmp_path):
 
 
 # ---- row B and its judge ----------------------------------------------------------------------------------------------
-def b_run(tmp_path: Path, label: str, sha: str, folder: Path, **world_args: object) -> int:
+def b_run(tmp_path: Path, label: str, sha: str, folder: Path, _sets_build: int = 5000, _switches: tuple[str, ...] = (),
+          **world_args: object) -> int:
     world = World()
     for key, value in world_args.items():
         setattr(world, key, value)
     env, _ = make_env(world)
-    return sfit.main(["B", label, "--run-dir", str(folder), "--manifest-dir", str(sets_dir(tmp_path / label, **{label: sha}))], env)
+    sets = sets_dir(tmp_path / label, build=_sets_build, switches=_switches, **{label.replace("-", "_"): sha})
+    return sfit.main(["B", label, "--run-dir", str(folder), "--manifest-dir", str(sets)], env)
 
 
 def test_b_judge_passes_on_identical_outputs(tmp_path):
@@ -396,7 +407,7 @@ def test_d_passes_when_idle_sane_and_bit_15_holds_after_both_restarts(tmp_path):
 
 def test_d_detects_a_link_drop(tmp_path):
     world = World()
-    world.drop_reads = {2}
+    world.drop_reads = {3}
     code, folder, _ = d_run(tmp_path, world)
     data = stored(folder, "sfit_d_release-fit1")
     assert data["pass"] is False and len(data["soak"]["drops"]) == 1 and "link dropped" in data["pass_line"]
@@ -456,11 +467,40 @@ def test_a_label_with_another_build_number_is_refused(tmp_path):
     assert b_run(tmp_path / "o", "h1b-fit1", SHA_A, folder, build=5001) == 1
 
 
-def test_two_labels_with_the_same_sha_mean_no_swap_happened(tmp_path):
+def test_a_console_on_the_wrong_build_is_refused_before_anything_runs(tmp_path):
+    """B2: a missed install leaves the base image running; HELLO's build number must be the label's manifest's."""
     folder = tmp_path / "run"
-    assert b_run(tmp_path, "h1b-prefit", SHA_A, folder) == 0
-    assert b_run(tmp_path / "o", "h1b-fit1", SHA_A, folder) == 1
-    assert "swap did not happen" in stored(folder, "sfit_b_h1b-fit1")["outcome"]
+    assert b_run(tmp_path, "h1b-fit1", SHA_B, folder, build=5000, _sets_build=5001) == 1
+    data = stored(folder, "sfit_b_h1b-fit1")
+    assert "console runs build 5000" in data["outcome"] and "wrong image" in data["outcome"] and "frames" not in data
+
+
+def test_a_label_change_needs_a_reboot_in_between(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "h1b-prefit", SHA_A, folder, boot_count=7) == 0
+    assert b_run(tmp_path, "h1b-prefit", SHA_A, folder, boot_count=7) == 0                 # same label: no reboot needed
+    assert b_run(tmp_path / "o", "h1b-fit1", SHA_B, folder, boot_count=7) == 1
+    assert "not rebooted" in stored(folder, "sfit_b_h1b-fit1")["outcome"]
+    assert b_run(tmp_path / "p", "h1b-fit1", SHA_B, folder, boot_count=8) == 0
+    assert stored(folder, "sfit_b_h1b-fit1_try1")["boot_count"] == 8
+
+
+def test_a_release_label_checks_capability_bit_15_against_mcp_launch(tmp_path):
+    folder = tmp_path / "run"
+    launch = link_client.CAP_APP_LAUNCH | link_client.CAP_RAW_SHOT
+    # release-fit1 has MCP_LAUNCH: bit 15 must be set; release-prefit has not: bit 15 must be clear
+    assert b_run(tmp_path, "release-fit1", SHA_B, folder, caps=link_client.CAP_RAW_SHOT, _switches=("MCP_LAUNCH",)) == 1
+    assert "MCP_LAUNCH on" in stored(folder, "sfit_b_release-fit1")["outcome"]
+    assert b_run(tmp_path / "a", "release-fit1", SHA_B, folder, caps=launch, _switches=("MCP_LAUNCH",)) == 0
+    assert b_run(tmp_path / "b", "release-prefit", SHA_A, folder, caps=launch) == 1
+    assert "MCP_LAUNCH off" in stored(folder, "sfit_b_release-prefit")["outcome"]
+    assert b_run(tmp_path / "c", "release-prefit", SHA_A, folder, caps=link_client.CAP_RAW_SHOT) == 0
+
+
+def test_a_missing_sets_folder_is_named(tmp_path):
+    env, said = make_env(World())
+    assert sfit.main(["B", "base", "--run-dir", str(tmp_path / "run"), "--manifest-dir", str(tmp_path / "gone")], env) == 1
+    assert "set SFIT_SETS" in stored(tmp_path / "run", "sfit_b_base")["outcome"]
 
 
 def test_no_manifest_means_no_run(tmp_path):

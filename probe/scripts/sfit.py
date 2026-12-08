@@ -4,8 +4,9 @@ One row per run, one file per run in the run folder: ``sfit_<row>_<label>.json``
 never overwritten, the next free try number is used).  Each file carries ``pass`` (True, False or None when only a judge can say) and the
 exact pass line, plus the installed build number from HELLO and the image's sha256 from the label's manifest.  ``stop`` at any prompt
 ends the row.  The image swap is the Mac's install step, not this script's: the script refuses a label whose sha256 or build number
-differs from the one it recorded earlier in the run folder, and refuses a second label that carries the same sha256 (a swap that did
-not happen).
+differs from the one it recorded earlier in the run folder, refuses a row when HELLO's build number is not the label's manifest
+(the FIT images carry their own build number), refuses a label change with no reboot in between (STATUS ``boot_count``), and for a
+release label checks capability bit 15 against the manifest's ``MCP_LAUNCH`` switch.
 
   A <label> [try]       copy, convert, hash from raw SELFTEST 9 bursts (sized from a raw shot, at most 64 frames and 8 MB; a burst has no encode phase: ``bsend_capture`` stores 0);
                         encode from JPEG (fmt 1) and lossless (fmt 2) SHOTs, each followed by one SELFTEST 6 read
@@ -39,6 +40,7 @@ ROWS = ("A", "B", "C", "D")
 JUDGES = ("A-judge", "B-judge", "C-judge")
 LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 REGISTRY = "sfit_labels.json"
+LAST_RUN = "_last"                                 # the registry key of the last run (never a label: labels start with a letter or digit)
 SCREENS = {"top": 0, "bottom": 1}                  # the numbering of the image headers and of the burst argument
 SCREEN_BITS = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
 ARENA_BYTES = 0x800000                             # BURST_MAX_BYTES (cmd.h:76): the core refuses a burst over it (TOO_BIG)
@@ -125,31 +127,51 @@ def result_stem(folder: Path, row: str, label: str, try_n: int | None) -> str:
     return f"{stem}_try{try_n}"
 
 
-def image_sha(manifest_dir: Path | None, label: str) -> str:
-    """The sha256 of the label's image from ``<manifest_dir>/<label>/MANIFEST-*.json``; a missing one stops the row (no guess)."""
+def image_manifest(manifest_dir: Path | None, label: str) -> dict:
+    """The label's manifest (``<manifest_dir>/<label>/MANIFEST-*.json``): sha256, build number and debug switches; a missing or
+    incomplete one stops the row (no guess)."""
     if manifest_dir is None:
         raise StopRun("no --manifest-dir: the image's sha256 cannot be named, so the label cannot be checked")
     found = sorted((manifest_dir / label).glob("MANIFEST-*.json"))
     if len(found) != 1:
-        raise StopRun(f"{len(found)} manifests for label {label} in the sets folder; exactly one is needed")
-    sha = json.loads(found[0].read_text()).get("sha256")
+        raise StopRun(f"{len(found)} manifests for label {label} in {manifest_dir.name}; exactly one is needed"
+                      + ("" if manifest_dir.is_dir() else f" (the sets folder {manifest_dir.name} is missing: set SFIT_SETS)"))
+    data = json.loads(found[0].read_text())
+    sha, build, switches = data.get("sha256"), data.get("build_number"), data.get("debug_switches", [])
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise StopRun(f"the manifest of {label} holds no sha256")
-    return sha
+    if not isinstance(build, int) or isinstance(build, bool):
+        raise StopRun(f"the manifest of {label} holds no build_number")
+    return {"sha256": sha, "build": build, "switches": list(switches) if isinstance(switches, list) else []}
 
 
-def check_label(folder: Path, label: str, sha: str, build: int) -> None:
-    """Refuse to mix: a label seen before keeps its sha256 and build number; another label may not carry the same sha256."""
+def check_image(folder: Path, label: str, image: dict, hello: link_client.HelloR | None, boot_count: int) -> None:
+    """Refuse a row on the wrong image (B2).  The console must say which image it runs: HELLO's build number equals the label's
+    manifest (the FIT images carry their own build number); a label seen before keeps its sha256 and build number; a change of label
+    needs a reboot in between (``boot_count`` differs from the last run's); for a release label, capability bit 15 must match the
+    manifest's ``MCP_LAUNCH`` switch."""
+    if hello is None:
+        raise StopRun("the console sent no HELLO: the installed image cannot be checked")
+    if hello.build != image["build"]:
+        raise StopRun(f"the console runs build {hello.build}, label {label}'s manifest says build {image['build']}: "
+                      "the wrong image is installed (or the console was not rebooted after the install)")
+    if label.startswith("release"):
+        launch, has = "MCP_LAUNCH" in image["switches"], bool(hello.caps & link_client.CAP_APP_LAUNCH)
+        if launch != has:
+            raise StopRun(f"label {label}: the manifest says MCP_LAUNCH {'on' if launch else 'off'}, the console reports capability "
+                          f"bit 15 {'set' if has else 'clear'}: the wrong image is installed")
     path = folder / REGISTRY
     book = json.loads(path.read_text()) if path.exists() else {}
     known = book.get(label)
-    if known is not None and (known["sha256"] != sha or known["build"] != build):
+    if known is not None and (known["sha256"] != image["sha256"] or known["build"] != image["build"]):
         raise StopRun(f"label {label} was recorded with another image (sha256 {known['sha256'][:12]}, build {known['build']}); "
-                      f"this one is sha256 {sha[:12]}, build {build}: the labels are mixed")
-    for other, entry in book.items():
-        if other != label and entry["sha256"] == sha:
-            raise StopRun(f"label {label} carries the same image (sha256 {sha[:12]}) as {other}: the swap did not happen")
-    book[label] = {"sha256": sha, "build": build}
+                      f"this one is sha256 {image['sha256'][:12]}, build {image['build']}: the labels are mixed")
+    last = book.get(LAST_RUN)
+    if last is not None and last["label"] != label and last["boot_count"] == boot_count:
+        raise StopRun(f"label {label} follows {last['label']} but the console has not rebooted since (boot count {boot_count}): "
+                      "install the image and reboot before this row")
+    book[label] = {"sha256": image["sha256"], "build": image["build"]}
+    book[LAST_RUN] = {"label": label, "boot_count": boot_count}
     runenv.write_json(path, book)
 
 
@@ -171,9 +193,10 @@ def read_ring(env: Env) -> timing.TimingRecord:
         raise StopRun(f"no timing record (SELFTEST 6): {type(exc).__name__}: {exc}") from exc
 
 
-def hello_of(env: Env) -> link_client.HelloR | None:
+def hello_of(env: Env) -> tuple[link_client.HelloR | None, frames.Status]:
+    """HELLO and one STATUS (boot count and uptime) of the installed image."""
     with env.connect(frames.ROLE_CONTROL) as lk:
-        return lk.hello
+        return lk.hello, lk.status_info()
 
 
 class BurstRefused(StopRun):
@@ -510,11 +533,13 @@ def main(argv: list[str] | None = None, env: Env | None = None) -> int:
     code = 0
     try:
         env = env or make_env(args)
-        sha = image_sha(args.manifest_dir, label)
-        hello = hello_of(env)
+        image = image_manifest(args.manifest_dir, label)
+        sha = image["sha256"]
+        hello, status = hello_of(env)
         build = hello.build if hello is not None else -1
-        out.update(build=build, image_sha256=sha, cap_app_launch=bool(hello and hello.caps & link_client.CAP_APP_LAUNCH))
-        check_label(folder, label, sha, build)
+        out.update(build=build, image_sha256=sha, boot_count=status.boot_count, uptime_s=status.uptime_s,
+                   cap_app_launch=bool(hello and hello.caps & link_client.CAP_APP_LAUNCH))
+        check_image(folder, label, image, hello, status.boot_count)
         prompt(env, f"Image {label} (sha256 {sha[:12]}, build {build}) must be the one installed, the link up, the console at HOME"
                     + ("" if args.row == "D" else " with the same paused game screen as every other run."))
         ROW_FUNCS[args.row](env, out)
