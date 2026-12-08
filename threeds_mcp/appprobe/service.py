@@ -9,10 +9,12 @@ is a FAILED. Nothing here writes app memory, imports the guard, or sends input.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
 import logging
+import os
 import re
 import struct
 from collections.abc import Awaitable, Callable
@@ -913,12 +915,20 @@ class ProbeService:
         if info is None or not Path(info.folder).is_dir():
             raise ProbeFailed(Reason.INTERNAL, f"there is no run folder to keep {name} in (n3ds_run_start first); it stays on the card")
         target = Path(info.folder) / "probe" / name
+        part = target.with_name(name + ".part")
         try:
             target.parent.mkdir(exist_ok=True)
-            target.write_bytes(data)
-            if target.stat().st_size != len(data):
+            if target.exists():
+                if target.read_bytes() == data:
+                    return str(target)  # the same bytes are already kept: no write
+                raise ProbeFailed(Reason.PROBE_NAME_TAKEN, f"{name} already exists in the run folder with other bytes; it is never replaced, and the card copy stays")
+            part.write_bytes(data)
+            if part.stat().st_size != len(data):
                 raise OSError("the saved file is not the size written")
+            os.replace(part, target)
         except OSError as exc:
+            with contextlib.suppress(OSError):  # the leftover of a half write; a failed clean-up must not hide the real error
+                part.unlink(missing_ok=True)
             raise ProbeFailed(Reason.INTERNAL, f"{name} could not be saved to the run folder ({type(exc).__name__}); it stays on the card") from exc
         return str(target)
 
@@ -927,15 +937,19 @@ class ProbeService:
         ``Exception`` is a transcript note and False, never a change of the result; a cancel is not an Exception and propagates."""
         delete = getattr(self.files, "delete_probe_own", None)
         if delete is None:
+            self._tidy_note({"event": "probe_tidy", "path": path, "phase": "skipped", "error": "the files layer has no delete method"})
             return False
         if effect.time_left_s() < PROBE_DELETE_CAP_S + PRE_MARKER_SLACK_S:
             self._tidy_note({"event": "probe_tidy", "path": path, "phase": "skipped", "error": "no time was left for the delete"})
             return False
         try:
-            return bool(await delete(path, proc8=proc8, session=session, cap_s=PROBE_DELETE_CAP_S))
+            gone = bool(await delete(path, proc8=proc8, session=session, cap_s=PROBE_DELETE_CAP_S))
         except Exception as exc:  # noqa: BLE001 - a tidy never changes the call's result (plan section 1)
             self._tidy_note({"event": "probe_tidy", "path": path, "phase": "failed", "error": f"{type(exc).__name__}: {exc}"})
             return False
+        if not gone:
+            self._tidy_note({"event": "probe_tidy", "path": path, "phase": "skipped", "error": "the delete sent nothing or did not remove the file (stale route, link down or no record); it stays on the card"})
+        return gone
 
     def _tidy_note(self, entry: dict[str, Any]) -> None:
         try:

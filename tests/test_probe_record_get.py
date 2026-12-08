@@ -3,6 +3,8 @@ card; the ``asked`` line is the fence. Against the fake app on virtual time ([F]
 
 from __future__ import annotations
 
+import struct
+from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
@@ -10,6 +12,7 @@ import pytest
 
 from tests.test_appprobe_service import Rig, classify
 from threeds_mcp.appprobe import request as rq
+from threeds_mcp.appprobe.request import SCRIPT_MAX_BYTES
 from threeds_mcp.appprobe.tools import build_probe_tools
 from threeds_mcp.server.facade import RunInfo
 from threeds_mcp.server.results import ResultClass, Reason, Refused
@@ -194,3 +197,85 @@ async def test_the_tool_replies_ok_with_the_copy_and_refuses_in_its_precheck(tmp
     assert result.cls is ResultClass.OK and result.data["deleted"] is True and name not in rig.sd.names
     assert "n3ds_probe_record_get" in next(s for s in specs if s.name == "n3ds_probe_record").description
     assert spec.budget_for({"app": "testapp"}).deadline_s > 40.0
+
+
+# ---- SDL-A5F: review fixes ---------------------------------------------------------------------------------------------
+async def test_a_second_fetch_of_the_same_bytes_keeps_the_saved_file_without_a_write(tmp_path, monkeypatch) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+    await rig.service.record_get("testapp", rig.effect(), path)
+    rig.sd.names[name] = (tmp_path / "probe" / name).read_bytes()  # the card has it again (a lost delete)
+    mtime = (tmp_path / "probe" / name).stat().st_mtime_ns
+    monkeypatch.setattr(Path, "write_bytes", lambda *a, **k: pytest.fail("a write went out"))
+    data = await rig.service.record_get("testapp", rig.effect(), path)
+    assert data["file"] == str(tmp_path / "probe" / name) and (tmp_path / "probe" / name).stat().st_mtime_ns == mtime
+    assert data["deleted"] is False and not list((tmp_path / "probe").glob("*.part"))  # the first delete wrote its removed line: no second one
+
+
+async def test_a_differing_file_in_the_run_folder_is_never_replaced_and_the_card_copy_stays(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+    (tmp_path / "probe").mkdir()
+    (tmp_path / "probe" / name).write_bytes(b"older, other bytes")
+    kind, reason, _ = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert (kind, reason) == ("FAILED", Reason.PROBE_NAME_TAKEN)
+    assert (tmp_path / "probe" / name).read_bytes() == b"older, other bytes" and name in rig.sd.names and rig.files.tidy_calls == []
+
+
+async def test_a_write_that_dies_half_way_leaves_no_truncated_file(tmp_path, monkeypatch) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+
+    def dies(self, data):  # noqa: ANN001, ANN202
+        self.open("wb").write(data[:3])  # the name is partly written, then the write fails
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_bytes", dies)
+    kind, _reason, _exc = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert kind == "FAILED" and name in rig.sd.names and rig.files.tidy_calls == []
+    assert not (tmp_path / "probe" / name).exists() and not list((tmp_path / "probe").glob("*.part"))
+
+
+async def test_a_file_over_the_size_limit_is_failed_with_no_fetch_and_no_delete(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+    rig.sd.names[name] = b"\0" * (SCRIPT_MAX_BYTES + 1)
+    gets = len(rig.files.log)
+    kind, reason, exc = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert (kind, reason) == ("FAILED", Reason.PROBE_BAD_ANSWER) and "nothing was deleted" in exc.text
+    assert not [1 for step, n, _t in rig.files.log[gets:] if step.startswith("get") or step == "read"]
+    assert name in rig.sd.names and rig.files.tidy_calls == [] and not (tmp_path / "probe" / name).exists()
+
+
+async def test_a_version_2_recording_is_rejected_not_saved_and_not_deleted(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+    good = rig.sd.names[name]
+    frames = good[16:]  # a well-formed version 2 file (32-byte header, no flags): only its version stops it
+    rig.sd.names[name] = good[:4] + struct.pack("<III", 2, 20, struct.unpack_from("<I", good, 12)[0]) + bytes(16) + frames
+    kind, reason, exc = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert (kind, reason) == ("FAILED", Reason.PROBE_BAD_ANSWER) and "version 1" in exc.text
+    assert name in rig.sd.names and rig.files.tidy_calls == [] and not (tmp_path / "probe" / name).exists()
+
+
+async def test_a_delete_that_returns_false_leaves_ok_with_deleted_false_and_a_skipped_note(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+
+    async def stale(*_a, **_k) -> bool:
+        return False  # a stale route: nothing was sent
+
+    rig.files.delete_probe_own = stale
+    data = await rig.service.record_get("testapp", rig.effect(), path)
+    assert data["deleted"] is False and name in rig.sd.names and (tmp_path / "probe" / name).exists()
+    assert notes(rig, "skipped") and rig.service.run.latches == []
+
+
+async def test_a_files_layer_with_no_delete_method_is_a_skipped_note_and_deleted_false(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await recorded(rig, tmp_path)
+    rig.files.delete_probe_own = None
+    data = await rig.service.record_get("testapp", rig.effect(), path)
+    assert data["deleted"] is False and name in rig.sd.names
+    (note,) = notes(rig, "skipped")
+    assert "no delete method" in note["error"]
