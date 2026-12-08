@@ -25,6 +25,7 @@ REQ = f"{FOLDER}/req-{SESSION:08x}-{SEQ:08x}.bin"
 GO = f"{FOLDER}/go-{SESSION:08x}-{SEQ:08x}-00000001-00000002"
 RSP = f"{FOLDER}/rsp-{SESSION:08x}-{SEQ:08x}.bin"
 SCR = f"{FOLDER}/scr-{SESSION:08x}-{SEQ:08x}.bin"
+REC = f"{FOLDER}/rec-{SESSION:08x}-{SEQ:08x}.bin"
 KW = {"time_cap_s": 20.0, "session": SESSION, "seq": SEQ, "proc8": PROC}
 
 
@@ -47,6 +48,9 @@ class StockFiles:
 
     async def exists(self, path: str, *, time_cap_s: float | None = None) -> bool:
         return path in self.files
+
+    async def probe_size(self, path, **_kw):  # noqa: ANN001, ANN003
+        return len(self.files[path]) if path in self.files else None
 
     async def put_new(self, path, data, *, on_sent=None, **_kw):  # noqa: ANN001, ANN003
         if path in self.files:
@@ -660,3 +664,69 @@ async def test_a_cancelled_real_delete_propagates_and_the_deleting_line_is_there
     assert scope.cancelled_caught  # the delete did not swallow the cancel
     assert [e["phase"] for e in tidy_lines(r)] == ["deleting"]  # the line went out before the packet
     assert [e["action"] for e in fence(r)] == ["put", "removed"]  # the packet was sent and settled, so its record is settled too
+
+
+# ---- SDL-A5: the link reads and deletes a ``rec-`` the app wrote ----------------------------------------------------
+async def put_rec_on_the_console(r, data: bytes = b"R" * 300) -> None:
+    lk = r.files._open(OPEN_BUDGET_S)  # noqa: SLF001
+    assert FsOps(lk).write(REC[5:], data, 60.0).kind is link.ResultKind.OK  # the app writes it in place
+
+
+async def test_a_rec_is_read_and_sized_over_the_link(rig):  # [F] (S5: it was REFUSED before)
+    r = rig()
+    await put_rec_on_the_console(r)
+    own = {"proc8": PROC, "session": SESSION, "seq": SEQ}
+    assert await r.files.probe_size(REC, **own) == 300
+    assert await r.files.get_probe_answer(REC, **own) == b"R" * 300
+    assert r.files.last_route == "link" and r.stock.puts == []
+    assert await r.files.probe_size(f"{FOLDER}/rec-{SESSION:08x}-00000099.bin", **{**own, "seq": 0x99}) is None
+
+
+async def test_a_rec_size_with_the_link_down_goes_to_the_vfile_route(rig):  # [F]
+    r = rig(detection=False)
+    r.stock.files[REC] = b"R" * 7
+    assert await r.files.probe_size(REC, proc8=PROC, session=SESSION, seq=SEQ) == 7
+
+
+async def test_an_asked_rec_over_the_link_is_deleted_with_one_packet_and_a_removed_line(rig, monkeypatch):  # [F]
+    r = rig()
+    await put_rec_on_the_console(r)
+    r.stock.records.probe_asked(REC)
+    real_delete = FsOps.delete
+    at_packet: list[tuple[str, int]] = []
+
+    def watch(self, path, budget_s=None, reconnect_s=None):  # noqa: ANN001, ANN202
+        at_packet.append((path, len(tidy_lines(r))))
+        return real_delete(self, path, budget_s, reconnect_s)
+
+    monkeypatch.setattr(FsOps, "delete", watch)
+    assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=60.0) is True
+    assert at_packet == [(REC[5:], 1)]  # no .tmp of a file the app writes in place
+    assert tidy_lines(r)[0]["paths"] == [REC]
+    assert r.peek(REC[5:]).code == "not_found" and [e["action"] for e in fence(r)] == ["asked", "removed"]
+
+
+async def test_an_asked_rec_with_the_link_down_goes_to_the_vfile_route(rig):  # [F]
+    r = rig(detection=False)
+    r.stock.records.probe_asked(REC)
+    assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0) is True
+    assert r.stock.deleted == [REC]
+
+
+async def test_a_rec_with_no_asked_line_or_a_put_line_is_refused_before_any_packet(rig, monkeypatch):  # [F]
+    r = rig()
+    await put_rec_on_the_console(r)
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0)
+    r.stock.records.probe_put(REC, "link")  # a put line is a script's fence, not a recording's
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0)
+
+
+async def test_a_scr_with_only_an_asked_line_is_refused(rig, monkeypatch):  # [F]
+    r = rig()
+    r.stock.records.probe_asked(SCR)
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: pytest.fail("a packet went out"))
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0)

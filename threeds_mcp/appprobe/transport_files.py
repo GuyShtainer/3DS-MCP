@@ -27,11 +27,13 @@ from threeds_mcp.appprobe.clock import ClockFit
 from threeds_mcp.appprobe.request import (
     CMD_HELLO,
     CMD_NAMES,
+    CMD_RECORD,
     CMD_STATE,
     Response,
     decode_response,
     encode_request,
     marker_name,
+    record_name,
     request_name,
     response_name,
     script_name,
@@ -298,6 +300,8 @@ class FilesTransport:
         record_nonce = force_nonce if force_nonce is not None else link.nonce
         request = encode_request(cmd, nonce=0 if cmd == CMD_HELLO else record_nonce, session=session, seq=seq,
                                  arg=arg, screen=screen, eye=eye, fields=fields)  # fmt: skip
+        if cmd == CMD_RECORD:
+            self._ask_fence(link, session, seq)  # before any packet of this request: the ``rec-`` the app will write is then ours to delete (SDL-A5)
         if script is not None:
             await self._put_script(link, script, session, seq, timing)
         try:
@@ -401,6 +405,20 @@ class FilesTransport:
             if gone:
                 del self._carried[key]
                 self._tidy_failures.pop(key, None)
+
+    def _ask_fence(self, link: AppLink, session: int, seq: int) -> None:
+        """The ``own_probe`` line ``asked`` for the ``rec-<session>-<seq>.bin`` a ``record`` request makes the app write. A files layer
+        without records (a test stand-in) has no fence; a line that cannot be written is logged and the recording is then never
+        deleted (safe), and the request goes on."""
+        records = getattr(self.files, "records", None)
+        probe_asked = getattr(records, "probe_asked", None)
+        if probe_asked is None:
+            return
+        path = f"{link.folder}/{record_name(session, seq)}"
+        try:
+            probe_asked(path)
+        except Exception:  # noqa: BLE001 - the fence is best effort; a missing line only means "never deleted"
+            LOG.warning("own_probe asked line for %s could not be written", path, exc_info=True)
 
     def _tidy_note(self, entry: dict[str, Any]) -> None:
         """The failure note of a tidy: best effort, a transcript that cannot be written is logged and nothing else."""

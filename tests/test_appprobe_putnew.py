@@ -569,3 +569,62 @@ async def test_an_unlink_that_may_have_landed_says_so_and_keeps_the_record(env, 
     with pytest.raises(FilesFailed, match="may have landed"):
         await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
     assert [e["action"] for e in probe_lines(rig)] == ["put"]
+
+
+# ---- SDL-A5: a ``rec-`` the app wrote is deleted only with an ``asked`` line ---------------------------------------
+REC = f"{FOLDER}/rec-a1b2c3d4-00000001.bin"
+
+
+async def test_an_asked_rec_is_deleted_with_a_line_before_the_packet_and_a_removed_line_after(env):  # [F]
+    sd, stub, rig = env
+    stub.files[REC] = b"R" * 100
+    sd.records.probe_asked(REC)
+    before = len(rig.run.entries)
+    assert await sd.delete_probe_own(REC, cap_s=5.0, **DEL) is True
+    assert stub.unlinked == [REC] and REC not in stub.files
+    tail = rig.run.entries[before:]
+    assert [(e["event"], e.get("phase") or e.get("action")) for e in tail] == [("probe_tidy", "deleting"), ("own_probe", "removed")]
+    await sd.records.refresh()
+    assert sd.records.probe_entry(REC) is None and not sd.records.is_own_file(REC)
+
+
+async def test_the_real_reader_replays_the_asked_line_as_the_route_app(env):  # [F]
+    sd, _stub, rig = env
+    sd.records.probe_asked(REC)
+    assert probe_lines(rig)[-1] == {"event": "own_probe", "action": "asked", "path": REC}
+    await sd.records.refresh()  # the real run_record_reader
+    assert sd.records.probe_entry(REC) == {"path": REC, "route": "app"} and sd.records.spelling(REC) is None
+    with pytest.raises(Refused):
+        await sd.rm(REC)
+
+
+async def test_a_rec_without_an_asked_line_is_refused_before_any_packet(env):  # [F]
+    sd, stub, rig = env
+    stub.files[REC] = b"R" * 100
+    sent = len(stub.log)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(REC, cap_s=5.0, **DEL)
+    sd.records.probe_put(REC, "stock")  # a put line is a script's fence
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(REC, cap_s=5.0, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == [] and REC in stub.files
+
+
+async def test_a_scr_with_only_an_asked_line_is_refused_before_any_packet(env):  # [F]
+    sd, stub, rig = env
+    stub.files[SCR] = SCR_BYTES
+    sd.records.probe_asked(SCR)
+    sent = len(stub.log)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == []
+
+
+async def test_another_session_or_folder_rec_is_refused_even_with_an_asked_line(env):  # [F]
+    sd, stub, rig = env
+    stub.files[REC] = b"R"
+    sd.records.probe_asked(REC)
+    for kwargs in ({"proc8": "OTHER"}, {"session": 0x01020304}):
+        with pytest.raises(Refused):
+            await sd.delete_probe_own(REC, cap_s=5.0, **{**DEL, **kwargs})
+    assert stub.unlinked == []

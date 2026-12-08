@@ -110,9 +110,26 @@ def probe_delete_cap(cap_s: float, vfile_timeout_s: float) -> float:
 
 
 def probe_seq_of(canon: str) -> int | None:
-    """The seq field of a ``scr-<session>-<seq>.bin`` name, else None."""
-    found = _PROBE_NAMES["scr"].fullmatch(canon.rpartition("/")[2])
+    """The seq field of a ``scr-<session>-<seq>.bin`` or ``rec-<session>-<seq>.bin`` name, else None."""
+    name = canon.rpartition("/")[2]
+    found = _PROBE_NAMES["scr"].fullmatch(name) or _PROBE_NAMES["rec"].fullmatch(name)
     return None if found is None else int(found.group(2), 16)
+
+
+def probe_delete_kind(canon: str) -> str:
+    """``scr`` or ``rec``: the kind of file ``delete_probe_own`` may remove, from the name; ``Refused`` for any other.
+
+    A ``scr-`` entry must carry the route of its put (``stock`` or ``link``), a ``rec-`` entry the route ``app`` (an ``asked`` line)."""
+    name = canon.rpartition("/")[2]
+    for kind in ("scr", "rec"):
+        if _PROBE_NAMES[kind].fullmatch(name):
+            return kind
+    raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may delete (scr, rec)")
+
+
+def probe_delete_route_ok(kind: str, route: str) -> bool:
+    """True when a fence entry's route belongs to the kind: ``scr`` was put (``stock``/``link``), ``rec`` was asked for (``app``)."""
+    return route == "app" if kind == "rec" else route in ("stock", "link")
 
 
 def _tag(exc: BaseException, *, sent: bool, confirmed: bool) -> None:
@@ -905,10 +922,11 @@ class SdFiles:
         return await self._thread(self._file_size_sync, canon)
 
     async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
-        """Delete a ``scr-`` file this run put into its own probe folder (SDL-A2; no tool calls it yet).
+        """Delete a ``scr-`` file this run put into its own probe folder, or a ``rec-`` file it asked the app to write (SDL-A2, SDL-A5).
 
-        The fence: the exact ``scr-<session>-<seq>.bin`` name of the caller's own ``proc8`` and CURRENT ``session``, and an
-        ``own_probe put`` line with no ``removed`` after it. Anything else is REFUSED before a packet. One transcript line
+        The fence: the exact ``scr-<session>-<seq>.bin`` or ``rec-<session>-<seq>.bin`` name of the caller's own ``proc8`` and CURRENT
+        ``session``, and an ``own_probe put`` line (``scr``) or ``asked`` line (``rec``) with no ``removed`` after it. A ``rec-`` is
+        deleted only by ``ProbeService.record_get``, after it saved a checked copy. Anything else is REFUSED before a packet. One transcript line
         (``probe_tidy``, ``deleting``) goes out before the packet; when it cannot be written nothing is sent
         (``FilesFailed``). The whole call is hard-capped by :func:`probe_delete_cap` (no time left: ``FilesFailed``, nothing
         sent). Returns True when the name is gone. The ``removed`` line follows only when the entry's route is ``stock``: a
@@ -916,11 +934,12 @@ class SdFiles:
         started = self._mono()
         canon = self._canon(path)
         seq = probe_seq_of(canon)
-        self._probe_name(canon, ("scr",), proc8=proc8, session=session, seq=seq)
+        kind = probe_delete_kind(canon)
+        self._probe_name(canon, (kind,), proc8=proc8, session=session, seq=seq)
         await self.records.refresh()
         entry = self.records.probe_entry(canon)
-        if entry is None:
-            raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put line in this run (or its transcript cannot be trusted)")
+        if entry is None or not probe_delete_route_ok(kind, entry["route"]):
+            raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put or asked line in this run (or its transcript cannot be trusted)")
         cap = probe_delete_cap(cap_s, float(self._cal.param("vfile_timeout_s"))) - (self._mono() - started)  # the refresh is part of the cap (A4-2)
         if cap <= 0:
             raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
@@ -948,7 +967,7 @@ class SdFiles:
             if unlink_started:
                 raise self._delete_may_have_landed(exc) from exc
             raise self._transport_failed("delete_probe_own", exc) from exc  # the connect failed: nothing but ``?`` was sent
-        if route == "stock":
+        if route in ("stock", "app"):  # an ``app`` entry (a ``rec-``) is written in place: no ``.tmp`` this road cannot reach
             self._probe_fence(canon, "removed")
         return True
 

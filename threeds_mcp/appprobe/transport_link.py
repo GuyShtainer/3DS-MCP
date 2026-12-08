@@ -24,7 +24,7 @@ import anyio
 import anyio.to_thread
 
 from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
-from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, probe_seq_of, sha1
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link import frames
@@ -236,7 +236,7 @@ class LinkProbeFiles:
         stock_ok: bool = True,
     ) -> bytes:  # fmt: skip
         canon = self._canon(path)
-        self._name(canon, ("rsp", "boot", "snd"), proc8=proc8, session=session, seq=seq)
+        self._name(canon, ("rsp", "rec", "boot", "snd"), proc8=proc8, session=session, seq=seq)
         if offset < 0 or (count is not None and (count < 0 or count > LINK_CAP_BYTES)):
             raise Refused(Reason.BAD_ARGUMENT, "get_probe_answer needs a non-negative offset and a count within the transfer cap")
         if not await self._on_link():
@@ -263,6 +263,38 @@ class LinkProbeFiles:
             if not stock_ok:
                 raise self._no_stock(f"read {canon}") from None
             return bytes(await self.fallback.get_probe_answer(path, proc8=proc8, session=session, seq=seq, offset=offset, count=count))
+        raise AssertionError("unreachable")  # noqa: EM101
+
+    async def probe_size(
+        self, path: str, *, proc8: str, session: int | None = None, seq: int | None = None, stock_ok: bool = True
+    ) -> int | None:  # fmt: skip
+        """The size of a probe answer, recording or boot file over the link (None when absent); the stock road when the link is not
+        usable (SDL-A5: before this the call went to the stock road through ``__getattr__`` even with the link up)."""
+        canon = self._canon(path)
+        self._name(canon, ("rsp", "rec", "boot"), proc8=proc8, session=session, seq=seq)
+        if not await self._on_link():
+            if not stock_ok:
+                raise self._no_stock(f"size of {canon}")
+            return await self.fallback.probe_size(path, proc8=proc8, session=session, seq=seq)
+        try:
+            async with self._lock:
+                settled = await anyio.to_thread.run_sync(self._stat_sync, _console_path(canon), 30.0)
+        except _NotSent:
+            self.last_route = "stock"
+            if not stock_ok:
+                raise self._no_stock(f"size of {canon}") from None
+            return await self.fallback.probe_size(path, proc8=proc8, session=session, seq=seq)
+        if settled.kind is link.ResultKind.OK:
+            return int(settled.value.size)  # type: ignore[union-attr]
+        if settled.code == "not_found":
+            return None
+        try:
+            self._settle_read(settled, f"size of {canon}")
+        except _NotSent:
+            self.last_route = "stock"
+            if not stock_ok:
+                raise self._no_stock(f"size of {canon}") from None
+            return await self.fallback.probe_size(path, proc8=proc8, session=session, seq=seq)
         raise AssertionError("unreachable")  # noqa: EM101
 
     def _get_sync(self, target: str, offset: int, count: int | None) -> link.Settled:
@@ -449,17 +481,18 @@ class LinkProbeFiles:
         started = time.monotonic()
         canon = self._canon(path)
         seq = probe_seq_of(canon)
-        self._name(canon, ("scr",), proc8=proc8, session=session, seq=seq)
+        kind = probe_delete_kind(canon)
+        self._name(canon, (kind,), proc8=proc8, session=session, seq=seq)
         records = getattr(self.fallback, "records", None)
         if records is None:
             raise Refused(Reason.PATH_POLICY, "there is no own_probe fence to check this name against")
         await records.refresh()
         entry = records.probe_entry(canon)
-        if entry is None:
-            raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put line in this run (or its transcript cannot be trusted)")
+        if entry is None or not probe_delete_route_ok(kind, entry["route"]):
+            raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put or asked line in this run (or its transcript cannot be trusted)")
         final = _console_path(canon)
-        tmp = final + TMP_SUFFIX
-        if not (wall_allows("delete", final) and wall_allows("delete", tmp)):
+        tmp = final + TMP_SUFFIX if kind == "scr" else ""  # a ``rec-`` is written in place by the app: no ``.tmp``
+        if not (wall_allows("delete", final) and (not tmp or wall_allows("delete", tmp))):
             raise Refused(Reason.PATH_POLICY, f"the console's wall does not allow deleting {canon}")
         cap = max(0.0, min(cap_s, PROBE_DELETE_CAP_S) - (time.monotonic() - started))  # the transcript refresh above is part of the cap (A4-2)
         if cap <= 0:
@@ -481,11 +514,11 @@ class LinkProbeFiles:
         return gone
 
     def _delete_sync(self, canon: str, final: str, tmp: str, cap_s: float) -> bool:
-        """Worker thread: the line, then both deletes inside one ``cap_s`` clock. Raises ``FilesFailed`` when a delete does not
+        """Worker thread: the line, then both deletes (only the final name when ``tmp`` is empty) inside one ``cap_s`` clock. Raises ``FilesFailed`` when a delete does not
         settle; ``_NotSent`` only before anything went out."""
         start = time.monotonic()
         try:
-            self._record({"event": "probe_tidy", "path": canon, "phase": "deleting", "route": "link", "paths": [canon, canon + TMP_SUFFIX]})
+            self._record({"event": "probe_tidy", "path": canon, "phase": "deleting", "route": "link", "paths": [canon, canon + TMP_SUFFIX] if tmp else [canon]})
         except Exception as exc:  # noqa: BLE001 - no line, no packet (SDL-A2 S7)
             raise FilesFailed(f"delete_probe_own of {canon}: the transcript line could not be written ({type(exc).__name__}); nothing was sent") from exc
         try:
@@ -494,7 +527,7 @@ class LinkProbeFiles:
             self._start_failure(link.settle_connect_error(exc))
             raise AssertionError from exc  # unreachable
         ops = FsOps(lk)
-        for target in (final, tmp):
+        for target in (final, tmp) if tmp else (final,):
             left = cap_s - (time.monotonic() - start)
             if left <= 0:
                 raise FilesFailed(f"delete_probe_own of {canon} ran out of its {cap_s:g} s cap before {target}", Reason.DEADLINE)

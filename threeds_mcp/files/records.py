@@ -5,9 +5,10 @@ in the run folder, one JSON object per line):
 
 * ``{"event": "own_file", "action": "created" | "removed", "path": <canonical>}``
 * ``{"event": "own_shot", "action": "created" | "deleted", "stem": <stem>}``
-* ``{"event": "own_probe", "action": "put" | "removed", "path": <canonical>, "route": "stock" | "link"}`` (``removed`` has no route): the fence of the
-  probe folder (SDL-A2). ``put`` is written once ``put_new`` has seen the name absent and before it writes; ``removed``
-  when the name is known not to be ours or is known gone. It is kept in its own dict, never in the own-file one, so
+* ``{"event": "own_probe", "action": "put" | "asked" | "removed", "path": <canonical>, "route": "stock" | "link"}`` (``removed`` and
+  ``asked`` have no route): the fence of the probe folder (SDL-A2). ``put`` is written once ``put_new`` has seen the name absent
+  and before it writes; ``asked`` (SDL-A5) before a ``record`` request is sent, for the ``rec-`` name the app will write (the entry's
+  route reads ``"app"``); ``removed`` when the name is known not to be ours or is known gone. It is kept in its own dict, never in the own-file one, so
   ``rm``, ``put`` and the policy never see it; only ``delete_probe_own`` reads it.
 
 The server reads them back with :func:`run_record_reader` (wiring): ``RunStore.records(event)``, which
@@ -189,6 +190,8 @@ class OwnRecords:
         route = entry.get("route")
         if action == "put" and route in ("stock", "link"):
             self._probes[key(path)] = (path, route)
+        elif action == "asked":
+            self._probes[key(path)] = (path, "app")  # the app writes it, in place: no ``.tmp``, no ``put``
         elif action == "removed":
             self._probes.pop(key(path), None)
 
@@ -215,7 +218,8 @@ class OwnRecords:
             return self._files.get(key(canon))
 
     def probe_entry(self, canon: str) -> dict[str, str] | None:
-        """``{"path", "route"}`` of a probe-folder name this run put and has not marked removed, else None.
+        """``{"path", "route"}`` of a probe-folder name this run put (route ``stock`` or ``link``) or asked the app to write (route
+        ``app``) and has not marked removed, else None.
 
         Not an own file: ``spelling``, ``is_own_file`` and the policy never see it."""
         with self._lock:
@@ -252,6 +256,12 @@ class OwnRecords:
         if route not in ("stock", "link"):
             raise ValueError(f"unknown probe route {route!r}")
         self._write({"event": "own_probe", "action": "put", "path": canon, "route": route})
+
+    def probe_asked(self, canon: str) -> None:
+        """Record that this run is about to ask the app to write the probe-folder name ``canon`` (a ``rec-`` file).
+
+        Call it before the request is sent. Raises when the line cannot be written."""
+        self._write({"event": "own_probe", "action": "asked", "path": canon})
 
     def probe_removed(self, canon: str) -> None:
         """Record that the probe-folder name ``canon`` is gone, or was never ours (a lost exclusive create)."""
