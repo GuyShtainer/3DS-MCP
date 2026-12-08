@@ -858,9 +858,10 @@ class LinkClient:
             raise self._violation("END hash flag and payload disagree")
         if hashed and digest is None:
             raise self._violation("the END carries no hash although one was asked for")
+        body_sha = hashlib.sha256(body)  # once: the END check and ShotResult.payload_sha256 share it
         authenticated = False
         if digest is not None:
-            if digest != hashlib.sha256(body).digest():
+            if digest != body_sha.digest():
                 raise self._violation("the SHA-256 in END does not match the DATA bytes")
             authenticated = True
         pixels: dict[str, Pixels] = {}
@@ -896,7 +897,7 @@ class LinkClient:
         return ShotResult(
             pixels, out_headers, authenticated, bool(end.flags & frames.END_FLAG_LATE_TORN), total,
             phases={"convert": (time.perf_counter() - convert_began) * 1000},
-            payload_sha256=hashlib.sha256(body).hexdigest(),
+            payload_sha256=body_sha.hexdigest(),
         )  # fmt: skip
 
 

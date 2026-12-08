@@ -5,8 +5,10 @@ never overwritten, the next free try number is used).  Each file carries ``pass`
 exact pass line, plus the installed build number from HELLO and the image's sha256 from the label's manifest.  ``stop`` at any prompt
 ends the row.  The image swap is the Mac's install step, not this script's: the script refuses a label whose sha256 or build number
 differs from the one it recorded earlier in the run folder, refuses a row when HELLO's build number is not the label's manifest
-(the FIT images carry their own build number), refuses a label change with no reboot in between (STATUS ``boot_count``), and for a
-release label checks capability bit 15 against the manifest's ``MCP_LAUNCH`` switch.
+(the FIT images carry their own build number), refuses a label change with no link restart in between (STATUS ``boot_count`` moves on every link start: an install's reboot does
+one, so does an MCP page off/on; it is a cheap guard, the build number and the SELFTEST 6 check below are the real image guards),
+checks capability bit 15 of a release label against the manifest's ``MCP_LAUNCH`` switch, and sends one SELFTEST 6 at each row start:
+a manifest without ``MCP_SELFTEST_TIMING`` (a release image) must answer UNSUPPORTED, one with it (a debug h1b image) must answer.
 
   A <label> [try]       copy, convert, hash from raw SELFTEST 9 bursts (sized from a raw shot, at most 64 frames and 8 MB; a burst has no encode phase: ``bsend_capture`` stores 0);
                         encode from JPEG (fmt 1) and lossless (fmt 2) SHOTs, each followed by one SELFTEST 6 read
@@ -44,6 +46,9 @@ ROWS = ("A", "B", "C", "D")
 JUDGES = ("A-judge", "B-judge", "C-judge")
 LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 REGISTRY = "sfit_labels.json"
+B_FALLBACK = "_b_fallback"                         # the registry key of the first B run that needed another still screen (NN3)
+FALLBACK_NOTE = (" An earlier B run of this sitting needed another still screen instead: put up that same screen, not Settings' "
+                 "first page (otherwise B-judge cannot compare the images).")
 LAST_RUN = "_last"                                 # the registry key of the last run (never a label: labels start with a letter or digit)
 SCREENS = {"top": 0, "bottom": 1}                  # the numbering of the image headers and of the burst argument
 SCREEN_BITS = {"top": frames.SCREEN_TOP, "bottom": frames.SCREEN_BOTTOM}
@@ -156,11 +161,14 @@ def image_manifest(manifest_dir: Path | None, label: str) -> dict:
     return {"sha256": sha, "build": build, "switches": list(switches) if isinstance(switches, list) else []}
 
 
-def check_image(folder: Path, label: str, image: dict, hello: link_client.HelloR | None, boot_count: int) -> None:
-    """Refuse a row on the wrong image (B2).  The console must say which image it runs: HELLO's build number equals the label's
-    manifest (the FIT images carry their own build number); a label seen before keeps its sha256 and build number; a change of label
-    needs a reboot in between (``boot_count`` differs from the last run's); for a release label, capability bit 15 must match the
-    manifest's ``MCP_LAUNCH`` switch."""
+def check_image(folder: Path, label: str, image: dict, hello: link_client.HelloR | None, boot_count: int,
+                answers_selftest: Callable[[], bool] | None = None) -> None:
+    """Refuse a row on the wrong image (B2, NS1).  The console must say which image it runs: HELLO's build number equals the label's
+    manifest (the FIT images carry their own build number); for a release label, capability bit 15 must match the manifest's
+    ``MCP_LAUNCH`` switch; ``answers_selftest()`` (one SELFTEST 6) must be true exactly when the manifest has ``MCP_SELFTEST_TIMING``
+    (the h1b and release images of one build number differ in nothing else the console reports); a label seen before keeps its sha256 and
+    build number; a change of label needs a link restart in between (``boot_count`` differs from the last run's; it moves on every link
+    start, so it is a cheap guard, not proof of an install: the build number and the SELFTEST 6 answer are)."""
     if hello is None:
         raise StopRun("the console sent no HELLO: the installed image cannot be checked")
     if hello.build != image["build"]:
@@ -171,6 +179,12 @@ def check_image(folder: Path, label: str, image: dict, hello: link_client.HelloR
         if launch != has:
             raise StopRun(f"label {label}: the manifest says MCP_LAUNCH {'on' if launch else 'off'}, the console reports capability "
                           f"bit 15 {'set' if has else 'clear'}: the wrong image is installed")
+    if answers_selftest is not None:
+        expected, answers = "MCP_SELFTEST_TIMING" in image["switches"], answers_selftest()
+        if expected != answers:
+            raise StopRun(f"label {label}: the manifest says SELFTEST 6 {'answers' if expected else 'is UNSUPPORTED'}, the console "
+                          f"{'answers' if answers else 'says UNSUPPORTED'}: the wrong image is installed; the expected one is {label} "
+                          f"(sha256 {image['sha256'][:12]}, build {image['build']})")
     path = folder / REGISTRY
     book = json.loads(path.read_text()) if path.exists() else {}
     known = book.get(label)
@@ -179,10 +193,23 @@ def check_image(folder: Path, label: str, image: dict, hello: link_client.HelloR
                       f"this one is sha256 {image['sha256'][:12]}, build {image['build']}: the labels are mixed")
     last = book.get(LAST_RUN)
     if last is not None and last["label"] != label and last["boot_count"] == boot_count:
-        raise StopRun(f"label {label} follows {last['label']} but the console has not rebooted since (boot count {boot_count}): "
+        raise StopRun(f"label {label} follows {last['label']} but the console has not restarted its link since (boot count {boot_count}): "
                       "install the image and reboot before this row")
     book[label] = {"sha256": image["sha256"], "build": image["build"]}
     book[LAST_RUN] = {"label": label, "boot_count": boot_count}
+    runenv.write_json(path, book)
+
+
+def fallback_screen(folder: Path) -> str | None:
+    """The stem of the B run that needed another still screen than Settings' first page, if any run of this sitting did (NN3)."""
+    path = folder / REGISTRY
+    return json.loads(path.read_text()).get(B_FALLBACK) if path.exists() else None
+
+
+def remember_fallback_screen(folder: Path, stem: str) -> None:
+    path = folder / REGISTRY
+    book = json.loads(path.read_text()) if path.exists() else {}
+    book.setdefault(B_FALLBACK, stem)
     runenv.write_json(path, book)
 
 
@@ -208,6 +235,21 @@ def hello_of(env: Env) -> tuple[link_client.HelloR | None, frames.Status]:
     """HELLO and one STATUS (boot count and uptime) of the installed image."""
     with env.connect(frames.ROLE_CONTROL) as lk:
         return lk.hello, lk.status_info()
+
+
+def answers_selftest(env: Env) -> bool:
+    """One SELFTEST 6 (no data read) on a control connection: True when the console answers it, False on UNSUPPORTED (a release image);
+    any other failure stops the row (NS1)."""
+    try:
+        with env.connect(frames.ROLE_CONTROL) as lk:
+            lk.selftest_small(frames.SELFTEST_TIMING, 0)
+        return True
+    except link_client.ConsoleError as exc:
+        if exc.name == "UNSUPPORTED":
+            return False
+        raise StopRun(f"SELFTEST 6 probe failed: {type(exc).__name__}: {exc}") from exc
+    except link_client.LinkError as exc:
+        raise StopRun(f"SELFTEST 6 probe failed: {type(exc).__name__}: {exc}") from exc
 
 
 class BurstRefused(StopRun):
@@ -246,8 +288,9 @@ def row_a(env: Env, out: dict) -> None:
     bursts: list[dict] = []
     modes: dict[str, list[str]] = {key: [] for key in samples}      # the mode (rung) and lever mask each phase's samples were taken in
 
-    def note_mode(key: str, record: timing.TimingRecord) -> None:
-        tag = f"{record.mode}/{record.lever_mask:#x}"
+    def note_mode(key: str, record: timing.TimingRecord, *, burst_phase: bool = False) -> None:
+        # a burst calls no st_begin/st_mode, so its record's mode is the sizing shot's rung: tag burst phases with the lever mask only (NN2)
+        tag = f"burst/{record.lever_mask:#x}" if burst_phase else f"{record.mode}/{record.lever_mask:#x}"
         if tag not in modes[key]:
             modes[key].append(tag)
 
@@ -279,7 +322,7 @@ def row_a(env: Env, out: dict) -> None:
                     samples[f"{phase}:{name}"].append(ticks)
                 reported[f"send:{name}"].append(entry.send)
             for phase in BURST_PHASES:
-                note_mode(f"{phase}:{name}", record)
+                note_mode(f"{phase}:{name}", record, burst_phase=True)
             env.save()
         for phase, fmt in ENCODE_PHASES.items():
             opts = shots.ShotOptions(fmt="jpeg" if fmt == 1 else "lossless", quality=3, scale=1)
@@ -345,7 +388,9 @@ def row_b(env: Env, out: dict) -> None:
         if still or attempt == STILL_TRIES:
             break
         prompt(env, "The screen moved while it was being shot (two shots of it differ), so this run cannot show whether the encoder "
-                    "changed. Open another screen that does not move at all (no clock, no animation, no cursor), then press Enter.")
+                    "changed. Open another screen that does not move at all (no clock, no animation, no cursor), then press Enter. "
+                    "Use this same screen for every other B run of this sitting (every image), and tell the Mac which one it is.")
+    out["fallback_screen"] = attempt > 1               # main carries it into the later B runs' start prompt (NN3)
     out["raw"] = {name: {"start": raw_start[name], "end": raw_end[name]} for name in SCREENS}
     out["frames"], out["still"], out["attempts"] = result, still, attempt
     out["lossless_matches_raw"] = all(result[f"lossless:{n}"]["pixels_sha256"] == raw_start[n] for n in SCREENS)
@@ -509,11 +554,12 @@ def load_run(folder: Path, stem: str) -> dict:
 
 
 def runs_of(folder: Path, row: str, label: str) -> list[dict]:
-    """The completed runs of one label in this run folder, oldest first (a judge reads this folder only: S4)."""
+    """The completed runs of one label in this run folder, oldest first (a judge reads this folder only: S4).  A run that failed on
+    its own stays in: the newest run counts, a failed one is never skipped for an older pass (NN5)."""
     found = []
     for path in sorted(folder.glob(f"sfit_{row.lower()}_*.json")):
         data = json.loads(path.read_text())
-        if data.get("label") == label and data.get("outcome") == "completed" and data.get("pass") is not False:
+        if data.get("label") == label and data.get("outcome") == "completed":
             found.append({**data, "_stem": path.stem})
     return sorted(found, key=lambda d: d["started_utc"])
 
@@ -645,7 +691,7 @@ def judge_c(base: dict, fit: dict, base2: dict) -> dict:
     """FIT inside the base-vs-base spread, with a floor: a metric fails only beyond the worse base run and beyond the base mean
     +2 % (round trip, gaps; the same on the low side for frames/s), so two near-equal base runs cannot fail FIT on jitter; better
     than the bases is a pass.  INCONCLUSIVE when a stream half was not judged (no real frames), or when the two base runs differ
-    by more than 5 % in frames/s or inter-frame p50 (S5): the bases are too noisy to judge against."""
+    by more than 5 % in frames/s, inter-frame p50 or round-trip p50 (S5, NN4): the bases are too noisy to judge against."""
     unjudged = [name for name, run in (("base", base), ("FIT", fit), ("base again", base2)) if not run["stream"].get("judged")]
     if unjudged:
         return {"verdict": "INCONCLUSIVE", "pass": None,
@@ -662,7 +708,7 @@ def judge_c(base: dict, fit: dict, base2: dict) -> dict:
                                      "limit": limit, "within_spread": low <= got <= high, "worse": worse}
         if worse:
             failing.append(f"{group}.{metric}")
-    wide = [k for k in ("stream.fps", "stream.gap_ms_p50") if rows[k]["spread_pct"] > STREAM_SPREAD_MAX * 100]
+    wide = [k for k in ("stream.fps", "stream.gap_ms_p50", "round_trip_ms.p50") if rows[k]["spread_pct"] > STREAM_SPREAD_MAX * 100]
     if wide:
         return {"verdict": "INCONCLUSIVE", "pass": None, "metrics": rows,
                 "pass_line": "C-judge INCONCLUSIVE: the two base runs differ by more than 5 %% in %s (never a pass; rerun the base)" % ", ".join(wide)}
@@ -700,16 +746,22 @@ def parser() -> argparse.ArgumentParser:
 def run_judge(args: argparse.Namespace, folder: Path, say: Callable[[str], None]) -> int:
     """``A-judge``/``C-judge`` take BASE FIT labels (the runs are picked by time) or three run stems; ``B-judge`` two labels or two stems."""
     row, need = JUDGE_ROW[args.row], 2 if args.row == "B-judge" else 3
+    by_label = False
     if len(args.names) == 2 and need == 3:
-        runs = resolve_labels(folder, row, args.names)
+        runs, by_label = resolve_labels(folder, row, args.names), True
     elif len(args.names) == need and need == 2 and all(LABEL.fullmatch(n) and not n.startswith("sfit_") for n in args.names):
-        runs = resolve_labels(folder, row, args.names)
+        runs, by_label = resolve_labels(folder, row, args.names), True
     elif len(args.names) == need:
         runs = [load_run(folder, name) for name in args.names]
     else:
         raise StopRun(f"{args.row} takes the labels BASE FIT, or {need} run stems: base, FIT{', base again' if need == 3 else ''}")
-    check_runs(row, runs)
-    result = judge_b(*runs) if args.row == "B-judge" else (judge_a if args.row == "A-judge" else judge_c)(*runs)
+    failed = [r for r in runs if by_label and r.get("pass") is False]
+    if failed:      # NN5: the newest run of a label failed on its own: the judge says FAIL and names it, never an older run or "no run"
+        result = {"verdict": "FAIL", "pass": False, "pass_line": f"{args.row} FAIL: the newest run {failed[0]['_stem']} failed on its own: "
+                                                                  f"{failed[0].get('pass_line')}"}
+    else:
+        check_runs(row, runs)
+        result = judge_b(*runs) if args.row == "B-judge" else (judge_a if args.row == "A-judge" else judge_c)(*runs)
     result.update(row=args.row, inputs=[r["_stem"] for r in runs])
     stem = result_stem(folder, args.row.replace("-", "_"), "judge", args.try_n)
     runenv.write_json(folder / f"{stem}.json", {**result, "outcome": "completed"})
@@ -751,10 +803,12 @@ def main(argv: list[str] | None = None, env: Env | None = None) -> int:
         build = hello.build if hello is not None else -1
         out.update(build=build, image_sha256=sha, boot_count=status.boot_count, uptime_s=status.uptime_s,
                    cap_app_launch=bool(hello and hello.caps & link_client.CAP_APP_LAUNCH))
-        check_image(folder, label, image, hello, status.boot_count)
+        check_image(folder, label, image, hello, status.boot_count, lambda: answers_selftest(env))
         prompt(env, f"Image {label} (sha256 {sha[:12]}, build {build}) must be the one installed and the link up. "
-                    + START_STATE[args.row])
+                    + START_STATE[args.row] + (FALLBACK_NOTE if args.row == "B" and fallback_screen(folder) else ""))
         ROW_FUNCS[args.row](env, out)
+        if args.row == "B" and out.get("fallback_screen") and out.get("still"):
+            remember_fallback_screen(folder, stem)
         out["outcome"] = "completed"
     except StopRun as exc:
         out["outcome"], code = f"stopped: {exc}", 1

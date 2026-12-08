@@ -25,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[2]
 BOOTS = itertools.count(100)          # every World is a freshly booted console: its own boot count
 
 
-def sets_dir(tmp_path: Path, *, build: int = 5000, switches: tuple[str, ...] = (), **labels: str) -> Path:
+H1B = ("MCP_SELFTEST", "MCP_SELFTEST_TIMING")       # a debug h1b image's switches: SELFTEST 6 answers; a release image lacks them (NS1)
+
+
+def sets_dir(tmp_path: Path, *, build: int = 5000, switches: tuple[str, ...] = H1B, **labels: str) -> Path:
     folder = tmp_path / "sets"
     for label, sha in labels.items():
         (folder / label.replace("_", "-")).mkdir(parents=True, exist_ok=True)
@@ -64,6 +67,7 @@ class World:
         self.arena = 0x800000              # the core's burst cap (cmd.h BURST_MAX_BYTES): a bigger burst is TOO_BIG
         self.frame_len = {0: 288000, 1: 230400}
         self.burst_sizes: list[int] = []
+        self.selftest = True               # does the image answer SELFTEST 6 (a debug h1b image) or say UNSUPPORTED (a release image)
 
     def ticks(self, phase: str, i: int) -> int:
         return int(BASE_TICKS[phase] * self.scale.get(phase, 1.0) * (1 + 0.001 * (i % 7)))
@@ -90,6 +94,11 @@ class FakeLink:
         return None
 
     def selftest_small(self, selector: int, argument: int, *, read_data: bool = False, **_k: object) -> link_client.SelftestReply:
+        if selector == frames.SELFTEST_TIMING and not read_data:       # the row-start probe of NS1: no ring read, no timing_reads count
+            self.w.log.append(("probe", selector))
+            if not self.w.selftest:
+                raise link_client.ConsoleError(frames.ErrorCode.UNSUPPORTED, 0)
+            return link_client.SelftestReply(b"", b"", False, 0.0)
         self.w.log.append(("selftest", selector, argument))
         if selector == frames.SELFTEST_BURST:
             self.w.burst_sizes.append(argument >> 8)
@@ -156,7 +165,8 @@ def make_env(world: World, *, answers: list[str] | None = None, **settings: obje
 def run(tmp_path: Path, row: str, label: str, world: World, *more: str, sets: Path | None = None, **settings: object):
     env, said = make_env(world, **settings)
     folder = tmp_path / "run"
-    switches = ("MCP_LAUNCH",) if label == "release-fit1" else ()
+    switches = ("MCP_LAUNCH",) if label == "release-fit1" else H1B
+    world.selftest = "MCP_SELFTEST_TIMING" in switches
     manifest = sets or sets_dir(tmp_path, switches=switches, **{label.replace("-", "_"): SHA_A})
     code = sfit.main([row, label, "--run-dir", str(folder), "--manifest-dir", str(manifest), *more], env)
     return code, folder, said
@@ -323,7 +333,7 @@ def test_a_judge_refuses_a_run_that_did_not_complete(tmp_path):
 def test_row_a_stores_the_mode_and_lever_mask_of_every_phase(tmp_path):
     code, folder, _ = run(tmp_path, "A", "h1b-prefit", World(), shots=2, burst_samples=1)
     modes = stored(folder, "sfit_a_h1b-prefit")["modes"]
-    assert code == 0 and modes["copy:top"] == ["0/0x0"] and modes["encode_jpeg:bottom"] == ["0/0x0"] and len(modes) == 10
+    assert code == 0 and modes["copy:top"] == ["burst/0x0"] and modes["encode_jpeg:bottom"] == ["0/0x0"] and len(modes) == 10
 
 
 def test_a_judge_is_inconclusive_when_the_rung_differs_between_runs_or_inside_one(tmp_path):
@@ -371,9 +381,10 @@ def test_the_link_restart_prompt_says_to_close_the_rosalina_menu(tmp_path):
 
 
 # ---- row B and its judge ----------------------------------------------------------------------------------------------
-def b_run(tmp_path: Path, label: str, sha: str, folder: Path, _sets_build: int = 5000, _switches: tuple[str, ...] = (),
+def b_run(tmp_path: Path, label: str, sha: str, folder: Path, _sets_build: int = 5000, _switches: tuple[str, ...] = H1B,
           **world_args: object) -> int:
     world = World()
+    world.selftest = "MCP_SELFTEST_TIMING" in _switches
     for key, value in world_args.items():
         setattr(world, key, value)
     env, _ = make_env(world)
@@ -524,7 +535,7 @@ def test_row_c_stops_counting_at_a_stopped_frame(tmp_path):
 
 
 def test_c_judge_passes_inside_the_base_spread(tmp_path):
-    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(104, 125, 19.5, 52, 64), c_data(106, 128, 19.6, 52.4, 66))
+    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(102, 125, 19.5, 52, 64), c_data(103, 128, 19.6, 52.4, 66))
     assert result["verdict"] == "PASS"
 
 
@@ -693,6 +704,7 @@ def test_a_stop_mid_row_keeps_the_samples_collected_and_marks_the_run_partial(tm
 
 def test_a_refused_restart_after_the_soak_keeps_the_soak(tmp_path):
     world = World()
+    world.selftest = False
     env, _ = make_env(world, answers=["", "stop"], minutes=0.5, poll_s=10.0)
     code = sfit.main(["D", "release-fit1", "--run-dir", str(tmp_path / "run"),
                       "--manifest-dir", str(sets_dir(tmp_path, switches=("MCP_LAUNCH",), release_fit1=SHA_A))], env)
@@ -703,6 +715,7 @@ def test_a_refused_restart_after_the_soak_keeps_the_soak(tmp_path):
 @pytest.mark.parametrize(("error", "outcome"), [(KeyboardInterrupt(), "stopped: interrupted"), (EOFError(), "stopped: input closed")])
 def test_ctrl_c_and_end_of_input_still_write_the_run_file(tmp_path, error, outcome):
     world = World()
+    world.selftest = False
     env, _ = make_env(world, minutes=0.5, poll_s=10.0)
     asked = []
 
@@ -780,7 +793,7 @@ def test_a_label_change_needs_a_reboot_in_between(tmp_path):
     assert b_run(tmp_path, "h1b-prefit", SHA_A, folder, boot_count=7) == 0
     assert b_run(tmp_path, "h1b-prefit", SHA_A, folder, boot_count=7) == 0                 # same label: no reboot needed
     assert b_run(tmp_path / "o", "h1b-fit1", SHA_B, folder, boot_count=7) == 1
-    assert "not rebooted" in stored(folder, "sfit_b_h1b-fit1")["outcome"]
+    assert "not restarted its link" in stored(folder, "sfit_b_h1b-fit1")["outcome"]
     assert b_run(tmp_path / "p", "h1b-fit1", SHA_B, folder, boot_count=8) == 0
     assert stored(folder, "sfit_b_h1b-fit1_try1")["boot_count"] == 8
 
@@ -792,9 +805,9 @@ def test_a_release_label_checks_capability_bit_15_against_mcp_launch(tmp_path):
     assert b_run(tmp_path, "release-fit1", SHA_B, folder, caps=link_client.CAP_RAW_SHOT, _switches=("MCP_LAUNCH",)) == 1
     assert "MCP_LAUNCH on" in stored(folder, "sfit_b_release-fit1")["outcome"]
     assert b_run(tmp_path / "a", "release-fit1", SHA_B, folder, caps=launch, _switches=("MCP_LAUNCH",)) == 0
-    assert b_run(tmp_path / "b", "release-prefit", SHA_A, folder, caps=launch) == 1
+    assert b_run(tmp_path / "b", "release-prefit", SHA_A, folder, _switches=(), caps=launch) == 1
     assert "MCP_LAUNCH off" in stored(folder, "sfit_b_release-prefit")["outcome"]
-    assert b_run(tmp_path / "c", "release-prefit", SHA_A, folder, caps=link_client.CAP_RAW_SHOT) == 0
+    assert b_run(tmp_path / "c", "release-prefit", SHA_A, folder, _switches=(), caps=link_client.CAP_RAW_SHOT) == 0
 
 
 def test_a_missing_sets_folder_is_named(tmp_path):
@@ -854,3 +867,92 @@ def test_a_row_names_a_missing_sets_folder_and_the_wrapper_has_no_sibling_fallba
     done = subprocess.run(["sh", str(ROOT / "probe/scripts/sfit.sh"), "A", "h1b-prefit"], env=env, capture_output=True, text=True, check=False)
     assert done.returncode == 2 and "sets folder" in done.stderr and "SFIT_SETS" in done.stderr
     assert "../fit2" not in (ROOT / "probe/scripts/sfit.sh").read_text()
+
+
+# ---- the re-check's changes (SFIT-RUN-FIX2) ----------------------------------------------------------------------------------
+def test_ns1_a_debug_image_under_a_release_label_is_refused_naming_the_expected_image(tmp_path):
+    """NS1: h1b-prefit and release-prefit are both build 5000 without MCP_LAUNCH; only SELFTEST 6 tells them apart."""
+    world = World()
+    world.selftest = True                                   # the console still runs the debug image
+    world.caps = link_client.CAP_RAW_SHOT                   # neither image has MCP_LAUNCH: bit 15 cannot tell them apart
+    sets = sets_dir(tmp_path, switches=(), release_prefit=SHA_A)
+    env, said = make_env(world, shots=1, burst_samples=1)
+    code = sfit.main(["A", "release-prefit", "--run-dir", str(tmp_path / "run"), "--manifest-dir", str(sets)], env)
+    outcome = stored(tmp_path / "run", "sfit_a_release-prefit")["outcome"]
+    assert code == 1 and "is UNSUPPORTED, the console answers" in outcome and "the expected one is release-prefit" in outcome
+    assert SHA_A[:12] in outcome and not any(e[0] == "shot" for e in world.log)       # refused before anything ran
+
+
+def test_ns1_a_release_image_under_an_h1b_label_is_refused_and_each_right_image_runs(tmp_path):
+    world = World()
+    world.selftest = False                                  # the console runs the release image
+    env, _ = make_env(world, shots=1, burst_samples=1)
+    code = sfit.main(["A", "h1b-prefit", "--run-dir", str(tmp_path / "run"), "--manifest-dir", str(sets_dir(tmp_path, h1b_prefit=SHA_A))], env)
+    assert code == 1 and "answers, the console says UNSUPPORTED" in stored(tmp_path / "run", "sfit_a_h1b-prefit")["outcome"]
+    world.selftest = True
+    assert b_run(tmp_path / "a", "h1b-prefit", SHA_A, tmp_path / "r2") == 0                         # h1b image, h1b label
+    assert b_run(tmp_path / "b", "release-prefit", SHA_A, tmp_path / "r3", _switches=(), caps=link_client.CAP_RAW_SHOT) == 0       # release image, release label
+
+
+def test_nn1_the_boot_count_refusal_is_worded_as_a_link_restart(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "h1b-prefit", SHA_A, folder, boot_count=7) == 0
+    assert b_run(tmp_path / "o", "h1b-fit1", SHA_B, folder, boot_count=7) == 1
+    outcome = stored(folder, "sfit_b_h1b-fit1")["outcome"]
+    assert "not restarted its link" in outcome and "rebooted" not in outcome.replace("install the image and reboot", "")
+
+
+def test_nn2_burst_phases_are_tagged_with_the_lever_mask_only(tmp_path):
+    world = World()
+    world.mode_seq = lambda n: 1                            # the sizing shot's rung is not the burst's: the record says rung 1 everywhere
+    _, folder, _ = run(tmp_path, "A", "h1b-prefit", world, shots=2, burst_samples=1)
+    modes = stored(folder, "sfit_a_h1b-prefit")["modes"]
+    assert modes["copy:top"] == modes["hash:bottom"] == ["burst/0x0"] and modes["encode_jpeg:top"] == ["1/0x0"]
+
+
+def test_nn3_the_accepted_fallback_screen_is_carried_into_the_later_b_runs(tmp_path):
+    folder = tmp_path / "run"
+    world = World()
+    world.moving = True
+    env, said = make_env(world)
+    plain_ask = env.ask
+
+    def ask(text: str) -> str:
+        if "Open another screen" in said[-1]:
+            world.moving = False                            # the person found a still screen
+        return plain_ask(text)
+
+    env.ask = ask
+    assert sfit.main(["B", "base", "--run-dir", str(folder), "--manifest-dir", str(sets_dir(tmp_path, base=SHA_A))], env) == 0
+    assert stored(folder, "sfit_b_base")["still"] is True and stored(folder, "sfit_b_base")["attempts"] == 2
+    assert sum("Use this same screen for every other B run" in t for t in said) == 1
+    world2 = World()
+    env2, said2 = make_env(world2)
+    assert sfit.main(["B", "fit", "--run-dir", str(folder), "--manifest-dir", str(sets_dir(tmp_path / "x", fit=SHA_B))], env2) == 0
+    assert any("An earlier B run of this sitting needed another still screen" in t for t in said2)
+    env3, said3 = make_env(World())                         # a sitting whose B runs all used Settings carries no such note
+    assert sfit.main(["B", "base", "--run-dir", str(tmp_path / "clean"), "--manifest-dir", str(sets_dir(tmp_path / "y", base=SHA_A))], env3) == 0
+    assert not any("An earlier B run" in t for t in said3)
+
+
+def test_nn4_the_round_trip_p50_has_the_five_percent_spread_ceiling(tmp_path):
+    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(100, 120, 20, 50, 60), c_data(106, 120, 20, 50, 60))
+    assert result["verdict"] == "INCONCLUSIVE" and "round_trip_ms.p50" in result["pass_line"]
+    narrow = c_judge(tmp_path / "n", c_data(100, 120, 20, 50, 60), c_data(100, 120, 20, 50, 60), c_data(104, 150, 20, 50, 90))
+    assert narrow["verdict"] == "PASS"                      # p95 stays out of the ceiling
+
+
+def test_nn5_a_failed_newest_run_makes_the_label_judge_fail_naming_it(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "base", SHA_A, folder) == 0 and b_run(tmp_path, "fit", SHA_B, folder) == 0       # an older passing FIT run
+    assert b_run(tmp_path / "w", "fit", SHA_B, folder, lossless_wrong=True) == 0                            # the newest one failed
+    result = judge(folder, "B-judge", "base", "fit")
+    assert result["verdict"] == "FAIL" and result["pass"] is False and "sfit_b_fit_try1" in result["pass_line"]
+    assert "sfit_b_fit_try1" not in result.get("inputs", []) or result["inputs"][-1] == "sfit_b_fit_try1"
+
+
+def test_nn5_a_failed_run_is_not_reported_as_no_run(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "base", SHA_A, folder) == 0 and b_run(tmp_path / "w", "fit", SHA_B, folder, lossless_wrong=True) == 0
+    result = judge(folder, "B-judge", "base", "fit")
+    assert result["verdict"] == "FAIL" and "failed on its own" in result["pass_line"]
