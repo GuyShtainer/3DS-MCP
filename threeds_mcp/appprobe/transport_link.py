@@ -8,8 +8,8 @@ The write is create-exclusive without an exclusive flag (Q4 of KIT-PLAN, "the wr
 never replaces (``plat_fs_rename`` returns EXISTS before it calls ``FSUSER_RenameFile``), so the bytes go to
 ``<name>.tmp`` with the link's ordinary write and are then renamed onto the final name. A rename that finds the name taken
 lost a race: a request is FAILED ``probe_write_race`` (never a silent overwrite), a marker is ``ProbeNameTaken`` (the same
-marker name is the same request CRC, so the marker the transport wanted exists). Only the names of PLAN 3.2/3.3 (``req-*.bin``
-and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
+marker name is the same request CRC, so the marker the transport wanted exists). Only the names of PLAN 3.2/3.3 (``req-*.bin``,
+``scr-*.bin`` (an input script, up to ``PUT_NEW_SCRIPT_MAX_BYTES``) and ``go-*`` for writes, ``rsp-*.bin`` and ``boot.txt`` for reads) in the caller's own probe folder pass; the generic file tools still
 may only STAT there.
 """
 
@@ -24,7 +24,7 @@ import anyio
 import anyio.to_thread
 
 from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
-from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, FilesFailed, PutNewResult, ProbeNameTaken, _tag, sha1
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, PutNewResult, ProbeNameTaken, _tag, sha1
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link import frames
@@ -152,7 +152,7 @@ class LinkProbeFiles:
 
     @staticmethod
     def _name(canon: str, kinds: tuple[str, ...], *, proc8: str, session: int | None, seq: int | None) -> str:
-        """The kind (``req``, ``go``, ``rsp`` or ``boot``) of a probe name in the caller's own folder, else ``Refused``."""
+        """The kind (``req``, ``go``, ``scr``, ``rsp`` or ``boot``) of a probe name in the caller's own folder, else ``Refused``."""
         head, _, name = canon.rpartition("/")
         root, _, folder = head.rpartition("/")
         if root != PROBE_ROOT or not _PROBE_PROC8.fullmatch(folder):
@@ -307,9 +307,10 @@ class LinkProbeFiles:
         """Create a request (``req-``) or marker (``go-``) file that does not exist yet, over the link (see the module text).
         ``on_sent`` runs immediately before the rename packet goes out (from a worker thread; it only sets a flag)."""
         canon = self._canon(path)
-        kind = self._name(canon, ("req", "go"), proc8=proc8, session=session, seq=seq)
-        if not data or len(data) > PUT_NEW_MAX_BYTES:
-            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {PUT_NEW_MAX_BYTES} bytes, got {len(data)}")
+        kind = self._name(canon, ("req", "go", "scr"), proc8=proc8, session=session, seq=seq)
+        biggest = PUT_NEW_SCRIPT_MAX_BYTES if kind == "scr" else PUT_NEW_MAX_BYTES
+        if not data or len(data) > biggest:
+            raise Refused(Reason.BAD_ARGUMENT, f"put_new takes 1 to {biggest} bytes, got {len(data)}")
         if not await self._on_link():
             return await self.fallback.put_new(path, data, time_cap_s=time_cap_s, session=session, seq=seq, proc8=proc8, on_sent=on_sent)
         final, tmp = _console_path(canon), _console_path(canon) + TMP_SUFFIX
