@@ -8,7 +8,7 @@ import pytest
 from tests.link._shared import KEY as FAKE_KEY
 from tests.link.test_routing import SCALE, anyio_backend, det  # noqa: F401 - fixtures
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
-from threeds_mcp.files.service import FilesFailed, ProbeNameTaken
+from threeds_mcp.files.service import PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
@@ -22,6 +22,7 @@ FOLDER = f"sdmc:/3ds-mcp/probe/{PROC}"
 REQ = f"{FOLDER}/req-{SESSION:08x}-{SEQ:08x}.bin"
 GO = f"{FOLDER}/go-{SESSION:08x}-{SEQ:08x}-00000001-00000002"
 RSP = f"{FOLDER}/rsp-{SESSION:08x}-{SEQ:08x}.bin"
+SCR = f"{FOLDER}/scr-{SESSION:08x}-{SEQ:08x}.bin"
 KW = {"time_cap_s": 20.0, "session": SESSION, "seq": SEQ, "proc8": PROC}
 
 
@@ -114,6 +115,20 @@ async def test_a_request_and_a_marker_go_over_the_link_and_the_transcript_says_s
     await r.files.put_new(GO, b"\0\0\0\0", on_sent=lambda: sent.append(1), **KW)
     assert sent == [1] and r.peek(GO[5:]).value == b"\0\0\0\0"
     assert [x["route"] for x in r.records] == ["link", "link"] and r.records[0]["outcome"] == "ok" and r.records[0]["kind"] == "req"
+
+
+async def test_a_script_goes_over_the_link_by_tmp_and_rename_and_the_size_cap_depends_on_the_kind(rig):
+    r = rig()
+    big = b"S" * (300 * 1024)
+    done = await r.files.put_new(SCR, big, **KW)
+    assert done.size == len(big) and r.files.last_route == "link" and not r.stock.puts
+    assert r.peek(SCR[5:]).value == big and r.peek(SCR[5:] + ".tmp").code == "not_found"
+    assert r.records[-1]["kind"] == "scr" and r.records[-1]["route"] == "link"
+    with pytest.raises(Refused) as caught:
+        await r.files.put_new(REQ, big, **KW)
+    assert caught.value.reason is Reason.BAD_ARGUMENT
+    with pytest.raises(Refused):
+        await r.files.put_new(SCR, b"S" * (PUT_NEW_SCRIPT_MAX_BYTES + 1), **KW)
 
 
 async def test_a_taken_name_is_never_overwritten(rig):
