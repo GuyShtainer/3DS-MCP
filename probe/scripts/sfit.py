@@ -10,7 +10,8 @@ release label checks capability bit 15 against the manifest's ``MCP_LAUNCH`` swi
 
   A <label> [try]       copy, convert, hash from raw SELFTEST 9 bursts (sized from a raw shot, at most 64 frames and 8 MB; a burst has no encode phase: ``bsend_capture`` stores 0);
                         encode from JPEG (fmt 1) and lossless (fmt 2) SHOTs, each followed by one SELFTEST 6 read
-  B <label>             one paused frame, JPEG and lossless, both screens: SHA-256 of the decoded pixels and the wire bytes
+  B <label>             one still screen, JPEG and lossless, both screens: SHA-256 of the decoded pixels and of the received payload bytes,
+                        with a raw shot per screen before and after (a screen that moved is INCONCLUSIVE)
   C <label> [try]       screenshot round trip N=50 and a 30 s stream at max_fps 0
   D <label>             10 min linked and idle (STATUS every 10 s), then two link restarts with capability bit 15 checked after each
   A-judge BASE FIT BASE2   B-judge BASE FIT   C-judge BASE FIT BASE2     (each argument is a run-file stem, e.g. sfit_a_h1b-prefit_try1)
@@ -49,6 +50,7 @@ BURST_SAMPLES = 128                                # untorn entries wanted per s
 MAX_BURSTS = 10                                    # a cap on the bursts per screen (torn entries and a halved count need more)
 REFUSED_BURST = ("TOO_BIG", "LOW_MEMORY")
 SHOTS_PER_FORMAT = 32
+STILL_TRIES = 3                                    # row B: screens to try before the row ends INCONCLUSIVE
 ROUND_TRIPS = 50
 STREAM_S = 30.0
 SOAK_MINUTES = 10.0
@@ -276,23 +278,50 @@ def row_a(env: Env, out: dict) -> None:
 
 
 def row_b(env: Env, out: dict) -> None:
-    """One paused frame, JPEG and lossless, twice each: the two must agree (a still screen) before the run can serve as evidence."""
+    """Byte-identity evidence on one still screen: a raw shot per screen at the start and again at the end, JPEG and lossless twice
+    each in between (hashes of the pixels and of the received payload bytes, wire and header lengths).  A screen that moved
+    (raw start differs from raw end, or two shots of one format differ) is INCONCLUSIVE, never a miscompile (B3); the prompt then
+    asks for another still screen, up to 3 tries.  Inside the run the lossless pixels must equal the raw pixels."""
     shots = shots_tool()
-    result: dict[str, dict] = {}
-    for fmt in ("jpeg", "lossless"):
-        for screens in ("top", "bottom"):
-            seen = []
-            for index in range(2):
-                row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), index, SCREEN_BITS[screens], None, None,
-                                     shots.ShotOptions(fmt=fmt, quality=3, scale=1))
-                if row.error:
-                    raise StopRun(f"{fmt} {screens} shot failed: {row.error}")
-                seen.append({"pixels_sha256": row.hashes[screens], "wire_bytes": row.total_bytes, "header_len": row.header_lens[screens]})
-            result[f"{fmt}:{screens}"] = {**seen[0], "still": seen[0] == seen[1]}
-    out["frames"] = result
-    still = all(v["still"] for v in result.values())
-    out["pass"] = None if still else False
-    out["pass_line"] = "row B stored; judged by B-judge" if still else "row B screen not still: two shots of one format differ, no evidence"
+
+    def raw_hashes() -> dict[str, str]:
+        got = {}
+        for name in SCREENS:
+            row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), 0, SCREEN_BITS[name], None, None)
+            if row.error or name not in row.hashes:
+                raise StopRun(f"raw {name} shot failed: {row.error or 'no picture'}")
+            got[name] = row.hashes[name]
+        return got
+
+    for attempt in range(1, STILL_TRIES + 1):
+        raw_start = raw_hashes()
+        result: dict[str, dict] = {}
+        for fmt in ("jpeg", "lossless"):
+            for screens in SCREENS:
+                seen = []
+                for index in range(2):
+                    row = shots.one_shot(lambda: env.connect(frames.ROLE_CONTROL), index, SCREEN_BITS[screens], None, None,
+                                         shots.ShotOptions(fmt=fmt, quality=3, scale=1))
+                    if row.error:
+                        raise StopRun(f"{fmt} {screens} shot failed: {row.error}")
+                    seen.append({"pixels_sha256": row.hashes[screens], "payload_sha256": row.payload_sha256,
+                                 "wire_bytes": row.total_bytes, "header_len": row.header_lens[screens]})
+                result[f"{fmt}:{screens}"] = {**seen[0], "still": seen[0] == seen[1]}
+        raw_end = raw_hashes()
+        still = raw_start == raw_end and all(v["still"] for v in result.values())
+        if still or attempt == STILL_TRIES:
+            break
+        prompt(env, "The screen moved while it was being shot (two shots of it differ), so this run cannot show whether the encoder "
+                    "changed. Open another screen that does not move at all (no clock, no animation, no cursor), then press Enter.")
+    out["raw"] = {name: {"start": raw_start[name], "end": raw_end[name]} for name in SCREENS}
+    out["frames"], out["still"], out["attempts"] = result, still, attempt
+    out["lossless_matches_raw"] = all(result[f"lossless:{n}"]["pixels_sha256"] == raw_start[n] for n in SCREENS)
+    if not still:
+        out["pass"], out["pass_line"] = None, "row B INCONCLUSIVE: screen not still (raw shots or two shots of one format differ): no evidence"
+    elif not out["lossless_matches_raw"]:
+        out["pass"], out["pass_line"] = False, "row B FAIL: the lossless pixels differ from the raw pixels of the same still screen"
+    else:
+        out["pass"], out["pass_line"] = None, "row B stored; judged by B-judge"
 
 
 def row_c(env: Env, out: dict) -> None:
@@ -394,6 +423,12 @@ def row_d(env: Env, out: dict) -> None:
                         f"{len(restarts)} restarts" if not problems else "FAIL: " + "; ".join(problems))
 
 
+START_STATE = {
+    "A": "Put the console on System Settings' first page (nothing moving), as in every other run.",
+    "B": "Put the console on System Settings' first page: it has no clock and nothing moves. Leave it untouched, as in every other run.",
+    "C": "Put the console on System Settings' first page for the screenshot half; the row asks for the test app later, for the stream half.",
+    "D": "Put the console at HOME with no game and no app open (System Settings closed).",
+}
 ROW_FUNCS = {"A": row_a, "B": row_b, "C": row_c, "D": row_d}
 
 
@@ -438,15 +473,30 @@ def judge_a(base: dict, fit: dict, base2: dict) -> dict:
     return {"verdict": verdict, "pass": {"PASS": True, "FAIL": False}.get(verdict), "pass_line": f"A-judge {verdict}: {text}", "phases": table}
 
 
+B_FIELDS = ("pixels_sha256", "payload_sha256", "wire_bytes", "header_len")
+
+
 def judge_b(base: dict, fit: dict) -> dict:
-    """Byte-identical output across base and FIT: pixel hash, wire bytes and header length equal for each format and screen."""
-    if not (all(v["still"] for v in base["frames"].values()) and all(v["still"] for v in fit["frames"].values())):
-        return {"verdict": "INCONCLUSIVE", "pass": None, "pass_line": "B-judge INCONCLUSIVE: a run's own shots differ (screen not still)"}
-    wrong = [k for k in base["frames"] if base["frames"][k] != fit["frames"].get(k)]
+    """Byte-identical output across base and FIT.  INCONCLUSIVE when either run's screen was not still, or when the raw pixels
+    differ across the two images (a changed screen, not a miscompile).  FAIL when a run's lossless pixels differ from its own
+    raw pixels, or when the raw pixels are equal and the payload bytes, pixel hash or lengths differ (the blocker)."""
+    def inconclusive(why: str) -> dict:
+        return {"verdict": "INCONCLUSIVE", "pass": None, "pass_line": f"B-judge INCONCLUSIVE: {why} (never a pass; take another still screen)"}
+
+    for run in (base, fit):
+        if not run.get("still") or not all(v["still"] for v in run["frames"].values()):
+            return inconclusive("a run's own shots differ (screen not still)")
+    for run, name in ((base, "base"), (fit, "FIT")):
+        if not run.get("lossless_matches_raw"):
+            return {"verdict": "FAIL", "pass": False, "pass_line": f"B-judge FAIL: the {name} run's lossless pixels differ from its raw pixels"}
+    moved = [n for n in SCREENS if base["raw"][n]["start"] != fit["raw"][n]["start"]]
+    if moved:
+        return inconclusive("the raw pixels differ across the two images on " + ", ".join(moved) + " (not the same screen)")
+    wrong = [k for k in base["frames"] if any(base["frames"][k][f] != fit["frames"].get(k, {}).get(f) for f in B_FIELDS)]
     if wrong:
         return {"verdict": "FAIL", "pass": False, "mismatch": wrong,
-                "pass_line": f"B-judge FAIL (blocker: LTO miscompiled the encoder, or the screen was not the same): {', '.join(wrong)}"}
-    return {"verdict": "PASS", "pass": True, "pass_line": f"B-judge PASS: {len(base['frames'])} outputs byte-identical across base and FIT"}
+                "pass_line": f"B-judge FAIL (blocker: LTO miscompiled the encoder; the raw screen was the same): {', '.join(wrong)}"}
+    return {"verdict": "PASS", "pass": True, "pass_line": f"B-judge PASS: {len(base['frames'])} outputs byte-identical (payload SHA-256) across base and FIT"}
 
 
 C_METRICS = (("round_trip_ms", "p50", "high"), ("round_trip_ms", "p95", "high"), ("stream", "fps", "low"),
@@ -540,8 +590,8 @@ def main(argv: list[str] | None = None, env: Env | None = None) -> int:
         out.update(build=build, image_sha256=sha, boot_count=status.boot_count, uptime_s=status.uptime_s,
                    cap_app_launch=bool(hello and hello.caps & link_client.CAP_APP_LAUNCH))
         check_image(folder, label, image, hello, status.boot_count)
-        prompt(env, f"Image {label} (sha256 {sha[:12]}, build {build}) must be the one installed, the link up, the console at HOME"
-                    + ("" if args.row == "D" else " with the same paused game screen as every other run."))
+        prompt(env, f"Image {label} (sha256 {sha[:12]}, build {build}) must be the one installed and the link up. "
+                    + START_STATE[args.row])
         ROW_FUNCS[args.row](env, out)
         out["outcome"] = "completed"
     except StopRun as exc:

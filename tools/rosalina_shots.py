@@ -97,6 +97,7 @@ class ShotRow:
     quality: int | None = None  # jpeg only
     scale: int = 1
     header_lens: dict[str, int] = field(default_factory=dict)  # each screen's header length (the JPEG bytes, or the raw size)
+    payload_sha256: str = ""  # the received DATA bytes, hashed before the decode
     mismatch: bool = False  # --beside-raw: the lossless pixels differ from the raw shot taken right after, or that shot failed
 
 
@@ -177,7 +178,8 @@ def one_shot(connect: Connect, index: int, wanted: int, out: Path | None, held: 
     ms = (time.perf_counter() - start) * 1000
     row = ShotRow(index, ms, total_bytes=shot.total_bytes, authenticated=shot.authenticated, late_torn=shot.late_torn,
                   connect_tcp_ms=tcp, hello_auth_ms=auth, phases=dict(getattr(shot, "phases", {})), fmt=opts.fmt,
-                  quality=opts.quality if opts.fmt == "jpeg" else None, scale=opts.scale)
+                  quality=opts.quality if opts.fmt == "jpeg" else None, scale=opts.scale,
+                  payload_sha256=getattr(shot, "payload_sha256", ""))
     for name, pixels in shot.pixels.items():
         row.hashes[name] = hashlib.sha256(pixels.rgb).hexdigest()
         row.headers[name] = _describe(shot.headers[name])

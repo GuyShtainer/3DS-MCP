@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import struct
@@ -53,6 +54,8 @@ class World:
         self.gap_s = 0.02
         self.build = 5000
         self.boot_count = next(BOOTS)
+        self.lossless_wrong = False
+        self.payload_tag = 0               # a byte folded into every payload hash: a "miscompile" that changes bytes but not pixels
         self.arena = 0x800000              # the core's burst cap (cmd.h BURST_MAX_BYTES): a bigger burst is TOO_BIG
         self.frame_len = {0: 288000, 1: 230400}
         self.burst_sizes: list[int] = []
@@ -99,10 +102,11 @@ class FakeLink:
         if phase:
             self.w.last_encode = self.w.ticks(phase, self.w.shot_count)
         name = "top" if wanted & 1 else "bottom"
-        fill = (self.w.shot_count % 200) if self.w.moving else 7 + fmt
+        fill = (self.w.shot_count % 200) if self.w.moving else (99 if fmt == 2 and self.w.lossless_wrong else 7)
         length = self.w.frame_len[0 if wanted & 1 else 1] + fmt
         head = frames.ImageHeader(0 if wanted & 1 else 1, 1, 240, 400, 720, 0, length, 5)
-        return link_client.ShotResult({name: Pixels(4, 2, bytes([fill]) * 24)}, {name: head}, True, False, length)
+        payload = hashlib.sha256(bytes([fill, fmt, wanted, self.w.payload_tag])).hexdigest()
+        return link_client.ShotResult({name: Pixels(4, 2, bytes([fill]) * 24)}, {name: head}, True, False, length, payload_sha256=payload)
 
     def status_info(self) -> frames.Status:
         self.w.status_reads += 1
@@ -344,13 +348,60 @@ def test_b_judge_fails_on_one_changed_wire_length(tmp_path):
     assert judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")["mismatch"] == ["jpeg:bottom"]
 
 
-def test_b_run_on_a_moving_screen_is_no_evidence(tmp_path):
+def test_b_run_on_a_moving_screen_is_inconclusive_and_asks_for_another_still_screen(tmp_path):
     folder = tmp_path / "run"
-    assert b_run(tmp_path, "base", SHA_A, folder, moving=True) == 0
+    world = World()
+    world.moving = True
+    env, said = make_env(world)
+    assert sfit.main(["B", "base", "--run-dir", str(folder), "--manifest-dir", str(sets_dir(tmp_path, base=SHA_A))], env) == 0
     data = stored(folder, "sfit_b_base")
-    assert data["pass"] is False and "not still" in data["pass_line"]
+    assert data["pass"] is None and data["still"] is False and "INCONCLUSIVE" in data["pass_line"] and "not still" in data["pass_line"]
+    assert data["attempts"] == 3 and sum("Open another screen that does not move" in t for t in said) == 2
     b_run(tmp_path, "fit", SHA_B, folder)
     assert judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")["verdict"] == "INCONCLUSIVE"
+
+
+def test_b_takes_a_raw_shot_per_screen_at_the_start_and_the_end_and_stores_them(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "base", SHA_A, folder) == 0
+    data = stored(folder, "sfit_b_base")
+    assert set(data["raw"]) == {"top", "bottom"} and all(v["start"] == v["end"] for v in data["raw"].values())
+    assert data["still"] is True and data["lossless_matches_raw"] is True and data["attempts"] == 1
+    assert all(len(v["payload_sha256"]) == 64 for v in data["frames"].values())
+
+
+def test_b_screen_changed_between_two_images_is_inconclusive_never_a_miscompile(tmp_path):
+    folder = tmp_path / "run"
+    b_run(tmp_path, "base", SHA_A, folder)
+    b_run(tmp_path, "fit", SHA_B, folder)
+    data = stored(folder, "sfit_b_fit")
+    for key in ("jpeg:top", "lossless:top"):                    # a minute passed: the picture and so its encoding changed
+        data["frames"][key]["pixels_sha256"], data["frames"][key]["payload_sha256"] = "1" * 64, "2" * 64
+    data["raw"]["top"] = {"start": "1" * 64, "end": "1" * 64}
+    (folder / "sfit_b_fit.json").write_text(json.dumps(data))
+    result = judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")
+    assert result["verdict"] == "INCONCLUSIVE" and "raw pixels differ across the two images on top" in result["pass_line"]
+
+
+def test_b_same_pixels_but_other_payload_bytes_is_the_blocker(tmp_path):
+    """S1: equal decoded pixels and equal lengths can hide a changed byte stream; the payload SHA-256 sees it."""
+    folder = tmp_path / "run"
+    b_run(tmp_path, "base", SHA_A, folder)
+    b_run(tmp_path, "fit", SHA_B, folder)
+    data = stored(folder, "sfit_b_fit")
+    data["frames"]["jpeg:bottom"]["payload_sha256"] = "f" * 64
+    (folder / "sfit_b_fit.json").write_text(json.dumps(data))
+    result = judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")
+    assert result["verdict"] == "FAIL" and result["mismatch"] == ["jpeg:bottom"] and "blocker" in result["pass_line"]
+
+
+def test_b_lossless_pixels_that_differ_from_the_raw_shot_fail_inside_the_run(tmp_path):
+    folder = tmp_path / "run"
+    assert b_run(tmp_path, "base", SHA_A, folder, lossless_wrong=True) == 0
+    data = stored(folder, "sfit_b_base")
+    assert data["pass"] is False and data["lossless_matches_raw"] is False and "lossless pixels differ from the raw" in data["pass_line"]
+    b_run(tmp_path, "fit", SHA_B, folder)
+    assert judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")["verdict"] == "FAIL"
 
 
 # ---- row C and its judge ----------------------------------------------------------------------------------------------

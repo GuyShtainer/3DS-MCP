@@ -188,6 +188,7 @@ class ShotResult:
     notes: list[str] = field(default_factory=list)
     phases: dict[str, float] = field(default_factory=dict)  # Mac-side milliseconds: request_to_header, body_to_end, convert
     held_at_take: int | None = None  # the console's total held when the arena was taken; not on the SHOT wire, so None until the timing record is read
+    payload_sha256: str = ""  # SHA-256 (hex) of the DATA bytes as received, before any decode: the byte-identity check of S-FIT row B
 
     @property
     def split_gap_ms(self) -> float | None:
@@ -895,6 +896,7 @@ class LinkClient:
         return ShotResult(
             pixels, out_headers, authenticated, bool(end.flags & frames.END_FLAG_LATE_TORN), total,
             phases={"convert": (time.perf_counter() - convert_began) * 1000},
+            payload_sha256=hashlib.sha256(body).hexdigest(),
         )  # fmt: skip
 
 
