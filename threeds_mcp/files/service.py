@@ -99,6 +99,20 @@ _PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")
 PROBE_BOOT_NAME = "boot.txt"
 PUT_NEW_MAX_BYTES = 256  # a request is 64 bytes and a marker 4: anything bigger is a caller bug
 PUT_NEW_SCRIPT_MAX_BYTES = 32 + 16 * 36000  # a ``scr-`` file: the 32-byte (v2) header and at most 36,000 frames of 16 bytes
+PROBE_DELETE_CAP_S = 5.0  # the most one tidy delete may take on either route (SDL-A2)
+
+
+def probe_delete_cap(cap_s: float, vfile_timeout_s: float) -> float:
+    """The hard time cap of ONE ``delete_probe_own`` on the stock road: the caller's ask, at most 5 s, at most
+    ``2 x vfile_timeout_s + 0.5`` (the stat and the unlink packet each wait one timeout at the longest; the half second is
+    the reconnect pause and its handshake). Zero or negative asks give 0: no time, no packet."""
+    return max(0.0, min(cap_s, PROBE_DELETE_CAP_S, 2 * vfile_timeout_s + 0.5))
+
+
+def probe_seq_of(canon: str) -> int | None:
+    """The seq field of a ``scr-<session>-<seq>.bin`` name, else None."""
+    found = _PROBE_NAMES["scr"].fullmatch(canon.rpartition("/")[2])
+    return None if found is None else int(found.group(2), 16)
 
 
 def _tag(exc: BaseException, *, sent: bool, confirmed: bool) -> None:
@@ -797,6 +811,7 @@ class SdFiles:
                     raise self._transport_failed("put_new (stat)", exc) from exc
                 if before.exists:
                     raise ProbeNameTaken(canon)
+                self._probe_fence(canon, "put")  # only now the stat has shown the name absent, and before the open packet
                 try:
                     client.write_file(
                         canon, data, meter, lambda: confirmed.append(True),
@@ -820,6 +835,17 @@ class SdFiles:
         finally:
             state.moved = meter.moved
 
+    def _probe_fence(self, canon: str, action: str) -> None:
+        """Write the ``own_probe`` line ``put`` (stock route) or ``removed``. A line that cannot be written is logged: the name then
+        has no fence entry and is never deleted (safe), and the put itself goes on."""
+        try:
+            if action == "put":
+                self.records.probe_put(canon, "stock")
+            else:
+                self.records.probe_removed(canon)
+        except Exception:  # noqa: BLE001 - the fence is best effort; a missing line only means "never deleted"
+            LOG.warning("own_probe %s line for %s could not be written", action, canon, exc_info=True)
+
     def _put_new_failure(self, canon: str, exc: Exception, sent: bool, confirmed: bool) -> FilesFailed | Unknown:
         """Class a failure of the create-and-write: before the packet or an ``F-1`` reply the state is known (nothing,
         or an inert file); an unconfirmed open or an interrupted write is unknown (Luma creates before it replies)."""
@@ -827,6 +853,7 @@ class SdFiles:
         if not sent:
             failure = FilesFailed(f"put_new could not open {canon}: {type(exc).__name__}: {exc}; nothing was written", reason)
         elif isinstance(exc, VFileError) and exc.op == "open":
+            self._probe_fence(canon, "removed")  # a confirmed refusal: the name is not ours (O_EXCL lost to another writer)
             failure = FilesFailed(f"the exclusive create of {canon} failed (errno {exc.errno})", reason)
         elif not confirmed:
             failure = Unknown(
@@ -868,6 +895,49 @@ class SdFiles:
         canon = self._canon(path)
         self._probe_name(canon, ("rsp", "rec", "boot"), proc8=proc8, session=session, seq=seq)
         return await self._thread(self._file_size_sync, canon)
+
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+        """Delete a ``scr-`` file this run put into its own probe folder (SDL-A2; no tool calls it yet).
+
+        The fence: the exact ``scr-<session>-<seq>.bin`` name of the caller's own ``proc8`` and CURRENT ``session``, and an
+        ``own_probe put`` line with no ``removed`` after it. Anything else is REFUSED before a packet. One transcript line
+        (``probe_tidy``, ``deleting``) goes out before the packet; when it cannot be written nothing is sent
+        (``FilesFailed``). The whole call is hard-capped by :func:`probe_delete_cap` (no time left: ``FilesFailed``, nothing
+        sent). Returns True when the name is gone. The ``removed`` line follows only when the entry's route is ``stock``: a
+        ``link`` entry may have a ``.tmp`` this road cannot reach, so its record stays. A failed ``removed`` line is logged."""
+        canon = self._canon(path)
+        seq = probe_seq_of(canon)
+        self._probe_name(canon, ("scr",), proc8=proc8, session=session, seq=seq)
+        await self.records.refresh()
+        entry = self.records.probe_entry(canon)
+        if entry is None:
+            raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put line in this run (or its transcript cannot be trusted)")
+        cap = probe_delete_cap(cap_s, float(self._cal.param("vfile_timeout_s")))
+        if cap <= 0:
+            raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
+        return await self._thread(self._delete_probe_sync, canon, cap, entry["route"])
+
+    def _delete_probe_sync(self, canon: str, cap_s: float, route: str) -> bool:
+        try:
+            self._run.record({"event": "probe_tidy", "path": canon, "phase": "deleting", "route": "stock"})
+        except Exception as exc:  # noqa: BLE001 - no line, no packet (SDL-A2 S7)
+            raise FilesFailed(f"delete_probe_own of {canon}: the transcript line could not be written ({type(exc).__name__}); nothing was sent") from exc
+        meter = Meter(0, cap_s, self._mono)
+        try:
+            with self._metered(meter) as client:
+                try:
+                    client.unlink(canon)
+                except VFileError as exc:
+                    if exc.errno != ERRNO_ENOENT:
+                        raise self._transport_failed("delete_probe_own", exc) from exc
+        except TimedOut:
+            self.close()
+            raise FilesFailed(f"delete_probe_own of {canon} passed its {cap_s:g} s cap", Reason.DEADLINE) from None
+        except _TRANSPORT as exc:
+            raise self._transport_failed("delete_probe_own", exc) from exc
+        if route == "stock":
+            self._probe_fence(canon, "removed")
+        return True
 
     # ---- rm and the macro's delete ---------------------------------------------------------
     async def rm(self, path: str) -> bool:

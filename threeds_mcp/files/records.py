@@ -1,10 +1,14 @@
 """What this server created in this run, kept in the run's transcript so a restart does not forget it.
 
-Two kinds of line are written through ``console.run.record`` (the transcript is ``transcript.jsonl``
+Three kinds of line are written through ``console.run.record`` (the transcript is ``transcript.jsonl``
 in the run folder, one JSON object per line):
 
 * ``{"event": "own_file", "action": "created" | "removed", "path": <canonical>}``
 * ``{"event": "own_shot", "action": "created" | "deleted", "stem": <stem>}``
+* ``{"event": "own_probe", "action": "put" | "removed", "path": <canonical>, "route": "stock" | "link"}`` (``removed`` has no route): the fence of the
+  probe folder (SDL-A2). ``put`` is written once ``put_new`` has seen the name absent and before it writes; ``removed``
+  when the name is known not to be ours or is known gone. It is kept in its own dict, never in the own-file one, so
+  ``rm``, ``put`` and the policy never see it; only ``delete_probe_own`` reads it.
 
 The server reads them back with :func:`run_record_reader` (wiring): ``RunStore.records(event)``, which
 returns only lines whose HMAC verifies and raises ``TranscriptBroken`` when the file cannot be trusted; then
@@ -58,7 +62,7 @@ def run_record_reader(run: RunFacade) -> RecordReader:
     def read(folder: str) -> Entries:
         entries = Entries()
         try:
-            lines = [*run.records("own_file"), *run.records("own_shot")]
+            lines = [*run.records("own_file"), *run.records("own_shot"), *run.records("own_probe")]
         except TranscriptBroken as exc:
             entries.broken = f"the run's transcript cannot be trusted ({exc}); nothing counts as created by this server"
             return entries
@@ -119,6 +123,7 @@ class OwnRecords:
         self._folder: str | None = "\0unset"
         self._files: dict[str, str] = {}  # key -> canonical spelling
         self._stems: set[str] = set()
+        self._probes: dict[str, tuple[str, str]] = {}  # key -> (canonical spelling, route); apart from ``_files`` on purpose
         self.skipped = 0  # transcript lines the reader could not use (for n3ds_status)
         self.rejected = 0  # own_file records whose path was not canonical
         self.problem = ""  # why the transcript could not be trusted (then nothing is ours)
@@ -145,7 +150,7 @@ class OwnRecords:
 
     def _rebuild(self, folder: str | None, entries: Iterable[Mapping[str, Any]]) -> None:
         with self._lock:
-            self._folder, self._files, self._stems = folder, {}, set()
+            self._folder, self._files, self._stems, self._probes = folder, {}, set(), {}
             self.skipped, self.rejected = getattr(entries, "skipped", 0), 0
             self.problem = getattr(entries, "broken", "")
             for entry in entries:
@@ -165,11 +170,27 @@ class OwnRecords:
                 self._files[key(path)] = path
             elif action == "removed":
                 self._files.pop(key(path), None)
+        elif event == "own_probe" and isinstance(entry.get("path"), str):
+            self._apply_probe(entry, action)
         elif event == "own_shot" and isinstance(entry.get("stem"), str):
             if action == "created":
                 self._stems.add(entry["stem"])
             elif action == "deleted":
                 self._stems.discard(entry["stem"])
+
+    def _apply_probe(self, entry: Mapping[str, Any], action: Any) -> None:
+        path = entry["path"]
+        try:
+            if canonical(path) != path:
+                raise PathError("not in canonical spelling")
+        except PathError:
+            self.rejected += 1
+            return
+        route = entry.get("route")
+        if action == "put" and route in ("stock", "link"):
+            self._probes[key(path)] = (path, route)
+        elif action == "removed":
+            self._probes.pop(key(path), None)
 
     def _write(self, entry: dict[str, Any]) -> None:
         with self._lock:
@@ -193,6 +214,15 @@ class OwnRecords:
             self._sync()
             return self._files.get(key(canon))
 
+    def probe_entry(self, canon: str) -> dict[str, str] | None:
+        """``{"path", "route"}`` of a probe-folder name this run put and has not marked removed, else None.
+
+        Not an own file: ``spelling``, ``is_own_file`` and the policy never see it."""
+        with self._lock:
+            self._sync()
+            found = self._probes.get(key(canon))
+            return None if found is None else {"path": found[0], "route": found[1]}
+
     def stems(self) -> set[str]:
         """The screenshot stems this run created and has not deleted."""
         with self._lock:
@@ -214,3 +244,15 @@ class OwnRecords:
     def shot_deleted(self, stem: str) -> None:
         """Record that this run deleted the files of its own ``stem``."""
         self._write({"event": "own_shot", "action": "deleted", "stem": stem})
+
+    def probe_put(self, canon: str, route: str) -> None:
+        """Record that this run is about to create the probe-folder name ``canon`` over ``route`` ("stock" or "link").
+
+        Call it only after a stat showed the name absent. Raises when the line cannot be written."""
+        if route not in ("stock", "link"):
+            raise ValueError(f"unknown probe route {route!r}")
+        self._write({"event": "own_probe", "action": "put", "path": canon, "route": route})
+
+    def probe_removed(self, canon: str) -> None:
+        """Record that the probe-folder name ``canon`` is gone, or was never ours (a lost exclusive create)."""
+        self._write({"event": "own_probe", "action": "removed", "path": canon})

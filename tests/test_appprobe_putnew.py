@@ -332,3 +332,191 @@ async def test_exists_with_a_time_cap_gives_up_on_a_stalled_stat_instead_of_runn
     assert exc.value.reason.name in {"DEADLINE", "INTERNAL"}
     stub.delays.clear()
     assert await sd.exists(RSP, time_cap_s=5.0) is True                    # the next call reconnects and works
+
+
+# ---- SDL-A2 S1: the own_probe fence record, written by put_new on the stock route (plan A.3 S1, B1) ----------
+SCR = f"{FOLDER}/scr-a1b2c3d4-00000001.bin"
+SCR_BYTES = b"S" * 200
+
+
+def probe_lines(rig):
+    return [e for e in rig.run.entries if e.get("event") == "own_probe"]
+
+
+async def test_a_created_name_gets_a_put_line_with_its_route_before_the_open_packet(env):
+    sd, stub, rig = env
+    seen: list[list[str]] = []
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, on_sent=lambda: seen.append([e["action"] for e in probe_lines(rig)]), **OWN)
+    assert seen == [["put"]]  # the line is on the transcript before the open packet goes out
+    assert probe_lines(rig) == [{"event": "own_probe", "action": "put", "path": SCR, "route": "stock"}]
+
+
+async def test_a_name_that_is_taken_writes_no_own_probe_line(env):
+    sd, stub, rig = env
+    stub.files[REQ] = b"someone else"
+    with pytest.raises(ProbeNameTaken):
+        await sd.put_new(REQ, REQUEST, time_cap_s=5.0, **OWN)
+    assert probe_lines(rig) == []
+
+
+async def test_a_lost_exclusive_create_writes_put_then_removed(env):
+    sd, stub, rig = env
+    stub.refuse_excl_of.add(REQ)  # the name appeared between our stat and our open: O_EXCL answers F-1
+    with pytest.raises(FilesFailed):
+        await sd.put_new(REQ, REQUEST, time_cap_s=5.0, **OWN)
+    assert [e["action"] for e in probe_lines(rig)] == ["put", "removed"]
+    await sd.records.refresh()
+    assert sd.records.probe_entry(REQ) is None  # the name was never ours
+
+
+async def test_an_unconfirmed_open_keeps_the_put_line(env):
+    sd, stub, rig = env
+    stub.drop_open_of.add(GO)
+    with pytest.raises(Unknown):
+        await sd.put_new(GO, b"\0\0\0\0", time_cap_s=5.0, **OWN)
+    assert [e["action"] for e in probe_lines(rig)] == ["put"]
+    await sd.records.refresh()
+    assert sd.records.probe_entry(GO) == {"path": GO, "route": "stock"}
+
+
+async def test_the_verified_reader_keeps_own_probe_lines_apart_from_own_files(env):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    await sd.records.refresh()  # the real run_record_reader: it must hand own_probe lines to the records
+    assert sd.records.probe_entry(SCR) == {"path": SCR, "route": "stock"}
+    assert sd.records.spelling(SCR) is None and not sd.records.is_own_file(SCR)  # never widens rm or put
+    with pytest.raises(Refused):
+        await sd.rm(SCR)
+
+
+# ---- SDL-A2 S2: delete_probe_own on the stock route -----------------------------------------------------------
+DEL = {"proc8": "0MCPTEST", "session": 0xA1B2C3D4}
+
+
+async def test_a_script_we_put_is_deleted_with_a_line_before_the_packet_and_a_removed_line_after(env):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    before = len(rig.run.entries)
+    assert await sd.delete_probe_own(SCR, cap_s=5.0, **DEL) is True
+    assert stub.unlinked == [SCR] and SCR not in stub.files
+    tail = rig.run.entries[before:]
+    assert [(e["event"], e.get("phase") or e.get("action")) for e in tail] == [("probe_tidy", "deleting"), ("own_probe", "removed")]
+    await sd.records.refresh()
+    assert sd.records.probe_entry(SCR) is None
+    with pytest.raises(Refused):  # no put line without a removed line any more: a second delete has no fence
+        await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
+
+
+async def test_the_deleting_line_is_on_the_transcript_before_the_unlink_packet(env):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    unlinked_at_line: list[int] = []
+    real = rig.run.record
+
+    def watch(entry):
+        if entry.get("phase") == "deleting":
+            unlinked_at_line.append(len(stub.unlinked))
+        real(entry)
+
+    rig.run.record = watch
+    await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
+    assert unlinked_at_line == [0] and stub.unlinked == [SCR]
+
+
+@pytest.mark.parametrize("name", ["req-a1b2c3d4-00000001.bin", "go-a1b2c3d4-00000001-00000000-be542512", "rsp-a1b2c3d4-00000001.bin", "boot.txt"])
+async def test_only_a_scr_name_is_ever_deleted_and_nothing_is_sent_for_another_kind(env, name):
+    sd, stub, rig = env
+    path = f"{FOLDER}/{name}"
+    stub.files[path] = b"x"
+    sd.records.probe_put(path, "stock")  # even with a fence line for it
+    sent = len(stub.log)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(path, cap_s=5.0, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == [] and path in stub.files
+
+
+@pytest.mark.parametrize("kwargs", [{"proc8": "OTHER"}, {"session": 0x01020304}])
+async def test_another_process_or_another_session_is_refused_before_any_packet(env, kwargs):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    sent = len(stub.log)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(SCR, cap_s=5.0, **{**DEL, **kwargs})
+    assert len(stub.log) == sent and stub.unlinked == []
+
+
+async def test_a_name_with_no_own_probe_line_is_refused_before_any_packet(env):
+    sd, stub, rig = env
+    stub.files[SCR] = SCR_BYTES  # on the card, but this run never put it
+    sent = len(stub.log)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == [] and SCR in stub.files
+
+
+async def test_a_name_that_is_already_gone_settles_the_record(env):
+    sd, stub, rig = env
+    sd.records.probe_put(SCR, "stock")  # a put whose file never appeared
+    assert await sd.delete_probe_own(SCR, cap_s=5.0, **DEL) is True
+    assert stub.unlinked == [] and probe_lines(rig)[-1]["action"] == "removed"
+
+
+async def test_a_link_route_entry_is_deleted_here_but_its_record_stays(env):
+    sd, stub, rig = env
+    stub.files[SCR] = SCR_BYTES
+    sd.records.probe_put(SCR, "link")  # this road cannot reach a .tmp, so it cannot prove the name settled
+    assert await sd.delete_probe_own(SCR, cap_s=5.0, **DEL) is True
+    assert stub.unlinked == [SCR]
+    assert [e["action"] for e in probe_lines(rig)] == ["put"]
+    await sd.records.refresh()
+    assert sd.records.probe_entry(SCR) == {"path": SCR, "route": "link"}
+
+
+async def test_a_deleting_line_that_cannot_be_written_sends_no_packet(env):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    real = rig.run.record
+
+    def refuse(entry):
+        if entry.get("event") == "probe_tidy":
+            raise OSError("disk full")
+        real(entry)
+
+    rig.run.record = refuse
+    sent = len(stub.log)
+    with pytest.raises(FilesFailed):
+        await sd.delete_probe_own(SCR, cap_s=5.0, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == [] and SCR in stub.files
+
+
+async def test_a_removed_line_that_cannot_be_written_is_swallowed_and_the_next_delete_settles_it(env):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    real = rig.run.record
+
+    def refuse(entry):
+        if entry.get("action") == "removed":
+            raise OSError("disk full")
+        real(entry)
+
+    rig.run.record = refuse
+    assert await sd.delete_probe_own(SCR, cap_s=5.0, **DEL) is True  # the deleting line is the evidence
+    rig.run.record = real
+    assert await sd.delete_probe_own(SCR, cap_s=5.0, **DEL) is True  # ENOENT: gone, now the record settles
+    assert probe_lines(rig)[-1]["action"] == "removed"
+
+
+def test_the_cap_of_one_delete_is_the_smaller_of_the_ask_five_seconds_and_two_timeouts_plus_half():
+    from threeds_mcp.files.service import probe_delete_cap  # noqa: PLC0415
+
+    assert probe_delete_cap(9.0, 2.0) == 4.5 and probe_delete_cap(3.0, 2.0) == 3.0 and probe_delete_cap(9.0, 10.0) == 5.0
+    assert probe_delete_cap(0.0, 2.0) == 0.0 and probe_delete_cap(-1.0, 2.0) == 0.0
+
+
+async def test_no_time_for_a_delete_sends_nothing(env):
+    sd, stub, rig = env
+    await sd.put_new(SCR, SCR_BYTES, time_cap_s=5.0, **OWN)
+    sent = len(stub.log)
+    with pytest.raises(FilesFailed):
+        await sd.delete_probe_own(SCR, cap_s=0.0, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == []
