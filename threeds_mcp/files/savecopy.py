@@ -10,6 +10,7 @@ new folder, and an earlier copy is never overwritten. ``copy.json`` marks a copy
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -84,6 +85,29 @@ def _write_atomic(target: Path, data: bytes) -> None:
     part = target.with_name(target.name + ".part")
     part.write_bytes(data)
     os.replace(part, target)
+
+
+def write_new_file(target: Path, data: bytes) -> bool:
+    """Keep ``data`` as ``target`` without ever replacing a file: make the parent folder, write ``target.part``, check its size,
+    rename it. Returns False when ``target`` already holds the same bytes (nothing is written), True when it was written.
+    Raises ``FileExistsError`` when ``target`` exists with other bytes, and ``OSError`` when the write or the size check fails;
+    the ``.part`` left by a failed write is removed first (a failed clean-up never hides the real error)."""
+    target.parent.mkdir(exist_ok=True)
+    if target.exists():
+        if target.read_bytes() == data:
+            return False
+        raise FileExistsError(str(target))
+    part = target.with_name(target.name + ".part")
+    try:
+        part.write_bytes(data)
+        if part.stat().st_size != len(data):
+            raise OSError("the saved file is not the size written")
+        os.replace(part, target)
+    except OSError:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        raise
+    return True
 
 
 def deadline_s(total_bytes: int, cap_bytes: int, file_count: int) -> float:

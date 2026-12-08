@@ -9,12 +9,10 @@ is a FAILED. Nothing here writes app memory, imports the guard, or sends input.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import json
 import logging
-import os
 import re
 import struct
 from collections.abc import Awaitable, Callable
@@ -85,6 +83,7 @@ from threeds_mcp.appprobe.transport_files import (
     Timing,
     decode_failure,
 )
+from threeds_mcp.files.savecopy import write_new_file
 from threeds_mcp.files.service import _PROBE_NAMES, PROBE_DELETE_CAP_S, FilesFailed
 from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run.tags import Tag
@@ -915,20 +914,11 @@ class ProbeService:
         if info is None or not Path(info.folder).is_dir():
             raise ProbeFailed(Reason.INTERNAL, f"there is no run folder to keep {name} in (n3ds_run_start first); it stays on the card")
         target = Path(info.folder) / "probe" / name
-        part = target.with_name(name + ".part")
         try:
-            target.parent.mkdir(exist_ok=True)
-            if target.exists():
-                if target.read_bytes() == data:
-                    return str(target)  # the same bytes are already kept: no write
-                raise ProbeFailed(Reason.PROBE_NAME_TAKEN, f"{name} already exists in the run folder with other bytes; it is never replaced, and the card copy stays")
-            part.write_bytes(data)
-            if part.stat().st_size != len(data):
-                raise OSError("the saved file is not the size written")
-            os.replace(part, target)
+            write_new_file(target, data)  # the same bytes already kept: no write
+        except FileExistsError as exc:
+            raise ProbeFailed(Reason.PROBE_NAME_TAKEN, f"{name} already exists in the run folder with other bytes; it is never replaced, and the card copy stays") from exc
         except OSError as exc:
-            with contextlib.suppress(OSError):  # the leftover of a half write; a failed clean-up must not hide the real error
-                part.unlink(missing_ok=True)
             raise ProbeFailed(Reason.INTERNAL, f"{name} could not be saved to the run folder ({type(exc).__name__}); it stays on the card") from exc
         return str(target)
 

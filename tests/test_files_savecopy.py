@@ -705,3 +705,29 @@ async def test_w5_just_over_the_cap_is_refused_by_the_body(tool):
     assert deadline_s(over_kib * 1024, cap, 1) > SAVE_COPY_MAX_DEADLINE_S
     assert s3.spec.budget_for({"app": "saveapp"}).deadline_s == TRANSFER_DEADLINE_S  # the gate passes it; the body refuses
     assert (await s3.h.text("n3ds_save_copy", app="saveapp")).startswith("REFUSED save_too_large")
+
+
+def test_write_new_file_removes_its_part_when_the_write_fails(tmp_path, monkeypatch):
+    from threeds_mcp.files import savecopy
+
+    target = tmp_path / "rec-1"
+
+    def broken_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(savecopy.os, "replace", broken_replace)
+    with pytest.raises(OSError):
+        savecopy.write_new_file(target, b"abc")
+    assert not target.exists()
+    assert not (tmp_path / "rec-1.part").exists()
+
+
+def test_write_new_file_keeps_same_bytes_and_never_replaces_other_bytes(tmp_path):
+    from threeds_mcp.files.savecopy import write_new_file
+
+    target = tmp_path / "rec-1"
+    assert write_new_file(target, b"abc") is True
+    assert write_new_file(target, b"abc") is False
+    with pytest.raises(FileExistsError):
+        write_new_file(target, b"xyz")
+    assert target.read_bytes() == b"abc"
