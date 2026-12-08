@@ -15,7 +15,9 @@ release label checks capability bit 15 against the manifest's ``MCP_LAUNCH`` swi
   C <label> [try]       screenshot round trip N=50 (still screen) and a 30 s stream at max_fps 0 (test app in front: it moves), counted by
                         frame kind; only real frames are judged
   D <label>             10 min linked and idle (STATUS every 10 s), then two link restarts with capability bit 15 checked after each
-  A-judge BASE FIT BASE2   B-judge BASE FIT   C-judge BASE FIT BASE2     (each argument is a run-file stem, e.g. sfit_a_h1b-prefit_try1)
+  A-judge BASE FIT [BASE2]   B-judge BASE FIT   C-judge BASE FIT [BASE2]
+                        BASE and FIT are image labels (the runs are picked by time from this run folder: BASE before FIT, BASE again
+                        after it), or give the run-file stems (e.g. sfit_a_h1b-prefit_try1) to choose the runs yourself
 
 Usage: ``sh probe/scripts/sfit.sh A h1b-fit1``.  The link key comes from the server's config folder; this script never prints it.
 """
@@ -30,7 +32,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from probe import runenv
@@ -63,6 +65,10 @@ RECONNECT_STEP_S = 5.0
 STREAM_SILENCE_S = 5.0
 # Judge limits (FIT-PLAN section 4 row A): base runs agree within 1 % per phase; pass = FIT median <= base +1 %, p90 <= base +2 %.
 BASE_AGREE = 0.01
+RUN_SPAN = timedelta(hours=12)                     # S4: runs further apart than this are not one sitting
+MIN_PLANNED = 0.9                                  # S2: a run with fewer samples than this share of its plan is not judged
+STREAM_SPREAD_MAX = 0.05                           # S5: base runs further apart than this in frames/s or inter-frame p50: INCONCLUSIVE
+STREAM_FLOOR = 0.02                                # S5: the least spread a limit allows (a stream metric beyond mean +-2 % fails at most)
 MEDIAN_LIMIT = 0.01
 P90_LIMIT = 0.02
 # The phase that fails -> the ladder rung FIT-PLAN "Outcomes" names (encode -> VMJ, hash -> VMH or VMJH, convert/lossless/shot -> VMP).
@@ -475,6 +481,9 @@ ROW_FUNCS = {"A": row_a, "B": row_b, "C": row_c, "D": row_d}
 
 
 # ---- judges ------------------------------------------------------------------------------------------------------------
+JUDGE_ROW = {"A-judge": "A", "B-judge": "B", "C-judge": "C"}
+
+
 def load_run(folder: Path, stem: str) -> dict:
     """A completed run file by stem (``sfit_a_h1b-prefit_try1``); anything else stops the judge."""
     path = folder / f"{stem}.json"
@@ -483,7 +492,71 @@ def load_run(folder: Path, stem: str) -> dict:
     data = json.loads(path.read_text())
     if data.get("outcome") != "completed":
         raise StopRun(f"{path.name} did not complete ({data.get('outcome')})")
-    return data
+    return {**data, "_stem": stem}
+
+
+def runs_of(folder: Path, row: str, label: str) -> list[dict]:
+    """The completed runs of one label in this run folder, oldest first (a judge reads this folder only: S4)."""
+    found = []
+    for path in sorted(folder.glob(f"sfit_{row.lower()}_*.json")):
+        data = json.loads(path.read_text())
+        if data.get("label") == label and data.get("outcome") == "completed" and data.get("pass") is not False:
+            found.append({**data, "_stem": path.stem})
+    return sorted(found, key=lambda d: d["started_utc"])
+
+
+def resolve_labels(folder: Path, row: str, names: list[str]) -> list[dict]:
+    """``BASE FIT`` labels -> the runs a judge needs: FIT is the newest run of its label; the base before it is the newest base run
+    that finished before FIT started, the base again (rows A and C) the newest one that started after FIT finished."""
+    base_label, fit_label = names
+    fits = runs_of(folder, row, fit_label)
+    if not fits:
+        raise StopRun(f"no completed run of label {fit_label} in this run folder")
+    fit = fits[-1]
+    bases = runs_of(folder, row, base_label)
+    before = [r for r in bases if r["finished_utc"] < fit["started_utc"]]
+    if not before:
+        raise StopRun(f"no completed run of label {base_label} that finished before the {fit_label} run started")
+    if row == "B":
+        return [before[-1], fit]
+    after = [r for r in bases if r["started_utc"] > fit["finished_utc"]]
+    if not after:
+        raise StopRun(f"no completed run of label {base_label} after the {fit_label} run: run the base again")
+    return [before[-1], fit, after[-1]]
+
+
+def check_runs(row: str, runs: list[dict]) -> None:
+    """S2: a judge refuses runs that cannot be compared: another row, a run that failed on its own, base and FIT on the same image,
+    base runs on different images, the wrong order in time, more than 12 h apart, other settings, or too few samples."""
+    for run in runs:
+        if run.get("row") != row:
+            raise StopRun(f"{run['_stem']} is a row {run.get('row')} run, not row {row}")
+        if run.get("pass") is False:
+            raise StopRun(f"{run['_stem']} failed on its own: {run.get('pass_line')}")
+    base, fit = runs[0], runs[1]
+    if base.get("image_sha256") == fit.get("image_sha256"):
+        raise StopRun(f"{base['_stem']} and {fit['_stem']} carry the same image: the swap did not happen")
+    if len(runs) == 3 and runs[2].get("image_sha256") != base.get("image_sha256"):
+        raise StopRun(f"{base['_stem']} and {runs[2]['_stem']} carry different images: they are not both the base")
+    if not base["finished_utc"] < fit["started_utc"]:
+        raise StopRun(f"base {base['_stem']} must finish before FIT {fit['_stem']} starts")
+    if len(runs) == 3 and not fit["finished_utc"] < runs[2]["started_utc"]:
+        raise StopRun(f"base again {runs[2]['_stem']} must start after FIT {fit['_stem']} finished")
+    first, last = min(r["started_utc"] for r in runs), max(r["finished_utc"] for r in runs)
+    if datetime.fromisoformat(last) - datetime.fromisoformat(first) > RUN_SPAN:
+        raise StopRun(f"the runs span more than {RUN_SPAN.total_seconds() / 3600:g} h: they are not one sitting")
+    if row == "B":
+        return
+    if any(r.get("settings", {}) != base.get("settings", {}) for r in runs):
+        raise StopRun("the runs were made with different settings")
+    if row == "A":
+        for run in runs:
+            for key, planned in run.get("planned", {}).items():
+                got = len(run["samples"].get(key, []))
+                if got < MIN_PLANNED * planned or got == 0:
+                    raise StopRun(f"{run['_stem']} holds {got} samples for {key}, fewer than {MIN_PLANNED:.0%} of the {planned} planned")
+        if any(set(r["samples"]) != set(base["samples"]) for r in runs):
+            raise StopRun("the runs hold different phases")
 
 
 def pooled(run_a: dict, run_b: dict, key: str) -> list[float]:
@@ -497,7 +570,7 @@ def judge_a(base: dict, fit: dict, base2: dict) -> dict:
     for key in base["samples"]:
         one, two, fit_stats = summary(base["samples"][key]), summary(base2["samples"][key]), summary(fit["samples"][key])
         both = summary(pooled(base, base2, key))
-        agree = all(abs(one[m] - two[m]) <= BASE_AGREE * max(one[m], 1e-9) for m in ("median", "p90"))
+        agree = all(abs(one[m] - two[m]) <= BASE_AGREE * max(one[m], two[m], 1e-9) for m in ("median", "p90"))
         ok = fit_stats["median"] <= both["median"] * (1 + MEDIAN_LIMIT) and fit_stats["p90"] <= both["p90"] * (1 + P90_LIMIT)
         table[key] = {"base1": one, "base2": two, "base_pooled": both, "fit": fit_stats, "base_agree": agree, "fit_ok": ok}
         if not agree:
@@ -546,8 +619,10 @@ C_METRICS = (("round_trip_ms", "p50", "high"), ("round_trip_ms", "p95", "high"),
 
 
 def judge_c(base: dict, fit: dict, base2: dict) -> dict:
-    """FIT inside the base-vs-base spread: worse than the worse base run fails (slower round trip or gaps, fewer frames per second);
-    better than the better base run is a pass and is noted."""
+    """FIT inside the base-vs-base spread, with a floor: a metric fails only beyond the worse base run and beyond the base mean
+    +2 % (round trip, gaps; the same on the low side for frames/s), so two near-equal base runs cannot fail FIT on jitter; better
+    than the bases is a pass.  INCONCLUSIVE when a stream half was not judged (no real frames), or when the two base runs differ
+    by more than 5 % in frames/s or inter-frame p50 (S5): the bases are too noisy to judge against."""
     unjudged = [name for name, run in (("base", base), ("FIT", fit), ("base again", base2)) if not run["stream"].get("judged")]
     if unjudged:
         return {"verdict": "INCONCLUSIVE", "pass": None,
@@ -556,14 +631,20 @@ def judge_c(base: dict, fit: dict, base2: dict) -> dict:
     rows, failing = {}, []
     for group, metric, bad in C_METRICS:
         values = (base[group][metric], base2[group][metric])
-        low, high = min(values), max(values)
+        low, high, mean = min(values), max(values), sum(values) / 2
         got = fit[group][metric]
-        worse = got > high if bad == "high" else got < low
-        rows[f"{group}.{metric}"] = {"base": values, "fit": got, "within_spread": low <= got <= high, "worse": worse}
+        limit = max(high, mean * (1 + STREAM_FLOOR)) if bad == "high" else min(low, mean * (1 - STREAM_FLOOR))
+        worse = got > limit if bad == "high" else got < limit
+        rows[f"{group}.{metric}"] = {"base": values, "fit": got, "spread_pct": round((high - low) / mean * 100, 3) if mean else 0.0,
+                                     "limit": limit, "within_spread": low <= got <= high, "worse": worse}
         if worse:
             failing.append(f"{group}.{metric}")
+    wide = [k for k in ("stream.fps", "stream.gap_ms_p50") if rows[k]["spread_pct"] > STREAM_SPREAD_MAX * 100]
+    if wide:
+        return {"verdict": "INCONCLUSIVE", "pass": None, "metrics": rows,
+                "pass_line": "C-judge INCONCLUSIVE: the two base runs differ by more than 5 %% in %s (never a pass; rerun the base)" % ", ".join(wide)}
     verdict = "FAIL" if failing else "PASS"
-    text = ("outside the base spread, worse: " + ", ".join(failing)) if failing else "every metric inside or better than the base-vs-base spread"
+    text = ("beyond the base spread and the 2 % floor, worse: " + ", ".join(failing)) if failing else "every metric inside or better than the base-vs-base spread"
     return {"verdict": verdict, "pass": not failing, "pass_line": f"C-judge {verdict}: {text}", "metrics": rows}
 
 
@@ -594,12 +675,19 @@ def parser() -> argparse.ArgumentParser:
 
 
 def run_judge(args: argparse.Namespace, folder: Path, say: Callable[[str], None]) -> int:
-    need = 2 if args.row == "B-judge" else 3
-    if len(args.names) != need:
-        raise StopRun(f"{args.row} takes {need} run stems: base, FIT{', base again' if need == 3 else ''}")
-    runs = [load_run(folder, name) for name in args.names]
+    """``A-judge``/``C-judge`` take BASE FIT labels (the runs are picked by time) or three run stems; ``B-judge`` two labels or two stems."""
+    row, need = JUDGE_ROW[args.row], 2 if args.row == "B-judge" else 3
+    if len(args.names) == 2 and need == 3:
+        runs = resolve_labels(folder, row, args.names)
+    elif len(args.names) == need and need == 2 and all(LABEL.fullmatch(n) and not n.startswith("sfit_") for n in args.names):
+        runs = resolve_labels(folder, row, args.names)
+    elif len(args.names) == need:
+        runs = [load_run(folder, name) for name in args.names]
+    else:
+        raise StopRun(f"{args.row} takes the labels BASE FIT, or {need} run stems: base, FIT{', base again' if need == 3 else ''}")
+    check_runs(row, runs)
     result = judge_b(*runs) if args.row == "B-judge" else (judge_a if args.row == "A-judge" else judge_c)(*runs)
-    result.update(row=args.row, inputs=list(args.names))
+    result.update(row=args.row, inputs=[r["_stem"] for r in runs])
     stem = result_stem(folder, args.row.replace("-", "_"), "judge", args.try_n)
     runenv.write_json(folder / f"{stem}.json", {**result, "outcome": "completed"})
     say(result["pass_line"])

@@ -410,7 +410,9 @@ def test_b_lossless_pixels_that_differ_from_the_raw_shot_fail_inside_the_run(tmp
     data = stored(folder, "sfit_b_base")
     assert data["pass"] is False and data["lossless_matches_raw"] is False and "lossless pixels differ from the raw" in data["pass_line"]
     b_run(tmp_path, "fit", SHA_B, folder)
-    assert judge(folder, "B-judge", "sfit_b_base", "sfit_b_fit")["verdict"] == "FAIL"
+    said: list[str] = []                                                   # S2: a run that failed on its own is not judged
+    assert sfit.main(["B-judge", "sfit_b_base", "sfit_b_fit", "--run-dir", str(folder)], sfit.Env(lambda r: None, say=said.append)) == 1
+    assert "failed on its own" in said[-1]
 
 
 # ---- row C and its judge ----------------------------------------------------------------------------------------------
@@ -422,8 +424,10 @@ def c_data(rt50: float, rt95: float, fps: float, g50: float, g95: float) -> dict
 def c_judge(tmp_path: Path, base, fit, base2) -> dict:
     folder = tmp_path / "run"
     folder.mkdir(parents=True)
-    for name, data in (("sfit_c_base", base), ("sfit_c_fit", fit), ("sfit_c_base_try1", base2)):
-        (folder / f"{name}.json").write_text(json.dumps(data))
+    for n, (name, data) in enumerate((("sfit_c_base", base), ("sfit_c_fit", fit), ("sfit_c_base_try1", base2))):
+        stamps = {"row": "C", "label": name, "image_sha256": SHA_B if n == 1 else SHA_A, "settings": {},
+                  "started_utc": f"2026-12-08T10:0{n}:00+00:00", "finished_utc": f"2026-12-08T10:0{n}:30+00:00"}
+        (folder / f"{name}.json").write_text(json.dumps({**data, **stamps}))
     return judge(folder, "C-judge", "sfit_c_base", "sfit_c_fit", "sfit_c_base_try1")
 
 
@@ -468,19 +472,93 @@ def test_row_c_stops_counting_at_a_stopped_frame(tmp_path):
 
 
 def test_c_judge_passes_inside_the_base_spread(tmp_path):
-    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(104, 125, 19.5, 52, 64), c_data(106, 128, 19, 53, 66))
+    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(104, 125, 19.5, 52, 64), c_data(106, 128, 19.6, 52.4, 66))
     assert result["verdict"] == "PASS"
 
 
 def test_c_judge_fails_slower_round_trip_and_lower_fps(tmp_path):
     result = c_judge(tmp_path / "a", c_data(100, 120, 20, 50, 60), c_data(110, 121, 20, 50, 60), c_data(102, 122, 20, 50, 60))
     assert result["verdict"] == "FAIL" and "round_trip_ms.p50" in result["pass_line"] and "round_trip_ms.p95" not in result["pass_line"]
-    result = c_judge(tmp_path / "b", c_data(100, 120, 20, 50, 60), c_data(100, 120, 17, 50, 60), c_data(100, 120, 19, 50, 60))
+    result = c_judge(tmp_path / "b", c_data(100, 120, 20, 50, 60), c_data(100, 120, 17, 50, 60), c_data(100, 120, 19.6, 50, 60))
     assert result["verdict"] == "FAIL" and "stream.fps" in result["pass_line"]
 
 
 def test_c_judge_better_than_both_bases_is_not_a_fail(tmp_path):
-    assert c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(90, 100, 25, 40, 50), c_data(102, 122, 21, 52, 62))["verdict"] == "PASS"
+    assert c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(90, 100, 25, 40, 50), c_data(102, 122, 20.5, 51, 62))["verdict"] == "PASS"
+
+
+def test_c_judge_has_a_two_percent_floor_so_equal_base_runs_do_not_fail_on_jitter(tmp_path):
+    same = c_data(100, 120, 20, 50, 60)
+    inside = c_judge(tmp_path / "a", same, c_data(101.9, 121.9, 19.7, 50.9, 60.9), same)
+    assert inside["verdict"] == "PASS"
+    over = c_judge(tmp_path / "b", same, c_data(103, 120, 20, 50, 60), same)
+    assert over["verdict"] == "FAIL" and "round_trip_ms.p50" in over["pass_line"]
+
+
+def test_c_judge_is_inconclusive_when_the_base_runs_differ_by_more_than_five_percent_in_the_stream(tmp_path):
+    result = c_judge(tmp_path, c_data(100, 120, 20, 50, 60), c_data(100, 120, 20, 50, 60), c_data(100, 120, 18.5, 50, 60))
+    assert result["verdict"] == "INCONCLUSIVE" and result["pass"] is None and "stream.fps" in result["pass_line"]
+    wide_gap = c_judge(tmp_path / "g", c_data(100, 120, 20, 50, 60), c_data(100, 120, 20, 50, 60), c_data(100, 120, 20, 53, 60))
+    assert wide_gap["verdict"] == "INCONCLUSIVE" and "stream.gap_ms_p50" in wide_gap["pass_line"]
+
+
+# ---- S2: a judge refuses what it cannot compare ----------------------------------------------------------------------------
+def stored_set(folder: Path, name: str, **changes: object) -> None:
+    data = stored(folder, name)
+    data.update(changes)
+    (folder / f"{name}.json").write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize(("name", "changes", "words"), [
+    ("sfit_a_base", {"row": "B"}, "is a row B run, not row A"),
+    ("sfit_a_fit", {"image_sha256": SHA_A}, "carry the same image"),
+    ("sfit_a_base_try1", {"image_sha256": SHA_B + ""[:0], "label": "x"}, "carry different images"),
+    ("sfit_a_fit", {"started_utc": "2000-01-01T00:00:00+00:00", "finished_utc": "2000-01-01T00:00:01+00:00"}, "must finish before FIT"),
+    ("sfit_a_base_try1", {"started_utc": "2000-01-01T00:00:00+00:00", "finished_utc": "2000-01-01T00:00:01+00:00"}, "must start after FIT"),
+    ("sfit_a_base_try1", {"finished_utc": "2099-01-01T00:00:00+00:00"}, "not one sitting"),
+    ("sfit_a_fit", {"settings": {"shots": 3}}, "different settings"),
+    ("sfit_a_fit", {"pass": False, "pass_line": "row A INCOMPLETE"}, "failed on its own"),
+])
+def test_a_judge_refuses_runs_it_cannot_compare(tmp_path, name, changes, words):
+    folder, stems = a_files(tmp_path)
+    stored_set(folder, name, **changes)
+    said: list[str] = []
+    assert sfit.main(["A-judge", *stems, "--run-dir", str(folder)], sfit.Env(lambda r: None, say=said.append)) == 1
+    assert words in said[-1]
+
+
+def test_a_judge_refuses_a_run_with_too_few_samples_and_does_not_crash_on_an_empty_one(tmp_path):
+    folder, stems = a_files(tmp_path)
+    data = stored(folder, "sfit_a_fit")
+    data["samples"]["encode_jpeg:top"] = data["samples"]["encode_jpeg:top"][:3]        # 3 of 8 planned
+    (folder / "sfit_a_fit.json").write_text(json.dumps(data))
+    said: list[str] = []
+    assert sfit.main(["A-judge", *stems, "--run-dir", str(folder)], sfit.Env(lambda r: None, say=said.append)) == 1
+    assert "fewer than 90% of the 8 planned" in said[-1]
+    data["samples"]["encode_jpeg:top"] = []
+    (folder / "sfit_a_fit.json").write_text(json.dumps(data))
+    assert sfit.main(["A-judge", *stems, "--run-dir", str(folder)], sfit.Env(lambda r: None, say=said.append)) == 1 and "0 samples" in said[-1]
+
+
+def test_judges_pick_the_runs_by_label_and_time_so_a_rerun_needs_no_stem(tmp_path):
+    folder = tmp_path / "run"
+    manifest = sets_dir(tmp_path, base=SHA_A, fit=SHA_B)
+    for label in ("base", "base", "fit", "base"):          # a re-run of the first base: the sheet's fixed stems would now name the wrong file
+        env, _ = make_env(World(), shots=8, burst_samples=1)
+        assert sfit.main(["A", label, "--run-dir", str(folder), "--manifest-dir", str(manifest)], env) == 0
+    result = judge(folder, "A-judge", "base", "fit")
+    assert result["inputs"] == ["sfit_a_base_try1", "sfit_a_fit", "sfit_a_base_try2"] and result["verdict"] == "PASS"
+    no_fit = tmp_path / "other"
+    no_fit.mkdir()
+    assert sfit.main(["A-judge", "base", "fit", "--run-dir", str(no_fit)], sfit.Env(lambda r: None, say=lambda _t: None)) == 1
+
+
+def test_b_judge_by_label_takes_the_newest_run_of_each(tmp_path):
+    folder = tmp_path / "run"
+    b_run(tmp_path, "base", SHA_A, folder)
+    b_run(tmp_path, "fit", SHA_B, folder)
+    result = judge(folder, "B-judge", "base", "fit")
+    assert result["inputs"] == ["sfit_b_base", "sfit_b_fit"] and result["verdict"] == "PASS"
 
 
 # ---- row D -------------------------------------------------------------------------------------------------------------
@@ -697,6 +775,30 @@ def test_the_shell_wrapper_fills_the_long_command_and_refuses_bad_input(tmp_path
     env = {"PATH": "/usr/bin:/bin", "SFIT_RUN": str(tmp_path / "r"), "SFIT_SETS": str(tmp_path / "s"), "PY": "py", "HOME": str(tmp_path)}
     good = subprocess.run(["sh", str(ROOT / "probe/scripts/sfit.sh"), "--dry-run", "A", "h1b-fit1", "2"], env=env, capture_output=True, text=True, check=False)
     assert good.returncode == 0 and f"-m probe.scripts.sfit A h1b-fit1 --run-dir {tmp_path / 'r'} --manifest-dir {tmp_path / 's'} --try 2" in good.stdout
-    for bad in (["A", "BAD"], ["Z", "x"], ["A", "x", "y"], ["B-judge", "one"], ["A-judge", "a", "b"]):
+    for bad in (["A", "BAD"], ["Z", "x"], ["A", "x", "y"], ["B-judge", "one"], ["A-judge", "a"], ["new", "x"]):
         done = subprocess.run(["sh", str(ROOT / "probe/scripts/sfit.sh"), "--dry-run", *bad], env=env, capture_output=True, text=True, check=False)
         assert done.returncode == 2, bad
+
+
+def test_a_new_sitting_gets_its_own_run_folder_and_the_wrapper_refuses_without_one(tmp_path):
+    """S4: the run folder is per sitting (sfit-<date>-<n>); a row with no sitting folder says to run `new` first."""
+    env = {"PATH": "/usr/bin:/bin", "THREEDS_MCP_STATE_DIR": str(tmp_path / "state"), "SFIT_SETS": str(tmp_path / "s"), "PY": "py", "HOME": str(tmp_path)}
+    sh = str(ROOT / "probe/scripts/sfit.sh")
+    lone = subprocess.run(["sh", sh, "--dry-run", "A", "h1b-prefit"], env=env, capture_output=True, text=True, check=False)
+    assert lone.returncode == 2 and "sfit.sh new" in lone.stderr
+    first = subprocess.run(["sh", sh, "new"], env=env, capture_output=True, text=True, check=False)
+    second = subprocess.run(["sh", sh, "new"], env=env, capture_output=True, text=True, check=False)
+    assert first.returncode == 0 and second.returncode == 0
+    folders = sorted(p.name for p in (tmp_path / "state" / "runs").glob("sfit-2*"))
+    assert len(folders) == 2 and folders[0].endswith("-1") and folders[1].endswith("-2")
+    current = (tmp_path / "state" / "runs" / "sfit-current").read_text().strip()
+    assert current.endswith(folders[1])
+    row = subprocess.run(["sh", sh, "--dry-run", "A", "h1b-prefit"], env=env, capture_output=True, text=True, check=False)
+    assert f"--run-dir {current}" in row.stdout
+
+
+def test_a_row_names_a_missing_sets_folder_and_the_wrapper_has_no_sibling_fallback(tmp_path):
+    env = {"PATH": "/usr/bin:/bin", "SFIT_RUN": str(tmp_path / "r"), "SFIT_SETS": str(tmp_path / "gone"), "PY": "true", "HOME": str(tmp_path)}
+    done = subprocess.run(["sh", str(ROOT / "probe/scripts/sfit.sh"), "A", "h1b-prefit"], env=env, capture_output=True, text=True, check=False)
+    assert done.returncode == 2 and "sets folder" in done.stderr and "SFIT_SETS" in done.stderr
+    assert "../fit2" not in (ROOT / "probe/scripts/sfit.sh").read_text()
