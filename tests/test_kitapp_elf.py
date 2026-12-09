@@ -1,7 +1,9 @@
 """K10-2b: the kit app's built ELF and ``.cia`` (both git-ignored, built on the PC worker and copied to ``kitapp/``).
 
-These tests are red while ``kitapp/*.elf`` or ``kitapp/*.cia`` is absent (the brief's fail-first rule): the kit app's rules are a
-claim about the binary, so no binary means nothing is proven. With the files they check, on the real ELF:
+The tests on the built files SKIP with a visible reason while ``kitapp/*.elf`` or ``kitapp/*.cia`` is absent (a plain checkout has no
+build), and FAIL when ``MCP_REQUIRE_KIT_BUILD=1`` (the pre-sitting check, the K10-0 hash review and the release gate set it): the
+kit app's rules are a claim about the binary, so no binary means nothing is proven. The planted-ELF tests always run. With the
+files they check, on the real ELF:
 
 * the C10 scan (``install/scan.py``, R10.2a) finds only am:u and libctru's ptm:sysm string: no other service name of its list, no
   secure-value header word or symbol, no refused svc, no NAND archive id; and a raw search of the whole file for every refused name, ``cfg:i`` included (the scan does not
@@ -13,8 +15,12 @@ Planted ELFs prove each check can fail (R13), so a scan that passes everything c
 
 from __future__ import annotations
 
+import os
 import struct
+import sys
 from pathlib import Path
+
+import pytest
 
 from tests.fakes.elfgen import ARM_SVC_BACKDOOR, elf
 from tests.test_kitapp_rsf import ALLOWED, RSF, exheader_problems, parse_allowed, parse_rsf
@@ -31,7 +37,14 @@ RAW_REFUSED = (b"cfg:s", b"cfg:i", b"cfg:nor", b"am:net", b"am:sys", b"fs:LDR", 
 
 
 def built(pattern: str) -> list[Path]:
-    return sorted(KITAPP.glob(pattern))
+    """The built files of a pattern; none skips with a reason, or fails when MCP_REQUIRE_KIT_BUILD=1 (ruling 4)."""
+    found = sorted(KITAPP.glob(pattern))
+    if not found:
+        reason = f"kit ELF/.cia not built (no kitapp/{pattern}); run make -C kitapp on the PC"
+        if os.environ.get("MCP_REQUIRE_KIT_BUILD") == "1":
+            pytest.fail(reason)
+        pytest.skip(reason)
+    return found
 
 
 def raw_hits(image: bytes) -> list[str]:
@@ -66,11 +79,11 @@ def svc_problems(image: bytes, listed: set[int]) -> list[str]:
 
 # ------------------------------------------------------------------------------------------------------ the built files
 def test_the_kit_elf_is_built() -> None:
-    assert built("*.elf"), "no kitapp/*.elf: build it on the PC worker (kitapp/Makefile) and copy it here"
+    assert built("*.elf")
 
 
 def test_the_kit_cia_is_built() -> None:
-    assert built("*.cia"), "no kitapp/*.cia: build it on the PC worker (make cia) and copy it here"
+    assert built("*.cia")
 
 
 def test_the_kit_elf_has_a_clean_c10_scan() -> None:
@@ -81,6 +94,7 @@ def test_the_kit_elf_has_a_clean_c10_scan() -> None:
         assert scan.refusal(hits) != "c10_secure_value"  # no secure-value header word, symbol or archive id: no yes path closes
         assert {h.name for h in hits} <= KIT_SERVICE_HITS, hits  # the planned am:u string, libctru's resume hook string, nothing else
         assert {h.name for h in hits if h.kind == "service"} >= {"am:u"}
+        assert "ptm:sysm" not in parse_rsf(RSF.read_text(encoding="utf-8"))["lists"]["ServiceAccessControl"]  # type: ignore[index]  # the string is libctru's, never a service of ours
         assert raw_hits(image) == []
 
 
@@ -125,3 +139,14 @@ def test_the_svc_check_fails_a_missing_and_an_extra_number() -> None:
     assert svc_problems(image, {1, 0x2A}) == []
     assert svc_problems(image, {1}) == ["used, not in the RSF: 42"]
     assert svc_problems(image, {1, 0x2A, 0x65}) == ["in the RSF, not used: 101"]
+
+
+def test_a_missing_build_skips_visibly_and_the_flag_makes_it_a_failure(monkeypatch, tmp_path) -> None:
+    """K10-FIX ruling 4: no artefact is a skip with a reason; MCP_REQUIRE_KIT_BUILD=1 turns it into a failure."""
+    monkeypatch.setattr(sys.modules[__name__], "KITAPP", tmp_path)
+    monkeypatch.delenv("MCP_REQUIRE_KIT_BUILD", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="not built"):
+        built("*.elf")
+    monkeypatch.setenv("MCP_REQUIRE_KIT_BUILD", "1")
+    with pytest.raises(pytest.fail.Exception, match="not built"):
+        built("*.cia")

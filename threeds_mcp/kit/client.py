@@ -256,7 +256,8 @@ class KitClient:
         _atomic_json(self.copies_path, {"copies": rows})
 
     # ---- the one call ---------------------------------------------------------------------------------------------------
-    async def _call(self, session: Any, op: str, keys: Mapping[str, str]) -> tuple[KitResult, int]:
+    async def _call(self, session: Any, op: str, keys: Mapping[str, str],
+                    on_answer: Callable[[KitResult], None] | None = None) -> tuple[KitResult, int]:
         """Send one request, return the kit's matching answer and its number. Raises the mapped Refused, Failed or Unknown."""
         if self._catch_live():
             raise Refused(Reason.CATCH_LIVE, "the kit app is started like any app and cannot run under a live catch")
@@ -283,6 +284,8 @@ class KitClient:
                     state["last_req"] = max(state["last_req"], answer.last_req or 0)
                     self._put_state(state)
                     continue
+                if on_answer is not None:
+                    on_answer(answer)  # M3: before _map raises, so a fresh copy a refused or partial restore names is recorded
                 self._after(answer, n, ack)
                 return answer, n
 
@@ -394,7 +397,7 @@ class KitClient:
             keys.update({"copy": str(record["seq"]), "manifest_sha": record["manifest_sha"]})
         elif copy:
             raise Refused(Reason.BAD_ARGUMENT, f"copy is for in and ext_in only; {op} takes the copy itself")
-        answer, n = await self._call(session, kit_op, keys)
+        answer, n = await self._call(session, kit_op, keys, on_answer=lambda a: self._note_fresh(title, kind, a))
         self._note_copies(title, kind, op, answer)
         return self._reply(answer, n)
 
@@ -405,6 +408,12 @@ class KitClient:
             which = "a copy" if copy == 0 else f"copy {copy}"
             raise Refused(Reason.BAD_ARGUMENT, f"no record of {which} of this title's {kind} made by n3ds_kit_save; make one first (op=\"{'out' if kind == 'save' else 'ext_out'}\")")
         return row
+
+    def _note_fresh(self, title: str, kind: str, answer: KitResult) -> None:
+        """Record the copy the kit took first (a ``fresh`` answer), whatever the result: the fix line names it for put-back."""
+        fresh, fresh_sha = _to_int(answer.fields.get("fresh")), answer.fields.get("fresh_manifest_sha", "").lower()
+        if fresh is not None and _HEX64.fullmatch(fresh_sha):
+            self._record_copy(title, kind, fresh, fresh_sha)
 
     def _note_copies(self, title: str, kind: str, op: str, answer: KitResult) -> None:
         """Keep the record of each copy the answer names and tell R15 (N9). Only ``out`` and ``ext_out`` count for R15."""

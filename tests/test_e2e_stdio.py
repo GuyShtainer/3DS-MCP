@@ -199,8 +199,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
                          dict(tool="n3ds_kit_locale", title="0004000000ABCDEF", clear=True)):  # K10-3a: no kit client is wired yet (K10-2b)
             name = kit_call.pop("tool")
             text = await rig.call(name, **kit_call)
-            # n3ds_kit_save wants a 302 s lease and this rig's guard grants 300 s, so it may be refused for the lease before the kit
-            assert text.startswith("REFUSED kit_absent") or (name == "n3ds_kit_save" and text.startswith("REFUSED lease_short")), text
+            assert text.startswith("REFUSED kit_absent"), text  # the rig grants 6 min (360 s), so n3ds_kit_save's 302 s is never lease_short
         listed = {tool.name for tool in (await rig.session.list_tools()).tools}
         await rig.ir.quiet(0.6)
         packets = rig.ir.snapshot()

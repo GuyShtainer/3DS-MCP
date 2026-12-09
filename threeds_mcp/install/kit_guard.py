@@ -22,9 +22,9 @@ REPO = Path(__file__).resolve().parents[2]
 HASHES_FILE = REPO / "kitapp" / "REVIEWED-HASHES.txt"
 REVIEWS_DIR = REPO / "docs" / "rosalina-mcp" / "reviews"
 
-#: The kit app's title id. K10-2b builds the app and sets its id here (and in ``kitapp/app.rsf``); until then no CIA is the
-#: kit app, so the guard has nothing to match. ``build_link_title_tools(kit_title_id=...)`` overrides it (tests, the doctor).
-KIT_TITLE_ID: int | None = None
+#: The kit app's title id: 0x0004000000000000 | (unique id 0xF3DE8 << 8), the id kept in ``kitapp/Makefile`` (APP_UNIQUE_ID);
+#: ``test_kit_install_guard`` ties the two. ``build_link_title_tools(kit_title_id=...)`` overrides it (tests, the doctor).
+KIT_TITLE_ID: int | None = 0x000400000F3DE800
 
 SCAN_LINE = "C10 scan: no secure-value hit"
 RSF_LINE = "test_kitapp_rsf: passed"

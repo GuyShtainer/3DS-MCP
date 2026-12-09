@@ -7,6 +7,7 @@ the link, so no byte can have been sent.
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -115,6 +116,14 @@ def test_the_module_default_reads_the_tracked_file_and_an_unset_kit_id_guards_no
     assert check_install(KIT_ID, SHA) is not None  # the tracked file holds no hash yet
     monkeypatch.setattr(kit_guard, "KIT_TITLE_ID", None)
     assert check_install(KIT_ID, SHA) is None
+
+
+def test_the_default_kit_title_id_is_the_makefiles_unique_id():
+    """K10-FIX ruling 1: the guard is armed in production, and its id cannot drift from kitapp/Makefile's unique id."""
+    makefile = (kit_guard.REPO / "kitapp" / "Makefile").read_text(encoding="ascii")
+    unique = int(re.search(r"^APP_UNIQUE_ID\s*:?=\s*(0x[0-9A-Fa-f]+)", makefile, re.M).group(1), 16)
+    assert kit_guard.KIT_TITLE_ID == 0x0004000000000000 | (unique << 8)
+    assert check_install(kit_guard.KIT_TITLE_ID, SHA) is not None, "an unreviewed build of the kit's id is refused by default"
 
 
 def test_the_reason_has_one_refused_fix_line_and_the_tool_declares_it():

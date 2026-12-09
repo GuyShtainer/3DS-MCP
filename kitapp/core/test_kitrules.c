@@ -765,8 +765,20 @@ static void test_through_parser(void)
 	RE(D(&r, NULL), KR_TITLE_NOT_LISTED, "the unlisted title is refused by the rules");
 }
 
+static void test_process_list_ok(void)
+{
+	const uint64_t l[3] = { 0x11ULL, 0x22ULL, 0x33ULL };
+	const uint64_t self = 0x22ULL;
+	CHECK(kitrules_process_list_ok(l, 3, 0, self) == 1, "a full list with the kit's own id is real");
+	CHECK(kitrules_process_list_ok(l, 3, 1, self) == 0, "one process that could not be opened fails closed");
+	CHECK(kitrules_process_list_ok(l, 0, 0, self) == 0, "an empty list is never real");
+	CHECK(kitrules_process_list_ok(l, 1, 0, self) == 0, "a list without the kit's own id is never real");
+	CHECK(kitrules_process_list_ok(NULL, 3, 0, self) == 0, "no list is never real");
+}
+
 int main(void)
 {
+	test_process_list_ok();
 	reset_env();
 	test_reason_words();
 	test_path_norm();

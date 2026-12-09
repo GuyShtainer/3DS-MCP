@@ -308,11 +308,11 @@ class E2E:
         assert reply.startswith("OK"), reply
 
     async def bind(self, timeout: float = 15.0) -> None:
-        """The user's side: bind the server's hello in the guard window and grant 5 minutes (g, 5, Enter)."""
+        """The user's side: bind the server's hello in the guard window and grant 6 minutes (g, 6, Enter): n3ds_kit_save wants a 302 s lease (K10-FIX ruling 3)."""
         with anyio.fail_after(timeout):
             while self.guard.engine.latest_unbound() is None:
                 await anyio.sleep(0.02)
-        type_keys(self.handler, "g5\r")
+        type_keys(self.handler, "g6\r")
 
     def kill_guard(self) -> None:
         """What a killed guard process looks like from outside: no more ticks (no packets), the socket file gone

@@ -190,6 +190,10 @@ KITRULES_API kitrules_reason kitrules_decide(const kitenv *env, const kitreq *rq
 /* An undo never runs on a running title (S5). */
 KITRULES_API kitrules_reason kitrules_undo_title_ok(const kitenv *env, uint64_t title);
 
+/* K10-FIX M2: is a process list real enough to trust "this title is not running"? 1 only when no process failed to open
+ * or read (open_failed == 0), the list is not empty and it holds the kit's own title id (self). */
+KITRULES_API int kitrules_process_list_ok(const uint64_t *ids, unsigned n, unsigned open_failed, uint64_t self);
+
 /* 1 for the ops whose start first undoes open journal entries (write ops and undo, S5); status, the copy-outs,
  * plugin_next and hbldr_target touch nothing. */
 KITRULES_API int kitrules_op_undoes_at_start(kitreq_op op);

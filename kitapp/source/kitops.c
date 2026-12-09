@@ -260,6 +260,7 @@ static void from_jrc(kit_t *k, outcome *o, kitj_rc rc, uint32_t seq)
 	k->jseq = seq;
 	if (rc == KITJ_UNSURE) unsure_seq_of(k, &k->jseq);
 	if (rc == KITJ_PATH_REFUSED) note_of(o, "REFUSED", kitj_rc_word(rc), "a path is outside the kit's write list");
+	else if (rc == KITJ_UNSURE) note_of(o, "REFUSED", "journal_unsure", "a target of this write has an open unsure; nothing was written"); /* m3: the plan's kind */
 	else note_of(o, "FAILED", kitj_rc_word(rc), "the journal step stopped; undo or status shows what is open");
 }
 
@@ -514,7 +515,7 @@ static void tail_out(kit_t *k, res_t *r)
 	static char raw[3600];
 	static char joined[3800];
 	size_t i, at = 0;
-	size_t n = kitj_tail(&k->j, 12u, raw, sizeof raw);
+	size_t n = kitj_tail(&k->j, 20u, raw, sizeof raw);
 	for (i = 0; i < n && at + 4u < sizeof joined; i++) {
 		if (raw[i] == '\n') {
 			if (i + 1u < n) { memcpy(joined + at, " | ", 3u); at += 3u; }
@@ -773,6 +774,7 @@ static void serve(kit_t *k, outcome *o, int damaged)
 {
 	kitreq_reason pr = load_request(k, k->n);
 	if (pr != KITREQ_OK) {
+		if (!damaged) (void)kitj_req_begin(&k->j, k->n); /* m8: the number is spent even when the answer write fails, so the inbox cannot stall on it */
 		note_of(o, "REFUSED", kitreq_reason_word(pr), "");
 		return;
 	}

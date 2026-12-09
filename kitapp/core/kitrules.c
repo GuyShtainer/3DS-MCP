@@ -560,3 +560,11 @@ int kitrules_op_undoes_at_start(kitreq_op op)
 		return 0;
 	}
 }
+
+int kitrules_process_list_ok(const uint64_t *ids, unsigned n, unsigned open_failed, uint64_t self)
+{
+	unsigned i;
+	if (ids == NULL || n == 0u || open_failed != 0u) return 0;
+	for (i = 0; i < n; i++) if (ids[i] == self) return 1;
+	return 0;
+}

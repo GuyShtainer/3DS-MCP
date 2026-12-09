@@ -3,6 +3,7 @@
  * svc.h:698-730 and :1181; Luma GetProcessInfo.c:30-100 (type 0x10001 is the title id), GetSystemInfo.c:61 and :218-222,
  * plgloader.c:136-250, hbldr.c:368-415. */
 #include "kitsys.h"
+#include "kitrules.h"
 
 #include <3ds.h>
 #include <string.h>
@@ -104,25 +105,33 @@ uint32_t kitsys_am_title_info(uint64_t title, uint16_t *version, uint64_t *size)
 	return rc;
 }
 
+/* Fails closed (K10-FIX M2): a process that cannot be opened or read, a list bigger than the room given, or a list
+ * that lacks this app's own title id (the self-check that the list is real) is a failure word, never a short list.
+ * The decision itself is kitrules_process_list_ok (host-tested). */
 uint32_t kitsys_running(uint64_t *ids, unsigned cap, unsigned *n)
 {
 	u32 pids[KITSYS_MAX_PROCS];
 	s32 count = 0;
 	s32 i;
 	Result rc;
+	s64 self = 0;
+	unsigned failed = 0;
 	if (ids == NULL || n == NULL) return 0xFFFFFFFFu;
 	*n = 0;
+	if (R_FAILED(svcGetProcessInfo(&self, CUR_PROCESS_HANDLE, PROC_INFO_TITLE_ID))) return 0xFFFFFFFCu;
 	rc = svcGetProcessList(&count, pids, (s32)KITSYS_MAX_PROCS);
 	if (R_FAILED(rc)) return (uint32_t)rc;
 	if (count < 0 || count > (s32)KITSYS_MAX_PROCS) return 0xFFFFFFFEu;
-	for (i = 0; i < count && *n < cap; i++) {
+	if ((unsigned)count > cap) return 0xFFFFFFFBu;
+	for (i = 0; i < count; i++) {
 		Handle proc = 0;
 		s64 title = 0;
-		if (R_FAILED(svcOpenProcess(&proc, pids[i]))) continue;
+		if (R_FAILED(svcOpenProcess(&proc, pids[i]))) { failed++; continue; }
 		if (R_SUCCEEDED(svcGetProcessInfo(&title, proc, PROC_INFO_TITLE_ID))) ids[(*n)++] = (uint64_t)title;
+		else failed++;
 		(void)svcCloseHandle(proc);
 	}
-	return 0u;
+	return kitrules_process_list_ok(ids, *n, failed, (uint64_t)self) ? 0u : 0xFFFFFFFDu;
 }
 
 int kitsys_game_patching(void)

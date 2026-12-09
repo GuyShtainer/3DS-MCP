@@ -306,6 +306,23 @@ async def test_each_kit_answer_maps_to_its_result_kind(tmp_path, result, reason,
         assert "9" in caught.value.text, "the fresh copy's seq is named"
 
 
+@pytest.mark.parametrize(("reason", "exc"), [("restore_refused", Failed), ("restore_partial", Unknown), ("archive_unsure", Unknown)])
+async def test_the_fresh_copy_of_a_refused_or_partial_restore_is_recorded_so_the_fix_line_works(tmp_path, reason, exc):
+    """K10-FIX M3: the kit's fresh copy is kept before the answer raises; n3ds_kit_save(op=in, copy=<fresh>) then goes out."""
+    def script(n, keys, kit):
+        if keys["op"] == "save_wipe":
+            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", reason, detail="why", journal="5", fresh="9", fresh_manifest_sha=SHA2)
+        return f"res-{n}.txt", result_bytes(n, keys["crc"])
+
+    client, fake = make(tmp_path, script)
+    with pytest.raises(exc):
+        await client.save(SESSION, TITLE, "wipe")
+    assert {"title": TITLE, "kind": "save", "seq": 9, "manifest_sha": SHA2} in client.copies()
+    await client.save(SESSION, TITLE, "in", copy=9)
+    sent = parse_request(fake.writes[-1][1])
+    assert (sent["op"], sent["copy"], sent["manifest_sha"]) == ("save_in", "9", SHA2)
+
+
 # ---- ack_unsure, only after a human clear (S8) ---------------------------------------------------------------------------
 def unsure_script(n, keys, kit):
     if "ack_unsure" in keys:
