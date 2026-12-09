@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The console services the kit app reaches (K10-2b), each a thin hand-written IPC call (KIT-PLAN IP-e 4, K10-0 review S4, S5):
  *   cfg:u  the console tag, by srvGetServiceHandle (never cfguInit: it tries cfg:i and cfg:s first and links their names)
- *   am:u   GetTitleExtDataId and GetTitleInfo, by srvGetServiceHandle (never amInit: it tries am:net and am:sys)
+ *   am:u   GetTitleExtDataId and GetTitleInfo, by srvGetServiceHandle (never the libctru AM init call: it tries the two wider AM services first)
  *   the process svcs (GetProcessList, OpenProcess, GetProcessInfo, CloseHandle) for the "not running" check
  *   svcGetSystemInfo for Luma's game-patching config bit
  *   plg:ldr commands 2 and 4 (persistent=0) and hb:ldr commands 2 and 3: global ports, reached by svcConnectToPort

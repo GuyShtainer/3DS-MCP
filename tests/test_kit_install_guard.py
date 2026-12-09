@@ -133,10 +133,10 @@ def test_the_reason_has_one_refused_fix_line_and_the_tool_declares_it():
 
 
 # ---- the file and its line format ------------------------------------------------------------------------------------------------------
-def test_the_tracked_file_is_in_the_format_and_holds_only_the_reviewed_builds():
-    rows = parse_lines(HASHES_FILE.read_text(encoding="ascii"))
-    assert [r.review_file for r in rows] == ["KIT-K10-HASH.md"], "a new line comes only with its own review's commit"
-    assert load_reviewed() == frozenset({"b389a3af7e0190e06548d3efa5a325f039e07bce18c82fd6aa77b06ebba94c9a"})
+def test_the_tracked_file_is_in_the_format_and_empty_of_hashes_until_the_next_review():
+    """K10-FIX2: the binary changed (N1, kitam.c), so the old build's line is gone; a new line comes only with its own review's commit."""
+    assert parse_lines(HASHES_FILE.read_text(encoding="ascii")) == []
+    assert load_reviewed() == frozenset()
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The kit app (K10-2b): one request per launch, then a short screen note and exit. All decisions are in core/ (pure C,
 // host-tested); the console calls are in kitio.c, kitarch.c and kitsys.c; kitops.c joins them. The default libctru
-// __appInit starts srv, apt, hid, fs and the sdmc: device only: never cfguInit, amInit or the version call (they link the
+// __appInit starts srv, apt, hid, fs and the sdmc: device only: never cfguInit, the AM init call or the version call (they link the
 // service names cfg:s, cfg:i, am:net and am:sys, which this app must not carry).
 #include <3ds.h>
 #include <stdio.h>

@@ -4,4 +4,3 @@
 #   <sha256 of the .cia, lower case> <git commit of kitapp/> <build id> <review file under docs/rosalina-mcp/reviews/>
 # The review file must hold that SHA-256, the line "C10 scan: no secure-value hit" and the line "test_kitapp_rsf: passed"
 # (tests/test_kit_install_guard.py checks it for every line).
-b389a3af7e0190e06548d3efa5a325f039e07bce18c82fd6aa77b06ebba94c9a 9199d7a4 k10fix-build-1796854392 KIT-K10-HASH.md

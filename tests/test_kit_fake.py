@@ -314,3 +314,37 @@ def test_every_save_word_the_c_table_has_is_one_the_fake_can_name():
     words = {k.s_word(i).decode() for i in range(15)}
     assert {"copy_bad", "save_unsupported", "path_refused", "fs_error", "journal_error"} <= words
     assert crc_hex(b"") == "00000000"
+
+
+# ---- K10-FIX2 N1: an undo that ends unsure answers FAILED journal_unsure with the seq (kitops.c unsure_answer) ------------------
+MODS = "/3ds-mcp/kit/mods/m1"
+ROM = f"/luma/titles/{T}/romfs"
+
+
+def test_a_write_whose_start_undo_ends_unsure_is_failed_journal_unsure_with_the_seq():
+    app = make()
+    target = f"/luma/titles/{T}/locale.txt"
+    assert ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"
+    app.card.put(target, "EUR HAND\n")  # rewritten by hand: the next run's start undo cannot prove it is ours
+    result, reason, fields = ask(app, 2, "locale", run="r2", title=T, region="eur", language="en")
+    assert (result, reason, fields["journal"]) == ("FAILED", "journal_unsure", "1")
+    assert app.card.get(target) == b"EUR HAND\n", "the hand edit is left alone"
+
+
+def test_a_mod_write_whose_rollback_ends_unsure_is_failed_journal_unsure_with_the_seq():
+    app = make()
+    app.card.put(f"{MODS}/romfs/a.bin", b"A")
+    app.card.put(f"{MODS}/romfs/b.bin", b"B")
+    for d in (f"{MODS}", f"{MODS}/romfs", f"/luma/titles/{T}", ROM):
+        app.card.nodes.setdefault(d, None)
+
+    def hand_edit_then_fail(name: str, path: str) -> int | None:
+        if name == "rename" and path.endswith("b.bin.tmp") or (name == "write_new" and "b.bin" in path):
+            app.card.nodes[f"{ROM}/a.bin"] = b"HAND"  # the first file is rewritten before the rollback reads it
+            return -3
+        return None
+
+    app.card.on_call = hand_edit_then_fail
+    result, reason, fields = ask(app, 1, "mod_write", title=T, **{"from": MODS})
+    assert (result, reason) == ("FAILED", "journal_unsure")
+    assert fields["journal"].isdigit() and int(fields["journal"]) >= 1

@@ -737,6 +737,7 @@ kitsave_rc kitsave_start_check(kitsave *s, kitsave_res *res)
 		if (strcmp(word, "UNSURE") == 0 && out == KS_OK) {
 			out = KS_ARCHIVE_UNSURE;
 			res->unsure_seq = r->seq; res->unsure_fresh = r->aok ? r->afresh : 0; res->seq = res->unsure_fresh;
+			if (r->aok) memcpy(res->manifest_sha, r->apre, 65); /* m-a: the sha of that fresh copy, "" when none */
 		}
 		jr = kitj_archive_end(s->j, open[i], word, NULL);
 		if (jr != KITJ_OK) { res->jrc = jr; res->rc = KS_JOURNAL; return KS_JOURNAL; }

@@ -947,6 +947,7 @@ static void sweep(which_op w)
 			n_mixed++;
 			CHECKF(r->aend == KITJ_AEND_UNSURE && rc == KS_ARCHIVE_UNSURE, "w=%d mode=%d k=%ld: a mix gives aend UNSURE and archive_unsure (%d, %s)", w, mode, k, r->aend, kitsave_rc_word(rc));
 			CHECKF(R.unsure_seq == r->seq && R.unsure_fresh == r->afresh && R.seq == r->afresh, "w=%d mode=%d k=%ld: it names both seqs", w, mode, k);
+			CHECKF(r->aok ? strcmp(R.manifest_sha, r->apre) == 0 : R.manifest_sha[0] == 0, "w=%d mode=%d k=%ld: it carries the fresh copy's manifest sha (m-a)", w, mode, k);
 			/* a second start finds it closed and does not repeat the answer */
 			rc = begin_req(TAG);
 			CHECKF(rc == KS_OK, "w=%d mode=%d k=%ld: the unsure line is not repeated at the next start", w, mode, k);

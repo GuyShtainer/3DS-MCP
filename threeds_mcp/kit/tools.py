@@ -64,7 +64,7 @@ def build_kit_tools(kit: KitClient | None) -> list[ToolSpec]:
         return _result(reply, "locale changed; undone by undo_all or the next kit write or undo")
 
     def spec(fn: Callable[..., object], seconds: float, extra: frozenset[Reason]) -> ToolSpec:
-        return ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", ToolBudget.of(seconds), needs_gdb=True, reasons=COMMON | extra)  # type: ignore[arg-type]
+        return ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", ToolBudget.of(seconds), needs_gdb=True, requires_flag="link_launch_app", reasons=COMMON | extra)  # type: ignore[arg-type]
 
     return [
         spec(n3ds_kit_status, KIT_CALL_BUDGET_S, frozenset()),

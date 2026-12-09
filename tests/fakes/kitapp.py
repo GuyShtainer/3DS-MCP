@@ -204,6 +204,7 @@ class KitCore:
         self.j_alloc_seq = sig("kitj_alloc_seq", ci, pj, C.POINTER(u32))
         self.j_write_file = sig("kitj_write_file", ci, pj, u32, cs, cs, cs, cs)
         self.j_undo_seq = sig("kitj_undo_seq", ci, pj, u32)
+        self.j_undo_range = sig("kitj_undo_range", ci, pj, u32, u32, C.POINTER(JReport))
         self.j_undo_from = sig("kitj_undo_from", ci, pj, u32, C.POINTER(JReport))
         self.j_undo_all = sig("kitj_undo_all", ci, pj, C.POINTER(JReport))
         self.j_ack_unsure = sig("kitj_ack_unsure", ci, pj, u32)
@@ -315,6 +316,7 @@ class FakeCard:
         self.nodes: dict[str, bytes | None] = {"/": None}
         self.fail: dict[str, int] = {}  # call name -> result code, every call of that name fails with it (no effect)
         self.calls: list[tuple[str, str]] = []
+        self.on_call: Any = None  # test hook: called as on_call(name, path) before each gated call; a non-None int result makes the call fail
         self.corrupt: set[str] = set()  # paths whose bytes read back with the first byte flipped (a card that lies)
         self.fs = KitjFs()
         self._cbs = [
@@ -346,7 +348,8 @@ class FakeCard:
 
     def _gate(self, name: str, path: str) -> int | None:
         self.calls.append((name, path))
-        return self.fail.get(name)
+        hooked = self.on_call(name, path) if self.on_call else None
+        return hooked if hooked is not None else self.fail.get(name)
 
     def _stat(self, _c: Any, path: bytes, is_dir: Any, size: Any) -> int:
         node = self.nodes.get(path.decode(), False)
@@ -638,7 +641,12 @@ class FakeKitApp:
         run = rq.run.decode()
         op = KITOP[rq.op]
         if k.op_undoes_at_start(rq.op):
-            k.j_start(j, KITJ_START_UNDO if op == "undo" else KITJ_START_WRITE, run.encode(), C.byref(JReport()))
+            rep = JReport()
+            src = k.j_start(j, KITJ_START_UNDO if op == "undo" else KITJ_START_WRITE, run.encode(), C.byref(rep))
+            if src == KITJ_OK and rep.unsure_new > 0:  # N1: kitops.c run_op answers FAILED journal_unsure with the first unsure seq
+                self._write_result(n, crc_line, "FAILED", "journal_unsure", last_req(), {"journal": rep.first_unsure})
+                k.j_req_done(j, n)
+                return
         if rq.has_ack_unsure:
             arc = k.j_ack_unsure(j, rq.ack_unsure)
             if arc != KITJ_OK:
@@ -646,6 +654,13 @@ class FakeKitApp:
                 k.j_req_done(j, n)
                 return
         scan = ModScan()
+        if op == "mod_write":
+            staged = self._staged(rq.from_.decode())
+            scan.files, scan.free_bytes = len(staged), 1 << 40
+            scan.total_bytes = sum(len(self.card.nodes[f"{rq.from_.decode()}/{rel}"] or b"") for rel in staged)
+            scan.max_rel_len = max((len(rel) for rel in staged), default=0)
+            scan.max_dirs = max((rel.count("/") for rel in staged), default=0)
+            scan.has_code_ips = int("code.ips" in staged)
         verdict, bound = env.decide(rq, scan if op == "mod_write" else None)
         if verdict != "ok":
             self._write_result(n, crc_line, "REFUSED", verdict, last_req(), {"detail": bound} if bound else {})
@@ -673,7 +688,39 @@ class FakeKitApp:
             return self._locale(j, rq, run, n)
         if op in ("save_out", "ext_out", "save_in", "ext_in", "save_wipe"):
             return self._save(j, rq, op)
+        if op == "mod_write":
+            return self._mod(j, rq, run)
         return "REFUSED", "op_not_built", {"detail": f"the fake does not play {op}"}
+
+    def _staged(self, src: str) -> list[str]:
+        """The files under the staged folder, relative, in the kit's order (the card's sorted order)."""
+        return [p[len(src) + 1 :] for p in self.card.files_under(src + "/")]
+
+    def _mod(self, j: Any, rq: KitReq, run: str) -> tuple[str, str, dict[str, Any]]:
+        """kitops.c op_mod: each staged file is journalled; the first failure undoes the whole range (M1); a rollback that ends unsure answers FAILED journal_unsure (N1)."""
+        k = core()
+        up = rq.title.decode().upper()
+        base = rq.from_.decode()
+        files = self._staged(base)
+        first = last = 0
+        seq = C.c_uint32(0)
+        for rel in files:
+            rc = k.j_alloc_seq(j, C.byref(seq))
+            target = C.create_string_buffer(512)
+            if rc == KITJ_OK and k.mod_target(up.encode(), rel.encode(), target, 512) != 0:
+                rc = 5  # path_refused, whatever the number: only non-zero matters below
+            if rc == KITJ_OK:
+                rc = k.j_write_file(j, seq.value, b"mod_write", run.encode(), target.value, f"{base}/{rel}".encode())
+            first = first or seq.value
+            if rc != KITJ_OK:
+                rep = JReport()
+                if first:
+                    k.j_undo_range(j, first, seq.value, C.byref(rep))
+                if rep.unsure_new > 0:
+                    return "FAILED", "journal_unsure", {"journal": rep.first_unsure}
+                return "FAILED", k.j_word(rc).decode(), {"journal": seq.value}
+            last = seq.value
+        return "OK", "", {"seq": first, "last_seq": last, "files": len(files)}
 
     def _locale(self, j: Any, rq: KitReq, run: str, n: int) -> tuple[str, str, dict[str, Any]]:
         k = core()
@@ -689,6 +736,10 @@ class FakeKitApp:
         rc = k.j_write_file(j, seq.value, b"locale", run.encode(), target.encode(), src.encode() if src else None)
         if rc != KITJ_OK:
             word = k.j_word(rc).decode()
+            if word == "journal_unsure":  # kitops.c from_jrc: a write on an open unsure is REFUSED, nothing ran
+                st = JStatus()
+                k.j_status(j, run.encode(), C.byref(st))
+                return ("REFUSED", word, {"journal": st.unsure[0] if st.n_unsure else 0})
             return ("FAILED", word, {"journal": seq.value})
         return "OK", "", {"journal": seq.value}
 
@@ -731,6 +782,8 @@ class FakeKitApp:
             fresh = res.unsure_fresh if word == "archive_unsure" else res.seq
             if fresh:
                 fields["fresh"] = fresh
+            if fresh and res.manifest_sha:  # kitops.c ks_outcome / run_op (m-a): the fresh copy's sha goes with all three words
+                fields["fresh_manifest_sha"] = res.manifest_sha.decode()
         if word == "archive_unsure":
             fields["journal"] = res.unsure_seq
         return ("REFUSED" if word in SAVE_REFUSED_WORDS else "FAILED"), word, fields

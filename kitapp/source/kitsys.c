@@ -9,7 +9,6 @@
 #include <string.h>
 
 #define KIT_TAG_SALT 0x4B49543Au /* "KIT:": the kit's fixed salt (KIT-PLAN section 6 Q25) */
-#define MEDIA_SD 1u
 #define PROC_INFO_TITLE_ID 0x10001u
 #define SYSINFO_CONFIG 0x10000u
 #define SYSINFO_KEXT 0x20000u
@@ -51,57 +50,6 @@ uint32_t kitsys_console_tag(char out[17])
 	rc = finish(svcSendSyncRequest(h), cmdbuf);
 	if (rc == 0u) hex16((uint64_t)cmdbuf[2] | ((uint64_t)cmdbuf[3] << 32), out);
 	(void)svcCloseHandle(h);
-	return rc;
-}
-
-uint32_t kitsys_am_extdata_id(uint64_t title, char out[17])
-{
-	Handle h = 0;
-	u32 *cmdbuf;
-	uint32_t rc;
-	uint64_t id;
-	if (out == NULL) return 0xFFFFFFFFu;
-	out[0] = '\0';
-	rc = (uint32_t)srvGetServiceHandle(&h, "am:u");
-	if (rc != 0u) return rc;
-	cmdbuf = getThreadCommandBuffer();
-	cmdbuf[0] = IPC_MakeHeader(0x6, 3, 0); /* 0x000600C0 */
-	cmdbuf[1] = MEDIA_SD;
-	cmdbuf[2] = (u32)(title & 0xFFFFFFFFu);
-	cmdbuf[3] = (u32)(title >> 32);
-	rc = finish(svcSendSyncRequest(h), cmdbuf);
-	id = (uint64_t)cmdbuf[2] | ((uint64_t)cmdbuf[3] << 32);
-	(void)svcCloseHandle(h);
-	if (rc == 0u && id != 0u) hex16(id, out);
-	return rc;
-}
-
-uint32_t kitsys_am_title_info(uint64_t title, uint16_t *version, uint64_t *size)
-{
-	Handle h = 0;
-	u32 *cmdbuf;
-	uint32_t rc;
-	static u64 ids[1];
-	static AM_TitleInfo info[1];
-	if (version == NULL || size == NULL) return 0xFFFFFFFFu;
-	rc = (uint32_t)srvGetServiceHandle(&h, "am:u");
-	if (rc != 0u) return rc;
-	ids[0] = title;
-	memset(info, 0, sizeof info);
-	cmdbuf = getThreadCommandBuffer();
-	cmdbuf[0] = IPC_MakeHeader(0x3, 2, 4); /* 0x00030084 */
-	cmdbuf[1] = MEDIA_SD;
-	cmdbuf[2] = 1u;
-	cmdbuf[3] = IPC_Desc_Buffer(sizeof ids, IPC_BUFFER_R);
-	cmdbuf[4] = (u32)ids;
-	cmdbuf[5] = IPC_Desc_Buffer(sizeof info, IPC_BUFFER_W);
-	cmdbuf[6] = (u32)info;
-	rc = finish(svcSendSyncRequest(h), cmdbuf);
-	(void)svcCloseHandle(h);
-	if (rc == 0u) {
-		*version = info[0].version;
-		*size = info[0].size;
-	}
 	return rc;
 }
 

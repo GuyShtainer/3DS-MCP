@@ -71,3 +71,41 @@ async def test_a_failed_copy_records_nothing(tmp_path):
     rig.app.card.fail.clear()
     with pytest.raises(Refused):
         ledger.require_save_copy("n1", TITLE)
+
+
+async def test_the_fresh_copy_of_a_cut_off_restore_is_recorded_through_the_kit_app(tmp_path):
+    """K10-FIX2 m-a: archive_unsure carries fresh_manifest_sha, so the put-back of the fresh copy is not REFUSED bad_argument."""
+    import zlib  # noqa: PLC0415
+
+    from tests.fakes.kitapp import STATE  # noqa: PLC0415
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    client, rig, _ = setup(tmp_path)
+    await client.save(SESSION, TITLE, "out")
+    await client.save(SESSION, TITLE, "out")
+    fresh = next(c for c in client.copies() if c["seq"] == 2)
+    line = f"abegin 9 save_in {TITLE} save fresh=2 pre=manifest:{fresh['manifest_sha']} copy=1"
+    journal = rig.app.card.get(f"{STATE}/journal.txt") + f"{line} crc={zlib.crc32(line.encode()):08x}\n".encode()
+    rig.app.card.put(f"{STATE}/journal.txt", journal)
+    rig.app.archive.save = {"/slot0.sav": b"HALF-WRITTEN"}  # neither the old save nor the new one
+    client.copies_path.unlink()  # the Mac forgot the copy (the power pull came before the answer): only the answer can bring it back
+    assert client.copies() == []
+    with pytest.raises(Unknown) as caught:
+        await client.save(SESSION, TITLE, "wipe")
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert {"title": TITLE, "kind": "save", "seq": 2, "manifest_sha": fresh["manifest_sha"]} in client.copies()
+    assert client.copies().count(fresh) == 1
+
+
+async def test_a_write_whose_start_undo_ends_unsure_latches_unknown_through_the_kit_app(tmp_path):
+    """K10-FIX2 N1: a start-time undo that turned unsure is UNKNOWN journal_unsure with its seq, never a plain REFUSED."""
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    client, rig, _ = setup(tmp_path)
+    await client.locale(SESSION, TITLE, "eur", "fr")
+    rig.app.card.put(f"/luma/titles/{TITLE}/locale.txt", "EUR HAND\n")
+    other = KitClient("n1", tmp_path, rig, rig.processes, rig, KIT, run_id="r2", poll_s=0.0, max_polls=3)
+    with pytest.raises(Unknown) as caught:
+        await other.locale(SESSION, TITLE, "eur", "en")
+    assert caught.value.reason is Reason.JOURNAL_UNSURE
+    assert other.open_unsure() == [1]

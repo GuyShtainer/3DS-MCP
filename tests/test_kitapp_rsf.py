@@ -176,7 +176,9 @@ def test_the_cia_parser_reads_the_fs_access_bits_and_the_checker_uses_them() -> 
 
 
 def test_a_built_kit_cia_matches_the_list_when_present() -> None:
+    from tests import test_kitapp_elf  # noqa: PLC0415  (it imports this module: a top-level import would be circular)
+
     allowed, _ = parse_allowed(ALLOWED.read_text(encoding="utf-8"))
-    for cia in sorted((ROOT / "kitapp").glob("*.cia")):  # built on the PC worker (K10-2b); none on the Mac until then
+    for cia in test_kitapp_elf.built("*.cia"):  # built on the PC worker (K10-2b); skips without one, fails under MCP_REQUIRE_KIT_BUILD=1
         info = parse_cia(cia.read_bytes())
         assert exheader_problems(list(info.services), list(info.fs_access), allowed) == [], cia.name

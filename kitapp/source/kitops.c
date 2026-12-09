@@ -487,6 +487,15 @@ static int scan_stage(kit_t *k, kitmod_scan *sc)
 /* ------------------------------------------------------------------------------------------------ ops */
 static void jfail(kit_t *k, outcome *o, kitj_rc rc) { from_jrc(k, o, rc, 0u); }
 
+/* N1: an undo that ended unsure (at the start of a write, or in a rollback) answers FAILED journal_unsure with the seq, so the Mac latches it. */
+static int unsure_answer(kit_t *k, outcome *o, const kitj_report *rep)
+{
+	if (rep->unsure_new == 0u) return 0;
+	k->jseq = rep->first_unsure;
+	note_of(o, "FAILED", "journal_unsure", "a file is neither ours nor the old one; nothing of it was touched");
+	return 1;
+}
+
 static void csv_seqs(res_t *r, const char *key, const uint32_t *s, unsigned n)
 {
 	char t[KITJ_MAX_SEQS_OUT * 11u + 1u];
@@ -602,8 +611,10 @@ static void op_mod(kit_t *k, outcome *o)
 		if (first == 0u) first = seq;
 		if (rc != KITJ_OK) {
 			jfail(k, o, rc);
+			memset(&rep, 0, sizeof rep);
 			if (first != 0u) (void)kitj_undo_range(&k->j, first, seq, &rep); /* all or nothing: every file written so far is undone (M1) */
 			k->jseq = seq;
+			(void)unsure_answer(k, o, &rep); /* N1: a rollback that turned unsure is the stronger answer */
 			return;
 		}
 		last = seq;
@@ -672,6 +683,7 @@ static void ks_outcome(kit_t *k, outcome *o, kitsave_rc rc, const kitsave_res *r
 	if (rc == KS_ARCHIVE_UNSURE) {
 		rnum(b, "fresh", r->unsure_fresh);
 		rnum(b, "unsure", r->unsure_seq);
+		if (r->manifest_sha[0] != '\0') rkv(b, "fresh_manifest_sha", r->manifest_sha); /* m-a: the fresh copy of a cut-off restore is recorded on the Mac */
 	}
 	if (rc == KS_RESTORE_REFUSED || rc == KS_RESTORE_PARTIAL) {
 		rnum(b, "fresh", r->seq);
@@ -721,6 +733,7 @@ static void run_op(kit_t *k, outcome *o)
 		memset(&rep, 0, sizeof rep);
 		rc = kitj_start(&k->j, k->rq.op == KITOP_UNDO ? KITJ_START_UNDO : KITJ_START_WRITE, k->rq.run, &rep);
 		if (rc != KITJ_OK) { jfail(k, o, rc); return; }
+		if (unsure_answer(k, o, &rep)) return; /* N1 */
 	}
 	if (is_save_op(k->rq.op) && !k->tag_ok) { note_of(o, "FAILED", "console_tag_failed", "the console tag could not be read"); return; }
 	memset(&chk, 0, sizeof chk);
@@ -730,6 +743,7 @@ static void run_op(kit_t *k, outcome *o)
 	if (chk_rc == KS_ARCHIVE_UNSURE) {
 		rnum(&k->body, "fresh", chk.unsure_fresh);
 		rnum(&k->body, "unsure", chk.unsure_seq);
+		if (chk.manifest_sha[0] != '\0') rkv(&k->body, "fresh_manifest_sha", chk.manifest_sha); /* m-a */
 		note_of(o, "FAILED", "archive_unsure", "a cut-off archive op is unsettled");
 		return;
 	}
