@@ -57,7 +57,7 @@ from threeds_mcp.recipes.backend_emu import (
     run_emulator,
 )
 from threeds_mcp.recipes import emu_seed
-from threeds_mcp.recipes.emu_states import HasSha, PickedState, StateRow, StatesError, pick, read_row
+from threeds_mcp.recipes.emu_states import HasSha, PickedState, StateRow, StatesError, pick, read_row, recipe_sha
 from threeds_mcp.server.results import Reason
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.screens.image import Pixels, encode_png
@@ -502,8 +502,10 @@ def _find_wrapper(environ: Mapping[str, str]) -> Path | None:
 
 def lead_of(row: StateRow, root: Path | None, sha: str) -> tuple[int, tuple[tuple[Any, ...], ...]]:
     """The lead-in of a walk to ``row``'s moment: ``(frames, input rows)``. The frames are ``frame_at_save`` (N + k) from the state's own
-    ``row.json`` for this build when there is one, else the recipe's ``frames`` (N alone)."""
+    ``row.json`` for this build when there is one and it was made from this very row (its ``recipe_sha``), else the recipe's ``frames`` (N alone)."""
     saved = read_row(root / row.set / f"{row.name}-{sha[:12]}") if root is not None and sha else None
+    if saved is not None and saved.get("recipe_sha") != recipe_sha(row):  # S-1: an older row's frame_at_save does not fit this row
+        saved = None
     at_save = saved.get("frame_at_save") if isinstance(saved, dict) else None
     frames = at_save if isinstance(at_save, int) and not isinstance(at_save, bool) and at_save >= row.frames else row.frames
     return frames, tuple(row.inputs)

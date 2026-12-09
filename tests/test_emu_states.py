@@ -44,8 +44,13 @@ def rows_of(text: str = GOOD) -> tuple[es.StateRow, ...]:
     return es.parse_states(text)
 
 
+def recipe_of(set_: str, name: str, text: str = GOOD) -> str:
+    """The recipe sha of a row of ``text`` (what ``make`` stores)."""
+    return es.recipe_sha(next(r for r in rows_of(text) if (r.set, r.name) == (set_, name)))
+
+
 def make_folder(root: Path, name: str = "booted", sha: str = SHA, *, seed_flag: bool = False, at_save: int = 460,
-                set_: str = "testapp") -> Path:
+                set_: str = "testapp", rows_text: str = GOOD) -> Path:
     """A finished state folder as ``make`` leaves it: parts first, ``row.json`` last."""
     tmp = es.begin_folder(root, set_, name, sha[:12])
     (tmp / "state").write_bytes(b"S" * 40)
@@ -54,7 +59,7 @@ def make_folder(root: Path, name: str = "booted", sha: str = SHA, *, seed_flag: 
     (tmp / "state.sd" / "a.txt").write_bytes(b"sd")
     (tmp / "top.png").write_bytes(b"png")
     row = es.new_row(tmp, app_sha=sha, n=450, k=at_save - 450, core="1.0", fp="f" * 12, seed_flag=seed_flag,
-                     recipe_sha="r" * 64, made="2026-12-09 10:00", folders=["3ds-mcp", "3ds-mcp/testapp"])
+                     recipe_sha=recipe_of(set_, name, rows_text), made="2026-12-09 10:00", folders=["3ds-mcp", "3ds-mcp/testapp"])
     return es.finish_folder(tmp, row)
 
 
@@ -104,6 +109,14 @@ def test_walk_asked_for(tmp_path):
     make_folder(tmp_path)
     p = pick(tmp_path, arg="walk")
     assert not p.from_state and p.why == "walk asked for"
+
+
+def test_a_state_made_from_an_older_recipe_row_walks(tmp_path):  # EMU-STATES review S-1
+    make_folder(tmp_path)
+    edited = GOOD.replace("frames = 450\ninputs = []", "frames = 451\ninputs = []")
+    p = pick(tmp_path, rows=rows_of(edited))
+    assert not p.from_state and "stale recipe" in p.why and p.row is not None
+    assert pick(tmp_path).from_state  # the row it was made from still loads
 
 
 def test_a_bogus_arg_is_an_error(tmp_path):
@@ -209,15 +222,16 @@ def test_too_many_files_or_bytes_walks(tmp_path):
     (big / "state.sd").mkdir()
     for i in range(es.MAX_FILES):
         (big / "state.sd" / f"f{i}").write_bytes(b"x")
-    es.finish_folder(big, es.new_row(big, app_sha=SHA, n=450, k=10, core="1", fp="f", seed_flag=True, recipe_sha="r", made="t", folders=[]))
+    es.finish_folder(big, es.new_row(big, app_sha=SHA, n=450, k=10, core="1", fp="f", seed_flag=True, recipe_sha=recipe_of("testapp", "booted-seeded"), made="t", folders=[]))
     p = pick(tmp_path, "testapp/booted-seeded", needs=True, dest=tmp_path / "job1")
     assert not p.from_state and "64" in p.why
+    huge_row = es.StateRow("huge", "testapp", "x", False, 450, ())
     huge = es.begin_folder(tmp_path, "testapp", "huge", SHA[:12])
     (huge / "state").write_bytes(b"S" * (es.MAX_BYTES + 1))
     (huge / "state.meta").write_bytes(b"M")
     (huge / "state.sd").mkdir()
-    es.finish_folder(huge, es.new_row(huge, app_sha=SHA, n=450, k=10, core="1", fp="f", seed_flag=False, recipe_sha="r", made="t", folders=[]))
-    extra = rows_of() + (es.StateRow("huge", "testapp", "x", False, 450, ()),)
+    es.finish_folder(huge, es.new_row(huge, app_sha=SHA, n=450, k=10, core="1", fp="f", seed_flag=False, recipe_sha=es.recipe_sha(huge_row), made="t", folders=[]))
+    extra = rows_of() + (huge_row,)
     p = pick(tmp_path, "testapp/huge", dest=tmp_path / "job2", rows=extra)
     assert not p.from_state and "MB" in p.why
     assert folder.exists()

@@ -80,7 +80,7 @@ class StateWrapper(FakeWrapper):
 def states_root(tmp_path: Path, *, seeded: bool = False) -> Path:
     root = tmp_path / "states"
     root.mkdir(parents=True, exist_ok=True)
-    make_folder(root, "booted-seeded" if seeded else "booted", SHA, seed_flag=seeded, at_save=460)
+    make_folder(root, "booted-seeded" if seeded else "booted", SHA, seed_flag=seeded, at_save=460, rows_text=WALK_ROWS)
     return root
 
 
@@ -146,6 +146,14 @@ def test_a_walk_puts_the_seed_flag_in_when_the_state_has_it(tmp_path):
     assert h.state is None and emu_seed.SEED_FLAG_PATH in h.seed and "seed_flag" in h.start_info["why"]
     plain = make_factory(tmp_path, StateWrapper(), root=states_root(tmp_path))("pc", "mini", {"emu_start": "walk"})
     assert emu_seed.SEED_FLAG_PATH not in plain.seed  # a state without the flag lays none
+
+
+def test_the_lead_ignores_a_state_made_from_an_older_row(tmp_path):  # EMU-STATES review S-1
+    root = states_root(tmp_path)  # made at frame 460 from WALK_ROWS' booted row
+    row = emu_states.parse_states(WALK_ROWS)[0]
+    assert batch.lead_of(row, root, SHA)[0] == 460
+    newer = emu_states.parse_states(WALK_ROWS.replace("frames = 450", "frames = 455", 1))[0]
+    assert batch.lead_of(newer, root, SHA)[0] == 455  # the old row's frame_at_save (460) does not fit the edited row
 
 
 def test_with_no_row_json_the_lead_is_the_rows_frames(tmp_path):

@@ -436,6 +436,8 @@ def pick(recipe_start: str | None, arg: str | None, build: HasSha | None, needs_
     saved = read_row(folder) if folder.is_dir() else None
     if saved is None or saved["app_sha256"] != sha:
         return _walk(stale, row)
+    if saved["recipe_sha"] != recipe_sha(row):  # S-1: the row was edited after this state was made
+        return _walk(f"stale recipe: state {recipe_start} was made from an older states.toml row; run tools/emu_states.py make --stale", row)
     problem = parts_problem(folder, saved)
     if problem is None and saved["seed_flag"] != row.seed_flag:
         problem = "row.json seed_flag differs from states.toml"
