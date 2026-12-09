@@ -33,7 +33,7 @@ LIB := $(BUILD)/libkitcore.$(SOEXT)
 CORE_SRC := kitreq.c $(FORK)/crc32.c
 CORE_HDR := kitreq.h $(FORK)/crc32.h
 
-TESTS := test_kitreq
+TESTS := test_kitreq test_kitjournal
 
 .PHONY: test lib clean
 test: $(addprefix $(BUILD)/,$(TESTS)) $(LIB)
@@ -45,6 +45,11 @@ lib: $(LIB)
 
 $(BUILD)/test_kitreq: test_kitreq.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_kitreq.c $(CORE_SRC)
+
+# K10-1c: the journal and file undo (SHA-256 is the fork's own file, included from its path)
+JOURNAL_SRC := kitjournal.c $(FORK)/sha256.c
+$(BUILD)/test_kitjournal: test_kitjournal.c $(JOURNAL_SRC) kitjournal.h $(CORE_SRC) $(CORE_HDR) $(FORK)/sha256.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_kitjournal.c $(JOURNAL_SRC) kitreq.c $(FORK)/crc32.c
 
 $(LIB): $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(PIC) -DKITCORE_BUILD_SHARED -shared -o $@ $(CORE_SRC)
