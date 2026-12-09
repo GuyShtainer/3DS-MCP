@@ -587,7 +587,7 @@ static void op_locale(kit_t *k, outcome *o)
 static void op_mod(kit_t *k, outcome *o)
 {
 	char up[17], target[2u * KITRULES_PATH_MAX], src[2u * KITRULES_PATH_MAX + 2u];
-	uint32_t first = 0, last = 0, seq;
+	uint32_t first = 0, last = 0, seq = 0; /* m2: seq stays 0 when the first alloc fails */
 	unsigned i;
 	kitj_report rep;
 	upper_hex(k->rq.title, up);
@@ -601,7 +601,7 @@ static void op_mod(kit_t *k, outcome *o)
 		if (first == 0u) first = seq;
 		if (rc != KITJ_OK) {
 			jfail(k, o, rc);
-			if (first != 0u) (void)kitj_undo_from(&k->j, first, &rep); /* all or nothing: what was written is undone */
+			if (first != 0u) (void)kitj_undo_range(&k->j, first, seq, &rep); /* all or nothing: every file written so far is undone (M1) */
 			k->jseq = seq;
 			return;
 		}

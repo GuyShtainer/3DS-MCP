@@ -194,6 +194,8 @@ KITJ_API kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const ch
 KITJ_API kitj_rc kitj_undo_seq(kitj *j, uint32_t seq);
 /* `undo seq=<s>`: <s> and every newer not-undone seq on the same T, newest first (B1). */
 KITJ_API kitj_rc kitj_undo_from(kitj *j, uint32_t seq, kitj_report *rep);
+/* Every not-undone seq in first..last, whatever its target, newest first (a multi-file mod's all-or-nothing rollback). */
+KITJ_API kitj_rc kitj_undo_range(kitj *j, uint32_t first, uint32_t last, kitj_report *rep);
 /* `undo all`: every not-undone seq, newest first. */
 KITJ_API kitj_rc kitj_undo_all(kitj *j, kitj_report *rep);
 /* A request with ack_unsure=<seq>: closes an open unsure (S8). KITJ_NO_SEQ when there is none for that seq. */

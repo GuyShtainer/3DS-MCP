@@ -781,6 +781,17 @@ kitj_rc kitj_undo_from(kitj *j, uint32_t seq, kitj_report *rep)
 	return undo_list(j, list, n, rep);
 }
 
+kitj_rc kitj_undo_range(kitj *j, uint32_t first, uint32_t last, kitj_report *rep)
+{
+	uint32_t list[KITJ_MAX_RECS]; unsigned i, n = 0;
+	if (rep) memset(rep, 0, sizeof *rep);
+	for (i = j->nrecs; i > 0; i--) {
+		const kitj_rec *r = &j->recs[i - 1];
+		if (r->seq >= first && r->seq <= last && undoable(r)) list[n++] = r->seq;
+	}
+	return undo_list(j, list, n, rep);
+}
+
 kitj_rc kitj_undo_all(kitj *j, kitj_report *rep)
 {
 	uint32_t list[KITJ_MAX_RECS]; unsigned i, n = 0;

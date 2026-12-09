@@ -672,6 +672,21 @@ static void test_newest_first(void)
 	CHECK(start(KITJ_START_WRITE, "r2", &rep) == KITJ_OK && is_str(&G, TF, "KEEP-ME"), "its undo puts it back");
 }
 
+/* K10-FIX M1: a 3-file mod failing on file 3 is rolled back over every target, not only the failing one */
+static void test_undo_range_rolls_back_every_file(void)
+{
+	kitj_report rep;
+	setup(); put(&G, TF, "A0"); put(&G, TF2, "B0");
+	CHECK(wr("r1", "mod_write", TF, SRC) == KITJ_OK && wr("r1", "mod_write", TF2, SRC2) == KITJ_OK, "files 1 and 2 written");
+	/* file 3 dies after its begin: the begin stays open */
+	G.ops = 0; G.kill_at = 3; G.kill_mode = 0;
+	CHECK(wr("r1", "mod_write", "/luma/titles/0004000000ABCDEF/third.bin", SRC) != KITJ_OK, "file 3 fails");
+	revive();
+	CHECK(kitj_undo_from(&J, 1, &rep) == KITJ_OK && is_str(&G, TF2, "NEW-BYTES-TWO"), "undo_from alone leaves file 2 written (the old bug)");
+	CHECK(kitj_undo_range(&J, 1, 3, &rep) == KITJ_OK && is_str(&G, TF, "A0") && is_str(&G, TF2, "B0")
+	      && !has(&G, "/luma/titles/0004000000ABCDEF/third.bin"), "undo_range puts back files 1 and 2 and removes file 3");
+}
+
 static void test_status_touches_nothing(void)
 {
 	kitj_status st; long m; kitj_report rep;
@@ -877,6 +892,7 @@ int main(void)
 	test_two_basenames_killed();
 	test_undo_rules();
 	test_newest_first();
+	test_undo_range_rolls_back_every_file();
 	test_status_touches_nothing();
 	test_rotation();
 	test_rotation_recovery();
