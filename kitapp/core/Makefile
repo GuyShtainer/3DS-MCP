@@ -38,7 +38,7 @@ CORE_SRC += kitrules.c $(FORK)/lists.c $(FORK)/numtext.c
 CORE_HDR += kitrules.h $(FORK)/lists.h $(FORK)/numtext.h
 
 TESTS := test_kitreq test_kitjournal test_kitsave
-TESTS += test_kitrules
+TESTS += test_kitrules test_kitwire
 
 .PHONY: test lib clean
 test: $(addprefix $(BUILD)/,$(TESTS)) $(LIB)
@@ -65,6 +65,12 @@ $(BUILD)/test_kitsave: test_kitsave.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 
 $(BUILD)/test_kitrules: test_kitrules.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_kitrules.c $(CORE_SRC)
+
+# K10-INT: the real path hook of the journal (1b's rules wired into 1c's kitjournal_path_ok)
+CORE_SRC += kitwire.c
+CORE_HDR += kitwire.h
+$(BUILD)/test_kitwire: test_kitwire.c test_kitjournal.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_kitwire.c $(CORE_SRC)
 
 $(LIB): $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(PIC) -DKITCORE_BUILD_SHARED -shared -o $@ $(CORE_SRC)
