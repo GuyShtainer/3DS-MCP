@@ -656,6 +656,12 @@ static void test_none_and_open_failures(void)
 static void test_save_in_refusals(void)
 {
 	char other[65], bad[65];
+	/* IP-e 1, S7: the manifest SHA in the request is the Mac's record; a copy whose manifest hashes otherwise is foreign */
+	world_with_copy(KS_KIND_SAVE);
+	{
+		char wrong[65]; memset(wrong, 'a', 64); wrong[64] = 0;
+		REFUSED_FOREIGN("request manifest_sha differs from the copy's", do_in(TAG, TITLE, KS_KIND_SAVE, 1, wrong, NULL));
+	}
 	/* IP-e 1: the console tag */
 	world_with_copy(KS_KIND_SAVE);
 	REFUSED_FOREIGN("another console", do_in(TAG2, TITLE, KS_KIND_SAVE, 1, MSHA, NULL));
@@ -813,7 +819,7 @@ static void test_hash_while_write(void)
 	 * been read and written the change is past what a restore can see, and the restore is OK (and stays so) */
 	for (at = 1; at <= 40; at++) {
 		world_with_copy(KS_KIND_SAVE);
-		strcpy(G.tamper_path, COPYDIR "1/files/slot0.sav"); strcpy(G.tamper_data, "SOMETHING-ELSE"); G.tamper_at_acall = at;
+		strcpy(G.tamper_path, COPYDIR "1/files/slot0.sav"); strcpy(G.tamper_data, "NEW-SLOT-ZEXO"); G.tamper_at_acall = at;
 		G.acount = 0;
 		rc = do_in(TAG, TITLE, KS_KIND_SAVE, 1, MSHA, NULL);
 		if (rc == KS_OK) { ok_seen = 1; continue; }
