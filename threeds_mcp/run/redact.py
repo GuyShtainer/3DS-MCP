@@ -34,7 +34,7 @@ SECRET_TOKENS = frozenset({
     "credential", "credentials", "authorization",
 })  # fmt: skip
 SECRET_PAIRS = frozenset({("api", "key"), ("private", "key"), ("access", "key"), ("session", "id"), ("bind", "code")})
-SECRET_WHOLE = frozenset({"auth", "code"})  # `code` alone is the guard's bind code; exit_code etc. are evidence
+SECRET_WHOLE = frozenset({"auth", "code", "peer", "host", "addr", "digest"})  # `code` alone is the guard's bind code; exit_code etc. are evidence; `peer`, `host`, `addr` and `digest` are a console's address or its host digest (MULTI-CONSOLE 2.7)
 KEEP_LEVELS = (512, 128, 32)  # string lengths a shortening pass cuts down to
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SPLIT = re.compile(r"[\s_.\-]+")

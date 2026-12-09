@@ -221,6 +221,19 @@ class Reason(str, Enum):
     # MULTI-CONSOLE 2.1 (MC-1a, append-only, R11): the console set. The rest of 2.3's members come with MC-1b1.
     KEY_SHARED = "key_shared"  # FAILED: two console ids hold the same link key; neither gets a slot until one is re-keyed
     CONSOLE_HOST_DUPLICATE = "console_host_duplicate"  # FAILED: two enabled ids resolve to the same console; neither gets a slot
+    # MULTI-CONSOLE 2.3 (MC-1b1, append-only, R11): naming a console. GROUP_*, MEMBER_AWAY, WINDOW_SHORT, GUARD_HOST_MISMATCH and
+    # BULK_BUSY are declared now and raised by MC-1b2, MC-2 and MC-3.
+    CONSOLE_UNKNOWN = "console_unknown"  # REFUSED: the console id is not configured; nothing sent
+    CONSOLE_DISABLED = "console_disabled"  # REFUSED: the console is configured but not enabled; nothing sent (stop and neutral excepted)
+    RELEASED = "released"  # REFUSED: the console has a release not yet due (L5); stop and neutral excepted
+    GROUP_OPEN = "group_open"  # REFUSED: the console is a member of an open group
+    GROUP_LATE = "group_late"  # REFUSED: a group release came after its prepare's deadline
+    MEMBER_AWAY = "member_away"  # REFUSED: a group member is away
+    WINDOW_SHORT = "window_short"  # REFUSED: the group window is too short for the call
+    LINK_NOT_PROVEN = "link_not_proven"  # REFUSED: with two or more consoles configured, no authenticated STATUS from this slot's link: no input sent
+    GUARD_NO_CONSOLE = "guard_no_console"  # REFUSED: the guard does not list this console id; nothing sent
+    GUARD_HOST_MISMATCH = "guard_host_mismatch"  # REFUSED: the guard's host digest for this console differs from the server's
+    BULK_BUSY = "bulk_busy"  # REFUSED: another bulk job holds bulk.lock
 
 
 @dataclass(frozen=True)

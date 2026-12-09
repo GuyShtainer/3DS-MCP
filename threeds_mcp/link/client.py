@@ -110,15 +110,16 @@ class LinkTarget:
     port: int = DEFAULT_PORT
 
 
-def default_link_target(console_id: str = "n1") -> LinkTarget | None:
+def default_link_target(console_id: str | None = None) -> LinkTarget | None:
     """The target from the server's config folder (host in console.toml, the stored link key) of ``console_id`` (``n1``:
     today's files), or None when there is no key. Reads the user's config: tests pass their own target instead of calling this."""
-    from threeds_mcp.config import ENV_LINK_PORT, loopback_port, read_console_config, read_rosalina_key  # local: keeps the client importable alone
+    from threeds_mcp.config import ENV_LINK_PORT, current_console_id, loopback_port, read_console_config, read_rosalina_key  # local: keeps the client importable alone
 
-    key = read_rosalina_key() if console_id == "n1" else read_rosalina_key(console_id)
+    console_id = console_id or current_console_id()  # a slot's call runs inside config.using_console(its id)
+    key = read_rosalina_key(console_id)
     if key is None:
         return None
-    host = read_console_config().host if console_id == "n1" else read_console_config(console_id=console_id).host
+    host = read_console_config(console_id=console_id).host
     return LinkTarget(host, key, loopback_port(ENV_LINK_PORT, host, DEFAULT_PORT))
 
 

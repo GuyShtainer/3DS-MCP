@@ -36,6 +36,7 @@ from threeds_mcp.appprobe.transport_files import FilesTransport, ProbeFailed, Re
 from threeds_mcp.appprobe.transport_memory import MemoryTransport
 from threeds_mcp.calibration import Calibration, load_calibration
 from threeds_mcp.config import (
+    console_state_dir,
     ENV_FTP_PORT,
     ENV_GDB_PORT,
     ENV_VFILE_PORT,
@@ -128,6 +129,7 @@ class Wiring:
     overrides_left: Any = None  # () -> list[str], local state only: what n3ds_run_end reports as still overridden (K9b B-R1)
     effects: EffectLedger | None = None  # R15: the server's one ledger (K18)
     effects_left: Callable[[], list[str]] | None = None  # K18: the ledger's local view for n3ds_run_end (it sends nothing)
+    console_id: str = ONE_CONSOLE_ID  # the console this wiring serves (a slot's id)
     emu_binding: Any = None  # K13-BIND: the emulator tool's seams; ``assemble_wiring`` binds its recipe services
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
@@ -193,7 +195,7 @@ class Wiring:
     def job_latch(self, reason: str) -> None:
         """A folder-copy job's UNKNOWN latches through the gate (the same steps as a foreground UNKNOWN)."""
         if not self._gates:  # no gate to route through: the guard's own pending record still holds the latch
-            self.console.guard.latch_pending(ONE_CONSOLE_ID, reason)
+            self.console.guard.latch_pending(self.console_id, reason)
             return
         self._gates[0].latch_from_thread(reason)
 
@@ -257,9 +259,9 @@ def _port_connector(port: int, *, nodelay: bool = False) -> Callable[[str, int, 
     return vfile.tcp_connector(nodelay=nodelay, port=port)
 
 
-def _resolve_host() -> tuple[str | None, str]:
+def _resolve_host(console_id: str = ONE_CONSOLE_ID) -> tuple[str | None, str]:
     try:
-        return resolve_host(None), ""
+        return resolve_host(None, console_id), ""
     except ConfigError as exc:
         return None, f"{SETUP_HINT} ({exc})"
 
@@ -272,14 +274,19 @@ def build_wiring(
     directory: Path | None = None,
     run: RunFacade | None = None,
     transport_factory: Callable[[SdFiles, Calibration, RealTime], FilesTransport] | None = None,
+    console_id: str = ONE_CONSOLE_ID,
+    fence: HookFence | None = None,
+    inert_reason: str | None = None,
 ) -> Wiring:
     """Build the real console. ``neutral`` is the direct UDP path. Without a host the console is inert.
 
     ``run`` replaces the run store (the sitting script owns its run and hands the services a forwarder to it); and
     ``transport_factory`` builds the probe service's transport (the script's ``RecordingTransport``). Both default to the server's own."""
-    where = directory or state_dir()
+    where = directory or console_state_dir(console_id)  # ``n1``: today's state folder; any other id: its own folder (MULTI-CONSOLE 2.1)
     loaded = calibration or load_calibration()
-    host, host_problem = _resolve_host()
+    host, host_problem = _resolve_host(console_id)
+    if inert_reason is not None:  # a console the set audit barred (CONSOLE_HOST_DUPLICATE, KEY_SHARED): no host, so nothing is sent to it
+        host, host_problem = None, inert_reason
     if host is None and not loaded.inert:
         loaded = loaded.as_inert(host_problem)
     console_ref: list[Console] = []
@@ -289,8 +296,8 @@ def build_wiring(
 
     clock = ClockStore(where, max_age_s=lambda: live_calibration().param("clock_max_age_min") * 60.0)
     link = LinkWatch()
-    wiring = Wiring(console=None, link=link)  # type: ignore[arg-type]  # set below
-    routes = RouteTable(_detector(host), time.monotonic)
+    wiring = Wiring(console=None, link=link, console_id=console_id)  # type: ignore[arg-type]  # set below
+    routes = RouteTable(_detector(host, console_id), time.monotonic)
     wiring.routes = routes
     wiring.radio = build_radio_gate(routes, lambda: where)
     wiring.extras.append(lambda: {"route": routes.describe()})
@@ -318,7 +325,7 @@ def build_wiring(
                           luma_version=luma_version)  # fmt: skip
     console = Console(
         guard=guard or AsyncGuard(), gdb=UnbuiltGdb(), files=UnbuiltFiles(), screens=screens, context=screens.context,
-        clock=clock, manifests=manifests, run=run, calibration=loaded, fence=HookFence(where), neutral=neutral,
+        clock=clock, manifests=manifests, run=run, calibration=loaded, fence=fence or HookFence(where), neutral=neutral,
     )  # fmt: skip
     console_ref.append(console)
     wiring.console = console
@@ -332,7 +339,7 @@ def build_wiring(
     if bind is not None:
         bind(host)  # SR-6: the direct neutral targets the host resolved here, like GDB, vFile and FTP
     grant_view = GrantView()  # the console's GRANT_LIST folders, read at every link connect (PLAN 6.3a)
-    runner = LinkRunner(routes, grant_view)
+    runner = LinkRunner(routes, grant_view, link_target=lambda: default_link_target(console_id))
     wiring.arm_link = ArmLink(runner)
     files = SdFiles(
         host, manifests=manifests, run=run, gdb=gdb_ref, calibration=loaded,  # type: ignore[arg-type]
@@ -361,7 +368,7 @@ def build_wiring(
     probe_specs, _probe_prechecks = build_probe_tools(console, service, memory)
     wiring.files, wiring.service, wiring.client, wiring.memory = files, service, client, memory
     wiring.overrides_left = service.overrides_left  # B-R1: n3ds_run_end names the apps still overridden; it sends nothing
-    stream_hub = StreamHub(default_link_target)
+    stream_hub = StreamHub(lambda: default_link_target(console_id))
     inputs = input_specs()
     sequence = next(spec for spec in inputs if spec.name == "n3ds_sequence")
 
@@ -377,7 +384,7 @@ def build_wiring(
     effects.recover_at_start()
     wiring.effects = effects
     wiring.extras.append(effects.status_section)
-    wiring.effects_left = lambda: effects.left_on(ONE_CONSOLE_ID)
+    wiring.effects_left = lambda: effects.left_on(console_id)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir, load_boot=client.read_boot)  # K6: the caught app's ELF and its build-record check
     wiring.specs = [
         *inputs,
@@ -563,7 +570,7 @@ def _console_host() -> str | None:
         return None
 
 
-def _detector(host: str | None) -> Callable[[], Any] | None:
+def _detector(host: str | None, console_id: str = ONE_CONSOLE_ID) -> Callable[[], Any] | None:
     """The route table's detector: HELLO (and AUTH, when a key is stored) at the console. None without a host."""
     if host is None:
         return None
@@ -574,7 +581,7 @@ def _detector(host: str | None) -> Callable[[], Any] | None:
         from threeds_mcp.link.detect import detect  # noqa: PLC0415
 
         try:
-            key = read_rosalina_key()
+            key = read_rosalina_key(console_id)
         except (OSError, ConfigError, ValueError):
             key = None  # an unreadable key is "no key" here; pairing and the tools say more
         return detect(host, loopback_port(ENV_LINK_PORT, host, link.DEFAULT_PORT), key)

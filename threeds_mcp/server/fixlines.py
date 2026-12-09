@@ -135,6 +135,17 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
 MC_FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.KEY_SHARED: ("Two consoles hold one link key; re-key one: rosalina install --sd MOUNT --console <id> --new-key.", frozenset({F})),
     Reason.CONSOLE_HOST_DUPLICATE: ("Two consoles use one address; give each its own in its console.toml (a DHCP reservation helps).", frozenset({F})),
+    Reason.CONSOLE_UNKNOWN: ("That console id is not configured; read the ids from n3ds_status and ask again.", frozenset({R})),
+    Reason.CONSOLE_DISABLED: ("That console is configured but switched off in its console.toml; enable it, restart the server, then ask again.", frozenset({R})),
+    Reason.RELEASED: ("That console was released and is not back yet; wait until the time n3ds_status gives, then ask again.", frozenset({R})),
+    Reason.GROUP_OPEN: ("That console is in an open group; end the group run first.", frozenset({R})),
+    Reason.GROUP_LATE: ("The group's release came after its deadline; nothing was sent. Prepare the group again.", frozenset({R})),
+    Reason.MEMBER_AWAY: ("A member of the group is away; wait for it to come back, then ask again.", frozenset({R})),
+    Reason.WINDOW_SHORT: ("The group's window is too short for this call; prepare the group again with a longer window.", frozenset({R})),
+    Reason.LINK_NOT_PROVEN: ("That console's link did not answer with its own key; check its address (a DHCP reservation per console helps), then ask again.", frozenset({R})),
+    Reason.GUARD_NO_CONSOLE: ("The guard does not list that console; restart the guard window so it reads every console, then ask again.", frozenset({R})),
+    Reason.GUARD_HOST_MISMATCH: ("The guard and the server disagree about that console's address; restart both, then ask again.", frozenset({R})),
+    Reason.BULK_BUSY: ("Another bulk job holds the Mac (the console is named); ask again when it ends.", frozenset({R})),
 }
 
 

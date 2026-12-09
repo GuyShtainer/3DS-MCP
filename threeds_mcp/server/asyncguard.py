@@ -222,6 +222,13 @@ class AsyncGuard:
         """Write the server-side ``latch-pending`` record for ``console_id``."""
         write_pending(reason, console_id=check_console_id(console_id))
 
+    listed_ids: frozenset[str] | None = None  # the ids a protocol-3 guard lists (MC-2 fills it); None: a protocol-2 guard, which serves ``n1`` alone
+
+    def lists_console(self, console_id: str) -> bool:
+        """True when the guard serves ``console_id``. A console it does not list fails closed (REFUSED ``GUARD_NO_CONSOLE``, nothing sent)."""
+        check_console_id(console_id)
+        return console_id in (self.listed_ids if self.listed_ids is not None else frozenset({"n1"}))
+
     async def aclose(self) -> None:
         """Close the hello connection (unbinds this server at the guard)."""
         stream, self._hello_stream = self._hello_stream, None

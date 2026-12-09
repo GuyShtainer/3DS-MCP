@@ -136,7 +136,7 @@ class ArmOutcome:
     """What the link's ARM step said to the gate (M5-1 lane B). ``kind``: ``none`` (no link route or no ARM capability: the gate
     goes on as before), ``on`` (already on, nothing sent), ``armed`` (ARM answered OK), ``refused`` (nothing was sent),
     ``failed`` (the answer is known and it is a failure), ``unreadable`` (input only: STATUS byte 110 could not be read; nothing was
-    sent and the play goes the old way) or ``unknown`` (the outcome could not be proven: the gate latches)."""
+    sent and the play goes the old way) ``unknown`` (the outcome could not be proven: the gate latches) or ``unproven`` (strict only, R2-B1: no authenticated STATUS from this link)."""
 
     kind: str
     text: str = ""
@@ -148,7 +148,7 @@ class ArmService(Protocol):
 
     async def arm_debugger(self, session: GateSession) -> ArmOutcome: ...
 
-    async def arm_input(self, session: GateSession) -> ArmOutcome: ...
+    async def arm_input(self, session: GateSession, *, strict: bool = False) -> ArmOutcome: ...
 
 
 @dataclass
@@ -428,6 +428,9 @@ class GateSession:
         self.played = True
         self.settled = False
         self.abort_acked = False  # a new play: an earlier acknowledgement does not cover it
+        listed = getattr(self._gate.console.guard, "lists_console", None)
+        if listed is not None and not listed(self._gate.console_id):  # R2-N10/§2.2: a console the guard does not list fails closed
+            raise Refused(Reason.GUARD_NO_CONSOLE, f"the guard does not list {self._gate.console_id}")
         outcome = await self._gate.console.guard.play(steps)
         if not outcome.reached:
             self.played, self.settled = was_played, was_settled  # never left the process; an earlier play still counts
@@ -456,6 +459,23 @@ class _GuardView:
         return getattr(self._guard, name)
 
 
+@dataclass
+class FenceToken:
+    """The dispatcher's proof that one call's hook record was consumed (MULTI-CONSOLE 2.2, R2-N2). Good for one call and the
+    one fan-out of it: ``take`` checks the tool name and tool-use id and counts the gates that took it; it is never stored."""
+
+    tool: str
+    tool_use_id: str | None
+    taken: int = 0
+
+    def take(self, tool: str, tool_use_id: str | None) -> bool:
+        """True when this token is for ``tool`` and ``tool_use_id``. A fan-out (one gate per console) takes it once each."""
+        if tool != self.tool or tool_use_id != self.tool_use_id:
+            return False
+        self.taken += 1
+        return True
+
+
 class Gate:
     """Owns the console mutex and the machine lock; runs tools through the seven checks."""
 
@@ -469,8 +489,13 @@ class Gate:
         directory: Path | None = None,
         link: LinkWatch | None = None,
         not_registered_hint: Callable[[str], str | None] | None = None,
+        console_id: str = ONE_CONSOLE_ID,
     ) -> None:
         self.console = console
+        self._console_id = check_console_id(console_id)
+        self.token_only = False  # a slot gate under a dispatcher (MULTI-CONSOLE 2.2, R2-N2): a SAFETY or CONSOLE call needs the dispatcher's token
+        self.tag_lines = False  # two or more consoles configured: every transcript line carries ``console_id`` (MULTI-CONSOLE 2.3)
+        self.require_link_proof = False  # two or more consoles configured (R2-B1): a play first needs an authenticated STATUS from this slot's link
         self.link = link or LinkWatch()
         self.identity = identity
         self.directory = directory or state_dir()
@@ -517,8 +542,8 @@ class Gate:
 
     @property
     def console_id(self) -> str:
-        """The one console's id (``n1``) until MULTI-CONSOLE's slots land (KIT-PLAN R1.14)."""
-        return ONE_CONSOLE_ID
+        """The id of the console this gate serves (``n1`` for the one-console server; a slot's id under the dispatcher)."""
+        return self._console_id
 
     @property
     def lock(self) -> MachineLock:
@@ -573,10 +598,24 @@ class Gate:
         return read_latch(self.directory)
 
     # ---- the entry points ---------------------------------------------------------------
+    async def fence_check(self, spec: ToolSpec, tool_use_id: str | None) -> FenceToken | ToolResult:
+        """Gate step 2 on its own: consume this call's hook record. Returns the one-call ``FenceToken`` when it allows, else the
+        REFUSED result. The dispatcher calls it once per call (MULTI-CONSOLE 2.2) and hands the token to every slot gate it runs."""
+        try:
+            verdict = await self.console.fence.consume(spec.name, tool_use_id)
+        except Exception as exc:  # noqa: BLE001 - fail closed: a broken fence is a refusal, not a pass
+            LOG.exception("fence raised")
+            return self._finish(refused(Reason.FENCE_UNAVAILABLE, type(exc).__name__))
+        if not verdict.allowed:
+            return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
+        return FenceToken(spec.name, tool_use_id)
+
     async def run(
-        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None
+        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None,
+        fence_token: FenceToken | None = None,
     ) -> ToolResult:
-        """Run a CONSOLE or SAFETY tool through the gate and return its (recorded) result."""
+        """Run a CONSOLE or SAFETY tool through the gate and return its (recorded) result. ``fence_token`` is the dispatcher's
+        proof that this call's record was consumed; the gate then does not consume it again."""
         if spec.kind is Kind.LOCAL:
             raise TypeError(f"{spec.name} is a local tool; it does not pass the gate")
         call = CallInfo.new(self.console, tool_use_id)
@@ -585,7 +624,7 @@ class Gate:
             self.in_flight += 1
         try:
             try:
-                result = await self._run(spec, args, body, tool_use_id, call)
+                result = await self._run(spec, args, body, tool_use_id, call, fence_token)
             except anyio.get_cancelled_exc_class():
                 if call.fenced:  # SR-1: a call that passed the fence leaves one line, whatever its end
                     await self._record_cancelled(spec, args, call)
@@ -728,7 +767,8 @@ class Gate:
         return f"{name}: {hint}" if hint else name
 
     async def _run(
-        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None, call: CallInfo
+        self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None, call: CallInfo,
+        fence_token: FenceToken | None = None,
     ) -> ToolResult:
         if spec.name not in self._registered():
             return self._finish(refused(Reason.NOT_REGISTERED, self._not_registered_text(spec.name)))
@@ -736,13 +776,15 @@ class Gate:
             budget = spec.budget_for(args)  # argument validation; a CONSOLE tool's budget is taken again below
         except ValueError as exc:
             return self._finish(refused(Reason.BAD_ARGUMENT, str(exc)))
-        try:
-            verdict = await self.console.fence.consume(spec.name, tool_use_id)
-        except Exception as exc:  # noqa: BLE001 - fail closed: a broken fence is a refusal, not a pass
-            LOG.exception("fence raised")
-            return self._finish(refused(Reason.FENCE_UNAVAILABLE, type(exc).__name__))
-        if not verdict.allowed:
-            return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
+        if fence_token is not None:
+            if not fence_token.take(spec.name, tool_use_id):  # one call, one fan-out; a token for another call or a used-up one is nothing
+                return self._finish(refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call"))
+        elif self.token_only:  # R2-N2: under a dispatcher a SAFETY or CONSOLE call without its token never reaches the fence
+            return self._finish(refused(Reason.FENCE_NO_RECORD, "no fence token from the dispatcher"))
+        else:
+            checked = await self.fence_check(spec, tool_use_id)
+            if isinstance(checked, ToolResult):
+                return checked
         call.fenced = True
         self._notify_observers(spec, call)
         if spec.kind is Kind.SAFETY:
@@ -1006,10 +1048,16 @@ class Gate:
         """The "input on" step of the link route (PLAN 9.2, ruling Q10): at the first play of a call, when STATUS byte 110 reads
         0, send ``ARM`` bit 1 and owe a health check. No input is sent in that call: the play then ends REFUSED ``HEALTH_DUE`` for
         any tool but the health tools. No link route, no capability or an unreadable byte: nothing changes."""
-        if self.arm_link is None or session.input_arm_checked:
+        if self.arm_link is None:
+            if self.require_link_proof:  # R2-B1: no link route, so no proof of which console sits at this address
+                raise Refused(Reason.LINK_NOT_PROVEN, f"{self.console_id}'s link is not available; nothing was sent")
+            return
+        if session.input_arm_checked:
             return
         session.input_arm_checked = True
-        out = await self.arm_link.arm_input(session)
+        out = await (self.arm_link.arm_input(session, strict=True) if self.require_link_proof else self.arm_link.arm_input(session))
+        if out.kind == "unproven":  # R2-B1: the STATUS did not come back authenticated from this slot's host
+            raise Refused(Reason.LINK_NOT_PROVEN, f"{self.console_id}'s link did not answer with {self.console_id}'s key: {out.text}")
         if out.kind == "unreadable":  # N4: no ARM on a guess, no refusal on one bad byte; the anomaly is not silent
             session.arm_byte = "unreadable"
             LOG.warning("STATUS byte 110 (input) is unreadable on a console with ARM: no ARM sent, input goes the old way")
@@ -1278,6 +1326,8 @@ class Gate:
             entry["artifacts"] = artifacts
         if spec.kind is not Kind.CONSOLE:
             entry["console"] = False  # W2: PASS needs at least one real console call
+        if self.tag_lines:
+            entry["console_id"] = self.console_id  # evidence never mixes consoles (MULTI-CONSOLE 2.3)
         try:
             with anyio.move_on_after(RECORD_BOUND_S if bounded else math.inf) as bound:
                 self.console.run.record(entry)

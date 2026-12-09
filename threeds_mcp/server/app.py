@@ -19,7 +19,7 @@ from typing import Any
 
 import anyio
 
-from threeds_mcp.config import ir_port, resolve_host, state_dir
+from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, ir_port, resolve_host, state_dir
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.tools import build_recipe_tools
 from threeds_mcp.recipes.soak import build_soak_tools
@@ -92,6 +92,7 @@ def assemble(
     link: LinkWatch | None = None,
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
+    console_id: str = ONE_CONSOLE_ID,
 ) -> tuple[Registry, Gate]:
     """Wire a gate, a registry, the small tools and the run tools around ``console``. Lanes pass ``extra_specs``."""
     ident = identity or new_identity()
@@ -101,7 +102,7 @@ def assemble(
         return registry.tools_status().get("hint") if name in registry.hidden_by_group() else None
 
     gate = Gate(console, registered=lambda: registry.names(), identity=ident, directory=directory, link=link,
-                not_registered_hint=group_hint)  # fmt: skip
+                not_registered_hint=group_hint, console_id=console_id)  # fmt: skip
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
     registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch(), overrides_left=overrides_left,
@@ -139,57 +140,93 @@ async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
 
 
 def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -> tuple[Registry, Gate]:
-    """``assemble`` around a built ``Wiring``: its lane specs, status sections and link watch."""
-    registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs,
+    """``assemble`` around a built ``Wiring``: its lane specs, status sections and link watch. A console other than ``n1`` keeps its
+    latch files, ledger and machine lock in its own folder (``<state>/consoles/<id>/``)."""
+    folder = None if wiring.console_id == ONE_CONSOLE_ID else console_state_dir(wiring.console_id)
+    registry, gate = assemble(wiring.console, identity=identity, extra_specs=wiring.specs, directory=folder,
                               status_extras=wiring.status_extras, link=wiring.link, overrides_left=wiring.overrides_left,
-                              effects_left=wiring.effects_left)  # fmt: skip
+                              effects_left=wiring.effects_left, console_id=wiring.console_id)  # fmt: skip
     wiring.bind_gate(gate)
     gate.bind_validator(registry.validate_args)  # S5: recipe steps are checked against the tool specs; unbound, every step is refused
     if wiring.emu_binding is not None:
         wiring.emu_binding.bind(lambda: RecipeServices.from_wiring(wiring, gate, registry))  # K13-BIND: the emulator tool's resolve and hardware seams
-    registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry)))  # K7-3: needs the registry, so after assemble
+    registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry), open_probe=registry.set_recipe_probe))  # K7-3: needs the registry, so after assemble
     return registry, gate
 
 
-async def _serve_async() -> None:
-    guard = AsyncGuard()
-    wiring = build_wiring(guard, neutral=direct_neutral)
+def bare_neutral_for(console_id: str) -> DirectNeutralSender:
+    """A direct neutral sender for a configured console that has no slot (disabled): built from its config, nothing else."""
+    sender = DirectNeutralSender()
+    sender.bind(resolve_host(None, console_id))
+    return sender
+
+
+async def _prepare_slot(slot: Any) -> None:
+    """One slot's start: the calibration (inert or accepted) and the route detection, run for that console."""
+    wiring = slot.wiring
     console = wiring.console
     if console.calibration.inert:
-        LOG.warning("server inert: %s", console.calibration.reason)
+        LOG.warning("server inert (%s): %s", slot.console_id, console.calibration.reason)
     elif not await accept_calibration(console):
-        LOG.warning("calibration not accepted; staying inert")
+        LOG.warning("calibration not accepted (%s); staying inert", slot.console_id)
         console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
+    slot.registry.set_calibration(console.calibration)
     if wiring.routes is not None and not console.calibration.inert:
         try:  # PLAN 9.2: look for the fork at server start (later: at the start of the next routed call, before its budget is read; never inside a settle window or a reply wait); the answer is cached
             await anyio.to_thread.run_sync(wiring.routes.refresh)
         except Exception:  # noqa: BLE001 - detection is a convenience: a failure leaves "not detected yet" (stock)
             LOG.exception("route detection failed")
-    registry, gate = assemble_wiring(wiring)
+
+
+async def _serve_async() -> None:
+    from threeds_mcp import consoles  # noqa: PLC0415 - consoles imports server.results; kept out of the import cycle at module load
+    from threeds_mcp.config import using_console  # noqa: PLC0415
+    from threeds_mcp.server.slots import build_slots  # noqa: PLC0415
+
+    guard = AsyncGuard()
+    audit = consoles.audit()  # MULTI-CONSOLE 2.1: two ids on one host or one key get no slot until a human fixes the files
+    for problem in audit.problems:
+        LOG.warning("console set: %s", problem.text)
+    for record in consoles.stray_latches():
+        LOG.warning("console %s has a latched record (%s): %s", record.console_id, record.name, record.reason)
+    dispatcher = build_slots(guard, neutral_factory=lambda cid: direct_neutral if cid == ONE_CONSOLE_ID else DirectNeutralSender(),
+                             neutral_for=bare_neutral_for, identity=new_identity(), audit=audit)  # fmt: skip
+    dispatcher.rebuilding = True  # R2-N3: stop and neutral are served from here on; CONSOLE tools wait for the rebuild below
+    for slot in dispatcher.slots.values():
+        with using_console(slot.console_id):
+            await _prepare_slot(slot)
+    primary = dispatcher.primary
+    registry, gate = primary.registry, primary.gate
     registry.check_groups()  # a built tool with no TOOL_GROUP entry stops the start (not inside build_mcp: tests add fakes)
     server = registry.build_mcp()
     ident = gate.identity
+    dispatcher.rebuilding = False  # MC-1b2 puts the group files and the L5 states here
     async with anyio.create_task_group() as tasks:
-        wiring.start_catch(tasks.start_soon)
-        tasks.start_soon(_idle_releaser, gate, wiring)
+        for slot in dispatcher.slots.values():
+            with using_console(slot.console_id):
+                slot.wiring.start_catch(tasks.start_soon)
+                tasks.start_soon(_idle_releaser, slot.gate, slot.wiring)
         try:
             await guard.hello(pid=ident.pid, name=ident.name, code=ident.code)
             await registry.serve_stdio(server)
         finally:
             with anyio.CancelScope(shield=True):
-                try:  # R1.10: the catch session first (stopped: latch; running: checked D), before the guard and the files close
-                    await wiring.shutdown_catch()
-                except Exception:  # noqa: BLE001 - the exit must go on
-                    LOG.exception("catch shutdown failed")
-                try:  # a folder copy still writing when the server exits: cancel it, wait a few seconds, latch if a change is out
-                    await anyio.to_thread.run_sync(wiring.shutdown_jobs)
-                except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed
-                    LOG.exception("folder copy shutdown failed")
+                for slot in dispatcher.slots.values():
+                    with using_console(slot.console_id):
+                        try:  # R1.10: the catch session first (stopped: latch; running: checked D), before the guard and the files close
+                            await slot.wiring.shutdown_catch()
+                        except Exception:  # noqa: BLE001 - the exit must go on
+                            LOG.exception("catch shutdown failed")
+                        try:  # a folder copy still writing when the server exits: cancel it, wait a few seconds, latch if a change is out
+                            await anyio.to_thread.run_sync(slot.wiring.shutdown_jobs)
+                        except Exception:  # noqa: BLE001 - the exit must go on; the log says what was missed
+                            LOG.exception("folder copy shutdown failed")
                 await guard.aclose()
-            gate.lock.release()
-            close = getattr(console.files, "close", None)
-            if close is not None:
-                close()  # drop the vFile connection
+            for slot in dispatcher.slots.values():
+                slot.gate.lock.release()
+                close = getattr(slot.wiring.console.files, "close", None)
+                if close is not None:
+                    close()  # drop the vFile connection
             tasks.cancel_scope.cancel()
 
 
