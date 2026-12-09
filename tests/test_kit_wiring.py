@@ -1,0 +1,114 @@
+"""K10 (mcp-310): the wiring's kit choice. The real ``KitClient`` (on ``LinkKitFiles``) is built only when the kit manifest (title
+``KIT_TITLE_ID``) is registered and ``REVIEWED-HASHES.txt`` is not empty; otherwise every kit tool is REFUSED ``kit_absent``."""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.test_kit_client import FakeKit, SESSION, TITLE, out_script
+from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config
+from threeds_mcp.install.kit_guard import KIT_TITLE_ID
+from threeds_mcp.kit.client import KitClient
+from threeds_mcp.kit.tools import build_kit_tools
+from threeds_mcp.kit.transport_link import LinkKitFiles
+from threeds_mcp.run.effects import EffectLedger
+from threeds_mcp.server import app, wiring as wiring_module
+from threeds_mcp.server.facade import Manifest, ProcessInfo
+from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.server.results import Reason, Refused
+from threeds_mcp.server.wiring import _kit_client, build_wiring
+
+pytestmark = pytest.mark.anyio
+KIT_MANIFEST = Manifest("kitapp-test", f"{KIT_TITLE_ID:016X}", "kit", save_size=0)
+OTHER_MANIFEST = Manifest("other", "0004000000F3DE77", "other", save_size=0)
+
+
+class Manifests:
+    def __init__(self, *items: Manifest) -> None:
+        self.items = {m.name: m for m in items}
+
+    def names(self) -> list[str]:
+        return list(self.items)
+
+    def get(self, name: str) -> Manifest | None:
+        return self.items.get(name)
+
+
+class Client:
+    async def processes(self) -> list[ProcessInfo]:
+        return []
+
+
+def build(manifests: Manifests, reviewed: frozenset[str], monkeypatch: pytest.MonkeyPatch, effects: EffectLedger | None = None):
+    monkeypatch.setattr(wiring_module, "load_reviewed", lambda: reviewed)
+    return _kit_client(Client(), manifests, object(), object(), effects or EffectLedger())  # type: ignore[arg-type]
+
+
+async def test_no_kit_manifest_means_no_client(monkeypatch):
+    assert build(Manifests(OTHER_MANIFEST), frozenset({"a" * 64}), monkeypatch) is None
+    assert build(Manifests(), frozenset({"a" * 64}), monkeypatch) is None
+
+
+async def test_an_empty_reviewed_hash_list_means_no_client(monkeypatch):
+    assert build(Manifests(KIT_MANIFEST), frozenset(), monkeypatch) is None
+
+
+async def test_the_kit_manifest_and_a_reviewed_hash_build_the_real_client_on_the_link(monkeypatch):
+    effects = EffectLedger()
+    kit = build(Manifests(OTHER_MANIFEST, KIT_MANIFEST), frozenset({"a" * 64}), monkeypatch, effects)
+    assert isinstance(kit, KitClient)
+    assert isinstance(kit._files, LinkKitFiles) and kit._effects is effects and kit._manifest is KIT_MANIFEST  # noqa: SLF001
+
+
+async def test_a_manifest_with_a_bad_title_id_is_not_the_kit(monkeypatch):
+    bad = Manifest("odd", "not-hex", "odd", save_size=0)
+    assert build(Manifests(bad), frozenset({"a" * 64}), monkeypatch) is None
+
+
+async def test_without_a_client_every_kit_tool_is_refused_kit_absent():
+    status = next(s for s in build_kit_tools(None) if s.name == "n3ds_kit_status")
+    with pytest.raises(Refused) as caught:
+        await status.fn(SESSION)
+    assert caught.value.reason is Reason.KIT_ABSENT
+
+
+async def test_n3ds_kit_save_through_the_wiring_choice_reaches_the_effect_ledger(tmp_path, monkeypatch):
+    """The client the wiring builds, with only its files seam, process list and arming swapped for the fake kit: a save out through
+    the tool is recorded on the ledger the wiring passed in."""
+    fake = FakeKit(script=out_script())
+    monkeypatch.setattr(wiring_module, "LinkKitFiles", lambda runner: fake)
+    monkeypatch.setattr(wiring_module, "state_dir", lambda: tmp_path)
+    fake_client = Client()
+    fake_client.processes = fake.processes  # type: ignore[method-assign]
+    ledger = EffectLedger(tmp_path / "eff")
+    monkeypatch.setattr(wiring_module, "load_reviewed", lambda: frozenset({"a" * 64}))
+    kit = _kit_client(fake_client, Manifests(KIT_MANIFEST), object(), fake, ledger)  # type: ignore[arg-type]
+    kit._poll_s, kit._max_polls = 0.0, 3  # noqa: SLF001
+    save = next(s for s in build_kit_tools(kit) if s.name == "n3ds_kit_save")
+    console = wiring_module.ONE_CONSOLE_ID
+    with pytest.raises(Refused):
+        ledger.require_save_copy(console, TITLE)
+    await save.fn(SESSION, TITLE, "out")
+    await save.fn(SESSION, TITLE, "ext_out")
+    ledger.require_save_copy(console, TITLE)
+
+
+async def test_build_wiring_builds_the_kit_tools_from_the_kit_choice(isolated_env, monkeypatch):
+    seen: dict[str, object] = {}
+
+    def spy(client, manifests, runner, arming, effects):  # noqa: ANN001, ANN202
+        seen.update(client=client, manifests=manifests, runner=runner, arming=arming, effects=effects)
+        return None
+
+    monkeypatch.setattr(wiring_module, "_kit_client", spy)
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    write_console_config(ConsoleConfig("127.0.0.1", "L+Y"))
+
+    async def no_neutral() -> int:
+        raise AssertionError("not used")
+
+    wiring = build_wiring(neutral=no_neutral)
+    app.assemble_wiring(wiring, identity=ServerIdentity(4711, "test", "KQZT"))
+    assert seen["effects"] is wiring.effects and seen["runner"] is wiring.runner and seen["arming"] is wiring.arming
+    assert seen["client"] is wiring.client
+    assert {"n3ds_kit_status", "n3ds_kit_save", "n3ds_kit_locale"} <= {s.name for s in wiring.specs}
