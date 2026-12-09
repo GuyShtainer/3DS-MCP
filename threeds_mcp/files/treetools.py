@@ -143,19 +143,28 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is not link.ResultKind.OK:
                 return render(settled, f"tree_put {target}")
+            from threeds_mcp.server.budgets import release_bulk, take_bulk  # noqa: PLC0415 - budgets imports the screens, which import this package
+            try:
+                bulk = take_bulk(own_id, "n3ds_tree_put")  # S6 (MULTI-CONSOLE 2.4): held by the job thread until the job ends
+            except Refused as exc:
+                if disarmed and disarmed[0]:
+                    return failed(exc.reason, f"{exc.text}; before that the link's input or debugger was stopped (DISARM) and is off now")
+                return refused(exc.reason, exc.text)
             job_lk = runner.open_link()
             if job_lk is None:
+                release_bulk(bulk)
                 if disarmed and disarmed[0]:
                     return failed(Reason.LINK_NOT_PAIRED, "no link key is stored; before that the link's input or debugger was stopped (DISARM) and is off now")
                 return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
             folder = run_folder()
             ops = LinkTreeOps(job_lk, plan.root)
             job = TreeJob(registry.new_id(), plan, target, ops, wall=mac_wall, grants=runner.grants.folders,
-                          on_unknown=latch, report_dir=folder, latched=latched)
+                          on_unknown=latch, report_dir=folder, latched=latched, on_end=lambda: release_bulk(bulk))
             try:
                 registry.start(job)
-            except BaseException:  # the job thread never ran: its link is closed here, since the job's own finally never will
+            except BaseException:  # the job thread never ran: its link and the bulk lock are given back here, since the job's own finally never will
                 ops.close()
+                release_bulk(bulk)
                 raise
             result = settled.value
             return ok(f"folder copy {job.job_id} started: {len(plan.files)} files, {plan.total_bytes} bytes, "

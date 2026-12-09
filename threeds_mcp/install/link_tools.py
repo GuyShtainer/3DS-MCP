@@ -16,6 +16,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.config import current_console_id
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.install.cia import CiaError, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
@@ -234,7 +235,9 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
                               old_copy=settled.value)
             return render(settled, what)
 
-        return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what)
+        from threeds_mcp.server.budgets import bulk_lock  # noqa: PLC0415 - budgets imports the screens, which import this package
+        with bulk_lock(current_console_id(), tool):  # S6 (MULTI-CONSOLE 2.4): one bulk job at a time across all consoles
+            return await runner.run(session, tool, what, call, decision=decision, render_with=done, effect=what)
 
     async def n3ds_title_delete(session: GateSession, title_id: str, also_ticket: bool = False) -> ToolResult:
         """Delete an installed SD title through the link (title_id: 16 hex digits; also_ticket removes its ticket too). A title the

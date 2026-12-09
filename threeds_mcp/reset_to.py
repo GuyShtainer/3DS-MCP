@@ -391,8 +391,8 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         if prof.time_offset_ms is not None:
             plan.append(("time", lambda: deps.time_offset(session, prof.app, prof.time_offset_ms)))  # type: ignore[arg-type]
         files_note = ""  # S2: set when the reboot did not end cleanly and the app may still hold its files
-        bulk = contextlib.ExitStack()  # MC-1b2: the reboot, the install and the sd copy are bulk; one such job at a time across all consoles
-        if any(part in ("reboot", "install", "sd") for part, _ in plan):
+        bulk = contextlib.ExitStack()  # MC-1b2: the reboot, the install, the save copy and the sd copy are bulk; one such job at a time across all consoles
+        if any(part in ("reboot", "install", "save", "sd") for part, _ in plan):
             try:
                 bulk.enter_context(bulk_lock(current_console_id(), "n3ds_reset_to"))
             except Refused as exc:

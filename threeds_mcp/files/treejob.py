@@ -368,10 +368,12 @@ class TreeJob:
 
     def __init__(self, job_id: str, plan: TreePlan, sd_folder: str, ops: TreeOps, *, wall: Wall, grants: Sequence[str],
                  clock: Any = SYSTEM_CLOCK, on_unknown: Callable[[str], None] | None = None, report_dir: Path | None = None,
-                 pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None) -> None:
+                 pause_s: float = PAUSE_S, poll_s: float = POLL_S, latched: Callable[[], str | None] | None = None,
+                 on_end: Callable[[], None] | None = None) -> None:
         self.job_id, self.plan, self.sd_folder, self.ops = job_id, plan, sd_folder, ops
         self.wall, self.grants, self.clock, self.on_unknown = wall, list(grants), clock, on_unknown
         self.report_dir, self.pause_s, self.poll_s = report_dir, pause_s, poll_s
+        self.on_end = on_end  # called once when the job thread ends, whatever happened (the bulk lock is given back there)
         self.latched = latched  # the gate's latch read: a latch means no more changes until a human has looked
         self._latch_reason = ""
         self._latch_polled = 0.0
@@ -457,6 +459,11 @@ class TreeJob:
                 self.ops.close()
             except Exception:  # noqa: BLE001, S110 - the link is being dropped; nothing more to do with it
                 pass
+            if self.on_end is not None:
+                try:
+                    self.on_end()
+                except Exception:  # noqa: BLE001 - the job is over; a failed hand-back must not hide its state
+                    LOG.exception("folder copy %s: the end hook failed", self.job_id)
 
     def _ancestors(self) -> list[str]:
         parts = self.sd_folder.strip("/").split("/")

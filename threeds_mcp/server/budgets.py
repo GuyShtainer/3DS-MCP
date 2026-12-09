@@ -13,6 +13,7 @@ killed server never leaves a budget held.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import os
 import time
 from collections.abc import Iterator
@@ -28,14 +29,37 @@ BUDGETS = {"bulk": (BULK_LOCK, Reason.BULK_BUSY), "audio": (AUDIO_LOCK, Reason.A
            "stream": (STREAM_LOCKS[0], Reason.STREAM_BUSY)}  # fmt: skip
 
 
-@contextlib.contextmanager
-def bulk_lock(console_id: str, tool: str, directory: Path | None = None) -> Iterator[None]:
-    """Hold ``bulk.lock`` for one bulk job; raise ``Refused`` ``bulk_busy`` (naming the holder) when another job holds it."""
+_IN_BULK: contextvars.ContextVar[str | None] = contextvars.ContextVar("threeds_mcp_in_bulk", default=None)  # the console id whose bulk job this call chain is inside
+
+
+def take_bulk(console_id: str, tool: str, directory: Path | None = None) -> object | None:
+    """Take ``bulk.lock`` for one bulk job and return the hold (give it to ``release_bulk``); raise ``Refused`` ``bulk_busy`` (naming the
+    holder) when another job holds it. None when an enclosing bulk job of this call chain and this console (``n3ds_reset_to`` running a copy or an install
+    as one of its parts) already holds it: nothing is taken and ``release_bulk(None)`` does nothing."""
+    if _IN_BULK.get() == console_id:
+        return None
     record = {"pid": os.getpid(), "console": console_id, "tool": tool, "since": time.time()}
     held = _try_lock((directory or state_dir()) / BUDGET_FOLDER, BULK_LOCK, record)
     if isinstance(held, str):
         raise Refused(Reason.BULK_BUSY, f"another bulk job holds the Mac ({held})")
+    return held
+
+
+def release_bulk(held: object | None) -> None:
+    """Give back a hold from ``take_bulk`` (any thread; a flock is released by the open file, not the thread)."""
+    if held is not None:
+        _release(held)  # type: ignore[arg-type]
+
+
+@contextlib.contextmanager
+def bulk_lock(console_id: str, tool: str, directory: Path | None = None) -> Iterator[None]:
+    """Hold ``bulk.lock`` for one bulk job; raise ``Refused`` ``bulk_busy`` (naming the holder) when another job holds it. Calls made
+    inside the ``with`` (in this task or a thread it starts through anyio) of the same console see the lock as already held and do not take it again."""
+    held = take_bulk(console_id, tool, directory)
+    token = _IN_BULK.set(console_id) if held is not None else None
     try:
         yield
     finally:
-        _release(held)
+        if token is not None:
+            _IN_BULK.reset(token)
+        release_bulk(held)
