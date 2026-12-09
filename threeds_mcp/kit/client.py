@@ -14,13 +14,18 @@ one DISARM it owes paid at the end), wait for its process to leave ``osdata``, r
   is reported to ``EffectLedger.record_save_copy`` (R15, N9): a seq is ``copy``, ``archive=none`` or ``extdata=none`` is ``none``.
 * **``ack_unsure=<seq>``** (S8) goes on a request only after a human cleared the latch: an UNKNOWN ``journal_unsure`` records its seq,
   and the next call after the latch is clear (``latch_clear()``) carries the key once.
-* The client writes only ``/3ds-mcp/kit/req-<n>.txt`` and reads only ``res-<n>.txt``, ``res-<n>-replayed.txt`` and ``journal.txt``;
+* **Plugins and mods (K11).** ``plugin_next`` puts the 3GX at ``/3ds-mcp/kit/plugins/<sha256>.3gx`` and sends the op; ``mod_write`` stages each
+  file under ``/3ds-mcp/kit/mods/<run>-<hash8>/`` and sends the op with that folder. Both first send ``status`` and refuse on a kit
+  answer of ``loader=0`` or ``game_patching=0`` (REFUSED ``plugin_loader_off`` or ``game_patching_off``) before any put. An OK ``undo all``
+  ends the ledger's K11 effects. The kit's start undoes only the writes of an *other* run (``kitj_start``), so a second mod of one run adds to the first.
+* The client writes only ``/3ds-mcp/kit/req-<n>.txt`` (and, K11, the two staging folders above) and reads only ``res-<n>.txt``, ``res-<n>-replayed.txt`` and ``journal.txt``;
   never a copy's ``console`` file (N8). The tag is dropped from any answer it appears in.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -65,13 +70,18 @@ _RUN = re.compile(r"[0-9a-z]{1,16}")
 _EXTDATA = re.compile(r"[0-9A-Fa-f]{16}|none")
 _SECRET_KEYS = frozenset({"console"})  # the console tag file's content never leaves the kit's answer (N8)
 STATE_PREFIX, COPIES_PREFIX = "kit-state-", "save-copies-"
+_REL = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
 class KitFiles(Protocol):
     """The files seam: the real one goes through the link; the tests' one is a fake."""
 
     async def put_request(self, n: int, data: bytes) -> None:
-        """Write ``/3ds-mcp/kit/req-<n>.txt``. The only write the client makes."""
+        """Write ``/3ds-mcp/kit/req-<n>.txt``."""
+        ...
+
+    async def put_file(self, path: str, data: bytes) -> None:
+        """Write one file under ``/3ds-mcp/kit/plugins/`` or ``/3ds-mcp/kit/mods/`` (K11): the staging the kit app reads from. Nothing else."""
         ...
 
     async def read_result(self, name: str) -> bytes | None:
@@ -284,6 +294,8 @@ class KitClient:
                     state["last_req"] = max(state["last_req"], answer.last_req or 0)
                     self._put_state(state)
                     continue
+                if answer.result == "OK" and op == "undo" and keys.get("seq") == "all" and self._effects is not None:
+                    self._effects.finish_kit_effects(self.console_id)  # ``undo all`` is the end of the run's K11 effects (R15)
                 if on_answer is not None:
                     on_answer(answer)  # M3: before _map raises, so a fresh copy a refused or partial restore names is recorded
                 self._after(answer, n, ack)
@@ -352,6 +364,8 @@ class KitClient:
         if answer.result == "REFUSED":
             if answer.reason == "game_patching_off":
                 raise Refused(Reason.GAME_PATCHING_OFF, said)
+            if answer.reason == "loader_off":
+                raise Refused(Reason.PLUGIN_LOADER_OFF, said)
             raise Refused(Reason.KIT_REFUSED, said)
         for word, reason in (("journal_unsure", Reason.JOURNAL_UNSURE), ("journal_damaged", Reason.JOURNAL_UNSURE),
                              ("archive_unsure", Reason.ARCHIVE_UNSURE), ("restore_partial", Reason.RESTORE_PARTIAL)):
@@ -380,6 +394,41 @@ class KitClient:
         keys = {"title": title, **({"clear": "1"} if clear else {"region": region, "language": language})}
         answer, n = await self._call(session, "locale", keys)
         return self._reply(answer, n)
+
+    async def plugin_next(self, session: Any, title: str, data: bytes) -> KitReply:
+        """Arm one 3GX for the title's next load: REFUSED ``plugin_loader_off`` (a status call first, before any put), put the file
+        at ``plugins/<sha256>.3gx``, send ``plugin_next``. The caller launches the title."""
+        title = self._title(title)
+        if (await self.status(session)).fields.get("loader") == "0":
+            raise Refused(Reason.PLUGIN_LOADER_OFF, "the kit app reports Luma's plugin loader off")
+        path = f"{INBOX}/plugins/{hashlib.sha256(data).hexdigest()}.3gx"
+        await self._put(path, data)
+        answer, n = await self._call(session, "plugin_next", {"title": title, "path": path})
+        return self._reply(answer, n)
+
+    async def mod_write(self, session: Any, title: str, files: Mapping[str, bytes]) -> KitReply:
+        """Stage ``files`` (path under the title's ``romfs/``, or ``code.ips``) and send ``mod_write``: REFUSED ``game_patching_off``
+        before any put when the kit reports it off. The kit undoes the write by ``undo all`` or at its next start."""
+        title = self._title(title)
+        bad = [rel for rel in files if not _REL.fullmatch(rel) or ".." in rel.split("/")]
+        if not files or bad:
+            raise Refused(Reason.BAD_ARGUMENT, f"files names paths of letters, digits, . _ - and / under romfs/ (or code.ips); bad: {bad[:3] or 'none given'}")
+        if (await self.status(session)).fields.get("game_patching") == "0":
+            raise Refused(Reason.GAME_PATCHING_OFF, "the kit app reports Luma's game patching off")
+        digest = hashlib.sha256()
+        for rel in sorted(files):
+            digest.update(rel.encode("ascii") + b"\0" + hashlib.sha256(files[rel]).digest())
+        folder = f"{INBOX}/mods/{self._run}-{digest.hexdigest()[:8]}"
+        for rel in sorted(files):
+            await self._put(f"{folder}/{rel}", files[rel])
+        answer, n = await self._call(session, "mod_write", {"title": title, "from": folder})
+        return self._reply(answer, n)
+
+    async def _put(self, path: str, data: bytes) -> None:
+        try:
+            await self._files.put_file(path, data)
+        except OSError as exc:
+            raise Failed(Reason.KIT_REFUSED, f"{path.rsplit('/', 1)[-1]} could not be written: {exc}") from exc
 
     async def save(self, session: Any, title: str, op: str, copy: int = 0, extdata: str | None = None) -> KitReply:
         """``out``, ``in``, ``wipe``, ``ext_out`` or ``ext_in`` (the ``n3ds_kit_save`` ops)."""

@@ -206,6 +206,7 @@ class KitCore:
         self.j_undo_seq = sig("kitj_undo_seq", ci, pj, u32)
         self.j_undo_from = sig("kitj_undo_from", ci, pj, u32, C.POINTER(JReport))
         self.j_undo_all = sig("kitj_undo_all", ci, pj, C.POINTER(JReport))
+        self.j_undo_range = sig("kitj_undo_range", ci, pj, u32, u32, C.POINTER(JReport))
         self.j_ack_unsure = sig("kitj_ack_unsure", ci, pj, u32)
         self.j_write_allowed = sig("kitj_write_allowed", ci, pj, cs)
         self.j_pick_request = sig("kitj_pick_request", u32, pj, C.POINTER(u32), C.c_size_t)
@@ -567,6 +568,8 @@ class FakeKitApp:
         self.running: list[int] = []  # title ids of running processes
         self.loader_on = True
         self.game_patching_on = True
+        self.plugin_paths: list[str] = []  # every plugin_next the app accepted
+        self.mod_writes: list[list[str]] = []  # the target paths of every mod_write that finished
         self.no_hook = False  # start the journal with no path hook (a build that forgot to wire kitwire): every write path is refused
         self.runs = 0
         self.answers: list[tuple[int, str, str]] = []  # (n, result, reason) of every answer written
@@ -645,8 +648,8 @@ class FakeKitApp:
                 self._write_result(n, crc_line, "REFUSED", k.j_word(arc).decode(), last_req(), {})
                 k.j_req_done(j, n)
                 return
-        scan = ModScan()
-        verdict, bound = env.decide(rq, scan if op == "mod_write" else None)
+        scan = self._mod_scan(rq) if op == "mod_write" else None
+        verdict, bound = env.decide(rq, scan)
         if verdict != "ok":
             self._write_result(n, crc_line, "REFUSED", verdict, last_req(), {"detail": bound} if bound else {})
             k.j_req_done(j, n)
@@ -671,9 +674,48 @@ class FakeKitApp:
             return "OK", "", {"undone": rep.undone, "unsure_new": rep.unsure_new}
         if op == "locale":
             return self._locale(j, rq, run, n)
+        if op == "plugin_next":
+            if not self.card.exists(rq.path.decode()):
+                return "FAILED", "fs_error", {"detail": "plugin file absent"}
+            self.plugin_paths.append(rq.path.decode())
+            return "OK", "", {}
+        if op == "mod_write":
+            return self._mod_write(j, rq, run)
         if op in ("save_out", "ext_out", "save_in", "ext_in", "save_wipe"):
             return self._save(j, rq, op)
         return "REFUSED", "op_not_built", {"detail": f"the fake does not play {op}"}
+
+    def _mod_files(self, rq: KitReq) -> list[str]:
+        base = rq.from_.decode().rstrip("/") + "/"
+        return [p[len(base):] for p in self.card.files_under(base)]
+
+    def _mod_scan(self, rq: KitReq) -> ModScan:
+        """What the real app measures of the staged folder before ``kitrules_decide`` looks at it (the card is never full here)."""
+        rels = self._mod_files(rq)
+        base = rq.from_.decode().rstrip("/") + "/"
+        return ModScan(len(rels), max((r.count("/") for r in rels), default=0), max((len(r) for r in rels), default=0),
+                       sum(len(self.card.get(base + r) or b"") for r in rels), 1 << 30, int("code.ips" in rels))
+
+    def _mod_write(self, j: Any, rq: KitReq, run: str) -> tuple[str, str, dict[str, Any]]:
+        """Each staged file is one journalled write under the title; a failure undoes the ones already written (all or nothing)."""
+        k = core()
+        title, base = rq.title.decode(), rq.from_.decode().rstrip("/") + "/"
+        first = last = 0
+        targets: list[str] = []
+        for rel in self._mod_files(rq):
+            target = f"/luma/titles/{title}/code.ips" if rel == "code.ips" else f"/luma/titles/{title}/romfs/{rel}"
+            seq = C.c_uint32(0)
+            if k.j_alloc_seq(j, C.byref(seq)) != KITJ_OK:
+                return "FAILED", "journal_error", {}
+            first = first or seq.value
+            last = seq.value
+            rc = k.j_write_file(j, seq.value, b"mod_write", run.encode(), target.encode(), (base + rel).encode())
+            if rc != KITJ_OK:
+                k.j_undo_range(j, first, last, C.byref(JReport()))
+                return "FAILED", k.j_word(rc).decode(), {"journal": seq.value}
+            targets.append(target)
+        self.mod_writes.append(targets)
+        return "OK", "", {"journal": last, "files": len(targets)}
 
     def _locale(self, j: Any, rq: KitReq, run: str, n: int) -> tuple[str, str, dict[str, Any]]:
         k = core()
@@ -749,9 +791,18 @@ class KitAppRig:
     def __init__(self, app: FakeKitApp | None = None) -> None:
         self.app = app or FakeKitApp()
         self.writes: list[int] = []
+        self.puts: list[str] = []  # every put_file path (the plugin and mod files; a request is a put_request)
         self.launches = 0
         self.disarms: list[str] = []
         self.on_launch: Callable[[FakeKitApp], None] | None = None
+
+    async def put_file(self, path: str, data: bytes) -> None:
+        self.puts.append(path)
+        self.app.card.put(path, data)
+
+    async def put_file(self, path: str, data: bytes) -> None:
+        self.puts.append(path)
+        self.app.card.put(path, data)
 
     async def put_request(self, n: int, data: bytes) -> None:
         self.writes.append(n)

@@ -46,6 +46,7 @@ ALLOWED: frozenset[frozenset[str]] = frozenset(frozenset(pair) for pair in (
     (CODE_IPS, ROMFS_MOD), (CODE_IPS, PLUGIN), (ROMFS_MOD, PLUGIN),  # one K11 launch
 ))  # fmt: skip
 
+KIT_EFFECTS = frozenset({CODE_IPS, ROMFS_MOD, PLUGIN})  # the effects the kit's ``undo`` ends (K11)
 SAVE_KINDS = ("save", "ext")
 COPY_RESULTS = ("copy", "none")  # what ``n3ds_kit_save`` reports for an archive it copied, or one the title has not got (S2)
 LIVE_PREFIX, LIVE_SUFFIX = "effects-live-", ".json"
@@ -112,6 +113,22 @@ class EffectLedger:
 
     def finish(self, console_id: str, title: str, effect: str) -> None:
         self._live[(console_id, title)] = [r for r in self._live.get((console_id, title), []) if r.effect != effect]
+
+    def finish_kit_effects(self, console_id: str) -> list[str]:
+        """The kit undid its writes (``undo all``, or the start of its next undoing op): end every K11 effect of the console, plugin,
+        romfs mod and ``code.ips``, and close the ``code_ips`` live records. The tag ``code patched`` stays: it describes the run.
+        Returns the ``"effect in title"`` rows ended. Local state only."""
+        ended: list[str] = []
+        for (console, title), rows in list(self._live.items()):
+            if console != console_id:
+                continue
+            gone = [r.effect for r in rows if r.effect in KIT_EFFECTS]
+            self._live[(console, title)] = [r for r in rows if r.effect not in KIT_EFFECTS]
+            ended += [f"{effect} in {title}" for effect in gone]
+            if CODE_IPS in gone:
+                with contextlib.suppress(OSError):
+                    self.close_entry(console, CODE_IPS, title)
+        return ended
 
     # ---- the save copy (B3, S4) -----------------------------------------------------------------
     def record_save_copy(self, console_id: str, title: str, kind: str, result: str) -> bool:
@@ -236,4 +253,5 @@ class EffectLedger:
     def status_section(self) -> dict[str, Any]:
         """What ``n3ds_status`` shows (it only shows; ``recover_at_start`` ran before the first tool)."""
         notes = [f"memory was written in the last run of {s.console_id}; restart the title" for s in self.stale if s.kind == "mem_write"]
+        notes += [f"a code patch may still be on {s.title} of {s.console_id}; n3ds_kit_status(undo_all=true) undoes it" for s in self.stale if s.kind == CODE_IPS]
         return {"effects": {"left_by_a_dead_server": len(self.stale), "notes": notes}} if self.stale else {}

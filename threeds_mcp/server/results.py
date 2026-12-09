@@ -212,6 +212,10 @@ class Reason(str, Enum):
     RESTORE_PARTIAL = "restore_partial"  # UNKNOWN (latches): an extdata restore stopped after it began deleting
     RESTORE_REFUSED = "restore_refused"  # FAILED: the console refused a save restore; the fresh copy holds the save as it was
     GAME_PATCHING_OFF = "game_patching_off"  # REFUSED: Luma's game patching is off (K11 shares the word; whichever lane lands first adds it)
+    # K11 (plugins and mods; title_faulted and mem_readback_differs are K19's words too: append-only, whichever lane lands first adds them, R11).
+    PLUGIN_LOADER_OFF = "plugin_loader_off"  # REFUSED: Luma's plugin loader is off; a 3GX plugin cannot be armed
+    TITLE_FAULTED = "title_faulted"  # REFUSED: the title is stopped on a fault and cannot run on (a write needs it running)
+    MEM_READBACK_DIFFERS = "mem_readback_differs"  # FAILED: the bytes read back differ from the ones written
     RESET_PART_FAILED = "reset_part_failed"  # FAILED: a part of n3ds_reset_to failed; the others are listed with their results
     # K21: stereo depth.
     STEREO_SELFCHECK = "stereo_selfcheck"  # FAILED: the planted shift did not read back
