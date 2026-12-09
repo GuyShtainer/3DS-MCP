@@ -21,8 +21,10 @@ from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
 from threeds_mcp.server.gate import ServerIdentity
 from threeds_mcp.server.machinelock import MachineLock
-from threeds_mcp.server.releaserecord import ReleaseWatch, make_record, write_record
-from threeds_mcp.server.results import Reason, ResultClass
+from threeds_mcp.server.releaserecord import ReleaseWatch, make_record, read_record, write_record
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult, ok
+from threeds_mcp.server.deadlines import ToolBudget
+from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.latchfiles import read_entries
 
 pytestmark = pytest.mark.anyio
@@ -115,6 +117,17 @@ async def test_a_latched_away_or_unknown_member_refuses_before_anything_is_writt
     assert got.reason is Reason.BAD_ARGUMENT
 
 
+async def test_a_past_due_member_at_group_start_is_unknown_and_latched_at_once(rig):
+    """S1: the member check's UNKNOWN latches that id now (not at its next call), and its release record is gone."""
+    write_record(rig.gates["n3"].directory, make_record(5, T0))
+    rig.walls["n3"][0] = T0 + 5 * 60 + 61
+    got = await rig.start(["n1", "n3"])
+    assert got.cls is ResultClass.UNKNOWN and rig.files() == [] and rig.log == []
+    assert rig.gates["n3"].latch_reason() and "did not return" in rig.gates["n3"].latch_reason()
+    assert rig.gates["n1"].latch_reason() is None
+    assert read_record(rig.gates["n3"].directory) is None  # settled by the latch, so the record is deleted
+
+
 async def test_the_locks_are_all_or_nothing_in_id_order(rig):
     other = MachineLock(rig.gates["n2"].directory)  # another holder of n2's lock
     assert other.acquire() is None
@@ -152,6 +165,26 @@ async def test_a_member_away_past_due_latches_its_group(rig):
     rig.walls["n2"][0] = T0 + 10
     assert rig.gates["n1"].latch_reason() is None  # away but not late: no latch
     assert got.cls is ResultClass.OK
+
+
+async def test_an_unreadable_group_file_refuses_console_calls_on_every_id_and_stop_still_runs(rig):
+    """S2: fail closed. A torn group file may be the group an id is in, so no id takes a press; stop still runs."""
+    folder = groupfiles.groups_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "g1.json").write_text("{torn", encoding="utf-8")
+    async def poke(session) -> ToolResult:
+        return ok("pressed")
+
+    spec = ToolSpec("n3ds_poke", poke, Kind.CONSOLE, "a console call", ToolBudget.of(1.0))
+    for slot in rig.d.slots.values():
+        slot.registry.add(spec)
+    for cid in ("n1", "n2", "n3"):
+        got = await rig.d.call(spec, {}, cid, "u-" + cid)
+        assert got.reason is Reason.LATCH_SET and "g1.json" in (got.latch or ""), (cid, got.text)
+    stop = rig.d.slots["n1"].registry.spec("n3ds_stop")
+    assert (await rig.d.call(stop, {}, None, "u-stop")).cls is ResultClass.OK
+    (folder / "g1.json").unlink()
+    assert rig.gates["n2"].latch_reason() is None  # repaired: the latch goes with the file
 
 
 async def test_the_derived_latch_needs_no_mirror_a_crash_between_member_writes_leaves_it_whole(rig):

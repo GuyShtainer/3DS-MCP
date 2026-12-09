@@ -243,10 +243,11 @@ def test_the_new_reasons_are_appended_and_each_has_a_fix_line():
         assert n in {r.name for r in MC_FIX_LINES}, n
 
 
-def test_the_redaction_keys_cover_peer_host_addr_and_digest():
-    for key in ("peer", "host", "addr", "digest"):
+def test_the_redaction_keys_cover_peer_host_addr_and_the_host_digest_pair():
+    for key in ("peer", "host", "addr"):
         assert key in SECRET_WHOLE
-    blob = {f"c{i}": {"host": f"192.0.2.{i}", "peer": "x", "addr": "y", "digest": "z", "keep": i} for i in range(6)}
+    assert "digest" not in SECRET_WHOLE  # S4: a plan's digest is evidence; the guard's host digest is the pair (host, digest)
+    blob = {f"c{i}": {"host": f"192.0.2.{i}", "peer": "x", "addr": "y", "host_digest": "z", "keep": i} for i in range(6)}
     out = redact(blob)
     for i in range(6):
         assert out[f"c{i}"]["keep"] == i

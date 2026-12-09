@@ -189,7 +189,11 @@ class GroupBook:
         self._root = root
 
     def latch_for(self, console_id: str) -> str | None:
-        """The text of the derived latch of ``console_id`` (another member of an open group is latched or away past due), else None."""
+        """The text of the derived latch of ``console_id`` (another member of an open group is latched or away past due), else None.
+        S2: while any group file cannot be read, every id gets a latch (fail closed): the unreadable file may be the group this id is in."""
+        bad = list_groups(self._root)[1]
+        if bad:
+            return f"a group file cannot be read ({'; '.join(bad)}); look at <state>/groups/ and repair or remove it"
         for group in groups_of(console_id, self._root):
             for member in group.members:
                 if member == console_id:

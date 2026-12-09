@@ -10,7 +10,7 @@ import pytest
 from tests.link.test_m6c import FakeClock, StuckSd, make_tree, new_job
 from threeds_mcp.config import state_dir
 from threeds_mcp.files.treejob import scan_tree
-from threeds_mcp.server import app
+from threeds_mcp.server import app, slots
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.latchfiles import read_latch
 from threeds_mcp.server.registry import Registry
@@ -64,7 +64,7 @@ async def test_n4_the_server_exit_latches_a_job_stuck_in_a_change_through_the_re
 async def test_n4_the_exit_hook_runs_before_the_guard_closes_and_a_failing_hook_is_logged_not_fatal(isolated_env, monkeypatch, caplog):
     monkeypatch.setattr(app, "accept_calibration", _refuse)
     order: list[str] = []
-    real_build = app.build_wiring
+    real_build = slots.build_wiring
 
     def build(guard, **kw):
         wiring = real_build(guard, **kw)
@@ -85,7 +85,7 @@ async def test_n4_the_exit_hook_runs_before_the_guard_closes_and_a_failing_hook_
     async def client_gone(server):
         raise RuntimeError("client gone")
 
-    monkeypatch.setattr(app, "build_wiring", build)
+    monkeypatch.setattr(slots, "build_wiring", build)  # S8: build_slots (MC-1b1) imports it from wiring, so app.build_wiring is no longer called
     monkeypatch.setattr(AsyncGuard, "aclose", aclose)
     monkeypatch.setattr(Registry, "serve_stdio", staticmethod(client_gone))
     with caplog.at_level(logging.ERROR):
@@ -94,4 +94,5 @@ async def test_n4_the_exit_hook_runs_before_the_guard_closes_and_a_failing_hook_
     errors = list(raised.value.exceptions) if isinstance(raised.value, BaseExceptionGroup) else [raised.value]
     assert [type(error) for error in errors] == [RuntimeError], errors  # the client's error is what leaves, not the hook's
     assert order[-2:] == ["shutdown_jobs", "aclose"], order  # the guard closes after the hook; aclose also runs earlier in the start path
+    assert order.count("shutdown_jobs") == 1, order  # one slot, one hook run
     assert "folder copy shutdown failed" in caplog.text

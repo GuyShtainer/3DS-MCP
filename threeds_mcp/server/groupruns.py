@@ -95,7 +95,7 @@ class GroupRuns:
                 return refused(Reason.LATCH_SET, f"{cid} has a latched record ({text}); nothing was opened")
             watch = getattr(slot.wiring, "release", None)
             if watch is not None and watch.away():
-                got = await watch.judge()  # a return settles the record; a console still away refuses; a late one is UNKNOWN
+                got = await watch.judge(self._latcher(cid))  # S1: latch this id now; a return settles the record; a console still away refuses; a late one is UNKNOWN
                 if got is not None:
                     return got if got.cls is ResultClass.UNKNOWN else refused(Reason.RELEASED, f"{cid} is away on a release; nothing was opened")
             pinned = slot.gate.pin()
