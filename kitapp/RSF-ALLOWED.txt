@@ -1,6 +1,6 @@
 # Everything the kit app's app.rsf may ask for (KIT-PLAN IP-e 4, K10-2a). One line per item: kind, value, then " | " and the op that needs it.
 # tests/test_kitapp_rsf.py fails on any capability of app.rsf that has no line here, on a line with no reason, and on the refused names
-# (cfg:s, cfg:i, cfg:nor, fs:LDR, ps:ps, am:net, am:sys, ptm:*, pxi:*, the NAND, Core, Debug and system-settings file-system bits) whatever
+# (cfg:s, cfg:i, cfg:nor, fs:LDR, the PS crypto service, am:net, am:sys, ptm:*, pxi:*, the NAND, Core, Debug and system-settings file-system bits) whatever
 # this file says. Kinds: service, fsbit, svc (Name:id), iomap, memmap (an address range), cap (an exheader flag the test app turned on).
 # An item added here is a change to what the kit app can reach: it needs the security review (K10-0).
 
@@ -10,7 +10,7 @@ service gsp::Gpu | gfxInit: the result screen
 service hid:USER | hidInit: the buttons that end the app
 service APT:U | aptInit and aptMainLoop: HOME and exit
 service cfg:u | the console tag (IP-e 1) by srvGetServiceHandle, never cfguInit; no cfg:s or cfg:i
-service am:u | two commands only, by srvGetServiceHandle, never amInit (S4): 0x000600C0 GetTitleExtDataId and 0x00030084 GetTitleInfo (the owned check's read; K10-2b confirms it from am.c)
+service am:u | two commands only, by srvGetServiceHandle, never through libctru's AM init helper (S4): 0x000600C0 GetTitleExtDataId and 0x00030084 GetTitleInfo (the owned check's read; K10-2b confirms it from am.c)
 service plg:ldr | plugin_next and status: commands 1 and 2 and 4 with persistent=0; never 3 (compiled-in never rule)
 service hb:ldr | hbldr_target: sets the homebrew loader's target, nothing else
 

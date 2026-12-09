@@ -43,9 +43,8 @@
 #define KITSAVE_CHUNK 1024u        /* bytes per read and write */
 #define KITSAVE_TAG_MIN 8u
 #define KITSAVE_TAG_MAX 64u
-/* the two FS results that mean "this title has no such archive" (S2, N4; the table K10-1b also holds) */
-#define KITSAVE_FS_NOT_FOUND_A 0xC8804478u
-#define KITSAVE_FS_NOT_FOUND_B 0xC92044FAu
+/* the two FS results that mean "this title has no such archive" (S2, N4) live in ONE table, K10-1b's
+ * kitrules_open_result (kitrules.h); K10-INT removed this part's own copy of the two codes. */
 
 typedef enum { KS_KIND_SAVE = 0, KS_KIND_EXT = 1 } kitsave_kind;
 

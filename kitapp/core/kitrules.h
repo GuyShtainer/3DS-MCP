@@ -147,6 +147,8 @@ KITRULES_API kitrules_reason kitrules_archive_ok(uint32_t archive_id, int media_
 
 /* The not-found table (N4, S2): after an archive open. A success (bit 31 clear) is OK; exactly 0xC8804478 and
  * 0xC92044FA are NONE (no such save or extdata); every other code is FAILED (-> archive_open_failed). */
+#define KITRULES_FS_NOT_FOUND_A 0xC8804478u /* the two codes of the table; the only place they are written */
+#define KITRULES_FS_NOT_FOUND_B 0xC92044FAu
 typedef enum { KITOPEN_OK = 0, KITOPEN_NONE, KITOPEN_FAILED } kitopen;
 KITRULES_API kitopen kitrules_open_result(uint32_t fs_code);
 KITRULES_API kitrules_reason kitrules_open_reason(kitopen o); /* FAILED -> KR_ARCHIVE_OPEN_FAILED, else KR_OK */

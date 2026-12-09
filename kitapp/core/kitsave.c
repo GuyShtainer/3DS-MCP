@@ -7,6 +7,7 @@
 
 #include <string.h>
 
+#include "kitrules.h"
 #include "../../rosalina-mcp/src/core/sha256.h"
 
 #define KS_MAGIC "3ds-mcp-kit-" "manifest 1"
@@ -499,7 +500,7 @@ static kitsave_rc copy_out(kitsave *s, const char *title, kitsave_kind kind, con
 	}
 	code = s->arch->open(s->arch->ctx, (int)kind, title, kind == KS_KIND_EXT ? extid : NULL, 0, &h);
 	if (code) {
-		if (code == KITSAVE_FS_NOT_FOUND_A || code == KITSAVE_FS_NOT_FOUND_B) { res->archive_none = 1; return KS_OK; }
+		if (kitrules_open_result(code) == KITOPEN_NONE) { res->archive_none = 1; return KS_OK; }
 		res->fscode = code;
 		return KS_ARCHIVE_OPEN_FAILED;
 	}
@@ -590,7 +591,7 @@ static kitsave_rc restore(kitsave *s, const char *title, kitsave_kind kind, int 
 	/* the fresh copy first (IP-e 3, B2): the way back for whatever happens next */
 	rc = copy_out(s, title, kind, kind == KS_KIND_EXT ? extid : NULL, res);
 	if (rc != KS_OK) return rc;
-	if (res->archive_none) { res->archive_none = 0; res->fscode = KITSAVE_FS_NOT_FOUND_A; return KS_ARCHIVE_OPEN_FAILED; }
+	if (res->archive_none) { res->archive_none = 0; res->fscode = KITRULES_FS_NOT_FOUND_A; return KS_ARCHIVE_OPEN_FAILED; }
 	fresh = res->seq; memcpy(fresh_sha, res->manifest_sha, 65);
 
 	if (kitj_alloc_seq(s->j, &op_seq) != KITJ_OK) return KS_JOURNAL;
@@ -642,7 +643,7 @@ kitsave_rc kitsave_in(kitsave *s, const char *title, kitsave_kind kind, uint32_t
 	if (s->j->full) { res->rc = KS_JOURNAL_FULL; return KS_JOURNAL_FULL; }
 	if (kind == KS_KIND_EXT) {
 		rc = resolve_ext(s, title, extdata, extid, &none);
-		if (rc == KS_OK && none) { res->fscode = KITSAVE_FS_NOT_FOUND_A; rc = KS_ARCHIVE_OPEN_FAILED; }
+		if (rc == KS_OK && none) { res->fscode = KITRULES_FS_NOT_FOUND_A; rc = KS_ARCHIVE_OPEN_FAILED; }
 		if (rc != KS_OK) { res->rc = rc; return rc; }
 	}
 	rc = check_copy(s, title, kind, copy, msha, extid, 1);   /* before anything is opened */

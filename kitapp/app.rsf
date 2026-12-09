@@ -119,7 +119,7 @@ AccessControlInfo:
   #   fs:USER   fsInit                         gsp::Gpu  gfxInit/gspInit (the result screen)
   #   hid:USER  hidInit (buttons)              APT:U     aptInit/aptMainLoop (HOME, exit)
   #   cfg:u     the console tag (never cfguInit: it tries cfg:s and cfg:i first, so srvGetServiceHandle "cfg:u")
-  #   am:u      two commands by srvGetServiceHandle (never amInit: it tries am:net, am:sys)
+  #   am:u      two commands by srvGetServiceHandle (never the AM init helper: it tries am:net, am:sys)
   #   plg:ldr   the plugin loader's commands 1, 2, 4 (never 3, never persistent)   hb:ldr  the homebrew loader's target
   ServiceAccessControl:
    - fs:USER

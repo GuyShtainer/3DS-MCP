@@ -399,7 +399,7 @@ kitrules_reason kitrules_archive_ok(uint32_t archive_id, int media_sd, uint64_t 
 kitopen kitrules_open_result(uint32_t fs_code)
 {
 	if ((fs_code & 0x80000000u) == 0) return KITOPEN_OK;
-	if (fs_code == 0xC8804478u || fs_code == 0xC92044FAu) return KITOPEN_NONE;
+	if (fs_code == KITRULES_FS_NOT_FOUND_A || fs_code == KITRULES_FS_NOT_FOUND_B) return KITOPEN_NONE;
 	return KITOPEN_FAILED;
 }
 
