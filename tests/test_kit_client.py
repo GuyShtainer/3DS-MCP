@@ -516,7 +516,7 @@ def specs(client):
 
 async def test_three_console_tools_declare_every_reason_they_can_return():
     by_name = specs(None)
-    assert set(by_name) == {"n3ds_kit_status", "n3ds_kit_save", "n3ds_kit_locale"}
+    assert set(by_name) == {"n3ds_kit_status", "n3ds_kit_save", "n3ds_kit_locale", "n3ds_plugin_run", "n3ds_mod_run"}
     declared = set().union(*(spec.reasons for spec in by_name.values()))
     assert {Reason.KIT_ABSENT, Reason.KIT_REFUSED, Reason.KIT_NO_RESULT, Reason.JOURNAL_UNSURE, Reason.ARCHIVE_UNSURE,
             Reason.RESTORE_PARTIAL, Reason.RESTORE_REFUSED, Reason.GAME_PATCHING_OFF, Reason.CATCH_LIVE, Reason.BAD_ARGUMENT} <= declared
