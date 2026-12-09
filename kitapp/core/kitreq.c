@@ -275,12 +275,12 @@ const char *kitreq_reason_word(kitreq_reason r)
 		"req_bad_crc", "req_bad_line", "req_unknown_key", "req_repeated_key", "req_unknown_op",
 		"req_missing_key", "req_key_not_allowed", "req_bad_value", "req_id_mismatch",
 	};
-	if ((int)r < 0 || (int)r >= (int)KITREQ__COUNT) return "unknown";
+	if ((unsigned)r >= (unsigned)KITREQ__COUNT) return "unknown";
 	return W[r];
 }
 
 const char *kitreq_op_name(kitreq_op op)
 {
-	if ((int)op < 0 || (int)op >= (int)KITOP__COUNT) return "";
+	if ((unsigned)op >= (unsigned)KITOP__COUNT) return "";
 	return OP_NAMES[op];
 }

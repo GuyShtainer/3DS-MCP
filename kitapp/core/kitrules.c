@@ -446,7 +446,7 @@ static int word_in(const char *w, const char *const *set, size_t n)
 	return 0;
 }
 
-/* Luma's locale.txt words (UNVERIFIED against Luma's source: K10-2b settles them). The parser keeps them lower case. */
+/* Luma's locale.txt words (verified against Luma's patcher.c:468-511 in K10-2b: upper case there; the glue upper-cases these). The parser keeps them lower case. */
 static const char *const k_regions[] = { "jpn", "usa", "eur", "aus", "chn", "kor", "twn" };
 static const char *const k_languages[] = { "jp", "en", "fr", "de", "it", "es", "zh", "ko", "nl", "pt", "ru", "tw" };
 #define N_OF(a) (sizeof (a) / sizeof (a)[0])

@@ -1,0 +1,127 @@
+"""K10-2b: the kit app's built ELF and ``.cia`` (both git-ignored, built on the PC worker and copied to ``kitapp/``).
+
+These tests are red while ``kitapp/*.elf`` or ``kitapp/*.cia`` is absent (the brief's fail-first rule): the kit app's rules are a
+claim about the binary, so no binary means nothing is proven. With the files they check, on the real ELF:
+
+* the C10 scan (``install/scan.py``, R10.2a) finds only am:u and libctru's ptm:sysm string: no other service name of its list, no
+  secure-value header word or symbol, no refused svc, no NAND archive id; and a raw search of the whole file for every refused name, ``cfg:i`` included (the scan does not
+  list it) and ``am:sys`` (the scan lists it);
+* every svc number the ELF's code uses is in ``kitapp/app.rsf`` and the other way round (the RSF lists what the ELF uses, no more);
+* the ``.cia``'s exheader asks for nothing ``kitapp/RSF-ALLOWED.txt`` does not name (2a's check, on the real exheader).
+
+Planted ELFs prove each check can fail (R13), so a scan that passes everything cannot stay green."""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+from tests.fakes.elfgen import ARM_SVC_BACKDOOR, elf
+from tests.test_kitapp_rsf import ALLOWED, RSF, exheader_problems, parse_allowed, parse_rsf
+from threeds_mcp.install import scan
+from threeds_mcp.install.cia import parse_cia
+from threeds_mcp.manifests.elf import SHF_EXECINSTR, SHT_PROGBITS, _read_header, _read_sections  # noqa: PLC2701
+
+ROOT = Path(__file__).resolve().parent.parent
+KITAPP = ROOT / "kitapp"
+# The scan's hits a kit ELF may carry: am:u (planned, two commands, KIT-PLAN IP-e 4) and ptm:sysm (a string of libctru's own resume hook,
+# apt.c -> os.c __ctru_speedup_config; the RSF lists no ptm service, so the call fails closed). Any other name is a failure.
+KIT_SERVICE_HITS = {"am:u", "ptm:sysm"}
+RAW_REFUSED = (b"cfg:s", b"cfg:i", b"cfg:nor", b"am:net", b"am:sys", b"fs:LDR", b"ps:ps", b"pxi:")
+
+
+def built(pattern: str) -> list[Path]:
+    return sorted(KITAPP.glob(pattern))
+
+
+def raw_hits(image: bytes) -> list[str]:
+    """Refused names found anywhere in the file, as whole NUL-delimited strings or as a prefix of one."""
+    return [name.decode() for name in RAW_REFUSED if name in image]
+
+
+def svc_numbers(image: bytes) -> set[int]:
+    """The svc numbers of the ARM ``svc #n`` words (any condition but 1111, n below 0x100) in the executable sections."""
+    shoff, shnum, shstrndx = _read_header(image)
+    _raw, sections = _read_sections(image, shoff, shnum, shstrndx)
+    found: set[int] = set()
+    for sec in sections:
+        if sec.kind != SHT_PROGBITS or not sec.flags & SHF_EXECINSTR:
+            continue
+        body = image[sec.offset : sec.offset + sec.size]
+        for at in range(0, len(body) - 3, 4):
+            (word,) = struct.unpack_from("<I", body, at)
+            if word & 0x0FFFFF00 == 0x0F000000 and word >> 28 != 0xF:
+                found.add(word & 0xFF)
+    return found
+
+
+def rsf_svc_ids() -> set[int]:
+    return set(parse_rsf(RSF.read_text(encoding="utf-8"))["svcs"].values())  # type: ignore[union-attr]
+
+
+def svc_problems(image: bytes, listed: set[int]) -> list[str]:
+    used = svc_numbers(image)
+    return [f"used, not in the RSF: {n}" for n in sorted(used - listed)] + [f"in the RSF, not used: {n}" for n in sorted(listed - used)]
+
+
+# ------------------------------------------------------------------------------------------------------ the built files
+def test_the_kit_elf_is_built() -> None:
+    assert built("*.elf"), "no kitapp/*.elf: build it on the PC worker (kitapp/Makefile) and copy it here"
+
+
+def test_the_kit_cia_is_built() -> None:
+    assert built("*.cia"), "no kitapp/*.cia: build it on the PC worker (make cia) and copy it here"
+
+
+def test_the_kit_elf_has_a_clean_c10_scan() -> None:
+    images = [p.read_bytes() for p in built("*.elf")]
+    assert images, "no kit ELF"
+    for image in images:
+        hits = scan.scan_kit_elf(image)
+        assert scan.refusal(hits) != "c10_secure_value"  # no secure-value header word, symbol or archive id: no yes path closes
+        assert {h.name for h in hits} <= KIT_SERVICE_HITS, hits  # the planned am:u string, libctru's resume hook string, nothing else
+        assert {h.name for h in hits if h.kind == "service"} >= {"am:u"}
+        assert raw_hits(image) == []
+
+
+def test_the_kit_elf_uses_exactly_the_svcs_of_the_rsf() -> None:
+    images = [p.read_bytes() for p in built("*.elf")]
+    assert images, "no kit ELF"
+    for image in images:
+        assert svc_problems(image, rsf_svc_ids()) == []
+
+
+def test_the_kit_cia_exheader_matches_the_allowed_list() -> None:
+    allowed, problems = parse_allowed(ALLOWED.read_text(encoding="utf-8"))
+    assert problems == []
+    cias = built("*.cia")
+    assert cias, "no kit cia"
+    for cia in cias:
+        info = parse_cia(cia.read_bytes())
+        assert exheader_problems(list(info.services), list(info.fs_access), allowed) == [], cia.name
+        rsf_services = set(parse_rsf(RSF.read_text(encoding="utf-8"))["lists"]["ServiceAccessControl"])  # type: ignore[index]
+        assert set(info.services) == rsf_services, cia.name
+
+
+# --------------------------------------------------------------------------------------------- the checks can fail (R13)
+def test_the_scan_fails_a_planted_service_name_secure_word_and_svc() -> None:
+    assert scan.scan_kit_elf(elf()) == []
+    assert [h.name for h in scan.scan_kit_elf(elf(services=("am:net",)))] == ["am:net"]
+    assert [h.name for h in scan.scan_kit_elf(elf(services=("cfg:s",)))] == ["cfg:s"]
+    assert scan.refusal(scan.scan_kit_elf(elf(words=(0x08650140,)))) == "c10_secure_value"
+    assert any(h.kind == "svc" for h in scan.scan_kit_elf(elf(code=ARM_SVC_BACKDOOR)))
+
+
+def test_the_raw_search_fails_the_names_the_scan_does_not_list() -> None:
+    assert raw_hits(elf()) == []
+    for name in ("cfg:i", "am:sys", "cfg:s", "am:net", "pxi:dev", "ps:ps", "fs:LDR", "cfg:nor"):
+        assert raw_hits(elf(services=(name,))), name
+
+
+def test_the_svc_check_fails_a_missing_and_an_extra_number() -> None:
+    code = struct.pack("<II", 0xEF000001, 0xEF00002A)  # svc 1 and svc 0x2A
+    image = elf(code=code)
+    assert svc_numbers(image) == {1, 0x2A}
+    assert svc_problems(image, {1, 0x2A}) == []
+    assert svc_problems(image, {1}) == ["used, not in the RSF: 42"]
+    assert svc_problems(image, {1, 0x2A, 0x65}) == ["in the RSF, not used: 101"]

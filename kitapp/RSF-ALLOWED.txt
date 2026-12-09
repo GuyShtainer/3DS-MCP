@@ -24,7 +24,6 @@ svc ExitProcess:3 | exit
 svc CreateThread:8 | libctru runtime: the main thread helpers
 svc ExitThread:9 | libctru runtime
 svc SleepThread:10 | the frame wait and the retry waits
-svc GetThreadPriority:11 | libctru runtime
 svc ReleaseMutex:20 | libctru runtime: locks
 svc CreateEvent:23 | libctru runtime: apt and gsp events
 svc SignalEvent:24 | libctru runtime
@@ -37,7 +36,6 @@ svc CloseHandle:35 | every handle the ops open, and the process check's svcClose
 svc WaitSynchronization1:36 | libctru runtime
 svc WaitSynchronizationN:37 | libctru runtime
 svc DuplicateHandle:39 | libctru runtime
-svc GetSystemTick:40 | libctru runtime: timeouts only, never a clock write (R6)
 svc GetSystemInfo:42 | status: Luma's game-patching config bit (the lane reads Luma's source before coding)
 svc GetProcessInfo:43 | the not-running check: Luma's title-id info type per process (S5)
 svc ConnectToPort:45 | srvGetServiceHandle: every service above

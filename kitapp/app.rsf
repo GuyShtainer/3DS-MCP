@@ -90,7 +90,6 @@ AccessControlInfo:
     CreateThread: 8
     ExitThread: 9
     SleepThread: 10
-    GetThreadPriority: 11
     ReleaseMutex: 20
     CreateEvent: 23
     SignalEvent: 24
@@ -105,7 +104,6 @@ AccessControlInfo:
     DuplicateHandle: 39
     GetSystemInfo: 42
     GetProcessInfo: 43
-    GetSystemTick: 40
     ConnectToPort: 45
     SendSyncRequest: 50
     OpenProcess: 51
