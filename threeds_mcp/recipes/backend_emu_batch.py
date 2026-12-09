@@ -57,6 +57,7 @@ from threeds_mcp.recipes.backend_emu import (
     run_emulator,
 )
 from threeds_mcp.recipes import emu_seed
+from threeds_mcp.recipes.emu_states import PickedState
 from threeds_mcp.server.results import Reason
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.screens.image import Pixels, encode_png
@@ -396,6 +397,7 @@ class BatchHarness:
     run_wrapper: WrapperRun = subprocess_wrapper
     min_frames: int = 0  # the floor of the timeline (the seeded script's own frames, S5 a)
     ran_host: str = ""  # the ``host`` the last job reported (put in the reply, S1 c)
+    state: PickedState | None = None  # EMU-STATES: boot from this saved state (its parts are copied under ``state.folder``)
 
     @property
     def deadline_s(self) -> int:
@@ -405,9 +407,20 @@ class BatchHarness:
         """The ``lazpy-py --pyjob`` spec: our script and its inputs as content-addressed files (``cas``: name under ``{I}`` to a local
         file), the script's argv with ``{I}`` placeholders, and the folder the script's stdout comes back into."""
         cas = {"emu_batch_boot.py": str(self.boot), "app.3dsx": str(self.app), "timeline.json": str(self.workdir / "timeline.json")}
-        cas.update({f"wd/sys/Azahar/sdmc/{name}": str(path) for name, path in seed_paths.items()})
         argv = ["{I}/emu_batch_boot.py", "--app", "{I}/app.3dsx", "--workdir", "{I}/wd", "--options", "{I}/timeline.json",
                 "--wall", repr(self.wall_s), "--cap", str(timeline.frames), "--boot-timeout", repr(self.boot_timeout_s)]
+        if self.state is None:
+            cas.update({f"wd/sys/Azahar/sdmc/{name}": str(path) for name, path in seed_paths.items()})
+        else:  # F4: a state boot clears the SD folder, so the seed goes in after the load (--sd-seed) and the state's parts go up beside it
+            if self.state.folder is None:
+                raise EmulatorUnavailable("the picked state has no copy of its parts")
+            cas.update({f"st/{rel}": str(self.state.folder / rel) for rel in self.state.files})
+            cas.update({f"seed/{name}": str(path) for name, path in seed_paths.items()})
+            argv += ["--state", "{I}/st/state"]
+            if seed_paths:
+                argv += ["--sd-seed", "{I}/seed"]
+            for rel in self.state.folders:  # S10: a cas input is a file, so the snapshot's empty folders are made by the job
+                argv += ["--mkdir", rel]
         for address, length in timeline.reads:
             argv += ["--read", f"{address:#x}:{length}"]
         return {"id": self.workdir.name, "owner": OWNER, "cas": cas, "argv": argv, "cwd": "{W}", "env": {}, "pull": ["audio.wav"] if timeline.audio else [], "copies": 1,
