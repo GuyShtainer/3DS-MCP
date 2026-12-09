@@ -90,6 +90,7 @@ from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFa
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
+from threeds_mcp.kit.tools import build_kit_tools
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
@@ -405,6 +406,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
+    wiring.specs.extend(build_kit_tools(None))  # K10-3a: kit_absent until K10-3b builds the client
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
