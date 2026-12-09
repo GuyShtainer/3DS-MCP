@@ -4,6 +4,7 @@ revision = 1
 title = "As look, plus a check that must fail (g_frame == 0)"
 app = "testapp"
 title_id = "000400000F3DE700"
+emu_start = "testapp/booted"  # the emulator half starts from this saved state (EMU-STATES); the console ignores it
 # The evidence key is X (main-loop ruling, K7-4): no shot macro, menu path, recovery path or menu
 # combo rule presses it (Y can be part of the Rosalina combo, START is the app's exit chord). See FORMAT.md, "Evidence key".
 

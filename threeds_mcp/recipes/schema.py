@@ -54,9 +54,10 @@ _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
 CONSOLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _DIGEST = re.compile(r"[0-9A-Fa-f]{64}")
+_EMU_START = re.compile(r"[a-z0-9][a-z0-9-]{0,39}/[a-z0-9][a-z0-9-]{0,39}")
 _BUILD_ID = re.compile(r"[0-9A-Za-z._+-]{1,64}")
 _HEADER_KEYS = frozenset({"format", "name", "revision", "title", "app", "title_id", "manifest_digest", "max_run_s", "catch",
-                          "build", "inputs", "step", "finally", "needs", "repeat"})  # fmt: skip
+                          "build", "inputs", "step", "finally", "needs", "repeat", "emu_start"})  # fmt: skip
 # Header keys the format reserves or retired: each answers in its own words instead of "unknown key".
 _RETIRED_HEADER = {
     "console": "the console is chosen at n3ds_recipe_start, not in the recipe",
@@ -162,6 +163,7 @@ class Recipe:
     sha256: str
     catch: bool = False  # the header's catch: the default of every launch step's catch key (PLAN 4.2)
     repeat: RepeatBlock | None = None  # K23: runs after the main list, before the finally
+    emu_start: str | None = None  # EMU-STATES: "<set>/<name>" of the saved emulator state the emulator half starts from (the console ignores it)
 
     @property
     def all_steps(self) -> tuple[Step, ...]:
@@ -267,6 +269,9 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
         raise _bad(f"max_run_s must be {RUN_S_RANGE[0]} to {RUN_S_RANGE[1]}")
     catch = _expect(table, "catch", bool, "recipe", default=False)
     needs = _needs(table.get("needs"))
+    emu_start = _expect(table, "emu_start", str, "recipe")
+    if emu_start is not None and _EMU_START.fullmatch(emu_start) is None:
+        raise _bad("recipe: emu_start is <set>/<name> (lowercase letters, digits and '-')")
 
     inputs = _inputs(table.get("inputs", {}))
     build = _build(table.get("build"), inputs)
@@ -291,7 +296,7 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
     if held:
         raise _bad(held[0])
     return Recipe(version, name, revision, title, app, title_id.upper(), digest.lower() if digest else None,
-                  float(max_run), build, inputs, tuple(main), tuple(final), hashlib.sha256(data).hexdigest(), catch, repeat)  # fmt: skip
+                  float(max_run), build, inputs, tuple(main), tuple(final), hashlib.sha256(data).hexdigest(), catch, repeat, emu_start)  # fmt: skip
 
 
 def _needs(raw: Any) -> frozenset[str]:

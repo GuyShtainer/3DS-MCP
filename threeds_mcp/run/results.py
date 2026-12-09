@@ -62,6 +62,7 @@ class ResultsContext:
     elapsed_s: float | None = None
     log_errors: int | None = None
     extras: Mapping[str, Any] = field(default_factory=dict)
+    emulator_start: Mapping[str, Any] | None = None  # EMU-STATES: how an emulator run began (a saved state, or a walk from boot); written for route "emulator" only
 
 
 class ResultsError(ValueError):
@@ -190,6 +191,8 @@ def build_results(folder: Path, ctx: ResultsContext, verdict: str | None = None)
         "tags": list(ctx.tags), "steps": [dict(s) for s in ctx.steps], "counters": counters_block(ctx),
         "shots": shots_block(folder),
     }  # fmt: skip
+    if ctx.emulator_start is not None and ctx.route == "emulator":
+        doc["emulator_start"] = dict(ctx.emulator_start)
     if verdict is not None:
         doc["verdict"] = verdict
     return doc
