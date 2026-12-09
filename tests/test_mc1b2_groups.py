@@ -187,6 +187,23 @@ async def test_an_unreadable_group_file_refuses_console_calls_on_every_id_and_st
     assert rig.gates["n2"].latch_reason() is None  # repaired: the latch goes with the file
 
 
+async def test_an_unlistable_groups_folder_fails_closed_like_an_unreadable_file(rig):
+    """N-R1 (MC-1 re-check): a groups/ folder that cannot be listed hides every group, so it latches every id."""
+    folder = groupfiles.groups_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "g1.json").write_text("{torn", encoding="utf-8")
+    folder.chmod(0)
+    try:
+        good, bad = groupfiles.list_groups()
+        assert good == [] and bad, bad
+        for cid in ("n1", "n2", "n3"):
+            assert rig.gates[cid].latch_reason() is not None, cid
+    finally:
+        folder.chmod(0o700)
+    (folder / "g1.json").unlink()
+    assert groupfiles.list_groups() == ([], [])
+
+
 async def test_the_derived_latch_needs_no_mirror_a_crash_between_member_writes_leaves_it_whole(rig):
     """S2: the group file is the source. A server killed after the file and before any mirror write still latches the group."""
     groupfiles.write_group(groupfiles.GroupFile("g-test-0001", ("n1", "n2", "n3"), T0, "dead-session"))

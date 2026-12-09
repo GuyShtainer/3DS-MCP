@@ -127,7 +127,14 @@ def list_groups(root: Path | None = None) -> tuple[list[GroupFile], list[str]]:
     """Every readable group file, and the names of the unreadable ones."""
     good: list[GroupFile] = []
     bad: list[str] = []
-    for path in sorted(groups_dir(root).glob("*.json")):
+    folder = groups_dir(root)
+    try:
+        names = sorted(e.name for e in os.scandir(folder) if e.name.endswith(".json"))
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:  # N-R1: an unlistable folder hides every group; fail closed like a torn file
+        return good, [f"{folder.name}/: unreadable ({exc.strerror or exc})"]
+    for path in (folder / n for n in names):
         try:
             good.append(read_group(path))
         except GroupUnreadable as exc:
