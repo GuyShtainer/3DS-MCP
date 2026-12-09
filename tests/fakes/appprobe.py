@@ -573,11 +573,11 @@ class FakeProbeFiles:
         return PutNewResult(path, len(data), "x")
 
 
-    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float, ask: Any = None) -> bool:
         """The ``SdFiles`` twin: a fenced delete of one own ``scr-``. Knobs: ``fail_next["tidy_delete"]`` raises, a
         ``stalls["tidy_delete"]`` longer than the cap is the files layer's DEADLINE (nothing more than the cap passes)."""
         self.tidy_calls.append((path, cap_s))
-        if self.records.probe_entry(path) is None:
+        if self.records.probe_entry(path) is None and (ask is None or self.records.ask_open(path)[0] != ask):
             raise Refused(Reason.PATH_POLICY, f"{path} has no own_probe put line")
         stall = self.stalls.get("tidy_delete", 0.0)
         self.log.append(("tidy_delete", path.rsplit("/", 1)[-1], self.world.t))
@@ -590,6 +590,8 @@ class FakeProbeFiles:
             raise error
         self.sd.names.pop(path.rsplit("/", 1)[-1], None)
         self.records.entries.pop(path, None)
+        if self.records.asks is not None:
+            self.records.asks.removed(path, "run-a")
         return True
 
 
@@ -600,6 +602,15 @@ class FakeProbeRecords:
         self.entries: dict[str, dict[str, str]] = {}
         self.owner: Any = None
         self.fail_asked: Exception | None = None
+        self.asks: Any = None  # a real ``AskLog`` when a test wants the ask log across sessions
+
+    def ask_open(self, path: str) -> Any:
+        from threeds_mcp.files.asklog import rec_fields
+
+        found = rec_fields(path)
+        if self.asks is None or found is None:
+            return None, "there is no ask log"
+        return self.asks.find_open(found)
 
     def probe_asked(self, path: str) -> None:
         """The ``asked`` line of a ``record`` request (SDL-A5); the owner's log shows when it was written."""
@@ -608,6 +619,8 @@ class FakeProbeRecords:
         if self.owner is not None:
             self.owner.log.append(("asked", path.rsplit("/", 1)[-1], self.owner.world.t))
         self.entries[path] = {"path": path, "route": "app"}
+        if self.asks is not None:
+            self.asks.asked(path, "run-a")
 
     def probe_entry(self, path: str) -> dict[str, str] | None:
         return self.entries.get(path)

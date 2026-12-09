@@ -23,8 +23,9 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from threeds_mcp.files.asklog import AskEntry
 from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
-from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, ask_proof_entry, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link import frames
@@ -469,7 +470,7 @@ class LinkProbeFiles:
         raise FilesFailed(f"the stat before the write over the link failed: {settled.code}: {settled.message}", Reason.LINK_ERROR)
 
     # ---- delete_probe_own -----------------------------------------------------------------------------------
-    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float, ask: AskEntry | None = None) -> bool:
         """Delete a ``scr-`` file this run put into its own probe folder (SDL-A2; the stock twin is ``SdFiles.delete_probe_own``).
 
         The same fence as the stock road (exact ``scr-`` name, own ``proc8`` and current ``session``, an ``own_probe put`` line
@@ -487,7 +488,7 @@ class LinkProbeFiles:
         if records is None:
             raise Refused(Reason.PATH_POLICY, "there is no own_probe fence to check this name against")
         await records.refresh()
-        entry = records.probe_entry(canon)
+        entry = records.probe_entry(canon) or ask_proof_entry(records, canon, kind, proc8, session, seq, ask)
         if entry is None or not probe_delete_route_ok(kind, entry["route"]):
             raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put or asked line in this run (or its transcript cannot be trusted)")
         final = _console_path(canon)
@@ -505,7 +506,7 @@ class LinkProbeFiles:
             if entry["route"] == "link":
                 self._skipped_note(canon, "the link is down and the file was put over the link (a .tmp may exist only the link can reach); nothing was sent")
                 return False
-            return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap))
+            return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap, ask=ask))
         try:
             async with self._lock:
                 gone = await anyio.to_thread.run_sync(self._delete_sync, canon, final, tmp, cap)

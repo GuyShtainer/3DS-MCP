@@ -33,6 +33,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.files.asklog import AskEntry, AskLog, rec_fields
 from threeds_mcp.files.paths import PathError, canonical, key
 from threeds_mcp.server.facade import RunFacade
 
@@ -129,6 +130,18 @@ class OwnRecords:
         self.rejected = 0  # own_file records whose path was not canonical
         self.problem = ""  # why the transcript could not be trusted (then nothing is ours)
         self._reread = bool(getattr(reader, "verified", False))  # verify the file on every refresh, not once per run
+        self.asks = AskLog(self._runs_root)  # the ask log across server sessions (SDL-N9), beside the run folders
+
+    def _runs_root(self) -> Path | None:
+        root = getattr(self._run, "runs_root", None)
+        if root is not None:
+            return Path(root)
+        folder = self._current_folder()
+        return Path(folder).parent if folder else None
+
+    def _run_name(self) -> str:
+        folder = self._current_folder()
+        return Path(folder).name if folder else ""
 
     def _current_folder(self) -> str | None:
         info = self._run.current()
@@ -227,6 +240,15 @@ class OwnRecords:
             found = self._probes.get(key(canon))
             return None if found is None else {"path": found[0], "route": found[1]}
 
+    def ask_open(self, canon: str) -> tuple[AskEntry | None, str]:
+        """(entry, "") when the ask log has an OPEN entry for exactly this ``rec-`` path (any server session), else (None, why).
+
+        A damaged log gives (None, why): never an open answer."""
+        found = rec_fields(canon)
+        if found is None:
+            return None, f"{canon} is not a rec- path"
+        return self.asks.find_open(found)
+
     def stems(self) -> set[str]:
         """The screenshot stems this run created and has not deleted."""
         with self._lock:
@@ -262,7 +284,11 @@ class OwnRecords:
 
         Call it before the request is sent. Raises when the line cannot be written."""
         self._write({"event": "own_probe", "action": "asked", "path": canon})
+        if rec_fields(canon) is not None:
+            self.asks.asked(canon, self._run_name())  # SDL-N9: the line that outlives this server session; raises when not written
 
     def probe_removed(self, canon: str) -> None:
         """Record that the probe-folder name ``canon`` is gone, or was never ours (a lost exclusive create)."""
         self._write({"event": "own_probe", "action": "removed", "path": canon})
+        if rec_fields(canon) is not None:
+            self.asks.removed(canon, self._run_name())  # SDL-N9: closes the ask-log entry

@@ -3,6 +3,8 @@ The same cases run on both routes: the link (LinkProbeFiles) and the vFile stand
 
 from __future__ import annotations
 
+import tempfile
+
 import pytest
 
 from tests.fakes.run import FakeRun
@@ -39,6 +41,8 @@ class StockFiles:
         self.puts: list[str] = []
         self.run = FakeRun()
         self.run.start("t")
+        self._root = tempfile.TemporaryDirectory()  # the runs root the ask log lives in (SDL-N9)
+        self.run.runs_root = self._root.name
         self.records = OwnRecords(self.run, run_record_reader(self.run))  # the fence records the link route writes (SDL-A2)
         self.deleted: list[str] = []
 

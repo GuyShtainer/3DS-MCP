@@ -279,3 +279,53 @@ async def test_a_files_layer_with_no_delete_method_is_a_skipped_note_and_deleted
     assert data["deleted"] is False and name in rig.sd.names
     (note,) = notes(rig, "skipped")
     assert "no delete method" in note["error"]
+
+
+# ---- SDL-N9: a recording asked for in an older server session, fetched while the ask log has it open -------------------------------
+from threeds_mcp.files.asklog import AskLog, rec_fields  # noqa: E402
+
+
+async def older(rig: Rig, tmp_path, *, log: bool = True) -> tuple[str, str]:
+    """(path, name) of a recording asked for in a session that has since ended (a new server session now)."""
+    if log:
+        rig.files.records.asks = AskLog(lambda: tmp_path)
+    path, name = await recorded(rig, tmp_path)
+    rig.service.transport.renew_session()
+    assert int(name.split("-")[1], 16) != rig.service.transport.session
+    return path, name
+
+
+async def test_an_older_sessions_asked_rec_is_fetched_and_deleted(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await older(rig, tmp_path)
+    data = await rig.service.record_get("testapp", rig.effect(), path)
+    assert data["deleted"] is True and name not in rig.sd.names and (tmp_path / "probe" / name).read_bytes()
+    assert rig.files.records.asks.find_open(rec_fields(path))[0] is None  # the removed line closed it
+    kind, reason, _ = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert (kind, reason) == ("REFUSED", Reason.PATH_POLICY)  # closed: refused, nothing sent
+
+
+async def test_a_never_asked_older_rec_is_refused_with_nothing_sent(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    await older(rig, tmp_path)
+    steps, tidies = len(rig.files.log), len(rig.files.tidy_calls)
+    never = f"{FOLDER}/rec-{rig.service.transport.session ^ 1:08x}-00000063.bin"
+    kind, reason, exc = await classify(rig, rig.service.record_get("testapp", rig.effect(), never))
+    assert (kind, reason) == ("REFUSED", Reason.PATH_POLICY) and "another server session" in exc.text
+    assert len(rig.files.log) == steps and len(rig.files.tidy_calls) == tidies
+
+
+async def test_a_damaged_ask_log_refuses_the_older_rec(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, name = await older(rig, tmp_path)
+    with open(tmp_path / "probe-asks.jsonl", "ab") as handle:
+        handle.write(b"torn")
+    kind, reason, exc = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert (kind, reason) == ("REFUSED", Reason.PATH_POLICY) and "cannot be trusted" in exc.text and name in rig.sd.names
+
+
+async def test_a_files_layer_without_an_ask_log_refuses_the_older_rec(tmp_path) -> None:  # [F]
+    rig = Rig(minor=2)
+    path, _name = await older(rig, tmp_path, log=False)
+    kind, reason, _ = await classify(rig, rig.service.record_get("testapp", rig.effect(), path))
+    assert (kind, reason) == ("REFUSED", Reason.PATH_POLICY)
