@@ -112,6 +112,13 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.LINK_DROPPED: ("the console restarted and the app is gone; start the run again.", frozenset({F})),
     # K12
     Reason.KIT_ABSENT: ("the kit app is not installed with a reviewed hash; install it (K16 hand setup page).", frozenset({R})),
+    Reason.KIT_REFUSED: ("The kit app refused (its reason is above); n3ds_kit_status shows what it allows.", frozenset({R})),
+    Reason.KIT_NO_RESULT: ("The kit app left no result; read its journal (n3ds_kit_status) before anything else, then clear the latch.", frozenset({U})),
+    Reason.JOURNAL_UNSURE: ("A file under /luma/titles may be ours or yours; look at it (n3ds_kit_status names it), keep or delete it by hand, then clear the latch.", frozenset({U})),
+    Reason.ARCHIVE_UNSURE: ("The save may be half restored; put back the fresh copy named above with n3ds_kit_save(op=\"in\", copy=<n>), then clear the latch.", frozenset({U})),
+    Reason.RESTORE_PARTIAL: ("The extdata is a mix of old and new files; put back the fresh copy named above with n3ds_kit_save(op=\"ext_in\", copy=<n>), then clear the latch.", frozenset({U})),
+    Reason.RESTORE_REFUSED: ("The console refused the restore; keep the current save, or put the fresh copy named above back with n3ds_kit_save(op=\"in\", copy=<n>).", frozenset({F})),
+    Reason.GAME_PATCHING_OFF: ("Turn game patching on in Luma's settings (once, by hand), then ask again.", frozenset({R})),
     Reason.RESET_PART_FAILED: ("the reset part named failed; the others are listed with their results.", frozenset({F})),
     # K21
     Reason.STEREO_SELFCHECK: (

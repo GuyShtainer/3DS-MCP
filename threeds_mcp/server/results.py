@@ -203,6 +203,14 @@ class Reason(str, Enum):
     RECIPE_CONSOLE = "recipe_console"  # REFUSED: a step names another console than the run's pin (MULTI-CONSOLE shares the value)
     # K12: reset to a known state (kit_absent is K10's word too; whichever lane lands first adds it, the other keeps one).
     KIT_ABSENT = "kit_absent"  # REFUSED: the kit app is not installed with a reviewed hash (a reset profile's save part before K10)
+    # K10 (the Mac client, K10-3a): the kit app's answers. Rows in KIT-PLAN section 2.0 (B2, S8, IP-e 3).
+    KIT_REFUSED = "kit_refused"  # REFUSED, or FAILED: the kit app refused or failed; its own reason word is in the text
+    KIT_NO_RESULT = "kit_no_result"  # UNKNOWN (latches): the kit app left no result of ours; it may have changed something
+    JOURNAL_UNSURE = "journal_unsure"  # UNKNOWN (latches): the kit could not prove a file under /luma/titles is ours; it touched nothing
+    ARCHIVE_UNSURE = "archive_unsure"  # UNKNOWN (latches): a save restore or wipe was cut off; the save may be half restored
+    RESTORE_PARTIAL = "restore_partial"  # UNKNOWN (latches): an extdata restore stopped after it began deleting
+    RESTORE_REFUSED = "restore_refused"  # FAILED: the console refused a save restore; the fresh copy holds the save as it was
+    GAME_PATCHING_OFF = "game_patching_off"  # REFUSED: Luma's game patching is off (K11 shares the word; whichever lane lands first adds it)
     RESET_PART_FAILED = "reset_part_failed"  # FAILED: a part of n3ds_reset_to failed; the others are listed with their results
     # K21: stereo depth.
     STEREO_SELFCHECK = "stereo_selfcheck"  # FAILED: the planted shift did not read back
