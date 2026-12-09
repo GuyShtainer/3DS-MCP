@@ -29,6 +29,7 @@ and `loader.py` (find the file). The design is `docs/phase4/PLAN.md` section 4.
 
 `needs` lists the features the recipe uses; this server has `repeat`, any other name is `RECIPE_HIDDEN`. A recipe with
 `[[repeat]]` must say `needs = ["repeat"]`. `console` and `diff` as header keys are `RECIPE_INVALID`.
+`emu_start = "<set>/<name>"` (optional) names the saved emulator state the emulator half of `n3ds_emu_vs_hw` starts from; the console path ignores it.
 
 ## Steps
 

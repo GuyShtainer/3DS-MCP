@@ -4,6 +4,7 @@ revision = 1
 title = "Timed window of 60 A presses, counted in edges.csv"
 app = "testapp"
 title_id = "000400000F3DE700"
+emu_start = "testapp/booted"  # the emulator half starts from this saved state (EMU-STATES); the console ignores it
 
 [build]
 expect = "any"

@@ -1,0 +1,20 @@
+# Saved emulator states of the test app (EMU-STATES). Public: the test app is ours. The states themselves live in the git-ignored
+# states/ folder; each is made from the recipe below (boot this build with this SD seed, run `frames` guest frames with `inputs`, save).
+# frames is under 560 so the seeded script (app frame 600) and the plant are still ahead. No row holds ZL and ZR together (a kit chord)
+# or START and SELECT together (the exit). seed_flag: the kit-script flag file is in the SD at start (the app samples it once).
+
+[[state]]
+name = "booted"
+set = "testapp"
+shows = "the test app running, counters advancing, no seed flag"
+seed_flag = false
+frames = 450
+inputs = []
+
+[[state]]
+name = "booted-seeded"
+set = "testapp"
+shows = "the same, with the kit-script flag in the SD (a script laid on top plays at app frame 600 or on the plant chord)"
+seed_flag = true
+frames = 450
+inputs = []
