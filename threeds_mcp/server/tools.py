@@ -108,6 +108,12 @@ def build_small_tools(
         radio = None if gate.radio is None else await gate.radio.status_section()  # WO-3: a connect-only try, no frame at all; the gate settles the record under the lock
         if radio:
             data["radio"] = radio
+        away = None if gate.release is None else gate.release.away_until()  # L5: a console away on a release; local state, no frame
+        if away is not None:
+            data["away_until"] = away
+        pinned = gate.pin()  # S4, R2-N8: the lock is held by an open group, a release or a wireless-off; "away" is the word for the last two
+        if pinned is not None:
+            data["pinned"] = pinned[1]
         return ToolResult(ResultClass.OK, None, "server status", data, latch)
 
     async def n3ds_now() -> ToolResult:

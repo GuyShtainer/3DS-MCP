@@ -93,6 +93,7 @@ from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools, caught_refusal
+from threeds_mcp.server.releaserecord import build_release_watch
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.routing import RouteTable
@@ -131,12 +132,14 @@ class Wiring:
     effects_left: Callable[[], list[str]] | None = None  # K18: the ledger's local view for n3ds_run_end (it sends nothing)
     console_id: str = ONE_CONSOLE_ID  # the console this wiring serves (a slot's id)
     emu_binding: Any = None  # K13-BIND: the emulator tool's seams; ``assemble_wiring`` binds its recipe services
+    release: Any = None  # L5: this console's release-pending reader (``releaserecord.ReleaseWatch``)
     radio: Any = None  # the "off until" record's reader for the gate and n3ds_status (WO-3); None: none is looked for
 
     def bind_gate(self, gate: Any) -> None:
         """Give the run store its in-flight source (``gate.in_flight``) and the gate its view of the folder-copy job (a running
         job counts as busy, and keeps foreground console tools out)."""
         self._gates[:] = [gate]
+        gate.release = self.release  # L5: a console on a release is REFUSED released before any packet
         gate.radio = self.radio  # WO-3: a console tool meets the record of a Wi-Fi off the Mac asked for
         gate.arm_link = self.arm_link  # M5-1: the link's ARM for check 7 and the first play (None: no host, nothing to send to)
         gate.set_job_probe(lambda: running.job_id if (running := self.jobs.running()) is not None else None)
@@ -300,6 +303,7 @@ def build_wiring(
     routes = RouteTable(_detector(host, console_id), time.monotonic)
     wiring.routes = routes
     wiring.radio = build_radio_gate(routes, lambda: where)
+    wiring.release = build_release_watch(routes, console_id, lambda: where)
     wiring.extras.append(lambda: {"route": routes.describe()})
     # An ELF placed in <state>/elf/ wins over the repo's own build in testapp/ (searched in this order).
     manifests = ManifestRegistry(where, recipes_dir=default_recipes_dir(),
@@ -405,7 +409,7 @@ def build_wiring(
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
         *build_stimuli_tools(console),  # K15
-        *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where,
+        *build_link_tools(routes, catch_client=lambda: console.gdb, radio_directory=lambda: where, release=wiring.release,
                           end_catch=lambda session: end_catch_forced(client, arming, session),
                           end_catch_budget_s=lambda: catch_end_budget_s(console.calibration, link_hooks)),
         *build_stream_specs(stream_hub, routes, record_root=lambda: _record_root(console)),

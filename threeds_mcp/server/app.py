@@ -30,6 +30,7 @@ from threeds_mcp.server.calaccept import is_accepted, not_accepted_reason
 from threeds_mcp.server.deadlines import LOCK_IDLE_RELEASE_S
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import Gate, ServerIdentity
+from threeds_mcp.server.results import Reason
 from threeds_mcp.server.linkwatch import LinkWatch
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.spec import ToolSpec
@@ -135,7 +136,7 @@ async def _idle_releaser(gate: Gate, wiring: Wiring | None = None) -> None:
                 await catch_idle_tick(gate, wiring)
             except Exception:  # noqa: BLE001 - the idle end never stops the releaser
                 LOG.exception("catch idle end failed")
-        if gate.lock.release_if_idle(gate.busy):
+        if gate.pin() is None and gate.lock.release_if_idle(gate.busy):  # S4, R2-N8: a pinned console keeps its lock
             LOG.warning("machine lock released after %.0f min idle", LOCK_IDLE_RELEASE_S / 60)
 
 
@@ -200,7 +201,10 @@ async def _serve_async() -> None:
     registry.check_groups()  # a built tool with no TOOL_GROUP entry stops the start (not inside build_mcp: tests add fakes)
     server = registry.build_mcp()
     ident = gate.identity
-    dispatcher.rebuilding = False  # MC-1b2 puts the group files and the L5 states here
+    for slot in dispatcher.slots.values():  # L5 (B3, R2-S3): a record a killed server left is judged once, before any console tool runs
+        await judge_release_at_start(slot)
+    rebuild_groups(dispatcher.group_runs.session)  # L2, R2-S7: the open groups of a dead server are marked UNPROVEN before any call
+    dispatcher.rebuilding = False
     async with anyio.create_task_group() as tasks:
         for slot in dispatcher.slots.values():
             with using_console(slot.console_id):
@@ -236,3 +240,37 @@ def serve() -> int:
     logging.basicConfig(stream=sys.stderr, level=level, format="3ds-mcp: %(levelname)s %(message)s")
     anyio.run(_serve_async)
     return 0
+
+
+async def judge_release_at_start(slot: Any) -> None:
+    """Judge ``release-pending.json`` of one slot at server start: back (deleted), still away (REFUSED released stays), or UNKNOWN
+    latched ("did not return after the release"). A slot without a watch (a test's) is skipped."""
+    from threeds_mcp.config import using_console  # noqa: PLC0415
+
+    watch = getattr(slot.wiring, "release", None)
+    if watch is None or not watch.away():
+        return
+
+    async def latch(text: str) -> None:
+        await slot.gate.latch_from_task(slot.console_id, Reason.LINK_UNSETTLED, text)
+
+    with using_console(slot.console_id):
+        await watch.judge(latch)
+
+
+def rebuild_groups(session: str) -> list[str]:
+    """Read every group file at start: one another session opened is marked ``unproven`` ("server restarted") and stays open (its pins and
+    derived latch hold from the files); an unreadable one is logged. Returns the gids marked."""
+    from threeds_mcp.server import groupfiles  # noqa: PLC0415
+
+    _, bad = groupfiles.list_groups()
+    for text in bad:
+        LOG.warning("group file unreadable (%s): its members are not known; look at <state>/groups/", text)
+    try:
+        marked = groupfiles.mark_restarted(None, session)
+    except OSError:
+        LOG.exception("could not mark the open groups as restarted")
+        return []
+    for gid in marked:
+        LOG.warning("group %s was open when the last server ended: marked UNPROVEN (server restarted)", gid)
+    return marked

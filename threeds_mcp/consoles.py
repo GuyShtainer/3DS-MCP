@@ -199,6 +199,12 @@ def stray_latches() -> list[StateRecord]:
     return [r for r in scan_state() if r.latched and r.console_id is not None and r.console_id not in enabled]
 
 
-def enable_blocked_by(console_id: str) -> list[StateRecord]:
-    """The latched records that stop ``console_id`` from being enabled until a human clears them."""
-    return [r for r in scan_state() if r.latched and r.console_id == console_id]
+#: Records an enabled console judges itself (the L5 watch and the radio gate delete them when the console is back): they are not a latch
+#: a human clears, so they never block a call on an enabled slot (they still block enabling an id that has no slot).
+JUDGED_RECORDS = ("release-pending.json", "radio-off.json")
+
+
+def enable_blocked_by(console_id: str, *, judged: bool = True) -> list[StateRecord]:
+    """The latched records that stop ``console_id`` from being enabled until a human clears them. ``judged=False`` leaves out the records
+    a running slot judges itself (``JUDGED_RECORDS``): the call-time check of an enabled slot uses that."""
+    return [r for r in scan_state() if r.latched and r.console_id == console_id and (judged or r.name not in JUDGED_RECORDS)]

@@ -508,6 +508,8 @@ class Gate:
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
+        self.group_mirror: Callable[[str, str], None] | None = None  # L2: a latch here is mirrored into the open group's other members
+        self.release: Any = None  # L5 (``releaserecord.ReleaseWatch``): a console away on a release; None: none is looked for
         self.radio: Any = None  # the "off until" record's reader (``radiorecord.RadioGate``); None: no record is looked for
         self.arm_link: ArmService | None = None  # set by the wiring where the link route has ARM (M5-1); None: ARM never sent from here
         self.in_flight = 0  # CONSOLE calls between entering the gate and their transcript line (W2: PASS waits for 0)
@@ -578,7 +580,12 @@ class Gate:
     def latch_reason(self) -> str | None:
         """The reason of any latch (the in-memory one, then the two on-disk records of this console, then the group's derived
         latch), or None. No network; any thread."""
-        return self.memory_latch or self.peek_latch() or self.group_latch_reason()
+        return self.own_latch_reason() or self.group_latch_reason()
+
+    def own_latch_reason(self) -> str | None:
+        """This console's own latch (memory, then the on-disk records), without the group's derived one. The group book reads the OTHER
+        members through this, so two members never ask each other in a circle."""
+        return self.memory_latch or self.peek_latch()
 
     def group_latch_reason(self) -> str | None:
         """The derived latch of an open group this console is in (L2): another member latched or away past due. None outside a group
@@ -902,6 +909,13 @@ class Gate:
                                 await self._ensure_latched(session, self.radio.latch_text)
                                 self.radio.end_record()  # the record ends only after the latch is down (N-2)
                             return self._finish(gone, session)
+                    if self.release is not None:  # L5: before any packet, a console on a release is REFUSED released (or UNKNOWN, latched)
+                        gone = await self.release.gate_check()
+                        if gone is not None:
+                            if gone.cls is ResultClass.UNKNOWN:
+                                await self._ensure_latched(session, gone.latch or gone.text)
+                                self.release.end_record()  # the record ends only after the latch is down
+                            return self._finish(gone, session)
                     if spec.needs_gdb:
                         await self.check_gdb(session)
                 session.call.body_started = True
@@ -1119,6 +1133,20 @@ class Gate:
             if not done:
                 self._write_pending(None, reason)
         self._note_run_latch(reason)
+        self._mirror(reason)
+
+    def _mirror(self, reason: str) -> None:
+        if self.group_mirror is not None:
+            try:
+                self.group_mirror(self._console_id, reason)
+            except Exception:  # noqa: BLE001 - a mirror is a convenience; the derived latch holds without it
+                LOG.exception("group latch mirror failed")
+
+    def pin(self) -> tuple[str, str] | None:
+        """Why this console's lock is pinned (an open group, a release record, a wireless-off in force), or None (S4, R2-N8)."""
+        from threeds_mcp.server.groupfiles import pin_of  # noqa: PLC0415 - groupfiles imports the latch files this module also uses
+
+        return pin_of(self._console_id, self.directory)
 
     def _write_pending(self, session: GateSession | None, reason: str) -> None:
         """Write latch-pending; if that fails the gate keeps the latch in memory (until restart)."""
@@ -1155,6 +1183,7 @@ class Gate:
             if not done:
                 self._write_pending(session, reason)
         self._note_run_latch(reason)
+        self._mirror(reason)
         session.latched = True
         session.latch_seen = reason
 
@@ -1223,6 +1252,9 @@ class Gate:
         """``n3ds_release``: free the machine lock when idle. The latch is untouched."""
         if self.busy:
             return self._finish(refused(Reason.BUSY, "a console tool is running"))
+        pinned = self.pin()
+        if pinned is not None:  # the lock stays until the group's run_end or the console's return
+            return self._finish(refused(Reason.GROUP_OPEN if pinned[0] == "group_open" else Reason.RELEASED, pinned[1]))
         if not self._lock.release():
             return ok("the lock was not held")
         return ok("machine lock released")

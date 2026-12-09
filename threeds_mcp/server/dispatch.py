@@ -23,6 +23,8 @@ import anyio
 
 from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
+from threeds_mcp.server.groupfiles import GroupBook
+from threeds_mcp.server.groupruns import GroupRuns
 from threeds_mcp.server.gate import FenceToken, Gate
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
@@ -92,6 +94,11 @@ class Dispatcher:
         self._neutral_for = neutral_for
         self.rebuilding = False  # the group and L5 rebuild at start (MC-1b2): stop and neutral never wait for it (R2-N3)
         self.multi = len(self.configured) >= 2  # R2-B1 and the ``console`` tag on replies
+        self.group_runs = GroupRuns(self)  # MULTI-CONSOLE 3.1: the group form of run_start and run_end
+        self.group_book = GroupBook(self.slots)  # L2: each slot's derived group latch
+        for slot in self.slots.values():
+            slot.gate.group_latch = self.group_book.latch_for
+            slot.gate.group_mirror = self.group_book.mirror
         for slot in self.slots.values():
             slot.gate.token_only = True
             slot.gate.require_link_proof = self.multi
@@ -149,6 +156,15 @@ class Dispatcher:
             if isinstance(checked, ToolResult):
                 return checked
             token = checked
+        if spec.name == "n3ds_run_start" and kwargs.get("consoles") is not None:  # R2-N11: a group, checked and opened here
+            if console is not None:
+                return refused(Reason.BAD_ARGUMENT, "name consoles or console, not both")
+            return await self.group_runs.start(str(kwargs.get("label", "run")), kwargs.get("consoles"))
+        if spec.name == "n3ds_run_end":
+            if self.group_runs.wants_group_end(kwargs, console):
+                return await self.group_runs.end(spec, kwargs, tool_use_id, token)
+            if (held := self.group_runs.member_refusal(console)) is not None:
+                return held
         plan = self.plan(spec, console)
         if plan.refusal is not None:
             return plan.refusal
@@ -166,7 +182,7 @@ class Dispatcher:
                       token: FenceToken | None) -> ToolResult:  # fmt: skip
         """Run ``spec`` on ``slot`` inside its console context. A stray latch on this id blocks a CONSOLE call until a human clears it."""
         if spec.kind is Kind.CONSOLE and slot.console_id != ONE_CONSOLE_ID and slot.gate.latch_reason() is None:
-            blocked = consoles.enable_blocked_by(slot.console_id)
+            blocked = consoles.enable_blocked_by(slot.console_id, judged=False)
             if blocked:
                 text = "; ".join(f"{r.name}: {r.reason}" for r in blocked)
                 return self._tag(slot, refused(Reason.LATCH_SET, f"{slot.console_id} has a latched record ({text}); clear it with c in the guard window"))
