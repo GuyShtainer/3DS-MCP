@@ -184,16 +184,16 @@ def states_root(environ: Mapping[str, str], project: Path) -> Path | None:
     ``None`` when there is none, or when it would be the private ``state_dir()`` or under it (N2, N6)."""
     named = environ.get(STATES_ENV)
     if named:
-        found = Path(named)
+        folder = Path(named)
     else:
         top = common_root(project)
-        found = top / "states" if top is not None else None
-    if found is None or not found.is_dir():
+        folder = top / "states" if top is not None else None
+    if folder is None or not folder.is_dir():
         return None
-    private, here = state_dir().resolve(), found.resolve()
+    private, here = state_dir().resolve(), folder.resolve()
     if here == private or private in here.parents:
         return None
-    return found
+    return folder
 
 
 # ---------------------------------------------------------------- the folder layout
