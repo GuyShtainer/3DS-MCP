@@ -47,9 +47,10 @@ $(BUILD)/test_kitreq: test_kitreq.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_kitreq.c $(CORE_SRC)
 
 # K10-1c: the journal and file undo (SHA-256 is the fork's own file, included from its path)
-JOURNAL_SRC := kitjournal.c $(FORK)/sha256.c
-$(BUILD)/test_kitjournal: test_kitjournal.c $(JOURNAL_SRC) kitjournal.h $(CORE_SRC) $(CORE_HDR) $(FORK)/sha256.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ test_kitjournal.c $(JOURNAL_SRC) kitreq.c $(FORK)/crc32.c
+CORE_SRC += kitjournal.c $(FORK)/sha256.c
+CORE_HDR += kitjournal.h $(FORK)/sha256.h
+$(BUILD)/test_kitjournal: test_kitjournal.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_kitjournal.c $(CORE_SRC)
 
 $(LIB): $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(PIC) -DKITCORE_BUILD_SHARED -shared -o $@ $(CORE_SRC)

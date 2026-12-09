@@ -503,6 +503,7 @@ static void matrix(scenario sc, int pre_exists, const char *name)
 		revive();
 		rc = start(KITJ_START_WRITE, "r2", &rep);
 		CHECKF(rc == KITJ_OK, "%s pre=%d k=%ld mode=%d: the fresh start is %s", name, pre_exists, k, modes[mi], kitj_rc_word(rc));
+		if (rc != KITJ_OK) { const char *jj = get(&G, KITJ_JOURNAL, NULL); printf("--- journal:\n%s\n---\n", jj ? jj : "(none)"); }
 		CHECKF(rep.unsure_new == 0, "%s pre=%d k=%ld mode=%d: no journal_unsure", name, pre_exists, k, modes[mi]);
 		if (pre_exists) CHECKF(is_str(&G, TF, "USER-OWN-BYTES"), "%s k=%ld mode=%d: the user's file is byte-equal (got %s)", name, k, modes[mi], get(&G, TF, NULL) ? get(&G, TF, NULL) : "absent");
 		else CHECKF(!has(&G, TF), "%s k=%ld mode=%d: T is gone", name, k, modes[mi]);
@@ -543,7 +544,6 @@ static void test_two_basenames_killed(void)
 		CHECKF(is_str(&G, a, "OLD-A") && is_str(&G, b, "OLD-B"), "k=%ld: both files as before", k);
 	}
 	CHECK(k > 5, "the two-basename run covered its kill points");
-	CHECK(has(&G, "/luma/kit/undo/1") || 1, "each seq has its own backup folder");
 }
 
 static void test_undo_rules(void)
@@ -601,19 +601,25 @@ static void test_undo_rules(void)
 	hex_of("x", h);
 	{
 		static const char *names[] = { "/boot.firm", "/luma/config.ini", "/luma/mcp/owned.txt" };
-		int i;
-		for (i = 0; i < 3; i++) {
+		int i, v;
+		char hp[65];
+		hex_of("PRECIOUS", hp);
+		/* the planted new= is the file's own hash, and the seq folder exists: only the path hook stands in the way */
+		for (i = 0; i < 3; i++) for (v = 0; v < 2; v++) {
 			char line[400];
-			setup(); dir(&G, "/luma/kit"); dir(&G, "/luma/mcp");
+			setup(); dir(&G, "/luma/kit"); dir(&G, "/luma/mcp"); dir(&G, "/luma/kit/undo"); dir(&G, "/luma/kit/undo/1");
 			put(&G, names[i], "PRECIOUS");
 			p = planted();
-			snprintf(line, sizeof line, "begin 1 locale %s pre=absent new=sha256:%s run=r1", names[i], h); jl(p, line);
+			if (v == 0) snprintf(line, sizeof line, "begin 1 locale %s pre=absent new=sha256:%s run=r1", names[i], hp);
+			else snprintf(line, sizeof line, "begin 1 locale %s pre=sha256:%s new=sha256:%s run=r1", names[i], h, hp);
+			jl(p, line);
+			if (v == 1) { snprintf(line, sizeof line, "saved 1 sha256:%s", h); jl(p, line); put(&G, "/luma/kit/undo/1/backup", "x"); }
 			put(&G, KITJ_JOURNAL, p);
-			CHECKF(start(KITJ_START_WRITE, "r2", &rep) == KITJ_OK && rep.unsure_new == 1, "%s: planted line gives journal_unsure", names[i]);
-			CHECKF(is_str(&G, names[i], "PRECIOUS"), "%s byte-equal", names[i]);
-			snprintf(line, sizeof line, "begin 1 locale %s pre=sha256:%s new=sha256:%s run=r1", names[i], h, h); (void)line;
+			CHECKF(start(KITJ_START_WRITE, "r2", &rep) == KITJ_OK && rep.unsure_new == 1, "%s v%d: planted line gives journal_unsure", names[i], v);
+			CHECKF(is_str(&G, names[i], "PRECIOUS"), "%s v%d byte-equal", names[i], v);
 		}
-		/* a listed title's romfs file with pre=absent and the user's own hash on the card */
+		/* a listed title's romfs file with pre=absent and the user's own hash on the card; the hook allows the path,
+		 * and there is no undo/1 folder, so the kit's own step 2 never ran for it */
 		setup(); dir(&G, "/luma/kit"); dir(&G, "/luma/titles/0004000000ABCDEF/romfs");
 		put(&G, "/luma/titles/0004000000ABCDEF/romfs/own.bin", "USERS-OWN");
 		p = planted();
@@ -740,13 +746,13 @@ static void test_rotation(void)
 	{
 		int i, d; char line[700]; char *p = planted(); char path[260]; char hh[65]; char folder[300];
 		hex_of("x", hh);
-		memset(path, 'a', 200); path[200] = 0;
-		for (i = 1; i <= 140; i++) {
+		memset(path, 'a', 225); path[225] = 0;
+		for (i = 1; i <= 168; i++) {
 			snprintf(line, sizeof line, "begin %d other /luma/titles/%s/%d.bin pre=absent new=sha256:%s run=r1", i, path, i, hh);
 			jl(p, line);
 			for (d = 0; d < 3; d++) { snprintf(line, sizeof line, "mkdir %d /luma/titles/%s/d%d_%d", i, path, i, d); jl(p, line); }
 			snprintf(line, sizeof line, "end %d OK", i); jl(p, line);
-			snprintf(line, sizeof line, "abegin %d save_in 0004000000ABCDEF save fresh=%d pre=manifest:%s %s", 1000 + i, i, hh, path); jl(p, line);
+			snprintf(line, sizeof line, "abegin %d save_in 0004000000ABCDEF save fresh=%d pre=manifest:%s %s%s", 1000 + i, i, hh, path, path + 40); jl(p, line);
 		}
 		(void)folder;
 		put(&G, KITJ_JOURNAL, p);
