@@ -145,7 +145,7 @@ def test_mkdir_makes_its_folders_under_the_state_sd_and_the_sd_itself_always(rig
     assert Path(str(other) + ".sd").is_dir()  # an empty snapshot still has its folder (F4)
 
 
-@pytest.mark.parametrize("bad", ["../x", "/abs", "a/../b", ""])
+@pytest.mark.parametrize("bad", ["../x", "/abs", "a/../b", "", "C:x", "a:b", "-x", "--state"])
 def test_a_bad_mkdir_is_a_bad_argument(rig, capsys, bad):
     code, _ = rig.run(["--state", str(rig.tmp / "state"), "--mkdir", bad], capsys)
     assert code == 2 and not rig.calls

@@ -307,6 +307,8 @@ def _start_text(start: Mapping[str, Any] | None) -> str:
     """The reply's words on how the emulator began (empty when the recipe named no start state): a state's boot is not proof of the boot."""
     if not start:
         return ""
+    if start.get("from") == "state" and start.get("state_failed"):  # the state was refused and no walk followed
+        return f"; emulator state {start.get('name')} failed, no run: {start['state_failed']}"
     if start.get("from") == "state":
         return f"; emulator started from state {start.get('name')} (made {start.get('made')}), its boot not run"
     failed = f"; the state failed: {start['state_failed']}" if start.get("state_failed") else ""
@@ -393,7 +395,7 @@ def build_emu_tools(
             hardware = await seams.hardware(session, recipe, both)
             if hardware.cls is not ResultClass.OK:
                 return hardware  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
-            return await _emulator_half(planned, hardware, host, recipe, args, used, audio, getattr(session, "time_left_s", None))
+            return await _emulator_half(planned, hardware, host, recipe, args, used, audio, session.time_left_s if session is not None else None)
         finally:
             with anyio.CancelScope(shield=True):
                 for left in used:  # the instance was never launched by the recipe, or the console half did not end OK

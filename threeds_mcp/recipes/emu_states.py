@@ -4,7 +4,7 @@ A state is one folder ``states/<set>/<name>-<app12>/`` holding libazahar-py's th
 ``state.meta``), the two shots taken right after the save and ``row.json``, written last. Its recipe is kept in the tracked
 ``recipes/testapp/states.toml``. ``pick`` decides, before a job, whether a recipe starts from a state or walks from boot; it
 never raises for a state that is merely missing or stale (that is a walk, with the reason in ``why``), only for a caller's bad
-argument. Nothing here runs an emulator, a subprocess or a PC job, and nothing here deletes anything under ``states/`` except
+argument or a recipe bug (a name that is not in ``states.toml``, or a ``states.toml`` that cannot be read). Nothing here runs an emulator, a subprocess or a PC job, and nothing here deletes anything under ``states/`` except
 the replaced folder's own ``.old-<pid>`` copy (part of the swap).
 
 Plan: ``docs/rosalina-mcp/EMU-STATES-PLAN.md`` sections 1, 2 and 5 (Part A).
@@ -161,7 +161,7 @@ def recipe_sha(row: StateRow) -> str:
 
 
 # ---------------------------------------------------------------- where the folder lives
-def _common_root(project: Path) -> Path | None:
+def common_root(project: Path) -> Path | None:
     """The main checkout's root, read from ``.git`` (a folder: this is it; a file: a worktree's ``gitdir:`` line). No git subprocess."""
     dot = project / ".git"
     if dot.is_dir():
@@ -186,7 +186,7 @@ def states_root(environ: Mapping[str, str], project: Path) -> Path | None:
     if named:
         found = Path(named)
     else:
-        top = _common_root(project)
+        top = common_root(project)
         found = top / "states" if top is not None else None
     if found is None or not found.is_dir():
         return None
@@ -259,7 +259,7 @@ def read_row(folder: Path) -> dict[str, Any] | None:
     if not (isinstance(row["app_sha256"], str) and _SHA.fullmatch(row["app_sha256"]) and isinstance(row["frame_at_save"], int)):
         return None
     folders = row["folders"]
-    if not isinstance(folders, list) or any(not isinstance(f, str) or f.startswith("/") or ".." in Path(f).parts for f in folders):
+    if not isinstance(folders, list) or any(not isinstance(f, str) or f.startswith(("/", "-")) or ":" in f or ".." in Path(f).parts for f in folders):
         return None
     return row
 
@@ -415,11 +415,11 @@ def pick(recipe_start: str | None, arg: str | None, build: HasSha | None, needs_
         raise StatesError(f"emu_start {recipe_start!r} is <set>/<name>")
     try:
         table = tuple(rows) if rows is not None else load_states(default_states_path())
-    except StatesError as err:
-        return _walk(f"states.toml unreadable ({err})")
+    except StatesError as err:  # S-2: a recipe asked for a state; an unreadable file is a refusal, not a silent walk
+        raise StatesError(f"states.toml unreadable ({err}): the recipe names state {recipe_start}") from err
     row = next((r for r in table if (r.set, r.name) == (set_, name)), None)
     if row is None:
-        return _walk(f"no state {recipe_start} in states.toml")
+        raise StatesError(f"no state {recipe_start} in states.toml: the recipe's emu_start names a state that does not exist")
     if arg == WALK:
         return _walk("walk asked for", row)
     if host == HOST_MAC:

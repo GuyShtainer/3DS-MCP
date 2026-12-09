@@ -490,7 +490,7 @@ class BatchHarness:
 
 
 # ---------------------------------------------------------------------------------------------------- the factory
-def _find_wrapper(environ: Mapping[str, str]) -> Path | None:
+def find_wrapper(environ: Mapping[str, str]) -> Path | None:
     named = environ.get("LAZPY_PY")
     if named:
         return Path(named)
@@ -583,7 +583,7 @@ def batch_factory(
                                 **({"audio": True} if str(args.get("audio", "")).strip() == "1" else {}))
         picked = chosen.state if chosen is not None and chosen.from_state else None
         try:
-            wrap = wrapper or _find_wrapper(env_in)
+            wrap = wrapper or find_wrapper(env_in)
             if wrap is None or not Path(wrap).is_file():
                 raise EmulatorUnavailable("the toolkit's lazpy-py wrapper was not found")
             clean = clean_seed(seed)
@@ -651,6 +651,7 @@ async def run_emulator_batch(
     first = config
     replay: ReplayHarness | None = None
     why = ""
+    unproven_start: dict[str, Any] | None = None  # S11: how the job began, kept for the reply when no run was proven (the launch step never ran)
     if config is not None and rec is not None:
         try:
             try:
@@ -667,7 +668,7 @@ async def run_emulator_batch(
                 config, rec = await record(lambda: walker)
                 if config is None or rec is None:
                     raise EmulatorUnavailable(f"{text}; the walk could not start") from refused
-                config.start_info = {**(config.start_info or {"from": "walk", "why": "state refused", "lead_frames": config.lead_frames}), "state_failed": text}
+                config.start_info = {**(config.start_info or {"from": "walk", "lead_frames": config.lead_frames}), "why": f"state refused: {text}", "state_failed": text}
                 job = await anyio.to_thread.run_sync(config.run_job, rec.timeline(prefetch, config.min_frames))
             timeline = rec.timeline(prefetch, config.min_frames)
             whole = job.stopped_by == "frames" and job.frames == timeline.frames  # B1: the library's own finish value, and every frame
@@ -676,6 +677,8 @@ async def run_emulator_batch(
                                    start_info=config.start_info)
         except (EmulatorUnavailable, HarnessError) as exc:
             why = str(exc)
+            if config.start_info:  # launch REFUSED, run UNPROVEN, tool OK (the review's ruling): the reply still says what the start was
+                unproven_start = {**config.start_info, **({"state_failed": why} if config.start_info.get("from") == "state" else {})}
         except OSError as exc:
             why = f"the job could not be set up: {type(exc).__name__}"
         finally:
@@ -692,6 +695,8 @@ async def run_emulator_batch(
     done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
     if config is not None:
         done = dataclasses.replace(done, host=config.ran_host)
+    if done.start is None and unproven_start is not None:
+        done = dataclasses.replace(done, start=unproven_start)
     if replay is not None and replay.leftover:
         return dataclasses.replace(done, verdict="FAIL", reason=f"internal: the replay made {replay.leftover} fewer call(s) than the recording")
     return done
@@ -699,5 +704,5 @@ async def run_emulator_batch(
 
 __all__ = [
     "BOOT_SCRIPT", "BatchHarness", "JobResult", "PLANT_CHORD", "PLANT_HOLD_FRAMES", "RecordingHarness", "ReplayHarness", "StateRefused", "Timeline",
-    "batch_factory", "lead_of", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
+    "batch_factory", "find_wrapper", "lead_of", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
 ]

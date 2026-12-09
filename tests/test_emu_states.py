@@ -119,6 +119,31 @@ def test_a_state_made_from_an_older_recipe_row_walks(tmp_path):  # EMU-STATES re
     assert pick(tmp_path).from_state  # the row it was made from still loads
 
 
+def test_a_name_not_in_states_toml_is_an_error_not_a_walk(tmp_path):  # EMU-STATES review S-2
+    with pytest.raises(es.StatesError, match="testapp/typo"):
+        pick(tmp_path, recipe_start="testapp/typo")
+
+
+def test_an_unreadable_states_toml_is_an_error_not_a_walk(tmp_path, monkeypatch):  # EMU-STATES review S-2
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[[state\n", encoding="utf-8")
+    monkeypatch.setattr(es, "default_states_path", lambda: bad)
+    with pytest.raises(es.StatesError, match="testapp/booted"):
+        es.pick("testapp/booted", None, Build(), False, "pc", tmp_path)
+
+
+def test_every_tracked_recipe_emu_start_is_in_the_shipped_states_toml():  # EMU-STATES review S-2 guard
+    import tomllib  # noqa: PLC0415
+    shipped = {f"{r.set}/{r.name}" for r in es.load_states(ROOT / "recipes" / "testapp" / "states.toml")}
+    named = {}
+    for path in sorted((ROOT / "recipes").rglob("*.toml")):
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        if isinstance(doc.get("emu_start"), str):
+            named[path.name] = doc["emu_start"]
+    assert named, "no recipe names a start state: the guard looks at nothing"
+    assert all(v in shipped for v in named.values()), named
+
+
 def test_a_bogus_arg_is_an_error(tmp_path):
     with pytest.raises(es.StatesError, match="emu_start"):
         pick(tmp_path, arg="bogus")
@@ -182,9 +207,9 @@ def test_no_states_folder_walks():
     assert not p.from_state and "no states folder" in p.why
 
 
-def test_an_unknown_state_name_walks(tmp_path):
-    p = pick(tmp_path, "testapp/nope")
-    assert not p.from_state and "nope" in p.why
+def test_an_unknown_state_name_is_refused(tmp_path):  # EMU-STATES review S-2 (was: a silent walk)
+    with pytest.raises(es.StatesError, match="nope"):
+        pick(tmp_path, "testapp/nope")
 
 
 def test_a_malformed_name_is_an_error(tmp_path):

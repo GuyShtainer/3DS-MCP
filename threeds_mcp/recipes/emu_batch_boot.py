@@ -81,7 +81,7 @@ def build_inputs(lib, rows):
 def clean_mkdir(rel):
     """``--mkdir`` argument checked: a plain relative POSIX path."""
     parts = rel.split("/")
-    if not rel or rel.startswith("/") or "\\" in rel or "\0" in rel or any(p in ("", ".", "..") for p in parts):
+    if not rel or rel.startswith(("/", "-")) or ":" in rel or "\\" in rel or "\0" in rel or any(p in ("", ".", "..") for p in parts):
         raise ValueError("--mkdir %r is not a plain relative path" % rel)
     return rel
 

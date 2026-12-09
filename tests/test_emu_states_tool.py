@@ -53,7 +53,8 @@ class FakeJobs:
     line; a verify job (has ``--state``) returns one shot pair. ``extra_file`` is listed by the job but never pulled (S10)."""
 
     def __init__(self, k: int = 5, shade: int = 10, core: str = "core-1.2", fp: str = "f" * 16, rc: int = 0, extra_file: str | None = None,
-                 fallback: str | None = None) -> None:
+                 fallback: str | None = None, core_sha: str = "", no_line: bool = False) -> None:
+        self.core_sha, self.no_line = core_sha, no_line
         self.k, self.shade, self.core, self.fp, self.rc, self.extra_file, self.fallback = k, shade, core, fp, rc, extra_file, fallback
         self.specs: list[dict] = []
 
@@ -83,8 +84,8 @@ class FakeJobs:
         else:
             shots = {str(f): {s: base64.b64encode(png(self.shade)).decode() for s in ("top", "bottom")} for f in timeline["shots"]}
             doc = {"stopped_by": "frames", "frames": timeline["frames"], "error": None, "reads": None, "shots": shots}
-        (into / "stdout.txt").write_text("noise\n" + json.dumps(doc) + "\n")
-        return self.rc, json.dumps({"stopped_by": "exit", "rc": 0, "host": PC_HOST, "fp": self.fp}) + "\n", ""
+        (into / "stdout.txt").write_text("noise\n" if self.no_line else "noise\n" + json.dumps(doc) + "\n")
+        return self.rc, json.dumps({"stopped_by": "exit", "rc": 0, "host": PC_HOST, "fp": self.fp, **({"core_sha": self.core_sha} if self.core_sha else {})}) + "\n", ""
 
 
 class Rig:
@@ -245,6 +246,38 @@ def test_a_kill_before_the_swap_leaves_the_old_folder_whole(rig, monkeypatch):
     assert row is not None and es.parts_problem(rig.folder(), row) is None
     code, text = rig.run("check")  # the half-built folder is listed, and is never picked
     assert "partial" in text and ".tmp-" in text
+
+
+def test_a_failed_make_removes_only_its_own_tmp_folder(rig, monkeypatch):  # EMU-STATES review N-4
+    assert rig.run("make", "booted")[0] == 0
+    before = tree(rig.folder())
+    stranger = rig.states / "testapp" / f"booted-{app_sha(rig.tmp / 'app.3dsx')[:12]}.tmp-1"  # another process's half-built folder
+    stranger.mkdir()
+
+    def boom(tmp, row):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(es, "finish_folder", boom)
+    code, text = rig.run("make", "booted")
+    assert code == 1 and "disk full" in text
+    assert sorted(p.name for p in (rig.states / "testapp").glob("*tmp*")) == [stranger.name]  # its own .tmp-<pid> is gone, the other stays
+    assert tree(rig.folder()) == before
+
+
+def test_a_job_with_no_result_line_is_a_failed_make_not_a_crash(rig):  # EMU-STATES review N-10
+    rig.jobs.no_line = True
+    code, text = rig.run("make", "booted")
+    assert code == 1 and "no result" in text and list(rig.states.iterdir()) == []
+
+
+def test_make_stores_the_core_sha_beside_the_fp_when_the_wrapper_reports_it(rig):  # EMU-STATES review N-11
+    rig.jobs.core_sha = "c" * 40
+    assert rig.run("make", "booted")[0] == 0
+    assert (rig.states / "pc-fp.txt").read_text() == "f" * 16 + "\n" + "core_sha=" + "c" * 40 + "\n"
+    assert re.search(r"testapp/booted\b.*fresh", rig.run("check")[1])  # the second line does not disturb the fp compare
+    rig.jobs.core_sha = ""
+    assert rig.run("make", "booted")[0] == 0
+    assert (rig.states / "pc-fp.txt").read_text() == "f" * 16 + "\n"
 
 
 def test_a_remake_replaces_only_its_own_folder(rig):
@@ -445,7 +478,7 @@ def test_the_tool_never_removes_anything_under_states(rig):
     code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
     for word in ("unlink", "rmtree", ".rmdir(", "os.remove"):
         hits = [ln for ln in code if word in ln]
-        assert all("scratch" in ln or "job" in ln for ln in hits), hits
+        assert all("scratch" in ln or "job" in ln or "own-tmp" in ln for ln in hits), hits
 
 
 def test_the_tool_runs_no_subprocess_of_its_own():

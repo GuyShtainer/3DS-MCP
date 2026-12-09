@@ -92,7 +92,7 @@ def _host(env: Env) -> str:
 
 
 def _wrapper(env: Env) -> Path:
-    wrap = env.wrapper or batch._find_wrapper(env.environ)  # noqa: SLF001 - the same lookup the emulator tool uses
+    wrap = env.wrapper or batch.find_wrapper(env.environ)  # the same lookup the emulator tool uses
     if wrap is None or not Path(wrap).is_file():
         raise ToolError("the toolkit's lazpy-py wrapper was not found")
     return Path(wrap)
@@ -108,7 +108,7 @@ def _rows(env: Env) -> tuple[es.StateRow, ...]:
 def _root_for_make(env: Env) -> Path:
     """The states folder, made when it does not exist yet (the main checkout's ``states/``, or ``$MCP_EMU_STATES``)."""
     named = env.environ.get(es.STATES_ENV)
-    top = None if named else es._common_root(env.project)  # noqa: SLF001
+    top = None if named else es.common_root(env.project)
     want = Path(named) if named else (top / "states" if top is not None else None)
     if want is None:
         raise ToolError("no states folder: this checkout has no .git to find the main checkout from; set MCP_EMU_STATES")
@@ -146,7 +146,7 @@ def _older_builds(root: Path, current12: str) -> list[tuple[Path, dict[str, Any]
 
 def _pc_fp(root: Path) -> str:
     try:
-        return (root / PC_FP_FILE).read_text(encoding="utf-8").strip()
+        return (root / PC_FP_FILE).read_text(encoding="utf-8").strip().partition("\n")[0]
     except OSError:
         return ""
 
@@ -241,8 +241,13 @@ def _run_make_job(env: Env, build: EmuBuild, row: es.StateRow, scratch: Path) ->
         raise EmulatorUnavailable(f"the job's output did not come back: {type(exc).__name__}") from exc
     script_rc = res.get("rc")
     job = batch.parse_job(text, script_rc if isinstance(script_rc, int) and not isinstance(script_rc, bool) else -1, (), str(res.get("host") or ""))
-    line = next(ln for ln in reversed(text.splitlines()) if ln.lstrip().startswith("{"))
-    doc = json.loads(line)
+    line = next((ln for ln in reversed(text.splitlines()) if ln.lstrip().startswith("{")), None)
+    if line is None:
+        raise ToolError("the job printed no result line")
+    try:
+        doc = json.loads(line)
+    except ValueError as exc:
+        raise ToolError("the job's last result line is not JSON") from exc
     if job.stopped_by != "frames" or job.frames != row.frames:
         raise ToolError(f"the job ran {job.frames} of {row.frames} frames (stopped by {job.stopped_by or 'nothing'}): not saved")
     return doc, res
@@ -295,25 +300,31 @@ def make_one(env: Env, build: EmuBuild, row: es.StateRow, root: Path) -> str:
         core = str(doc.get("core_version") or "unknown")
         made = env.now().strftime(MADE_FORMAT)
         tmp = es.begin_folder(root, row.set, row.name, build.sha[:12])
-        for rel in files:
-            (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(out / rel, tmp / rel)
-        for rel in dirs:
-            (tmp / rel).mkdir(parents=True, exist_ok=True)
-        folders = sorted(d[len("state.sd/"):] for d in dirs if d.startswith("state.sd/"))
-        new = es.new_row(tmp, app_sha=build.sha, n=row.frames, k=k, core=core, fp=fp, seed_flag=row.seed_flag, recipe_sha=es.recipe_sha(row), made=made,
-                         folders=folders)
-        final = es.finish_folder(tmp, new)
+        try:
+            for rel in files:
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(out / rel, tmp / rel)
+            for rel in dirs:
+                (tmp / rel).mkdir(parents=True, exist_ok=True)
+            folders = sorted(d[len("state.sd/"):] for d in dirs if d.startswith("state.sd/"))
+            new = es.new_row(tmp, app_sha=build.sha, n=row.frames, k=k, core=core, fp=fp, seed_flag=row.seed_flag, recipe_sha=es.recipe_sha(row), made=made,
+                             folders=folders)
+            final = es.finish_folder(tmp, new)
+        except Exception:  # a kill (KeyboardInterrupt, SIGKILL) leaves it for ``check`` to list as partial
+            if tmp.exists():  # only the folder this make began (``.tmp-<pid>``); once swapped in it is gone, and the good state is never touched
+                shutil.rmtree(tmp, ignore_errors=True)  # own-tmp: the folder this make began
+            raise
         _write_map(root, row, build, new, final)
-        _write_pc_fp(root, fp)
+        _write_pc_fp(root, fp, str(res.get("core_sha") or ""))
         return f"made {row.set}/{row.name}-{build.sha[:12]}: N {row.frames} + k {k} = {row.frames + k}, state {new['parts']['state'][:12]}"
     finally:
         shutil.rmtree(scratch, ignore_errors=True)  # the job's own scratch folder, outside states/
 
 
-def _write_pc_fp(root: Path, fp: str) -> None:
+def _write_pc_fp(root: Path, fp: str, core_sha: str = "") -> None:
+    """``pc-fp.txt``: line 1 the wrapper's ``fp``, and ``core_sha=<sha>`` as line 2 when the wrapper reported it (review N-11)."""
     tmp = root / f"{PC_FP_FILE}.tmp"
-    tmp.write_text(fp + "\n", encoding="utf-8")
+    tmp.write_text(fp + "\n" + (f"core_sha={core_sha}\n" if core_sha else ""), encoding="utf-8")
     tmp.replace(root / PC_FP_FILE)
 
 

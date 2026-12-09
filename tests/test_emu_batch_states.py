@@ -251,6 +251,7 @@ async def test_exit_4_gives_exactly_one_walk_with_the_lead_and_state_failed(tmp_
     assert wrapper.timelines[1]["inputs"][:2] == LEAD_INPUTS  # the walk starts with the state's own recipe
     assert run.start["from"] == "walk" and run.start["lead_frames"] == 460 and "another app" in run.start["state_failed"]
     assert run.records[0].cls.name == "OK" and run.verdict in ("PASS", "UNPROVEN")
+    assert run.start["why"] == f"state refused: {run.start['state_failed']}"  # EMU-STATES review N-3
     doc = read_results(tmp_path / "run")
     assert doc["emulator_start"]["state_failed"] == run.start["state_failed"]
 
@@ -265,6 +266,7 @@ async def test_exit_4_with_too_little_time_is_refused_and_no_second_job(tmp_path
     first = run.records[0]
     assert first.cls.name == "REFUSED" and first.reason is not None and first.reason.name == "EMULATOR_UNAVAILABLE"
     assert "core version" in first.text and "no time left for a walk" in first.text and run.verdict == "UNPROVEN"
+    assert run.start["from"] == "state" and "no time left for a walk" in run.start["state_failed"]  # S11: the reply still says the start
     # the same state failure with exactly enough time walks
     wrapper2 = StateWrapper(refuse="core version")
     factory2 = make_factory(tmp_path / "b", wrapper2, root=states_root(tmp_path / "b"))
@@ -280,6 +282,7 @@ async def test_exit_3_gives_no_second_job_whatever_its_text_says(tmp_path, text)
     cfg = factory("pc", "mini", {})
     run = await run_emulator_batch(plan_of(), tmp_path / "run", lambda: cfg, run_id="emu-b", time_left=lambda: 1e6, retry=retry_of(factory))
     assert len(wrapper.calls) == 1 and run.records[0].cls.name == "REFUSED"
+    assert run.start["from"] == "state" and text.split(": ", 1)[-1][:10] in run.start["state_failed"]  # S11 on the exit-3 path too
 
 
 async def test_a_walk_without_a_state_never_retries(tmp_path):
@@ -345,6 +348,20 @@ async def test_the_tool_walks_once_after_exit_4_and_says_so(tmp_path):
     assert res.cls is ResultClass.OK and len(wrapper.calls) == 2, res.text
     assert res.data["emulator_start"]["from"] == "walk" and "core version" in res.data["emulator_start"]["state_failed"]
     assert "emulator walked from boot" in res.text and "core version" in res.text
+
+
+async def test_the_tool_reads_the_time_left_from_its_session(tmp_path):  # EMU-STATES review N-1
+    wrapper = StateWrapper(refuse="core version")
+    fn, _runs = tool_for(tmp_path, wrapper, states_root(tmp_path))
+    res = await fn(SimpleNamespace(time_left_s=lambda: 1.0), "mini")
+    assert len(wrapper.calls) == 1, "a session with no time left must not get a walk"  # a renamed attribute would give no bound and a second job
+    assert res.cls is ResultClass.OK and "no time left for a walk" in res.text and "core version" in res.text
+    assert res.data["emulator_start"]["from"] == "state" and "core version" in res.data["emulator_start"]["state_failed"]
+    wrapper2 = StateWrapper(refuse="core version")
+    (tmp_path / "b").mkdir()
+    fn2, _ = tool_for(tmp_path / "b", wrapper2, states_root(tmp_path / "b"))
+    await fn2(SimpleNamespace(time_left_s=lambda: 1e6), "mini")
+    assert len(wrapper2.calls) == 2
 
 
 async def test_a_recipe_without_emu_start_has_no_start_in_reply_or_results(tmp_path):
