@@ -277,6 +277,28 @@ static int hash_field(const char *tok, const char *prefix, int absent_ok, int *a
 
 /* applies one valid-crc line; KITJ_OK, or KITJ_DAMAGED for a line the format does not know or that contradicts the
  * lines before it, or KITJ_TOO_BIG */
+/* the fields of an abegin line; every one in shape gives aok, otherwise the record keeps only its seq and open state */
+static int parse_dec0(const char *s, uint32_t *out)
+{
+	if (strcmp(s, "0") == 0) { *out = 0; return 1; }
+	return parse_dec(s, out);
+}
+static void parse_abegin_fields(kitj_rec *r, char **t, int n)
+{
+	uint32_t fresh = 0, copy = 0;
+	r->aok = 0;
+	if (n != 8) return;
+	if (!is_word(t[2], 1, 16, 1) || strlen(t[3]) != 16 || (strcmp(t[4], "save") != 0 && strcmp(t[4], "ext") != 0)) return;
+	if (strncmp(t[5], "fresh=", 6) != 0 || !parse_dec0(t[5] + 6, &fresh)) return;
+	if (strncmp(t[6], "pre=manifest:", 13) != 0) return;
+	if (strcmp(t[6] + 13, "none") != 0 && !is_hex64(t[6] + 13)) return;
+	if (strncmp(t[7], "copy=", 5) != 0 || !parse_dec0(t[7] + 5, &copy)) return;
+	scopy(r->aop, sizeof r->aop, t[2]); scopy(r->atitle, sizeof r->atitle, t[3]); scopy(r->akind, sizeof r->akind, t[4]);
+	r->afresh = fresh; r->acopy = copy;
+	if (strcmp(t[6] + 13, "none") == 0) r->apre[0] = 0; else memcpy(r->apre, t[6] + 13, 65);
+	r->aok = 1;
+}
+
 static kitj_rc apply_line(kitj *j, char *text)
 {
 	char *t[MAX_TOK]; int n = tokenize(text, t, MAX_TOK); uint32_t seq = 0; kitj_rec *r;
@@ -298,6 +320,7 @@ static kitj_rc apply_line(kitj *j, char *text)
 		if (arch) {
 			if (n < 3) return KITJ_DAMAGED;
 			r->is_archive = 1; r->archive_open = 1;
+			parse_abegin_fields(r, t, n);
 		} else {
 			if (n != 7 || !is_word(t[2], 1, 16, 1) || !is_abs_path(t[3])) return KITJ_DAMAGED;
 			if (!hash_field(t[4], "pre=", 1, &r->pre_absent, r->pre) || !hash_field(t[5], "new=", 1, &r->new_absent, r->nw)) return KITJ_DAMAGED;
@@ -311,8 +334,15 @@ static kitj_rc apply_line(kitj *j, char *text)
 	r = find_rec(j, seq);
 	if (!r) return KITJ_DAMAGED;
 	if (strcmp(t[0], "aend") == 0) {
-		if (!r->is_archive || n != 3) return KITJ_DAMAGED;
+		if (!r->is_archive || (n != 3 && n != 4)) return KITJ_DAMAGED;
 		r->archive_open = 0;
+		r->aend = KITJ_AEND_NONE;
+		if (strcmp(t[2], "OK") == 0) r->aend = KITJ_AEND_OK;
+		else if (strcmp(t[2], "FAILED") == 0) r->aend = KITJ_AEND_FAILED;
+		else if (strcmp(t[2], "UNCHANGED") == 0) r->aend = KITJ_AEND_UNCHANGED;
+		else if (strcmp(t[2], "UNSURE") == 0) r->aend = KITJ_AEND_UNSURE;
+		r->asha[0] = 0;
+		if (n == 4 && strncmp(t[3], "manifest:", 9) == 0 && is_hex64(t[3] + 9)) memcpy(r->asha, t[3] + 9, 65);
 		return KITJ_OK;
 	}
 	if (r->is_archive) return KITJ_DAMAGED;
@@ -464,6 +494,37 @@ int kitj_write_allowed(const kitj *j, const char *target)
 	unsigned i;
 	for (i = 0; i < j->nrecs; i++) if (j->recs[i].unsure && strcmp(j->recs[i].target, target) == 0) return 0;
 	return 1;
+}
+
+/* ------------------------------------------------------------------------------------------ archive lines */
+kitj_rc kitj_archive_begin(kitj *j, uint32_t seq, const char *op, const char *title, const char *kind,
+                           uint32_t fresh, const char *pre_manifest_sha, uint32_t copy)
+{
+	lb l; kitj_rc rc;
+	if (!op || !is_word(op, 1, 16, 1) || !title || strlen(title) != 16 || !kind || (strcmp(kind, "save") != 0 && strcmp(kind, "ext") != 0)) return KITJ_BAD_ARG;
+	if (pre_manifest_sha && !is_hex64(pre_manifest_sha)) return KITJ_BAD_ARG;
+	if (seq == 0) return KITJ_BAD_ARG;
+	l.n = 0; l.bad = 0;
+	lb_put(&l, "abegin "); lb_num(&l, seq); lb_put(&l, " "); lb_put(&l, op); lb_put(&l, " "); lb_put(&l, title);
+	lb_put(&l, " "); lb_put(&l, kind); lb_put(&l, " fresh="); lb_num(&l, fresh);
+	lb_put(&l, " pre=manifest:"); lb_put(&l, pre_manifest_sha ? pre_manifest_sha : "none");
+	lb_put(&l, " copy="); lb_num(&l, copy);
+	rc = append_line(j, &l);
+	if (rc != KITJ_OK) return rc;
+	return kitj_load(j);
+}
+
+kitj_rc kitj_archive_end(kitj *j, uint32_t seq, const char *word, const char *manifest_sha)
+{
+	lb l; kitj_rc rc;
+	if (!word || (strcmp(word, "OK") != 0 && strcmp(word, "FAILED") != 0 && strcmp(word, "UNCHANGED") != 0 && strcmp(word, "UNSURE") != 0)) return KITJ_BAD_ARG;
+	if (manifest_sha && !is_hex64(manifest_sha)) return KITJ_BAD_ARG;
+	l.n = 0; l.bad = 0;
+	lb_put(&l, "aend "); lb_num(&l, seq); lb_put(&l, " "); lb_put(&l, word);
+	if (manifest_sha) { lb_put(&l, " manifest:"); lb_put(&l, manifest_sha); }
+	rc = append_line(j, &l);
+	if (rc != KITJ_OK) return rc;
+	return kitj_load(j);
 }
 
 /* ------------------------------------------------------------------------------------- the seven steps */

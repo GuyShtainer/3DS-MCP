@@ -297,7 +297,7 @@ static void snap(astate *a, char *out)
 		}
 	}
 }
-static char SNAP_OLD[40000], SNAP_NEW[40000], SNAP_NOW[40000];
+static char SNAP_OLD[40000], SNAP_NEW[40000];
 
 static astate *ast(fake *g, int h) { return h == 1 ? &g->sw : &g->ec; }
 static uint32_t a_extdata_id(void *c, const char *title, char out[17])
@@ -317,12 +317,12 @@ static uint32_t a_open(void *c, int kind, const char *title, const char *ext, in
 	if (write && g->open_w_code[kind]) return g->open_w_code[kind];
 	if (!g->exists[kind]) return NOTFOUND1;
 	if (kind == 0) acopy(&g->sw, &g->sc);
-	*h = (void *)(kind == 0 ? (long)1 : (long)2);
+	*h = (void *)(intptr_t)(kind == 0 ? 1 : 2);
 	return 0;
 }
 static uint32_t a_list(void *c, void *h, const char *d, kitsave_list_cb cb, void *u)
 {
-	fake *g = c; astate *a = ast(g, (int)(long)h); int i; size_t l = strlen(d);
+	fake *g = c; astate *a = ast(g, (int)(intptr_t)h); int i; size_t l = strlen(d);
 	if (g->dead) return KILLED;
 	if (strcmp(d, "/") != 0 && (!afnd(a, d) || !afnd(a, d)->is_dir)) return NOTFOUND1;
 	if (strcmp(d, "/") == 0) l = 0;
@@ -337,7 +337,7 @@ static uint32_t a_read(void *c, void *h, const char *p, uint32_t off, uint8_t *b
 {
 	fake *g = c; anode *x;
 	if (g->dead) return KILLED;
-	x = afnd(ast(g, (int)(long)h), p);
+	x = afnd(ast(g, (int)(intptr_t)h), p);
 	if (!x || x->is_dir) return NOTFOUND1;
 	*got = off >= x->len ? 0 : (x->len - off < cap ? x->len - off : cap);
 	if (*got) memcpy(b, x->data + off, *got);
@@ -346,7 +346,7 @@ static uint32_t a_read(void *c, void *h, const char *p, uint32_t off, uint8_t *b
 /* the mutating calls; a read-only open must never get here (ro_violation) */
 static uint32_t a_create(void *c, void *h, const char *p, uint32_t size)
 {
-	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(long)h); anode *x;
+	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(intptr_t)h); anode *x;
 	if (gate(g, 1, &post, &torn, &code)) return code;
 	if (afnd(a, p)) return 0xC82044BEu;
 	x = afnew(a, p, 0); x->data = calloc(size ? size : 1, 1); x->len = size;
@@ -354,7 +354,7 @@ static uint32_t a_create(void *c, void *h, const char *p, uint32_t size)
 }
 static uint32_t a_write(void *c, void *h, const char *p, uint32_t off, const uint8_t *d, uint32_t n)
 {
-	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(long)h); anode *x;
+	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(intptr_t)h); anode *x;
 	if (gate(g, 1, &post, &torn, &code)) return code;
 	x = afnd(a, p);
 	if (!x || x->is_dir || off + n > x->len) return 0xE0E046BEu; /* a file has the size it was created with */
@@ -363,7 +363,7 @@ static uint32_t a_write(void *c, void *h, const char *p, uint32_t off, const uin
 }
 static uint32_t a_mkdir(void *c, void *h, const char *p)
 {
-	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(long)h);
+	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(intptr_t)h);
 	if (gate(g, 1, &post, &torn, &code)) return code;
 	if (afnd(a, p)) return 0xC82044BEu;
 	afnew(a, p, 1);
@@ -371,7 +371,7 @@ static uint32_t a_mkdir(void *c, void *h, const char *p)
 }
 static uint32_t a_remove(void *c, void *h, const char *p)
 {
-	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(long)h); anode *x;
+	fake *g = c; int post, torn; uint32_t code; astate *a = ast(g, (int)(intptr_t)h); anode *x;
 	if (gate(g, 1, &post, &torn, &code)) return code;
 	x = afnd(a, p);
 	if (!x || x->is_dir) return NOTFOUND1;
@@ -380,7 +380,7 @@ static uint32_t a_remove(void *c, void *h, const char *p)
 }
 static uint32_t a_rmdir(void *c, void *h, const char *p)
 {
-	fake *g = c; int post, torn, i; uint32_t code; astate *a = ast(g, (int)(long)h); anode *x; size_t l = strlen(p);
+	fake *g = c; int post, torn, i; uint32_t code; astate *a = ast(g, (int)(intptr_t)h); anode *x; size_t l = strlen(p);
 	if (gate(g, 1, &post, &torn, &code)) return code;
 	x = afnd(a, p);
 	if (!x || !x->is_dir) return NOTFOUND1;

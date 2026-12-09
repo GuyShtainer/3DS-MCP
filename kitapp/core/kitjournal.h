@@ -112,7 +112,20 @@ typedef struct {
 	int unsure;              /* an unsure line, not closed by cleared */
 	int cleared;
 	int drop;                /* scratch of the rotation */
+	/* K10-1d: the fields of an archive record (abegin ... aend); all zero for a file record. aok is 1 only when
+	 * the abegin line carried every field in the documented shape: a record with aok 0 is never guessed at. */
+	int aok;
+	char aop[17];            /* save_out ext_out save_in ext_in save_wipe */
+	char atitle[17];
+	char akind[5];           /* save | ext */
+	uint32_t afresh;         /* fresh=<seq> of the copy taken first, 0 for an out op */
+	uint32_t acopy;          /* copy=<seq> the restore puts in, 0 for save_wipe and the out ops */
+	char apre[65];           /* pre=manifest:<sha> of the fresh copy, "" for none */
+	int aend;                /* KITJ_AEND_* */
+	char asha[65];           /* aend ... manifest:<sha> of an out op's copy */
 } kitj_rec;
+
+enum { KITJ_AEND_NONE = 0, KITJ_AEND_OK, KITJ_AEND_FAILED, KITJ_AEND_UNCHANGED, KITJ_AEND_UNSURE };
 
 typedef struct {
 	uint32_t seq;
@@ -185,6 +198,15 @@ KITJ_API kitj_rc kitj_undo_from(kitj *j, uint32_t seq, kitj_report *rep);
 KITJ_API kitj_rc kitj_undo_all(kitj *j, kitj_report *rep);
 /* A request with ack_unsure=<seq>: closes an open unsure (S8). KITJ_NO_SEQ when there is none for that seq. */
 KITJ_API kitj_rc kitj_ack_unsure(kitj *j, uint32_t seq);
+
+/* ---- archive lines (K10-1d, B2): the whole-archive ops are not a file T, so they have their own two lines ----
+ *   abegin <seq> <op> <title> <save|ext> fresh=<n> pre=manifest:<64 hex|none> copy=<n>
+ *   aend <seq> OK|FAILED|UNCHANGED|UNSURE [manifest:<64 hex>]
+ * Both are appended and flushed like every journal line; the journal is re-read after each. An abegin with no aend
+ * is never dropped by the rotation and never undone here (kitsave's start check settles it, read only). */
+KITJ_API kitj_rc kitj_archive_begin(kitj *j, uint32_t seq, const char *op, const char *title, const char *kind,
+                           uint32_t fresh, const char *pre_manifest_sha /* 64 hex, or NULL for none */, uint32_t copy);
+KITJ_API kitj_rc kitj_archive_end(kitj *j, uint32_t seq, const char *word, const char *manifest_sha /* NULL, or 64 hex */);
 
 /* 0 when a write op on `target` must be REFUSED journal_unsure (an open unsure line names it), else 1. */
 KITJ_API int kitj_write_allowed(const kitj *j, const char *target);

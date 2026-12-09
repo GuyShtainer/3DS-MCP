@@ -33,7 +33,7 @@ LIB := $(BUILD)/libkitcore.$(SOEXT)
 CORE_SRC := kitreq.c $(FORK)/crc32.c
 CORE_HDR := kitreq.h $(FORK)/crc32.h
 
-TESTS := test_kitreq test_kitjournal
+TESTS := test_kitreq test_kitjournal test_kitsave
 
 .PHONY: test lib clean
 test: $(addprefix $(BUILD)/,$(TESTS)) $(LIB)
@@ -51,6 +51,12 @@ CORE_SRC += kitjournal.c $(FORK)/sha256.c
 CORE_HDR += kitjournal.h $(FORK)/sha256.h
 $(BUILD)/test_kitjournal: test_kitjournal.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_kitjournal.c $(CORE_SRC)
+
+# K10-1d: save copies and archive ops
+CORE_SRC += kitsave.c
+CORE_HDR += kitsave.h
+$(BUILD)/test_kitsave: test_kitsave.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_kitsave.c $(CORE_SRC)
 
 $(LIB): $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(PIC) -DKITCORE_BUILD_SHARED -shared -o $@ $(CORE_SRC)
