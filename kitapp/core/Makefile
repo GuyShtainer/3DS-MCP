@@ -33,7 +33,12 @@ LIB := $(BUILD)/libkitcore.$(SOEXT)
 CORE_SRC := kitreq.c $(FORK)/crc32.c
 CORE_HDR := kitreq.h $(FORK)/crc32.h
 
+# K10-1b (rules): the fork's lists.c (owned_parse) and numtext.c are compiled from their path, never copied (N7)
+CORE_SRC += kitrules.c $(FORK)/lists.c $(FORK)/numtext.c
+CORE_HDR += kitrules.h $(FORK)/lists.h $(FORK)/numtext.h
+
 TESTS := test_kitreq test_kitjournal test_kitsave
+TESTS += test_kitrules
 
 .PHONY: test lib clean
 test: $(addprefix $(BUILD)/,$(TESTS)) $(LIB)
@@ -57,6 +62,9 @@ CORE_SRC += kitsave.c
 CORE_HDR += kitsave.h
 $(BUILD)/test_kitsave: test_kitsave.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_kitsave.c $(CORE_SRC)
+
+$(BUILD)/test_kitrules: test_kitrules.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_kitrules.c $(CORE_SRC)
 
 $(LIB): $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) $(PIC) -DKITCORE_BUILD_SHARED -shared -o $@ $(CORE_SRC)
