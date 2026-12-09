@@ -64,6 +64,7 @@ class CiaInfo:
     sha1: str
     code_compressed: bool = False  # exheader compress bit; BLZ decompression is not implemented (scope change)
     services: tuple[str, ...] = ()  # the exheader's ARM11 service access list (KIT-PLAN R10.2); empty names left out
+    fs_access: tuple[str, ...] = ()  # the exheader's file-system access bits by name (KIT-PLAN K10-2a); bits with no name are ``bitN``
 
 
 def _align(value: int, to: int = 0x40) -> int:
@@ -117,6 +118,20 @@ def _services(exh: bytes) -> tuple[str, ...]:
         if raw:
             names.append("".join(chr(b) if 0x20 <= b < 0x7F else "?" for b in raw))
     return tuple(names)
+
+
+FS_ACCESS_AT = 0x248  # exheader: the storage info's file-system access word (u64 LE; the top byte is other attributes, not bits)
+FS_ACCESS_BITS = (  # 3dbrew "NCCH/Extended Header", filesystem access info, bit 0 first
+    "CategorySystemApplication", "CategoryHardwareCheck", "CategoryFileSystemTool", "Debug", "TwlCardBackup", "TwlNandData", "Boss",
+    "DirectSdmc", "Core", "CtrNandRo", "CtrNandRw", "CtrNandRoWrite", "CategorySystemSettings", "CardBoard", "ExportImportIvs",
+    "DirectSdmcWrite", "SwitchCleanup", "SaveDataMove", "Shop", "Shell", "CategoryHomeMenu", "SeedDB",
+)  # fmt: skip
+
+
+def _fs_access(exh: bytes) -> tuple[str, ...]:
+    """The names of the file-system access bits set in the exheader (bits 0 to 55; the top byte is other attributes)."""
+    word = _u64(exh, FS_ACCESS_AT) & (1 << 56) - 1
+    return tuple(FS_ACCESS_BITS[b] if b < len(FS_ACCESS_BITS) else f"bit{b}" for b in range(56) if word >> b & 1)
 
 
 def _segment(exh: bytes, at: int) -> Segment:
@@ -227,7 +242,7 @@ def _parse(data: bytes) -> CiaInfo:
     return CiaInfo(
         title_id=title_id, save_size=save_size, content0_encrypted=False, nocrypto=True, text=text, ro=ro, data=dat,
         code=code, code_sha1=hashlib.sha1(code).hexdigest(), size=len(data), sha1=hashlib.sha1(data).hexdigest(),
-        code_compressed=compressed, services=_services(exh),
+        code_compressed=compressed, services=_services(exh), fs_access=_fs_access(exh),
     )  # fmt: skip
 
 
