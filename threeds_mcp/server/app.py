@@ -77,10 +77,10 @@ def new_identity() -> ServerIdentity:
     return ServerIdentity(os.getpid(), "3ds-mcp serve", code)
 
 
-async def accept_calibration(console: Console) -> bool:
+async def accept_calibration(console: Console, console_id: str = ONE_CONSOLE_ID) -> bool:
     """True when the calibration may be used: it changes nothing from the defaults, or a human accepted its
     digest in the guard window (``python -m threeds_mcp accept-calibration``; PLAN 2.1, R2-m6). Never waits."""
-    return is_accepted(console.calibration, state_dir())
+    return is_accepted(console.calibration, console_state_dir(console_id))
 
 
 def assemble(
@@ -168,7 +168,7 @@ async def _prepare_slot(slot: Any) -> None:
     console = wiring.console
     if console.calibration.inert:
         LOG.warning("server inert (%s): %s", slot.console_id, console.calibration.reason)
-    elif not await accept_calibration(console):
+    elif not await accept_calibration(console, slot.console_id):
         LOG.warning("calibration not accepted (%s); staying inert", slot.console_id)
         console.calibration = console.calibration.as_inert(not_accepted_reason(console.calibration))
     slot.registry.set_calibration(console.calibration)

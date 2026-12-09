@@ -66,8 +66,9 @@ def _build_parser() -> argparse.ArgumentParser:
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
     unknowns.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
-    sub.add_parser("accept-calibration",
-                   help="show the calibration's changes from the defaults in the guard window; on y, use them")
+    accept = sub.add_parser("accept-calibration",
+                            help="show the calibration's changes from the defaults in the guard window; on y, use them")
+    accept.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     calibrate = sub.add_parser("calibrate",
                                help="write calibration.toml from the block in docs/phase0/RESULTS.md (never accepts it)")
     calibrate.add_argument("--results", type=Path, help="RESULTS.md path (default: the repo's docs/phase0/RESULTS.md)")
@@ -235,11 +236,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "accept-calibration":
         import anyio
 
-        from threeds_mcp.calibration import load_calibration
-        from threeds_mcp.config import state_dir
+        from threeds_mcp.calibration import calibration_path, load_calibration
+        from threeds_mcp.config import console_state_dir
         from threeds_mcp.server.calaccept import confirm_and_record  # late: only this command needs the guard client
 
-        return anyio.run(confirm_and_record, load_calibration(), state_dir(), sys.stdout)
+        which = _scope(args) or ONE_CONSOLE_ID  # each console has its own calibration file and acceptance record (S3)
+        return anyio.run(confirm_and_record, load_calibration(calibration_path(which)), console_state_dir(which), sys.stdout)
     if args.command == "calibrate":
         from threeds_mcp.calibrate import run_calibrate
 

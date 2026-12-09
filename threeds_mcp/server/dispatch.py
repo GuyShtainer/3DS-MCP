@@ -35,10 +35,14 @@ LOG = logging.getLogger("threeds_mcp.server")
 
 #: §2.9's rows that take no ``console`` (the built ones; the kit's rows are added by their lanes).
 NO_CONSOLE_TOOLS = frozenset({
-    "n3ds_stopwatch", "n3ds_cia_inspect", "n3ds_job_status", "n3ds_job_cancel", "n3ds_camera_frame", "n3ds_run_diff",
-    "n3ds_show_picture", "n3ds_play_sound", "n3ds_recipe_check", "n3ds_recipe_next", "n3ds_recipe_end", "n3ds_stereo_depth",
+    "n3ds_stopwatch", "n3ds_cia_inspect", "n3ds_camera_frame", "n3ds_run_diff",
+    "n3ds_show_picture", "n3ds_play_sound", "n3ds_recipe_check", "n3ds_stereo_depth",
     "n3ds_soak_summary", "n3ds_record_video", "n3ds_group",
 })  # fmt: skip
+#: S5: the folder-copy job tools take ``console`` and, without it, find the slot whose ``TreeJobs`` holds the job id.
+JOB_TOOLS = frozenset({"n3ds_job_status", "n3ds_job_cancel"})
+#: S7: the recipe step tools take ``console`` and, without it, use the one slot whose recipe run is open.
+RECIPE_TOOLS = frozenset({"n3ds_recipe_next", "n3ds_recipe_end"})
 #: SAFETY tools that reach every configured console at once when called with no ``console`` (B2, S9).
 FAN_OUT_TOOLS = frozenset({"n3ds_stop", "n3ds_neutral", "n3ds_stream_stop"})
 FAN_GRACE_S = 2.0  # one slot's stop settles in its own budget; this is the dispatcher's bound on top of it
@@ -48,13 +52,18 @@ NeutralFor = Callable[[str], Callable[[], Awaitable[int]]]
 
 
 def recipe_resolver(slots: Mapping[str, Any]) -> list[str]:
-    """``n3ds_recipe_next`` / ``_end``: the slot whose recipe run is open (the run pins its console at start, K7)."""
+    """``n3ds_recipe_next`` / ``_end``: the slots whose recipe run is open (the run pins its console at start, K7)."""
     return [cid for cid, slot in slots.items() if slot.registry.recipe_open()]
 
 
-DEFAULT_RESOLVERS: Mapping[str, Callable[[Mapping[str, Any]], Sequence[str]]] = {
-    "n3ds_recipe_next": recipe_resolver, "n3ds_recipe_end": recipe_resolver,
-}
+def job_resolver(slots: Mapping[str, Any], job_id: str) -> list[str]:
+    """``n3ds_job_status`` / ``_cancel``: the slots whose ``TreeJobs`` hold ``job_id`` (empty ``job_id``: those that hold any job)."""
+    found = []
+    for cid, slot in slots.items():
+        jobs = getattr(slot.wiring, "jobs", None)
+        if jobs is not None and jobs.get(job_id or None) is not None:
+            found.append(cid)
+    return found
 
 
 @dataclass
@@ -110,11 +119,13 @@ class Dispatcher:
         return spec.name not in NO_CONSOLE_TOOLS and spec.resolver is None
 
     def _resolver(self, spec: ToolSpec) -> Callable[[Mapping[str, Any]], Sequence[str]] | None:
-        return spec.resolver or DEFAULT_RESOLVERS.get(spec.name)
+        return spec.resolver
 
     # ---- the plan -----------------------------------------------------------------------
-    def plan(self, spec: ToolSpec, console: str | None) -> Plan:
+    def plan(self, spec: ToolSpec, console: str | None, kwargs: Mapping[str, Any] | None = None) -> Plan:
         """Pick the slot(s) of one call (nothing is sent here)."""
+        if spec.name in JOB_TOOLS or spec.name in RECIPE_TOOLS:
+            return self._plan_owner(spec, console, kwargs or {})
         resolver = self._resolver(spec)
         if resolver is not None:
             found = list(resolver(self.slots))
@@ -147,6 +158,31 @@ class Dispatcher:
             return Plan(ids=[open_runs[0] if open_runs else self.primary.console_id])
         return Plan(refusal=refused(Reason.CONSOLE_REQUIRED, f"{len(self.slots)} consoles are enabled: name one with console= ({', '.join(self.slots)})"))
 
+    def _plan_owner(self, spec: ToolSpec, console: str | None, kwargs: Mapping[str, Any]) -> Plan:
+        """S5 and S7: a tool that acts on something a slot owns (a folder copy, an open recipe run). ``console`` names the slot; without
+        it the one slot that owns the thing is used, and none or several is a refusal that says so."""
+        if spec.name in JOB_TOOLS:
+            job_id = str(kwargs.get("job_id") or "")
+            owners = job_resolver(self.slots, job_id)
+            what = f"folder copy {job_id!r}" if job_id else "a folder copy"
+            nothing = f"no console holds {what}"
+        else:
+            owners = recipe_resolver(self.slots)
+            what, nothing = "an open recipe run", f"{spec.name} found no open run or group to take its console from"
+        if console is not None:
+            if console not in self.configured:
+                return Plan(refusal=refused(Reason.CONSOLE_UNKNOWN, "that console id is not configured; n3ds_status lists the ids"))
+            if console not in self.slots:
+                return Plan(refusal=refused(Reason.CONSOLE_DISABLED, f"{console} is configured but not enabled"))
+            return Plan(ids=[console])
+        if len(owners) == 1:
+            return Plan(ids=owners)
+        if not owners:
+            if spec.name in JOB_TOOLS and len(self.slots) == 1:
+                return Plan(ids=[self.primary.console_id])  # the tool itself says there is no such job
+            return Plan(refusal=refused(Reason.BAD_ARGUMENT if spec.name in JOB_TOOLS else Reason.CONSOLE_REQUIRED, nothing))
+        return Plan(refusal=refused(Reason.CONSOLE_REQUIRED, f"{', '.join(owners)} each hold {what}: name one with console="))
+
     # ---- the call -----------------------------------------------------------------------
     async def call(self, spec: ToolSpec, kwargs: Mapping[str, Any], console: str | None, tool_use_id: str | None) -> ToolResult:
         """One tool call: fence once (SAFETY and CONSOLE only), pick the slot(s), run."""
@@ -165,7 +201,7 @@ class Dispatcher:
                 return await self.group_runs.end(spec, kwargs, tool_use_id, token)
             if (held := self.group_runs.member_refusal(console)) is not None:
                 return held
-        plan = self.plan(spec, console)
+        plan = self.plan(spec, console, kwargs)
         if plan.refusal is not None:
             return plan.refusal
         if self.rebuilding and spec.kind is Kind.CONSOLE:

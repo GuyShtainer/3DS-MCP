@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from threeds_mcp.config import state_dir
+from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir
 
 CALIBRATION_FILE = "calibration.toml"
 _LUMA_RE = re.compile(r"v\d+\.\d+(?:\.\d+)?", re.ASCII)
@@ -252,9 +252,9 @@ def _inert(path: Path, reason: str, digest: str = "") -> Calibration:
                        params=default_params(), flags=default_flags())  # fmt: skip
 
 
-def calibration_path() -> Path:
-    """Return the calibration file's path (inside the state dir)."""
-    return state_dir() / CALIBRATION_FILE
+def calibration_path(console_id: str = ONE_CONSOLE_ID) -> Path:
+    """Return the calibration file's path: inside the console's state folder (``n1``: the state dir itself)."""
+    return console_state_dir(console_id) / CALIBRATION_FILE
 
 
 class CalibrationError(ValueError):
