@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
+from threeds_mcp.config import state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
@@ -62,7 +63,7 @@ def run_update(
 
 def _unknown(err: TextIO, code: str, message: str) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina update: {code}")
+        latchfiles.write_pending(f"rosalina update: {code}", state_dir())
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."

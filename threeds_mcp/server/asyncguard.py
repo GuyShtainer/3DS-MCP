@@ -16,11 +16,11 @@ from typing import Any
 
 import anyio
 
-from threeds_mcp.config import guard_socket_path
+from threeds_mcp.config import console_state_dir, guard_socket_path
 from threeds_mcp.guardclient import CONNECT_TIMEOUT_S, REPLY_SLACK_S
 from threeds_mcp.script import SCRIPT_MAX_MS, Step, script_to_json
 from threeds_mcp.server.facade import ConfirmResult, GuardStatus, PlayOutcome
-from threeds_mcp.server.latchfiles import check_console_id, write_pending
+from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, write_pending
 
 STATUS_TIMEOUT_S = CONNECT_TIMEOUT_S * 3
 MAX_REPLY_BYTES = 1 << 20
@@ -211,16 +211,25 @@ class AsyncGuard:
         ``ok`` with ``persisted: false`` is False: the latch lives in the guard's memory only, so
         the caller must write ``latch-pending`` too (the gate does, on any False).
         """
-        check_console_id(console_id)  # with one slot the wire is unchanged: no id goes to the guard
+        check_console_id(console_id)
+        if self.listed_ids is None:  # a protocol-2 guard has one latch and serves n1 alone: n1's op is today's, any other id is not sent
+            if console_id != ONE_CONSOLE_ID:
+                return False  # the caller writes that console's own pending record (R2-S1)
+            request: dict[str, Any] = {"op": "latch", "reason": reason}
+        else:  # protocol 3: the op names the console; one with no id is refused by the guard (R2-S1)
+            if console_id not in self.listed_ids:
+                return False
+            request = {"op": "latch", "id": console_id, "reason": reason}
         try:
-            reply = await self._exchange({"op": "latch", "reason": reason}, STATUS_TIMEOUT_S)
+            reply = await self._exchange(request, STATUS_TIMEOUT_S)
             return reply.get("ok") is True and reply.get("persisted") is True
         except OSError:
             return False
 
     def latch_pending(self, console_id: str, reason: str) -> None:
         """Write the server-side ``latch-pending`` record for ``console_id``."""
-        write_pending(reason, console_id=check_console_id(console_id))
+        check_console_id(console_id)
+        write_pending(reason, console_state_dir(console_id), console_id=console_id)
 
     listed_ids: frozenset[str] | None = None  # the ids a protocol-3 guard lists (MC-2 fills it); None: a protocol-2 guard, which serves ``n1`` alone
 

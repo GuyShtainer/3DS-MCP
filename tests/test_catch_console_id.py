@@ -28,15 +28,16 @@ async def test_latch_from_task_falls_back_to_the_pending_record(isolated_env):
     assert h.rig.guard.pending_ids == ["n1"] and h.rig.guard.pending == ["catch_lost: x"]
 
 
-async def test_other_id_refused_with_one_slot(isolated_env):
+async def test_a_gate_refuses_another_consoles_latch_and_a_bad_id_is_a_coding_error(isolated_env):
+    """A gate serves one id; the pending writer takes any well-formed id (R2-S1, MC-1b2) and refuses a malformed one."""
     h = build()
     with pytest.raises(ValueError):
         await h.gate.latch_from_task("n2", Reason.INTERNAL, "x")
     assert h.rig.guard.latch_calls == []
     with pytest.raises(ValueError):
-        AsyncGuard().latch_pending("n2", "x")
+        AsyncGuard().latch_pending("N2!", "x")
     with pytest.raises(ValueError):
-        write_pending("x", console_id="n2")
+        write_pending("x", console_id="bad id")
     assert read_latch() is None
 
 
@@ -46,11 +47,6 @@ async def test_n1_writes_todays_file(isolated_env):
     from threeds_mcp.config import state_dir
 
     assert (state_dir() / PENDING_LATCH_FILE).is_file() and read_latch() == "first"
-
-
-@pytest.mark.skip(reason="needs MC-1b1's slots")
-async def test_catch_loss_latches_its_own_slot(isolated_env):
-    """Two fake consoles; a loss on the second latches only its slot (until MC-1b1 merges, nothing to run on)."""
 
 
 async def test_any_guard_exception_falls_back_to_pending_then_memory(isolated_env):

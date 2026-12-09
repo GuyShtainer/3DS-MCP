@@ -391,7 +391,7 @@ class GateSession:
         """Latch (guard + both records), reachability and protocol; Raises Refused."""
         if not status.reachable:
             raise Refused(Reason.GUARD_UNREACHABLE, status.error or "the guard did not answer")
-        latch = status.latch or read_latch(self._gate.directory)
+        latch = self._gate.status_latch(status) or read_latch(self._gate.directory) or self._gate.group_latch_reason()
         if latch is not None:
             self.latch_seen = latch
             raise Refused(Reason.LATCH_SET, "clear it with c in the guard window")
@@ -504,6 +504,7 @@ class Gate:
         self._lock = lock or MachineLock(self.directory)
         self._mutex = anyio.Lock()
         self.memory_latch: str | None = None  # set only when the durable latch could not be written
+        self.group_latch: Callable[[str], str | None] | None = None  # the derived group latch of this console (L2); bound by the dispatcher
         self._catch_probe: Callable[[], bool] = lambda: False  # True while a catch session is live (R1.5)
         self._job_probe: Callable[[], str | None] = lambda: None  # the id of the running background job, or None
         self._token: anyio.lowlevel.EventLoopToken | None = None  # the event loop, for a job thread that must latch
@@ -575,8 +576,22 @@ class Gate:
         self._job_probe = probe
 
     def latch_reason(self) -> str | None:
-        """The reason of any latch (the in-memory one, then the two on-disk records), or None. No network; any thread."""
-        return self.memory_latch or self.peek_latch()
+        """The reason of any latch (the in-memory one, then the two on-disk records of this console, then the group's derived
+        latch), or None. No network; any thread."""
+        return self.memory_latch or self.peek_latch() or self.group_latch_reason()
+
+    def group_latch_reason(self) -> str | None:
+        """The derived latch of an open group this console is in (L2): another member latched or away past due. None outside a group
+        or with no group source bound (one console)."""
+        source = self.group_latch
+        return None if source is None else source(self._console_id)
+
+    def status_latch(self, status: GuardStatus) -> str | None:
+        """What the guard's status says about THIS console's latch (R2-S1): a protocol-3 guard lists one per id (``latches``); a
+        protocol-2 guard has one latch, which is ``n1``'s. Another console's latch is never read as this one's."""
+        if status.latches is not None:
+            return status.latches.get(self._console_id)
+        return status.latch if self._console_id == ONE_CONSOLE_ID else None
 
     def latch_from_thread(self, reason: str) -> None:
         """Latch for a background job's UNKNOWN, from the job's thread: what ``_ensure_latched`` does for a foreground UNKNOWN
@@ -1086,7 +1101,8 @@ class Gate:
         """Latch ``console_id`` for a loss found outside a tool call (a catch session's reader, its idle end, the shutdown,
         the start-up read; KIT-PLAN R1.14): the guard's durable latch, else the pending record, then the run's note.
         ``reason`` is the result reason (``catch_lost_stopped``) and ``text`` the line a human reads in the latch."""
-        check_console_id(console_id)
+        if check_console_id(console_id) != self._console_id:
+            raise ValueError(f"this gate serves {self._console_id!r}, not {console_id!r}")
         name = reason.value if isinstance(reason, Reason) else reason
         await self._latch_for_job(f"{name}: {text}" if text else name)
 
@@ -1225,7 +1241,7 @@ class Gate:
             LOG.error("%s: an UNKNOWN exit of a call with an UNKNOWN step is not latched", session.spec.name)
         if result.cls is ResultClass.OK or result.latch is not None:
             return result
-        latch = (session.latch_seen if session else None) or self.memory_latch or self.peek_latch()
+        latch = (session.latch_seen if session else None) or self.latch_reason()
         if latch is None:
             return result
         return ToolResult(result.cls, result.reason, result.text, result.data, latch)

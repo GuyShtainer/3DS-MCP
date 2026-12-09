@@ -16,6 +16,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.config import current_console_id
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.files.local import check_local_folder, default_put_sources, read_local
 from threeds_mcp.files.tools import LinkFiles
@@ -34,7 +35,6 @@ from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, render
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -73,6 +73,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
     gate's hooks (``Gate.latch_reason``, ``Gate.latch_from_thread``): the job reads the latch before each change and an UNKNOWN
     latches through the gate. Without them (a console with no gate) the job only writes the pending record and reads no latch."""
     registry = jobs or TreeJobs()
+    own_id = current_console_id()  # the slot's id: the build runs inside ``using_console`` (MULTI-CONSOLE 2.2)
     runner = link_files.runner
 
     def run_folder() -> Path | None:
@@ -86,7 +87,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         if on_unknown is not None:
             on_unknown(reason)
         else:
-            console.guard.latch_pending(ONE_CONSOLE_ID, reason)
+            console.guard.latch_pending(own_id, reason)
 
     async def n3ds_tree_put(session: GateSession, local: str, path: str, hash_list: str = "") -> ToolResult:
         """Copy a host folder to a folder on the SD card as a background job, over the link (needs the pairing and a granted

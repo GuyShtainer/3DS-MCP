@@ -13,7 +13,7 @@ import dataclasses
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.run.transcript import RecordError, RunRefused
@@ -45,7 +45,8 @@ _REASONS = {
 GUARD_DOWN = "guard unreachable at run_end"
 
 
-async def _latch_state(console: Console, local_latch: Callable[[], str | None]) -> tuple[str | None, str]:
+async def _latch_state(console: Console, local_latch: Callable[[], str | None],
+                       status_latch: Callable[[Any], str | None] | None = None) -> tuple[str | None, str]:
     """Return ``(latch, unreachable)``: the live latch, and why it cannot be known (else "")."""
     unreachable = ""
     latch: str | None = None
@@ -53,7 +54,7 @@ async def _latch_state(console: Console, local_latch: Callable[[], str | None]) 
         guard = await console.guard.status()
         if not guard.reachable:
             unreachable = GUARD_DOWN
-        latch = guard.latch
+        latch = guard.latch if status_latch is None else status_latch(guard)  # R2-S1: the guard's latch of this console
     except Exception:  # noqa: BLE001 - any failure to ask the guard means its latch is unknown
         unreachable = GUARD_DOWN
     try:
@@ -101,6 +102,7 @@ def build_run_tools(
     results_context: Callable[[], ResultsContext] | None = None,
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
+    status_latch: Callable[[Any], str | None] | None = None,
 ) -> list[ToolSpec]:
     """Return the two run tools bound to ``console``.
 
@@ -136,7 +138,7 @@ def build_run_tools(
         (BUSY): only n3ds_recipe_end may close it."""
         left = _overrides_left(overrides_left)
         try:
-            latched, unreachable = await _latch_state(console, local_latch)
+            latched, unreachable = await _latch_state(console, local_latch, status_latch)
             if verdict == "PASS" and unreachable:
                 return refused(Reason.GUARD_UNREACHABLE, f"PASS refused: {unreachable}")
             info = console.run.end(verdict, note, latched=latched)  # type: ignore[call-arg]

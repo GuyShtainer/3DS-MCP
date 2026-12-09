@@ -105,8 +105,8 @@ def assemble(
                 not_registered_hint=group_hint, console_id=console_id)  # fmt: skip
     registry = Registry(gate, console.calibration)
     registry.add(*build_small_tools(console, gate, ident, registry.names, status_extras, registry.tools_status))
-    registry.add(*build_run_tools(console, lambda: gate.memory_latch or gate.peek_latch(), overrides_left=overrides_left,
-                                  effects_left=effects_left))
+    registry.add(*build_run_tools(console, gate.latch_reason, overrides_left=overrides_left,
+                                  effects_left=effects_left, status_latch=gate.status_latch))
     registry.add(*build_diff_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs",
                                    lambda: console.calibration.param("shot_noise")))
     registry.add(*build_soak_tools(lambda: getattr(console.run, "runs_root", None) or (directory or state_dir()) / "runs"))

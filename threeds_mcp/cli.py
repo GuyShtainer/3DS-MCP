@@ -407,8 +407,8 @@ def _grants(args: argparse.Namespace) -> int:
     print(text, file=sys.stderr if code else sys.stdout)
     if code == 3:  # UNKNOWN latches the server too; the guard loads this record at its start
         try:
-            latchfiles.write_pending("grants revoke: unsettled", None if console_id is None else console_state_dir(console_id),
-                                     console_id=latchfiles.ONE_CONSOLE_ID)  # the id's own folder; the check is for the guard's one slot
+            latchfiles.write_pending("grants revoke: unsettled", console_state_dir(console_id or latchfiles.ONE_CONSOLE_ID),
+                                     console_id=console_id or latchfiles.ONE_CONSOLE_ID)  # R2-S1: the id's own folder
         except OSError:
             print("the latch record could not be written; latch the server by hand.", file=sys.stderr)
     return code
