@@ -40,6 +40,7 @@ from threeds_mcp.config import state_dir
 from threeds_mcp.gdb import catchrecord
 from threeds_mcp.gdb.bootinfo import BootBlock, parse_last_block
 from threeds_mcp.gdb.catch import CatchSession, set_keepalive
+from threeds_mcp.gdb.hostfence import HostFence, is_host
 from threeds_mcp.gdb.policy import is_denied, normalise
 from threeds_mcp.gdb.rsp import (
     MEM_READ_MAX,
@@ -274,6 +275,7 @@ class GdbClient:
         self._luma: LumaInfo | None = None
         self._attached: Attached | None = None
         self._owned: set[str] = set()
+        self.host_fence = HostFence()  # K4b: inert until the wiring gives it the run id (every host door stays shut)
         self._catch: CatchSession | None = None  # the last (or live) catch session; ``_live_catch`` says whether it still holds the target
         self._spawn: Callable[..., object] | None = None  # late-bound: the task group does not exist when the wiring is built (N4)
         self._catch_deps: CatchDeps | None = None
@@ -919,7 +921,22 @@ class GdbClient:
         success. False when the process is still listed after ``k`` (the client detached, reply checked).
         """
         manifest = self.resolve_target(target)
-        if self._is_application(manifest):
+        if is_host(manifest):  # K4b: the homebrew host, killed in the run that started it and in no other
+            key = normalise(manifest.process_name)
+            if not self.host_fence.may_kill(key):
+                raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name} may be killed only in the run that started it")
+            self._owned.add(key)  # for the inner kill only; the fence is what decided
+            try:
+                gone = await self._kill(manifest, host=True)
+            finally:
+                self._owned.discard(key)
+            if gone:
+                self.host_fence.release(key)
+            return gone
+        return await self._kill(manifest)
+
+    async def _kill(self, manifest: Manifest, host: bool = False) -> bool:
+        if self._is_application(manifest) and not host:
             raise Refused(Reason.FLAG_OFF, f"{manifest.process_name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with k or vKill")
         self._require_flag("gdb_attach")
         self._require_flag("gdb_kill")
@@ -1034,14 +1051,18 @@ class GdbClient:
         checked at method entry, before ``process_changing`` (R1.4 (d), (b)): a stopped one REFUSES the launch, a running one
         is ended with a checked ``D`` first. A catch asked before the server's task group exists is REFUSED ``catch_unready``.
         """
-        self._require_flag(VRUN_FLAG)  # the vRun route only behind its own retired flag: ``link_launch_app`` never opens it (LF-6a)
         is_test = normalise(app) in (normalise(TEST_APP_NAME), "")
         manifest = self._manifests.for_process(TEST_APP_NAME) if is_test else self.resolve_target(app)
+        host = manifest is not None and is_host(manifest)
+        if not host:  # the host's door is the fence's permit, not the retired flag
+            self._require_flag(VRUN_FLAG)  # the vRun route only behind its own retired flag: ``link_launch_app`` never opens it (LF-6a)
         if manifest is None or (is_test and manifest.title_id.upper() != TEST_APP_TITLE_ID):
             raise Refused(Reason.BAD_ARGUMENT, "the test app has no manifest with the expected title id")
         if is_denied(manifest.process_name):
             raise Refused(Reason.BAD_ARGUMENT, f"{manifest.process_name!r} is on the never-attach list")
-        if self._is_application(manifest):
+        if host:
+            self.host_fence.take_start(normalise(manifest.process_name))  # REFUSED without a target set in this run; spends the permit
+        elif self._is_application(manifest):
             raise Refused(Reason.LINK_UNSUPPORTED, f"{manifest.process_name} is an application: vRun of one was measured broken (the app is created but frozen); launch it through the link (flag {LINK_LAUNCH_FLAG})")
         name, title_id = manifest.process_name, manifest.title_id.upper()
         if catch and (self._spawn is None or self._catch_deps is None):
@@ -1074,7 +1095,10 @@ class GdbClient:
                 if not is_stop_reply(reply):
                     raise GdbError(f"vRun refused: {reply[:40]!r}")
                 conn.attached_pid = stop_pid(reply)
-                self._owned.add(normalise(name))
+                if host:
+                    self.host_fence.own(normalise(name))  # killable in this run only
+                else:
+                    self._owned.add(normalise(name))
                 if not catch:
                     await self._detach(conn, halt, timeout)
                 return reply  # a caught launch returns the open stream and the entry stop instead of detaching (S2)
