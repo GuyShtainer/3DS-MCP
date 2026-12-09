@@ -45,6 +45,15 @@ WAIT_S = 60.0  # how long the kit app may run before the call is UNKNOWN (plan: 
 POLL_S = 0.5
 MAX_REQUEST_BYTES = 4096
 JOURNAL_TAIL_LINES = 8
+# Words K10-1d's save copies added (KIT-PLAN 0.R3b: no new Mac reason). Each is FAILED ``kit_refused`` with the word and this hint in the text.
+SAVE_WORD_HINTS = {
+    "copy_bad": "The card gave back other bytes than were written, so the copy is not trusted; check the SD card and take the copy again.",
+    "save_unsupported": "This save has too many entries, folders too deep, a path too long or a name that is not plain ASCII for the kit to copy.",
+    "path_refused": "The kit's own path rule refused a path it meant to write; this is a kit fault, report it with the build id.",
+    "fs_error": "The SD card refused a call; check the card, its free space and that it is not locked, then try again.",
+    "journal_error": "The kit could not write its journal, so it did nothing; check the SD card, then read n3ds_kit_status.",
+}
+
 KINDS = {"out": ("save_out", "save"), "in": ("save_in", "save"), "wipe": ("save_wipe", "save"),
          "ext_out": ("ext_out", "ext"), "ext_in": ("ext_in", "ext")}
 SAVE_OPS = tuple(KINDS)
@@ -334,6 +343,9 @@ class KitClient:
         detail = answer.fields.get("detail", "")
         fresh = answer.fields.get("fresh")
         said = f"{answer.reason}: {detail}".rstrip(": ") + (f" (fresh copy seq {fresh})" if fresh else "")
+        if answer.reason in SAVE_WORD_HINTS:
+            # K10-1d's five words: an in-flight copy that stopped, never a rule the caller can retry past: FAILED whatever the kit's kind
+            raise Failed(Reason.KIT_REFUSED, f"{said} {SAVE_WORD_HINTS[answer.reason]}")
         if answer.result == "REFUSED":
             if answer.reason == "game_patching_off":
                 raise Refused(Reason.GAME_PATCHING_OFF, said)

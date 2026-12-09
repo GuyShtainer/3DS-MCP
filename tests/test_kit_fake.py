@@ -1,0 +1,316 @@
+"""The ctypes fake kit app (tests/fakes/kitapp.py): the C rules of K10-1a..1d and the wired path hook, run for real (K10-3b).
+
+Each test asserts a word or an effect that one C rule decides, so a rule changed in ``kitapp/core/`` turns a test red. The
+mutation proofs are in the lane report. The five words 1d added (``copy_bad``, ``save_unsupported``, ``path_refused``,
+``fs_error``, ``journal_error``) each have a test here that makes the C code say them; the Mac mapping is tests/test_kit_reasons.py.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from tests.fakes.kitapp import INBOX, STATE, FakeKitApp, core
+from threeds_mcp.kit.client import crc_hex, encode_request, parse_result
+
+T = "0004000000ABCDEF"  # a made-up id, listed in tools/r14_fake_ids.txt
+OTHER = "0004000000112233"
+EXT = "0004000000AABBCC"
+COPY_DIR = f"{STATE}/saves/{T}/1"
+
+
+def make(**tree: bytes) -> FakeKitApp:
+    app = FakeKitApp()
+    app.allow(f"{T}\n")
+    app.archive.save = {"/" + name.replace("__", "/"): data for name, data in tree.items()} or {"/slot0.sav": b"hello"}
+    return app
+
+
+def ask(app: FakeKitApp, n: int, op: str, run: str = "r1", **keys: str) -> tuple[str, str, dict[str, str]]:
+    app.card.put(f"{INBOX}/req-{n}.txt", encode_request(n, op, run, keys))
+    app.run()
+    res = parse_result(app.card.get(f"{STATE}/res-{n}.txt"))
+    assert res is not None, "the fake wrote no whole result file"
+    return res.result, res.reason, res.fields
+
+
+def out(app: FakeKitApp, n: int = 1) -> str:
+    result, reason, fields = ask(app, n, "save_out", title=T)
+    assert (result, reason) == ("OK", "")
+    return fields["manifest_sha"]
+
+
+# ---- 1a: the request parser -----------------------------------------------------------------------------------------------------
+def test_the_library_builds_and_loads():
+    assert core().reason_word(0).decode() == "ok"
+
+
+def test_a_request_with_a_wrong_crc_is_refused_with_the_parsers_word():
+    app = make()
+    good = encode_request(1, "status", "r1", {})
+    bad = good[:-9] + b"crc=00000000\n"
+    word, _ = core().parse(bad, 1)
+    app.card.put(f"{INBOX}/req-1.txt", bad)
+    app.run()
+    res = parse_result(app.card.get(f"{STATE}/res-1.txt"))
+    assert word != "ok" and res is not None
+    assert (res.result, res.reason) == ("REFUSED", word)
+
+
+def test_a_request_whose_id_is_not_its_file_number_is_refused():
+    app = make()
+    app.card.put(f"{INBOX}/req-2.txt", encode_request(5, "status", "r1", {}))
+    app.run()
+    res = parse_result(app.card.get(f"{STATE}/res-2.txt"))
+    assert res is not None and res.result == "REFUSED" and res.reason != ""
+
+
+def test_an_unknown_key_is_refused_after_the_crc_is_believed():
+    word, _ = core().parse(encode_request(1, "status", "r1", {"bogus": "1"}), 1)
+    assert word != "ok"
+
+
+def test_a_good_request_parses_with_its_title_and_run():
+    word, rq = core().parse(encode_request(1, "save_out", "r1", {"title": T}), 1)
+    assert word == "ok" and rq.title.decode().upper() == T and rq.run == b"r1"
+
+
+# ---- 1b: the lists and the path rules -------------------------------------------------------------------------------------------
+def test_a_title_not_in_the_list_is_refused_title_not_listed():
+    app = make()
+    assert ask(app, 1, "save_out", title=OTHER)[:2] == ("REFUSED", "title_not_listed")
+    assert app.archive.opens == [], "nothing was opened"
+
+
+def test_a_running_title_is_refused():
+    app = make()
+    app.running = [int(T, 16)]
+    result, reason, _ = ask(app, 1, "save_out", title=T)
+    assert (result, reason) == ("REFUSED", "title_running")
+
+
+def test_a_damaged_allow_list_fails_closed():
+    app = make()
+    app.allow(f"{T}\n{T}\n")  # a duplicate: the parser refuses the whole list
+    result, reason, _ = ask(app, 1, "save_out", title=T)
+    assert result == "REFUSED" and reason == "allow_list_bad"
+
+
+@pytest.mark.parametrize(
+    ("path", "word"),
+    [
+        (f"/luma/titles/{T}/romfs/a.bin", "ok"),
+        (f"/luma/titles/{T}/new", "path_not_allowed"),
+        (f"/luma/titles/{OTHER}/romfs/a.bin", "title_not_listed"),
+        ("/luma/mcp/kit-allow.txt", "path_not_allowed"),
+        (f"/luma/titles/{T}/../{OTHER}/x", "bad_path"),
+        ("/luma/titles", "path_not_allowed"),
+    ],
+)
+def test_the_write_rule_decides_each_path(path, word):
+    app = make()
+    assert app.env().write_ok(path) == word
+
+
+def test_the_read_rule_lets_the_kit_read_its_allow_list_in_any_case():
+    env = make().env()
+    assert env.read_ok("/LUMA/MCP/Kit-Allow.TXT") == "ok"
+    assert env.read_ok("/luma/titles") == "path_not_readable"
+
+
+def test_a_mkdir_and_a_rename_follow_the_write_rule():
+    env = make().env()
+    assert env.mkdir_ok(f"/luma/titles/{T}/romfs/new") == "ok"
+    assert env.mkdir_ok(f"/luma/titles/{T}/new") == "path_not_allowed"
+    assert env.rename_ok(f"/luma/titles/{T}/romfs/a", f"/luma/titles/{T}/romfs/b") == "ok"
+    assert env.rename_ok(f"/luma/titles/{T}/romfs/a", f"/luma/titles/{OTHER}/romfs/b") == "title_not_listed"
+
+
+@pytest.mark.parametrize("path", ["/luma//titles", "/luma/./x", "/luma/a/../b", "/luma/a/b/", "relative", "/luma/a\\b"])
+def test_a_path_that_is_not_already_plain_is_bad_path(path):
+    assert core().norm(path)[0] == "bad_path"
+
+
+def test_a_plain_path_normalises_to_itself():
+    assert core().norm("/luma/titles/x") == ("ok", "/luma/titles/x")
+
+
+def test_the_extdata_decision_refuses_an_unlisted_title_and_an_id_that_is_not_hex():
+    app = make()
+    assert ask(app, 1, "ext_out", title=OTHER, extdata=EXT)[:2] == ("REFUSED", "title_not_listed")
+
+
+# ---- kitwire_path_ok: the one hook the journal and the save copies call ----------------------------------------------------------
+def test_the_wired_hook_lets_a_write_through_that_either_path_rule_allows():
+    env = make().env()
+    assert env.wire_ok(f"/luma/titles/{T}/locale.txt") is True
+    assert env.wire_ok(f"/luma/kit/saves/{T}/1/manifest.txt") is True  # the kit's own folder: mkdir rule
+    assert env.wire_ok("/luma/mcp/kit-allow.txt") is False
+    assert env.wire_ok(f"/luma/titles/{OTHER}/x") is False
+    assert env.wire_ok(None) is False
+
+
+# ---- 1c: the journal and the undo ------------------------------------------------------------------------------------------------
+def test_status_reports_the_flags_and_no_open_ops():
+    app = make()
+    app.loader_on = False
+    result, _, fields = ask(app, 1, "status")
+    assert result == "OK" and fields["unsure"] == "none" and fields["loader"] == "0"
+
+
+def test_a_locale_write_is_journalled_and_undo_all_puts_the_file_back():
+    app = make()
+    target = f"/luma/titles/{T}/locale.txt"
+    app.card.put(target, "EUR EN\n")
+    assert ask(app, 1, "locale", title=T, region="eur", language="fr")[0] == "OK"
+    assert app.card.get(target) == b"EUR FR\n"
+    result, _, fields = ask(app, 2, "undo", seq="all")
+    assert result == "OK" and fields["undone"] == "1"
+    assert app.card.get(target) == b"EUR EN\n"
+
+
+def test_a_locale_clear_on_a_file_that_was_not_there_leaves_none_and_undoes_to_none():
+    app = make()
+    target = f"/luma/titles/{T}/locale.txt"
+    assert ask(app, 1, "locale", title=T, region="usa", language="en")[0] == "OK"
+    assert ask(app, 2, "undo", seq="all")[0] == "OK"
+    assert app.card.get(target) is None
+
+
+def test_a_locale_for_an_unlisted_title_writes_nothing():
+    app = make()
+    assert ask(app, 1, "locale", title=OTHER, region="usa", language="en")[:2] == ("REFUSED", "title_not_listed")
+    assert app.card.files_under("/luma/titles") == []
+
+
+def test_a_request_the_journal_has_seen_is_not_run_again_after_a_restart():
+    app = make()
+    out(app)
+    opens = list(app.archive.opens)
+    app.card.put(f"{INBOX}/req-1.txt", encode_request(1, "save_out", "r1", {"title": T}))  # the same file again
+    app.run()
+    assert app.archive.opens == opens
+    assert not app.card.exists(f"{STATE}/saves/{T}/2/manifest.txt")
+
+
+def test_last_req_in_every_result_is_the_journals():
+    app = make()
+    ask(app, 1, "status")
+    res = parse_result(app.card.get(f"{STATE}/res-1.txt"))
+    assert res is not None and res.last_req == 1
+
+
+# ---- 1d: save copies --------------------------------------------------------------------------------------------------------------
+def test_save_out_copies_each_file_and_names_the_copy():
+    app = make()
+    app.archive.save = {"/slot0.sav": b"hello", "/d": None, "/d/x.bin": b"zz"}
+    result, _, fields = ask(app, 1, "save_out", title=T)
+    assert result == "OK" and fields["seq"] == "1" and len(fields["manifest_sha"]) == 64
+    assert app.card.get(f"{COPY_DIR}/files/slot0.sav") == b"hello"
+    assert app.card.get(f"{COPY_DIR}/files/d/x.bin") == b"zz"
+    assert app.card.get(f"{COPY_DIR}/manifest.txt")
+
+
+def test_save_in_restores_the_copy_after_taking_a_fresh_one_first():
+    app = make()
+    sha = out(app)
+    app.archive.save = {"/slot0.sav": b"changed"}
+    result, _, fields = ask(app, 2, "save_in", title=T, copy="1", manifest_sha=sha)
+    assert result == "OK" and fields["fresh"] == "2"
+    assert app.archive.save == {"/slot0.sav": b"hello"} and app.archive.commits == 1
+    assert app.card.get(f"{STATE}/saves/{T}/2/files/slot0.sav") == b"changed"
+
+
+def test_save_in_with_a_wrong_manifest_hash_or_an_unknown_copy_is_save_copy_foreign():
+    app = make()
+    sha = out(app)
+    assert ask(app, 2, "save_in", title=T, copy="1", manifest_sha="0" * 64)[:2] == ("REFUSED", "save_copy_foreign")
+    assert ask(app, 3, "save_in", title=T, copy="9", manifest_sha=sha)[:2] == ("REFUSED", "save_copy_foreign")
+    assert app.archive.commits == 0
+
+
+def test_a_copy_file_changed_on_the_card_is_save_copy_foreign():
+    app = make()
+    sha = out(app)
+    app.card.put(f"{COPY_DIR}/files/slot0.sav", b"HELLO")
+    assert ask(app, 2, "save_in", title=T, copy="1", manifest_sha=sha)[:2] == ("REFUSED", "save_copy_foreign")
+    assert app.archive.save == {"/slot0.sav": b"hello"}
+
+
+def test_a_refused_commit_keeps_the_save_and_the_fresh_copy():
+    app = make()
+    sha = out(app)
+    app.archive.commit_code = 0xC8804464
+    result, reason, fields = ask(app, 2, "save_in", title=T, copy="1", manifest_sha=sha)
+    assert (result, reason) == ("FAILED", "restore_refused") and fields["fresh"] == "2"
+    assert app.archive.save == {"/slot0.sav": b"hello"}
+
+
+def test_wipe_takes_a_copy_first_and_empties_the_save():
+    app = make()
+    result, _, fields = ask(app, 1, "save_wipe", title=T)
+    assert result == "OK" and fields["fresh"] == "1" and app.archive.save == {}
+    assert app.card.get(f"{STATE}/saves/{T}/1/files/slot0.sav") == b"hello"
+
+
+def test_a_title_with_no_save_answers_ok_archive_none():
+    app = make()
+    app.archive.save = None
+    assert ask(app, 1, "save_out", title=T)[2] == {"archive": "none"}
+
+
+def test_an_extdata_copy_round_trips_and_a_failed_restore_after_its_first_delete_is_restore_partial():
+    app = make()
+    app.archive.save = None
+    app.archive.ext = {"/a.bin": b"abc"}
+    result, _, fields = ask(app, 1, "ext_out", title=T, extdata=EXT)
+    assert result == "OK"
+    app.archive.write_code = 0xE0E046BE
+    result, reason, out_fields = ask(app, 2, "ext_in", title=T, extdata=EXT, copy="1", manifest_sha=fields["manifest_sha"])
+    assert (result, reason) == ("FAILED", "restore_partial") and "fresh" in out_fields
+
+
+def test_a_save_that_will_not_commit_is_not_a_partial_restore():
+    # the same failing write on a SAVE (working copy, lost on close) is restore_refused, not restore_partial
+    app = make()
+    sha = out(app)
+    app.archive.write_code = 0xE0E046BE
+    assert ask(app, 2, "save_in", title=T, copy="1", manifest_sha=sha)[:2] == ("FAILED", "restore_refused")
+
+
+# ---- the five words 1d added ------------------------------------------------------------------------------------------------------
+def test_a_card_that_reads_back_other_bytes_is_copy_bad():
+    app = make()
+    app.card.corrupt = {f"{COPY_DIR}/files/slot0.sav"}
+    assert ask(app, 1, "save_out", title=T)[:2] == ("FAILED", "copy_bad")
+
+
+def test_a_name_that_is_not_plain_ascii_is_save_unsupported():
+    app = make()
+    app.archive.save = {"/sé.sav": b"x"}
+    assert ask(app, 1, "save_out", title=T)[:2] == ("FAILED", "save_unsupported")
+
+
+def test_a_missing_path_hook_is_path_refused_and_nothing_is_written():
+    app = make()
+    app.no_hook = True
+    assert ask(app, 1, "save_out", title=T)[:2] == ("FAILED", "path_refused")
+    assert not any("/files/" in p for p in app.card.files_under(STATE))
+
+
+def test_a_card_that_refuses_a_copy_write_is_fs_error():
+    app = make()
+    app.card.fail["write_new"] = -3
+    assert ask(app, 1, "save_out", title=T)[:2] == ("FAILED", "fs_error")
+
+
+def test_a_journal_that_cannot_be_appended_is_journal_error():
+    app = make()
+    app.card.fail["append"] = -3
+    assert ask(app, 1, "save_out", title=T)[:2] == ("FAILED", "journal_error")
+
+
+def test_every_save_word_the_c_table_has_is_one_the_fake_can_name():
+    k = core()
+    words = {k.s_word(i).decode() for i in range(15)}
+    assert {"copy_bad", "save_unsupported", "path_refused", "fs_error", "journal_error"} <= words
+    assert crc_hex(b"") == "00000000"

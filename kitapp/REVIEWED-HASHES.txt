@@ -1,0 +1,6 @@
+# The kit app builds whose CIA the server may install over the kit app's title (KIT-PLAN R5.1).
+# Empty until the second K10-0 read: the review's commit is the only one that adds a line, and the main loop alone commits this file.
+# One line per build, four fields one space apart:
+#   <sha256 of the .cia, lower case> <git commit of kitapp/> <build id> <review file under docs/rosalina-mcp/reviews/>
+# The review file must hold that SHA-256, the line "C10 scan: no secure-value hit" and the line "test_kitapp_rsf: passed"
+# (tests/test_kit_install_guard.py checks it for every line).
