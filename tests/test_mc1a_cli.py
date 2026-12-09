@@ -226,6 +226,49 @@ def test_remove_unknown_writes_the_latch_into_the_given_folder(tmp_path):
     assert code == 1 and (tmp_path / "latch-pending.json").is_file()
 
 
+def test_rosalina_update_passes_the_ids_folder_and_id(monkeypatch):
+    make("n1")
+    make("n2")
+    seen = {}
+
+    def fake(out, err, *, target, latch_dir=None, console_id=None, **kw):
+        seen.update(target=target, latch_dir=latch_dir, console_id=console_id)
+        return 0
+
+    monkeypatch.setattr("threeds_mcp.rosalina.update.run_update", fake)
+    assert main(["rosalina", "update"]) == 2 and not seen  # two consoles, no id
+    assert main(["rosalina", "update", "--console", "n2"]) == 0
+    assert (seen["target"].host, seen["target"].key) == (HOST["n2"], KEY["n2"])
+    assert seen["latch_dir"] == config.console_state_dir("n2") and seen["console_id"] == "n2"
+
+
+def test_update_console_n2_going_unknown_latches_n2_not_n1(monkeypatch):
+    """B1: an UNKNOWN from `rosalina update --console n2` writes n2's own latch file and leaves the root file alone."""
+    import io
+    from functools import partial
+
+    from threeds_mcp.link.client import ResultKind, Settled
+    from threeds_mcp.rosalina import update
+
+    make("n1")
+    make("n2")
+    build = SimpleNamespace(sha256="ab" * 32, build_number=1, data=b"x")
+    monkeypatch.setattr(update.install, "load_build", lambda *a, **k: build)
+    monkeypatch.setattr(update, "FsOps", lambda lk: SimpleNamespace(self_update=lambda data, number: Settled(ResultKind.UNKNOWN, "lost", "x")))
+
+    class Lost:
+        def __init__(self, target): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    real = update.run_update
+    monkeypatch.setattr("threeds_mcp.rosalina.update.run_update", partial(real, link_factory=Lost))
+    assert main(["rosalina", "update", "--console", "n2"]) == 1
+    n2 = config.console_state_dir("n2") / "latch-pending.json"
+    assert n2.is_file() and not (config.state_dir() / "latch-pending.json").exists()
+    assert '"n2"' in n2.read_text(encoding="utf-8")  # the entry's source id is n2 too
+
+
 # ---------------------------------------------------------------------------------------------- pair and setup
 @pytest.fixture
 def pair_spy(monkeypatch):

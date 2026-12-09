@@ -28,6 +28,7 @@ def run_remove(
     ask: Callable[[str], str] = input,
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
     latch_dir: Path | None = None,
+    console_id: str | None = None,
 ) -> int:
     """Send SELF_REMOVE on the bulk connection and report. ``target`` is None when this Mac holds no key. ``latch_dir`` is the
     state folder of the console (``--console``); None is today's single state folder."""
@@ -46,7 +47,7 @@ def run_remove(
         with link_factory(target) as lk:
             settled = lk.self_remove()
     except KeyboardInterrupt:  # s3: the human cut the settle short; the request may have gone out, so latch (safe side)
-        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir)
+        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir, console_id)
     if settled.kind is ResultKind.OK:
         print("done: the module is renamed to rosalina.cxi.off; it takes effect at the next boot. (An older .off file was "
               "replaced.)", file=out)
@@ -61,12 +62,12 @@ def run_remove(
         else:
             print(f"3ds-mcp rosalina remove: the console did not do it ({settled.code}): {settled.message}", file=err)
         return 1
-    return _unknown(err, settled.code, settled.message, latch_dir)
+    return _unknown(err, settled.code, settled.message, latch_dir, console_id)
 
 
-def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None) -> int:
+def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None, console_id: str | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina remove: {code}", latch_dir)
+        latchfiles.write_pending(f"rosalina remove: {code}", latch_dir, console_id=console_id or latchfiles.ONE_CONSOLE_ID)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."

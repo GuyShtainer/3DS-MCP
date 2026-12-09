@@ -439,7 +439,7 @@ def _rosalina(args: argparse.Namespace) -> int:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
         return run_remove(sys.stdout, sys.stderr, target=target, assume_yes=args.yes, is_tty=sys.stdin.isatty(),
-                          latch_dir=None if console_id is None else console_state_dir(console_id))
+                          latch_dir=None if console_id is None else console_state_dir(console_id), console_id=console_id)
     if args.rosalina_cmd == "update":
         from threeds_mcp.config import read_rosalina_key
         from threeds_mcp.link.client import LinkTarget
@@ -452,7 +452,8 @@ def _rosalina(args: argparse.Namespace) -> int:
         except ConfigError as exc:
             print(f"3ds-mcp: {exc}", file=sys.stderr)
             return 2
-        return run_update(sys.stdout, sys.stderr, target=target, build_dir=args.build_dir, set_name=args.set_name)
+        return run_update(sys.stdout, sys.stderr, target=target, build_dir=args.build_dir, set_name=args.set_name,
+                          latch_dir=None if console_id is None else console_state_dir(console_id), console_id=console_id)
     from threeds_mcp.rosalina.check import run_check
 
     if getattr(args, "set_name", None) and args.sd is None and args.ftp is None:

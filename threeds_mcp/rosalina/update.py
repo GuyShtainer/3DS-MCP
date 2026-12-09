@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
-from threeds_mcp.config import state_dir
+from threeds_mcp.config import ONE_CONSOLE_ID, state_dir
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import ResultKind
 from threeds_mcp.link.fsops import FsOps
@@ -28,8 +28,11 @@ def run_update(
     build_dir: Path | None = None,
     set_name: str | None = None,
     link_factory: Callable[[link.LinkTarget], link.Link] = link.Link,
+    latch_dir: Path | None = None,
+    console_id: str | None = None,
 ) -> int:
-    """Check the build file on this Mac, send it as SELF_UPDATE and report."""
+    """Check the build file on this Mac, send it as SELF_UPDATE and report. ``latch_dir`` and ``console_id`` are the console's own
+    state folder and id (``--console``); None is today's single state folder and ``n1``."""
     if target is None:
         print("3ds-mcp rosalina update: no link key is stored; pair first (`3ds-mcp pair`), or use `rosalina install`.", file=err)
         return 2
@@ -45,7 +48,7 @@ def run_update(
         with link_factory(target) as lk:
             settled = FsOps(lk).self_update(build.data, number)
     except KeyboardInterrupt:  # the human cut the settle short; the request may have gone out, so latch (safe side)
-        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.")
+        return _unknown(err, "interrupted", "the run was interrupted (Ctrl-C) while the answer was awaited.", latch_dir, console_id)
     if settled.kind is ResultKind.OK:
         print(f"staged: {label}, sha {short}. The console read the file back from its card and checked it; nothing is "
               f"renamed yet. On the console's MCP page press A to use it from the next boot, or X to discard it. The page "
@@ -58,12 +61,12 @@ def run_update(
         print(f"3ds-mcp rosalina update: the console did not stage it ({settled.code}): {settled.message} The staged "
               f"file is deleted; the installed module is unchanged.", file=err)
         return 1
-    return _unknown(err, settled.code, settled.message)
+    return _unknown(err, settled.code, settled.message, latch_dir, console_id)
 
 
-def _unknown(err: TextIO, code: str, message: str) -> int:
+def _unknown(err: TextIO, code: str, message: str, latch_dir: Path | None = None, console_id: str | None = None) -> int:
     try:  # N10: an UNKNOWN latches the server too; the guard loads this record at its start
-        latchfiles.write_pending(f"rosalina update: {code}", state_dir())
+        latchfiles.write_pending(f"rosalina update: {code}", latch_dir or state_dir(), console_id=console_id or ONE_CONSOLE_ID)
         latched = "the server is latched: clear it with c in the guard window after the check."
     except OSError as exc:
         latched = f"the latch record could not be written ({exc.__class__.__name__}); latch the server by hand."

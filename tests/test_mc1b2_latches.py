@@ -23,14 +23,26 @@ from threeds_mcp.server.latchfiles import PENDING_LATCH_FILE, Entry, clear_entri
 from threeds_mcp.server.results import Reason
 
 pytestmark = pytest.mark.anyio
-SERVER = Path(__file__).resolve().parents[1] / "threeds_mcp" / "server"
+PACKAGE = Path(__file__).resolve().parents[1] / "threeds_mcp"
+SERVER = PACKAGE / "server"
 
 
 # ------------------------------------------------------------------------------------------------ R2-S1: the structural test
+def _is_bare_state_dir(node: ast.expr) -> bool:
+    """True for a literal ``state_dir()`` call: n1's root folder, whatever console the caller means."""
+    return isinstance(node, ast.Call) and not node.args and (
+        (isinstance(node.func, ast.Name) and node.func.id == "state_dir")
+        or (isinstance(node.func, ast.Attribute) and node.func.attr == "state_dir"))
+
+
 def _calls_without_folder() -> list[str]:
-    """Every ``write_pending`` / ``read_latch`` call in ``threeds_mcp/server/`` that names no folder."""
+    """Every ``write_pending`` / ``read_latch`` call anywhere in ``threeds_mcp/`` (server, cli, rosalina, run, gdb ...) that names no
+    folder, names a bare ``state_dir()`` as the folder, or (for ``write_pending``) names no ``console_id``. B1: ``rosalina update``
+    got past a test that scanned only ``server/`` and accepted any folder."""
     bad: list[str] = []
-    for path in sorted(SERVER.glob("*.py")):
+    for path in sorted(PACKAGE.rglob("*.py")):
+        if path.name == "latchfiles.py":
+            continue  # the definitions and their own default
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, ast.Call):
                 continue
@@ -39,9 +51,12 @@ def _calls_without_folder() -> list[str]:
             if name not in ("write_pending", "read_latch"):
                 continue
             needed = 2 if name == "write_pending" else 1
-            has_kw = any(k.arg == "directory" for k in node.keywords)
-            if len(node.args) < needed and not has_kw:
-                bad.append(f"{path.name}:{node.lineno} {name}")
+            folder = node.args[needed - 1] if len(node.args) >= needed else next((k.value for k in node.keywords if k.arg == "directory"), None)
+            where = f"{path.relative_to(PACKAGE).as_posix()}:{node.lineno} {name}"
+            if folder is None or _is_bare_state_dir(folder):
+                bad.append(where)
+            elif name == "write_pending" and not any(k.arg == "console_id" for k in node.keywords):
+                bad.append(f"{where} (no console_id)")
     return bad
 
 
