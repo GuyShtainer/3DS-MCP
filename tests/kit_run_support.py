@@ -57,6 +57,8 @@ class Arm:
 
     def __init__(self, rig: KitAppRig) -> None:
         self.rig, self.title_launches, self.catches = rig, [], []
+        self.kills: list[str] = []
+        self.killable = True
 
     async def launch(self, session: Any, manifest: Manifest, *, catch: bool = False) -> Any:
         if manifest.name == KIT.name:
@@ -69,6 +71,10 @@ class Arm:
 
     async def owe_disarm(self, session: Any, name: str) -> str | None:
         return await self.rig.owe_disarm(session, name)
+
+    async def kill(self, session: Any, manifest: Manifest) -> bool:
+        self.kills.append(manifest.name)
+        return self.killable
 
 
 @dataclass
@@ -84,7 +90,7 @@ class Rig:
     vetted: list[Path] = field(default_factory=list)
 
 
-def make(tmp_path: Path, *, hits: tuple[scan.Hit, ...] = (), untracked: str | None = None, guard_yes: bool = True, owned_check: bool = True) -> Rig:
+def make(tmp_path: Path, *, hits: tuple[scan.Hit, ...] = (), untracked: str | None = None, guard_yes: bool = True, owned_check: bool = True, run_dir: Path | None = None) -> Rig:
     rig = KitAppRig()
     rig.app.allow(f"{LISTED}\n{OWNED}\n")
     rig.app.owned("0004000000abcd00 1 4096\nend = 1\n")
@@ -99,7 +105,8 @@ def make(tmp_path: Path, *, hits: tuple[scan.Hit, ...] = (), untracked: str | No
             raise scan.Untracked(untracked)
         return scan.Vetted(path.read_bytes(), None, hits)  # type: ignore[arg-type]
 
-    deps = RunDeps(Manifests(), arm, "n1", ledger, vet=vet, owned=(lambda t: t == OWNED) if owned_check else None,
-                   guard_of=lambda session: guard, log=log)
+    deps = RunDeps(Manifests(), arm, "n1", ledger, vet=vet, owned=(lambda t: t == OWNED) if owned_check else (lambda t: True),
+                   guard_of=lambda session: guard, log=log, catch_live=lambda: False, faulted=lambda t: False, run_dir=lambda: run_dir,
+                   kill=arm.kill)
     tools = {s.name: s.fn for s in build_kit_tools(client, deps)}
     return Rig(rig, client, deps, guard, log, ledger, arm, tools, seen)

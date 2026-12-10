@@ -146,3 +146,12 @@ async def test_without_the_deps_the_tool_is_kit_absent(tmp_path, gx):
     with pytest.raises(Refused) as caught:
         await tool(SESSION, local_3gx=str(gx), app="listed-app")
     assert caught.value.reason is Reason.KIT_ABSENT
+
+
+async def test_loader_unknown_is_refused_before_any_put(tmp_path, gx):
+    """H2: the status answers ``loader=unknown``: fail closed."""
+    r = make(tmp_path)
+    r.rig.app.loader_unknown = True
+    with pytest.raises(Refused) as caught:
+        await r.tools["n3ds_plugin_run"](SESSION, local_3gx=str(gx), app="listed-app")
+    assert caught.value.reason is Reason.PLUGIN_LOADER_OFF and r.rig.puts == [] and r.arm.title_launches == []

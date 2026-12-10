@@ -161,11 +161,11 @@ class EffectLedger:
         return list(self._tags.get(console_id, []))
 
     def audit(self, run_dir: Path | None, console_id: str, pid: int, name: str, effect: str, target: str, length: int,
-              old: bytes, new: bytes, result: str) -> dict[str, Any]:
+              old: bytes | None, new: bytes, result: str) -> dict[str, Any]:
         """One JSON line of ``<run>/effects.jsonl`` (R15): Mac time, console, pid, manifest name, effect, address or file, length,
         SHA-256 of old and new, result. No bytes. Built but not written when there is no run folder."""
         line = {"time": time.time(), "console": console_id, "pid": pid, "name": name, "effect": effect, "target": target,
-                "length": length, "old_sha256": sha256_of(old), "new_sha256": sha256_of(new), "result": result}  # fmt: skip
+                "length": length, "old_sha256": None if old is None else sha256_of(old), "new_sha256": sha256_of(new), "result": result}  # fmt: skip
         if run_dir is None:
             return line
         run_dir.mkdir(parents=True, exist_ok=True)

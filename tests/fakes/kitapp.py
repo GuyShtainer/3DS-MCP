@@ -568,6 +568,7 @@ class FakeKitApp:
         self.running: list[int] = []  # title ids of running processes
         self.loader_on = True
         self.game_patching_on = True
+        self.loader_unknown = False  # the status answers loader=unknown (kitops.c:545)
         self.plugin_paths: list[str] = []  # every plugin_next the app accepted
         self.mod_writes: list[list[str]] = []  # the target paths of every mod_write that finished
         self.no_hook = False  # start the journal with no path hook (a build that forgot to wire kitwire): every write path is refused
@@ -648,6 +649,10 @@ class FakeKitApp:
                 self._write_result(n, crc_line, "REFUSED", k.j_word(arc).decode(), last_req(), {})
                 k.j_req_done(j, n)
                 return
+        if op == "mod_write" and any(not (r.startswith("romfs/") or r == "code.ips") for r in self._mod_files(rq)):
+            self._write_result(n, crc_line, "REFUSED", "path_not_allowed", last_req(), {"detail": "the staged folder holds more than romfs and code.ips"})
+            k.j_req_done(j, n)
+            return  # kitops.c:428-431, :763
         scan = self._mod_scan(rq) if op == "mod_write" else None
         verdict, bound = env.decide(rq, scan)
         if verdict != "ok":
@@ -665,7 +670,8 @@ class FakeKitApp:
             k.j_status(j, run.encode(), C.byref(st))
             return "OK", "", {"unsure": ",".join(str(s) for s in st.unsure[: st.n_unsure]) or "none",
                               "would_undo": ",".join(str(s) for s in st.would_undo[: st.n_would]) or "none",
-                              "loader": int(self.loader_on), "game_patching": int(self.game_patching_on)}  # fmt: skip
+                              "loader": "unknown" if self.loader_unknown else ("on" if self.loader_on else "off"),
+                              "game_patching": "on" if self.game_patching_on else "off"}  # fmt: skip  (kitops.c:545-546)
         if op == "undo":
             rep = JReport()
             rc = k.j_undo_all(j, C.byref(rep)) if rq.undo_all else k.j_undo_from(j, rq.seq, C.byref(rep))
@@ -703,7 +709,7 @@ class FakeKitApp:
         first = last = 0
         targets: list[str] = []
         for rel in self._mod_files(rq):
-            target = f"/luma/titles/{title}/code.ips" if rel == "code.ips" else f"/luma/titles/{title}/romfs/{rel}"
+            target = f"/luma/titles/{title}/code.ips" if rel == "code.ips" else f"/luma/titles/{title}/{rel}"
             seq = C.c_uint32(0)
             if k.j_alloc_seq(j, C.byref(seq)) != KITJ_OK:
                 return "FAILED", "journal_error", {}
@@ -795,10 +801,6 @@ class KitAppRig:
         self.launches = 0
         self.disarms: list[str] = []
         self.on_launch: Callable[[FakeKitApp], None] | None = None
-
-    async def put_file(self, path: str, data: bytes) -> None:
-        self.puts.append(path)
-        self.app.card.put(path, data)
 
     async def put_file(self, path: str, data: bytes) -> None:
         self.puts.append(path)

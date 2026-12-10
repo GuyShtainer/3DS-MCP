@@ -8,6 +8,7 @@ tool is REFUSED ``kit_absent`` and sends nothing.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,11 +19,11 @@ import anyio
 from threeds_mcp.gdb.catch import CATCH_DEFAULT
 from threeds_mcp.install import scan
 from threeds_mcp.kit.client import SAVE_OPS, Arming, KitClient, KitReply
-from threeds_mcp.run.effects import CODE_IPS, PLUGIN, ROMFS_MOD, EffectLedger, local_file_arg
+from threeds_mcp.run.effects import CODE_IPS, KIT_EFFECTS, PLUGIN, ROMFS_MOD, EffectLedger, local_file_arg
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.results import Reason, Refused, ToolResult, ok
+from threeds_mcp.server.results import Reason, Refused, ToolResult, Unknown, ok
 from threeds_mcp.server.spec import Kind, ToolSpec
 
 if TYPE_CHECKING:
@@ -55,13 +56,14 @@ class RunDeps:
     arming: Arming
     console_id: str
     effects: EffectLedger
-    vet: Callable[[Path], scan.Vetted] | None = None  # R10.1 and R10.2: raises ``scan.Untracked``; None means no build record is reachable
-    owned: Callable[[str], bool] | None = None  # is this 16-hex title one the developer owns (the owned list)? None: the kit's own rule decides
-    guard_of: Callable[[Any], Any] = lambda session: getattr(getattr(session, "console", None), "guard", None)
-    log: scan.ApprovalLog | None = None  # the private grant log; a yes that cannot be logged is a no
-    catch_live: Callable[[], bool] = lambda: False
-    faulted: Callable[[str], bool] = lambda title: False  # the title is stopped on a fault under this server's catch
-    run_dir: Callable[[], Path | None] = lambda: None  # for ``effects.jsonl``
+    vet: Callable[[Path], scan.Vetted] | None  # R10.1 and R10.2: raises ``scan.Untracked``; None means no build record is reachable (REFUSED)
+    owned: Callable[[str], bool]  # is this 16-hex title one the developer owns (the owned list)? Required: no default decides for the wiring
+    guard_of: Callable[[Any], Any]  # the session's guard window (None from it: every yes is a no)
+    log: scan.ApprovalLog  # the private grant log; a yes that cannot be logged is a no
+    catch_live: Callable[[], bool]
+    faulted: Callable[[str], bool]  # the title is stopped on a fault under this server's catch
+    run_dir: Callable[[], Path | None]  # for ``effects.jsonl``
+    kill: Callable[[Any, Manifest], Awaitable[bool]]  # N9: end a title and prove it gone (``LaunchArming.kill``); False when it cannot be ended
     shot: Callable[[Any], Awaitable[dict[str, Any]]] | None = None  # the first screen after the launch, when the wiring has one
 
 
@@ -100,11 +102,10 @@ async def _ask_code_ips(session: Any, d: RunDeps, name: str, data: bytes) -> Non
             said = "yes" if yes else (getattr(answer, "reason", "") or "no")
         except OSError:
             said = "the guard did not answer"
-    if d.log is not None:
-        try:
-            d.log.append("code_ips", name, f"{len(data)} bytes", "yes" if yes else f"no: {said}")
-        except OSError:
-            yes = False
+    try:
+        d.log.append("code_ips", name, f"{len(data)} bytes", "yes" if yes else f"no: {said}")
+    except OSError:
+        yes = False
     if not yes:
         raise Refused(Reason.KIT_REFUSED, f"code.ips needs the human's yes at the guard window ({said})")
 
@@ -118,13 +119,32 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
             raise Refused(Reason.KIT_ABSENT, "the kit app is not installed with a reviewed hash")
         return kit
 
+    launched: dict[str, Manifest] = {}  # title id -> the manifest this server launched with a kit effect (N9's kill list)
+
+    async def end_running_titles(session: GateSession, d: RunDeps) -> list[str]:
+        """N9, R15 "The end": kill every title launched with a mod, plugin or code.ips of this run before ``undo all``. The names of
+        the ones that could not be ended (the kit app cannot start while one runs; its files wait for the next kit start's undo)."""
+        stuck: list[str] = []
+        for title, manifest in list(launched.items()):
+            if not KIT_EFFECTS.intersection(d.effects.live_effects(d.console_id, title)):
+                continue
+            if not await d.kill(session, manifest):
+                stuck.append(manifest.name)
+        return stuck
+
     async def n3ds_kit_status(session: GateSession, undo_all: bool = False) -> ToolResult:
         """Ask the kit app what it allows and what is open: its allow-lists, the plugin loader and game patching state, the journal's last
         lines, every open unsure seq and every not-undone change it would undo (status undoes nothing). With undo_all=true it sends
         the op undo with seq=all instead (the end of a run that used locale or mod_write; n3ds_run_end sends no kit packet) and
         answers the seqs undone. REFUSED catch_live while a catch is live. UNKNOWN kit_no_result when the kit app left no answer
         of ours: look at the journal before anything else."""
-        reply = await need().status(session, undo_all=undo_all)
+        client = need()
+        if undo_all and deps is not None:
+            stuck = await end_running_titles(session, deps)
+            if stuck:
+                return ok(f"not undone: {', '.join(stuck)} could not be ended; its files stay for the next run's first kit write or undo "
+                          "(the kit app cannot start while the title runs)", stuck=stuck)
+        reply = await client.status(session, undo_all=undo_all)
         return _result(reply, "undone: see the seqs" if undo_all else "kit status")
 
     async def n3ds_kit_save(session: GateSession, title: str, op: str, copy: int = 0) -> ToolResult:
@@ -140,9 +160,9 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
 
     async def n3ds_kit_locale(session: GateSession, title: str, region: str = "", language: str = "", clear: bool = False) -> ToolResult:
         """Set (region and language) or clear (clear=true) a title's Luma locale file through the kit app. The change is undone by
-        n3ds_kit_status(undo_all=true) or by the next kit write or undo. REFUSED game_patching_off when Luma's game patching is off."""
+        n3ds_kit_status(undo_all=true) or by the next run's first kit write or undo. REFUSED game_patching_off when Luma's game patching is off."""
         reply = await need().locale(session, title, region, language, clear)
-        return _result(reply, "locale changed; undone by undo_all or the next kit write or undo")
+        return _result(reply, "locale changed; undone by undo_all or the next run's first kit write or undo")
 
     def run_deps() -> RunDeps:
         if deps is None:
@@ -170,6 +190,7 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
         title = manifest.title_id.upper()
         for effect in effects:
             d.effects.begin(d.console_id, title, effect)
+        launched[title] = manifest
         process = await d.arming.launch(session, manifest, catch=catch)
         data: dict[str, Any] = {"app": manifest.name, "pid": getattr(process, "pid", None), "catch": catch}
         if d.shot is not None:
@@ -207,7 +228,7 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
     async def n3ds_mod_run(session: GateSession, files: dict[str, str], app: str, catch: bool = CATCH_DEFAULT) -> ToolResult:
         """Run a manifest app with game files replaced. files maps a target path under the title's romfs/ (or code.ips) to a local file
         of yours. The kit app writes them where Luma's game patching reads them, the app is launched, and the change is undone at the
-        run's end by n3ds_kit_status(undo_all=true) (n3ds_run_end only names it) or by the kit's next write. A code.ips is only
+        run's end by n3ds_kit_status(undo_all=true) (n3ds_run_end only names it) or by the next run's first kit write. A code.ips is only
         for a title you own, needs the human's yes at the guard window every time, needs this run's save and extdata copies first
         (n3ds_kit_save) and tags the verdict "code patched". REFUSED game_patching_off when Luma's game patching is off, catch_live
         while a catch is live.
@@ -225,28 +246,54 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
         data_of = await _read_all(paths)
         if patched:
             await _ask_code_ips(session, d, manifest.name, data_of["code.ips"])
-        reply = await client.mod_write(session, title, data_of)
         effects = ((CODE_IPS,) if patched else ()) + ((ROMFS_MOD,) if any(rel != "code.ips" for rel in paths) else ())
-        run_dir = d.run_dir()
-        for rel, data in sorted(data_of.items()):
-            d.effects.audit(run_dir, d.console_id, 0, manifest.name, CODE_IPS if rel == "code.ips" else ROMFS_MOD, rel, len(data), b"", data, "written")
+        # R15: the live records come BEFORE the step that changes the card: a failure after them leaves them for ``undo_all``
         if patched:
-            d.effects.open_entry(d.console_id, CODE_IPS, title)
+            d.effects.open_entry(d.console_id, CODE_IPS, title)  # an OSError here means: do not write
             d.effects.tag(d.console_id, Tag.CODE_PATCHED)
-        info = await launch(session, d, manifest, catch, effects)
+        for effect in effects:
+            d.effects.begin(d.console_id, title, effect)
+        run_dir = d.run_dir()
+
+        def audit(result: str) -> None:
+            for rel, data in sorted(data_of.items()):
+                d.effects.audit(run_dir, d.console_id, 0, manifest.name, CODE_IPS if rel == "code.ips" else ROMFS_MOD, rel, len(data), None, data, result)
+
+        try:
+            reply = await client.mod_write(session, title, data_of)
+        except Refused:
+            for effect in effects:
+                d.effects.finish(d.console_id, title, effect)  # the kit refused: nothing changed, nothing to undo
+            if patched:
+                with contextlib.suppress(OSError):
+                    d.effects.close_entry(d.console_id, CODE_IPS, title)
+            with contextlib.suppress(OSError):
+                audit("refused")
+            raise
+        except Unknown:
+            with contextlib.suppress(OSError):
+                audit("unknown")
+            raise  # the card may have changed: the records stay
+        except BaseException:
+            with contextlib.suppress(OSError):
+                audit("failed")
+            raise
+        audit("written")
+        info = await launch(session, d, manifest, catch, ())
         text = f"{len(data_of)} file(s) written for {manifest.name} and launched; undone at run end (n3ds_kit_status undo_all)"
         return ok(text + (f"; {CODE_PATCHED_WORDS}" if patched else ""), files=len(data_of), journal=reply.journal,
                   **({"tags": [CODE_PATCHED_WORDS]} if patched else {}), **info)
 
-    def spec(fn: Callable[..., object], seconds: float, extra: frozenset[Reason]) -> ToolSpec:
-        return ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", ToolBudget.of(seconds), needs_gdb=True, reasons=COMMON | extra)  # type: ignore[arg-type]
+    def spec(fn: Callable[..., object], seconds: float, extra: frozenset[Reason], flag: str | None = None) -> ToolSpec:
+        return ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", ToolBudget.of(seconds), needs_gdb=True, reasons=COMMON | extra,
+                        requires_flag=flag)  # type: ignore[arg-type]
 
     return [
         spec(n3ds_kit_status, KIT_CALL_BUDGET_S, frozenset()),
         spec(n3ds_kit_save, SAVE_CALL_BUDGET_S, SAVE_ONLY),
         spec(n3ds_kit_locale, KIT_CALL_BUDGET_S, frozenset({Reason.GAME_PATCHING_OFF})),
-        spec(n3ds_plugin_run, RUN_CALL_BUDGET_S, PLUGIN_ONLY | RUN_COMMON),
-        spec(n3ds_mod_run, RUN_CALL_BUDGET_S, MOD_ONLY | RUN_COMMON),
+        spec(n3ds_plugin_run, RUN_CALL_BUDGET_S, PLUGIN_ONLY | RUN_COMMON, "link_launch_app"),
+        spec(n3ds_mod_run, RUN_CALL_BUDGET_S, MOD_ONLY | RUN_COMMON, "link_launch_app"),
     ]
 
 

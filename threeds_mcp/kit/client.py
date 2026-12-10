@@ -399,8 +399,9 @@ class KitClient:
         """Arm one 3GX for the title's next load: REFUSED ``plugin_loader_off`` (a status call first, before any put), put the file
         at ``plugins/<sha256>.3gx``, send ``plugin_next``. The caller launches the title."""
         title = self._title(title)
-        if (await self.status(session)).fields.get("loader") == "0":
-            raise Refused(Reason.PLUGIN_LOADER_OFF, "the kit app reports Luma's plugin loader off")
+        loader = (await self.status(session)).fields.get("loader")
+        if loader != "on":  # kitops.c:545: on, off or unknown; anything but on refuses (fail closed) before any put
+            raise Refused(Reason.PLUGIN_LOADER_OFF, f"the kit app reports Luma's plugin loader {loader or 'unreported'}")
         path = f"{INBOX}/plugins/{hashlib.sha256(data).hexdigest()}.3gx"
         await self._put(path, data)
         answer, n = await self._call(session, "plugin_next", {"title": title, "path": path})
@@ -413,14 +414,15 @@ class KitClient:
         bad = [rel for rel in files if not _REL.fullmatch(rel) or ".." in rel.split("/")]
         if not files or bad:
             raise Refused(Reason.BAD_ARGUMENT, f"files names paths of letters, digits, . _ - and / under romfs/ (or code.ips); bad: {bad[:3] or 'none given'}")
-        if (await self.status(session)).fields.get("game_patching") == "0":
-            raise Refused(Reason.GAME_PATCHING_OFF, "the kit app reports Luma's game patching off")
+        patching = (await self.status(session)).fields.get("game_patching")
+        if patching != "on":  # kitops.c:546: on or off; anything but on refuses before any put
+            raise Refused(Reason.GAME_PATCHING_OFF, f"the kit app reports Luma's game patching {patching or 'unreported'}")
         digest = hashlib.sha256()
         for rel in sorted(files):
             digest.update(rel.encode("ascii") + b"\0" + hashlib.sha256(files[rel]).digest())
         folder = f"{INBOX}/mods/{self._run}-{digest.hexdigest()[:8]}"
         for rel in sorted(files):
-            await self._put(f"{folder}/{rel}", files[rel])
+            await self._put(f"{folder}/{rel if rel == 'code.ips' else 'romfs/' + rel}", files[rel])  # kitops.c:428-431: romfs/ or code.ips at the top
         answer, n = await self._call(session, "mod_write", {"title": title, "from": folder})
         return self._reply(answer, n)
 
