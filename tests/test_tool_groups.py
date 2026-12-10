@@ -55,7 +55,8 @@ from threeds_mcp.server.groups import (
     select_tools,
 )
 from threeds_mcp.server.registry import Registry
-from threeds_mcp.server.results import ResultClass
+from threeds_mcp.server.fixlines import FIX_LINES
+from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.tools import build_small_tools
 from threeds_mcp.server.wiring import build_wiring
@@ -334,7 +335,8 @@ async def test_assemble_gives_the_gate_a_group_hint(monkeypatch):
     assert hidden.cls is ResultClass.REFUSED and hidden.reason is not None and hidden.reason.value == "not_registered"
     assert hidden.text.startswith("n3ds_swipe: ") and "tools" in hidden.text and "restart" in hidden.text
     ghost = await gate.run(ToolSpec("n3ds_ghost", n3ds_t_press, Kind.CONSOLE, "g"), {}, body, "toolu_ghost")
-    assert ghost.text == "n3ds_ghost"  # not hidden by the group: no hint
+    line = FIX_LINES[Reason.NOT_REGISTERED][0]  # K16: the reason's fix line ends the text
+    assert ghost.text == f"n3ds_ghost {line}"  # not hidden by the group: no hint
     assert rig.guard.plays == [] and rig.fence.consumed == []
 
 

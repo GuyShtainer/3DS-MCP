@@ -6,7 +6,7 @@ their own kind is in ``kinds`` and the text does not already end with it. The UN
 ``reviews/KIT-S0-ASBUILT.md``: "press A to save the crash file, then clear the latch"), but a kind not in ``kinds`` never
 gets the line, since "nothing was sent" would be false on an UNKNOWN. A lane that adds a kit reason adds its member to
 ``Reason`` and its line here, in the same commit, and a row to the reason table of section 2.0 (append-only).
-K16 later fills the lines for every reason that predates the kit.
+K16 filled the lines for every reason that predates the kit, so every ``Reason`` has one; a kind a line is not for never gets it.
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ STIMULUS_BUSY_PREFIX = "another picture or sound holds"  # the text of an AUDIO_
 STIMULUS_BUSY_LINE = "Another picture or sound is on the Mac's screen or speakers (the holder is named); ask again when it ends."
 
 R, F, U = ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN
+R_ONLY, F_ONLY, U_ONLY = frozenset({R}), frozenset({F}), frozenset({U})
+RF, RU, FU, RFU = frozenset({R, F}), frozenset({R, U}), frozenset({F, U}), frozenset({R, F, U})
 
 FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     # K1 (catch runs)
@@ -139,6 +141,110 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.RECORD_OPEN: ("That record is still being written; wait for n3ds_record to finish, then ask again.", frozenset({R})),
     # K13
     Reason.EMULATOR_UNAVAILABLE: ("The emulator harness is not installed here; install libazahar-py (or run the emulator half on the PC worker), then ask again.", frozenset({R})),
+    # K16: the reasons that predate the kit (the tools' own codes). A line that says nothing about what was sent is for every kind the code raises it as.
+    # Gate, steps 1 to 7.
+    Reason.NOT_REGISTERED: ("That tool is not registered on this server; check its name and the tool group the server started with, then ask again.", R_ONLY),
+    Reason.INERT: ("The server is inert; fix the console setting its start-up report names, restart it, then ask again.", R_ONLY),  # no raise site today
+    Reason.FLAG_OFF: ("A permission is off on the console (the text names it); turn it on at the console by hand, then ask again.", R_ONLY),
+    Reason.FENCE_NO_RECORD: ("The call has no fence record; the AI asks again as a new call, not a replay.", R_ONLY),
+    Reason.FENCE_UNAVAILABLE: ("The fence could not be checked, so the call was stopped; ask again, and read the server log if it repeats.", R_ONLY),
+    Reason.LOCK_HELD: ("Another server session holds the machine lock (its pid is named); end that session or wait for it, then ask again.", R_ONLY),
+    Reason.STATE_DIR_UNUSABLE: ("The server's state folder cannot be written; free space or fix its permissions, then ask again.", RF),
+    Reason.BUSY: ("Another job of this server is still running; wait for it to end or cancel it, then ask again.", RF),
+    Reason.LATCH_SET: ("An earlier UNKNOWN latched the server; look at the console, then clear the latch before anything else.", R_ONLY),
+    Reason.GUARD_UNREACHABLE: ("The guard window did not answer; start the guard app on the Mac, then ask again.", R_ONLY),
+    Reason.GUARD_TOO_OLD: ("The guard app is older than this server needs; update the guard app, then ask again.", R_ONLY),
+    Reason.GUARD_NOT_BOUND: ("Answer the bind prompt in the guard window (its code is named), then ask again.", R_ONLY),
+    Reason.LEASE_NONE: ("Grant a lease in the guard window, then ask again.", R_ONLY),
+    Reason.LEASE_SHORT: ("The guard's lease is shorter than this call needs; grant a longer lease in the guard window, then ask again.", R_ONLY),
+    Reason.LUMA_VERSION: ("This Luma3DS version is not accepted (the accepted ones are named); update or roll back Luma by hand, then ask again.", RF),
+    Reason.DEBUGGER_OFF: ("Enable the debugger in Rosalina's menu on the console, by hand, then ask again.", RF),
+    Reason.GDB_UNAVAILABLE: ("The debugger connection is not usable; check that the debugger is on and the console answers, then ask again.", RF),
+    Reason.BAD_ARGUMENT: ("An argument is wrong or not allowed; read the text above, fix that argument, then ask again.", RF),
+    Reason.CONTEXT_UNKNOWN: ("The server does not know which screen the console is on; look at it (n3ds_screenshot), set it with n3ds_context, then ask again.", RF),
+    Reason.PLAY_FAILED: ("The input did not play out; look at the console (n3ds_screenshot) to see where it stands, clear the latch if one is set, then try again.", FU),
+    Reason.GUARD_LOST: ("The guard went away during a play and neutral was sent directly; restart the guard, look at the console, then clear the latch.", U_ONLY),
+    Reason.DEADLINE: ("The step ran out of time; look at the console, clear the latch if one is set, then ask again (with a longer timeout if the tool has one).", RFU),
+    Reason.CANCELLED: ("The call was cancelled; look at the console to see what was done, clear the latch if one is set, then ask again.", RFU),
+    Reason.INTERNAL: ("The server hit an unexpected fault; read the text and the server log, look at the console, clear the latch if set, then ask again.", RFU),
+    Reason.BUILD_MISMATCH: ("The running app is not the build the accepted manifest names; build it again, accept its manifest, then ask again.", RF),
+    Reason.HALT_BUDGET: ("That read needs the app halted longer than the halt budget allows; ask for fewer bytes in one call.", R_ONLY),
+    Reason.TARGET_CRASHED: ("The app stopped on a signal while attached; look at the console (n3ds_screenshot), collect the crash, then clear the latch.", U_ONLY),
+    Reason.MENU_UNPROVEN: ("The Rosalina menu may be open; look at the console, close it by hand, call n3ds_context, clear the latch if set, then ask again.", RU),
+    Reason.MENU_COMBO: ("That input holds, or may hold, the Rosalina menu combo; change the buttons so the combo is not held, then ask again.", R_ONLY),
+    Reason.PATH_POLICY: ("That path is outside what the file policy allows; use a path inside the allowed folder or a granted root.", R_ONLY),
+    Reason.STREAM_RUNNING: ("A stream is already running; end it with n3ds_stream_stop, then ask again.", R_ONLY),
+    Reason.NTR_RUNNING: ("The other kind of stream is running, and the two never run together; end it first, then ask again.", R_ONLY),
+    Reason.NO_STREAM: ("No stream is running; start one with n3ds_stream_start.", R_ONLY),
+    Reason.START_IN_PROGRESS: ("A stream start is still connecting, so the stop sent nothing; wait a moment, then ask again.", R_ONLY),
+    Reason.SCREEN_ABSENT: ("That screen is not in the stream or the record; ask for a screen it holds, or start the stream with that screen.", R_ONLY),
+    Reason.HEALTH_DUE: ("The console link was lost; run n3ds_ir_health (test app) or n3ds_screenshot first, then ask again.", R_ONLY),
+    # Install and send.
+    Reason.TEMPLATE_MISMATCH: ("The screen does not match the saved template; look at the console, then take a new template or ask again.", R_ONLY),  # no raise site today
+    Reason.CLOCK_STALE: ("The console clock is stale; let it settle or set it, then ask again.", R_ONLY),  # no raise site today
+    Reason.FBI_VERSION: ("The FBI on the console is not a version this server knows; install the supported one, then ask again.", R_ONLY),  # no raise site today
+    Reason.NO_PROMPT: ("The console showed no prompt where one was needed; look at it (n3ds_screenshot), then ask again.", R_ONLY),  # no raise site today
+    Reason.NO_LAUNCH: ("The app did not launch; look at the console, then launch it again.", R_ONLY),  # no raise site today
+    Reason.WRONG_PROCESS: ("A different process is running than the one asked for; close it, then ask again.", R_ONLY),  # no raise site today
+    Reason.CIA_INVALID: ("The CIA file is not valid; build it again, then send it.", R_ONLY),  # no raise site today
+    Reason.CIA_ENCRYPTED: ("Build the CIA with content 0 unencrypted (its NCCH marked NoCrypto), then send it again; 3DS-MCP never decrypts.", R_ONLY),
+    Reason.NO_PROOF: ("Nothing proved the install; look at the console and its title list, then ask again.", R_ONLY),  # no raise site today
+    Reason.NOT_FBI: ("The program on screen is not FBI; open FBI on the console, then ask again.", R_ONLY),  # no raise site today
+    Reason.NO_LISTENER: ("Nothing listens on the console for the send; open the receiving app (FBI or the network loader), then ask again.", R_ONLY),  # no raise site today
+    Reason.NO_ACK: ("The console never acknowledged the send; check Wi-Fi and the receiving app, then send again.", R_ONLY),  # no raise site today
+    Reason.NO_GET: ("The console never fetched the file; check Wi-Fi and that the receiver is waiting, then send again.", R_ONLY),  # no raise site today
+    Reason.ANSWERED_NO: ("The human did not say yes at the guard window; ask again only when Guy wants it, and wait for his yes.", R_ONLY),
+    Reason.PARTIAL_TRANSFER: ("The transfer stopped part way and the partial file is not usable; send it again.", F_ONLY),
+    Reason.SAVE_IN_TITLE: ("The link installs only titles with no save archive; keep saves on the SD card and build the app with save_size 0.", R_ONLY),
+    Reason.TITLE_MISMATCH: ("The CIA's title ID is not the app's; build the right app, then send it again.", R_ONLY),
+    Reason.SAVE_MISSING: ("A required save file is missing (named above); start the app once so it writes it, then ask again.", R_ONLY),
+    Reason.SAVE_TOO_LARGE: ("The save copy is over the size or time allowed; lower save_copy_kib in the manifest, then ask again.", RF),
+    Reason.SAVE_COPY_SHORT: ("The save copy is shorter than the save; copy it again.", F_ONLY),  # no raise site today
+    Reason.APP_RUNNING: ("The app is running; close it first, then ask again.", R_ONLY),
+    Reason.NOT_KILL_SAFE: ("The app is not safe to close right now; wait until it is idle, then ask again.", R_ONLY),  # no raise site today
+    Reason.NOT_SUSPENDED: ("The app is not suspended; suspend it, then ask again.", R_ONLY),  # no raise site today
+    Reason.NOT_QUIET: ("The console is not quiet; wait until nothing runs on it, then ask again.", R_ONLY),  # no raise site today
+    Reason.FILES_CHANGED: ("The files on the card changed under the tool (the text names them); look at them, then ask again.", R_ONLY),
+    Reason.NEEDS_CONFIRM: ("This needs a human at the guard window; start the guard app, and Guy must say yes.", R_ONLY),
+    # The debug probe.
+    Reason.PROBE_ABSENT: ("The app has no debug probe answering; build it with the probe, start it, wait for its boot block, then ask again.", R_ONLY),
+    Reason.PROBE_ABI: ("The app's probe is too old for that command; build the app again with the current probe, then ask again.", RF),
+    Reason.PROBE_NONCE: ("The boot block's nonce differs from the one the server holds; restart the app so it writes a fresh boot block, then ask again.", R_ONLY),
+    Reason.PROBE_CLOCK: ("The probe's clock fault is named above; restart the app so its clock starts clean, then ask again.", RF),
+    Reason.APP_NOT_RUNNING: ("The app is not running; launch it, then ask again.", R_ONLY),
+    Reason.PROBE_HUSHED: ("A hush window is open for this app (the time left is named); ask again when it ends.", R_ONLY),
+    Reason.PROBE_FRAME_TOO_SLOW: ("That frame needs more time than probe_frame_max_s allows; build the app with a smaller MCPPROBE_FRAME_BYTES.", R_ONLY),
+    Reason.PROBE_NAME_TAKEN: ("That name is taken in the run folder with other bytes; use a new name, or just ask again if the text says the session was renewed.", RF),
+    Reason.PROBE_NO_ANSWER: ("The app gave no answer; check that it runs and has finished the recording, then ask again.", F_ONLY),
+    Reason.PROBE_BAD_ANSWER: ("The app answered something the server cannot read; look at the console, then ask again; if it repeats, rebuild the app.", F_ONLY),
+    Reason.PROBE_NO_FRAME: ("The app was built with frames compiled out; build it with MCPPROBE_FRAME_BYTES above zero.", F_ONLY),
+    Reason.PROBE_NO_EYE: ("The app holds no frame of that eye; ask for another eye or screen.", F_ONLY),
+    Reason.PROBE_TOO_BIG: ("The frame does not fit the app's frame section; rebuild the app with a larger MCPPROBE_FRAME_BYTES.", F_ONLY),
+    Reason.PROBE_TORN: ("The frame changed while it was read; ask again.", F_ONLY),  # no raise site today
+    Reason.PROBE_HELLO_UNANSWERED: ("The hello got no answer and has no expiry, so the app may still act on it; look at the console, then clear the latch.", U_ONLY),
+    Reason.PROBE_HUSH_UNREADABLE: ("A hush may be set and cannot be read; probe tools stay refused until the time named above; look at the console, then clear the latch.", U_ONLY),
+    Reason.PROBE_MARKER_UNSURE: ("The probe marker's state is unsure; look at the console and the app's files, then clear the latch.", U_ONLY),
+    Reason.NOT_SETTLED: ("The region changed but never held still; ask again with a longer timeout_s.", F_ONLY),
+    # The Rosalina-MCP link.
+    Reason.LINK_UNREACHABLE: ("The console is not reachable; wake it, check Wi-Fi and that Rosalina-MCP is on, then ask again.", R_ONLY),
+    Reason.LINK_NOT_PAIRED: ("Pair this server with the console (the pairing step, by hand), then ask again.", RF),
+    Reason.LINK_INERT: ("The link is switched off on the console; turn Rosalina-MCP on there, by hand, then ask again.", R_ONLY),
+    Reason.LINK_BAD_KEY: ("The stored key is not the one on the console; pair the two again, by hand, then ask again.", R_ONLY),
+    Reason.LINK_UNSUPPORTED: ("The console does not offer that over the link (a stock console or an older link); use the stock route or update Rosalina-MCP.", R_ONLY),
+    Reason.LINK_LOST: ("The link dropped before the answer came; look at the console, then ask again.", F_ONLY),
+    Reason.LINK_ERROR: ("The console answered with an error (its code is in the data); read it, then change the request or ask again.", RF),
+    Reason.LINK_PROTOCOL: ("The peer broke the link rules and the connection was closed; ask again, and update Rosalina-MCP on the console if it repeats.", F_ONLY),
+    Reason.NO_GO: ("The preflight found checks that did not pass (listed above); fix each one, then run n3ds_preflight again.", R_ONLY),
+    Reason.NEEDS_SEED: ("The CIA's content needs a seed, so the console cannot install it from a file; use a title that needs none.", R_ONLY),
+    Reason.TITLE_EXISTS: ("The title is installed and replace is never; remove it on the console by hand, then send again.", R_ONLY),
+    Reason.NOT_OWNED: ("The title is installed but not by this link, and replace is own; remove it on the console by hand, then send again.", R_ONLY),
+    Reason.NOT_GRANTED: ("That folder is outside the granted roots; Guy grants the folder first, then ask again.", R_ONLY),
+    Reason.GRANT_NEVER: ("That folder can never be granted (system and Luma paths, the card root); choose another folder.", R_ONLY),
+    Reason.LINK_UNSETTLED: ("The link could not prove what happened; look at the console, then clear the latch.", U_ONLY),
+    Reason.NOT_BUILT: ("That route needs the kit link, which is not wired on this server; use another route.", R_ONLY),
+    Reason.STREAM_BUSY: ("Both of the Mac's stream slots are in use; stop a stream, then ask again.", R_ONLY),
+    Reason.RECIPE_CONSOLE: ("A step names another console than the run's pin; fix the console in the recipe, then start the run again.", R_ONLY),
+    Reason.CONSOLE_REQUIRED: ("No recipe run is open; start one with n3ds_recipe_start.", R_ONLY),
 }
 
 

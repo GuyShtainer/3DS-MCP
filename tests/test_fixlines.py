@@ -73,18 +73,33 @@ def test_kit_reasons_match_plan():
     assert kit_reasons() <= plan_reasons(), sorted(kit_reasons() - plan_reasons())  # a subset, not equality (rev2)
 
 
-def test_every_kit_reason_has_fix_line():
-    missing = kit_reasons() - {r.value for r in FIX_LINES}
+def test_every_reason_has_fix_line():
+    """K16 (R11): the test widened from the kit reasons to every ``Reason``; a new member without its line fails here."""
+    missing = {r.value for r in Reason} - {r.value for r in FIX_LINES}
     assert not missing, sorted(missing)
-    for reason, (line, _kinds) in FIX_LINES.items():
+    assert kit_reasons() <= {r.value for r in FIX_LINES}
+    for reason, (line, kinds) in FIX_LINES.items():
         assert "\n" not in line and len(line) <= MAX_LINE_CHARS and line.endswith("."), (reason, line)
+        assert kinds and kinds <= {ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN}, reason
 
 
 def test_every_line_is_for_the_kinds_the_plan_table_names():
-    """S5: a line is appended only for the kinds §2.0's Kind column gives the reason (UNKNOWN rows included)."""
+    """S5: a line is appended only for the kinds §2.0's Kind column gives the reason (UNKNOWN rows included).
+
+    The table lists kit reasons only; a reason that predates the kit has its kinds from the code that raises it (K16)."""
     kinds = plan_kinds()
     for reason, (_line, carried) in FIX_LINES.items():
-        assert {k.value for k in carried} == kinds[reason.value], reason
+        if reason.value in kinds:
+            assert {k.value for k in carried} == kinds[reason.value], reason
+
+
+def test_a_pre_kit_reason_shows_its_line_on_each_kind_it_is_for():
+    """K16: the line ends the text of a result of a kind it is for, once, and is left off a kind it is not for."""
+    assert refused(Reason.NO_STREAM, "x").text.endswith("start one with n3ds_stream_start.")
+    assert failed(Reason.NO_STREAM, "x").text == "x"  # nothing raises it as FAILED
+    assert unknown(Reason.LINK_UNSETTLED, "x").text.endswith("then clear the latch.")
+    text = refused(Reason.NO_STREAM, "x").text
+    assert refused(Reason.NO_STREAM, text).text == text  # not twice
 
 
 def test_an_unknown_reason_shows_its_fix_line():
@@ -175,6 +190,7 @@ def test_the_plan_table_lists_every_planned_reason():
 def test_refused_and_failed_append_the_fix_line(monkeypatch):
     lines = dict(FIX_LINES)
     lines[Reason.NOT_BUILT] = ("Build it first.", frozenset({ResultClass.REFUSED, ResultClass.FAILED}))
+    del lines[Reason.BUSY]  # every reason has a line since K16; the fixture drops one to show a reason without
     monkeypatch.setattr(fixlines, "FIX_LINES", lines)
     assert refused(Reason.NOT_BUILT, "no tool").text == "no tool Build it first."
     assert refused(Reason.NOT_BUILT).text == "Build it first."
