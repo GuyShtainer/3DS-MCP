@@ -97,8 +97,8 @@ def test_an_unknown_reason_shows_its_fix_line():
     assert unknown(Reason.CATCH_LOST, "x").text.endswith("start a new catch run.")
 
 
-#: Ledger reasons no tool returns yet (K19 declares them with its tools); the enum member and the ledger's own test keep them real.
-LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_no_save_copy", "sound_partial"})  # sound_partial is SW-2c's: the recipe runner returns it, not n3ds_audio_capture
+#: Ledger reasons no tool returns yet (K19 declares ``mem_readback_differs`` with its tools; K11 took ``mem_no_save_copy``); the enum member and the ledger's own test keep them real.
+LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_readback_differs", "sound_partial"})  # sound_partial is SW-2c's: the recipe runner returns it, not n3ds_audio_capture
 
 
 def test_kit_reasons_declared():
@@ -107,7 +107,7 @@ def test_kit_reasons_declared():
 
 
 def test_no_tool_declares_a_reason_it_cannot_return():
-    """S5: ``n3ds_break`` needs no save copy (R15: breakpoints need none), so no tool declares ``mem_no_save_copy`` yet."""
+    """S5: no tool declares a ledger reason it cannot return yet (``n3ds_break`` needs no save copy; ``n3ds_mod_run`` does, K11)."""
     assert not declared_reasons() & LEDGER_REASONS_NO_TOOL_YET, sorted(declared_reasons() & LEDGER_REASONS_NO_TOOL_YET)
 
 

@@ -154,7 +154,7 @@ def test_status_reports_the_flags_and_no_open_ops():
     app = make()
     app.loader_on = False
     result, _, fields = ask(app, 1, "status")
-    assert result == "OK" and fields["unsure"] == "none" and fields["loader"] == "0"
+    assert result == "OK" and fields["unsure"] == "none" and fields["loader"] == "off" and fields["game_patching"] == "on"
 
 
 def test_a_locale_write_is_journalled_and_undo_all_puts_the_file_back():

@@ -570,6 +570,9 @@ class FakeKitApp:
         self.running: list[int] = []  # title ids of running processes
         self.loader_on = True
         self.game_patching_on = True
+        self.loader_unknown = False  # the status answers loader=unknown (kitops.c:545)
+        self.plugin_paths: list[str] = []  # every plugin_next the app accepted
+        self.mod_writes: list[list[str]] = []  # the target paths of every mod_write that finished
         self.no_hook = False  # start the journal with no path hook (a build that forgot to wire kitwire): every write path is refused
         self.runs = 0
         self.answers: list[tuple[int, str, str]] = []  # (n, result, reason) of every answer written
@@ -679,7 +682,8 @@ class FakeKitApp:
             k.j_status(j, run.encode(), C.byref(st))
             return "OK", "", {"unsure": ",".join(str(s) for s in st.unsure[: st.n_unsure]) or "none",
                               "would_undo": ",".join(str(s) for s in st.would_undo[: st.n_would]) or "none",
-                              "loader": int(self.loader_on), "game_patching": int(self.game_patching_on)}  # fmt: skip
+                              "loader": "unknown" if self.loader_unknown else ("on" if self.loader_on else "off"),
+                              "game_patching": "on" if self.game_patching_on else "off"}  # fmt: skip  (kitops.c:545-546)
         if op == "undo":
             rep = JReport()
             rc = k.j_undo_all(j, C.byref(rep)) if rq.undo_all else k.j_undo_from(j, rq.seq, C.byref(rep))
@@ -688,6 +692,11 @@ class FakeKitApp:
             return "OK", "", {"undone": rep.undone, "unsure_new": rep.unsure_new}
         if op == "locale":
             return self._locale(j, rq, run, n)
+        if op == "plugin_next":
+            if not self.card.exists(rq.path.decode()):
+                return "FAILED", "fs_error", {"detail": "plugin file absent"}
+            self.plugin_paths.append(rq.path.decode())
+            return "OK", "", {}
         if op in ("save_out", "ext_out", "save_in", "ext_in", "save_wipe"):
             return self._save(j, rq, op)
         if op == "mod_write":
@@ -705,6 +714,7 @@ class FakeKitApp:
         base = rq.from_.decode()
         files = self._staged(base)
         first = last = 0
+        targets: list[str] = []
         seq = C.c_uint32(0)
         for rel in files:
             rc = k.j_alloc_seq(j, C.byref(seq))
@@ -722,7 +732,9 @@ class FakeKitApp:
                     return "FAILED", "journal_unsure", {"journal": rep.first_unsure}
                 return "FAILED", k.j_word(rc).decode(), {"journal": seq.value}
             last = seq.value
-        return "OK", "", {"seq": first, "last_seq": last, "files": len(files)}
+            targets.append(target.value.decode())
+        self.mod_writes.append(targets)
+        return "OK", "", {"seq": first, "last_seq": last, "journal": last, "files": len(files)}
 
     def _locale(self, j: Any, rq: KitReq, run: str, n: int) -> tuple[str, str, dict[str, Any]]:
         k = core()
@@ -804,9 +816,14 @@ class KitAppRig:
     def __init__(self, app: FakeKitApp | None = None) -> None:
         self.app = app or FakeKitApp()
         self.writes: list[int] = []
+        self.puts: list[str] = []  # every put_file path (the plugin and mod files; a request is a put_request)
         self.launches = 0
         self.disarms: list[str] = []
         self.on_launch: Callable[[FakeKitApp], None] | None = None
+
+    async def put_file(self, path: str, data: bytes) -> None:
+        self.puts.append(path)
+        self.app.card.put(path, data)
 
     async def put_request(self, n: int, data: bytes) -> None:
         self.writes.append(n)

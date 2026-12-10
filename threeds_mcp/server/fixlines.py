@@ -120,6 +120,9 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.RESTORE_PARTIAL: ("The extdata is a mix of old and new files; put back the fresh copy named above with n3ds_kit_save(op=\"ext_in\", copy=<n>), then clear the latch.", frozenset({U})),
     Reason.RESTORE_REFUSED: ("The console refused the restore; keep the current save, or put the fresh copy named above back with n3ds_kit_save(op=\"in\", copy=<n>).", frozenset({F})),
     Reason.GAME_PATCHING_OFF: ("Turn game patching on in Luma's settings (once, by hand), then ask again.", frozenset({R})),
+    Reason.PLUGIN_LOADER_OFF: ("Turn the plugin loader on in the Rosalina menu (once, by hand), then ask again.", frozenset({R})),
+    Reason.TITLE_FAULTED: ("The title is stopped on a fault and cannot run on; read it (n3ds_catch_log), then end the catch.", frozenset({R})),
+    Reason.MEM_READBACK_DIFFERS: ("The bytes read back differ from the ones written (the title may rewrite them); try n3ds_mem_freeze.", frozenset({F})),
     Reason.RESET_PART_FAILED: ("the reset part named failed; the others are listed with their results.", frozenset({F})),
     # K21
     Reason.STEREO_SELFCHECK: (
