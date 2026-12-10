@@ -59,6 +59,9 @@ KINDS = {"out": ("save_out", "save"), "in": ("save_in", "save"), "wipe": ("save_
 SAVE_OPS = tuple(KINDS)
 _TITLE = re.compile(r"[0-9A-Fa-f]{16}")
 _WORD = re.compile(r"[0-9a-z_]{1,16}")
+HB_FOLDER = "/3ds-mcp/kit/hb"
+HB_PATH_MAX, HB_ARGV_MAX = 255, 200  # kitapp/core/kitreq.h KITREQ_PATH_MAX, KITREQ_ARGV_MAX
+_HB_PATH = re.compile(r"/3ds-mcp/kit/hb/[A-Za-z0-9._-]+\.3dsx")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX8 = re.compile(r"[0-9a-f]{8}")
 _RUN = re.compile(r"[0-9a-z]{1,16}")
@@ -379,6 +382,16 @@ class KitClient:
             raise Refused(Reason.BAD_ARGUMENT, "locale takes region and language (1 to 16 of a-z, 0-9, _), or clear=true alone")
         keys = {"title": title, **({"clear": "1"} if clear else {"region": region, "language": language})}
         answer, n = await self._call(session, "locale", keys)
+        return self._reply(answer, n)
+
+    async def hbldr_target(self, session: Any, path: str, argv: str = "") -> KitReply:
+        """``hbldr_target`` (K4b): set the homebrew loader's target to ``path`` (a ``.3dsx`` under ``/3ds-mcp/kit/hb/``) with ``argv``.
+        The kit refuses a path outside that folder too; this check only spares the launch of the kit app for a path it would refuse."""
+        if (not _HB_PATH.fullmatch(path) or ".." in path.split("/") or len(path) > HB_PATH_MAX or len(argv) > HB_ARGV_MAX
+                or not argv.isascii() or not argv.isprintable()):
+            raise Refused(Reason.BAD_ARGUMENT, f"hbldr_target takes a .3dsx path below {HB_FOLDER}/ (no spaces, at most {HB_PATH_MAX} characters) "
+                                               f"and printable ASCII argv of at most {HB_ARGV_MAX} characters")
+        answer, n = await self._call(session, "hbldr_target", {"path": path, "argv": argv})
         return self._reply(answer, n)
 
     async def save(self, session: Any, title: str, op: str, copy: int = 0, extdata: str | None = None) -> KitReply:

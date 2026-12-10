@@ -5,7 +5,7 @@ that cannot happen is never put to the human), the build record and its commit
 (``c10_untracked``), the scan and the human's yes (``c10_scan_hit``), the screen check, and only then the first socket. The tool
 does not open the Homebrew Menu: the AI does (HOME and taps, by template). The tool checks the screen matches the template
 ``hbmenu-netloader``; if it matches ``hbmenu`` it presses Y and checks again. Two-core apps stay ``.cia`` (a ``.3dsx`` cannot
-claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
+claim core 2 reliably). Route ``hbldr`` (K4b) is ``install/hbldr_route.py``: it needs the kit link's seams, and is REFUSED ``not_built`` without them.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from threeds_mcp.files.grants import GrantLog
 from threeds_mcp.input._rules import check_script, configured_combo, forbidden_combos, hold_cap_ms
 from threeds_mcp.input.tools import press_steps
 from threeds_mcp.install import scan
+from threeds_mcp.install.hbldr_route import HbldrRoute, extra_budget_s
 from threeds_mcp.install.kitledger import FILE_NAME, KitEntry, KitLedger
 from threeds_mcp.install import threedslink as tl
 from threeds_mcp.link import client as link
@@ -145,7 +146,8 @@ def run_budget(args: dict[str, Any]) -> ToolBudget:
     except OSError:
         size = 0
     extra = STDIO_EXTRA_S if args.get("stdio") else 0.0
-    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + TIDY_TOTAL_S)
+    rearm = extra_budget_s(size) if args.get("route", "hbldr") == "hbldr" else 0.0  # N8: a bulk put is followed by two re-arms
+    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + TIDY_TOTAL_S + rearm)
 
 
 def repo_of(console: Console, path: Path, base: Path) -> Path | None:
@@ -307,9 +309,10 @@ class _Tidy:
 def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of: Callable[[], str | None] | None = None,
                    log: scan.ApprovalLog | None = None, config_base: Callable[[], Path] = config_dir,
                    port: int = tl.NETLOADER_PORT, stdio_port: int = tl.NETLOADER_PORT, git: Callable[..., Any] | None = None, runner: Any = None, link_files: Any = None,
-                   ops_of: Callable[[Any], Any] = FsOps) -> list[ToolSpec]:
+                   ops_of: Callable[[Any], Any] = FsOps, hbldr: HbldrRoute | None = None) -> list[ToolSpec]:
     """``probe`` and ``host_of`` are given by the wiring (tests give fakes). Without a host, every send is REFUSED. ``runner`` (a
-    ``LinkRunner``) and ``link_files`` (a ``LinkFiles``) switch the kit tidy on; without them nothing is ever deleted."""
+    ``LinkRunner``) and ``link_files`` (a ``LinkFiles``) switch the kit tidy on; without them nothing is ever deleted. ``hbldr`` (K4b) switches route "hbldr" on;
+    without it that route is REFUSED ``not_built`` before anything is read."""
     menu = probe or ScreenMenuProbe(console)
     tidy = _Tidy(console, runner, link_files, ops_of) if runner is not None and link_files is not None else None
     approvals = log if log is not None else GrantLog()
@@ -320,7 +323,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         (at most 16, each at most 128 characters). stdio=true also returns the app's first output lines. The file must come from
         a clean, committed build of a manifest project (its build-record.json; a manifest's repo path may be relative: it is read from the config folder, `..` is refused); a scan lists any reach beyond an ordinary app
         (system services, kernel calls, NAND ids) and then needs the human's yes at the guard window. Open the Homebrew Menu and
-        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet. It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
+        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" (the default; NOT WIRED YET: it answers not_built until the server join lands, so use route "3dslink") puts the file on the SD card, sets the loader's target through the kit app and starts the homebrew host title with a crash catch (stdout is in the catch log); a file over 1 MiB is a bulk put and the start after it re-arms input and the debugger (the reply says so). It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
         arguments = list(args or [])
         if route not in ROUTES:
             return refused(Reason.BAD_ARGUMENT, f"route is one of {', '.join(ROUTES)}")
@@ -329,10 +332,10 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         path = Path(local_file)
         if path.suffix.lower() != ".3dsx":
             return refused(Reason.BAD_ARGUMENT, "local_file must be a .3dsx (a two-core app stays .cia: n3ds_title_install)")
-        if route == "hbldr":
-            return refused(Reason.NOT_BUILT, "route hbldr (K4b) is not built yet; use route=\"3dslink\"")
+        if route == "hbldr" and hbldr is None:
+            return refused(Reason.NOT_BUILT, "route hbldr needs the kit link, which is not wired on this server; use route=\"3dslink\"")
         host = host_of() if host_of else None
-        if not host:
+        if route != "hbldr" and not host:
             return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
         repo = repo_of(console, path, config_base())
         if repo is None:
@@ -346,6 +349,9 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return refused(Reason.C10_SECURE_VALUE, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
         if not approved:
             return refused(Reason.C10_SCAN_HIT, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
+        if route == "hbldr":
+            assert hbldr is not None  # noqa: S101 - refused above
+            return await hbldr.run(session, vetted.data, arguments, path.name)
         screen = await menu.state(session)
         pressed = False
         if screen == "hbmenu":
