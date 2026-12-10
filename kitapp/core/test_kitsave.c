@@ -1081,6 +1081,29 @@ static void test_start_check_planted(void)
 		rc = begin_req(TAG);
 		CHECK(rc == KS_ARCHIVE_UNSURE, "an abegin with fields it cannot read is UNSURE");
 	}
+	/* N1c pattern: two unreadable open lines; the journal write that closes the SECOND fails. The first was already
+	 * settled UNSURE (and closed), so the answer must stay archive_unsure naming it, never a bare journal error. */
+	world_with_copy(KS_KIND_SAVE);
+	{
+		char buf[20000]; char line[500]; char t[40];
+		strcpy(buf, jtext());
+		snprintf(line, sizeof line, "abegin 3 save_in " TITLE " save fresh=9 pre=manifest:xyz copy=1");
+		snprintf(t, sizeof t, " crc=%08lx\n", (unsigned long)crc32_of((const uint8_t *)line, strlen(line)));
+		strcat(buf, line); strcat(buf, t);
+		snprintf(line, sizeof line, "abegin 4 save_in " TITLE " save fresh=8 pre=manifest:xyz copy=1");
+		snprintf(t, sizeof t, " crc=%08lx\n", (unsigned long)crc32_of((const uint8_t *)line, strlen(line)));
+		strcat(buf, line); strcat(buf, t);
+		put(&G, KITJ_JOURNAL, buf);
+		CHECK(jstart() == KITJ_OK, "journal start for the failing-close case");
+		init_s(TAG);
+		memset(&R, 0, sizeof R);
+		G.ops = 0; G.kill_at = 2; G.kill_mode = 0;
+		rc = kitsave_start_check(&S, &R);
+		CHECK(rc == KS_ARCHIVE_UNSURE && R.unsure_seq == 3, "N1c: a failed close of a later line still answers archive_unsure naming the first");
+		CHECK(R.jrc != KITJ_OK, "and the journal error is kept in jrc");
+		CHECK(count_in(jtext(), "aend 3 UNSURE crc=") == 1 && count_in(jtext(), "aend 4 ") == 0, "line 3 is closed UNSURE, line 4 stays open for the next check");
+		revive();
+	}
 	/* seq_taken: the copy folder appears between the allocation and the mkdir */
 	setup();
 	strcpy(G.plant_dir, COPYDIR "1");

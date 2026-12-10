@@ -741,7 +741,12 @@ kitsave_rc kitsave_start_check(kitsave *s, kitsave_res *res)
 			if (r->aok) memcpy(res->manifest_sha, r->apre, 65); /* m-a: the sha of that fresh copy, "" when none */
 		}
 		jr = kitj_archive_end(s->j, open[i], word, NULL);
-		if (jr != KITJ_OK) { res->jrc = jr; res->rc = KS_JOURNAL; return KS_JOURNAL; }
+		if (jr != KITJ_OK) {
+			res->jrc = jr;
+			/* N1c pattern: a line already settled UNSURE (or this one, still open) must still be answered: the stronger answer wins */
+			res->rc = out == KS_ARCHIVE_UNSURE ? KS_ARCHIVE_UNSURE : KS_JOURNAL;
+			return res->rc;
+		}
 	}
 	res->rc = out;
 	return out;

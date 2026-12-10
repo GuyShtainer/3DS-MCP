@@ -631,10 +631,16 @@ static void op_undo(kit_t *k, outcome *o)
 	kitj_rc rc;
 	memset(&rep, 0, sizeof rep);
 	rc = k->rq.undo_all ? kitj_undo_all(&k->j, &rep) : kitj_undo_from(&k->j, k->rq.seq, &rep);
+	/* N1c: the unsure count first, whatever rc says (an I/O error after a seq was marked unsure still names that seq) */
+	if (rep.unsure_new > 0u) {
+		rnum(&k->body, "undone", rep.undone);
+		(void)unsure_answer(k, o, &rep);
+		return;
+	}
 	if (rc == KITJ_NO_SEQ) { note_of(o, "FAILED", "no_such_seq", "that seq is not in the journal"); return; }
 	if (rc != KITJ_OK && rc != KITJ_UNSURE) { jfail(k, o, rc); return; }
 	rnum(&k->body, "undone", rep.undone);
-	if (rep.unsure_new > 0u || rc == KITJ_UNSURE) {
+	if (rc == KITJ_UNSURE) {
 		k->jseq = rep.first_unsure;
 		note_of(o, "FAILED", "journal_unsure", "a file is neither ours nor the old one; nothing of it was touched");
 		return;
