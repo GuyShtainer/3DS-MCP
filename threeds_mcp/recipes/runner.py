@@ -652,7 +652,7 @@ class Runner:
             cls, reason, text, data = self._delivered(todo[-1], text, data)
         if cls is ResultClass.OK and (step.do in ("launch", "build") or (step.do == "expect_probe" and step.params.get("what") == "status")):
             cls, reason, text, data = self._observe_build(step, todo, results, text, data)
-        if cls is ResultClass.OK and step.do == "audio" and step.params.get("input") == "link":
+        if cls is ResultClass.OK and step.do == "audio" and step.params.get("input") == "link" and todo[-1].tool == "n3ds_audio_capture":
             cls, reason, text, data = self._link_sound(step, text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))

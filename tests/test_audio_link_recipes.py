@@ -81,3 +81,21 @@ async def test_the_cable_step_is_not_judged_by_the_link_rule():
     run = runner(recipe("none", '[[step]]\ndo = "audio"\nseconds = 5\n'), FakeExec(n3ds_audio_capture=ok("cable", coverage=0.1)))
     outs = await go(run)
     assert [r for o in outs for r in o.records if r.do == "audio"][0].cls is ResultClass.OK
+
+
+async def test_a_link_step_on_the_emulator_is_not_judged_by_the_link_rule():
+    """B1 (SOUND-ASBUILT): the emulator runs the link step as the cable; its result names no coverage and must not be sound_partial."""
+    from tests.test_recipe_runner_build import Counters, FakeParent, bound
+    from threeds_mcp.recipes.runner import Runner, TaintWatch
+
+    plan = run_plan(recipe("none", link_step()), "mini", inputs={"build_id": "B1"})
+    marked, _ = skip_unsupported(plan, audio=True)
+    count = Counters()
+    run = Runner(marked, run_id="r", executor=FakeExec(emu_audio=ok("emu audio", frames=80000)),
+                 taint=TaintWatch(generation=lambda: count.generation, faults=lambda: count.faults), build_input="B1", **bound(marked))
+    parent, outs = FakeParent(), []
+    while not (out := await run.next(parent)).done:
+        outs.append(out)
+    outs.append(out)
+    rec = [r for o in outs for r in o.records if r.do == "audio"][0]
+    assert rec.cls is ResultClass.OK and rec.reason is None
