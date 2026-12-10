@@ -520,6 +520,7 @@ kitj_rc kitj_archive_begin(kitj *j, uint32_t seq, const char *op, const char *ti
 kitj_rc kitj_archive_end(kitj *j, uint32_t seq, const char *word, const char *manifest_sha)
 {
 	lb l; kitj_rc rc;
+	if (seq == 0) return KITJ_BAD_ARG; /* as archive_begin: a seq is never 0 */
 	if (!word || (strcmp(word, "OK") != 0 && strcmp(word, "FAILED") != 0 && strcmp(word, "UNCHANGED") != 0 && strcmp(word, "UNSURE") != 0)) return KITJ_BAD_ARG;
 	if (manifest_sha && !is_hex64(manifest_sha)) return KITJ_BAD_ARG;
 	l.n = 0; l.bad = 0;
@@ -631,7 +632,7 @@ kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const char *run, 
 		if (fs->rename(fs->ctx, backup_tmp, backup) != KITJ_FS_OK) return KITJ_IO;
 		if (kitj_hash_file(fs, backup, got, NULL) != KITJ_OK) return KITJ_IO;
 		if (strcmp(got, pre) != 0) {
-			fs->remove(fs->ctx, backup);
+			if (fs->remove(fs->ctx, backup) != KITJ_FS_OK) return KITJ_IO; /* the bad copy stays: the line stays open, the next undo finishes */
 			rc = fail_end(j, seq);
 			return rc != KITJ_OK ? rc : KITJ_BACKUP_BAD;
 		}
@@ -1100,12 +1101,13 @@ kitj_rc kitj_answer_replays(kitj *j, unsigned *answered)
 	if (fs->list(fs->ctx, KITJ_INBOX, req_cb, &s) != KITJ_FS_OK) return KITJ_OK; /* no inbox: nothing to answer */
 	for (i = 0; i < s.c; i++) {
 		uint32_t m = s.n[i]; char rp[64], stale[64], res[64], tmp[72], num[12]; uint8_t raw[KITREQ_MAX_FILE]; uint32_t got = 0;
-		kitreq q; uint32_t req_crc = 0; lb l; char hx[9], body[320]; size_t bl;
+		kitreq q; uint32_t req_crc = 0; lb l; char hx[9], body[320]; size_t bl; int have_res;
 		if (!req_path(rp, sizeof rp, KITJ_INBOX, m, ".txt") || !req_path(stale, sizeof stale, KITJ_INBOX, m, ".stale")) continue;
 		u2s(m, num);
 		if (!cat(res, sizeof res, KITJ_ROOT "/res-", num, "-replayed.txt", NULL) || !cat(tmp, sizeof tmp, res, ".tmp", NULL, NULL)) continue;
-		{ int re = fexists(fs, res, NULL); if (re < 0) return KITJ_IO; if (re) goto have_res; }
-		{
+		have_res = fexists(fs, res, NULL);
+		if (have_res < 0) return KITJ_IO;
+		if (!have_res) {
 			if (fs->read(fs->ctx, rp, 0, raw, sizeof raw, &got) == KITJ_FS_OK && kitreq_parse(raw, got, m, &q) == KITREQ_OK)
 				req_crc = q.request_crc;
 			l.n = 0; l.bad = 0;
@@ -1121,7 +1123,6 @@ kitj_rc kitj_answer_replays(kitj *j, unsigned *answered)
 			if (fs->write_new(fs->ctx, tmp, (const uint8_t *)body, (uint32_t)(bl + 13)) != KITJ_FS_OK) return KITJ_IO;
 			if (fs->rename(fs->ctx, tmp, res) != KITJ_FS_OK) return KITJ_IO;
 		}
-have_res:
 		{ int se = fexists(fs, stale, NULL); if (se < 0 || (se && fs->remove(fs->ctx, stale) != KITJ_FS_OK)) return KITJ_IO; }
 		if (fs->rename(fs->ctx, rp, stale) != KITJ_FS_OK) return KITJ_IO;
 		if (answered) (*answered)++;
