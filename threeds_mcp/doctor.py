@@ -97,7 +97,7 @@ class ConsoleFacts:
     grants_failure: ReadFail | None = None
     titles: tuple[frames.TitleEntry, ...] | None = None
     titles_failure: ReadFail | None = None
-    boot_blocks: tuple[tuple[str, str | None], ...] = ()  # (probe folder name, boot.txt text or None when unreadable)
+    boot_blocks: tuple[tuple[str, str | None], ...] = ()  # (manifest name, boot.txt text or None when unreadable)
 
     @property
     def session(self) -> bool:
@@ -140,7 +140,7 @@ def _needs_session(name: str, facts: Facts) -> CheckResult | None:
     return _not_checked(name, "no link session (see the pairing and link lines)")
 
 
-BUSY_WHY = "server running: it holds the console's control role; stop it or run the doctor through it"
+BUSY_WHY = "server running: it holds the console's control role; stop the server, then run the doctor"
 
 
 def check_pairing(facts: Facts) -> CheckResult:
@@ -328,20 +328,21 @@ def _fail(settled: link.Settled) -> ReadFail:
     return ReadFail(settled.code, settled.message)
 
 
-def _read_boot_blocks(lk: link.Link, folders: Sequence[str]) -> tuple[tuple[str, str | None], ...]:
-    """The boot file of each probe folder, read whole (a read-only link file read); None for one that cannot be read."""
+def _read_boot_blocks(lk: link.Link, folders: Sequence[tuple[str, str]]) -> tuple[tuple[str, str | None], ...]:
+    """The boot file of each (probe folder, manifest name), read whole (a read-only link file read); None for one that cannot be
+    read. The result is labelled by the manifest name, never by the folder (the process name)."""
     from threeds_mcp.link.fsops import FsOps  # noqa: PLC0415
 
     ops = FsOps(lk)
     out: list[tuple[str, str | None]] = []
-    for folder in folders:
+    for folder, label in folders:
         got = ops.get(f"{PROBE_LINK_ROOT}/{folder}/boot.txt", BOOT_CAP_BYTES, BOOT_READ_S)
-        out.append((folder, bytes(got.value).decode(errors="replace") if got.kind is link.ResultKind.OK else None))  # type: ignore[arg-type]
+        out.append((label, bytes(got.value).decode(errors="replace") if got.kind is link.ResultKind.OK else None))  # type: ignore[arg-type]
     return tuple(out)
 
 
 def read_console(target: LinkTarget | None, *, link_factory: Callable[[LinkTarget], link.Link] | None = None,
-                 key_stored: bool = False, host_known: bool = False, probe_folders: Sequence[str] = ()) -> ConsoleFacts:
+                 key_stored: bool = False, host_known: bool = False, probe_folders: Sequence[tuple[str, str]] = ()) -> ConsoleFacts:
     """One link session: HELLO and STATUS, GRANT_LIST, TITLE_LIST. Every wait ends by ``LINK_BUDGET_S``; nothing is sent
     that changes the console."""
     base = ConsoleFacts(key_stored=key_stored, host_known=host_known)
@@ -423,7 +424,7 @@ def gather(host_override: str | None = None) -> Facts:
     where = state_dir()
     registry = ManifestRegistry(where, recipes_dir=default_recipes_dir(), elf_dirs=[where / "elf"])
     accepted = [e.model for e in registry.report() if e.status == "accepted" and e.model is not None]
-    folders = tuple(dict.fromkeys(m.process_name[:8] for m in accepted if m.probe and m.process_name))
+    folders = tuple(dict.fromkeys((m.process_name[:8], m.name) for m in accepted if m.probe and m.process_name))
     console = read_console(target, key_stored=key is not None, host_known=host is not None, probe_folders=folders)
     base = config_dir()
     projects = tuple(read_project(m.name, Path(m.repo) if Path(m.repo).is_absolute() else base / m.repo)

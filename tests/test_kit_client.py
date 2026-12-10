@@ -674,4 +674,4 @@ def test_the_archive_unsure_fix_line_names_no_copy_the_answer_does_not_name():
     from threeds_mcp.server.fixlines import FIX_LINES as FIXLINES  # noqa: PLC0415
 
     text = FIXLINES[Reason.ARCHIVE_UNSURE][0]
-    assert "If the reply names a fresh copy" in text and "if it names none" in text and "named above" not in text
+    assert "if the reply names a fresh copy" in text and "else check it" in text and "named above" not in text

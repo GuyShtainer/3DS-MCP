@@ -130,9 +130,9 @@ def test_read_console_reads_the_probe_boot_files_over_the_link(monkeypatch):
         return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=b"mcpprobe_abi=1.2\n\n")
 
     monkeypatch.setattr(fsops.FsOps, "get", fake_get)
-    facts = doctor.read_console(TARGET, link_factory=FakeLink, key_stored=True, host_known=True, probe_folders=("myapp",))
-    assert asked == ["/3ds-mcp/probe/myapp/boot.txt"] and facts.boot_blocks == (("myapp", "mcpprobe_abi=1.2\n\n"),)
-    assert doctor.check_helper_abi(dataclasses.replace(good(), console=facts)).text == "as of the last boot: myapp 1.2"
+    facts = doctor.read_console(TARGET, link_factory=FakeLink, key_stored=True, host_known=True, probe_folders=(("PROCNAME", "myapp"),))
+    assert asked == ["/3ds-mcp/probe/PROCNAME/boot.txt"] and facts.boot_blocks == (("myapp", "mcpprobe_abi=1.2\n\n"),)
+    assert doctor.check_helper_abi(dataclasses.replace(good(), console=facts)).text == "as of the last boot: myapp 1.2"  # the manifest name, not the process folder
 
 
 def test_the_concrete_fixes_win_over_the_generic_fix_lines():
@@ -151,7 +151,7 @@ def test_a_busy_console_is_a_running_server_not_a_dead_console_and_exits_zero():
     busy = console(failure=ReadFail("busy"), hello=None, status=None)
     link_line = doctor.check_link(good(console=busy))
     assert link_line.status == NOT_CHECKED
-    assert "server running" in link_line.text and "stop it or run the doctor through it" in link_line.text
+    assert "server running" in link_line.text and "stop the server, then run the doctor" in link_line.text and "through it" not in link_line.text
     assert "not reachable" not in link_line.text
     assert doctor.check_pairing(good(console=busy)).status == NOT_CHECKED
     assert doctor.exit_code(run_checks(good(console=busy))) == 0

@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from tests.kitplan import plan_kinds, plan_reasons
 from threeds_mcp.server import fixlines
-from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS
+from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, UNKNOWN_LINES, UNKNOWN_LOOK_LINE
 from threeds_mcp.server.results import Reason, ResultClass, failed, refused, unknown
 
 PRE_KIT_REASONS = frozenset({
@@ -99,14 +101,14 @@ def test_a_pre_kit_reason_shows_its_line_on_each_kind_it_is_for():
     """K16: the line ends the text of a result of a kind it is for, once, and is left off a kind it is not for."""
     assert refused(Reason.NO_STREAM, "x").text.endswith("start one with n3ds_stream_start.")
     assert failed(Reason.NO_STREAM, "x").text == "x"  # nothing raises it as FAILED
-    assert unknown(Reason.LINK_UNSETTLED, "x").text.endswith("Guy clears the latch.")
+    assert unknown(Reason.LINK_UNSETTLED, "x").text.endswith("the human clears the latch.")
     text = refused(Reason.NO_STREAM, "x").text
     assert refused(Reason.NO_STREAM, text).text == text  # not twice
 
 
 def test_an_unknown_reason_shows_its_fix_line():
     text = unknown(Reason.CATCH_LOST_STOPPED, "the debugger connection was lost").text
-    assert text.endswith("hold power (never Rosalina Reboot); then Guy clears the latch.")
+    assert text.endswith("hold power (never Rosalina Reboot); then the human clears the latch.")
     assert unknown(Reason.CATCH_LOST_STOPPED, text).text == text  # not twice
     assert refused(Reason.CATCH_LOST_STOPPED, "x").text == "x"  # not a REFUSED line
     assert failed(Reason.CATCH_LIVE, "x").text == "x"  # not a FAILED line
@@ -217,7 +219,7 @@ def test_a_busy_picture_or_sound_gets_its_own_fix_line_not_the_audio_capture_one
     import pytest
 
     from threeds_mcp.screens.audio import capture_locks, stimulus_lock
-    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, STIMULUS_BUSY_LINE
+    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, UNKNOWN_LINES, UNKNOWN_LOOK_LINE, STIMULUS_BUSY_LINE
     from threeds_mcp.server.results import Refused
 
     audio_line = FIX_LINES[Reason.AUDIO_BUSY][0]
@@ -273,7 +275,7 @@ def test_unknown_gets_its_own_line_for_the_ask_again_reasons():
     """M1/m4: on UNKNOWN the send may have landed, so no 'ask again'; R and F keep their lines."""
     for reason in (Reason.DEADLINE, Reason.CANCELLED, Reason.INTERNAL, Reason.PLAY_FAILED, Reason.CONTEXT_UNKNOWN):
         text = shown(reason, ResultClass.UNKNOWN)
-        assert "latched" in text and "Guy" in text and "clears the latch in the guard window" in text, reason
+        assert "latched" in text and "human" in text and "Guy" not in text and "clears the latch in the guard window" in text, reason
         assert "ask again" not in text and "try again" not in text, reason
     assert shown(Reason.CONTEXT_UNKNOWN, ResultClass.UNKNOWN).endswith("then call n3ds_context.")
     assert "find out what landed before repeating" in shown(Reason.INTERNAL, ResultClass.UNKNOWN)
@@ -305,3 +307,27 @@ def test_catch_lost_names_the_real_screenshot_tool():
 def test_debugger_off_failed_is_neutral_about_the_debugger_being_on():
     text = shown(Reason.DEBUGGER_OFF, ResultClass.FAILED)
     assert "off or did not answer" in text and "Enable" not in text
+
+
+def test_flag_off_does_not_send_the_ai_back_to_the_tool_that_refused():
+    """K16-FIXC N3: n3ds_kill itself raises FLAG_OFF when link_launch_app is off; the line says so and ends at the console."""
+    text = shown(Reason.FLAG_OFF, ResultClass.REFUSED)
+    assert "link_launch_app" in text and "needs link_launch_app, else close the app at the console" in text
+    assert "close an app with n3ds_kill" not in text
+
+
+def test_sound_none_received_unknown_never_says_ask_again():
+    text = shown(Reason.SOUND_NONE_RECEIVED, ResultClass.UNKNOWN)
+    assert "ask again" not in text and "latch" in text and "guard window" in text
+
+
+@pytest.mark.parametrize("reason", [Reason.ARCHIVE_UNSURE, Reason.RESTORE_PARTIAL])
+def test_the_latch_clear_comes_before_the_repair(reason):
+    text = shown(reason, ResultClass.UNKNOWN)
+    assert text.index("clears the latch") < text.index("n3ds_kit_save")
+
+
+def test_no_public_fix_line_names_guy():
+    """K16-FIXC N7: public text says the human at the guard window, not a person's name."""
+    lines = [entry[0] for entry in FIX_LINES.values()] + list(UNKNOWN_LINES.values()) + [UNKNOWN_LOOK_LINE]
+    assert [line for line in lines if "Guy" in line] == []
