@@ -675,6 +675,9 @@ class Runner:
             return ResultClass.OK, None, text, data
         gaps = str(data.get("link_gap_list_ms") or "")
         named = f"; link gaps (start+length ms): {gaps}" if gaps else "; no link gap was named"
+        exited = data.get("exited_at_ms")
+        if isinstance(exited, (int, float)) and not isinstance(exited, bool):  # R7: the app quitting is the usual cause of a short clip
+            named += f"; the app exited at t = {exited / 1000:g} s"
         return ResultClass.FAILED, Reason.SOUND_PARTIAL, f"{step.id}: sound_partial: {why}{named}", data
 
     # ---- the build rule (PLAN 4.3, 5.5 point 8) ------------------------------------------------------------------------------

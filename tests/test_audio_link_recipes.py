@@ -99,3 +99,9 @@ async def test_a_link_step_on_the_emulator_is_not_judged_by_the_link_rule():
     outs.append(out)
     rec = [r for o in outs for r in o.records if r.do == "audio"][0]
     assert rec.cls is ResultClass.OK and rec.reason is None
+
+
+async def test_r7_a_short_clip_after_an_app_exit_names_the_exit():
+    """R7 of SOUND-RECHECK: the recipe's sound_partial text names an app exit, not only "no link gap was named"."""
+    rec = await run_link(ok("link sound", file="audio-1.wav", input="link", coverage=0.2, gap_check="ok", link_gap_list_ms="", exited_at_ms=4000.0))
+    assert rec.cls is ResultClass.FAILED and rec.reason is Reason.SOUND_PARTIAL and "the app exited at t = 4 s" in rec.text
