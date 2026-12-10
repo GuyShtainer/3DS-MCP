@@ -591,6 +591,8 @@ class FakeKitApp:
         """Start the app once. Returns how many requests it answered."""
         k = core()
         self.runs += 1
+        for d in ("/3ds-mcp", INBOX):  # the real app makes its inbox folder at start (an existing one is fine)
+            self.card.nodes.setdefault(d, None)
         env = self.env()
         self._pins = [env]
         j = C.create_string_buffer(OPAQUE_J)

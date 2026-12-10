@@ -808,6 +808,10 @@ static void ensure_dirs(kit_t *k)
 {
 	(void)k->fs.mkdir(NULL, "/luma");
 	(void)k->fs.mkdir(NULL, KITJ_ROOT);
+	/* K10-INBOX: a fresh card has no inbox, so the first put would fail NOT_FOUND; made before any request is read.
+	 * An existing folder is fine; any other error shows later as the inbox listing failing (the existing path). */
+	(void)k->fs.mkdir(NULL, "/3ds-mcp");
+	(void)k->fs.mkdir(NULL, KITJ_INBOX);
 }
 
 int kitops_run(char *note, size_t cap)

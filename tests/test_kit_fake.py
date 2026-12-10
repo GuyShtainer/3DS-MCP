@@ -348,3 +348,19 @@ def test_a_mod_write_whose_rollback_ends_unsure_is_failed_journal_unsure_with_th
     result, reason, fields = ask(app, 1, "mod_write", title=T, **{"from": MODS})
     assert (result, reason) == ("FAILED", "journal_unsure")
     assert fields["journal"].isdigit() and int(fields["journal"]) >= 1
+
+
+def test_a_fresh_card_gets_its_inbox_folder_at_start_and_the_app_source_makes_it():
+    """K10-INBOX: with no /3ds-mcp/kit on the card the fake makes it on start; kitops.c does the same before any request is read."""
+    app = FakeKitApp()
+    del app.card.nodes[INBOX]
+    del app.card.nodes["/3ds-mcp"]
+    app.run()
+    assert app.card.nodes.get("/3ds-mcp", False) is None and app.card.nodes.get(INBOX, False) is None
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "kitapp" / "source" / "kitops.c").read_text()
+    body = src.split("static void ensure_dirs", 1)[1].split("\n}", 1)[0]
+    assert 'mkdir(NULL, "/3ds-mcp")' in body and "mkdir(NULL, KITJ_INBOX)" in body
+    assert body.index('"/3ds-mcp"') < body.index("KITJ_INBOX")
+    assert src.index("ensure_dirs(&K);") < src.index("pick(&K, damaged)")
