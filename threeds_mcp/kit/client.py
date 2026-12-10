@@ -338,6 +338,17 @@ class KitClient:
             state["unsure"] = sorted([*state["unsure"], seq])
         self._put_state(state)
         self._map(answer)
+        self._check_status_archive_unsure(answer)
+
+    def _check_status_archive_unsure(self, answer: KitResult) -> None:
+        """NIGHT DECISION m-c(2): an OK answer that says ``archive_unsure=<seq>`` with no fresh copy on record for that seq is UNKNOWN
+        ``archive_unsure`` (it latches like journal_unsure) until a copy is named or a human rules. The kit closes that line at its
+        first look, so the next status no longer shows it: only this latch remembers it. No ack is queued: the kit holds no open line."""
+        seq = _to_int(answer.fields.get("archive_unsure"))
+        if answer.result != "OK" or seq is None or any(c["seq"] == seq for c in self.copies()):
+            return
+        raise Unknown(Reason.ARCHIVE_UNSURE, f"a cut-off archive op (seq {seq}) is unsettled and no fresh copy of it is on record: the save may be "
+                                             "half restored; look at the title's save, then clear the latch.")
 
     @staticmethod
     def _map(answer: KitResult) -> None:

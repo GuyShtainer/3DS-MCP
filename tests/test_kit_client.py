@@ -552,3 +552,24 @@ def test_parse_result_checks_framing_and_crc():
     assert parsed is not None and parsed.n == 3 and parsed.result == "OK" and parsed.req_crc == "12345678" and parsed.fields["seq"] == "4"
     assert parse_result(good[:-1]) is None and parse_result(b"") is None and parse_result(good + good) is None
     assert parse_result(good.replace(b"id=3", b"id=4")) is None
+
+
+# ---- K10-FIX3 NIGHT DECISION m-c(2): a status that is OK but reports an archive_unsure seq with no copy on record -------------------
+async def test_a_status_ok_with_archive_unsure_and_no_copy_on_record_is_unknown(tmp_path):
+    client, _ = make(tmp_path, ok_script(archive_unsure="7", unsure="none", would_undo="none"))
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE and "7" in caught.value.text
+    assert client.open_unsure() == [], "no ack is queued: the kit holds no open line for it"
+
+
+async def test_a_status_ok_with_archive_unsure_is_plain_when_a_copy_of_that_seq_is_on_record(tmp_path):
+    client, _ = make(tmp_path, ok_script(archive_unsure="7", unsure="none", would_undo="none"))
+    client._record_copy(TITLE, "save", 7, SHA)
+    reply = await client.status(SESSION)
+    assert reply.fields["archive_unsure"] == "7"
+
+
+async def test_a_status_ok_without_archive_unsure_is_plain(tmp_path):
+    client, _ = make(tmp_path, ok_script(unsure="none", would_undo="none"))
+    assert (await client.status(SESSION)).fields["unsure"] == "none"
