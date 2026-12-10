@@ -12,7 +12,8 @@
    what the install would do.
 5. Check the recipe without the console: `n3ds_recipe_check` plans it and lists the tools it would call
    ([examples/cia-app/recipes/smoke.toml](examples/cia-app/recipes/smoke.toml); the recipe format is in
-   `threeds_mcp/recipes/FORMAT.md`).
+   `threeds_mcp/recipes/FORMAT.md`). The recipe has no `preflight` step: `n3ds_preflight` is in the tool group `all`
+   only, and a recipe that uses it is `recipe_hidden` in the default group.
 6. Install: `n3ds_title_install` with `path`, `app`, and `replace` of `own` (the default: only a title this link
    installed), `never` or `any`. The first install of a manifest asks you at the guard window. A system title, a
    running title or a protected title is refused by the console.

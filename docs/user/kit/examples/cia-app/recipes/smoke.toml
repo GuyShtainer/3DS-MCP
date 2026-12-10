@@ -13,8 +13,6 @@ expect = "none"
 kind = "cia"
 
 [[step]]
-do = "preflight"
-[[step]]
 do = "processes"
 [[step]]
 do = "install"
