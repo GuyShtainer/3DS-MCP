@@ -39,8 +39,10 @@ class Seat:
     def __init__(self) -> None:
         self.events: list[str] = []
         self.time_left_s = lambda: 100.0
-        self.mark_effect_pending = lambda text: self.events.append("mark")
+        self.sent = False
+        self.mark_effect_pending = lambda text, reason=None: self.events.append("mark")
         self.clear_effect_pending = lambda: self.events.append("clear")
+        self.mark_state_sent = lambda: setattr(self, "sent", True)
 
 
 def build(rig, tmp_path, *, jobs=None, **kw):  # noqa: ANN001, ANN003, ANN202

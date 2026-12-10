@@ -4,7 +4,8 @@ The route puts ``<sha256>.3dsx`` into the kit's hb folder and nothing else: this
 sent (the generic file tools may only stat below the kit folder, so this is the one narrow door). A file up to
 ``LINK_PUT_CAP_BYTES`` is one link write. A bigger file is a bulk job through the server's ``TreeJobs``: it first stops what the
 link armed (``release_link_armed_bits``, PLAN 2.5) and then runs the folder-copy machinery on a one-file plan; the route's start
-after it re-arms input and the debugger. The adapter waits for the job, so the target is set only once the file is on the card.
+after it re-arms input and the debugger. The adapter waits for the job, so the target is set only once the file is on the card. From the job's start to its end the session's
+effect is marked pending, so a deadline or a cancel in the wait ends UNKNOWN and latched (the job may still be writing).
 """
 
 from __future__ import annotations
@@ -92,11 +93,13 @@ class LinkHbFiles:
                     return found
                 if (refusal := files.wall("mkdir", folder, None, files.runner.grants.folders)) is not None:
                     return refusal
+                session.mark_state_sent()  # a folder may exist from here: a later REFUSED is a FAILED (M1)
                 made = ops.mkdir(folder, budget_s)
                 if made.kind is not link.ResultKind.OK and not (made.kind is link.ResultKind.FAILED and made.code == "exists"):
                     return made
             if (refusal := files.wall("write", path, None, files.runner.grants.folders)) is not None:
                 return refusal
+            session.mark_state_sent()  # bytes may reach the card from here
             return ops.write(path, data, budget_s)
 
         def done(settled: link.Settled) -> ToolResult:
@@ -152,9 +155,12 @@ class LinkHbFiles:
                 ops = LinkTreeOps(job_lk, plan.root)
                 job = TreeJob(self._jobs.new_id(), plan, folder, ops, wall=wall, grants=runner.grants.folders,
                               on_unknown=self._on_unknown, latched=self._latched)
+                session.mark_state_sent()  # bytes may reach the card from the job's start on (M1)
+                session.mark_effect_pending(f"bulk put {path} ({job.job_id}) may be under way on the console", Reason.LINK_UNSETTLED)  # H1
                 try:
                     self._jobs.start(job)
                 except BaseException:
+                    session.clear_effect_pending()  # the job never started: nothing is writing
                     ops.close()
                     raise
                 started.append(job)
@@ -166,11 +172,12 @@ class LinkHbFiles:
             while job.active:
                 await anyio.sleep(self._poll_s)
             snap = job.snapshot()
-            if snap["state"] == "done":
-                return
             text = f"bulk put {job.job_id} ended {snap['state']}: {snap['message']}"
             if snap["state"] == "unknown":
-                raise Unknown(Reason.LINK_UNSETTLED, text)
+                raise Unknown(Reason.LINK_UNSETTLED, text)  # the mark stays: the gate latches
+            session.clear_effect_pending()  # done, failed, paused or cancelled: the job is no longer writing (a deadline or cancel in the wait left the mark)
+            if snap["state"] == "done":
+                return
             raise Failed(Reason.PARTIAL_TRANSFER, text)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
