@@ -65,6 +65,7 @@ typedef struct fake {
 	char tamper_path[320]; char tamper_data[40]; long tamper_at_acall; /* change a card file when the n-th archive mutation starts */
 	char plant_dir[320];   /* mkdir of this path finds it already there */
 	int oneshot;           /* K10-FIX5: the fault at kill_at is one failed call, not a death: later calls work */
+	char stat_fail[320];   /* K10-FIX7: a card stat of this exact path answers a card error (KITJ_FS_ERR), every time */
 	long rf_at, rf_n;      /* K10-FIX5: rf_n counts every read-type call (card stat/read/list, archive open/list/read, extdata id); the rf_at-th fails once */
 } fake;
 
@@ -151,6 +152,7 @@ static int f_stat(void *c, const char *p, int *is_dir, uint32_t *size)
 {
 	node *x;
 	if (rfault((fake *)c)) return KITJ_FS_ERR;
+	if (((fake *)c)->stat_fail[0] && strcmp(((fake *)c)->stat_fail, p) == 0) return KITJ_FS_ERR;
 	x = fnd((fake *)c, p);
 	if (!x) return KITJ_FS_NOENT;
 	if (is_dir) *is_dir = x->is_dir;
@@ -419,7 +421,7 @@ static void fake_clear(fake *g)
 	aclear(&g->sc); aclear(&g->sw); aclear(&g->ec);
 	memset(g, 0, sizeof *g);
 }
-static void revive(void) { G.dead = 0; G.kill_at = 0; G.ops = 0; G.kill_mode = 0; G.afail_at = 0; G.acount = 0; G.oneshot = 0; G.rf_at = 0; G.rf_n = 0; }
+static void revive(void) { G.dead = 0; G.kill_at = 0; G.ops = 0; G.kill_mode = 0; G.afail_at = 0; G.acount = 0; G.oneshot = 0; G.rf_at = 0; G.rf_n = 0; G.stat_fail[0] = 0; }
 
 /* the archive contents: OLD is what the console holds now, NEW is what a copy holds */
 static uint8_t BIG[3000];
@@ -717,6 +719,15 @@ static void test_save_in_refusals(void)
 	world_with_copy(KS_KIND_SAVE);
 	put(&G, COPYDIR "1/files/slot0.sav", "NEW-SLOT-ZERO+");
 	REFUSED_FOREIGN("a copy file longer", do_in(TAG, TITLE, KS_KIND_SAVE, 1, MSHA, NULL));
+	/* K10-FIX7: a card error on a copy file's stat is an I/O error, not a foreign copy (the file may be fine); nothing is opened */
+	{
+		kitsave_rc rc_;
+		world_with_copy(KS_KIND_SAVE);
+		strcpy(G.stat_fail, COPYDIR "1/files/slot0.sav"); G.opens = 0;
+		rc_ = do_in(TAG, TITLE, KS_KIND_SAVE, 1, MSHA, NULL);
+		CHECKF(rc_ == KS_IO && G.opens == 0, "a card error on a copy file's stat is io_error and opens nothing (got %s)", kitsave_rc_word(rc_));
+		G.stat_fail[0] = 0;
+	}
 
 	/* S7: files and manifest both rewritten to match each other; the Mac's hash differs, nothing is opened or read */
 	world_with_copy(KS_KIND_SAVE);
@@ -1414,7 +1425,7 @@ static void test_fault_sweep(void)
 		for (mode = 0; mode < N_SW_MODES; mode++) {
 			long runs = 0;
 			for (k = 1; k < 600; k++) {
-				uint32_t before[64], mid[64], ub[64], umid[64]; unsigned nb, nm = 0, nub, num = 0; answer a1, a2;
+				uint32_t before[64], mid[64], ub[64], umid[64], unx[64]; unsigned nb, nm = 0, nub, num = 0; answer a1, a2;
 				memset(&a1, 0, sizeof a1); memset(&a2, 0, sizeof a2);
 				sc->world();
 				revive();
@@ -1430,7 +1441,7 @@ static void test_fault_sweep(void)
 				/* a clean next start: whatever the fault left open is settled there and named there */
 				stage(KITJ_START_WRITE, "r3", &a2);
 				judge(sc->name, "next start", mode, k, mid, nm, &a2, NULL, NULL);
-				(void)check_undone(sc->name, "next start", mode, k, umid, num, umid);
+				(void)check_undone(sc->name, "next start", mode, k, umid, num, unx);   /* its own output: the before-set must stay intact while the loop writes */
 			}
 			/* a status answer touches nothing, so it has no mutating call to fault; every other op has */
 			CHECKF(runs >= 1 || (mode != 6 && sc->op == o_status && sc->world == w_both), "%s: the %s sweep ran %ld fault points", sc->name, SW_MODES[mode], runs);
