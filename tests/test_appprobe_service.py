@@ -1090,3 +1090,10 @@ async def test_sound_group_reads_group_bit_9_from_a_state_exchange():
     rig = Rig()
     assert await rig.service.sound_group("testapp", rig.effect()) is False  # the fake app builds no sound group
     assert [cmd for _, _, cmd in rig.app.accepted] == [0, 1]  # a hello and a state: no cmd 13
+
+
+async def test_sound_counters_is_none_without_the_sound_group_and_sends_no_cmd_13():
+    """R1 / R2 of SOUND-RECHECK: the chunk-drop and next-number counters come from one ``state``; no group, no answer."""
+    rig = Rig()
+    assert await rig.service.sound_counters("testapp", rig.effect()) is None
+    assert [cmd for _, _, cmd in rig.app.accepted] == [0, 1]

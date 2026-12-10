@@ -585,6 +585,7 @@ class SoundSource(Protocol):
     async def debugger_on(self) -> bool: ...
     async def start(self, session: GateSession, app: str, seconds: int, mode: str) -> SoundStart: ...
     async def stop(self, session: GateSession, app: str) -> None: ...
+    async def snd_counters(self, session: GateSession, app: str) -> tuple[int | None, int | None] | None: ...  # (snd_chunks_dropped, snd_seq_next), None when unreadable; optional (R1, R2)
     async def exists(self, start: SoundStart, name: str) -> bool: ...
     async def get(self, start: SoundStart, name: str) -> bytes: ...
     def close(self) -> None: ...
@@ -668,7 +669,8 @@ def audio_budget(args: Any, link_start_s: float = SOUND_START_BUDGET_S) -> ToolB
     return ToolBudget(length + LIST_TIMEOUT_S + CAPTURE_SLACK_S + 10.0 + allowance, 0.0)
 
 
-def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tuple[int | None, int | None] = (None, None)) -> ToolResult:
+def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tuple[int | None, int | None] = (None, None),
+                 chunks_dropped: int | None = None) -> ToolResult:
     """The OK reply of a link capture: K14's keys plus the link's (plan 4.2). The tool stays OK on drops, stops and suspends: they are
     counted and named; a coverage under 90 percent says "partial" in the text."""
     mixed = mono_mix(clip.samples, clip.channels)
@@ -677,7 +679,10 @@ def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tu
     chunks = pulled.chunks
     drys = [c.dry for _n, c in sorted(chunks.items()) if c.dry != NO_DRY]
     before, after = (drys[0], drys[-1]) if drys else dry_fallback  # m4: the headers' counter, else K9a's reader before and after
-    dropped = max((c.dropped for c in chunks.values()), default=0)  # m3: the helper's own count of chunks the card refused, not spans
+    # R1: header 0x34 is libctru's ndsp dropped-frames counter (cumulative since ndsp init), not the helper's chunk drops: report its
+    # delta under its own name; ``chunks_dropped`` is the helper's ``snd_chunks_dropped`` (0x550) delta, None when it could not be read
+    frames_seen = [c.dropped for _n, c in sorted(chunks.items())]
+    ndsp_dropped = frames_seen[-1] - frames_seen[0] if frames_seen else 0
     coverage = link_coverage(clip)
     seen = any(c.frames for c in chunks.values())
     link_ms, stopped_ms, suspended_ms = _span_ms(clip.link_gaps), _span_ms(clip.stopped), _span_ms(clip.suspended)
@@ -695,6 +700,8 @@ def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tu
         notes.append(f"{len(clip.tap_gaps)} ring overrun(s)")
     if clip.sd_drops:
         notes.append(f"{len(clip.sd_drops)} SD drop(s)")
+    if chunks_dropped:
+        notes.append(f"{chunks_dropped} chunk(s) the card refused")
     if clip.exited:
         notes.append(f"the app exited at t = {clip.exited[0]['start_ms'] / 1000:g} s ({_span_ms(clip.exited):g} ms of the clip never came)")
     if clip.bad_chunks:
@@ -710,7 +717,7 @@ def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tu
         "silent": result.silent, "frequency_hz": result.frequency_hz, "clicks": result.clicks, "clipped": result.clipped,
         "gaps": len(result.gaps), "gap_list_ms": ";".join(f"{s}+{n}" for s, n in result.gaps[:MAX_LISTED_GAPS]),
         "ndsp_dry_before": before, "ndsp_dry_after": after, "room_sound": False,
-        "input": LINK, "mode": mode, "channels": clip.channels, "chunks": len(chunks), "chunks_dropped": dropped,
+        "input": LINK, "mode": mode, "channels": clip.channels, "chunks": len(chunks), "chunks_dropped": chunks_dropped, "ndsp_dropped_frames": ndsp_dropped,
         "bad_chunks": len(clip.bad_chunks), "coverage": coverage, "gap_check": gap_check, "gaps_inconclusive": inconclusive,
         "tap_gap_list_ms": _span_list(clip.tap_gaps), "ring_overruns": len(clip.tap_gaps), "sd_drops": len(clip.sd_drops),
         "link_gap_ms": link_ms, "link_gap_list_ms": _span_list(clip.link_gaps, cause=True),
@@ -803,12 +810,24 @@ def build_audio_tools(
                 return False
             return True
 
+    async def _snd_counters(session: GateSession, src: SoundSource, app: str) -> tuple[int | None, int | None] | None:
+        """(snd_chunks_dropped, snd_seq_next) of the running helper; None when the source cannot read them. Never fails a capture."""
+        reader = getattr(src, "snd_counters", None)
+        if reader is None:
+            return None
+        try:
+            return await reader(session, app)
+        except Exception:  # noqa: BLE001 - a counter that cannot be read is "not read", never a failed capture
+            return None
+
     async def _capture_link(session: GateSession, src: SoundSource, seconds: int, mode: str, requested_app: str, out: Path, side: Path) -> ToolResult:
         app = src.resolve_app(requested_app)
         if not await src.link_up():  # M2: no stock vFile road for sound, ever
             return refused(Reason.LINK_UNREACHABLE, "the link is not up, and a sound capture never takes the stock vFile road")
         if mode != "mono" and await src.debugger_on():  # byte 111; an unreadable byte counts as on
             return refused(Reason.SOUND_RATE_TOO_HIGH, f"mode {mode} is refused while the debugger is on (or STATUS byte 111 cannot be read)")
+        dry_before = await _read_dry(session)  # m4 / R4: read before the start (a failure here leaves nothing running); only used when every header is NO_DRY
+        drop_before = await _snd_counters(session, src, app)  # R1: the helper's chunk-drop counter before and after
         try:
             begun = await src.start(session, app, seconds, mode)
         except Refused as exc:
@@ -824,13 +843,17 @@ def build_audio_tools(
         if answer.status not in (0, 3) or answer.rate not in (16364, 32728) or answer.channels not in (1, 2):
             await _stop_quietly(session, src, app)
             return failed(Reason.INTERNAL, f"the sound request was answered with status {answer.status}, rate {answer.rate}, {answer.channels} channel(s); a stop was sent")
-        dry_before = await _read_dry(session)  # m4: only used when every chunk header carries NO_DRY
         finished = False
+
+        async def newest() -> int | None:  # R2: the newest chunk written, from snd_seq_next (the next number)
+            read = await _snd_counters(session, src, app)
+            return None if read is None or read[1] is None or read[1] < 1 else read[1] - 1
+
         try:
             try:
                 pulled = await pull_chunks(
                     lambda name: src.exists(begun, name), lambda name: src.get(begun, name), begun.session, begun.seq,
-                    seconds=float(seconds), chunk_seconds=answer.chunk_frames / answer.rate, sleep=sleep, clock=mono, poll_s=POLL_S, keep=answer.keep or KEEP_WINDOW,
+                    seconds=float(seconds), chunk_seconds=answer.chunk_frames / answer.rate, sleep=sleep, clock=mono, poll_s=POLL_S, keep=answer.keep or KEEP_WINDOW, newest=newest,
                 )  # fmt: skip
             except SoundLinkError as exc:
                 finished = True
@@ -852,7 +875,9 @@ def build_audio_tools(
             return failed(Reason.INTERNAL, f"the clip cannot be written: {exc.strerror or type(exc).__name__}")
         has_header_dry = any(c.dry != NO_DRY for c in pulled.chunks.values())
         dry_after = None if has_header_dry else await _read_dry(session)
-        return await anyio.to_thread.run_sync(lambda: _link_result(clip, pulled, out, mode, (dry_before, dry_after)))
+        drop_after = await _snd_counters(session, src, app)
+        card_drops = None if drop_before is None or drop_after is None or drop_before[0] is None or drop_after[0] is None else max(0, drop_after[0] - drop_before[0])
+        return await anyio.to_thread.run_sync(lambda: _link_result(clip, pulled, out, mode, (dry_before, dry_after), card_drops))
 
     async def _capture(session: GateSession, seconds: float, room: bool, out: Path) -> ToolResult:
         try:

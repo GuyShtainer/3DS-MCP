@@ -421,3 +421,115 @@ def test_n4_a_group_bit_that_cannot_be_read_does_not_block_the_start():
     except Exception:  # noqa: BLE001 - the fake answer is not a real one; only the order of the calls is under test
         pass
     assert calls == ["group", "sound"]
+
+
+# ---- R2, R3, R8 of SOUND-RECHECK ---------------------------------------------------------------------------------------
+class LiveCard:
+    """The helper's card: chunk n is written at t = 2n s, and only the newest K numbers stay (it deletes n - K). ``outage`` is a
+    (from, to) time range in which every call raises a link error; ``stat_cost`` is the seconds one stat takes."""
+
+    K = 16
+
+    def __init__(self, total, outage=None, stat_cost=0.0):
+        self.total, self.outage, self.stat_cost, self.t, self.stats, self.stat_times = total, outage, stat_cost, 0.0, 0, []
+
+    def newest(self):
+        return min(self.total, int(self.t // 2))
+
+    def present(self, n):
+        return 0 <= n <= self.newest() and n > self.newest() - self.K
+
+    def _link(self):
+        if self.outage and self.outage[0] <= self.t < self.outage[1]:
+            raise sound.SoundLinkError("down")
+
+    async def exists(self, name):
+        self._link()
+        self.stats += 1
+        self.stat_times.append(self.t)
+        self.t += self.stat_cost
+        return self.present(int(name[-12:-4], 16))
+
+    async def get(self, name):
+        self._link()
+        n = int(name[-12:-4], 16)
+        if not self.present(n):
+            raise FileNotFoundError(name)
+        return build(n, [], flags=1, tick=n) if n == self.total else build(n, [n % 100 + 1] * 8, tick=n)
+
+    async def sleep(self, s):
+        self.t += s
+
+    def clock(self):
+        return self.t
+
+    async def counter_newest(self):  # snd_seq_next - 1
+        return self.newest()
+
+
+def _live_pull(card, seconds, *, with_counter=False):
+    extra = {"newest": card.counter_newest} if with_counter else {}
+    return asyncio.run(sound.pull_chunks(card.exists, card.get, 1, 2, seconds=seconds, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock, **extra))
+
+
+@pytest.mark.parametrize("with_counter", [False, True])
+def test_r2_an_80_s_outage_in_a_300_s_capture_pulls_every_chunk_still_on_the_card(with_counter):
+    card = LiveCard(150, outage=(40.0, 120.0))
+    r = _live_pull(card, 300.0, with_counter=with_counter)
+    # at t = 120 the card holds 45..60 and the pull continues with 61.. as they are written: all of 45..150 must come
+    assert set(range(45, 151)) <= set(r.chunks) and r.ended == "end" and 0 in r.chunks
+    assert all(n in r.lost for n in range(20, 45)) or set(range(20, 45)) <= set(r.lost) | set(r.chunks)
+
+
+@pytest.mark.parametrize("with_counter", [False, True])
+@pytest.mark.parametrize("missing", [18, 17 + 10 + 16])
+def test_r2_k_plus_2_and_2k_plus_10_missing_numbers_are_crossed(missing, with_counter):
+    """The live window is the newest K numbers: nxt = 1 and the lowest live is 1 + missing (K + 2 = 18; 2K + 10 = 42 + 1)."""
+    card = LiveCard(1 + missing + LiveCard.K - 1)
+    card.t = 2.0 * card.total  # all written; the card keeps the last K
+    first = build(0, [1] * 8, tick=0)
+    base_get = card.get
+
+    async def get(name):
+        return first if int(name[-12:-4], 16) == 0 else await base_get(name)
+
+    async def exists(name):
+        return int(name[-12:-4], 16) == 0 or await LiveCard.exists(card, name)
+
+    extra = {"newest": card.counter_newest} if with_counter else {}
+    r = asyncio.run(sound.pull_chunks(exists, get, 1, 2, seconds=2.0 * card.total, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock, **extra))
+    assert 0 in r.chunks and card.total in r.chunks and min(n for n in r.chunks if n) == card.total - LiveCard.K + 1
+    assert sorted(r.lost) == list(range(1, card.total - LiveCard.K + 1))
+
+
+def test_r2_a_gap_free_run_costs_a_few_stats_per_chunk():
+    card = LiveCard(30)
+    r = _live_pull(card, 60.0)
+    assert r.ended == "end" and sorted(r.chunks) == list(range(31)) and not r.lost
+    assert card.stats / 31 <= 10  # the old scan: 70 per chunk; one stat per miss: about 8
+
+
+def test_r2_the_scan_stops_at_the_deadline():
+    card = LiveCard(400, stat_cost=1.0)  # one stat takes 1 s; deadline = 3 + 2 + 10 = 15 s
+    card.present = lambda n: n == 0  # chunk 0 only: after it every poll is a miss and a scan
+    r = _live_pull(card, 3.0)
+    assert r.ended == "deadline" and sum(t >= 15.0 for t in card.stat_times) <= 1  # only the poll's own last look; no scan runs on
+
+
+def test_r8_a_busy_at_the_deadline_books_the_tail_as_busy():
+    class BusyAfterFirst(Card):
+        async def exists(self, name):
+            if int(name[-12:-4], 16) >= 1:
+                raise sound.SoundBusy(name)
+            return await super().exists(name)
+
+    card = BusyAfterFirst({0: build(0, [1] * 8)})
+    r = _pull(card)
+    assert sorted(r.chunks) == [0] and r.ended == "deadline" and r.tail_lost == "busy"
+
+
+def test_r3_silence_before_an_exit_chunks_tick_is_a_stop_not_nothing():
+    a = sound.parse_chunk(build(0, [5] * (4 * RATE), tick=0))
+    end = sound.parse_chunk(build(1, [], flags=1 | 32, tick=ticks(10000)))
+    clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
+    assert clip.stopped == [{"start_ms": 4000.0, "end_ms": 10000.0}] and clip.exited == [{"start_ms": 10000.0, "end_ms": 20000.0}]

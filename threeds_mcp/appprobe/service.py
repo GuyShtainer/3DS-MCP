@@ -1030,6 +1030,17 @@ class ProbeService:
         pub = payload.pub if payload is not None else hello
         return None if pub is None else pub.counters.snd_state is not None
 
+    @_scoped
+    async def sound_counters(self, app: str, effect: Effect) -> tuple[int | None, int | None] | None:
+        """R1 / R2 of SOUND-RECHECK: (``snd_chunks_dropped``, ``snd_seq_next``) of the app's sound group from one ``state``; None when no
+        counters could be read or the group is absent. Read-only."""
+        ctx = await self._context(self.manifest_of(app))
+        payload, hello = await self._state(ctx, effect, tidy=True)
+        pub = payload.pub if payload is not None else hello
+        if pub is None or pub.counters.snd_state is None:
+            return None
+        return pub.counters.snd_chunks_dropped, pub.counters.snd_seq_next
+
     # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
     def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:
         """(lo, hi, crossed) of the clock fit of ``app``'s current pid, ppm-widened to now; None without a fit. No packet."""

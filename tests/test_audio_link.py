@@ -255,13 +255,33 @@ async def test_l12_an_app_exit_mid_capture_counts_as_missing_and_is_named(tmp_pa
 
 
 # ---- m3 and m4 of SOUND-ASBUILT ---------------------------------------------------------------------------------------
-async def test_l13_chunks_dropped_is_the_helpers_chunk_count_not_the_span_count(tmp_path):
+async def test_l13_chunks_dropped_is_the_helpers_counter_delta_not_header_0x34(tmp_path):
+    """R1: header 0x34 is libctru's ndsp dropped-frames counter; the card's chunk drops are ``snd_chunks_dropped`` before and after."""
     per = 2 * RATE
     s = tone(6)
-    files = {0: chunk(0, s[:per], tick_ms=0), 1: chunk(1, s[per : 2 * per], flags=fake.SD, tick_ms=4000, dropped=3),
-             2: chunk(2, [], flags=fake.LAST, tick_ms=6000, dropped=3)}
-    res = await call(rig(tmp_path, FakeSoundSource(files)), seconds=6)
-    assert res.data["sd_drops"] == 1 and res.data["chunks_dropped"] == 3
+    files = {0: chunk(0, s[:per], tick_ms=0, dropped=40), 1: chunk(1, s[per : 2 * per], flags=fake.SD, tick_ms=4000, dropped=43),
+             2: chunk(2, [], flags=fake.LAST, tick_ms=6000, dropped=43)}
+    src = FakeSoundSource(files, counter_reads=[(5, 0), (8, 3)])
+    res = await call(rig(tmp_path, src), seconds=6)
+    assert res.data["sd_drops"] == 1 and res.data["chunks_dropped"] == 3 and res.data["ndsp_dropped_frames"] == 3
+
+
+async def test_l13_a_nonzero_header_0x34_leaves_chunks_dropped_at_zero(tmp_path):
+    files = two_second_chunks(tone(4))
+    files = {n: chunk(n, list(parse_samples(raw)), tick_ms=n * 2000, flags=fake.LAST if n == len(files) - 1 else 0, dropped=9) for n, raw in files.items()}
+    res = await call(rig(tmp_path, FakeSoundSource(files, counter_reads=[(7, 0), (7, 2)])), seconds=4)
+    assert res.data["chunks_dropped"] == 0 and res.data["ndsp_dropped_frames"] == 0
+
+
+async def test_l13_unreadable_counters_say_none_not_zero(tmp_path):
+    res = await call(rig(tmp_path, FakeSoundSource(two_second_chunks(tone(4)))), seconds=4)
+    assert res.data["chunks_dropped"] is None
+
+
+def parse_samples(raw: bytes):
+    import struct
+
+    return struct.unpack(f"<{(len(raw) - 64) // 2}h", raw[64:])
 
 
 async def test_l14_no_dry_headers_fall_back_to_the_dry_reader_before_and_after(tmp_path):
@@ -279,15 +299,35 @@ async def test_l14_no_dry_headers_fall_back_to_the_dry_reader_before_and_after(t
 
 
 async def test_l14_headers_with_a_dry_counter_win_over_the_reader(tmp_path):
+    reads = []
+
     async def reader(_session):
-        raise AssertionError("the headers carry the counter")
+        reads.append(1)
+        return 99
 
     clock = Clock()
     console = SimpleNamespace(run=SimpleNamespace(current=lambda: None), console_id="n1")
     src = FakeSoundSource(two_second_chunks(tone(4), dry=(2, 5)))
-    spec = build_audio_tools(console, platform="darwin", directory=lambda: tmp_path, sound_source=src, dry_reader=lambda s: reader(s), sleep=clock.sleep, mono=clock)[0]
+    spec = build_audio_tools(console, platform="darwin", directory=lambda: tmp_path, sound_source=src, dry_reader=reader, sleep=clock.sleep, mono=clock)[0]
     res = await call(spec, seconds=4)
     assert (res.data["ndsp_dry_before"], res.data["ndsp_dry_after"]) == (2, 5)
+    assert len(reads) == 1  # R6: only the "before" read (taken before the start); the "after" read is skipped, and a 99 never shows
+
+
+async def test_r4_a_failing_dry_read_leaves_nothing_started(tmp_path):
+    """R4: the K9a "before" read comes before the start, so its failure cannot strand a running capture with no stop."""
+    from threeds_mcp.server.results import Failed
+
+    async def reader(_session):
+        raise Failed(Reason.INTERNAL, "counter read failed")
+
+    clock = Clock()
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: None), console_id="n1")
+    src = FakeSoundSource(two_second_chunks(tone(4)))
+    spec = build_audio_tools(console, platform="darwin", directory=lambda: tmp_path, sound_source=src, dry_reader=reader, sleep=clock.sleep, mono=clock)[0]
+    with pytest.raises(Failed):
+        await call(spec, seconds=4)
+    assert src.starts == [] and src.stops == []
 
 
 # ---- n3 of SOUND-ASBUILT: the half-band filter's aliasing limit is named on a 16,364 Hz clip ------------------------------

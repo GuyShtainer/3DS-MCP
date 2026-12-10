@@ -75,6 +75,10 @@ class LinkSoundSource:
     async def stop(self, session: GateSession, app: str) -> None:
         await self.service.sound(app, effect_of(session), 0)
 
+    async def snd_counters(self, session: GateSession, app: str) -> tuple[int | None, int | None] | None:
+        """(``snd_chunks_dropped`` 0x550, ``snd_seq_next`` 0x55C) from one counters read; None when unreadable."""
+        return await self.service.sound_counters(app, effect_of(session))
+
     @staticmethod
     def _path(start, name: str) -> str:  # noqa: ANN001
         return f"{PROBE_ROOT}/{start.app}/{name}"

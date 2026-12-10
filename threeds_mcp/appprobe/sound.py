@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import struct
 import sys
@@ -15,7 +16,7 @@ import time
 import wave
 import zlib
 from array import array
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,7 +25,7 @@ CHUNK_MAGIC = b"MCPA"
 HEADER_BYTES = 64
 RATES = (16364, 32728)
 POLL_S = 0.5
-KEEP_WINDOW = 16  # the helper's keep window K: it deletes chunk n - K, so a run of missing numbers is at most K long
+KEEP_WINDOW = 16  # the helper's keep window K: it deletes chunk n - K, so only the newest K numbers are on the card (an outage leaves a run of any length missing below them)
 END_SLACK_S = 10.0  # the pull ends at seconds + one chunk length + this
 FLAG_LAST, FLAG_TAP, FLAG_STOPPED, FLAG_SUSPENDED, FLAG_SD, FLAG_EXIT, FLAG_EARLY = (1 << i for i in range(7))
 _SEGMENT_FLAGS = FLAG_TAP | FLAG_STOPPED | FLAG_SUSPENDED | FLAG_SD  # bits 1-4 start a new segment
@@ -149,10 +150,13 @@ class PullResult:
     busy_retries: int = 0
 
 
-async def _first_ahead(exists: Callable[[str], Awaitable[bool]], session: int, seq: int, nxt: int, keep: int, busy: set[int], out: "PullResult") -> int | None:
-    """The lowest chunk number in ``nxt + 1 .. nxt + keep + 1`` that exists (the helper keeps ``keep`` chunks, so a longer run of
-    missing numbers cannot be followed by a live one it deleted); None when none does or a BUSY answer leaves it unknown."""
-    for ahead in range(nxt + 1, nxt + keep + 2):
+async def _first_present(exists: Callable[[str], Awaitable[bool]], session: int, seq: int, numbers: Iterable[int], busy: set[int],
+                         out: "PullResult", expired: Callable[[], bool]) -> int | None:
+    """The first of ``numbers`` that exists; None when none does, when a BUSY answer leaves it unknown, or at the deadline (checked
+    before every stat, so a scan never outlives the pull)."""
+    for ahead in numbers:
+        if expired():
+            return None
         try:
             if await exists(chunk_name(session, seq, ahead)):
                 return ahead
@@ -161,6 +165,29 @@ async def _first_ahead(exists: Callable[[str], Awaitable[bool]], session: int, s
             out.busy_retries += 1
             return None  # unknown, not absent: nothing between is booked lost until the answer is real
     return None
+
+
+async def _find_ahead(exists: Callable[[str], Awaitable[bool]], newest: Callable[[], Awaitable[int | None]] | None, session: int, seq: int,
+                      nxt: int, keep: int, limit: int, busy: set[int], out: "PullResult", expired: Callable[[], bool]) -> int | None:
+    """R2: the lowest live chunk above ``nxt`` after a long stall. The live ones are the last ``keep`` numbers, so with the newest known
+    (the helper's ``snd_seq_next`` counter) the scan starts at ``newest - keep + 1``; without it, the next ``keep + 1`` numbers are tried,
+    then one stat every ``keep`` numbers (up to ``limit``) lands in that window whatever its position, and the scan starts ``keep`` numbers under the hit."""
+    lo = nxt + 1
+    top = None
+    if newest is not None:
+        try:
+            top = await newest()
+        except Exception:  # noqa: BLE001 - a counter that cannot be read leaves the stride probe to do it
+            top = None
+    if top is None:
+        near = await _first_present(exists, session, seq, range(lo, lo + keep + 1), busy, out, expired)  # a card-refused hole is short
+        if near is not None:
+            return near
+        hit = await _first_present(exists, session, seq, range(lo + keep + 1, limit + 1, keep), busy, out, expired)
+        if hit is None:
+            return None
+        top = hit
+    return await _first_present(exists, session, seq, range(max(lo, top - keep + 1), top + 1), busy, out, expired)
 
 
 async def pull_chunks(
@@ -175,18 +202,30 @@ async def pull_chunks(
     clock: Callable[[], float] = time.monotonic,
     poll_s: float = POLL_S,
     keep: int = KEEP_WINDOW,
+    newest: Callable[[], Awaitable[int | None]] | None = None,
 ) -> PullResult:
     """Pull ``snd-`` chunks in order. ``next`` is declared lost only when a later chunk exists (silent spans make no
     chunks, so there is no per-chunk timeout); the whole pull ends at the bit-0 chunk or at ``seconds + chunk + 10 s``.
-    On a miss the next ``keep + 1`` numbers are scanned and the pull jumps to the lowest that exists (the numbers skipped are
-    lost). ``exists`` and ``get`` raise :class:`SoundBusy` for a BUSY answer (the same chunk is asked again at the next poll;
-    a BUSY is never booked as a loss). A :class:`SoundLinkError` before the
+    On an ordinary miss only ``next + 1`` is asked (R2: one stat, as before). Once ``next`` has been missing for more than two chunk
+    lengths with no progress, :func:`_find_ahead` finds the live window (at most once per two chunk lengths) and the pull jumps to its
+    lowest chunk; the numbers skipped are lost. ``newest`` (optional) returns the newest chunk number written, from the helper's
+    ``snd_seq_next``. ``exists`` and ``get`` raise :class:`SoundBusy` for a BUSY answer (the same chunk is asked again at the next
+    poll; a BUSY is never booked as a loss). A :class:`SoundLinkError` before the
     first chunk propagates; after it, the pull keeps trying and the unreached chunks are a link gap."""
     out = PullResult()
-    deadline = clock() + seconds + chunk_seconds + END_SLACK_S
+    started = clock()
+    deadline = started + seconds + chunk_seconds + END_SLACK_S
+    limit = 2 * math.ceil(seconds / chunk_seconds) + keep + 2 if chunk_seconds > 0 else keep + 2  # no chunk number lies above this
+    stall = 2 * chunk_seconds
+    last_progress, last_deep = started, float("-inf")
+
+    def expired() -> bool:
+        return clock() >= deadline
+
     nxt, busy, link_err = 0, set(), False
     while True:
         progressed = False
+        busy_before = out.busy_retries
         try:
             try:
                 here = await exists(chunk_name(session, seq, nxt))
@@ -217,7 +256,11 @@ async def pull_chunks(
                     nxt += 1
                     progressed = True
             elif here is not None:
-                found = await _first_ahead(exists, session, seq, nxt, keep, busy, out)
+                found = await _first_present(exists, session, seq, (nxt + 1,), busy, out, expired)
+                now = clock()
+                if found is None and out.busy_retries == busy_before and now - last_progress > stall and now - last_deep >= stall:
+                    last_deep = now
+                    found = await _find_ahead(exists, newest, session, seq, nxt, keep, limit, busy, out, expired)
                 if found is not None:
                     for missing in range(nxt, found):
                         out.lost[missing] = "busy" if missing in busy else "lost"
@@ -229,10 +272,11 @@ async def pull_chunks(
                 raise
             link_err = True
         if progressed:
+            last_progress = clock()
             continue
         if clock() >= deadline:
             out.ended = "deadline"
-            out.tail_lost = "link" if link_err else "lost"
+            out.tail_lost = "link" if link_err else ("busy" if out.busy_retries > busy_before else "lost")  # R8: a BUSY at the end is not a loss
             return out
         await sleep(poll_s)
 
@@ -312,6 +356,7 @@ def stitch(
     clip.bad_chunks = sorted(n for n, cause in lost.items() if cause == "crc")
     cursor = min(cursor, total)
     if exit_at is not None:
+        span("stopped", cursor, min(exit_at, total))  # R3: silence before the exit chunk's tick (no chunk was open) is a stop, as it was before M3
         span("exited", min(exit_at, total), total)
     elif cursor < total:
         if ended or tail_lost is None:

@@ -25,7 +25,7 @@ def ticks(ms: float) -> int:
     return int(ms * TPS / 1000)
 
 
-def chunk(n: int, samples: list[int], *, flags: int = 0, tick_ms: float = 0.0, rate: int = RATE, channels: int = 1, dry: int = 0xFFFFFFFF, dropped: int = 0) -> bytes:
+def chunk(n: int, samples: list[int], *, flags: int = 0, tick_ms: float = 0.0, rate: int = RATE, channels: int = 1, dry: int = 0xFFFFFFFF, dropped: int = 0) -> bytes:  # dropped: header 0x34, libctru's ndsp dropped frames
     """One chunk file: a 64-byte header (CRCs), then the 16-bit samples."""
     payload = struct.pack(f"<{len(samples)}h", *samples)
     head = bytearray(64)
@@ -80,6 +80,8 @@ class FakeSoundSource:
     die_after_gets: int | None = None  # the link fails on every exists after this many gets
     busy: list[int] = field(default_factory=list)
     stop_fails: bool = False  # the stop rides the same dead link
+    counter_reads: list = field(default_factory=list)  # (snd_chunks_dropped, snd_seq_next) answers in order; empty or None: unreadable
+    counter_calls: int = 0
     app: str = "probeapp"
     starts: list[tuple[str, int, str]] = field(default_factory=list)
     stops: list[str] = field(default_factory=list)
@@ -111,6 +113,10 @@ class FakeSoundSource:
         if self.stop_fails:
             raise SoundLinkError("the link was lost")
         self.stops.append(app)
+
+    async def snd_counters(self, session, app: str):  # noqa: ANN001, ANN201
+        self.counter_calls += 1
+        return self.counter_reads.pop(0) if self.counter_reads else None
 
     def _n(self, name: str) -> int:
         return int(name[-12:-4], 16)
