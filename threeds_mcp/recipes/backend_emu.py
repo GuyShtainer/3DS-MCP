@@ -287,7 +287,7 @@ def skip_unsupported(plan: Plan, audio: bool = True) -> tuple[Plan, tuple[str, .
     for item in plan.steps:
         do = item.step.do
         wants_catch = do == "launch" and any(bool(c.args.get("catch")) for c in item.calls)
-        room = do == "audio" and item.step.params.get("input", "cable") != "cable"  # no room on the emulator
+        room = do == "audio" and item.step.params.get("input", "cable") not in ("cable", "link")  # no room on the emulator; the link is the cable there (SW-2c)
         if item.skipped or (do in SUPPORTED_DO and not wants_catch and not room):
             if do == "sleep" and not item.calls and not item.skipped:  # N2: the emulator's app runs on during a sleep, as the console's does
                 item = dataclasses.replace(item, calls=(PlannedCall(SLEEP_TOOL, {"seconds": float(item.step.params["seconds"])}, 0.0),))

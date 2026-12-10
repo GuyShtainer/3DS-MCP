@@ -36,6 +36,7 @@ from threeds_mcp.run import evidence as run_evidence
 from threeds_mcp.run import RunRefused
 from threeds_mcp.run.results import ResultsContext, read_regular, write_results
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens.audio import COVERAGE_PARTIAL
 from threeds_mcp.screens.consent import clear_flags
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
@@ -651,10 +652,30 @@ class Runner:
             cls, reason, text, data = self._delivered(todo[-1], text, data)
         if cls is ResultClass.OK and (step.do in ("launch", "build") or (step.do == "expect_probe" and step.params.get("what") == "status")):
             cls, reason, text, data = self._observe_build(step, todo, results, text, data)
+        if cls is ResultClass.OK and step.do == "audio" and step.params.get("input") == "link":
+            cls, reason, text, data = self._link_sound(step, text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         self._note_sent(step, cls, sent)
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
+
+    @staticmethod
+    def _link_sound(step: Any, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """SOUND-WIFI-PLAN 4.3 (M4): an OK link clip whose coverage is under ``COVERAGE_PARTIAL`` (or names none), or whose gap check
+        is inconclusive, is FAILED ``SOUND_PARTIAL``; the text names the link gaps and the clip stays as the step's evidence. The tool
+        itself stays OK: only a recipe step that needs the whole clip fails."""
+        coverage = data.get("coverage")
+        if isinstance(coverage, bool) or not isinstance(coverage, (int, float)):
+            why = "the link sound result named no coverage"
+        elif coverage < COVERAGE_PARTIAL:
+            why = f"coverage {coverage:.2f} is under {COVERAGE_PARTIAL:.2f}"
+        elif data.get("gap_check") == "inconclusive":
+            why = "the gap check is inconclusive (an audio gap touches a capture hole)"
+        else:
+            return ResultClass.OK, None, text, data
+        gaps = str(data.get("link_gap_list_ms") or "")
+        named = f"; link gaps (start+length ms): {gaps}" if gaps else "; no link gap was named"
+        return ResultClass.FAILED, Reason.SOUND_PARTIAL, f"{step.id}: sound_partial: {why}{named}", data
 
     # ---- the build rule (PLAN 4.3, 5.5 point 8) ------------------------------------------------------------------------------
     def _observe_build(self, step: Any, todo: Sequence[PlannedCall], results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:

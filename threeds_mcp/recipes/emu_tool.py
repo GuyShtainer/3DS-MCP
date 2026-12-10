@@ -273,7 +273,7 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
             pairs.append((path.stat().st_size, str(step), path))
     if not pairs:
         if not files:
-            return skip('the console run holds no audio step clip (the recipe needs a step do = "audio" with input = "cable")')
+            return skip('the console run holds no audio step clip (the recipe needs a step do = "audio" with input = "cable" or "link")')
         return skip("no audio step of the console run has a frame span on the emulator (the emulator skipped it or could not mark it)")
     if not isinstance(emu_clip, AudioClip):
         return skip("the emulator captured no audio" if emu_clip is None else str(emu_clip)[:120])
@@ -283,13 +283,18 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
         return skip(f"the emulator's clip does not cover step {step}'s frames")
     window, lead_s = around
     try:
-        samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
+        try:
+            samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
+            link = False
+        except console_audio.AudioError:  # SW-2c: a link clip is at the tap's own rate (16,364 or 32,728 Hz), which the cable's reader refuses
+            samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS, header=True)
+            link = True
         console_mono = audiocmp.to_mono(samples)
         if audiocmp.is_silent(console_mono):  # N1: nothing was heard (cable not plugged, a denied input): not a difference of the emulator
             return skip(f"the console clip of step {step} is silent")
         light_console, console_rate = audiocmp.decimate(console_mono, rate)
         light_emu, emu_rate = audiocmp.decimate(audiocmp.to_mono(window.samples, window.channels), window.rate)
-        compared = audiocmp.compare_audio(light_console, console_rate, light_emu, emu_rate, origin_s=lead_s)
+        compared = audiocmp.compare_audio(light_console, console_rate, light_emu, emu_rate, origin_s=lead_s, link=link)
     except (console_audio.AudioError, audiocmp.AudioCompareError, OSError) as exc:
         return skip(f"{type(exc).__name__}: {str(exc)[:100]}")
     if compared.unmeasured:

@@ -369,3 +369,32 @@ def test_the_lazpy_harness_keeps_the_audio_of_every_run_only_when_asked(tmp_path
     clip = loud.audio_clip()
     assert calls == [{"audio": True}, {"audio": True}]
     assert (clip.channels, clip.rate, list(clip.samples)) == (2, EMU_RATE, [3, -3, 4, -4])
+
+
+# ---- SW-2c: a link clip (16,364 Hz, mono) compares, and the drift text says whose clock it is --------------------------
+LINK_RATE = 16364
+
+
+async def test_sw2c_a_link_clip_at_16364_hz_compares_and_the_drift_text_names_the_dsp_clock(tmp_path):
+    events = train(130.0)
+    plan = plan_of_audio(130, 0)
+
+    async def hardware(session, recipe, inputs):
+        run = hardware_folder(tmp_path / "runs", "hw-1", 10)
+        write_mono_wav(tmp_path / "runs" / run / "audio" / "audio-1.wav", render(events, 130.0, rate=LINK_RATE, delay_s=0.080), rate=LINK_RATE)
+        return ok("ran on the console", run=run, audio_steps={plan.steps[-1].step.id: "audio-1.wav"})
+
+    res = await tool(tmp_path, AudioHarness(stereo_clip(events, 130.0)), hardware=hardware, plan=plan)(None, "mini", audio=True)
+    assert res.data["audio_state"] == "compared", res.data
+    assert res.data["audio_offset_ms"] == pytest.approx(80.0, abs=10.0) and res.data["audio_differs"] is False
+    note = res.data["audio_drift_note"]
+    assert "DSP clock" in note and "sample count" in note and "DAC" not in note and "audio input clock" not in note
+    assert "DSP clock" in res.data["audio_text"]
+
+
+def test_sw2c_the_cable_clip_keeps_the_three_clock_drift_text():
+    events = train(130.0)
+    result = compare_audio(render(events, 130.0), RATE, render(events, 130.0), RATE)
+    assert result.drift_note == audiocmp.CLOCKS_NOTE
+    link = compare_audio(render(events, 130.0), RATE, render(events, 130.0), RATE, link=True)
+    assert link.drift_note == audiocmp.LINK_CLOCKS_NOTE and "DSP clock" in audiocmp.describe(link)

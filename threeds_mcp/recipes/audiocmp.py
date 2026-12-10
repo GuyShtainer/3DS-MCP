@@ -44,6 +44,8 @@ PEAK_TIE = 0.05  # a second peak this close to the best (outside the window reac
 SILENT_DB = -80.0  # a clip whose RMS is under this is silent (a cable not plugged in, a denied input)
 CLOCKS_NOTE = ("the drift mixes the console's DAC clock, the Mac's audio input clock and the emulator's audio clock; "
                "timing, not judged on the emulator")
+LINK_CLOCKS_NOTE = ("a link clip is sample-exact to the DSP's clock within each segment, so the drift compares the console's DSP clock "
+                    "with the emulator's sample count; timing, not judged on the emulator")
 
 
 class AudioCompareError(ValueError):
@@ -305,7 +307,7 @@ def _level_db(env: Sequence[float]) -> float:
 
 
 def compare_audio(console: Sequence[float], console_rate: float, emulator: Sequence[float], emulator_rate: float,
-                  *, origin_s: float = 0.0) -> AudioCompare:
+                  *, origin_s: float = 0.0, link: bool = False) -> AudioCompare:
     """Compare a console clip with an emulator clip (both mono: see ``to_mono``; rates may differ). The offset is the console's
     against the emulator's (positive: the console is later, so a console clip that starts late reads negative; with a drift fitted, its lag at the start of the clip); the drift is the slope of the windows' lags (positive: the console's
     sound is stretched); the level difference is the console's loudness minus the emulator's, in dB, averaged over the windows
@@ -313,7 +315,8 @@ def compare_audio(console: Sequence[float], console_rate: float, emulator: Seque
 
     B1: the offset is found in two passes: a coarse one (100 ms envelopes, every lag that overlaps at least half of the shorter clip) and
     then the 10 ms pass within ``FINE_REACH_STEPS`` of it. The emulator clip may therefore hold margin audio either side of the step's span;
-    ``origin_s`` is where in the emulator clip the step starts, and the offset is reported against that moment."""
+    ``origin_s`` is where in the emulator clip the step starts, and the offset is reported against that moment. With ``link`` (a clip
+    pulled over the link, 16,364 Hz) the drift note names the DSP clock instead of the cable's three clocks (SW-2c)."""
     env_emu = envelope(emulator, emulator_rate)
     env_con = envelope(console, console_rate)
     seconds = min(len(env_emu), len(env_con)) * ENVELOPE_MS / 1000.0
@@ -355,7 +358,7 @@ def compare_audio(console: Sequence[float], console_rate: float, emulator: Seque
             drift, offset = fitted[0], fitted[1] + fitted[0] / 1000.0 * origin_s  # the offset is then the lag at the step's start, not its average
         else:
             drift = None
-        note = CLOCKS_NOTE if drift is not None else f"not measured: only {len(points)} windows had a usable lag"
+        note = (LINK_CLOCKS_NOTE if link else CLOCKS_NOTE) if drift is not None else f"not measured: only {len(points)} windows had a usable lag"
     offset += origin_s * 1000.0  # the lag against the emulator's window, moved to the step's own start
     differs = corr < MIN_CORR
     if differs:  # a weak match has no offset and no drift: any number there would be noise
