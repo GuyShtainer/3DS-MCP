@@ -22,7 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.fakes.elfgen import ARM_SVC_BACKDOOR, elf
+from tests.elf_synth import STT_NOTYPE, Sym, base_sections, make_elf, text
+from tests.fakes.elfgen import ARM_SVC_BACKDOOR, THUMB_SVC_BACKDOOR, elf
 from tests.test_kitapp_rsf import ALLOWED, RSF, exheader_problems, parse_allowed, parse_rsf
 from threeds_mcp.install import scan
 from threeds_mcp.install.cia import parse_cia
@@ -130,6 +131,43 @@ def test_the_raw_search_fails_the_names_the_scan_does_not_list() -> None:
     assert raw_hits(elf()) == []
     for name in ("cfg:i", "am:sys", "cfg:s", "am:net", "pxi:dev", "ps:ps", "fs:LDR", "cfg:nor"):
         assert raw_hits(elf(services=(name,))), name
+
+
+def test_the_kit_elf_is_arm_only_by_its_mapping_symbols() -> None:
+    """The fact the scan's Thumb filter rests on: the kit ELF has ``$a`` mapping symbols and no ``$t``."""
+    for path in built("*.elf"):
+        image = path.read_bytes()
+        shoff, shnum, _shstrndx = _read_header(image)
+        kinds = [kind for marks in scan._mapping_symbols(image, shoff, shnum).values() for _addr, kind in marks]  # noqa: SLF001
+        assert "a" in kinds, "no $a mapping symbol: the Thumb filter has nothing to rest on"
+        assert "t" not in kinds, "a $t range exists: the kit ELF is no longer ARM-only"
+
+
+def _thumb_svc_elf(marks: list[tuple[str, int]]) -> bytes:
+    """An ELF whose ``.text`` holds a Thumb ``svc`` word at offset 4 (0x100004), with the given mapping symbols (name, address) or none."""
+    code = b"\x00" * 4 + THUMB_SVC_BACKDOOR
+    return make_elf([text(code), *base_sections()[1:]], [Sym(name, ".text", addr, 0, STT_NOTYPE) for name, addr in marks])
+
+
+def _svc_hits(image: bytes) -> list[str]:
+    return [h.name for h in scan.scan_elf(image) if h.kind == "svc"]
+
+
+def test_a_thumb_pattern_in_a_t_range_or_with_no_symbol_still_hits_and_in_a_or_d_does_not() -> None:
+    assert _svc_hits(_thumb_svc_elf([("$t", 0x100000)])) == ["svcBackdoor"]  # a $t range: Thumb code, a hit
+    assert _svc_hits(_thumb_svc_elf([("$a", 0x100000), ("$t", 0x100004)])) == ["svcBackdoor"]  # a $t range that starts at the match
+    assert _svc_hits(_thumb_svc_elf([])) == ["svcBackdoor"]  # a symbol table with no mapping symbol covering it: as today
+    assert _svc_hits(_thumb_svc_elf([("$a", 0x100000)])) == []  # inside an $a range: ARM code, not Thumb
+    assert _svc_hits(_thumb_svc_elf([("$t", 0x100000), ("$d", 0x100002)])) == []  # inside a $d range: data
+    assert _svc_hits(_thumb_svc_elf([("$a.3", 0x100000)])) == []  # a suffixed mapping symbol counts too
+    assert _svc_hits(_thumb_svc_elf([("$x", 0x100000)])) == ["svcBackdoor"]  # not a mapping symbol
+
+
+def test_an_elf_with_no_symbol_table_keeps_the_thumb_hit_and_the_arm_pattern_is_untouched() -> None:
+    bare = make_elf([text(b"\x00" * 4 + THUMB_SVC_BACKDOOR), *base_sections()[1:]], strip_symbols=True)
+    assert _svc_hits(bare) == ["svcBackdoor"]
+    arm = make_elf([text(ARM_SVC_BACKDOOR), *base_sections()[1:]], [Sym("$d", ".text", 0x100000, 0, STT_NOTYPE)])
+    assert _svc_hits(arm) == ["svcBackdoor"]  # the ARM word is a hit even inside a $d range
 
 
 def test_the_svc_check_fails_a_missing_and_an_extra_number() -> None:

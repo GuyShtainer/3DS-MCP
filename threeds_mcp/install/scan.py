@@ -223,6 +223,44 @@ def _raw_symtab_names(elf: bytes, shoff: int, shnum: int) -> list[str]:
     return found
 
 
+def _mapping_symbols(elf: bytes, shoff: int, shnum: int) -> dict[int, list[tuple[int, str]]]:
+    """The ARM mapping symbols (``$a`` ARM code, ``$t`` Thumb code, ``$d`` data) of every ``.symtab``: section index -> sorted (address, kind).
+
+    An ELF with no symbol table, or a table that cannot be read, gives ``{}`` (every Thumb-pattern match then stays a hit, as before)."""
+    out: dict[int, list[tuple[int, str]]] = {}
+    for index in range(shnum):
+        entry = elf[shoff + index * 40 : shoff + index * 40 + 40]
+        if len(entry) < 40 or struct.unpack_from("<I", entry, 4)[0] != SHT_SYMTAB:
+            continue
+        link = struct.unpack_from("<I", entry, 24)[0]
+        strtab = elf[shoff + link * 40 : shoff + link * 40 + 40] if link < shnum else b""
+        if len(strtab) < 40 or struct.unpack_from("<I", strtab, 4)[0] != SHT_STRTAB:
+            continue
+        sym_off, sym_size = struct.unpack_from("<II", entry, 16)
+        str_off, str_size = struct.unpack_from("<II", strtab, 16)
+        if sym_off > len(elf) or sym_size > len(elf) - sym_off or str_off > len(elf) or str_size > len(elf) - str_off:
+            continue
+        names = elf[str_off : str_off + str_size]
+        for at in range(sym_off, sym_off + sym_size - 15, 16):
+            name_off, value, _size, _info, _other, shndx = struct.unpack_from("<IIIBBH", elf, at)
+            label = names[name_off : name_off + 3]
+            if name_off < len(names) and label[:1] == b"$" and label[1:2] in (b"a", b"t", b"d") and (len(label) == 2 or label[2:3] in (b".", b"\0")):
+                out.setdefault(shndx, []).append((value, label[1:2].decode()))
+    for marks in out.values():
+        marks.sort()
+    return out
+
+
+def _arm_or_data(marks: list[tuple[int, str]], address: int) -> bool:
+    """True when the last mapping symbol at or before ``address`` is ``$a`` or ``$d`` (the bytes there are not Thumb code)."""
+    kind = ""
+    for value, mark in marks:
+        if value > address:
+            break
+        kind = mark
+    return kind in ("a", "d")
+
+
 def scan_elf(elf: bytes) -> list[Hit]:
     """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one."""
     if len(elf) > MAX_ELF_BYTES:
@@ -230,12 +268,13 @@ def scan_elf(elf: bytes) -> list[Hit]:
     shoff, shnum, shstrndx = _read_header(elf)
     _raw, sections = _read_sections(elf, shoff, shnum, shstrndx)
     found: dict[tuple[str, str], list[Any]] = {}  # (kind, name) -> [first where, count]
+    marks = _mapping_symbols(elf, shoff, shnum)
 
     def add(kind: str, name: str, sec: _Section, offset: int) -> None:
         entry = found.setdefault((kind, name), [f"{sec.name}+{offset:#x}", 0])
         entry[1] += 1
 
-    for sec in sections:
+    for sec_index, sec in enumerate(sections):
         if not sec.flags & SHF_ALLOC or sec.kind == SHT_NOBITS:
             continue
         body = _bounded(elf, sec)
@@ -244,7 +283,8 @@ def scan_elf(elf: bytes) -> list[Hit]:
                 if match.start() % 4 == 0:  # ARM: ``svc #n`` is cond:1111 then the number (0xEF0000nn when always)
                     add("svc", SVC_NAMES[match.group(1)[0]], sec, match.start())
             for match in re.finditer(rb"(?=([\x70\x71\x7b\x7c])\xdf)", body):
-                if match.start() % 2 == 0:  # Thumb: ``svc #n`` is 0xDFnn
+                # Thumb: ``svc #n`` is 0xDFnn; it counts only where the code can be Thumb (an ELF with mapping symbols: not inside an ``$a`` or ``$d`` range)
+                if match.start() % 2 == 0 and not _arm_or_data(marks.get(sec_index, []), sec.addr + match.start()):
                     add("svc", SVC_NAMES[match.group(1)[0]], sec, match.start())
         else:
             for name in SERVICE_NAMES:

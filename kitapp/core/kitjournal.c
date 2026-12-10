@@ -632,7 +632,7 @@ kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const char *run, 
 		if (fs->rename(fs->ctx, backup_tmp, backup) != KITJ_FS_OK) return KITJ_IO;
 		if (kitj_hash_file(fs, backup, got, NULL) != KITJ_OK) return KITJ_IO;
 		if (strcmp(got, pre) != 0) {
-			if (fs->remove(fs->ctx, backup) != KITJ_FS_OK) return KITJ_IO; /* the bad copy stays: the line stays open, the next undo finishes */
+			if (fs->remove(fs->ctx, backup) != KITJ_FS_OK) return KITJ_IO; /* the bad copy stays in undo/<seq>/ for good and nothing reads it (no `saved` line vouches for it); the line stays open and the next undo closes it */
 			rc = fail_end(j, seq);
 			return rc != KITJ_OK ? rc : KITJ_BACKUP_BAD;
 		}

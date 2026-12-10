@@ -395,7 +395,7 @@ async def test_fresh_zero_prints_no_fresh_copy_and_a_status_archive_check_is_sho
         client, fake = make(tmp_path / fresh, lambda n, keys, kit, f=fresh: (f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "fs_error", detail="why", fresh=f)))
         with pytest.raises(Failed) as err:
             await client.status(SESSION)
-        print(repr(str(err.value)), err.value.__dict__); assert ("fresh copy seq 9" in str(err.value)) is shown and ("fresh copy" in str(err.value)) is shown
+        assert ("fresh copy seq 9" in str(err.value)) is shown and ("fresh copy" in str(err.value)) is shown
 
 
 async def _status_keys(client, fake):
