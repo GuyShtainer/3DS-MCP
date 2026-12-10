@@ -153,3 +153,69 @@ async def test_the_fresh_copy_of_a_cut_off_restore_is_recorded_under_the_open_li
     assert caught.value.reason is Reason.ARCHIVE_UNSURE
     assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 2, "manifest_sha": fresh["manifest_sha"]}]
     assert not [c for c in client.copies() if c["title"] == asked]
+
+
+async def _cut_off_world(tmp_path):
+    import zlib  # noqa: PLC0415
+
+    from tests.fakes.kitapp import STATE  # noqa: PLC0415
+
+    client, rig, _ = setup(tmp_path)
+    await client.save(SESSION, TITLE, "out")
+    await client.save(SESSION, TITLE, "out")
+    fresh = next(c for c in client.copies() if c["seq"] == 2)
+    line = f"abegin 9 save_in {TITLE} save fresh=2 pre=manifest:{fresh['manifest_sha']} copy=1"
+    rig.app.card.put(f"{STATE}/journal.txt", rig.app.card.get(f"{STATE}/journal.txt") + f"{line} crc={zlib.crc32(line.encode()):08x}\n".encode())
+    rig.app.archive.save = {"/slot0.sav": b"HALF-WRITTEN"}
+    client.copies_path.unlink()
+    return client, rig, fresh
+
+
+async def test_a_locale_after_a_cut_off_restore_latches_and_records_the_fresh_copy_through_the_kit_app(tmp_path):
+    """K10-FIX4 step 3 and 4: locale runs the start check (fake), and its archive_unsure fresh copy is recorded (client)."""
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    client, _, fresh = await _cut_off_world(tmp_path)
+    with pytest.raises(Unknown) as caught:
+        await client.locale(SESSION, TITLE, "eur", "fr")
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 2, "manifest_sha": fresh["manifest_sha"]}]
+
+
+async def test_a_status_after_a_cut_off_restore_latches_unknown_through_the_kit_app(tmp_path):
+    """K10-FIX4 m-c(2) on the real C words: OK status with archive_unsure=<seq> latches, whatever copies are on record."""
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    client, _, fresh = await _cut_off_world(tmp_path)
+    client._record_copy(TITLE, "save", 9, fresh["manifest_sha"])  # noqa: SLF001  a record with the cut-off seq's own number
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE and "9" in caught.value.text
+
+
+async def test_a_status_undo_all_after_a_cut_off_restore_records_the_fresh_copy_through_the_kit_app(tmp_path):
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    client, _, fresh = await _cut_off_world(tmp_path)
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION, undo_all=True)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert {"title": TITLE, "kind": "save", "seq": 2, "manifest_sha": fresh["manifest_sha"]} in client.copies()
+
+
+async def test_an_undo_all_with_an_unsure_then_an_io_error_latches_unknown_with_the_seq_through_the_kit_app(tmp_path):
+    """K10-FIX4 N1c: the same-run undo_all path (no start undo): the unsure count wins over the I/O error."""
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    other_title = "0004000000112233"
+    client, rig, _ = setup(tmp_path)
+    rig.app.allow(f"{TITLE}\n{other_title}\n")
+    await client.locale(SESSION, TITLE, "eur", "fr")  # seq 1
+    await client.locale(SESSION, other_title, "eur", "fr")  # seq 2, undone first
+    rig.app.card.put(f"/luma/titles/{other_title}/locale.txt", "EUR HAND\n")
+    first = f"/luma/titles/{TITLE}/locale.txt"
+    rig.app.card.on_call = lambda name, path: -3 if name == "remove" and path == first else None
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION, undo_all=True)
+    assert caught.value.reason is Reason.JOURNAL_UNSURE
+    assert client.open_unsure() == [2]
