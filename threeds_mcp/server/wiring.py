@@ -67,6 +67,9 @@ from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
+from threeds_mcp.gdb.hostfence import HostFence, is_host
+from threeds_mcp.install.hbldr_route import HbldrRoute, HostRunState
+from threeds_mcp.install.hbput import LinkHbFiles
 from threeds_mcp.install.hbtools import build_hb_tools
 from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
@@ -359,6 +362,8 @@ def build_wiring(
         on_boot=lambda name, text: manifests.refresh_boot(name, text),
         hello_seen=service.hello_seen, on_processes=service.note_processes, boot_get=probe_files.get_own,
     )  # fmt: skip
+    run_id_of = _run_id_of(run)
+    _wire_host_fence(client, run_id_of)
     gdb_ref.client = client
     console.gdb, console.files = client, files
     memory = MemoryTransport(client)
@@ -383,6 +388,8 @@ def build_wiring(
     wiring.extras.append(effects.status_section)
     wiring.effects_left = lambda: effects.left_on(ONE_CONSOLE_ID)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir, load_boot=client.read_boot)  # K6: the caught app's ELF and its build-record check
+    kit_client = _kit_client(client, manifests, runner, arming, effects)
+    hbldr = _hbldr_route(kit_client, client, manifests, arming, run_id_of, link_files, wiring)  # K4b: None (route not_built) without the kit client
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
@@ -397,7 +404,7 @@ def build_wiring(
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
-        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files),
+        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
@@ -409,7 +416,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
-    wiring.specs.extend(build_kit_tools(_kit_client(client, manifests, runner, arming, effects)))  # K10: kit_absent unless the kit manifest and a reviewed hash exist
+    wiring.specs.extend(build_kit_tools(kit_client))  # K10: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -418,6 +425,42 @@ def build_wiring(
                                         calibrated_noise=binding.calibrated_noise))  # K13-BIND: the seams are bound
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _run_id_of(run: Any) -> Callable[[], str | None]:
+    """The open run's id (its folder name, which carries the start time), or None: the one source of ``run_dir``."""
+    def run_id() -> str | None:
+        info = run.current() if run is not None else None
+        return None if info is None else Path(info.folder).name
+
+    return run_id
+
+
+def _wire_host_fence(client: GdbClient, run_id_of: Callable[[], str | None]) -> HostFence:
+    """K4b: the one fence of the homebrew host (inert until it has the run id); the hbldr route opens the very same object."""
+    client.host_fence = HostFence(run_id_of)
+    return client.host_fence
+
+
+def _hbldr_route(kit: KitClient | None, client: GdbClient, manifests: ManifestRegistry, arming: Any, run_id_of: Callable[[], str | None],
+                 link_files: LinkFiles, wiring: Any) -> HbldrRoute | None:
+    """K4b: route ``hbldr`` of ``n3ds_3dsx_run``. None (the route answers ``not_built``) while the kit client does not exist."""
+    if kit is None:
+        return None
+
+    def host() -> Any | None:
+        found = [m for m in (manifests.get(name) for name in manifests.names()) if m is not None and is_host(m)]
+        return found[0] if len(found) == 1 else None  # none or more than one accepted host: the route refuses
+
+    files = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch)
+    return HbldrRoute(kit=kit, files=files, arming=arming, fence=client.host_fence, host=host, processes=client.processes,
+                      state=HostRunState(run_id_of))
+
+
+def _hb_stage_dir() -> Path:
+    folder = state_dir() / "hb-stage"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunner, arming: Any, effects: EffectLedger) -> KitClient | None:

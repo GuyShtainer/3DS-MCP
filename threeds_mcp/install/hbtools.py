@@ -39,6 +39,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
+NOT_WIRED_TEXT = '(the default; NOT WIRED YET: it answers not_built until the server join lands, so use route "3dslink")'
 ROUTES = ("hbldr", "3dslink")
 TEMPLATE_NETLOADER = "hbmenu-netloader"
 TEMPLATE_MENU = "hbmenu"
@@ -406,6 +407,8 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
                 data["tidy"] = report
         return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)
 
+    if hbldr is not None and n3ds_3dsx_run.__doc__:  # the "not wired" words stay only where the route is not built
+        n3ds_3dsx_run.__doc__ = n3ds_3dsx_run.__doc__.replace(" " + NOT_WIRED_TEXT, " (the default)")
     return [ToolSpec("n3ds_3dsx_run", n3ds_3dsx_run, Kind.CONSOLE, n3ds_3dsx_run.__doc__ or "", run_budget,
                      reasons=frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.C10_SECURE_VALUE, Reason.NETLOADER_ABSENT}))]
 
