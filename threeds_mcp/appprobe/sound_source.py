@@ -86,7 +86,7 @@ class LinkSoundSource:
             raise
         except FilesFailed as exc:
             if exc.reason is Reason.BUSY:
-                return False  # another connection's transfer: the next poll asks again
+                raise SoundBusy(exc.text) from exc  # another connection's transfer: unknown, not absent (the pull asks again)
             raise SoundLinkError(exc.text) from exc
 
     async def get(self, start, name: str) -> bytes:  # noqa: ANN001

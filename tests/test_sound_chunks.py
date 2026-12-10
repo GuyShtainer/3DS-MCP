@@ -283,3 +283,80 @@ def test_s9_link_trouble_before_the_first_chunk_propagates_after_it_is_a_link_ga
 
     r = asyncio.run(sound.pull_chunks(flaky, card2.get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card2.sleep, clock=card2.clock))
     assert r.ended == "deadline" and r.tail_lost == "link"
+
+
+# ---- M1 and M2 of SOUND-ASBUILT --------------------------------------------------------------------
+def test_s10_two_missing_chunks_in_a_row_do_not_stall_the_pull():
+    """M1: chunks 2 and 3 are gone, 4..9 live: the pull must reach them (it used to poll chunk 2 to the deadline)."""
+    files = {n: build(n, [n + 1] * 8, tick=n) for n in (0, 1, 4, 5, 6, 7, 8)}
+    files[9] = build(9, [], flags=1, tick=9)
+    card = Card(files)
+    r = _pull(card, seconds=18.0)
+    assert sorted(r.chunks) == [0, 1, 4, 5, 6, 7, 8, 9] and r.lost == {2: "lost", 3: "lost"} and r.ended == "end"
+
+
+def test_s10_a_run_of_k_plus_1_missing_chunks_is_still_crossed():
+    gone = range(1, 18)  # K + 1 = 17 numbers missing, the most the keep window can leave
+    files = {0: build(0, [1] * 8), 18: build(18, [], flags=1, tick=18)}
+    r = _pull(Card(files), seconds=40.0)
+    assert sorted(r.chunks) == [0, 18] and sorted(r.lost) == list(gone)
+
+
+def test_s10_a_busy_exists_is_not_a_loss_and_the_same_chunk_is_asked_again():
+    """M2: BUSY on exists(1) while chunk 2 exists must not book chunk 1 lost; chunk 1 is still on the card."""
+    card = Card({0: build(0, [1] * 8), 1: build(1, [2] * 8), 2: build(2, [], flags=1, tick=2)})
+    state = {"busy": 1}
+
+    async def exists(name):
+        if name.endswith("00000001.bin") and state["busy"]:
+            state["busy"] -= 1
+            raise sound.SoundBusy(name)
+        return await card.exists(name)
+
+    r = asyncio.run(sound.pull_chunks(exists, card.get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock))
+    assert sorted(r.chunks) == [0, 1, 2] and not r.lost and r.busy_retries == 1
+
+
+def test_s10_a_busy_probe_ahead_waits_for_a_real_answer_before_booking_the_gap():
+    card = Card({0: build(0, [1] * 8), 2: build(2, [3] * 8), 3: build(3, [], flags=1, tick=3)})
+    state = {"busy": 1}
+
+    async def exists(name):
+        if name.endswith("00000002.bin") and state["busy"] and 1 not in card.files:
+            state["busy"] -= 1
+            raise sound.SoundBusy(name)
+        return await card.exists(name)
+
+    r = asyncio.run(sound.pull_chunks(exists, card.get, 1, 2, seconds=4.0, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock))
+    assert r.lost == {1: "lost"} and sorted(r.chunks) == [0, 2, 3] and r.busy_retries == 1  # 1 is booked only after 2 answered for real
+
+
+def test_s10_the_link_source_raises_busy_for_exists_not_false():
+    from tests.fakes.sound import SESSION, SEQ
+    from threeds_mcp.appprobe.sound_source import LinkSoundSource
+    from threeds_mcp.files.service import FilesFailed
+    from threeds_mcp.server.results import Reason
+
+    class Files:
+        async def exists(self, path, stock_ok=True):
+            raise FilesFailed("busy", Reason.BUSY)
+
+    src = LinkSoundSource(None, Files(), None)  # type: ignore[arg-type]
+    start = type("S", (), {"app": "x", "session": SESSION, "seq": SEQ})()
+    with pytest.raises(sound.SoundBusy):
+        asyncio.run(src.exists(start, "snd-x.bin"))
+
+
+# ---- M3 of SOUND-ASBUILT ---------------------------------------------------------------------------
+def test_s11_an_end_chunk_with_the_exit_flag_books_the_tail_as_exited_not_stopped():
+    a = sound.parse_chunk(build(0, [5] * (4 * RATE), tick=0))
+    end = sound.parse_chunk(build(1, [], flags=1 | 32, tick=ticks(4000)))
+    clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
+    assert clip.exited == [{"start_ms": 4000.0, "end_ms": 20000.0}] and not clip.stopped and not clip.link_gaps
+
+
+def test_s11_a_plain_end_chunk_still_books_the_tail_as_stopped():
+    a = sound.parse_chunk(build(0, [5] * (4 * RATE), tick=0))
+    end = sound.parse_chunk(build(1, [], flags=1, tick=ticks(4000)))
+    clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
+    assert not clip.exited and len(clip.stopped) == 1
