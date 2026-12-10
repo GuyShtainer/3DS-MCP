@@ -398,3 +398,36 @@ def test_sw2c_the_cable_clip_keeps_the_three_clock_drift_text():
     assert result.drift_note == audiocmp.CLOCKS_NOTE
     link = compare_audio(render(events, 130.0), RATE, render(events, 130.0), RATE, link=True)
     assert link.drift_note == audiocmp.LINK_CLOCKS_NOTE and "DSP clock" in audiocmp.describe(link)
+
+
+# ---- n1 of SOUND-ASBUILT: only the rate refusal retries as a link clip ---------------------------------------------------
+def test_n1_the_cable_and_link_rate_sets_stay_apart():
+    from threeds_mcp.appprobe import sound as link_sound
+    from threeds_mcp.screens import audio as console_audio
+
+    assert console_audio.SAMPLE_RATE not in link_sound.RATES  # the retry rule tells a link clip by its rate: a shared rate must break loudly
+
+
+def test_n1_a_corrupt_cable_clip_keeps_its_own_error_and_a_stereo_link_clip_still_reads(tmp_path):
+    import wave
+
+    from threeds_mcp.screens import audio as console_audio
+
+    bad = tmp_path / "cable.wav"
+    with wave.open(str(bad), "wb") as handle:  # a cable-rate stereo file: not a link clip, so not retried as one
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(console_audio.SAMPLE_RATE)
+        handle.writeframes(bytes(400))
+    with pytest.raises(console_audio.AudioError, match="16-bit mono") as caught:
+        console_audio.read_wav(bad, console_audio.MAX_CABLE_SECONDS)
+    assert not isinstance(caught.value, console_audio.AudioRateError)
+    link = tmp_path / "link.wav"
+    with wave.open(str(link), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(32728)
+        handle.writeframes(bytes(400))
+    with pytest.raises(console_audio.AudioRateError):  # the cable's reader refuses a link rate with the retry's own error class
+        console_audio.read_wav(link, console_audio.MAX_CABLE_SECONDS)
+    assert console_audio.read_wav(link, console_audio.MAX_CABLE_SECONDS, header=True)[1] == 32728

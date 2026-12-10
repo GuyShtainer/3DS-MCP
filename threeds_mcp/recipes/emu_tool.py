@@ -286,7 +286,7 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
         try:
             samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
             link = False
-        except console_audio.AudioError:  # SW-2c: a link clip is at the tap's own rate (16,364 or 32,728 Hz), which the cable's reader refuses
+        except console_audio.AudioRateError:  # SW-2c (n1: only the rate refusal retries; any other cable error stays the answer): a link clip is at the tap's own rate (16,364 or 32,728 Hz), which the cable's reader refuses
             samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS, header=True)
             link = True
         console_mono = audiocmp.to_mono(samples)

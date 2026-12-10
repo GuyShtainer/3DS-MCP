@@ -191,10 +191,18 @@ async def test_l9_the_link_down_before_the_start_is_refused_and_nothing_is_sent(
     assert src.starts == [] and src.gets == [] and src.stock_calls == 0
 
 
-async def test_l9_the_link_lost_before_the_first_chunk_is_refused_with_a_stop(tmp_path):
+async def test_l9_the_link_lost_before_the_first_chunk_with_no_stop_delivered_is_unknown_and_latches(tmp_path):
+    """M4: the start was delivered, so the console captures; REFUSED ("nothing was sent") was false and never latched."""
+    src = FakeSoundSource(two_second_chunks(tone(4)), die_after_gets=0, stop_fails=True)
+    with pytest.raises(Unknown) as caught:
+        await call(rig(tmp_path, src), seconds=4)
+    assert caught.value.reason is Reason.SOUND_NONE_RECEIVED and src.stops == []
+
+
+async def test_l9_the_link_lost_before_the_first_chunk_with_the_stop_delivered_is_failed(tmp_path):
     src = FakeSoundSource(two_second_chunks(tone(4)), die_after_gets=0)
     res = await call(rig(tmp_path, src), seconds=4)
-    assert res.cls is ResultClass.REFUSED and res.reason is Reason.LINK_UNREACHABLE and src.stops == ["probeapp"]
+    assert res.cls is ResultClass.FAILED and res.reason is Reason.SOUND_STARTED_SILENT and src.stops == ["probeapp"]
 
 
 async def test_l9_the_link_lost_mid_capture_is_ok_partial_with_link_gaps_cause_link(tmp_path):
@@ -234,3 +242,49 @@ def test_read_wav_by_header_returns_rate_and_channels(tmp_path):
     write_clip(clip, tmp_path / "a.wav", tmp_path / "a.json")
     samples, rate = audio.read_wav(tmp_path / "a.wav", 300, header=True)
     assert rate == RATE and len(samples) == RATE
+
+
+# ---- M3 of SOUND-ASBUILT: an app exit mid-capture is not a clean full clip ----------------------------------------
+async def test_l12_an_app_exit_mid_capture_counts_as_missing_and_is_named(tmp_path):
+    files = two_second_chunks(tone(4), end=False)
+    files[len(files)] = chunk(len(files), [], flags=fake.LAST | 32, tick_ms=4000)
+    res = await call(rig(tmp_path, FakeSoundSource(files)), seconds=20)
+    assert res.cls is ResultClass.OK and res.data["coverage"] == pytest.approx(0.2, abs=0.01)
+    assert res.data["exited_at_ms"] == 4000.0 and res.data["exited_ms"] == 16000.0
+    assert "the app exited at t = 4 s" in res.text and "partial" in res.text
+
+
+# ---- m3 and m4 of SOUND-ASBUILT ---------------------------------------------------------------------------------------
+async def test_l13_chunks_dropped_is_the_helpers_chunk_count_not_the_span_count(tmp_path):
+    per = 2 * RATE
+    s = tone(6)
+    files = {0: chunk(0, s[:per], tick_ms=0), 1: chunk(1, s[per : 2 * per], flags=fake.SD, tick_ms=4000, dropped=3),
+             2: chunk(2, [], flags=fake.LAST, tick_ms=6000, dropped=3)}
+    res = await call(rig(tmp_path, FakeSoundSource(files)), seconds=6)
+    assert res.data["sd_drops"] == 1 and res.data["chunks_dropped"] == 3
+
+
+async def test_l14_no_dry_headers_fall_back_to_the_dry_reader_before_and_after(tmp_path):
+    reads = iter([4, 9])
+
+    async def reader(_session):
+        return next(reads)
+
+    clock = Clock()
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: None), console_id="n1")
+    spec = build_audio_tools(console, platform="darwin", directory=lambda: tmp_path, sound_source=FakeSoundSource(two_second_chunks(tone(4))),
+                             dry_reader=reader, sleep=clock.sleep, mono=clock)[0]
+    res = await call(spec, seconds=4)
+    assert res.data["ndsp_dry_before"] == 4 and res.data["ndsp_dry_after"] == 9 and "4 to 9 (+5)" in res.text
+
+
+async def test_l14_headers_with_a_dry_counter_win_over_the_reader(tmp_path):
+    async def reader(_session):
+        raise AssertionError("the headers carry the counter")
+
+    clock = Clock()
+    console = SimpleNamespace(run=SimpleNamespace(current=lambda: None), console_id="n1")
+    src = FakeSoundSource(two_second_chunks(tone(4), dry=(2, 5)))
+    spec = build_audio_tools(console, platform="darwin", directory=lambda: tmp_path, sound_source=src, dry_reader=lambda s: reader(s), sleep=clock.sleep, mono=clock)[0]
+    res = await call(spec, seconds=4)
+    assert (res.data["ndsp_dry_before"], res.data["ndsp_dry_after"]) == (2, 5)
