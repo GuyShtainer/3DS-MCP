@@ -47,7 +47,7 @@ from threeds_mcp.config import (
 )
 from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
-from threeds_mcp.files.grants import build_grant_tools
+from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
@@ -70,7 +70,8 @@ from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.gdb.hostfence import HostFence, is_host
 from threeds_mcp.install.hbldr_route import HbldrRoute, HostRunState
 from threeds_mcp.install.hbput import LinkHbFiles
-from threeds_mcp.install.hbtools import build_hb_tools
+from threeds_mcp.install import scan as c10_scan
+from threeds_mcp.install.hbtools import build_hb_tools, repo_of
 from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
@@ -95,8 +96,8 @@ from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
 from threeds_mcp.install.kit_guard import KIT_TITLE_ID, load_reviewed
 from threeds_mcp.kit.client import KitClient
-from threeds_mcp.kit.tools import build_kit_tools
-from threeds_mcp.kit.transport_link import LinkKitFiles
+from threeds_mcp.kit.tools import RunDeps, build_kit_tools
+from threeds_mcp.kit.transport_link import PUT_PATH, LinkKitFiles
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
@@ -388,7 +389,7 @@ def build_wiring(
     wiring.extras.append(effects.status_section)
     wiring.effects_left = lambda: effects.left_on(ONE_CONSOLE_ID)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir, load_boot=client.read_boot)  # K6: the caught app's ELF and its build-record check
-    kit_client = _kit_client(client, manifests, runner, arming, effects)
+    kit_client = _kit_client(client, manifests, runner, arming, effects, link_files=link_files, wiring=wiring)
     hbldr = _hbldr_route(kit_client, client, manifests, arming, run_id_of, link_files, wiring)  # K4b: None (route not_built) without the kit client
     wiring.specs = [
         *inputs,
@@ -416,7 +417,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
-    wiring.specs.extend(build_kit_tools(kit_client))  # K10: kit_absent unless the kit manifest and a reviewed hash exist
+    wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -463,7 +464,8 @@ def _hb_stage_dir() -> Path:
     return folder
 
 
-def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunner, arming: Any, effects: EffectLedger) -> KitClient | None:
+def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunner, arming: Any, effects: EffectLedger, *,
+                link_files: LinkFiles | None = None, wiring: Any = None) -> KitClient | None:
     """K10: the real kit client, or None (every kit tool is then REFUSED ``kit_absent``) unless the kit manifest (title ``KIT_TITLE_ID``)
     is registered and ``REVIEWED-HASHES.txt`` holds at least one reviewed hash."""
     from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
@@ -473,8 +475,43 @@ def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunn
     kit = next((m for m in (manifests.get(name) for name in manifests.names()) if m is not None and _same_title(m.title_id, KIT_TITLE_ID)), None)
     if kit is None:
         return None
-    return KitClient(ONE_CONSOLE_ID, state_dir(), LinkKitFiles(runner), processes=client.processes, arming=arming, manifest=kit,
+    put = None
+    if link_files is not None and wiring is not None:  # K11: the plugin and mod files go through the hbldr route's put seam, with the kit's own name wall
+        put = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch,
+                          allowed=PUT_PATH, where="the kit's plugins/ and mods/ folders", tool="kit")
+    return KitClient(ONE_CONSOLE_ID, state_dir(), LinkKitFiles(runner, put), processes=client.processes, arming=arming, manifest=kit,
                      effects=effects, catch_live=lambda: catch_guard(client) is not None)
+
+
+def _run_deps(kit: KitClient | None, console: Any, client: GdbClient, manifests: ManifestRegistry, arming: Any, effects: EffectLedger,
+              screens: Any) -> RunDeps | None:
+    """K11: every seam of ``RunDeps`` set (None without the kit client: the run tools then answer ``kit_absent``).
+
+    ``faulted`` is the safe default ``lambda t: False``: K19 (the fault state of a caught title) is not merged, and ``catch_live`` is
+    tested first by the run tools, so a title stopped on a fault under this server's catch is already refused as ``catch_live``.
+    ``owned`` is closed (nothing is owned) until a synchronous owned list exists: a ``code.ips`` is then refused ``kit_refused``."""
+    if kit is None:
+        return None
+    from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
+
+    def vet(path: Path) -> c10_scan.Vetted:
+        repo = repo_of(console, path, config_dir())
+        if repo is None:
+            raise c10_scan.Untracked("no manifest project names a repo that holds this file")
+        return c10_scan.vet(path, repo)
+
+    def run_dir() -> Path | None:
+        info = console.run.current() if console.run is not None else None  # the open run's folder, as the catch's run_dir reads it
+        return Path(info.folder) if info is not None else None
+
+    async def shot(session: Any) -> dict[str, Any]:
+        got = await screens.shot(session, "top")
+        return {"status": got.status, "paths": dict(got.paths)}
+
+    return RunDeps(manifests, arming, ONE_CONSOLE_ID, effects, vet=vet, owned=lambda title: False,
+                   guard_of=lambda session: getattr(session.console, "guard", None), log=GrantLog(),
+                   catch_live=lambda: catch_guard(client) is not None, faulted=lambda title: False, run_dir=run_dir,
+                   kill=arming.kill, shot=shot)
 
 
 def _same_title(text: str, wanted: int) -> bool:
