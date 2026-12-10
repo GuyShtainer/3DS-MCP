@@ -98,7 +98,7 @@ HIDDEN = Seams(_hidden_resolve, _hidden_hardware)
 
 def _ps_rows() -> str:
     """``ps`` rows of ``pid ppid args`` (the whole command line: ``comm`` alone shows the framework's Python for a pytest)."""
-    return subprocess.run(["ps", "-axo", "pid=,ppid=,args="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, check=False).stdout  # noqa: S603, S607
+    return subprocess.run(["ps", "-axo", "pid=,ppid=,args="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=5, check=False).stdout  # noqa: S603, S607
 
 
 def _holder(args: str) -> str | None:
