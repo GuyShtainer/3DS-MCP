@@ -750,8 +750,11 @@ static kitj_rc undo_list(kitj *j, const uint32_t *list, unsigned n, kitj_report 
 			if (j->recs[k].unsure && j->recs[k].seq > r->seq && strcmp(j->recs[k].target, r->target) == 0) blocked = 1;
 		if (blocked || r->unsure) { if (rep) rep->skipped++; continue; }
 		rc = undo_one(j, list[i], &unsure);
-		if (rc == KITJ_UNSURE) {
+		/* K10-FIX5: count when undo_one marked the seq, whatever rc says: an append that fails AFTER its bytes reached
+		 * the card (fsync or close) leaves the `unsure` line there with rc KITJ_IO, and that seq must still be answered */
+		if (rc == KITJ_UNSURE || unsure) {
 			if (rep) { rep->unsure_new++; if (!rep->first_unsure) rep->first_unsure = list[i]; }
+			if (rc != KITJ_UNSURE) return rc;
 		} else if (rc != KITJ_OK) return rc;
 		else if (rep) rep->undone++;
 		rc = kitj_load(j);
@@ -765,6 +768,7 @@ kitj_rc kitj_undo_seq(kitj *j, uint32_t seq)
 	int u; kitj_rc rc = undo_one(j, seq, &u), rl;
 	if (rc == KITJ_NO_SEQ) return rc;
 	rl = kitj_load(j);
+	if (u) return KITJ_UNSURE; /* K10-FIX5: marked, even when the line's own append then reported an error */
 	return rc != KITJ_OK ? rc : rl;
 }
 

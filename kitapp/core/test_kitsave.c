@@ -64,6 +64,8 @@ typedef struct fake {
 	int last_kind;
 	char tamper_path[320]; char tamper_data[40]; long tamper_at_acall; /* change a card file when the n-th archive mutation starts */
 	char plant_dir[320];   /* mkdir of this path finds it already there */
+	int oneshot;           /* K10-FIX5: the fault at kill_at is one failed call, not a death: later calls work */
+	long rf_at, rf_n;      /* K10-FIX5: rf_n counts every read-type call (card stat/read/list, archive open/list/read, extdata id); the rf_at-th fails once */
 } fake;
 
 static fake G;
@@ -135,7 +137,7 @@ static int gate(fake *g, int is_arch, int *post, int *torn, uint32_t *code)
 		if (g->tamper_path[0] && g->acount == g->tamper_at_acall) { put(g, g->tamper_path, g->tamper_data); g->tamper_path[0] = 0; }
 	}
 	if (g->kill_at > 0 && g->ops == g->kill_at) {
-		g->dead = 1;
+		if (!g->oneshot) g->dead = 1;
 		if (g->kill_mode == 0) { *code = KILLED; return 1; }
 		*post = 1; *torn = (g->kill_mode == 2 && !is_arch);
 	}
@@ -144,9 +146,12 @@ static int gate(fake *g, int is_arch, int *post, int *torn, uint32_t *code)
 }
 #define DEADRET(post) return (post) ? KITJ_FS_ERR : KITJ_FS_OK
 
+static int rfault(fake *g) { g->rf_n++; return g->rf_at > 0 && g->rf_n == g->rf_at; }
 static int f_stat(void *c, const char *p, int *is_dir, uint32_t *size)
 {
-	node *x = fnd((fake *)c, p);
+	node *x;
+	if (rfault((fake *)c)) return KITJ_FS_ERR;
+	x = fnd((fake *)c, p);
 	if (!x) return KITJ_FS_NOENT;
 	if (is_dir) *is_dir = x->is_dir;
 	if (size) *size = x->len;
@@ -154,7 +159,9 @@ static int f_stat(void *c, const char *p, int *is_dir, uint32_t *size)
 }
 static int f_read(void *c, const char *p, uint32_t off, uint8_t *b, uint32_t cap, uint32_t *got)
 {
-	node *x = fnd((fake *)c, p);
+	node *x;
+	if (rfault((fake *)c)) return KITJ_FS_ERR;
+	x = fnd((fake *)c, p);
 	if (!x || x->is_dir) return KITJ_FS_NOENT;
 	*got = off >= x->len ? 0 : (x->len - off < cap ? x->len - off : cap);
 	if (*got) memcpy(b, x->data + off, *got);
@@ -221,6 +228,7 @@ static int f_mkdir(void *c, const char *p)
 static int f_list(void *c, const char *d, kitj_list_cb cb, void *u)
 {
 	fake *g = c; int i; size_t l = strlen(d); node *x = fnd(g, d);
+	if (rfault(g)) return KITJ_FS_ERR;
 	if (!x || !x->is_dir) return KITJ_FS_NOENT;
 	for (i = 0; i < NN; i++) {
 		node *n = &g->n[i];
@@ -303,6 +311,7 @@ static astate *ast(fake *g, int h) { return h == 1 ? &g->sw : &g->ec; }
 static uint32_t a_extdata_id(void *c, const char *title, char out[17])
 {
 	fake *g = c; (void)title;
+	if (rfault(g)) return KILLED;
 	if (g->am_code) return g->am_code;
 	strcpy(out, g->am_id);
 	return 0;
@@ -312,6 +321,7 @@ static uint32_t a_open(void *c, int kind, const char *title, const char *ext, in
 	fake *g = c;
 	g->opens++; if (write) g->opens_w++;
 	g->last_kind = kind; strcpy(g->last_title, title); strcpy(g->last_ext, ext ? ext : "");
+	if (rfault(g)) return KILLED;
 	if (g->dead) return KILLED;
 	if (g->open_code[kind]) return g->open_code[kind];
 	if (write && g->open_w_code[kind]) return g->open_w_code[kind];
@@ -323,6 +333,7 @@ static uint32_t a_open(void *c, int kind, const char *title, const char *ext, in
 static uint32_t a_list(void *c, void *h, const char *d, kitsave_list_cb cb, void *u)
 {
 	fake *g = c; astate *a = ast(g, (int)(intptr_t)h); int i; size_t l = strlen(d);
+	if (rfault(g)) return KILLED;
 	if (g->dead) return KILLED;
 	if (strcmp(d, "/") != 0 && (!afnd(a, d) || !afnd(a, d)->is_dir)) return NOTFOUND1;
 	if (strcmp(d, "/") == 0) l = 0;
@@ -336,6 +347,7 @@ static uint32_t a_list(void *c, void *h, const char *d, kitsave_list_cb cb, void
 static uint32_t a_read(void *c, void *h, const char *p, uint32_t off, uint8_t *b, uint32_t cap, uint32_t *got)
 {
 	fake *g = c; anode *x;
+	if (rfault(g)) return KILLED;
 	if (g->dead) return KILLED;
 	x = afnd(ast(g, (int)(intptr_t)h), p);
 	if (!x || x->is_dir) return NOTFOUND1;
@@ -407,7 +419,7 @@ static void fake_clear(fake *g)
 	aclear(&g->sc); aclear(&g->sw); aclear(&g->ec);
 	memset(g, 0, sizeof *g);
 }
-static void revive(void) { G.dead = 0; G.kill_at = 0; G.ops = 0; G.kill_mode = 0; G.afail_at = 0; G.acount = 0; }
+static void revive(void) { G.dead = 0; G.kill_at = 0; G.ops = 0; G.kill_mode = 0; G.afail_at = 0; G.acount = 0; G.oneshot = 0; G.rf_at = 0; G.rf_n = 0; }
 
 /* the archive contents: OLD is what the console holds now, NEW is what a copy holds */
 static uint8_t BIG[3000];
@@ -1113,6 +1125,265 @@ static void test_start_check_planted(void)
 	CHECK(!has(&G, COPYDIR "1/manifest.txt"), "and nothing is written into it");
 }
 
+
+/* ------------------------------------------------------------------------------ K10-FIX5: the fault sweep
+ * The class proof for "unsure, then an error" (four reviews in a row each found one more path). For every op the kit
+ * runs, a fault is injected at EVERY I/O call index, in every fake-FS mode, and one invariant is asserted:
+ *   if the card's journal holds an unsure line (`unsure <seq>` or `aend <seq> UNSURE`) that was not there before, the
+ *   answer names that seq with an unsure result; never a bare failure with journal 0.
+ * The modes: a failed call with no effect, with its effect landed (kill_mode 1, a flush or close that fails after the
+ * write), half written; each as a one-shot (the call fails, later calls work) and as a death (every later mutating
+ * call fails too); and one failed read-type call. After each faulted answer a clean start (journal start, then the
+ * archive start check) runs under the same invariant, so a line the fault left open is settled and named there.
+ * The "answer" is built here exactly as kitops.c run_op orders it (the journal start's report first, then the archive
+ * start check, then the op); kitops.c itself links libctru and cannot run on the host. */
+typedef struct { int named; uint32_t seq; unsigned count; int has_count; } answer;
+
+static long g_sweep_cases, g_sweep_runs[16];
+static int g_sweep_damaged;
+
+static kitj K2;
+static unsigned snap_unsure(uint32_t *out, unsigned cap)
+{
+	unsigned i, n = 0;
+	kitj_init(&K2, &FS, hook_ok, NULL);
+	if (kitj_load(&K2) != KITJ_OK) { g_sweep_damaged++; return 0; }
+	for (i = 0; i < K2.nrecs && n < cap; i++) {
+		const kitj_rec *r = &K2.recs[i];
+		if (r->is_archive ? r->aend == KITJ_AEND_UNSURE : r->unsure) out[n++] = r->seq;
+	}
+	return n;
+}
+static int in_set(const uint32_t *a, unsigned n, uint32_t v) { unsigned i; for (i = 0; i < n; i++) if (a[i] == v) return 1; return 0; }
+
+/* the journal start, then the archive start check, as run_op orders them; 1 when the answer is already made */
+static int stage(kitj_start_kind kind, const char *run, answer *a)
+{
+	kitj_report rep; kitsave_res chk; kitj_rc rc; kitsave_rc crc;
+	memset(&rep, 0, sizeof rep);
+	kitj_init(&J, &FS, hook_ok, NULL);
+	rc = kitj_start(&J, kind, run, &rep);
+	if (rep.unsure_new > 0u) { a->named = 1; a->seq = rep.first_unsure; a->count = rep.unsure_new; a->has_count = 1; return 1; }
+	if (rc != KITJ_OK) return 1;
+	memset(&chk, 0, sizeof chk);
+	kitsave_init(&S, &J, &FS, &A, TAG);
+	crc = kitsave_start_check(&S, &chk);
+	if (crc == KS_ARCHIVE_UNSURE) { a->named = 1; a->seq = chk.unsure_seq; return 1; }
+	return crc != KS_OK;
+}
+static void named_by_report(answer *a, const kitj_report *rep)
+{
+	if (rep->unsure_new > 0u) { a->named = 1; a->seq = rep->first_unsure; a->count = rep->unsure_new; a->has_count = 1; }
+}
+
+#define SWA "/3ds-mcp/kit/mods/a.bin"
+#define SWB "/3ds-mcp/kit/mods/b.bin"
+#define SWT3 "/luma/titles/0004000000ABCDEF/third.txt"
+static kitj_rc sw_wr(const char *run, const char *t, const char *src)
+{
+	kitj_report rep; uint32_t seq; kitj_rc rc;
+	kitj_init(&J, &FS, hook_ok, NULL);
+	rc = kitj_start(&J, KITJ_START_WRITE, run, &rep);
+	if (rc != KITJ_OK) return rc;
+	rc = kitj_alloc_seq(&J, &seq);
+	if (rc != KITJ_OK) return rc;
+	return kitj_write_file(&J, seq, "locale", run, t, src);
+}
+#define TFA "/luma/titles/0004000000ABCDEF/locale.txt"
+#define TFB "/luma/titles/0004000000ABCDEF/other.txt"
+static void sw_files(int edit_a, int edit_b, int drop_backup, int pre_absent)
+{
+	setup();
+	dir(&G, "/luma/titles"); dir(&G, "/luma/titles/" TITLE);
+	put(&G, SWA, "NEW-ONE"); put(&G, SWB, "NEW-TWO");
+	if (!pre_absent) { put(&G, TFA, "OLD-A"); put(&G, TFB, "OLD-B"); }
+	{ kitj_rc r1 = sw_wr("r1", TFA, SWA), r2 = sw_wr("r1", TFB, SWB);
+	  CHECKF(r1 == KITJ_OK && r2 == KITJ_OK, "sweep world: two writes (%s, %s)", kitj_rc_word(r1), kitj_rc_word(r2)); }
+	if (edit_a) put(&G, TFA, "HAND-EDIT-A");
+	if (edit_b) put(&G, TFB, "HAND-EDIT-B");
+	if (drop_backup) { node *x = fnd(&G, "/luma/kit/undo/1/backup"); if (x) fdrop(x); }
+}
+static void w_mix(void) { sw_files(0, 1, 0, 0); }
+static void w_both(void) { sw_files(1, 1, 0, 0); }
+static void w_backup(void) { sw_files(0, 0, 1, 0); }
+static void w_absent(void) { sw_files(0, 1, 0, 1); }
+static void w_both_open(void) { answer a; memset(&a, 0, sizeof a); sw_files(1, 1, 0, 0); stage(KITJ_START_WRITE, "r2", &a); }
+
+static void plant(const char *line)
+{
+	char buf[30000], t[40];
+	strcpy(buf, jtext());
+	snprintf(t, sizeof t, " crc=%08lx\n", (unsigned long)crc32_of((const uint8_t *)line, strlen(line)));
+	strcat(buf, line); strcat(buf, t);
+	put(&G, KITJ_JOURNAL, buf);
+}
+/* a save copy 1, a fresh copy 2, the journal holding an abegin 3 (save_in) the archive does not match */
+static void w_arch_mix(void)
+{
+	char fm[65], line[300];
+	world_with_copy(KS_KIND_SAVE);
+	CHECK(do_out(TAG, TITLE, KS_KIND_SAVE, NULL) == KS_OK && R.seq == 2, "sweep world: fresh copy");
+	strcpy(fm, R.manifest_sha);
+	snprintf(line, sizeof line, "abegin 3 save_in " TITLE " save fresh=2 pre=manifest:%s copy=1", fm);
+	plant(line);
+	aputs(&G.sc, "/slot0.sav", "HALF-WRITTEN");
+}
+/* two open lines the start check cannot read: both settle UNSURE (K10-FIX5 step 3) */
+static void w_arch_two(void)
+{
+	world_with_copy(KS_KIND_SAVE);
+	plant("abegin 3 save_in " TITLE " save fresh=9 pre=manifest:xyz copy=1");
+	plant("abegin 4 save_in " TITLE " save fresh=8 pre=manifest:xyz copy=1");
+}
+static void w_copy_save(void) { world_with_copy(KS_KIND_SAVE); }
+static void w_copy_ext(void) { world_with_copy(KS_KIND_EXT); }
+
+static void o_start_write(answer *a) { stage(KITJ_START_WRITE, "r2", a); }
+static void o_status(answer *a) { stage(KITJ_START_STATUS, "status", a); }
+static void o_undo_all(answer *a)
+{
+	kitj_report rep; memset(&rep, 0, sizeof rep);
+	if (stage(KITJ_START_UNDO, "r1", a)) return;
+	(void)kitj_undo_all(&J, &rep);
+	named_by_report(a, &rep);
+}
+static void o_undo_from(answer *a)
+{
+	kitj_report rep; memset(&rep, 0, sizeof rep);
+	if (stage(KITJ_START_UNDO, "r1", a)) return;
+	(void)kitj_undo_from(&J, 2, &rep);
+	named_by_report(a, &rep);
+}
+static void o_rollback(answer *a)   /* op_mod's all-or-nothing rollback */
+{
+	kitj_report rep; memset(&rep, 0, sizeof rep);
+	if (stage(KITJ_START_WRITE, "r1", a)) return;
+	(void)kitj_undo_range(&J, 1, 2, &rep);
+	named_by_report(a, &rep);
+}
+static void o_ack(answer *a)         /* the ack runs first (run_op), then the start */
+{
+	kitj_init(&J, &FS, hook_ok, NULL);
+	if (kitj_start(&J, KITJ_START_STATUS, "boot", &(kitj_report){ 0 }) != KITJ_OK) return;
+	if (kitj_ack_unsure(&J, 2) != KITJ_OK) return;
+	stage(KITJ_START_WRITE, "r2", a);
+}
+static void o_locale(answer *a)
+{
+	uint32_t seq;
+	if (stage(KITJ_START_WRITE, "r2", a)) return;
+	if (kitj_alloc_seq(&J, &seq) != KITJ_OK) return;
+	(void)kitj_write_file(&J, seq, "locale", "r2", SWT3, SWA);
+}
+static void o_save(answer *a, int which)
+{
+	kitsave_res r; kitsave_rc rc;
+	if (stage(KITJ_START_WRITE, "r2", a)) return;
+	memset(&r, 0, sizeof r);
+	switch (which) {
+	case 0: rc = kitsave_out(&S, TITLE, KS_KIND_SAVE, NULL, &r); break;
+	case 1: rc = kitsave_in(&S, TITLE, KS_KIND_SAVE, 1, MSHA, NULL, &r); break;
+	case 2: rc = kitsave_wipe(&S, TITLE, &r); break;
+	case 3: rc = kitsave_out(&S, TITLE, KS_KIND_EXT, NULL, &r); break;
+	default: rc = kitsave_in(&S, TITLE, KS_KIND_EXT, 1, MSHA, NULL, &r); break;
+	}
+	if (rc == KS_ARCHIVE_UNSURE) { a->named = 1; a->seq = r.unsure_seq; }
+}
+static void o_save_out(answer *a) { o_save(a, 0); }
+static void o_save_in(answer *a) { o_save(a, 1); }
+static void o_save_wipe(answer *a) { o_save(a, 2); }
+static void o_ext_out(answer *a) { o_save(a, 3); }
+static void o_ext_in(answer *a) { o_save(a, 4); }
+
+typedef struct { const char *name; void (*world)(void); void (*op)(answer *); } sweep_case;
+static const sweep_case SW_CASES[] = {
+	{ "start(write): one edited, one clean", w_mix, o_start_write },
+	{ "start(write): both edited", w_both, o_start_write },
+	{ "start(write): a backup gone", w_backup, o_start_write },
+	{ "start(write): new file edited", w_absent, o_start_write },
+	{ "status: both edited", w_both, o_status },
+	{ "undo_all: one edited, one clean", w_mix, o_undo_all },
+	{ "undo_all: both edited", w_both, o_undo_all },
+	{ "undo_all: a backup gone", w_backup, o_undo_all },
+	{ "undo_all: new file edited", w_absent, o_undo_all },
+	{ "undo seq: edited", w_mix, o_undo_from },
+	{ "undo seq: both edited", w_both, o_undo_from },
+	{ "mod rollback (undo_range): both edited", w_both, o_rollback },
+	{ "mod rollback (undo_range): a backup gone", w_backup, o_rollback },
+	{ "ack then start", w_both_open, o_ack },
+	{ "locale write: one edited", w_mix, o_locale },
+	{ "status: a cut-off save_in", w_arch_mix, o_status },
+	{ "start check: a cut-off save_in", w_arch_mix, o_start_write },
+	{ "undo_all: a cut-off save_in", w_arch_mix, o_undo_all },
+	{ "locale write: a cut-off save_in", w_arch_mix, o_locale },
+	{ "save_out: a cut-off save_in", w_arch_mix, o_save_out },
+	{ "status: two cut-off lines", w_arch_two, o_status },
+	{ "start check: two cut-off lines", w_arch_two, o_start_write },
+	{ "save_out", w_copy_save, o_save_out },
+	{ "save_in", w_copy_save, o_save_in },
+	{ "save_wipe", w_copy_save, o_save_wipe },
+	{ "ext_out", w_copy_ext, o_ext_out },
+	{ "ext_in", w_copy_ext, o_ext_in },
+};
+#define N_SW_CASES (sizeof SW_CASES / sizeof SW_CASES[0])
+static const char *const SW_MODES[] = { "fail-before", "fail-after-landed", "torn", "dead-before", "dead-after-landed", "dead-torn", "read-fault" };
+#define N_SW_MODES 7
+
+static void arm_fault(int mode, long k)
+{
+	revive();
+	if (mode == 6) { G.rf_at = k; return; }
+	G.kill_at = k; G.kill_mode = mode % 3; G.oneshot = mode < 3;
+}
+
+/* the invariant: every seq newly unsure on the card is named by the answer */
+static void judge(const char *what, const char *phase, int mode, long k, const uint32_t *before, unsigned nb, const answer *a, uint32_t *after_out, unsigned *na_out)
+{
+	uint32_t after[64], fresh[64]; unsigned na, i, nf = 0;
+	na = snap_unsure(after, 64);
+	for (i = 0; i < na; i++) if (!in_set(before, nb, after[i])) fresh[nf++] = after[i];
+	if (nf > 0) {
+		CHECKF(a->named && in_set(fresh, nf, a->seq), "%s [%s] %s call %ld: %u new unsure line(s) on the card (first seq %lu) but the answer names %s", what, phase, SW_MODES[mode], k, nf, (unsigned long)fresh[0], a->named ? "another seq" : "none");
+		if (a->has_count) CHECKF(a->count >= nf, "%s [%s] %s call %ld: %u new unsure lines, the report counts %u", what, phase, SW_MODES[mode], k, nf, a->count);
+	}
+	g_sweep_cases++;
+	if (after_out) { memcpy(after_out, after, na * sizeof after[0]); *na_out = na; }
+}
+
+static void test_fault_sweep(void)
+{
+	unsigned c; int mode; long k;
+	for (c = 0; c < N_SW_CASES; c++) {
+		const sweep_case *sc = &SW_CASES[c];
+		for (mode = 0; mode < N_SW_MODES; mode++) {
+			long runs = 0;
+			for (k = 1; k < 600; k++) {
+				uint32_t before[64], mid[64]; unsigned nb, nm = 0; answer a1, a2;
+				memset(&a1, 0, sizeof a1); memset(&a2, 0, sizeof a2);
+				sc->world();
+				revive();
+				nb = snap_unsure(before, 64);
+				arm_fault(mode, k);
+				sc->op(&a1);
+				if (mode == 6 ? G.rf_n < k : G.ops < k) break;   /* the op ended before call k: every index of this mode is covered */
+				runs++;
+				revive();
+				judge(sc->name, "op", mode, k, before, nb, &a1, mid, &nm);
+				/* a clean next start: whatever the fault left open is settled there and named there */
+				stage(KITJ_START_WRITE, "r3", &a2);
+				judge(sc->name, "next start", mode, k, mid, nm, &a2, NULL, NULL);
+			}
+			/* a status answer touches nothing, so it has no mutating call to fault; every other op has */
+			CHECKF(runs >= 1 || (mode != 6 && sc->op == o_status && sc->world == w_both), "%s: the %s sweep ran %ld fault points", sc->name, SW_MODES[mode], runs);
+			g_sweep_runs[mode] += runs;
+		}
+	}
+	CHECKF(g_sweep_damaged == 0, "the sweep never leaves a journal the next load calls damaged (%d times)", g_sweep_damaged);
+	printf("fault sweep: %ld cases (op, call, mode) over %u ops and %d modes", g_sweep_cases, (unsigned)N_SW_CASES, N_SW_MODES);
+	for (mode = 0; mode < N_SW_MODES; mode++) printf("%s%s %ld", mode ? ", " : "; fault points: ", SW_MODES[mode], g_sweep_runs[mode]);
+	printf("\n");
+}
+
 int main(void)
 {
 	test_manifest_and_out();
@@ -1125,6 +1396,7 @@ int main(void)
 	test_ext_in();
 	test_start_check_planted();
 	test_kill_sweeps();
+	test_fault_sweep();
 	fake_clear(&G);
 	printf("test_kitsave: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed ? 1 : 0;
