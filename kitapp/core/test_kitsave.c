@@ -1174,7 +1174,8 @@ static void test_journal_error_has_a_detail(void)
  * start check, then the op); kitops.c itself links libctru and cannot run on the host. */
 typedef struct { int named; uint32_t seq; unsigned count; int has_count; } answer;
 
-static long g_sweep_cases, g_sweep_runs[16];
+static long g_sweep_cases, g_sweep_runs[16], g_undone_checked;
+static const char *const SW_MODES[] = { "fail-before", "fail-after-landed", "torn", "dead-before", "dead-after-landed", "dead-torn", "read-fault" };
 static int g_sweep_damaged;
 
 static kitj K2;
@@ -1190,6 +1191,26 @@ static unsigned snap_unsure(uint32_t *out, unsigned cap)
 	return n;
 }
 static int in_set(const uint32_t *a, unsigned n, uint32_t v) { unsigned i; for (i = 0; i < n; i++) if (a[i] == v) return 1; return 0; }
+
+/* K10-FIX6, the second invariant: a seq the journal newly calls `undone` has its file back at the old state (absent when the kit
+ * created it, the old bytes when it replaced it). `ub` is the undone set before the op; the full set after goes to `out`. */
+static unsigned check_undone(const char *what, const char *phase, int mode, long k, const uint32_t *ub, unsigned nub, uint32_t *out)
+{
+	unsigned i, n = 0;
+	kitj_init(&K2, &FS, hook_ok, NULL);
+	if (kitj_load(&K2) != KITJ_OK) { g_sweep_damaged++; return 0; }
+	for (i = 0; i < K2.nrecs; i++) {
+		const kitj_rec *r = &K2.recs[i]; char h[65]; int back;
+		if (r->is_archive || !r->undone) continue;
+		if (n < 64) out[n++] = r->seq;
+		if (in_set(ub, nub, r->seq)) continue;
+		if (r->pre_absent) back = !has(&G, r->target);
+		else back = kitj_hash_file(&FS, r->target, h, NULL) == KITJ_OK && strcmp(h, r->pre) == 0;
+		CHECKF(back, "%s [%s] %s call %ld: seq %lu is journalled undone but %s is not back at its old state", what, phase, SW_MODES[mode], k, (unsigned long)r->seq, r->target);
+		g_undone_checked++;
+	}
+	return n;
+}
 
 /* the journal start, then the archive start check, as run_op orders them; 1 when the answer is already made */
 static int stage(kitj_start_kind kind, const char *run, answer *a)
@@ -1361,7 +1382,6 @@ static const sweep_case SW_CASES[] = {
 	{ "ext_in", w_copy_ext, o_ext_in },
 };
 #define N_SW_CASES (sizeof SW_CASES / sizeof SW_CASES[0])
-static const char *const SW_MODES[] = { "fail-before", "fail-after-landed", "torn", "dead-before", "dead-after-landed", "dead-torn", "read-fault" };
 #define N_SW_MODES 7
 
 static void arm_fault(int mode, long k)
@@ -1394,20 +1414,23 @@ static void test_fault_sweep(void)
 		for (mode = 0; mode < N_SW_MODES; mode++) {
 			long runs = 0;
 			for (k = 1; k < 600; k++) {
-				uint32_t before[64], mid[64]; unsigned nb, nm = 0; answer a1, a2;
+				uint32_t before[64], mid[64], ub[64], umid[64]; unsigned nb, nm = 0, nub, num = 0; answer a1, a2;
 				memset(&a1, 0, sizeof a1); memset(&a2, 0, sizeof a2);
 				sc->world();
 				revive();
 				nb = snap_unsure(before, 64);
+				nub = check_undone(sc->name, "before", mode, k, ub, 0, ub);
 				arm_fault(mode, k);
 				sc->op(&a1);
 				if (mode == 6 ? G.rf_n < k : G.ops < k) break;   /* the op ended before call k: every index of this mode is covered */
 				runs++;
 				revive();
 				judge(sc->name, "op", mode, k, before, nb, &a1, mid, &nm);
+				num = check_undone(sc->name, "op", mode, k, ub, nub, umid);
 				/* a clean next start: whatever the fault left open is settled there and named there */
 				stage(KITJ_START_WRITE, "r3", &a2);
 				judge(sc->name, "next start", mode, k, mid, nm, &a2, NULL, NULL);
+				(void)check_undone(sc->name, "next start", mode, k, umid, num, umid);
 			}
 			/* a status answer touches nothing, so it has no mutating call to fault; every other op has */
 			CHECKF(runs >= 1 || (mode != 6 && sc->op == o_status && sc->world == w_both), "%s: the %s sweep ran %ld fault points", sc->name, SW_MODES[mode], runs);
@@ -1415,7 +1438,8 @@ static void test_fault_sweep(void)
 		}
 	}
 	CHECKF(g_sweep_damaged == 0, "the sweep never leaves a journal the next load calls damaged (%d times)", g_sweep_damaged);
-	printf("fault sweep: %ld cases (op, call, mode) over %u ops and %d modes", g_sweep_cases, (unsigned)N_SW_CASES, N_SW_MODES);
+	CHECK(g_undone_checked > 100, "the undone invariant judged many undone seqs");
+	printf("fault sweep: %ld cases (op, call, mode) over %u ops and %d modes; %ld undone seqs checked back at their old state", g_sweep_cases, (unsigned)N_SW_CASES, N_SW_MODES, g_undone_checked);
 	for (mode = 0; mode < N_SW_MODES; mode++) printf("%s%s %ld", mode ? ", " : "; fault points: ", SW_MODES[mode], g_sweep_runs[mode]);
 	printf("\n");
 }
