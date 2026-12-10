@@ -821,7 +821,7 @@ class KitAppRig:
         self.disarms: list[str] = []
         self.on_launch: Callable[[FakeKitApp], None] | None = None
 
-    async def put_file(self, path: str, data: bytes) -> None:
+    async def put_file(self, session: Any, path: str, data: bytes) -> None:
         self.puts.append(path)
         self.app.card.put(path, data)
 

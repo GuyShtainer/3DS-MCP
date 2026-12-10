@@ -28,7 +28,17 @@ from threeds_mcp.server.linkrun import FILE_MARGIN_S, render
 from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, ToolResult, Unknown, failed, ok, refused
 
 HB_PATH = re.compile(re.escape(HB_FOLDER) + r"/[0-9a-f]{64}\.3dsx")
-HB_ANCESTORS = ("/3ds-mcp", "/3ds-mcp/kit", HB_FOLDER)
+OWN_ROOT = "/3ds-mcp"
+
+
+def ancestors_of(path: str) -> tuple[str, ...]:
+    """``/3ds-mcp`` and every folder down to the one that holds ``path`` (the folders a small put makes when they are missing)."""
+    folder = path.rsplit("/", 1)[0]
+    found: list[str] = []
+    while folder != OWN_ROOT and folder.startswith(OWN_ROOT + "/"):
+        found.append(folder)
+        folder = folder.rsplit("/", 1)[0]
+    return (OWN_ROOT, *reversed(found))
 JOB_POLL_S = 0.5
 
 
@@ -48,17 +58,19 @@ class LinkHbFiles:
     """``HbFiles`` over the link (see the module text)."""
 
     def __init__(self, link_files: LinkFiles, jobs: TreeJobs, *, stage_dir: Callable[[], Path], latched: Callable[[], str | None] | None = None,
-                 on_unknown: Callable[[str], None] | None = None, poll_s: float = JOB_POLL_S) -> None:
+                 on_unknown: Callable[[str], None] | None = None, poll_s: float = JOB_POLL_S, allowed: re.Pattern[str] = HB_PATH,
+                 where: str = f"{HB_FOLDER}/<sha256>.3dsx", tool: str = "n3ds_3dsx_run") -> None:
         self._files, self._jobs, self._stage_dir = link_files, jobs, stage_dir
+        self._allowed, self._where, self._tool = allowed, where, tool
         self._latched, self._on_unknown, self._poll_s = latched, on_unknown, poll_s
 
     async def put(self, session: Any, path: str, data: bytes) -> None:
-        if not HB_PATH.fullmatch(path):
-            raise Refused(Reason.PATH_POLICY, f"the hbldr route writes only {HB_FOLDER}/<sha256>.3dsx; {path} is outside it")
+        if not self._allowed.fullmatch(path):
+            raise Refused(Reason.PATH_POLICY, f"this put writes only {self._where}; {path} is outside it")
         if not data:
             raise Refused(Reason.BAD_ARGUMENT, "an empty file is never put")
         runner = self._files.runner
-        decision = await runner.decide("n3ds_3dsx_run", link_only=True)
+        decision = await runner.decide(self._tool, link_only=True)
         if decision.refusal is not None:
             raise Refused(decision.refusal.reason or Reason.LINK_UNREACHABLE, decision.refusal.text or "the link route is refused")
         if len(data) > LINK_PUT_CAP_BYTES:
@@ -72,7 +84,7 @@ class LinkHbFiles:
 
         def call(lk: link.Link, budget_s: float) -> link.Settled:
             ops = FsOps(lk)
-            for folder in HB_ANCESTORS:
+            for folder in ancestors_of(path):
                 found = ops.stat(folder, budget_s)
                 if found.kind is link.ResultKind.OK:
                     continue
@@ -92,7 +104,7 @@ class LinkHbFiles:
                 return ok(f"put {path}", path=path)
             return render(settled, f"put {path}")
 
-        result = await files.runner.run(session, "n3ds_3dsx_run", f"put {path}", call, decision=decision, render_with=done,
+        result = await files.runner.run(session, self._tool, f"put {path}", call, decision=decision, render_with=done,
                                         margin_s=FILE_MARGIN_S, effect=f"put {path} may be under way on the console")
         raise_for(result)
 
@@ -101,7 +113,7 @@ class LinkHbFiles:
         files, runner = self._files, self._files.runner
         if (running := self._jobs.running()) is not None:
             raise Refused(Reason.BUSY, f"folder copy {running.job_id} is still running; wait for it or call n3ds_job_cancel")
-        name = path.rsplit("/", 1)[-1]
+        folder, name = path.rsplit("/", 1)
         stage = Path(tempfile.mkdtemp(prefix="hb-", dir=self._stage_dir()))
         try:
             (stage / name).write_bytes(data)
@@ -120,7 +132,7 @@ class LinkHbFiles:
                 disarmed.append(stopped)
                 if problem is not None:
                     return after_disarm(problem, stopped)
-                result = preflight(plan, HB_FOLDER, LinkTreeOps(lk), wall, runner.grants.folders)
+                result = preflight(plan, folder, LinkTreeOps(lk), wall, runner.grants.folders)
                 if result.refusal is not None:
                     return after_disarm(result.refusal, stopped)
                 if result.failure is not None:
@@ -138,7 +150,7 @@ class LinkHbFiles:
                         return failed(Reason.LINK_NOT_PAIRED, "no link key is stored; before that the link's input or debugger was stopped (DISARM) and is off now")
                     return refused(Reason.LINK_NOT_PAIRED, "no link key is stored")
                 ops = LinkTreeOps(job_lk, plan.root)
-                job = TreeJob(self._jobs.new_id(), plan, HB_FOLDER, ops, wall=wall, grants=runner.grants.folders,
+                job = TreeJob(self._jobs.new_id(), plan, folder, ops, wall=wall, grants=runner.grants.folders,
                               on_unknown=self._on_unknown, latched=self._latched)
                 try:
                     self._jobs.start(job)
@@ -148,7 +160,7 @@ class LinkHbFiles:
                 started.append(job)
                 return ok(f"bulk put {job.job_id} started")
 
-            result = await runner.run(session, "n3ds_3dsx_run", f"put {path}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
+            result = await runner.run(session, self._tool, f"put {path}", call, decision=decision, render_with=done, margin_s=FILE_MARGIN_S)
             raise_for(result)
             job = started[0]
             while job.active:

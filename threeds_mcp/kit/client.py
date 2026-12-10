@@ -83,7 +83,7 @@ class KitFiles(Protocol):
         """Write ``/3ds-mcp/kit/req-<n>.txt``."""
         ...
 
-    async def put_file(self, path: str, data: bytes) -> None:
+    async def put_file(self, session: Any, path: str, data: bytes) -> None:
         """Write one file under ``/3ds-mcp/kit/plugins/`` or ``/3ds-mcp/kit/mods/`` (K11): the staging the kit app reads from. Nothing else."""
         ...
 
@@ -416,7 +416,7 @@ class KitClient:
         if loader != "on":  # kitops.c:545: on, off or unknown; anything but on refuses (fail closed) before any put
             raise Refused(Reason.PLUGIN_LOADER_OFF, f"the kit app reports Luma's plugin loader {loader or 'unreported'}")
         path = f"{INBOX}/plugins/{hashlib.sha256(data).hexdigest()}.3gx"
-        await self._put(path, data)
+        await self._put(session, path, data)
         answer, n = await self._call(session, "plugin_next", {"title": title, "path": path})
         return self._reply(answer, n)
 
@@ -435,13 +435,13 @@ class KitClient:
             digest.update(rel.encode("ascii") + b"\0" + hashlib.sha256(files[rel]).digest())
         folder = f"{INBOX}/mods/{self._run}-{digest.hexdigest()[:8]}"
         for rel in sorted(files):
-            await self._put(f"{folder}/{rel if rel == 'code.ips' else 'romfs/' + rel}", files[rel])  # kitops.c:428-431: romfs/ or code.ips at the top
+            await self._put(session, f"{folder}/{rel if rel == 'code.ips' else 'romfs/' + rel}", files[rel])  # kitops.c:428-431: romfs/ or code.ips at the top
         answer, n = await self._call(session, "mod_write", {"title": title, "from": folder})
         return self._reply(answer, n)
 
-    async def _put(self, path: str, data: bytes) -> None:
+    async def _put(self, session: Any, path: str, data: bytes) -> None:
         try:
-            await self._files.put_file(path, data)
+            await self._files.put_file(session, path, data)
         except OSError as exc:
             raise Failed(Reason.KIT_REFUSED, f"{path.rsplit('/', 1)[-1]} could not be written: {exc}") from exc
 
