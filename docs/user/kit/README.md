@@ -29,9 +29,12 @@ Shared pages.
 Before any of this: the console runs Luma3DS with the Rosalina-MCP add-on, and `3ds-mcp setup` has been run once
 on your computer (`3ds-mcp setup --help`). The server never needs your console's address in a file you commit.
 Pairing is done once with `3ds-mcp pair <console-ip> <code>`; the code is on the console's screen and is never
-written into a page, a commit or a chat.
+written into a page, a commit or a chat. Then run `3ds-mcp doctor` on your computer: it reads only, and prints one line
+per check, each one ok, a fix, or "not checked" (something only the console or the kit app can say). Exit code 0 means
+no line names a fix; it does not mean ready, since the "not checked" lines are never looked at. Exit code 1 means a
+line names a fix: do it and run the doctor again. Stop the server first: a running server holds the console's link.
 
 A tool name in these pages is the name Claude sees. Use `n3ds_manifest_accept`, `n3ds_recipe_check`, and the rest
 as written. The kit tools (`n3ds_kit_status`, `n3ds_kit_save`, `n3ds_kit_locale`, `n3ds_plugin_run`, `n3ds_mod_run`)
 show only in the tool group `all` (`3ds-mcp setup --tools all`) and say `kit_absent` until a reviewed kit app is
-installed (hand-setup.md).
+installed, its manifest is accepted and the server is restarted (hand-setup.md).

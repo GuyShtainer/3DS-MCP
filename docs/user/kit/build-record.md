@@ -18,15 +18,19 @@ Write the record as the last step of the target that builds your file. The test 
 ```make
 build-record: $(TARGET).3dsx
 	@root=$$(git rev-parse --show-toplevel) && commit=$$(git rev-parse HEAD) && \
-	if [ -n "$$(git status --porcelain --untracked-files=all -- .)" ]; then dirty=true; else dirty=false; fi && \
+	if [ -n "$$(git status --porcelain --untracked-files=all -- .)" ] || [ -n "$(BUILD_ID)" ]; then dirty=true; else dirty=false; fi && \
+	id=$$(sed -n 's/.*g_build_id\[64\] = "\([^"]*\)".*/\1/p' build/build_id.c) && \
 	sha=$$(shasum -a 256 $(TARGET).3dsx | cut -d' ' -f1) && \
 	elf=$$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' $(TARGET).elf "$$root") && \
 	elfsha=$$(shasum -a 256 $(TARGET).elf | cut -d' ' -f1) && \
 	printf '{"commit": "%s", "dirty": %s, "build_id": "%s", "sha256": "%s", "elf": "%s", "elf_sha256": "%s"}\n' \
-	  "$$commit" "$$dirty" "$(BUILD_ID)" "$$sha" "$$elf" "$$elfsha" > "$$root/build-record.json"
+	  "$$commit" "$$dirty" "$$id" "$$sha" "$$elf" "$$elfsha" > "$$root/build-record.json"
 ```
 
-The record says `"dirty": true` when the tree has changed or untracked files; the server then refuses the build.
+The record says `"dirty": true` when the tree has changed or untracked files, or when you set `BUILD_ID` by hand on the
+`make` line (the record then holds the id the compiler wrote into `build/build_id.c`, the one the ELF carries, not your
+override); the server refuses a dirty build. `build/build_id.c` is the generated source that defines `g_build_id`:
+change the path if your build writes it elsewhere.
 `elf` is the ELF's path from the repo root. A `.cia` project uses the same shape with the file its build makes.
 
 Check it without building: `make -n build-record` prints the commands and runs none of them.

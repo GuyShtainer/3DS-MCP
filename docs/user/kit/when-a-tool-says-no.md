@@ -5,9 +5,9 @@ server cannot tell what happened; it stops until you look and clear it.
 
 | Reason | What it means | What you do |
 |---|---|---|
-| `kit_absent` | No reviewed kit app is installed. | Do [hand-setup.md](hand-setup.md). |
-| `kit_hash_unreviewed` | The installed kit app is a build the security review has not passed. | Install a reviewed build. |
-| `kit_refused` | The kit app said no; its own reason is in the answer. | `n3ds_kit_status` shows what it allows. |
+| `kit_absent` | The server has no kit client: no reviewed kit app, or its manifest is not accepted, or the server was not restarted after it. | Do [hand-setup.md](hand-setup.md). |
+| `kit_hash_unreviewed` | A kit app `.cia` sent with `n3ds_title_install` is a build the security review has not passed. (An FBI install is never hash-checked by the server: check it yourself, [hand-setup.md](hand-setup.md).) | Install a reviewed build. |
+| `kit_refused` | The kit app said no (its own reason is in the answer), or a listed title's `code.ips` was asked for: that is not built. | `n3ds_kit_status` shows what it allows. |
 | `kit_no_result` (unknown) | The kit app left no answer. | Read the journal with `n3ds_kit_status` first, then clear the latch. |
 | `plugin_loader_off` | The plugin loader is off. | Turn it on in the Rosalina menu by hand, then ask again. |
 | `game_patching_off` | Game patching is off. | Turn it on in Luma's settings by hand, then ask again. |
@@ -21,4 +21,4 @@ server cannot tell what happened; it stops until you look and clear it.
 | `c10_scan_hit` | The scan found a reach into system services. | Only you, at the guard window, can say yes. |
 | `c10_secure_value` | The build calls the secure-value or secure-save services. | Remove the call and build again; there is no yes. |
 | `netloader_absent` | The Homebrew Menu's network loader is not open. | Open it (press Y) and use `route="3dslink"`. |
-| `not_built` | That feature is not built yet (route `hbldr`; a listed title's `code.ips`). | Use the route or tool that exists. |
+| `not_built` | That feature is not built yet (route `hbldr`). | Use the route or tool that exists. |

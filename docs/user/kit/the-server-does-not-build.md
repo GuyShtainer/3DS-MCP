@@ -12,5 +12,5 @@ already have:
 
 If a tool answers `c10_untracked` the tree is not clean or the build record is missing: commit, rebuild, send again.
 If it answers `c10_scan_hit` the scan found a name or call that reaches the console's own system services; only you,
-at the console's guard window, can say yes. Claude can never answer that window. A scan is never a proof that a build
+at the guard window on your computer, can say yes. Claude can never answer that window. A scan is never a proof that a build
 is safe: the note on that answer says so.
