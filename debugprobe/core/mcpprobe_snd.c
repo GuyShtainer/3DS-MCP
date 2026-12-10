@@ -67,7 +67,7 @@ void mcpprobe_snd_adv_base(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick)
 
 void mcpprobe_snd_advance(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick, int suspended, mcpprobe_snd_adv_out *out)
 {
-	uint64_t delta, est, hold, avail, maxkeep, take;
+	uint64_t delta, est, hold, avail, maxkeep, take, fresh = UINT64_MAX;
 	uint64_t quiet_ticks = ms_to_ticks(MCPPROBE_SND_QUIET_MS, a->hz);
 	uint32_t ring = a->ring;
 
@@ -85,6 +85,9 @@ void mcpprobe_snd_advance(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick, i
 	} else {
 		est = ticks_to_frames(tick - a->last_tick, a->hz);
 		if (!suspended && !a->still_susp && est > delta && est >= maxkeep) { /* the writer may have lapped the reader */
+			/* m1: the starved time may hold an ndsp stop or a sleep the flags missed, and then the ring's older content is from
+			   before it. Only the frames the offset itself moved are known to be new; the rest of the laps is lost, not emitted. */
+			fresh = delta;
 			delta += (uint64_t)ring * ((est - delta + ring / 2u) / ring);
 		}
 		if (a->still_susp) { /* the app was away: a new segment, and the tick estimate says nothing */
@@ -101,6 +104,13 @@ void mcpprobe_snd_advance(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick, i
 	a->last_off = offset;
 	a->last_tick = tick;
 	avail = a->w_abs > a->r_abs + hold ? a->w_abs - hold - a->r_abs : 0u;
+	if (fresh != UINT64_MAX && avail > fresh - (fresh > hold ? hold : fresh)) { /* a suspected lap: only the offset's own span is fresh */
+		uint64_t cap = fresh > hold ? fresh - hold : 0u, lost = avail - cap;
+		a->r_abs += lost;
+		avail = cap;
+		out->lost = lost;
+		out->flags |= MCPPROBE_SNDF_OVERRUN;
+	}
 	if (avail > maxkeep) { /* drop 1: keep only the newest ring - 320 frames */
 		uint64_t lost = ((avail - maxkeep) / MCPPROBE_SND_DSP_FRAME) * MCPPROBE_SND_DSP_FRAME;
 		a->r_abs += lost;

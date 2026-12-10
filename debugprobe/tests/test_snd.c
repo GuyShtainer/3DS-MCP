@@ -179,18 +179,71 @@ static void t1_overrun(void)
 	mcpprobe_snd_adv_out o;
 	mcpprobe_snd_adv_init(&a, 1600, HZ);
 	mcpprobe_snd_adv_base(&a, 0, 0);
-	/* 100 ms is 3,272 frames: the writer lapped a 1,600-frame ring twice. The reader keeps the newest 1,280 and counts the rest lost. */
+	/* 100 ms is 3,272 frames: the writer lapped a 1,600-frame ring twice. Only the 320 frames the offset itself moved are known to be
+	   new (m1: a stop or sleep inside the starved time leaves older ring content in the rest), minus the 160 held back; the rest is lost. */
 	mcpprobe_snd_advance(&a, 320, TK(100), 0, &o);
 	CHECK_EQ(o.flags & MCPPROBE_SNDF_OVERRUN, MCPPROBE_SNDF_OVERRUN);
-	CHECK_EQ(o.lost, 2080);
-	CHECK_EQ(o.count1 + o.count2, 1280);
-	CHECK_EQ(o.first_abs, 2080);
+	CHECK_EQ(o.lost, 3200);
+	CHECK_EQ(o.count1 + o.count2, 160);
+	CHECK_EQ(o.first_abs, 3200);
+	CHECK_EQ(o.w_abs, 3520);
 	/* the same jump while the app is suspended is no overrun (the tick estimate says nothing) */
 	mcpprobe_snd_adv_base(&a, 0, 0);
 	mcpprobe_snd_advance(&a, 320, TK(100), 1, &o);
 	CHECK_EQ(o.lost, 0);
 	CHECK_EQ(o.flags & MCPPROBE_SNDF_OVERRUN, 0);
 	CHECK_EQ(o.count1 + o.count2, 160);
+}
+
+/* m1: the drain starves past a whole ring across an ndsp stop; the ring holds stale audio from before the stop, and none of it may be emitted */
+static void t1_lap_across_a_stop(void)
+{
+	sim m;
+	mcpprobe_snd_hdr h;
+	int i, k;
+	uint32_t after = 0;
+	int flagged = 0;
+	sim_init(&m);
+	m.s.req_gen = 2; /* a 3 s mono request, as the probe thread would submit it */
+	m.s.req_session = S1;
+	m.s.req_seq = 1;
+	m.s.req_seconds = 3;
+	m.s.req_mode = MCPPROBE_SND_MONO;
+	m.s.req_start_tick = m.tick;
+	sim_wake(&m, 0, 0);  /* takes the request */
+	sim_wake(&m, 0, 0);  /* the baseline */
+	for (i = 0; i < 20; i++) {
+		sim_wake(&m, 640, 0); /* loud audio fills the ring with 1 kHz at 8000 */
+	}
+	/* the writer stops for most of 400 ms (the ring keeps the old audio), then writes 320 new frames of 0; the drain slept through it */
+	m.tick += TK(520); /* 17,000 frames: a whole ring (16,000 kept) and more */
+	for (i = 0; i < 320; i++) {
+		m.ring[2u * m.off] = 0;
+		m.ring[2u * m.off + 1u] = 0;
+		m.off = (m.off + 1u) % RING;
+	}
+	sim_wake(&m, 0, 0);
+	for (i = 0; i < 20; i++) {
+		sim_wake(&m, 0, 0);
+	}
+	mcpprobe_snd_end(&m.s, m.tick);
+	sim_harvest(&m);
+	/* every sample of every chunk written after the starve must be the new silence, never the old 1 kHz tone (|v| > 1000 after the filter) */
+	for (k = 0; k < m.nch; k++) {
+		if (ch_hdr(&m, k, &h) == 0 && (h.flags & MCPPROBE_SNDF_OVERRUN) != 0u) {
+			flagged++;
+			const int16_t *pcm = (const int16_t *)(m.ch[k].d + MCPPROBE_SND_HDR_BYTES);
+			uint32_t j;
+			for (j = 0; j < h.frames; j++) {
+				if (pcm[j] > 1000 || pcm[j] < -1000) {
+					after++;
+				}
+			}
+		}
+	}
+	CHECK(flagged >= 1);
+	CHECK(after == 0u);
+	sim_free(&m);
 }
 
 /* offset still for `still_ms` with APT active (or suspended at wake number susp_at, 0 = never), then it moves */
@@ -732,6 +785,7 @@ void run_snd(void)
 {
 	RUN(t1_advance);
 	RUN(t1_overrun);
+	RUN(t1_lap_across_a_stop);
 	RUN(t1_stopped_and_suspended);
 	RUN(t1_drain);
 	RUN(t3_fir);
