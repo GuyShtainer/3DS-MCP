@@ -661,6 +661,10 @@ class FakeKitApp:
         scan = ModScan()
         if op == "mod_write":
             staged = self._staged(rq.from_.decode())
+            if any(not (rel.startswith("romfs/") or rel == "code.ips") for rel in staged):  # kitops.c:429, :777: before any write
+                self._write_result(n, crc_line, "REFUSED", "path_not_allowed", last_req(), {"detail": "the staged folder holds more than romfs and code.ips"})
+                k.j_req_done(j, n)
+                return
             scan.files, scan.free_bytes = len(staged), 1 << 40
             scan.total_bytes = sum(len(self.card.nodes[f"{rq.from_.decode()}/{rel}"] or b"") for rel in staged)
             scan.max_rel_len = max((len(rel) for rel in staged), default=0)

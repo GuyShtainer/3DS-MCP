@@ -364,3 +364,15 @@ def test_a_fresh_card_gets_its_inbox_folder_at_start_and_the_app_source_makes_it
     assert 'mkdir(NULL, "/3ds-mcp")' in body and "mkdir(NULL, KITJ_INBOX)" in body
     assert body.index('"/3ds-mcp"') < body.index("KITJ_INBOX")
     assert src.index("ensure_dirs(&K);") < src.index("pick(&K, damaged)")
+
+
+def test_a_staged_folder_with_a_top_level_entry_other_than_romfs_or_code_ips_is_refused_before_any_write():
+    """KIT-JOIN-FIX L1: kitops.c:429, :777 answer REFUSED path_not_allowed before any write; the fake does the same (no journal, no file)."""
+    app = make()
+    app.card.put(f"{MODS}/romfs/a.bin", b"A")
+    app.card.put(f"{MODS}/other.bin", b"B")
+    for d in (f"{MODS}", f"{MODS}/romfs", f"/luma/titles/{T}", ROM):
+        app.card.nodes.setdefault(d, None)
+    result, reason, _ = ask(app, 1, "mod_write", title=T, **{"from": MODS})
+    assert (result, reason) == ("REFUSED", "path_not_allowed")
+    assert app.card.get(f"{ROM}/a.bin") is None
