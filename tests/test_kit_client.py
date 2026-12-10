@@ -390,6 +390,12 @@ async def test_fresh_zero_prints_no_fresh_copy_and_a_status_archive_check_is_sho
     reply = await client.status(SESSION)
     assert "fresh copy" not in str(reply.text if hasattr(reply, "text") else reply)
     assert reply.fields.get("archive_check") == "archive_io"
+    # K10-FIX6: a FAILED answer is the one that reaches the fresh line, so fresh=0 is tried there (fresh=9 prints it)
+    for fresh, shown in (("0", False), ("9", True)):
+        client, fake = make(tmp_path / fresh, lambda n, keys, kit, f=fresh: (f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "fs_error", detail="why", fresh=f)))
+        with pytest.raises(Failed) as err:
+            await client.status(SESSION)
+        print(repr(str(err.value)), err.value.__dict__); assert ("fresh copy seq 9" in str(err.value)) is shown and ("fresh copy" in str(err.value)) is shown
 
 
 async def _status_keys(client, fake):

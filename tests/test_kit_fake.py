@@ -445,3 +445,9 @@ def test_a_good_ack_is_echoed_as_acked_and_a_bad_one_is_not():
     app = make()
     result, _, fields = ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr", ack_unsure="99")
     assert result == "FAILED" and "acked" not in fields
+    good = make()
+    assert ask(good, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"
+    good.card.put(f"/luma/titles/{T}/locale.txt", b"HAND EDIT\n")
+    assert ask(good, 2, "locale", run="r2", title=T, region="eur", language="en")[1] == "journal_unsure"  # seq 1 is now an open unsure line
+    result, why, fields = ask(good, 3, "status", run="r2", ack_unsure="1")
+    assert result == "OK" and fields["acked"] == "1", f"a good ack is echoed ({result} {why} {fields})"
