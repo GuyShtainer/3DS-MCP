@@ -935,6 +935,10 @@ class GdbClient:
             return gone
         return await self._kill(manifest)
 
+    def _host_may_kill(self, manifest: Manifest) -> bool:
+        """True only for the homebrew host this run started (the fence's ``may_kill``); false for every other manifest."""
+        return is_host(manifest) and self.host_fence.may_kill(normalise(manifest.process_name))
+
     async def _kill(self, manifest: Manifest, host: bool = False) -> bool:
         if self._is_application(manifest) and not host:
             raise Refused(Reason.FLAG_OFF, f"{manifest.process_name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with k or vKill")
@@ -1005,7 +1009,8 @@ class GdbClient:
         """``kill`` of the caught process: through the session (``vKill`` on its own connection, never a second attach), then a
         fresh ``osdata`` read proves it gone. Stopped or running, an explicit kill is the caller's word (``kill=True``)."""
         name = manifest.process_name
-        if (self._is_application(manifest) and session.mode != "next_app") or (session.mode == "next_app" and close_app is not None):  # never vKill an application (LF-6a): detach, then APP_CLOSE
+        host_ok = self._host_may_kill(manifest)  # K4b: this run's own host is the one application a vKill may end
+        if (self._is_application(manifest) and not host_ok and session.mode != "next_app") or (session.mode == "next_app" and close_app is not None):  # never vKill an application (LF-6a): detach, then APP_CLOSE
             if close_app is None:
                 raise Refused(Reason.FLAG_OFF, f"{name} is an application: it is closed with APP_CLOSE (flag {LINK_LAUNCH_FLAG}), never with vKill")
             if session.state == "stopped" and session.mode != "next_app":
@@ -1268,7 +1273,13 @@ class GdbClient:
         session = self._live_catch()
         if session is None:
             raise Refused(Reason.NOT_CAUGHT, "no catch run is live")
-        if kill and session.application and session.mode != "next_app":
+        host_ok = False
+        if kill and session.host:  # K4b: the host is killed in the run that started it and in no other
+            known = self._manifests.for_process(session.name)
+            host_ok = known is not None and self._host_may_kill(known)
+            if not host_ok:
+                raise Refused(Reason.BAD_ARGUMENT, f"{session.name} may be killed only in the run that started it")
+        if kill and session.application and not host_ok and session.mode != "next_app":
             raise Refused(Reason.FLAG_OFF, f"{session.name} is an application under a vAttach session: vKill is never sent to one; end the catch without kill_if_stopped, or hold power if it is stopped")
         name = session.name
         async with self._lock:
@@ -1375,6 +1386,7 @@ class GdbClient:
             mode=mode, close_app=close_app,
         )  # fmt: skip
         known = self._manifests.for_process(name)
+        session.host = known is not None and is_host(known)  # K4b: ``kill_allowed`` lets a host session through; ``end_catch`` asks the fence
         session.application = known is not None and self._is_application(known)  # kill_allowed: a vAttach session of an application is never vKilled
         self._conn = None  # the session owns the stream; ``_check`` stays so ``check`` answers from it while the session lives
         self._catch = session

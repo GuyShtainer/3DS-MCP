@@ -5,6 +5,8 @@ Host title ids come from ``tools/r14_fake_ids.txt`` only.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from threeds_mcp.manifests.schema import HOST_KIND, ManifestError, parse_manifest, to_facade
@@ -44,6 +46,7 @@ def test_the_kind_is_widening_so_a_plain_app_keeps_its_digest():
 
 
 # ---- the fence (gdb/client.py launch and kill, gdb/hostfence.py) -----------------------------------------------------------
+from tests.catch_support import catch_client  # noqa: E402
 from tests.fakes.gdb import gdb_calibration, gdb_rig  # noqa: E402
 from tests.fakes.manifests import FakeManifests, TESTAPP  # noqa: E402
 from threeds_mcp.config import state_dir  # noqa: E402
@@ -85,7 +88,7 @@ async def test_a_vrun_of_the_host_without_a_target_in_this_run_is_refused_and_se
         await host_rig(g, Run())
         with pytest.raises(Refused, match="target in this run"):
             await g.client.launch("hbhost")
-        assert "attach" not in [e for e in getattr(g.stub, "events", [])]  # nothing reached the stub
+        assert g.stub.sent("vRun") == [] and g.stub.sent("vAttach") == []  # nothing reached the stub
         assert not any(p.name == "hbhost" for p in g.stub.processes)
 
 
@@ -134,6 +137,59 @@ async def test_an_application_manifest_is_still_never_vrun_or_killed():
         with pytest.raises(Refused) as caught:
             await g.client.kill("someapp")
         assert caught.value.reason is Reason.FLAG_OFF
+        with pytest.raises(Refused) as launched:
+            await g.client.launch("someapp")
+        assert g.stub.sent("vRun") == [] and g.stub.sent("vKill") == [] and launched.value.reason is not None
+
+
+# ---- M1: the caught host is killed and its catch ended in its run, and only there ------------------------------------------
+async def caught_host(g, run: Run):
+    fence = await host_rig(g, run)
+    fence.allow_start("hbhost")
+    await g.client.launch("hbhost", catch=True)
+    assert g.client.catch_session is not None and g.client.catch_session.host
+    return fence
+
+
+async def test_a_caught_host_is_killed_in_its_run_and_refused_in_another(tmp_path):
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        g = rig.g
+        run = Run("run-1")
+        await caught_host(g, run)
+        run.ident = "run-2"
+        with pytest.raises(Refused, match="only in the run that started it"):
+            await g.client.kill("hbhost")
+        assert g.stub.sent("vKill") == [] and any(p.name == "hbhost" for p in g.stub.processes)
+        run.ident = "run-1"
+        assert await g.client.kill("hbhost")
+        assert g.stub.sent("vKill") and not any(p.name == "hbhost" for p in g.stub.processes)
+
+
+async def test_a_caught_host_catch_is_ended_with_kill_in_its_run_and_refused_in_another(tmp_path):
+    async with catch_client(tmp_path, flags=FLAGS) as rig:
+        g = rig.g
+        run = Run("run-1")
+        await caught_host(g, run)
+        run.ident = "run-2"
+        with pytest.raises(Refused, match="only in the run that started it"):
+            await g.client.end_catch(kill=True)
+        assert g.client.catch_session is not None and g.client.catch_session.ended is None  # the catch is still live
+        run.ident = "run-1"
+        assert await g.client.end_catch(kill=True) in ("detached", "killed", "exited")  # not refused
+
+
+async def test_a_caught_kill_of_any_other_application_is_refused_as_before():
+    async with gdb_rig(state_dir(), calibration=gdb_calibration(flags=FLAGS)) as g:
+        fence = await host_rig(g, Run())
+        other = Manifest(name="app", title_id=HOST_ID, process_name="someapp")
+        session = SimpleNamespace(mode="vrun", state="running")
+        with pytest.raises(Refused) as caught:
+            await g.client._kill_caught(session, other)  # noqa: SLF001
+        assert caught.value.reason is Reason.FLAG_OFF and "APP_CLOSE" in str(caught.value)
+        fence.release("hbhost")  # the host, with no run owning it, is refused the same way
+        with pytest.raises(Refused) as unowned:
+            await g.client._kill_caught(session, HOST)  # noqa: SLF001
+        assert unowned.value.reason is Reason.FLAG_OFF
 
 
 async def test_the_host_never_takes_the_app_launch_route():
@@ -279,7 +335,7 @@ async def test_a_refused_target_starts_nothing_and_opens_no_permit(tmp_path):
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
     result = await spec.fn(session, str(binary))
     assert result.cls is ResultClass.REFUSED and result.reason is Reason.KIT_REFUSED
-    assert [e[0] for e in seams.log] == ["processes", "target"] or "launch" not in [e[0] for e in seams.log]
+    assert [e[0] for e in seams.log] == ["put", "processes", "target"]  # the put and the refused target happened; no start
     with pytest.raises(Refused):  # a vRun of the host after a refused target is still refused
         seams.fence.take_start("hbhost")
 
@@ -296,6 +352,15 @@ async def test_a_refused_start_gives_the_permit_back(tmp_path):
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
     result = await spec.fn(session, str(binary))
     assert result.cls is ResultClass.REFUSED
+    with pytest.raises(Refused):
+        seams.fence.take_start("hbhost")
+
+
+async def test_a_failed_arm_before_the_start_gives_the_permit_back(tmp_path):
+    seams = Seams(Run(), launch_error=Failed(Reason.INTERNAL, "arm step failed"))
+    spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
+    result = await spec.fn(session, str(binary))
+    assert result.cls is ResultClass.FAILED
     with pytest.raises(Refused):
         seams.fence.take_start("hbhost")
 
@@ -338,5 +403,7 @@ async def test_a_bulk_put_says_it_re_armed_after_the_put(tmp_path):
     seams = Seams(Run())
     result = await seams.route.run(object(), b"x" * (TRANSFER_CAP_BYTES + 1), [], "big.3dsx")
     assert result.cls is ResultClass.OK and REARM_NOTE in result.text and result.data["bulk"] is True
+    kinds = [e[0] for e in seams.log]
+    assert kinds.index("put") < kinds.index("launch") and seams.log[-1] == ("launch", "host", True)  # the arming's caught launch came after the put
     small = await Seams(Run()).route.run(object(), b"x" * TRANSFER_CAP_BYTES, [], "s.3dsx")
     assert REARM_NOTE not in small.text and small.data["bulk"] is False

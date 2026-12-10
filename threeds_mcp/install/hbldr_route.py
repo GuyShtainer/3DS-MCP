@@ -110,8 +110,8 @@ class HbldrRoute:
             self.fence.allow_start(host_key)  # only now: the kit app's hbldr_target returned OK in this run
             try:
                 proc = await self.arming.launch(session, manifest, catch=True)
-            except Refused:
-                self.fence.revoke_start(host_key)  # nothing started: the permit is not left lying
+            except BaseException:  # a Refused, a FAILED arm before ``take_start``, an Unknown: the permit is not left lying
+                self.fence.revoke_start(host_key)
                 raise
         except Refused as exc:
             return refused(exc.reason, exc.text)
