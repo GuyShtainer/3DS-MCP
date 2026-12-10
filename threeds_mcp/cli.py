@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | doctor | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command.
 ``neutral`` and ``stop`` talk straight to the console over UDP and never queue behind
@@ -73,6 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pair.add_argument("pair_code", metavar="code", nargs="?",
                       help="the 8-character code on the console's screen (asked for on the terminal if left out)")
     pair.add_argument("--replace", action="store_true", help="replace the link key this Mac already holds")
+    sub.add_parser("doctor", help="one read-only line per setup check: ok, the fix line, or not checked (never arms, launches or writes); exit 1 only when a check names a fix, \"not checked\" lines alone exit 0")
     _add_rosalina(sub)
     grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
     gsub = grants.add_subparsers(dest="grants_cmd", required=True)
@@ -142,6 +143,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _pair(args)
     if args.command == "grants":
         return _grants(args)
+    if args.command == "doctor":
+        return _doctor(args)
     if args.command == "setup" and args.claude_code:
         from threeds_mcp.fence.setup import run_setup
 
@@ -233,6 +236,16 @@ def _pair(args: argparse.Namespace) -> int:
         store_key=store_rosalina_key, save_host=save_host,
         replace_key=lambda key: write_key_atomic(rosalina_key_path(), key),
     )
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    """`doctor`: read the setup once, print one line per check; exit 1 when any check names a fix."""
+    from threeds_mcp import doctor
+
+    results = doctor.run_checks(doctor.gather(args.host))
+    for result in results:
+        print(result.line())
+    return doctor.exit_code(results)
 
 
 def _grants(args: argparse.Namespace) -> int:
