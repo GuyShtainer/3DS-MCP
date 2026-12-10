@@ -1,0 +1,23 @@
+format = 1
+name = "look"
+revision = 1
+title = "Launch the listed title, look, close"
+app = "game-saves"
+title_id = "0004000000123400"
+# Copy the save out first with n3ds_kit_save (op "out"). There is no recipe step for it yet, so it is a tool call before the run.
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "launch"
+[[step]]
+do = "screenshot"
+which = "both"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "close"
