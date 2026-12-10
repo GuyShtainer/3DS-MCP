@@ -162,6 +162,17 @@ def test_seed_flag_mismatch_walks_both_ways(tmp_path, flag, needs):
     assert not p.from_state and "seed_flag" in p.why
 
 
+def test_a_script_recipe_always_walks_even_with_a_good_seeded_state(tmp_path):  # Part D ring check 2026-12-10
+    make_folder(tmp_path, "booted-seeded", seed_flag=True)
+    p = pick(tmp_path, "testapp/booted-seeded", needs=True, dest=tmp_path / "job")
+    assert not p.from_state and "script recipe walks" in p.why and "opens no new file" in p.why
+
+
+def test_verify_still_loads_a_seeded_state(tmp_path):  # tools/emu_states.py verify loads the state itself, not a recipe start
+    make_folder(tmp_path, "booted-seeded", seed_flag=True)
+    assert es.pick("testapp/booted-seeded", None, Build(), True, "pc", tmp_path, dest=tmp_path / "job", rows=rows_of(), verify=True).from_state
+
+
 def test_a_different_build_with_the_same_first_12_walks(tmp_path):
     make_folder(tmp_path)
     p = pick(tmp_path, build=Build(OTHER))
@@ -198,8 +209,8 @@ def test_a_changed_sd_file_walks(tmp_path):
 def test_frame_at_save_560_walks_and_559_picks(tmp_path):
     make_folder(tmp_path, at_save=560)
     assert not pick(tmp_path).from_state
-    make_folder(tmp_path, "booted-seeded", seed_flag=True, at_save=559)
-    assert pick(tmp_path, "testapp/booted-seeded", needs=True).from_state
+    make_folder(tmp_path, at_save=559)
+    assert pick(tmp_path).from_state
 
 
 def test_no_states_folder_walks():
@@ -241,14 +252,15 @@ def test_pick_without_dest_still_picks(tmp_path):
 
 def test_too_many_files_or_bytes_walks(tmp_path):
     folder = make_folder(tmp_path)
-    big = es.begin_folder(tmp_path, "testapp", "booted-seeded", SHA[:12])
+    big_row = es.StateRow("big", "testapp", "x", False, 450, ())
+    big = es.begin_folder(tmp_path, "testapp", "big", SHA[:12])
     (big / "state").write_bytes(b"S")
     (big / "state.meta").write_bytes(b"M")
     (big / "state.sd").mkdir()
     for i in range(es.MAX_FILES):
         (big / "state.sd" / f"f{i}").write_bytes(b"x")
-    es.finish_folder(big, es.new_row(big, app_sha=SHA, n=450, k=10, core="1", fp="f", seed_flag=True, recipe_sha=recipe_of("testapp", "booted-seeded"), made="t", folders=[]))
-    p = pick(tmp_path, "testapp/booted-seeded", needs=True, dest=tmp_path / "job1")
+    es.finish_folder(big, es.new_row(big, app_sha=SHA, n=450, k=10, core="1", fp="f", seed_flag=False, recipe_sha=es.recipe_sha(big_row), made="t", folders=[]))
+    p = pick(tmp_path, "testapp/big", dest=tmp_path / "job1", rows=(*rows_of(), big_row))
     assert not p.from_state and "64" in p.why
     huge_row = es.StateRow("huge", "testapp", "x", False, 450, ())
     huge = es.begin_folder(tmp_path, "testapp", "huge", SHA[:12])
