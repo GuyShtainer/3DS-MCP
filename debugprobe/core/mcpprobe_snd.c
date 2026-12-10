@@ -492,6 +492,7 @@ static void begin_capture(mcpprobe_snd *s, uint32_t session, uint32_t seq, uint3
 	s->pend_flags = 0;
 	s->gap_pending = 0;
 	s->drop_acc = 0;
+	(void)__atomic_exchange_n(&s->sd_lost, 0u, __ATOMIC_RELAXED); /* a refused chunk of an earlier capture is not this one's */
 	mcpprobe_snd_adv_init(&s->adv, s->ring_frames, s->tick_hz);
 	mcpprobe_snd_fir_reset(&s->fir[0]);
 	mcpprobe_snd_fir_reset(&s->fir[1]);
@@ -591,6 +592,23 @@ static void ingest(mcpprobe_snd *s, uint64_t tick, uint32_t start, uint32_t coun
 	}
 }
 
+/* m3: the probe thread lost a chunk to the card (its number is missing on the card). The chunk after it says so: bit 4 and the lost
+   frames in its gap, which the Mac reads as an SD drop and not a link loss. The chunk being filled is that one, or the next to open. */
+static void take_sd_lost(mcpprobe_snd *s)
+{
+	uint32_t n = __atomic_exchange_n(&s->sd_lost, 0u, __ATOMIC_RELAXED);
+	if (n == 0u) {
+		return;
+	}
+	if (s->cur >= 0) {
+		s->cur_flags |= MCPPROBE_SNDF_SDDROP;
+		s->cur_gap += n;
+	} else {
+		s->pend_flags |= MCPPROBE_SNDF_SDDROP;
+		s->gap_pending += n;
+	}
+}
+
 void mcpprobe_snd_drain(mcpprobe_snd *s, uint32_t offset, uint64_t tick, int suspended, uint32_t dry, uint32_t dropped)
 {
 	mcpprobe_snd_adv_out o;
@@ -608,6 +626,7 @@ void mcpprobe_snd_drain(mcpprobe_snd *s, uint32_t offset, uint64_t tick, int sus
 		s->based = 1;
 		return;
 	}
+	take_sd_lost(s);
 	mcpprobe_snd_advance(&s->adv, offset, tick, suspended, &o);
 	if ((o.flags & (MCPPROBE_SNDF_OVERRUN | MCPPROBE_SNDF_STOPPED | MCPPROBE_SNDF_SUSPEND)) != 0u) {
 		close_chunk(s, tick, 0u, 0); /* what was held before the break ends there */
@@ -802,6 +821,26 @@ fail:
 	return 2;
 }
 
+/* m3: tell the Mac the card, not the link, lost chunk `b`. If the next chunk is already closed (READY: only this thread touches it)
+   its header gets bit 4 and the gap now; otherwise the drain puts them on the chunk it is filling or opens next. */
+static void sd_refused(mcpprobe_snd *s, const mcpprobe_snd_buf *b, mcpprobe_snd_buf *other)
+{
+	mcpprobe_snd_hdr h, o;
+	uint32_t frames;
+	if (mcpprobe_snd_hdr_check(b->data, b->len, &h) != 0 || b->session != s->session || b->seq != s->seq) {
+		return;
+	}
+	frames = h.frames * (h.rate == MCPPROBE_SND_DSP_HZ ? 1u : 2u); /* in ring frames, as every gap is */
+	if (MP_LD_ACQ(&other->state) == MCPPROBE_SB_READY && other->session == b->session && other->seq == b->seq && other->n == b->n + 1u &&
+	    mcpprobe_snd_hdr_check(other->data, other->len, &o) == 0) {
+		o.flags |= MCPPROBE_SNDF_SDDROP;
+		o.gap_frames_before += frames;
+		mcpprobe_snd_hdr_pack(other->data, &o, other->data + MCPPROBE_SND_HDR_BYTES, other->len - MCPPROBE_SND_HDR_BYTES);
+		return;
+	}
+	MP_ADD(&s->sd_lost, frames);
+}
+
 /* The probe thread: take the READY chunk with the lowest n, write it, free the buffer. The drain thread is never waited on and no lock is taken. */
 void mcpprobe_i_snd_pump(mcpprobe_core *c)
 {
@@ -836,7 +875,8 @@ void mcpprobe_i_snd_pump(mcpprobe_core *c)
 			MP_ADD(&s->c_written, 1u);
 			MP_ST_REL(&b->state, MCPPROBE_SB_FREE);
 			keep_window(c);
-		} else { /* the card refused it: the chunk is lost and its number is missing, which the Mac reads as a link gap */
+		} else { /* the card refused it: the chunk is lost and its number is missing; the chunk after it carries bit 4 (m3) */
+			sd_refused(s, b, &s->buf[1 - pick]);
 			MP_ADD(&s->c_dropped, 1u);
 			MP_ST_REL(&b->state, MCPPROBE_SB_FREE);
 		}

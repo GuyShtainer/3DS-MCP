@@ -147,6 +147,7 @@ typedef struct mcpprobe_snd {
 
 	/* the probe thread's keep-window work */
 	uint32_t newest_s, newest_q, newest_n, have_newest;
+	uint32_t sd_lost; /* ring frames of chunks the card refused (m3), added here by the probe thread, taken by the drain at its next wake */
 	char sweep_names[6][MCPPROBE_SND_NAME_LEN + 1u]; /* the names one keep-window pass will delete */
 	uint32_t sweep_n;
 } mcpprobe_snd;

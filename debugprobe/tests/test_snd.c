@@ -746,6 +746,53 @@ static void t7_drop2(void)
 	rig_free(&r);
 }
 
+/* ---- m3: the card refuses a chunk: its number is missing, and the chunk after it says bit 4 with the lost frames (not a link loss) ---- */
+static void t7b_card_refuses_a_chunk(void)
+{
+	rig r;
+	uint8_t pl[MCPPROBE_SND_ANSWER_BYTES];
+	uint32_t off = 0, k;
+	int w, found = 0;
+	mcpprobe_snd_hdr h;
+	char nm[64];
+	ready(&r, RING, 0);
+	CHECK_EQ(ask_snd(&r, 5, 0x00020014u, pl), 0); /* 20 s full rate */
+	rig_snd_run(&r, &off, 1, 0, 0);
+	for (w = 0; w < 80 && MP_LD(&r.core.snd.c_written) < 1u; w++) {
+		rig_snd_run(&r, &off, 1, 640, 1);
+	}
+	CHECK(MP_LD(&r.core.snd.c_written) >= 1u);
+	r.f.fail_op = OP_OPEN_W; /* the next chunk the probe thread opens fails */
+	r.f.fail_nth = 1;
+	r.f.op_count[OP_OPEN_W] = 0;
+	for (w = 0; w < 120; w++) {
+		rig_snd_run(&r, &off, 1, 640, 1);
+	}
+	rig_tick(&r);
+	rig_tick(&r);
+	CHECK(MP_LD(&r.core.snd.c_dropped) >= 1u);
+	for (k = 0; k < 8u; k++) {
+		ffile *f;
+		(void)mcpprobe_snd_name_format(nm, sizeof nm, S1, 5u, k, 0);
+		f = fake_find(&r.f, nm);
+		if (f == NULL) {
+			/* the missing number: the very next present one carries bit 4 and a gap */
+			ffile *g;
+			(void)mcpprobe_snd_name_format(nm, sizeof nm, S1, 5u, k + 1u, 0);
+			g = fake_find(&r.f, nm);
+			CHECK(g != NULL);
+			if (g != NULL && mcpprobe_snd_hdr_check(g->data, g->len, &h) == 0) {
+				CHECK(h.flags & MCPPROBE_SNDF_SDDROP);
+				CHECK(h.gap_frames_before > 0u);
+			}
+			found++;
+			break;
+		}
+	}
+	CHECK_EQ(found, 1);
+	rig_free(&r);
+}
+
 /* ---- T8: a 1.3 reader on a 1.4 counter block ---- */
 static void t8_old_counters(void)
 {
@@ -804,5 +851,6 @@ void run_snd(void)
 	RUN(t5_cmd13);
 	RUN(t6_keep_window);
 	RUN(t7_drop2);
+	RUN(t7b_card_refuses_a_chunk);
 	RUN(t8_old_counters);
 }

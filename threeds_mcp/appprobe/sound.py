@@ -289,7 +289,10 @@ def stitch(
         if placed and c.frames:
             start = max(cursor, min(total, round((c.first_tick - start_tick) * rate / TICKS_PER_SECOND)))
         if start > cursor:
-            if after_loss:
+            if after_loss and c.flags & FLAG_SD and all(cause == "lost" for cause in gap_causes):
+                # m3: the helper numbers a chunk the card refused and then says bit 4 on the next one; the missing number is the card's, not the link's
+                span("sd_drops", cursor, start)
+            elif after_loss:
                 span("link_gaps", cursor, start, cause=gap_causes[0] if gap_causes else "lost")
             else:
                 name = next((nm for bit, nm in _SPAN_BY_FLAG if c.flags & bit), "stopped")

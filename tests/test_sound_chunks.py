@@ -87,6 +87,23 @@ def test_s2_missing_n_is_a_link_gap_not_an_audio_gap():
     assert clip.samples[RATE * 6 // 10] == 0 and clip.samples[RATE * 8 // 10] == 200
 
 
+def test_s2b_a_missing_n_before_a_bit_4_chunk_is_an_sd_drop_not_a_link_gap():
+    """m3: the card refused chunk 1; chunk 2 carries SDDROP (bit 4) and the lost frames. The Mac books it ``sd``."""
+    a = build(0, [100] * (RATE // 2), tick=0)
+    c = build(2, [200] * (RATE // 4), flags=1 << 4, tick=ticks(750), gap=RATE // 4)
+    clip = _clip([a, c], {1: "lost"})
+    assert not clip.link_gaps and len(clip.sd_drops) == 1
+    assert abs(clip.sd_drops[0]["start_ms"] - 500) <= 1 and abs(clip.sd_drops[0]["end_ms"] - 750) <= 1
+    assert clip.samples[RATE * 6 // 10] == 0 and clip.samples[RATE * 8 // 10] == 200
+
+
+def test_s2b_a_busy_missing_n_before_a_bit_4_chunk_stays_a_link_gap():
+    a = build(0, [100] * (RATE // 2), tick=0)
+    c = build(2, [200] * (RATE // 4), flags=1 << 4, tick=ticks(750))
+    clip = _clip([a, c], {1: "busy"})
+    assert len(clip.link_gaps) == 1 and clip.link_gaps[0]["cause"] == "busy" and not clip.sd_drops
+
+
 def test_s3_bad_payload_crc_is_cause_crc_and_wrong_size_too():
     good = build(0, [1, 2, 3, 4])
     bad = bytearray(good)

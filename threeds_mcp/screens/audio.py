@@ -684,7 +684,7 @@ def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tu
         notes.append("no sound during the capture")
     if coverage < COVERAGE_PARTIAL:
         notes.append(f"partial: {coverage * clip.frames / clip.rate:.1f} of {clip.frames / clip.rate:.1f} s received")
-    if clip.link_gaps or pulled.lost:
+    if clip.link_gaps or (pulled.lost and not clip.sd_drops):  # m3: numbers the card refused are SD drops, not link gaps
         notes.append(f"{len(clip.link_gaps)} link gap(s) ({link_ms:g} ms)")
     if clip.tap_gaps:
         notes.append(f"{len(clip.tap_gaps)} ring overrun(s)")
