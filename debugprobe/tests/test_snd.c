@@ -265,8 +265,19 @@ static uint32_t still_then_move(uint32_t still_ms, int susp_at)
 
 static void t1_stopped_and_suspended(void)
 {
-	CHECK_EQ(still_then_move(200, 0), 0);                       /* 200 ms of silence is not a stop */
+	CHECK_EQ(still_then_move(0, 0), 0);                         /* no still wake at all: not a stop */
+	CHECK_EQ(still_then_move(60, 0), MCPPROBE_SNDF_STOPPED);    /* m2: 40 ms or more of still offset (a scene load) is kept: bit 2 */
+	CHECK_EQ(still_then_move(200, 0), MCPPROBE_SNDF_STOPPED);
 	CHECK_EQ(still_then_move(300, 0), MCPPROBE_SNDF_STOPPED);   /* 250 ms or more with APT active: bit 2 */
+	{ /* one late wake over moving audio (the drain was busy 60 ms, the offset never stood still at a wake) is not a stop */
+		mcpprobe_snd_adv a;
+		mcpprobe_snd_adv_out o;
+		mcpprobe_snd_adv_init(&a, 16320, HZ);
+		mcpprobe_snd_adv_base(&a, 0, 0);
+		mcpprobe_snd_advance(&a, 640, TK(20), 0, &o);
+		mcpprobe_snd_advance(&a, 1280, TK(80), 0, &o);
+		CHECK_EQ(o.flags & MCPPROBE_SNDF_STOPPED, 0);
+	}
 	CHECK_EQ(still_then_move(300, 5), MCPPROBE_SNDF_SUSPEND);   /* suspended at any wake: bit 3 */
 	CHECK_EQ(still_then_move(60, 2), MCPPROBE_SNDF_SUSPEND);    /* and even a short suspend */
 }

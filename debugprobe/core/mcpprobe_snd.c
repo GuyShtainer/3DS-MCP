@@ -62,6 +62,7 @@ void mcpprobe_snd_adv_base(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick)
 	a->last_tick = tick;
 	a->moved_tick = tick;
 	a->still_susp = 0;
+	a->still_seen = 0;
 	a->based = 1;
 }
 
@@ -69,6 +70,7 @@ void mcpprobe_snd_advance(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick, i
 {
 	uint64_t delta, est, hold, avail, maxkeep, take, fresh = UINT64_MAX;
 	uint64_t quiet_ticks = ms_to_ticks(MCPPROBE_SND_QUIET_MS, a->hz);
+	uint64_t stop_ticks = ms_to_ticks(MCPPROBE_SND_STOP_MS, a->hz);
 	uint32_t ring = a->ring;
 
 	memset(out, 0, sizeof *out);
@@ -81,6 +83,7 @@ void mcpprobe_snd_advance(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick, i
 		if (suspended) {
 			a->still_susp = 1;
 		}
+		a->still_seen = 1;
 		hold = 0;
 	} else {
 		est = ticks_to_frames(tick - a->last_tick, a->hz);
@@ -92,10 +95,13 @@ void mcpprobe_snd_advance(mcpprobe_snd_adv *a, uint32_t offset, uint64_t tick, i
 		}
 		if (a->still_susp) { /* the app was away: a new segment, and the tick estimate says nothing */
 			out->flags |= MCPPROBE_SNDF_SUSPEND;
-		} else if (tick - a->moved_tick >= quiet_ticks) {
+		} else if (tick - a->moved_tick >= quiet_ticks || (a->still_seen && tick - a->moved_tick >= stop_ticks)) {
+			/* m2: a stall of two drain periods or more, seen as a still offset at some wake, is kept in the timeline; a single late
+			   wake over moving audio (no still offset seen) still needs the full quiet time, so a busy drain does not fake a stop */
 			out->flags |= MCPPROBE_SNDF_STOPPED;
 		}
 		a->still_susp = 0;
+		a->still_seen = 0;
 		a->moved_tick = tick;
 		a->w_abs += delta;
 		out->moved = 1;
