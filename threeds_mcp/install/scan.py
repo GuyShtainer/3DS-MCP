@@ -12,7 +12,10 @@ The scan is a heuristic of names and instructions. A clean scan is not a proof o
 the code visible to Guy. Known limits, kept visible: a name built at run time, an ``svc`` reached through a table, or a NAND id
 computed in code is not found; a literal that only looks like one of the patterns is a false hit (shown, not hidden); the
 NAND id is looked for as a 4-aligned literal word anywhere in the loaded sections, not only "next to a call" of
-``FSUSER_OpenArchive`` (that adjacency needs the symbol table of a non-stripped ELF; see KIT-K4A-NOTES).
+``FSUSER_OpenArchive`` (that adjacency needs the symbol table of a non-stripped ELF; see KIT-K4A-NOTES). One filter, on the kit-ELF
+path only (``scan_kit_elf``, the kit app, which is ARM-only): a Thumb-pattern ``svc`` inside a ``$a`` or ``$d`` mapping-symbol range is
+not counted there. ``scan_elf`` by default, ``vet`` and every agent-built homebrew keep every Thumb match, whatever the symbols say (a
+binary can plant ``$d`` symbols), so such a hit still needs Guy's yes.
 """
 
 from __future__ import annotations
@@ -261,8 +264,11 @@ def _arm_or_data(marks: list[tuple[int, str]], address: int) -> bool:
     return kind in ("a", "d")
 
 
-def scan_elf(elf: bytes) -> list[Hit]:
-    """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one."""
+def scan_elf(elf: bytes, *, skip_thumb_in_arm_data: bool = False) -> list[Hit]:
+    """List the fixed hits of an ELF32 ARM image (R10.2). Raises :class:`ElfError` for a file that is not one.
+
+    ``skip_thumb_in_arm_data`` (default False: strict) drops a Thumb ``svc`` match that lies inside an ``$a`` or ``$d`` mapping-symbol
+    range. Only :func:`scan_kit_elf` sets it; ``vet`` and every other caller keep every Thumb match."""
     if len(elf) > MAX_ELF_BYTES:
         raise ElfError("ELF is too large to scan")
     shoff, shnum, shstrndx = _read_header(elf)
@@ -284,7 +290,7 @@ def scan_elf(elf: bytes) -> list[Hit]:
                     add("svc", SVC_NAMES[match.group(1)[0]], sec, match.start())
             for match in re.finditer(rb"(?=([\x70\x71\x7b\x7c])\xdf)", body):
                 # Thumb: ``svc #n`` is 0xDFnn; it counts only where the code can be Thumb (an ELF with mapping symbols: not inside an ``$a`` or ``$d`` range)
-                if match.start() % 2 == 0 and not _arm_or_data(marks.get(sec_index, []), sec.addr + match.start()):
+                if match.start() % 2 == 0 and not (skip_thumb_in_arm_data and _arm_or_data(marks.get(sec_index, []), sec.addr + match.start())):
                     add("svc", SVC_NAMES[match.group(1)[0]], sec, match.start())
         else:
             for name in SERVICE_NAMES:
@@ -338,8 +344,10 @@ def refusal(hits: Sequence[Hit]) -> str | None:
 
 
 def scan_kit_elf(elf: bytes) -> list[Hit]:
-    """R10.2a on the kit app's ELF (R5.1): the same scan; the caller refuses on ``refusal(hits) == "c10_secure_value"`` before it reviews a hash."""
-    return scan_elf(elf)
+    """R10.2a on the kit app's ELF (R5.1): the same scan; the caller refuses on ``refusal(hits) == "c10_secure_value"`` before it reviews a hash.
+
+    The only caller that applies the Thumb mapping-symbol filter (see the module's known limits)."""
+    return scan_elf(elf, skip_thumb_in_arm_data=True)
 
 
 def scan_cia_services(cia: bytes) -> list[Hit]:

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.elf_synth import STT_NOTYPE, Sym, base_sections, make_elf, text
+from tests.elf_synth import STT_NOTYPE, Sym, base_sections, data_sec, make_elf, rodata, text
 from tests.fakes.elfgen import ARM_SVC_BACKDOOR, THUMB_SVC_BACKDOOR, elf
 from tests.test_kitapp_rsf import ALLOWED, RSF, exheader_problems, parse_allowed, parse_rsf
 from threeds_mcp.install import scan
@@ -143,14 +143,17 @@ def test_the_kit_elf_is_arm_only_by_its_mapping_symbols() -> None:
         assert "t" not in kinds, "a $t range exists: the kit ELF is no longer ARM-only"
 
 
-def _thumb_svc_elf(marks: list[tuple[str, int]]) -> bytes:
+def _thumb_svc_elf(marks: list[tuple[str, int]], *, build_id: bool = False) -> bytes:
     """An ELF whose ``.text`` holds a Thumb ``svc`` word at offset 4 (0x100004), with the given mapping symbols (name, address) or none."""
     code = b"\x00" * 4 + THUMB_SVC_BACKDOOR
-    return make_elf([text(code), *base_sections()[1:]], [Sym(name, ".text", addr, 0, STT_NOTYPE) for name, addr in marks])
+    syms = [Sym(name, ".text", addr, 0, STT_NOTYPE) for name, addr in marks]
+    if build_id:  # a ``g_build_id`` string in .rodata, so ``vet`` can match the record's build id
+        return make_elf([text(code), rodata(b"k10fix8-build\0\0\0", 0x200000), data_sec()], [Sym("g_build_id", ".rodata", 0x200000, 14), *syms])
+    return make_elf([text(code), *base_sections()[1:]], syms)
 
 
 def _svc_hits(image: bytes) -> list[str]:
-    return [h.name for h in scan.scan_elf(image) if h.kind == "svc"]
+    return [h.name for h in scan.scan_kit_elf(image) if h.kind == "svc"]
 
 
 def test_a_thumb_pattern_in_a_t_range_or_with_no_symbol_still_hits_and_in_a_or_d_does_not() -> None:
@@ -161,6 +164,21 @@ def test_a_thumb_pattern_in_a_t_range_or_with_no_symbol_still_hits_and_in_a_or_d
     assert _svc_hits(_thumb_svc_elf([("$t", 0x100000), ("$d", 0x100002)])) == []  # inside a $d range: data
     assert _svc_hits(_thumb_svc_elf([("$a.3", 0x100000)])) == []  # a suffixed mapping symbol counts too
     assert _svc_hits(_thumb_svc_elf([("$x", 0x100000)])) == ["svcBackdoor"]  # not a mapping symbol
+
+
+def test_the_thumb_filter_is_the_kit_path_only_and_vet_keeps_every_thumb_svc(tmp_path) -> None:
+    """K10-FIX8: a Thumb svc inside a ``$d`` or ``$a`` range is flagged by ``scan_elf`` and ``vet`` (agent-built homebrew), skipped only by ``scan_kit_elf``."""
+    from tests.test_c10_scan import git_ok, make_repo  # noqa: PLC0415
+
+    for mark in ("$d", "$a"):
+        image = _thumb_svc_elf([(mark, 0x100000)], build_id=True)
+        assert [h.name for h in scan.scan_elf(image) if h.kind == "svc"] == ["svcBackdoor"], mark
+        assert _svc_hits(image) == [], mark  # the kit path alone applies the filter
+        repo = tmp_path / mark[1]
+        repo.mkdir()
+        binary = make_repo(repo, image=image, build_id=scan.elf_build_id(image))
+        vetted = scan.vet(binary, repo, git=git_ok)
+        assert [h.name for h in vetted.hits if h.kind == "svc"] == ["svcBackdoor"], mark
 
 
 def test_an_elf_with_no_symbol_table_keeps_the_thumb_hit_and_the_arm_pattern_is_untouched() -> None:
