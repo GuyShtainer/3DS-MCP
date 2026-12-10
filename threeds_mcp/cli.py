@@ -73,7 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pair.add_argument("pair_code", metavar="code", nargs="?",
                       help="the 8-character code on the console's screen (asked for on the terminal if left out)")
     pair.add_argument("--replace", action="store_true", help="replace the link key this Mac already holds")
-    sub.add_parser("doctor", help="one read-only line per setup check: ok, the fix line, or not checked (never arms, launches or writes); exit 1 only when a check names a fix, \"not checked\" lines alone exit 0")
+    sub.add_parser("doctor", help="one read-only line per setup check: ok, the fix line, or not checked (never arms, launches or writes; takes no machine lock); exit 1 only when a check names a fix, so exit 0 does not mean ready: \"not checked\" lines are never checked")
     _add_rosalina(sub)
     grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
     gsub = grants.add_subparsers(dest="grants_cmd", required=True)

@@ -61,7 +61,6 @@ def result(check, facts: Facts):
 def test_pairing_ok_and_not():
     assert doctor.check_pairing(good()).status == OK
     assert doctor.check_pairing(good(console=console(key_stored=False))).status == FIX
-    assert doctor.check_pairing(good(console=console(hello=hello(flags=0)))).status == FIX
     assert doctor.check_pairing(good(console=console(failure=ReadFail("bad_key"), hello=None, status=None))).status == FIX
     assert doctor.check_pairing(good(console=console(host_known=False))).status == FIX
 
@@ -112,6 +111,66 @@ def test_helper_abi_is_not_checked_and_says_why():
     assert out.status == NOT_CHECKED and "running app" in out.text
 
 
+def test_helper_abi_is_read_from_the_boot_block_as_of_the_last_boot():
+    block = "build_id=b1\nmcpprobe_abi=1.3\nmcpprobe_nonce=0000abcd\n\n"
+    out = doctor.check_helper_abi(good(console=console(boot_blocks=(("myapp", block),))))
+    assert out.status == OK and "as of the last boot" in out.text and "myapp 1.3" in out.text
+    unread = doctor.check_helper_abi(good(console=console(boot_blocks=(("myapp", None),))))
+    assert unread.status == NOT_CHECKED and "myapp unread" in unread.text
+    assert doctor.check_helper_abi(good(console=console(hello=None, status=None))).status == NOT_CHECKED
+
+
+def test_read_console_reads_the_probe_boot_files_over_the_link(monkeypatch):
+    from threeds_mcp.link import fsops
+
+    asked: list[str] = []
+
+    def fake_get(self, path, cap, budget_s=None):
+        asked.append(path)
+        return link.Settled(link.ResultKind.OK, "ok", "console_reply", value=b"mcpprobe_abi=1.2\n\n")
+
+    monkeypatch.setattr(fsops.FsOps, "get", fake_get)
+    facts = doctor.read_console(TARGET, link_factory=FakeLink, key_stored=True, host_known=True, probe_folders=("myapp",))
+    assert asked == ["/3ds-mcp/probe/myapp/boot.txt"] and facts.boot_blocks == (("myapp", "mcpprobe_abi=1.2\n\n"),)
+    assert doctor.check_helper_abi(dataclasses.replace(good(), console=facts)).text == "as of the last boot: myapp 1.2"
+
+
+def test_the_concrete_fixes_win_over_the_generic_fix_lines():
+    """M4: pairing and link say the command, not 'the pairing step, by hand ... then ask again'."""
+    unpaired = doctor.check_pairing(good(console=console(key_stored=False))).text
+    assert "3ds-mcp pair <console-ip> <code>" in unpaired and unpaired.endswith("(link_not_paired)") and "ask again" not in unpaired
+    bad = doctor.check_pairing(good(console=console(failure=ReadFail("bad_key"), hello=None, status=None))).text
+    assert "3ds-mcp pair <console-ip> <code> --replace" in bad and "(link_bad_key)" in bad
+    inert = doctor.check_link(good(console=console(failure=ReadFail("inert"), hello=None, status=None))).text
+    assert "3ds-mcp rosalina check" in inert and "switched off" not in inert and "(link_inert)" in inert
+    no_arm = doctor.check_input_debugger(good(console=console(hello=hello(caps=ALL_CAPS & ~(1 << CAP_ARM))))).text
+    assert "3ds-mcp rosalina update" in no_arm and "(link_unsupported)" in no_arm
+
+
+def test_a_busy_console_is_a_running_server_not_a_dead_console_and_exits_zero():
+    busy = console(failure=ReadFail("busy"), hello=None, status=None)
+    link_line = doctor.check_link(good(console=busy))
+    assert link_line.status == NOT_CHECKED
+    assert "server running" in link_line.text and "stop it or run the doctor through it" in link_line.text
+    assert "not reachable" not in link_line.text
+    assert doctor.check_pairing(good(console=busy)).status == NOT_CHECKED
+    assert doctor.exit_code(run_checks(good(console=busy))) == 0
+
+
+def test_not_wired_hbldr_and_an_unset_kit_do_not_exit_one():
+    host = doctor.check_host_title(good(host_title_ids=()))
+    assert host.status == NOT_CHECKED and "not_built" in host.text
+    kit = doctor.check_kit_app(good(kit_manifest=False, reviewed_count=0))
+    assert kit.status == OK and "kit not set up" in kit.text
+    assert doctor.exit_code(run_checks(good(host_title_ids=(), kit_manifest=False, reviewed_count=0))) == 0
+    assert doctor.check_kit_app(good(reviewed_count=0)).status == FIX  # a set-up kit with no reviewed build still is one
+
+
+def test_the_doctor_help_says_exit_zero_is_not_ready():
+    help_text = " ".join(cli._build_parser().format_help().split())  # noqa: SLF001
+    assert "exit 0 does not mean ready" in help_text and "takes no machine lock" in help_text
+
+
 def test_kit_app_installed_reviewed_and_not():
     assert doctor.check_kit_app(good()).status == NOT_CHECKED  # installed + reviewed; hash and protect list unreadable
     assert "protect list" in doctor.check_kit_app(good()).text
@@ -151,7 +210,7 @@ def test_netloader_open_closed_and_no_host():
 
 def test_host_title_ok_and_not():
     assert doctor.check_host_title(good()).status == OK
-    assert doctor.check_host_title(good(host_title_ids=())).status == FIX
+    assert doctor.check_host_title(good(host_title_ids=())).status == NOT_CHECKED  # route hbldr is not wired
     assert doctor.check_host_title(good(console=console(titles=(entry(KIT_ID),)))).status == FIX
     assert doctor.check_host_title(good(console=console(titles=None))).status == NOT_CHECKED
 

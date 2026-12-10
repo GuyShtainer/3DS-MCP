@@ -5,7 +5,8 @@ Two halves. ``gather`` reads everything once (one link session, the accepted man
 ``not checked: <why>`` when no read path exists yet (never a guess). Nothing here arms, launches, writes a file or changes the
 console: the link calls are STATUS, GRANT_LIST and TITLE_LIST, and the TCP connect sends nothing.
 
-A fix line is the ``FIX_LINES`` text of the matching ``Reason`` when there is one; no reason is added here.
+A fix line is the ``FIX_LINES`` text of the matching ``Reason`` when there is one, except where the doctor has a concrete command
+(``concrete=True``: ``3ds-mcp pair``, the module install), which wins and ends with the reason name; no reason is added here.
 """
 
 from __future__ import annotations
@@ -29,6 +30,9 @@ NOT_CHECKED: Final = "not checked"
 LINK_BUDGET_S: Final = 20.0  # the whole link session: every wait of it ends by then (``Link.set_limit``)
 NETLOADER_PORT: Final = 17491
 TCP_BUDGET_S: Final = 2.0
+PROBE_LINK_ROOT: Final = "/3ds-mcp/probe"  # the probe folders as the link names them
+BOOT_CAP_BYTES: Final = 65536
+BOOT_READ_S: Final = 5.0
 
 
 @dataclass(frozen=True)
@@ -55,10 +59,16 @@ def _ok(name: str, note: str = "") -> CheckResult:
     return CheckResult(name, OK, note)
 
 
-def _fix(name: str, reason: Reason | None, fallback: str, detail: str = "") -> CheckResult:
-    """The fix line of ``reason`` (the ``FIX_LINES`` text) when it has one, else ``fallback``; ``detail`` leads."""
+def _fix(name: str, reason: Reason | None, fallback: str, detail: str = "", *, concrete: bool = False) -> CheckResult:
+    """The fix line of ``reason`` (the ``FIX_LINES`` text) when it has one, else ``fallback``; ``detail`` leads.
+
+    ``concrete``: ``fallback`` names a command to run (K16-FIXA M4), so it wins over the generic line, and the reason's
+    name ends it ("then ask again" of a tool result is odd in a CLI)."""
     entry = FIX_LINES.get(reason) if reason is not None else None
-    line = entry[0] if entry is not None else fallback
+    if concrete:
+        line = f"{fallback} ({reason.value})" if reason is not None else fallback
+    else:
+        line = entry[0] if entry is not None else fallback
     return CheckResult(name, FIX, f"{detail}. {line}" if detail else line)
 
 
@@ -87,6 +97,7 @@ class ConsoleFacts:
     grants_failure: ReadFail | None = None
     titles: tuple[frames.TitleEntry, ...] | None = None
     titles_failure: ReadFail | None = None
+    boot_blocks: tuple[tuple[str, str | None], ...] = ()  # (probe folder name, boot.txt text or None when unreadable)
 
     @property
     def session(self) -> bool:
@@ -119,6 +130,7 @@ class Facts:
     review_faults: tuple[str, ...] = ()
     catch_default: bool = False
     netloader: str = "no_host"  # open | closed | no_host
+    kit_manifest: bool = True  # an accepted manifest names the kit title (False: the kit is not set up)
 
 
 # ------------------------------------------------------------------------------------------------------------- the checks
@@ -128,17 +140,20 @@ def _needs_session(name: str, facts: Facts) -> CheckResult | None:
     return _not_checked(name, "no link session (see the pairing and link lines)")
 
 
+BUSY_WHY = "server running: it holds the console's control role; stop it or run the doctor through it"
+
+
 def check_pairing(facts: Facts) -> CheckResult:
     con = facts.console
     if not con.key_stored:
-        return _fix("pairing", Reason.LINK_NOT_PAIRED, "Pair this Mac with the console: 3ds-mcp pair <console-ip> <code>.", "no link key is stored")
+        return _fix("pairing", Reason.LINK_NOT_PAIRED, "Pair this Mac with the console: 3ds-mcp pair <console-ip> <code>.", "no link key is stored", concrete=True)
     if not con.host_known:
         return _fix("pairing", None, "Write the console's address with 3ds-mcp setup --host <ip> (the MCP page shows it).", "no console address is set")
     if con.failure is not None and con.failure.code in ("not_paired", "bad_key"):
         return _fix("pairing", Reason.LINK_NOT_PAIRED if con.failure.code == "not_paired" else Reason.LINK_BAD_KEY,
-                    "Pair again: 3ds-mcp pair <console-ip> <code> --replace.", "the console does not accept this Mac's key")
-    if con.hello is not None and not con.hello.paired:
-        return _fix("pairing", Reason.LINK_NOT_PAIRED, "Pair this Mac with the console: 3ds-mcp pair <console-ip> <code>.", "the console holds no key")
+                    "Pair again: 3ds-mcp pair <console-ip> <code> --replace.", "the console does not accept this Mac's key", concrete=True)
+    if con.failure is not None and con.failure.code == "busy":
+        return _not_checked("pairing", BUSY_WHY)
     if con.hello is None:
         return _not_checked("pairing", "a key is stored, but the console did not answer, so its side is unread")
     return _ok("pairing")
@@ -150,13 +165,16 @@ def check_link(facts: Facts) -> CheckResult:
         return _not_checked("link", "no paired console to connect to")
     if con.failure is not None:
         if con.failure.code == "inert":
-            return _fix("link", Reason.LINK_INERT, "Install the module build that matches this Luma (3ds-mcp rosalina check).", "the module is inert")
+            return _fix("link", Reason.LINK_INERT, "Install the module build that matches this Luma (3ds-mcp rosalina check).", "the module is inert", concrete=True)
         if con.failure.code in ("not_paired", "bad_key"):
             return _not_checked("link", "pairing failed first (see the pairing line)")
+        if con.failure.code == "busy":
+            return _not_checked("link", BUSY_WHY)  # a running server holds the role: not a dead console, and not a fix
         return _fix("link", Reason.LINK_UNREACHABLE,
-                    "Switch the console on with Wi-Fi up and start the Rosalina-MCP link from the Rosalina menu.", f"no link ({con.failure.code})")
+                    "Switch the console on with Wi-Fi up and start the Rosalina-MCP link from the Rosalina menu.", f"no link ({con.failure.code})",
+                    concrete=True)
     if con.status is None:
-        return _fix("link", Reason.LINK_LOST, "Ask again once the console's link is up.", "STATUS did not come back")
+        return _fix("link", Reason.LINK_LOST, "Run the doctor again once the console's link is up.", "STATUS did not come back", concrete=True)
     return _ok("link")
 
 
@@ -167,7 +185,7 @@ def check_input_debugger(facts: Facts) -> CheckResult:
     hello, status = facts.console.hello, facts.console.status
     assert hello is not None and status is not None
     if not hello.caps & (1 << CAP_ARM):
-        return _fix(name, Reason.LINK_UNSUPPORTED, "Install a module build that has the arm command (3ds-mcp rosalina update).", "this module build cannot arm services")
+        return _fix(name, Reason.LINK_UNSUPPORTED, "Install a module build that has the arm command (3ds-mcp rosalina update).", "this module build cannot arm services", concrete=True)
     if status.input_arm is None or status.debugger_arm is None:
         return _not_checked(name, "the console's STATUS does not carry (or could not read) the two arm bytes")
     if status.low_memory is not None:
@@ -182,10 +200,10 @@ def check_grants(facts: Facts) -> CheckResult:
     hello = facts.console.hello
     assert hello is not None
     if not hello.caps & (1 << CAP_GRANTS):
-        return _fix(name, Reason.LINK_UNSUPPORTED, "Install a module build that has the grants commands (3ds-mcp rosalina update).", "this module build has no grants")
+        return _fix(name, Reason.LINK_UNSUPPORTED, "Install a module build that has the grants commands (3ds-mcp rosalina update).", "this module build has no grants", concrete=True)
     if facts.console.grants is None:
         why = facts.console.grants_failure.code if facts.console.grants_failure else "unread"
-        return _fix(name, Reason.LINK_LOST, "Ask again once the link is steady (3ds-mcp grants list shows the list).", f"the grant list could not be read ({why})")
+        return _fix(name, Reason.LINK_LOST, "Run the doctor again once the link is steady (3ds-mcp grants list shows the list).", f"the grant list could not be read ({why})", concrete=True)
     count = len(facts.console.grants)
     return _ok(name, f"{count} folder{'s' if count != 1 else ''} granted besides /3ds-mcp and /3ds")
 
@@ -208,11 +226,28 @@ def check_elf_build_ids(facts: Facts) -> CheckResult:
 
 
 def check_helper_abi(facts: Facts) -> CheckResult:
-    return _not_checked("helper ABI minor", "the minor is read from a running app's mailbox, and the doctor starts nothing")
+    """The probe ABI each probe app's boot block (``3ds-mcp/probe/<folder>/boot.txt``) names, as of its last boot (a read, no start)."""
+    from threeds_mcp.appprobe.transport_memory import boot_fields  # noqa: PLC0415 - late: keeps `doctor` imports light
+
+    name = "helper ABI minor"
+    if (skip := _needs_session(name, facts)) is not None:
+        return skip
+    blocks = facts.console.boot_blocks
+    if not blocks:
+        return _not_checked(name, "no accepted manifest names a probe app; the live minor is in a running app's mailbox")
+    found = []
+    for folder, text in blocks:
+        abi = boot_fields(text).get("mcpprobe_abi", "") if text is not None else ""
+        found.append(f"{folder} {abi}" if abi else f"{folder} unread")
+    if all(item.endswith(" unread") for item in found):
+        return _not_checked(name, "no probe boot block could be read (" + ", ".join(found) + "); the live minor is in a running app's mailbox")
+    return _ok(name, "as of the last boot: " + ", ".join(found))
 
 
 def check_kit_app(facts: Facts) -> CheckResult:
     name = "kit app"
+    if not facts.kit_manifest:
+        return _ok(name, "kit not set up: no accepted manifest names the kit title; nothing to check unless you use the kit")
     if facts.reviewed_count == 0 or facts.review_faults:
         detail = "; ".join(facts.review_faults) if facts.review_faults else "kitapp/REVIEWED-HASHES.txt holds no reviewed build"
         return _fix(name, Reason.KIT_HASH_UNREVIEWED, "Install the kit app build the security review passed.", detail)
@@ -261,7 +296,7 @@ def check_netloader(facts: Facts) -> CheckResult:
 def check_host_title(facts: Facts) -> CheckResult:
     name = "hbldr_host title"
     if not facts.host_title_ids:
-        return _fix(name, None, "Accept a manifest of kind hbldr_host that names the loader's host title (the hand setup page).", "no such manifest")
+        return _not_checked(name, "route hbldr is not wired (not_built) and no hbldr_host manifest is accepted; the 3dslink route needs neither")
     if (skip := _needs_session(name, facts)) is not None:
         return skip
     if facts.console.titles is None:
@@ -293,8 +328,20 @@ def _fail(settled: link.Settled) -> ReadFail:
     return ReadFail(settled.code, settled.message)
 
 
+def _read_boot_blocks(lk: link.Link, folders: Sequence[str]) -> tuple[tuple[str, str | None], ...]:
+    """The boot file of each probe folder, read whole (a read-only link file read); None for one that cannot be read."""
+    from threeds_mcp.link.fsops import FsOps  # noqa: PLC0415
+
+    ops = FsOps(lk)
+    out: list[tuple[str, str | None]] = []
+    for folder in folders:
+        got = ops.get(f"{PROBE_LINK_ROOT}/{folder}/boot.txt", BOOT_CAP_BYTES, BOOT_READ_S)
+        out.append((folder, bytes(got.value).decode(errors="replace") if got.kind is link.ResultKind.OK else None))  # type: ignore[arg-type]
+    return tuple(out)
+
+
 def read_console(target: LinkTarget | None, *, link_factory: Callable[[LinkTarget], link.Link] | None = None,
-                 key_stored: bool = False, host_known: bool = False) -> ConsoleFacts:
+                 key_stored: bool = False, host_known: bool = False, probe_folders: Sequence[str] = ()) -> ConsoleFacts:
     """One link session: HELLO and STATUS, GRANT_LIST, TITLE_LIST. Every wait ends by ``LINK_BUDGET_S``; nothing is sent
     that changes the console."""
     base = ConsoleFacts(key_stored=key_stored, host_known=host_known)
@@ -318,10 +365,11 @@ def read_console(target: LinkTarget | None, *, link_factory: Callable[[LinkTarge
                 titles = tuple(got.value.entries)  # type: ignore[union-attr]
             else:
                 titles_failure = _fail(got)
+        boots = _read_boot_blocks(lk, probe_folders)
         return ConsoleFacts(
             key_stored, host_known, None, hello, status,
             tuple(grants.value) if grants.kind is link.ResultKind.OK else None,  # type: ignore[arg-type]
-            None if grants.kind is link.ResultKind.OK else _fail(grants), titles, titles_failure,
+            None if grants.kind is link.ResultKind.OK else _fail(grants), titles, titles_failure, boots,
         )
 
 
@@ -372,10 +420,11 @@ def gather(host_override: str | None = None) -> Facts:
     except ConfigError:
         host = None
     target = None if key is None or host is None else LinkTarget(host, key)
-    console = read_console(target, key_stored=key is not None, host_known=host is not None)
     where = state_dir()
     registry = ManifestRegistry(where, recipes_dir=default_recipes_dir(), elf_dirs=[where / "elf"])
     accepted = [e.model for e in registry.report() if e.status == "accepted" and e.model is not None]
+    folders = tuple(dict.fromkeys(m.process_name[:8] for m in accepted if m.probe and m.process_name))
+    console = read_console(target, key_stored=key is not None, host_known=host is not None, probe_folders=folders)
     base = config_dir()
     projects = tuple(read_project(m.name, Path(m.repo) if Path(m.repo).is_absolute() else base / m.repo)
                      for m in accepted if m.repo and m.kind != HOST_KIND)
@@ -386,7 +435,8 @@ def gather(host_override: str | None = None) -> Facts:
         rows = []
     netloader = "no_host" if host is None else ("open" if tcp_open(host, NETLOADER_PORT) else "closed")
     return Facts(console, projects, len(accepted), hosts, kit_guard.KIT_TITLE_ID, len(rows),
-                 tuple(kit_guard.check_review_files(rows)), CATCH_DEFAULT, netloader)
+                 tuple(kit_guard.check_review_files(rows)), CATCH_DEFAULT, netloader,
+                 any(m.title_id and int(m.title_id, 16) == kit_guard.KIT_TITLE_ID for m in accepted))
 
 
 __all__ = ["CHECKS", "CheckResult", "ConsoleFacts", "Facts", "ProjectFacts", "ReadFail", "check_pairing", "exit_code", "gather", "run_checks"]
