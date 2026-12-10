@@ -104,18 +104,21 @@ static void scopy(char *dst, size_t cap, const char *s)
 }
 
 /* ---------------------------------------------------------------------------------------------- the FS */
+/* 1 present, 0 absent (the FS said not-found), -1 the stat itself failed: unknown, never "absent" (K10-FIX6) */
 static int fexists(const kitj_fs *fs, const char *p, int *is_dir)
 {
-	int d = 0;
-	if (fs->stat(fs->ctx, p, &d, NULL) != KITJ_FS_OK) return 0;
+	int d = 0, r = fs->stat(fs->ctx, p, &d, NULL);
+	if (r == KITJ_FS_NOENT) return 0;
+	if (r != KITJ_FS_OK) return -1;
 	if (is_dir) *is_dir = d;
 	return 1;
 }
 
 static int ensure_dir(const kitj_fs *fs, const char *p)
 {
-	int r;
-	if (fexists(fs, p, NULL)) return KITJ_FS_OK;
+	int r, e = fexists(fs, p, NULL);
+	if (e < 0) return KITJ_FS_ERR;
+	if (e) return KITJ_FS_OK;
 	r = fs->mkdir(fs->ctx, p);
 	return r == KITJ_FS_EXISTS ? KITJ_FS_OK : r;
 }
@@ -184,7 +187,7 @@ static kitj_rc append_line(kitj *j, lb *l)
 	const kitj_fs *fs = j->fs;
 	lb_seal(l);
 	if (l->bad) return KITJ_BAD_ARG;
-	if (!fexists(fs, KITJ_ROOT, NULL) && ensure_dir(fs, KITJ_ROOT) != KITJ_FS_OK) return KITJ_IO;
+	if (ensure_dir(fs, KITJ_ROOT) != KITJ_FS_OK) return KITJ_IO;
 	if (fs->append(fs->ctx, KITJ_JOURNAL, (const uint8_t *)l->b, (uint32_t)l->n) != KITJ_FS_OK) return KITJ_IO;
 	return KITJ_OK;
 }
@@ -517,6 +520,7 @@ kitj_rc kitj_archive_begin(kitj *j, uint32_t seq, const char *op, const char *ti
 kitj_rc kitj_archive_end(kitj *j, uint32_t seq, const char *word, const char *manifest_sha)
 {
 	lb l; kitj_rc rc;
+	if (seq == 0) return KITJ_BAD_ARG; /* as archive_begin: a seq is never 0 */
 	if (!word || (strcmp(word, "OK") != 0 && strcmp(word, "FAILED") != 0 && strcmp(word, "UNCHANGED") != 0 && strcmp(word, "UNSURE") != 0)) return KITJ_BAD_ARG;
 	if (manifest_sha && !is_hex64(manifest_sha)) return KITJ_BAD_ARG;
 	l.n = 0; l.bad = 0;
@@ -568,16 +572,20 @@ kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const char *run, 
 	if (!path_ok(j, target) || !path_ok(j, ktmp) || !path_ok(j, backup) || !path_ok(j, backup_tmp)) return KITJ_PATH_REFUSED;
 	if (j->full) return KITJ_FULL;
 	if (!kitj_write_allowed(j, target)) return KITJ_UNSURE;
-	if (find_rec(j, seq) || fexists(fs, dir, NULL)) return KITJ_SEQ_TAKEN;
+	if (find_rec(j, seq)) return KITJ_SEQ_TAKEN;
+	t_exists = fexists(fs, dir, NULL);
+	if (t_exists < 0) return KITJ_IO;
+	if (t_exists) return KITJ_SEQ_TAKEN;
 	if (j->nrecs >= KITJ_MAX_RECS) return KITJ_TOO_BIG;
 
 	t_exists = fexists(fs, target, &t_dir);
+	if (t_exists < 0) return KITJ_IO;
 	if (t_exists && t_dir) return KITJ_PATH_REFUSED;
 	pre_absent = !t_exists;
 	if (t_exists && kitj_hash_file(fs, target, pre, NULL) != KITJ_OK) return KITJ_IO;
 	if (src_path) {
 		int sd = 0;
-		if (!fexists(fs, src_path, &sd) || sd) return KITJ_IO;
+		if (fexists(fs, src_path, &sd) != 1 || sd) return KITJ_IO;
 		if (kitj_hash_file(fs, src_path, nw, NULL) != KITJ_OK) return KITJ_IO;
 	}
 	/* folders the kit will create, top first */
@@ -585,8 +593,9 @@ kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const char *run, 
 		char cur[KITJ_PATH_MAX + 1]; unsigned k;
 		scopy(cur, sizeof cur, target);
 		while (parent_of(cur, p, sizeof p)) {
-			int d = 0;
-			if (fexists(fs, p, &d)) { if (!d) return KITJ_PATH_REFUSED; break; }
+			int d = 0, e = fexists(fs, p, &d);
+			if (e < 0) return KITJ_IO;
+			if (e) { if (!d) return KITJ_PATH_REFUSED; break; }
 			if (nanc >= MAX_ANC) return KITJ_TOO_BIG;
 			if (!path_ok(j, p)) return KITJ_PATH_REFUSED;
 			scopy(anc[nanc++], sizeof anc[0], p);
@@ -623,7 +632,7 @@ kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const char *run, 
 		if (fs->rename(fs->ctx, backup_tmp, backup) != KITJ_FS_OK) return KITJ_IO;
 		if (kitj_hash_file(fs, backup, got, NULL) != KITJ_OK) return KITJ_IO;
 		if (strcmp(got, pre) != 0) {
-			fs->remove(fs->ctx, backup);
+			if (fs->remove(fs->ctx, backup) != KITJ_FS_OK) return KITJ_IO; /* the bad copy stays in undo/<seq>/ for good and nothing reads it (no `saved` line vouches for it); the line stays open and the next undo closes it */
 			rc = fail_end(j, seq);
 			return rc != KITJ_OK ? rc : KITJ_BACKUP_BAD;
 		}
@@ -642,7 +651,10 @@ kitj_rc kitj_write_file(kitj *j, uint32_t seq, const char *op, const char *run, 
 		}
 	}
 	/* 5 and 6. delete T (FAT's rename does not replace), rename */
-	if (fexists(fs, target, NULL) && fs->remove(fs->ctx, target) != KITJ_FS_OK) return KITJ_IO;
+	{
+		int e = fexists(fs, target, NULL);
+		if (e < 0 || (e && fs->remove(fs->ctx, target) != KITJ_FS_OK)) return KITJ_IO;
+	}
 	if (!new_absent && fs->rename(fs->ctx, ktmp, target) != KITJ_FS_OK) return KITJ_IO;
 	/* 7. */
 	rc = line_seq(j, "end", seq, "OK");
@@ -676,6 +688,7 @@ static kitj_rc undo_one(kitj *j, uint32_t seq, int *became_unsure)
 
 	if (!r.undo_started) { rc = line_seq(j, "undo", seq, NULL); if (rc != KITJ_OK) return rc; }
 	t_exists = fexists(fs, r.target, &t_dir);
+	if (t_exists < 0) return KITJ_IO; /* a failed stat is not "absent": never write undone on a guess */
 	if (t_exists && t_dir) goto mark_unsure;
 	ht[0] = 0;
 	if (t_exists && kitj_hash_file(fs, r.target, ht, NULL) != KITJ_OK) return KITJ_IO;
@@ -689,7 +702,7 @@ static kitj_rc undo_one(kitj *j, uint32_t seq, int *became_unsure)
 		} else {
 			/* restore: only with a saved line whose backup hashes right now */
 			if (!r.saved || strcmp(r.saved_hash, r.pre) != 0) goto mark_unsure;
-			if (!fexists(fs, backup, NULL)) goto mark_unsure;
+			{ int be = fexists(fs, backup, NULL); if (be < 0) return KITJ_IO; if (!be) goto mark_unsure; }
 			if (kitj_hash_file(fs, backup, got, NULL) != KITJ_OK) return KITJ_IO;
 			if (strcmp(got, r.pre) != 0) goto mark_unsure;
 			if (copy_hash(fs, backup, ktmp, got) != KITJ_OK) return KITJ_IO;
@@ -701,15 +714,21 @@ static kitj_rc undo_one(kitj *j, uint32_t seq, int *became_unsure)
 		}
 	}
 	/* leftovers of this seq, then its folders newest first, only when empty */
-	if (fexists(fs, ktmp, NULL) && fs->remove(fs->ctx, ktmp) != KITJ_FS_OK) return KITJ_IO;
-	if (fexists(fs, backup_tmp, NULL) && fs->remove(fs->ctx, backup_tmp) != KITJ_FS_OK) return KITJ_IO;
+	{
+		int e = fexists(fs, ktmp, NULL);
+		if (e < 0 || (e && fs->remove(fs->ctx, ktmp) != KITJ_FS_OK)) return KITJ_IO;
+		e = fexists(fs, backup_tmp, NULL);
+		if (e < 0 || (e && fs->remove(fs->ctx, backup_tmp) != KITJ_FS_OK)) return KITJ_IO;
+	}
 	for (i = j->nmk; i > 0; i--) {
-		const kitj_mk *m = &j->mk[i - 1]; int d = 0;
-		if (m->seq != seq || !fexists(fs, m->path, &d) || !d) continue;
-		if (fs->remove(fs->ctx, m->path) != KITJ_FS_OK && fexists(fs, m->path, NULL)) {
-			/* a folder with something in it stays; only a failed removal of an empty one is an error, and the
-			 * FS cannot tell the two apart, so it is left (the plan: "only if empty") */
-		}
+		const kitj_mk *m = &j->mk[i - 1]; int d = 0, e;
+		if (m->seq != seq) continue;
+		e = fexists(fs, m->path, &d);
+		if (e < 0) return KITJ_IO;
+		if (!e || !d) continue;
+		/* a folder with something in it stays; the FS cannot tell a full folder from an I/O error on remove, so a
+		 * failed removal is left (the plan: "only if empty") */
+		(void)fs->remove(fs->ctx, m->path);
 	}
 	return line_seq(j, "undone", seq, NULL);
 
@@ -976,6 +995,7 @@ static void prune_results(kitj *j)
 static kitj_rc recover(kitj *j)
 {
 	const kitj_fs *fs = j->fs; int have_j = fexists(fs, KITJ_JOURNAL, NULL), have_t = fexists(fs, KITJ_JOURNAL_TMP, NULL);
+	if (have_j < 0 || have_t < 0) return KITJ_IO;
 	if (have_j) {
 		if (have_t && fs->remove(fs->ctx, KITJ_JOURNAL_TMP) != KITJ_FS_OK) return KITJ_IO; /* a rotation that died before its delete */
 		return KITJ_OK;
@@ -1081,11 +1101,13 @@ kitj_rc kitj_answer_replays(kitj *j, unsigned *answered)
 	if (fs->list(fs->ctx, KITJ_INBOX, req_cb, &s) != KITJ_FS_OK) return KITJ_OK; /* no inbox: nothing to answer */
 	for (i = 0; i < s.c; i++) {
 		uint32_t m = s.n[i]; char rp[64], stale[64], res[64], tmp[72], num[12]; uint8_t raw[KITREQ_MAX_FILE]; uint32_t got = 0;
-		kitreq q; uint32_t req_crc = 0; lb l; char hx[9], body[320]; size_t bl;
+		kitreq q; uint32_t req_crc = 0; lb l; char hx[9], body[320]; size_t bl; int have_res;
 		if (!req_path(rp, sizeof rp, KITJ_INBOX, m, ".txt") || !req_path(stale, sizeof stale, KITJ_INBOX, m, ".stale")) continue;
 		u2s(m, num);
 		if (!cat(res, sizeof res, KITJ_ROOT "/res-", num, "-replayed.txt", NULL) || !cat(tmp, sizeof tmp, res, ".tmp", NULL, NULL)) continue;
-		if (!fexists(fs, res, NULL)) {
+		have_res = fexists(fs, res, NULL);
+		if (have_res < 0) return KITJ_IO;
+		if (!have_res) {
 			if (fs->read(fs->ctx, rp, 0, raw, sizeof raw, &got) == KITJ_FS_OK && kitreq_parse(raw, got, m, &q) == KITREQ_OK)
 				req_crc = q.request_crc;
 			l.n = 0; l.bad = 0;
@@ -1101,7 +1123,7 @@ kitj_rc kitj_answer_replays(kitj *j, unsigned *answered)
 			if (fs->write_new(fs->ctx, tmp, (const uint8_t *)body, (uint32_t)(bl + 13)) != KITJ_FS_OK) return KITJ_IO;
 			if (fs->rename(fs->ctx, tmp, res) != KITJ_FS_OK) return KITJ_IO;
 		}
-		if (fexists(fs, stale, NULL) && fs->remove(fs->ctx, stale) != KITJ_FS_OK) return KITJ_IO;
+		{ int se = fexists(fs, stale, NULL); if (se < 0 || (se && fs->remove(fs->ctx, stale) != KITJ_FS_OK)) return KITJ_IO; }
 		if (fs->rename(fs->ctx, rp, stale) != KITJ_FS_OK) return KITJ_IO;
 		if (answered) (*answered)++;
 	}

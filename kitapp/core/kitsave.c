@@ -395,10 +395,12 @@ static kitsave_rc check_copy(kitsave *s, const char *title, kitsave_kind kind, u
 	}
 	if (verify_files) {
 		for (i = 0; i < s->nent; i++) {
-			char fp[400], fh[65]; uint32_t fsz = 0;
+			char fp[400], fh[65]; uint32_t fsz = 0; int rr;
 			if (s->ent[i].is_dir) continue;
 			if (!cat(fp, sizeof fp, cd, "/files", s->ent[i].path, NULL)) return KS_SAVE_COPY_FOREIGN;
-			if (s->fs->stat(s->fs->ctx, fp, &is_dir, &fsz) != KITJ_FS_OK || is_dir || fsz != s->ent[i].size) return KS_SAVE_COPY_FOREIGN;
+			rr = s->fs->stat(s->fs->ctx, fp, &is_dir, &fsz);
+			if (rr != KITJ_FS_OK && rr != KITJ_FS_NOENT) return KS_IO; /* a card error says nothing about the file */
+			if (rr != KITJ_FS_OK || is_dir || fsz != s->ent[i].size) return KS_SAVE_COPY_FOREIGN;
 			if (!card_hash(s, fp, fh, &fsz) || strcmp(fh, s->ent[i].sha) != 0) return KS_SAVE_COPY_FOREIGN;
 		}
 	}

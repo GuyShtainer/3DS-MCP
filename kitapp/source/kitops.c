@@ -228,6 +228,8 @@ static int emit(kit_t *k, const outcome *o)
 		memset(&r, 0, sizeof r);
 		note_of(&f, "FAILED", "result_too_big", "the answer did not fit the result file");
 		emit_head(k, &r, &f);
+		/* K10-FIX6: a good ack's echo (the first thing the body holds) rides the short answer too, or the Mac keeps the ack queued */
+		if (k->rq.has_ack_unsure && strncmp(k->body.b, "acked=", 6) == 0) rnum(&r, "acked", k->rq.ack_unsure);
 		emit_tail(k, &r);
 	}
 	hex8(crc32_of((const uint8_t *)r.b, r.n), hx);
