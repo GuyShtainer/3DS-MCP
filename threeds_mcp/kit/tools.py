@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 KIT_CALL_BUDGET_S = 150.0  # the launch, the 60 s wait for the kit app to leave, the result and one renumbered resend
 SAVE_CALL_BUDGET_S = 300.0  # a save or extdata copy is slower, and an in or wipe takes a fresh copy first
 
-COMMON = frozenset({Reason.KIT_ABSENT, Reason.KIT_REFUSED, Reason.KIT_NO_RESULT, Reason.JOURNAL_UNSURE, Reason.CATCH_LIVE, Reason.BAD_ARGUMENT})
+COMMON = frozenset({Reason.KIT_ABSENT, Reason.KIT_REFUSED, Reason.KIT_NO_RESULT, Reason.JOURNAL_UNSURE, Reason.CATCH_LIVE, Reason.BAD_ARGUMENT,
+                    Reason.LINK_UNREACHABLE, Reason.LINK_NOT_PAIRED, Reason.LINK_INERT, Reason.LINK_BAD_KEY, Reason.LINK_UNSUPPORTED})
 SAVE_ONLY = frozenset({Reason.RESTORE_REFUSED, Reason.ARCHIVE_UNSURE, Reason.RESTORE_PARTIAL})
 
 

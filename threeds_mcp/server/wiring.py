@@ -90,7 +90,10 @@ from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFa
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
+from threeds_mcp.install.kit_guard import KIT_TITLE_ID, load_reviewed
+from threeds_mcp.kit.client import KitClient
 from threeds_mcp.kit.tools import build_kit_tools
+from threeds_mcp.kit.transport_link import LinkKitFiles
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
@@ -406,7 +409,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
-    wiring.specs.extend(build_kit_tools(None))  # K10-3a: kit_absent until K10-3b builds the client
+    wiring.specs.extend(build_kit_tools(_kit_client(client, manifests, runner, arming, effects)))  # K10: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -415,6 +418,27 @@ def build_wiring(
                                         calibrated_noise=binding.calibrated_noise))  # K13-BIND: the seams are bound
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunner, arming: Any, effects: EffectLedger) -> KitClient | None:
+    """K10: the real kit client, or None (every kit tool is then REFUSED ``kit_absent``) unless the kit manifest (title ``KIT_TITLE_ID``)
+    is registered and ``REVIEWED-HASHES.txt`` holds at least one reviewed hash."""
+    from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
+
+    if KIT_TITLE_ID is None or not load_reviewed():
+        return None
+    kit = next((m for m in (manifests.get(name) for name in manifests.names()) if m is not None and _same_title(m.title_id, KIT_TITLE_ID)), None)
+    if kit is None:
+        return None
+    return KitClient(ONE_CONSOLE_ID, state_dir(), LinkKitFiles(runner), processes=client.processes, arming=arming, manifest=kit,
+                     effects=effects, catch_live=lambda: catch_guard(client) is not None)
+
+
+def _same_title(text: str, wanted: int) -> bool:
+    try:
+        return int(text, 16) == wanted
+    except ValueError:
+        return False
 
 
 def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView, link_files: LinkFiles,
