@@ -341,14 +341,15 @@ class KitClient:
         self._check_status_archive_unsure(answer)
 
     def _check_status_archive_unsure(self, answer: KitResult) -> None:
-        """NIGHT DECISION m-c(2): an OK answer that says ``archive_unsure=<seq>`` with no fresh copy on record for that seq is UNKNOWN
-        ``archive_unsure`` (it latches like journal_unsure) until a copy is named or a human rules. The kit closes that line at its
-        first look, so the next status no longer shows it: only this latch remembers it. No ack is queued: the kit holds no open line."""
+        """NIGHT DECISION m-c(2): an OK answer that says ``archive_unsure=<seq>`` is UNKNOWN ``archive_unsure`` (it latches like
+        journal_unsure) until a human rules. The seq a status reports is the cut-off op's, never a fresh copy's, so no record of a copy
+        can show the line is settled: the latch is unconditional. The kit closes that line at its first look, so the next status no
+        longer shows it: only this latch remembers it. No ack is queued: the kit holds no open line. Flip: remove this method."""
         seq = _to_int(answer.fields.get("archive_unsure"))
-        if answer.result != "OK" or seq is None or any(c["seq"] == seq for c in self.copies()):
+        if answer.result != "OK" or seq is None:
             return
-        raise Unknown(Reason.ARCHIVE_UNSURE, f"a cut-off archive op (seq {seq}) is unsettled and no fresh copy of it is on record: the save may be "
-                                             "half restored; look at the title's save, then clear the latch.")
+        raise Unknown(Reason.ARCHIVE_UNSURE, f"a cut-off archive op (seq {seq}) is unsettled: the save or extdata may be half restored; "
+                                             "look at the title's save, then clear the latch.")
 
     @staticmethod
     def _map(answer: KitResult) -> None:
@@ -380,7 +381,7 @@ class KitClient:
     # ---- the ops ----------------------------------------------------------------------------------------------------------
     async def status(self, session: Any, *, undo_all: bool = False) -> KitReply:
         """``status`` (touches nothing), or with ``undo_all`` the op ``undo`` with ``seq=all``."""
-        answer, n = await self._call(session, "undo" if undo_all else "status", {"seq": "all"} if undo_all else {})
+        answer, n = await self._call(session, "undo" if undo_all else "status", {"seq": "all"} if undo_all else {}, on_answer=self._note_fresh_open_line)
         return self._reply(answer, n)
 
     async def locale(self, session: Any, title: str, region: str = "", language: str = "", clear: bool = False) -> KitReply:
@@ -389,7 +390,7 @@ class KitClient:
         if clear == bool(region or language) or bool(region) != bool(language) or not (clear or (_WORD.fullmatch(region) and _WORD.fullmatch(language))):
             raise Refused(Reason.BAD_ARGUMENT, "locale takes region and language (1 to 16 of a-z, 0-9, _), or clear=true alone")
         keys = {"title": title, **({"clear": "1"} if clear else {"region": region, "language": language})}
-        answer, n = await self._call(session, "locale", keys)
+        answer, n = await self._call(session, "locale", keys, on_answer=self._note_fresh_open_line)
         return self._reply(answer, n)
 
     async def save(self, session: Any, title: str, op: str, copy: int = 0, extdata: str | None = None) -> KitReply:
@@ -419,6 +420,12 @@ class KitClient:
             which = "a copy" if copy == 0 else f"copy {copy}"
             raise Refused(Reason.BAD_ARGUMENT, f"no record of {which} of this title's {kind} made by n3ds_kit_save; make one first (op=\"{'out' if kind == 'save' else 'ext_out'}\")")
         return row
+
+    def _note_fresh_open_line(self, answer: KitResult) -> None:
+        """``on_answer`` of the ops that carry no title of their own for a copy (status, undo, locale): an ``archive_unsure`` answer names
+        the open line's owner itself, so its fresh copy is recorded; any other answer records nothing (the request's title is not the owner)."""
+        if answer.reason == "archive_unsure":
+            self._note_fresh("", "", answer)
 
     def _note_fresh(self, title: str, kind: str, answer: KitResult) -> None:
         """Record the copy the kit took first (a ``fresh`` answer), whatever the result: the fix line names it for put-back."""

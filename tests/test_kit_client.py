@@ -563,13 +563,65 @@ async def test_a_status_ok_with_archive_unsure_and_no_copy_on_record_is_unknown(
     assert client.open_unsure() == [], "no ack is queued: the kit holds no open line for it"
 
 
-async def test_a_status_ok_with_archive_unsure_is_plain_when_a_copy_of_that_seq_is_on_record(tmp_path):
+async def test_a_status_ok_with_archive_unsure_latches_even_when_a_copy_of_that_seq_is_on_record(tmp_path):
+    """K10-FIX4 m-c(2): the status seq is the cut-off op's, never a fresh copy's, so a record with that number proves nothing."""
     client, _ = make(tmp_path, ok_script(archive_unsure="7", unsure="none", would_undo="none"))
-    client._record_copy(TITLE, "save", 7, SHA)
-    reply = await client.status(SESSION)
-    assert reply.fields["archive_unsure"] == "7"
+    client._record_copy(TITLE, "save", 7, SHA)  # noqa: SLF001
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE and "7" in caught.value.text
 
 
 async def test_a_status_ok_without_archive_unsure_is_plain(tmp_path):
     client, _ = make(tmp_path, ok_script(unsure="none", would_undo="none"))
     assert (await client.status(SESSION)).fields["unsure"] == "none"
+
+
+# ---- K10-FIX4: locale and status(undo_all) record the fresh copy an archive_unsure answer names; status declares the reason ----------
+def _cutoff_script(op_name: str):
+    def script(n, keys, kit):
+        if keys["op"] == op_name:
+            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "archive_unsure", fresh="9", fresh_manifest_sha=SHA2,
+                                                unsure="5", unsure_title=TITLE, unsure_kind="save")
+        return f"res-{n}.txt", result_bytes(n, keys["crc"])
+    return script
+
+
+async def test_a_locale_answer_of_archive_unsure_records_its_fresh_copy_under_the_open_lines_owner(tmp_path):
+    client, _ = make(tmp_path, _cutoff_script("locale"))
+    with pytest.raises(Unknown) as caught:
+        await client.locale(SESSION, OTHER, "eur", "fr")  # the request's title is not the owner
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 9, "manifest_sha": SHA2}]
+
+
+async def test_a_status_undo_all_answer_of_archive_unsure_records_its_fresh_copy(tmp_path):
+    client, _ = make(tmp_path, _cutoff_script("undo"))
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION, undo_all=True)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 9, "manifest_sha": SHA2}]
+
+
+async def test_an_answer_of_another_reason_on_locale_records_nothing(tmp_path):
+    def script(n, keys, kit):
+        return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "fs_error", fresh="9", fresh_manifest_sha=SHA2)
+
+    client, _ = make(tmp_path, script)
+    with pytest.raises(Failed):
+        await client.locale(SESSION, TITLE, "eur", "fr")
+    assert client.copies() == []
+
+
+def test_n3ds_kit_status_declares_archive_unsure_and_its_docstring_says_when_it_comes():
+    spec = specs(None)["n3ds_kit_status"]
+    assert Reason.ARCHIVE_UNSURE in spec.reasons
+    assert "archive_unsure" in spec.description
+    assert Reason.ARCHIVE_UNSURE in specs(None)["n3ds_kit_locale"].reasons
+
+
+def test_the_archive_unsure_fix_line_names_no_copy_the_answer_does_not_name():
+    from threeds_mcp.server.fixlines import FIX_LINES as FIXLINES  # noqa: PLC0415
+
+    text = FIXLINES[Reason.ARCHIVE_UNSURE][0]
+    assert "If the reply names a fresh copy" in text and "if it names none" in text and "named above" not in text
