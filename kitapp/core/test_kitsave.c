@@ -1093,8 +1093,8 @@ static void test_start_check_planted(void)
 		rc = begin_req(TAG);
 		CHECK(rc == KS_ARCHIVE_UNSURE, "an abegin with fields it cannot read is UNSURE");
 	}
-	/* N1c pattern: two unreadable open lines; the journal write that closes the SECOND fails. The first was already
-	 * settled UNSURE (and closed), so the answer must stay archive_unsure naming it, never a bare journal error. */
+	/* K10-FIX5 step 3: two unreadable open lines settle UNSURE one per answer: the first is closed and named, the second stays
+	 * open for the next check, which closes it and names it then (no seq is closed without being answered) */
 	world_with_copy(KS_KIND_SAVE);
 	{
 		char buf[20000]; char line[500]; char t[40];
@@ -1106,14 +1106,32 @@ static void test_start_check_planted(void)
 		snprintf(t, sizeof t, " crc=%08lx\n", (unsigned long)crc32_of((const uint8_t *)line, strlen(line)));
 		strcat(buf, line); strcat(buf, t);
 		put(&G, KITJ_JOURNAL, buf);
+		rc = begin_req(TAG);
+		CHECK(rc == KS_ARCHIVE_UNSURE && R.unsure_seq == 3, "step 3: the first answer names seq 3");
+		CHECK(count_in(jtext(), "aend 3 UNSURE crc=") == 1 && count_in(jtext(), "aend 4 ") == 0, "step 3: line 3 is closed UNSURE, line 4 stays open");
+		rc = begin_req(TAG);
+		CHECK(rc == KS_ARCHIVE_UNSURE && R.unsure_seq == 4, "step 3: the next check settles and names seq 4");
+		CHECK(count_in(jtext(), "aend 4 UNSURE crc=") == 1 && open_archive_lines() == 0, "step 3: line 4 is closed UNSURE and nothing stays open");
+		CHECK(begin_req(TAG) == KS_OK, "step 3: then the check is quiet");
+	}
+	/* N1c pattern: the journal write that closes the UNSURE line lands and then reports an error: the answer stays archive_unsure
+	 * naming that line, never a bare journal error */
+	world_with_copy(KS_KIND_SAVE);
+	{
+		char buf[20000]; char line[500]; char t[40];
+		strcpy(buf, jtext());
+		snprintf(line, sizeof line, "abegin 3 save_in " TITLE " save fresh=9 pre=manifest:xyz copy=1");
+		snprintf(t, sizeof t, " crc=%08lx\n", (unsigned long)crc32_of((const uint8_t *)line, strlen(line)));
+		strcat(buf, line); strcat(buf, t);
+		put(&G, KITJ_JOURNAL, buf);
 		CHECK(jstart() == KITJ_OK, "journal start for the failing-close case");
 		init_s(TAG);
 		memset(&R, 0, sizeof R);
-		G.ops = 0; G.kill_at = 2; G.kill_mode = 0;
+		G.ops = 0; G.kill_at = 1; G.kill_mode = 1;
 		rc = kitsave_start_check(&S, &R);
-		CHECK(rc == KS_ARCHIVE_UNSURE && R.unsure_seq == 3, "N1c: a failed close of a later line still answers archive_unsure naming the first");
+		CHECK(rc == KS_ARCHIVE_UNSURE && R.unsure_seq == 3, "N1c: a close that errors after landing still answers archive_unsure naming the line");
 		CHECK(R.jrc != KITJ_OK, "and the journal error is kept in jrc");
-		CHECK(count_in(jtext(), "aend 3 UNSURE crc=") == 1 && count_in(jtext(), "aend 4 ") == 0, "line 3 is closed UNSURE, line 4 stays open for the next check");
+		CHECK(count_in(jtext(), "aend 3 UNSURE crc=") == 1, "line 3 is closed UNSURE on the card");
 		revive();
 	}
 	/* seq_taken: the copy folder appears between the allocation and the mkdir */
@@ -1125,6 +1143,23 @@ static void test_start_check_planted(void)
 	CHECK(!has(&G, COPYDIR "1/manifest.txt"), "and nothing is written into it");
 }
 
+
+/* K10-FIX5 step 5: a KS_JOURNAL answer always carries the journal call's own error (the answer's detail), never "ok" */
+static void test_journal_error_has_a_detail(void)
+{
+	long k; int seen = 0, which;
+	for (which = 0; which < 2; which++) for (k = 1; k < 400; k++) {
+		kitsave_rc rc;
+		world_with_copy(KS_KIND_SAVE);
+		jstart(); init_s(TAG); memset(&R, 0, sizeof R);
+		revive(); G.rf_n = 0; G.rf_at = k;
+		rc = which == 0 ? kitsave_out(&S, TITLE, KS_KIND_SAVE, NULL, &R) : kitsave_in(&S, TITLE, KS_KIND_SAVE, 1, MSHA, NULL, &R);
+		if (G.rf_n < k) break;
+		if (rc == KS_JOURNAL) { seen++; CHECKF(R.jrc != KITJ_OK, "op %d read fault %ld: journal_error carries a real detail (jrc %s)", which, k, kitj_rc_word(R.jrc)); }
+	}
+	revive();
+	CHECKF(seen >= 2, "a failed seq allocation was seen in both ops (%d)", seen);
+}
 
 /* ------------------------------------------------------------------------------ K10-FIX5: the fault sweep
  * The class proof for "unsure, then an error" (four reviews in a row each found one more path). For every op the kit
@@ -1344,6 +1379,7 @@ static void judge(const char *what, const char *phase, int mode, long k, const u
 	for (i = 0; i < na; i++) if (!in_set(before, nb, after[i])) fresh[nf++] = after[i];
 	if (nf > 0) {
 		CHECKF(a->named && in_set(fresh, nf, a->seq), "%s [%s] %s call %ld: %u new unsure line(s) on the card (first seq %lu) but the answer names %s", what, phase, SW_MODES[mode], k, nf, (unsigned long)fresh[0], a->named ? "another seq" : "none");
+		if (!a->has_count) CHECKF(nf == 1, "%s [%s] %s call %ld: %u new unsure lines but the answer can name only one seq", what, phase, SW_MODES[mode], k, nf);
 		if (a->has_count) CHECKF(a->count >= nf, "%s [%s] %s call %ld: %u new unsure lines, the report counts %u", what, phase, SW_MODES[mode], k, nf, a->count);
 	}
 	g_sweep_cases++;
@@ -1396,6 +1432,7 @@ int main(void)
 	test_ext_in();
 	test_start_check_planted();
 	test_kill_sweeps();
+	test_journal_error_has_a_detail();
 	test_fault_sweep();
 	fake_clear(&G);
 	printf("test_kitsave: %d checks, %d failed\n", g_checks, g_failed);

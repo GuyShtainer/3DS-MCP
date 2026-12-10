@@ -507,7 +507,8 @@ static kitsave_rc copy_out(kitsave *s, const char *title, kitsave_kind kind, con
 	rc = collect_all(s, h, &res->fscode);
 	if (rc != KS_OK) { s->arch->close(s->arch->ctx, h); return rc == KS_ARCH_CALL ? KS_ARCHIVE_OPEN_FAILED : rc; }
 	op = kind == KS_KIND_EXT ? "ext_out" : "save_out";
-	if (kitj_alloc_seq(s->j, &seq) != KITJ_OK) { s->arch->close(s->arch->ctx, h); return KS_JOURNAL; }
+	res->jrc = kitj_alloc_seq(s->j, &seq);
+	if (res->jrc != KITJ_OK) { s->arch->close(s->arch->ctx, h); return KS_JOURNAL; }
 	res->jrc = kitj_archive_begin(s->j, seq, op, title, kind_str(kind), 0, NULL, 0);
 	if (res->jrc != KITJ_OK) { s->arch->close(s->arch->ctx, h); return KS_JOURNAL; }
 	res->seq = seq;
@@ -594,7 +595,8 @@ static kitsave_rc restore(kitsave *s, const char *title, kitsave_kind kind, int 
 	if (res->archive_none) { res->archive_none = 0; res->fscode = KITRULES_FS_NOT_FOUND_A; return KS_ARCHIVE_OPEN_FAILED; }
 	fresh = res->seq; memcpy(fresh_sha, res->manifest_sha, 65);
 
-	if (kitj_alloc_seq(s->j, &op_seq) != KITJ_OK) return KS_JOURNAL;
+	res->jrc = kitj_alloc_seq(s->j, &op_seq);
+	if (res->jrc != KITJ_OK) return KS_JOURNAL;
 	res->jrc = kitj_archive_begin(s->j, op_seq, op, title, kind_str(kind), fresh, fresh_sha, wipe ? 0 : copy);
 	if (res->jrc != KITJ_OK) return KS_JOURNAL;
 	res->op_seq = op_seq;
@@ -747,6 +749,9 @@ kitsave_rc kitsave_start_check(kitsave *s, kitsave_res *res)
 			res->rc = out == KS_ARCHIVE_UNSURE ? KS_ARCHIVE_UNSURE : KS_JOURNAL;
 			return res->rc;
 		}
+		/* K10-FIX5: one unsure line per answer. A second line is left open for the next check, which settles it and names
+		 * it then; closing it here would drop its seq (the answer names one) */
+		if (out == KS_ARCHIVE_UNSURE) break;
 	}
 	res->rc = out;
 	return out;
