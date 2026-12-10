@@ -417,7 +417,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
-    wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
+    wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -484,12 +484,13 @@ def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunn
 
 
 def _run_deps(kit: KitClient | None, console: Any, client: GdbClient, manifests: ManifestRegistry, arming: Any, effects: EffectLedger,
-              screens: Any) -> RunDeps | None:
+              screens: Any, link_hooks: Any) -> RunDeps | None:
     """K11: every seam of ``RunDeps`` set (None without the kit client: the run tools then answer ``kit_absent``).
 
     ``faulted`` is the safe default ``lambda t: False``: K19 (the fault state of a caught title) is not merged, and ``catch_live`` is
     tested first by the run tools, so a title stopped on a fault under this server's catch is already refused as ``catch_live``.
-    ``owned`` is closed (nothing is owned) until a synchronous owned list exists: a ``code.ips`` is then refused ``kit_refused``."""
+    ``owned`` is the console's own list through the link (``link_hooks.owned``, the call the launch tool makes): a title it does not
+    list, or a list that cannot be read, is not owned and a ``code.ips`` is then refused ``kit_refused``."""
     if kit is None:
         return None
     from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
@@ -508,7 +509,7 @@ def _run_deps(kit: KitClient | None, console: Any, client: GdbClient, manifests:
         got = await screens.shot(session, "top")
         return {"status": got.status, "paths": dict(got.paths)}
 
-    return RunDeps(manifests, arming, ONE_CONSOLE_ID, effects, vet=vet, owned=lambda title: False,
+    return RunDeps(manifests, arming, ONE_CONSOLE_ID, effects, vet=vet, owned=link_hooks.owned,
                    guard_of=lambda session: getattr(session.console, "guard", None), log=GrantLog(),
                    catch_live=lambda: catch_guard(client) is not None, faulted=lambda title: False, run_dir=run_dir,
                    kill=arming.kill, shot=shot)

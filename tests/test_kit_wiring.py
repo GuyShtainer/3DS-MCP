@@ -156,7 +156,7 @@ async def test_build_wiring_sets_every_run_deps_seam_on_the_real_kit_client(isol
     assert deps.arming is wiring.arming and deps.effects is wiring.effects and deps.console_id == wiring_module.ONE_CONSOLE_ID
     assert deps.kill == wiring.arming.kill  # type: ignore[union-attr]
     assert hasattr(deps.manifests, "get") and hasattr(deps.manifests, "names")
-    assert deps.faulted("0004000000ABCDEF") is False and deps.owned("0004000000ABCDEF") is False  # type: ignore[union-attr]
+    assert deps.faulted("0004000000ABCDEF") is False and deps.owned == wiring.arming.hooks.owned  # type: ignore[union-attr]  # the console's real list, not a closed lambda
     names = {s.name for s in wiring.specs}
     assert {"n3ds_plugin_run", "n3ds_mod_run"} <= names
 

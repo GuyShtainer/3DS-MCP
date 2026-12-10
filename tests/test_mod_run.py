@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from tests.kit_run_support import KIT, LISTED, OFFLINE, OWNED, SESSION, make
+from threeds_mcp.install import link_launch
+from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.kit.client import KitClient
 from threeds_mcp.kit.tools import RunDeps, build_kit_tools
 from threeds_mcp.run.effects import CODE_IPS, ROMFS_MOD
+from threeds_mcp.link import client as link
 from threeds_mcp.run.tags import Tag
 from threeds_mcp.server.results import Reason, Refused, ResultClass, Unknown
 
@@ -394,3 +398,55 @@ def test_the_plugin_and_mod_run_budgets_grow_with_the_bytes_and_stop_at_the_cap(
     huge.write_bytes(b"x" * (200 * kit_tools.UPLOAD_BYTES_PER_S))
     monkeypatch.setattr(kit_tools, "RUN_CALL_CAP_S", base + 50.0)
     assert mod.budget_for({"files": {"h": str(huge)}}).deadline_s == base + 50.0
+
+
+class _ListRunner:
+    """A runner whose one link call answers with ``got`` (the console's title list as the link settled it)."""
+
+    async def decide(self, tool, *, bit, link_only):
+        return SimpleNamespace(refusal=None, route="link")
+
+    async def run(self, session, tool, name, with_box, **kw):
+        with_box(SimpleNamespace(last_status=None), 5.0)
+
+
+def _real_owned(monkeypatch, got):
+    """The real ``link_hooks.owned`` over a fake link whose TITLE_LIST settles as ``got``."""
+    monkeypatch.setattr(link_launch, "LinkTitles", lambda lk: SimpleNamespace(list=lambda budget: got))
+    return build_link_hooks(_ListRunner()).owned
+
+
+def _listing(*entries):
+    return link.Settled(link.ResultKind.OK, "ok", "", "", b"", SimpleNamespace(find=lambda tid: next((e for e in entries if e.title_id == tid), None)))
+
+
+async def test_code_ips_passes_the_owned_check_on_the_consoles_real_list(tmp_path, local, monkeypatch):
+    owned = _real_owned(monkeypatch, _listing(SimpleNamespace(title_id=int(OWNED, 16), owned=True)))
+    r = make(tmp_path, owned=owned)
+    put_untouched_files(r)
+    await copied(r, OWNED)
+    result = await run(r, {"code.ips": local["ips"]}, app="own-app")
+    assert result.cls is ResultClass.OK and len(r.guard.asked) == 1
+
+
+async def test_code_ips_on_a_title_the_list_marks_not_owned_is_refused_before_any_kit_write(tmp_path, local, monkeypatch):
+    owned = _real_owned(monkeypatch, _listing(SimpleNamespace(title_id=int(OWNED, 16), owned=False)))
+    r = make(tmp_path, owned=owned)
+    await copied(r, OWNED)
+    writes = len(r.rig.puts)
+    with pytest.raises(Refused) as caught:
+        await run(r, {"code.ips": local["ips"]}, app="own-app")
+    assert caught.value.reason is Reason.KIT_REFUSED and len(r.rig.puts) == writes and r.rig.app.mod_writes == [] and r.guard.asked == []
+
+
+@pytest.mark.parametrize("got", [
+    link.Settled(link.ResultKind.FAILED, "io", "", "", b"", None),
+    link.Settled(link.ResultKind.UNKNOWN, "lost", "", "", b"", None),
+    _listing(),  # the title is absent from the list
+])
+async def test_a_title_list_failure_or_an_absent_title_counts_as_not_owned(tmp_path, local, monkeypatch, got):
+    r = make(tmp_path, owned=_real_owned(monkeypatch, got))
+    await copied(r, OWNED)
+    with pytest.raises(Refused) as caught:
+        await run(r, {"code.ips": local["ips"]}, app="own-app")
+    assert caught.value.reason is Reason.KIT_REFUSED and r.rig.app.mod_writes == [] and r.guard.asked == []

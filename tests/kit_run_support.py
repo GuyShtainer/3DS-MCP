@@ -90,7 +90,15 @@ class Rig:
     vetted: list[Path] = field(default_factory=list)
 
 
-def make(tmp_path: Path, *, hits: tuple[scan.Hit, ...] = (), untracked: str | None = None, guard_yes: bool = True, owned_check: bool = True, run_dir: Path | None = None) -> Rig:
+async def _owned_is_the_one(session: Any, title: str) -> bool:
+    return title == OWNED
+
+
+async def _owned_any(session: Any, title: str) -> bool:
+    return True
+
+
+def make(tmp_path: Path, *, hits: tuple[scan.Hit, ...] = (), untracked: str | None = None, guard_yes: bool = True, owned_check: bool = True, run_dir: Path | None = None, owned: Any = None) -> Rig:
     rig = KitAppRig()
     rig.app.allow(f"{LISTED}\n{OWNED}\n")
     rig.app.owned("0004000000abcd00 1 4096\nend = 1\n")
@@ -105,7 +113,7 @@ def make(tmp_path: Path, *, hits: tuple[scan.Hit, ...] = (), untracked: str | No
             raise scan.Untracked(untracked)
         return scan.Vetted(path.read_bytes(), None, hits)  # type: ignore[arg-type]
 
-    deps = RunDeps(Manifests(), arm, "n1", ledger, vet=vet, owned=(lambda t: t == OWNED) if owned_check else (lambda t: True),
+    deps = RunDeps(Manifests(), arm, "n1", ledger, vet=vet, owned=owned or (_owned_is_the_one if owned_check else _owned_any),
                    guard_of=lambda session: guard, log=log, catch_live=lambda: False, faulted=lambda t: False, run_dir=lambda: run_dir,
                    kill=arm.kill)
     tools = {s.name: s.fn for s in build_kit_tools(client, deps)}

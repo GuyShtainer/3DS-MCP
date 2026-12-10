@@ -61,7 +61,7 @@ class RunDeps:
     console_id: str
     effects: EffectLedger
     vet: Callable[[Path], scan.Vetted] | None  # R10.1 and R10.2: raises ``scan.Untracked``; None means no build record is reachable (REFUSED)
-    owned: Callable[[str], bool]  # is this 16-hex title one the developer owns (the owned list)? Required: no default decides for the wiring
+    owned: Callable[[Any, str], Awaitable[bool]]  # (session, 16-hex title): does the console's owned list hold it? Required: no default decides for the wiring
     guard_of: Callable[[Any], Any]  # the session's guard window (None from it: every yes is a no)
     log: scan.ApprovalLog  # the private grant log; a yes that cannot be logged is a no
     catch_live: Callable[[], bool]
@@ -245,7 +245,7 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
         patched = "code.ips" in paths
         d = front(session, manifest, CODE_IPS if patched else ROMFS_MOD)
         if patched:
-            if d.owned is not None and not d.owned(title):
+            if not await d.owned(session, title):
                 raise Refused(Reason.KIT_REFUSED, "code.ips is for a title you own; a listed title's code.ips is not built")
             d.effects.require_save_copy(d.console_id, title)
         data_of = await _read_all(paths)
