@@ -15,7 +15,7 @@ compares a row's ``fp`` with the one the PC reported on the last make (``states/
 job to the PC only: ``EMU_HOST=mac`` and an unset ``$MCP_EMU_BUILD`` are refused. There is no prune and no delete: states are kept
 forever (Guy 2026-12-08); a remake swaps only its own folder, and the tool never removes anything under ``states/``. A make fills a scratch
 folder first and touches ``states/`` only after the whole snapshot is checked. ``verify`` compares with the shot compare of
-``run/diff.py`` at the default noise (``--noise`` overrides; the calibrated value is the console's and is not read here).
+``run/diff.py`` at zero noise (``--noise`` overrides; the console's calibrated value is not read here).
 
 Exit codes: 0 ok, 1 a state failed or is not fresh or differs, 2 refused (nothing sent), 75 not run (busy). Run with the project's venv."""
 
@@ -27,6 +27,7 @@ import re
 import shutil
 import sys
 import tempfile
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -42,12 +43,13 @@ from threeds_mcp.recipes import emu_states as es  # noqa: E402
 from threeds_mcp.recipes.backend_emu import EmulatorUnavailable  # noqa: E402
 from threeds_mcp.recipes.emu_bind import EmuBuild, read_build  # noqa: E402
 from threeds_mcp.recipes.emu_tool import process_busy  # noqa: E402
-from threeds_mcp.run.diff import BLOCK_LEVELS, DEFAULT_SHOT_NOISE, NOISE_FACTOR, block_difference  # noqa: E402
+from threeds_mcp.run.diff import BLOCK_LEVELS, NOISE_FACTOR, block_difference  # noqa: E402
 from threeds_mcp.screens.image import ImageError, Pixels, decode_png  # noqa: E402
 from threeds_mcp.screens.video import heavy_lock  # noqa: E402
 from threeds_mcp.server.results import Refused  # noqa: E402
 
 PROJECT = Path(__file__).resolve().parents[1]
+VERIFY_NOISE = 0.0  # both first states verified at 0 px live (EMU-STATES-D), so verify now takes no noise by default (as-built review section 3)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_BUSY = 0, 1, 2, 75
 PC_FP_FILE = "pc-fp.txt"
 MADE_FORMAT = "%Y-%m-%d %H:%M"
@@ -293,7 +295,7 @@ def make_one(env: Env, build: EmuBuild, row: es.StateRow, root: Path) -> str:
         files, dirs = _checked_snapshot(doc, out)
         for shot in ("top.png", "bottom.png"):
             try:
-                decode_png((out / shot).read_bytes())
+                shot_pixels((out / shot).read_bytes())
             except (ImageError, OSError) as exc:
                 raise ToolError(f"{shot} is not a readable PNG ({type(exc).__name__})") from exc
         fp = str(res.get("fp") or "unknown")
@@ -380,6 +382,64 @@ def cmd_make(env: Env, args: argparse.Namespace) -> int:
     return _locked(env, body)
 
 
+def shot_pixels(data: bytes) -> Pixels:
+    """Pixels of a screen shot PNG. The PC emulator's shots are 8-bit RGB or RGBA with row filters 0-4 (``decode_png`` takes only
+    its own RGB, filter 0). Bounded like ``decode_png``: the geometry is checked first and inflation stops one byte past it."""
+    try:
+        return decode_png(data)
+    except ImageError:
+        pass
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ImageError("not a PNG")
+    pos, ihdr, idat = 8, None, []
+    while pos + 8 <= len(data):
+        length = int.from_bytes(data[pos : pos + 4], "big")
+        tag, body = data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]
+        if len(body) != length:
+            raise ImageError("truncated PNG chunk")
+        if tag == b"IHDR" and length == 13:
+            ihdr = (int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big"), body[8], body[9], body[10], body[11], body[12])
+        elif tag == b"IDAT":
+            idat.append(body)
+        pos += 12 + length
+    if ihdr is None or ihdr[2] != 8 or ihdr[3] not in (2, 6) or ihdr[4:] != (0, 0, 0):
+        raise ImageError("only 8-bit RGB or RGBA non-interlaced PNGs are supported")
+    width, height, bpp = ihdr[0], ihdr[1], 3 if ihdr[3] == 2 else 4
+    if not 1 <= width <= 400 or not 1 <= height <= 240:
+        raise ImageError("PNG geometry is outside the 3DS screens")
+    stride = width * bpp
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(b"".join(idat), height * (stride + 1) + 1)
+    except zlib.error as exc:
+        raise ImageError(f"bad PNG data: {exc}") from exc
+    if len(raw) != height * (stride + 1) or not inflater.eof:
+        raise ImageError("PNG data does not match its geometry")
+    prev = bytearray(stride)
+    out = bytearray()
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if kind == 1:
+                line[i] = (line[i] + a) & 255
+            elif kind == 2:
+                line[i] = (line[i] + b) & 255
+            elif kind == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif kind == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+            elif kind != 0:
+                raise ImageError("unsupported PNG row filter")
+        prev = line
+        out += b"".join(line[x * bpp : x * bpp + 3] for x in range(width)) if bpp == 4 else line
+    return Pixels(width, height, bytes(out))
+
+
 def _pixels_apart(a: Pixels, b: Pixels) -> int:
     """How many pixels differ in grey by more than ``BLOCK_LEVELS`` (the picture-difference's own level)."""
     grey = lambda p, i: (299 * p.rgb[i] + 587 * p.rgb[i + 1] + 114 * p.rgb[i + 2]) // 1000  # noqa: E731
@@ -389,7 +449,7 @@ def _pixels_apart(a: Pixels, b: Pixels) -> int:
 def compare_shots(saved: bytes, now: bytes, noise: float) -> tuple[bool, int]:
     """``(same, differing pixels)`` of two PNGs with the shot compare of ``run/diff.py``: same while the share of changed 4x4 blocks stays
     within ``noise * NOISE_FACTOR``. A size change is a difference."""
-    a, b = decode_png(saved), decode_png(now)
+    a, b = shot_pixels(saved), shot_pixels(now)
     if (a.width, a.height) != (b.width, b.height):
         return False, max(a.width * a.height, b.width * b.height)
     return block_difference(a, b) <= noise * NOISE_FACTOR, _pixels_apart(a, b)
@@ -401,7 +461,7 @@ def cmd_verify(env: Env, args: argparse.Namespace) -> int:
     host = _host(env)
     wrapper = _wrapper(env)
     (row,) = _pick_rows(env, rows, [args.name])
-    noise = DEFAULT_SHOT_NOISE if args.noise is None else args.noise
+    noise = VERIFY_NOISE if args.noise is None else args.noise
     label = f"{row.set}/{row.name}"
 
     def body() -> int:
@@ -410,7 +470,7 @@ def cmd_verify(env: Env, args: argparse.Namespace) -> int:
         jobs.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix="emu-verify-", dir=jobs))
         try:
-            chosen = es.pick(f"{row.set}/{row.name}", None, build, row.seed_flag, host or None, root, dest=scratch / "st", rows=rows)
+            chosen = es.pick(f"{row.set}/{row.name}", None, build, row.seed_flag, host or None, root, dest=scratch / "st", rows=rows, verify=True)
             if not chosen.from_state or chosen.state is None:
                 env.say(f"{label}: not verified ({chosen.why})")
                 return EXIT_FAIL
