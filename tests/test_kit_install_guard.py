@@ -134,10 +134,10 @@ def test_the_reason_has_one_refused_fix_line_and_the_tool_declares_it():
 
 # ---- the file and its line format ------------------------------------------------------------------------------------------------------
 def test_the_tracked_file_is_in_the_format_and_holds_only_the_reviewed_builds():
-    """K10-HASH2: the FIX2 + INBOX build (2e46060f) is the one reviewed line; a new line comes only with its own review's commit."""
+    """K10-HASH3: the FIX3 build (c176cd93) is the one reviewed line; a new line comes only with its own review's commit."""
     rows = parse_lines(HASHES_FILE.read_text(encoding="ascii"))
-    assert [r.review_file for r in rows] == ["KIT-K10-HASH2.md"], "a new line comes only with its own review's commit"
-    assert load_reviewed() == frozenset({"37cea36dbf032cbf7df6165a57bf2ce89ac898e19be2cadaa934748906213f8e"})
+    assert [r.review_file for r in rows] == ["KIT-K10-HASH3.md"], "a new line comes only with its own review's commit"
+    assert load_reviewed() == frozenset({"2a799ce20ac3bb22eb85d67c126205d642b81540e9a31634893ff1a0b600b515"})
 
 
 @pytest.mark.parametrize(
