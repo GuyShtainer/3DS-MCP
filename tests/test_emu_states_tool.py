@@ -17,6 +17,7 @@ from tests.test_emu_batch import PC_HOST
 from tests.test_emu_vs_hw import png
 from threeds_mcp.recipes import emu_states as es
 from threeds_mcp.recipes.emu_bind import app_sha
+from threeds_mcp.screens.image import Pixels, encode_png
 from threeds_mcp.screens.video import heavy_lock
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "emu_states.py"
@@ -487,3 +488,35 @@ def test_the_tool_runs_no_subprocess_of_its_own():
 
 def test_the_tool_exists_and_is_a_script():
     assert TOOL.read_text().startswith("#!/usr/bin/env python3")
+
+
+def _rgba_png(width: int, height: int, rows: list[bytes], filters: list[int]) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    raw = b"".join(bytes([f]) + r for f, r in zip(filters, rows, strict=True))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def test_shot_pixels_reads_the_emulators_filtered_rgba_png():  # EMU-STATES-D live: the PC's shots are RGBA with row filters
+    tool = load_tool()
+    # 2x2: row 0 filter 0 (raw), row 1 filter 2 (up): adds the row above byte-wise
+    row0 = bytes([10, 20, 30, 255, 40, 50, 60, 255])
+    delta = bytes([1, 1, 1, 0, 2, 2, 2, 0])
+    pix = tool.shot_pixels(_rgba_png(2, 2, [row0, delta], [0, 2]))
+    assert (pix.width, pix.height) == (2, 2)
+    assert pix.rgb == bytes([10, 20, 30, 40, 50, 60, 11, 21, 31, 42, 52, 62])
+    with pytest.raises(Exception):  # noqa: B017, PT011  # a truncated stream is still refused
+        tool.shot_pixels(_rgba_png(2, 2, [row0, delta], [0, 2])[:-30])
+
+
+def test_verify_takes_no_noise_by_default_and_sees_one_changed_block():  # both live states verified at 0 px, so the ruling tightens verify to 0
+    tool = load_tool()
+    assert tool.VERIFY_NOISE == 0.0
+    one_px = encode_png(Pixels(8, 8, bytes([10, 10, 10]) * 63 + bytes([250, 250, 250])))
+    same, px = tool.compare_shots(png(10), one_px, tool.VERIFY_NOISE)
+    assert (same, px) == (False, 1)
+    assert tool.compare_shots(png(10), png(10), tool.VERIFY_NOISE) == (True, 0)
