@@ -325,10 +325,16 @@ async def test_the_fresh_copy_of_a_refused_or_partial_restore_is_recorded_so_the
 
 
 # ---- ack_unsure, only after a human clear (S8) ---------------------------------------------------------------------------
+def _echoing(n, keys, kit):
+    """An OK answer as kitops.c run_op sends it: ``acked=<seq>`` rides every answer after a good ack."""
+    extra = {"acked": keys["ack_unsure"]} if "ack_unsure" in keys else {}
+    return f"res-{n}.txt", result_bytes(n, keys["crc"], **extra)
+
+
 def unsure_script(n, keys, kit):
     if "ack_unsure" in keys:
         kit.acked = keys["ack_unsure"]
-        return f"res-{n}.txt", result_bytes(n, keys["crc"])
+        return _echoing(n, keys, kit)
     return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "journal_unsure", detail="T changed", journal="5")
 
 
@@ -341,15 +347,53 @@ async def test_ack_unsure_waits_for_a_human_clear_and_is_sent_once(tmp_path):
     assert (await _status_keys(client, fake))["op"] == "status"
     assert "ack_unsure" not in parse_request(fake.writes[-1][1]), "the latch is still set: no ack"
     cleared["v"] = True
-    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"]))
+    fake.script = _echoing
     await client.status(SESSION)
     assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"
     await client.status(SESSION)
     assert "ack_unsure" not in parse_request(fake.writes[-1][1]), "once only"
 
 
+@pytest.mark.parametrize(("result", "reason"), [("REFUSED", "path_refused"), ("REFUSED", "bad_argument"), ("FAILED", "journal_damaged")])
+async def test_an_answer_before_the_ack_keeps_the_ack_queued_for_the_next_call(tmp_path, result, reason):
+    """K10-FIX5: a rule refusal, a bad request or a damaged journal is answered before the kit reaches the ack: no ``acked`` echo, so the ack stays."""
+    client, fake = make(tmp_path, unsure_script, latch_clear=lambda: True)
+    with pytest.raises(Unknown):
+        await client.locale(SESSION, TITLE, clear=True)
+    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"], result, reason))
+    with pytest.raises((Refused, Failed, Unknown)):
+        await client.locale(SESSION, TITLE, clear=True)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"
+    fake.script = ok_script()  # no echo: the kit answered before its ack
+    await client.status(SESSION)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5", "re-sent: the first answer never ran it"
+    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"], acked="5"))
+    await client.status(SESSION)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"
+    await client.status(SESSION)
+    assert "ack_unsure" not in parse_request(fake.writes[-1][1]), "the echo spent it"
+
+
+async def test_a_no_such_seq_without_the_echo_is_the_acks_own_error_and_drops_it(tmp_path):
+    client, fake = make(tmp_path, unsure_script, latch_clear=lambda: True)
+    with pytest.raises(Unknown):
+        await client.locale(SESSION, TITLE, clear=True)
+    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "no_such_seq"))
+    with pytest.raises((Refused, Failed, Unknown)):
+        await client.status(SESSION)
+    await _status_keys(client, fake)
+    assert "ack_unsure" not in parse_request(fake.writes[-1][1])
+
+
+async def test_fresh_zero_prints_no_fresh_copy_and_a_status_archive_check_is_shown(tmp_path):
+    client, fake = make(tmp_path, ok_script(fresh="0", archive_check="archive_io"))
+    reply = await client.status(SESSION)
+    assert "fresh copy" not in str(reply.text if hasattr(reply, "text") else reply)
+    assert reply.fields.get("archive_check") == "archive_io"
+
+
 async def _status_keys(client, fake):
-    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"]))
+    fake.script = _echoing
     await client.status(SESSION)
     return parse_request(fake.writes[-1][1])
 
@@ -358,7 +402,7 @@ async def test_an_open_unsure_survives_a_restart_and_status_lists_it(tmp_path):
     client, fake = make(tmp_path, unsure_script)
     with pytest.raises(Unknown):
         await client.locale(SESSION, TITLE, clear=True)
-    again, fake2 = make(tmp_path, ok_script(), latch_clear=lambda: True)
+    again, fake2 = make(tmp_path, _echoing, latch_clear=lambda: True)
     assert again.open_unsure() == [5]
     reply = await again.status(SESSION)
     assert parse_request(fake2.writes[0][1])["ack_unsure"] == "5" and reply.n == 2

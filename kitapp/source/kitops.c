@@ -562,6 +562,7 @@ static void op_status(kit_t *k, outcome *o, int damaged, const kitsave_res *chk,
 	csv_seqs(r, "unsure", st.unsure, st.n_unsure);
 	csv_seqs(r, "would_undo", st.would_undo, st.n_would);
 	if (chk_rc == KS_ARCHIVE_UNSURE) rnum(r, "archive_unsure", chk->unsure_seq);
+	else if (chk_rc != KS_OK) rkv(r, "archive_check", kitsave_rc_word(chk_rc)); /* K10-FIX5: a start check that failed is not silent */
 	tail_out(k, r);
 }
 
@@ -734,6 +735,7 @@ static void run_op(kit_t *k, outcome *o)
 		else jfail(k, o, rc);
 		return;
 	}
+	if (k->rq.has_ack_unsure) rnum(&k->body, "acked", k->rq.ack_unsure); /* K10-FIX5: the Mac drops its queued ack only on this echo */
 	if (undo_blocked(k)) { note_of(o, "REFUSED", "title_running", "a title of an entry that would be undone is running"); return; }
 	if (kitrules_op_undoes_at_start(k->rq.op)) {
 		memset(&rep, 0, sizeof rep);

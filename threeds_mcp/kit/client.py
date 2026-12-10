@@ -332,13 +332,22 @@ class KitClient:
         state["last_req"] = max(state["last_req"], n, answer.last_req or 0)
         seq = _to_int(answer.fields.get("journal"))
         unsure_again = answer.result == "FAILED" and answer.reason in ("journal_unsure", "journal_damaged")
-        if ack is not None and not (unsure_again and seq == ack):
+        if ack is not None and self._ack_ran(answer, ack) and not (unsure_again and seq == ack):
             state["unsure"] = [s for s in state["unsure"] if s != ack]
         if unsure_again and seq is not None and seq not in state["unsure"]:
             state["unsure"] = sorted([*state["unsure"], seq])
         self._put_state(state)
         self._map(answer)
         self._check_status_archive_unsure(answer)
+
+    @staticmethod
+    def _ack_ran(answer: KitResult, ack: int) -> bool:
+        """True when the kit ran the ack we sent: it echoes ``acked=<seq>`` once ``ack_unsure`` succeeded, or it answered ``no_such_seq`` for
+        a line that is not open (the ack's own error; every later ``no_such_seq`` carries the echo). A rule refusal, a bad request, a damaged
+        journal or a failed request line is answered BEFORE the kit reaches the ack: those keep it queued, so the next call sends it again."""
+        if _to_int(answer.fields.get("acked")) == ack:
+            return True
+        return answer.result == "FAILED" and answer.reason == "no_such_seq" and "acked" not in answer.fields
 
     def _check_status_archive_unsure(self, answer: KitResult) -> None:
         """NIGHT DECISION m-c(2): an OK answer that says ``archive_unsure=<seq>`` is UNKNOWN ``archive_unsure`` (it latches like
@@ -356,7 +365,7 @@ class KitClient:
         if answer.result == "OK":
             return
         detail = answer.fields.get("detail", "")
-        fresh = answer.fields.get("fresh")
+        fresh = _to_int(answer.fields.get("fresh"))  # the kit sends fresh=0 when the line had no fresh copy: that names nothing
         said = f"{answer.reason}: {detail}".rstrip(": ") + (f" (fresh copy seq {fresh})" if fresh else "")
         if answer.reason in SAVE_WORD_HINTS:
             # K10-1d's five words: an in-flight copy that stopped, never a rule the caller can retry past: FAILED whatever the kit's kind

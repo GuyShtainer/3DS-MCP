@@ -663,18 +663,20 @@ class FakeKitApp:
                 self._write_result(n, crc_line, "FAILED", k.j_word(arc).decode(), last_req(), {})  # kitops.c run_op
                 k.j_req_done(j, n)
                 return
+        pre: dict[str, Any] = {"acked": rq.ack_unsure} if rq.has_ack_unsure else {}  # kitops.c run_op: acked=<seq> rides every answer after a good ack
         if k.op_undoes_at_start(rq.op):
             rep = JReport()
             src = k.j_start(j, KITJ_START_UNDO if op == "undo" else KITJ_START_WRITE, run.encode(), C.byref(rep))
             if rep.unsure_new > 0:  # N1 and N1b: kitops.c run_op (after decide and the ack) asks unsure_answer before the rc test: an unsure counted, then an I/O error, still names the seq
-                self._write_result(n, crc_line, "FAILED", "journal_unsure", last_req(), {"journal": rep.first_unsure})
+                self._write_result(n, crc_line, "FAILED", "journal_unsure", last_req(), {**pre, "journal": rep.first_unsure})
                 k.j_req_done(j, n)
                 return
             if src != KITJ_OK:
-                self._write_result(n, crc_line, "FAILED", k.j_word(src).decode(), last_req(), {})
+                self._write_result(n, crc_line, "FAILED", k.j_word(src).decode(), last_req(), dict(pre))
                 k.j_req_done(j, n)
                 return
         result, reason, fields = self._act(j, rq, op, run, n)
+        fields = {**pre, **fields}
         self._write_result(n, crc_line, result, reason, last_req(), fields)
         k.j_req_done(j, n)
 
@@ -694,6 +696,8 @@ class FakeKitApp:
                                       "loader": int(self.loader_on), "game_patching": int(self.game_patching_on)}  # fmt: skip
             if chk == KS_ARCHIVE_UNSURE:  # op_status: an OK answer that names the cut-off op's seq
                 fields["archive_unsure"] = chk_res.unsure_seq
+            elif chk != KS_OK:  # op_status: a start-check error is not silent
+                fields["archive_check"] = k.s_word(chk).decode()
             return "OK", "", fields
         if chk != KS_OK:
             return self._save_fail(k, chk, chk_res, op)
@@ -797,7 +801,7 @@ class FakeKitApp:
             fields["detail"] = f"fs code {res.fscode:08x}"
         if word in ("restore_refused", "restore_partial", "archive_unsure") or (op in ("save_in", "ext_in", "save_wipe") and res.seq):
             fresh = res.unsure_fresh if word == "archive_unsure" else res.seq
-            if fresh:
+            if fresh or word == "archive_unsure":  # kitops.c sends fresh= for archive_unsure even when 0
                 fields["fresh"] = fresh
             if fresh and res.manifest_sha:  # kitops.c ks_outcome / run_op (m-a): the fresh copy's sha goes with all three words
                 fields["fresh_manifest_sha"] = res.manifest_sha.decode()

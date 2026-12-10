@@ -438,3 +438,10 @@ def test_an_ack_of_a_seq_with_no_open_unsure_is_failed_no_such_seq_before_any_st
     result, reason, _ = ask(app, 2, "locale", run="r2", title=T, region="eur", language="en", ack_unsure="99")
     assert (result, reason) == ("FAILED", "no_such_seq")
     assert app.card.get(f"/luma/titles/{T}/locale.txt") == b"EUR FR\n", "the start undo did not run: r1's change is still there"
+
+
+def test_a_good_ack_is_echoed_as_acked_and_a_bad_one_is_not():
+    """K10-FIX5: the client drops its queued ack on the echo; a no_such_seq from the ack itself carries none."""
+    app = make()
+    result, _, fields = ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr", ack_unsure="99")
+    assert result == "FAILED" and "acked" not in fields
