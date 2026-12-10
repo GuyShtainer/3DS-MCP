@@ -118,7 +118,7 @@ class KitsaveArch(C.Structure):
 
 class SaveRes(C.Structure):
     _fields_ = [("rc", C.c_int), ("seq", C.c_uint32), ("manifest_sha", C.c_char * 65), ("archive_none", C.c_int), ("fscode", C.c_uint32),
-                ("op_seq", C.c_uint32), ("unsure_seq", C.c_uint32), ("unsure_fresh", C.c_uint32), ("files", C.c_uint), ("jrc", C.c_int)]  # fmt: skip
+                ("op_seq", C.c_uint32), ("unsure_seq", C.c_uint32), ("unsure_fresh", C.c_uint32), ("unsure_title", C.c_char * 17), ("unsure_kind", C.c_char * 5), ("files", C.c_uint), ("jrc", C.c_int)]  # fmt: skip
 
 
 class JReport(C.Structure):
@@ -134,6 +134,8 @@ OPAQUE_J, OPAQUE_S = 2 * 1024 * 1024, 1024 * 1024
 KITJ_START_STATUS, KITJ_START_WRITE, KITJ_START_UNDO = 0, 1, 2
 KITJ_OK = 0
 KS_OK = 0
+KS_ARCHIVE_UNSURE = 7
+NO_TAG = "00000000"  # kitops.c TAG_PLACEHOLDER: the start check of a non-save op
 KITOP = ("none", "status", "save_out", "save_in", "save_wipe", "ext_out", "ext_in", "plugin_next", "locale", "mod_write", "undo", "hbldr_target")
 
 
@@ -645,19 +647,6 @@ class FakeKitApp:
             return
         run = rq.run.decode()
         op = KITOP[rq.op]
-        if k.op_undoes_at_start(rq.op):
-            rep = JReport()
-            src = k.j_start(j, KITJ_START_UNDO if op == "undo" else KITJ_START_WRITE, run.encode(), C.byref(rep))
-            if src == KITJ_OK and rep.unsure_new > 0:  # N1: kitops.c run_op answers FAILED journal_unsure with the first unsure seq
-                self._write_result(n, crc_line, "FAILED", "journal_unsure", last_req(), {"journal": rep.first_unsure})
-                k.j_req_done(j, n)
-                return
-        if rq.has_ack_unsure:
-            arc = k.j_ack_unsure(j, rq.ack_unsure)
-            if arc != KITJ_OK:
-                self._write_result(n, crc_line, "REFUSED", k.j_word(arc).decode(), last_req(), {})
-                k.j_req_done(j, n)
-                return
         scan = ModScan()
         if op == "mod_write":
             staged = self._staged(rq.from_.decode())
@@ -675,25 +664,60 @@ class FakeKitApp:
             self._write_result(n, crc_line, "REFUSED", verdict, last_req(), {"detail": bound} if bound else {})
             k.j_req_done(j, n)
             return
+        if rq.has_ack_unsure:
+            arc = k.j_ack_unsure(j, rq.ack_unsure)
+            if arc != KITJ_OK:
+                self._write_result(n, crc_line, "FAILED", k.j_word(arc).decode(), last_req(), {})  # kitops.c run_op
+                k.j_req_done(j, n)
+                return
+        pre: dict[str, Any] = {"acked": rq.ack_unsure} if rq.has_ack_unsure else {}  # kitops.c run_op: acked=<seq> rides every answer after a good ack
+        if k.op_undoes_at_start(rq.op):
+            rep = JReport()
+            src = k.j_start(j, KITJ_START_UNDO if op == "undo" else KITJ_START_WRITE, run.encode(), C.byref(rep))
+            if rep.unsure_new > 0:  # N1 and N1b: kitops.c run_op (after decide and the ack) asks unsure_answer before the rc test: an unsure counted, then an I/O error, still names the seq
+                self._write_result(n, crc_line, "FAILED", "journal_unsure", last_req(), {**pre, "journal": rep.first_unsure})
+                k.j_req_done(j, n)
+                return
+            if src != KITJ_OK:
+                self._write_result(n, crc_line, "FAILED", k.j_word(src).decode(), last_req(), dict(pre))
+                k.j_req_done(j, n)
+                return
         result, reason, fields = self._act(j, rq, op, run, n)
+        fields = {**pre, **fields}
         self._write_result(n, crc_line, result, reason, last_req(), fields)
         k.j_req_done(j, n)
 
     def _act(self, j: Any, rq: KitReq, op: str, run: str, n: int) -> tuple[str, str, dict[str, Any]]:
         k = core()
+        save_op = op in ("save_out", "ext_out", "save_in", "ext_in", "save_wipe")
+        s = C.create_string_buffer(OPAQUE_S)
+        if k.s_init(s, j, C.byref(self.card.fs), C.byref(self.archive.arch), (self.tag if save_op else NO_TAG).encode()) != KS_OK:
+            return "FAILED", "bad_argument", {}
+        chk_res = SaveRes()
+        chk = k.s_start_check(s, C.byref(chk_res))  # kitops.c run_op: the archive start check runs for every op, not only the save ops
         if op == "status":
             st = JStatus()
             k.j_status(j, run.encode(), C.byref(st))
-            return "OK", "", {"unsure": ",".join(str(s) for s in st.unsure[: st.n_unsure]) or "none",
-                              "would_undo": ",".join(str(s) for s in st.would_undo[: st.n_would]) or "none",
-                              "loader": "unknown" if self.loader_unknown else ("on" if self.loader_on else "off"),
-                              "game_patching": "on" if self.game_patching_on else "off"}  # fmt: skip  (kitops.c:545-546)
+            fields: dict[str, Any] = {"unsure": ",".join(str(s) for s in st.unsure[: st.n_unsure]) or "none",
+                                      "would_undo": ",".join(str(s) for s in st.would_undo[: st.n_would]) or "none",
+                                      "loader": "unknown" if self.loader_unknown else ("on" if self.loader_on else "off"),
+                                      "game_patching": "on" if self.game_patching_on else "off"}  # fmt: skip  (kitops.c:554-555)
+            if chk == KS_ARCHIVE_UNSURE:  # op_status: an OK answer that names the cut-off op's seq
+                fields["archive_unsure"] = chk_res.unsure_seq
+            elif chk != KS_OK:  # op_status: a start-check error is not silent
+                fields["archive_check"] = k.s_word(chk).decode()
+            return "OK", "", fields
+        if chk != KS_OK:
+            return self._save_fail(k, chk, chk_res, op)
         if op == "undo":
+            # kitops.c op_undo (N1c): the unsure count first, whatever rc says, then no_such_seq, then any other rc
             rep = JReport()
             rc = k.j_undo_all(j, C.byref(rep)) if rq.undo_all else k.j_undo_from(j, rq.seq, C.byref(rep))
+            if rep.unsure_new > 0:
+                return "FAILED", "journal_unsure", {"undone": rep.undone, "journal": rep.first_unsure}
             if rc != KITJ_OK:
                 return "FAILED", k.j_word(rc).decode(), {}
-            return "OK", "", {"undone": rep.undone, "unsure_new": rep.unsure_new}
+            return "OK", "", {"undone": rep.undone}
         if op == "locale":
             return self._locale(j, rq, run, n)
         if op == "plugin_next":
@@ -702,7 +726,7 @@ class FakeKitApp:
             self.plugin_paths.append(rq.path.decode())
             return "OK", "", {}
         if op in ("save_out", "ext_out", "save_in", "ext_in", "save_wipe"):
-            return self._save(j, rq, op)
+            return self._save(j, rq, op, s)
         if op == "mod_write":
             return self._mod(j, rq, run)
         return "REFUSED", "op_not_built", {"detail": f"the fake does not play {op}"}
@@ -761,16 +785,11 @@ class FakeKitApp:
             return ("FAILED", word, {"journal": seq.value})
         return "OK", "", {"journal": seq.value}
 
-    def _save(self, j: Any, rq: KitReq, op: str) -> tuple[str, str, dict[str, Any]]:
+    def _save(self, j: Any, rq: KitReq, op: str, s: Any) -> tuple[str, str, dict[str, Any]]:
+        """``s`` is the kitsave object ``_act`` already ran the start check on."""
         k = core()
-        s = C.create_string_buffer(OPAQUE_S)
         title = rq.title.decode()
-        if k.s_init(s, j, C.byref(self.card.fs), C.byref(self.archive.arch), self.tag.encode()) != KS_OK:
-            return "FAILED", "bad_argument", {}
         res = SaveRes()
-        chk = k.s_start_check(s, C.byref(res))
-        if chk != KS_OK:
-            return self._save_fail(k, chk, res, op)
         ext = rq.extdata.decode() if rq.has_extdata else None
         if op in ("save_out", "ext_out"):
             rc = k.s_out(s, title.encode(), 0 if op == "save_out" else 1, ext.encode() if ext else None, C.byref(res))
@@ -798,12 +817,16 @@ class FakeKitApp:
             fields["detail"] = f"fs code {res.fscode:08x}"
         if word in ("restore_refused", "restore_partial", "archive_unsure") or (op in ("save_in", "ext_in", "save_wipe") and res.seq):
             fresh = res.unsure_fresh if word == "archive_unsure" else res.seq
-            if fresh:
+            if fresh or word == "archive_unsure":  # kitops.c sends fresh= for archive_unsure even when 0
                 fields["fresh"] = fresh
             if fresh and res.manifest_sha:  # kitops.c ks_outcome / run_op (m-a): the fresh copy's sha goes with all three words
                 fields["fresh_manifest_sha"] = res.manifest_sha.decode()
         if word == "archive_unsure":
-            fields["journal"] = res.unsure_seq
+            fields["unsure"] = res.unsure_seq  # kitops.c: unsure=<the cut-off op's seq>, never journal=
+            if res.unsure_title:  # kitops.c run_op (m-c (1)): the open line's own title and kind
+                fields["unsure_title"] = res.unsure_title.decode()
+            if res.unsure_kind:
+                fields["unsure_kind"] = res.unsure_kind.decode()
         return ("REFUSED" if word in SAVE_REFUSED_WORDS else "FAILED"), word, fields
 
 

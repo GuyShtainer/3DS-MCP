@@ -376,3 +376,84 @@ def test_a_staged_folder_with_a_top_level_entry_other_than_romfs_or_code_ips_is_
     result, reason, _ = ask(app, 1, "mod_write", title=T, **{"from": MODS})
     assert (result, reason) == ("REFUSED", "path_not_allowed")
     assert app.card.get(f"{ROM}/a.bin") is None
+
+
+def test_an_undo_that_counted_an_unsure_and_then_hit_an_io_error_is_still_journal_unsure_with_the_seq():
+    """K10-FIX3 N1b: kitops.c run_op asks unsure_answer before the rc test; the old order answered FAILED with journal 0 here."""
+    app = FakeKitApp()
+    app.allow(f"{T}\n{OTHER}\n")
+    first, second = f"/luma/titles/{T}/locale.txt", f"/luma/titles/{OTHER}/locale.txt"
+    assert ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"  # seq 1
+    assert ask(app, 2, "locale", run="r1", title=OTHER, region="eur", language="fr")[0] == "OK"  # seq 2, undone first
+    app.card.put(second, "EUR HAND\n")  # seq 2 cannot be proved ours: unsure
+    app.card.on_call = lambda name, path: -3 if name == "remove" and path == first else None  # then seq 1's undo hits an I/O error
+    result, reason, fields = ask(app, 3, "locale", run="r2", title=T, region="eur", language="en")
+    assert (result, reason, fields["journal"]) == ("FAILED", "journal_unsure", "2")
+
+
+# ---- K10-FIX4: the fake plays the C's order and words (N1c, the start check for every op, ack before undo, unsure=) ----------------
+def plant_cutoff(app: FakeKitApp) -> str:
+    """Two copies of T's save, then an open save_in line (seq 9, fresh=2) with the archive neither old nor new; returns copy 2's sha."""
+    out(app, 1)
+    sha = ask(app, 2, "save_out", title=T)[2]["manifest_sha"]
+    line = f"abegin 9 save_in {T} save fresh=2 pre=manifest:{sha} copy=1"
+    app.card.put(f"{STATE}/journal.txt", app.card.get(f"{STATE}/journal.txt") + f"{line} crc={crc_hex(line.encode())}\n".encode())
+    app.archive.save = {"/slot0.sav": b"HALF-WRITTEN"}
+    return sha
+
+
+def test_an_undo_that_counted_an_unsure_and_then_hit_an_io_error_answers_failed_journal_unsure_with_the_seq():
+    """N1c: kitops.c op_undo asks the unsure count before the rc; the old order answered FAILED <io> with journal 0."""
+    app = FakeKitApp()
+    app.allow(f"{T}\n{OTHER}\n")
+    first, second = f"/luma/titles/{T}/locale.txt", f"/luma/titles/{OTHER}/locale.txt"
+    assert ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"
+    assert ask(app, 2, "locale", run="r1", title=OTHER, region="eur", language="fr")[0] == "OK"
+    app.card.put(second, "EUR HAND\n")
+    app.card.on_call = lambda name, path: -3 if name == "remove" and path == first else None
+    result, reason, fields = ask(app, 3, "undo", run="r1", seq="all")
+    assert (result, reason, fields["journal"]) == ("FAILED", "journal_unsure", "2")
+
+
+def test_an_undo_that_ends_unsure_answers_failed_journal_unsure_not_ok():
+    """The C op_undo: FAILED journal_unsure with the seq and the undone count; the old fake answered OK with unsure_new=1."""
+    app = FakeKitApp()
+    app.allow(f"{T}\n")
+    assert ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"
+    app.card.put(f"/luma/titles/{T}/locale.txt", "EUR HAND\n")
+    result, reason, fields = ask(app, 2, "undo", run="r1", seq="all")
+    assert (result, reason, fields["journal"], fields["undone"]) == ("FAILED", "journal_unsure", "1", "0")
+    assert "unsure_new" not in fields
+
+
+def test_the_start_check_runs_for_every_op_a_locale_after_a_cut_off_restore_answers_archive_unsure_with_unsure_not_journal():
+    app = make()
+    plant_cutoff(app)
+    result, reason, fields = ask(app, 3, "locale", title=T, region="eur", language="fr")
+    assert (result, reason) == ("FAILED", "archive_unsure")
+    assert fields["unsure"] == "9" and fields["fresh"] == "2" and "journal" not in fields
+    assert fields["unsure_title"] == T and fields["unsure_kind"] == "save"
+
+
+def test_a_status_after_a_cut_off_restore_is_ok_and_names_the_cut_off_seq_once():
+    app = make()
+    plant_cutoff(app)
+    result, reason, fields = ask(app, 3, "status")
+    assert (result, reason, fields["archive_unsure"]) == ("OK", "", "9")
+    assert "archive_unsure" not in ask(app, 4, "status")[2], "the first look closed the line"
+
+
+def test_an_ack_of_a_seq_with_no_open_unsure_is_failed_no_such_seq_before_any_start_undo():
+    """kitops.c run_op: the ack comes first and answers FAILED no_such_seq; the old fake undid the open entries first and said REFUSED."""
+    app = make()
+    assert ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"
+    result, reason, _ = ask(app, 2, "locale", run="r2", title=T, region="eur", language="en", ack_unsure="99")
+    assert (result, reason) == ("FAILED", "no_such_seq")
+    assert app.card.get(f"/luma/titles/{T}/locale.txt") == b"EUR FR\n", "the start undo did not run: r1's change is still there"
+
+
+def test_a_good_ack_is_echoed_as_acked_and_a_bad_one_is_not():
+    """K10-FIX5: the client drops its queued ack on the echo; a no_such_seq from the ack itself carries none."""
+    app = make()
+    result, _, fields = ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr", ack_unsure="99")
+    assert result == "FAILED" and "acked" not in fields

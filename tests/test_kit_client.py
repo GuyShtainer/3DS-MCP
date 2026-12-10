@@ -311,7 +311,8 @@ async def test_the_fresh_copy_of_a_refused_or_partial_restore_is_recorded_so_the
     """K10-FIX M3: the kit's fresh copy is kept before the answer raises; n3ds_kit_save(op=in, copy=<fresh>) then goes out."""
     def script(n, keys, kit):
         if keys["op"] == "save_wipe":
-            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", reason, detail="why", journal="5", fresh="9", fresh_manifest_sha=SHA2)
+            owner = {"unsure_title": TITLE, "unsure_kind": "save"} if reason == "archive_unsure" else {}  # K10-FIX3 m-c (1): the kit names the open line's owner
+            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", reason, detail="why", journal="5", fresh="9", fresh_manifest_sha=SHA2, **owner)
         return f"res-{n}.txt", result_bytes(n, keys["crc"])
 
     client, fake = make(tmp_path, script)
@@ -324,10 +325,16 @@ async def test_the_fresh_copy_of_a_refused_or_partial_restore_is_recorded_so_the
 
 
 # ---- ack_unsure, only after a human clear (S8) ---------------------------------------------------------------------------
+def _echoing(n, keys, kit):
+    """An OK answer as kitops.c run_op sends it: ``acked=<seq>`` rides every answer after a good ack."""
+    extra = {"acked": keys["ack_unsure"]} if "ack_unsure" in keys else {}
+    return f"res-{n}.txt", result_bytes(n, keys["crc"], **extra)
+
+
 def unsure_script(n, keys, kit):
     if "ack_unsure" in keys:
         kit.acked = keys["ack_unsure"]
-        return f"res-{n}.txt", result_bytes(n, keys["crc"])
+        return _echoing(n, keys, kit)
     return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "journal_unsure", detail="T changed", journal="5")
 
 
@@ -340,15 +347,53 @@ async def test_ack_unsure_waits_for_a_human_clear_and_is_sent_once(tmp_path):
     assert (await _status_keys(client, fake))["op"] == "status"
     assert "ack_unsure" not in parse_request(fake.writes[-1][1]), "the latch is still set: no ack"
     cleared["v"] = True
-    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"]))
+    fake.script = _echoing
     await client.status(SESSION)
     assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"
     await client.status(SESSION)
     assert "ack_unsure" not in parse_request(fake.writes[-1][1]), "once only"
 
 
+@pytest.mark.parametrize(("result", "reason"), [("REFUSED", "path_refused"), ("REFUSED", "bad_argument"), ("FAILED", "journal_damaged")])
+async def test_an_answer_before_the_ack_keeps_the_ack_queued_for_the_next_call(tmp_path, result, reason):
+    """K10-FIX5: a rule refusal, a bad request or a damaged journal is answered before the kit reaches the ack: no ``acked`` echo, so the ack stays."""
+    client, fake = make(tmp_path, unsure_script, latch_clear=lambda: True)
+    with pytest.raises(Unknown):
+        await client.locale(SESSION, TITLE, clear=True)
+    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"], result, reason))
+    with pytest.raises((Refused, Failed, Unknown)):
+        await client.locale(SESSION, TITLE, clear=True)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"
+    fake.script = ok_script()  # no echo: the kit answered before its ack
+    await client.status(SESSION)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5", "re-sent: the first answer never ran it"
+    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"], acked="5"))
+    await client.status(SESSION)
+    assert parse_request(fake.writes[-1][1])["ack_unsure"] == "5"
+    await client.status(SESSION)
+    assert "ack_unsure" not in parse_request(fake.writes[-1][1]), "the echo spent it"
+
+
+async def test_a_no_such_seq_without_the_echo_is_the_acks_own_error_and_drops_it(tmp_path):
+    client, fake = make(tmp_path, unsure_script, latch_clear=lambda: True)
+    with pytest.raises(Unknown):
+        await client.locale(SESSION, TITLE, clear=True)
+    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "no_such_seq"))
+    with pytest.raises((Refused, Failed, Unknown)):
+        await client.status(SESSION)
+    await _status_keys(client, fake)
+    assert "ack_unsure" not in parse_request(fake.writes[-1][1])
+
+
+async def test_fresh_zero_prints_no_fresh_copy_and_a_status_archive_check_is_shown(tmp_path):
+    client, fake = make(tmp_path, ok_script(fresh="0", archive_check="archive_io"))
+    reply = await client.status(SESSION)
+    assert "fresh copy" not in str(reply.text if hasattr(reply, "text") else reply)
+    assert reply.fields.get("archive_check") == "archive_io"
+
+
 async def _status_keys(client, fake):
-    fake.script = lambda n, keys, kit: (f"res-{n}.txt", result_bytes(n, keys["crc"]))
+    fake.script = _echoing
     await client.status(SESSION)
     return parse_request(fake.writes[-1][1])
 
@@ -357,7 +402,7 @@ async def test_an_open_unsure_survives_a_restart_and_status_lists_it(tmp_path):
     client, fake = make(tmp_path, unsure_script)
     with pytest.raises(Unknown):
         await client.locale(SESSION, TITLE, clear=True)
-    again, fake2 = make(tmp_path, ok_script(), latch_clear=lambda: True)
+    again, fake2 = make(tmp_path, _echoing, latch_clear=lambda: True)
     assert again.open_unsure() == [5]
     reply = await again.status(SESSION)
     assert parse_request(fake2.writes[0][1])["ack_unsure"] == "5" and reply.n == 2
@@ -551,3 +596,76 @@ def test_parse_result_checks_framing_and_crc():
     assert parsed is not None and parsed.n == 3 and parsed.result == "OK" and parsed.req_crc == "12345678" and parsed.fields["seq"] == "4"
     assert parse_result(good[:-1]) is None and parse_result(b"") is None and parse_result(good + good) is None
     assert parse_result(good.replace(b"id=3", b"id=4")) is None
+
+
+# ---- K10-FIX3 NIGHT DECISION m-c(2): a status that is OK but reports an archive_unsure seq with no copy on record -------------------
+async def test_a_status_ok_with_archive_unsure_and_no_copy_on_record_is_unknown(tmp_path):
+    client, _ = make(tmp_path, ok_script(archive_unsure="7", unsure="none", would_undo="none"))
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE and "7" in caught.value.text
+    assert client.open_unsure() == [], "no ack is queued: the kit holds no open line for it"
+
+
+async def test_a_status_ok_with_archive_unsure_latches_even_when_a_copy_of_that_seq_is_on_record(tmp_path):
+    """K10-FIX4 m-c(2): the status seq is the cut-off op's, never a fresh copy's, so a record with that number proves nothing."""
+    client, _ = make(tmp_path, ok_script(archive_unsure="7", unsure="none", would_undo="none"))
+    client._record_copy(TITLE, "save", 7, SHA)  # noqa: SLF001
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE and "7" in caught.value.text
+
+
+async def test_a_status_ok_without_archive_unsure_is_plain(tmp_path):
+    client, _ = make(tmp_path, ok_script(unsure="none", would_undo="none"))
+    assert (await client.status(SESSION)).fields["unsure"] == "none"
+
+
+# ---- K10-FIX4: locale and status(undo_all) record the fresh copy an archive_unsure answer names; status declares the reason ----------
+def _cutoff_script(op_name: str):
+    def script(n, keys, kit):
+        if keys["op"] == op_name:
+            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "archive_unsure", fresh="9", fresh_manifest_sha=SHA2,
+                                                unsure="5", unsure_title=TITLE, unsure_kind="save")
+        return f"res-{n}.txt", result_bytes(n, keys["crc"])
+    return script
+
+
+async def test_a_locale_answer_of_archive_unsure_records_its_fresh_copy_under_the_open_lines_owner(tmp_path):
+    client, _ = make(tmp_path, _cutoff_script("locale"))
+    with pytest.raises(Unknown) as caught:
+        await client.locale(SESSION, OTHER, "eur", "fr")  # the request's title is not the owner
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 9, "manifest_sha": SHA2}]
+
+
+async def test_a_status_undo_all_answer_of_archive_unsure_records_its_fresh_copy(tmp_path):
+    client, _ = make(tmp_path, _cutoff_script("undo"))
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION, undo_all=True)
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 9, "manifest_sha": SHA2}]
+
+
+async def test_an_answer_of_another_reason_on_locale_records_nothing(tmp_path):
+    def script(n, keys, kit):
+        return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", "fs_error", fresh="9", fresh_manifest_sha=SHA2)
+
+    client, _ = make(tmp_path, script)
+    with pytest.raises(Failed):
+        await client.locale(SESSION, TITLE, "eur", "fr")
+    assert client.copies() == []
+
+
+def test_n3ds_kit_status_declares_archive_unsure_and_its_docstring_says_when_it_comes():
+    spec = specs(None)["n3ds_kit_status"]
+    assert Reason.ARCHIVE_UNSURE in spec.reasons
+    assert "archive_unsure" in spec.description
+    assert Reason.ARCHIVE_UNSURE in specs(None)["n3ds_kit_locale"].reasons
+
+
+def test_the_archive_unsure_fix_line_names_no_copy_the_answer_does_not_name():
+    from threeds_mcp.server.fixlines import FIX_LINES as FIXLINES  # noqa: PLC0415
+
+    text = FIXLINES[Reason.ARCHIVE_UNSURE][0]
+    assert "If the reply names a fresh copy" in text and "if it names none" in text and "named above" not in text

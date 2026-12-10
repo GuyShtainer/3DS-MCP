@@ -355,19 +355,40 @@ class KitClient:
         state["last_req"] = max(state["last_req"], n, answer.last_req or 0)
         seq = _to_int(answer.fields.get("journal"))
         unsure_again = answer.result == "FAILED" and answer.reason in ("journal_unsure", "journal_damaged")
-        if ack is not None and not (unsure_again and seq == ack):
+        if ack is not None and self._ack_ran(answer, ack) and not (unsure_again and seq == ack):
             state["unsure"] = [s for s in state["unsure"] if s != ack]
         if unsure_again and seq is not None and seq not in state["unsure"]:
             state["unsure"] = sorted([*state["unsure"], seq])
         self._put_state(state)
         self._map(answer)
+        self._check_status_archive_unsure(answer)
+
+    @staticmethod
+    def _ack_ran(answer: KitResult, ack: int) -> bool:
+        """True when the kit ran the ack we sent: it echoes ``acked=<seq>`` once ``ack_unsure`` succeeded, or it answered ``no_such_seq`` for
+        a line that is not open (the ack's own error; every later ``no_such_seq`` carries the echo). A rule refusal, a bad request, a damaged
+        journal or a failed request line is answered BEFORE the kit reaches the ack: those keep it queued, so the next call sends it again."""
+        if _to_int(answer.fields.get("acked")) == ack:
+            return True
+        return answer.result == "FAILED" and answer.reason == "no_such_seq" and "acked" not in answer.fields
+
+    def _check_status_archive_unsure(self, answer: KitResult) -> None:
+        """NIGHT DECISION m-c(2): an OK answer that says ``archive_unsure=<seq>`` is UNKNOWN ``archive_unsure`` (it latches like
+        journal_unsure) until a human rules. The seq a status reports is the cut-off op's, never a fresh copy's, so no record of a copy
+        can show the line is settled: the latch is unconditional. The kit closes that line at its first look, so the next status no
+        longer shows it: only this latch remembers it. No ack is queued: the kit holds no open line. Flip: remove this method."""
+        seq = _to_int(answer.fields.get("archive_unsure"))
+        if answer.result != "OK" or seq is None:
+            return
+        raise Unknown(Reason.ARCHIVE_UNSURE, f"a cut-off archive op (seq {seq}) is unsettled: the save or extdata may be half restored; "
+                                             "look at the title's save, then clear the latch.")
 
     @staticmethod
     def _map(answer: KitResult) -> None:
         if answer.result == "OK":
             return
         detail = answer.fields.get("detail", "")
-        fresh = answer.fields.get("fresh")
+        fresh = _to_int(answer.fields.get("fresh"))  # the kit sends fresh=0 when the line had no fresh copy: that names nothing
         said = f"{answer.reason}: {detail}".rstrip(": ") + (f" (fresh copy seq {fresh})" if fresh else "")
         if answer.reason in SAVE_WORD_HINTS:
             # K10-1d's five words: an in-flight copy that stopped, never a rule the caller can retry past: FAILED whatever the kit's kind
@@ -394,7 +415,7 @@ class KitClient:
     # ---- the ops ----------------------------------------------------------------------------------------------------------
     async def status(self, session: Any, *, undo_all: bool = False) -> KitReply:
         """``status`` (touches nothing), or with ``undo_all`` the op ``undo`` with ``seq=all``."""
-        answer, n = await self._call(session, "undo" if undo_all else "status", {"seq": "all"} if undo_all else {})
+        answer, n = await self._call(session, "undo" if undo_all else "status", {"seq": "all"} if undo_all else {}, on_answer=self._note_fresh_open_line)
         return self._reply(answer, n)
 
     async def locale(self, session: Any, title: str, region: str = "", language: str = "", clear: bool = False) -> KitReply:
@@ -403,7 +424,7 @@ class KitClient:
         if clear == bool(region or language) or bool(region) != bool(language) or not (clear or (_WORD.fullmatch(region) and _WORD.fullmatch(language))):
             raise Refused(Reason.BAD_ARGUMENT, "locale takes region and language (1 to 16 of a-z, 0-9, _), or clear=true alone")
         keys = {"title": title, **({"clear": "1"} if clear else {"region": region, "language": language})}
-        answer, n = await self._call(session, "locale", keys)
+        answer, n = await self._call(session, "locale", keys, on_answer=self._note_fresh_open_line)
         return self._reply(answer, n)
 
     async def hbldr_target(self, session: Any, path: str, argv: str = "") -> KitReply:
@@ -484,18 +505,37 @@ class KitClient:
             raise Refused(Reason.BAD_ARGUMENT, f"no record of {which} of this title's {kind} made by n3ds_kit_save; make one first (op=\"{'out' if kind == 'save' else 'ext_out'}\")")
         return row
 
+    def _note_fresh_open_line(self, answer: KitResult) -> None:
+        """``on_answer`` of the ops that carry no title of their own for a copy (status, undo, locale): an ``archive_unsure`` answer names
+        the open line's owner itself, so its fresh copy is recorded; any other answer records nothing (the request's title is not the owner)."""
+        if answer.reason == "archive_unsure":
+            self._note_fresh("", "", answer)
+
     def _note_fresh(self, title: str, kind: str, answer: KitResult) -> None:
         """Record the copy the kit took first (a ``fresh`` answer), whatever the result: the fix line names it for put-back."""
         fresh, fresh_sha = _to_int(answer.fields.get("fresh")), answer.fields.get("fresh_manifest_sha", "").lower()
-        if fresh is not None and _HEX64.fullmatch(fresh_sha):
-            self._record_copy(title, kind, fresh, fresh_sha)
+        owner = self._fresh_owner(title, kind, answer)
+        if fresh is not None and _HEX64.fullmatch(fresh_sha) and owner is not None:
+            self._record_copy(owner[0], owner[1], fresh, fresh_sha)
+
+    @staticmethod
+    def _fresh_owner(title: str, kind: str, answer: KitResult) -> tuple[str, str] | None:
+        """Whose copy a ``fresh`` answer names. An ``archive_unsure`` answer is about the open line's title and kind (m-c (1)), not the
+        request's: the kit sends them; with none, or a bad one, nothing is recorded (a copy under the wrong title would be put back wrongly)."""
+        if answer.reason != "archive_unsure":
+            return title, kind
+        owner_title, owner_kind = answer.fields.get("unsure_title", ""), answer.fields.get("unsure_kind", "")
+        if _TITLE.fullmatch(owner_title) and owner_kind in ("save", "ext"):
+            return owner_title.upper(), owner_kind
+        return None
 
     def _note_copies(self, title: str, kind: str, op: str, answer: KitResult) -> None:
         """Keep the record of each copy the answer names and tell R15 (N9). Only ``out`` and ``ext_out`` count for R15."""
         fields = answer.fields
         fresh, fresh_sha = _to_int(fields.get("fresh")), fields.get("fresh_manifest_sha", "").lower()
-        if fresh is not None and _HEX64.fullmatch(fresh_sha):
-            self._record_copy(title, kind, fresh, fresh_sha)  # the copy taken first by in or wipe: it can be put back
+        owner = self._fresh_owner(title, kind, answer)
+        if fresh is not None and _HEX64.fullmatch(fresh_sha) and owner is not None:
+            self._record_copy(owner[0], owner[1], fresh, fresh_sha)  # the copy taken first by in or wipe: it can be put back
         if op not in ("out", "ext_out"):
             return
         seq, sha = _to_int(fields.get("seq")), fields.get("manifest_sha", "").lower()

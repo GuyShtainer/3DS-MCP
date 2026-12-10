@@ -546,6 +546,27 @@ static void test_two_basenames_killed(void)
 	CHECK(k > 5, "the two-basename run covered its kill points");
 }
 
+/* N1b (K10-FIX3): an undo pass that counted an unsure and then hit an I/O error returns the error AND keeps the unsure in the report,
+ * so kitops.c run_op answers journal_unsure with that seq (the Mac latches) and never a plain FAILED with journal 0. */
+static void test_start_keeps_unsure_when_a_later_undo_fails(void)
+{
+	long k; int both = 0;
+	for (k = 1; k < 80; k++) {
+		kitj_report rep; kitj_rc rc;
+		setup(); put(&G, TF, "OLD-A"); put(&G, TF2, "OLD-B");
+		if (wr("r1", "locale", TF, SRC) != KITJ_OK || wr("r1", "locale", TF2, SRC2) != KITJ_OK) { CHECK(0, "two writes"); return; }
+		put(&G, TF2, "HAND-EDIT"); /* seq 2 (newest, undone first) ends unsure; seq 1 is then undone, and that is the call killed */
+		G.ops = 0; G.kill_at = k; G.kill_mode = 0;
+		rc = start(KITJ_START_WRITE, "r2", &rep);
+		if (!G.dead) { CHECK(rc == KITJ_OK && rep.unsure_new == 1 && rep.first_unsure == 2, "no kill: the unsure is counted"); break; }
+		if (rc != KITJ_OK && rep.unsure_new > 0) {
+			CHECKF(rep.first_unsure == 2 && rep.unsure_new == 1, "k=%ld: the error keeps the unsure seq (%u, %lu)", k, rep.unsure_new, (unsigned long)rep.first_unsure);
+			both++;
+		}
+	}
+	CHECK(both > 0, "some kill point is an I/O error after an unsure was counted");
+}
+
 static void test_undo_rules(void)
 {
 	kitj_report rep; const char *j; char h[65];
@@ -891,6 +912,7 @@ int main(void)
 	test_kill_matrices();
 	test_two_basenames_killed();
 	test_undo_rules();
+	test_start_keeps_unsure_when_a_later_undo_fails();
 	test_newest_first();
 	test_undo_range_rolls_back_every_file();
 	test_status_touches_nothing();

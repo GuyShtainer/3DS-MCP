@@ -141,7 +141,8 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
         lines, every open unsure seq and every not-undone change it would undo (status undoes nothing). With undo_all=true it sends
         the op undo with seq=all instead (the end of a run that used locale or mod_write; n3ds_run_end sends no kit packet) and
         answers the seqs undone. REFUSED catch_live while a catch is live. UNKNOWN kit_no_result when the kit app left no answer
-        of ours: look at the journal before anything else."""
+        of ours: look at the journal before anything else. UNKNOWN archive_unsure comes when the answer reports archive_unsure=<seq>:
+        a cut-off save or extdata op was found unsettled and closed by the kit's first look; it latches until you clear it."""
         client = need()
         if undo_all and deps is not None:
             stuck = await end_running_titles(session, deps)
@@ -307,9 +308,9 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
                         requires_flag=flag)  # type: ignore[arg-type]
 
     return [
-        spec(n3ds_kit_status, KIT_CALL_BUDGET_S, frozenset(), "link_launch_app"),
+        spec(n3ds_kit_status, KIT_CALL_BUDGET_S, frozenset({Reason.ARCHIVE_UNSURE}), "link_launch_app"),
         spec(n3ds_kit_save, SAVE_CALL_BUDGET_S, SAVE_ONLY, "link_launch_app"),
-        spec(n3ds_kit_locale, KIT_CALL_BUDGET_S, frozenset({Reason.GAME_PATCHING_OFF}), "link_launch_app"),
+        spec(n3ds_kit_locale, KIT_CALL_BUDGET_S, frozenset({Reason.GAME_PATCHING_OFF, Reason.ARCHIVE_UNSURE}), "link_launch_app"),
         spec(n3ds_plugin_run, plugin_budget, PLUGIN_ONLY | RUN_COMMON, "link_launch_app"),
         spec(n3ds_mod_run, mod_budget, MOD_ONLY | RUN_COMMON, "link_launch_app"),
     ]
