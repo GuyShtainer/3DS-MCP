@@ -9,6 +9,8 @@ a fixture, since S0 itself adds no reason).
 
 from __future__ import annotations
 
+import re
+
 from tests.kitplan import plan_kinds, plan_reasons
 from threeds_mcp.server import fixlines
 from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS
@@ -97,14 +99,14 @@ def test_a_pre_kit_reason_shows_its_line_on_each_kind_it_is_for():
     """K16: the line ends the text of a result of a kind it is for, once, and is left off a kind it is not for."""
     assert refused(Reason.NO_STREAM, "x").text.endswith("start one with n3ds_stream_start.")
     assert failed(Reason.NO_STREAM, "x").text == "x"  # nothing raises it as FAILED
-    assert unknown(Reason.LINK_UNSETTLED, "x").text.endswith("then clear the latch.")
+    assert unknown(Reason.LINK_UNSETTLED, "x").text.endswith("Guy clears the latch.")
     text = refused(Reason.NO_STREAM, "x").text
     assert refused(Reason.NO_STREAM, text).text == text  # not twice
 
 
 def test_an_unknown_reason_shows_its_fix_line():
     text = unknown(Reason.CATCH_LOST_STOPPED, "the debugger connection was lost").text
-    assert text.endswith("hold power (never Rosalina Reboot); then clear the latch.")
+    assert text.endswith("hold power (never Rosalina Reboot); then Guy clears the latch.")
     assert unknown(Reason.CATCH_LOST_STOPPED, text).text == text  # not twice
     assert refused(Reason.CATCH_LOST_STOPPED, "x").text == "x"  # not a REFUSED line
     assert failed(Reason.CATCH_LIVE, "x").text == "x"  # not a FAILED line
@@ -229,3 +231,77 @@ def test_a_busy_picture_or_sound_gets_its_own_fix_line_not_the_audio_capture_one
         with capture_locks(tmp_path):
             pass
     assert refused(cap.value.reason, cap.value.text).text.endswith(audio_line)  # the capture's own line is unchanged
+
+
+# ---------------------------------------------------------------------------------------------------- K16-FIXA (review K16-ASBUILT)
+ALL = (ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN)
+
+
+def shown(reason: Reason, kind: ResultClass) -> str:
+    """The text a result of ``kind`` carries for ``reason`` (the builders pick the line by kind)."""
+    build = {ResultClass.REFUSED: refused, ResultClass.FAILED: failed, ResultClass.UNKNOWN: unknown}[kind]
+    return build(reason, "x").text
+
+
+def all_shown_lines() -> list[tuple[Reason, ResultClass, str]]:
+    return [(r, k, shown(r, k)) for r in Reason for k in ALL]
+
+
+def test_no_line_tells_anyone_to_delete_or_remove_by_hand():
+    """B1: deleting an SD title takes its save with it; the way through is replace=own/any or the mcp.ini setting."""
+    for reason, kind, text in all_shown_lines():
+        low = text.lower()
+        assert not re.search(r"\bdelete\b", low.replace("never delete", "")), (reason, kind, text)
+        assert not re.search(r"\bremove\b.*\bby hand\b", low), (reason, kind, text)
+
+
+def test_no_unknown_line_tells_the_ai_to_clear_a_latch():
+    """M1: only the guard's clear_latch clears it, and it is a human's act."""
+    for reason, kind, text in all_shown_lines():
+        if kind is ResultClass.UNKNOWN:
+            assert not re.search(r"\bclear the latch\b", text.lower()), (reason, text)
+
+
+def test_title_exists_and_not_owned_point_to_replace_or_the_mcp_ini_setting():
+    exists = shown(Reason.TITLE_EXISTS, ResultClass.REFUSED)
+    assert 'replace="own"' in exists and 'replace="any"' in exists and "guard" in exists
+    owned = shown(Reason.NOT_OWNED, ResultClass.REFUSED)
+    assert 'replace="any"' in owned and "allow_launch = any" in owned and "mcp.ini" in owned and "Never delete" in owned
+
+
+def test_unknown_gets_its_own_line_for_the_ask_again_reasons():
+    """M1/m4: on UNKNOWN the send may have landed, so no 'ask again'; R and F keep their lines."""
+    for reason in (Reason.DEADLINE, Reason.CANCELLED, Reason.INTERNAL, Reason.PLAY_FAILED, Reason.CONTEXT_UNKNOWN):
+        text = shown(reason, ResultClass.UNKNOWN)
+        assert "latched" in text and "Guy" in text and "clears the latch in the guard window" in text, reason
+        assert "ask again" not in text and "try again" not in text, reason
+    assert shown(Reason.CONTEXT_UNKNOWN, ResultClass.UNKNOWN).endswith("then call n3ds_context.")
+    assert "find out what landed before repeating" in shown(Reason.INTERNAL, ResultClass.UNKNOWN)
+    for reason in (Reason.DEADLINE, Reason.CANCELLED, Reason.INTERNAL):
+        for kind in (ResultClass.REFUSED, ResultClass.FAILED):
+            assert shown(reason, kind).endswith("then ask again.") or "ask again" in shown(reason, kind)
+            assert "latch" not in shown(reason, kind)
+    assert shown(Reason.PLAY_FAILED, ResultClass.FAILED).endswith("then try again.")
+    assert unknown(Reason.DEADLINE, shown(Reason.DEADLINE, ResultClass.UNKNOWN)).text == shown(Reason.DEADLINE, ResultClass.UNKNOWN)  # not twice
+
+
+def test_flag_off_names_each_of_its_three_fixes():
+    text = shown(Reason.FLAG_OFF, ResultClass.REFUSED)
+    assert "calibration flag" in text and "sitting" in text and "console permission" in text and "n3ds_kill" in text
+    assert "turn it on at the console" not in text
+
+
+def test_link_inert_says_the_build_does_not_match_not_that_it_is_switched_off():
+    text = shown(Reason.LINK_INERT, ResultClass.REFUSED)
+    assert "does not match" in text and "3ds-mcp rosalina check" in text and "switched off" not in text
+
+
+def test_catch_lost_names_the_real_screenshot_tool():
+    for kind in (ResultClass.FAILED, ResultClass.UNKNOWN):
+        text = shown(Reason.CATCH_LOST, kind)
+        assert "n3ds_screenshot" in text and "n3ds_shot)" not in text
+
+
+def test_debugger_off_failed_is_neutral_about_the_debugger_being_on():
+    text = shown(Reason.DEBUGGER_OFF, ResultClass.FAILED)
+    assert "off or did not answer" in text and "Enable" not in text
