@@ -311,7 +311,8 @@ async def test_the_fresh_copy_of_a_refused_or_partial_restore_is_recorded_so_the
     """K10-FIX M3: the kit's fresh copy is kept before the answer raises; n3ds_kit_save(op=in, copy=<fresh>) then goes out."""
     def script(n, keys, kit):
         if keys["op"] == "save_wipe":
-            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", reason, detail="why", journal="5", fresh="9", fresh_manifest_sha=SHA2)
+            owner = {"unsure_title": TITLE, "unsure_kind": "save"} if reason == "archive_unsure" else {}  # K10-FIX3 m-c (1): the kit names the open line's owner
+            return f"res-{n}.txt", result_bytes(n, keys["crc"], "FAILED", reason, detail="why", journal="5", fresh="9", fresh_manifest_sha=SHA2, **owner)
         return f"res-{n}.txt", result_bytes(n, keys["crc"])
 
     client, fake = make(tmp_path, script)

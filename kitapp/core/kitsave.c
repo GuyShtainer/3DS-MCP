@@ -737,6 +737,7 @@ kitsave_rc kitsave_start_check(kitsave *s, kitsave_res *res)
 		if (strcmp(word, "UNSURE") == 0 && out == KS_OK) {
 			out = KS_ARCHIVE_UNSURE;
 			res->unsure_seq = r->seq; res->unsure_fresh = r->aok ? r->afresh : 0; res->seq = res->unsure_fresh;
+			scopy(res->unsure_title, sizeof res->unsure_title, r->atitle); scopy(res->unsure_kind, sizeof res->unsure_kind, r->akind);
 			if (r->aok) memcpy(res->manifest_sha, r->apre, 65); /* m-a: the sha of that fresh copy, "" when none */
 		}
 		jr = kitj_archive_end(s->j, open[i], word, NULL);

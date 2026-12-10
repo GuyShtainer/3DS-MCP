@@ -732,8 +732,8 @@ static void run_op(kit_t *k, outcome *o)
 	if (kitrules_op_undoes_at_start(k->rq.op)) {
 		memset(&rep, 0, sizeof rep);
 		rc = kitj_start(&k->j, k->rq.op == KITOP_UNDO ? KITJ_START_UNDO : KITJ_START_WRITE, k->rq.run, &rep);
+		if (unsure_answer(k, o, &rep)) return; /* N1, and N1b: before the rc test, so an undo that counted an unsure and then hit an I/O error still names the seq */
 		if (rc != KITJ_OK) { jfail(k, o, rc); return; }
-		if (unsure_answer(k, o, &rep)) return; /* N1 */
 	}
 	if (is_save_op(k->rq.op) && !k->tag_ok) { note_of(o, "FAILED", "console_tag_failed", "the console tag could not be read"); return; }
 	memset(&chk, 0, sizeof chk);
@@ -744,6 +744,8 @@ static void run_op(kit_t *k, outcome *o)
 		rnum(&k->body, "fresh", chk.unsure_fresh);
 		rnum(&k->body, "unsure", chk.unsure_seq);
 		if (chk.manifest_sha[0] != '\0') rkv(&k->body, "fresh_manifest_sha", chk.manifest_sha); /* m-a */
+		if (chk.unsure_title[0] != '\0') rkv(&k->body, "unsure_title", chk.unsure_title); /* m-c (1): the open line's own title and kind */
+		if (chk.unsure_kind[0] != '\0') rkv(&k->body, "unsure_kind", chk.unsure_kind);
 		note_of(o, "FAILED", "archive_unsure", "a cut-off archive op is unsettled");
 		return;
 	}

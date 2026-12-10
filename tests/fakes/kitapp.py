@@ -118,7 +118,7 @@ class KitsaveArch(C.Structure):
 
 class SaveRes(C.Structure):
     _fields_ = [("rc", C.c_int), ("seq", C.c_uint32), ("manifest_sha", C.c_char * 65), ("archive_none", C.c_int), ("fscode", C.c_uint32),
-                ("op_seq", C.c_uint32), ("unsure_seq", C.c_uint32), ("unsure_fresh", C.c_uint32), ("files", C.c_uint), ("jrc", C.c_int)]  # fmt: skip
+                ("op_seq", C.c_uint32), ("unsure_seq", C.c_uint32), ("unsure_fresh", C.c_uint32), ("unsure_title", C.c_char * 17), ("unsure_kind", C.c_char * 5), ("files", C.c_uint), ("jrc", C.c_int)]  # fmt: skip
 
 
 class JReport(C.Structure):
@@ -645,8 +645,12 @@ class FakeKitApp:
         if k.op_undoes_at_start(rq.op):
             rep = JReport()
             src = k.j_start(j, KITJ_START_UNDO if op == "undo" else KITJ_START_WRITE, run.encode(), C.byref(rep))
-            if src == KITJ_OK and rep.unsure_new > 0:  # N1: kitops.c run_op answers FAILED journal_unsure with the first unsure seq
+            if rep.unsure_new > 0:  # N1 and N1b: kitops.c run_op asks unsure_answer before the rc test: an unsure counted, then an I/O error, still names the seq
                 self._write_result(n, crc_line, "FAILED", "journal_unsure", last_req(), {"journal": rep.first_unsure})
+                k.j_req_done(j, n)
+                return
+            if src != KITJ_OK:
+                self._write_result(n, crc_line, "FAILED", k.j_word(src).decode(), last_req(), {})
                 k.j_req_done(j, n)
                 return
         if rq.has_ack_unsure:
@@ -788,6 +792,10 @@ class FakeKitApp:
                 fields["fresh_manifest_sha"] = res.manifest_sha.decode()
         if word == "archive_unsure":
             fields["journal"] = res.unsure_seq
+            if res.unsure_title:  # kitops.c run_op (m-c (1)): the open line's own title and kind
+                fields["unsure_title"] = res.unsure_title.decode()
+            if res.unsure_kind:
+                fields["unsure_kind"] = res.unsure_kind.decode()
         return ("REFUSED" if word in SAVE_REFUSED_WORDS else "FAILED"), word, fields
 
 

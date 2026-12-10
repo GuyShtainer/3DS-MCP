@@ -1049,6 +1049,7 @@ static void test_start_check_planted(void)
 		G.amut = 0;
 		rc = begin_req(TAG);
 		CHECK(rc == KS_ARCHIVE_UNSURE && R.unsure_seq == 3 && R.unsure_fresh == 2 && R.seq == 2, "a mixed archive with an open abegin is archive_unsure naming 3 and 2");
+		CHECK(strcmp(R.unsure_title, TITLE) == 0 && strcmp(R.unsure_kind, "save") == 0, "m-c (1): the answer names the open line's own title and kind");
 		CHECK(G.amut == 0 && G.commits == 0, "the check wrote nothing");
 		{ char after[40000]; snap_save(after); CHECK(strcmp(now, after) == 0, "and the archive is as it was"); }
 		CHECK(count_in(jtext(), "aend 3 UNSURE crc=") == 1, "the line is closed UNSURE");

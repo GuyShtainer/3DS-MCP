@@ -412,15 +412,28 @@ class KitClient:
     def _note_fresh(self, title: str, kind: str, answer: KitResult) -> None:
         """Record the copy the kit took first (a ``fresh`` answer), whatever the result: the fix line names it for put-back."""
         fresh, fresh_sha = _to_int(answer.fields.get("fresh")), answer.fields.get("fresh_manifest_sha", "").lower()
-        if fresh is not None and _HEX64.fullmatch(fresh_sha):
-            self._record_copy(title, kind, fresh, fresh_sha)
+        owner = self._fresh_owner(title, kind, answer)
+        if fresh is not None and _HEX64.fullmatch(fresh_sha) and owner is not None:
+            self._record_copy(owner[0], owner[1], fresh, fresh_sha)
+
+    @staticmethod
+    def _fresh_owner(title: str, kind: str, answer: KitResult) -> tuple[str, str] | None:
+        """Whose copy a ``fresh`` answer names. An ``archive_unsure`` answer is about the open line's title and kind (m-c (1)), not the
+        request's: the kit sends them; with none, or a bad one, nothing is recorded (a copy under the wrong title would be put back wrongly)."""
+        if answer.reason != "archive_unsure":
+            return title, kind
+        owner_title, owner_kind = answer.fields.get("unsure_title", ""), answer.fields.get("unsure_kind", "")
+        if _TITLE.fullmatch(owner_title) and owner_kind in ("save", "ext"):
+            return owner_title.upper(), owner_kind
+        return None
 
     def _note_copies(self, title: str, kind: str, op: str, answer: KitResult) -> None:
         """Keep the record of each copy the answer names and tell R15 (N9). Only ``out`` and ``ext_out`` count for R15."""
         fields = answer.fields
         fresh, fresh_sha = _to_int(fields.get("fresh")), fields.get("fresh_manifest_sha", "").lower()
-        if fresh is not None and _HEX64.fullmatch(fresh_sha):
-            self._record_copy(title, kind, fresh, fresh_sha)  # the copy taken first by in or wipe: it can be put back
+        owner = self._fresh_owner(title, kind, answer)
+        if fresh is not None and _HEX64.fullmatch(fresh_sha) and owner is not None:
+            self._record_copy(owner[0], owner[1], fresh, fresh_sha)  # the copy taken first by in or wipe: it can be put back
         if op not in ("out", "ext_out"):
             return
         seq, sha = _to_int(fields.get("seq")), fields.get("manifest_sha", "").lower()

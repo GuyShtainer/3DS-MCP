@@ -96,6 +96,8 @@ typedef struct {
 	uint32_t op_seq;            /* the abegin's seq of an in/wipe */
 	uint32_t unsure_seq;        /* archive_unsure: the cut-off op's seq ... */
 	uint32_t unsure_fresh;      /* ... and its fresh copy's */
+	char unsure_title[17];      /* ... the open line's own title and kind (m-c (1)): the fresh copy belongs to these, not to the request's */
+	char unsure_kind[5];
 	unsigned files;             /* entries copied or restored */
 	kitj_rc jrc;                /* the journal call behind KS_JOURNAL */
 } kitsave_res;

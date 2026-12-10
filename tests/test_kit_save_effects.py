@@ -109,3 +109,47 @@ async def test_a_write_whose_start_undo_ends_unsure_latches_unknown_through_the_
         await other.locale(SESSION, TITLE, "eur", "en")
     assert caught.value.reason is Reason.JOURNAL_UNSURE
     assert other.open_unsure() == [1]
+
+
+async def test_an_undo_with_an_unsure_then_an_io_error_latches_unknown_with_the_seq_through_the_kit_app(tmp_path):
+    """K10-FIX3 N1b: the client latches the seq; the old order answered FAILED with journal 0 and nothing was latched."""
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    other_title = "0004000000112233"
+    client, rig, _ = setup(tmp_path)
+    rig.app.allow(f"{TITLE}\n{other_title}\n")
+    await client.locale(SESSION, TITLE, "eur", "fr")  # seq 1
+    await client.locale(SESSION, other_title, "eur", "fr")  # seq 2, undone first
+    rig.app.card.put(f"/luma/titles/{other_title}/locale.txt", "EUR HAND\n")
+    first = f"/luma/titles/{TITLE}/locale.txt"
+    rig.app.card.on_call = lambda name, path: -3 if name == "remove" and path == first else None
+    other = KitClient("n1", tmp_path, rig, rig.processes, rig, KIT, run_id="r2", poll_s=0.0, max_polls=3)
+    with pytest.raises(Unknown) as caught:
+        await other.locale(SESSION, TITLE, "eur", "en")
+    assert caught.value.reason is Reason.JOURNAL_UNSURE
+    assert other.open_unsure() == [2]
+
+
+async def test_the_fresh_copy_of_a_cut_off_restore_is_recorded_under_the_open_lines_title_not_the_requests(tmp_path):
+    """K10-FIX3 m-c (1): the request is for another title; the cut-off line is TITLE's, so the fresh copy is TITLE's."""
+    import zlib  # noqa: PLC0415
+
+    from tests.fakes.kitapp import STATE  # noqa: PLC0415
+    from threeds_mcp.server.results import Unknown  # noqa: PLC0415
+
+    asked = "0004000000112233"
+    client, rig, _ = setup(tmp_path)
+    rig.app.allow(f"{TITLE}\n{asked}\n")
+    await client.save(SESSION, TITLE, "out")
+    await client.save(SESSION, TITLE, "out")
+    fresh = next(c for c in client.copies() if c["seq"] == 2)
+    line = f"abegin 9 save_in {TITLE} save fresh=2 pre=manifest:{fresh['manifest_sha']} copy=1"
+    journal = rig.app.card.get(f"{STATE}/journal.txt") + f"{line} crc={zlib.crc32(line.encode()):08x}\n".encode()
+    rig.app.card.put(f"{STATE}/journal.txt", journal)
+    rig.app.archive.save = {"/slot0.sav": b"HALF-WRITTEN"}
+    client.copies_path.unlink()
+    with pytest.raises(Unknown) as caught:
+        await client.save(SESSION, asked, "out")  # any save op runs the start check first
+    assert caught.value.reason is Reason.ARCHIVE_UNSURE
+    assert client.copies() == [{"title": TITLE, "kind": "save", "seq": 2, "manifest_sha": fresh["manifest_sha"]}]
+    assert not [c for c in client.copies() if c["title"] == asked]

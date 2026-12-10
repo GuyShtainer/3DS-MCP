@@ -364,3 +364,16 @@ def test_a_fresh_card_gets_its_inbox_folder_at_start_and_the_app_source_makes_it
     assert 'mkdir(NULL, "/3ds-mcp")' in body and "mkdir(NULL, KITJ_INBOX)" in body
     assert body.index('"/3ds-mcp"') < body.index("KITJ_INBOX")
     assert src.index("ensure_dirs(&K);") < src.index("pick(&K, damaged)")
+
+
+def test_an_undo_that_counted_an_unsure_and_then_hit_an_io_error_is_still_journal_unsure_with_the_seq():
+    """K10-FIX3 N1b: kitops.c run_op asks unsure_answer before the rc test; the old order answered FAILED with journal 0 here."""
+    app = FakeKitApp()
+    app.allow(f"{T}\n{OTHER}\n")
+    first, second = f"/luma/titles/{T}/locale.txt", f"/luma/titles/{OTHER}/locale.txt"
+    assert ask(app, 1, "locale", run="r1", title=T, region="eur", language="fr")[0] == "OK"  # seq 1
+    assert ask(app, 2, "locale", run="r1", title=OTHER, region="eur", language="fr")[0] == "OK"  # seq 2, undone first
+    app.card.put(second, "EUR HAND\n")  # seq 2 cannot be proved ours: unsure
+    app.card.on_call = lambda name, path: -3 if name == "remove" and path == first else None  # then seq 1's undo hits an I/O error
+    result, reason, fields = ask(app, 3, "locale", run="r2", title=T, region="eur", language="en")
+    assert (result, reason, fields["journal"]) == ("FAILED", "journal_unsure", "2")
