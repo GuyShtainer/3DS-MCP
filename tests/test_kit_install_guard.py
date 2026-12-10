@@ -134,11 +134,10 @@ def test_the_reason_has_one_refused_fix_line_and_the_tool_declares_it():
 
 # ---- the file and its line format ------------------------------------------------------------------------------------------------------
 def test_the_tracked_file_is_in_the_format_and_holds_only_the_reviewed_builds():
-    """K10-FIX7: the kit app changed after the FIX6 build (9abbbdbc), so its line is gone and the file holds none; a new line comes only
-    with the commit of the review that names the new build."""
+    """K10-HASH7: the FIX7 build (d59f7527) is the one reviewed line; a new line comes only with its own review's commit."""
     rows = parse_lines(HASHES_FILE.read_text(encoding="ascii"))
-    assert rows == [], "a new line comes only with its own review's commit"
-    assert load_reviewed() == frozenset()
+    assert [r.review_file for r in rows] == ["KIT-K10-HASH7.md"], "a new line comes only with its own review's commit"
+    assert load_reviewed() == frozenset({"2bc410779fe53d1234dccec2714b6dead56cd132517b9c1449d3fc17dceae9d0"})
 
 
 @pytest.mark.parametrize(
