@@ -116,7 +116,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.KIT_REFUSED: ("The kit app refused (its reason is above); n3ds_kit_status shows what it allows.", frozenset({R})),
     Reason.KIT_NO_RESULT: ("The kit app left no result; read its journal (n3ds_kit_status) before anything else, then clear the latch.", frozenset({U})),
     Reason.JOURNAL_UNSURE: ("A file under /luma/titles may be ours or yours; look at it (n3ds_kit_status names it), keep or delete it by hand, then clear the latch.", frozenset({U})),
-    Reason.ARCHIVE_UNSURE: ("The save may be half restored. If the reply names a copy, restore it with n3ds_kit_save(op=\"in\"/\"ext_in\", copy=<n>); else check the save. Then clear the latch.", frozenset({U})),
+    Reason.ARCHIVE_UNSURE: ("Save may be half restored. If the reply names a fresh copy, n3ds_kit_save(op=\"in\"/\"ext_in\", copy=<n>); if it names none, check the save. Clear the latch.", frozenset({U})),
     Reason.RESTORE_PARTIAL: ("The extdata is a mix of old and new files; put back the fresh copy named above with n3ds_kit_save(op=\"ext_in\", copy=<n>), then clear the latch.", frozenset({U})),
     Reason.RESTORE_REFUSED: ("The console refused the restore; keep the current save, or put the fresh copy named above back with n3ds_kit_save(op=\"in\", copy=<n>).", frozenset({F})),
     Reason.GAME_PATCHING_OFF: ("Turn game patching on in Luma's settings (once, by hand), then ask again.", frozenset({R})),
