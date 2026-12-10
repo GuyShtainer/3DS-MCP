@@ -11,12 +11,12 @@ documentation wins if it differs from the words here.
    with `kit_hash_unreviewed`). An FBI install is not checked by the server, so you check it: run `shasum -a 256` on the
    `.cia` and compare it with a line of `kitapp/REVIEWED-HASHES.txt` before you install it. Nothing reads the installed
    build's hash back afterwards.
-2. On the SD card open `/luma/mcp/mcp.ini` and add the kit app's title id to the line `protect =`: ids are 16 hex
+2. On the SD card open `/luma/mcp/mcp.ini` and add the kit app's title id, `000400000f3de800`, to the line `protect =`: ids are 16 hex
    digits, separated by commas, no spaces, and in lower case (an upper-case digit makes the whole file count as
    damaged, and a damaged file denies everything, so the link goes dead). A protected title cannot be deleted or
    replaced over the link.
 3. To update the kit app later: take its id off the protect list, install the reviewed build, put the id back.
-4. Tell the server about the kit app. Write a manifest for the kit title (title id `000400000F3DE800`; copy
+4. Tell the server about the kit app. Write a manifest for the kit title (title id `000400000f3de800`, which the manifest accepts in either case; copy
    [examples/cia-app/app.toml](examples/cia-app/app.toml), set that id, `save_size = 0` and your own `writable`,
    `logs` and `repo` values), save it in the state folder as `manifests/<name>.toml`, call `n3ds_manifest_accept` with
    the name (the guard window asks you once), then **restart the server**. The server builds its kit client once, at
