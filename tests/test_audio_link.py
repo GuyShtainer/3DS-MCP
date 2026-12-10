@@ -288,3 +288,9 @@ async def test_l14_headers_with_a_dry_counter_win_over_the_reader(tmp_path):
     spec = build_audio_tools(console, platform="darwin", directory=lambda: tmp_path, sound_source=src, dry_reader=lambda s: reader(s), sleep=clock.sleep, mono=clock)[0]
     res = await call(spec, seconds=4)
     assert (res.data["ndsp_dry_before"], res.data["ndsp_dry_after"]) == (2, 5)
+
+
+# ---- n3 of SOUND-ASBUILT: the half-band filter's aliasing limit is named on a 16,364 Hz clip ------------------------------
+async def test_n3_a_mono_link_clip_names_the_half_band_aliasing_limit(tmp_path):
+    res = await call(rig(tmp_path, FakeSoundSource(two_second_chunks(tone(4)))), seconds=4)
+    assert res.cls is ResultClass.OK and "aliases" in res.text and "mode full" in res.text

@@ -638,6 +638,9 @@ def link_coverage(clip: Clip) -> float:
     return 1.0 if total <= 0 else round(max(0.0, 1.0 - min(missing, total) / total), 3)
 
 
+HALF_BAND_RATE = 16364  # the rate the helper's half-band filter makes in mono mode (and stereo: both halve the DSP's 32,728 Hz)
+
+
 def link_budget_s(seconds: float, mode: str, start_s: float = SOUND_START_BUDGET_S) -> float:
     """Seconds, the request's own budget, one chunk length, the end slack and the analysis allowance: 352 s for 300 s of mono."""
     return seconds + start_s + SOUND_CHUNK_S.get(mode, 2.0) + SOUND_END_SLACK_S + seconds * ANALYSIS_PER_CAPTURE_S
@@ -680,6 +683,8 @@ def _link_result(clip: Clip, pulled: Any, out: Path, mode: str, dry_fallback: tu
     link_ms, stopped_ms, suspended_ms = _span_ms(clip.link_gaps), _span_ms(clip.stopped), _span_ms(clip.suspended)
     gap_check = "inconclusive" if inconclusive else "ok"
     notes = [f"link sound {mode}, {clip.rate} Hz, {clip.channels} channel(s): {len(chunks)} chunk(s), coverage {coverage:.2f}"]
+    if clip.rate == HALF_BAND_RATE:  # n3: the helper's 7-tap 2:1 filter is only about -6 dB at 8.18 kHz, so game audio above that folds back
+        notes.append("above about 8 kHz the helper's 2:1 filter aliases (use mode full for spectra there)")
     if not seen:
         notes.append("no sound during the capture")
     if coverage < COVERAGE_PARTIAL:
