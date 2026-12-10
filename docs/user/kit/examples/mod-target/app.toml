@@ -1,0 +1,12 @@
+# Example manifest: the title a game mod changes (quick start: quickstart-game-mod.md). n3ds_mod_run takes this manifest's
+# name as its app argument. Game patching must be on in Luma's settings (hand-setup.md).
+title = "Mod target"                     # yours
+title_id = "0004000000112233"            # yours
+process_name = "MODTARGT"                # yours
+media = "sdmc"
+writable = []
+save_size = 0
+saves = []
+logs = []
+kill_safe = true
+install_proof = "title_list"
