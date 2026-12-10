@@ -6,7 +6,7 @@ opens a fresh link and closes it after. The names are checked first, with nothin
 
 * writes: ``/3ds-mcp/kit/req-<n>.txt`` (and its ``.tmp``) only; ``put_file`` (K11, KIT-JOIN2) only ``/3ds-mcp/kit/plugins/<sha256>.3gx`` and
   ``/3ds-mcp/kit/mods/<run>-<8 hex>/romfs/<rel>`` or ``.../code.ips``, through the one put seam of the hbldr route (``LinkHbFiles``:
-  a fresh link per call, the effect marked pending, a file over the link's put cap as a bulk job);
+  a fresh link per call, the effect marked pending (a bulk job: from its start to its end), a file over the link's put cap as a bulk job);
 * reads: ``/luma/kit/res-<n>.txt``, ``/luma/kit/res-<n>-replayed.txt`` and ``/luma/kit/journal.txt`` only.
 
 There is no delete: the kit prunes its own results, and a leftover ``.tmp`` is ignored by the kit (it takes only
@@ -37,6 +37,7 @@ import anyio.to_thread
 from threeds_mcp.appprobe.transport_link import BUSY_WIRELESS_OFF
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
+from threeds_mcp.kit.client import bad_segment
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link.frames import FsEntry
 from threeds_mcp.server.linkrun import LOST_CODES, LinkRunner
@@ -179,8 +180,8 @@ class LinkKitFiles:
     # ---- put_file --------------------------------------------------------------------------------------------------
     async def put_file(self, session: Any, path: str, data: bytes) -> None:
         """One plugin or mod file below the kit's inbox; any other name is REFUSED before any send. Route refusal or no link: REFUSED
-        (nothing sent); sent but not settled: UNKNOWN (the put seam's own answers, with the effect marked pending on ``session``)."""
-        if not isinstance(path, str) or not PUT_PATH.fullmatch(path) or ".." in path.split("/"):
+        (nothing sent); sent but not settled: UNKNOWN (the put seam's own answers, with the effect marked pending on ``session`` for the small put and for a bulk job's whole run)."""
+        if not isinstance(path, str) or not PUT_PATH.fullmatch(path) or bad_segment(path) is not None:
             raise Refused(Reason.PATH_POLICY, f"the kit client writes only {INBOX}/plugins/<sha256>.3gx and {INBOX}/mods/<run>-<hash>/romfs/... "
                                               f"or code.ips; {path!r} is outside them")
         if self._put_seam is None:

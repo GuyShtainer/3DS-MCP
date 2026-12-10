@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,8 @@ SAVE_ONLY = frozenset({Reason.RESTORE_REFUSED, Reason.ARCHIVE_UNSURE, Reason.RES
 
 OFFLINE = "For offline use on your own console, with software you own."
 RUN_CALL_BUDGET_S = 300.0  # a status call, the staging, the op and the launch: each its own kit start
+RUN_CALL_CAP_S = 1800.0  # the most a size-scaled run budget grows to
+UPLOAD_BYTES_PER_S = 100 * 1024  # the same slow Wi-Fi floor as the hbldr tool's budget, not a promise
 MAX_MOD_FILE_BYTES = 64 << 20  # the kit's own bound is 64 MiB in all (kitrules_decide); this only stops a huge read on the Mac
 CODE_PATCHED_WORDS = Tag.CODE_PATCHED.value
 PLUGIN_ONLY = frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.C10_SECURE_VALUE, Reason.PLUGIN_LOADER_OFF})
@@ -285,16 +288,30 @@ def build_kit_tools(kit: KitClient | None, deps: RunDeps | None = None) -> list[
         return ok(text + (f"; {CODE_PATCHED_WORDS}" if patched else ""), files=len(data_of), journal=reply.journal,
                   **({"tags": [CODE_PATCHED_WORDS]} if patched else {}), **info)
 
-    def spec(fn: Callable[..., object], seconds: float, extra: frozenset[Reason], flag: str | None = None) -> ToolSpec:
-        return ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", ToolBudget.of(seconds), needs_gdb=True, reasons=COMMON | extra,
+    def size_of(path: object) -> int:
+        try:
+            return os.path.getsize(str(path))
+        except OSError:
+            return 0  # a missing or odd name is refused by the tool itself; the base budget is enough
+
+    def plugin_budget(args: dict[str, Any]) -> ToolBudget:
+        return ToolBudget.of(min(RUN_CALL_BUDGET_S + size_of(args.get("local_3gx", "")) / UPLOAD_BYTES_PER_S, RUN_CALL_CAP_S))
+
+    def mod_budget(args: dict[str, Any]) -> ToolBudget:
+        files = args.get("files")
+        total = sum(size_of(p) for p in files.values()) if isinstance(files, dict) else 0
+        return ToolBudget.of(min(RUN_CALL_BUDGET_S + total / UPLOAD_BYTES_PER_S, RUN_CALL_CAP_S))
+
+    def spec(fn: Callable[..., object], seconds: float | Callable[[dict[str, Any]], ToolBudget], extra: frozenset[Reason], flag: str | None = None) -> ToolSpec:
+        return ToolSpec(fn.__name__, fn, Kind.CONSOLE, fn.__doc__ or "", (ToolBudget.of(seconds) if isinstance(seconds, (int, float)) else seconds), needs_gdb=True, reasons=COMMON | extra,
                         requires_flag=flag)  # type: ignore[arg-type]
 
     return [
         spec(n3ds_kit_status, KIT_CALL_BUDGET_S, frozenset(), "link_launch_app"),
         spec(n3ds_kit_save, SAVE_CALL_BUDGET_S, SAVE_ONLY, "link_launch_app"),
         spec(n3ds_kit_locale, KIT_CALL_BUDGET_S, frozenset({Reason.GAME_PATCHING_OFF}), "link_launch_app"),
-        spec(n3ds_plugin_run, RUN_CALL_BUDGET_S, PLUGIN_ONLY | RUN_COMMON, "link_launch_app"),
-        spec(n3ds_mod_run, RUN_CALL_BUDGET_S, MOD_ONLY | RUN_COMMON, "link_launch_app"),
+        spec(n3ds_plugin_run, plugin_budget, PLUGIN_ONLY | RUN_COMMON, "link_launch_app"),
+        spec(n3ds_mod_run, mod_budget, MOD_ONLY | RUN_COMMON, "link_launch_app"),
     ]
 
 

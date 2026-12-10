@@ -73,6 +73,14 @@ async def test_n3ds_run_end_sends_nothing_to_the_kit(tmp_path, local):
     assert len(r.rig.writes) == n  # nothing in the tool path after the launch writes a request
 
 
+async def test_two_files_that_differ_only_in_case_are_refused_before_any_put(tmp_path, local):
+    """KIT-JOIN-FIX L3: the card ignores case, so the second staged file would replace the first."""
+    r = make(tmp_path)
+    with pytest.raises(Refused) as caught:
+        await run(r, {"A.bin": local["rom"], "a.bin": local["ips"]})
+    assert caught.value.reason is Reason.BAD_ARGUMENT and r.rig.puts == []
+
+
 async def test_game_patching_off_is_refused_before_any_put(tmp_path, local):
     r = make(tmp_path)
     r.rig.app.game_patching_on = False
@@ -90,7 +98,7 @@ async def test_an_unlisted_title_is_refused_by_the_kit(tmp_path, local):
     assert caught.value.reason is Reason.KIT_REFUSED and r.arm.title_launches == [] and r.rig.app.mod_writes == []
 
 
-@pytest.mark.parametrize("rel", ["../x", "a/../../x", "/abs", "a b", "", "a//b", "C:\\x"])
+@pytest.mark.parametrize("rel", ["../x", "a/../../x", "/abs", "a b", "", "a//b", "C:\\x", "a/./b", ".", "a/.../b", "x.", "a./b"])
 async def test_a_path_outside_romfs_is_refused_before_any_put(tmp_path, local, rel):
     r = make(tmp_path)
     with pytest.raises(Refused) as caught:
@@ -365,3 +373,24 @@ def test_both_run_tools_need_the_link_launch_flag(tmp_path):
     """M4."""
     specs = {s.name: s for s in build_kit_tools(make(tmp_path).client, make(tmp_path).deps)}
     assert specs["n3ds_plugin_run"].required_flags == specs["n3ds_mod_run"].required_flags == ("link_launch_app",)
+
+
+def test_the_plugin_and_mod_run_budgets_grow_with_the_bytes_and_stop_at_the_cap(tmp_path, monkeypatch):
+    """KIT-JOIN-FIX step 6: base + bytes / the slow-link floor, capped; a missing file adds nothing."""
+    from threeds_mcp.kit import tools as kit_tools
+
+    r = make(tmp_path)
+    specs = {s.name: s for s in build_kit_tools(r.client, r.deps)}
+    big, small = tmp_path / "big.bin", tmp_path / "small.bin"
+    big.write_bytes(b"x" * (10 * kit_tools.UPLOAD_BYTES_PER_S))  # 10 s at the floor
+    small.write_bytes(b"x")
+    plug, mod = specs["n3ds_plugin_run"], specs["n3ds_mod_run"]
+    base = kit_tools.RUN_CALL_BUDGET_S
+    assert plug.budget_for({"local_3gx": str(small)}).deadline_s == pytest.approx(base, abs=0.01)
+    assert plug.budget_for({"local_3gx": str(big)}).deadline_s == pytest.approx(base + 10.0, abs=0.01)
+    assert mod.budget_for({"files": {"a": str(big), "b": str(big), "c": str(tmp_path / "none")}}).deadline_s == pytest.approx(base + 20.0, abs=0.01)
+    assert mod.budget_for({}).deadline_s == base
+    huge = tmp_path / "huge.bin"
+    huge.write_bytes(b"x" * (200 * kit_tools.UPLOAD_BYTES_PER_S))
+    monkeypatch.setattr(kit_tools, "RUN_CALL_CAP_S", base + 50.0)
+    assert mod.budget_for({"files": {"h": str(huge)}}).deadline_s == base + 50.0

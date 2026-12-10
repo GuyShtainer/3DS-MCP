@@ -75,6 +75,14 @@ _SECRET_KEYS = frozenset({"console"})  # the console tag file's content never le
 STATE_PREFIX, COPIES_PREFIX = "kit-state-", "save-copies-"
 _REL = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
+def bad_segment(path: str) -> str | None:
+    """Why a name the regex admits is still refused: a ``.`` or ``..`` segment, a segment ending in ``.`` (``...`` too), which the
+    console's wall refuses as an alias only after the folders were made (L3)."""
+    for seg in path.split("/"):
+        if seg in (".", "..") or seg.endswith("."):
+            return f"the segment {seg!r} is a dot name or ends in a dot"
+    return None
+
 
 class KitFiles(Protocol):
     """The files seam: the real one goes through the link; the tests' one is a fake."""
@@ -424,9 +432,12 @@ class KitClient:
         """Stage ``files`` (path under the title's ``romfs/``, or ``code.ips``) and send ``mod_write``: REFUSED ``game_patching_off``
         before any put when the kit reports it off. The kit undoes the write by ``undo all`` or at its next start."""
         title = self._title(title)
-        bad = [rel for rel in files if not _REL.fullmatch(rel) or ".." in rel.split("/")]
+        bad = [rel for rel in files if not _REL.fullmatch(rel) or bad_segment(rel) is not None]
         if not files or bad:
-            raise Refused(Reason.BAD_ARGUMENT, f"files names paths of letters, digits, . _ - and / under romfs/ (or code.ips); bad: {bad[:3] or 'none given'}")
+            raise Refused(Reason.BAD_ARGUMENT, f"files names paths of letters, digits, . _ - and / under romfs/ (or code.ips), with no dot-only or dot-ending "
+                                               f"name; bad: {bad[:3] or 'none given'}")
+        if len({rel.casefold() for rel in files}) != len(files):  # the card ignores case: the second file would replace the first (L3)
+            raise Refused(Reason.BAD_ARGUMENT, "two of the files differ only in letter case; the card would keep one")
         patching = (await self.status(session)).fields.get("game_patching")
         if patching != "on":  # kitops.c:546: on or off; anything but on refuses before any put
             raise Refused(Reason.GAME_PATCHING_OFF, f"the kit app reports Luma's game patching {patching or 'unreported'}")
