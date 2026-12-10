@@ -377,3 +377,47 @@ def test_s11_a_plain_end_chunk_still_books_the_tail_as_stopped():
     end = sound.parse_chunk(build(1, [], flags=1, tick=ticks(4000)))
     clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
     assert not clip.exited and len(clip.stopped) == 1
+
+
+# ---- n4 of SOUND-ASBUILT: group bit 9 on its own -----------------------------------------------------------------------
+def _group_source(group):
+    from types import SimpleNamespace
+
+    from threeds_mcp.appprobe.sound_source import LinkSoundSource
+
+    calls = []
+
+    class Service:
+        manifests = None
+
+        async def sound_group(self, app, effect):
+            calls.append("group")
+            return group
+
+        async def sound(self, app, effect, seconds, mode="mono"):
+            calls.append("sound")
+            return object(), 1, 2
+
+        def manifest_of(self, app):
+            return SimpleNamespace(name=app)
+
+    session = SimpleNamespace(mark_effect_pending=lambda: None, clear_effect_pending=lambda: None, time_left_s=lambda: 30.0)
+    return LinkSoundSource(Service(), None, None), session, calls  # type: ignore[arg-type]
+
+
+def test_n4_a_counter_block_without_group_bit_9_refuses_before_cmd_13_goes_out():
+    from threeds_mcp.server.results import Reason, Refused
+
+    src, session, calls = _group_source(False)
+    with pytest.raises(Refused) as caught:
+        asyncio.run(src.start(session, "probeapp", 3, "mono"))
+    assert caught.value.reason is Reason.SOUND_TAP_ABSENT and calls == ["group"]
+
+
+def test_n4_a_group_bit_that_cannot_be_read_does_not_block_the_start():
+    src, session, calls = _group_source(None)
+    try:
+        asyncio.run(src.start(session, "probeapp", 3, "mono"))
+    except Exception:  # noqa: BLE001 - the fake answer is not a real one; only the order of the calls is under test
+        pass
+    assert calls == ["group", "sound"]

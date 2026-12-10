@@ -1083,3 +1083,10 @@ async def test_an_app_built_with_the_test_apps_largest_frame_as_its_capacity_pri
     rig.cal.params["probe_frame_max_s"] = 87.0
     with pytest.raises(Refused):
         rig.service.precheck("frame", "testapp", screen="bottom", eye="left")
+
+
+async def test_sound_group_reads_group_bit_9_from_a_state_exchange():
+    """n4 of SOUND-ASBUILT: the sound group is a question of its own (``v2_present`` bit 9), asked by a ``state`` before cmd 13 goes out."""
+    rig = Rig()
+    assert await rig.service.sound_group("testapp", rig.effect()) is False  # the fake app builds no sound group
+    assert [cmd for _, _, cmd in rig.app.accepted] == [0, 1]  # a hello and a state: no cmd 13

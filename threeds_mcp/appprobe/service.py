@@ -1021,6 +1021,15 @@ class ProbeService:
             raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the sound answer is unusable: {exc}") from exc
         return started, self.transport.session, answer.seq
 
+    @_scoped
+    async def sound_group(self, app: str, effect: Effect) -> bool | None:
+        """n4 of SOUND-ASBUILT: whether the app's counter block carries the sound group (``v2_present`` bit 9), read from a ``state`` before any
+        cmd 13 goes out. False when the group bit is clear or the minor is under 4; None when no counters could be read."""
+        ctx = await self._context(self.manifest_of(app))
+        payload, hello = await self._state(ctx, effect, tidy=True)
+        pub = payload.pub if payload is not None else hello
+        return None if pub is None else pub.counters.snd_state is not None
+
     # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
     def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:
         """(lo, hi, crossed) of the clock fit of ``app``'s current pid, ppm-widened to now; None without a fit. No packet."""
