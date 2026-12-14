@@ -13,10 +13,11 @@
 #include "buttons.h"
 #include "cards.h"
 #include "edges.h"
+#include "appident.h"
 #include "peerctr.h"
 
 #define LOG_DIR_ROOT "sdmc:/3ds-mcp"
-#define LOG_DIR "sdmc:/3ds-mcp/testapp"
+#define LOG_DIR MCP_LOG_DIR
 #define SHOT_PATH "/luma/screenshots"   // on the SD archive
 #define DIR_BATCH 16u                   // directory entries per FSDIR_Read
 #define WRITER_STACK (32 * 1024)
@@ -419,11 +420,12 @@ static void held_string(uint32_t mask, char *out, size_t cap) {
 static void draw_top(uint32_t frame, uint32_t mask, int log_ok) {
 	char held[64];
 	held_string(mask, held, sizeof(held));
-	printf("\x1b[1;1H0MCPTEST  %s\x1b[K\n\n", g_build_id);
+	printf("\x1b[1;1H" MCP_SCREEN_TITLE "  %s\x1b[K\n\n", g_build_id);
 	draw_big_number(frame);
 	printf("\nheld: %s\x1b[K\n", held);
 	printf("logs: %s\x1b[K\n", (log_ok && g_loss.io_errors == 0) ? "on" : "OFF / ERRORS");
 	printf("exit: Start+Select 1 s, or HOME\x1b[K\n");
+	FIXTURE(fixture_draw();)
 }
 
 static void draw_bottom(const mcp_edge_state *st, uint32_t mask, int tx, int ty) {
@@ -689,7 +691,7 @@ static int frame_step(app_t *a) {
 
 	hidScanInput();   // also scans the C-stick / ZL / ZR (libctru merges irst)
 	held = hidKeysHeld();
-	down = hidKeysDown(); KITCMD(kit_frame(held, down);)
+	down = hidKeysDown(); KITCMD(kit_frame(held, down);) FIXTURE(fixture_frame(held, down);)
 	now = osGetTime();
 	g_ms = (uint32_t)now;
 	if (a->mode == MODE_STILL) {
@@ -775,7 +777,7 @@ static void shutdown_app(app_t *a) {
 			(void)fclose(g_frames_fp);
 		}
 	}
-	irrstExit(); MCPPROBE(testapp_probe_exit();) KITCMD(kit_exit();)
+	irrstExit(); MCPPROBE(testapp_probe_exit();) KITCMD(kit_exit();) FIXTURE(fixture_exit();)
 	gfxExit();
 }
 
@@ -791,10 +793,10 @@ int main(int argc, char **argv) {
 	if (g_mode > MODE_3D) {   // never true in a normal run; makes the linker keep mcp_break_target
 		mcp_break_target();
 	}
-	if (peerctr_pending()) {   // MC-4: a run file waits, so this launch is a peer-mode session
+	if (MCP_PEER_PENDING()) {   // MC-4: a run file waits, so this launch is a peer-mode session
 		return peerctr_main();
 	}
-	init_app(&g_app); KITCMD(kit_init(argc, argv);)
+	init_app(&g_app); KITCMD(kit_init(argc, argv);) FIXTURE(fixture_init();)
 	while (aptMainLoop()) {
 		if (frame_step(&g_app)) {
 			break;

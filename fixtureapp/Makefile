@@ -14,9 +14,13 @@ APP_PRODUCT_CODE := CTR-P-MCPF
 APP_UNIQUE_ID    := 0xF3DE9
 APP_EXT_SAVE_ID  := 0xF3DE9
 APP_SAVE_SIZE    := 128K
-# the test app's own make variables, overridden on its command line (BUILD is a folder name inside ../testapp)
-OVERRIDES := TARGET=../fixtureapp/$(TARGET) BUILD=$(BUILD_DIR) APP_TITLE=$(APP_TITLE) APP_PRODUCT_CODE=$(APP_PRODUCT_CODE) \
-	APP_UNIQUE_ID=$(APP_UNIQUE_ID) APP_SAVE_SIZE=$(APP_SAVE_SIZE)
+# the test app's own make variables, overridden on its command line (BUILD is a folder name inside ../testapp).
+# FIXTURE=1 switches on source/fixture.c, the +fixture id and the sdmc:/3ds-mcp/fixture log folder.
+# BUILD_ID=<12 lower-case hex digits> (give the HEAD commit; the PC tree has no git) ties the ELF to a commit.
+APP_DESCRIPTION  := 3DS-MCP fixture title
+OVERRIDES := FIXTURE=1 TARGET=../fixtureapp/$(TARGET) BUILD=$(BUILD_DIR) APP_TITLE=$(APP_TITLE) APP_PRODUCT_CODE=$(APP_PRODUCT_CODE) \
+	APP_UNIQUE_ID=$(APP_UNIQUE_ID) APP_SAVE_SIZE=$(APP_SAVE_SIZE) APP_DESCRIPTION="$(APP_DESCRIPTION)" APP_AUTHOR=3DS-MCP-fixture \
+	$(if $(BUILD_ID),BUILD_ID=$(BUILD_ID))
 
 TOOLKIT_BIN := $(firstword $(wildcard $(CURDIR)/../../../tools/bin $(CURDIR)/../../tools/bin $(CURDIR)/../tools/bin))
 MAKEROM     ?= $(firstword $(wildcard $(TOOLKIT_BIN)/makerom) makerom)
@@ -28,6 +32,9 @@ elf:
 	$(MAKE) -C $(TESTAPP) 3dsx $(OVERRIDES)
 
 cia: $(TARGET).cia
+
+# the ELF is built on the PC only (devkitARM); a fresh tree gets this message and not "No rule to make target"
+$(TARGET).elf $(TARGET).smdh: ; $(error build the ELF on the PC first: make elf)
 
 $(TARGET).cia: $(TARGET).elf $(TARGET).smdh $(BUILD_DIR)/banner.bnr app.rsf $(wildcard romfs/*/*)
 	$(MAKEROM) -f cia -o $@ -target t -exefslogo -elf $(TARGET).elf -rsf app.rsf -icon $(TARGET).smdh -banner $(BUILD_DIR)/banner.bnr \
