@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import anyio
 
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.server.latchfiles import check_console_id
 from threeds_mcp.server.results import Failed, Reason, Refused, Unknown
 
@@ -334,7 +335,7 @@ class KitClient:
 
     async def _wait_exit(self) -> bool:
         for _ in range(self._max_polls):
-            if not any(p.name == self._manifest.process_name[:8] for p in await self._processes()):
+            if not any(process_key(p.name) == process_key(self._manifest.process_name) for p in await self._processes()):
                 return True
             await anyio.sleep(self._poll_s)
         return False

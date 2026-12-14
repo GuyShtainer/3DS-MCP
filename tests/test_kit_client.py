@@ -75,6 +75,7 @@ class FakeKit:
     journal: bytes | None = b"begin 3 mod_write /luma/titles/x/locale.txt\n"
     running: int = 0  # polls the process list still shows the kit
     stuck: bool = False
+    listed_as: str = "kit"  # the name osdata lists the kit under
     pending: dict[int, dict[str, str]] = field(default_factory=dict)
 
     # the files seam
@@ -94,7 +95,7 @@ class FakeKit:
     async def processes(self) -> list[ProcessInfo]:
         if self.stuck or self.running > 0:
             self.running -= 1
-            return [ProcessInfo(5, "kit")]
+            return [ProcessInfo(5, self.listed_as)]
         return []
 
     # the arming
@@ -675,3 +676,15 @@ def test_the_archive_unsure_fix_line_names_no_copy_the_answer_does_not_name():
 
     text = FIXLINES[Reason.ARCHIVE_UNSURE][0]
     assert "if the reply names a fresh copy" in text and "else check it" in text and "named above" not in text
+
+
+async def test_n2_the_menu_name_of_the_kit_still_matches_the_name_osdata_lists(tmp_path):
+    """K16-FIXN2: a manifest that says "3DS-MCP kit" (the menu name) must see the listed `3DS-MCP` as the same process, so
+    the wait runs to its bound (the app is still there) instead of ending at once and reading the result early."""
+    fake = FakeKit(script=ok_script(), stuck=True, listed_as="3DS-MCP")
+    kit = Manifest("kit", "0004000000F3DE77", "3DS-MCP kit", save_size=0)
+    client = KitClient("n1", tmp_path, fake, fake.processes, fake, kit, effects=EffectLedger(tmp_path / "eff"),
+                       run_id="r1", poll_s=0.0, max_polls=4)
+    with pytest.raises(Unknown) as caught:
+        await client.status(SESSION)
+    assert caught.value.reason is Reason.KIT_NO_RESULT and "60 s" in caught.value.text

@@ -27,6 +27,7 @@ from typing import Any, Literal
 import anyio
 
 from threeds_mcp.recipes import evidence, predicates
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.soak import soak_pass_entry
@@ -753,8 +754,8 @@ class Runner:
         """For an OK ``processes``: whether the manifest's process name is in the list (Luma shortens names to 8 characters)."""
         if do != "processes" or cls is not ResultClass.OK or not self.process_name or not isinstance(data.get("processes"), list):
             return None
-        want = self.process_name[:8]
-        return any(isinstance(p, Mapping) and str(p.get("name", ""))[:8] == want for p in data["processes"])
+        want = process_key(self.process_name)
+        return any(isinstance(p, Mapping) and process_key(str(p.get("name", ""))) == want for p in data["processes"])
 
     def _delivered(self, call: PlannedCall, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
         """PLAN 4.4: after an OK install, a delivered SHA-1 the result names must equal the pinned one, else FAILED ``RECIPE_MISMATCH``

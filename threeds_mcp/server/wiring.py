@@ -76,6 +76,7 @@ from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
@@ -534,7 +535,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
 
     async def is_running(app: str) -> bool:
         name = client.resolve_target(app).process_name
-        return any(p.name == name for p in await client.processes())
+        return any(process_key(p.name) == process_key(name) for p in await client.processes())
 
     async def wait_job(job_id: str) -> tuple[str, str]:
         if not job_id:  # N10: jobs.get(None) answers the newest job, which is not this copy's
