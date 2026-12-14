@@ -47,3 +47,6 @@ jobs:
       - name: Build the test app (-Werror is in its Makefile)
         run: |
           if [ -d testapp ]; then make -C testapp; else echo "no testapp/ yet, skipping"; fi
+      - name: Build the fixture title's ELF (same sources, FIXTURE=1; K11-FIXTURE-FIX)
+        run: |
+          if [ -d fixtureapp ]; then make -C fixtureapp elf; else echo "no fixtureapp/ yet, skipping"; fi
