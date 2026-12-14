@@ -29,16 +29,17 @@ typedef struct {
 	int ext_known;
 	int romfs_ok;
 	char romfs_line[ROMFS_BUF];
-	char status[STATUS_MAX];              // what happened last, with the hex result code of a failure
+	char save_status[STATUS_MAX];         // what the save half did last, with the hex result code of a failure
+	char ext_status[STATUS_MAX];          // the same for the ExtData half: each half writes only its own line
 } fixture_t;
 
 static fixture_t g_fix;
 
-static void set_status(const char *what, Result rc) {
+static void set_status(char *line, const char *what, Result rc) {
 	if (R_SUCCEEDED(rc)) {
-		(void)snprintf(g_fix.status, sizeof(g_fix.status), "%s ok", what);
+		(void)snprintf(line, STATUS_MAX, "%s ok", what);
 	} else {
-		(void)snprintf(g_fix.status, sizeof(g_fix.status), "%s FAIL 0x%08lX", what, (unsigned long)rc);
+		(void)snprintf(line, STATUS_MAX, "%s FAIL 0x%08lX", what, (unsigned long)rc);
 	}
 }
 
@@ -50,12 +51,13 @@ static void read_romfs_line(void) {
 
 	Result rc = romfsInit();
 	if (R_FAILED(rc)) {
-		set_status("romfs", rc);
+		set_status(g_fix.save_status, "romfs", rc);
 		return;
 	}
 	fp = fopen(ROMFS_PATH, "rb");
 	if (fp == NULL) {
-		(void)snprintf(g_fix.status, sizeof(g_fix.status), "romfs: no hello.txt");
+		(void)snprintf(g_fix.save_status, sizeof(g_fix.save_status), "romfs: no hello.txt");
+		(void)romfsExit();
 		return;
 	}
 	n = fread(buf, 1, sizeof(buf) - 1, fp);
@@ -108,10 +110,18 @@ static Result write_counter(FS_Archive ar, const char *path, uint32_t value) {
 	return rc;
 }
 
-// "Not formatted" is FS module (libctru RM_FS = 17, 3ds/result.h) with description 340, the value Citra/Azahar name
-// ErrorDescription::NotFormatted (3dbrew FS error list: 0xC8A04554 when the level/summary bits are the usual ones).
+// "Not formatted" is FS module (libctru RM_FS = 17, 3ds/result.h) with description 340. Sources: Azahar
+// src/core/file_sys/errors.h (NotFormatted = 340, ResultNotFormatted, full code 0xC8A04554) and mikage-dev
+// source/processes/fs.cpp (answers 0xc8a04554 "Not formatted" for a created, unformatted save).
 // libctru has no name for it, so the module and description are matched and the level/summary bits are ignored.
 #define FIXTURE_FS_NOT_FORMATTED_DESC 340
+// "File not found" in the FS module (description 100..120 family: 112 is the one a missing file answers).
+#define FIXTURE_FS_NOT_FOUND_DESC 112
+
+// A missing counter file is a fresh counter; any other read failure is an error that stays on screen (never a fresh 1).
+static int counter_missing(Result rc) {
+	return R_MODULE(rc) == RM_FS && R_DESCRIPTION(rc) == FIXTURE_FS_NOT_FOUND_DESC;
+}
 
 // Opens the save; only the not-formatted result is followed by one format, then one more open. Any other failure goes on
 // screen in hex and nothing is formatted (an archive that opens is never formatted).
@@ -121,16 +131,20 @@ static Result open_save(FS_Archive *ar) {
 		return rc;
 	}
 	if (R_MODULE(rc) != RM_FS || R_DESCRIPTION(rc) != FIXTURE_FS_NOT_FORMATTED_DESC) {
-		set_status("save open", rc);
+		set_status(g_fix.save_status, "save open", rc);
 		return rc;
 	}
 	rc = FSUSER_FormatSaveData(ARCHIVE_SAVEDATA, fsMakePath(PATH_EMPTY, NULL), SAVE_BLOCKS, SAVE_DIRS, SAVE_FILES,
 				   SAVE_BUCKETS, SAVE_BUCKETS, true);
 	if (R_FAILED(rc)) {
-		set_status("format", rc);
+		set_status(g_fix.save_status, "format", rc);
 		return rc;
 	}
-	return FSUSER_OpenArchive(ar, ARCHIVE_SAVEDATA, fsMakePath(PATH_EMPTY, NULL));
+	rc = FSUSER_OpenArchive(ar, ARCHIVE_SAVEDATA, fsMakePath(PATH_EMPTY, NULL));
+	if (R_FAILED(rc)) {
+		set_status(g_fix.save_status, "save reopen", rc);
+	}
+	return rc;
 }
 
 // The save half: read the counter; `bump` adds one, otherwise a missing counter starts at 1; write, commit.
@@ -139,10 +153,15 @@ static void save_step(int bump) {
 	uint32_t value = 0;
 	Result rc = open_save(&ar);
 	if (R_FAILED(rc)) {
-		set_status("save open", rc);
-		return;
+		return;   // open_save already put its own result on the save line
 	}
-	if (R_FAILED(read_counter(ar, SAVE_FILE, &value))) {
+	rc = read_counter(ar, SAVE_FILE, &value);
+	if (R_FAILED(rc)) {
+		if (!counter_missing(rc)) {
+			(void)FSUSER_CloseArchive(ar);
+			set_status(g_fix.save_status, "save read", rc);
+			return;
+		}
 		value = 0;
 		bump = 1;   // no counter yet: it starts at 1 whichever key was pressed
 	}
@@ -156,7 +175,7 @@ static void save_step(int bump) {
 		g_fix.save_counter = value;
 		g_fix.save_known = 1;
 	}
-	set_status("save", rc);
+	set_status(g_fix.save_status, "save", rc);
 }
 
 static Result open_ext(FS_Archive *ar) {
@@ -172,7 +191,7 @@ static Result open_ext(FS_Archive *ar) {
 	info.saveId = EXT_SAVE_ID;
 	rc = FSUSER_CreateExtSaveData(info, EXT_DIRS, EXT_FILES, EXT_SIZE_LIMIT, 0, NULL);
 	if (R_FAILED(rc)) {
-		set_status("ext create", rc);
+		set_status(g_fix.ext_status, "ext create", rc);
 		return rc;
 	}
 	return FSUSER_OpenArchive(ar, ARCHIVE_EXTDATA, path);
@@ -183,10 +202,16 @@ static void ext_step(int bump) {
 	uint32_t value = 0;
 	Result rc = open_ext(&ar);
 	if (R_FAILED(rc)) {
-		set_status("ext open", rc);
+		set_status(g_fix.ext_status, "ext open", rc);
 		return;
 	}
-	if (R_FAILED(read_counter(ar, EXT_FILE, &value))) {
+	rc = read_counter(ar, EXT_FILE, &value);
+	if (R_FAILED(rc)) {
+		if (!counter_missing(rc)) {
+			(void)FSUSER_CloseArchive(ar);
+			set_status(g_fix.ext_status, "ext read", rc);
+			return;
+		}
 		value = 0;
 		bump = 1;   // no counter yet: it starts at 1 whichever key was pressed
 	}
@@ -197,7 +222,7 @@ static void ext_step(int bump) {
 		g_fix.ext_counter = value;
 		g_fix.ext_known = 1;
 	}
-	set_status("ext", rc);
+	set_status(g_fix.ext_status, "ext", rc);
 }
 
 void fixture_init(void) {
@@ -205,9 +230,12 @@ void fixture_init(void) {
 	read_romfs_line();
 }
 
-void fixture_frame(uint32_t held, uint32_t down) {
+void fixture_frame(uint32_t held, uint32_t down, int fixture_active) {
 	if ((held & (KEY_L | KEY_R)) == (KEY_L | KEY_R)) {
 		return;   // the test app's mode chord
+	}
+	if (!fixture_active) {
+		return;   // A and X do nothing on the still card
 	}
 	if (down & (FIXTURE_KEY_SAVE | FIXTURE_KEY_BUMP)) {
 		int bump = (down & FIXTURE_KEY_BUMP) != 0;
@@ -231,7 +259,8 @@ void fixture_draw(void) {
 		printf("ExtData counter: none\x1b[K\n");
 	}
 	printf("romfs: %s\x1b[K\n", shown);
-	printf("last: %s\x1b[K\n", g_fix.status);
+	printf("save: %s\x1b[K\n", g_fix.save_status);
+	printf("ext: %s\x1b[K\n", g_fix.ext_status);
 }
 
 void fixture_exit(void) {

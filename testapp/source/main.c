@@ -691,7 +691,7 @@ static int frame_step(app_t *a) {
 
 	hidScanInput();   // also scans the C-stick / ZL / ZR (libctru merges irst)
 	held = hidKeysHeld();
-	down = hidKeysDown(); KITCMD(kit_frame(held, down);) FIXTURE(fixture_frame(held, down);)
+	down = hidKeysDown(); KITCMD(kit_frame(held, down);) FIXTURE(fixture_frame(held, down, a->mode != MODE_STILL);)
 	now = osGetTime();
 	g_ms = (uint32_t)now;
 	if (a->mode == MODE_STILL) {

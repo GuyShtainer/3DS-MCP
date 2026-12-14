@@ -184,4 +184,42 @@ def test_the_fixture_formats_only_on_the_not_formatted_result() -> None:
     body = body[: body.index("\n}\n")]
     guard = body.index("FIXTURE_FS_NOT_FORMATTED_DESC")
     assert guard < body.index("FSUSER_FormatSaveData"), "the format must come after the not-formatted test"
-    assert 'set_status("save open", rc);' in body[guard:body.index("FSUSER_FormatSaveData")]
+    assert 'set_status(g_fix.save_status, "save open", rc);' in body[guard:body.index("FSUSER_FormatSaveData")]
+
+
+def _fixture_src() -> str:
+    return (TESTAPP / "source" / "fixture.c").read_text(encoding="utf-8")
+
+
+def test_save_and_ext_write_their_own_status_lines() -> None:
+    src = _fixture_src()
+    assert "char save_status[" in src and "char ext_status[" in src
+    save = src[src.index("static void save_step"):src.index("static Result open_ext")]
+    ext = src[src.index("static void ext_step"):src.index("void fixture_init")]
+    assert "g_fix.save_status" in save and "g_fix.ext_status" not in save
+    assert "g_fix.ext_status" in ext and "g_fix.save_status" not in ext
+    assert 'printf("save: %s' in src and 'printf("ext: %s' in src
+
+
+def test_the_not_formatted_guard_is_pinned_at_340_and_the_fs_module() -> None:
+    src = _fixture_src()
+    assert "#define FIXTURE_FS_NOT_FORMATTED_DESC 340\n" in src
+    assert "R_MODULE(rc) != RM_FS || R_DESCRIPTION(rc) != FIXTURE_FS_NOT_FORMATTED_DESC" in src
+    assert "src/core/file_sys/errors.h" in src and "source/processes/fs.cpp" in src
+    assert "3dbrew" not in src
+
+
+def test_a_counter_read_failure_is_shown_never_a_fresh_counter() -> None:
+    src = _fixture_src()
+    assert "static int counter_missing(Result rc)" in src
+    for step, line in (("static void save_step", "save_status"), ("static void ext_step", "ext_status")):
+        body = src[src.index(step):]
+        body = body[: body.index("\n}\n")]
+        assert "if (!counter_missing(rc))" in body, step
+        assert f'set_status(g_fix.{line}, "' in body[body.index("counter_missing"):], step
+        assert "if (R_FAILED(read_counter(" not in body, step
+
+
+def test_the_still_card_ignores_the_fixture_keys() -> None:
+    assert "a->mode != MODE_STILL" in (TESTAPP / "source" / "main.c").read_text(encoding="utf-8")
+    assert "if (!fixture_active)" in _fixture_src()

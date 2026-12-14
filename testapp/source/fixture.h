@@ -12,7 +12,7 @@
 #define FIXTURE_KEY_BUMP KEY_X      // the same, and add one to both counters
 
 void fixture_init(void);                                // once, after the screens: reads the romfs line. Touches no save.
-void fixture_frame(uint32_t held, uint32_t down);       // each frame: the two keys
+void fixture_frame(uint32_t held, uint32_t down, int fixture_active);   // each frame: the two keys; inactive on the still card
 void fixture_draw(void);                                // after the test app's top screen text
 void fixture_exit(void);                                // at shutdown
 
