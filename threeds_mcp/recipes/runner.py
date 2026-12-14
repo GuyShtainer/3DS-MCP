@@ -219,13 +219,14 @@ StateCheck = Callable[[], "tuple[Reason, str] | None"]  # local state only: (rea
 @dataclass(frozen=True)
 class Pins:
     """PLAN 4.4: the files pinned at ``n3ds_recipe_start``. ``cia`` maps the resolved ``.cia`` path to its ``(sha256, sha1)``,
-    ``templates`` maps a template name to its sha256. ``cia_now`` and ``template_now`` re-hash the file right now and return the
+    ``templates`` maps a template name to its sha256 and ``step_paths`` the paths each reset or threedsx step pinned. ``cia_now`` and ``template_now`` re-hash the file right now and return the
     sha256, or ``None`` when it is missing or unreadable (the wiring passes real hashers; a test passes fakes)."""
 
     cia: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     templates: Mapping[str, str] = field(default_factory=dict)
     cia_now: Callable[[str], str | None] = lambda path: None
     template_now: Callable[[str], str | None] = lambda name: None
+    step_paths: Mapping[int, tuple[str, ...]] = field(default_factory=dict)  # the paths a reset or threedsx step pinned, by step index
 
 
 def hash_file(path: str, cap: int = 1 << 30) -> tuple[str, str] | None:
@@ -598,6 +599,11 @@ class Runner:
                     path = str(call.args.get("path", ""))
                     if path not in pins.cia or pins.cia_now(path) != pins.cia[path][0]:  # an unpinned path fails closed too
                         return refuse(Reason.RECIPE_MISMATCH, "the CIA changed since recipe_start")
+            elif step.do in ("reset", "threedsx"):
+                paths = pins.step_paths.get(step.index, ())
+                if not paths or any(path not in pins.cia or pins.cia_now(path) != pins.cia[path][0] for path in paths):  # unpinned fails closed
+                    what = "the reset profile" if step.do == "reset" else "the .3dsx"
+                    return refuse(Reason.RECIPE_MISMATCH, f"{what} changed since recipe_start")
             elif step.do == "expect_screen":
                 name = str(step.params.get("template", ""))
                 if name not in pins.templates or pins.template_now(name) != pins.templates[name]:
@@ -650,6 +656,10 @@ class Runner:
             cls, reason, text, data = self._log_check(step, todo[-1], results, text, data)
         if cls is ResultClass.OK and step.do == "install":
             cls, reason, text, data = self._delivered(todo[-1], text, data)
+        if cls is ResultClass.OK and step.do == "reset":
+            cls, reason, text, data = self._delivered_reset(text, data)
+        if cls is ResultClass.OK and step.do == "threedsx":
+            cls, reason, text, data = self._delivered_3dsx(todo[-1], text, data)
         if cls is ResultClass.OK and (step.do in ("launch", "build") or (step.do == "expect_probe" and step.params.get("what") == "status")):
             cls, reason, text, data = self._observe_build(step, todo, results, text, data)
         if cls is ResultClass.OK and step.do == "audio" and step.params.get("input") == "link" and todo[-1].tool == "n3ds_audio_capture":
@@ -787,6 +797,21 @@ class Runner:
         delivered = data.get("cia_sha1")
         if pinned is not None and isinstance(delivered, str) and delivered != pinned[1]:
             return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "a different CIA was delivered", data
+        return ResultClass.OK, None, text, data
+
+    def _delivered_reset(self, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """After an OK reset, the profile's app the result names must be the recipe's app, else FAILED ``RECIPE_MISMATCH`` (the reset ran)."""
+        if data.get("app") != self.plan.recipe.app:
+            return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "the reset profile is for another app", data
+        return ResultClass.OK, None, text, data
+
+    def _delivered_3dsx(self, call: PlannedCall, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """After an OK threedsx, the sha256 of the bytes the tool sent, when it names one, must be the pinned file's, else FAILED
+        ``RECIPE_MISMATCH``. A result that names none is not judged here."""
+        pinned = self.pins.cia.get(str(call.args.get("local_file", ""))) if self.pins is not None else None
+        sent = data.get("sha256")
+        if pinned is not None and isinstance(sent, str) and sent != pinned[0]:
+            return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "a different .3dsx was sent", data
         return ResultClass.OK, None, text, data
 
     def _saved_bytes(self, data: Mapping[str, Any]) -> tuple[bytes | None, str]:

@@ -31,6 +31,7 @@ from threeds_mcp.recipes.steps import (
     StepKind,
     StepType,
     acts,
+    needs_irreversible,
     printable,
 )
 
@@ -46,7 +47,7 @@ REPEAT_TIMES = (1, 120)  # [[repeat]] times (K23, A6)
 REPEAT_EVERY_S = (10, 600)  # [[repeat]] every_s
 REPEAT_BODY_MAX = 8  # steps in a [[repeat.step]] body
 REPEAT_UNROLLED_MAX = 1024  # steps the plan unrolls a block into
-NEEDS_KNOWN = frozenset({"repeat"})  # the features this runner has; any other name in ``needs`` is RECIPE_HIDDEN (D21)
+NEEDS_KNOWN = frozenset({"repeat", "irreversible"})  # the features this runner has; any other name in ``needs`` is RECIPE_HIDDEN (D21)
 LOG_READ_RUNNING = "log_read_running"
 GDB_KILL = "gdb_kill"
 
@@ -281,6 +282,10 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
         raise _bad('a recipe with [[repeat]] declares needs = ["repeat"]')
     body = list(repeat.body) if repeat is not None else []
     final = _steps(table.get("finally", []), inputs, final=True, start=len(main) + len(body), allow_empty=True)
+    if "irreversible" not in needs:
+        unguarded = next((st for st in [*main, *body, *final] if needs_irreversible(st)), None)
+        if unguarded is not None:
+            raise _bad(f'step {unguarded.id!r} ({unguarded.do}) changes the console for good: the recipe declares needs = ["irreversible"]')
 
     flow = main + body  # the body runs after the main list: the catch, context, since and held-order rules follow that order
     _unique_ids(flow + final)
@@ -589,12 +594,17 @@ def _since_marks(main: Sequence[Step], final: Sequence[Step]) -> None:
             raise _bad(f'step {step.id!r}: since = "mark" needs an earlier mark of {step.params["log"]} in the recipe')
 
 
+RESETS_CONTEXT = frozenset({"reset", "threedsx", "plugin", "mod"})  # the app or host title changes: a screen step needs a fresh context
+
+
 def _context_before_screen(main: Sequence[Step]) -> None:
     """A screen step needs a context set first by a ``context``, ``launch`` or ``catch`` step (PLAN 4.6.1)."""
     set_ = False
     for step in main:
         if step.do in CONTEXT_SETTERS:
             set_ = True
+        elif step.do in RESETS_CONTEXT:
+            set_ = False
         elif step.do in SCREEN_STEPS and not set_:
             raise _bad(f"step {step.id!r} ({step.do}): the recipe sets no context before it (add a context step or a launch)")
 

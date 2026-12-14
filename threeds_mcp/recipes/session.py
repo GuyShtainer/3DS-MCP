@@ -15,13 +15,13 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from threeds_mcp import __version__
 from threeds_mcp.calibration import FLAG_NAMES
-from threeds_mcp.config import ConfigError, read_console_config, state_dir
+from threeds_mcp.config import ConfigError, config_dir, read_console_config, state_dir
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.manifests import default_recipes_dir
 from threeds_mcp.recipes import evidence
@@ -42,6 +42,7 @@ from threeds_mcp.recipes.runner import (
     store_hooks,
 )
 from threeds_mcp.recipes.schema import RecipeError
+from threeds_mcp.reset_to import ProfileError, load_profile
 from threeds_mcp.run import evidence as run_evidence
 from threeds_mcp.run.effects import EffectLedger
 from threeds_mcp.run.results import ResultsContext
@@ -193,13 +194,39 @@ def _unpinnable(what: str, path: str) -> str:
     return f"{what} cannot be read to pin it"
 
 
-def make_pins(plan: Plan, templates: Callable[[], Path]) -> Pins:
-    """PLAN 4.4: pin every ``.cia`` an install step names (sha256 and sha1) and every template an expect_screen step names, now.
-    A file that cannot be read is RECIPE_MISMATCH (nothing opened). ``cia_now`` and ``template_now`` re-hash it at the step."""
+def _reset_paths(profile: str, directory: Path) -> tuple[str, ...]:
+    """The files a reset step depends on: its profile file, then the ``cia`` the profile names. Empty when the profile cannot be loaded."""
+    try:
+        prof = load_profile(profile, directory)
+    except ProfileError:
+        return ()
+    return (str(directory / f"{profile}.toml"), *((prof.cia,) if prof.cia is not None else ()))
+
+
+def make_pins(plan: Plan, templates: Callable[[], Path], profiles: Callable[[], Path]) -> Pins:
+    """PLAN 4.4: pin every ``.cia`` an install step names (sha256 and sha1), every template an expect_screen step names, every ``.3dsx``
+    a threedsx step sends and, per reset step, the profile file and the ``cia`` it names, now. A file that cannot be read is
+    RECIPE_MISMATCH (nothing opened); a reset profile that cannot be read is left unpinned, so the step's precondition fails closed.
+    ``cia_now`` and ``template_now`` re-hash a file at the step; ``step_paths`` says which paths each step pinned."""
     cia: dict[str, tuple[str, str]] = {}
     names: set[str] = set()
+    step_paths: dict[int, tuple[str, ...]] = {}
     for planned in plan.steps:
-        if planned.step.do == "install":
+        if planned.step.do == "reset":
+            paths = _reset_paths(str(planned.step.params.get("profile", "")), profiles())
+            pinned = {path: hashed for path in paths if (hashed := hash_file(path)) is not None}
+            if paths and len(pinned) == len(paths):  # one unreadable file leaves the whole step unpinned
+                cia.update(pinned)
+                step_paths[planned.step.index] = paths
+        elif planned.step.do == "threedsx":
+            for call in planned.calls:
+                path = str(call.args.get("local_file", ""))
+                hashed = hash_file(path)
+                if hashed is None:
+                    raise RunnerRefused(Reason.RECIPE_MISMATCH, _unpinnable(f"the .3dsx of step {planned.step.id!r}", path))
+                cia[path] = hashed
+                step_paths[planned.step.index] = (path,)
+        elif planned.step.do == "install":
             for call in planned.calls:
                 path = str(call.args.get("path", ""))
                 hashed = hash_file(path)
@@ -219,7 +246,7 @@ def make_pins(plan: Plan, templates: Callable[[], Path]) -> Pins:
         hashed = hash_file(path)
         return hashed[0] if hashed is not None else None
 
-    return Pins(cia, shown, cia_now, lambda name: template_sha256(templates(), name))
+    return Pins(cia, shown, cia_now, lambda name: template_sha256(templates(), name), step_paths)
 
 
 # ---------------------------------------------------------------------------------------------- services
@@ -236,12 +263,13 @@ class RecipeServices:
     overrides_left: Callable[[], list[str]]
     templates: Callable[[], Path]
     emulator: bool = False
+    profiles: Callable[[], Path] = field(default_factory=lambda: lambda: config_dir() / "profiles")  # the reset profiles folder
 
     @classmethod
     def from_wiring(cls, wiring: Any, gate: Any, registry: Any, *, templates: Callable[[], Path] | None = None) -> RecipeServices:
         return cls(wiring.console, gate, registry, wiring.effects, wiring.arming, wiring.client,
                    wiring.overrides_left if wiring.overrides_left is not None else (lambda: []),
-                   templates or (lambda: state_dir() / "templates"))  # fmt: skip
+                   templates or (lambda: state_dir() / "templates"), profiles=lambda: config_dir() / "profiles")  # fmt: skip
 
     def loader(self) -> RecipeLoader:
         return recipe_loader(self.console.calibration)
@@ -293,7 +321,7 @@ def start_recipe(
     other calls running (default ``gate.in_flight``)."""
     gate, console = services.gate, services.console
     try:
-        pins = make_pins(plan, services.templates)
+        pins = make_pins(plan, services.templates, services.profiles)
     except BaseException:
         watch.disarm()
         raise

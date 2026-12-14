@@ -15,7 +15,10 @@ AppState = Literal["unknown", "running", "not_running"]
 
 # Steps after which the app may have started or ended whatever their result (PLAN 4.6.4 v4, v6): a person, a reset, a script,
 # a patched title or an error-screen reboot may start or end the app.
-UNSETTLING_STEPS = frozenset({"ask_human", "reset", "script", "override", "plugin", "mod", "mem_write", "mem_freeze"})
+UNSETTLING_STEPS = frozenset({"ask_human", "reset", "threedsx", "script", "override", "plugin", "mod", "mem_write", "mem_freeze"})
+# Of those, the steps that start the manifest's app themselves (reset launches it; a plugin or a mod run launches it): after one
+# that sent state, a finally ``close`` has an app to close. A threedsx runs inside the loader's host title, so it is not here.
+STARTS_APP = frozenset({"reset", "plugin", "mod"})
 
 
 class AppTracker:
@@ -24,6 +27,7 @@ class AppTracker:
     def __init__(self) -> None:
         self.state: AppState = "unknown"
         self.launch_or_input = False  # a launch or an input step sent state earlier in this run (the finally close rule)
+        self.host_run = False  # a threedsx sent a file: the .3dsx runs in the loader's host title, which no close or processes step can prove ended
 
     def describe(self) -> str:
         return self.state
@@ -47,6 +51,10 @@ class AppTracker:
             return
         if do in UNSETTLING_STEPS or (do == "crash_check" and errf_leg):
             self.state = "unknown"
+            if do in STARTS_APP and sent_state:
+                self.launch_or_input = True
+            if do == "threedsx" and sent_state:
+                self.host_run = True
             return
         if do in INPUT_STEPS:
             if sent_state:
@@ -60,6 +68,8 @@ class AppTracker:
             return
         if cls != "OK":
             return
+        if self.host_run and (do in ("catch_end", "processes") or (do in STEP_TYPES and STEP_TYPES[do].proves_closed)):
+            return  # the state stays unknown: nothing here proves a host-run .3dsx ended
         if do == "catch_end":
             if killed:
                 self.state = "not_running"

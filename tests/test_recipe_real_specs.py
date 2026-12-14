@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tests.recipe_rf_support import ALL_FLAGS, MINI, SMOKE, TESTAPP_TITLE_ID, flags_of, make_manifest, sdk_validator, shipped_manifest
-from threeds_mcp.config import ConsoleConfig, write_console_config
+from threeds_mcp.config import ConsoleConfig, config_dir, write_console_config
 from threeds_mcp.recipes.plan import plan, tool_parameters
 from threeds_mcp.recipes.schema import RecipeError, parse_recipe
 from threeds_mcp.recipes.steps import STEP_TYPES
@@ -105,12 +105,26 @@ def test_n8_every_built_kind_plans_against_the_real_wired_specs(real):
     smoke = run(real, SMOKE, name="smoke", inputs=INPUTS)
     carried = {p.step.do for p in smoke.steps}
     built = {d for d, t in STEP_TYPES.items() if t.built and not t.refused}
-    assert not (built - carried - set(EXTRA)) - {"script"}, built - carried - set(EXTRA)
+    assert not (built - carried - set(EXTRA)) - {"script", "reset", "threedsx"}, built - carried - set(EXTRA)
     for kind, (step, final) in EXTRA.items():
         got = run(real, MINI + f"[[step]]\n{step}\n{final}")
         assert got.main_steps[-1].budget_s >= 0 and got.tools_called, kind
     text = MINI.replace("[build]", '[inputs.f]\nkind = "text"\n[build]') + '[[step]]\ndo = "script"\nfile = { input = "f" }\n'
     assert run(real, text, inputs={"f": "/work/script.bin"}).tools_called
+
+
+IRREV = MINI.replace("[build]", 'needs = ["irreversible"]\n[inputs.f]\nkind = "text"\n[build]')
+
+
+def test_n8_reset_and_threedsx_plan_against_the_real_wired_specs_under_the_irreversible_guard(real):
+    """A3: the two irreversible kinds the SMOKE does not carry (they need ``needs = ["irreversible"]``)."""
+    (config_dir() / "profiles").mkdir()
+    (config_dir() / "profiles" / "p1.toml").write_text('app = "testapp"\n', encoding="utf-8")
+    got = run(real, IRREV + '[[step]]\ndo = "reset"\nprofile = "p1"\n', inputs={"f": "x"})
+    assert got.steps[-1].calls[0].tool == "n3ds_reset_to" and got.steps[-1].calls[0].args == {"profile": "p1", "app": "testapp"}
+    got = run(real, IRREV + '[[step]]\ndo = "threedsx"\nfile = { input = "f" }\n', inputs={"f": "/work/tool.3dsx"})
+    call = got.steps[-1].calls[0]
+    assert call.tool == "n3ds_3dsx_run" and call.args["route"] == "3dslink" and call.args["local_file"] == "/work/tool.3dsx"
 
 
 # ---------------------------------------------------------------- K7-4 A1: the finally cap is 300 s
