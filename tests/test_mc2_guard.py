@@ -1,6 +1,7 @@
 """MC-2: guard protocol 3 (MULTI-CONSOLE 2.6): one engine per console, the host digest, ops that name an id, the clear under latch.lock."""
 
 import json
+import multiprocessing
 import socket
 from pathlib import Path
 import threading
@@ -14,8 +15,11 @@ from threeds_mcp.hostdigest import host_digest
 from threeds_mcp.ir import NEUTRAL_PACKET, build_packet
 from threeds_mcp.script import press
 from threeds_mcp.server import latchfiles
+from threeds_mcp.server.latchfiles import clear_entries, read_entries, write_pending
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.facade import GuardStatus
+from tests.fakes.guard import FakeGuard
+from tests.server_helpers import build
 from tests.test_guard_engine import FakeClock, type_keys
 
 HOSTS = {"n1": "192.0.2.1", "n2": "192.0.2.2"}
@@ -274,6 +278,58 @@ def test_e_and_n_reach_every_console(pair):
     assert first.status == "aborted" and second.status == "aborted"
 
 
+# ---- R2-S2 across two real processes ----------------------------------------------------
+
+PROCESS_ROUNDS = 50
+BARRIER_WAIT_S = 30.0
+
+
+def _clearing_process(directory, start, go, done, rounds):
+    """The guard's side: read what the human is shown, wait for the other side, then clear exactly that."""
+    for _ in range(rounds):
+        start.wait(BARRIER_WAIT_S)
+        shown = read_entries(Path(directory) / "latch-pending.json") or []
+        go.wait(BARRIER_WAIT_S)
+        clear_entries(Path(directory), shown)
+        done.wait(BARRIER_WAIT_S)
+
+
+def _appending_process(directory, start, go, done, rounds):
+    """The server's side: a play that latches appends its reason at the same instant."""
+    for round_no in range(rounds):
+        start.wait(BARRIER_WAIT_S)
+        go.wait(BARRIER_WAIT_S)
+        write_pending(f"late{round_no}", Path(directory), console_id="n2")
+        done.wait(BARRIER_WAIT_S)
+
+
+def test_a_clear_and_an_append_in_two_processes_never_lose_a_reason(tmp_path):
+    """R2-S2 across processes (50 rounds, spawn context, a barrier each): the clear and the append share ``latch.lock``, so the
+    reason added while the list was shown is never lost and the reason shown never comes back."""
+    ctx = multiprocessing.get_context("spawn")
+    start, done = ctx.Barrier(3), ctx.Barrier(3)
+    go = ctx.Barrier(2)
+    args = (str(tmp_path), start, go, done, PROCESS_ROUNDS)
+    workers = [ctx.Process(target=_clearing_process, args=args), ctx.Process(target=_appending_process, args=args)]
+    for worker in workers:
+        worker.start()
+    try:
+        for round_no in range(PROCESS_ROUNDS):
+            (tmp_path / "latch-pending.json").unlink(missing_ok=True)
+            write_pending(f"g{round_no}", tmp_path, console_id="n2")
+            start.wait(BARRIER_WAIT_S)
+            done.wait(BARRIER_WAIT_S)
+            entries = read_entries(tmp_path / "latch-pending.json") or []
+            assert [e.text for e in entries] == [f"late{round_no}"], round_no
+    finally:
+        for worker in workers:
+            worker.join(BARRIER_WAIT_S)
+            if worker.is_alive():
+                worker.terminate()
+    assert all(worker.exitcode == 0 for worker in workers)
+
+
+
 # ---- the client side: B1, the protocol-2 rule ----------------------------------------
 
 
@@ -285,6 +341,28 @@ def test_protocol_2_serves_only_n1_alone():
     assert guard.needs_protocol_3 is True
     guard.expected_ids = ("n2",)  # one enabled console that is not n1: protocol 2 knows only n1
     assert guard.needs_protocol_3 is True
+
+
+class _Protocol2Guard(FakeGuard):
+    """The fake guard with the real client rule: protocol 2 serves one enabled console, ``n1`` alone (B1)."""
+
+    expected_ids: tuple[str, ...] = ("n1",)
+    needs_protocol_3 = AsyncGuard.needs_protocol_3
+
+
+@pytest.mark.anyio
+async def test_the_gate_refuses_a_protocol_2_guard_with_two_enabled_consoles_and_takes_it_with_n1_alone(isolated_env):
+    h = build()
+    h.rig.guard.__class__ = _Protocol2Guard
+    h.rig.guard.protocol = 2
+    h.rig.guard.expected_ids = ("n1", "n2")
+    result = await h.call("n3ds_t_press")
+    text = result.content[0].text
+    assert result.is_error and "REFUSED guard_too_old" in text and "guard protocol 2, need 3" in text
+    assert h.rig.guard.plays == []  # nothing was sent
+    h.rig.guard.expected_ids = ("n1",)
+    result = await h.call("n3ds_t_press")
+    assert not result.is_error and result.content[0].text.startswith("OK") and len(h.rig.guard.plays) == 1
 
 
 @pytest.mark.anyio
