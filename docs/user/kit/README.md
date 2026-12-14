@@ -26,13 +26,16 @@ Shared pages.
 - [when-a-tool-says-no.md](when-a-tool-says-no.md): the kit's refusals and what each one wants.
 - [examples/](examples/): a manifest and a recipe for each kind; the test suite loads every one with the real loaders.
 
-Before any of this: the console runs Luma3DS with the Rosalina-MCP add-on, and `3ds-mcp setup` has been run once
-on your computer (`3ds-mcp setup --help`). The server never needs your console's address in a file you commit.
+Before any of this: the console runs Luma3DS with the Rosalina-MCP add-on, and `3ds-mcp setup --host <console-ip>` has
+been run once on your computer (`3ds-mcp setup --help`). The server never needs your console's address in a file you commit.
 Pairing is done once with `3ds-mcp pair <console-ip> <code>`; the code is on the console's screen and is never
 written into a page, a commit or a chat. Then run `3ds-mcp doctor` on your computer: it reads only, and prints one line
 per check, each one ok, a fix, or "not checked" (something only the console or the kit app can say). Exit code 0 means
 no line names a fix; it does not mean ready, since the "not checked" lines are never looked at. Exit code 1 means a
 line names a fix: do it and run the doctor again. Stop the server first: a running server holds the console's link.
+
+The state folder these pages mention is `~/.local/state/3ds-mcp` (or the folder named by `THREEDS_MCP_STATE_DIR`).
+A manifest goes in `<state folder>/manifests/<name>.toml`; a recipe goes in `<state folder>/recipes/<app>/<name>.toml`.
 
 A tool name in these pages is the name Claude sees. Use `n3ds_manifest_accept`, `n3ds_recipe_check`, and the rest
 as written. The kit tools (`n3ds_kit_status`, `n3ds_kit_save`, `n3ds_kit_locale`, `n3ds_plugin_run`, `n3ds_mod_run`)
