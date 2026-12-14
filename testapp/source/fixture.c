@@ -208,7 +208,7 @@ void fixture_frame(uint32_t held, uint32_t down) {
 
 void fixture_draw(void) {
 	char shown[LINE_MAX_SHOWN + 1];
-	(void)snprintf(shown, sizeof(shown), "%s", g_fix.romfs_ok ? g_fix.romfs_line : "(none)");
+	(void)snprintf(shown, sizeof(shown), "%.*s", (int)LINE_MAX_SHOWN, g_fix.romfs_ok ? g_fix.romfs_line : "(none)");
 	printf("\nA: make save+ExtData  X: both +1\x1b[K\n");
 	if (g_fix.save_known) {
 		printf("save counter: %lu\x1b[K\n", (unsigned long)g_fix.save_counter);
