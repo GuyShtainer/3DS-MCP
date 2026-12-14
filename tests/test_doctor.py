@@ -379,3 +379,11 @@ def test_gather_without_config_does_not_hang(monkeypatch, tmp_path):
 def test_each_check_returns_a_named_result(check):
     out = check(good())
     assert out.name and out.status in (OK, FIX, NOT_CHECKED) and out.line().startswith(out.name)
+
+
+def test_n2_a_kit_manifest_with_a_wrong_process_name_is_named_with_the_value_to_set():
+    """K16-FIXN2: a process_name whose key is not `3ds-mcp` never matches the listed kit; the line names the value to set."""
+    line = doctor.check_kit_app(good(kit_process_name="MYKITAPP"))
+    assert line.status == FIX and 'process_name = "3DS-MCP"' in line.text and "MYKITAPP" in line.text
+    for right in ("3DS-MCP", "3DS-MCP kit", "3ds-mcp "):  # the menu name cuts to the same key
+        assert doctor.check_kit_app(good(kit_process_name=right)).status == NOT_CHECKED

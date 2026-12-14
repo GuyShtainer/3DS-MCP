@@ -21,6 +21,7 @@ from threeds_mcp.link import armstate, frames
 from threeds_mcp.link import client as link
 from threeds_mcp.link.client import HelloR, LinkTarget
 from threeds_mcp.link.detect import CAP_ARM, CAP_GRANTS, CAP_TITLE_LIST
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.server.fixlines import FIX_LINES
 from threeds_mcp.server.results import Reason
 
@@ -131,6 +132,7 @@ class Facts:
     catch_default: bool = False
     netloader: str = "no_host"  # open | closed | no_host
     kit_manifest: bool = True  # an accepted manifest names the kit title (False: the kit is not set up)
+    kit_process_name: str | None = None  # that manifest's process_name (None: no such manifest)
 
 
 # ------------------------------------------------------------------------------------------------------------- the checks
@@ -244,10 +246,16 @@ def check_helper_abi(facts: Facts) -> CheckResult:
     return _ok(name, "as of the last boot: " + ", ".join(found))
 
 
+KIT_PROCESS_NAME: Final = "3DS-MCP"  # the kit app's exheader codeset name, as osdata lists it (trailing blank stripped)
+
+
 def check_kit_app(facts: Facts) -> CheckResult:
     name = "kit app"
     if not facts.kit_manifest:
         return _ok(name, "kit not set up: no accepted manifest names the kit title; nothing to check unless you use the kit")
+    if facts.kit_process_name is not None and process_key(facts.kit_process_name) != process_key(KIT_PROCESS_NAME):
+        return _fix(name, None, f'Set process_name = "{KIT_PROCESS_NAME}" in the kit manifest (the console lists the first 8 characters '
+                    "of the built title, not the menu name)", f'the kit manifest says process_name = "{facts.kit_process_name}"', concrete=True)
     if facts.reviewed_count == 0 or facts.review_faults:
         detail = "; ".join(facts.review_faults) if facts.review_faults else "kitapp/REVIEWED-HASHES.txt holds no reviewed build"
         return _fix(name, Reason.KIT_HASH_UNREVIEWED, "Install the kit app build the security review passed.", detail)
@@ -435,9 +443,10 @@ def gather(host_override: str | None = None) -> Facts:
     except (OSError, ValueError):
         rows = []
     netloader = "no_host" if host is None else ("open" if tcp_open(host, NETLOADER_PORT) else "closed")
+    kit = next((m for m in accepted if m.title_id and int(m.title_id, 16) == kit_guard.KIT_TITLE_ID), None)
     return Facts(console, projects, len(accepted), hosts, kit_guard.KIT_TITLE_ID, len(rows),
-                 tuple(kit_guard.check_review_files(rows)), CATCH_DEFAULT, netloader,
-                 any(m.title_id and int(m.title_id, 16) == kit_guard.KIT_TITLE_ID for m in accepted))
+                 tuple(kit_guard.check_review_files(rows)), CATCH_DEFAULT, netloader, kit is not None,
+                 kit.process_name if kit is not None else None)
 
 
 __all__ = ["CHECKS", "CheckResult", "ConsoleFacts", "Facts", "ProjectFacts", "ReadFail", "check_pairing", "exit_code", "gather", "run_checks"]
