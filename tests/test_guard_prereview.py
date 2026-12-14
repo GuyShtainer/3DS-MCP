@@ -245,7 +245,7 @@ def test_held_terminal_escapes_in_name_question_tool_and_reasons_never_reach_the
 
 def test_held_latch_op_cannot_clear_and_a_second_reason_does_not_replace_the_first(udp_receiver):
     with LiveGuard(udp_receiver, guard_socket_path()) as live:
-        for payload in ({"op": "latch", "reason": "first"}, {"op": "latch", "reason": "second"},
+        for payload in ({"op": "latch", "id": "n1", "reason": "first"}, {"op": "latch", "id": "n1", "reason": "second"},
                         {"op": "latch", "clear": True}, {"op": "clear"}, {"op": "unlatch"}):  # fmt: skip
             _raw(live, payload)
         assert live.engine.latch_state() == (True, "first")
