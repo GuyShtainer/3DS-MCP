@@ -114,7 +114,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.CATCH_LEFT: ("a catch and its breakpoints are still on; n3ds_catch_end clears them.", frozenset({R, F})),
     Reason.LINK_DROPPED: ("the console restarted and the app is gone; start the run again.", frozenset({F})),
     # K12
-    Reason.KIT_ABSENT: ("the kit app is not installed with a reviewed hash; install it (K16 hand setup page).", frozenset({R})),
+    Reason.KIT_ABSENT: ("the kit app is not installed with a reviewed hash; install it (docs/user/kit/hand-setup.md).", frozenset({R})),
     Reason.KIT_HASH_UNREVIEWED: ("Install the kit app build the security review passed; a new build waits for its review.", frozenset({R})),
     Reason.KIT_REFUSED: ("The kit app refused (its reason is above); n3ds_kit_status shows what it allows.", frozenset({R})),
     Reason.KIT_NO_RESULT: ("The kit app left no result; read its journal (n3ds_kit_status) before anything else, then the human clears the latch.", frozenset({U})),

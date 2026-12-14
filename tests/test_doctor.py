@@ -171,6 +171,11 @@ def test_the_doctor_help_says_exit_zero_is_not_ready():
     assert "exit 0 does not mean ready" in help_text and "takes no machine lock" in help_text
 
 
+def test_the_kit_absent_fix_line_names_the_page_a_developer_can_open():
+    line = FIX_LINES[Reason.KIT_ABSENT][0]
+    assert "docs/user/kit/hand-setup.md" in line and "K16" not in line
+
+
 def test_kit_app_installed_reviewed_and_not():
     assert doctor.check_kit_app(good()).status == NOT_CHECKED  # installed + reviewed; hash and protect list unreadable
     assert "protect list" in doctor.check_kit_app(good()).text
