@@ -945,6 +945,7 @@ class KeyHandler:
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
         self._key_ask: KeyAsk | None = None  # the open key prompt's drawn mark (a grant's is renewed by every digit)
         self._target: Client | None = None  # the client a grant or bind prompt names
+        self._choices: list[GuardEngine] = []  # the latched consoles a clear-id prompt numbered
         self._clear_target: GuardEngine | None = None  # the console a clear prompt names (``c``)
         self._shown: tuple[str | None, list[Entry]] = (None, [])  # the reasons that console's clear prompt showed: only these are cleared
         self.fit_check: Callable[[], bool] | None = None  # set by the window painter: does the prompt fit now
@@ -1036,8 +1037,10 @@ class KeyHandler:
             elif len(self.engine.all_engines()) == 1:
                 self._ask_clear(latched[0])
             else:  # several consoles: ask for one id; there is no "clear all" (S3)
-                self._open("clear_id")
-                self.message = "latched: " + "; ".join(f"{e.console_id} ({reasons_text(e.latch_snapshot())})" for e in latched) + ". id to clear? "
+                self._open("clear_id")  # picked by number: e, n and q are abort keys at every moment, so an id like n2 cannot be typed
+                self._choices = latched
+                self.message = "latched: " + "; ".join(f"{i}) {e.console_id} ({reasons_text(e.latch_snapshot())})"
+                                                       for i, e in enumerate(latched, 1)) + ". number to clear? "  # fmt: skip
 
     def _ask_clear(self, target: GuardEngine) -> None:
         """Show ``target``'s full list of reasons and ask for a y; the list shown is the only thing a y will clear."""
@@ -1048,7 +1051,7 @@ class KeyHandler:
         self.message = f"clear the latch ({which}{reasons_text(self._shown)})? (y/Esc) "
 
     def _clear_id_key(self, key: str) -> None:
-        if key.isalnum() and key.isascii() and len(self.prompt_text) < 4:
+        if key.isdigit() and key.isascii() and len(self.prompt_text) < 2:
             self.prompt_text += key
             self._key_ask = KeyAsk()
         elif key in ("\x7f", "\b"):
@@ -1060,8 +1063,9 @@ class KeyHandler:
         elif key in ("\r", "\n"):
             if not self._may_answer(self._key_ask):
                 return
-            target = self.engine.member(self.prompt_text)
+            choices, number = self._choices, self.prompt_text
             self._close_prompt()
+            target = choices[int(number) - 1] if number.isdigit() and 0 < int(number) <= len(choices) else None
             if target is None or not target.latch_state()[0]:
                 self.message = "no such latched console"
             else:

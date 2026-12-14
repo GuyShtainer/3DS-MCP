@@ -309,7 +309,7 @@ def _neutral_one(console_id: str, *, with_stop: bool) -> int:
     """`neutral` / `stop` with ``--console``: the id's own host; the line names the id, never the address."""
     host = resolve_host(None, console_id)
     if with_stop:
-        print("guard aborted" if guardclient.abort().get("ok") else "guard not reachable; sending neutral directly")
+        print("guard aborted" if guardclient.abort(console_id=console_id).get("ok") else "guard not reachable; sending neutral directly")
     print(f"{console_id}: sent {send_neutral(host, ir_port(host))} neutral packets")
     return 0
 
