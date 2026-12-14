@@ -14,7 +14,7 @@ Run = Callable[[list[str]], str]
 
 def system_run(argv: list[str]) -> str:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False)  # noqa: S603 - a fixed argv, no shell
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=False)  # noqa: S603 - a fixed argv, no shell
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout

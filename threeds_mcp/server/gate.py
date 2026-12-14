@@ -20,6 +20,8 @@ user's real stop.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import hashlib
 import logging
@@ -475,6 +477,22 @@ class FenceToken:
         self.taken += 1
         return True
 
+    def for_step(self, tool: str) -> FenceToken:
+        """MC-3: the token for one step (a tool body) of the call this token proves. It carries the same tool-use id, so a gate that took
+        the call's token can run the tools of ``n3ds_group`` without a second hook record; the parent counts it as taken."""
+        self.taken += 1
+        return FenceToken(tool, self.tool_use_id)
+
+
+class GateBusy(Exception):
+    """``Gate.hold`` found the console's mutex taken within its short try (MC-3: ``n3ds_group`` takes every member's gate or none)."""
+
+
+#: The gates (by ``id``) whose mutex the current task holds through ``Gate.hold``: a call run inside it passes the gate's other checks and
+#: skips only the mutex it already holds (``n3ds_group`` runs each member's tool bodies one after another inside one hold).
+_HELD: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar("threeds_mcp_held_gates", default=frozenset())
+HOLD_TRY_S = 0.5
+
 
 class Gate:
     """Owns the console mutex and the machine lock; runs tools through the seven checks."""
@@ -631,6 +649,24 @@ class Gate:
         if not verdict.allowed:
             return self._finish(refused(Reason.FENCE_NO_RECORD, verdict.reason))
         return FenceToken(spec.name, tool_use_id)
+
+    @asynccontextmanager
+    async def hold(self, token: FenceToken, tool: str, tool_use_id: str | None, try_s: float = HOLD_TRY_S) -> AsyncIterator[None]:
+        """Take this console's mutex for a whole group action (MULTI-CONSOLE 3.1, MC-3). The dispatcher's one ``token`` must be for ``tool``
+        and ``tool_use_id`` (else ``PermissionError``; the caller refuses ``FENCE_NO_RECORD``). The mutex is tried for ``try_s`` only: taken,
+        ``GateBusy``. Inside the ``with``, calls of this task through ``run`` skip the mutex they already hold."""
+        if not token.take(tool, tool_use_id):
+            raise PermissionError("the dispatcher's fence token does not match this call")
+        with anyio.move_on_after(try_s) as scope:
+            await self._mutex.acquire()
+        if scope.cancelled_caught:
+            raise GateBusy
+        mark = _HELD.set(_HELD.get() | {id(self)})
+        try:
+            yield
+        finally:
+            _HELD.reset(mark)
+            self._mutex.release()
 
     async def run(
         self, spec: ToolSpec, args: Mapping[str, Any], body: Body, tool_use_id: str | None = None,
@@ -818,7 +854,7 @@ class Gate:
             return self._finish(refused(Reason.STATE_DIR_UNUSABLE, f"{type(exc).__name__}: {exc}"))
         if holder is not None:
             return self._finish(refused(Reason.LOCK_HELD, f"held by pid {holder.pid} in {holder.session_dir}"))
-        async with self._mutex:
+        async with (contextlib.nullcontext() if id(self) in _HELD.get() else self._mutex):  # MC-3: a group action holds it already
             self._token = anyio.lowlevel.current_token()
             if (job := self._job_probe()) is not None and spec.name not in JOB_PASSES:
                 return self._finish(refused(Reason.BUSY, f"folder copy {job} is running; n3ds_job_cancel or wait"))

@@ -7,6 +7,7 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -56,8 +57,15 @@ LinkFactory = Callable[[link.LinkTarget], link.Link]
 _default_factory = default_link_factory  # the neutral step is wired in (PLAN 4.3: before NET_RELEASE and REBOOT)
 
 
+#: ``n3ds_group release`` (MULTI-CONSOLE 3.1, R2-B2) runs this tool body with a send bound B and its group id set here: the link then waits at most B
+#: for the reply (never the reconnect settle), the budget is B plus the link's margin, and the release record carries the gid. Unset: as always.
+RELEASE_GROUP: contextvars.ContextVar[tuple[float, str] | None] = contextvars.ContextVar("threeds_mcp_release_group", default=None)
+
+
 def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:
-    """The console is away for the minutes asked, and a lost reply is settled up to a minute after that."""
+    """The console is away for the minutes asked, and a lost reply is settled up to a minute after that. Inside a group release: B plus the margin."""
+    if (bound := RELEASE_GROUP.get()) is not None:
+        return ToolBudget.of(bound[0] + SETTLE_MARGIN_S + 5.0)
     try:
         minutes = min(max(int(arguments.get("minutes", 0)), 0), 60)
     except (TypeError, ValueError):
@@ -256,7 +264,7 @@ def build_link_tools(
         # "latched" is a constant False: the gate refuses every console tool while a latch is set (gate.py _check_status), so
         # this body never runs under one.
         readings = {"battery_pct": status.battery_pct, "charging": status.charging, "sd_free": status.sd_free,
-                    "latched": False, "route": "link", "boot_count": status.boot_count}  # fmt: skip  # X9: read-only, from STATUS; a recipe's drops_link compares it
+                    "latched": False, "route": "link", "boot_count": status.boot_count, "ticks": status.ticks}  # fmt: skip  # X9: read-only, from STATUS; a recipe's drops_link compares it
         if problems:
             return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems), readings)
         return ok("preflight: go", **readings)
@@ -291,11 +299,15 @@ def build_link_tools(
             return held
         if not 1 <= minutes <= 60:
             return refused(Reason.BAD_ARGUMENT, "minutes are 1 to 60")
+        grouped = RELEASE_GROUP.get()  # read here: the link call runs in a worker thread
+
+        def call(lk: link.Link, b: float) -> link.Settled:
+            return lk.net_release(minutes, reply_bound_s=grouped[0]) if grouped is not None else lk.net_release(minutes, b)
+
         if release is None:
-            return await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
-                                       lambda lk, b: lk.net_release(minutes, b), lost_after=True)
+            return await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min", call, lost_after=True)
         try:  # L5 (B3): the record is down, fsynced, before the frame goes out; if it cannot be written nothing is sent
-            release.before_send(minutes)
+            release.before_send(minutes, grouped[1]) if grouped is not None else release.before_send(minutes)
         except OSError as exc:
             return refused(Reason.STATE_DIR_UNUSABLE, f"the release record could not be written ({type(exc).__name__}); nothing was sent")
         seen: list[link.Settled] = []
@@ -310,7 +322,7 @@ def build_link_tools(
                 release.after_reply("failed")  # an explicit answer: the link stayed up, nothing is away
 
         result = await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
-                                     lambda lk, b: lk.net_release(minutes, b), lost_after=True, on_settled=note)
+                                     call, lost_after=True, on_settled=note)
         if not seen:  # the route or the key refused before any frame: nothing was sent
             release.after_reply("refused")
         return result

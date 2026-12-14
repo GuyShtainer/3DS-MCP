@@ -67,6 +67,11 @@ class MemberOps(Protocol):
     async def read_file(self, name: str) -> bytes | None: ...  # None when absent; at most 256 KiB + 1 is read
 
 
+@contextlib.asynccontextmanager
+async def _no_hold(ids: Sequence[str]) -> Any:
+    yield
+
+
 def _no_bound(seconds: float) -> AbstractContextManager[Any]:
     return anyio.fail_after(seconds)
 
@@ -93,25 +98,31 @@ class GroupSession:
 class GroupTool:
     """One instance per server. ``members(gid)`` returns the ``MemberOps`` of a group's members in id order (the group file's list)."""
 
-    def __init__(self, *, members: Callable[[str | None], tuple[str, Sequence[MemberOps]] | ToolResult],
-                 hold: Callable[[Sequence[str]], AbstractAsyncContextManager[Any]],
-                 now: Callable[[], float], bound: Callable[[float], AbstractContextManager[Any]] = _no_bound) -> None:  # fmt: skip
+    def __init__(self, *, now: Callable[[], float], members: Callable[[str | None], tuple[str, Sequence[MemberOps]] | ToolResult] | None = None,
+                 hold: Callable[[Sequence[str]], AbstractAsyncContextManager[Any]] | None = None,
+                 bound: Callable[[float], AbstractContextManager[Any]] = _no_bound) -> None:  # fmt: skip
+        """``members`` and ``hold`` are the tool's own (tests); a dispatcher passes both per call to ``call`` instead (they hold that call's fence token)."""
         self._members = members
         self._hold = hold
         self._now = now
         self._bound = bound
         self.sessions: dict[str, GroupSession] = {}
 
-    async def call(self, action: str, gid: str | None = None, **args: Any) -> ToolResult:
+    async def call(self, action: str, gid: str | None = None, *, hold: Callable[[Sequence[str]], AbstractAsyncContextManager[Any]] | None = None,
+                   resolved: tuple[str, Sequence[MemberOps]] | None = None, **args: Any) -> ToolResult:  # fmt: skip
+        """Run one action. ``hold`` and ``resolved`` (the group id and its members) are this call's own: the dispatcher passes the hold that takes
+        every member's gate with the call's one fence token, and the members built for it."""
         if action not in ("prepare", "release", "verdict"):
             return refused(Reason.BAD_ARGUMENT, "action is prepare, release or verdict")
-        got = self._members(gid)
+        got = resolved if resolved is not None else self._members(gid) if self._members is not None else None
+        if got is None:
+            return refused(Reason.INTERNAL, "n3ds_group has no members to run on")
         if isinstance(got, ToolResult):
             return got
         gid, ops = got
         ops = sorted(ops, key=lambda m: m.console_id)
         try:
-            async with self._hold([m.console_id for m in ops]):
+            async with (hold or self._hold or _no_hold)([m.console_id for m in ops]):
                 return await getattr(self, f"_{action}")(gid, ops, **args)
         except Busy as busy:
             return refused(Reason.BUSY, f"{busy.member} is busy with another call; nothing was sent to anyone")
@@ -243,7 +254,12 @@ class GroupTool:
 
     async def _release_one(self, member: MemberOps, session: GroupSession, lines: dict[str, str]) -> ToolResult | None:
         cid = member.console_id
-        now_boot = await member.boot_count()
+        try:
+            now_boot = await member.boot_count()
+        except g.GroupError as exc:  # no STATUS reading: the boot count is unproven, so the sequence stops (fail closed)
+            session.unproven = f"{cid}: {exc.text}"
+            return failed(Reason.LINK_UNREACHABLE, f"{cid}: its boot count could not be read before the release ({exc.text}); the sequence stopped "
+                                                   "and the group is UNPROVEN", unproven=True)  # fmt: skip
         if g.boot_changed(session.fits[cid], now_boot):  # R2-N6
             session.unproven = f"{cid} restarted after the fit"
             return failed(Reason.DEADLINE, f"{cid} restarted after the clock fit (its boot count changed); the sequence stopped and the group "
@@ -276,7 +292,10 @@ class GroupTool:
         members, changed = [], []
         for member in ops:
             cid = member.console_id
-            now_boot = await member.boot_count()
+            try:
+                now_boot = await member.boot_count()
+            except g.GroupError:  # an unreadable boot count is a possible restart: the member is UNPROVEN (fail closed)
+                now_boot = -1
             if g.boot_changed(session.fits[cid], now_boot):  # N8
                 changed.append(cid)
             evidence = g.read_evidence(await member.read_file(EVIDENCE_NAME.format(gid=session.gid)))
