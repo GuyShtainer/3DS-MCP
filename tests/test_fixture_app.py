@@ -176,3 +176,12 @@ def test_the_built_fixture_elf_never_names_the_test_apps_folder() -> None:
     data = FIXTURE_ELF.read_bytes()
     assert b"3ds-mcp/testapp" not in data
     assert b"3ds-mcp/fixture" in data
+
+
+def test_the_fixture_formats_only_on_the_not_formatted_result() -> None:
+    src = (TESTAPP / "source" / "fixture.c").read_text(encoding="utf-8")
+    body = src[src.index("static Result open_save"):]
+    body = body[: body.index("\n}\n")]
+    guard = body.index("FIXTURE_FS_NOT_FORMATTED_DESC")
+    assert guard < body.index("FSUSER_FormatSaveData"), "the format must come after the not-formatted test"
+    assert 'set_status("save open", rc);' in body[guard:body.index("FSUSER_FormatSaveData")]

@@ -108,10 +108,20 @@ static Result write_counter(FS_Archive ar, const char *path, uint32_t value) {
 	return rc;
 }
 
-// Opens the save; any open failure is followed by one format (an archive that opens is never formatted), then one more open.
+// "Not formatted" is FS module (libctru RM_FS = 17, 3ds/result.h) with description 340, the value Citra/Azahar name
+// ErrorDescription::NotFormatted (3dbrew FS error list: 0xC8A04554 when the level/summary bits are the usual ones).
+// libctru has no name for it, so the module and description are matched and the level/summary bits are ignored.
+#define FIXTURE_FS_NOT_FORMATTED_DESC 340
+
+// Opens the save; only the not-formatted result is followed by one format, then one more open. Any other failure goes on
+// screen in hex and nothing is formatted (an archive that opens is never formatted).
 static Result open_save(FS_Archive *ar) {
 	Result rc = FSUSER_OpenArchive(ar, ARCHIVE_SAVEDATA, fsMakePath(PATH_EMPTY, NULL));
 	if (R_SUCCEEDED(rc)) {
+		return rc;
+	}
+	if (R_MODULE(rc) != RM_FS || R_DESCRIPTION(rc) != FIXTURE_FS_NOT_FORMATTED_DESC) {
+		set_status("save open", rc);
 		return rc;
 	}
 	rc = FSUSER_FormatSaveData(ARCHIVE_SAVEDATA, fsMakePath(PATH_EMPTY, NULL), SAVE_BLOCKS, SAVE_DIRS, SAVE_FILES,
