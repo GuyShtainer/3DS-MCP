@@ -179,3 +179,17 @@ def test_cleanup_runs_in_the_plans_order_and_the_summary_is_last_even_after_a_fa
     assert "neutral" in result.failures and "card gone" in result.failures["neutral"]
     with pytest.raises(ValueError):
         cleanup.run_cleanup({"streams": lambda: None})
+
+
+# ---- the real readers, fed text ---------------------------------------------------------------------------------------------------
+def test_readers_parse_sysctl_and_ps_text_and_fail_closed():
+    from threeds_mcp.stress import readers
+
+    assert readers.load1(lambda a: "{ 12.50 9.10 7.00 }\n") == 12.5
+    assert readers.pressure_level(lambda a: "2\n") == 2 and readers.pressure_level(lambda a: "") == 4  # unreadable is critical
+    assert readers.swap_mb(lambda a: "total = 10240.00M  used = 9420.50M  free = 819.50M  (encrypted)") == (9420.5, 819.5)
+    assert readers.swap_mb(lambda a: "total = 4.00G  used = 1.00G  free = 3.00G")[1] == 3072.0
+    assert readers.rss_mb(1, lambda a: " 204800\n") == 200.0
+    for bad in (readers.load1, readers.swap_mb):
+        with pytest.raises(ValueError):
+            bad(lambda a: "")
