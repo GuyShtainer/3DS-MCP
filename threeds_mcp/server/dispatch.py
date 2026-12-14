@@ -13,9 +13,11 @@ With one console configured nothing about a reply changes: no ``console`` key is
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,9 +27,11 @@ from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
 from threeds_mcp.server.groupfiles import GroupBook
 from threeds_mcp.server.groupruns import GroupRuns
+from threeds_mcp.server.groupslots import GROUP_TOOL, action_budget_s, hold_gates, members_for
 from threeds_mcp.server.gate import FenceToken, Gate
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
+from threeds_mcp.run.grouptool import GroupTool
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.wiring import Wiring
 
@@ -103,6 +107,7 @@ class Dispatcher:
         self._neutral_for = neutral_for
         self.rebuilding = False  # the group and L5 rebuild at start (MC-1b2): stop and neutral never wait for it (R2-N3)
         self.multi = len(self.configured) >= 2  # R2-B1 and the ``console`` tag on replies
+        self.group_tool = GroupTool(now=time.time)  # MC-3: the members and the hold (it holds the call's token) are passed to each ``call``
         self.group_runs = GroupRuns(self)  # MULTI-CONSOLE 3.1: the group form of run_start and run_end
         self.group_book = GroupBook(self.slots)  # L2: each slot's derived group latch
         for slot in self.slots.values():
@@ -201,6 +206,12 @@ class Dispatcher:
                 return await self.group_runs.end(spec, kwargs, tool_use_id, token)
             if (held := self.group_runs.member_refusal(console)) is not None:
                 return held
+        if spec.name == GROUP_TOOL:  # MC-3: every member's gate with this call's one token, then the group tool's own steps
+            if console is not None:
+                return refused(Reason.BAD_ARGUMENT, "n3ds_group takes its consoles from the group file; it takes no console")
+            if self.rebuilding:
+                return refused(Reason.BUSY, "the server is still reading its saved state; ask again in a moment")
+            return await self._group(spec, kwargs, tool_use_id, token)
         plan = self.plan(spec, console, kwargs)
         if plan.refusal is not None:
             return plan.refusal
@@ -213,6 +224,36 @@ class Dispatcher:
         if plan.disabled and not plan.ids:
             return await self._fan(spec, kwargs, tool_use_id, token, plan)
         return await self._run_on(self.slots[plan.ids[0]], spec, kwargs, tool_use_id, token)
+
+    async def _group(self, spec: ToolSpec, kwargs: Mapping[str, Any], tool_use_id: str | None, token: FenceToken | None) -> ToolResult:
+        """``n3ds_group`` (MULTI-CONSOLE 3.1): one fence record (the ``token``), every member's gate taken in id order all or none, the action
+        bounded by its budget for this group's member count. A bound that runs out is UNKNOWN and latches every member (fail closed)."""
+        assert token is not None  # noqa: S101 - a CONSOLE tool always has its token here
+        args = {key: value for key, value in kwargs.items() if value is not None}
+        action = str(args.pop("action", ""))
+        gid = args.pop("gid", None)
+        got = members_for(self, token, tool_use_id)(gid)
+        if isinstance(got, ToolResult):
+            return got
+        found, members = got
+        budget_s = action_budget_s({**args, "action": action}, len(members)) + FAN_GRACE_S
+        tool = self.group_tool
+
+        @contextlib.asynccontextmanager
+        async def hold(ids: Sequence[str]) -> AsyncIterator[None]:
+            async with hold_gates(self.slots, ids, token, tool_use_id):
+                yield
+
+        try:
+            with anyio.fail_after(budget_s):
+                return await tool.call(action, found, hold=hold, resolved=(found, members), **args)
+        except PermissionError:
+            return refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call")
+        except TimeoutError:
+            text = f"n3ds_group {action} did not settle within {budget_s:.0f} s"
+            for member in members:
+                await self._latch(self.slots[member.console_id], text)
+            return unknown(Reason.DEADLINE, text, latch=text)
 
     async def _run_on(self, slot: ConsoleSlot, spec: ToolSpec, kwargs: Mapping[str, Any], tool_use_id: str | None,
                       token: FenceToken | None) -> ToolResult:  # fmt: skip
