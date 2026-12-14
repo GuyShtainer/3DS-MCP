@@ -291,6 +291,7 @@ async def older(rig: Rig, tmp_path, *, log: bool = True) -> tuple[str, str]:
         rig.files.records.asks = AskLog(lambda: tmp_path)
     path, name = await recorded(rig, tmp_path)
     rig.service.transport.renew_session()
+    rig.files.records.entries.clear()  # a new server process has no transcript line of the old session: only the ask proof can delete
     assert int(name.split("-")[1], 16) != rig.service.transport.session
     return path, name
 

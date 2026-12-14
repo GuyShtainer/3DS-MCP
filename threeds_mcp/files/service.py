@@ -937,7 +937,8 @@ class SdFiles:
         """Delete a ``scr-`` file this run put into its own probe folder, or a ``rec-`` file it asked the app to write (SDL-A2, SDL-A5).
 
         The fence: the exact ``scr-<session>-<seq>.bin`` or ``rec-<session>-<seq>.bin`` name of the caller's own ``proc8`` and CURRENT
-        ``session``, and an ``own_probe put`` line (``scr``) or ``asked`` line (``rec``) with no ``removed`` after it. A ``rec-`` is
+        ``session``, and an ``own_probe put`` line (``scr``) or ``asked`` line (``rec``) with no ``removed`` after it; or, for a
+        ``rec-`` only (any session), an open ask-log entry passed as ``ask`` and read again here (SDL-N9). A ``rec-`` is
         deleted only by ``ProbeService.record_get``, after it saved a checked copy. Anything else is REFUSED before a packet. One transcript line
         (``probe_tidy``, ``deleting``) goes out before the packet; when it cannot be written nothing is sent
         (``FilesFailed``). The whole call is hard-capped by :func:`probe_delete_cap` (no time left: ``FilesFailed``, nothing

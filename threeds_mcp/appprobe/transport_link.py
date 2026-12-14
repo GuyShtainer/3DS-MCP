@@ -474,7 +474,7 @@ class LinkProbeFiles:
         """Delete a ``scr-`` file this run put into its own probe folder (SDL-A2; the stock twin is ``SdFiles.delete_probe_own``).
 
         The same fence as the stock road (exact ``scr-`` name, own ``proc8`` and current ``session``, an ``own_probe put`` line
-        with no ``removed``), checked before any packet. With the link up: a ``probe_tidy`` ``deleting`` line (no line, no packet),
+        with no ``removed``; or, for a ``rec-`` only, an open ask-log entry passed as ``ask``, any session), checked before any packet. With the link up: a ``probe_tidy`` ``deleting`` line (no line, no packet),
         then ``FS_DELETE`` of the final name and of ``<name>.tmp``, together within ``min(cap_s, 5 s)``; ``not_found`` counts as
         gone. True and a ``removed`` line only when both are gone. A delete that does not settle is FAILED (never UNKNOWN: it is a
         tidy, plan section 1) and keeps the record. With the link down: an entry of route ``stock`` goes to the vFile road; an

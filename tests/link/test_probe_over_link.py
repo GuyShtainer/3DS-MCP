@@ -717,6 +717,36 @@ async def test_an_asked_rec_with_the_link_down_goes_to_the_vfile_route(rig):  # 
     assert r.stock.deleted == [REC]
 
 
+async def test_an_older_sessions_rec_with_an_open_ask_entry_is_deleted_over_the_link_only_with_the_proof(rig, monkeypatch):  # [F]
+    from threeds_mcp.files.asklog import rec_fields
+
+    r = rig()
+    await put_rec_on_the_console(r)
+    r.stock.records.asks.asked(REC, "an-older-run")  # the ask log only: this run's transcript has no line for it
+    assert r.stock.records.probe_entry(REC) is None
+    ask = rec_fields(REC)
+    real_delete, sent = FsOps.delete, []
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: sent.append(a) or pytest.fail("a packet went out"))
+    with pytest.raises(Refused):  # no `ask` handed over: no proof, no packet
+        await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0)
+    monkeypatch.setattr(FsOps, "delete", real_delete)
+    assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=60.0, ask=ask) is True
+    assert r.peek(REC[5:]).code == "not_found" and r.stock.records.asks.find_open(ask)[0] is None  # gone and closed
+
+
+async def test_an_older_sessions_rec_with_the_link_down_hands_the_ask_proof_to_the_vfile_route(rig):  # [F]
+    from threeds_mcp.files.asklog import rec_fields
+
+    r = rig(detection=False)
+    r.stock.records.asks.asked(REC, "an-older-run")
+    ask = rec_fields(REC)
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0)
+    assert r.stock.deleted == []
+    assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0, ask=ask) is True
+    assert r.stock.deleted == [REC]
+
+
 async def test_a_rec_with_no_asked_line_or_a_put_line_is_refused_before_any_packet(rig, monkeypatch):  # [F]
     r = rig()
     await put_rec_on_the_console(r)
