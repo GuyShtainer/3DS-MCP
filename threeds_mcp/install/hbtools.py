@@ -10,6 +10,7 @@ claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -160,6 +161,15 @@ def repo_of(console: Console, path: Path, base: Path) -> Path | None:
         if repo in target.parents:
             return repo
     return None
+
+
+def repo_of_app(console: Console, app: str, base: Path) -> Path | None:
+    """The repo folder of the manifest ``app`` (resolved the way ``repo_of`` does), or None when it has none or is unknown."""
+    manifest = console.manifests.get(app)
+    text = getattr(manifest, "repo", "") if manifest is not None else ""
+    if not text:
+        return None
+    return (Path(text) if os.path.isabs(text) else base / text).resolve()
 
 
 class _RouteWatch:
@@ -315,12 +325,12 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
     approvals = log if log is not None else GrantLog()
 
     async def n3ds_3dsx_run(session: GateSession, local_file: str, args: list[str] | None = None, route: str = "hbldr",
-                            stdio: bool = False) -> ToolResult:
+                            stdio: bool = False, app: str | None = None) -> ToolResult:
         """Send a .3dsx of a manifest project to the Homebrew Menu's network loader (route "3dslink") and start it with args
         (at most 16, each at most 128 characters). stdio=true also returns the app's first output lines. The file must come from
         a clean, committed build of a manifest project (its build-record.json; a manifest's repo path may be relative: it is read from the config folder, `..` is refused); a scan lists any reach beyond an ordinary app
         (system services, kernel calls, NAND ids) and then needs the human's yes at the guard window. Open the Homebrew Menu and
-        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet. It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
+        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. ``app`` (a recipe passes its app's name): the file must be in that manifest's repo, else REFUSED bad_argument before any send. Route "hbldr" is not built yet. It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
         arguments = list(args or [])
         if route not in ROUTES:
             return refused(Reason.BAD_ARGUMENT, f"route is one of {', '.join(ROUTES)}")
@@ -335,6 +345,8 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         if not host:
             return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
         repo = repo_of(console, path, config_base())
+        if app is not None and (repo is None or repo != repo_of_app(console, app, config_base())):
+            return refused(Reason.BAD_ARGUMENT, "the .3dsx is not in the recipe app's repo")
         if repo is None:
             return refused(Reason.C10_UNTRACKED, "no manifest project names a repo that holds this file")
         try:
@@ -389,7 +401,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
                 ledger_note = f"the kit ledger could not be marked ({exc.__class__.__name__})"
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
                                 "hits": [h.text() for h in vetted.hits],
-                                "sd_path": f"sdmc:/3ds/{sent_name}"}
+                                "sd_path": f"sdmc:/3ds/{sent_name}", "sha256": hashlib.sha256(vetted.data).hexdigest()}
         if ledger_note:
             data["ledger"] = ledger_note
         if stdio:
