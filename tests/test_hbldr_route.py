@@ -286,7 +286,7 @@ class Seams:
 async def test_the_sequence_is_put_then_target_then_a_caught_vrun_of_the_host(tmp_path):
     seams = Seams(Run())
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary), ["x"])
+    result = await spec.fn(session, str(binary), ["x"], route="hbldr")
     sha = hashlib.sha256(b"3dsx-bytes").hexdigest()
     sd = f"/3ds-mcp/kit/hb/{sha}.3dsx"
     assert result.cls is ResultClass.OK and result.data["route"] == "hbldr" and result.data["sd_path"] == "sdmc:" + sd
@@ -298,13 +298,13 @@ async def test_the_sequence_is_put_then_target_then_a_caught_vrun_of_the_host(tm
 async def test_a_file_failing_the_scan_is_never_put(tmp_path):
     seams = Seams(Run())
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route, services=("am:u",), guard=Guard(yes=False))
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.REFUSED and seams.log == []
 
 
 async def test_without_the_route_wired_hbldr_is_refused_not_built_and_the_other_route_is_unchanged(tmp_path):
     spec, session, binary, _ = rig(tmp_path)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.reason is Reason.NOT_BUILT
 
 
@@ -312,28 +312,28 @@ async def test_no_host_manifest_is_refused_before_any_put(tmp_path):
     seams = Seams(Run())
     seams.route.host = lambda: None
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.REFUSED and result.reason is Reason.BAD_ARGUMENT and seams.log == []
 
 
 async def test_no_open_run_is_refused_before_any_put(tmp_path):
     seams = Seams(Run(None))
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.REFUSED and seams.log == []
 
 
 async def test_an_argument_with_a_space_is_refused_before_any_put(tmp_path):
     seams = Seams(Run())
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary), ["a b"])
+    result = await spec.fn(session, str(binary), ["a b"], route="hbldr")
     assert result.reason is Reason.BAD_ARGUMENT and seams.log == []
 
 
 async def test_a_refused_target_starts_nothing_and_opens_no_permit(tmp_path):
     seams = Seams(Run(), kit_error=Refused(Reason.KIT_REFUSED, "path_not_allowed"))
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.REFUSED and result.reason is Reason.KIT_REFUSED
     assert [e[0] for e in seams.log] == ["put", "processes", "target"]  # the put and the refused target happened; no start
     with pytest.raises(Refused):  # a vRun of the host after a refused target is still refused
@@ -343,14 +343,14 @@ async def test_a_refused_target_starts_nothing_and_opens_no_permit(tmp_path):
 async def test_a_failed_target_is_failed_and_starts_nothing(tmp_path):
     seams = Seams(Run(), kit_error=Failed(Reason.KIT_REFUSED, "write"))
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.FAILED and "launch" not in [e[0] for e in seams.log]
 
 
 async def test_a_refused_start_gives_the_permit_back(tmp_path):
     seams = Seams(Run(), launch_error=Refused(Reason.BAD_ARGUMENT, "x is already running"))
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.REFUSED
     with pytest.raises(Refused):
         seams.fence.take_start("hbhost")
@@ -359,7 +359,7 @@ async def test_a_refused_start_gives_the_permit_back(tmp_path):
 async def test_a_failed_arm_before_the_start_gives_the_permit_back(tmp_path):
     seams = Seams(Run(), launch_error=Failed(Reason.INTERNAL, "arm step failed"))
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.FAILED
     with pytest.raises(Refused):
         seams.fence.take_start("hbhost")
@@ -369,7 +369,7 @@ async def test_a_failed_arm_before_the_start_gives_the_permit_back(tmp_path):
 async def test_a_process_that_existed_before_the_target_set_is_refused_for_attach(tmp_path):
     seams = Seams(Run(), existing=(11, 42))
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    await spec.fn(session, str(binary))
+    await spec.fn(session, str(binary), route="hbldr")
     with pytest.raises(Refused) as caught:
         seams.state.check_attach(42)
     assert caught.value.reason is Reason.CATCH_ATTACH_OLD
@@ -380,7 +380,7 @@ async def test_another_runs_process_is_refused_for_attach(tmp_path):
     run = Run("run-1")
     seams = Seams(run)
     spec, session, binary, _ = rig(tmp_path, hbldr=seams.route)
-    await spec.fn(session, str(binary))
+    await spec.fn(session, str(binary), route="hbldr")
     run.ident = "run-2"  # no target was set in this run
     with pytest.raises(Refused) as caught:
         seams.state.check_attach(99)

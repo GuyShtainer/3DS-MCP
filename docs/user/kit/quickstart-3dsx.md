@@ -8,7 +8,7 @@ A `.3dsx` is never installed. The console's Homebrew Menu loads it from the netw
    and call `n3ds_manifest_accept` with the name. The guard window on your computer asks you once.
 3. Open the Homebrew Menu's network loader on the console and leave it waiting.
 4. Ask Claude to call `n3ds_3dsx_run` with `local_file` (your `.3dsx`), `args` (up to 16 strings, each at most 128
-   characters) and `route="3dslink"`. If only the menu is up, the tool presses Y for you.
+   characters) and, optionally, `route="3dslink"` (the default). If only the menu is up, the tool presses Y for you.
 
 The route `route="hbldr"` (a loader title that starts the file with no menu) answers `not_built` today: use `3dslink`.
 ([examples/hbldr-host/app.toml](examples/hbldr-host/app.toml) is the manifest that route will need.)

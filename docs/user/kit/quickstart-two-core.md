@@ -18,4 +18,10 @@ The rest of the helper (input overrides, the 13 wrapped functions) is in [exampl
 What an emulator cannot tell you: second-core contention and the 804 MHz budget. A timing claim is finished only
 after the same recipe runs on a New 3DS.
 
+The probe tools (`n3ds_probe_status`, `n3ds_probe_counters`, `n3ds_probe_log`) are on the server only when two things
+hold: the tool group is `all` (the default when nothing is set; `3ds-mcp setup --tools all`) and the calibration file
+`calibration.toml` in the state folder has `[flags.probe_files]` with `on = true` and `cleared = "RESULTS.md <yyyy-mm-dd>"`.
+With the flag off, `n3ds_recipe_check` answers `recipe_hidden` ("n3ds_probe_status is not built in this server") for a
+recipe with an `expect_probe` step.
+
 Needs the console: install, launch and every `expect_probe` step. Checking the recipe (`n3ds_recipe_check`) does not.

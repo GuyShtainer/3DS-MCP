@@ -35,6 +35,10 @@ change the path if your build writes it elsewhere.
 
 Check it without building: `make -n build-record` prints the commands and runs none of them.
 
+If you set `BUILD_ID` by hand, it must be exactly 12 lower-case hex digits: the test app's Makefile stops with
+"BUILD_ID must be exactly 12 lower-case hex digits" otherwise (`testapp/Makefile`, near the `BUILD_ID` override). Your own
+Makefile needs that check only if you copy the override.
+
 The build id is also what your app should show: write it into a global text called `g_build_id` (a 64-character
 array) so the server can read it back and prove the console runs your build. Where the id comes from (a date plus the
 short commit, for example) is your choice; use the same value in the record and in the app.
