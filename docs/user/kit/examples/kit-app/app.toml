@@ -1,0 +1,24 @@
+# Example manifest: the kit app (the reviewed kit build you install over the link; see ../../hand-setup.md step 4).
+# Copy it to <state dir>/manifests/kit-app.toml (the file name is the app name), change the values marked "yours",
+# then ask the server to accept it (n3ds_manifest_accept): the guard window asks you once.
+title = "3DS-MCP kit"
+title_id = "000400000f3de800"
+# The console lists the first 8 characters of the built title ("3DS-MCP "), not the menu name "3DS-MCP kit".
+process_name = "3DS-MCP"
+media = "sdmc"
+
+# The only folder the app writes. The server may read and clear files here, nowhere else.
+writable = ["sdmc:/3ds-mcp/kit/"]                    # yours
+
+# A link install needs a .cia with no save data, so the save size is 0.
+save_size = 0
+saves = []
+
+# Files a run may pull back. Never a game image or an install file.
+logs = ["sdmc:/3ds-mcp/kit/boot.txt"]                # yours
+
+kill_safe = true
+install_proof = "title_list"
+
+# Where the project lives on this computer: its build-record.json is read from here. Yours.
+repo = "/path/to/my-kit-app"

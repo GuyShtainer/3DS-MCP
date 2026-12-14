@@ -17,8 +17,9 @@ documentation wins if it differs from the words here.
    replaced over the link.
 3. To update the kit app later: take its id off the protect list, install the reviewed build, put the id back.
 4. Tell the server about the kit app. Write a manifest for the kit title (title id `000400000f3de800`, which the manifest accepts in either case; copy
-   [examples/cia-app/app.toml](examples/cia-app/app.toml), set that id, `save_size = 0` and your own `writable`,
-   `logs` and `repo` values), save it in the state folder as `manifests/<name>.toml`, call `n3ds_manifest_accept` with
+   [examples/kit-app/app.toml](examples/kit-app/app.toml), which has that id, `save_size = 0` and
+   `process_name = "3DS-MCP"` already set: the console lists the first 8 characters of the built title, not the menu name
+   "3DS-MCP kit", so the manifest must say `3DS-MCP`; set your own `writable`, `logs` and `repo` values), save it in the state folder as `manifests/<name>.toml`, call `n3ds_manifest_accept` with
    the name (the guard window asks you once), then **restart the server**. The server builds its kit client once, at
    start, and only if a reviewed hash exists and an accepted manifest names the kit title. Without both, every kit
    tool answers `kit_absent`.

@@ -20,7 +20,7 @@ from threeds_mcp.server.wiring import build_wiring
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "docs" / "user" / "kit" / "examples"
 APPS = sorted(p.name for p in EXAMPLES.iterdir() if (p / "app.toml").is_file())
-KINDS = {"cia-app", "two-core-app", "game-saves", "plugin-target", "mod-target", "threedsx-app", "hbldr-host", "helper-v2"}
+KINDS = {"cia-app", "kit-app", "two-core-app", "game-saves", "plugin-target", "mod-target", "threedsx-app", "hbldr-host", "helper-v2"}
 INPUTS = {"cia": "/work/build/app.cia", "build_id": "20261102-abc"}
 
 
