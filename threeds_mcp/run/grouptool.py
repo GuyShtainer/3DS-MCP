@@ -10,6 +10,7 @@ The pure arithmetic and the verdict live in ``threeds_mcp/run/group.py``.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
@@ -23,6 +24,7 @@ from threeds_mcp.run import group as g
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 
 LOG = logging.getLogger("threeds_mcp.server")
+STOP_SHIELD_S = 30.0  # the stop sequence of a cancelled prepare may run this long under its shield
 EVIDENCE_NAME = "peer-{gid}.jsonl"
 BAD_NAME = "peer-bad.jsonl"
 RUN_NAME = "peer-run.json"
@@ -63,6 +65,7 @@ class MemberOps(Protocol):
     async def peer_address(self) -> str | None: ...  # host members: the address a socket join dials; never put in a reply
     async def release_send(self, minutes: int, bound_s: float) -> ReleaseOutcome: ...  # writes and settles the L5 record itself
     async def latch(self, text: str) -> None: ...
+    async def latch_reason(self) -> str | None: ...  # why the member is latched now (a put cut by P latches it), None when it is not
     async def is_away(self) -> bool: ...  # a release record neither returned nor latched
     async def read_file(self, name: str) -> bytes | None: ...  # None when absent; at most 256 KiB + 1 is read
 
@@ -121,13 +124,16 @@ class GroupTool:
             return got
         gid, ops = got
         ops = sorted(ops, key=lambda m: m.console_id)
-        try:
-            async with (hold or self._hold or _no_hold)([m.console_id for m in ops]):
-                return await getattr(self, f"_{action}")(gid, ops, **args)
-        except Busy as busy:
-            return refused(Reason.BUSY, f"{busy.member} is busy with another call; nothing was sent to anyone")
+        body = getattr(self, f"_{action}")
+        try:  # M3-4: the arguments are bound before the hold; a TypeError raised inside an action is a bug, not a bad argument
+            inspect.signature(body).bind(gid, ops, **args)
         except TypeError as exc:
             return refused(Reason.BAD_ARGUMENT, f"{action}: {exc}")
+        try:
+            async with (hold or self._hold or _no_hold)([m.console_id for m in ops]):
+                return await body(gid, ops, **args)
+        except Busy as busy:
+            return refused(Reason.BUSY, f"{busy.member} is busy with another call; nothing was sent to anyone")
 
     # ---- prepare -----------------------------------------------------------------------------------------------------------------
     async def _prepare(self, gid: str, ops: Sequence[MemberOps], *, transport: str, minutes: int, script: Sequence[str], roles: Mapping[str, str],
@@ -161,12 +167,32 @@ class GroupTool:
         put_done: list[MemberOps] = []
         for member in ops:
             await member.clear_stale()
-        for member in ops:
-            problem = await self._start_member(member, session, joins, host_address, put_done)
-            if problem is not None:
-                await self._stop_sequence(ops, session, put_done, why=session.unproven or "the sequence stopped")
-                self.sessions[gid] = session
-                return problem
+        try:  # m3-1: t_write is taken after clear_stale, so its time is counted in the lead and the deadline (the window check runs again)
+            session.times = g.plan_times(transport=transport, members=len(ops), minutes=minutes, p_s=p_s, b_s=b_s, gap_s=gap_s,
+                                         t_write_s=self._now(), script_min_s=g.script_min_seconds(steps))  # fmt: skip
+        except g.GroupError as exc:
+            self.sessions[gid] = session
+            return refused(_REASON.get(exc.reason, Reason.BAD_ARGUMENT), exc.text)
+        times = session.times
+        current: MemberOps | None = None
+        try:
+            for member in ops:
+                current = member
+                problem = await self._start_member(member, session, joins, host_address, put_done)
+                if problem is not None:
+                    await self._stop_sequence(ops, session, put_done, why=session.unproven or "the sequence stopped")
+                    self.sessions[gid] = session
+                    return problem
+        except Exception as exc:  # noqa: BLE001 - M3-4: whatever escaped, what was sent is closed; the group is FAILED and UNPROVEN
+            session.unproven = f"{current.console_id if current else '?'}: {type(exc).__name__} while starting"
+            await self._stop_sequence(ops, session, put_done, why=session.unproven)
+            self.sessions[gid] = session
+            return failed(Reason.INTERNAL, f"{session.unproven}; the apps already started are closed and the group is UNPROVEN", unproven=True)
+        except BaseException:  # a cancel or the call's bound: close what was sent (shielded, bounded), then let it go on
+            with anyio.CancelScope(shield=True), anyio.move_on_after(STOP_SHIELD_S):
+                await self._stop_sequence(ops, session, put_done, why="the call was cancelled")
+            self.sessions[gid] = session
+            raise
         self.sessions[gid] = session
         return ok("group prepared", gid=gid, **_times_data(times), consoles={m.console_id: roles[m.console_id] for m in ops})
 
@@ -188,29 +214,35 @@ class GroupTool:
             with self._bound(times.p_s):
                 got = await member.put_run_file(text)
                 if got.cls is not ResultClass.OK:
-                    return await self._member_stop(member, session, "put", got)
+                    return await self._member_stop(member, session, "put", got, put_done)
                 put_done.append(member)
                 for name, step in (("launch", member.launch), ("detach", member.detach)):
                     got = await step()
                     if got.cls is not ResultClass.OK:
-                        return await self._member_stop(member, session, name, got)
+                        return await self._member_stop(member, session, name, got, put_done)
                     if name == "launch":
                         session.started.append(cid)
                 if session.transport == "uds" and times.keep_awake_min is not None:
                     got = await member.keep_awake(times.keep_awake_min)
                     if got.cls is not ResultClass.OK:
-                        return await self._member_stop(member, session, "keep awake", got)
+                        return await self._member_stop(member, session, "keep awake", got, put_done)
         except TimeoutError:
             session.unproven, session.late_put = "late put", True
+            if (latch := await member.latch_reason()) is not None:  # m3-2: the cut put latched this member; the reply says so
+                return unknown(Reason.DEADLINE, f"{cid} used more than {times.p_s} s and is latched ({latch}); the apps are closed and the group "
+                                                "is UNPROVEN (late put)", latch=latch, unproven=True)  # fmt: skip
             return failed(Reason.DEADLINE, f"{cid} used more than {times.p_s} s for its put, launch, detach and keep awake; the apps are closed "
                                            "and nothing was released: the group is UNPROVEN (late put)", unproven=True)  # fmt: skip
         return None
 
-    async def _member_stop(self, member: MemberOps, session: GroupSession, step: str, got: ToolResult) -> ToolResult:
+    async def _member_stop(self, member: MemberOps, session: GroupSession, step: str, got: ToolResult,
+                           put_done: Sequence[MemberOps] | None = None) -> ToolResult:  # fmt: skip
         session.unproven = f"{member.console_id}: {step} {got.cls.value}"
         if got.cls is ResultClass.UNKNOWN:  # the tool body latched already; the group is held through L2
             return got
-        return ToolResult(got.cls, got.reason, f"{member.console_id}: {step} {got.cls.value}: {got.text}; the group is UNPROVEN", got.data, got.latch)
+        sent = bool(put_done) if put_done is not None else False
+        cls = ResultClass.FAILED if got.cls is ResultClass.REFUSED and sent else got.cls  # M3-4: REFUSED promises nothing was sent to anyone
+        return ToolResult(cls, got.reason, f"{member.console_id}: {step} {got.cls.value}: {got.text}; the group is UNPROVEN", got.data, got.latch)
 
     async def _stop_sequence(self, ops: Sequence[MemberOps], session: GroupSession, put_done: Sequence[MemberOps], *, why: str) -> None:
         """Close the apps already started; delete the run file from every member that got a put but no launch (ruling Q2)."""
@@ -243,7 +275,8 @@ class GroupTool:
         for index, member in enumerate(ops):
             stop = await self._release_one(member, session, lines)
             if stop is not None:
-                rest = ops[index + 1 :]
+                # m3-3: a member whose release was refused or failed was not released either: its waiting app is closed too (not NO_REPLY: it may be away)
+                rest = ops[index:] if stop.cls in (ResultClass.REFUSED, ResultClass.FAILED) else ops[index + 1 :]
                 await self._stop_sequence(rest, session, [], why=session.unproven)
                 return stop
         if g.is_late_start(self._now(), session.times):

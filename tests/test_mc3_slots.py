@@ -18,7 +18,7 @@ from threeds_mcp.server import dispatch as dispatch_mod
 from threeds_mcp.server import groupslots
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher
 from threeds_mcp.server.gate import FenceToken, Gate
-from threeds_mcp.server.groupslots import GROUP_TOOL, SlotMember, hold_gates
+from threeds_mcp.server.groupslots import GROUP_TOOL, FenceMismatch, SlotMember, hold_gates
 from threeds_mcp.server.linktools import RELEASE_GROUP, SETTLE_MARGIN_S, _net_release_budget
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
 from threeds_mcp.server.spec import Kind
@@ -111,7 +111,7 @@ async def test_the_busy_text_reaches_the_caller_as_refused_busy_with_nothing_sen
 
 async def test_a_token_for_another_call_is_refused_before_a_gate_is_taken():
     slots = slots_of(["n1"], [])
-    with pytest.raises(PermissionError):
+    with pytest.raises(FenceMismatch):
         async with hold_gates(slots, ["n1"], FenceToken(GROUP_TOOL, "other"), "u1"):
             pass
     assert not slots["n1"].gate._mutex.locked()  # noqa: SLF001
@@ -296,3 +296,64 @@ def _with_link(tmp_path, fake):
     target = link.LinkTarget("127.0.0.1", b"k" * 32, 1)
     specs = {s.name: s for s in build_link_tools(table, link_target=lambda: target, release=rel, link_factory=lambda t: fake)}
     return specs["n3ds_net_release"], rel
+
+
+# ------------------------------------------------------------------------------------------------ MC-FIX-F3G (review MC-23-ASBUILT)
+def test_m3_4_a_step_token_is_minted_only_for_the_groups_step_tools():
+    for name in ("n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"):
+        assert FenceToken(GROUP_TOOL, "u1").for_step(name).tool == name
+    token = FenceToken(GROUP_TOOL, "u1")
+    for name in ("n3ds_reboot", "n3ds_press", "n3ds_title_delete", "n3ds_group"):
+        with pytest.raises(ValueError):
+            token.for_step(name)
+    assert token.taken == 0, "a refused step is not counted as taken"
+
+
+async def test_m4_the_fence_mismatch_is_refused_but_an_os_permission_error_is_not_read_as_one(monkeypatch, tmp_path):
+    d, _member, _registry, _ = rig(tmp_path)
+    monkeypatch.setattr(dispatch_mod, "members_for", lambda dispatcher, token, use_id: lambda gid: (GID, [SimpleNamespace(console_id="n1")]))
+    spec = groupslots.group_spec()
+    mismatch = {"raise": FenceMismatch("x")}
+
+    class Probe:
+        async def call(self, action, gid, *, hold, resolved, **args):
+            raise mismatch["raise"]
+
+    d.group_tool = Probe()
+    got = await d.call(spec, {"action": "verdict", "gid": GID}, None, "u1")
+    assert got.cls is ResultClass.REFUSED and got.reason is Reason.FENCE_NO_RECORD
+    mismatch["raise"] = PermissionError("EACCES on the run folder")
+    with pytest.raises(PermissionError):
+        await d.call(spec, {"action": "verdict", "gid": GID}, None, "u2")
+
+
+async def test_the_pre_pass_refuses_a_member_whose_catch_session_is_live(tmp_path):
+    d, member, registry, _ = rig(tmp_path)
+    d.slots["n1"].gate._catch_probe = lambda: True  # noqa: SLF001
+    d.slots["n1"].gate.latch_reason = lambda: None
+    text = await member.precheck()
+    assert text and "catch" in text and not registry.seen, "nothing was sent to the console"
+
+
+async def test_n3_5_a_group_action_consumes_exactly_one_fence_record_and_every_step_runs_on_its_token(monkeypatch, tmp_path):
+    d, _member, registry, _ = rig(tmp_path)
+
+    def fake_members(dispatcher, token, tool_use_id):
+        return lambda gid: (GID, [SlotMember(dispatcher, "n1", GID, token, tool_use_id)])
+
+    monkeypatch.setattr(dispatch_mod, "members_for", fake_members)
+    fence_log: list[str] = d.primary.gate.fence_log
+    spec = groupslots.group_spec()
+    class Probe:
+        async def call(self, action, gid, *, hold, resolved, **args):
+            async with hold(["n1"]):
+                await resolved[1][0].keep_awake(3)
+                await resolved[1][0].keep_awake(4)
+            return ok("done")
+
+    d.slots["n1"].gate.hold = lambda token, tool, use_id: Gate.hold(d.slots["n1"].gate, token, tool, use_id)  # type: ignore[arg-type]
+    d.group_tool = Probe()
+    got = await d.call(spec, {"action": "release", "gid": GID}, None, "u1")
+    assert got.cls is ResultClass.OK
+    assert fence_log == [GROUP_TOOL], "one fence record for the whole action"
+    assert [(n, t.tool_use_id) for n, _k, t, _g in registry.seen] == [("n3ds_keep_awake", "u1")] * 2

@@ -479,9 +479,15 @@ class FenceToken:
 
     def for_step(self, tool: str) -> FenceToken:
         """MC-3: the token for one step (a tool body) of the call this token proves. It carries the same tool-use id, so a gate that took
-        the call's token can run the tools of ``n3ds_group`` without a second hook record; the parent counts it as taken."""
+        the call's token can run the tools of ``n3ds_group`` without a second hook record; the parent counts it as taken. Only the group's
+        step tools get one (MC-23 m3-4); any other name is a ``ValueError`` and nothing is counted."""
+        if tool not in GROUP_STEP_TOOLS:
+            raise ValueError(f"{tool} is not a step of n3ds_group")
         self.taken += 1
         return FenceToken(tool, self.tool_use_id)
+
+
+GROUP_STEP_TOOLS = frozenset({"n3ds_put", "n3ds_launch", "n3ds_kill", "n3ds_keep_awake", "n3ds_net_release", "n3ds_get", "n3ds_rm", "n3ds_preflight"})
 
 
 class GateBusy(Exception):
@@ -489,7 +495,9 @@ class GateBusy(Exception):
 
 
 #: The gates (by ``id``) whose mutex the current task holds through ``Gate.hold``: a call run inside it passes the gate's other checks and
-#: skips only the mutex it already holds (``n3ds_group`` runs each member's tool bodies one after another inside one hold).
+#: skips only the mutex it already holds (``n3ds_group`` runs each member's tool bodies one after another inside one hold). It is a contextvar,
+#: so a task spawned inside the hold inherits the mark and would skip the mutex too; no group step spawns a task today (MC-23 n3-1), and one
+#: that does must clear ``_HELD`` first.
 _HELD: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar("threeds_mcp_held_gates", default=frozenset())
 HOLD_TRY_S = 0.5
 

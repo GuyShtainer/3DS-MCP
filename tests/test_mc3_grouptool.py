@@ -39,6 +39,8 @@ class Fake:
 
     async def clear_stale(self):
         self._do("clear")
+        if "clear_advance" in self.kw:
+            self.kw["clock"].t += self.kw["clear_advance"]
 
     async def _step(self, name):
         self._do(name)
@@ -46,6 +48,9 @@ class Fake:
 
     async def put_run_file(self, text):
         self.files["run"] = text.encode()
+        self.put_at = self.kw["clock"].t
+        if "put_raises" in self.kw:
+            raise self.kw["put_raises"]
         return await self._step("put")
 
     async def launch(self):
@@ -77,6 +82,9 @@ class Fake:
     async def latch(self, text):
         self.latched.append(text)
         self._do("latch")
+
+    async def latch_reason(self):
+        return self.kw.get("latched_reason")
 
     async def is_away(self):
         return self.kw.get("away", False)
@@ -170,7 +178,7 @@ def test_refused_or_failed_release_stops_the_sequence_without_a_latch(outcome, c
     tool, fakes, log, _ = make(n1={"release": outcome})
     call(tool, "prepare", **PREP)
     got = call(tool, "release")
-    assert got.cls is cls and not fakes["n1"].latched and acts(log, "close") == ["n2"]
+    assert got.cls is cls and not fakes["n1"].latched and acts(log, "close") == ["n1", "n2"]  # m3-3: the member whose release failed is closed too
     assert len(acts(log, "release:5")) == 1
 
 
@@ -204,10 +212,10 @@ def test_window_short_is_refused_before_anything_is_sent():
     assert got.cls is ResultClass.REFUSED and got.reason is Reason.WINDOW_SHORT and not acts(log, "put")
 
 
-def test_a_put_that_is_refused_closes_started_apps_and_deletes_run_files_without_a_launch():
+def test_a_member_refused_at_launch_after_others_were_sent_to_is_failed_never_refused_and_the_earlier_apps_are_closed():
     tool, fakes, log, _ = make(n2={"launch_result": refused(Reason.BUSY, "x")})
     got = call(tool, "prepare", **PREP)
-    assert got.cls is ResultClass.REFUSED and acts(log, "close") == ["n1"] and acts(log, "delete_run") == ["n2"]  # Q2 on the stop path
+    assert got.cls is ResultClass.FAILED and "UNPROVEN" in got.text and acts(log, "close") == ["n1"] and acts(log, "delete_run") == ["n2"]  # Q2 on the stop path
     assert "run" not in fakes["n2"].files
     assert call(tool, "release").cls is ResultClass.REFUSED  # nothing is released after a stopped prepare
 
@@ -292,3 +300,77 @@ def test_verdict_refuses_while_a_member_is_away_and_a_missing_file_is_unproven()
     fakes["n2"].kw["away"] = False
     got = call(tool, "verdict")
     assert got.data["verdict"] == "UNPROVEN"
+
+
+# ------------------------------------------------------------------------------------------------ MC-FIX-F3G (review MC-23-ASBUILT)
+def test_m3_4_a_first_member_refused_before_anything_was_sent_stays_refused():
+    tool, _, log, _ = make(n1={"put_result": refused(Reason.BUSY, "x")})
+    got = call(tool, "prepare", **PREP)
+    assert got.cls is ResultClass.REFUSED and not acts(log, "launch")
+
+
+def test_m3_4_an_oserror_from_a_put_runs_the_stop_sequence_and_is_failed_unproven():
+    tool, fakes, log, _ = make(n2={"put_raises": PermissionError("EACCES")})
+    got = call(tool, "prepare", **PREP)
+    assert got.cls is ResultClass.FAILED and "UNPROVEN" in got.text
+    assert acts(log, "close") == ["n1"] and "PermissionError" in got.text
+    assert call(tool, "release").cls is ResultClass.REFUSED  # the sequence is UNPROVEN: nothing is released
+
+
+def test_m3_4_arguments_are_bound_before_the_hold_and_a_bug_inside_an_action_is_not_a_bad_argument():
+    tool, fakes, log, _ = make()
+    held: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def hold(ids):
+        held.append("hold")
+        yield
+
+    got = asyncio.run(tool.call("prepare", GID, hold=hold, transport="uds"))  # a missing argument
+    assert got.cls is ResultClass.REFUSED and got.reason is Reason.BAD_ARGUMENT and not held and not log
+
+    async def boom():
+        raise TypeError("a bug")
+
+    fakes["n1"].status_sample = boom
+    with pytest.raises(TypeError):
+        asyncio.run(tool.call("prepare", GID, hold=hold, **PREP))
+
+
+def test_m3_1_t_write_is_taken_after_clear_stale():
+    tool, fakes, log, clock = make(n1={"clear_advance": 25}, n2={"clear_advance": 25})
+    got = call(tool, "prepare", **PREP)
+    assert got.cls is ResultClass.OK
+    session = tool.sessions[GID]
+    assert session.times.t_write_s == fakes["n1"].put_at == 1050.0, "the clear_stale time is counted before T0 and the deadline are fixed"
+
+
+def test_m3_2_a_late_put_that_latched_the_member_is_unknown_with_the_latch(monkeypatch):
+    tool, _, log, _ = make(n1={"latched_reason": "put cancelled, effect pending"})
+
+    class Over(_Bound):
+        def __enter__(self):
+            raise TimeoutError
+
+    tool._bound = lambda s: Over(None, s)  # noqa: SLF001
+    got = call(tool, "prepare", **PREP)
+    assert got.cls is ResultClass.UNKNOWN and got.latch == "put cancelled, effect pending"
+    assert call(tool, "verdict").data["reasons"][0] == "late put"
+
+
+def test_m3_2_a_late_put_without_a_latch_stays_failed_deadline():
+    tool, _, _, _ = make()
+
+    class Over(_Bound):
+        def __enter__(self):
+            raise TimeoutError
+
+    tool._bound = lambda s: Over(None, s)  # noqa: SLF001
+    assert call(tool, "prepare", **PREP).cls is ResultClass.FAILED
+
+
+def test_m3_3_a_boot_change_or_a_failed_release_closes_that_members_own_waiting_app():
+    tool, fakes, log, _ = make(n1={"boot_now": 8})
+    call(tool, "prepare", **PREP)
+    got = call(tool, "release")
+    assert got.cls is ResultClass.FAILED and sorted(acts(log, "close")) == ["n1", "n2"]

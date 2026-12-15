@@ -27,7 +27,7 @@ from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
 from threeds_mcp.server.groupfiles import GroupBook
 from threeds_mcp.server.groupruns import GroupRuns
-from threeds_mcp.server.groupslots import GROUP_TOOL, action_budget_s, hold_gates, members_for
+from threeds_mcp.server.groupslots import GROUP_TOOL, FenceMismatch, action_budget_s, hold_gates, members_for
 from threeds_mcp.server.gate import FenceToken, Gate
 from threeds_mcp.server.registry import Registry
 from threeds_mcp.server.results import Reason, ResultClass, ToolResult, failed, ok, refused, unknown
@@ -247,7 +247,7 @@ class Dispatcher:
         try:
             with anyio.fail_after(budget_s):
                 return await tool.call(action, found, hold=hold, resolved=(found, members), **args)
-        except PermissionError:
+        except FenceMismatch:
             return refused(Reason.FENCE_NO_RECORD, "the dispatcher's fence token does not match this call")
         except TimeoutError:
             text = f"n3ds_group {action} did not settle within {budget_s:.0f} s"

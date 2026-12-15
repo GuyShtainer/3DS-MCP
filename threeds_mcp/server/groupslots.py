@@ -39,6 +39,11 @@ GET_BUDGET_S = 20  # one 256 KiB evidence get, for the verdict's budget
 ACTIONS = ("prepare", "release", "verdict")
 
 
+class FenceMismatch(Exception):
+    """The dispatcher's fence token is not this call's (``Gate.hold`` refused it). Its own type, so an OS ``PermissionError`` from a step is never
+    read as a fence refusal (MC-23 M3-4)."""
+
+
 def group_budget(args: Mapping[str, Any]) -> ToolBudget:
     """The call's worst case with six members (the plan's 180 s, 90 s and about 150 s at the defaults); the dispatcher bounds a real call with its
     own members' count (``action_budget_s``)."""
@@ -91,13 +96,15 @@ def group_spec() -> ToolSpec:
 @contextlib.asynccontextmanager
 async def hold_gates(slots: Mapping[str, Any], ids: Sequence[str], token: FenceToken, tool_use_id: str | None) -> AsyncIterator[None]:
     """Take each member's gate in id order with ``token``, all or none: ``Busy`` naming the first member that was busy, with the gates already
-    taken let go (the stack unwinds); ``PermissionError`` when the token is not this call's."""
+    taken let go (the stack unwinds); ``FenceMismatch`` when the token is not this call's."""
     async with contextlib.AsyncExitStack() as stack:
         for cid in sorted(ids):
             try:
                 await stack.enter_async_context(slots[cid].gate.hold(token, GROUP_TOOL, tool_use_id))
             except GateBusy as exc:
                 raise Busy(cid) from exc
+            except PermissionError as exc:  # the gate's own refusal of a token that is not this call's
+                raise FenceMismatch(str(exc)) from exc
         yield
 
 
@@ -151,6 +158,8 @@ class SlotMember:
                 return f"{self.console_id} is latched ({latch})"
         if await self.is_away():
             return f"{self.console_id} is away on a release"
+        if slot.gate._catch_probe():  # noqa: SLF001 - a live catch holds the debugger: the launch would be refused after the others were sent to (M3-4)
+            return f"{self.console_id} has a catch session live; end it before a group run"
         got = await self._tool("n3ds_preflight")
         if got.cls is not ResultClass.OK:
             return f"{self.console_id}: preflight {got.cls.value}: {got.text}"
@@ -216,6 +225,10 @@ class SlotMember:
 
     async def latch(self, text: str) -> None:
         await self._slot.gate.latch_from_task(self.console_id, Reason.LINK_UNSETTLED, text)
+
+    async def latch_reason(self) -> str | None:
+        with using_console(self.console_id):
+            return self._slot.gate.latch_reason()
 
     async def is_away(self) -> bool:
         watch = getattr(self._slot.wiring, "release", None)
