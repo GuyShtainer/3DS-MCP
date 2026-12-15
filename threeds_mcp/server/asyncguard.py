@@ -139,6 +139,9 @@ class AsyncGuard:
         elif protocol >= 3:
             self.listed_ids = frozenset()  # a protocol-3 status with no usable ids lists nothing: every console fails closed
             latches = {}
+        else:  # below protocol 3 (a guard restarted as an older build): no per-id routing or digests may survive from an earlier status (n2-1)
+            self.listed_ids = None
+            self._guard_digests = {}
         return GuardStatus(
             reachable=True,
             protocol=protocol,
@@ -159,7 +162,7 @@ class AsyncGuard:
         """A refusal text when the guard's digest for ``console_id`` differs from the server's (B1); None when they agree or the guard is
         protocol 2 (one console, no digest). The digest itself is never in the text."""
         host = self.hosts.get(console_id)
-        if self.listed_ids is None or host is None:
+        if self.listed_ids is None or host is None:  # a slot with no host cannot connect at all, so there is nothing to compare (n2-3)
             return None
         if not digests_equal(self._guard_digests.get(console_id), host_digest(console_id, host)):
             return f"the host of {console_id} differs between the server and the guard"
@@ -193,7 +196,8 @@ class AsyncGuard:
 
     async def abort(self, console_id: str | None = None) -> bool:
         """Send ``abort``; False when the guard is unreachable or did not acknowledge. With ``console_id`` only that console's play ends
-        (R2-N1); with none every console's does, and only the stop fan-out asks that."""
+        (R2-N1); with none every console's does, and only the stop fan-out asks that. Before the first status the guard's protocol is not
+        known (``listed_ids`` is None), so the request carries no id and ends every console's play: that fails in the safe direction (n2-2)."""
         request: dict[str, Any] = {"op": "abort"}
         if console_id is not None and self.listed_ids is not None:
             request["id"] = console_id

@@ -63,7 +63,7 @@ from threeds_mcp.config import ONE_CONSOLE_ID
 from threeds_mcp.config import state_dir as default_state_dir
 from threeds_mcp.hostdigest import digests_equal, host_digest
 from threeds_mcp.ir import neutral_packet, send_neutral_sequence
-from threeds_mcp.server.latchfiles import Entry, clear_entries, latch_lock, read_entries
+from threeds_mcp.server.latchfiles import Entry, _write_entries, latch_lock, read_entries, write_pending
 from threeds_mcp.script import (
     ScriptError,
     Step,
@@ -383,13 +383,29 @@ class GuardEngine:
         return True
 
     def set_latch(self, reason: str) -> bool:
-        """Latch (the first reason stands) and persist; return whether the file was written."""
+        """Latch and persist; return whether the reason reached the disk.
+
+        The first reason is the guard's own record (``latch.json``). A reason that arrives while the console is already latched is
+        appended to ``latch-pending.json`` under ``latch.lock`` (M2-1), so ``c`` lists it and ``y`` cannot clear a reason nobody was
+        shown. The same text again adds nothing.
+        """
         with self._lock:
+            text = clean_text(reason) or "latched by a client"
             if not self._latched:
                 self._latched = True
-                self._latch_reason = clean_text(reason) or "latched by a client"
+                self._latch_reason = text
                 self._note(f"LATCHED: {self._latch_reason}")
-            return self._persist_latch()
+                return self._persist_latch()
+            persisted = self._persist_latch()
+            if text == self._latch_reason:
+                return persisted
+            try:
+                write_pending(text, self.state, console_id=self.console_id)
+            except OSError as exc:
+                self._note(f"LATCH REASON NOT PERSISTED: {exc}")
+                return False
+            self._note(f"LATCHED (another reason): {text}")
+            return persisted
 
     def latch_snapshot(self) -> tuple[str | None, list[Entry]]:
         """The reasons this console holds now: the guard's own record (one reason, or None) and the pending entries (S3). What ``c``
@@ -400,29 +416,51 @@ class GuardEngine:
     def clear_latch(self, shown: tuple[str | None, list[Entry]] | None = None) -> bool:
         """Clear what the human was shown (S3, R2-S2) and nothing else; True only when this console is no longer latched.
 
-        Under ``latch.lock``: the guard's record goes only when it is still the one shown, and the pending file is rewritten without
-        the entries shown (deleted only when none are left), so a reason added after the list was drawn survives and the console
-        stays latched. ``shown`` None takes what is on disk now. Only the ``c`` key calls this: no socket op does.
+        Under ``latch.lock`` the whole way (m2-3): the guard's record goes only when it is still the one shown, and the pending file is
+        rewritten without the entries shown (deleted only when none are left), so a reason added after the list was drawn survives and
+        the console stays latched. ``shown`` None takes what is on disk now. Only the ``c`` key calls this: no socket op does.
         """
+        return self._clear(shown, strict=False)[0]
+
+    def clear_if_unchanged(self, shown: tuple[str | None, list[Entry]]) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
+        """Re-read the reasons and clear ``shown``, all under ``latch.lock`` (m2-3). Returns ``(cleared, fresh)``: when the reasons on
+        disk are no longer the ones shown, nothing is cleared and ``fresh`` holds them (the caller shows them again); otherwise ``fresh``
+        is None and ``cleared`` says whether the console is free."""
+        return self._clear(shown, strict=True)
+
+    def _clear(self, shown: tuple[str | None, list[Entry]] | None, *, strict: bool) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
         with self._lock:
             try:
                 with latch_lock(self.state):
-                    taken = shown if shown is not None else self.latch_snapshot()
-                    if _record_reason(self.state / LATCH_FILE) == taken[0]:
-                        for name in (LATCH_FILE, LATCH_FILE + ".tmp"):
-                            (self.state / name).unlink(missing_ok=True)
-                clear_entries(self.state, taken[1])
+                    current = self.latch_snapshot()
+                    if strict and current != shown:
+                        return False, current
+                    self._remove_shown(shown if shown is not None else current)
             except OSError as exc:
                 self._note(f"latch NOT cleared: {exc}")
-                return False
+                return False, None
             self._latched = False
             self._latch_reason = ""
             self.load_latch()  # a record left behind (a reason that arrived after the list was shown) latches again
             if self._latched:
                 self._note("latch NOT fully cleared: a reason arrived after the list was shown")
-                return False
+                return False, None
             self._note("latch cleared")
-            return True
+            return True, None
+
+    def _remove_shown(self, taken: tuple[str | None, list[Entry]]) -> None:
+        """Remove ``taken`` from disk; the caller holds ``latch.lock``. The guard's record goes only when it is still the one taken."""
+        if _record_reason(self.state / LATCH_FILE) == taken[0]:
+            for name in (LATCH_FILE, LATCH_FILE + ".tmp"):
+                (self.state / name).unlink(missing_ok=True)
+        entries = read_entries(self.state / PENDING_FILE)
+        if entries is None:
+            return
+        keep = [entry for entry in entries if entry not in taken[1]]
+        if not keep:
+            (self.state / PENDING_FILE).unlink(missing_ok=True)
+        elif len(keep) != len(entries):
+            _write_entries(self.state, keep)
 
     def latch_state(self) -> tuple[bool, str]:
         """Return ``(latched, reason)`` after re-reading both records."""
@@ -1111,13 +1149,13 @@ class KeyHandler:
                 if target is None:
                     self._close_prompt()
                     return
-                fresh = target.latch_snapshot()  # re-read under the lock's eyes: a reason that arrived since the list was drawn
-                if fresh != self._shown:
+                cleared, fresh = target.clear_if_unchanged(self._shown)  # re-read, compare and clear under latch.lock (m2-3)
+                if fresh is not None:  # a reason arrived since the list was drawn: nothing was cleared
                     self._shown = fresh
                     self._key_ask = KeyAsk()  # the new list must be on screen before a y counts
                     self.message = f"MORE reasons arrived ({target.console_id}): {reasons_text(fresh)}. y clears these, Esc keeps them "
                     return
-                self.message = "latch cleared" if target.clear_latch(self._shown) else "latch NOT cleared"
+                self.message = "latch cleared" if cleared else "latch NOT cleared"
             self._close_prompt()
 
     def _grant_key(self, key: str) -> None:
@@ -1961,6 +1999,11 @@ class ScreenPainter:
             self._handler.mark_drawn(asked)  # only if still the asked one: mark_drawn checks that
 
 
+def _host_key(host: str) -> str:
+    """One host's identity for the duplicate check (n2-4): case, surrounding spaces and a trailing dot are not a second host."""
+    return host.strip().rstrip(".").casefold()
+
+
 def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False,
               consoles: Sequence[tuple[str, str, int, Path | None]] | None = None) -> int:  # fmt: skip
     """Run the guard in this terminal until ``q`` or a signal; return an exit code.
@@ -1975,7 +2018,7 @@ def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phas
               file=sys.stderr)  # fmt: skip
         return 2
     served = list(consoles) if consoles else [(ONE_CONSOLE_ID, host, port, None)]
-    if len({entry[1] for entry in served}) != len(served):
+    if len({_host_key(entry[1]) for entry in served}) != len(served):
         print("3ds-mcp guard: two consoles resolve to one host (console_host_duplicate). Nothing was sent.", file=sys.stderr)
         return 2
     udps: list[socket.socket] = []

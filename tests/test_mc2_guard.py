@@ -329,6 +329,124 @@ def test_a_clear_and_an_append_in_two_processes_never_lose_a_reason(tmp_path):
     assert all(worker.exitcode == 0 for worker in workers)
 
 
+CLEAR_PROCESS_ROUNDS = 200
+
+
+def _guard_clearing_process(directory, start, go, done, rounds):
+    """The guard's side, for real: a fresh engine latches a reason, shows it, waits, then runs ``GuardEngine.clear_latch(shown)``."""
+    for round_no in range(rounds):
+        engine = GuardEngine(lambda packet: None, host="192.0.2.2", state=Path(directory), phase0=True, console_id="n2")
+        start.wait(BARRIER_WAIT_S)
+        engine.set_latch(f"g{round_no}")
+        shown = engine.latch_snapshot()
+        go.wait(BARRIER_WAIT_S)
+        engine.clear_latch(shown)
+        done.wait(BARRIER_WAIT_S)
+
+
+def test_the_guards_own_clear_and_a_server_append_in_two_processes_never_lose_a_reason(tmp_path):
+    """m2-1: the same race as above, but the child runs the real ``GuardEngine.clear_latch`` (its ``latch.json`` removal and its
+    pending rewrite), 200 rounds, spawn, a barrier each. The late reason is kept, the shown one is gone, the guard record is gone."""
+    ctx = multiprocessing.get_context("spawn")
+    start, done = ctx.Barrier(3), ctx.Barrier(3)
+    go = ctx.Barrier(2)
+    args = (str(tmp_path), start, go, done, CLEAR_PROCESS_ROUNDS)
+    workers = [ctx.Process(target=_guard_clearing_process, args=args), ctx.Process(target=_appending_process, args=args)]
+    for worker in workers:
+        worker.start()
+    try:
+        for round_no in range(CLEAR_PROCESS_ROUNDS):
+            for name in ("latch.json", "latch-pending.json"):
+                (tmp_path / name).unlink(missing_ok=True)
+            start.wait(BARRIER_WAIT_S)
+            done.wait(BARRIER_WAIT_S)
+            entries = read_entries(tmp_path / "latch-pending.json") or []
+            assert [e.text for e in entries] == [f"late{round_no}"], round_no
+            record = tmp_path / "latch.json"  # the guard's reload copies the late reason into its own record: the shown one is gone
+            assert not record.exists() or json.loads(record.read_text())["reason"] == f"late{round_no}", round_no
+    finally:
+        for worker in workers:
+            worker.join(BARRIER_WAIT_S)
+            if worker.is_alive():
+                worker.terminate()
+    assert all(worker.exitcode == 0 for worker in workers)
+
+
+# ---- M2-1: a second UNKNOWN on a latched console is kept, never dropped -------------------------
+
+
+def test_a_second_reason_on_a_latched_console_is_kept_beside_the_first(pair):
+    assert pair.n2.set_latch("A") is True
+    assert pair.n2.set_latch("B") is True  # persisted: the reason reached the disk
+    record, entries = pair.n2.latch_snapshot()
+    assert record == "A" and [(e.text, e.id) for e in entries] == [("B", "n2")]
+    assert "A" in reasons_text(pair.n2.latch_snapshot()) and "B" in reasons_text(pair.n2.latch_snapshot())
+    assert pair.n2.set_latch("B") is True and pair.n2.set_latch("A") is True  # the same reasons again add nothing
+    assert [e.text for e in pair.n2.latch_snapshot()[1]] == ["B"]
+    assert pair.engine.latch_state()[0] is False  # no other console is touched
+
+
+def test_the_clear_after_a_second_reason_shows_both_and_keeps_the_console_latched_for_the_late_one(pair):
+    pair.n2.set_latch("A")
+    shown = pair.n2.latch_snapshot()  # the list the human saw: A alone
+    pair.n2.set_latch("B")  # a second UNKNOWN arrives through the guard's latch op before the y
+    assert pair.n2.clear_latch(shown) is False  # A goes, B is shown to nobody yet, so the console stays latched
+    assert pair.n2.latch_state()[0] is True and "B" in reasons_text(pair.n2.latch_snapshot())
+
+
+def test_c_lists_both_reasons_and_y_re_asks_when_a_second_one_landed_after_the_list(pair):
+    pair.n2.set_latch("A")
+    handler = KeyHandler(pair.engine)
+    handler.handle("c")
+    type_keys(handler, "1\r")
+    assert handler.mode == "clear" and "A" in handler.message and "B" not in handler.message
+    pair.n2.set_latch("B")  # the guard's latch op, after the list was drawn
+    handler._key_ask.drawn_at = handler._clock() - 1.0
+    handler.handle("y")
+    assert handler.prompting and "B" in handler.message and pair.n2.latch_state()[0]  # re-asked, nothing cleared
+    handler._key_ask.drawn_at = handler._clock() - 1.0
+    handler.handle("y")
+    assert pair.n2.latch_state() == (False, "")  # both were shown, both cleared
+
+
+def test_a_latch_op_for_a_latched_console_keeps_its_reason(tmp_path):
+    """The socket op: ``persisted: true`` now also means the second reason is on the disk."""
+    pair = Pair(tmp_path)
+    server = _two_consoles_over_a_socket(tmp_path, pair)
+    try:
+        assert _ask(server.path, {"op": "latch", "id": "n2", "reason": "A"}) == {"ok": True, "persisted": True}
+        assert _ask(server.path, {"op": "latch", "id": "n2", "reason": "B"}) == {"ok": True, "persisted": True}
+    finally:
+        server.close()
+    assert [e.text for e in pair.n2.latch_snapshot()[1]] == ["B"] and pair.n2.latch_snapshot()[0] == "A"
+
+
+# ---- m2-3: the re-read at y holds latch.lock ---------------------------------------------------
+
+
+def test_the_re_read_at_y_happens_while_latch_lock_is_held(pair):
+    pair.n2.set_latch("A")
+    handler = KeyHandler(pair.engine)
+    handler.handle("c")
+    type_keys(handler, "1\r")
+    seen = []
+    real = pair.n2.latch_snapshot
+
+    def spy():
+        try:
+            with latchfiles.latch_lock(pair.n2.state, wait_s=0.05):
+                seen.append("free")
+        except OSError:
+            seen.append("held")
+        return real()
+
+    pair.n2.latch_snapshot = spy  # type: ignore[method-assign]
+    handler._key_ask.drawn_at = handler._clock() - 1.0
+    handler.handle("y")
+    assert seen and set(seen) == {"held"}  # every re-read at y saw the lock taken
+    assert pair.n2.latch_state() == (False, "")
+
+
 
 # ---- the client side: B1, the protocol-2 rule ----------------------------------------
 
@@ -416,3 +534,35 @@ def test_stop_with_console_aborts_that_id_alone(monkeypatch):
     monkeypatch.setattr(cli, "resolve_host", lambda host, console_id=None: "127.0.0.1")
     monkeypatch.setattr(cli, "send_neutral", lambda host, port, repeats=3: 3)
     assert cli._neutral_one("n2", with_stop=True) == 0 and asked == ["n2"]
+
+
+@pytest.mark.anyio
+async def test_a_status_below_protocol_3_resets_the_listed_ids_and_digests(monkeypatch):
+    """n2-1: a guard restarted as an older build must not keep per-id routing."""
+    guard = AsyncGuard()
+    replies = [
+        {"ok": True, "protocol": 3, "ids": {"n1": {"digest": "d", "latched": False}, "n2": {"digest": "e", "latched": False}}},
+        {"ok": True, "protocol": 2, "latched": False},
+    ]
+
+    async def fake_exchange(self, request, timeout):
+        return replies.pop(0)
+
+    monkeypatch.setattr(AsyncGuard, "_exchange", fake_exchange)
+    first = await guard.status()
+    assert guard.listed_ids == frozenset({"n1", "n2"}) and first.digests == {"n1": "d", "n2": "e"}
+    second = await guard.status()
+    assert guard.listed_ids is None and second.digests is None and guard.lists_console("n2") is False
+
+
+def test_run_guard_refuses_two_spellings_of_one_host(tmp_path):
+    """n2-4: a trailing dot, upper case or spaces do not make a second host."""
+    from threeds_mcp.guard import run_guard
+
+    class Tty:
+        def isatty(self):
+            return True
+
+    code = run_guard("host-a.example", 4950, tmp_path / "g.sock", Tty(),
+                     consoles=[("n1", "host-a.example", 4950, None), ("n2", " Host-A.example. ", 4950, tmp_path)])  # fmt: skip
+    assert code == 2 and not (tmp_path / "g.sock").exists()  # exit 2, not 3: the duplicate was seen before the socket was tried
