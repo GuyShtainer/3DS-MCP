@@ -189,8 +189,8 @@ def test_a_repo_run_keeps_its_label_key_and_text_but_a_local_run_has_none(root: 
     _run(root, "20261215-look", verdict="UNPROVEN", sha=_sha("testapp", "look"), why="build not identified")
     _run(root, "20261215-loc", verdict="UNPROVEN", sha=_sha(LOCAL_APP, "secretname"), why="private words")
     repo, local = report_runs(["20261215-look", "20261215-loc"], root, FakeLoader(ROWS))
-    assert repo.key == "testapp/look" and repo.source == "repo" and repo.reason == "build not identified"
-    assert local.reason == "" and local.cause == ""
+    assert repo.key == "testapp/look" and repo.source == "repo" and repo.detail == "build not identified"
+    assert local.reason == "" and local.cause == "" and local.detail == ""
 
 
 def test_the_sha_map_names_every_key_for_the_batch_index(root: Path) -> None:

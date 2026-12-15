@@ -15,6 +15,7 @@ from threeds_mcp.runcli.scrub import Scrub
 MODES = ("emulator", "hardware", "report")
 PRIVATE_LINE = "Run folders are private; open them with n3ds_run_diff."
 LATCHED_TEXT = "latched: Guy clears it in the guard"
+EMULATOR_UNKNOWN_TEXT = "UNKNOWN on the emulator: a step could not tell what happened; nothing latched"
 
 
 class ReportWriteError(OSError):
@@ -84,7 +85,7 @@ def _testcase(outcome: Outcome, mode: str) -> ET.Element:
     if verdict is Verdict.FAIL:
         ET.SubElement(case, "failure", {"message": f"FAIL: {outcome.reason}".rstrip(": ")})
     elif verdict is Verdict.UNKNOWN:
-        ET.SubElement(case, "error", {"type": "UNKNOWN", "message": LATCHED_TEXT})
+        ET.SubElement(case, "error", {"type": "UNKNOWN", "message": EMULATOR_UNKNOWN_TEXT if mode == "emulator" else LATCHED_TEXT})
     elif verdict is Verdict.NOT_RUN:
         ET.SubElement(case, "error", {"type": "NOT_RUN", "message": outcome.cause or "not run"})
     elif verdict is Verdict.UNPROVEN:
@@ -92,7 +93,7 @@ def _testcase(outcome: Outcome, mode: str) -> ET.Element:
     props = ET.SubElement(case, "properties")
     diff = ",".join(f"{k}={v}" for k, v in sorted((outcome.diff or {}).items()))
     fields = {"mode": mode, "verdict": verdict.value, "reason": outcome.reason, "step": str(outcome.step),
-              "build": outcome.build, "run": outcome.run_public, "diff": diff}  # fmt: skip
+              "detail": outcome.detail, "build": outcome.build, "run": outcome.run_public, "diff": diff}  # fmt: skip
     for name, value in fields.items():
         ET.SubElement(props, "property", {"name": name, "value": value})
     return case

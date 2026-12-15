@@ -57,15 +57,17 @@ def _not_run(item: Selected, cause: str, *, reason: str = "", step: int = -1, bu
 
 def _judged(item: Selected, run: EmuRun, folder: Path, local_n: int, build: str, seconds: float) -> Outcome:
     """The outcome of a run that reached its end. An ``emulator_unavailable`` step record outranks the run's verdict (M-5)."""
+    unknown = next((r for r in run.records if r.cls is ResultClass.UNKNOWN), None)  # M1: a step that cannot tell is never a skip
     key, repo = f"{item.entry.app}/{item.entry.name}", item.entry.source == "repo"
     public = folder.name if repo else f"local-run-{local_n}"
+    bad = unknown or next((r for r in run.records if r.cls is not ResultClass.OK and not r.skipped), None)
+    verdict = Verdict.UNKNOWN if unknown is not None else Verdict(run.verdict)
     gone = next((r for r in run.records if r.reason is Reason.EMULATOR_UNAVAILABLE), None)
-    if gone is not None:
+    if gone is not None and unknown is None:  # an UNKNOWN step outranks everything (M1)
         return Outcome(key, item.label, item.entry.source, Verdict.NOT_RUN, reason=Reason.EMULATOR_UNAVAILABLE.value, step=gone.index,
                        cause="emulator", seconds=seconds, run_public=public, run_private=folder.name, build=build, skipped=run.skipped)  # fmt: skip
-    bad = next((r for r in run.records if r.cls is not ResultClass.OK and not r.skipped), None)
     code = bad.reason.value if bad is not None and bad.reason is not None else ""  # a Reason code, never the harness's own text
-    return Outcome(key, item.label, item.entry.source, Verdict(run.verdict), reason=code, step=-1 if bad is None else bad.index,
+    return Outcome(key, item.label, item.entry.source, verdict, reason=code, step=-1 if bad is None else bad.index,
                    seconds=seconds, run_public=public, run_private=folder.name, build=build, skipped=run.skipped)  # fmt: skip
 
 
@@ -90,8 +92,7 @@ async def _run_one(plan: Plan, folder: Path, probe: Harness, factory: HarnessFac
 
 async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Mapping[str, str], root: Path, build_id: str,
                  host: str, factory: HarnessFactory, stop_on_fail: bool, clock: Callable[[], float],
-                 monotonic: Callable[[], float]) -> list[Outcome]:  # fmt: skip
-    outcomes: list[Outcome] = []
+                 monotonic: Callable[[], float], outcomes: list[Outcome]) -> list[Outcome]:  # fmt: skip
     local_n = 0
     stopped = ""
     for item, plan in zip(selected, plans, strict=True):
@@ -105,7 +106,12 @@ async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Ma
             outcomes.append(_not_run(item, "emulator", reason=Reason.EMULATOR_UNAVAILABLE.value, build=build_id))
             stopped = "emulator"
             continue
-        folder = make_folder(root, clock)
+        try:
+            folder = make_folder(root, clock)
+        except OSError:  # m7: a runs folder that cannot be written is "not run, infrastructure" (exit 4), not a bug
+            outcomes.append(_not_run(item, "output", reason="", build=build_id))
+            stopped = "output"
+            continue
         local_n += item.entry.source != "repo"
         began = monotonic()
         run = await _run_one(plan, folder, probe, factory, host, dict(inputs), recipe, build_id)
@@ -143,6 +149,7 @@ def run_emulator_cli(
     factory: HarnessFactory | None = None,
     lock_dir: Path | None = None,
     busy: Callable[[], str | None] = process_busy,
+    partial: list[Outcome] | None = None,
     clock: Callable[[], float] = time.time,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> list[Outcome]:
@@ -151,7 +158,8 @@ def run_emulator_cli(
     Nothing is refused by raising: a recipe that cannot be planned, a missing or unusable build, a busy Mac and an emulator
     that is gone all give NOT_RUN outcomes (``cause`` ``plan``, ``build``, ``host``, ``busy``, ``emulator``; ``stopped`` for
     the recipes after a stop), so the caller maps them to an exit code. When any recipe cannot be planned nothing runs.
-    ``resolve`` and ``factory`` default to the real planner and factory (the seams of the tests); ``build`` is the emulator
+    ``partial``, when given, is the list each finished recipe's outcome is appended to as it ends, so a caller that is
+    interrupted still knows what finished (m1). ``resolve`` and ``factory`` default to the real planner and factory (the seams of the tests); ``build`` is the emulator
     build ``read_build`` returned (None: not named or not readable). Any other exception is a bug and propagates, after the
     emulator instance and the heavy lock are released."""
     build_id = (build.sha if build is not None else "")[:BUILD_CHARS]
@@ -181,7 +189,8 @@ def run_emulator_cli(
         return [_not_run(i, "plan", reason=refusals.get(f"{i.entry.app}/{i.entry.name}", ""), build=build_id) for i in selected]
     try:
         with heavy_lock(lock_dir if lock_dir is not None else state_dir(), LOCK_NAME, also_busy=busy):
-            return anyio.run(_batch, selected, plans, inputs, root, build_id, host, factory, stop_on_fail, clock, monotonic)
+            return anyio.run(_batch, selected, plans, inputs, root, build_id, host, factory, stop_on_fail, clock, monotonic,
+                             partial if partial is not None else [])
     except Refused as exc:
         return all_not_run("busy", exc.reason.value)
 

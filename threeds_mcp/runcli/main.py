@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from threeds_mcp.config import ConfigError, resolve_host, state_dir
 from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.exitcode import exit_code
-from threeds_mcp.runcli.scrub import REPO_SOURCE, Scrub
+from threeds_mcp.runcli.scrub import REASON_CODES, REPO_SOURCE, Scrub
 
 if TYPE_CHECKING:
     from threeds_mcp.runcli.select import Selected
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 MODES = ("emulator", "hardware", "report")
 HARDWARE_TEXT = "hardware mode is not built in this version"
 CATALOG_TEXT = "planned against: full catalog (estimate)"
-MIN_KNOWN_CHARS = 3
+MIN_KNOWN_CHARS = 2
 TRACEBACK_LINES = 40
 BATCH_ID_TRIES = 60
 
@@ -151,7 +151,7 @@ def _host(deps: RunDeps, args: argparse.Namespace) -> str:
     """The configured console address, only so the scrubber can remove it; empty when none is configured."""
     try:
         return deps.host() if deps.host else resolve_host(getattr(args, "host", None))
-    except ConfigError:
+    except (ConfigError, OSError):  # m13: an unreadable console.toml is no reason for a raw traceback
         return ""
 
 
@@ -208,7 +208,7 @@ def _default_loader() -> Any:
 
 def _build_scrub(loader: Any, host: str) -> Scrub:
     """The scrubber of this command: the configured host, and every string of a recipe that is not from the repo (its app,
-    name and step ids, 3 characters or more so a short name cannot mangle every line)."""
+    name and step ids, 2 characters or more; matched as whole tokens, so a short name cannot mangle a longer word)."""
     known: set[str] = set()
     for entry in loader.listing():
         if entry.source == REPO_SOURCE or not entry.app:
@@ -238,7 +238,7 @@ def _go(args: argparse.Namespace, deps: RunDeps, tally: _Tally, mode: str, input
         selected = _select(loader, args.targets)
         base = _baseline(args, index, mode, deps)
         build = _read_build(environ)
-        runner = deps.emulator or _real_emulator(deps, root, environ)
+        runner = deps.emulator or _real_emulator(deps, root, environ, tally)
         outcomes = runner(selected, inputs, root, build, environ, stop_on_fail=args.stop_on_fail)
         shas = {f"{s.entry.app}/{s.entry.name}": getattr(s.loaded, "sha256", "") for s in selected}
     tally.outcomes = list(outcomes)
@@ -271,16 +271,16 @@ def _read_build(environ: Mapping[str, str]) -> Any:
     return read_build(environ)
 
 
-def _real_emulator(deps: RunDeps, root: Path, environ: Mapping[str, str]) -> Callable[..., list[Outcome]]:
+def _real_emulator(deps: RunDeps, root: Path, environ: Mapping[str, str], tally: _Tally) -> Callable[..., list[Outcome]]:
+    """The real emulator runner; each finished recipe is appended to ``tally.outcomes`` as it ends (m1)."""
     from threeds_mcp.runcli.emu import run_emulator_cli  # noqa: PLC0415
 
-    if deps.resolve is None:
-        return run_emulator_cli
+    def run_with_tally(*a: Any, **k: Any) -> list[Outcome]:
+        if deps.resolve is not None:
+            k["resolve"] = deps.resolve
+        return run_emulator_cli(*a, partial=tally.outcomes, **k)
 
-    def run_with_resolver(*a: Any, **k: Any) -> list[Outcome]:
-        return run_emulator_cli(*a, resolve=deps.resolve, **k)
-
-    return run_with_resolver
+    return run_with_tally
 
 
 def _baseline(args: argparse.Namespace, index: Any, mode: str, deps: RunDeps) -> tuple[str, dict[str, Any] | None]:
@@ -309,10 +309,10 @@ def _list(args: argparse.Namespace, deps: RunDeps, root: Path, environ: Mapping[
         planned = resolve(f"{item.entry.app}/{item.entry.name}", inputs)
         if hasattr(planned, "lease_required_s"):
             plans.append(planned)
-            print(scrub.text(f"{item.label}  lease {int(planned.lease_required_s)} s"))
+            print(f"{item.label}  lease {int(planned.lease_required_s)} s")  # a public label is never scrubbed
         else:
             reason = planned.reason.value if getattr(planned, "reason", None) else "refused"
-            print(scrub.text(f"{item.label}  plan refused: {reason}"))
+            print(f"{item.label}  plan refused: {reason if reason in REASON_CODES else 'refused'}")
     if plans and len(plans) == len(selected):
         print(f"batch lease need: {int(batch_need_s(plans))} s (60 s extra per recipe)")
     return 0
@@ -339,11 +339,18 @@ def _compare(root: Path, tally: _Tally, mode: str, batch_id: str, base: dict[str
     from threeds_mcp.runcli import batch  # noqa: PLC0415
 
     result = batch.compare(root, base, _index_doc(tally.outcomes, shas, mode, batch_id))
-    counts = {p["key"]: p["count"] for p in result["pairs"] if "count" in p}
-    tally.outcomes = [replace(o, diff={"differences": counts[o.key]} if counts.get(o.key) else {}) if o.key in counts else o
-                      for o in tally.outcomes]  # fmt: skip
-    return (f"baseline: {base['batch_id']}: {len(result['pairs'])} pair(s), {result['differences']} difference(s), "
-            f"{len(result['unpaired'])} not paired")  # fmt: skip
+    counts = {(p["key"], p.get("n", 0)): p["count"] for p in result["pairs"] if "count" in p}
+    seen: dict[str, int] = {}
+    updated = []
+    for o in tally.outcomes:
+        n = seen.get(o.key, 0)
+        seen[o.key] = n + 1
+        updated.append(replace(o, diff={"differences": counts[o.key, n]} if counts.get((o.key, n)) else {}) if (o.key, n) in counts else o)
+    tally.outcomes = updated
+    lost = sum(1 for p in result["pairs"] if "incomparable" in p)
+    extra = f", {lost} incomparable" if lost else ""
+    return (f"baseline: {base['batch_id']}: {len(result['pairs']) - lost} pair(s), {result['differences']} difference(s), "
+            f"{len(result['unpaired'])} not paired{extra}")  # fmt: skip
 
 
 def _finish(args: argparse.Namespace, tally: _Tally, mode: str, batch_id: str, base: dict[str, Any] | None, shas: Mapping[str, str],
@@ -356,11 +363,27 @@ def _finish(args: argparse.Namespace, tally: _Tally, mode: str, batch_id: str, b
     code = exit_code(outcomes, allow_unproven=args.allow_unproven, fail_on_diff=args.fail_on_diff,
                      refused_before_run=refused_before_run, runner_error=False, interrupted=False)  # fmt: skip
     catalog = CATALOG_TEXT if mode == "emulator" else ""
+    code = _write_index(scrub, code, lambda: _store_index(root, index, batch_id, mode, outcomes, code, shas, catalog, base))
     code = _write_reports(args, outcomes, scrub, mode, batch_id, catalog, code)
+    _summary(scrub, outcomes, mode, batch_id, baseline_line, code)
+    return code
+
+
+def _store_index(root: Path, index: Any, batch_id: str, mode: str, outcomes: Sequence[Outcome], code: int, shas: Mapping[str, str],
+                 catalog: str, base: dict[str, Any] | None) -> None:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)  # BatchIndex makes only _batches, not the runs folder above it
     index.write(batch_id, mode, outcomes, exit_code=code, recipe_sha=shas, catalog_kind=catalog,
                 build_id=next((o.build for o in outcomes if o.build), ""), baseline=base["batch_id"] if base else "")  # fmt: skip
-    _summary(scrub, outcomes, mode, batch_id, baseline_line, code)
+
+
+def _write_index(scrub: Scrub, code: int, write: Callable[[], None]) -> int:
+    """Write the batch index first, so a lost index is known before the reports carry the final code. A disk error is exit 4
+    (output not writable, m7); 1, 2 and 3 stay."""
+    try:
+        write()
+    except OSError as exc:
+        print(f"3ds-mcp run: cannot write the batch index: {scrub.text(exc.strerror or type(exc).__name__)}", file=sys.stderr)
+        return 4 if code in (0, 5) else code
     return code
 
 

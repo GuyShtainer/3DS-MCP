@@ -10,7 +10,7 @@ from threeds_mcp.runcli import codes
 
 FIELDS = (
     "key", "label", "source", "verdict", "reason", "step", "cause", "seconds",
-    "run_public", "run_private", "build", "skipped", "diff",
+    "run_public", "run_private", "build", "skipped", "diff", "detail",
 )
 
 

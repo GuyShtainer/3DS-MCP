@@ -63,6 +63,9 @@ def select(loader: _Loader, patterns: list[str] | tuple[str, ...]) -> list[Selec
     for pattern in patterns:
         app, name = _split(pattern)
         hits = [e for e in ok if fnmatchcase(e.app, app) and fnmatchcase(e.name, name)]
+        vague = [e for e in rows if e.status == "ambiguous" and fnmatchcase(e.app or "", app) and fnmatchcase(e.name or "", name)]
+        if vague:  # m8: a glob never drops an ambiguous recipe in silence
+            raise SelectError(f"{pattern} matches a recipe that is ambiguous: it is in more than one place")
         if not hits:
             exact = not _GLOB.search(pattern)
             if exact and any(e.status == "ambiguous" and (e.app, e.name) == (app, name) for e in rows):

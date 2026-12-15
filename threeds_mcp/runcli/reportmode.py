@@ -4,7 +4,7 @@ It reads finished run folders by name under the runs root and turns each into an
 machine lock, no socket and no TTY, and it writes nothing: every file is opened read-only, never through a link.
 
 Each name passes ``run.diff.run_folder`` first, all of them before any folder is read, so one bad name ends the command
-with exit 2 and nothing read. A folder with no usable ``results.json`` (still open, or broken) is NOT_RUN ``no results``;
+with exit 2 and nothing read. A run folder made on the emulator (route ``emulator``) is refused the same way (m5). A folder with no usable ``results.json`` (still open, or broken) is NOT_RUN ``no results``;
 a verdict that is not one of the four known words is NOT_RUN ``no verdict`` (never a pass). The label comes from the
 recipe's sha256 in ``recipe/recipe.sha256`` matched against the loader's listing: a ``repo`` recipe gives ``<app>/<name>``,
 anything else (or no match, or no record) gives ``local/<sha8>``, and its public run name is ``local-run-<n>``. The folder
@@ -20,18 +20,19 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from threeds_mcp.recipes.evidence import FOLDER, RECIPE_SHA, SUMMARY_JSON
+from threeds_mcp.recipes.evidence import FOLDER, RECIPE_SHA, STEPS, SUMMARY_JSON
 from threeds_mcp.recipes.loader import LoadedRecipe, LoadEntry
 from threeds_mcp.recipes.schema import RecipeError
 from threeds_mcp.run.diff import DiffError, run_folder
 from threeds_mcp.run.results import ResultsError, read_regular, read_results
 from threeds_mcp.runcli.codes import Outcome, Verdict
-from threeds_mcp.runcli.scrub import REPO_SOURCE
+from threeds_mcp.runcli.scrub import REASON_CODES, REPO_SOURCE
 from threeds_mcp.runcli.select import public_label
 
 MAX_SMALL_BYTES = 1 << 20
 CAUSE_NO_RESULTS = "no results"
 CAUSE_NO_VERDICT = "no verdict"
+_EMULATOR_ROUTE = "emulator"
 _SHA = re.compile(r"[0-9a-f]{64}")
 _STEP_OK = frozenset({"OK", "SKIPPED"})
 _VERDICTS = {verdict.value: verdict for verdict in Verdict if verdict is not Verdict.NOT_RUN}
@@ -62,6 +63,9 @@ def report_runs_with_sha(names: Sequence[str], root: Path, loader: _Loader) -> t
     if not names:
         raise ReportRefused("no run named")
     folders = [_folder(root, name) for name in names]
+    for name, folder in zip(names, folders, strict=True):
+        if _is_emulator_run(folder):
+            raise ReportRefused(f"run {name} is an emulator run; report mode takes console runs only")
     known = _known_recipes(loader)
     outcomes: list[Outcome] = []
     shas: dict[str, str] = {}
@@ -79,6 +83,14 @@ def _folder(root: Path, name: str) -> Path:
         return run_folder(root, name)
     except DiffError as exc:
         raise ReportRefused(str(exc)) from None
+
+
+def _is_emulator_run(folder: Path) -> bool:
+    """Whether ``results.json`` names the emulator route (m5): such a run is never reported as a console result."""
+    try:
+        return read_results(folder).get("route") == _EMULATOR_ROUTE
+    except ResultsError:
+        return False
 
 
 def _known_recipes(loader: _Loader) -> dict[str, LoadedRecipe]:
@@ -118,10 +130,46 @@ def _summary_why(folder: Path) -> str:
 
 
 def _first_bad_step(doc: dict[str, Any]) -> int:
-    for index, step in enumerate(doc.get("steps", [])):
+    for index, step in enumerate(_step_rows(doc)):
         if step.get("verdict") not in _STEP_OK:
             return index
     return -1
+
+
+def _step_rows(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    steps = doc.get("steps")
+    return [s for s in steps if isinstance(s, dict)] if isinstance(steps, list) else []
+
+
+def _unknown_step(doc: dict[str, Any]) -> int:
+    """The index of the first step row that ended UNKNOWN, or -1. The runner never writes UNKNOWN as a run verdict: a step
+    that ended UNKNOWN stops the run with the verdict UNPROVEN, so the latch shows only in that step's row (B1)."""
+    for index, step in enumerate(_step_rows(doc)):
+        if step.get("verdict") == Verdict.UNKNOWN.value:
+            return index
+    return -1
+
+
+def _step_reason(folder: Path, verdict: Verdict) -> str:
+    """The ``Reason`` code of the step that decided ``verdict``, read from ``recipe/steps.jsonl``; ``""`` when none is
+    named or the file is unusable (m10: the outcome's ``reason`` is always a code from the closed set)."""
+    try:
+        text = read_regular(folder / FOLDER / STEPS, MAX_SMALL_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    wanted = "UNKNOWN" if verdict is Verdict.UNKNOWN else None
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("skipped"):
+            continue
+        cls = record.get("class")
+        if (cls == wanted) if wanted else (cls not in _STEP_OK):
+            reason = record.get("reason")
+            return reason if isinstance(reason, str) and reason in REASON_CODES else ""
+    return ""
 
 
 def _outcome(name: str, folder: Path, number: int, sha: str, recipe: LoadedRecipe | None) -> Outcome:
@@ -136,10 +184,12 @@ def _outcome(name: str, folder: Path, number: int, sha: str, recipe: LoadedRecip
         doc = read_results(folder)
     except ResultsError:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_RESULTS, **base)
-    verdict = _VERDICTS.get(str(doc.get("verdict")))
     build = str(doc.get("build_id", ""))
+    unknown = _unknown_step(doc)
+    verdict = Verdict.UNKNOWN if unknown >= 0 else _VERDICTS.get(str(doc.get("verdict")))
     if verdict is None:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_VERDICT, build=build, **base)
-    reason = _summary_why(folder) if source == REPO_SOURCE and verdict is not Verdict.PASS else ""
-    step = -1 if verdict is Verdict.PASS else _first_bad_step(doc)
-    return Outcome(verdict=verdict, reason=reason, step=step, build=build, **base)
+    detail = _summary_why(folder) if source == REPO_SOURCE and verdict is not Verdict.PASS else ""
+    reason = "" if verdict is Verdict.PASS else _step_reason(folder, verdict)
+    step = -1 if verdict is Verdict.PASS else (unknown if unknown >= 0 else _first_bad_step(doc))
+    return Outcome(verdict=verdict, reason=reason, detail=detail, step=step, build=build, **base)

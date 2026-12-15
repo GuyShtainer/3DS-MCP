@@ -138,13 +138,21 @@ def find_baseline(index: BatchIndex, mode: str, current_id: str, wanted: str) ->
     return doc
 
 
-def _paired(entries: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], Mapping[str, Any]]:
-    """Entries that can be compared (a run folder, a sha256, not NOT_RUN), by ``(key, sha256)``."""
-    return {
-        (e["key"], e["sha256"]): e
-        for e in entries
-        if e.get("run") and e.get("sha256") and e.get("verdict") != Verdict.NOT_RUN.value
-    }
+def _occurrences(entries: Sequence[Mapping[str, Any]]) -> list[tuple[tuple[str, str, int], Mapping[str, Any]]]:
+    """Each entry with ``(key, sha256, n)``, ``n`` counting the earlier entries of the same key and hash (m6: the same recipe
+    run twice in one batch is two entries, paired first with first and second with second)."""
+    seen: dict[tuple[str, str], int] = {}
+    out = []
+    for e in entries:
+        pair = (e["key"], e.get("sha256", ""))
+        out.append(((*pair, seen.get(pair, 0)), e))
+        seen[pair] = seen.get(pair, 0) + 1
+    return out
+
+
+def _paired(entries: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str, int], Mapping[str, Any]]:
+    """Entries that can be compared (a run folder, a sha256, not NOT_RUN), by ``(key, sha256, occurrence)``."""
+    return {k: e for k, e in _occurrences(entries) if e.get("run") and e.get("sha256") and e.get("verdict") != Verdict.NOT_RUN.value}
 
 
 def _why(entry: Mapping[str, Any]) -> str:
@@ -174,7 +182,7 @@ def compare(
 
     Returns ``{"pairs": [...], "unpaired": [...], "differences": n}``. Each pair carries K8's data; in emulator mode it is
     ``sort_diff``'s (timing "not judged", skipped steps apart, from the stored ids of both runs). A pair K8 cannot compare
-    is listed with ``incomparable`` and is not counted. Raises ``BatchError`` for emulator against hardware.
+    is listed with ``incomparable`` and is not counted (``main`` prints how many). Raises ``BatchError`` for emulator against hardware.
     """
     if _pair_mode(str(base.get("mode"))) != _pair_mode(str(this.get("mode"))):
         raise BatchError("an emulator batch and a hardware batch are not compared here: use n3ds_emu_vs_hw")
@@ -186,7 +194,7 @@ def compare(
         theirs = base_map.get(pair_key)
         if theirs is None:
             continue
-        head = {"key": mine["key"], "run_base": theirs["run"], "run_this": mine["run"]}
+        head = {"key": mine["key"], "n": pair_key[2], "run_base": theirs["run"], "run_this": mine["run"]}
         res = diff_runs(root, theirs["run"], mine["run"], frame_pct, shot_noise, calibrated_noise)
         if res.is_error:
             pairs.append({**head, "incomparable": res.text})
@@ -203,7 +211,7 @@ def compare(
     unpaired = [
         {"key": e["key"], "side": side, "why": _why(e)}
         for side, batch in (("this", this), ("base", base))
-        for e in batch["recipes"]
-        if (e["key"], e.get("sha256", "")) not in paired_keys
+        for k, e in _occurrences(batch["recipes"])
+        if k not in paired_keys
     ]
     return {"pairs": pairs, "unpaired": unpaired, "differences": total}

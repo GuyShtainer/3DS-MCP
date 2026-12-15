@@ -23,7 +23,8 @@ class Outcome:
     """One recipe's result. ``label`` and ``run_public`` are the only names that may reach an output file;
     ``run_private`` and ``key`` stay in the private batch index. ``step`` is -1 when no step is named, ``cause`` is a
     short word (``emulator``, ``lease``, ...) for NOT_RUN, ``build`` is cut to 12 characters by the scrubber, and
-    ``skipped`` holds the step ids an emulator run skipped."""
+    ``skipped`` holds the step ids an emulator run skipped. ``reason`` is always a ``Reason`` code (or empty); free text
+    from a recipe summary goes in ``detail``, which the scrubber keeps for repo recipes only."""
 
     key: str
     label: str
@@ -38,3 +39,4 @@ class Outcome:
     build: str = ""
     skipped: tuple[str, ...] = ()
     diff: Mapping[str, Any] | None = None
+    detail: str = ""

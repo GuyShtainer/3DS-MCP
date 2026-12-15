@@ -32,9 +32,9 @@ the recipe is UNPROVEN, never PASS. Whether a recipe really passes on the consol
 |---|---|
 | 0 | Every recipe PASS (UNPROVEN counts as PASS only with `--allow-unproven`). |
 | 1 | At least one FAIL, or a difference with `--fail-on-diff`. |
-| 2 | Usage, or refused before any recipe ran: a bad name, a recipe that cannot be planned, a bad `--baseline`, hardware mode. |
-| 3 | UNKNOWN: a latch was set. A person clears it in the guard; nothing here does. |
-| 4 | Not run, for infrastructure: no emulator build, the emulator is busy or gone, a report file could not be written, SIGINT or SIGTERM. |
+| 2 | Usage, or refused before any recipe ran: a bad name, a glob that matches an ambiguous recipe, a recipe that cannot be planned, a bad `--baseline`, hardware mode, or `--report` given an emulator run folder ("run <name> is an emulator run; report mode takes console runs only"). |
+| 3 | UNKNOWN: a latch was set, or any step of a run ended UNKNOWN (report mode reads each step's row, not only the run's verdict; on the emulator nothing latches but the batch stops all the same). `--allow-unproven` never passes it. A person clears a latch in the guard; nothing here does. |
+| 4 | Not run, for infrastructure: no emulator build, the emulator is busy or gone, a report file, the batch index or the runs folder could not be written, SIGINT or SIGTERM. |
 | 5 | Only UNPROVEN besides PASS, without `--allow-unproven`. |
 | 6 | The runner itself failed (a bug). The cleanup ran; a scrubbed traceback is on stderr. |
 
@@ -43,18 +43,19 @@ When several apply the order is 3, 6, 1, 4, 5, 0.
 ## Options
 
 - `--input KEY=VALUE` (repeatable) goes to every recipe. The emulator switches `audio`, `plant` and `emu_start` are refused.
-- `--stop-on-fail` stops after the first FAIL. The default runs every recipe. An UNKNOWN always stops.
+- `--stop-on-fail` stops after the first FAIL. The default runs every recipe. An UNKNOWN step always stops the batch: the recipes after it are listed as not run (cause `stopped`).
 - `--junit FILE`, `--md FILE`: the reports. A file is written whole or not at all.
 - `--baseline BATCH|last` compares each recipe with the same recipe (same name and same file hash) in an earlier batch of the
   same kind, and prints the counts. `last` is the newest earlier batch. An emulator batch is never compared with a console
-  batch. `--fail-on-diff` turns a difference into exit 1. A comparison never changes a verdict.
+  batch. The same recipe run twice in one batch is compared occurrence by occurrence; pairs that cannot be compared are counted as "incomparable". `--fail-on-diff` turns a difference into exit 1. A comparison never changes a verdict.
 
 ## What is kept and what is printed
 
 Every recipe keeps its normal run folder, and each batch gets one private index under the runs folder (`_batches`), with the
 run folder names. The index is never printed. The reports and everything on the screen show only public names: a recipe from
-the repo as `<app>/<name>`, any other as `local/<8 hex>`, with its verdict, a reason code and a step number, and no free
-text from a recipe that is not from the repo. Paths, addresses and ids are replaced before anything is printed.
+the repo as `<app>/<name>`, any other as `local/<8 hex>`, with its verdict, a reason code (always one fixed code) and a step number, and no free
+text from a recipe that is not from the repo. A repo recipe may also carry a scrubbed `detail` text (a JUnit property). Names
+are replaced as whole words only, so a local recipe called `look` does not change `testapp/look`. Paths, addresses and ids are replaced before anything is printed.
 
 ## Safety notes
 

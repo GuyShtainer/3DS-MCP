@@ -20,7 +20,7 @@ def _outcomes() -> list[Outcome]:
                        run_public=f"run-{name}", seconds=1.5, **over)  # type: ignore[arg-type]
 
     return [
-        make("a", Verdict.PASS), make("b", Verdict.FAIL, reason="bad pixel", step=2),
+        make("a", Verdict.PASS), make("b", Verdict.FAIL, reason="internal", step=2),
         make("c", Verdict.UNPROVEN), make("d", Verdict.UNKNOWN, reason="latch_set"),
         make("e", Verdict.NOT_RUN, cause="lease"),
     ]
@@ -42,7 +42,7 @@ def test_the_junit_parses_and_its_counts_match(tmp_path: Path) -> None:
     assert len(suite.findall(".//failure")) == 1 and len(suite.findall(".//skipped")) == 1
     kinds = sorted(e.get("type") for e in suite.findall(".//error"))
     assert kinds == ["NOT_RUN", "UNKNOWN"]
-    assert cases[1].find("failure").get("message") == "FAIL: bad pixel"  # type: ignore[union-attr]
+    assert cases[1].find("failure").get("message") == "FAIL: internal"  # type: ignore[union-attr]
     props = {p.get("name"): p.get("value") for p in cases[1].findall("properties/property")}
     assert props["verdict"] == "FAIL" and props["step"] == "2" and props["run"] == "run-b" and props["mode"] == "emulator"
 

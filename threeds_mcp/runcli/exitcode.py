@@ -26,7 +26,7 @@ def exit_code(
         return 6
     if refused_before_run and not verdicts - {Verdict.NOT_RUN}:
         return 2
-    if Verdict.FAIL in verdicts or (fail_on_diff and any(o.diff for o in outcomes)):
+    if Verdict.FAIL in verdicts or (fail_on_diff and any(_differs(o) for o in outcomes)):
         return 1
     if Verdict.NOT_RUN in verdicts or interrupted:
         return 4
@@ -41,3 +41,8 @@ def stop_after(verdict: Verdict, *, stop_on_fail: bool) -> bool:
     if verdict in (Verdict.UNKNOWN, Verdict.NOT_RUN):
         return True
     return verdict is Verdict.FAIL and stop_on_fail
+
+
+def _differs(outcome: Outcome) -> bool:
+    """Whether the outcome's diff counts a difference: the sum of its whole-number entries is above 0 (m9)."""
+    return sum(v for v in (outcome.diff or {}).values() if isinstance(v, int) and not isinstance(v, bool)) > 0

@@ -1,6 +1,7 @@
 """Privacy scrub for everything ``3ds-mcp run`` writes out (B4 plan section 4.2).
 
 A recipe that is not from the repo carries no free text at all: only its verdict, a ``Reason`` code and a step index.
+No outcome carries a free-text ``reason`` or ``cause``: both are checked against closed sets.
 A repo recipe's text is scrubbed in a fixed order: known strings, paths, MACs, addresses, title ids, then the user's
 home and login (``run/redact.py``)."""
 
@@ -18,11 +19,14 @@ from threeds_mcp.server.results import Reason
 BUILD_CHARS = 12
 TEXT_LIMIT = 300
 REPO_SOURCE = "repo"
-_REASON_CODES = frozenset(reason.value for reason in Reason)
+REASON_CODES = frozenset(reason.value for reason in Reason)
+CAUSES = frozenset({"emulator", "lease", "plan", "build", "host", "busy", "stopped", "output", "no results", "no verdict", "unknown"})
 _PATH = re.compile(r"(?<![\w.:/\\-])(?:/(?=[^\s/])|[A-Za-z]:[\\/])[^\s'\"<>|;,)\]]*[\w.\-]")
 _MAC = re.compile(r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}([:-]))(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])")
-_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]*\w)")
-_IPV6 = re.compile(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
+_MAC_BARE = re.compile(r"(?i)(\bmac\b[^0-9A-Fa-f\n]{0,4})[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
+_IPV4 = re.compile(r"(?<![A-Za-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9.]*[A-Za-z0-9])")
+_IPV6 = re.compile(r"(?<![\w:])(?=[0-9A-Fa-f:]*(?:::|[A-Fa-f]))(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])")
+_WORD = "A-Za-z0-9"
 _TITLE_ID = re.compile(r"(?<![0-9A-Za-z])(?:0[xX])?[0-9A-Fa-f]{16}(?![0-9A-Za-z])")
 
 
@@ -32,33 +36,40 @@ class Scrub:
     def __init__(self, host: str, console_id: str, known: Iterable[str]) -> None:
         pairs = [(host, "[an address]"), (console_id, "[the console]")]
         pairs += [(name, "[local]") for name in known]
-        self._known = sorted(((s, tag) for s, tag in pairs if s), key=lambda pair: len(pair[0]), reverse=True)
+        self._tags = {s: tag for s, tag in sorted(pairs, key=lambda pair: len(pair[0])) if s}
+        # Whole tokens only (M2): a known string inside a longer word (``emulator_unavailable`` is a reason code, a repo
+        # label, a run name) is not that string. ``_`` and ``-`` are not word characters here, so ``<slug>-x`` and ``x_<slug>`` match.
+        self._known = (re.compile(f"(?<![{_WORD}])(?:" + "|".join(re.escape(s) for s in sorted(self._tags, key=len, reverse=True)) + f")(?![{_WORD}])")
+                       if self._tags else None)  # fmt: skip
         self._identity = Scrubber()
 
-    def text(self, value: str) -> str:
-        """Return ``value`` with every private kind of string replaced by its tag, cut to a fixed length."""
+    def text(self, value: str, *, known: bool = True) -> str:
+        """Return ``value`` with every private kind of string replaced by its tag, cut to a fixed length. ``known=False``
+        skips the known-strings pass (for public names that must stay as they are: repo labels and run names)."""
         out = value
-        for needle, tag in self._known:
-            out = out.replace(needle, tag)
+        if known and self._known is not None:
+            out = self._known.sub(lambda m: self._tags[m.group(0)], out)
         out = _PATH.sub("[a path]", out)
         out = _MAC.sub("[a MAC]", out)
+        out = _MAC_BARE.sub(r"\1[a MAC]", out)
         out = _IPV4.sub("[an address]", out)
         out = _IPV6.sub("[an address]", out)
         out = _TITLE_ID.sub("[a title id]", out)
         return self._identity.text(out)[:TEXT_LIMIT]
 
     def outcome(self, outcome: Outcome) -> Outcome:
-        """Return the outcome as it may leave the process: no private key or folder, a short build, no free text for
-        a recipe that is not from the repo."""
-        build = self.text(outcome.build[:BUILD_CHARS])
-        common = {"key": "", "run_private": "", "build": build, "label": self.text(outcome.label),
-                  "run_public": self.text(outcome.run_public), "diff": _counts(outcome.diff)}  # fmt: skip
-        if outcome.source == REPO_SOURCE:
-            text = {"reason": self.text(outcome.reason), "cause": self.text(outcome.cause),
-                    "skipped": tuple(self.text(step) for step in outcome.skipped)}  # fmt: skip
-        else:
-            text = {"reason": outcome.reason if outcome.reason in _REASON_CODES else "", "cause": "", "skipped": ()}
-        return replace(outcome, **common, **text)
+        """Return the outcome as it may leave the process: no private key or folder, a short build, and no free text.
+        ``reason`` and ``cause`` come from closed sets (m10); only a repo recipe keeps a scrubbed ``detail``. Labels, run
+        names and skipped step ids of a repo recipe are public and never go through the known-strings pass."""
+        repo = outcome.source == REPO_SOURCE
+        common = {"key": "", "run_private": "", "build": self.text(outcome.build[:BUILD_CHARS], known=False),
+                  "label": self.text(outcome.label, known=not repo), "run_public": self.text(outcome.run_public, known=not repo),
+                  "diff": _counts(outcome.diff),
+                  "reason": outcome.reason if outcome.reason in REASON_CODES else "",
+                  "cause": outcome.cause if outcome.cause in CAUSES else "",
+                  "detail": self.text(outcome.detail) if repo else "",
+                  "skipped": tuple(self.text(step, known=False) for step in outcome.skipped) if repo else ()}  # fmt: skip
+        return replace(outcome, **common)
 
 
 def _counts(diff: Mapping[str, Any] | None) -> dict[str, int] | None:

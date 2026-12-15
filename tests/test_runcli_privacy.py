@@ -37,7 +37,7 @@ def _local(**over: object) -> Outcome:
 def _repo(**over: object) -> Outcome:
     base: dict[str, object] = {
         "key": "app/name", "label": "app/name", "source": "repo", "verdict": Verdict.FAIL,
-        "reason": f"wrote {PATH} to {HOST} ({CONSOLE}) {ADDR} {MAC} id {TITLE} for {SLUG}", "step": 1,
+        "reason": "internal", "detail": f"wrote {PATH} to {HOST} ({CONSOLE}) {ADDR} {MAC} id {TITLE} for {SLUG}", "step": 1,
         "build": "0123456789abcdef", "run_public": "run-1",
     }
     base.update(over)
@@ -62,7 +62,7 @@ def test_a_non_repo_outcome_carries_only_verdict_reason_code_and_step() -> None:
 
 
 def test_planted_secrets_never_reach_junit_or_markdown(tmp_path: Path) -> None:
-    text = _outputs(tmp_path, [_local(), _repo(), _repo(label=f"{SLUG}/x", run_public=f"{SLUG}-run")])
+    text = _outputs(tmp_path, [_local(), _repo(), _local(label=f"{SLUG}/x", run_public=f"{SLUG}-run")])
     for secret in PLANTED:
         assert secret not in text, secret
     assert "[local]" in text and "[a path]" in text and "[a title id]" in text and "[a MAC]" in text

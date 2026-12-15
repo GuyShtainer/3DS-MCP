@@ -54,7 +54,9 @@ def test_a_glob_matches_only_ok_entries() -> None:
     assert sorted(s.loaded.name for s in got) == ["fail", "look", "smoke"]
     assert all(s.entry.status == "ok" for s in got)
     assert "testapp/bad" not in loader.found and "testapp/hid" not in loader.found
-    assert select(loader, ["mine/*"])[0].loaded.name == "one"  # the ambiguous pair is never matched by a glob
+    assert select(loader, ["mine/one"])[0].loaded.name == "one"
+    with pytest.raises(SelectError, match="ambiguous"):  # m8: a glob that reaches the ambiguous pair says so
+        select(loader, ["mine/*"])
 
 
 def test_a_name_matches_itself_in_the_order_given_without_repeats() -> None:
