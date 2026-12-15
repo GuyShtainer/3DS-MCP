@@ -284,6 +284,7 @@ async def test_resume_run_continues_a_stopped_shrink(make_stack: Callable[..., S
     assert text.startswith("OK"), text
     again = second["findings"][0]
     assert again["shrink"]["stopped_by"] == "done" and again["shrink"]["to"] == 1 and again.get("recipe", "").startswith(f"{APP}/x"), again
+    assert again["shrink"]["from"] == row["shrink"]["to"]  # it starts from the checkpoint's items, not from the whole log
     assert again["shrink"]["replays"] > done  # the checkpoint's count carries on, the cache keeps tested candidates from replaying
     assert second["run"] != first["run"] and second["actions_sent"] == first["actions_sent"]
 
