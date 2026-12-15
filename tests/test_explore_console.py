@@ -593,3 +593,26 @@ async def test_run_size_at_2000_actions(isolated_env: Any, tmp_path: Path) -> No
     size = len(json.dumps(lines))
     print(f"R6: {len(lines)} transcript lines, {size} bytes for 2000 actions, {run.shots} shots, {run.hang_checks} hang checks")
     assert len(lines) <= 2000 + run.shots + run.hang_checks + 5 and size < 2000 * 1200
+
+
+async def test_replay_timing_comes_from_the_gaps_not_t_ms(isolated_env: Any, tmp_path: Path) -> None:
+    """M3: a shrink that shortens gap_ms shortens the replay (t_ms stays the original run's time and is ignored)."""
+    world = World()
+    seen: dict[str, float] = {}
+
+    def press(gap_ms: int, t_ms: int) -> Sent:
+        return Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, gap_ms), t_ms, "OK")
+
+    long = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (press(6000, 6000), press(6000, 12100)), ())
+    short = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (press(100, 6000), press(100, 12100)), ())
+
+    async def body(r: Rigged, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path)
+        for name, log in (("long", long), ("short", short)):
+            await be.reset()
+            before = world.now
+            await be.replay(log, 1.0)
+            seen[name] = world.now - before
+
+    await run_body(world, body)
+    assert seen["long"] >= 12.0 and seen["short"] < 6.0, seen

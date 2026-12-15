@@ -60,14 +60,14 @@ def _action_rows(kind: str, args: Mapping[str, Any], start: int) -> tuple[list[R
 
 def log_inputs(log: ExploreLog) -> tuple[list[Row], int]:
     """The batch timeline's input rows for ``log`` and the frame of its last row (0 for no input). A sent action the gate refused is
-    skipped (it never reached the console). An action never starts before the previous one ended, so the survivors of a shrink keep
-    their order even when its original times are tighter than the shortened holds."""
+    skipped (it never reached the console). Each action starts its ``gap_ms`` after the previous one ended (the gaps, not ``t_ms``,
+    are the timing, so a shrink that shortens a gap shortens the replay), so the survivors keep their order."""
     rows: list[Row] = []
     cursor = 1
     for sent in log.sent:
         if sent.result == "REFUSED":
             continue
-        start = max(_frame(sent.t_ms), cursor)
+        start = cursor + int(sent.action.gap_ms * FPS / 1000)
         more, cursor = _action_rows(sent.action.kind, sent.action.args, start)
         rows += more
     return rows, (cursor if rows else 0)

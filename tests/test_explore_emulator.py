@@ -21,12 +21,12 @@ def symbolize(pc: int) -> str | None:
     return "kit_crash_here" if 0x100100 <= pc < 0x100200 else None
 
 
-def press(button: str, t_ms: int, hold_ms: int = 100) -> Sent:
-    return Sent(Action("press", {"buttons": [button], "hold_ms": hold_ms}, 100), t_ms, "OK")
+def press(button: str, gap_ms: int, hold_ms: int = 100) -> Sent:
+    return Sent(Action("press", {"buttons": [button], "hold_ms": hold_ms}, gap_ms), 0, "OK")
 
 
-def touch(x: int, y: int, t_ms: int, hold_ms: int = 100) -> Sent:
-    return Sent(Action("touch", {"x": x, "y": y, "hold_ms": hold_ms}, 100), t_ms, "OK")
+def touch(x: int, y: int, gap_ms: int, hold_ms: int = 100) -> Sent:
+    return Sent(Action("touch", {"x": x, "y": y, "hold_ms": hold_ms}, gap_ms), 0, "OK")
 
 
 def make_log(*sent: Sent) -> ExploreLog:
@@ -45,7 +45,7 @@ def backend(tmp_path, wrapper, calls=None, start=None):
 async def test_timeline_carries_exact_inputs_and_stop_on_fault(tmp_path):
     wrapper = FakeWrapper()
     calls: list = []
-    log = make_log(press("A", 1000), touch(10, 20, 2000, 100))
+    log = make_log(press("A", 1000), touch(10, 20, 900, 100))
     out = await backend(tmp_path, wrapper, calls).replay(log, 2.0)
     argv = wrapper.specs[0]["argv"]
     assert "--stop-on-fault" in argv and "--exact-inputs" in argv
@@ -72,7 +72,7 @@ async def test_guest_error_becomes_its_first_word(tmp_path):
 
 async def test_cut_job_stops_at_failure_plus_watch(tmp_path):
     wrapper = FakeWrapper()
-    log = make_log(press("A", 1000), press("B", 3000, 150))  # B is down from frame 181 to 190
+    log = make_log(press("A", 1000), press("B", 1900, 150))  # B is down from frame 181 to 190
     await backend(tmp_path, wrapper).replay(log, 2.0)
     last_release = 190
     assert wrapper.timelines[0]["frames"] == last_release + 2 + 120  # the last input, the settle frames, then 120 watch frames
@@ -124,10 +124,19 @@ async def test_reset_is_a_no_op_and_the_start_name_reaches_the_factory(tmp_path)
 
 
 def test_swipe_and_chord_rows_and_a_clamped_release():
-    swipe = Sent(Action("swipe", {"x0": 0, "y0": 0, "x1": 40, "y1": 40, "ms": 100}, 100), 0, "OK")
+    swipe = Sent(Action("swipe", {"x0": 0, "y0": 0, "x1": 40, "y1": 40, "ms": 100}, 0), 0, "OK")
     chord = Sent(Action("chord", {"buttons": ["ZL", "ZR", "A"], "hold_ms": 100}, 100), 500, "OK")
     rows, end = log_inputs(make_log(swipe, chord))
     touches = [r for r in rows if r[1] == "t"]
     assert touches[0][:2] == (1, "t") and touches[0][2:] == (0, 0) and touches[-1][2:] == (40, 40)
     assert rows[-1] == (end, "b", []) and [r for r in rows if r[1] == "b"][0][2] == ["ZL", "ZR", "A"]
     assert [r[0] for r in rows] == sorted(r[0] for r in rows)
+
+
+def test_timeline_follows_the_gaps_not_t_ms():
+    """M3: t_ms is the first run's time; a shortened gap_ms must move the rows earlier."""
+    def at(gap_ms):
+        sent = Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, gap_ms), 6000, "OK")
+        return log_inputs(make_log(sent))[0][0][0]
+
+    assert at(6000) == 361 and at(100) == 7
