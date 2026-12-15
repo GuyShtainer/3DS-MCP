@@ -55,7 +55,7 @@ and held reads stay refused for the rest of the run. A screen step after `reset`
 
 - A catch opens at a `catch` step or at a `launch` whose `catch` resolves true (its key, else the header's; false in a
   timed window). It ends at `catch_end` or `close`.
-- `hang`, `break`, `watchpoint`, `var` and `wait_global` need a live catch. `install`, `save_copy`, `kit_save`, `reset` and `threedsx` cannot run under one.
+- `hang`, `break`, `watchpoint`, `var` and `wait_global` need a live catch. `hang` takes `seconds`, `source` and `expect` (`hung` | `alive`; without it the step passes either way; with it, an answer that differs is FAILED `expect_failed`, and `expect` is never sent to the tool). `install`, `save_copy`, `kit_save`, `reset` and `threedsx` cannot run under one.
 - A recipe that can open a catch needs `catch_end` or `close` in `[[finally]]`; one with `override` needs
   `override_clear` there. A finally `catch_end` takes no `kill_if_stopped` key.
 - `break`, `watchpoint` with `on = true`, and a main `catch_end` with `kill_if_stopped = true` need the flag
