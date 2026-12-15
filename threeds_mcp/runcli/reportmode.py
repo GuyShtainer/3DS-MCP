@@ -1,0 +1,145 @@
+"""Report mode of ``3ds-mcp run --report RUN...`` (B4 plan section 2.6, M-4).
+
+It reads finished run folders by name under the runs root and turns each into an ``Outcome``. It needs no guard, no
+machine lock, no socket and no TTY, and it writes nothing: every file is opened read-only, never through a link.
+
+Each name passes ``run.diff.run_folder`` first, all of them before any folder is read, so one bad name ends the command
+with exit 2 and nothing read. A folder with no usable ``results.json`` (still open, or broken) is NOT_RUN ``no results``;
+a verdict that is not one of the four known words is NOT_RUN ``no verdict`` (never a pass). The label comes from the
+recipe's sha256 in ``recipe/recipe.sha256`` matched against the loader's listing: a ``repo`` recipe gives ``<app>/<name>``,
+anything else (or no match, or no record) gives ``local/<sha8>``, and its public run name is ``local-run-<n>``. The folder
+name is never used for a label. A recipe that is not from the repo carries only its verdict and a step index.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Protocol
+
+from threeds_mcp.recipes.evidence import FOLDER, RECIPE_SHA, SUMMARY_JSON
+from threeds_mcp.recipes.loader import LoadedRecipe, LoadEntry
+from threeds_mcp.recipes.schema import RecipeError
+from threeds_mcp.run.diff import DiffError, run_folder
+from threeds_mcp.run.results import ResultsError, read_regular, read_results
+from threeds_mcp.runcli.codes import Outcome, Verdict
+from threeds_mcp.runcli.scrub import REPO_SOURCE
+from threeds_mcp.runcli.select import public_label
+
+MAX_SMALL_BYTES = 1 << 20
+CAUSE_NO_RESULTS = "no results"
+CAUSE_NO_VERDICT = "no verdict"
+_SHA = re.compile(r"[0-9a-f]{64}")
+_STEP_OK = frozenset({"OK", "SKIPPED"})
+_VERDICTS = {verdict.value: verdict for verdict in Verdict if verdict is not Verdict.NOT_RUN}
+_LOCAL_SOURCE = "local"
+
+
+class ReportRefused(ValueError):
+    """A report that cannot start (exit 2): no run named, or a name that is unknown or unsafe. The text is safe to print."""
+
+    exit_code = 2
+
+
+class _Loader(Protocol):
+    def listing(self) -> list[LoadEntry]: ...
+
+    def find(self, app: str, name: str) -> LoadedRecipe: ...
+
+
+def report_runs(names: Sequence[str], root: Path, loader: _Loader) -> list[Outcome]:
+    """One ``Outcome`` per run folder name, in order. ``ReportRefused`` when no name is given or any name is refused by
+    ``run_folder`` (unknown, ``_batches``, a hidden or unsafe name); nothing is read in that case."""
+    return report_runs_with_sha(names, root, loader)[0]
+
+
+def report_runs_with_sha(names: Sequence[str], root: Path, loader: _Loader) -> tuple[list[Outcome], dict[str, str]]:
+    """``report_runs`` plus the map from each outcome's key to its recipe sha256, for the batch index (K8 pairs by both).
+    A run with no recipe record has no entry in the map."""
+    if not names:
+        raise ReportRefused("no run named")
+    folders = [_folder(root, name) for name in names]
+    known = _known_recipes(loader)
+    outcomes: list[Outcome] = []
+    shas: dict[str, str] = {}
+    for number, (name, folder) in enumerate(zip(names, folders, strict=True), start=1):
+        sha = _recipe_sha(folder)
+        outcome = _outcome(name, folder, number, sha, known.get(sha))
+        outcomes.append(outcome)
+        if sha:
+            shas[outcome.key] = sha
+    return outcomes, shas
+
+
+def _folder(root: Path, name: str) -> Path:
+    try:
+        return run_folder(root, name)
+    except DiffError as exc:
+        raise ReportRefused(str(exc)) from None
+
+
+def _known_recipes(loader: _Loader) -> dict[str, LoadedRecipe]:
+    """The loader's ``ok`` recipes by sha256; a repo recipe wins over a local one with the same bytes. A recipe the loader
+    cannot read is left out (its run is then labelled by hash)."""
+    out: dict[str, LoadedRecipe] = {}
+    for entry in loader.listing():
+        if entry.status != "ok" or not entry.app or not entry.name:
+            continue
+        try:
+            loaded = loader.find(entry.app, entry.name)
+        except RecipeError:
+            continue
+        if loaded.sha256 not in out or (loaded.source == REPO_SOURCE and out[loaded.sha256].source != REPO_SOURCE):
+            out[loaded.sha256] = loaded
+    return out
+
+
+def _recipe_sha(folder: Path) -> str:
+    """The sha256 in ``recipe/recipe.sha256`` (its first word), or ``""`` when absent or not a sha256."""
+    try:
+        text = read_regular(folder / FOLDER / RECIPE_SHA, MAX_SMALL_BYTES).decode("ascii", "replace")
+    except OSError:
+        return ""
+    word = text.split(maxsplit=1)[0] if text.strip() else ""
+    return word if _SHA.fullmatch(word) else ""
+
+
+def _summary_why(folder: Path) -> str:
+    """The ``why`` text of ``recipe/summary.json`` (used for repo recipes only), or ``""``."""
+    try:
+        doc = json.loads(read_regular(folder / FOLDER / SUMMARY_JSON, MAX_SMALL_BYTES).decode("utf-8"))
+    except (OSError, ValueError):
+        return ""
+    why = doc.get("why") if isinstance(doc, dict) else None
+    return why if isinstance(why, str) else ""
+
+
+def _first_bad_step(doc: dict[str, Any]) -> int:
+    for index, step in enumerate(doc.get("steps", [])):
+        if step.get("verdict") not in _STEP_OK:
+            return index
+    return -1
+
+
+def _outcome(name: str, folder: Path, number: int, sha: str, recipe: LoadedRecipe | None) -> Outcome:
+    if recipe is not None:
+        key, label, source = f"{recipe.app}/{recipe.name}", public_label(recipe), recipe.source
+    else:
+        label = f"local/{(sha or hashlib.sha256(f'unrecorded-{number}'.encode()).hexdigest())[:8]}"
+        key, source = label, _LOCAL_SOURCE
+    public = name if source == REPO_SOURCE else f"local-run-{number}"
+    base = {"key": key, "label": label, "source": source, "run_public": public, "run_private": name}
+    try:
+        doc = read_results(folder)
+    except ResultsError:
+        return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_RESULTS, **base)
+    verdict = _VERDICTS.get(str(doc.get("verdict")))
+    build = str(doc.get("build_id", ""))
+    if verdict is None:
+        return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_VERDICT, build=build, **base)
+    reason = _summary_why(folder) if source == REPO_SOURCE and verdict is not Verdict.PASS else ""
+    step = -1 if verdict is Verdict.PASS else _first_bad_step(doc)
+    return Outcome(verdict=verdict, reason=reason, step=step, build=build, **base)
