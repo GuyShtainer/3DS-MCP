@@ -1,7 +1,7 @@
 # Quick start: a .cia app
 
 1. Build the `.cia` with no save data (its save size is 0) and write its build record ([build-record.md](build-record.md)).
-2. Write the manifest ([examples/cia-app/app.toml](examples/cia-app/app.toml)); save it in the state folder as
+2. Write the manifest (or start from `3ds-mcp init /path/to/my-app`, see [init.md](init.md)) ([examples/cia-app/app.toml](examples/cia-app/app.toml)); save it in the state folder as
    `manifests/<name>.toml`, change every value marked "yours", then `n3ds_manifest_accept` with the name.
    Use a title id of your own, not a real title's.
 3. Optional: to read a global of your app through the debugger, add `symbols = ["g_frame"]` and a table

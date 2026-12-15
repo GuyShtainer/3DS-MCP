@@ -7,7 +7,7 @@ them, so it is built and sent as a `.cia` ([quickstart-cia.md](quickstart-cia.md
 To read counters without a socket, link the debug helper (`debugprobe/INTEGRATION.md`):
 
 - Build once with `make MCPPROBE=1` for the test build; a plain `make` removes every hook (the macros expand to nothing).
-- Put `probe = {}` in the manifest ([examples/two-core-app/app.toml](examples/two-core-app/app.toml)); the debugger-side
+- Let `3ds-mcp init /path/to/my-app` write the manifest from your built `.cia` ([init.md](init.md)), or put `probe = {}` in the manifest by hand ([examples/two-core-app/app.toml](examples/two-core-app/app.toml)); the debugger-side
   symbols of the helper are in `debugprobe/ABI.md`.
 - Run [examples/two-core-app/recipes/timing.toml](examples/two-core-app/recipes/timing.toml): it reads the helper's
   status, counters and log. The helper writes only in `sdmc:/3ds-mcp/probe/<first 8 characters of process_name>/`

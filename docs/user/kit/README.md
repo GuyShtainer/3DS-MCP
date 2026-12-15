@@ -20,6 +20,7 @@ Pick the kind of thing you build.
 Shared pages.
 
 - [hand-setup.md](hand-setup.md): the one-time steps you do by hand on the console and its SD card.
+- [init.md](init.md): `3ds-mcp init <project>` writes a first manifest and recipe from your built files.
 - [build-record.md](build-record.md): the lines your Makefile needs so the server accepts a build.
 - [the-server-does-not-build.md](the-server-does-not-build.md): why the server only sends what you built.
 - [cannot-be-tested.md](cannot-be-tested.md): what this setup cannot test.
