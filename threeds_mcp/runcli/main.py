@@ -25,13 +25,15 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from threeds_mcp.config import ConfigError, resolve_host, state_dir
 from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.exitcode import exit_code
 from threeds_mcp.runcli.scrub import REPO_SOURCE, Scrub
-from threeds_mcp.runcli.select import SelectError, Selected, select
+
+if TYPE_CHECKING:
+    from threeds_mcp.runcli.select import Selected
 
 MODES = ("emulator", "hardware", "report")
 HARDWARE_TEXT = "hardware mode is not built in this version"
@@ -246,6 +248,8 @@ def _go(args: argparse.Namespace, deps: RunDeps, tally: _Tally, mode: str, input
 
 
 def _select(loader: Any, targets: Sequence[str]) -> list[Selected]:
+    from threeds_mcp.runcli.select import SelectError, select  # noqa: PLC0415 - heavy (recipes.loader pulls in mcp); the hook must not import it
+
     try:
         return select(loader, list(targets))
     except SelectError as exc:
