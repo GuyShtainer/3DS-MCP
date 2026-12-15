@@ -265,3 +265,40 @@ def test_local_network_blocked_has_the_unreachable_reason() -> None:
     decision = resolve(w.table())
     assert decision.refusal is not None
     assert decision.refusal.reason.name == "LINK_UNREACHABLE"
+
+
+# ---- the wiring passes the Local Network check to the route table (as-built review MAJ-3) ---------------------------------
+def _wired_routes(monkeypatch: pytest.MonkeyPatch, host: str | None, ping: Ping):  # noqa: ANN202
+    """``build_wiring`` with a fake host and a cached ``no_route`` detection; the ping is the fake (darwin, no real ping)."""
+    from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config  # noqa: PLC0415
+    from threeds_mcp.server import wiring as wiring_module  # noqa: PLC0415
+
+    lannet.forget()
+    real = lannet.local_network_blocked
+    monkeypatch.setattr(lannet, "local_network_blocked", lambda h: real(h, platform="darwin", ping=ping))
+    monkeypatch.setattr(wiring_module, "_detector", lambda h: (lambda: Detection("stock", "no_route", detect.FIXES["no_route"], 0.0)) if h else None)
+    (state_dir() / "calibration.toml").write_text("", encoding="utf-8")
+    if host is not None:
+        write_console_config(ConsoleConfig(host, "L+Y"))
+
+    async def no_neutral() -> int:
+        raise AssertionError("not used")
+
+    routes = wiring_module.build_wiring(neutral=no_neutral).routes
+    routes.refresh()
+    return routes
+
+
+def test_the_wiring_names_local_network_for_a_cached_no_route_and_a_ping_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    ping = Ping(True)
+    data = _wired_routes(monkeypatch, FAKE_HOST, ping).describe()
+    assert data["code"] == "local_network_blocked"
+    assert ping.calls == [FAKE_HOST]
+    assert FAKE_HOST not in str(data)
+
+
+def test_the_wiring_with_no_host_runs_no_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    ping = Ping(True)
+    data = _wired_routes(monkeypatch, None, ping).describe()
+    assert data.get("code") != "local_network_blocked"
+    assert ping.calls == []
