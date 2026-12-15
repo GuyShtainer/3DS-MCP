@@ -1,4 +1,4 @@
-"""``explore.allow.check_app`` (B2 plan section 0 night decision, section 5): v1 admits the test app only."""
+"""``explore.allow.check_app`` (B2 plan section 0 night decision, section 5): any accepted manifest is admitted (Guy 2026-12-15)."""
 
 from __future__ import annotations
 
@@ -33,14 +33,16 @@ def test_the_test_app_is_admitted(tmp_path):
     check_app(manifest, TemplateStore(tmp_path / "none"), console=False)
 
 
-def test_a_save_or_not_kill_safe_manifest_is_refused(tmp_path):
+def test_a_non_test_app_with_a_save_is_admitted(tmp_path):
     store = store_with_home_menu(tmp_path)
-    with_save = make_manifest(kill_safe=True, save_size=131072)
-    assert "save" in refusal(manifest=with_save, store=store, console=True)
+    other = make_manifest(title_id=FAKE_ID, kill_safe=True, save_size=131072)  # not the test app, declares a save
+    check_app(other, store, console=True)
+    check_app(other, store, console=False)
+
+
+def test_a_not_kill_safe_manifest_is_refused(tmp_path):
     not_safe = make_manifest(kill_safe=False)
-    assert "kill_safe" in refusal(manifest=not_safe, store=store, console=False)
-    other = make_manifest(title_id=FAKE_ID, kill_safe=True)  # same flags, another title: not the test app
-    assert "test app" in refusal(manifest=other, store=store, console=True)
+    assert "kill_safe" in refusal(manifest=not_safe, store=store_with_home_menu(tmp_path), console=False)
 
 
 def test_a_system_category_id_is_refused(tmp_path):
