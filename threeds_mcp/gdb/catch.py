@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import dataclasses
 import json
 import re
 import socket
@@ -33,6 +34,7 @@ from threeds_mcp.gdb.rsp import (
     OSDATA_MAX_CHUNKS,
     FileIo,
     RspError,
+    RspReplyError,
     RspStream,
     Stop,
     decode_memory,
@@ -87,6 +89,8 @@ LOG_FILE_MAX: Final = 8 * 1024 * 1024
 KEEPALIVE: Final = (10, 5, 3)  # TCP_KEEPALIVE idle s, interval s, count: a silent Wi-Fi drop is seen in about 25 s (R1.4 (c))
 G_HEX_CHARS = 17 * 8  # r0-r12, sp, lr, pc, cpsr: 17 words (N4)
 THREAD_LIST_MAX_PACKETS = 16
+SAMPLE_REFRESH_EVERY: Final = 50  # B3: a sample run re-reads the thread list and the memory map every this many samples
+SAMPLE_THREADS_MAX: Final = 16  # B3: the stop thread plus at most 15 others are read in one sample
 _THREAD_ID = re.compile(r"p[0-9a-fA-F]+\.[0-9a-fA-F]+")
 _THREAD_LIST = re.compile(r"^m((?:p[0-9a-fA-F]+\.[0-9a-fA-F]+,?)+)$")
 
@@ -127,6 +131,14 @@ def packet_head(packet: bytes | str) -> str:
     if text[:1] in ("v", "q"):
         return re.split(r"[;:]", text, maxsplit=1)[0]
     return text[:1]
+
+
+def _mapping_end_in(regions: list[Any] | tuple[Any, ...] | None, sp: int) -> int | None:
+    """The end of the region of ``regions`` that holds ``sp`` (a local lookup, no packet)."""
+    for region in regions or ():
+        if region.start <= sp < region.start + region.length:
+            return region.start + region.length
+    return None
 
 
 def _is_hio_request(packet: bytes) -> bool:
@@ -216,6 +228,41 @@ def reply_fits(expect: str, packet: bytes) -> bool:
     if expect == "xfer":
         return packet[:1] in (b"m", b"l")
     return True
+
+
+@dataclass(frozen=True)
+class ThreadSample:
+    """One thread of one sample: its id, the registers the profiler wants (pc, lr, sp, fp, cpsr), its stack window and an error text."""
+
+    tid: str
+    registers: dict[str, int] = field(default_factory=dict)
+    stack: bytes = b""
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class SampleRead:
+    """What ``CatchSession.sample_interrupted`` read (B3-S1a). ``outcome``: ``taken``, ``raced`` (a fault, svcBreak or breakpoint answered
+    our interrupt or arrived mid-read; the stop is kept, no ``c``), ``no_thread`` (Luma answered with no current thread; halted on our
+    own interrupt, no ``c``), ``ended`` (the app exited) or ``skipped`` (nothing was sent). It does no symbolizing and no unwinding."""
+
+    outcome: str
+    threads: tuple[ThreadSample, ...] = ()
+    regions: tuple[Any, ...] | None = None  # the map the stack windows were clamped to (pass it back next time)
+    regions_refreshed: bool = False
+    thread_ids: tuple[str, ...] = ()  # the thread list in use in all mode (pass it back next time)
+    stop_thread: str = ""
+    halted_s: float = 0.0  # our side: from the \x03 send to the ``c`` send
+    cut: bool = False  # ``may_read`` said no: the rest of the reads were skipped
+    refresh_threads: bool = False  # a thread's ``g`` answered an error: pass an empty list next time to re-read the list
+    threads_lost: int = 0
+    kind: str = ""  # the stop kind behind a ``raced`` outcome
+
+
+def _sample_registers(regs: dict[str, int]) -> dict[str, int]:
+    """The five registers a sample keeps (fp is r11); a missing one is left out."""
+    names = (("pc", "pc"), ("lr", "lr"), ("sp", "sp"), ("fp", "r11"), ("cpsr", "cpsr"))
+    return {out: regs[src] for out, src in names if src in regs}
 
 
 class Restop(NamedTuple):
@@ -312,6 +359,10 @@ class CatchSession:
         self._deferred: list[bytes] = []
         self._interrupt_held = False  # K3: a hang snapshot holds the app on our interrupt, so its stack reads pass the fence
         self._hold_deferred = False  # a read holds the app halted: deferred F requests are served after it resumes it
+        self._sample_n = 0  # B3: samples taken (the refresh clock)
+        self._sample_cursor = 0  # B3: where the round-robin over the other threads goes on
+        self._no_xfer_threads = False  # B3: the stub answered no ``qXfer:threads`` once; never asked again this session
+        self._no_xfer_map = False  # the same for ``qXfer:memory-map``
         self._lost_started = False
         self._unhooks: list[Callable[[], None]] = []
         self._scope: anyio.CancelScope | None = None
@@ -528,6 +579,9 @@ class CatchSession:
         interrupt = self._interrupt_sent
         kind, stop = classify(reply, entry=entry, interrupt_sent=interrupt)
         self._interrupt_sent = False  # S4: every stop answers the \x03 (Luma's S02 too), so a later svcBreak is not read as ours
+        if kind == "other" and self.kind in STAYS_STOPPED and self.state == "stopped":  # B3 M3: a stray S02 never overwrites a fault's record
+            self.log.add("note", "stray stop reply dropped: the app is already stopped")
+            return self.kind
         self.kind, self.last_stop = kind, stop
         self._stop_serial += 1
         if kind == "exit":
@@ -567,9 +621,19 @@ class CatchSession:
     async def interrupt_and_wait(self) -> tuple[StopKind, bytes]:
         """``\\x03``, then the stop reply within the halt budget (R1.4 (a)); the reply is classified and, when it is not our
         interrupt, handled as that stop."""
+        got = await self._interrupt(require_live=False)
+        assert got is not None  # noqa: S101 - only ``require_live`` can skip
+        return got
+
+    async def _interrupt(self, *, require_live: bool) -> tuple[StopKind, bytes] | None:
+        """The body of ``interrupt_and_wait``. ``require_live`` (the profiler's sample, B3-S1a): after the send lock is taken and before
+        any byte, a session that ended, is not running, or has an F request waiting sends nothing and gives ``None``; and a transport
+        error under the ``\\x03`` loses the session (UNKNOWN ``catch_lost``) instead of reaching the caller raw."""
         self._mark_used()
         cancelled: BaseException | None = None
         async with self._send_lock:
+            if require_live and (self.ended is not None or self.state != "running" or self._deferred):
+                return None
             waiter = self._waiter = _Waiter("stop")
             self._interrupt_sent = True
             try:
@@ -583,6 +647,11 @@ class CatchSession:
             except TimeoutError:
                 await self.lose("no stop reply to the interrupt")
                 raise Unknown(Reason.CATCH_LOST, "the caught app did not answer the interrupt") from None
+            except (RspError, OSError, anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+                if not require_live:
+                    raise
+                await self.lose(f"transport: {exc}")
+                raise Unknown(Reason.CATCH_LOST, f"the interrupt could not be sent: {exc}") from exc
             finally:
                 self._waiter = None
             if waiter.error is not None and cancelled is None:
@@ -1089,6 +1158,196 @@ class CatchSession:
             with contextlib.suppress(Unknown, Refused, RspError):
                 await self.request(f"Hg{stop.thread}", "ok")  # N4: the stub's current thread goes back to the one that stopped
         return threads
+
+    # -- the profiler's sample (B3-S1a) -------------------------------------------------------------------------------------
+    async def _sample_threads(self) -> list[str]:
+        """Thread ids for a sample: ``qXfer:threads`` unless the stub already said it has none (remembered for the session), else
+        ``qfThreadInfo`` / ``qsThreadInfo``. ``_threads`` is left as it is."""
+        if not self._no_xfer_threads:
+            reply = await self.request("qXfer:threads:read::0,fff", "xfer")
+            if reply[:1] in (b"m", b"l"):
+                return [t.id for t in parse_threads_xml(unescape(reply[1:]).decode("ascii", "replace")) if _THREAD_ID.fullmatch(t.id)]
+            self._no_xfer_threads = True
+        ids: list[str] = []
+        packet = "qfThreadInfo"
+        for _ in range(THREAD_LIST_MAX_PACKETS):
+            found = _THREAD_LIST.match((await self.request(packet, "any")).decode("ascii", "replace"))
+            if not found:
+                break
+            ids += found.group(1).rstrip(",").split(",")
+            packet = "qsThreadInfo"
+            if len(ids) >= 64:
+                break
+        return ids[:64]
+
+    async def _sample_regions(self) -> list[Any] | None:
+        """The mappings for a sample: ``qXfer:memory-map`` unless the stub already said it has none (remembered), else ``getmemregions``."""
+        if not self._no_xfer_map:
+            reply = await self.request("qXfer:memory-map:read::0,fff", "xfer")
+            if reply[:1] in (b"m", b"l"):
+                return parse_memory_map_xml(unescape(reply[1:]).decode("ascii", "replace"))
+            self._no_xfer_map = True
+        reply = await self.request(GETMEMREGIONS, "hex")
+        if not reply or reply[:1] == b"E":
+            return None
+        try:
+            return parse_memregions(bytes.fromhex(reply.decode("ascii")).decode("ascii", "replace"))[0]
+        except (RspError, ValueError):
+            return None
+
+    async def sample_interrupted(
+        self, threads: list[str] | None, stack_bytes: int, regions: list[Any] | tuple[Any, ...] | None, may_read: Callable[[], bool]
+    ) -> SampleRead:
+        """One profiler sample: halt the whole app with ``\\x03``, read, and let it go with ``c`` (shielded, in the ``finally``).
+
+        ``threads`` None is running mode (the stop thread only, from the reply); a list is all mode: the list in use, ``[]`` to have it read
+        (it is also re-read every ``SAMPLE_REFRESH_EVERY`` samples). ``stack_bytes`` (0 for none) is the window read at each sampled
+        thread's sp, clamped to the mapping that holds it. ``regions`` is the map kept from the last sample (None: read it).
+        ``may_read`` is asked before every request after the interrupt; a False cuts the rest of the reads (the ``c`` still goes). A read
+        is never cancelled once sent. Nothing is sent when the session ended, is not running or has an F request waiting."""
+        self._hold_deferred = True  # an F request that arrives during the halt is served after our c (Luma's HIO reply resumes the app)
+        try:
+            started = self._clock()
+            try:
+                got = await self._interrupt(require_live=True)
+            except Failed as exc:
+                if exc.reason is Reason.CATCH_STOPPED and self.ended is not None and self.ended.why == "exited":
+                    return SampleRead("ended")
+                raise
+            if got is None:
+                return SampleRead("skipped")
+            kind, _reply = got
+            if kind == "exit":
+                return SampleRead("ended")
+            if kind == "other":  # Luma's S02 with no current thread: halted on our own interrupt, never auto-resumed
+                return SampleRead("no_thread")
+            if kind != "interrupt":
+                return SampleRead("raced", kind=kind)
+            stop = self.last_stop
+            self._interrupt_held = True
+            read: SampleRead
+            try:
+                read = await self._read_sample(stop, threads, stack_bytes, regions, may_read)
+            except (Failed, Unknown, Refused) as exc:
+                if isinstance(exc, Unknown) and self.ended is not None and self.ended.why == "exited":
+                    read = SampleRead("ended")
+                elif isinstance(exc, (Failed, Refused)) and exc.reason is Reason.CATCH_STOPPED:
+                    read = SampleRead("ended") if self.ended is not None and self.ended.why == "exited" else SampleRead("raced", kind=self.kind or "")
+                else:
+                    raise
+            finally:
+                self._interrupt_held = False
+                halted = self._clock() - started
+                await self._resume_after_interrupt()
+            return dataclasses.replace(read, halted_s=halted)
+        finally:
+            self._hold_deferred = False
+
+    async def _read_sample(
+        self, stop: Stop | None, threads: list[str] | None, stack_bytes: int, regions: list[Any] | tuple[Any, ...] | None, may_read: Callable[[], bool]
+    ) -> SampleRead:
+        """The reads of one sample, with the app halted on our interrupt."""
+        n, self._sample_n = self._sample_n, self._sample_n + 1
+        periodic = n % SAMPLE_REFRESH_EVERY == 0
+        stop_id = stop.thread if stop is not None else ""
+        cut = refreshed = False
+        ids: list[str] = list(threads or [])
+        if threads is not None and (not ids or periodic):
+            if not may_read():
+                return SampleRead("taken", stop_thread=stop_id, cut=True, regions=None if regions is None else tuple(regions))
+            ids = await self._sample_threads()
+            periodic = True  # the map is refreshed with the thread list
+        use: list[Any] | None = None if regions is None else list(regions)
+        window = max(0, min(stack_bytes, MEM_READ_MAX, STACK_READ_MAX))
+        if window and (use is None or periodic):
+            if may_read():
+                found = await self._sample_regions()
+                use, refreshed = (found if found is not None else use), found is not None
+            else:
+                cut = True
+        taken: list[tuple[str, dict[str, int], str]] = []  # (tid, registers, error)
+        if stop is not None and stop.registers:
+            taken.append((stop_id, dict(stop.registers), ""))
+        else:
+            taken.append((stop_id, {}, "no registers in the stop reply"))
+        lost = 0
+        refresh_threads = False
+        if threads is not None and not cut:
+            others = [t for t in ids if t != stop_id]
+            if others:
+                start = self._sample_cursor % len(others)
+                chosen = (others[start:] + others[:start])[: SAMPLE_THREADS_MAX - 1]
+                self._sample_cursor += len(chosen)
+            else:
+                chosen = []
+            switched = False
+            for tid in chosen:
+                if not may_read():
+                    cut = True
+                    break
+                switched = True
+                try:
+                    if await self.request(f"Hg{tid}", "ok") != b"OK":
+                        raise RspReplyError("the stub did not select the thread")
+                    if not may_read():
+                        cut = True
+                        break
+                    reply = await self.request("g", "hex")
+                    if reply[:1] == b"E":
+                        refresh_threads = True
+                        lost += 1
+                        taken.append((tid, {}, "g answered an error"))
+                        continue
+                    taken.append((tid, self._decode_g(reply), ""))
+                except (RspReplyError, ValueError) as exc:
+                    taken.append((tid, {}, type(exc).__name__))
+            if switched and not cut and _THREAD_ID.fullmatch(stop_id) and may_read():
+                with contextlib.suppress(RspReplyError):
+                    await self.request(f"Hg{stop_id}", "ok")
+        out: list[ThreadSample] = []
+        for tid, regs, error in taken:
+            keep = _sample_registers(regs)
+            data = b""
+            sp = keep.get("sp", 0)
+            if window and sp and not error and not cut:
+                if not may_read():
+                    cut = True
+                else:
+                    data, error, use, refreshed = await self._sample_stack(sp, window, use, refreshed, may_read)
+            out.append(ThreadSample(tid, keep, data, error))
+        return SampleRead(
+            "taken", tuple(out), None if use is None else tuple(use), refreshed, tuple(ids), stop_id, 0.0, cut, refresh_threads, lost
+        )
+
+    @staticmethod
+    def _decode_g(reply: bytes) -> dict[str, int]:
+        text = reply.decode("ascii", "replace")
+        words = [int.from_bytes(bytes.fromhex(text[i : i + 8]), "little") for i in range(0, min(len(text), G_HEX_CHARS), 8)]
+        if len(words) < 17:
+            raise RspReplyError("the register reply is short")
+        return dict(zip([*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "cpsr"], words, strict=False))
+
+    async def _sample_stack(
+        self, sp: int, window: int, regions: list[Any] | None, refreshed: bool, may_read: Callable[[], bool]
+    ) -> tuple[bytes, str, list[Any] | None, bool]:
+        """The stack window at ``sp``, clamped to the cached mapping that holds it (a local lookup; when no cached mapping holds ``sp`` the
+        map is read again once). ``(bytes, error text, regions, refreshed)``."""
+        end = _mapping_end_in(regions, sp)
+        if end is None and regions is not None and not refreshed and may_read():
+            found = await self._sample_regions()
+            if found is not None:
+                regions, refreshed = found, True
+                end = _mapping_end_in(regions, sp)
+        if end is None:
+            return b"", "sp is in no mapping", regions, refreshed
+        size = min(window, end - sp)
+        if size < 1:
+            return b"", "", regions, refreshed
+        self._fence_stack(sp, sp, size, end)
+        try:
+            return await self._m(sp, size, short_ok=True), "", regions, refreshed
+        except (RspReplyError, ValueError) as exc:
+            return b"", type(exc).__name__, regions, refreshed
 
     # -- HIO (R2.3) -------------------------------------------------------------------------------------------------------
     async def _serve_deferred(self) -> None:
