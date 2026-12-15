@@ -70,7 +70,7 @@ def test_roots_running_and_all():
     for prof in (running, every):
         prof.add(stack("7", 2, 3))
     assert running.folded() == ["PERTURBED;stop-thread;main;update 1"]
-    assert every.folded() == ["PERTURBED;thread 7;main;update 1"]
+    assert every.folded() == ["PERTURBED;thread_7;main;update 1"]
     assert [line.split(";")[0] for line in every.folded()] == ["PERTURBED"]
 
 

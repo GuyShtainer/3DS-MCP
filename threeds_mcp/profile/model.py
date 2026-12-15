@@ -159,7 +159,7 @@ class Profile:
         elif leaf is not None and self._is_wait(leaf):
             self.wait_samples += 1
             tail = [WAIT_LEAF]
-        root = RUNNING_ROOT if self.mode == "running" else f"thread {sample.thread}"
+        root = RUNNING_ROOT if self.mode == "running" else f"thread_{sample.thread}"
         stack = (PERTURBED, root, *(sanitize(n.function) for n in reversed(names)), *tail)
         self._stacks[stack] += 1
         for scope in (self._overall, self._threads.setdefault(sample.thread, _Scope())):

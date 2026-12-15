@@ -34,6 +34,7 @@ def save(
 ) -> str | None:
     """Write ``flat.txt``, ``stacks.folded``, ``samples.jsonl`` and ``session.json`` into a new ``<run_dir>/profile/<n>/``.
 
+    ``flat_text`` already starts with the header line (``Profile.flat_text``), so it is written as is: the header appears once.
     ``flat_text`` or ``folded_lines`` of ``None`` skips that file (after a cancel or a loss only the raw files are written).
     ``session.json`` is ``session`` plus the ``header`` text. Returns ``profile/<n>`` (relative), or ``None`` when there is no
     run folder or a write fails with ``OSError`` (the reply then says "not written"). Raises ``TypeError`` for data that is
@@ -43,7 +44,7 @@ def save(
     try:
         folder = _new_folder(Path(run_dir))
         if flat_text is not None:
-            (folder / "flat.txt").write_text(f"{header}\n\n{flat_text}\n", encoding="utf-8")
+            (folder / "flat.txt").write_text(f"{flat_text}\n", encoding="utf-8")
         if folded_lines is not None:
             (folder / "stacks.folded").write_text("".join(f"{line}\n" for line in folded_lines), encoding="utf-8")
         rows = "".join(json.dumps(row, sort_keys=True) + "\n" for row in sample_rows)

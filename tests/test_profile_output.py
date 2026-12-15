@@ -10,7 +10,7 @@ import pytest
 from threeds_mcp.profile import output
 
 HEADER = "perturbed: the app was halted 3 times for 120 ms in total (4% of 3 s); a profile ranks code, it measures no timing (C9)"
-FLAT = "self total name\n2 3 main"
+FLAT = HEADER + "\nself total name\n2 3 main"  # Profile.flat_text starts with the header
 FOLDED = ["PERTURBED;stop-thread;main 2", "PERTURBED;stop-thread;main;leaf 1"]
 ROWS = [{"t": 0.0, "halted_ms": 40, "outcome": "taken"}, {"t": 0.5, "halted_ms": 41, "outcome": "taken"}]
 
@@ -25,6 +25,7 @@ def test_the_four_files_and_names(tmp_path: Path) -> None:
     assert sorted(p.name for p in folder.iterdir()) == ["flat.txt", "samples.jsonl", "session.json", "stacks.folded"]
     assert (folder / "stacks.folded").read_text().splitlines() == FOLDED
     assert (folder / "flat.txt").read_text().startswith(HEADER + "\n")
+    assert (folder / "flat.txt").read_text().count(HEADER) == 1  # m9: once, not twice
 
 
 def test_header_in_session_and_flat(tmp_path: Path) -> None:
