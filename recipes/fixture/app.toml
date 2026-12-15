@@ -1,0 +1,15 @@
+# Manifest of the fixture (0MCPFIX): our second test title, built from the test app's sources (fixtureapp/). It has a save, an
+# ExtSaveDataId and one romfs file. Guy installs it once with FBI and lists it in /luma/mcp/kit-allow.txt (HK2-0a); the kit app copies its save.
+title = "0MCPFIX"
+title_id = "000400000F3DE900"          # 0004000 0 + unique ID 0xF3DE9 + 00 (tools/own_title_ids.txt)
+process_name = "0MCPFIX"               # read from the built .cia: the 8-byte codeset name at NCCH+0x200 (tests/test_fixture_app.py)
+media = "sdmc"
+combo_inert = true
+# The only place the fixture writes besides its save and ExtData: its own folder (testapp/source/appident.h), never the test app's.
+writable = ["sdmc:/3ds-mcp/fixture/"]
+save_size = 131072                     # 128K, read from the built exheader
+saves = []
+logs = ["sdmc:/3ds-mcp/fixture/boot.txt"]   # its own boot block (boot.txt carries the +fixture build id)
+# Not kill-safe (NIT 3): the fixture formats and commits a save on a key press, and a kill during a commit can lose that save.
+kill_safe = false
+install_proof = "title_list"

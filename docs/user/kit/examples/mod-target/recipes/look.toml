@@ -1,0 +1,24 @@
+format = 1
+name = "look"
+revision = 1
+title = "Launch the mod's target title, look, close"
+app = "mod-target"
+title_id = "0004000000112233"
+# n3ds_mod_run writes the files and starts the title in one call; no recipe step runs it yet. Run this recipe before and
+# after the call to compare the two looks; n3ds_kit_status(undo_all=true) ends the mod's files.
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "launch"
+[[step]]
+do = "screenshot"
+which = "both"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "close"

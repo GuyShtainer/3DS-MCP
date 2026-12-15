@@ -1,0 +1,24 @@
+format = 1
+name = "look"
+revision = 1
+title = "Launch the plugin's target title, look, close"
+app = "plugin-target"
+title_id = "0004000000123500"
+# n3ds_plugin_run arms the plugin and starts the title in one call; no recipe step runs it yet. This recipe is the
+# before and after look: run it before the call (no plugin), then call n3ds_plugin_run, then run it again.
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "launch"
+[[step]]
+do = "screenshot"
+which = "both"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "close"

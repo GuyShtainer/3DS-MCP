@@ -153,3 +153,10 @@ def test_an_ambiguous_break_function_is_a_mismatch_line() -> None:  # N2: the ``
     elf = dataclasses.replace(ELF, symbols={**ELF.symbols, "mcp_break_target": func}, ambiguous=ELF.ambiguous | {"mcp_break_target"})
     result = resolve(model, boot_text("bid-A", g_frame=0x121000), elf)
     assert result.mismatches == ("break function mcp_break_target: not a FUNC symbol in .text of the ELF",)
+
+
+def test_n2_process_key_ends_with_no_blank_after_the_cut():
+    """K16-FIXN2: the menu name "3DS-MCP kit" cuts to 8 characters with a trailing blank; it must equal the listed name."""
+    from threeds_mcp.manifests.boot import process_key
+
+    assert process_key("3DS-MCP kit") == process_key("3DS-MCP") == process_key("3DS-MCP\0") == "3ds-mcp"

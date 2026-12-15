@@ -80,3 +80,18 @@ async def test_s1_the_install_key_names_the_title_and_the_console_not_the_profil
     d = deps()
     assert d.install_key("demo") == d.install_key("demo") and "0004000000000001" in d.install_key("demo")
     assert d.install_key("demo") != deps(SimpleNamespace(get=lambda app: SimpleNamespace(title_id="0004000000000002"))).install_key("demo")
+
+
+async def test_n2_is_running_compares_names_the_way_the_process_list_does() -> None:
+    """K16-FIXN2: the manifest name "3DS-MCP kit" and the listed `3DS-MCP` are one process."""
+    client = SimpleNamespace(
+        resolve_target=lambda app: SimpleNamespace(process_name="3DS-MCP kit"),
+        processes=_listed,
+    )
+    runner = FakeRunner()
+    rd = _reset_deps([], client, FakeJobs(), runner.grants, LinkFiles(runner), SimpleNamespace(), ops_of=FakeOps)  # type: ignore[arg-type]
+    assert await rd.is_running("kit") is True
+
+
+async def _listed() -> list[Any]:
+    return [SimpleNamespace(pid=5, name="3DS-MCP")]

@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "appident.h"
 #include "kitcmd.h"
 #include "kitrun.h"
 
@@ -25,11 +26,11 @@
 #define KIT_NDSP_ADD(chn, buf) ndspChnWaveBufAdd((chn), (buf))
 #endif
 
-#define KIT_LOG "sdmc:/3ds-mcp/testapp/kit.log"
+#define KIT_LOG MCP_LOG_DIR "/kit.log"
 // K13 follow-up F2: the emulator half's seed. A flag file next to the script means "play it"; the script is a v2 file with the
 // ring freeze flag (threeds_mcp/recipes/emu_seed.py writes both).
-#define KIT_SEED_FLAG "sdmc:/3ds-mcp/testapp/kit-script.flag"
-#define KIT_SEED_SCRIPT "sdmc:/3ds-mcp/testapp/kit-script.bin"
+#define KIT_SEED_FLAG MCP_LOG_DIR "/kit-script.flag"
+#define KIT_SEED_SCRIPT MCP_LOG_DIR "/kit-script.bin"
 #define KIT_LISTEN_PORT 7655
 #define SOC_BUF_SIZE 0x20000
 #define KIT_ERRF_RESULT MAKERESULT(RL_PERMANENT, RS_INVALIDSTATE, RM_APPLICATION, 1000)

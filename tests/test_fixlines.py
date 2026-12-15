@@ -9,9 +9,13 @@ a fixture, since S0 itself adds no reason).
 
 from __future__ import annotations
 
+import re
+
+import pytest
+
 from tests.kitplan import plan_kinds, plan_reasons
 from threeds_mcp.server import fixlines
-from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS
+from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, UNKNOWN_LINES, UNKNOWN_LOOK_LINE
 from threeds_mcp.server.results import Reason, ResultClass, failed, refused, unknown
 
 PRE_KIT_REASONS = frozenset({
@@ -73,23 +77,38 @@ def test_kit_reasons_match_plan():
     assert kit_reasons() <= plan_reasons(), sorted(kit_reasons() - plan_reasons())  # a subset, not equality (rev2)
 
 
-def test_every_kit_reason_has_fix_line():
-    missing = kit_reasons() - {r.value for r in FIX_LINES}
+def test_every_reason_has_fix_line():
+    """K16 (R11): the test widened from the kit reasons to every ``Reason``; a new member without its line fails here."""
+    missing = {r.value for r in Reason} - {r.value for r in FIX_LINES}
     assert not missing, sorted(missing)
-    for reason, (line, _kinds) in FIX_LINES.items():
+    assert kit_reasons() <= {r.value for r in FIX_LINES}
+    for reason, (line, kinds) in FIX_LINES.items():
         assert "\n" not in line and len(line) <= MAX_LINE_CHARS and line.endswith("."), (reason, line)
+        assert kinds and kinds <= {ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN}, reason
 
 
 def test_every_line_is_for_the_kinds_the_plan_table_names():
-    """S5: a line is appended only for the kinds §2.0's Kind column gives the reason (UNKNOWN rows included)."""
+    """S5: a line is appended only for the kinds §2.0's Kind column gives the reason (UNKNOWN rows included).
+
+    The table lists kit reasons only; a reason that predates the kit has its kinds from the code that raises it (K16)."""
     kinds = plan_kinds()
     for reason, (_line, carried) in FIX_LINES.items():
-        assert {k.value for k in carried} == kinds[reason.value], reason
+        if reason.value in kinds:
+            assert {k.value for k in carried} == kinds[reason.value], reason
+
+
+def test_a_pre_kit_reason_shows_its_line_on_each_kind_it_is_for():
+    """K16: the line ends the text of a result of a kind it is for, once, and is left off a kind it is not for."""
+    assert refused(Reason.NO_STREAM, "x").text.endswith("start one with n3ds_stream_start.")
+    assert failed(Reason.NO_STREAM, "x").text == "x"  # nothing raises it as FAILED
+    assert unknown(Reason.LINK_UNSETTLED, "x").text.endswith("the human clears the latch.")
+    text = refused(Reason.NO_STREAM, "x").text
+    assert refused(Reason.NO_STREAM, text).text == text  # not twice
 
 
 def test_an_unknown_reason_shows_its_fix_line():
     text = unknown(Reason.CATCH_LOST_STOPPED, "the debugger connection was lost").text
-    assert text.endswith("hold power (never Rosalina Reboot); then clear the latch.")
+    assert text.endswith("hold power (never Rosalina Reboot); then the human clears the latch.")
     assert unknown(Reason.CATCH_LOST_STOPPED, text).text == text  # not twice
     assert refused(Reason.CATCH_LOST_STOPPED, "x").text == "x"  # not a REFUSED line
     assert failed(Reason.CATCH_LIVE, "x").text == "x"  # not a FAILED line
@@ -97,8 +116,8 @@ def test_an_unknown_reason_shows_its_fix_line():
     assert unknown(Reason.CATCH_LOST, "x").text.endswith("start a new catch run.")
 
 
-#: Ledger reasons no tool returns yet (K19 declares them with its tools); the enum member and the ledger's own test keep them real.
-LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_no_save_copy", "sound_partial"})  # sound_partial is SW-2c's: the recipe runner returns it, not n3ds_audio_capture
+#: Ledger reasons no tool returns yet (K19 declares ``mem_readback_differs`` with its tools; K11 took ``mem_no_save_copy``); the enum member and the ledger's own test keep them real.
+LEDGER_REASONS_NO_TOOL_YET = frozenset({"mem_readback_differs", "sound_partial"})  # sound_partial is SW-2c's: the recipe runner returns it, not n3ds_audio_capture
 
 
 def test_kit_reasons_declared():
@@ -107,7 +126,7 @@ def test_kit_reasons_declared():
 
 
 def test_no_tool_declares_a_reason_it_cannot_return():
-    """S5: ``n3ds_break`` needs no save copy (R15: breakpoints need none), so no tool declares ``mem_no_save_copy`` yet."""
+    """S5: no tool declares a ledger reason it cannot return yet (``n3ds_break`` needs no save copy; ``n3ds_mod_run`` does, K11)."""
     assert not declared_reasons() & LEDGER_REASONS_NO_TOOL_YET, sorted(declared_reasons() & LEDGER_REASONS_NO_TOOL_YET)
 
 
@@ -175,6 +194,7 @@ def test_the_plan_table_lists_every_planned_reason():
 def test_refused_and_failed_append_the_fix_line(monkeypatch):
     lines = dict(FIX_LINES)
     lines[Reason.NOT_BUILT] = ("Build it first.", frozenset({ResultClass.REFUSED, ResultClass.FAILED}))
+    del lines[Reason.BUSY]  # every reason has a line since K16; the fixture drops one to show a reason without
     monkeypatch.setattr(fixlines, "FIX_LINES", lines)
     assert refused(Reason.NOT_BUILT, "no tool").text == "no tool Build it first."
     assert refused(Reason.NOT_BUILT).text == "Build it first."
@@ -199,7 +219,7 @@ def test_a_busy_picture_or_sound_gets_its_own_fix_line_not_the_audio_capture_one
     import pytest
 
     from threeds_mcp.screens.audio import capture_locks, stimulus_lock
-    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, STIMULUS_BUSY_LINE
+    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, UNKNOWN_LINES, UNKNOWN_LOOK_LINE, STIMULUS_BUSY_LINE
     from threeds_mcp.server.results import Refused
 
     audio_line = FIX_LINES[Reason.AUDIO_BUSY][0]
@@ -213,3 +233,101 @@ def test_a_busy_picture_or_sound_gets_its_own_fix_line_not_the_audio_capture_one
         with capture_locks(tmp_path):
             pass
     assert refused(cap.value.reason, cap.value.text).text.endswith(audio_line)  # the capture's own line is unchanged
+
+
+# ---------------------------------------------------------------------------------------------------- K16-FIXA (review K16-ASBUILT)
+ALL = (ResultClass.REFUSED, ResultClass.FAILED, ResultClass.UNKNOWN)
+
+
+def shown(reason: Reason, kind: ResultClass) -> str:
+    """The text a result of ``kind`` carries for ``reason`` (the builders pick the line by kind)."""
+    build = {ResultClass.REFUSED: refused, ResultClass.FAILED: failed, ResultClass.UNKNOWN: unknown}[kind]
+    return build(reason, "x").text
+
+
+def all_shown_lines() -> list[tuple[Reason, ResultClass, str]]:
+    return [(r, k, shown(r, k)) for r in Reason for k in ALL]
+
+
+def test_no_line_tells_anyone_to_delete_or_remove_by_hand():
+    """B1: deleting an SD title takes its save with it; the way through is replace=own/any or the mcp.ini setting."""
+    for reason, kind, text in all_shown_lines():
+        low = text.lower()
+        assert not re.search(r"\bdelete\b", low.replace("never delete", "")), (reason, kind, text)
+        assert not re.search(r"\bremove\b.*\bby hand\b", low), (reason, kind, text)
+
+
+def test_no_unknown_line_tells_the_ai_to_clear_a_latch():
+    """M1: only the guard's clear_latch clears it, and it is a human's act."""
+    for reason, kind, text in all_shown_lines():
+        if kind is ResultClass.UNKNOWN:
+            assert not re.search(r"\bclear the latch\b", text.lower()), (reason, text)
+
+
+def test_title_exists_and_not_owned_point_to_replace_or_the_mcp_ini_setting():
+    exists = shown(Reason.TITLE_EXISTS, ResultClass.REFUSED)
+    assert 'replace="own"' in exists and 'replace="any"' in exists and "guard" in exists
+    owned = shown(Reason.NOT_OWNED, ResultClass.REFUSED)
+    assert 'replace="any"' in owned and "allow_launch = any" in owned and "mcp.ini" in owned and "Never delete" in owned
+
+
+def test_unknown_gets_its_own_line_for_the_ask_again_reasons():
+    """M1/m4: on UNKNOWN the send may have landed, so no 'ask again'; R and F keep their lines."""
+    for reason in (Reason.DEADLINE, Reason.CANCELLED, Reason.INTERNAL, Reason.PLAY_FAILED, Reason.CONTEXT_UNKNOWN):
+        text = shown(reason, ResultClass.UNKNOWN)
+        assert "latched" in text and "human" in text and "Guy" not in text and "clears the latch in the guard window" in text, reason
+        assert "ask again" not in text and "try again" not in text, reason
+    assert shown(Reason.CONTEXT_UNKNOWN, ResultClass.UNKNOWN).endswith("then call n3ds_context.")
+    assert "find out what landed before repeating" in shown(Reason.INTERNAL, ResultClass.UNKNOWN)
+    for reason in (Reason.DEADLINE, Reason.CANCELLED, Reason.INTERNAL):
+        for kind in (ResultClass.REFUSED, ResultClass.FAILED):
+            assert shown(reason, kind).endswith("then ask again.") or "ask again" in shown(reason, kind)
+            assert "latch" not in shown(reason, kind)
+    assert shown(Reason.PLAY_FAILED, ResultClass.FAILED).endswith("then try again.")
+    assert unknown(Reason.DEADLINE, shown(Reason.DEADLINE, ResultClass.UNKNOWN)).text == shown(Reason.DEADLINE, ResultClass.UNKNOWN)  # not twice
+
+
+def test_flag_off_names_each_of_its_three_fixes():
+    text = shown(Reason.FLAG_OFF, ResultClass.REFUSED)
+    assert "calibration flag" in text and "sitting" in text and "console permission" in text and "n3ds_kill" in text
+    assert "turn it on at the console" not in text
+
+
+def test_link_inert_says_the_build_does_not_match_not_that_it_is_switched_off():
+    text = shown(Reason.LINK_INERT, ResultClass.REFUSED)
+    assert "does not match" in text and "3ds-mcp rosalina check" in text and "switched off" not in text
+
+
+def test_catch_lost_names_the_real_screenshot_tool():
+    for kind in (ResultClass.FAILED, ResultClass.UNKNOWN):
+        text = shown(Reason.CATCH_LOST, kind)
+        assert "n3ds_screenshot" in text and "n3ds_shot)" not in text
+
+
+def test_debugger_off_failed_is_neutral_about_the_debugger_being_on():
+    text = shown(Reason.DEBUGGER_OFF, ResultClass.FAILED)
+    assert "off or did not answer" in text and "Enable" not in text
+
+
+def test_flag_off_does_not_send_the_ai_back_to_the_tool_that_refused():
+    """K16-FIXC N3: n3ds_kill itself raises FLAG_OFF when link_launch_app is off; the line says so and ends at the console."""
+    text = shown(Reason.FLAG_OFF, ResultClass.REFUSED)
+    assert "link_launch_app" in text and "needs link_launch_app, else close the app at the console" in text
+    assert "close an app with n3ds_kill" not in text
+
+
+def test_sound_none_received_unknown_never_says_ask_again():
+    text = shown(Reason.SOUND_NONE_RECEIVED, ResultClass.UNKNOWN)
+    assert "ask again" not in text and "latch" in text and "guard window" in text
+
+
+@pytest.mark.parametrize("reason", [Reason.ARCHIVE_UNSURE, Reason.RESTORE_PARTIAL])
+def test_the_latch_clear_comes_before_the_repair(reason):
+    text = shown(reason, ResultClass.UNKNOWN)
+    assert text.index("clears the latch") < text.index("n3ds_kit_save")
+
+
+def test_no_public_fix_line_names_guy():
+    """K16-FIXC N7: public text says the human at the guard window, not a person's name."""
+    lines = [entry[0] for entry in FIX_LINES.values()] + list(UNKNOWN_LINES.values()) + [UNKNOWN_LOOK_LINE]
+    assert [line for line in lines if "Guy" in line] == []

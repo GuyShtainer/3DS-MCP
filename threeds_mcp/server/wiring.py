@@ -48,7 +48,7 @@ from threeds_mcp.config import (
 )
 from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
-from threeds_mcp.files.grants import build_grant_tools
+from threeds_mcp.files.grants import GrantLog, build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
@@ -68,11 +68,16 @@ from threeds_mcp.gdb.inspect import build_inspect_tools
 from threeds_mcp.gdb.symprovider import make_symbolize_provider
 from threeds_mcp.input import input_specs
 from threeds_mcp.install.confirm import InstallConfirms
-from threeds_mcp.install.hbtools import build_hb_tools
+from threeds_mcp.gdb.hostfence import HostFence, is_host
+from threeds_mcp.install.hbldr_route import HbldrRoute, HostRunState
+from threeds_mcp.install.hbput import LinkHbFiles
+from threeds_mcp.install import scan as c10_scan
+from threeds_mcp.install.hbtools import build_hb_tools, repo_of
 from threeds_mcp.install.link_launch import build_link_hooks
 from threeds_mcp.install.link_tools import TitleManifest, build_link_title_tools
 from threeds_mcp.install.tools import build_install_tools
 from threeds_mcp.manifests import ManifestRegistry, build_manifest_tools, default_recipes_dir
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.run import ClockStore, RecordError, RunStore
 from threeds_mcp.link.client import ResultKind, default_link_target
 from threeds_mcp.link.fsops import FsOps
@@ -91,6 +96,10 @@ from threeds_mcp.server.facade import Console, DirectNeutral, ProcessInfo, RunFa
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkarm import ArmLink
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, GrantView, LinkRunner, render
+from threeds_mcp.install.kit_guard import KIT_TITLE_ID, load_reviewed
+from threeds_mcp.kit.client import KitClient
+from threeds_mcp.kit.tools import RunDeps, build_kit_tools
+from threeds_mcp.kit.transport_link import PUT_PATH, LinkKitFiles
 from threeds_mcp.reset_to import JOB_POLL_S, ResetDeps, build_reset_tool
 from threeds_mcp.server.linktools import build_link_tools, caught_refusal
 from threeds_mcp.server.radiorecord import build_radio_gate, off_in_force
@@ -356,6 +365,8 @@ def build_wiring(
         on_boot=lambda name, text: manifests.refresh_boot(name, text),
         hello_seen=service.hello_seen, on_processes=service.note_processes, boot_get=probe_files.get_own,
     )  # fmt: skip
+    run_id_of = _run_id_of(run)
+    _wire_host_fence(client, run_id_of)
     gdb_ref.client = client
     console.gdb, console.files = client, files
     memory = MemoryTransport(client)
@@ -380,6 +391,8 @@ def build_wiring(
     wiring.extras.append(effects.status_section)
     wiring.effects_left = lambda: effects.left_on(ONE_CONSOLE_ID)
     debug = DebugSource(client.resolve_target, manifests.crash_symbols, config_dir, load_boot=client.read_boot)  # K6: the caught app's ELF and its build-record check
+    kit_client = _kit_client(client, manifests, runner, arming, effects, link_files=link_files, wiring=wiring)
+    hbldr = _hbldr_route(kit_client, client, manifests, arming, run_id_of, link_files, wiring)  # K4b: None (route not_built) without the kit client
     wiring.specs = [
         *inputs,
         *build_gdb_tools(console, client, hush_check=service.check_hush, link_hooks=link_hooks, arming=arming, play=play,
@@ -394,7 +407,7 @@ def build_wiring(
         build_save_copy_tool(console, files),
         *build_install_tools(lambda app: _title_id_of(manifests, app)),
         *build_link_title_tools(runner, console, manifest_of=lambda app: _title_manifest(manifests, app), confirms=InstallConfirms(where)),
-        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files),
+        *build_hb_tools(console, host_of=_console_host, runner=runner, link_files=link_files, hbldr=hbldr),
         *build_screen_specs(screens, console, routes=routes, stream=stream_hub),
         *build_audio_tools(console, sound_source=LinkSoundSource(service, probe_files, runner)),  # K14: no production ndsp reader yet (dry_reader=None); mcp-336: the link input
         *build_consent_tools(console),  # K15
@@ -406,6 +419,7 @@ def build_wiring(
         *build_manifest_tools(manifests),
     ]
     wiring.specs.append(build_reset_tool(_reset_deps(wiring.specs, client, wiring.jobs, grant_view, link_files, manifests, arming=arming, link_hooks=link_hooks, calibration=console.calibration)))  # K12
+    wiring.specs.extend(build_kit_tools(kit_client, _run_deps(kit_client, console, client, manifests, arming, effects, screens, link_hooks)))  # K10, K11: kit_absent unless the kit manifest and a reviewed hash exist
     runs_root = lambda: getattr(console.run, "runs_root", None) or state_dir() / "runs"  # noqa: E731
     binding = EmuBinding(runs_root=runs_root, environ=os.environ, noise=lambda: _shot_noise(console), workdir=lambda: state_dir() / "emu-jobs")
     wiring.emu_binding = binding  # bound to the recipe services in assemble_wiring (they need the registry)
@@ -414,6 +428,100 @@ def build_wiring(
                                         calibrated_noise=binding.calibrated_noise))  # K13-BIND: the seams are bound
     wiring.extras.append(lambda: _files_status(files))
     return wiring
+
+
+def _run_id_of(run: Any) -> Callable[[], str | None]:
+    """The open run's id (its folder name, which carries the start time), or None: the one source of ``run_dir``."""
+    def run_id() -> str | None:
+        info = run.current() if run is not None else None
+        return None if info is None else Path(info.folder).name
+
+    return run_id
+
+
+def _wire_host_fence(client: GdbClient, run_id_of: Callable[[], str | None]) -> HostFence:
+    """K4b: the one fence of the homebrew host (inert until it has the run id); the hbldr route opens the very same object."""
+    client.host_fence = HostFence(run_id_of)
+    return client.host_fence
+
+
+def _hbldr_route(kit: KitClient | None, client: GdbClient, manifests: ManifestRegistry, arming: Any, run_id_of: Callable[[], str | None],
+                 link_files: LinkFiles, wiring: Any) -> HbldrRoute | None:
+    """K4b: route ``hbldr`` of ``n3ds_3dsx_run``. None (the route answers ``not_built``) while the kit client does not exist."""
+    if kit is None:
+        return None
+
+    def host() -> Any | None:
+        found = [m for m in (manifests.get(name) for name in manifests.names()) if m is not None and is_host(m)]
+        return found[0] if len(found) == 1 else None  # none or more than one accepted host: the route refuses
+
+    files = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch)
+    return HbldrRoute(kit=kit, files=files, arming=arming, fence=client.host_fence, host=host, processes=client.processes,
+                      state=HostRunState(run_id_of))
+
+
+def _hb_stage_dir() -> Path:
+    folder = state_dir() / "hb-stage"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _kit_client(client: GdbClient, manifests: ManifestRegistry, runner: LinkRunner, arming: Any, effects: EffectLedger, *,
+                link_files: LinkFiles | None = None, wiring: Any = None) -> KitClient | None:
+    """K10: the real kit client, or None (every kit tool is then REFUSED ``kit_absent``) unless the kit manifest (title ``KIT_TITLE_ID``)
+    is registered and ``REVIEWED-HASHES.txt`` holds at least one reviewed hash."""
+    from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
+
+    if KIT_TITLE_ID is None or not load_reviewed():
+        return None
+    kit = next((m for m in (manifests.get(name) for name in manifests.names()) if m is not None and _same_title(m.title_id, KIT_TITLE_ID)), None)
+    if kit is None:
+        return None
+    put = None
+    if link_files is not None and wiring is not None:  # K11: the plugin and mod files go through the hbldr route's put seam, with the kit's own name wall
+        put = LinkHbFiles(link_files, wiring.jobs, stage_dir=lambda: _hb_stage_dir(), latched=wiring.job_latched, on_unknown=wiring.job_latch,
+                          allowed=PUT_PATH, where="the kit's plugins/ and mods/ folders", tool="kit")
+    return KitClient(ONE_CONSOLE_ID, state_dir(), LinkKitFiles(runner, put), processes=client.processes, arming=arming, manifest=kit,
+                     effects=effects, catch_live=lambda: catch_guard(client) is not None)
+
+
+def _run_deps(kit: KitClient | None, console: Any, client: GdbClient, manifests: ManifestRegistry, arming: Any, effects: EffectLedger,
+              screens: Any, link_hooks: Any) -> RunDeps | None:
+    """K11: every seam of ``RunDeps`` set (None without the kit client: the run tools then answer ``kit_absent``).
+
+    ``faulted`` is the safe default ``lambda t: False``: K19 (the fault state of a caught title) is not merged, and ``catch_live`` is
+    tested first by the run tools, so a title stopped on a fault under this server's catch is already refused as ``catch_live``.
+    ``owned`` is the console's own list through the link (``link_hooks.owned``, the call the launch tool makes): a title it does not
+    list, or a list that cannot be read, is not owned and a ``code.ips`` is then refused ``kit_refused``."""
+    if kit is None:
+        return None
+    from threeds_mcp.gdb.catch import catch_guard  # noqa: PLC0415
+
+    def vet(path: Path) -> c10_scan.Vetted:
+        repo = repo_of(console, path, config_dir())
+        if repo is None:
+            raise c10_scan.Untracked("no manifest project names a repo that holds this file")
+        return c10_scan.vet(path, repo)
+
+    def run_dir() -> Path | None:
+        info = console.run.current() if console.run is not None else None  # the open run's folder, as the catch's run_dir reads it
+        return Path(info.folder) if info is not None else None
+
+    async def shot(session: Any) -> dict[str, Any]:
+        got = await screens.shot(session, "top")
+        return {"status": got.status, "paths": dict(got.paths)}
+
+    return RunDeps(manifests, arming, ONE_CONSOLE_ID, effects, vet=vet, owned=link_hooks.owned,
+                   guard_of=lambda session: getattr(session.console, "guard", None), log=GrantLog(),
+                   catch_live=lambda: catch_guard(client) is not None, faulted=lambda title: False, run_dir=run_dir,
+                   kill=arming.kill, shot=shot)
+
+
+def _same_title(text: str, wanted: int) -> bool:
+    try:
+        return int(text, 16) == wanted
+    except ValueError:
+        return False
 
 
 def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants: GrantView, link_files: LinkFiles,
@@ -428,7 +536,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
 
     async def is_running(app: str) -> bool:
         name = client.resolve_target(app).process_name
-        return any(p.name == name for p in await client.processes())
+        return any(process_key(p.name) == process_key(name) for p in await client.processes())
 
     async def wait_job(job_id: str) -> tuple[str, str]:
         if not job_id:  # N10: jobs.get(None) answers the newest job, which is not this copy's

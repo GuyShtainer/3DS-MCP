@@ -15,3 +15,4 @@ class Tag(str, Enum):
     HUMAN_STEP = "human step"
     EMULATOR = "emulator"
     NOT_OUR_BUILD = "debugged a title we did not build"
+    CODE_PATCHED = "code patched"

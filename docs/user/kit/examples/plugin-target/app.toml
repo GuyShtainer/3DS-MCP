@@ -1,0 +1,12 @@
+# Example manifest: the title a 3GX plugin runs inside (quick start: quickstart-3gx-plugin.md). The title is owned (installed
+# over the link) or listed (in /luma/mcp/kit-allow.txt); n3ds_plugin_run takes this manifest's name as its app argument.
+title = "Plugin target"                  # yours
+title_id = "0004000000123500"            # yours
+process_name = "PLGTARGT"                # yours
+media = "sdmc"
+writable = []
+save_size = 0
+saves = []
+logs = []
+kill_safe = true
+install_proof = "title_list"
