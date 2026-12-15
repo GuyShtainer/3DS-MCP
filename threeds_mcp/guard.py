@@ -213,6 +213,7 @@ class Client:
     name: str
     code: str
     secret: str = field(default="", repr=False, compare=False)  # the hello reply's token: never shown or logged
+    hello_at: float = field(default=0.0, repr=False, compare=False)  # engine clock at the hello: the chooser shows its age
 
     def label(self) -> str:
         """Return ``name pid P, code C`` for the window and the prompts."""
@@ -477,7 +478,7 @@ class GuardEngine:
         """
         with self._lock:
             client = Client(self._next_token, pid, clean_text(name, MAX_NAME), clean_text(code, MAX_CODE),
-                            secrets.token_hex(16))  # fmt: skip
+                            secrets.token_hex(16), self._clock())  # fmt: skip
             self._next_token += 1
             self._hello[client.token] = client
             self._enforcing = True
@@ -551,6 +552,12 @@ class GuardEngine:
         """Return the most recent hello'd client (the one a grant or `b` would name)."""
         with self._lock:
             return self._hello[max(self._hello)] if self._hello else None
+
+    def hello_clients(self, *, unbound_only: bool = False) -> list[Client]:
+        """Return the hello'd clients, newest first (``unbound_only`` leaves out the bound one)."""
+        with self._lock:
+            tokens = [t for t in self._hello if not (unbound_only and self._bound is not None and t == self._bound.token)]
+            return [self._hello[t] for t in sorted(tokens, reverse=True)]
 
     def latest_unbound(self) -> Client | None:
         """Return the most recent hello'd client that is not the bound one."""
@@ -958,6 +965,9 @@ class GuardEngine:
             }
 
 
+MAX_CHOICES = 9  # one digit picks a client: the nine newest are numbered
+
+
 @dataclass
 class KeyAsk:
     """A bind or clear-latch question: like a confirm, its y counts only after it was on screen."""
@@ -977,12 +987,14 @@ class KeyHandler:
         self._clock = clock or engine.now
         self.quit = False
         self.prompting = False  # a key prompt (grant, bind or clear) is open
-        self.mode = ""  # "" | "grant" | "bind" | "clear"
+        self.mode = ""  # "" | "choose" | "grant" | "bind" | "clear" | "clear_id"
         self.prompt_text = ""
         self.message = ""
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
         self._key_ask: KeyAsk | None = None  # the open key prompt's drawn mark (a grant's is renewed by every digit)
         self._target: Client | None = None  # the client a grant or bind prompt names
+        self._candidates: list[Client] = []  # the clients a chooser numbered (newest first)
+        self._after_choice = ""  # the prompt a chosen client goes to: "grant" | "bind"
         self._choices: list[GuardEngine] = []  # the latched consoles a clear-id prompt numbered
         self._clear_target: GuardEngine | None = None  # the console a clear prompt names (``c``)
         self._shown: tuple[str | None, list[Entry]] = (None, [])  # the reasons that console's clear prompt showed: only these are cleared
@@ -1053,19 +1065,9 @@ class KeyHandler:
         if request is not None:
             self._confirm_key(request, key)
         elif key == "g":
-            self._open("grant")
-            self._target = self.engine.latest_hello()
-            who = f" to {self._target.label()}" if self._target else ", binds no client"
-            count = self.engine.hello_count()
-            seen = f" [{count} hello'd client{'s' if count != 1 else ''} connected]"
-            self.message = f"lease minutes ({LEASE_MIN_MINUTES}-{LEASE_MAX_MINUTES}){who}{seen}: "
+            self._start_pick("grant", self.engine.hello_clients())
         elif key == "b":
-            self._target = self.engine.latest_unbound()
-            if self._target is None:
-                self.message = "nothing to bind: no client said hello"
-            else:
-                self._open("bind")
-                self.message = f"bind {self._target.label()}? (y/Esc) "
+            self._start_pick("bind", self.engine.hello_clients(unbound_only=True))
         elif key == "l":
             self.message = consoles_line(self.engine)
         elif key == "c":
@@ -1079,6 +1081,44 @@ class KeyHandler:
                 self._choices = latched
                 self.message = "latched: " + "; ".join(f"{i}) {e.console_id} ({reasons_text(e.latch_snapshot())})"
                                                        for i, e in enumerate(latched, 1)) + ". number to clear? "  # fmt: skip
+
+    def _start_pick(self, action: str, candidates: list[Client]) -> None:
+        """Open the prompt for ``action``: with 2+ candidates a numbered chooser first, never a guess (HF-G1)."""
+        if len(candidates) >= 2:
+            self._open("choose")
+            self._candidates = candidates[:MAX_CHOICES]
+            self._after_choice = action
+            now = self.engine.now()
+            rows = "; ".join(f"{i}) {c.label()}, hello {max(0, int(now - c.hello_at))}s ago"
+                             for i, c in enumerate(self._candidates, 1))  # fmt: skip
+            self.message = f"{action} which client? {rows} [{self.engine.hello_count()} hello'd clients connected]. number picks, Esc cancels "
+            return
+        self._enter_prompt(action, candidates[0] if candidates else None)
+
+    def _enter_prompt(self, action: str, target: Client | None) -> None:
+        """Open the grant-minutes or bind prompt for ``target`` (the usual prompts, which name the client)."""
+        if action == "grant":
+            self._open("grant")
+            self._target = target
+            who = f" to {target.label()}" if target else ", binds no client"
+            count = self.engine.hello_count()
+            seen = f" [{count} hello'd client{'s' if count != 1 else ''} connected]"
+            self.message = f"lease minutes ({LEASE_MIN_MINUTES}-{LEASE_MAX_MINUTES}){who}{seen}: "
+        elif target is None:
+            self.message = "nothing to bind: no client said hello"
+        else:
+            self._open("bind")
+            self._target = target
+            self.message = f"bind {target.label()}? (y/Esc) "
+
+    def _choose_key(self, key: str) -> None:
+        if key == "\x1b":
+            self.message = "cancelled"
+            self._close_prompt()
+        elif key.isascii() and key.isdigit() and 0 < int(key) <= len(self._candidates):
+            target, action = self._candidates[int(key) - 1], self._after_choice
+            self._close_prompt()
+            self._enter_prompt(action, target)  # a client gone since the list was drawn is caught by the bind/grant itself
 
     def _ask_clear(self, target: GuardEngine) -> None:
         """Show ``target``'s full list of reasons and ask for a y; the list shown is the only thing a y will clear."""
@@ -1119,6 +1159,8 @@ class KeyHandler:
         self.prompting = False
         self.mode = ""
         self._target = None
+        self._candidates = []
+        self._after_choice = ""
         self._clear_target = None
         self._key_ask = None
 
@@ -1130,7 +1172,9 @@ class KeyHandler:
             self.message = f"confirmed: {request.question}"
 
     def _prompt_key(self, key: str) -> None:
-        if self.mode == "grant":
+        if self.mode == "choose":
+            self._choose_key(key)
+        elif self.mode == "grant":
             self._grant_key(key)
         elif self.mode == "clear_id":
             self._clear_id_key(key)
@@ -1721,10 +1765,12 @@ def source_line() -> str:
 
 
 def _client_text(engine: GuardEngine) -> str:
-    bound, loose = engine.bound_client(), engine.latest_unbound()
+    bound, loose = engine.bound_client(), engine.hello_clients(unbound_only=True)
     parts = [f"BOUND {bound.label()}" if bound else "bound: none"]
-    if loose is not None:
-        parts.append(f"hello, not bound: {loose.label()} (b binds)")
+    if len(loose) == 1:
+        parts.append(f"hello, not bound: {loose[0].label()} (b binds)")
+    elif loose:
+        parts.append("hello, not bound: " + ", ".join(f"{i}) {c.label()}" for i, c in enumerate(loose, 1)) + " (b chooses)")
     if engine.last_refusal:
         parts.append(f"last refusal: {engine.last_refusal} (x{engine.refusals})")
     return "; ".join(parts)
