@@ -65,6 +65,10 @@ class CiaInfo:
     code_compressed: bool = False  # exheader compress bit; BLZ decompression is not implemented (scope change)
     services: tuple[str, ...] = ()  # the exheader's ARM11 service access list (KIT-PLAN R10.2); empty names left out
     fs_access: tuple[str, ...] = ()  # the exheader's file-system access bits by name (KIT-PLAN K10-2a); bits with no name are ``bitN``
+    name_raw: bytes = b""  # exheader 0x0-0x7 as stored (B1 init decodes and refuses; ``_parse`` never refuses on it)
+    cpu_804: bool = False  # exheader 0x20C bit 1 (New 3DS 804 MHz mode)
+    l2: bool = False  # exheader 0x20C bit 0 (New 3DS L2 cache)
+    core2: bool | None = None  # kernel-flags descriptor bit 13; None when not exactly one such descriptor
 
 
 def _align(value: int, to: int = 0x40) -> int:
@@ -132,6 +136,21 @@ def _fs_access(exh: bytes) -> tuple[str, ...]:
     """The names of the file-system access bits set in the exheader (bits 0 to 55; the top byte is other attributes)."""
     word = _u64(exh, FS_ACCESS_AT) & (1 << 56) - 1
     return tuple(FS_ACCESS_BITS[b] if b < len(FS_ACCESS_BITS) else f"bit{b}" for b in range(56) if word >> b & 1)
+
+
+KERNEL_CAPS_AT = 0x370  # exheader: the 28 ARM11 kernel-capability descriptors (u32 LE each; 3dbrew "NCCH/Extended Header")
+KERNEL_CAPS_COUNT = 28
+KERNEL_FLAGS_PREFIX = 0x1FE  # a descriptor whose top 9 bits are 0b111111110 is the kernel-flags one
+KERNEL_FLAGS_CORE2_BIT = 13  # CanAccessCore2 (makerom writes it from the RSF)
+
+
+def _core2(exh: bytes) -> bool | None:
+    """Bit 13 of the one kernel-flags descriptor; None when there is not exactly one such descriptor."""
+    words = [_u32(exh, KERNEL_CAPS_AT + 4 * i) for i in range(KERNEL_CAPS_COUNT)]
+    flags = [w for w in words if w >> 23 == KERNEL_FLAGS_PREFIX]
+    if len(flags) != 1:
+        return None
+    return bool(flags[0] >> KERNEL_FLAGS_CORE2_BIT & 1)
 
 
 def _segment(exh: bytes, at: int) -> Segment:
@@ -243,6 +262,7 @@ def _parse(data: bytes) -> CiaInfo:
         title_id=title_id, save_size=save_size, content0_encrypted=False, nocrypto=True, text=text, ro=ro, data=dat,
         code=code, code_sha1=hashlib.sha1(code).hexdigest(), size=len(data), sha1=hashlib.sha1(data).hexdigest(),
         code_compressed=compressed, services=_services(exh), fs_access=_fs_access(exh),
+        name_raw=bytes(exh[0:8]), cpu_804=bool(exh[0x20C] & 2), l2=bool(exh[0x20C] & 1), core2=_core2(exh),
     )  # fmt: skip
 
 
