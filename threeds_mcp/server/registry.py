@@ -247,12 +247,22 @@ class Registry:
         stdio call: ``parameters`` is how a planner finds such a key."""
         tool = self._sdk_tool(spec)
         try:
-            return tool.fn_metadata.validate_arguments(dict(args))
+            validated = tool.fn_metadata.validate_arguments(dict(args))
         except ValidationError as exc:
             problems = "; ".join(
                 f"argument {'.'.join(str(part) for part in err['loc']) or '?'!r}: {err['msg']}" for err in exc.errors(include_url=False)
             )
             raise ValueError(f"{spec.name}: {problems}") from exc
+        if self._console_is_added(spec):  # the dispatcher's own parameter: a step runs in its run's pinned slot, spec.fn takes none
+            validated.pop("console", None)
+        return validated
+
+    def _console_is_added(self, spec: ToolSpec) -> bool:
+        """True when the wrapper adds a ``console`` parameter that ``spec.fn`` itself does not take (a step must not carry it)."""
+        dispatcher = self._dispatcher
+        if dispatcher is None or not dispatcher.takes_console(spec):
+            return False
+        return "console" not in inspect.signature(spec.fn, eval_str=True).parameters
 
     def parameters(self, spec: ToolSpec) -> frozenset[str]:
         """The names of the wrapped signature's parameters, the context parameter skipped (review 2 m4): the keys a call of
@@ -260,6 +270,8 @@ class Registry:
         tool = self._sdk_tool(spec)
         names = set(inspect.signature(self._callable(spec)).parameters)
         names.discard(tool.context_kwarg or "")
+        if self._console_is_added(spec):
+            names.discard("console")
         return frozenset(names)
 
     def build_mcp(self) -> MCPServer:
