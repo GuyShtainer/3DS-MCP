@@ -155,15 +155,15 @@ async def test_w1_6_a_question_that_fits_is_shown_whole(tmp_path: Path, monkeypa
     assert (await reg2.accept("myapp", guard2)).accepted and guard2.confirms[0][0] == question
 
 
-# ---------------------------------------------------------------- W1-7 remembered no
-async def test_w1_7_timeout_is_remembered_status_shows_it_and_a_change_asks_again(tmp_path: Path) -> None:
-    class Timeout(FakeGuard):
+# ---------------------------------------------------------------- W1-7 remembered no (HF-M: only `key n` is a no)
+async def test_w1_7_key_n_is_remembered_status_shows_it_and_a_change_asks_again(tmp_path: Path) -> None:
+    class KeyN(FakeGuard):
         async def confirm(self, question: str, tool: str) -> ConfirmResult:
             self.confirms.append((question, tool))
-            return ConfirmResult(False, "timeout")
+            return ConfirmResult(False, "key n")
 
     reg = make(tmp_path)
-    guard = Timeout()
+    guard = KeyN()
     await reg.accept("myapp", guard)
     again = await reg.accept("myapp", guard)
     assert len(guard.confirms) == 1 and again.reason == DECLINED_REASON
