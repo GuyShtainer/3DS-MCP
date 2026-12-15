@@ -109,6 +109,8 @@ async def _batch(selected: Sequence[Selected], plans: Sequence[Plan], inputs: Ma
         try:
             folder = make_folder(root, clock)
         except OSError:  # m7: a runs folder that cannot be written is "not run, infrastructure" (exit 4), not a bug
+            with anyio.CancelScope(shield=True):  # m-a: the probe's emulator instance is released, not leaked
+                await anyio.to_thread.run_sync(probe.close)
             outcomes.append(_not_run(item, "output", reason="", build=build_id))
             stopped = "output"
             continue

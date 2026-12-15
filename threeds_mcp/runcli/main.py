@@ -14,6 +14,7 @@ so adding the sub-command costs the other commands nothing.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
 import sys
@@ -363,8 +364,20 @@ def _finish(args: argparse.Namespace, tally: _Tally, mode: str, batch_id: str, b
     code = exit_code(outcomes, allow_unproven=args.allow_unproven, fail_on_diff=args.fail_on_diff,
                      refused_before_run=refused_before_run, runner_error=False, interrupted=False)  # fmt: skip
     catalog = CATALOG_TEXT if mode == "emulator" else ""
-    code = _write_index(scrub, code, lambda: _store_index(root, index, batch_id, mode, outcomes, code, shas, catalog, base))
+    from threeds_mcp.runcli.batch import BatchError  # noqa: PLC0415
+
+    written = code
+    stored: list[bool] = []
+
+    def store() -> None:
+        _store_index(root, index, batch_id, mode, outcomes, written, shas, catalog, base)
+        stored.append(True)
+
+    code = _write_index(scrub, code, store)
     code = _write_reports(args, outcomes, scrub, mode, batch_id, catalog, code)
+    if stored and code != written:  # m-d: the report step moved the code; the index carries the final one
+        with contextlib.suppress(OSError, BatchError):
+            index.rewrite(batch_id, code)
     _summary(scrub, outcomes, mode, batch_id, baseline_line, code)
     return code
 

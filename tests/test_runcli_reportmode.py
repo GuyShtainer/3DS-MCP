@@ -55,7 +55,7 @@ ROWS = [
 
 
 def _run(root: Path, name: str, *, verdict: str | None = "PASS", sha: str | None = None, why: str = "",
-         steps: tuple[tuple[str, str], ...] = (), results: bool = True) -> Path:
+         steps: tuple[tuple[str, str], ...] = (), results: bool = True, end: dict | bool | None = None) -> Path:
     folder = root / name
     (folder / "recipe").mkdir(parents=True)
     if sha is not None:
@@ -67,7 +67,14 @@ def _run(root: Path, name: str, *, verdict: str | None = "PASS", sha: str | None
         if verdict is not None:
             doc["verdict"] = verdict
         (folder / "results.json").write_text(json.dumps(doc))
+        if end is not False:  # every real run closes through RunStore.end: the transcript's last line is the end line
+            _end_line(folder, end)
     return folder
+
+
+def _end_line(folder: Path, summary: dict | None = None) -> None:
+    clean = {"calls": 2, "unknown": 0, "latch_history": [], "first_latch": None, **(summary or {})}
+    (folder / "transcript.jsonl").write_text(json.dumps({"event": "start"}) + "\n" + json.dumps({"event": "end", "verdict": "PASS", "summary": clean}) + "\n")
 
 
 def _snapshot(root: Path) -> dict[str, tuple[int, bytes]]:

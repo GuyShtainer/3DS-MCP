@@ -34,21 +34,32 @@ class Scrub:
     """Scrubs text and outcomes for one run. ``known`` lists the strings of every local recipe in the listing."""
 
     def __init__(self, host: str, console_id: str, known: Iterable[str]) -> None:
-        pairs = [(host, "[an address]"), (console_id, "[the console]")]
-        pairs += [(name, "[local]") for name in known]
-        self._tags = {s: tag for s, tag in sorted(pairs, key=lambda pair: len(pair[0])) if s}
+        self._tags = self._tag_map([(host, "[an address]"), (console_id, "[the console]")] + [(name, "[local]") for name in known])
+        self._own = self._tag_map([(host, "[an address]"), (console_id, "[the console]")])  # m-c: replaced also when known=False
         # Whole tokens only (M2): a known string inside a longer word (``emulator_unavailable`` is a reason code, a repo
         # label, a run name) is not that string. ``_`` and ``-`` are not word characters here, so ``<slug>-x`` and ``x_<slug>`` match.
-        self._known = (re.compile(f"(?<![{_WORD}])(?:" + "|".join(re.escape(s) for s in sorted(self._tags, key=len, reverse=True)) + f")(?![{_WORD}])")
-                       if self._tags else None)  # fmt: skip
+        self._known = self._pattern(self._tags)
+        self._own_pattern = self._pattern(self._own)
         self._identity = Scrubber()
+
+    @staticmethod
+    def _tag_map(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+        return {s: tag for s, tag in sorted(pairs, key=lambda pair: len(pair[0])) if s}
+
+    @staticmethod
+    def _pattern(tags: Mapping[str, str]) -> re.Pattern[str] | None:
+        if not tags:
+            return None
+        return re.compile(f"(?<![{_WORD}])(?:" + "|".join(re.escape(s) for s in sorted(tags, key=len, reverse=True)) + f")(?![{_WORD}])")
 
     def text(self, value: str, *, known: bool = True) -> str:
         """Return ``value`` with every private kind of string replaced by its tag, cut to a fixed length. ``known=False``
-        skips the known-strings pass (for public names that must stay as they are: repo labels and run names)."""
+        skips the local names only, never the host or console id (for public names that must stay as they are: repo labels and run names)."""
         out = value
         if known and self._known is not None:
             out = self._known.sub(lambda m: self._tags[m.group(0)], out)
+        elif self._own_pattern is not None:  # the host and the console id go always; only the local names are skipped
+            out = self._own_pattern.sub(lambda m: self._own[m.group(0)], out)
         out = _PATH.sub("[a path]", out)
         out = _MAC.sub("[a MAC]", out)
         out = _MAC_BARE.sub(r"\1[a MAC]", out)

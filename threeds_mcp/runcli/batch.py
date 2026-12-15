@@ -92,10 +92,24 @@ class BatchIndex:
         except FileExistsError as exc:
             raise BatchError(f"batch {batch_id} already has an index") from exc
         path = folder / INDEX_NAME
+        self._store(path, doc)
+        return path
+
+    def rewrite(self, batch_id: str, exit_code: int) -> None:
+        """Set the stored ``exit_code`` of an index already written (m-d: the final code can change after the index)."""
+        path = self._dir / _check_id(batch_id) / INDEX_NAME
+        doc = self.read(batch_id)
+        doc["exit_code"] = exit_code
+        tmp = path.with_name(INDEX_NAME + ".tmp")
+        tmp.unlink(missing_ok=True)
+        self._store(tmp, doc)
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _store(path: Path, doc: Mapping[str, Any]) -> None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(doc, handle, indent=1)
-        return path
 
     def read(self, batch_id: str) -> dict[str, Any]:
         """The stored index of ``batch_id``; ``BatchError`` when the id is unsafe, unknown or the file is unusable."""
@@ -130,7 +144,10 @@ def find_baseline(index: BatchIndex, mode: str, current_id: str, wanted: str) ->
     if wanted == "last":
         for batch_id in reversed(index.ids()):
             if batch_id < current_id and _pair_mode(batch_id.split("-", 1)[1]) == _pair_mode(mode):
-                return index.read(batch_id)
+                try:
+                    return index.read(batch_id)
+                except BatchError:  # m-d: a half-written index is skipped; the run before it is the baseline
+                    continue
         return None
     doc = index.read(wanted)
     if _pair_mode(str(doc.get("mode"))) != _pair_mode(mode):

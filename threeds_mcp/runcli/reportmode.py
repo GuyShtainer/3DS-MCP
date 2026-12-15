@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -28,6 +30,7 @@ from threeds_mcp.run.results import ResultsError, read_regular, read_results
 from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.scrub import REASON_CODES, REPO_SOURCE
 from threeds_mcp.runcli.select import public_label
+from threeds_mcp.server.results import Reason
 
 MAX_SMALL_BYTES = 1 << 20
 CAUSE_NO_RESULTS = "no results"
@@ -37,6 +40,8 @@ _SHA = re.compile(r"[0-9a-f]{64}")
 _STEP_OK = frozenset({"OK", "SKIPPED"})
 _VERDICTS = {verdict.value: verdict for verdict in Verdict if verdict is not Verdict.NOT_RUN}
 _LOCAL_SOURCE = "local"
+_TRANSCRIPT = "transcript.jsonl"
+_TAIL_BYTES = 1 << 18
 
 
 class ReportRefused(ValueError):
@@ -150,6 +155,38 @@ def _unknown_step(doc: dict[str, Any]) -> int:
     return -1
 
 
+def _latched(folder: Path) -> bool | None:
+    """Whether the run's transcript end line shows a latch (``summary.unknown > 0``, a set ``first_latch`` or a non-empty
+    ``latch_history``): every run closes through ``RunStore.end``, so this sees a latch no step row shows (B1'). ``None``
+    when the end line is missing or unreadable: the run is not finished and is never a pass."""
+    try:
+        fd = os.open(folder / _TRANSCRIPT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            return None
+        os.lseek(fd, max(0, info.st_size - _TAIL_BYTES), os.SEEK_SET)
+        data = os.read(fd, _TAIL_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    lines = [ln for ln in data.decode("utf-8", "replace").splitlines() if ln.strip()]
+    try:
+        end = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+    if not isinstance(end, dict) or end.get("event") != "end":
+        return None
+    summary = end.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    count = summary.get("unknown")
+    return bool((isinstance(count, int) and count > 0) or summary.get("first_latch") or summary.get("latch_history"))
+
+
 def _step_reason(folder: Path, verdict: Verdict) -> str:
     """The ``Reason`` code of the step that decided ``verdict``, read from ``recipe/steps.jsonl``; ``""`` when none is
     named or the file is unusable (m10: the outcome's ``reason`` is always a code from the closed set)."""
@@ -185,11 +222,16 @@ def _outcome(name: str, folder: Path, number: int, sha: str, recipe: LoadedRecip
     except ResultsError:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_RESULTS, **base)
     build = str(doc.get("build_id", ""))
+    latched = _latched(folder)
+    if latched is None:
+        return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_RESULTS, **base)
     unknown = _unknown_step(doc)
-    verdict = Verdict.UNKNOWN if unknown >= 0 else _VERDICTS.get(str(doc.get("verdict")))
+    verdict = Verdict.UNKNOWN if (unknown >= 0 or latched) else _VERDICTS.get(str(doc.get("verdict")))
     if verdict is None:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_VERDICT, build=build, **base)
     detail = _summary_why(folder) if source == REPO_SOURCE and verdict is not Verdict.PASS else ""
     reason = "" if verdict is Verdict.PASS else _step_reason(folder, verdict)
-    step = -1 if verdict is Verdict.PASS else (unknown if unknown >= 0 else _first_bad_step(doc))
+    if latched and verdict is Verdict.UNKNOWN and not reason:
+        reason = Reason.LATCH_SET.value
+    step = -1 if verdict is Verdict.PASS else (unknown if unknown >= 0 else (-1 if latched else _first_bad_step(doc)))
     return Outcome(verdict=verdict, reason=reason, detail=detail, step=step, build=build, **base)

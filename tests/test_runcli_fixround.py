@@ -15,7 +15,7 @@ from tests.test_emu_vs_hw import FakeHarness, plan_of
 from tests.test_runcli_batch import make_run, outcome
 from tests.test_runcli_cli import NOW, Setup, parse
 from tests.test_runcli_emu import BUILD, pick
-from tests.test_runcli_reportmode import ADDR, ROWS, FakeLoader, _run, _sha
+from tests.test_runcli_reportmode import ADDR, ROWS, FakeLoader, _end_line, _run, _sha
 from tests.test_runcli_select import FakeLoader as SelectLoader
 from threeds_mcp.recipes.backend_emu import EmuExecutor
 from threeds_mcp.runcli import batch as batch_module
@@ -49,8 +49,9 @@ def as_console_run(root: Path, name: str, sha: str) -> None:
     """Make a real emulator run folder readable by report mode as a console run: only ``route`` is edited, plus the sha file."""
     folder = root / name
     doc = json.loads((folder / "results.json").read_text())
-    doc["route"] = "console"
+    doc["route"] = "recipe"  # m-g: what a real recipe run writes
     (folder / "results.json").write_text(json.dumps(doc))
+    _end_line(folder, {"unknown": 1})  # the real run's transcript end line counts the UNKNOWN call
     (folder / "recipe").mkdir(exist_ok=True)
     (folder / "recipe" / "recipe.sha256").write_text(f"{sha}  x.toml\n")
 

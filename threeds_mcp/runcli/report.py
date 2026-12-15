@@ -48,7 +48,7 @@ def write_markdown(
     clean = [scrub.outcome(o) for o in outcomes]
     count = _counts(clean)
     lines = [
-        f"# 3ds-mcp run ({mode})", "", f"- batch: {scrub.text(batch_id)}", f"- mode: {mode}",
+        f"# 3ds-mcp run ({mode})", "", f"- batch: {scrub.text(batch_id, known=False)}", f"- mode: {mode}",
         "- counts: " + ", ".join(f"{v.value} {count[v]}" for v in Verdict), f"- exit code: {exit_code}", "",
         "| recipe | verdict | reason | step | seconds | run |", "|---|---|---|---|---|---|",
     ]  # fmt: skip
@@ -60,7 +60,7 @@ def write_markdown(
     if mode == "emulator":
         lines += ["Not judged: timing (the emulator does not model the console's speed).", ""]
     if catalog:
-        lines += [f"Catalog: {scrub.text(catalog)}", ""]
+        lines += [f"Catalog: {scrub.text(catalog, known=False)}", ""]
     lines.append(PRIVATE_LINE)
     text = "\n".join(lines) + "\n"
     _write(path, lambda handle: handle.write(text.encode("utf-8")))
