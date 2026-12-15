@@ -44,6 +44,11 @@ def config_dir() -> Path:
     return Path(value) if value else Path.home() / ".config" / "3ds-mcp"
 
 
+def profiles_dir() -> Path:
+    """Return the reset profiles folder (``<config dir>/profiles``): the one place the reset tool, the recipe pins and the services name it."""
+    return config_dir() / "profiles"
+
+
 def state_dir() -> Path:
     """Return the state directory (``THREEDS_MCP_STATE_DIR`` or the default)."""
     value = os.environ.get(ENV_STATE_DIR)

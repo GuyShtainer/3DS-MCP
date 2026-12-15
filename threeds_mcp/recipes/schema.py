@@ -620,15 +620,20 @@ def held_order_issues(
     step ``always_held`` names (``fsmatrix.csv``, PLAN 4.6.4 review 2 m8)."""
     always = always_held or explicit_fsmatrix
     proven = False
+    host_run = False  # a threedsx ran: close and processes cannot prove the app ended (the tracker's host_run rule)
     problems: list[str] = []
     for step in steps:
         kind = step.type
+        if step.do == "threedsx":
+            host_run = True
+            proven = False
+            continue
         if kind.live_log and not flag_on:
             problems.append(f"step {step.id!r} (health): reads edges.csv while the app runs and needs the log_read_running flag")
         if kind.held and not kind.live_log and not proven and (not flag_on or always(step)):
             problems.append(f"step {step.id!r} ({step.do}): a held log read needs the app proven closed first, with no action after the proof")
         if kind.proves_closed:
-            proven = True
+            proven = not host_run
         elif acts(step.do) and step.do not in PROOF_SAFE_STEPS:
             proven = False
     return problems

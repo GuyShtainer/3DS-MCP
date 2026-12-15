@@ -345,8 +345,11 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         if not host:
             return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
         repo = repo_of(console, path, config_base())
-        if app is not None and (repo is None or repo != repo_of_app(console, app, config_base())):
-            return refused(Reason.BAD_ARGUMENT, "the .3dsx is not in the recipe app's repo")
+        if app is not None:  # the recipe's app: its own repo must hold the file, whatever order the manifests list their repos in
+            app_repo = repo_of_app(console, app, config_base())
+            if app_repo is None or app_repo not in path.resolve().parents:
+                return refused(Reason.BAD_ARGUMENT, "the .3dsx is not in the recipe app's repo")
+            repo = app_repo
         if repo is None:
             return refused(Reason.C10_UNTRACKED, "no manifest project names a repo that holds this file")
         try:

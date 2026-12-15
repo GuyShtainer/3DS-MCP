@@ -21,7 +21,7 @@ from typing import Any
 
 from threeds_mcp import __version__
 from threeds_mcp.calibration import FLAG_NAMES
-from threeds_mcp.config import ConfigError, config_dir, read_console_config, state_dir
+from threeds_mcp.config import ConfigError, profiles_dir, read_console_config, state_dir
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.manifests import default_recipes_dir
 from threeds_mcp.recipes import evidence
@@ -206,7 +206,7 @@ def _reset_paths(profile: str, directory: Path) -> tuple[str, ...]:
 def make_pins(plan: Plan, templates: Callable[[], Path], profiles: Callable[[], Path]) -> Pins:
     """PLAN 4.4: pin every ``.cia`` an install step names (sha256 and sha1), every template an expect_screen step names, every ``.3dsx``
     a threedsx step sends and, per reset step, the profile file and the ``cia`` it names, now. A file that cannot be read is
-    RECIPE_MISMATCH (nothing opened); a reset profile that cannot be read is left unpinned, so the step's precondition fails closed.
+    RECIPE_MISMATCH (nothing opened); a reset profile that cannot be read (or is a symlink) stops the start with its own words; the step's precondition still fails closed on an unpinned one.
     ``cia_now`` and ``template_now`` re-hash a file at the step; ``step_paths`` says which paths each step pinned."""
     cia: dict[str, tuple[str, str]] = {}
     names: set[str] = set()
@@ -215,9 +215,10 @@ def make_pins(plan: Plan, templates: Callable[[], Path], profiles: Callable[[], 
         if planned.step.do == "reset":
             paths = _reset_paths(str(planned.step.params.get("profile", "")), profiles())
             pinned = {path: hashed for path in paths if (hashed := hash_file(path)) is not None}
-            if paths and len(pinned) == len(paths):  # one unreadable file leaves the whole step unpinned
-                cia.update(pinned)
-                step_paths[planned.step.index] = paths
+            if not paths or len(pinned) != len(paths):  # a profile that cannot be loaded or hashed (a link is never read) stops the start
+                raise RunnerRefused(Reason.RECIPE_MISMATCH, f"the reset profile of step {planned.step.id!r} cannot be read to pin it (a symlinked profile is refused)")
+            cia.update(pinned)
+            step_paths[planned.step.index] = paths
         elif planned.step.do == "threedsx":
             for call in planned.calls:
                 path = str(call.args.get("local_file", ""))
@@ -263,13 +264,13 @@ class RecipeServices:
     overrides_left: Callable[[], list[str]]
     templates: Callable[[], Path]
     emulator: bool = False
-    profiles: Callable[[], Path] = field(default_factory=lambda: lambda: config_dir() / "profiles")  # the reset profiles folder
+    profiles: Callable[[], Path] = field(default_factory=lambda: profiles_dir)  # the reset profiles folder
 
     @classmethod
     def from_wiring(cls, wiring: Any, gate: Any, registry: Any, *, templates: Callable[[], Path] | None = None) -> RecipeServices:
         return cls(wiring.console, gate, registry, wiring.effects, wiring.arming, wiring.client,
                    wiring.overrides_left if wiring.overrides_left is not None else (lambda: []),
-                   templates or (lambda: state_dir() / "templates"), profiles=lambda: config_dir() / "profiles")  # fmt: skip
+                   templates or (lambda: state_dir() / "templates"), profiles=profiles_dir)  # fmt: skip
 
     def loader(self) -> RecipeLoader:
         return recipe_loader(self.console.calibration)

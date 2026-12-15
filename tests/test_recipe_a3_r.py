@@ -11,7 +11,7 @@ import pytest
 
 from tests.fakes.elfgen import elf
 from tests.fakes.netloader import FakeNetloader
-from tests.recipe_rf_support import MINI
+from tests.recipe_rf_support import EDGES, MINI
 from tests.recipe_runner_kw import bound
 from tests.test_c10_scan import Log, git_ok, make_repo
 from tests.test_recipe_plan import run_plan
@@ -114,8 +114,15 @@ def test_the_guard_strings_are_exact():
         "n3ds_reset_to may ask you to confirm an install (when its profile names a cia)"
 
 
-def test_reset_and_threedsx_are_refused_under_a_live_catch():
-    invalid(NEEDS + '[[step]]\ndo = "catch"\n' + RESET + '[[finally]]\ndo = "catch_end"\n', "end the catch first")
+@pytest.mark.parametrize("head, step", [(NEEDS, RESET), (NEEDS_F, THREEDSX)])
+def test_reset_and_threedsx_are_refused_under_a_live_catch(head, step):
+    invalid(head + '[[step]]\ndo = "catch"\n' + step + '[[finally]]\ndo = "catch_end"\n', "end the catch first")
+
+
+def test_a_threedsx_then_close_then_a_held_read_is_invalid_at_check_time():
+    mark = '[[step]]\ndo = "mark"\nlog = "{EDGES}"\n'.replace("{EDGES}", EDGES)
+    parse(NEEDS_F + '[[step]]\ndo = "close"\n' + mark)  # without the threedsx the same list is fine
+    invalid(NEEDS_F + THREEDSX + '[[step]]\ndo = "close"\n' + mark, "proven closed")
 
 
 # ---------------------------------------------------------------- the reset tool
@@ -154,18 +161,18 @@ async def test_another_apps_profile_is_refused_bad_argument_with_zero_packets(tm
 
 async def test_reset_data_carries_the_profiles_app(tmp_path):
     spec, _ = reset_rig(tmp_path)
-    result = await spec.fn(None, "p", app="demo")
+    result = await spec.fn(None, "p", app=None)  # no app argument: the data's app can only come from the profile
     assert result.cls is ResultClass.OK and result.data["app"] == "demo"
 
 
 # ---------------------------------------------------------------- the .3dsx tool
-def dsx_rig(tmp_path: Path, port: int, *, repos: dict[str, str]):
+def dsx_rig(tmp_path: Path, port: int, *, repos: dict[str, str], state: Any = None):
     binary = make_repo(tmp_path, image=elf(services=()))
     manifests = SimpleNamespace(names=lambda: list(repos), get=lambda n: SimpleNamespace(repo=repos[n]) if n in repos else None)
     console = SimpleNamespace(manifests=manifests, run=SimpleNamespace(record=[].append))
     session = SimpleNamespace(console=SimpleNamespace(guard=None), marks=[], mark_effect_pending=lambda t: None, clear_effect_pending=lambda: None,
                               time_left_s=lambda: 100.0)
-    probe = SimpleNamespace(state=_state, press_y=_state)
+    probe = SimpleNamespace(state=state or _state, press_y=state or _state)
     spec = build_hb_tools(console, probe=probe, host_of=lambda: "127.0.0.1", log=Log(), config_base=lambda: tmp_path, port=port, git=git_ok)[0]
     return spec, session, binary
 
@@ -181,15 +188,40 @@ def untouched(fake: FakeNetloader) -> bool:
     return fake.connections == 0
 
 
-async def test_a_file_outside_the_recipe_apps_repo_is_refused_with_zero_packets(tmp_path):
+async def test_a_file_outside_the_recipe_apps_repo_is_refused_with_zero_packets(tmp_path, monkeypatch):
+    from threeds_mcp.install import scan  # noqa: PLC0415
+
     fake = FakeNetloader()
     other = tmp_path / "elsewhere"
     other.mkdir()
-    spec, session, binary = dsx_rig(tmp_path, fake.port, repos={"demo": str(tmp_path), "other": str(other)})
+    touched: list[str] = []
+
+    async def spy_state(session: Any) -> str:
+        touched.append("probe")
+        return "netloader"
+
+    real_approve = scan.approve
+
+    async def spy_approve(*args: Any, **kw: Any) -> Any:
+        touched.append("guard")
+        return await real_approve(*args, **kw)
+
+    monkeypatch.setattr(scan, "approve", spy_approve)
+    # "other" is listed first and "demo" (the repo that holds the file) second: the app's own repo decides, not the manifest order
+    spec, session, binary = dsx_rig(tmp_path, fake.port, repos={"other": str(other), "demo": str(tmp_path)}, state=spy_state)
     wrong = await spec.fn(session, str(binary), route="3dslink", app="other")
     assert (wrong.cls, wrong.reason) == (ResultClass.REFUSED, Reason.BAD_ARGUMENT) and "recipe app's repo" in wrong.text
     unknown = await spec.fn(session, str(binary), route="3dslink", app="nobody")
-    assert unknown.reason is Reason.BAD_ARGUMENT and untouched(fake)
+    assert unknown.reason is Reason.BAD_ARGUMENT and untouched(fake) and touched == []
+
+
+async def test_the_apps_own_repo_decides_when_manifests_nest(tmp_path):
+    fake = FakeNetloader()
+    # "outer" is listed first and also holds the file: the first-match rule would have refused the app's own good file
+    spec, session, binary = dsx_rig(tmp_path, fake.port, repos={"outer": str(tmp_path.parent), "demo": str(tmp_path)})
+    result = await spec.fn(session, str(binary), route="3dslink", app="demo")
+    fake.thread.join(5)
+    assert result.cls is ResultClass.OK, result.text
 
 
 async def test_the_ok_data_carries_the_sha256_of_the_sent_bytes(tmp_path):
@@ -225,19 +257,28 @@ def test_make_pins_pins_the_profile_and_its_cia_and_the_3dsx(tmp_path):
         session_module.make_pins(run_plan(NEEDS_F + THREEDSX, "mini", inputs={"f": str(tmp_path / "none.3dsx")}), lambda: tmp_path, lambda: profiles)
 
 
-def test_an_unreadable_reset_profile_is_left_unpinned(tmp_path):
-    pins = session_module.make_pins(reset_plan(tmp_path), lambda: tmp_path, lambda: tmp_path / "no-profiles")
-    assert pins.step_paths == {} and pins.cia == {}
+def test_an_unreadable_or_symlinked_reset_profile_stops_the_start_with_its_own_words(tmp_path):
+    with pytest.raises(runner_module.RunnerRefused, match="reset profile of step .* cannot be read") as info:
+        session_module.make_pins(reset_plan(tmp_path), lambda: tmp_path, lambda: tmp_path / "no-profiles")
+    assert info.value.reason is Reason.RECIPE_MISMATCH
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "p1.toml").write_text('app = "testapp"\n', encoding="utf-8")
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / "p1.toml").symlink_to(real / "p1.toml")
+    with pytest.raises(runner_module.RunnerRefused, match="symlinked profile is refused"):
+        session_module.make_pins(reset_plan(tmp_path), lambda: tmp_path, lambda: links)
 
 
 def item_of(plan: Any, do: str) -> Any:
     return next(p for p in plan.steps if p.step.do == do)
 
 
-def pinned_runner(plan: Any, item: Any, paths: tuple[str, ...], *, now: str | None = "h", **kw: Any) -> runner_module.Runner:
+def pinned_runner(plan: Any, item: Any, paths: tuple[str, ...], *, now: str | None = "h", ex: FakeExec | None = None, **kw: Any) -> runner_module.Runner:
     pins = Pins(cia={p: ("h", "s") for p in paths}, cia_now=lambda p: now, step_paths={item.step.index: paths})
     watch = runner_module.TaintWatch(generation=lambda: 0, faults=lambda: 0)
-    return runner_module.Runner(plan, run_id="r", executor=FakeExec(), taint=watch, **bound(plan, pins=pins, **kw))
+    return runner_module.Runner(plan, run_id="r", executor=ex or FakeExec(), taint=watch, **bound(plan, pins=pins, **kw))
 
 
 def test_a_profile_edited_after_start_is_refused_recipe_mismatch():
@@ -281,6 +322,25 @@ def test_a_3dsx_answering_another_sha_is_failed_recipe_mismatch():
 async def drain(run: Any) -> None:
     while not (await run.next(FakeParent())).done:
         pass
+
+
+async def test_an_ok_reset_naming_another_app_ends_failed_through_the_runner():
+    plan = run_plan(NEEDS + RESET + '[[finally]]\ndo = "close"\n', "mini")
+    ex = FakeExec(n3ds_reset_to=lambda: ok("x", app="other"))
+    run = pinned_runner(plan, item_of(plan, "reset"), ("/p/p1.toml",), ex=ex)
+    await drain(run)
+    rec = next(r for r in run.records if r.do == "reset")
+    assert (rec.cls, rec.reason, rec.text) == (ResultClass.FAILED, Reason.RECIPE_MISMATCH, "the reset profile is for another app")
+    assert "n3ds_kill" in ex.tools  # the finally still ran
+
+
+async def test_a_3dsx_answering_another_sha256_ends_failed_through_the_runner():
+    plan = run_plan(NEEDS_F + THREEDSX + '[[finally]]\ndo = "close"\n', "mini", inputs={"f": "/w/t.3dsx"})
+    ex = FakeExec(n3ds_3dsx_run=lambda: ok("x", sha256="zzz"))
+    run = pinned_runner(plan, item_of(plan, "threedsx"), ("/w/t.3dsx",), ex=ex)
+    await drain(run)
+    rec = next(r for r in run.records if r.do == "threedsx")
+    assert (rec.cls, rec.reason, rec.text) == (ResultClass.FAILED, Reason.RECIPE_MISMATCH, "a different .3dsx was sent")
 
 
 @pytest.mark.parametrize("tool, step", [("n3ds_reset_to", RESET), ("n3ds_3dsx_run", THREEDSX)])
