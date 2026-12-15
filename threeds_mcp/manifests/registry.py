@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import stat
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,11 +30,13 @@ from threeds_mcp.manifests.schema import (
     to_facade,
     valid_name,
 )
+from threeds_mcp.server.answers import REASK_GAP_S, ReaskBook, is_human_no, is_human_yes
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.results import Reason, Refused
 
 MAX_FILES_PER_DIR = 64
 ACCEPT_TOOL = "n3ds_manifest_accept"
+NOT_BOUND_REASON = "bind this server in the guard window first"
 DECLINED_REASON = "you declined this version of the manifest; change the manifest to be asked again"
 CHANGED_REASON = "the manifest changed while you were asked; accept again to review the new version"
 
@@ -106,18 +109,35 @@ def _symbolize_cap() -> int:
     return MAX_SYMBOLIZE_ELF_BYTES + 1
 
 
+def _bind_code(session: Any) -> str | None:
+    """This server's bind code, when the session can name it (it goes in ``guard_code``, never in text)."""
+    ident = getattr(session, "identity", None) or getattr(getattr(session, "_gate", None), "identity", None)
+    code = getattr(ident, "code", None)
+    return code if isinstance(code, str) else None
+
+
+@dataclass(frozen=True)
+class AcceptReply(AcceptOutcome):
+    """An ``AcceptOutcome`` that can carry the bind code as data (never in ``reason``: result text is not redacted)."""
+
+    guard_code: str | None = None
+
+
 class ManifestRegistry:
     """Implements ``ManifestsFacade`` (``names``/``get``/``for_process``) over accepted manifests."""
 
-    def __init__(self, state_dir: Path, *, recipes_dir: Path | None = None, elf_dirs: Sequence[Path] = ()) -> None:
+    def __init__(self, state_dir: Path, *, recipes_dir: Path | None = None, elf_dirs: Sequence[Path] = (),
+                 clock: Callable[[], float] = time.monotonic) -> None:  # fmt: skip
         self._state_dir = Path(state_dir)
         self._recipes_dir = recipes_dir
         self._elf_dirs = tuple(Path(d) for d in elf_dirs)
         self._store = AcceptanceStore(self._state_dir)
+        self._clock = clock
+        self._reasks = ReaskBook()  # non-answers per (name, widening digest): spaced and capped, this process only
         self._entries: list[LoadEntry] = []
         self._accepted: dict[str, dict[str, Any]] = {}
         self._resolutions: dict[str, Resolution] = {}
-        self._declined: set[tuple[str, str]] = set()  # (name, widening digest) a human said no to, this process only
+        self._declined: set[tuple[str, str]] = set()  # (name, widening digest) a human pressed `n` for, this process only
         self.reload()
 
     # ------------------------------------------------------------ loading
@@ -222,6 +242,9 @@ class ManifestRegistry:
         key = (name, entry.model.widening_digest)
         if key in self._declined:
             return AcceptOutcome(False, DECLINED_REASON)
+        waiting = self._reasks.check(key, self._clock())
+        if waiting is not None:
+            return AcceptOutcome(False, waiting)  # refused with no prompt
         guard = session_or_guard.console.guard if hasattr(session_or_guard, "console") else session_or_guard
         old = self._accepted.get(name, {}).get("widening")
         question = question_for(entry.model, old)
@@ -230,10 +253,18 @@ class ManifestRegistry:
         try:
             answer = await guard.confirm(question, ACCEPT_TOOL)
         except OSError:
-            return AcceptOutcome(False, "the guard did not answer")
-        if answer.yes is not True:
-            self._declined.add(key)  # a no or a timeout: not asked again for this version of the manifest
-            return AcceptOutcome(False, f"not accepted ({answer.reason or 'no answer'})")
+            self._reasks.note_unanswered(key, self._clock())
+            return AcceptOutcome(False, f"the guard did not answer: not a no; ask again in {int(REASK_GAP_S)} s")
+        if not is_human_yes(answer):
+            if is_human_no(answer):
+                self._declined.add(key)  # only a pressed `n`: not asked again for this version of the manifest
+                return AcceptOutcome(False, f"not accepted ({answer.reason})")
+            if "not the bound client" in answer.reason:  # no question was shown: do not spend a re-ask
+                return AcceptReply(False, NOT_BOUND_REASON, guard_code=_bind_code(session_or_guard))
+            self._reasks.note_unanswered(key, self._clock())
+            return AcceptOutcome(
+                False, f"no answer in the guard window ({answer.reason or 'none'}): not a no; ask again in {int(REASK_GAP_S)} s"
+            )
         try:
             self._store.record(entry.model)  # the digest that was SHOWN, whatever the file says now
         except OSError:

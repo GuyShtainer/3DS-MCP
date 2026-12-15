@@ -5,6 +5,8 @@
 #   sh probe/scripts/slf2.sh --dry-run R2   print the command and run nothing
 # The run folder is kept in <state>/runs/slf2-current, so every row of one sitting lands together.  The console's address
 # comes from the probe's own config path (console.toml); nothing console-specific is in this file.
+#   sh probe/scripts/slf2.sh PRE start   preflight before the sitting (HOME in front, no app); PRE 8b: before row 8b (test app in front)
+#   sh probe/scripts/slf2.sh PRE start   preflight before the sitting (HOME in front, no app); PRE 8b: before row 8b (test app in front)
 # Overrides: PY (python), SLF2_ELF (the test app's ELF), SLF2_RUN (the run folder), THREEDS_MCP_STATE_DIR.
 set -eu
 
@@ -17,13 +19,20 @@ fi
 row=$1
 try=${2:-}
 case "$row" in
-    R0|R1|R2|R2b|R3a|R3b|R3c|R3route|R4|R5|R6|R7|R8|R9|R10|T0|T1|T2|T3|T4|DBGFAIL) ;;
+    R0|R1|R2|R2b|R3a|R3b|R3c|R3route|R4|R5|R6|R7|R8|R9|R10|T0|T1|T2|T3|T4|DBGFAIL|PRE) ;;
     *) echo "slf2.sh: unknown row '$row'" >&2; exit 2 ;;
 esac
-case "$try" in
-    ""|[0-9]|[0-9][0-9]) ;;
-    *) echo "slf2.sh: try must be a number" >&2; exit 2 ;;
-esac
+if [ "$row" = "PRE" ]; then
+    case "$try" in
+        start|8b) ;;
+        *) echo "slf2.sh: PRE needs a mode: start or 8b" >&2; exit 2 ;;
+    esac
+else
+    case "$try" in
+        ""|[0-9]|[0-9][0-9]) ;;
+        *) echo "slf2.sh: try must be a number" >&2; exit 2 ;;
+    esac
+fi
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # The venv python: $PY, else the nearest .venv above this checkout (any worktree depth), else python3.
@@ -37,6 +46,14 @@ if [ -z "${PY:-}" ]; then
         fi
         dir=$(dirname "$dir")
     done
+fi
+if [ "$row" = "PRE" ]; then
+    if [ "$dry" -eq 1 ]; then
+        echo "cd $ROOT && $PY -m probe.scripts.slf2_pre $try"
+        exit 0
+    fi
+    cd "$ROOT"
+    exec "$PY" -m probe.scripts.slf2_pre "$try"
 fi
 ELF=${SLF2_ELF:-"$ROOT/../sit-combo1/.lane-saved/combo1/b0/0MCPTEST.elf"}
 STATE=${THREEDS_MCP_STATE_DIR:-"$HOME/.local/state/3ds-mcp"}
