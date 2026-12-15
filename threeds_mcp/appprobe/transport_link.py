@@ -62,8 +62,6 @@ class LinkProbeFiles:
         self._link: link.Link | None = None
         self.last_route = ""  # "link" or "stock": the road the latest call took (tests, status)
         runner.routes.add_lost_hook(self._close_link)  # a lost link or a reboot leaves the kept connection stale (review S1b)
-        runner.routes.add_lost_hook(self._note_lost)
-        self._lost_at: int | None = None  # the route table's ``refreshes`` count when the route was last marked lost
 
     def _close_link(self) -> None:
         link_, self._link = self._link, None
@@ -96,13 +94,10 @@ class LinkProbeFiles:
         self.last_route = "link" if up else "stock"
         return up
 
-    def _note_lost(self) -> None:
-        self._lost_at = self.runner.routes.refreshes
-
     def _route_is_stale(self) -> bool:
-        """True from a ``mark_lost`` until the next detection: ``decide`` would then run a detection (0.3 s + 3 s per op, outside any
-        cap). Only the tidy asks: it never starts a detection (SDL-A4 A4-1)."""
-        return self._lost_at is not None and self._lost_at == self.runner.routes.refreshes
+        """True when ``decide`` would run a detection (after a ``mark_lost``, or an old cached no): 0.3 s + 3 s per op, outside any
+        cap. Only the tidy asks: it never starts a detection (SDL-A4 A4-1)."""
+        return self.runner.routes.redetect_due()
 
     def _drop(self, why: str) -> None:
         """The link was lost or is unusable: close it, and have the route table detect again before the next call."""

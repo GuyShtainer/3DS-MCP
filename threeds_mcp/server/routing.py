@@ -16,13 +16,15 @@ link, bit missing              stock with a note (link-only: REFUSED)          R
 route from it and nowhere else, so a refresh or a link loss in the middle of a call cannot move the call to another road. A link
 failure inside a call is that call's result; nothing here re-runs a call on the stock route. The next call decides again.
 
-Detection runs at server start (``refresh``) and again after a link call found the connection lost (``mark_lost``): at the
+Detection runs at server start (``refresh``), again after a link call found the connection lost (``mark_lost``), and again when a
+cached "no" is old (``redetect_due``: 10 s for an asleep or unreachable console, 30 s for a pairing problem): at the
 start of the next routed call, inside its body, before the tool reads its budget; never inside a settle window or a reply wait. ``describe`` is the ``route`` section of ``n3ds_status``: it reads what was cached
 and never connects.
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +46,15 @@ ROUTES = ("auto", "link", "stock")
 _REASON_OF_CODE: dict[str, Reason] = {
     "not_paired": Reason.LINK_NOT_PAIRED, "inert": Reason.LINK_INERT, "bad_key": Reason.LINK_BAD_KEY,
     "unsupported": Reason.LINK_UNSUPPORTED, "version": Reason.LINK_UNSUPPORTED, "no_budget": Reason.DEADLINE,
+    "no_route": Reason.LINK_UNREACHABLE, "local_network_blocked": Reason.LINK_UNREACHABLE,
 }  # fmt: skip
+
+# C1-HANDSFREE 3.1: a cached "stock" detection is looked at again by the next routed call once it is this old. Codes that are
+# not listed (inert, version, refused, no_host) change only after ``mark_lost`` or a restart.
+RETRY_FAST = frozenset({"unreachable", "no_route", "lost", "busy", "local_network_blocked"})
+RETRY_SLOW = frozenset({"not_paired", "bad_key", "protocol"})
+REDETECT_FAST_S = 10.0
+REDETECT_SLOW_S = 30.0
 
 # What the plan asks of n3ds_status (PROTOCOL.md 8.1), by group: the STATUS fields each group needs. A group is "not reported
 # yet" until the payload holds every one of its fields whole. "module_headroom" is not a group: the manifest, not STATUS
@@ -123,8 +133,11 @@ class RouteTable:
     """The last detection, and when to detect again. ``detector`` is a blocking call that returns a ``Detection`` (None: no
     detection is possible, as in a server with no console address; every ``auto`` call is then stock)."""
 
-    def __init__(self, detector: Callable[[], Detection] | None, now: Callable[[], float], build_dir: Path | None = None) -> None:
+    def __init__(self, detector: Callable[[], Detection] | None, now: Callable[[], float], build_dir: Path | None = None,
+                 *, lan_host: str | None = None, lan_check: Callable[[str], bool | None] | None = None) -> None:
         self._detector = detector
+        self._lan_host = lan_host  # the console's address, for ``describe``'s Local Network check only (never shown)
+        self._lan_check = lan_check
         self._build_dir = build_dir  # where MANIFEST.json is read for the headroom; None: the install's default
         self._now = now
         self._detection: Detection | None = None
@@ -193,9 +206,25 @@ class RouteTable:
         byte = self._status.input_arm
         return byte if byte in (1, 2) else None
 
+    def redetect_due(self) -> bool:
+        """True when the next routed call detects again: after ``mark_lost``, or when a cached "stock" answer is old enough
+        (``RETRY_FAST`` after ``REDETECT_FAST_S``, ``RETRY_SLOW`` after ``REDETECT_SLOW_S``). Pure: reads the cache and the clock,
+        never connects. The tidy watchers ask this so they never start a detection themselves."""
+        if self._detector is None:
+            return False
+        if self._stale:
+            return True
+        found = self._detection
+        if found is None or found.route != "stock":
+            return False
+        age = self._now() - found.at
+        if found.code in RETRY_FAST:
+            return age >= REDETECT_FAST_S
+        return found.code in RETRY_SLOW and age >= REDETECT_SLOW_S
+
     async def resolve(self, requested: str, *, bit: int | None = None, link_only: bool = False, tool: str) -> RouteDecision:
-        """Decide the road for one call that is starting. Detects first when the last link call found a loss."""
-        if self._stale and self._detector is not None:
+        """Decide the road for one call that is starting. Detects first when ``redetect_due`` (a loss, or an old cached no)."""
+        if self.redetect_due():
             await anyio.to_thread.run_sync(self.refresh)
         return decide(requested, self._detection, bit=bit, link_only=link_only, tool=tool)
 
@@ -216,11 +245,17 @@ class RouteTable:
         """The ``route`` section of ``n3ds_status``. Never connects; no address, key or code appears in it."""
         found = self._detection
         data: dict[str, Any] = {"current": "unknown" if found is None else found.route, "detections": self.refreshes,
-                                "redetect_due": self._stale, "lost_why": self._lost_why}  # fmt: skip
+                                "redetect_due": self.redetect_due(), "lost_why": self._lost_why}  # fmt: skip
         if found is None:
             data["note"] = "the link has not been looked for yet" if self._detector else "no console address: stock only"
             return data
-        data.update(code=found.code, note=found.note, age_s=round(self._now() - found.at, 1), problems=list(found.problems))
+        code, note = found.code, found.note
+        if code == "no_route" and self._lan_host is not None and self._lan_check is not None and self._lan_check(self._lan_host):
+            from threeds_mcp.link.detect import FIXES  # noqa: PLC0415
+
+            code = "local_network_blocked"
+            note = f"{FIXES[code]} (Python {sys.version_info.major}.{sys.version_info.minor})"
+        data.update(code=code, note=note, age_s=round(self._now() - found.at, 1), problems=list(found.problems))
         if found.hello is not None:
             hello = found.hello
             data["fork"] = {"build": hello.build, "protocol": hello.version, "luma": f"{hello.luma_major}.{hello.luma_minor}"}
