@@ -1,12 +1,14 @@
 """``3ds-mcp init``: the run that joins derive, render, check and write (B1 plan sections 4-7).
 
-Exit codes (never 3, which means UNKNOWN in this CLI): 0 written or dry run and the check passed; 1 an OS error; 2 refused
-(the first stderr line starts ``init: refused <field>:``); 4 the generated files fail the loader, the parser or the plan check
+Exit codes (never 3, which means UNKNOWN in this CLI): 0 written or dry run and the check passed; 1 an OS error writing the
+state folder; 2 refused (the first stderr line starts
+``init: refused <field>:``; an input file that cannot be read is refused too); 4 the generated files fail the loader, the parser or the plan check
 (an init bug: nothing is written). No printed line holds an absolute folder.
 """
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
@@ -101,6 +103,10 @@ def _run(opts: InitOptions, out: TextIO, err: TextIO) -> int:
     for line in result.lines:
         print(line, file=out)
     if opts.dry_run:
+        taken = [path for path in files.values() if os.path.lexists(path)]  # the real run refuses these (exit 2): predict it
+        if taken:
+            print(f"init: refused target: {_label(state, taken[0])} already exists; init never overwrites (move or delete it, then run again)", file=err)
+            return EXIT_REFUSED
         _dry_run(d, render_manifest(d, shown=True), recipe, files, state, out)
         return EXIT_OK
     texts = {files["manifest"]: manifest}

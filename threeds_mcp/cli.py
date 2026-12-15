@@ -173,7 +173,13 @@ def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point; returns the process exit code."""
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:  # argparse reports leftovers from the root parser, so `init.error` never sees them
+        message = f"unrecognized arguments: {' '.join(extra)}"
+        if args.command == "init":
+            _init_usage_error(message)
+        parser.error(message)
     if args.command == "hook":
         from threeds_mcp.fence.hook import main as hook_main  # late: keeps the hook fast
 

@@ -24,6 +24,7 @@ from threeds_mcp.install.scan import RECORD_NAME, BuildRecord, Untracked, elf_bu
 from threeds_mcp.manifests.elf import MAX_ELF_BYTES, ElfError, ElfSymbol, parse_elf
 from threeds_mcp.manifests.schema import (
     ELF_STEM,
+    MAX_REPO_CHARS,
     MAX_SYMBOL_SIZE,
     ORDINARY_APP_TITLE_HIGH,
     PROBE_PROC8,
@@ -189,6 +190,14 @@ def _record_and_elf(found_repo: Path, opts: InitOptions, project: Path, target: 
     return record, _load_elf(path, opts.elf is not None, notes)
 
 
+def _check_repo_text(repo: Path) -> None:
+    """The manifest's ``repo`` key holds 1 to ``MAX_REPO_CHARS`` printable ASCII characters; refuse a folder that cannot (never printed)."""
+    text = str(repo)
+    if not 1 <= len(text) <= MAX_REPO_CHARS or any(not 0x20 <= ord(char) < 0x7F for char in text):
+        raise InitRefused("repo", f"the repo folder's path must be 1 to {MAX_REPO_CHARS} printable ASCII characters (the manifest's repo key); "
+                          "move the project or write repo by hand")  # fmt: skip
+
+
 def find_inputs(opts: InitOptions) -> Found:
     """Locate and read everything init needs. Raises ``InitRefused`` for a missing build, two candidates or an unreadable file."""
     if opts.kind == "plugin-target":
@@ -204,6 +213,7 @@ def find_inputs(opts: InitOptions) -> Found:
         _note(notes, "info", "repo", "not in a git tree; every send is refused")
     elif repo != project:
         _note(notes, "info", "repo", "repo differs from project (the build record is read from the repo folder)")
+    _check_repo_text(repo)
     mk_path = Path(opts.makefile) if opts.makefile is not None else project / "Makefile"
     mk: MakeVars | None = None
     if opts.makefile is not None or mk_path.is_file():
@@ -267,6 +277,9 @@ def _check_record(record: BuildRecord | None, elf: bytes | None, binary_hash: st
 
 
 # ---- ELF facts and the proof ----------------------------------------------------------------------------------------------
+_READ_SYMBOLS = frozenset({"g_build_id", "g_frame", "mcpprobe_build_id", "mcpprobe_mailbox"})  # the only names init reads from the ELF
+
+
 def _placed(elf: bytes | None, notes: list[Note]) -> dict[str, ElfSymbol]:
     if elf is None:
         return {}
@@ -275,7 +288,7 @@ def _placed(elf: bytes | None, notes: list[Note]) -> dict[str, ElfSymbol]:
     except ElfError:
         _note(notes, "warn", "elf", "the ELF has no readable symbol table (stripped?); no symbol lines")
         return {}
-    for name in sorted(parsed.ambiguous):
+    for name in sorted(parsed.ambiguous & _READ_SYMBOLS):
         _note(notes, "warn", "symbols", f"symbol {name} appears twice with different values; left out")
     return {n: s for n, s in parsed.symbols.items() if s.placed and s.kind == "object"}
 
@@ -500,7 +513,6 @@ def _derive_3dsx(found: Found, opts: InitOptions) -> Derived:
     _note(notes, "info", "process_name", "a name only: a .3dsx runs inside the loader's host title")
     placed = _placed(found.elf, notes)
     proof = _proof(placed, opts, is_cia=False, proc8=process_name[:PROCESS_NAME_KERNEL_CHARS], notes=notes)
-    _note(notes, "info", "recipe", "no recipe step runs a .3dsx yet")
     menu = found.smdh.short_title if found.smdh else ""
     return _build(found, opts, "3dsx", title_id, process_name, 0, proof, menu, notes)
 

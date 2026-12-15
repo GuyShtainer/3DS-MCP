@@ -173,3 +173,23 @@ def test_decode_name() -> None:
 def test_decode_name_refuses_non_printable_and_empty(raw: bytes) -> None:
     with pytest.raises(InitRefused):
         decode_name(raw)
+
+
+KIT_MAKEROM = (
+    "APP_TITLE := Kit app\nAPP_UNIQUE_ID := 0xF3DE8\nAPP_SYSTEM_MODE := 64MB\n\n"
+    "$(OUTPUT).cia: $(BUILD)\n"
+    "\t@$(MAKEROM) -f cia -o $(OUTPUT).cia -target t -exefslogo \\\n"
+    "\t\t-elf $(OUTPUT).elf -rsf $(RSF) \\\n"
+    "\t\t-DAPP_TITLE=\"$(APP_TITLE)\" \\\n"
+    "\t\t-DAPP_UNIQUE_ID=$(APP_UNIQUE_ID) \\\n"
+    "\t\t-DAPP_SYSTEM_MODE=$(APP_SYSTEM_MODE) \\\n"
+    "\t\t-DAPP_UNKNOWN=$(NOT_DEFINED)\n"
+    "\t@echo built\n"
+)
+
+
+def test_tab_indented_makerom_defines_are_read_and_resolved_not_self_referential() -> None:
+    m = mk(KIT_MAKEROM)
+    assert m.defines == {"APP_TITLE": "Kit app", "APP_UNIQUE_ID": "0xF3DE8", "APP_SYSTEM_MODE": "64MB"}  # the unknown one is left out
+    merged = {**m.values, **m.defines}  # what derive.py does
+    assert expand("$(APP_UNIQUE_ID)", merged) == "0xF3DE8"

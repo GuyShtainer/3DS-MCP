@@ -127,6 +127,20 @@ def test_a_malformed_flag_exits_2_with_a_usage_line(tmp_path: Path, capsys: pyte
     assert capsys.readouterr().err.startswith("init: usage:")
     code, _out, err = _go(capsys, project, "--state-dir", tmp_path / "state", "--title-id", "xyz")
     assert code == 2 and err.startswith("init: refused ")
+    with pytest.raises(SystemExit) as stop:
+        main(["init", str(project), "--bogus"])
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.startswith("init: usage: unrecognized arguments: --bogus")
+
+
+def test_a_dry_run_over_an_existing_target_is_refused_like_the_real_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project, state = _project(tmp_path), tmp_path / "state"
+    assert _go(capsys, project, "--state-dir", state)[0] == 0
+    before = _listing(state)
+    code, out, err = _go(capsys, project, "--state-dir", state, "--dry-run")
+    assert code == 2 and err.startswith("init: refused target:") and "already exists" in err
+    assert _listing(state) == before
+    _no_private_path(tmp_path, out, err)
 
 
 def test_a_missing_build_is_refused_with_exit_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -155,3 +169,13 @@ def test_an_unusable_state_dir_exits_1_and_leaves_nothing(tmp_path: Path, capsys
 
 def test_the_exit_codes_are_the_documented_set() -> None:
     assert {run_module.EXIT_OK, run_module.EXIT_OS_ERROR, run_module.EXIT_REFUSED, run_module.EXIT_BAD_FILES} == {0, 1, 2, 4}
+
+
+def test_a_non_ascii_repo_folder_exits_2_not_4(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = make_project(tmp_path / "Projets-é", sub="app")
+    (project / "myapp.cia").write_bytes(cia())
+    (project / "Makefile").write_text("TARGET := myapp\n")
+    code, out, err = _go(capsys, project, "--state-dir", tmp_path / "state")
+    assert code == 2 and err.startswith("init: refused repo:")
+    assert not (tmp_path / "state").exists()
+    _no_private_path(tmp_path, out, err)

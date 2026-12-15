@@ -103,9 +103,7 @@ def test_each_kind_renders_a_manifest_and_recipe_that_parse(tmp_path):
         model = _parse(d)
         assert model.title_id == d.title_id and model.process_name == d.process_name
         got = render_recipe(d)
-        if d.kind == "3dsx":
-            assert got is None
-            continue
+        assert got is not None  # every kind has a recipe, the .3dsx one included
         name, text = got
         recipe = parse_recipe(name, text.encode())
         assert recipe.app == d.name and recipe.title_id == d.title_id and name == "smoke"

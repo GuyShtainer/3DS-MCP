@@ -107,21 +107,32 @@ def _logical_lines(text: str) -> list[str]:
     return lines
 
 
+def _resolved_defines(raw: Mapping[str, str], values: Mapping[str, str]) -> dict[str, str]:
+    """Each ``-D`` value expanded against the Makefile's own variables (never against the defines, so ``-DX=$(X)`` is not a
+    cycle); a value that does not expand is left out."""
+    out: dict[str, str] = {}
+    for name, value in raw.items():
+        expanded = expand(value, values)
+        if not isinstance(expanded, _Unknown):
+            out[name] = expanded
+    return out
+
+
 def parse_makefile(text: str, curdir: Path) -> MakeVars:
     """Read Makefile ``text``; ``curdir`` seeds ``$(CURDIR)``."""
     values: dict[str, str] = {"CURDIR": str(curdir)}
     seen: set[str] = {"CURDIR"}
     conditional: set[str] = set()
     targets: list[str] = []
-    defines: dict[str, str] = {}
+    raw_defines: dict[str, str] = {}
     depth = 0
     for line in _logical_lines(text):
+        code = line.split("#", 1)[0].rstrip()
+        for m in _DEFINE.finditer(code if not line.lstrip().startswith("#") else ""):  # recipe (tab) lines too: makerom runs there
+            val = m.group(2)
+            raw_defines.setdefault(m.group(1), val[1:-1] if val[:1] in "\"'" and val[-1:] == val[:1] and len(val) >= 2 else val)
         if line.startswith("\t"):
             continue
-        code = line.split("#", 1)[0].rstrip()
-        for m in _DEFINE.finditer(code if not line.lstrip().startswith("#") else ""):
-            val = m.group(2)
-            defines.setdefault(m.group(1), val[1:-1] if val[:1] in "\"'" and val[-1:] == val[:1] and len(val) >= 2 else val)
         if not code.strip():
             continue
         if _COND_OPEN.match(code):
@@ -147,6 +158,7 @@ def parse_makefile(text: str, curdir: Path) -> MakeVars:
                 if not t.startswith(".") and t not in targets:
                     targets.append(t)
     unknown = frozenset(n for n, v in values.items() if isinstance(expand(v, values), _Unknown))
+    defines = _resolved_defines(raw_defines, values)
     return MakeVars(values, unknown, defines, tuple(targets), "MCPPROBE" in text, frozenset(conditional - seen))
 
 

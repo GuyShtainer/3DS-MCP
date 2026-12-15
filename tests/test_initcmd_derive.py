@@ -388,6 +388,17 @@ def test_an_unplaced_symbol_is_left_out(tmp_path: Path) -> None:
     assert run(project).symbols == ()
 
 
+def test_duplicate_symbols_warn_once_and_only_for_names_init_reads(tmp_path: Path) -> None:
+    project = make_project(tmp_path)
+    (project / "app.cia").write_bytes(cia())
+    dupes = [Sym("g_frame", ".data", 0x300000, 4), Sym("g_frame", ".data", 0x300004, 4),
+             Sym("static_helper", ".data", 0x300000, 4), Sym("static_helper", ".data", 0x300004, 4)]  # fmt: skip
+    (project / "app.elf").write_bytes(elf_bytes(extra=dupes))
+    d = run(project)
+    texts = [n.text for n in d.notes if n.level == "warn" and n.field == "symbols"]
+    assert texts == ["symbol g_frame appears twice with different values; left out"]
+
+
 # ---- plugin target (M-5) ----------------------------------------------------------------------------------------------------
 def test_plugin_target_from_a_cia_reads_nothing_of_the_project(tmp_path: Path) -> None:
     project = make_project(tmp_path)
@@ -436,7 +447,7 @@ def test_a_3dsx_needs_a_title_id_and_names_itself_from_target(tmp_path: Path) ->
     assert err.value.field == "title_id"
     d = run(project, title_id=OWN_ID_HEX)
     assert (d.kind, d.process_name, d.menu_name, d.save_size, d.install_proof, d.logs) == ("3dsx", "hello", "Hello Menu", 0, None, ())
-    assert has(d, "info", "a name only") and has(d, "info", "no recipe step runs a .3dsx")
+    assert has(d, "info", "a name only") and not has(d, "info", "no recipe step runs a .3dsx")
 
 
 def test_a_3dsx_takes_its_id_from_the_rsf_and_refuses_a_clash(tmp_path: Path) -> None:
@@ -516,3 +527,24 @@ def test_a_project_that_is_not_a_folder_is_refused(tmp_path: Path) -> None:
     with pytest.raises(InitRefused) as err:
         run(tmp_path / "missing")
     assert err.value.field == "project"
+
+
+def test_a_repo_folder_with_a_non_ascii_letter_is_refused_before_the_manifest(tmp_path: Path) -> None:
+    project = make_project(tmp_path / "Projets-é", sub="app")
+    (project / "myapp.cia").write_bytes(cia())
+    (project / "Makefile").write_text("TARGET := myapp\n")
+    with pytest.raises(InitRefused) as err:
+        run(project)
+    assert err.value.field == "repo" and str(tmp_path) not in err.value.text
+
+
+def test_a_repo_folder_path_over_256_characters_is_refused(tmp_path: Path) -> None:
+    root = tmp_path
+    while len(str(root)) <= 260:
+        root = root / ("d" * 60)
+    project = make_project(root, sub="app")
+    (project / "myapp.cia").write_bytes(cia())
+    (project / "Makefile").write_text("TARGET := myapp\n")
+    with pytest.raises(InitRefused) as err:
+        run(project)
+    assert err.value.field == "repo"

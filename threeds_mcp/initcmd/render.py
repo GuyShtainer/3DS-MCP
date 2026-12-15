@@ -185,7 +185,25 @@ do = "close"
 do = "close"
 """
 
+_THREEDSX = """\
+# Sends a .3dsx to the console and runs it (the file is the recipe input "threedsx").
+# The step changes the console for good, so the recipe declares needs = ["irreversible"].
+
+[inputs.threedsx]
+kind = "text"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "threedsx"
+file = { input = "threedsx" }
+"""
+
 _RECIPE_TITLES = {
+    "3dsx": "Send the .3dsx to the Homebrew Menu and run it",
     "cia": "Install over the link, launch, look, close",
     "two-core": "Install over the link, launch, look, close",
     "two-core-probe": "Install the probe build, launch, read the helper's counters, close",
@@ -194,11 +212,11 @@ _RECIPE_TITLES = {
 
 
 def render_recipe(d: Derived) -> tuple[str, str] | None:
-    """``(recipe name, text)`` of the starter recipe for ``d``, or None when its kind has none (a .3dsx: no recipe step runs
-    one yet, plan Q1). The name is always ``smoke``."""
+    """``(recipe name, text)`` of the starter recipe for ``d``. The name is always ``smoke``; a .3dsx recipe declares
+    ``needs = ["irreversible"]`` (plan section 3)."""
     if d.kind == "3dsx":
-        return None
-    if d.kind == "plugin-target":
+        key, body = "3dsx", _THREEDSX
+    elif d.kind == "plugin-target":
         key, body = "plugin-target", _LOOK
     elif d.kind == "two-core" and d.probe:
         key, body = "two-core-probe", _TWO_CORE_PROBE
@@ -212,6 +230,8 @@ def render_recipe(d: Derived) -> tuple[str, str] | None:
         f"app = {toml_str(d.name)}",
         f"title_id = {toml_str(d.title_id)}",
     ]
+    if key == "3dsx":
+        head.insert(3, 'needs = ["irreversible"]')
     return RECIPE_NAME, "\n".join(head) + "\n\n" + body
 
 
