@@ -50,6 +50,7 @@ from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.files import SdFiles, build_file_tools
 from threeds_mcp.files.grants import build_grant_tools
 from threeds_mcp.appprobe.transport_link import LinkProbeFiles
+from threeds_mcp.link import lannet
 from threeds_mcp.files.tools import LinkFiles, build_link_file_tools, build_save_copy_tool
 from threeds_mcp.files.treejob import TreeJobs
 from threeds_mcp.files.treetools import build_tree_tools
@@ -291,7 +292,8 @@ def build_wiring(
     clock = ClockStore(where, max_age_s=lambda: live_calibration().param("clock_max_age_min") * 60.0)
     link = LinkWatch()
     wiring = Wiring(console=None, link=link)  # type: ignore[arg-type]  # set below
-    routes = RouteTable(_detector(host), time.monotonic)
+    routes = RouteTable(_detector(host), time.monotonic, lan_host=host,
+                        lan_check=lannet.local_network_blocked if host else None)  # HF-R1: no_route names Local Network
     wiring.routes = routes
     wiring.radio = build_radio_gate(routes, lambda: where)
     wiring.extras.append(lambda: {"route": routes.describe()})
