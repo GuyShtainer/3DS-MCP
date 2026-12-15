@@ -571,3 +571,32 @@ def test_the_factory_sets_the_floor_from_the_seed_and_the_plant(tmp_path):
     assert make_factory(tmp_path)("pc", "mini", {}).min_frames == 0
     with pytest.raises(EmulatorUnavailable, match="script"):
         make_factory(tmp_path, seed_files=lambda recipe, args: (_ for _ in ()).throw(ValueError("bad")))("pc", "mini", {})
+
+
+# ---- B2 X4: the fault line and the two flags ----------------------------------------------------------------------
+def test_parse_job_reads_fault():
+    line = json.dumps({"stopped_by": "fault", "frames": 321, "error": None, "reads": None, "shots": {},
+                       "fault": {"pc": 0x100123, "address": 0x10, "frame": 320}})
+    job = batch.parse_job(line, 0, [], PC_HOST)
+    assert job.stopped_by == "fault" and job.frames == 321
+    assert job.fault == {"pc": 0x100123, "address": 0x10, "frame": 320} and job.message == ""
+    plain = batch.parse_job(json.dumps({"stopped_by": "frames", "frames": 5, "error": None}), 0, [], PC_HOST)
+    assert plain.fault is None
+    guest = batch.parse_job(json.dumps({"stopped_by": "guest_error", "frames": 9, "error": None, "message": "Data abort at x"}), 0, [], PC_HOST)
+    assert guest.message == "Data abort at x" and guest.fault is None
+
+
+@pytest.mark.parametrize("fault", [{"pc": "1", "address": 2, "frame": 3}, {"pc": 1, "address": 2}, [1, 2, 3], {"pc": True, "address": 2, "frame": 3}])
+def test_a_malformed_fault_line_is_unavailable(fault):
+    line = json.dumps({"stopped_by": "fault", "frames": 3, "error": None, "fault": fault})
+    with pytest.raises(EmulatorUnavailable):
+        batch.parse_job(line, 0, [], PC_HOST)
+
+
+def test_the_spec_carries_the_two_flags_only_when_set(tmp_path):
+    cfg = config(tmp_path, FakeWrapper())
+    tl = RecordingHarness().timeline()
+    assert "--stop-on-fault" not in cfg.spec(tl, {})["argv"] and "--exact-inputs" not in cfg.spec(tl, {})["argv"]
+    cfg.stop_on_fault = cfg.exact_inputs = True
+    argv = cfg.spec(tl, {})["argv"]
+    assert "--stop-on-fault" in argv and "--exact-inputs" in argv
