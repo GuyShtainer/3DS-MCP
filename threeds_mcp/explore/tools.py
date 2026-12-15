@@ -30,6 +30,8 @@ from threeds_mcp.explore import allow
 from threeds_mcp.explore.console import ConsoleBackend, ConsoleConfig, ConsoleStop, Finding, RunLog, replay_verdict
 from threeds_mcp.explore.emulator import EmulatorBackend
 from threeds_mcp.explore.model import (
+    GAP_MAX_MS,
+    GAP_MIN_MS,
     GEN_VERSION,
     SEED_MAX,
     Action,
@@ -341,10 +343,22 @@ def _checkpoint_writer(folder: Path, n: int, log: ExploreLog) -> Callable[[Shrin
     return write
 
 
+def _checkpoint_items(log: ExploreLog, rows: Any) -> tuple[Sent, ...]:
+    """A shrink folds the gap of every action it drops into the next one, so a checkpoint's gap can pass ``GAP_MAX_MS`` (the log's
+    reader refuses that). Read each row with its gap held in range, then put the folded gap back."""
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("action"), dict) for r in rows):
+        raise ValueError("the checkpoint items are not a list of sent actions")
+    gaps = [r["action"].get("gap_ms") for r in rows]
+    held = [{**r, "action": {**r["action"], "gap_ms": min(max(g, GAP_MIN_MS), GAP_MAX_MS) if isinstance(g, int) and not isinstance(g, bool) else g}}
+            for r, g in zip(rows, gaps)]  # fmt: skip
+    sent = ExploreLog.from_json({**log.to_json(), "sent": held, "events": []}).sent
+    return tuple(dataclasses.replace(item, action=dataclasses.replace(item.action, gap_ms=g)) for item, g in zip(sent, gaps))
+
+
 def _resume_state(folder: Path, n: int, log: ExploreLog) -> ShrinkState[Sent]:
     data = _read_json(folder, f"shrink-{n}.json")
     try:
-        items = ExploreLog.from_json({**log.to_json(), "sent": data["items"], "events": []}).sent
+        items = _checkpoint_items(log, data["items"])
         return ShrinkState(list(items), dict(data["cache"]), int(data["replays"]), bool(data["confirmed"]), str(data["phase"]))
     except (KeyError, ValueError, TypeError) as exc:
         raise _bad(f"the shrink checkpoint of finding {n} is not usable") from exc
