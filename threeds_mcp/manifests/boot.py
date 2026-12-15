@@ -35,8 +35,9 @@ class BootBlock:
 
 def process_key(name: str) -> str:
     """A process name as every comparison with the console's process list makes it: blanks and NULs stripped, lower case,
-    cut to the 8 characters osdata reports. ONE helper for ``GdbClient`` and ``appprobe`` (review m10)."""
-    return name.strip().strip("\0").strip().lower()[:8]
+    cut to the 8 characters osdata reports, then stripped again (a menu name "3DS-MCP kit" cuts to "3ds-mcp ", which must equal
+    the listed "3ds-mcp"; K16-FIXN2). ONE helper for ``GdbClient`` and ``appprobe`` (review m10)."""
+    return name.strip().strip("\0").strip().lower()[:8].strip()
 
 
 def boot_path(manifest: object) -> str | None:

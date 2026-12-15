@@ -195,6 +195,12 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED bad_argument") and "second screen" in text, text
         text = await rig.call("n3ds_record_video", record="record-none")  # K24: no such record, so no ffmpeg
         assert text.startswith("REFUSED path_policy"), text
+        for kit_call in (dict(tool="n3ds_kit_status"), dict(tool="n3ds_kit_save", title="0004000000ABCDEF", op="out"),
+                         dict(tool="n3ds_kit_locale", title="0004000000ABCDEF", clear=True),
+                         dict(tool="n3ds_plugin_run", local_3gx="x.3gx", app="x"), dict(tool="n3ds_mod_run", files={"a.bin": "a.bin"}, app="x")):  # K11: the same  # K10-3a: no kit client is wired yet (K10-2b)
+            name = kit_call.pop("tool")
+            text = await rig.call(name, **kit_call)
+            assert text.startswith("REFUSED kit_absent"), text  # the rig grants 6 min (360 s), so n3ds_kit_save's 302 s is never lease_short
         listed = {tool.name for tool in (await rig.session.list_tools()).tools}
         await rig.ir.quiet(0.6)
         packets = rig.ir.snapshot()
@@ -204,7 +210,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
     assert not missing, f"tools never called end to end: {sorted(missing)}"
     lines = [json.loads(line) for line in (Path(folder) / "transcript.jsonl").read_text().splitlines()]
     recorded = [line.get("tool") for line in lines if line.get("tool")]
-    console_calls = [tool for tool in rig.calls if tool not in LOCAL_TOOLS]
+    console_calls = [tool for tool in rig.calls if tool not in LOCAL_TOOLS and not tool.startswith("n3ds_kit_") and tool not in ("n3ds_plugin_run", "n3ds_mod_run")]  # the kit calls come after the run ended
     # every gated call in order, from run_start on (the two manifest_accepts came before the run; run_end closes it)
     assert recorded == console_calls[2:-1], recorded
 
