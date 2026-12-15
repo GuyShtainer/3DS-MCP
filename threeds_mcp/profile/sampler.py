@@ -19,6 +19,7 @@ from typing import Any, Protocol
 import anyio
 from anyio import to_thread
 
+from threeds_mcp import __version__
 from threeds_mcp.gdb.unwind import unwind
 from threeds_mcp.profile import output, pace
 from threeds_mcp.profile.model import Name, Profile, Sample
@@ -80,20 +81,23 @@ def _header(report: pace.PaceReport) -> str:
     )
 
 
-async def _loss_answer(live: Any, calibration: _Calibration, samples: int) -> str:
+async def _loss_answer(live: Any, calibration: _Calibration, samples: int, sent: bool = False) -> str:
     """K22's ``answer_loss`` for a session that ended (section 2.5): ``"exited"`` ends the run OK partial; every other end raises.
 
     Lost and proven running: FAILED ``catch_lost``. Lost and not proven: one UNKNOWN ``catch_lost`` (the session's own latch is
     the loss's latch; the tool raises once and marks it reported). Any other end (asked, another launch, idle): FAILED
-    ``not_caught``. With no sample taken yet nothing was sent, so the non-loss ends are REFUSED."""
+    ``not_caught``. ``sent`` is True once an interrupt went out (the halt was real, even with no sample taken): only when nothing
+    was ever sent are the non-loss ends REFUSED (K22: bytes out is FAILED, never REFUSED)."""
     ended = live.ended
     assert ended is not None  # noqa: S101
     if ended.why == "exited":
         if samples == 0:
+            if sent:
+                raise Failed(Reason.NOT_CAUGHT, "the caught app exited during the first sample (the interrupt had gone out)")
             raise Refused(Reason.NOT_CAUGHT, "the caught app has exited")
         return "exited"
     if not ended.why.startswith("lost"):
-        if samples == 0:
+        if samples == 0 and not sent:
             raise Refused(Reason.NOT_CAUGHT, f"the catch ended before the first sample ({ended.why})")
         raise Failed(Reason.NOT_CAUGHT, f"the catch ended during the profile ({ended.why})")
     if ended.result == "":  # the resume proof is still running: give it the RSP timeout, then answer as latched
@@ -178,7 +182,7 @@ async def run(
             "halted_ms_max": round(report.halted_max_s * 1000, 1), "halted_share": round(report.halted_share, 4),
             "threads_mode": threads, "stack": stack, "seconds": seconds, "hz": pacer.hz, "max_halted_share": pacer.share,
             "thread_cap": THREAD_CAP, "thread_list_len": state.thread_list_len, "threads_lost": state.threads_lost,
-            "cut_samples": state.cut_samples, "seed": seed, "build_id": getattr(view, "build_id", None),
+            "cut_samples": state.cut_samples, "seed": seed, "version": __version__, "build_id": getattr(view, "build_id", None),
         }
 
     def save_raw(ended: str) -> str | None:
@@ -196,25 +200,35 @@ async def run(
                 where = f"partial profile in {saved}" if saved else "partial profile not written"
                 raise type(exc)(exc.reason, f"{exc.text} ({where})") from exc
         raise
-    state.elapsed = clock() - state.start
     ended = state.reason
     mode = "all" if all_mode else "running"
     profile: Profile | None = None
     notes: list[str] = []
-    if time_left() >= OFFLINE_MIN_S:
-        profile = await to_thread.run_sync(_offline, view, state.raw, mode)
-    else:
-        notes.append("no time to name the samples: only the raw files were written")
-    report = pacer.report(state.elapsed)
-    header = _header(report)
-    info = settings(ended)
-    if profile is not None:
-        info |= {"fp_stacks": profile.fp_stacks, "truncated": profile.truncated}
-    if notes:
-        info["note"] = notes[0]
-    flat_text = None if profile is None else profile.flat_text(header)
-    folded = None if profile is None else profile.folded()
-    saved = output.save(live.run_dir, header, flat_text, folded, state.rows, info)
+    try:  # the offline pass and the save are inside the net too: on an error or a cancel the raw files are still written
+        state.elapsed = clock() - state.start
+        flat_text = folded = None
+        if time_left() >= OFFLINE_MIN_S:
+            try:
+                profile = await to_thread.run_sync(_offline, view, state.raw, mode)
+                header = _header(pacer.report(state.elapsed))
+                flat_text, folded = profile.flat_text(header), profile.folded()
+            except Exception as exc:  # noqa: BLE001 (any naming failure keeps the raw files; a cancel is a BaseException and goes to the outer except)
+                profile = flat_text = folded = None
+                notes.append(f"naming the samples failed ({type(exc).__name__}): only the raw files were written")
+        else:
+            notes.append("no time to name the samples: only the raw files were written")
+        report = pacer.report(state.elapsed)
+        header = _header(report)
+        info = settings(ended)
+        if profile is not None:
+            info |= {"fp_stacks": profile.fp_stacks, "truncated": profile.truncated}
+        if notes:
+            info["note"] = notes[0]
+        saved = output.save(live.run_dir, header, flat_text, folded, state.rows, info)
+    except BaseException as exc:  # a cancel or a loud save error: the raw files first, then the same exception
+        if state.rows:
+            save_raw("cancelled" if isinstance(exc, anyio.get_cancelled_exc_class()) else f"error: {type(exc).__name__}")
+        raise
     return Run(ended, report.samples, profile, header, flat_text, folded, state.rows, info, report, saved, notes)
 
 
@@ -225,13 +239,14 @@ async def _loop(
 ) -> None:
     """The paced loop. Sets ``state.reason`` to why it stopped (or before it raises)."""
     taken = 0
+    sent = False  # True once an interrupt may have gone out: a REFUSED means nothing was sent
     while True:
         elapsed = clock() - state.start
         if elapsed >= seconds:
             state.reason = "done"
             return
         if live.ended is not None:  # K22's order: the loss first (it may be a loss), then the live-and-running check
-            state.reason = await _loss_answer(live, calibration, taken)
+            state.reason = await _loss_answer(live, calibration, taken, sent)
             return
         if live.state != "running":
             state.reason = "stopped"
@@ -257,10 +272,13 @@ async def _loop(
             return pace.may_read(time_left(), halt_clock() - began, rsp)
 
         ids = None if not all_mode else (state.thread_ids if state.thread_ids is not None else [])
+        sent = True  # set before the call: a cancel or a raise inside it has already sent bytes
         read = await live.sample_interrupted(ids, stack_bytes, state.regions, may_read)
+        if read.outcome == "skipped":
+            sent = taken > 0  # a skip sent nothing
         elapsed = clock() - state.start
         if live.ended is not None:  # exited or lost mid-sample: answered as in a gap, never as a profile
-            state.reason = await _loss_answer(live, calibration, taken)
+            state.reason = await _loss_answer(live, calibration, taken, sent)
             return
         if read.outcome == "ended":
             state.reason = "exited"

@@ -298,7 +298,7 @@ async def test_slow_reads_end_ok_deadline_and_no_read_is_cancelled(tmp_path: Pat
         assert run.ended == "deadline" and run.samples >= 1
         assert any(row["cut"] for row in run.sample_rows)
         assert r.resumes() == r.interrupts() and r.session.ended is None and r.session.state == "running"
-        assert not any("unexpected" in line for line in r.session.log.lines("debug") and [])  # nothing dropped as unexpected
+        assert not any("unexpected" in row["text"] for row in r.session.log.lines("all"))  # nothing dropped as unexpected (m7: this once could not fail)
 
 
 async def test_cancel_in_a_gap_leaves_nothing_halted(tmp_path: Path) -> None:
@@ -395,3 +395,91 @@ async def test_three_skips_end_hio_busy(tmp_path: Path) -> None:
         run = await r.go(60)
         assert run.ended == "hio_busy" and run.samples == 2 and r.interrupts() == 2
         assert Counter(r.sends())["\x03"] == 2
+
+
+async def test_an_offline_error_keeps_the_raw_files_and_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M1: the offline pass raising still writes the raw files, ends OK with a note, no flat.txt. Mutation: take the offline pass and the
+    save out of the ``try`` (the run then raises the stub's error and no file exists)."""
+
+    def boom(view: Any, raw: Any, mode: str) -> Any:
+        raise ValueError("odd cfi")
+
+    monkeypatch.setattr(sampler, "_offline", boom)
+    async with rig(tmp_path) as r:
+        r.mix()
+        run = await r.go(6)
+        assert run.profile is None and run.flat_text is None and run.notes and "naming the samples failed" in run.notes[0]
+        assert sorted(p.name for p in profile_dir(r).iterdir()) == ["samples.jsonl", "session.json"]
+        assert json.loads((profile_dir(r) / "session.json").read_text())["note"] == run.notes[0]
+
+
+async def test_a_cancel_during_the_offline_pass_saves_the_raw_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M1: a cancel delivered at the offline pass's await writes the raw files, then re-raises. (A real worker thread is not
+    cancellable: anyio returns its result and delivers the cancel at the next checkpoint, so the stub cancels at the await itself.)
+    Mutation: take the offline pass out of the ``try`` (no file is written)."""
+    async with rig(tmp_path) as r:
+        r.mix()
+        async with anyio.create_task_group() as tg:
+
+            async def cancelled_run_sync(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+                tg.cancel_scope.cancel()
+                await anyio.sleep(0)
+                raise AssertionError("the cancel was not delivered")
+
+            monkeypatch.setattr(sampler, "to_thread", SimpleNamespace(run_sync=cancelled_run_sync))
+
+            async def body() -> None:
+                await r.go(6)
+
+            tg.start_soon(body)
+        assert sorted(p.name for p in profile_dir(r).iterdir()) == ["samples.jsonl", "session.json"]
+        assert json.loads((profile_dir(r) / "session.json").read_text())["ended"] == "cancelled"
+
+
+async def test_an_exit_during_the_first_sample_is_failed_never_refused(tmp_path: Path) -> None:
+    """M2: the first ``\\x03`` is answered by an exit: bytes went out, so FAILED ``not_caught``. Mutation: pass ``taken`` (0) to ``_loss_answer``."""
+    async with rig(tmp_path) as r:
+        r.mix()
+        r.stub.exit_at = 0
+        with pytest.raises(Failed) as lost:
+            await r.go(60)
+        assert lost.value.reason is Reason.NOT_CAUGHT and r.interrupts() == 1
+
+
+async def test_loss_answer_refuses_only_when_nothing_was_sent() -> None:
+    """M2 on ``_loss_answer`` itself: an asked end is REFUSED with nothing sent, FAILED once an interrupt went out."""
+    live = SimpleNamespace(ended=SimpleNamespace(why="asked"))
+    with pytest.raises(Refused):
+        await sampler._loss_answer(live, FakeCalibration(), 0, False)  # noqa: SLF001
+    with pytest.raises(Failed):
+        await sampler._loss_answer(live, FakeCalibration(), 0, True)  # noqa: SLF001
+    with pytest.raises(Failed):
+        await sampler._loss_answer(SimpleNamespace(ended=SimpleNamespace(why="exited")), FakeCalibration(), 0, True)  # noqa: SLF001
+
+
+async def test_session_json_carries_the_tool_version(tmp_path: Path) -> None:
+    """m8: ``session.json`` names the version of the code that made the profile."""
+    from threeds_mcp import __version__
+
+    async with rig(tmp_path) as r:
+        r.mix()
+        await r.go(6)
+        assert json.loads((profile_dir(r) / "session.json").read_text())["version"] == __version__
+
+
+def test_the_offline_pass_unwinds_a_thumb_frame_through_r7() -> None:
+    """m6: a Thumb CFI row with CFA = r7 + 8 unwinds when r7 is in the raw registers. Mutation: leave r7 out of the registers."""
+    from threeds_mcp.gdb.unwind import CfiIndex, CfiRow
+    from threeds_mcp.profile.sampler import _offline  # noqa: PLC2701
+
+    sp, caller = 0x300000, 0x100123
+    stack = b"".join(word.to_bytes(4, "little") for word in (0, 0, 0x300040, caller))  # caller's r7 at CFA-8 = sp+8, lr at CFA-4 = sp+12
+    row = CfiRow(0x100010, 7, 8, {7: -8, 14: -4})
+    view = SimpleNamespace(cfi=CfiIndex([(0x100000, 0x100100, [row])]), in_text=lambda a: 0x100000 <= a < 0x200000,
+                           symbolizer=SimpleNamespace(lookup=lambda a: Frame(a, "f", 0, None, None)))  # fmt: skip
+    from threeds_mcp.gdb.catch import _sample_registers  # noqa: PLC2701
+
+    regs = _sample_registers({"pc": 0x100011, "sp": sp, "lr": 0, "r7": sp + 8, "cpsr": 0x20})
+    entry: dict[str, Any] = {}
+    _offline(view, [("1", regs, stack, entry)], "running")
+    assert entry["frames"] == [0x100011, caller]
