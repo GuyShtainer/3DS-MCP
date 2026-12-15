@@ -1,4 +1,4 @@
-"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
+"""The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
 setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
@@ -63,6 +63,10 @@ def _build_parser() -> argparse.ArgumentParser:
                                 "there are several and no --console)")):
         sub.add_parser(name, help=text).add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     sub.add_parser("serve", help="run the MCP server on stdio (logs go to stderr)")
+    stress = sub.add_parser("stress", help="the stress runner (a terminal only; Guy starts it): the ramp S1..S6 and the burst")
+    stress.add_argument("--folder", default="", help="the granted SD folder for the runner's 1 MB files (none: no put or get part)")
+    stress.add_argument("--steps", type=int, default=6, dest="max_steps", help="at most this many ramp steps (1 to 6)")
+    stress.add_argument("--step-s", type=float, default=None, dest="step_s", help="seconds per step (the plan's is 300)")
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
     unknowns.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -246,6 +250,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from threeds_mcp.calibrate import run_calibrate
 
         return run_calibrate(args.results, args.dry_run, sys.stdout, sys.stderr)
+    if args.command == "stress":
+        from threeds_mcp.stress.real import main_stress  # late: the server and the SDK are heavy
+
+        return main_stress(args.folder, max(1, min(args.max_steps, 6)), args.step_s)
     if args.command == "serve":
         from threeds_mcp.server.app import serve  # late: the SDK is heavy and only `serve` needs it
 

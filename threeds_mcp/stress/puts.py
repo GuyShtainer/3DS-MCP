@@ -22,13 +22,7 @@ class PutJournal:
         if not name.startswith(self._prefix) or "/" in name or "*" in name or ".." in name:
             raise ValueError("a runner file name carries the prefix and no folder part or wildcard")
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps({"console": console_id, "folder": folder, "name": name}) + "\n"
-        fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, line.encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        self._append(json.dumps({"console": console_id, "folder": folder, "name": name}))
 
     def pending(self) -> list[tuple[str, str, str]]:
         """Every recorded (console, folder, name) not yet marked done. A torn last line (a kill mid-write) is skipped."""
@@ -51,9 +45,15 @@ class PutJournal:
         return [key for key in todo if key not in done]
 
     def mark_done(self, console_id: str, folder: str, name: str) -> None:
-        fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self._append(json.dumps({"console": console_id, "folder": folder, "name": name, "done": True}))
+
+    def _append(self, text: str) -> None:
+        """Append one line and fsync. A last line a kill tore (no newline) is closed first, so the new line is never glued onto it."""
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.write(fd, (json.dumps({"console": console_id, "folder": folder, "name": name, "done": True}) + "\n").encode("utf-8"))
+            size = os.fstat(fd).st_size
+            torn = size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+            os.write(fd, (("\n" if torn else "") + text + "\n").encode("utf-8"))
             os.fsync(fd)
         finally:
             os.close(fd)

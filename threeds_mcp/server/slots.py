@@ -17,7 +17,7 @@ from threeds_mcp.fence.proof import HookFence
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.dispatch import ConsoleSlot, Dispatcher, NeutralFor
 from threeds_mcp.server.gate import ServerIdentity
-from threeds_mcp.server.facade import DirectNeutral
+from threeds_mcp.server.facade import DirectNeutral, FenceFacade
 from threeds_mcp.server.wiring import build_wiring
 
 
@@ -30,14 +30,15 @@ def build_slots(
     audit: consoles.Audit | None = None,
     configured: Sequence[str] | None = None,
     directory: Path | None = None,
+    fence: FenceFacade | None = None,
 ) -> Dispatcher:
     """One slot per id the audit lets through, plus ``n1``'s when it is the only one or is barred (inert). The shared fence is on the
-    root state folder. ``neutral_factory`` makes each slot's own direct-neutral sender (each is bound to its own host)."""
+    root state folder unless ``fence`` is given (the stress runner's own, MC-3). ``neutral_factory`` makes each slot's own direct-neutral sender (each is bound to its own host)."""
     from threeds_mcp.server.app import assemble_wiring  # noqa: PLC0415 - app imports this module's caller
 
     audit = audit or consoles.audit()
     known = list(configured) if configured is not None else consoles.configured_ids()
-    fence = HookFence(directory or state_dir())
+    fence = fence or HookFence(directory or state_dir())
     ids = list(audit.slots)
     inert_reason: dict[str, str] = {}
     if ONE_CONSOLE_ID not in ids:
