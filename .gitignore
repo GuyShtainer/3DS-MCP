@@ -18,6 +18,8 @@ __pycache__/
 # Machine-local state: console address, lease, lock, run evidence (frames, clips, pulled logs)
 runs/
 state/
+# Saved emulator states (EMU-STATES): NOT the private state/ above; the recipe that makes them is tracked in recipes/testapp/states.toml
+states/
 .lane-saved/
 console.toml
 build-record.json

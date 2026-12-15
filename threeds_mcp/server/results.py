@@ -174,6 +174,7 @@ class Reason(str, Enum):
     SOUND_TAP_ABSENT = "sound_tap_absent"  # REFUSED: the running app has no sound tap (answer status 1, or ABI minor under 4)
     SOUND_RATE_TOO_HIGH = "sound_rate_too_high"  # REFUSED: stereo and full are refused while the debugger is on; use mono
     SOUND_NONE_RECEIVED = "sound_none_received"  # UNKNOWN (latches): no chunk arrived over the link
+    SOUND_STARTED_SILENT = "sound_started_silent"  # FAILED: the capture started, the link then died before any chunk, and the stop was delivered
     SOUND_PARTIAL = "sound_partial"  # FAILED: some chunks arrived, some never did; the clip names the link gaps
     # K15: camera and microphone stimuli.
     DISPLAY_ABSENT = "display_absent"  # REFUSED: no second display is set up for the camera picture

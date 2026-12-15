@@ -93,10 +93,10 @@ def test_n4_an_over_cap_cia_says_over_the_cap_and_a_missing_one_says_cannot_be_r
         return types.SimpleNamespace(steps=[types.SimpleNamespace(step=types.SimpleNamespace(id="s1", do="install"), calls=[call])])
 
     with pytest.raises(RunnerRefused) as over:
-        session.make_pins(plan_of(big), lambda: tmp_path)
+        session.make_pins(plan_of(big), lambda: tmp_path, lambda: tmp_path)
     assert "over the cap" in over.value.text and "cannot be read" not in over.value.text
     with pytest.raises(RunnerRefused) as missing:
-        session.make_pins(plan_of(gone), lambda: tmp_path)
+        session.make_pins(plan_of(gone), lambda: tmp_path, lambda: tmp_path)
     assert "cannot be read" in missing.value.text
 
 

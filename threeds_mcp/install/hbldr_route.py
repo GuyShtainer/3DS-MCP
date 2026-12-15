@@ -119,7 +119,7 @@ class HbldrRoute:
             return failed(exc.reason, exc.text)
         bulk = is_bulk(len(data))
         note = f"{name} put as sdmc:{sd_path}, target set, host started with a catch"
-        return ok(note + (f"; {REARM_NOTE}" if bulk else ""), route="hbldr", sd_path=f"sdmc:{sd_path}", bulk=bulk,
+        return ok(note + (f"; {REARM_NOTE}" if bulk else ""), route="hbldr", sd_path=f"sdmc:{sd_path}", sha256=sha, bulk=bulk,
                   pid=getattr(proc, "pid", None), stdout="in the catch log (n3ds_catch_end)", rearmed=bulk)
 
 

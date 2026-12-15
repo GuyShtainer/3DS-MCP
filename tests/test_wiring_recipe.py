@@ -9,6 +9,7 @@ from threeds_mcp.config import ConsoleConfig, state_dir, write_console_config
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.server import app
 from threeds_mcp.server.gate import ServerIdentity
+from threeds_mcp.server.results import Refused
 from threeds_mcp.server.wiring import build_wiring
 
 pytestmark = pytest.mark.anyio
@@ -40,3 +41,18 @@ def test_the_services_take_their_parts_from_the_wiring(isolated_env):
 def test_the_manifest_registry_names_the_accepted_manifests_digest(isolated_env):
     wiring, _registry, _gate = wire()
     assert wiring.console.manifests.digest("no-such-app") is None
+
+
+def test_the_pinned_profiles_folder_is_the_folder_the_reset_tool_reads(isolated_env):
+    """If the two named different folders, every reset step would be refused "changed since recipe_start" and a correct profile could never run."""
+    from threeds_mcp.config import config_dir, profiles_dir  # noqa: PLC0415
+
+    wiring, registry, gate = wire()
+    services = RecipeServices.from_wiring(wiring, gate, registry)
+    assert services.profiles() == config_dir() / "profiles" == profiles_dir()
+    services.profiles().mkdir(parents=True, exist_ok=True)
+    (services.profiles() / "pp.toml").write_text('app = "demo"\n', encoding="utf-8")  # a file only the pinned folder holds
+    reset = next(spec for spec in wiring.specs if spec.name == "n3ds_reset_to")
+    reset.precheck({"profile": "pp", "app": "demo"})  # type: ignore[misc]  # the wired tool found it there: the same folder
+    with pytest.raises(Refused):
+        reset.precheck({"profile": "pp", "app": "other"})  # type: ignore[misc]

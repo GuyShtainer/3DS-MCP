@@ -27,8 +27,10 @@ and `loader.py` (find the file). The design is `docs/phase4/PLAN.md` section 4.
 | `[build]` | `expect` = `input`, `any` or `none`; `input` names a `build_id` input; `require_proven` |
 | `[inputs.<name>]` | `kind` = `cia`, `build_id` or `text`; `required`; `note` |
 
-`needs` lists the features the recipe uses; this server has `repeat`, any other name is `RECIPE_HIDDEN`. A recipe with
-`[[repeat]]` must say `needs = ["repeat"]`. `console` and `diff` as header keys are `RECIPE_INVALID`.
+`needs` lists the features the recipe uses; this server has `repeat` and `irreversible`, any other name is `RECIPE_HIDDEN`. A recipe with
+`[[repeat]]` must say `needs = ["repeat"]`. A recipe with a step that changes the console for good (`reset`, `threedsx`, and once built
+`plugin`, `mod` and a `kit_save` that writes) must say `needs = ["irreversible"]`; the plan lists the guard windows those steps may open. `console` and `diff` as header keys are `RECIPE_INVALID`.
+`emu_start = "<set>/<name>"` (optional) names the saved emulator state the emulator half of `n3ds_emu_vs_hw` starts from; the console path ignores it.
 
 ## Steps
 
@@ -38,18 +40,22 @@ window of this one step), `console` (checked against the run's pinned console; n
 `skip_if_hidden` (camera only). A step's worst case is at most 1800 s and the run's lease under 120 minutes.
 
 The step kinds and their keys are the table in `docs/phase4/PLAN.md` section 4.6 and the rows of `steps.py`
-(`STEP_TYPES`); the two are held equal by `tests/test_r14_kinds.py`. A kind whose tool is not built (`reset`, `plugin`,
+(`STEP_TYPES`); the two are held equal by `tests/test_r14_kinds.py`. A kind whose tool is not built (`plugin`,
 `mod`, `kit_save`, `mem_*`) is `RECIPE_HIDDEN` naming the tool. `picture` (`n3ds_show_picture`: `file` or `qr_text`, `seconds`) and `sound`
 (`n3ds_play_sound`: `file` or `tone_hz`, `seconds`) are host steps on LOCAL tools (group `all`; checks 5 to 7 are skipped), exactly one of the two sources each,
 `seconds` above 0 and at most 60, `tone_hz` 20 to 20000, `qr_text` 1 to 256 characters; the run needs Guy's `n3ds_sitting_consent(what="stimuli")` yes first. `return_to`, `cheats` and `replay`
 are `RECIPE_INVALID` with their own words, and no step name matches the online pattern (`online`, `multiplayer`,
 `matchmak`, `trade`, `leaderboard`, `netplay`, `friend`).
 
+A `threedsx` step (`file`: a `text` input naming a `.3dsx` in the app's repo; `args`; `stdio`; the route is always `3dslink`) runs the file
+inside the Homebrew loader's host title. After it, `close`, `processes` and `catch_end` cannot prove it ended, so the state stays unknown
+and held reads stay refused for the rest of the run. A screen step after `reset` or `threedsx` needs a new `context` or `launch`.
+
 ## Catch rules (check time, `RECIPE_INVALID`)
 
 - A catch opens at a `catch` step or at a `launch` whose `catch` resolves true (its key, else the header's; false in a
   timed window). It ends at `catch_end` or `close`.
-- `hang`, `break`, `watchpoint`, `var` and `wait_global` need a live catch. `install`, `save_copy` and `kit_save` cannot run under one.
+- `hang`, `break`, `watchpoint`, `var` and `wait_global` need a live catch. `install`, `save_copy`, `kit_save`, `reset` and `threedsx` cannot run under one.
 - A recipe that can open a catch needs `catch_end` or `close` in `[[finally]]`; one with `override` needs
   `override_clear` there. A finally `catch_end` takes no `kill_if_stopped` key.
 - `break`, `watchpoint` with `on = true`, and a main `catch_end` with `kill_if_stopped = true` need the flag

@@ -87,6 +87,23 @@ def test_s2_missing_n_is_a_link_gap_not_an_audio_gap():
     assert clip.samples[RATE * 6 // 10] == 0 and clip.samples[RATE * 8 // 10] == 200
 
 
+def test_s2b_a_missing_n_before_a_bit_4_chunk_is_an_sd_drop_not_a_link_gap():
+    """m3: the card refused chunk 1; chunk 2 carries SDDROP (bit 4) and the lost frames. The Mac books it ``sd``."""
+    a = build(0, [100] * (RATE // 2), tick=0)
+    c = build(2, [200] * (RATE // 4), flags=1 << 4, tick=ticks(750), gap=RATE // 4)
+    clip = _clip([a, c], {1: "lost"})
+    assert not clip.link_gaps and len(clip.sd_drops) == 1
+    assert abs(clip.sd_drops[0]["start_ms"] - 500) <= 1 and abs(clip.sd_drops[0]["end_ms"] - 750) <= 1
+    assert clip.samples[RATE * 6 // 10] == 0 and clip.samples[RATE * 8 // 10] == 200
+
+
+def test_s2b_a_busy_missing_n_before_a_bit_4_chunk_stays_a_link_gap():
+    a = build(0, [100] * (RATE // 2), tick=0)
+    c = build(2, [200] * (RATE // 4), flags=1 << 4, tick=ticks(750))
+    clip = _clip([a, c], {1: "busy"})
+    assert len(clip.link_gaps) == 1 and clip.link_gaps[0]["cause"] == "busy" and not clip.sd_drops
+
+
 def test_s3_bad_payload_crc_is_cause_crc_and_wrong_size_too():
     good = build(0, [1, 2, 3, 4])
     bad = bytearray(good)
@@ -283,3 +300,236 @@ def test_s9_link_trouble_before_the_first_chunk_propagates_after_it_is_a_link_ga
 
     r = asyncio.run(sound.pull_chunks(flaky, card2.get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card2.sleep, clock=card2.clock))
     assert r.ended == "deadline" and r.tail_lost == "link"
+
+
+# ---- M1 and M2 of SOUND-ASBUILT --------------------------------------------------------------------
+def test_s10_two_missing_chunks_in_a_row_do_not_stall_the_pull():
+    """M1: chunks 2 and 3 are gone, 4..9 live: the pull must reach them (it used to poll chunk 2 to the deadline)."""
+    files = {n: build(n, [n + 1] * 8, tick=n) for n in (0, 1, 4, 5, 6, 7, 8)}
+    files[9] = build(9, [], flags=1, tick=9)
+    card = Card(files)
+    r = _pull(card, seconds=18.0)
+    assert sorted(r.chunks) == [0, 1, 4, 5, 6, 7, 8, 9] and r.lost == {2: "lost", 3: "lost"} and r.ended == "end"
+
+
+def test_s10_a_run_of_k_plus_1_missing_chunks_is_still_crossed():
+    gone = range(1, 18)  # K + 1 = 17 numbers missing, the most the keep window can leave
+    files = {0: build(0, [1] * 8), 18: build(18, [], flags=1, tick=18)}
+    r = _pull(Card(files), seconds=40.0)
+    assert sorted(r.chunks) == [0, 18] and sorted(r.lost) == list(gone)
+
+
+def test_s10_a_busy_exists_is_not_a_loss_and_the_same_chunk_is_asked_again():
+    """M2: BUSY on exists(1) while chunk 2 exists must not book chunk 1 lost; chunk 1 is still on the card."""
+    card = Card({0: build(0, [1] * 8), 1: build(1, [2] * 8), 2: build(2, [], flags=1, tick=2)})
+    state = {"busy": 1}
+
+    async def exists(name):
+        if name.endswith("00000001.bin") and state["busy"]:
+            state["busy"] -= 1
+            raise sound.SoundBusy(name)
+        return await card.exists(name)
+
+    r = asyncio.run(sound.pull_chunks(exists, card.get, 1, 2, seconds=3.0, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock))
+    assert sorted(r.chunks) == [0, 1, 2] and not r.lost and r.busy_retries == 1
+
+
+def test_s10_a_busy_probe_ahead_waits_for_a_real_answer_before_booking_the_gap():
+    card = Card({0: build(0, [1] * 8), 2: build(2, [3] * 8), 3: build(3, [], flags=1, tick=3)})
+    state = {"busy": 1}
+
+    async def exists(name):
+        if name.endswith("00000002.bin") and state["busy"] and 1 not in card.files:
+            state["busy"] -= 1
+            raise sound.SoundBusy(name)
+        return await card.exists(name)
+
+    r = asyncio.run(sound.pull_chunks(exists, card.get, 1, 2, seconds=4.0, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock))
+    assert r.lost == {1: "lost"} and sorted(r.chunks) == [0, 2, 3] and r.busy_retries == 1  # 1 is booked only after 2 answered for real
+
+
+def test_s10_the_link_source_raises_busy_for_exists_not_false():
+    from tests.fakes.sound import SESSION, SEQ
+    from threeds_mcp.appprobe.sound_source import LinkSoundSource
+    from threeds_mcp.files.service import FilesFailed
+    from threeds_mcp.server.results import Reason
+
+    class Files:
+        async def exists(self, path, stock_ok=True):
+            raise FilesFailed("busy", Reason.BUSY)
+
+    src = LinkSoundSource(None, Files(), None)  # type: ignore[arg-type]
+    start = type("S", (), {"app": "x", "session": SESSION, "seq": SEQ})()
+    with pytest.raises(sound.SoundBusy):
+        asyncio.run(src.exists(start, "snd-x.bin"))
+
+
+# ---- M3 of SOUND-ASBUILT ---------------------------------------------------------------------------
+def test_s11_an_end_chunk_with_the_exit_flag_books_the_tail_as_exited_not_stopped():
+    a = sound.parse_chunk(build(0, [5] * (4 * RATE), tick=0))
+    end = sound.parse_chunk(build(1, [], flags=1 | 32, tick=ticks(4000)))
+    clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
+    assert clip.exited == [{"start_ms": 4000.0, "end_ms": 20000.0}] and not clip.stopped and not clip.link_gaps
+
+
+def test_s11_a_plain_end_chunk_still_books_the_tail_as_stopped():
+    a = sound.parse_chunk(build(0, [5] * (4 * RATE), tick=0))
+    end = sound.parse_chunk(build(1, [], flags=1, tick=ticks(4000)))
+    clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
+    assert not clip.exited and len(clip.stopped) == 1
+
+
+# ---- n4 of SOUND-ASBUILT: group bit 9 on its own -----------------------------------------------------------------------
+def _group_source(group):
+    from types import SimpleNamespace
+
+    from threeds_mcp.appprobe.sound_source import LinkSoundSource
+
+    calls = []
+
+    class Service:
+        manifests = None
+
+        async def sound_group(self, app, effect):
+            calls.append("group")
+            return group
+
+        async def sound(self, app, effect, seconds, mode="mono"):
+            calls.append("sound")
+            return object(), 1, 2
+
+        def manifest_of(self, app):
+            return SimpleNamespace(name=app)
+
+    session = SimpleNamespace(mark_effect_pending=lambda: None, clear_effect_pending=lambda: None, time_left_s=lambda: 30.0)
+    return LinkSoundSource(Service(), None, None), session, calls  # type: ignore[arg-type]
+
+
+def test_n4_a_counter_block_without_group_bit_9_refuses_before_cmd_13_goes_out():
+    from threeds_mcp.server.results import Reason, Refused
+
+    src, session, calls = _group_source(False)
+    with pytest.raises(Refused) as caught:
+        asyncio.run(src.start(session, "probeapp", 3, "mono"))
+    assert caught.value.reason is Reason.SOUND_TAP_ABSENT and calls == ["group"]
+
+
+def test_n4_a_group_bit_that_cannot_be_read_does_not_block_the_start():
+    src, session, calls = _group_source(None)
+    try:
+        asyncio.run(src.start(session, "probeapp", 3, "mono"))
+    except Exception:  # noqa: BLE001 - the fake answer is not a real one; only the order of the calls is under test
+        pass
+    assert calls == ["group", "sound"]
+
+
+# ---- R2, R3, R8 of SOUND-RECHECK ---------------------------------------------------------------------------------------
+class LiveCard:
+    """The helper's card: chunk n is written at t = 2n s, and only the newest K numbers stay (it deletes n - K). ``outage`` is a
+    (from, to) time range in which every call raises a link error; ``stat_cost`` is the seconds one stat takes."""
+
+    K = 16
+
+    def __init__(self, total, outage=None, stat_cost=0.0):
+        self.total, self.outage, self.stat_cost, self.t, self.stats, self.stat_times = total, outage, stat_cost, 0.0, 0, []
+
+    def newest(self):
+        return min(self.total, int(self.t // 2))
+
+    def present(self, n):
+        return 0 <= n <= self.newest() and n > self.newest() - self.K
+
+    def _link(self):
+        if self.outage and self.outage[0] <= self.t < self.outage[1]:
+            raise sound.SoundLinkError("down")
+
+    async def exists(self, name):
+        self._link()
+        self.stats += 1
+        self.stat_times.append(self.t)
+        self.t += self.stat_cost
+        return self.present(int(name[-12:-4], 16))
+
+    async def get(self, name):
+        self._link()
+        n = int(name[-12:-4], 16)
+        if not self.present(n):
+            raise FileNotFoundError(name)
+        return build(n, [], flags=1, tick=n) if n == self.total else build(n, [n % 100 + 1] * 8, tick=n)
+
+    async def sleep(self, s):
+        self.t += s
+
+    def clock(self):
+        return self.t
+
+    async def counter_newest(self):  # snd_seq_next - 1
+        return self.newest()
+
+
+def _live_pull(card, seconds, *, with_counter=False):
+    extra = {"newest": card.counter_newest} if with_counter else {}
+    return asyncio.run(sound.pull_chunks(card.exists, card.get, 1, 2, seconds=seconds, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock, **extra))
+
+
+@pytest.mark.parametrize("with_counter", [False, True])
+def test_r2_an_80_s_outage_in_a_300_s_capture_pulls_every_chunk_still_on_the_card(with_counter):
+    card = LiveCard(150, outage=(40.0, 120.0))
+    r = _live_pull(card, 300.0, with_counter=with_counter)
+    # at t = 120 the card holds 45..60 and the pull continues with 61.. as they are written: all of 45..150 must come
+    assert set(range(45, 151)) <= set(r.chunks) and r.ended == "end" and 0 in r.chunks
+    assert all(n in r.lost for n in range(20, 45)) or set(range(20, 45)) <= set(r.lost) | set(r.chunks)
+
+
+@pytest.mark.parametrize("with_counter", [False, True])
+@pytest.mark.parametrize("missing", [18, 17 + 10 + 16])
+def test_r2_k_plus_2_and_2k_plus_10_missing_numbers_are_crossed(missing, with_counter):
+    """The live window is the newest K numbers: nxt = 1 and the lowest live is 1 + missing (K + 2 = 18; 2K + 10 = 42 + 1)."""
+    card = LiveCard(1 + missing + LiveCard.K - 1)
+    card.t = 2.0 * card.total  # all written; the card keeps the last K
+    first = build(0, [1] * 8, tick=0)
+    base_get = card.get
+
+    async def get(name):
+        return first if int(name[-12:-4], 16) == 0 else await base_get(name)
+
+    async def exists(name):
+        return int(name[-12:-4], 16) == 0 or await LiveCard.exists(card, name)
+
+    extra = {"newest": card.counter_newest} if with_counter else {}
+    r = asyncio.run(sound.pull_chunks(exists, get, 1, 2, seconds=2.0 * card.total, chunk_seconds=2.0, sleep=card.sleep, clock=card.clock, **extra))
+    assert 0 in r.chunks and card.total in r.chunks and min(n for n in r.chunks if n) == card.total - LiveCard.K + 1
+    assert sorted(r.lost) == list(range(1, card.total - LiveCard.K + 1))
+
+
+def test_r2_a_gap_free_run_costs_a_few_stats_per_chunk():
+    card = LiveCard(30)
+    r = _live_pull(card, 60.0)
+    assert r.ended == "end" and sorted(r.chunks) == list(range(31)) and not r.lost
+    assert card.stats / 31 <= 10  # the old scan: 70 per chunk; one stat per miss: about 8
+
+
+def test_r2_the_scan_stops_at_the_deadline():
+    card = LiveCard(400, stat_cost=1.0)  # one stat takes 1 s; deadline = 3 + 2 + 10 = 15 s
+    card.present = lambda n: n == 0  # chunk 0 only: after it every poll is a miss and a scan
+    r = _live_pull(card, 3.0)
+    assert r.ended == "deadline" and sum(t >= 15.0 for t in card.stat_times) <= 1  # only the poll's own last look; no scan runs on
+
+
+def test_r8_a_busy_at_the_deadline_books_the_tail_as_busy():
+    class BusyAfterFirst(Card):
+        async def exists(self, name):
+            if int(name[-12:-4], 16) >= 1:
+                raise sound.SoundBusy(name)
+            return await super().exists(name)
+
+    card = BusyAfterFirst({0: build(0, [1] * 8)})
+    r = _pull(card)
+    assert sorted(r.chunks) == [0] and r.ended == "deadline" and r.tail_lost == "busy"
+
+
+def test_r3_silence_before_an_exit_chunks_tick_is_a_stop_not_nothing():
+    a = sound.parse_chunk(build(0, [5] * (4 * RATE), tick=0))
+    end = sound.parse_chunk(build(1, [], flags=1 | 32, tick=ticks(10000)))
+    clip = sound.stitch({0: a, 1: end}, {}, rate=RATE, channels=1, seconds=20, start_tick=0)
+    assert clip.stopped == [{"start_ms": 4000.0, "end_ms": 10000.0}] and clip.exited == [{"start_ms": 10000.0, "end_ms": 20000.0}]

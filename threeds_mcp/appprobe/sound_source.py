@@ -67,11 +67,17 @@ class LinkSoundSource:
     async def start(self, session: GateSession, app: str, seconds: int, mode: str):  # noqa: ANN201 - SoundStart (audio.py imports this module's peer, not it)
         from threeds_mcp.screens.audio import SoundStart  # noqa: PLC0415
 
+        if await self.service.sound_group(app, effect_of(session)) is False:  # n4: group bit 9 on its own; the ABI minor and the answer's status 1 are two other gates
+            raise Refused(Reason.SOUND_TAP_ABSENT, "the app's counters carry no sound group (group bit 9 clear): it has no sound tap; nothing was sent for sound")
         started, probe_session, seq = await self.service.sound(app, effect_of(session), seconds, mode)
         return SoundStart(started, probe_session, seq, mailbox_name(self.service.manifest_of(app)))
 
     async def stop(self, session: GateSession, app: str) -> None:
         await self.service.sound(app, effect_of(session), 0)
+
+    async def snd_counters(self, session: GateSession, app: str) -> tuple[int | None, int | None] | None:
+        """(``snd_chunks_dropped`` 0x550, ``snd_seq_next`` 0x55C) from one counters read; None when unreadable."""
+        return await self.service.sound_counters(app, effect_of(session))
 
     @staticmethod
     def _path(start, name: str) -> str:  # noqa: ANN001
@@ -86,7 +92,7 @@ class LinkSoundSource:
             raise
         except FilesFailed as exc:
             if exc.reason is Reason.BUSY:
-                return False  # another connection's transfer: the next poll asks again
+                raise SoundBusy(exc.text) from exc  # another connection's transfer: unknown, not absent (the pull asks again)
             raise SoundLinkError(exc.text) from exc
 
     async def get(self, start, name: str) -> bytes:  # noqa: ANN001

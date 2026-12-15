@@ -353,3 +353,19 @@ def test_finally_check_plans_again_against_the_manifest_as_it_is_now(tmp_path):
     ("unreadable", Reason.RECIPE_INVALID)])  # fmt: skip
 def test_every_recipe_error_code_has_its_reason(code, reason):
     assert session.reason_for(RecipeError(code, "x")) is reason
+
+
+def test_start_recipe_pins_the_reset_profile_from_the_services_profiles_folder(tmp_path):
+    from tests.test_recipe_a3_r import NEEDS, RESET  # noqa: PLC0415
+
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "p1.toml").write_text('app = "testapp"\n', encoding="utf-8")
+    rig = Rig(tmp_path, NEEDS + RESET)
+    rig.services.profiles = lambda: profiles
+    runner = rig.start()
+    assert runner.pins is not None and list(runner.pins.step_paths.values()) == [(str(profiles / "p1.toml"),)]
+    other = Rig(tmp_path / "o", NEEDS + RESET)
+    other.services.profiles = lambda: tmp_path  # the wrong folder: nothing to pin, the start is refused with its own words
+    with pytest.raises(RunnerRefused, match="cannot be read to pin it"):
+        other.start()

@@ -179,18 +179,71 @@ static void t1_overrun(void)
 	mcpprobe_snd_adv_out o;
 	mcpprobe_snd_adv_init(&a, 1600, HZ);
 	mcpprobe_snd_adv_base(&a, 0, 0);
-	/* 100 ms is 3,272 frames: the writer lapped a 1,600-frame ring twice. The reader keeps the newest 1,280 and counts the rest lost. */
+	/* 100 ms is 3,272 frames: the writer lapped a 1,600-frame ring twice. Only the 320 frames the offset itself moved are known to be
+	   new (m1: a stop or sleep inside the starved time leaves older ring content in the rest), minus the 160 held back; the rest is lost. */
 	mcpprobe_snd_advance(&a, 320, TK(100), 0, &o);
 	CHECK_EQ(o.flags & MCPPROBE_SNDF_OVERRUN, MCPPROBE_SNDF_OVERRUN);
-	CHECK_EQ(o.lost, 2080);
-	CHECK_EQ(o.count1 + o.count2, 1280);
-	CHECK_EQ(o.first_abs, 2080);
+	CHECK_EQ(o.lost, 3200);
+	CHECK_EQ(o.count1 + o.count2, 160);
+	CHECK_EQ(o.first_abs, 3200);
+	CHECK_EQ(o.w_abs, 3520);
 	/* the same jump while the app is suspended is no overrun (the tick estimate says nothing) */
 	mcpprobe_snd_adv_base(&a, 0, 0);
 	mcpprobe_snd_advance(&a, 320, TK(100), 1, &o);
 	CHECK_EQ(o.lost, 0);
 	CHECK_EQ(o.flags & MCPPROBE_SNDF_OVERRUN, 0);
 	CHECK_EQ(o.count1 + o.count2, 160);
+}
+
+/* m1: the drain starves past a whole ring across an ndsp stop; the ring holds stale audio from before the stop, and none of it may be emitted */
+static void t1_lap_across_a_stop(void)
+{
+	sim m;
+	mcpprobe_snd_hdr h;
+	int i, k;
+	uint32_t after = 0;
+	int flagged = 0;
+	sim_init(&m);
+	m.s.req_gen = 2; /* a 3 s mono request, as the probe thread would submit it */
+	m.s.req_session = S1;
+	m.s.req_seq = 1;
+	m.s.req_seconds = 3;
+	m.s.req_mode = MCPPROBE_SND_MONO;
+	m.s.req_start_tick = m.tick;
+	sim_wake(&m, 0, 0);  /* takes the request */
+	sim_wake(&m, 0, 0);  /* the baseline */
+	for (i = 0; i < 20; i++) {
+		sim_wake(&m, 640, 0); /* loud audio fills the ring with 1 kHz at 8000 */
+	}
+	/* the writer stops for most of 400 ms (the ring keeps the old audio), then writes 320 new frames of 0; the drain slept through it */
+	m.tick += TK(520); /* 17,000 frames: a whole ring (16,000 kept) and more */
+	for (i = 0; i < 320; i++) {
+		m.ring[2u * m.off] = 0;
+		m.ring[2u * m.off + 1u] = 0;
+		m.off = (m.off + 1u) % RING;
+	}
+	sim_wake(&m, 0, 0);
+	for (i = 0; i < 20; i++) {
+		sim_wake(&m, 0, 0);
+	}
+	mcpprobe_snd_end(&m.s, m.tick);
+	sim_harvest(&m);
+	/* every sample of every chunk written after the starve must be the new silence, never the old 1 kHz tone (|v| > 1000 after the filter) */
+	for (k = 0; k < m.nch; k++) {
+		if (ch_hdr(&m, k, &h) == 0 && (h.flags & MCPPROBE_SNDF_OVERRUN) != 0u) {
+			flagged++;
+			const int16_t *pcm = (const int16_t *)(m.ch[k].d + MCPPROBE_SND_HDR_BYTES);
+			uint32_t j;
+			for (j = 0; j < h.frames; j++) {
+				if (pcm[j] > 1000 || pcm[j] < -1000) {
+					after++;
+				}
+			}
+		}
+	}
+	CHECK(flagged >= 1);
+	CHECK(after == 0u);
+	sim_free(&m);
 }
 
 /* offset still for `still_ms` with APT active (or suspended at wake number susp_at, 0 = never), then it moves */
@@ -212,8 +265,19 @@ static uint32_t still_then_move(uint32_t still_ms, int susp_at)
 
 static void t1_stopped_and_suspended(void)
 {
-	CHECK_EQ(still_then_move(200, 0), 0);                       /* 200 ms of silence is not a stop */
+	CHECK_EQ(still_then_move(0, 0), 0);                         /* no still wake at all: not a stop */
+	CHECK_EQ(still_then_move(60, 0), MCPPROBE_SNDF_STOPPED);    /* m2: 40 ms or more of still offset (a scene load) is kept: bit 2 */
+	CHECK_EQ(still_then_move(200, 0), MCPPROBE_SNDF_STOPPED);
 	CHECK_EQ(still_then_move(300, 0), MCPPROBE_SNDF_STOPPED);   /* 250 ms or more with APT active: bit 2 */
+	{ /* one late wake over moving audio (the drain was busy 60 ms, the offset never stood still at a wake) is not a stop */
+		mcpprobe_snd_adv a;
+		mcpprobe_snd_adv_out o;
+		mcpprobe_snd_adv_init(&a, 16320, HZ);
+		mcpprobe_snd_adv_base(&a, 0, 0);
+		mcpprobe_snd_advance(&a, 640, TK(20), 0, &o);
+		mcpprobe_snd_advance(&a, 1280, TK(80), 0, &o);
+		CHECK_EQ(o.flags & MCPPROBE_SNDF_STOPPED, 0);
+	}
 	CHECK_EQ(still_then_move(300, 5), MCPPROBE_SNDF_SUSPEND);   /* suspended at any wake: bit 3 */
 	CHECK_EQ(still_then_move(60, 2), MCPPROBE_SNDF_SUSPEND);    /* and even a short suspend */
 }
@@ -682,6 +746,53 @@ static void t7_drop2(void)
 	rig_free(&r);
 }
 
+/* ---- m3: the card refuses a chunk: its number is missing, and the chunk after it says bit 4 with the lost frames (not a link loss) ---- */
+static void t7b_card_refuses_a_chunk(void)
+{
+	rig r;
+	uint8_t pl[MCPPROBE_SND_ANSWER_BYTES];
+	uint32_t off = 0, k;
+	int w, found = 0;
+	mcpprobe_snd_hdr h;
+	char nm[64];
+	ready(&r, RING, 0);
+	CHECK_EQ(ask_snd(&r, 5, 0x00020014u, pl), 0); /* 20 s full rate */
+	rig_snd_run(&r, &off, 1, 0, 0);
+	for (w = 0; w < 80 && MP_LD(&r.core.snd.c_written) < 1u; w++) {
+		rig_snd_run(&r, &off, 1, 640, 1);
+	}
+	CHECK(MP_LD(&r.core.snd.c_written) >= 1u);
+	r.f.fail_op = OP_OPEN_W; /* the next chunk the probe thread opens fails */
+	r.f.fail_nth = 1;
+	r.f.op_count[OP_OPEN_W] = 0;
+	for (w = 0; w < 120; w++) {
+		rig_snd_run(&r, &off, 1, 640, 1);
+	}
+	rig_tick(&r);
+	rig_tick(&r);
+	CHECK(MP_LD(&r.core.snd.c_dropped) >= 1u);
+	for (k = 0; k < 8u; k++) {
+		ffile *f;
+		(void)mcpprobe_snd_name_format(nm, sizeof nm, S1, 5u, k, 0);
+		f = fake_find(&r.f, nm);
+		if (f == NULL) {
+			/* the missing number: the very next present one carries bit 4 and a gap */
+			ffile *g;
+			(void)mcpprobe_snd_name_format(nm, sizeof nm, S1, 5u, k + 1u, 0);
+			g = fake_find(&r.f, nm);
+			CHECK(g != NULL);
+			if (g != NULL && mcpprobe_snd_hdr_check(g->data, g->len, &h) == 0) {
+				CHECK(h.flags & MCPPROBE_SNDF_SDDROP);
+				CHECK(h.gap_frames_before > 0u);
+			}
+			found++;
+			break;
+		}
+	}
+	CHECK_EQ(found, 1);
+	rig_free(&r);
+}
+
 /* ---- T8: a 1.3 reader on a 1.4 counter block ---- */
 static void t8_old_counters(void)
 {
@@ -732,6 +843,7 @@ void run_snd(void)
 {
 	RUN(t1_advance);
 	RUN(t1_overrun);
+	RUN(t1_lap_across_a_stop);
 	RUN(t1_stopped_and_suspended);
 	RUN(t1_drain);
 	RUN(t3_fir);
@@ -739,5 +851,6 @@ void run_snd(void)
 	RUN(t5_cmd13);
 	RUN(t6_keep_window);
 	RUN(t7_drop2);
+	RUN(t7b_card_refuses_a_chunk);
 	RUN(t8_old_counters);
 }

@@ -52,7 +52,7 @@ def unguarded_lines(makefile: str) -> list[str]:
 def kit_names_elsewhere(tree: Path, own: tuple[Path, ...]) -> list[str]:
     """(3) a build file other than the app Makefiles that names a ``KIT`` file."""
     hits: list[str] = []
-    skip = {".git", ".lane-saved", ".claude", "docs", "node_modules", ".venv", "build"}
+    skip = {".git", ".lane-saved", ".claude", "docs", "node_modules", ".venv", "build", "states"}
     for path in tree.rglob("*"):
         if any(part in skip for part in path.relative_to(tree).parts) or not path.is_file():
             continue

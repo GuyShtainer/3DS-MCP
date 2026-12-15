@@ -292,12 +292,12 @@ def build_probe_tools(
         return ok(f"{app} records {data['frames']} frames", **data)
 
     async def n3ds_probe_record_get(session: GateSession, app: str, file: str) -> ToolResult:
-        """Copy a recording the app wrote (the file n3ds_probe_record returned: rec-<session>-<seq>.bin in the app's probe folder, of
-        this server session) to probe/ in the run folder, check it (magic MCPT, size, CRC-32), and only then delete it from the SD
+        """Copy a recording the app wrote (the file n3ds_probe_record returned: rec-<session>-<seq>.bin in the app's probe folder; a recording asked for in an older server session
+        works too while the ask log still has it open) to probe/ in the run folder, check it (magic MCPT, size, CRC-32), and only then delete it from the SD
         card. A recording that is missing (the app is not done), too big or bad is FAILED and stays on the card. The reply carries
         file (the copy), frames, bytes and deleted: false when the delete did not happen (it is a note in the transcript; the copy is
-        safe and a second call tries the delete again). Only a rec- name of this session is read; any other name is refused before
-        a packet."""
+        safe and a second call tries the delete again). Only a rec- name of this session, or of an older one in the ask log (asked, not yet fetched), is read; any other name is refused
+        before a packet (the fix: ask again with n3ds_probe_record)."""
         pre_record_get({"app": app, "file": file})
         try:
             data = await service.record_get(app, effect_of(session), file)
