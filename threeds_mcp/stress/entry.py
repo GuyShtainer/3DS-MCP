@@ -105,8 +105,11 @@ async def put_files(server: Server, journal: PutJournal, folder: str, gid: str, 
         path.write_bytes(bytes(range(256)) * (FILE_BYTES // 256))
         local.append(path)
         journal.record(cid, folder, name)  # raises before the put when the record could not be made
-        if _result_ok(await server.call(cid, "n3ds_put", {"local": str(path), "path": f"{folder}/{name}"})):
+        result = await server.call(cid, "n3ds_put", {"local": str(path), "path": f"{folder}/{name}"})
+        if _result_ok(result):
             remote[cid] = f"{folder}/{name}"
+        elif result.cls is ResultClass.REFUSED:
+            journal.mark_done(cid, folder, name)  # a REFUSED put sent nothing: the name is not on the card, so it must not block the next start
     return remote, local
 
 
@@ -150,6 +153,7 @@ async def stop_cleanup(server: Server, env: StressEnv, journal: PutJournal, star
             path.unlink(missing_ok=True)
         if left:
             raise RuntimeError(f"{len(left)} recorded file(s) could not be deleted: {', '.join(left)}")
+        journal.compact()  # a clean run leaves an empty journal (n3-2)
 
     with anyio.CancelScope(shield=True):
         done = await anyio.to_thread.run_sync(lambda: run_cleanup({"streams": streams, "neutral": neutral, "files": files,
@@ -171,7 +175,7 @@ async def run_stress_async(server: Server, state: Path, options: StressOptions, 
     code = EXIT_OK
     try:
         if not await wait_bound(server, out, options.bind_wait_s):
-            return EXIT_REFUSED  # nothing was sent yet; the finally below still runs the (empty) cleanup
+            return EXIT_REFUSED  # nothing was put yet; the finally below still sends neutral to every console and ends no stream (harmless)
         left = await startup_cleanup(server, journal)
         if left:
             print(f"a killed run's file could not be deleted: {', '.join(left)}; fix it by hand, then start again", file=out)
@@ -192,6 +196,36 @@ async def run_stress_async(server: Server, state: Path, options: StressOptions, 
         for step, why in failures.items():
             print(f"cleanup step {step} failed: {why}", file=out)
     return EXIT_STOPPED if failures else code
+
+
+def forget_journal(state: Path, *, stdin_fd: int | None = None, stdout_fd: int | None = None, isatty: Callable[[int], bool] = os.isatty,
+                   ask: Callable[[str], str] = input, out: TextIO = sys.stdout, also_busy: Callable[[], str | None] = lambda: None) -> int:
+    """``stress --forget-journal`` (m3-5): the way out when a journalled name can no longer be deleted by the stock route. Needs a TTY and the
+    heavy lock (no run is going), lists every pending name, and empties the journal only when Guy types ``forget``. The card files stay; Guy
+    removes them by hand. Returns the exit code (0 forgotten or nothing to forget, 2 refused)."""
+    try:
+        require_tty(stdin_fd, stdout_fd, isatty=isatty)
+    except NoTty as exc:
+        print(f"3ds-mcp stress: {exc}", file=out)
+        return EXIT_REFUSED
+    try:
+        with heavy_lock(state, "stress-forget", also_busy=also_busy):
+            journal = PutJournal(state / STRESS_FOLDER / PUTS_NAME, PREFIX_ROOT)
+            pending = journal.pending()
+            if not pending:
+                print("the put journal has nothing pending", file=out)
+                return EXIT_OK
+            for console_id, folder, name in pending:
+                print(f"  {console_id}: {folder}/{name}", file=out)
+            if ask("these files are NOT deleted by this; remove them by hand. Type forget to empty the journal: ").strip() != "forget":
+                print("the journal is unchanged", file=out)
+                return EXIT_REFUSED
+            os.truncate(state / STRESS_FOLDER / PUTS_NAME, 0)
+            print(f"forgot {len(pending)} name(s)", file=out)
+            return EXIT_OK
+    except Refused as exc:
+        print(f"3ds-mcp stress: REFUSED {exc.reason.value}: {exc.text}", file=out)
+        return EXIT_REFUSED
 
 
 def run_stress(*, state: Path, options: StressOptions, build_server: Callable[[RunnerFence], Awaitable[Server]],

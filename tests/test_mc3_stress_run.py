@@ -158,7 +158,7 @@ def test_the_summary_line_shape(tmp_path):
     assert set(line) >= {"step", "consoles", "ran_s", "stopped_by", "results", "per_console", "load_max", "server_rss_max_mb", "at"}
     assert line["step"] == "S1" and line["consoles"] == ["n1"] and line["stopped_by"] is None
     per = line["per_console"]["n1"]
-    assert set(per) == {"calls", "status_p50_ms", "status_p95_ms", "shots_ok", "gets_ok", "get_bytes"}
+    assert set(per) == {"calls", "status_p50_ms", "status_p95_ms", "shots_ok", "shot_p50_ms", "shot_p95_ms", "link_gap_max_s", "gets_ok", "get_bytes"}
     assert per["calls"]["n3ds_status"]["OK"] > 3 and per["shots_ok"] >= 2 and per["status_p50_ms"] is not None
     assert line["results"]["OK"] >= per["calls"]["n3ds_status"]["OK"]
     assert summary(tmp_path)[-1]["step"] == "end"
@@ -264,7 +264,7 @@ def test_the_fence_lets_concurrent_armed_calls_through():
     verdicts: list[bool] = []
 
     async def one(tool):
-        f.arm(tool, {})
+        f.arm(tool, {"route": "link"})
         verdicts.append((await f.consume(tool)).allowed)
 
     async def main():

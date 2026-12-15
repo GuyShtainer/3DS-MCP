@@ -47,6 +47,17 @@ class PutJournal:
     def mark_done(self, console_id: str, folder: str, name: str) -> None:
         self._append(json.dumps({"console": console_id, "folder": folder, "name": name, "done": True}))
 
+    def compact(self) -> bool:
+        """After a clean run (nothing pending): empty the journal so it does not grow for ever (n3-2). Returns True when it was emptied; a
+        journal that still has a name pending is left alone."""
+        if self.pending():
+            return False
+        try:
+            os.truncate(self._path, 0)
+        except FileNotFoundError:
+            return False
+        return True
+
     def _append(self, text: str) -> None:
         """Append one line and fsync. A last line a kill tore (no newline) is closed first, so the new line is never glued onto it."""
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)

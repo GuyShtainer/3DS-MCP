@@ -12,7 +12,7 @@ from threeds_mcp import consoles
 from threeds_mcp.config import ONE_CONSOLE_ID, using_console
 from threeds_mcp.server.asyncguard import AsyncGuard
 from threeds_mcp.server.results import ToolResult
-from threeds_mcp.stress.entry import Server, StressOptions, default_sample, quit_flag, run_stress
+from threeds_mcp.stress.entry import Server, StressOptions, default_sample, forget_journal, quit_flag, run_stress
 from threeds_mcp.stress.fence import RunnerFence
 from threeds_mcp.stress.runner import Schedule
 
@@ -69,6 +69,14 @@ async def build_real_server(fence: RunnerFence) -> Server:
                 closer()
 
     return Server(call=call, guard_hello=hello, guard_bound=bound, console_ids=list(dispatcher.slots), close=close)
+
+
+def main_forget_journal() -> int:
+    """``stress --forget-journal``: the TTY-confirmed way to empty the put journal (cli.py passes the flag here)."""
+    from threeds_mcp.config import state_dir  # noqa: PLC0415
+    from threeds_mcp.recipes.emu_tool import process_busy  # noqa: PLC0415
+
+    return forget_journal(state_dir(), also_busy=process_busy)
 
 
 def main_stress(folder: str, max_steps: int, step_s: float | None) -> int:

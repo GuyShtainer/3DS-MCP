@@ -21,6 +21,7 @@ WATCHDOG_LATE_S = 5.0
 LINK_DOWN_MAX_S = 30.0
 FREE_DISK_MIN_GB = 10.0
 GUARD_REASONS = ("LEASE_NONE", "GUARD_NOT_BOUND")
+LATCH_REASON = "LATCH_SET"  # a console refuses everything until a human clears its latch: the step would run short a console unseen (M3-3)
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,8 @@ class StopRules:
         hit = next((reason for reason in GUARD_REASONS if reason in r.result_reasons), None)
         if hit:
             return f"{hit}: the guard's binding or lease is gone"
+        if LATCH_REASON in r.result_reasons:
+            return "a console latched (LATCH_SET): a human clears it"
         if r.check_late_s > WATCHDOG_LATE_S:
             return f"the watchdog: a check ran {r.check_late_s:.1f} s late"
         if r.pressure >= CRITICAL or r.pressure > self._start_pressure:

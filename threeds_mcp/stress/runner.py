@@ -38,6 +38,7 @@ class Schedule:
     check_s: float = 2.0
     burst_s: float = 120.0
     burst_factor: float = 2.0
+    drain_s: float = 30.0  # after the step's time is up, how long the calls already in flight may take to finish (M3-3)
 
     def burst(self) -> Schedule:
         """The burst step: shots at ``burst_factor`` times the rate on every console, for ``burst_s``, no stream."""
@@ -65,6 +66,8 @@ class StressEnv:
 class ConsoleStats:
     calls: dict[str, dict[str, int]] = field(default_factory=dict)  # tool -> class -> count
     status_ms: list[float] = field(default_factory=list)
+    shot_ms: list[float] = field(default_factory=list)
+    link_gap_max_s: float = 0.0  # the longest time without a good STATUS (the runner's own link watch, M3-1)
     shots_ok: int = 0
     gets_ok: int = 0
     get_bytes: int = 0
@@ -104,6 +107,7 @@ class StepRunner:
         self._reasons: list[str] = []
         self._unknown = False
         self._fired: str | None = None
+        self._last_status_ok: dict[str, float] = {}  # console id -> the clock time of its last OK STATUS
         self._load_max = 0.0
         self._rss_max = 0.0
 
@@ -116,6 +120,10 @@ class StepRunner:
         stats.count(tool, result)
         if tool == "n3ds_status":
             stats.status_ms.append(took_ms)
+            if result.cls is ResultClass.OK:
+                self._last_status_ok[console_id] = self._env.clock()
+        elif tool == "n3ds_screenshot" and result.cls is ResultClass.OK:
+            stats.shot_ms.append(took_ms)
         if result.cls is ResultClass.UNKNOWN:
             self._unknown = True  # sticky: the latch needs a human, so the rest of the step must not go on
         if result.reason is not None:
@@ -123,10 +131,11 @@ class StepRunner:
         return result
 
     # ---- the monitor -----------------------------------------------------------------------------------------------------------
-    async def _monitor(self, scope: anyio.CancelScope, end_s: float) -> None:
+    async def _monitor(self, scope: anyio.CancelScope) -> None:
+        """Checks the stop rules every ``check_s`` until a rule fires or ``run`` cancels it (the drivers have ended)."""
         env = self._env
         due = env.clock() + self._sched.check_s
-        while env.clock() < end_s and not scope.cancel_called:
+        while not scope.cancel_called:
             await anyio.sleep(max(0.0, due - env.clock()))
             now = env.clock()
             late = max(0.0, now - due)
@@ -149,8 +158,19 @@ class StepRunner:
         self._load_max = max(self._load_max, base.load1)
         self._rss_max = max(self._rss_max, base.server_rss_mb)
         readings = replace(base, now_s=now, check_late_s=late, unknown_seen=self._unknown or base.unknown_seen,
-                           result_reasons=reasons, link_down_s=dict(env.link_down()), quit_pressed=env.quit_pressed() or base.quit_pressed)
+                           result_reasons=reasons, link_down_s=self._link_down(now), quit_pressed=env.quit_pressed() or base.quit_pressed)
         return self._rules.check(readings)
+
+    def _link_down(self, now: float) -> dict[str, float]:
+        """Per console, the seconds without a good STATUS (the runner's own watch, from the step start) or the server's own reading, the longer."""
+        down = {cid: max(0.0, now - seen) for cid, seen in self._last_status_ok.items()}
+        for cid, secs in self._env.link_down().items():
+            down[cid] = max(down.get(cid, 0.0), secs)
+        for cid, secs in down.items():
+            stats = self._stats.get(cid)
+            if stats is not None:
+                stats.link_gap_max_s = max(stats.link_gap_max_s, secs)
+        return down
 
     # ---- one console's mix -----------------------------------------------------------------------------------------------------
     async def _drive(self, console_id: str, index: int, count: int, start_s: float, end_s: float, stream: bool) -> None:
@@ -174,10 +194,10 @@ class StepRunner:
             if stream and sched.stream_last_s > 0 and now >= stream_at and console_id not in self._streams:
                 self._streams.add(console_id)  # before the call: a cleanup must end a stream whose start was cut off
                 await self._do(console_id, "n3ds_stream_start", {})
-            await anyio.sleep(max(0.0, now + sched.status_s - env.clock()))
+            await anyio.sleep(max(0.0, min(now + sched.status_s, end_s) - env.clock()))  # never past the step's end: no new call starts after it
 
     async def _shot(self, console_id: str, fmt: str) -> None:
-        result = await self._do(console_id, "n3ds_screenshot", {"which": "both", "format": fmt})
+        result = await self._do(console_id, "n3ds_screenshot", {"which": "both", "format": fmt, "route": "link"})  # never the stock route: it plays the menu macro, which is input (M3-2)
         if result.cls is ResultClass.OK:
             self._stats[console_id].shots_ok += 1
 
@@ -197,16 +217,30 @@ class StepRunner:
         self._reasons, self._unknown, self._fired = [], False, None
         start = env.clock()
         end = start + sched.step_s
+        self._last_status_ok = {cid: start for cid in console_ids}
+        drain_cut = False
         streamers = set(console_ids[:2])  # one stream on N1, from step 2 a second on N2 (never more than two Mac-wide)
-        with anyio.CancelScope() as scope:
+        with anyio.CancelScope() as scope:  # cancelled only by a fired stop rule (a cancel can latch a console) or, last, by the end of the drain
             async with anyio.create_task_group() as tasks:
-                tasks.start_soon(self._monitor, scope, end)
-                for index, cid in enumerate(console_ids):
-                    tasks.start_soon(self._drive, cid, index, len(console_ids), start, end, cid in streamers)
-                await anyio.sleep(max(0.0, end - env.clock()))
-                scope.cancel()
+                tasks.start_soon(self._monitor, scope)
+                # The drivers stop scheduling at ``end`` by themselves; the calls already in flight get ``drain_s`` to finish (M3-3).
+                with anyio.move_on_after(max(0.0, end - env.clock()) + sched.drain_s) as drain:
+                    async with anyio.create_task_group() as drivers:
+                        for index, cid in enumerate(console_ids):
+                            drivers.start_soon(self._drive, cid, index, len(console_ids), start, end, cid in streamers)
+                drain_cut = drain.cancelled_caught
+                scope.cancel()  # only the monitor is left
         ran = env.clock() - start
+        if self._fired is None:
+            self._fired = await self._end_reason(drain_cut)
         return StepResult(name, tuple(console_ids), ran, self._fired, self._summary(name, console_ids, ran))
+
+    async def _end_reason(self, drain_cut: bool) -> str | None:
+        """After the drivers ended on their own: a call cut off at the drain bound, or a result since the last check (an UNKNOWN, a latch)
+        that no check saw, is a stop reason, so the ramp never books the step as passed and goes on (M3-3)."""
+        if drain_cut:
+            return f"calls were still running {self._sched.drain_s:.0f} s after the step's end; they were cancelled and a console may be latched"
+        return await self._check(self._env.clock(), 0.0)
 
     def _summary(self, name: str, console_ids: Sequence[str], ran_s: float) -> dict[str, Any]:
         per: dict[str, Any] = {}
@@ -214,6 +248,8 @@ class StepRunner:
             stats = self._stats[cid]
             per[cid] = {"calls": stats.calls, "status_p50_ms": _round(percentile(stats.status_ms, 0.50)),
                         "status_p95_ms": _round(percentile(stats.status_ms, 0.95)), "shots_ok": stats.shots_ok,
+                        "shot_p50_ms": _round(percentile(stats.shot_ms, 0.50)), "shot_p95_ms": _round(percentile(stats.shot_ms, 0.95)),
+                        "link_gap_max_s": round(stats.link_gap_max_s, 1),
                         "gets_ok": stats.gets_ok, "get_bytes": stats.get_bytes}  # fmt: skip
         totals: dict[str, int] = {}
         for stats in self._stats.values():
