@@ -240,3 +240,59 @@ def test_n3ds_group_is_in_the_all_group_only():
     from threeds_mcp.server.groups import Group, TOOL_GROUP
 
     assert TOOL_GROUP["n3ds_group"] is Group.ALL
+
+
+# ------------------------------------------------------------------------------------------------ the two bridges the others rely on
+async def test_a_tool_run_by_the_task_that_holds_the_gate_does_not_wait_for_its_own_mutex(isolated_env):
+    from tests.server_helpers import build
+    from tests.test_s0_regressions import _press_body
+
+    h = build()
+    spec = h.registry._specs["n3ds_t_press"]  # noqa: SLF001
+    group_token = FenceToken(GROUP_TOOL, "u1")
+    async with h.gate.hold(group_token, GROUP_TOOL, "u1"):
+        got = await h.gate.run(spec, {}, _press_body, "u1", FenceToken(spec.name, "u1"))
+    assert got.cls is ResultClass.OK, got
+    assert not h.gate._mutex.locked()  # noqa: SLF001
+
+
+async def test_the_group_release_sends_the_reply_bound_to_the_link_and_a_plain_release_does_not(tmp_path):
+    from tests.test_mc1b2_release import NetLink, Session
+
+    asked: list[tuple[Any, Any]] = []
+
+    class Bounded(NetLink):
+        def net_release(self, minutes, budget_s=None, reply_bound_s=None):
+            asked.append((budget_s, reply_bound_s))
+            return link_settled()
+
+    def link_settled():
+        from threeds_mcp.link import client as link
+
+        return link.Settled(link.ResultKind.OK, "ok", "console_reply")
+
+    from threeds_mcp.link import client as link
+
+    spec2, _rel2 = _with_link(tmp_path, Bounded(link.ResultKind.OK))
+    mark = RELEASE_GROUP.set((5.0, GID))
+    try:
+        await spec2.fn(Session(), 5)
+    finally:
+        RELEASE_GROUP.reset(mark)
+    await spec2.fn(Session(), 5)
+    assert asked[0][1] == 5.0 and asked[1][1] is None and asked[1][0] is not None
+
+
+def _with_link(tmp_path, fake):
+    from tests.test_mc1b2_release import Probe, Wall, det, watch
+    from threeds_mcp.link import client as link
+    from threeds_mcp.server.linktools import build_link_tools
+    from threeds_mcp.server.routing import RouteTable
+
+    wall = Wall()
+    rel = watch(tmp_path, wall, Probe(wall))
+    table = RouteTable(lambda: det(caps=0x1FFF), lambda: 0.0)
+    table.refresh()
+    target = link.LinkTarget("127.0.0.1", b"k" * 32, 1)
+    specs = {s.name: s for s in build_link_tools(table, link_target=lambda: target, release=rel, link_factory=lambda t: fake)}
+    return specs["n3ds_net_release"], rel
