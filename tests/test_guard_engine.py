@@ -236,7 +236,7 @@ def test_status_and_last_ten_actions(rig):
     for i in range(15):
         rig.engine.abort(f"a{i}")
     status = rig.engine.status()
-    assert status["host"] == "127.0.0.1" and len(status["last_actions"]) == 10
+    assert "host" not in status and list(status["ids"]) == ["n1"] and len(status["last_actions"]) == 10
     assert status["lease_s"] is None and not status["playing"]
 
 

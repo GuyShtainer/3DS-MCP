@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ import anyio
 
 from threeds_mcp.config import console_state_dir, guard_socket_path
 from threeds_mcp.guardclient import CONNECT_TIMEOUT_S, REPLY_SLACK_S
+from threeds_mcp.hostdigest import digests_equal, host_digest
 from threeds_mcp.script import SCRIPT_MAX_MS, Step, script_to_json
 from threeds_mcp.server.facade import ConfirmResult, GuardStatus, PlayOutcome
 from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID, check_console_id, write_pending
@@ -85,6 +86,9 @@ class AsyncGuard:
         self._path = path
         self._hello_stream: anyio.abc.ByteStream | None = None
         self._token: str | None = None  # the hello reply's token: sent with every play and confirm, never logged
+        self.hosts: Mapping[str, str] = {}  # id -> host the server's slot uses; only ever turned into digests (B1), never printed
+        self.expected_ids: tuple[str, ...] = ()  # the enabled ids this server serves; a protocol-2 guard fits only ("n1",)
+        self._guard_digests: dict[str, object] = {}  # what the guard's last status said per id; ``repr=False`` is on GuardStatus, not here: nothing prints this
 
     @property
     def target(self) -> str:
@@ -122,6 +126,22 @@ class AsyncGuard:
             return GuardStatus(reachable=False, error=str(exc))
         raw_protocol = reply.get("protocol")
         protocol = raw_protocol if isinstance(raw_protocol, int) and not isinstance(raw_protocol, bool) else 1
+        latches: dict[str, str] | None = None
+        raw_ids = reply.get("ids")
+        if protocol >= 3 and isinstance(raw_ids, dict):
+            self.listed_ids = frozenset(str(key) for key in raw_ids)
+            self._guard_digests = {str(k): v.get("digest") for k, v in raw_ids.items() if isinstance(v, dict)}
+            latches = {}
+            for key, entry in raw_ids.items():
+                flag = entry.get("latched") if isinstance(entry, dict) else None
+                if flag is not False:  # fail closed: anything but the literal false reads as latched
+                    latches[str(key)] = str((entry.get("latch_reason") if isinstance(entry, dict) else None) or "latched")
+        elif protocol >= 3:
+            self.listed_ids = frozenset()  # a protocol-3 status with no usable ids lists nothing: every console fails closed
+            latches = {}
+        else:  # below protocol 3 (a guard restarted as an older build): no per-id routing or digests may survive from an earlier status (n2-1)
+            self.listed_ids = None
+            self._guard_digests = {}
         return GuardStatus(
             reachable=True,
             protocol=protocol,
@@ -129,11 +149,33 @@ class AsyncGuard:
             lease_s=_finite_seconds(reply.get("lease_s")),
             latch=_latch_of(reply, protocol),
             playing=reply.get("playing") is True,
+            latches=latches,
+            digests=dict(self._guard_digests) if self.listed_ids is not None else None,  # type: ignore[arg-type]
         )
 
-    async def play(self, script: Sequence[Step]) -> PlayOutcome:
-        """Play ``script`` (already validated). Distinguishes not-reached from lost."""
+    @property
+    def needs_protocol_3(self) -> bool:
+        """True unless the one enabled console is ``n1``: a protocol-2 guard serves that alone (B1)."""
+        return tuple(self.expected_ids) not in ((), (ONE_CONSOLE_ID,))
+
+    def host_mismatch(self, console_id: str) -> str | None:
+        """A refusal text when the guard's digest for ``console_id`` differs from the server's (B1); None when they agree or the guard is
+        protocol 2 (one console, no digest). The digest itself is never in the text."""
+        host = self.hosts.get(console_id)
+        if self.listed_ids is None or host is None:  # a slot with no host cannot connect at all, so there is nothing to compare (n2-3)
+            return None
+        if not digests_equal(self._guard_digests.get(console_id), host_digest(console_id, host)):
+            return f"the host of {console_id} differs between the server and the guard"
+        return None
+
+    async def play(self, script: Sequence[Step], console_id: str = ONE_CONSOLE_ID) -> PlayOutcome:
+        """Play ``script`` (already validated) on ``console_id``. Distinguishes not-reached from lost."""
         request: dict[str, Any] = {"op": "play", "script": script_to_json(list(script))}
+        if self.listed_ids is not None:  # protocol 3: the play names its console and carries that console's host digest (B1)
+            request["id"] = console_id
+            host = self.hosts.get(console_id)
+            if host is not None:
+                request["digest"] = host_digest(console_id, host)
         self._add_token(request)
         try:
             reply = await self._exchange(request, SCRIPT_MAX_MS / 1000 + REPLY_SLACK_S)
@@ -152,10 +194,15 @@ class AsyncGuard:
         except (TypeError, ValueError):
             return PlayOutcome(False, "guard sent an unusable reply", lost=True)
 
-    async def abort(self) -> bool:
-        """Send ``abort``; False when the guard is unreachable or did not acknowledge."""
+    async def abort(self, console_id: str | None = None) -> bool:
+        """Send ``abort``; False when the guard is unreachable or did not acknowledge. With ``console_id`` only that console's play ends
+        (R2-N1); with none every console's does, and only the stop fan-out asks that. Before the first status the guard's protocol is not
+        known (``listed_ids`` is None), so the request carries no id and ends every console's play: that fails in the safe direction (n2-2)."""
+        request: dict[str, Any] = {"op": "abort"}
+        if console_id is not None and self.listed_ids is not None:
+            request["id"] = console_id
         try:
-            return (await self._exchange({"op": "abort"}, STATUS_TIMEOUT_S)).get("ok") is True
+            return (await self._exchange(request, STATUS_TIMEOUT_S)).get("ok") is True
         except OSError:
             return False
 
@@ -167,7 +214,10 @@ class AsyncGuard:
         except GuardUnreachable:
             return False
         try:
-            await stream.send(json.dumps({"op": "hello", "pid": pid, "name": name, "code": code}).encode() + b"\n")
+            hello: dict[str, Any] = {"op": "hello", "pid": pid, "name": name, "code": code}
+            if self.hosts:
+                hello["digests"] = {key: host_digest(key, value) for key, value in self.hosts.items()}
+            await stream.send(json.dumps(hello).encode() + b"\n")
             with anyio.fail_after(STATUS_TIMEOUT_S):
                 reply = _parse(await _read_line(stream))
         except (OSError, ValueError, TimeoutError, anyio.EndOfStream, anyio.BrokenResourceError,
@@ -212,6 +262,8 @@ class AsyncGuard:
         the caller must write ``latch-pending`` too (the gate does, on any False).
         """
         check_console_id(console_id)
+        if self.listed_ids is None:
+            await self.status()  # learn the protocol: a protocol-3 guard lists its ids
         if self.listed_ids is None:  # a protocol-2 guard has one latch and serves n1 alone: n1's op is today's, any other id is not sent
             if console_id != ONE_CONSOLE_ID:
                 return False  # the caller writes that console's own pending record (R2-S1)
@@ -231,7 +283,7 @@ class AsyncGuard:
         check_console_id(console_id)
         write_pending(reason, console_state_dir(console_id), console_id=console_id)
 
-    listed_ids: frozenset[str] | None = None  # the ids a protocol-3 guard lists (MC-2 fills it); None: a protocol-2 guard, which serves ``n1`` alone
+    listed_ids: frozenset[str] | None = None  # the ids a protocol-3 guard lists (status fills it); None: a protocol-2 guard, which serves ``n1`` alone
 
     def lists_console(self, console_id: str) -> bool:
         """True when the guard serves ``console_id``. A console it does not list fails closed (REFUSED ``GUARD_NO_CONSOLE``, nothing sent)."""

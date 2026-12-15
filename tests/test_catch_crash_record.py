@@ -127,9 +127,20 @@ async def test_unreadable_record_latches(isolated_env):
     assert not catchrecord.record_path("n1").exists()
 
 
-def test_other_console_id_refused(isolated_env):
+@pytest.mark.parametrize("bad_id", ["N2", "2n", "n", "n2/../x", "n23456789", ""])
+def test_a_malformed_console_id_refused(isolated_env, bad_id):
+    """Under multi-console the id fence is the id form (config.validate_console_id); the configured set is the guard's."""
     with pytest.raises(ValueError):
-        catchrecord.write("n2", 7, "running")
+        catchrecord.write(bad_id, 7, "running")
+    assert not list(state_dir().glob("catch-*"))
+
+
+def test_a_second_consoles_record_is_kept_apart_from_the_first(isolated_env):
+    """Under multi-console ``n2`` has the id form: its record is written and read on its own and never touches ``n1``'s."""
+    catchrecord.write("n2", 7, "running")
+    assert catchrecord.read("n2") is not None and catchrecord.read("n2").console_id == "n2"
+    assert catchrecord.read("n1") is None
+    assert catchrecord.record_path("n2") != catchrecord.record_path("n1")
 
 
 async def test_record_written_before_handover(isolated_env, tmp_path, monkeypatch) -> None:

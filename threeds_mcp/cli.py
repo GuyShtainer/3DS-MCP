@@ -297,7 +297,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "stop":
             return _stop(host, port)
-        return run_guard(host, port, Path(guard_socket_path()), phase0=args.phase0)
+        return run_guard(host, port, Path(guard_socket_path()), phase0=args.phase0, consoles=_guard_consoles(args))
     except ConfigError as exc:
         print(f"3ds-mcp: {exc}", file=sys.stderr)
         return 2
@@ -306,11 +306,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+def _guard_consoles(args: argparse.Namespace) -> list[tuple[str, str, int, Path]] | None:
+    """The consoles the guard serves (protocol 3): every enabled console with a host, each with its own latch folder. None with one
+    console or with ``--host`` given: today's one-console guard."""
+    ids = [console_id for console_id in consoles.enabled_ids() if consoles.host_of(console_id) is not None]
+    if not ids or ids == [ONE_CONSOLE_ID] or getattr(args, "host", None):
+        return None
+    served = []
+    for console_id in ids:
+        host = resolve_host(None, console_id)
+        served.append((console_id, host, ir_port(host), console_state_dir(console_id)))
+    return served
+
+
 def _neutral_one(console_id: str, *, with_stop: bool) -> int:
     """`neutral` / `stop` with ``--console``: the id's own host; the line names the id, never the address."""
     host = resolve_host(None, console_id)
     if with_stop:
-        print("guard aborted" if guardclient.abort().get("ok") else "guard not reachable; sending neutral directly")
+        print("guard aborted" if guardclient.abort(console_id=console_id).get("ok") else "guard not reachable; sending neutral directly")
     print(f"{console_id}: sent {send_neutral(host, ir_port(host))} neutral packets")
     return 0
 

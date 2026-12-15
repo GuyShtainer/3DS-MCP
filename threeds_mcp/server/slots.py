@@ -39,6 +39,9 @@ def build_slots(
     audit = audit or consoles.audit()
     known = list(configured) if configured is not None else consoles.configured_ids()
     fence = fence or HookFence(directory or state_dir())
+    if isinstance(guard, AsyncGuard):  # the hosts the slots use, kept only to turn into the guard's digests (B1); never printed
+        guard.hosts = {cid: host for cid in audit.slots if (host := consoles.host_of(cid)) is not None}
+        guard.expected_ids = tuple(audit.slots)
     ids = list(audit.slots)
     inert_reason: dict[str, str] = {}
     if ONE_CONSOLE_ID not in ids:

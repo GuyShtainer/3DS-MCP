@@ -81,7 +81,7 @@ def test_socket_is_mode_0600(live):
 
 def test_status_over_the_client(live):
     reply = guardclient.status()
-    assert reply["ok"] and reply["reachable"] and reply["host"] == "127.0.0.1"
+    assert reply["ok"] and reply["reachable"] and "host" not in reply and "127.0.0.1" not in str(reply)
     assert reply["lease_s"] is None and reply["playing"] is False
 
 
