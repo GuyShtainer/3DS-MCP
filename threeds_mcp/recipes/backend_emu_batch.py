@@ -287,6 +287,8 @@ class JobResult:
     host: str = ""
     audio: AudioClip | None = None
     audio_error: str = ""  # S2: why the job's audio was not kept (too long)
+    fault: Mapping[str, int] | None = None  # B2 explore: the first memory fault of a ``--stop-on-fault`` job, ``{pc, address, frame}``
+    message: str = ""  # B2 explore: the library's message of a ``guest_error`` stop (only a ``--stop-on-fault`` job reports it)
 
 
 WrapperRun = Callable[[Sequence[str], Mapping[str, str], float], "tuple[int, str, str]"]
@@ -351,7 +353,18 @@ def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]], host: str)
     except (ValueError, KeyError, TypeError) as exc:
         raise EmulatorUnavailable(f"the job's result is malformed: {type(exc).__name__}") from exc
     frames = doc.get("frames")
-    return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""), frames if isinstance(frames, int) and not isinstance(frames, bool) else 0, host)
+    return JobResult(shots, tuple(data), str(doc.get("stopped_by") or ""), frames if isinstance(frames, int) and not isinstance(frames, bool) else 0, host,
+                     fault=_read_fault(doc.get("fault")), message=_scrub(doc.get("message") or "", 300))
+
+
+def _read_fault(raw: object) -> dict[str, int] | None:
+    """The job's ``fault`` line as three plain ints (``pc``, ``address``, ``frame``); None when the job reported none."""
+    if raw is None:
+        return None
+    keys = ("pc", "address", "frame")
+    if not isinstance(raw, dict) or any(type(raw.get(k)) is not int for k in keys):
+        raise EmulatorUnavailable("the job's fault line is malformed")
+    return {k: raw[k] for k in keys}
 
 
 def read_job_audio(path: Path, frames: int = 0) -> AudioClip | None:
@@ -416,6 +429,8 @@ class BatchHarness:
     lead_frames: int = 0  # EMU-STATES lead-in: a walk first replays the named state's own recipe (frames, then its input rows)
     lead_inputs: tuple[tuple[Any, ...], ...] = ()
     start_info: dict[str, Any] | None = None  # how this job begins, for the reply and results.json (None: the recipe named no start state)
+    stop_on_fault: bool = False  # B2 explore: end the job at the first memory fault (needs core lazpy.3)
+    exact_inputs: bool = False  # B2 explore: every guest read of the pad sees its own frame's input (needs core lazpy.3)
 
     @property
     def deadline_s(self) -> int:
@@ -439,6 +454,10 @@ class BatchHarness:
                 argv += ["--sd-seed", "{I}/seed"]
             for rel in self.state.folders:  # S10: a cas input is a file, so the snapshot's empty folders are made by the job
                 argv += ["--mkdir", rel]
+        if self.stop_on_fault:
+            argv.append("--stop-on-fault")
+        if self.exact_inputs:
+            argv.append("--exact-inputs")
         for address, length in timeline.reads:
             argv += ["--read", f"{address:#x}:{length}"]
         return {"id": self.workdir.name, "owner": OWNER, "cas": cas, "argv": argv, "cwd": "{W}", "env": {}, "pull": ["audio.wav"] if timeline.audio else [], "copies": 1,
