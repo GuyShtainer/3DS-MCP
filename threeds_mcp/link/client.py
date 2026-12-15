@@ -127,7 +127,11 @@ class LinkError(Exception):
 
 
 class LinkUnreachable(LinkError):
-    """No connection was made: nothing was sent."""
+    """No connection was made: nothing was sent. ``errno`` is the OS error number of a failed connect (None otherwise)."""
+
+    def __init__(self, message: str = "", *, errno: int | None = None) -> None:
+        super().__init__(message)
+        self.errno = errno
 
 
 class LinkNotPaired(LinkError):
@@ -290,7 +294,7 @@ class LinkClient:
         try:
             self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_wait())
         except OSError as exc:
-            raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}") from exc
+            raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}", errno=exc.errno) from exc
         connected = time.perf_counter()
         self._last_frame_at = self._last_activity_at = self._clock.now()
         try:
@@ -318,7 +322,7 @@ class LinkClient:
         try:
             self._sock = socket.create_connection((self._host, self._port), timeout=self._connect_timeout)
         except OSError as exc:
-            raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}") from exc
+            raise LinkUnreachable(f"cannot connect: {exc.__class__.__name__}", errno=exc.errno) from exc
         self._last_frame_at = self._last_activity_at = self._clock.now()
         try:
             return self._hello()
