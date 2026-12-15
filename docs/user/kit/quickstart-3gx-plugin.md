@@ -4,7 +4,7 @@
    The server sends it as given; it does not build it ([the-server-does-not-build.md](the-server-does-not-build.md)).
 2. Turn the plugin loader on in the Rosalina menu, once, by hand ([hand-setup.md](hand-setup.md)). Without it:
    `plugin_loader_off`, and the answer says to turn it on and ask again.
-3. Write the manifest of the title the plugin runs in (`3ds-mcp init /path/to/my-app --kind plugin-target --target-cia <the title's .cia>` writes one, see [init.md](init.md); or by hand: [examples/plugin-target/app.toml](examples/plugin-target/app.toml)).
+3. Write the manifest of the title the plugin runs in (`3ds-mcp init /path/to/my-app --kind plugin-target --target-cia <the title's .cia>` writes one; an encrypted `.cia` is refused, so pass `--title-id` and `--process-name` instead, see [init.md](init.md); or by hand: [examples/plugin-target/app.toml](examples/plugin-target/app.toml)).
    The title is one this link installed or one listed in `kit-allow.txt`.
 4. Look at the title first without the plugin ([examples/plugin-target/recipes/look.toml](examples/plugin-target/recipes/look.toml)).
 5. Call `n3ds_plugin_run` with `local_3gx` (the file), `app` (the manifest's name) and, if you want, `catch=true`. It

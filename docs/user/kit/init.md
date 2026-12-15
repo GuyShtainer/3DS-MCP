@@ -22,8 +22,8 @@ tells you in a `WARN` line when they disagree with the build. It finds your repo
 |---|---|---|
 | `cia` | a built `.cia` | manifest and the install-launch-look-close recipe |
 | `two-core` | the built `.cia` has the core-2 bit | the same; with a probe in the ELF, the probe recipe |
-| `3dsx` | only a `.3dsx` (give `--title-id`) | manifest only; no recipe step runs a `.3dsx` yet |
-| `plugin-target` | `--kind plugin-target --target-cia <the title's .cia>` | manifest and a launch-look-close recipe |
+| `3dsx` | only a `.3dsx` (give `--title-id`) | manifest and a send-and-run recipe (it declares `needs = ["irreversible"]`) |
+| `plugin-target` | `--kind plugin-target --target-cia <the title's .cia>` | manifest and a launch-look-close recipe; an encrypted `.cia` is refused (most retail ones are): pass `--title-id` and `--process-name` instead |
 
 Pick the kind yourself with `--kind`. Other flags: `--name`, `--cia`, `--3dsx`, `--elf`, `--rsf`, `--makefile`,
 `--title-id`, `--process-name`, `--boot-log <sd path>`, `--kill-safe`, `--state-dir`.
@@ -46,7 +46,7 @@ Printed paths use the labels `<state dir>`, `<project>` and `<repo>`, never a re
 | Exit | Meaning |
 |---|---|
 | 0 | written (or a dry run) and the check passed |
-| 1 | an OS error reading or writing |
+| 1 | an OS error writing the state folder (an input file that cannot be read is refused, exit 2) |
 | 2 | usage, or refused: the first error line starts `init: usage:` or `init: refused <field>:` |
 | 4 | the generated files failed the loader or the plan check (a bug in init; nothing written) |
 

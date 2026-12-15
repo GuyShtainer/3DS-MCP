@@ -3,7 +3,7 @@
 A `.3dsx` is never installed. The console's Homebrew Menu loads it from the network.
 
 1. Build the `.3dsx` and its build record ([build-record.md](build-record.md)). Commit first.
-2. Write a manifest for the project (or start from `3ds-mcp init /path/to/my-app --title-id <16 hex digits>`, see [init.md](init.md); a `.3dsx` gets a manifest only) ([examples/threedsx-app/app.toml](examples/threedsx-app/app.toml)). Its `repo` names
+2. Write a manifest for the project (or start from `3ds-mcp init /path/to/my-app --title-id <16 hex digits>`, see [init.md](init.md); a `.3dsx` gets a manifest and a recipe that sends it and runs it) ([examples/threedsx-app/app.toml](examples/threedsx-app/app.toml)). Its `repo` names
    your project folder; the file you send must lie inside it. Put it in the state folder as `manifests/<name>.toml`
    and call `n3ds_manifest_accept` with the name. The guard window on your computer asks you once.
 3. Open the Homebrew Menu's network loader on the console and leave it waiting.
