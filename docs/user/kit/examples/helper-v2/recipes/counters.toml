@@ -1,0 +1,33 @@
+format = 1
+name = "counters"
+revision = 1
+title = "Counters, an input override and a clean end, through the debug helper"
+app = "helper-v2"
+title_id = "000400000F3DE701"
+
+[build]
+expect = "none"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "launch"
+[[step]]
+do = "expect_probe"
+what = "counters"
+check = { field = "frames", op = ">", value = 0 }
+[[step]]
+do = "override"
+values = { slider = 50 }
+[[step]]
+do = "screenshot"
+which = "both"
+[[step]]
+do = "override_clear"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "override_clear"
+[[finally]]
+do = "close"

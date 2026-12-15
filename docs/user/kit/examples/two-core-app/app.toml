@@ -1,0 +1,20 @@
+# Example manifest: a two-core app (quick start: quickstart-two-core.md). It is a .cia, built with the debug helper
+# (make MCPPROBE=1), so the server can read its counters over the SD card without a socket.
+title = "My two-core app"                # yours
+title_id = "00040000000AAA01"            # yours
+process_name = "TWOCORE"                 # yours; the first 8 characters become the probe's folder name
+media = "sdmc"
+writable = ["sdmc:/3ds-mcp/twocore/"]
+save_size = 0
+saves = []
+logs = ["sdmc:/3ds-mcp/twocore/boot.txt"]
+kill_safe = true
+install_proof = "build_id"               # the app writes its build id into boot.txt, which proves the install
+repo = "/path/to/my-two-core-app"        # yours (build-record.md)
+
+# The app links the debug helper in its MCPPROBE=1 build. This lets the server make the app write files in
+# sdmc:/3ds-mcp/probe/TWOCORE/ (the folder is named after the first 8 characters of process_name).
+probe = {}
+
+# Symbols (a [symbol.<name>] table with address, size and type) are left out here: an example may not carry the memory map of
+# an app. Add yours from `nm` on your ELF; see quickstart-cia.md.

@@ -1,0 +1,29 @@
+format = 1
+name = "smoke"
+revision = 1
+title = "Install over the link, launch, look, check the frame counter, close"
+app = "cia-app"
+title_id = "000400000F3DE7E0"
+
+# The recipe's app is the manifest's name (the folder name here); in your state dir copy, use your manifest's name.
+[build]
+expect = "none"
+
+[inputs.cia]
+kind = "cia"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "install"
+path = { input = "cia" }
+[[step]]
+do = "launch"
+[[step]]
+do = "screenshot"
+which = "both"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "close"

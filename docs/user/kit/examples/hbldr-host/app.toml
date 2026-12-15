@@ -1,0 +1,8 @@
+# Example manifest: the title the Homebrew Menu loader starts a .3dsx in. A manifest of kind "hbldr_host" has no ELF, no saves
+# and no symbols, so it takes only these keys. Route "hbldr" of n3ds_3dsx_run needs it; that route is not wired on the server
+# yet (it answers not_built), so today use route "3dslink" and this file waits.
+kind = "hbldr_host"
+title = "Homebrew host"
+title_id = "000400000D921E00"            # the title id your loader targets (Luma's default is this one); check it is installed
+process_name = "hbhost"                  # yours: the process name of that title on your console
+media = "sdmc"

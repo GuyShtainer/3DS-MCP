@@ -390,6 +390,7 @@ class Manifest:
     symbols: tuple = ()
     repo: str = ""  # K4a: the project's repo folder for the C10 scan ("" = none; relative: to the config folder)
     break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (never a data symbol)
+    kind: str = ""  # K4b: "hbldr_host" for the title the loader runs a .3dsx in; "" for an app
 
 
 class ManifestsFacade(Protocol):

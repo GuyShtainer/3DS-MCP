@@ -38,8 +38,11 @@ NEVER_WRITE_NAMES = ("boot.firm", "boot.3dsx")  # these final names, in any dire
 # Also never writable: every file directly at the card root (boot.firm, boot.3dsx and the other root payloads).
 # Folders the server knows by name: an open of one fails on Luma (it cannot tell a folder from a file) and a failed open
 # leaks an SD archive handle until reboot (tio.c:271-273), so these are refused before any packet is sent.
+KIT_INBOX = f"{OWN_DIR}/kit"  # the kit app's inbox (the one kit folder a link command may write); STAT-only for the generic tools (B1, N8)
+KIT_STATE = "sdmc:/luma/kit"  # the kit app's own state (journal, undo, copies, results); STAT-only for the generic tools (B1, N8)
 KNOWN_FOLDERS = tuple(key(p) for p in (
     "sdmc:/luma", "sdmc:/Nintendo 3DS", OWN_DIR, SHOT_DIR, f"{OWN_DIR}/probe", f"{OWN_DIR}/testapp", f"{OWN_DIR}/fsmatrix",
+    KIT_INBOX, KIT_STATE,
 ))  # fmt: skip
 PROBE_ROOT = "sdmc:/3ds-mcp/probe"  # the probe folders: the generic tools may only STAT here (PLAN 3.7); appprobe uses put_new/get_probe_answer
 PROTECTED_LOG_NAMES = ("boot.txt", "edges.csv", "frames.csv")  # evidence the app writes, never writable anywhere
@@ -151,6 +154,13 @@ def in_probe_tree(canon: str) -> bool:
     return is_under(key(canon), key(PROBE_ROOT))
 
 
+def in_kit_tree(canon: str) -> bool:
+    """True for the kit's inbox, its state folder and everything below either (case-insensitive). The generic tools may only STAT
+    there: the kit client alone writes ``req-<n>.txt`` and reads ``res-<n>.txt``, the journal and a copy's own files (K10-0 B1, N8)."""
+    path_key = key(canon)
+    return is_under(path_key, key(KIT_INBOX)) or is_under(path_key, key(KIT_STATE))
+
+
 def never_write(canon: str) -> bool:
     """True for a path no put may ever write: Luma's tree, the ``Nintendo 3DS`` tree, a file at the card root,
     and a ``boot.firm`` / ``boot.3dsx`` anywhere. Case-insensitive."""
@@ -249,7 +259,7 @@ class Policy:
 
     def can_read(self, canon: str) -> bool:
         """True when ``get`` may read ``canon``. A game image or install file is never readable (read time check)."""
-        if is_image_path(canon) or in_probe_tree(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
             return False  # the probe tree is closed to get (a failed open there would leak a Rosalina archive handle)
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or self.is_own_shot(canon)
@@ -261,7 +271,7 @@ class Policy:
         if is_image_path(canon):
             return False
         path_key = key(canon)
-        if in_probe_tree(canon):
+        if in_probe_tree(canon) or in_kit_tree(canon):
             return True  # stat only: existence, never a byte
         return (self.can_read(canon) or is_under(path_key, key(SHOT_DIR))
                 or any(is_under(path_key, p) for p in self._manifest_keys(("transient",))))  # fmt: skip
@@ -290,7 +300,7 @@ class Policy:
 
     def can_write(self, canon: str) -> bool:
         """True when ``put`` may write ``canon``."""
-        if never_write(canon) or in_probe_tree(canon) or self.is_protected_log(canon):
+        if never_write(canon) or in_probe_tree(canon) or in_kit_tree(canon) or self.is_protected_log(canon):
             return False
         path_key = key(canon)
         return any(path_key.startswith(p + "/") for p in self.write_prefixes())  # strict child (F10)
@@ -298,7 +308,7 @@ class Policy:
     def can_list(self, canon: str) -> bool:
         """True when ``ls`` may list directory ``canon``: a readable tree, or the screenshot directory itself
         (never a path named like a game image or install file)."""
-        if is_image_path(canon) or in_probe_tree(canon):
+        if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
             return False
         path_key = key(canon)
         return any(is_under(path_key, p) for p in self.read_prefixes()) or is_under(path_key, key(SHOT_DIR))

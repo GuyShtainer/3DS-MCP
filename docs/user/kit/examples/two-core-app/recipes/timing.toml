@@ -1,0 +1,40 @@
+format = 1
+name = "timing"
+revision = 1
+title = "Install the probe build, launch, read the helper's counters, close"
+app = "two-core-app"
+title_id = "00040000000AAA01"
+# The numbers this run reads are the emulator's or the console's, whichever you ran it on. A timing claim is
+# finished only after a run on a New 3DS (quickstart-two-core.md).
+
+[build]
+expect = "input"
+input = "build_id"
+
+[inputs.cia]
+kind = "cia"
+[inputs.build_id]
+kind = "build_id"
+
+[[step]]
+do = "processes"
+[[step]]
+do = "install"
+path = { input = "cia" }
+[[step]]
+do = "launch"
+[[step]]
+do = "expect_probe"
+what = "status"
+[[step]]
+do = "expect_probe"
+what = "counters"
+check = { field = "frames", op = ">", value = 0 }
+[[step]]
+do = "expect_probe"
+what = "log"
+[[step]]
+do = "close"
+
+[[finally]]
+do = "close"

@@ -1,0 +1,30 @@
+# Example manifest: a .cia app you install over the link (quick start: quickstart-cia.md).
+# Copy it to <state dir>/manifests/my-cia-app.toml (the file name is the app name), change every value
+# marked "yours", then ask the server to accept it (n3ds_manifest_accept): the guard window asks you once.
+title = "My CIA app"                     # yours
+title_id = "000400000F3DE7E0"            # yours: 16 hex digits, an ordinary application (high half 00040000)
+process_name = "MYCIAAPP"                # yours: the app's process name (the kernel shows the first 8 characters)
+media = "sdmc"
+
+# The only folder the app writes. The server may read and clear files here, nowhere else.
+writable = ["sdmc:/3ds-mcp/mycia/"]
+
+# A link install needs a .cia with no save data, so the save size is 0.
+save_size = 0
+saves = []
+
+# Files a run may pull back. Never a game image or an install file.
+logs = ["sdmc:/3ds-mcp/mycia/boot.txt"]
+
+# The server may end this app without asking: it only counts and writes its own logs.
+kill_safe = true
+
+# How an install is proved. "title_list": the console's title list shows the id with the .cia's version.
+install_proof = "title_list"
+
+# Where the project lives on this computer: its build-record.json is read from here (build-record.md).
+# An absolute folder, or one relative to the config folder; no ".." part. Yours.
+repo = "/path/to/my-cia-app"
+
+# Symbols (a [symbol.<name>] table with address, size and type) are left out here: an example may not carry the memory map of
+# an app. Add yours from `nm` on your ELF; see quickstart-cia.md.
