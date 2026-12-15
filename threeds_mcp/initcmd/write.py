@@ -123,12 +123,12 @@ def _inside(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
 
 
-def repo_guard(state: Path, d: Derived) -> Literal["ok", "warn", "refuse"]:
+def repo_guard(state: Path, d: Derived, extra: Sequence[Path | None] = ()) -> Literal["ok", "warn", "refuse"]:
     """Whether writing to ``state`` is safe: ``refuse`` when it lies inside the project's repo or this server's checkout (a file
     there makes the next build dirty or lands in a public tree), ``warn`` when any other git tree is above it (a dotfiles home),
-    else ``ok``. The state folder need not exist yet."""
+    else ``ok``. ``extra`` lists more folders to refuse inside (a plugin target's own repo). The state folder need not exist yet."""
     resolved = state.resolve()
-    for folder in (d.repo, server_checkout()):
+    for folder in (d.repo, server_checkout(), *extra):
         if folder is not None and _inside(resolved, folder.resolve()):
             return "refuse"
     return "warn" if _git_root(resolved) is not None else "ok"

@@ -98,6 +98,27 @@ def test_a_state_dir_inside_the_projects_git_tree_is_refused(tmp_path: Path, cap
     _no_private_path(tmp_path, out, err)
 
 
+def test_a_state_dir_inside_another_git_tree_warns_and_still_writes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "home" / ".git").mkdir(parents=True)
+    state = tmp_path / "home" / "state"
+    code, out, err = _go(capsys, _project(tmp_path), "--state-dir", state)
+    assert code == 0, err
+    assert "WARN state-dir: the state folder lies inside a git tree" in out
+    assert (state / "manifests" / "app.toml").is_file()
+    _no_private_path(tmp_path, out, err)
+
+
+def test_a_plugin_target_state_dir_inside_the_plugins_repo_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    project = make_project(tmp_path / "plug", sub="plug")
+    target = tmp_path / "game.cia"
+    target.write_bytes(cia(0x0004000000123500, name=b"PLGTARGT"))
+    inside = tmp_path / "plug" / "state"
+    code, out, err = _go(capsys, project, "--kind", "plugin-target", "--target-cia", target, "--state-dir", inside)
+    assert code == 2 and err.startswith("init: refused state-dir:")
+    assert not inside.exists()
+    _no_private_path(tmp_path, out, err)
+
+
 def test_a_malformed_flag_exits_2_with_a_usage_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     project = _project(tmp_path)
     with pytest.raises(SystemExit) as stop:

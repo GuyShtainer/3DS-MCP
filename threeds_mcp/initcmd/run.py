@@ -13,7 +13,7 @@ from typing import TextIO
 
 from threeds_mcp.config import ConfigError, read_console_config, state_dir
 from threeds_mcp.initcmd.check import check
-from threeds_mcp.initcmd.derive import derive, find_inputs
+from threeds_mcp.initcmd.derive import derive, find_inputs, find_repo
 from threeds_mcp.initcmd.makefile import MakeVars
 from threeds_mcp.initcmd.model import Derived, InitOptions, InitRefused, Note
 from threeds_mcp.initcmd.render import render_build_record, render_manifest, render_recipe
@@ -61,8 +61,12 @@ def _plan(opts: InitOptions, state: Path) -> tuple[Derived, MakeVars, list[Note]
     for extra in (_elf_note(d), crowded_note(state)):
         if extra is not None:
             notes.append(extra)
-    if repo_guard(state, d) == "refuse":
+    own_repo = find_repo(Path(opts.project)) if d.repo is None else None  # a plugin target: a walk only, no file is read
+    guard = repo_guard(state, d, (own_repo,))
+    if guard == "refuse":
         raise InitRefused("state-dir", "the state folder lies inside the project's repo or this server's checkout; use another --state-dir")
+    if guard == "warn":
+        notes.append(Note("warn", "state-dir", "the state folder lies inside a git tree; keep it out of git: its manifests hold title ids"))
     clashes = collisions(state, d, _recipe_dirs())
     if clashes:
         raise InitRefused("collision", "; ".join(clashes))
