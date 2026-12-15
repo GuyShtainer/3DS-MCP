@@ -19,6 +19,7 @@ import dataclasses
 import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -27,7 +28,17 @@ from typing import Any, ContextManager
 import anyio
 
 from threeds_mcp.explore import allow
-from threeds_mcp.explore.console import ConsoleBackend, ConsoleConfig, ConsoleStop, Finding, RunLog, replay_verdict
+from threeds_mcp.explore.console import (
+    INPUT_S_DEFAULT,
+    RESET_S_DEFAULT,
+    ConsoleBackend,
+    ConsoleConfig,
+    ConsoleLatched,
+    ConsoleStop,
+    Finding,
+    RunLog,
+    replay_verdict,
+)
 from threeds_mcp.explore.emulator import EmulatorBackend
 from threeds_mcp.explore.model import (
     GAP_MAX_MS,
@@ -46,9 +57,10 @@ from threeds_mcp.explore.model import (
 )
 from threeds_mcp.explore.recipe_out import Finding as RecipeFinding
 from threeds_mcp.explore.recipe_out import pack, write_recipe
-from threeds_mcp.explore.shrink import CONSOLE_CONFIRM, EMULATOR_CONFIRM, GapOps, ShrinkBudget, ShrinkState, shrink
+from threeds_mcp.explore.shrink import CONSOLE_CONFIRM, EMULATOR_CONFIRM, ESTIMATE_MARGIN, GapOps, ShrinkBudget, ShrinkState, shrink
 from threeds_mcp.explore.signature import Signature
 from threeds_mcp.gdb.catch import STOPPED_EXITS
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.input._rules import forbidden_combos, hold_cap_ms
 from threeds_mcp.recipes.backend_emu import EmulatorUnavailable, HarnessFactory, unavailable_factory
 from threeds_mcp.recipes.plan import plan as make_plan
@@ -87,8 +99,9 @@ NO_SHRINK_ENDS = (LATCHED, LEFT, INPUT_FAILED, LAUNCH_FAILED, "cancelled")
 
 # ---------------------------------------------------------------------------------------------------------------- services
 class SessionView:
-    """``console.CatchView`` over the server's catch client: always the current session, no packet sent. ``hang_rows`` has no source
-    in the server yet (the saved hang report is a file the hang tool writes), so a probe hang's signature carries no thread names."""
+    """``console.CatchView`` over the server's catch client: always the current session, no packet sent. ``hang_rows`` reads the newest
+    ``catch/hang-<n>.json`` the hang tool saved in the session's run folder (the ``report`` rows), so a probe hang's signature names
+    its threads."""
 
     def __init__(self, client: Any) -> None:
         self._client = client
@@ -101,9 +114,24 @@ class SessionView:
     ended = property(lambda self: getattr(self._session(), "ended", None))
     last_summary = property(lambda self: getattr(self._session(), "last_summary", None) or {})
     last_stop = property(lambda self: getattr(self._session(), "last_stop", None))
+    stops_collected = property(lambda self: int(getattr(self._session(), "stops_collected", 0) or 0))
 
     def hang_rows(self) -> Sequence[Mapping[str, Any]]:
-        return ()
+        """The thread rows of the session's newest saved hang report. ``LookupError`` when there is none (no session, no run folder, no
+        report, an unreadable file): the caller treats an unclear hang as UNKNOWN, never as an empty signature."""
+        session = self._session()
+        run_dir = getattr(session, "run_dir", None)
+        number = int(getattr(session, "hangs", 0) or 0)
+        if session is None or run_dir is None or number < 1:
+            raise LookupError("no saved hang report to read the threads from")
+        try:
+            body = json.loads((Path(run_dir) / "catch" / f"hang-{number}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise LookupError(f"the hang report hang-{number}.json is not readable") from exc
+        rows = body.get("report") if isinstance(body, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise LookupError(f"the hang report hang-{number}.json has no thread rows")
+        return rows
 
 
 @dataclass
@@ -123,6 +151,7 @@ class ExploreServices:
     plan_check: Callable[[Recipe, Any], object] | None = None
     combos: Callable[[], Sequence[frozenset[str]] | None] = forbidden_combos
     harness_factory: HarnessFactory = unavailable_factory
+    clock: Callable[[], float] = time.monotonic
     symbolize: Callable[[Any], Callable[[int], str | None]] = lambda manifest: (lambda pc: None)  # noqa: E731, ARG005
 
     @classmethod
@@ -158,7 +187,8 @@ class ExploreServices:
         out = await self.gate.run_step(session, specs["n3ds_processes"], {}, tag=tag)
         if out.result.cls is not ResultClass.OK:
             raise Refused(Reason.INTERNAL, f"explore could not list the processes ({out.result.cls.value}); nothing was sent")
-        return manifest.process_name in {str(p.get("name")) for p in out.result.data.get("processes", [])}
+        listed = {process_key(str(p.get("name"))) for p in out.result.data.get("processes", [])}
+        return process_key(str(manifest.process_name)) in listed
 
     def check_plan(self, recipe: Recipe, manifest: Any) -> object:
         if self.plan_check is not None:
@@ -230,6 +260,7 @@ class Plan:
     finding: int
     shrink: bool
     total_s: int
+    t0: float = 0.0  # the call's start on ``ExploreServices.clock``: launch and backup time count in ``total_s``
 
 
 def _parse(services: ExploreServices, args: Mapping[str, Any], caps: Mapping[str, int], *, emulator: bool) -> Plan:
@@ -258,7 +289,7 @@ def _parse(services: ExploreServices, args: Mapping[str, Any], caps: Mapping[str
         gen = GenConfig(hold_cap_ms(services.console.calibration), grid, mask)  # type: ignore[arg-type]
     except (TypeError, ValueError, KeyError) as exc:
         raise _bad(f"bad explore argument: {str(exc)[:160]}") from exc
-    return Plan(app, seconds, seed, weights, gen, max_replays, shrink_s, finding, bool(args["shrink"]), total)
+    return Plan(app, seconds, seed, weights, gen, max_replays, shrink_s, finding, bool(args["shrink"]), total, services.clock())
 
 
 def _manifest(services: ExploreServices, app: str) -> Any:
@@ -369,52 +400,105 @@ def _json_data(result: Any, data: dict[str, Any]) -> dict[str, Any]:
             "stopped_by": result.stopped_by, **data}  # fmt: skip
 
 
+CONFIRMED, UNCONFIRMED, NOT_CONFIRMED = "confirmed", "unconfirmed", "not_confirmed"
+UNCONFIRMED_NOTE = "unconfirmed: the failure was seen once and never replayed (the app stays stopped on a fault); shrink it with n3ds_explore_emu"
+
+
+def _soft_left_s(plan: Plan, clock: Callable[[], float]) -> float:
+    """Seconds of the call's budget left for shrinking: ``total_s`` less the cleanup slack and everything spent so far (the launch, the
+    save backup and the explore itself count)."""
+    return plan.total_s - END_SLACK_S - (clock() - plan.t0)
+
+
+def _paced_estimate_s(backend: Any, steps: Sequence[Mapping[str, Any]], watch_s: float) -> float:
+    """What a paced replay costs: the reset, each step's own time plus one input and one pace, and the final watch."""
+    reset_s = float(getattr(backend, "reset_s", RESET_S_DEFAULT))
+    input_s = float(getattr(backend, "input_s", INPUT_S_DEFAULT))
+    pace_s = float(getattr(getattr(backend, "cfg", None), "pace_s", 3.0))
+    total = reset_s + watch_s
+    for step in steps:
+        if step.get("do") == "sleep":
+            total += float(step["seconds"]) + pace_s
+        else:
+            own = sum(int(sub.get("ms", 0)) for sub in step.get("steps", ())) / 1000.0 or int(step.get("hold_ms", step.get("ms", 0))) / 1000.0
+            total += own + input_s + pace_s
+    return total
+
+
 async def _shrink_finding(
-    backend: Any, log: ExploreLog, found: Finding, plan: Plan, folder: Path, *, console: bool, resume: ShrinkState[Sent] | None = None
-) -> tuple[ExploreLog, dict[str, Any], bool]:
+    backend: Any, log: ExploreLog, found: Finding, plan: Plan, folder: Path, *, console: bool, resume: ShrinkState[Sent] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[ExploreLog, dict[str, Any], str]:
     """Cut the tail, shrink, write ``shrink-<n>.json`` and ``min-<n>.json``. Returns the minimal log, the reply's ``shrink`` row and
-    whether it was confirmed (a recipe needs it). A fault on the console is not shrunk (``fault_on_console``)."""
+    its confirmation: ``confirmed``, ``unconfirmed`` (a console fault: the app stays stopped, so the paced confirm cannot run; a recipe
+    may be saved, marked unconfirmed) or ``not_confirmed`` (no recipe)."""
     cut = tuple(s for s in log.sent if s.t_ms <= found.at_ms)
     start = dataclasses.replace(log, sent=cut, events=())
-    if console and found.kind not in CONSOLE_SHRINKABLE:
-        return start, {"from": len(cut), "to": len(cut), "replays": 0, "wall_s": 0.0, "stopped_by": "fault_on_console", "paced": "not_run"}, True
     watch = WATCH_S["hang" if found.kind == "hang" else "other"] if console else EMU_WATCH_S
+    if console and found.kind not in CONSOLE_SHRINKABLE:
+        row: dict[str, Any] = {"from": len(cut), "to": len(cut), "replays": 0, "wall_s": 0.0, "stopped_by": "fault_on_console"}
+        paced = await _paced(backend, start, found, watch, _soft_left_s(plan, clock)) if hasattr(backend, "paced_replay") else "not_run"
+        row["paced"] = paced
+        if paced == LATCHED:
+            row["stopped_by"] = LATCHED
+            return start, row, NOT_CONFIRMED
+        return start, row, {"reproduced": CONFIRMED, "not_reproduced": NOT_CONFIRMED}.get(paced, UNCONFIRMED)
 
     async def test(items: list[Sent]) -> Any:
         return await replay_verdict(backend, dataclasses.replace(start, sent=tuple(items)), found.signature, watch)
 
-    estimate = (lambda items: backend.estimate_s(items[-1].t_ms if items else 0, len(items), watch)) if console else None
+    estimate = (lambda items: backend.estimate_s(items[-1].t_ms if items else 0, len(items), watch)) if hasattr(backend, "estimate_s") else None
+    shrink_s = max(1.0, min(float(plan.shrink_s), _soft_left_s(plan, clock)))
     result = await shrink(
-        cut, test, budget=ShrinkBudget(plan.max_replays, float(plan.shrink_s)), tries=2 if console else 1,
+        cut, test, budget=ShrinkBudget(plan.max_replays, shrink_s), tries=2 if console else 1,
         confirm=CONSOLE_CONFIRM if console else EMULATOR_CONFIRM, keep_time=keep_time, estimate=estimate, gaps=GAPS, simplify=simplify,
         checkpoint=_checkpoint_writer(folder, found.n, start), resume=resume,
     )  # fmt: skip
     minimal = dataclasses.replace(start, sent=tuple(result.items))
     _write_json(folder, f"min-{found.n}.json", minimal.to_json())
-    paced = "not_run"
+    paced, stopped_by = "not_run", result.stopped_by
     if console and result.confirmed and result.stopped_by == "done" and hasattr(backend, "paced_replay"):
-        paced = await _paced(backend, minimal, found, watch)
-    return minimal, _json_data(result, {"paced": paced}), result.confirmed
+        paced = await _paced(backend, minimal, found, watch, _soft_left_s(plan, clock))
+        if paced == LATCHED:
+            stopped_by = LATCHED
+    data = _json_data(result, {"paced": paced})
+    data["stopped_by"] = stopped_by
+    return minimal, data, CONFIRMED if result.confirmed and stopped_by != LATCHED else NOT_CONFIRMED
 
 
-async def _paced(backend: Any, log: ExploreLog, found: Finding, watch_s: float) -> str:
+async def _paced(backend: Any, log: ExploreLog, found: Finding, watch_s: float, left_s: float) -> str:
+    """The paced confirm of a saved recipe's own steps. Only started when its estimate fits ``left_s`` (the call's budget less the
+    cleanup slack); an UNKNOWN child gives ``latched``, never an exception."""
+    steps = pack([s.action for s in log.sent])
+    if left_s < ESTIMATE_MARGIN * _paced_estimate_s(backend, steps, watch_s):
+        return "not_run (budget)"
     try:
-        outcome = await backend.paced_replay(pack([s.action for s in log.sent]), watch_s)
+        outcome = await backend.paced_replay(steps, watch_s)
+    except ConsoleLatched:
+        return LATCHED
     except (ConsoleStop, Refused) as exc:
         return f"not_run ({getattr(exc, 'reason', 'refused')})"
     return "reproduced" if outcome.signature == found.signature else "not_reproduced"
 
 
-def _save_recipe(services: ExploreServices, manifest: Any, log: ExploreLog, found: Finding, confirmed: bool, stopped_by: str) -> dict[str, Any]:
-    if not confirmed:
+def _save_recipe(
+    services: ExploreServices, manifest: Any, log: ExploreLog, found: Finding, confirm: str, stopped_by: str
+) -> dict[str, Any]:
+    if stopped_by == LATCHED:
+        return {"recipe_note": "no recipe: a child ended UNKNOWN and the latch is set"}
+    if confirm == NOT_CONFIRMED:
         return {"recipe_note": f"no recipe: the shrink did not confirm the failure ({stopped_by})"}
-    out = write_recipe(log, RecipeFinding(found.n, found.kind, found.signature, _function(found.signature)), manifest, services.state(),
-                       check=lambda recipe: services.check_plan(recipe, manifest))  # fmt: skip
+    unconfirmed = confirm == UNCONFIRMED
+    marked = RecipeFinding(found.n, found.kind, found.signature, _function(found.signature), unconfirmed=unconfirmed)
+    out = write_recipe(log, marked, manifest, services.state(), check=lambda recipe: services.check_plan(recipe, manifest))
     row: dict[str, Any] = {}
     if out.recipe:
         row["recipe"] = out.recipe
-    if out.note:
-        row["recipe_note"] = out.note
+        if unconfirmed:
+            row["recipe_unconfirmed"] = True
+    notes = [n for n in (out.note, UNCONFIRMED_NOTE if unconfirmed and out.recipe else None) if n]
+    if notes:
+        row["recipe_note"] = "; ".join(notes)
     return row
 
 
@@ -446,9 +530,25 @@ async def _findings(
         row: dict[str, Any] = {"n": item.n, "kind": item.kind, "signature": _signature_json(item.signature), "at_ms": item.at_ms}
         if plan.shrink and (not resume or item.n == plan.finding):
             state = _resume_state(folder, item.n, log) if resume else None
-            minimal, shrunk, confirmed = await _shrink_finding(backend, log, item, plan, folder, console=console, resume=state)
-            row["shrink"] = shrunk
-            row.update(_save_recipe(services, manifest, minimal, item, confirmed, shrunk["stopped_by"]))
+            # m6: a shrink the emulator cannot finish, or one that runs out of the call's budget, keeps the findings in the reply.
+            # The inner scope ends a little before the gate's own deadline (the emulator tool's ``fail_after``).
+            hard_s = max(1.0, plan.total_s - 10.0 - (services.clock() - plan.t0))
+            try:
+                with anyio.move_on_after(hard_s if not console else float("inf")) as scope:
+                    minimal, shrunk, confirm = await _shrink_finding(backend, log, item, plan, folder, console=console, resume=state,
+                                                                     clock=services.clock)  # fmt: skip
+                    row["shrink"] = shrunk
+                    row.update(_save_recipe(services, manifest, minimal, item, confirm, shrunk["stopped_by"]))
+            except EmulatorUnavailable as exc:
+                row["shrink"] = {"stopped_by": "emulator_unavailable", "detail": str(exc)[:160]}
+                row["recipe_note"] = "no recipe: the emulator became unavailable during the shrink"
+                rows.append(row)
+                break
+            if scope.cancelled_caught:
+                row["shrink"] = {"stopped_by": "timeout", "detail": "the call's budget ran out; the checkpoint is in the run folder"}
+                row["recipe_note"] = "no recipe: the shrink ran out of the call's budget (resume it)"
+                rows.append(row)
+                break
             if shrunk["stopped_by"] == LATCHED:
                 row["latched"] = True
         else:
@@ -469,7 +569,7 @@ def _verdict_result(run: RunLog, rows: list[dict[str, Any]], data: dict[str, Any
     text = f"explore: {len(rows)} finding(s) in {run.actions_sent} action(s), seed {data['seed']}, ended by {run.stopped_by}"
     if run.stopped_by == LATCHED or any(r.get("latched") for r in rows):
         return unknown(Reason.PLAY_FAILED, f"{text}: a child ended UNKNOWN; the latch is set and nothing more was sent", **data)
-    if run.stopped_by == LEFT:
+    if run.stopped_by == LEFT or any(r.get("shrink", {}).get("stopped_by") == LEFT for r in rows):
         return failed(Reason.APP_NOT_RUNNING, f"{text}: a press left the app (a shot matched the HOME menu)", **data)
     if run.stopped_by == LAUNCH_FAILED:
         return failed(Reason.APP_NOT_RUNNING, f"{text}: the launch failed ({run.detail[:120]})", **data)
@@ -509,7 +609,9 @@ def build_explore_tools(services: Callable[[], ExploreServices]) -> list[ToolSpe
             store = TemplateStore(svc.templates())
             allow.check_app(manifest, store, console=True)  # first: the night-decision rule, the category bit, the template
             with svc.run_scope() as folder:
-                if resume_run is None and await svc.running(session, manifest):
+                if resume_run is not None:
+                    _check_resume(svc, resume_run, manifest, "n3ds_explore")  # before the backup: a wrong run sends nothing
+                if await svc.running(session, manifest):  # a resume too: the backup must not read a live app's save
                     return refused(Reason.APP_RUNNING, f"{plan.app} is already running; close it first (nothing was sent)")
                 backup = await allow.backup_save(svc.console.files, manifest, folder, cap_bytes=svc.console.files.cap_bytes)  # before any input
                 cfg = ConsoleConfig(folder.name, float(shot_every_s), float(hang_every_s), targets=picked, match=match, max_actions=max_actions)
@@ -534,6 +636,8 @@ def build_explore_tools(services: Callable[[], ExploreServices]) -> list[ToolSpe
             plan = _parse(svc, args, EMU_CAPS, emulator=True)
             manifest = _manifest(svc, plan.app)
             allow.check_app(manifest, TemplateStore(svc.templates()), console=False)
+            if resume_run is not None:
+                _check_resume(svc, resume_run, manifest, "n3ds_explore_emu")
             with heavy_lock(svc.state(), "n3ds_explore_emu"), svc.run_scope() as folder:
                 backend = svc.make_emulator_backend(manifest, start)
                 try:
@@ -583,16 +687,25 @@ def _unshrunk(found: Sequence[Finding], folder: Path) -> list[dict[str, Any]]:
     return rows
 
 
-async def _resume(svc: ExploreServices, backend: Any, manifest: Any, plan: Plan, folder: Path, backup: dict[str, Any] | None, *,
-                  console: bool, resume_run: str) -> ToolResult:
-    """Continue a stopped shrink from ``<runs>/<resume_run>/explore/shrink-<finding>.json`` (never while the latch is set: the gate
-    refuses that first). The earlier run's log and finding are read; the checkpoint's cache keeps tested candidates from replaying."""
+def _check_resume(svc: ExploreServices, resume_run: str, manifest: Any, tool: str) -> tuple[Path, dict[str, Any]]:
+    """The earlier run folder and its ``session.json``, refused unless it is a plain run name of the same app and the same tool (a
+    console call never resumes an emulator run, nor the reverse)."""
     if not PLAIN_NAME.match(resume_run):
         raise _bad("resume_run is the name of an earlier run folder")
     old = svc.runs_root() / resume_run
     session_json = _read_json(old, "session.json")
     if session_json.get("app") != manifest.name:
         raise _bad("that run explored a different app")
+    if session_json.get("tool") != tool:
+        raise _bad(f"that run was made by {session_json.get('tool')}, not {tool}")
+    return old, session_json
+
+
+async def _resume(svc: ExploreServices, backend: Any, manifest: Any, plan: Plan, folder: Path, backup: dict[str, Any] | None, *,
+                  console: bool, resume_run: str) -> ToolResult:
+    """Continue a stopped shrink from ``<runs>/<resume_run>/explore/shrink-<finding>.json`` (never while the latch is set: the gate
+    refuses that first). The earlier run's log and finding are read; the checkpoint's cache keeps tested candidates from replaying."""
+    old, session_json = _check_resume(svc, resume_run, manifest, "n3ds_explore" if console else "n3ds_explore_emu")
     log = ExploreLog.from_json(_read_json(old, "log.json"))
     data = _read_json(old, f"finding-{plan.finding}.json")
     try:

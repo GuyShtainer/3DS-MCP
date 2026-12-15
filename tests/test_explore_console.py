@@ -191,8 +191,20 @@ def fake_specs() -> list[Any]:
 class FakeCatch:
     """The catch session as ``CatchView`` shows it: always the world's current app."""
 
-    def __init__(self, world: World) -> None:
+    def __init__(self, world: World, lag_polls: int = 0) -> None:
         self.world = world
+        self.lag_polls = lag_polls  # how many looks at ``stops_collected`` pass before a stop counts as collected
+        self._looks: tuple[Any, int] = (None, 0)
+
+    @property
+    def stops_collected(self) -> int:
+        """The catch sets ``stopped`` first and collects later: the count passes 0 only after ``lag_polls`` looks at this stop."""
+        app = self.world.app
+        if app.stop is None:
+            return 0
+        seen = self._looks[1] + 1 if self._looks[0] is app else 1
+        self._looks = (app, seen)
+        return 1 if seen > self.lag_polls else 0
 
     @property
     def state(self) -> str:
@@ -216,6 +228,8 @@ class FakeCatch:
         stop = self.world.app.stop
         if stop is None:
             return {}
+        if self.lag_polls and (self._looks[0] is not self.world.app or self._looks[1] <= self.lag_polls):
+            return {}  # the stop is seen but not collected yet
         frames = [f"{stop.pc:#x} {stop.function}+0x8 (kit.c:1)", "0x00100100 main+0x20 (main.c:3)"]
         return {"kind": self.kind, "signal": stop.signal, "thread": "77", "pc": stop.pc, "frames": frames}
 

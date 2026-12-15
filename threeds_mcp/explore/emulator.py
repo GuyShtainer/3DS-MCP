@@ -13,6 +13,7 @@ buttons and touch rows only). A core older than lazpy.3 cannot take the two flag
 from __future__ import annotations
 
 import dataclasses
+import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -27,6 +28,7 @@ from threeds_mcp.server.results import Reason, Refused
 DEFAULT_RECIPE = "explore"  # the name the factory gets for the app (its ``app`` callable maps it to a build)
 SWIPE_STEP_FRAMES = 2  # a swipe moves the touch point every 2 frames
 _OLD_CORE = "NeedsLazpyCore"
+REPLAY_S_DEFAULT = 60.0  # the estimate of one replay's wall time until one has been measured
 
 Row = tuple[Any, ...]
 
@@ -100,6 +102,11 @@ class EmulatorBackend:
                  *, recipe: str = DEFAULT_RECIPE, host: str = "pc") -> None:
         self._factory, self._args, self._start, self._symbolize = harness_factory, dict(app_args), start, symbolize
         self._recipe, self._host = recipe, host
+        self._walls: list[float] = []
+
+    def estimate_s(self, _last_t_ms: int, _n_inputs: int, _watch_s: float) -> float:
+        """The largest measured replay wall time (``REPLAY_S_DEFAULT`` until one is measured): a replay is started only if it fits."""
+        return max(self._walls) if self._walls else REPLAY_S_DEFAULT
 
     async def reset(self) -> None:
         """Nothing to do: every replay boots its own emulator from the start state."""
@@ -126,12 +133,14 @@ class EmulatorBackend:
         timeline = self._timeline(log, watch_s)
         harness = self._harness()
         timeline = dataclasses.replace(timeline, frames=max(timeline.frames, harness.min_frames))
+        began = time.monotonic()
         try:
             job = await anyio.to_thread.run_sync(harness.run_job, timeline)
         except EmulatorUnavailable as exc:
             if _OLD_CORE in str(exc):
                 raise EmulatorUnavailable("explore on the emulator needs core lazpy.3 or later (stop_on_fault and exact_inputs)") from exc
             raise
+        self._walls.append(time.monotonic() - began)
         return _outcome(job, self._symbolize)
 
 

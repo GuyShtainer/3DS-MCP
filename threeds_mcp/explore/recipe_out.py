@@ -38,6 +38,7 @@ class Finding:
     kind: str
     signature: Signature
     function: str = ""
+    unconfirmed: bool = False  # saved without a confirming replay: the title and the first comment say so
 
 
 @dataclass(frozen=True)
@@ -125,12 +126,14 @@ def _check_step(kind: str) -> list[dict[str, Any]]:
 
 
 def _title(finding: Finding) -> str:
-    return printable(f"explore {finding.kind} {finding.function}".strip(), TITLE_MAX)
+    tag = " (unconfirmed)" if finding.unconfirmed else ""
+    return printable(f"explore {finding.kind} {finding.function}".strip(), TITLE_MAX - len(tag)) + tag
 
 
 def render(name: str, manifest: Any, finding: Finding, steps: Sequence[dict[str, Any]]) -> str:
     """The recipe text. Every value goes through ``quote``, so a hostile function name stays inside its string or comment."""
     head = [
+        *(["# UNCONFIRMED: the failure was seen once and never replayed"] if finding.unconfirmed else []),
         f"# explore finding {finding.n}, expected signature: {printable(finding.signature, COMMENT_MAX)}",
         "format = 1",
         f"name = {quote(name)}",

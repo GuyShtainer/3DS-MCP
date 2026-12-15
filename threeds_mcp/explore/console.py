@@ -26,6 +26,7 @@ from threeds_mcp.explore.model import GEN_VERSION, Action, Event, ExploreLog, Ou
 from threeds_mcp.explore.shrink import OTHER, REPRODUCED, Verdict, stop, unknown
 from threeds_mcp.explore.signature import Signature
 from threeds_mcp.gdb.catch import DETACHABLE_STOPS
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.screens.image import ImageError, decode_png
 from threeds_mcp.screens.templates import DEFAULT_TOLERANCE, TemplateError, match_score
 from threeds_mcp.server.gate import StepOutcome, StepTag
@@ -35,6 +36,8 @@ START_NAME = "cold_launch_catch"
 POLL_S = 1.0  # the longest sleep between two looks at the catch state
 RESET_S_DEFAULT = 60.0  # plan section 4: the reset estimate until one is measured
 INPUT_S_DEFAULT = 1.0
+COLLECT_WAIT_S = 30.0  # the longest wait for the catch to finish reading a stop (registers and stacks over the link); plan m19
+COLLECT_POLL_S = 0.5
 INPUT_TOOLS = ("n3ds_press", "n3ds_touch", "n3ds_swipe", "n3ds_sequence")
 STEP_TOOLS = {"press": "n3ds_press", "touch": "n3ds_touch", "swipe": "n3ds_swipe", "sequence": "n3ds_sequence"}
 NEEDED_TOOLS = (*INPUT_TOOLS, "n3ds_screenshot", "n3ds_hang_check", "n3ds_catch_log", "n3ds_processes", "n3ds_kill", "n3ds_launch")
@@ -44,7 +47,7 @@ ENDS = ("time", "max_actions", "done", "left", "latched", "input_failed", "launc
 
 class ConsoleStop(Exception):
     """A replay or reset that ends the whole shrink: ``reason`` is ``stuck_stop``, ``close_failed``, ``launch_failed``,
-    ``input_failed`` or ``cancelled``. The caller turns it into ``shrink.stop(reason, detail)``."""
+    ``input_failed``, ``left`` (a replay reached the HOME menu) or ``cancelled``. The caller turns it into ``shrink.stop(reason, detail)``."""
 
     def __init__(self, reason: str, detail: str = "") -> None:
         super().__init__(f"{reason}: {detail}")
@@ -77,6 +80,7 @@ class CatchView(Protocol):
     ended: Any
     last_summary: Mapping[str, Any]
     last_stop: Any
+    stops_collected: int
 
     def hang_rows(self) -> Sequence[Mapping[str, Any]]: ...
 
@@ -91,6 +95,7 @@ class ConsoleConfig:
     match: str = "frames"
     max_actions: int = 2000
     pace_s: float = 3.0
+    collect_wait_s: float = COLLECT_WAIT_S
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = anyio.sleep
 
@@ -135,6 +140,7 @@ class _Run:
     findings: list[Finding] = field(default_factory=list)
     shot_due: float = 0.0
     hang_due: float = 0.0
+    collected0: int = 0  # the catch's ``stops_collected`` when the run was armed
     shots: int = 0
     hang_checks: int = 0
     end: str | None = None
@@ -227,6 +233,7 @@ class ConsoleBackend:
 
     def _arm(self, run: _Run) -> None:
         run.t0 = self.cfg.clock()
+        run.collected0 = int(self.catch.stops_collected)
         run.shot_due, run.hang_due = self.cfg.shot_every_s * 1000.0, self.cfg.hang_every_s * 1000.0
 
     # ---- reading the catch -------------------------------------------------------------------------------------------------
@@ -242,7 +249,7 @@ class ConsoleBackend:
                 return True
             return await self._exited(run, why)
         if view.state == "stopped":
-            self._stopped(run)
+            await self._stopped(run)
             return True
         return False
 
@@ -251,7 +258,18 @@ class ConsoleBackend:
         await self._call("n3ds_catch_log", {"kind": "stops", "tail": 1}, soft=True, acts=False, step_id=f"lost{self._index}")
         raise Unknown(Reason.CATCH_LOST, f"the catch was lost ({why[:120]})")
 
-    def _stopped(self, run: _Run) -> None:
+    async def _await_collected(self, run: _Run) -> None:
+        """Plan m19: the catch sets ``state = stopped`` first and fills ``last_summary`` only when its collect is done. Wait (bounded)
+        for ``stops_collected`` to pass the run's start value; a timeout is UNKNOWN (``_Halt("latched")``), never a stop with no summary."""
+        waited = 0.0
+        while int(self.catch.stops_collected) <= run.collected0:
+            if waited >= self.cfg.collect_wait_s:
+                raise _Halt("latched", f"the catch stopped but did not finish collecting the stop within {self.cfg.collect_wait_s:.0f} s")
+            await self.cfg.sleep(COLLECT_POLL_S)
+            waited += COLLECT_POLL_S
+
+    async def _stopped(self, run: _Run) -> None:
+        await self._await_collected(run)
         view = self.catch
         summary = dict(view.last_summary)
         registers = dict(getattr(view.last_stop, "registers", None) or {})
@@ -270,7 +288,8 @@ class ConsoleBackend:
     async def _exited(self, run: _Run, why: str) -> bool:
         listed = await self._call("n3ds_processes", {}, soft=True, acts=False, step_id=f"exit{self._index}-processes")
         rows = listed.result.data.get("processes") or []
-        still = any(r.get("name") == self.manifest.process_name for r in rows if isinstance(r, Mapping))
+        wanted = process_key(str(self.manifest.process_name))
+        still = any(process_key(str(r.get("name"))) == wanted for r in rows if isinstance(r, Mapping))
         await self._shot(run)
         if run.end is not None:
             return True
@@ -325,7 +344,11 @@ class ConsoleBackend:
         if result.data.get("hung") is not True:
             self._event(run, "hang_check", hung=False)
         elif result.data.get("source") == "probe":
-            signature = sigmod.from_hang(self.catch.hang_rows())
+            try:
+                rows = self.catch.hang_rows()
+            except LookupError as exc:  # a hang whose threads cannot be read is unclear: UNKNOWN, never an empty signature
+                raise _Halt("latched", f"the hang report could not be read ({exc})") from exc
+            signature = sigmod.from_hang(rows)
             self._record_stop(run, Outcome(signature, self._ms(run), "hang", {"threads": result.data.get("threads")}, "detachable"))
         else:
             self._event(run, "suspected_hang")  # a screenshot hang is never a finding and never shrunk (plan Q2)
@@ -480,11 +503,13 @@ class ConsoleBackend:
         self.last_run = run
         if run.end == "latched":
             raise ConsoleLatched(run.detail)
+        if run.end == "left":
+            raise ConsoleStop("left", run.detail)
         if run.end in ("input_failed", "launch_failed", "cancelled"):
             raise ConsoleStop(run.end, run.detail)
         if run.outcome is not None:
             return run.outcome
-        return Outcome(None, self._ms(run), "left" if run.end == "left" else "none", {}, "none")
+        return Outcome(None, self._ms(run), "none", {}, "none")
 
 
 def _to_exception(halt: _Halt) -> Exception:
