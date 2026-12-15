@@ -27,6 +27,7 @@ def run_ping(host: str) -> bool:
     try:
         done = subprocess.run(
             ["/sbin/ping", "-c", "1", "-t", "1", host],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=PING_TIMEOUT_S,
