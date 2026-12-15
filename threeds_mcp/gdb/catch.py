@@ -260,8 +260,10 @@ class SampleRead:
 
 
 def _sample_registers(regs: dict[str, int]) -> dict[str, int]:
-    """The five registers a sample keeps (fp is r11); a missing one is left out."""
-    names = (("pc", "pc"), ("lr", "lr"), ("sp", "sp"), ("fp", "r11"), ("cpsr", "cpsr"))
+    """The registers a sample keeps: pc, lr, sp, cpsr, r0-r12 and ``fp`` (an alias of r11); a missing one is left out. Thumb code keeps
+    its frame pointer in r7 and any callee-saved register can be a CFA base, so the unwinder gets them all (they come free in the reply;
+    the plan reads the full set, sections 2.4 and 3)."""
+    names = (("pc", "pc"), ("lr", "lr"), ("sp", "sp"), ("fp", "r11"), ("cpsr", "cpsr"), *((f"r{i}", f"r{i}") for i in range(13)))
     return {out: regs[src] for out, src in names if src in regs}
 
 
@@ -1166,8 +1168,14 @@ class CatchSession:
         if not self._no_xfer_threads:
             reply = await self.request("qXfer:threads:read::0,fff", "xfer")
             if reply[:1] in (b"m", b"l"):
-                return [t.id for t in parse_threads_xml(unescape(reply[1:]).decode("ascii", "replace")) if _THREAD_ID.fullmatch(t.id)]
-            self._no_xfer_threads = True
+                try:
+                    found = [t.id for t in parse_threads_xml(unescape(reply[1:]).decode("ascii", "replace")) if _THREAD_ID.fullmatch(t.id)]
+                except RspError:  # a malformed list: remembered, and the thread-info packets answer instead (the plan's fallback)
+                    self._no_xfer_threads = True
+                else:
+                    return found[:64]
+            else:
+                self._no_xfer_threads = True
         ids: list[str] = []
         packet = "qfThreadInfo"
         for _ in range(THREAD_LIST_MAX_PACKETS):
@@ -1185,8 +1193,12 @@ class CatchSession:
         if not self._no_xfer_map:
             reply = await self.request("qXfer:memory-map:read::0,fff", "xfer")
             if reply[:1] in (b"m", b"l"):
-                return parse_memory_map_xml(unescape(reply[1:]).decode("ascii", "replace"))
-            self._no_xfer_map = True
+                try:
+                    return parse_memory_map_xml(unescape(reply[1:]).decode("ascii", "replace"))
+                except RspError:  # a malformed map: remembered, and ``getmemregions`` answers instead
+                    self._no_xfer_map = True
+            else:
+                self._no_xfer_map = True
         reply = await self.request(GETMEMREGIONS, "hex")
         if not reply or reply[:1] == b"E":
             return None
@@ -1254,7 +1266,10 @@ class CatchSession:
         ids: list[str] = list(threads or [])
         if threads is not None and (not ids or periodic):
             if not may_read():
-                return SampleRead("taken", stop_thread=stop_id, cut=True, regions=None if regions is None else tuple(regions))
+                kept = ()  # the stop thread's registers came free in the stop reply: a cut loses the others, not this one
+                if stop is not None and stop.registers:
+                    kept = (ThreadSample(stop_id, _sample_registers(stop.registers), b"", ""),)
+                return SampleRead("taken", kept, stop_thread=stop_id, cut=True, regions=None if regions is None else tuple(regions))
             ids = await self._sample_threads()
             periodic = True  # the map is refreshed with the thread list
         use: list[Any] | None = None if regions is None else list(regions)
@@ -1277,9 +1292,9 @@ class CatchSession:
             if others:
                 start = self._sample_cursor % len(others)
                 chosen = (others[start:] + others[:start])[: SAMPLE_THREADS_MAX - 1]
-                self._sample_cursor += len(chosen)
             else:
                 chosen = []
+            read_count = 0  # the cursor moves past the threads read, not past the ones chosen: a cut sample picks up where it stopped
             switched = False
             for tid in chosen:
                 if not may_read():
@@ -1292,6 +1307,7 @@ class CatchSession:
                     if not may_read():
                         cut = True
                         break
+                    read_count += 1
                     reply = await self.request("g", "hex")
                     if reply[:1] == b"E":
                         refresh_threads = True
@@ -1301,6 +1317,7 @@ class CatchSession:
                     taken.append((tid, self._decode_g(reply), ""))
                 except (RspReplyError, ValueError) as exc:
                     taken.append((tid, {}, type(exc).__name__))
+            self._sample_cursor += read_count
             if switched and not cut and _THREAD_ID.fullmatch(stop_id) and may_read():
                 with contextlib.suppress(RspReplyError):
                     await self.request(f"Hg{stop_id}", "ok")

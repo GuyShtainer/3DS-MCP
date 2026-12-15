@@ -360,3 +360,60 @@ async def test_only_whitelisted_packets_are_sent(tmp_path) -> None:
         assert got and got[-1] == "c"
         assert all(packet_allowed(p) for p in got), [p for p in got if not packet_allowed(p)]
         assert all(packet_allowed(p) for p in rig.session.sent)
+
+
+async def test_round_robin_moves_past_the_threads_read_only(tmp_path) -> None:
+    """m1: a sample cut after 3 reads advances the cursor by 3, so the next one starts at the 4th other thread. Mutation: advance by the
+    whole chosen slice."""
+    async with catch_rig(tmp_path) as rig:
+        ids = arm(rig, [0x100000 + 4 * n for n in range(20)])
+        await run_session(rig)
+        calls = 0
+
+        def three_reads() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls <= 7  # the list, then (before Hg, before g) for three threads
+
+        first = await sample(rig.session, threads=[], may_read=three_reads)
+        assert first.cut and [t.tid for t in first.threads][1:] == ids[1:4]
+        second = await sample(rig.session, threads=list(first.thread_ids), regions=first.regions)
+        assert [t.tid for t in second.threads][1] == ids[4]
+
+
+async def test_a_cut_at_the_thread_list_keeps_the_stop_threads_registers(tmp_path) -> None:
+    """m2: ``may_read`` false before the thread list still returns the stop thread's registers. Mutation: return no threads."""
+    async with catch_rig(tmp_path) as rig:
+        arm(rig, PCS)
+        await run_session(rig)
+        read = await sample(rig.session, threads=[], may_read=lambda: False)
+        assert read.cut and len(read.threads) == 1 and read.threads[0].registers["pc"] == PCS[0]
+
+
+async def test_a_malformed_thread_or_map_list_falls_back(tmp_path) -> None:
+    """m3: a thread row with no id, or a memory row with no start, is not a raw RspError: the stub's other packets answer, and the
+    session remembers. Mutation: remove the ``except RspError`` of either."""
+    async with catch_rig(tmp_path) as rig:
+        ids = arm(rig, PCS)
+        await run_session(rig)
+        real = rig.session.request
+
+        async def request(packet: str, *args, **kwargs):
+            if packet.startswith("qXfer:threads"):
+                return b'm<threads><thread core="0"/></threads>'
+            if packet.startswith("qXfer:memory-map"):
+                return b'm<memory-map><memory type="ram"/></memory-map>'
+            return await real(packet, *args, **kwargs)
+
+        rig.session.request = request  # type: ignore[method-assign]
+        read = await sample(rig.session, threads=[], stack=64)
+        assert read.thread_ids == tuple(ids) and read.threads[0].stack
+        assert rig.session._no_xfer_threads and rig.session._no_xfer_map  # noqa: SLF001
+
+
+def test_a_sample_keeps_r7_and_the_other_low_registers() -> None:
+    """m6: Thumb code keeps its frame pointer in r7. Mutation: the old five-register list."""
+    from threeds_mcp.gdb.catch import _sample_registers  # noqa: PLC2701
+
+    kept = _sample_registers({"pc": 1, "sp": 2, "lr": 3, "cpsr": 4, "r7": 7, "r11": 11, "r12": 12})
+    assert kept["r7"] == 7 and kept["r12"] == 12 and kept["fp"] == 11
