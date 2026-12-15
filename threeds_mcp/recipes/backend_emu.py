@@ -165,7 +165,9 @@ class LazpyHarness:
     """``Harness`` over libazahar-py's public API: ``Emulator``, ``Buttons``, ``Touch``, ``run`` and ``shot``, ``memory.read``.
     The package is imported when the object is made, never at import of this module."""
 
-    def __init__(self, app: Path, workdir: Path, *, sd_seed: Path | None = None, audio: bool = False) -> None:
+    def __init__(self, app: Path, workdir: Path, *, sd_seed: Path | None = None, audio: bool = False, lead_frames: int = 0,
+                 lead_inputs: Sequence[Sequence[Any]] = (), start_info: Mapping[str, Any] | None = None) -> None:
+        self.start_info = None if start_info is None else dict(start_info)  # EMU-STATES: how this run began (a walk, on the Mac)
         self._audio_on = audio
         self._audio_bytes = bytearray()
         self._audio_rate = 0
@@ -181,6 +183,20 @@ class LazpyHarness:
             self._emu = libazahar.Emulator(app, workdir, sd_seed=sd_seed)
         except libazahar.LibAzaharError as exc:
             raise EmulatorUnavailable(f"the emulator did not start: {str(exc)[:120]}") from exc
+        if lead_frames:  # EMU-STATES: the named state's own recipe (its inputs at their frames), before anything the plan does
+            self._run(int(lead_frames), inputs=self._lead(lead_inputs))
+
+    def _lead(self, rows: Sequence[Sequence[Any]]) -> list[tuple[int, Any]]:
+        out: list[tuple[int, Any]] = []
+        for row in rows:
+            kind = row[1]
+            if kind == "b":
+                out.append((int(row[0]), self._mask(row[2])))
+            elif kind == "t":
+                out.append((int(row[0]), self._lib.Touch(int(row[2]), int(row[3]))))
+            else:
+                out.append((int(row[0]), self._lib.Touch.up))
+        return out
 
     def _guard(self, fn: Callable[..., Any], *args: Any, **kw: Any) -> Any:
         try:
@@ -271,7 +287,7 @@ def skip_unsupported(plan: Plan, audio: bool = True) -> tuple[Plan, tuple[str, .
     for item in plan.steps:
         do = item.step.do
         wants_catch = do == "launch" and any(bool(c.args.get("catch")) for c in item.calls)
-        room = do == "audio" and item.step.params.get("input", "cable") != "cable"  # no room on the emulator
+        room = do == "audio" and item.step.params.get("input", "cable") not in ("cable", "link")  # no room on the emulator; the link is the cable there (SW-2c)
         if item.skipped or (do in SUPPORTED_DO and not wants_catch and not room):
             if do == "sleep" and not item.calls and not item.skipped:  # N2: the emulator's app runs on during a sleep, as the console's does
                 item = dataclasses.replace(item, calls=(PlannedCall(SLEEP_TOOL, {"seconds": float(item.step.params["seconds"])}, 0.0),))
@@ -329,6 +345,7 @@ class EmuExecutor:
         self._shots = 0
         self.tools_called: list[str] = []
         self.audio_spans: dict[str, tuple[int, int]] = {}  # step id to the guest frames its audio window ran
+        self.start_info: Mapping[str, Any] | None = None  # EMU-STATES: how the launched harness began (set at the launch)
         self._table: dict[str, Callable[[Mapping[str, Any]], Awaitable[ToolResult]]] = {
             "n3ds_launch": self._launch, "n3ds_kill": self._kill, "n3ds_press": self._press, "n3ds_sequence": self._sequence,
             "n3ds_touch": self._touch, "n3ds_swipe": self._swipe, SLEEP_TOOL: self._sleep, AUDIO_TOOL: self._audio,
@@ -374,6 +391,10 @@ class EmuExecutor:
             return refused(Reason.INTERNAL, f"a catch is {SKIP_WHY}")
         if self._harness is None:
             self._harness = await self._run(self._open)
+            start = getattr(self._harness, "start_info", None)
+            self.start_info = dict(start) if isinstance(start, Mapping) else None
+            if self.start_info is not None and self.start_info.get("from") == "state":
+                return _tagged(f"loaded state {self.start_info['name']} on the emulator (its boot was not run)", launched=True)
         return _tagged("launched on the emulator", launched=True)
 
     async def _kill(self, args: Mapping[str, Any]) -> ToolResult:  # noqa: ARG002
@@ -491,6 +512,8 @@ class EmuRun:
     skipped: tuple[str, ...]
     records: tuple[StepRecord, ...]
     audio_spans: Mapping[str, tuple[int, int]] = dataclasses.field(default_factory=dict)  # K13b: step id to the frames its audio window ran
+    start: Mapping[str, Any] | None = None  # EMU-STATES: how the emulator began (``from`` "state" or "walk"); None when the recipe named no start state
+    host: str = ""  # the host the batch job reported (the last job's, after a walk)
 
 
 async def _no_catch() -> str:
@@ -520,7 +543,7 @@ async def run_emulator(
     kw: dict[str, Any] = {
         "digest_now": lambda: skipped_plan.digest, "catch_state": _no_catch, "left_on": lambda: (), "overrides_left": lambda: (),
         "state_check": lambda: None, "ledger_tags": lambda: (), "emulator": True, "folder": folder, "console_id": ROUTE,
-        "results_context": lambda: ResultsContext(build_id=build_id, route=ROUTE),
+        "results_context": lambda: ResultsContext(build_id=build_id, route=ROUTE, emulator_start=executor.start_info),
     }
     if max_run_s is not None:
         kw["max_run_s"] = max_run_s
@@ -547,7 +570,7 @@ async def run_emulator(
                     await anyio.to_thread.run_sync(before_close, executor.harness)
             finally:  # a raising before_close never leaves the instance open (S2)
                 await anyio.to_thread.run_sync(executor.close)
-    return EmuRun(folder, ended.verdict, ended.reason, skipped, tuple(runner.records), dict(executor.audio_spans))
+    return EmuRun(folder, ended.verdict, ended.reason, skipped, tuple(runner.records), dict(executor.audio_spans), executor.start_info)
 
 
 __all__ = [

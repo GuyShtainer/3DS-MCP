@@ -235,7 +235,11 @@ def test_parse_down_edges_ignores_half_lines_other_keys_and_up_edges():
 
 def test_the_edges_path_is_the_test_apps_log_dir():
     source = (ROOT / "testapp" / "source" / "main.c").read_text()
-    log_dir = re.search(r'#define LOG_DIR "sdmc:([^"]+)"', source)
+    # LOG_DIR is MCP_LOG_DIR since the fixture build (K11-FIXTURE): the release value is appident.h's #else branch.
+    assert re.search(r"#define LOG_DIR MCP_LOG_DIR\b", source)
+    ident = (ROOT / "testapp" / "source" / "appident.h").read_text()
+    release = ident.split("#else", 1)[1].split("#endif", 1)[0]
+    log_dir = re.search(r'#define MCP_LOG_DIR "sdmc:([^"]+)"', release)
     assert log_dir is not None and echo.EDGES_PATH == log_dir.group(1) + "/edges.csv"
     from tests.fakes.manifests import TESTAPP  # noqa: PLC0415
 

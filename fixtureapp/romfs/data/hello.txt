@@ -1,0 +1,1 @@
+fixture romfs data v1: the original bytes of the 3DS-MCP fixture title.

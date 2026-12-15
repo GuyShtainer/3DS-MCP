@@ -96,7 +96,7 @@ def test_every_step_type_names_its_tools_and_kind_as_the_table_does():
     assert {d for d, t in STEP_TYPES.items() if t.timed_ok} == {"press", "sequence", "touch", "swipe", "home", "sleep", "launch"}
     assert {d for d, t in STEP_TYPES.items() if t.test_app_only} == {"clock"}
     assert {d for d, t in STEP_TYPES.items() if t.needs_catch} == {"hang", "break", "watchpoint", "var", "wait_global"}
-    assert {d for d, t in STEP_TYPES.items() if t.no_catch} == {"install", "save_copy", "kit_save"}
+    assert {d for d, t in STEP_TYPES.items() if t.no_catch} == {"install", "save_copy", "kit_save", "reset", "threedsx"}
     assert {d for d, t in STEP_TYPES.items() if t.may_stop_catch} == {"break", "watchpoint"}
 
 

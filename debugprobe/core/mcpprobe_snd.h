@@ -19,6 +19,7 @@
 #define MCPPROBE_SND_CHUNK_MAX (MCPPROBE_SND_HDR_BYTES + MCPPROBE_SND_PAYLOAD_MAX) /* 65,520 */
 #define MCPPROBE_SND_ANSWER_BYTES 28u
 #define MCPPROBE_SND_QUIET_MS 250u        /* no frame for this long: ndsp stopped / a part chunk closes */
+#define MCPPROBE_SND_STOP_MS 40u          /* a still offset this long (two drain periods) is an ndsp stop, bit 2 (m2) */
 #define MCPPROBE_SND_SEEN_MS 50u          /* snd_state bit 1 */
 #define MCPPROBE_SND_KEEP_MIN 4u
 #define MCPPROBE_SND_KEEP_MAX 64u
@@ -52,6 +53,7 @@ typedef struct {
 	uint64_t w_abs, r_abs; /* frames the writer has written / the reader has taken, since the baseline (laps included) */
 	uint64_t last_tick, moved_tick;
 	uint32_t still_susp;  /* the app was suspended at some wake while offset stood still */
+	uint32_t still_seen;  /* offset stood still at some wake since it last moved */
 	uint32_t based;
 } mcpprobe_snd_adv;
 
@@ -145,6 +147,7 @@ typedef struct mcpprobe_snd {
 
 	/* the probe thread's keep-window work */
 	uint32_t newest_s, newest_q, newest_n, have_newest;
+	uint32_t sd_lost; /* ring frames of chunks the card refused (m3), added here by the probe thread, taken by the drain at its next wake */
 	char sweep_names[6][MCPPROBE_SND_NAME_LEN + 1u]; /* the names one keep-window pass will delete */
 	uint32_t sweep_n;
 } mcpprobe_snd;

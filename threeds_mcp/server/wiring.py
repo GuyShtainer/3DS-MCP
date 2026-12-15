@@ -42,6 +42,7 @@ from threeds_mcp.config import (
     ConfigError,
     config_dir,
     loopback_port,
+    profiles_dir,
     resolve_host,
     state_dir,
 )
@@ -582,7 +583,7 @@ def _reset_deps(specs: list[ToolSpec], client: GdbClient, jobs: TreeJobs, grants
         launch=lambda session, app, catch: fn["n3ds_launch"](session, app, catch),
         time_offset=lambda session, app, ms: fn["n3ds_probe_override"](session, app, {"time_offset_ms": ms}),
         granted=lambda: grants.folders, save=None,  # K10 sets save; until then the save part is REFUSED kit_absent
-        profiles_dir=lambda: config_dir() / "profiles", state_dir=state_dir,
+        profiles_dir=profiles_dir, state_dir=state_dir,
     )  # fmt: skip
 
 

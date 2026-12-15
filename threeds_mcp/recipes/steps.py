@@ -28,7 +28,9 @@ from threeds_mcp.gdb.client import CLEANUP_BOUND_S
 from threeds_mcp.gdb.inspect import WAIT_OPS, WAIT_POLL_MS_MAX, WAIT_POLL_MS_MIN, WAIT_TIMEOUT_MAX_S
 from threeds_mcp.gdb.tools import RESUME_PROOF_LIMIT_S
 from threeds_mcp.idents import MAX_IDENT_CHARS
+from threeds_mcp.install import threedslink as _tl
 from threeds_mcp.link import client as _link
+from threeds_mcp.reset_to import PROFILE_NAME
 from threeds_mcp.screens import audio as _audio
 from threeds_mcp.screens import consent as _consent
 from threeds_mcp.screens import stimuli as _stimuli
@@ -53,6 +55,8 @@ SCREEN_OVERRUN_S = SHIELD_MARGIN_S + CLEANUP_LIMIT_S  # the macro's critical sec
 # The install runs on the link in a worker thread that cannot be cut (``LinkRunner.run``); its own limit ends it before the tool's
 # deadline, so what is left past the deadline is the one frame wait it may be inside (the link's read timeout) plus one poll.
 INSTALL_OVERRUN_S = _link.IO_TIMEOUT_S + _link.POLL_S  # 11 s
+# The .3dsx send's connect and answer waits run in a worker thread that the gate's cut cannot interrupt (threedslink).
+THREEDSX_OVERRUN_S = _tl.CONNECT_TIMEOUT_S + _tl.ANSWER_TIMEOUT_S  # 35 s
 
 OPS = ("==", "!=", "<", "<=", ">", ">=")
 ADVANCES = "advances"
@@ -98,7 +102,7 @@ def _int(low: int, high: int) -> Callable[[Any], int]:
 
 def _audio_seconds(value: Any) -> float:
     """``n3ds_audio_capture``'s own range for the cable, read at check time (S3): a retuned cap reaches recipes with no edit here. A
-    recipe's audio step is cable only (the room microphone is K14's: the schema refuses it), so the bound is the cable's cap
+    recipe's audio step is the cable or the link (the room microphone is K14's: the schema refuses it), so the bound is the cable's cap
     (K13b ruling 1: a 120 s drift clip needs it); a room step is refused whatever its length."""
     return _number(_audio.MIN_SECONDS, _audio.MAX_CABLE_SECONDS)(value)
 
@@ -167,6 +171,16 @@ def _absolute_file(what: str) -> Callable[[Any], str]:
         return value
 
     return check
+
+
+def _threedsx_args(value: Any) -> list[str]:
+    """The args of a threedsx step: a list of at most ``MAX_ARGS`` printable ASCII strings of at most ``MAX_ARG_CHARS`` characters."""
+    if not isinstance(value, list) or len(value) > _tl.MAX_ARGS:
+        raise ParamError(f"args is a list of at most {_tl.MAX_ARGS} strings")
+    for item in value:
+        if not isinstance(item, str) or len(item) > _tl.MAX_ARG_CHARS or not item.isascii() or not item.isprintable():
+            raise ParamError(f"each arg is printable ASCII text of at most {_tl.MAX_ARG_CHARS} characters")
+    return list(value)
 
 
 def _buttons(value: Any) -> list[str]:
@@ -534,11 +548,16 @@ STEP_TYPES: Mapping[str, StepType] = MappingProxyType(dict([
     _t("override_clear", ("n3ds_probe_override_clear",), "act", final_ok=True),
     _t("script", ("n3ds_probe_script",), "act",
        params=(Param("file", _pattern(re.compile(r".+"), "a script file path"), True, frozenset({"text"})),)),
-    _unbuilt("reset", "n3ds_reset_to", "irreversible"),
+    _t("reset", ("n3ds_reset_to",), "irreversible", no_catch=True, overrun_s=max(GDB_OVERRUN_S, INSTALL_OVERRUN_S),
+       params=(Param("profile", _pattern(PROFILE_NAME, "a profile name"), True),)),
+    _t("threedsx", ("n3ds_3dsx_run",), "irreversible", no_catch=True, overrun_s=THREEDSX_OVERRUN_S,
+       params=(Param("file", _pattern(re.compile(r".+"), "a .3dsx file path"), True, frozenset({"text"})),
+               Param("args", _threedsx_args), Param("stdio", _bool)),
+       retired_keys=(("route", "the threedsx step always uses route 3dslink"),)),
     _unbuilt("plugin", "n3ds_plugin_run", "irreversible", rev3=True),
     _unbuilt("mod", "n3ds_mod_run", "irreversible", rev3=True),
     _t("audio", ("n3ds_audio_capture",), "observe",
-       params=(Param("seconds", _audio_seconds), Param("input", _enum("cable", "room")))),
+       params=(Param("seconds", _audio_seconds), Param("input", _enum("cable", "room", "link")))),
     _t("picture", ("n3ds_show_picture",), "host", local=True,
        params=(Param("file", _absolute_file("a picture file")), Param("qr_text", _qr_text), Param("seconds", _stimulus_seconds))),
     _t("sound", ("n3ds_play_sound",), "host", local=True,
@@ -571,6 +590,15 @@ SCREEN_STEPS = frozenset({"screenshot", "wait_change", "expect_screen"})
 REPEAT_KINDS = frozenset({"screenshot", "expect_probe", "hang", "health", "preflight", "var", "wait_global"})
 REPEAT_EVERY_RANGE = (1, 60)
 FSMATRIX_NAME = "fsmatrix.csv"  # always held, whatever log_read_running says (PLAN 4.6.4, review 2 m8)
+
+
+SAVE_WRITE_OPS = ("in", "ext_in", "wipe")
+
+
+def needs_irreversible(step: Any) -> bool:
+    """True when ``step`` changes the console for good and so needs the recipe header ``needs = ["irreversible"]``."""
+    return step.type.built and (step.do in {"reset", "threedsx", "plugin", "mod"}
+                                or (step.do == "kit_save" and step.params.get("op") in SAVE_WRITE_OPS))
 
 
 def acts(do: str) -> bool:

@@ -33,6 +33,7 @@ from threeds_mcp.appprobe.ring import FrameEntry, RingDump
 from threeds_mcp.recipes import emu_seed
 from threeds_mcp.recipes.backend_emu import HarnessFactory
 from threeds_mcp.recipes.backend_emu_batch import batch_factory
+from threeds_mcp.recipes.emu_states import states_root
 from threeds_mcp.recipes.emu_tool import HIDDEN, Seams
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.recipes.ring_compare import RingWhere
@@ -116,7 +117,7 @@ def audio_files_of(records: Sequence[Any]) -> dict[str, str]:
     return out
 
 
-HARNESS_ONLY_ARGS = frozenset({"audio", "plant"})  # emulator-side switches in the factory args: not recipe inputs
+HARNESS_ONLY_ARGS = frozenset({"audio", "plant", "emu_start"})  # emulator-side switches in the factory args: not recipe inputs
 
 
 class EmuBinding:
@@ -238,7 +239,14 @@ class EmuBinding:
             recipe_args = {k: v for k, v in args.items() if k not in HARNESS_ONLY_ARGS}  # B2: the recipe never declared these
             return emu_seed.script_seed(self.resolve)(recipe, recipe_args)
 
-        return batch_factory(app=self._app, workdir=self._workdir, environ=environ, seed_files=seed, **kw)
+        def start(recipe: str, args: Mapping[str, str]) -> str | None:
+            """The recipe's ``emu_start`` header (None: it names no start state, or could not be resolved: the seed refuses that case itself)."""
+            plan = self.resolve(recipe, {k: v for k, v in args.items() if k not in HARNESS_ONLY_ARGS})
+            return getattr(getattr(plan, "recipe", None), "emu_start", None)
+
+        project = Path(__file__).resolve().parents[2]
+        return batch_factory(app=self._app, workdir=self._workdir, environ=environ, seed_files=seed, start=start, pinned=lambda: self._pinned,
+                             states=lambda: states_root(self._environ, project), **kw)
 
     def hardware_ring(self, run: str) -> RingDump | None:
         return read_console_ring(Path(self._runs_root()) / run)

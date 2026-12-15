@@ -313,6 +313,13 @@ def _calls(ctx: _Context, step: Step) -> tuple[list[tuple[str, dict[str, Any]]],
         return [("n3ds_probe_override_clear", {"app": app})], 0.0
     if do == "script":
         return [("n3ds_probe_script", {"app": app, "file": ctx.value(step, "file")})], 0.0
+    if do == "reset":
+        return [("n3ds_reset_to", {"profile": p["profile"], "app": app})], 0.0
+    if do == "threedsx":
+        v = ctx.value(step, "file")
+        if v != _PLACEHOLDERS["text"] and not v.lower().endswith(".3dsx"):
+            raise RecipeError("bad_argument", f"{ctx.where(step)}: file must name a .3dsx")
+        return [("n3ds_3dsx_run", {"local_file": v, "route": "3dslink", "app": app, **_only(p, "args", "stdio")})], 0.0
     if do == "audio":
         return [("n3ds_audio_capture", _only(p, "seconds", "input"))], 0.0
     if do in ("picture", "sound"):
@@ -457,6 +464,10 @@ def _guard_question(ctx: _Context, step: Step) -> str:
         return "n3ds_home asks you to confirm in the guard window (the home context)"
     if step.do == "ask_human":
         return "asks you: " + step.params["say"]
+    if step.do == "threedsx":
+        return "n3ds_3dsx_run asks you to approve in the guard window if the scan finds a reach beyond an ordinary app"
+    if step.do == "reset":
+        return "n3ds_reset_to may ask you to confirm an install (when its profile names a cia)"
     return ""
 
 

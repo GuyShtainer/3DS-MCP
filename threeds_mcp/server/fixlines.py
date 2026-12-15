@@ -78,6 +78,7 @@ FIX_LINES: Mapping[Reason, tuple[str, frozenset[ResultClass]]] = {
     Reason.SOUND_TAP_ABSENT: ("The running app has no sound tap; build it with the sound tap on, or use the cable input.", frozenset({R})),
     Reason.SOUND_RATE_TOO_HIGH: ("Stereo and full are refused while the debugger is on; use mono.", frozenset({R})),
     Reason.SOUND_NONE_RECEIVED: ("No sound chunk arrived over the link; the human looks at the console and the link, and clears the latch in the guard window, before any new capture.", frozenset({U})),
+    Reason.SOUND_STARTED_SILENT: ("The capture started but no sound chunk came and it was stopped; check the link and the app, then ask again.", frozenset({F})),
     Reason.SOUND_PARTIAL: ("Some sound chunks never arrived; the clip names the link gaps.", frozenset({F})),
     # K15
     Reason.DISPLAY_ABSENT: ("No second display for the camera picture; set stimuli_display in the calibration file, accept it at the guard, then restart.", frozenset({R})),
