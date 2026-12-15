@@ -98,6 +98,10 @@ class Rig:
     def sends(self) -> list[str]:
         return [head for way, head in self.stub.trace if way == "recv"]
 
+    def resumes(self) -> int:
+        """The sampler's own ``c`` packets (the launch handover sent the first one)."""
+        return self.sends().count("c") - 1
+
     def interrupts(self) -> int:
         return self.sends().count("\x03")
 
@@ -168,7 +172,7 @@ async def test_runs_to_seconds(tmp_path: Path) -> None:
         r.mix()
         run = await r.go(20)
         assert run.ended == "done" and run.samples >= 8
-        assert r.interrupts() == run.samples and r.sends().count("c") == run.samples
+        assert r.interrupts() == run.samples and r.resumes() == run.samples
         assert r.session.state == "running" and r.session.ended is None
         assert 20 <= r.clock.now < 25
         assert run.header.startswith("perturbed:") and "no timing" in run.header
@@ -238,7 +242,8 @@ async def test_raced_ends_failed_and_keeps_the_stop(tmp_path: Path) -> None:
         with pytest.raises(Failed) as raced:
             await r.go(60)
         assert raced.value.reason is Reason.CATCH_STOPPED and "fault" in raced.value.text
-        assert r.interrupts() == 3 and r.sends().count("c") == 2
+        assert r.interrupts() == 3 and r.resumes() == 2
+        assert len(r.clock.sleeps) == 2  # no gap is slept after the raced sample, and no more samples are tried
         assert r.session.state == "stopped" and r.session.kind == "fault"
 
 
@@ -250,7 +255,7 @@ async def test_no_thread_text_never_says_a_fault(tmp_path: Path) -> None:
             await r.go(60)
         text = lone.value.text.lower()
         assert lone.value.reason is Reason.CATCH_STOPPED and "no thread" in text and "fault" not in text and "raced" not in text
-        assert r.sends().count("c") == 0 and r.session.state == "stopped"
+        assert r.resumes() == 0 and r.session.state == "stopped"
 
 
 async def test_hush_mid_run_is_ok_partial(tmp_path: Path) -> None:
@@ -292,7 +297,7 @@ async def test_slow_reads_end_ok_deadline_and_no_read_is_cancelled(tmp_path: Pat
         run = await r.go(60, threads="all", time_left=left)
         assert run.ended == "deadline" and run.samples >= 1
         assert any(row["cut"] for row in run.sample_rows)
-        assert r.sends().count("c") == r.interrupts() and r.session.ended is None and r.session.state == "running"
+        assert r.resumes() == r.interrupts() and r.session.ended is None and r.session.state == "running"
         assert not any("unexpected" in line for line in r.session.log.lines("debug") and [])  # nothing dropped as unexpected
 
 
@@ -307,7 +312,7 @@ async def test_cancel_in_a_gap_leaves_nothing_halted(tmp_path: Path) -> None:
                 await r.go(60)
 
             tg.start_soon(body)
-        assert r.interrupts() == 2 and r.sends().count("c") == 2 and r.session.state == "running"
+        assert r.interrupts() == 2 and r.resumes() == 2 and r.session.state == "running"
 
 
 async def test_cancel_mid_sample_shows_c_or_a_loss(tmp_path: Path) -> None:
@@ -328,9 +333,9 @@ async def test_cancel_mid_sample_shows_c_or_a_loss(tmp_path: Path) -> None:
             await anyio.sleep(0.05)
             tg.cancel_scope.cancel()
         with anyio.move_on_after(2):
-            while r.sends().count("c") < r.interrupts() and r.session.ended is None:
+            while r.resumes() < r.interrupts() and r.session.ended is None:
                 await anyio.sleep(0.01)
-        assert (r.sends().count("c") == r.interrupts() and r.session.state == "running") or (r.session.ended is not None and r.session.ended.why.startswith("lost"))
+        assert (r.resumes() == r.interrupts() and r.session.state == "running") or (r.session.ended is not None and r.session.ended.why.startswith("lost"))
 
 
 async def test_cancel_or_loss_writes_raw_files_only(tmp_path: Path) -> None:
