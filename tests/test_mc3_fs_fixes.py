@@ -244,3 +244,15 @@ def test_n3_4_a_stream_is_stopped_after_each_passed_step(tmp_path):
     assert code == 0
     n1 = [c[1] for c in fake.calls if c[0] == "n1" and c[1] in ("n3ds_stream_start", "n3ds_stream_stop")]
     assert n1[:4] == ["n3ds_stream_start", "n3ds_stream_stop", "n3ds_stream_start", "n3ds_stream_stop"]
+
+
+def test_cli_forget_journal_flag_calls_main_forget_journal(monkeypatch):
+    """m3-5 wiring: `stress --forget-journal` runs main_forget_journal and never starts the ramp."""
+    import threeds_mcp.stress.real as real
+    from threeds_mcp import cli
+
+    calls = []
+    monkeypatch.setattr(real, "main_forget_journal", lambda: calls.append("forget") or 0)
+    monkeypatch.setattr(real, "main_stress", lambda *a: calls.append("stress") or 0)
+    assert cli.main(["stress", "--forget-journal"]) == 0
+    assert calls == ["forget"]

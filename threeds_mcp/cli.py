@@ -67,6 +67,8 @@ def _build_parser() -> argparse.ArgumentParser:
     stress.add_argument("--folder", default="", help="the granted SD folder for the runner's 1 MB files (none: no put or get part)")
     stress.add_argument("--steps", type=int, default=6, dest="max_steps", help="at most this many ramp steps (1 to 6)")
     stress.add_argument("--step-s", type=float, default=None, dest="step_s", help="seconds per step (the plan's is 300)")
+    stress.add_argument("--forget-journal", action="store_true", dest="forget_journal",
+                        help="empty the put journal after a typed confirm (a terminal only; the card files stay)")
     unknowns = sub.add_parser("unknowns", help="list unresolved UNKNOWN calls; --clear (terminal only, y/N) resets them")
     unknowns.add_argument("--clear", action="store_true", help="ask y/N on the terminal and clear the list")
     unknowns.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
@@ -251,6 +253,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return run_calibrate(args.results, args.dry_run, sys.stdout, sys.stderr)
     if args.command == "stress":
+        if args.forget_journal:
+            from threeds_mcp.stress.real import main_forget_journal  # late, like main_stress
+
+            return main_forget_journal()
         from threeds_mcp.stress.real import main_stress  # late: the server and the SDK are heavy
 
         return main_stress(args.folder, max(1, min(args.max_steps, 6)), args.step_s)
