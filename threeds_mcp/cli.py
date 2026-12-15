@@ -77,6 +77,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="one read-only line per setup check: ok, the fix line, or not checked (never arms, launches or writes; takes no machine lock); exit 1 only when a check names a fix, so exit 0 does not mean ready: \"not checked\" lines are never checked")
     _add_rosalina(sub)
     _add_init(sub)
+    from threeds_mcp.runcli.main import add_run  # light: the heavy modules load only when a mode runs
+
+    add_run(sub)
     grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
     gsub = grants.add_subparsers(dest="grants_cmd", required=True)
     gsub.add_parser("list", help="show the folders granted on the console (besides /3ds-mcp and /3ds)")
@@ -194,6 +197,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _doctor(args)
     if args.command == "init":
         return _init(args)
+    if args.command == "run":  # before resolve_host: the emulator and report modes need no console and no config
+        from threeds_mcp.runcli.main import run_main
+
+        return run_main(args)
     if args.command == "setup" and args.claude_code:
         from threeds_mcp.fence.setup import run_setup
 
