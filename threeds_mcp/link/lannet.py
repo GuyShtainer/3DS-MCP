@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 
 PING_CACHE_S = 60.0
-PING_TIMEOUT_S = 1.5
+PING_TIMEOUT_S = 1.1  # with ping -t 1: the status tool waits at most about 1.1 s, once per PING_CACHE_S, only with a cached no_route
 
 _cache: dict[str, tuple[float, bool]] = {}
 
@@ -22,11 +22,11 @@ _cache: dict[str, tuple[float, bool]] = {}
 def run_ping(host: str) -> bool:
     """True when one ICMP echo to ``host`` is answered. No shell, output discarded, ``PING_TIMEOUT_S`` cap.
 
-    A missing ``ping`` binary, a timeout or a non-zero exit is "no answer" (False), never an exception.
+    ``--`` ends the options, so a host can never read as one. A missing ``ping`` binary, a timeout or a non-zero exit is "no answer" (False), never an exception.
     """
     try:
         done = subprocess.run(
-            ["/sbin/ping", "-c", "1", "-t", "1", host],
+            ["/sbin/ping", "-c", "1", "-t", "1", "--", host],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

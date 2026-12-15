@@ -36,7 +36,7 @@ from threeds_mcp.server.results import Reason, Refused
 
 MAX_FILES_PER_DIR = 64
 ACCEPT_TOOL = "n3ds_manifest_accept"
-NOT_BOUND_REASON = "bind this server in the guard window first"
+NOT_BOUND_REASON = "bind this server in the guard window first (n3ds_status shows its code)"
 DECLINED_REASON = "you declined this version of the manifest; change the manifest to be asked again"
 CHANGED_REASON = "the manifest changed while you were asked; accept again to review the new version"
 

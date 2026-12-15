@@ -219,6 +219,12 @@ def test_expiry_edges() -> None:
     assert ask(install_obj(), now=UNTIL + 5) == "expired"
 
 
+def test_a_nan_on_either_side_of_the_expiry_asks() -> None:  # as-built MIN-5
+    nan = float("nan")
+    assert ask(install_obj(), now=nan) == "expired"
+    assert ask(install_obj(), make_standing(until=nan)) == "expired"
+
+
 def test_other_client_asks() -> None:
     assert ask(install_obj(), client_token="someone-else") == "wrong_client"  # S7
     assert ask(install_obj(), client_token="") == "wrong_client"

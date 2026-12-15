@@ -494,6 +494,10 @@ class LinkProbeFiles:
         if cap <= 0:
             raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
         if self._route_is_stale():
+            found = self.runner.routes.detection
+            if entry["route"] == "stock" and found is not None and found.route == "stock":
+                # a file put over the stock route needs no detection to tidy: the fallback road is the one that made it
+                return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap, ask=ask))
             self._skipped_note(canon, "the route is stale (a tidy starts no route detection); nothing was sent")
             return False  # a tidy never starts a route detection: nothing is sent, the record stays, a later call tries again
         decision = await self.runner.decide("probe", link_only=False)  # not stale: a cached decision, no I/O

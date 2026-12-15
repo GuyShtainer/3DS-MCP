@@ -76,7 +76,7 @@ def build_small_tools(
     stopwatches = Stopwatches(console.clock.mono)
 
     async def n3ds_status() -> ToolResult:
-        """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Never touches the console."""
+        """Server state: latch first, then fence, lock, guard, lease, last-seen Luma, flags, run. Sends no frame to the console (one ICMP echo to its address, no TCP, only when the cached route code is no_route)."""
         guard = await console.guard.status()
         record = gate.peek_latch()
         latch = guard.latch or record or gate.memory_latch

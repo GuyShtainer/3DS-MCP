@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -59,8 +60,10 @@ class StandingLog:
         """Append ``line`` and fsync. Raises ``ValueError`` for a bad line (nothing written), ``OSError`` on I/O."""
         _check(line)
         data = (json.dumps(dict(line), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)  # a planted link is refused (ELOOP), a fifo does not block (ENXIO)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"standing log {self.path.name} is not a regular file")
             os.fchmod(fd, 0o600)
             view = memoryview(data)
             while view:

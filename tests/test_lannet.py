@@ -1,5 +1,5 @@
 """HF-R2 (C1-HANDSFREE plan 3.2 item 3): the Local Network check is pure and injectable: Mac only, one ICMP ping with no
-shell and a 1.5 s timeout, a verdict cached per host for 60 s."""
+shell and a 1.1 s timeout, a verdict cached per host for 60 s."""
 
 from __future__ import annotations
 
@@ -88,8 +88,8 @@ def test_run_ping_uses_an_argument_list_and_a_timeout(monkeypatch: pytest.Monkey
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert lannet.run_ping(FAKE_HOST) is True
     args, kwargs = calls[0]
-    assert args == ["/sbin/ping", "-c", "1", "-t", "1", FAKE_HOST]
-    assert kwargs["timeout"] == 1.5
+    assert args == ["/sbin/ping", "-c", "1", "-t", "1", "--", FAKE_HOST]
+    assert kwargs["timeout"] == 1.1
     assert not kwargs.get("shell")
     assert kwargs["stdout"] == subprocess.DEVNULL and kwargs["stderr"] == subprocess.DEVNULL
 
@@ -101,7 +101,7 @@ def test_run_ping_nonzero_exit_is_false(monkeypatch: pytest.MonkeyPatch) -> None
 
 def test_run_ping_timeout_is_false(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(args: Any, **kwargs: Any) -> None:
-        raise subprocess.TimeoutExpired(args, 1.5)
+        raise subprocess.TimeoutExpired(args, 1.1)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert lannet.run_ping(FAKE_HOST) is False

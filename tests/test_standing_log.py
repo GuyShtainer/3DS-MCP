@@ -142,3 +142,20 @@ def test_append_uses_o_append(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(os, "open", spy)
     StandingLog(tmp_path / "standing.log").append(good_line())
     assert flags_seen and all(f & os.O_APPEND for f in flags_seen)
+
+
+def test_a_symlink_in_the_way_is_refused_and_its_target_untouched(tmp_path) -> None:  # as-built MIN-6
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("keep\n")
+    path = tmp_path / "standing.log"
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        StandingLog(path).append(good_line())
+    assert target.read_text() == "keep\n"
+
+
+def test_a_non_regular_file_in_the_way_is_refused(tmp_path) -> None:
+    path = tmp_path / "standing.fifo"
+    os.mkfifo(path)
+    with pytest.raises(OSError):
+        StandingLog(path).append(good_line())

@@ -14,6 +14,7 @@ from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.records import OwnRecords, run_record_reader
 from threeds_mcp.files.service import PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
 from threeds_mcp.link import client as link
+from threeds_mcp.link.detect import Detection
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.results import Reason, Refused, Unknown
@@ -558,6 +559,20 @@ async def test_a_delete_that_is_not_settled_keeps_the_record_and_is_not_a_remove
 
 
 # ---- SDL-A4 A4-1: the tidy never starts a route detection ---------------------------------------------------------
+async def test_a_stock_entry_is_tidied_by_the_fallback_when_the_stock_detection_is_old(rig):  # as-built MIN-3
+    r = rig(detection=False)
+    table = r.runner.routes
+    table._detector = lambda: Detection("stock", "unreachable", "", 0.0)  # noqa: SLF001
+    table._now = lambda: 11.0  # noqa: SLF001  older than REDETECT_FAST_S
+    table.refresh()
+    table._now = lambda: 30.0  # noqa: SLF001
+    assert r.files._route_is_stale()  # noqa: SLF001
+    r.stock.records.probe_put(SCR, "stock")
+    refreshes = table.refreshes
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is True
+    assert r.stock.deleted == [SCR] and table.refreshes == refreshes  # no detection ran
+
+
 async def test_a_delete_after_a_lost_link_runs_no_detection_and_sends_nothing(rig, monkeypatch):
     r = rig()
     await r.files.put_new(SCR, b"S" * 100, **KW)

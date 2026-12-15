@@ -26,7 +26,10 @@ _SAVE_FACTS = frozenset({"paths", "owned", "running"})
 
 @dataclass(frozen=True)
 class PinnedEntry:
-    """One manifest Guy saw on the guard screen: its digest, title id and the save paths it lists."""
+    """One manifest Guy saw on the guard screen: its digest, title id and the save paths it lists.
+
+    ``saves`` holds only the manifest's ``saves``; the plan's fact rule names saves, optional_saves and backup, so SA-2 flattens
+    all three into ``saves`` when it builds the entry."""
 
     digest: str
     title_id: str
@@ -152,7 +155,7 @@ def allows(
     """
     if latched:
         return "latched"
-    if now >= standing.until:
+    if not now < standing.until:  # not-less-than, so a NaN on either side is expired
         return "expired"
     if not client_token or client_token != standing.client_token:
         return "wrong_client"

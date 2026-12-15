@@ -242,7 +242,7 @@ class RouteTable:
         return install.set_for_number(self._build_dir, status.build) or "not known"
 
     def describe(self) -> dict[str, Any]:
-        """The ``route`` section of ``n3ds_status``. Never connects; no address, key or code appears in it."""
+        """The ``route`` section of ``n3ds_status``. Never connects (the one exception: a cached ``no_route`` asks ``lan_check``, one ICMP echo cached for 60 s, no TCP); no address, key or code appears in it."""
         found = self._detection
         data: dict[str, Any] = {"current": "unknown" if found is None else found.route, "detections": self.refreshes,
                                 "redetect_due": self.redetect_due(), "lost_why": self._lost_why}  # fmt: skip

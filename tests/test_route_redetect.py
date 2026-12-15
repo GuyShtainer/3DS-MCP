@@ -302,3 +302,19 @@ def test_the_wiring_with_no_host_runs_no_check(monkeypatch: pytest.MonkeyPatch) 
     data = _wired_routes(monkeypatch, None, ping).describe()
     assert data.get("code") != "local_network_blocked"
     assert ping.calls == []
+
+
+def test_routing_and_wiring_start_no_task_that_detects() -> None:  # R-1 timer variant (as-built MIN-4)
+    import ast  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    from threeds_mcp.server import routing, wiring  # noqa: PLC0415
+
+    starters = {"start_soon", "start", "create_task", "run_in_executor", "Thread", "Timer"}
+    for module in (routing, wiring):
+        for node in ast.walk(ast.parse(Path(module.__file__).read_text())):
+            if isinstance(node, ast.Call):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                if name in starters:
+                    dumped = ast.dump(node)
+                    assert "refresh" not in dumped and "resolve" not in dumped, (module.__name__, node.lineno)
