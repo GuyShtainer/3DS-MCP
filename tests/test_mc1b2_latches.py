@@ -137,7 +137,8 @@ async def test_the_guard_latch_op_names_the_console(isolated_env, monkeypatch):
     monkeypatch.setattr(AsyncGuard, "_exchange", fake_exchange)
     guard = AsyncGuard()
     assert await guard.latch("n1", "r") is True and sent[-1] == {"op": "latch", "reason": "r"}  # protocol 2: today's op, after one status that learns the protocol
-    assert await guard.latch("n2", "r") is False and all(r["op"] != "latch" or r.get("id") != "n2" for r in sent)  # protocol 2 serves n1 alone: no latch op is sent for n2
+    before = len(sent)
+    assert await guard.latch("n2", "r") is False and not any(r["op"] == "latch" for r in sent[before:])  # protocol 2 serves n1 alone: no latch op of any kind (id-less ones latch n1) is sent for n2
     guard.listed_ids = frozenset({"n1", "n2"})
     assert await guard.latch("n2", "why") is True and sent[-1] == {"op": "latch", "id": "n2", "reason": "why"}
     assert await guard.latch("n3", "x") is False and sent[-1]["id"] == "n2"  # an id the guard does not list: nothing new is sent
