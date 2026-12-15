@@ -6,7 +6,7 @@
 # The run folder is kept in <state>/runs/slf2-current, so every row of one sitting lands together.  The console's address
 # comes from the probe's own config path (console.toml); nothing console-specific is in this file.
 #   sh probe/scripts/slf2.sh PRE start   preflight before the sitting (HOME in front, no app); PRE 8b: before row 8b (test app in front)
-#   sh probe/scripts/slf2.sh PRE start   preflight before the sitting (HOME in front, no app); PRE 8b: before row 8b (test app in front)
+#   PRE shows the guard bind as information only; the row's own probe still needs `b` + `y` in the guard window.
 # Overrides: PY (python), SLF2_ELF (the test app's ELF), SLF2_RUN (the run folder), THREEDS_MCP_STATE_DIR.
 set -eu
 

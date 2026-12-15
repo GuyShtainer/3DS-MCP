@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from probe.scripts import slf2_pre
+from threeds_mcp.config import ConfigError
 from threeds_mcp.link.client import CAP_APP_LAUNCH, LinkInert, LinkNotPaired, LinkUnreachable
 from threeds_mcp.server.machinelock import LockHolder
 
@@ -96,7 +97,6 @@ def test_8b_fails_at_home():
     ("no capability 15", {"caps": 0}, None, "launch image"),
     ("input armed on start", {"input_arm": 2}, None, "InputRedirection"),
     ("guard down", {}, {"ok": False, "reachable": False}, "guard window"),
-    ("not bound", {}, {"bound": False}, "`b`"),
     ("no lease", {}, {"lease_s": 0.0}, "`g`"),
     ("latched", {}, {"latched": True, "latch_reason": "x"}, "`c`"),
 ])
@@ -187,3 +187,23 @@ def test_slf2_sh_pre_refuses_a_bad_mode():
     root = Path(slf2_pre.__file__).resolve().parents[2]
     out = subprocess.run(["sh", str(root / "probe/scripts/slf2.sh"), "PRE", "x"], capture_output=True, text=True, check=False, timeout=30)
     assert out.returncode == 2
+
+
+def test_an_unbound_caller_gives_no_fail_from_the_bind_line():
+    """The guard answers bound only for the caller's own pid; this process never says hello, so it is never bound."""
+    code, text, _, _ = run("start", guard={"bound": False})
+    assert code == 0, text
+    assert "FAIL" not in text
+    assert "INFO guard bound" in text
+    assert "`b`" in text and "`y`" in text
+
+
+def test_a_missing_console_toml_is_one_fail_line_not_a_traceback(monkeypatch):
+    def raise_config():
+        raise ConfigError("console.toml missing")
+
+    monkeypatch.setattr(slf2_pre, "default_link_target", raise_config)
+    said: list[str] = []
+    deps = slf2_pre.Deps(guard_status=lambda: guard_ok(), lock_holder=lambda: None, say=said.append)
+    assert slf2_pre.main(["start"], deps) == 1
+    assert any(line.startswith("FAIL link: console.toml") for line in said), said

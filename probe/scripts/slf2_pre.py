@@ -4,7 +4,9 @@ Usage: ``sh probe/scripts/slf2.sh PRE start`` (HOME in front, no app open) or ``
 app still in front from R2, InputRedirection on).  Exit 0 all lines pass, 1 a line failed, 2 not run (another process holds the console).
 
 It sends HELLO, AUTH and STATUS over the link and the guard's ``status`` op, nothing else.  It reads the machine lock file without
-taking the lock, and refuses before any frame when another live process holds it (that process's connection would be replaced).
+taking the lock, and refuses before any frame when another live process holds it (that process's connection would be replaced;
+checked only while the lock is held: an idle MCP server has released it, and its link connection is then replaced, which is
+harmless because the server re-detects).  The latch line reads the guard's latch only, not the server's ``latch-pending`` record.
 The running title is shown only as "none" or "an app is open", never its id.
 """
 from __future__ import annotations
@@ -15,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from threeds_mcp import guardclient
+from threeds_mcp.config import ConfigError
 from threeds_mcp.link.client import (
     CAP_APP_LAUNCH,
     LinkBadKey,
@@ -43,6 +46,7 @@ FIX_DEBUGGER_ON = "Rosalina menu, Debugger options..., Enable debugger"
 FIX_HOME = "close the app: press HOME, then HOME's Close, until HOME shows with no app"
 FIX_APP = "bring the test app to the front (HOME, touch the app, resume)"
 FIX_STATUS = "STATUS did not carry this field: the image is older than the sheet; ask the Mac"
+FIX_CONFIG = "write the console's address into the Mac's console.toml (the Mac does this)"
 FIX_GUARD = "start the guard window with the Mac's line"
 FIX_BOUND = "in the guard window press `b`, then `y` (after an MCP restart press `h`, then `y`)"
 FIX_LEASE = "in the guard window press `g`, type the minutes, then `y`"
@@ -81,7 +85,10 @@ def _title_word(running: int | None) -> str | None:
 
 def check_link(deps: Deps, mode: str) -> list[bool]:
     """HELLO, AUTH and STATUS: link and build, capability bit 15, the arms, the running title."""
-    client = deps.client_factory() if deps.client_factory is not None else _real_client()
+    try:
+        client = deps.client_factory() if deps.client_factory is not None else _real_client()
+    except ConfigError:
+        return [_line(deps, False, "link", "console.toml is missing or unreadable", FIX_CONFIG)]
     if client is None:
         return [_line(deps, False, "link", "no link key", FIX_NO_KEY)]
     try:
@@ -138,18 +145,19 @@ def _status_lines(deps: Deps, mode: str, status: Any) -> list[bool]:
 
 
 def check_guard(deps: Deps) -> list[bool]:
-    """The guard's ``status`` op: running, this probe bound, lease minutes, latch clear."""
+    """The guard's ``status`` op: running, lease minutes, guard latch clear; the bind line is information only (never fails)."""
     reply = deps.guard_status()
     if reply.get("reachable") is not True or reply.get("ok") is not True:
         return [_line(deps, False, "guard", "not running", FIX_GUARD)]
     results = [_line(deps, True, "guard", "running")]
-    results.append(_line(deps, reply.get("bound") is True, "guard bound", "this probe is bound" if reply.get("bound") is True
-                         else "this probe is not bound", FIX_BOUND))
+    # The guard's `bound` answer is true only for the caller's own pid, and this process never says hello, so it can never be
+    # bound here: information only, never a failure (the row's own probe still needs `b` + `y`).
+    deps.say("INFO guard bound: the guard window shows who is bound; the row's own probe asks for its bind " + FIX_BOUND)
     lease = reply.get("lease_s")
     minutes = int(lease // 60) if isinstance(lease, (int, float)) and lease > 0 else 0
     results.append(_line(deps, minutes > 0, "lease", f"{minutes} min left" if minutes else "no lease", FIX_LEASE))
     latched = reply.get("latched") is True
-    results.append(_line(deps, not latched, "latch", "set" if latched else "clear", FIX_LATCH))
+    results.append(_line(deps, not latched, "guard latch", "set" if latched else "clear", FIX_LATCH))
     return results
 
 
