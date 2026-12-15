@@ -317,3 +317,14 @@ async def test_processes_feeds_the_tracker_from_the_manifest_name():
         rig.run.tracker.state = "unknown"
         await rig.run.next(rig.parent)  # processes
         assert rig.run.tracker.state == want
+
+
+async def test_n2_processes_matches_the_menu_name_against_the_listed_name():
+    """K16-FIXN2: a manifest name with a trailing blank or other case ("3DS-MCP kit") equals the listed `3DS-MCP`."""
+    rig = Rig('[[step]]\ndo = "processes"\n' + PRESS + FIN_CLOSE, ex=FakeExec(n3ds_processes=lambda: ok("p", processes=[{"pid": 1, "name": "3DS-MCP"}])))
+    rig.run.process_name = "3DS-MCP kit"
+    for _ in range(3):
+        await rig.run.next(rig.parent)  # launch, context, press
+    rig.run.tracker.state = "unknown"
+    await rig.run.next(rig.parent)  # processes
+    assert rig.run.tracker.state == "running"

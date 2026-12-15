@@ -1,0 +1,50 @@
+# Everything the kit app's app.rsf may ask for (KIT-PLAN IP-e 4, K10-2a). One line per item: kind, value, then " | " and the op that needs it.
+# tests/test_kitapp_rsf.py fails on any capability of app.rsf that has no line here, on a line with no reason, and on the refused names
+# (cfg:s, cfg:i, cfg:nor, fs:LDR, the PS crypto service, am:net, am:sys, ptm:*, pxi:*, the NAND, Core, Debug and system-settings file-system bits) whatever
+# this file says. Kinds: service, fsbit, svc (Name:id), iomap, memmap (an address range), cap (an exheader flag the test app turned on).
+# An item added here is a change to what the kit app can reach: it needs the security review (K10-0).
+
+# Services
+service fs:USER | every file and archive op: the SD inbox and state, the copies, the three archives of the allow table
+service gsp::Gpu | gfxInit: the result screen
+service hid:USER | hidInit: the buttons that end the app
+service APT:U | aptInit and aptMainLoop: HOME and exit
+service cfg:u | the console tag (IP-e 1) by srvGetServiceHandle, never cfguInit; no cfg:s or cfg:i
+service am:u | two commands only, by srvGetServiceHandle, never through libctru's AM init helper (S4): 0x000600C0 GetTitleExtDataId and 0x00030084 GetTitleInfo (the owned check's read; K10-2b confirms it from am.c)
+service plg:ldr | plugin_next and status: commands 1 and 2 and 4 with persistent=0; never 3 (compiled-in never rule)
+service hb:ldr | hbldr_target: sets the homebrew loader's target, nothing else
+
+# File-system access bits (only the SD card, no NAND, no Core, no Debug; whether another title's save needs a bit is the N14 stop, never edited here)
+fsbit DirectSdmc | the SD inbox /3ds-mcp/kit and the state /luma/kit, and the titles' romfs folders for mod_write
+
+# SVCs (names and ids as libctru's svc.s). Base of the test app's objdump, then the four of the process check
+svc ControlMemory:1 | libctru runtime: heap and linear memory
+svc QueryMemory:2 | libctru runtime
+svc ExitProcess:3 | exit
+svc CreateThread:8 | libctru runtime: the main thread helpers
+svc ExitThread:9 | libctru runtime
+svc SleepThread:10 | the frame wait and the retry waits
+svc ReleaseMutex:20 | libctru runtime: locks
+svc CreateEvent:23 | libctru runtime: apt and gsp events
+svc SignalEvent:24 | libctru runtime
+svc ClearEvent:25 | libctru runtime
+svc MapMemoryBlock:31 | gsp shared memory, hid shared memory
+svc UnmapMemoryBlock:32 | libctru runtime
+svc CreateAddressArbiter:33 | libctru runtime: locks
+svc ArbitrateAddress:34 | libctru runtime: locks
+svc CloseHandle:35 | every handle the ops open, and the process check's svcCloseHandle (S5)
+svc WaitSynchronization1:36 | libctru runtime
+svc WaitSynchronizationN:37 | libctru runtime
+svc DuplicateHandle:39 | libctru runtime
+svc GetSystemInfo:42 | status: Luma's game-patching config bit (the lane reads Luma's source before coding)
+svc GetProcessInfo:43 | the not-running check: Luma's title-id info type per process (S5)
+svc ConnectToPort:45 | srvGetServiceHandle: every service above
+svc SendSyncRequest:50 | every service call
+svc OpenProcess:51 | the not-running check: one process per listed pid (S5)
+svc GetResourceLimit:56 | libctru runtime
+svc GetResourceLimitLimitValues:57 | libctru runtime
+svc GetResourceLimitCurrentValues:58 | libctru runtime
+svc Break:60 | libctru runtime: abort
+svc GetProcessList:101 | the not-running check: the pids (S5); never svcDebugActiveProcess
+
+# Address mappings: none. Capabilities the test app turned on and the kit leaves off: core 2, 804 MHz, L2, CanWriteSharedPage, CanShareDeviceMemory, SpecialMemoryArrange.

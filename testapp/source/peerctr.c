@@ -15,9 +15,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "appident.h"
 #include "peer.h"
 
-#define PEER_DIR "sdmc:/3ds-mcp/testapp"
+#define PEER_DIR MCP_LOG_DIR
 #define RUN_PATH PEER_DIR "/peer-run.json"
 #define USED_PATH PEER_DIR "/peer-run.used"   // an old copy of the run file: removed, never written any more
 #define BAD_PATH PEER_DIR "/peer-bad.jsonl"

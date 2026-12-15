@@ -82,6 +82,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "break", "watchpoint", "continue", "step_over_break",  # K6-2
                 "wait_for_global",  # K22
                 "reset_to",  # K12
+                "kit_status", "kit_save", "kit_locale",  # K10-3a
+                "plugin_run", "mod_run",  # K11
                 "stereo_depth",  # K21
                 "record_video",  # K24
                 "emu_vs_hw",  # K13

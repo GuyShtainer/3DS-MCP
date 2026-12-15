@@ -36,7 +36,7 @@ IDENT = ServerIdentity(4711, "test", "KQZT")
 OFFLINE_SENTENCE = "For offline use on your own console, with software you own."
 # R15 IP4's effect tools: each served text ends with the offline sentence. A later effect lane (K19, K11, K20) adds its own
 # tools here in its first commit.
-EFFECT_TOOLS = ("n3ds_break", "n3ds_watchpoint")
+EFFECT_TOOLS = ("n3ds_break", "n3ds_watchpoint", "n3ds_plugin_run", "n3ds_mod_run")
 
 # Publisher and platform-holder names only, never a game (a game's name would itself be the thing this list keeps out).
 HOLDER_NAMES = ("nintendo", "game freak", "creatures inc", "the pokemon company", "sega", "capcom", "konami",

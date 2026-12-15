@@ -4,3 +4,4 @@
 000400000F3DE700  # the test app (threeds_mcp/testapp.py)
 000400000F3DBA00  # the public 3DGBA example manifest (docs/phase2/3dgba-manifest.example.toml)
 000400000F3DE800  # the kit app (kitapp/; kit_guard.KIT_TITLE_ID, K10 as-built ruling 1, 2026-12-09)
+000400000F3DE900  # the fixture title (fixtureapp/; K11-FIXTURE, its test mod is tests/fixtures/mods/000400000F3DE900/)

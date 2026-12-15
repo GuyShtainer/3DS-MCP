@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 #: The effect modules (IP revision 2, S1). Each later effect lane adds its own in its first commit (K19 ``threeds_mcp/gdb/memtools.py``,
 #: K11 ``threeds_mcp/kit/``); the test asserts every listed path exists, so a rename cannot pass by being absent.
-EFFECT_MODULES = ("threeds_mcp/run/effects.py", "threeds_mcp/gdb/breaks.py")
+EFFECT_MODULES = ("threeds_mcp/run/effects.py", "threeds_mcp/gdb/breaks.py", "threeds_mcp/kit/tools.py", "threeds_mcp/kit/client.py")
 
 BANNED_IMPORTS = frozenset({"urllib", "http", "requests", "httpx", "aiohttp", "ftplib", "socket", "ssl", "webbrowser"})
 BANNED_NAMES = frozenset({"open_connection", "connect_tcp", "create_connection", "open_unix_connection", "connect_unix"})
