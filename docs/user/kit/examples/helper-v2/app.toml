@@ -1,0 +1,17 @@
+# Example manifest for an app that links the debug helper v2 (helper-v2/README.md). Same shape as the two-core example:
+# `probe = {}` is what lets the server ask the helper for its counters, input overrides and recordings.
+title = "Helper v2 demo"                 # yours
+title_id = "000400000F3DE701"            # yours
+process_name = "HELPERV2"                # yours; its first 8 characters name the probe folder
+media = "sdmc"
+writable = ["sdmc:/3ds-mcp/helperv2/"]
+save_size = 0
+saves = []
+logs = ["sdmc:/3ds-mcp/helperv2/boot.txt"]
+kill_safe = true
+install_proof = "build_id"
+repo = "/path/to/my-helper-app"          # yours (build-record.md)
+probe = {}
+
+# Symbols (a [symbol.<name>] table with address, size and type) are left out here: an example may not carry the memory map of
+# an app. Add yours from `nm` on your ELF; see quickstart-cia.md.

@@ -16,9 +16,13 @@ TEST_TITLE = 0x000400000F3DE700
 
 def build_ncch(title_id: int = TEST_TITLE, *, nocrypto: bool = True, save_size: int = 0, compress: bool = True,
                code: bytes = b"CODE" * 64, text=(0x100000, 1, 0x100), ro=(0x101000, 1, 0x80), data=(0x102000, 1, 0x40),
-               with_code: bool = True, services: tuple[str, ...] = ()) -> bytes:  # fmt: skip
+               with_code: bool = True, services: tuple[str, ...] = (), name: bytes = b"TESTAPP\0", flag1: int = 0,
+               kflags: int | None = None) -> bytes:  # fmt: skip
     exh = bytearray(0x400)
-    exh[0:8] = b"TESTAPP\0"
+    exh[0:8] = name
+    exh[0x20C] = flag1
+    if kflags is not None:  # the kernel-flags descriptor goes in slot 0 of the 28 at 0x370
+        exh[0x370:0x374] = struct.pack("<I", kflags)
     for index, name in enumerate(services):  # the ARM11 service access list (R10.2): 8 bytes each from 0x250
         exh[0x250 + 8 * index : 0x250 + 8 * index + 8] = name.encode().ljust(8, b"\0")
     exh[0x0D] = 1 if compress else 0
@@ -277,3 +281,41 @@ def test_a5_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
     os.mkfifo(fifo)
     with pytest.raises(CiaError):
         inspect_cia(fifo)
+
+
+# ---- B1 init (lane I1): the exheader facts init reads -----------------------------------------------------------------------
+KFLAGS = 0x1FE << 23  # a kernel-flags descriptor: its top 9 bits are 0b111111110; bit 13 is CanAccessCore2
+
+
+def test_i1_name_raw_is_the_eight_stored_bytes() -> None:
+    assert parse_cia(build_cia()).name_raw == b"TESTAPP\0"
+    assert parse_cia(build_cia(name=b"3DS-MCP ")).name_raw == b"3DS-MCP "
+
+
+def test_i1_a_non_ascii_name_byte_still_parses() -> None:  # M-1: cia.py never refuses on the name; init decodes and refuses
+    info = parse_cia(build_cia(name=b"AB\xc3\xa9\0\0\0\0"))
+    assert info.name_raw == b"AB\xc3\xa9\0\0\0\0"
+
+
+@pytest.mark.parametrize(("flag1", "cpu_804", "l2"), [(0x00, False, False), (0x01, False, True), (0x02, True, False), (0x03, True, True)])
+def test_i1_flag1_bits(flag1: int, cpu_804: bool, l2: bool) -> None:
+    info = parse_cia(build_cia(flag1=flag1))
+    assert (info.cpu_804, info.l2) == (cpu_804, l2)
+
+
+def test_i1_core2_bit_of_the_kernel_flags_descriptor() -> None:
+    assert parse_cia(build_cia(kflags=KFLAGS | 1 << 13)).core2 is True
+    assert parse_cia(build_cia(kflags=KFLAGS)).core2 is False
+    assert parse_cia(build_cia(kflags=KFLAGS | 1 << 12)).core2 is False  # a neighbouring bit is not core 2
+
+
+def test_i1_core2_unknown_without_exactly_one_kernel_flags_descriptor() -> None:
+    from threeds_mcp.install.cia import _core2
+
+    assert parse_cia(build_cia()).core2 is None  # no such descriptor
+    exh = bytearray(0x400)
+    exh[0x370:0x374] = struct.pack("<I", KFLAGS | 1 << 13)
+    exh[0x374:0x378] = struct.pack("<I", KFLAGS)
+    assert _core2(bytes(exh)) is None  # two of them
+    exh[0x374:0x378] = struct.pack("<I", 0x1FF << 23)  # a different prefix is not a kernel-flags descriptor
+    assert _core2(bytes(exh)) is True

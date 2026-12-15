@@ -1,0 +1,12 @@
+# Example manifest: a .3dsx project (quick start: quickstart-3dsx.md). A .3dsx is never installed, so this manifest only
+# names where the project lives: n3ds_3dsx_run finds the project's build record by the manifest's "repo", and the file you send
+# must lie inside that folder. Give it a title id that no other manifest uses.
+title = "My 3dsx app"                    # yours
+title_id = "0004000000AABBCC"            # yours: only a name for the manifest, nothing is installed under it
+process_name = "MY3DSX"                  # yours
+media = "sdmc"
+writable = ["sdmc:/3ds-mcp/my3dsx/"]
+save_size = 0
+saves = []
+logs = []
+repo = "/path/to/my-3dsx-app"            # yours (build-record.md)

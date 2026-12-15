@@ -1,0 +1,13 @@
+# Example manifest: a title with save data that you installed by hand (quick start: quickstart-game-saves.md).
+# The link only installs a .cia with no save, so a title with a save is put on the console with FBI, listed by hand in
+# /luma/mcp/kit-allow.txt, and its save is copied by the kit app (n3ds_kit_save), not by a manifest path.
+title = "My game with saves"             # yours
+title_id = "0004000000123400"            # yours: the id of the title on your console
+process_name = "MYGAME"                  # yours
+media = "sdmc"                           # an SD-installed title: a game card title is out (hand-setup.md)
+writable = []
+save_size = 262144                       # the save size your .cia declares
+saves = []
+logs = []
+kill_safe = false                        # a kill can lose an unsaved game: the server asks before it ends this one
+install_proof = "title_list"

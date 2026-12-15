@@ -276,6 +276,7 @@ class CatchSession:
         close_app: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.application = False  # set by the client: the process is an SD application (title high word 00040000); see ``kill_allowed``
+        self.host = False  # set by the client: the process is the homebrew host (manifest kind hbldr_host); its kill is the run's fence
         self.mode = mode  # "vrun" (BASE: vRun / vAttach) or "next_app" (BASE+3: Luma's debug-next port, LF-4)
         self._close_app = close_app  # next_app only: APP_CLOSE through the link (raises Refused/Failed/Unknown); the end of an app
         self._eof_expected = False  # next_app: a non-extended ``D`` is answered ``OK`` and then Luma closes the socket
