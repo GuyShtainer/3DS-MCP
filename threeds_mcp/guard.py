@@ -93,6 +93,11 @@ PENDING_FILE = "latch-pending.json"  # server-written when the guard was gone
 CONFIRM_DEFAULT_S = 60.0
 CONFIRM_MAX_S = 120.0
 PROMPT_GRACE_S = 0.3  # keys typed before a confirm was drawn plus this are discarded
+BELL_MIN_GAP_S = 5.0  # the window rings at most this often (HF-GV)
+BELL_REFLEX_S = 1.0  # after a bell, y and Enter in a key prompt are discarded this long (M3: a bell must not train a reflex y)
+COUNTDOWN_STEP_S = 5  # the waiting-confirm row counts down in whole steps of this many seconds
+BELL = "\a"
+HOST_UNREACHABLE_HINT = " (on a Mac: Local Network privacy for the app running the guard)"
 MAX_TEXT = 200
 # A confirm question may be longer: a manifest's first sight lists every path and size in full (W1-6). It is the
 # last line of a full-screen redraw, so it wraps instead of being cut on screen; control characters are still replaced.
@@ -232,6 +237,7 @@ class ConfirmRequest:
     answer: bool = False
     reason: str = ""
     drawn_at: float | None = None  # engine clock when the window first showed it
+    asked_at: float = 0.0  # engine clock when it was queued (display only: the countdown row)
 
     @property
     def done(self) -> bool:
@@ -286,6 +292,8 @@ class GuardEngine:
         self._next_token = 1
         self._confirms: deque[ConfirmRequest] = deque()
         self.last_refusal = ""
+        self.last_refusal_pid: int | None = None
+        self.last_refusal_at: float | None = None  # engine clock of the latest refusal (display only)
         self.refusals = 0
         self.load_latch()
 
@@ -333,7 +341,8 @@ class GuardEngine:
             self.packets_sent += 1
         except OSError as exc:  # never silent: shown in status and in the action log
             self.send_errors += 1
-            self._note(f"SEND ERROR: {exc}")
+            hint = HOST_UNREACHABLE_HINT if exc.errno == errno.EHOSTUNREACH else ""
+            self._note(f"SEND ERROR: {exc}{hint}")
 
     def _start_tail(self) -> None:
         self._tail_left = TAIL_PACKETS
@@ -586,7 +595,10 @@ class GuardEngine:
         if text != self.last_refusal:  # a flood must not push everything else out of the log
             self._note(f"REFUSED {text}: not the bound client")
         self.last_refusal = text
-        return "not the bound client: answer the bind prompt in the guard window"
+        self.last_refusal_pid = pid
+        self.last_refusal_at = self._clock()
+        # no code here: a code is a secret to the redactor, and n3ds_status shows it (M4)
+        return "not the bound client: press b in the guard window and pick this server's code (n3ds_status shows it)"
 
     def _authorized(self, pid: int | None, secret: object) -> bool:
         """The bound client, by pid AND per-hello token (caller holds the lock)."""
@@ -638,7 +650,8 @@ class GuardEngine:
             if secret is not None and not self._authorized(client_pid, secret):
                 return None
             bound = max(0.0, min(float(timeout_s), CONFIRM_MAX_S))
-            request = ConfirmRequest(self._bound, clean_text(tool, MAX_NAME), clean_text(question, MAX_QUESTION), bound)
+            request = ConfirmRequest(self._bound, clean_text(tool, MAX_NAME), clean_text(question, MAX_QUESTION), bound,
+                                     asked_at=self._clock())  # fmt: skip
             self._confirms.append(request)
             return request
 
@@ -667,6 +680,11 @@ class GuardEngine:
         """Return the confirm that is currently asked (the oldest), if any."""
         with self._lock:
             return self._confirms[0] if self._confirms else None
+
+    def waiting_confirms(self) -> list[ConfirmRequest]:
+        """Return every pending confirm, oldest first (a copy)."""
+        with self._lock:
+            return list(self._confirms)
 
     def pending_confirms(self) -> int:
         """Return how many confirms are waiting, the asked one included."""
@@ -965,6 +983,7 @@ class GuardEngine:
             }
 
 
+ANSWER_KEYS = ("y", "Y", "\r", "\n")
 MAX_CHOICES = 9  # one digit picks a client: the nine newest are numbered
 
 
@@ -991,6 +1010,7 @@ class KeyHandler:
         self.prompt_text = ""
         self.message = ""
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
+        self._bell_at: float | None = None  # handler clock when the window last rang (the reflex guard)
         self._key_ask: KeyAsk | None = None  # the open key prompt's drawn mark (a grant's is renewed by every digit)
         self._target: Client | None = None  # the client a grant or bind prompt names
         self._candidates: list[Client] = []  # the clients a chooser numbered (newest first)
@@ -1021,20 +1041,40 @@ class KeyHandler:
         if request is not None and request is current and request.drawn_at is None:
             request.drawn_at = self._clock()
 
-    def _may_answer(self, ask: ConfirmRequest | KeyAsk | None) -> bool:
+    def note_bell(self) -> None:
+        """The window just rang: y and Enter in a key prompt are discarded for ``BELL_REFLEX_S``."""
+        self._bell_at = self._clock()
+
+    def confirm_arrived(self) -> None:
+        """A confirm was queued: an open key prompt is renewed, so it is drawn again and waits 300 ms again (M3)."""
+        if self.prompting:
+            self._key_ask = KeyAsk()
+
+    def _may_answer(self, ask: ConfirmRequest | KeyAsk | None, key: str = "") -> bool:
         """The one check every y passes (grant confirm, bind, clear): on screen, for 300 ms, whole."""
         if ask is not None and self.fit_check is not None and not self.fit_check():
             ask.drawn_at = None  # the window shrank since the last draw: the question is not wholly on screen
         drawn = None if ask is None else ask.drawn_at
         if drawn is None or self._clock() < drawn + PROMPT_GRACE_S:
             self.discarded += 1  # typed before the question was on screen: never an answer
+            if key in ANSWER_KEYS:
+                self.message = "wait: the question is not on screen yet"
             return False
         return True
+
+    def _prompt_may_answer(self, key: str) -> bool:
+        """``_may_answer`` for a key prompt's y or Enter, plus the reflex guard: nothing counts just after a bell."""
+        if self._bell_at is not None and self._clock() < self._bell_at + BELL_REFLEX_S:
+            self.discarded += 1
+            self.message = "wait: the window just rang, press again in a second"
+            return False
+        return self._may_answer(self._key_ask, key)
 
     def prompt_line(self) -> str:
         """Return the prompt text for the window (key prompt, else the asked confirm)."""
         if self.prompting:
-            return self.message + (self.prompt_text if self.mode in ("grant", "clear_id") else "")
+            waits = " [a CONFIRM waits: Esc]" if self.engine.pending_confirms() else ""
+            return self.message + (self.prompt_text if self.mode in ("grant", "clear_id") else "") + waits
         request = self.active_confirm()
         if request is None:
             return self.message
@@ -1064,6 +1104,8 @@ class KeyHandler:
         request = self.engine.active_confirm()
         if request is not None:
             self._confirm_key(request, key)
+        elif key in ANSWER_KEYS:
+            self.message = self._nothing_asked_text()
         elif key == "g":
             self._start_pick("grant", self.engine.hello_clients())
         elif key == "b":
@@ -1081,6 +1123,14 @@ class KeyHandler:
                 self._choices = latched
                 self.message = "latched: " + "; ".join(f"{i}) {e.console_id} ({reasons_text(e.latch_snapshot())})"
                                                        for i, e in enumerate(latched, 1)) + ". number to clear? "  # fmt: skip
+
+    def _nothing_asked_text(self) -> str:
+        """Say why a y with nothing asked did nothing (it never binds or grants by itself)."""
+        text = "nothing is asked now: b binds a waiting client, g grants a lease"
+        at = self.engine.last_refusal_at
+        if at is not None:
+            text += f" (pid {self.engine.last_refusal_pid} was refused {max(0, int(self.engine.now() - at))} s ago)"
+        return text
 
     def _start_pick(self, action: str, candidates: list[Client]) -> None:
         """Open the prompt for ``action``: with 2+ candidates a numbered chooser first, never a guess (HF-G1)."""
@@ -1139,7 +1189,7 @@ class KeyHandler:
             self.message = "cancelled"
             self._close_prompt()
         elif key in ("\r", "\n"):
-            if not self._may_answer(self._key_ask):
+            if not self._prompt_may_answer(key):
                 return
             choices, number = self._choices, self.prompt_text
             self._close_prompt()
@@ -1165,7 +1215,7 @@ class KeyHandler:
         self._key_ask = None
 
     def _confirm_key(self, request: ConfirmRequest, key: str) -> None:
-        if not self._may_answer(request):
+        if not self._may_answer(request, key):
             return
         if key in ("y", "Y"):
             self.engine.answer_confirm(request, True, "key y")
@@ -1182,7 +1232,7 @@ class KeyHandler:
             self.message = "cancelled"
             self._close_prompt()
         elif key in ("y", "Y"):
-            if not self._may_answer(self._key_ask):
+            if not self._prompt_may_answer(key):
                 return
             if self.mode == "bind":
                 target = self._target
@@ -1213,7 +1263,7 @@ class KeyHandler:
             self.message = "grant cancelled"
             self._close_prompt()
         elif key in ("\r", "\n"):
-            if not self._may_answer(self._key_ask):
+            if not self._prompt_may_answer(key):
                 return
             target, text = self._target, self.prompt_text
             self._close_prompt()
@@ -1802,6 +1852,17 @@ def consoles_line(engine: GuardEngine) -> str:
     return "; ".join(rows) + f"; {lease_text}"
 
 
+def _waiting_confirm_rows(engine: GuardEngine, handler: KeyHandler) -> list[str]:
+    """One status row when a confirm is queued behind an open key prompt (HF-GV: the hidden question is named)."""
+    waiting = engine.waiting_confirms() if handler.prompting else []
+    if not waiting:
+        return []
+    first = waiting[0]
+    left = max(0.0, first.timeout_s - (engine.now() - first.asked_at))
+    steps = int(-(-left // COUNTDOWN_STEP_S)) * COUNTDOWN_STEP_S  # whole steps, rounded up
+    return [f"confirm : {len(waiting)} waiting from pid {first.client.pid}, ~{steps} s left: Esc to see it"]
+
+
 PHASE0_LINE = "PHASE 0 MODE: any local process may play"
 PHASE0_ENFORCED_LINE = "PHASE 0 MODE: a client said hello, so binding is enforced now"
 
@@ -1924,6 +1985,7 @@ def compose_frame(
         (7, f"guard   : {source_line()}, pid {os.getpid()}"),
         (5, f"consoles: {', '.join(status['ids'])}"),
         (1, f"lease   : {lease_text}"),
+        *[(0, text) for text in _waiting_confirm_rows(engine, handler)],
         (2, f"client  : {_client_text(engine)}"),
         (3, f"latch   : {_latch_text(engine)}"),
         (4, f"playing : {'yes' if status['playing'] else 'no'}" + ("  (neutral tail)" if status["tail"] else "")),
@@ -1995,6 +2057,33 @@ class ScreenPainter:
         self._on_screen_size: tuple[int, int] | None = None
         self._written_at = 0.0
         self._in_flight: tuple[str, tuple[int, int], ConfirmRequest | KeyAsk | None, bool] | None = None
+        self._seen: dict[int, ConfirmRequest] = {}  # confirms already met, by identity (kept so an id is never reused)
+        self._belled_at: float | None = None
+        self._owes_bell = False
+
+    def _ring_for_new_confirms(self) -> None:
+        """One BEL per new confirm (by identity, outside the frame, never for a repaint), at most one per 5 s (M3).
+
+        An open key prompt is renewed for every new confirm; a bell also starts the reflex guard.
+        """
+        waiting = self._engine.waiting_confirms()
+        self._seen = {key: each for key, each in self._seen.items() if not each.done}
+        fresh = [each for each in waiting if id(each) not in self._seen]
+        for each in fresh:
+            self._seen[id(each)] = each
+        if fresh:
+            self._handler.confirm_arrived()
+            self._owes_bell = True
+        now = self._clock()
+        if not self._owes_bell:
+            return
+        if self._belled_at is not None and now < self._belled_at + BELL_MIN_GAP_S:
+            self._owes_bell = False  # a confirm inside the 5 s cap never rings later
+            return
+        if self._out.write(BELL):  # False while an earlier frame is still draining: ring on a later pass
+            self._owes_bell = False
+            self._belled_at = now
+            self._handler.note_bell()
 
     def __call__(self) -> None:
         """Draw once.
@@ -2005,6 +2094,7 @@ class ScreenPainter:
         and after a size change (cursor-home rewrite, no clear); that never restarts a running 300 ms.
         """
         size = self._size()
+        self._ring_for_new_confirms()
         asked = self._handler.asked()
         frame, fits = compose_frame(self._engine, self._handler, size)
         if asked is not None and not fits:
