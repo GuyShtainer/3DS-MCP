@@ -204,7 +204,7 @@ class ConsoleBackend:
         return sum(self._input_walls) / len(self._input_walls) if self._input_walls else INPUT_S_DEFAULT
 
     def estimate_s(self, last_t_ms: int, n_inputs: int, watch_s: float) -> float:
-        return self.reset_s + last_t_ms / 1000.0 + n_inputs * self.input_s + watch_s
+        return self.reset_s + last_t_ms / 1000.0 + n_inputs * self.input_s + watch_s + self.input_s  # + the tail's one link shot
 
     # ---- one gate child ----------------------------------------------------------------------------------------------------
     async def _call(self, tool: str, args: Mapping[str, Any], *, soft: bool, acts: bool, step_id: str) -> StepOutcome:
@@ -427,6 +427,9 @@ class ConsoleBackend:
                 return
             if "hang" in self.cfg.targets:
                 await self._hang(run)
+        await self._shot(run)  # B2 fix C B1: a short replay may never reach a due shot, so the HOME look is taken here for every run
+        if run.end is not None:
+            return
         await self._check_catch(run)
 
     # ---- the three public runs ---------------------------------------------------------------------------------------------

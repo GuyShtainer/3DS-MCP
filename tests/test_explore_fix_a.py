@@ -146,6 +146,22 @@ async def test_m5_a_replay_that_leaves_the_app_stops_the_shrink(isolated_env: An
     assert (seen["verdict"].kind, seen["verdict"].stop) == ("stop", "left")
 
 
+async def test_b1_a_replay_shorter_than_shot_every_s_still_looks_for_home(isolated_env: Any, tmp_path: Path) -> None:
+    """B2 fix C B1: the app is at HOME from the first press and the replay ends long before the first due shot (50 s)."""
+    world = World()
+    seen: dict[str, Any] = {}
+    log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", tuple(Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, 200), 500 + 300 * i, "OK") for i in range(2)), ())
+
+    async def body(r: Any, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path, shot_every_s=50.0)
+        await be.explore(1, iter([]), seed=1)
+        world.on_press = lambda count: setattr(world.app, "left", count >= 1)
+        seen["verdict"] = await replay_verdict(be, log, ("fault", 11), 1.0)
+
+    await run_body(world, body)
+    assert (seen["verdict"].kind, seen["verdict"].stop) == ("stop", "left")
+
+
 async def test_m5_the_reply_of_a_left_shrink_is_failed_app_not_running() -> None:
     run = SimpleNamespace(stopped_by="done", actions_sent=1, detail="")
     rows = [{"shrink": {"stopped_by": "left"}}]
