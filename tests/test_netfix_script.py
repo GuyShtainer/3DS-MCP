@@ -33,7 +33,7 @@ def test_a_fault_that_does_not_fit_the_protocol_is_refused_with_its_line(tmp_pat
     text = HEAD.format(name="u", kind="udp") + '  [[service.exchange]]\n  name = "x"\n  expect = "A"\n' \
         '  replies = [{ fault = "drop", after_bytes = 1 }]\n'
     error = _refused(text, tmp_path)
-    assert "line 7" in error.text and "drop" in error.text and "udp" in error.text
+    assert "line 8" in error.text and "drop" in error.text and "udp" in error.text
 
 
 def test_an_out_of_range_param_is_refused_with_its_line(tmp_path):
