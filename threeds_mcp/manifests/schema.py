@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from threeds_mcp.files.policy import wall_allows
 from threeds_mcp.gdb.policy import is_denied
 from threeds_mcp.files.paths import IMAGE_EXTENSIONS, MAX_PATH_CHARS, SCHEME, PathError, canonical, is_under, key as path_key
 from threeds_mcp.idents import MAX_IDENT_CHARS
@@ -31,6 +32,8 @@ PROCESS_NAME_MAX = 32
 ORDINARY_APP_TITLE_HIGH = "00040000"  # the high 32 bits of an ordinary application (3dbrew "Title IDs"); not modules/applets/DLC
 # Trees a manifest may ask to write (``writable``, ``saves``): sdmc:/<root>/<name>/..., at least two segments deep.
 WRITABLE_ROOTS = frozenset({"3ds-mcp", "3ds"})
+# HF-AF (C1-HANDSFREE-REV3 2, Q12): top-level folders no manifest may name as its ``app_folder``, on top of the console wall's own list.
+APP_FOLDER_NEVER = frozenset({"dcim", "private", "nintendo dsiware"})
 PROBE_TREE = "sdmc:/3ds-mcp/probe"  # the probe folders (Phase 3 PLAN 3.7): never a writable, saved or transient path of a manifest
 PROBE_PROC8 = re.compile(r"[0-9A-Za-z_-]{1,8}")  # a probe folder name = process8; the same rule the app's path builder applies
 
@@ -66,6 +69,9 @@ WIDENING_FIELDS = (
     "repo",
     # KIT-PLAN 2.K4b: the kind of manifest ("" an app; "hbldr_host" the title the loader starts a .3dsx in). In the snapshot ONLY when set.
     "kind",
+    # HF-AF: the app's own top-level folder (saves, optional_saves, backup and transient may lie below it: reads only, never ``writable``).
+    # In the snapshot ONLY when set, so manifests accepted before HF-AF keep their digest and stay accepted.
+    "app_folder",
 )
 
 HOST_KIND = "hbldr_host"
@@ -75,7 +81,7 @@ _HOST_KEYS = frozenset({"kind", "title", "title_id", "process_name", "media"})  
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind", "app_folder"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
@@ -145,6 +151,7 @@ class ManifestModel:
     repo: str = ""  # K4a: the project's repo folder on this computer (absolute, or relative to the config folder); "" = none
     break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (``[break_at] names``); never a data symbol
     kind: str = ""  # K4b: "" an app, "hbldr_host" the title the loader runs a .3dsx in (no ELF, no regions)
+    app_folder: str = ""  # HF-AF: "sdmc:/<Name>", the app's own top-level folder (reads only); "" = none
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -197,10 +204,16 @@ def _manifest_path(item: object) -> str:
     return path
 
 
-def _paths(table: dict[str, Any], key: str, *, allow_list: bool, granted: tuple[tuple[str, ...], ...] = ()) -> tuple[str, ...]:
+def _paths(
+    table: dict[str, Any], key: str, *, allow_list: bool, granted: tuple[tuple[str, ...], ...] = (), app: str = "", app_equal: bool = False
+) -> tuple[str, ...]:
+    """The canonical paths of list ``key``. ``app`` is the manifest's ``app_folder`` (``sdmc:/<Name>``, "" = none): a path
+    strictly below it is allowed too, and ``app_equal`` also lets a path equal it (``transient`` only). Only the lists that
+    pass ``app`` take the branch: ``writable`` never does (HF-AF, B1)."""
     raw = _expect(table, key, list, default=[])
     if len(raw) > MAX_PATHS:
         raise ManifestError(f"key {key!r} has more than {MAX_PATHS} paths")
+    app_part = path_key(app)[len(SCHEME) :] if app else ""
     result: list[str] = []
     seen: set[tuple[str, ...]] = set()
     for item in raw:
@@ -210,13 +223,48 @@ def _paths(table: dict[str, Any], key: str, *, allow_list: bool, granted: tuple[
             raise ManifestError(f"key {key!r}: {exc}") from exc
         parts = tuple(path_key(path)[len(SCHEME) :].rstrip("/").split("/"))
         under_grant = any(len(parts) > len(g) and parts[: len(g)] == g for g in granted)
-        if allow_list and (len(parts) < 2 or parts[0] not in WRITABLE_ROOTS) and not under_grant:
-            raise ManifestError(f"key {key!r}: {_shown(path)} must be sdmc:/3ds-mcp/<name>/... or sdmc:/3ds/<name>/... (or below a granted folder)")
+        under_app = bool(app_part) and parts[0] == app_part and (len(parts) > 1 or app_equal)
+        if allow_list and (len(parts) < 2 or parts[0] not in WRITABLE_ROOTS) and not under_grant and not under_app:
+            raise ManifestError(f"key {key!r}: {_shown(path)} {_path_rule(key, bool(granted))}")
         if parts in seen:
             raise ManifestError(f"key {key!r} lists {_shown(path)} twice")
         seen.add(parts)
         result.append(path)
     return tuple(result)
+
+
+def _path_rule(key: str, has_grants: bool) -> str:
+    """The refusal text of a list path outside ``/3ds-mcp`` and ``/3ds`` (the grant clause only when grants were passed)."""
+    text = "must be sdmc:/3ds-mcp/<name>/... or sdmc:/3ds/<name>/..."
+    if key == "writable":
+        text += " (writable never takes app_folder: writes outside /3ds go over the console grant)"
+    else:
+        text += " (saves, optional_saves, backup, transient: also below the manifest's app_folder)"
+    return text + (" (or below a granted folder)" if has_grants else "")
+
+
+def _app_folder(table: dict[str, Any]) -> str:
+    """``app_folder = "sdmc:/<Name>"``: the app's own top-level folder, whose saves may be read (HF-AF). Exactly one segment;
+    never a writable root, a folder the console wall refuses to grant, or one of :data:`APP_FOLDER_NEVER`."""
+    value = _expect(table, "app_folder", str, default="")
+    if not value:
+        if "app_folder" in table:
+            raise ManifestError("app_folder must name a folder: sdmc:/<Name>")
+        return ""
+    try:
+        path = canonical(value)
+    except PathError as exc:
+        raise ManifestError(f"app_folder: {exc}") from exc
+    name = path[len(SCHEME) :]
+    if "/" in name:
+        raise ManifestError(f"app_folder: {_shown(path)} must be one folder directly under sdmc:/")
+    if name.casefold() in WRITABLE_ROOTS:
+        raise ManifestError(f"app_folder: {_shown(path)} is a writable root, not an app's own folder")
+    if name.casefold() in APP_FOLDER_NEVER:
+        raise ManifestError(f"app_folder: {_shown(path)} is never an app's own folder")
+    if not wall_allows("grant", f"/{name}"):
+        raise ManifestError(f"app_folder: {_shown(path)} is a system folder the console wall refuses")
+    return path
 
 
 def _refuse_images(lists: dict[str, tuple[str, ...]]) -> None:
@@ -298,6 +346,10 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
         if key == "kind":
             if model["kind"]:
                 snapshot["kind"] = model["kind"]
+            continue
+        if key == "app_folder":
+            if model["app_folder"]:
+                snapshot["app_folder"] = model["app_folder"]
             continue
         value = model[key]
         if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
@@ -446,11 +498,12 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         raise ManifestError("install_proof must be 'build_id', 'fbi_notify' or 'title_list'")
     boot_ms = _bounded_int(table, "boot_ms", 6000, 100, MAX_BOOT_MS)
     quiet_ms = _bounded_int(table, "quiet_ms", 0, 0, MAX_QUIET_MS)
+    app_folder = _app_folder(table)
     lists = {
-        "saves": _paths(table, "saves", allow_list=True, granted=folders),
-        "optional_saves": _paths(table, "optional_saves", allow_list=True, granted=folders),
-        "backup": _paths(table, "backup", allow_list=True, granted=folders),
-        "transient": _paths(table, "transient", allow_list=True, granted=folders),
+        "saves": _paths(table, "saves", allow_list=True, granted=folders, app=app_folder),
+        "optional_saves": _paths(table, "optional_saves", allow_list=True, granted=folders, app=app_folder),
+        "backup": _paths(table, "backup", allow_list=True, granted=folders, app=app_folder),
+        "transient": _paths(table, "transient", allow_list=True, granted=folders, app=app_folder, app_equal=True),
         "logs": _paths(table, "logs", allow_list=False),
     }
     _refuse_images(lists)
@@ -490,6 +543,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "repo": _repo(table),
         "break_names": _break_names(table, symbols),
         "kind": kind,
+        "app_folder": app_folder,
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
