@@ -653,6 +653,8 @@ class Runner:
         listed = self._process_listed(step.do, cls, data)
         if cls is ResultClass.OK:
             cls, reason, text, data = self._evaluate(step, results, text, data)
+        if cls is ResultClass.OK and step.do == "hang":
+            cls, reason, text, data = self._hang_expect(step, text, data)
         if cls is ResultClass.OK and step.do in ("mark", "expect_log"):
             cls, reason, text, data = self._log_check(step, todo[-1], results, text, data)
         if cls is ResultClass.OK and step.do == "install":
@@ -669,6 +671,19 @@ class Runner:
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         self._note_sent(step, cls, sent)
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
+
+    @staticmethod
+    def _hang_expect(step: Any, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """B2 (X6): an OK ``n3ds_hang_check`` whose ``hung`` answer differs from the step's ``expect`` (``hung`` | ``alive``) is FAILED
+        ``EXPECT_FAILED``. An answer with no boolean ``hung`` never passes an ``expect``. Without ``expect`` the step is as before."""
+        want = step.params.get("expect")
+        if want is None:
+            return ResultClass.OK, None, text, data
+        hung = data.get("hung")
+        got = "hung" if hung is True else "alive" if hung is False else "unclear"
+        if got == want:
+            return ResultClass.OK, None, text, data
+        return ResultClass.FAILED, Reason.EXPECT_FAILED, f"{step.id}: expected the app {want}, the hang check found it {got}", data
 
     @staticmethod
     def _link_sound(step: Any, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:

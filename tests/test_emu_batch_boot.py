@@ -17,6 +17,7 @@ import pytest
 from threeds_mcp.recipes.backend_emu_batch import BOOT_SCRIPT, BatchHarness, Timeline
 from threeds_mcp.recipes.emu_states import PickedState
 
+RUN_KW: list = []  # the flags each fake ``run`` got (kept out of ``calls``: other tests compare that list whole)
 CORE_LINE = "W state core version 1.0.0, running core 2.0.0 (the core decides)\n"
 
 
@@ -33,7 +34,7 @@ class HostError(LibAzaharError):
 
 
 def make_lib(calls: list, *, boot_error: Exception | None = None, save_error: Exception | None = None, log: str = "",
-             stopped_by: str = "frames"):
+             stopped_by: str = "frames", fault=None, message: str = ""):
     """A fake libazahar module. ``calls`` collects ("ctor", kwargs, env), ("run", frames), ("save", path), ("shot", prefix), ("close",)."""
 
     class Meta(type):
@@ -56,7 +57,9 @@ def make_lib(calls: list, *, boot_error: Exception | None = None, save_error: Ex
 
         def run(self, frames, **kw):
             calls.append(("run", frames))
-            return SimpleNamespace(stopped_by=stopped_by, frames=frames, frame_total=frames + 100, vblanks=frames, wall_s=0.5, shots={})
+            RUN_KW.append({k: v for k, v in kw.items() if k in ("stop_on_fault", "exact_inputs")})
+            return SimpleNamespace(stopped_by=stopped_by, frames=frames, frame_total=frames + 100, vblanks=frames, wall_s=0.5, shots={},
+                                   fault=fault, message=message)
 
         def save_state(self, path):
             calls.append(("save", str(path)))
@@ -246,3 +249,38 @@ def test_the_spec_without_a_state_is_today_s(tmp_path):
     cfg = BatchHarness(tmp_path / "a.3dsx", tmp_path, tmp_path / "lazpy-py", False, {"k.bin": b"1"}, {})
     spec = cfg.spec(Timeline(frames=9, inputs=[], shots=[], reads=[]), {"k.bin": tmp_path / "seed" / "k.bin"})
     assert "wd/sys/Azahar/sdmc/k.bin" in spec["cas"] and "--state" not in spec["argv"] and "--sd-seed" not in spec["argv"]
+
+
+# ---- B2 X4: --stop-on-fault, --exact-inputs and the fault line ---------------------------------------------------
+def run_kw(calls):
+    return RUN_KW[-1]
+
+
+def test_stop_on_fault_and_exact_inputs_flags(rig, capsys):
+    code, _ = rig.run(["--stop-on-fault", "--exact-inputs"], capsys)
+    kw = run_kw(rig.calls)
+    assert code == 0 and kw.get("stop_on_fault") is True and kw.get("exact_inputs") is True
+    code, _ = rig.run(["--stop-on-fault"], capsys)
+    kw = RUN_KW[-1]
+    assert code == 0 and kw.get("stop_on_fault") is True and "exact_inputs" not in kw
+
+
+def test_without_the_flags_run_gets_neither_and_the_line_is_unchanged(rig, capsys):
+    code, out = rig.run([], capsys)
+    kw = run_kw(rig.calls)
+    assert code == 0 and "stop_on_fault" not in kw and "exact_inputs" not in kw
+    assert "fault" not in out and "message" not in out
+
+
+def test_fault_line_in_result(rig, capsys):
+    fault = SimpleNamespace(addr=0x10, pc=0x100123, kind="load", size=4, frame=77, count=1)
+    code, out = rig.run(["--stop-on-fault"], capsys, stopped_by="fault", fault=fault)
+    assert code == 0 and out["stopped_by"] == "fault"
+    assert out["fault"] == {"pc": 0x100123, "address": 0x10, "frame": 77}
+
+
+def test_guest_error_message_is_reported_only_with_the_flag(rig, capsys):
+    _, out = rig.run(["--stop-on-fault"], capsys, stopped_by="guest_error", message="Data abort at somewhere")
+    assert out["message"] == "Data abort at somewhere" and "fault" not in out
+    _, plain = rig.run([], capsys, stopped_by="guest_error", message="Data abort at somewhere")
+    assert "message" not in plain

@@ -86,7 +86,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "plugin_run", "mod_run",  # K11
                 "stereo_depth",  # K21
                 "record_video",  # K24
-                "emu_vs_hw"),  # K13
+                "emu_vs_hw",  # K13
+                "explore", "explore_emu"),  # B2
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")
