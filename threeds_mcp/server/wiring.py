@@ -224,7 +224,9 @@ class Wiring:
         """The gate's count of console calls; raises ``LookupError`` before ``bind_gate`` (RunStore: PASS refused)."""
         if not self._gates:
             raise LookupError("no gate yet")
-        return int(self._gates[0].in_flight) + (1 if self.jobs.running() is not None else 0)  # a folder copy is a console call in flight
+        counted = int(self._gates[0].in_flight)
+        counted = max(0, counted - max(0, int(getattr(self.emu_binding, "outer_calls", 0) or 0)))  # the emulator tool's own outer call, while it writes its end line
+        return counted + (1 if self.jobs.running() is not None else 0)  # a folder copy is a console call in flight
 
     def status_extras(self) -> dict[str, Any]:
         """Every section the lanes add to ``n3ds_status``; one failing section is reported, never raised."""

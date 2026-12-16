@@ -159,3 +159,50 @@ def test_mk_a_legacy_pass_end_line_without_the_new_keys_still_passes(tmp_path):
     name = _plain_run(root, [0], end="PASS")
     _strip_new_keys(root, name)
     assert report_runs([name], root, FakeLoader(ROWS))[0].verdict is Verdict.PASS
+
+
+# ---- EVH-FIX (item mcp-348): the console half of n3ds_emu_vs_hw does not count its own outer call in its end line
+import types  # noqa: E402
+
+import pytest  # noqa: E402
+
+from tests.recipe_rf_support import MINI  # noqa: E402
+from tests.test_emu_bind_run import hw, make  # noqa: E402
+from threeds_mcp.server.results import Reason, refused  # noqa: E402
+from threeds_mcp.server.wiring import Wiring  # noqa: E402
+
+
+async def _evh_console_run(tmp_path, monkeypatch, *, job_running: bool):
+    """The real ``EmuBinding.hardware`` and a real ``RunStore`` reading the real ``Wiring.in_flight``; the gate counts the one outer call."""
+    rig, binding = make(tmp_path, monkeypatch, text=MINI)
+    store = RunStore(tmp_path / "state", FakeClock(), inflight=lambda: wiring.in_flight())
+    wiring = Wiring(console=None, link=None)  # type: ignore[arg-type]
+    gate = types.SimpleNamespace(in_flight=1, set_job_probe=lambda probe: None)  # the outer n3ds_emu_vs_hw call, as Gate.run counts it
+    wiring.bind_gate(gate)
+    wiring.emu_binding = binding
+    if job_running:
+        wiring.jobs.running = lambda: types.SimpleNamespace(job_id="j1")  # type: ignore[method-assign]
+    rig.services.console.run = store
+    rig.ring_result = lambda: refused(Reason.BAD_ARGUMENT, "no ring in this test")  # the ring step writes into the rig's fake folder: leave it out
+    binding._runs_root = lambda: store.runs_root  # noqa: SLF001
+    out = await hw(rig, binding)
+    assert out.data.get("run"), out.text
+    root = store.runs_root
+    end = [json.loads(x) for x in (root / out.data["run"] / "transcript.jsonl").read_text().splitlines() if '"end"' in x][-1]
+    return root, out.data["run"], end
+
+
+@pytest.mark.anyio
+async def test_evh_a_console_half_with_no_stray_job_reads_its_true_verdict_in_report_mode(tmp_path, monkeypatch):  # red without the outer-call discount
+    root, name, end = await _evh_console_run(tmp_path, monkeypatch, job_running=False)
+    assert end["summary"]["in_flight_at_end"] == 0
+    got = report_runs([name], root, FakeLoader(ROWS))
+    assert got[0].verdict is not Verdict.UNKNOWN and code_of(got) != 3
+
+
+@pytest.mark.anyio
+async def test_evh_b_a_stray_job_still_in_flight_reads_unknown_in_report_mode(tmp_path, monkeypatch):  # red when the discount is taken off the job too
+    root, name, end = await _evh_console_run(tmp_path, monkeypatch, job_running=True)
+    assert end["summary"]["in_flight_at_end"] == 1
+    got = report_runs([name], root, FakeLoader(ROWS))
+    assert got[0].verdict is Verdict.UNKNOWN and code_of(got) == 3
