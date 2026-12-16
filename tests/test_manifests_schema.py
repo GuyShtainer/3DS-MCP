@@ -160,7 +160,7 @@ def test_an_address_change_does_not_change_the_widening_digest_but_changes_the_f
 
 def test_widening_fields_constant_covers_what_the_plan_names() -> None:
     assert {"writable", "logs", "saves", "symbols", "combo_inert"} <= set(WIDENING_FIELDS)
-    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind"}  # `probe` is in the snapshot only when the manifest has one
+    assert set(ok().widening) == set(WIDENING_FIELDS) - {"probe", "repo", "kind", "app_folder"}  # `probe` is in the snapshot only when the manifest has one
 
 
 # ---------------------------------------------------------------- registry loading
