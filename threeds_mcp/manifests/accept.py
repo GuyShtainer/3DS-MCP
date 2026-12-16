@@ -65,6 +65,19 @@ def changed_fields(old: dict[str, Any] | None, new: dict[str, Any]) -> list[str]
     return [key for key in WIDENING_FIELDS if (key in old) != (key in new) or old.get(key) != new.get(key)]
 
 
+_APP_LISTS = ("saves", "optional_saves", "backup", "transient")
+
+
+def _reads_outside(model: ManifestModel, fields: list[str]) -> bool:
+    """HF-AF: True when the manifest has an ``app_folder`` and either it changed or a changed list holds a path below it."""
+    if not model.app_folder:
+        return False
+    if "app_folder" in fields:
+        return True
+    root = path_key(model.app_folder)
+    return any(is_under(path_key(path).rstrip("/"), root) for key in _APP_LISTS if key in fields for path in model.widening[key])
+
+
 def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
     """The guard question: names the manifest and lists, in full, the widening fields that changed (all on first sight).
 
@@ -77,6 +90,8 @@ def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
         + " It lets the assistant use these:"
     )
     lines = []
+    if _reads_outside(model, fields):
+        lines.append(f"READS OUTSIDE /3ds: {model.app_folder}/ (this app's own folder; the saves listed there become readable)")
     for key in fields:
         if key not in model.widening:  # the field was removed (e.g. ``probe``)
             lines.append(f"- {key}: {_show(old[key]) if old else 'none'}  ->  removed")
