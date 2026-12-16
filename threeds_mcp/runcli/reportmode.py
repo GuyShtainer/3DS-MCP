@@ -155,10 +155,13 @@ def _unknown_step(doc: dict[str, Any]) -> int:
     return -1
 
 
-def _latched(folder: Path) -> bool | None:
-    """Whether the run's transcript end line shows a latch (``summary.unknown > 0``, a set ``first_latch`` or a non-empty
-    ``latch_history``): every run closes through ``RunStore.end``, so this sees a latch no step row shows (B1'). ``None``
-    when the end line is missing or unreadable: the run is not finished and is never a pass."""
+def _latched(folder: Path) -> tuple[bool, str] | None:
+    """The transcript end line's state: ``(latched, verdict)``. ``latched`` is true when its summary shows a latch
+    (``unknown > 0``, a set ``first_latch`` or ``latch_at_end``, a non-empty ``latch_history``, or ``in_flight_at_end``
+    other than 0: a console call was still running when the run closed, B1''); every run closes through
+    ``RunStore.end``, so this sees a latch no step row shows (B1'). A key an older end line lacks is not judged.
+    ``verdict`` is the end line's own verdict word. ``None`` when the end line is missing or unreadable: the run is not
+    finished and is never a pass."""
     try:
         fd = os.open(folder / _TRANSCRIPT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -184,7 +187,25 @@ def _latched(folder: Path) -> bool | None:
     if not isinstance(summary, dict):
         return None
     count = summary.get("unknown")
-    return bool((isinstance(count, int) and count > 0) or summary.get("first_latch") or summary.get("latch_history"))
+    flying = summary.get("in_flight_at_end", 0)
+    latched = bool(
+        (isinstance(count, int) and count > 0) or summary.get("first_latch") or summary.get("latch_history")
+        or summary.get("latch_at_end") or isinstance(flying, bool) or not isinstance(flying, int) or flying != 0
+    )  # fmt: skip
+    return latched, str(end.get("verdict"))
+
+
+_SEVERITY = {"PASS": 0, "UNPROVEN": 1, "FAIL": 2}
+
+
+def _worse(results_word: str, end_word: str) -> str | None:
+    """The worse of ``results.json``'s verdict and the end line's own (m-h): PASS only when both say PASS; ``None``
+    when either is not a verdict word the run store writes. UNKNOWN stays UNKNOWN."""
+    if results_word == Verdict.UNKNOWN.value:
+        return results_word  # a verdict word of UNKNOWN is never weakened by the end line
+    if results_word not in _SEVERITY or end_word not in _SEVERITY:
+        return None
+    return max(results_word, end_word, key=_SEVERITY.__getitem__)
 
 
 def _step_reason(folder: Path, verdict: Verdict) -> str:
@@ -222,11 +243,12 @@ def _outcome(name: str, folder: Path, number: int, sha: str, recipe: LoadedRecip
     except ResultsError:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_RESULTS, **base)
     build = str(doc.get("build_id", ""))
-    latched = _latched(folder)
-    if latched is None:
+    state = _latched(folder)
+    if state is None:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_RESULTS, **base)
+    latched, end_word = state
     unknown = _unknown_step(doc)
-    verdict = Verdict.UNKNOWN if (unknown >= 0 or latched) else _VERDICTS.get(str(doc.get("verdict")))
+    verdict = Verdict.UNKNOWN if (unknown >= 0 or latched) else _VERDICTS.get(_worse(str(doc.get("verdict")), end_word) or "")
     if verdict is None:
         return Outcome(verdict=Verdict.NOT_RUN, cause=CAUSE_NO_VERDICT, build=build, **base)
     detail = _summary_why(folder) if source == REPO_SOURCE and verdict is not Verdict.PASS else ""

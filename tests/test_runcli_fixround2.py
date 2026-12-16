@@ -45,10 +45,20 @@ def test_b1p_a_gate_latch_with_no_unknown_row_is_unknown_even_in_a_fail_run(tmp_
 
 
 def test_b1p_a_plain_run_start_run_end_folder_with_a_latch_is_unknown(tmp_path):
-    root = tmp_path / "runs"
-    root.mkdir()
-    _run(root, "plain", verdict="UNPROVEN", steps=(), end={"unknown": 2})  # no recipe record, no step rows
-    got = report_runs(["plain"], root, FakeLoader(ROWS))
+    from pathlib import Path  # noqa: PLC0415
+
+    from tests.fakes.clock import FakeClock  # noqa: PLC0415
+    from threeds_mcp.run import RunStore  # noqa: PLC0415
+    from threeds_mcp.run.results import ResultsContext, write_results  # noqa: PLC0415
+
+    root = tmp_path / "state" / "runs"
+    root.mkdir(parents=True)
+    store = RunStore(root.parent, FakeClock(), inflight=lambda: 0)  # m-i: the end line is the real store's, not hand-written
+    store.start("plain")
+    store.record({"tool": "n3ds_press", "class": "UNKNOWN"})
+    done = store.end("UNPROVEN")
+    write_results(Path(done.folder), ResultsContext(), "UNPROVEN")
+    got = report_runs([Path(done.folder).name], root, FakeLoader(ROWS))
     assert got[0].verdict is Verdict.UNKNOWN and got[0].label.startswith("local/")
     assert _codes(got) == (3, 3)
 
