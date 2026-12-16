@@ -18,6 +18,7 @@ from threeds_mcp.manifests import ManifestError, ManifestRegistry, parse_manifes
 from threeds_mcp.manifests import accept as accept_module
 from threeds_mcp.manifests.accept import QUESTION_TOO_LARGE, question_for
 from threeds_mcp.manifests.schema import WIDENING_FIELDS
+from threeds_mcp.files.policy import Policy, wall_allows
 from threeds_mcp.server.facade import Manifest
 from threeds_mcp.server.results import Reason, Refused
 
@@ -160,7 +161,7 @@ def _registry(tmp_path: Path, extra: str) -> ManifestRegistry:
     return ManifestRegistry(tmp_path / "state")
 
 
-LINE = "READS OUTSIDE /3ds: sdmc:/MyApp/"
+LINE = 'READS OUTSIDE /3ds: "sdmc:/MyApp/"'
 
 
 async def test_af_11_first_sight_shows_the_line_first(tmp_path: Path) -> None:
@@ -199,18 +200,18 @@ def test_af_13_writable_never_takes_the_branch() -> None:
     refused(FOLDER + 'writable = ["sdmc:/MyApp/sub/"]\n', "writable never takes app_folder")
 
 
-@pytest.mark.parametrize("extra", [
-    FOLDER + 'saves = ["sdmc:/MyApp/x.sav"]\n',
-    FOLDER + 'saves = ["sdmc:/MyApp/sub/x.sav"]\nwritable = ["sdmc:/MyApp/sub/"]\n',
+@pytest.mark.parametrize(("extra", "parses"), [
+    (FOLDER + 'saves = ["sdmc:/MyApp/x.sav"]\n', True),
+    (FOLDER + 'saves = ["sdmc:/MyApp/sub/x.sav"]\nwritable = ["sdmc:/MyApp/sub/"]\n', False),
 ])  # fmt: skip
-async def test_af_14_the_stock_route_refuses_a_put_below_the_folder(tmp_path: Path, extra: str) -> None:
+async def test_af_14_the_stock_route_refuses_a_put_below_the_folder(tmp_path: Path, extra: str, parses: bool) -> None:
     """With an accepted manifest the stock ``SdFiles.put`` into the app folder is REFUSED ``path_policy``: the manifest either
-    does not parse (writable) or reads only (saves)."""
+    does not parse (writable: it must raise) or reads only (saves: it must parse, and the put is then refused)."""
     target = "sdmc:/MyApp/sub/x.sav" if "sub/x.sav" in extra else "sdmc:/MyApp/x.sav"
-    try:
-        model = parse(extra)
-    except ManifestError:
-        return  # refused at parse: nothing to put (AF-13 proves the text)
+    if not parses:
+        refused(extra, "writable never takes app_folder")
+        return
+    model = parse(extra)
     stub = FakeVFileStub({})
     try:
         rig = make_rig(loaded(tmp_path / "cal", ""))
@@ -225,6 +226,26 @@ async def test_af_14_the_stock_route_refuses_a_put_below_the_folder(tmp_path: Pa
 
 
 # ------------------------------------------------------------------------------------------------ AF-15 .. AF-17
+def test_m3_the_real_policy_reads_only_the_listed_save_and_the_wall_adds_no_write() -> None:
+    model = parse(FOLDER + 'saves = ["sdmc:/MyApp/s.sav"]\ntransient = ["sdmc:/MyApp/"]\n')
+    policy = Policy(lambda: [Manifest(**to_facade(model))], lambda: [], lambda: [])
+    assert policy.can_read("sdmc:/MyApp/s.sav")
+    assert not policy.can_read("sdmc:/MyApp/other.sav")
+    assert not policy.can_list("sdmc:/MyApp/other.sav") and not policy.can_list("sdmc:/MyApp")
+    assert not wall_allows("write", "/MyApp/x.sav", ())
+
+
+def test_m1_the_reads_outside_line_shows_the_folder_json_quoted() -> None:
+    model = parse('app_folder = "sdmc:/My App (x)"\nsaves = ["sdmc:/My App (x)/s.sav"]\n')
+    assert 'READS OUTSIDE /3ds: "sdmc:/My App (x)/" (' in question_for(model, None)
+
+
+def test_n1_the_wall_cannot_tell_a_root_file_from_a_folder_by_name() -> None:
+    """``is_file`` is a fact about the card, not the name (a folder may be called ``a.dat``), so a dotted root name parses; below
+    it nothing can exist, and ``transient`` equal to it gives existence only."""
+    assert parse('app_folder = "sdmc:/Thing.dat"\n').app_folder == "sdmc:/Thing.dat"
+
+
 def test_af_15_a_host_manifest_refuses_the_key() -> None:
     head = 'kind = "hbldr_host"\ntitle_id = "000400000F3DE7E0"\nprocess_name = "HOSTAPP"\n'
     refused(FOLDER, "app_folder", head=head)
