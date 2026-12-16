@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import logging
 import re
@@ -39,7 +40,7 @@ from threeds_mcp.explore.console import (
     RunLog,
     replay_verdict,
 )
-from threeds_mcp.explore.emulator import EmulatorBackend
+from threeds_mcp.explore.emulator import EmulatorBackend, action_times_ms
 from threeds_mcp.explore.model import (
     GAP_MAX_MS,
     GAP_MIN_MS,
@@ -94,13 +95,14 @@ EVENTS_SHOWN = 20
 SHA_SHOWN = 12  # a reply never carries a hex run over 16 characters
 PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 LATCHED, LEFT, INPUT_FAILED, LAUNCH_FAILED = "latched", "left", "input_failed", "launch_failed"
+PACED_LEFT = "not_run (left)"  # the paced replay raised ConsoleStop("left"): the app was found at HOME
 NO_SHRINK_ENDS = (LATCHED, LEFT, INPUT_FAILED, LAUNCH_FAILED, "cancelled")
 
 
 # ---------------------------------------------------------------------------------------------------------------- services
 class SessionView:
-    """``console.CatchView`` over the server's catch client: always the current session, no packet sent. ``hang_rows`` reads the newest
-    ``catch/hang-<n>.json`` the hang tool saved in the session's run folder (the ``report`` rows), so a probe hang's signature names
+    """``console.CatchView`` over the server's catch client: always the current session, no packet sent. ``hang_rows`` reads the
+    ``catch/<file>`` the hang tool named in its reply (the ``report`` rows), so a probe hang's signature names
     its threads."""
 
     def __init__(self, client: Any) -> None:
@@ -116,21 +118,21 @@ class SessionView:
     last_stop = property(lambda self: getattr(self._session(), "last_stop", None))
     stops_collected = property(lambda self: int(getattr(self._session(), "stops_collected", 0) or 0))
 
-    def hang_rows(self) -> Sequence[Mapping[str, Any]]:
-        """The thread rows of the session's newest saved hang report. ``LookupError`` when there is none (no session, no run folder, no
-        report, an unreadable file): the caller treats an unclear hang as UNKNOWN, never as an empty signature."""
-        session = self._session()
-        run_dir = getattr(session, "run_dir", None)
-        number = int(getattr(session, "hangs", 0) or 0)
-        if session is None or run_dir is None or number < 1:
+    def hang_rows(self, file: str | None) -> Sequence[Mapping[str, Any]]:
+        """The thread rows of the hang report file the hang tool named in its reply (``result.data["file"]``, a bare name in the session's
+        ``catch`` folder), never a per-session counter: every replay's session is new, so its counter repeats names in the call's one run
+        folder. ``LookupError`` when there is no file name, no session or folder, or the file is unreadable: the caller treats an
+        unclear hang as UNKNOWN, never as an empty signature."""
+        run_dir = getattr(self._session(), "run_dir", None)
+        if not isinstance(file, str) or not PLAIN_NAME.fullmatch(file) or run_dir is None:
             raise LookupError("no saved hang report to read the threads from")
         try:
-            body = json.loads((Path(run_dir) / "catch" / f"hang-{number}.json").read_text(encoding="utf-8"))
+            body = json.loads((Path(run_dir) / "catch" / file).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise LookupError(f"the hang report hang-{number}.json is not readable") from exc
+            raise LookupError(f"the hang report {file} is not readable") from exc
         rows = body.get("report") if isinstance(body, dict) else None
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise LookupError(f"the hang report hang-{number}.json has no thread rows")
+            raise LookupError(f"the hang report {file} has no thread rows")
         return rows
 
 
@@ -339,13 +341,20 @@ def _duration_ms(action: Action) -> int:
     return int(args.get("hold_ms", args.get("ms", 0)))
 
 
-def keep_time(items: Sequence[Sent], drop: Sequence[int]) -> list[Sent]:
-    """Remove ``drop`` (indices) and add each removed action's gap and duration to the next survivor's gap, so the survivors keep their
-    original times. Removed items with no survivor after them just go (the tail)."""
+def cut_at(log: ExploreLog, at_ms: int) -> tuple[Sent, ...]:
+    """The actions that started at or before the failure time ``at_ms`` (the tail after the failure is cut away)."""
+    return tuple(s for s in log.sent if s.t_ms <= at_ms)
+
+
+def keep_time(items: Sequence[Sent], drop: Sequence[int], carry_ms: Callable[[Action], int] | None = None) -> list[Sent]:
+    """Remove ``drop`` (indices) and add each removed action's ``carry_ms`` to the next survivor's gap, so the survivors keep their
+    original times. ``carry_ms`` is the backend's own cost of one call (the console's includes the input child's wall time); with none
+    it is the gap plus the action's duration. Removed items with no survivor after them just go (the tail)."""
+    carry_of = carry_ms or (lambda action: action.gap_ms + _duration_ms(action))
     gone, carry, out = set(drop), 0, []
     for index, item in enumerate(items):
         if index in gone:
-            carry += item.action.gap_ms + _duration_ms(item.action)
+            carry += carry_of(item.action)
         else:
             out.append(dataclasses.replace(item, action=dataclasses.replace(item.action, gap_ms=item.action.gap_ms + carry)) if carry else item)
             carry = 0
@@ -432,15 +441,15 @@ async def _shrink_finding(
     """Cut the tail, shrink, write ``shrink-<n>.json`` and ``min-<n>.json``. Returns the minimal log, the reply's ``shrink`` row and
     its confirmation: ``confirmed``, ``unconfirmed`` (a console fault: the app stays stopped, so the paced confirm cannot run; a recipe
     may be saved, marked unconfirmed) or ``not_confirmed`` (no recipe)."""
-    cut = tuple(s for s in log.sent if s.t_ms <= found.at_ms)
+    cut = cut_at(log, found.at_ms)
     start = dataclasses.replace(log, sent=cut, events=())
     watch = WATCH_S["hang" if found.kind == "hang" else "other"] if console else EMU_WATCH_S
     if console and found.kind not in CONSOLE_SHRINKABLE:
         row: dict[str, Any] = {"from": len(cut), "to": len(cut), "replays": 0, "wall_s": 0.0, "stopped_by": "fault_on_console"}
         paced = await _paced(backend, start, found, watch, _soft_left_s(plan, clock)) if hasattr(backend, "paced_replay") else "not_run"
         row["paced"] = paced
-        if paced == LATCHED:
-            row["stopped_by"] = LATCHED
+        if paced in (LATCHED, PACED_LEFT):  # B2 fix C m4: a paced replay that left the app is FAILED app_not_running, never a quiet OK
+            row["stopped_by"] = LATCHED if paced == LATCHED else LEFT
             return start, row, NOT_CONFIRMED
         return start, row, {"reproduced": CONFIRMED, "not_reproduced": NOT_CONFIRMED}.get(paced, UNCONFIRMED)
 
@@ -448,10 +457,12 @@ async def _shrink_finding(
         return await replay_verdict(backend, dataclasses.replace(start, sent=tuple(items)), found.signature, watch)
 
     estimate = (lambda items: backend.estimate_s(items[-1].t_ms if items else 0, len(items), watch)) if hasattr(backend, "estimate_s") else None
-    shrink_s = max(1.0, min(float(plan.shrink_s), _soft_left_s(plan, clock)))
+    soft_left = _soft_left_s(plan, clock)
+    shrink_s = max(1.0, min(float(plan.shrink_s), soft_left))
+    knob = "shrink_s ran out" if plan.shrink_s <= soft_left else "the call's total budget (seconds + shrink_s) ran out, not shrink_s alone"
     result = await shrink(
-        cut, test, budget=ShrinkBudget(plan.max_replays, shrink_s), tries=2 if console else 1,
-        confirm=CONSOLE_CONFIRM if console else EMULATOR_CONFIRM, keep_time=keep_time, estimate=estimate, gaps=GAPS, simplify=simplify,
+        cut, test, budget=ShrinkBudget(plan.max_replays, shrink_s, time_knob=knob), tries=2 if console else 1,
+        confirm=CONSOLE_CONFIRM if console else EMULATOR_CONFIRM, keep_time=functools.partial(keep_time, carry_ms=getattr(backend, "carry_ms", None)), estimate=estimate, gaps=GAPS, simplify=simplify,
         checkpoint=_checkpoint_writer(folder, found.n, start), resume=resume,
     )  # fmt: skip
     minimal = dataclasses.replace(start, sent=tuple(result.items))
@@ -459,11 +470,11 @@ async def _shrink_finding(
     paced, stopped_by = "not_run", result.stopped_by
     if console and result.confirmed and result.stopped_by == "done" and hasattr(backend, "paced_replay"):
         paced = await _paced(backend, minimal, found, watch, _soft_left_s(plan, clock))
-        if paced == LATCHED:
-            stopped_by = LATCHED
+        if paced in (LATCHED, PACED_LEFT):
+            stopped_by = LATCHED if paced == LATCHED else LEFT
     data = _json_data(result, {"paced": paced})
     data["stopped_by"] = stopped_by
-    return minimal, data, CONFIRMED if result.confirmed and stopped_by != LATCHED else NOT_CONFIRMED
+    return minimal, data, CONFIRMED if result.confirmed and stopped_by not in (LATCHED, LEFT) else NOT_CONFIRMED
 
 
 async def _paced(backend: Any, log: ExploreLog, found: Finding, watch_s: float, left_s: float) -> str:
@@ -733,6 +744,8 @@ async def _emulator_run(backend: Any, plan: Plan, start: str | None) -> RunLog:
         sent.append(Sent(action, now, "OK"))
         now += _duration_ms(action)
     log = ExploreLog(plan.seed, GEN_VERSION, start or "cold_boot", tuple(sent))
+    times = action_times_ms(log)  # the emulator's own frame arithmetic is the one clock: ``t_ms`` is where each action really starts
+    log = dataclasses.replace(log, sent=tuple(dataclasses.replace(s, t_ms=t) for s, t in zip(sent, times, strict=True)))
     await backend.reset()
     outcome = await backend.replay(log, EMU_WATCH_S)
     if outcome.signature is None:

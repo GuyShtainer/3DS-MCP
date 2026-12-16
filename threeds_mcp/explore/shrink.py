@@ -69,6 +69,7 @@ class ShrinkBudget:
     shrink_s: float
     clock: Callable[[], float] = time.monotonic
     margin: float = ESTIMATE_MARGIN
+    time_knob: str = "shrink_s ran out"  # what the time cap was, for the stop's detail (the call's total budget may be the smaller cap)
     _t0: float | None = field(default=None, init=False, repr=False)
 
     def begin(self) -> None:
@@ -195,7 +196,7 @@ class _Engine(Generic[T]):
         est = self.estimate(cand) if self.estimate is not None else 0.0
         if not self.budget.allows(self.state.replays - self.base_replays, est):
             done = self.state.replays - self.base_replays
-            knob = f"max_replays ({self.budget.max_replays}) reached" if done >= self.budget.max_replays else "shrink_s ran out"
+            knob = f"max_replays ({self.budget.max_replays}) reached" if done >= self.budget.max_replays else self.budget.time_knob
             raise _Stop(STOP_BUDGET, f"{knob}: raise it to shrink further")
         verdict = await self.test(list(cand))
         self.state.replays += 1

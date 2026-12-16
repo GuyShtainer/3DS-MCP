@@ -208,6 +208,13 @@ def test_a_max_replays_stop_stays_budget_and_names_the_knob():
     assert "shrink_s" in timed.detail
 
 
+def test_a_time_stop_names_the_call_total_when_that_was_the_cap():
+    """B2 fix C m5: the budget's time cap may be the call's total, where raising shrink_s does nothing."""
+    budget = sh.ShrinkBudget(BIG, 100, time_knob="the call's total budget ran out")
+    res = asyncio.run(sh.shrink(make_log(10), _test_for(MonkeyOracle([1])), budget=budget, confirm=(1, 1), estimate=lambda cand: 100.0))
+    assert "the call's total budget ran out" in res.detail and "shrink_s" not in res.detail
+
+
 def test_resuming_a_not_reproducible_shrink_reports_not_reproducible():
     log = make_log(12)
     saved: list = []

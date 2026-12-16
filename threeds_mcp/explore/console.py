@@ -36,7 +36,8 @@ START_NAME = "cold_launch_catch"
 POLL_S = 1.0  # the longest sleep between two looks at the catch state
 RESET_S_DEFAULT = 60.0  # plan section 4: the reset estimate until one is measured
 INPUT_S_DEFAULT = 1.0
-COLLECT_WAIT_S = 30.0  # the longest wait for the catch to finish reading a stop (registers and stacks over the link); plan m19
+COLLECT_WAIT_S = 60.0  # the longest wait for the catch to finish reading a stop (registers and stacks over the link); plan m19.
+# A guess, not a measurement (B2 fix C Q5): up to 64 threads x 16 KiB of stack plus a boot-symbol read can be slow. The HX-2 hardware row sets it.
 COLLECT_POLL_S = 0.5
 INPUT_TOOLS = ("n3ds_press", "n3ds_touch", "n3ds_swipe", "n3ds_sequence")
 STEP_TOOLS = {"press": "n3ds_press", "touch": "n3ds_touch", "swipe": "n3ds_swipe", "sequence": "n3ds_sequence"}
@@ -72,8 +73,8 @@ class _Halt(Exception):
 
 class CatchView(Protocol):
     """The catch session as explore reads it, with no packet sent (``gdb/catch.py``: ``state``, ``kind``, ``ended``, ``last_summary``,
-    ``last_stop``). It always shows the *current* session, so a relaunch is seen. ``hang_rows`` are the thread rows of the newest saved
-    hang report (``gdb/hang.py`` ``thread_report`` rows)."""
+    ``last_stop``). It always shows the *current* session, so a relaunch is seen. ``hang_rows(file)`` are the thread rows of the saved
+    hang report the hang tool named in its reply (``gdb/hang.py`` ``thread_report`` rows)."""
 
     state: str
     kind: str | None
@@ -82,7 +83,7 @@ class CatchView(Protocol):
     last_stop: Any
     stops_collected: int
 
-    def hang_rows(self) -> Sequence[Mapping[str, Any]]: ...
+    def hang_rows(self, file: str | None) -> Sequence[Mapping[str, Any]]: ...
 
 
 @dataclass(frozen=True)
@@ -140,7 +141,7 @@ class _Run:
     findings: list[Finding] = field(default_factory=list)
     shot_due: float = 0.0
     hang_due: float = 0.0
-    collected0: int = 0  # the catch's ``stops_collected`` when the run was armed
+    collected0: int = 0  # the catch's ``stops_collected`` before the run's launch: 0, a launch makes a new session (B2 fix C m3)
     shots: int = 0
     hang_checks: int = 0
     end: str | None = None
@@ -203,6 +204,10 @@ class ConsoleBackend:
         """The mean measured wall time of one input child less its own hold (1 s until one is measured)."""
         return sum(self._input_walls) / len(self._input_walls) if self._input_walls else INPUT_S_DEFAULT
 
+    def carry_ms(self, action: Action) -> int:
+        """What a dropped action cost the run: its gap, its own hold and the input child's wall time (B2 fix C M1), so the survivors keep their times."""
+        return action.gap_ms + int(round((_hold_s(action) + self.input_s) * 1000))
+
     def estimate_s(self, last_t_ms: int, n_inputs: int, watch_s: float) -> float:
         return self.reset_s + last_t_ms / 1000.0 + n_inputs * self.input_s + watch_s + self.input_s  # + the tail's one link shot
 
@@ -233,7 +238,6 @@ class ConsoleBackend:
 
     def _arm(self, run: _Run) -> None:
         run.t0 = self.cfg.clock()
-        run.collected0 = int(self.catch.stops_collected)
         run.shot_due, run.hang_due = self.cfg.shot_every_s * 1000.0, self.cfg.hang_every_s * 1000.0
 
     # ---- reading the catch -------------------------------------------------------------------------------------------------
@@ -260,9 +264,13 @@ class ConsoleBackend:
 
     async def _await_collected(self, run: _Run) -> None:
         """Plan m19: the catch sets ``state = stopped`` first and fills ``last_summary`` only when its collect is done. Wait (bounded)
-        for ``stops_collected`` to pass the run's start value; a timeout is UNKNOWN (``_Halt("latched")``), never a stop with no summary."""
+        for ``stops_collected`` to pass the run's baseline (0: every run starts on a fresh launch, so a fault that collects before the run is
+        armed is still counted); a catch that ends meanwhile ends the wait at once; a timeout is UNKNOWN (``_Halt("latched")``), never a stop with no summary."""
         waited = 0.0
         while int(self.catch.stops_collected) <= run.collected0:
+            if self.catch.ended is not None:  # a loss or an exit during the collect: it will never finish, so do not wait the full bound
+                why = str(getattr(self.catch.ended, "why", self.catch.ended))
+                raise _Halt("latched", f"the catch ended while it collected the stop ({why[:120]})")
             if waited >= self.cfg.collect_wait_s:
                 raise _Halt("latched", f"the catch stopped but did not finish collecting the stop within {self.cfg.collect_wait_s:.0f} s")
             await self.cfg.sleep(COLLECT_POLL_S)
@@ -345,10 +353,13 @@ class ConsoleBackend:
             self._event(run, "hang_check", hung=False)
         elif result.data.get("source") == "probe":
             try:
-                rows = self.catch.hang_rows()
+                rows = self.catch.hang_rows(result.data.get("file"))
             except LookupError as exc:  # a hang whose threads cannot be read is unclear: UNKNOWN, never an empty signature
                 raise _Halt("latched", f"the hang report could not be read ({exc})") from exc
             signature = sigmod.from_hang(rows)
+            if not signature[2]:  # an empty name set would match any hang: it is not a target finding (B2 fix C m1)
+                self._event(run, "suspected_hang")
+                return
             self._record_stop(run, Outcome(signature, self._ms(run), "hang", {"threads": result.data.get("threads")}, "detachable"))
         else:
             self._event(run, "suspected_hang")  # a screenshot hang is never a finding and never shrunk (plan Q2)

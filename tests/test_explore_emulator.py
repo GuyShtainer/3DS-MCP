@@ -140,3 +140,37 @@ def test_timeline_follows_the_gaps_not_t_ms():
         return log_inputs(make_log(sent))[0][0][0]
 
     assert at(6000) == 361 and at(100) == 7
+
+
+async def test_the_cut_of_a_long_emulator_log_keeps_the_trigger():
+    """B2 fix C B2: ``_emulator_run`` records each ``t_ms`` from the emulator's own frame arithmetic, so a fault 2 frames after its input
+    is never cut away, however long the log (before: the recorded time ran ~5 ms per action ahead and 619 of 628 triggers were lost)."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from tests.test_explore_model import CAP_MS, weights  # noqa: PLC0415
+    from threeds_mcp.explore.model import GenConfig, Outcome  # noqa: PLC0415
+    from threeds_mcp.explore.tools import _emulator_run, cut_at  # noqa: PLC0415
+
+    class Stub:
+        async def reset(self) -> None:
+            return None
+
+        async def replay(self, log: ExploreLog, watch_s: float) -> Outcome:
+            return Outcome(None, 0, "none", {}, "none")
+
+    plan = SimpleNamespace(seed=7, weights=weights({"press": 5, "touch": 3, "swipe": 1, "chord": 0, "stick": 0}, []), gen=GenConfig(hold_cap_ms=CAP_MS), seconds=600)
+    log = (await _emulator_run(Stub(), plan, None)).log
+    assert len(log.sent) >= 300
+    starts = [r[0] for r in log_inputs(log)[0] if r[1] in ("b", "t")]
+    first_rows, seen = [], set()
+    cursor = 1
+    from threeds_mcp.explore.emulator import _action_rows  # noqa: PLC0415
+
+    for sent in log.sent:  # the real start frame of every action, read from the rows the runner plays
+        start = cursor + int(sent.action.gap_ms * 60 / 1000)
+        _, cursor = _action_rows(sent.action.kind, sent.action.args, start)
+        first_rows.append(start)
+    assert set(first_rows) <= set(starts)
+    for index in (0, len(log.sent) // 2, len(log.sent) - 1):
+        at_ms = int((first_rows[index] + 2) * 1000 / 60)  # a fault 2 frames after the input started
+        assert log.sent[index] in cut_at(log, at_ms)

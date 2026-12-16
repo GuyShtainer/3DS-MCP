@@ -147,7 +147,7 @@ async def n3ds_hang_check(session: GateSession, seconds: int = 10, source: str =
     before = app.frame
     w().advance(seconds * 1000.0)
     if app.frame == before:
-        return ok("hung", hung=True, source=source, threads=3)
+        return ok("hung", hung=True, source=source, threads=3, file="hang-1.json")
     return ok("alive", hung=False, source=source)
 
 
@@ -238,7 +238,7 @@ class FakeCatch:
         stop = self.world.app.stop
         return SimpleNamespace(registers={"r0": stop.r0, "pc": stop.pc}) if stop is not None else None
 
-    def hang_rows(self) -> list[dict[str, Any]]:
+    def hang_rows(self, file: str | None) -> list[dict[str, Any]]:
         rows = []
         for name, pc in self.world.app.thread_rows():
             lead = [f"{pc:#x} {name}+0x4 (kit.c:9)"]

@@ -60,11 +60,9 @@ def _action_rows(kind: str, args: Mapping[str, Any], start: int) -> tuple[list[R
     raise Refused(Reason.BAD_ARGUMENT, f"the emulator has no {kind} input: stick and cstick weights must be 0 on the emulator")
 
 
-def log_inputs(log: ExploreLog) -> tuple[list[Row], int]:
-    """The batch timeline's input rows for ``log`` and the frame of its last row (0 for no input). A sent action the gate refused is
-    skipped (it never reached the console). Each action starts its ``gap_ms`` after the previous one ended (the gaps, not ``t_ms``,
-    are the timing, so a shrink that shortens a gap shortens the replay), so the survivors keep their order."""
+def _walk(log: ExploreLog) -> tuple[list[Row], int, list[int]]:
     rows: list[Row] = []
+    starts: list[int] = []
     cursor = 1
     for sent in log.sent:
         if sent.result == "REFUSED":
@@ -72,7 +70,22 @@ def log_inputs(log: ExploreLog) -> tuple[list[Row], int]:
         start = cursor + int(sent.action.gap_ms * FPS / 1000)
         more, cursor = _action_rows(sent.action.kind, sent.action.args, start)
         rows += more
+        starts.append(start)
+    return rows, cursor, starts
+
+
+def log_inputs(log: ExploreLog) -> tuple[list[Row], int]:
+    """The batch timeline's input rows for ``log`` and the frame of its last row (0 for no input). A sent action the gate refused is
+    skipped (it never reached the console). Each action starts its ``gap_ms`` after the previous one ended (the gaps, not ``t_ms``,
+    are the timing, so a shrink that shortens a gap shortens the replay), so the survivors keep their order."""
+    rows, cursor, _ = _walk(log)
     return rows, (cursor if rows else 0)
+
+
+def action_times_ms(log: ExploreLog) -> list[int]:
+    """The time (ms from frame 1) at which each played action of ``log`` starts on the emulator: the same frame arithmetic as
+    ``log_inputs``, so a recorded ``t_ms`` is never ahead of the real frames (B2 fix C B2: one time source on the emulator)."""
+    return [int((start - 1) * 1000 / FPS) for start in _walk(log)[2]]
 
 
 def _outcome(job: JobResult, symbolize: Callable[[int], str | None]) -> Outcome:
@@ -144,4 +157,4 @@ class EmulatorBackend:
         return _outcome(job, self._symbolize)
 
 
-__all__ = ["EmulatorBackend", "log_inputs"]
+__all__ = ["EmulatorBackend", "action_times_ms", "log_inputs"]

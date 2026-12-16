@@ -70,16 +70,26 @@ def _session_with_hangs(folder: Path, names: list[str]) -> Any:
 def test_m1_real_session_view_gives_two_hangs_two_signatures(tmp_path: Path) -> None:
     client = _session_with_hangs(tmp_path, ["kit_deadlock_a", "kit_deadlock_b"])
     view = SessionView(client)
-    second = from_hang(view.hang_rows())
-    client.catch_session.hangs = 1
-    first = from_hang(view.hang_rows())
+    second = from_hang(view.hang_rows("hang-2.json"))
+    first = from_hang(view.hang_rows("hang-1.json"))
     assert first == ("hang", "probe", ("kit_deadlock_a",)) and second == ("hang", "probe", ("kit_deadlock_b",)) and first != second
 
 
 def test_m1_no_report_is_not_an_empty_signature(tmp_path: Path) -> None:
-    for session in (None, SimpleNamespace(run_dir=None, hangs=1), SimpleNamespace(run_dir=tmp_path, hangs=0), SimpleNamespace(run_dir=tmp_path, hangs=2)):
+    for session, file in ((None, "hang-1.json"), (SimpleNamespace(run_dir=None), "hang-1.json"), (SimpleNamespace(run_dir=tmp_path), None),
+                          (SimpleNamespace(run_dir=tmp_path), "hang-2.json"), (SimpleNamespace(run_dir=tmp_path), "../hang-1.json")):
         with pytest.raises(LookupError):
-            SessionView(SimpleNamespace(catch_session=session)).hang_rows()
+            SessionView(SimpleNamespace(catch_session=session)).hang_rows(file)
+
+
+def test_m2_a_reply_without_a_file_never_reads_an_older_replays_report(tmp_path: Path) -> None:
+    """B2 fix C m2: two replays each write a first hang (``hang-1.json``, one run folder). The second's save failed, so its reply names no
+    file: the first one's report is on disk but must not be read (before: the per-session counter picked it and it scored REPRODUCED)."""
+    client = _session_with_hangs(tmp_path, ["kit_deadlock_a"])  # the first replay's report
+    view = SessionView(client)
+    assert from_hang(view.hang_rows("hang-1.json")) == ("hang", "probe", ("kit_deadlock_a",))
+    with pytest.raises(LookupError):
+        view.hang_rows(None)  # the second replay: hangs == 1 again, but the reply named no file
 
 
 # ------------------------------------------------------------------------------------------------------------------------ M2
@@ -243,3 +253,110 @@ async def test_m6_an_emulator_that_goes_away_mid_shrink_keeps_the_finding(make_s
     stack.services.emulator_backend = lambda manifest, start: base
     text, data = await stack.call("n3ds_explore_emu", **e2e.FAULT_ARGS)
     assert data["findings"][0]["kind"] == "fault" and data["findings"][0]["shrink"]["stopped_by"] == "emulator_unavailable", text
+
+
+# ------------------------------------------------------------------------------------------------------------------------ B2 fix C
+async def test_m1_a_dropped_console_input_carries_its_call_time(isolated_env: Any, tmp_path: Path) -> None:
+    """B2 fix C M1: a dropped console action took its gap, its hold and the input child's wall time; the next survivor's gap takes all three."""
+    world = World()
+    items = [Sent(Action("press", {"buttons": ["A"], "hold_ms": 100}, gap), 0, "OK") for gap in (200, 300, 400)]
+    seen: dict[str, Any] = {}
+
+    async def body(r: Any, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path)
+        seen["carry"] = be.carry_ms
+        seen["input_s"] = be.input_s
+
+    await run_body(world, body)
+    carry = seen["carry"]
+    kept = etools.keep_time(items, [1], carry)
+    assert seen["input_s"] == 1.0 and carry(items[1].action) == 300 + 100 + 1000
+    assert [s.action.gap_ms for s in kept] == [200, 400 + 1400]
+    assert etools.keep_time(items, [1])[1].action.gap_ms == 400 + 400  # no backend carry: gap + hold only
+
+
+class ShrinkStub(PacedStub):
+    """A console backend whose every replay reproduces and whose paced replay finds the app at HOME."""
+
+    estimate_s = lambda self, *a: 1.0  # noqa: E731
+
+    async def reset(self) -> None:
+        return None
+
+    async def replay(self, log: Any, watch_s: float) -> Outcome:
+        return FOUND.outcome
+
+
+@pytest.mark.parametrize("kind", ["fault", "hang"])
+async def test_m4_a_paced_replay_that_leaves_the_app_is_a_left_stop_not_a_confirmed_recipe(tmp_path: Path, kind: str) -> None:
+    """B2 fix C m4: ``not_run (left)`` used to leave ``stopped_by`` done, the recipe confirmed and the reply OK."""
+    plan = SimpleNamespace(total_s=100000, t0=0.0, shrink_s=1000, max_replays=5)
+    found = Finding(1, kind, ("hang", "probe", ()), 0, Outcome(("hang", "probe", ()), 0, kind, {}, "detachable"))
+    stub = ShrinkStub(ConsoleStop("left", "a link shot matched the HOME menu"))
+    _, row, confirm = await etools._shrink_finding(stub, LOG, found, plan, tmp_path, console=True, clock=lambda: 0.0)
+    assert row["stopped_by"] == "left" and confirm == etools.NOT_CONFIRMED and row["paced"] == "not_run (left)"
+
+
+def test_m1_a_symbol_less_hang_is_named_by_its_pcs() -> None:
+    """B2 fix C m1: rows with no frames used to give an empty name set that matched any other hang."""
+    first = from_hang([{"id": 1, "pc": 0x100010}, {"id": 2, "pc": 0x100020, "frames": []}])
+    second = from_hang([{"id": 1, "pc": 0x100030}])
+    assert first == ("hang", "probe", ("pc:0x100010", "pc:0x100020")) and first != second
+    assert from_hang([{"id": 1, "error": "no registers"}]) == ("hang", "probe", ())  # no pcs either: no name at all
+
+
+async def test_m1_a_hang_with_no_name_is_not_a_finding(isolated_env: Any, tmp_path: Path) -> None:
+    world = World()
+    seen: dict[str, Any] = {}
+    chord = Action("chord", {"buttons": ["ZL", "ZR", "B"], "hold_ms": 100}, 400)  # the chord that hangs the fake app
+    log = ExploreLog(1, GEN_VERSION, "cold_launch_catch", (Sent(chord, 500, "OK"),), ())
+
+    async def body(r: Any, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path, hang_every_s=300)
+        await be.explore(1, iter([]), seed=1)
+        be.catch.hang_rows = lambda file: [{"id": 1, "error": "no registers"}]
+        await be.reset()
+        seen["outcome"] = await be.replay(log, 15.0)
+        seen["events"] = [e.kind for e in be.last_run.events]
+
+    await run_body(world, body)
+    assert seen["outcome"].signature is None and "suspected_hang" in seen["events"]
+
+
+async def test_m3_a_fault_collected_before_the_run_is_armed_is_still_recorded(isolated_env: Any, tmp_path: Path) -> None:
+    """B2 fix C m3: the baseline is 0 (a fresh launch), not the count read after the launch."""
+    world = World()
+    seen: dict[str, Any] = {}
+
+    async def body(r: Any, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path)
+        run = be._new_run(1)  # noqa: SLF001
+        assert run.collected0 == 0
+        world.app.state, world.app.stop = "fault", SimpleNamespace(pc=0x100123, function="kit_crash", signal=11, r0=0)
+        be._arm(run)  # noqa: SLF001 - the stop was already collected when the run is armed (the old baseline read 1 here)
+        await be._stopped(run)  # noqa: SLF001 - must not wait on the full bound
+        seen["end"] = run.end
+
+    await run_body(world, body)
+    assert seen["end"] == "fault"
+
+
+async def test_m3_a_catch_lost_during_the_collect_ends_the_wait_at_once(isolated_env: Any, tmp_path: Path) -> None:
+    world = World()
+    seen: dict[str, Any] = {}
+
+    async def body(r: Any, s: GateSession) -> None:
+        be = make_backend(world, r, s, tmp_path, collect_wait_s=600.0)
+        await be.explore(1, iter([]), seed=1)
+        run = be._new_run(1)  # noqa: SLF001
+        world.app.state = "fault"
+        world.lost = True
+        seen["t0"] = world.now
+        try:
+            await be._await_collected(run)  # noqa: SLF001
+        except Exception as exc:  # noqa: BLE001
+            seen["exc"] = exc
+        seen["waited"] = world.now - seen["t0"]
+
+    await run_body(world, body)
+    assert "catch ended" in seen["exc"].detail and seen["exc"].how == "latched" and seen["waited"] < 5.0

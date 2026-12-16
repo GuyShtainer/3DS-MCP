@@ -86,13 +86,17 @@ def from_stop(summary: Mapping[str, Any], registers: Mapping[str, Any], match: s
 def from_hang(rows: Sequence[Mapping[str, Any]]) -> Signature:
     """The signature of a probe hang: per thread, the first frame outside the wait wrappers; the sorted set of those names.
 
-    Rows are ``gdb/hang.py`` ``thread_report`` rows. A thread with no registers, or only waits, adds nothing."""
+    Rows are ``gdb/hang.py`` ``thread_report`` rows. A thread with no registers, or only waits, adds nothing. When no row has frames at
+    all (no symbols), the sorted pcs (``pc:0x...``) are the name set, so two unrelated symbol-less hangs never match; with no pcs either
+    the name set is empty, which is never a target finding (the caller logs ``suspected_hang``)."""
     found: set[str] = set()
     for row in rows:
         for name in frame_names(row.get("frames") or []):
             if not _is_wait(name):
                 found.add(name)
                 break
+    if not found and not any(row.get("frames") for row in rows):  # no symbols: the sorted pcs name the hang (B2 fix C m1)
+        found = {f"pc:{int(row['pc']):#x}" for row in rows if isinstance(row.get("pc"), int) and not isinstance(row.get("pc"), bool)}
     return ("hang", "probe", tuple(sorted(found)))
 
 
