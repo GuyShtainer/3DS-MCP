@@ -17,22 +17,23 @@ _NOT_A_RUNNER_CALL = "fence_no_record: not a runner call"
 
 
 class RecipeRunnerFence:
-    """Implements ``FenceFacade``. The arm lives in a context variable, so it belongs to the arming task only."""
+    """Implements ``FenceFacade``. The arm is a one-item box in a context variable: a child task shares the box, so one arm is
+    one consume everywhere, and every consume (a wrong tool's too) empties it (the stress fence's pattern)."""
 
     def __init__(self) -> None:
-        self._box: contextvars.ContextVar[str | None] = contextvars.ContextVar("recipe_runner_arm", default=None)
+        self._box: contextvars.ContextVar[list[str]] = contextvars.ContextVar("recipe_runner_arm")
 
     def arm(self, tool: str, args: Mapping[str, Any] | None = None) -> None:
         """Allow exactly one ``consume`` of ``tool`` in this task. Raises ``ValueError`` for any other name."""
         if tool not in RUNNER_TOOLS:
             raise ValueError(f"not a recipe runner tool: {tool!r}")
-        self._box.set(tool)
+        self._box.set([tool])  # a box: a copy of this context (a child task) shares the list
 
     async def consume(self, tool: str, tool_use_id: str | None = None) -> FenceVerdict:
-        """Allow and clear the arm when it names ``tool``; refuse otherwise (the arm then stays as it was)."""
-        armed = self._box.get()
+        """Take the arm out of the box on every call; allow only when it named ``tool`` (a wrong tool empties the box too)."""
+        box = self._box.get([])
+        armed = box.pop() if box else None
         if tool in RUNNER_TOOLS and armed == tool:
-            self._box.set(None)
             return FenceVerdict(True)
         return FenceVerdict(False, _NOT_A_RUNNER_CALL)
 

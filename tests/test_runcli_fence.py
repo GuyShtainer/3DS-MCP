@@ -49,6 +49,7 @@ async def test_an_arm_for_one_tool_does_not_allow_another() -> None:
     gate = fence.RecipeRunnerFence()
     gate.arm("n3ds_recipe_start", {})
     assert (await gate.consume("n3ds_recipe_end")).allowed is False
+    gate.arm("n3ds_recipe_start", {})
     assert (await gate.consume("n3ds_recipe_start")).allowed is True
 
 
@@ -69,6 +70,31 @@ async def test_an_arm_made_after_a_task_started_is_not_seen_by_it() -> None:
         armed.set()
     assert seen == [False]
     assert (await gate.consume("n3ds_recipe_next")).allowed is True
+
+
+async def test_a_child_task_consume_clears_the_parents_arm_once() -> None:
+    import anyio
+
+    gate = fence.RecipeRunnerFence()
+    gate.arm("n3ds_recipe_next", {})
+    seen: list[bool] = []
+
+    async def child() -> None:
+        seen.append((await gate.consume("n3ds_recipe_next")).allowed)
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(child)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(child)
+    assert seen == [True, False]
+    assert (await gate.consume("n3ds_recipe_next")).allowed is False
+
+
+async def test_a_consume_for_the_wrong_tool_leaves_nothing_armed() -> None:
+    gate = fence.RecipeRunnerFence()
+    gate.arm("n3ds_recipe_start", {})
+    assert (await gate.consume("n3ds_recipe_end")).allowed is False
+    assert (await gate.consume("n3ds_recipe_start")).allowed is False
 
 
 def test_the_hint_is_text() -> None:
