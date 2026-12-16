@@ -194,7 +194,9 @@ class _Engine(Generic[T]):
         """One replay, with the budget check before it and the checkpoint after it. True if it reproduced."""
         est = self.estimate(cand) if self.estimate is not None else 0.0
         if not self.budget.allows(self.state.replays - self.base_replays, est):
-            raise _Stop(STOP_BUDGET)
+            done = self.state.replays - self.base_replays
+            knob = f"max_replays ({self.budget.max_replays}) reached" if done >= self.budget.max_replays else "shrink_s ran out"
+            raise _Stop(STOP_BUDGET, f"{knob}: raise it to shrink further")
         verdict = await self.test(list(cand))
         self.state.replays += 1
         await self.save()
@@ -355,6 +357,8 @@ async def shrink(
         stopped, detail = halt.reason, halt.detail
         if stopped == STOP_BUDGET and not state.confirmed:
             stopped = STOP_BUDGET_UNCONFIRMED
+    if stopped == STOP_DONE and state.phase == "done" and not state.confirmed:
+        stopped = STOP_NOT_REPRODUCIBLE  # a resumed checkpoint of a shrink that never reproduced keeps its stop
     await eng.save()
     return ShrinkResult(
         items=list(state.items), stopped_by=stopped, replays=state.replays, wall_s=budget.elapsed(),

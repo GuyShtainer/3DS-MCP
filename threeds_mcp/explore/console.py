@@ -468,9 +468,10 @@ class ConsoleBackend:
         self._resets.append(self.cfg.clock() - began)
 
     async def replay(self, log: ExploreLog, watch_s: float) -> Outcome:
-        """Play ``log``'s inputs at their ``t_ms`` (the caller has reset), keep the observation cadence, then watch ``watch_s``."""
+        """Play ``log``'s inputs by their gaps (each ``gap_ms`` after the last one ended; the caller has reset), keep the observation
+        cadence, then watch ``watch_s``. The gaps, not ``t_ms``, are the timing, so a shrink that shortens a gap shortens the replay."""
         run = self._new_run(log.seed)
-        await self._drive(run, ((s.action, s.t_ms) for s in log.sent), limit_ms=None, tail_s=watch_s)
+        await self._drive(run, ((s.action, None) for s in log.sent), limit_ms=None, tail_s=watch_s)
         return self._outcome(run)
 
     async def paced_replay(self, steps: Sequence[Mapping[str, Any]], watch_s: float) -> Outcome:

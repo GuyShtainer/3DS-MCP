@@ -227,14 +227,14 @@ async def test_recipe_check_passes_and_run_ends_fail_at_hang(make_stack: Callabl
     stack = make_stack()
     _, data = await stack.call("n3ds_explore", **HANG_ARGS)
     recipe = data["findings"][0]["recipe"]
-    # The hang step is `expect = "hung"`: on the same fake, with the bug in, the app is hung and the step is OK (the run reproduces it).
-    nexts, end = await run_recipe(stack, recipe)
-    assert end["verdict"] == "PASS" and any(r["do"] == "hang" and r["class"] == "OK" for _, d in nexts for r in d["records"]), (nexts, end)
-    # The same recipe on a fake with the bug gone: the check passes, the run ends FAIL at the hang step (EXPECT_FAILED).
-    stack.world.triggers = {}
+    # The hang step is `expect = "alive"`: with the bug in, the app is hung and the run ends FAIL at the hang step (EXPECT_FAILED).
     nexts, end = await run_recipe(stack, recipe)
     row = failed_step(nexts)
-    assert end["verdict"] == "FAIL" and row["do"] == "hang" and row["reason"] == "expect_failed" and "alive" in row["text"], (row, end)
+    assert end["verdict"] == "FAIL" and row["do"] == "hang" and row["reason"] == "expect_failed" and "hung" in row["text"], (row, end)
+    # The same recipe on a fake with the bug gone: the check passes and the run ends PASS (a PASS reads "fixed").
+    stack.world.triggers = {}
+    nexts, end = await run_recipe(stack, recipe)
+    assert end["verdict"] == "PASS" and any(r["do"] == "hang" and r["class"] == "OK" for _, d in nexts for r in d["records"]), (nexts, end)
 
 
 async def test_emu_fault_shrinks_and_recipe_ends_fail_at_crash_check(make_stack: Callable[..., Stack]) -> None:
@@ -278,8 +278,7 @@ async def test_resume_run_continues_a_stopped_shrink(make_stack: Callable[..., S
     row = first["findings"][0]
     assert row["shrink"]["stopped_by"] == "budget" and row["shrink"]["to"] > 1, row
     done = row["shrink"]["replays"]
-    # The recipe name carries the minute and a saved recipe is never overwritten: drop the longer one so the resumed run may save its own.
-    (stack.state / "recipes" / f"{row['recipe']}.toml").unlink()
+    assert row["shrink"]["detail"].startswith("max_replays"), row  # the stop names the knob to raise
     text, second = await stack.call("n3ds_explore", **{**HANG_ARGS, "resume_run": first["run"], "max_replays": 60})
     assert text.startswith("OK"), text
     again = second["findings"][0]

@@ -199,3 +199,19 @@ def test_the_shrinker_never_imports_the_explore_model():
         text = fh.read()
     assert "import model" not in text and "explore.model" not in text and "from .model" not in text
     assert OTHER_SIGNATURE != SIGNATURE
+
+
+def test_a_max_replays_stop_stays_budget_and_names_the_knob():
+    res = _run(make_log(40), MonkeyOracle([5, 20]), max_replays=6)
+    assert res.stopped_by == sh.STOP_BUDGET and res.confirmed and "max_replays" in res.detail and "6" in res.detail
+    timed = _run(make_log(10), MonkeyOracle([1]), shrink_s=100, estimate=lambda cand: 100.0)
+    assert "shrink_s" in timed.detail
+
+
+def test_resuming_a_not_reproducible_shrink_reports_not_reproducible():
+    log = make_log(12)
+    saved: list = []
+    first = _run(log, MonkeyOracle([3], flaky=0.0), checkpoint=lambda st: saved.append(replace(st)))
+    assert first.stopped_by == sh.STOP_NOT_REPRODUCIBLE
+    again = _run(log, MonkeyOracle([3], flaky=0.0), resume=saved[-1])
+    assert again.stopped_by == sh.STOP_NOT_REPRODUCIBLE and not again.confirmed

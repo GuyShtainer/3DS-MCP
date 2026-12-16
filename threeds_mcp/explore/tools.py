@@ -397,7 +397,7 @@ def _resume_state(folder: Path, n: int, log: ExploreLog) -> ShrinkState[Sent]:
 
 def _json_data(result: Any, data: dict[str, Any]) -> dict[str, Any]:
     return {"from": result.from_len, "to": result.to_len, "replays": result.replays, "wall_s": round(result.wall_s, 1),
-            "stopped_by": result.stopped_by, **data}  # fmt: skip
+            "stopped_by": result.stopped_by, **({"detail": result.detail[:200]} if result.detail else {}), **data}  # fmt: skip
 
 
 CONFIRMED, UNCONFIRMED, NOT_CONFIRMED = "confirmed", "unconfirmed", "not_confirmed"

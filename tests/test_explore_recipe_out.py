@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from datetime import datetime
 from pathlib import Path
@@ -73,7 +74,7 @@ def test_written_recipes_parse_and_plan(tmp_path):
     log = log_of(press(), chord(), touch(), swipe(), stick(), press("B", 1200), press("X"))
     for finding in (FAULT, HANG):
         out = write(tmp_path, log, finding)
-        assert out.note is None and out.recipe == f"testapp/x2612150930-{finding.n}"
+        assert out.note is None and re.fullmatch(rf"testapp/x261215093000-{finding.n}-[0-9a-f]{{4}}", out.recipe)
         found = RecipeLoader(None, tmp_path / "state").find("testapp", out.recipe.split("/")[1])
         assert found.recipe.title_id == TESTAPP_TITLE_ID and found.source == "state"
         planned = plan(found.recipe, make_manifest(), make_specs(), set(make_specs()), sdk_validator(), flags_of(*ALL_FLAGS, "log_read_running"), {})
@@ -93,7 +94,7 @@ def test_crash_and_hang_check_steps(tmp_path):
     crash = steps_of(write(tmp_path, log_of(press()), FAULT))
     assert crash[-1] == {"do": "crash_check"}
     hang = steps_of(write(tmp_path, log_of(press()), HANG))
-    assert hang[-1] == {"do": "hang", "seconds": 3, "source": "probe", "expect": "hung"}
+    assert hang[-1] == {"do": "hang", "seconds": 3, "source": "probe", "expect": "alive"}
 
 
 def test_presses_pack_and_touches_never_do(tmp_path):
@@ -146,7 +147,7 @@ def test_hostile_symbol_is_escaped(tmp_path):
 
 def test_lands_in_state_dir_and_refuses_a_git_tree(tmp_path):
     out = write(tmp_path, log_of(press()))
-    assert out.path == tmp_path / "state" / "recipes" / "testapp" / "x2612150930-1.toml"
+    assert out.path.parent == tmp_path / "state" / "recipes" / "testapp" and re.fullmatch(r"x261215093000-1-[0-9a-f]{4}\.toml", out.path.name)
     assert out.path.stat().st_mode & 0o777 == 0o600 and out.path.parent.stat().st_mode & 0o777 == 0o700
     inside = tmp_path / "repo"
     (inside / ".git").mkdir(parents=True)
@@ -182,5 +183,20 @@ def test_user_break_is_saved_without_a_check_step_and_says_so(tmp_path):
 def test_an_existing_file_is_never_overwritten(tmp_path):
     first = write(tmp_path, log_of(press()))
     again = write(tmp_path, log_of(press("B")))
-    assert again.recipe is None and "exists" in again.note
-    assert "A" in first.path.read_text()
+    assert again.path != first.path and "A" in first.path.read_text() and "B" in again.path.read_text()
+
+
+def test_two_recipes_in_the_same_second_both_survive(tmp_path):
+    first, second = write(tmp_path, log_of(press())), write(tmp_path, log_of(press()))
+    assert first.path and second.path and first.path != second.path and first.path.exists() and second.path.exists()
+
+
+def test_a_taken_name_retries_and_never_loses_the_recipe(tmp_path, monkeypatch):
+    from threeds_mcp.explore import recipe_out
+
+    names = iter(["aaaa", "aaaa", "aaaa", "bbbb"])
+    monkeypatch.setattr(recipe_out.secrets, "token_hex", lambda n: next(names))
+    first = write(tmp_path, log_of(press()))
+    second = write(tmp_path, log_of(press("B")))  # draws aaaa (taken, O_EXCL), aaaa again, then bbbb
+    assert first.path.name.endswith("-aaaa.toml") and second.path.name.endswith("-bbbb.toml") and second.note is None
+    assert "A" in first.path.read_text() and "B" in second.path.read_text()
