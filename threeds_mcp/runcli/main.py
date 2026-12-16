@@ -350,8 +350,10 @@ def _compare(root: Path, tally: _Tally, mode: str, batch_id: str, base: dict[str
     tally.outcomes = updated
     lost = sum(1 for p in result["pairs"] if "incomparable" in p)
     extra = f", {lost} incomparable" if lost else ""
+    passed = base.get("skipped_unreadable")
+    note = f"; skipped unreadable batch {', '.join(str(i) for i in passed)}" if isinstance(passed, list) and passed else ""
     return (f"baseline: {base['batch_id']}: {len(result['pairs']) - lost} pair(s), {result['differences']} difference(s), "
-            f"{len(result['unpaired'])} not paired{extra}")  # fmt: skip
+            f"{len(result['unpaired'])} not paired{extra}{note}")  # fmt: skip
 
 
 def _finish(args: argparse.Namespace, tally: _Tally, mode: str, batch_id: str, base: dict[str, Any] | None, shas: Mapping[str, str],

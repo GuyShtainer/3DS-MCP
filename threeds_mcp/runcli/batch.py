@@ -133,6 +133,9 @@ class BatchIndex:
         return sorted(p.name for p in self._dir.iterdir() if _ID.fullmatch(p.name) and (p / INDEX_NAME).is_file())
 
 
+SKIPPED_KEY = "skipped_unreadable"  # set by find_baseline("last") on the returned copy: the batch ids it passed over
+
+
 def find_baseline(index: BatchIndex, mode: str, current_id: str, wanted: str) -> dict[str, Any] | None:
     """The baseline batch for a run of ``mode`` with id ``current_id``, or ``None`` ("no baseline").
 
@@ -142,12 +145,15 @@ def find_baseline(index: BatchIndex, mode: str, current_id: str, wanted: str) ->
     if mode not in MODES:
         raise BatchError(f"unknown mode {mode!r}")
     if wanted == "last":
+        skipped: list[str] = []
         for batch_id in reversed(index.ids()):
             if batch_id < current_id and _pair_mode(batch_id.split("-", 1)[1]) == _pair_mode(mode):
                 try:
-                    return index.read(batch_id)
+                    doc = index.read(batch_id)
                 except BatchError:  # m-d: a half-written index is skipped; the run before it is the baseline
+                    skipped.append(batch_id)  # m-j: and the baseline line says so
                     continue
+                return {**doc, SKIPPED_KEY: skipped} if skipped else doc
         return None
     doc = index.read(wanted)
     if _pair_mode(str(doc.get("mode"))) != _pair_mode(mode):
