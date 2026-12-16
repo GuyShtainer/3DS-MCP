@@ -1,0 +1,12 @@
+{"format": 1, "max_s": 1200,
+ "services": [
+  {"name": "api", "kind": "http", "port": 0, "routes": [
+    {"id": "GET /ping", "method": "GET", "path": "/ping", "then": "repeat_last",
+     "replies": [{"status": 200, "body_b64": "cG9uZw=="}]},
+    {"id": "* /data", "method": "*", "path": "/data", "then": "repeat_last",
+     "replies": [{"fault": "status", "code": 503}, {"status": 200, "body_b64": "eyJpdGVtcyI6IFsxLCAyLCAzXX0="}]}]},
+  {"name": "raw", "kind": "tcp", "port": 0, "exchanges": [
+    {"id": "hello", "expect_hex": "48454c4c4f", "then": "repeat_last", "replies": [{"data_b64": "T0xMRUg="}]}]},
+  {"name": "echo", "kind": "udp", "port": 0, "exchanges": [
+    {"id": "hello", "expect_hex": "48454c4c4f", "then": "repeat_last", "replies": [{"data_b64": "T0xMRUg="}]}]}],
+ "phases": [{"name": "outage", "service": "api", "fault": "drop", "after_bytes": 0}]}

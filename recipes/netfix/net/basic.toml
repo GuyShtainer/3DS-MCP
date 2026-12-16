@@ -1,0 +1,32 @@
+format = 1
+max_minutes = 20
+[[service]]
+name = "api"
+kind = "http"
+  [[service.route]]
+  method = "GET"
+  path = "/ping"
+  replies = [{ status = 200, body = "pong" }]
+  [[service.route]]
+  path = "/data"
+  replies = [{ fault = "status", code = 503 }, { status = 200, body_file = "data.json" }]
+  then = "repeat_last"
+[[service]]
+name = "raw"
+kind = "tcp"
+  [[service.exchange]]
+  name = "hello"
+  expect = "HELLO"
+  replies = [{ data = "OLLEH" }]
+[[service]]
+name = "echo"
+kind = "udp"
+  [[service.exchange]]
+  name = "hello"
+  expect = "HELLO"
+  replies = [{ data = "OLLEH" }]
+[[phase]]
+name = "outage"
+service = "api"
+fault = "drop"
+after_bytes = 0
