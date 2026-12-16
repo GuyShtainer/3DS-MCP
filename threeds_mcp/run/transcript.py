@@ -358,10 +358,15 @@ class RunStore:
                 raise RunRefused("recipe_owned", self._owner_text(owner))
             if verdict == "PASS":
                 self._check_pass(latched)
+            try:
+                running = self._inflight()
+                running = -1 if isinstance(running, bool) or not isinstance(running, int) else running
+            except Exception:  # noqa: BLE001 - an unreadable count is written as -1: report mode reads it as a latch
+                running = -1
             summary = {
                 "calls": self._calls, "console_calls": self._console_calls, "classes": dict(self._classes),
                 "unknown": self._unknown, "latch_history": list(self._latch_history), "lines": self._sink.seq,
-                "first_latch": self._first_latch,
+                "first_latch": self._first_latch, "in_flight_at_end": running, "latch_at_end": str(latched or "")[:200],
             }  # fmt: skip
             try:
                 self._emit(self._sink, {"event": "end", "verdict": verdict, "note": str(note), "summary": summary})

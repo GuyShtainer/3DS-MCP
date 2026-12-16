@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 
+from threeds_mcp.gdb.hostfence import is_host
 from threeds_mcp.testapp import TEST_APP_NAME
 
 if TYPE_CHECKING:
@@ -114,6 +115,8 @@ class LaunchArming:
         """LF-4: True when the launch and the close of ``manifest`` go through the link's APP_LAUNCH / APP_CLOSE: both hooks are wired,
         the calibration flag ``link_launch_app`` is cleared (off until a passed S-LF ledger), and the manifest's title id is an application."""
         hooks = self._hooks
+        if is_host(manifest):  # K4b: the homebrew host starts by vRun inside the run's fence, never by APP_LAUNCH
+            return False
         if hooks is None or hooks.launch_app is None or hooks.close_app is None or not self._client.link_launch_enabled:
             return False
         try:

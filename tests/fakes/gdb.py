@@ -117,6 +117,10 @@ class FakeRspStub:
         self.run_path: list[int | str] | None = None  # scripted run: addresses the PC walks on ``c``; "fault" ends it with a fault stop
         self.refuse_z_at: set[int] = set()  # a ``z0`` at these addresses answers E01 and keeps the point (a cleanup that fails)
         self.c_replies: list[bytes] = []  # answers to the next ``c`` packets, in order (an E01, another thread's stop ...); then the model
+        self.s02_when_stopped = False  # B3-S1a: a bare \x03 sent to an already stopped process answers ``S02`` (Luma debug.c:206-209)
+        self.hio_during_halt: tuple[int, str, tuple[str, ...]] | None = None  # B3-S1a: (k, func, args): an F request goes out after the k-th packet of a halt
+        self._halted = False  # the process is stopped (our \x03 or a pushed stop) and no ``c`` has run it since
+        self._halt_packets = 0
         self.attached: StubProcess | None = None
         self._attached_by: anyio.abc.ByteStream | None = None
         self.port = 0
@@ -162,6 +166,7 @@ class FakeRspStub:
         """Send a fault stop reply in Luma's shape (debug.c:335-359): ``T<sig>thread:p<pid>.<tid>;core:0;`` and the registers."""
         pid = pid or (self.attached.pid if self.attached else 1)
         self.pc = pc
+        self._halted = True
         word = lambda value: value.to_bytes(4, "little").hex()  # noqa: E731 - Luma prints the byte-swapped word
         regs = "".join(f"{i:x}:{word(0)};" for i in range(13)) + f"d:{word(sp)};e:{word(0)};f:{word(pc)};19:{word(0x60000010)};"
         await self._streams[-1].send(frame(f"T{signal:02x}thread:p{pid:x}.{pid:x};core:0;{regs}".encode()))
@@ -263,6 +268,10 @@ class FakeRspStub:
                     held_pid = held.pid if held is not None else 1
                     if self.interrupt_delay_s:
                         await anyio.sleep(self.interrupt_delay_s)
+                    was_stopped, self._halted, self._halt_packets = self._halted, True, 0
+                    if self.s02_when_stopped and was_stopped:
+                        await stream.send(frame(b"S02"))
+                        continue
                     await stream.send(frame(self.interrupt_reply or b"T02thread:p%x.%x;" % (held_pid, held_pid)))
                     continue
                 if buf[:1] == b"+":  # net.c:194-213
@@ -306,9 +315,16 @@ class FakeRspStub:
                         await stream.send(chunk)
                         await anyio.sleep(0.01)
                     continue
+                counted = self._halted and self.hio_during_halt is not None
                 reply, held = await self._answer(stream, payload, held)
                 if reply is not None:
                     await stream.send(frame(reply))
+                if counted:
+                    self._halt_packets += 1
+                    when, func, args = self.hio_during_halt  # type: ignore[misc]
+                    if self._halt_packets == when:
+                        self.hio_during_halt = None
+                        await stream.send(frame(("F" + ",".join([func, *args])).encode()))
         finally:
             self.loop.free_context(ctx)
             if has_loop:
@@ -351,6 +367,7 @@ class FakeRspStub:
                 await self.hold_c.wait()
             self.event("continue")
             self.resumed = True
+            self._halted = False
             return self._continue(held), held
         if payload == b"D" or payload.startswith(b"D;"):
             if id(stream) in self._multiprocess:  # debug.c:155-165
@@ -486,6 +503,7 @@ class FakeRspStub:
                 while not self.resumed:
                     await anyio.sleep(0)
         self.resumed = False
+        self._halted = True
         self.pc = address
         await self._streams[-1].send(frame(self.break_reply(address, pid=pid, sp=sp, cpsr=cpsr)))
 

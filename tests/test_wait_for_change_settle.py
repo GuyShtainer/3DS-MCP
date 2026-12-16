@@ -12,6 +12,7 @@ from threeds_mcp.screens.image import decode_png, make_test_bmp
 from threeds_mcp.screens.macro import MacroResult
 from threeds_mcp.screens.tools import build_screen_specs
 from threeds_mcp.server.deadlines import WAIT_FOR_MAX_S, ToolBudget, wait_for_budget, wait_for_change_budget
+from threeds_mcp.server.fixlines import FIX_LINES
 from threeds_mcp.server.results import Reason
 
 pytestmark = pytest.mark.anyio
@@ -131,7 +132,9 @@ async def test_the_defaults_reproduce_todays_reply_byte_for_byte(isolated_env):
     rig = await ready([10, 10])
     text = await rig.text("n3ds_wait_for_change", region=REGION, timeout=30)
     # the whole DEADLINE reply, as cloud/p2a1 renders it (checked against that tree): the shot count, the timeout, no extras
-    assert text == 'FAILED deadline: not seen within 10 shots / 30 s\n{\n  "shots": 10\n}'
+    # K16: the DEADLINE reason's fix line now ends the text, before the data
+    line = FIX_LINES[Reason.DEADLINE][0]
+    assert text == f'FAILED deadline: not seen within 10 shots / 30 s {line}\n{{\n  "shots": 10\n}}'
 
 
 async def test_image_none_ignores_scale(isolated_env):

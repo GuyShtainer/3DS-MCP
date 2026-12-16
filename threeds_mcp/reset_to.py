@@ -318,6 +318,9 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
             raise Refused(Reason.BAD_ARGUMENT, str(exc)) from None
         if held is not None and not ends_running_catch(prof, held):
             raise Refused(held.reason or Reason.CATCH_LIVE, held.text)
+        wanted = args.get("app")
+        if wanted is not None and wanted != prof.app:  # A3: a recipe names its app; another app's profile changes nothing
+            raise Refused(Reason.BAD_ARGUMENT, "the reset profile is for another app")
 
     def ends_running_catch(prof: Profile, held: ToolResult | None) -> bool:
         """Q2: reboot_first is the consent that forces the reboot, so it also covers ending a RUNNING catch first; a stopped one never."""
@@ -331,7 +334,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         extra = deps.catch_end_budget_s() if ends_running_catch(prof, deps.catch_held()) else 0.0
         return ToolBudget.of(planned_budget_s(prof) + extra)
 
-    async def n3ds_reset_to(session: GateSession, profile: str) -> ToolResult:
+    async def n3ds_reset_to(session: GateSession, profile: str, app: str | None = None) -> ToolResult:
         """Put the console and an app into a known state from a profile (a local file in the config folder's profiles folder,
         never tracked: app, and any of cia, save, sd, time_offset_ms, reboot_first). The parts run in this order and each listed one
         reports its own result: reboot (reboot_first), install (the cia, only when its hash differs from the one installed last),
@@ -341,9 +344,10 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         naming it; REFUSED comes back only when no part ran. REFUSED catch_live while a catch run is live (end it first, or set reboot_first: the
         running catch is then ended, checked, before any part), REFUSED catch_stopped while its app is stopped, and REFUSED
         app_running when the profile's app runs and reboot_first is false: kill it first, or set reboot_first. With reboot_first and
-        the app running the reboot is forced, which ends the app without saving: its unsaved state is lost."""
+        the app running the reboot is forced, which ends the app without saving: its unsaved state is lost. ``app`` (a recipe passes its app's name) must
+        be the profile's app, else REFUSED bad_argument before any packet."""
         try:
-            precheck({"profile": profile})  # the gate ran it already; the body repeats it, so a direct call is as strict (zero packets)
+            precheck({"profile": profile, "app": app})  # the gate ran it already; the body repeats it, so a direct call is as strict (zero packets)
             prof = load_profile(profile, deps.profiles_dir())
         except Refused as exc:
             return refused(exc.reason, exc.text)
@@ -414,7 +418,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
                     if still:
                         files_note = f"the reboot did not end cleanly and {prof.app} runs or may run; the install and the sd copy must not replace files it holds open"
         worst = max((r for _, r in results), key=lambda r: WORST[r.cls], default=None)
-        data = {"profile": prof.name, "parts": rows}
+        data = {"profile": prof.name, "app": prof.app, "parts": rows}
         if worst is None or worst.cls is ResultClass.OK:
             return ok(f"reset to {prof.name}: " + ", ".join(f"{r['part']} OK" for r in rows), **data)
         first = next((r for _, r in results if r.cls is worst.cls), worst)

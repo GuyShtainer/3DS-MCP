@@ -18,6 +18,7 @@ import anyio.to_thread
 
 from threeds_mcp.config import current_console_id
 from threeds_mcp.gdb.catch import catch_guard
+from threeds_mcp.install import kit_guard
 from threeds_mcp.install.cia import CiaError, inspect_install
 from threeds_mcp.install.confirm import InstallConfirms
 from threeds_mcp.install.link_install import MODES, LinkTitles, TitleListing, decide_replace
@@ -88,9 +89,12 @@ def parse_title_id(text: str) -> int | None:
 
 
 def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of: Callable[[str], TitleManifest | None] | None = None,
-                           confirms: InstallConfirms | None = None) -> list[ToolSpec]:
+                           confirms: InstallConfirms | None = None, kit_title_id: int | None = None,
+                           reviewed_hashes: Callable[[], frozenset[str]] | None = None) -> list[ToolSpec]:
     """``manifest_of(app)``: the accepted manifest's install facts (None: no such manifest). ``confirms``: the install confirm
-    record (``state/installs.json``). Without ``manifest_of`` every install is REFUSED (Phase 2's rules cannot be applied)."""
+    record (``state/installs.json``). Without ``manifest_of`` every install is REFUSED (Phase 2's rules cannot be applied).
+    ``kit_title_id`` and ``reviewed_hashes`` are the kit install guard's seams (R5.1; default: ``kit_guard.KIT_TITLE_ID`` and
+    ``kitapp/REVIEWED-HASHES.txt`` read at each install)."""
 
     async def read_listing(session: GateSession, tool: str, decision) -> tuple[TitleListing | None, ToolResult | None]:  # noqa: ANN001
         """The title list as one read-only link call: (listing, None), or (None, the rendered failure)."""
@@ -154,6 +158,10 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
             return refused(Reason[exc.reason], exc.text)
         except (OSError, ValueError) as exc:
             return refused(Reason.BAD_ARGUMENT, f"the CIA could not be read: {exc}")
+        unreviewed = kit_guard.check_install(facts.title_id, facts.sha256, kit_title_id=kit_title_id,
+                                             reviewed=reviewed_hashes() if reviewed_hashes is not None else None)
+        if unreviewed is not None:  # R5.1: before the manifest, the guard window and any byte
+            return refused(Reason.KIT_HASH_UNREVIEWED, unreviewed)
         if manifest.title_id != facts.title_id:
             return refused(Reason.TITLE_MISMATCH, f"the CIA's title ID {_tid_text(facts.title_id)} is not {app}'s {_tid_text(manifest.title_id)}")
         if manifest.save_size != 0:
@@ -284,7 +292,8 @@ def build_link_title_tools(runner: LinkRunner, console: Console, *, manifest_of:
 
     return [
         ToolSpec("n3ds_title_list", n3ds_title_list, Kind.CONSOLE, n3ds_title_list.__doc__ or "", LIST_BUDGET),
-        ToolSpec("n3ds_title_install", n3ds_title_install, Kind.CONSOLE, n3ds_title_install.__doc__ or "", install_budget),
+        ToolSpec("n3ds_title_install", n3ds_title_install, Kind.CONSOLE, n3ds_title_install.__doc__ or "", install_budget,
+                 reasons=frozenset({Reason.KIT_HASH_UNREVIEWED})),
         ToolSpec("n3ds_title_delete", n3ds_title_delete, Kind.CONSOLE, n3ds_title_delete.__doc__ or "", delete_budget),
     ]
 

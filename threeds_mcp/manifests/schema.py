@@ -64,12 +64,18 @@ WIDENING_FIELDS = (
     # KIT-PLAN R10.1 (K4a): the project's repo folder decides which build record the C10 scan trusts. In the snapshot ONLY when
     # the manifest names one, so manifests accepted before K4a keep their digest and stay accepted.
     "repo",
+    # KIT-PLAN 2.K4b: the kind of manifest ("" an app; "hbldr_host" the title the loader starts a .3dsx in). In the snapshot ONLY when set.
+    "kind",
 )
+
+HOST_KIND = "hbldr_host"
+_KINDS = frozenset({"", HOST_KIND})
+_HOST_KEYS = frozenset({"kind", "title", "title_id", "process_name", "media"})  # a host has no ELF, regions, saves or symbols
 
 _TOP_KEYS = frozenset(
     {"title", "title_id", "process_name", "media", "combo_inert", "writable", "save_size", "saves", "logs",
      "symbols", "symbol", "build_id_symbol", "frame_symbol",
-     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at"}  # fmt: skip
+     "kill_safe", "save_copy_kib", "optional_saves", "backup", "transient", "install_proof", "boot_ms", "quiet_ms", "probe", "repo", "break_at", "kind"}  # fmt: skip
 )
 # build_id: the app's boot.txt build id proves the install (apps that write one, the test app).
 # title_list: after a link install, TITLE_LIST shows the title id with the TMD's version (request X7).
@@ -138,6 +144,7 @@ class ManifestModel:
     probe_boot: str = ""  # ``probe.boot``: the boot file when it is not the logs entry ending in /boot.txt
     repo: str = ""  # K4a: the project's repo folder on this computer (absolute, or relative to the config folder); "" = none
     break_names: tuple[str, ...] = ()  # K7-4 break: the code functions a recipe's ``break.at`` may name (``[break_at] names``); never a data symbol
+    kind: str = ""  # K4b: "" an app, "hbldr_host" the title the loader runs a .3dsx in (no ELF, no regions)
     digest: str = ""
     widening_digest: str = ""
     widening: dict[str, Any] = field(default_factory=dict)
@@ -288,6 +295,10 @@ def _widening_snapshot(model: dict[str, Any]) -> dict[str, Any]:
             if model["repo"]:
                 snapshot["repo"] = model["repo"]
             continue
+        if key == "kind":
+            if model["kind"]:
+                snapshot["kind"] = model["kind"]
+            continue
         value = model[key]
         if key in ("writable", "logs", "saves", "backup", "transient", "optional_saves"):
             value = sorted(value, key=lambda p: p.casefold())
@@ -404,6 +415,13 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         if key not in _TOP_KEYS:
             raise ManifestError(f"unknown key {_shown(key)}")
 
+    kind = _expect(table, "kind", str, default="")
+    if kind not in _KINDS:
+        raise ManifestError(f"kind must be {HOST_KIND!r} or absent")
+    if kind == HOST_KIND:
+        extra = sorted(key for key in table if key not in _HOST_KEYS)
+        if extra:
+            raise ManifestError(f"a {HOST_KIND} manifest has no ELF and no regions: {_shown(extra[0])} is not allowed")
     title_id = _expect(table, "title_id", str, required=True)
     if not _TITLE_ID.fullmatch(title_id):
         raise ManifestError("title_id must be 16 hex digits")
@@ -471,6 +489,7 @@ def parse_manifest(name: str, raw: bytes | str, *, may_claim_test_app: bool = Fa
         "probe_boot": probe_boot,
         "repo": _repo(table),
         "break_names": _break_names(table, symbols),
+        "kind": kind,
     }
     is_id = fields["title_id"] == TEST_APP_TITLE_ID
     is_name = process_name == TEST_APP_NAME
@@ -525,5 +544,6 @@ def to_facade(model: ManifestModel, regions: tuple[tuple[int, int], ...] = ()) -
         "probe_boot": model.probe_boot,
         "repo": model.repo,
         "break_names": model.break_names,
+        "kind": model.kind,
         "symbols": model.symbols,  # SymbolSpec: name, address, size, type (the probe and n3ds_peek read name, size, type)
     }

@@ -437,3 +437,11 @@ async def test_the_reply_lists_the_dropped_console_shots(tmp_path):  # S4, throu
     assert res.cls is ResultClass.OK, res.text
     assert any("shot" in row for row in res.data["skipped_on_emulator"])
     assert not list((root).glob("align-*"))  # the aligned copy is removed
+
+
+def test_process_busy_survives_a_non_utf8_command_line(tmp_path, monkeypatch):  # EMU-STATES-D live: a stray process arg crashed make
+    fake = tmp_path / "ps"
+    fake.write_bytes(b"#!/bin/sh\nprintf '  5 1 /x/odd \\343 arg\\n  6 1 bash tools/public_check.sh\\n'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert process_busy() == "public_check.sh is running"

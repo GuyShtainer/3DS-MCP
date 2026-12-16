@@ -5,11 +5,12 @@ that cannot happen is never put to the human), the build record and its commit
 (``c10_untracked``), the scan and the human's yes (``c10_scan_hit``), the screen check, and only then the first socket. The tool
 does not open the Homebrew Menu: the AI does (HOME and taps, by template). The tool checks the screen matches the template
 ``hbmenu-netloader``; if it matches ``hbmenu`` it presses Y and checks again. Two-core apps stay ``.cia`` (a ``.3dsx`` cannot
-claim core 2 reliably). Route ``hbldr`` (K4b) is not built yet.
+claim core 2 reliably). Route ``hbldr`` (K4b) is ``install/hbldr_route.py``: it needs the kit link's seams, and is REFUSED ``not_built`` without them.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -26,6 +27,7 @@ from threeds_mcp.files.grants import GrantLog
 from threeds_mcp.input._rules import check_script, configured_combo, forbidden_combos, hold_cap_ms
 from threeds_mcp.input.tools import press_steps
 from threeds_mcp.install import scan
+from threeds_mcp.install.hbldr_route import HbldrRoute, extra_budget_s
 from threeds_mcp.install.kitledger import FILE_NAME, KitEntry, KitLedger
 from threeds_mcp.install import threedslink as tl
 from threeds_mcp.link import client as link
@@ -38,6 +40,7 @@ from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Reason, ToolResult, Unknown, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
 
+NOT_WIRED_TEXT = '(the default; NOT WIRED YET: it answers not_built until the server join lands, so use route "3dslink")'
 ROUTES = ("hbldr", "3dslink")
 TEMPLATE_NETLOADER = "hbmenu-netloader"
 TEMPLATE_MENU = "hbmenu"
@@ -145,7 +148,8 @@ def run_budget(args: dict[str, Any]) -> ToolBudget:
     except OSError:
         size = 0
     extra = STDIO_EXTRA_S if args.get("stdio") else 0.0
-    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + TIDY_TOTAL_S)
+    rearm = extra_budget_s(size) if args.get("route", "hbldr") == "hbldr" else 0.0  # N8: a bulk put is followed by two re-arms
+    return ToolBudget.of(3 * SHOT_GFRAME_DEADLINE_S + 20.0 + size / UPLOAD_BYTES_PER_S + extra + 20.0 + TIDY_TOTAL_S + rearm)
 
 
 def repo_of(console: Console, path: Path, base: Path) -> Path | None:
@@ -160,6 +164,15 @@ def repo_of(console: Console, path: Path, base: Path) -> Path | None:
         if repo in target.parents:
             return repo
     return None
+
+
+def repo_of_app(console: Console, app: str, base: Path) -> Path | None:
+    """The repo folder of the manifest ``app`` (resolved the way ``repo_of`` does), or None when it has none or is unknown."""
+    manifest = console.manifests.get(app)
+    text = getattr(manifest, "repo", "") if manifest is not None else ""
+    if not text:
+        return None
+    return (Path(text) if os.path.isabs(text) else base / text).resolve()
 
 
 class _RouteWatch:
@@ -307,20 +320,21 @@ class _Tidy:
 def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of: Callable[[], str | None] | None = None,
                    log: scan.ApprovalLog | None = None, config_base: Callable[[], Path] = config_dir,
                    port: int = tl.NETLOADER_PORT, stdio_port: int = tl.NETLOADER_PORT, git: Callable[..., Any] | None = None, runner: Any = None, link_files: Any = None,
-                   ops_of: Callable[[Any], Any] = FsOps) -> list[ToolSpec]:
+                   ops_of: Callable[[Any], Any] = FsOps, hbldr: HbldrRoute | None = None) -> list[ToolSpec]:
     """``probe`` and ``host_of`` are given by the wiring (tests give fakes). Without a host, every send is REFUSED. ``runner`` (a
-    ``LinkRunner``) and ``link_files`` (a ``LinkFiles``) switch the kit tidy on; without them nothing is ever deleted."""
+    ``LinkRunner``) and ``link_files`` (a ``LinkFiles``) switch the kit tidy on; without them nothing is ever deleted. ``hbldr`` (K4b) switches route "hbldr" on;
+    without it that route is REFUSED ``not_built`` before anything is read."""
     menu = probe or ScreenMenuProbe(console)
     tidy = _Tidy(console, runner, link_files, ops_of) if runner is not None and link_files is not None else None
     approvals = log if log is not None else GrantLog()
 
-    async def n3ds_3dsx_run(session: GateSession, local_file: str, args: list[str] | None = None, route: str = "hbldr",
-                            stdio: bool = False) -> ToolResult:
+    async def n3ds_3dsx_run(session: GateSession, local_file: str, args: list[str] | None = None, route: str = "3dslink",
+                            stdio: bool = False, app: str | None = None) -> ToolResult:
         """Send a .3dsx of a manifest project to the Homebrew Menu's network loader (route "3dslink") and start it with args
         (at most 16, each at most 128 characters). stdio=true also returns the app's first output lines. The file must come from
         a clean, committed build of a manifest project (its build-record.json; a manifest's repo path may be relative: it is read from the config folder, `..` is refused); a scan lists any reach beyond an ordinary app
         (system services, kernel calls, NAND ids) and then needs the human's yes at the guard window. Open the Homebrew Menu and
-        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. Route "hbldr" is not built yet. It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
+        its network loader first (the tool presses Y if only the menu is up). Two-core apps stay .cia. ``app`` (a recipe passes its app's name): the file must be in that manifest's repo, else REFUSED bad_argument before any send. Route "3dslink" is the default. Route "hbldr" (NOT WIRED YET: it answers not_built until the server join lands) puts the file on the SD card, sets the loader's target through the kit app and starts the homebrew host title with a crash catch (stdout is in the catch log); a file over 1 MiB is a bulk put and the start after it re-arms input and the debugger (the reply says so). It keeps the last 3 kits it sent; older ones it sent are deleted when their bytes match."""
         arguments = list(args or [])
         if route not in ROUTES:
             return refused(Reason.BAD_ARGUMENT, f"route is one of {', '.join(ROUTES)}")
@@ -329,12 +343,17 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
         path = Path(local_file)
         if path.suffix.lower() != ".3dsx":
             return refused(Reason.BAD_ARGUMENT, "local_file must be a .3dsx (a two-core app stays .cia: n3ds_title_install)")
-        if route == "hbldr":
-            return refused(Reason.NOT_BUILT, "route hbldr (K4b) is not built yet; use route=\"3dslink\"")
+        if route == "hbldr" and hbldr is None:
+            return refused(Reason.NOT_BUILT, "route hbldr needs the kit link, which is not wired on this server; use route=\"3dslink\"")
         host = host_of() if host_of else None
-        if not host:
+        if route != "hbldr" and not host:
             return refused(Reason.LINK_UNREACHABLE, "no console address is configured")
         repo = repo_of(console, path, config_base())
+        if app is not None:  # the recipe's app: its own repo must hold the file, whatever order the manifests list their repos in
+            app_repo = repo_of_app(console, app, config_base())
+            if app_repo is None or app_repo not in path.resolve().parents:
+                return refused(Reason.BAD_ARGUMENT, "the .3dsx is not in the recipe app's repo")
+            repo = app_repo
         if repo is None:
             return refused(Reason.C10_UNTRACKED, "no manifest project names a repo that holds this file")
         try:
@@ -346,6 +365,9 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
             return refused(Reason.C10_SECURE_VALUE, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
         if not approved:
             return refused(Reason.C10_SCAN_HIT, f"{scan.describe(vetted.hits)} ({scan.SCAN_NOTE})")
+        if route == "hbldr":
+            assert hbldr is not None  # noqa: S101 - refused above
+            return await hbldr.run(session, vetted.data, arguments, path.name)
         screen = await menu.state(session)
         pressed = False
         if screen == "hbmenu":
@@ -389,7 +411,7 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
                 ledger_note = f"the kit ledger could not be marked ({exc.__class__.__name__})"
         data: dict[str, Any] = {"route": route, "bytes": sent.sent_bytes, "compressed": sent.compressed_bytes, "scan_note": scan.SCAN_NOTE,
                                 "hits": [h.text() for h in vetted.hits],
-                                "sd_path": f"sdmc:/3ds/{sent_name}"}
+                                "sd_path": f"sdmc:/3ds/{sent_name}", "sha256": hashlib.sha256(vetted.data).hexdigest()}
         if ledger_note:
             data["ledger"] = ledger_note
         if stdio:
@@ -400,6 +422,8 @@ def build_hb_tools(console: Console, *, probe: MenuProbe | None = None, host_of:
                 data["tidy"] = report
         return ok(f"{path.name} sent as sdmc:/3ds/{sent_name} and started", **data)
 
+    if hbldr is not None and n3ds_3dsx_run.__doc__:  # the "not wired" words stay only where the route is not built
+        n3ds_3dsx_run.__doc__ = n3ds_3dsx_run.__doc__.replace(" " + NOT_WIRED_TEXT, " (the default)")
     return [ToolSpec("n3ds_3dsx_run", n3ds_3dsx_run, Kind.CONSOLE, n3ds_3dsx_run.__doc__ or "", run_budget,
                      reasons=frozenset({Reason.C10_UNTRACKED, Reason.C10_SCAN_HIT, Reason.C10_SECURE_VALUE, Reason.NETLOADER_ABSENT}))]
 

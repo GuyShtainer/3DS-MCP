@@ -49,7 +49,7 @@ def test_input_while_not_running_is_unknown(do):
 
 
 @pytest.mark.parametrize("cls", ["OK", "REFUSED", "FAILED"])
-@pytest.mark.parametrize("do", ["ask_human", "reset", "script", "override", "plugin", "mod", "mem_write", "mem_freeze"])
+@pytest.mark.parametrize("do", ["ask_human", "reset", "threedsx", "script", "override", "plugin", "mod", "mem_write", "mem_freeze"])
 def test_unsettling_steps_set_unknown_for_every_class(do, cls):
     assert run((do, cls, False), state="not_running").state == "unknown"
     assert run((do, cls, False), state="running").state == "unknown"

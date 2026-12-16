@@ -174,6 +174,7 @@ class Reason(str, Enum):
     SOUND_TAP_ABSENT = "sound_tap_absent"  # REFUSED: the running app has no sound tap (answer status 1, or ABI minor under 4)
     SOUND_RATE_TOO_HIGH = "sound_rate_too_high"  # REFUSED: stereo and full are refused while the debugger is on; use mono
     SOUND_NONE_RECEIVED = "sound_none_received"  # UNKNOWN (latches): no chunk arrived over the link
+    SOUND_STARTED_SILENT = "sound_started_silent"  # FAILED: the capture started, the link then died before any chunk, and the stop was delivered
     SOUND_PARTIAL = "sound_partial"  # FAILED: some chunks arrived, some never did; the clip names the link gaps
     # K15: camera and microphone stimuli.
     DISPLAY_ABSENT = "display_absent"  # REFUSED: no second display is set up for the camera picture
@@ -203,6 +204,19 @@ class Reason(str, Enum):
     RECIPE_CONSOLE = "recipe_console"  # REFUSED: a step names another console than the run's pin (MULTI-CONSOLE shares the value)
     # K12: reset to a known state (kit_absent is K10's word too; whichever lane lands first adds it, the other keeps one).
     KIT_ABSENT = "kit_absent"  # REFUSED: the kit app is not installed with a reviewed hash (a reset profile's save part before K10)
+    # K10 (the Mac client, K10-3a): the kit app's answers. Rows in KIT-PLAN section 2.0 (B2, S8, IP-e 3).
+    KIT_HASH_UNREVIEWED = "kit_hash_unreviewed"  # REFUSED: a CIA over the kit app's title whose SHA-256 is not in kitapp/REVIEWED-HASHES.txt (R5.1)
+    KIT_REFUSED = "kit_refused"  # REFUSED, or FAILED: the kit app refused or failed; its own reason word is in the text
+    KIT_NO_RESULT = "kit_no_result"  # UNKNOWN (latches): the kit app left no result of ours; it may have changed something
+    JOURNAL_UNSURE = "journal_unsure"  # UNKNOWN (latches): the kit could not prove a file under /luma/titles is ours; it touched nothing
+    ARCHIVE_UNSURE = "archive_unsure"  # UNKNOWN (latches): a save restore or wipe was cut off; the save may be half restored
+    RESTORE_PARTIAL = "restore_partial"  # UNKNOWN (latches): an extdata restore stopped after it began deleting
+    RESTORE_REFUSED = "restore_refused"  # FAILED: the console refused a save restore; the fresh copy holds the save as it was
+    GAME_PATCHING_OFF = "game_patching_off"  # REFUSED: Luma's game patching is off (K11 shares the word; whichever lane lands first adds it)
+    # K11 (plugins and mods; title_faulted and mem_readback_differs are K19's words too: append-only, whichever lane lands first adds them, R11).
+    PLUGIN_LOADER_OFF = "plugin_loader_off"  # REFUSED: Luma's plugin loader is off; a 3GX plugin cannot be armed
+    TITLE_FAULTED = "title_faulted"  # REFUSED: the title is stopped on a fault and cannot run on (a write needs it running)
+    MEM_READBACK_DIFFERS = "mem_readback_differs"  # FAILED: the bytes read back differ from the ones written
     RESET_PART_FAILED = "reset_part_failed"  # FAILED: a part of n3ds_reset_to failed; the others are listed with their results
     # K21: stereo depth.
     STEREO_SELFCHECK = "stereo_selfcheck"  # FAILED: the planted shift did not read back

@@ -31,6 +31,7 @@ from threeds_mcp.recipes.steps import (
     StepKind,
     StepType,
     acts,
+    needs_irreversible,
     printable,
 )
 
@@ -46,7 +47,7 @@ REPEAT_TIMES = (1, 120)  # [[repeat]] times (K23, A6)
 REPEAT_EVERY_S = (10, 600)  # [[repeat]] every_s
 REPEAT_BODY_MAX = 8  # steps in a [[repeat.step]] body
 REPEAT_UNROLLED_MAX = 1024  # steps the plan unrolls a block into
-NEEDS_KNOWN = frozenset({"repeat"})  # the features this runner has; any other name in ``needs`` is RECIPE_HIDDEN (D21)
+NEEDS_KNOWN = frozenset({"repeat", "irreversible"})  # the features this runner has; any other name in ``needs`` is RECIPE_HIDDEN (D21)
 LOG_READ_RUNNING = "log_read_running"
 GDB_KILL = "gdb_kill"
 
@@ -54,9 +55,10 @@ _SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _TITLE_ID = re.compile(r"[0-9A-Fa-f]{16}")
 CONSOLE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _DIGEST = re.compile(r"[0-9A-Fa-f]{64}")
+_EMU_START = re.compile(r"[a-z0-9][a-z0-9-]{0,39}/[a-z0-9][a-z0-9-]{0,39}")
 _BUILD_ID = re.compile(r"[0-9A-Za-z._+-]{1,64}")
 _HEADER_KEYS = frozenset({"format", "name", "revision", "title", "app", "title_id", "manifest_digest", "max_run_s", "catch",
-                          "build", "inputs", "step", "finally", "needs", "repeat"})  # fmt: skip
+                          "build", "inputs", "step", "finally", "needs", "repeat", "emu_start"})  # fmt: skip
 # Header keys the format reserves or retired: each answers in its own words instead of "unknown key".
 _RETIRED_HEADER = {
     "console": "the console is chosen at n3ds_recipe_start, not in the recipe",
@@ -162,6 +164,7 @@ class Recipe:
     sha256: str
     catch: bool = False  # the header's catch: the default of every launch step's catch key (PLAN 4.2)
     repeat: RepeatBlock | None = None  # K23: runs after the main list, before the finally
+    emu_start: str | None = None  # EMU-STATES: "<set>/<name>" of the saved emulator state the emulator half starts from (the console ignores it)
 
     @property
     def all_steps(self) -> tuple[Step, ...]:
@@ -267,6 +270,9 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
         raise _bad(f"max_run_s must be {RUN_S_RANGE[0]} to {RUN_S_RANGE[1]}")
     catch = _expect(table, "catch", bool, "recipe", default=False)
     needs = _needs(table.get("needs"))
+    emu_start = _expect(table, "emu_start", str, "recipe")
+    if emu_start is not None and _EMU_START.fullmatch(emu_start) is None:
+        raise _bad("recipe: emu_start is <set>/<name> (lowercase letters, digits and '-')")
 
     inputs = _inputs(table.get("inputs", {}))
     build = _build(table.get("build"), inputs)
@@ -276,6 +282,10 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
         raise _bad('a recipe with [[repeat]] declares needs = ["repeat"]')
     body = list(repeat.body) if repeat is not None else []
     final = _steps(table.get("finally", []), inputs, final=True, start=len(main) + len(body), allow_empty=True)
+    if "irreversible" not in needs:
+        unguarded = next((st for st in [*main, *body, *final] if needs_irreversible(st)), None)
+        if unguarded is not None:
+            raise _bad(f'step {unguarded.id!r} ({unguarded.do}) changes the console for good: the recipe declares needs = ["irreversible"]')
 
     flow = main + body  # the body runs after the main list: the catch, context, since and held-order rules follow that order
     _unique_ids(flow + final)
@@ -291,7 +301,7 @@ def parse_recipe(name: str, data: bytes, *, log_read_running: bool = False) -> R
     if held:
         raise _bad(held[0])
     return Recipe(version, name, revision, title, app, title_id.upper(), digest.lower() if digest else None,
-                  float(max_run), build, inputs, tuple(main), tuple(final), hashlib.sha256(data).hexdigest(), catch, repeat)  # fmt: skip
+                  float(max_run), build, inputs, tuple(main), tuple(final), hashlib.sha256(data).hexdigest(), catch, repeat, emu_start)  # fmt: skip
 
 
 def _needs(raw: Any) -> frozenset[str]:
@@ -584,12 +594,17 @@ def _since_marks(main: Sequence[Step], final: Sequence[Step]) -> None:
             raise _bad(f'step {step.id!r}: since = "mark" needs an earlier mark of {step.params["log"]} in the recipe')
 
 
+RESETS_CONTEXT = frozenset({"reset", "threedsx", "plugin", "mod"})  # the app or host title changes: a screen step needs a fresh context
+
+
 def _context_before_screen(main: Sequence[Step]) -> None:
     """A screen step needs a context set first by a ``context``, ``launch`` or ``catch`` step (PLAN 4.6.1)."""
     set_ = False
     for step in main:
         if step.do in CONTEXT_SETTERS:
             set_ = True
+        elif step.do in RESETS_CONTEXT:
+            set_ = False
         elif step.do in SCREEN_STEPS and not set_:
             raise _bad(f"step {step.id!r} ({step.do}): the recipe sets no context before it (add a context step or a launch)")
 
@@ -605,15 +620,20 @@ def held_order_issues(
     step ``always_held`` names (``fsmatrix.csv``, PLAN 4.6.4 review 2 m8)."""
     always = always_held or explicit_fsmatrix
     proven = False
+    host_run = False  # a threedsx ran: close and processes cannot prove the app ended (the tracker's host_run rule)
     problems: list[str] = []
     for step in steps:
         kind = step.type
+        if step.do == "threedsx":
+            host_run = True
+            proven = False
+            continue
         if kind.live_log and not flag_on:
             problems.append(f"step {step.id!r} (health): reads edges.csv while the app runs and needs the log_read_running flag")
         if kind.held and not kind.live_log and not proven and (not flag_on or always(step)):
             problems.append(f"step {step.id!r} ({step.do}): a held log read needs the app proven closed first, with no action after the proof")
         if kind.proves_closed:
-            proven = True
+            proven = not host_run
         elif acts(step.do) and step.do not in PROOF_SAFE_STEPS:
             proven = False
     return problems

@@ -83,6 +83,7 @@ from threeds_mcp.appprobe.transport_files import (
     Timing,
     decode_failure,
 )
+from threeds_mcp.files.asklog import AskEntry
 from threeds_mcp.files.savecopy import write_new_file
 from threeds_mcp.files.service import _PROBE_NAMES, PROBE_DELETE_CAP_S, FilesFailed
 from threeds_mcp.manifests.boot import process_key
@@ -867,7 +868,7 @@ class ProbeService:
         """(manifest, folder, file name, session, seq) of the ``rec-`` file ``file`` names, or ``Refused``; nothing is sent.
 
         ``file`` is the path ``n3ds_probe_record`` returned (or its bare name): a ``rec-<s>-<q>.bin`` directly in the app's own probe
-        folder, of THIS server session (the delete fence knows no other)."""
+        folder, of THIS server session or of an older one the ask log still has open."""
         manifest = self.manifest_of(app)
         self.check_hush(manifest)
         folder = f"{PROBE_ROOT}/{mailbox_name(manifest)}"
@@ -877,16 +878,26 @@ class ProbeService:
             raise Refused(Reason.BAD_ARGUMENT, f"file must be a rec-<session>-<seq>.bin of {folder}/ (the path n3ds_probe_record returned)")
         session, seq = int(found.group(1), 16), int(found.group(2), 16)
         if session != self.transport.session:
-            raise Refused(Reason.PATH_POLICY, f"{name} was asked for in another server session: only a recording of this session is fetched")
+            self.ask_proof(f"{folder}/{name}")  # SDL-N9: an older session's rec- is fetched only while the ask log has it open
         return manifest, folder, name, session, seq
+
+    def ask_proof(self, canon: str) -> AskEntry:
+        """The open ask-log entry of ``canon`` (a ``rec-`` of an older server session), else ``Refused`` PATH_POLICY; nothing is sent.
+        A files layer without an ask log, or a damaged log, never gives one."""
+        ask_open = getattr(getattr(self.files, "records", None), "ask_open", None)
+        entry, why = ask_open(canon) if ask_open is not None else (None, "there is no ask log")
+        if entry is None:
+            raise Refused(Reason.PATH_POLICY, f"{canon.rpartition('/')[2]} was asked for in another server session and {why}; ask again with n3ds_probe_record")
+        return entry
 
     @_scoped
     async def record_get(self, app: str, effect: Effect, file: str) -> dict[str, Any]:
-        """Copy the recording ``file`` (a ``rec-`` of this session) from the card to ``probe/`` in the run folder, check it (magic
+        """Copy the recording ``file`` (a ``rec-`` of this session, or of an older one the ask log has open) from the card to ``probe/`` in the run folder, check it (magic
         ``MCPT``, size, CRC-32), then delete it from the card (SDL-A5). A copy that is missing, too big, bad or not saved deletes
         nothing. A delete that fails or has no time left is a transcript note only: the answer stays OK with ``deleted`` false."""
         manifest, folder, name, session, seq = self.record_target(app, file)
         path, proc8 = f"{folder}/{name}", mailbox_name(manifest)
+        ask = self.ask_proof(path) if session != self.transport.session else None
         own = {"proc8": proc8, "session": session, "seq": seq}
         try:
             size = await self.files.probe_size(path, **own)
@@ -905,7 +916,7 @@ class ProbeService:
             raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"{name} is not a good recording ({exc}); it stays on the card") from exc
         saved = self._save_record(name, data)
         data_out: dict[str, Any] = {"file": saved, "frames": frames, "bytes": len(data), "source": path}
-        data_out["deleted"] = await self._delete_fetched(path, proc8, session, effect)
+        data_out["deleted"] = await self._delete_fetched(path, proc8, session, effect, ask)
         return data_out
 
     def _save_record(self, name: str, data: bytes) -> str:
@@ -922,7 +933,7 @@ class ProbeService:
             raise ProbeFailed(Reason.INTERNAL, f"{name} could not be saved to the run folder ({type(exc).__name__}); it stays on the card") from exc
         return str(target)
 
-    async def _delete_fetched(self, path: str, proc8: str, session: int, effect: Effect) -> bool:
+    async def _delete_fetched(self, path: str, proc8: str, session: int, effect: Effect, ask: AskEntry | None = None) -> bool:
         """The tidy of a fetched ``rec-`` (SDL-A5): only with ``PROBE_DELETE_CAP_S`` and the slack left of the gate's time. Any
         ``Exception`` is a transcript note and False, never a change of the result; a cancel is not an Exception and propagates."""
         delete = getattr(self.files, "delete_probe_own", None)
@@ -933,7 +944,7 @@ class ProbeService:
             self._tidy_note({"event": "probe_tidy", "path": path, "phase": "skipped", "error": "no time was left for the delete"})
             return False
         try:
-            gone = bool(await delete(path, proc8=proc8, session=session, cap_s=PROBE_DELETE_CAP_S))
+            gone = bool(await (delete(path, proc8=proc8, session=session, cap_s=PROBE_DELETE_CAP_S) if ask is None else delete(path, proc8=proc8, session=session, cap_s=PROBE_DELETE_CAP_S, ask=ask)))
         except Exception as exc:  # noqa: BLE001 - a tidy never changes the call's result (plan section 1)
             self._tidy_note({"event": "probe_tidy", "path": path, "phase": "failed", "error": f"{type(exc).__name__}: {exc}"})
             return False
@@ -1020,6 +1031,26 @@ class ProbeService:
         except ValueError as exc:
             raise ProbeFailed(Reason.PROBE_BAD_ANSWER, f"the sound answer is unusable: {exc}") from exc
         return started, self.transport.session, answer.seq
+
+    @_scoped
+    async def sound_group(self, app: str, effect: Effect) -> bool | None:
+        """n4 of SOUND-ASBUILT: whether the app's counter block carries the sound group (``v2_present`` bit 9), read from a ``state`` before any
+        cmd 13 goes out. False when the group bit is clear or the minor is under 4; None when no counters could be read."""
+        ctx = await self._context(self.manifest_of(app))
+        payload, hello = await self._state(ctx, effect, tidy=True)
+        pub = payload.pub if payload is not None else hello
+        return None if pub is None else pub.counters.snd_state is not None
+
+    @_scoped
+    async def sound_counters(self, app: str, effect: Effect) -> tuple[int | None, int | None] | None:
+        """R1 / R2 of SOUND-RECHECK: (``snd_chunks_dropped``, ``snd_seq_next``) of the app's sound group from one ``state``; None when no
+        counters could be read or the group is absent. Read-only."""
+        ctx = await self._context(self.manifest_of(app))
+        payload, hello = await self._state(ctx, effect, tidy=True)
+        pub = payload.pub if payload is not None else hello
+        if pub is None or pub.counters.snd_state is None:
+            return None
+        return pub.counters.snd_chunks_dropped, pub.counters.snd_seq_next
 
     # ---- raw operations for the sitting script (tools/phase3_rig.py): public, so it touches no private member ----------
     def fit_bounds(self, app: str) -> tuple[float, float, bool] | None:

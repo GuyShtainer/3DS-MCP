@@ -27,6 +27,7 @@ from typing import Any, Literal
 import anyio
 
 from threeds_mcp.recipes import evidence, predicates
+from threeds_mcp.manifests.boot import process_key
 from threeds_mcp.recipes import schema as _schema
 from threeds_mcp.recipes.plan import QUIET_TOOL, Plan, PlannedCall, PlannedStep
 from threeds_mcp.recipes.soak import soak_pass_entry
@@ -36,6 +37,7 @@ from threeds_mcp.run import evidence as run_evidence
 from threeds_mcp.run import RunRefused
 from threeds_mcp.run.results import ResultsContext, read_regular, write_results
 from threeds_mcp.run.tags import Tag
+from threeds_mcp.screens.audio import COVERAGE_PARTIAL
 from threeds_mcp.screens.consent import clear_flags
 from threeds_mcp.server.deadlines import (
     ASK_HUMAN_TIMEOUT_DEFAULT_S,
@@ -218,13 +220,14 @@ StateCheck = Callable[[], "tuple[Reason, str] | None"]  # local state only: (rea
 @dataclass(frozen=True)
 class Pins:
     """PLAN 4.4: the files pinned at ``n3ds_recipe_start``. ``cia`` maps the resolved ``.cia`` path to its ``(sha256, sha1)``,
-    ``templates`` maps a template name to its sha256. ``cia_now`` and ``template_now`` re-hash the file right now and return the
+    ``templates`` maps a template name to its sha256 and ``step_paths`` the paths each reset or threedsx step pinned. ``cia_now`` and ``template_now`` re-hash the file right now and return the
     sha256, or ``None`` when it is missing or unreadable (the wiring passes real hashers; a test passes fakes)."""
 
     cia: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     templates: Mapping[str, str] = field(default_factory=dict)
     cia_now: Callable[[str], str | None] = lambda path: None
     template_now: Callable[[str], str | None] = lambda name: None
+    step_paths: Mapping[int, tuple[str, ...]] = field(default_factory=dict)  # the paths a reset or threedsx step pinned, by step index
 
 
 def hash_file(path: str, cap: int = 1 << 30) -> tuple[str, str] | None:
@@ -597,6 +600,11 @@ class Runner:
                     path = str(call.args.get("path", ""))
                     if path not in pins.cia or pins.cia_now(path) != pins.cia[path][0]:  # an unpinned path fails closed too
                         return refuse(Reason.RECIPE_MISMATCH, "the CIA changed since recipe_start")
+            elif step.do in ("reset", "threedsx"):
+                paths = pins.step_paths.get(step.index, ())
+                if not paths or any(path not in pins.cia or pins.cia_now(path) != pins.cia[path][0] for path in paths):  # unpinned fails closed
+                    what = "the reset profile" if step.do == "reset" else "the .3dsx"
+                    return refuse(Reason.RECIPE_MISMATCH, f"{what} changed since recipe_start")
             elif step.do == "expect_screen":
                 name = str(step.params.get("template", ""))
                 if name not in pins.templates or pins.template_now(name) != pins.templates[name]:
@@ -649,12 +657,39 @@ class Runner:
             cls, reason, text, data = self._log_check(step, todo[-1], results, text, data)
         if cls is ResultClass.OK and step.do == "install":
             cls, reason, text, data = self._delivered(todo[-1], text, data)
+        if cls is ResultClass.OK and step.do == "reset":
+            cls, reason, text, data = self._delivered_reset(text, data)
+        if cls is ResultClass.OK and step.do == "threedsx":
+            cls, reason, text, data = self._delivered_3dsx(todo[-1], text, data)
         if cls is ResultClass.OK and (step.do in ("launch", "build") or (step.do == "expect_probe" and step.params.get("what") == "status")):
             cls, reason, text, data = self._observe_build(step, todo, results, text, data)
+        if cls is ResultClass.OK and step.do == "audio" and step.params.get("input") == "link" and todo[-1].tool == "n3ds_audio_capture":
+            cls, reason, text, data = self._link_sound(step, text, data)
         sent = step_sent_state(cls, acts=acts(step.do), played=step.do in INPUT_STEPS, marked=False)
         self.tracker.after(step.do, cls.name, sent, process_listed=listed, killed=bool(data.get("killed")))
         self._note_sent(step, cls, sent)
         return StepRecord(step.index, step.id, step.do, step.final, cls, reason, text, sent, call_ids=tuple(ids), data=data)
+
+    @staticmethod
+    def _link_sound(step: Any, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """SOUND-WIFI-PLAN 4.3 (M4): an OK link clip whose coverage is under ``COVERAGE_PARTIAL`` (or names none), or whose gap check
+        is inconclusive, is FAILED ``SOUND_PARTIAL``; the text names the link gaps and the clip stays as the step's evidence. The tool
+        itself stays OK: only a recipe step that needs the whole clip fails."""
+        coverage = data.get("coverage")
+        if isinstance(coverage, bool) or not isinstance(coverage, (int, float)):
+            why = "the link sound result named no coverage"
+        elif coverage < COVERAGE_PARTIAL:
+            why = f"coverage {coverage:.2f} is under {COVERAGE_PARTIAL:.2f}"
+        elif data.get("gap_check") == "inconclusive":
+            why = "the gap check is inconclusive (an audio gap touches a capture hole)"
+        else:
+            return ResultClass.OK, None, text, data
+        gaps = str(data.get("link_gap_list_ms") or "")
+        named = f"; link gaps (start+length ms): {gaps}" if gaps else "; no link gap was named"
+        exited = data.get("exited_at_ms")
+        if isinstance(exited, (int, float)) and not isinstance(exited, bool):  # R7: the app quitting is the usual cause of a short clip
+            named += f"; the app exited at t = {exited / 1000:g} s"
+        return ResultClass.FAILED, Reason.SOUND_PARTIAL, f"{step.id}: sound_partial: {why}{named}", data
 
     # ---- the build rule (PLAN 4.3, 5.5 point 8) ------------------------------------------------------------------------------
     def _observe_build(self, step: Any, todo: Sequence[PlannedCall], results: list[Mapping[str, Any]], text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
@@ -753,8 +788,8 @@ class Runner:
         """For an OK ``processes``: whether the manifest's process name is in the list (Luma shortens names to 8 characters)."""
         if do != "processes" or cls is not ResultClass.OK or not self.process_name or not isinstance(data.get("processes"), list):
             return None
-        want = self.process_name[:8]
-        return any(isinstance(p, Mapping) and str(p.get("name", ""))[:8] == want for p in data["processes"])
+        want = process_key(self.process_name)
+        return any(isinstance(p, Mapping) and process_key(str(p.get("name", ""))) == want for p in data["processes"])
 
     def _delivered(self, call: PlannedCall, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
         """PLAN 4.4: after an OK install, a delivered SHA-1 the result names must equal the pinned one, else FAILED ``RECIPE_MISMATCH``
@@ -763,6 +798,21 @@ class Runner:
         delivered = data.get("cia_sha1")
         if pinned is not None and isinstance(delivered, str) and delivered != pinned[1]:
             return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "a different CIA was delivered", data
+        return ResultClass.OK, None, text, data
+
+    def _delivered_reset(self, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """After an OK reset, the profile's app the result names must be the recipe's app, else FAILED ``RECIPE_MISMATCH`` (the reset ran)."""
+        if data.get("app") != self.plan.recipe.app:
+            return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "the reset profile is for another app", data
+        return ResultClass.OK, None, text, data
+
+    def _delivered_3dsx(self, call: PlannedCall, text: str, data: dict[str, Any]) -> tuple[ResultClass, Reason | None, str, dict[str, Any]]:
+        """After an OK threedsx, the sha256 of the bytes the tool sent, when it names one, must be the pinned file's, else FAILED
+        ``RECIPE_MISMATCH``. A result that names none is not judged here."""
+        pinned = self.pins.cia.get(str(call.args.get("local_file", ""))) if self.pins is not None else None
+        sent = data.get("sha256")
+        if pinned is not None and isinstance(sent, str) and sent != pinned[0]:
+            return ResultClass.FAILED, Reason.RECIPE_MISMATCH, "a different .3dsx was sent", data
         return ResultClass.OK, None, text, data
 
     def _saved_bytes(self, data: Mapping[str, Any]) -> tuple[bytes | None, str]:

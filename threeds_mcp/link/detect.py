@@ -8,6 +8,7 @@ closes it again before it returns, so nothing is left holding the control role. 
 What happens                              ``route``    ``code``
 ========================================  ===========  ===========================================================
 no answer, or the port refuses            ``stock``    ``unreachable``
+connect fails with EHOSTUNREACH           ``stock``    ``no_route``
 HELLO answered and auth passes            ``link``     (empty)
 HELLO says inert                          ``stock``    ``inert``
 HELLO says not paired, or no key is held  ``stock``    ``not_paired``
@@ -23,6 +24,7 @@ fix (``routing.py``). Nothing is sent but HELLO, AUTH and one STATUS (read-only,
 
 from __future__ import annotations
 
+import errno
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -58,6 +60,11 @@ STATE_FLAG_NAMES: dict[int, str] = {0: "paired", 1: "inert", 2: "paused_after_fa
 FIXES: dict[str, str] = {
     "unreachable": "the fork does not answer: the console is off or asleep, Wi-Fi is down, or the fork is not installed "
                    "(`3ds-mcp rosalina install`)",
+    "no_route": "no route to the console: it is off or asleep, or (on a Mac) Local Network privacy blocks this server's "
+                "Python; `n3ds_status` checks which",
+    "local_network_blocked": "macOS Local Network privacy blocks this server's Python (the console answers ping, this "
+                             "process gets 'no route to host'): System Settings > Privacy & Security > Local Network, turn "
+                             "on Python (the python.org build) or the app that started this server; the next call looks again",
     "not_paired": "the console and this Mac are not paired: open the MCP page on the console and run `3ds-mcp pair`",
     "inert": "the fork is inert (it does not match this Luma or console): `3ds-mcp rosalina check`",
     "bad_key": "the stored link key is not the one on the console: pair again with `3ds-mcp pair --replace`",
@@ -128,7 +135,9 @@ def detect(
                 hello = client.open_hello()  # HELLO only: there is no key to prove
             else:
                 hello = client.connect()
-        except link.LinkUnreachable:
+        except link.LinkUnreachable as exc:
+            if exc.errno == errno.EHOSTUNREACH:  # no ping here: a call never spends its budget on one (plan 3.2)
+                return _stock("no_route", "", clock.now())
             return _stock("unreachable", "", clock.now())
         except link.LinkInert:
             return _stock("inert", "", clock.now(), client.hello)

@@ -117,6 +117,8 @@ neutral input straight to the console; `python -m threeds_mcp neutral` only send
 - **Runs and evidence:** `n3ds_run_start`, `n3ds_run_end` (PASS, FAIL or UNPROVEN), `n3ds_status`, `n3ds_now`,
   `n3ds_stopwatch`, `n3ds_manifest_accept`, `n3ds_release`. Every console call that passed the fence writes an HMAC-chained line to the
   run's `transcript.jsonl`, a cancelled or timed-out one included (a cancel after input may have been sent is an UNKNOWN line).
+- **Recipes in CI:** `3ds-mcp run RECIPE... --emulator` runs recipes headless, `3ds-mcp run --report RUN...` turns past
+  runs into JUnit and Markdown; see [docs/user/run.md](docs/user/run.md). Hardware mode is not built yet.
 
 Every reply starts with OK, REFUSED, FAILED or UNKNOWN. An UNKNOWN console call (the tool cannot tell what the
 console did) sets a latch: no more input until you check the console and clear it with `c` in the guard window. It

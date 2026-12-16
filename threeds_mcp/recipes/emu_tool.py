@@ -98,7 +98,7 @@ HIDDEN = Seams(_hidden_resolve, _hidden_hardware)
 
 def _ps_rows() -> str:
     """``ps`` rows of ``pid ppid args`` (the whole command line: ``comm`` alone shows the framework's Python for a pytest)."""
-    return subprocess.run(["ps", "-axo", "pid=,ppid=,args="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, check=False).stdout  # noqa: S603, S607
+    return subprocess.run(["ps", "-axo", "pid=,ppid=,args="], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=5, check=False).stdout  # noqa: S603, S607
 
 
 def _holder(args: str) -> str | None:
@@ -273,7 +273,7 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
             pairs.append((path.stat().st_size, str(step), path))
     if not pairs:
         if not files:
-            return skip('the console run holds no audio step clip (the recipe needs a step do = "audio" with input = "cable")')
+            return skip('the console run holds no audio step clip (the recipe needs a step do = "audio" with input = "cable" or "link")')
         return skip("no audio step of the console run has a frame span on the emulator (the emulator skipped it or could not mark it)")
     if not isinstance(emu_clip, AudioClip):
         return skip("the emulator captured no audio" if emu_clip is None else str(emu_clip)[:120])
@@ -283,13 +283,18 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
         return skip(f"the emulator's clip does not cover step {step}'s frames")
     window, lead_s = around
     try:
-        samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
+        try:
+            samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS)
+            link = False
+        except console_audio.AudioRateError:  # SW-2c (n1: only the rate refusal retries; any other cable error stays the answer): a link clip is at the tap's own rate (16,364 or 32,728 Hz), which the cable's reader refuses
+            samples, rate = console_audio.read_wav(clip_path, console_audio.MAX_CABLE_SECONDS, header=True)
+            link = True
         console_mono = audiocmp.to_mono(samples)
         if audiocmp.is_silent(console_mono):  # N1: nothing was heard (cable not plugged, a denied input): not a difference of the emulator
             return skip(f"the console clip of step {step} is silent")
         light_console, console_rate = audiocmp.decimate(console_mono, rate)
         light_emu, emu_rate = audiocmp.decimate(audiocmp.to_mono(window.samples, window.channels), window.rate)
-        compared = audiocmp.compare_audio(light_console, console_rate, light_emu, emu_rate, origin_s=lead_s)
+        compared = audiocmp.compare_audio(light_console, console_rate, light_emu, emu_rate, origin_s=lead_s, link=link)
     except (console_audio.AudioError, audiocmp.AudioCompareError, OSError) as exc:
         return skip(f"{type(exc).__name__}: {str(exc)[:100]}")
     if compared.unmeasured:
@@ -301,6 +306,18 @@ def audio_report(root: Path, hw_run: str, emu_run: str, emu_clip: Any, audio_ste
         out["audio_emulator_clip_note"] = f"emulator clip not saved: {why}"
         out["audio_text"] += f"; emulator clip not saved: {why}"
     return out
+
+
+def _start_text(start: Mapping[str, Any] | None) -> str:
+    """The reply's words on how the emulator began (empty when the recipe named no start state): a state's boot is not proof of the boot."""
+    if not start:
+        return ""
+    if start.get("from") == "state" and start.get("state_failed"):  # the state was refused and no walk followed
+        return f"; emulator state {start.get('name')} failed, no run: {start['state_failed']}"
+    if start.get("from") == "state":
+        return f"; emulator started from state {start.get('name')} (made {start.get('made')}), its boot not run"
+    failed = f"; the state failed: {start['state_failed']}" if start.get("state_failed") else ""
+    return f"; emulator walked from boot ({start.get('why')}){failed}"
 
 
 def _count(differences: Mapping[str, Any]) -> int:
@@ -338,7 +355,13 @@ def build_emu_tools(
         With audio=True the emulator keeps its audio out and the reply adds audio_offset_ms (positive: the console's sound is
         later; a console clip that starts late reads negative), audio_corr, audio_drift_ppm (not measured under 120 s; it mixes the console's DAC, the Mac's audio input and the
         emulator's clocks, so it is timing, not judged on the emulator) and audio_level_diff_db (console minus emulator). The
-        console clip is the recipe's own audio step (input cable, up to 300 s); a coefficient under 0.5 is "audio differs"."""
+        console clip is the recipe's own audio step (input cable, up to 300 s); a coefficient under 0.5 is "audio differs".
+        A recipe that names a start state (header emu_start) has its emulator half started from that saved state when a fresh one
+        exists for this build: the app's boot is then not run, so such a run is not proof of the boot (argv, the seed-flag sample,
+        the first SD writes, the boot's crashes and hangs, anything before the save frame), and its frame counts are from the state, never
+        timing. `emu_only={"emu_start": "walk"}` replays the state's own recipe from boot instead (use it to prove a start-up change).
+        A state the emulator refuses is walked once in the same call, when the time left covers a whole job; the reply says which start was used
+        (emulator_start)."""
         if not isinstance(audio, bool):
             return refused(Reason.BAD_ARGUMENT, "audio is true or false")
         if not isinstance(recipe, str) or not recipe or len(recipe) > MAX_TEXT:
@@ -377,14 +400,14 @@ def build_emu_tools(
             hardware = await seams.hardware(session, recipe, both)
             if hardware.cls is not ResultClass.OK:
                 return hardware  # REFUSED, FAILED or UNKNOWN as it came (an UNKNOWN keeps its latch)
-            return await _emulator_half(planned, hardware, host, recipe, args, used, audio)
+            return await _emulator_half(planned, hardware, host, recipe, args, used, audio, session.time_left_s if session is not None else None)
         finally:
             with anyio.CancelScope(shield=True):
                 for left in used:  # the instance was never launched by the recipe, or the console half did not end OK
                     await anyio.to_thread.run_sync(left.close)
 
     async def _emulator_half(planned: Plan, hardware: ToolResult, host: str, recipe: str, args: dict[str, str], used: list[Harness],
-                             audio: bool = False) -> ToolResult:
+                             audio: bool = False, time_left: Callable[[], float] | None = None) -> ToolResult:
         hw_run = str(hardware.data.get("run", ""))
         root = runs_root()
         stamp = int(clock() * 1000)
@@ -431,8 +454,12 @@ def build_emu_tools(
         job = used[0] if used and isinstance(used[0], BatchHarness) else None  # the factory's PC job: two passes and one wrapper call
         if job is not None:
             where = ring_where() if ring_where is not None else None
+            def walk(_why: str) -> Harness:  # S1: one more job, from boot, with the state's own recipe as its lead-in
+                return harness_factory(host, recipe, {**args, "emu_start": "walk"})
+
             result = await run_emulator_batch(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
-                                              before_close=before_close, prefetch=ring_prefetch(where) if where is not None else (), audio=audio)
+                                              before_close=before_close, prefetch=ring_prefetch(where) if where is not None else (), audio=audio,
+                                              time_left=time_left, retry=walk)
         else:
             result = await run_emulator(planned, root / name, open_harness, run_id=name, max_run_s=float(planned.recipe.max_run_s),
                                         before_close=before_close, audio=audio)
@@ -475,9 +502,11 @@ def build_emu_tools(
             f"{found} difference(s) between the console run {hw_run} and the emulator run {name}; "
             f"{len(sorted_['timing_not_judged'])} counter(s) not judged on the emulator; "
             f"{len(result.skipped)} step(s) skipped on the emulator (the emulator run is {result.verdict}); ring compare {ring['state']}"
-        ) + (f"; {audio_part.get('audio_text') or audio_part['audio_state']}" if audio else "")
+        ) + (f"; {audio_part.get('audio_text') or audio_part['audio_state']}" if audio else "") + _start_text(result.start)
+        extra = {} if result.start is None else {"emulator_start": dict(result.start)}
         return ok(text, hardware_run=hw_run, emulator_run=name, host=host, emulator_verdict=result.verdict, emulator_reason=result.reason,
-                  emulator_host=(job.ran_host if job is not None and job.ran_host else host), tag=EMULATOR_TAG, ring_compare=ring, **audio_part, **sorted_)
+                  emulator_host=(result.host or (job.ran_host if job is not None and job.ran_host else host)), tag=EMULATOR_TAG, ring_compare=ring,
+                  **extra, **audio_part, **sorted_)
 
     return [ToolSpec("n3ds_emu_vs_hw", n3ds_emu_vs_hw, Kind.CONSOLE, n3ds_emu_vs_hw.__doc__ or "", ToolBudget(2 * RECIPE_RUN_MAX_S + 120.0, 0.0),  # two runs; lease 0: the console half checks its own lease at each step (K7-3)
                      read_only=False,

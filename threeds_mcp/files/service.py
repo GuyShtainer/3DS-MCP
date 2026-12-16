@@ -32,6 +32,7 @@ from typing import Any, TypeVar
 import anyio.to_thread
 
 from threeds_mcp.config import ConfigError, read_console_config
+from threeds_mcp.files.asklog import AskEntry
 from threeds_mcp.files.ftpls import FTP_ERRORS, FTPD_PROCESS, FtpLister, FtplibLister, Listing, clean_names
 from threeds_mcp.files.meter import Meter, TimedOut, TooLarge
 from threeds_mcp.files.paths import PathError, basename, canonical
@@ -125,6 +126,17 @@ def probe_delete_kind(canon: str) -> str:
         if _PROBE_NAMES[kind].fullmatch(name):
             return kind
     raise Refused(Reason.PATH_POLICY, f"{name!r} is not a probe file name this call may delete (scr, rec)")
+
+
+def ask_proof_entry(
+    records: Any, canon: str, kind: str, proc8: str, session: int, seq: int | None, ask: AskEntry | None
+) -> dict[str, str] | None:  # fmt: skip
+    """The fence entry an open ask-log ``rec-`` entry stands for (SDL-N9), or None. Only a ``rec-`` of exactly the entry's proc8,
+    session and seq; the log is read again here, so a closed or damaged log gives None."""
+    if ask is None or kind != "rec" or (ask.canon, ask.proc8, ask.session, ask.seq) != (canon, proc8, session, seq):
+        return None
+    still_open, _why = records.ask_open(canon)
+    return None if still_open != ask else {"path": canon, "route": "app"}
 
 
 def probe_delete_route_ok(kind: str, route: str) -> bool:
@@ -921,11 +933,12 @@ class SdFiles:
         self._probe_name(canon, ("rsp", "rec", "boot"), proc8=proc8, session=session, seq=seq)
         return await self._thread(self._file_size_sync, canon)
 
-    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float, ask: AskEntry | None = None) -> bool:
         """Delete a ``scr-`` file this run put into its own probe folder, or a ``rec-`` file it asked the app to write (SDL-A2, SDL-A5).
 
         The fence: the exact ``scr-<session>-<seq>.bin`` or ``rec-<session>-<seq>.bin`` name of the caller's own ``proc8`` and CURRENT
-        ``session``, and an ``own_probe put`` line (``scr``) or ``asked`` line (``rec``) with no ``removed`` after it. A ``rec-`` is
+        ``session``, and an ``own_probe put`` line (``scr``) or ``asked`` line (``rec``) with no ``removed`` after it; or, for a
+        ``rec-`` only (any session), an open ask-log entry passed as ``ask`` and read again here (SDL-N9). A ``rec-`` is
         deleted only by ``ProbeService.record_get``, after it saved a checked copy. Anything else is REFUSED before a packet. One transcript line
         (``probe_tidy``, ``deleting``) goes out before the packet; when it cannot be written nothing is sent
         (``FilesFailed``). The whole call is hard-capped by :func:`probe_delete_cap` (no time left: ``FilesFailed``, nothing
@@ -937,7 +950,7 @@ class SdFiles:
         kind = probe_delete_kind(canon)
         self._probe_name(canon, (kind,), proc8=proc8, session=session, seq=seq)
         await self.records.refresh()
-        entry = self.records.probe_entry(canon)
+        entry = self.records.probe_entry(canon) or ask_proof_entry(self.records, canon, kind, proc8, session, seq, ask)
         if entry is None or not probe_delete_route_ok(kind, entry["route"]):
             raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put or asked line in this run (or its transcript cannot be trusted)")
         cap = probe_delete_cap(cap_s, float(self._cal.param("vfile_timeout_s"))) - (self._mono() - started)  # the refresh is part of the cap (A4-2)

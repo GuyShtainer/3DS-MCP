@@ -57,6 +57,7 @@ from threeds_mcp.recipes.backend_emu import (
     run_emulator,
 )
 from threeds_mcp.recipes import emu_seed
+from threeds_mcp.recipes.emu_states import HasSha, PickedState, StateRow, StatesError, pick, read_row, recipe_sha
 from threeds_mcp.server.results import Reason
 from threeds_mcp.recipes.plan import Plan
 from threeds_mcp.screens.image import Pixels, encode_png
@@ -72,6 +73,7 @@ DEFAULT_BOOT_TIMEOUT_S = 600.0
 JOB_GRACE_S = 300.0
 STAGE_SLACK_S = 900.0  # on top of the job's deadline: the upload of the inputs and the pull of the results
 OWNER = "3dsmcp"  # the pyjob owner: its inputs stage apart from every other owner's on the PC
+EXIT_STATE_REFUSED = 4  # emu_batch_boot.py: the saved state was refused (a StateError at the boot, or another core)
 EXIT_FALLBACK = 75  # lazpy-py --pyjob: the PC cannot take the job (down, paused, busy, stamp mismatch)
 TIMELINE_VERSION = 1
 _MASK = re.compile(r"[A-Z]{1,6}")
@@ -81,6 +83,11 @@ _SECRETS = re.compile(r"(\b\d{1,3}(?:\.\d{1,3}){3}\b|\S+@\S+|\b[0-9A-Fa-f]{2}(?:
 def _scrub(text: object, limit: int = 120) -> str:
     """Wrapper text for a reply: an address, a user@host or a MAC never goes into a message."""
     return _SECRETS.sub("[x]", str(text)).replace("\n", " ")[:limit]
+
+
+class StateRefused(EmulatorUnavailable):
+    """The job's exit 4 with ``state_refused``: the saved state did not load. Only this class starts the one walk (S1); every other job
+    error stays a plain ``EmulatorUnavailable`` with no retry."""
 
 
 def _placeholder_png() -> bytes:
@@ -110,13 +117,19 @@ def _covers(ranges: Sequence[tuple[int, int]], address: int, length: int) -> boo
     return any(a <= address and address + length <= a + n for a, n in ranges)
 
 
-class RecordingHarness:
-    """Pass 1: a ``Harness`` that runs nothing. It turns each call into frames on one timeline and logs the call."""
+def _listed(row: Sequence[Any]) -> tuple[Any, ...]:
+    """A timeline row with its button list as a list (the form the recording makes), whatever the caller's sequence type."""
+    return tuple(list(v) if isinstance(v, (tuple, list)) else v for v in row)
 
-    def __init__(self, *, plant: bool = False, audio: bool = False) -> None:
+
+class RecordingHarness:
+    """Pass 1: a ``Harness`` that runs nothing. It turns each call into frames on one timeline and logs the call. ``lead_frames`` and
+    ``lead_inputs`` are a named state's own recipe, replayed first when the run walks to the state's moment (EMU-STATES lead-in)."""
+
+    def __init__(self, *, plant: bool = False, audio: bool = False, lead_frames: int = 0, lead_inputs: Sequence[Sequence[Any]] = ()) -> None:
         self.audio = audio
-        self.frame = 0
-        self.inputs: list[tuple[Any, ...]] = []
+        self.frame = int(lead_frames)
+        self.inputs: list[tuple[Any, ...]] = [_listed(r) for r in lead_inputs]
         self.shot_frames: list[int] = []  # one per screens() call, in order
         self.calls: list[tuple[Any, ...]] = []
         self.call_end: list[int] = []  # the frame each call in ``calls`` ends at (B1: a job that stopped earlier cannot have run it)
@@ -197,8 +210,9 @@ class ReplayHarness:
 
     def __init__(self, calls: Sequence[tuple[Any, ...]], shot_frames: Sequence[int], shots: Mapping[int, Mapping[str, bytes]],
                  reads: Sequence[tuple[int, bytes | None]], *, call_end: Sequence[int] = (), reached: int | None = None, stop: str = "",
-                 audio: AudioClip | None = None, audio_error: str = "", initial: int = 0) -> None:
+                 audio: AudioClip | None = None, audio_error: str = "", initial: int = 0, start_info: Mapping[str, Any] | None = None) -> None:
         self._audio, self._audio_error, self._initial = audio, audio_error, initial
+        self.start_info = None if start_info is None else dict(start_info)  # EMU-STATES: how the job began (the launch step and results say so)
         self._calls, self._shot_frames, self._shots, self._reads = list(calls), list(shot_frames), shots, list(reads)
         self._call_end, self._reached, self._stop = list(call_end), reached, stop  # ``reached`` None: the job ran every frame
         self.at = 0
@@ -326,6 +340,8 @@ def parse_job(stdout: str, rc: int, reads: Sequence[tuple[int, int]], host: str)
         raise EmulatorUnavailable(f"the job's result is not an object (rc {rc})")
     if doc.get("busy"):
         raise EmulatorUnavailable(f"the emulator host is busy: {_scrub(doc['busy'])}")
+    if rc == EXIT_STATE_REFUSED and doc.get("state_refused"):  # S1: keyed on the exit code and the key, never on error text; only this starts a walk
+        raise StateRefused(f"the saved state was refused: {_scrub(doc['state_refused'], 200)}")
     if rc != 0 or doc.get("stopped_by") == "error" or doc.get("error"):
         raise EmulatorUnavailable(f"the emulator job failed (rc {rc}): {_scrub(doc.get('error') or doc.get('stopped_by') or 'no reason')}")
     try:
@@ -396,6 +412,10 @@ class BatchHarness:
     run_wrapper: WrapperRun = subprocess_wrapper
     min_frames: int = 0  # the floor of the timeline (the seeded script's own frames, S5 a)
     ran_host: str = ""  # the ``host`` the last job reported (put in the reply, S1 c)
+    state: PickedState | None = None  # EMU-STATES: boot from this saved state (its parts are copied under ``state.folder``)
+    lead_frames: int = 0  # EMU-STATES lead-in: a walk first replays the named state's own recipe (frames, then its input rows)
+    lead_inputs: tuple[tuple[Any, ...], ...] = ()
+    start_info: dict[str, Any] | None = None  # how this job begins, for the reply and results.json (None: the recipe named no start state)
 
     @property
     def deadline_s(self) -> int:
@@ -405,9 +425,20 @@ class BatchHarness:
         """The ``lazpy-py --pyjob`` spec: our script and its inputs as content-addressed files (``cas``: name under ``{I}`` to a local
         file), the script's argv with ``{I}`` placeholders, and the folder the script's stdout comes back into."""
         cas = {"emu_batch_boot.py": str(self.boot), "app.3dsx": str(self.app), "timeline.json": str(self.workdir / "timeline.json")}
-        cas.update({f"wd/sys/Azahar/sdmc/{name}": str(path) for name, path in seed_paths.items()})
         argv = ["{I}/emu_batch_boot.py", "--app", "{I}/app.3dsx", "--workdir", "{I}/wd", "--options", "{I}/timeline.json",
                 "--wall", repr(self.wall_s), "--cap", str(timeline.frames), "--boot-timeout", repr(self.boot_timeout_s)]
+        if self.state is None:
+            cas.update({f"wd/sys/Azahar/sdmc/{name}": str(path) for name, path in seed_paths.items()})
+        else:  # F4: a state boot clears the SD folder, so the seed goes in after the load (--sd-seed) and the state's parts go up beside it
+            if self.state.folder is None:
+                raise EmulatorUnavailable("the picked state has no copy of its parts")
+            cas.update({f"st/{rel}": str(self.state.folder / rel) for rel in self.state.files})
+            cas.update({f"seed/{name}": str(path) for name, path in seed_paths.items()})
+            argv += ["--state", "{I}/st/state"]
+            if seed_paths:
+                argv += ["--sd-seed", "{I}/seed"]
+            for rel in self.state.folders:  # S10: a cas input is a file, so the snapshot's empty folders are made by the job
+                argv += ["--mkdir", rel]
         for address, length in timeline.reads:
             argv += ["--read", f"{address:#x}:{length}"]
         return {"id": self.workdir.name, "owner": OWNER, "cas": cas, "argv": argv, "cwd": "{W}", "env": {}, "pull": ["audio.wav"] if timeline.audio else [], "copies": 1,
@@ -438,8 +469,15 @@ class BatchHarness:
                     job = dataclasses.replace(job, audio_error=str(exc))
         finally:
             shutil.rmtree(self.workdir, ignore_errors=True)
+            self._drop_state_copy()
         self.ran_host = job.host
         return job
+
+    def _drop_state_copy(self) -> None:
+        """The picked state's copy lives beside the job folder (a retry walk gets a fresh harness, and ``run_job`` deletes its own folder),
+        so it goes with the job and nowhere else."""
+        if self.state is not None and self.state.folder is not None:
+            shutil.rmtree(self.state.folder, ignore_errors=True)
 
     def _refuse(self, *_a: Any) -> Any:
         raise HarnessError("a BatchHarness runs through run_emulator_batch, not step by step")
@@ -447,11 +485,12 @@ class BatchHarness:
     advance = hold = touch = screens = read_memory = _refuse
 
     def close(self) -> None:
-        """Nothing is open: the job ended when the wrapper returned."""
+        """Nothing is open: the job ended when the wrapper returned. A state copy never used is removed here."""
+        self._drop_state_copy()
 
 
 # ---------------------------------------------------------------------------------------------------- the factory
-def _find_wrapper(environ: Mapping[str, str]) -> Path | None:
+def find_wrapper(environ: Mapping[str, str]) -> Path | None:
     named = environ.get("LAZPY_PY")
     if named:
         return Path(named)
@@ -459,6 +498,17 @@ def _find_wrapper(environ: Mapping[str, str]) -> Path | None:
         if (parent / "tools" / "pc" / "lazpy-py").is_file():
             return parent / "tools" / "pc" / "lazpy-py"
     return None
+
+
+def lead_of(row: StateRow, root: Path | None, sha: str) -> tuple[int, tuple[tuple[Any, ...], ...]]:
+    """The lead-in of a walk to ``row``'s moment: ``(frames, input rows)``. The frames are ``frame_at_save`` (N + k) from the state's own
+    ``row.json`` for this build when there is one and it was made from this very row (its ``recipe_sha``), else the recipe's ``frames`` (N alone)."""
+    saved = read_row(root / row.set / f"{row.name}-{sha[:12]}") if root is not None and sha else None
+    if saved is not None and saved.get("recipe_sha") != recipe_sha(row):  # S-1: an older row's frame_at_save does not fit this row
+        saved = None
+    at_save = saved.get("frame_at_save") if isinstance(saved, dict) else None
+    frames = at_save if isinstance(at_save, int) and not isinstance(at_save, bool) and at_save >= row.frames else row.frames
+    return frames, tuple(row.inputs)
 
 
 SeedSource = Mapping[str, bytes] | Callable[[str, Mapping[str, str]], Mapping[str, bytes]] | None
@@ -473,10 +523,19 @@ def batch_factory(
     wrapper: Path | None = None,
     run_wrapper: WrapperRun = subprocess_wrapper,
     wall_s: float = DEFAULT_WALL_S,
+    start: Callable[[str, Mapping[str, str]], str | None] | None = None,
+    pinned: Callable[[], HasSha | None] | None = None,
+    states: Callable[[], Path | None] | None = None,
+    rows: Sequence[StateRow] | None = None,
 ) -> HarnessFactory:
     """The ``harness_factory`` of ``build_emu_tools``. ``app(recipe)`` names the test app's build for the emulator (None = none),
     ``workdir()`` the folder jobs get their own sub-folders in. ``seed_files`` is a map (or a function of recipe and args) of files put
-    into the job's SD seed before the boot (F2 fills it). Raises ``EmulatorUnavailable``, never a library error."""
+    into the job's SD seed before the boot (F2 fills it). Raises ``EmulatorUnavailable``, never a library error.
+
+    EMU-STATES: ``start(recipe, args)`` is the recipe's ``emu_start`` header (None: no start state), ``pinned()`` the pinned emulator build
+    (its ``sha``), ``states()`` the states folder (None: none found), ``rows`` the ``states.toml`` rows (None: the shipped file). Without
+    ``start`` nothing here changes. The ``emu_start`` argument is ``walk`` or nothing; anything else is ``EmulatorUnavailable`` with
+    ``bad_argument``."""
     import os  # noqa: PLC0415
 
     env_in = os.environ if environ is None else environ
@@ -493,23 +552,52 @@ def batch_factory(
         except (ValueError, OSError) as exc:  # N8: a bad, oversize or unreadable script is a refusal here, not a late failure in kit.log
             reason = Reason.BAD_ARGUMENT if isinstance(exc, emu_seed.UnresolvedRecipe) else Reason.EMULATOR_UNAVAILABLE
             raise EmulatorUnavailable(f"the script for the emulator's SD seed is not usable: {_scrub(exc, 100)}", reason) from exc
-        folder = Path(workdir()) / f"job-{time.time_ns()}"
+        stamp = time.time_ns()
+        folder = Path(workdir()) / f"job-{stamp}"
+        chosen = None
+        built = pinned() if pinned is not None else None
+        root = states() if states is not None else None
+        if start is not None:  # EMU-STATES: a named start state, or the walk to its moment
+            try:
+                chosen = pick(start(recipe, args), str(args.get("emu_start", "")).strip() or None, built, emu_seed.SEED_FLAG_PATH in seed, host, root,
+                              dest=Path(workdir()) / f"st-{stamp}", rows=rows)
+            except StatesError as exc:
+                raise EmulatorUnavailable(str(exc), Reason.BAD_ARGUMENT) from exc
+        lead_frames, lead_inputs, info = 0, (), None
+        if chosen is not None and chosen.row is not None:
+            if chosen.from_state:
+                got = chosen.state
+                assert got is not None  # noqa: S101 - from_state carries its state
+                info = {"from": "state", "name": f"{got.set}/{got.name}", "app_sha12": got.app_sha12, "state_sha12": got.state_sha12, "made": got.made,
+                        "frame_at_save": got.frame_at_save}
+            else:  # a walk to the state's own moment: its recipe first, and its seed flag in the SD
+                lead_frames, lead_inputs = lead_of(chosen.row, root, built.sha if built is not None else "")
+                info = {"from": "walk", "why": chosen.why, "lead_frames": lead_frames}
+                if chosen.row.seed_flag and emu_seed.SEED_FLAG_PATH not in seed:
+                    seed = {**seed, emu_seed.SEED_FLAG_PATH: b"1\n"}
         if host == HOST_MAC:  # EMU_HOST=mac, by hand: libazahar-py in this process, step by step
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             seed_dir = folder / "seed"
             write_seed(seed_dir, seed)
-            return LazpyHarness(Path(build), folder, sd_seed=seed_dir if seed else None,
+            return LazpyHarness(Path(build), folder, sd_seed=seed_dir if seed else None, **({"lead_frames": lead_frames, "lead_inputs": lead_inputs, "start_info": info} if info is not None else {}),
                                 **({"audio": True} if str(args.get("audio", "")).strip() == "1" else {}))
-        wrap = wrapper or _find_wrapper(env_in)
-        if wrap is None or not Path(wrap).is_file():
-            raise EmulatorUnavailable("the toolkit's lazpy-py wrapper was not found")
-        clean = clean_seed(seed)
+        picked = chosen.state if chosen is not None and chosen.from_state else None
         try:
-            floor = emu_seed.run_frames(clean, PLANT_HOLD_FRAMES + SETTLE_FRAMES if plant else 0)
-        except ValueError as exc:
-            raise EmulatorUnavailable(f"the seeded script is not usable: {_scrub(exc, 100)}") from exc
+            wrap = wrapper or find_wrapper(env_in)
+            if wrap is None or not Path(wrap).is_file():
+                raise EmulatorUnavailable("the toolkit's lazpy-py wrapper was not found")
+            clean = clean_seed(seed)
+            try:
+                floor = lead_frames + emu_seed.run_frames(clean, PLANT_HOLD_FRAMES + SETTLE_FRAMES if plant else 0)
+            except ValueError as exc:
+                raise EmulatorUnavailable(f"the seeded script is not usable: {_scrub(exc, 100)}") from exc
+        except EmulatorUnavailable:
+            if picked is not None and picked.folder is not None:  # the copy pick made is nobody's now
+                shutil.rmtree(picked.folder, ignore_errors=True)
+            raise
         return BatchHarness(Path(build), folder, Path(wrap), plant, clean, {k: v for k, v in env_in.items() if isinstance(v, str)},
-                            wall_s=wall_s, run_wrapper=run_wrapper, min_frames=floor)
+                            wall_s=wall_s, run_wrapper=run_wrapper, min_frames=floor, state=picked, lead_frames=lead_frames,
+                            lead_inputs=tuple(tuple(r) for r in lead_inputs), start_info=info)
 
     return factory
 
@@ -526,42 +614,76 @@ async def run_emulator_batch(
     before_close: Callable[[Harness | None], None] | None = None,
     prefetch: Sequence[tuple[int, int]] = (),
     audio: bool = False,
+    time_left: Callable[[], float] | None = None,
+    retry: Callable[[str], Harness] | None = None,
 ) -> EmuRun:
     """``run_emulator``'s two-pass twin for a ``BatchHarness`` (see the module doc). ``prefetch`` lists guest ranges the job reads at
     the end besides those pass 1 asked for (the ring and counters: their size depends on a value read first). ``before_close`` is
     called in BOTH passes (the first only finds what to read), so it must be safe to call twice. ``audio`` asks the job to keep the run's
-    audio out: the replay harness hands it back through ``audio_clip()``."""
-    state: dict[str, Any] = {"config": None, "rec": None}
+    audio out: the replay harness hands it back through ``audio_clip()``.
 
-    def record_open() -> Harness:
-        if state["rec"] is not None:
-            raise EmulatorUnavailable("a second launch is not supported by the batch runner")
-        config = open_harness()
-        if not isinstance(config, BatchHarness):
-            raise EmulatorUnavailable("the batch runner was given a harness that is not a BatchHarness")
-        state["config"], state["rec"] = config, RecordingHarness(plant=config.plant, audio=audio)
-        return state["rec"]
+    EMU-STATES (S1, S2): a job that ends ``StateRefused`` (exit 4) is run ONCE more as a walk when ``retry`` is given: ``retry(text)``
+    returns a fresh ``BatchHarness`` that walks (``run_job`` deletes its own folder, so the first one cannot be reused), the plan is
+    recorded again for its lead-in, and its ``start_info`` gains ``state_failed``. That happens only when ``time_left()`` covers a whole job
+    (``deadline_s + STAGE_SLACK_S``); otherwise the launch step is REFUSED naming the state failure and "no time left for a walk"."""
 
-    scratch = Path(tempfile.mkdtemp(prefix="emu-pass1-"))
-    try:
-        await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    config: BatchHarness | None = state["config"]
-    rec: RecordingHarness | None = state["rec"]
+    async def record(opener: Callable[[], Harness]) -> tuple[BatchHarness | None, RecordingHarness | None]:
+        seen: dict[str, Any] = {"config": None, "rec": None}
+
+        def record_open() -> Harness:
+            if seen["rec"] is not None:
+                raise EmulatorUnavailable("a second launch is not supported by the batch runner")
+            config = opener()
+            if not isinstance(config, BatchHarness):
+                raise EmulatorUnavailable("the batch runner was given a harness that is not a BatchHarness")
+            seen["config"] = config
+            seen["rec"] = RecordingHarness(plant=config.plant, audio=audio, lead_frames=config.lead_frames, lead_inputs=config.lead_inputs)
+            return seen["rec"]
+
+        scratch = Path(tempfile.mkdtemp(prefix="emu-pass1-"))
+        try:
+            await run_emulator(plan, scratch / "run", record_open, run_id=f"{run_id}-rec", build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        return seen["config"], seen["rec"]
+
+    config, rec = await record(open_harness)
+    first = config
     replay: ReplayHarness | None = None
     why = ""
+    unproven_start: dict[str, Any] | None = None  # S11: how the job began, kept for the reply when no run was proven (the launch step never ran)
     if config is not None and rec is not None:
         try:
+            try:
+                job = await anyio.to_thread.run_sync(config.run_job, rec.timeline(prefetch, config.min_frames))
+            except StateRefused as refused:
+                text = str(refused)
+                left = time_left() if time_left is not None else None
+                if retry is None:
+                    raise
+                if left is not None and left < config.deadline_s + STAGE_SLACK_S:
+                    raise EmulatorUnavailable(f"{text}; no time left for a walk") from refused
+                config.close()
+                walker = await anyio.to_thread.run_sync(retry, text)  # a fresh harness: this one's folder is gone with its job
+                config, rec = await record(lambda: walker)
+                if config is None or rec is None:
+                    raise EmulatorUnavailable(f"{text}; the walk could not start") from refused
+                config.start_info = {**(config.start_info or {"from": "walk", "lead_frames": config.lead_frames}), "why": f"state refused: {text}", "state_failed": text}
+                job = await anyio.to_thread.run_sync(config.run_job, rec.timeline(prefetch, config.min_frames))
             timeline = rec.timeline(prefetch, config.min_frames)
-            job = await anyio.to_thread.run_sync(config.run_job, timeline)
             whole = job.stopped_by == "frames" and job.frames == timeline.frames  # B1: the library's own finish value, and every frame
             replay = ReplayHarness(rec.calls, rec.shot_frames, job.shots, job.reads, call_end=rec.call_end,
-                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio, audio_error=job.audio_error or timeline.audio_off, initial=rec.initial)
+                                   reached=None if whole else min(job.frames, timeline.frames), stop=job.stopped_by, audio=job.audio, audio_error=job.audio_error or timeline.audio_off, initial=rec.initial,
+                                   start_info=config.start_info)
         except (EmulatorUnavailable, HarnessError) as exc:
             why = str(exc)
+            if config.start_info:  # launch REFUSED, run UNPROVEN, tool OK (the review's ruling): the reply still says what the start was
+                unproven_start = {**config.start_info, **({"state_failed": why} if config.start_info.get("from") == "state" else {})}
         except OSError as exc:
             why = f"the job could not be set up: {type(exc).__name__}"
+        finally:
+            for left_over in {id(c): c for c in (first, config) if c is not None}.values():
+                left_over.close()  # a state copy no job used is nobody's
     elif config is None:
         why = "the app was never launched"
 
@@ -571,12 +693,16 @@ async def run_emulator_batch(
         return replay
 
     done = await run_emulator(plan, folder, replay_open, run_id=run_id, build_id=build_id, max_run_s=max_run_s, before_close=before_close, audio=audio)
+    if config is not None:
+        done = dataclasses.replace(done, host=config.ran_host)
+    if done.start is None and unproven_start is not None:
+        done = dataclasses.replace(done, start=unproven_start)
     if replay is not None and replay.leftover:
         return dataclasses.replace(done, verdict="FAIL", reason=f"internal: the replay made {replay.leftover} fewer call(s) than the recording")
     return done
 
 
 __all__ = [
-    "BOOT_SCRIPT", "BatchHarness", "JobResult", "PLANT_CHORD", "PLANT_HOLD_FRAMES", "RecordingHarness", "ReplayHarness", "Timeline",
-    "batch_factory", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
+    "BOOT_SCRIPT", "BatchHarness", "JobResult", "PLANT_CHORD", "PLANT_HOLD_FRAMES", "RecordingHarness", "ReplayHarness", "StateRefused", "Timeline",
+    "batch_factory", "find_wrapper", "lead_of", "clean_seed", "parse_job", "run_emulator_batch", "subprocess_wrapper", "write_seed",
 ]

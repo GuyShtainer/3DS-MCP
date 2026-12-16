@@ -628,3 +628,42 @@ async def test_another_session_or_folder_rec_is_refused_even_with_an_asked_line(
         with pytest.raises(Refused):
             await sd.delete_probe_own(REC, cap_s=5.0, **{**DEL, **kwargs})
     assert stub.unlinked == []
+
+
+# ---- SDL-N9: the ask-log entry as the ownership proof of a rec- from an older server session -----------------------------------
+async def test_an_open_ask_log_entry_is_the_proof_for_a_rec_this_run_never_asked_for(env):  # [F]
+    sd, stub, rig = env
+    stub.files[REC] = b"R" * 100
+    sd.records.asks.asked(REC, "older-run")  # a line of an older server session: this run's transcript has none
+    ask, _why = sd.records.ask_open(REC)
+    assert ask is not None and sd.records.probe_entry(REC) is None
+    with pytest.raises(Refused):  # without the proof the fence still refuses
+        await sd.delete_probe_own(REC, cap_s=5.0, **DEL)
+    assert stub.unlinked == []
+    assert await sd.delete_probe_own(REC, cap_s=5.0, ask=ask, **DEL) is True
+    assert stub.unlinked == [REC]
+    assert sd.records.ask_open(REC)[0] is None  # the removed line closed the entry
+    with pytest.raises(Refused):  # a closed entry proves nothing, even held in the caller's hand
+        await sd.delete_probe_own(REC, cap_s=5.0, ask=ask, **DEL)
+
+
+async def test_the_proof_is_only_for_its_own_rec_name(env):  # [F]
+    sd, stub, _rig = env
+    other = f"{FOLDER}/rec-a1b2c3d4-00000002.bin"
+    stub.files[other] = b"R" * 100
+    sd.records.asks.asked(REC, "older-run")
+    ask, _why = sd.records.ask_open(REC)
+    sent = len(stub.log)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(other, cap_s=5.0, ask=ask, **DEL)
+    assert len(stub.log) == sent and stub.unlinked == []
+
+
+async def test_an_ask_proof_never_opens_a_scr(env):  # [F]
+    sd, stub, _rig = env
+    stub.files[SCR] = SCR_BYTES
+    sd.records.asks.asked(REC, "older-run")
+    ask, _why = sd.records.ask_open(REC)
+    with pytest.raises(Refused):
+        await sd.delete_probe_own(SCR, cap_s=5.0, ask=ask, **DEL)
+    assert stub.unlinked == []

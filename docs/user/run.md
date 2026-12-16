@@ -1,0 +1,66 @@
+# Running recipes in CI: `3ds-mcp run`
+
+`3ds-mcp run` runs your recipes without Claude and ends with an exit code and, if you ask, a JUnit XML file and a
+Markdown file. A CI job can read both. It has three modes; you name exactly one.
+
+```
+3ds-mcp run testapp/look testapp/smoke --emulator --junit out.xml --md out.md
+3ds-mcp run 20261215-look 20261215-fail --report --junit out.xml
+3ds-mcp run 'testapp/*' --list
+```
+
+Put the recipe names first, then the options. A recipe is `<app>/<name>`, or a glob such as `testapp/*`. Only recipes
+that load cleanly match; an empty glob, a wrong name or a name found in two places stops with exit 2 before anything runs.
+
+## The three modes
+
+| Mode | What it does | Needs |
+|---|---|---|
+| `--emulator` | Runs each recipe on the headless emulator, one after another. | An accepted manifest for the app, and the emulator build (`MCP_EMU_BUILD`). No console, no guard, no machine lock. |
+| `--report RUN...` | Reads run folders that are already finished (made by the `n3ds_recipe_*` tools) and writes the reports. | Nothing: no guard, no socket, no console. Works inside Claude Code too. |
+| `--hardware` | Would run on the console. **Not built in this version**: it parses, prints "hardware mode is not built in this version" and exits 2. | - |
+
+The emulator mode never proves timing: the reports say "Not judged: timing". A step the emulator cannot do is skipped and
+the recipe is UNPROVEN, never PASS. Whether a recipe really passes on the console is a console run's answer, not the emulator's.
+
+`--list` prints the chosen recipes with their public names and each plan's lease need ("planned against: full catalog
+(estimate)"). It runs nothing, writes nothing and needs no mode.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Every recipe PASS (UNPROVEN counts as PASS only with `--allow-unproven`). |
+| 1 | At least one FAIL, or a difference with `--fail-on-diff`. |
+| 2 | Usage, or refused before any recipe ran: a bad name, a glob that matches an ambiguous recipe, a recipe that cannot be planned, a bad `--baseline`, hardware mode, or `--report` given an emulator run folder ("run <name> is an emulator run; report mode takes console runs only"). |
+| 3 | UNKNOWN: a latch was set, or any step of a run ended UNKNOWN (report mode reads each step's row, not only the run's verdict; on the emulator nothing latches but the batch stops all the same). `--allow-unproven` never passes it. A person clears a latch in the guard; nothing here does. |
+| 4 | Not run, for infrastructure: no emulator build, the emulator is busy or gone, a report file, the batch index or the runs folder could not be written, SIGINT or SIGTERM. |
+| 5 | Only UNPROVEN besides PASS, without `--allow-unproven`. |
+| 6 | The runner itself failed (a bug). The cleanup ran; a scrubbed traceback is on stderr. |
+
+When several apply the order is 3, 6, 1, 4, 5, 0.
+
+## Options
+
+- `--input KEY=VALUE` (repeatable) goes to every recipe. The emulator switches `audio`, `plant` and `emu_start` are refused.
+- `--stop-on-fail` stops after the first FAIL. The default runs every recipe. An UNKNOWN step always stops the batch: the recipes after it are listed as not run (cause `stopped`).
+- `--junit FILE`, `--md FILE`: the reports. A file is written whole or not at all.
+- `--baseline BATCH|last` compares each recipe with the same recipe (same name and same file hash) in an earlier batch of the
+  same kind, and prints the counts. `last` is the newest earlier batch. An emulator batch is never compared with a console
+  batch. The same recipe run twice in one batch is compared occurrence by occurrence; pairs that cannot be compared are counted as "incomparable". `--fail-on-diff` turns a difference into exit 1. A comparison never changes a verdict.
+
+## What is kept and what is printed
+
+Every recipe keeps its normal run folder, and each batch gets one private index under the runs folder (`_batches`), with the
+run folder names. The index is never printed. The reports and everything on the screen show only public names: a recipe from
+the repo as `<app>/<name>`, any other as `local/<8 hex>`, with its verdict, a reason code (always one fixed code) and a step number, and no free
+text from a recipe that is not from the repo. A repo recipe may also carry a scrubbed `detail` text (a JUnit property). Names
+are replaced as whole words only, so a local recipe called `look` does not change `testapp/look`. Paths, addresses and ids are replaced before anything is printed.
+
+## Safety notes
+
+- **Never bind a `3ds-mcp run` you did not start.** The guard window can show a bind request from a `3ds-mcp run` client.
+  If you did not start one, do not grant it: a grant gives that client the console for the whole lease.
+- **No `/mcp` during a runner batch.** A server that starts while a batch holds the console can take the link away from it, and
+  the batch then ends UNKNOWN. Wait for the batch to finish before you restart or reconnect the MCP server.
+- In CI, only `--emulator` and `--report` apply. Neither needs a person at the keyboard.

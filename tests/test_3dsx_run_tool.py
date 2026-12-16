@@ -61,8 +61,16 @@ def untouched(fake: FakeNetloader) -> bool:
 async def test_hbldr_is_not_built_and_opens_no_socket(tmp_path):
     fake = FakeNetloader()
     spec, session, binary, _ = rig(tmp_path, port=fake.port)
-    result = await spec.fn(session, str(binary))
+    result = await spec.fn(session, str(binary), route="hbldr")
     assert result.cls is ResultClass.REFUSED and result.reason is Reason.NOT_BUILT and untouched(fake)
+
+
+async def test_a_call_without_route_takes_the_3dslink_path(tmp_path):
+    fake = FakeNetloader()
+    spec, session, binary, _ = rig(tmp_path, port=fake.port)
+    result = await spec.fn(session, str(binary), ["x"])
+    fake.thread.join(5)
+    assert result.cls is ResultClass.OK and fake.file == b"3dsx-bytes" and fake.args[-1] == "x"
 
 
 async def test_a_file_outside_any_manifest_repo_is_untracked(tmp_path):

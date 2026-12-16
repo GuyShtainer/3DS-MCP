@@ -1,5 +1,5 @@
 """The ``3ds-mcp`` command: ``guard | neutral | stop | serve | stress [--folder F] [--steps N] | setup --host <ip> [--tools core|default|all] | setup --tools <group> |
-setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
+setup --claude-code | pair <ip> [code] [--replace] | unknowns [--clear] | doctor | init <project> [--dry-run] | calibrate [--results P] [--dry-run] | accept-calibration | hook pretooluse``.
 
 ``--host`` before the subcommand overrides ``console.toml`` on any command, but only while at most one console is configured.
 ``--console <id>`` (MULTI-CONSOLE 2.1) picks one console's files on ``neutral``, ``stop``, ``unknowns``, ``pair``, ``grants`` and
@@ -16,6 +16,7 @@ import socket
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import NoReturn
 
 from threeds_mcp import __version__, consoles, guardclient
 from threeds_mcp.config import (
@@ -95,7 +96,12 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="the 8-character code on the console's screen (asked for on the terminal if left out)")
     pair.add_argument("--replace", action="store_true", help="replace the link key this Mac already holds")
     pair.add_argument("--console", metavar="ID", help="store the key and address under this console id (default n1)")
+    sub.add_parser("doctor", help="one read-only line per setup check: ok, the fix line, or not checked (never arms, launches or writes; takes no machine lock); exit 1 only when a check names a fix, so exit 0 does not mean ready: \"not checked\" lines are never checked")
     _add_rosalina(sub)
+    _add_init(sub)
+    from threeds_mcp.runcli.main import add_run  # light: the heavy modules load only when a mode runs
+
+    add_run(sub)
     grants = sub.add_parser("grants", help="the SD folders the AI may write to: `grants list`, `grants revoke <folder>|--all`")
     grants.add_argument("--console", metavar="ID", help=CONSOLE_HELP)
     gsub = grants.add_subparsers(dest="grants_cmd", required=True)
@@ -104,6 +110,45 @@ def _build_parser() -> argparse.ArgumentParser:
     revoke.add_argument("folder", nargs="?", help="the folder, for example /data/mine")
     revoke.add_argument("--all", action="store_true", dest="all_folders", help="every granted folder")
     return parser
+
+
+def _init_usage_error(message: str) -> NoReturn:
+    """argparse's error for `init`: one `init: usage:` line on stderr, exit 2 (plan 5)."""
+    print(f"init: usage: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _add_init(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    """The `init <project>` sub-command: write a manifest and a starter recipe from a project's built files (B1)."""
+    init = sub.add_parser("init", help="write a manifest and a starter recipe for a built project into the state folder "
+                                       "(never overwrites; no console needed)")
+    init.add_argument("project", type=Path, help="the project folder (holds the Makefile and the built .cia or .3dsx)")
+    init.add_argument("--name", help="manifest name (default: the folder name, lower-cased)")
+    init.add_argument("--kind", choices=["cia", "3dsx", "two-core", "plugin-target"], help="default: read from the build")
+    init.add_argument("--cia", type=Path, metavar="F", help="the built .cia (default: <TARGET>.cia)")
+    init.add_argument("--3dsx", type=Path, dest="threedsx", metavar="F", help="the built .3dsx (default: <TARGET>.3dsx)")
+    init.add_argument("--elf", type=Path, metavar="F", help="the built ELF (default: the build record's, else <TARGET>.elf)")
+    init.add_argument("--rsf", type=Path, metavar="F", help="the RSF (default: the Makefile's RSF, else app.rsf)")
+    init.add_argument("--makefile", type=Path, metavar="F", help="the Makefile (default: <project>/Makefile)")
+    init.add_argument("--target-cia", type=Path, metavar="F", help="plugin target: the .cia of the game or app the plugin runs in")
+    init.add_argument("--title-id", metavar="HEX16", help="the 16-digit title id (needed for a .3dsx)")
+    init.add_argument("--process-name", metavar="NAME", help="the process name the console lists")
+    init.add_argument("--boot-log", metavar="SDPATH", help="an SD path the app writes its build id to at boot")
+    init.add_argument("--kill-safe", action="store_true", help="write kill_safe = true (only if a kill loses nothing)")
+    init.add_argument("--state-dir", type=Path, metavar="DIR", help="where to write (default: the server's state folder)")
+    init.add_argument("--dry-run", action="store_true", dest="dry_run", help="print both files and the check; write nothing")
+    init.error = _init_usage_error  # type: ignore[method-assign]  # plan 5: the first stderr line starts `init: usage:`
+
+
+def _init(args: argparse.Namespace) -> int:
+    """Run `init <project>`: no console and no host, so it runs before `resolve_host`."""
+    from threeds_mcp.initcmd.model import InitOptions
+    from threeds_mcp.initcmd.run import run_init  # late: only this command needs the init package
+
+    opts = InitOptions(args.project, args.name, args.kind, args.cia, args.threedsx, args.elf, args.rsf, args.makefile,
+                       args.target_cia, args.title_id, args.process_name, args.boot_log, args.kill_safe, args.state_dir,
+                       args.dry_run)
+    return run_init(opts, sys.stdout, sys.stderr)
 
 
 def _add_rosalina(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -219,7 +264,13 @@ def _try(call: "Callable[[str], str | None]", console_id: str) -> tuple[str | No
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point; returns the process exit code."""
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:  # argparse reports leftovers from the root parser, so `init.error` never sees them
+        message = f"unrecognized arguments: {' '.join(extra)}"
+        if args.command == "init":
+            _init_usage_error(message)
+        parser.error(message)
     if args.command == "hook":
         from threeds_mcp.fence.hook import main as hook_main  # late: keeps the hook fast
 
@@ -230,6 +281,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _pair(args)
     if args.command == "grants":
         return _grants(args)
+    if args.command == "doctor":
+        return _doctor(args)
+    if args.command == "init":
+        return _init(args)
+    if args.command == "run":  # before resolve_host: the emulator and report modes need no console and no config
+        from threeds_mcp.runcli.main import run_main
+
+        return run_main(args)
     if args.command == "setup" and args.claude_code:
         from threeds_mcp.fence.setup import run_setup
 
@@ -414,6 +473,16 @@ def _pair(args: argparse.Namespace) -> int:
         host, code, sys.stdout, sys.stderr, replace=args.replace, read_key=lambda: read_rosalina_key(console_id),
         store_key=lambda key: store_rosalina_key(key, console_id), save_host=save_host, replace_key=replace_key,
     )
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    """`doctor`: read the setup once, print one line per check; exit 1 when any check names a fix."""
+    from threeds_mcp import doctor
+
+    results = doctor.run_checks(doctor.gather(args.host))
+    for result in results:
+        print(result.line())
+    return doctor.exit_code(results)
 
 
 def _grants(args: argparse.Namespace) -> int:

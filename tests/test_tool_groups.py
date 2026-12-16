@@ -55,7 +55,8 @@ from threeds_mcp.server.groups import (
     select_tools,
 )
 from threeds_mcp.server.registry import Registry
-from threeds_mcp.server.results import ResultClass
+from threeds_mcp.server.fixlines import FIX_LINES
+from threeds_mcp.server.results import Reason, ResultClass
 from threeds_mcp.server.spec import Kind, ToolSpec
 from threeds_mcp.server.tools import build_small_tools
 from threeds_mcp.server.wiring import build_wiring
@@ -80,6 +81,7 @@ ALL_ADDS = {"n3ds_camera_frame", "n3ds_peek", "n3ds_probe_status", "n3ds_probe_c
             "n3ds_break", "n3ds_watchpoint", "n3ds_continue", "n3ds_step_over_break",
             "n3ds_probe_override", "n3ds_probe_override_clear", "n3ds_probe_script", "n3ds_probe_record", "n3ds_probe_record_get",
             "n3ds_wait_for_global", "n3ds_reset_to",
+            "n3ds_kit_status", "n3ds_kit_save", "n3ds_kit_locale", "n3ds_plugin_run", "n3ds_mod_run",
             "n3ds_stereo_depth", "n3ds_probe_ring",
             "n3ds_record_video", "n3ds_emu_vs_hw", "n3ds_soak_summary", "n3ds_group"}  # fmt: skip
 PHASE_2_NOT_BUILT = {"n3ds_install_cia", "n3ds_close", "n3ds_return_to", "n3ds_nsa_cleanup"}
@@ -255,7 +257,7 @@ def test_a_non_string_tools_key_stays_bad_after_a_setup_rewrite(capsys):
 # ------------------------------------------------------------------------------------------------ the table
 def test_every_built_tool_has_a_group_and_nothing_else_is_listed():
     built = set(wired(selection_for("all"))._specs)  # noqa: SLF001
-    assert len(built) == 104 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
+    assert len(built) == 109 and built == CORE_TOOLS | DEFAULT_ADDS | ALL_ADDS
     assert not built - set(TOOL_GROUP), sorted(built - set(TOOL_GROUP))
     assert set(TOOL_GROUP) - built == PHASE_2_NOT_BUILT  # the entries for the tools Phase 2 will add
     check_complete(list(built))  # raises on a gap
@@ -270,7 +272,7 @@ def test_the_groups_nest_and_have_the_planned_sizes():
         names = shown_by(registry)
         assert previous < names
         sizes[value], previous = len(names), names
-    assert sizes == {"core": 20, "default": 58, "all": 104}
+    assert sizes == {"core": 20, "default": 58, "all": 109}
     registry._selection = selection_for("core")  # noqa: SLF001
     assert shown_by(registry) == CORE_TOOLS
     registry._selection = selection_for("default")  # noqa: SLF001
@@ -333,7 +335,8 @@ async def test_assemble_gives_the_gate_a_group_hint(monkeypatch):
     assert hidden.cls is ResultClass.REFUSED and hidden.reason is not None and hidden.reason.value == "not_registered"
     assert hidden.text.startswith("n3ds_swipe: ") and "tools" in hidden.text and "restart" in hidden.text
     ghost = await gate.run(ToolSpec("n3ds_ghost", n3ds_t_press, Kind.CONSOLE, "g"), {}, body, "toolu_ghost")
-    assert ghost.text == "n3ds_ghost"  # not hidden by the group: no hint
+    line = FIX_LINES[Reason.NOT_REGISTERED][0]  # K16: the reason's fix line ends the text
+    assert ghost.text == f"n3ds_ghost {line}"  # not hidden by the group: no hint
     assert rig.guard.plays == [] and rig.fence.consumed == []
 
 
@@ -575,5 +578,5 @@ async def test_tools_list_size_per_group_is_recorded(capsys):
         sizes[value] = (len(tools), len(payload.encode()))
     with capsys.disabled():
         print("\ntools/list size per group (tools, bytes): " + ", ".join(f"{k}={v}" for k, v in sizes.items()), file=sys.stderr)
-    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 104
+    assert sizes["core"][0] < sizes["default"][0] < sizes["all"][0] == 109
     assert sizes["core"][1] < sizes["default"][1] < sizes["all"][1]

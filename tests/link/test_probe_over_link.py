@@ -3,6 +3,8 @@ The same cases run on both routes: the link (LinkProbeFiles) and the vFile stand
 
 from __future__ import annotations
 
+import tempfile
+
 import pytest
 
 from tests.fakes.run import FakeRun
@@ -12,6 +14,7 @@ from threeds_mcp.appprobe.transport_link import LinkProbeFiles
 from threeds_mcp.files.records import OwnRecords, run_record_reader
 from threeds_mcp.files.service import PUT_NEW_SCRIPT_MAX_BYTES, FilesFailed, ProbeNameTaken
 from threeds_mcp.link import client as link
+from threeds_mcp.link.detect import Detection
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.server.linkrun import GrantView, LinkRunner
 from threeds_mcp.server.results import Reason, Refused, Unknown
@@ -39,6 +42,8 @@ class StockFiles:
         self.puts: list[str] = []
         self.run = FakeRun()
         self.run.start("t")
+        self._root = tempfile.TemporaryDirectory()  # the runs root the ask log lives in (SDL-N9)
+        self.run.runs_root = self._root.name
         self.records = OwnRecords(self.run, run_record_reader(self.run))  # the fence records the link route writes (SDL-A2)
         self.deleted: list[str] = []
 
@@ -554,6 +559,20 @@ async def test_a_delete_that_is_not_settled_keeps_the_record_and_is_not_a_remove
 
 
 # ---- SDL-A4 A4-1: the tidy never starts a route detection ---------------------------------------------------------
+async def test_a_stock_entry_is_tidied_by_the_fallback_when_the_stock_detection_is_old(rig):  # as-built MIN-3
+    r = rig(detection=False)
+    table = r.runner.routes
+    table._detector = lambda: Detection("stock", "unreachable", "", 0.0)  # noqa: SLF001
+    table._now = lambda: 11.0  # noqa: SLF001  older than REDETECT_FAST_S
+    table.refresh()
+    table._now = lambda: 30.0  # noqa: SLF001
+    assert r.files._route_is_stale()  # noqa: SLF001
+    r.stock.records.probe_put(SCR, "stock")
+    refreshes = table.refreshes
+    assert await r.files.delete_probe_own(SCR, proc8=PROC, session=SESSION, cap_s=5.0) is True
+    assert r.stock.deleted == [SCR] and table.refreshes == refreshes  # no detection ran
+
+
 async def test_a_delete_after_a_lost_link_runs_no_detection_and_sends_nothing(rig, monkeypatch):
     r = rig()
     await r.files.put_new(SCR, b"S" * 100, **KW)
@@ -710,6 +729,36 @@ async def test_an_asked_rec_with_the_link_down_goes_to_the_vfile_route(rig):  # 
     r = rig(detection=False)
     r.stock.records.probe_asked(REC)
     assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0) is True
+    assert r.stock.deleted == [REC]
+
+
+async def test_an_older_sessions_rec_with_an_open_ask_entry_is_deleted_over_the_link_only_with_the_proof(rig, monkeypatch):  # [F]
+    from threeds_mcp.files.asklog import rec_fields
+
+    r = rig()
+    await put_rec_on_the_console(r)
+    r.stock.records.asks.asked(REC, "an-older-run")  # the ask log only: this run's transcript has no line for it
+    assert r.stock.records.probe_entry(REC) is None
+    ask = rec_fields(REC)
+    real_delete, sent = FsOps.delete, []
+    monkeypatch.setattr(FsOps, "delete", lambda *a, **k: sent.append(a) or pytest.fail("a packet went out"))
+    with pytest.raises(Refused):  # no `ask` handed over: no proof, no packet
+        await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0)
+    monkeypatch.setattr(FsOps, "delete", real_delete)
+    assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=60.0, ask=ask) is True
+    assert r.peek(REC[5:]).code == "not_found" and r.stock.records.asks.find_open(ask)[0] is None  # gone and closed
+
+
+async def test_an_older_sessions_rec_with_the_link_down_hands_the_ask_proof_to_the_vfile_route(rig):  # [F]
+    from threeds_mcp.files.asklog import rec_fields
+
+    r = rig(detection=False)
+    r.stock.records.asks.asked(REC, "an-older-run")
+    ask = rec_fields(REC)
+    with pytest.raises(Refused):
+        await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0)
+    assert r.stock.deleted == []
+    assert await r.files.delete_probe_own(REC, proc8=PROC, session=SESSION, cap_s=5.0, ask=ask) is True
     assert r.stock.deleted == [REC]
 
 

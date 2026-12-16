@@ -23,8 +23,9 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from threeds_mcp.files.asklog import AskEntry
 from threeds_mcp.files.policy import PROBE_ROOT, in_probe_tree, wall_allows
-from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
+from threeds_mcp.files.service import _PROBE_NAMES, _PROBE_PROC8, PUT_NEW_MAX_BYTES, PUT_NEW_SCRIPT_MAX_BYTES, PROBE_DELETE_CAP_S, FilesFailed, PutNewResult, ProbeNameTaken, _tag, ask_proof_entry, probe_delete_kind, probe_delete_route_ok, probe_seq_of, sha1
 from threeds_mcp.link import client as link
 from threeds_mcp.link.fsops import FsOps
 from threeds_mcp.link import frames
@@ -61,8 +62,6 @@ class LinkProbeFiles:
         self._link: link.Link | None = None
         self.last_route = ""  # "link" or "stock": the road the latest call took (tests, status)
         runner.routes.add_lost_hook(self._close_link)  # a lost link or a reboot leaves the kept connection stale (review S1b)
-        runner.routes.add_lost_hook(self._note_lost)
-        self._lost_at: int | None = None  # the route table's ``refreshes`` count when the route was last marked lost
 
     def _close_link(self) -> None:
         link_, self._link = self._link, None
@@ -95,13 +94,10 @@ class LinkProbeFiles:
         self.last_route = "link" if up else "stock"
         return up
 
-    def _note_lost(self) -> None:
-        self._lost_at = self.runner.routes.refreshes
-
     def _route_is_stale(self) -> bool:
-        """True from a ``mark_lost`` until the next detection: ``decide`` would then run a detection (0.3 s + 3 s per op, outside any
-        cap). Only the tidy asks: it never starts a detection (SDL-A4 A4-1)."""
-        return self._lost_at is not None and self._lost_at == self.runner.routes.refreshes
+        """True when ``decide`` would run a detection (after a ``mark_lost``, or an old cached no): 0.3 s + 3 s per op, outside any
+        cap. Only the tidy asks: it never starts a detection (SDL-A4 A4-1)."""
+        return self.runner.routes.redetect_due()
 
     def _drop(self, why: str) -> None:
         """The link was lost or is unusable: close it, and have the route table detect again before the next call."""
@@ -469,11 +465,11 @@ class LinkProbeFiles:
         raise FilesFailed(f"the stat before the write over the link failed: {settled.code}: {settled.message}", Reason.LINK_ERROR)
 
     # ---- delete_probe_own -----------------------------------------------------------------------------------
-    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float) -> bool:
+    async def delete_probe_own(self, path: str, *, proc8: str, session: int, cap_s: float, ask: AskEntry | None = None) -> bool:
         """Delete a ``scr-`` file this run put into its own probe folder (SDL-A2; the stock twin is ``SdFiles.delete_probe_own``).
 
         The same fence as the stock road (exact ``scr-`` name, own ``proc8`` and current ``session``, an ``own_probe put`` line
-        with no ``removed``), checked before any packet. With the link up: a ``probe_tidy`` ``deleting`` line (no line, no packet),
+        with no ``removed``; or, for a ``rec-`` only, an open ask-log entry passed as ``ask``, any session), checked before any packet. With the link up: a ``probe_tidy`` ``deleting`` line (no line, no packet),
         then ``FS_DELETE`` of the final name and of ``<name>.tmp``, together within ``min(cap_s, 5 s)``; ``not_found`` counts as
         gone. True and a ``removed`` line only when both are gone. A delete that does not settle is FAILED (never UNKNOWN: it is a
         tidy, plan section 1) and keeps the record. With the link down: an entry of route ``stock`` goes to the vFile road; an
@@ -487,7 +483,7 @@ class LinkProbeFiles:
         if records is None:
             raise Refused(Reason.PATH_POLICY, "there is no own_probe fence to check this name against")
         await records.refresh()
-        entry = records.probe_entry(canon)
+        entry = records.probe_entry(canon) or ask_proof_entry(records, canon, kind, proc8, session, seq, ask)
         if entry is None or not probe_delete_route_ok(kind, entry["route"]):
             raise Refused(Reason.PATH_POLICY, f"{canon} has no own_probe put or asked line in this run (or its transcript cannot be trusted)")
         final = _console_path(canon)
@@ -498,6 +494,10 @@ class LinkProbeFiles:
         if cap <= 0:
             raise FilesFailed("delete_probe_own was not sent: no time is left for it", Reason.DEADLINE)
         if self._route_is_stale():
+            found = self.runner.routes.detection
+            if entry["route"] == "stock" and found is not None and found.route == "stock":
+                # a file put over the stock route needs no detection to tidy: the fallback road is the one that made it
+                return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap, ask=ask))
             self._skipped_note(canon, "the route is stale (a tidy starts no route detection); nothing was sent")
             return False  # a tidy never starts a route detection: nothing is sent, the record stays, a later call tries again
         decision = await self.runner.decide("probe", link_only=False)  # not stale: a cached decision, no I/O
@@ -505,7 +505,7 @@ class LinkProbeFiles:
             if entry["route"] == "link":
                 self._skipped_note(canon, "the link is down and the file was put over the link (a .tmp may exist only the link can reach); nothing was sent")
                 return False
-            return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap))
+            return bool(await self.fallback.delete_probe_own(path, proc8=proc8, session=session, cap_s=cap, ask=ask))
         try:
             async with self._lock:
                 gone = await anyio.to_thread.run_sync(self._delete_sync, canon, final, tmp, cap)

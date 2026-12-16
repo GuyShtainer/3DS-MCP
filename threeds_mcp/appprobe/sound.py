@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import struct
 import sys
@@ -15,7 +16,7 @@ import time
 import wave
 import zlib
 from array import array
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +25,7 @@ CHUNK_MAGIC = b"MCPA"
 HEADER_BYTES = 64
 RATES = (16364, 32728)
 POLL_S = 0.5
+KEEP_WINDOW = 16  # the helper's keep window K: it deletes chunk n - K, so only the newest K numbers are on the card (an outage leaves a run of any length missing below them)
 END_SLACK_S = 10.0  # the pull ends at seconds + one chunk length + this
 FLAG_LAST, FLAG_TAP, FLAG_STOPPED, FLAG_SUSPENDED, FLAG_SD, FLAG_EXIT, FLAG_EARLY = (1 << i for i in range(7))
 _SEGMENT_FLAGS = FLAG_TAP | FLAG_STOPPED | FLAG_SUSPENDED | FLAG_SD  # bits 1-4 start a new segment
@@ -148,6 +150,46 @@ class PullResult:
     busy_retries: int = 0
 
 
+async def _first_present(exists: Callable[[str], Awaitable[bool]], session: int, seq: int, numbers: Iterable[int], busy: set[int],
+                         out: "PullResult", expired: Callable[[], bool]) -> int | None:
+    """The first of ``numbers`` that exists; None when none does, when a BUSY answer leaves it unknown, or at the deadline (checked
+    before every stat, so a scan never outlives the pull)."""
+    for ahead in numbers:
+        if expired():
+            return None
+        try:
+            if await exists(chunk_name(session, seq, ahead)):
+                return ahead
+        except SoundBusy:
+            busy.add(ahead)
+            out.busy_retries += 1
+            return None  # unknown, not absent: nothing between is booked lost until the answer is real
+    return None
+
+
+async def _find_ahead(exists: Callable[[str], Awaitable[bool]], newest: Callable[[], Awaitable[int | None]] | None, session: int, seq: int,
+                      nxt: int, keep: int, limit: int, busy: set[int], out: "PullResult", expired: Callable[[], bool]) -> int | None:
+    """R2: the lowest live chunk above ``nxt`` after a long stall. The live ones are the last ``keep`` numbers, so with the newest known
+    (the helper's ``snd_seq_next`` counter) the scan starts at ``newest - keep + 1``; without it, the next ``keep + 1`` numbers are tried,
+    then one stat every ``keep`` numbers (up to ``limit``) lands in that window whatever its position, and the scan starts ``keep`` numbers under the hit."""
+    lo = nxt + 1
+    top = None
+    if newest is not None:
+        try:
+            top = await newest()
+        except Exception:  # noqa: BLE001 - a counter that cannot be read leaves the stride probe to do it
+            top = None
+    if top is None:
+        near = await _first_present(exists, session, seq, range(lo, lo + keep + 1), busy, out, expired)  # a card-refused hole is short
+        if near is not None:
+            return near
+        hit = await _first_present(exists, session, seq, range(lo + keep + 1, limit + 1, keep), busy, out, expired)
+        if hit is None:
+            return None
+        top = hit
+    return await _first_present(exists, session, seq, range(max(lo, top - keep + 1), top + 1), busy, out, expired)
+
+
 async def pull_chunks(
     exists: Callable[[str], Awaitable[bool]],
     get: Callable[[str], Awaitable[bytes]],
@@ -159,18 +201,39 @@ async def pull_chunks(
     sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     clock: Callable[[], float] = time.monotonic,
     poll_s: float = POLL_S,
+    keep: int = KEEP_WINDOW,
+    newest: Callable[[], Awaitable[int | None]] | None = None,
 ) -> PullResult:
     """Pull ``snd-`` chunks in order. ``next`` is declared lost only when a later chunk exists (silent spans make no
     chunks, so there is no per-chunk timeout); the whole pull ends at the bit-0 chunk or at ``seconds + chunk + 10 s``.
-    ``get`` raises :class:`SoundBusy` for a BUSY answer (retried at the next poll). A :class:`SoundLinkError` before the
+    On an ordinary miss only ``next + 1`` is asked (R2: one stat, as before). Once ``next`` has been missing for more than two chunk
+    lengths with no progress, :func:`_find_ahead` finds the live window (at most once per two chunk lengths) and the pull jumps to its
+    lowest chunk; the numbers skipped are lost. ``newest`` (optional) returns the newest chunk number written, from the helper's
+    ``snd_seq_next``. ``exists`` and ``get`` raise :class:`SoundBusy` for a BUSY answer (the same chunk is asked again at the next
+    poll; a BUSY is never booked as a loss). A :class:`SoundLinkError` before the
     first chunk propagates; after it, the pull keeps trying and the unreached chunks are a link gap."""
     out = PullResult()
-    deadline = clock() + seconds + chunk_seconds + END_SLACK_S
+    started = clock()
+    deadline = started + seconds + chunk_seconds + END_SLACK_S
+    limit = 2 * math.ceil(seconds / chunk_seconds) + keep + 2 if chunk_seconds > 0 else keep + 2  # no chunk number lies above this
+    stall = 2 * chunk_seconds
+    last_progress, last_deep = started, float("-inf")
+
+    def expired() -> bool:
+        return clock() >= deadline
+
     nxt, busy, link_err = 0, set(), False
     while True:
         progressed = False
+        busy_before = out.busy_retries
         try:
-            if await exists(chunk_name(session, seq, nxt)):
+            try:
+                here = await exists(chunk_name(session, seq, nxt))
+            except SoundBusy:  # BUSY is "not known yet", never "absent": ask again at the next poll (M2)
+                busy.add(nxt)
+                out.busy_retries += 1
+                here = None
+            if here:
                 try:
                     data = await get(chunk_name(session, seq, nxt))
                 except SoundBusy:
@@ -192,20 +255,28 @@ async def pull_chunks(
                             return out
                     nxt += 1
                     progressed = True
-            elif await exists(chunk_name(session, seq, nxt + 1)):
-                out.lost[nxt] = "busy" if nxt in busy else "lost"
-                nxt += 1
-                progressed = True
+            elif here is not None:
+                found = await _first_present(exists, session, seq, (nxt + 1,), busy, out, expired)
+                now = clock()
+                if found is None and out.busy_retries == busy_before and now - last_progress > stall and now - last_deep >= stall:
+                    last_deep = now
+                    found = await _find_ahead(exists, newest, session, seq, nxt, keep, limit, busy, out, expired)
+                if found is not None:
+                    for missing in range(nxt, found):
+                        out.lost[missing] = "busy" if missing in busy else "lost"
+                    nxt = found
+                    progressed = True
             link_err = False
         except SoundLinkError:
             if not out.chunks and not out.lost:
                 raise
             link_err = True
         if progressed:
+            last_progress = clock()
             continue
         if clock() >= deadline:
             out.ended = "deadline"
-            out.tail_lost = "link" if link_err else "lost"
+            out.tail_lost = "link" if link_err else ("busy" if out.busy_retries > busy_before else "lost")  # R8: a BUSY at the end is not a loss
             return out
         await sleep(poll_s)
 
@@ -224,6 +295,7 @@ class Clip:
     link_gaps: list[dict] = field(default_factory=list)  # each with a ``cause``
     stopped: list[dict] = field(default_factory=list)
     suspended: list[dict] = field(default_factory=list)
+    exited: list[dict] = field(default_factory=list)  # the app exited mid-capture: from its end chunk to the end of the clip
     bad_chunks: list[int] = field(default_factory=list)
     chunk_table: list[dict] = field(default_factory=list)
 
@@ -248,7 +320,7 @@ def stitch(
         if b > a:
             getattr(clip, name).append({"start_ms": round(a * 1000 / rate, 1), "end_ms": round(b * 1000 / rate, 1), **extra})
 
-    cursor, prev, ended = 0, None, False
+    cursor, prev, ended, exit_at = 0, None, False, None
     for n in sorted(chunks):
         c = chunks[n]
         if c.rate != rate or c.channels != channels:
@@ -261,7 +333,10 @@ def stitch(
         if placed and c.frames:
             start = max(cursor, min(total, round((c.first_tick - start_tick) * rate / TICKS_PER_SECOND)))
         if start > cursor:
-            if after_loss:
+            if after_loss and c.flags & FLAG_SD and all(cause == "lost" for cause in gap_causes):
+                # m3: the helper numbers a chunk the card refused and then says bit 4 on the next one; the missing number is the card's, not the link's
+                span("sd_drops", cursor, start)
+            elif after_loss:
                 span("link_gaps", cursor, start, cause=gap_causes[0] if gap_causes else "lost")
             else:
                 name = next((nm for bit, nm in _SPAN_BY_FLAG if c.flags & bit), "stopped")
@@ -275,10 +350,15 @@ def stitch(
         prev = n
         if c.last:
             ended = True
+            if c.flags & FLAG_EXIT:  # the helper's end chunk of an app that quit: the time is the chunk's tick, else the data's end
+                exit_at = max(cursor, min(total, round((c.first_tick - start_tick) * rate / TICKS_PER_SECOND))) if c.first_tick else cursor
             break
     clip.bad_chunks = sorted(n for n, cause in lost.items() if cause == "crc")
     cursor = min(cursor, total)
-    if cursor < total:
+    if exit_at is not None:
+        span("stopped", cursor, min(exit_at, total))  # R3: silence before the exit chunk's tick (no chunk was open) is a stop, as it was before M3
+        span("exited", min(exit_at, total), total)
+    elif cursor < total:
         if ended or tail_lost is None:
             span("stopped", cursor, total)
         else:
@@ -307,7 +387,7 @@ def write_clip(clip: Clip, wav_path: Path, json_path: Path) -> None:
     side = {"input": "link", "rate": clip.rate, "channels": clip.channels, "frames": clip.frames,
             "seconds": round(clip.frames / clip.rate, 3), "tap_gaps": clip.tap_gaps, "sd_drops": clip.sd_drops,
             "link_gaps": clip.link_gaps, "stopped": clip.stopped, "suspended": clip.suspended,
-            "bad_chunks": clip.bad_chunks, "chunks": clip.chunk_table,
+            "exited": clip.exited, "bad_chunks": clip.bad_chunks, "chunks": clip.chunk_table,
             "first_ticks": [row["first_tick"] for row in clip.chunk_table]}
     with os.fdopen(_open_new(Path(json_path)), "w") as fh:
         json.dump(side, fh, indent=1)

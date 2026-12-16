@@ -19,3 +19,6 @@ tests/test_public_check.py fe3219d338be19965b8756376a29ff6f5dc46b25 content
 # Generated lossless-screenshot test vectors of our own (tools/gen_lossless_vectors.py, deterministic): the one past
 # blob that history keeps from 3680c3e to fcd43c4; the file is untracked since (.gitignore *.bin, S2-1 recheck S4).
 rosalina-mcp/host/lossless_vectors.bin f607084070be215af04e9b22b109a02fffb25452
+kitapp/icon.png c090a636d47a57cef5a0ad56f36947e9f7ff7513
+kitapp/banner.png fd928e809160c861c4d55bd2f241e0ace488354a
+kitapp/banner.wav f66fd525ae184c5ea87bd0ce3f54902b544275fd
