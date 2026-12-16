@@ -1,0 +1,396 @@
+"""T10b, T23, T11e (B4 plan section 6): the ``3ds-mcp run`` command line, on fakes only (no emulator, no console, no guard).
+
+``run_main`` is driven through ``RunDeps`` (the loader, the runs folder, the emulator runner) and the real
+``run_emulator_cli`` with fake harnesses where a run is needed."""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import os
+import signal
+import socket
+import sys
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from xml.etree import ElementTree as ET
+
+import pytest
+
+from tests.test_emu_vs_hw import FakeHarness, plan_of
+from tests.test_runcli_reportmode import ADDR, LOCAL_APP, ROWS, SECRET_DIR, FakeLoader, _run, _sha
+from threeds_mcp import cli
+from threeds_mcp.recipes.emu_bind import BUILD_ENV, HARNESS_ONLY_ARGS
+from threeds_mcp.runcli import batch as batch_module
+from threeds_mcp.runcli.codes import Outcome, Verdict
+from threeds_mcp.runcli.emu import run_emulator_cli
+from threeds_mcp.runcli.main import RunDeps, add_run, run_main
+from threeds_mcp.screens.video import heavy_lock
+from threeds_mcp.server.results import Reason, refused
+
+HOST = "host-secret.example"
+PATH = "/Volumes/vault/private/stuff.bin"
+NOW = datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)
+
+
+class Loader(FakeLoader):
+    """FakeLoader whose recipes carry steps, so the known-strings list has a step id of the local recipe."""
+
+    def find(self, app: str, name: str):
+        loaded = super().find(app, name)
+        steps = (SimpleNamespace(id="secretstepid"),) if loaded.source != "repo" else ()
+        return replace(loaded, recipe=SimpleNamespace(app=app, name=name, all_steps=steps))
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="3ds-mcp")
+    add_run(parser.add_subparsers(dest="command", required=True))
+    return parser.parse_args(["run", *argv])
+
+
+class Setup:
+    """One test's world: a runs folder, a build file, and the deps ``run_main`` is given."""
+
+    def __init__(self, tmp_path: Path, **kw: Any) -> None:
+        self.tmp = tmp_path
+        self.root = tmp_path / "runs"
+        app = tmp_path / "app.3dsx"
+        app.write_bytes(b"app")
+        build = tmp_path / "build.json"
+        build.write_text(json.dumps({"app": str(app)}))
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+        kw.setdefault("factory", lambda host, recipe, args: Harness())
+        kw.setdefault("resolve", lambda recipe, inputs: plan_of())
+        self.deps = RunDeps(
+            environ={BUILD_ENV: str(build)}, loader=lambda: Loader(ROWS), runs_root=self.root, host=lambda: HOST,
+            emulator=self._emulator(kw.pop("emulator", None), kw), resolve=kw["resolve"], now=lambda: NOW,
+        )  # fmt: skip
+
+    def _emulator(self, custom: Callable[..., Any] | None, kw: dict[str, Any]) -> Callable[..., Any]:
+        real = functools.partial(run_emulator_cli, resolve=kw["resolve"], factory=kw["factory"], lock_dir=self.tmp / "state",
+                                 busy=lambda: None)  # fmt: skip
+
+        def call(selected, *args: Any, **kwargs: Any):
+            self.calls.append((" ".join(s.label for s in selected), tuple(sorted(kwargs))))
+            return (custom or real)(selected, *args, **kwargs)
+
+        return call
+
+    def go(self, argv: list[str]) -> int:
+        return run_main(parse(argv), self.deps)
+
+
+class Harness(FakeHarness):
+    pass
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Setup:
+    return Setup(tmp_path)
+
+
+def outputs(capsys: pytest.CaptureFixture[str]) -> str:
+    seen = capsys.readouterr()
+    return seen.out + seen.err
+
+
+# ---- T10b: the modes, with no TTY and CLAUDECODE set --------------------------------------------------------------
+
+def test_the_parser_takes_every_flag_of_the_plan() -> None:
+    args = parse(["testapp/look", "--emulator", "--junit", "r.xml", "--md", "r.md", "--input", "a=1", "--input", "b=2",
+                  "--baseline", "last", "--fail-on-diff", "--allow-unproven", "--stop-on-fail", "--list"])  # fmt: skip
+    assert (args.targets, args.emulator, args.hardware, args.report) == (["testapp/look"], True, False, False)
+    assert (args.junit, args.md, args.input, args.baseline) == (Path("r.xml"), Path("r.md"), ["a=1", "b=2"], "last")
+    assert (args.fail_on_diff, args.allow_unproven, args.stop_on_fail, args.list_only) == (True, True, True, True)
+    hw = parse(["testapp/look", "--hardware", "--take-over", "--bind-wait", "90"])
+    assert (hw.hardware, hw.take_over, hw.bind_wait, hw.input, hw.baseline) == (True, True, 90, None, None)
+
+
+@pytest.mark.parametrize("argv", [
+    ["testapp/look"], ["testapp/look", "--emulator", "--hardware"], ["testapp/look", "--emulator", "--report"],
+    ["--emulator"], ["testapp/look", "--emulator", "--input", "nokey"], ["testapp/look", "--emulator", "--input", "=v"],
+    ["testapp/look", "--list", "--report"], ["testapp/look", "--emulator", "--input", "audio=1"],
+    ["testapp/look", "--emulator", "--input", "plant=1"], ["testapp/look", "--emulator", "--input", "emu_start=a/b"],
+])  # fmt: skip
+def test_a_usage_error_is_exit_2_and_runs_nothing(world: Setup, argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert world.go(argv) == 2
+    assert world.calls == [] and not world.root.exists()
+    assert "3ds-mcp run:" in capsys.readouterr().err
+
+
+def test_every_harness_only_key_is_refused_as_an_input(world: Setup) -> None:
+    assert HARNESS_ONLY_ARGS == {"audio", "plant", "emu_start"}  # the parametrised refusals above cover this set
+    assert all(world.go(["testapp/look", "--emulator", "--input", f"{k}=1"]) == 2 for k in HARNESS_ONLY_ARGS)
+
+
+def test_hardware_parses_then_exits_2_with_a_plain_line_and_touches_nothing(
+    world: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_socket(*_a: object, **_k: object) -> None:
+        raise AssertionError("hardware stub opened a socket")
+
+    monkeypatch.setattr(socket, "socket", no_socket)
+    assert world.go(["testapp/look", "--hardware", "--take-over"]) == 2
+    assert "hardware mode is not built in this version" in capsys.readouterr().err
+    assert world.calls == [] and not (world.tmp / "state").exists()
+    assert not {m for m in sys.modules if m.startswith("threeds_mcp.runcli.") and m.rsplit(".", 1)[1] in {"hwstart", "hardware"}}
+
+
+def test_t10b_emulator_and_report_run_with_claudecode_set_and_no_tty(
+    world: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: False, raising=False)
+    assert world.go(["testapp/look", "--emulator"]) == 5  # the fake's skipped step: UNPROVEN
+    _run(world.root, "20261215-look", sha=_sha("testapp", "look"), steps=(("s1", "OK"),))
+    assert world.go(["20261215-look", "--report"]) == 0
+    out = capsys.readouterr().out
+    assert "testapp/look" in out and "UNPROVEN" in out and "PASS" in out
+
+
+def test_an_emulator_batch_writes_reports_the_index_and_a_summary(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    junit, md = world.tmp / "out.xml", world.tmp / "out.md"
+    argv = ["testapp/look", "testapp/fail", "--emulator", "--junit", str(junit), "--md", str(md)]
+    assert world.go(argv) == 5
+    suite = ET.parse(junit).getroot()
+    assert suite.get("name") == "3ds-mcp run (emulator)" and suite.get("tests") == "2" and suite.get("skipped") == "2"
+    assert "exit code: 5" in md.read_text() and "testapp/fail" in md.read_text()
+    index = json.loads(next((world.root / "_batches").glob("*/batch.json")).read_text())
+    assert (index["mode"], index["exit_code"], [r["key"] for r in index["recipes"]]) == ("emulator", 5, ["testapp/look", "testapp/fail"])
+    assert index["recipes"][0]["sha256"] == _sha("testapp", "look") and index["recipes"][0]["run"].startswith("emu-")
+    out = capsys.readouterr().out
+    assert "20261215T100000Z-emulator" in out and "UNPROVEN 2" in out and out.rstrip().endswith("exit 5")
+    assert world.go(["testapp/look", "--emulator", "--allow-unproven"]) == 0
+
+
+def test_a_second_batch_in_the_same_second_gets_its_own_id(world: Setup) -> None:
+    assert world.go(["testapp/look", "--emulator"]) == 5 and world.go(["testapp/look", "--emulator"]) == 5
+    ids = sorted(p.name for p in (world.root / "_batches").iterdir())
+    assert ids == ["20261215T100000Z-emulator", "20261215T100001Z-emulator"]
+
+
+def test_stop_on_fail_and_the_inputs_reach_the_emulator_runner(world: Setup) -> None:
+    seen: dict[str, Any] = {}
+
+    def spy(selected, inputs, root, build, environ, *, stop_on_fail):
+        seen.update(inputs=dict(inputs), stop=stop_on_fail, root=root, build=build)
+        return []
+
+    custom = Setup(world.tmp, emulator=spy)
+    assert custom.go(["testapp/look", "--emulator", "--input", "k=v=w", "--stop-on-fail"]) == 0
+    assert seen["inputs"] == {"k": "v=w"} and seen["stop"] is True and seen["root"] == custom.root and seen["build"] is not None
+
+
+def test_a_batch_whose_recipes_all_fail_to_plan_is_exit_2_and_boots_nothing(world: Setup) -> None:
+    booted: list[str] = []
+    refusing = Setup(world.tmp, resolve=lambda r, i: refused(Reason.RECIPE_MISMATCH, "no accepted manifest"),
+                     factory=lambda h, r, a: booted.append(r) or Harness())  # fmt: skip
+    assert refusing.go(["testapp/look", "testapp/fail", "--emulator"]) == 2
+    assert booted == []
+
+
+def test_a_missing_build_is_exit_4_not_2(world: Setup) -> None:
+    world.deps = replace(world.deps, environ={})
+    assert world.go(["testapp/look", "--emulator"]) == 4
+
+
+def test_a_recipe_that_does_not_exist_is_exit_2_with_no_loader_path(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    assert world.go(["testapp/missing", "--emulator"]) == 2
+    assert world.go(["nothing/*", "--emulator"]) == 2
+    text = outputs(capsys)
+    assert "no recipe matches testapp/missing" in text and SECRET_DIR not in text and world.calls == []
+
+
+# ---- --list ---------------------------------------------------------------------------------------------------------
+
+def test_list_prints_labels_and_needs_without_a_mode_a_run_or_an_index(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    world.deps = replace(world.deps, resolve=lambda r, i: replace(plan_of(), lease_required_s=100.0) if r.endswith("look")
+                         else refused(Reason.RECIPE_MISMATCH, f"nope {PATH}"))  # fmt: skip
+    assert world.go(["testapp/*", "--list"]) == 0
+    text = outputs(capsys)
+    assert "planned against: full catalog (estimate)" in text
+    assert "testapp/look" in text and "testapp/fail" in text and "lease" in text and "recipe_mismatch" in text
+    assert PATH not in text and SECRET_DIR not in text
+    assert world.calls == [] and not world.root.exists()
+
+
+# ---- baseline and --fail-on-diff --------------------------------------------------------------------------------------
+
+def test_a_baseline_is_checked_before_anything_runs(world: Setup) -> None:
+    assert world.go(["testapp/look", "--emulator", "--baseline", "20200101T000000Z-emulator"]) == 2
+    assert world.calls == []
+    assert world.go(["20261215-x", "--report"]) == 2  # unknown run, so exit 2 too
+    _run(world.root, "20261215-look", sha=_sha("testapp", "look"), steps=(("s1", "OK"),))
+    assert world.go(["20261215-look", "--report"]) == 0  # a report batch (it pairs with hardware)
+    [report_id] = [p.name for p in (world.root / "_batches").iterdir()]
+    assert report_id.endswith("-report")
+    assert world.go(["testapp/look", "--emulator", "--baseline", report_id]) == 2  # emulator against console: refused
+    assert world.calls == []
+
+
+def test_a_baseline_pairs_by_recipe_and_prints_counts_and_fail_on_diff_gives_1(
+    world: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert world.go(["testapp/look", "--emulator", "--baseline", "last"]) == 5
+    assert "baseline: no baseline" in capsys.readouterr().out
+    monkeypatch.setattr(batch_module, "compare", lambda root, base, this: {
+        "pairs": [{"key": "testapp/look", "count": 3}], "unpaired": [], "differences": 3})  # fmt: skip
+    assert world.go(["testapp/look", "--emulator", "--baseline", "last"]) == 5  # a diff never changes a verdict
+    assert "3 difference" in capsys.readouterr().out
+    assert world.go(["testapp/look", "--emulator", "--baseline", "last", "--fail-on-diff", "--allow-unproven"]) == 1
+    last = sorted((world.root / "_batches").glob("*/batch.json"))[-1]
+    assert json.loads(last.read_text())["baseline"].endswith("-emulator")
+
+
+def test_the_real_compare_runs_over_two_emulator_batches(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    assert world.go(["testapp/look", "--emulator"]) == 5
+    capsys.readouterr()
+    assert world.go(["testapp/look", "--emulator", "--baseline", "last"]) == 5
+    assert "baseline: 20261215T100000Z-emulator: 1 pair" in capsys.readouterr().out
+
+
+# ---- report mode --------------------------------------------------------------------------------------------------
+
+def test_report_mode_labels_by_recipe_never_by_folder_and_exits_with_the_verdicts(
+    world: Setup, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _run(world.root, "20261215-look", sha=_sha("testapp", "look"), steps=(("s1", "OK"),))
+    _run(world.root, "20261215-fail", verdict="FAIL", sha=_sha("testapp", "fail"), why="no match",
+         steps=(("s1", "OK"), ("s2", "FAILED")))  # fmt: skip
+    _run(world.root, f"20261215-{LOCAL_APP}", sha=_sha(LOCAL_APP, "secretname"), steps=(("s1", "OK"),))
+    junit = world.tmp / "r.xml"
+    assert world.go(["20261215-look", "20261215-fail", f"20261215-{LOCAL_APP}", "--report", "--junit", str(junit)]) == 1
+    text = junit.read_text() + capsys.readouterr().out
+    assert "testapp/fail" in text and "local/" in text and LOCAL_APP not in text and "secretname" not in text
+    index = json.loads(next((world.root / "_batches").glob("*-report/batch.json")).read_text())
+    assert index["mode"] == "report" and index["recipes"][1]["verdict"] == "FAIL"
+    assert world.go(["_batches", "--report"]) == 2
+
+
+# ---- T11e: nothing private on stdout or stderr -------------------------------------------------------------------
+
+def planted() -> list[Outcome]:
+    secret = f"{HOST} {ADDR} {PATH} {LOCAL_APP} secretname secretstepid 0123456789abcdef"
+    return [
+        Outcome("testapp/look", "testapp/look", "repo", Verdict.FAIL, reason=secret, step=2, cause=secret, run_public="emu-1",
+                run_private="emu-1", build="0123456789abcdef0123"),
+        Outcome(f"{LOCAL_APP}/secretname", "local/ab12cd34", "state", Verdict.FAIL, reason=secret, step=1, cause=secret,
+                run_public="local-run-1", run_private=f"emu-{LOCAL_APP}", build="0123456789abcdef0123"),
+    ]  # fmt: skip
+
+
+def assert_clean(text: str) -> None:
+    for secret in (HOST, ADDR, PATH, LOCAL_APP, "secretname", "secretstepid", "0123456789abcdef0123", SECRET_DIR):
+        assert secret not in text, secret
+
+
+def test_t11e_planted_secrets_never_reach_stdout_stderr_or_the_reports_in_any_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = Setup(tmp_path, emulator=lambda selected, *a, **k: planted())
+    junit, md = tmp_path / "r.xml", tmp_path / "r.md"
+    assert world.go(["testapp/look", f"{LOCAL_APP}/secretname", "--emulator", "--junit", str(junit), "--md", str(md)]) == 1
+    seen = outputs(capsys) + junit.read_text() + md.read_text()
+    assert_clean(seen)
+    assert "testapp/look" in seen and "local/ab12cd34" in seen and "FAIL" in seen
+    _run(world.root, f"20261215-{LOCAL_APP}", sha=_sha(LOCAL_APP, "secretname"), steps=(("s1", "FAILED"),), verdict="FAIL")
+    assert world.go([f"20261215-{LOCAL_APP}", "--report"]) == 1
+    world.go(["testapp/*", "--list"])
+    world.go([f"{LOCAL_APP}/zzz", "--emulator"])
+    assert_clean(outputs(capsys))
+
+
+def test_t11e_the_exit_6_traceback_is_scrubbed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def boom(selected, *a, **k):
+        raise RuntimeError(f"fell over at {HOST} {ADDR} {PATH} {LOCAL_APP} secretstepid")
+
+    world = Setup(tmp_path, emulator=boom)
+    assert world.go(["testapp/look", "--emulator"]) == 6
+    seen = outputs(capsys)
+    assert_clean(seen)
+    assert "RuntimeError" in seen and "fell over" in seen and "Traceback" in seen
+
+
+# ---- T23: exceptions and signals -------------------------------------------------------------------------------------
+
+def test_t23_an_exception_inside_a_mode_runs_the_cleanup_and_exits_6(tmp_path: Path) -> None:
+    def factory(host: str, recipe: str, args: object) -> Harness:
+        raise RuntimeError("a bug in the factory")
+
+    world = Setup(tmp_path, factory=factory)
+    assert world.go(["testapp/look", "--emulator"]) == 6
+    with heavy_lock(tmp_path / "state", "after", also_busy=lambda: None):  # the batch's heavy lock was released
+        pass
+
+
+def test_t23_an_exception_after_an_unknown_is_still_exit_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    unknown = Outcome("testapp/look", "testapp/look", "repo", Verdict.UNKNOWN, run_private="emu-1", run_public="emu-1")
+    world = Setup(tmp_path, emulator=lambda selected, *a, **k: [unknown])
+
+    def broken(*_a: object, **_k: object) -> None:
+        raise ValueError("the writer broke")
+
+    monkeypatch.setattr("threeds_mcp.runcli.report.write_junit", broken)
+    assert world.go(["testapp/look", "--emulator", "--junit", str(tmp_path / "r.xml")]) == 3
+
+
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
+def test_t23_a_signal_ends_the_batch_with_exit_4_after_cleanup_and_restores_the_handlers(tmp_path: Path, number: int) -> None:
+    before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    cleaned: list[int] = []
+
+    def interrupted(selected, inputs, root, build, environ, *, stop_on_fail):
+        with heavy_lock(tmp_path / "state", "run", also_busy=lambda: None):
+            try:
+                os.kill(os.getpid(), number)
+            finally:
+                os.kill(os.getpid(), number)  # a second signal during the cleanup is ignored
+                cleaned.append(1)  # so the rest of the cleanup still runs
+        raise AssertionError("the handler did not stop the run")
+
+    world = Setup(tmp_path, emulator=interrupted)
+    assert world.go(["testapp/look", "--emulator"]) == 4
+    assert cleaned == [1]
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
+    with heavy_lock(tmp_path / "state", "after", also_busy=lambda: None):
+        pass
+
+
+def test_t23_a_signal_after_an_unknown_is_still_exit_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    unknown = Outcome("testapp/look", "testapp/look", "repo", Verdict.UNKNOWN, run_private="emu-1", run_public="emu-1")
+    world = Setup(tmp_path, emulator=lambda selected, *a, **k: [unknown])
+    monkeypatch.setattr("threeds_mcp.runcli.report.write_markdown", lambda *a, **k: os.kill(os.getpid(), signal.SIGTERM))
+    assert world.go(["testapp/look", "--emulator", "--md", str(tmp_path / "r.md")]) == 3
+
+
+def test_a_report_that_cannot_be_written_is_exit_4_and_the_index_is_still_kept(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    bad = world.tmp / "no-such-folder" / "r.xml"
+    assert world.go(["testapp/look", "--emulator", "--allow-unproven", "--junit", str(bad)]) == 4
+    text = outputs(capsys)
+    assert "cannot write the report" in text and str(bad) not in text
+    assert list((world.root / "_batches").glob("*/batch.json"))
+
+
+# ---- cli.py: the two hunks -----------------------------------------------------------------------------------------
+
+def test_the_command_is_routed_before_the_host_is_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_host(_override: object) -> str:
+        raise AssertionError("resolve_host ran before the run branch")
+
+    monkeypatch.setattr(cli, "resolve_host", no_host)
+    seen: list[argparse.Namespace] = []
+    monkeypatch.setattr("threeds_mcp.runcli.main.run_main", lambda args: seen.append(args) or 7)
+    assert cli.main(["run", "testapp/look", "--emulator", "--stop-on-fail"]) == 7
+    assert seen[0].targets == ["testapp/look"] and seen[0].stop_on_fail is True and seen[0].command == "run"
+
+
+def test_run_is_listed_in_the_top_level_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--help"])
+    assert "run" in capsys.readouterr().out.split("positional arguments")[1]
