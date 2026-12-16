@@ -91,7 +91,7 @@ def question_for(model: ManifestModel, old: dict[str, Any] | None) -> str:
     )
     lines = []
     if _reads_outside(model, fields):
-        lines.append(f"READS OUTSIDE /3ds: {model.app_folder}/ (this app's own folder; the saves listed there become readable)")
+        lines.append(f"READS OUTSIDE /3ds: {_show(model.app_folder + "/")} (this app's own folder; the saves listed there become readable)")
     for key in fields:
         if key not in model.widening:  # the field was removed (e.g. ``probe``)
             lines.append(f"- {key}: {_show(old[key]) if old else 'none'}  ->  removed")
