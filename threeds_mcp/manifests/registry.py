@@ -173,11 +173,13 @@ class ManifestRegistry:
 
     def _classify(self, parsed: list[tuple[str, str, ManifestModel | None, str]]) -> list[LoadEntry]:
         models = [item[2] for item in parsed if item[2] is not None]
-        keys: dict[str, dict[str, list[str]]] = {"name": {}, "title_id": {}, "process_name": {}}
+        keys: dict[str, dict[str, list[str]]] = {"name": {}, "title_id": {}, "process_name": {}, "app_folder": {}}
         for m in models:
             keys["name"].setdefault(m.name, []).append(m.name)
             keys["title_id"].setdefault(m.title_id, []).append(m.name)
             keys["process_name"].setdefault(m.process8, []).append(m.name)
+            if m.app_folder:  # HF-AF: two manifests may not claim one top-level folder (case-folded)
+                keys["app_folder"].setdefault(m.app_folder.casefold(), []).append(m.name)
         entries = []
         for name, source, model, reason in parsed:
             if model is None:
@@ -185,8 +187,9 @@ class ManifestRegistry:
                 continue
             clash = next(
                 (f"{label} shared with {', '.join(sorted(set(group) - {name}) or [name])}"
-                 for label, key in (("name", model.name), ("title_id", model.title_id), ("process_name", model.process8))
-                 if len((group := keys[label][key])) > 1),
+                 for label, key in (("name", model.name), ("title_id", model.title_id), ("process_name", model.process8),
+                                    ("app_folder", model.app_folder.casefold()))
+                 if key and len((group := keys[label][key])) > 1),
                 "",
             )  # fmt: skip
             if clash:
