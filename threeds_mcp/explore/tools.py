@@ -378,7 +378,7 @@ def _checkpoint_writer(folder: Path, n: int, log: ExploreLog) -> Callable[[Shrin
     def write(state: ShrinkState[Sent]) -> None:
         as_log = dataclasses.replace(log, sent=tuple(state.items), events=())
         _write_json(folder, f"shrink-{n}.json", {"phase": state.phase, "replays": state.replays, "confirmed": state.confirmed,
-                                                  "cache": state.cache, "items": as_log.to_json()["sent"]})  # fmt: skip
+                                                  "cache": state.cache, "items": as_log.to_json()["sent"], "input_ms": state.input_ms})  # fmt: skip
 
     return write
 
@@ -399,7 +399,10 @@ def _resume_state(folder: Path, n: int, log: ExploreLog) -> ShrinkState[Sent]:
     data = _read_json(folder, f"shrink-{n}.json")
     try:
         items = _checkpoint_items(log, data["items"])
-        return ShrinkState(list(items), dict(data["cache"]), int(data["replays"]), bool(data["confirmed"]), str(data["phase"]))
+        input_ms = data.get("input_ms")  # an old checkpoint has none: the shrink freezes it from the current mean
+        if input_ms is not None and (not isinstance(input_ms, int) or isinstance(input_ms, bool)):
+            raise ValueError("input_ms is not an int")
+        return ShrinkState(list(items), dict(data["cache"]), int(data["replays"]), bool(data["confirmed"]), str(data["phase"]), input_ms)
     except (KeyError, ValueError, TypeError) as exc:
         raise _bad(f"the shrink checkpoint of finding {n} is not usable") from exc
 
@@ -460,9 +463,15 @@ async def _shrink_finding(
     soft_left = _soft_left_s(plan, clock)
     shrink_s = max(1.0, min(float(plan.shrink_s), soft_left))
     knob = "shrink_s ran out" if plan.shrink_s <= soft_left else "the call's total budget (seconds + shrink_s) ran out, not shrink_s alone"
+    carry = None
+    if hasattr(backend, "carry_ms"):  # N1: freeze the input wall once per shrink (and keep it in the checkpoint), so one drop keeps one key
+        resume = resume if resume is not None else ShrinkState(items=list(cut))
+        if resume.input_ms is None:
+            resume.input_ms = int(round(backend.input_s * 1000))
+        carry = functools.partial(backend.carry_ms, input_ms=resume.input_ms)
     result = await shrink(
         cut, test, budget=ShrinkBudget(plan.max_replays, shrink_s, time_knob=knob), tries=2 if console else 1,
-        confirm=CONSOLE_CONFIRM if console else EMULATOR_CONFIRM, keep_time=functools.partial(keep_time, carry_ms=getattr(backend, "carry_ms", None)), estimate=estimate, gaps=GAPS, simplify=simplify,
+        confirm=CONSOLE_CONFIRM if console else EMULATOR_CONFIRM, keep_time=functools.partial(keep_time, carry_ms=carry), estimate=estimate, gaps=GAPS, simplify=simplify,
         checkpoint=_checkpoint_writer(folder, found.n, start), resume=resume,
     )  # fmt: skip
     minimal = dataclasses.replace(start, sent=tuple(result.items))

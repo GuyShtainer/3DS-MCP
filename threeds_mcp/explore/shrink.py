@@ -101,6 +101,7 @@ class ShrinkState(Generic[T]):
     replays: int = 0
     confirmed: bool = False
     phase: str = "confirm"
+    input_ms: int | None = None  # the console's input wall, frozen once per shrink so one drop keeps one cache key (B2 fix D N1)
 
 
 @dataclass

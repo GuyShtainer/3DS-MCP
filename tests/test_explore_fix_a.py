@@ -301,7 +301,7 @@ def test_m1_a_symbol_less_hang_is_named_by_its_pcs() -> None:
     """B2 fix C m1: rows with no frames used to give an empty name set that matched any other hang."""
     first = from_hang([{"id": 1, "pc": 0x100010}, {"id": 2, "pc": 0x100020, "frames": []}])
     second = from_hang([{"id": 1, "pc": 0x100030}])
-    assert first == ("hang", "probe", ("pc:0x100010", "pc:0x100020")) and first != second
+    assert first == ("hang", "probe", ("pc:0x100010/lr:0x0", "pc:0x100020/lr:0x0")) and first != second
     assert from_hang([{"id": 1, "error": "no registers"}]) == ("hang", "probe", ())  # no pcs either: no name at all
 
 
@@ -314,7 +314,7 @@ async def test_m1_a_hang_with_no_name_is_not_a_finding(isolated_env: Any, tmp_pa
     async def body(r: Any, s: GateSession) -> None:
         be = make_backend(world, r, s, tmp_path, hang_every_s=300)
         await be.explore(1, iter([]), seed=1)
-        be.catch.hang_rows = lambda file: [{"id": 1, "error": "no registers"}]
+        be.catch.hang_rows = lambda file: [{"id": 1, "pc": 0x100010, "frames": ["0x100010 svcWaitSynchronization+0x4 (svc.s:1)"]}]  # only waits
         await be.reset()
         seen["outcome"] = await be.replay(log, 15.0)
         seen["events"] = [e.kind for e in be.last_run.events]

@@ -83,6 +83,11 @@ def from_stop(summary: Mapping[str, Any], registers: Mapping[str, Any], match: s
     return ("stop", kind, summary.get("signal"), *where[:1])
 
 
+def _int(value: Any) -> int:
+    """``value`` when it is a real int, else 0 (a missing or bool register)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def from_hang(rows: Sequence[Mapping[str, Any]]) -> Signature:
     """The signature of a probe hang: per thread, the first frame outside the wait wrappers; the sorted set of those names.
 
@@ -96,7 +101,7 @@ def from_hang(rows: Sequence[Mapping[str, Any]]) -> Signature:
                 found.add(name)
                 break
     if not found and not any(row.get("frames") for row in rows):  # no symbols: the sorted pcs name the hang (B2 fix C m1)
-        found = {f"pc:{int(row['pc']):#x}" for row in rows if isinstance(row.get("pc"), int) and not isinstance(row.get("pc"), bool)}
+        found = {f"pc:{_int(row.get('pc')):#x}/lr:{_int(row.get('lr')):#x}" for row in rows if _int(row.get("pc"))}  # (pc, lr): the lr names the wait wrapper's caller (N4)
     return ("hang", "probe", tuple(sorted(found)))
 
 

@@ -204,9 +204,11 @@ class ConsoleBackend:
         """The mean measured wall time of one input child less its own hold (1 s until one is measured)."""
         return sum(self._input_walls) / len(self._input_walls) if self._input_walls else INPUT_S_DEFAULT
 
-    def carry_ms(self, action: Action) -> int:
-        """What a dropped action cost the run: its gap, its own hold and the input child's wall time (B2 fix C M1), so the survivors keep their times."""
-        return action.gap_ms + int(round((_hold_s(action) + self.input_s) * 1000))
+    def carry_ms(self, action: Action, input_ms: int | None = None) -> int:
+        """What a dropped action cost the run: its gap, its own hold and the input child's wall time (B2 fix C M1), so the survivors keep
+        their times. ``input_ms`` is that wall time frozen for one shrink (N1); None reads the live mean."""
+        wall_ms = input_ms if input_ms is not None else int(round(self.input_s * 1000))
+        return action.gap_ms + int(round(_hold_s(action) * 1000)) + wall_ms
 
     def estimate_s(self, last_t_ms: int, n_inputs: int, watch_s: float) -> float:
         return self.reset_s + last_t_ms / 1000.0 + n_inputs * self.input_s + watch_s + self.input_s  # + the tail's one link shot
@@ -358,6 +360,8 @@ class ConsoleBackend:
                 raise _Halt("latched", f"the hang report could not be read ({exc})") from exc
             signature = sigmod.from_hang(rows)
             if not signature[2]:  # an empty name set would match any hang: it is not a target finding (B2 fix C m1)
+                if not any(row.get("frames") or row.get("pc") for row in rows):  # no thread's registers were read: unclear, UNKNOWN (B2 fix D N4)
+                    raise _Halt("latched", "the hang's threads could not be read")
                 self._event(run, "suspected_hang")
                 return
             self._record_stop(run, Outcome(signature, self._ms(run), "hang", {"threads": result.data.get("threads")}, "detachable"))
@@ -438,10 +442,11 @@ class ConsoleBackend:
                 return
             if "hang" in self.cfg.targets:
                 await self._hang(run)
-        await self._shot(run)  # B2 fix C B1: a short replay may never reach a due shot, so the HOME look is taken here for every run
-        if run.end is not None:
+        if await self._check_catch(run):  # B2 fix D N2: a recorded hang, stop or exit is never overwritten by the look, and nothing more is sent
             return
-        await self._check_catch(run)
+        await self._shot(run)  # B2 fix C B1: a short replay may never reach a due shot, so the HOME look is taken here for every run
+        if run.end is None:
+            await self._check_catch(run)
 
     # ---- the three public runs ---------------------------------------------------------------------------------------------
     async def explore(self, seconds: int, gen: Iterable[Action], *, seed: int) -> RunLog:

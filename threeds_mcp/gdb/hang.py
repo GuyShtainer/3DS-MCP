@@ -182,6 +182,7 @@ def thread_report(stop: Any, threads: list[dict[str, Any]], frames_of: Callable[
             rows.append(row)
             continue
         row["pc"] = regs.get("pc", 0)
+        row["lr"] = regs.get("lr", 0)
         if "error" in entry:  # the registers came, the stack did not (N1)
             row["error"] = entry["error"]
         pretend = SimpleNamespace(thread=entry.get("id"), registers=regs)  # the hook picks the entry named by ``thread``
