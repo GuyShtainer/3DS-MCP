@@ -166,3 +166,130 @@ def spy_detector(monkeypatch: Any, log: OrderLog) -> None:
         return detect
 
     monkeypatch.setattr("threeds_mcp.server.wiring._detector", make)
+
+
+# ---------------------------------------------------------------------------------------------- HW2: the batch loop (run_hardware)
+class LoggedGuard(FakeGuard):
+    """``FakeGuard`` whose ``aclose`` is one ``aclose`` event, so one list shows ``aclose`` before ``lock.release``."""
+
+    async def aclose(self) -> None:
+        self.log.add("aclose")
+        await super().aclose()
+
+
+class _FakeLock:
+    def __init__(self, log: OrderLog) -> None:
+        self.log = log
+
+    def release(self) -> None:
+        self.log.add("lock.release")
+
+
+class Script:
+    """What the dispatcher answers for one recipe: ``start`` once, each of ``nexts`` in turn (the last repeats), ``end`` once.
+    ``verdict`` is what the (faked) judge reads from the run folder named in the end result; ``on_end`` runs after the end call
+    (a place to play Guy: take the lease away, set a latch)."""
+
+    def __init__(self, start: Any = None, nexts: list[Any] | None = None, end: Any = None, verdict: str = "PASS",
+                 on_end: Callable[[], None] | None = None) -> None:
+        self.start = start or ok_result()
+        self.nexts = list(nexts or [ok_result(done=True)])
+        self.end = end
+        self.verdict = verdict
+        self.on_end = on_end
+
+
+def ok_result(**data: Any) -> Any:
+    from threeds_mcp.server.results import ResultClass, ToolResult  # noqa: PLC0415
+
+    return ToolResult(ResultClass.OK, text="ok", data=dict(data))
+
+
+def bad_result(cls: str, reason: str = "internal", text: str = "x", **data: Any) -> Any:
+    from threeds_mcp.server.results import Reason, ResultClass, ToolResult  # noqa: PLC0415
+
+    return ToolResult(ResultClass(cls), Reason(reason), text, dict(data))
+
+
+class FakeDispatcher:
+    """Scripted ``n3ds_recipe_start`` / ``next`` / ``end`` results per recipe name. It consumes the runner's real fence on every call, so
+    ``calls`` holds each call with whether the fence was armed for it; an unarmed call gets a REFUSED result."""
+
+    def __init__(self, log: OrderLog, fence: Any, scripts: dict[str, Script]) -> None:
+        self.log = log
+        self.fence = fence
+        self.scripts = scripts
+        self.calls: list[tuple[str, dict[str, Any], bool]] = []
+        self.current = ""
+        self.raise_on: str | None = None  # a tool name whose call raises RuntimeError
+        self.hang_on: str | None = None  # a tool name whose call waits forever (cancel tests)
+        self.slots: dict[str, Any] = {}
+        self.verdicts: dict[str, str] = {}
+
+    def tools(self) -> list[str]:
+        return [name for name, _args, _armed in self.calls]
+
+    async def call(self, spec: Any, kwargs: Any, console: Any, tool_use_id: Any) -> Any:
+        import anyio  # noqa: PLC0415
+
+        tool = spec.name
+        verdict = await self.fence.consume(tool)
+        self.calls.append((tool, dict(kwargs), verdict.allowed))
+        if not verdict.allowed:
+            return bad_result("REFUSED", "bad_argument")
+        if self.raise_on == tool:
+            raise RuntimeError("runner bug")
+        if self.hang_on == tool:
+            await anyio.sleep_forever()
+        if tool == "n3ds_recipe_start":
+            self.current = kwargs["recipe"]
+            return self.scripts[self.current].start
+        script = self.scripts[self.current]
+        if tool == "n3ds_recipe_next":
+            return script.nexts.pop(0) if len(script.nexts) > 1 else script.nexts[0]
+        name = f"run-{self.current.replace('/', '-')}"
+        self.verdicts[name] = script.verdict
+        result = script.end or ok_result(verdict=script.verdict, folder=f"runs/{name}", first_line="")
+        if script.on_end is not None:
+            script.on_end()
+        return result
+
+
+def fake_hardware_start(log: OrderLog, guard: FakeGuard, scripts: dict[str, Script], *, segments: int = 2, lease_required_s: float = 100.0,
+                        latch: list[str | None] | None = None, identity: Any = None) -> Any:
+    """A ``HardwareStart`` built from fakes: no ``start_hardware`` run. Returns it; the fake dispatcher is ``start.dispatcher``."""
+    from pathlib import Path as _Path  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from threeds_mcp.runcli.fence import RecipeRunnerFence  # noqa: PLC0415
+    from threeds_mcp.runcli.hwstart import HardwareStart, runner_identity  # noqa: PLC0415
+
+    fence = RecipeRunnerFence()
+    held = latch if latch is not None else [None]
+    slot = SimpleNamespace(
+        registry=SimpleNamespace(spec=lambda tool: SimpleNamespace(name=tool)),
+        gate=SimpleNamespace(latch_reason=lambda: held[0], lock=_FakeLock(log)),
+        wiring=SimpleNamespace(console=SimpleNamespace(files=SimpleNamespace(close=lambda: log.add("files.close")))),
+    )
+    dispatcher = FakeDispatcher(log, fence, scripts)
+    dispatcher.slots = {"n1": slot}
+    plans = [SimpleNamespace(lease_required_s=lease_required_s, segments=segments) for _ in scripts]
+    return HardwareStart(dispatcher, slot, "n1", guard, fence, identity or runner_identity(), plans, 600.0, _Path("runs"), (), 0)
+
+
+def fake_selected(*names: str) -> list[Any]:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    return [SimpleNamespace(entry=SimpleNamespace(app=n.split("/")[0], name=n.split("/")[1], source="repo"), loaded=None, label=n)
+            for n in names]
+
+
+def fake_judge(start: Any) -> Callable[..., Any]:
+    """Stand-in for ``report_runs_with_sha``: the verdict the dispatcher recorded for the named run folder."""
+    from threeds_mcp.runcli.codes import Outcome, Verdict  # noqa: PLC0415
+
+    def judge(names: Any, root: Any, loader: Any) -> Any:
+        name = names[0]
+        return [Outcome(name, name, "repo", Verdict(start.dispatcher.verdicts[name]), run_public=name, run_private=name)], {}
+
+    return judge
