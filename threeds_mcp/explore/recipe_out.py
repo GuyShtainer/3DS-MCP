@@ -1,6 +1,6 @@
 """Write an explore finding's minimal input log as a K7 recipe (B2 plan sections 6 and 7).
 
-The recipe goes to ``<state dir>/recipes/<app>/x<yymmddhhmm>-<n>.toml`` and never into a repo, since it names the app. It runs
+The recipe goes to ``<state dir>/recipes/<app>/x<yymmddhhmmss>-<n>-<hex>.toml`` and never into a repo, since it names the app. It runs
 ``processes``, then ``launch`` under a catch, then the inputs, then one check that proves the finding, and ends with ``catch_end``.
 It carries no ``needs`` and no ``reset`` or ``close``. The writer parses its own text with the real schema and hands the parsed
 recipe to the caller's plan check; a recipe that does not parse and plan is not saved, and ``RecipeOut.note`` says why.
@@ -9,6 +9,7 @@ recipe to the caller's plan check; a recipe that does not parse and plan is not 
 from __future__ import annotations
 
 import os
+import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,8 +26,9 @@ from threeds_mcp.script import SCRIPT_MAX_MS
 SLEEP_GAP_MS = 1000  # a gap this long or longer becomes a ``sleep`` step; a shorter one is dropped (each step is its own call)
 PACKED = frozenset({"press", "chord", "stick", "cstick"})
 CHECKED = frozenset({"fault", "panic", "hang"})  # the kinds a check step can prove
-HANG_CHECK = {"seconds": 3, "source": "probe", "expect": "hung"}
+HANG_CHECK = {"seconds": 3, "source": "probe", "expect": "alive"}  # asserts the fixed state: the recipe FAILs while the hang is in
 COMMENT_MAX = 300
+NAME_TRIES = 5  # a taken name draws a new suffix; only five taken in a row ends the save
 
 
 @dataclass(frozen=True)
@@ -179,19 +181,23 @@ def write_recipe(
     steps = [{"do": "processes"}, {"do": "launch", "catch": True}, *pack([s.action for s in log.sent]), *_check_step(finding.kind)]
     if len(steps) > MAX_STEPS or MAX_FINALLY < 1:
         return RecipeOut(None, None, f"too long for a recipe: {len(steps)} steps", len(steps))
-    stamp = (now or datetime.now()).strftime("%y%m%d%H%M")
-    name = f"x{stamp}-{int(finding.n)}"
-    try:
-        text = render(name, manifest, finding, steps)
-        recipe = parse_recipe(name, text.encode("ascii"))
-        check(recipe)
-    except (RecipeError, TypeError, ValueError) as exc:
-        return RecipeOut(None, None, f"not saved, the recipe does not plan: {printable(exc, 300)}", len(steps))
-    try:
-        path = _save(root, manifest.name, name, text)
-    except FileExistsError:
-        return RecipeOut(None, None, f"not saved: {name} already exists", len(steps))
-    except OSError as exc:
-        return RecipeOut(None, None, f"not saved: {printable(exc, 200)}", len(steps))
+    stamp = (now or datetime.now()).strftime("%y%m%d%H%M%S")
+    for attempt in range(NAME_TRIES):
+        name = f"x{stamp}-{int(finding.n)}-{secrets.token_hex(2)}"
+        try:
+            text = render(name, manifest, finding, steps)
+            recipe = parse_recipe(name, text.encode("ascii"))
+            check(recipe)
+        except (RecipeError, TypeError, ValueError) as exc:
+            return RecipeOut(None, None, f"not saved, the recipe does not plan: {printable(exc, 300)}", len(steps))
+        try:
+            path = _save(root, manifest.name, name, text)
+            break
+        except FileExistsError:
+            continue  # O_EXCL kept the other recipe; draw another name
+        except OSError as exc:
+            return RecipeOut(None, None, f"not saved: {printable(exc, 200)}", len(steps))
+    else:
+        return RecipeOut(None, None, f"not saved: {NAME_TRIES} names in a row already exist", len(steps))
     note = None if finding.kind in CHECKED else f"saved with no check step: a {finding.kind} finding has nothing a check can prove"
     return RecipeOut(f"{manifest.name}/{name}", path, note, len(steps))

@@ -89,6 +89,9 @@ async def backup_save(files: _SaveFiles, manifest: Any, run_dir: Path, *, cap_by
         raise Refused(exc.reason, f"explore refused: the save backup failed ({exc.text})") from exc
     except Refused as exc:
         raise Refused(exc.reason, f"explore refused: the save backup could not be made ({exc.text})") from exc
+    short = [f.path for f in copy.files if f.status == "copied" and f.tail == "one_byte_missing"]
+    if short:
+        raise _refuse(f"explore refused: the save backup of {', '.join(short)} is one byte short (Luma cannot return a trailing #, $, * or }})")
     rows = tuple((f.path, f.length, f.sha1) for f in copy.files if f.status == "copied" and f.sha1 is not None)
     if not rows or copy.total_bytes <= 0:
         raise _refuse("explore refused: the manifest declares a save but no save file could be backed up (list it in saves)")

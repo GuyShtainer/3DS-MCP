@@ -79,3 +79,10 @@ async def test_save_size_zero_skips_the_backup(tmp_path):
     card = Card({SAVE: b"x"})
     assert await backup_save(card, saved_manifest(save_size=0), tmp_path, cap_bytes=CAP) is None
     assert card.log == [] and not (tmp_path / "save-copy").exists()
+
+
+async def test_a_copy_short_by_one_byte_refuses(tmp_path):
+    card = Card({SAVE: b"x" * 99 + b"}"})  # Luma cannot return a trailing }: the tail is unverifiable by one byte
+    with pytest.raises(Refused) as info:
+        await backup_save(card, saved_manifest(), tmp_path, cap_bytes=CAP)
+    assert "one byte short" in info.value.text
