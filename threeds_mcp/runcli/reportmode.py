@@ -187,12 +187,17 @@ def _latched(folder: Path) -> tuple[bool, str] | None:
     if not isinstance(summary, dict):
         return None
     count = summary.get("unknown")
+    verdict = str(end.get("verdict"))
     flying = summary.get("in_flight_at_end", 0)
+    # m-k: an end line written before B1'' has neither key; unless it says PASS (which passed the old checks), what was in
+    # flight or latched at its end cannot be known, so it reads as latched.
+    legacy = ("in_flight_at_end" not in summary or "latch_at_end" not in summary) and verdict != Verdict.PASS.value
     latched = bool(
         (isinstance(count, int) and count > 0) or summary.get("first_latch") or summary.get("latch_history")
         or summary.get("latch_at_end") or isinstance(flying, bool) or not isinstance(flying, int) or flying != 0
+        or legacy
     )  # fmt: skip
-    return latched, str(end.get("verdict"))
+    return latched, verdict
 
 
 _SEVERITY = {"PASS": 0, "UNPROVEN": 1, "FAIL": 2}

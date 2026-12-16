@@ -134,3 +134,28 @@ def test_mj_find_baseline_reports_the_skipped_ids(tmp_path):
     got = batch_module.find_baseline(index, "hardware", "20261203T000000Z-hardware", "last")
     assert got is not None and got[batch_module.SKIPPED_KEY] == ["20261202T000000Z-hardware"]
     assert json.dumps(got)
+
+
+def _strip_new_keys(root: Path, name: str) -> None:
+    """Make the run's end line look like one written before B1'' (no in_flight_at_end, no latch_at_end)."""
+    path = root / name / "transcript.jsonl"
+    lines = path.read_text().splitlines()
+    end = json.loads(lines[-1])
+    for key in ("in_flight_at_end", "latch_at_end"):
+        end["summary"].pop(key, None)
+    path.write_text("\n".join([*lines[:-1], json.dumps(end)]) + "\n")
+
+
+def test_mk_a_legacy_unproven_end_line_without_the_new_keys_is_unknown(tmp_path):
+    root = _root(tmp_path)
+    name = _plain_run(root, [0], end="UNPROVEN")
+    _strip_new_keys(root, name)
+    got = report_runs([name], root, FakeLoader(ROWS))
+    assert got[0].verdict is Verdict.UNKNOWN and _codes(got) == (3, 3)
+
+
+def test_mk_a_legacy_pass_end_line_without_the_new_keys_still_passes(tmp_path):
+    root = _root(tmp_path)
+    name = _plain_run(root, [0], end="PASS")
+    _strip_new_keys(root, name)
+    assert report_runs([name], root, FakeLoader(ROWS))[0].verdict is Verdict.PASS
