@@ -33,8 +33,8 @@ SECRET_TOKENS = frozenset({
     "password", "passwd", "pwd", "passphrase", "secret", "token", "apikey", "cookie", "bearer", "pin",
     "credential", "credentials", "authorization",
 })  # fmt: skip
-SECRET_PAIRS = frozenset({("api", "key"), ("private", "key"), ("access", "key"), ("session", "id"), ("bind", "code")})
-SECRET_WHOLE = frozenset({"auth", "code"})
+SECRET_PAIRS = frozenset({("api", "key"), ("private", "key"), ("access", "key"), ("session", "id"), ("bind", "code"), ("host", "digest")})  # kept equal to run/redact.py (a test checks)
+SECRET_WHOLE = frozenset({"auth", "code", "peer", "host", "addr"})  # `peer`/`host`/`addr`: a console address (MULTI-CONSOLE 2.7)
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SPLIT = re.compile(r"[\s_.\-]+")
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+")
