@@ -1,4 +1,4 @@
-"""B5 N1a: the HTTP stub (T1-T5, T9 for stub.py, T14 for every netfix module). Real loopback sockets."""
+"""B5 N1a/N1b: the stub (T1-T8, T9 for stub.py, T14 for every netfix module). Real loopback sockets."""
 from __future__ import annotations
 
 import ast
@@ -25,8 +25,8 @@ NETFIX = ROOT / "threeds_mcp" / "netfix"
 class Harness:
     """A stub on its own thread and loop, the way the host will run it."""
 
-    def __init__(self, plan, log=None):
-        self.stub = Stub(plan, log=log)
+    def __init__(self, plan, log=None, **kwargs):
+        self.stub = Stub(plan, log=log, **kwargs)
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -45,8 +45,8 @@ class Harness:
 def harness():
     made = []
 
-    def make(plan=PLAN, log=None):
-        item = Harness(plan, log)
+    def make(plan=PLAN, log=None, **kwargs):
+        item = Harness(plan, log, **kwargs)
         made.append(item)
         return item
     yield make
@@ -183,6 +183,163 @@ def test_t5_failed_rebind_is_failed_and_stops_the_stub(harness):
         taker.close()
     assert caught.value.reason == "net_port_busy"
     assert item.stub.state == "failed" and item.stub.failed_reason == "net_port_busy"
+
+
+def tcp_talk(port, data, timeout=2.0):
+    """Send ``data``, return what comes back until the stub closes (or the timeout passes)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(data)
+        try:
+            return read_all(sock)
+        except socket.timeout:
+            return b"<timeout>"
+
+
+def udp_talk(port, data, timeout=0.5):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(data, ("127.0.0.1", port))
+        try:
+            return sock.recvfrom(4096)[0]
+        except socket.timeout:
+            return None
+
+
+def test_t6_tcp_and_udp_exchanges_match_by_prefix_and_count_off_script(harness):
+    item = harness()
+    raw, echo = item.ports["raw"], item.ports["echo"]
+    assert tcp_talk(raw, b"HELLO") == b"OLLEH"
+    assert tcp_talk(raw, b"HELLO and more bytes") == b"OLLEH"        # prefix, not equality
+    assert udp_talk(echo, b"HELLO") == b"OLLEH"
+    assert item.stub.counters()["unexpected"] == 0
+    assert tcp_talk(raw, b"NOPE") == b""                              # off-script TCP closes
+    assert item.stub.counters()["unexpected"] == 1
+    assert udp_talk(echo, b"NOPE") is None                            # off-script UDP is silent
+    assert item.stub.counters()["unexpected"] == 2
+    routes = item.stub.counters()["routes"]
+    assert routes["raw/hello"]["requests"] == 2 and routes["echo/hello"]["requests"] == 1
+
+
+def test_t6_tcp_and_udp_faults_follow_their_columns(harness):
+    plan = {"format": 1, "max_s": 60, "services": [
+        {"name": "raw", "kind": "tcp", "port": 0, "exchanges": [
+            {"id": "d", "expect_hex": "41", "replies": [{"fault": "drop", "after_bytes": 3, "data_b64": "QUJDREVGRw=="}]},
+            {"id": "t", "expect_hex": "42", "replies": [{"fault": "timeout"}]}]},
+        {"name": "echo", "kind": "udp", "port": 0, "exchanges": [
+            {"id": "s", "expect_hex": "41", "replies": [{"fault": "slow", "first_byte_ms": 300, "rate_bps": 1000,
+                                                         "data_b64": "eg=="}]},
+            {"id": "t", "expect_hex": "42", "replies": [{"fault": "timeout"}]}]}]}
+    item = harness(plan)
+    with socket.create_connection(("127.0.0.1", item.ports["raw"]), timeout=2) as sock:
+        sock.sendall(b"A")
+        time.sleep(0.4)
+        assert sock.recv(10) == b"ABC"
+        with pytest.raises(ConnectionResetError):
+            sock.recv(10)
+    with socket.create_connection(("127.0.0.1", item.ports["raw"]), timeout=0.5) as sock:
+        sock.sendall(b"B")
+        with pytest.raises(socket.timeout):
+            sock.recv(10)
+    started = time.monotonic()
+    assert udp_talk(item.ports["echo"], b"A", timeout=2) == b"z"
+    assert time.monotonic() - started >= 0.3                          # slow is a delay only on UDP
+    assert udp_talk(item.ports["echo"], b"B") is None
+    routes = item.stub.counters()["routes"]
+    assert [routes[k]["faults_served"] for k in ("raw/d", "raw/t", "echo/s", "echo/t")] == [1, 1, 1, 1]
+    assert item.stub.counters()["unexpected"] == 0
+
+
+REPLAY = ROOT / "tests/data/netfix/replay_basic.jsonl"
+
+
+def test_t7_replay_serves_in_order_and_an_out_of_order_request_is_unexpected(harness):
+    rows = script.load_replay(REPLAY)
+    item = harness(PLAN, replay=rows)
+    api = item.ports["api"]
+    assert [fetch(api, "/ping")[0], fetch(api, "/data")[0], fetch(api, "/data", "POST")[0]] == [200, 200, 201]
+    assert item.stub.counters()["unexpected"] == 0
+    assert fetch(api, "/ping")[0] == 404                              # the file is used up
+    assert item.stub.counters()["unexpected"] == 1
+    assert tcp_talk(item.ports["raw"], b"HELLO") == b"OLLEH"          # tcp and udp replay too
+    assert udp_talk(item.ports["echo"], b"HELLO") == b"OLLEH"
+    assert item.stub.counters()["unexpected"] == 1
+
+
+def test_t7_swapped_replay_is_404_counted_and_does_not_advance(harness):
+    item = harness(PLAN, replay=script.load_replay(REPLAY))
+    api = item.ports["api"]
+    assert fetch(api, "/data")[0] == 404                              # second row asked first
+    assert item.stub.counters()["unexpected"] == 1
+    assert fetch(api, "/ping")[2] == b"pong"
+    assert fetch(api, "/data")[2] == b'{"items": [1, 2, 3]}'
+
+
+def test_replay_for_an_unknown_service_is_refused():
+    with pytest.raises(PlanError):
+        Stub(PLAN, replay=[{"service": "ghost", "seq": 0, "method": "GET", "path": "/", "reply": {"status": 200}}])
+
+
+def test_t8_a_non_allowed_peer_gets_no_bytes_and_is_counted_rejected(harness):
+    seen = []
+    item = harness(log=seen.append, peer="::1")                       # the client comes from 127.0.0.1
+    with request(item.ports["api"], "/ping") as sock:
+        assert read_all(sock) == b""
+    assert tcp_talk(item.ports["raw"], b"HELLO") == b""
+    assert udp_talk(item.ports["echo"], b"HELLO") is None
+    time.sleep(0.2)
+    counts = item.stub.counters()
+    assert counts["rejected"] == 3 and counts["unexpected"] == 0
+    assert seen == []                                                 # the log hook is not called
+
+
+def test_t8_the_allowed_peer_is_served(harness):
+    item = harness(peer="127.0.0.1")
+    assert fetch(item.ports["api"], "/ping")[2] == b"pong"
+    assert item.stub.counters()["rejected"] == 0
+
+
+def wait_for(check, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if check():
+            return True
+        time.sleep(0.05)
+    return check()
+
+
+def test_lifetime_bound_calls_on_lifetime_once(harness):
+    calls = []
+    plan = dict(PLAN, max_s=0.3)
+    harness(plan, on_lifetime=lambda: calls.append(time.monotonic()))
+    assert wait_for(lambda: calls, 3)
+    time.sleep(1.5)
+    assert len(calls) == 1
+
+
+def test_lifetime_default_and_cap():
+    plan = {k: v for k, v in PLAN.items() if k != "max_s"}
+    assert Stub(plan).max_s == 1800
+    assert Stub(dict(PLAN, max_s=99999)).max_s == 7200
+
+
+def test_latch_poll_calls_on_latch_once_with_the_reason(harness):
+    reasons = []
+    state = {"reason": None}
+    harness(latch_reason=lambda: state["reason"], on_latch=reasons.append)
+    time.sleep(1.3)
+    assert reasons == []
+    state["reason"] = "console_latched"
+    assert wait_for(lambda: reasons, 3)
+    time.sleep(1.3)
+    assert reasons == ["console_latched"]
+
+
+def test_a_stub_without_hooks_or_a_failing_hook_keeps_serving(harness):
+    def boom():
+        raise RuntimeError("x")
+    item = harness(dict(PLAN, max_s=0.2), on_lifetime=boom)
+    time.sleep(0.6)
+    assert fetch(item.ports["api"], "/ping")[2] == b"pong"
 
 
 def test_phase_fault_overrides_the_route_until_cleared(harness):

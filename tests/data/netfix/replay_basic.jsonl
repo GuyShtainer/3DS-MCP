@@ -1,0 +1,5 @@
+{"service": "api", "method": "GET", "path": "/ping", "status": 200, "body": "pong"}
+{"service": "api", "method": "GET", "path": "/data", "status": 200, "body": "{\"items\": [1, 2, 3]}"}
+{"service": "api", "method": "POST", "path": "/data", "status": 201, "body": "stored"}
+{"service": "raw", "expect": "HELLO", "data": "OLLEH"}
+{"service": "echo", "expect": "HELLO", "data": "OLLEH"}
