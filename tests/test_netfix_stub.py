@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from threeds_mcp.netfix import script
 from threeds_mcp.netfix import stub as stub_mod
 from threeds_mcp.netfix.stub import PlanError, Stub, StubFailed
 
@@ -218,6 +219,17 @@ def test_faults_that_do_not_fit_are_refused_at_load():
     _bad(lambda p: p["services"][0]["routes"][0]["replies"].__setitem__(0, {"fault": "refuse"}))
     _bad(lambda p: p["phases"].append({"name": "u", "service": "echo", "fault": "refuse"}))
     _bad(lambda p: p["services"][0]["routes"][0]["replies"].__setitem__(0, {"body_b64": "!!"}))
+
+
+def test_then_takes_only_repeat_last():
+    _bad(lambda p: p["services"][0]["routes"][1].update(then="fault", then_fault={"fault": "status", "code": 503}))
+    _bad(lambda p: p["services"][0]["routes"][1].update(then="unexpected"))
+    _bad(lambda p: p["services"][1]["exchanges"][0].update(then="fault"))
+    _bad(lambda p: p["services"][0]["routes"][1].update(then="repeat_last", then_fault={"fault": "status", "code": 503}))
+
+
+def test_stub_then_equals_the_loader_then():
+    assert stub_mod.THEN == script.THEN == ("repeat_last",)
 
 
 def test_the_basic_plan_loads():

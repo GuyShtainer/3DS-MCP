@@ -5,6 +5,7 @@ threeds_mcp import. It reads only the JSON plan (B5 plan, Appendix B). The calle
 asyncio loop: ``await stub.start()`` and ``await stub.stop()`` run on it; ``set_phase`` and
 ``counters`` may be called from any other thread. Nothing here opens an outbound connection.
 TCP and UDP services are validated at load but served by the next part (N1b).
+``then`` is ``repeat_last`` only (B5 ruling 2026-12-18).
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 HEADER_CAP = 16 * 1024
 BODY_CAP = 64 * 1024
 IDLE_S = 10.0
+THEN = ("repeat_last",)
 FAULTS = ("status", "timeout", "slow", "drop", "refuse")
 # fault -> protocols it fits (plan 2.2 table); "refuse" is a phase fault only.
 FAULT_KINDS = {
@@ -113,19 +115,25 @@ def validate_plan(plan: Mapping[str, Any]) -> None:
                 where = f"service {name} route {route.get('id')!r}"
                 if not str(route.get("path", "")).startswith("/"):
                     raise PlanError(f"{where}: path must start with /")
-                if route.get("then", "repeat_last") not in ("repeat_last", "fault", "unexpected"):
-                    raise PlanError(f"{where}: unknown then {route.get('then')!r}")
+                _check_then(route, where)
                 _check_replies(route.get("replies"), kind, where)
-                if route.get("then") == "fault":
-                    _check_fault(route.get("then_fault", {}), kind, f"{where} then_fault", phase=False)
         else:
             for exchange in service.get("exchanges", []):
-                _check_replies(exchange.get("replies"), kind, f"service {name} exchange {exchange.get('id')!r}")
+                where = f"service {name} exchange {exchange.get('id')!r}"
+                _check_then(exchange, where)
+                _check_replies(exchange.get("replies"), kind, where)
     for phase in plan.get("phases", []):
         where = f"phase {phase.get('name')!r}"
         if phase.get("service") not in kinds:
             raise PlanError(f"{where}: unknown service {phase.get('service')!r}")
         _check_fault(phase, kinds[phase["service"]], where, phase=True)
+
+
+def _check_then(item: Mapping[str, Any], where: str) -> None:
+    if item.get("then", THEN[0]) not in THEN:
+        raise PlanError(f"{where}: then must be repeat_last, got {item.get('then')!r}")
+    if "then_fault" in item:
+        raise PlanError(f"{where}: then_fault is not allowed; end the reply list with the fault")
 
 
 def _response(status: int, body: bytes) -> bytes:
@@ -140,7 +148,6 @@ class _Route:
         self.method = str(spec.get("method", "*")).upper()
         self.path = str(spec["path"])
         self.then = spec.get("then", "repeat_last")
-        self.then_fault = spec.get("then_fault", {})
         self.replies: List[Mapping[str, Any]] = list(spec["replies"])
         self.requests = 0
         self.faults = 0
@@ -351,13 +358,8 @@ class Stub:
             reply = phase
         elif number < len(route.replies):
             reply = route.replies[number]
-        elif route.then == "repeat_last":
+        else:
             reply = route.replies[-1]
-        elif route.then == "fault":
-            reply = route.then_fault
-        if reply is None:
-            await self._plain(writer, 404, service, method, path, unexpected=True)
-            return
         fault = reply.get("fault")
         status = int(reply.get("code", 0) if fault == "status" else reply.get("status", 200))
         body = base64.b64decode(reply.get("body_b64", ""))
