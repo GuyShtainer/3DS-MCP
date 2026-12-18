@@ -212,7 +212,7 @@ async def test_t8_the_guard_closes_before_the_locks_on_pass_fail_exception_and_c
         await hung.run()
     assert hung.releases_after_aclose() and hung.guard.closes == 1
     assert hung.disp.calls[-1][1] == {"note": "batch stopped: interrupted"}
-    assert [o.verdict for o in hung.outcomes] == []  # the tally the caller reads after a cancel
+    assert [(o.verdict, o.cause) for o in hung.outcomes] == [(Verdict.NOT_RUN, "interrupted")] * 3  # every chosen recipe has an outcome
 
 
 def test_t8_a_real_sigterm_cancels_the_batch_and_the_cleanup_runs_and_the_old_handlers_return(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,3 +291,41 @@ async def test_t11d_the_bind_code_reaches_only_the_say_line(monkeypatch: pytest.
     assert code not in caplog.text and code not in written and code not in repr(out)
     assert sum(code in line for line in world.said) == 1  # still only the bind-code line
     assert not any("lease_s" in line or "protocol" in line or "GuardStatus" in line for line in world.said)
+
+
+async def test_m1_a_cancel_that_latches_gives_one_unknown_and_the_rest_not_run_and_exit_three(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Batch(monkeypatch)
+    run.disp.hang_on = "n3ds_recipe_next"
+    run.disp.latch_on_cancel = run.disp.latch_cell
+    with anyio.move_on_after(0.2):
+        await run.run()
+    assert [(o.verdict, o.cause) for o in run.outcomes] == [(Verdict.UNKNOWN, "latch")] + [(Verdict.NOT_RUN, "interrupted")] * 2
+    assert exit_code(run.outcomes, allow_unproven=False, fail_on_diff=False, refused_before_run=False, runner_error=False, interrupted=True) == 3
+    from threeds_mcp.runcli.report import write_junit
+    from threeds_mcp.runcli.scrub import Scrub
+
+    target = Path(os.environ["HOME"]) / "m1.xml"
+    write_junit(target, run.outcomes, Scrub(host="", console_id="", known=[]), mode="hardware")
+    assert target.read_text(encoding="utf-8").count("<testcase") == 3
+
+
+async def test_m1_a_refused_end_after_an_unknown_step_is_unknown_not_not_run(batch: Batch) -> None:
+    batch.scripts[NAMES[0]].nexts = [bad_result("UNKNOWN", "link_lost")]
+    batch.scripts[NAMES[0]].end = bad_result("REFUSED", "busy")
+    out = await batch.run()
+    assert [(o.verdict, o.cause) for o in out] == [(Verdict.UNKNOWN, "unknown"), (Verdict.NOT_RUN, "unknown"), (Verdict.NOT_RUN, "unknown")]
+    assert batch.code() == 3
+    assert batch.disp.calls[-1][1] == {"note": "batch stopped: interrupted"}  # the finally still retried the end
+
+
+async def test_m1_a_start_refused_with_latch_set_is_unknown_and_exit_three(batch: Batch) -> None:
+    batch.scripts[NAMES[0]].start = bad_result("REFUSED", "latch_set")
+    out = await batch.run()
+    assert [(o.verdict, o.cause) for o in out] == [(Verdict.UNKNOWN, "latch"), (Verdict.NOT_RUN, "latch"), (Verdict.NOT_RUN, "latch")]
+    assert batch.code() == 3
+
+
+async def test_m1_a_latch_only_in_the_gate_stops_before_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Batch(monkeypatch, latch=["latch-pending record"])  # the guard's status has no latch; the gate's records do
+    out = await run.run()
+    assert out[0].verdict is Verdict.UNKNOWN and out[0].cause == "latch" and run.disp.calls == [] and run.code() == 3

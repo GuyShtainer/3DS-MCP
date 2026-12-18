@@ -92,7 +92,7 @@ def test_every_hardware_not_run_cause_survives_the_scrub() -> None:
     """CL2 finding 1: the causes the hardware path emits (hardware.py literals and every hwstart refusal cause) are not blanked."""
     from threeds_mcp.runcli.hwstart import CAUSES as START_CAUSES
 
-    emitted = set(START_CAUSES) | {"guard", "latch", "lease", "unknown", "start", "end", "stopped"}
+    emitted = set(START_CAUSES) | {"guard", "latch", "lease", "unknown", "start", "end", "stopped", "interrupted"}
     scrub = _scrub()
     for cause in sorted(emitted):
         out = scrub.outcome(Outcome("app/x", "x", "repo", Verdict.NOT_RUN, cause=cause))

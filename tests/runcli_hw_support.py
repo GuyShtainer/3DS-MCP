@@ -223,6 +223,8 @@ class FakeDispatcher:
         self.current = ""
         self.raise_on: str | None = None  # a tool name whose call raises RuntimeError
         self.hang_on: str | None = None  # a tool name whose call waits forever (cancel tests)
+        self.latch_on_cancel: list[str | None] | None = None  # the fake gate's latch cell, set when a hung call is cancelled
+        self.latch_cell: list[str | None] = [None]
         self.slots: dict[str, Any] = {}
         self.verdicts: dict[str, str] = {}
 
@@ -240,7 +242,12 @@ class FakeDispatcher:
         if self.raise_on == tool:
             raise RuntimeError("runner bug")
         if self.hang_on == tool:
-            await anyio.sleep_forever()
+            try:
+                await anyio.sleep_forever()
+            except BaseException:
+                if self.latch_on_cancel is not None:  # the gate's cancel path latches when a step already ran
+                    self.latch_on_cancel[0] = "cancelled mid-step"
+                raise
         if tool == "n3ds_recipe_start":
             self.current = kwargs["recipe"]
             return self.scripts[self.current].start
@@ -273,6 +280,7 @@ def fake_hardware_start(log: OrderLog, guard: FakeGuard, scripts: dict[str, Scri
     )
     dispatcher = FakeDispatcher(log, fence, scripts)
     dispatcher.slots = {"n1": slot}
+    dispatcher.latch_cell = held  # a test sets ``latch_on_cancel = latch_cell`` to model the gate's cancel latch
     plans = [SimpleNamespace(lease_required_s=lease_required_s, segments=segments) for _ in scripts]
     return HardwareStart(dispatcher, slot, "n1", guard, fence, identity or runner_identity(), plans, 600.0, _Path("runs"), (), 0)
 

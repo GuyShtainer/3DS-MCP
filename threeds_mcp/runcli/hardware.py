@@ -24,7 +24,7 @@ from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.exitcode import stop_after
 from threeds_mcp.runcli.reportmode import report_runs_with_sha
 from threeds_mcp.runcli.select import Selected
-from threeds_mcp.server.results import ResultClass, ToolResult
+from threeds_mcp.server.results import Reason, ResultClass, ToolResult
 
 if TYPE_CHECKING:
     from threeds_mcp.runcli.hwstart import HardwareStart
@@ -81,7 +81,7 @@ async def _run_one(start: HardwareStart, item: Selected, plan: Any, inputs: Mapp
     status = await start.guard.status()
     if not status.reachable:
         return _not_run(item, "guard"), "guard"
-    if status.latch:
+    if await _latched(start, status):
         return _unknown(item, "latch"), "latch"
     if not status.bound or (status.lease_s or 0.0) < plan.lease_required_s + LEASE_MARGIN_S:
         return _not_run(item, "lease"), "lease"
@@ -89,12 +89,16 @@ async def _run_one(start: HardwareStart, item: Selected, plan: Any, inputs: Mapp
                                                     "console": start.console_id})  # fmt: skip
     if first.cls is ResultClass.UNKNOWN:
         return _unknown(item, "unknown", reason=_reason(first)), "unknown"
+    if first.cls is ResultClass.REFUSED and first.reason is Reason.LATCH_SET:  # the gate's own latch (memory, records, group), not the guard's
+        return _unknown(item, "latch", reason=_reason(first)), "latch"
     if first.cls is not ResultClass.OK:
         return _not_run(item, "start", reason=_reason(first)), "start"
     batch.open = True
     saw_unknown = await _drive(start, plan, batch)
     ended = await _end(start, NOTE_UNKNOWN if saw_unknown else "")
     if ended.cls is ResultClass.REFUSED:  # BUSY: the run stays open, the finally tries once more
+        if saw_unknown:  # a step was UNKNOWN: plan 2.4, exit 3 wins over everything
+            return _unknown(item, "unknown", reason=_reason(ended)), "unknown"
         return _not_run(item, "end", reason=_reason(ended)), "end"
     batch.open = False
     if ended.cls is not ResultClass.OK:  # the end could not be written: nothing to judge
@@ -151,9 +155,24 @@ async def run_hardware(start: HardwareStart, selected: Sequence[Selected], input
                 if batch.open:
                     with contextlib.suppress(Exception):
                         await _end(start, NOTE_INTERRUPTED)
+                _fill_unrun(start, selected, outcomes)
             finally:
                 await start.close()
     return list(outcomes)
+
+
+def _fill_unrun(start: HardwareStart, selected: Sequence[Selected], outcomes: MutableSequence[Outcome]) -> None:
+    """A cancel or a fault left recipes without an outcome: the one in flight is UNKNOWN when the console is latched (exit 3), else
+    NOT_RUN; every later one is NOT_RUN 'interrupted', so a report lists every recipe that was chosen."""
+    if len(outcomes) >= len(selected):
+        return
+    try:
+        latched = bool(start.slot.gate.latch_reason())
+    except Exception:  # noqa: BLE001 - the latch cannot be read: say nothing worse than the truth we have
+        latched = False
+    item = selected[len(outcomes)]
+    outcomes.append(_unknown(item, "latch") if latched else _not_run(item, "interrupted"))
+    outcomes.extend(_not_run(rest, "interrupted") for rest in selected[len(outcomes):])
 
 
 async def with_signals(body: Callable[[], Awaitable[T]]) -> tuple[T | None, bool]:
@@ -181,6 +200,5 @@ async def with_signals(body: Callable[[], Awaitable[T]]) -> tuple[T | None, bool
                 group.start_soon(run_body, group)
     finally:
         for number, old in previous.items():
-            if old is not None:
-                signal.signal(number, old)
+            signal.signal(number, signal.SIG_DFL if old is None else old)
     return (result[0] if result and not interrupted else None), interrupted
