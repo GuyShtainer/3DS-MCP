@@ -78,6 +78,7 @@ class StepTag:
     final: bool
     acts: bool  # review 2 B1: the step's kind is A or I (passed to ``absorb``)
     retry: bool = False  # v6 (review 4 B2): a drops_link link-back try; point 9 calls ``absorb_try``, not ``absorb``
+    soft: bool = False  # B2 (M4): an expected-failure child (a shot, a hang check); a FAILED one does not raise the parent's worst class
 
 
 class StepToken:
@@ -304,7 +305,10 @@ class GateSession:
         * UNKNOWN: ``latched``, ``latch_seen``, ``latch_error`` and ``played`` are copied and ``settled`` is cleared
           (review 2 m3: the previous step's settle must not stand over an unproven step);
         * always: ``worst_child`` / ``worst_reason`` (a tie keeps the first), ``at_boundary = True``. The child's
-          ``effect_pending`` never leaks."""
+          ``effect_pending`` never leaks.
+
+        B2 (M4): a FAILED child whose tag is ``soft`` does everything above except ``_note_worst``. UNKNOWN and REFUSED are
+        unchanged for a soft child (an UNKNOWN still latches and raises the parent to UNKNOWN)."""
         cls = result.cls
         if step_sent_state(cls, acts=acts, played=child.played, marked=child.state_sent):
             self.mark_state_sent()
@@ -319,7 +323,8 @@ class GateSession:
         else:
             self._copy_unknown_latch(child)
             self.played = self.played or child.played
-        self._note_worst(cls, result.reason)
+        if not (cls is ResultClass.FAILED and tag is not None and tag.soft):
+            self._note_worst(cls, result.reason)
         self.at_boundary = True
 
     def _copy_unknown_latch(self, child: GateSession) -> None:

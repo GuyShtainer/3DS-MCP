@@ -20,6 +20,7 @@ from typing import Any
 import anyio
 
 from threeds_mcp.config import ONE_CONSOLE_ID, console_state_dir, ir_port, resolve_host, state_dir
+from threeds_mcp.explore.tools import ExploreServices, build_explore_tools
 from threeds_mcp.recipes.session import RecipeServices
 from threeds_mcp.recipes.tools import build_recipe_tools
 from threeds_mcp.recipes.soak import build_soak_tools
@@ -154,6 +155,7 @@ def assemble_wiring(wiring: Wiring, *, identity: ServerIdentity | None = None) -
     if wiring.emu_binding is not None:
         wiring.emu_binding.bind(lambda: RecipeServices.from_wiring(wiring, gate, registry))  # K13-BIND: the emulator tool's resolve and hardware seams
     registry.add(*build_recipe_tools(lambda: RecipeServices.from_wiring(wiring, gate, registry), open_probe=registry.set_recipe_probe))  # K7-3: needs the registry, so after assemble
+    registry.add(*build_explore_tools(lambda: ExploreServices.from_wiring(wiring, gate, registry)))  # B2: after the recipe tools
     return registry, gate
 
 

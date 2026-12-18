@@ -87,7 +87,8 @@ TOOL_GROUP: Mapping[str, Group] = _table(
                 "stereo_depth",  # K21
                 "record_video",  # K24
                 "emu_vs_hw",  # K13
-                "group"),  # MC-3: n3ds_group
+                "group",  # MC-3: n3ds_group
+                "explore", "explore_emu"),  # B2
 )  # fmt: skip
 
 SOURCES = ("env", "console.toml", "default", "error")

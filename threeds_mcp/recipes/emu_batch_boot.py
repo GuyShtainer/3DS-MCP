@@ -15,6 +15,10 @@ the whole timeline, the shots are taken at their frames, and the ``--read`` rang
 line comes out on stdout: ``{stopped_by, frames, frame_total, vblanks, wall_s, error, reads, read_errors, shots}``. ``shots`` maps a
 frame number to ``{"top": base64 PNG, "bottom": base64 PNG}``; ``reads`` is a list of hex strings (null where a read failed, the
 reason in ``read_errors`` at the same index). Exit 0 = it ran, 3 = a library error (``error`` has it), 2 = bad arguments.
+B2 explore (default off, so every other run is unchanged): ``--stop-on-fault`` passes ``stop_on_fault=True`` to the run (the batch ends at the
+end of the frame of the first unmapped load or store: ``stopped_by`` ``fault``, and the line gains ``fault`` ``{pc, address, frame}``; the pc
+is approximate), and then a ``guest_error`` stop also puts the library's ``message`` on the line. ``--exact-inputs`` passes ``exact_inputs=True``
+(every guest read of the pad sees the input of its own frame). Both need our core lazpy.3 or later; an older core ends exit 3 with the library's error.
 Without a state the SD seed is not this script's business: the caller put the files into ``DIR/sys/Azahar/sdmc`` before the job.
 
 States (EMU-STATES B1): ``--state PATH`` boots from a saved state (libazahar-py's ``Emulator(state=)``); a state boot clears the SD
@@ -149,15 +153,34 @@ def write_audio(result, path="audio.wav"):
     return rate, len(raw) // 4
 
 
-def run_timeline(lib, emu, doc, wall, reads):
+def fault_line(result):
+    """The result's first memory fault as ``{pc, address, frame}``, or None (also for a library result that has no ``fault``)."""
+    fault = getattr(result, "fault", None)
+    if fault is None:
+        return None
+    return {"pc": int(fault.pc), "address": int(fault.addr), "frame": int(fault.frame)}
+
+
+def run_timeline(lib, emu, doc, wall, reads, stop_on_fault=False, exact_inputs=False):
     """Run the batch on ``emu`` and return the result dict (without ``error``)."""
     extra = {"audio": True} if doc.get("audio") else {}  # only an audio timeline passes the keyword
-    result = emu.run(doc["frames"], inputs=build_inputs(lib, doc.get("inputs", [])), shots=list(doc.get("shots", [])), wall_limit=wall, **extra)
+    flags = {}
+    if stop_on_fault:
+        flags["stop_on_fault"] = True
+    if exact_inputs:
+        flags["exact_inputs"] = True
+    result = emu.run(doc["frames"], inputs=build_inputs(lib, doc.get("inputs", [])), shots=list(doc.get("shots", [])), wall_limit=wall, **extra, **flags)
     out = {"stopped_by": result.stopped_by, "frames": result.frames, "frame_total": result.frame_total, "vblanks": result.vblanks,
            "wall_s": round(result.wall_s, 3), "reads": None, "read_errors": None, "shots": {}}
     for frame, shot in result.shots.items():
         with open(shot.top, "rb") as top, open(shot.bottom, "rb") as bottom:
             out["shots"][str(frame)] = {"top": base64.b64encode(top.read()).decode(), "bottom": base64.b64encode(bottom.read()).decode()}
+    if stop_on_fault:
+        fault = fault_line(result)
+        if fault is not None:
+            out["fault"] = fault
+        if result.stopped_by == "guest_error":
+            out["message"] = str(getattr(result, "message", ""))[:300]
     if extra:
         out["audio_rate"], out["audio_frames"] = write_audio(result)
     if reads:
@@ -188,6 +211,8 @@ def main(argv):
     ap.add_argument("--mkdir", action="append", default=[])
     ap.add_argument("--save-state")
     ap.add_argument("--shots-after-save", action="store_true")
+    ap.add_argument("--stop-on-fault", action="store_true")
+    ap.add_argument("--exact-inputs", action="store_true")
     try:
         a = ap.parse_args(argv)
         doc = load_timeline(a.options)
@@ -235,7 +260,7 @@ def main(argv):
                 return EXIT_STATE_REFUSED
         else:
             emu = libazahar.Emulator(a.app, a.workdir, sd_seed=a.sd_seed, boot_timeout=a.boot_timeout, timeout=a.timeout)
-        out.update(run_timeline(libazahar, emu, doc, a.wall, reads))
+        out.update(run_timeline(libazahar, emu, doc, a.wall, reads, a.stop_on_fault, a.exact_inputs))
         if a.save_state:
             if out["stopped_by"] != "frames":
                 raise LibAzaharError("not saved: the run stopped by %s" % out["stopped_by"])
