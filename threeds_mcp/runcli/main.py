@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import logging
 import os
 import signal
 import sys
@@ -189,10 +190,40 @@ def _execute(args: argparse.Namespace, deps: RunDeps, tally: _Tally) -> int:
         print(f"3ds-mcp run: {exc}", file=sys.stderr)
         return 2
     try:
-        return _go(args, deps, tally, mode, inputs, loader, scrub)
+        with _scrubbed_logging(tally):
+            return _go(args, deps, tally, mode, inputs, loader, scrub)
     except _Usage as exc:
         print(f"3ds-mcp run: {scrub.text(str(exc))}", file=sys.stderr)
         return 2
+
+
+class _ScrubFormatter(logging.Formatter):
+    """A log record (message and traceback) goes through the run's scrubber before it reaches stderr (plan 4.2)."""
+
+    def __init__(self, tally: _Tally) -> None:
+        super().__init__("%(name)s: %(message)s")
+        self._tally = tally
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        return self._tally.scrub.text(text) if self._tally.scrub else text
+
+
+@contextmanager
+def _scrubbed_logging(tally: _Tally) -> Iterator[None]:
+    """For the life of the run every log record the gate and the dispatcher write goes through ``tally.scrub`` (the root handler and
+    ``logging.lastResort`` are both ours, then put back). Without it Python's last-resort handler prints WARNING+ records raw."""
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(_ScrubFormatter(tally))
+    root, last_resort = logging.getLogger(), logging.lastResort
+    root.addHandler(handler)
+    logging.lastResort = handler
+    try:
+        yield
+    finally:
+        logging.lastResort = last_resort
+        root.removeHandler(handler)
 
 
 def _check_console_flags(args: argparse.Namespace, mode: str) -> None:
