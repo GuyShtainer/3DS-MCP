@@ -384,7 +384,7 @@ class GateSession:
             if await guard.hello(pid=ident.pid, name=ident.name, code=ident.code):
                 status = await guard.status()
             if not status.reachable or not status.bound:
-                raise Refused(Reason.GUARD_NOT_BOUND, f"answer the bind prompt in the guard (code {ident.code})")
+                raise Refused(Reason.GUARD_NOT_BOUND, f"press b in the guard window (code {ident.code}); with two or more waiting it lists them")
             self._check_status(status)
         if status.lease_s is None or status.lease_s <= 0:
             raise Refused(Reason.LEASE_NONE, "grant a lease in the guard window")
