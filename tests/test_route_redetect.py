@@ -318,3 +318,22 @@ def test_routing_and_wiring_start_no_task_that_detects() -> None:  # R-1 timer v
                 if name in starters:
                     dumped = ast.dump(node)
                     assert "refresh" not in dumped and "resolve" not in dumped, (module.__name__, node.lineno)
+
+
+def test_the_install_tidy_watch_follows_redetect_due() -> None:  # HF-R1b
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from threeds_mcp.install.hbtools import _RouteWatch  # noqa: PLC0415
+
+    w = World("unreachable")
+    table = w.table()
+    watch = _RouteWatch(SimpleNamespace(routes=table))
+    assert not watch.stale()
+    w.t = REDETECT_FAST_S  # an old cached no, no mark_lost: the old counter said False here
+    assert watch.stale()
+    resolve(table)
+    assert not watch.stale()  # a fresh detection
+    table.mark_lost("test")
+    assert watch.stale()
+    resolve(table)
+    assert not watch.stale()
