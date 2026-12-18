@@ -15,7 +15,7 @@ from __future__ import annotations
 import base64
 import inspect
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from mcp.server import MCPServer
@@ -87,6 +87,43 @@ class Registry:
         self._selection = selection if selection is not None else resolve_tools()
         self._specs: dict[str, ToolSpec] = {}
         self._sdk_tools: dict[str, tuple[ToolSpec, Tool]] = {}  # validate_args / parameters: one SDK tool per spec
+        self._dispatcher: Any = None  # ``server.dispatch.Dispatcher`` once bound: every call then goes through it (MULTI-CONSOLE 2.2)
+        self._recipe_open: Callable[[], bool] = lambda: False
+
+    def set_calibration(self, calibration: Any) -> None:
+        """The calibration after the start-up acceptance (the server may have turned inert since the registry was built)."""
+        self._calibration = calibration
+
+    def bind_dispatcher(self, dispatcher: Any) -> None:
+        """Serve through ``dispatcher``: each tool then takes the optional ``console`` argument (§2.9, but the ones the dispatcher
+        names as taking none) and a call is resolved to a slot, fenced once, and run by that slot's registry."""
+        self._dispatcher = dispatcher
+        self._sdk_tools.clear()
+
+    def set_recipe_probe(self, probe: Callable[[], bool]) -> None:
+        """Tell the registry how to see an open recipe run (the per-spec slot resolver of ``n3ds_recipe_next`` / ``_end``)."""
+        self._recipe_open = probe
+
+    def recipe_open(self) -> bool:
+        """True while a recipe run is open on this registry's slot."""
+        return self._recipe_open()
+
+    def spec(self, name: str) -> ToolSpec | None:
+        """The spec added under ``name`` (registered or not), or None."""
+        return self._specs.get(name)
+
+    async def invoke(self, name: str, kwargs: Mapping[str, Any], tool_use_id: str | None = None, fence_token: Any = None) -> ToolResult:
+        """Run tool ``name`` of THIS registry the way the stdio wrapper does, from a dispatcher: a LOCAL tool directly, a SAFETY or
+        CONSOLE tool through this registry's gate with the dispatcher's ``fence_token``."""
+        spec = self._specs[name]
+        args = dict(kwargs)
+        if spec.kind is Kind.LOCAL:
+            return await spec.fn(**args)
+
+        async def body(session: GateSession) -> ToolResult:
+            return await spec.fn(session, **args)
+
+        return await self._gate.run(spec, args, body, tool_use_id, fence_token)
 
     @property
     def selection(self) -> ToolSelection:
@@ -153,8 +190,17 @@ class Registry:
             parameters = parameters[1:]
             parameters.append(inspect.Parameter("mcp_ctx", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Context))
         gate = self._gate
+        dispatcher = self._dispatcher
+        takes_console = dispatcher is not None and dispatcher.takes_console(spec)
+        native_console = takes_console and "console" in signature.parameters  # n3ds_recipe_start already has one (it pins the run's console)
+        if takes_console and not native_console:
+            parameters.append(inspect.Parameter("console", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=str | None))
 
         async def tool(**kwargs: Any) -> CallToolResult:
+            if dispatcher is not None:
+                console = (kwargs.get("console") if native_console else kwargs.pop("console", None)) if takes_console else None
+                use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None)) if gated else None
+                return to_call_tool_result(await dispatcher.call(spec, kwargs, console, use_id))
             if not gated:
                 return to_call_tool_result(await spec.fn(**kwargs))
             tool_use_id = tool_use_id_of(kwargs.pop("mcp_ctx", None))
@@ -167,6 +213,8 @@ class Registry:
         tool.__name__ = spec.name
         if gated:  # the SDK finds the context parameter through __annotations__, not __signature__
             tool.__annotations__ = {"mcp_ctx": Context}
+        if takes_console and not native_console:
+            tool.__annotations__ = {**getattr(tool, "__annotations__", {}), "console": str | None}
         tool.__doc__ = spec.description or spec.fn.__doc__
         tool.__signature__ = signature.replace(parameters=parameters, return_annotation=inspect.Signature.empty)  # type: ignore[attr-defined]
         return tool
@@ -199,12 +247,22 @@ class Registry:
         stdio call: ``parameters`` is how a planner finds such a key."""
         tool = self._sdk_tool(spec)
         try:
-            return tool.fn_metadata.validate_arguments(dict(args))
+            validated = tool.fn_metadata.validate_arguments(dict(args))
         except ValidationError as exc:
             problems = "; ".join(
                 f"argument {'.'.join(str(part) for part in err['loc']) or '?'!r}: {err['msg']}" for err in exc.errors(include_url=False)
             )
             raise ValueError(f"{spec.name}: {problems}") from exc
+        if self._console_is_added(spec):  # the dispatcher's own parameter: a step runs in its run's pinned slot, spec.fn takes none
+            validated.pop("console", None)
+        return validated
+
+    def _console_is_added(self, spec: ToolSpec) -> bool:
+        """True when the wrapper adds a ``console`` parameter that ``spec.fn`` itself does not take (a step must not carry it)."""
+        dispatcher = self._dispatcher
+        if dispatcher is None or not dispatcher.takes_console(spec):
+            return False
+        return "console" not in inspect.signature(spec.fn, eval_str=True).parameters
 
     def parameters(self, spec: ToolSpec) -> frozenset[str]:
         """The names of the wrapped signature's parameters, the context parameter skipped (review 2 m4): the keys a call of
@@ -212,6 +270,8 @@ class Registry:
         tool = self._sdk_tool(spec)
         names = set(inspect.signature(self._callable(spec)).parameters)
         names.discard(tool.context_kwarg or "")
+        if self._console_is_added(spec):
+            names.discard("console")
         return frozenset(names)
 
     def build_mcp(self) -> MCPServer:

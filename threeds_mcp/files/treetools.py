@@ -16,6 +16,7 @@ from typing import Any
 
 import anyio.to_thread
 
+from threeds_mcp.config import current_console_id
 from threeds_mcp.gdb.catch import catch_guard
 from threeds_mcp.files.local import check_local_folder, default_put_sources, read_local
 from threeds_mcp.files.tools import LinkFiles
@@ -34,7 +35,6 @@ from threeds_mcp.link.armctl import after_disarm, release_link_armed_bits
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.facade import Console
 from threeds_mcp.server.gate import GateSession
-from threeds_mcp.server.latchfiles import ONE_CONSOLE_ID
 from threeds_mcp.server.linkrun import FILE_MARGIN_S, render
 from threeds_mcp.server.results import Reason, Refused, ToolResult, failed, ok, refused
 from threeds_mcp.server.spec import Kind, ToolSpec
@@ -73,6 +73,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
     gate's hooks (``Gate.latch_reason``, ``Gate.latch_from_thread``): the job reads the latch before each change and an UNKNOWN
     latches through the gate. Without them (a console with no gate) the job only writes the pending record and reads no latch."""
     registry = jobs or TreeJobs()
+    own_id = current_console_id()  # the slot's id: the build runs inside ``using_console`` (MULTI-CONSOLE 2.2)
     runner = link_files.runner
 
     def run_folder() -> Path | None:
@@ -86,7 +87,7 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         if on_unknown is not None:
             on_unknown(reason)
         else:
-            console.guard.latch_pending(ONE_CONSOLE_ID, reason)
+            console.guard.latch_pending(own_id, reason)
 
     async def n3ds_tree_put(session: GateSession, local: str, path: str, hash_list: str = "") -> ToolResult:
         """Copy a host folder to a folder on the SD card as a background job, over the link (needs the pairing and a granted
@@ -142,19 +143,28 @@ def build_tree_tools(link_files: LinkFiles, console: Console, *, jobs: TreeJobs 
         def done(settled: link.Settled) -> ToolResult:
             if settled.kind is not link.ResultKind.OK:
                 return render(settled, f"tree_put {target}")
+            from threeds_mcp.server.budgets import release_bulk, take_bulk  # noqa: PLC0415 - budgets imports the screens, which import this package
+            try:
+                bulk = take_bulk(own_id, "n3ds_tree_put")  # S6 (MULTI-CONSOLE 2.4): held by the job thread until the job ends
+            except Refused as exc:
+                if disarmed and disarmed[0]:
+                    return failed(exc.reason, f"{exc.text}; before that the link's input or debugger was stopped (DISARM) and is off now")
+                return refused(exc.reason, exc.text)
             job_lk = runner.open_link()
             if job_lk is None:
+                release_bulk(bulk)
                 if disarmed and disarmed[0]:
                     return failed(Reason.LINK_NOT_PAIRED, "no link key is stored; before that the link's input or debugger was stopped (DISARM) and is off now")
                 return refused(Reason.LINK_NOT_PAIRED, "no link key is stored; install the fork and pair first")
             folder = run_folder()
             ops = LinkTreeOps(job_lk, plan.root)
             job = TreeJob(registry.new_id(), plan, target, ops, wall=mac_wall, grants=runner.grants.folders,
-                          on_unknown=latch, report_dir=folder, latched=latched)
+                          on_unknown=latch, report_dir=folder, latched=latched, on_end=lambda: release_bulk(bulk))
             try:
                 registry.start(job)
-            except BaseException:  # the job thread never ran: its link is closed here, since the job's own finally never will
+            except BaseException:  # the job thread never ran: its link and the bulk lock are given back here, since the job's own finally never will
                 ops.close()
+                release_bulk(bulk)
                 raise
             result = settled.value
             return ok(f"folder copy {job.job_id} started: {len(plan.files)} files, {plan.total_bytes} bytes, "

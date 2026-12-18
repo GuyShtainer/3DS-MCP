@@ -290,12 +290,13 @@ class RunStore:
             if self._info is not None and not self._first_latch:
                 self._first_latch = str(reason)[:200] or "latch"
 
-    def start(self, label: str, *, owner: str = "") -> RunInfo:
+    def start(self, label: str, *, owner: str = "", gid: str | None = None) -> RunInfo:
         """Open ``runs/<UTC stamp>-<label>/`` and write the header line.
 
         ``owner`` tags the run (PLAN phase 4 5.8): ``""`` is a plain run (``n3ds_run_start``), ``"recipe"`` a recipe's
         run. Only an ``end`` with the same owner may close it. The tag lives in memory with the open run and is
-        reported by ``current().owner``; it is not written into the (signed) transcript.
+        reported by ``current().owner``; it is not written into the (signed) transcript. ``gid`` is a group run's id (MULTI-CONSOLE 3.1):
+        the header line carries it, so every member's transcript says which group it belongs to.
 
         Refused (``RunRefused``) when a run is open in this store (no implicit end), when another live store
         (another process, or another store in this one) owns an open run, or when the label is empty after cleaning.
@@ -327,6 +328,7 @@ class RunStore:
                     "event": "header", "schema": SCHEMA, "server_version": self._server_version,
                     "started_utc": self._info.started_utc, "label": clean, "pid": self._pid,
                     "calibration_digest": self._digest(), "luma_version": self._luma(),
+                    **({"gid": gid} if gid else {}),
                 })  # fmt: skip
             except OSError as exc:
                 self._abandon()

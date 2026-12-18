@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import argparse
 import functools
+import inspect
 import json
 import os
 import signal
-import socket
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -29,7 +30,7 @@ from threeds_mcp.recipes.emu_bind import BUILD_ENV, HARNESS_ONLY_ARGS
 from threeds_mcp.runcli import batch as batch_module
 from threeds_mcp.runcli.codes import Outcome, Verdict
 from threeds_mcp.runcli.emu import run_emulator_cli
-from threeds_mcp.runcli.main import RunDeps, add_run, run_main
+from threeds_mcp.runcli.main import HwRun, RunDeps, add_run, run_main
 from threeds_mcp.screens.video import heavy_lock
 from threeds_mcp.server.results import Reason, refused
 
@@ -64,11 +65,12 @@ class Setup:
         build = tmp_path / "build.json"
         build.write_text(json.dumps({"app": str(app)}))
         self.calls: list[tuple[str, tuple[str, ...]]] = []
+        hardware = kw.pop("hardware", None)
         kw.setdefault("factory", lambda host, recipe, args: Harness())
         kw.setdefault("resolve", lambda recipe, inputs: plan_of())
         self.deps = RunDeps(
             environ={BUILD_ENV: str(build)}, loader=lambda: Loader(ROWS), runs_root=self.root, host=lambda: HOST,
-            emulator=self._emulator(kw.pop("emulator", None), kw), resolve=kw["resolve"], now=lambda: NOW,
+            emulator=self._emulator(kw.pop("emulator", None), kw), resolve=kw["resolve"], now=lambda: NOW, hardware=hardware,
         )  # fmt: skip
 
     def _emulator(self, custom: Callable[..., Any] | None, kw: dict[str, Any]) -> Callable[..., Any]:
@@ -128,17 +130,201 @@ def test_every_harness_only_key_is_refused_as_an_input(world: Setup) -> None:
     assert all(world.go(["testapp/look", "--emulator", "--input", f"{k}=1"]) == 2 for k in HARNESS_ONLY_ARGS)
 
 
-def test_hardware_parses_then_exits_2_with_a_plain_line_and_touches_nothing(
-    world: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def no_socket(*_a: object, **_k: object) -> None:
-        raise AssertionError("hardware stub opened a socket")
+def test_the_parser_list_emulator_and_report_paths_load_neither_hwstart_nor_hardware_nor_the_server_app(tmp_path: Path) -> None:
+    """A fresh interpreter (this process may have loaded those modules for another test): the hook-safe paths stay light."""
+    code = (
+        "import sys;"
+        "from threeds_mcp.cli import main;"
+        "codes = [main(['run', 'nothing/*', '--emulator']), main(['run', 'nothing/*', '--list']), main(['run', 'nothing', '--report'])];"
+        "bad = [m for m in ('threeds_mcp.runcli.hwstart', 'threeds_mcp.runcli.hardware', 'threeds_mcp.server.app') if m in sys.modules];"
+        "print('LOADED ' + ','.join(bad) if bad else 'CLEAN', file=sys.stderr)"
+    )
+    env = {**os.environ, "THREEDS_MCP_STATE_DIR": str(tmp_path / "st"), "THREEDS_MCP_CONFIG_DIR": str(tmp_path / "cfg")}
+    done = subprocess.run([sys.executable, "-I", "-c", code], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env,
+                          timeout=120, check=False, cwd=Path(__file__).resolve().parents[1])  # noqa: S603
+    assert "CLEAN" in done.stderr, done.stderr[-400:]
 
-    monkeypatch.setattr(socket, "socket", no_socket)
-    assert world.go(["testapp/look", "--hardware", "--take-over"]) == 2
-    assert "hardware mode is not built in this version" in capsys.readouterr().err
-    assert world.calls == [] and not (world.tmp / "state").exists()
-    assert not {m for m in sys.modules if m.startswith("threeds_mcp.runcli.") and m.rsplit(".", 1)[1] in {"hwstart", "hardware"}}
+
+# ---- the hardware branch (CL2) -------------------------------------------------------------------------------------
+
+@pytest.fixture
+def hw():
+    """The two hardware modules, loaded only while a test here needs them (the import test above runs in a fresh interpreter)."""
+    from threeds_mcp.runcli import hardware, hwstart
+
+    yield SimpleNamespace(hwstart=hwstart, hardware=hardware)
+    for name in ("hwstart", "hardware"):
+        sys.modules.pop(f"threeds_mcp.runcli.{name}", None)
+        vars(sys.modules["threeds_mcp.runcli"]).pop(name, None)
+
+
+FAKE_ID = next(line.split()[1] for line in (Path(__file__).resolve().parents[1] / "tools" / "r14_fake_ids.txt").read_text().splitlines()
+               if line.startswith("fake "))
+CONSOLE = "zq7kx2m"
+MANIFEST = "secretmanifestname"
+
+
+def fake_start(hw: Any, world: Setup, *, refuse: tuple[int, str, str] | None = None, runs: Path | None = None) -> list[dict[str, Any]]:
+    """Patch ``start_hardware`` (it needs a guard, a TTY and a console); every call's keyword arguments are recorded."""
+    seen: list[dict[str, Any]] = []
+
+    async def start(selected, inputs, **kw):
+        seen.append({"selected": [s.label for s in selected], "inputs": dict(inputs), **kw})
+        if refuse:
+            raise hw.hwstart.HwRefusal(*refuse)
+        return SimpleNamespace(runs_root=runs or world.root, manifest_names=(MANIFEST,), console_id=CONSOLE)
+
+    hw.hwstart.start_hardware = start
+    return seen
+
+
+def fake_run(hw: Any, outcomes: Callable[..., Any]) -> None:
+    """Patch ``run_hardware`` with ``outcomes(started, selected, outcomes_list, say)`` (sync or async)."""
+    async def run_hardware(started, selected, inputs, *, stop_on_fail, loader, say, outcomes):  # noqa: ARG001
+        done = outcomes_fn(started, selected, outcomes, say)
+        return await done if inspect.isawaitable(done) else done
+
+    outcomes_fn = outcomes
+    hw.hardware.run_hardware = run_hardware
+
+
+def passing(label: str = "testapp/look", **kw: Any) -> Outcome:
+    return Outcome(label, label, "repo", Verdict.PASS, run_public="run-1", run_private="run-1", **kw)
+
+
+def test_t10c_hardware_reaches_the_seam_with_the_selection_inputs_console_take_over_and_bind_wait(world: Setup) -> None:
+    seen: dict[str, Any] = {}
+
+    def seam(selected, inputs, **kw):
+        seen.update(labels=[s.label for s in selected], inputs=dict(inputs), **kw)
+        return HwRun([passing()])
+
+    world.deps = replace(world.deps, hardware=seam)
+    argv = ["testapp/look", "--hardware", "--console", "o3", "--take-over", "--bind-wait", "90", "--input", "k=v", "--stop-on-fail"]
+    assert world.go(argv) == 0
+    assert seen == {"labels": ["testapp/look"], "inputs": {"k": "v"}, "console": "o3", "take_over": True, "bind_wait_s": 90,
+                    "stop_on_fail": True}  # fmt: skip
+    assert world.calls == []  # the emulator seam was never touched
+    index = json.loads(next((world.root / "_batches").glob("*-hardware/batch.json")).read_text())
+    assert (index["mode"], index["exit_code"]) == ("hardware", 0)
+    assert world.go(["testapp/look", "--hardware", "--bind-wait", "5000"]) == 0 and seen["bind_wait_s"] == 900
+
+
+def test_t10c_inside_claude_code_the_real_start_refuses_with_exit_2_and_builds_nothing(
+    world: Setup, hw: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import threeds_mcp.server.slots as slots
+
+    def never(*_a: object, **_k: object) -> None:
+        raise AssertionError("a slot was built")
+
+    monkeypatch.setattr(slots, "build_slots", never)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert world.go(["testapp/look", "--hardware"]) == 2
+    assert "never from inside Claude Code" in capsys.readouterr().err
+    assert world.calls == []
+    index = json.loads(next((world.root / "_batches").glob("*-hardware/batch.json")).read_text())
+    assert index["exit_code"] == 2 and [r["verdict"] for r in index["recipes"]] == ["NOT_RUN"]
+
+
+@pytest.mark.parametrize(("refusal", "code"), [((3, "latch", "a latch is set; clear it"), 3), ((4, "lock", "the console is held by pid 7"), 4),
+                                               ((2, "plan", "a recipe cannot be planned"), 2), ((4, "bind", "nobody pressed g"), 4)])
+def test_a_refusal_sets_every_recipe_not_run_and_the_refusals_own_exit_code(
+    world: Setup, hw: Any, refusal: tuple[int, str, str], code: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_start(hw, world, refuse=refusal)
+    junit = world.tmp / "r.xml"
+    assert world.go(["testapp/look", "testapp/fail", "--hardware", "--junit", str(junit)]) == code
+    assert refusal[2] in capsys.readouterr().err
+    index = json.loads(next((world.root / "_batches").glob("*-hardware/batch.json")).read_text())
+    assert [r["verdict"] for r in index["recipes"]] == ["NOT_RUN", "NOT_RUN"] and index["exit_code"] == code
+    assert ET.parse(junit).getroot().get("errors") == "2"  # NOT_RUN is an error in the JUnit
+
+
+def test_the_batch_index_of_a_hardware_run_is_under_the_slots_own_runs_folder(world: Setup, hw: Any) -> None:
+    slot_runs = world.tmp / "slot" / "runs"
+    fake_start(hw, world, runs=slot_runs)
+    fake_run(hw, lambda started, selected, outcomes_list, say: outcomes_list.append(passing()) or list(outcomes_list))
+    world.deps = replace(world.deps, runs_root=None)
+    assert world.go(["testapp/look", "--hardware", "--console", CONSOLE]) == 0
+    assert list((slot_runs / "_batches").glob("*-hardware/batch.json")) and not world.root.exists()
+
+
+def test_hardware_with_the_top_level_host_and_a_console_with_another_mode_are_exit_2(world: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    args = parse(["testapp/look", "--hardware"])
+    args.host = "somewhere.example"
+    assert run_main(args, world.deps) == 2
+    assert "not --host" in capsys.readouterr().err
+    assert world.go(["testapp/look", "--emulator", "--console", "o3"]) == 2
+    assert world.go(["testapp/*", "--list", "--console", "o3"]) == 2
+    assert world.go(["20261215-x", "--report", "--console", "o3"]) == 2
+    assert world.go(["testapp/look", "--hardware", "--console", "N-1"]) == 2
+    assert world.calls == [] and not world.root.exists()
+
+
+def test_a_signal_during_the_hardware_batch_is_exit_4_and_an_unknown_seen_first_is_still_3(world: Setup, hw: Any) -> None:
+    before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    fake_start(hw, world)
+
+    async def body(started, selected, outcomes_list, say):  # noqa: ANN001
+        import anyio
+
+        outcomes_list.append(passing())
+        os.kill(os.getpid(), signal.SIGINT)
+        await anyio.sleep(5)
+
+    fake_run(hw, body)
+    assert world.go(["testapp/look", "--hardware"]) == 4
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
+
+    async def unknown_then_signal(started, selected, outcomes_list, say):  # noqa: ANN001
+        import anyio
+
+        outcomes_list.append(Outcome("testapp/look", "testapp/look", "repo", Verdict.UNKNOWN, cause="unknown"))
+        os.kill(os.getpid(), signal.SIGTERM)
+        await anyio.sleep(5)
+
+    fake_run(hw, unknown_then_signal)
+    assert world.go(["testapp/look", "--hardware"]) == 3
+
+
+def test_t11e_hw_planted_secrets_never_reach_stdout_stderr_the_junit_or_the_markdown(
+    tmp_path: Path, hw: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = f"{HOST} {CONSOLE} {MANIFEST} {FAKE_ID} {PATH} {ADDR}"
+    world = Setup(tmp_path)
+    junit, md = tmp_path / "r.xml", tmp_path / "r.md"
+    argv = ["testapp/look", "--hardware", "--console", CONSOLE, "--junit", str(junit), "--md", str(md)]
+
+    def planted_outcome(started, selected, outcomes_list, say):  # noqa: ANN001
+        say(f"progress {secret}")
+        outcomes_list.append(Outcome("testapp/look", "testapp/look", "repo", Verdict.FAIL, reason=secret, cause=secret, detail=secret,
+                                     run_public="run-1", run_private=secret))
+        return list(outcomes_list)
+
+    def check() -> None:
+        seen = outputs(capsys) + (junit.read_text() if junit.exists() else "") + (md.read_text() if md.exists() else "")
+        for private in (HOST, CONSOLE, MANIFEST, FAKE_ID, PATH, ADDR):
+            assert private not in seen, private
+        assert seen
+
+    fake_start(hw, world, refuse=(4, "lock", f"held: {HOST} {CONSOLE} {FAKE_ID} {PATH} {ADDR}"))  # the refusal text, scrubbed with the host and console id
+    assert world.go(argv) == 4
+    check()
+    fake_start(hw, world)
+    fake_run(hw, planted_outcome)
+    assert world.go(argv) == 1
+    check()
+
+    async def boom(started, selected, outcomes_list, say):  # noqa: ANN001
+        raise RuntimeError(f"fell over at {secret}")
+
+    fake_run(hw, boom)
+    assert world.go(argv) == 6
+    seen = outputs(capsys)
+    assert "RuntimeError" in seen and "fell over" in seen
+    for private in (HOST, CONSOLE, MANIFEST, FAKE_ID, PATH, ADDR):
+        assert private not in seen, private
 
 
 def test_t10b_emulator_and_report_run_with_claudecode_set_and_no_tty(
@@ -360,6 +546,23 @@ def test_t23_a_signal_ends_the_batch_with_exit_4_after_cleanup_and_restores_the_
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
     with heavy_lock(tmp_path / "state", "after", also_busy=lambda: None):
         pass
+
+
+def test_m11_a_sigint_inside_a_real_anyio_run_on_the_emulator_path_is_exit_4_and_the_handlers_come_back(tmp_path: Path) -> None:
+    import anyio
+
+    before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+    def emulator(selected, *a, **k):
+        async def inside() -> None:
+            os.kill(os.getpid(), signal.SIGINT)
+            await anyio.sleep(5)
+
+        anyio.run(inside)
+        raise AssertionError("the signal did not end the run")
+
+    assert Setup(tmp_path, emulator=emulator).go(["testapp/look", "--emulator"]) == 4
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
 
 
 def test_t23_a_signal_after_an_unknown_is_still_exit_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

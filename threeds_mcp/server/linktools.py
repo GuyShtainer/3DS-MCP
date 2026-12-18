@@ -7,6 +7,7 @@ UNKNOWN it returns is latched by the gate until a human clears it.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -56,8 +57,15 @@ LinkFactory = Callable[[link.LinkTarget], link.Link]
 _default_factory = default_link_factory  # the neutral step is wired in (PLAN 4.3: before NET_RELEASE and REBOOT)
 
 
+#: ``n3ds_group release`` (MULTI-CONSOLE 3.1, R2-B2) runs this tool body with a send bound B and its group id set here: the link then waits at most B
+#: for the reply (never the reconnect settle), the budget is B plus the link's margin, and the release record carries the gid. Unset: as always.
+RELEASE_GROUP: contextvars.ContextVar[tuple[float, str] | None] = contextvars.ContextVar("threeds_mcp_release_group", default=None)
+
+
 def _net_release_budget(arguments: Mapping[str, Any]) -> ToolBudget:
-    """The console is away for the minutes asked, and a lost reply is settled up to a minute after that."""
+    """The console is away for the minutes asked, and a lost reply is settled up to a minute after that. Inside a group release: B plus the margin."""
+    if (bound := RELEASE_GROUP.get()) is not None:
+        return ToolBudget.of(bound[0] + SETTLE_MARGIN_S + 5.0)
     try:
         minutes = min(max(int(arguments.get("minutes", 0)), 0), 60)
     except (TypeError, ValueError):
@@ -129,6 +137,7 @@ def build_link_tools(
     radio_directory: Callable[[], Path] | None = None,
     end_catch: Callable[[GateSession], Awaitable[ToolResult]] | None = None,
     end_catch_budget_s: Callable[[], float] = lambda: 0.0,
+    release: Any = None,
 ) -> list[ToolSpec]:
     """The link-only tool specs. ``link_target`` returns a ``LinkTarget`` or None (default: the config folder's);
     ``link_factory`` builds the ``Link`` (a test passes one with a fast clock). ``end_catch`` is the checked catch end
@@ -197,7 +206,7 @@ def build_link_tools(
     _LOST_CODES = {"link_lost", "unreachable", "not_paired", "inert", "bad_key"}  # FAILED codes of a connection that never opened, went silent, or was closed by the console (N1)
 
     async def _link_command(session: GateSession, tool: str, bit: int, what: str, call: Callable[[link.Link, float], link.Settled], *,
-                            lost_after: bool = False) -> ToolResult:
+                            lost_after: bool = False, on_settled: Callable[[link.Settled], None] | None = None) -> ToolResult:
         """Route, open the link, run ``call`` and class the result by PLAN 9.3. ``lost_after``: the console is unreachable
         afterwards on purpose, so the next call detects again.
         The link's budget is the gate's time left in REAL seconds (less the margin and the thread-start delay), but the link
@@ -221,6 +230,8 @@ def build_link_tools(
                 return settled
 
         settled = await anyio.to_thread.run_sync(run)
+        if on_settled is not None:
+            on_settled(settled)
         if lost_after and settled.kind is not link.ResultKind.REFUSED:
             routes.mark_lost(f"{what}: the console may be unreachable")
         elif settled.kind is link.ResultKind.UNKNOWN or settled.code in _LOST_CODES:
@@ -253,7 +264,7 @@ def build_link_tools(
         # "latched" is a constant False: the gate refuses every console tool while a latch is set (gate.py _check_status), so
         # this body never runs under one.
         readings = {"battery_pct": status.battery_pct, "charging": status.charging, "sd_free": status.sd_free,
-                    "latched": False, "route": "link", "boot_count": status.boot_count}  # fmt: skip  # X9: read-only, from STATUS; a recipe's drops_link compares it
+                    "latched": False, "route": "link", "boot_count": status.boot_count, "ticks": status.ticks}  # fmt: skip  # X9: read-only, from STATUS; a recipe's drops_link compares it
         if problems:
             return ToolResult(ResultClass.REFUSED, Reason.NO_GO, "preflight: no-go: " + "; ".join(problems), readings)
         return ok("preflight: go", **readings)
@@ -288,8 +299,33 @@ def build_link_tools(
             return held
         if not 1 <= minutes <= 60:
             return refused(Reason.BAD_ARGUMENT, "minutes are 1 to 60")
-        return await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
-                                   lambda lk, b: lk.net_release(minutes, b), lost_after=True)
+        grouped = RELEASE_GROUP.get()  # read here: the link call runs in a worker thread
+
+        def call(lk: link.Link, b: float) -> link.Settled:
+            return lk.net_release(minutes, reply_bound_s=grouped[0]) if grouped is not None else lk.net_release(minutes, b)
+
+        if release is None:
+            return await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min", call, lost_after=True)
+        try:  # L5 (B3): the record is down, fsynced, before the frame goes out; if it cannot be written nothing is sent
+            release.before_send(minutes, grouped[1]) if grouped is not None else release.before_send(minutes)
+        except OSError as exc:
+            return refused(Reason.STATE_DIR_UNUSABLE, f"the release record could not be written ({type(exc).__name__}); nothing was sent")
+        seen: list[link.Settled] = []
+
+        def note(settled: link.Settled) -> None:
+            seen.append(settled)
+            if settled.kind is link.ResultKind.OK:
+                release.after_reply("ok")
+            elif settled.kind is link.ResultKind.REFUSED:
+                release.after_reply("refused")
+            elif settled.kind is link.ResultKind.FAILED and settled.code not in _LOST_CODES:
+                release.after_reply("failed")  # an explicit answer: the link stayed up, nothing is away
+
+        result = await _link_command(session, "n3ds_net_release", CAP_PAIRING_OPS, f"net release {minutes} min",
+                                     call, lost_after=True, on_settled=note)
+        if not seen:  # the route or the key refused before any frame: nothing was sent
+            release.after_reply("refused")
+        return result
 
     async def n3ds_wireless_off(session: GateSession, seconds: int = 60, wait: bool = True, rearm: bool = True) -> ToolResult:
         """Turn the console's Wi-Fi (and NFC) off for `seconds` (10 to 1209600, that is 14 days; pick what your test needs) and on

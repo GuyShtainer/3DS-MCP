@@ -31,6 +31,9 @@ LINK_TOOLS = {"n3ds_reboot", "n3ds_preflight", "n3ds_keep_awake", "n3ds_quiet", 
 RECIPE_TOOLS = {"n3ds_recipe_check", "n3ds_recipe_start", "n3ds_recipe_next", "n3ds_recipe_end"}
 EXPLORE_TOOLS = {"n3ds_explore", "n3ds_explore_emu"}  # in group all; end to end in tests/test_explore_e2e.py (it needs the fake app)
 LOCAL_TOOLS = {"n3ds_status", "n3ds_now", "n3ds_stopwatch", "n3ds_release", "n3ds_cia_inspect", "n3ds_run_diff", "n3ds_stereo_depth", "n3ds_record_video", "n3ds_soak_summary", "n3ds_sitting_consent", "n3ds_show_picture", "n3ds_play_sound"}  # not gated: no transcript line
+# n3ds_group is a CONSOLE tool (one fence record, groupslots.py), but this test only calls it with no group open: it refuses before the hook record
+# is consumed, so it writes no line here. What a real group action records is checked in tests/test_mc3_slots.py (one fence record, step lines).
+GROUP_TOOLS = {"n3ds_group"}
 
 
 async def accept_testapp(rig, name: str = "testapp") -> None:
@@ -188,6 +191,8 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
         assert text.startswith("REFUSED stereo_pair_missing"), text
         text = await rig.call("n3ds_soak_summary", run="nosuch-run")  # K23: a LOCAL tool; no such run folder, so nothing is written
         assert text.startswith("REFUSED bad_argument"), text
+        text = await rig.call("n3ds_group", action="verdict")  # MC-3: no group is open, so it refuses before any console is touched
+        assert text.startswith("REFUSED console_required"), text
         text = await rig.call("n3ds_sitting_consent", what="stimuli")  # K15: a LOCAL tool; no run is open, so it refuses before any guard confirm
         assert text.startswith("REFUSED bad_argument") and "n3ds_run_start" in text, text
         text = await rig.call("n3ds_show_picture", qr_text="hello")  # K15: no run is open, so no mark: refused before any player
@@ -211,7 +216,7 @@ async def test_every_console_tool_once_over_stdio(isolated_env):
     assert not missing, f"tools never called end to end: {sorted(missing)}"
     lines = [json.loads(line) for line in (Path(folder) / "transcript.jsonl").read_text().splitlines()]
     recorded = [line.get("tool") for line in lines if line.get("tool")]
-    console_calls = [tool for tool in rig.calls if tool not in LOCAL_TOOLS and not tool.startswith("n3ds_kit_") and tool not in ("n3ds_plugin_run", "n3ds_mod_run")]  # the kit calls come after the run ended
+    console_calls = [tool for tool in rig.calls if tool not in LOCAL_TOOLS | GROUP_TOOLS and not tool.startswith("n3ds_kit_") and tool not in ("n3ds_plugin_run", "n3ds_mod_run")]  # the kit calls come after the run ended
     # every gated call in order, from run_start on (the two manifest_accepts came before the run; run_end closes it)
     assert recorded == console_calls[2:-1], recorded
 

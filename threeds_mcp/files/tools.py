@@ -22,7 +22,7 @@ from typing import Any
 import anyio.to_thread
 
 from threeds_mcp.gdb.catch import catch_guard
-from threeds_mcp.config import state_dir
+from threeds_mcp.config import current_console_id, state_dir
 from threeds_mcp.files import errfcheck
 from threeds_mcp.files.crashdecode import candidate_frames, report_data, summary
 from threeds_mcp.files.crashfile import CrashUndecodable, parse_luma_crash
@@ -778,7 +778,9 @@ def build_save_copy_tool(console: Console, files: SdFiles) -> ToolSpec:
         if await running():
             raise Refused(Reason.APP_RUNNING, f"APP_RUNNING: {app} is running; close it first")
         try:
-            result = await save_copy(files, manifest, Path(info.folder), cap_bytes=files.cap_bytes)
+            from threeds_mcp.server.budgets import bulk_lock  # noqa: PLC0415 - budgets imports the screens, which import this package
+            with bulk_lock(current_console_id(), "n3ds_save_copy"):  # S6 (MULTI-CONSOLE 2.4): one bulk job at a time across all consoles
+                result = await save_copy(files, manifest, Path(info.folder), cap_bytes=files.cap_bytes)
         except FilesFailed as exc:
             return failed(exc.reason, exc.text, cap_bytes=files.cap_bytes)
         if await running():  # started during the copy: the files may be a mix of two states

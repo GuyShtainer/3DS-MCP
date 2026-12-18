@@ -13,7 +13,7 @@ import dataclasses
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from threeds_mcp.run.results import ResultsContext, write_results
 from threeds_mcp.run.transcript import RecordError, RunRefused
@@ -45,7 +45,8 @@ _REASONS = {
 GUARD_DOWN = "guard unreachable at run_end"
 
 
-async def _latch_state(console: Console, local_latch: Callable[[], str | None]) -> tuple[str | None, str]:
+async def _latch_state(console: Console, local_latch: Callable[[], str | None],
+                       status_latch: Callable[[Any], str | None] | None = None) -> tuple[str | None, str]:
     """Return ``(latch, unreachable)``: the live latch, and why it cannot be known (else "")."""
     unreachable = ""
     latch: str | None = None
@@ -53,7 +54,7 @@ async def _latch_state(console: Console, local_latch: Callable[[], str | None]) 
         guard = await console.guard.status()
         if not guard.reachable:
             unreachable = GUARD_DOWN
-        latch = guard.latch
+        latch = guard.latch if status_latch is None else status_latch(guard)  # R2-S1: the guard's latch of this console
     except Exception:  # noqa: BLE001 - any failure to ask the guard means its latch is unknown
         unreachable = GUARD_DOWN
     try:
@@ -101,6 +102,7 @@ def build_run_tools(
     results_context: Callable[[], ResultsContext] | None = None,
     overrides_left: Callable[[], list[str]] | None = None,
     effects_left: Callable[[], list[str]] | None = None,
+    status_latch: Callable[[Any], str | None] | None = None,
 ) -> list[ToolSpec]:
     """Return the two run tools bound to ``console``.
 
@@ -117,8 +119,13 @@ def build_run_tools(
     reports them and sends nothing (a catch's end clears them, K9b B-R1).
     """
 
-    async def n3ds_run_start(session: GateSession, label: str = "run") -> ToolResult:
-        """Open a run folder and its transcript. Refused while another run is open (end it first)."""
+    async def n3ds_run_start(session: GateSession, label: str = "run", consoles: list[str] | None = None) -> ToolResult:
+        """Open a run folder and its transcript. Refused while another run is open (end it first). With ``consoles`` (two or more
+        console ids) it opens one run in each, as a group: every member is checked first (a latched, away or unknown one refuses the
+        whole call), the group file is written, the members' locks are taken all or nothing, and the group stays open (and pins
+        the locks) until n3ds_run_end closes it."""
+        if consoles is not None:  # the dispatcher handles a group before any one console's tool runs; reaching here means it did not
+            return refused(Reason.CONSOLE_REQUIRED, "a group run opens through the server's dispatcher, which this server does not have")
         try:
             info = console.run.start(label)
         except RunRefused as exc:
@@ -128,15 +135,18 @@ def build_run_tools(
         return ok(f"run {info.label} started", **dataclasses.asdict(info))
 
     async def n3ds_run_end(
-        session: GateSession, verdict: Literal["PASS", "FAIL", "UNPROVEN"], note: str = ""
+        session: GateSession, verdict: Literal["PASS", "FAIL", "UNPROVEN"], note: str = "", gid: str | None = None
     ) -> ToolResult:
         """Close the run with PASS, FAIL or UNPROVEN. PASS is refused while the latch is set or was set during the
         run, when the guard is unreachable, while any UNKNOWN call is unresolved (this run or an earlier one; a person
         clears them), while a call is still running, and when the run made no console call. A recipe's run is refused
-        (BUSY): only n3ds_recipe_end may close it."""
+        (BUSY): only n3ds_recipe_end may close it. ``gid`` names a group run (the one open group when it is omitted): every
+        member is closed, refused (member_away) while one is away on a release, and the group's file goes last."""
+        if gid is not None:  # the dispatcher closes a group; reaching here means this server has none
+            return refused(Reason.BAD_ARGUMENT, "no group run is open")
         left = _overrides_left(overrides_left)
         try:
-            latched, unreachable = await _latch_state(console, local_latch)
+            latched, unreachable = await _latch_state(console, local_latch, status_latch)
             if verdict == "PASS" and unreachable:
                 return refused(Reason.GUARD_UNREACHABLE, f"PASS refused: {unreachable}")
             info = console.run.end(verdict, note, latched=latched)  # type: ignore[call-arg]

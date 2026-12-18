@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from threeds_mcp.config import config_dir
+from threeds_mcp.config import ONE_CONSOLE_ID, config_dir, console_config_dir
 from threeds_mcp.files.policy import wall_allows
 from threeds_mcp.link import client as link
 from threeds_mcp.link import frames
@@ -61,6 +61,15 @@ class GrantLog:
     def __init__(self, directory: Callable[[], Path] = config_dir, now: Callable[[], datetime] | None = None) -> None:
         self._directory = directory
         self._now = now or (lambda: datetime.now(UTC))
+
+    @classmethod
+    def for_console(cls, console_id: str, now: Callable[[], datetime] | None = None) -> "GrantLog":
+        """The grant log of ``console_id``: today's file for ``n1``, ``<config>/consoles/<id>/grants.log`` for any other
+        (each console keeps its own log, MULTI-CONSOLE 2.1). Raises ConfigError for a bad id."""
+        console_config_dir(console_id)  # checks the id's form now, not at the first write
+        if console_id == ONE_CONSOLE_ID:
+            return cls(config_dir, now)
+        return cls(lambda: console_config_dir(console_id), now)
 
     @property
     def path(self) -> Path:

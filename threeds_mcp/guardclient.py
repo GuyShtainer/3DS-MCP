@@ -107,9 +107,13 @@ def play(script: Iterable[Step], path: Path | None = None, token: str | None = N
         return PlayResult(False, "guard sent an unusable reply")
 
 
-def abort(path: Path | None = None) -> dict[str, Any]:
-    """Tell the guard to abort and send neutral; ``{"ok": False, ...}`` if unreachable."""
+def abort(path: Path | None = None, console_id: str | None = None) -> dict[str, Any]:
+    """Tell the guard to abort and send neutral; ``{"ok": False, ...}`` if unreachable. With ``console_id`` only that console's
+    play ends (protocol 3, R2-N1); with none every console's does."""
+    request: dict[str, Any] = {"op": "abort"}
+    if console_id is not None:
+        request["id"] = console_id
     try:
-        return _exchange({"op": "abort"}, CONNECT_TIMEOUT_S * 3, path)
+        return _exchange(request, CONNECT_TIMEOUT_S * 3, path)
     except (OSError, ValueError) as exc:
         return {"ok": False, "reachable": False, "error": f"guard unreachable: {exc}"}

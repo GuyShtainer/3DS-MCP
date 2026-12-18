@@ -15,7 +15,7 @@ import pytest
 
 from tests.kitplan import plan_kinds, plan_reasons
 from threeds_mcp.server import fixlines
-from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, UNKNOWN_LINES, UNKNOWN_LOOK_LINE
+from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, MC_FIX_LINES, UNKNOWN_LINES, UNKNOWN_LOOK_LINE
 from threeds_mcp.server.results import Reason, ResultClass, failed, refused, unknown
 
 PRE_KIT_REASONS = frozenset({
@@ -79,7 +79,7 @@ def test_kit_reasons_match_plan():
 
 def test_every_reason_has_fix_line():
     """K16 (R11): the test widened from the kit reasons to every ``Reason``; a new member without its line fails here."""
-    missing = {r.value for r in Reason} - {r.value for r in FIX_LINES}
+    missing = {r.value for r in Reason} - {r.value for r in FIX_LINES} - {r.value for r in MC_FIX_LINES}  # merge: mc3's lines are in MC_FIX_LINES
     assert not missing, sorted(missing)
     assert kit_reasons() <= {r.value for r in FIX_LINES}
     for reason, (line, kinds) in FIX_LINES.items():
@@ -219,7 +219,7 @@ def test_a_busy_picture_or_sound_gets_its_own_fix_line_not_the_audio_capture_one
     import pytest
 
     from threeds_mcp.screens.audio import capture_locks, stimulus_lock
-    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, UNKNOWN_LINES, UNKNOWN_LOOK_LINE, STIMULUS_BUSY_LINE
+    from threeds_mcp.server.fixlines import FIX_LINES, MAX_LINE_CHARS, MC_FIX_LINES, UNKNOWN_LINES, UNKNOWN_LOOK_LINE, STIMULUS_BUSY_LINE
     from threeds_mcp.server.results import Refused
 
     audio_line = FIX_LINES[Reason.AUDIO_BUSY][0]

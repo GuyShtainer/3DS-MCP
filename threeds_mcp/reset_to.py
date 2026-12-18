@@ -17,6 +17,7 @@ Every console action goes through ``ResetDeps``: the wiring hands it the existin
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -30,6 +31,8 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from threeds_mcp.config import current_console_id
+from threeds_mcp.server.budgets import bulk_lock
 from threeds_mcp.server.deadlines import ToolBudget
 from threeds_mcp.server.gate import GateSession
 from threeds_mcp.server.results import Failed, Reason, Refused, ResultClass, ToolResult, Unknown, failed, ok, refused, unknown
@@ -367,7 +370,6 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
             return refused(exc.reason, exc.text)
         if running and not prof.reboot_first:
             return refused(Reason.APP_RUNNING, f"{prof.app} is running, and the install and the sd copy must not replace files it holds open; kill it first, or set reboot_first")
-        # MC-1b2 (not on main yet): take the bulk lock here, before the first part, and free it after the last (reboot, install, sd are bulk).
         rows: list[dict[str, Any]] = []
         results: list[tuple[str, ToolResult]] = []
         stop_note = ""
@@ -393,21 +395,28 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
         if prof.time_offset_ms is not None:
             plan.append(("time", lambda: deps.time_offset(session, prof.app, prof.time_offset_ms)))  # type: ignore[arg-type]
         files_note = ""  # S2: set when the reboot did not end cleanly and the app may still hold its files
-        for part, make in plan:
-            if stop_note:
-                rows.append(_entry(part, status="SKIPPED", text=stop_note))
-                continue
-            if files_note and part in ("install", "sd"):
-                rows.append(_entry(part, status="SKIPPED", text=files_note))
-                continue
-            await run(part, make())
-            if part == "reboot" and results[-1][1].cls is not ResultClass.OK:
-                try:
-                    still = await deps.is_running(prof.app)
-                except Exception:  # noqa: BLE001 - not sure whether the app runs: treat it as running
-                    still = True
-                if still:
-                    files_note = f"the reboot did not end cleanly and {prof.app} runs or may run; the install and the sd copy must not replace files it holds open"
+        bulk = contextlib.ExitStack()  # MC-1b2: the reboot, the install, the save copy and the sd copy are bulk; one such job at a time across all consoles
+        if any(part in ("reboot", "install", "save", "sd") for part, _ in plan):
+            try:
+                bulk.enter_context(bulk_lock(current_console_id(), "n3ds_reset_to"))
+            except Refused as exc:
+                return refused(exc.reason, exc.text)
+        with bulk:
+            for part, make in plan:
+                if stop_note:
+                    rows.append(_entry(part, status="SKIPPED", text=stop_note))
+                    continue
+                if files_note and part in ("install", "sd"):
+                    rows.append(_entry(part, status="SKIPPED", text=files_note))
+                    continue
+                await run(part, make())
+                if part == "reboot" and results[-1][1].cls is not ResultClass.OK:
+                    try:
+                        still = await deps.is_running(prof.app)
+                    except Exception:  # noqa: BLE001 - not sure whether the app runs: treat it as running
+                        still = True
+                    if still:
+                        files_note = f"the reboot did not end cleanly and {prof.app} runs or may run; the install and the sd copy must not replace files it holds open"
         worst = max((r for _, r in results), key=lambda r: WORST[r.cls], default=None)
         data = {"profile": prof.name, "app": prof.app, "parts": rows}
         if worst is None or worst.cls is ResultClass.OK:
@@ -425,7 +434,7 @@ def build_reset_tool(deps: ResetDeps) -> ToolSpec:
     return ToolSpec(
         "n3ds_reset_to", n3ds_reset_to, Kind.CONSOLE, n3ds_reset_to.__doc__ or "", budget, needs_gdb=True,
         requires_flag="link_launch_app", precheck=precheck,
-        reasons=frozenset({Reason.KIT_ABSENT, Reason.RESET_PART_FAILED, Reason.CATCH_LIVE, Reason.APP_RUNNING}),
+        reasons=frozenset({Reason.KIT_ABSENT, Reason.RESET_PART_FAILED, Reason.CATCH_LIVE, Reason.APP_RUNNING, Reason.BULK_BUSY}),
     )
 
 

@@ -110,15 +110,16 @@ class LinkTarget:
     port: int = DEFAULT_PORT
 
 
-def default_link_target() -> LinkTarget | None:
-    """The target from the server's config folder (host in console.toml, the stored link key), or None when there is no
-    key. Reads the user's config: tests pass their own target instead of calling this."""
-    from threeds_mcp.config import ENV_LINK_PORT, loopback_port, read_console_config, read_rosalina_key  # local: keeps the client importable alone
+def default_link_target(console_id: str | None = None) -> LinkTarget | None:
+    """The target from the server's config folder (host in console.toml, the stored link key) of ``console_id`` (``n1``:
+    today's files), or None when there is no key. Reads the user's config: tests pass their own target instead of calling this."""
+    from threeds_mcp.config import ENV_LINK_PORT, current_console_id, loopback_port, read_console_config, read_rosalina_key  # local: keeps the client importable alone
 
-    key = read_rosalina_key()
+    console_id = console_id or current_console_id()  # a slot's call runs inside config.using_console(its id)
+    key = read_rosalina_key(console_id)
     if key is None:
         return None
-    host = read_console_config().host
+    host = read_console_config(console_id=console_id).host
     return LinkTarget(host, key, loopback_port(ENV_LINK_PORT, host, DEFAULT_PORT))
 
 
@@ -1538,12 +1539,19 @@ class Link:
         budget_end = None if budget_s is None else self.clock.now() + budget_s  # after the neutral step: its 50 ms are not the step's
         return self.run(Op(op_id, name, ftype, verify=verify, on_done_ok=on_done_ok, ask_again=True, budget_end=budget_end), body)
 
-    def net_release(self, minutes: int, budget_s: float | None = None) -> Settled:
+    def net_release(self, minutes: int, budget_s: float | None = None, *, reply_bound_s: float | None = None) -> Settled:
         """NET_RELEASE: the console hands the network back for ``minutes``. Afterwards it cannot be reached; a lost reply
         is settled only if the console answers again within the minutes plus 60 s, else UNKNOWN. ``budget_s`` is the time the
         caller has left: the settle never runs past it and ends UNKNOWN ``no_reconnect_in_budget`` (earlier than PROTOCOL.md
         11, never weaker; a thread cannot be cut by the gate's deadline). With no budget left nothing is sent: REFUSED
-        ``no_budget`` (nit r8)."""
+        ``no_budget`` (nit r8). ``reply_bound_s`` (MULTI-CONSOLE 3.1, R2-B2: ``n3ds_group release``) replaces the budget: after the neutral
+        step the call waits at most this long for the reply and never runs the reconnect settle (no reply in time is UNKNOWN
+        ``no_reconnect_in_budget``, which latches), and the 2 s "still armed" read after an OK is skipped (the group's pre-check
+        refused anything held by hand)."""
+        if reply_bound_s is not None:
+            if budget_s is not None:
+                raise ValueError("net_release takes budget_s or reply_bound_s, not both")
+            budget_s = reply_bound_s
         if budget_s is not None and budget_s <= 0:
             return _refused("no_budget", "NET_RELEASE was not sent: the tool's time is used up")
         self._run_neutral_step()  # PLAN 4.3 (P12 line): the console ends the link and its input when the network is handed back
@@ -1557,7 +1565,7 @@ class Link:
         # The console is away for the whole time: a lost reply is settled at the first reconnect after it (PROTOCOL.md 11).
         budget_end = None if budget_s is None else self.clock.now() + max(budget_s, 0.0)
         done = self.run(Op(op_id, "NET_RELEASE", frames.T_NET_RELEASE, reconnect_s=minutes * 60.0 + 60.0, budget_end=budget_end), body)
-        return self._note_still_armed(done)
+        return done if reply_bound_s is not None else self._note_still_armed(done)
 
     def _note_still_armed(self, done: Settled) -> Settled:
         """N2 (M5-1 glue review): the console's disarm before a release is refused while the Rosalina menu is open, and the release

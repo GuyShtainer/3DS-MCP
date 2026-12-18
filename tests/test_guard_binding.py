@@ -95,10 +95,10 @@ def other_pid_play(path) -> dict:
 # --- status ------------------------------------------------------------------------
 
 
-def test_status_says_protocol_2_with_features(udp_receiver):
+def test_status_says_protocol_3_with_features(udp_receiver):
     with LiveGuard(udp_receiver, guard_socket_path()) as live:
         reply = raw_request(live.server.path, b'{"op":"status"}\n')
-    assert reply["protocol"] == PROTOCOL == 2 and set(FEATURES) >= {"hello", "confirm", "latch"}
+    assert reply["protocol"] == PROTOCOL == 3 and set(FEATURES) >= {"hello", "confirm", "latch"}
     assert reply["features"] == list(FEATURES)
     assert reply["bound"] is False and reply["latched"] is False and reply["latch_reason"] == ""
 
@@ -328,7 +328,7 @@ def test_stop_keys_never_clear_the_latch(key):
 
 def test_no_socket_op_clears_the_latch(udp_receiver):
     with LiveGuard(udp_receiver, guard_socket_path()) as live:
-        assert raw_request(live.server.path, b'{"op":"latch","reason":"r1"}\n') == {"ok": True, "persisted": True}
+        assert raw_request(live.server.path, b'{"op":"latch","id":"n1","reason":"r1"}\n') == {"ok": True, "persisted": True}
         for op in ("clear", "clear_latch", "unlatch", "hello", "latch_clear", "status", "abort"):
             raw_request(live.server.path, json.dumps({"op": op, "reason": ""}).encode() + b"\n")
         reply = raw_request(live.server.path, b'{"op":"status"}\n')

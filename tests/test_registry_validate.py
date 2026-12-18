@@ -8,6 +8,7 @@ and an unknown key is dropped exactly as the SDK drops it (``parameters`` is how
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 import pytest
@@ -138,3 +139,24 @@ async def test_the_sdk_tool_is_cached_per_spec_and_rebuilt_for_a_different_spec(
     other = ToolSpec("n3ds_t_typed", n3ds_t_safe, Kind.CONSOLE, "a different spec with the same name")
     assert h.registry._sdk_tool(other) is not first
     assert h.registry.parameters(other) == {"n"}
+
+
+class _TakesConsole:
+    """A stand-in dispatcher: every tool carries the optional ``console`` argument (as under multi-console)."""
+
+    @staticmethod
+    def takes_console(spec: ToolSpec) -> bool:
+        return True
+
+
+async def test_a_step_never_carries_the_wrappers_console_argument(isolated_env: Any) -> None:
+    """MC-FIX-SUITE: the dispatcher adds ``console`` to the wrapped signature, so ``validate_args`` filled it with None and a
+    recipe step then called ``spec.fn(session, console=None)``: ``TypeError: ... unexpected keyword argument 'console'``."""
+    h = harness()
+    h.registry.bind_dispatcher(_TakesConsole())
+    spec = spec_of(h, "n3ds_t_typed")
+    got = h.registry.validate_args(spec, {"count": 3, "console": "n2"})
+    assert got == {"count": 3, "name": "a", "flag": False, "items": None}
+    assert "console" not in h.registry.parameters(spec)  # a recipe step naming one is a stray key to the planner
+    assert "console" in inspect.signature(h.registry._callable(spec)).parameters  # the stdio tool still offers it
+    h.gate.lock.release()

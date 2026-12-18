@@ -53,14 +53,17 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from threeds_mcp import __version__
+from threeds_mcp.config import ONE_CONSOLE_ID
 from threeds_mcp.config import state_dir as default_state_dir
+from threeds_mcp.hostdigest import digests_equal, host_digest
 from threeds_mcp.ir import neutral_packet, send_neutral_sequence
+from threeds_mcp.server.latchfiles import Entry, _write_entries, latch_lock, read_entries, write_pending
 from threeds_mcp.script import (
     ScriptError,
     Step,
@@ -83,8 +86,8 @@ LEASE_MAX_MINUTES = 120
 MAX_REQUEST_BYTES = 1 << 20
 _EPS = 1e-9
 
-PROTOCOL = 2
-FEATURES = ("hello", "confirm", "latch", "bind")
+PROTOCOL = 3  # 3: one engine per console, ops that name an id, the host digest (MULTI-CONSOLE 2.6); 2 had one console
+FEATURES = ("hello", "confirm", "latch", "bind", "consoles")
 LATCH_FILE = "latch.json"  # guard-owned
 PENDING_FILE = "latch-pending.json"  # server-written when the guard was gone
 CONFIRM_DEFAULT_S = 60.0
@@ -120,6 +123,7 @@ class _Play:
     anchor_wall: float = 0.0
     anchor_mono: float = 0.0
     finished: threading.Event = field(default_factory=threading.Event)
+    console_id: str = ONE_CONSOLE_ID
 
 
 @dataclass(frozen=True)
@@ -247,7 +251,14 @@ class GuardEngine:
         phase0: bool = False,
         pid_alive: Callable[[int], bool] = pid_is_alive,
         sleep: Callable[[float], None] = time.sleep,
+        console_id: str = ONE_CONSOLE_ID,
+        shared: GuardEngine | None = None,
     ) -> None:
+        """One engine serves one console. The first engine of a guard owns the lease, the binding and the confirms; each engine
+        added with ``add_console`` shares them (one critical section, one lock) and has its own play, tail, sender, counters and latch."""
+        self.console_id = console_id
+        self._shared = shared
+        self.members: dict[str, GuardEngine] = {console_id: self}
         self._send_raw = send
         self._sleep = sleep  # the neutral step's waits (PLAN 4.3)
         self.phase0 = phase0  # True: any local process may play until the first hello (the sittings)
@@ -255,7 +266,7 @@ class GuardEngine:
         self._clock = clock
         self._wall = wall
         self.host = host
-        self._lock = threading.RLock()
+        self._lock = shared._lock if shared is not None else threading.RLock()
         self._lease_until: float | None = None
         self._play: _Play | None = None
         self._tail_left = 0
@@ -276,6 +287,40 @@ class GuardEngine:
         self.last_refusal = ""
         self.refusals = 0
         self.load_latch()
+
+    # -- the consoles of this guard (protocol 3) ----------------------------------
+    @property
+    def root(self) -> GuardEngine:
+        """The engine that owns the lease, the binding and the confirms."""
+        return self._shared or self
+
+    def add_console(self, console_id: str, send: Callable[[bytes], None], host: str, state: Path) -> GuardEngine:
+        """Add a console's own engine: its sender, its host, its latch folder, its play; the lease and binding are this engine's."""
+        if self._shared is not None:
+            return self._shared.add_console(console_id, send, host, state)
+        with self._lock:
+            if console_id in self.members:
+                raise ValueError(f"console {console_id} is already served")
+            member = GuardEngine(send, self._clock, self._wall, host=host, state=state, phase0=self.phase0,
+                                 pid_alive=self._pid_alive, sleep=self._sleep, console_id=console_id, shared=self)  # fmt: skip
+            self.members[console_id] = member
+            return member
+
+    def all_engines(self) -> list[GuardEngine]:
+        """Every engine this one speaks for: all consoles from the root, itself from a member."""
+        with self._lock:
+            return list(self.members.values()) if self._shared is None else [self]
+
+    def member(self, console_id: str | None) -> GuardEngine | None:
+        """The engine for ``console_id``; None for an id this guard does not serve (no id means the only one, when there is only one)."""
+        root = self.root
+        if console_id is None:
+            return next(iter(root.members.values())) if len(root.members) == 1 else None
+        return root.members.get(console_id)
+
+    def digest_of(self) -> str:
+        """This console's host digest (B1): it is never printed."""
+        return host_digest(self.console_id, self.host)
 
     # -- helpers -----------------------------------------------------------------
     def _note(self, text: str) -> None:
@@ -338,32 +383,84 @@ class GuardEngine:
         return True
 
     def set_latch(self, reason: str) -> bool:
-        """Latch (the first reason stands) and persist; return whether the file was written."""
-        with self._lock:
-            if not self._latched:
-                self._latched = True
-                self._latch_reason = clean_text(reason) or "latched by a client"
-                self._note(f"LATCHED: {self._latch_reason}")
-            return self._persist_latch()
+        """Latch and persist; return whether the reason reached the disk.
 
-    def clear_latch(self) -> bool:
-        """Clear the latch and remove both records; stays latched if a record cannot be removed.
-
-        Only the ``c`` key calls this: no socket op does.
+        The first reason is the guard's own record (``latch.json``). A reason that arrives while the console is already latched is
+        appended to ``latch-pending.json`` under ``latch.lock`` (M2-1), so ``c`` lists it and ``y`` cannot clear a reason nobody was
+        shown. The same text again adds nothing.
         """
         with self._lock:
-            for name in (LATCH_FILE, PENDING_FILE, LATCH_FILE + ".tmp"):
-                try:
-                    (self.state / name).unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    self._note(f"latch NOT cleared: {exc}")
-                    return False
+            text = clean_text(reason) or "latched by a client"
+            if not self._latched:
+                self._latched = True
+                self._latch_reason = text
+                self._note(f"LATCHED: {self._latch_reason}")
+                return self._persist_latch()
+            persisted = self._persist_latch()
+            if text == self._latch_reason:
+                return persisted
+            try:
+                write_pending(text, self.state, console_id=self.console_id)
+            except OSError as exc:
+                self._note(f"LATCH REASON NOT PERSISTED: {exc}")
+                return False
+            self._note(f"LATCHED (another reason): {text}")
+            return persisted
+
+    def latch_snapshot(self) -> tuple[str | None, list[Entry]]:
+        """The reasons this console holds now: the guard's own record (one reason, or None) and the pending entries (S3). What ``c``
+        shows, and what the clear later takes away and nothing else."""
+        with self._lock:
+            return _record_reason(self.state / LATCH_FILE), list(read_entries(self.state / PENDING_FILE) or [])
+
+    def clear_latch(self, shown: tuple[str | None, list[Entry]] | None = None) -> bool:
+        """Clear what the human was shown (S3, R2-S2) and nothing else; True only when this console is no longer latched.
+
+        Under ``latch.lock`` the whole way (m2-3): the guard's record goes only when it is still the one shown, and the pending file is
+        rewritten without the entries shown (deleted only when none are left), so a reason added after the list was drawn survives and
+        the console stays latched. ``shown`` None takes what is on disk now. Only the ``c`` key calls this: no socket op does.
+        """
+        return self._clear(shown, strict=False)[0]
+
+    def clear_if_unchanged(self, shown: tuple[str | None, list[Entry]]) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
+        """Re-read the reasons and clear ``shown``, all under ``latch.lock`` (m2-3). Returns ``(cleared, fresh)``: when the reasons on
+        disk are no longer the ones shown, nothing is cleared and ``fresh`` holds them (the caller shows them again); otherwise ``fresh``
+        is None and ``cleared`` says whether the console is free."""
+        return self._clear(shown, strict=True)
+
+    def _clear(self, shown: tuple[str | None, list[Entry]] | None, *, strict: bool) -> tuple[bool, tuple[str | None, list[Entry]] | None]:
+        with self._lock:
+            try:
+                with latch_lock(self.state):
+                    current = self.latch_snapshot()
+                    if strict and current != shown:
+                        return False, current
+                    self._remove_shown(shown if shown is not None else current)
+            except OSError as exc:
+                self._note(f"latch NOT cleared: {exc}")
+                return False, None
             self._latched = False
             self._latch_reason = ""
+            self.load_latch()  # a record left behind (a reason that arrived after the list was shown) latches again
+            if self._latched:
+                self._note("latch NOT fully cleared: a reason arrived after the list was shown")
+                return False, None
             self._note("latch cleared")
-            return True
+            return True, None
+
+    def _remove_shown(self, taken: tuple[str | None, list[Entry]]) -> None:
+        """Remove ``taken`` from disk; the caller holds ``latch.lock``. The guard's record goes only when it is still the one taken."""
+        if _record_reason(self.state / LATCH_FILE) == taken[0]:
+            for name in (LATCH_FILE, LATCH_FILE + ".tmp"):
+                (self.state / name).unlink(missing_ok=True)
+        entries = read_entries(self.state / PENDING_FILE)
+        if entries is None:
+            return
+        keep = [entry for entry in entries if entry not in taken[1]]
+        if not keep:
+            (self.state / PENDING_FILE).unlink(missing_ok=True)
+        elif len(keep) != len(entries):
+            _write_entries(self.state, keep)
 
     def latch_state(self) -> tuple[bool, str]:
         """Return ``(latched, reason)`` after re-reading both records."""
@@ -497,6 +594,11 @@ class GuardEngine:
         return self._enforcing
 
     def check_play_caller(self, pid: int | None, secret: object = None) -> str:
+        if self._shared is not None:
+            return self._shared.check_play_caller(pid, secret)
+        return self._check_play_caller(pid, secret)
+
+    def _check_play_caller(self, pid: int | None, secret: object = None) -> str:
         """Return "" when the caller may play, else the refusal text (and show the refusal).
 
         Strict by default: only the bound client, with its hello token. In ``phase0`` mode any
@@ -581,6 +683,8 @@ class GuardEngine:
 
     def lease_remaining(self) -> float | None:
         """Return the seconds left on the lease, or None when there is none."""
+        if self._shared is not None:
+            return self._shared.lease_remaining()
         with self._lock:
             if self._lease_until is None:
                 return None
@@ -623,23 +727,33 @@ class GuardEngine:
             for index, step in enumerate(script):
                 starts[len(packets)] = index
                 packets.extend([step.packet()] * ticks_for(step.ms))
-            play = _Play(script, packets, starts)
+            play = _Play(script, packets, starts, console_id=self.console_id)
             self._play = play
             self._tail_left = 0  # cut the tail short
             self._note(f"play: {len(script)} steps, {total_ms(script)} ms")
             return play, ""
 
-    def play_for(self, pid: int | None, secret: object, steps: object) -> tuple[_Play | None, str]:
-        """Check the caller and start the script in ONE critical section (P4).
+    def play_for(self, pid: int | None, secret: object, steps: object, console_id: str | None = None,
+                 digest: object = None) -> tuple[_Play | None, str]:  # fmt: skip
+        """Check the caller, the console and its host digest, and start the script in ONE critical section (P4).
 
-        An unbind cannot land between the check and the start. Returns ``(play, "")`` or
-        ``(None, refusal_or_error)``.
+        An unbind cannot land between the check and the start. The play runs on ``console_id``'s own engine (one play per console, so
+        plays on different ids run at once). With more than one console a request must name its id and carry that console's digest:
+        REFUSED ``GUARD_HOST_MISMATCH`` when it differs, nothing is sent (B1). Returns ``(play, "")`` or ``(None, refusal_or_error)``.
         """
-        with self._lock:
-            refusal = self.check_play_caller(pid, secret)
+        root = self.root
+        with root._lock:
+            engine = root.member(console_id)
+            if engine is None:
+                return None, "this guard does not serve that console" if console_id else "the play names no console"
+            refusal = root.check_play_caller(pid, secret)
             if refusal:
                 return None, refusal
-            return self.start_play(steps)
+            if len(root.members) > 1 or digest is not None:
+                if not digests_equal(digest, engine.digest_of()):
+                    engine._note(f"REFUSED play on {engine.console_id}: host digest differs (GUARD_HOST_MISMATCH)")
+                    return None, f"GUARD_HOST_MISMATCH: the host of {engine.console_id} differs between the server and the guard"
+            return engine.start_play(steps)
 
     def play_outcome(self, play: _Play) -> PlayOutcome:
         """Return the outcome of a finished ``play``."""
@@ -648,8 +762,25 @@ class GuardEngine:
         return PlayOutcome(ok, play.status or "", error, list(play.sent_ms),
                            play.anchor_wall, play.anchor_mono)  # fmt: skip
 
-    def abort(self, reason: str = "abort") -> None:
-        """Abort any script and send neutral NOW (not on the next tick), then the tail."""
+    def abort(self, reason: str = "abort", console_id: str | None = None) -> bool:
+        """Abort script(s) and send neutral NOW (not on the next tick), then the tail.
+
+        With no ``console_id``: every console's engine (the stop fan-out, the e and n keys, a stall: R2-N1). With one: that console's
+        play only, never another's. False for an id this guard does not serve (nothing was aborted).
+        """
+        with self._lock:
+            if console_id is None:
+                targets = self.all_engines()
+            else:
+                found = self.member(console_id)
+                if found is None:
+                    return False
+                targets = [found]
+            for engine in targets:
+                engine._abort_own(reason)
+            return True
+
+    def _abort_own(self, reason: str) -> None:
         with self._lock:
             play = self._play
             if play is not None:
@@ -659,18 +790,23 @@ class GuardEngine:
             self._note(f"neutral ({reason})")
 
     def abort_if_playing(self, reason: str) -> bool:
-        """Abort and send neutral only when a script is playing; return whether it was."""
+        """Abort and send neutral only when a script is playing; return whether one was.
+
+        From the root, one console playing aborts EVERY console's engine and sends neutral to each: the stall watchdog and an unbind
+        cannot trust any console's schedule (R2-N13).
+        """
         with self._lock:
-            if self._play is None:
+            if not any(engine._play is not None for engine in self.all_engines()):
                 return False
             self.abort(reason)
             return True
 
     def abort_play(self, play: _Play, reason: str) -> None:
-        """Abort ``play`` only if it is still the one playing (a disconnected client)."""
+        """Abort ``play`` only if it is still the one playing on its console (a disconnected client); no other console is touched."""
         with self._lock:
-            if self._play is play:
-                self.abort(reason)
+            for engine in self.all_engines():
+                if engine._play is play:
+                    engine._abort_own(reason)
 
     def _finish(self, play: _Play, status: str, reason: str = "") -> None:
         if play.status is not None:  # a terminal status is never overwritten
@@ -684,12 +820,18 @@ class GuardEngine:
         """Mark the guard closing WITHOUT taking the lock (safe in a signal handler).
 
         From here on ``tick`` sends no play packet; the next tick sends the shutdown
-        neutrals itself if nobody else has.
+        neutrals itself if nobody else has. Every console's engine closes.
         """
-        self._closed = True
+        for engine in list(self.members.values()) if self._shared is None else [self]:
+            engine._closed = True
 
     def neutral_burst(self) -> None:
-        """Abort any script and send neutral three times back to back; stay open."""
+        """Abort any script and send neutral three times back to back to every console; stay open."""
+        with self._lock:
+            for engine in self.all_engines():
+                engine._burst_own()
+
+    def _burst_own(self) -> None:
         with self._lock:
             play = self._play
             if play is not None:
@@ -700,25 +842,27 @@ class GuardEngine:
             self._note("neutral (burst)")
 
     def shutdown_neutral(self) -> None:
-        """Close the guard, abort and send neutral three times (exit, q, signals).
+        """Close the guard, abort and send neutral three times to every console (exit, q, signals).
 
         After this ``tick`` is silent and no script can start. Safe to call repeatedly.
         """
-        self._closed = True
+        self.close()
         try:
             self.neutral_burst()
         finally:
-            self.answer_all_confirms("guard shutting down")
-            self._closed_neutral_sent = True
+            self.root.answer_all_confirms("guard shutting down")
+            for engine in self.all_engines():
+                engine._closed_neutral_sent = True
         self.neutral_step()
 
     def neutral_step(self) -> None:
         """The neutral step of PLAN 4.3 before an input stop the Mac causes: three neutral packets 20 ms apart, then a wait
         of 50 ms so the console's input thread has taken the last one. The guard's exits run it after the burst of
-        ``shutdown_neutral``; it holds the lock, so no play packet can slip in between."""
+        ``shutdown_neutral``; it holds the lock, so no play packet can slip in between. Every console gets it."""
         with self._lock:
-            self._note("neutral (step before input stops)")
-            send_neutral_sequence(self._send, sleep=self._sleep)
+            for engine in self.all_engines():
+                engine._note("neutral (step before input stops)")
+                send_neutral_sequence(engine._send, sleep=self._sleep)
 
     def try_shutdown_neutral(self) -> bool:
         """Signal-handler form: close, and send the neutrals only if the lock is free.
@@ -726,7 +870,7 @@ class GuardEngine:
         Returns True when the neutrals were sent here. When another thread holds the lock
         (it is mid-tick), the flag alone is set and that thread's next tick sends them.
         """
-        self._closed = True
+        self.close()
         if not self._lock.acquire(blocking=False):
             return False
         try:
@@ -737,7 +881,13 @@ class GuardEngine:
 
     # -- the tick ----------------------------------------------------------------
     def tick(self) -> None:
-        """Advance one 60 Hz tick: one packet while playing, else the tail, else silence."""
+        """Advance one 60 Hz tick for every console (one loop serves all engines): one packet each while playing, else the tail,
+        else silence."""
+        with self._lock:
+            for engine in self.all_engines():
+                engine._tick_own()
+
+    def _tick_own(self) -> None:
         with self._lock:
             if self._closed:
                 if not self._closed_neutral_sent:
@@ -770,23 +920,41 @@ class GuardEngine:
 
     # -- status ------------------------------------------------------------------
     def status(self, peer: int | None = None) -> dict[str, Any]:
-        """Return the guard state as a JSON-ready dict; ``bound`` is true only for the bound pid."""
+        """Return the guard state as a JSON-ready dict; ``bound`` is true only for the bound pid.
+
+        Protocol 3 (R2-N4): no host anywhere. ``ids`` holds each console's host digest (for the server's check, B1), latch, play and
+        send errors; the top-level latch fields read latched when ANY console is, so an older reader fails closed.
+        """
         with self._lock:
-            self.load_latch()
+            engines = self.all_engines()
+            ids: dict[str, dict[str, Any]] = {}
+            for engine in engines:
+                engine.load_latch()
+                ids[engine.console_id] = {
+                    "digest": engine.digest_of(),
+                    "latched": engine._latched,
+                    "latch_reason": engine._latch_reason,
+                    "playing": engine._play is not None,
+                    "tail": engine._tail_left > 0,
+                    "send_errors": engine.send_errors,
+                }
             lease = self.lease_remaining()
+            latched = [engine for engine in engines if engine._latched]
             return {
                 "ok": True,
                 "protocol": PROTOCOL,
                 "features": list(FEATURES),
                 "bound": self.is_bound_pid(peer),
-                "latched": self._latched,
-                "latch_reason": self._latch_reason,
-                "host": self.host,
+                "latched": bool(latched),
+                "latch_reason": latched[0]._latch_reason if latched else "",
+                "latches": {engine.console_id: engine._latch_reason for engine in latched},
+                "ids": ids,
                 "lease_s": lease,
-                "playing": self._play is not None,
-                "tail": self._tail_left > 0,
-                "send_errors": self.send_errors,
-                "last_actions": list(self.actions),
+                "playing": any(entry["playing"] for entry in ids.values()),
+                "tail": any(entry["tail"] for entry in ids.values()),
+                "send_errors": sum(entry["send_errors"] for entry in ids.values()),
+                "last_actions": [f"{engine.console_id}: {a}" if len(engines) > 1 else a
+                                 for engine in engines for a in engine.actions][-10:],
             }
 
 
@@ -815,6 +983,9 @@ class KeyHandler:
         self.discarded = 0  # keys dropped because a confirm had not been on screen for 300 ms
         self._key_ask: KeyAsk | None = None  # the open key prompt's drawn mark (a grant's is renewed by every digit)
         self._target: Client | None = None  # the client a grant or bind prompt names
+        self._choices: list[GuardEngine] = []  # the latched consoles a clear-id prompt numbered
+        self._clear_target: GuardEngine | None = None  # the console a clear prompt names (``c``)
+        self._shown: tuple[str | None, list[Entry]] = (None, [])  # the reasons that console's clear prompt showed: only these are cleared
         self.fit_check: Callable[[], bool] | None = None  # set by the window painter: does the prompt fit now
 
     # -- what the window shows -----------------------------------------------------
@@ -851,7 +1022,7 @@ class KeyHandler:
     def prompt_line(self) -> str:
         """Return the prompt text for the window (key prompt, else the asked confirm)."""
         if self.prompting:
-            return self.message + (self.prompt_text if self.mode == "grant" else "")
+            return self.message + (self.prompt_text if self.mode in ("grant", "clear_id") else "")
         request = self.active_confirm()
         if request is None:
             return self.message
@@ -895,13 +1066,48 @@ class KeyHandler:
             else:
                 self._open("bind")
                 self.message = f"bind {self._target.label()}? (y/Esc) "
+        elif key == "l":
+            self.message = consoles_line(self.engine)
         elif key == "c":
-            latched, reason = self.engine.latch_state()  # re-reads both records
+            latched = [engine for engine in self.engine.all_engines() if engine.latch_state()[0]]  # re-reads both records
             if not latched:
                 self.message = "no latch to clear"
+            elif len(self.engine.all_engines()) == 1:
+                self._ask_clear(latched[0])
+            else:  # several consoles: ask for one id; there is no "clear all" (S3)
+                self._open("clear_id")  # picked by number: e, n and q are abort keys at every moment, so an id like n2 cannot be typed
+                self._choices = latched
+                self.message = "latched: " + "; ".join(f"{i}) {e.console_id} ({reasons_text(e.latch_snapshot())})"
+                                                       for i, e in enumerate(latched, 1)) + ". number to clear? "  # fmt: skip
+
+    def _ask_clear(self, target: GuardEngine) -> None:
+        """Show ``target``'s full list of reasons and ask for a y; the list shown is the only thing a y will clear."""
+        self._open("clear")
+        self._clear_target = target
+        self._shown = target.latch_snapshot()
+        which = f"{target.console_id}: " if len(self.engine.all_engines()) > 1 else ""
+        self.message = f"clear the latch ({which}{reasons_text(self._shown)})? (y/Esc) "
+
+    def _clear_id_key(self, key: str) -> None:
+        if key.isdigit() and key.isascii() and len(self.prompt_text) < 2:
+            self.prompt_text += key
+            self._key_ask = KeyAsk()
+        elif key in ("\x7f", "\b"):
+            self.prompt_text = self.prompt_text[:-1]
+            self._key_ask = KeyAsk()
+        elif key == "\x1b":
+            self.message = "cancelled"
+            self._close_prompt()
+        elif key in ("\r", "\n"):
+            if not self._may_answer(self._key_ask):
+                return
+            choices, number = self._choices, self.prompt_text
+            self._close_prompt()
+            target = choices[int(number) - 1] if number.isdigit() and 0 < int(number) <= len(choices) else None
+            if target is None or not target.latch_state()[0]:
+                self.message = "no such latched console"
             else:
-                self._open("clear")
-                self.message = f"clear the latch ({reason})? (y/Esc) "
+                self._ask_clear(target)
 
     def _open(self, mode: str) -> None:
         self.prompting = True
@@ -913,6 +1119,7 @@ class KeyHandler:
         self.prompting = False
         self.mode = ""
         self._target = None
+        self._clear_target = None
         self._key_ask = None
 
     def _confirm_key(self, request: ConfirmRequest, key: str) -> None:
@@ -925,6 +1132,8 @@ class KeyHandler:
     def _prompt_key(self, key: str) -> None:
         if self.mode == "grant":
             self._grant_key(key)
+        elif self.mode == "clear_id":
+            self._clear_id_key(key)
         elif key == "\x1b":
             self.message = "cancelled"
             self._close_prompt()
@@ -936,7 +1145,17 @@ class KeyHandler:
                 bound = target is not None and self.engine.is_connected(target) and self.engine.bind(target)
                 self.message = f"bound {target.label()}" if bound and target else "client is gone: nothing bound"
             else:
-                self.message = "latch cleared" if self.engine.clear_latch() else "latch NOT cleared"
+                target = self._clear_target
+                if target is None:
+                    self._close_prompt()
+                    return
+                cleared, fresh = target.clear_if_unchanged(self._shown)  # re-read, compare and clear under latch.lock (m2-3)
+                if fresh is not None:  # a reason arrived since the list was drawn: nothing was cleared
+                    self._shown = fresh
+                    self._key_ask = KeyAsk()  # the new list must be on screen before a y counts
+                    self.message = f"MORE reasons arrived ({target.console_id}): {reasons_text(fresh)}. y clears these, Esc keeps them "
+                    return
+                self.message = "latch cleared" if cleared else "latch NOT cleared"
             self._close_prompt()
 
     def _grant_key(self, key: str) -> None:
@@ -1296,18 +1515,26 @@ class GuardServer:
         op = request.get("op") if isinstance(request, dict) else None
         if op == "status":
             return self._reply(conn, self.engine.status(self._peer_pid_of(conn)))
-        if op == "abort":
-            self.engine.abort("socket abort")
+        if op == "abort":  # no id: every console (only the stop fan-out sends that); an id: that console alone (R2-N1)
+            ident = request.get("id")
+            if ident is not None and not isinstance(ident, str):
+                return self._reply(conn, {"ok": False, "error": "abort: id must be a string"})
+            if not self.engine.abort("socket abort", ident):
+                return self._reply(conn, {"ok": False, "error": "this guard does not serve that console"})
             return self._reply(conn, {"ok": True})
         if op == "play":
-            return self._play(conn, request.get("script"), request.get("token"))
+            return self._play(conn, request.get("script"), request.get("token"), request.get("id"), request.get("digest"))
         if op == "hello":
             return self._hello(conn, request)
         if op == "confirm":
             return self._confirm(conn, request)
-        if op == "latch":
+        if op == "latch":  # a latch always names its console (R2-S1): none, or one this guard does not serve, is a malformed request
+            ident = request.get("id")
+            engine = self.engine.member(ident) if isinstance(ident, str) else None
+            if engine is None:
+                return self._reply(conn, {"ok": False, "error": "latch needs the id of a console this guard serves"})
             reason = request.get("reason")
-            persisted = self.engine.set_latch(reason if isinstance(reason, str) else "")
+            persisted = engine.set_latch(reason if isinstance(reason, str) else "")
             return self._reply(conn, {"ok": True, "persisted": persisted})
         return self._reply(conn, {"ok": False, "error": f"unknown op {op!r}"})
 
@@ -1332,7 +1559,18 @@ class GuardServer:
         assert peer is not None and isinstance(name, str) and isinstance(code, str)
         client = self.engine.register_hello(peer, name, code)
         self._clients[conn] = client
-        return self._reply(conn, {"ok": True, "protocol": PROTOCOL, "token": client.secret})
+        mismatched = self._digest_mismatches(request.get("digests"))
+        for ident in mismatched:  # the window says which id disagrees; the digest itself never leaves the socket
+            self.engine.actions.append(f"hello: host digest of {ident} differs from the server's (plays on it are refused)")
+        return self._reply(conn, {"ok": True, "protocol": PROTOCOL, "token": client.secret, "mismatch": mismatched})
+
+    def _digest_mismatches(self, claimed: object) -> list[str]:
+        """The ids whose digest the hello carried and differs from this guard's own (an id the hello left out is not named here:
+        its plays are refused by their own digest)."""
+        if not isinstance(claimed, dict):
+            return []
+        return [ident for ident, engine in self.engine.members.items()
+                if ident in claimed and not digests_equal(claimed[ident], engine.digest_of())]  # fmt: skip
 
     def _confirm(self, conn: socket.socket, request: dict[str, Any]) -> bool:
         """Ask the user a yes/no question for the bound client; no answer is no."""
@@ -1380,16 +1618,19 @@ class GuardServer:
         except OSError:
             return True
 
-    def _play(self, conn: socket.socket, raw_script: object, token: object = None) -> bool:
+    def _play(self, conn: socket.socket, raw_script: object, token: object = None, ident: object = None,
+              digest: object = None) -> bool:  # fmt: skip
         try:
             script = script_from_json(raw_script)
         except ScriptError as exc:
             return self._reply(conn, {"ok": False, "error": f"invalid script: {exc}"})
         if self._client_gone(conn):  # e.g. it timed out while we were stopped (Ctrl-Z)
-            self.engine.abort("client gone before play")  # neutral, no input
+            self.engine.abort("client gone before play", ident if isinstance(ident, str) else None)  # neutral, no input
             return False
+        if ident is not None and not isinstance(ident, str):
+            return self._reply(conn, {"ok": False, "error": "play: id must be a string"})
         # the caller check and the start are one critical section: no unbind can land between them
-        play, error = self.engine.play_for(self._peer_pid_of(conn), token, script)
+        play, error = self.engine.play_for(self._peer_pid_of(conn), token, script, ident, digest)
         if play is None:
             return self._reply(conn, {"ok": False, "error": error})
         while not play.finished.wait(0.005):
@@ -1489,16 +1730,37 @@ def _client_text(engine: GuardEngine) -> str:
     return "; ".join(parts)
 
 
+def reasons_text(snapshot: tuple[str | None, list[Entry]]) -> str:
+    """Every reason of one console on one line (the guard's record, then each pending entry)."""
+    parts = ([snapshot[0]] if snapshot[0] else []) + [entry.text for entry in snapshot[1]]
+    return "; ".join(clean_text(part) for part in parts) or "latched"
+
+
 def _latch_text(engine: GuardEngine) -> str:
-    latched, reason = engine.latch_state()
-    return f"LATCHED: {reason} (c clears)" if latched else "none"
+    engines = engine.all_engines()
+    rows = []
+    for each in engines:
+        latched, reason = each.latch_state()
+        if latched:
+            rows.append(reason if len(engines) == 1 else f"{each.console_id}: {reason}")
+    return f"LATCHED: {'; '.join(rows)} (c clears)" if rows else "none"
+
+
+def consoles_line(engine: GuardEngine) -> str:
+    """The ``l`` key: every console with its id, whether it is enabled (a guard serves enabled consoles only), latched or not, and the
+    one shared lease. Ids only; never a host."""
+    lease = engine.lease_remaining()
+    lease_text = "no lease" if lease is None else f"lease {int(lease // 60)} min {int(lease % 60)} s"
+    rows = [f"{each.console_id} enabled {'LATCHED' if each.latch_state()[0] else 'clear'}"
+            f"{' playing' if each._play is not None else ''}" for each in engine.all_engines()]  # fmt: skip
+    return "; ".join(rows) + f"; {lease_text}"
 
 
 PHASE0_LINE = "PHASE 0 MODE: any local process may play"
 PHASE0_ENFORCED_LINE = "PHASE 0 MODE: a client said hello, so binding is enforced now"
 
 
-KEYS_LINE = "keys: g grant lease | b bind client | c clear latch | e end lease + neutral | n neutral | q quit"
+KEYS_LINE = "keys: g grant lease | b bind client | c clear latch | l consoles | e end lease + neutral | n neutral | q quit"
 FRAME_HOME = "\x1b[H"
 ERASE_LINE = "\x1b[K"
 ERASE_BELOW = "\x1b[J"
@@ -1614,7 +1876,7 @@ def compose_frame(
     lines = [
         *[(0, text) for text in phase0],
         (7, f"guard   : {source_line()}, pid {os.getpid()}"),
-        (5, f"console : {status['host']}"),
+        (5, f"consoles: {', '.join(status['ids'])}"),
         (1, f"lease   : {lease_text}"),
         (2, f"client  : {_client_text(engine)}"),
         (3, f"latch   : {_latch_text(engine)}"),
@@ -1737,26 +1999,46 @@ class ScreenPainter:
             self._handler.mark_drawn(asked)  # only if still the asked one: mark_drawn checks that
 
 
-def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False) -> int:
+def _host_key(host: str) -> str:
+    """One host's identity for the duplicate check (n2-4): case, surrounding spaces and a trailing dot are not a second host."""
+    return host.strip().rstrip(".").casefold()
+
+
+def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phase0: bool = False,
+              consoles: Sequence[tuple[str, str, int, Path | None]] | None = None) -> int:  # fmt: skip
     """Run the guard in this terminal until ``q`` or a signal; return an exit code.
 
-    Exit 2: no terminal. Exit 3: another guard already owns the socket (nothing is sent).
-    ``phase0`` lets any local process play until the first hello (the sittings' probes only).
+    Exit 2: no terminal, or two ids on one host (``CONSOLE_HOST_DUPLICATE``, nothing is sent). Exit 3: another guard already owns the
+    socket (nothing is sent). ``phase0`` lets any local process play until the first hello (the sittings' probes only).
+    ``consoles`` (protocol 3) lists ``(id, host, port, latch folder)`` for every enabled console; None serves ``n1`` on ``host``.
     """
     stdin = stream_in or sys.stdin
     if not stdin.isatty():
         print("3ds-mcp guard needs a terminal: the lease is granted by a keypress here.",
               file=sys.stderr)  # fmt: skip
         return 2
-    send, udp = make_udp_sender(host, port)
-    engine = GuardEngine(send, host=host, phase0=phase0)
+    served = list(consoles) if consoles else [(ONE_CONSOLE_ID, host, port, None)]
+    if len({_host_key(entry[1]) for entry in served}) != len(served):
+        print("3ds-mcp guard: two consoles resolve to one host (console_host_duplicate). Nothing was sent.", file=sys.stderr)
+        return 2
+    udps: list[socket.socket] = []
+    engine: GuardEngine | None = None
+    for ident, entry_host, entry_port, folder in served:
+        send, sock = make_udp_sender(entry_host, entry_port)
+        udps.append(sock)
+        if engine is None:
+            engine = GuardEngine(send, host=entry_host, phase0=phase0, console_id=ident, state=folder)
+        else:
+            engine.add_console(ident, send, entry_host, folder or default_state_dir())
+    assert engine is not None
     handler = KeyHandler(engine)
     stop = threading.Event()
     server = GuardServer(engine, sock_path)
     try:
         server.start()  # claim the socket FIRST: a second guard must disturb nothing
     except (RuntimeError, OSError) as exc:
-        udp.close()
+        for sock in udps:
+            sock.close()
         print(f"3ds-mcp guard: {exc}. Is another guard running in this account? Nothing was sent.",
               file=sys.stderr)  # fmt: skip
         return EXIT_ALREADY_RUNNING
@@ -1784,7 +2066,8 @@ def run_guard(host: str, port: int, sock_path: Path, stream_in: Any = None, phas
             uninstall()
         if out is not None:
             out.restore()
-        udp.close()
+        for sock in udps:
+            sock.close()
     if ticker.error is not None:
         print(f"3ds-mcp guard: tick thread failed: {ticker.error!r}", file=sys.stderr)
         return 1

@@ -22,7 +22,7 @@ class FakeRun:
     def current(self) -> RunInfo | None:
         return self._current
 
-    def start(self, label: str) -> RunInfo:
+    def start(self, label: str, *, owner: str = "", gid: str | None = None) -> RunInfo:
         self._current = RunInfo(f"runs/fake-{label}", label, "2027-01-15T08:00:00Z")
         return self._current
 
