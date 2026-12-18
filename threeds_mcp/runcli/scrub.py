@@ -20,7 +20,9 @@ BUILD_CHARS = 12
 TEXT_LIMIT = 300
 REPO_SOURCE = "repo"
 REASON_CODES = frozenset(reason.value for reason in Reason)
-CAUSES = frozenset({"emulator", "lease", "plan", "build", "host", "busy", "stopped", "output", "no results", "no verdict", "unknown"})
+CAUSES = frozenset({"emulator", "lease", "plan", "build", "host", "busy", "stopped", "output", "no results", "no verdict", "unknown",
+                    "start", "end", "claudecode", "tty", "console", "lock", "pin", "run_open", "guard", "latch", "lease_other",
+                    "calibration", "lease_cap", "bind", "lease_short"})  # fmt: skip
 _PATH = re.compile(r"(?<![\w.:/\\-])(?:/(?=[^\s/])|[A-Za-z]:[\\/])[^\s'\"<>|;,)\]]*[\w.\-]")
 _MAC = re.compile(r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}([:-]))(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])")
 _MAC_BARE = re.compile(r"(?i)(\bmac\b[^0-9A-Fa-f\n]{0,4})[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
