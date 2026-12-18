@@ -642,9 +642,11 @@ static void test_stalled_peer(void)
         rc |= stream_step(&g_c);
     }
     expect(rc == 0 && stream_running(&g_c), "a peer that takes nothing: the link stays, the stream stays");
-    dropped = g_st.n_dropped;
-    expect(dropped >= 10u && g_st.n_real == 0u, "frames dropped, none counted as sent");
-    expect(g_st.lad.rung >= RUNG_DROP, "the drops step the ladder down");
+    dropped = g_st.n_dropped; /* F3: the first frame is kept (younger than stale_ms), not dropped each pass */
+    expect(dropped == 0u && g_st.n_real == 0u && g_st.state == STREAM_SENDING, "the frame is kept, none counted as sent");
+    tick(300);
+    (void)stream_step(&g_c);
+    expect(g_st.n_dropped == 1u && g_st.n_drop_refused == 1u && g_st.n_real == 0u, "past stale_ms: dropped, counted as refused");
     /* it reads again: frames flow */
     px.net_room_on = 0;
     {
@@ -669,7 +671,7 @@ static void test_stalled_peer(void)
         rc = stream_step(&g_c);
     }
     expect(rc == 1, "no byte accepted for noframe_ms: stopped, the link closes");
-    expect(k >= 25 && k <= 40 && !stream_running(&g_c), "and not before noframe_ms (about 3 s)");
+    expect(k >= 25 && k <= 45 && !stream_running(&g_c), "and not before noframe_ms (about 3 s)");
     px.net_room_on = 0;
 
     px.net_room_on = 0;
@@ -1266,7 +1268,7 @@ static void test_ring_ticks(void)
     px.net_room_on = 1; /* the socket takes nothing: a refused frame */
     px.net_room = 0;
     px.net_room_conn = g_s.conn;
-    for (k = 0; k < 3; k++) {
+    for (k = 0; k < 25; k++) { /* F3: a refused frame is kept up to stale_ms, then dropped */
         poke(10u + (unsigned)k);
         tick(100);
         (void)stream_step(&g_c);
@@ -1400,6 +1402,40 @@ static void test_noframe_note(void)
            "noframe stale: stopped record IO, reason STALE, one stale drop");
 }
 
+/* F3: a socket that refuses the first byte of a frame for a moment does not cost the frame: it is kept and sent when the
+ * socket takes it, as long as it is younger than stale_ms; older, it is dropped and counted as refused. */
+static void test_refused_retry(void)
+{
+    RFrame r;
+    int closed = 0;
+    int cnt;
+    const uint8_t start[4] = { 1, MJ_Q_MED, 1, 10 };
+    expect(world(MCP_ROLE_STREAM) == 0, "retry: open");
+    expect(command(CMD_T_STREAM_START, start, 4, &r, &closed) == 1, "retry: START");
+    px.net_room_on = 1;
+    px.net_room = 0;
+    tick(100);
+    expect(stream_step(&g_c) == 0 && g_st.state == STREAM_SENDING && g_st.n_dropped == 0u, "retry: refused first byte, the frame is kept");
+    tick(400);
+    expect(stream_pump(&g_c, &g_s) == 0 && g_st.state == STREAM_SENDING && g_st.n_dropped == 0u, "retry: still kept inside stale_ms");
+    px.net_room_on = 0;
+    tick(5);
+    expect(stream_pump(&g_c, &g_s) == 0, "retry: pump once the socket takes bytes");
+    cnt = collect(g_f, 4);
+    expect(cnt == 1 && check_real(&g_f[0], 1, 0) == 1u && g_st.n_real == 1u && g_st.n_drop_refused == 0u, "retry: the kept frame went out intact");
+    /* refused for longer than stale_ms: dropped and counted */
+    poke(9);
+    px.net_room_on = 1;
+    px.net_room = 0;
+    tick(100);
+    (void)stream_step(&g_c);
+    expect(g_st.state == STREAM_SENDING, "retry: second frame kept");
+    tick(STREAM_TUNE_DEFAULT.stale_ms + 100u);
+    (void)stream_pump(&g_c, &g_s);
+    expect(g_st.state == STREAM_IDLE && g_st.n_drop_refused == 1u && g_st.n_dropped == 1u, "retry: older than stale_ms, dropped as refused");
+    px.net_room_on = 0;
+}
+
 int main(void)
 {
     test_rungs();
@@ -1426,6 +1462,7 @@ int main(void)
     test_start_busy_jpeg();
     test_skew();
     test_noframe_note();
+    test_refused_retry();
     printf("test_stream: %lu checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

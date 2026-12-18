@@ -967,7 +967,21 @@ static Adv tx_advance(StreamCtx *st, Session *s, uint32_t stall_ms)
 }
 
 /* The bookkeeping of one send outcome, under the lock; gives the arena back when a stop came meanwhile. 1 = close. */
+static int tx_conclude_x(struct CmdCtx *c, Adv res, int retry);
 static int tx_conclude(struct CmdCtx *c, Adv res)
+{
+    return tx_conclude_x(c, res, 0);
+}
+
+/* F3: mcp_net's own pump passes keep a frame whose first byte the socket refused (state stays SENDING, nothing on the wire,
+ * no seq consumed) and try again on the next pass, until it is older than stale_ms. Not for stream_tx_finish: there another
+ * record is about to take the frame's seq, so a refused frame is dropped as before. */
+static int tx_conclude_retry(struct CmdCtx *c, Adv res)
+{
+    return tx_conclude_x(c, res, 1);
+}
+
+static int tx_conclude_x(struct CmdCtx *c, Adv res, int retry)
 {
     StreamCtx *st = c->stream;
     uint8_t *give = NULL;
@@ -979,6 +993,10 @@ static int tx_conclude(struct CmdCtx *c, Adv res)
     st->tx_busy = 0u;
     if (res == ADV_MORE) {
         plat_unlock();
+        return 0;
+    }
+    if (retry && res == ADV_REFUSED && st->running && !st->abort && age_ms(now, st->tx_t0) <= st->tune.stale_ms) {
+        plat_unlock(); /* kept: still SENDING, tx_off 0 */
         return 0;
     }
     st->tx_sess = NULL;
@@ -1099,10 +1117,35 @@ int stream_pump(struct CmdCtx *c, Session *s)
     now = plat_now_ms(); /* after the lock: a frame finished while we waited must not look newer than now */
     prev_pump = st->pump_ms;
     st->pump_ms = now;
+    /* F1: nothing accepted by the socket for noframe_ms and no byte of a frame on the wire: say so (a healthy stream sends a
+     * real or a same record at least every same_ms, so this is never a quiet but working stream). A refused frame that is
+     * kept for a retry (F3) does not hold it off. */
+    if (st->running && st->sess == s && st->note_sess != s && st->state != STREAM_READY && (st->state != STREAM_SENDING || st->tx_off == 0u) &&
+        age_ms(now, st->last_emit_ms) >= st->tune.noframe_ms) {
+        uint32_t why = STREAM_WHY_SILENT;
+        uint32_t big = 0u;
+        uint32_t detail;
+        if (st->n_drop_stale > big) {
+            big = st->n_drop_stale;
+            why = STREAM_WHY_STALE;
+        }
+        if (st->n_drop_refused > big) {
+            big = st->n_drop_refused;
+            why = STREAM_WHY_REFUSED;
+        }
+        if (st->n_drop_replaced > big) {
+            big = st->n_drop_replaced;
+            why = STREAM_WHY_REPLACED;
+        }
+        detail = (why << 24) | (sat8(st->n_drop_stale) << 16) | (sat8(st->n_drop_refused) << 8) | sat8(st->n_drop_replaced);
+        plat_unlock();
+        stream_stop_why(c, MCP_E_IO, detail);
+        return send_note(c, s);
+    }
     if (st->state == STREAM_SENDING && st->tx_sess == s && !st->tx_busy) {
         st->tx_busy = 1u; /* a half-sent frame: one more try */
         plat_unlock();
-        return tx_conclude(c, tx_advance(st, s, st->tune.send_stall_ms));
+        return tx_conclude_retry(c, tx_advance(st, s, st->tune.send_stall_ms));
     }
     if (st->note_sess == s) {
         plat_unlock();
@@ -1118,29 +1161,6 @@ int stream_pump(struct CmdCtx *c, Session *s)
         return send_note(c, s);
     }
     if (st->state != STREAM_READY) {
-        /* F1: nothing accepted by the socket for noframe_ms, and nothing half sent: say so (a healthy stream sends a
-         * real or a same record at least every same_ms, so this is never a quiet but working stream) */
-        if (st->state != STREAM_SENDING && age_ms(now, st->last_emit_ms) >= st->tune.noframe_ms) {
-            uint32_t why = STREAM_WHY_SILENT;
-            uint32_t big = 0u;
-            uint32_t detail;
-            if (st->n_drop_stale > big) {
-                big = st->n_drop_stale;
-                why = STREAM_WHY_STALE;
-            }
-            if (st->n_drop_refused > big) {
-                big = st->n_drop_refused;
-                why = STREAM_WHY_REFUSED;
-            }
-            if (st->n_drop_replaced > big) {
-                big = st->n_drop_replaced;
-                why = STREAM_WHY_REPLACED;
-            }
-            detail = (why << 24) | (sat8(st->n_drop_stale) << 16) | (sat8(st->n_drop_refused) << 8) | sat8(st->n_drop_replaced);
-            plat_unlock();
-            stream_stop_why(c, MCP_E_IO, detail);
-            return send_note(c, s);
-        }
         plat_unlock();
         return 0;
     }
@@ -1192,7 +1212,7 @@ int stream_pump(struct CmdCtx *c, Session *s)
     st->tx_kind = kind;
     st->tx_t0 = t0;
     st->tx_t0_tk = tk0;
-    return tx_conclude(c, tx_advance(st, s, st->tune.send_stall_ms));
+    return tx_conclude_retry(c, tx_advance(st, s, st->tune.send_stall_ms));
 }
 
 int stream_step(struct CmdCtx *c)
