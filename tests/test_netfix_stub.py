@@ -186,13 +186,15 @@ def test_t5_failed_rebind_is_failed_and_stops_the_stub(harness):
 
 
 def tcp_talk(port, data, timeout=2.0):
-    """Send ``data``, return what comes back until the stub closes (or the timeout passes)."""
+    """Send ``data``, return the first answer (b"" when the stub closes or resets without bytes)."""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
         sock.sendall(data)
         try:
-            return read_all(sock)
+            return sock.recv(65536)
         except socket.timeout:
             return b"<timeout>"
+        except ConnectionResetError:
+            return b""
 
 
 def udp_talk(port, data, timeout=0.5):
@@ -282,8 +284,7 @@ def test_replay_for_an_unknown_service_is_refused():
 def test_t8_a_non_allowed_peer_gets_no_bytes_and_is_counted_rejected(harness):
     seen = []
     item = harness(log=seen.append, peer="::1")                       # the client comes from 127.0.0.1
-    with request(item.ports["api"], "/ping") as sock:
-        assert read_all(sock) == b""
+    assert tcp_talk(item.ports["api"], b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") == b""
     assert tcp_talk(item.ports["raw"], b"HELLO") == b""
     assert udp_talk(item.ports["echo"], b"HELLO") is None
     time.sleep(0.2)

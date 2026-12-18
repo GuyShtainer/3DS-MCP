@@ -4,8 +4,9 @@ Stdlib only and Python 3.10 safe (it also runs inside the PC pyjob): no tomllib,
 threeds_mcp import. It reads only the JSON plan (B5 plan, Appendix B). The caller owns the
 asyncio loop: ``await stub.start()`` and ``await stub.stop()`` run on it; ``set_phase`` and
 ``counters`` may be called from any other thread. Nothing here opens an outbound connection.
-TCP and UDP services are validated at load but served by the next part (N1b).
-``then`` is ``repeat_last`` only (B5 ruling 2026-12-18).
+TCP and UDP exchanges match by ``expect_hex`` prefix; replay rows (``Stub(replay=...)``, the rows of
+``script.load_replay``) are served in order per service. ``peer`` filters by source address; ``on_lifetime``
+and ``on_latch`` are called once on the loop and must not block. ``then`` is ``repeat_last`` only (B5 ruling 2026-12-18).
 """
 from __future__ import annotations
 
@@ -21,6 +22,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 HEADER_CAP = 16 * 1024
 BODY_CAP = 64 * 1024
 IDLE_S = 10.0
+LIFETIME_DEFAULT_S = 1800
+LIFETIME_CAP_S = 7200
+POLL_S = 1.0
 THEN = ("repeat_last",)
 FAULTS = ("status", "timeout", "slow", "drop", "refuse")
 # fault -> protocols it fits (plan 2.2 table); "refuse" is a phase fault only.
@@ -98,6 +102,9 @@ def validate_plan(plan: Mapping[str, Any]) -> None:
     """Refuse a plan whose shape or faults do not fit; raises PlanError (``bad_argument``)."""
     if not isinstance(plan, Mapping) or plan.get("format") != 1:
         raise PlanError("plan format must be 1")
+    max_s = plan.get("max_s", LIFETIME_DEFAULT_S)
+    if isinstance(max_s, bool) or not isinstance(max_s, (int, float)) or max_s <= 0:
+        raise PlanError("max_s must be a positive number")
     services = plan.get("services")
     if not isinstance(services, list) or not services:
         raise PlanError("plan has no services")
@@ -146,7 +153,8 @@ class _Route:
     def __init__(self, spec: Mapping[str, Any]) -> None:
         self.id = str(spec["id"])
         self.method = str(spec.get("method", "*")).upper()
-        self.path = str(spec["path"])
+        self.path = str(spec.get("path", ""))
+        self.expect = bytes.fromhex(spec["expect_hex"]) if "expect_hex" in spec else b""
         self.then = spec.get("then", "repeat_last")
         self.replies: List[Mapping[str, Any]] = list(spec["replies"])
         self.requests = 0
@@ -155,21 +163,66 @@ class _Route:
     def matches(self, method: str, path: str) -> bool:
         return path == self.path and self.method in ("*", method)
 
+    def raw_matches(self, data: bytes) -> bool:
+        return data.startswith(self.expect)
+
+
+class _Row:
+    """One replay row, served once, in order."""
+
+    def __init__(self, row: Mapping[str, Any]) -> None:
+        self.method = str(row.get("method", "*")).upper()
+        self.path = str(row.get("path", ""))
+        self.expect = bytes.fromhex(row["expect_hex"]) if "expect_hex" in row else b""
+        self.reply = row["reply"]
+
+    def matches(self, method: str, path: str) -> bool:
+        return path == self.path and self.method in ("*", method)
+
+    def raw_matches(self, data: bytes) -> bool:
+        return data.startswith(self.expect)
+
+
+class _UdpServer:
+    """A bound, non-blocking UDP socket read by the loop (no outbound endpoint is ever made)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, sock: socket.socket, on_ready: Callable[[], None]) -> None:
+        self.loop, self.sock = loop, sock
+        loop.add_reader(sock.fileno(), on_ready)
+
+    def close(self) -> None:
+        try:
+            self.loop.remove_reader(self.sock.fileno())
+        except (ValueError, OSError):
+            pass
+        self.sock.close()
+
 
 class Stub:
     """One scripted HTTP stub on the caller's loop (see the module text for the threading rules)."""
 
     def __init__(self, plan: Mapping[str, Any], *, bind_host: str = "127.0.0.1",
-                 log: Optional[Callable[[Dict[str, Any]], None]] = None) -> None:
+                 log: Optional[Callable[[Dict[str, Any]], None]] = None, peer: Optional[str] = None,
+                 replay: Optional[List[Mapping[str, Any]]] = None,
+                 on_lifetime: Optional[Callable[[], None]] = None,
+                 latch_reason: Optional[Callable[[], Optional[str]]] = None,
+                 on_latch: Optional[Callable[[str], None]] = None) -> None:
         validate_plan(plan)
         self._plan = plan
         self._bind_host = bind_host
         self._log = log
+        self._peer = peer
+        self._on_lifetime, self._latch_reason, self._on_latch = on_lifetime, latch_reason, on_latch
+        self.max_s = min(float(plan.get("max_s", LIFETIME_DEFAULT_S)), LIFETIME_CAP_S)
+        self.max_s = int(self.max_s) if self.max_s == int(self.max_s) else self.max_s
+        self._watcher: Optional[asyncio.Task] = None
+        self._hook_errors = 0
         self._lock = threading.Lock()
         self.state = "idle"            # idle | up | stopped | failed
         self.failed_reason = ""
         self.ports: Dict[str, int] = {}
         self._unexpected = self._rejected = self._log_capped = self._log_errors = 0
+        self._started = 0.0
         self._routes: Dict[str, List[_Route]] = {}
         self._servers: Dict[str, Optional[asyncio.AbstractServer]] = {}
         self._tasks: set = set()
@@ -177,24 +230,85 @@ class Stub:
         self._phase: Optional[Mapping[str, Any]] = None
         self._changed: Optional[asyncio.Event] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._replay: Dict[str, List[_Row]] = {}
+        self._replay_pos: Dict[str, int] = {}
+        self._kinds = {s["name"]: s["kind"] for s in plan["services"]}
         for service in plan["services"]:
             if service["kind"] == "http":
                 self._routes[service["name"]] = [_Route(r) for r in service.get("routes", [])]
+            else:
+                self._routes[service["name"]] = [_Route(r) for r in service.get("exchanges", [])]
+        for number, row in enumerate(replay or []):
+            name = row.get("service")
+            if name not in self._kinds:
+                raise PlanError(f"replay row {number}: unknown service {name!r}")
+            if ("path" in row) != (self._kinds[name] == "http") or "reply" not in row:
+                raise PlanError(f"replay row {number}: does not fit service {name} ({self._kinds[name]})")
+            self._replay.setdefault(name, []).append(_Row(row))
+            self._replay_pos[name] = 0
 
     # ---- life cycle (on the caller's loop) -------------------------------------------------
     async def start(self) -> Dict[str, int]:
-        """Bind every HTTP service; returns service name -> port."""
+        """Bind every service; returns service name -> port."""
         self._loop = asyncio.get_running_loop()
         self._changed = asyncio.Event()
-        for service in self._plan["services"]:
-            if service["kind"] != "http":
-                continue
-            name = service["name"]
-            server = await self._listen(name, int(service.get("port", 0)))
-            self._servers[name] = server
-            self.ports[name] = server.sockets[0].getsockname()[1]
+        try:
+            for service in self._plan["services"]:
+                name = service["name"]
+                if service["kind"] == "udp":
+                    server = self._bind_udp(name, int(service.get("port", 0)))
+                    self._servers[name] = server
+                    self.ports[name] = server.sock.getsockname()[1]
+                else:
+                    server = await self._listen(name, int(service.get("port", 0)))
+                    self._servers[name] = server
+                    self.ports[name] = server.sockets[0].getsockname()[1]
+        except OSError:
+            await self.stop()
+            raise
         self.state = "up"
+        self._started = time.monotonic()
+        self._watcher = asyncio.ensure_future(self._watch())
         return dict(self.ports)
+
+    def _bind_udp(self, name: str, port: int) -> _UdpServer:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setblocking(False)
+            sock.bind((self._bind_host, port))
+        except OSError:
+            sock.close()
+            raise
+        assert self._loop is not None
+        return _UdpServer(self._loop, sock, lambda: self._udp_ready(name, sock))
+
+    # ---- lifetime bound and latch poll (callables run on the loop and must not block) -------
+    async def _watch(self) -> None:
+        reported_latch = False
+        while True:
+            remaining = self.max_s - (time.monotonic() - self._started)
+            if remaining <= 0:
+                self._call(self._on_lifetime)
+                return
+            await asyncio.sleep(min(POLL_S, remaining))
+            if self._latch_reason is not None and not reported_latch:
+                try:
+                    reason = self._latch_reason()
+                except Exception:
+                    self._count("_hook_errors")
+                    reason = None
+                if reason:
+                    reported_latch = True
+                    self._call(self._on_latch, reason)
+                    return
+
+    def _call(self, hook: Optional[Callable[..., Any]], *args: Any) -> None:
+        if hook is None:
+            return
+        try:
+            hook(*args)
+        except Exception:  # a broken host hook must not kill the stub; counted, never silent
+            self._count("_hook_errors")
 
     async def _listen(self, name: str, port: int) -> asyncio.AbstractServer:
         async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -214,6 +328,8 @@ class Stub:
             self._servers[name] = None
         for writer in list(self._writers):
             writer.transport.abort()
+        if self._watcher is not None and self._watcher is not asyncio.current_task():
+            self._watcher.cancel()
         tasks = [t for t in self._tasks if not t.done()]
         for task in tasks:
             task.cancel()
@@ -269,7 +385,8 @@ class Stub:
             routes = {f"{svc}/{r.id}": {"requests": r.requests, "faults_served": r.faults}
                       for svc, items in self._routes.items() for r in items}
             return {"routes": routes, "unexpected": self._unexpected, "rejected": self._rejected,
-                    "log_capped": self._log_capped, "log_errors": self._log_errors}
+                    "log_capped": self._log_capped, "log_errors": self._log_errors,
+                    "hook_errors": self._hook_errors}
 
     def note_log_capped(self) -> None:
         """The log writer reports that its cap was hit (N2's netlog calls this)."""
@@ -294,7 +411,15 @@ class Stub:
         self._tasks.add(task)
         self._writers.add(writer)
         try:
-            await self._serve_one(service, reader, writer)
+            peer = writer.get_extra_info("peername")
+            if self._peer is not None and (not peer or peer[0] != self._peer):
+                self._count("_rejected")        # no bytes, no log, never logged by address
+                writer.close()
+                return
+            if self._kinds[service] == "tcp":
+                await self._serve_tcp(service, reader, writer)
+            else:
+                await self._serve_one(service, reader, writer)
         except (asyncio.CancelledError, ConnectionError, asyncio.TimeoutError):
             pass
         finally:
@@ -343,41 +468,147 @@ class Stub:
         writer.write(_response(status, b""))
         await writer.drain()
 
+    def _take(self, service: str, probe: Callable[[Any], bool]) -> Optional[Any]:
+        """The next (id, reply, route) for a request that ``probe`` accepts, or None when off-script."""
+        with self._lock:
+            rows = self._replay.get(service)
+            if rows is not None:
+                pos = self._replay_pos[service]
+                if pos < len(rows) and probe(rows[pos]):
+                    self._replay_pos[service] = pos + 1
+                    return f"replay#{pos}", rows[pos].reply, None
+                return None
+            for route in self._routes.get(service, []):
+                if probe(route):
+                    number = route.requests
+                    route.requests += 1
+                    return route.id, route.replies[min(number, len(route.replies) - 1)], route
+        return None
+
+    def _could_extend(self, service: str, data: bytes) -> bool:
+        """True when ``data`` is a strict prefix of what some candidate expects (read more first)."""
+        rows = self._replay.get(service)
+        if rows is not None:
+            pos = self._replay_pos[service]
+            candidates: List[Any] = rows[pos:pos + 1]
+        else:
+            candidates = self._routes.get(service, [])
+        return any(len(c.expect) > len(data) and c.expect.startswith(data) for c in candidates)
+
+    def _choose(self, service: str, reply: Mapping[str, Any], route: Optional[_Route]) -> Mapping[str, Any]:
+        """A phase fault on this service replaces the scripted reply; faults served are counted."""
+        phase = self._phase if self._phase is not None and self._phase["service"] == service else None
+        chosen = phase if phase is not None and phase["fault"] != "refuse" else reply
+        if chosen.get("fault") is not None and route is not None:
+            with self._lock:
+                route.faults += 1
+        return chosen
+
     async def _reply(self, service: str, method: str, path: str, reader: asyncio.StreamReader,
                      writer: asyncio.StreamWriter) -> None:
-        route = next((r for r in self._routes.get(service, []) if r.matches(method, path)), None)
-        if route is None:
+        taken = self._take(service, lambda item: item.matches(method, path))
+        if taken is None:
             await self._plain(writer, 404, service, method, path, unexpected=True)
             return
-        with self._lock:
-            number = route.requests
-            route.requests += 1
-        phase = self._phase if self._phase is not None and self._phase["service"] == service else None
-        reply: Optional[Mapping[str, Any]] = None
-        if phase is not None and phase["fault"] != "refuse":
-            reply = phase
-        elif number < len(route.replies):
-            reply = route.replies[number]
-        else:
-            reply = route.replies[-1]
+        item_id, scripted, route = taken
+        reply = self._choose(service, scripted, route)
         fault = reply.get("fault")
         status = int(reply.get("code", 0) if fault == "status" else reply.get("status", 200))
         body = base64.b64decode(reply.get("body_b64", ""))
         data = _response(status, b"" if fault == "status" else body)
-        if fault is not None:
-            with self._lock:
-                route.faults += 1
-        self._emit({"service": service, "method": method, "path": path, "route": route.id,
+        self._emit({"service": service, "method": method, "path": path, "route": item_id,
                     "status": status, "fault": fault})
+        await self._deliver(reader, writer, reply, data)
+
+    async def _deliver(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                       reply: Mapping[str, Any], data: bytes) -> bool:
+        """Send ``data`` under the reply's fault; False when the connection is finished."""
+        fault = reply.get("fault")
         if fault == "timeout":
             await self._hold(reader)
-        elif fault == "slow":
+            return False
+        if fault == "slow":
             await self._paced(writer, data, reply["first_byte_ms"] / 1000.0, reply["rate_bps"] / 8.0)
         elif fault == "drop":
             await self._drop(writer, data[:int(reply["after_bytes"])])
+            return False
         else:
             writer.write(data)
             await writer.drain()
+        return True
+
+    async def _serve_tcp(self, service: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Byte exchanges on one connection: match a prefix, answer, repeat; off-script closes."""
+        while True:
+            try:
+                buf = await asyncio.wait_for(reader.read(4096), IDLE_S)
+            except asyncio.TimeoutError:
+                return
+            if not buf:
+                return
+            taken = self._take(service, lambda item: item.raw_matches(buf))
+            while taken is None and self._could_extend(service, buf):
+                try:
+                    more = await asyncio.wait_for(reader.read(4096), IDLE_S)
+                except asyncio.TimeoutError:
+                    more = b""
+                if not more:
+                    break
+                buf += more
+                taken = self._take(service, lambda item: item.raw_matches(buf))
+            if taken is None:
+                self._count("_unexpected")
+                self._emit({"service": service, "method": "", "path": "", "route": None, "status": 0,
+                            "fault": None})
+                return
+            item_id, scripted, route = taken
+            reply = self._choose(service, scripted, route)
+            self._emit({"service": service, "method": "", "path": "", "route": item_id, "status": 0,
+                        "fault": reply.get("fault")})
+            data = base64.b64decode(reply.get("data_b64", ""))
+            if not await self._deliver(reader, writer, reply, data):
+                return
+
+    # ---- UDP: one datagram in, at most one datagram out; silence when off-script -----------
+    def _udp_ready(self, service: str, sock: socket.socket) -> None:
+        while True:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            self._udp_in(service, sock, data, addr)
+
+    def _udp_in(self, service: str, sock: socket.socket, data: bytes, addr: Any) -> None:
+        if self._peer is not None and addr[0] != self._peer:
+            self._count("_rejected")            # silent, not logged, never counted unexpected
+            return
+        taken = self._take(service, lambda item: item.raw_matches(data))
+        if taken is None:
+            self._count("_unexpected")
+            self._emit({"service": service, "method": "", "path": "", "route": None, "status": 0, "fault": None})
+            return
+        item_id, scripted, route = taken
+        reply = self._choose(service, scripted, route)
+        fault = reply.get("fault")
+        self._emit({"service": service, "method": "", "path": "", "route": item_id, "status": 0, "fault": fault})
+        if fault == "timeout":
+            return
+        out = base64.b64decode(reply.get("data_b64", ""))
+        delay = reply["first_byte_ms"] / 1000.0 if fault == "slow" else 0.0
+        assert self._loop is not None
+        if delay > 0:
+            self._loop.call_later(delay, self._udp_send, sock, out, addr)
+        else:
+            self._udp_send(sock, out, addr)
+
+    @staticmethod
+    def _udp_send(sock: socket.socket, data: bytes, addr: Any) -> None:
+        try:
+            sock.sendto(data, addr)
+        except OSError:
+            pass                                 # socket closed by stop(), or the peer is gone
 
     async def _hold(self, reader: asyncio.StreamReader) -> None:
         """Accept and read, never answer, until the peer closes, the phase changes or stop."""
