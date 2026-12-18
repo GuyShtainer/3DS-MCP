@@ -36,6 +36,7 @@ from threeds_mcp.server.results import Reason, Refused, Unknown
 LOG = logging.getLogger(__name__)
 LINK_CAP_BYTES = 4 * 1024 * 1024  # one link read (the same cap as the file tools' link get)
 TMP_SUFFIX = ".tmp"
+PROBE_PUT_END_MARGIN_S = 1.0  # a probe put has a 5 s budget: the default 5 s end margin would leave no time to send data
 BUSY_WIRELESS_OFF = 0x1D02  # the console's BUSY detail while a wireless off is in progress (PROTOCOL, RADIO_OFF)
 BUSY_TEXT = "a wireless off is in progress; ask again after it"
 _SCHEME = "sdmc:"
@@ -406,7 +407,7 @@ class LinkProbeFiles:
         except link.LinkError as exc:
             self._start_failure(link.settle_connect_error(exc))
             raise AssertionError from exc  # unreachable
-        ops = FsOps(lk)
+        ops = FsOps(lk, upload_end_margin_s=PROBE_PUT_END_MARGIN_S)
         before = self._retrying(lk, lambda: ops.stat(final, left()))
         if before.kind is link.ResultKind.OK:
             raise ProbeNameTaken(final)
