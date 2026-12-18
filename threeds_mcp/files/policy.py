@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 from threeds_mcp.files.paths import (
     OWN_DIR,
@@ -161,6 +162,29 @@ def in_kit_tree(canon: str) -> bool:
     return is_under(path_key, key(KIT_INBOX)) or is_under(path_key, key(KIT_STATE))
 
 
+LIST_NEVER = tuple(key(p) for p in ("sdmc:/luma", "sdmc:/Nintendo 3DS"))  # trees `ls` never lists; the probe and kit trees too
+LIST_NEVER_SEGMENTS = ("saves", "extdata")  # a folder of this name at any depth is never listed (when segments=True)
+
+
+def list_never(path_key: str, *, segments: bool) -> bool:
+    """True when ``ls`` must never list ``path_key`` (a canonical case-folded key), whatever any scope says: Luma's tree, the
+    ``Nintendo 3DS`` tree, the probe tree, the kit trees and, when ``segments``, any ``saves`` / ``extdata`` folder."""
+    if any(is_under(path_key, zone) for zone in LIST_NEVER):
+        return True
+    if in_probe_tree(path_key) or in_kit_tree(path_key):
+        return True
+    return segments and any(part in LIST_NEVER_SEGMENTS for part in path_key[len(SCHEME):].split("/"))
+
+
+@dataclass(frozen=True)
+class ListSettings:
+    """What ``ls`` may list beyond the readable trees: scope ``read`` / ``roots`` / ``all`` and the roots of ``roots``."""
+
+    scope: str
+    roots: tuple[str, ...]
+    note: str = ""
+
+
 def never_write(canon: str) -> bool:
     """True for a path no put may ever write: Luma's tree, the ``Nintendo 3DS`` tree, a file at the card root,
     and a ``boot.firm`` / ``boot.3dsx`` anywhere. Case-insensitive."""
@@ -191,9 +215,12 @@ class Policy:
         read_paths: Callable[[], Sequence[str]],
         own_stems: Callable[[], Iterable[str]],
         created: Callable[[str], bool] = lambda canon: False,
+        *,
+        list_settings: Callable[[], ListSettings] | None = None,
     ) -> None:
         self._manifests, self._read_paths, self._own_stems = manifests, read_paths, own_stems
         self._created = created  # True for a file this server made in this run
+        self._list_settings = list_settings or (lambda: ListSettings("read", ()))
         self.ignored: list[str] = []
 
     def _keys(self, entries: Iterable[str], where: str) -> list[str]:
@@ -311,7 +338,41 @@ class Policy:
         if is_image_path(canon) or in_probe_tree(canon) or in_kit_tree(canon):
             return False
         path_key = key(canon)
-        return any(is_under(path_key, p) for p in self.read_prefixes()) or is_under(path_key, key(SHOT_DIR))
+        if is_under(path_key, key(SHOT_DIR)):
+            return True
+        own = is_under(path_key, key("sdmc:/3ds")) or is_under(path_key, key(OWN_DIR))
+        if any(is_under(path_key, p) for p in self.read_prefixes()) and not list_never(path_key, segments=not own):
+            return True
+        return self.can_list_roots(canon)
+
+    def can_list_roots(self, canon: str) -> bool:
+        """True when the list scope (``roots`` or ``all``) lets ``ls`` list ``canon``; the never-list set and game images
+        always win. A root that is the card root or a never-list path is ignored with a note (only ``all`` lists the root)."""
+        settings = self._list_settings()
+        if settings.note and settings.note not in self.ignored:
+            self.ignored.append(settings.note)
+            LOG.warning("ignoring %s", settings.note)
+        if is_image_path(canon):
+            return False
+        path_key = key(canon)
+        if list_never(path_key, segments=True):
+            return False
+        if settings.scope == "all":
+            return True
+        if settings.scope != "roots":
+            return False
+        card_root = key(SCHEME)
+        roots = [r for r in self._keys(settings.roots, "list_roots") if r.rstrip("/") != card_root.rstrip("/") and not list_never(r, segments=True)]
+        for entry in settings.roots:
+            try:
+                root_key = key(canonical(entry, allow_trailing_slash=True))
+            except PathError:
+                continue
+            if root_key not in roots:
+                note = f"list_roots: {entry!r}: the card root or a never-list path is not a list root"
+                if note not in self.ignored:
+                    self.ignored.append(note)
+        return any(is_under(path_key, r) for r in roots)
 
     def sav_owners(self, canon: str) -> list[Manifest]:
         """Manifests that may own a ``.sav`` path: those covering it; all of them when none does."""
