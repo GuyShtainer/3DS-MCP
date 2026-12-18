@@ -100,6 +100,16 @@ ifneq ($(MCPPROBE)$(FSMATRIX)$(KITCMDS),)
 $(error FIXTURE=1 excludes MCPPROBE, FSMATRIX and KITCMDS: the fixture title carries none of them)
 endif
 endif
+# B5 N5: NETFIX=1 builds the netfix title (netfixapp/Makefile sets it), the one build with sockets. It is its own title, so it
+# carries none of the other builds' extras.
+ifneq ($(NETFIX),)
+ifneq ($(NETFIX),1)
+$(error NETFIX must be unset or exactly 1)
+endif
+ifneq ($(MCPPROBE)$(FSMATRIX)$(KITCMDS)$(FIXTURE),)
+$(error NETFIX=1 excludes MCPPROBE, FSMATRIX, KITCMDS and FIXTURE: the netfix title carries none of them)
+endif
+endif
 ifeq ($(KITCMDS)$(FSMATRIX),11)
 $(error KITCMDS=1 and FSMATRIX=1 exclude each other)
 endif
@@ -189,10 +199,22 @@ else
 CFLAGS		+=	-D'FIXTURE(...)='
 endif
 
+# B5 N5: NETFIX=1 builds the netfix title 0MCPNET (netfixapp/Makefile sets it): source/netfix.c is compiled, MCP_NETFIX moves every
+# SD log path to sdmc:/3ds-mcp/netfix (source/appident.h) and the id ends in +netfix. netfix.c hooks the main loop by wrapping
+# aptMainLoop at link time, so main.c is unchanged. The release test app (NETFIX unset) leaves netfix.c and core/netcfg.c out.
+ifeq ($(NETFIX),1)
+CFLAGS		+=	-DMCP_NETFIX
+PROBE_MODE	:=	netfix
+BID_SUFFIX	:=	+netfix
+endif
+
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ifeq ($(NETFIX),1)
+LDFLAGS	+=	-Wl,--wrap=aptMainLoop
+endif
 ifeq ($(MCPPROBE),1)
 # K9b: the input / time overrides (debugprobe/ctr/mcpprobe_override_ctr.c). Every flag needs its __wrap_ definition.
 LDFLAGS	+=	$(foreach s,hidScanInput hidKeysHeld hidKeysDown hidKeysUp hidTouchRead hidCircleRead hidAccelRead \
@@ -225,6 +247,9 @@ CFILES		:=	$(filter-out kitrun.c kitcmd.c,$(CFILES))
 endif
 ifneq ($(FIXTURE),1)
 CFILES		:=	$(filter-out fixture.c,$(CFILES))
+endif
+ifneq ($(NETFIX),1)
+CFILES		:=	$(filter-out netfix.c netcfg.c,$(CFILES))
 endif
 ifneq ($(words $(CFILES)),$(words $(sort $(CFILES))))
 $(error duplicate C source basename in SOURCES: objects are flattened into $(BUILD)/)
