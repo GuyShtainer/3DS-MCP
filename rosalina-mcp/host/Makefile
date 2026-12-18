@@ -56,6 +56,9 @@ TESTS += test_sense_probe
 # M7-1: titles on the console (the fake AM is host/plat_am.c, linked with the command layer)
 TESTS += test_title test_title_off
 
+# TN-1: touch navigation of the Rosalina list menus (ROSALINA-TOUCH-PLAN rev 1): two-tap default, and the one-tap switch
+TESTS += test_touchnav test_touchnav_one
+
 # M5-1: arming (the peer filter, the fake's model, STATUS bytes 110 and 111) and the build without it
 TESTS += test_arm test_arm_off
 
@@ -80,6 +83,10 @@ $(BUILD)/test_hmac: test_hmac.c ../src/core/hmac.c ../src/core/sha256.c $(M1A1_H
 	$(CC) $(CFLAGS) -o $@ test_hmac.c ../src/core/hmac.c ../src/core/sha256.c
 $(BUILD)/test_b32: test_b32.c ../src/core/b32.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_b32.c ../src/core/b32.c
+$(BUILD)/test_touchnav: test_touchnav.c ../src/core/touchnav.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ test_touchnav.c ../src/core/touchnav.c
+$(BUILD)/test_touchnav_one: test_touchnav.c ../src/core/touchnav.c $(M1A1_H) | $(BUILD)
+	$(CC) $(CFLAGS) -DTOUCHNAV_TWO_TAP=0 -o $@ test_touchnav.c ../src/core/touchnav.c
 $(BUILD)/test_numtext: test_numtext.c ../src/core/numtext.c $(M1A1_H) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ test_numtext.c ../src/core/numtext.c
 $(BUILD)/test_crc32: test_crc32.c ../src/core/crc32.c $(M1A1_H) | $(BUILD)
